@@ -257,24 +257,31 @@ Machine-enforced obligations vs. advisory semantics are explicit:
 Proposed preview-first CLI surface:
 
 ```bash
-# Default preview (validates scope and provider readiness; provider_call_count=0)
+# 1. Default preview (validates scope and provider readiness; provider_call_count=0)
 loopx --format json worker-session-retrieval locate \
   --goal-id <goal-id> \
   --caller-agent-id <caller-agent-id> \
   --target-agent-id <worker-agent-id>
 
-# Execute bounded read-only retrieval
+# 2. Execute locate to obtain the verified binding_ref for the target attempt & session generation
+loopx --format json worker-session-retrieval locate \
+  --goal-id <goal-id> \
+  --caller-agent-id <caller-agent-id> \
+  --target-agent-id <worker-agent-id> \
+  --execute
+
+# 3. Execute bounded read-only retrieval pinned to the locate-verified --binding-ref
 loopx --format json worker-session-retrieval timeline \
   --goal-id <goal-id> \
   --caller-agent-id <caller-agent-id> \
-  --session-ref <opaque-session-ref> \
+  --binding-ref <opaque-binding-ref> \
   --limit 20 \
   --execute
 
 loopx --format json worker-session-retrieval search \
   --goal-id <goal-id> \
   --caller-agent-id <caller-agent-id> \
-  --session-ref <opaque-session-ref> \
+  --binding-ref <opaque-binding-ref> \
   --query "exit code" \
   --limit 10 \
   --execute
@@ -282,8 +289,9 @@ loopx --format json worker-session-retrieval search \
 loopx --format json worker-session-retrieval read-slice \
   --goal-id <goal-id> \
   --caller-agent-id <caller-agent-id> \
-  --session-ref <opaque-session-ref> \
+  --binding-ref <opaque-binding-ref> \
   --event-ref <event-ref> \
+  --offset 0 \
   --max-chars 2000 \
   --execute
 ```
@@ -326,9 +334,9 @@ This proposal is purely additive and default-off. No existing schema, file store
 | Claim | Test or evidence | Required result | Boundary / exclusions |
 | --- | --- | --- | --- |
 | Preview-first guard | CLI/unit test invoking `search` without `--execute` | `status=preview`, `reason_code=preview_only`, `provider_call_count=0` | Does not verify real host daemon formatting |
-| Fail-closed scope & handle check | Negative tests with cross-goal `todo_id`, missing scope, and path/secret-shaped `session_ref` | `status=scope_rejected` with exact `RetrievalReasonCode`, zero provider calls | Scope membership comes from LoopX/unit registry fixtures |
+| Fail-closed scope & handle check | Negative tests with cross-goal `todo_id`, missing scope, and path/secret-shaped `session_ref` / `binding_ref` | `status=scope_rejected` with exact `RetrievalReasonCode`, zero provider calls | Scope membership comes from LoopX/unit registry fixtures |
 | Explicit `locate` uncertainty | Negative tests with `multiple_bindings`, missing, or unreadable targets | Exact typed uncertainty (`multiple_bindings` / `target_not_found` / `target_unreadable`), no timestamp guessing | Does not prove host liveness across unintegrated hosts |
-| Cross-generation work-binding continuity | Worker restarts from `session_generation=1` (`request_revision=1`, `turn_01`, `att_01`) to `session_generation=2` (`att_02`); caller runs `locate` -> paginated `read_slice`/`timeline` on generation 1 and checks `receipt.target_refs` | `locate` emits distinct `binding_ref` values preserving `request_revision`/`turn_id`/`attempt_id`/`session_generation`; continuation reads stay pinned to generation 1; cross-generation cursor mismatch fails closed (`cross_scope_mismatch`); missing legacy lineage degrades to `coverage_state=partial` | Relies on host/Core binding owners recording attempt/generation metadata |
+| Cross-generation work-binding continuity | Worker restarts from `session_generation=1` (`request_revision=1`, `turn_01`, `att_01`) to `session_generation=2` (`att_02`); caller executes the documented CLI chain (`locate --execute` -> `timeline` / `search` / paginated `read-slice --binding-ref <gen1-binding-ref> --execute`) and checks `receipt.target_refs` | `locate` emits distinct `binding_ref` values preserving `request_revision`/`turn_id`/`attempt_id`/`session_generation`; follow-up CLI reads via `--binding-ref` stay pinned to generation 1; cross-generation cursor or binding mismatch fails closed (`cross_scope_mismatch`); missing legacy lineage degrades to `coverage_state=partial` | Relies on host/Core binding owners recording attempt/generation metadata |
 | Fail-open provider outage | Simulated provider timeout / unavailable error | `status=degraded` or `provider_unavailable`, explicit `coverage_state`, `spends_quota=false`, no user gate | Does not measure production tail latency |
 | Redaction & budget caps | Mutation/negative tests with oversized payloads, secrets, and absolute paths | Output capped at `max_chars`, sensitive tokens redacted, `redaction_categories` populated, receipt clean | Regex/structured redaction depends on provider honoring raw boundary |
 | Non-authoritative advisory guard | Integration test checking `replaces_independent_validator=false` and M7 settlement | Retrieval never satisfies Turn validation or Todo completion | Measured cost/benefit uplift requires §11 M2 qualification |

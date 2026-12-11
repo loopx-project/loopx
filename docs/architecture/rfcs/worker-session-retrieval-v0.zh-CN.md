@@ -257,24 +257,31 @@ flowchart LR
 建议的 preview-first CLI 接口：
 
 ```bash
-# 默认预览模式（校验作用域与 provider 就绪态；provider_call_count=0）
+# 1. 默认预览模式（校验作用域与 provider 就绪态；provider_call_count=0）
 loopx --format json worker-session-retrieval locate \
   --goal-id <goal-id> \
   --caller-agent-id <caller-agent-id> \
   --target-agent-id <worker-agent-id>
 
-# 执行有界只读检索
+# 2. 执行 locate 获取锁定目标尝试与会话代次的经核验 binding_ref
+loopx --format json worker-session-retrieval locate \
+  --goal-id <goal-id> \
+  --caller-agent-id <caller-agent-id> \
+  --target-agent-id <worker-agent-id> \
+  --execute
+
+# 3. 携带 locate 返回的 --binding-ref 执行有界只读检索与翻页续读
 loopx --format json worker-session-retrieval timeline \
   --goal-id <goal-id> \
   --caller-agent-id <caller-agent-id> \
-  --session-ref <opaque-session-ref> \
+  --binding-ref <opaque-binding-ref> \
   --limit 20 \
   --execute
 
 loopx --format json worker-session-retrieval search \
   --goal-id <goal-id> \
   --caller-agent-id <caller-agent-id> \
-  --session-ref <opaque-session-ref> \
+  --binding-ref <opaque-binding-ref> \
   --query "exit code" \
   --limit 10 \
   --execute
@@ -282,8 +289,9 @@ loopx --format json worker-session-retrieval search \
 loopx --format json worker-session-retrieval read-slice \
   --goal-id <goal-id> \
   --caller-agent-id <caller-agent-id> \
-  --session-ref <opaque-session-ref> \
+  --binding-ref <opaque-binding-ref> \
   --event-ref <event-ref> \
+  --offset 0 \
   --max-chars 2000 \
   --execute
 ```
@@ -326,9 +334,9 @@ loopx --format json worker-session-retrieval read-slice \
 | 声明 | 测试或证据 | 要求结果 | 边界 / 排除项 |
 | --- | --- | --- | --- |
 | Preview-first 门禁 | 未带 `--execute` 调用 `search` 的 CLI/单元测试 | `status=preview`、`reason_code=preview_only`、`provider_call_count=0` | 不验证真实 host daemon 输出格式 |
-| 封闭拒绝作用域与句柄校验 | 跨 Goal `todo_id`、缺失 scope、路径/凭据形态 `session_ref` 的负向测试 | 返回精确 `RetrievalReasonCode` 的 `scope_rejected`，零 provider 调用 | 作用域成员关系来自测试 fixture |
+| 封闭拒绝作用域与句柄校验 | 跨 Goal `todo_id`、缺失 scope、路径/凭据形态 `session_ref` / `binding_ref` 的负向测试 | 返回精确 `RetrievalReasonCode` 的 `scope_rejected`，零 provider 调用 | 作用域成员关系来自测试 fixture |
 | 显式 `locate` 不确定性 | `multiple_bindings`、目标缺失、目标不可读负向测试 | 返回精确类型化不确定性，禁止按时间戳猜测 | 不证明未接入 host 的活性探测 |
-| 跨会话代次精确工作绑定接续 | Worker 从 `session_generation=1`（`request_revision=1`、`turn_01`、`att_01`）重启至 `session_generation=2`（`att_02`）；调用方执行 `locate` 后对代次 1 分页执行 `read_slice`/`timeline` 并核对 `receipt.target_refs` | `locate` 返回区分代次的 `binding_ref` 并保留 `request_revision`/`turn_id`/`attempt_id`/`session_generation`；续读稳定锁定代次 1；跨代游标混用封闭拒绝（`cross_scope_mismatch`）；旧数据源缺失谱系字段时显式降级为 `coverage_state=partial` | 依赖 host/Core binding owner 记录尝试与代次元数据 |
+| 跨会话代次精确工作绑定接续 | Worker 从 `session_generation=1`（`request_revision=1`、`turn_01`、`att_01`）重启至 `session_generation=2`（`att_02`）；调用方按本文档 CLI 调用链执行（`locate --execute` -> `timeline` / `search` / 分页 `read-slice --binding-ref <gen1-binding-ref> --execute`）并核对 `receipt.target_refs` | `locate` 返回区分代次的 `binding_ref` 并保留 `request_revision`/`turn_id`/`attempt_id`/`session_generation`；后续 CLI 读取通过 `--binding-ref` 稳定锁定代次 1；跨代游标或绑定混用封闭拒绝（`cross_scope_mismatch`）；旧数据源缺失谱系字段时显式降级为 `coverage_state=partial` | 依赖 host/Core binding owner 记录尝试与代次元数据 |
 | Provider 故障开放降级 | 模拟 provider 超时 / 不可用错误 | `status=degraded` 或 `provider_unavailable`，显式 `coverage_state`，`spends_quota=false`，不产生 user gate | 不测量生产环境长尾延迟 |
 | 脱敏与预算封顶 | 超大输出、含凭据与绝对路径的变异/负向测试 | 严格截断至 `max_chars`，敏感内容剥离，填充 `redaction_categories`，回执干净 | 结构化脱敏依赖 provider 按原始边界提交 |
 | 非权威建议性边界 | 校验 `replaces_independent_validator=false` 与 M7 结算测试 | 检索结果绝不能满足 Turn 验证或 Todo 完成 | 端到端收益需在 §11 M2 独立验证 |
