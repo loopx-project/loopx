@@ -739,6 +739,25 @@ def execute_steward_turn(
             if selected.get("matched") is True:
                 managed_lease_request = dict(request)
                 managed_lease = managed_leases.enter_context(host._task_execution_lease(request, turn_id))
+
+        managed_inbox_urgency_projector: Callable[..., dict[str, object]] | None = None
+        scheduled_work = request.get("work_kind") == "scheduled_task"
+        if managed_native or report_work or scheduled_work:
+            session_row = host.store.load_session(session_id) or {}
+            if report_work or scheduled_work or session_row.get("continue_goal") is True:
+                from ...cli_commands.lark_inbox import build_lark_operator_inbox_urgency_projector
+
+                # An already-admitted managed Goal Turn, frozen periodic report, or
+                # scheduled calendar task (including its correlated replan recovery)
+                # must not be preempted by foreign routes or ordinary non-@ inbox
+                # messages: live @ mentions steer natively and ordinary group
+                # messages flow via turn_start hooks.
+                managed_inbox_urgency_projector = build_lark_operator_inbox_urgency_projector(
+                    runtime_root_arg=runtime_root,
+                    allowed_reply_routes=(),
+                    defer_material_review_preemption=True,
+                )
+
         if selection_recovery and "probe" not in selection_recovery:
             governance_work = True
 
@@ -756,6 +775,7 @@ def execute_steward_turn(
                     native_host_runner=run,
                     native_session_binding_resolver=session_binding,
                     native_host_usage_readback=usage_readback,
+                    native_operator_inbox_urgency_projector=managed_inbox_urgency_projector,
                 )
                 return observed_gov
 
@@ -825,23 +845,6 @@ def execute_steward_turn(
         elif steward_advancement:
             task_validator = steward_validator
             completion_lease_resolver = managed_completion_lease_proof
-
-        managed_inbox_urgency_projector: Callable[..., dict[str, object]] | None = None
-        scheduled_work = request.get("work_kind") == "scheduled_task"
-        if managed_native or report_work or scheduled_work:
-            session_row = host.store.load_session(session_id) or {}
-            if report_work or scheduled_work or session_row.get("continue_goal") is True:
-                from ...cli_commands.lark_inbox import build_lark_operator_inbox_urgency_projector
-
-                # An already-admitted managed Goal Turn, frozen periodic report, or
-                # scheduled calendar task must not be preempted by foreign routes or
-                # ordinary non-@ inbox messages: live @ mentions steer natively and
-                # ordinary group messages flow via turn_start hooks.
-                managed_inbox_urgency_projector = build_lark_operator_inbox_urgency_projector(
-                    runtime_root_arg=runtime_root,
-                    allowed_reply_routes=(),
-                    defer_material_review_preemption=True,
-                )
 
         def run_primary_turn() -> None:
             result.clear()

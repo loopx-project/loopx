@@ -505,3 +505,153 @@ def test_report_candidate_normalization_and_prompt_rules_reject_surface_only_set
         {"result_kind": "validated_completion", "delivery_outcome": "primary_goal_outcome"}
     )
     assert preserved["delivery_outcome"] == "primary_goal_outcome"
+
+
+def test_correlated_report_replan_probe_governance_reuses_restricted_inbox_projector(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Correlated report replan recovery must pass the same restricted inbox projector into probe_governance."""
+    from loopx.capabilities.native_chat import steward_turn_execution as ste
+    from loopx.capabilities.native_chat.codex_adapter import CodexAppServerAdapter
+    from loopx.cli_commands import lark_inbox as lark_inbox_mod
+
+    captured_projector_kwargs: list[dict[str, object]] = []
+    captured_calls: list[dict[str, object]] = []
+    sentinel_projector = object()
+
+    def fake_build_projector(**kwargs):
+        captured_projector_kwargs.append(dict(kwargs))
+        return sentinel_projector
+
+    def fake_handle_turn_command(args, **kwargs):
+        captured_calls.append(
+            {
+                "todo_id": getattr(args, "todo_id", None),
+                "turn_instance_id": getattr(args, "turn_instance_id", None),
+                "projector": kwargs.get("native_operator_inbox_urgency_projector"),
+            }
+        )
+        printer = kwargs["print_payload"]
+        if len(captured_calls) == 1:
+            printer({
+                "error_code": "turn_todo_selection_deferred",
+                "selection_rejection": {"reason_code": "autonomous_replan"},
+            })
+        elif len(captured_calls) == 2:
+            printer({"status": "committed", "result_kind": "replan_required"})
+        else:
+            printer({"status": "committed", "result_kind": "validated_completion"})
+
+    monkeypatch.setattr(lark_inbox_mod, "build_lark_operator_inbox_urgency_projector", fake_build_projector)
+    monkeypatch.setattr("loopx.cli_commands.turn.handle_turn_command", fake_handle_turn_command)
+    monkeypatch.setattr(
+        "loopx.capabilities.native_chat.steward_commands.native_goal_source",
+        lambda _ctrl, _gid: (tmp_path / "registry.json", tmp_path / "runtime"),
+    )
+    monkeypatch.setattr(
+        "loopx.capabilities.native_chat.steward_reports.report_service",
+        lambda _ctrl, _actor: (
+            type(
+                "_FakeReports",
+                (),
+                {
+                    "prepare": lambda self, *_a, **_kw: "report context",
+                    "freeze": lambda self, *_a, **_kw: None,
+                    "publish": lambda self, *_a, **_kw: True,
+                    "current_window": lambda self, _key: (
+                        {"window_id": "w1", "todo_id": "todo_report_1"},
+                        {"report_id": "r1"},
+                    ),
+                },
+            )(),
+            "owner-key",
+        ),
+    )
+    monkeypatch.setattr(
+        ste,
+        "_resolve_turn_selection_recovery",
+        lambda _host, **_kw: (
+            {"turn_id": "orig-turn-1", "response": {"native_loopx": {"status": "stopped"}}},
+            {"original": {"turn_id": "orig-turn-1", "response": {"native_loopx": {"status": "stopped"}}}},
+        ),
+    )
+
+    req = {
+        "operation": "native_turn",
+        "host": "codex-app-server",
+        "work_kind": "report",
+        "todo_id": "todo_report_1",
+        "turn_instance_id": "turn-report-replan-1",
+        "original_turn_id": "orig-turn-1",
+        "actor": {"goal_id": "g1", "agent_id": "worker", "session_id": "s1"},
+    }
+
+    class _FakeAdapter(CodexAppServerAdapter):
+        def __init__(self) -> None:
+            pass
+
+        adapter_kind = "codex_app_server"
+
+    class _FakeStore:
+        def load_turn(self, _sid, tid):
+            if tid == "orig-turn-1":
+                return {"turn_id": "orig-turn-1", "loopx_request": req, "response": {"native_loopx": {"status": "stopped"}}}
+            return {"turn_id": tid, "loopx_request": req}
+
+        def load_session(self, _sid):
+            return {"session_id": "s1", "continue_goal": False}
+
+        def append_event(self, *_a, **_kw):
+            pass
+
+        def turn_for_client(self, *_a, **_kw):
+            return None
+
+    class _FakeHost:
+        store = _FakeStore()
+        controller = type("_Ctrl", (), {"registry_path": tmp_path / "registry.json", "store": store})()
+        bindings = None
+
+        def report_selection_recovery(self, original_turn, **_kw):
+            return {"original": original_turn}
+
+        def _admit(self, *_a, **_kw):
+            return {"actor": req["actor"], "observation_only": False, "workspace_path": str(tmp_path)}
+
+        def _report_validator(self, *_a, **_kw):
+            return lambda *_va, **_vkw: {"status": "passed"}
+
+        def _task_execution_lease(self, *_a, **_kw):
+            from contextlib import nullcontext
+
+            return nullcontext({})
+
+        def _task_lease_proof(self, *_a, **_kw):
+            return {}
+
+    monkeypatch.setattr(
+        ste,
+        "finalize_steward_execution_response",
+        lambda *_a, **_kw: {"ok": True},
+    )
+
+    ste.execute_steward_turn(
+        _FakeHost(),  # type: ignore[arg-type]
+        session_id="s1",
+        turn_id="t-replan",
+        adapter=_FakeAdapter(),
+        event_sink=None,
+        context={},
+        normalize_advancement=lambda x: dict(x),
+        normalize_report=lambda x: dict(x),
+        is_replan_deferral=lambda _res: False,
+    )
+    assert len(captured_projector_kwargs) == 1
+    assert captured_projector_kwargs[0]["allowed_reply_routes"] == ()
+    assert captured_projector_kwargs[0]["defer_material_review_preemption"] is True
+    assert len(captured_calls) == 3
+    assert captured_calls[0]["turn_instance_id"] == "turn-report-replan-1.replan"
+    assert captured_calls[0]["todo_id"] == "todo_report_1"
+    assert captured_calls[1]["turn_instance_id"] == "turn-report-replan-1.replan"
+    assert captured_calls[1]["todo_id"] is None
+    assert all(call["projector"] is sentinel_projector for call in captured_calls)
