@@ -90,6 +90,7 @@ export type GoalWorkspaceDigest = {
     classes: Record<GoalWorkDisplayClass, number>;
     rows: Array<{ todoId: string; ownerId: string | null; displayClass: GoalWorkDisplayClass; prerequisiteIds: readonly string[] }>;
     groups: Array<{ ownerId: string | null; displayClass: GoalWorkDisplayClass; todoIds: string[] }>;
+    /** Filter lists for Overview and Tasks (`blocked` groups waiting, blocked and deferred rows; explicit blockers carry `displayClass === "blocked"` in `rows`). */
     rail: { needsYou: string[]; open: string[]; blocked: string[]; done: string[] };
     coverage: DigestCoverage;
     listedOpen: number;

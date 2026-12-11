@@ -116,7 +116,7 @@ import {
 import { compareProposalRecency } from "./proposal-recency";
 import { deriveRuntimeReadiness, runtimeRequirement, runtimeSetupGuideUrl, type RuntimeAgentReadiness, type RuntimeReadiness } from "./runtime-readiness";
 import { buildSeenMarker, compareSeenMarker, readSeenMarker, seenMarkerStorage, seenMarkerStorageKey, writeSeenMarker, type SeenMarkerInput, type SinceYouLookedDelta } from "./since-you-looked";
-import { deriveGoalSuggestions, type GoalSuggestion } from "./goal-suggestions";
+import { deriveGoalSuggestions, explainBlockedPromptParams, type GoalSuggestion } from "./goal-suggestions";
 import { projectGoalAcceptanceCriteria } from "../../data/goal-acceptance-observation";
 import { WorkspaceCommandPalette } from "./workspace-command-palette";
 import { workspaceCommandEntries } from "./workspace-command-entries";
@@ -1766,7 +1766,6 @@ export function PersonalWorkspacePage({
     }
   }
   function applyGoalSuggestion(suggestion: GoalSuggestion) {
-    const quote = (title: string) => locale === "zh-CN" ? `「${title}」` : `“${title}”`;
     switch (suggestion.kind) {
       case "open_decisions":
         setSelectedGoalTab("overview");
@@ -1776,7 +1775,7 @@ export function PersonalWorkspacePage({
         setSelectedGoalTab("files");
         return;
       case "explain_blocked":
-        void sendMessage(t("suggestions.explainBlockedPrompt", { count: suggestion.count, titles: suggestion.titles.map(quote).join(locale === "zh-CN" ? "、" : ", ") }));
+        void sendMessage(t("suggestions.explainBlockedPrompt", explainBlockedPromptParams(suggestion, locale)));
         return;
       case "explain_failed_criterion":
         void sendMessage(t("suggestions.explainFailedCriterionPrompt", { criterion: suggestion.criterion }));

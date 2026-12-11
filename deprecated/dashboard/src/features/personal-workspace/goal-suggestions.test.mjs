@@ -1,16 +1,34 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { deriveGoalSuggestions, goalSuggestionLimit } from "./goal-suggestions.ts";
+import { deriveGoalSuggestions, explainBlockedPromptParams, goalSuggestionLimit } from "./goal-suggestions.ts";
 
 const classes = (overrides = {}) => ({ running_observed: 0, needs_you: 0, waiting_dependency: 0, open: 0, blocked: 0, deferred: 0, done: 0, ...overrides });
-const digest = ({ activation = "active", open = 0, done = 0, blocked = 0, blockedIds = [], waiting = 0, optional = 0, listed = waiting + optional, oldest = null, needsYouUnavailable = false, coverage = "complete", projectedOpen = open } = {}) => ({
-  lifecycle: { activation, finishingTurn: false },
-  work: { open, done, total: coverage === "complete" ? open + done : null, classes: classes({ open, blocked, done }), rows: [], groups: [],
-    rail: { needsYou: [], open: [], blocked: blockedIds, done: [] }, coverage, listedOpen: open, projectedOpen },
-  needsYou: needsYouUnavailable ? { availability: "unavailable" } : { availability: "ok", blocking: waiting, optional, coverage, listed, oldestWaitingSince: oldest },
-});
-const todos = [{ todoId: "t1", text: "Backfill March exports" }, { todoId: "t2", text: " Reconcile totals " }, { todoId: "t3", text: "Third" }];
+const digest = ({ activation = "active", open = 0, done = 0, blocked = 0, blockedIds, waitingIds = [], deferredIds = [], waiting = 0, optional = 0, listed = waiting + optional, oldest = null, needsYouUnavailable = false, coverage = "complete", projectedOpen = open } = {}) => {
+  const explicitBlockedIds = blockedIds ?? Array.from({ length: blocked }, (_, index) => `t${index + 1}`);
+  const rows = [
+    ...waitingIds.map((todoId) => ({ todoId, ownerId: null, displayClass: "waiting_dependency", prerequisiteIds: [] })),
+    ...explicitBlockedIds.map((todoId) => ({ todoId, ownerId: null, displayClass: "blocked", prerequisiteIds: [] })),
+    ...deferredIds.map((todoId) => ({ todoId, ownerId: null, displayClass: "deferred", prerequisiteIds: [] })),
+  ];
+  return {
+    lifecycle: { activation, finishingTurn: false },
+    work: { open, done, total: coverage === "complete" ? open + done : null,
+      classes: classes({ open, waiting_dependency: waitingIds.length, blocked: explicitBlockedIds.length, deferred: deferredIds.length, done }),
+      rows, groups: [],
+      rail: { needsYou: [], open: [], blocked: rows.map((row) => row.todoId), done: [] },
+      coverage, listedOpen: open, projectedOpen },
+    needsYou: needsYouUnavailable ? { availability: "unavailable" } : { availability: "ok", blocking: waiting, optional, coverage, listed, oldestWaitingSince: oldest },
+  };
+};
+const todos = [
+  { todoId: "t1", text: "Backfill March exports" },
+  { todoId: "t2", text: " Reconcile totals " },
+  { todoId: "t3", text: "Third" },
+  { todoId: "w1", text: "Wait on upstream schema" },
+  { todoId: "w2", text: "Wait for feed monitor change" },
+  { todoId: "d1", text: "Deferred cleanup" },
+];
 
 test("a stopped Goal invites nothing", () => {
   assert.deepEqual(deriveGoalSuggestions({ digest: digest({ activation: "stopped", open: 3, blocked: 1, waiting: 2 }), todos }), []);
@@ -21,9 +39,18 @@ test("decisions waiting on the owner come first and carry their count and age", 
   assert.deepEqual(first, { kind: "open_decisions", count: 2, oldestWaitingSince: "2026-10-15T08:00:00Z" });
 });
 
-test("blocked work names at most two real task titles from the rail", () => {
-  const [blocked] = deriveGoalSuggestions({ digest: digest({ open: 3, blocked: 3, blockedIds: ["t2", "missing", "t1", "t3"] }), todos });
-  assert.deepEqual(blocked, { kind: "explain_blocked", count: 3, titles: ["Reconcile totals", "Backfill March exports"] });
+test("blocked work derives count and at most two real task titles from explicit blocked rows", () => {
+  const [blocked] = deriveGoalSuggestions({ digest: digest({ open: 4, blockedIds: ["t2", "missing", "t1", "t3"] }), todos });
+  assert.deepEqual(blocked, { kind: "explain_blocked", count: 4, titles: ["Reconcile totals", "Backfill March exports"] });
+
+  const mixed = digest({ open: 4, waitingIds: ["w1", "w2"], blockedIds: ["t1"], deferredIds: ["d1"] });
+  assert.deepEqual(mixed.work.rail.blocked, ["w1", "w2", "t1", "d1"]);
+  const [mixedSuggestion] = deriveGoalSuggestions({ digest: mixed, todos });
+  assert.deepEqual(mixedSuggestion, { kind: "explain_blocked", count: 1, titles: ["Backfill March exports"] });
+  assert.deepEqual(explainBlockedPromptParams(mixedSuggestion, "en"), { count: 1, titles: "“Backfill March exports”" });
+  assert.deepEqual(explainBlockedPromptParams(mixedSuggestion, "zh-CN"), { count: 1, titles: "「Backfill March exports」" });
+
+  assert.deepEqual(deriveGoalSuggestions({ digest: digest({ open: 2, waitingIds: ["w1", "w2"], blockedIds: [], deferredIds: ["d1"] }), todos }), []);
 });
 
 test("a failing acceptance criterion is cited by its own description", () => {
