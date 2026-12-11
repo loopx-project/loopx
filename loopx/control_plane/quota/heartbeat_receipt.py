@@ -33,6 +33,8 @@ from .semantic_replan_guard_merge import (
     strip_semantic_replan_companions,
 )
 from .settlement_workspace_causality import (
+    build_delivery_workspace_causality,
+    delivery_workspace_causality_event_fields,
     delivery_workspace_causality_from_event_details,
 )
 from .spend_sources import TURN_SCOPED_SLOT_SPEND_SOURCES
@@ -420,6 +422,24 @@ def ensure_turn_heartbeat_settlement_receipt(
         else:
             rebound_lease_fields = None
         preserved_details: dict[str, object] = {}
+        workspace_causality_fields: dict[str, object] = {}
+        if (
+            identity.todo_id is not None
+            and isinstance(selected_todo_at_admission, Mapping)
+            and selected_todo_at_admission.get("todo_id") == identity.todo_id
+        ):
+            admitted_causality = build_delivery_workspace_causality(
+                selected_todo_at_admission,
+                source="selected_todo_contract",
+            )
+            if admitted_causality is not None:
+                workspace_causality_fields = delivery_workspace_causality_event_fields(
+                    admitted_causality
+                )
+        causality_backfill_needed = bool(
+            workspace_causality_fields.get("delivery_workspace_requirement") == "not_required"
+            and "delivery_workspace_requirement" not in effective_details
+        )
         if effective is not None:
             if observed is not None:
                 preserved_details = dict(effective_details)
@@ -427,7 +447,11 @@ def ensure_turn_heartbeat_settlement_receipt(
                     all(effective_details.get(k) == v for k, v in rebound_lease_fields.items())
                     and (task_lease_epoch is not None or "prepared_lease_epoch" not in effective_details)
                 )
-                binding_unchanged = lease_unchanged and not dispatch_fields
+                binding_unchanged = (
+                    lease_unchanged
+                    and not dispatch_fields
+                    and not causality_backfill_needed
+                )
                 if not semantic_replan_guard_scoped:
                     if binding_unchanged:
                         return effective
@@ -487,6 +511,10 @@ def ensure_turn_heartbeat_settlement_receipt(
             details.update(heartbeat_admission_next_action_details(
                 todo_id=identity.todo_id, agent_id=identity.agent_id, lane=agent_lane_at_admission,
             ))
+            if workspace_causality_fields:
+                details.update(workspace_causality_fields)
+        elif causality_backfill_needed:
+            details.update(workspace_causality_fields)
         if identity.todo_id is not None and (prepared_lease_required or task_lease_proof is not None):
             details["prepared_lease_required"] = True
         if rebound_lease_fields is not None:
