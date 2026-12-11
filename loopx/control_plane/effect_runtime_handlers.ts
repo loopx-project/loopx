@@ -870,6 +870,8 @@ export function createEffectRuntimeHandlers(
     ],
     ["settlement.turn_scoped_cli_plan", lazyHandler(() => import("./quota/settlement_plan.ts"),
       ({turnScopedCliSettlementPlanPayload}) => turnScopedCliSettlementPlanPayload)],
+    ["work_item.external_progress_review.evaluate", lazyHandler(() => import("./work_items/external_progress_review_policy.ts"),
+      ({evaluateExternalProgressReview}) => evaluateExternalProgressReview)],
     [
       "settlement.result_payload",
       (params) => settlementResultPayload(

@@ -195,3 +195,62 @@ def test_large_legal_receipt_batch_uses_the_existing_snapshot_transport(service)
     assert result['receipts'][0]['contract_revision'] == hashlib.sha256(
         b'contract-255'
     ).hexdigest()
+
+
+def test_assist_256_receipt_batch_evaluates_obligation_via_snapshot_transport(service):
+    from loopx.capabilities.progress_review.context import external_progress_review_context
+    from loopx.capabilities.progress_review.receipt import write_progress_review_receipt
+    from loopx.control_plane import effect_runtime
+    from loopx.control_plane.work_items.external_progress_review import (
+        external_progress_review_obligation,
+    )
+
+    _, runner = service
+    pinned_rev = hashlib.sha256(b'contract-pinned').hexdigest()
+    goal = {'id': runner.goal_id, 'control_plane': {'progress_review': {'mode': 'assist', 'contract_revision': pinned_rev}}}
+    binding = effect_runtime.effect_runtime_result('progress_review.criterion_basis', {
+        'requirements': None, 'acceptance': ['Synthetic 256-receipt assist criterion'],
+    })['binding']
+    files = [f'dir/{index:02d}/' + 'x' * 1_017 for index in range(32)]
+    runs = []
+    for index in range(256):
+        generated_at = (
+            datetime(2026, 9, 21, tzinfo=timezone.utc) + timedelta(seconds=index)
+        ).strftime('%Y-%m-%dT%H:%M:%SZ')
+        observed = receipt(
+            goal_id=runner.goal_id,
+            event_id=hashlib.sha256(f'assist-event-{index}'.encode()).hexdigest(),
+            evidence_id=hashlib.sha256(f'assist-evidence-{index}'.encode()).hexdigest(),
+            contract_revision=pinned_rev,
+            sequence=index,
+            evidence_scope={
+                'criterion_binding': binding,
+                'coverage': 'declared_file_net_change',
+                'files': files,
+            },
+        )
+        observed['run']['generated_at'] = generated_at
+        observed['run']['turn_instance_id'] = f'assist-turn-{index}'
+        write_progress_review_receipt(runner.root, runner.goal_id, observed)
+        runs.append({
+            'turn_instance_id': f'assist-turn-{index}',
+            'generated_at': generated_at,
+            'agent_id': observed['run']['agent_id'],
+            'classification': 'bounded_delivery',
+            'progress_observation': {
+                'schema_version': 'typed_progress_observation_v0',
+                'result_class': 'advanced',
+                'hypothesis_id': f'hypothesis-{index}',
+            },
+        })
+    ctx = external_progress_review_context(goal, runner.root)
+    assert ctx is not None and len(ctx['receipts']) == 256
+    obligation = external_progress_review_obligation(
+        list(reversed(runs)),
+        external_progress_review=ctx,
+        agent_id=runs[0]['agent_id'],
+        ack_recorded=lambda _r: False,
+        build_obligation=lambda triggers, **_kw: {'triggers': triggers},
+        agent_todos=None,
+    )
+    assert obligation is not None and obligation['triggers'][0]['kind'] == 'external_progress_review_drift'
