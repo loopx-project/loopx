@@ -4,8 +4,21 @@ import * as React from 'react';
 import { act, create, type ReactTestRenderer } from 'react-test-renderer';
 import { AcceptanceTreeAdaptiveCard, GoalAcceptance, UnifiedVerifyTreeExplorer } from '../src/components/GoalAcceptance.js';
 import { GoalDetails } from '../src/components/GoalDetails.js';
+import { LoopxGoalGroup } from '../src/components/LoopxGoalGroup.js';
+import type { Thread } from '../src/api.js';
 import { t } from '../src/i18n/index.js';
-import { criterionStates, displayStatus, parseContract, parseMountedVerifyTree, parseObservation, pickPreparedPlan, resolveAcceptanceTreeView, type Checks } from '../src/loopx/acceptance.js';
+import {
+  criterionStates,
+  displayStatus,
+  goalHasFirstScreenAcceptanceTree,
+  parseContract,
+  parseMountedVerifyTree,
+  parseObservation,
+  pickPreparedPlan,
+  resolveAcceptanceTreeView,
+  resolveThreadOverviewOpenState,
+  type Checks,
+} from '../src/loopx/acceptance.js';
 import type { LoopxGoal } from '../src/loopx/status.js';
 
 (globalThis as unknown as { React: typeof React }).React = React;
@@ -2336,6 +2349,205 @@ test('External CLI/host-driven unbound Goal renders Overview AcceptanceTree fall
     });
     assert.equal(posts.at(-1)!.action, 'resolve-tree-gate');
     assert.deepEqual(posts.at(-1)!.document, { decision: 'reject' });
+  } finally {
+    await act(async () => renderer?.unmount());
+    globalThis.fetch = saved;
+  }
+});
+
+test('first-screen AcceptanceTree covers partial-contract GoalDetails Overview, bound LoopxGoalGroup card, and zero-noise desktop overview auto-open', async () => {
+  const saved = globalThis.fetch;
+  let acceptanceGetCount = 0;
+  let currentContract: Record<string, unknown> = {};
+  const openedSections: string[] = [];
+
+  globalThis.fetch = (async (input: string | URL | Request) => {
+    const url = String(input);
+    if (url.includes('status.json')) {
+      return Response.json({
+        goal_filter: 'g-partial',
+        attention_queue: {
+          items: [{
+            goal_id: 'g-partial',
+            status: 'active',
+            user_todos: { items: [], total_count: 0, open_count: 0, done_count: 0 },
+            agent_todos: { items: [], total_count: 2, open_count: 1, done_count: 1 },
+          }],
+        },
+      });
+    }
+    if (url.includes('/api/actions')) return Response.json({ proposals: [] });
+    if (url.includes('/api/loopx/api/chat/goal-bar')) {
+      return new Response(JSON.stringify({
+        ok: true,
+        goal_bar: {
+          binding: { goal_id: 'g-bound', permission: 'workspace_auto' },
+          state: { title: 'F2 Multi-Hop CLI Retrieval', summary: 'P99 <= 15ms & RSS <= 256MB', todos_done: 1, todos_total: 2 },
+          freshness: 'fresh',
+          observed_at: '2026-12-12T00:00:00Z',
+        },
+      }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    }
+    if (url.includes('/api/loopx/api/chat/goal-acceptance')) {
+      acceptanceGetCount += 1;
+      const gid = new URL(url, 'http://localhost').searchParams.get('goal_id') ?? 'g-partial';
+      return new Response(JSON.stringify({
+        ok: true,
+        goal_id: gid,
+        provider_revision: 'sqlite:rev-10',
+        goal_acceptance_contract: currentContract,
+      }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    }
+    throw new Error(`unexpected url: ${url}`);
+  }) as typeof fetch;
+
+  let renderer: ReactTestRenderer | undefined;
+  try {
+    currentContract = { acceptance_tree: rawQuantitativeTree };
+
+    // Path 1A: Unbound GoalDetails Overview whose status carried a partial contract (`goal_objective` only -> non-null `contract` without `acceptanceTree`) MUST still fallback-read and render AcceptanceTreeAdaptiveCard!
+    const partialObs = parseObservation({
+      schema_version: 'goal_acceptance_observation_projection_v0',
+      goal_id: 'g-partial',
+      coverage: 'partial',
+      goal_acceptance_contract: { goal_objective: 'Maximize recall' },
+    });
+    assert.ok(partialObs?.contract);
+    assert.equal(partialObs?.contract?.acceptanceTree, undefined);
+    const partialGoal: LoopxGoal = {
+      goalId: 'g-partial',
+      parentId: null,
+      title: 'Partial Observation Goal',
+      objective: 'Maximize recall',
+      status: 'active',
+      activationState: 'active',
+      lifecyclePhase: null,
+      updatedAt: null,
+      agents: [],
+      acceptance: partialObs,
+    };
+    await act(async () => {
+      renderer = create(React.createElement(GoalDetails, {
+        token: 'tok',
+        goalId: 'g-partial',
+        goal: partialGoal,
+        threads: [],
+        directReader: true,
+        section: 'overview',
+        onBrowseFiles() {},
+      }));
+      await tick();
+      await tick();
+    });
+    assert.equal(acceptanceGetCount, 1);
+    assert.equal(renderer!.root.findAllByProps({ 'data-testid': 'acceptance-tree-card' }).length, 1);
+
+    // Path 1B: When `status` already inlines `acceptance_tree`, GoalDetails Overview renders synchronously with 0 extra `/goal-acceptance` fetches!
+    await act(async () => renderer!.unmount());
+    acceptanceGetCount = 0;
+    const inlineObs = parseObservation({
+      schema_version: 'goal_acceptance_observation_projection_v0',
+      goal_id: 'g-partial',
+      coverage: 'partial',
+      goal_acceptance_contract: { acceptance_tree: rawQuantitativeTree },
+    });
+    await act(async () => {
+      renderer = create(React.createElement(GoalDetails, {
+        token: 'tok',
+        goalId: 'g-partial',
+        goal: { ...partialGoal, acceptance: inlineObs },
+        threads: [],
+        directReader: true,
+        section: 'overview',
+        onBrowseFiles() {},
+      }));
+      await tick();
+      await tick();
+    });
+    assert.equal(acceptanceGetCount, 0);
+    assert.equal(renderer!.root.findAllByProps({ 'data-testid': 'acceptance-tree-card' }).length, 1);
+
+    // Path 2A: Bound `LoopxGoalGroup` on a `{}` legacy Goal stays 100% quiet (0 acceptance cards, 0 extra tabs)
+    await act(async () => renderer!.unmount());
+    currentContract = {};
+    const mkBoundThread = (goalId: string): Thread => ({
+      id: `thr-${goalId}`,
+      agent: 'codex',
+      title: 'Session',
+      cwd: '/tmp/proj',
+      createdAt: '2026-12-12T00:00:00Z',
+      updatedAt: '2026-12-12T00:00:00Z',
+      status: 'idle',
+      waiting: false,
+      loopx: { goalId, permission: 'workspace_auto' },
+      loopxInfo: { goalId, goalTitle: 'Bound Goal', missing: false },
+    } as unknown as Thread);
+
+    const plainBoundGoal: LoopxGoal = {
+      ...partialGoal,
+      goalId: 'g-plain',
+      acceptance: null,
+    };
+    await act(async () => {
+      renderer = create(React.createElement(LoopxGoalGroup, {
+        token: 'tok',
+        thread: mkBoundThread('g-plain'),
+        goal: plainBoundGoal,
+        onChanged() {},
+        onOpenSection: (sec) => openedSections.push(sec),
+      }));
+      await tick();
+      await tick();
+    });
+    assert.equal(renderer!.root.findAllByProps({ 'data-testid': 'acceptance-tree-card' }).length, 0);
+    assert.equal(renderer!.root.findAllByProps({ 'data-testid': 'goal-overview-open-acceptance' }).length, 0);
+    assert.equal(renderer!.root.findAllByProps({ 'data-testid': 'goal-overview-open-research' }).length, 0);
+
+    // Path 2B: Bound `LoopxGoalGroup` with AcceptanceTree renders compact climbing curve + 1-click Acceptance & Research buttons
+    await act(async () => renderer!.unmount());
+    const boundTreeObs = parseObservation({
+      schema_version: 'goal_acceptance_observation_projection_v0',
+      goal_id: 'g-bound',
+      coverage: 'partial',
+      goal_acceptance_contract: { acceptance_tree: rawQuantitativeTree },
+    });
+    const boundTreeGoal: LoopxGoal = {
+      ...partialGoal,
+      goalId: 'g-bound',
+      title: 'F2 Multi-Hop CLI Retrieval',
+      acceptance: boundTreeObs,
+    };
+    await act(async () => {
+      renderer = create(React.createElement(LoopxGoalGroup, {
+        token: 'tok',
+        thread: mkBoundThread('g-bound'),
+        goal: boundTreeGoal,
+        onChanged() {},
+        onOpenSection: (sec) => openedSections.push(sec),
+      }));
+      await tick();
+      await tick();
+    });
+    assert.equal(renderer!.root.findAllByProps({ 'data-testid': 'acceptance-tree-card' }).length, 1);
+    assert.equal(renderer!.root.findAllByType('svg').some(n => n.props.className === 'acceptance-tree-curve'), true);
+    renderer!.root.findByProps({ 'data-testid': 'goal-overview-open-acceptance' }).props.onClick();
+    renderer!.root.findByProps({ 'data-testid': 'goal-overview-open-research' }).props.onClick();
+    assert.deepEqual(openedSections, ['acceptance', 'research']);
+
+    // Path 2C: Desktop overview dock auto-open & manual dismiss rules
+    assert.equal(goalHasFirstScreenAcceptanceTree(null, null), false);
+    assert.equal(goalHasFirstScreenAcceptanceTree(plainBoundGoal, 'g-plain'), false);
+    assert.equal(goalHasFirstScreenAcceptanceTree(boundTreeGoal, 'g-bound'), true);
+
+    const dismissed = new Set<string>();
+    // Non-Goal chat or `{}` Goal stays closed when storedOpen is false
+    assert.equal(resolveThreadOverviewOpenState({ storedOpen: false, autoEligible: false, threadKey: 'local:chat-1', dismissedKeys: dismissed }), false);
+    // Bound Goal with AcceptanceTree auto-opens on desktop without mutating storedOpen
+    assert.equal(resolveThreadOverviewOpenState({ storedOpen: false, autoEligible: true, threadKey: 'local:thr-g-bound', dismissedKeys: dismissed }), true);
+    // Manual collapse on `local:thr-g-bound` is respected for that session while leaving sibling AcceptanceTree Goals eligible
+    dismissed.add('local:thr-g-bound');
+    assert.equal(resolveThreadOverviewOpenState({ storedOpen: false, autoEligible: true, threadKey: 'local:thr-g-bound', dismissedKeys: dismissed }), false);
+    assert.equal(resolveThreadOverviewOpenState({ storedOpen: false, autoEligible: true, threadKey: 'local:thr-g-other', dismissedKeys: dismissed }), true);
   } finally {
     await act(async () => renderer?.unmount());
     globalThis.fetch = saved;

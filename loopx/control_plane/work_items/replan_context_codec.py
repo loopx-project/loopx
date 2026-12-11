@@ -215,7 +215,12 @@ def goal_context_facts(status: Mapping[str, Any] | None, goal_id: str, acceptanc
                 metadata, _ = split_state_frontmatter(state)
                 objective = active_state_section_text(state, "Objective") or metadata.get("objective")
                 facts["active_state_objective"] = goal_text(objective)
-    if acceptance and (configured_checks(acceptance) is not None or acceptance.get("outcome_requirements") or acceptance.get("goal_objective")):
+    if acceptance and (
+        configured_checks(acceptance) is not None
+        or acceptance.get("outcome_requirements")
+        or acceptance.get("goal_objective")
+        or acceptance.get("acceptance_tree")
+    ):
         # This is the acceptance owner's public projection, including its scope.
         # It must never be mistaken for the whole Goal's original objective.
         # Default outcome review exists without executable checks. Carry its

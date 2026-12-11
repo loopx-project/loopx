@@ -230,6 +230,7 @@
 .goal-accept-gap { padding: 8px 0; border-top: 1px solid var(--border); }
 .acceptance-tree-card { display: grid; gap: 10px; margin: 12px 0; padding: 12px 14px; border: 1px solid var(--border); border-radius: var(--radius); background: var(--surface); min-width: 0; }
 .acceptance-tree-card.is-compact { margin: 8px 0; padding: 10px 12px; }
+.loopx-card .acceptance-tree-card.is-compact { margin: 6px 0 4px; padding: 8px 10px; }
 .acceptance-tree-bar { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
 .acceptance-tree-escalations { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
 .acceptance-tree-metric { display: grid; gap: 6px; padding-top: 6px; border-top: 1px solid var(--border); min-width: 0; }

@@ -138,6 +138,13 @@ import {
   type GoalsPageFilter,
 } from './loopx/goals-page';
 import { LoopxGoalGroup } from './components/LoopxGoalGroup';
+import {
+  goalHasFirstScreenAcceptanceTree,
+  readAcceptance,
+  resolveAcceptanceTreeView,
+  resolveThreadOverviewOpenState,
+  type AcceptanceTreeView,
+} from './loopx/acceptance';
 import { GoalDetailPanel } from './components/GoalDetailPanel';
 import { ControllerConversation, ControllerTurnNotice, resolveMainConversationGoalId, suppressOrdinaryActionSheet, useControllerTurn } from './loopx/controller-turn';
 import { drivenByApp } from './loopx/session';
@@ -2171,8 +2178,92 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
   const [stewardBoardLane, setStewardBoardLane] = useState<StewardBoardLaneId | null>(null);
   const [stewardBoardLaneSeq, setStewardBoardLaneSeq] = useState(0);
   const stewardBoardTriggerRef = useRef<HTMLElement | null>(null);
-  const activeOverviewOpen = onSteward ? stewardOverviewOpen : overviewOpen;
-  const setActiveOverviewOpen = onSteward ? setStewardOverviewOpen : setOverviewOpen;
+  const [liveGoalTreeByGoalId, setLiveGoalTreeByGoalId] = useState<ReadonlyMap<string, AcceptanceTreeView | null>>(() => new Map());
+  const recordLiveGoalTree = useCallback((gid: string, tree: AcceptanceTreeView | null) => {
+    setLiveGoalTreeByGoalId(prev => {
+      if (prev.has(gid) && prev.get(gid) === tree) return prev;
+      const next = new Map(prev);
+      next.set(gid, tree);
+      return next;
+    });
+  }, []);
+  useEffect(() => {
+    setLiveGoalTreeByGoalId(new Map());
+  }, [api, hostId]);
+  const selectedBoundGoalId =
+    !onSteward && !onPage && api && !api.demo && selected?.loopxInfo && !selected.loopxInfo.missing
+      ? selected.loopxInfo.goalId
+      : null;
+  const selectedLoopGoal = selectedBoundGoalId
+    ? loopxStatus?.goals.find(goal => goal.goalId === selectedBoundGoalId)
+    : undefined;
+  const selectedHasInlineNativeTree = Boolean(
+    selectedBoundGoalId
+      && selectedLoopGoal?.acceptance?.goalId === selectedBoundGoalId
+      && selectedLoopGoal.acceptance.contract?.acceptanceTree,
+  );
+  useEffect(() => {
+    if (!overviewDock || !token || !selectedBoundGoalId || selectedHasInlineNativeTree) return;
+    if (liveGoalTreeByGoalId.has(selectedBoundGoalId)) return;
+    let active = true;
+    const controller = new AbortController();
+    const targetGoalId = selectedBoundGoalId;
+    void readAcceptance(token, targetGoalId, controller.signal)
+      .then(readback => {
+        if (!active || controller.signal.aborted) return;
+        const treeView = readback.contract ? resolveAcceptanceTreeView(readback.contract) : null;
+        recordLiveGoalTree(targetGoalId, treeView);
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+      controller.abort();
+    };
+  }, [overviewDock, token, selectedBoundGoalId, selectedHasInlineNativeTree, liveGoalTreeByGoalId, recordLiveGoalTree]);
+  const selectedGoalHasAcceptanceTree = goalHasFirstScreenAcceptanceTree(
+    selectedLoopGoal,
+    selectedBoundGoalId,
+    liveGoalTreeByGoalId,
+  );
+  const currentThreadOverviewKey =
+    selected && !isOptimisticThreadId(selected.id) ? `${hostId ?? 'local'}:${selected.id}` : null;
+  const [dismissedAutoOverviewKeys, setDismissedAutoOverviewKeys] = useState<ReadonlySet<string>>(() => new Set());
+  const autoOverviewEligible = Boolean(
+    !onSteward && !onPage && overviewDock && currentThreadOverviewKey && selectedGoalHasAcceptanceTree,
+  );
+  const threadOverviewOpen = resolveThreadOverviewOpenState({
+    storedOpen: overviewOpen,
+    autoEligible: autoOverviewEligible,
+    threadKey: currentThreadOverviewKey,
+    dismissedKeys: dismissedAutoOverviewKeys,
+  });
+  const setThreadOverviewOpen = useCallback((next: boolean) => {
+    if (!next) {
+      setOverviewOpen(false);
+      if (currentThreadOverviewKey) {
+        setDismissedAutoOverviewKeys(prev => {
+          if (prev.has(currentThreadOverviewKey)) return prev;
+          const copy = new Set(prev);
+          copy.add(currentThreadOverviewKey);
+          return copy;
+        });
+      }
+      return;
+    }
+    if (currentThreadOverviewKey) {
+      setDismissedAutoOverviewKeys(prev => {
+        if (!prev.has(currentThreadOverviewKey)) return prev;
+        const copy = new Set(prev);
+        copy.delete(currentThreadOverviewKey);
+        return copy;
+      });
+    }
+    if (!autoOverviewEligible) {
+      setOverviewOpen(true);
+    }
+  }, [autoOverviewEligible, currentThreadOverviewKey, setOverviewOpen]);
+  const activeOverviewOpen = onSteward ? stewardOverviewOpen : threadOverviewOpen;
+  const setActiveOverviewOpen = onSteward ? setStewardOverviewOpen : setThreadOverviewOpen;
   const [overviewDetail, setOverviewDetail] = useState<{ api: Api; threadId: string; section: OverviewSection; returnToPreview: boolean } | null>(null);
   const [overviewSignal, setOverviewSignal] = useState(0);
   const [workerOverviewRequest, setWorkerOverviewRequest] = useState<Api | null>(null);
@@ -2226,7 +2317,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
   }, [api, selectedId, onPage, onSteward]);
   const closeOverviewDetail = () => {
     setOverviewDetail(null);
-    if (overviewDock && !activeOverviewDetail?.returnToPreview) setOverviewOpen(false);
+    if (overviewDock && !activeOverviewDetail?.returnToPreview) setThreadOverviewOpen(false);
     else if (!overviewDock && activeOverviewDetail?.returnToPreview) setOverviewSignal(signal => signal + 1);
   };
   /** A side panel takes the same edge as the overview, so the panel steps aside while one is open —
@@ -2926,7 +3017,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
       setThreadLink(null);
       if (target.threadId) {
         openThread(threads.find(thread => thread.id === target.threadId)!);
-        if (!goalId) setOverviewOpen(true);
+        if (!goalId) setThreadOverviewOpen(true);
       } else {
         setSelectedId(null); setView('steward'); setDrawer(false);
         if (!goalId) setStewardOverviewOpen(true);
@@ -4085,10 +4176,14 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
   ) : selected && !isOptimisticThreadId(selected.id) && api && (
     <ThreadOverview key={`${hostId ?? ''}:${selected.id}:${detail ?? 'preview'}`}
       detail={detail} onLoadingChange={setOverviewLoading}
+      goalExpanded={selectedGoalHasAcceptanceTree}
       onViewAll={(section, returnToPreview = true) => setOverviewDetail({ api, threadId: selected.id, section, returnToPreview })}
       api={api} threadId={selected.id} updatedAt={selected.updatedAt} active={selected.status === 'running'}
       team={overviewTeam} agents={agents} plan={topPlan} roots={threadRoots}
-      goal={selected.loopxInfo && !api.demo ? <LoopxGoalGroup token={token} thread={selected} goal={loopxStatus?.goals.find(goal => goal.goalId === selected.loopxInfo?.goalId)} attention={loopxStatus?.attention.find(item => item.goalId === selected.loopxInfo?.goalId)} onChanged={goalsChanged} detailOpen={activeGoalPanel?.threadId === selected.id && activeGoalPanel.goalId === selected.loopxInfo.goalId} onOpenDetail={() => {
+      goal={selected.loopxInfo && !api.demo ? <LoopxGoalGroup token={token} thread={selected} goal={loopxStatus?.goals.find(goal => goal.goalId === selected.loopxInfo?.goalId)} attention={loopxStatus?.attention.find(item => item.goalId === selected.loopxInfo?.goalId)} onChanged={goalsChanged} detailOpen={activeGoalPanel?.threadId === selected.id && activeGoalPanel.goalId === selected.loopxInfo.goalId} prefetchedTree={liveGoalTreeByGoalId.has(selected.loopxInfo.goalId) ? (liveGoalTreeByGoalId.get(selected.loopxInfo.goalId) ?? null) : undefined} onLiveTreeResolved={recordLiveGoalTree} onOpenSection={(section) => {
+        if (!persistent) close();
+        toggleGoalPanel({ threadId: selected.id, goalId: selected.loopxInfo!.goalId, section });
+      }} onOpenDetail={() => {
         if (!persistent) close();
         toggleGoalPanel({ threadId: selected.id, goalId: selected.loopxInfo!.goalId });
       }} /> : undefined}
@@ -4292,7 +4387,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
 
       {/* A conversation under way leans toward the middle of the screen, as in Codex; a new
           thread, and the pages, stay centred where they are. */}
-      <main className={`main${(selected || threadPending) && !onPage && hostUp && !compact ? ' lean' : ''}${overviewRoom || (activeOverviewDetail && overviewDock && overviewOpen && !dockOpen) ? ' overview-room' : ''}`} ref={mainRef}>
+      <main className={`main${(selected || threadPending) && !onPage && hostUp && !compact ? ' lean' : ''}${overviewRoom || (activeOverviewDetail && overviewDock && activeOverviewOpen && !dockOpen) ? ' overview-room' : ''}`} ref={mainRef}>
         {compact && selected && !listOpen && !onPage && hostUp && (
           <ThreadQuickSwitch threads={topLevelThreads} selectedId={selected.id} agents={agents} onSelect={pick} hostId={hostId} draftKeys={draftKeys} />
         )}
