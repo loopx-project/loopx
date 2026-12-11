@@ -61,7 +61,7 @@ export interface WorkerCloseout {
 }
 
 export interface TurnErrorClassification {
-  kind: 'transient' | 'usage_limit' | 'permanent';
+  kind: 'transient' | 'usage_limit' | 'auth_expired' | 'permanent';
   throttled: boolean;
   reason: string;
 }
@@ -111,7 +111,7 @@ export interface StewardTaskReviewRecord {
 
 export interface StewardSupervisionAlert {
   id: string;
-  alertKind: 'no_progress' | 'transient_exhausted' | 'permanent_error' | 'usage_limit';
+  alertKind: 'no_progress' | 'transient_exhausted' | 'permanent_error' | 'usage_limit' | 'auth_expired';
   threadId: string;
   threadTitle: string;
   turnId: string | null;
@@ -119,6 +119,22 @@ export interface StewardSupervisionAlert {
   detail: string | null;
   retryCount: number;
   detectedAt: string;
+  agentId?: string | null;
+  agentLabel?: string | null;
+  reloginMode?: 'wizard' | 'terminal' | null;
+}
+
+export interface StewardLoopStandingSupervision {
+  armedAt: string;
+  source: 'top_bar' | 'chat_input';
+}
+
+export interface StewardLoopSupervisionPolicy {
+  scopeKey: string;
+  enabled: boolean;
+  pausedReason: string | null;
+  standingIntent: StewardLoopStandingSupervision | null;
+  updatedAt: string | null;
 }
 
 export interface StewardFreeTextQuestionCard {
@@ -450,8 +466,11 @@ export function stripCloseoutFromText(text: string): string {
     .trim();
 }
 
+const AUTH_EXPIRED_RE =
+  /oauth.{0,32}(?:expired|revoked|invalid|required|re-?login|re-?auth)|(?:expired|revoked|invalid).{0,24}(?:oauth|refresh[_ -]?token|session|credentials?)|token.{0,24}(?:expired|revoked)|invalid_grant|auth[_ -]?expired|login[_ -]?required|not logged in|please run \/login|failed to authenticate|re-?(?:login|authenticate|authorize)|7[- ]?day.{0,24}(?:oauth|auth|token|login)/i;
+
 const PERMANENT_ERROR_RE =
-  /failed to authenticate|oauth token|invalid api key|not logged in|please run \/login|\bunauthorized\b|invalid_request_error|context_window_exceeded|prompt is too long|context length|model_not_found|selected model unavailable|request was aborted|compaction_sealed|\b(?:400|401|403|413)\b/i;
+  /invalid api key|\bunauthorized\b|invalid_request_error|context_window_exceeded|prompt is too long|context length|model_not_found|selected model unavailable|request was aborted|compaction_sealed|\b(?:400|401|403|413)\b/i;
 
 const USAGE_LIMIT_RE = /usage_limit|usage limit|plan_exhausted|quota exceeded|weekly limit|daily limit/i;
 
@@ -460,11 +479,15 @@ const TRANSIENT_ERROR_RE =
 
 /**
  * Rule-first turn error classification mirroring Persona Core:
- * permanent/auth errors always win over transient words; usage_limit never enters short backoff retry.
+ * OAuth/login expiry and permanent errors always win over transient words;
+ * auth_expired and usage_limit never enter short backoff retry.
  */
 export function classifyTurnError(errorText: string): TurnErrorClassification {
   const clean = (errorText ?? '').trim();
   if (!clean) return { kind: 'permanent', throttled: false, reason: 'empty_error' };
+  if (AUTH_EXPIRED_RE.test(clean)) {
+    return { kind: 'auth_expired', throttled: false, reason: clip(clean, 160) };
+  }
   if (PERMANENT_ERROR_RE.test(clean)) {
     return { kind: 'permanent', throttled: false, reason: clip(clean, 160) };
   }
@@ -1121,6 +1144,8 @@ export class StewardSupervisionService {
         scope_key TEXT PRIMARY KEY,
         auto_grant INTEGER NOT NULL DEFAULT 1,
         paused_reason TEXT,
+        standing_armed_at TEXT,
+        standing_source TEXT,
         updated_at TEXT NOT NULL
       );
 
@@ -1135,6 +1160,14 @@ export class StewardSupervisionService {
     );
     for (const column of ['dismissed_at', 'dismiss_reason']) {
       if (!columns.has(column)) this.opts.store.db.exec(`ALTER TABLE steward_task_supervision ADD COLUMN ${column} TEXT`);
+    }
+    const policyColumns = new Set(
+      (this.opts.store.db.prepare('PRAGMA table_info(steward_loop_supervision_policy)').all() as Array<{ name: string }>).map(c => c.name),
+    );
+    for (const column of ['standing_armed_at', 'standing_source']) {
+      if (!policyColumns.has(column)) {
+        this.opts.store.db.exec(`ALTER TABLE steward_loop_supervision_policy ADD COLUMN ${column} TEXT`);
+      }
     }
   }
 
@@ -1415,23 +1448,65 @@ export class StewardSupervisionService {
     return null;
   }
 
-  /** True when the owner explicitly paused/revoked automatic supervision for this loop. */
-  isLoopAutoSupervisionPaused(scope: { goalId?: string | null; parentThreadId?: string | null }): boolean {
+  /** Read the persisted per-loop supervision policy including pause reason and server-backed standing intent. */
+  getLoopSupervisionPolicy(scope: { goalId?: string | null; parentThreadId?: string | null }): StewardLoopSupervisionPolicy | null {
     const key = this.loopPolicyKey(scope);
-    if (!key) return false;
+    if (!key) return null;
     const row = this.opts.store.db
-      .prepare(`SELECT auto_grant FROM steward_loop_supervision_policy WHERE scope_key = ?`)
-      .get(key) as { auto_grant: number } | undefined;
-    return row?.auto_grant === 0;
+      .prepare(
+        `SELECT scope_key, auto_grant, paused_reason, standing_armed_at, standing_source, updated_at
+         FROM steward_loop_supervision_policy
+         WHERE scope_key = ?`,
+      )
+      .get(key) as
+      | {
+          scope_key: string;
+          auto_grant: number;
+          paused_reason: string | null;
+          standing_armed_at: string | null;
+          standing_source: string | null;
+          updated_at: string;
+        }
+      | undefined;
+    if (!row) {
+      return {
+        scopeKey: key,
+        enabled: true,
+        pausedReason: null,
+        standingIntent: null,
+        updatedAt: null,
+      };
+    }
+    const standingIntent: StewardLoopStandingSupervision | null = row.standing_armed_at
+      ? {
+          armedAt: row.standing_armed_at,
+          source: row.standing_source === 'chat_input' ? 'chat_input' : 'top_bar',
+        }
+      : null;
+    return {
+      scopeKey: row.scope_key,
+      enabled: row.auto_grant !== 0,
+      pausedReason: row.auto_grant === 0 ? (row.paused_reason ?? 'paused_by_owner') : null,
+      standingIntent,
+      updatedAt: row.updated_at,
+    };
   }
 
-  /** Persist per-loop opt-out (`enabled: false`) or resume (`enabled: true`) for automatic dispatch grants. */
+  /** True when the owner or an auth/quota fence paused automatic supervision for this loop. */
+  isLoopAutoSupervisionPaused(scope: { goalId?: string | null; parentThreadId?: string | null }): boolean {
+    const policy = this.getLoopSupervisionPolicy(scope);
+    return policy ? !policy.enabled : false;
+  }
+
+  /** Persist per-loop opt-out (`enabled: false`) or armed standing supervision (`enabled: true`). */
   setLoopAutoSupervision(opts: {
     goalId?: string | null;
     parentThreadId?: string | null;
     enabled: boolean;
     reason?: string;
-  }): { scopeKey: string; enabled: boolean; pausedReason: string | null; updatedAt: string } {
+    source?: 'top_bar' | 'chat_input';
+    preserveStandingIntent?: boolean;
+  }): StewardLoopSupervisionPolicy {
     const resolved = this.opts.dispatch.resolveMainScope({
       goalId: opts.goalId,
       parentThreadId: opts.parentThreadId,
@@ -1440,16 +1515,28 @@ export class StewardSupervisionService {
     if (!scopeKey) throw new HttpError(400, 'loop_scope_required');
     const nowIso = new Date(this.now()).toISOString();
     const pausedReason = opts.enabled ? null : (opts.reason?.trim() || 'paused_by_owner');
+    const existing = this.getLoopSupervisionPolicy(resolved);
+    let standingArmedAt: string | null = null;
+    let standingSource: 'top_bar' | 'chat_input' | null = null;
+    if (opts.enabled) {
+      standingArmedAt = nowIso;
+      standingSource = opts.source === 'chat_input' ? 'chat_input' : 'top_bar';
+    } else if (opts.preserveStandingIntent && existing?.standingIntent) {
+      standingArmedAt = existing.standingIntent.armedAt;
+      standingSource = existing.standingIntent.source;
+    }
     this.opts.store.db
       .prepare(
-        `INSERT INTO steward_loop_supervision_policy (scope_key, auto_grant, paused_reason, updated_at)
-         VALUES (?, ?, ?, ?)
+        `INSERT INTO steward_loop_supervision_policy (scope_key, auto_grant, paused_reason, standing_armed_at, standing_source, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?)
          ON CONFLICT(scope_key) DO UPDATE SET
            auto_grant = excluded.auto_grant,
            paused_reason = excluded.paused_reason,
+           standing_armed_at = excluded.standing_armed_at,
+           standing_source = excluded.standing_source,
            updated_at = excluded.updated_at`,
       )
-      .run(scopeKey, opts.enabled ? 1 : 0, pausedReason, nowIso);
+      .run(scopeKey, opts.enabled ? 1 : 0, pausedReason, standingArmedAt, standingSource, nowIso);
     this.logEvent(
       opts.enabled ? 'loop_supervision_resumed' : 'loop_supervision_paused',
       opts.enabled
@@ -1457,7 +1544,94 @@ export class StewardSupervisionService {
         : `Paused automatic loop supervision (${scopeKey}, ${pausedReason})`,
       { threadId: resolved.parentThreadId },
     );
-    return { scopeKey, enabled: opts.enabled, pausedReason, updatedAt: nowIso };
+    return {
+      scopeKey,
+      enabled: opts.enabled,
+      pausedReason,
+      standingIntent: standingArmedAt
+        ? { armedAt: standingArmedAt, source: standingSource ?? 'top_bar' }
+        : null,
+      updatedAt: nowIso,
+    };
+  }
+
+  /** Clear pending scheduled retries on sibling threads using the same agent when auth or quota fails. */
+  private clearPendingRetriesForAgent(agentId: string, exceptThreadId: string, checkedAt: string): number {
+    if (!agentId) return 0;
+    const rows = this.opts.store.db
+      .prepare(`SELECT * FROM steward_supervision_state WHERE next_retry_at IS NOT NULL`)
+      .all() as unknown as SupervisionStateRow[];
+    let cleared = 0;
+    for (const row of rows) {
+      if (row.thread_id === exceptThreadId) continue;
+      const thread = this.opts.store.getThread(row.thread_id);
+      if (!thread || thread.agent !== agentId) continue;
+      row.next_retry_at = null;
+      row.updated_at = checkedAt;
+      this.upsertState(row);
+      cleared += 1;
+    }
+    return cleared;
+  }
+
+  /** Reconcile server-persisted standing supervision intents for loops even when no browser tab is open. */
+  private reconcileStandingLoopSupervision(): number {
+    if (!this.isEnabled()) return 0;
+    const rows = this.opts.store.db
+      .prepare(
+        `SELECT scope_key, standing_armed_at
+         FROM steward_loop_supervision_policy
+         WHERE auto_grant = 1 AND standing_armed_at IS NOT NULL`,
+      )
+      .all() as Array<{ scope_key: string; standing_armed_at: string }>;
+    if (rows.length === 0) return 0;
+    const armedByScope = new Map(rows.map((row) => [row.scope_key, row.standing_armed_at]));
+    const tasks = this.opts.dispatch.listTasks({ limit: 200 });
+    let granted = 0;
+    for (const task of tasks) {
+      if (task.returnRoute?.channel !== 'main_conversation') continue;
+      if (task.supervisionFenced || task.promotedGoalId !== null) continue;
+      if (
+        task.status === 'cancelled' ||
+        task.status === 'completed' ||
+        task.status === 'awaiting_approval' ||
+        task.status === 'user_intervened'
+      ) {
+        continue;
+      }
+      const scopeKey = this.loopPolicyKey({
+        goalId: task.returnRoute.goalId ?? null,
+        parentThreadId: task.returnRoute.parentThreadId ?? task.returnRoute.originId ?? null,
+      });
+      if (!scopeKey) continue;
+      const armedAt = armedByScope.get(scopeKey);
+      if (!armedAt) continue;
+      const existingGrant = this.getTaskGrant(task.id);
+      if (existingGrant) {
+        if (existingGrant.revokedAt === null) continue;
+        // Respect any explicit per-task revocation recorded at or after the standing intent was armed.
+        const revokedMs = Date.parse(existingGrant.revokedAt);
+        const armedMs = Date.parse(armedAt);
+        if (
+          (Number.isFinite(revokedMs) && Number.isFinite(armedMs) && revokedMs >= armedMs) ||
+          existingGrant.revokedAt >= armedAt
+        ) {
+          continue;
+        }
+      }
+      const scopeCwd = canonicalDir(task.resolvedCwd);
+      if (!isWithinWorkdirs(scopeCwd, this.opts.manager.allowedWorkdirs)) continue;
+      const actions: StewardSupervisionAction[] = task.readonly
+        ? ['retry', 'continue']
+        : [...DEFAULT_SUPERVISION_GRANT_ACTIONS];
+      try {
+        this.grantTaskSupervision(task.id, { actions, scopeCwd });
+        granted += 1;
+      } catch {
+        // Ignore transient or ineligible tasks; next tick retries cleanly.
+      }
+    }
+    return granted;
   }
 
   /**
@@ -1515,11 +1689,13 @@ export class StewardSupervisionService {
       if (scopeKey) {
         this.opts.store.db
           .prepare(
-            `INSERT INTO steward_loop_supervision_policy (scope_key, auto_grant, paused_reason, updated_at)
-             VALUES (?, 0, ?, ?)
+            `INSERT INTO steward_loop_supervision_policy (scope_key, auto_grant, paused_reason, standing_armed_at, standing_source, updated_at)
+             VALUES (?, 0, ?, NULL, NULL, ?)
              ON CONFLICT(scope_key) DO UPDATE SET
                auto_grant = 0,
                paused_reason = excluded.paused_reason,
+               standing_armed_at = NULL,
+               standing_source = NULL,
                updated_at = excluded.updated_at`,
           )
           .run(scopeKey, revokedReason, nowIso);
@@ -1740,6 +1916,21 @@ export class StewardSupervisionService {
         .filter((t) => !this.isInternalThread(t));
       const threadMap = new Map(threads.map((t) => [t.id, t]));
 
+      // 0. Reconcile server-persisted standing loop supervision intents before firing retries/scans.
+      this.reconcileStandingLoopSupervision();
+
+      // Track agents currently fenced by an active auth_expired or usage_limit alert so sibling
+      // threads on the same agent never fire or re-schedule retries while auth/quota is broken.
+      const fencedAgents = new Set<string>();
+      for (const activeAlert of this.getActiveAlerts()) {
+        if (
+          (activeAlert.alertKind === 'auth_expired' || activeAlert.alertKind === 'usage_limit') &&
+          activeAlert.agentId
+        ) {
+          fencedAgents.add(activeAlert.agentId);
+        }
+      }
+
       // 1. Fire any due transient continuations ONLY when global switch and per-task grant still admit `retry`.
       const retriedThreadIds = new Set<string>();
       const dueRows = this.opts.store.db
@@ -1748,7 +1939,7 @@ export class StewardSupervisionService {
       for (const row of dueRows) {
         const thread = threadMap.get(row.thread_id);
         const admitted = thread ? this.checkAutomaticEffectAdmission(thread, 'retry') : null;
-        if (!thread || !admitted) {
+        if (!thread || !admitted || fencedAgents.has(thread.agent)) {
           row.next_retry_at = null;
           row.updated_at = checkedAt;
           this.upsertState(row);
@@ -1891,6 +2082,14 @@ export class StewardSupervisionService {
           state.last_error = cls.reason;
 
           if (cls.kind === 'transient') {
+            if (fencedAgents.has(thread.agent)) {
+              if (state.next_retry_at !== null) {
+                state.next_retry_at = null;
+                state.updated_at = checkedAt;
+                this.upsertState(state);
+              }
+              continue;
+            }
             if (state.retry_count < MAX_TRANSIENT_RETRIES) {
               if (!state.next_retry_at && (!sameFailedTurn || state.alert_kind === null)) {
                 const delayMs = computeTransientRetryDelayMs(state.retry_count, cls.throttled);
@@ -1933,19 +2132,56 @@ export class StewardSupervisionService {
               });
             }
           } else {
-            const alertKind = cls.kind === 'usage_limit' ? 'usage_limit' : 'permanent_error';
+            const alertKind =
+              cls.kind === 'auth_expired'
+                ? 'auth_expired'
+                : cls.kind === 'usage_limit'
+                  ? 'usage_limit'
+                  : 'permanent_error';
             state.next_retry_at = null;
+            if (alertKind === 'auth_expired' || alertKind === 'usage_limit') {
+              fencedAgents.add(thread.agent);
+              this.clearPendingRetriesForAgent(thread.agent, thread.id, checkedAt);
+            }
             if (state.alert_dismissed_turn_id !== latestTurnId && state.alert_kind !== alertKind) {
               state.alert_kind = alertKind;
               state.alert_turn_id = latestTurnId;
               state.alert_summary =
-                alertKind === 'usage_limit'
-                  ? '模型订阅额度已触顶，暂停自动续跑，等待额度重置或切换模型'
-                  : `模型/认证错误无法自动续跑：${cls.reason}`;
+                alertKind === 'auth_expired'
+                  ? '账号登录或 OAuth 授权已失效，已暂停自动续跑与督办，请重新登录后恢复'
+                  : alertKind === 'usage_limit'
+                    ? '模型订阅额度已触顶，已暂停自动续跑与督办，等待额度重置或切换模型'
+                    : `模型/认证错误无法自动续跑：${cls.reason}`;
               state.alert_detail = cls.reason;
               state.updated_at = checkedAt;
               this.upsertState(state);
-              this.logEvent(alertKind, state.alert_summary, { threadId: thread.id, turnId: latestTurnId });
+              this.logEvent(alertKind, state.alert_summary, {
+                taskId: admitted.task.id,
+                threadId: thread.id,
+                turnId: latestTurnId,
+              });
+              if (
+                (alertKind === 'auth_expired' || alertKind === 'usage_limit') &&
+                admitted.task.returnRoute?.channel === 'main_conversation'
+              ) {
+                const loopScope = {
+                  goalId: admitted.task.returnRoute.goalId ?? null,
+                  parentThreadId: admitted.task.returnRoute.parentThreadId ?? admitted.task.returnRoute.originId ?? null,
+                };
+                const existingPolicy = this.getLoopSupervisionPolicy(loopScope);
+                if (!existingPolicy || existingPolicy.enabled) {
+                  try {
+                    this.setLoopAutoSupervision({
+                      ...loopScope,
+                      enabled: false,
+                      reason: alertKind,
+                      preserveStandingIntent: true,
+                    });
+                  } catch {
+                    // Best-effort loop pause fence when scope cannot be resolved.
+                  }
+                }
+              }
               const haltedSiblings =
                 alertKind === 'permanent_error' && admitted.task.planId
                   ? this.opts.dispatch.tripPlanStopLoss(admitted.task.planId, admitted.task.id, cls.reason)
@@ -2752,10 +2988,14 @@ export class StewardSupervisionService {
     return { threadId, dismissed: true };
   }
 
-  dismissAlert(threadIdRaw: string): { threadId: string; dismissed: boolean } {
+  dismissAlert(
+    threadIdRaw: string,
+    opts: { resumeAuthFence?: boolean } = {},
+  ): { threadId: string; dismissed: boolean; resumedLoopScopeKey?: string | null } {
     const threadId = (threadIdRaw ?? '').trim();
     const state = this.getState(threadId);
     if (!state || !state.alert_kind) throw new HttpError(404, 'supervision_alert_not_found');
+    const previousKind = state.alert_kind;
     state.alert_dismissed_turn_id = state.alert_turn_id ?? state.last_turn_id;
     state.alert_kind = null;
     state.alert_turn_id = null;
@@ -2763,7 +3003,36 @@ export class StewardSupervisionService {
     state.alert_detail = null;
     state.updated_at = new Date(this.now()).toISOString();
     this.upsertState(state);
-    return { threadId, dismissed: true };
+
+    let resumedLoopScopeKey: string | null = null;
+    if (opts.resumeAuthFence && (previousKind === 'auth_expired' || previousKind === 'usage_limit')) {
+      const task = this.opts.dispatch.latestTaskForThread(threadId);
+      if (task?.returnRoute?.channel === 'main_conversation') {
+        const loopScope = {
+          goalId: task.returnRoute.goalId ?? null,
+          parentThreadId: task.returnRoute.parentThreadId ?? task.returnRoute.originId ?? null,
+        };
+        const policy = this.getLoopSupervisionPolicy(loopScope);
+        // Only lift a fence automatically created by the matching auth/quota error; never override an owner revoke.
+        if (policy && !policy.enabled && policy.pausedReason === previousKind) {
+          const nowIso = new Date(this.now()).toISOString();
+          this.opts.store.db
+            .prepare(
+              `UPDATE steward_loop_supervision_policy
+               SET auto_grant = 1, paused_reason = NULL, updated_at = ?
+               WHERE scope_key = ?`,
+            )
+            .run(nowIso, policy.scopeKey);
+          this.logEvent(
+            'loop_supervision_resumed',
+            `账号恢复后已解除 ${previousKind} 暂停围栏（${policy.scopeKey}）`,
+            { taskId: task.id, threadId },
+          );
+          resumedLoopScopeKey = policy.scopeKey;
+        }
+      }
+    }
+    return { threadId, dismissed: true, ...(resumedLoopScopeKey ? { resumedLoopScopeKey } : {}) };
   }
 
   /** Shared read/automatic-effect exit rule; dismissal never means acceptance. */
@@ -2914,6 +3183,10 @@ export class StewardSupervisionService {
       if (this.opts.dispatch.isThreadFenced(row.thread_id)) continue;
       const thread = this.opts.store.getThread(row.thread_id);
       if (!thread || thread.doneAt || thread.archivedAt) continue;
+      const loginInfo =
+        typeof this.opts.manager.agentLoginInfo === 'function'
+          ? this.opts.manager.agentLoginInfo(thread.agent)
+          : null;
       out.push({
         id: `alert:${row.thread_id}:${row.alert_turn_id ?? 'cur'}`,
         alertKind: row.alert_kind as StewardSupervisionAlert['alertKind'],
@@ -2924,6 +3197,9 @@ export class StewardSupervisionService {
         detail: row.alert_detail,
         retryCount: row.retry_count,
         detectedAt: row.updated_at,
+        agentId: thread.agent,
+        agentLabel: loginInfo?.label ?? thread.agent,
+        reloginMode: loginInfo?.login ?? null,
       });
     }
     return out;
