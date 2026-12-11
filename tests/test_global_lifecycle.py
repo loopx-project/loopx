@@ -1000,3 +1000,114 @@ def test_long_goal_ids_sharing_a_display_prefix_keep_their_identity(
     )
     ids = [goal_id for phase in unfiltered["phases"] for goal_id in phase["goal_ids"]]
     assert sorted(ids) == sorted([registered, other])
+
+
+def test_global_lifecycle_cli_sorts_unicode_goal_ids_by_code_point_across_limits(
+    tmp_path: Path,
+) -> None:
+    import subprocess
+    import sys
+
+    from tests.control_plane.canonical_authority_fixture import (
+        initialize_canonical_authority,
+    )
+    from loopx.control_plane.coordination.authority_source_capture import (
+        build_todo_runtime_shadow_projection,
+    )
+
+    bmp_goal = "目標﨑"  # U+FA11 < U+20BB7
+    supp_goal = "目標𠮷"  # U+20BB7
+    runtime = tmp_path / "runtime"
+    registry = tmp_path / "project" / ".loopx" / "registry.json"
+    registry.parent.mkdir(parents=True, exist_ok=True)
+    global_registry = runtime / "registry.global.json"
+    goals_meta = []
+    # Register supplementary-character goal first to verify sort determines order, not input order.
+    for idx, gid in enumerate((supp_goal, bmp_goal)):
+        g_proj = tmp_path / f"proj_{idx}"
+        g_state = g_proj / "ACTIVE_GOAL_STATE.md"
+        g_state.parent.mkdir(parents=True, exist_ok=True)
+        g_state.write_text(f"# {gid}\n", encoding="utf-8")
+        goals_meta.append(
+            {
+                "id": gid,
+                "project": str(g_proj),
+                "repo": f"example/unicode-lifecycle-{idx}",
+                "domain": "ops",
+                "state_file": str(g_state),
+                "adapter": {"kind": "read_only_project_map_v0"},
+                "coordination": {"registered_agents": ["agent-a"]},
+            }
+        )
+        initialize_canonical_authority(
+            runtime,
+            gid,
+            build_todo_runtime_shadow_projection(goal_id=gid, todos=[]),
+            state_path=g_state,
+            provider="sqlite",
+        )
+        runs_dir = runtime / "goals" / gid / "runs"
+        runs_dir.mkdir(parents=True, exist_ok=True)
+        (runs_dir / "index.jsonl").write_text(
+            json.dumps(
+                {
+                    "goal_id": gid,
+                    "agent_id": "agent-a",
+                    "generated_at": "2026-12-11T00:00:00Z",
+                    "classification": "validated_progress",
+                }
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+    registry.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "common_runtime_root": str(runtime),
+                "goals": goals_meta,
+            },
+            ensure_ascii=False,
+            indent=2,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    global_registry.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "common_runtime_root": str(runtime),
+                "goals": goals_meta,
+            },
+            ensure_ascii=False,
+            indent=2,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    for limit, expected_ids in ((1, [bmp_goal]), (2, [bmp_goal, supp_goal])):
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "loopx.cli",
+                "--format",
+                "json",
+                "--registry",
+                str(registry),
+                "--runtime-root",
+                str(runtime),
+                "global-lifecycle",
+                "--limit",
+                str(limit),
+            ],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=False,
+        )
+        assert proc.returncode == 0, proc.stderr
+        board = json.loads(proc.stdout)
+        assert [row["goal_id"] for row in board["goals"]] == expected_ids

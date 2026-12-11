@@ -112,3 +112,43 @@ test("projectGlobalGoalLifecycleBoard aggregates rollups, gaps, agent/phase filt
     [PHASE_WAITING_OWNER, PHASE_QUALIFYING],
   );
 });
+
+test("projectGlobalGoalLifecycleBoard sorts same-phase Goal IDs by Unicode code point", () => {
+  const bmpId = "目標﨑"; // ends with U+FA11 (64017)
+  const suppId = "目標𠮷"; // ends with U+20BB7 (134071), UTF-16 high surrogate 0xD842
+  const makeProj = (goalId: string) =>
+    projectGoalArtifactLifecycle({
+      goal_id: goalId,
+      goal: {status: "active"},
+      agent_todo_summary: {open_count: 1},
+      history: {latest_runs: []},
+      observation: {guards: []},
+      work_observation: {lane: "advancement", next_action: "Work", must_attempt: true},
+      acceptance_gaps: [],
+      agent_id: "agent-a",
+    });
+
+  const goalsInput = [
+    {id: suppId, status: "active", coordination: {registered_agents: ["agent-a"]}, artifact_lifecycle: makeProj(suppId)},
+    {id: bmpId, status: "active", coordination: {registered_agents: ["agent-a"]}, artifact_lifecycle: makeProj(bmpId)},
+  ];
+
+  const pageOne = projectGlobalGoalLifecycleBoard({
+    status_payload: {run_history: {goals: goalsInput}},
+    limit: 1,
+    member_goal_ids: [bmpId, suppId],
+  });
+  const pageTwo = projectGlobalGoalLifecycleBoard({
+    status_payload: {run_history: {goals: goalsInput}},
+    limit: 2,
+    member_goal_ids: [bmpId, suppId],
+  });
+  assert.deepEqual(
+    (pageOne.goals as Array<Record<string, unknown>>).map((g) => g.goal_id),
+    [bmpId],
+  );
+  assert.deepEqual(
+    (pageTwo.goals as Array<Record<string, unknown>>).map((g) => g.goal_id),
+    [bmpId, suppId],
+  );
+});
