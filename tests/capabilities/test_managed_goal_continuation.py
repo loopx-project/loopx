@@ -515,5 +515,10 @@ def test_material_review_bounded_recovery_escalates_after_exhaustion():
     turns[f"managed.{base_op}.recovery.2"] = failed_turn
     assert continuation._resolve_material_review_operation_id(store, "s1", page_ref) == f"{base_op}.recovery.3"
     turns[f"managed.{base_op}.recovery.3"] = failed_turn
-    with pytest.raises(RuntimeError, match="exhausted bounded recovery attempts"):
+    with pytest.raises(
+        continuation.MaterialReviewRecoveryExhaustedError,
+        match="exhausted bounded recovery attempts",
+    ) as exc_info:
         continuation._resolve_material_review_operation_id(store, "s1", page_ref)
+    assert exc_info.value.error_code == continuation.MATERIAL_REVIEW_RECOVERY_EXHAUSTED_ERROR_CODE
+    assert exc_info.value.page_ref == page_ref

@@ -45,6 +45,23 @@ _NON_EXECUTABLE_SUMMARY_LANES = (
 )
 _IDLE_MATERIAL_REVIEW_ACTIONS = frozenset({"terminal_no_followup", "monitor_quiet_skip"})
 MAX_MATERIAL_REVIEW_RECOVERY_ATTEMPTS = 3
+MATERIAL_REVIEW_RECOVERY_EXHAUSTED_ERROR_CODE = "material_review_recovery_exhausted"
+
+
+class MaterialReviewRecoveryExhaustedError(RuntimeError):
+    """Raised when bounded material-review recovery attempts exhaust without ACK."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        page_ref: str,
+        recovery_message_id: str | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.error_code = MATERIAL_REVIEW_RECOVERY_EXHAUSTED_ERROR_CODE
+        self.page_ref = page_ref
+        self.recovery_message_id = recovery_message_id
 
 
 def _should_run_guard(
@@ -126,10 +143,108 @@ def _resolve_material_review_operation_id(
         latest, attempt=MAX_MATERIAL_REVIEW_RECOVERY_ATTEMPTS + 1, now=now
     ):
         return None
-    raise RuntimeError(
+    raise MaterialReviewRecoveryExhaustedError(
         "operator inbox material review page exhausted bounded recovery attempts without settlement; "
-        "inspect existing inbox receipts and complete ACK manually"
+        "inspect existing inbox receipts and complete ACK manually",
+        page_ref=page_ref,
     )
+
+
+def _material_review_recovery_notice_id(page_ref: str) -> str:
+    return "material_review_recovery_exhausted." + hashlib.sha256(page_ref.encode()).hexdigest()[:24]
+
+
+def _record_material_review_recovery_exhausted_notice(
+    service: Any,
+    actor: dict[str, Any],
+    *,
+    session: str,
+    page_ref: str,
+    drain_limit: int = 20,
+) -> str | None:
+    """Project an idempotent, operator-readable ACK recovery notice into session history."""
+    store = getattr(service, "store", None)
+    if store is None or not callable(getattr(store, "append_message", None)):
+        return None
+    notice_id = _material_review_recovery_notice_id(page_ref)
+    messages_fn = getattr(store, "messages", None)
+    if callable(messages_fn):
+        try:
+            for existing in messages_fn(session):
+                if isinstance(existing, dict) and existing.get("message_id") == notice_id:
+                    return notice_id
+        except (OSError, ValueError):
+            pass
+    goal_id = str(actor.get("goal_id") or "").strip()
+    agent_id = str(actor.get("agent_id") or "").strip()
+    receipt_rows: list[str] = []
+    pending_ids: list[str] = []
+    controller = getattr(service, "controller", None)
+    if controller is not None and getattr(controller, "registry_path", None) is not None and goal_id:
+        try:
+            from ...cli_commands.lark_inbox import (
+                material_review_page,
+                material_review_page_existing_receipts,
+                resolve_goal_lark_inbox_scope,
+            )
+
+            registry_path, _ = native_goal_source(controller, goal_id)
+            inbox_project, inbox_config = resolve_goal_lark_inbox_scope(
+                registry_path=registry_path,
+                goal_id=goal_id,
+                agent_id=agent_id,
+            )
+            if inbox_config:
+                page = material_review_page(
+                    project=inbox_project,
+                    config_path=inbox_config,
+                    limit=max(1, min(int(drain_limit), 100)),
+                    expected=page_ref,
+                )
+                for item in page.get("items") or []:
+                    if isinstance(item, dict) and item.get("message_id"):
+                        pending_ids.append(str(item["message_id"]))
+                existing_receipts = material_review_page_existing_receipts(
+                    project=inbox_project,
+                    config_path=inbox_config,
+                    page=page,
+                )
+                for row in existing_receipts:
+                    if isinstance(row, dict) and row.get("message_id") and not row.get("acknowledged"):
+                        receipt_rows.append(f"{row['message_id']} ({row.get('receipt_kind') or 'verified'})")
+        except (OSError, ValueError):
+            pass
+    lines = [
+        f"Blocked (`{MATERIAL_REVIEW_RECOVERY_EXHAUSTED_ERROR_CODE}`): bounded operator-inbox material review "
+        f"recovery exhausted ({MAX_MATERIAL_REVIEW_RECOVERY_ATTEMPTS} retries) without ACK settlement.",
+        f"- Original page ref: `{page_ref}`",
+    ]
+    if receipt_rows:
+        lines.append(
+            "- Existing verified receipts awaiting ACK only (do NOT re-send duplicate replies): "
+            + ", ".join(receipt_rows)
+        )
+    elif pending_ids:
+        lines.append("- Pending message IDs on original page: " + ", ".join(pending_ids))
+    if goal_id and agent_id:
+        lines.append(
+            f"- Authorized readback: `loopx lark-inbox drain --goal-id {goal_id} --agent-id {agent_id} "
+            f"--expect-material-page {page_ref}`"
+        )
+        ack_ids = pending_ids or ["<message_id>"]
+        ack_flags = " ".join(f"--message-id {mid}" for mid in ack_ids)
+        lines.append(
+            f"- Authorized ACK after verifying existing receipts (no duplicate reply): "
+            f"`loopx lark-inbox ack --goal-id {goal_id} --agent-id {agent_id} {ack_flags} --execute`"
+        )
+    store.append_message(
+        session,
+        role="agent",
+        text="\n".join(lines),
+        origin="native_loopx",
+        message_id=notice_id,
+    )
+    return notice_id
 
 
 def _submit_idle_material_review(
@@ -151,10 +266,24 @@ def _submit_idle_material_review(
         return None
     if guard.get("should_run") is not True or guard.get("effective_action") != "operator_inbox_material_review_due":
         return None
-    page_ref = (guard.get("work_lane_contract") or {}).get("material_review_page_ref")
+    lane = guard.get("work_lane_contract") or {}
+    page_ref = lane.get("material_review_page_ref")
     if not isinstance(page_ref, str) or not page_ref:
         return None
-    operation = _resolve_material_review_operation_id(service.store, session, page_ref)
+    raw_limit = lane.get("drain_limit")
+    drain_limit = raw_limit if isinstance(raw_limit, int) else 20
+    try:
+        operation = _resolve_material_review_operation_id(service.store, session, page_ref)
+    except MaterialReviewRecoveryExhaustedError as exc:
+        notice_id = _record_material_review_recovery_exhausted_notice(
+            service,
+            actor,
+            session=session,
+            page_ref=page_ref,
+            drain_limit=drain_limit,
+        )
+        exc.recovery_message_id = notice_id
+        raise
     if operation is None:
         return None
     turn, created = service.submit(session, agent_id=agent, operation_id=operation, _automatic=True)

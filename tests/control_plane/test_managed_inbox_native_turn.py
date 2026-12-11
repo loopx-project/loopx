@@ -644,6 +644,330 @@ def test_idle_managed_employee_runs_native_material_review_work_lane_and_dedupli
     assert inspect_lark_event_inbox(project=project, config_path=config, limit=10)["pending_count"] == 0
 
 
+@pytest.mark.parametrize("storage_provider", ["file", "sqlite"])
+def test_production_idle_pump_recovers_second_attempt_and_projects_exhausted_ack_guidance(
+    environment, cart_host, storage_provider, monkeypatch
+):
+    """Real idle monitor pump recovers on .recovery.2 and surfaces readable ACK guidance when exhausted."""
+    configure, *_ = environment
+    configure(storage_provider)
+    _actions, request, controller, _capture, project, runtime = cart_host
+    _, ids, _ = create_cart(cart_host)
+    sid = ids["session_id"]
+    assert (
+        request(
+            f"/api/chat/sessions/{sid}/native-turn",
+            {"agent_id": "codex", "continue_goal": True, "reply_route": "updates"},
+        )[0]
+        == 200
+    )
+    for todo_id in ids["todo_ids"]:
+        native_command(
+            controller,
+            [
+                "todo",
+                "complete",
+                "--goal-id",
+                "cart-repair",
+                "--todo-id",
+                todo_id,
+                "--agent-id",
+                "codex",
+                "--recover-execution",
+                "--no-follow-up",
+                "--note",
+                "fixture idle",
+                "--evidence",
+                "fixture completed",
+                "--execute",
+            ],
+        )
+    employee = ManagedSessionTurn(controller)
+    actor = employee._request(sid, "codex", "read")["actor"]
+    config = configure_inbox(controller, runtime, project, actor["goal_id"])
+    replan_turn = advance_idle_session(employee, StewardMonitor(controller), actor)
+    if replan_turn is not None:
+        controller.wait_for_turn(session_id=sid, turn_id=replan_turn["turn_id"], timeout_sec=20)
+    assert advance_idle_session(employee, StewardMonitor(controller), actor) is None
+
+    def _clear_pump_throttle():
+        for attr in (
+            "_steward_monitor_next_check",
+            "_steward_monitor_failure_state",
+            "_steward_monitor_failure_witnesses",
+        ):
+            cache = getattr(controller, attr, None)
+            if isinstance(cache, dict):
+                cache.clear()
+
+    monkeypatch.setattr(
+        "loopx.capabilities.native_chat.managed_goal_continuation._past_material_review_recovery_cooldown",
+        lambda _turn, *, attempt, now=None: True,
+    )
+
+    from loopx.extensions.lark.event_inbox import load_lark_event_inbox_config
+    from loopx.extensions.lark.inbox_reply import record_verified_reply_receipt
+
+    session_obj = controller.store.load_session(sid)
+    adapter = controller._ensure_adapter_locked(
+        session_obj, work_dir=project, objective="Advance this Goal's authorized work."
+    )
+    mode = {"scenario": "second_recovery", "calls": 0}
+    reply_writes = {"om_pump_recover": 0, "om_pump_exhaust": 0}
+
+    def fake_start_turn(prompt, *_args, **_kwargs):
+        mode["calls"] += 1
+        if mode["scenario"] == "second_recovery":
+            if mode["calls"] == 1:
+                inbox_cfg = load_lark_event_inbox_config(project=project, config_path=config)
+                assert record_verified_reply_receipt(
+                    inbox_cfg,
+                    "om_pump_recover",
+                    event_id="evt_pump_recover",
+                    provider_receipt="sha256:" + "d" * 64,
+                    reply_message_id="om_bot_pump_recover_1",
+                )
+                reply_writes["om_pump_recover"] += 1
+            elif mode["calls"] == 2:
+                assert "prior verified event receipts already exist without ACK" in prompt
+            elif mode["calls"] == 3:
+                assert "prior verified event receipts already exist without ACK" in prompt
+                assert acknowledge_lark_event_inbox(
+                    project=project,
+                    config_path=config,
+                    message_ids=["om_pump_recover"],
+                    execute=True,
+                )["ok"]
+        elif mode["scenario"] == "exhaust_recovery":
+            if mode["calls"] == 1:
+                inbox_cfg = load_lark_event_inbox_config(project=project, config_path=config)
+                assert record_verified_reply_receipt(
+                    inbox_cfg,
+                    "om_pump_exhaust",
+                    event_id="evt_pump_exhaust",
+                    provider_receipt="sha256:" + "e" * 64,
+                    reply_message_id="om_bot_pump_exhaust_1",
+                )
+                reply_writes["om_pump_exhaust"] += 1
+            else:
+                assert "prior verified event receipts already exist without ACK" in prompt
+        return {
+            "message": json.dumps(
+                {
+                    "result_kind": "validated_progress",
+                    "classification": "operator_inbox_material_review",
+                    "summary": "Reviewed ordinary group message.",
+                    "next_action": "Await next group or Goal update.",
+                    "delivery_batch_scale": "single_surface",
+                    "delivery_outcome": "outcome_progress",
+                    "vision_unchanged_reason": "Group triage did not alter Goal path.",
+                    "work_evidence": ["Reviewed pending page via lark-inbox drain"],
+                    "validation_evidence": ["Verified existing reply receipts before ACK"],
+                }
+            )
+        }
+
+    monkeypatch.setattr(adapter, "start_turn", fake_start_turn)
+
+    # A. Real idle pump recovers on .recovery.2 after transient ACK failure without resending.
+    assert (
+        ingest_lark_event_inbox(
+            project=project,
+            config_path=config,
+            events=[
+                {
+                    "schema_version": "lark_event_inbox_event_v0",
+                    "event_id": "evt_pump_recover",
+                    "message_id": "om_pump_recover",
+                    "route_key": "updates",
+                    "content": "Check transient ACK recovery via real idle pump.",
+                }
+            ],
+            execute=True,
+        )["accepted_count"]
+        == 1
+    )
+    seen_client_ids: list[str] = []
+    for expected_status in ("failed", "failed", "committed"):
+        _clear_pump_throttle()
+        pumped = pump_managed_session_monitors(controller)
+        assert len(pumped) == 1
+        seen_client_ids.append(str(pumped[0]["client_turn_id"]))
+        done = controller.wait_for_turn(session_id=sid, turn_id=str(pumped[0]["turn_id"]), timeout_sec=20)
+        assert done["response"]["native_loopx"]["status"] == expected_status
+    assert seen_client_ids[1] == f"{seen_client_ids[0]}.recovery"
+    assert seen_client_ids[2] == f"{seen_client_ids[0]}.recovery.2"
+    assert reply_writes["om_pump_recover"] == 1
+    assert inspect_lark_event_inbox(project=project, config_path=config, limit=10)["pending_count"] == 0
+
+    # Drain any post-commit replan turn before scenario B.
+    post_replan = advance_idle_session(employee, StewardMonitor(controller), actor)
+    if post_replan is not None:
+        controller.wait_for_turn(session_id=sid, turn_id=post_replan["turn_id"], timeout_sec=20)
+
+    # B. Recovery exhaustion via real idle pump projects structured error_code + session readback guidance.
+    mode["scenario"] = "exhaust_recovery"
+    mode["calls"] = 0
+    assert (
+        ingest_lark_event_inbox(
+            project=project,
+            config_path=config,
+            events=[
+                {
+                    "schema_version": "lark_event_inbox_event_v0",
+                    "event_id": "evt_pump_exhaust",
+                    "message_id": "om_pump_exhaust",
+                    "route_key": "updates",
+                    "content": "Check exhausted ACK recovery escalation via real idle pump.",
+                }
+            ],
+            execute=True,
+        )["accepted_count"]
+        == 1
+    )
+    due_guard = native_command(
+        controller,
+        [
+            "quota",
+            "should-run",
+            "--goal-id",
+            actor["goal_id"],
+            "--agent-id",
+            "codex",
+            "--dry-run",
+            "--context-delivery",
+            "off",
+        ],
+    )
+    expected_page_ref = due_guard["work_lane_contract"]["material_review_page_ref"]
+    assert expected_page_ref
+
+    # Initial attempt + 3 bounded recoveries all fail without ACK; zero duplicate replies.
+    for _ in range(4):
+        _clear_pump_throttle()
+        pumped = pump_managed_session_monitors(controller)
+        assert len(pumped) == 1
+        done = controller.wait_for_turn(session_id=sid, turn_id=str(pumped[0]["turn_id"]), timeout_sec=20)
+        native_res = done["response"]["native_loopx"]
+        assert native_res["status"] == "failed"
+        assert native_res["effects"]["quota_spent"] is False
+        assert native_res["effects"]["state_written"] is False
+    assert reply_writes["om_pump_exhaust"] == 1
+
+    # Next real idle pump detects exhaustion: launches no new Turn, records structured error_code,
+    # and projects an idempotent operator-readable recovery notice into session HTTP readback.
+    _clear_pump_throttle()
+    assert pump_managed_session_monitors(controller) == []
+    failure_state = getattr(controller, "_steward_monitor_failure_state", {})
+    fail_key = f"failure.continuation.session.{sid}"
+    assert fail_key in failure_state
+    assert "stage=managed_continuation" in failure_state[fail_key][1]
+    assert "code=material_review_recovery_exhausted" in failure_state[fail_key][1]
+
+    from loopx.capabilities.manager_context.roundtrip import (
+        parse_chat_history_selection,
+        read_chat_history_selection,
+    )
+
+    snapshot = read_chat_history_selection(
+        controller.coordination_runtime_root,
+        controller.store,
+        sid,
+        registry=controller.registry_path,
+        selection=parse_chat_history_selection({}),
+        project_provider=lambda rows: rows,
+    )
+    recovery_messages = [
+        msg
+        for msg in snapshot.get("messages") or []
+        if isinstance(msg, dict) and "material_review_recovery_exhausted" in str(msg.get("text") or "")
+    ]
+    assert len(recovery_messages) == 1
+    notice_text = str(recovery_messages[0]["text"])
+    assert expected_page_ref in notice_text
+    assert "om_pump_exhaust (reply)" in notice_text
+    assert "do NOT re-send duplicate replies" in notice_text
+    assert f"--expect-material-page {expected_page_ref}" in notice_text
+    assert "--message-id om_pump_exhaust --execute" in notice_text
+
+    # Repeated pump stays idempotent: still 1 notice, no extra Turn, no duplicate reply.
+    _clear_pump_throttle()
+    assert pump_managed_session_monitors(controller) == []
+    snapshot_2 = read_chat_history_selection(
+        controller.coordination_runtime_root,
+        controller.store,
+        sid,
+        registry=controller.registry_path,
+        selection=parse_chat_history_selection({}),
+        project_provider=lambda rows: rows,
+    )
+    assert (
+        len(
+            [
+                msg
+                for msg in snapshot_2.get("messages") or []
+                if isinstance(msg, dict) and "material_review_recovery_exhausted" in str(msg.get("text") or "")
+            ]
+        )
+        == 1
+    )
+    assert reply_writes["om_pump_exhaust"] == 1
+    assert inspect_lark_event_inbox(project=project, config_path=config, limit=10)["pending_count"] == 1
+
+    # Authorized operator reads back the exact page and completes ACK without resending.
+    cli_prefix = [
+        sys.executable,
+        "-m",
+        "loopx.entrypoint",
+        "--registry",
+        str(controller.registry_path),
+        "--runtime-root",
+        str(controller.coordination_runtime_root),
+        "--format",
+        "json",
+    ]
+    drained_proc = subprocess.run(
+        [
+            *cli_prefix,
+            "lark-inbox",
+            "drain",
+            "--goal-id",
+            actor["goal_id"],
+            "--agent-id",
+            "codex",
+            "--expect-material-page",
+            expected_page_ref,
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    drained = json.loads(drained_proc.stdout)
+    assert drained["ok"] is True
+    assert [item["message_id"] for item in drained["items"]] == ["om_pump_exhaust"]
+    acked_proc = subprocess.run(
+        [
+            *cli_prefix,
+            "lark-inbox",
+            "ack",
+            "--goal-id",
+            actor["goal_id"],
+            "--agent-id",
+            "codex",
+            "--message-id",
+            "om_pump_exhaust",
+            "--execute",
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    acked = json.loads(acked_proc.stdout)
+    assert acked["ok"] is True
+    assert inspect_lark_event_inbox(project=project, config_path=config, limit=10)["pending_count"] == 0
+    assert reply_writes["om_pump_exhaust"] == 1
+
+
 def test_original_native_plan_observes_manager_inbox(cart_host):
     from loopx.capabilities.manager_context import deliver
 
