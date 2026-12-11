@@ -93,7 +93,7 @@ function safeNonNegativeRunCount(raw: unknown): number {
 
 function pythonEscapeAsciiString(value: string): string {
   return JSON.stringify(value).replace(
-    /[\u0080-\uffff]/g,
+    /[\u007f-\uffff]/g,
     (ch) => `\\u${ch.charCodeAt(0).toString(16).padStart(4, "0")}`,
   );
 }
@@ -112,7 +112,9 @@ export function pythonCanonicalJsonDumps(value: unknown): string {
     return `[${value.map((item) => pythonCanonicalJsonDumps(item)).join(", ")}]`;
   }
   if (isJsonObject(value)) {
-    const keys = Object.keys(value).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+    const keys = Object.keys(value).sort((a, b) =>
+      Buffer.compare(Buffer.from(a, "utf8"), Buffer.from(b, "utf8")),
+    );
     if (keys.length === 0) return "{}";
     const parts = keys.map(
       (key) =>

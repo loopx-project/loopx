@@ -60,6 +60,39 @@ test("pythonCanonicalJsonDumps matches Python ensure_ascii=True sorted JSON form
   assert.match(String(normalized.recommended_action), /host-projected coverage ledger/);
 });
 
+test("pythonCanonicalJsonDumps and ensureReplanNoveltyPolicy escape U+007F DEL identically to Python ensure_ascii=True", () => {
+  const encodedDel = pythonCanonicalJsonDumps({
+    schema_version: "autonomous_replan_obligation_v0",
+    agent_id: "agent-1",
+    frontier_identity: "target-\x7f-del",
+    rearmed_after_obligation_id: null,
+    trigger_identity: [
+      {
+        kind: "monitor_no_change_streak",
+        monitor_target_id: "target-\x7f-del",
+      },
+    ],
+  });
+  assert.equal(encodedDel.includes("\\u007f"), true);
+  assert.equal(encodedDel.includes("\x7f"), false);
+
+  const expectedDigest = `replan-${createHash("sha256").update(encodedDel, "utf8").digest("hex").slice(0, 16)}`;
+  assert.equal(expectedDigest, "replan-499d21c4ce9ecccf");
+
+  const normalized = ensureReplanNoveltyPolicy({
+    schema_version: "autonomous_replan_obligation_v0",
+    agent_id: "agent-1",
+    frontier_identity: "target-\x7f-del",
+    triggers: [
+      {
+        kind: "monitor_no_change_streak",
+        monitor_target_id: "target-\x7f-del",
+      },
+    ],
+  });
+  assert.equal(normalized.obligation_id, "replan-499d21c4ce9ecccf");
+});
+
 test("summarizeTriggerEvidence, todoActions, recommendedAction, and extraFields handle all trigger families and malformed run_count", () => {
   const deadSummary = summarizeTriggerEvidence([
     { kind: "dead_monitor_repeat", monitor_target_id: "mon-1", run_count: 6 },
