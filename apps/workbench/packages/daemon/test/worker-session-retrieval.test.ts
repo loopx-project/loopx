@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { mkdtempSync, mkdirSync, rmSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
@@ -1155,19 +1155,18 @@ test('long tool outputs preserve tail-only failure status and diagnostics in CLI
     createThreadRow(h.store, 'lead-1', h.cwd, 'Lead');
     createThreadRow(h.store, 'worker-alpha', h.cwd, 'alpha');
 
-    // 1. Short tool failure without explicit non-zero exit_code
+    // 1. Short tool failure when structured status/exit_code are absent (fallback stdout diagnostic inference)
     h.store.appendEvent('worker-alpha', 'turn-short-fail', 'turn.started', { text: 'Run short check', userOrigin: 'person' });
     h.store.appendEvent('worker-alpha', 'turn-short-fail', 'tool.end', {
       id: 'tool-short-fail',
       name: 'run_command',
       command: 'check --short',
       file: 'src/short.ts',
-      status: 'completed',
       output: 'step 1 ok\nERROR: ShortFailureDiagnostic_770',
     });
     h.store.appendEvent('worker-alpha', 'turn-short-fail', 'turn.done', { stopReason: 'end_turn' });
 
-    // 2. Long >12,000-char tool output where the ONLY failure diagnostic appears at the very end of the log
+    // 2A. Long >12,000-char tool output without structured status/exit_code where failure diagnostic only appears at the tail
     const longProgressPrefix = Array.from({ length: 300 }, (_, i) => `[${i + 1}/300] compiling module_${i + 1}.ts ... ok`).join('\n');
     assert.ok(longProgressPrefix.length > 12000);
     h.store.appendEvent('worker-alpha', 'turn-long-tail-fail', 'turn.started', { text: 'Run full build', userOrigin: 'person' });
@@ -1176,13 +1175,24 @@ test('long tool outputs preserve tail-only failure status and diagnostics in CLI
       name: 'run_command',
       command: 'npm run build',
       file: 'src/tail_target.ts',
-      exit_code: 0,
-      status: 'completed',
       output: `${longProgressPrefix}\nERROR: TailOnlyFailureDiagnostic_771 in src/tail_target.ts`,
     });
     h.store.appendEvent('worker-alpha', 'turn-long-tail-fail', 'turn.done', { stopReason: 'end_turn' });
 
-    // 3. Streamed tool.start -> tool.update (>12,000 chars ending in TypeError) -> tool.end (without repeating output)
+    // 2B. Long >12,000-char structured failure (`status: 'failed'`, `exit_code: 1`) where diagnostic only appears at the tail
+    h.store.appendEvent('worker-alpha', 'turn-long-structured-fail', 'turn.started', { text: 'Run structured build', userOrigin: 'person' });
+    h.store.appendEvent('worker-alpha', 'turn-long-structured-fail', 'tool.end', {
+      id: 'tool-long-structured-fail',
+      name: 'run_command',
+      command: 'npm run build:strict',
+      file: 'src/strict_target.ts',
+      exit_code: 1,
+      status: 'failed',
+      output: `${longProgressPrefix}\nAssertionError: TailOnlyStructuredDiagnostic_774`,
+    });
+    h.store.appendEvent('worker-alpha', 'turn-long-structured-fail', 'turn.done', { stopReason: 'end_turn' });
+
+    // 3. Streamed tool.start -> tool.update (>12,000 chars ending in TypeError) -> tool.end (`status: 'failed'`, omitting output)
     h.store.appendEvent('worker-alpha', 'turn-streamed-tool-fail', 'turn.started', { text: 'Run streamed tool', userOrigin: 'person' });
     h.store.appendEvent('worker-alpha', 'turn-streamed-tool-fail', 'tool.start', {
       id: 'tool-stream-1',
@@ -1197,7 +1207,7 @@ test('long tool outputs preserve tail-only failure status and diagnostics in CLI
     });
     h.store.appendEvent('worker-alpha', 'turn-streamed-tool-fail', 'tool.end', {
       id: 'tool-stream-1',
-      status: 'completed',
+      status: 'failed',
     });
     h.store.appendEvent('worker-alpha', 'turn-streamed-tool-fail', 'turn.done', { stopReason: 'end_turn' });
 
@@ -1252,6 +1262,15 @@ test('long tool outputs preserve tail-only failure status and diagnostics in CLI
       assert.equal(byTurn.get('turn-long-tail-fail')?.status, 'error');
       assert.equal(byTurn.get('turn-long-tail-fail')?.has_error, true);
       assert.equal(byTurn.get('turn-long-tail-fail')?.event_kind, 'tool_error');
+
+      assert.equal(byTurn.get('turn-long-structured-fail')?.status, 'error');
+      assert.equal(byTurn.get('turn-long-structured-fail')?.has_error, true);
+      assert.equal(byTurn.get('turn-long-structured-fail')?.event_kind, 'tool_error');
+
+      // Tail diagnostics are searchable via CLI even when occurring past 12,000 chars of stdout.
+      const structuredTailHit = await runCli(['session', 'search', 'alpha', '--query', 'TailOnlyStructuredDiagnostic_774', '--execute']);
+      assert.equal(structuredTailHit.receipt.status, 'completed');
+      assert.equal(structuredTailHit.context.hits?.[0]?.turn_id, 'turn-long-structured-fail');
 
       assert.equal(byTurn.get('turn-streamed-tool-fail')?.status, 'error');
       assert.equal(byTurn.get('turn-streamed-tool-fail')?.has_error, true);
@@ -1365,7 +1384,54 @@ test('Codex commandExecution mapping keeps successful *Error source-code searche
       'Sanity check passed.',
     );
 
-    // Control 3: Real failed Codex command + diagnostic headline
+    // Control 2B: Real `cat` reading a saved historical build log containing `ERROR:` diagnostics AND historical exit status (`exitCode=0`)
+    const histLogPath = join(h.cwd, 'prev-build.log');
+    writeFileSync(
+      histLogPath,
+      [
+        '[1/4] compiling worker.ts ... ok',
+        'ERROR: HistoricalBuildFailure_882 in previous run',
+        'Process exited with code 2',
+        '(exit 2)',
+      ].join('\n') + '\n',
+      'utf8',
+    );
+    const { stdout: catStdout } = await execFileAsync('cat', [histLogPath], { encoding: 'utf8' });
+    emitCodexCommandTurn(
+      'turn-codex-cat-hist-err',
+      'Inspect saved build log',
+      {
+        id: 'cmd-cat-hist-1',
+        command: 'cat prev-build.log',
+        cwd: h.cwd,
+        status: 'completed',
+        exitCode: 0,
+        aggregatedOutput: catStdout,
+      },
+      'Inspected previous build log; historical run exited 2 due to HistoricalBuildFailure_882.',
+    );
+
+    // Control 2C: Pre-existing / adapter-generic `tool.end` with `status: 'completed'` (without numeric `exitCode` field) reading historical errors
+    h.store.appendEvent('worker-codex', 'turn-status-only-cat-hist', 'turn.started', {
+      text: 'Inspect saved log without numeric exitCode',
+      userOrigin: 'person',
+    });
+    h.store.appendEvent('worker-codex', 'turn-status-only-cat-hist', 'tool.start', {
+      id: 'cmd-cat-hist-2',
+      title: 'cat prev-build.log',
+      kind: 'execute',
+      status: 'in_progress',
+      input: { command: 'cat prev-build.log', path: 'prev-build.log' },
+    });
+    h.store.appendEvent('worker-codex', 'turn-status-only-cat-hist', 'tool.end', {
+      id: 'cmd-cat-hist-2',
+      status: 'completed',
+      output: catStdout,
+    });
+    h.store.appendEvent('worker-codex', 'turn-status-only-cat-hist', 'message.delta', { text: 'Read historical log cleanly.' });
+    h.store.appendEvent('worker-codex', 'turn-status-only-cat-hist', 'turn.done', { stopReason: 'end_turn' });
+
+    // Control 3: Real failed Codex command (`exitCode: 2`) + diagnostic headline
     emitCodexCommandTurn(
       'turn-codex-real-fail',
       'Run service integration test',
@@ -1374,7 +1440,7 @@ test('Codex commandExecution mapping keeps successful *Error source-code searche
         command: 'npm run test:service',
         cwd: h.cwd,
         status: 'failed',
-        exitCode: 1,
+        exitCode: 2,
         aggregatedOutput: 'Running service suite...\nWorkerServiceError: upstream socket closed_881',
       },
       'Service test failed with WorkerServiceError.',
@@ -1420,17 +1486,25 @@ test('Codex commandExecution mapping keeps successful *Error source-code searche
       assert.equal(byTurn.get('turn-codex-long-src-search')?.has_error, false);
       assert.equal(byTurn.get('turn-codex-long-src-search')?.event_kind, 'tool_call');
 
-      // Ordinary success remains completed/tool_call.
+      // Ordinary success AND successful `cat` reads of historical failure/exit logs MUST remain completed/tool_call.
       assert.equal(byTurn.get('turn-codex-ordinary-ok')?.status, 'completed');
       assert.equal(byTurn.get('turn-codex-ordinary-ok')?.has_error, false);
       assert.equal(byTurn.get('turn-codex-ordinary-ok')?.event_kind, 'tool_call');
+
+      assert.equal(byTurn.get('turn-codex-cat-hist-err')?.status, 'completed');
+      assert.equal(byTurn.get('turn-codex-cat-hist-err')?.has_error, false);
+      assert.equal(byTurn.get('turn-codex-cat-hist-err')?.event_kind, 'tool_call');
+
+      assert.equal(byTurn.get('turn-status-only-cat-hist')?.status, 'completed');
+      assert.equal(byTurn.get('turn-status-only-cat-hist')?.has_error, false);
+      assert.equal(byTurn.get('turn-status-only-cat-hist')?.event_kind, 'tool_call');
 
       // Real failure is classified as error/tool_error.
       assert.equal(byTurn.get('turn-codex-real-fail')?.status, 'error');
       assert.equal(byTurn.get('turn-codex-real-fail')?.has_error, true);
       assert.equal(byTurn.get('turn-codex-real-fail')?.event_kind, 'tool_error');
 
-      // `read-slice` shares the exact same classification rule (`tool_call` on source search vs `tool_error` on real failure).
+      // `read-slice` shares the exact same outcome-first rule (`tool_call` + `exit=0` on `cat` of historical errors vs `tool_error` + `exit=2` on real failure).
       const searchSlice = await runCli([
         'session',
         'read-slice',
@@ -1441,6 +1515,32 @@ test('Codex commandExecution mapping keeps successful *Error source-code searche
       ]);
       assert.ok(searchSlice.context.slice?.entries.every((e) => e.event_kind !== 'tool_error'));
 
+      const catHistSlice = await runCli([
+        'session',
+        'read-slice',
+        'codex-worker',
+        '--event-ref',
+        'turn-codex-cat-hist-err:tool:cmd-cat-hist-1',
+        '--execute',
+      ]);
+      const catToolEntry = catHistSlice.context.slice?.entries.find((e) => e.text.includes('HistoricalBuildFailure_882'));
+      assert.ok(catToolEntry);
+      assert.equal(catToolEntry.event_kind, 'tool_call');
+      assert.match(catToolEntry.text, /exit=0\]/);
+
+      const statusOnlyCatSlice = await runCli([
+        'session',
+        'read-slice',
+        'codex-worker',
+        '--event-ref',
+        'turn-status-only-cat-hist:tool:cmd-cat-hist-2',
+        '--execute',
+      ]);
+      const statusOnlyEntry = statusOnlyCatSlice.context.slice?.entries.find((e) => e.text.includes('HistoricalBuildFailure_882'));
+      assert.ok(statusOnlyEntry);
+      assert.equal(statusOnlyEntry.event_kind, 'tool_call');
+      assert.match(statusOnlyEntry.text, /exit=0\]/);
+
       const failSlice = await runCli([
         'session',
         'read-slice',
@@ -1449,26 +1549,31 @@ test('Codex commandExecution mapping keeps successful *Error source-code searche
         'turn-codex-real-fail:tool:cmd-fail-1',
         '--execute',
       ]);
-      assert.ok(failSlice.context.slice?.entries.some((e) => e.event_kind === 'tool_error'));
+      const failToolEntry = failSlice.context.slice?.entries.find((e) => e.event_kind === 'tool_error');
+      assert.ok(failToolEntry);
+      assert.match(failToolEntry.text, /exit=2\]/);
 
-      // Identifier remains searchable as text without polluting failure facets (`--exit-code 1` returns only the real failure).
+      // Historical diagnostic summary in `cat` output remains searchable as `tool_call` without adopting historical `exit=2`.
+      const histHits = await runCli(['session', 'search', 'codex-worker', '--query', 'HistoricalBuildFailure_882', '--execute']);
+      assert.equal(histHits.receipt.status, 'completed');
+      assert.ok((histHits.context.hits ?? []).some((h) => h.turn_id === 'turn-codex-cat-hist-err' && h.event_kind === 'tool_call'));
+
+      // Identifier remains searchable as text without polluting failure facets (`--exit-code 2` returns ONLY the real failure, not `cat prev-build.log`).
       const textHits = await runCli(['session', 'search', 'codex-worker', '--query', 'WorkerServiceError', '--execute']);
       const hitByTurn = new Map((textHits.context.hits ?? []).map((item) => [item.turn_id, item]));
       assert.equal(hitByTurn.get('turn-codex-src-search')?.event_kind, 'tool_call');
       assert.equal(hitByTurn.get('turn-codex-real-fail')?.event_kind, 'tool_error');
 
-      const failureOnly = await runCli([
+      const exit2Only = await runCli([
         'session',
         'search',
         'codex-worker',
-        '--query',
-        'WorkerServiceError',
         '--exit-code',
-        '1',
+        '2',
         '--execute',
       ]);
       assert.deepEqual(
-        (failureOnly.context.hits ?? []).map((item) => item.turn_id),
+        (exit2Only.context.hits ?? []).map((item) => item.turn_id),
         ['turn-codex-real-fail'],
       );
     } finally {

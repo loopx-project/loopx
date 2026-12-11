@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
 import { userRequest } from './context-history.js';
-import { coalesceToolEvents, replaceMessageTail, toolText, type StoredEvent } from './events.js';
+import { replaceMessageTail, toolText, type StoredEvent } from './events.js';
 import { extractGrams, extractQueryGrams } from './gram-exclusion-index.js';
 import { turnOutcome } from './lifecycle.js';
 import type { Store } from './store.js';
@@ -429,15 +429,68 @@ function parseLastOutputExitCode(outputText: string): number {
   return Number.isFinite(last) ? Math.trunc(last) : 0;
 }
 
-function parseExitCode(data: Record<string, unknown>, outputText: string): number {
-  const raw = data.exitCode ?? data.exit_code;
-  if (typeof raw === 'number' && Number.isFinite(raw)) return Math.trunc(raw);
-  const parsedFromOutput = parseLastOutputExitCode(outputText);
-  const status = typeof data.status === 'string' ? data.status.toLowerCase() : '';
-  if (status === 'failed' || status === 'error') {
-    return parsedFromOutput !== 0 ? parsedFromOutput : 1;
+const TERMINAL_SUCCESS_TOOL_STATUSES = new Set(['completed', 'succeeded', 'ok', 'success']);
+const TERMINAL_FAILURE_TOOL_STATUSES = new Set(['failed', 'error', 'cancelled', 'canceled', 'timed_out', 'timeout']);
+
+/**
+ * Outcome-first tool classification shared across `timeline`, `locate`, `search`, and `readSlice`.
+ * Authoritative structured execution outcomes (`explicitExitCode` or terminal `status` such as
+ * `'completed'` / `'failed'`) always determine `exitCode` and `isFailure`; stdout diagnostic/exit
+ * hints are used to infer failure ONLY when structured execution outcome is absent/non-terminal.
+ */
+function classifyToolOutcome(params: {
+  explicitExitCode?: number;
+  status?: string;
+  parsedOutputExitCode: number;
+  outputHasErrorHint: boolean;
+  isTier3DumpFlag?: boolean;
+}): {
+  exitCode: number;
+  isFailure: boolean;
+  hasAuthoritativeOutcome: boolean;
+} {
+  const normStatus = typeof params.status === 'string' ? params.status.trim().toLowerCase() : '';
+  const statusFailed = TERMINAL_FAILURE_TOOL_STATUSES.has(normStatus);
+  const statusSucceeded = TERMINAL_SUCCESS_TOOL_STATUSES.has(normStatus);
+
+  if (params.explicitExitCode !== undefined) {
+    if (statusFailed) {
+      return {
+        exitCode: params.explicitExitCode !== 0 ? params.explicitExitCode : 1,
+        isFailure: true,
+        hasAuthoritativeOutcome: true,
+      };
+    }
+    return {
+      exitCode: params.explicitExitCode,
+      isFailure: params.explicitExitCode !== 0,
+      hasAuthoritativeOutcome: true,
+    };
   }
-  return parsedFromOutput;
+
+  if (statusFailed) {
+    return {
+      exitCode: params.parsedOutputExitCode !== 0 ? params.parsedOutputExitCode : 1,
+      isFailure: true,
+      hasAuthoritativeOutcome: true,
+    };
+  }
+
+  if (statusSucceeded) {
+    return {
+      exitCode: 0,
+      isFailure: false,
+      hasAuthoritativeOutcome: true,
+    };
+  }
+
+  const exitCode = params.parsedOutputExitCode;
+  const isFailure = exitCode !== 0 || (!params.isTier3DumpFlag && params.outputHasErrorHint);
+  return {
+    exitCode,
+    isFailure,
+    hasAuthoritativeOutcome: false,
+  };
 }
 
 function parseToolFilePaths(data: Record<string, unknown>): string[] {
@@ -924,17 +977,11 @@ function flushPendingToolIntoAccumulator(acc: FoldedTurnAccumulator, state: Pend
   }
   const cmd = state.command ?? '';
 
-  let ec = 0;
-  if (state.explicitExitCode !== undefined) {
-    ec = state.explicitExitCode;
-  } else if (state.status === 'failed' || state.status === 'error') {
-    ec = state.parsedOutputExitCode !== 0 ? state.parsedOutputExitCode : 1;
-  } else {
-    ec = state.parsedOutputExitCode;
-  }
+  const outcome = classifyToolOutcome(state);
+  const ec = outcome.exitCode;
   if (ec > acc.maxExitCode) acc.maxExitCode = ec;
 
-  const isFailure = ec !== 0 || (!state.isTier3DumpFlag && state.outputHasErrorHint);
+  const isFailure = outcome.isFailure;
   if (isFailure) acc.hasError = true;
 
   if (acc.toolIntents.length < 32) {
@@ -947,6 +994,8 @@ function flushPendingToolIntoAccumulator(acc: FoldedTurnAccumulator, state: Pend
     if (acc.errorSigs.length < 32) {
       acc.errorSigs.push(`exit=${ec} ${lines.join(' | ').slice(0, 360)}`.trim());
     }
+  } else if (!state.isTier3DumpFlag && state.outputHasErrorHint && state.diagnosticLines.length > 0 && acc.errorSigs.length < 24) {
+    acc.errorSigs.push(state.diagnosticLines.join(' | ').slice(0, 360));
   } else if (!isTier3Dump && state.headLines.length > 0 && acc.errorSigs.length < 24) {
     acc.errorSigs.push(state.headLines[0]!.slice(0, 180));
   }
@@ -1106,7 +1155,7 @@ function eventKindOf(rec: ExtractedTurnRecord): SessionEventKind {
 function formatCompactHitSnippet(rec: ExtractedTurnRecord, targetName: string): string {
   const parts = [`[${targetName}/${rec.turnId}]`];
   if (rec.touchedFiles.length) parts.push(`files=${rec.touchedFiles.join(' ')}`);
-  if (rec.errorSignature) parts.push(`err=${rec.errorSignature}`);
+  if (rec.errorSignature) parts.push(`${rec.hasError ? 'err' : 'out'}=${rec.errorSignature}`);
   if (rec.assistantConclusion) parts.push(`summary=${rec.assistantConclusion}`);
   else if (rec.turnInput) parts.push(`ask=${rec.turnInput}`);
   return parts.join(' | ');
@@ -2106,16 +2155,58 @@ export class WorkbenchSessionRetrievalProvider implements SessionRetrievalProvid
       };
     }
 
-    const events = coalesceToolEvents(rawEvents);
     const rawEntries: Array<{ event_kind: SessionEventKind; text: string }> = [];
     let assistantText = '';
     const redactions = new Set<RedactionCategory>();
 
     const toolTargetId = opts.eventRef.includes(':tool:') ? opts.eventRef.split(':tool:')[1] : null;
     let isClosed = false;
+    let pendingSliceTool: { state: PendingToolState; output: string } | null = null;
+    const flushSliceTool = () => {
+      if (!pendingSliceTool) return;
+      const { state, output } = pendingSliceTool;
+      pendingSliceTool = null;
+      const tid = state.id || `seq_${state.seq}`;
+      if (toolTargetId && tid !== toolTargetId) return;
+      const name = String(state.name ?? state.kind ?? state.title ?? 'tool').trim();
+      const cmd = state.command ?? '';
+      const outcome = classifyToolOutcome(state);
+      const kind: SessionEventKind = outcome.isFailure ? 'tool_error' : 'tool_call';
+      rawEntries.push({
+        event_kind: kind,
+        text: [`[${name}${cmd ? ` ${cmd}` : ''} exit=${outcome.exitCode}]`, output].filter(Boolean).join('\n'),
+      });
+    };
 
-    for (const ev of events) {
+    for (const ev of rawEvents) {
       if (ev.type === 'reasoning.delta') continue; // Never expose internal reasoning deltas.
+
+      const isToolLifecycle = ev.type === 'tool.start' || ev.type === 'tool.update' || ev.type === 'tool.end';
+      const continues =
+        isToolLifecycle &&
+        ev.type !== 'tool.start' &&
+        pendingSliceTool !== null &&
+        !pendingSliceTool.state.ended &&
+        pendingSliceTool.state.turnId === ev.turnId &&
+        typeof ev.data.id === 'string' &&
+        ev.data.id.length > 0 &&
+        pendingSliceTool.state.id === ev.data.id;
+
+      if (continues) {
+        pendingSliceTool!.state = mergeToolEventIntoPendingState(pendingSliceTool!.state, ev);
+        const said = toolText(ev.data.output, ev.data.content);
+        if (said) pendingSliceTool!.output = said;
+        continue;
+      }
+      flushSliceTool();
+      if (isToolLifecycle) {
+        pendingSliceTool = {
+          state: mergeToolEventIntoPendingState(null, ev),
+          output: toolText(ev.data.output, ev.data.content),
+        };
+        continue;
+      }
+
       if (ev.type === 'turn.done' || ev.type === 'turn.error') isClosed = true;
       if (ev.type === 'turn.started') {
         const ask = userRequest(ev.data);
@@ -2127,20 +2218,14 @@ export class WorkbenchSessionRetrievalProvider implements SessionRetrievalProvid
       } else if (ev.type === 'turn.error') {
         rawEntries.push({ event_kind: 'tool_error', text: String(ev.data.message ?? 'turn.error') });
       } else if (ev.type.startsWith('tool.')) {
-        const tid = typeof ev.data.id === 'string' ? ev.data.id : `seq_${ev.seq}`;
-        if (toolTargetId && tid !== toolTargetId) continue;
-        const name = String(ev.data.name ?? ev.data.kind ?? ev.data.title ?? 'tool');
-        const cmd = parseToolCommand(ev.data);
-        const output = toolText(ev.data.output, ev.data.content);
-        const ec = parseExitCode(ev.data, output);
-        const kind: SessionEventKind =
-          ec !== 0 || (!Boolean(ev.data.is_tier3_dump) && hasDiagnosticFailureHint(output)) ? 'tool_error' : 'tool_call';
-        rawEntries.push({
-          event_kind: kind,
-          text: [`[${name}${cmd ? ` ${cmd}` : ''} exit=${ec}]`, output].filter(Boolean).join('\n'),
-        });
+        pendingSliceTool = {
+          state: mergeToolEventIntoPendingState(null, ev),
+          output: toolText(ev.data.output, ev.data.content),
+        };
+        flushSliceTool();
       }
     }
+    flushSliceTool();
     if (assistantText.trim()) {
       rawEntries.push({ event_kind: 'assistant_summary', text: assistantText.trim() });
     }
