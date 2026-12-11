@@ -55,7 +55,8 @@ jobs:
 
   cancel-obsolete-pr:
     # Fork pull_request tokens are clamped to read-only; Python Tests' per-PR
-    # concurrency group already retires superseded and closed fork lanes.
+    # concurrency group plus read-only PR state/head freshness guard retire
+    # superseded and closed fork lanes (including late synchronize runs).
     if: >-
       github.event_name == 'pull_request' &&
       (github.event.action == 'closed' || github.event.action == 'synchronize') &&

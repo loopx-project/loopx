@@ -114,7 +114,15 @@ class GateTests(unittest.TestCase):
 
         # These workflow clauses use only string comparisons and Boolean logic.
         # Exercise the configured clauses against GitHub's documented ref change.
-        def expression(value, action, *, number=17, event="pull_request", head_repo="owner/repo"):
+        def expression(
+            value,
+            action,
+            *,
+            number=17,
+            event="pull_request",
+            head_repo="owner/repo",
+            pr_active="true",
+        ):
             ref = "refs/heads/main" if action == "closed" or event != "pull_request" else f"refs/pull/{number}/merge"
             github = SimpleNamespace(
                 event_name=event,
@@ -131,9 +139,12 @@ class GateTests(unittest.TestCase):
                     ),
                 ),
             )
+            needs_ctx = SimpleNamespace(
+                changes=SimpleNamespace(outputs=SimpleNamespace(pr_active=pr_active)),
+            )
             return eval(value.strip().removeprefix("${{").removesuffix("}}").strip()
                         .replace("&&", "and").replace("||", "or").replace("!cancelled()", "not cancelled()"),
-                        {"__builtins__": {}}, {"github": github, "always": lambda: True,
+                        {"__builtins__": {}}, {"github": github, "needs": needs_ctx, "always": lambda: True,
                             "cancelled": lambda: False,
                             "format": lambda template, number: template.format(number)})
 
@@ -148,6 +159,15 @@ class GateTests(unittest.TestCase):
             self.assertTrue(expression(concurrency["cancel-in-progress"], action))
             for name in ("changes", "merge-gate"):
                 self.assertEqual(bool(expression(jobs[name]["if"], action)), action != "closed")
+        self.assertFalse(bool(expression(jobs["merge-gate"]["if"], "synchronize",
+                                         head_repo="contributor/repo", pr_active="false")))
+        self.assertTrue(bool(expression(jobs["merge-gate"]["if"], "synchronize",
+                                        head_repo="contributor/repo", pr_active="")))
+        self.assertEqual(jobs["changes"]["permissions"], {"contents": "read", "pull-requests": "read"})
+        self.assertEqual(jobs["changes"]["outputs"]["pr_active"], "${{ steps.pr_freshness.outputs.active }}")
+        self.assertEqual(jobs["changes"]["steps"][0]["id"], "pr_freshness")
+        for step in jobs["changes"]["steps"][1:]:
+            self.assertEqual(step.get("if"), "steps.pr_freshness.outputs.active == 'true'")
         for event in ("push", "schedule", "workflow_dispatch", "merge_group"):
             self.assertFalse(expression(concurrency["cancel-in-progress"], "", event=event))
             for name in ("changes", "merge-gate"):

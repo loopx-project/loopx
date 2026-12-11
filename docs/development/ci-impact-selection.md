@@ -303,7 +303,10 @@ allow both same-repository and external fork PRs without `pull_request_target`
 startup rejection. It never checks out PR content; read-only diff inspection
 runs for both same-repository and fork PRs, while `actions: write` cleanup runs
 for same-repository close/synchronize events (external fork PR lanes retire via
-`Python Tests` per-PR concurrency) and retains the same PR/repository/head
+`Python Tests` per-PR concurrency plus a read-only current PR state and head
+freshness check at the start of `changes`, which skips checkout, expensive
+qualification jobs and `merge-gate` when a delayed `synchronize` run enters
+after the PR has closed or moved to a newer head) and retains the same PR/repository/head
 checks before cancellation. A green maintenance run means maintenance completed,
 not that Python tests passed. Its concurrency group is separate from current-head
 qualification; `Python Tests` still receives PR close events to cancel the old
@@ -327,7 +330,7 @@ all three shards. The merger rejects missing unit coverage or incomplete browser
 acceptance. This removes two duplicate unit-coverage invocations per full or
 presentation run.
 
-旧 PR 清理与只读基线比对独立为基于 `pull_request` 触发的 CI Maintenance，兼容公共仓库默认事件策略，使本仓 PR 与外部 Fork PR 均可触发只读基线检查而不出现 `pull_request_target` 启动拒绝；需要 `actions: write` 的旧运行清理仅对本仓 PR 执行（外部 Fork PR 由 `Python Tests` 的同 PR 并发组自动取消），保留原有来源与 head 校验，也不执行 PR 代码。
+旧 PR 清理与只读基线比对独立为基于 `pull_request` 触发的 CI Maintenance，兼容公共仓库默认事件策略，使本仓 PR 与外部 Fork PR 均可触发只读基线检查而不出现 `pull_request_target` 启动拒绝；需要 `actions: write` 的旧运行清理仅对本仓 PR 执行（外部 Fork PR 由 `Python Tests` 的同 PR 并发组与 `changes` 作业首步的只读 PR 状态/head 新鲜度校验共同退场：即使 `close` 先入并发组、旧 `synchronize` 随后才入组，也会在检出与分类前识别已关闭或已过时 head 并跳过后续昂贵测试及 `merge-gate`），保留原有来源与 head 校验，也不执行 PR 代码。
 清理成功不再显示为一次 Python Tests 成功。Dashboard 的单元覆盖率只在第 1 片
 执行一次，三个浏览器分片与验收凭证仍全部必需；缺少单元覆盖率仍拒绝聚合。
 这减少了两次重复命令，实际等待时间与端到端耗时仍需上线后测量。
