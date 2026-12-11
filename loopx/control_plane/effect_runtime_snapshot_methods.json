@@ -21,6 +21,7 @@
   "work_item.task_graph.goal_topology",
   "work_item.task_graph.status",
   "work_item.replan_semantics.project",
+  "work_item.repair_delta.evaluate",
   "quota.settlement.read",
   "quota.spend.commit",
   "quota.turn_envelope.evaluate",

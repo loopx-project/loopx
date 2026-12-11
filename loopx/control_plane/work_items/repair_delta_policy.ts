@@ -67,6 +67,7 @@ const accountableDeltaKinds = new Set<string>([
 const removedContinuationPolicies = new Set<string>(["primary_review", "review_handoff"]);
 const validStatuses = new Set<string>(["open", "done", "blocked", "deferred"]);
 const openOrBlockedStatuses = new Set<string>(["open", "blocked"]);
+const PRIOR_STALL_RUN_WINDOW = 20;
 
 interface StallSnapshot {
   stall_fingerprint: string;
@@ -288,7 +289,7 @@ function priorStallSnapshot(
   agentId: string | null,
   fingerprint: string,
 ): JsonObject | null {
-  for (const run of runs.slice(0, 20)) {
+  for (const run of runs.slice(0, PRIOR_STALL_RUN_WINDOW)) {
     if (agentId && textOrEmpty(run.agent_id).trim() !== agentId) continue;
     const ack = asObject(run.autonomous_replan_ack);
     const delta = ack ? asObject(ack.delta_contract) : null;

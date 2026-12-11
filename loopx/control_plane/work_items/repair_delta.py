@@ -6,7 +6,9 @@ from collections.abc import Iterable, Mapping
 from datetime import datetime
 from typing import Any, cast
 
-from ..effect_runtime import effect_runtime_result
+from ..effect_runtime import effect_runtime_projection_result
+
+REPAIR_DELTA_PRIOR_RUN_WINDOW = 20
 
 REPAIR_DELTA_KIND_CHOICES = (
     "effective_action",
@@ -64,6 +66,43 @@ def _json_safe(value: Any) -> Any:
     if isinstance(value, (list, tuple)):
         return [_json_safe(item) for item in value]
     return value
+
+
+def _project_newest_first_runs(
+    newest_first_runs: Iterable[Mapping[str, Any]] | None,
+) -> list[dict[str, Any]]:
+    """Bound newest_first_runs to the 20-run stall window and minimal TS fields."""
+    projected: list[dict[str, Any]] = []
+    for run in newest_first_runs or ():
+        if not isinstance(run, Mapping):
+            continue
+        entry: dict[str, Any] = {"agent_id": _json_safe(run.get("agent_id"))}
+        ack = run.get("autonomous_replan_ack")
+        delta = ack.get("delta_contract") if isinstance(ack, Mapping) else None
+        raw_evidence = (
+            delta.get("auto_evidence") if isinstance(delta, Mapping) else None
+        )
+        if isinstance(raw_evidence, (list, tuple)):
+            blocker_evidence = [
+                {
+                    "kind": "blocker",
+                    "stall_fingerprint": _json_safe(item.get("stall_fingerprint")),
+                    "runnable_todo_ids": _json_safe(item.get("runnable_todo_ids")),
+                    "direction_signatures": _json_safe(
+                        item.get("direction_signatures")
+                    ),
+                }
+                for item in raw_evidence
+                if isinstance(item, Mapping) and item.get("kind") == "blocker"
+            ]
+            if blocker_evidence:
+                entry["autonomous_replan_ack"] = {
+                    "delta_contract": {"auto_evidence": blocker_evidence}
+                }
+        projected.append(entry)
+        if len(projected) >= REPAIR_DELTA_PRIOR_RUN_WINDOW:
+            break
+    return projected
 
 
 def normalize_repair_delta_kinds(values: Iterable[str] | None) -> list[str]:
@@ -124,7 +163,7 @@ def validate_repair_delta_claims(
 ) -> tuple[list[str], list[dict[str, Any]], list[dict[str, str]]]:
     """Validate requested repair-delta claims against authoritative TypeScript rules."""
 
-    result = effect_runtime_result(
+    result = effect_runtime_projection_result(
         "work_item.repair_delta.evaluate",
         {
             "operation": "validate",
@@ -136,7 +175,7 @@ def validate_repair_delta_claims(
             "vision_patch_written": bool(vision_patch_written),
             "observed_at": observed_at.isoformat() if observed_at is not None else None,
             "selected_todo_id": selected_todo_id,
-            "newest_first_runs": _json_safe(newest_first_runs or []),
+            "newest_first_runs": _project_newest_first_runs(newest_first_runs),
         },
     )
     accepted = list(cast(list[str], result.get("accepted") or []))
@@ -160,7 +199,7 @@ def build_repair_delta_contract(
     """Build the machine-validated replan delta at the work-item boundary."""
 
     return dict(
-        effect_runtime_result(
+        effect_runtime_projection_result(
             "work_item.repair_delta.evaluate",
             {
                 "operation": "build",
@@ -172,7 +211,7 @@ def build_repair_delta_contract(
                 "agent_id": agent_id,
                 "dry_run": bool(dry_run),
                 "selected_todo_id": selected_todo_id,
-                "newest_first_runs": _json_safe(newest_first_runs or []),
+                "newest_first_runs": _project_newest_first_runs(newest_first_runs),
             },
         )
     )
