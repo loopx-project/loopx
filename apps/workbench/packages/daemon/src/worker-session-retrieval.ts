@@ -10,6 +10,12 @@ export const WORKER_SESSION_SCOPE_SCHEMA = 'worker_session_scope_v0' as const;
 export const WORKER_SESSION_CONTEXT_SCHEMA = 'worker_session_retrieval_context_v0' as const;
 export const WORKER_SESSION_RECEIPT_SCHEMA = 'worker_session_retrieval_receipt_v0' as const;
 export const WORKER_SESSION_PROVIDER_ID = 'workbench-session-store' as const;
+export const WORKER_SESSION_DISABLED_PROVIDER_ID = 'disabled' as const;
+export const WORKER_SESSION_RETRIEVAL_SETTING_KEY = 'workerSessionRetrieval' as const;
+
+export interface WorkerSessionRetrievalSettings {
+  enabled?: boolean;
+}
 
 export const SESSION_RETRIEVAL_OPERATIONS = ['locate', 'timeline', 'search', 'read_slice'] as const;
 export const SESSION_EVENT_KINDS = [
@@ -78,6 +84,8 @@ const MAX_SEARCH_TOTAL_CHARS = 3400;
 const DEFAULT_SLICE_MAX_CHARS = 2000;
 const HARD_SLICE_MAX_CHARS = 8000;
 const TIER3_RAW_DUMP_THRESHOLD = 4000;
+const DEFAULT_MAX_EVENTS_PER_SYNC = 600;
+const DEFAULT_MAX_CANDIDATE_TURNS = 64;
 
 export interface RetrievalBoundaryAssertions {
   advisory_only: true;
@@ -255,6 +263,7 @@ export interface WorkerSessionRetrievalResponse {
 
 export interface SessionRetrievalProvider {
   readonly providerId: string;
+  readonly configured?: boolean;
   locate(targets: readonly WorkerSessionBindingTarget[]): {
     bindings: WorkerSessionBindingDescriptor[];
     sourceClass: SessionSourceClass;
@@ -555,20 +564,111 @@ function normalizeRetrySig(rec: ExtractedTurnRecord): string {
 }
 
 /**
+ * No-op provider used while `workerSessionRetrieval` remains default-off.
+ * Never creates derived SQLite tables or reads thread events.
+ */
+export class DisabledSessionRetrievalProvider implements SessionRetrievalProvider {
+  readonly providerId = WORKER_SESSION_DISABLED_PROVIDER_ID;
+  readonly configured = false;
+
+  locate(): ReturnType<SessionRetrievalProvider['locate']> {
+    return { bindings: [], sourceClass: 'local_indexed_history', coverageState: 'provider_unavailable' };
+  }
+  timeline(): ReturnType<SessionRetrievalProvider['timeline']> {
+    return { items: [], sourceClass: 'local_indexed_history', coverageState: 'provider_unavailable', truncated: false, redactions: [] };
+  }
+  search(): ReturnType<SessionRetrievalProvider['search']> {
+    return { hits: [], sourceClass: 'local_indexed_history', coverageState: 'provider_unavailable', truncated: false, redactions: [] };
+  }
+  readSlice(): ReturnType<SessionRetrievalProvider['readSlice']> {
+    return {
+      slice: null,
+      sourceClass: 'local_indexed_history',
+      coverageState: 'provider_unavailable',
+      redactions: [],
+      reasonCode: 'provider_not_configured',
+    };
+  }
+}
+
+interface StoredTurnRow {
+  thread_id: string;
+  turn_id: string;
+  turn_index: number;
+  ts: string;
+  max_seq: number;
+  turn_input: string;
+  assistant_conclusion: string;
+  tool_intent: string;
+  error_signature: string;
+  touched_files: string;
+  tool_names: string;
+  max_exit_code: number;
+  has_error: number;
+  last_event_ref: string;
+  redaction_categories: string;
+}
+
+function escapeSqlLike(raw: string): string {
+  return raw.replace(/[\\%_]/g, (m) => `\\${m}`);
+}
+
+function rowToExtractedRecord(r: StoredTurnRow): ExtractedTurnRecord {
+  let parsedRedactions: RedactionCategory[] = [];
+  try {
+    const parsed = JSON.parse(r.redaction_categories);
+    if (Array.isArray(parsed)) parsedRedactions = parsed.filter((x): x is RedactionCategory => typeof x === 'string');
+  } catch {
+    parsedRedactions = [];
+  }
+  return {
+    threadId: r.thread_id,
+    turnId: r.turn_id,
+    turnIndex: r.turn_index,
+    ts: r.ts,
+    maxSeq: r.max_seq,
+    turnInput: r.turn_input,
+    assistantConclusion: r.assistant_conclusion,
+    toolIntent: r.tool_intent,
+    errorSignature: r.error_signature,
+    touchedFiles: r.touched_files ? r.touched_files.split(' ').filter(Boolean) : [],
+    toolNames: r.tool_names ? r.tool_names.split(' ').filter(Boolean) : [],
+    maxExitCode: r.max_exit_code,
+    hasError: Boolean(r.has_error),
+    lastEventRef: r.last_event_ref,
+    sourceClass: 'local_indexed_history',
+    isHotTail: false,
+    redactionCategories: parsedRedactions,
+  };
+}
+
+/**
  * Default Workbench SQLite provider combining:
+ * - Opt-in lazy schema creation (never mutates baseline Workbench SQLite until an enabled read executes)
+ * - Bounded incremental per-thread watermark sync (`Store.listEvents(threadId, watermarkSeq, budget)`)
  * - Tier-1/2 structured extraction (excluding Tier-3 large raw dumps and private reasoning)
- * - Per-thread watermark + `extractGrams` (CJK 1/2-gram + ASCII 3-gram + cross-script) pruning
+ * - Pre-materialization SQL gram & facet candidate pruning (`extractGrams` + indexed predicates)
  * - Live hot-tail bypass for unindexed running turns (`events` + `context_tool_current`)
- * - Structured facet filters, retry-storm collapse, and superseded-by resolution linking
+ * - Retry-storm collapse and superseded-by resolution linking
  */
 export class WorkbenchSessionRetrievalProvider implements SessionRetrievalProvider {
   readonly providerId = WORKER_SESSION_PROVIDER_ID;
+  readonly configured = true;
+  private schemaReady = false;
+  private readonly maxEventsPerSync: number;
+  private readonly maxCandidateTurns: number;
 
-  constructor(private readonly store: Store) {
-    this.ensureSchema(store.db);
+  constructor(
+    private readonly store: Store,
+    opts: { maxEventsPerSync?: number; maxCandidateTurns?: number } = {},
+  ) {
+    this.maxEventsPerSync = Math.max(8, Math.trunc(opts.maxEventsPerSync ?? DEFAULT_MAX_EVENTS_PER_SYNC));
+    this.maxCandidateTurns = Math.max(8, Math.trunc(opts.maxCandidateTurns ?? DEFAULT_MAX_CANDIDATE_TURNS));
   }
 
-  private ensureSchema(db: DatabaseSync): void {
+  private ensureSchema(): void {
+    if (this.schemaReady) return;
+    const db = this.store.db;
     db.exec(`
       CREATE TABLE IF NOT EXISTS worker_session_retrieval_watermarks (
         thread_id TEXT PRIMARY KEY REFERENCES threads(id) ON DELETE CASCADE,
@@ -595,6 +695,8 @@ export class WorkbenchSessionRetrievalProvider implements SessionRetrievalProvid
       );
       CREATE INDEX IF NOT EXISTS idx_wsr_turns_meta
         ON worker_session_retrieval_turns(thread_id, max_exit_code, has_error);
+      CREATE INDEX IF NOT EXISTS idx_wsr_turns_order
+        ON worker_session_retrieval_turns(thread_id, turn_index DESC);
       CREATE TABLE IF NOT EXISTS worker_session_retrieval_grams (
         gram TEXT NOT NULL,
         thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
@@ -607,22 +709,35 @@ export class WorkbenchSessionRetrievalProvider implements SessionRetrievalProvid
     if (!cols.some((c) => c.name === 'redaction_categories')) {
       db.exec(`ALTER TABLE worker_session_retrieval_turns ADD COLUMN redaction_categories TEXT NOT NULL DEFAULT '[]'`);
     }
+    this.schemaReady = true;
   }
 
-  /** Sync completed turns per thread up to the latest completed turn boundary, leaving open tail unindexed. */
-  private syncThread(threadId: string): { watermarkSeq: number; hotTail: ExtractedTurnRecord[] } {
+  /**
+   * Sync completed turns per thread starting strictly after `indexed_seq` up to `maxEventsPerSync`.
+   * Warm queries with no new events read 0 rows from `events`. When new events exceed `maxEventsPerSync`,
+   * completed turns within the budget advance the watermark and `backlogRemaining` signals `partial` coverage.
+   */
+  private syncThread(threadId: string): {
+    watermarkSeq: number;
+    hotTail: ExtractedTurnRecord[];
+    backlogRemaining: boolean;
+  } {
+    this.ensureSchema();
     const row = this.store.db
       .prepare('SELECT indexed_seq FROM worker_session_retrieval_watermarks WHERE thread_id = ?')
       .get(threadId) as { indexed_seq: number } | undefined;
     let watermarkSeq = row?.indexed_seq ?? 0;
 
+    const fetched = this.store.listEvents(threadId, watermarkSeq, this.maxEventsPerSync + 1);
+    if (!fetched.length) return { watermarkSeq, hotTail: [], backlogRemaining: false };
+
+    const scanBudgetReached = fetched.length > this.maxEventsPerSync;
+    const events = scanBudgetReached ? fetched.slice(0, this.maxEventsPerSync) : fetched;
+
     const existingCountRow = this.store.db
       .prepare('SELECT COUNT(*) AS count FROM worker_session_retrieval_turns WHERE thread_id = ?')
       .get(threadId) as { count: number };
     let nextTurnIndex = existingCountRow.count;
-
-    const events = this.store.listEvents(threadId, 0, -1).filter((ev) => ev.seq > watermarkSeq);
-    if (!events.length) return { watermarkSeq, hotTail: [] };
 
     const byTurn = new Map<string, StoredEvent[]>();
     const turnOrder: string[] = [];
@@ -645,20 +760,30 @@ export class WorkbenchSessionRetrievalProvider implements SessionRetrievalProvid
     for (const turnId of turnOrder) {
       const turnEvents = byTurn.get(turnId)!;
       const isClosed = turnEvents.some((ev) => ev.type === 'turn.done' || ev.type === 'turn.error');
-      const turnIdx = nextTurnIndex++;
+      const existingIdxRow = this.store.db
+        .prepare('SELECT turn_index FROM worker_session_retrieval_turns WHERE thread_id = ? AND turn_id = ?')
+        .get(threadId, turnId) as { turn_index: number } | undefined;
+      const turnIdx = existingIdxRow ? existingIdxRow.turn_index : nextTurnIndex++;
+
       if (!sawOpenTurn && isClosed) {
-        const allTurnEvents = watermarkSeq > 0 ? this.store.listTurnEvents(threadId, turnId) : turnEvents;
-        const rec = extractTurnRecord(threadId, turnId, turnIdx, allTurnEvents, 'local_indexed_history', false);
+        const completeEvents =
+          turnEvents[0]?.type === 'turn.started'
+            ? turnEvents
+            : this.store.listTurnEvents(threadId, turnId, Math.max(0, (turnEvents[0]?.seq ?? 1) - this.maxEventsPerSync)).slice(0, this.maxEventsPerSync);
+        const rec = extractTurnRecord(threadId, turnId, turnIdx, completeEvents, 'local_indexed_history', false);
         completedRecords.push(rec);
         newWatermark = Math.max(newWatermark, rec.maxSeq);
       } else {
         sawOpenTurn = true;
-        const allTurnEvents = this.store.listTurnEvents(threadId, turnId);
+        const tailEvents =
+          turnEvents[0]?.type === 'turn.started'
+            ? turnEvents
+            : this.store.listTurnEvents(threadId, turnId, Math.max(0, (turnEvents[0]?.seq ?? 1) - this.maxEventsPerSync)).slice(0, this.maxEventsPerSync);
         const rec = extractTurnRecord(
           threadId,
           turnId,
           turnIdx,
-          allTurnEvents.length ? allTurnEvents : turnEvents,
+          tailEvents.length ? tailEvents : turnEvents,
           'live_host_observation',
           true,
         );
@@ -727,78 +852,31 @@ export class WorkbenchSessionRetrievalProvider implements SessionRetrievalProvid
       watermarkSeq = newWatermark;
     }
 
-    return { watermarkSeq, hotTail };
+    return { watermarkSeq, hotTail, backlogRemaining: scanBudgetReached };
   }
 
-  private loadRecordsForThreads(targets: readonly WorkerSessionBindingTarget[]): {
-    indexed: ExtractedTurnRecord[];
+  private syncTargets(targets: readonly WorkerSessionBindingTarget[]): {
+    localTargets: WorkerSessionBindingTarget[];
     hotTail: ExtractedTurnRecord[];
     hasUnreadable: boolean;
+    anyBacklog: boolean;
   } {
-    const indexed: ExtractedTurnRecord[] = [];
+    const localTargets: WorkerSessionBindingTarget[] = [];
     const hotTail: ExtractedTurnRecord[] = [];
     let hasUnreadable = false;
+    let anyBacklog = false;
 
     for (const target of targets) {
       if (!target.threadId || target.host) {
         hasUnreadable = true;
         continue;
       }
+      localTargets.push(target);
       const sync = this.syncThread(target.threadId);
       hotTail.push(...sync.hotTail);
-      const rows = this.store.db
-        .prepare(
-          `SELECT thread_id, turn_id, turn_index, ts, max_seq, turn_input, assistant_conclusion,
-                  tool_intent, error_signature, touched_files, tool_names, max_exit_code, has_error, last_event_ref, redaction_categories
-           FROM worker_session_retrieval_turns WHERE thread_id = ? ORDER BY turn_index ASC`,
-        )
-        .all(target.threadId) as Array<{
-        thread_id: string;
-        turn_id: string;
-        turn_index: number;
-        ts: string;
-        max_seq: number;
-        turn_input: string;
-        assistant_conclusion: string;
-        tool_intent: string;
-        error_signature: string;
-        touched_files: string;
-        tool_names: string;
-        max_exit_code: number;
-        has_error: number;
-        last_event_ref: string;
-        redaction_categories: string;
-      }>;
-      for (const r of rows) {
-        let parsedRedactions: RedactionCategory[] = [];
-        try {
-          const parsed = JSON.parse(r.redaction_categories);
-          if (Array.isArray(parsed)) parsedRedactions = parsed.filter((x): x is RedactionCategory => typeof x === 'string');
-        } catch {
-          parsedRedactions = [];
-        }
-        indexed.push({
-          threadId: r.thread_id,
-          turnId: r.turn_id,
-          turnIndex: r.turn_index,
-          ts: r.ts,
-          maxSeq: r.max_seq,
-          turnInput: r.turn_input,
-          assistantConclusion: r.assistant_conclusion,
-          toolIntent: r.tool_intent,
-          errorSignature: r.error_signature,
-          touchedFiles: r.touched_files ? r.touched_files.split(' ').filter(Boolean) : [],
-          toolNames: r.tool_names ? r.tool_names.split(' ').filter(Boolean) : [],
-          maxExitCode: r.max_exit_code,
-          hasError: Boolean(r.has_error),
-          lastEventRef: r.last_event_ref,
-          sourceClass: 'local_indexed_history',
-          isHotTail: false,
-          redactionCategories: parsedRedactions,
-        });
-      }
+      if (sync.backlogRemaining) anyBacklog = true;
     }
-    return { indexed, hotTail, hasUnreadable };
+    return { localTargets, hotTail, hasUnreadable, anyBacklog };
   }
 
   locate(targets: readonly WorkerSessionBindingTarget[]): {
@@ -808,6 +886,7 @@ export class WorkbenchSessionRetrievalProvider implements SessionRetrievalProvid
   } {
     let anyRemote = false;
     let anyLive = false;
+    let anyPartial = false;
     const bindings: WorkerSessionBindingDescriptor[] = [];
 
     for (const target of targets) {
@@ -829,38 +908,83 @@ export class WorkbenchSessionRetrievalProvider implements SessionRetrievalProvid
         continue;
       }
 
-      const { indexed, hotTail } = this.loadRecordsForThreads([target]);
-      const byTurn = new Map<string, ExtractedTurnRecord>();
-      for (const rec of indexed) byTurn.set(rec.turnId, rec);
-      for (const rec of hotTail) {
-        anyLive = true;
-        byTurn.set(rec.turnId, rec);
-      }
-      const all = [...byTurn.values()].sort((a, b) => a.turnIndex - b.turnIndex);
-      const latest = all.at(-1) ?? null;
-      const lastErr = [...all].reverse().find((r) => r.hasError) ?? null;
-      const touched = [...new Set(all.slice(-3).flatMap((r) => r.touchedFiles))].slice(0, 8);
-      if (target.hostObservedState === 'running') anyLive = true;
+      const sync = this.syncThread(target.threadId);
+      if (sync.backlogRemaining) anyPartial = true;
+      if (sync.hotTail.length || target.hostObservedState === 'running') anyLive = true;
+
+      const latestRow = this.store.db
+        .prepare(
+          `SELECT turn_id, turn_index FROM worker_session_retrieval_turns
+           WHERE thread_id = ? ORDER BY turn_index DESC LIMIT 1`,
+        )
+        .get(target.threadId) as { turn_id: string; turn_index: number } | undefined;
+
+      const lastErrRow = this.store.db
+        .prepare(
+          `SELECT last_event_ref, turn_index FROM worker_session_retrieval_turns
+           WHERE thread_id = ? AND has_error = 1 ORDER BY turn_index DESC LIMIT 1`,
+        )
+        .get(target.threadId) as { last_event_ref: string; turn_index: number } | undefined;
+
+      const recentFileRows = this.store.db
+        .prepare(
+          `SELECT touched_files FROM worker_session_retrieval_turns
+           WHERE thread_id = ? ORDER BY turn_index DESC LIMIT 3`,
+        )
+        .all(target.threadId) as Array<{ touched_files: string }>;
+
+      const orderedTail = [...sync.hotTail].sort((a, b) => a.turnIndex - b.turnIndex);
+      const latestTail = orderedTail.at(-1);
+      const latestTurnId =
+        latestTail && (!latestRow || latestTail.turnIndex >= latestRow.turn_index)
+          ? latestTail.turnId
+          : latestRow?.turn_id ?? null;
+
+      const lastTailErr = [...orderedTail].reverse().find((r) => r.hasError);
+      const lastErrorRef =
+        lastTailErr && (!lastErrRow || lastTailErr.turnIndex >= lastErrRow.turn_index)
+          ? lastTailErr.lastEventRef
+          : lastErrRow?.last_event_ref ?? null;
+
+      const indexedRecentFiles = recentFileRows
+        .slice()
+        .reverse()
+        .flatMap((r) => (r.touched_files ? r.touched_files.split(' ').filter(Boolean) : []));
+      const touched = [...new Set([...indexedRecentFiles, ...orderedTail.flatMap((r) => r.touchedFiles)])].slice(-8);
+
+      const uncertaintyReason: RetrievalReasonCode | undefined = sync.backlogRemaining
+        ? 'budget_truncated'
+        : targets.length > 1
+          ? 'multiple_bindings'
+          : undefined;
 
       bindings.push({
         session_ref: target.sessionRef,
         target_agent_id: target.targetAgentId,
         target_name: target.targetName,
         role: target.role,
-        source_class: hotTail.length || target.hostObservedState === 'running' ? 'live_host_observation' : 'local_indexed_history',
+        source_class: sync.hotTail.length || target.hostObservedState === 'running' ? 'live_host_observation' : 'local_indexed_history',
         host_observed_state: target.hostObservedState,
-        coverage_state: 'complete',
-        latest_turn_id: latest?.turnId ?? null,
-        last_error_ref: lastErr?.lastEventRef ?? null,
+        coverage_state: sync.backlogRemaining ? 'partial' : 'complete',
+        latest_turn_id: latestTurnId,
+        last_error_ref: lastErrorRef,
         touched_files: touched,
-        ...(targets.length > 1 ? { uncertainty_reason: 'multiple_bindings' as const } : {}),
+        ...(uncertaintyReason ? { uncertainty_reason: uncertaintyReason } : {}),
       });
     }
+
+    const coverageState: CoverageState = anyRemote
+      ? bindings.some((b) => b.coverage_state !== 'provider_unavailable')
+        ? 'partial'
+        : 'provider_unavailable'
+      : anyPartial
+        ? 'partial'
+        : 'complete';
 
     return {
       bindings,
       sourceClass: anyLive ? 'live_host_observation' : 'local_indexed_history',
-      coverageState: anyRemote ? (bindings.some((b) => b.coverage_state === 'complete') ? 'partial' : 'provider_unavailable') : 'complete',
+      coverageState,
     };
   }
 
@@ -874,16 +998,36 @@ export class WorkbenchSessionRetrievalProvider implements SessionRetrievalProvid
     truncated: boolean;
     redactions: RedactionCategory[];
   } {
-    const { indexed, hotTail, hasUnreadable } = this.loadRecordsForThreads(targets);
+    const { localTargets, hotTail, hasUnreadable, anyBacklog } = this.syncTargets(targets);
     const merged = new Map<string, ExtractedTurnRecord>();
-    for (const rec of indexed) merged.set(`${rec.threadId}:${rec.turnId}`, rec);
+    let sqlMoreAvailable = false;
+
+    if (localTargets.length > 0) {
+      const threadIds = localTargets.map((t) => t.threadId!);
+      const placeholders = threadIds.map(() => '?').join(', ');
+      const rows = this.store.db
+        .prepare(
+          `SELECT thread_id, turn_id, turn_index, ts, max_seq, turn_input, assistant_conclusion,
+                  tool_intent, error_signature, touched_files, tool_names, max_exit_code, has_error, last_event_ref, redaction_categories
+           FROM worker_session_retrieval_turns
+           WHERE thread_id IN (${placeholders})
+           ORDER BY ts DESC, turn_index DESC
+           LIMIT ?`,
+        )
+        .all(...threadIds, opts.limit + 1) as unknown as StoredTurnRow[];
+      if (rows.length > opts.limit) sqlMoreAvailable = true;
+      for (const r of rows.slice(0, opts.limit + 1)) {
+        const rec = rowToExtractedRecord(r);
+        merged.set(`${rec.threadId}:${rec.turnId}`, rec);
+      }
+    }
     for (const rec of hotTail) merged.set(`${rec.threadId}:${rec.turnId}`, rec);
 
     const ordered = [...merged.values()].sort((a, b) => (b.ts !== a.ts ? b.ts.localeCompare(a.ts) : b.turnIndex - a.turnIndex));
     const items: WorkerSessionTimelineItem[] = [];
     const redactions = new Set<RedactionCategory>();
     let totalChars = 0;
-    let truncated = false;
+    let truncated = sqlMoreAvailable || anyBacklog;
 
     for (const rec of ordered) {
       if (items.length >= opts.limit) {
@@ -912,10 +1056,17 @@ export class WorkbenchSessionRetrievalProvider implements SessionRetrievalProvid
       });
     }
 
+    const coverageState: CoverageState =
+      hasUnreadable && !localTargets.length && !items.length
+        ? 'provider_unavailable'
+        : hasUnreadable || anyBacklog
+          ? 'partial'
+          : 'complete';
+
     return {
       items,
       sourceClass: hotTail.length ? 'live_host_observation' : 'local_indexed_history',
-      coverageState: hasUnreadable ? (items.length ? 'partial' : 'provider_unavailable') : 'complete',
+      coverageState,
       truncated,
       redactions: [...redactions],
     };
@@ -940,53 +1091,129 @@ export class WorkbenchSessionRetrievalProvider implements SessionRetrievalProvid
       if (t.threadId && !t.host) targetByThread.set(t.threadId, t);
     }
 
-    const { indexed, hotTail, hasUnreadable } = this.loadRecordsForThreads(targets);
+    const { localTargets, hotTail, hasUnreadable, anyBacklog } = this.syncTargets(targets);
     const terms = opts.query
       .trim()
       .split(/\s+/)
       .map((s) => s.trim())
       .filter(Boolean);
     const queryGrams = extractQueryGrams(opts.query);
+    const facets = opts.facets;
+    const candidateCap = Math.max(opts.limit * 8, this.maxCandidateTurns);
+    let candidateCapHit = false;
 
-    // Use gram postings to prune indexed candidates when every term produces indexable grams.
-    let allowedIndexedKeys: Set<string> | null = null;
-    if (queryGrams.size > 0 && targetByThread.size > 0) {
-      const threadIds = [...targetByThread.keys()];
-      const placeholders = threadIds.map(() => '?').join(', ');
-      const stmt = this.store.db.prepare(
-        `SELECT thread_id, turn_id FROM worker_session_retrieval_grams
-         WHERE gram = ? AND thread_id IN (${placeholders})`,
-      );
-      for (const gram of queryGrams) {
-        const rows = stmt.all(gram, ...threadIds) as Array<{ thread_id: string; turn_id: string }>;
-        const set = new Set(rows.map((r) => `${r.thread_id}:${r.turn_id}`));
-        if (allowedIndexedKeys === null) {
-          allowedIndexedKeys = set;
-        } else {
-          for (const k of allowedIndexedKeys) {
-            if (!set.has(k)) allowedIndexedKeys.delete(k);
+    const merged = new Map<string, ExtractedTurnRecord>();
+
+    if (localTargets.length > 0) {
+      const threadIds = localTargets.map((t) => t.threadId!);
+      const threadPlaceholders = threadIds.map(() => '?').join(', ');
+
+      const facetClauses: string[] = [];
+      const facetParams: Array<string | number> = [];
+      if (facets?.exitCode !== undefined) {
+        facetClauses.push('max_exit_code = ?');
+        facetParams.push(facets.exitCode);
+      }
+      if (facets?.file) {
+        facetClauses.push("LOWER(touched_files) LIKE ? ESCAPE '\\'");
+        facetParams.push(`%${escapeSqlLike(facets.file.toLowerCase())}%`);
+      }
+      if (facets?.toolName) {
+        facetClauses.push("LOWER(tool_names) LIKE ? ESCAPE '\\'");
+        facetParams.push(`%${escapeSqlLike(facets.toolName.toLowerCase())}%`);
+      }
+      if (facets?.eventKinds?.length === 1 && facets.eventKinds[0] === 'tool_error') {
+        facetClauses.push('has_error = 1');
+      }
+      const facetWhere = facetClauses.length ? ` AND ${facetClauses.join(' AND ')}` : '';
+
+      if (queryGrams.size > 0) {
+        // Intersect gram postings in SQLite BEFORE touching worker_session_retrieval_turns.
+        let allowedIndexedKeys: Set<string> | null = null;
+        const gramStmt = this.store.db.prepare(
+          `SELECT thread_id, turn_id FROM worker_session_retrieval_grams
+           WHERE gram = ? AND thread_id IN (${threadPlaceholders})`,
+        );
+        for (const gram of queryGrams) {
+          const rows = gramStmt.all(gram, ...threadIds) as Array<{ thread_id: string; turn_id: string }>;
+          const set = new Set(rows.map((r) => `${r.thread_id}\0${r.turn_id}`));
+          if (allowedIndexedKeys === null) {
+            allowedIndexedKeys = set;
+          } else {
+            for (const k of allowedIndexedKeys) {
+              if (!set.has(k)) allowedIndexedKeys.delete(k);
+            }
+          }
+          if (allowedIndexedKeys.size === 0) break;
+        }
+
+        if (allowedIndexedKeys && allowedIndexedKeys.size > 0) {
+          const turnIdsByThread = new Map<string, string[]>();
+          for (const key of allowedIndexedKeys) {
+            const sep = key.indexOf('\0');
+            const tid = key.slice(0, sep);
+            const turnId = key.slice(sep + 1);
+            let arr = turnIdsByThread.get(tid);
+            if (!arr) {
+              arr = [];
+              turnIdsByThread.set(tid, arr);
+            }
+            arr.push(turnId);
+          }
+
+          let remainingFetch = candidateCap + 1;
+          for (const [tid, turnIds] of turnIdsByThread) {
+            if (remainingFetch <= 0) break;
+            const batchIds = turnIds.slice(-Math.max(remainingFetch * 2, 64));
+            if (turnIds.length > batchIds.length) candidateCapHit = true;
+            const turnPlaceholders = batchIds.map(() => '?').join(', ');
+            const rows = this.store.db
+              .prepare(
+                `SELECT thread_id, turn_id, turn_index, ts, max_seq, turn_input, assistant_conclusion,
+                        tool_intent, error_signature, touched_files, tool_names, max_exit_code, has_error, last_event_ref, redaction_categories
+                 FROM worker_session_retrieval_turns
+                 WHERE thread_id = ? AND turn_id IN (${turnPlaceholders})${facetWhere}
+                 ORDER BY turn_index DESC
+                 LIMIT ?`,
+              )
+              .all(tid, ...batchIds, ...facetParams, remainingFetch) as unknown as StoredTurnRow[];
+            if (rows.length >= remainingFetch) candidateCapHit = true;
+            for (const r of rows.slice(0, candidateCap)) {
+              const rec = rowToExtractedRecord(r);
+              merged.set(`${rec.threadId}:${rec.turnId}`, rec);
+              remainingFetch -= 1;
+              if (remainingFetch <= 1 && merged.size >= candidateCap) break;
+            }
           }
         }
-        if (allowedIndexedKeys.size === 0) break;
+      } else {
+        // Facet-only or short-term query without 3-char ASCII grams: push SQL facets + bounded LIMIT directly.
+        const rows = this.store.db
+          .prepare(
+            `SELECT thread_id, turn_id, turn_index, ts, max_seq, turn_input, assistant_conclusion,
+                    tool_intent, error_signature, touched_files, tool_names, max_exit_code, has_error, last_event_ref, redaction_categories
+             FROM worker_session_retrieval_turns
+             WHERE thread_id IN (${threadPlaceholders})${facetWhere}
+             ORDER BY turn_index DESC
+             LIMIT ?`,
+          )
+          .all(...threadIds, ...facetParams, candidateCap + 1) as unknown as StoredTurnRow[];
+        if (rows.length > candidateCap) candidateCapHit = true;
+        for (const r of rows.slice(0, candidateCap)) {
+          const rec = rowToExtractedRecord(r);
+          merged.set(`${rec.threadId}:${rec.turnId}`, rec);
+        }
       }
     }
 
-    // Merge indexed candidates with live hot tail (hot tail ALWAYS overrides indexed for the same turn).
-    const merged = new Map<string, ExtractedTurnRecord>();
-    for (const rec of indexed) {
-      const key = `${rec.threadId}:${rec.turnId}`;
-      if (allowedIndexedKeys && !allowedIndexedKeys.has(key)) continue;
-      merged.set(key, rec);
-    }
+    // Live hot-tail ALWAYS overrides indexed candidates for the same turn.
     for (const rec of hotTail) {
       merged.set(`${rec.threadId}:${rec.turnId}`, rec);
     }
 
-    const facets = opts.facets;
     const scored: Array<{ score: number; rec: ExtractedTurnRecord }> = [];
 
     for (const rec of merged.values()) {
-      // Facet pre-filters
       if (facets?.exitCode !== undefined && rec.maxExitCode !== facets.exitCode) continue;
       if (facets?.file) {
         const fileNeedle = facets.file.toLowerCase();
@@ -1032,21 +1259,50 @@ export class WorkbenchSessionRetrievalProvider implements SessionRetrievalProvid
 
     scored.sort((a, b) => (b.score !== a.score ? b.score - a.score : b.rec.ts !== a.rec.ts ? b.rec.ts.localeCompare(a.rec.ts) : b.rec.turnIndex - a.rec.turnIndex));
 
-    const allByThread = new Map<string, ExtractedTurnRecord[]>();
-    for (const rec of [...indexed, ...hotTail]) {
-      let arr = allByThread.get(rec.threadId);
+    const hotTailByThread = new Map<string, ExtractedTurnRecord[]>();
+    for (const rec of hotTail) {
+      let arr = hotTailByThread.get(rec.threadId);
       if (!arr) {
         arr = [];
-        allByThread.set(rec.threadId, arr);
+        hotTailByThread.set(rec.threadId, arr);
       }
       arr.push(rec);
     }
 
-    const collapsed: Array<{ hit: WorkerSessionSearchHit; supersededByTurn?: string; threadId: string; rawScore: number }> = [];
+    const findResolutionTurn = (rec: ExtractedTurnRecord): ExtractedTurnRecord | undefined => {
+      const cleanIndexedRows = this.store.db
+        .prepare(
+          `SELECT thread_id, turn_id, turn_index, ts, max_seq, turn_input, assistant_conclusion,
+                  tool_intent, error_signature, touched_files, tool_names, max_exit_code, has_error, last_event_ref, redaction_categories
+           FROM worker_session_retrieval_turns
+           WHERE thread_id = ? AND turn_index > ? AND has_error = 0
+           ORDER BY turn_index ASC
+           LIMIT 8`,
+        )
+        .all(rec.threadId, rec.turnIndex) as unknown as StoredTurnRow[];
+      const candidates = [
+        ...cleanIndexedRows.map(rowToExtractedRecord),
+        ...(hotTailByThread.get(rec.threadId) ?? []).filter((cand) => cand.turnIndex > rec.turnIndex && !cand.hasError),
+      ];
+      if (!candidates.length) return undefined;
+      const fileSet = new Set(rec.touchedFiles);
+      const toolSet = new Set(rec.toolNames);
+      return candidates.sort((a, b) => {
+        const aFileOverlap = a.touchedFiles.some((f) => fileSet.has(f)) ? 1 : 0;
+        const bFileOverlap = b.touchedFiles.some((f) => fileSet.has(f)) ? 1 : 0;
+        if (bFileOverlap !== aFileOverlap) return bFileOverlap - aFileOverlap;
+        const aToolOverlap = a.toolNames.some((t) => toolSet.has(t)) ? 1 : 0;
+        const bToolOverlap = b.toolNames.some((t) => toolSet.has(t)) ? 1 : 0;
+        if (bToolOverlap !== aToolOverlap) return bToolOverlap - aToolOverlap;
+        return a.turnIndex - b.turnIndex;
+      })[0];
+    };
+
+    const collapsed: Array<{ hit: WorkerSessionSearchHit; resolutionRec?: ExtractedTurnRecord; threadId: string; rawScore: number }> = [];
     const sigMap = new Map<string, number>();
     const redactions = new Set<RedactionCategory>();
     let totalChars = 0;
-    let truncated = false;
+    let truncated = candidateCapHit || anyBacklog;
 
     for (const { score, rec } of scored) {
       const sig = rec.hasError && rec.errorSignature ? `${rec.threadId}:${normalizeRetrySig(rec)}` : null;
@@ -1062,24 +1318,8 @@ export class WorkbenchSessionRetrievalProvider implements SessionRetrievalProvid
       }
 
       const target = targetByThread.get(rec.threadId)!;
-      let supersededByTurn: string | undefined;
-      if (rec.hasError) {
-        const threadRecs = allByThread.get(rec.threadId) ?? [];
-        const fileSet = new Set(rec.touchedFiles);
-        const toolSet = new Set(rec.toolNames);
-        const newerClean = [...threadRecs]
-          .filter((cand) => cand.turnIndex > rec.turnIndex && !cand.hasError)
-          .sort((a, b) => {
-            const aFileOverlap = a.touchedFiles.some((f) => fileSet.has(f)) ? 1 : 0;
-            const bFileOverlap = b.touchedFiles.some((f) => fileSet.has(f)) ? 1 : 0;
-            if (bFileOverlap !== aFileOverlap) return bFileOverlap - aFileOverlap;
-            const aToolOverlap = a.toolNames.some((t) => toolSet.has(t)) ? 1 : 0;
-            const bToolOverlap = b.toolNames.some((t) => toolSet.has(t)) ? 1 : 0;
-            if (bToolOverlap !== aToolOverlap) return bToolOverlap - aToolOverlap;
-            return a.turnIndex - b.turnIndex;
-          })[0];
-        if (newerClean) supersededByTurn = newerClean.turnId;
-      }
+      const resolutionRec = rec.hasError ? findResolutionTurn(rec) : undefined;
+      const supersededByTurn = resolutionRec?.turnId;
 
       let rawSnippet = formatCompactHitSnippet(rec, target.targetName);
       if (supersededByTurn) rawSnippet += ` | superseded_by=${supersededByTurn}`;
@@ -1106,7 +1346,7 @@ export class WorkbenchSessionRetrievalProvider implements SessionRetrievalProvid
         ...(supersededByTurn ? { superseded_by_turn: supersededByTurn } : {}),
       };
       if (sig) sigMap.set(sig, collapsed.length);
-      collapsed.push({ hit, supersededByTurn, threadId: rec.threadId, rawScore: score });
+      collapsed.push({ hit, resolutionRec, threadId: rec.threadId, rawScore: score });
     }
 
     // Annotate collapsed repeat counts and surface linked resolution turns within remaining budget.
@@ -1116,12 +1356,12 @@ export class WorkbenchSessionRetrievalProvider implements SessionRetrievalProvid
       if ((item.hit.repeat_count ?? 1) > 1) {
         item.hit.snippet = redactRetrievalText(`${item.hit.snippet} (collapsed x${item.hit.repeat_count})`, MAX_HIT_CHARS).text;
       }
-      if (item.supersededByTurn && collapsed.length + companions.length < opts.limit) {
-        const fixKey = `${item.threadId}:${item.supersededByTurn}`;
+      if (item.resolutionRec && collapsed.length + companions.length < opts.limit) {
+        const fixRec = item.resolutionRec;
+        const fixKey = `${item.threadId}:${fixRec.turnId}`;
         if (existingKeys.has(fixKey)) continue;
-        const fixRec = (allByThread.get(item.threadId) ?? []).find((r) => r.turnId === item.supersededByTurn);
         const target = targetByThread.get(item.threadId);
-        if (fixRec && target) {
+        if (target) {
           const safeFix = redactRetrievalText(
             `[resolution for ${item.hit.turn_id}] ` + formatCompactHitSnippet(fixRec, target.targetName),
             MAX_HIT_CHARS,
@@ -1152,12 +1392,19 @@ export class WorkbenchSessionRetrievalProvider implements SessionRetrievalProvid
       ? [...companions, ...collapsed.map((c) => c.hit)].slice(0, opts.limit)
       : collapsed.map((c) => c.hit);
 
+    const coverageState: CoverageState =
+      hasUnreadable && !localTargets.length && !finalHits.length
+        ? 'provider_unavailable'
+        : hasUnreadable || anyBacklog || candidateCapHit
+          ? 'partial'
+          : 'complete';
+
     return {
       hits: finalHits,
       sourceClass: hotTail.length || finalHits.some((h) => h.source_class === 'live_host_observation')
         ? 'live_host_observation'
         : 'local_indexed_history',
-      coverageState: hasUnreadable ? (finalHits.length ? 'partial' : 'provider_unavailable') : 'complete',
+      coverageState,
       truncated,
       redactions: [...redactions],
     };
@@ -1414,7 +1661,21 @@ export class WorkerSessionRetrieval {
       });
     }
 
-    // 2. Preview-first gating: validate scope without calling provider.
+    // 2. Default-off provider check before preview/execute: never touch SQLite when disabled.
+    if (this.provider.configured === false) {
+      return makeResponse({
+        status: req.execute === true ? 'provider_unavailable' : 'preview',
+        reasonCode: 'provider_not_configured',
+        sourceClass: 'local_indexed_history',
+        coverageState: 'provider_unavailable',
+        redactions: [],
+        truncated: false,
+        providerCallCount: 0,
+        resultCount: 0,
+      });
+    }
+
+    // 3. Preview-first gating: validate scope without calling provider.
     if (req.execute !== true) {
       return makeResponse({
         status: 'preview',

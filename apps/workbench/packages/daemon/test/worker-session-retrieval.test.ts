@@ -19,6 +19,7 @@ import {
   WorkerSessionRetrieval,
   WORKER_SESSION_CONTEXT_SCHEMA,
   WORKER_SESSION_RECEIPT_SCHEMA,
+  WORKER_SESSION_RETRIEVAL_SETTING_KEY,
   WORKER_SESSION_SCOPE_SCHEMA,
   type WorkerSessionRetrievalResponse,
 } from '../src/worker-session-retrieval.js';
@@ -151,6 +152,7 @@ test('worker-session-retrieval enforces preview-first, scope isolation, and opaq
       ],
       deliveries: [],
     });
+    h.store.saveHubSetting(WORKER_SESSION_RETRIEVAL_SETTING_KEY, { enabled: true });
     h.store.saveCoordination('lead-1', team);
     const localCoord = new CoordinationManager(h.store, h.manager, h.socket);
 
@@ -445,6 +447,7 @@ test('loopx-context CLI round-trips session locate/search/timeline/read-slice ev
       answer: 'Encountered SQLITE_BUSY during test.',
     });
 
+    h.store.saveHubSetting(WORKER_SESSION_RETRIEVAL_SETTING_KEY, { enabled: true });
     h.store.saveCoordination(
       'lead-1',
       JSON.stringify({
@@ -505,6 +508,7 @@ test('CoordinationManager fails open with degraded/provider_unavailable on remot
   const h = makeStoreHarness();
   try {
     createThreadRow(h.store, 'lead-1', h.cwd, 'Lead');
+    h.store.saveHubSetting(WORKER_SESSION_RETRIEVAL_SETTING_KEY, { enabled: true });
     h.store.saveCoordination(
       'lead-1',
       JSON.stringify({
@@ -530,6 +534,259 @@ test('CoordinationManager fails open with degraded/provider_unavailable on remot
       assert.equal(located.context.bindings?.[0]?.uncertainty_reason, 'target_unreadable');
     } finally {
       coord.dispose();
+    }
+  } finally {
+    await h.close();
+  }
+});
+
+test('default-off preserves baseline Workbench SQLite schema and lead prompt until explicitly enabled', async () => {
+  const h = makeStoreHarness();
+  try {
+    const retrievalTables = () =>
+      (
+        h.store.db
+          .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE 'worker_session_retrieval_%' ORDER BY name")
+          .all() as Array<{ name: string }>
+      ).map((r) => r.name);
+
+    // Startup of makeStoreHarness() already constructed a default CoordinationManager: 0 retrieval tables created.
+    assert.deepEqual(retrievalTables(), []);
+
+    createThreadRow(h.store, 'lead-1', h.cwd, 'Lead');
+    createThreadRow(h.store, 'worker-alpha', h.cwd, 'alpha');
+    appendTurnEvents(h.store, 'worker-alpha', 'turn-1', {
+      ts: '2026-12-10T12:00:00.000Z',
+      ask: 'Check default-off gate',
+      tools: [{ name: 'run_command', command: 'npm test', file: 'gate.ts', exitCode: 1, output: 'ERR_DEFAULT_OFF_PROBE' }],
+      answer: 'Hit ERR_DEFAULT_OFF_PROBE.',
+    });
+    h.store.saveCoordination(
+      'lead-1',
+      JSON.stringify({
+        rootId: 'lead-1',
+        paused: false,
+        directories: [h.cwd],
+        agents: ['pi'],
+        members: [{ id: 'worker-alpha', name: 'alpha' }],
+        deliveries: [],
+      }),
+    );
+
+    const coord = new CoordinationManager(h.store, h.manager, h.socket);
+    try {
+      assert.equal(coord.isSessionRetrievalEnabled(), false);
+      assert.deepEqual(retrievalTables(), []);
+
+      // Baseline lead prompt omits `loopx-context session` while default-off.
+      const baselinePrompt = coord.instructions('lead-1', 'Coordinate task');
+      assert.ok(!baselinePrompt.includes('loopx-context session'));
+
+      // Invoking preview or --execute while disabled fails open as provider_not_configured with 0 new SQLite tables.
+      const disabledPreview = (await coord.command('lead-1', {
+        op: 'session',
+        operation: 'search',
+        target: 'alpha',
+        query: 'ERR_DEFAULT_OFF_PROBE',
+      })) as WorkerSessionRetrievalResponse;
+      assert.equal(disabledPreview.receipt.status, 'preview');
+      assert.equal(disabledPreview.receipt.reason_code, 'provider_not_configured');
+      assert.equal(disabledPreview.receipt.provider_call_count, 0);
+      assert.deepEqual(retrievalTables(), []);
+
+      const disabledExec = (await coord.command('lead-1', {
+        op: 'session',
+        operation: 'search',
+        target: 'alpha',
+        query: 'ERR_DEFAULT_OFF_PROBE',
+        execute: true,
+      })) as WorkerSessionRetrievalResponse;
+      assert.equal(disabledExec.receipt.status, 'provider_unavailable');
+      assert.equal(disabledExec.receipt.reason_code, 'provider_not_configured');
+      assert.equal(disabledExec.receipt.provider_call_count, 0);
+      assert.deepEqual(retrievalTables(), []);
+
+      // Independently opt in via canonical Workbench hubSetting: prompt, lazy schema, and retrieval activate cleanly.
+      h.store.saveHubSetting(WORKER_SESSION_RETRIEVAL_SETTING_KEY, { enabled: true });
+      assert.equal(coord.isSessionRetrievalEnabled(), true);
+      const enabledPrompt = coord.instructions('lead-1', 'Coordinate task');
+      assert.ok(enabledPrompt.includes('loopx-context session'));
+      // Even after opting in, preview alone still creates 0 derived tables.
+      const enabledPreview = (await coord.command('lead-1', {
+        op: 'session',
+        operation: 'search',
+        target: 'alpha',
+        query: 'ERR_DEFAULT_OFF_PROBE',
+      })) as WorkerSessionRetrievalResponse;
+      assert.equal(enabledPreview.receipt.status, 'preview');
+      assert.equal(enabledPreview.receipt.reason_code, 'preview_only');
+      assert.deepEqual(retrievalTables(), []);
+
+      const enabledExec = (await coord.command('lead-1', {
+        op: 'session',
+        operation: 'search',
+        target: 'alpha',
+        query: 'ERR_DEFAULT_OFF_PROBE',
+        execute: true,
+      })) as WorkerSessionRetrievalResponse;
+      assert.equal(enabledExec.receipt.status, 'completed');
+      assert.equal(enabledExec.context.hits?.[0]?.turn_id, 'turn-1');
+      assert.deepEqual(retrievalTables(), [
+        'worker_session_retrieval_grams',
+        'worker_session_retrieval_turns',
+        'worker_session_retrieval_watermarks',
+      ]);
+    } finally {
+      coord.dispose();
+    }
+  } finally {
+    await h.close();
+  }
+});
+
+test('warm limit=1 CLI queries read 0 historical raw events and input event budgets surface partial coverage', async () => {
+  const h = makeStoreHarness();
+  try {
+    createThreadRow(h.store, 'lead-1', h.cwd, 'Lead');
+    createThreadRow(h.store, 'worker-alpha', h.cwd, 'alpha');
+
+    // Populate 240 completed turns (720 raw events) with one distinctive target turn.
+    for (let i = 1; i <= 240; i++) {
+      const padded = String(i).padStart(3, '0');
+      appendTurnEvents(h.store, 'worker-alpha', `turn-${padded}`, {
+        ts: `2026-12-10T12:${String(Math.floor(i / 60)).padStart(2, '0')}:${String(i % 60).padStart(2, '0')}.000Z`,
+        ask: `Routine step ${padded}`,
+        tools: [
+          {
+            name: 'run_command',
+            command: `check --step ${padded}`,
+            file: i === 187 ? 'src/needle_target.ts' : `src/mod_${i % 12}.ts`,
+            exitCode: i === 187 ? 2 : 0,
+            output: i === 187 ? 'UniqueWarmWatermarkNeedle_187 failed check' : `step ${padded} ok`,
+          },
+        ],
+        answer: i === 187 ? 'Turn 187 hit UniqueWarmWatermarkNeedle_187.' : `Completed routine step ${padded}.`,
+      });
+    }
+
+    h.store.saveHubSetting(WORKER_SESSION_RETRIEVAL_SETTING_KEY, { enabled: true });
+    h.store.saveCoordination(
+      'lead-1',
+      JSON.stringify({
+        rootId: 'lead-1',
+        paused: false,
+        directories: [h.cwd],
+        agents: ['pi'],
+        members: [{ id: 'worker-alpha', name: 'alpha' }],
+        deliveries: [],
+      }),
+    );
+
+    const coord = new CoordinationManager(h.store, h.manager, h.socket);
+    const localServer = coordinationServer(coord);
+    const cliSocket = join(h.dir, 'ipc', 'warm-cli.sock');
+    await listenPrivate(localServer, cliSocket);
+
+    // Instrument Store.listEvents to verify exact SQLite watermark pushdown and raw-event read counts.
+    const origListEvents = h.store.listEvents.bind(h.store);
+    const listEventsCalls: Array<{ afterSeq: number; limit: number; returned: number }> = [];
+    h.store.listEvents = ((threadId: string, afterSeq = 0, limit = 5000) => {
+      const out = origListEvents(threadId, afterSeq, limit);
+      if (threadId === 'worker-alpha') {
+        listEventsCalls.push({ afterSeq, limit, returned: out.length });
+      }
+      return out;
+    }) as typeof h.store.listEvents;
+
+    try {
+      const env = { ...process.env, ...coord.environment('lead-1'), LOOPX_WORKBENCH_TEAM_SOCKET: cliSocket, LOOPX_NODE_BIN: process.execPath };
+      const runCli = async (args: string[]) => {
+        const { stdout } = await execFileAsync(cliBin, args, { env, encoding: 'utf8' });
+        return JSON.parse(stdout) as WorkerSessionRetrievalResponse;
+      };
+
+      // Initial sync catches up across the 720 raw events in bounded chunks (600 + remaining 120).
+      const firstCatchup = await runCli(['session', 'locate', 'alpha', '--execute']);
+      assert.equal(firstCatchup.receipt.coverage_state, 'partial');
+      assert.equal(firstCatchup.receipt.status, 'degraded');
+      const secondCatchup = await runCli(['session', 'locate', 'alpha', '--execute']);
+      assert.equal(secondCatchup.receipt.coverage_state, 'complete');
+      assert.equal(secondCatchup.receipt.status, 'completed');
+
+      // Reset counter and execute a warm limit=1 CLI search with unchanged watermark: MUST read 0 raw events!
+      listEventsCalls.length = 0;
+      const warmCliSearch = await runCli([
+        'session',
+        'search',
+        'alpha',
+        '--query',
+        'UniqueWarmWatermarkNeedle_187',
+        '--limit',
+        '1',
+        '--execute',
+      ]);
+      assert.equal(warmCliSearch.receipt.status, 'completed');
+      assert.equal(warmCliSearch.context.hits?.length, 1);
+      assert.equal(warmCliSearch.context.hits?.[0]?.turn_id, 'turn-187');
+      assert.equal(listEventsCalls.length, 1);
+      assert.ok(listEventsCalls[0]!.afterSeq >= 720, `expected pushed-down watermark >= 720, got ${listEventsCalls[0]!.afterSeq}`);
+      assert.equal(listEventsCalls[0]!.returned, 0, 'warm query must materialize 0 raw events from Store');
+
+      // Warm limit=1 timeline via CLI also reads 0 raw events.
+      listEventsCalls.length = 0;
+      const warmCliTimeline = await runCli(['session', 'timeline', 'alpha', '--limit', '1', '--execute']);
+      assert.equal(warmCliTimeline.context.timeline?.length, 1);
+      assert.equal(warmCliTimeline.context.timeline?.[0]?.turn_id, 'turn-240');
+      assert.equal(listEventsCalls[0]!.returned, 0);
+
+      // Verify tight per-sync input event budget on a fresh provider instance (`maxEventsPerSync: 15`).
+      for (let i = 241; i <= 255; i++) {
+        appendTurnEvents(h.store, 'worker-alpha', `turn-${i}`, {
+          ts: `2026-12-10T13:00:${String(i - 240).padStart(2, '0')}.000Z`,
+          ask: `Backlog turn ${i}`,
+          tools: [{ name: 'run_command', command: 'echo backlog', file: 'backlog.ts', exitCode: 0, output: `backlog_${i}` }],
+          answer: `Done ${i}`,
+        });
+      }
+      const budgetedProvider = new WorkbenchSessionRetrievalProvider(h.store, { maxEventsPerSync: 15 });
+      const budgetedRetrieval = new WorkerSessionRetrieval(budgetedProvider);
+      listEventsCalls.length = 0;
+      const partialRes = budgetedRetrieval.execute(
+        {
+          operation: 'timeline',
+          scope: {
+            schema_version: WORKER_SESSION_SCOPE_SCHEMA,
+            unit_scope_id: 'lead-1',
+            caller_agent_id: 'lead-1',
+            target_agent_id: 'alpha',
+          },
+          limit: 2,
+          execute: true,
+        },
+        {
+          authorizedTargets: [
+            {
+              targetAgentId: 'worker-alpha',
+              targetName: 'alpha',
+              threadId: 'worker-alpha',
+              sessionRef: opaqueSessionRef('worker-alpha'),
+              role: 'worker',
+              hostObservedState: 'idle',
+              requestIds: [],
+              todoIds: [],
+            },
+          ],
+        },
+      );
+      assert.equal(listEventsCalls[0]!.limit, 16);
+      assert.equal(listEventsCalls[0]!.returned, 16);
+      assert.equal(partialRes.receipt.status, 'degraded');
+      assert.equal(partialRes.receipt.coverage_state, 'partial');
+      assert.equal(partialRes.receipt.truncated, true);
+    } finally {
+      h.store.listEvents = origListEvents;
+      coord.dispose();
+      await new Promise<void>((r) => localServer.close(() => r()));
     }
   } finally {
     await h.close();
