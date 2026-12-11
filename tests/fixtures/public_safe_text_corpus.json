@@ -118,6 +118,18 @@
       "note": "No credential word arm covers the token label, so this is public-safe in both tiers; the word arms are the scheme name and the two vault words."
     },
     {
+      "id": "http_header_token_status_code",
+      "template": "X-Jwt-{TOKEN} 401 unauthorized",
+      "shape": "non_credential_prose",
+      "note": "A bare 3-digit HTTP status code separated by whitespace from a token header name is operational diagnostic prose, not a credential value."
+    },
+    {
+      "id": "token_http_status_code_prose",
+      "template": "upstream {TOKEN_LOWER} 503 refresh failed",
+      "shape": "non_credential_prose",
+      "note": "Bare 3-digit HTTP 1xx-5xx status codes after whitespace-delimited token mentions stay public-safe in both tiers."
+    },
+    {
       "id": "ordinary_public_url",
       "template": "metrics published at https://example.com/run-7/metrics.json",
       "shape": "remote_location_undecided",
@@ -222,6 +234,36 @@
       "template": "{TOKEN_LOWER} {DIGIT_VALUE}",
       "shape": "shaped_value_token",
       "note": "Newly rejected in BOTH tiers: neither the old word-only rule nor the previous value arms saw a token label with a space-separated value."
+    },
+    {
+      "id": "token_http_status_like_mixed_suffix",
+      "template": "X-Jwt-{TOKEN} 401abc",
+      "shape": "shaped_value_token",
+      "note": "Only an isolated 3-digit HTTP status code is excluded; appending token characters still looks like a credential value."
+    },
+    {
+      "id": "token_http_status_code_assignment",
+      "template": "{TOKEN_LOWER}=401",
+      "shape": "assignment_punctuation",
+      "note": "Explicit assignment punctuation still rejects even a 3-digit HTTP status code number."
+    },
+    {
+      "id": "token_http_status_code_copula",
+      "template": "{TOKEN_LOWER} is 401",
+      "shape": "shaped_value_token",
+      "note": "Copula spelling states a value assignment rather than an HTTP status diagnostic."
+    },
+    {
+      "id": "password_three_digit_pin",
+      "template": "{PASSWORD_LOWER} 401",
+      "shape": "shaped_value_token",
+      "note": "HTTP status exclusion applies only to Bearer/token diagnostics, never to password or secret values."
+    },
+    {
+      "id": "token_out_of_range_three_digits",
+      "template": "{TOKEN_LOWER} 999",
+      "shape": "shaped_value_token",
+      "note": "Numbers outside the 1xx-5xx HTTP status code range remain rejected as credential values."
     },
     {
       "id": "copula_password_digit_value",
@@ -337,6 +379,12 @@
       "template": "the {BEARER} token expired",
       "shape": "credential_word_only",
       "note": "The maintainer's own example in #5136: a sentence about an expired scheme is not a leak."
+    },
+    {
+      "id": "bearer_http_status_code_prose",
+      "template": "{BEARER} 401 from upstream gateway",
+      "shape": "credential_word_only",
+      "note": "Bare 3-digit HTTP status codes after Bearer are accepted as internal-state diagnostic prose while the strict publication tier still catches the Bearer word."
     },
     {
       "id": "password_word_in_prose",
