@@ -370,7 +370,28 @@ def test_idle_employee_chains_bounded_validated_progress_and_halts_on_non_progre
     guard = {"should_run": True, "effective_action": "normal_run", "selected_todo": todo}
     monkeypatch.setattr(continuation, "native_command", lambda *_a, **_kw: guard)
 
-    def _committed_progress_turn():
+    def _committed_progress_turn(*, replayed: bool = False):
+        if replayed:
+            return {
+                "status": "completed",
+                "response": {
+                    "native_loopx": {
+                        "status": "committed",
+                        "result_kind": "validated_progress",
+                        "replayed": True,
+                        "dry_run": False,
+                        "quota_slot_spend_count": 1,
+                        "effects": {"host_invoked": False, "state_written": False, "quota_spent": False},
+                        "journal_observation": {
+                            "recorded_effects": {"host_invoked": True, "state_written": True, "quota_spent": True}
+                        },
+                        "receipt": {
+                            "status": "committed",
+                            "lineage": {"goal_id": "example", "agent_id": "worker", "todo_id": "multi_turn_todo"},
+                        },
+                    }
+                },
+            }
         return {
             "status": "completed",
             "response": {
@@ -378,6 +399,10 @@ def test_idle_employee_chains_bounded_validated_progress_and_halts_on_non_progre
                     "status": "committed",
                     "result_kind": "validated_progress",
                     "effects": {"state_written": True, "quota_spent": True},
+                    "receipt": {
+                        "status": "committed",
+                        "lineage": {"goal_id": "example", "agent_id": "worker", "todo_id": "multi_turn_todo"},
+                    },
                 }
             },
         }
@@ -396,17 +421,20 @@ def test_idle_employee_chains_bounded_validated_progress_and_halts_on_non_progre
     service.submit.assert_called_with(
         "original", agent_id="worker", operation_id=f"{base}.progress.1", todo_id="multi_turn_todo", _automatic=True
     )
-    recorded[f"managed.{base}.progress.1"] = _committed_progress_turn()
+    # Native replay of an already-settled, quota-charged progress receipt ALSO chains cleanly.
+    recorded[f"managed.{base}.progress.1"] = _committed_progress_turn(replayed=True)
     assert continuation.advance_idle_session(service, monitor, actor) == {"turn_id": "next_turn"}
     service.submit.assert_called_with(
         "original", agent_id="worker", operation_id=f"{base}.progress.2", todo_id="multi_turn_todo", _automatic=True
     )
 
-    # Any non-progress terminal turn (e.g. wait, failed, uncharged progress, or running) halts the chain immediately.
+    # Any non-progress, uncharged replay, or lineage-mismatched turn halts the chain immediately.
     for stopper in (
         {"status": "completed", "response": {"native_loopx": {"status": "stopped", "result_kind": "wait", "effects": {"state_written": False, "quota_spent": False}}}},
         {"status": "completed", "response": {"native_loopx": {"status": "failed", "result_kind": "validation_failed", "effects": {"state_written": False, "quota_spent": False}}}},
         {"status": "completed", "response": {"native_loopx": {"status": "committed", "result_kind": "validated_progress", "effects": {"state_written": True, "quota_spent": False}}}},
+        {"status": "completed", "response": {"native_loopx": {"status": "committed", "result_kind": "validated_progress", "replayed": True, "dry_run": False, "quota_slot_spend_count": 0, "effects": {"host_invoked": False, "state_written": False, "quota_spent": False}, "journal_observation": {"recorded_effects": {"host_invoked": True, "state_written": True, "quota_spent": False}}}}},
+        {"status": "completed", "response": {"native_loopx": {"status": "committed", "result_kind": "validated_progress", "effects": {"state_written": True, "quota_spent": True}, "receipt": {"status": "committed", "lineage": {"goal_id": "example", "agent_id": "worker", "todo_id": "other_todo"}}}}},
         {"status": "running", "response": {}},
     ):
         recorded[f"managed.{base}.progress.2"] = stopper
