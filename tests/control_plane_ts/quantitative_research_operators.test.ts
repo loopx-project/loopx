@@ -664,6 +664,105 @@ test("Self-calibrating trajectory plateau avoids magic-percentage false resets a
   });
   assert.equal(proxyCliff.plateau_status, "yardstick_cliff_or_reversal");
   assert.equal(proxyCliff.recommended_meta_action, "fork_from_incumbent_and_recalibrate");
+
+  // 5. First-step huge cold-start dividend counterexample (100 -> 1000 -> 1050 -> 1100):
+  // arithmetic median([900, 50]) = 475 (0.15 * 475 = 71.25) would falsely mark steady +50 (~4.8%) climbs
+  // as a plateau; log-domain median + multiplicative log-step protection keeps productive_progression
+  // across 1e-8..1e8 unit scaling, reciprocal lower-is-better latency drops, and zero-crossing signed metrics,
+  // while still catching genuine subsequent tail decay (1100 -> 1101 -> 1102)!
+  const coldJumpProfile = {
+    metric: "throughput",
+    unit: "ops_s",
+    higher_is_better: true,
+    comparison_scope: "jump:v1",
+    input_revision: "rev-1",
+    evaluation_ref: "eval:jump-v1",
+  };
+  for (const scale of [1e-8, 1, 1e8]) {
+    const steadyAfterJump = evaluateTrajectoryPlateau({
+      node_id: "node:cold-jump",
+      authoritative: coldJumpProfile,
+      findings: [100, 1000, 1050, 1100].map((val, idx) => ({
+        finding_id: `cj-${idx}`,
+        node_id: "node:cold-jump",
+        status: "confirmed",
+        recorded_order: idx,
+        measurements: [
+          {
+            ...coldJumpProfile,
+            candidate_ref: `cand:cj:${idx}`,
+            evidence_ref: `ev:cj:${idx}`,
+            value: val * scale,
+          },
+        ],
+      })),
+    });
+    assert.equal(steadyAfterJump.plateau_status, "productive_progression");
+    assert.equal(steadyAfterJump.recommended_meta_action, "continue_current_mechanism");
+
+    const decayedAfterJump = evaluateTrajectoryPlateau({
+      node_id: "node:cold-jump",
+      authoritative: coldJumpProfile,
+      findings: [100, 1000, 1050, 1100, 1101, 1102].map((val, idx) => ({
+        finding_id: `cjd-${idx}`,
+        node_id: "node:cold-jump",
+        status: "confirmed",
+        recorded_order: idx,
+        measurements: [
+          {
+            ...coldJumpProfile,
+            candidate_ref: `cand:cjd:${idx}`,
+            evidence_ref: `ev:cjd:${idx}`,
+            value: val * scale,
+          },
+        ],
+      })),
+    });
+    assert.equal(decayedAfterJump.plateau_status, "self_calibrated_plateau");
+    assert.equal(decayedAfterJump.recommended_meta_action, "fork_from_incumbent_switch_mechanism");
+  }
+
+  // Reciprocal lower-is-better latency 10x cold-start drop followed by steady ~5% drops (1000 -> 100 -> 95 -> 90)
+  // and geometric halving (1000 -> 500 -> 250 -> 125 -> 62.5 -> 31.25 -> 15.625) remain productive_progression:
+  const latProfile = {
+    metric: "latency",
+    unit: "ms",
+    higher_is_better: false,
+    comparison_scope: "lat:v1",
+    input_revision: "rev-1",
+    evaluation_ref: "eval:lat-v1",
+  };
+  for (const series of [
+    [1000, 100, 95, 90],
+    [1000, 500, 250, 125, 62.5, 31.25, 15.625],
+  ]) {
+    const latEval = evaluateTrajectoryPlateau({
+      node_id: "node:lat-ratio",
+      authoritative: latProfile,
+      findings: series.map((val, idx) => ({
+        finding_id: `lr-${idx}`,
+        node_id: "node:lat-ratio",
+        status: "confirmed",
+        recorded_order: idx,
+        measurements: [{...latProfile, candidate_ref: `cand:lr:${idx}`, evidence_ref: `ev:lr:${idx}`, value: val}],
+      })),
+    });
+    assert.equal(latEval.plateau_status, "productive_progression");
+  }
+
+  // Zero-crossing / negative signed metrics (-100 -> 800 -> 850 -> 900) remain safe without NaN and preserve decision:
+  const signedEval = evaluateTrajectoryPlateau({
+    node_id: "node:signed-jump",
+    authoritative: coldJumpProfile,
+    findings: [-100, 800, 850, 900].map((val, idx) => ({
+      finding_id: `sj-${idx}`,
+      node_id: "node:signed-jump",
+      status: "confirmed",
+      recorded_order: idx,
+      measurements: [{...coldJumpProfile, candidate_ref: `cand:sj:${idx}`, evidence_ref: `ev:sj:${idx}`, value: val}],
+    })),
+  });
+  assert.equal(signedEval.plateau_status, "productive_progression");
 });
 
 test("Positive unit-scaling invariance: sub-1e-6 metrics preserve plateau and counterfactual decisions", async () => {

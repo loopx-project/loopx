@@ -882,6 +882,39 @@ def execute_steward_turn(
                     native_host_usage_readback=usage_readback,
                     native_operator_inbox_urgency_projector=managed_inbox_urgency_projector,
                 )
+                gov_receipt = as_mapping(adv_governance.get("receipt"))
+                gov_effects = as_mapping(adv_governance.get("effects"))
+                gov_validation = as_mapping(adv_governance.get("validation"))
+                gov_summary = str(gov_validation.get("summary") or adv_governance.get("reason") or "")
+                gov_resume_key = str(adv_governance.get("resume_turn_key") or "").strip()
+                if (
+                    adv_governance.get("status") == "failed"
+                    and adv_governance.get("result_kind") == "validation_failed"
+                    and gov_receipt.get("failed_phase") == "validation"
+                    and gov_resume_key
+                    and gov_effects.get("state_written") is False
+                    and gov_effects.get("quota_spent") is False
+                    and gov_effects.get("scheduler_acknowledged") is False
+                    and "different review context" not in gov_summary
+                ):
+                    retry_gov_args = type(governance_args)(**vars(governance_args))
+                    retry_gov_args.turn_instance_id = None
+                    retry_gov_args.resume_turn_key = gov_resume_key
+                    retry_gov_args.retry_failed_turn = True
+                    adv_governance_retry: dict[str, object] = {}
+                    handle_turn_command(
+                        retry_gov_args,
+                        registry_path=registry_path,
+                        runtime_root_arg=str(runtime_root),
+                        output_format=lambda *_a, **_kw: "json",
+                        print_payload=lambda value, *_a: adv_governance_retry.update(as_mapping(value)),
+                        native_host_runner=run,
+                        native_session_binding_resolver=session_binding,
+                        native_host_usage_readback=usage_readback,
+                        native_operator_inbox_urgency_projector=managed_inbox_urgency_projector,
+                    )
+                    if adv_governance_retry:
+                        adv_governance = adv_governance_retry
             finally:
                 governance_work = False
             host.store.append_event(session_id, turn_id, kind="native_loopx.replan_result", payload=adv_governance)
