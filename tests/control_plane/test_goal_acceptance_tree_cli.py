@@ -1158,3 +1158,133 @@ def test_cli_run_tree_high_jitter_baseline_preconditions_and_two_arm_abba(tmp_pa
     assert m_valid["history"][-1]["runner_strategy"] == "paired_abba"
     assert m_valid["history"][-1]["status"] == "promoted"
     assert m_valid["ratchet"]["best_value"] is not None
+
+
+def test_run_tree_tolerates_unrelated_goal_journal_writes_while_failing_closed_on_concurrent_tree_mutation(
+    tmp_path: Path,
+) -> None:
+    repo_root = Path(__file__).resolve().parents[2]
+    home = tmp_path / "home"
+    project = tmp_path / "project"
+    home.mkdir()
+    project.mkdir()
+    runtime = home / ".loopx"
+    registry = project / ".loopx" / "registry.json"
+    base_opts = ("--registry", str(registry), "--runtime-root", str(runtime))
+
+    code, boot = _run_cli(
+        repo_root, home, *base_opts, "bootstrap",
+        "--project", str(project), "--goal-id", "concurrent-sqlite-goal",
+        "--objective", "Verify concurrent SQLite run-tree fencing",
+    )
+    assert code == 0, boot
+    code, reg = _run_cli(
+        repo_root, home, *base_opts, "register-agent",
+        "--goal-id", "concurrent-sqlite-goal", "--agent-id", "solver", "--execute",
+    )
+    assert code == 0, reg
+
+    code, insp0 = _run_cli(repo_root, home, *base_opts, "goal-acceptance", "inspect", "--goal-id", "concurrent-sqlite-goal")
+    assert code == 0, insp0
+    marker = tmp_path / "gate_entered.flag"
+    unblock = tmp_path / "gate_unblock.flag"
+    check_script = (
+        f"from pathlib import Path; import time; "
+        f"Path({str(marker)!r}).write_text('1'); "
+        f"deadline = time.time() + 15.0\n"
+        f"while not Path({str(unblock)!r}).exists() and time.time() < deadline:\n"
+        f"    time.sleep(0.05)\n"
+    )
+    boot_doc = tmp_path / "boot_conc.json"
+    boot_doc.write_text(
+        json.dumps(
+            {
+                "gates": [
+                    {
+                        "id": "gate.slow_leaf",
+                        "title": "Out-of-lock leaf command",
+                        "check_argv": [sys.executable, "-c", check_script],
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    code, booted = _run_cli(
+        repo_root, home, *base_opts, "goal-acceptance", "bootstrap-tree",
+        "--goal-id", "concurrent-sqlite-goal", "--agent-id", "solver",
+        "--document", str(boot_doc),
+        "--expected-provider-revision", str(insp0["provider_revision"]),
+        "--operation-id", "op-conc-boot", "--execute",
+    )
+    assert code == 0, booted
+    rev_before = str(booted["provider_revision"])
+
+    import time
+
+    # 1. Unrelated Goal journal write (Todo add) advances SQLite provider_revision mid-run;
+    # run-tree succeeds because AcceptanceTree.digest is unchanged!
+    env = {**os.environ, "HOME": str(home)}
+    run_proc = subprocess.Popen(
+        [
+            sys.executable, "-m", "loopx.cli", "--format", "json", *base_opts,
+            "goal-acceptance", "run-tree", "--goal-id", "concurrent-sqlite-goal",
+            "--agent-id", "solver", "--expected-provider-revision", rev_before,
+            "--operation-id", "op-conc-run-ok", "--candidate-ref", "cand-conc-1", "--execute",
+        ],
+        cwd=repo_root, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )
+    deadline = time.time() + 15.0
+    while not marker.exists() and time.time() < deadline:
+        time.sleep(0.05)
+    assert marker.exists()
+    code, added_todo = _run_cli(
+        repo_root, home, *base_opts, "todo", "add",
+        "--goal-id", "concurrent-sqlite-goal", "--role", "agent",
+        "--text", "Unrelated peer Todo advancing SQLite revision",
+    )
+    assert code == 0, added_todo
+    unblock.write_text("1", encoding="utf-8")
+    out1, err1 = run_proc.communicate(timeout=30)
+    assert run_proc.returncode == 0, f"{out1}\n{err1}"
+    res1 = json.loads(out1)
+    assert res1["ok"] is True
+    assert res1["goal_acceptance_contract"]["acceptance_tree"]["gates"][0]["verdict"] == "passed"
+
+    # 2. Concurrent AcceptanceTree mutation (`evolve-tree`) shifts tree digest mid-run; run-tree MUST fail closed!
+    marker.unlink()
+    unblock.unlink()
+    code, insp2 = _run_cli(repo_root, home, *base_opts, "goal-acceptance", "inspect", "--goal-id", "concurrent-sqlite-goal")
+    assert code == 0, insp2
+    run_proc2 = subprocess.Popen(
+        [
+            sys.executable, "-m", "loopx.cli", "--format", "json", *base_opts,
+            "goal-acceptance", "run-tree", "--goal-id", "concurrent-sqlite-goal",
+            "--agent-id", "solver", "--expected-provider-revision", str(insp2["provider_revision"]),
+            "--operation-id", "op-conc-run-fail", "--candidate-ref", "cand-conc-2", "--execute",
+        ],
+        cwd=repo_root, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )
+    deadline = time.time() + 15.0
+    while not marker.exists() and time.time() < deadline:
+        time.sleep(0.05)
+    assert marker.exists()
+    evolve_doc = tmp_path / "evolve_conc.json"
+    evolve_doc.write_text(
+        json.dumps({"append_gates": [{"id": "gate.concurrent_extra", "title": "Concurrent gate"}]}),
+        encoding="utf-8",
+    )
+    code, evolved_conc = _run_cli(
+        repo_root, home, *base_opts, "goal-acceptance", "evolve-tree",
+        "--goal-id", "concurrent-sqlite-goal", "--agent-id", "solver",
+        "--document", str(evolve_doc),
+        "--expected-provider-revision", str(insp2["provider_revision"]),
+        "--operation-id", "op-conc-evolve", "--execute",
+    )
+    assert code == 0, evolved_conc
+    unblock.write_text("1", encoding="utf-8")
+    out2, err2 = run_proc2.communicate(timeout=30)
+    assert run_proc2.returncode != 0, f"{out2}\n{err2}"
+    res2 = json.loads(out2)
+    assert res2["ok"] is False
+    assert "goal_acceptance_provider_revision_mismatch" in str(res2["error"])

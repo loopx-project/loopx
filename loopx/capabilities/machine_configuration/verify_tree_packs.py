@@ -1567,17 +1567,44 @@ def run_goal_acceptance_tree(
     if expected_tree_digest:
         commit_doc["expected_tree_digest"] = expected_tree_digest
 
-    committed = public_goal_acceptance(
-        mutate_goal_acceptance_tree(
-            **route,
-            agent_id=agent_id,
-            tree_operation="run_commit",
-            document=commit_doc,
-            expected_provider_revision=expected_provider_revision,
-            operation_id=operation_id,
-            execute=True,
-        )
-    )
+    commit_revision = expected_provider_revision
+    committed_raw: dict[str, Any] | None = None
+    for attempt in range(4):
+        try:
+            committed_raw = mutate_goal_acceptance_tree(
+                **route,
+                agent_id=agent_id,
+                tree_operation="run_commit",
+                document=commit_doc,
+                expected_provider_revision=commit_revision,
+                operation_id=operation_id,
+                execute=True,
+            )
+            break
+        except ValueError as exc:
+            if "goal_acceptance_provider_revision_mismatch" not in str(exc) or attempt >= 3:
+                raise
+            refreshed = inspect_goal_acceptance(**route, agent_id=agent_id)
+            refreshed_contract = refreshed.get("goal_acceptance_contract")
+            refreshed_tree = (
+                refreshed_contract.get("acceptance_tree")
+                if isinstance(refreshed_contract, Mapping)
+                else None
+            )
+            if auto_bootstrap:
+                if isinstance(refreshed_tree, Mapping):
+                    raise
+            elif (
+                not isinstance(refreshed_tree, Mapping)
+                or str(refreshed_tree.get("digest") or "") != expected_tree_digest
+            ):
+                raise
+            next_revision = str(refreshed.get("provider_revision") or "")
+            if not next_revision or next_revision == commit_revision:
+                raise
+            commit_revision = next_revision
+    assert committed_raw is not None
+    committed = public_goal_acceptance(committed_raw)
     committed["executed"] = True
     updated_contract = committed.get("goal_acceptance_contract")
     explorer = build_mounted_verify_tree_explorer(
