@@ -605,6 +605,10 @@ def test_ark_ma_subprocess_client_tolerates_bad_stderr_but_rejects_corrupt_stdou
 ) -> None:
     """Diagnostic stderr tolerates invalid UTF-8 bytes; structured JSON/NDJSON stdout fails closed without rewriting IDs."""
     import stat
+    from loopx.control_plane.turn_driver.ark_ma_turn_host import (
+        ArkMaClientError,
+        ArkMaSubprocessClient,
+    )
 
     bad_stderr_cli = tmp_path / "bad_stderr_cli.py"
     bad_stderr_cli.write_text(
