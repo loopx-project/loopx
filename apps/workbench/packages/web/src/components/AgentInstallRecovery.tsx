@@ -21,9 +21,9 @@ export function isExternalAppDrivenSession(
   const isAgy = agent.adapter === 'agy' || agent.id === 'agy' || thread.agent === 'agy';
   if (!isAgy) return false;
   if (thread.origin === 'app') return true;
-  if (agent.externalApp) return true;
+  if (thread.origin === 'cli') return false;
   const basis = thread.loopx?.basis ?? thread.loopxInfo?.basis;
-  return basis === 'core';
+  return basis === 'core' && Boolean(agent.externalApp);
 }
 
 export function ExternalAppNotice({ guide }: { guide: Extract<CliInstall, { docs: string }> }) {

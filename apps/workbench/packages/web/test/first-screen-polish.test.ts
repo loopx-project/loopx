@@ -27,7 +27,19 @@ test('isExternalAppDrivenSession distinguishes active macOS Antigravity App thre
 
   // Active Antigravity App session suppresses the false "missing agy" error banner.
   assert.equal(isExternalAppDrivenSession(agyCoreThread, agyAgent, null), true);
+  assert.equal(isExternalAppDrivenSession({ agent: 'agy', origin: 'app' }, agyAgent, null), true);
   assert.equal(isExternalAppDrivenSession({ agent: 'agy', origin: 'app' }, { ...agyAgent, externalApp: false }, null), true);
+
+  // Explicit CLI-origin session keeps full CLI recovery even when the same host also has an App store.
+  assert.equal(isExternalAppDrivenSession({ agent: 'agy', origin: 'cli' }, agyAgent, null), false);
+  assert.equal(
+    isExternalAppDrivenSession({ ...agyCoreThread, origin: 'cli' }, agyAgent, null),
+    false,
+  );
+  // Unknown origin without per-session Core App binding also keeps CLI recovery (host-level externalApp alone is not enough).
+  assert.equal(isExternalAppDrivenSession({ agent: 'agy', origin: null }, agyAgent, null), false);
+  // Unknown origin with Core binding on a host without an external App store keeps CLI recovery.
+  assert.equal(isExternalAppDrivenSession(agyCoreThread, { ...agyAgent, externalApp: false }, null), false);
 
   // Starting a brand-new draft in Workbench still requires agy CLI -> keep full install recovery banner.
   assert.equal(isExternalAppDrivenSession(null, agyAgent, null), false);
