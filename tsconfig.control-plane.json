@@ -18,10 +18,7 @@
     "loopx/capabilities/manager_context/discovery_projection.ts",
     "examples/nokv-authority-store/live-qualification.ts",
     "examples/coordination/*.ts",
-    "tests/control_plane_ts/**/*.ts",
-    "loopx/control_plane/work_items/personal_follow_through/*.ts",
-    "loopx/extensions/lark/personal_follow_through.ts",
-    "tests/control_plane_ts/personal_follow_through.test.ts"
+    "tests/control_plane_ts/**/*.ts"
   ],
   "exclude": [
     "tests/control_plane_ts/action_selection_admission.test.ts",
