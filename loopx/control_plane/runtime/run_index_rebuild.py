@@ -6,7 +6,7 @@ import os
 from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO
 
 from ...file_lock import exclusive_run_index_lock
 from .run_artifacts import run_file_stem
@@ -58,6 +58,18 @@ def split_index_lines(text: str) -> list[str]:
     return lines
 
 
+def _iter_physical_index_lines_from_handle(
+    handle: BinaryIO,
+) -> Iterator[tuple[int, int, int, bytes]]:
+    offset = 0
+    line_number = 0
+    for raw in handle:
+        line_number += 1
+        line_bytes = raw[:-1] if raw.endswith(b"\n") else raw
+        yield line_number, offset, len(line_bytes), line_bytes
+        offset += len(raw)
+
+
 def iter_physical_index_lines_with_offsets(
     index_path: Path,
 ) -> Iterator[tuple[int, int, int, bytes]]:
@@ -69,14 +81,8 @@ def iter_physical_index_lines_with_offsets(
     the last record without synthesizing a trailing blank line.
     """
 
-    offset = 0
-    line_number = 0
     with index_path.open("rb") as handle:
-        for raw in handle:
-            line_number += 1
-            line_bytes = raw[:-1] if raw.endswith(b"\n") else raw
-            yield line_number, offset, len(line_bytes), line_bytes
-            offset += len(raw)
+        yield from _iter_physical_index_lines_from_handle(handle)
 
 
 def stream_duplicate_index_groups(
@@ -85,43 +91,49 @@ def stream_duplicate_index_groups(
     """Stream a run-index file and materialize only duplicate identity groups.
 
     Pass 1 tracks only ``(line_number, byte_offset, byte_length)`` per identity
-    so single-occurrence records are freed immediately. Pass 2 seeks back and
-    parses only identities that appeared more than once.
+    so single-occurrence records are freed immediately. Pass 2 seeks back on
+    the same open file handle (preserving snapshot consistency across atomic
+    replacements) and parses duplicate identities in first-seen line order.
     """
 
     raw_count = 0
     first_seen: dict[tuple[str, str, str], tuple[int, int, int]] = {}
     duplicate_locations: dict[tuple[str, str, str], list[tuple[int, int, int]]] = {}
-    for line_number, offset, length, line_bytes in iter_physical_index_lines_with_offsets(
-        index_path
-    ):
-        if not line_bytes:
-            continue
-        line = line_bytes.decode("utf-8")
-        if not line.strip():
-            continue
-        raw_count += 1
-        try:
-            item = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        if not isinstance(item, dict):
-            continue
-        key = index_identity(item)
-        location = (line_number, offset, length)
-        if key in duplicate_locations:
-            duplicate_locations[key].append(location)
-        elif key in first_seen:
-            duplicate_locations[key] = [first_seen[key], location]
-        else:
-            first_seen[key] = location
-
-    if not duplicate_locations:
-        return raw_count, {}
-
-    grouped: dict[tuple[str, str, str], list[tuple[int, dict[str, Any]]]] = {}
     with index_path.open("rb") as handle:
-        for key, locations in duplicate_locations.items():
+        for (
+            line_number,
+            offset,
+            length,
+            line_bytes,
+        ) in _iter_physical_index_lines_from_handle(handle):
+            if not line_bytes:
+                continue
+            line = line_bytes.decode("utf-8")
+            if not line.strip():
+                continue
+            raw_count += 1
+            try:
+                item = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(item, dict):
+                continue
+            key = index_identity(item)
+            location = (line_number, offset, length)
+            if key in duplicate_locations:
+                duplicate_locations[key].append(location)
+            elif key in first_seen:
+                duplicate_locations[key] = [first_seen[key], location]
+            else:
+                first_seen[key] = location
+
+        if not duplicate_locations:
+            return raw_count, {}
+
+        grouped: dict[tuple[str, str, str], list[tuple[int, dict[str, Any]]]] = {}
+        for key, locations in sorted(
+            duplicate_locations.items(), key=lambda item: item[1][0][0]
+        ):
             records: list[tuple[int, dict[str, Any]]] = []
             for line_number, offset, length in locations:
                 handle.seek(offset)

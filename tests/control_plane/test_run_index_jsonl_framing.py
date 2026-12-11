@@ -598,3 +598,177 @@ def test_streamed_duplicate_inspect_repair_and_collision_rebuild_preserve_nel_fr
     ]
     assert len(after_rebuild) == 4
     assert after_rebuild[0] == unique_nel_row
+
+
+def test_collision_rebuild_plan_preserves_first_seen_group_order(tmp_path: Path) -> None:
+    """Interleaved A, B, B, A rows must keep [1, 4] before [2, 3] for v0 plan digests."""
+
+    goal_id = "collision-order-goal"
+    runs_dir = tmp_path / "runtime" / "goals" / goal_id / "runs"
+    runs_dir.mkdir(parents=True)
+    index_path = runs_dir / "index.jsonl"
+
+    row_a1 = {
+        "goal_id": goal_id,
+        "generated_at": "2026-09-16T00:00:01+00:00",
+        "json_path": str(runs_dir / "col-a.json"),
+        "markdown_path": str(runs_dir / "col-a.md"),
+        "classification": "kind_a1",
+        "todo_id": "todo_a1",
+    }
+    row_b1 = {
+        "goal_id": goal_id,
+        "generated_at": "2026-09-16T00:00:02+00:00",
+        "json_path": str(runs_dir / "col-b.json"),
+        "markdown_path": str(runs_dir / "col-b.md"),
+        "classification": "kind_b1",
+        "todo_id": "todo_b1",
+    }
+    row_b2 = {
+        "goal_id": goal_id,
+        "generated_at": "2026-09-16T00:00:02+00:00",
+        "json_path": str(runs_dir / "col-b.json"),
+        "markdown_path": str(runs_dir / "col-b.md"),
+        "classification": "kind_b2",
+        "todo_id": "todo_b2",
+    }
+    row_a2 = {
+        "goal_id": goal_id,
+        "generated_at": "2026-09-16T00:00:01+00:00",
+        "json_path": str(runs_dir / "col-a.json"),
+        "markdown_path": str(runs_dir / "col-a.md"),
+        "classification": "kind_a2",
+        "todo_id": "todo_a2",
+    }
+    index_path.write_bytes(
+        "".join(
+            json.dumps(r, ensure_ascii=False) + "\n"
+            for r in (row_a1, row_b1, row_b2, row_a2)
+        ).encode("utf-8")
+    )
+
+    groups = run_index_rebuild.collision_review_groups(index_path, goal_id)
+    assert [group["line_numbers"] for group in groups] == [[1, 4], [2, 3]]
+
+    # A previously reviewed v0 plan ordered by first-seen appearance validates & executes cleanly.
+    reviewed_plan = run_index_rebuild.build_collision_rebuild_plan(
+        groups,
+        goal_filter=goal_id,
+        total_collision_group_count=len(groups),
+        truncated=False,
+    )
+    current_plan = run_index_rebuild.build_collision_rebuild_plan(
+        run_index_rebuild.collision_review_groups(index_path, goal_id),
+        goal_filter=goal_id,
+        total_collision_group_count=2,
+        truncated=False,
+    )
+    digest = run_index_rebuild.validate_reviewed_collision_plan(reviewed_plan, current_plan)
+    assert digest == reviewed_plan["plan_sha256"]
+
+    # Mutating the index still makes the old reviewed plan stale and rejected.
+    mutated_rows = [
+        {**row_a1, "classification": "kind_a1_changed"},
+        row_b1,
+        row_b2,
+        row_a2,
+    ]
+    index_path.write_bytes(
+        "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in mutated_rows).encode(
+            "utf-8"
+        )
+    )
+    mutated_plan = run_index_rebuild.build_collision_rebuild_plan(
+        run_index_rebuild.collision_review_groups(index_path, goal_id),
+        goal_filter=goal_id,
+        total_collision_group_count=2,
+        truncated=False,
+    )
+    with pytest.raises(ValueError, match="stale"):
+        run_index_rebuild.validate_reviewed_collision_plan(reviewed_plan, mutated_plan)
+
+    # Restore unchanged rows and execute the reviewed plan preserving all 4 rows.
+    index_path.write_bytes(
+        "".join(
+            json.dumps(r, ensure_ascii=False) + "\n"
+            for r in (row_a1, row_b1, row_b2, row_a2)
+        ).encode("utf-8")
+    )
+    rebuilt = run_index_rebuild.apply_reviewed_collision_rebuild(
+        reviewed_plan, plan_sha256=digest
+    )
+    assert len(rebuilt) == 1
+    assert rebuilt[0]["preserved_row_count"] == 4
+    final_rows = [
+        json.loads(raw.decode("utf-8"))
+        for _, _, _, raw in run_index_rebuild.iter_physical_index_lines_with_offsets(
+            index_path
+        )
+    ]
+    assert len(final_rows) == 4
+
+
+def test_duplicate_inspection_reads_same_snapshot_across_concurrent_repair(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Rereading duplicate rows on the same file handle survives atomic index replacement."""
+
+    registry_path, runtime_root, index_path = _history_fixture(tmp_path)
+    dup_a = {
+        "goal_id": GOAL_ID,
+        "generated_at": "2026-09-15T00:00:01+00:00",
+        "json_path": str(index_path.parent / "dup-a.json"),
+        "markdown_path": str(index_path.parent / "dup-a.md"),
+        "classification": "validated_progress",
+        "padding": "A" * 200,
+    }
+    dup_b = {
+        "goal_id": GOAL_ID,
+        "generated_at": "2026-09-15T00:00:02+00:00",
+        "json_path": str(index_path.parent / "dup-b.json"),
+        "markdown_path": str(index_path.parent / "dup-b.md"),
+        "classification": "validated_progress",
+        "padding": "B" * 200,
+    }
+    index_path.write_bytes(
+        "".join(
+            json.dumps(r, ensure_ascii=False) + "\n"
+            for r in (dup_a, dup_b, dup_b, dup_a)
+        ).encode("utf-8")
+    )
+
+    original_iter = run_index_rebuild._iter_physical_index_lines_from_handle
+    repaired_once = {"done": False}
+
+    def iter_then_concurrent_repair(handle):
+        yield from original_iter(handle)
+        if not repaired_once["done"]:
+            repaired_once["done"] = True
+            # Atomically replace index.jsonl with a much shorter repaired file between pass 1 and pass 2.
+            repaired = history.repair_index_duplicates(
+                registry_path=registry_path,
+                runtime_root_override=str(runtime_root),
+                goal_id=GOAL_ID,
+                limit=20,
+                execute=True,
+            )
+            assert repaired["removed_row_count"] == 2
+
+    monkeypatch.setattr(
+        run_index_rebuild,
+        "_iter_physical_index_lines_from_handle",
+        iter_then_concurrent_repair,
+    )
+
+    inspected = history.inspect_index_duplicates(
+        registry_path=registry_path,
+        runtime_root_override=str(runtime_root),
+        goal_id=GOAL_ID,
+        limit=20,
+    )
+    assert repaired_once["done"] is True
+    assert inspected["raw_index_records"] == 4
+    assert inspected["duplicate_group_count"] == 2
+    assert [group["line_numbers"] for group in inspected["groups"]] == [[1, 4], [2, 3]]
+    # On-disk file now reflects the concurrent atomic repair (2 deduplicated rows).
+    assert len(run_index_rebuild.split_index_lines(index_path.read_text(encoding="utf-8"))) == 2
