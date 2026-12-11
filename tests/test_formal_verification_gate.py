@@ -90,3 +90,67 @@ def test_missing_toolchains_report_honest_skipped_toolchain_absent(
     assert strict_rc == 1
     assert strict_payload["status"] == "failed"
     assert strict_payload["formal_proofs_unverified"] is True
+
+
+def test_lean_probe_and_compile_timeouts_emit_structured_json(tmp_path: Path) -> None:
+    import json
+    import os
+    import subprocess
+
+    script = REPO_ROOT / "scripts" / "check_formal_verification.py"
+
+    probe_stall = tmp_path / "lean-probe-stall"
+    probe_stall.write_text("#!/bin/sh\nsleep 2\n", encoding="utf-8")
+    probe_stall.chmod(0o755)
+    probe_proc = subprocess.run(
+        [
+            sys.executable,
+            str(script),
+            "--require-toolchains",
+            "--format",
+            "json",
+            "--lean-bin",
+            str(probe_stall),
+        ],
+        env={**os.environ, "LOOPX_FORMAL_PROBE_TIMEOUT_SECONDS": "0.15"},
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    assert probe_proc.returncode == 1
+    probe_payload = json.loads(probe_proc.stdout)
+    assert probe_payload["status"] == "failed"
+    assert probe_payload["static_guard"]["ok"] is True
+    assert probe_payload["lean"]["status"] == "failed"
+    assert probe_payload["lean"]["stage"] == "lean_version_probe"
+    assert probe_payload["lean"]["failures"][0]["code"] == "lean_version_timeout"
+
+    compile_stall = tmp_path / "lean-compile-stall"
+    compile_stall.write_text(
+        '#!/bin/sh\nif [ "$1" = "--version" ]; then echo "Lean (version 4.36.0, arm64-apple-darwin)"; exit 0; fi\nsleep 2\n',
+        encoding="utf-8",
+    )
+    compile_stall.chmod(0o755)
+    compile_proc = subprocess.run(
+        [
+            sys.executable,
+            str(script),
+            "--require-toolchains",
+            "--format",
+            "json",
+            "--lean-bin",
+            str(compile_stall),
+            "--workers",
+            "2",
+        ],
+        env={**os.environ, "LOOPX_FORMAL_CHECK_TIMEOUT_SECONDS": "0.15"},
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    assert compile_proc.returncode == 1
+    compile_payload = json.loads(compile_proc.stdout)
+    assert compile_payload["status"] == "failed"
+    assert compile_payload["static_guard"]["ok"] is True
+    assert compile_payload["lean"]["status"] == "failed"
+    assert any(f["code"] == "lean_compile_timeout" for f in compile_payload["lean"]["failures"])

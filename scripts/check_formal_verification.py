@@ -255,10 +255,10 @@ def _resolve_java_binary(explicit: str | None) -> tuple[str | None, str | None]:
                 [cand, "-version"],
                 capture_output=True,
                 text=True,
-                timeout=10,
+                timeout=_timeout_seconds("LOOPX_FORMAL_PROBE_TIMEOUT_SECONDS", 10.0),
                 check=False,
             )
-        except OSError:
+        except (OSError, subprocess.TimeoutExpired):
             continue
         version_text = (proc.stderr or proc.stdout or "").strip()
         if proc.returncode == 0 and "Unable to locate a Java Runtime" not in version_text:
@@ -277,6 +277,39 @@ def _resolve_tla_jar(explicit: str | None) -> Path | None:
         if cand and Path(cand).is_file():
             return Path(cand)
     return None
+
+
+def _timeout_seconds(env_var: str, default: float) -> float:
+    raw = os.environ.get(env_var)
+    if raw:
+        try:
+            val = float(raw)
+        except ValueError:
+            return default
+        if val > 0:
+            return val
+    return default
+
+
+def _timeout_failure(
+    code: str,
+    stage: str,
+    exc: subprocess.TimeoutExpired,
+    **extra: Any,
+) -> dict[str, Any]:
+    cmd = (
+        [str(part) for part in exc.cmd]
+        if isinstance(exc.cmd, (list, tuple))
+        else str(exc.cmd)
+    )
+    return {
+        "code": code,
+        "stage": stage,
+        "command": cmd,
+        "timeout_seconds": exc.timeout,
+        "detail": f"command timed out after {exc.timeout}s",
+        **extra,
+    }
 
 
 def _file_sha256(path: Path) -> str:
@@ -307,14 +340,30 @@ def run_lean_verification(
             "failures": [],
         }
 
-    version_proc = subprocess.run(
-        [resolved, "--version"],
-        cwd=repo_root / "regression",
-        capture_output=True,
-        text=True,
-        timeout=30,
-        check=False,
-    )
+    probe_timeout = _timeout_seconds("LOOPX_FORMAL_PROBE_TIMEOUT_SECONDS", 30.0)
+    try:
+        version_proc = subprocess.run(
+            [resolved, "--version"],
+            cwd=repo_root / "regression",
+            capture_output=True,
+            text=True,
+            timeout=probe_timeout,
+            check=False,
+        )
+    except subprocess.TimeoutExpired as exc:
+        return {
+            "status": "failed",
+            "ok": False,
+            "verified": False,
+            "lean_bin": resolved,
+            "lean_version": None,
+            "stage": "lean_version_probe",
+            "reason": f"lean --version timed out after {exc.timeout}s",
+            "files_checked": 0,
+            "theorems_verified": 0,
+            "l3_replay": {"status": "skipped_tool_absent"},
+            "failures": [_timeout_failure("lean_version_timeout", "lean_version_probe", exc)],
+        }
     version_str = (version_proc.stdout or version_proc.stderr or "").strip()
     if version_proc.returncode != 0:
         return {
@@ -347,16 +396,21 @@ def run_lean_verification(
     failures: list[dict[str, Any]] = []
     total_theorems = 0
 
+    check_timeout = _timeout_seconds("LOOPX_FORMAL_CHECK_TIMEOUT_SECONDS", 120.0)
+
     def _compile_one(path: Path) -> tuple[str, int, dict[str, list[str]], list[dict[str, Any]]]:
         rel = str(path.relative_to(repo_root))
-        proc = subprocess.run(
-            [resolved, "-t", "0", "-DwarningAsError=true", str(path)],
-            cwd=path.parent,
-            capture_output=True,
-            text=True,
-            timeout=120,
-            check=False,
-        )
+        try:
+            proc = subprocess.run(
+                [resolved, "-t", "0", "-DwarningAsError=true", str(path)],
+                cwd=path.parent,
+                capture_output=True,
+                text=True,
+                timeout=check_timeout,
+                check=False,
+            )
+        except subprocess.TimeoutExpired as exc:
+            return rel, -1, {}, [_timeout_failure("lean_compile_timeout", "lean_compile", exc, path=rel)]
         file_failures: list[dict[str, Any]] = []
         if proc.returncode != 0:
             file_failures.append(
@@ -460,33 +514,48 @@ def run_tla_verification(
             ("safe", "TurnRecovery.cfg", safe_meta, 0, "No error has been found"),
             ("unsafe", "Unsafe.cfg", unsafe_meta, 12, "Invariant NoReplacement is violated"),
         ):
-            proc = subprocess.run(
-                [
-                    resolved_java,
-                    "-Xmx256m",
-                    "-XX:+UseParallelGC",
-                    "-cp",
-                    str(resolved_jar),
-                    "tlc2.TLC",
-                    "-cleanup",
-                    "-seed",
-                    "7416",
-                    "-fp",
-                    "0",
-                    "-workers",
-                    "1",
-                    "-metadir",
-                    str(meta),
-                    "-config",
-                    cfg,
-                    "TurnRecovery.tla",
-                ],
-                cwd=work,
-                capture_output=True,
-                text=True,
-                timeout=120,
-                check=False,
-            )
+            tla_timeout = _timeout_seconds("LOOPX_FORMAL_CHECK_TIMEOUT_SECONDS", 120.0)
+            try:
+                proc = subprocess.run(
+                    [
+                        resolved_java,
+                        "-Xmx256m",
+                        "-XX:+UseParallelGC",
+                        "-cp",
+                        str(resolved_jar),
+                        "tlc2.TLC",
+                        "-cleanup",
+                        "-seed",
+                        "7416",
+                        "-fp",
+                        "0",
+                        "-workers",
+                        "1",
+                        "-metadir",
+                        str(meta),
+                        "-config",
+                        cfg,
+                        "TurnRecovery.tla",
+                    ],
+                    cwd=work,
+                    capture_output=True,
+                    text=True,
+                    timeout=tla_timeout,
+                    check=False,
+                )
+            except subprocess.TimeoutExpired as exc:
+                runs[label] = {
+                    "config": cfg,
+                    "returncode": None,
+                    "expected_returncode": expect_rc,
+                    "matched_oracle": False,
+                    "timed_out": True,
+                    "timeout_seconds": exc.timeout,
+                }
+                failures.append(
+                    _timeout_failure(f"tlc_{label}_timeout", f"tlc_{label}", exc, config=cfg)
+                )
+                continue
             combined = (proc.stdout or "") + "\n" + (proc.stderr or "")
             matched = proc.returncode == expect_rc and required_text in combined
             runs[label] = {
