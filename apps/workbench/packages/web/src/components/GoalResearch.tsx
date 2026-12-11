@@ -1,4 +1,5 @@
 import { ResearchTurnCosts } from './ResearchTurnCosts';
+import { GoalResearchTimeline } from './GoalResearchTimeline';
 import { AcceptanceTreeAdaptiveCard } from './GoalAcceptance';
 import { PAIRED_ABBA_VARIANCE_THRESHOLD, type AcceptanceTreeView } from '../loopx/acceptance';
 import type { LoopxGoal } from '../loopx/status';
@@ -765,6 +766,18 @@ function ExploreResearch({
             {t('loopx.research.clearFilters')}
           </button>
         </div>
+      )}
+
+      {hasAnyContent && (
+        <GoalResearchTimeline
+          goalId={goalId}
+          events={state.events}
+          visibleEventIds={visibleEventIds}
+          complete={state.nextCursor === null && state.events.length >= state.total && !hasActiveFilters}
+          partialLoaded={state.nextCursor !== null || !fullProjection.complete}
+          loadedCount={fullProjection.loadedEvents}
+          totalCount={fullProjection.totalEvents}
+        />
       )}
 
       {hasAnyContent && (activeSubview === 'comparison' ? (

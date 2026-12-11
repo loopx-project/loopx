@@ -7,8 +7,33 @@
 import { ActionError } from './actions';
 import { loopxApiPath } from './host-url';
 import {
+  groupUnlinkedHistoryQuestions,
   parseExploreHistoryPage as parseCoreExploreHistoryPage,
+  projectExploreHistory,
+  type ExploreHistoryNode,
 } from '../../../../../../loopx/control_plane/presentation/explore_history.ts';
+export {
+  groupUnlinkedHistoryQuestions,
+  projectExploreHistory,
+  type ExploreHistoryNode,
+};
+export {
+  buildExploreTimeline,
+  exploreTimelinePhaseAt,
+  exploreTimelineTickOffsets,
+  groupExploreTimelineDecisions,
+  groupExploreTimelinePoints,
+  MIN_THIRDS_SPAN_MS,
+  parseExploreFindingSections,
+  type ExploreDecision,
+  type ExploreFindingSections,
+  type ExploreTimeline,
+  type TimelineBin,
+  type TimelineFinding,
+  type TimelineNode,
+  type TimelinePhase,
+  type TimelineRoute,
+} from '../../../../../../loopx/control_plane/presentation/explore_timeline.ts';
 export {
   collectResearchStatuses,
   exportResearchRecords,
