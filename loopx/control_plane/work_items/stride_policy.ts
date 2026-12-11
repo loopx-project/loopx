@@ -468,17 +468,32 @@ export function strideControlContract(context: JsonObject, obligationId: unknown
   const example: JsonObject = {schema_version: decisionSchema.schema_version, strategy_version: LIVE_STRIDE_STRATEGY,
     reference_context_id: context.context_id ?? null, reference_obligation_id: obligationId,
     basis: "uncertain_evidence", action: "verify", axes: {
-      work_slice: {plan: "Complete the work and checks for the adoption decision.", reason: "Resolve adoption uncertainty before expanding."},
-      route_distance: {plan: "Vary only the unresolved assumption in the current method.", reason: "Evidence leaves the replacement route uncertain."},
-      validation_scope: {plan: "Verify the disputed outcome and failure case under the same constraints.", reason: "Obtain new independent evidence."}},
-    next_probe: {scope: "One complete decision-relevant check.", prediction: "Distinguish the remaining explanations.",
-      adoption_criterion: "Applicable evidence supports the next slice.", cost_bound: "Bound all implementation and validation costs.", minimum_evidence: "Verified outcome, relevant failure evidence and attributable cost."}};
+      work_slice: {plan: "Complete bounded slice and checks.", reason: "Resolve adoption uncertainty."},
+      route_distance: {plan: "Vary only the unresolved assumption.", reason: "Replacement route stays uncertain."},
+      validation_scope: {plan: "Check outcome and failure under same constraints.", reason: "Get independent evidence."}},
+    next_probe: {scope: "One decision-relevant check.", prediction: "Distinguish explanations.",
+      adoption_criterion: "Evidence supports next slice.", cost_bound: "Bound work and check cost.", minimum_evidence: "Verified outcome, failure evidence, cost."}};
   if (previous) example.previous_review = {reference_decision_ref: previous, adoption: "unknown", information_gain: "unknown", goal_gain: "unknown",
     evidence_refs: [], lesson: "Example only: inspect subsequent work and evidence before replacing these unknowns."};
   if (basis) example.explore_review = {revision: basis.revision, disposition: basis.availability === "unavailable" ? "unavailable" : "deferred",
     considered_refs: [], reason: "Example only: inspect applicable findings, counterexamples and alternatives, then replace."};
+  const compactExample: JsonObject = {schema_version: COMPACT_STRIDE_DECISION_SCHEMA,
+    reference_context_id: context.context_id ?? null, reference_obligation_id: obligationId,
+    basis: "uncertain_evidence", action: "verify", axes: {
+      work_slice: "Complete bounded slice and checks.",
+      route_distance: "Vary only the unresolved assumption.",
+      validation_scope: "Check outcome and failure under same constraints."},
+    next_probe: {scope: "One decision-relevant check.", minimum_evidence: "Verified outcome and failure evidence."}};
+  if (previous) compactExample.previous_review = example.previous_review;
+  if (basis) compactExample.explore_review = example.explore_review;
+  const compactRequiredFields = ["schema_version", "reference_context_id", "reference_obligation_id",
+    "basis", "action", "axes", "next_probe", ...(previous ? ["previous_review"] : []), ...(basis ? ["explore_review"] : [])];
   return {schema_version: decisionSchema.schema_version, strategy_version: LIVE_STRIDE_STRATEGY,
     compact_schema: COMPACT_STRIDE_DECISION_SCHEMA,
+    compact_authoring: {schema_version: COMPACT_STRIDE_DECISION_SCHEMA,
+      required_fields: compactRequiredFields,
+      axis_limit: STRIDE_COMPACT_AXIS_LIMIT, required_probe_fields: [...STRIDE_COMPACT_REQUIRED_PROBE_FIELDS],
+      minimal_example: compactExample},
     reference_context_id: context.context_id ?? null, reference_obligation_id: obligationId,
     axis_names: decisionSchema.axis_names, actions: decisionSchema.actions,
     basis_options: decisionSchema.basis_options,
@@ -525,10 +540,11 @@ export function strideControlContract(context: JsonObject, obligationId: unknown
     minimal_example: example,
     attachment: "agent_vision.stride_decision", requires_evidence_linked_path: true,
     required_on_periodic_review: true,
-    rule: "Enabled periodic and observed-stall reviews require a current evidence-linked Vision path and stride decision before any settlement, including progress/successor/blocker/terminal exits. " +
-      "Each axis needs plan/reason: grow useful completed scope on a supported route; switch names reference method and changed mechanism; verify resolves a grow-or-switch question. Apply plans to the actual Todo scope and acceptance via existing Todo authoring/update commands. Record verified IDs in todo_delta. Retain unfinished useful work (retain:<todo_id>); do not create successor microtasks merely to count progress. " +
-      "Optional open Todo meta_goal {todo_id, objective, resolution_criterion, evidence_refs: []}. " +
-      "On grow, consolidate fragmented setup, implementation, integration and decisive validation into a coherent accepted deliverable or complete interpretable experiment, including engineering/maintenance. The next admitted work must execute that scope, method and validation plan; changing review frequency or repeating the proposal is not adoption. Keep the configured review interval and preserve dependencies, acceptance, risk, authority and per-Turn settlement boundaries. " +
-      "Omit previous_review when stride_control.previous_decision_ref is null. Otherwise review the exact previous decision's adoption, information gain, and Goal gain using post-decision evidence (decision_followthrough or scoped history; else unknown, not pre-decision evidence). When stride_control.explore_basis is null, omit explore_review or report no_applicable_evidence or unavailable with a null revision and no cited references, pages, or candidate. When a basis is delivered, review those exact Explore sources. Apply review_reference_limit separately to previous_review.evidence_refs and explore_review.considered_refs. Missing/omitted/unread/unprojected evidence stays unknown, not exhausted. Guidance adds no fields/gates; the example is syntax, not an action recommendation. Claims certify no authority, execution or utility. Other legal outcomes cannot bypass a due review.",
+    rule: "Periodic/stall reviews require a current evidence-linked Vision path and stride decision before settlement (progress/successor/blocker/terminal). " +
+      "Use compact_authoring (stride_decision_v3: string axes, 2-field next_probe) or full stride_decision_v2 ({plan,reason} axes, 5-field next_probe). " +
+      "Grow consolidates setup/implementation/validation into a coherent deliverable; switch names reference method and mechanism change; verify resolves grow-or-switch. " +
+      "Apply plans to Todo scope/acceptance via Todo commands, record verified IDs in todo_delta, and retain unfinished useful work (retain:<todo_id>) instead of microtask churn. " +
+      "Optional open Todo meta_goal {todo_id, objective, resolution_criterion, evidence_refs: []}. Next admitted work must execute the plan; keep review interval, dependencies, authority and per-Turn settlement boundaries. " +
+      "Omit previous_review when stride_control.previous_decision_ref is null; else review adoption/information_gain/goal_gain from post-decision evidence (decision_followthrough or scoped history; else unknown, not pre-decision evidence). When stride_control.explore_basis is null, omit explore_review or report no_applicable_evidence or unavailable (null revision, no citations/candidate); else review delivered Explore sources. Apply review_reference_limit separately to previous_review and explore_review. Missing/unread evidence stays unknown. Examples are syntax only; claims grant no authority; due reviews cannot be bypassed.",
   };
 }

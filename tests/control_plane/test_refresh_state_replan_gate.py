@@ -1821,22 +1821,14 @@ def test_periodic_replan_accepts_compact_stride_decision_v3_from_action_packet()
     packet = build_replan_action_packet(obligation, goal_id=GOAL_ID, agent_id=AGENT_ID)
     control = packet["stride_control"]
     assert control["compact_schema"] == "stride_decision_v3"
-    compact = {
-        "schema_version": "stride_decision_v3",
-        "reference_context_id": control["reference_context_id"],
-        "reference_obligation_id": control["reference_obligation_id"],
-        "basis": "supported_progress",
-        "action": "verify",
-        "axes": {
-            "work_slice": "Retain bounded slice and complete checks.",
-            "route_distance": "Stay on current mechanism while checking assumptions.",
-            "validation_scope": "Verify outcome and failure case under identical constraints.",
-        },
-        "next_probe": {
-            "scope": "One complete decision-relevant check.",
-            "minimum_evidence": "Verified outcome and relevant failure evidence.",
-        },
-    }
+    compact_authoring = control["compact_authoring"]
+    assert compact_authoring["schema_version"] == "stride_decision_v3"
+    assert "strategy_version" not in compact_authoring["required_fields"]
+    assert compact_authoring["axis_limit"] == 160
+    assert compact_authoring["required_probe_fields"] == ["scope", "minimum_evidence"]
+    compact = dict(compact_authoring["minimal_example"])
+    assert compact["schema_version"] == "stride_decision_v3"
+    assert "strategy_version" not in compact
 
     delta = enforce_open_replan_writeback(
         newest_first_runs=runs,

@@ -546,6 +546,41 @@ test("stride_decision_v3 provides lightweight always-on default stride without w
     proposal.reference_obligation_id,
   )!;
   assert.equal(contract.compact_schema, "stride_decision_v3");
+  assert.match(String(contract.rule), /compact_authoring \(stride_decision_v3: string axes, 2-field next_probe\)/);
+  const compactAuthoring = contract.compact_authoring as Record<string, unknown>;
+  assert.equal(compactAuthoring.schema_version, "stride_decision_v3");
+  assert.deepEqual(compactAuthoring.required_fields, [
+    "schema_version", "reference_context_id", "reference_obligation_id",
+    "basis", "action", "axes", "next_probe",
+  ]);
+  assert.equal(compactAuthoring.axis_limit, 160);
+  assert.deepEqual(compactAuthoring.required_probe_fields, ["scope", "minimum_evidence"]);
+  const compactFromContract = compactAuthoring.minimal_example as Record<string, unknown>;
+  assert.equal(compactFromContract.schema_version, "stride_decision_v3");
+  assert.equal(Object.hasOwn(compactFromContract, "strategy_version"), false);
+  assert.ok(
+    JSON.stringify(compactFromContract).length < JSON.stringify(contract.minimal_example).length,
+    "compact_authoring.minimal_example must be materially lighter than stride_decision_v2 minimal_example",
+  );
+  const [normalizedContractExample] = normalizeStrideDecision(compactFromContract);
+  assert.equal(normalizedContractExample?.schema_version, "stride_decision_v3");
+  assert.equal(normalizedContractExample?.strategy_version, "evidence_conditioned_v1");
+
+  const followContract = strideControlContract(
+    {
+      stride_strategy: "evidence_conditioned_v1",
+      context_id: contextId,
+      decision_followthrough: {previous_decision: {evidence_ref: "replan-decision-" + "a".repeat(24)}},
+      explore_basis: {availability: "available", revision: "b".repeat(64)},
+    },
+    proposal.reference_obligation_id,
+  )!;
+  const followCompact = followContract.compact_authoring as Record<string, unknown>;
+  assert.ok((followCompact.required_fields as string[]).includes("previous_review"));
+  assert.ok((followCompact.required_fields as string[]).includes("explore_review"));
+  const followCompactExample = followCompact.minimal_example as Record<string, unknown>;
+  assert.ok(followCompactExample.previous_review);
+  assert.ok(followCompactExample.explore_review);
 
   const compactDecision = {
     schema_version: "stride_decision_v3",

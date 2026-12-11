@@ -244,6 +244,7 @@ def test_default_native_first_read_reaches_inline_vision_writeback(
             missing.extend(path for path in (
                 "/replan_action_packet/writeback_contract",
                 "/replan_action_packet/stride_control/minimal_example",
+                "/replan_action_packet/stride_control/compact_authoring",
                 "/interaction_contract/cli_channel/next_cli_actions",
             ) if path not in selected)
             if missing:
