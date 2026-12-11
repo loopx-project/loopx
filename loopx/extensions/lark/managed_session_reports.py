@@ -42,20 +42,25 @@ def resolve_managed_session_report_lark_target(
     config_path = goal_inbox_config(goal, agent_id=agent_id)
     if not config_path:
         return None
-    activation = resolve_extension_activation(
-        LARK_EXTENSION_ID,
-        state_file=default_extension_state_file(str(runtime_root)),
-        required_permissions=(LARK_INBOX_READ_PERMISSION, LARK_REPLY_PERMISSION),
-    )
-    if activation.get("active") is not True:
-        return None
-    route_config = resolve_routed_lark_inbox_route(
-        project=project,
-        config_path=config_path,
-        route_key=route_key,
-    )
-    inbox_config = load_lark_event_inbox_config(project=project, config_path=route_config)
-    if inbox_config.get("enabled") is not True:
+    try:
+        activation = resolve_extension_activation(
+            LARK_EXTENSION_ID,
+            state_file=default_extension_state_file(str(runtime_root)),
+            required_permissions=(LARK_INBOX_READ_PERMISSION, LARK_REPLY_PERMISSION),
+        )
+        if activation.get("active") is not True:
+            return None
+        route_config = resolve_routed_lark_inbox_route(
+            project=project,
+            config_path=config_path,
+            route_key=route_key,
+        )
+        inbox_config = load_lark_event_inbox_config(project=project, config_path=route_config)
+        if inbox_config.get("enabled") is not True:
+            return None
+    except (OSError, ValueError):
+        # A retired or unresolvable optional mirror route must never block local
+        # ManagedSessionReports publication or cursor commit.
         return None
     return {
         "project": project,

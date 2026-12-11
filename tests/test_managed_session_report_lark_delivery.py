@@ -107,6 +107,91 @@ def test_resolve_managed_session_report_lark_target_default_off_when_unenrolled(
     )
 
 
+def test_retired_optional_lark_route_returns_none_and_preserves_local_publish(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    """Removing a session's optional continuation_reply_route from a collector must not block local report publication."""
+    project = tmp_path / "project"
+    cfg_dir = project / ".loopx" / "config"
+    cfg_dir.mkdir(parents=True)
+    updates_inbox = cfg_dir / "updates.json"
+    updates_inbox.write_text(
+        json.dumps({
+            "schema_version": "lark_event_inbox_config_v0",
+            "enabled": True,
+            "capture_scope": "configured_chat_all",
+            "inbox_dir": ".loopx/inbox/updates",
+            "chat_id": "oc_updates",
+            "reply": {"sender_profile": "bot-profile", "bot_display_name": "Bot", "chat_id": "oc_updates"},
+        }),
+        encoding="utf-8",
+    )
+    collector_cfg = cfg_dir / "collector.json"
+    collector_cfg.write_text(
+        json.dumps({
+            "schema_version": "lark_event_collector_config_v1",
+            "enabled": True,
+            "identity": "bot",
+            "profile": "bot-profile",
+            "supervisor": "systemd",
+            "service_name": "loopx-test-collector",
+            "routes": [
+                {
+                    "route_key": "updates",
+                    "chat_id": "oc_updates",
+                    "event_inbox_config": ".loopx/config/updates.json",
+                }
+            ],
+        }),
+        encoding="utf-8",
+    )
+    registry_path = project / ".loopx" / "registry.json"
+    registry_path.write_text(
+        json.dumps({
+            "schema_version": "loopx_goal_registry_v1",
+            "goals": [
+                {
+                    "id": "demo-goal",
+                    "repo": str(project),
+                    "control_plane": {
+                        "lark_event_inboxes": {
+                            "a1": {
+                                "enabled": True,
+                                "config_path": ".loopx/config/collector.json",
+                            }
+                        }
+                    },
+                }
+            ],
+        }),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(
+        "loopx.extensions.lark.managed_session_reports.resolve_extension_activation",
+        lambda *_a, **_kw: {"active": True},
+    )
+    # Active route resolves cleanly.
+    resolved = resolve_managed_session_report_lark_target(
+        registry_path=registry_path,
+        runtime_root=tmp_path / "runtime",
+        goal_id="demo-goal",
+        agent_id="a1",
+        session={"session_id": "s1", "continuation_reply_route": "updates"},
+    )
+    assert resolved is not None and resolved["route_key"] == "updates"
+
+    # Retired route no longer in collector returns None instead of raising ValueError.
+    retired = resolve_managed_session_report_lark_target(
+        registry_path=registry_path,
+        runtime_root=tmp_path / "runtime",
+        goal_id="demo-goal",
+        agent_id="a1",
+        session={"session_id": "s1", "continuation_reply_route": "retired-route"},
+    )
+    assert retired is None
+
+
 def test_managed_session_reports_publish_delivers_to_lark_outside_controller_lock(
     tmp_path: Path,
     monkeypatch,
