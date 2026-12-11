@@ -215,6 +215,7 @@ export function statusWord(status: string): string {
     case 'state_incomplete': return t('loopx.goal.status.state_incomplete');
     case 'state_projection_gap': return t('loopx.goal.status.state_projection_gap');
     case 'run_artifact_missing': return t('loopx.goal.status.run_artifact_missing');
+    case 'side_effect_free_turn_archived': return t('loopx.goal.status.side_effect_free_turn_archived');
     case 'unknown': return t('loopx.goal.status.unknown');
     default: return status.replace(/_/g, ' ');
   }

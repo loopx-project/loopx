@@ -3938,6 +3938,8 @@ export const en: Messages = {
   'loopx.accept.tree.runTree': 'Run verification',
   'loopx.accept.tree.runPack': 'Run pack',
   'loopx.accept.tree.treeRan': 'AcceptanceTree verification executed and recorded.',
+  'loopx.accept.tree.bootstrapTree': 'Initialize AcceptanceTree',
+  'loopx.accept.tree.treeBootstrapped': 'Initialized deterministic AcceptanceTree skeleton.',
   'loopx.accept.tree.guidanceM1': (gates: string) => `M1 Gate Hold · Repair failing prerequisite gate (${gates}) before metric promotion.`,
   'loopx.accept.tree.guidanceL4': (ref: string) => `L4 Self-Calibrated Plateau · Branch a counterfactual architecture from verified checkpoint ${ref}.`,
   'loopx.accept.tree.guidanceL4Probe': (ref: string) => `L4 Self-Calibrated Plateau · Run a reversible mechanism probe from verified checkpoint ${ref} before full switch.`,
@@ -4073,6 +4075,7 @@ export const en: Messages = {
   'loopx.goal.status.state_incomplete': 'State record incomplete',
   'loopx.goal.status.state_projection_gap': 'State record has a gap',
   'loopx.goal.status.run_artifact_missing': 'Run output missing',
+  'loopx.goal.status.side_effect_free_turn_archived': 'No-op turn archived',
   'loopx.goal.status.unknown': 'Status unknown',
   // wb-sessions
   'sessions.sourceApp': (agent: string) => `${agent} app`,

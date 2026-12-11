@@ -87,6 +87,7 @@ export function mergeOverviewLiveTreeSnapshot(
 
 function GoalOverviewRead({
   token,
+  machineAvailable = true,
   goalId,
   goal,
   writable = false,
@@ -96,6 +97,7 @@ function GoalOverviewRead({
   onRefresh,
 }: {
   token?: string;
+  machineAvailable?: boolean;
   goalId: string;
   goal?: LoopxGoal;
   writable?: boolean;
@@ -138,6 +140,28 @@ function GoalOverviewRead({
     );
     return () => { active = false; controller.abort(); };
   }, [token, goalId, revision]);
+  useEffect(() => {
+    if (!token || !machineAvailable || parentContract !== null) return;
+    let active = true;
+    const controller = new AbortController();
+    const targetGoalId = goalId;
+    void readAcceptance(token, targetGoalId, controller.signal)
+      .then(readback => {
+        if (!active || controller.signal.aborted || goalIdRef.current !== targetGoalId) return;
+        const fallbackView = readback.contract ? resolveAcceptanceTreeView(readback.contract) : null;
+        setLiveTree(prev =>
+          mergeOverviewLiveTreeSnapshot(prev, targetGoalId, fallbackView, {
+            allowClear: true,
+            floorRevision: parentNativeRevisionRef.current,
+          }),
+        );
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+      controller.abort();
+    };
+  }, [token, machineAvailable, goalId, parentContract]);
   if (read.error) return <p className="goal-failure" role="alert">{read.error} <button type="button" className="ghost" onClick={() => { setRevision(value => value + 1); onRefresh?.(); }}>{t('common.retry')}</button></p>;
   if (!read.detail) return <p className="goal-empty" role="status">{t('common.loading')}</p>;
   const detail = read.detail;
@@ -214,12 +238,12 @@ function GoalOverviewRead({
   const handleManualRefresh = () => {
     setRevision(value => value + 1);
     onRefresh?.();
-    if ((liveTree && liveTree.goalId === goalId) || overviewTree) {
+    if ((liveTree && liveTree.goalId === goalId) || overviewTree || (Boolean(token) && machineAvailable)) {
       const targetGoalId = goalId;
       void readAcceptance(token, targetGoalId)
         .then(readback => {
           if (goalIdRef.current !== targetGoalId) return;
-          const fresh = readback.contract?.acceptanceTree ?? null;
+          const fresh = readback.contract ? resolveAcceptanceTreeView(readback.contract) : null;
           setLiveTree(prev =>
             mergeOverviewLiveTreeSnapshot(prev, targetGoalId, fresh, {
               allowClear: true,
@@ -393,14 +417,16 @@ export function GoalDetails({ token, goalId, machineAvailable = true, goal, thre
     }
   };
 
+  const localOwnerAuthenticated = Boolean(token) && machineAvailable;
   const showControllerProfile = Boolean(bound?.loopx && (bound.agent === 'codex' || bound.loopx.goalAgentId === 'codex'));
   const sections: { id: GoalDetailTabId; label: string; open: boolean; body: ReactNode }[] = [
     { id: 'overview', label: t('loopx.tabOverview'), open: section === 'overview', body: (
       <GoalOverviewRead
         token={token}
+        machineAvailable={machineAvailable}
         goalId={goalId}
         goal={goal}
-        writable={Boolean(bound) && goal?.activationState === 'active'}
+        writable={(Boolean(bound) || localOwnerAuthenticated) && goal?.activationState === 'active'}
         compactOverview={compactOverview}
         onOpenAcceptance={() => {
           setAcceptanceOpenNonce(n => n + 1);
@@ -430,7 +456,7 @@ export function GoalDetails({ token, goalId, machineAvailable = true, goal, thre
       <GoalFiles token={token} goalId={goalId} threads={threads} onBrowse={onBrowseFiles} onOpenConversations={bound ? onOpenConversation : undefined} />
     ) },
     { id: 'acceptance', label: t('loopx.accept.title'), open: section === 'acceptance', body: (
-      goal ? <GoalAcceptance token={token} goal={goal} readOnly={!bound} /> : <p className="goal-empty" role="status">{t('loopx.goal.stateUnavailable')}</p>
+      goal ? <GoalAcceptance token={token} goal={goal} readOnly={!bound && !localOwnerAuthenticated} /> : <p className="goal-empty" role="status">{t('loopx.goal.stateUnavailable')}</p>
     ) },
     { id: 'research', label: t('loopx.tabResearch'), open: section === 'research', body: (
       <GoalResearch machineAvailable={machineAvailable} token={token} goalId={goalId} goal={goal} />

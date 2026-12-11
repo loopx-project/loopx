@@ -51,16 +51,54 @@ function buildSignedAttestation(overrides: Record<string, unknown> = {}): Record
   return payload;
 }
 
-test("cold-start bootstrapAcceptanceTree adapts between climbing_curve and compact_gates without manual Research Mode", () => {
+test("cold-start bootstrapAcceptanceTree uses zero-regex deterministic skeleton and adapts climbing_curve vs compact_gates from structured metrics", () => {
+  // Bare cold-start with numeric prose ("<= 15ms", "<=4 跳") never regex-guesses thresholds or metrics
+  const bareProseTree = bootstrapAcceptanceTree({
+    goal_id: "cli-retrieval-bare",
+    objective: "Optimize <=4 跳 multi-hop retrieval: P99 <= 15ms, RSS <= 256MB, maximize recall",
+    sealed_holdout_ref: `sha256:${"e".repeat(64)}`,
+  });
+  assert.equal(bareProseTree.capability_profile.first_screen_mode, "compact_gates");
+  assert.equal(bareProseTree.capability_profile.out_of_tree_seal_active, true);
+  assert.equal(bareProseTree.capability_profile.active_tier, "auto_escalated");
+  assert.deepEqual(
+    bareProseTree.gates.map((g) => g.id),
+    ["gate.correctness_invariants", "gate.tier2_sealed_holdout"],
+  );
+  assert.equal(bareProseTree.metrics.length, 0);
+
+  // Structured quantitative declaration turns on climbing_curve automatically without manual Research Mode
   const quantTree = bootstrapAcceptanceTree({
     goal_id: "cli-retrieval",
     objective: "Optimize composable CLI trajectory search latency <= 15ms while preserving recall",
     sealed_holdout_ref: `sha256:${"e".repeat(64)}`,
+    gates: [
+      { id: "gate.correctness_invariants", title: "Functional invariants pass" },
+      {
+        id: "gate.target_threshold",
+        title: "P99 latency <= 15ms",
+        threshold: { operator: "<=", value: 15, unit: "ms" },
+      },
+      {
+        id: "gate.tier2_sealed_holdout",
+        title: "Out-of-tree Tier-2 holdout integrity holds",
+        sealed_holdout_ref: `sha256:${"e".repeat(64)}`,
+      },
+    ],
+    metrics: [
+      {
+        id: "metric.latency",
+        title: "End-to-end latency",
+        metric: "latency_ms",
+        unit: "ms",
+        higher_is_better: false,
+      },
+    ],
   });
   assert.equal(quantTree.capability_profile.first_screen_mode, "climbing_curve");
   assert.equal(quantTree.capability_profile.out_of_tree_seal_active, true);
   assert.equal(quantTree.capability_profile.active_tier, "auto_escalated");
-  assert.ok(quantTree.gates.length >= 3);
+  assert.equal(quantTree.gates.length, 3);
   assert.equal(quantTree.metrics.length, 1);
   assert.equal(quantTree.metrics[0]!.higher_is_better, false);
   assert.deepEqual(
@@ -82,6 +120,23 @@ test("Meta-Invariant M1 degrades MetricNode readings to diagnostic_only whenever
   const tree0 = bootstrapAcceptanceTree({
     goal_id: "kernel-opt",
     objective: "Optimize RMSNorm kernel latency <= 15ms",
+    gates: [
+      { id: "gate.correctness_invariants", title: "Functional invariants pass" },
+      {
+        id: "gate.target_threshold",
+        title: "Latency <= 15ms",
+        threshold: { operator: "<=", value: 15, unit: "ms" },
+      },
+    ],
+    metrics: [
+      {
+        id: "metric.latency",
+        title: "Kernel latency",
+        metric: "latency_ms",
+        unit: "ms",
+        higher_is_better: false,
+      },
+    ],
   });
   const metricId = tree0.metrics[0]!.id;
 
@@ -245,6 +300,17 @@ test("Meta-Invariant M1 degrades MetricNode readings to diagnostic_only whenever
   const batchBase = bootstrapAcceptanceTree({
     goal_id: "batch-parity",
     objective: "Optimize kernel latency <= 15ms",
+    gates: [
+      { id: "gate.correctness_invariants", title: "Functional invariants pass" },
+      {
+        id: "gate.target_threshold",
+        title: "Latency <= 15ms",
+        threshold: { operator: "<=", value: 15, unit: "ms" },
+      },
+    ],
+    metrics: [
+      { id: "metric.latency", metric: "latency_ms", unit: "ms", higher_is_better: false },
+    ],
   });
   const batchMetricId = batchBase.metrics[0]!.id;
   const batched = evaluateAcceptanceTree(batchBase, {
@@ -295,6 +361,17 @@ test("Asymmetric Autonomous Evolution Law permits Agent rightward tightening and
   const base = bootstrapAcceptanceTree({
     goal_id: "prefix-sched",
     objective: "Optimize scheduler latency <= 15ms",
+    gates: [
+      { id: "gate.correctness_invariants", title: "Functional invariants pass" },
+      {
+        id: "gate.target_threshold",
+        title: "Scheduler latency <= 15ms",
+        threshold: { operator: "<=", value: 15, unit: "ms" },
+      },
+    ],
+    metrics: [
+      { id: "metric.latency", metric: "latency_ms", unit: "ms", higher_is_better: false },
+    ],
   });
 
   // Rightward tightening by Agent succeeds automatically
@@ -384,6 +461,9 @@ test("external loopx-verify-trees held_out_verify_tree_attestation_v0 binds cryp
         title: "Mounted private L2 deep pack passes",
         external_pack_id: "loopx-core-deep",
       },
+    ],
+    metrics: [
+      { id: "metric.latency", metric: "latency_ms", unit: "ms", higher_is_better: false },
     ],
   });
   const metricId = tree.metrics[0]!.id;
@@ -637,6 +717,17 @@ test("Strict inequality thresholds (<, <=, >, >=) preserve strictness at boundar
   const strictLt = bootstrapAcceptanceTree({
     goal_id: "strict-lt",
     objective: "Reduce latency < 15ms",
+    gates: [
+      { id: "gate.correctness_invariants", title: "Functional invariants pass" },
+      {
+        id: "gate.target_threshold",
+        title: "Latency < 15ms",
+        threshold: { operator: "<", value: 15, unit: "ms" },
+      },
+    ],
+    metrics: [
+      { id: "metric.latency", metric: "latency_ms", unit: "ms", higher_is_better: false },
+    ],
   });
   const ltGate = strictLt.gates.find((g) => g.id === "gate.target_threshold")!;
   assert.deepEqual(ltGate.threshold, { operator: "<", value: 15, unit: "ms" });
@@ -704,6 +795,17 @@ test("Mixed-candidate batch matches sequential evaluation parity, rejects missin
   const base = bootstrapAcceptanceTree({
     goal_id: "parity-and-redefine",
     objective: "Optimize kernel latency <= 20ms",
+    gates: [
+      { id: "gate.correctness_invariants", title: "Functional invariants pass" },
+      {
+        id: "gate.target_threshold",
+        title: "Latency <= 20ms",
+        threshold: { operator: "<=", value: 20, unit: "ms" },
+      },
+    ],
+    metrics: [
+      { id: "metric.latency", metric: "latency_ms", unit: "ms", higher_is_better: false },
+    ],
   });
   const mid = base.metrics[0]!.id;
   const fixedTs = "2026-12-10T10:00:00Z";
@@ -799,6 +901,17 @@ test("Mixed-candidate batch matches sequential evaluation parity, rejects missin
   let rolling = bootstrapAcceptanceTree({
     goal_id: "window-truncation",
     objective: "Minimize tail latency <= 50ms",
+    gates: [
+      { id: "gate.correctness_invariants", title: "Functional invariants pass" },
+      {
+        id: "gate.target_threshold",
+        title: "Latency <= 50ms",
+        threshold: { operator: "<=", value: 50, unit: "ms" },
+      },
+    ],
+    metrics: [
+      { id: "metric.latency", metric: "latency_ms", unit: "ms", higher_is_better: false },
+    ],
   });
   const rMid = rolling.metrics[0]!.id;
   rolling = evaluateAcceptanceTree(rolling, {
@@ -830,6 +943,17 @@ test("Mixed-candidate batch matches sequential evaluation parity, rejects missin
   let transition = bootstrapAcceptanceTree({
     goal_id: "basis-transition",
     objective: "Reduce latency < 20ms",
+    gates: [
+      { id: "gate.correctness_invariants", title: "Functional invariants pass" },
+      {
+        id: "gate.target_threshold",
+        title: "Latency < 20ms",
+        threshold: { operator: "<", value: 20, unit: "ms" },
+      },
+    ],
+    metrics: [
+      { id: "metric.latency", metric: "latency_ms", unit: "ms", higher_is_better: false },
+    ],
   });
   const tMid = transition.metrics[0]!.id;
   transition = evaluateAcceptanceTree(transition, {
