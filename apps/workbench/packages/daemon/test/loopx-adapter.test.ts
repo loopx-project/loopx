@@ -265,9 +265,9 @@ test('OAR-managed Workbench runtimes map to --host oar --oar-runtime <runtime> w
     mode: 'run_once',
     dry_run: true,
     status: 'preview',
-    host: 'oar',
+    host: { executable: 'built-in', kind: 'oar' },
     effects: { host_invoked: false, state_written: false, quota_spent: false, scheduler_acknowledged: false },
-    route: { host: 'oar', would_invoke_host: true, selected_todo_id: 'todo_1' },
+    route: { kind: 'ready_for_host', would_invoke_host: true, selected_todo_id: 'todo_1' },
   };
   const cli = {
     registry: 'fixture-registry.json',
@@ -293,4 +293,18 @@ test('OAR-managed Workbench runtimes map to --host oar --oar-runtime <runtime> w
     oarRuntime: 'pi',
   });
   assert.deepEqual(preview, { iterationContext: 'fresh', operatorInput: false, workSelected: true });
+
+  await assert.rejects(
+    () => previewControllerProfile(cli, {
+      goalId: 'personal-loopx-maintenance',
+      agentId: 'edgebench-analysis-20261004',
+      project: 'personal-loopx-maintenance',
+      workspace: '/w',
+      deadline: 1800,
+      todoId: 'todo_other',
+      instance: 'turn-2',
+      oarRuntime: 'pi',
+    }),
+    /controller_profile_unavailable/,
+  );
 });

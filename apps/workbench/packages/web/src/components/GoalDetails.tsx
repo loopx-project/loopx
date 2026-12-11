@@ -4,7 +4,7 @@ import { failureLabel, loopxFailureOf, type LoopxGoal } from '../loopx/status';
 import { fetchGoalDetail, type LoopxGoalDetail } from '../loopx/goal-detail';
 import { goalConversation, type GoalSection } from '../loopx/goal-navigation';
 import { isPlaceholderGoalText } from '../loopx/goal-summary';
-import { statusWord } from '../loopx/launch';
+import { statusWord, supportsControllerProfile } from '../loopx/launch';
 import { fetchManagedExecutors, hasRegisteredExternalThreads, probeOriginalConversations, type OriginalConversationsProbe } from '../loopx/original-conversations';
 import { formatDateTime, t } from '../i18n';
 import { GoalTasks } from './GoalTasks';
@@ -393,7 +393,7 @@ export function GoalDetails({ token, goalId, machineAvailable = true, goal, thre
     }
   };
 
-  const showControllerProfile = Boolean(bound?.loopx && (bound.agent === 'codex' || bound.loopx.goalAgentId === 'codex'));
+  const showControllerProfile = supportsControllerProfile(bound);
   const sections: { id: GoalDetailTabId; label: string; open: boolean; body: ReactNode }[] = [
     { id: 'overview', label: t('loopx.tabOverview'), open: section === 'overview', body: (
       <GoalOverviewRead

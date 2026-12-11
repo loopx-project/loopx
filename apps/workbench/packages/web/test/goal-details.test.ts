@@ -955,3 +955,73 @@ test('directReader keeps an empty External runs in More only when Core can start
     await act(async () => renderer?.unmount());
   }
 });
+
+test('GoalDetails exposes controller-profile entry for bound Codex and OAR (pi, opencode, agy) threads while hiding unsupported adapters', async () => {
+  const saved = globalThis.fetch;
+  let renderer: ReactTestRenderer | undefined;
+  globalThis.fetch = async input => {
+    const path = String(input);
+    if (path.includes('status.json')) return Response.json(tasks);
+    if (path.includes('/api/actions')) return Response.json({ proposals: [] });
+    return Response.json({ ok: true, items: [], total: 0, next_cursor: null });
+  };
+  const makeBound = (agent: string): Thread => ({
+    ...thread,
+    id: `t-${agent}`,
+    agent,
+    loopx: {
+      goalId: 'g-oar',
+      goalTitle: 'OAR Goal',
+      permission: 'workspace_auto' as const,
+      goalAgentId: agent,
+      managedAgentId: `named-${agent}`,
+      goalInstanceId: 'inst-oar',
+      workspace: '/workspace',
+    },
+  } as Thread);
+  try {
+    for (const supported of ['codex', 'pi', 'opencode', 'agy']) {
+      await act(async () => {
+        renderer = create(React.createElement(GoalDetails, {
+          goalId: 'g-oar',
+          goal: { ...goal, goalId: 'g-oar', registeredAgents: [`named-${supported}`] },
+          threads: [makeBound(supported)],
+          section: 'overview',
+          directReader: true,
+          onBrowseFiles() {},
+        }));
+        await tick();
+        await tick();
+      });
+      await act(async () => { renderer!.root.findByProps({ 'data-testid': 'managed-goal-more' }).props.onClick(); });
+      assert.equal(
+        renderer!.root.findAllByProps({ 'data-testid': 'managed-goal-more-controller-profile' }).length,
+        1,
+        `${supported} bound Goal must expose controller-profile entry`,
+      );
+      await act(async () => renderer?.unmount());
+    }
+
+    await act(async () => {
+      renderer = create(React.createElement(GoalDetails, {
+        goalId: 'g-oar',
+        goal: { ...goal, goalId: 'g-oar', registeredAgents: ['named-claude'] },
+        threads: [makeBound('claude')],
+        section: 'overview',
+        directReader: true,
+        onBrowseFiles() {},
+      }));
+      await tick();
+      await tick();
+    });
+    await act(async () => { renderer!.root.findByProps({ 'data-testid': 'managed-goal-more' }).props.onClick(); });
+    assert.equal(
+      renderer!.root.findAllByProps({ 'data-testid': 'managed-goal-more-controller-profile' }).length,
+      0,
+      'unsupported adapter must keep controller-profile hidden',
+    );
+  } finally {
+    globalThis.fetch = saved;
+    await act(async () => renderer?.unmount());
+  }
+});

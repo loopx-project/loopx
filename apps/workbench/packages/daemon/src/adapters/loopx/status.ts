@@ -90,7 +90,8 @@ export function previewControllerProfile(
           throw new Error('controller_profile_unavailable');
         }
         if (oarManaged) {
-          if (preview.route?.host !== 'oar' && preview.host !== 'oar') {
+          const previewHostKind = typeof preview.host === 'string' ? preview.host : preview.host?.kind;
+          if (preview.route?.host !== 'oar' && previewHostKind !== 'oar') {
             throw new Error('controller_profile_unavailable');
           }
         } else if (
@@ -101,9 +102,13 @@ export function previewControllerProfile(
           throw new Error('controller_profile_unavailable');
         }
         const fingerprint = preview.role_launch_fingerprint;
-        if (!oarManaged && input.todoId && preview.route.would_invoke_host && (preview.route.selected_todo_id !== input.todoId
-          || typeof fingerprint !== 'string' || !/^[a-f0-9]{64}$/.test(fingerprint))) {
-          throw new Error('controller_profile_unavailable');
+        if (input.todoId && preview.route.would_invoke_host) {
+          if (preview.route.selected_todo_id !== input.todoId) {
+            throw new Error('controller_profile_unavailable');
+          }
+          if (!oarManaged && (typeof fingerprint !== 'string' || !/^[a-f0-9]{64}$/.test(fingerprint))) {
+            throw new Error('controller_profile_unavailable');
+          }
         }
         resolve({
           iterationContext: 'fresh',
