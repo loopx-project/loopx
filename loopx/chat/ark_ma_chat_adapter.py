@@ -11,6 +11,7 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, field
+import math
 import os
 from pathlib import Path
 import shutil
@@ -38,12 +39,18 @@ from ..control_plane.turn_driver.ark_ma_turn_host import (
     reduce_ark_ma_turn_events,
     resolve_ark_ma_client_from_env,
 )
+from ..control_plane.turn_driver.ark_ma_self_hosted_tools import (
+    build_workspace_self_hosted_tool_executor,
+    self_hosted_tools_enabled,
+)
 
 EventSink = Callable[[str, dict[str, Any]], None]
 
 ARK_MA_CHAT_AGENT_ID = ARK_MA_HOST_KIND
 ARK_MA_CHAT_ADAPTER_KIND = "ark_managed_agent"
 ARK_MA_CHAT_DISPLAY_NAME = "Ark Managed Agent"
+DEFAULT_ARK_MA_TIMEOUT_SECONDS_ENV = "LOOPX_ARK_MA_TIMEOUT_SECONDS"
+DEFAULT_ARK_MA_IDLE_TIMEOUT_SECONDS_ENV = "LOOPX_ARK_MA_IDLE_TIMEOUT_SECONDS"
 
 
 def _ark_ma_chat_error(
@@ -118,6 +125,36 @@ def _parse_vault_ids(raw: str | None) -> tuple[str, ...]:
     return tuple(part.strip() for part in raw.split(",") if part.strip())
 
 
+def _resolve_timeout_seconds(default_timeout: float | None, environ: Mapping[str, str]) -> float | None:
+    raw = str(environ.get(DEFAULT_ARK_MA_TIMEOUT_SECONDS_ENV) or "").strip()
+    if not raw:
+        return default_timeout
+    if raw.lower() in {"0", "none", "off", "false", "unlimited", "unbounded"}:
+        return None
+    try:
+        parsed = float(raw)
+    except ValueError:
+        return default_timeout
+    if not math.isfinite(parsed) or parsed <= 0:
+        return None
+    return max(30.0, parsed)
+
+
+def _resolve_idle_timeout_seconds(default_idle: float | None, environ: Mapping[str, str]) -> float | None:
+    raw = str(environ.get(DEFAULT_ARK_MA_IDLE_TIMEOUT_SECONDS_ENV) or "").strip()
+    if not raw:
+        return default_idle
+    if raw.lower() in {"0", "none", "off", "false", "unlimited", "unbounded"}:
+        return None
+    try:
+        parsed = float(raw)
+    except ValueError:
+        return default_idle
+    if not math.isfinite(parsed) or parsed <= 0:
+        return None
+    return max(30.0, parsed)
+
+
 @dataclass
 class ArkMaChatAdapter:
     """Stateful LoopX ChatRuntimeAdapter backed by a remote Ark Managed Agent session."""
@@ -128,8 +165,10 @@ class ArkMaChatAdapter:
     environment_id: str | None = None
     vault_ids: tuple[str, ...] = ()
     context_summary: str = ""
-    timeout_sec: float | None = 600.0
+    timeout_sec: float | None = None
+    idle_timeout_sec: float | None = 600.0
     client: ArkMaClient | None = None
+    self_hosted_tools: bool = False
     adapter_kind: str = ARK_MA_CHAT_ADAPTER_KIND
     context_generation: str = field(default_factory=lambda: uuid.uuid4().hex, init=False, repr=False)
     resolved_model: str | None = field(default=None, init=False)
@@ -168,8 +207,10 @@ class ArkMaChatAdapter:
         ark_agent_id: str | None = None,
         environment_id: str | None = None,
         vault_ids: Sequence[str] | None = None,
-        timeout_sec: float | None = 600.0,
+        timeout_sec: float | None = None,
+        idle_timeout_sec: float | None = 600.0,
         client: ArkMaClient | None = None,
+        self_hosted_tools: bool | None = None,
         environ: Mapping[str, str] | None = None,
     ) -> "ArkMaChatAdapter":
         source = environ if environ is not None else os.environ
@@ -202,8 +243,14 @@ class ArkMaChatAdapter:
             environment_id=resolved_env_id,
             vault_ids=resolved_vaults,
             context_summary=context_summary,
-            timeout_sec=timeout_sec,
+            timeout_sec=_resolve_timeout_seconds(timeout_sec, source),
+            idle_timeout_sec=_resolve_idle_timeout_seconds(idle_timeout_sec, source),
             client=resolved_client,
+            self_hosted_tools=(
+                bool(self_hosted_tools)
+                if self_hosted_tools is not None
+                else self_hosted_tools_enabled(source)
+            ),
         )
         if resume_thread_id and resume_thread_id.strip():
             adapter._primed = True
@@ -219,6 +266,7 @@ class ArkMaChatAdapter:
             "interrupt": True,
             "steering": False,
             "tool_calls": True,
+            "self_hosted_tools": self.self_hosted_tools,
         }
 
     def _ensure_session(self) -> str:
@@ -278,6 +326,7 @@ class ArkMaChatAdapter:
         event_sink: EventSink | None,
         *,
         raw_prompt: bool = False,
+        read_only_tools: bool = False,
         on_usage: Callable[[dict[str, Any]], None] | None = None,
     ) -> dict[str, Any]:
         if self._closed:
@@ -313,13 +362,23 @@ class ArkMaChatAdapter:
             with guard_ctx:
                 assert self.client is not None
                 if isinstance(self.client, ArkMaHttpClient):
+                    executor = (
+                        build_workspace_self_hosted_tool_executor(
+                            work_dir=self.work_dir,
+                            read_only=read_only_tools,
+                        )
+                        if self.self_hosted_tools
+                        else None
+                    )
                     events = self.client.send_turn_events(
                         session_id=session_id,
                         text=prompt,
                         session_thread_id=self._session_thread_id,
                         timeout_seconds=self.timeout_sec,
+                        idle_timeout_seconds=self.idle_timeout_sec,
                         on_event=on_stream_event,
                         cancel_event=cancel_event,
+                        tool_executor=executor,
                     )
                 else:
                     events = self.client.send_turn_events(
@@ -406,11 +465,12 @@ class ArkMaChatAdapter:
         text = str(message or "")
         if not text.strip():
             raise ValueError("user message is required")
-        self._validate_native_task_policy(policy)
+        disclosure = self._validate_native_task_policy(policy)
         return self._run_turn(
             text,
             event_sink,
             raw_prompt=True,
+            read_only_tools=disclosure.get("admittedWriteScope") == "read_only_advisory",
             on_usage=on_usage or on_usage_observed,
         )
 
