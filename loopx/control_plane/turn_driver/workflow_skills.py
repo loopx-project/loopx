@@ -185,7 +185,11 @@ def ensure_turn_codex_workflow_skills(codex_home: Path) -> dict[str, Any]:
             "installed_skill_ids": [],
         }
     try:
-        result = workflow_skill_install(skills_dir=skills_dir, execute=True)
+        result = workflow_skill_install(
+            skills_dir=skills_dir,
+            execute=True,
+            preserve_existing=True,
+        )
     except OSError:
         return {
             "ok": True,

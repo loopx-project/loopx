@@ -558,6 +558,57 @@ def test_ensure_turn_codex_workflow_skills_materializes_and_guards_symlinks(tmp_
     assert not (external_target / "loopx-project").exists()
 
 
+def test_ensure_turn_codex_workflow_skills_preserves_customized_directories_on_backfill_and_resume(
+    tmp_path,
+):
+    """Backfilling one missing packaged skill must preserve existing customized skills byte-for-byte."""
+    import shutil
+
+    from loopx.control_plane.turn_driver.workflow_skills import ensure_turn_codex_workflow_skills
+    from loopx.skill_install_readback import PACKAGED_HOST_SKILL_IDS
+    from loopx.workflow_skill_install import workflow_skill_install
+
+    codex_home = tmp_path / ".codex-mixed"
+    codex_home.mkdir()
+    assert ensure_turn_codex_workflow_skills(codex_home)["ok"] is True
+
+    # Customize an existing packaged skill and add a companion file, plus a custom user skill.
+    custom_skill_dir = codex_home / "skills" / "loopx-project"
+    custom_skill_bytes = b"---\nname: loopx-project\ndescription: custom override\n---\n# Custom\n"
+    companion_bytes = b"owner companion notes\n"
+    (custom_skill_dir / "SKILL.md").write_bytes(custom_skill_bytes)
+    (custom_skill_dir / "companion.md").write_bytes(companion_bytes)
+    extra_user_skill = codex_home / "skills" / "my-private-skill" / "SKILL.md"
+    extra_user_skill.parent.mkdir(parents=True)
+    extra_user_skill.write_bytes(b"# My skill\n")
+
+    # Remove one packaged skill to trigger automatic backfill on Turn start.
+    missing_id = next(sid for sid in PACKAGED_HOST_SKILL_IDS if sid != "loopx-project")
+    shutil.rmtree(codex_home / "skills" / missing_id)
+    assert not (codex_home / "skills" / missing_id).exists()
+
+    # Automatic backfill (start) and subsequent idempotent call (resume) add only the missing skill.
+    start_res = ensure_turn_codex_workflow_skills(codex_home)
+    assert start_res["ok"] is True
+    assert start_res["status"] == "installed"
+    assert (codex_home / "skills" / missing_id / "SKILL.md").is_file()
+    assert (custom_skill_dir / "SKILL.md").read_bytes() == custom_skill_bytes
+    assert (custom_skill_dir / "companion.md").read_bytes() == companion_bytes
+    assert extra_user_skill.read_bytes() == b"# My skill\n"
+
+    resume_res = ensure_turn_codex_workflow_skills(codex_home)
+    assert resume_res["ok"] is True
+    assert resume_res["status"] == "already_loaded"
+    assert (custom_skill_dir / "SKILL.md").read_bytes() == custom_skill_bytes
+    assert (custom_skill_dir / "companion.md").read_bytes() == companion_bytes
+
+    # Explicit installer upgrade (preserve_existing=False) retains full replacement semantics.
+    explicit = workflow_skill_install(skills_dir=codex_home / "skills", execute=True)
+    assert explicit["ok"] is True
+    assert (custom_skill_dir / "SKILL.md").read_bytes() != custom_skill_bytes
+    assert not (custom_skill_dir / "companion.md").exists()
+
+
 def test_turn_render_prompt_includes_workflow_skills_and_inline_autonomy():
     from loopx.control_plane.quota.execution_prompt_rules import (
         OUTER_EXECUTOR_EFFECT_BOUNDARY_RULE,

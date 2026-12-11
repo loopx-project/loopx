@@ -332,6 +332,7 @@ def workflow_skill_install(
     cli_bin: str | None = None,
     host_surface: str | None = None,
     agy_home: str | None = None,
+    preserve_existing: bool = False,
 ) -> dict[str, Any]:
     target_root = (
         skills_dir
@@ -487,40 +488,69 @@ def workflow_skill_install(
                 }
         if reuse_agy_entry:
             effective_cli_bin = agy_entry_cli_bin(target_root) or "loopx"
+        preserved_any = False
         for skill_id in PACKAGED_HOST_SKILL_IDS:
+            target = target_root / skill_id
+            if preserve_existing and (target.exists() or target.is_symlink()):
+                installed[skill_id] = "preserved_existing"
+                preserved_any = True
+                continue
             installed[skill_id] = _install_one_skill(
                 Path(source["skills_root"]) / skill_id,
-                target_root / skill_id,
+                target,
             )
-        entry = materialize_loopx_entry_skill(
-            skills_dir=target_root,
-            execute=True,
-            cli_bin=effective_cli_bin,
-            host_surface=host_surface,
+        entry_target = target_root / "loopx"
+        if preserve_existing and (entry_target.exists() or entry_target.is_symlink()):
+            entry = {"status": "preserved_existing", "skill_path": str(entry_target / "SKILL.md")}
+            preserved_any = True
+        else:
+            entry = materialize_loopx_entry_skill(
+                skills_dir=target_root,
+                execute=True,
+                cli_bin=effective_cli_bin,
+                host_surface=host_surface,
+            )
+            if entry["status"] not in MANAGED_ENTRY_STATUSES:
+                return {
+                    "ok": False,
+                    "schema_version": WORKFLOW_SKILL_INSTALL_SCHEMA_VERSION,
+                    "operation": "install",
+                    "skills_dir": str(target_root),
+                    "source": _public_source(source),
+                    "installed": installed,
+                    "entry": entry,
+                    "reason": "the managed $loopx entry skill could not be materialized",
+                }
+        if not preserved_any:
+            write_skill_install_readback(
+                skills_dir=target_root,
+                skill_ids=ARK_MANAGED_AGENT_REQUIRED_SKILL_IDS,
+                source_root=source_root,
+                source_kind_override=(
+                    "frozen_bundle" if frozen_source_revision else None
+                ),
+                source_revision_override=frozen_source_revision,
+                owner=PYTHON_DISTRIBUTION_SKILL_INSTALL_OWNER,
+                integration_mode=PYTHON_DISTRIBUTION_SKILL_INSTALL_MODE,
+                loopx_version=__version__,
+            )
+
+    if preserve_existing and preserved_any:
+        all_present = all(
+            (target_root / skill_id / "SKILL.md").is_file()
+            for skill_id in PACKAGED_HOST_SKILL_IDS
         )
-        if entry["status"] not in MANAGED_ENTRY_STATUSES:
-            return {
-                "ok": False,
-                "schema_version": WORKFLOW_SKILL_INSTALL_SCHEMA_VERSION,
-                "operation": "install",
-                "skills_dir": str(target_root),
-                "source": _public_source(source),
-                "installed": installed,
-                "entry": entry,
-                "reason": "the managed $loopx entry skill could not be materialized",
-            }
-        write_skill_install_readback(
-            skills_dir=target_root,
-            skill_ids=ARK_MANAGED_AGENT_REQUIRED_SKILL_IDS,
-            source_root=source_root,
-            source_kind_override=(
-                "frozen_bundle" if frozen_source_revision else None
-            ),
-            source_revision_override=frozen_source_revision,
-            owner=PYTHON_DISTRIBUTION_SKILL_INSTALL_OWNER,
-            integration_mode=PYTHON_DISTRIBUTION_SKILL_INSTALL_MODE,
-            loopx_version=__version__,
-        )
+        return {
+            "ok": all_present,
+            "schema_version": WORKFLOW_SKILL_INSTALL_SCHEMA_VERSION,
+            "operation": "install",
+            "preserve_existing": True,
+            "skills_dir": str(target_root),
+            "source": _public_source(source),
+            "host_surface": host_surface,
+            "installed": installed,
+            "entry": entry,
+        }
 
     reconciliation = retire_duplicate_managed_skills(target_root, execute=True)
     ego = reconcile_ego_browser_skill(skills_dir=target_root, execute=True)
