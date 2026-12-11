@@ -98,6 +98,10 @@ def _persist_epoch_state(path: Path, state: dict[str, Any]) -> None:
     write_private_json_atomic(path, state)
 
 
+def _remaining_budget(deadline: float) -> float:
+    return deadline - time.monotonic()
+
+
 def _sync_single_message_step(
     *,
     ov_client: OpenVikingManagedTurnClient,
@@ -108,13 +112,15 @@ def _sync_single_message_step(
     turn_key: str,
     role: str,
     content: str,
-    timeout_sec: float,
+    deadline: float,
 ) -> tuple[str, int]:
     current = entry.get(role)
     if current == "committed":
         return "committed", 0
     if current == "uncertain":
         return "uncertain", 0
+    if _remaining_budget(deadline) <= 0.0:
+        return "deadline_exceeded", 0
     entry[role] = "uncertain"
     _persist_epoch_state(state_path, state)
     try:
@@ -123,7 +129,7 @@ def _sync_single_message_step(
             role=role,
             content=content,
             idempotency_key=_step_idempotency_key(ov_session_id, turn_key, role),
-            timeout_seconds=timeout_sec,
+            timeout_seconds=_remaining_budget(deadline),
         )
     except OpenVikingTransportError as exc:
         if exc.outcome_uncertain:
@@ -164,15 +170,17 @@ def _load_owner_preferences(
         cached = _PREF_CACHE.get(namespace)
         if cached is not None and now < cached[0]:
             return list(cached[1])
-    rem = deadline - time.monotonic()
+    rem = _remaining_budget(deadline)
     if rem <= 0.15:
         return []
     uris = client.list_uris(_TURN_MEMORY_OWNER_PREF_URI, timeout_seconds=rem)
     snippets: list[str] = []
     used_chars = 0
+    truncated_by_deadline = False
     for uri in uris[:8]:
-        rem = deadline - time.monotonic()
+        rem = _remaining_budget(deadline)
         if rem <= 0.15:
+            truncated_by_deadline = True
             break
         body = client.read_content(uri, timeout_seconds=rem)
         if not body:
@@ -186,11 +194,12 @@ def _load_owner_preferences(
             break
         snippets.append(line)
         used_chars += len(line)
-    with _PREF_CACHE_LOCK:
-        _PREF_CACHE[namespace] = (
-            time.monotonic() + _TURN_MEMORY_PREF_CACHE_TTL_SECONDS,
-            list(snippets),
-        )
+    if not truncated_by_deadline:
+        with _PREF_CACHE_LOCK:
+            _PREF_CACHE[namespace] = (
+                time.monotonic() + _TURN_MEMORY_PREF_CACHE_TTL_SECONDS,
+                list(snippets),
+            )
     return snippets
 
 
@@ -250,7 +259,10 @@ def recall_managed_turn_memory(
     deadline = time.monotonic() + timeout_sec
     score_threshold = float(setting["score_threshold_percent"]) / 100.0
     try:
-        namespace = ov_client.resolve_namespace(timeout_seconds=min(timeout_sec, 1.5))
+        rem = _remaining_budget(deadline)
+        if rem <= 0.0:
+            return None
+        namespace = ov_client.resolve_namespace(timeout_seconds=min(rem, 1.5))
         state_path = _epoch_state_path(
             runtime_root,
             goal_id=goal_id,
@@ -267,7 +279,7 @@ def recall_managed_turn_memory(
         owner_prefs = _load_owner_preferences(ov_client, namespace=namespace, deadline=deadline)
         entries: list[dict[str, Any]] = []
         clean_query = " ".join(str(query or "").split())[:600]
-        rem = deadline - time.monotonic()
+        rem = _remaining_budget(deadline)
         if len(clean_query) >= _TURN_MEMORY_MIN_QUERY_CHARS and rem > 0.15:
             entries = ov_client.search_context(
                 clean_query,
@@ -318,6 +330,7 @@ def sync_managed_turn_memory(
             "external_writes_performed": False,
         }
     timeout_sec = float(setting["sync_timeout_seconds"])
+    deadline = time.monotonic() + timeout_sec
     clean_inbound = public_safe_compact_text(inbound_summary, limit=800) or ""
     clean_outbound = public_safe_compact_text(outbound_summary, limit=1200) or ""
     if not clean_inbound and not clean_outbound:
@@ -326,8 +339,20 @@ def sync_managed_turn_memory(
             "status": "empty",
             "external_writes_performed": False,
         }
+    session_created = False
+    appended = 0
+    committed = False
     try:
-        namespace = ov_client.resolve_namespace(timeout_seconds=min(timeout_sec, 2.0))
+        remaining = _remaining_budget(deadline)
+        if remaining <= 0.0:
+            return {
+                "schema_version": "openviking_managed_turn_sync_v0",
+                "status": "provider_unavailable",
+                "appended": 0,
+                "committed": False,
+                "external_writes_performed": False,
+            }
+        namespace = ov_client.resolve_namespace(timeout_seconds=min(remaining, 2.0))
         state_path = _epoch_state_path(
             runtime_root,
             goal_id=goal_id,
@@ -336,8 +361,19 @@ def sync_managed_turn_memory(
             namespace=namespace,
         )
         state_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        lock_timeout = _remaining_budget(deadline)
+        if lock_timeout <= 0.0:
+            return {
+                "schema_version": "openviking_managed_turn_sync_v0",
+                "status": "provider_unavailable",
+                "appended": 0,
+                "committed": False,
+                "external_writes_performed": False,
+            }
         with exclusive_file_lock(
-            state_path.with_suffix(".lock"), operation="openviking_managed_turn_sync"
+            state_path.with_suffix(".lock"),
+            operation="openviking_managed_turn_sync",
+            timeout_seconds=lock_timeout,
         ):
             state = _load_epoch_state(state_path)
             if state is None:
@@ -382,13 +418,22 @@ def sync_managed_turn_memory(
                         "committed": False,
                         "external_writes_performed": None,
                     }
+                if _remaining_budget(deadline) <= 0.0:
+                    return {
+                        "schema_version": "openviking_managed_turn_sync_v0",
+                        "status": "provider_unavailable",
+                        "ov_session_id": ov_session_id,
+                        "appended": 0,
+                        "committed": False,
+                        "external_writes_performed": False,
+                    }
                 state["create_status"] = "uncertain"
                 _persist_epoch_state(state_path, state)
                 try:
                     ov_client.create_session(
                         ov_session_id,
                         memory_types=OV_MANAGED_TURN_MEMORY_TYPES,
-                        timeout_seconds=timeout_sec,
+                        timeout_seconds=_remaining_budget(deadline),
                     )
                 except OpenVikingTransportError as exc:
                     if exc.status_code == 409:
@@ -418,8 +463,8 @@ def sync_managed_turn_memory(
                 else:
                     state["created"] = True
                     state["create_status"] = "committed"
+                    session_created = True
                     _persist_epoch_state(state_path, state)
-            appended = 0
             effective_key = turn_key or (
                 "anon:"
                 + hashlib.sha256((clean_inbound + clean_outbound).encode("utf-8")).hexdigest()[:16]
@@ -441,9 +486,10 @@ def sync_managed_turn_memory(
                         turn_key=effective_key,
                         role=role,
                         content=content,
-                        timeout_sec=timeout_sec,
+                        deadline=deadline,
                     )
                     appended += added
+                    writes_confirmed = session_created or appended > 0
                     if step_status == "uncertain":
                         return {
                             "schema_version": "openviking_managed_turn_sync_v0",
@@ -451,16 +497,16 @@ def sync_managed_turn_memory(
                             "ov_session_id": ov_session_id,
                             "appended": appended,
                             "committed": False,
-                            "external_writes_performed": True if appended > 0 else None,
+                            "external_writes_performed": True if writes_confirmed else None,
                         }
-                    if step_status == "failed_retryable":
+                    if step_status in {"failed_retryable", "deadline_exceeded"}:
                         return {
                             "schema_version": "openviking_managed_turn_sync_v0",
                             "status": "provider_unavailable",
                             "ov_session_id": ov_session_id,
                             "appended": appended,
                             "committed": False,
-                            "external_writes_performed": appended > 0,
+                            "external_writes_performed": writes_confirmed,
                         }
                 if turn_key:
                     synced_keys.append(turn_key)
@@ -471,9 +517,9 @@ def sync_managed_turn_memory(
                     for old_key in list(turn_ledger)[:-_TURN_MEMORY_HISTORY_LIMIT]:
                         turn_ledger.pop(old_key, None)
                 _persist_epoch_state(state_path, state)
-            committed = False
             if compacted and setting.get("commit_on_compaction") is True:
                 commit_state = entry.get("commit")
+                writes_confirmed = session_created or appended > 0
                 if commit_state == "uncertain":
                     return {
                         "schema_version": "openviking_managed_turn_sync_v0",
@@ -481,9 +527,18 @@ def sync_managed_turn_memory(
                         "ov_session_id": ov_session_id,
                         "appended": appended,
                         "committed": False,
-                        "external_writes_performed": True if appended > 0 else None,
+                        "external_writes_performed": True if writes_confirmed else None,
                     }
                 if commit_state != "committed":
+                    if _remaining_budget(deadline) <= 0.0:
+                        return {
+                            "schema_version": "openviking_managed_turn_sync_v0",
+                            "status": "provider_unavailable",
+                            "ov_session_id": ov_session_id,
+                            "appended": appended,
+                            "committed": False,
+                            "external_writes_performed": writes_confirmed,
+                        }
                     entry["commit"] = "uncertain"
                     _persist_epoch_state(state_path, state)
                     try:
@@ -493,7 +548,7 @@ def sync_managed_turn_memory(
                             idempotency_key=_step_idempotency_key(
                                 ov_session_id, effective_key, "commit"
                             ),
-                            timeout_seconds=timeout_sec,
+                            timeout_seconds=_remaining_budget(deadline),
                         )
                     except OpenVikingTransportError as exc:
                         if exc.outcome_uncertain:
@@ -503,7 +558,7 @@ def sync_managed_turn_memory(
                                 "ov_session_id": ov_session_id,
                                 "appended": appended,
                                 "committed": False,
-                                "external_writes_performed": True if appended > 0 else None,
+                                "external_writes_performed": True if writes_confirmed else None,
                             }
                         entry["commit"] = "failed_retryable"
                         _persist_epoch_state(state_path, state)
@@ -513,7 +568,7 @@ def sync_managed_turn_memory(
                             "ov_session_id": ov_session_id,
                             "appended": appended,
                             "committed": False,
-                            "external_writes_performed": appended > 0,
+                            "external_writes_performed": writes_confirmed,
                         }
                     entry["commit"] = "committed"
                     committed = True
@@ -524,16 +579,16 @@ def sync_managed_turn_memory(
                 "ov_session_id": ov_session_id,
                 "appended": appended,
                 "committed": committed,
-                "external_writes_performed": bool(appended > 0 or committed),
+                "external_writes_performed": bool(session_created or appended > 0 or committed),
                 "memory_types": list(OV_MANAGED_TURN_MEMORY_TYPES),
             }
     except (OpenVikingTransportError, OSError, ValueError):
         return {
             "schema_version": "openviking_managed_turn_sync_v0",
             "status": "provider_unavailable",
-            "appended": 0,
-            "committed": False,
-            "external_writes_performed": False,
+            "appended": appended,
+            "committed": committed,
+            "external_writes_performed": bool(session_created or appended > 0 or committed),
         }
 
 

@@ -5,6 +5,7 @@ from collections.abc import Mapping, Sequence
 import hashlib
 import http.client
 import json
+import time
 from typing import Any
 import urllib.error
 import urllib.parse
@@ -70,6 +71,12 @@ class OpenVikingManagedTurnClient:
         extra_headers: Mapping[str, str] | None = None,
         timeout_seconds: float = 3.0,
     ) -> dict[str, Any]:
+        effective_timeout = float(timeout_seconds)
+        if effective_timeout <= 0.0:
+            raise OpenVikingTransportError(
+                f"OpenViking {method} {path} skipped: timeout budget exhausted",
+                outcome_uncertain=False,
+            )
         url = f"{self.service_url}{path}"
         data = (
             json.dumps(dict(body), ensure_ascii=False).encode("utf-8")
@@ -80,8 +87,14 @@ class OpenVikingManagedTurnClient:
         if extra_headers:
             headers.update(extra_headers)
         req = urllib.request.Request(url, data=data, headers=headers, method=method)
+        request_deadline = time.monotonic() + effective_timeout
         try:
-            with urllib.request.urlopen(req, timeout=max(0.2, float(timeout_seconds))) as resp:
+            with urllib.request.urlopen(req, timeout=max(0.001, effective_timeout)) as resp:
+                remaining_for_body = request_deadline - time.monotonic()
+                raw_sock = getattr(resp.fp, "raw", None)
+                sock = getattr(raw_sock, "_sock", None)
+                if sock is not None and hasattr(sock, "settimeout"):
+                    sock.settimeout(max(0.001, remaining_for_body))
                 raw = resp.read(262144).decode("utf-8", errors="replace")
         except urllib.error.HTTPError as exc:
             try:

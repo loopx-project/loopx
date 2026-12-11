@@ -27,6 +27,12 @@ from loopx.extensions.openviking_managed_turn import (
     scrub_openviking_environment,
     sync_managed_turn_memory,
 )
+from loopx.extensions.openviking_managed_turn.runtime import _epoch_state_path
+from loopx.extensions.openviking_managed_turn.transport import (
+    OpenVikingManagedTurnClient,
+    OpenVikingTransportError,
+)
+from loopx.file_lock import exclusive_file_lock
 
 
 def _write_machine_config(runtime_root: Path, **overrides: Any) -> None:
@@ -717,6 +723,383 @@ def test_openviking_sync_partial_503_recovery_commit_failure_and_lost_response_h
         assert replay["status"] == "uncertain_pending"
         assert replay["external_writes_performed"] is None
         assert recorded_roles == ["user"], "must not blindly replay after ambiguous lost response"
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_openviking_sync_enforces_single_shared_deadline_and_partial_recovery(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Post-settlement sync shares one monotonic deadline across lock, health, create, appends, and commit."""
+    clear_managed_turn_memory_cache()
+    request_log: list[tuple[str, str, str | None]] = []
+    delays: dict[str, float] = {
+        "health": 0.55,
+        "create": 0.55,
+        "user": 0.55,
+        "assistant": 0.55,
+        "commit": 0.55,
+    }
+    clock_bump_after: dict[str, float] = {}
+    clock_offset = [0.0]
+    real_monotonic = time.monotonic
+    monkeypatch.setattr(time, "monotonic", lambda: real_monotonic() + clock_offset[0])
+    log_lock = threading.Lock()
+
+    class DelayedHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+            return
+
+        def _json(self, code: int, payload: dict[str, Any]) -> None:
+            body = json.dumps(payload).encode("utf-8")
+            try:
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            except (BrokenPipeError, ConnectionResetError):
+                return
+
+        def do_GET(self) -> None:  # noqa: N802
+            parsed = urlparse(self.path)
+            if parsed.path == "/health":
+                with log_lock:
+                    request_log.append(("GET", "/health", None))
+                delay = delays["health"]
+                if delay > 0:
+                    time.sleep(delay)
+                bump = clock_bump_after.pop("health", 0.0)
+                if bump > 0:
+                    clock_offset[0] += bump
+                self._json(200, {"status": "ok", "account_id": "acct-budget", "user_id": "owner"})
+                return
+            self._json(404, {"error": "not found"})
+
+        def do_POST(self) -> None:  # noqa: N802
+            length = int(self.headers.get("Content-Length") or "0")
+            body = json.loads(self.rfile.read(length).decode("utf-8")) if length else {}
+            parsed = urlparse(self.path)
+            if parsed.path == "/api/v1/sessions":
+                with log_lock:
+                    request_log.append(("POST", "/api/v1/sessions", None))
+                delay = delays["create"]
+                if delay > 0:
+                    time.sleep(delay)
+                bump = clock_bump_after.pop("create", 0.0)
+                if bump > 0:
+                    clock_offset[0] += bump
+                self._json(200, {"result": {"session_id": body["session_id"]}})
+                return
+            if parsed.path.endswith("/messages"):
+                role = str(body.get("role") or "")
+                with log_lock:
+                    request_log.append(("POST", "messages", role))
+                delay = delays.get(role, 0.0)
+                if delay > 0:
+                    time.sleep(delay)
+                bump = clock_bump_after.pop(role, 0.0)
+                if bump > 0:
+                    clock_offset[0] += bump
+                self._json(200, {"result": {"ok": True}})
+                return
+            if parsed.path.endswith("/commit"):
+                with log_lock:
+                    request_log.append(("POST", "commit", None))
+                delay = delays["commit"]
+                if delay > 0:
+                    time.sleep(delay)
+                bump = clock_bump_after.pop("commit", 0.0)
+                if bump > 0:
+                    clock_offset[0] += bump
+                self._json(200, {"result": {"committed": True}})
+                return
+            self._json(404, {"error": "not found"})
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), DelayedHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    service_url = f"http://127.0.0.1:{server.server_port}"
+    try:
+        _write_credentials(tmp_path, service_url=service_url, account_id="acct-budget")
+        registry_path = tmp_path / "registry.json"
+        registry_path.write_text(json.dumps({"goals": {}}), encoding="utf-8")
+
+        # 0. Default-off / disabled parity makes zero provider calls even when credentials exist.
+        _write_machine_config(tmp_path, enabled=False, sync_timeout_seconds=1)
+        disabled_plan = {
+            "turn_key": "tk-disabled",
+            "session": {"native_session_id": "ep-disabled"},
+            "work_contract": {"primary_action": "Disabled check"},
+        }
+        assert (
+            configured_post_settlement(
+                disabled_plan,
+                registry_path=registry_path,
+                goal_id="g-budget",
+                agent_id="a-budget",
+                runtime_root=tmp_path,
+                context_strategy_config={"mode": "off"},
+                research_mode_config={"enabled": False},
+            )
+            is None
+        )
+        assert request_log == []
+
+        # 0b. Transport fails fast with outcome_uncertain=False when timeout budget is <= 0.
+        direct_client = OpenVikingManagedTurnClient(service_url=service_url)
+        with pytest.raises(OpenVikingTransportError) as exc_info:
+            direct_client.create_session("sess-zero", timeout_seconds=0.0)
+        assert exc_info.value.outcome_uncertain is False
+        assert request_log == []
+
+        # 1. Exact reviewer counterexample: sync_timeout_seconds=1 with 550ms per request
+        #    must stay within the 1s budget (not 2.2s+ / 2.8s+) and never return synced.
+        _write_machine_config(tmp_path, enabled=True, sync_timeout_seconds=1)
+        for idx, compacted in enumerate((False, True), start=1):
+            request_log.clear()
+            plan = {
+                "turn_key": f"tk-550-{idx}",
+                "session": {"native_session_id": f"ep-550-{idx}"},
+                "work_contract": {"primary_action": "Verify single 1s sync budget"},
+            }
+            host_result: dict[str, Any] = {
+                "turn_key": f"tk-550-{idx}",
+                "result_kind": "validated_progress",
+                "summary": "Settled output summary",
+            }
+            if compacted:
+                host_result["compaction_observed"] = True
+            post = configured_post_settlement(
+                plan,
+                registry_path=registry_path,
+                goal_id="g-budget",
+                agent_id="a-budget",
+                runtime_root=tmp_path,
+                context_strategy_config={"mode": "off"},
+                research_mode_config={"enabled": False},
+            )
+            assert post is not None
+            started = real_monotonic()
+            dispatch = post(plan, host_result, {})
+            elapsed = real_monotonic() - started
+            ov_receipt = dispatch["results"]["openviking-managed-turn.settlement"]
+            assert elapsed < 1.35, f"sync exceeded 1s budget (compacted={compacted}): {elapsed:.3f}s"
+            assert ov_receipt["status"] == "uncertain_pending"
+            assert ov_receipt["appended"] == 0
+            assert ov_receipt["committed"] is False
+            assert ov_receipt["external_writes_performed"] is None
+            assert not any(kind == "messages" for _, kind, _ in request_log)
+            assert not any(kind == "commit" for _, kind, _ in request_log)
+
+        # 2. Deadline expires cleanly BEFORE assistant append -> preserves confirmed create+user,
+        #    stops without sending assistant, and recovers cleanly on next sync with sufficient budget.
+        request_log.clear()
+        delays.update(
+            {"health": 0.01, "create": 0.05, "user": 0.05, "assistant": 0.50, "commit": 0.50}
+        )
+        clock_bump_after.clear()
+        clock_bump_after["user"] = 1.05
+        plan_partial = {
+            "turn_key": "tk-partial-deadline",
+            "session": {"native_session_id": "ep-partial-deadline"},
+            "work_contract": {"primary_action": "Confirm user write before deadline"},
+        }
+        host_partial = {
+            "turn_key": "tk-partial-deadline",
+            "result_kind": "validated_progress",
+            "summary": "Assistant write deferred by deadline",
+        }
+        post_partial = configured_post_settlement(
+            plan_partial,
+            registry_path=registry_path,
+            goal_id="g-budget",
+            agent_id="a-budget",
+            runtime_root=tmp_path,
+            context_strategy_config={"mode": "off"},
+            research_mode_config={"enabled": False},
+        )
+        assert post_partial is not None
+        started = real_monotonic()
+        first_dispatch = post_partial(plan_partial, host_partial, {})
+        elapsed = real_monotonic() - started
+        first_receipt = first_dispatch["results"]["openviking-managed-turn.settlement"]
+        assert elapsed < 1.35, f"partial deadline sync took {elapsed:.3f}s"
+        assert first_receipt["status"] == "provider_unavailable"
+        assert first_receipt["appended"] == 1
+        assert first_receipt["committed"] is False
+        assert first_receipt["external_writes_performed"] is True
+        assert [role for _, kind, role in request_log if kind == "messages"] == ["user"]
+        assert sum(1 for _, kind, _ in request_log if kind == "/api/v1/sessions") == 1
+
+        # Subsequent recovery with sufficient budget replays ONLY the unsent assistant step.
+        delays.update({"health": 0.0, "create": 0.0, "user": 0.0, "assistant": 0.0, "commit": 0.0})
+        recovered = recover_post_settlement(
+            plan=plan_partial,
+            post_settlement=post_partial,
+            journal={
+                "status": "committed",
+                "host_result": host_partial,
+                "post_settlement": first_dispatch,
+            },
+        )
+        retry_receipt = recovered["post_settlement_recovery"]["results"][
+            "openviking-managed-turn.settlement"
+        ]
+        assert retry_receipt["status"] == "synced"
+        assert retry_receipt["appended"] == 1
+        assert retry_receipt["committed"] is False
+        assert sum(1 for _, kind, _ in request_log if kind == "/api/v1/sessions") == 1
+        assert [role for _, kind, role in request_log if kind == "messages"] == [
+            "user",
+            "assistant",
+        ]
+
+        # 3. Compaction case: messages confirm right at deadline -> commit skipped before send,
+        #    then subsequent sync replays ONLY commit without duplicating messages.
+        request_log.clear()
+        delays.update({"health": 0.01, "create": 0.0, "user": 0.05, "assistant": 0.05, "commit": 0.50})
+        clock_bump_after.clear()
+        clock_bump_after["assistant"] = 1.05
+        started = real_monotonic()
+        compact_timeout = sync_managed_turn_memory(
+            runtime_root=tmp_path,
+            goal_id="g-budget",
+            agent_id="a-budget",
+            epoch="ep-partial-deadline",
+            turn_key="tk-compact-deadline",
+            inbound_summary="Turn right before compaction",
+            outbound_summary="Messages finish at deadline",
+            compacted=True,
+        )
+        elapsed = real_monotonic() - started
+        assert elapsed < 1.35, f"compaction deadline sync took {elapsed:.3f}s"
+        assert compact_timeout["status"] == "provider_unavailable"
+        assert compact_timeout["appended"] == 2
+        assert compact_timeout["committed"] is False
+        assert compact_timeout["external_writes_performed"] is True
+        assert not any(kind == "commit" for _, kind, _ in request_log)
+
+        delays.update({"health": 0.0, "create": 0.0, "user": 0.0, "assistant": 0.0, "commit": 0.0})
+        compact_recovered = sync_managed_turn_memory(
+            runtime_root=tmp_path,
+            goal_id="g-budget",
+            agent_id="a-budget",
+            epoch="ep-partial-deadline",
+            turn_key="tk-compact-deadline",
+            inbound_summary="Turn right before compaction",
+            outbound_summary="Messages finish at deadline",
+            compacted=True,
+        )
+        assert compact_recovered["status"] == "synced"
+        assert compact_recovered["appended"] == 0
+        assert compact_recovered["committed"] is True
+        assert [role for _, kind, role in request_log if kind == "messages"] == [
+            "user",
+            "assistant",
+        ]
+        assert sum(1 for _, kind, _ in request_log if kind == "commit") == 1
+
+        # 4. In-flight timeout on assistant append preserves confirmed user write AND uncertainty
+        #    for assistant, halts commit, and refuses blind replay on subsequent sync.
+        request_log.clear()
+        clock_bump_after.clear()
+        clock_offset[0] = 0.0
+        delays.update(
+            {"health": 0.05, "create": 0.15, "user": 0.15, "assistant": 0.90, "commit": 0.0}
+        )
+        started = real_monotonic()
+        inflight = sync_managed_turn_memory(
+            runtime_root=tmp_path,
+            goal_id="g-budget",
+            agent_id="a-budget",
+            epoch="ep-inflight-timeout",
+            turn_key="tk-inflight-1",
+            inbound_summary="User write succeeds",
+            outbound_summary="Assistant write times out in-flight",
+            compacted=True,
+        )
+        elapsed = real_monotonic() - started
+        assert elapsed < 1.35, f"in-flight timeout sync took {elapsed:.3f}s"
+        assert inflight["status"] == "uncertain_pending"
+        assert inflight["appended"] == 1
+        assert inflight["committed"] is False
+        assert inflight["external_writes_performed"] is True
+        assert not any(kind == "commit" for _, kind, _ in request_log)
+
+        delays.update({"health": 0.0, "create": 0.0, "user": 0.0, "assistant": 0.0, "commit": 0.0})
+        replay_after_timeout = sync_managed_turn_memory(
+            runtime_root=tmp_path,
+            goal_id="g-budget",
+            agent_id="a-budget",
+            epoch="ep-inflight-timeout",
+            turn_key="tk-inflight-1",
+            inbound_summary="User write succeeds",
+            outbound_summary="Assistant write times out in-flight",
+            compacted=True,
+        )
+        assert replay_after_timeout["status"] == "uncertain_pending"
+        assert replay_after_timeout["appended"] == 0
+        assert replay_after_timeout["committed"] is False
+        assert replay_after_timeout["external_writes_performed"] is None
+        assert [role for _, kind, role in request_log if kind == "messages"] == [
+            "user",
+            "assistant",
+        ]
+        assert not any(kind == "commit" for _, kind, _ in request_log)
+
+        # 5. Epoch file-lock wait shares the same sync_timeout_seconds budget (not default 5s).
+        request_log.clear()
+        delays.update({"health": 0.35, "create": 0.0, "user": 0.0, "assistant": 0.0, "commit": 0.0})
+        ns = OpenVikingManagedTurnClient(
+            service_url=service_url,
+            api_key="ov-secret-key-987654",
+            account_id="acct-budget",
+            user_id="owner",
+        ).resolve_namespace(timeout_seconds=2.0)
+        request_log.clear()
+        lock_target = _epoch_state_path(
+            tmp_path,
+            goal_id="g-budget",
+            agent_id="a-budget",
+            epoch="ep-lock-contention",
+            namespace=ns,
+        ).with_suffix(".lock")
+        lock_target.parent.mkdir(parents=True, exist_ok=True)
+        lock_acquired = threading.Event()
+        release_lock = threading.Event()
+
+        def _hold_epoch_lock() -> None:
+            with exclusive_file_lock(lock_target, operation="test_holder"):
+                lock_acquired.set()
+                release_lock.wait(timeout=3.0)
+
+        holder = threading.Thread(target=_hold_epoch_lock, daemon=True)
+        holder.start()
+        assert lock_acquired.wait(timeout=2.0)
+        try:
+            started = real_monotonic()
+            locked_res = sync_managed_turn_memory(
+                runtime_root=tmp_path,
+                goal_id="g-budget",
+                agent_id="a-budget",
+                epoch="ep-lock-contention",
+                turn_key="tk-lock-1",
+                inbound_summary="Blocked on lock",
+                outbound_summary="Should time out at 1s total",
+            )
+            elapsed = real_monotonic() - started
+        finally:
+            release_lock.set()
+            holder.join(timeout=2.0)
+        assert elapsed < 1.35, f"lock contention exceeded 1s shared budget: {elapsed:.3f}s"
+        assert locked_res["status"] == "provider_unavailable"
+        assert locked_res["appended"] == 0
+        assert locked_res["committed"] is False
+        assert locked_res["external_writes_performed"] is False
+        assert not any(kind in {"/api/v1/sessions", "messages", "commit"} for _, kind, _ in request_log)
     finally:
         server.shutdown()
         server.server_close()
