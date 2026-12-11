@@ -191,6 +191,8 @@ def claim_canonical_todo_if_promoted(
     operation_id: str | None = None,
     task_lease_idempotency_key: str | None = None,
     task_lease_expected_version: int | None = None,
+    require_lease_idempotency_key: str | None = None,
+    require_lease_expected_version: int | None = None,
     ttl_seconds: int | None = None,
     manage_execution: bool = False,
     expected_provider_revision: str | None = None,
@@ -212,6 +214,16 @@ def claim_canonical_todo_if_promoted(
         raise ValueError("ttl seconds must be between 1 and 86400")
     if ttl_seconds is not None and task_lease_idempotency_key is None and not manage_execution:
         raise ValueError("ttl_seconds requires managed execution or task_lease_idempotency_key")
+    if require_lease_expected_version is not None and require_lease_idempotency_key is None:
+        raise ValueError(
+            "--require-lease-expected-version requires --require-lease-idempotency-key"
+        )
+    if require_lease_idempotency_key is not None and (
+            task_lease_idempotency_key is not None or manage_execution):
+        raise ValueError(
+            "a bound recovery claim verifies the observed lease and allocates "
+            "no lease; it cannot combine with --task-lease-* or managed execution"
+        )
     with authority_registry_source(registry_path, routing_registry_witness=routing_registry_witness) as registry_source:
         registered = registered_agent_ids_from_registry(registry_path, goal_id)
     # This is only a candidate location. The lease owner observes physical
@@ -258,6 +270,16 @@ def claim_canonical_todo_if_promoted(
                 }
                 if task_lease_idempotency_key is not None
                 else None
+            ),
+            **(
+                {
+                    "required_active_lease": {
+                        "idempotency_key": require_lease_idempotency_key,
+                        "expected_version": require_lease_expected_version,
+                    }
+                }
+                if require_lease_idempotency_key is not None
+                else {}
             ),
             "observed_at": now_local_iso(timespec="milliseconds"),
             "dry_run": dry_run,

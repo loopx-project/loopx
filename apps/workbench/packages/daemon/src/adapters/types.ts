@@ -477,12 +477,18 @@ export interface AgentAdapter {
    * so the hub can offer another agent to take over. Agents word this differently; each says its own.
    */
   planExhausted?(message: string): boolean;
+  /** Read-only native goal state without starting an agent process. */
+  goalState?(agentSessionId: string, cwd: string): Promise<GoalSnapshot | null>;
   /** Read-only location of this instance's native session, without starting an agent. */
   sessionLocation?(agentSessionId: string | null, cwd: string): Promise<{
     configDir: string;
     sessionPath: string | null;
     /** Account-scoped command, to run in the thread's working directory. */
     resumeCommand?: string;
+    /** Alternate host session ids this adapter registers in Core bindings (e.g. path-digested keys). */
+    coreSessionIds?: string[];
+    /** Durable host-bridge Goal clue discovered alongside the session file. */
+    loopxGoalHint?: { goalId: string; kind: 'bootstrap' | 'activation' } | null;
   }>;
   /**
    * Copies a session file of another instance of the same agent (another account) into this

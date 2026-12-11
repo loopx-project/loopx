@@ -1466,3 +1466,140 @@ def test_antigravity_macos_watchdog_autowired_across_slash_skill_start_goal_hear
         hb_clean_payload = json.loads(hb_clean.stdout)
         assert "LaunchAgent watchdog" not in hb_clean_payload["task_body"]
         assert "antigravity_watchdog" not in hb_clean_payload
+
+    # 2f. [P2] Scoped watchdog probing & shared deadline regression:
+    # Three unrelated Goals' plists whose `launchctl print` hangs (3s > 2s timeout) must NEVER be probed
+    # or block a healthy bound Goal's `start-goal` / `heartbeat-prompt`; and multi-binding probes on one
+    # Goal share a single `total_timeout_seconds` budget, preserving `readback_unknown` on exhaustion.
+    import plistlib
+    import time
+    from loopx.hosts.agy.launchd_watchdog import build_antigravity_launchd_plist
+    from loopx.hosts.agy.thread_activity import inspect_goal_antigravity_watchdog_health
+
+    slow_labels: set[str] = set()
+    for idx in (1, 2, 3):
+        other_goal = f"other-slow-goal-{idx}"
+        other_conv = f"00000000-0000-4000-8000-00000000000{idx}"
+        other_plist = build_antigravity_launchd_plist(
+            goal_id=other_goal,
+            agent_id="other-agent",
+            conversation_id=other_conv,
+            cli_bin=str(fake_cli),
+            registry=str(registry_path),
+            runtime_root=str(runtime_root),
+            state_dir=str(watchdog_state),
+        )
+        other_label = str(other_plist["Label"])
+        slow_labels.add(other_label)
+        (launch_dir / f"{other_label}.plist").write_bytes(plistlib.dumps(other_plist))
+
+    multi_bindings: list[dict[str, str]] = []
+    for idx in (1, 2, 3, 4):
+        hang_conv = f"11111111-1111-4111-8111-11111111111{idx}"
+        hang_plist = build_antigravity_launchd_plist(
+            goal_id="shared-budget-goal",
+            agent_id="antigravity-architect",
+            conversation_id=hang_conv,
+            cli_bin=str(fake_cli),
+            registry=str(registry_path),
+            runtime_root=str(runtime_root),
+            state_dir=str(watchdog_state),
+        )
+        hang_label = str(hang_plist["Label"])
+        slow_labels.add(hang_label)
+        (launch_dir / f"{hang_label}.plist").write_bytes(plistlib.dumps(hang_plist))
+        multi_bindings.append(
+            {
+                "agent_id": "antigravity-architect",
+                "thread_id": hang_conv,
+                "host_surface": "agy",
+            }
+        )
+
+    slow_labels_file = tmp_path / "slow_labels.txt"
+    slow_labels_file.write_text("\n".join(sorted(slow_labels)) + "\n", encoding="utf-8")
+    probe_log = tmp_path / "launchctl_probes.log"
+    fake_launchctl.write_text(
+        "\n".join(
+            [
+                f"#!{sys.executable}",
+                "from pathlib import Path",
+                "import sys, time",
+                "cmd = sys.argv[1] if len(sys.argv) > 1 else ''",
+                "target = sys.argv[2] if len(sys.argv) > 2 else ''",
+                "label = target.rsplit('/', 1)[-1]",
+                f"slow = set(Path({str(slow_labels_file)!r}).read_text(encoding='utf-8').splitlines())",
+                "if cmd == 'print':",
+                f"    with Path({str(probe_log)!r}).open('a', encoding='utf-8') as fh:",
+                "        fh.write(label + '\\n')",
+                "    if label in slow:",
+                "        time.sleep(3.0)",
+                "    sys.stdout.write('gui/501/service = { state = running }\\n')",
+                "    sys.exit(0)",
+                "sys.exit(0)",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    fake_launchctl.chmod(0o755)
+
+    probe_log.write_text("", encoding="utf-8")
+    t0 = time.monotonic()
+    assert antigravity_thread_missing_launchd_watchdog(
+        goal_id="wd-autowire-goal",
+        agent_id="antigravity-architect",
+        thread_id=conv_id,
+        host_surface="agy",
+        launch_agents_dir=launch_dir,
+        env=env,
+        platform="darwin",
+    ) is False
+    direct_elapsed = time.monotonic() - t0
+    direct_probes = [ln for ln in probe_log.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    assert len(direct_probes) == 1
+    assert direct_probes[0] not in slow_labels
+    assert direct_elapsed < 1.0
+
+    if sys.platform == "darwin" and os.uname().sysname == "Darwin":
+        probe_log.write_text("", encoding="utf-8")
+        t_hb = time.monotonic()
+        hb_scoped = run_cli(
+            "--registry", str(registry_path),
+            "--runtime-root", str(runtime_root),
+            "heartbeat-prompt", "--thin",
+            "--runtime-profile", "antigravity_app",
+            "--goal-id", "wd-autowire-goal",
+            "--agent-id", "antigravity-architect",
+            cwd=project,
+            env=env,
+        )
+        hb_elapsed = time.monotonic() - t_hb
+        assert hb_scoped.returncode == 0, hb_scoped.stderr
+        hb_scoped_payload = json.loads(hb_scoped.stdout)
+        assert "LaunchAgent watchdog" not in hb_scoped_payload["task_body"]
+        hb_probes = [ln for ln in probe_log.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        assert len(hb_probes) == 1, hb_probes
+        assert hb_probes[0] not in slow_labels
+        assert hb_elapsed < 2.0, f"expected fast scoped heartbeat, took {hb_elapsed:.3f}s"
+
+    # Shared round budget across multiple slow bindings on the SAME Goal caps total wait and keeps unprobed entries readback_unknown
+    probe_log.write_text("", encoding="utf-8")
+    t_budget = time.monotonic()
+    budget_health = inspect_goal_antigravity_watchdog_health(
+        {"coordination": {"thread_agent_bindings": multi_bindings}},
+        goal_id="shared-budget-goal",
+        agent_id="antigravity-architect",
+        launch_agents_dir=launch_dir,
+        env=env,
+        platform="darwin",
+        per_probe_timeout_seconds=2.0,
+        total_timeout_seconds=0.35,
+    )
+    budget_elapsed = time.monotonic() - t_budget
+    assert budget_elapsed < 1.2, f"shared deadline failed to cap round: {budget_elapsed:.3f}s"
+    assert budget_health["missing"] == []
+    assert len(budget_health["unknown"]) == 4
+    assert all(item["load_state"] == "readback_unknown" and item["loaded"] is None for item in budget_health["unknown"])
+    budget_probes = [ln for ln in probe_log.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    assert len(budget_probes) == 1, f"expected remaining bindings skipped after budget expiry, got {budget_probes}"

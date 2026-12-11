@@ -613,6 +613,31 @@ test("explicit pending recovery requires admitted work or verified partial settl
   });
 });
 
+test("legacy claim-only receipts leave claim_lease_epoch undefined", async () => {
+  const root = await fixture();
+  try {
+    const log = join(root, "goals", goalId, "rollout-event-log.jsonl");
+    const [admission] = (await readFile(log, "utf8")).trim().split("\n").map(line => JSON.parse(line));
+    admission.status = "normal_run";
+    Object.assign(admission.details, {
+      quota_command: "should-run", selected_todo_id: todoId, interaction_mode: "skip",
+      ok: true, should_run: true, must_attempt_work: true, quiet_noop_allowed: false,
+      delivery_allowed: false, closeout_required: false, prepared_lease_required: true,
+    });
+    await writeFile(log, JSON.stringify(admission) + "\n");
+    const result = await readQuotaSettlement(request(root));
+    assert.equal(result.claim_lease_epoch, undefined);
+    assert.equal(result.legacy_claim_only_admission, true);
+    assert.equal(result.prepared_lease, undefined);
+
+    admission.details.delivery_allowed = true;
+    await writeFile(log, JSON.stringify(admission) + "\n");
+    const nonClaimOnly = await readQuotaSettlement(request(root));
+    assert.equal(nonClaimOnly.claim_lease_epoch, undefined);
+    assert.equal(nonClaimOnly.legacy_claim_only_admission, undefined);
+  } finally {await rm(root, {recursive: true, force: true});}
+});
+
 test("pending replan recovery requires prior closeout after dispatch is recorded", async () => {
   const root = await fixture();
   try {

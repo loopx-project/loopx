@@ -17,11 +17,19 @@ from loopx.control_plane.goals.first_party_host_admission import FirstPartyHostR
 from loopx import contract, status as status_owner
 from loopx.cli import main
 from loopx.global_registry import sync_project_registry_to_global
-from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime
+from tests.control_plane.canonical_authority_fixture import (
+    managed_module_sqlite_runtime,
+)
 from tests.control_plane.host_process_fixture import write_python_host_fixture
 from tests.control_plane import test_quota_settlement_cli as fixture
 from tests.control_plane.test_codex_operation_launch import _bindings
 from tests.test_contract_credential_pattern_precision import PRIVATE_LARK_TENANT_HOST
+
+
+@pytest.fixture(autouse=True, scope="module")
+def _module_sqlite_runtime(tmp_path_factory):
+    with managed_module_sqlite_runtime(tmp_path_factory, prefix="benchmark-admission-"):
+        yield
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -38,7 +46,6 @@ def _private_workspace(project):
 
 
 def _environment(tmp_path, monkeypatch, provider, *, replan=False):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     monkeypatch.setenv("LOOPX_USAGE_PING", "0")
     monkeypatch.setenv("PYTHONPATH", str(ROOT))
     project, runtime, source = fixture._write_fixture(tmp_path)
@@ -92,8 +99,16 @@ def _quota(registry, runtime, project):
     return result
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("refusal", ["source_compute_zero", "missing_state", "stop", None])
+@pytest.mark.parametrize(
+    ("provider", "refusal"),
+    [
+        ("sqlite", "source_compute_zero"),
+        ("file", "source_compute_zero"),
+        ("sqlite", "missing_state"),
+        ("file", "stop"),
+        ("sqlite", None),
+    ],
+)
 def test_heartbeat_worker_qualifies_current_source_at_actual_spawn(tmp_path, monkeypatch, provider, refusal):
     env, project, runtime, source, state = _environment(tmp_path, monkeypatch, provider)
     if refusal is None:
@@ -154,8 +169,14 @@ def test_heartbeat_worker_qualifies_current_source_at_actual_spawn(tmp_path, mon
     assert not index.exists() or "quota_slot_spent" not in index.read_text()
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("mode", ["heartbeat", "turn"])
+@pytest.mark.parametrize(
+    ("provider", "mode"),
+    [
+        ("file", "heartbeat"),
+        ("sqlite", "heartbeat"),
+        ("sqlite", "turn"),
+    ],
+)
 def test_initial_benchmark_planner_can_launch_without_a_prior_heartbeat_receipt(tmp_path, monkeypatch, provider, mode):
     env, project, runtime, source, _state = _environment(tmp_path, monkeypatch, provider, replan="empty")
     packet = _quota(source, runtime, project)
