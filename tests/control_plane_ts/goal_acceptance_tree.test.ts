@@ -1321,6 +1321,70 @@ test("AcceptanceTree converges onto self-calibrating plateau, theoretical_bound 
     );
   }
   assert.deepEqual(guidanceAB, guidanceBA);
+
+  // 6. TRAJECTORY-UNIT-SCALE invariance through real evaluateAcceptanceTree with noisy readings (1 vs 1e-13):
+  // - Productive 5% step (20 -> 200 -> 210 at 0.8% relative_variance) promotes cand-u2 and keeps single_shot at BOTH scales.
+  // - Noise-submerged 0.5% step (100 -> 120 -> 120.6 at 0.8% relative_variance) holds cand-u2 as diagnostic_only and escalates paired_abba at BOTH scales.
+  // - Historical variance fallback (when latest point omits relative_variance) also scales proportionally without a fixed 1e-9 floor.
+  const runScaledNoisyTrajectory = (
+    baseValues: readonly [number, number, number],
+    scale: number,
+    omitLatestVariance = false,
+  ) => {
+    let t = bootstrapAcceptanceTree({
+      goal_id: `unit-scale-${String(scale)}-${String(baseValues[2])}-${String(omitLatestVariance)}`,
+      objective: "Preserve identical checkpoints and runner strategies across equivalent units",
+      gates: [{ id: "gate.ok", title: "Exactness oracle holds" }],
+      metrics: [{ id: "metric.m", metric: "signal", unit: "u", higher_is_better: true }],
+    });
+    baseValues.forEach((rawVal, idx) => {
+      const cand = `cand-u${String(idx)}`;
+      t = evaluateAcceptanceTree(t, {
+        candidate_ref: cand,
+        gate_results: [{ gate_id: "gate.ok", passed: true }],
+        metric_readings: [
+          {
+            metric_id: "metric.m",
+            value: rawVal * scale,
+            candidate_ref: cand,
+            ...(omitLatestVariance && idx === 2 ? {} : { relative_variance: 0.008 }),
+            turn_index: idx + 1,
+          },
+        ],
+      });
+    });
+    return t;
+  };
+
+  for (const omitLatest of [false, true] as const) {
+    const prodUnscaled = runScaledNoisyTrajectory([20, 200, 210], 1, omitLatest);
+    const prodSubNano = runScaledNoisyTrajectory([20, 200, 210], 1e-13, omitLatest);
+    assert.equal(prodUnscaled.metrics[0]!.ratchet.best_candidate_ref, "cand-u2");
+    assert.equal(prodSubNano.metrics[0]!.ratchet.best_candidate_ref, "cand-u2");
+    assert.equal(prodUnscaled.metrics[0]!.history.at(-1)?.status, "promoted");
+    assert.equal(prodSubNano.metrics[0]!.history.at(-1)?.status, "promoted");
+    assert.equal(prodUnscaled.metrics[0]!.runner_strategy, "single_shot");
+    assert.equal(prodSubNano.metrics[0]!.runner_strategy, "single_shot");
+    assert.equal(projectAcceptanceTreeTurnGuidance(prodUnscaled), null);
+    assert.equal(projectAcceptanceTreeTurnGuidance(prodSubNano), null);
+
+    const microUnscaled = runScaledNoisyTrajectory([100, 120, 120.6], 1, omitLatest);
+    const microSubNano = runScaledNoisyTrajectory([100, 120, 120.6], 1e-13, omitLatest);
+    assert.equal(microUnscaled.metrics[0]!.ratchet.best_candidate_ref, "cand-u1");
+    assert.equal(microSubNano.metrics[0]!.ratchet.best_candidate_ref, "cand-u1");
+    assert.equal(microUnscaled.metrics[0]!.history.at(-1)?.status, "diagnostic_only");
+    assert.equal(microSubNano.metrics[0]!.history.at(-1)?.status, "diagnostic_only");
+    assert.equal(microUnscaled.metrics[0]!.runner_strategy, "paired_abba");
+    assert.equal(microSubNano.metrics[0]!.runner_strategy, "paired_abba");
+    assert.equal(
+      projectAcceptanceTreeTurnGuidance(microUnscaled)?.recommended_action,
+      "verify_micro_gain_with_paired_abba",
+    );
+    assert.equal(
+      projectAcceptanceTreeTurnGuidance(microSubNano)?.recommended_action,
+      "verify_micro_gain_with_paired_abba",
+    );
+  }
 });
 
 test("benchmark_frontier_qualification reuses AcceptanceTree single-owner metric vocabularies", () => {

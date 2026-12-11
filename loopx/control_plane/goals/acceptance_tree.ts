@@ -2138,11 +2138,12 @@ function evaluateMetricPlateauForBasis(params: {
   const latestPt = qualifiedPoints.at(-1);
   let unitSigma: number | null = null;
   if (latestPt && latestPt.relative_variance !== null) {
-    unitSigma = latestPt.relative_variance * Math.max(Math.abs(latestPt.value), 1e-9);
+    const mag = Math.abs(latestPt.value);
+    unitSigma = mag > 0 ? latestPt.relative_variance * mag : null;
   } else {
     const reportedSigmas = varianceCarrierPool
-      .filter((pt) => pt.relative_variance !== null)
-      .map((pt) => (pt.relative_variance ?? 0) * Math.max(Math.abs(pt.value), 1e-9));
+      .filter((pt) => pt.relative_variance !== null && Math.abs(pt.value) > 0)
+      .map((pt) => (pt.relative_variance ?? 0) * Math.abs(pt.value));
     if (reportedSigmas.length > 0) {
       unitSigma = medianNumbers(reportedSigmas);
     }
