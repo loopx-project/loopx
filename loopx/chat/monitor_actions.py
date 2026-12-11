@@ -3,14 +3,26 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from ..control_plane.coordination.local_authority import check_canonical_todo_commit_current
+from ..control_plane.coordination.local_authority import (
+    LocalCoordinationAuthorityRejection,
+    check_canonical_todo_commit_current,
+)
 from ..control_plane.runtime.time import now_utc, parse_timestamp
 from ..control_plane.todos.list_readback import list_goal_todos
 from ..control_plane.todos.mutation_api import complete_goal_todo, update_goal_todo
 from .todo_source import resolve_chat_todo_source
+
+
+@dataclass(frozen=True)
+class _MonitorRunNowDueAdvance:
+    effective_due: str | None
+    previous_due: str | None = None
+    expected_provider_revision: str | None = None
+    owner_id: str | None = None
 
 
 class ChatMonitorActionMixin:
@@ -234,9 +246,9 @@ class ChatMonitorActionMixin:
 
     def _read_monitor_todo_for_run_now(
         self, goal_id: str, todo_id: str
-    ) -> dict[str, Any] | None:
+    ) -> tuple[dict[str, Any] | None, str | None]:
         if getattr(self, "registry_path", None) is None:
-            return None
+            return None, None
         source = resolve_chat_todo_source(self, goal_id)
         snapshot = list_goal_todos(
             registry_path=source.registry_path,
@@ -244,9 +256,20 @@ class ChatMonitorActionMixin:
             runtime_root_arg=str(source.runtime_root),
             limit=None,
         )
+        authority_read = snapshot.get("authority_read")
+        raw_revision = (
+            authority_read.get("provider_revision")
+            if isinstance(authority_read, Mapping)
+            else None
+        )
+        provider_revision = (
+            raw_revision.strip()
+            if isinstance(raw_revision, str) and raw_revision.strip()
+            else None
+        )
         todos = snapshot.get("todos")
         if not isinstance(todos, list):
-            return None
+            return None, provider_revision
         for row in todos:
             if (
                 isinstance(row, Mapping)
@@ -254,8 +277,8 @@ class ChatMonitorActionMixin:
                 and row.get("task_class") == "continuous_monitor"
                 and row.get("status") == "open"
             ):
-                return dict(row)
-        return None
+                return dict(row), provider_revision
+        return None, provider_revision
 
     def _steward_carrier_is_busy(self, background_session_id: str) -> bool:
         store = self.chat_store
@@ -283,25 +306,28 @@ class ChatMonitorActionMixin:
         todo_id: str,
         agent_id: str,
         monitor_todo: Mapping[str, Any] | None = None,
-    ) -> tuple[str | None, str | None]:
-        """Advance a future next_due_at to now via canonical Todo update so monitor-poll admits run_now."""
-        current = (
-            dict(monitor_todo)
-            if isinstance(monitor_todo, Mapping)
-            else self._read_monitor_todo_for_run_now(goal_id, todo_id)
-        )
+    ) -> _MonitorRunNowDueAdvance:
+        """Advance a future next_due_at to now via revision-guarded canonical Todo update."""
+        has_registry = getattr(self, "registry_path", None) is not None
+        if has_registry:
+            current, observed_revision = self._read_monitor_todo_for_run_now(goal_id, todo_id)
+        else:
+            current = dict(monitor_todo) if isinstance(monitor_todo, Mapping) else None
+            observed_revision = None
         if current is None:
-            return None, None
+            return _MonitorRunNowDueAdvance(effective_due=None)
         raw_due = current.get("next_due_at")
         raw_due_str = raw_due.strip() if isinstance(raw_due, str) and raw_due.strip() else None
         if raw_due_str is None:
-            return None, None
+            return _MonitorRunNowDueAdvance(effective_due=None)
         parsed_due = parse_timestamp(raw_due_str)
         now = now_utc()
-        if parsed_due is None or parsed_due <= now:
-            return raw_due_str, None
-        if getattr(self, "registry_path", None) is None:
-            return raw_due_str, None
+        if parsed_due is None or parsed_due <= now or not has_registry:
+            return _MonitorRunNowDueAdvance(effective_due=raw_due_str)
+        if not observed_revision:
+            raise ValueError(
+                "canonical monitor provider_revision is required to advance next_due_at for run_now"
+            )
         due_now_iso = now.replace(microsecond=0).isoformat().replace("+00:00", "Z")
         source = resolve_chat_todo_source(self, goal_id)
         owner_id = str(current.get("claimed_by") or agent_id).strip()
@@ -314,6 +340,7 @@ class ChatMonitorActionMixin:
             authority_reason="owner-confirmed typed Chat action",
             monitor_metadata={"next_due_at": due_now_iso},
             update_operation_id=f"action-{proposal_id}-due-now",
+            update_expected_provider_revision=observed_revision,
             dry_run=False,
         )
         if updated.get("ok") is not True:
@@ -326,7 +353,20 @@ class ChatMonitorActionMixin:
             if isinstance(persisted_todo, Mapping)
             else ""
         )
-        return (persisted_due or due_now_iso), raw_due_str
+        raw_advanced_revision = updated.get("provider_revision")
+        advanced_revision = (
+            raw_advanced_revision.strip()
+            if isinstance(raw_advanced_revision, str) and raw_advanced_revision.strip()
+            else None
+        )
+        if updated.get("changed") is not True or not advanced_revision:
+            return _MonitorRunNowDueAdvance(effective_due=persisted_due or due_now_iso)
+        return _MonitorRunNowDueAdvance(
+            effective_due=persisted_due or due_now_iso,
+            previous_due=raw_due_str,
+            expected_provider_revision=advanced_revision,
+            owner_id=owner_id,
+        )
 
     def _restore_monitor_due_after_failed_run_now(
         self,
@@ -335,15 +375,20 @@ class ChatMonitorActionMixin:
         goal_id: str,
         todo_id: str,
         agent_id: str,
-        previous_due: str | None,
+        due_advance: _MonitorRunNowDueAdvance,
         monitor_todo: Mapping[str, Any] | None = None,
     ) -> None:
-        if not previous_due or getattr(self, "registry_path", None) is None:
+        if (
+            not due_advance.previous_due
+            or not due_advance.expected_provider_revision
+            or getattr(self, "registry_path", None) is None
+        ):
             return
         try:
             source = resolve_chat_todo_source(self, goal_id)
             owner_id = str(
-                (monitor_todo.get("claimed_by") if isinstance(monitor_todo, Mapping) else None)
+                due_advance.owner_id
+                or (monitor_todo.get("claimed_by") if isinstance(monitor_todo, Mapping) else None)
                 or agent_id
             ).strip()
             update_goal_todo(
@@ -353,10 +398,15 @@ class ChatMonitorActionMixin:
                 todo_id=todo_id,
                 agent_id=owner_id,
                 authority_reason="owner-confirmed typed Chat action",
-                monitor_metadata={"next_due_at": previous_due},
+                monitor_metadata={"next_due_at": due_advance.previous_due},
                 update_operation_id=f"action-{proposal_id}-due-restore",
+                update_expected_provider_revision=due_advance.expected_provider_revision,
                 dry_run=False,
             )
+        except LocalCoordinationAuthorityRejection:
+            # A newer canonical revision already superseded our temporary advance;
+            # skip rollback so concurrent reschedules or edits are preserved.
+            pass
         except Exception:
             pass
 
@@ -427,14 +477,12 @@ class ChatMonitorActionMixin:
                             "next_action": "Wait for the active background monitor turn to finish, then retry.",
                         },
                     )
-                effective_deadline, previous_future_due = (
-                    self._ensure_monitor_due_for_run_now(
-                        proposal_id=proposal_id,
-                        goal_id=goal_id,
-                        todo_id=str(parameters["todo_id"]),
-                        agent_id=str(parameters["agent_id"]),
-                        monitor_todo=monitor_todo,
-                    )
+                due_advance = self._ensure_monitor_due_for_run_now(
+                    proposal_id=proposal_id,
+                    goal_id=goal_id,
+                    todo_id=str(parameters["todo_id"]),
+                    agent_id=str(parameters["agent_id"]),
+                    monitor_todo=monitor_todo,
                 )
                 try:
                     turn, created = StewardTurnHost(self.runtime_controller).submit(
@@ -443,7 +491,7 @@ class ChatMonitorActionMixin:
                         todo_id=str(parameters["todo_id"]),
                         work_kind="monitor",
                         monitor_deadline=str(
-                            effective_deadline or monitor_todo["next_due_at"]
+                            due_advance.effective_due or monitor_todo["next_due_at"]
                         ),
                     )
                 except (ValueError, EffectRuntimeRejected) as exc:
@@ -452,7 +500,7 @@ class ChatMonitorActionMixin:
                         goal_id=goal_id,
                         todo_id=str(parameters["todo_id"]),
                         agent_id=str(parameters["agent_id"]),
-                        previous_due=previous_future_due,
+                        due_advance=due_advance,
                         monitor_todo=monitor_todo,
                     )
                     raise ProtectedActionGate(
@@ -463,6 +511,16 @@ class ChatMonitorActionMixin:
                             "next_action": "Wait for the active background monitor turn to finish, then retry.",
                         },
                     ) from exc
+                except Exception:
+                    self._restore_monitor_due_after_failed_run_now(
+                        proposal_id=proposal_id,
+                        goal_id=goal_id,
+                        todo_id=str(parameters["todo_id"]),
+                        agent_id=str(parameters["agent_id"]),
+                        due_advance=due_advance,
+                        monitor_todo=monitor_todo,
+                    )
+                    raise
                 clear_steward_monitor_check_hints(self.runtime_controller, binding_id)
                 session_id = _opaque(turn.get("session_id"), field="session_id")
             else:
@@ -486,7 +544,7 @@ class ChatMonitorActionMixin:
                         agent_goal_id=goal_id,
                     )
                     session_id = _opaque(session.get("session_id"), field="session_id")
-                _, previous_future_due = self._ensure_monitor_due_for_run_now(
+                due_advance = self._ensure_monitor_due_for_run_now(
                     proposal_id=proposal_id,
                     goal_id=goal_id,
                     todo_id=str(parameters["todo_id"]),
@@ -509,7 +567,7 @@ class ChatMonitorActionMixin:
                         goal_id=goal_id,
                         todo_id=str(parameters["todo_id"]),
                         agent_id=str(parameters["agent_id"]),
-                        previous_due=previous_future_due,
+                        due_advance=due_advance,
                     )
                     raise
             turn_id = _opaque(turn.get("turn_id"), field="turn_id")
