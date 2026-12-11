@@ -111,10 +111,21 @@ def main() -> int:
             == "run"
         )
 
-        # In this source checkout, default DASHBOARD_DIR must resolve the relocated dashboard.
-        assert canary.DASHBOARD_DIR == legacy_dashboard_dir(REPO_ROOT), canary.DASHBOARD_DIR
-        assert canary.dashboard_readiness_plan()["status"] == "run"
-        assert canary.dashboard_readiness_plan(dashboard_mode="require")["status"] == "run"
+        # Match the actual layout of REPO_ROOT: source checkouts ship the relocated
+        # dashboard, while installed release snapshots intentionally omit it.
+        expected_dashboard = legacy_dashboard_dir(REPO_ROOT)
+        assert canary.DASHBOARD_DIR == expected_dashboard, canary.DASHBOARD_DIR
+        has_repo_dashboard = (expected_dashboard / "package.json").is_file()
+        auto_repo_plan = canary.dashboard_readiness_plan()
+        require_repo_plan = canary.dashboard_readiness_plan(dashboard_mode="require")
+        skip_repo_plan = canary.dashboard_readiness_plan(dashboard_mode="skip")
+        if has_repo_dashboard:
+            assert auto_repo_plan["status"] == "run", auto_repo_plan
+            assert require_repo_plan["status"] == "run", require_repo_plan
+        else:
+            assert auto_repo_plan["status"] == "skip", auto_repo_plan
+            assert require_repo_plan["status"] == "fail", require_repo_plan
+        assert skip_repo_plan["status"] == "skip", skip_repo_plan
 
     print("canary-promotion-readiness-boundary-smoke ok")
     return 0
