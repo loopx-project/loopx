@@ -1,6 +1,7 @@
 """Real loopback HTTP tests for the opt-in OpenViking turn-memory extension."""
 from __future__ import annotations
 
+import errno
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
@@ -16,6 +17,7 @@ from loopx.capabilities.machine_configuration.store import machine_configuration
 from loopx.capabilities.turn_context import attach_turn_context, configured_post_settlement
 from loopx.cli_commands.quota_reward_memory import attach_reward_memory_ingest_after_spend
 from loopx.control_plane.turn_driver.post_settlement import recover_post_settlement
+from loopx.extensions.lark.private_json import write_private_json_atomic
 from loopx.extensions.openviking_managed_turn import (
     OPENVIKING_MANAGED_TURN_NAMESPACE,
     OPENVIKING_MANAGED_TURN_SCHEMA,
@@ -27,6 +29,7 @@ from loopx.extensions.openviking_managed_turn import (
     scrub_openviking_environment,
     sync_managed_turn_memory,
 )
+from loopx.extensions.openviking_managed_turn import runtime as ov_runtime
 from loopx.extensions.openviking_managed_turn.runtime import _epoch_state_path
 from loopx.extensions.openviking_managed_turn.transport import (
     OpenVikingManagedTurnClient,
@@ -1062,6 +1065,7 @@ def test_openviking_sync_enforces_single_shared_deadline_and_partial_recovery(
         request_log.clear()
         lock_target = _epoch_state_path(
             tmp_path,
+            user_space="managed_turn",
             goal_id="g-budget",
             agent_id="a-budget",
             epoch="ep-lock-contention",
@@ -1357,6 +1361,385 @@ def test_openviking_recall_supports_openviking_058_text_only_entries(tmp_path: P
         assert "Fallback to text when abstract is blank." in str(
             ov_mem.get("advisory_recall") or ""
         )
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_openviking_user_space_change_isolates_epoch_ledger_and_sessions(tmp_path: Path) -> None:
+    """Changing configured user_space isolates epoch ledgers, recall binding, and sync sessions."""
+    clear_managed_turn_memory_cache()
+    created_sessions: list[str] = []
+    appended_messages: list[tuple[str, str]] = []
+    search_bodies: list[dict[str, Any]] = []
+
+    class SpaceHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+            return
+
+        def _json(self, code: int, payload: dict[str, Any]) -> None:
+            body = json.dumps(payload).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self) -> None:  # noqa: N802
+            parsed = urlparse(self.path)
+            if parsed.path == "/health":
+                self._json(200, {"status": "ok", "account_id": "acct-space", "user_id": "owner"})
+                return
+            if parsed.path == "/api/v1/fs/ls":
+                self._json(200, {"result": []})
+                return
+            self._json(404, {"error": "not found"})
+
+        def do_POST(self) -> None:  # noqa: N802
+            length = int(self.headers.get("Content-Length") or "0")
+            body = json.loads(self.rfile.read(length).decode("utf-8")) if length else {}
+            parsed = urlparse(self.path)
+            if parsed.path == "/api/v1/sessions":
+                created_sessions.append(str(body["session_id"]))
+                self._json(200, {"result": {"session_id": body["session_id"]}})
+                return
+            if parsed.path.endswith("/messages"):
+                appended_messages.append((parsed.path, str(body.get("role") or "")))
+                self._json(200, {"result": {"ok": True}})
+                return
+            if parsed.path == "/api/v1/search/search":
+                search_bodies.append(body)
+                self._json(
+                    200,
+                    {
+                        "result": {
+                            "entries": [
+                                {
+                                    "uri": "viking://user/memories/events/space.md",
+                                    "text": "Space-scoped recall entry.",
+                                }
+                            ]
+                        }
+                    },
+                )
+                return
+            self._json(404, {"error": "not found"})
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), SpaceHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    service_url = f"http://127.0.0.1:{server.server_port}"
+    try:
+        _write_credentials(tmp_path, service_url=service_url, account_id="acct-space")
+        _write_machine_config(tmp_path, user_space="space-a")
+
+        # 1. Sync + recall under space-a.
+        s_a1 = sync_managed_turn_memory(
+            runtime_root=tmp_path,
+            goal_id="g-space",
+            agent_id="a-space",
+            epoch="ep-shared",
+            turn_key="tk-1",
+            inbound_summary="Turn 1 in space-a",
+            outbound_summary="Result 1 in space-a",
+        )
+        assert s_a1["status"] == "synced"
+        space_a_sid = str(s_a1["ov_session_id"])
+        assert space_a_sid.startswith("loopx-space-a-")
+        assert created_sessions == [space_a_sid]
+
+        r_a = recall_managed_turn_memory(
+            runtime_root=tmp_path,
+            goal_id="g-space",
+            agent_id="a-space",
+            epoch="ep-shared",
+            query="Recall memory under space-a",
+        )
+        assert r_a is not None and r_a["status"] == "recalled"
+        assert r_a["ov_session_id"] == space_a_sid
+        assert search_bodies[-1].get("session_id") == space_a_sid
+
+        # 2. Switch configured user_space to space-b while keeping Goal/agent/epoch/provider identical.
+        _write_machine_config(tmp_path, user_space="space-b")
+
+        # Next recall before space-b sync must NOT bind to space-a's session.
+        r_b_before = recall_managed_turn_memory(
+            runtime_root=tmp_path,
+            goal_id="g-space",
+            agent_id="a-space",
+            epoch="ep-shared",
+            query="Recall memory after switching to space-b",
+        )
+        assert r_b_before is not None and r_b_before["status"] == "recalled"
+        assert r_b_before["ov_session_id"] is None
+        assert "session_id" not in search_bodies[-1]
+
+        # Next sync creates & writes to a new space-b session (never reusing space-a).
+        s_b1 = sync_managed_turn_memory(
+            runtime_root=tmp_path,
+            goal_id="g-space",
+            agent_id="a-space",
+            epoch="ep-shared",
+            turn_key="tk-1",
+            inbound_summary="Turn 1 in space-b",
+            outbound_summary="Result 1 in space-b",
+        )
+        assert s_b1["status"] == "synced"
+        assert s_b1["appended"] == 2
+        space_b_sid = str(s_b1["ov_session_id"])
+        assert space_b_sid != space_a_sid
+        assert space_b_sid.startswith("loopx-space-b-")
+        assert created_sessions == [space_a_sid, space_b_sid]
+        assert appended_messages[-2:] == [
+            (f"/api/v1/sessions/{space_b_sid}/messages", "user"),
+            (f"/api/v1/sessions/{space_b_sid}/messages", "assistant"),
+        ]
+
+        # Recall and subsequent sync under unchanged space-b cleanly reuse space-b's ledger & session.
+        r_b_after = recall_managed_turn_memory(
+            runtime_root=tmp_path,
+            goal_id="g-space",
+            agent_id="a-space",
+            epoch="ep-shared",
+            query="Recall memory under active space-b",
+        )
+        assert r_b_after is not None and r_b_after["ov_session_id"] == space_b_sid
+        assert search_bodies[-1].get("session_id") == space_b_sid
+
+        s_b2 = sync_managed_turn_memory(
+            runtime_root=tmp_path,
+            goal_id="g-space",
+            agent_id="a-space",
+            epoch="ep-shared",
+            turn_key="tk-2",
+            inbound_summary="Turn 2 in space-b",
+            outbound_summary="Result 2 in space-b",
+        )
+        assert s_b2["status"] == "synced"
+        assert s_b2["ov_session_id"] == space_b_sid
+        assert created_sessions == [space_a_sid, space_b_sid]
+
+        # 3. Persisted ledger metadata verification: mismatched user_space inside ledger is never reused.
+        ns = OpenVikingManagedTurnClient(
+            service_url=service_url,
+            api_key="ov-secret-key-987654",
+            account_id="acct-space",
+            user_id="owner",
+        ).resolve_namespace(timeout_seconds=2.0)
+        b_ledger_path = _epoch_state_path(
+            tmp_path,
+            user_space="space-b",
+            goal_id="g-space",
+            agent_id="a-space",
+            epoch="ep-shared",
+            namespace=ns,
+        )
+        persisted = json.loads(b_ledger_path.read_text(encoding="utf-8"))
+        assert persisted["user_space"] == "space-b"
+        persisted["user_space"] = "space-a"
+        b_ledger_path.write_text(json.dumps(persisted), encoding="utf-8")
+
+        r_b_mismatched = recall_managed_turn_memory(
+            runtime_root=tmp_path,
+            goal_id="g-space",
+            agent_id="a-space",
+            epoch="ep-shared",
+            query="Recall must reject ledger with mismatched user_space",
+        )
+        assert r_b_mismatched is not None
+        assert r_b_mismatched["ov_session_id"] is None
+        assert "session_id" not in search_bodies[-1]
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_openviking_sync_reports_confirmed_writes_when_local_commit_persist_fails(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Local OSError/ENOSPC after provider confirmation still reports truthful external writes and halts replay."""
+    clear_managed_turn_memory_cache()
+    recorded_messages: list[tuple[str, str]] = []
+    recorded_commits: list[str] = []
+
+    class PersistFaultHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+            return
+
+        def _json(self, code: int, payload: dict[str, Any]) -> None:
+            body = json.dumps(payload).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self) -> None:  # noqa: N802
+            if urlparse(self.path).path == "/health":
+                self._json(200, {"status": "ok", "account_id": "acct-enospc", "user_id": "owner"})
+                return
+            self._json(404, {"error": "not found"})
+
+        def do_POST(self) -> None:  # noqa: N802
+            length = int(self.headers.get("Content-Length") or "0")
+            body = json.loads(self.rfile.read(length).decode("utf-8")) if length else {}
+            parsed = urlparse(self.path)
+            if parsed.path == "/api/v1/sessions":
+                self._json(200, {"result": {"session_id": body["session_id"]}})
+                return
+            if parsed.path.endswith("/messages"):
+                recorded_messages.append((str(body.get("role") or ""), str(body.get("content") or "")))
+                self._json(200, {"result": {"ok": True}})
+                return
+            if parsed.path.endswith("/commit"):
+                recorded_commits.append(parsed.path)
+                self._json(200, {"result": {"committed": True}})
+                return
+            self._json(404, {"error": "not found"})
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), PersistFaultHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    service_url = f"http://127.0.0.1:{server.server_port}"
+    try:
+        _write_machine_config(tmp_path)
+        _write_credentials(tmp_path, service_url=service_url, account_id="acct-enospc")
+
+        # Warm the epoch so session_created is False on subsequent turns (isolates append accounting).
+        warm = sync_managed_turn_memory(
+            runtime_root=tmp_path,
+            goal_id="g-enospc",
+            agent_id="a-enospc",
+            epoch="ep-enospc",
+            turn_key="tk-warm",
+            inbound_summary="Warm epoch session",
+            outbound_summary="Warm epoch complete",
+        )
+        assert warm["status"] == "synced"
+        assert warm["appended"] == 2
+        recorded_messages.clear()
+
+        real_write = write_private_json_atomic
+        fail_match: dict[str, str | None] = {"turn_key": None, "step": None}
+
+        def _faulty_write(path: Path, payload: Any) -> None:
+            tk = fail_match["turn_key"]
+            step = fail_match["step"]
+            if (
+                tk is not None
+                and step is not None
+                and isinstance(payload, dict)
+                and payload.get("turn_ledger", {}).get(tk, {}).get(step) == "committed"
+            ):
+                raise OSError(errno.ENOSPC, "No space left on device")
+            real_write(path, payload)
+
+        monkeypatch.setattr(ov_runtime, "write_private_json_atomic", _faulty_write)
+
+        # Case 1: Provider confirms user append (200 OK), then committed-ledger save raises ENOSPC.
+        fail_match.update({"turn_key": "tk-enospc-user", "step": "user"})
+        res_user = sync_managed_turn_memory(
+            runtime_root=tmp_path,
+            goal_id="g-enospc",
+            agent_id="a-enospc",
+            epoch="ep-enospc",
+            turn_key="tk-enospc-user",
+            inbound_summary="Confirmed append before disk full",
+            outbound_summary="Must not run after disk full",
+        )
+        assert res_user["status"] == "provider_unavailable"
+        assert res_user["appended"] == 1
+        assert res_user["committed"] is False
+        assert res_user["external_writes_performed"] is True
+        assert [role for role, _ in recorded_messages] == ["user"]
+
+        # Prior `uncertain` marker stays intact on disk; re-entering returns uncertain_pending with 0 duplicates.
+        fail_match.update({"turn_key": None, "step": None})
+        reenter_user = sync_managed_turn_memory(
+            runtime_root=tmp_path,
+            goal_id="g-enospc",
+            agent_id="a-enospc",
+            epoch="ep-enospc",
+            turn_key="tk-enospc-user",
+            inbound_summary="Confirmed append before disk full",
+            outbound_summary="Must not run after disk full",
+        )
+        assert reenter_user["status"] == "uncertain_pending"
+        assert reenter_user["appended"] == 0
+        assert reenter_user["committed"] is False
+        assert reenter_user["external_writes_performed"] is None
+        assert [role for role, _ in recorded_messages] == ["user"]
+
+        # Case 2: User persists cleanly, provider confirms assistant append, then ENOSPC hits committed save.
+        recorded_messages.clear()
+        fail_match.update({"turn_key": "tk-enospc-asst", "step": "assistant"})
+        res_asst = sync_managed_turn_memory(
+            runtime_root=tmp_path,
+            goal_id="g-enospc",
+            agent_id="a-enospc",
+            epoch="ep-enospc",
+            turn_key="tk-enospc-asst",
+            inbound_summary="User commits cleanly",
+            outbound_summary="Assistant confirms before disk full",
+        )
+        assert res_asst["status"] == "provider_unavailable"
+        assert res_asst["appended"] == 2
+        assert res_asst["committed"] is False
+        assert res_asst["external_writes_performed"] is True
+        assert [role for role, _ in recorded_messages] == ["user", "assistant"]
+
+        fail_match.update({"turn_key": None, "step": None})
+        reenter_asst = sync_managed_turn_memory(
+            runtime_root=tmp_path,
+            goal_id="g-enospc",
+            agent_id="a-enospc",
+            epoch="ep-enospc",
+            turn_key="tk-enospc-asst",
+            inbound_summary="User commits cleanly",
+            outbound_summary="Assistant confirms before disk full",
+        )
+        assert reenter_asst["status"] == "uncertain_pending"
+        assert reenter_asst["appended"] == 0
+        assert reenter_asst["external_writes_performed"] is None
+        assert [role for role, _ in recorded_messages] == ["user", "assistant"]
+
+        # Case 3: Compaction commit confirmed by provider, then ENOSPC hits committed save.
+        recorded_messages.clear()
+        recorded_commits.clear()
+        fail_match.update({"turn_key": "tk-enospc-commit", "step": "commit"})
+        res_commit = sync_managed_turn_memory(
+            runtime_root=tmp_path,
+            goal_id="g-enospc",
+            agent_id="a-enospc",
+            epoch="ep-enospc",
+            turn_key="tk-enospc-commit",
+            inbound_summary="Turn before compaction",
+            outbound_summary="Compaction commit confirms before disk full",
+            compacted=True,
+        )
+        assert res_commit["status"] == "provider_unavailable"
+        assert res_commit["appended"] == 2
+        assert res_commit["committed"] is True
+        assert res_commit["external_writes_performed"] is True
+        assert len(recorded_commits) == 1
+
+        fail_match.update({"turn_key": None, "step": None})
+        reenter_commit = sync_managed_turn_memory(
+            runtime_root=tmp_path,
+            goal_id="g-enospc",
+            agent_id="a-enospc",
+            epoch="ep-enospc",
+            turn_key="tk-enospc-commit",
+            inbound_summary="Turn before compaction",
+            outbound_summary="Compaction commit confirms before disk full",
+            compacted=True,
+        )
+        assert reenter_commit["status"] == "uncertain_pending"
+        assert reenter_commit["appended"] == 0
+        assert reenter_commit["committed"] is False
+        assert reenter_commit["external_writes_performed"] is None
+        assert len(recorded_commits) == 1
     finally:
         server.shutdown()
         server.server_close()
