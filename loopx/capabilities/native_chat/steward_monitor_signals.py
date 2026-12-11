@@ -583,7 +583,7 @@ def _resolve_followup_journal_runtime_root(
             _, goal_root = native_goal_source(controller, goal_id)
             return goal_root, False
         except (OSError, ValueError, RuntimeError):
-            return None, True
+            return raw_runtime_root, False
     if isinstance(raw_runtime_root, Path):
         return raw_runtime_root, False
     return None, False
@@ -613,10 +613,14 @@ def rearm_exhausted_followup_if_needed(
     )
     if followup is None:
         return False
-    eligible = is_exhausted_zero_write_followup_todo(controller.store, actor, followup)
+    journal_root, journal_root_failed = _resolve_followup_journal_runtime_root(controller, actor)
+    if journal_root_failed:
+        return False
+    eligible = is_exhausted_zero_write_followup_todo(
+        controller.store, actor, followup, runtime_root=journal_root
+    )
     if not eligible and allow_terminal_rearm:
-        journal_root, journal_root_failed = _resolve_followup_journal_runtime_root(controller, actor)
-        eligible = not journal_root_failed and is_terminal_rearmable_followup_todo(
+        eligible = is_terminal_rearmable_followup_todo(
             controller.store,
             actor,
             followup,

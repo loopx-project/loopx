@@ -1901,6 +1901,7 @@ def test_followup_rearm_reconciles_persisted_native_effects_before_terminal_rear
         allow_terminal_rearm: bool,
         poll_turn_instance_id: str = "manual-run-now.prop1",
         runtime_root: Path | None = None,
+        lease_acquires: list[str] | None = None,
     ) -> tuple[bool, list[list[str]]]:
         updates: list[list[str]] = []
         controller = (
@@ -1908,13 +1909,19 @@ def test_followup_rearm_reconciles_persisted_native_effects_before_terminal_rear
             if runtime_root is not None
             else SimpleNamespace(store=store)
         )
+
+        def _acquire(_a, _t, key):
+            if lease_acquires is not None:
+                lease_acquires.append(str(key))
+            return {"lease": {"version": 3}}
+
         rearmed = rearm_exhausted_followup_if_needed(
             controller,
             actor=actor,
             monitor_todo=monitor_todo,
             poll_turn_instance_id=poll_turn_instance_id,
             read_todos=lambda _a: [todo],
-            acquire_lease=lambda _a, _t, _k: {"lease": {"version": 3}},
+            acquire_lease=_acquire,
             release_lease=lambda _a, _t, _l: {},
             run_command=lambda _c, argv: updates.append(list(argv)) or {"ok": True},
             allow_terminal_rearm=allow_terminal_rearm,
@@ -2151,7 +2158,8 @@ def test_followup_rearm_reconciles_persisted_native_effects_before_terminal_rear
     assert is_exhausted_zero_write_followup_todo(wait_store, actor, todo, now=after_cooldown) is True
     assert is_terminal_rearmable_followup_todo(wait_store, actor, todo, now=after_cooldown) is True
 
-    # A wait response contradicted by a committed replan event is still rejected.
+    # A wait response contradicted by a committed replan event MUST be rejected in BOTH
+    # exhausted-zero-write and terminal-fallback re-arm paths with zero lease acquires or updates.
     wait_with_committed_replan = FakeStore(
         wait_turn,
         events=[
@@ -2161,7 +2169,17 @@ def test_followup_rearm_reconciles_persisted_native_effects_before_terminal_rear
             }
         ],
     )
+    assert is_exhausted_zero_write_followup_todo(wait_with_committed_replan, actor, todo, now=after_cooldown) is False
     assert is_terminal_rearmable_followup_todo(wait_with_committed_replan, actor, todo, now=after_cooldown) is False
+    for allow_fallback, poll_id in ((False, "monitor.poll1"), (True, "manual-run-now.prop1")):
+        leases: list[str] = []
+        assert _run_rearm(
+            wait_with_committed_replan,
+            allow_terminal_rearm=allow_fallback,
+            poll_turn_instance_id=poll_id,
+            lease_acquires=leases,
+        ) == (False, [])
+        assert leases == []
 
     # A zero-write validation failure still within cooldown (so precommit retry is not yet open)
     # can be re-armed immediately on fresh signal / manual run.
@@ -2249,12 +2267,25 @@ def test_followup_rearm_reconciles_persisted_native_effects_before_terminal_rear
             "scheduler": {"acknowledged": True},
         },
     )
+    assert is_exhausted_zero_write_followup_todo(
+        FakeStore(wait_turn), actor, todo, now=after_cooldown, runtime_root=committed_root
+    ) is False
     assert is_terminal_rearmable_followup_todo(
         FakeStore(interrupted_turn), actor, todo, now=after_cooldown, runtime_root=committed_root
     ) is False
     assert is_terminal_rearmable_followup_todo(
         FakeStore(wait_turn), actor, todo, now=after_cooldown, runtime_root=committed_root
     ) is False
+    for allow_fallback, poll_id in ((False, "monitor.poll1"), (True, "manual-run-now.prop1")):
+        leases = []
+        assert _run_rearm(
+            FakeStore(wait_turn),
+            allow_terminal_rearm=allow_fallback,
+            poll_turn_instance_id=poll_id,
+            runtime_root=committed_root,
+            lease_acquires=leases,
+        ) == (False, [])
+        assert leases == []
     assert _run_rearm(
         FakeStore(interrupted_turn), allow_terminal_rearm=True, runtime_root=committed_root
     ) == (False, [])
@@ -2271,6 +2302,19 @@ def test_followup_rearm_reconciles_persisted_native_effects_before_terminal_rear
             "receipt": {"turn_key": zero_write_key, "failed_phase": "validation"},
         },
     )
+    for allow_fallback, poll_id in ((False, "monitor.poll1"), (True, "manual-run-now.prop1")):
+        leases = []
+        rearmed, updates = _run_rearm(
+            FakeStore(wait_turn),
+            allow_terminal_rearm=allow_fallback,
+            poll_turn_instance_id=poll_id,
+            runtime_root=zero_write_root,
+            lease_acquires=leases,
+        )
+        assert rearmed is True
+        assert len(leases) == 1
+        assert len(updates) == 1
+        assert f"rearm-followup:{poll_id}" in updates[0]
     for reconciled_turn in (interrupted_turn, uncertain_timeout_turn):
         reconciled_store = FakeStore(reconciled_turn)
         assert is_terminal_rearmable_followup_todo(

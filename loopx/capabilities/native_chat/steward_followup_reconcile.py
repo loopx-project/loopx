@@ -48,6 +48,17 @@ def classify_native_payload_effects(payload: object) -> str:
     )
     if terminal_uncommitted and isinstance(effects, Mapping) and has_no_turn_delivery_effects(effects):
         return "zero_write"
+    if (
+        "schema_version" not in payload
+        and status == "failed"
+        and payload.get("ok") is False
+        and payload.get("result_kind") in ("validation_failed", "host_failure")
+        and isinstance(effects, Mapping)
+        and not any(effects.get(key) is True for key in TURN_DELIVERY_EFFECT_FIELDS)
+    ):
+        eligibility = receipt.get("commit_eligibility") if isinstance(receipt, Mapping) else None
+        if (isinstance(eligibility, Mapping) and eligibility.get("writeback") is False) or effects.get("state_written") is False:
+            return "zero_write"
     return "unknown"
 
 

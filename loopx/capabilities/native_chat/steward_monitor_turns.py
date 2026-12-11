@@ -658,15 +658,23 @@ def _open_monitor_followup_attempts(
 
 
 def is_exhausted_zero_write_followup_todo(
-    store: StewardSessionStoreProtocol, actor: Mapping[str, object], todo: Mapping[str, object], *, now: float | None = None,
+    store: StewardSessionStoreProtocol, actor: Mapping[str, object], todo: Mapping[str, object], *,
+    now: float | None = None, runtime_root: Path | None = None,
 ) -> bool:
-    """Return True when an open monitor follow-up exhausted its per-revision retries with zero writes."""
+    """Return True when an open monitor follow-up exhausted its per-revision retries with reconciled zero writes."""
     attempts = _open_monitor_followup_attempts(store, actor, todo, now=now)
     return attempts is not None and all(
-        _is_precommit_retryable_advancement_turn(t, now=now)
-        or _is_zero_effect_selection_deferred_advancement_turn(t, now=now)
-        or _is_zero_write_wait_advancement_turn(t, now=now)
-        for _, t in attempts
+        (
+            _is_precommit_retryable_advancement_turn(t, now=now)
+            or _is_zero_effect_selection_deferred_advancement_turn(t, now=now)
+            or _is_zero_write_wait_advancement_turn(t, now=now)
+        )
+        and _is_reconciled_zero_write_terminal_followup_turn(
+            store, actor, attempt_id, t,
+            pre_dispatch_zero_write=_is_zero_effect_pre_dispatch_failed_turn(t),
+            runtime_root=runtime_root,
+        )
+        for attempt_id, t in attempts
     )
 
 
