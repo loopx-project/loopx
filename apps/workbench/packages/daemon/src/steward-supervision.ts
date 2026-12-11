@@ -1943,6 +1943,7 @@ export class StewardSupervisionService {
         if (thread.doneAt || thread.archivedAt || thread.status === 'running') continue;
         if (fencedAgents.has(thread.agent)) continue;
         if (this.opts.dispatch.isThreadFenced(thread.id)) continue;
+        if (!this.checkAutomaticEffectAdmission(thread, 'retry')) continue;
         const latestTurn = this.opts.store.latestStartedTurn(thread.id);
         if (!latestTurn?.turnId) continue;
         const state = this.getState(thread.id);

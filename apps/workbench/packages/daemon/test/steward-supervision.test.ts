@@ -1756,3 +1756,76 @@ test('outer steward supervision never retries or continues LoopX Goal-bound thre
     await h.cleanup();
   }
 });
+
+test('pre-scan ignores non-admitted Goal-bound thread failures so admitted non-Goal siblings still retry', async () => {
+  const h = await createSupervisionHarness();
+  try {
+    const mainThread = await h.manager.createThread({
+      agent: 'codex',
+      cwd: h.workdir,
+      title: 'Main Pre-scan Scope',
+      worktree: false,
+    });
+    h.ledger.supervision.setLoopAutoSupervision({
+      goalId: 'goal-prescan-scope',
+      parentThreadId: mainThread.id,
+      enabled: true,
+      source: 'top_bar',
+    });
+
+    // Non-Goal admitted sibling hits a transient 503 and schedules a retry.
+    h.adapter.enqueue(async () => {
+      throw new Error('503 service temporarily unavailable');
+    });
+    const planSibling = await h.ledger.dispatch.taskPlan({
+      returnRoute: { channel: 'main_conversation', goalId: 'goal-prescan-scope', parentThreadId: mainThread.id, originId: mainThread.id },
+      tasks: [{ title: 'Admitted Non-Goal Sibling', objective: 'work sibling', cwd: h.workdir, readonly: true }],
+    });
+    const siblingThreadId = planSibling.tasks[0]!.threadId!;
+    await waitFor(() => h.store.getThread(siblingThreadId)?.status === 'error');
+    const tick1 = await h.ledger.supervision.tick(h.now());
+    assert.equal(tick1.retriesScheduled, 1);
+
+    // Advance past due retry time; simultaneously a LoopX Goal-bound thread on the same agent fails with usage_limit.
+    h.advanceMs(60_000);
+    h.adapter.enqueue(async () => {
+      throw new Error('quota exceeded: weekly limit reached');
+    });
+    const planGoal = await h.ledger.dispatch.taskPlan({
+      returnRoute: { channel: 'main_conversation', goalId: 'goal-prescan-scope', parentThreadId: mainThread.id, originId: mainThread.id },
+      tasks: [{ title: 'Excluded Goal Thread', objective: 'work goal', cwd: h.workdir, readonly: true }],
+    });
+    const goalThreadId = planGoal.tasks[0]!.threadId!;
+    await waitFor(() => h.store.getThread(goalThreadId)?.status === 'error');
+
+    const origListThreads = h.manager.listThreads.bind(h.manager);
+    h.manager.listThreads = (opts?: any) =>
+      origListThreads(opts).map((t) =>
+        t.id === goalThreadId
+          ? {
+              ...t,
+              loopx: {
+                goalId: 'personal-loopx-maintenance',
+                goalAgentId: 'codex',
+                managedAgentId: 'codex-seat',
+                goalInstanceId: null,
+                workspace: t.cwd,
+                permission: 'workspace_auto' as const,
+              },
+            }
+          : t,
+      );
+
+    // Sibling retry will succeed when dispatched.
+    h.adapter.enqueue(async ({ emit }) => {
+      emit({ type: 'text', data: { text: 'retry ok' } });
+      return { stopReason: 'end_turn' };
+    });
+
+    const tick2 = await h.ledger.supervision.tick(h.now());
+    assert.equal(tick2.retriesTriggered, 1, 'excluded Goal thread failure must not cancel admitted non-Goal sibling retry');
+    assert.equal(h.ledger.supervision.getActiveAlerts().length, 0);
+  } finally {
+    await h.cleanup();
+  }
+});
