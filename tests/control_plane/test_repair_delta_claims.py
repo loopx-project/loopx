@@ -627,3 +627,98 @@ def test_no_followup_claim_rejects_stale_older_local_closure() -> None:
     assert accepted == []
     assert evidence == []
     assert rejected[0]["kind"] == "no_followup"
+
+
+def test_validate_rejects_unknown_and_deduplicates_repeated_claims() -> None:
+    accepted, evidence, rejected = validate_repair_delta_claims(
+        ["  user_gate ", "user_gate", "unknown_claim_kind"],
+        agent_todo_summary=_summary(),
+        agent_id="quality-agent",
+        advancement_policy="as_needed",
+        next_action_changed=False,
+        vision_patch_written=False,
+        observed_at=datetime(2026, 8, 1, tzinfo=timezone.utc),
+    )
+
+    assert accepted == ["user_gate"]
+    assert evidence == []
+    assert rejected == [{"kind": "unknown_claim_kind", "reason": "unknown repair_delta_kind"}]
+
+
+def test_successor_claim_filters_old_direction_on_repeated_stall_and_records_fingerprint() -> None:
+    blocker = {
+        "todo_id": "todo_blocker1234",
+        "status": "open",
+        "task_class": "blocker",
+        "claimed_by": "quality-agent",
+        "reason": "same dependency is still unavailable",
+        "evidence": "probe-result-v1",
+    }
+    old_source = {
+        "todo_id": "todo_old_src1234",
+        "status": "done",
+        "done": True,
+        "task_class": "advancement_task",
+        "successor_todo_ids": ["todo_old_direction"],
+    }
+    old_direction = {
+        "todo_id": "todo_old_direction",
+        "status": "open",
+        "task_class": "advancement_task",
+        "claimed_by": "quality-agent",
+        "action_kind": "probe",
+        "text": "Retry the same dependency probe.",
+    }
+    _, evidence, _ = _validate(
+        "blocker",
+        items=(blocker, old_source, old_direction),
+        selected_todo_id="todo_selected123",
+    )
+    previous = _blocker_ack(evidence[0])
+
+    new_source = {
+        "todo_id": "todo_new_src1234",
+        "status": "done",
+        "done": True,
+        "task_class": "advancement_task",
+        "successor_todo_ids": ["todo_new_direction"],
+    }
+    new_direction = {
+        "todo_id": "todo_new_direction",
+        "status": "open",
+        "task_class": "advancement_task",
+        "claimed_by": "quality-agent",
+        "action_kind": "local_fallback",
+        "text": "Validate a local fallback path.",
+    }
+    accepted, successor_evidence, rejected = _validate(
+        "successor_or_supersede",
+        items=(blocker, old_source, old_direction, new_source, new_direction),
+        selected_todo_id="todo_selected123",
+        newest_first_runs=[previous],
+    )
+
+    assert accepted == ["successor_or_supersede"]
+    assert successor_evidence[0]["todo_ids"] == ["todo_new_src1234", "todo_new_direction"]
+    assert successor_evidence[0]["resolves_stall_fingerprint"] == evidence[0]["stall_fingerprint"]
+    assert rejected == []
+
+
+def test_build_repair_delta_contract_treats_empty_vision_dict_as_unwritten() -> None:
+    from loopx.control_plane.work_items.repair_delta import build_repair_delta_contract
+
+    contract = build_repair_delta_contract(
+        requested_delta_kinds=["goal_vision_patch"],
+        active_state_next_action_update={"updated": False, "would_update": False},
+        agent_vision={},
+        existing_agent_vision=None,
+        agent_todo_summary=_summary(),
+        agent_id="quality-agent",
+        dry_run=False,
+    )
+
+    assert contract["delta_present"] is False
+    assert contract["delta_kinds"] == []
+    assert contract["rejected_claims"] == [
+        {"kind": "goal_vision_patch", "reason": "no vision patch was written"}
+    ]
