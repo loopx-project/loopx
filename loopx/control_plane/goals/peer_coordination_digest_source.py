@@ -1021,10 +1021,14 @@ def project_shared_goal_sibling_peer_work(
         return None
     try:
         from ...history import load_registry
+        from ..coordination.local_authority_errors import (
+            CanonicalAuthorityRequired,
+            LocalCoordinationAuthorityUnavailable,
+        )
         from ..todos.list_readback import list_goal_todos
 
         registry = load_registry(registry_path)
-    except (OSError, ValueError):
+    except (OSError, ValueError, RuntimeError):
         return None
     raw_goals = registry.get("goals") if isinstance(registry, Mapping) else None
     registry_goal = (
@@ -1051,8 +1055,16 @@ def project_shared_goal_sibling_peer_work(
             goal_id=normalized_goal_id,
             role="agent",
             status="open",
+            include_acceptance=False,
         )
-    except (OSError, ValueError):
+    except (
+        CanonicalAuthorityRequired,
+        LocalCoordinationAuthorityUnavailable,
+        EffectRuntimeRejected,
+        OSError,
+        ValueError,
+        RuntimeError,
+    ):
         return None
     raw_todos = listed.get("todos") if isinstance(listed, Mapping) else None
     if not isinstance(raw_todos, Sequence):

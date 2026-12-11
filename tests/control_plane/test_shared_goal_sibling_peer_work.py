@@ -156,3 +156,203 @@ def test_many_agents_and_todos_stay_strictly_bounded_under_byte_cap(tmp_path: Pa
     assert len(guidance.encode("utf-8")) <= pcs.SHARED_GOAL_SIBLING_PEER_WORK_MAX_BYTES
     assert "more across 50 peers" in guidance
     assert "todo_0004" in guidance
+
+
+def test_unavailable_todo_provider_degrades_gracefully_for_idle_and_running_mention_delivery(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Optional sibling guidance must omit itself rather than blocking admitted Lark mentions."""
+    import json
+    from unittest.mock import Mock
+
+    from loopx.control_plane.coordination.local_authority_errors import (
+        LocalCoordinationAuthorityUnavailable,
+    )
+    from loopx.extensions.lark import managed_inbox_steering as steering
+    from loopx.extensions.lark.event_inbox import ingest_lark_event_inbox
+
+    # Setup a 2-agent shared Goal registry whose SQLite authority DB is missing/unavailable.
+    project = tmp_path / "project"
+    runtime = tmp_path / "runtime"
+    cfg_dir = project / ".loopx" / "config"
+    cfg_dir.mkdir(parents=True)
+    registry_path = project / ".loopx" / "registry.json"
+    state_file = project / ".codex" / "goals" / "shared-demo" / "ACTIVE_GOAL_STATE.md"
+    state_file.parent.mkdir(parents=True)
+    state_file.write_text("# Goal\n", encoding="utf-8")
+    registry_path.write_text(
+        json.dumps(
+            {
+                "schema_version": "loopx_registry_v1",
+                "goals": [
+                    {
+                        "id": "shared-demo",
+                        "repo": str(project),
+                        "state_file": str(state_file),
+                        "status": "active",
+                        "coordination": {
+                            "agent_model": "peer_v1",
+                            "registered_agents": ["worker-a", "supervisor-b"],
+                            "storage_target": {
+                                "schema_version": "loopx_new_goal_storage_target_v1",
+                                "provider": "sqlite",
+                                "handoff_mode": "hard_lease",
+                            },
+                        },
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    inbox_cfg = cfg_dir / "inbox.json"
+    inbox_cfg.write_text(
+        json.dumps(
+            {
+                "schema_version": "lark_event_inbox_config_v0",
+                "enabled": True,
+                "route_key": "updates",
+                "inbox_dir": ".loopx/inbox/updates",
+                "capture_scope": "configured_chat_all",
+                "reply": {
+                    "enabled": True,
+                    "sender_profile": "bot-profile",
+                    "sender_identity": "bot",
+                    "bot_display_name": "Bot",
+                    "bot_app_id": "cli_test",
+                    "chat_id": "oc_updates",
+                    "placement_policy": "source_context",
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert (
+        ingest_lark_event_inbox(
+            project=project,
+            config_path=inbox_cfg,
+            events=[
+                {
+                    "schema_version": "lark_event_inbox_event_v0",
+                    "event_id": "evt_idle_1",
+                    "message_id": "om_idle_1",
+                    "route_key": "updates",
+                    "content": "@Bot idle mention during provider outage",
+                    "mentions": [{"name": "Bot", "id": {"open_id": "cli_test"}}],
+                }
+            ],
+            execute=True,
+        )["accepted_count"]
+        == 1
+    )
+
+    # Real unavailable SQLite provider (missing DB) degrades cleanly to None.
+    assert (
+        pcs.project_shared_goal_sibling_peer_work(
+            registry_path=registry_path,
+            runtime_root=runtime,
+            goal_id="shared-demo",
+            agent_id="worker-a",
+        )
+        is None
+    )
+
+    # Also verify explicit LocalCoordinationAuthorityUnavailable on both idle and running entrypoints.
+    def _raise_unavailable(**_kwargs):
+        raise LocalCoordinationAuthorityUnavailable(
+            "local SQLite authority file is missing",
+            code="local_authority_provider_missing",
+        )
+
+    monkeypatch.setattr("loopx.control_plane.todos.list_readback.list_goal_todos", _raise_unavailable)
+    monkeypatch.setattr(
+        steering,
+        "_resolve_route_inbox",
+        lambda _svc, _act, _route: (registry_path, runtime, {"control_plane": {}}, project, inbox_cfg),
+    )
+    monkeypatch.setattr(steering, "_resolve_lark_activation", lambda *_a, **_kw: {"ok": True})
+    monkeypatch.setattr(steering, "emit_processing_feedback", lambda *_a, **_kw: None)
+    monkeypatch.setattr(steering, "_record_managed_delivery_binding", lambda *_a, **_kw: None)
+
+    actor = {
+        "goal_id": "shared-demo",
+        "agent_id": "worker-a",
+        "session_id": "sid_1",
+        "workspace_path": str(project),
+    }
+
+    # 1. Idle mention path still enqueues exactly once with optional guidance omitted.
+    idle_service = Mock()
+    idle_service.store.load_session.return_value = {
+        "session_id": "sid_1",
+        "goal_id": "shared-demo",
+        "managed_agent_id": "worker-a",
+        "continue_goal": True,
+        "continuation_reply_route": "updates",
+        "active_turn_id": None,
+    }
+    idle_service.store.queued_turns.return_value = []
+    idle_service.store.turn_for_client.return_value = None
+    idle_service.store.steering_receipt.return_value = None
+    idle_service.controller.enqueue_turn.return_value = ({"turn_id": "t_idle_1", "origin": "lark"}, True)
+
+    idle_delivered = steering.deliver_idle_mention(idle_service, actor, "updates")
+    assert idle_delivered == {"turn_id": "t_idle_1", "origin": "lark"}
+    assert idle_service.controller.enqueue_turn.call_count == 1
+    idle_msg = idle_service.controller.enqueue_turn.call_args.kwargs["message"]
+    assert "Shared-Goal sibling peers" not in idle_msg
+    assert "@Bot idle mention during provider outage" in idle_msg
+
+    # 2. Running session steering path still steers/enqueues without propagating provider error.
+    assert (
+        ingest_lark_event_inbox(
+            project=project,
+            config_path=inbox_cfg,
+            events=[
+                {
+                    "schema_version": "lark_event_inbox_event_v0",
+                    "event_id": "evt_live_1",
+                    "message_id": "om_live_1",
+                    "route_key": "updates",
+                    "content": "@Bot running mention during provider outage",
+                    "mentions": [{"name": "Bot", "id": {"open_id": "cli_test"}}],
+                }
+            ],
+            execute=True,
+        )["accepted_count"]
+        == 1
+    )
+    run_service = Mock()
+    run_session = {
+        "session_id": "sid_1",
+        "goal_id": "shared-demo",
+        "managed_agent_id": "worker-a",
+        "continue_goal": True,
+        "continuation_reply_route": "updates",
+        "active_turn_id": "t_running_1",
+        "adapter_kind": "ark_managed_agent",
+    }
+    run_turn = {
+        "turn_id": "t_running_1",
+        "status": "running",
+        "started_at": "2020-01-01T00:00:00Z",
+        "loopx_request": {"work_kind": "native_turn", "actor": actor},
+    }
+    run_service.store.load_session.return_value = run_session
+    run_service.store.load_turn.return_value = run_turn
+    run_service.store.turn_for_client.return_value = None
+    run_service.store.steering_receipt.return_value = None
+    run_service.controller.adapters = {}
+    run_service.controller.enqueue_turn.return_value = ({"turn_id": "t_live_q", "origin": "lark"}, True)
+    monkeypatch.setattr(steering, "ManagedSessionTurn", lambda _ctrl: run_service)
+
+    outcomes = steering.steer_running_inbox(
+        run_service.controller,
+        session=run_session,
+        turn=run_turn,
+    )
+    assert len(outcomes) >= 1
+    assert run_service.controller.enqueue_turn.call_count >= 1
+    live_msgs = [call.kwargs["message"] for call in run_service.controller.enqueue_turn.call_args_list]
+    assert any("@Bot running mention during provider outage" in msg for msg in live_msgs)
+    assert all("Shared-Goal sibling peers" not in msg for msg in live_msgs)
