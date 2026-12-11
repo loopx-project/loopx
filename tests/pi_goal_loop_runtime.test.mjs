@@ -1,4 +1,5 @@
 import assert from "node:assert/strict"
+import { createHash } from "node:crypto"
 import test from "node:test"
 import { promises as fs } from "node:fs"
 import os from "node:os"
@@ -14,6 +15,7 @@ import {
   createMemoryBindingStore,
   hasAbortedAssistantMessage,
   piThreadId,
+  resolveQuotaDecisionEnvelope,
   runPiTaskLease,
   sanitizedKey,
   sessionKey,
@@ -2323,4 +2325,52 @@ test("missing bindings and rejected resume writes never obtain admission", async
   assert.equal((await f.store.read("rejected")).autoResume, false)
   assert.equal(f.calls.quota, 0)
   assert.equal(f.calls.send, 0)
+})
+
+test("resolveQuotaDecisionEnvelope unwraps context_capture_navigation_v1 fail-closed", async () => {
+  const direct = { ok: true, should_run: true }
+  assert.deepEqual(await resolveQuotaDecisionEnvelope(direct), direct)
+
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "pi-quota-envelope-"))
+  try {
+    const payloadPath = path.join(dir, "required-context.json")
+    const payloadText = JSON.stringify({
+      ok: true,
+      should_run: true,
+      effective_action: "normal_run",
+      scheduler_hint: { action: "run_now" },
+    })
+    await fs.writeFile(payloadPath, payloadText, "utf8")
+    const sha256 = createHash("sha256").update(payloadText, "utf8").digest("hex")
+    const readerPath = path.join(dir, "required-context.reader.json")
+    await fs.writeFile(readerPath, JSON.stringify({
+      schema_version: "context_capture_read_reference_v1",
+      path: payloadPath,
+      sha256,
+    }), "utf8")
+
+    const unwrapped = await resolveQuotaDecisionEnvelope({
+      ok: true,
+      schema_version: "context_capture_navigation_v1",
+      reference_file: readerPath,
+    })
+    assert.equal(unwrapped.should_run, true)
+    assert.equal(unwrapped.effective_action, "normal_run")
+
+    await fs.writeFile(readerPath, JSON.stringify({
+      schema_version: "context_capture_read_reference_v1",
+      path: payloadPath,
+      sha256: "0".repeat(64),
+    }), "utf8")
+    await assert.rejects(
+      () => resolveQuotaDecisionEnvelope({
+        ok: true,
+        schema_version: "context_capture_navigation_v1",
+        reference_file: readerPath,
+      }),
+      /sha256 mismatch/,
+    )
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true })
+  }
 })

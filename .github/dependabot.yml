@@ -16,7 +16,7 @@ updates:
           - "*"
 
   - package-ecosystem: npm
-    directory: "/apps/presentation/dashboard"
+    directory: "/deprecated/dashboard"
     schedule:
       interval: weekly
     open-pull-requests-limit: 0

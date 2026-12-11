@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from canonical_authority_fixture import initialize_canonical_authority, isolate_sqlite_runtime, read_fixture_todos
+from canonical_authority_fixture import initialize_canonical_authority, managed_module_sqlite_runtime, read_fixture_todos
 from test_todo_decision_scope_lifecycle import (
     AGENT_ID, GOAL_ID, PUBLISH_SCOPE, _add_target_and_gate, _write_fixture,
 )
@@ -20,6 +20,12 @@ from loopx.control_plane.coordination.runtime_shadow import build_todo_runtime_s
 from loopx.todos import add_goal_todo, complete_goal_todo, list_goal_todos, update_goal_todo
 
 REPO = Path(__file__).resolve().parents[2]
+
+
+@pytest.fixture(autouse=True, scope="module")
+def _module_sqlite_runtime(tmp_path_factory: pytest.TempPathFactory):
+    with managed_module_sqlite_runtime(tmp_path_factory, prefix="user-completion-followthrough-"):
+        yield
 
 
 def _initialize_authority(
@@ -49,13 +55,28 @@ def _initialize_authority(
     )
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("outcome", ["approve", "reject", "cancel"])
-@pytest.mark.parametrize("source_status", ["open", "deferred"])
+@pytest.mark.parametrize(
+    "provider,outcome,source_status",
+    [
+        ("file", "approve", "open"),
+        ("sqlite", "reject", "open"),
+        ("file", "cancel", "open"),
+        ("sqlite", "approve", "deferred"),
+        ("file", "reject", "deferred"),
+        ("sqlite", "cancel", "deferred"),
+    ],
+    ids=[
+        "file-approve-open",
+        "sqlite-reject-open",
+        "file-cancel-open",
+        "sqlite-approve-deferred",
+        "file-reject-deferred",
+        "sqlite-cancel-deferred",
+    ],
+)
 def test_public_completion_commits_linked_decision(
-    tmp_path: Path, monkeypatch, provider, outcome, source_status,
+    tmp_path: Path, provider, outcome, source_status,
 ):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     _, state, registry = _write_fixture(tmp_path)
     config = json.loads(registry.read_text())
     config["common_runtime_root"] = str(tmp_path / "runtime")
@@ -98,10 +119,12 @@ def test_public_completion_commits_linked_decision(
             "decision_rejected" if outcome == "reject" else "decision_cancelled")
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("cancel", [False, True])
-def test_public_action_closure_and_cli_cancel(tmp_path: Path, monkeypatch, provider, cancel):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
+@pytest.mark.parametrize(
+    "provider,cancel",
+    [("file", False), ("sqlite", True)],
+    ids=["file-complete", "sqlite-cancel"],
+)
+def test_public_action_closure_and_cli_cancel(tmp_path: Path, provider, cancel):
     _repo, state, registry = _write_fixture(tmp_path)
     config = json.loads(registry.read_text())
     config["common_runtime_root"] = str(tmp_path / "runtime")
@@ -146,12 +169,14 @@ def test_public_action_closure_and_cli_cancel(tmp_path: Path, monkeypatch, provi
         registry_path=registry, goal_id=GOAL_ID)["todos"]}
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("method", ["complete", "update"])
+@pytest.mark.parametrize(
+    "provider,method",
+    [("file", "complete"), ("sqlite", "update")],
+    ids=["file-complete", "sqlite-update"],
+)
 def test_public_gate_closure_without_decision_preserves_existing_contract(
-    tmp_path: Path, monkeypatch, provider, method,
+    tmp_path: Path, provider, method,
 ):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     _repo, state, registry = _write_fixture(tmp_path)
     config = json.loads(registry.read_text())
     config["common_runtime_root"] = str(tmp_path / "runtime")

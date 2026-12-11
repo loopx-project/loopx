@@ -10,6 +10,7 @@ from pathlib import Path
 from ..effect_runtime import EffectRuntimeRejected, effect_runtime_result
 from ..runtime.time import now_utc_iso
 from ..coordination.coordination_state_contract_generated import (
+    COORDINATION_STATE_CONTRACT,
     TODO_RESUME_EVALUATION_REQUEST_SCHEMA,
     TODO_RESUME_EVALUATION_RESULT_SCHEMA,
     TODO_RESUME_NORMALIZE_REQUEST_SCHEMA,
@@ -20,28 +21,20 @@ TODO_RESUME_NORMALIZE_REQUEST_SCHEMA_VERSION = TODO_RESUME_NORMALIZE_REQUEST_SCH
 TODO_RESUME_EVALUATION_REQUEST_SCHEMA_VERSION = TODO_RESUME_EVALUATION_REQUEST_SCHEMA
 TODO_RESUME_EVALUATION_SCHEMA_VERSION = TODO_RESUME_EVALUATION_RESULT_SCHEMA
 
+_RESUME_GRAMMAR = COORDINATION_STATE_CONTRACT["todo_resume_grammar"]
+
 TODO_RESUME_KIND_TODO_DONE = "todo_done"
 TODO_RESUME_KIND_PR_MERGED = "pr_merged"
 TODO_RESUME_KIND_CAPACITY_AVAILABLE = "capacity_available"
 TODO_RESUME_KIND_MONITOR_CHANGED = "monitor_changed"
 TODO_RESUME_KIND_RESUME_AT = "resume_at"
-TODO_RESUME_KIND_VALUES = {
-    TODO_RESUME_KIND_TODO_DONE,
-    TODO_RESUME_KIND_PR_MERGED,
-    TODO_RESUME_KIND_CAPACITY_AVAILABLE,
-    TODO_RESUME_KIND_MONITOR_CHANGED,
-    TODO_RESUME_KIND_RESUME_AT,
-}
+TODO_RESUME_KIND_VALUES = set(_RESUME_GRAMMAR["kinds"])
 
-_TODO_ID_PATTERN = re.compile(r"^todo_[a-z0-9_-]{3,64}$")
+_TODO_ID_PATTERN = re.compile(_RESUME_GRAMMAR["todo_id_pattern"])
 _MONITOR_CHANGE_SCOPE_PATTERN = re.compile(r"^[a-z0-9][a-z0-9_.:/-]{0,95}$")
-_CAPABILITY_PATTERN = re.compile(r"^[a-z][a-z0-9_:-]{0,63}$")
-_RESUME_WHEN_PATTERN = re.compile(
-    r"^[a-z][a-z0-9_-]{0,31}(?::[a-z0-9_.:@#/-]{1,181})?$"
-)
-_RESUME_PR_MERGED_PATTERN = re.compile(
-    r"^pr_merged:(?:[a-z\d_.-]{1,80}/[a-z\d_.-]{1,100})?#[1-9]\d{0,8}$"
-)
+_CAPABILITY_PATTERN = re.compile(_RESUME_GRAMMAR["capability_pattern"])
+_RESUME_WHEN_PATTERN = re.compile(_RESUME_GRAMMAR["resume_when_pattern"])
+_RESUME_PR_MERGED_PATTERN = re.compile(_RESUME_GRAMMAR["pr_merged_pattern"])
 _RESUME_AT_PATTERN = re.compile(
     r"^resume_at:(?P<timestamp>[1-9]\d{3}-\d{2}-\d{2}T(?P<hour>\d{2}):\d{2}:\d{2}"
     r"(?:\.\d{1,6})?(?:Z|[+-]\d{2}:\d{2}))$",
@@ -59,12 +52,7 @@ _QUALIFIED_PR_REF_PATTERN = re.compile(
     r"^([a-z\d_.-]+/[a-z\d_.-]+)#([1-9]\d{0,8})$",
     re.IGNORECASE,
 )
-_PR_MERGED_EVENT_KINDS = {
-    "pr_merge",
-    "pr_merged",
-    "pull_request_merge",
-    "pull_request_merged",
-}
+_PR_MERGED_EVENT_KINDS = set(_RESUME_GRAMMAR["pr_merged_event_kinds"])
 
 _RESUME_ITEM_FIELDS = (
     "todo_id",

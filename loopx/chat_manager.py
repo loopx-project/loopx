@@ -367,9 +367,15 @@ def operator_credential_pair(controller: Any) -> dict[str, str]:
     return operator_provider_host_credential(runtime_root)
 
 
+def _normalize_host_container(value: Any) -> str | None:
+    text = str(value or "").strip().lower()
+    return "antigravity" if text == "antigravity" else None
+
+
 def manager_capabilities_projection(
     controller: Any, store: Any, *,
     endpoint_capabilities: list[dict[str, Any]] | None = None,
+    host_container: str | None = None,
 ) -> dict[str, Any]:
     """Compose the steward section of the shared chat capabilities payload.
 
@@ -385,24 +391,33 @@ def manager_capabilities_projection(
 
     machine_defaults = steward_machine_defaults(controller)
     credential = operator_credential_resolution(controller)
+    session = manager_channel_session(store)
+    has_persisted_allocation = (
+        isinstance(session, Mapping)
+        and isinstance(session.get("manager_executor_allocation"), Mapping)
+    )
     allocation = manager_executor_allocation(
         controller,
         machine_defaults=machine_defaults,
         environ=credential["environ"],
         endpoint_capabilities=endpoint_capabilities,
+        host_container=None if has_persisted_allocation else host_container,
+    )
+    channel_binding = manager_channel_binding(
+        environ=credential["environ"],
+        machine_defaults=machine_defaults,
+        credential_source=credential["source"],
+        session=session,
+        allocation=allocation,
     )
     return manager_runtime_capability_projection(
         controller,
         manager_model_config(
-            credential["environ"], machine_defaults=machine_defaults
-        ),
-        channel_binding=manager_channel_binding(
-            environ=credential["environ"],
+            credential["environ"],
+            endpoint=str(channel_binding["executor_endpoint"]),
             machine_defaults=machine_defaults,
-            credential_source=credential["source"],
-            session=manager_channel_session(store),
-            allocation=allocation,
         ),
+        channel_binding=channel_binding,
     )
 
 
@@ -525,6 +540,7 @@ def manager_executor_allocation(
     machine_defaults: Mapping[str, Any] | None = None,
     environ: dict[str, str] | None = None,
     endpoint_capabilities: list[dict[str, Any]] | None = None,
+    host_container: str | None = None,
 ) -> dict[str, Any]:
     """Resolve one bounded steward executor choice and explain why it won.
 
@@ -602,6 +618,19 @@ def manager_executor_allocation(
         endpoint_source = "flexible_pool"
         default_reason = ""
     else:
+        if endpoint_source == MANAGER_ENDPOINT_SOURCE_PRODUCT_DEFAULT:
+            normalized_container = _normalize_host_container(host_container)
+            if (
+                normalized_container == "antigravity"
+                and availability.get("antigravity") is True
+            ):
+                endpoint = "antigravity"
+            elif (
+                endpoint == MANAGER_ENDPOINT_INDIVIDUAL
+                and availability.get(endpoint) is False
+                and availability.get("antigravity") is True
+            ):
+                endpoint = "antigravity"
         reason = _static_manager_allocation_reason(
             policy=policy, endpoint_source=endpoint_source
         )
@@ -972,6 +1001,7 @@ def open_manager_session(
     audience: str = "",
     agent_model_id: str | None = None,
     agent_reasoning_effort: str | None = None,
+    host_container: str | None = None,
 ) -> tuple[dict[str, Any], bool]:
     """Open the steward channel's Session through its own endpoint owner.
 
@@ -1000,6 +1030,7 @@ def open_manager_session(
             executor_endpoint_id,
             machine_defaults=defaults,
             environ=credential["environ"],
+            host_container=host_container,
         )
     return cast(
         tuple[dict[str, Any], bool],

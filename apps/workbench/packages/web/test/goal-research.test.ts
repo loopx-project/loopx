@@ -1157,3 +1157,414 @@ test('GoalResearch search keeps superseded marker on earlier finding when correc
     globalThis.fetch = saved;
   }
 });
+
+test('GoalResearch renders default 18h full-history route & decision map, honest partial coverage, 1-click Selecting Computations drilldown, superseded negatives, and focus-restoring return', async () => {
+  const saved = globalThis.fetch;
+  let renderer: ReactTestRenderer | undefined;
+  let openerFocused = 0;
+
+  const shaSimd = 'a'.repeat(64);
+  const page1: ExploreHistoryEvent[] = [
+    makeFinding({
+      event_id: 'ev-n1',
+      event_kind: 'node',
+      result_id: 'n-hnsw-root',
+      node_id: '',
+      title: 'HNSW Recall-Latency Frontier',
+      summary: 'Root research question across 18h campaign',
+      status: 'exploring',
+      node_kind: 'question',
+      recorded_at: '2026-12-10T00:00:00Z',
+    }),
+    makeFinding({
+      event_id: 'ev-n2',
+      event_kind: 'node',
+      result_id: 'n-hnsw-pq',
+      node_id: '',
+      parent_id: 'n-hnsw-root',
+      title: 'PQ-8 Quantized Neighbor Table',
+      summary: 'Early quantization attempt hit recall cliff',
+      status: 'dead_end',
+      blocked_reason: 'Recall@10 dropped below 0.94 invariant gate',
+      node_kind: 'experiment',
+      recorded_at: '2026-12-10T03:00:00Z',
+    }),
+    makeFinding({
+      event_id: 'ev-f2-old',
+      event_kind: 'finding',
+      result_id: 'f-simd',
+      node_id: 'n-hnsw-simd',
+      title: 'AVX2 Distance Kernel (v1 unaligned)',
+      summary: 'Input revision: rev-v1 Applicability: x86_64 AVX2 Observation: Misaligned loads faulted on tail batch Interpretation: Outcome: replan changed: - switch to 32B aligned arena stopped: - unaligned pointer cast retained: - int8 residual layout',
+      status: 'refuted',
+      recorded_at: '2026-12-10T17:45:00Z',
+      evidence_refs: ['artifact:crash-v1'],
+    }),
+    makeFinding({
+      event_id: 'ev-n3',
+      event_kind: 'node',
+      result_id: 'n-hnsw-simd',
+      node_id: '',
+      parent_id: 'n-hnsw-root',
+      title: 'AVX2 Aligned Int8 Residual Kernel',
+      summary: 'Aligned kernel passed recall gate',
+      status: 'completed',
+      node_kind: 'experiment',
+      recorded_at: '2026-12-10T17:50:00Z',
+    }),
+    makeFinding({
+      event_id: 'ev-n4',
+      event_kind: 'node',
+      result_id: 'n-hnsw-prefetch',
+      node_id: '',
+      parent_id: 'n-hnsw-simd',
+      title: 'L1 Software Prefetch Stride=2',
+      summary: 'Adjacent follow-up within 10m clusters cleanly at 44px',
+      status: 'completed',
+      node_kind: 'experiment',
+      recorded_at: '2026-12-10T18:00:00Z',
+    }),
+    makeFinding({
+      event_id: 'ev-edge-refute',
+      event_kind: 'edge',
+      result_id: 'edge-1',
+      node_id: '',
+      from_node: 'n-hnsw-simd',
+      to_node: 'n-hnsw-pq',
+      edge_type: 'refutes',
+      title: 'Int8 residual supersedes PQ-8 cliff',
+      summary: 'Preserves >=0.985 recall at lower latency',
+      recorded_at: '2026-12-10T17:55:00Z',
+    }),
+  ];
+
+  const page2: ExploreHistoryEvent[] = [
+    makeFinding({
+      event_id: 'ev-f2-new',
+      event_kind: 'finding',
+      result_id: 'f-simd',
+      node_id: 'n-hnsw-simd',
+      supersedes: 'ev-f2-old',
+      title: 'AVX2 Aligned Int8 Residual Kernel (v2)',
+      summary: 'Input revision: rev-v2 Applicability: x86_64 + NEON fallback Observation: P99 dropped from 18.4ms to 9.2ms at Recall@10=0.988 Interpretation: Outcome: continue changed: - enable software prefetch retained: - 32B aligned arena',
+      status: 'confirmed',
+      recorded_at: '2026-12-10T17:58:00Z',
+      evidence_refs: ['artifact:bench-v2', 'artifact:crash-v1'],
+      execution_observation: {
+        schema_version: 'explore_execution_observation_v0',
+        candidate_sha256: shaSimd,
+        input_revision: 'rev-v2',
+        planned_method_id: 'simd_int8_v2',
+        executed_method_id: 'simd_int8_v2',
+        change_reason: 'Aligned arena buffer',
+        elapsed_seconds: 45,
+        limit_seconds: 60,
+        search_iterations: 12,
+        stop_reason: 'converged',
+        evidence_refs: ['artifact:bench-v2'],
+      },
+      measurements: [{
+        metric: 'proxy_microbench_ms',
+        value: 2.1,
+        unit: 'ms',
+        higher_is_better: false,
+        comparison_scope: 'kernel-micro',
+        input_revision: 'rev-v2',
+        evaluation_ref: 'eval://micro',
+        candidate_ref: `sha256:${shaSimd}`,
+        evidence_ref: 'artifact:bench-v2',
+      }],
+      yardstick_measurements: [{
+        metric: 'end_to_end_p99_ms',
+        value: 9.2,
+        unit: 'ms',
+        higher_is_better: false,
+        comparison_scope: 'full-1m-vectors',
+        input_revision: 'rev-v2',
+        evaluation_ref: 'eval://holdout',
+        candidate_ref: `sha256:${shaSimd}`,
+        evidence_ref: 'artifact:bench-v2',
+      }],
+      work_yardstick: {
+        decision: {
+          schema_version: 'work_yardstick_decision_v0',
+          target: { summary: 'P99 < 10ms at Recall >= 0.985', scope: 'ann-1m', acceptance_ref: 'gate:recall' },
+          authoritative: {
+            metric: 'end_to_end_p99_ms',
+            unit: 'ms',
+            higher_is_better: false,
+            comparison_scope: 'full-1m-vectors',
+            input_revision: 'rev-v2',
+            evaluation_ref: 'eval://holdout',
+          },
+          proxy: {
+            metric: 'proxy_microbench_ms',
+            unit: 'ms',
+            higher_is_better: false,
+            comparison_scope: 'kernel-micro',
+            input_revision: 'rev-v2',
+            evaluation_ref: 'eval://micro',
+          },
+          counterevidence_refs: ['artifact:crash-v1'],
+          prior_finding_id: null,
+          next_action: { method_id: 'prefetch_stride_sweep', reason: 'Memory bandwidth bound after SIMD speedup', cost_bound: '15m_cpu' },
+        },
+        binding: { goal_id: 'g-res', agent_id: 'researcher', todo_id: 'todo_1', turn_instance_id: '2026-12-10T17:58:00Z' },
+      },
+    }),
+    makeFinding({
+      event_id: 'ev-unlinked',
+      event_kind: 'node',
+      result_id: 'n-unlinked-probe',
+      node_id: '',
+      title: 'Standalone Disk-Page Compression Probe',
+      summary: 'Independent question; time adjacency must not attach it to HNSW route',
+      status: 'open',
+      node_kind: 'question',
+      recorded_at: '2026-12-10T03:05:00Z',
+    }),
+  ];
+
+  globalThis.fetch = async input => {
+    if (String(input).includes('cursor=c-full')) {
+      return Response.json({ ok: true, goal_id: 'g-res', items: page2, total: 8, next_cursor: null });
+    }
+    return Response.json({ ok: true, goal_id: 'g-res', items: page1, total: 8, next_cursor: 'c-full' });
+  };
+
+  try {
+    await act(async () => {
+      renderer = create(React.createElement(GoalResearch, { goalId: 'g-res' }));
+      await tick();
+    });
+
+    // 1. Default first screen renders full-history map AND marks partial pagination honestly (suppressing equal-third phase cards until complete)
+    const map1 = renderer!.root.findByProps({ 'data-testid': 'goal-research-full-history-map' });
+    assert.ok(map1);
+    assert.equal(renderer!.root.findAllByProps({ 'data-testid': 'goal-research-timeline-partial' }).length, 1);
+    assert.equal(renderer!.root.findAll(n => String(n.props?.className ?? '').includes('goal-research-tl-phases')).length, 0);
+
+    // Load page 2 -> full 18h span complete!
+    const loadMoreBtn = renderer!.root.find(n => n.type === 'button' && n.children.includes(t('loopx.research.loadMore')));
+    await act(async () => {
+      loadMoreBtn.props.onClick();
+      await tick();
+    });
+
+    assert.equal(renderer!.root.findAllByProps({ 'data-testid': 'goal-research-timeline-partial' }).length, 0);
+    const phaseBtns = renderer!.root.findAll(n => n.type === 'button' && String(n.props?.className ?? '').includes('goal-research-tl-phase'));
+    assert.equal(phaseBtns.length, 3, '18h complete history renders Early / Middle / Late reading periods');
+
+    // Only 1 linked route exists (4 HNSW nodes); unlinked probe stays in unlinked swarm (time adjacency creates zero false route edges)
+    const routes = renderer!.root.findAll(n => String(n.props?.['data-testid'] ?? '').startsWith('research-route-'));
+    assert.equal(routes.length, 1);
+
+    // Nearby 17:50 and 18:00 nodes cluster into a single >=44px touch target containing both node IDs
+    const clusterBtn = renderer!.root.find(
+      n => n.type === 'button' && String(n.props?.['data-research-nodes'] ?? '').includes('n-hnsw-simd n-hnsw-prefetch'),
+    );
+
+    // 2. Single-click cluster opens Selecting Computations branch inspector with Proxy vs Native Yardstick, 75% budget share, next_action, and inline superseded negative v1!
+    await act(async () => {
+      clusterBtn.props.onClick({
+        currentTarget: {
+          focus() {
+            openerFocused += 1;
+          },
+        },
+      });
+      await tick();
+    });
+
+    const focusPanel = renderer!.root.findByProps({ 'data-testid': 'goal-research-branch-focus' });
+    assert.ok(focusPanel);
+    const focusJson = JSON.stringify(renderer!.toJSON());
+    assert.match(focusJson, /proxy_microbench_ms: 2\.1 ms/);
+    assert.match(focusJson, /end_to_end_p99_ms: 9\.2 ms/);
+    assert.match(focusJson, /45s \/ 60s/);
+    assert.match(focusJson, /75%/);
+    assert.match(focusJson, /prefetch_stride_sweep/);
+    assert.match(focusJson, /15m_cpu/);
+    assert.match(focusJson, /artifact:crash-v1/, 'superseded negative finding remains inline with original evidence_ref');
+
+    // 3. Return to whole map closes inspector and restores keyboard focus to the exact opener button
+    const returnBtn = renderer!.root.findByProps({ 'data-testid': 'goal-research-return-map' });
+    await act(async () => {
+      returnBtn.props.onClick();
+      await tick();
+    });
+    assert.equal(renderer!.root.findAllByProps({ 'data-testid': 'goal-research-branch-focus' }).length, 0);
+    assert.equal(openerFocused, 1);
+  } finally {
+    await act(async () => renderer?.unmount());
+    globalThis.fetch = saved;
+  }
+});
+
+test('GoalResearchTimeline separates cross-result_id superseded findings from current branch evidence and drills into historical & unlinked Goal decisions', async () => {
+  const saved = globalThis.fetch;
+  let renderer: ReactTestRenderer | undefined;
+  let decisionOpenerFocused = 0;
+
+  const items: ExploreHistoryEvent[] = [
+    makeFinding({
+      event_id: 'ev-node',
+      event_kind: 'node',
+      result_id: 'n-kernel',
+      node_id: '',
+      title: 'Kernel Vectorization Route',
+      summary: 'Active experiment node',
+      status: 'completed',
+      node_kind: 'experiment',
+      recorded_at: '2026-12-10T01:00:00Z',
+    }),
+    // 1. Cross-result_id superseded failure (`result_id: 'f-cross-v1'`, later superseded by `'f-cross-v2'` via `supersedes: 'ev-cross-v1'`)
+    makeFinding({
+      event_id: 'ev-cross-v1',
+      event_kind: 'finding',
+      result_id: 'f-cross-v1',
+      node_id: 'n-kernel',
+      title: 'Cross-ID Refuted Attempt v1',
+      summary: 'Input revision: rev-c1 Applicability: AVX2 Observation: NaN overflow on denormals Interpretation: Outcome: replan changed: - clamp denormal flush',
+      status: 'refuted',
+      recorded_at: '2026-12-10T02:00:00Z',
+      evidence_refs: ['artifact:cross-fail-v1'],
+    }),
+    makeFinding({
+      event_id: 'ev-cross-v2',
+      event_kind: 'finding',
+      result_id: 'f-cross-v2',
+      node_id: 'n-kernel',
+      supersedes: 'ev-cross-v1',
+      title: 'Cross-ID Confirmed Attempt v2',
+      summary: 'Input revision: rev-c2 Applicability: AVX2 Observation: Zero NaN across 1M vectors Interpretation: Outcome: continue retained: - FTZ guard',
+      status: 'confirmed',
+      recorded_at: '2026-12-10T03:00:00Z',
+      evidence_refs: ['artifact:cross-pass-v2'],
+    }),
+    // 2. Same-result_id revision pair (`result_id: 'f-same-id'`)
+    makeFinding({
+      event_id: 'ev-same-old',
+      event_kind: 'finding',
+      result_id: 'f-same-id',
+      node_id: 'n-kernel',
+      title: 'Same-ID Early Decision (v1)',
+      summary: 'Input revision: rev-s1 Applicability: batch=64 Observation: Thread contention at 16 cores Interpretation: Outcome: replan stopped: - global mutex queue',
+      status: 'refuted',
+      recorded_at: '2026-12-10T04:00:00Z',
+      evidence_refs: ['artifact:same-id-old-ref'],
+    }),
+    makeFinding({
+      event_id: 'ev-same-new',
+      event_kind: 'finding',
+      result_id: 'f-same-id',
+      node_id: 'n-kernel',
+      title: 'Same-ID Current Decision (v2)',
+      summary: 'Input revision: rev-s2 Applicability: batch=64 Observation: Per-thread ring eliminated lock wait Interpretation: Outcome: continue retained: - lock-free ring',
+      status: 'confirmed',
+      recorded_at: '2026-12-10T05:00:00Z',
+      evidence_refs: ['artifact:same-id-new-ref'],
+    }),
+    // 3. Unlinked Goal-level decision without any node_id
+    makeFinding({
+      event_id: 'ev-goal-level-decision',
+      event_kind: 'finding',
+      result_id: 'f-goal-budget',
+      node_id: '',
+      title: 'Goal-Level Evaluation Budget Reallocation',
+      summary: 'Input revision: rev-goal-1 Applicability: whole-goal Observation: Holdout noise < 0.2% Interpretation: Outcome: continue changed: - cap microbench at 60s',
+      status: 'confirmed',
+      recorded_at: '2026-12-10T06:00:00Z',
+      evidence_refs: ['artifact:goal-level-budget-ref'],
+    }),
+  ];
+
+  globalThis.fetch = async () =>
+    Response.json({ ok: true, goal_id: 'g-res', items, total: items.length, next_cursor: null });
+
+  try {
+    await act(async () => {
+      renderer = create(React.createElement(GoalResearch, { goalId: 'g-res' }));
+      await tick();
+    });
+
+    // A. Clicking the node marker shows ONLY the 2 current active findings (`Cross-ID Confirmed Attempt v2` & `Same-ID Current Decision (v2)`) in active `.goal-research-focus-finding`, while `Cross-ID Refuted Attempt v1` is moved into `goal-research-superseded-lineage`!
+    const nodeMarker = renderer!.root.find(
+      n => n.type === 'button' && n.props?.['data-research-nodes'] === 'n-kernel',
+    );
+    await act(async () => {
+      nodeMarker.props.onClick({ currentTarget: { focus() {} } });
+      await tick();
+    });
+
+    const activeFindingBlocks = renderer!.root.findAll(
+      n => n.type === 'div' && String(n.props?.className ?? '').split(' ').includes('goal-research-focus-finding'),
+    );
+    assert.equal(activeFindingBlocks.length, 2, 'explicitly superseded cross-ID v1 must not appear as a current active finding');
+    const textOf = (inst: unknown): string => {
+      if (typeof inst === 'string' || typeof inst === 'number') return String(inst);
+      if (!inst || typeof inst !== 'object') return '';
+      const children = (inst as { children?: unknown[] }).children;
+      return Array.isArray(children) ? children.map(textOf).join(' ') : '';
+    };
+    const activeText = activeFindingBlocks.map(textOf).join(' | ');
+    assert.doesNotMatch(activeText, /Cross-ID Refuted Attempt v1/);
+    assert.match(activeText, /Cross-ID Confirmed Attempt v2/);
+    assert.match(activeText, /Same-ID Current Decision \(v2\)/);
+
+    const lineageDetails = renderer!.root.findByProps({ 'data-testid': 'goal-research-superseded-lineage' });
+    assert.equal(Boolean(lineageDetails.props.open), false);
+    const fullPanelJson = JSON.stringify(renderer!.toJSON());
+    assert.match(fullPanelJson, /Cross-ID Refuted Attempt v1/);
+    assert.match(fullPanelJson, /artifact:cross-fail-v1/);
+
+    // B. Clicking the same-ID historical decision row (`ev-same-old`) directly surfaces that selected historical decision + its original `artifact:same-id-old-ref` evidence (badged Superseded) and opens superseded lineage!
+    const oldDecisionBtn = renderer!.root.find(
+      n => n.type === 'button' && n.props?.['data-decision-event'] === 'ev-same-old',
+    );
+    await act(async () => {
+      oldDecisionBtn.props.onClick({ currentTarget: { focus() {} } });
+      await tick();
+    });
+    const selectedHist = renderer!.root.findByProps({ 'data-testid': 'goal-research-selected-decision' });
+    assert.equal(selectedHist.props['data-focused-event'], 'ev-same-old');
+    assert.equal(
+      Boolean(renderer!.root.findByProps({ 'data-testid': 'goal-research-superseded-lineage' }).props.open),
+      true,
+    );
+    const histFocusJson = JSON.stringify(renderer!.toJSON());
+    assert.match(histFocusJson, /artifact:same-id-old-ref/);
+    assert.match(histFocusJson, new RegExp(t('loopx.research.timeline.selectedDecisionBadge')));
+
+    // C. Clicking the unlinked Goal-level decision row (`ev-goal-level-decision`, `node_id: ''`) opens the focus panel and shows its source decision & `artifact:goal-level-budget-ref`, and `[Return to whole map]` restores focus to that decision button!
+    const goalDecisionBtn = renderer!.root.find(
+      n => n.type === 'button' && n.props?.['data-decision-event'] === 'ev-goal-level-decision',
+    );
+    await act(async () => {
+      goalDecisionBtn.props.onClick({
+        currentTarget: {
+          focus() {
+            decisionOpenerFocused += 1;
+          },
+        },
+      });
+      await tick();
+    });
+    const selectedGoalDec = renderer!.root.findByProps({ 'data-testid': 'goal-research-selected-decision' });
+    assert.equal(selectedGoalDec.props['data-focused-event'], 'ev-goal-level-decision');
+    const goalDecJson = JSON.stringify(renderer!.toJSON());
+    assert.match(goalDecJson, /Goal-Level Evaluation Budget Reallocation/);
+    assert.match(goalDecJson, /artifact:goal-level-budget-ref/);
+
+    const returnBtn = renderer!.root.findByProps({ 'data-testid': 'goal-research-return-map' });
+    await act(async () => {
+      returnBtn.props.onClick();
+      await tick();
+    });
+    assert.equal(renderer!.root.findAllByProps({ 'data-testid': 'goal-research-branch-focus' }).length, 0);
+    assert.equal(decisionOpenerFocused, 1);
+  } finally {
+    await act(async () => renderer?.unmount());
+    globalThis.fetch = saved;
+  }
+});

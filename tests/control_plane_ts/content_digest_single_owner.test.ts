@@ -90,6 +90,10 @@ const DECLARED_UNFOLDABLE: Record<string, { count: number; reason: string }> = {
     count: 2,
     reason: "Todo reference boundaries and legacy task classification, not digest matchers",
   },
+  "control_plane/todos/resume_condition.ts": {
+    count: 4,
+    reason: "resume-condition patterns are carried by the coordination state contract record, not digest matchers",
+  },
 };
 
 /** Every module that reads the owner, pinned so that dropping an import is loud. */
@@ -148,6 +152,7 @@ const CANONICAL_CONSUMERS = [
   "control_plane/goals/acceptance_authority.ts",
   "control_plane/goals/acceptance_contract.ts",
   "control_plane/goals/acceptance_oracle.ts",
+  "control_plane/goals/acceptance_tree.ts",
   "control_plane/goals/direction_authority.ts",
   "control_plane/goals/first_party_host_runtime.ts",
   "control_plane/goals/goal_amendment_authority.ts",

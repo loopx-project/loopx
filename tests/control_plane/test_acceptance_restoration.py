@@ -6,7 +6,12 @@ import subprocess
 import sys
 
 import pytest
-from canonical_authority_fixture import initialize_canonical_authority, isolate_sqlite_runtime
+from canonical_authority_fixture import (
+    initialize_canonical_authority,
+    managed_module_sqlite_runtime,
+)
+
+
 from loopx.control_plane.coordination.runtime_shadow import build_todo_runtime_shadow_projection
 from loopx.control_plane.coordination.local_authority import (
     read_canonical_todos_if_promoted, read_canonical_todo_fields_if_promoted,
@@ -15,9 +20,14 @@ from loopx.control_plane.goals.goal_frontier.acceptance import acceptance_gaps_f
 from loopx.control_plane.testing.model_tool_behavior import QuotaToolContext
 
 
+@pytest.fixture(autouse=True, scope="module")
+def _module_sqlite_runtime(tmp_path_factory):
+    with managed_module_sqlite_runtime(tmp_path_factory, prefix="acceptance-restoration-"):
+        yield
+
+
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 def test_cli_restore_then_reacquire_preserves_acceptance_and_exact_retry(tmp_path, monkeypatch, provider):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     project = tmp_path / "project"
     project.mkdir()
     subprocess.run(["git", "init", "--quiet"], cwd=project, check=True)
