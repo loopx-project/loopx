@@ -1287,4 +1287,95 @@ def test_run_tree_tolerates_unrelated_goal_journal_writes_while_failing_closed_o
     assert run_proc2.returncode != 0, f"{out2}\n{err2}"
     res2 = json.loads(out2)
     assert res2["ok"] is False
+    assert res2.get("error_code") == "goal_acceptance_provider_revision_mismatch"
     assert "goal_acceptance_provider_revision_mismatch" in str(res2["error"])
+
+
+def test_v2_suite_discovery_preserves_distinct_relative_paths_on_short_id_collision(tmp_path: Path) -> None:
+    from loopx.capabilities.machine_configuration.verify_tree_packs import (
+        build_mounted_verify_tree_explorer,
+    )
+
+    repo_root = Path(__file__).resolve().parents[2]
+    home = tmp_path / "home"
+    home.mkdir()
+    runtime = home / ".loopx"
+    project = tmp_path / "proj"
+    (project / "tests" / "verify_tree").mkdir(parents=True)
+    registry = project / ".loopx" / "registry.json"
+    base_opts = ("--registry", str(registry), "--runtime-root", str(runtime))
+    code, boot = _run_cli(
+        repo_root, home, *base_opts, "bootstrap",
+        "--project", str(project), "--goal-id", "v2-collision-goal",
+        "--objective", "Verify colliding v2 suite IDs preserve distinct relative paths",
+    )
+    assert code == 0, boot
+
+    ext_repo = tmp_path / "mounted-v2-collision-repo"
+    sdir = ext_repo / "packs" / "v2-pack" / "suites"
+    sdir.mkdir(parents=True)
+    (sdir / "test_parser.py").write_text("def test_p1():\n    assert True\n", encoding="utf-8")
+    (sdir / "test_parser_tree.py").write_text("def test_p2():\n    assert 2 == 2\n", encoding="utf-8")
+    (sdir / "test_other.py").write_text("def test_o():\n    assert 3 == 3\n", encoding="utf-8")
+    (ext_repo / "packs" / "v2-pack" / "manifest.json").write_text(
+        json.dumps(
+            {
+                "schema_version": "domain_verify_tree_pack_manifest_v2",
+                "pack_id": "v2-pack",
+                "tier": "L2_private_deep",
+                "suite_discovery": {"dir": "suites", "pattern": "test_*.py"},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    mc_doc = tmp_path / "mc_v2_collision.json"
+    mc_doc.write_text(
+        json.dumps(
+            {
+                "schema_version": "verify_tree_packs_machine_configuration_v0",
+                "packs": [
+                    {
+                        "pack_id": "v2-pack",
+                        "repository": "example-org/private-verify-trees",
+                        "local_path": str(ext_repo),
+                        "access_mode": "read_write_pr",
+                        "tiers": ["L2_private_deep"],
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    code, preview = _run_cli(
+        repo_root, home, *base_opts, "machine-config", "preview",
+        "--namespace", "verify_tree_packs", "--config-json", str(mc_doc),
+    )
+    assert code == 0, preview
+    code, applied = _run_cli(
+        repo_root, home, *base_opts, "machine-config", "apply",
+        "--namespace", "verify_tree_packs", "--config-json", str(mc_doc),
+        "--expected-plan-revision", str(preview["plan_revision"]), "--execute",
+    )
+    assert code == 0, applied
+
+    explorer1 = build_mounted_verify_tree_explorer(runtime, repo_root=project, include_local_suites=True)
+    suites1 = explorer1["external_packs"][0]["suites"]
+    assert [s["path"] for s in suites1] == [
+        "suites/test_other.py",
+        "suites/test_parser.py",
+        "suites/test_parser_tree.py",
+    ]
+    assert [s["id"] for s in suites1] == ["other", "parser", "parser"]
+    assert len({s["sha256_short"] for s in suites1}) == 3
+
+    (sdir / "test_parser.py").unlink()
+    (sdir / "test_a.py").write_text("def test_a():\n    assert 4 == 4\n", encoding="utf-8")
+    explorer2 = build_mounted_verify_tree_explorer(runtime, repo_root=project, include_local_suites=True)
+    suites2 = explorer2["external_packs"][0]["suites"]
+    assert [s["path"] for s in suites2] == [
+        "suites/test_a.py",
+        "suites/test_other.py",
+        "suites/test_parser_tree.py",
+    ]
+    assert [s["id"] for s in suites2] == ["a", "other", "parser"]

@@ -1366,6 +1366,7 @@ def run_goal_acceptance_tree(
 
     from ...agent_registry import load_goal_from_registry
     from ...control_plane.goals.acceptance import (
+        GoalAcceptanceRejected,
         goal_acceptance_route,
         inspect_goal_acceptance,
         mutate_goal_acceptance_tree,
@@ -1581,8 +1582,8 @@ def run_goal_acceptance_tree(
                 execute=True,
             )
             break
-        except ValueError as exc:
-            if "goal_acceptance_provider_revision_mismatch" not in str(exc) or attempt >= 3:
+        except GoalAcceptanceRejected as exc:
+            if exc.code != "goal_acceptance_provider_revision_mismatch" or attempt >= 3:
                 raise
             refreshed = inspect_goal_acceptance(**route, agent_id=agent_id)
             refreshed_contract = refreshed.get("goal_acceptance_contract")
