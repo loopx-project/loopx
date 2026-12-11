@@ -11,8 +11,8 @@ as races, artificial paging pressure and missing fields.
 
 | Source | Records | Node / finding records | Recorded interval (UTC) | Original JSONL SHA-256 |
 | --- | ---: | ---: | --- | --- |
-| [Grid context on](../../apps/presentation/dashboard/src/data/fixtures/edgebench-grid-context-on-20261103-history.json) | 33 | 8 / 25 | 2026-11-03 06:02:35–15:06:44 | `292f493ee5d88e0f99546776ee2a46958e19517ceae192c10288276f270f404d` |
-| [Grid context off](../../apps/presentation/dashboard/src/data/fixtures/edgebench-grid-context-off-20261103-history.json) | 11 | 2 / 9 | 2026-11-03 06:04:18–14:55:52 | `d91047d06aa7ef43249bc79e70d8ba53d37a88240c124dcd17a75034ea524375` |
+| [Grid context on](../../deprecated/dashboard/src/data/fixtures/edgebench-grid-context-on-20261103-history.json) | 33 | 8 / 25 | 2026-11-03 06:02:35–15:06:44 | `292f493ee5d88e0f99546776ee2a46958e19517ceae192c10288276f270f404d` |
+| [Grid context off](../../deprecated/dashboard/src/data/fixtures/edgebench-grid-context-off-20261103-history.json) | 11 | 2 / 9 | 2026-11-03 06:04:18–14:55:52 | `d91047d06aa7ef43249bc79e70d8ba53d37a88240c124dcd17a75034ea524375` |
 
 All saved Explore events are included, without sampling, rewriting or redaction.
 No credentials or private absolute paths were found in the selected display
@@ -69,8 +69,8 @@ tasks, with all **349 original events** retained:
 
 | Source | Records | Node / finding records | Recording interval (UTC) | Original JSONL SHA-256 |
 | --- | ---: | ---: | --- | --- |
-| [Ad placement](../../apps/presentation/dashboard/src/data/fixtures/edgebench-ad-20261023-history.json) | 255 | 65 / 190 | 22 October 17:31:31–23 October 07:35:25 | `23a55562f8ad9b808a5633c479451b78b13ad5370a35190d04fab407e3824a72` |
-| [Schemathesis](../../apps/presentation/dashboard/src/data/fixtures/edgebench-schema-20261025-history.json) | 94 | 47 / 47 | 23 October 17:50:32–25 October 15:39:04 | `5473191a1f23537a48f38ba82d0dd8ba8ed5ad7daffd944f28910e7d6e19e0ab` |
+| [Ad placement](../../deprecated/dashboard/src/data/fixtures/edgebench-ad-20261023-history.json) | 255 | 65 / 190 | 22 October 17:31:31–23 October 07:35:25 | `23a55562f8ad9b808a5633c479451b78b13ad5370a35190d04fab407e3824a72` |
+| [Schemathesis](../../deprecated/dashboard/src/data/fixtures/edgebench-schema-20261025-history.json) | 94 | 47 / 47 | 23 October 17:50:32–25 October 15:39:04 | `5473191a1f23537a48f38ba82d0dd8ba8ed5ad7daffd944f28910e7d6e19e0ab` |
 
 Selection combines recency with the reading problem. The inspected 26 October
 Ad and Schema captures contain only two and four events. These richer captures
@@ -126,7 +126,7 @@ The earlier checkpoint release below remains available at its original version.
 
 ### Saved analysis reference
 
-The core scenario also opens the [actual Graph saved analysis](../../apps/presentation/dashboard/src/data/fixtures/edgebench-graph-saved-analysis.json)
+The core scenario also opens the [actual Graph saved analysis](../../deprecated/dashboard/src/data/fixtures/edgebench-graph-saved-analysis.json)
 from the 11–12 October native run in Chinese and English. Its six purposively
 selected episodes preserve all 36 model judgments, complete explanations,
 negative/unknown verdicts and original pack/run/revision identities. This older
@@ -154,8 +154,8 @@ tokens**. These are analysis costs; solver token usage and money remain unknown.
 The invalid first submission remains missing rather than zero, and the native
 best/retained result remains distinct from the final submitted candidate.
 
-The core reader also uses the actual registered [Portfolio](../../apps/presentation/dashboard/src/data/fixtures/edgebench-portfolio-native-results.json)
-and [Ad placement](../../apps/presentation/dashboard/src/data/fixtures/edgebench-ad-native-results.json)
+The core reader also uses the actual registered [Portfolio](../../deprecated/dashboard/src/data/fixtures/edgebench-portfolio-native-results.json)
+and [Ad placement](../../deprecated/dashboard/src/data/fixtures/edgebench-ad-native-results.json)
 analysis Goals. Their six-episode packs have **no saved model result or job**.
 Native measurements remain readable without inventing judgments, analysis usage,
 or an adoption decision:
@@ -243,7 +243,7 @@ The original snapshot includes the exact best/final native-result citations and
 the same native-report-4 excerpt as the later snapshot. Other cited ranges return
 an explicit unavailable response; no transcript, failure stack or other snapshot's
 evidence is substituted. The selected Goal has no Explore log: its empty history is preserved.
-Pass `--fixture apps/presentation/dashboard/src/data/fixtures/edgebench-graph-saved-analysis.json`
+Pass `--fixture deprecated/dashboard/src/data/fixtures/edgebench-graph-saved-analysis.json`
 to the same read-only preview to inspect this case. All mutation verbs are denied.
 
 The broader `research-history` regression explicitly loads three actual EdgeBench checkpoints
@@ -286,9 +286,9 @@ and appending a newline. Independent source digests are frozen in the tests:
 
 | Fixture | Original JSONL SHA-256 | Bytes |
 | --- | --- | ---: |
-| [Portfolio](../../apps/presentation/dashboard/src/data/fixtures/edgebench-research-history.json) | `b876dd7660e0aab19db717f60e86865494a74b8fa27b42a5a67ee295ef524397` | 104,922 |
-| [Graph](../../apps/presentation/dashboard/src/data/fixtures/edgebench-graph-checkpoint-history.json) | `b105de360ed7d015ae5d7bf96b545879e12507b1fc97eaeb5fb6fa2c0bbc00ab` | 200,333 |
-| [Ad placement](../../apps/presentation/dashboard/src/data/fixtures/edgebench-ad-checkpoint-history.json) | `de04b679e9f382b650e891e5c7dd7146bc690500435c511f107c9d24da4f4efa` | 145,296 |
+| [Portfolio](../../deprecated/dashboard/src/data/fixtures/edgebench-research-history.json) | `b876dd7660e0aab19db717f60e86865494a74b8fa27b42a5a67ee295ef524397` | 104,922 |
+| [Graph](../../deprecated/dashboard/src/data/fixtures/edgebench-graph-checkpoint-history.json) | `b105de360ed7d015ae5d7bf96b545879e12507b1fc97eaeb5fb6fa2c0bbc00ab` | 200,333 |
+| [Ad placement](../../deprecated/dashboard/src/data/fixtures/edgebench-ad-checkpoint-history.json) | `de04b679e9f382b650e891e5c7dd7146bc690500435c511f107c9d24da4f4efa` | 145,296 |
 
 Six native restore receipts bind the selected point identities and destination
 runs with `work_started=true`. Their corresponding runtime receipts match the
@@ -457,9 +457,9 @@ coverage, interrupted reads/downloads and retry, Goal isolation and
 desktop/narrow layouts without dispatching an Agent:
 
 ```sh
-node --experimental-strip-types --test apps/presentation/dashboard/src/features/personal-workspace/research-record-search.test.mjs apps/presentation/dashboard/src/features/personal-workspace/research-record-versions.test.mjs
-node --experimental-strip-types --test apps/presentation/dashboard/src/features/personal-workspace/research-record-export.test.mjs apps/presentation/dashboard/src/features/personal-workspace/research-record-report.test.mjs
-node --experimental-strip-types --test apps/presentation/dashboard/src/features/personal-workspace/research-comparison-export.test.mjs
+node --experimental-strip-types --test deprecated/dashboard/src/features/personal-workspace/research-record-search.test.mjs deprecated/dashboard/src/features/personal-workspace/research-record-versions.test.mjs
+node --experimental-strip-types --test deprecated/dashboard/src/features/personal-workspace/research-record-export.test.mjs deprecated/dashboard/src/features/personal-workspace/research-record-report.test.mjs
+node --experimental-strip-types --test deprecated/dashboard/src/features/personal-workspace/research-comparison-export.test.mjs
 LOOPX_PERSONAL_WORKSPACE_PACKAGED=1 LOOPX_PERSONAL_WORKSPACE_SCENARIO=research-record-search node examples/personal-workspace-browser-smoke.mjs
 LOOPX_DASHBOARD_COVERAGE=1 LOOPX_PERSONAL_WORKSPACE_SCENARIO=research-record-search node examples/personal-workspace-browser-smoke.mjs
 ```

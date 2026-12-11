@@ -185,8 +185,8 @@ frontend entry points.
 
 From a source checkout with test extras and both root and Dashboard npm
 dependencies installed, build the Chat bundle with
-`npm --prefix apps/presentation/dashboard run build`, install Chromium with
-`npm --prefix apps/presentation/dashboard exec playwright install chromium`,
+`npm --prefix deprecated/dashboard run build`, install Chromium with
+`npm --prefix deprecated/dashboard exec playwright install chromium`,
 and run `node examples/zcode-persistent-browser-smoke.mjs`.
 The runner explicitly selects the Chinese browser locale used by its control
 selectors and checks the rendered language, independent of the host locale.

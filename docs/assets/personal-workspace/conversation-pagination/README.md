@@ -13,10 +13,10 @@ conversation, credentials, live Goal, provider or model is used.
   horizontal overflow. The original long body is checked in the DOM, not inferred
   from this tail screenshot.
 
-Reproduce after `npm run build:chat` in `apps/presentation/dashboard`:
+Reproduce after `npm run build:chat` in `deprecated/dashboard`:
 
 ```sh
-node apps/presentation/dashboard/smoke/conversation-return-browser-smoke.mjs --pagination-only
+node deprecated/dashboard/smoke/conversation-return-browser-smoke.mjs --pagination-only
 ```
 
 The scoped scenario checks unchanged stored bytes and zero Turns after observation.
@@ -45,7 +45,7 @@ They are a separate scenario from the pagination captures above.
   excerpt remain readable at 390×844 without horizontal overflow.
 - `reply-english-narrow.png`: the same source and collapsed reader in English.
 
-Run `node apps/presentation/dashboard/smoke/conversation-reply-browser-smoke.mjs`
+Run `node deprecated/dashboard/smoke/conversation-reply-browser-smoke.mjs`
 after building Chat. `LOOPX_CHAT_FIXTURE_BACKEND_ROOT` selects an exact baseline
 checkout with its separately built assets. The same original-body oracle fails
 on the pre-change baseline and passes here; `LOOPX_REPLY_BEFORE=1` captures the
