@@ -104,6 +104,13 @@ def recovery_cli_actions(
                 f"{command_prefix} todo claim {scope}{lifecycle_actor_args} --claimed-by {writer} --thin",
                 inspect_lease,
             ])
+        if proof.get("unclaimed_original_active_lease") is True and lifecycle_actor_args:
+            writer = shlex.quote(str(proof["current_owner"]))
+            actions.extend([
+                "The binding Todo records no claim holder while the active task lease already belongs to the original Agent. Run the thin managed claim below to record that claim holder; it must leave the lease unchanged, so reuse the inspected lease key and version for the closeout.",
+                f"{command_prefix} todo claim {scope}{lifecycle_actor_args} --claimed-by {writer} --thin",
+                inspect_lease,
+            ])
         actions.extend([
             "Use the active control-writer proof for the original Agent. Hold if authorized ownership cannot be verified.",
             f"{closeout} --dry-run",
