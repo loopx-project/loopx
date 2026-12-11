@@ -1,7 +1,8 @@
 import { isDeepStrictEqual } from "node:util";
-import type { JsonObject, JsonValue } from "../effect_program.ts";
 import { EffectRuntimeRequestError } from "../effect_runtime_errors.ts";
-import { jsonObject, requireJsonObject } from "../runtime_decode.ts";
+import { type JsonObject, jsonObject, requireJsonObject } from "../runtime_decode.ts";
+
+type JsonValue = unknown;
 import {
   normalizeHeartbeatReplanObligationId,
   normalizeHeartbeatTodoId,
@@ -23,6 +24,17 @@ function conflictError(message: string): EffectRuntimeRequestError {
 function trimmedString(value: unknown): string {
   if (value === null || value === undefined) return "";
   return String(value).trim();
+}
+
+function buildDetailsPatch(baseDetails: JsonObject, nextDetails: JsonObject): JsonObject {
+  const set: JsonObject = {};
+  for (const [key, entry] of Object.entries(nextDetails)) {
+    if (!Object.hasOwn(baseDetails, key) || !isDeepStrictEqual(entry, baseDetails[key])) {
+      set[key] = entry;
+    }
+  }
+  const removals = Object.keys(baseDetails).filter((key) => !Object.hasOwn(nextDetails, key));
+  return { set, delete: removals };
 }
 
 export function projectHeartbeatReceiptView(value: unknown): JsonObject {
@@ -217,7 +229,11 @@ export function planTurnHeartbeatSettlementBind(value: unknown): JsonObject {
   if (spendSource !== null) {
     details.quota_spend_source = spendSource as JsonValue;
   }
-  return { unchanged: false, details };
+  return {
+    unchanged: false,
+    details,
+    details_patch: buildDetailsPatch(preservedDetails, details),
+  };
 }
 
 export function planPendingActionSelectionRetention(value: unknown): JsonObject {
@@ -235,17 +251,19 @@ export function planPendingActionSelectionRetention(value: unknown): JsonObject 
   ) {
     return { unchanged: true };
   }
+  const retainedDetails: JsonObject = {
+    ...effectiveDetails,
+    pending_action_selection_todo_id: normalizedTodoId,
+    pending_action_selection_state: "deferred",
+    pending_action_selection_reason: normalizedReason,
+    settlement_effect_id: "",
+    todo_id: "",
+    replan_obligation_id: "",
+  };
   return {
     unchanged: false,
-    details: {
-      ...effectiveDetails,
-      pending_action_selection_todo_id: normalizedTodoId,
-      pending_action_selection_state: "deferred",
-      pending_action_selection_reason: normalizedReason,
-      settlement_effect_id: "",
-      todo_id: "",
-      replan_obligation_id: "",
-    },
+    details: retainedDetails,
+    details_patch: buildDetailsPatch(effectiveDetails, retainedDetails),
   };
 }
 
@@ -326,17 +344,26 @@ export function planIdentitylessReceiptUpgrade(value: unknown): JsonObject {
         effectiveIndex,
       );
       if (repairedDetails !== null) {
-        return { action: "repair", details: repairedDetails };
+        return {
+          action: "repair",
+          details: repairedDetails,
+          details_patch: buildDetailsPatch(effectiveDetails, repairedDetails),
+        };
       }
       return { action: "replay" };
     }
   }
 
+  const upgradeBase: JsonObject = { ...effectiveDetails, ...incomingDetails };
   const correctedDetails = mergeSemanticReplanGuardDetailsCore(effectiveDetails, incomingDetails);
   correctedDetails.turn_instance_id = turnInstanceId;
   correctedDetails.todo_id = normalizedTodoId;
   correctedDetails.replan_obligation_id = normalizedReplanId ?? "";
   correctedDetails.settlement_effect_id = normalizedEffectId;
   correctedDetails.settlement_receipt_revision = "identity_upgrade";
-  return { action: "upgrade", details: correctedDetails };
+  return {
+    action: "upgrade",
+    details: correctedDetails,
+    details_patch: buildDetailsPatch(upgradeBase, correctedDetails),
+  };
 }

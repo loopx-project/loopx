@@ -176,3 +176,42 @@ test("heartbeat receipt policy projects view and plans bind/retain/upgrade deter
     /conflicts with the requested successor obligation/,
   );
 });
+
+test("details_patch omits untouched metadata so host keeps full scalar fidelity", () => {
+  const retained = planPendingActionSelectionRetention({
+    todo_id: "todo_abc",
+    reason: "gate_wait",
+    effective_details: {
+      custom_meta: "keep-me",
+      custom_num: 42,
+    },
+  });
+  const retPatch = retained.details_patch as { set: Record<string, unknown>; delete: string[] };
+  assert.equal("custom_meta" in retPatch.set, false);
+  assert.equal("custom_num" in retPatch.set, false);
+  assert.equal(retPatch.set.pending_action_selection_todo_id, "todo_abc");
+  assert.deepEqual(retPatch.delete, []);
+
+  const upgraded = planIdentitylessReceiptUpgrade({
+    effective: {
+      event_id: "ev-1",
+      details: {
+        custom_meta: "keep-me",
+        semantic_replan_obligation_id: OBLIGATION_A,
+        semantic_replan_capability_id: "github-pr",
+      },
+    },
+    matching: [],
+    effective_index: -1,
+    incoming_details: { semantic_replan_obligation_id: "" },
+    turn_instance_id: "2026-12-10T16:00:00Z",
+    todo_id: "todo_new",
+    settlement_effect_id: "eff-new",
+    existing_binding: null,
+    expected_binding: { binding_kind: "todo", binding_id: "todo_new", effect_id: "eff-new" },
+  });
+  const upPatch = upgraded.details_patch as { set: Record<string, unknown>; delete: string[] };
+  assert.equal("custom_meta" in upPatch.set, false);
+  assert.equal(upPatch.set.settlement_effect_id, "eff-new");
+  assert.ok(upPatch.delete.includes("semantic_replan_capability_id"));
+});

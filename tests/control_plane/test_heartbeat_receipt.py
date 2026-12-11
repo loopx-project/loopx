@@ -1934,3 +1934,71 @@ def test_cli_rotated_stop_condition_utf16_boundary_matches_ts_owner(
             assert failed_cli["state"] == "blocked_health"
             assert log_path.read_bytes() == before
             assert len(load_rollout_events(log_path)) == 2
+
+
+def test_retain_and_identity_upgrade_preserve_large_integer_receipt_metadata(
+    tmp_path: Path,
+) -> None:
+    runtime = tmp_path / "runtime"
+    log_path = rollout_event_log_path(runtime, GOAL_ID)
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    exact_int = 9007199254740993  # > 2**53; JS Number rounds this to 9007199254740992
+    initial = build_rollout_event(
+        goal_id=GOAL_ID,
+        event_kind="quota_should_run",
+        agent_id=AGENT_ID,
+        run_id=TURN_ID,
+        status="turn_admitted",
+        summary="identity-less guard",
+        details={
+            "turn_instance_id": TURN_ID,
+            "settlement_effect_id": "",
+            "todo_id": "",
+            "custom_bigint_meta": exact_int,
+        },
+    )
+    append_rollout_event(log_path, initial)
+
+    retained, changed_ret = retain_pending_heartbeat_action_selection(
+        runtime,
+        goal_id=GOAL_ID,
+        agent_id=AGENT_ID,
+        turn_instance_id=TURN_ID,
+        todo_id=TODO_ID,
+        reason="defer_gate",
+    )
+    assert changed_ret is True
+    assert retained["details"]["custom_bigint_meta"] == exact_int
+
+    upgraded, changed_up = upgrade_identityless_heartbeat_receipt(
+        runtime,
+        goal_id=GOAL_ID,
+        agent_id=AGENT_ID,
+        turn_instance_id=TURN_ID,
+        todo_id=TODO_ID,
+        settlement_effect_id=EFFECT_ID,
+        status="turn_run_once",
+        summary="upgrade guard",
+        details={"settlement_receipt_revision": "identity_upgrade"},
+    )
+    assert changed_up is True
+    assert upgraded["details"]["custom_bigint_meta"] == exact_int
+    assert upgraded["details"]["settlement_effect_id"] == EFFECT_ID
+
+    replayed, changed_replay = upgrade_identityless_heartbeat_receipt(
+        runtime,
+        goal_id=GOAL_ID,
+        agent_id=AGENT_ID,
+        turn_instance_id=TURN_ID,
+        todo_id=TODO_ID,
+        settlement_effect_id=EFFECT_ID,
+        status="turn_run_once",
+        summary="upgrade guard",
+        details={"settlement_receipt_revision": "identity_upgrade"},
+    )
+    assert changed_replay is False
+    assert replayed["event_id"] == upgraded["event_id"]
+
+    persisted = load_rollout_events(log_path)
+    assert len(persisted) == 3
+    assert persisted[-1]["details"]["custom_bigint_meta"] == exact_int

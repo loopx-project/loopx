@@ -340,6 +340,33 @@ def _call_receipt_policy(handler: str, params: dict[str, object]) -> dict[str, o
     return result
 
 
+def _apply_receipt_details_patch(
+    base_details: Mapping[str, object],
+    plan: Mapping[str, object],
+    *,
+    incoming_details: Mapping[str, object] | None = None,
+) -> dict[str, object]:
+    """Apply TS field-level updates/deletes onto Python's lossless scalar metadata."""
+    patch = plan.get("details_patch")
+    if not isinstance(patch, Mapping):
+        raw_details = plan.get("details")
+        if not isinstance(raw_details, Mapping):
+            raise TypeError("TypeScript heartbeat receipt plan details missing")
+        return dict(raw_details)
+    merged = dict(base_details)
+    if incoming_details is not None:
+        merged.update(incoming_details)
+    raw_deletes = patch.get("delete")
+    if isinstance(raw_deletes, (list, tuple)):
+        for key in raw_deletes:
+            if isinstance(key, str):
+                merged.pop(key, None)
+    raw_updates = patch.get("set")
+    if isinstance(raw_updates, Mapping):
+        merged.update(raw_updates)
+    return merged
+
+
 def ensure_turn_heartbeat_settlement_receipt(
     runtime_root: Path,
     identity: SettlementIdentity,
@@ -425,9 +452,7 @@ def ensure_turn_heartbeat_settlement_receipt(
         })
         if plan.get("unchanged") is True and effective is not None:
             return effective
-        details = plan.get("details")
-        if not isinstance(details, dict):
-            raise TypeError("TypeScript heartbeat bind plan details missing")
+        details = _apply_receipt_details_patch(effective_details, plan)
         source_event_id = str(effective.get("event_id") or "").strip() if effective is not None else ""
         receipt = build_rollout_event(
             goal_id=identity.goal_id, event_kind="quota_should_run", goal_ref=goal_ref,
@@ -465,19 +490,21 @@ def retain_pending_heartbeat_action_selection(
         if binding is not None:
             raise HeartbeatReceiptIdentityConflictError("a settled heartbeat Turn cannot retain a different pending selection")
         details_value = effective.get("details")
+        effective_details_map = dict(details_value) if isinstance(details_value, Mapping) else {}
         plan = _call_receipt_policy("quota.heartbeat_receipt.plan_retain", {
             "todo_id": todo_id,
             "reason": reason,
-            "effective_details": dict(details_value) if isinstance(details_value, Mapping) else {},
+            "effective_details": effective_details_map,
         })
         if plan.get("unchanged") is True:
             return effective, False
+        retained_details = _apply_receipt_details_patch(effective_details_map, plan)
         source_event_id = str(effective.get("event_id") or "").strip() or None
         retained = build_rollout_event(
             goal_id=goal_id, event_kind="quota_should_run", goal_ref=goal_ref, agent_id=agent_id,
             run_id=turn_instance_id, status="action_selection_deferred",
             summary=f"heartbeat explicit action selection retained without settlement binding for turn={turn_instance_id}",
-            source_event_id=source_event_id, caused_by=source_event_id, details=dict(plan["details"]),
+            source_event_id=source_event_id, caused_by=source_event_id, details=retained_details,
         )
         _append_rollout_event_line(log_path, retained)
         return retained, True
@@ -527,11 +554,14 @@ def upgrade_identityless_heartbeat_receipt(
         if effective is None:
             raise ValueError("identity-less heartbeat receipt is missing; rerun the original guard")
         effective_index = next((i for i, ev in enumerate(matching) if ev is effective), -1)
+        raw_eff_details = effective.get("details")
+        eff_details_map = dict(raw_eff_details) if isinstance(raw_eff_details, Mapping) else {}
+        incoming_details_map = dict(details)
         plan = _call_receipt_policy("quota.heartbeat_receipt.plan_upgrade", {
             "effective": dict(effective),
             "matching": [dict(ev) for ev in matching],
             "effective_index": effective_index,
-            "incoming_details": dict(details),
+            "incoming_details": incoming_details_map,
             "turn_instance_id": turn_instance_id,
             "todo_id": normalized_todo_id,
             "replan_obligation_id": normalized_replan_id,
@@ -553,14 +583,19 @@ def upgrade_identityless_heartbeat_receipt(
         if action == "repair":
             repaired = append_repaired_identity_upgrade_receipt(
                 log_path, goal_id=goal_id, agent_id=agent_id, turn_instance_id=turn_instance_id,
-                effective=effective, repaired_details=dict(plan["details"]), goal_ref=goal_ref,
+                effective=effective,
+                repaired_details=_apply_receipt_details_patch(eff_details_map, plan),
+                goal_ref=goal_ref,
             )
             return repaired, True
         source_event_id = str(effective.get("event_id") or "").strip() or None
+        upgraded_details = _apply_receipt_details_patch(
+            eff_details_map, plan, incoming_details=incoming_details_map
+        )
         corrected = build_rollout_event(
             goal_id=goal_id, event_kind="quota_should_run", goal_ref=goal_ref, agent_id=agent_id,
             todo_id=normalized_todo_id or None, run_id=turn_instance_id, status=status, summary=summary,
-            source_event_id=source_event_id, caused_by=source_event_id, details=dict(plan["details"]),
+            source_event_id=source_event_id, caused_by=source_event_id, details=upgraded_details,
         )
         _append_rollout_event_line(log_path, corrected)
         return corrected, True
