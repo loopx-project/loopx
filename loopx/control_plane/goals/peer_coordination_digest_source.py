@@ -29,6 +29,12 @@ PEER_COORDINATION_DIGEST_PROJECTION_SCHEMA = "peer_coordination_digest_projectio
 PEER_COORDINATION_DIGEST_SCHEMA = "peer_digest_v0"
 PEER_COORDINATION_CURSOR_SCHEMA = "peer_coordination_cursor_v0"
 PEER_COORDINATION_DIGEST_DISABLE_ENV = "LOOPX_PEER_COORDINATION_DIGEST"
+SHARED_GOAL_SIBLING_PEER_WORK_SCHEMA = "shared_goal_sibling_peer_work_v0"
+SHARED_GOAL_SIBLING_PEER_WORK_MAX_ITEMS = 4
+SHARED_GOAL_SIBLING_PEER_WORK_MAX_TITLE_CHARS = 80
+SHARED_GOAL_SIBLING_PEER_WORK_MAX_BYTES = 600
+_PRIORITY_RANK = {"P0": 0, "P1": 1, "P2": 2, "P3": 3, "P4": 4}
+_ABSOLUTE_PATH_RE = re.compile(r"(?<!\w)(?:/[A-Za-z0-9._-]+){2,}")
 
 _SAFE_SEGMENT_RE = re.compile(r"^[^\\/\s]+$")
 _DISABLED_TOKENS = frozenset({"0", "false", "off", "disabled", "no"})
@@ -945,3 +951,246 @@ def maybe_commit_captured_peer_coordination_cursor(
         displayed_opportunity_ids=displayed_opportunity_ids_from_digest(digest),
         turn_instance_id=turn_id,
     )
+
+
+def _registered_goal_peer_ids(registry_goal: Mapping[str, Any]) -> list[str]:
+    seen: set[str] = set()
+    agents: list[str] = []
+    for candidate in (registry_goal.get("agents"), registry_goal.get("registered_agents")):
+        if isinstance(candidate, Mapping):
+            raw_ids: Sequence[Any] = list(candidate.keys())
+        elif isinstance(candidate, Sequence) and not isinstance(candidate, (str, bytes)):
+            raw_ids = candidate
+        else:
+            continue
+        for entry in raw_ids:
+            raw_id = entry.get("agent_id") or entry.get("id") if isinstance(entry, Mapping) else entry
+            normalized = normalize_todo_claimed_by(raw_id)
+            if normalized and normalized not in seen:
+                seen.add(normalized)
+                agents.append(normalized)
+    single = normalize_todo_claimed_by(registry_goal.get("agent_id"))
+    if single and single not in seen:
+        seen.add(single)
+        agents.append(single)
+    return agents
+
+
+def _compact_public_title(raw_text: Any, *, max_chars: int) -> str:
+    cleaned = " ".join(str(raw_text or "").split())
+    cleaned = _ABSOLUTE_PATH_RE.sub("<path>", cleaned)
+    if len(cleaned) <= max_chars:
+        return cleaned
+    return cleaned[: max(1, max_chars - 1)].rstrip() + "…"
+
+
+def _active_lease_todo_ids(
+    *,
+    goal_id: str,
+    runtime_root: Path,
+) -> set[str]:
+    try:
+        raw_source = effect_runtime_result(
+            "goal.shared_goal_work_source.read",
+            {"goal_id": goal_id, "runtime_root": str(runtime_root)},
+        )
+    except (EffectRuntimeRejected, OSError, ValueError, FileNotFoundError):
+        return set()
+    if not isinstance(raw_source, Mapping) or raw_source.get("ok") is not True:
+        return set()
+    active_ids: set[str] = set()
+    for item in raw_source.get("items") or ():
+        if not isinstance(item, Mapping):
+            continue
+        lease = item.get("lease")
+        if isinstance(lease, Mapping) and lease.get("status") == "active":
+            tid = str(item.get("todo_id") or "").strip()
+            if tid:
+                active_ids.add(tid)
+    return active_ids
+
+
+def project_shared_goal_sibling_peer_work(
+    *,
+    registry_path: Path,
+    runtime_root: Path,
+    goal_id: str,
+    agent_id: str,
+    max_items: int = SHARED_GOAL_SIBLING_PEER_WORK_MAX_ITEMS,
+    max_title_chars: int = SHARED_GOAL_SIBLING_PEER_WORK_MAX_TITLE_CHARS,
+) -> dict[str, Any] | None:
+    """Build a strictly O(1)-bounded read-only snapshot of sibling-claimed open Todos.
+
+    Returns ``None`` (0 bytes overhead) for single-agent Goals or when no sibling peer
+    holds an open claimed agent Todo. Ranks active-leased and highest-priority sibling
+    work first so packet size stays constant regardless of total peer count.
+    """
+    normalized_goal_id = str(goal_id or "").strip()
+    normalized_agent_id = normalize_todo_claimed_by(agent_id)
+    if not normalized_goal_id or not normalized_agent_id or max_items <= 0:
+        return None
+    try:
+        from ...history import load_registry
+        from ..todos.list_readback import list_goal_todos
+
+        registry = load_registry(registry_path)
+    except (OSError, ValueError):
+        return None
+    raw_goals = registry.get("goals") if isinstance(registry, Mapping) else None
+    registry_goal = (
+        next(
+            (
+                item
+                for item in raw_goals
+                if isinstance(item, Mapping) and str(item.get("id") or "").strip() == normalized_goal_id
+            ),
+            None,
+        )
+        if isinstance(raw_goals, Sequence) and not isinstance(raw_goals, (str, bytes))
+        else None
+    )
+    if not isinstance(registry_goal, Mapping):
+        return None
+    registered_agents = _registered_goal_peer_ids(registry_goal)
+    if len(registered_agents) < 2 or normalized_agent_id not in registered_agents:
+        return None
+    try:
+        listed = list_goal_todos(
+            registry_path=registry_path,
+            runtime_root_arg=str(runtime_root),
+            goal_id=normalized_goal_id,
+            role="agent",
+            status="open",
+        )
+    except (OSError, ValueError):
+        return None
+    raw_todos = listed.get("todos") if isinstance(listed, Mapping) else None
+    if not isinstance(raw_todos, Sequence):
+        return None
+    leased_ids = _active_lease_todo_ids(goal_id=normalized_goal_id, runtime_root=runtime_root)
+    candidates: list[dict[str, Any]] = []
+    sibling_peers_with_work: set[str] = set()
+    for row in raw_todos:
+        if not isinstance(row, Mapping):
+            continue
+        if row.get("status") != "open" or row.get("done") is True:
+            continue
+        owner = normalize_todo_claimed_by(row.get("claimed_by"))
+        if not owner or owner == normalized_agent_id:
+            continue
+        todo_id = str(row.get("todo_id") or "").strip()
+        if not todo_id:
+            continue
+        sibling_peers_with_work.add(owner)
+        priority = str(row.get("priority") or "P2").strip().upper()
+        candidates.append(
+            {
+                "todo_id": todo_id,
+                "priority": priority if priority in _PRIORITY_RANK else "P2",
+                "claimed_by": owner,
+                "lease_active": todo_id in leased_ids,
+                "updated_at": str(row.get("updated_at") or ""),
+                "title": _compact_public_title(
+                    row.get("title") or row.get("text") or "",
+                    max_chars=max(16, int(max_title_chars)),
+                ),
+            }
+        )
+    if not candidates:
+        return None
+    candidates.sort(
+        key=lambda item: (
+            not item["lease_active"],
+            _PRIORITY_RANK.get(item["priority"], 99),
+            item["todo_id"],
+        )
+    )
+    selected = [
+        {
+            "todo_id": item["todo_id"],
+            "priority": item["priority"],
+            "claimed_by": item["claimed_by"],
+            "lease_active": item["lease_active"],
+            "title": item["title"],
+        }
+        for item in candidates[:max_items]
+    ]
+    return {
+        "schema_version": SHARED_GOAL_SIBLING_PEER_WORK_SCHEMA,
+        "goal_id": normalized_goal_id,
+        "agent_id": normalized_agent_id,
+        "read_only": True,
+        "grants_authority": False,
+        "sibling_peer_count": len(sibling_peers_with_work),
+        "total_sibling_open_todos": len(candidates),
+        "items": selected,
+        "omitted_count": max(0, len(candidates) - len(selected)),
+    }
+
+
+def format_shared_goal_sibling_peer_work_guidance(
+    projection: Mapping[str, Any] | None,
+    *,
+    max_bytes: int = SHARED_GOAL_SIBLING_PEER_WORK_MAX_BYTES,
+) -> str:
+    """Render a strictly byte-bounded sibling-peer ownership block with pull-on-demand hint."""
+    if not isinstance(projection, Mapping) or max_bytes < 160:
+        return ""
+    items = projection.get("items")
+    if not isinstance(items, Sequence) or not items:
+        return ""
+    goal_id = str(projection.get("goal_id") or "").strip()
+    total_open = int(projection.get("total_sibling_open_todos") or len(items))
+    peer_count = int(projection.get("sibling_peer_count") or 1)
+    header = (
+        "Shared-Goal sibling peers own open Todos (read-only; avoid duplicating sibling-claimed "
+        "work—coordinate via Todo notes/handoff):"
+    )
+
+    def _footer(omitted: int) -> str:
+        if omitted <= 0:
+            return ""
+        inspect_hint = (
+            f"; inspect via `loopx todo list --goal-id {goal_id} --role agent --status open`"
+            if goal_id
+            else ""
+        )
+        return f"- (+{omitted} more across {peer_count} peers{inspect_hint})"
+
+    lines: list[str] = [header]
+    included = 0
+    for row in items:
+        if not isinstance(row, Mapping):
+            continue
+        todo_id = str(row.get("todo_id") or "").strip()
+        owner = str(row.get("claimed_by") or "").strip()
+        priority = str(row.get("priority") or "P2").strip()
+        title = str(row.get("title") or "").strip()
+        if not todo_id or not owner:
+            continue
+        lease_tag = " leased" if row.get("lease_active") is True else ""
+        bullet = f"- `{todo_id}` [{priority}] {owner}{lease_tag}: {title}"
+        remaining = max(0, total_open - (included + 1))
+        candidate_lines = [*lines, bullet]
+        foot = _footer(remaining)
+        if foot:
+            candidate_lines.append(foot)
+        if len("\n".join(candidate_lines).encode("utf-8")) > max_bytes:
+            break
+        lines.append(bullet)
+        included += 1
+    final_omitted = max(0, total_open - included)
+    foot = _footer(final_omitted)
+    if foot:
+        if len("\n".join([*lines, foot]).encode("utf-8")) <= max_bytes:
+            lines.append(foot)
+        else:
+            short_foot = f"- (+{final_omitted} more across {peer_count} peers)"
+            if len("\n".join([*lines, short_foot]).encode("utf-8")) <= max_bytes:
+                lines.append(short_foot)
+    rendered = "\n".join(lines)
+    if len(rendered.encode("utf-8")) <= max_bytes:
+        return rendered
+    # Defensive hard byte ceiling.
+    encoded = rendered.encode("utf-8")[: max_bytes - 3]
+    return encoded.decode("utf-8", errors="ignore").rstrip() + "..."

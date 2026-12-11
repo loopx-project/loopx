@@ -284,6 +284,7 @@ def format_mention_steering_message(
     goal_id: str,
     agent_id: str,
     agent_scoped: bool,
+    sibling_peer_work_guidance: str | None = None,
 ) -> str:
     """Convert one authorized-route Lark @mention into a native steering message."""
     message_id = str(item["message_id"])
@@ -329,9 +330,33 @@ def format_mention_steering_message(
     ]
     if attachments > 0:
         lines.append(f"- Attachments: {attachments}")
+    if isinstance(sibling_peer_work_guidance, str) and sibling_peer_work_guidance.strip():
+        lines.append(sibling_peer_work_guidance.strip())
     if content:
         lines.append(content)
     return "\n".join(lines)
+
+
+def _sibling_peer_work_guidance(
+    *,
+    registry_path: Path,
+    runtime_root: Path,
+    goal_id: str,
+    agent_id: str,
+) -> str | None:
+    from ...control_plane.goals.peer_coordination_digest_source import (
+        format_shared_goal_sibling_peer_work_guidance,
+        project_shared_goal_sibling_peer_work,
+    )
+
+    projection = project_shared_goal_sibling_peer_work(
+        registry_path=registry_path,
+        runtime_root=runtime_root,
+        goal_id=goal_id,
+        agent_id=agent_id,
+    )
+    rendered = format_shared_goal_sibling_peer_work_guidance(projection)
+    return rendered or None
 
 
 def _resolve_route_inbox(
@@ -557,6 +582,12 @@ def steer_running_inbox(
                 goal_id=str(actor["goal_id"]),
                 agent_id=str(actor["agent_id"]),
                 agent_scoped=agent_scoped,
+                sibling_peer_work_guidance=_sibling_peer_work_guidance(
+                    registry_path=registry,
+                    runtime_root=runtime,
+                    goal_id=str(actor["goal_id"]),
+                    agent_id=str(actor["agent_id"]),
+                ),
             )
             adapter_map = getattr(service.controller, "adapters", None)
             live_adapter = adapter_map.get(sid) if isinstance(adapter_map, Mapping) else None
@@ -762,6 +793,12 @@ def deliver_idle_mention(
             goal_id=str(actor["goal_id"]),
             agent_id=str(actor["agent_id"]),
             agent_scoped=agent_scoped,
+            sibling_peer_work_guidance=_sibling_peer_work_guidance(
+                registry_path=registry,
+                runtime_root=runtime,
+                goal_id=str(actor["goal_id"]),
+                agent_id=str(actor["agent_id"]),
+            ),
         )
         try:
             turn, created = service.controller.enqueue_turn(
