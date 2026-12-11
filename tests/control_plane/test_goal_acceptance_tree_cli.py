@@ -1469,3 +1469,94 @@ def test_v2_suite_discovery_preserves_distinct_relative_paths_on_short_id_collis
         "suites/test_parser_tree.py",
     ]
     assert [s["id"] for s in suites2] == ["a", "other", "parser"]
+
+
+def test_status_projects_acceptance_tree_and_owner_gate_on_tree_only_goal(tmp_path: Path) -> None:
+    """`loopx status` must inline `acceptance_tree` on cold-start AcceptanceTree-only Goals (without legacy criteria/outcomes) while keeping unconfigured Goals `{}` quiet."""
+    repo_root = Path(__file__).resolve().parents[2]
+    home = tmp_path / "home"
+    home.mkdir()
+    reg = tmp_path / "registry.json"
+    rt = tmp_path / "runtime"
+    goal_a = tmp_path / "goal_tree"
+    goal_b = tmp_path / "goal_plain"
+    goal_a.mkdir()
+    goal_b.mkdir()
+    base_opts = ("--registry", str(reg), "--runtime-root", str(rt))
+
+    code, _ = _run_cli(
+        repo_root, home, *base_opts, "bootstrap",
+        "--goal-id", "tree-first-screen", "--project", str(goal_a),
+        "--objective", "Maximize multi-hop recall under P99 <= 15ms and RSS <= 256MB",
+    )
+    assert code == 0
+    code, _ = _run_cli(
+        repo_root, home, *base_opts, "register-agent",
+        "--goal-id", "tree-first-screen", "--agent-id", "solver", "--execute",
+    )
+    assert code == 0
+    code, _ = _run_cli(
+        repo_root, home, *base_opts, "bootstrap",
+        "--goal-id", "plain-legacy-goal", "--project", str(goal_b),
+        "--objective", "Plain maintenance goal without acceptance tree",
+    )
+    assert code == 0
+
+    code, inspected = _run_cli(repo_root, home, *base_opts, "goal-acceptance", "inspect", "--goal-id", "tree-first-screen")
+    assert code == 0, inspected
+
+    boot_doc = tmp_path / "boot.json"
+    boot_doc.write_text(
+        json.dumps(
+            {
+                "gates": [
+                    {"id": "gate.p99", "title": "P99 <= 15ms", "threshold": {"operator": "<=", "value": 15, "unit": "ms"}},
+                    {"id": "gate.rss", "title": "RSS <= 256MB", "threshold": {"operator": "<=", "value": 256, "unit": "MB"}},
+                ],
+                "metrics": [
+                    {"id": "metric.recall", "title": "Recall", "unit": "ratio", "higher_is_better": True, "primary": True},
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    code, booted = _run_cli(
+        repo_root, home, *base_opts, "goal-acceptance", "bootstrap-tree",
+        "--goal-id", "tree-first-screen",
+        "--expected-provider-revision", str(inspected["provider_revision"]),
+        "--operation-id", "op-fs-boot",
+        "--document", str(boot_doc), "--execute",
+    )
+    assert code == 0, booted
+
+    relax_doc = tmp_path / "relax.json"
+    relax_doc.write_text(
+        json.dumps(
+            {
+                "update_gates": [
+                    {"id": "gate.p99", "title": "P99 <= 25ms", "threshold": {"operator": "<=", "value": 25, "unit": "ms"}},
+                ],
+                "reason": "Relax latency gate",
+            }
+        ),
+        encoding="utf-8",
+    )
+    code, held = _run_cli(
+        repo_root, home, *base_opts, "goal-acceptance", "evolve-tree",
+        "--goal-id", "tree-first-screen", "--agent-id", "solver",
+        "--expected-provider-revision", str(booted["provider_revision"]),
+        "--operation-id", "op-fs-relax", "--document", str(relax_doc), "--execute",
+    )
+    assert code == 0, held
+    assert held["tree_evolution_status"] == "owner_gate_required"
+
+    code, status_payload = _run_cli(repo_root, home, *base_opts, "status")
+    assert code == 0, status_payload
+    goals = {row["id"]: row for row in status_payload["run_history"]["goals"]}  # type: ignore[index]
+    tree_obs = goals["tree-first-screen"]["acceptance_observation"]
+    assert "goal_acceptance_contract" in tree_obs
+    assert tree_obs["goal_acceptance_contract"]["acceptance_tree"]["capability_profile"]["first_screen_mode"] == "climbing_curve"
+    assert any(g.get("decision_scope") == "acceptance_tree:owner_gate" for g in tree_obs.get("guards", []))
+
+    plain_obs = goals["plain-legacy-goal"]["acceptance_observation"]
+    assert "goal_acceptance_contract" not in plain_obs

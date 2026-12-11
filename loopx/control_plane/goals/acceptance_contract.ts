@@ -85,6 +85,15 @@ export function clearedGoalAcceptance(revision: number, goalRef: WireExactGoalRe
 export function configuredGoalChecks(value: JsonObject | null | undefined): JsonObject | null {
   return value && value.enabled !== false && Array.isArray(value.criteria) ? value : null;
 }
+
+/** True when a projected `goal_acceptance_contract` carries any configured checks, outcomes, objective, or unified `acceptance_tree`. */
+export function hasGoalAcceptanceContent(value: JsonObject | null | undefined): boolean {
+  if (!value) return false;
+  if (configuredGoalChecks(value) !== null || Boolean(value.goal_objective) || Boolean(value.acceptance_tree)) return true;
+  const outcomes = value.outcome_requirements;
+  if (!outcomes || typeof outcomes !== "object" || Array.isArray(outcomes)) return Boolean(outcomes);
+  return Object.keys(outcomes).length > 0;
+}
 export type AcceptanceBindingState = "ready" | "unbound" | "stale";
 export interface AcceptanceTask extends JsonObject {
   todo_id: string;
