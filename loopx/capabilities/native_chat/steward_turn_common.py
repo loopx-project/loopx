@@ -624,6 +624,8 @@ def normalize_report_kernel_candidate(candidate: Mapping[str, object]) -> dict[s
     normalized["result_kind"] = "validated_completion"
     if normalized.get("delivery_batch_scale") == "multi_surface_or_implementation":
         normalized["delivery_batch_scale"] = "multi_surface"
+    if normalized.get("delivery_outcome") == "surface_only":
+        normalized["delivery_outcome"] = "outcome_progress"
     return normalized
 
 

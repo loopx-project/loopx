@@ -474,3 +474,34 @@ def test_report_and_scheduled_turns_install_non_preempting_inbox_projector(
     assert captured_projector_kwargs[0]["defer_material_review_preemption"] is True
     assert len(captured_turn_call_kwargs) == 1
     assert captured_turn_call_kwargs[0]["native_operator_inbox_urgency_projector"] is sentinel_projector
+
+
+def test_report_candidate_normalization_and_prompt_rules_reject_surface_only_settlement() -> None:
+    """Verified frozen reports normalize surface_only/empty delivery_outcome; prompt aligns with settlement_plan."""
+    from loopx.capabilities.native_chat.steward_turn_common import normalize_report_kernel_candidate
+    from loopx.control_plane.quota.execution_prompt_rules import build_structured_result_schema_rules
+
+    rules = build_structured_result_schema_rules(allow_completion=True, has_execution_profile=False)
+    assert "outcome_gap | outcome_progress | primary_goal_outcome (surface_only cannot settle)" in rules
+    assert "delivery_outcome (material results): surface_only" not in rules
+
+    normalized = normalize_report_kernel_candidate(
+        {
+            "result_kind": "validated_progress",
+            "delivery_outcome": "surface_only",
+            "delivery_batch_scale": "multi_surface_or_implementation",
+            "editorial_response": {"title": "Should be stripped"},
+        }
+    )
+    assert normalized["result_kind"] == "validated_completion"
+    assert normalized["delivery_outcome"] == "outcome_progress"
+    assert normalized["delivery_batch_scale"] == "multi_surface"
+    assert "editorial_response" not in normalized
+
+    omitted = normalize_report_kernel_candidate({"result_kind": "validated_progress"})
+    assert "delivery_outcome" not in omitted
+
+    preserved = normalize_report_kernel_candidate(
+        {"result_kind": "validated_completion", "delivery_outcome": "primary_goal_outcome"}
+    )
+    assert preserved["delivery_outcome"] == "primary_goal_outcome"

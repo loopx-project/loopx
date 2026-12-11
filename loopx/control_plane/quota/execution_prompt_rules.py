@@ -18,7 +18,10 @@ from ..goals.goal_vision import (
     GOAL_VISION_TOTAL_LIMIT,
 )
 from ..work_items.delivery_batch_scale import DELIVERY_BATCH_SCALE_CHOICES
-from ..work_items.delivery_outcome import DELIVERY_OUTCOME_CHOICES
+from ..work_items.delivery_outcome import (
+    DELIVERY_OUTCOME_CHOICES,
+    MATERIAL_DELIVERY_OUTCOMES,
+)
 from ..work_items.progress_result import (
     PROGRESS_OBSERVATION_SCHEMA_VERSION,
     ProgressResultClass,
@@ -331,6 +334,13 @@ def build_codex_material_result_instructions() -> tuple[str, ...]:
     )
 
 
+_SETTLEABLE_DELIVERY_OUTCOME_CHOICES: tuple[str, ...] = tuple(
+    choice
+    for choice in DELIVERY_OUTCOME_CHOICES
+    if choice in {item.value for item in MATERIAL_DELIVERY_OUTCOMES}
+)
+
+
 def build_structured_result_schema_rules(
     *, allow_completion: bool, has_execution_profile: bool, include_replan_rules: bool = True,
 ) -> str:
@@ -356,7 +366,7 @@ def build_structured_result_schema_rules(
         "- recommended_action: the bounded follow-up recommendation (<=1200 chars)\n"
         "- next_action: the concrete next step (<=1200 chars)\n"
         f"- delivery_batch_scale (material results): {' | '.join(DELIVERY_BATCH_SCALE_CHOICES)}\n"
-        f"- delivery_outcome (material results): {' | '.join(DELIVERY_OUTCOME_CHOICES)}\n"
+        f"- delivery_outcome (material results): {' | '.join(_SETTLEABLE_DELIVERY_OUTCOME_CHOICES)} (surface_only cannot settle)\n"
         "- vision_unchanged_reason: why a material result's goal path is unchanged "
         "(<=240 chars)\n"
         + replan_fields
