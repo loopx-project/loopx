@@ -1,5 +1,7 @@
+import { execFile } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import {
+  appendFile,
   chmod,
   mkdir,
   mkdtemp,
@@ -10,6 +12,8 @@ import {
 } from 'node:fs/promises'
 import { homedir, tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
+import { fileURLToPath, pathToFileURL } from 'node:url'
+import { promisify } from 'node:util'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent, AgentStatus } from '@deepseek-ai/dsh-agent'
@@ -32,7 +36,13 @@ import type { DriverDiagnosticsIo } from '../src/driver-diagnostics.ts'
 import {
   errorPauseFallbackFile,
   errorPauseFile,
+  errorPauseLogDirFile,
 } from '../src/driver-error-pause.ts'
+
+const execFileAsync = promisify(execFile)
+const DRIVER_MODULE_URL = pathToFileURL(
+  resolve(dirname(fileURLToPath(import.meta.url)), '../src/driver.ts'),
+).href
 
 const GOAL_ID = 'goal-diag-resume'
 const AGENT_ID = 'agent-diag-resume'
@@ -983,5 +993,167 @@ describe('DSH driver diagnostics and restart resume (#9299)', () => {
     expect(withoutInitiator).toHaveBeenCalledTimes(1)
     await disposeResume?.()
     await disposeMain?.()
+  })
+
+  it('keeps error pause independent of rolling diagnostics across >300 KiB growth, double rotation, and fresh child process restart', async () => {
+    const runChildColdResume = async (homeDir: string, sessionId: string): Promise<string[]> => {
+      const script = `
+        import { LoopXContinuationDriver } from ${JSON.stringify(DRIVER_MODULE_URL)};
+        const sessionId = ${JSON.stringify(sessionId)};
+        const home = ${JSON.stringify(homeDir)};
+        const session = {
+          id: sessionId,
+          header: { version: 0, id: sessionId, createdAt: 1, cwd: '/fixture/project', seedLength: 0 },
+          snapshotEvents: () => [
+            { type: 'user/message', seq: 1, time: 1, data: { id: 'm1', role: 'user', content: [{ type: 'text', text: 'Loaded loopx.' }], source: { kind: 'skill-invocation', name: 'loopx', form: 'instructions' } } },
+            { type: 'turn/end', seq: 2, time: 2, data: { turn: 0, reason: { kind: 'completed' } } },
+          ],
+          surface: { nodes: [] },
+        };
+        const resolved = [];
+        const runner = async (_file, args) => {
+          if (args.at(-1) === '--version') return { exitCode: 0, stdout: 'loopx 2.4.0\\n', stderr: '' };
+          if (args.includes('resolve-agent-thread')) {
+            return { exitCode: 0, stdout: JSON.stringify({ schema_version: 'loopx_thread_agent_binding_resolution_v0', ok: true, status: 'bound', host_surface: 'deepseek-harness-native', thread_id: sessionId, goal_id: 'g1', agent_id: 'a1', matches: [{ goal_id: 'g1', agent_id: 'a1' }] }), stderr: '' };
+          }
+          if (args.includes('goal-lifecycle')) {
+            return { exitCode: 0, stdout: JSON.stringify({ schema_version: 'loopx_goal_activation_transition_v1', goal_id: 'g1', ok: true, dry_run: true, execute: false, written: false, partial_write: false, before_state: 'active', after_state: 'stopped', changed: true, readback: { schema_version: 'loopx_goal_activation_readback_v1', status: 'not_executed', verified: false } }), stderr: '' };
+          }
+          throw new Error('unexpected args: ' + args.join(' '));
+        };
+        const driver = new LoopXContinuationDriver({ isLiveAgent: () => false, errorPauseHome: home, diagnosticHome: home, runner, retryDelaysMs: [0, 0] });
+        await driver.resumePersistedSessions(
+          {
+            async listSessions() { return [{ header: session.header, persisted: true }]; },
+            async inspectSession(_id, inspect) { return inspect(session); },
+          },
+          {
+            async resolveAgent(id) { resolved.push(String(id)); return { agent: { id, session } }; },
+          },
+          () => false,
+          new AbortController().signal,
+        );
+        await driver.dispose();
+        process.stdout.write(JSON.stringify(resolved));
+      `
+      const { stdout } = await execFileAsync(process.execPath, [
+        '--no-warnings',
+        '--experimental-transform-types',
+        '--input-type=module',
+        '-e',
+        script,
+      ])
+      return JSON.parse(stdout) as string[]
+    }
+
+    // Scenario 1: Primary AND secondary pause dirs both unwritable (0o500), logs dir writable.
+    // Dedicated non-rolling log-dir pause file persists independently of rolling diagnostics.
+    const home1 = await makeTempHome('dsh-p2-logdir-pause-')
+    const sess1 = makeTestAgent('sess-both-pause-dirs-blocked', {
+      events: [makeSkillInvocationEvent(1), makeTurnEndEvent(2, 'completed')],
+    })
+    const primaryDir1 = dirname(errorPauseFile(home1, sess1.session)!)
+    const fallbackDir1 = dirname(errorPauseFallbackFile(home1, sess1.session)!)
+    await mkdir(primaryDir1, { recursive: true })
+    await mkdir(fallbackDir1, { recursive: true })
+    await chmod(primaryDir1, 0o500)
+    await chmod(fallbackDir1, 0o500)
+    restoredModes.push({ path: primaryDir1, mode: 0o700 }, { path: fallbackDir1, mode: 0o700 })
+
+    const driver1 = new LoopXContinuationDriver({
+      isLiveAgent: () => true,
+      errorPauseHome: home1,
+      diagnosticHome: home1,
+      runner: makeRunner({ shouldRun: false }),
+      retryDelaysMs: [0, 0],
+    })
+    driver1.observeAgent(sess1.agent)
+    driver1.onAgentError(sess1.agent)
+    await driver1.dispose()
+
+    const logDirPausePath1 = errorPauseLogDirFile(home1, sess1.session)!
+    expect((await stat(logDirPausePath1)).isFile()).toBe(true)
+
+    // Append >320 KiB of ordinary diagnostics to the rolling log (past the old 256 KiB tail window).
+    const logPath1 = join(home1, 'logs', 'dsh-loopx-driver.jsonl')
+    const fillerLine = `${JSON.stringify({ time: new Date().toISOString(), sessionId: 'other-session', kind: 'observe', status: 'idle', pad: 'z'.repeat(1024) })}\n`
+    await appendFile(logPath1, fillerLine.repeat(320), 'utf8')
+    expect((await stat(logPath1)).size).toBeGreaterThan(300 * 1024)
+
+    await chmod(primaryDir1, 0o700)
+    await chmod(fallbackDir1, 0o700)
+
+    // Fresh separate OS process must still keep the session paused and call resolveAgent 0 times.
+    expect(await runChildColdResume(home1, 'sess-both-pause-dirs-blocked')).toEqual([])
+
+    // Scenario 2: Even when primary, secondary, AND logs/ dir are ALL 0o500 so ONLY a pre-existing
+    // dsh-loopx-driver.jsonl receives resume_pause_write_failed, growing >320 KiB AND rotating twice
+    // must STILL preserve the error pause in a fresh separate OS process!
+    const home2 = await makeTempHome('dsh-p2-diag-growth-rotate-')
+    const sess2 = makeTestAgent('sess-diag-only-survived-rotation', {
+      events: [makeSkillInvocationEvent(1), makeTurnEndEvent(2, 'completed')],
+    })
+    const primaryDir2 = dirname(errorPauseFile(home2, sess2.session)!)
+    const fallbackDir2 = dirname(errorPauseFallbackFile(home2, sess2.session)!)
+    const logsDir2 = join(home2, 'logs')
+    const logPath2 = join(logsDir2, 'dsh-loopx-driver.jsonl')
+    await mkdir(primaryDir2, { recursive: true })
+    await mkdir(fallbackDir2, { recursive: true })
+    await mkdir(logsDir2, { recursive: true })
+    await writeFile(logPath2, '', { mode: 0o600 })
+    await chmod(primaryDir2, 0o500)
+    await chmod(fallbackDir2, 0o500)
+    await chmod(logsDir2, 0o500)
+    restoredModes.push(
+      { path: primaryDir2, mode: 0o700 },
+      { path: fallbackDir2, mode: 0o700 },
+      { path: logsDir2, mode: 0o700 },
+    )
+
+    const driver2 = new LoopXContinuationDriver({
+      isLiveAgent: () => true,
+      errorPauseHome: home2,
+      diagnosticHome: home2,
+      runner: makeRunner({ shouldRun: false }),
+      retryDelaysMs: [0, 0],
+    })
+    driver2.observeAgent(sess2.agent)
+    driver2.onAgentError(sess2.agent)
+    await driver2.dispose()
+
+    // Restore permissions, grow diagnostics past 320 KiB, and verify fresh child process stays paused.
+    await chmod(logsDir2, 0o700)
+    await chmod(primaryDir2, 0o700)
+    await chmod(fallbackDir2, 0o700)
+    await appendFile(logPath2, fillerLine.repeat(320), 'utf8')
+    expect((await stat(logPath2)).size).toBeGreaterThan(300 * 1024)
+    expect(await runChildColdResume(home2, 'sess-diag-only-survived-rotation')).toEqual([])
+
+    // Now force TWO log rotations via DriverDiagnosticsWriter (overwriting .1!).
+    // Before overwriting .1, unresolved pause records are promoted to dedicated non-rolling storage.
+    const rotatingWriter = new DriverDiagnosticsWriter({ home: home2, maxBytes: 1024 })
+    for (let i = 0; i < 8; i += 1) {
+      rotatingWriter.log('observe', 'other-session', { seq: i, pad: 'w'.repeat(400) })
+    }
+    await rotatingWriter.flush()
+    const promotedPausePath2 = errorPauseLogDirFile(home2, sess2.session)!
+    expect((await stat(promotedPausePath2)).isFile()).toBe(true)
+    expect(await runChildColdResume(home2, 'sess-diag-only-survived-rotation')).toEqual([])
+
+    // Explicit GoalBar Start clears all dedicated pause files and allows subsequent cold resume.
+    const live2 = makeTestAgent('sess-diag-only-survived-rotation', {
+      events: [makeSkillInvocationEvent(1), makeTurnEndEvent(2, 'completed')],
+    })
+    const clearDriver = new LoopXContinuationDriver({
+      isLiveAgent: () => true,
+      errorPauseHome: home2,
+      diagnosticHome: home2,
+      runner: makeRunner({ shouldRun: false }),
+      retryDelaysMs: [0, 0],
+    })
+    clearDriver.observeAgent(live2.agent)
+    expect(await clearDriver.evaluateActivatedSession({ agent: live2.agent, session: live2.session })).toEqual({ kind: 'applied' })
+    await clearDriver.dispose()
+    expect(await runChildColdResume(home2, 'sess-diag-only-survived-rotation')).toEqual(['sess-diag-only-survived-rotation'])
   })
 })

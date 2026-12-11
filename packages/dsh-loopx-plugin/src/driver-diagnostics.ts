@@ -1,6 +1,7 @@
 import { appendFile, mkdir, rename, stat } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { join, resolve } from 'node:path'
+import { preserveUnresolvedPauseRecordsBeforeRotation } from './driver-error-pause.ts'
 
 export const DIAGNOSTIC_LOG_MAX_BYTES = 5 * 1024 * 1024
 export const NOT_READY_LOG_INTERVAL_MS = 60_000
@@ -171,7 +172,13 @@ export class DriverDiagnosticsWriter {
         if (info === undefined) {
           await this.io.mkdir(this.logsDir, { recursive: true })
         } else if (info.size + next.bytes > this.maxBytes) {
-          await this.io.rename(this.filePath, `${this.filePath}.1`)
+          if (this.io === defaultDiagnosticsIo) {
+            if (preserveUnresolvedPauseRecordsBeforeRotation(this.logsDir, this.filePath)) {
+              await this.io.rename(this.filePath, `${this.filePath}.1`)
+            }
+          } else {
+            await this.io.rename(this.filePath, `${this.filePath}.1`)
+          }
         }
         await this.io.appendFile(this.filePath, next.line, { mode: 0o600 })
       } catch {

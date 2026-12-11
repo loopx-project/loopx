@@ -1,10 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto'
 import {
-  closeSync,
   mkdirSync,
-  openSync,
   readFileSync,
-  readSync,
   renameSync,
   rmSync,
   statSync,
@@ -15,7 +12,7 @@ import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { UserMessage } from '@deepseek-ai/dsh-session'
 
 const PAUSE_SCHEMA_VERSION = 1
-const DIAGNOSTIC_TAIL_MAX_BYTES = 256 * 1024
+const PAUSE_RECORD_MARKER = 'resume_pause_'
 
 interface PersistedPauseRecord {
   readonly throughSeq: number
@@ -30,6 +27,7 @@ type PauseFileRead =
 
 export interface WriteErrorPauseResult {
   readonly ok: boolean
+  readonly durable: boolean
   readonly throughSeq: number
   readonly updatedAt: number
   readonly fallbackWritten: boolean
@@ -72,6 +70,15 @@ export function errorPauseFile(home: string | undefined, session: Agent['session
 export function errorPauseFallbackFile(home: string | undefined, session: Agent['session']): string | undefined {
   if (home === undefined) return undefined
   return join(home, 'dsh-loopx-driver-pause-fallback', sessionHash(session.id))
+}
+
+export function errorPauseLogDirFile(home: string | undefined, session: Agent['session']): string | undefined {
+  if (home === undefined) return undefined
+  return join(home, 'logs', `dsh-loopx-driver-pause-${sessionHash(session.id)}.json`)
+}
+
+function errorPauseLogDirFileById(logsDir: string, sessionId: string): string {
+  return join(logsDir, `dsh-loopx-driver-pause-${sessionHash(sessionId)}.json`)
 }
 
 function lastSessionSeq(session: Agent['session']): number {
@@ -149,28 +156,18 @@ function writeAndVerifyPauseFile(
   }
 }
 
-function readDiagnosticTailFallbackPause(home: string, sessionId: string): PersistedPauseRecord | undefined {
-  const logFile = join(home, 'logs', 'dsh-loopx-driver.jsonl')
+function scanDiagnosticFilePauseEntries(
+  filePath: string,
+  perSession: Map<string, PersistedPauseRecord>,
+  onlySessionId?: string,
+): void {
   try {
-    const info = statSync(logFile, { throwIfNoEntry: false })
-    if (info === undefined || !info.isFile() || info.size === 0) return undefined
-    const readSize = Math.min(info.size, DIAGNOSTIC_TAIL_MAX_BYTES)
-    const offset = info.size - readSize
-    const buffer = Buffer.alloc(readSize)
-    const fd = openSync(logFile, 'r')
-    try {
-      readSync(fd, buffer, 0, readSize, offset)
-    } finally {
-      closeSync(fd)
-    }
-    let text = buffer.toString('utf8')
-    if (offset > 0) {
-      const firstNewline = text.indexOf('\n')
-      text = firstNewline === -1 ? '' : text.slice(firstNewline + 1)
-    }
-    let latest: PersistedPauseRecord | undefined
+    const info = statSync(filePath, { throwIfNoEntry: false })
+    if (info === undefined || !info.isFile() || info.size === 0) return
+    const text = readFileSync(filePath, 'utf8')
+    if (!text.includes(PAUSE_RECORD_MARKER)) return
     for (const line of text.split('\n')) {
-      if (!line.trim()) continue
+      if (!line.includes(PAUSE_RECORD_MARKER)) continue
       let parsed: unknown
       try {
         parsed = JSON.parse(line)
@@ -178,8 +175,10 @@ function readDiagnosticTailFallbackPause(home: string, sessionId: string): Persi
         continue
       }
       const entry = recordOf(parsed)
-      if (entry?.sessionId !== sessionId) continue
-      if (entry.kind !== 'resume_pause_write_failed' && entry.kind !== 'resume_pause_cleared') continue
+      const sessionId = typeof entry?.sessionId === 'string' ? entry.sessionId : undefined
+      if (sessionId === undefined) continue
+      if (onlySessionId !== undefined && sessionId !== onlySessionId) continue
+      if (entry?.kind !== 'resume_pause_write_failed' && entry?.kind !== 'resume_pause_cleared') continue
       if (typeof entry.throughSeq !== 'number' || !Number.isFinite(entry.throughSeq)) continue
       const parsedTime = typeof entry.updatedAt === 'number' && Number.isFinite(entry.updatedAt)
         ? entry.updatedAt
@@ -190,17 +189,60 @@ function readDiagnosticTailFallbackPause(home: string, sessionId: string): Persi
         paused: entry.kind === 'resume_pause_write_failed',
         ...(updatedAt !== undefined ? { updatedAt } : {}),
       }
-      if (latest === undefined || candidate.throughSeq > latest.throughSeq) {
-        latest = candidate
-      } else if (candidate.throughSeq === latest.throughSeq) {
+      const existing = perSession.get(sessionId)
+      if (existing === undefined || candidate.throughSeq > existing.throughSeq) {
+        perSession.set(sessionId, candidate)
+      } else if (candidate.throughSeq === existing.throughSeq) {
         // Log entries are ordered chronologically; a later verified clear overrides an earlier failure.
-        latest = candidate
+        perSession.set(sessionId, candidate)
       }
     }
-    return latest
   } catch {
-    return undefined
+    // Unreadable diagnostics are handled separately; never throw out of pause inspection.
   }
+}
+
+function readDiagnosticFallbackPause(home: string, sessionId: string): PersistedPauseRecord | undefined {
+  const logFile = join(home, 'logs', 'dsh-loopx-driver.jsonl')
+  const perSession = new Map<string, PersistedPauseRecord>()
+  // Scan archived .1 first, then active log in full (never truncated by a rolling tail window).
+  scanDiagnosticFilePauseEntries(`${logFile}.1`, perSession, sessionId)
+  scanDiagnosticFilePauseEntries(logFile, perSession, sessionId)
+  return perSession.get(sessionId)
+}
+
+/**
+ * Promote any unresolved `resume_pause_write_failed` entries from an about-to-be-overwritten
+ * `.1` diagnostic archive into dedicated non-rolling pause files inside `logsDir` so diagnostic
+ * rotation can never evict an unrecovered error pause.
+ *
+ * Returns `false` if an unresolved pause record could not be durably preserved (signaling the
+ * caller not to destructively overwrite `.1`).
+ */
+export function preserveUnresolvedPauseRecordsBeforeRotation(
+  logsDir: string,
+  logFilePath: string,
+): boolean {
+  const archivePath = `${logFilePath}.1`
+  const perSession = new Map<string, PersistedPauseRecord>()
+  scanDiagnosticFilePauseEntries(archivePath, perSession)
+  if (perSession.size === 0) return true
+  scanDiagnosticFilePauseEntries(logFilePath, perSession)
+  for (const [sessionId, record] of perSession.entries()) {
+    if (!record.paused) continue
+    const target = errorPauseLogDirFileById(logsDir, sessionId)
+    const existing = readPauseFile(target, sessionId)
+    if (existing.kind === 'valid'
+      && existing.record.paused
+      && existing.record.throughSeq >= record.throughSeq) {
+      continue
+    }
+    const updatedAt = record.updatedAt ?? nextPauseTimestamp()
+    if (!writeAndVerifyPauseFile(target, sessionId, record.throughSeq, true, updatedAt)) {
+      return false
+    }
+  }
+  return true
 }
 
 function mergePersistedPause(
@@ -225,13 +267,58 @@ function mergePersistedPause(
   }
 }
 
+function clearOptionalPauseFile(
+  file: string,
+  sessionId: string,
+  throughSeq: number,
+  updatedAt: number,
+): boolean {
+  try {
+    if (statSync(file, { throwIfNoEntry: false }) !== undefined) {
+      rmSync(file, { force: true })
+    }
+    return statSync(file, { throwIfNoEntry: false }) === undefined
+  } catch {
+    return writeAndVerifyPauseFile(file, sessionId, throughSeq, false, updatedAt)
+  }
+}
+
+function readPersistedErrorPauseState(
+  home: string,
+  session: Agent['session'],
+): { readonly kind: 'corrupt' } | { readonly kind: 'ok'; readonly record: PersistedPauseRecord | undefined } {
+  let persisted: PersistedPauseRecord | undefined
+  for (const file of [
+    errorPauseFile(home, session)!,
+    errorPauseFallbackFile(home, session)!,
+    errorPauseLogDirFile(home, session)!,
+  ]) {
+    const read = readPauseFile(file, session.id)
+    if (read.kind === 'corrupt') return { kind: 'corrupt' }
+    if (read.kind === 'valid') persisted = mergePersistedPause(persisted, read.record)
+  }
+
+  persisted = mergePersistedPause(persisted, readDiagnosticFallbackPause(home, session.id))
+
+  const latched = unverifiedPauseLatch.get(latchKey(home, session.id))
+  if (latched !== undefined) {
+    persisted = mergePersistedPause(persisted, {
+      throughSeq: latched.throughSeq,
+      paused: true,
+      updatedAt: latched.updatedAt,
+    })
+  }
+  return { kind: 'ok', record: persisted }
+}
+
 /**
  * Persist or clear a per-Session error pause with mandatory readback verification.
  *
- * When setting `paused = true` fails on the primary pause directory (for example,
- * a transiently read-only directory), a sibling fail-closed fallback marker and an
- * in-process unverified latch are recorded so cold-start restart resume refuses to
- * auto-load the Session until verified recovery or explicit human input.
+ * Pause authority is kept independent of rolling diagnostics: if the primary pause
+ * directory fails (for example, transiently read-only), atomic readback-verified
+ * fallback markers are attempted in both the sibling fallback directory and a
+ * dedicated non-rolling pause file inside `<home>/logs/`, alongside an in-process
+ * fail-closed latch.
  */
 export function writePersistedErrorPause(
   session: Agent['session'],
@@ -240,43 +327,43 @@ export function writePersistedErrorPause(
 ): WriteErrorPauseResult {
   const throughSeq = lastSessionSeq(session)
   const updatedAt = nextPauseTimestamp()
-  if (home === undefined) return { ok: true, throughSeq, updatedAt, fallbackWritten: false }
+  if (home === undefined) return { ok: true, durable: true, throughSeq, updatedAt, fallbackWritten: false }
   const primary = errorPauseFile(home, session)!
   const fallback = errorPauseFallbackFile(home, session)!
+  const logDirFallback = errorPauseLogDirFile(home, session)!
   const key = latchKey(home, session.id)
 
   if (paused) {
     if (writeAndVerifyPauseFile(primary, session.id, throughSeq, true, updatedAt)) {
       unverifiedPauseLatch.delete(key)
       try { rmSync(fallback, { force: true }) } catch { /* primary already verified paused */ }
-      return { ok: true, throughSeq, updatedAt, fallbackWritten: false }
+      try { rmSync(logDirFallback, { force: true }) } catch { /* primary already verified paused */ }
+      return { ok: true, durable: true, throughSeq, updatedAt, fallbackWritten: false }
     }
     unverifiedPauseLatch.set(key, { throughSeq, updatedAt })
-    const fallbackWritten = writeAndVerifyPauseFile(fallback, session.id, throughSeq, true, updatedAt)
-    return { ok: false, throughSeq, updatedAt, fallbackWritten }
+    const secondaryWritten = writeAndVerifyPauseFile(fallback, session.id, throughSeq, true, updatedAt)
+    const logDirWritten = secondaryWritten
+      ? false
+      : writeAndVerifyPauseFile(logDirFallback, session.id, throughSeq, true, updatedAt)
+    const fallbackWritten = secondaryWritten || logDirWritten
+    return { ok: false, durable: fallbackWritten, throughSeq, updatedAt, fallbackWritten }
   }
 
-  // Clearing a pause requires primary write + readback AND removing or clearing any fallback marker.
+  // Clearing a pause requires primary write + readback AND removing or clearing every fallback marker.
   const primaryCleared = writeAndVerifyPauseFile(primary, session.id, throughSeq, false, updatedAt)
-  let fallbackCleared = true
-  if (primaryCleared) {
-    try {
-      if (statSync(fallback, { throwIfNoEntry: false }) !== undefined) {
-        rmSync(fallback, { force: true })
-      }
-    } catch {
-      fallbackCleared = writeAndVerifyPauseFile(fallback, session.id, throughSeq, false, updatedAt)
-    }
-  } else {
-    fallbackCleared = false
-  }
-  const ok = primaryCleared && fallbackCleared
+  const fallbackCleared = primaryCleared
+    ? clearOptionalPauseFile(fallback, session.id, throughSeq, updatedAt)
+    : false
+  const logDirCleared = primaryCleared
+    ? clearOptionalPauseFile(logDirFallback, session.id, throughSeq, updatedAt)
+    : false
+  const ok = primaryCleared && fallbackCleared && logDirCleared
   if (ok) unverifiedPauseLatch.delete(key)
-  return { ok, throughSeq, updatedAt, fallbackWritten: false }
+  return { ok, durable: ok, throughSeq, updatedAt, fallbackWritten: false }
 }
 
 /**
- * Returns true if any persisted, fallback, diagnostic-tail, or latched error-pause
+ * Returns true if any persisted, fallback, diagnostic, or latched error-pause
  * marker currently holds this Session paused (or corrupt/fail-closed).
  */
 export function hasPersistedErrorPauseMarker(
@@ -285,26 +372,8 @@ export function hasPersistedErrorPauseMarker(
 ): boolean {
   if (home === undefined) return false
   try {
-    let persisted: PersistedPauseRecord | undefined
-    const primary = readPauseFile(errorPauseFile(home, session)!, session.id)
-    if (primary.kind === 'corrupt') return true
-    if (primary.kind === 'valid') persisted = mergePersistedPause(persisted, primary.record)
-
-    const fallback = readPauseFile(errorPauseFallbackFile(home, session)!, session.id)
-    if (fallback.kind === 'corrupt') return true
-    if (fallback.kind === 'valid') persisted = mergePersistedPause(persisted, fallback.record)
-
-    persisted = mergePersistedPause(persisted, readDiagnosticTailFallbackPause(home, session.id))
-
-    const latched = unverifiedPauseLatch.get(latchKey(home, session.id))
-    if (latched !== undefined) {
-      persisted = mergePersistedPause(persisted, {
-        throughSeq: latched.throughSeq,
-        paused: true,
-        updatedAt: latched.updatedAt,
-      })
-    }
-    return persisted?.paused === true
+    const state = readPersistedErrorPauseState(home, session)
+    return state.kind === 'corrupt' || state.record?.paused === true
   } catch {
     return true
   }
@@ -327,30 +396,11 @@ export function sessionErrorPause(
   let driverTurn = false
   try {
     if (home !== undefined) {
-      let persisted: PersistedPauseRecord | undefined
-      const primary = readPauseFile(errorPauseFile(home, session)!, session.id)
-      if (primary.kind === 'corrupt') return true
-      if (primary.kind === 'valid') persisted = mergePersistedPause(persisted, primary.record)
-
-      const fallback = readPauseFile(errorPauseFallbackFile(home, session)!, session.id)
-      if (fallback.kind === 'corrupt') return true
-      if (fallback.kind === 'valid') persisted = mergePersistedPause(persisted, fallback.record)
-
-      const diagFallback = readDiagnosticTailFallbackPause(home, session.id)
-      persisted = mergePersistedPause(persisted, diagFallback)
-
-      const latched = unverifiedPauseLatch.get(latchKey(home, session.id))
-      if (latched !== undefined) {
-        persisted = mergePersistedPause(persisted, {
-          throughSeq: latched.throughSeq,
-          paused: true,
-          updatedAt: latched.updatedAt,
-        })
-      }
-
-      if (persisted !== undefined) {
-        throughSeq = persisted.throughSeq
-        paused = persisted.paused
+      const state = readPersistedErrorPauseState(home, session)
+      if (state.kind === 'corrupt') return true
+      if (state.record !== undefined) {
+        throughSeq = state.record.throughSeq
+        paused = state.record.paused
       }
     }
 
