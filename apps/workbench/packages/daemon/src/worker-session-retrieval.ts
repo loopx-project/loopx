@@ -373,16 +373,28 @@ interface ExtractedTurnRecord {
   redactionCategories: RedactionCategory[];
 }
 
-const ERROR_TEXT_HINT_RE = /\b(?:Error|ERROR|FAILED|AssertionError|FATAL|ETIMEDOUT|ERR_[A-Z0-9_]+|Exception|Traceback)\b/;
+const ERROR_TEXT_HINT_RE =
+  /(?:[A-Za-z0-9_]*(?:Error|Exception)\b|\b(?:ERROR|FAILED|FATAL|ETIMEDOUT|ECONNREFUSED|ERR_[A-Z0-9_]+|[A-Z0-9_]+_ERROR|Traceback)\b|\b(?:error|fatal|panic)(?:\s+TS\d+)?:\s|npm ERR!)/;
+
+function parseLastOutputExitCode(outputText: string): number {
+  const re = /\bexit(?:ed)?(?:\s+with)?(?:\s+code)?\s*=?\s*(\d+)\b/gi;
+  let last = 0;
+  let match: RegExpExecArray | null;
+  while ((match = re.exec(outputText)) !== null) {
+    last = Number(match[1]);
+  }
+  return Number.isFinite(last) ? Math.trunc(last) : 0;
+}
 
 function parseExitCode(data: Record<string, unknown>, outputText: string): number {
   const raw = data.exitCode ?? data.exit_code;
   if (typeof raw === 'number' && Number.isFinite(raw)) return Math.trunc(raw);
+  const parsedFromOutput = parseLastOutputExitCode(outputText);
   const status = typeof data.status === 'string' ? data.status.toLowerCase() : '';
-  if (status === 'failed' || status === 'error') return 1;
-  const match = /\bexit(?:ed)?(?:\s+with)?(?:\s+code)?\s*=?\s*(\d+)\b/i.exec(outputText);
-  if (match) return Number(match[1]);
-  return 0;
+  if (status === 'failed' || status === 'error') {
+    return parsedFromOutput !== 0 ? parsedFromOutput : 1;
+  }
+  return parsedFromOutput;
 }
 
 function parseToolFilePaths(data: Record<string, unknown>): string[] {
@@ -419,6 +431,58 @@ function parseToolCommand(data: Record<string, unknown>): string {
   return '';
 }
 
+const ASSISTANT_STREAM_BLOCK_SIZE = 4096;
+const ASSISTANT_TRIMMED_PREVIEW_CAP = 2048;
+const MAX_SAVED_ANCHOR_BLOCKS = 16;
+
+interface SavedAssistantBlock {
+  index: number;
+  text: string;
+}
+
+interface PendingAssistantReplay {
+  replaceSeq: number;
+  cursorSeq: number;
+  firstBlockIdx: number;
+  charPos: number;
+  partialBlock: string;
+}
+
+interface AssistantStreamState {
+  totalLen: number;
+  head: string;
+  blocks: string[];
+  tail: string;
+  allWhitespaceSoFar: boolean;
+  leadingWsLen: number;
+  trimmedHead: string;
+  replaceCount: number;
+  lastReplaceSeq: number;
+  lastReplaceTotalLen: number;
+  pendingAnchorBlockIndex: number | null;
+  savedBlocks: SavedAssistantBlock[];
+}
+
+interface PendingToolState {
+  turnId: string | null;
+  id: string | null;
+  seq: number;
+  ended: boolean;
+  status?: string;
+  name?: string;
+  title?: string;
+  kind?: string;
+  command?: string;
+  files: string[];
+  explicitExitCode?: number;
+  parsedOutputExitCode: number;
+  outputHasErrorHint: boolean;
+  outputLength: number;
+  isTier3DumpFlag: boolean;
+  headLines: string[];
+  diagnosticLines: string[];
+}
+
 interface FoldedTurnAccumulator {
   turnId: string;
   turnIndex: number;
@@ -426,7 +490,8 @@ interface FoldedTurnAccumulator {
   maxSeq: number;
   ts: string;
   userText: string;
-  assistantText: string;
+  assistant: AssistantStreamState;
+  pendingReplay: PendingAssistantReplay | null;
   turnErrorMessage: string;
   lastToolRef: string;
   toolIntents: string[];
@@ -435,8 +500,242 @@ interface FoldedTurnAccumulator {
   toolNames: string[];
   maxExitCode: number;
   hasError: boolean;
-  pendingTool: StoredEvent | null;
+  pendingTool: PendingToolState | null;
   isClosed: boolean;
+}
+
+function sha256Base64(text: string): string {
+  return createHash('sha256').update(text).digest('base64');
+}
+
+function createAssistantStreamState(): AssistantStreamState {
+  return {
+    totalLen: 0,
+    head: '',
+    blocks: [],
+    tail: '',
+    allWhitespaceSoFar: true,
+    leadingWsLen: 0,
+    trimmedHead: '',
+    replaceCount: 0,
+    lastReplaceSeq: 0,
+    lastReplaceTotalLen: 0,
+    pendingAnchorBlockIndex: null,
+    savedBlocks: [],
+  };
+}
+
+function resetAssistantStreamContent(state: AssistantStreamState): void {
+  state.totalLen = 0;
+  state.head = '';
+  state.blocks = [];
+  state.tail = '';
+  state.allWhitespaceSoFar = true;
+  state.leadingWsLen = 0;
+  state.trimmedHead = '';
+  state.pendingAnchorBlockIndex = null;
+  state.savedBlocks = [];
+}
+
+function saveAssistantAnchorBlock(state: AssistantStreamState, index: number, text: string): void {
+  const existingIdx = state.savedBlocks.findIndex((b) => b.index === index);
+  if (existingIdx >= 0) {
+    state.savedBlocks[existingIdx] = { index, text };
+    return;
+  }
+  state.savedBlocks.push({ index, text });
+  if (state.savedBlocks.length > MAX_SAVED_ANCHOR_BLOCKS) {
+    state.savedBlocks.shift();
+  }
+}
+
+function truncateAssistantBlocks(state: AssistantStreamState, count: number): void {
+  state.blocks = state.blocks.slice(0, count);
+  state.savedBlocks = state.savedBlocks.filter((b) => b.index < count);
+  if (state.pendingAnchorBlockIndex !== null && state.pendingAnchorBlockIndex >= count) {
+    state.pendingAnchorBlockIndex = null;
+  }
+}
+
+function truncateAssistantTrimmedHead(state: AssistantStreamState, keptLen: number): void {
+  if (keptLen <= 0) {
+    state.allWhitespaceSoFar = true;
+    state.leadingWsLen = 0;
+    state.trimmedHead = '';
+    return;
+  }
+  if (state.allWhitespaceSoFar || keptLen <= state.leadingWsLen) {
+    state.allWhitespaceSoFar = true;
+    state.leadingWsLen = keptLen;
+    state.trimmedHead = '';
+    return;
+  }
+  const keptNonWs = keptLen - state.leadingWsLen;
+  if (keptNonWs < state.trimmedHead.length) {
+    state.trimmedHead = state.trimmedHead.slice(0, keptNonWs);
+  }
+}
+
+function markAssistantAnchorBoundary(state: AssistantStreamState): void {
+  if (state.tail.length > 0) {
+    state.pendingAnchorBlockIndex = state.blocks.length;
+  }
+}
+
+function appendAssistantDelta(state: AssistantStreamState, chunk: string): void {
+  if (!chunk) return;
+  if (state.head.length < ASSISTANT_STREAM_BLOCK_SIZE) {
+    state.head += chunk.slice(0, ASSISTANT_STREAM_BLOCK_SIZE - state.head.length);
+  }
+  if (state.allWhitespaceSoFar) {
+    const trimmed = chunk.replace(/^\s+/, '');
+    if (!trimmed) {
+      state.leadingWsLen += chunk.length;
+    } else {
+      state.leadingWsLen += chunk.length - trimmed.length;
+      state.allWhitespaceSoFar = false;
+      state.trimmedHead = trimmed.slice(0, ASSISTANT_TRIMMED_PREVIEW_CAP);
+    }
+  } else if (state.trimmedHead.length < ASSISTANT_TRIMMED_PREVIEW_CAP) {
+    state.trimmedHead += chunk.slice(0, ASSISTANT_TRIMMED_PREVIEW_CAP - state.trimmedHead.length);
+  }
+
+  let buf = state.tail + chunk;
+  let pos = 0;
+  while (buf.length - pos >= ASSISTANT_STREAM_BLOCK_SIZE) {
+    const blockIdx = state.blocks.length;
+    const block = buf.slice(pos, pos + ASSISTANT_STREAM_BLOCK_SIZE);
+    state.blocks.push(sha256Base64(block));
+    if (state.pendingAnchorBlockIndex === blockIdx) {
+      saveAssistantAnchorBlock(state, blockIdx, block);
+      state.pendingAnchorBlockIndex = null;
+    }
+    pos += ASSISTANT_STREAM_BLOCK_SIZE;
+  }
+  state.tail = pos > 0 ? buf.slice(pos) : buf;
+  state.totalLen += chunk.length;
+}
+
+function recordAppliedReplace(state: AssistantStreamState, replaceSeq: number): void {
+  state.replaceCount += 1;
+  state.lastReplaceSeq = replaceSeq;
+  state.lastReplaceTotalLen = state.totalLen;
+  markAssistantAnchorBoundary(state);
+}
+
+function completeMidBlockReplace(
+  state: AssistantStreamState,
+  data: Record<string, unknown>,
+  replaceSeq: number,
+  firstBlockIdx: number,
+  blockText: string,
+): { kind: 'applied' | 'noop' } {
+  const previous = data.previous;
+  const nextText = data.text;
+  if (typeof previous !== 'string' || previous.length === 0 || typeof nextText !== 'string') {
+    return { kind: 'noop' };
+  }
+  if (blockText.length !== ASSISTANT_STREAM_BLOCK_SIZE || sha256Base64(blockText) !== state.blocks[firstBlockIdx]) {
+    return { kind: 'noop' };
+  }
+  const offset = state.totalLen - previous.length;
+  const intraOffset = offset - firstBlockIdx * ASSISTANT_STREAM_BLOCK_SIZE;
+  if (blockText.slice(intraOffset) !== previous.slice(0, ASSISTANT_STREAM_BLOCK_SIZE - intraOffset)) {
+    return { kind: 'noop' };
+  }
+  const keptPrefix = blockText.slice(0, intraOffset);
+  truncateAssistantBlocks(state, firstBlockIdx);
+  state.tail = keptPrefix;
+  state.totalLen = offset;
+  truncateAssistantTrimmedHead(state, offset);
+  appendAssistantDelta(state, nextText);
+  recordAppliedReplace(state, replaceSeq);
+  return { kind: 'applied' };
+}
+
+function tryReplaceAssistantStream(
+  state: AssistantStreamState,
+  data: Record<string, unknown>,
+  replaceSeq: number,
+): { kind: 'applied' | 'noop' } | { kind: 'needs_replay'; firstBlockIdx: number } {
+  const previous = data.previous;
+  const nextText = data.text;
+  if (
+    typeof previous !== 'string' ||
+    previous.length === 0 ||
+    typeof nextText !== 'string' ||
+    previous.length > state.totalLen
+  ) {
+    return { kind: 'noop' };
+  }
+
+  const offset = state.totalLen - previous.length;
+  const blocksLen = state.blocks.length * ASSISTANT_STREAM_BLOCK_SIZE;
+
+  if (offset >= blocksLen) {
+    if (!state.tail.endsWith(previous)) return { kind: 'noop' };
+    const keptTail = state.tail.slice(0, state.tail.length - previous.length);
+    if (state.blocks.length === 0) {
+      resetAssistantStreamContent(state);
+      appendAssistantDelta(state, keptTail + nextText);
+    } else {
+      state.tail = keptTail;
+      state.totalLen = blocksLen + keptTail.length;
+      truncateAssistantTrimmedHead(state, state.totalLen);
+      appendAssistantDelta(state, nextText);
+    }
+    recordAppliedReplace(state, replaceSeq);
+    return { kind: 'applied' };
+  }
+
+  if (state.tail.length > 0 && previous.slice(blocksLen - offset) !== state.tail) {
+    return { kind: 'noop' };
+  }
+
+  const firstBlockIdx = Math.floor(offset / ASSISTANT_STREAM_BLOCK_SIZE);
+  const intraOffset = offset % ASSISTANT_STREAM_BLOCK_SIZE;
+  for (let m = firstBlockIdx + 1; m < state.blocks.length; m++) {
+    const sliceStart = m * ASSISTANT_STREAM_BLOCK_SIZE - offset;
+    const sliceEnd = sliceStart + ASSISTANT_STREAM_BLOCK_SIZE;
+    if (sha256Base64(previous.slice(sliceStart, sliceEnd)) !== state.blocks[m]) {
+      return { kind: 'noop' };
+    }
+  }
+
+  if (intraOffset === 0) {
+    if (sha256Base64(previous.slice(0, ASSISTANT_STREAM_BLOCK_SIZE)) !== state.blocks[firstBlockIdx]) {
+      return { kind: 'noop' };
+    }
+    if (firstBlockIdx === 0) {
+      resetAssistantStreamContent(state);
+      appendAssistantDelta(state, nextText);
+    } else {
+      truncateAssistantBlocks(state, firstBlockIdx);
+      state.tail = '';
+      state.totalLen = offset;
+      truncateAssistantTrimmedHead(state, offset);
+      appendAssistantDelta(state, nextText);
+    }
+    recordAppliedReplace(state, replaceSeq);
+    return { kind: 'applied' };
+  }
+
+  if (firstBlockIdx === 0) {
+    if (state.head.slice(intraOffset) !== previous.slice(0, ASSISTANT_STREAM_BLOCK_SIZE - intraOffset)) {
+      return { kind: 'noop' };
+    }
+    const keptPrefix = state.head.slice(0, intraOffset);
+    resetAssistantStreamContent(state);
+    appendAssistantDelta(state, keptPrefix + nextText);
+    recordAppliedReplace(state, replaceSeq);
+    return { kind: 'applied' };
+  }
+
+  const saved = state.savedBlocks.find((b) => b.index === firstBlockIdx);
+  if (saved) {
+    return completeMidBlockReplace(state, data, replaceSeq, firstBlockIdx, saved.text);
+  }
+  return { kind: 'needs_replay', firstBlockIdx };
 }
 
 function createTurnAccumulator(turnId: string, turnIndex: number, startSeq: number, ts: string): FoldedTurnAccumulator {
@@ -447,7 +746,8 @@ function createTurnAccumulator(turnId: string, turnIndex: number, startSeq: numb
     maxSeq: startSeq,
     ts,
     userText: '',
-    assistantText: '',
+    assistant: createAssistantStreamState(),
+    pendingReplay: null,
     turnErrorMessage: '',
     lastToolRef: '',
     toolIntents: [],
@@ -461,87 +761,199 @@ function createTurnAccumulator(turnId: string, turnIndex: number, startSeq: numb
   };
 }
 
-function capPendingToolSnapshot(ev: StoredEvent): StoredEvent {
-  const output = toolText(ev.data.output, ev.data.content);
-  if (output.length <= TIER3_RAW_DUMP_THRESHOLD + 512 && !Array.isArray(ev.data.content)) {
-    return ev;
+function extractToolDiagnosticLines(output: string): { headLines: string[]; diagnosticLines: string[] } {
+  const nonEmpty = output
+    .split('\n')
+    .map((line) => line.trim())
+    .filter(Boolean);
+  if (!nonEmpty.length) {
+    return { headLines: [], diagnosticLines: [] };
   }
-  const files = parseToolFilePaths(ev.data);
-  const ec = parseExitCode(ev.data, output);
-  const isFailure = ec !== 0 || ERROR_TEXT_HINT_RE.test(output);
-  const isTier3Dump = Boolean(ev.data.is_tier3_dump) || (!isFailure && output.length > TIER3_RAW_DUMP_THRESHOLD);
-  const nextData: Record<string, unknown> = {
-    ...ev.data,
-    output: output.slice(0, TIER3_RAW_DUMP_THRESHOLD + 256),
-    ...(isTier3Dump ? { is_tier3_dump: true } : {}),
-    ...(files.length && !ev.data.file ? { file: files[0], _extractedFiles: files } : {}),
-  };
-  delete nextData.content;
-  return { ...ev, data: nextData };
+  const headLines = nonEmpty.slice(0, 4).map((line) => line.slice(0, 240));
+  if (nonEmpty.length <= 4) {
+    return { headLines, diagnosticLines: headLines };
+  }
+
+  const matchingIndices: number[] = [];
+  for (let i = 0; i < nonEmpty.length; i++) {
+    if (ERROR_TEXT_HINT_RE.test(nonEmpty[i]!)) matchingIndices.push(i);
+  }
+
+  const picked = new Set<number>();
+  if (matchingIndices.length > 0) {
+    for (const idx of matchingIndices.slice(-3)) picked.add(idx);
+    const anchor = matchingIndices[Math.max(0, matchingIndices.length - 2)]!;
+    for (let i = anchor + 1; i < nonEmpty.length && picked.size < 4; i++) {
+      picked.add(i);
+    }
+    if (picked.size < 4) {
+      picked.add(nonEmpty.length - 1);
+    }
+  } else {
+    picked.add(0);
+    for (let i = Math.max(1, nonEmpty.length - 3); i < nonEmpty.length; i++) {
+      picked.add(i);
+    }
+  }
+
+  const ordered = [...picked].sort((a, b) => a - b).slice(-4);
+  let lines = ordered.map((i) => nonEmpty[i]!.slice(0, 240));
+  if (lines.join(' | ').length > 350) {
+    const perLineCap = Math.max(80, Math.floor(348 / lines.length));
+    lines = ordered.map((i) => nonEmpty[i]!.slice(0, perLineCap));
+  }
+  return { headLines, diagnosticLines: lines };
 }
 
-function flushToolEventIntoAccumulator(acc: FoldedTurnAccumulator, ev: StoredEvent): void {
-  const toolId = typeof ev.data.id === 'string' && ev.data.id ? ev.data.id : `seq_${ev.seq}`;
-  acc.lastToolRef = `${acc.turnId}:tool:${toolId}`;
-  const toolName = String(ev.data.name ?? ev.data.kind ?? ev.data.title ?? 'tool').trim();
-  if (toolName && !acc.toolNames.includes(toolName) && acc.toolNames.length < 32) {
-    acc.toolNames.push(toolName);
-  }
+function mergeToolEventIntoPendingState(prev: PendingToolState | null, ev: StoredEvent): PendingToolState {
+  const state: PendingToolState = prev
+    ? {
+        ...prev,
+        files: [...prev.files],
+        headLines: [...prev.headLines],
+        diagnosticLines: [...prev.diagnosticLines],
+      }
+    : {
+        turnId: ev.turnId,
+        id: typeof ev.data.id === 'string' && ev.data.id ? ev.data.id : null,
+        seq: ev.seq,
+        ended: false,
+        files: [],
+        parsedOutputExitCode: 0,
+        outputHasErrorHint: false,
+        outputLength: 0,
+        isTier3DumpFlag: false,
+        headLines: [],
+        diagnosticLines: [],
+      };
+
+  state.seq = ev.seq;
+  if (ev.type === 'tool.end') state.ended = true;
+  if (typeof ev.data.id === 'string' && ev.data.id) state.id = ev.data.id;
+  if (typeof ev.data.status === 'string' && ev.data.status.trim()) state.status = ev.data.status.trim().toLowerCase();
+  if (typeof ev.data.name === 'string' && ev.data.name.trim()) state.name = ev.data.name.trim();
+  if (typeof ev.data.kind === 'string' && ev.data.kind.trim()) state.kind = ev.data.kind.trim();
+  if (typeof ev.data.title === 'string' && ev.data.title.trim()) state.title = ev.data.title.trim();
+
+  const cmd = parseToolCommand(ev.data);
+  if (cmd) state.command = cmd;
+
   const extraFiles = Array.isArray(ev.data._extractedFiles)
     ? (ev.data._extractedFiles as unknown[]).filter((x): x is string => typeof x === 'string')
     : [];
-  const files = [...new Set([...parseToolFilePaths(ev.data), ...extraFiles])];
-  for (const f of files) {
+  for (const f of [...parseToolFilePaths(ev.data), ...extraFiles]) {
+    if (!state.files.includes(f) && state.files.length < 48) state.files.push(f);
+  }
+
+  const rawEc = ev.data.exitCode ?? ev.data.exit_code;
+  if (typeof rawEc === 'number' && Number.isFinite(rawEc)) {
+    state.explicitExitCode = Math.trunc(rawEc);
+  }
+  if (ev.data.is_tier3_dump) {
+    state.isTier3DumpFlag = true;
+  }
+
+  const said = toolText(ev.data.output, ev.data.content);
+  if (said) {
+    state.outputLength = said.length;
+    state.parsedOutputExitCode = parseLastOutputExitCode(said);
+    state.outputHasErrorHint = ERROR_TEXT_HINT_RE.test(said);
+    const extracted = extractToolDiagnosticLines(said);
+    state.headLines = extracted.headLines;
+    state.diagnosticLines = extracted.diagnosticLines;
+  }
+  return state;
+}
+
+function flushPendingToolIntoAccumulator(acc: FoldedTurnAccumulator, state: PendingToolState): void {
+  const toolId = state.id || `seq_${state.seq}`;
+  acc.lastToolRef = `${acc.turnId}:tool:${toolId}`;
+  const toolName = String(state.name ?? state.kind ?? state.title ?? 'tool').trim();
+  if (toolName && !acc.toolNames.includes(toolName) && acc.toolNames.length < 32) {
+    acc.toolNames.push(toolName);
+  }
+  for (const f of state.files) {
     if (!acc.touchedFiles.includes(f) && acc.touchedFiles.length < 48) acc.touchedFiles.push(f);
   }
-  const cmd = parseToolCommand(ev.data);
-  const output = toolText(ev.data.output, ev.data.content);
-  const ec = parseExitCode(ev.data, output);
+  const cmd = state.command ?? '';
+
+  let ec = 0;
+  if (state.explicitExitCode !== undefined) {
+    ec = state.explicitExitCode;
+  } else if (state.status === 'failed' || state.status === 'error') {
+    ec = state.parsedOutputExitCode !== 0 ? state.parsedOutputExitCode : 1;
+  } else {
+    ec = state.parsedOutputExitCode;
+  }
   if (ec > acc.maxExitCode) acc.maxExitCode = ec;
-  const isFailure = ec !== 0 || ERROR_TEXT_HINT_RE.test(output);
+
+  const isFailure = ec !== 0 || (!state.isTier3DumpFlag && state.outputHasErrorHint);
   if (isFailure) acc.hasError = true;
 
   if (acc.toolIntents.length < 32) {
-    acc.toolIntents.push([toolName, cmd, files.join(' '), `exit_code=${ec}`].filter(Boolean).join(' '));
+    acc.toolIntents.push([toolName, cmd, state.files.join(' '), `exit_code=${ec}`].filter(Boolean).join(' '));
   }
 
-  const isTier3Dump = Boolean(ev.data.is_tier3_dump) || (!isFailure && output.length > TIER3_RAW_DUMP_THRESHOLD);
+  const isTier3Dump = state.isTier3DumpFlag || (!isFailure && state.outputLength > TIER3_RAW_DUMP_THRESHOLD);
   if (isFailure) {
-    const lines = output
-      .split('\n')
-      .map((line) => line.trim())
-      .filter(Boolean)
-      .slice(0, 4);
+    const lines = state.diagnosticLines.length ? state.diagnosticLines : state.headLines;
     if (acc.errorSigs.length < 32) {
       acc.errorSigs.push(`exit=${ec} ${lines.join(' | ').slice(0, 360)}`.trim());
     }
-  } else if (!isTier3Dump && output.trim() && acc.errorSigs.length < 24) {
-    acc.errorSigs.push(output.trim().split('\n')[0]!.slice(0, 180));
+  } else if (!isTier3Dump && state.headLines.length > 0 && acc.errorSigs.length < 24) {
+    acc.errorSigs.push(state.headLines[0]!.slice(0, 180));
   }
+}
+
+function normalizeDeserializedAccumulator(raw: Record<string, unknown>): FoldedTurnAccumulator | null {
+  if (typeof raw.turnId !== 'string' || typeof raw.turnIndex !== 'number') return null;
+  const acc = raw as unknown as FoldedTurnAccumulator;
+  if (!acc.assistant || typeof acc.assistant !== 'object') {
+    acc.assistant = createAssistantStreamState();
+    if (typeof raw.assistantText === 'string' && raw.assistantText) {
+      appendAssistantDelta(acc.assistant, raw.assistantText);
+    }
+  } else {
+    acc.assistant.blocks = Array.isArray(acc.assistant.blocks) ? acc.assistant.blocks : [];
+    acc.assistant.savedBlocks = Array.isArray(acc.assistant.savedBlocks) ? acc.assistant.savedBlocks : [];
+    acc.assistant.pendingAnchorBlockIndex ??= null;
+  }
+  acc.pendingReplay ??= null;
+  if (acc.pendingTool && typeof acc.pendingTool === 'object' && 'data' in (acc.pendingTool as unknown as Record<string, unknown>)) {
+    acc.pendingTool = mergeToolEventIntoPendingState(null, acc.pendingTool as unknown as StoredEvent);
+  }
+  return acc;
 }
 
 function foldEventIntoAccumulator(acc: FoldedTurnAccumulator, ev: StoredEvent): void {
   acc.ts = ev.ts || acc.ts;
   acc.maxSeq = Math.max(acc.maxSeq, ev.seq);
 
-  const isCoalescedTool = ev.type === 'tool.update' || ev.type === 'tool.end';
+  if (ev.type !== 'message.delta') {
+    markAssistantAnchorBoundary(acc.assistant);
+  }
+
+  const isToolLifecycle = ev.type === 'tool.start' || ev.type === 'tool.update' || ev.type === 'tool.end';
   const continues =
-    isCoalescedTool &&
+    isToolLifecycle &&
+    ev.type !== 'tool.start' &&
     acc.pendingTool !== null &&
+    !acc.pendingTool.ended &&
     acc.pendingTool.turnId === ev.turnId &&
-    acc.pendingTool.data.id === ev.data.id;
+    typeof ev.data.id === 'string' &&
+    ev.data.id.length > 0 &&
+    acc.pendingTool.id === ev.data.id;
 
   if (continues) {
-    const merged = coalesceToolEvents([acc.pendingTool!, ev])[0]!;
-    acc.pendingTool = capPendingToolSnapshot(merged);
+    acc.pendingTool = mergeToolEventIntoPendingState(acc.pendingTool, ev);
     return;
   }
   if (acc.pendingTool !== null) {
-    flushToolEventIntoAccumulator(acc, acc.pendingTool);
+    flushPendingToolIntoAccumulator(acc, acc.pendingTool);
     acc.pendingTool = null;
   }
-  if (isCoalescedTool) {
-    acc.pendingTool = capPendingToolSnapshot(ev);
+  if (isToolLifecycle) {
+    acc.pendingTool = mergeToolEventIntoPendingState(null, ev);
     return;
   }
 
@@ -553,14 +965,11 @@ function foldEventIntoAccumulator(acc: FoldedTurnAccumulator, ev: StoredEvent): 
     return;
   }
   if (ev.type === 'message.delta') {
-    acc.assistantText += typeof ev.data.text === 'string' ? ev.data.text : '';
-    if (acc.assistantText.length > 16000) {
-      acc.assistantText = acc.assistantText.slice(0, 4000) + acc.assistantText.slice(-8000);
-    }
+    appendAssistantDelta(acc.assistant, typeof ev.data.text === 'string' ? ev.data.text : '');
     return;
   }
   if (ev.type === 'message.replace') {
-    acc.assistantText = replaceMessageTail(acc.assistantText, ev.data);
+    tryReplaceAssistantStream(acc.assistant, ev.data, ev.seq);
     return;
   }
   if (ev.type === 'turn.error') {
@@ -583,7 +992,7 @@ function foldEventIntoAccumulator(acc: FoldedTurnAccumulator, ev: StoredEvent): 
     return;
   }
   if (ev.type.startsWith('tool.')) {
-    flushToolEventIntoAccumulator(acc, capPendingToolSnapshot(ev));
+    flushPendingToolIntoAccumulator(acc, mergeToolEventIntoPendingState(null, ev));
   }
 }
 
@@ -602,7 +1011,7 @@ function finalizeTurnAccumulator(
     pendingTool: sourceAcc.pendingTool,
   };
   if (acc.pendingTool !== null) {
-    flushToolEventIntoAccumulator(acc, acc.pendingTool);
+    flushPendingToolIntoAccumulator(acc, acc.pendingTool);
     acc.pendingTool = null;
   }
 
@@ -613,7 +1022,7 @@ function finalizeTurnAccumulator(
   };
   const redactedInput = collectRedaction(redactRetrievalText(acc.userText.trim(), 400));
   const redactedAssistant = collectRedaction(
-    redactRetrievalText((acc.assistantText.trim() || acc.turnErrorMessage).trim(), 500),
+    redactRetrievalText((acc.assistant.trimmedHead.trim() || acc.turnErrorMessage).trim(), 500),
   );
   const redactedTools = collectRedaction(redactRetrievalText(acc.toolIntents.join(' ; '), 500));
   const redactedErrors = collectRedaction(redactRetrievalText(acc.errorSigs.join(' ; '), 600));
@@ -822,6 +1231,89 @@ export class WorkbenchSessionRetrievalProvider implements SessionRetrievalProvid
     this.schemaReady = true;
   }
 
+  private resolveMidBlockReplace(
+    threadId: string,
+    acc: FoldedTurnAccumulator,
+    ev: StoredEvent,
+    firstBlockIdx: number,
+  ): 'done' | 'incomplete' {
+    const blockStart = firstBlockIdx * ASSISTANT_STREAM_BLOCK_SIZE;
+    const blockEnd = blockStart + ASSISTANT_STREAM_BLOCK_SIZE;
+
+    if (acc.assistant.lastReplaceTotalLen <= blockStart) {
+      const rp: PendingAssistantReplay =
+        acc.pendingReplay &&
+        acc.pendingReplay.replaceSeq === ev.seq &&
+        acc.pendingReplay.firstBlockIdx === firstBlockIdx
+          ? acc.pendingReplay
+          : {
+              replaceSeq: ev.seq,
+              cursorSeq: Math.max(acc.startSeq - 1, acc.assistant.lastReplaceSeq),
+              firstBlockIdx,
+              charPos: acc.assistant.lastReplaceTotalLen,
+              partialBlock: '',
+            };
+
+      const batch = this.store.listEvents(threadId, rp.cursorSeq, this.maxEventsPerSync);
+      let reachedTarget = batch.length < this.maxEventsPerSync;
+      for (const rev of batch) {
+        if (rev.seq >= ev.seq) {
+          reachedTarget = true;
+          break;
+        }
+        rp.cursorSeq = rev.seq;
+        if (rev.turnId !== acc.turnId || rev.type !== 'message.delta') continue;
+        const chunk = typeof rev.data.text === 'string' ? rev.data.text : '';
+        if (!chunk) continue;
+        const chunkStart = rp.charPos;
+        const chunkEnd = chunkStart + chunk.length;
+        rp.charPos = chunkEnd;
+        if (chunkEnd > blockStart && chunkStart < blockEnd) {
+          const from = Math.max(0, blockStart - chunkStart);
+          const to = Math.min(chunk.length, blockEnd - chunkStart);
+          rp.partialBlock += chunk.slice(from, to);
+        }
+        if (rp.partialBlock.length >= ASSISTANT_STREAM_BLOCK_SIZE) {
+          reachedTarget = true;
+          break;
+        }
+      }
+
+      if (!reachedTarget && rp.partialBlock.length < ASSISTANT_STREAM_BLOCK_SIZE) {
+        acc.pendingReplay = rp;
+        return 'incomplete';
+      }
+
+      acc.pendingReplay = null;
+      completeMidBlockReplace(acc.assistant, ev.data, ev.seq, firstBlockIdx, rp.partialBlock);
+      return 'done';
+    }
+
+    let rebuilt = '';
+    let cursor = acc.startSeq - 1;
+    while (cursor < ev.seq) {
+      const batch = this.store.listEvents(threadId, cursor, this.maxEventsPerSync);
+      if (!batch.length) break;
+      for (const rev of batch) {
+        if (rev.seq >= ev.seq) {
+          cursor = ev.seq;
+          break;
+        }
+        cursor = rev.seq;
+        if (rev.turnId !== acc.turnId) continue;
+        if (rev.type === 'message.delta') {
+          rebuilt += typeof rev.data.text === 'string' ? rev.data.text : '';
+        } else if (rev.type === 'message.replace') {
+          rebuilt = replaceMessageTail(rebuilt, rev.data);
+        }
+      }
+      if (batch.length < this.maxEventsPerSync) break;
+    }
+    acc.pendingReplay = null;
+    completeMidBlockReplace(acc.assistant, ev.data, ev.seq, firstBlockIdx, rebuilt.slice(blockStart, blockEnd));
+    return 'done';
+  }
+
   /**
    * Sync events per thread starting strictly after `scan_seq` up to `maxEventsPerSync`.
    * Separates `scan_seq` (bounded incremental event cursor + folded open-turn accumulators)
@@ -846,9 +1338,9 @@ export class WorkbenchSessionRetrievalProvider implements SessionRetrievalProvid
         const parsed = JSON.parse(row.open_turns_json);
         if (Array.isArray(parsed)) {
           for (const item of parsed) {
-            if (item && typeof item === 'object' && typeof (item as { turnId?: unknown }).turnId === 'string') {
-              const acc = item as FoldedTurnAccumulator;
-              openTurns.set(acc.turnId, acc);
+            if (item && typeof item === 'object') {
+              const acc = normalizeDeserializedAccumulator(item as Record<string, unknown>);
+              if (acc) openTurns.set(acc.turnId, acc);
             }
           }
         }
@@ -878,10 +1370,13 @@ export class WorkbenchSessionRetrievalProvider implements SessionRetrievalProvid
     let nextTurnIndex = maxAssignedIdx + 1;
 
     const completedRecords: ExtractedTurnRecord[] = [];
+    let replayPaused = false;
 
     for (const ev of events) {
-      scanSeq = Math.max(scanSeq, ev.seq);
-      if (!ev.turnId) continue;
+      if (!ev.turnId) {
+        scanSeq = Math.max(scanSeq, ev.seq);
+        continue;
+      }
       let acc = openTurns.get(ev.turnId);
       if (!acc) {
         const existingIdxRow = this.store.db
@@ -891,7 +1386,29 @@ export class WorkbenchSessionRetrievalProvider implements SessionRetrievalProvid
         acc = createTurnAccumulator(ev.turnId, turnIdx, ev.seq, ev.ts);
         openTurns.set(ev.turnId, acc);
       }
+
+      if (ev.type === 'message.replace') {
+        markAssistantAnchorBoundary(acc.assistant);
+        if (acc.pendingTool !== null) {
+          flushPendingToolIntoAccumulator(acc, acc.pendingTool);
+          acc.pendingTool = null;
+        }
+        const replaceOutcome = tryReplaceAssistantStream(acc.assistant, ev.data, ev.seq);
+        if (replaceOutcome.kind === 'needs_replay') {
+          const resolved = this.resolveMidBlockReplace(threadId, acc, ev, replaceOutcome.firstBlockIdx);
+          if (resolved === 'incomplete') {
+            replayPaused = true;
+            break;
+          }
+        }
+        acc.ts = ev.ts || acc.ts;
+        acc.maxSeq = Math.max(acc.maxSeq, ev.seq);
+        scanSeq = Math.max(scanSeq, ev.seq);
+        continue;
+      }
+
       foldEventIntoAccumulator(acc, ev);
+      scanSeq = Math.max(scanSeq, ev.seq);
       if (acc.isClosed) {
         completedRecords.push(finalizeTurnAccumulator(threadId, acc, 'local_indexed_history', false));
         openTurns.delete(ev.turnId);
@@ -979,7 +1496,7 @@ export class WorkbenchSessionRetrievalProvider implements SessionRetrievalProvid
       finalizeTurnAccumulator(threadId, acc, 'live_host_observation', true),
     );
 
-    return { watermarkSeq: indexedSeq, hotTail, backlogRemaining: scanBudgetReached };
+    return { watermarkSeq: indexedSeq, hotTail, backlogRemaining: scanBudgetReached || replayPaused };
   }
 
   private syncTargets(targets: readonly WorkerSessionBindingTarget[]): {
@@ -1488,7 +2005,7 @@ export class WorkbenchSessionRetrievalProvider implements SessionRetrievalProvid
     }
 
     const finalHits = companions.length
-      ? [...companions, ...collapsed.map((c) => c.hit)].slice(0, opts.limit)
+      ? [...collapsed.map((c) => c.hit), ...companions].slice(0, opts.limit)
       : collapsed.map((c) => c.hit);
 
     const coverageState: CoverageState =
@@ -1569,7 +2086,8 @@ export class WorkbenchSessionRetrievalProvider implements SessionRetrievalProvid
         const cmd = parseToolCommand(ev.data);
         const output = toolText(ev.data.output, ev.data.content);
         const ec = parseExitCode(ev.data, output);
-        const kind: SessionEventKind = ec !== 0 || ERROR_TEXT_HINT_RE.test(output) ? 'tool_error' : 'tool_call';
+        const kind: SessionEventKind =
+          ec !== 0 || (!Boolean(ev.data.is_tier3_dump) && ERROR_TEXT_HINT_RE.test(output)) ? 'tool_error' : 'tool_call';
         rawEntries.push({
           event_kind: kind,
           text: [`[${name}${cmd ? ` ${cmd}` : ''} exit=${ec}]`, output].filter(Boolean).join('\n'),

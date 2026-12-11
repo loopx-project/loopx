@@ -973,3 +973,312 @@ test('a single completed turn spanning >600 events advances scan_seq across page
     await h.close();
   }
 });
+
+test('long streamed message.delta + message.replace indexes authoritative text across 15999/16001/40000-char and mid-block boundaries including SQLite reopen', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'wsr-replace-'));
+  const cwd = join(dir, 'project');
+  mkdirSync(cwd, { recursive: true });
+  let store = new Store(dir);
+  const adapters = new Map<string, AgentAdapter>([
+    ['pi', new PiRpcAdapter([process.execPath, join(fixtures, 'fake-pi.mjs')])],
+  ]);
+  let manager = new ThreadManager(store, adapters, [cwd], new AttachmentStore(dir), () => []);
+  let coord: CoordinationManager | null = null;
+  let server: ReturnType<typeof coordinationServer> | null = null;
+  const cliSocket = join(dir, 'ipc', 'replace-cli.sock');
+
+  const startCliServer = async (s: Store, m: ThreadManager) => {
+    coord = new CoordinationManager(s, m, cliSocket);
+    server = coordinationServer(coord);
+    await listenPrivate(server, cliSocket);
+    const env = {
+      ...process.env,
+      ...coord.environment('lead-1'),
+      LOOPX_WORKBENCH_TEAM_SOCKET: cliSocket,
+      LOOPX_NODE_BIN: process.execPath,
+    };
+    return async (args: string[]) => {
+      const { stdout } = await execFileAsync(cliBin, args, { env, encoding: 'utf8' });
+      return JSON.parse(stdout) as WorkerSessionRetrievalResponse;
+    };
+  };
+
+  const stopCliServer = async () => {
+    coord?.dispose();
+    coord = null;
+    if (server) {
+      const srv = server;
+      server = null;
+      await new Promise<void>((r) => srv.close(() => r()));
+    }
+  };
+
+  try {
+    new CoordinationManager(store, manager, cliSocket).dispose();
+    createThreadRow(store, 'lead-1', cwd, 'Lead');
+    createThreadRow(store, 'worker-alpha', cwd, 'alpha');
+    store.saveHubSetting(WORKER_SESSION_RETRIEVAL_SETTING_KEY, { enabled: true });
+    store.saveCoordination(
+      'lead-1',
+      JSON.stringify({
+        rootId: 'lead-1',
+        paused: false,
+        directories: [cwd],
+        agents: ['pi'],
+        members: [{ id: 'worker-alpha', name: 'alpha' }],
+        deliveries: [],
+      }),
+    );
+
+    // 1. 15,999-char draft replaced by authoritative completion
+    const draft15999 = ('OLD_SUPERSEDED_DRAFT_15999 ' + 'a'.repeat(64)).repeat(250).slice(0, 15999);
+    store.appendEvent('worker-alpha', 'turn-15999', 'turn.started', { text: 'Draft 15999', userOrigin: 'person' });
+    store.appendEvent('worker-alpha', 'turn-15999', 'message.delta', { text: draft15999.slice(0, 7000) });
+    store.appendEvent('worker-alpha', 'turn-15999', 'message.delta', { text: draft15999.slice(7000) });
+    store.appendEvent('worker-alpha', 'turn-15999', 'message.replace', {
+      id: 'msg-15999',
+      previous: draft15999,
+      text: 'AUTHORITATIVE_COMPLETION_15999 verified.',
+    });
+    store.appendEvent('worker-alpha', 'turn-15999', 'turn.done', { stopReason: 'end_turn' });
+
+    // 2. 16,001-char draft replaced by authoritative completion (previously broke endsWith after mid-slice)
+    const draft16001 = ('OLD_SUPERSEDED_DRAFT_16001 ' + 'b'.repeat(64)).repeat(250).slice(0, 16001);
+    store.appendEvent('worker-alpha', 'turn-16001', 'turn.started', { text: 'Draft 16001', userOrigin: 'person' });
+    store.appendEvent('worker-alpha', 'turn-16001', 'message.delta', { text: draft16001.slice(0, 9000) });
+    store.appendEvent('worker-alpha', 'turn-16001', 'message.delta', { text: draft16001.slice(9000) });
+    store.appendEvent('worker-alpha', 'turn-16001', 'message.replace', {
+      id: 'msg-16001',
+      previous: draft16001,
+      text: 'AUTHORITATIVE_COMPLETION_16001 verified.',
+    });
+    store.appendEvent('worker-alpha', 'turn-16001', 'turn.done', { stopReason: 'end_turn' });
+
+    // 3. Two-segment mid-block suffix replacement (offset = 6000 > 4096, intraOffset = 1904 != 0) without intervening event
+    const prefix6000 = ('KEPT_MIDBLOCK_PREFIX_6000 ' + 'p'.repeat(50)).repeat(100).slice(0, 6000);
+    const tail18000 = ('OLD_MIDBLOCK_TAIL_18000 ' + 'q'.repeat(50)).repeat(300).slice(0, 18000);
+    store.appendEvent('worker-alpha', 'turn-midblock', 'turn.started', { text: 'Midblock replace', userOrigin: 'person' });
+    store.appendEvent('worker-alpha', 'turn-midblock', 'message.delta', { text: prefix6000 });
+    store.appendEvent('worker-alpha', 'turn-midblock', 'message.delta', { text: tail18000 });
+    store.appendEvent('worker-alpha', 'turn-midblock', 'message.replace', {
+      id: 'msg-midblock',
+      previous: tail18000,
+      text: 'AUTHORITATIVE_MIDBLOCK_TAIL_18000',
+    });
+    store.appendEvent('worker-alpha', 'turn-midblock', 'turn.done', { stopReason: 'end_turn' });
+
+    // 4. Short prefix (120 chars) + 18,000-char replaced tail so both prefix & authoritative tail land in 500-char summary
+    const prefix120 = 'KEPT_SHORT_PREFIX_120 ' + 'x'.repeat(98);
+    const tail18000b = ('OLD_SHORTPREFIX_TAIL_18000 ' + 'y'.repeat(50)).repeat(300).slice(0, 18000);
+    store.appendEvent('worker-alpha', 'turn-shortprefix', 'turn.started', { text: 'Short prefix replace', userOrigin: 'person' });
+    store.appendEvent('worker-alpha', 'turn-shortprefix', 'message.delta', { text: prefix120 });
+    store.appendEvent('worker-alpha', 'turn-shortprefix', 'message.delta', { text: tail18000b });
+    store.appendEvent('worker-alpha', 'turn-shortprefix', 'message.replace', {
+      id: 'msg-shortprefix',
+      previous: tail18000b,
+      text: ' AUTHORITATIVE_SHORTPREFIX_TAIL_18000',
+    });
+    store.appendEvent('worker-alpha', 'turn-shortprefix', 'turn.done', { stopReason: 'end_turn' });
+
+    // 5. 40,000-char streamed draft spanning >600 events AND surviving SQLite close/reopen mid-turn before message.replace
+    store.appendEvent('worker-alpha', 'turn-40000', 'turn.started', { text: 'Page-spanning 40k replace', userOrigin: 'person' });
+    let streamed40k = '';
+    for (let i = 1; i <= 610; i++) {
+      const chunk = i === 1 ? 'OLD_SUPERSEDED_DRAFT_40000 ' + 'z'.repeat(39) : 'z'.repeat(65);
+      streamed40k += chunk;
+      store.appendEvent('worker-alpha', 'turn-40000', 'message.delta', { text: chunk });
+    }
+    assert.ok(streamed40k.length > 39000);
+
+    let runCli = await startCliServer(store, manager);
+    // Page 1 scans first 600 events into SQLite open_turns_json (`partial` coverage while turn-40000 is open and >600 events remain).
+    const midSync = await runCli(['session', 'timeline', 'alpha', '--limit', '5', '--execute']);
+    assert.equal(midSync.receipt.coverage_state, 'partial');
+
+    // Simulate daemon restart: close coordination, manager, and SQLite Store, then reopen from disk and finish turn-40000.
+    await stopCliServer();
+    await manager.shutdown();
+    store.close();
+
+    store = new Store(dir);
+    manager = new ThreadManager(store, adapters, [cwd], new AttachmentStore(dir), () => []);
+    store.appendEvent('worker-alpha', 'turn-40000', 'message.replace', {
+      id: 'msg-40000',
+      previous: streamed40k,
+      text: 'AUTHORITATIVE_COMPLETION_40000 after reopen.',
+    });
+    store.appendEvent('worker-alpha', 'turn-40000', 'turn.done', { stopReason: 'end_turn' });
+
+    runCli = await startCliServer(store, manager);
+    // Drain remaining events and verify complete coverage.
+    const catchup = await runCli(['session', 'timeline', 'alpha', '--limit', '10', '--execute']);
+    assert.equal(catchup.receipt.coverage_state, 'complete');
+    assert.equal(catchup.receipt.status, 'completed');
+
+    for (const [expectedToken, turnId] of [
+      ['AUTHORITATIVE_COMPLETION_15999', 'turn-15999'],
+      ['AUTHORITATIVE_COMPLETION_16001', 'turn-16001'],
+      ['KEPT_MIDBLOCK_PREFIX_6000', 'turn-midblock'],
+      ['AUTHORITATIVE_SHORTPREFIX_TAIL_18000', 'turn-shortprefix'],
+      ['AUTHORITATIVE_COMPLETION_40000', 'turn-40000'],
+    ] as const) {
+      const hit = await runCli(['session', 'search', 'alpha', '--query', expectedToken, '--execute']);
+      assert.equal(hit.receipt.coverage_state, 'complete');
+      assert.equal(hit.receipt.status, 'completed');
+      assert.equal(hit.context.hits?.[0]?.turn_id, turnId);
+    }
+
+    for (const supersededToken of [
+      'OLD_SUPERSEDED_DRAFT_15999',
+      'OLD_SUPERSEDED_DRAFT_16001',
+      'OLD_MIDBLOCK_TAIL_18000',
+      'OLD_SHORTPREFIX_TAIL_18000',
+      'OLD_SUPERSEDED_DRAFT_40000',
+    ]) {
+      const miss = await runCli(['session', 'search', 'alpha', '--query', supersededToken, '--execute']);
+      assert.equal(miss.receipt.coverage_state, 'complete');
+      assert.equal(miss.receipt.status, 'empty');
+      assert.equal(miss.receipt.result_count, 0);
+    }
+  } finally {
+    await stopCliServer();
+    await manager.shutdown();
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('long tool outputs preserve tail-only failure status and diagnostics in CLI timeline and search while excluding clean Tier-3 logs', async () => {
+  const h = makeStoreHarness();
+  try {
+    createThreadRow(h.store, 'lead-1', h.cwd, 'Lead');
+    createThreadRow(h.store, 'worker-alpha', h.cwd, 'alpha');
+
+    // 1. Short tool failure without explicit non-zero exit_code
+    h.store.appendEvent('worker-alpha', 'turn-short-fail', 'turn.started', { text: 'Run short check', userOrigin: 'person' });
+    h.store.appendEvent('worker-alpha', 'turn-short-fail', 'tool.end', {
+      id: 'tool-short-fail',
+      name: 'run_command',
+      command: 'check --short',
+      file: 'src/short.ts',
+      status: 'completed',
+      output: 'step 1 ok\nERROR: ShortFailureDiagnostic_770',
+    });
+    h.store.appendEvent('worker-alpha', 'turn-short-fail', 'turn.done', { stopReason: 'end_turn' });
+
+    // 2. Long >12,000-char tool output where the ONLY failure diagnostic appears at the very end of the log
+    const longProgressPrefix = Array.from({ length: 300 }, (_, i) => `[${i + 1}/300] compiling module_${i + 1}.ts ... ok`).join('\n');
+    assert.ok(longProgressPrefix.length > 12000);
+    h.store.appendEvent('worker-alpha', 'turn-long-tail-fail', 'turn.started', { text: 'Run full build', userOrigin: 'person' });
+    h.store.appendEvent('worker-alpha', 'turn-long-tail-fail', 'tool.end', {
+      id: 'tool-long-tail-fail',
+      name: 'run_command',
+      command: 'npm run build',
+      file: 'src/tail_target.ts',
+      exit_code: 0,
+      status: 'completed',
+      output: `${longProgressPrefix}\nERROR: TailOnlyFailureDiagnostic_771 in src/tail_target.ts`,
+    });
+    h.store.appendEvent('worker-alpha', 'turn-long-tail-fail', 'turn.done', { stopReason: 'end_turn' });
+
+    // 3. Streamed tool.start -> tool.update (>12,000 chars ending in TypeError) -> tool.end (without repeating output)
+    h.store.appendEvent('worker-alpha', 'turn-streamed-tool-fail', 'turn.started', { text: 'Run streamed tool', userOrigin: 'person' });
+    h.store.appendEvent('worker-alpha', 'turn-streamed-tool-fail', 'tool.start', {
+      id: 'tool-stream-1',
+      kind: 'execute',
+      status: 'in_progress',
+      input: { command: 'node verify.mjs', path: 'src/stream_verify.ts' },
+    });
+    h.store.appendEvent('worker-alpha', 'turn-streamed-tool-fail', 'tool.update', {
+      id: 'tool-stream-1',
+      status: 'in_progress',
+      output: `${longProgressPrefix}\nTypeError: StreamedUpdateTailFailure_772`,
+    });
+    h.store.appendEvent('worker-alpha', 'turn-streamed-tool-fail', 'tool.end', {
+      id: 'tool-stream-1',
+      status: 'completed',
+    });
+    h.store.appendEvent('worker-alpha', 'turn-streamed-tool-fail', 'turn.done', { stopReason: 'end_turn' });
+
+    // 4. Long >12,000-char clean tool output (must stay status=completed, has_error=false, and exclude interior Tier-3 dump text)
+    h.store.appendEvent('worker-alpha', 'turn-long-clean', 'turn.started', { text: 'Run clean suite', userOrigin: 'person' });
+    h.store.appendEvent('worker-alpha', 'turn-long-clean', 'tool.end', {
+      id: 'tool-long-clean',
+      name: 'run_command',
+      command: 'npm run test:clean',
+      file: 'src/clean.ts',
+      exit_code: 0,
+      status: 'completed',
+      output: `CleanTier3InteriorDecoy_773\n${longProgressPrefix}\n0 errors, 0 warnings — All steps done`,
+    });
+    h.store.appendEvent('worker-alpha', 'turn-long-clean', 'message.delta', { text: 'Clean suite finished.' });
+    h.store.appendEvent('worker-alpha', 'turn-long-clean', 'turn.done', { stopReason: 'end_turn' });
+
+    h.store.saveHubSetting(WORKER_SESSION_RETRIEVAL_SETTING_KEY, { enabled: true });
+    h.store.saveCoordination(
+      'lead-1',
+      JSON.stringify({
+        rootId: 'lead-1',
+        paused: false,
+        directories: [h.cwd],
+        agents: ['pi'],
+        members: [{ id: 'worker-alpha', name: 'alpha' }],
+        deliveries: [],
+      }),
+    );
+
+    const coord = new CoordinationManager(h.store, h.manager, h.socket);
+    const localServer = coordinationServer(coord);
+    const cliSocket = join(h.dir, 'ipc', 'tail-tool-cli.sock');
+    await listenPrivate(localServer, cliSocket);
+
+    try {
+      const env = { ...process.env, ...coord.environment('lead-1'), LOOPX_WORKBENCH_TEAM_SOCKET: cliSocket, LOOPX_NODE_BIN: process.execPath };
+      const runCli = async (args: string[]) => {
+        const { stdout } = await execFileAsync(cliBin, args, { env, encoding: 'utf8' });
+        return JSON.parse(stdout) as WorkerSessionRetrievalResponse;
+      };
+
+      const timeline = await runCli(['session', 'timeline', 'alpha', '--limit', '10', '--execute']);
+      assert.equal(timeline.receipt.coverage_state, 'complete');
+      assert.equal(timeline.receipt.status, 'completed');
+
+      const byTurn = new Map((timeline.context.timeline ?? []).map((item) => [item.turn_id, item]));
+      assert.equal(byTurn.get('turn-short-fail')?.status, 'error');
+      assert.equal(byTurn.get('turn-short-fail')?.has_error, true);
+      assert.equal(byTurn.get('turn-short-fail')?.event_kind, 'tool_error');
+
+      assert.equal(byTurn.get('turn-long-tail-fail')?.status, 'error');
+      assert.equal(byTurn.get('turn-long-tail-fail')?.has_error, true);
+      assert.equal(byTurn.get('turn-long-tail-fail')?.event_kind, 'tool_error');
+
+      assert.equal(byTurn.get('turn-streamed-tool-fail')?.status, 'error');
+      assert.equal(byTurn.get('turn-streamed-tool-fail')?.has_error, true);
+      assert.equal(byTurn.get('turn-streamed-tool-fail')?.event_kind, 'tool_error');
+      assert.deepEqual(byTurn.get('turn-streamed-tool-fail')?.touched_files, ['src/stream_verify.ts']);
+
+      assert.equal(byTurn.get('turn-long-clean')?.status, 'completed');
+      assert.equal(byTurn.get('turn-long-clean')?.has_error, false);
+      assert.equal(byTurn.get('turn-long-clean')?.event_kind, 'tool_call');
+
+      // Tail diagnostics are searchable via CLI even when occurring past 12,000 chars of stdout.
+      const tailHit = await runCli(['session', 'search', 'alpha', '--query', 'TailOnlyFailureDiagnostic_771', '--execute']);
+      assert.equal(tailHit.receipt.status, 'completed');
+      assert.equal(tailHit.context.hits?.[0]?.turn_id, 'turn-long-tail-fail');
+
+      const streamHit = await runCli(['session', 'search', 'alpha', '--query', 'StreamedUpdateTailFailure_772', '--execute']);
+      assert.equal(streamHit.receipt.status, 'completed');
+      assert.equal(streamHit.context.hits?.[0]?.turn_id, 'turn-streamed-tool-fail');
+
+      // Clean long tool dump remains excluded as Tier-3 raw output.
+      const cleanDumpMiss = await runCli(['session', 'search', 'alpha', '--query', 'CleanTier3InteriorDecoy_773', '--execute']);
+      assert.equal(cleanDumpMiss.receipt.status, 'empty');
+      assert.equal(cleanDumpMiss.receipt.result_count, 0);
+    } finally {
+      coord.dispose();
+      await new Promise<void>((r) => localServer.close(() => r()));
+    }
+  } finally {
+    await h.close();
+  }
+});
