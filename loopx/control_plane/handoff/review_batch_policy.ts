@@ -4,8 +4,11 @@
  */
 
 import {createHash} from "node:crypto";
-import type {JsonObject, JsonValue} from "../effect_program.ts";
+import {stripPythonWhitespace} from "../coordination/python_whitespace.ts";
+import type {JsonObject} from "../runtime_decode.ts";
 import {EffectRuntimeRequestError} from "../effect_runtime_errors.ts";
+
+type JsonValue = unknown;
 
 export const REVIEW_BATCH_REQUEST_SCHEMA = "review_batch_request_v0";
 export const REVIEW_BATCH_SCHEMA = "review_batch_v0";
@@ -83,8 +86,11 @@ function pyInt(value: unknown, fallback: number, label: string): number {
   if (typeof value === "boolean") {
     return value ? 1 : 0;
   }
-  if (typeof value === "string" && /^[+-]?\d+$/.test(value.trim())) {
-    return Number.parseInt(value.trim(), 10);
+  if (typeof value === "string") {
+    const stripped = stripPythonWhitespace(value);
+    if (/^[+-]?\d+$/.test(stripped)) {
+      return Number.parseInt(stripped, 10);
+    }
   }
   throw new EffectRuntimeRequestError(`${label} must be an integer`);
 }
@@ -104,11 +110,11 @@ function requireList(value: unknown, label: string): unknown[] {
 }
 
 function requireText(value: unknown, label: string, maximum = 1000): string {
-  const text = pyStrOrEmpty(value).trim();
+  const text = stripPythonWhitespace(pyStrOrEmpty(value));
   if (!text) {
     throw new EffectRuntimeRequestError(`${label} is required`);
   }
-  if (text.length > maximum) {
+  if (Array.from(text).length > maximum) {
     throw new EffectRuntimeRequestError(`${label} exceeds ${maximum} characters`);
   }
   return text;
@@ -132,7 +138,7 @@ function requireToken(value: unknown, label: string): string {
 function rejectRawKeys(value: unknown, label: string): void {
   if (isPlainObject(value)) {
     for (const [rawKey, item] of Object.entries(value)) {
-      const key = rawKey.trim().toLowerCase();
+      const key = stripPythonWhitespace(rawKey).toLowerCase();
       if (FORBIDDEN_RAW_KEYS.has(key)) {
         throw new EffectRuntimeRequestError(
           `${label} contains forbidden raw/private field ${pyReprStr(rawKey)}`,

@@ -129,3 +129,31 @@ test("bindReviewBatchDecisions enforces exact batch and candidate digest integri
     /unsupported review batch operation/,
   );
 });
+
+test("requireText uses Unicode code points and Python whitespace stripping for digest parity", () => {
+  const req = sampleRequest();
+  const c0 = req.candidate_sources[0].candidates[0];
+  c0.title = `${"x".repeat(299)}\u{20BB7}`;
+  c0.summary = "\u0085\uFEFFsummary with nel and bom\u0085";
+  const batch = buildReviewBatch(req);
+  const candidates = batch.candidates as Array<Record<string, unknown>>;
+  const target = candidates.find((c) => c.candidate_id === c0.candidate_id)!;
+  assert.equal(target.summary, "\uFEFFsummary with nel and bom");
+
+  const receipt = bindReviewBatchDecisions(batch, {
+    schema_version: REVIEW_BATCH_DECISIONS_SCHEMA,
+    decision_digest: batch.decision_digest,
+    decisions: [
+      {
+        candidate_id: target.candidate_id,
+        candidate_decision_digest: target.decision_digest,
+        decision: "approve",
+        note: `${"n".repeat(599)}\u{1F600}`,
+      },
+    ],
+  });
+  assert.equal(receipt.schema_version, REVIEW_BATCH_DECISION_RECEIPT_SCHEMA);
+
+  c0.title = `${"x".repeat(300)}\u{20BB7}`;
+  assert.throws(() => buildReviewBatch(req), /exceeds 300 characters/);
+});
