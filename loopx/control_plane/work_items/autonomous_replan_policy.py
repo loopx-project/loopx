@@ -1,16 +1,14 @@
-"""Policy, identity, guidance, and CLI action helpers for autonomous replan."""
+"""Python adapter for TS-owned autonomous replan policy, identity, and CLI actions."""
 
 from __future__ import annotations
 
-import hashlib
-import json
 import shlex
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
+from typing import cast
 
+from ..effect_runtime import EffectRuntimeRejected, effect_runtime_result
 from ..todos.contract import normalize_todo_id, normalize_todo_replan_obligation_id
-from .external_progress_review import EXTERNAL_PROGRESS_REVIEW_TRIGGER_KIND
-from .progress_observation import replan_writeback_requirements
 from .replan_settlement import (
     project_todo_lifecycle_settlement_reentry as project_todo_lifecycle_reentry_effect,
 )
@@ -39,23 +37,9 @@ REPLAN_NOVELTY_GUIDANCE = (
     " Use the host-projected coverage ledger and produce a typed semantic delta; "
     "repeated observations cannot close replan."
 )
-# Unchanged-poll streak before a monitor-only lane is forced to replan. Kept
-# deliberately above the 2-turn run-history stall threshold: quiet monitors
-# legitimately wait several cadence cycles for external evidence, and forcing
-# replan after two unchanged polls creates churn for slow external sources.
 MONITOR_NO_CHANGE_STREAK_THRESHOLD = 5
 
-_BASE_IDENTITY_KEYS: tuple[str, ...] = (
-    "frontier_identity",
-    "frontier_revision",
-    "monitor_target_id",
-    "progress_fingerprint",
-    "agent_id",
-)
-_DEAD_MONITOR_KINDS = frozenset({"dead_monitor_repeat", "monitor_no_change_streak"})
-_STALL_LOOP_KINDS = frozenset({"no_progress_streak", "repeated_action_loop"})
-_PERIODIC_REVIEW_KINDS = frozenset({"periodic_review", "periodic_review_due"})
-_LEGACY_REVISION_KINDS = frozenset({"goal_acceptance_stale", "goal_acceptance_unbound"})
+_POLICY_HANDLER = "work_item.autonomous_replan_policy.evaluate"
 
 
 @dataclass(slots=True)
@@ -72,34 +56,68 @@ class TriggerEvidenceSummary:
     agent_ids: set[str] = field(default_factory=set)
 
 
+def _to_plain_json(value: object) -> object:
+    if isinstance(value, Mapping):
+        return {str(k): _to_plain_json(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_to_plain_json(item) for item in value]
+    if value is None or isinstance(value, (str, int, float, bool)):
+        return value
+    return str(value)
+
+
+def _evaluate_ts_policy(request: Payload) -> Payload:
+    try:
+        result = effect_runtime_result(_POLICY_HANDLER, request)
+    except EffectRuntimeRejected as exc:
+        raise ValueError(str(exc)) from None
+    if not isinstance(result, Mapping):
+        raise RuntimeError("TypeScript autonomous_replan_policy result must be an object")
+    return dict(result)
+
+
+def _optional_payload(value: object) -> Payload | None:
+    return dict(value) if isinstance(value, Mapping) else None
+
+
+def _summary_to_payload(summary: TriggerEvidenceSummary) -> Payload:
+    return {
+        "dead_monitor": _optional_payload(summary.dead_monitor),
+        "blocked_successor": _optional_payload(summary.blocked_successor),
+        "review": _optional_payload(summary.review),
+        "typed_progress": _optional_payload(summary.typed_progress),
+        "has_agent_attribution": summary.has_agent_attribution,
+        "has_stall_loop": summary.has_stall_loop,
+        "has_periodic_review": summary.has_periodic_review,
+        "agent_ids": sorted(summary.agent_ids),
+    }
+
+
 def summarize_trigger_evidence(evidence: Sequence[PayloadView]) -> TriggerEvidenceSummary:
     """Collect trigger categories, agent attribution, and review state in one pass."""
 
-    summary = TriggerEvidenceSummary()
-    for item in evidence:
-        kind = item.get("kind")
-        if summary.dead_monitor is None and kind in _DEAD_MONITOR_KINDS:
-            summary.dead_monitor = item
-        if summary.blocked_successor is None and kind == "blocked_successor_no_progress_repeat":
-            summary.blocked_successor = item
-        if summary.review is None and kind == EXTERNAL_PROGRESS_REVIEW_TRIGGER_KIND:
-            summary.review = item
-        if (
-            summary.typed_progress is None
-            and kind == "typed_progress_repeat"
-            and isinstance(item.get("progress_baseline"), Mapping)
-        ):
-            summary.typed_progress = item
-        if "agent_id" in item:
-            summary.has_agent_attribution = True
-            agent_text = str(item.get("agent_id") or "").strip()
-            if agent_text:
-                summary.agent_ids.add(agent_text)
-        if kind in _STALL_LOOP_KINDS:
-            summary.has_stall_loop = True
-        if kind in _PERIODIC_REVIEW_KINDS:
-            summary.has_periodic_review = True
-    return summary
+    result = _evaluate_ts_policy(
+        {
+            "operation": "summarize_trigger_evidence",
+            "evidence": [_to_plain_json(item) for item in evidence],
+        }
+    )
+    raw_agents = result.get("agent_ids")
+    agents = (
+        {str(agent) for agent in raw_agents if str(agent).strip()}
+        if isinstance(raw_agents, list)
+        else set()
+    )
+    return TriggerEvidenceSummary(
+        dead_monitor=_optional_payload(result.get("dead_monitor")),
+        blocked_successor=_optional_payload(result.get("blocked_successor")),
+        review=_optional_payload(result.get("review")),
+        typed_progress=_optional_payload(result.get("typed_progress")),
+        has_agent_attribution=bool(result.get("has_agent_attribution")),
+        has_stall_loop=bool(result.get("has_stall_loop")),
+        has_periodic_review=bool(result.get("has_periodic_review")),
+        agent_ids=agents,
+    )
 
 
 def todo_actions_for_summary(
@@ -110,171 +128,47 @@ def todo_actions_for_summary(
 ) -> list[Payload]:
     """Build capped todo action guidance from summarized trigger evidence."""
 
-    todo_actions: list[Payload] = []
     first_open_text = public_safe_compact_text(first_open.get("text"), limit=140)
-    if first_open_text:
-        action: Payload = {"action": "split", "role": "agent", "text": first_open_text}
-        if first_open.get("priority"):
-            action["priority"] = first_open.get("priority")
-        todo_actions.append(action)
-
-    if summary.blocked_successor:
-        todo_actions.append(
-            {
-                "action": "add",
-                "role": "agent",
-                "priority": "P1",
-                "text": (
-                    "discover and promote one safe in-scope evidence-backed successor; "
-                    "otherwise record a new evidence-backed blocker or bounded terminal"
-                ),
-            }
-        )
-    elif summary.dead_monitor:
-        todo_actions.append(
-            {
-                "action": "add",
-                "role": "agent",
-                "priority": "P1",
-                "text": (
-                    "resolve the repeated monitor target with watch-lane expiry, "
-                    "a concrete blocker, todo supersede, or successor runnable todo"
-                ),
-            }
-        )
-    elif summary.review:
-        todo_actions.append(
-            {
-                "action": "add",
-                "role": "agent",
-                "priority": "P1",
-                "text": (
-                    "select a slice whose next change serves a named acceptance "
-                    "criterion or adds evidence about it, or record with evidence why "
-                    "the current slice is a necessary prerequisite or why the plan "
-                    "stands; renamed, reordered or restated material and self-declared "
-                    "advancement are not progress"
-                ),
-            }
-        )
-    else:
-        todo_actions.append(
-            {
-                "action": "add",
-                "role": "agent",
-                "priority": "P1",
-                "text": (
-                    "write a compact replan record naming trigger, selected next slice, "
-                    "validation command, and stop condition"
-                ),
-            }
-        )
-
-    if summary.has_stall_loop:
-        todo_actions.append(
-            {
-                "action": "retire",
-                "role": "agent",
-                "priority": "P2",
-                "text": (
-                    "retire or downgrade stale monitor-only next actions after the "
-                    "executable replan is selected"
-                ),
-            }
-        )
-    if summary.has_periodic_review:
-        todo_actions.append(
-            {
-                "action": "ask_decision",
-                "role": "user",
-                "priority": "P2",
-                "text": (
-                    "ask the operator only if the review changes authorized goal scope, "
-                    "public claims, resource budget, or protected scope"
-                ),
-            }
-        )
-    return todo_actions[:3]
+    raw_priority = first_open.get("priority")
+    result = _evaluate_ts_policy(
+        {
+            "operation": "todo_actions_for_summary",
+            "summary": _summary_to_payload(summary),
+            "first_open_text": first_open_text,
+            "first_open_priority": _to_plain_json(raw_priority) if raw_priority else None,
+        }
+    )
+    raw_actions = result.get("todo_actions")
+    return (
+        [dict(item) for item in raw_actions if isinstance(item, Mapping)]
+        if isinstance(raw_actions, list)
+        else []
+    )
 
 
 def recommended_action_for_summary(summary: TriggerEvidenceSummary) -> str:
     """Resolve the primary recommended action from summarized trigger evidence."""
 
-    if summary.blocked_successor:
-        return (
-            "run a bounded autonomous replan for the exact blocked successor: "
-            "promote one safe in-scope evidence-backed successor when available; "
-            "otherwise record a new evidence-backed blocker or coverage-backed terminal"
-        )
-    if summary.dead_monitor:
-        return (
-            "resolve a dead monitor loop with a new evidence-backed blocker, todo "
-            "supersede, runnable successor, or coverage-backed terminal before another "
-            "quiet monitor poll"
-        )
-    if summary.review:
-        raw_count = summary.review.get("run_count")
-        run_count = (
-            int(raw_count) if isinstance(raw_count, (int, float, str)) and raw_count else 0
-        )
-        return (
-            "run a bounded autonomous replan: the last "
-            f"{run_count} observed changes were judged "
-            "not to serve an acceptance criterion or add evidence about one; name the "
-            "criterion the next slice serves and how it will be validated, or keep the "
-            "plan with a typed observation that carries new evidence"
-        )
-    if summary.has_periodic_review:
-        return (
-            "run a bounded autonomous periodic review: keep, split, add, retire, or ask for "
-            "a decision; then update todos and select the next validated slice"
-        )
-    return (
-        "run an autonomous replan after two consecutive stalled turns before another "
-        "monitor-only or repeated action consumes the eligible turn"
+    result = _evaluate_ts_policy(
+        {
+            "operation": "recommended_action_for_summary",
+            "summary": _summary_to_payload(summary),
+        }
     )
+    return str(result.get("recommended_action") or "")
 
 
 def extra_fields_for_summary(summary: TriggerEvidenceSummary) -> Payload:
     """Build optional frontier and review baseline fields from summarized triggers."""
 
-    extra_fields: Payload = {}
-    if summary.blocked_successor and summary.blocked_successor.get("frontier_identity"):
-        extra_fields["frontier_identity"] = summary.blocked_successor.get("frontier_identity")
-    elif summary.dead_monitor and summary.dead_monitor.get("monitor_target_id"):
-        extra_fields["frontier_identity"] = summary.dead_monitor.get("monitor_target_id")
-    if summary.typed_progress:
-        extra_fields["progress_baseline"] = summary.typed_progress["progress_baseline"]
-        extra_fields["frontier_identity"] = (
-            "progress:" + str(summary.typed_progress.get("progress_fingerprint") or "")
-        )
-    if summary.review:
-        if summary.review.get("frontier_identity"):
-            extra_fields["frontier_identity"] = summary.review["frontier_identity"]
-        # The evaluated window's typed observation is the discharge baseline:
-        # the writeback semantics accept only a genuinely new surface,
-        # hypothesis, probe family, blocker or terminal coverage against it.
-        if isinstance(summary.review.get("progress_baseline"), Mapping):
-            extra_fields["progress_baseline"] = summary.review["progress_baseline"]
-        # Every typed claim made while the obligation formed travels with it, so
-        # the outcome owner can refuse a replay of any of them, not only the newest.
-        raw_window = summary.review.get("progress_window")
-        if isinstance(raw_window, list):
-            extra_fields["progress_window"] = list(raw_window)
-        raw_ids = summary.review.get("evidence_ids")
-        extra_fields["external_progress_review"] = {
-            "schema_version": summary.review.get("schema_version"),
-            "signal": summary.review.get("signal"),
-            "run_count": summary.review.get("run_count"),
-            "threshold": summary.review.get("threshold"),
-            "evidence_ids": list(raw_ids) if isinstance(raw_ids, list) else [],
-            "contract_revision": summary.review.get("contract_revision"),
-            "consecutive_drift": summary.review.get("consecutive_drift"),
-            "unevaluated_transitions": summary.review.get("unevaluated_transitions"),
-            "model_authority": "none",
-            "effect": "required_obligation_under_goal_policy",
+    result = _evaluate_ts_policy(
+        {
+            "operation": "extra_fields_for_summary",
+            "summary": _summary_to_payload(summary),
         }
-    return extra_fields
+    )
+    raw_extra = result.get("extra_fields")
+    return dict(raw_extra) if isinstance(raw_extra, Mapping) else {}
 
 
 def build_replan_novelty_policy() -> dict[str, str]:
@@ -293,9 +187,7 @@ def with_replan_novelty_guidance(action: str) -> str:
 
     marker = "host-projected coverage ledger"
     normalized = str(action or "").strip()
-    if marker in normalized:
-        return normalized
-    return normalized + REPLAN_NOVELTY_GUIDANCE
+    return normalized if marker in normalized else normalized + REPLAN_NOVELTY_GUIDANCE
 
 
 def replan_obligation_id_from_packet(value: object) -> str | None:
@@ -365,161 +257,45 @@ def build_autonomous_replan_cli_actions(
     successor_closeout_guard: str | None = None,
     quota_guard_action: str | None = None,
 ) -> list[str]:
-    lifecycle_reentry = project_todo_lifecycle_settlement_reentry(
-        payload,
-        goal_id=goal_id,
-        lifecycle_actor_args=lifecycle_actor_args,
-        scoped_cli_args=scoped_cli_args,
-        runtime_root=runtime_root,
-        quota_guard_action=quota_guard_action,
+    """Build exact next CLI actions from TS-owned replan policy rules."""
+
+    result = _evaluate_ts_policy(
+        {
+            "operation": "build_cli_actions",
+            "payload": _to_plain_json(payload),
+            "goal_id": goal_id,
+            "settlement_args": settlement_args,
+            "scoped_cli_args": scoped_cli_args,
+            "quota_spend_action": quota_spend_action,
+            "settlement_chain_ready": settlement_chain_ready,
+            "command_prefix": command_prefix,
+            "lifecycle_actor_args": shlex.split(lifecycle_actor_args),
+            "quota_scoped_argv": shlex.split(scoped_cli_args),
+            "runtime_root": runtime_root,
+            "successor_closeout_guard": successor_closeout_guard,
+            "quota_guard_argv": (
+                shlex.split(quota_guard_action) if quota_guard_action else None
+            ),
+        }
     )
-    if lifecycle_reentry is not None:
-        raw_actions = lifecycle_reentry.get("next_cli_actions")
-        return [str(action) for action in raw_actions] if isinstance(raw_actions, list) else []
-    raw_packet = payload.get("replan_action_packet")
-    packet: PayloadView = raw_packet if isinstance(raw_packet, Mapping) else {}
-    raw_writeback = packet.get("writeback_contract")
-    writeback_contract: PayloadView = raw_writeback if isinstance(raw_writeback, Mapping) else {}
-    successor_command = str(writeback_contract.get("successor_command") or "").strip()
-    if successor_command:
-        if settlement_chain_ready and successor_closeout_guard:
-            return [
-                "execute replan_action_packet.writeback_contract.successor_command",
-                successor_closeout_guard,
-                "finish only the original Turn's returned settlement actions before ending the heartbeat; "
-                "do not execute or select its successor",
-            ]
-        return [
-            "execute replan_action_packet.writeback_contract.successor_command",
-            "on host_action=end_current_heartbeat: stop",
-        ]
-    raw_obligation = payload.get("autonomous_replan_obligation")
-    obligation: PayloadView = raw_obligation if isinstance(raw_obligation, Mapping) else payload
-    preferred_input = writeback_contract.get("preferred_input")
-    if preferred_input == "verified_replan_writeback":
-        return [quota_spend_action] if settlement_chain_ready else []
-    semantic_delta_args = (
-        ""
-        if preferred_input == "exact_historical_ack"
-        else str(
-            writeback_contract.get("cli_semantic_args")
-            or replan_writeback_requirements(obligation)["cli_semantic_args"]
-        )
+    raw_actions = result.get("next_cli_actions")
+    return (
+        [str(action) for action in cast(list[object], raw_actions)]
+        if isinstance(raw_actions, list)
+        else []
     )
-    delivery_args = (
-        "--delivery-batch-scale single_surface "
-        "--delivery-outcome outcome_progress "
-        if settlement_chain_ready
-        else ""
-    )
-    cli_prefix = command_prefix.strip() or "loopx"
-    refresh_action = (
-        f"{cli_prefix} --format json refresh-state --goal-id {goal_id} "
-        "--progress-scope agent_lane "
-        "--classification bounded_replan_progress "
-        "--delivery-boundary semantic_closeout "
-        f"{delivery_args}{semantic_delta_args}"
-        f"{settlement_args}{scoped_cli_args}"
-    )
-    return [refresh_action, quota_spend_action] if settlement_chain_ready else [refresh_action]
-
-
-def _obligation_digest(identity_payload: PayloadView) -> str:
-    encoded = json.dumps(
-        identity_payload,
-        sort_keys=True,
-        ensure_ascii=True,
-        default=str,
-    ).encode("utf-8")
-    return "replan-" + hashlib.sha256(encoded).hexdigest()[:16]
-
-
-def _extract_trigger_identities(
-    triggers: object,
-) -> tuple[list[Payload], dict[tuple[object, object], str]]:
-    """Build canonical trigger identities and legacy revisions in one pass."""
-
-    trigger_identity: list[Payload] = []
-    legacy_revisions: dict[tuple[object, object], str] = {}
-    if not isinstance(triggers, Sequence) or isinstance(triggers, (str, bytes)):
-        return trigger_identity, legacy_revisions
-    for trigger in triggers:
-        if not isinstance(trigger, Mapping):
-            continue
-        kind = trigger.get("kind")
-        keys = _BASE_IDENTITY_KEYS
-        if kind == "completed_advancement_without_successor":
-            keys = (*keys, "todo_id", "completion_turn_key")
-        elif kind in _PERIODIC_REVIEW_KINDS:
-            keys = (*keys, "latest_generated_at", "oldest_counted_generated_at")
-        entry: Payload = {"kind": kind} if kind is not None else {}
-        for key in keys:
-            val = trigger.get(key)
-            if val is not None:
-                entry[key] = (
-                    trigger.get("obligation_identity_revision", val)
-                    if key == "frontier_revision"
-                    else val
-                )
-        trigger_identity.append(entry)
-        legacy_rev = trigger.get("legacy_frontier_revision")
-        if kind in _LEGACY_REVISION_KINDS and isinstance(legacy_rev, str):
-            legacy_revisions[(kind, trigger.get("frontier_revision"))] = legacy_rev
-    return trigger_identity, legacy_revisions
 
 
 def ensure_replan_novelty_policy(obligation: PayloadView) -> Payload:
     """Upgrade any legacy obligation onto the policy-owned evidence path."""
 
-    normalized: Payload = dict(obligation)
-    policy = build_replan_novelty_policy()
-    if normalized.get("resolution_mode") == TODO_LIFECYCLE_SETTLEMENT_RESOLUTION_MODE:
-        normalized["recommended_action"] = str(
-            normalized.get("recommended_action") or "settle the exact completed Todo lifecycle"
-        ).strip()
-        policy["writeback"] = "todo_lifecycle_or_typed_successor"
-    else:
-        normalized["recommended_action"] = with_replan_novelty_guidance(
-            str(normalized.get("recommended_action") or "run a bounded autonomous replan")
-        )
-    normalized["replan_novelty_policy"] = policy
-    rearmed_after = normalize_todo_replan_obligation_id(
-        normalized.get("rearmed_after_obligation_id")
+    result = _evaluate_ts_policy(
+        {
+            "operation": "ensure_novelty_policy",
+            "obligation": _to_plain_json(obligation),
+        }
     )
-    if rearmed_after:
-        normalized["rearmed_after_obligation_id"] = rearmed_after
-    else:
-        normalized.pop("rearmed_after_obligation_id", None)
-
-    trigger_identity, legacy_revisions = _extract_trigger_identities(normalized.get("triggers"))
-    identity_payload: Payload = {
-        "schema_version": normalized.get("schema_version"),
-        "agent_id": normalized.get("agent_id"),
-        "frontier_identity": normalized.get("frontier_identity"),
-        "rearmed_after_obligation_id": rearmed_after,
-        "trigger_identity": trigger_identity,
-    }
-    normalized["obligation_id"] = _obligation_digest(identity_payload)
-    # The pre-stable acceptance checkpoint included the current Todo timestamp.
-    # Derive its exact original obligation from the same canonical trigger set.
-    # This preserves an already-admitted Turn only while its owner/source still
-    # matches; it does not mint an alternative identity for a fresh admission.
-    if legacy_revisions:
-        legacy_identity = [
-            {
-                **entry,
-                "frontier_revision": legacy_revisions.get(
-                    (entry.get("kind"), entry.get("frontier_revision")),
-                    entry.get("frontier_revision"),
-                ),
-            }
-            if "frontier_revision" in entry
-            else entry
-            for entry in trigger_identity
-        ]
-        normalized["legacy_obligation_id"] = _obligation_digest(
-            {**identity_payload, "trigger_identity": legacy_identity}
-        )
-    else:
-        normalized.pop("legacy_obligation_id", None)
-    return normalized
+    normalized = result.get("obligation")
+    if not isinstance(normalized, Mapping):
+        raise RuntimeError("TypeScript ensure_novelty_policy result must be an object")
+    return dict(normalized)
