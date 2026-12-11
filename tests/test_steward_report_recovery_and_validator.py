@@ -3,6 +3,7 @@ import contextlib
 from datetime import datetime, timedelta, timezone
 import json
 import logging
+from pathlib import Path
 
 import pytest
 
@@ -1838,7 +1839,9 @@ def test_acquire_steward_task_lease_rotates_idempotency_key_when_expired_lease_c
     assert acquire_argv[acquire_argv.index("--expected-version") + 1] == "1"
 
 
-def test_followup_rearm_unblocks_wait_interrupted_and_uncertain_timeout_on_material_change_or_manual_run() -> None:
+def test_followup_rearm_reconciles_persisted_native_effects_before_terminal_rearm(
+    tmp_path: Path,
+) -> None:
     from types import SimpleNamespace
 
     from loopx.capabilities.native_chat.steward_monitor_signals import rearm_exhausted_followup_if_needed
@@ -1850,6 +1853,7 @@ def test_followup_rearm_unblocks_wait_interrupted_and_uncertain_timeout_on_mater
         resolve_advancement_turn_id,
     )
     from loopx.capabilities.native_chat.steward_turn import native_steward_client_id
+    from loopx.control_plane.effect_program import SettlementIdentity
 
     actor = {
         "schema_version": "loopx_steward_managed_actor_v0",
@@ -1869,21 +1873,260 @@ def test_followup_rearm_unblocks_wait_interrupted_and_uncertain_timeout_on_mater
     base = advancement_turn_id(todo)
     base_client = native_steward_client_id(actor, base)
     completed_iso = "2026-12-08T10:46:00Z"
-    after_cooldown = (
-        datetime.fromisoformat(completed_iso.replace("Z", "+00:00")).timestamp()
-        + ADVANCEMENT_PRECOMMIT_RETRY_COOLDOWN_SECONDS
-        + 10
-    )
+    completed_epoch = datetime.fromisoformat(completed_iso.replace("Z", "+00:00")).timestamp()
+    after_cooldown = completed_epoch + ADVANCEMENT_PRECOMMIT_RETRY_COOLDOWN_SECONDS + 10
 
     class FakeStore:
-        def __init__(self, turn: dict[str, object]) -> None:
+        def __init__(
+            self,
+            turn: dict[str, object],
+            *,
+            events: list[dict[str, object]] | None = None,
+        ) -> None:
             self._turn = turn
+            self._events = events
 
         def turn_for_client(self, session_id: str, client_turn_id: str):
             assert session_id == actor["session_id"]
             return self._turn if client_turn_id == base_client else None
 
+        def events_after(self, session_id: str, turn_id: str, after: object):
+            assert session_id == actor["session_id"]
+            assert after is None
+            return list(self._events or []) if turn_id == self._turn.get("turn_id") else []
+
+    def _run_rearm(
+        store: FakeStore,
+        *,
+        allow_terminal_rearm: bool,
+        poll_turn_instance_id: str = "manual-run-now.prop1",
+        runtime_root: Path | None = None,
+    ) -> tuple[bool, list[list[str]]]:
+        updates: list[list[str]] = []
+        controller = (
+            SimpleNamespace(store=store, coordination_runtime_root=runtime_root)
+            if runtime_root is not None
+            else SimpleNamespace(store=store)
+        )
+        rearmed = rearm_exhausted_followup_if_needed(
+            controller,
+            actor=actor,
+            monitor_todo=monitor_todo,
+            poll_turn_instance_id=poll_turn_instance_id,
+            read_todos=lambda _a: [todo],
+            acquire_lease=lambda _a, _t, _k: {"lease": {"version": 3}},
+            release_lease=lambda _a, _t, _l: {},
+            run_command=lambda _c, argv: updates.append(list(argv)) or {"ok": True},
+            allow_terminal_rearm=allow_terminal_rearm,
+        )
+        return rearmed, updates
+
+    # 1. Exact reviewer counterexample: completed native Turn with recorded state writes and quota spend
+    #    (and absent optional outer Chat delivery fields) MUST NOT qualify for terminal re-arm.
+    committed_without_chat_delivery = {
+        "turn_id": "turn-committed-1",
+        "session_id": actor["session_id"],
+        "status": "completed",
+        "completed_at": completed_iso,
+        "response": {
+            "schema_version": "loopx_chat_agent_response_v0",
+            "message": "done",
+            "native_loopx": {
+                "ok": True,
+                "status": "committed",
+                "result_kind": "validated_progress",
+                "effects": {
+                    "host_invoked": True,
+                    "state_written": True,
+                    "quota_spent": True,
+                    "scheduler_acknowledged": True,
+                },
+                "schema_version": "loopx_turn_execution_v0",
+            },
+        },
+    }
+    partial_state_written = {
+        "status": "completed",
+        "completed_at": completed_iso,
+        "response": {
+            "schema_version": "loopx_chat_agent_response_v0",
+            "native_loopx": {
+                "ok": False,
+                "status": "failed",
+                "effects": {
+                    "host_invoked": True,
+                    "state_written": True,
+                    "quota_spent": False,
+                    "scheduler_acknowledged": False,
+                },
+                "schema_version": "loopx_turn_execution_v0",
+            },
+        },
+    }
+    partial_quota_spent = {
+        "status": "completed",
+        "completed_at": completed_iso,
+        "response": {
+            "schema_version": "loopx_chat_agent_response_v0",
+            "native_loopx": {
+                "ok": False,
+                "status": "failed",
+                "effects": {
+                    "host_invoked": True,
+                    "state_written": False,
+                    "quota_spent": True,
+                    "scheduler_acknowledged": False,
+                },
+                "schema_version": "loopx_turn_execution_v0",
+            },
+        },
+    }
+    partial_scheduler_acked = {
+        "status": "completed",
+        "completed_at": completed_iso,
+        "response": {
+            "schema_version": "loopx_chat_agent_response_v0",
+            "native_loopx": {
+                "ok": False,
+                "status": "stopped",
+                "effects": {
+                    "host_invoked": True,
+                    "state_written": False,
+                    "quota_spent": False,
+                    "scheduler_acknowledged": True,
+                },
+                "schema_version": "loopx_turn_execution_v0",
+            },
+        },
+    }
+    for committed_turn in (
+        committed_without_chat_delivery,
+        partial_state_written,
+        partial_quota_spent,
+        partial_scheduler_acked,
+    ):
+        committed_store = FakeStore(committed_turn)
+        assert resolve_advancement_turn_id(committed_store, actor, todo, now=after_cooldown) is None
+        assert is_exhausted_zero_write_followup_todo(committed_store, actor, todo, now=after_cooldown) is False
+        assert is_terminal_rearmable_followup_todo(committed_store, actor, todo, now=after_cooldown) is False
+        rearmed, updates = _run_rearm(committed_store, allow_terminal_rearm=True)
+        assert rearmed is False
+        assert updates == []
+
+    # 2. Missing / unknown native effects MUST fail closed (NOT eligible for silent re-arm).
+    interrupted_turn = {
+        "turn_id": "turn-interrupted-1",
+        "session_id": actor["session_id"],
+        "status": "interrupted",
+        "completed_at": None,
+        "response": None,
+    }
+    uncertain_timeout_turn = {
+        "turn_id": "turn-timeout-1",
+        "session_id": actor["session_id"],
+        "status": "completed",
+        "completed_at": completed_iso,
+        "response": {
+            "schema_version": "loopx_chat_agent_response_v0",
+            "message": "timeout",
+            "native_loopx": {
+                "ok": False,
+                "error": "TypeScript Effect runtime returned no verifiable response for turn_journal.write",
+                "effects": {
+                    "host_invoked": None,
+                    "state_written": None,
+                    "scheduler_acknowledged": None,
+                    "quota_spent": None,
+                },
+                "schema_version": "loopx_turn_execution_v0",
+            },
+        },
+    }
+    missing_effects_turn = {
+        "status": "completed",
+        "completed_at": completed_iso,
+        "response": {
+            "schema_version": "loopx_chat_agent_response_v0",
+            "native_loopx": {
+                "ok": True,
+                "status": "stopped",
+                "result_kind": "wait",
+                "schema_version": "loopx_turn_execution_v0",
+            },
+        },
+    }
+    missing_native_payload_turn = {
+        "status": "completed",
+        "completed_at": completed_iso,
+        "response": {"schema_version": "loopx_chat_agent_response_v0", "message": "opaque"},
+    }
+    for unknown_turn in (
+        interrupted_turn,
+        uncertain_timeout_turn,
+        missing_effects_turn,
+        missing_native_payload_turn,
+    ):
+        unknown_store = FakeStore(unknown_turn)
+        assert resolve_advancement_turn_id(unknown_store, actor, todo, now=after_cooldown) is None
+        assert is_exhausted_zero_write_followup_todo(unknown_store, actor, todo, now=after_cooldown) is False
+        assert is_terminal_rearmable_followup_todo(unknown_store, actor, todo, now=after_cooldown) is False
+        rearmed, updates = _run_rearm(unknown_store, allow_terminal_rearm=True)
+        assert rearmed is False
+        assert updates == []
+
+    # 3. Persisted native_loopx.result / native_loopx.replan_result events reconcile crashed turns
+    #    where outer response is absent and block contradictions.
+    committed_event_store = FakeStore(
+        interrupted_turn,
+        events=[
+            {
+                "kind": "native_loopx.result",
+                "payload": committed_without_chat_delivery["response"]["native_loopx"],
+            }
+        ],
+    )
+    assert is_terminal_rearmable_followup_todo(committed_event_store, actor, todo, now=after_cooldown) is False
+    assert _run_rearm(committed_event_store, allow_terminal_rearm=True) == (False, [])
+
+    committed_replan_event_store = FakeStore(
+        interrupted_turn,
+        events=[
+            {
+                "kind": "native_loopx.replan_result",
+                "payload": committed_without_chat_delivery["response"]["native_loopx"],
+            }
+        ],
+    )
+    assert is_terminal_rearmable_followup_todo(committed_replan_event_store, actor, todo, now=after_cooldown) is False
+
+    zero_write_failed_payload = {
+        "ok": False,
+        "status": "failed",
+        "result_kind": "validation_failed",
+        "effects": {
+            "host_invoked": True,
+            "state_written": False,
+            "quota_spent": False,
+            "scheduler_acknowledged": False,
+        },
+        "schema_version": "loopx_turn_execution_v0",
+    }
+    zero_write_event_store = FakeStore(
+        interrupted_turn,
+        events=[{"kind": "native_loopx.result", "payload": zero_write_failed_payload}],
+    )
+    assert is_exhausted_zero_write_followup_todo(zero_write_event_store, actor, todo, now=after_cooldown) is False
+    assert is_terminal_rearmable_followup_todo(zero_write_event_store, actor, todo, now=after_cooldown) is True
+    assert _run_rearm(zero_write_event_store, allow_terminal_rearm=False, poll_turn_instance_id="monitor.poll1") == (False, [])
+    rearmed, updates = _run_rearm(zero_write_event_store, allow_terminal_rearm=True)
+    assert rearmed is True
+    assert len(updates) == 1
+    assert "rearm-followup:manual-run-now.prop1" in updates[0]
+
+    # 4. Confirmed zero-write wait/failed Turns still qualify on material_change / manual-run-now.*.
     wait_turn = {
+        "turn_id": "turn-wait-1",
+        "session_id": actor["session_id"],
         "status": "completed",
         "completed_at": completed_iso,
         "response": {
@@ -1908,69 +2151,169 @@ def test_followup_rearm_unblocks_wait_interrupted_and_uncertain_timeout_on_mater
     assert is_exhausted_zero_write_followup_todo(wait_store, actor, todo, now=after_cooldown) is True
     assert is_terminal_rearmable_followup_todo(wait_store, actor, todo, now=after_cooldown) is True
 
-    interrupted_turn = {"status": "interrupted", "completed_at": None, "response": None}
-    uncertain_timeout_turn = {
+    # A wait response contradicted by a committed replan event is still rejected.
+    wait_with_committed_replan = FakeStore(
+        wait_turn,
+        events=[
+            {
+                "kind": "native_loopx.replan_result",
+                "payload": committed_without_chat_delivery["response"]["native_loopx"],
+            }
+        ],
+    )
+    assert is_terminal_rearmable_followup_todo(wait_with_committed_replan, actor, todo, now=after_cooldown) is False
+
+    # A zero-write validation failure still within cooldown (so precommit retry is not yet open)
+    # can be re-armed immediately on fresh signal / manual run.
+    within_cooldown = completed_epoch + 10
+    zero_write_failed_turn = {
+        "turn_id": "turn-failed-zero-1",
+        "session_id": actor["session_id"],
         "status": "completed",
         "completed_at": completed_iso,
         "response": {
             "schema_version": "loopx_chat_agent_response_v0",
-            "message": "timeout",
-            "native_loopx": {
-                "ok": False,
-                "error": "TypeScript Effect runtime returned no verifiable response for turn_journal.write",
-                "effects": {
-                    "host_invoked": None,
-                    "state_written": None,
-                    "scheduler_acknowledged": None,
-                    "quota_spent": None,
-                },
-                "schema_version": "loopx_turn_execution_v0",
-            },
+            "message": "validation failed",
+            "native_loopx": zero_write_failed_payload,
         },
     }
-    for stranded in (interrupted_turn, uncertain_timeout_turn):
-        stranded_store = FakeStore(stranded)
-        assert resolve_advancement_turn_id(stranded_store, actor, todo, now=after_cooldown) is None
-        assert is_exhausted_zero_write_followup_todo(stranded_store, actor, todo, now=after_cooldown) is False
-        assert is_terminal_rearmable_followup_todo(stranded_store, actor, todo, now=after_cooldown) is True
+    failed_zero_store = FakeStore(zero_write_failed_turn)
+    assert resolve_advancement_turn_id(failed_zero_store, actor, todo, now=within_cooldown) is None
+    assert is_exhausted_zero_write_followup_todo(failed_zero_store, actor, todo, now=within_cooldown) is False
+    assert is_terminal_rearmable_followup_todo(failed_zero_store, actor, todo, now=within_cooldown) is True
 
-        updates: list[list[str]] = []
-        controller = SimpleNamespace(store=stranded_store)
-        rearmed_default = rearm_exhausted_followup_if_needed(
-            controller,
-            actor=actor,
-            monitor_todo=monitor_todo,
-            poll_turn_instance_id="monitor.poll1",
-            read_todos=lambda _a: [todo],
-            acquire_lease=lambda _a, _t, _k: {"lease": {"version": 3}},
-            release_lease=lambda _a, _t, _l: {},
-            run_command=lambda _c, argv: updates.append(list(argv)) or {"ok": True},
+    # 5. Canonical Turn journal reconciliation through the real TS journal owner:
+    #    - committed journal blocks re-arm even when outer response is None;
+    #    - failed zero-write journal reconciles interrupted / uncertain-timeout Turns as eligible.
+    def _write_followup_journal(
+        root: Path,
+        *,
+        digest_char: str,
+        status: str,
+        completed_phases: list[str],
+        extra: dict[str, object] | None = None,
+    ) -> str:
+        turn_key = f"sha256:{digest_char * 64}"
+        identity = SettlementIdentity(
+            goal_id=str(actor["goal_id"]),
+            agent_id=str(actor["agent_id"]),
+            todo_id=str(todo["todo_id"]),
+            turn_instance_id=base,
         )
-        assert rearmed_default is False
-        assert updates == []
+        journal: dict[str, object] = {
+            "schema_version": "loopx_turn_journal_v0",
+            "goal_id": str(actor["goal_id"]),
+            "turn_key": turn_key,
+            "status": status,
+            "completed_phases": completed_phases,
+            "plan": {
+                "turn_envelope": {
+                    "goal_id": str(actor["goal_id"]),
+                    "agent_id": str(actor["agent_id"]),
+                    "action": {"selected_todo": {"todo_id": str(todo["todo_id"])}},
+                },
+                "transaction": {
+                    "turn_key": turn_key,
+                    "turn_instance_id": base,
+                    "settlement_plan": {
+                        "schema_version": "quota_settlement_plan_v1",
+                        "identity": identity.as_dict(),
+                    },
+                },
+            },
+        }
+        if extra:
+            journal.update(extra)
+        path = root / "goals" / str(actor["goal_id"]) / "turns" / f"{digest_char * 64}.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(journal, indent=2) + "\n", encoding="utf-8")
+        return turn_key
 
-        rearmed_material = rearm_exhausted_followup_if_needed(
-            controller,
-            actor=actor,
-            monitor_todo=monitor_todo,
-            poll_turn_instance_id="manual-run-now.prop1",
-            read_todos=lambda _a: [todo],
-            acquire_lease=lambda _a, _t, _k: {"lease": {"version": 3}},
-            release_lease=lambda _a, _t, _l: {},
-            run_command=lambda _c, argv: updates.append(list(argv)) or {"ok": True},
-            allow_terminal_rearm=True,
+    committed_root = tmp_path / "committed_journal"
+    _write_followup_journal(
+        committed_root,
+        digest_char="b",
+        status="committed",
+        completed_phases=[
+            "host_execute",
+            "typed_result",
+            "validation",
+            "durable_writeback",
+            "quota_spend",
+            "scheduler_apply",
+            "scheduler_ack",
+        ],
+        extra={
+            "result_kind": "validated_progress",
+            "settlement_result": {"ok": True},
+            "scheduler": {"acknowledged": True},
+        },
+    )
+    assert is_terminal_rearmable_followup_todo(
+        FakeStore(interrupted_turn), actor, todo, now=after_cooldown, runtime_root=committed_root
+    ) is False
+    assert is_terminal_rearmable_followup_todo(
+        FakeStore(wait_turn), actor, todo, now=after_cooldown, runtime_root=committed_root
+    ) is False
+    assert _run_rearm(
+        FakeStore(interrupted_turn), allow_terminal_rearm=True, runtime_root=committed_root
+    ) == (False, [])
+
+    zero_write_root = tmp_path / "zero_write_journal"
+    zero_write_key = f"sha256:{'c' * 64}"
+    _write_followup_journal(
+        zero_write_root,
+        digest_char="c",
+        status="failed",
+        completed_phases=["host_execute", "typed_result"],
+        extra={
+            "result_kind": "validation_failed",
+            "receipt": {"turn_key": zero_write_key, "failed_phase": "validation"},
+        },
+    )
+    for reconciled_turn in (interrupted_turn, uncertain_timeout_turn):
+        reconciled_store = FakeStore(reconciled_turn)
+        assert is_terminal_rearmable_followup_todo(
+            reconciled_store, actor, todo, now=after_cooldown, runtime_root=zero_write_root
+        ) is True
+        rearmed, updates = _run_rearm(
+            reconciled_store, allow_terminal_rearm=True, runtime_root=zero_write_root
         )
-        assert rearmed_material is True
+        assert rearmed is True
         assert len(updates) == 1
         assert "rearm-followup:manual-run-now.prop1" in updates[0]
 
+    # An inconsistent or in-progress Turn journal MUST fail closed even when outer response is absent.
+    inconsistent_root = tmp_path / "inconsistent_journal"
+    _write_followup_journal(
+        inconsistent_root,
+        digest_char="d",
+        status="failed",
+        completed_phases=["host_execute", "typed_result"],
+        extra={"result_kind": "validation_failed"},
+    )
+    assert is_terminal_rearmable_followup_todo(
+        FakeStore(interrupted_turn), actor, todo, now=after_cooldown, runtime_root=inconsistent_root
+    ) is False
+
+    # 6. Running/queued turns and turns with outer Steward delivery outputs remain blocked.
     for blocked_turn in (
         {"status": "running", "response": None},
         {"status": "queued", "response": None},
         {
             "status": "completed",
             "completed_at": completed_iso,
-            "response": {"steward_owner_report_queued": True, "native_loopx": {"ok": True}},
+            "response": {"steward_owner_report_queued": True, "native_loopx": wait_turn["response"]["native_loopx"]},
+        },
+        {
+            "status": "completed",
+            "completed_at": completed_iso,
+            "response": {"context_handoff": {"id": "h1"}, "native_loopx": wait_turn["response"]["native_loopx"]},
+        },
+        {
+            "status": "completed",
+            "completed_at": completed_iso,
+            "response": {"steward_user_action_receipts": [{"id": "a1"}], "native_loopx": wait_turn["response"]["native_loopx"]},
         },
     ):
         assert is_terminal_rearmable_followup_todo(FakeStore(blocked_turn), actor, todo, now=after_cooldown) is False

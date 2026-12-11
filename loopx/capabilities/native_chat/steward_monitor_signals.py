@@ -21,6 +21,7 @@ from .steward_monitor_turns import (
     StewardReleaseLeaseFn,
     _coerce_dict,
     is_exhausted_zero_write_followup_todo,
+    is_terminal_rearmable_followup_todo,
     read_steward_monitor_scope,
     steward_monitor_snapshot_path,
 )
@@ -562,6 +563,32 @@ def collect_signal_monitor(
     return observation, successor_args
 
 
+def _resolve_followup_journal_runtime_root(
+    controller: StewardControllerProtocol,
+    actor: Mapping[str, object],
+) -> tuple[Path | None, bool]:
+    """Return (runtime_root, lookup_failed) for native Turn journal reconciliation."""
+    raw_registry = getattr(controller, "registry_path", None)
+    raw_runtime_root = getattr(controller, "coordination_runtime_root", None)
+    goal_id = actor.get("goal_id")
+    if (
+        isinstance(raw_registry, Path)
+        and isinstance(raw_runtime_root, Path)
+        and isinstance(goal_id, str)
+        and goal_id
+    ):
+        from .steward_commands import native_goal_source
+
+        try:
+            _, goal_root = native_goal_source(controller, goal_id)
+            return goal_root, False
+        except (OSError, ValueError, RuntimeError):
+            return None, True
+    if isinstance(raw_runtime_root, Path):
+        return raw_runtime_root, False
+    return None, False
+
+
 def rearm_exhausted_followup_if_needed(
     controller: StewardControllerProtocol,
     *,
@@ -574,9 +601,7 @@ def rearm_exhausted_followup_if_needed(
     run_command: StewardNativeCommandFn = native_command,
     allow_terminal_rearm: bool = False,
 ) -> bool:
-    """Touch an exhausted zero-write (or stale terminal on new signal/manual run) follow-up Todo so later monitor ticks re-dispatch."""
-    from .steward_monitor_turns import is_terminal_rearmable_followup_todo
-
+    """Touch an exhausted zero-write (or reconciled terminal zero-write on new signal/manual run) follow-up Todo so later monitor ticks re-dispatch."""
     followup_key = f"{FOLLOWUP_TARGET_PREFIX}{monitor_todo['todo_id']}"
     followup = next(
         (
@@ -588,10 +613,15 @@ def rearm_exhausted_followup_if_needed(
     )
     if followup is None:
         return False
-    eligible = is_exhausted_zero_write_followup_todo(controller.store, actor, followup) or (
-        allow_terminal_rearm
-        and is_terminal_rearmable_followup_todo(controller.store, actor, followup)
-    )
+    eligible = is_exhausted_zero_write_followup_todo(controller.store, actor, followup)
+    if not eligible and allow_terminal_rearm:
+        journal_root, journal_root_failed = _resolve_followup_journal_runtime_root(controller, actor)
+        eligible = not journal_root_failed and is_terminal_rearmable_followup_todo(
+            controller.store,
+            actor,
+            followup,
+            runtime_root=journal_root,
+        )
     if not eligible:
         return False
     rearm_key = f"rearm-followup.{poll_turn_instance_id}"
