@@ -159,3 +159,56 @@ test("material handoff projection enforces public-safe and schema validation", (
     /handoff_note_v0 or v1/,
   );
 });
+
+test("active Core managed session promotes agent state to executing, freshens last_activity_at, and clears false stale hint", () => {
+  const statusPayload = {
+    run_history: {
+      goals: [
+        {
+          goal_id: "demo-goal",
+          registered_agents: ["worker-ma"],
+          agent_model: "peer_v1",
+        },
+      ],
+    },
+    todo_index: {
+      items: [
+        {
+          todo_id: "todo_old_open",
+          goal_id: "demo-goal",
+          role: "agent",
+          status: "open",
+          priority: "P0",
+          text: "Long-running managed task",
+          task_class: "advancement_task",
+          claimed_by: "worker-ma",
+          updated_at: "2026-12-07T10:00:00Z",
+        },
+      ],
+    },
+  };
+  const projected = projectAgentManagement({
+    status_payload: statusPayload,
+    execution_facts: {
+      "worker-ma": {
+        lane: "released",
+        delegation_worker_active: false,
+        lease: {status: "active", expired: true},
+        managed_session_active: true,
+        managed_session_id: "dd87074709ab40b5870c84c440c8c167",
+        managed_session_activity_at: "2026-12-11T07:25:00Z",
+      },
+    },
+    execution_facts_collected: true,
+    now_utc_iso: "2026-12-11T07:30:00Z",
+    generated_at: "2026-12-11T07:30:00Z",
+  });
+  const agents = projected.agents as Array<Record<string, unknown>>;
+  assert.equal(agents.length, 1);
+  assert.equal(agents[0].state, "executing");
+  assert.equal(agents[0].last_activity_at, "2026-12-11T07:25:00Z");
+  assert.equal(agents[0].stale_claim_hint, undefined);
+  const execution = agents[0].execution as Record<string, unknown>;
+  assert.equal(execution.managed_session_active, true);
+  assert.equal(execution.managed_session_id, "dd87074709ab40b5870c84c440c8c167");
+});

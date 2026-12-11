@@ -680,3 +680,58 @@ def test_unavailable_source_does_not_resurrect_project_asset_or_hint() -> None:
     packet = build_peer_agent_directory(payload)
     assert _rows_by_agent(packet)[WORKING_AGENT]["work"] is None
     assert projected_agent_goals(payload)[GOAL_ID][WORKING_AGENT]["open_todo_ids"] == []
+
+
+def test_collect_agent_execution_facts_reads_live_core_managed_session_and_ignores_stale_busy(tmp_path) -> None:
+    from datetime import UTC, datetime, timedelta
+    import json
+    from loopx.control_plane.agents.execution_facts import collect_agent_execution_facts
+    from loopx.control_plane.agents.management_projection import build_agent_management_projection
+
+    payload = _status_payload([WORKING_AGENT])
+    for item in payload["todo_index"]["items"]:
+        item["status"] = "open"
+        item["task_class"] = "advancement_task"
+    now_iso = datetime.now(UTC).isoformat().replace("+00:00", "Z")
+    live_dir = tmp_path / "chat" / "sessions" / "sess_live_001"
+    (live_dir / "turns").mkdir(parents=True)
+    (live_dir / "turns" / "turn_active_1.json").write_text(json.dumps({"status": "running"}), encoding="utf-8")
+    (live_dir / "session.json").write_text(
+        json.dumps({
+            "session_id": "sess_live_001",
+            "goal_id": GOAL_ID,
+            "managed_agent_id": WORKING_AGENT,
+            "status": "busy",
+            "active_turn_id": "turn_active_1",
+            "last_activity_at": now_iso,
+        }),
+        encoding="utf-8",
+    )
+    facts = collect_agent_execution_facts(runtime_root=tmp_path, status_payload=payload)
+    assert facts is not None
+    assert facts[WORKING_AGENT]["managed_session_active"] is True
+    assert facts[WORKING_AGENT]["managed_session_id"] == "sess_live_001"
+    assert facts[WORKING_AGENT]["managed_session_activity_at"] == now_iso
+
+    projection = build_agent_management_projection(payload, execution_facts=facts)
+    row = next(item for item in projection["agents"] if item["agent_id"] == WORKING_AGENT)
+    assert row["state"] == "executing"
+    assert row["last_activity_at"] == now_iso
+    assert "stale_claim_hint" not in row
+
+    # A days-old crashed busy session must NOT falsely report executing.
+    stale_iso = (datetime.now(UTC) - timedelta(hours=10)).isoformat().replace("+00:00", "Z")
+    (live_dir / "session.json").write_text(
+        json.dumps({
+            "session_id": "sess_live_001",
+            "goal_id": GOAL_ID,
+            "managed_agent_id": WORKING_AGENT,
+            "status": "busy",
+            "active_turn_id": "turn_active_1",
+            "last_activity_at": stale_iso,
+        }),
+        encoding="utf-8",
+    )
+    stale_facts = collect_agent_execution_facts(runtime_root=tmp_path, status_payload=payload)
+    assert stale_facts is not None
+    assert stale_facts[WORKING_AGENT].get("managed_session_active") is not True
