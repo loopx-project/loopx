@@ -45,6 +45,7 @@ from ..control_plane.turn_driver import (
     run_loopx_turn_once,
 )
 from ..control_plane.turn_driver.host_input import resolve_host_input_renderer
+from ..control_plane.turn_driver.host_recovery import GenericHostRecoveryDescriptor
 from ..control_plane.turn_driver.recovery import CliStartReplay
 from ..control_plane.turn_driver.transaction import LoopXTurnResultKind
 from ..quota import spend_quota_slot
@@ -123,6 +124,7 @@ def execute_turn_run_once(
     cli_start_replay: CliStartReplay | None = None,
     turn_execution_config: Mapping[str, Any] | None = None,
     terminal_role_replay: bool = False,
+    host_recovery: GenericHostRecoveryDescriptor | None = None,
 ) -> dict[str, Any]:
     """Adapt one prepared CLI Turn plan to the bounded Turn driver."""
     execution_started = False
@@ -902,7 +904,9 @@ def execute_turn_run_once(
                 operator_inbox_urgency_projector=operator_inbox_urgency_projector,
                 turn_start_hook_dispatch=turn_start_hook_dispatch, goal_ref=goal_ref,
                 fresh_dispatch=dispatch_operation is not None,
-                native_in_process_host=bool(args.host == "oar" and native_host_runner is not None),
+                native_in_process_host=bool(
+                    args.host in {"oar", "ark-managed-agent"} and native_host_runner is not None
+                ),
             )
             if dispatch_operation is not None:
                 current = launch["current"]
@@ -963,9 +967,7 @@ def execute_turn_run_once(
         )
         dispatch_operation = wiring.dispatch_operation
 
-        from ..capabilities.explore.turn_research_hooks import (
-            resolve_turn_execution_config_for_goal,
-        )
+        from ..capabilities.turn_execution_config import resolve_turn_execution_config_for_goal
 
         resolved_exec_config = (
             dict(turn_execution_config)
@@ -989,6 +991,7 @@ def execute_turn_run_once(
             require_decision_capture=True,
             host_argv=raw_argv,
             host_adapter_request_schema=getattr(args, "host_adapter_request_schema", None),
+            host_recovery=host_recovery,
             host_runner=wiring.host_runner,
             host_usage_readback=wiring.read_host_usage if wiring.observe_codex_usage else native_host_usage_readback,
             session_binding_resolver=wiring.session_binding_resolver,

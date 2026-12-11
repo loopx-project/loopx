@@ -1,6 +1,7 @@
 /** Window scoping and short-circuit invariants for projectSettledReplanHistory. */
 
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { appendFile, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -8,6 +9,7 @@ import test from "node:test";
 
 import { settlementIdentity } from "../../loopx/control_plane/effect_program.ts";
 import { EffectRuntimeRequestError } from "../../loopx/control_plane/effect_runtime_errors.ts";
+import { SIDE_EFFECT_FREE_TURN_ARCHIVAL_SCHEMA } from "../../loopx/control_plane/quota/side_effect_free_turn_archival_record.ts";
 import { requireJsonObject } from "../../loopx/control_plane/runtime_decode.ts";
 import { projectSettledReplanHistory } from "../../loopx/control_plane/work_items/replan_history_settlement.ts";
 
@@ -572,6 +574,117 @@ test("clean settled histories trigger identically across progress, periodic, and
         );
       }
     }
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("excludes side-effect-free Turn archivals from periodic settled-work counts", async () => {
+  const archivedTurns = ["t-arch-1", "t-arch-2"];
+  const root = await createSettledTurnFixture(["t-real-1", "t-real-2"]);
+  try {
+    const extraRolloutLines: string[] = [];
+    const extraIndexLines: string[] = [];
+    const archivedRuns: Record<string, unknown>[] = [];
+    archivedTurns.forEach((turnId, idx) => {
+      const id = settlementIdentity({
+        goal_id: GOAL_ID,
+        agent_id: AGENT_ID,
+        todo_id: TODO_ID,
+        turn_instance_id: turnId,
+      });
+      const observedAt = `2026-12-01T00:00:0${idx + 1}Z`;
+      const archival = {
+        schema_version: SIDE_EFFECT_FREE_TURN_ARCHIVAL_SCHEMA,
+        effect_id: id.effect_id,
+        binding_kind: "todo",
+        binding_id: TODO_ID,
+        source: "turn_settlement",
+        observed_at: observedAt,
+        original_receipt_event_id: `should-run-${turnId}`,
+        trigger: "explicit_archive",
+        observation_fingerprint: createHash("sha256").update(turnId).digest("hex").slice(0, 16),
+      };
+      extraRolloutLines.push(
+        JSON.stringify({
+          schema_version: "loopx_rollout_event_v0",
+          event_id: `should-run-${turnId}`,
+          event_kind: "quota_should_run",
+          goal_id: GOAL_ID,
+          agent_id: AGENT_ID,
+          run_id: turnId,
+          details: { todo_id: TODO_ID, settlement_effect_id: id.effect_id },
+        }),
+        JSON.stringify({
+          schema_version: "loopx_rollout_event_v0",
+          event_id: `refresh-${turnId}`,
+          event_kind: "refresh_state",
+          goal_id: GOAL_ID,
+          agent_id: AGENT_ID,
+          run_id: turnId,
+          details: { settlement_effect_id: id.effect_id, side_effect_free_turn_archival: archival },
+        }),
+      );
+      extraIndexLines.push(
+        JSON.stringify({
+          generated_at: observedAt,
+          goal_id: GOAL_ID,
+          agent_id: AGENT_ID,
+          todo_id: TODO_ID,
+          turn_instance_id: turnId,
+          classification: "side_effect_free_turn_archived",
+          delivery_outcome: "outcome_gap",
+          delivery_batch_scale: "single_surface",
+          delivery_boundary: "semantic_closeout",
+          settlement_identity: id,
+          blocked_retry: archival,
+          side_effect_free_turn_archival: archival,
+        }),
+      );
+      archivedRuns.unshift({
+        agent_id: AGENT_ID,
+        public_agent_id: AGENT_ID,
+        monitor_agent_id: AGENT_ID,
+        turn_id: turnId,
+        classification: "side_effect_free_turn_archived",
+        generated_at: observedAt,
+        observed_at: idx + 10,
+        accepted_ack: false,
+        progress: null,
+        monitor: {},
+      });
+    });
+    await appendFile(
+      join(root, "goals", GOAL_ID, "rollout-event-log.jsonl"),
+      extraRolloutLines.map((l) => l + "\n").join(""),
+    );
+    await appendFile(
+      join(root, "goals", GOAL_ID, "runs", "index.jsonl"),
+      extraIndexLines.map((l) => l + "\n").join(""),
+    );
+
+    const archivedStrict = await projectSettledReplanHistory(
+      makeRequest(root, archivedRuns, { operation: "periodic", periodicThreshold: 2, tolerate: false }),
+    );
+    const archivedTolerant = await projectSettledReplanHistory(
+      makeRequest(root, archivedRuns, { operation: "periodic", periodicThreshold: 2, tolerate: true }),
+    );
+    assert.equal(archivedStrict.trigger, null);
+    assert.equal(archivedTolerant.trigger, null);
+
+    // Control: genuine settled work Turns still trigger periodic_review_due.
+    const realRuns = [
+      makeRunRow("t-real-2", 2),
+      makeRunRow("t-real-1", 1),
+    ];
+    const realStrict = await projectSettledReplanHistory(
+      makeRequest(root, realRuns, { operation: "periodic", periodicThreshold: 2, tolerate: false }),
+    );
+    const realTolerant = await projectSettledReplanHistory(
+      makeRequest(root, realRuns, { operation: "periodic", periodicThreshold: 2, tolerate: true }),
+    );
+    assert.equal(requireJsonObject(realStrict.trigger, "trigger").kind, "periodic_review_due");
+    assert.equal(requireJsonObject(realTolerant.trigger, "trigger").kind, "periodic_review_due");
   } finally {
     await rm(root, { recursive: true, force: true });
   }

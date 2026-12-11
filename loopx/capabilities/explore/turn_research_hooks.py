@@ -1,16 +1,14 @@
-"""Unified Turn execution config loader and H2 research-mode Turn hooks.
+"""Opt-in H2 research-mode Turn hooks.
 
 All configuration normalization, H2 self-calibrating checkpoint-ratchet math,
 and counterfactual fork context bounding stay owned by TypeScript
 (`turn_driver/turn_execution_config.ts` and `capabilities/checkpoint_ratchet.ts`).
 This adapter provides:
-1. Single-authority config resolution across CLI flags and Goal policy
-   (`resolve_turn_execution_config_for_goal`).
-2. Durable File + SQLite research-mode fork state (`turn_prefetch_state.sqlite`
+1. Durable File + SQLite research-mode fork state (`turn_prefetch_state.sqlite`
    table `research_mode_state` + `goals/<goal_id>/research-mode/<sha>.json`).
-3. Pre-plan automatic clean-session switching (`iteration_context="fresh"`) when
+2. Pre-plan automatic clean-session switching (`iteration_context="fresh"`) when
    an H2 counterfactual fork is staged (`prepare_planned_iteration_context_for_research_mode`).
-4. Bounded Turn context injection (`research_mode_turn_registration`) and
+3. Bounded Turn context injection (`research_mode_turn_registration`) and
    idempotent post-settlement H2 checkpoint-ratchet execution
    (`research_mode_settlement_registration`).
 """
@@ -27,11 +25,10 @@ import sqlite3
 from typing import Any
 
 from ...control_plane.capability_hooks import TurnContextHookRegistration
-from ...control_plane.effect_runtime import EffectRuntimeRejected, effect_runtime_result
+from ...control_plane.effect_runtime import effect_runtime_result
 from ...control_plane.turn_driver.post_settlement import PostSettlementHookRegistration
 from ...control_plane.turn_driver.quiet_turn_store import init_turn_prefetch_sqlite_db
 from ...file_lock import exclusive_file_lock
-from ...control_plane.projects.registry_codec import ProjectRegistryProtocolError, load_registry
 from ...paths import validate_goal_id_path_segment
 from .checkpoint_ratchet import run_goal_checkpoint_ratchet
 
@@ -56,103 +53,6 @@ def _sha256_text(text: str) -> str:
 
 def _stable_json(value: object) -> str:
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
-
-
-def _read_goal_policy(registry_path: Path | None, goal_id: str | None) -> dict[str, Any] | None:
-    if registry_path is None or not goal_id or not registry_path.is_file():
-        return None
-    try:
-        registry = load_registry(registry_path)
-    except (ProjectRegistryProtocolError, OSError, TypeError, ValueError):
-        return None
-    goal = next(
-        (g for g in registry.get("goals", []) if isinstance(g, Mapping) and g.get("id") == goal_id),
-        None,
-    )
-    policy = _as_dict(_as_dict(goal).get("policy"))
-    return policy or None
-
-
-def resolve_turn_execution_config_for_goal(
-    *,
-    cli_fold_mode: str | None = None,
-    cli_semantic_unit_fold: Mapping[str, Any] | None = None,
-    cli_research_mode: bool | None = None,
-    cli_research_mode_json: Mapping[str, Any] | None = None,
-    registry_path: Path | None = None,
-    goal_id: str | None = None,
-    goal_policy: Mapping[str, Any] | None = None,
-) -> dict[str, Any]:
-    """Resolve unified Turn fold + H2 research-mode config via TS single authority."""
-    effective_policy = (
-        _as_dict(goal_policy)
-        if isinstance(goal_policy, Mapping)
-        else _read_goal_policy(registry_path, goal_id)
-    )
-    has_policy_config = bool(
-        effective_policy
-        and any(
-            key in effective_policy
-            for key in ("turn_execution", "fold_mode", "semantic_unit_fold", "research_mode")
-        )
-    )
-    if (
-        cli_fold_mode is None
-        and cli_semantic_unit_fold is None
-        and cli_research_mode is None
-        and cli_research_mode_json is None
-        and not has_policy_config
-    ):
-        return {
-            "schema_version": "loopx_turn_execution_config_v0",
-            "active": False,
-            "fold_mode": "off",
-            "fold_source": "default",
-            "semantic_unit_fold": None,
-            "research_mode_enabled": False,
-            "research_mode_source": "default",
-            "research_mode": None,
-            "projection": {
-                "schema_version": "loopx_turn_execution_config_v0",
-                "active": False,
-                "fold": {
-                    "enabled": False,
-                    "mode": "off",
-                    "source": "default",
-                    "high_watermark_ratio": None,
-                    "high_watermark_tokens": None,
-                },
-                "research_mode": {
-                    "enabled": False,
-                    "source": "default",
-                    "node_id": None,
-                    "settle_trigger": None,
-                    "has_profiles_path": False,
-                    "has_inline_authoritative": False,
-                    "has_eval_cmd": False,
-                    "eval_cmd_argc": 0,
-                    "eval_timeout_seconds": None,
-                    "fork_on_verification_failure": None,
-                    "fork_on_incumbent_regression": None,
-                },
-            },
-        }
-    params: dict[str, Any] = {}
-    if cli_fold_mode is not None:
-        params["cli_fold_mode"] = cli_fold_mode
-    if cli_semantic_unit_fold is not None:
-        params["cli_semantic_unit_fold"] = dict(cli_semantic_unit_fold)
-    if cli_research_mode is not None:
-        params["cli_research_mode"] = bool(cli_research_mode)
-    if cli_research_mode_json is not None:
-        params["cli_research_mode_json"] = dict(cli_research_mode_json)
-    if effective_policy:
-        params["goal_policy"] = effective_policy
-    try:
-        result = effect_runtime_result("turn_driver.execution_config.resolve", params)
-    except EffectRuntimeRejected as exc:
-        raise ValueError(str(exc)) from exc
-    return _as_dict(result)
 
 
 def _scope_key(goal_id: str, agent_id: str, node_id: str) -> str:

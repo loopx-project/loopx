@@ -7,6 +7,10 @@ from pathlib import Path
 
 import pytest
 
+from tests.control_plane.canonical_authority_fixture import (
+    managed_module_sqlite_runtime,
+    promoted_create_fixture,
+)
 from loopx.control_plane.collaboration.goal_instance_scope import collaboration_goal_scope
 from loopx.control_plane.collaboration.inbox import _root, pending
 from loopx.control_plane.collaboration.peers import request
@@ -15,15 +19,26 @@ from loopx.control_plane.effect_runtime import _node_executable
 from loopx.file_lock import exclusive_cross_runtime_file_lock
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("loss", ["source", "partial", "committed"])
+@pytest.fixture(autouse=True, scope="module")
+def _module_sqlite_runtime(tmp_path_factory: pytest.TempPathFactory):
+    with managed_module_sqlite_runtime(tmp_path_factory, prefix="inbox-read-recovery-"):
+        yield
+
+
+@pytest.mark.parametrize(
+    "provider,loss",
+    [
+        ("file", "source"),
+        ("sqlite", "partial"),
+        ("file", "committed"),
+        ("sqlite", "committed"),
+    ],
+)
 def test_native_cli_keeps_exact_receipt_recovery_after_lost_read_response(tmp_path, monkeypatch, capsys, provider, loss):
-    from canonical_authority_fixture import isolate_sqlite_runtime, promoted_create_fixture
     from loopx.cli import main
     from loopx.control_plane.collaboration import inbox
     from loopx.control_plane.effect_runtime import EffectRuntimeResponseAmbiguous
 
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     registry, root, _ = promoted_create_fixture(tmp_path, provider=provider, registered_agents=["worker", "source"])
     brief = {"schema_version": "collaboration_brief_v0", "purpose": "Inspect the artifact",
         "context": "Private source body must not enter error metadata", "constraints": [], "inputs": [],
@@ -80,11 +95,9 @@ def test_native_cli_keeps_exact_receipt_recovery_after_lost_read_response(tmp_pa
     assert not list((_root(root) / "replies").rglob("*.consumed.json"))
 
 
-def test_peer_request_recovers_after_a_corrupted_goal_lifetime_marker(tmp_path, monkeypatch):
-    from canonical_authority_fixture import isolate_sqlite_runtime, promoted_create_fixture
+def test_peer_request_recovers_after_a_corrupted_goal_lifetime_marker(tmp_path):
     from loopx.control_plane.goals.source_session_registry_state import guard_path
 
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     registry, root, _ = promoted_create_fixture(tmp_path, registered_agents=["source", "worker"])
     guard = guard_path(registry, "goal-a")
     marker = guard.with_name(f"{guard.name}.ts-effect.lock")

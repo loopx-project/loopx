@@ -20,7 +20,8 @@ import {claimedAdvancementCountFromIndex} from "./frontier_revision.ts";
 import {authorityUnicodeCompare} from "../coordination/authority_store_codec.ts";
 import type {HandoffState} from "./succession.ts";
 import {validateTodoClosureSource} from "./succession.ts";
-import {extractTriagedBacklogHygieneDigests, projectTodoBacklogHygieneTriage} from "./backlog_hygiene.ts";
+import {extractTriagedBacklogHygieneDigests, isCleanTodoBacklogHygieneProjection,
+  projectTodoBacklogHygieneTriage} from "./backlog_hygiene.ts";
 
 interface Row {
   payload: JsonObject; display: JsonObject; claim: string | null;
@@ -558,7 +559,7 @@ export function projectTodoQuotaPlanning(value: unknown): JsonObject {
       const ackSources = Array.isArray(summary.backlog_hygiene_ack_sources) ? summary.backlog_hygiene_ack_sources : [];
       const priorDigests = extractTriagedBacklogHygieneDigests(ackSources, agent);
       wire.triaged_backlog_hygiene_digests = priorDigests;
-      wire.todo_backlog_hygiene = projectTodoBacklogHygieneTriage({
+      const hygiene = projectTodoBacklogHygieneTriage({
         todos: fullTodos,
         options: {
           observed_at: request.current_time,
@@ -566,7 +567,10 @@ export function projectTodoQuotaPlanning(value: unknown): JsonObject {
           max_findings: 16,
         },
         prior_triaged_digests: priorDigests,
-      }) as unknown as JsonObject;
+      });
+      // Null records a completed empty scan; absence still means no scan was delivered.
+      wire.todo_backlog_hygiene = isCleanTodoBacklogHygieneProjection(hygiene)
+        ? null : hygiene as unknown as JsonObject;
     }
     if (summary.consume_source_summary === true) wire.source_summary = projectTodoSummaryDisplay({source: summary.source,
       handoff_gates: (request.handoff_items as JsonObject[]).map(row => row.display)});

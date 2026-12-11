@@ -57,6 +57,7 @@ def test_core_and_research_bidirectional_staging_ownership(tmp_path):
         "loopx/capabilities/explore/worker_branch_plan.py",
         "loopx/capabilities/explore/replay_runtime.py",
         "loopx/capabilities/explore/research_bridge.py",
+        "loopx/capabilities/explore/turn_research_hooks.py",
     }
     expected_research = {
         "loopx/capabilities/deep_research/runtime.py",
@@ -80,6 +81,7 @@ def test_core_and_research_bidirectional_staging_ownership(tmp_path):
     assert res_files.isdisjoint(core_files)
     for retained in (
         "loopx/cli_commands/explore_turn_context.py",
+        "loopx/capabilities/turn_execution_config.py",
         "loopx/capabilities/explore/result_log.py",
         "loopx/capabilities/explore/turn_context.py",
         "loopx/capabilities/explore/result_writeback.py",
@@ -229,6 +231,39 @@ assert all(module not in sys.modules for module in RESEARCH_MODULES)
     else:
         assert "companion_distributions" not in doctor
     assert not list(tmp_path.iterdir())
+
+
+def test_installed_turn_plans_with_optional_research(core_python, tmp_path, monkeypatch):
+    workspace, runtime, registry, run_once = _prepare_task(
+        tmp_path, monkeypatch, core_python, provider="sqlite", claim=True,
+    )
+    plan = [
+        "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
+        "turn", "plan", "--goal-id", GOAL, "--agent-id", AGENT, "--host", "generic-cli",
+        "--execution-mode", "isolated-headless",
+        "--fold-mode", "high_watermark",
+    ]
+    option = ["--research-mode-json", json.dumps({
+        "enabled": True, "node_id": "node:installed-turn", "profiles_path": "profiles.json",
+    })]
+    folded = json.loads(_run(core_python, [*plan, *option, "--no-research-mode"], workspace).stdout)
+    assert folded["ok"] is True
+    assert folded["turn_execution_config"]["fold"]["enabled"] is True
+    assert folded["turn_execution_config"]["research_mode"]["enabled"] is False
+
+    if RESEARCH_ENABLED:
+        enabled = json.loads(_run(core_python, [*plan, *option], workspace).stdout)
+        assert enabled["ok"] is True
+        research = enabled["turn_execution_config"]["research_mode"]
+        assert research["enabled"] is True and research["node_id"] == "node:installed-turn"
+    else:
+        for command in (plan, run_once):
+            denied = json.loads(_run(core_python, [*command, *option], workspace, expected=1).stdout)
+            assert denied["ok"] is False
+            assert "Turn Research mode is unavailable" in denied["error"]
+            assert DISTRIBUTION in denied["error"]
+    assert _spends(runtime) == 0
+    assert not (workspace / "host-invocations").exists()
 
 
 @pytest.mark.skipif(not RESEARCH_ENABLED, reason="requires the matching Research wheel")

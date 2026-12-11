@@ -400,7 +400,7 @@ class AntigravityAdapter:
         ls_url, csrf_token = str(discovered["url"]), str(discovered["csrf_token"])
         model_id, model_placeholder = resolve_antigravity_model_placeholder(
             req_model, req_effort,
-            dynamic_configs=_discovery._discovered_model_configs(discovered, rpc_post_fn=_rpc_post),
+            dynamic_configs=_discovery.read_discovered_model_configs(discovered, rpc_post_fn=_rpc_post),
         )
 
         max_steps = _max_cascade_steps(env)

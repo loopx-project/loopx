@@ -1,0 +1,433 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  FEISHU_CARD_MAX_BYTES,
+  FEISHU_CARD_MAX_COMPONENTS,
+  buildAnswerCard,
+  buildApprovalCard,
+  buildHelpCard,
+  buildInputCard,
+  buildNoticeCard,
+  buildProgressCard,
+  buildProgressSettledCard,
+  buildResolvedApprovalCard,
+  buildResolvedInputCard,
+  buildSensitiveFallbackCard,
+  buildStatusCard,
+  buildStopConfirmCard,
+  buildThreadListCard,
+  cardByteLength,
+  clipMarkdownSafe,
+  countCardComponents,
+  fitsFeishuCardBudget,
+  maskFeishuEmails,
+  maskFeishuSecrets,
+  redactToolParams,
+  splitMarkdownSafe,
+} from '../src/feishu-chat-cards.js';
+
+function countOpenCodeFences(markdown: string): number {
+  let open = false;
+  for (const line of markdown.split('\n')) {
+    if (/^\s*(`{3,}|~{3,})/.test(line)) open = !open;
+  }
+  return open ? 1 : 0;
+}
+
+function collectMarkdownText(elements: readonly Record<string, unknown>[]): string {
+  const parts: string[] = [];
+  for (const el of elements) {
+    if (el.tag === 'markdown' && typeof el.content === 'string') parts.push(el.content);
+    if (Array.isArray(el.elements)) parts.push(collectMarkdownText(el.elements as Record<string, unknown>[]));
+    if (Array.isArray(el.columns)) parts.push(collectMarkdownText(el.columns as Record<string, unknown>[]));
+  }
+  return parts.join('\n');
+}
+
+test('maskFeishuEmails masks standard email shapes without altering non-email @ handles', () => {
+  assert.equal(maskFeishuEmails('联系 alice.wang+ops@example.com 或 bob_1@sub.domain.cn'), '联系 [email] 或 [email]');
+  assert.equal(maskFeishuEmails('plain @alice and @team stay intact'), 'plain @alice and @team stay intact');
+  assert.equal(maskFeishuEmails(''), '');
+});
+
+test('masking stays fast on input written to make it backtrack', () => {
+  // Long runs of address or name characters that never complete an address or an assignment, with the
+  // one @ sign or keyword at the far end. A pattern that rescans from every position goes quadratic here.
+  const shapes = [
+    'a.'.repeat(20_000) + '@' + 'a'.repeat(20_000),
+    'a@'.repeat(20_000),
+    'a' + '.a'.repeat(20_000) + '@' + 'a.'.repeat(20_000),
+    ('a.@' + 'a.').repeat(13_333),
+    'a'.repeat(20_000) + '@' + 'a-'.repeat(20_000),
+    'a-'.repeat(20_000) + 'token x',
+    '--' + 'a-'.repeat(20_000) + 'token x',
+    'a-'.repeat(20_000) + '://' + 'b'.repeat(20_000) + ':',
+    'https://' + 'a'.repeat(40_000),
+    'a '.repeat(20_000) + 'token x',
+    'Authorization: Bearer ' + 'a'.repeat(40_000),
+    'x ' + 'a'.repeat(20_000) + 'token' + 'a'.repeat(20_000),
+    'eyJ' + 'a'.repeat(40_000),
+  ];
+  const timed = (mask: (value: string) => string, value: string) => {
+    const runs: number[] = [];
+    for (let i = 0; i < 5; i++) {
+      const started = performance.now();
+      mask(value);
+      runs.push(performance.now() - started);
+    }
+    return runs.sort((a, b) => a - b)[2];
+  };
+  for (const mask of [maskFeishuEmails, maskFeishuSecrets]) {
+    for (const shape of shapes) {
+      mask(shape.slice(0, 2_000));
+      const full = timed(mask, shape);
+      const part = timed(mask, shape.slice(0, 5_000));
+      // Measured at about a millisecond; the bound leaves room for a loaded machine. Quadratic matching
+      // takes far more than twenty times longer at this length than at an eighth of it.
+      assert.ok(full < Math.max(50, part * 20), `${mask.name} took ${full.toFixed(1)}ms on ${shape.length} characters`);
+    }
+  }
+});
+
+test('maskFeishuSecrets hides credentials in command text and leaves ordinary words alone', () => {
+  const hidden: Array<[string, string]> = [
+    ['curl -H "Authorization: Bearer abcdef1234567890" https://example.invalid/v1', 'curl -H "Authorization: Bearer [redacted]" https://example.invalid/v1'],
+    ['Authorization: Basic dXNlcjpwYXNzd29yZA==', 'Authorization: Basic [redacted]'],
+    ['Authorization=abcdef1234567890', 'Authorization=[redacted]'],
+    ['export GITHUB_TOKEN=ghp_abcdefghijklmnopqrstuvwxyz0123 && deploy', 'export GITHUB_TOKEN=[redacted] && deploy'],
+    ['OPENAI_API_KEY="sk-abcdefghijklmnopqrstuvwxyz0123456789" npm run build', 'OPENAI_API_KEY="[redacted]" npm run build'],
+    ['{"api_key": "sk-abcdefghijklmnopqrstuvwxyz", "note": "x"}', '{"api_key": "[redacted]", "note": "x"}'],
+    ['db password: hunter2hunter2hunter2', 'db password: [redacted]'],
+    ['twilio --access-token ACxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx', 'twilio --access-token [redacted]'],
+    ['--secret-access-key wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY', '--secret-access-key [redacted]'],
+    ['-H "Cookie: session=abc123def456"', '-H "Cookie: [redacted]"'],
+    ['git clone https://deploy:s3cretpass@example.invalid/repo.git', 'git clone https://deploy:[redacted]@example.invalid/repo.git'],
+    ['psql postgres://admin:hunter2hunter2@db.internal:5432/app', 'psql postgres://admin:[redacted]@db.internal:5432/app'],
+    ['AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY aws s3 ls', 'AWS_SECRET_ACCESS_KEY=[redacted] aws s3 ls'],
+    ['aws s3 ls --access-key-id AKIAIOSFODNN7EXAMPLE', 'aws s3 ls --access-key-id [redacted]'],
+    ['npm install --//registry=:_authToken=NpmToken.abcdefghijklmnopqrstuvwxyz', 'npm install --//registry=:_authToken=[redacted]'],
+    ['-----BEGIN RSA PRIVATE KEY-----\nMIIB\n-----END RSA PRIVATE KEY-----', '[redacted private key]'],
+    ['JWT eyJhbGciOi.eyJzdWIi.SflKxwRJ', 'JWT [redacted]'],
+  ];
+  for (const [input, expected] of hidden) {
+    const actual = maskFeishuSecrets(input);
+    assert.equal(actual, expected, input);
+    for (const secret of ['abcdef1234567890', 'dXNlcjpwYXNzd29yZA==', 'ghp_abcdefghijklmnopqrstuvwxyz012345', 'sk-abcdefghijklmnopqrstuvwxyz0123456789', 'sk-abcdefghijklmnopqrstuvwxyz', 'hunter2hunter2hunter2', 'ACxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx', 'wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY', 'abc123def456', 's3cretpass', 'hunter2hunter2', 'AKIAIOSFODNN7EXAMPLE', 'NpmToken.abcdefghijklmnopqrstuvwxyz', 'MIIB', 'SflKxwRJ']) {
+      assert.ok(!actual.includes(secret), `${input}: still carries ${secret}`);
+    }
+  }
+  // Ordinary words that contain the name of a secret are not one.
+  const kept = [
+    '运行 npm test -- --grep feishu 并把结果发给同学',
+    'tokenize the input before hashing',
+    'my secrets are safe',
+    'the authorization header is checked',
+    'basic understanding of the parser is enough',
+    'tokenizer: true',
+    'use_authorization: false',
+    'credential.helper store',
+    'git clone git@github.com:org/repo.git',
+    'task-1234567890abcdef is done',
+    'tokens: 5',
+    'curl -u admin https://example.invalid',
+    'ls -la config',
+    '--token-file token.txt --secret-name prod',
+    'we review the cookie policy',
+  ];
+  for (const line of kept) assert.equal(maskFeishuSecrets(line), line);
+  assert.equal(maskFeishuSecrets(''), '');
+});
+
+test('fences follow CommonMark: an indented backtick line is not one, and a fence inside a quote closes with the quote', () => {
+  // Four spaces of indent make an indented code block, so the backticks are text and a split is a plain cut.
+  const indented = ['intro', '', '    ```js', 'const a = 1;', '    ```', '', ...Array.from({ length: 20 }, () => 'tail words')].join('\n');
+  const plain = splitMarkdownSafe(indented, 20);
+  assert.equal(plain.head, 'intro\n\n    ```js');
+  assert.ok(plain.tail.startsWith('const a = 1;'));
+
+  // A backtick fence carries no backtick in its info string.
+  const notAFence = ['``` a`b', 'const a = 1;', 'const b = 2;', 'const c = 3;'].join('\n');
+  const cut = splitMarkdownSafe(notAFence, 22);
+  assert.equal(cut.head, '``` a`b\nconst a = 1;');
+  assert.equal(cut.tail, 'const b = 2;\nconst c = 3;');
+
+  // Inside a block quote the fence closes and opens again on the quoted side of the cut.
+  const quoted = ['> ```js', ...Array.from({ length: 20 }, () => '> const a = 1;'), '> ```'].join('\n');
+  const split = splitMarkdownSafe(quoted, 50);
+  assert.equal(split.head, '> ```js\n> const a = 1;\n> const a = 1;\n> ```');
+  assert.ok(split.tail.startsWith('> ```js\n> const a = 1;'), split.tail);
+
+  // A quoted fence ends with its quote: a cut after that line is a plain cut, with no fence added.
+  const afterQuote = ['> ```js', '> const a = 1;', 'plain line after the quote', ...Array.from({ length: 10 }, () => 'more words here')].join('\n');
+  const later = splitMarkdownSafe(afterQuote, 70);
+  assert.equal(later.head, '> ```js\n> const a = 1;\nplain line after the quote\nmore words here');
+  assert.ok(later.tail.startsWith('more words here'), later.tail);
+  assert.ok(!later.tail.includes('```'), later.tail);
+});
+
+test('splitMarkdownSafe and clipMarkdownSafe preserve balanced fenced code blocks', () => {
+  const doc = [
+    '结论：下面给出修改后的代码段。',
+    '',
+    '```typescript',
+    ...Array.from({ length: 40 }, (_, i) => `const line_${i} = "value_${i}_abcdef";`),
+    '```',
+    '',
+    '收尾说明。',
+  ].join('\n');
+
+  const split = splitMarkdownSafe(doc, 320);
+  assert.ok(split.head.length > 0);
+  assert.ok(split.tail.length > 0);
+  assert.equal(countOpenCodeFences(split.head), 0, 'head must not contain an unclosed code fence');
+  assert.equal(countOpenCodeFences(split.tail), 0, 'tail must not contain an unclosed code fence');
+
+  const clipped = clipMarkdownSafe(doc, 260);
+  assert.equal(countOpenCodeFences(clipped), 0, 'clipped markdown must balance any opened fence');
+  assert.ok(clipped.endsWith('…'));
+});
+
+test('buildAnswerCard renders semantic headers for ok, error, cancelled, and interrupted outcomes', () => {
+  const ok = buildAnswerCard({ title: '测试会话', answer: '已完成，联系 dev@example.com', outcome: 'ok', durationMs: 4200, agentLabel: 'claude', toolCount: 2 });
+  assert.equal(ok.card.schema, '2.0');
+  assert.equal(ok.card.header?.template, 'green');
+  assert.equal(ok.tier, 0);
+  assert.ok(ok.cardJson.includes('[email]'));
+  assert.ok(!ok.cardJson.includes('dev@example.com'));
+  assert.ok(!ok.fallbackMarkdown.includes('dev@example.com'));
+
+  const err = buildAnswerCard({ title: '失败任务', answer: '', outcome: 'error', errorMessage: 'boom for ops@example.com', threadUrl: 'https://example.invalid/#/thread/t1' });
+  assert.equal(err.card.header?.template, 'red');
+  assert.ok(err.cardJson.includes('这一轮没跑完'));
+  assert.ok(!err.cardJson.includes('ops@example.com'));
+
+  const cancelled = buildAnswerCard({ title: '停止任务', answer: '', outcome: 'cancelled' });
+  assert.equal(cancelled.card.header?.template, 'grey');
+  assert.match(cancelled.fallbackMarkdown, /已停止/);
+
+  const interrupted = buildAnswerCard({ title: '重启中断', answer: '', outcome: 'interrupted', errorMessage: 'daemon restarted' });
+  assert.equal(interrupted.card.header?.template, 'red');
+  assert.equal(interrupted.card.header?.text_tag_list?.[0].text.content, '已中断');
+});
+
+test('buildAnswerCard folds long answers and degrades deterministically within 28 KB and 200 components', () => {
+  const codeBody = Array.from({ length: 600 }, (_, i) => `export const entry_${i} = "${'汉'.repeat(24)}";`).join('\n');
+  const hugeAnswer = `首段结论：已完成全部模块排查，联系 owner@example.com。\n\n\`\`\`ts\n${codeBody}\n\`\`\`\n\n结尾总结。`;
+
+  const rendered = buildAnswerCard({
+    title: '超长分析任务',
+    answer: hugeAnswer,
+    outcome: 'ok',
+    threadUrl: 'https://example.invalid/#/thread/long-1',
+  });
+
+  assert.ok(cardByteLength(rendered.card) <= FEISHU_CARD_MAX_BYTES, `card size ${cardByteLength(rendered.card)} must be <= ${FEISHU_CARD_MAX_BYTES}`);
+  assert.ok(countCardComponents(rendered.card.body.elements) <= FEISHU_CARD_MAX_COMPONENTS);
+  assert.equal(fitsFeishuCardBudget(rendered.card), true);
+  assert.ok(rendered.tier >= 1, 'huge answer should engage degradation');
+  assert.ok(!rendered.cardJson.includes('owner@example.com'));
+  assert.ok(rendered.cardJson.includes('https://example.invalid/#/thread/long-1'));
+  // Every markdown element in the card must keep code fences balanced.
+  const allMd = collectMarkdownText(rendered.card.body.elements);
+  assert.equal(countOpenCodeFences(allMd), 0, 'rendered answer card must keep fenced code blocks balanced');
+  assert.ok(rendered.fallbackMarkdown.includes('已截断'));
+});
+
+test('buildProgressCard uses blue semantic header and stop action without leaking secrets', () => {
+  const progress = buildProgressCard({
+    title: '代码排查 admin@example.com',
+    phase: 'tool',
+    toolCount: 3,
+    recentSteps: ['读取 src/feishu-chat.ts', '运行单元测试'],
+    elapsedMs: 12_400,
+    threadId: 'thread-abc',
+    threadUrl: 'https://example.invalid/#/thread/thread-abc',
+  });
+  assert.equal(progress.card.header?.template, 'blue');
+  assert.match(progress.card.header?.title.content ?? '', /^正在处理 · /);
+  assert.ok(!progress.cardJson.includes('admin@example.com'));
+  assert.ok(progress.cardJson.includes('已执行 3 步工具'));
+  assert.ok(progress.cardJson.includes('"a":"stop"'));
+  assert.equal(fitsFeishuCardBudget(progress.card), true);
+});
+
+test('buildApprovalCard redacts sensitive params, renders orange buttons, and buildResolvedApprovalCard removes buttons', () => {
+  const summary = redactToolParams({
+    rawInput: {
+      api_key: 'sk-secret-value',
+      token: 'tok-hidden',
+      note: 'notify user@example.com',
+      path: 'src/app.ts',
+    },
+  });
+  assert.ok(!summary.includes('sk-secret-value'));
+  assert.ok(!summary.includes('tok-hidden'));
+
+  const card = buildApprovalCard({
+    approvalId: 'appr-1',
+    threadId: 't-1',
+    threadTitle: '修复部署',
+    title: 'Run shell command',
+    toolCall: { rawInput: { command: 'npm test -- --grep feishu' } },
+    options: [
+      { optionId: 'allow', name: 'Allow', kind: 'allow_once' },
+      { optionId: 'allow_all', name: 'Allow always', kind: 'allow_always' },
+      { optionId: 'reject', name: 'Reject', kind: 'reject_once' },
+    ],
+    threadUrl: 'https://example.invalid/#/thread/t-1',
+  });
+  assert.equal(card.card.header?.template, 'orange');
+  assert.ok(card.cardJson.includes('npm test -- --grep feishu'));
+  assert.ok(card.cardJson.includes('批准本次'));
+  assert.ok(card.cardJson.includes('允许同类'));
+  assert.ok(card.cardJson.includes('拒绝'));
+  assert.ok(card.cardJson.includes('/approve'));
+  assert.equal(fitsFeishuCardBudget(card.card), true);
+
+  // A command line is often the title of what is being approved: credentials in it are masked there
+  // and in the command summary, before and after the approval is settled.
+  const titled = 'Run: curl -H "Authorization: Bearer abcdef1234567890"';
+  const command = 'curl -H "Authorization: Bearer abcdef1234567890" --token zzzzzzzzzz https://deploy:hunter2hunter2@example.invalid/v1';
+  const withSecrets = buildApprovalCard({
+    approvalId: 'appr-2',
+    threadId: 't-1',
+    threadTitle: '部署',
+    title: titled,
+    toolCall: { rawInput: { command } },
+    options: [{ optionId: 'allow', name: 'Allow', kind: 'allow_once' }],
+  });
+  assert.ok(withSecrets.cardJson.includes('Bearer [redacted]'));
+  assert.ok(withSecrets.fallbackMarkdown.includes('--token [redacted]'));
+  const masked = buildResolvedApprovalCard({ threadTitle: '部署', title: titled, outcome: 'approved' });
+  for (const rendered of [withSecrets, masked]) {
+    for (const secret of ['abcdef1234567890', 'zzzzzzzzzz', 'hunter2hunter2']) {
+      assert.ok(!rendered.cardJson.includes(secret), `the card still carries ${secret}`);
+      assert.ok(!rendered.fallbackMarkdown.includes(secret), `the fallback still carries ${secret}`);
+    }
+  }
+
+  const settled = buildResolvedApprovalCard({
+    threadTitle: '修复部署',
+    title: 'Run shell command',
+    outcome: 'web',
+    chosenLabel: '批准本次',
+  });
+  assert.equal(settled.card.header?.template, 'grey');
+  assert.equal(settled.card.header?.text_tag_list?.[0].text.content, '已在网页端处理');
+  assert.ok(!settled.cardJson.includes('"behaviors":[{"type":"callback"'));
+});
+
+test('buildInputCard keeps a question and its companion typed field on one card, and says a rejected submission there', () => {
+  const ask = { inputId: 'inp-1', threadId: 't-1', threadTitle: '方案确认', title: '优先支持哪一端？', threadUrl: 'https://example.invalid/#/thread/t-1' };
+  const questions = [
+    { id: 'question_0', question: '优先支持哪一端？', options: [{ value: 'both', label: '桌面和手机' }, { value: 'desktop', label: '先做桌面' }], required: false },
+    { id: 'question_0_custom', question: 'Other', options: [], freeText: true, required: false },
+  ];
+  const card = buildInputCard({ ...ask, questions });
+  assert.equal(card.card.header?.template, 'orange');
+  assert.ok(card.cardJson.includes('"a":"input_opt"'));
+  assert.ok(card.cardJson.includes('"a":"input_custom"'));
+  assert.ok(card.cardJson.includes('"cf":"question_0_custom"'));
+  assert.equal(card.card.body.elements.filter(el => el.tag === 'form').length, 1);
+  assert.ok(!card.cardJson.includes('Other'), 'the typed field is not asked as a second question');
+  assert.equal(fitsFeishuCardBudget(card.card), true);
+
+  // A rejected submission comes back to the same card: it says why, first, and keeps its form.
+  const rejected = buildInputCard({ ...ask, questions, error: '请回答所有问题' });
+  assert.equal(rejected.card.header?.template, 'orange');
+  assert.equal(rejected.card.body.elements[0].tag, 'markdown');
+  assert.ok(rejected.cardJson.includes('提交未成功**：请回答所有问题'));
+  assert.equal(rejected.card.body.elements.filter(el => el.tag === 'form').length, 1);
+  assert.equal(fitsFeishuCardBudget(rejected.card), true);
+
+  const settled = buildResolvedInputCard({
+    threadTitle: '方案确认',
+    title: '优先支持哪一端？',
+    outcome: 'answered',
+    answerSummary: '桌面和手机',
+  });
+  assert.equal(settled.card.header?.template, 'green');
+  assert.ok(settled.cardJson.includes('桌面和手机'));
+  assert.ok(!settled.cardJson.includes('"tag":"form"'));
+});
+
+test('a single-choice question that also takes typed words offers a dropdown and a text field for the same question', () => {
+  const card = buildInputCard({
+    inputId: 'inp-2',
+    threadId: 't-1',
+    threadTitle: '选择',
+    title: '选一个',
+    questions: [{ id: 'pick', question: '选哪一个？', freeText: true, required: true,
+      options: ['一', '二', '三', '四', '五'].map(label => ({ value: `opt_${label}`, label: `选项${label}` })) }],
+  });
+  const form = card.card.body.elements.find(el => el.tag === 'form') as { elements: Array<Record<string, unknown>> };
+  assert.deepEqual(form.elements.map(el => [el.tag, el.name]), [['markdown', undefined], ['select_static', 'q_0'], ['input', 'c_0'], ['button', 'submit_form']]);
+  assert.equal(fitsFeishuCardBudget(card.card), true);
+});
+
+test('buildProgressSettledCard ends a progress card that could not become the answer', () => {
+  const pointed = buildProgressSettledCard({ title: '长任务', answered: true, threadUrl: 'https://example.invalid/#/thread/t1' });
+  assert.equal(pointed.card.header?.template, 'grey');
+  assert.equal(pointed.card.header?.text_tag_list?.[0].text.content, '已结束');
+  assert.match(pointed.card.header?.title.content ?? '', /^已结束 · /);
+  assert.ok(collectMarkdownText(pointed.card.body.elements).includes('回答见下方的消息'));
+  assert.ok(pointed.cardJson.includes('https://example.invalid/#/thread/t1'));
+  assert.ok(!JSON.stringify(pointed.card).includes('"type":"callback"'), 'nothing is left to press');
+  const missing = buildProgressSettledCard({ title: '长任务', answered: false });
+  assert.ok(collectMarkdownText(missing.card.body.elements).includes('回答没能发到这里'));
+  assert.equal(fitsFeishuCardBudget(missing.card), true);
+});
+
+test('buildStopConfirmCard names the active conversation and leaves the stop to its own button', () => {
+  const card = buildStopConfirmCard({ threadId: 't-1', title: '数据迁移', running: true, queued: 2, threadUrl: 'https://example.invalid/#/thread/t1' });
+  assert.equal(card.card.header?.title.content, '没能确认要停止的会话');
+  const text = collectMarkdownText(card.card.body.elements);
+  assert.match(text, /没有任何会话被停止/);
+  assert.match(text, /当前会话是 \*\*数据迁移\*\*（正在运行，排队 2 条）/);
+  assert.ok(card.cardJson.includes('"a":"stop"'));
+  assert.ok(card.cardJson.includes('"tid":"t-1"'));
+  assert.ok(card.cardJson.includes('https://example.invalid/#/thread/t1'));
+  assert.ok(!card.fallbackMarkdown.includes('"a":"stop"'), 'the text fallback offers no button');
+  assert.equal(fitsFeishuCardBudget(card.card), true);
+  const idle = buildStopConfirmCard({ threadId: 't-2', title: '', running: false, queued: 0 });
+  assert.match(collectMarkdownText(idle.card.body.elements), /当前会话是 \*\*未命名会话\*\*（空闲）/);
+});
+
+test('command cards (list, status, help, notice, sensitive fallback) fit card budgets and use valid Card 2.0 schema', () => {
+  const listCard = buildThreadListCard([
+    { index: 1, id: '11111111-aaaa', title: '当前任务', agent: 'claude', status: 'running', waitingReason: null, queuedCount: 1, active: true },
+    { index: 2, id: '22222222-bbbb', title: '审批任务', agent: 'claude', status: 'running', waitingReason: 'approval', queuedCount: 0, active: false },
+  ]);
+  const statusCard = buildStatusCard({
+    activeThread: { id: '11111111-aaaa', title: '当前任务', agent: 'claude', status: 'running', waitingReason: null, queuedCount: 1, pendingApprovals: 1, pendingInputs: 0 },
+    defaultAgent: 'claude',
+  });
+  const helpCard = buildHelpCard();
+  const noticeCard = buildNoticeCard({ title: '提示', body: '已切换' });
+  const sensitiveCard = buildSensitiveFallbackCard('https://example.invalid/#/thread/t1');
+
+  for (const rendered of [listCard, statusCard, helpCard, noticeCard, sensitiveCard]) {
+    assert.equal(rendered.card.schema, '2.0');
+    assert.equal(fitsFeishuCardBudget(rendered.card), true);
+  }
+  assert.ok(listCard.cardJson.includes('[当前]'));
+  assert.ok(listCard.cardJson.includes('"a":"use_thread"'));
+  assert.ok(helpCard.cardJson.includes('/new'));
+  assert.ok(helpCard.cardJson.includes('/use'));
+  assert.ok(sensitiveCard.cardJson.includes('受限提示'));
+});
+
+test('buildAnswerCard handles pathological multi-byte payloads through higher degradation tiers within 28 KB', () => {
+  // Single unbroken 40 KB multi-byte block with no newlines exercises deep fallback tiers.
+  const wall = '测'.repeat(16_000);
+  const rendered = buildAnswerCard({
+    title: '极限负载测试',
+    answer: wall,
+    outcome: 'ok',
+    threadUrl: 'https://example.invalid/#/thread/extreme',
+  });
+  assert.ok(cardByteLength(rendered.card) <= FEISHU_CARD_MAX_BYTES);
+  assert.equal(fitsFeishuCardBudget(rendered.card), true);
+  assert.ok(rendered.tier >= 1);
+  assert.ok(rendered.cardJson.includes('https://example.invalid/#/thread/extreme'));
+});

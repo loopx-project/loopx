@@ -286,3 +286,159 @@ def test_disconnect_safe_http_server_suppresses_handle_error_for_disconnects_onl
         assert "unexpected bug" in capsys.readouterr().err
     finally:
         server.server_close()
+
+
+@pytest.mark.parametrize(
+    ("raw_host", "expected"),
+    [
+        ("127.0.0.1", ("127.0.0.1", 80)),
+        ("127.0.0.1:8765", ("127.0.0.1", 8765)),
+        ("LOCALHOST:8765", ("localhost", 8765)),
+        ("[::1]:8765", ("[::1]", 8765)),
+        ("", None),
+        ("0.0.0.0:8765", None),
+        ("evil.example:8765", None),
+        ("127.0.0.1.evil.example:8765", None),
+        ("127.0.0.1:0", None),
+        ("127.0.0.1:65536", None),
+        ("127.0.0.1:8765/path", None),
+    ],
+)
+def test_loopback_authority_parses_only_valid_loopback_hosts(
+    raw_host: str, expected: tuple[str, int] | None
+) -> None:
+    from loopx.status_server import loopback_authority
+
+    assert loopback_authority(raw_host) == expected
+
+
+@pytest.mark.parametrize(
+    "origin",
+    [
+        "",
+        "   ",
+        " http://127.0.0.1:8765",
+        "http://127.0.0.1:8765 ",
+        "http://127.0.0.1:0",
+        "http://127.0.0.1:65536",
+        "http://127.0.0.1:8765/extra",
+        "http://127.0.0.1:8765?x=1",
+        "http://127.0.0.1:8765#frag",
+        "https://evil.example",
+        "null",
+    ],
+)
+def test_is_loopback_origin_fails_closed_on_blank_and_malformed_origins(
+    origin: str,
+) -> None:
+    from loopx.status_server import is_loopback_origin
+
+    assert is_loopback_origin(origin) is False
+    assert is_loopback_origin(None) is True
+
+
+def _raw_http_request(port: int, payload: bytes) -> tuple[int, dict[str, str], bytes]:
+    import socket
+
+    with socket.create_connection(("127.0.0.1", port), timeout=5) as sock:
+        sock.sendall(payload)
+        sock.shutdown(socket.SHUT_WR)
+        chunks: list[bytes] = []
+        while True:
+            chunk = sock.recv(4096)
+            if not chunk:
+                break
+            chunks.append(chunk)
+    raw = b"".join(chunks)
+    head, _, body = raw.partition(b"\r\n\r\n")
+    lines = head.decode("iso-8859-1").split("\r\n")
+    status = int(lines[0].split()[1])
+    headers: dict[str, str] = {}
+    for line in lines[1:]:
+        if ":" in line:
+            key, value = line.split(":", 1)
+            headers[key.strip().lower()] = value.strip()
+    return status, headers, body
+
+
+@pytest.mark.parametrize(
+    "raw_request",
+    [
+        b"GET /healthz HTTP/1.1\r\nHost: attacker.example:8765\r\n\r\n",
+        b"GET /status.json HTTP/1.1\r\nHost: attacker.example:8765\r\nOrigin: http://127.0.0.1:5173\r\n\r\n",
+        b"GET /healthz HTTP/1.1\r\n\r\n",
+        b"GET /healthz HTTP/1.1\r\nHost: 127.0.0.1:8765\r\nHost: attacker.example:8765\r\n\r\n",
+        b"GET /healthz HTTP/1.1\r\nHost: 127.0.0.1:8765\r\nOrigin: http://127.0.0.1:5173\r\nOrigin: https://evil.example\r\n\r\n",
+        b"OPTIONS /healthz HTTP/1.1\r\nHost: attacker.example:8765\r\nOrigin: http://127.0.0.1:5173\r\n\r\n",
+    ],
+)
+def test_status_server_rejects_dns_rebinding_and_malformed_host_or_duplicate_origin(
+    raw_request: bytes,
+) -> None:
+    server, thread = _start_server()
+    server.status_path = "/status.json"
+    try:
+        status, headers, body = _raw_http_request(server.server_address[1], raw_request)
+        payload = json.loads(body.decode("utf-8"))
+        assert status == 403
+        assert payload["ok"] is False
+        assert "loopback Host" in payload["error"]
+        assert "access-control-allow-origin" not in headers
+    finally:
+        server.shutdown()
+        thread.join(timeout=5)
+        server.server_close()
+
+
+@pytest.mark.parametrize("method,path", [
+    ("GET", "/"),
+    ("GET", "/status.json"),
+    ("GET", "/review-material?goal_id=demo&path=README.md"),
+    ("POST", "/reward/dry-run"),
+])
+@pytest.mark.parametrize("bad_origin", ["https://evil.example", ""])
+def test_status_server_data_and_post_routes_reject_foreign_and_blank_origins(
+    method: str, path: str, bad_origin: str
+) -> None:
+    server, thread = _start_server()
+    server.status_path = "/status.json"
+    server.reward_dry_run_path = "/reward/dry-run"
+    try:
+        raw = (
+            f"{method} {path} HTTP/1.1\r\n"
+            f"Host: 127.0.0.1:{server.server_address[1]}\r\n"
+            f"Origin: {bad_origin}\r\n"
+            "Content-Length: 2\r\n"
+            "\r\n"
+            "{}"
+        ).encode("ascii")
+        status, headers, body = _raw_http_request(server.server_address[1], raw)
+        payload = json.loads(body.decode("utf-8"))
+        assert status == 403
+        assert payload["ok"] is False
+        assert "access-control-allow-origin" not in headers
+    finally:
+        server.shutdown()
+        thread.join(timeout=5)
+        server.server_close()
+
+
+@pytest.mark.parametrize("bad_host", ["0.0.0.0", "::", "192.168.1.20", "example.com"])
+def test_serve_status_rejects_non_loopback_bind_even_in_read_only_mode(
+    bad_host: str, tmp_path
+) -> None:
+    from loopx.status_server import serve_status
+
+    with pytest.raises(ValueError, match="requires a loopback"):
+        serve_status(
+            registry_path=tmp_path / "registry.json",
+            runtime_root_override=None,
+            scan_roots=[],
+            limit=5,
+            host=bad_host,
+            port=0,
+            status_path="/status.json",
+            enable_reward_write_api=False,
+            enable_control_plane_write_api=False,
+            verbose=False,
+        )

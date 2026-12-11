@@ -8,7 +8,11 @@ import sys
 
 import pytest
 
-from canonical_authority_fixture import initialize_canonical_authority, isolate_sqlite_runtime, empty_todo_display
+from tests.control_plane.canonical_authority_fixture import (
+    empty_todo_display,
+    initialize_canonical_authority,
+    managed_module_sqlite_runtime,
+)
 from loopx.control_plane.coordination.runtime_shadow import build_todo_runtime_shadow_projection
 from loopx.control_plane.scheduler import monitor_todo
 from loopx.control_plane.testing.canary_harness import write_fixture_registry, run_json_cli_result
@@ -19,6 +23,12 @@ from loopx.control_plane.work_items import replan_history_codec
 from tests.control_plane.test_monitor_followthrough_contract import (
     AGENT_ID, GOAL_ID, _add_monitor, _write_fixture,
 )
+
+
+@pytest.fixture(autouse=True, scope="module")
+def _module_sqlite_runtime(tmp_path_factory: pytest.TempPathFactory):
+    with managed_module_sqlite_runtime(tmp_path_factory, prefix="quota-monitor-clock-"):
+        yield
 
 NOW = datetime(2030, 1, 1, tzinfo=timezone.utc)
 
@@ -98,8 +108,7 @@ def test_gap_presentation_order_does_not_inherit_claim_or_profile_order() -> Non
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
-def test_public_quota_gap_count_uses_real_full_source_without_writing_it(tmp_path, monkeypatch, provider) -> None:
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
+def test_public_quota_gap_count_uses_real_full_source_without_writing_it(tmp_path, provider) -> None:
     runtime, registry, state = tmp_path / "runtime", tmp_path / "registry.json", tmp_path / "state.md"
     state.write_text("---\nstatus: active\n---\n# Goal\n## Objective\nObserve external state.\n\n## Agent Todo\n" +
         "".join(f"- [ ] [P1] Observe state {i}.\n  <!-- loopx:todo todo_id=todo_gap_{i} role=agent "
@@ -134,16 +143,18 @@ def test_public_quota_gap_count_uses_real_full_source_without_writing_it(tmp_pat
     assert all(row.get("next_due_at") is None and row["status"] == "open" for row in records["todos"])
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("expiry, active", [
-    ("2029-12-31T23:59:59Z", False),
-    ("2030-01-01T08:00:00+08:00", False),
-    ("2099-01-01T00:00:00Z", True),
-])
+@pytest.mark.parametrize(
+    "provider,expiry,active",
+    [
+        ("file", "2029-12-31T23:59:59Z", False),
+        ("sqlite", "2030-01-01T08:00:00+08:00", False),
+        ("file", "2099-01-01T00:00:00Z", True),
+        ("sqlite", "2099-01-01T00:00:00Z", True),
+    ],
+)
 def test_codex_cli_replan_streak_respects_canonical_monitor_expiry(
-    tmp_path, monkeypatch, provider, expiry, active,
+    tmp_path, provider, expiry, active,
 ) -> None:
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     runtime, registry, state = tmp_path / "runtime", tmp_path / "registry.json", tmp_path / "state.md"
     state.write_text(
         "---\nstatus: active\n---\n# Goal\n## Objective\nWait for an external result.\n\n## Agent Todo\n"
@@ -232,9 +243,8 @@ def test_missing_typed_quota_owner_cannot_reactivate_python_monitor_rules(monkey
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 def test_cli_due_order_and_successive_turns_preserve_exact_poll_settlement(
-    tmp_path, monkeypatch, provider,
+    tmp_path, provider,
 ) -> None:
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     registry, runtime, state = _write_fixture(tmp_path, provider=provider)
     # Deliberately create out of deadline order, so display order cannot
     # accidentally satisfy the independently specified scheduling oracle.

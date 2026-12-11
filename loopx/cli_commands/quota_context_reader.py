@@ -33,6 +33,7 @@ from ..control_plane.turn_driver.native_context_profile import (
     NATIVE_CONTEXT_PAGE_OUTPUT_BYTES,
     native_context_page_budget,
 )
+from ..control_plane.turn_driver.native_selection_layout import selection_prefix_has_pointers
 
 
 def _capture_selection_transport_template(payload: dict[str, Any], args: argparse.Namespace, *,
@@ -202,31 +203,6 @@ def _fit_context_read_failure(limit: int, *frames: dict[str, Any]) -> dict[str, 
     return {"ok": False}
 
 
-def _contains_complete_selection_rows(content: str, required: set[str]) -> bool:
-    # A page can end inside a row. Decode top-level rows from the complete
-    # prefix so quoted or nested detail cannot stand in for delivered evidence.
-    header = '{"schema_version":"context_capture_selection_v1","selections":['
-    if not content.startswith(header):
-        return False
-    decoder = json.JSONDecoder()
-    missing = set(required)
-    offset = len(header)
-    while offset < len(content):
-        try:
-            row, offset = decoder.raw_decode(content, offset)
-        except json.JSONDecodeError:
-            return False
-        if not isinstance(row, dict) or not isinstance(row.get("pointer"), str):
-            return False
-        missing.discard(row["pointer"])
-        if not missing:
-            return True
-        if content[offset:offset + 1] != ",":
-            return False
-        offset += 1
-    return False
-
-
 def _selected_probe_instruction(capture: dict[str, Any],
                                 pointers: Iterable[str]) -> tuple[set[str], str] | None:
     if capture.get("normal_delivery_allowed") is not True:
@@ -250,7 +226,7 @@ def _with_next_probe_instruction(page: dict[str, Any], probe: tuple[set[str], st
     if probe is None:
         return page
     required, text = probe
-    if not _contains_complete_selection_rows(page["content"], required):
+    if not selection_prefix_has_pointers(page["content"], required):
         return page
     opening = {**page, "next_probe_instruction": text}
     opening_size = _page_output_size(opening)
@@ -265,7 +241,7 @@ def _with_next_probe_instruction(page: dict[str, Any], probe: tuple[set[str], st
             shorter = fit(output_limit - reserved)
         except ValueError:
             return page
-        if _contains_complete_selection_rows(shorter["content"], required):
+        if selection_prefix_has_pointers(shorter["content"], required):
             return {**shorter, "next_probe_instruction": text}
     return page
 

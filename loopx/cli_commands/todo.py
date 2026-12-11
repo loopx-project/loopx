@@ -511,10 +511,14 @@ def handle_todo_command(
                     and args.agent_id == args.claimed_by
                     and args.task_lease_idempotency_key is None
                     and args.task_lease_expected_version is None
+                    and args.require_lease_idempotency_key is None
+                    and args.require_lease_expected_version is None
                 ),
                 claim_operation_id=args.claim_operation_id,
                 task_lease_idempotency_key=args.task_lease_idempotency_key,
                 task_lease_expected_version=args.task_lease_expected_version,
+                require_lease_idempotency_key=args.require_lease_idempotency_key,
+                require_lease_expected_version=args.require_lease_expected_version,
                 ttl_seconds=args.ttl_seconds,
                 **_todo_path_args(args),
                 dry_run=bool(args.dry_run),

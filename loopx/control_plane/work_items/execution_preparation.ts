@@ -170,6 +170,8 @@ export function projectExecutionPreparation(value: unknown): JsonObject {
   }
 
   const prior = leases[0];
+  const priorEpoch = leases.length <= 1 ? (prior === undefined ? leaseEpoch(null) : prior.lease_epoch) : undefined;
+  const claimEpoch = typeof priorEpoch === "number" && priorEpoch < Number.MAX_SAFE_INTEGER ? priorEpoch + 1 : null;
   const reasonCode = prior?.status === "released"
     ? "task_lease_released"
     : prior?.status === "active"
@@ -178,5 +180,6 @@ export function projectExecutionPreparation(value: unknown): JsonObject {
   return {...base, state: "claim_required", delivery_allowed: false,
     reason_code: reasonCode,
     reason: "Prepare the selected Todo with one ordinary managed claim before delivery work.",
+    ...(claimEpoch === null ? {} : {claim_lease_epoch: claimEpoch}),
     claim: claimAction(goalId, todoId, agentId)};
 }

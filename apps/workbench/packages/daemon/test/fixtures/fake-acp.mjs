@@ -192,6 +192,7 @@ rl.on('line', (line) => {
     const input = awaitingInput.get(msg.id);
     if (input) {
       awaitingInput.delete(msg.id);
+      if (pendingPrompt?.id !== input.prompt) return;
       if (input.schema && msg.result?.action === 'accept') {
         try { validateFormContent(input.schema, msg.result.content); }
         catch (error) {
@@ -212,6 +213,7 @@ rl.on('line', (line) => {
     const permission = awaitingPermission.get(msg.id);
     if (permission === undefined) return;
     awaitingPermission.delete(msg.id);
+    if (!permission.scenario && pendingPrompt?.id !== permission.promptId) return;
     const outcome = msg.result?.outcome;
     if (permission.finishTool) update({sessionUpdate:'tool_call_update', toolCallId:permission.finishTool,
       status:outcome?.optionId === 'allow-once' ? 'completed' : 'failed'});

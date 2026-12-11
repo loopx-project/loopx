@@ -1159,6 +1159,12 @@ judge 评分。分别记录最后验证的分数、黑盒调用次数、完整 t
 [#10599](https://github.com/loopx-project/loopx/pull/10599)、
 [#10608](https://github.com/loopx-project/loopx/pull/10608)。
 
+在隔离的 File 和 SQLite Goal 上，已安装的 Runtime `f780de521095`
+结算了使用确定性模拟后端的 Codex CLI 角色轮次。基于主干打包的
+`01683204885f` 可按 Turn key 和实例 ID 预览该原轮次，移除任务验证器后，
+仍可通过两种地址返回原回执。不同角色工作区被拒绝。切回原 CLI 后，
+省略验证器参数仍可读回原回执。两个 Goal 均只扣减一次配额，journal 字节不变。
+
 C9 为已准入工作保留绑定版本的读取方及显式关闭路径。只有迁移后的调用方、历史回放及
 回退一起通过，才退役被替代的 writer。实际安装 App 的采用、同一会话的匹配成果与完整成本仍待验证。
 

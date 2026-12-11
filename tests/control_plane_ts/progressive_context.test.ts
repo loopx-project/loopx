@@ -684,7 +684,11 @@ test("bounded ready opening discloses omitted suggested outcome parents before d
             outcomes: [
               makeOutcome("first", "Retain complete requirement A. ".repeat(260)),
               {...makeOutcome("second", "Retain complete requirement B. ".repeat(260)), declaration_owner_agent_id: "original-agent"},
-              makeOutcome("third", "Keep unrelated criterion separate."),
+              ...Array.from({length: 6}, (_, index) => ({
+                ...makeOutcome(`history-${index}`, "Keep historical criteria available."),
+                owner_agent_id: "peer",
+                todo_ids: [],
+              })),
             ],
           }},
           outcome_context: {
@@ -736,18 +740,93 @@ test("bounded ready opening discloses omitted suggested outcome parents before d
   assert.ok(pointers.includes(prefix + "/1/id") && pointers.includes(prefix + "/1/objective") && pointers.includes(prefix + "/1/revision"));
   assert.deepEqual(initialPlan.deferred_suggested_outcomes, [prefix + "/0", prefix + "/1"]);
   assert.ok(typeof initialPlan.opening_context_instruction === "string");
-  assert.ok(!initialPlan.opening_context_instruction.includes("This view retains complete requirements"));
+  assert.ok(!initialPlan.opening_context_instruction.includes("retain complete requirements"));
   assert.ok(initialPlan.opening_context_instruction.includes("Before dependent work"));
-  assert.ok(initialPlan.opening_context_instruction.includes(prefix + "/0"));
-  assert.ok(initialPlan.opening_context_instruction.includes(prefix + "/1"));
+  assert.ok(!initialPlan.opening_context_instruction.includes(prefix));
   assert.ok(initialPlan.opening_context_instruction.includes("recovery.command"));
   assert.ok(initialPlan.opening_context_instruction.includes("remove /id"));
+  assert.ok(initialPlan.opening_context_instruction.includes("Historical non-selected outcome requirements remain in this capture"));
 
   const largerPlan = readInitialPlan(64000, "cap-2");
   const largerPointers = largerPlan.plan.selections.map(row => row.pointer);
   assert.ok(largerPointers.includes(prefix + "/0") && largerPointers.includes(prefix + "/1"));
   assert.equal(largerPlan.deferred_suggested_outcomes, undefined);
   assert.equal(largerPlan.opening_context_instruction, undefined);
+
+  // Deferred outcome parent reuse must stay bound to the current GoalRef,
+  // registry route, runtime root, and authority provider across both backends.
+  const outcome0Path = ["interaction_contract", "agent_channel", "work_context", "sources", 0, "content",
+    "goal_acceptance_contract", "outcome_requirements", "outcomes", 0];
+  const parent0 = prefix + "/0";
+  for (const [initialAuthority, alternateAuthority] of [["file", "sqlite"], ["sqlite", "file"]] as const) {
+    const scopedContext = structuredClone({
+      ...baseContext,
+      registry: "/fixture/registry-a.json",
+      runtime_root: "/fixture/runtime-a",
+      goal_ref: {goal_id: "goal-1", goal_instance_id: "ginst_" + "a".repeat(32)},
+    });
+    const scopedSource = scopedContext.interaction_contract.agent_channel.work_context.sources[0];
+    Object.assign(scopedSource, {command: "loopx goal-acceptance inspect --goal-id goal-1"});
+    Object.assign(scopedSource.content, {source_authority: initialAuthority});
+    const coldRequest = {
+      scope: {goal_id: "goal-1", agent_id: "agent-1", session_id: "session-1", context_epoch: "epoch-1"},
+      capture_id: "cap-cold", surface: "quota_packet", context: scopedContext,
+      include_initial_read_plan: true,
+      native_projection: {
+        path: "projection.json", sha256: "a".repeat(64), initial_read_output_bytes: 12000,
+        command_template: "loopx --format json quota context-read --capture-file projection.json --capture-sha256 " + "a".repeat(64) + " --select '<pointer>'",
+      },
+    };
+    const coldResult = prepareProgressiveContextDelivery(coldRequest, [], ["ok", "goal_id", "effective_action"]) as {
+      changes: {path: (string | number)[]; from?: (string | number)[]; value?: unknown; remove?: true}[];
+    };
+    const projected: Record<string, unknown> = structuredClone(coldRequest);
+    const getNode = (root: unknown, path: (string | number)[]) =>
+      path.reduce<unknown>((node, key) => (node as Record<string | number, unknown>)[key], root);
+    for (const edit of coldResult.changes) {
+      const parent = getNode(projected, edit.path.slice(0, -1)) as Record<string | number, unknown>;
+      const key = edit.path.at(-1)!;
+      if (edit.remove) delete parent[key];
+      else parent[key] = structuredClone(edit.from ? getNode(coldRequest, edit.from) : edit.value);
+    }
+    const seen = contextReadSectionDigests({context: projected.context as Record<string, unknown>}, [outcome0Path]);
+    assert.equal(typeof seen[parent0], "string");
+
+    const observedReused = (candidate: typeof scopedContext) => {
+      const result = prepareProgressiveContextDelivery({
+        scope: {goal_id: "goal-1", agent_id: "agent-1", session_id: "session-1", context_epoch: "epoch-1"},
+        capture_id: "cap-observed", surface: "quota_packet", context: candidate,
+        include_initial_read_plan: true, observe_first_read: true, consumed_pointers: seen,
+        native_projection: {
+          path: "projection.json", sha256: "a".repeat(64), initial_read_output_bytes: 12000,
+          command_template: "loopx --format json quota context-read --capture-file projection.json --capture-sha256 " + "a".repeat(64) + " --select '<pointer>'",
+        },
+      }, [], ["ok", "goal_id", "effective_action"]) as {
+        changes: {path: (string | number)[]; value?: unknown}[];
+      };
+      const edit = result.changes.find(row => row.path.join("/") === "observed_first_read/reused");
+      return (edit?.value as Record<string, string> | undefined) ?? {};
+    };
+
+    assert.equal(observedReused(scopedContext)[parent0], seen[parent0]);
+    for (const mutate of [
+      (copy: typeof scopedContext) => { copy.goal_ref = {goal_id: "goal-1", goal_instance_id: "ginst_" + "b".repeat(32)}; },
+      (copy: typeof scopedContext) => { copy.registry = "/fixture/registry-b.json"; },
+      (copy: typeof scopedContext) => { copy.runtime_root = "/fixture/runtime-b"; },
+      (copy: typeof scopedContext) => {
+        Object.assign(copy.interaction_contract.agent_channel.work_context.sources[0].content,
+          {source_authority: alternateAuthority});
+      },
+      (copy: typeof scopedContext) => {
+        Object.assign(copy.interaction_contract.agent_channel.work_context.sources[0],
+          {command: "loopx goal-acceptance inspect --goal-id goal-other"});
+      },
+    ]) {
+      const alternate = structuredClone(scopedContext);
+      mutate(alternate);
+      assert.equal(observedReused(alternate)[parent0], undefined);
+    }
+  }
 });
 
 test("progressiveContextPlan defers large unscoped historical requirements and deduplicates blocked_priority_fallback", () => {

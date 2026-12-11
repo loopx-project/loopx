@@ -1085,7 +1085,10 @@ def test_an_archived_target_thread_names_the_real_cause() -> None:
     assert diagnosis["status"] == "unverified"
 
 
-def _isolated_doctor(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> tuple[Path, Path]:
+@pytest.fixture
+def isolated_doctor(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, installed_oar_manifest: None
+) -> tuple[Path, Path]:
     home = tmp_path / "home"
     runtime = tmp_path / "runtime"
     monkeypatch.setattr(Path, "home", classmethod(lambda cls: home))
@@ -1143,9 +1146,9 @@ def _write_registry(runtime: Path, goal: dict, *, revision: str = "rev-1") -> Pa
 
 
 def test_doctor_reports_the_missed_window_from_the_real_automation_manifest(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    isolated_doctor: tuple[Path, Path]
 ) -> None:
-    codex_home, runtime = _isolated_doctor(monkeypatch, tmp_path)
+    codex_home, runtime = isolated_doctor
     home = _CodexHome(codex_home)
     old_tick = _ts(datetime.now(timezone.utc) - timedelta(days=3))
     home.thread("thread-lane", [_event(old_tick, "task_complete")])
@@ -1168,9 +1171,9 @@ def test_doctor_reports_the_missed_window_from_the_real_automation_manifest(
 
 
 def test_doctor_keeps_a_quiet_workspace_healthy(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    isolated_doctor: tuple[Path, Path]
 ) -> None:
-    codex_home, runtime = _isolated_doctor(monkeypatch, tmp_path)
+    codex_home, runtime = isolated_doctor
     home = _CodexHome(codex_home)
     # A quiet workspace is a lane whose scheduled prompt was delivered inside
     # its window: the turn carries the installed automation's own text.
@@ -1197,12 +1200,12 @@ def test_doctor_keeps_a_quiet_workspace_healthy(
 
 
 def test_a_lane_bound_to_a_non_app_surface_is_not_reported_as_unverified(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    isolated_doctor: tuple[Path, Path]
 ) -> None:
     # Only an installed app automation carries a cadence. A Goal bound to a CLI
     # or IDE thread would otherwise read `unverified` on every run, which is how
     # an optional check stops being read at all.
-    codex_home, runtime = _isolated_doctor(monkeypatch, tmp_path)
+    codex_home, runtime = isolated_doctor
     home = _CodexHome(codex_home)
     home.thread("thread-lane", [_event(_ts(datetime.now(timezone.utc)), "task_complete")])
     goal = {
@@ -1228,12 +1231,12 @@ def test_a_lane_bound_to_a_non_app_surface_is_not_reported_as_unverified(
 
 
 def test_an_explicit_registry_is_what_the_delivery_check_reads(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    isolated_doctor: tuple[Path, Path], tmp_path: Path
 ) -> None:
     # The CLI hands `collect_doctor` the registry it resolved. A registry kept
     # outside the default runtime root must still be the one measured, or a moved
     # workspace reads `registry_empty` instead of its silent lane.
-    codex_home, runtime = _isolated_doctor(monkeypatch, tmp_path)
+    codex_home, runtime = isolated_doctor
     home = _CodexHome(codex_home)
     old_tick = _ts(datetime.now(timezone.utc) - timedelta(days=3))
     home.thread("thread-lane", [_event(old_tick, "task_complete")])
@@ -1261,9 +1264,9 @@ def test_an_explicit_registry_is_what_the_delivery_check_reads(
 
 
 def test_a_missing_default_registry_does_not_hide_the_explicit_one(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    isolated_doctor: tuple[Path, Path], tmp_path: Path
 ) -> None:
-    codex_home, runtime = _isolated_doctor(monkeypatch, tmp_path)
+    codex_home, runtime = isolated_doctor
     home = _CodexHome(codex_home)
     recent = _ts(datetime.now(timezone.utc))
     home.thread("thread-lane", [_event(recent, "task_complete")])
@@ -1291,9 +1294,9 @@ def test_a_missing_default_registry_does_not_hide_the_explicit_one(
 
 
 def test_doctor_reports_no_bound_lane_without_a_fault(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    isolated_doctor: tuple[Path, Path]
 ) -> None:
-    _codex_home, runtime = _isolated_doctor(monkeypatch, tmp_path)
+    _codex_home, runtime = isolated_doctor
     _write_registry(runtime, {"id": "documentation-only"})
 
     payload = doctor.collect_doctor()
@@ -1305,12 +1308,12 @@ def test_doctor_reports_no_bound_lane_without_a_fault(
 
 
 def test_the_publish_guard_withholds_labels_instead_of_failing_the_run(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    isolated_doctor: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # The last-resort guard: if a label this module did not anticipate still
     # violates the boundary, the verdict survives and only the names are
     # withheld. An optional check must never abort `loopx doctor`.
-    codex_home, runtime = _isolated_doctor(monkeypatch, tmp_path)
+    codex_home, runtime = isolated_doctor
     home = _CodexHome(codex_home)
     old_tick = _ts(datetime.now(timezone.utc) - timedelta(days=3))
     home.thread("thread-lane", [_event(old_tick, "task_complete")])
@@ -1433,10 +1436,8 @@ def test_a_quiet_workspace_read_back_in_full_is_green() -> None:
 
 
 def test_installation_scope_still_does_not_open_host_state(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    isolated_doctor: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    _isolated_doctor(monkeypatch, tmp_path)
-
     def forbidden(*args, **kwargs):
         raise AssertionError("installation-only scope must not read host delivery")
 

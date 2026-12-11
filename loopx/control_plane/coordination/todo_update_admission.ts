@@ -26,6 +26,36 @@ import {leaseIsActive} from "../work_items/task_lease_acquire.ts";
 interface TodoUpdateRejection {code: string; reason: string; handoff_mode?: string; recovery?: JsonObject}
 const reject = (code: string, reason: string): TodoUpdateRejection => ({code, reason});
 
+/** Strictly allow active open/blocked/deferred Agent Todos to prune retired or
+ * unregistered agents from excluded_agents without altering registered
+ * exclusions, copy, status, or execution grants. */
+function isUnregisteredExclusionPruning(
+  todo: JsonObject,
+  input: CoordinationTodoUpdateInput,
+  kind: "planning" | "user_completion",
+): boolean {
+  if (kind !== "planning") return false;
+  if (todo.role !== "agent" || todo.archive_state !== "active" || todo.status === "done") return false;
+  if (input.actor_agent_id === null || input.registered_agents.length === 0) return false;
+  if (input.completion !== undefined || input.completion_validation_revision !== undefined ||
+      input.monitor_observation !== undefined) return false;
+  if (Object.keys(input.patch).length !== 0 || input.clear_fields.length !== 0) return false;
+  const intent = input.planning_intent ?? {};
+  const intentKeys = Object.keys(intent);
+  if (intentKeys.length !== 1 || intentKeys[0] !== "excluded_agents") return false;
+  if (!Array.isArray(todo.excluded_agents) || !Array.isArray(intent.excluded_agents)) return false;
+  if (todo.excluded_agents.some(item => typeof item !== "string") ||
+      intent.excluded_agents.some(item => typeof item !== "string")) return false;
+  const existing = todo.excluded_agents as string[];
+  const requested = intent.excluded_agents as string[];
+  const existingSet = new Set(existing);
+  const requestedSet = new Set(requested);
+  const registeredSet = new Set(input.registered_agents);
+  if (requested.some(agent => !existingSet.has(agent) || !registeredSet.has(agent))) return false;
+  const removed = existing.filter(agent => !requestedSet.has(agent));
+  return removed.length > 0 && removed.every(agent => !registeredSet.has(agent));
+}
+
 export function todoUpdateAdmissionRejection(
   head: JsonObject, todo: JsonObject, leases: ReadonlyMap<string, JsonObject>,
   input: CoordinationTodoUpdateInput, kind: "planning" | "user_completion" = "planning",
@@ -62,8 +92,9 @@ export function todoUpdateAdmissionRejection(
   const hasProof = input.lease_idempotency_key != null || input.lease_expected_version != null;
   const withRecovery = (refusal: {code: string; reason: string} | null): TodoUpdateRejection | null =>
     refusal === null ? null : {...refusal, handoff_mode: mode, recovery: todoUpdateLeaseRecovery(head, input, mode)};
-  const ownershipMutation = ["claimed_by", "clear_claim", "excluded_agents", "bound_agent",
-    "goal_bound", "blocks_agent", "clear_blocks_agent", "global_gate", "clear_global_gate"]
+  const unregisteredExclusionPruning = isUnregisteredExclusionPruning(todo, input, kind);
+  const ownershipMutation = !unregisteredExclusionPruning && ["claimed_by", "clear_claim", "excluded_agents",
+    "bound_agent", "goal_bound", "blocks_agent", "clear_blocks_agent", "global_gate", "clear_global_gate"]
     .some(field => Object.hasOwn(intent, field));
   if (kind === "user_completion" && (lease !== undefined || mode === "hard_lease") && ownershipMutation) {
     return reject("update_lease_ownership_transition_unsupported",
@@ -125,9 +156,10 @@ export function todoUpdateAdmissionRejection(
     return reject("actor_required", "owned or bound Todo updates require an actor");
   }
   // A retained lease, even expired/released, has execution lineage. Ownership
-  // and exclusions must not change beneath it through a metadata operation.
-  if ((lease !== undefined || mode === "hard_lease") && TODO_OWNERSHIP_INTENT_FIELDS.some(field =>
-    Object.hasOwn(input.planning_intent ?? {}, field))) {
+  // and exclusions must not change beneath it through a metadata operation,
+  // except pure pruning of unregistered agents from excluded_agents.
+  if (!unregisteredExclusionPruning && (lease !== undefined || mode === "hard_lease") &&
+      TODO_OWNERSHIP_INTENT_FIELDS.some(field => Object.hasOwn(input.planning_intent ?? {}, field))) {
     return reject("update_lease_ownership_transition_unsupported",
       "Ownership/exclusion edits require a lease lifecycle transaction; metadata update cannot rewrite an execution grant");
   }
@@ -197,7 +229,8 @@ export function todoUpdateAdmissionRejection(
   // edit / release dance for administrative work. No execution grant is made.
   // Existing explicit-proof callers keep their strict generation semantics.
   if (mode === "hard_lease" && !hasProof &&
-      (isOwnerAdministrativeCopyUpdate(todo, input) || isOwnerDeferral(input, todo))) {
+      (isOwnerAdministrativeCopyUpdate(todo, input) || isOwnerDeferral(input, todo) ||
+       unregisteredExclusionPruning)) {
     try {
       if (lease !== undefined) {
         const current = canonicalTaskLease(lease, input.goal_id, input.todo_id);
@@ -280,6 +313,10 @@ export function todoUpdateAdmissionRejection(
       input.lease_expected_version == null) {
     try {
       if (isSoftClaimReleasedCopyUpdate(todo, lease, input)) return null;
+      if (unregisteredExclusionPruning && (lease === undefined || lease.status === "released")) {
+        if (lease !== undefined) canonicalTaskLease(lease, input.goal_id, input.todo_id);
+        return null;
+      }
     } catch (error) {
       return reject("invalid_coordination_projection",
         error instanceof Error ? error.message : "invalid retained lease facts");

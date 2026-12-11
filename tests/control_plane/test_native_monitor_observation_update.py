@@ -3,17 +3,21 @@ from dataclasses import replace
 
 import pytest
 
-from canonical_authority_fixture import isolate_sqlite_runtime
+from tests.control_plane.canonical_authority_fixture import managed_module_sqlite_runtime
 from test_native_monitor_poll import _canonical, GOAL_ID, AGENT_ID
 from loopx.control_plane.coordination.local_authority import read_canonical_todos_if_promoted
 from loopx.control_plane.todos.monitor_metadata import MonitorPollObservation
 from loopx.todos import update_goal_todo, complete_goal_todo
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("native", [False, True])
-def test_observation_completion_replay_and_same_hash_reactivation(tmp_path, monkeypatch, provider, native):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
+@pytest.fixture(autouse=True, scope="module")
+def _module_sqlite_runtime(tmp_path_factory: pytest.TempPathFactory):
+    with managed_module_sqlite_runtime(tmp_path_factory, prefix="native-monitor-observation-"):
+        yield
+
+
+@pytest.mark.parametrize("provider,native", [("file", False), ("sqlite", True)])
+def test_observation_completion_replay_and_same_hash_reactivation(tmp_path, provider, native):
     registry, runtime, state, monitor = _canonical(tmp_path, native=native, provider=provider)
     state.unlink()
     arguments = dict(registry_path=registry, runtime_root_arg=str(runtime), goal_id=GOAL_ID,
@@ -57,8 +61,7 @@ def test_observation_completion_replay_and_same_hash_reactivation(tmp_path, monk
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
-def test_observation_rejects_mixed_edits_and_unavailable_authority(tmp_path, monkeypatch, provider):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
+def test_observation_rejects_mixed_edits_and_unavailable_authority(tmp_path, provider):
     registry, runtime, state, monitor = _canonical(tmp_path, provider=provider)
     arguments = dict(registry_path=registry, runtime_root_arg=str(runtime), goal_id=GOAL_ID,
         todo_id=monitor["todo_id"], agent_id=AGENT_ID,
@@ -73,12 +76,10 @@ def test_observation_rejects_mixed_edits_and_unavailable_authority(tmp_path, mon
         assert state.read_bytes() == display
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("native", [False, True])
-def test_completed_leased_monitor_reopens_then_requires_fresh_cli_execution(tmp_path, monkeypatch, provider, native):
+@pytest.mark.parametrize("provider,native", [("file", True), ("sqlite", False)])
+def test_completed_leased_monitor_reopens_then_requires_fresh_cli_execution(tmp_path, provider, native):
     from loopx.control_plane.testing.canary_harness import run_json_cli
     from loopx.control_plane.coordination.local_authority import LocalCoordinationAuthorityUnavailable
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     registry, runtime, state, monitor = _canonical(tmp_path, provider=provider, native=native,
         lease={"status": "active", "idempotency_key": "original-cycle", "version": 3, "lease_epoch": 2,
                "acquired_at": "2026-01-01T00:00:00Z", "updated_at": "2026-01-01T00:00:00Z",

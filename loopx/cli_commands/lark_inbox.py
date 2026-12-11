@@ -226,6 +226,16 @@ def register_lark_inbox_commands(
     send.add_argument("--execute", action="store_true")
     for outbound in (send, reply):
         outbound.add_argument(
+            "--content-format",
+            choices=("text", "markdown"),
+            default="text",
+            help=(
+                "Outbound Lark message format (default: text to preserve legacy provider idempotency keys "
+                "across CLI upgrades; pass markdown for Lark post rendering, falling back to text when "
+                "mentions require plain text)."
+            ),
+        )
+        outbound.add_argument(
             "--message-purpose",
             choices=("unspecified", "help", "progress", "urgent"),
             default="unspecified",
@@ -557,6 +567,7 @@ def dispatch_goal_lark_turn_start_hooks(
     goal, project, _ = resolve_goal_project_route(
         registry_path=registry_path,
         goal_id=goal_id,
+        undeclared_runtime_root=Path(runtime_root_arg) if runtime_root_arg is not None else None,
     )
     config_path = _goal_inbox_config(goal, agent_id=agent_id)
     control_plane = (
@@ -823,6 +834,11 @@ def handle_lark_inbox_command(
                 config_path=routed_config,
                 message_id=args.message_id,
                 text=args.text,
+                **(
+                    {"content_format": args.content_format}
+                    if getattr(args, "content_format", None) is not None
+                    else {}
+                ),
                 execute=args.execute,
                 provider_preflight=args.provider_preflight,
                 before_send=outbound_guidance_hook(
@@ -845,6 +861,11 @@ def handle_lark_inbox_command(
                 project=project,
                 config_path=routed_config,
                 text=args.text,
+                **(
+                    {"content_format": args.content_format}
+                    if getattr(args, "content_format", None) is not None
+                    else {}
+                ),
                 execute=args.execute,
                 provider_preflight=args.provider_preflight,
                 before_send=outbound_guidance_hook(

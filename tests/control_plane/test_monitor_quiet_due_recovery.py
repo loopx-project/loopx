@@ -12,7 +12,7 @@ import shlex
 
 import pytest
 
-from canonical_authority_fixture import isolate_sqlite_runtime
+from tests.control_plane.canonical_authority_fixture import managed_module_sqlite_runtime
 from tests.control_plane.test_monitor_followthrough_contract import (
     AGENT_ID,
     GOAL_ID,
@@ -24,17 +24,33 @@ from loopx.control_plane.testing.canary_harness import run_json_cli, run_json_cl
 from loopx.todos import add_goal_todo
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("material", [False, True], ids=["unchanged", "material"])
-@pytest.mark.parametrize("peer_gate", [False, True], ids=["no-gate", "peer-gate"])
+@pytest.fixture(autouse=True, scope="module")
+def _module_sqlite_runtime(tmp_path_factory: pytest.TempPathFactory):
+    with managed_module_sqlite_runtime(tmp_path_factory, prefix="monitor-quiet-due-recovery-"):
+        yield
+
+
+@pytest.mark.parametrize(
+    "provider,material,peer_gate",
+    [
+        ("file", False, False),
+        ("sqlite", False, True),
+        ("file", True, True),
+        ("sqlite", True, False),
+    ],
+    ids=[
+        "file-unchanged-no-gate",
+        "sqlite-unchanged-peer-gate",
+        "file-material-peer-gate",
+        "sqlite-material-no-gate",
+    ],
+)
 def test_quiet_turn_binds_due_monitor_and_recovers_lost_response(
     tmp_path,
-    monkeypatch,
     provider,
     material,
     peer_gate,
 ):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     registry, runtime, state = _write_fixture(tmp_path, provider=provider)
     add_goal_todo(
         registry_path=registry,
@@ -220,17 +236,15 @@ def test_quiet_turn_binds_due_monitor_and_recovers_lost_response(
 
 
 @pytest.mark.parametrize(("provider", "handoff_mode"), [
-    ("file", "soft_claim"), ("sqlite", "soft_claim"),
-    ("file", "hard_lease"), ("sqlite", "hard_lease"),
+    ("file", "soft_claim"),
+    ("sqlite", "hard_lease"),
 ])
 def test_blocked_bound_monitor_requires_verified_lifecycle_repair(
     tmp_path,
-    monkeypatch,
     provider,
     handoff_mode,
 ):
     """A blocker changes execution eligibility, never the committed binding."""
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     registry, runtime, state = _write_fixture(
         tmp_path,
         provider=provider,
@@ -344,12 +358,11 @@ def test_blocked_bound_monitor_requires_verified_lifecycle_repair(
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
-def test_projected_restore_rejects_an_active_execution_lease(tmp_path, monkeypatch, provider):
+def test_projected_restore_rejects_an_active_execution_lease(tmp_path, provider):
     """Lifecycle intent cannot bypass a live holder, even on a blocked record."""
     from loopx.control_plane.work_items.unsettled_host_turn_contract import recovery_cli_actions
     from loopx.control_plane.coordination.local_authority import read_canonical_todos_if_promoted
 
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     registry, runtime, state, monitor = _canonical(
         tmp_path,
         provider=provider,

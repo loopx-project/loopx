@@ -602,10 +602,13 @@ def select_quota_todo_contexts(
                         summaries[role], basis, views["terminal"], (agent_identity or {}).get("agent_id"),
                     ))
                 if consume_backlog_hygiene and backlog_hygiene_out is not None:
-                    hygiene = _as_dict(wire_dict.get("todo_backlog_hygiene")) if wire_dict is not None else None
-                    if hygiene is None:
+                    if wire_dict is None or "todo_backlog_hygiene" not in wire_dict:
                         raise RuntimeError("invalid prepared quota todo backlog hygiene report")
-                    digests = wire_dict.get("triaged_backlog_hygiene_digests") if wire_dict is not None else None
+                    raw_hygiene = wire_dict["todo_backlog_hygiene"]
+                    hygiene = _as_dict(raw_hygiene)
+                    if raw_hygiene is not None and hygiene is None:
+                        raise RuntimeError("invalid prepared quota todo backlog hygiene report")
+                    digests = wire_dict.get("triaged_backlog_hygiene_digests")
                     if not isinstance(digests, list) or any(not isinstance(value, str) for value in digests):
                         raise RuntimeError("invalid prepared quota backlog hygiene digests")
                     backlog_hygiene_out.update(report=hygiene, triaged_digests=digests)

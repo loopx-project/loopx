@@ -41,8 +41,8 @@ Build the packaged Chat bundle, then run the existing bound-conversation smoke:
 构建实际 Chat 包后，运行已有原会话场景：
 
 ```sh
-npm --prefix apps/presentation/dashboard run build:chat
-node apps/presentation/dashboard/smoke/conversation-reply-browser-smoke.mjs --returned-files
+npm --prefix deprecated/dashboard run build:chat
+node deprecated/dashboard/smoke/conversation-reply-browser-smoke.mjs --returned-files
 ```
 
 Only provider/model identity is synthetic; the fixture uses real publication,

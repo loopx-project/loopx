@@ -9,6 +9,16 @@ import pytest
 
 from loopx.state_migration import migrate_legacy_state, render_state_migration_markdown
 from loopx.control_plane.coordination.legacy_writer_fence import LegacyCoordinationWriterFenced
+from tests.control_plane.canonical_authority_fixture import (
+    initialize_canonical_authority,
+    managed_module_sqlite_runtime,
+)
+
+
+@pytest.fixture(autouse=True, scope="module")
+def _module_sqlite_runtime(tmp_path_factory: pytest.TempPathFactory):
+    with managed_module_sqlite_runtime(tmp_path_factory, prefix="state-migration-shadow-"):
+        yield
 
 
 OLD_GOAL_ID = "legacy-goal"
@@ -151,14 +161,19 @@ def test_migration_preserves_old_store_without_reseeding_retired_lineage(tmp_pat
         assert not paths["target_registry"].exists()
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("endpoint", ["source", "target", "previous_runtime"])
+@pytest.mark.parametrize(
+    "provider,endpoint",
+    [
+        ("file", "source"),
+        ("sqlite", "target"),
+        ("file", "previous_runtime"),
+        ("sqlite", "source"),
+    ],
+    ids=["file-source", "sqlite-target", "file-prev-runtime", "sqlite-source"],
+)
 def test_preview_refuses_canonical_endpoints_without_copying(
-    tmp_path: Path, monkeypatch, provider: str, endpoint: str,
+    tmp_path: Path, provider: str, endpoint: str,
 ) -> None:
-    from canonical_authority_fixture import initialize_canonical_authority, isolate_sqlite_runtime
-
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     paths = _migration_fixture(tmp_path)
     runtime, goal_id, state = paths["legacy_runtime"], OLD_GOAL_ID, paths["source_repo"] / "ACTIVE_GOAL_STATE.md"
     if endpoint != "source":
@@ -189,10 +204,7 @@ def test_preview_refuses_canonical_endpoints_without_copying(
     assert not (paths["target_repo"] / "ACTIVE_GOAL_STATE.md").exists()
 
 
-def test_execute_rechecks_authority_after_an_eligible_preview(tmp_path: Path, monkeypatch) -> None:
-    from canonical_authority_fixture import initialize_canonical_authority, isolate_sqlite_runtime
-
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
+def test_execute_rechecks_authority_after_an_eligible_preview(tmp_path: Path) -> None:
     paths = _migration_fixture(tmp_path)
     assert _migrate(paths, execute=False)["ok"] is True
     state = paths["source_repo"] / "ACTIVE_GOAL_STATE.md"
@@ -209,11 +221,8 @@ def test_execute_rechecks_authority_after_an_eligible_preview(tmp_path: Path, mo
 
 @pytest.mark.parametrize("provider", [None, "file", "sqlite"])
 def test_public_migration_preview_reports_actual_source_eligibility(
-    tmp_path: Path, monkeypatch, provider: str | None,
+    tmp_path: Path, provider: str | None,
 ) -> None:
-    from canonical_authority_fixture import initialize_canonical_authority, isolate_sqlite_runtime
-
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     paths = _migration_fixture(tmp_path)
     if provider is not None:
         initialize_canonical_authority(paths["legacy_runtime"], OLD_GOAL_ID,

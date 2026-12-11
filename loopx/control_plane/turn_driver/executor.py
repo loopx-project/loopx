@@ -33,7 +33,8 @@ from . import subagent_execution_topology as subagent
 from .command_validation import (
     TaskValidator,
     build_loopx_turn_command_validator,
-    normalize_host_argv,
+    normalize_host_argv as normalize_host_argv,
+    turn_transport_refusal,
     host_request_schema_mismatch,
     normalize_reward_memory_reflection_validation,
     reward_memory_reflection_digest,
@@ -67,6 +68,7 @@ from .host_process_transport import (
     run_generic_cli_host as _run_host,
     serialize_generic_cli_host_input as serialize_generic_cli_host_input,
 )
+from .host_recovery import GenericHostRecoveryDescriptor, prepare_host_invocation, record_host_dispatch, recover_host_candidate
 from .host_candidate import (
     HOST_RESULT_EVIDENCE_LIMITS as HOST_RESULT_EVIDENCE_LIMITS,
     LOOPX_TURN_HOST_REQUEST_SCHEMA_VERSION as LOOPX_TURN_HOST_REQUEST_SCHEMA_VERSION,
@@ -100,6 +102,7 @@ from .lane_fence import single_executor_per_turn_lane
 from .recovery import (
     CLI_START_REPLAY_GUIDANCE,
     CliStartReplay,
+    accept_recovered_host_result,
     assess_locked_turn_recovery,
     build_turn_recovery_audit,
     host_attempt_requirements,
@@ -921,6 +924,7 @@ def _host_result_stage(
     host_usage_readback: Callable[[], Mapping[str, Any] | None] | None = None,
     host_launch_guard: Callable[[], AbstractContextManager[None]] | None = None,
     finalize_request: HostRequestFinalizer | None = None,
+    capture_dispatch: Callable[[str], None] | None = None,
 ) -> tuple[dict[str, Any] | None, list[str], dict[str, Any] | None]:
     completed_phases = list(journal.get("completed_phases") or [])
     from_journal = "typed_result" in completed_phases
@@ -950,6 +954,14 @@ def _host_result_stage(
         from ...usage_goal import observe_goal_execution
 
         rejected_launch = None
+        dispatch_captured = False
+
+        def capture_stdin(wire: str) -> None:
+            nonlocal dispatch_captured
+            assert capture_dispatch is not None
+            capture_dispatch(wire)
+            dispatch_captured = True
+
         pinned_session = (request.get("session") or {}).get("native_session_sha256")
 
         def record_role_observation(fields: Mapping[str, Any]) -> None:
@@ -996,6 +1008,7 @@ def _host_result_stage(
                         timeout_seconds=timeout_seconds,
                         launch_guard=host_launch_guard,
                         finalize_request=finalize_request,
+                        **({"capture_dispatch": capture_stdin} if capture_dispatch is not None else {}),
                     )
                 )
         except FirstPartyHostRuntimeRejected as exc:
@@ -1017,8 +1030,15 @@ def _host_result_stage(
             host_observation = {"ok": False, "reason": str(exc), "failure_kind": "contract_rejected"}
         if host_usage_readback is not None:
             record_host_attempt_usage(journal, host_usage_readback())
-        effects["host_invoked"] = rejected_launch is None
+        spawn_failed = host_observation.get("process_outcome") == "spawn_failed"
+        effects["host_invoked"] = rejected_launch is None and not spawn_failed
         if not host_observation.get("ok"):
+            if dispatch_captured and not spawn_failed:
+                # A lost response is ambiguous after the original input was
+                # captured for a receipt-capable Host. Leave the durable intent
+                # in progress so even an explicit retry cannot dispatch again.
+                pending = {**journal, "reason": "Original Host outcome is unknown; resume the original Turn."}
+                return None, [], execution_payload(plan, pending, execute=True, replayed=False, effects=effects)
             failure = _host_failure(
                 plan,
                 kind=LoopXTurnResultKind.HOST_FAILURE,
@@ -1473,54 +1493,6 @@ def _typed_settlement_stage(
     )
 
 
-def _prepare_host_invocation(
-    plan: Mapping[str, Any], *, host_argv: Sequence[str] | None,
-    host_runner: HostRunner | None, resume_existing_turn: bool,
-) -> tuple[list[str] | None, dict[str, str | int]]:
-    """Normalize the existing external or built-in transport before admission."""
-    if host_runner is not None and host_argv is not None:
-        raise ValueError("run-once accepts either host_argv or host_runner, not both")
-    if host_runner is None:
-        if host_argv is None and resume_existing_turn:
-            return None, {}
-        argv = normalize_host_argv(host_argv or [])
-        return argv, {"executable": Path(argv[0]).name, "argv_count": len(argv)}
-    planned_host = plan.get("host") if isinstance(plan.get("host"), dict) else {}
-    return None, {"executable": "built-in", "kind": str(planned_host.get("kind") or "codex-cli")}
-
-
-def _turn_transport_refusal(
-    *,
-    argv: Sequence[str] | None,
-    host_runner: HostRunner | None,
-    needs_host: bool,
-    request_schema: str,
-    adapter_schema: str | None,
-    journal: Mapping[str, object] | None,
-    recovery: Mapping[str, object] | None,
-    task_validator: TaskValidator | None,
-    recorded_role_profile: object = None,
-) -> str | None:
-    """Check the selected transport against the locked journal before effects."""
-    profile = host_runner.profile_digest if isinstance(host_runner, JournaledRoleHostRunner) else None
-    if needs_host and profile != recorded_role_profile:
-        return "This Turn needs its original Host role profile before another invocation."
-    if argv is not None:
-        return host_request_schema_mismatch(request_schema, adapter_schema) if needs_host else None
-    if host_runner is not None:
-        return None
-    if needs_host or recovery is None or recovery["reinvoke_host"]:
-        return "This Turn needs a host invocation. Supply --host-adapter-command-json."
-    if recovery["resume_from"] == "validation" and task_validator is None:
-        stored_result = journal.get("host_result") if journal is not None else None
-        if (
-            not isinstance(stored_result, Mapping)
-            or str(stored_result.get("result_kind")) not in STOP_HOST_RESULT_KINDS
-        ):
-            return "The saved result still needs independent validation. Supply --validation-command-json."
-    return None
-
-
 def _recover_original_role_result(
     journal: dict[str, Any], plan: Mapping[str, Any], request: Mapping[str, Any], *,
     runner: HostRunner | None, completion_lifecycle_configured: bool, persist_journal: JournalPersist,
@@ -1535,18 +1507,10 @@ def _recover_original_role_result(
     if (not isinstance(runner, JournaledRoleHostRunner) or not original_profile
             or runner.profile_digest != original_profile or not isinstance(observation, Mapping)):
         return False
-    result = runner.recover(request, observation)
-    if result is None:
-        return False
-    validation = validate_loopx_turn_host_result(plan, result,
-        completion_lifecycle_configured=completion_lifecycle_configured)
-    if not validation.get("ok"):
-        return False
-    accepted = validation["result"]
-    journal.update(host_result=accepted, result_kind=accepted["result_kind"],
-        completed_phases=list(TRANSACTION_PHASES[:2]))
-    persist_journal(journal)
-    return True
+    return accept_recovered_host_result(
+        journal, plan, runner.recover(request, observation), validator=validate_loopx_turn_host_result,
+        completion_lifecycle_configured=completion_lifecycle_configured, persist_journal=persist_journal,
+    )
 
 
 def _admit_host_start(
@@ -1630,6 +1594,7 @@ def run_loopx_turn_once(
     *,
     host_argv: Sequence[str] | None = None,
     host_adapter_request_schema: str | None = None,
+    host_recovery: GenericHostRecoveryDescriptor | None = None,
     host_runner: HostRunner | None = None,
     host_usage_readback: Callable[[], Mapping[str, Any] | None] | None = None,
     session_binding_resolver: SessionBindingResolver | None = None,
@@ -1668,7 +1633,10 @@ def run_loopx_turn_once(
     semantic_unit_fold: Mapping[str, Any] | None = None,
     host_input_renderer: HostInputRenderer | None | object = UNSET_HOST_INPUT_RENDERER,
 ) -> dict[str, Any]:
-    argv, host_projection = _prepare_host_invocation(plan, host_argv=host_argv, host_runner=host_runner, resume_existing_turn=resume_existing_turn)
+    argv, host_projection = prepare_host_invocation(
+        plan, host_argv=host_argv, host_runner=host_runner, resume_existing_turn=resume_existing_turn,
+        host_recovery=host_recovery, task_validator=task_validator,
+    )
     transaction_plan = plan.get("transaction") if isinstance(plan.get("transaction"), dict) else {}
     settlement_lineage = _ensure_turn_settlement_plan(plan, transaction_plan)
     planned_host = plan.get("host") if isinstance(plan.get("host"), Mapping) else {}
@@ -1774,6 +1742,30 @@ def run_loopx_turn_once(
             assert_no_conflicting_quiet_turn_skip(
                 journal_path=journal_path, goal_id=goal_id, agent_id=agent_id, turn_key=turn_key,
             )
+
+            def recover_original_result() -> bool:
+                if host_recovery is None:
+                    return _recover_original_role_result(
+                        journal, plan, request, runner=host_runner,
+                        resume_existing_turn=resume_existing_turn, task_validator=task_validator,
+                        completion_lifecycle_configured=completion_lifecycle_configured,
+                        persist_journal=persist_journal,
+                    )
+                if not explicit_replay or not resume_existing_turn or recorded_plan is None:
+                    return False
+                candidate = recover_host_candidate(
+                    journal_path, turn_key=turn_key, attempt=journal.get("host_attempt_count"),
+                    binding=journal.get("host_dispatch_capture"), argv=argv, descriptor=host_recovery, project=project, timeout_seconds=timeout_seconds,
+                )
+                if candidate is not None and goal_admission is not None:
+                    with goal_admission.launch_lifetime(operation="turn_receipt_recovery_lifetime"):
+                        pass
+                return accept_recovered_host_result(
+                    journal, plan, candidate, validator=validate_loopx_turn_host_result,
+                    completion_lifecycle_configured=completion_lifecycle_configured,
+                    persist_journal=persist_journal,
+                )
+
             assessment, original_result_recovered = assess_locked_turn_recovery(
                 journal,
                 request,
@@ -1783,12 +1775,7 @@ def run_loopx_turn_once(
                 retry_failed=retry_failed,
                 terminal_role_replay=terminal_role_replay,
                 session_binding_resolver=session_binding_resolver,
-                recover_original_result=(lambda: False) if cli_start_replay is not None else partial(
-                    _recover_original_role_result, journal, plan, request, runner=host_runner,
-                    resume_existing_turn=resume_existing_turn, task_validator=task_validator,
-                    completion_lifecycle_configured=completion_lifecycle_configured,
-                    persist_journal=persist_journal,
-                ),
+                recover_original_result=(lambda: False) if cli_start_replay is not None else recover_original_result,
             )
             needs_host = needs_host and not original_result_recovered
             recovery_decision = assessment.decision
@@ -1817,8 +1804,9 @@ def run_loopx_turn_once(
         assert request is not None
         if needs_host and goal_admission is not None:
             goal_admission.require_current()
-        if (reason := _turn_transport_refusal(
-            argv=argv, host_runner=host_runner, needs_host=needs_host,
+        if (reason := turn_transport_refusal(
+            argv=argv, built_in=host_runner is not None, needs_host=needs_host,
+            role_profile=host_runner.profile_digest if isinstance(host_runner, JournaledRoleHostRunner) else None,
             request_schema=request["schema_version"], adapter_schema=host_adapter_request_schema,
             journal=journal, recovery=recovery_decision, task_validator=task_validator,
             recorded_role_profile=(plan.get("host") or {}).get("codex_role_preview"),
@@ -1934,6 +1922,10 @@ def run_loopx_turn_once(
             effects=effects,
             confirm_start=confirm_start if reserved_start else None,
             host_launch_guard=host_launch_guard,
+            capture_dispatch=partial(
+                record_host_dispatch, journal=journal, persist_journal=persist_journal,
+                path=journal_path, turn_key=turn_key, argv=argv, descriptor=host_recovery, project=project,
+            ) if host_recovery is not None and argv is not None else None,
             finalize_request=finalize_host_request if (
                 has_staged_prefetch
                 and isinstance(prefetch, Mapping)

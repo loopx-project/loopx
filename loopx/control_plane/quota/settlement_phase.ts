@@ -4,6 +4,7 @@ import { parseTodoTimestampMicros } from "../runtime_timestamp.ts";
 import { isCanonicalTodoId } from "../todos/identity.ts";
 import { blockedResumeInstant, isBlockedLifecycleWait, isCausalBlockedWait, isMonitorUnavailableWait } from "./blocked_wait.ts";
 import {isExecutionLossCloseout} from "./execution_loss_closeout_record.ts";
+import {isSideEffectFreeTurnArchival} from "./side_effect_free_turn_archival_record.ts";
 import { isTurnScopedSettlementOutcome } from "../work_items/delivery_outcome.ts";
 
 /** Shared eligibility for reading and supplementing an explicitly missing checkpoint. */
@@ -21,6 +22,7 @@ function retryDelayIsBounded(seconds: number): boolean {
  * A lifecycle/Monitor closeout creates no retry clock or execution grant. */
 export function isBoundedBlockedRetry(value: unknown, todoId: string | null): boolean {
   if (isExecutionLossCloseout(value, todoId)) return true;
+  if (isSideEffectFreeTurnArchival(value, "todo", todoId)) return true;
   if (isCausalBlockedWait(value, todoId)) return true;
   if (isBlockedLifecycleWait(value, todoId)) return true;
   if (isMonitorUnavailableWait(value, todoId)) return true;
