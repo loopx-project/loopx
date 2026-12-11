@@ -1021,7 +1021,7 @@ def project_shared_goal_sibling_peer_work(
         return None
     try:
         from ...history import load_registry
-        from ..coordination.local_authority_errors import (
+        from ..coordination.local_authority import (
             CanonicalAuthorityRequired,
             LocalCoordinationAuthorityUnavailable,
         )

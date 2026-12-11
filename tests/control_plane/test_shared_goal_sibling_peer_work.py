@@ -165,7 +165,7 @@ def test_unavailable_todo_provider_degrades_gracefully_for_idle_and_running_ment
     import json
     from unittest.mock import Mock
 
-    from loopx.control_plane.coordination.local_authority_errors import (
+    from loopx.control_plane.coordination.local_authority import (
         LocalCoordinationAuthorityUnavailable,
     )
     from loopx.extensions.lark import managed_inbox_steering as steering
@@ -262,6 +262,7 @@ def test_unavailable_todo_provider_degrades_gracefully_for_idle_and_running_ment
         raise LocalCoordinationAuthorityUnavailable(
             "local SQLite authority file is missing",
             code="local_authority_provider_missing",
+            payload={"reason_code": "local_authority_provider_missing"},
         )
 
     monkeypatch.setattr("loopx.control_plane.todos.list_readback.list_goal_todos", _raise_unavailable)
@@ -304,6 +305,12 @@ def test_unavailable_todo_provider_degrades_gracefully_for_idle_and_running_ment
     assert "@Bot idle mention during provider outage" in idle_msg
 
     # 2. Running session steering path still steers/enqueues without propagating provider error.
+    from datetime import datetime, timedelta, timezone
+
+    now_utc = datetime.now(timezone.utc)
+    turn_started_iso = (now_utc - timedelta(seconds=15)).isoformat().replace("+00:00", "Z")
+    live_event_iso = (now_utc - timedelta(seconds=2)).isoformat().replace("+00:00", "Z")
+    live_event_ms = int((now_utc - timedelta(seconds=2)).timestamp() * 1000)
     assert (
         ingest_lark_event_inbox(
             project=project,
@@ -314,10 +321,14 @@ def test_unavailable_todo_provider_degrades_gracefully_for_idle_and_running_ment
                     "event_id": "evt_live_1",
                     "message_id": "om_live_1",
                     "route_key": "updates",
+                    "sender_type": "user",
                     "content": "@Bot running mention during provider outage",
+                    "received_at": live_event_iso,
+                    "created_at": live_event_iso,
                     "mentions": [{"name": "Bot", "id": {"open_id": "cli_test"}}],
                 }
             ],
+            live_received_at_ms=live_event_ms,
             execute=True,
         )["accepted_count"]
         == 1
@@ -334,8 +345,10 @@ def test_unavailable_todo_provider_degrades_gracefully_for_idle_and_running_ment
     }
     run_turn = {
         "turn_id": "t_running_1",
+        "upstream_turn_id": "up_running_1",
         "status": "running",
-        "started_at": "2020-01-01T00:00:00Z",
+        "created_at": turn_started_iso,
+        "started_at": turn_started_iso,
         "loopx_request": {"work_kind": "native_turn", "actor": actor},
     }
     run_service.store.load_session.return_value = run_session
@@ -344,14 +357,14 @@ def test_unavailable_todo_provider_degrades_gracefully_for_idle_and_running_ment
     run_service.store.steering_receipt.return_value = None
     run_service.controller.adapters = {}
     run_service.controller.enqueue_turn.return_value = ({"turn_id": "t_live_q", "origin": "lark"}, True)
-    monkeypatch.setattr(steering, "ManagedSessionTurn", lambda _ctrl: run_service)
 
-    outcomes = steering.steer_running_inbox(
-        run_service.controller,
-        session=run_session,
-        turn=run_turn,
+    observations: dict[str, tuple[str, float, object]] = {}
+    steering.steer_running_inbox(
+        run_service,
+        run_session,
+        run_turn,
+        observations,
     )
-    assert len(outcomes) >= 1
     assert run_service.controller.enqueue_turn.call_count >= 1
     live_msgs = [call.kwargs["message"] for call in run_service.controller.enqueue_turn.call_args_list]
     assert any("@Bot running mention during provider outage" in msg for msg in live_msgs)
