@@ -395,6 +395,8 @@ def test_shared_execution_prompt_rules_single_owner_across_turn_driver_and_heart
     from loopx.control_plane.turn_driver import codex_cli, host_candidate
 
     assert host_candidate.TURN_EXECUTION_BOUNDARY_RULE is canonical_rules.TURN_EXECUTION_BOUNDARY_RULE
+    assert host_candidate.WORKFLOW_SKILLS_ROUTING_RULE is canonical_rules.WORKFLOW_SKILLS_ROUTING_RULE
+    assert codex_cli.WORKFLOW_SKILLS_ROUTING_RULE is canonical_rules.WORKFLOW_SKILLS_ROUTING_RULE
     assert host_candidate.GOAL_ACCEPTANCE_READ_RULE is canonical_rules.GOAL_ACCEPTANCE_READ_RULE
     assert host_candidate.HOST_RESULT_VISION_DELTA_GUIDANCE is canonical_rules.HOST_RESULT_VISION_DELTA_GUIDANCE
     assert (
@@ -415,3 +417,170 @@ def test_shared_execution_prompt_rules_single_owner_across_turn_driver_and_heart
     assert canonical_rules.PROGRESS_OBSERVATION_RULE in structured
     assert canonical_rules.SHARED_PUBLIC_SAFE_EVIDENCE_SHORT_RULE in heartbeat_rules.HOST_LOOP_SAFETY_RULE
     assert canonical_rules.SHARED_GATE_INDEPENDENT_WORK_RULE in heartbeat_rules.HOST_LOOP_SAFETY_RULE
+
+
+def test_turn_mode_allows_loopx_cli_state_autonomy_aligned_with_quota_mode():
+    from loopx.control_plane.quota.execution_prompt_rules import (
+        OUTER_EXECUTOR_EFFECT_BOUNDARY_RULE,
+        outer_executor_effect_boundary_rule,
+    )
+
+    assert "Do not write LoopX state" not in OUTER_EXECUTOR_EFFECT_BOUNDARY_RULE
+    assert "aligned with loopx quota mode" in OUTER_EXECUTOR_EFFECT_BOUNDARY_RULE
+    assert "todo add/update/claim/complete" in OUTER_EXECUTOR_EFFECT_BOUNDARY_RULE
+    assert "the outer Turn executor" in OUTER_EXECUTOR_EFFECT_BOUNDARY_RULE
+    adapter_rule = outer_executor_effect_boundary_rule("the adapter")
+    assert "Do not write LoopX state" not in adapter_rule
+    assert "the adapter" in adapter_rule
+
+
+def test_recheck_observation_allows_model_todo_lifecycle_updates_when_write_authorized():
+    from loopx.capabilities.native_chat.steward_managed_mode import ManagedSessionTurn
+
+    base_source = {
+        "todo_id": "todo_alpha",
+        "role": "agent",
+        "text": "Complete authorized deliverable",
+        "status": "open",
+        "done": False,
+        "updated_at": "2026-12-11T00:00:00Z",
+        "completion_validation_required": False,
+        "completion_validation_sha256": None,
+        "task_repository": None,
+        "plan": {
+            "todo_id": "todo_alpha",
+            "state": "unbound",
+            "source": None,
+            "reason": "no_declaration",
+            "effects": [],
+            "canonical_done": False,
+        },
+    }
+
+    # 1) Write-authorized undeclared turn: model-driven Todo lifecycle transition is permitted.
+    turn = ManagedSessionTurn.__new__(ManagedSessionTurn)
+    turn.validation_basis = dict(base_source)
+    turn.allow_undeclared_progress = True
+    mutated_lifecycle = {
+        **base_source,
+        "status": "done",
+        "done": True,
+        "done_at": "2026-12-11T00:05:00Z",
+        "updated_at": "2026-12-11T00:05:00Z",
+        "notes": "Completed via loopx todo done",
+    }
+    turn._validation_source = lambda request, todo_id, allow_observation=False: dict(mutated_lifecycle)  # type: ignore[method-assign]
+    turn.recheck_observation({"actor": {"goal_id": "g1", "agent_id": "a1", "workspace_path": "."}})
+
+    # 2) Write-authorized undeclared turn: tampering with task text or acceptance plan still fails closed.
+    tampered_text = {**base_source, "text": "Rewritten objective"}
+    turn._validation_source = lambda request, todo_id, allow_observation=False: dict(tampered_text)  # type: ignore[method-assign]
+    with pytest.raises(ValueError, match="the observed original task or its acceptance changed"):
+        turn.recheck_observation({"actor": {"goal_id": "g1", "agent_id": "a1", "workspace_path": "."}})
+
+    tampered_plan = {**base_source, "plan": {**base_source["plan"], "state": "ready"}}
+    turn._validation_source = lambda request, todo_id, allow_observation=False: dict(tampered_plan)  # type: ignore[method-assign]
+    with pytest.raises(ValueError, match="the observed original task or its acceptance changed"):
+        turn.recheck_observation({"actor": {"goal_id": "g1", "agent_id": "a1", "workspace_path": "."}})
+
+    # 3) Read-only observation turn (allow_undeclared_progress=False): any lifecycle change still fails closed.
+    readonly_turn = ManagedSessionTurn.__new__(ManagedSessionTurn)
+    readonly_turn.validation_basis = dict(base_source)
+    readonly_turn.allow_undeclared_progress = False
+    readonly_turn._validation_source = lambda request, todo_id, allow_observation=False: dict(mutated_lifecycle)  # type: ignore[method-assign]
+    with pytest.raises(ValueError, match="the observed original task or its acceptance changed"):
+        readonly_turn.recheck_observation({"actor": {"goal_id": "g1", "agent_id": "a1", "workspace_path": "."}})
+
+
+def test_turn_mode_workflow_skills_discovery_and_public_safe_catalog(tmp_path):
+    from loopx.control_plane.turn_driver.workflow_skills import (
+        discover_turn_workflow_skills,
+        format_turn_workflow_skills_prompt_block,
+    )
+    from loopx.skill_install_readback import PACKAGED_HOST_SKILL_IDS
+
+    project = tmp_path / "demo-project"
+    extra_skill = project / ".agents" / "skills" / "loopx-custom-demo"
+    extra_skill.mkdir(parents=True)
+    (extra_skill / "SKILL.md").write_text(
+        "---\nname: loopx-custom-demo\ndescription: \"Demo project-scoped workflow skill.\"\n---\n# Demo\n",
+        encoding="utf-8",
+    )
+
+    skills = discover_turn_workflow_skills(project=project, skills_dir=tmp_path / "empty-skills")
+    skill_ids = [item["skill_id"] for item in skills]
+    assert skill_ids[: len(PACKAGED_HOST_SKILL_IDS)] == list(PACKAGED_HOST_SKILL_IDS)
+    assert "loopx-project" in skill_ids
+    assert "loopx-self-repair" in skill_ids
+    assert "loopx-custom-demo" in skill_ids
+
+    block = format_turn_workflow_skills_prompt_block(skills=skills, include_catalog=True)
+    assert "`loopx-project`" in block
+    assert "Loaded LoopX workflow skills (public-safe catalog):" in block
+    assert "- loopx-project:" in block
+    assert "- loopx-custom-demo: Demo project-scoped workflow skill." in block
+    # Strict public-safe guarantee: never leak local filesystem paths into Turn prompts.
+    assert str(tmp_path) not in block
+
+
+def test_ensure_turn_codex_workflow_skills_materializes_and_guards_symlinks(tmp_path):
+    from loopx.control_plane.turn_driver.workflow_skills import ensure_turn_codex_workflow_skills
+    from loopx.skill_install_readback import PACKAGED_HOST_SKILL_IDS
+
+    # 1) Missing CODEX_HOME is not created unexpectedly.
+    missing_home = tmp_path / "nonexistent-codex-home"
+    skipped = ensure_turn_codex_workflow_skills(missing_home)
+    assert skipped["status"] == "skipped_missing_home"
+    assert not missing_home.exists()
+
+    # 2) Writable CODEX_HOME gets loopx-project and packaged workflow skills installed, then is idempotent.
+    codex_home = tmp_path / ".codex"
+    codex_home.mkdir()
+    first = ensure_turn_codex_workflow_skills(codex_home)
+    assert first["ok"] is True
+    assert first["status"] == "installed"
+    for skill_id in PACKAGED_HOST_SKILL_IDS:
+        assert (codex_home / "skills" / skill_id / "SKILL.md").is_file()
+
+    second = ensure_turn_codex_workflow_skills(codex_home)
+    assert second["ok"] is True
+    assert second["status"] == "already_loaded"
+
+    # 3) Symlinked skills/ directory is refused without following symlinks.
+    symlink_home = tmp_path / ".codex-symlink"
+    symlink_home.mkdir()
+    external_target = tmp_path / "external-skills"
+    external_target.mkdir()
+    (symlink_home / "skills").symlink_to(external_target)
+    refused = ensure_turn_codex_workflow_skills(symlink_home)
+    assert refused["ok"] is False
+    assert refused["status"] == "skipped_symlink_skills_dir"
+    assert not (external_target / "loopx-project").exists()
+
+
+def test_turn_render_prompt_includes_workflow_skills_and_inline_autonomy():
+    from loopx.control_plane.quota.execution_prompt_rules import (
+        OUTER_EXECUTOR_EFFECT_BOUNDARY_RULE,
+        WORKFLOW_SKILLS_ROUTING_RULE,
+    )
+    from loopx.control_plane.turn_driver.host_candidate import render_prompt
+    from loopx.control_plane.turn_driver.workflow_skills import discover_turn_workflow_skills
+
+    authority = {
+        "primary_action": "Execute admitted work",
+        "_model_input": {
+            "task_context": {"primary_action": "Execute admitted work"},
+            "detail_ref": {},
+        },
+    }
+    skills = discover_turn_workflow_skills()
+    rendered = render_prompt(
+        authority,
+        inline_provenance_note=True,
+        workflow_skills=skills,
+    )
+    assert WORKFLOW_SKILLS_ROUTING_RULE in rendered
+    assert OUTER_EXECUTOR_EFFECT_BOUNDARY_RULE in rendered
+    assert "Do not write LoopX state" not in rendered
+    assert "- loopx-project:" in rendered
+    assert rendered.count(OUTER_EXECUTOR_EFFECT_BOUNDARY_RULE) == 1

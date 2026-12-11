@@ -60,6 +60,7 @@ from ..quota.execution_prompt_rules import (
     CHECKPOINTED_WRITE_APPROVAL_RULE,
     HOST_RESULT_VISION_DELTA_GUIDANCE,
     TURN_EXECUTION_BOUNDARY_RULE,
+    WORKFLOW_SKILLS_ROUTING_RULE as WORKFLOW_SKILLS_ROUTING_RULE,
     build_codex_material_result_instructions,
     detail_read_boundary_instruction,
     goal_acceptance_prompt_instruction,
@@ -779,6 +780,7 @@ def _render_prompt(
         ("Use task_context for the admitted work. Its interaction_contract.agent_channel carries work_context, required_reads and primary_action; the outer adapter retains the complete original source and Core effect instructions. " if complete else ("Use turn_authority as the verified authority for this Turn. " if staged else "Use the TurnEnvelope as the source of truth. "))
         + "Read work_context and remaining required_reads before primary_action; do not repeat fulfilled reads; perform work only when its contract allows it. The selected Todo summary is not its full requirements, and completing that work does not prove Goal completion.",
         outer_executor_effect_boundary_rule("the adapter"),
+        WORKFLOW_SKILLS_ROUTING_RULE,
     ]
     if not controller_dispatch:
         instructions.extend(_CODEX_MATERIAL_RESULT_INSTRUCTIONS)
@@ -1527,6 +1529,9 @@ def run_codex_cli_host(
     if epoch_binding_backup is not None and selected_document != epoch_binding_backup.get("document"):
         raise ValueError("native session binding changed before the EpochReset candidate launched")
     profile_home = Path(os.environ.get("CODEX_HOME") or "~/.codex").expanduser().resolve()
+    from .workflow_skills import ensure_turn_codex_workflow_skills
+
+    ensure_turn_codex_workflow_skills(profile_home)
     profile_config = read_codex_user_config(profile_home) if session_scope == "agent" else None
 
     def digest_profile(config: bytes, sandbox: str) -> str:

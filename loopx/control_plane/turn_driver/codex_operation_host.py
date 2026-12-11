@@ -104,6 +104,10 @@ def run_codex_operation_host(
     }
     if worker is not None:
         profile["worker_identity"] = {"uid": worker.uid, "gid": worker.gid}
+    else:
+        from .workflow_skills import ensure_turn_codex_workflow_skills
+
+        ensure_turn_codex_workflow_skills(Path(profile["codex_home"]))
     if request_source is not None:
         profile["operation_request"] = request_source.profile(source_route)
     admission = goal_admission or FirstPartyHostGoalAdmission.for_plan(

@@ -71,11 +71,23 @@ WORK_CONTEXT_UNAVAILABLE_RULE = (
 )
 
 
+WORKFLOW_SKILLS_ROUTING_RULE = (
+    "Use installed LoopX workflow skills aligned with loopx quota mode: "
+    "consult `loopx-project` for Goal lifecycle, registry, or material Goal/acceptance changes, "
+    "`loopx-self-repair` for runtime/projection drift, and other packaged LoopX workflow skills "
+    "(`loopx-doc-registry`, `loopx-pr-review`, `loopx-pr-program`, `loopx-benchmark`, "
+    "`loopx-performance-diagnosis`) when relevant to the admitted work."
+)
+
+
 def outer_executor_effect_boundary_rule(owner: str = "the outer Turn executor") -> str:
-    """Explicit boundary separating outer-settled Turn hosts from self-settling CLI loops."""
+    """Align managed Turn LoopX CLI autonomy with `loopx quota` while reconciling outer settlement."""
     return (
-        f"Do not write LoopX state, spend quota or apply scheduler changes; "
-        f"{owner} owns those effects."
+        "Within authorized Goal scope, when the LoopX CLI is available, you may run "
+        "LoopX CLI state commands directly (such as todo add/update/claim/complete, "
+        "lark-inbox, or project refresh-state), aligned with loopx quota mode. "
+        f"Avoid duplicating quota spend or scheduler ack/fail commands when {owner} "
+        "also reconciles Turn settlement after you return."
     )
 
 

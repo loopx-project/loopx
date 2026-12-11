@@ -437,6 +437,8 @@ def build_steward_turn_prompt(
             and not steward_advancement
         )
         remote_ma_host = str(request.get("host") or "") == ARK_MA_HOST_KIND
+        from ...control_plane.turn_driver.workflow_skills import discover_turn_workflow_skills
+
         prompt = str(
             render_prompt(
                 authority,
@@ -444,6 +446,7 @@ def build_steward_turn_prompt(
                 deliver_model_input=deliver_model_input if single_goal_managed else None,
                 inline_provenance_note=remote_ma_host,
                 detail_read_instruction=ARK_MA_REMOTE_DETAIL_READ_INSTRUCTION if remote_ma_host else None,
+                workflow_skills=discover_turn_workflow_skills() if remote_ma_host else None,
             )
         )
         if not single_goal_managed:

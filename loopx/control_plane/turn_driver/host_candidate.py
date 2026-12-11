@@ -1,12 +1,12 @@
 """Shared signed request and candidate conversion for governed Turn adapters.
 
 Adapters execute work; this conversion does not grant authority, validate the
-artifact, write canonical state or spend quota. The Turn executor owns those
+artifact or spend quota independently of outer settlement. Models may update authorized LoopX CLI state aligned with `loopx quota`, while the Turn executor reconciles settlement
 boundaries. DSH and optional cloud hosts share this exact result contract.
 """
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from copy import deepcopy
 from hashlib import sha256
 import json
@@ -20,6 +20,7 @@ from ..quota.execution_prompt_rules import (
     PUBLIC_SAFE_HOST_RESULT_EVIDENCE_GUIDANCE as PUBLIC_SAFE_HOST_RESULT_EVIDENCE_GUIDANCE,
     TURN_EXECUTION_BOUNDARY_RULE as TURN_EXECUTION_BOUNDARY_RULE,
     WORK_CONTEXT_UNAVAILABLE_RULE,
+    WORKFLOW_SKILLS_ROUTING_RULE as WORKFLOW_SKILLS_ROUTING_RULE,
     build_structured_result_schema_rules,
     captured_context_read_instruction as captured_context_read_instruction,
     detail_read_boundary_instruction,
@@ -41,6 +42,7 @@ from ..runtime.tcp_pool import encode_rpc_json
 from . import subagent_execution_topology as subagent
 from .journal_store import TURN_KEY_RE
 from .transaction import LOOPX_TURN_RESULT_SCHEMA_VERSION, TRANSACTION_PHASES
+from .workflow_skills import format_turn_workflow_skills_prompt_block
 
 LOOPX_TURN_HOST_REQUEST_SCHEMA_VERSION = LOOPX_TURN_HOST_REQUEST_SCHEMA
 LOOPX_TURN_RESULT_SCHEMA = LOOPX_TURN_RESULT_SCHEMA_VERSION
@@ -413,6 +415,7 @@ def render_prompt(
     authority: Mapping[str, Any], *, allow_completion: bool = False, detail_read_instruction: str | None = None,
     deliver_model_input: Callable[[str, Mapping[str, Any], str], str] | None = None,
     inline_provenance_note: bool = False,
+    workflow_skills: Sequence[Mapping[str, str]] | None = None,
 ) -> str:
     """Wrap one signed Turn authority packet in a typed JSON result request.
 
@@ -488,6 +491,15 @@ def render_prompt(
             override_instruction=detail_read_instruction,
             inline_provenance_note=inline_provenance_note,
         )
+        effect_boundary_line = (
+            f"{OUTER_EXECUTOR_EFFECT_BOUNDARY_RULE}\n"
+            if OUTER_EXECUTOR_EFFECT_BOUNDARY_RULE not in detail_boundary
+            else ""
+        )
+        skills_guidance = format_turn_workflow_skills_prompt_block(
+            skills=workflow_skills,
+            include_catalog=bool(workflow_skills),
+        )
         # Keep static execution + JSON output-schema rules at the top as a 100%
         # deterministic cacheable prefix before any volatile per-turn payload.
         static_prefix = (
@@ -501,6 +513,7 @@ def render_prompt(
             "covers only active_write_scope; other approval gates remain.\n"
             f"{TURN_EXECUTION_BOUNDARY_RULE}\n"
             f"{WORK_CONTEXT_UNAVAILABLE_RULE}\n"
+            f"{skills_guidance}\n"
             f"{goal_acceptance_prompt_instruction(authority)}"
             "The selected Todo summary is not its full requirements, and Todo "
             "completion cannot close the Goal. Use execution_profile to size and "
@@ -508,6 +521,7 @@ def render_prompt(
             + (f"{work_segment}\n" if work_segment else "")
             + (f"{owner_blocker}\n" if owner_blocker else "")
             + f"{detail_boundary}\n"
+            + effect_boundary_line
             + replan_prompt_instruction(detail, packet_path="detail_ref.replan_action_packet")
             + "\n"
             + output_schema_rules
@@ -540,14 +554,16 @@ def render_prompt(
             "check its Goal/Agent/Turn and action_signature.source_decision_hash. "
             "Never re-enter quota admission for a detail read. Missing or invalid evidence "
             "holds dependent closure; independent work retains its existing authority. "
-            "Do not execute its state or scheduler commands; report the semantic result "
-            "for the outer Turn executor. The audit grants no new authority.\n"
+            "You may update authorized LoopX Goal/Todo state directly as in loopx quota mode; "
+            "return the semantic result so the outer Turn executor can reconcile Turn settlement. "
+            "The audit grants no new authority.\n"
         )
     work_instruction = (
         "Use execution_profile to size and qualify the work, including its required "
         "artifact, validation, outcome and degradation rules. Return the work and "
-        "validation evidence; state writeback and quota effects belong to the outer "
-        "Turn executor. The profile grants no new permissions.\n"
+        "validation evidence; you may update authorized LoopX Todo/project state directly "
+        "as in loopx quota mode, while the outer Turn executor reconciles Turn settlement. "
+        "The profile grants no new permissions.\n"
         if authority.get("execution_profile") else ""
     )
     input_prompt = (
@@ -562,10 +578,10 @@ def render_prompt(
         "Respect action.must_attempt, action.delivery_allowed and action.quiet_noop_allowed "
         "when present; alternatives and capability intents do not override admission or scope. "
         "Obey execution_policy and task_orchestration_contract when supplied. "
-        "Scheduler and response plans describe the surrounding Turn: do not execute "
-        "state writeback, quota or scheduler commands from this work segment. "
+        "Scheduler and response plans describe the surrounding Turn. "
         f"{OUTER_EXECUTOR_EFFECT_BOUNDARY_RULE} "
-        "Return the semantic result; the outer Turn executor owns those effects.\n\n"
+        f"{format_turn_workflow_skills_prompt_block(skills=workflow_skills, include_catalog=bool(workflow_skills))} "
+        "Return the semantic result so the outer Turn executor can reconcile settlement.\n\n"
         f"{context_instruction}"
         f"{planning_context_instruction}"
         f"{replan_instruction}"
