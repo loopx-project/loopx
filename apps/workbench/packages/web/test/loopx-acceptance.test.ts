@@ -1738,6 +1738,29 @@ test('GoalResearch Yardstick fidelity distinguishes unpaired single-arm diagnost
     assert.match(textUnpaired, /cand-no-base/);
     assert.match(textUnpaired, /--baseline-cwd/);
 
+    // 1c. Same candidate reference re-tested twice without --baseline-cwd (e.g. high jitter 0.6667 first, then zero-variance 0):
+    // Both observations MUST be counted independently (totalPoints=2, highJitterDiagnosticCount=1, plainUnpairedDiagnosticCount=1)
+    // and NEITHER bucket may hide the other when sharing candidate_ref!
+    const obsSameRefRetest = buildObs([
+      { turn_index: 0, candidate_ref: 'cand-retest', value: 11.4, status: 'diagnostic_only', relative_variance: 0.6667, runner_strategy: 'single_shot', recorded_at: '2026-12-10T12:01:00Z', failing_gate_ids: [] },
+      { turn_index: 1, candidate_ref: 'cand-retest', value: 11.0, status: 'diagnostic_only', relative_variance: 0, runner_strategy: 'single_shot', recorded_at: '2026-12-10T12:02:00Z', failing_gate_ids: [] },
+    ], null, null);
+    const sumSameRef = summarizeYardstickFidelity(obsSameRefRetest!.contract!.acceptanceTree!);
+    assert.equal(sumSameRef.totalPoints, 2);
+    assert.equal(sumSameRef.promotedPoints, 0);
+    assert.equal(sumSameRef.plainUnpairedDiagnosticCount, 1);
+    assert.deepEqual(sumSameRef.plainUnpairedDiagnosticRefs, ['cand-retest']);
+    assert.equal(sumSameRef.highJitterDiagnosticCount, 1);
+    assert.deepEqual(sumSameRef.highJitterDiagnosticRefs, ['cand-retest']);
+
+    await act(async () => {
+      renderer!.update(React.createElement(GoalResearch, { goalId: 'g-fid-3way', machineAvailable: false, goal: makeGoal(obsSameRefRetest) }));
+      await tick();
+    });
+    const textSameRef = nodeText(renderer!.root.findByProps({ 'data-testid': 'research-yardstick-fidelity' }));
+    assert.ok(textSameRef.includes(t('loopx.research.fidelity.unpairedDiagnostic', 1, 'cand-retest')));
+    assert.ok(textSameRef.includes(t('loopx.research.fidelity.highJitterDiagnostic', 1, 'cand-retest')));
+
     // 2. True gate failure (failing_gate_ids=['g-correct']) reports gate-voided point accurately
     const obsGateFail = buildObs([
       { turn_index: 0, candidate_ref: 'cand-gate-broken', value: 8.5, status: 'diagnostic_only', runner_strategy: 'single_shot', recorded_at: '2026-12-10T12:05:00Z', failing_gate_ids: ['g-correct'] },

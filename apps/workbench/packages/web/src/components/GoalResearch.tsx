@@ -830,9 +830,13 @@ export interface YardstickFidelitySummary {
   externalPackCount: number;
   promotedPoints: number;
   totalPoints: number;
+  voidedDiagnosticCount: number;
   voidedDiagnosticRefs: string[];
+  unpairedDiagnosticCount: number;
   unpairedDiagnosticRefs: string[];
+  plainUnpairedDiagnosticCount: number;
   plainUnpairedDiagnosticRefs: string[];
+  highJitterDiagnosticCount: number;
   highJitterDiagnosticRefs: string[];
   bestCandidateRef: string | null;
   branchingRecommended: boolean;
@@ -850,8 +854,12 @@ export function summarizeYardstickFidelity(tree: AcceptanceTreeView): YardstickF
   const externalPackIds = new Set(tree.gates.map(g => g.externalPackId).filter((id): id is string => Boolean(id)));
   let promotedPoints = 0;
   let totalPoints = 0;
+  let voidedDiagnosticCount = 0;
+  let plainUnpairedDiagnosticCount = 0;
+  let highJitterDiagnosticCount = 0;
   const voidedSet = new Set<string>();
   const unpairedSet = new Set<string>();
+  const plainUnpairedSet = new Set<string>();
   const highJitterSet = new Set<string>();
   for (const metric of tree.metrics) {
     for (const pt of metric.history) {
@@ -859,19 +867,21 @@ export function summarizeYardstickFidelity(tree: AcceptanceTreeView): YardstickF
       if (pt.status === 'promoted') promotedPoints += 1;
       if (pt.status === 'diagnostic_only') {
         if (pt.failingGateIds.length > 0) {
+          voidedDiagnosticCount += 1;
           voidedSet.add(pt.candidateRef);
         } else {
           unpairedSet.add(pt.candidateRef);
           if (typeof pt.relativeVariance === 'number' && pt.relativeVariance > PAIRED_ABBA_VARIANCE_THRESHOLD) {
+            highJitterDiagnosticCount += 1;
             highJitterSet.add(pt.candidateRef);
+          } else {
+            plainUnpairedDiagnosticCount += 1;
+            plainUnpairedSet.add(pt.candidateRef);
           }
         }
       }
     }
   }
-  const unpairedDiagnosticRefs = [...unpairedSet];
-  const highJitterDiagnosticRefs = unpairedDiagnosticRefs.filter(ref => highJitterSet.has(ref));
-  const plainUnpairedDiagnosticRefs = unpairedDiagnosticRefs.filter(ref => !highJitterSet.has(ref));
   const primary = tree.metrics.find(m => m.primary) ?? tree.metrics[0] ?? null;
   const bestCandidateRef = tree.turnGuidance?.bestCandidateRef ?? primary?.bestCandidateRef ?? null;
   const branchingRecommended =
@@ -886,10 +896,14 @@ export function summarizeYardstickFidelity(tree: AcceptanceTreeView): YardstickF
     externalPackCount: externalPackIds.size,
     promotedPoints,
     totalPoints,
+    voidedDiagnosticCount,
     voidedDiagnosticRefs: [...voidedSet],
-    unpairedDiagnosticRefs,
-    plainUnpairedDiagnosticRefs,
-    highJitterDiagnosticRefs,
+    unpairedDiagnosticCount: plainUnpairedDiagnosticCount + highJitterDiagnosticCount,
+    unpairedDiagnosticRefs: [...unpairedSet],
+    plainUnpairedDiagnosticCount,
+    plainUnpairedDiagnosticRefs: [...plainUnpairedSet],
+    highJitterDiagnosticCount,
+    highJitterDiagnosticRefs: [...highJitterSet],
     bestCandidateRef,
     branchingRecommended,
   };
@@ -925,14 +939,14 @@ function ResearchYardstickFidelity({ tree }: { tree: AcceptanceTreeView }) {
                   : t('loopx.research.fidelity.cliffUnmeasured'))
               : (
                   <>
-                    {summary.voidedDiagnosticRefs.length > 0
-                      ? t('loopx.research.fidelity.cliffVoided', summary.voidedDiagnosticRefs.length, summary.voidedDiagnosticRefs.join(', '))
+                    {summary.voidedDiagnosticCount > 0
+                      ? t('loopx.research.fidelity.cliffVoided', summary.voidedDiagnosticCount, summary.voidedDiagnosticRefs.join(', '))
                       : t('loopx.research.fidelity.cliffClean')}
-                    {summary.plainUnpairedDiagnosticRefs.length > 0
-                      ? ` · ${t('loopx.research.fidelity.unpairedDiagnostic', summary.plainUnpairedDiagnosticRefs.length, summary.plainUnpairedDiagnosticRefs.join(', '))}`
+                    {summary.plainUnpairedDiagnosticCount > 0
+                      ? ` · ${t('loopx.research.fidelity.unpairedDiagnostic', summary.plainUnpairedDiagnosticCount, summary.plainUnpairedDiagnosticRefs.join(', '))}`
                       : ''}
-                    {summary.highJitterDiagnosticRefs.length > 0
-                      ? ` · ${t('loopx.research.fidelity.highJitterDiagnostic', summary.highJitterDiagnosticRefs.length, summary.highJitterDiagnosticRefs.join(', '))}`
+                    {summary.highJitterDiagnosticCount > 0
+                      ? ` · ${t('loopx.research.fidelity.highJitterDiagnostic', summary.highJitterDiagnosticCount, summary.highJitterDiagnosticRefs.join(', '))}`
                       : ''}
                   </>
                 )}
