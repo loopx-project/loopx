@@ -4,11 +4,16 @@
 from __future__ import annotations
 
 import importlib.util
+import sys
 import tempfile
 from pathlib import Path
 
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+from examples.legacy_dashboard_paths import legacy_dashboard_dir  # noqa: E402
+
 CANARY_PATH = REPO_ROOT / "examples" / "canary" / "canary-promotion-readiness-smoke.py"
 DASHBOARD_PATH = REPO_ROOT / "examples" / "dashboard-demo-readiness-smoke.py"
 
@@ -83,6 +88,33 @@ def main() -> int:
         assert source_browser_plan["status"] == "run", source_browser_plan
         assert "--require-dependencies" in source_browser_plan["command"], source_browser_plan
         assert "--skip-browser" not in source_browser_plan["command"], source_browser_plan
+
+        relocated_missing = root / "release" / "deprecated" / "dashboard"
+        relocated_auto_skip = canary.dashboard_readiness_plan(dashboard_dir=relocated_missing)
+        assert relocated_auto_skip["status"] == "skip", relocated_auto_skip
+        assert "deprecated/dashboard is not present" in relocated_auto_skip["reason"], relocated_auto_skip
+        relocated_req_fail = canary.dashboard_readiness_plan(
+            dashboard_dir=relocated_missing,
+            dashboard_mode="require",
+        )
+        assert relocated_req_fail["status"] == "fail", relocated_req_fail
+
+        relocated_source = root / "source" / "deprecated" / "dashboard"
+        relocated_source.mkdir(parents=True)
+        (relocated_source / "package.json").write_text("{}\n", encoding="utf-8")
+        assert canary.dashboard_readiness_plan(dashboard_dir=relocated_source)["status"] == "run"
+        assert (
+            canary.dashboard_readiness_plan(
+                dashboard_dir=relocated_source,
+                dashboard_mode="require",
+            )["status"]
+            == "run"
+        )
+
+        # In this source checkout, default DASHBOARD_DIR must resolve the relocated dashboard.
+        assert canary.DASHBOARD_DIR == legacy_dashboard_dir(REPO_ROOT), canary.DASHBOARD_DIR
+        assert canary.dashboard_readiness_plan()["status"] == "run"
+        assert canary.dashboard_readiness_plan(dashboard_mode="require")["status"] == "run"
 
     print("canary-promotion-readiness-boundary-smoke ok")
     return 0
