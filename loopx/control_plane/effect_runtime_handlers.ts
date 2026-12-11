@@ -965,6 +965,10 @@ export function createEffectRuntimeHandlers(
       "domain_pack.external_event_ledger.verify",
       lazyHandler(() => import("./domain_pack/external_event_ledger.ts"), ({verifyExternalEventLedgerFromRuntime}) => verifyExternalEventLedgerFromRuntime),
     ],
+    [
+      "handoff.fragments.evaluate",
+      lazyHandler(() => import("./handoff/handoff_fragments_policy.ts"), ({evaluateHandoffFragments}) => evaluateHandoffFragments),
+    ],
   ]);
 }
 

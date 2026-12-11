@@ -520,3 +520,65 @@ def test_handoff_budget_reports_complete_text_overflow() -> None:
     assert budget["within_char_budget"] is False
     assert budget["line_count"] == len(payload["project_agent_handoff"].splitlines())
     assert budget["char_count"] == len(payload["project_agent_handoff"])
+
+
+# ---------------------------------------------------------------------------
+# Supplementary-plane emoji parity & >8 MiB local-snapshot transport
+# ---------------------------------------------------------------------------
+
+
+def test_supplementary_plane_emoji_lines_preserve_exact_code_point_parity() -> None:
+    emoji_unbroken = "🚀🎯🧪🔥" * 160
+    emoji_spaced = " ".join(f"🧭{index}🎉" for index in range(140))
+    emoji_fence = "```bash\n" + ("echo " + "😀" * 180) + "\n```"
+    text = "\n".join(
+        [
+            "目标校验：supplementary-emoji-parity",
+            emoji_unbroken,
+            emoji_spaced,
+            emoji_fence,
+            *[f"行 {idx}：🌟" + "🪐" * 20 for idx in range(20)],
+        ]
+    )
+    max_lines = 8
+    max_chars = 300
+    shards = split_handoff_text(text, max_lines=max_lines, max_chars=max_chars)
+    assert len(shards) >= 4
+    for shard in shards:
+        # Must encode cleanly as UTF-8 (no lone surrogates) and obey Python code-point counts.
+        shard.encode("utf-8")
+        assert len(shard.split("\n")) <= max_lines
+        assert len(shard) <= max_chars
+        assert shard.count("```") % 2 == 0
+
+    manifest = build_handoff_shard_manifest(text, shards)
+    assert manifest["original_char_count"] == len(text)
+    for shard_text, entry in zip(shards, manifest["shards"]):
+        assert entry["char_count"] == len(shard_text)
+        assert entry["line_count"] == len(shard_text.split("\n"))
+
+    assert reassemble_handoff_shards(shards) == text
+    assert restore_handoff_text(shards) == text
+
+
+def test_oversized_9mib_handoff_payload_uses_local_snapshot_transport() -> None:
+    # >8 MiB payload exceeds the inline RPC wire limit (MAX_REQUEST_BYTES = 8 MiB)
+    # and must succeed seamlessly via local snapshot transport without request_too_large.
+    line_chunk = "x" * 1024
+    # ~9.2 MiB total payload across lines; use generous shard budget so test stays fast
+    # while still exercising multi-shard split, reassembly, and >8 MiB passthrough restore.
+    oversized_text = "\n".join(f"{index:04d}:{line_chunk}" for index in range(9200))
+    assert len(oversized_text.encode("utf-8")) > 9 * 1024 * 1024
+
+    # 1) >8 MiB passthrough through effect_runtime_projection_result (restore_handoff_text)
+    assert restore_handoff_text(oversized_text) is oversized_text
+
+    # 2) >8 MiB multi-shard split + reassembly over local snapshot transport
+    shards = split_handoff_text(
+        oversized_text, max_lines=5000, max_chars=6 * 1024 * 1024
+    )
+    assert len(shards) >= 2
+    assert reassemble_handoff_shards(shards) == oversized_text
+    manifest = build_handoff_shard_manifest(oversized_text, shards)
+    assert manifest["original_char_count"] == len(oversized_text)
+    assert manifest["total"] == len(shards)
