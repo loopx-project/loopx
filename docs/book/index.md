@@ -71,7 +71,7 @@ Extension 只是可独立版本化和交付的一种路径。
 - 站点生成器：MkDocs Material；
 - 在线发布：GitHub Pages；
 - LoopX 发布锚点：`v2.4.3`；
-- 运行时前提：Python 3.11+ 与 Node.js 22.22.3+。
+- 运行时前提：Python 3.11+ 与 Node.js 24.21.0+。
 
 协议解释以 LoopX 官方公开合同为事实源。易变化的命令仍以对应发布物、官方文档和当前
 `--help` 为准；本书负责教学顺序与心智模型。

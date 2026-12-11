@@ -181,7 +181,7 @@ lifecycle 选择。
 ## 版本基线
 
 当前内容面向 LoopX release `v2.4.3`；本地命令示例已按 `loopx 2.4.3` 的
-公开 CLI 与协议表面复核。该版本要求 Python 3.11+ 与 Node.js 22.22.3+。LoopX 会自动管理
+公开 CLI 与协议表面复核。该版本要求 Python 3.11+ 与 Node.js 24.21.0+。LoopX 会自动管理
 空闲后退出的 TypeScript Effect runtime，用户不需要手工维护 daemon。
 
 发布标签、已安装 CLI 与源码 checkout 可能处于不同 revision，因此以下表面尤其需要按实际环境复核：
