@@ -645,6 +645,7 @@ export function createEffectRuntimeHandlers(
       "capability_hook.post_writeback.transaction",
       lazyHandler(() => import("./post_writeback_hook_transaction.ts"), ({evaluatePostWritebackHookTransaction}) => evaluatePostWritebackHookTransaction),
     ],
+    ["agent.supervisor_events.policy", lazyHandler(() => import("./agents/supervisor_events_policy.ts"), ({evaluateSupervisorEventsPolicy}) => evaluateSupervisorEventsPolicy)],
     ["collaboration.delegation.binding", lazyHandler(() => import("./collaboration/delegation.ts"), ({selectDelegationBinding}) => selectDelegationBinding)],
     ["collaboration.delegation.source_replay", lazyHandler(() => import("./collaboration/delegation.ts"), ({verifyDelegationSourceReplay}) => verifyDelegationSourceReplay)],
     ["collaboration.delegation.request_decision", lazyHandler(() => import("./collaboration/delegation.ts"), ({delegationRequestDecision}) => delegationRequestDecision)],

@@ -83,3 +83,47 @@ def test_unicode_separators_inside_json_are_not_record_boundaries(tmp_path, sepa
     before = path.read_bytes()
     assert log.SupervisorEventStore(path).load() == [event]
     assert path.read_bytes() == before
+
+
+def test_over_8mib_supervisor_log_lists_and_proposes_via_snapshot(tmp_path):
+    from loopx.control_plane.agents.supervisor_events import load_supervisor_event_projection
+
+    path = tmp_path / "supervisor-events.jsonl"
+    padding = "evidence-detail " * 34
+    base_event = log.make_supervisor_event(
+        event_id="supervisor-proposal-seed",
+        goal_id=GOAL,
+        event_type=log.SUPERVISOR_PROPOSED,
+        refs={"decision_id": "seed", "supervisor_agent_id": "agent-a"},
+        payload={
+            "decision": {
+                "decision_id": "seed",
+                "kind": "inject",
+                "target_agent_id": "agent-b",
+                "message": padding,
+                "reason_codes": ["evidence-gap"],
+                "evidence_refs": ["effect:1"],
+            }
+        },
+    )
+    rows = []
+    for index in range(1, 18001):
+        did = f"seed-{index}"
+        row = {
+            **base_event,
+            "event_id": f"supervisor-proposal-{did}",
+            "append_sequence": index,
+            "refs": {"decision_id": did, "supervisor_agent_id": "agent-a"},
+            "payload": {"decision": {**base_event["payload"]["decision"], "decision_id": did}},
+        }
+        rows.append(json.dumps(row, ensure_ascii=False))
+    path.write_text("\n".join(rows) + "\n", encoding="utf-8")
+    assert path.stat().st_size > 8 * 1024 * 1024
+
+    listed = load_supervisor_event_projection(path, goal_id=GOAL)
+    assert listed["proposal_count"] == 18000
+
+    proposed = _proposal(path, execute=True)
+    assert proposed["appended"] is True
+    assert proposed["projection"]["proposal_count"] == 18001
+    assert len(log.SupervisorEventStore(path).load()) == 18001
