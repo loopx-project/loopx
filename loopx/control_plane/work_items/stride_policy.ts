@@ -468,11 +468,11 @@ export function strideControlContract(context: JsonObject, obligationId: unknown
   const example: JsonObject = {schema_version: decisionSchema.schema_version, strategy_version: LIVE_STRIDE_STRATEGY,
     reference_context_id: context.context_id ?? null, reference_obligation_id: obligationId,
     basis: "uncertain_evidence", action: "verify", axes: {
-      work_slice: {plan: "Complete bounded slice and checks.", reason: "Resolve adoption uncertainty."},
-      route_distance: {plan: "Vary only the unresolved assumption.", reason: "Replacement route stays uncertain."},
-      validation_scope: {plan: "Check outcome and failure under same constraints.", reason: "Get independent evidence."}},
-    next_probe: {scope: "One decision-relevant check.", prediction: "Distinguish explanations.",
-      adoption_criterion: "Evidence supports next slice.", cost_bound: "Bound work and check cost.", minimum_evidence: "Verified outcome, failure evidence, cost."}};
+      work_slice: {plan: "Complete the work and checks for the adoption decision.", reason: "Resolve adoption uncertainty before expanding."},
+      route_distance: {plan: "Vary only the unresolved assumption in the current method.", reason: "Evidence leaves the replacement route uncertain."},
+      validation_scope: {plan: "Verify the disputed outcome and failure case under the same constraints.", reason: "Obtain new independent evidence."}},
+    next_probe: {scope: "One complete decision-relevant check.", prediction: "Distinguish the remaining explanations.",
+      adoption_criterion: "Applicable evidence supports the next slice.", cost_bound: "Bound all implementation and validation costs.", minimum_evidence: "Verified outcome, relevant failure evidence and attributable cost."}};
   if (previous) example.previous_review = {reference_decision_ref: previous, adoption: "unknown", information_gain: "unknown", goal_gain: "unknown",
     evidence_refs: [], lesson: "Example only: inspect subsequent work and evidence before replacing these unknowns."};
   if (basis) example.explore_review = {revision: basis.revision, disposition: basis.availability === "unavailable" ? "unavailable" : "deferred",
@@ -481,9 +481,9 @@ export function strideControlContract(context: JsonObject, obligationId: unknown
     reference_context_id: context.context_id ?? null, reference_obligation_id: obligationId,
     basis: "uncertain_evidence", action: "verify", axes: {
       work_slice: "Complete bounded slice and checks.",
-      route_distance: "Vary only the unresolved assumption.",
-      validation_scope: "Check outcome and failure under same constraints."},
-    next_probe: {scope: "One decision-relevant check.", minimum_evidence: "Verified outcome and failure evidence."}};
+      route_distance: "Vary unresolved assumption only.",
+      validation_scope: "Verify outcome and failure case."},
+    next_probe: {scope: "One decisive check.", minimum_evidence: "Verified outcome and failure evidence."}};
   if (previous) compactExample.previous_review = example.previous_review;
   if (basis) compactExample.explore_review = example.explore_review;
   const compactRequiredFields = ["schema_version", "reference_context_id", "reference_obligation_id",
@@ -540,11 +540,11 @@ export function strideControlContract(context: JsonObject, obligationId: unknown
     minimal_example: example,
     attachment: "agent_vision.stride_decision", requires_evidence_linked_path: true,
     required_on_periodic_review: true,
-    rule: "Periodic/stall reviews require a current evidence-linked Vision path and stride decision before settlement (progress/successor/blocker/terminal). " +
+    rule: "Periodic/stall reviews require an evidence-linked Vision path and stride decision before settlement. " +
       "Use compact_authoring (stride_decision_v3: string axes, 2-field next_probe) or full stride_decision_v2 ({plan,reason} axes, 5-field next_probe). " +
-      "Grow consolidates setup/implementation/validation into a coherent deliverable; switch names reference method and mechanism change; verify resolves grow-or-switch. " +
-      "Apply plans to Todo scope/acceptance via Todo commands, record verified IDs in todo_delta, and retain unfinished useful work (retain:<todo_id>) instead of microtask churn. " +
-      "Optional open Todo meta_goal {todo_id, objective, resolution_criterion, evidence_refs: []}. Next admitted work must execute the plan; keep review interval, dependencies, authority and per-Turn settlement boundaries. " +
-      "Omit previous_review when stride_control.previous_decision_ref is null; else review adoption/information_gain/goal_gain from post-decision evidence (decision_followthrough or scoped history; else unknown, not pre-decision evidence). When stride_control.explore_basis is null, omit explore_review or report no_applicable_evidence or unavailable (null revision, no citations/candidate); else review delivered Explore sources. Apply review_reference_limit separately to previous_review and explore_review. Missing/unread evidence stays unknown. Examples are syntax only; claims grant no authority; due reviews cannot be bypassed.",
+      "Grow consolidates work/validation into one deliverable; switch names reference method and mechanism change; verify resolves grow-or-switch. " +
+      "Apply via Todo commands, record verified IDs in todo_delta, retain unfinished work (retain:<todo_id>), optional meta_goal {todo_id, objective, resolution_criterion, evidence_refs: []}. " +
+      "Next work executes the plan; keep review interval, dependencies, authority and settlement boundaries. " +
+      "Omit previous_review when stride_control.previous_decision_ref is null; else review from post-decision evidence (decision_followthrough or scoped history; else unknown, not pre-decision evidence). When stride_control.explore_basis is null, omit explore_review or report no_applicable_evidence or unavailable (null revision, no citations); else review Explore sources. review_reference_limit applies per list; unread stays unknown; examples are syntax only; claims grant no authority; due reviews cannot be bypassed.",
   };
 }
