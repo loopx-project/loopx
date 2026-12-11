@@ -42,6 +42,7 @@ def compose_quota_work_contract(payload: dict[str, object], args: argparse.Names
     cli_registry = _anchor_existing_path(payload.get("registry"))
     cli_runtime_root = _anchor_existing_path(payload.get("runtime_root"))
     explicit_vision_detail = "vision" in detail_sections
+    explicit_goal_acceptance_detail = "goal_acceptance" in detail_sections
     try:
         return compose_turn_decision(
             payload,
@@ -53,9 +54,10 @@ def compose_quota_work_contract(payload: dict[str, object], args: argparse.Names
             ),
             explicit_vision_detail=explicit_vision_detail,
             include_goal_acceptance_detail=(
-                "goal_acceptance" in detail_sections
+                explicit_goal_acceptance_detail
                 or getattr(args, "context_delivery", None) == "off"
             ),
+            explicit_goal_acceptance_detail=explicit_goal_acceptance_detail,
             cli_argv=current_loopx_cli_argv(),
             capture_reference_file=capture_reference_file,
             cli_registry=cli_registry,

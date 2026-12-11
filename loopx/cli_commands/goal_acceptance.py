@@ -95,8 +95,11 @@ Unified Goal AcceptanceTree (deterministic, zero-regex):
      patch.json: {"append_gates":[{"id":"gate.counterexample","title":"Regression guard","check_argv":["pytest","-k","repro"]}], "update_gates":[{"id":"gate.p99_latency","threshold":{"operator":"<=","value":12,"unit":"ms"}}], "upsert_metrics":[{"id":"metric.recall","metric":"recall","unit":"ratio","higher_is_better":true,"theoretical_bound":1.0}]}
      Allowed evolve-tree fields: append_gates, update_gates, remove_gate_ids, upsert_metrics, remove_metric_ids, sealed_holdout_ref, reason, requested_at.
      Rightward tightening & unpinned Turn-0 draft metric finalization apply automatically; gate relaxation or post-measurement/Owner-pinned metric switches escalate to Owner Gate.
-  3. run-tree --goal-id GOAL [--agent-id AGENT] --expected-provider-revision REV --operation-id ID [--candidate-ref SHA] [--baseline-cwd DIR] [--run-mounted-packs] --execute
-  4. resolve-tree-gate --goal-id GOAL --document decision.json --expected-provider-revision REV --operation-id ID --execute
+  3. evaluate-tree --goal-id GOAL [--agent-id AGENT] --document eval.json --expected-provider-revision REV --operation-id ID --execute
+     eval.json: {"candidate_ref":"cand-01", "turn_index":1, "gate_results":[{"gate_id":"gate.p99_latency","passed":true,"observed_value":11.4}], "metric_readings":[{"metric_id":"metric.recall","value":0.912}]}
+     Allowed evaluate-tree fields: candidate_ref, turn_index, gate_results, metric_readings, external_attestations, remaining_budget, recorded_at (gate_results accepts gate_id or id; metric_readings accepts metric_id or id and inherits top-level candidate_ref/turn_index).
+  4. run-tree --goal-id GOAL [--agent-id AGENT] --expected-provider-revision REV --operation-id ID [--candidate-ref SHA] [--baseline-cwd DIR] [--run-mounted-packs] --execute
+  5. resolve-tree-gate --goal-id GOAL --document decision.json --expected-provider-revision REV --operation-id ID --execute
      decision.json (local Goal owner only): {"decision":"approve"} or {"decision":"reject"}''',
     )
     add_format(parser)

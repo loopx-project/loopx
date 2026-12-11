@@ -21,6 +21,12 @@ import {isDeepStrictEqual} from "node:util";
 import {exploreResultWritebackAffordance} from "../capabilities/explore_context_delivery.ts";
 import {BARE_SHA256_PATTERN} from "../content_digest.ts";
 import type {JsonObject} from "../effect_program.ts";
+import {
+  GOAL_ACCEPTANCE_TREE_SCHEMA,
+  acceptanceBasisDigest,
+  type GateNode,
+  type MetricNode,
+} from "../goals/acceptance_tree.ts";
 import {GOAL_OUTCOMES_SCHEMA, OUTCOME_CONTEXT_NAVIGATION_SCHEMA} from "../goals/outcome_requirements.ts";
 import {jsonObject} from "../runtime_decode.ts";
 import {EffectiveAction} from "./effective_action.generated.ts";
@@ -551,6 +557,223 @@ export function scopeTurnGoalAcceptance(
       goal_acceptance: owner.contract,
     },
   };
+}
+
+export function projectTurnScopedAcceptanceTree(
+  rawTree: JsonObject,
+  options: {goalId: string; coldReadCommand: string},
+): JsonObject {
+  if (
+    rawTree.schema_version !== GOAL_ACCEPTANCE_TREE_SCHEMA ||
+    rawTree.projection_mode === SCOPED_OUTCOME_PROJECTION_MODE ||
+    !Array.isArray(rawTree.gates) ||
+    !Array.isArray(rawTree.metrics)
+  ) {
+    return rawTree;
+  }
+  const treeGoalId = nonEmptyString(rawTree.goal_id) ?? options.goalId;
+  const basisDigest = acceptanceBasisDigest({
+    goal_id: treeGoalId,
+    gates: rawTree.gates as readonly GateNode[],
+    metrics: rawTree.metrics as readonly MetricNode[],
+  });
+
+  const scopedGates: JsonObject[] = [];
+  for (const rawGate of rawTree.gates) {
+    const g = jsonObject(rawGate);
+    if (!g) return rawTree;
+    scopedGates.push({
+      id: g.id,
+      kind: g.kind,
+      title: g.title,
+      tier: g.tier,
+      threshold: g.threshold ?? null,
+      verdict: g.verdict,
+      ...(g.verdict === "failed" && nonEmptyString(g.counterexample_ref)
+        ? {counterexample_ref: g.counterexample_ref}
+        : {}),
+      ...(nonEmptyString(g.sealed_holdout_ref)
+        ? {sealed_holdout_ref: g.sealed_holdout_ref}
+        : {}),
+      ...(nonEmptyString(g.external_pack_id)
+        ? {external_pack_id: g.external_pack_id}
+        : {}),
+    });
+  }
+
+  const scopedMetrics: JsonObject[] = [];
+  for (const rawMetric of rawTree.metrics) {
+    const m = jsonObject(rawMetric);
+    if (!m) return rawTree;
+    const r = object(m.ratchet);
+    scopedMetrics.push({
+      id: m.id,
+      kind: m.kind,
+      title: m.title,
+      metric: m.metric,
+      unit: m.unit,
+      higher_is_better: m.higher_is_better,
+      primary: m.primary,
+      prerequisite_gate_ids: m.prerequisite_gate_ids,
+      runner_strategy: m.runner_strategy,
+      ...(m.theoretical_bound !== undefined && m.theoretical_bound !== null
+        ? {theoretical_bound: m.theoretical_bound}
+        : {}),
+      ...(nonEmptyString(m.sealed_holdout_ref)
+        ? {sealed_holdout_ref: m.sealed_holdout_ref}
+        : {}),
+      ratchet: {
+        baseline_value: r.baseline_value ?? null,
+        best_value: r.best_value ?? null,
+        l4_counterfactual_escalated: Boolean(r.l4_counterfactual_escalated),
+        ...(nonEmptyString(r.plateau_reason) ? {plateau_reason: r.plateau_reason} : {}),
+      },
+    });
+  }
+
+  return {
+    basis_digest: basisDigest,
+    capability_profile: rawTree.capability_profile,
+    cold_read_command: options.coldReadCommand,
+    gates: scopedGates,
+    goal_id: rawTree.goal_id,
+    metrics: scopedMetrics,
+    milestone_status: rawTree.milestone_status,
+    objective: rawTree.objective,
+    pending_owner_gate: rawTree.pending_owner_gate ?? null,
+    projection_mode: SCOPED_OUTCOME_PROJECTION_MODE,
+    ...(rawTree.remaining_budget !== undefined ? {remaining_budget: rawTree.remaining_budget} : {}),
+    schema_version: rawTree.schema_version,
+    ...(rawTree.turn_guidance !== undefined ? {turn_guidance: rawTree.turn_guidance} : {}),
+  };
+}
+
+export function scopeTurnAcceptanceTree(
+  payload: JsonObject,
+  options: ScopeGoalAcceptanceOptions = {},
+): JsonObject {
+  const goalId = nonEmptyString(payload.goal_id);
+  if (!goalId) return payload;
+  const cliArgv = options.cliArgv ?? ["loopx"];
+  const coldReadCommand = goalAcceptanceColdReadCommand({
+    cliArgv,
+    registry: options.registry ?? payload.registry,
+    runtimeRoot: options.runtimeRoot ?? payload.runtime_root,
+    goalId,
+  });
+
+  const scopeCarrierContract = (contractValue: unknown): {next: JsonObject; changed: boolean} | null => {
+    const contract = jsonObject(contractValue);
+    if (!contract) return null;
+    const rawTree = jsonObject(contract.acceptance_tree);
+    if (!rawTree) return null;
+    const nextTree = projectTurnScopedAcceptanceTree(rawTree, {goalId, coldReadCommand});
+    if (nextTree === rawTree) return null;
+    return {
+      next: {
+        ...contract,
+        acceptance_tree: nextTree,
+      },
+      changed: true,
+    };
+  };
+
+  let nextPayload = payload;
+
+  const interaction = jsonObject(nextPayload.interaction_contract);
+  const agent = jsonObject(interaction?.agent_channel);
+  const workContext = jsonObject(agent?.work_context);
+  if (interaction && agent && workContext && Array.isArray(workContext.sources)) {
+    let sourcesChanged = false;
+    const nextSources = workContext.sources.map(entry => {
+      const row = jsonObject(entry);
+      const content = jsonObject(row?.content);
+      if (!row || !content || row.source !== "goal_acceptance" || Object.hasOwn(content, "goal_acceptance_contract_ref")) {
+        return entry;
+      }
+      const updated = scopeCarrierContract(content.goal_acceptance_contract);
+      if (!updated) return entry;
+      sourcesChanged = true;
+      return {
+        ...row,
+        content: {
+          ...content,
+          goal_acceptance_contract: updated.next,
+        },
+      };
+    });
+    if (sourcesChanged) {
+      nextPayload = {
+        ...nextPayload,
+        interaction_contract: {
+          ...interaction,
+          agent_channel: {
+            ...agent,
+            work_context: {
+              ...workContext,
+              sources: nextSources,
+            },
+          },
+        },
+      };
+    }
+  }
+
+  const horizon = jsonObject(nextPayload.planning_horizon);
+  const horizonCore = jsonObject(horizon?.core_goal);
+  if (horizon && horizonCore && !Object.hasOwn(horizonCore, "acceptance_contract_ref")) {
+    const updated = scopeCarrierContract(horizonCore.acceptance_contract);
+    if (updated) {
+      nextPayload = {
+        ...nextPayload,
+        planning_horizon: {
+          ...horizon,
+          core_goal: {
+            ...horizonCore,
+            acceptance_contract: updated.next,
+          },
+        },
+      };
+    }
+  }
+
+  const obligation = jsonObject(nextPayload.autonomous_replan_obligation);
+  const replanContext = jsonObject(obligation?.replan_context);
+  const replanCore = jsonObject(replanContext?.core_goal);
+  if (obligation && replanContext && replanCore && !Object.hasOwn(replanCore, "acceptance_contract_ref")) {
+    const updated = scopeCarrierContract(replanCore.acceptance_contract);
+    if (updated) {
+      nextPayload = {
+        ...nextPayload,
+        autonomous_replan_obligation: {
+          ...obligation,
+          replan_context: {
+            ...replanContext,
+            core_goal: {
+              ...replanCore,
+              acceptance_contract: updated.next,
+            },
+          },
+        },
+      };
+    }
+  }
+
+  const summary = jsonObject(nextPayload.agent_todo_summary);
+  if (summary && !Object.hasOwn(summary, "goal_acceptance_contract_ref")) {
+    const updated = scopeCarrierContract(summary.goal_acceptance_contract);
+    if (updated) {
+      nextPayload = {
+        ...nextPayload,
+        agent_todo_summary: {
+          ...summary,
+          goal_acceptance_contract: updated.next,
+        },
+      };
+    }
+  }
+
+  return nextPayload;
 }
 
 type ExploreColdReadBase = {
