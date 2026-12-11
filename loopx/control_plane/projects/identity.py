@@ -24,6 +24,9 @@ def default_goal_id(project: Path) -> str:
 # truncation of the prompt. The full objective stays in the Goal state; this
 # budget only bounds the title rendered by registries and dashboards.
 GOAL_DISPLAY_NAME_MAX_CHARS = 64
+# Pre-#10702 auto-derived Goal display name ceiling, retained strictly so
+# first-turn recovery recognizes Goals auto-named before concise derivation.
+LEGACY_GOAL_DISPLAY_NAME_MAX_CHARS = 132
 # Visible characters before the truncation ellipsis, mirroring the
 # ``compact_text`` convention of ``limit - 1`` characters plus "…".
 _GOAL_TITLE_VISIBLE_MAX = GOAL_DISPLAY_NAME_MAX_CHARS - 1
@@ -95,3 +98,14 @@ def derive_goal_display_name(goal_text: str | None) -> str | None:
     if len(fragment) < len(extracted):
         return title + "…"
     return title
+
+
+def legacy_derive_goal_display_name(goal_text: str | None) -> str | None:
+    """Return the pre-#10702 auto-derived Goal display title.
+
+    Kept strictly for first-execution recovery compatibility so upgrades match
+    previously auto-derived default titles without matching explicitly named
+    Goal creations when ``--display-name`` is omitted on retry.
+    """
+
+    return public_safe_compact_text(goal_text, limit=LEGACY_GOAL_DISPLAY_NAME_MAX_CHARS)

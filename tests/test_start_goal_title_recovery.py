@@ -1,17 +1,17 @@
-"""Existing Goals recover through the title their creation registered (#10702).
+"""Auto-derived Goals recover across title-derivation upgrades while explicit titles keep exact request matching (#10702).
 
 ``start-goal --execute`` folds the display name into the first Turn's identity
 digest (``creation_operation_id``) and every recovery recomputes that digest
-against the registered creation record. The registered record is authoritative:
-a Goal created by a version that derived a different default title (the
-pre-#10702 public-safe 132-character raw truncation) must still recover from
-its original request on the current version, instead of being rejected before
-the independent verifier is consulted.
+against the registered creation record:
 
-The old version's persisted state is reproduced exactly by creating with an
-explicit ``--display-name`` holding the old default title: the digest and the
-registry only see the title value, never how it was derived, so that creation
-is byte-identical to an old-binary default creation.
+- A Goal created under the pre-#10702 132-character auto-derived default title
+  still replays and recovers from its original unflagged request on the current
+  version.
+- A Goal created with an explicit ``--display-name`` keeps exact request
+  matching: omitting ``--display-name`` (or supplying a different title) on
+  plain replay or ``--retry-failed-turn`` is rejected before the independent
+  verifier runs (0 checker invocations), while replaying or retrying with the
+  original explicit ``--display-name`` succeeds.
 """
 
 from __future__ import annotations
@@ -25,8 +25,14 @@ from typing import Any
 
 import pytest
 
-from loopx.control_plane.projects.identity import derive_goal_display_name
-from loopx.control_plane.runtime.public_safety import public_safe_compact_text
+from loopx.cli_commands.start_goal_managed import (
+    _resolve_first_turn_identity,
+    _start_operation_id,
+)
+from loopx.control_plane.projects.identity import (
+    derive_goal_display_name,
+    legacy_derive_goal_display_name,
+)
 from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime
 from tests.test_core_distribution import HOST_SOURCE, VALIDATOR_SOURCE
 
@@ -36,16 +42,25 @@ OBJECTIVE = (
     "Then archive the intermediate artifacts under the shared review folder."
 )
 EXPLICIT_TITLE = "Ops Rotation Handbook"
+LEGACY_CLI_DRIVER = (
+    "import sys, loopx.control_plane.projects.identity as identity, "
+    "loopx.cli_commands.start_goal_managed as managed; "
+    "managed.derive_goal_display_name = identity.legacy_derive_goal_display_name; "
+    "from loopx.cli import main; raise SystemExit(main())"
+)
 
 
 def _old_default_title(objective: str) -> str | None:
     """The pre-#10702 default: a public-safe 132-character raw truncation."""
 
-    return public_safe_compact_text(objective, limit=132)
+    return legacy_derive_goal_display_name(objective)
 
 
-def _run(arguments: list[str], *, expected: int = 0) -> dict[str, Any]:
-    command = [sys.executable, "-m", "loopx.cli", *arguments]
+def _run(
+    arguments: list[str], *, expected: int = 0, legacy_derivation: bool = False,
+) -> dict[str, Any]:
+    entrypoint = ["-c", LEGACY_CLI_DRIVER] if legacy_derivation else ["-m", "loopx.cli"]
+    command = [sys.executable, *entrypoint, *arguments]
     environment = {**os.environ, "LOOPX_USAGE_PING": "0"}
     environment.pop("PYTHONPATH", None)
     result = subprocess.run(command, cwd=REPO_ROOT, env=environment,
@@ -82,7 +97,11 @@ def _restore_checker(checker: Path, source: str) -> None:
 
 
 def _awaiting_recovery_goal(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, display_name: str | None,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    display_name: str | None,
+    legacy_derivation: bool = False,
 ) -> tuple[Path, dict[str, Any], Path, str]:
     """Create a Goal whose first Turn ran and awaits checker recovery."""
 
@@ -93,7 +112,11 @@ def _awaiting_recovery_goal(
         "json.load(sys.stdin)\nwith pathlib.Path('checker-invocations').open('a') as f:f.write('checked\\n')")
     checker = project / "independent-check"
     _restore_checker(checker, checker_source)
-    creation = _run(_start_command(project, checker, display_name=display_name), expected=1)
+    creation = _run(
+        _start_command(project, checker, display_name=display_name),
+        expected=1,
+        legacy_derivation=legacy_derivation,
+    )
     assert creation["validation"]["status"] == "inconclusive", creation
     assert creation["effects"]["host_invoked"] is True
     assert "--retry-failed-turn" in creation["recommended_action"]
@@ -127,13 +150,17 @@ def test_old_default_title_goal_recovers_on_current_version(
     assert derive_goal_display_name(OBJECTIVE) != old_title
 
     project, creation, checker, checker_source = _awaiting_recovery_goal(
-        tmp_path, monkeypatch, display_name=old_title,
+        tmp_path, monkeypatch, display_name=None, legacy_derivation=True,
     )
     registered = json.loads(
         (project / ".loopx/registry.json").read_text(encoding="utf-8")
     )["goals"]
     goal = next(row for row in registered if row["id"] == creation["goal_id"])
     assert goal["display_name"] == old_title
+
+    # Restore the checker upfront so any mistaken execution during replay or
+    # mismatched retry would record an invocation immediately.
+    _restore_checker(checker, checker_source)
 
     # A different explicit title is a different request: rejected before the
     # verifier runs, leaving the checker untouched.
@@ -142,9 +169,15 @@ def test_old_default_title_goal_recovers_on_current_version(
     assert "No matching first Turn" in wrong["error"]
     assert not (project / "checker-invocations").exists()
 
-    # The original request — no --display-name — recovers through the title the
-    # creation record registered, not through today's derivation.
-    _restore_checker(checker, checker_source)
+    # Plain replay of the original unflagged request stays a side-effect-free
+    # replay even after upgrading to concise default derivation.
+    plain = _run(_start_command(project, checker), expected=1)
+    assert plain["replayed"] is True
+    assert all(value is False for value in plain["effects"].values())
+    assert not (project / "checker-invocations").exists()
+
+    # The original request — no --display-name — recovers through the legacy
+    # auto-derived title that creation registered.
     recovered = _run(_start_command(project, checker, retry=True))
     _assert_recovered(project, creation, recovered)
 
@@ -161,22 +194,23 @@ def test_candidate_created_goal_replays_and_recovers(
     goal = next(row for row in registered if row["id"] == creation["goal_id"])
     assert goal["display_name"] == derive_goal_display_name(OBJECTIVE)
 
+    _restore_checker(checker, checker_source)
+
     # Same-version plain replay of the original request stays a no-op.
     plain = _run(_start_command(project, checker), expected=1)
     assert plain["replayed"] is True
     assert all(value is False for value in plain["effects"].values())
     assert not (project / "checker-invocations").exists()
 
-    _restore_checker(checker, checker_source)
     recovered = _run(_start_command(project, checker, retry=True))
     _assert_recovered(project, creation, recovered)
 
 
-def test_explicit_title_goal_recovers_with_the_same_explicit_request(
+def test_explicit_title_goal_rejects_omitted_title_and_recovers_with_exact_request(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     project, creation, checker, checker_source = _awaiting_recovery_goal(
-        tmp_path, monkeypatch, display_name=EXPLICIT_TITLE,
+        tmp_path, monkeypatch, display_name=EXPLICIT_TITLE, legacy_derivation=True,
     )
     registered = json.loads(
         (project / ".loopx/registry.json").read_text(encoding="utf-8")
@@ -184,6 +218,78 @@ def test_explicit_title_goal_recovers_with_the_same_explicit_request(
     goal = next(row for row in registered if row["id"] == creation["goal_id"])
     assert goal["display_name"] == EXPLICIT_TITLE
 
+    # Restore the checker before testing negative cases so any widened title
+    # fallback would invoke the checker and fail the 0-invocation assertion.
     _restore_checker(checker, checker_source)
+
+    omitted_replay = _run(_start_command(project, checker), expected=1)
+    assert "already connected" in omitted_replay["error"]
+    assert not (project / "checker-invocations").exists()
+
+    omitted_retry = _run(_start_command(project, checker, retry=True), expected=1)
+    assert "No matching first Turn" in omitted_retry["error"]
+    assert not (project / "checker-invocations").exists()
+
+    changed_retry = _run(
+        _start_command(project, checker, display_name="A different handbook", retry=True),
+        expected=1,
+    )
+    assert "No matching first Turn" in changed_retry["error"]
+    assert not (project / "checker-invocations").exists()
+    assert (project / "host-invocations").read_text(encoding="utf-8").splitlines() == ["called"]
+
+    plain_exact = _run(_start_command(project, checker, display_name=EXPLICIT_TITLE), expected=1)
+    assert plain_exact["replayed"] is True
+    assert all(value is False for value in plain_exact["effects"].values())
+    assert not (project / "checker-invocations").exists()
+
     recovered = _run(_start_command(project, checker, display_name=EXPLICIT_TITLE, retry=True))
     _assert_recovered(project, creation, recovered)
+
+
+def test_legacy_unregistered_auto_title_recovers_only_for_matching_legacy_identity(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        "loopx.cli_commands.start_goal_managed.legacy_derive_goal_display_name",
+        lambda _objective: None,
+    )
+    identity_fields: dict[str, object] = {
+        "project": "demo-project",
+        "runtime_root": "demo-runtime",
+        "goal_id": "demo-goal",
+        "agent_id": "local-worker",
+        "goal": OBJECTIVE,
+        "adapter": ["adapter-bin"],
+        "validator": ["checker-bin"],
+    }
+    legacy_op_id = _start_operation_id(identity_fields, None)
+    concise_title = derive_goal_display_name(OBJECTIVE)
+    assert concise_title is not None
+
+    resolved_title, resolved_op_id = _resolve_first_turn_identity(
+        explicit_display_name=None,
+        objective=OBJECTIVE,
+        registered_goal={"id": "demo-goal", "creation_operation_id": legacy_op_id},
+        identity_fields=identity_fields,
+    )
+    assert resolved_title is None
+    assert resolved_op_id == legacy_op_id
+
+    # A non-matching operation id (such as an explicit-title or connect-created
+    # record) never adopts the registered record's identity when --display-name
+    # is omitted.
+    explicit_op_id = _start_operation_id(identity_fields, EXPLICIT_TITLE)
+    rejected_title, rejected_op_id = _resolve_first_turn_identity(
+        explicit_display_name=None,
+        objective=OBJECTIVE,
+        registered_goal={
+            "id": "demo-goal",
+            "display_name": EXPLICIT_TITLE,
+            "creation_operation_id": explicit_op_id,
+        },
+        identity_fields=identity_fields,
+    )
+    assert rejected_title == concise_title
+    assert rejected_op_id == _start_operation_id(identity_fields, concise_title)
+    assert rejected_op_id != explicit_op_id
