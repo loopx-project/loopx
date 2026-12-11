@@ -17,6 +17,7 @@ from ..goals.goal_frontier import (
 from ..goals.goal_frontier.semantic_history import (
     latest_autonomous_replan_ack_from_status_payload,
 )
+from ..goals.goal_vision_read_model import parse_vision_todo_delta_entries
 from ..status.autonomous_replan_projection import (
     AUTONOMOUS_RUN_HISTORY_NEUTRAL_CLASSIFICATIONS,
     autonomous_replan_obligation_from_runs,
@@ -162,12 +163,54 @@ def project_replan_writeback_rejection(
         "resolution_mode": obligation.get("resolution_mode"),
         **({"retirement_contract": rejection.semantic_delta["retirement_contract"]}
            if rejection.semantic_delta.get("retirement_contract") else {}),
+        **({"unaccounted_overdue_todo_ids": list(rejection.semantic_delta["unaccounted_overdue_todo_ids"])}
+           if rejection.semantic_delta.get("unaccounted_overdue_todo_ids") else {}),
         "reason_code": rejection.semantic_delta.get("reason_code"),
         "triggers": triggers,
         "next_cli_actions": next_cli_actions,
         **({"context_recovery": dict(context_recovery)} if isinstance(context_recovery, Mapping) else {}),
         **({"capability_guard": dict(capability_guard)} if isinstance(capability_guard, Mapping) else {}),
     }
+
+
+def _obligation_has_periodic_trigger(obligation: Mapping[str, Any] | None) -> bool:
+    if not isinstance(obligation, Mapping):
+        return False
+    triggers = obligation.get("triggers")
+    if not isinstance(triggers, list):
+        return False
+    return any(
+        isinstance(trigger, Mapping)
+        and str(trigger.get("kind") or "").strip() in {"periodic_review_due", "periodic_review"}
+        for trigger in triggers
+    )
+
+
+def _unaccounted_overdue_ready_deferred_todo_ids(
+    hygiene_report: Mapping[str, Any] | None,
+    *,
+    agent_vision: Mapping[str, Any] | None,
+) -> list[str]:
+    if not isinstance(hygiene_report, Mapping):
+        return []
+    findings = hygiene_report.get("findings")
+    if not isinstance(findings, list):
+        return []
+    accounted_todo_ids = {
+        todo_id.strip().lower()
+        for _, todo_id in parse_vision_todo_delta_entries(
+            agent_vision.get("todo_delta") if isinstance(agent_vision, Mapping) else None
+        )
+        if todo_id.strip()
+    }
+    return sorted({
+        todo_id
+        for finding in findings
+        if isinstance(finding, Mapping)
+        and finding.get("finding_code") == "current_agent_overdue_ready_deferred"
+        and (todo_id := str(finding.get("todo_id") or "").strip().lower())
+        and todo_id not in accounted_todo_ids
+    })
 
 
 def _obligation_was_created_by_current_completion(
@@ -369,8 +412,14 @@ def qualify_replan_writeback(
     )
     raw_user_todos = todo_projection.get("user_todos")
     raw_agent_todos = todo_projection.get("agent_todos")
+    backlog_hygiene_out: dict[str, Any] = {}
     user_todos, agent_todos, agent_todo_source_items = select_quota_todo_summaries_with_terminal(
-        raw_user_todos, raw_agent_todos, agent_identity=agent_identity,
+        raw_user_todos,
+        raw_agent_todos,
+        agent_identity=agent_identity,
+        consume_backlog_hygiene=True,
+        backlog_hygiene_out=backlog_hygiene_out,
+        backlog_hygiene_max_findings=512,
     )
     agent_todo_completion_items = (
         [
@@ -519,6 +568,25 @@ def qualify_replan_writeback(
                 "for the completed Todo, then write the terminal vision/path"
             ),
         }
+    if semantic_delta.get("accepted") is True and _obligation_has_periodic_trigger(obligation):
+        unaccounted_overdue_ids = _unaccounted_overdue_ready_deferred_todo_ids(
+            backlog_hygiene_out.get("report"),
+            agent_vision=agent_vision,
+        )
+        if unaccounted_overdue_ids:
+            todo_list = ", ".join(unaccounted_overdue_ids)
+            semantic_delta = {
+                **semantic_delta,
+                "accepted": False,
+                "satisfying_outcomes": [],
+                "reason_code": "overdue_ready_deferred_todos_unaccounted",
+                "unaccounted_overdue_todo_ids": unaccounted_overdue_ids,
+                "reason": (
+                    "periodic replan settlement rejected: current-agent overdue ready "
+                    f"deferred Todo(s) remain unresolved in canonical Todo storage and "
+                    f"unaccounted in agent_vision.todo_delta: {todo_list}"
+                ),
+            }
     return obligation, semantic_delta
 
 

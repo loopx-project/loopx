@@ -8,7 +8,8 @@ from ..goals.goal_vision_policy import COMPLETED_TODO_CHAIN_REPLAN_THRESHOLD
 from ..runtime.time import now_utc
 from .frontier_deadline import todo_summary_frontier_deadline
 from .quota_selection import (
-    _decode_quota_summary_wire, collect_quota_authority_checks,
+    _decode_quota_summary_wire, attach_backlog_hygiene_request,
+    collect_quota_authority_checks, decode_wire_backlog_hygiene,
     project_quota_planning, project_quota_wires_with_head_checks,
 )
 from .summary_item import todo_planning_source_items, todo_summary_source_items
@@ -502,6 +503,9 @@ def select_quota_todo_summaries(
 
 def select_quota_todo_summaries_with_terminal(
     user_source: object, agent_source: object, *, agent_identity: PayloadView | None,
+    consume_backlog_hygiene: bool = False,
+    backlog_hygiene_out: Payload | None = None,
+    backlog_hygiene_max_findings: int | None = None,
 ) -> tuple[Payload | None, Payload | None, list[Payload]]:
     """Read two summaries and complete Agent terminal rows in one transaction.
 
@@ -515,14 +519,19 @@ def select_quota_todo_summaries_with_terminal(
         for role, value in (("user", user_source), ("agent", agent_source))
         if isinstance(value, dict)
     ]
-    requests = [
-        _quota_projection_request(
+    requests: list[Payload] = []
+    for role, value in sources:
+        request = _quota_projection_request(
             value, agent_identity=agent_identity, filter_user_gate_blocks_agent=role == "user",
             consume_display_views=role == "agent",
             display_view_names=["terminal"] if role == "agent" else None,
         )
-        for role, value in sources
-    ]
+        if role == "agent":
+            attach_backlog_hygiene_request(
+                request, consume_backlog_hygiene=consume_backlog_hygiene,
+                max_findings=backlog_hygiene_max_findings,
+            )
+        requests.append(request)
     summaries: dict[str, Payload] = {}
     terminal: list[Payload] = []
     if requests:
@@ -537,6 +546,8 @@ def select_quota_todo_summaries_with_terminal(
                 terminal = _require_dict_list(
                     views["terminal"], error="invalid Agent terminal source rows"
                 )
+                if consume_backlog_hygiene:
+                    decode_wire_backlog_hygiene(wire_dict, backlog_hygiene_out)
     return summaries.get("user"), summaries.get("agent"), terminal
 
 
@@ -563,14 +574,13 @@ def select_quota_todo_contexts(
             available_capabilities=available_capabilities, resolve_capacity=True,
             summary_kind=kind, consume_display_views=role == "agent", include_source_reference=not authority_checks,
         )
-        summary_req = _as_dict(request.get("summary_request"))
+        summary_req = attach_backlog_hygiene_request(
+            request, consume_backlog_hygiene=role == "agent" and consume_backlog_hygiene,
+            hygiene_ack_sources=hygiene_ack_sources,
+        )
         if summary_req is not None:
             summary_req["consume_source_summary"] = role == "user"
             summary_req["consume_vision_wait_basis"] = role == "agent" and consume_vision_wait_basis
-            if role == "agent" and consume_backlog_hygiene:
-                summary_req["consume_backlog_hygiene"] = True
-                if hygiene_ack_sources:
-                    summary_req["backlog_hygiene_ack_sources"] = list(hygiene_ack_sources)
         requests.append(request)
     summaries: dict[str, Payload] = {}
     views: dict[str, list[Payload]] = {"summary": [], "planning": [], "terminal": []}
@@ -601,17 +611,8 @@ def select_quota_todo_contexts(
                     summaries[role] = cast(Payload, _QuotaProjectedSummary(
                         summaries[role], basis, views["terminal"], (agent_identity or {}).get("agent_id"),
                     ))
-                if consume_backlog_hygiene and backlog_hygiene_out is not None:
-                    if wire_dict is None or "todo_backlog_hygiene" not in wire_dict:
-                        raise RuntimeError("invalid prepared quota todo backlog hygiene report")
-                    raw_hygiene = wire_dict["todo_backlog_hygiene"]
-                    hygiene = _as_dict(raw_hygiene)
-                    if raw_hygiene is not None and hygiene is None:
-                        raise RuntimeError("invalid prepared quota todo backlog hygiene report")
-                    digests = wire_dict.get("triaged_backlog_hygiene_digests")
-                    if not isinstance(digests, list) or any(not isinstance(value, str) for value in digests):
-                        raise RuntimeError("invalid prepared quota backlog hygiene digests")
-                    backlog_hygiene_out.update(report=hygiene, triaged_digests=digests)
+                if consume_backlog_hygiene:
+                    decode_wire_backlog_hygiene(wire_dict, backlog_hygiene_out, include_digests=True)
     return summaries.get("user"), summaries.get("agent"), views, user_rows
 
 

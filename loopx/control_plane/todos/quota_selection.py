@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
 from typing import Any, NoReturn, cast
 
 import json
@@ -372,3 +373,41 @@ def project_quota_wires_with_head_checks(
     if not isinstance(wires, list) or len(wires) != len(requests):
         raise RuntimeError(error)
     return cast(list[object], wires)
+
+
+def attach_backlog_hygiene_request(
+    request: dict[str, object], *, consume_backlog_hygiene: bool,
+    hygiene_ack_sources: Sequence[Mapping[str, object]] = (), max_findings: int | None = None,
+) -> dict[str, object] | None:
+    """Attach optional TS backlog hygiene request fields onto one quota summary request."""
+    raw = request.get("summary_request")
+    summary_req = cast(dict[str, object], raw) if isinstance(raw, dict) else None
+    if summary_req is not None and consume_backlog_hygiene:
+        summary_req["consume_backlog_hygiene"] = True
+        if hygiene_ack_sources:
+            summary_req["backlog_hygiene_ack_sources"] = list(hygiene_ack_sources)
+        if max_findings is not None:
+            summary_req["backlog_hygiene_max_findings"] = max_findings
+    return summary_req
+
+
+def decode_wire_backlog_hygiene(
+    wire_dict: Mapping[str, object] | None, out: dict[str, object] | None,
+    *, include_digests: bool = False,
+) -> None:
+    """Decode prepared TS backlog hygiene report and optional digests from one quota wire."""
+    if out is None:
+        return
+    if wire_dict is None or "todo_backlog_hygiene" not in wire_dict:
+        raise RuntimeError("invalid prepared quota todo backlog hygiene report")
+    raw_hygiene = wire_dict["todo_backlog_hygiene"]
+    hygiene = cast(dict[str, object], raw_hygiene) if isinstance(raw_hygiene, dict) else None
+    if raw_hygiene is not None and hygiene is None:
+        raise RuntimeError("invalid prepared quota todo backlog hygiene report")
+    if not include_digests:
+        out["report"] = hygiene
+        return
+    digests = wire_dict.get("triaged_backlog_hygiene_digests")
+    if not isinstance(digests, list) or any(not isinstance(value, str) for value in digests):
+        raise RuntimeError("invalid prepared quota backlog hygiene digests")
+    out.update(report=hygiene, triaged_digests=digests)
