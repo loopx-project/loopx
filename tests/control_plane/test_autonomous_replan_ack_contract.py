@@ -228,12 +228,16 @@ def test_paired_origin_main_behavioral_parity(tmp_path: Path) -> None:
     assert ack_mod.latest_monitor_replan_frontier_identity(poll_runs, agent_id=AGENT_ID, watch_todo_ids=["todo-1"]) == base.latest_monitor_replan_frontier_identity(poll_runs, agent_id=AGENT_ID, watch_todo_ids=["todo-1"]) == "watch-1"
     assert ack_mod.latest_monitor_replan_frontier_identity(poll_runs, agent_id=AGENT_ID, watch_todo_ids=["todo-1", "todo-2"]) is None
 
-    # Projection lookback window parity (legacy expires at 20, checkpoint stays visible, neutral ignored)
-    neutral: list[dict[str, object]] = [{"classification": "quota_slot_spent", "agent_id": AGENT_ID}] * 25
-    material: list[dict[str, object]] = [{"classification": f"step_{i}", "agent_id": AGENT_ID} for i in range(20)]
+    # Projection lookback window parity (legacy expires at window=6, checkpoint stays visible, neutral ignored)
+    window = ack_mod.AUTONOMOUS_REPLAN_ACK_MATERIAL_RUN_WINDOW
+    assert window == base.AUTONOMOUS_REPLAN_ACK_MATERIAL_RUN_WINDOW == 6
+    neutral: list[dict[str, object]] = [{"classification": "quota_slot_spent", "agent_id": AGENT_ID}] * (window * 2)
+    below_window: list[dict[str, object]] = [{"classification": f"step_{i}", "agent_id": AGENT_ID} for i in range(window - 1)]
+    material: list[dict[str, object]] = [{"classification": f"step_{i}", "agent_id": AGENT_ID} for i in range(window)]
     legacy_run = {**_sample_run(7), "autonomous_replan_ack": _sample_ack(checkpoints=False)}
     for hist in (
         [*neutral, legacy_run],
+        [*below_window, legacy_run],
         [*material, legacy_run],
         [*material, _sample_run(8)],
         [_sample_run(9)],
@@ -339,3 +343,206 @@ def test_settlement_qualification_and_malformed_inputs(monkeypatch: pytest.Monke
     assert ack_mod.watch_lane_continuation_todo_ids({"auto_evidence": "not-a-list"}) == []
     assert ack_mod.latest_monitor_replan_frontier_identity([{"agent_id": AGENT_ID, "classification": "quota_monitor_poll", "monitor_target": "bad"}], agent_id=AGENT_ID) is None
     assert ack_mod.autonomous_replan_ack_matches_frontier(_sample_ack(), {"frontier_identity": "f-1", "triggers": "bad"}) is True
+
+
+def test_large_index_history_projects_minimal_ack_candidates_and_snapshot_fallback(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tests.control_plane.canonical_authority_fixture import initialize_canonical_authority
+
+    from loopx.control_plane import effect_runtime
+    from loopx.control_plane.coordination.authority_source_capture import (
+        build_todo_runtime_shadow_projection,
+    )
+    from loopx.control_plane.quota.effect_program import ReceiptBoundReplayPhase
+    from loopx.control_plane.quota.live_decision_contracts import ReceiptBoundGuardKwargs
+    from loopx.control_plane.quota.live_decision_replan import prepare_live_decision_status_payload
+    from loopx.rollout_event_log import build_rollout_event
+
+    project = tmp_path / "project"
+    runtime = tmp_path / "runtime"
+    project.mkdir()
+    state = project / "ACTIVE_GOAL_STATE.md"
+    state.write_text("---\nstatus: active\n---\n\n# Goal\n", encoding="utf-8")
+
+    ref_a = {"goal_id": GOAL_ID, "goal_instance_id": GINST_A}
+    idx_dir = runtime / "goals" / GOAL_ID / "runs"
+    idx_dir.mkdir(parents=True)
+    index_path = idx_dir / "index.jsonl"
+
+    early_ack = _sample_ack(todo_source={"provider": "ack-src"})
+    early_delta = early_ack["semantic_delta"]
+    assert isinstance(early_delta, dict)
+    early_delta["extra_large_note"] = "s" * 1024
+
+    early_ack_row: dict[str, object] = {
+        **_sample_run(5, goal_ref=ref_a),
+        "generated_at": "2026-08-19T00:05:00Z",
+        "todo_id": "todo-5",
+        "settlement_identity": {"todo_id": "todo-5", "effect_id": "eff-5"},
+        "agent_vision": {
+            "path_delta": {"outcome": "replan", "unrelated_blob": "v" * 2048},
+            "unrelated_section": "u" * 2048,
+        },
+        "autonomous_replan_ack": early_ack,
+        "delivery_outcome": {"blob": "d" * 2048},
+        "progress_observation": {"blob": "p" * 2048},
+    }
+
+    filler_blob = "m" * 2400
+    with index_path.open("w", encoding="utf-8") as handle:
+        for index in range(4000):
+            if index == 5:
+                handle.write(json.dumps(early_ack_row) + "\n")
+                continue
+            day = 1 + (index // 1440)
+            minute_of_day = index % 1440
+            hour = minute_of_day // 60
+            minute = minute_of_day % 60
+            row = {
+                "goal_id": GOAL_ID,
+                "agent_id": AGENT_ID,
+                "goal_ref": ref_a,
+                "turn_instance_id": f"turn:{index}",
+                "generated_at": f"2026-08-{day:02d}T{hour:02d}:{minute:02d}:00Z",
+                "classification": "bounded_progress",
+                "delivery_outcome": {"raw_receipt": filler_blob},
+            }
+            handle.write(json.dumps(row) + "\n")
+
+    assert index_path.stat().st_size > 9 * 1024 * 1024
+
+    events = [
+        build_rollout_event(
+            goal_id=GOAL_ID,
+            event_kind="quota_should_run",
+            goal_ref=ref_a,
+            agent_id=AGENT_ID,
+            run_id="guard-1",
+            recorded_at="2026-08-19T12:00:00Z",
+        ),
+        build_rollout_event(
+            goal_id=GOAL_ID,
+            event_kind="refresh_state",
+            goal_ref=ref_a,
+            agent_id=AGENT_ID,
+            run_id="turn:5",
+            todo_id="todo-5",
+            recorded_at="2026-08-19T12:00:01Z",
+            details={
+                "autonomous_replan_recorded": True,
+                "replan_obligation_id": None,
+                "settlement_effect_id": "eff-5",
+            },
+        ),
+    ]
+    (runtime / "goals" / GOAL_ID / "rollout-event-log.jsonl").write_text(
+        "".join(json.dumps(event) + "\n" for event in events),
+        encoding="utf-8",
+    )
+
+    observed_wire_sizes: list[int] = []
+    real_projection = ack_mod.effect_runtime_projection_result
+
+    def spy_projection(method: str, params: Mapping[str, object]) -> object:
+        if params.get("operation") == "candidates_for_obligation":
+            encoded = json.dumps(params).encode("utf-8")
+            observed_wire_sizes.append(len(encoded))
+            runs = params.get("newest_first_runs")
+            assert isinstance(runs, Sequence) and len(runs) == 4000
+            for item in runs:
+                assert isinstance(item, Mapping)
+                assert "delivery_outcome" not in item
+                assert "progress_observation" not in item
+        return real_projection(method, params)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(ack_mod, "effect_runtime_projection_result", spy_projection)
+        loaded = ack_mod.load_receipt_replan_ack_candidates(
+            runtime,
+            goal_id=GOAL_ID,
+            agent_id=AGENT_ID,
+            obligation_id=OBLIGATION_ID,
+            guard_recorded_at="2026-08-19T12:00:00Z",
+            guard_turn_instance_id="guard-1",
+            goal_ref=ref_a,
+        )
+    assert len(loaded) == 1
+    assert observed_wire_sizes and max(observed_wire_sizes) < 1024 * 1024
+    expected_compact = ack_mod.compact_autonomous_replan_ack(early_ack_row)
+    assert expected_compact is not None
+    for key, value in expected_compact.items():
+        assert loaded[0][key] == value
+    assert loaded[0]["writeback_follows_admission"] is True
+
+    registry_path = tmp_path / "registry.json"
+    registry_path.write_text(
+        json.dumps(
+            {
+                "common_runtime_root": str(runtime),
+                "goals": [
+                    {
+                        "id": GOAL_ID,
+                        "status": "active",
+                        "repo": str(project),
+                        "state_file": state.name,
+                        "domain": "synthetic-replan",
+                        "goal_instance_id": GINST_A,
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    initialize_canonical_authority(
+        runtime,
+        GOAL_ID,
+        build_todo_runtime_shadow_projection(
+            goal_id=GOAL_ID, todos=[], handoff_mode="soft_claim", leases=[],
+        ),
+        state_path=state,
+        provider="file",
+    )
+    guard_kwargs: ReceiptBoundGuardKwargs = {
+        "receipt_bound_replan_guard_scoped": True,
+        "receipt_bound_replan_execution_pending": False,
+        "receipt_bound_guard_recorded_at": "2026-08-19T12:00:00Z",
+        "receipt_bound_guard_turn_instance_id": "guard-1",
+        "receipt_bound_replan_review": None,
+        "receipt_bound_successor_replan": False,
+    }
+    prepared, _ = prepare_live_decision_status_payload(
+        {"attention_queue": {"items": []}, "run_history": {"goals": []}},
+        goal_id=GOAL_ID,
+        agent_id=AGENT_ID,
+        goal_ref=ref_a,
+        registered_goal={"id": GOAL_ID, "goal_instance_id": GINST_A},
+        registry_path=registry_path,
+        runtime_root=runtime,
+        guard_kwargs=guard_kwargs,
+        admission_event_id=None,
+        receipt_bound_replay_phase=ReceiptBoundReplayPhase.OPEN,
+        receipt_bound_todo_id=None,
+        requested_action_todo_id=None,
+        retained_action_selection_todo_id=None,
+        receipt_bound_replan_obligation_id=OBLIGATION_ID,
+        progress_review_context_reader=None,
+    )
+    assert prepared["receipt_bound_replan_ack_candidates"] == loaded
+
+    # Belt-and-suspenders: >8 MiB projected payloads still succeed via local snapshot transport.
+    assert "work_item.autonomous_replan_ack.evaluate" in effect_runtime.LOCAL_SNAPSHOT_METHODS
+    oversized_ack = _sample_ack()
+    oversized_delta = oversized_ack["semantic_delta"]
+    assert isinstance(oversized_delta, dict)
+    oversized_delta["reason"] = "r" * (effect_runtime.MAX_REQUEST_BYTES + 4096)
+    oversized_row = {**_sample_run(6), "autonomous_replan_ack": oversized_ack}
+    oversized_candidates = ack_mod.autonomous_replan_ack_candidates_for_obligation(
+        [oversized_row],
+        goal_id=GOAL_ID,
+        agent_id=AGENT_ID,
+        obligation_id=OBLIGATION_ID,
+    )
+    assert len(oversized_candidates) == 1
+    assert oversized_candidates[0]["turn_instance_id"] == "turn:6"

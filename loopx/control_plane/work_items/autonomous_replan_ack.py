@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import NamedTuple, cast
 
 from ..effect_runtime import (
-    effect_runtime_result as _ts_ack_runtime,
+    effect_runtime_projection_result as effect_runtime_projection_result,
     effect_runtime_result as effect_runtime_result,
 )
 from ..goals.goal_vision_policy import DEFAULT_EFFECTIVE_TURN_REPLAN_THRESHOLD
@@ -35,6 +35,22 @@ AUTONOMOUS_REPLAN_ACK_RECOVERY_CANDIDATE_LIMIT = 8
 AUTONOMOUS_REPLAN_PERIODIC_LOOKBACK = AUTONOMOUS_REPLAN_ACK_MATERIAL_RUN_WINDOW * 3
 
 _ACK_POLICY_HANDLER = "work_item.autonomous_replan_ack.evaluate"
+_COMPACT_SEMANTIC_DELTA_FIELDS = (
+    "schema_version",
+    "accepted",
+    "outcomes",
+    "satisfying_outcomes",
+    "required_any_of",
+    "trigger_kinds",
+    "trigger_checkpoints",
+    "obligation_id",
+    "successor_todo_id",
+    "successor_origin_obligation_id",
+    "successor_binding",
+    "observation_fingerprint",
+    "reason",
+)
+_MAX_COMPACT_AUTO_EVIDENCE = 6
 
 
 class SettlementHistoryQualification(NamedTuple):
@@ -53,10 +69,108 @@ def _to_plain_json(value: object) -> object:
 
 
 def _evaluate_ts_ack(request: AckObject) -> AckObject:
-    result = _ts_ack_runtime(_ACK_POLICY_HANDLER, request)
+    result = effect_runtime_projection_result(_ACK_POLICY_HANDLER, request)
     if not isinstance(result, Mapping):
         raise RuntimeError("TypeScript autonomous_replan_ack result must be an object")
     return dict(result)
+
+
+def _project_compact_ack(raw_ack: AckMapping) -> AckObject:
+    projected: AckObject = {}
+    for key in ("schema_version", "recorded", "source", "frontier_identity"):
+        if key in raw_ack:
+            projected[key] = _to_plain_json(raw_ack[key])
+    if "todo_source" in raw_ack:
+        raw_source = raw_ack["todo_source"]
+        projected["todo_source"] = (
+            _to_plain_json(raw_source) if isinstance(raw_source, Mapping) else None
+        )
+    if "semantic_delta" in raw_ack:
+        raw_delta = raw_ack["semantic_delta"]
+        if isinstance(raw_delta, Mapping):
+            projected["semantic_delta"] = {
+                key: _to_plain_json(raw_delta[key])
+                for key in _COMPACT_SEMANTIC_DELTA_FIELDS
+                if key in raw_delta
+            }
+        else:
+            projected["semantic_delta"] = _to_plain_json(raw_delta)
+    if "delta_contract" in raw_ack:
+        raw_dc = raw_ack["delta_contract"]
+        if isinstance(raw_dc, Mapping):
+            proj_dc: AckObject = {}
+            for key in ("schema_version", "delta_present", "delta_kinds"):
+                if key in raw_dc:
+                    proj_dc[key] = _to_plain_json(raw_dc[key])
+            if "auto_evidence" in raw_dc:
+                raw_ev = raw_dc["auto_evidence"]
+                if isinstance(raw_ev, (list, tuple)):
+                    proj_dc["auto_evidence"] = [
+                        _to_plain_json(item)
+                        for item in raw_ev
+                        if isinstance(item, Mapping)
+                    ][:_MAX_COMPACT_AUTO_EVIDENCE]
+                else:
+                    proj_dc["auto_evidence"] = _to_plain_json(raw_ev)
+            projected["delta_contract"] = proj_dc
+        else:
+            projected["delta_contract"] = _to_plain_json(raw_dc)
+    return projected
+
+
+def _project_ack_run(
+    run: object,
+    *,
+    include_classification: bool = False,
+) -> object:
+    if not isinstance(run, Mapping):
+        return _to_plain_json(run)
+    projected: AckObject = {}
+    for key in ("goal_id", "agent_id", "turn_instance_id", "generated_at"):
+        if key in run:
+            projected[key] = _to_plain_json(run[key])
+    if include_classification and "classification" in run:
+        projected["classification"] = _to_plain_json(run["classification"])
+    if "todo_source" in run:
+        raw_source = run["todo_source"]
+        projected["todo_source"] = (
+            _to_plain_json(raw_source) if isinstance(raw_source, Mapping) else None
+        )
+    raw_vision = run.get("agent_vision")
+    if isinstance(raw_vision, Mapping):
+        path_delta = raw_vision.get("path_delta")
+        if isinstance(path_delta, Mapping) and "outcome" in path_delta:
+            projected["agent_vision"] = {
+                "path_delta": {"outcome": _to_plain_json(path_delta["outcome"])}
+            }
+    if "autonomous_replan_ack" in run:
+        raw_ack = run["autonomous_replan_ack"]
+        projected["autonomous_replan_ack"] = (
+            _project_compact_ack(raw_ack)
+            if isinstance(raw_ack, Mapping)
+            else _to_plain_json(raw_ack)
+        )
+    return projected
+
+
+def _project_monitor_run(run: object) -> object:
+    if not isinstance(run, Mapping):
+        return _to_plain_json(run)
+    projected: AckObject = {}
+    for key in ("agent_id", "classification"):
+        if key in run:
+            projected[key] = _to_plain_json(run[key])
+    if "monitor_target" in run:
+        target = run["monitor_target"]
+        if isinstance(target, Mapping):
+            projected["monitor_target"] = {
+                key: _to_plain_json(target[key])
+                for key in ("agent_id", "monitor_mode", "target_id", "frontier_identity")
+                if key in target
+            }
+        else:
+            projected["monitor_target"] = _to_plain_json(target)
+    return projected
 
 
 def _accepted_semantic_delta(ack: object) -> AckMapping | None:
@@ -149,7 +263,7 @@ def watch_lane_continuation_todo_ids(
 
 
 def compact_autonomous_replan_ack(run: AckMapping | None) -> AckObject | None:
-    result = _evaluate_ts_ack({"operation": "compact_ack", "run": _to_plain_json(run)})
+    result = _evaluate_ts_ack({"operation": "compact_ack", "run": _project_ack_run(run)})
     ack = result.get("ack")
     return dict(ack) if isinstance(ack, Mapping) else None
 
@@ -166,7 +280,7 @@ def autonomous_replan_ack_candidates_for_obligation(
     result = _evaluate_ts_ack(
         {
             "operation": "candidates_for_obligation",
-            "newest_first_runs": [_to_plain_json(run) for run in (newest_first_runs or ())],
+            "newest_first_runs": [_project_ack_run(run) for run in (newest_first_runs or ())],
             "goal_id": goal_id,
             "agent_id": agent_id,
             "obligation_id": obligation_id,
@@ -244,7 +358,7 @@ def latest_blocked_successor_frontier_identity(
     result = _evaluate_ts_ack(
         {
             "operation": "latest_monitor_frontier_identity",
-            "latest_runs": [_to_plain_json(run) for run in (latest_runs or ())],
+            "latest_runs": [_project_monitor_run(run) for run in (latest_runs or ())],
             "agent_id": agent_id,
             "include_generic_watch": False,
             "watch_todo_ids": [],
@@ -264,7 +378,7 @@ def latest_monitor_replan_frontier_identity(
     result = _evaluate_ts_ack(
         {
             "operation": "latest_monitor_frontier_identity",
-            "latest_runs": [_to_plain_json(run) for run in (latest_runs or ())],
+            "latest_runs": [_project_monitor_run(run) for run in (latest_runs or ())],
             "agent_id": agent_id,
             "include_generic_watch": True,
             "watch_todo_ids": list(watch_todo_ids or ()),
@@ -312,7 +426,10 @@ def latest_autonomous_replan_ack_for_projection(
     result = _evaluate_ts_ack(
         {
             "operation": "latest_for_projection",
-            "latest_runs": [_to_plain_json(run) for run in (latest_runs or ())],
+            "latest_runs": [
+                _project_ack_run(run, include_classification=True)
+                for run in (latest_runs or ())
+            ],
             "neutral_classifications": sorted(neutral_classifications),
         }
     )
