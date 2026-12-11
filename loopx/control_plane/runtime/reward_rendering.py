@@ -6,7 +6,12 @@ from collections.abc import Iterable, Mapping, Sequence
 from datetime import datetime, timezone
 
 from ...public_safe_text import TEXT_OWNER_CATEGORIES, classify_private_text
-from ..effect_runtime import effect_runtime_result
+from ..effect_runtime import (
+    EffectRuntimeIOError,
+    EffectRuntimeLockTimeout,
+    EffectRuntimeStartupError,
+    effect_runtime_result,
+)
 from .run_compaction import HUMAN_REWARD_LESSON_STRUCTURED_SCOPE_FIELDS
 
 REWARD_VALUES = {"positive", "negative", "mixed", "neutral"}
@@ -223,6 +228,7 @@ def update_frontmatter_timestamp(text: str, updated_at: str) -> str:
     result = effect_runtime_result(
         "runtime.reward_rendering.update_frontmatter_timestamp",
         {"text": text, "updated_at": updated_at},
+        large_local_snapshot=True,
     )
     return str(result)
 
@@ -236,6 +242,7 @@ def insert_progress_ledger_entry(
     result = effect_runtime_result(
         "runtime.reward_rendering.insert_progress_ledger_entry",
         {"text": text, "entry": entry, "updated_at": updated_at},
+        large_local_snapshot=True,
     )
     if not isinstance(result, Mapping):
         return text, False
@@ -269,10 +276,30 @@ def describe_run_overlay_effect(
     return str(result)
 
 
+def _render_host_fallback_markdown(payload: Mapping[str, object], exc: Exception) -> str:
+    lines = [
+        "# LoopX Human Reward",
+        "",
+        f"- ok: `{payload.get('ok')}`",
+        f"- goal: `{payload.get('goal_id')}`",
+        f"- index: `{payload.get('index_path')}`",
+        f"- appended: `{payload.get('appended')}`",
+        f"- dry_run: `{payload.get('dry_run')}`",
+    ]
+    if payload.get("error"):
+        lines.append(f"- error: {payload['error']}")
+    lines.extend(["", "## Host Render Diagnostic", f"- runtime_fallback_error: {type(exc).__name__}: {exc}"])
+    return "\n".join(lines)
+
+
 def render_reward_markdown(payload: Mapping[str, object]) -> str:
     """Render a compact Markdown report for ``loopx reward``."""
-    result = effect_runtime_result(
-        "runtime.reward_rendering.render_reward_markdown",
-        {"payload": _plain_json(payload)},
-    )
+    try:
+        result = effect_runtime_result(
+            "runtime.reward_rendering.render_reward_markdown",
+            {"payload": _plain_json(payload)},
+            large_local_snapshot=True,
+        )
+    except (EffectRuntimeStartupError, EffectRuntimeIOError, EffectRuntimeLockTimeout) as exc:
+        return _render_host_fallback_markdown(payload, exc)
     return str(result)

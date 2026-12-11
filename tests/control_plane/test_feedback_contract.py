@@ -314,3 +314,73 @@ def test_append_human_reward_error_boundaries_and_patched_loader(
             actor_kind="owner",
             write_active_state_summary=True,
         )
+
+
+def test_append_human_reward_handles_over_8mib_active_state_summary(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    runtime = tmp_path / "runtime"
+    project = tmp_path / "project"
+    project.mkdir()
+    ledger_row = "- 2026-10-01T00:00:00Z | owner decision=continue | reward=positive | reason=" + ("x" * 480)
+    (project / "ACTIVE.md").write_text(
+        "---\nupdated_at: 2026-10-01T00:00:00Z\n---\n\n## Progress Ledger\n"
+        + (ledger_row + "\n") * 19300,
+        encoding="utf-8",
+    )
+    assert (project / "ACTIVE.md").stat().st_size > 8 * 1024 * 1024
+    registry_path = project / ".loopx" / "registry.json"
+    registry_path.parent.mkdir()
+    registry_path.write_text(
+        json.dumps({"common_runtime_root": str(runtime), "goals": [{"id": "g-large", "repo": str(project), "state_file": "ACTIVE.md"}]}),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(
+        feedback,
+        "load_index",
+        lambda _path: ([{"generated_at": "2026-10-01T00:00:00Z", "classification": "c1", "json_path": "r.json", "markdown_path": "r.md"}], 1),
+    )
+    for write_summary in (True, False):
+        result = feedback.append_human_reward(
+            registry_path=registry_path,
+            runtime_root_override=None,
+            goal_id="g-large",
+            run_generated_at="2026-10-01T00:00:00Z",
+            reward={"recorded_at": "2026-10-01T01:00:00Z", "decision": "continue", "reward": "positive", "reason_summary": "Large state preview"},
+            dry_run=True,
+            write_active_state_summary=write_summary,
+        )
+        assert result["ok"] is True
+        assert result["active_state_update"]["would_write"] is write_summary
+
+
+def test_reward_cli_missing_run_markdown_preserves_error_on_runtime_startup_failure(tmp_path: Path) -> None:
+    import os
+    import subprocess
+    import sys
+
+    fake_node = tmp_path / "fake-node"
+    fake_node.write_text('#!/bin/sh\nif [ "$1" = "--version" ]; then echo "v24.21.0"; exit 0; fi\nexit 1\n', encoding="utf-8")
+    fake_node.chmod(0o755)
+    project = tmp_path / "project"
+    project.mkdir()
+    runtime = tmp_path / "runtime"
+    index_dir = runtime / "goals" / "g-miss" / "runs"
+    index_dir.mkdir(parents=True)
+    (index_dir / "index.jsonl").write_text(
+        json.dumps({"generated_at": "2026-10-01T00:00:00Z", "classification": "c1"}) + "\n",
+        encoding="utf-8",
+    )
+    registry_path = project / ".loopx" / "registry.json"
+    registry_path.parent.mkdir()
+    registry_path.write_text(json.dumps({"common_runtime_root": str(runtime), "goals": [{"id": "g-miss", "repo": str(project)}]}), encoding="utf-8")
+    env = {**os.environ, "LOOPX_NODE_BIN": str(fake_node), "TMPDIR": str(tmp_path)}
+    for fmt in ("markdown", "json"):
+        proc = subprocess.run(
+            [sys.executable, "-m", "loopx.cli", "--registry", str(registry_path), "--runtime-root", str(runtime), "--format", fmt,
+             "reward", "--goal-id", "g-miss", "--actor-kind", "owner", "--run-generated-at", "missing", "--decision", "hold", "--reward", "neutral", "--reason-summary", "check"],
+            env=env, text=True, capture_output=True, check=False,
+        )
+        assert proc.returncode == 1, proc.stderr
+        assert "run not found for generated_at" in proc.stdout, (fmt, proc.stdout, proc.stderr)
