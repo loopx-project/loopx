@@ -1233,6 +1233,8 @@ export const zh = {
   'agentLogin.noModels': '仍未获取到可用模型，请检查原生客户端后重试。',
   'agentInstall.missing': (name: string) => `此主机找不到 ${name}`,
   'agentInstall.history': '仍可查看历史。安装 CLI 后可继续对话。',
+  'agentInstall.externalAppDriven': (name: string) => `由外部 Antigravity App 驱动，当前视图实时同步历史；若需在 Workbench 内直接回复，安装 ${name} CLI 后即可接管。`,
+  'agentInstall.externalAppPlaceholder': (name: string) => `当前由外部 Antigravity App 驱动（实时同步历史）；安装 ${name} CLI 后可在此直接发送`,
   'agentInstall.prepared': '安装指令已填入草稿，发送前可检查。',
   'agentInstall.noAgent': '此主机没有可用 Agent。复制命令到该主机的终端运行。',
   'agentInstall.fill': '填入对话框',

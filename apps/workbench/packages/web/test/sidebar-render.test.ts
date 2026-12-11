@@ -27,39 +27,42 @@ test('the sidebar keeps mutually exclusive segment tabs, active-only 10px ∞ Lo
       threads: [thread('Plain conversation'), thread('Goal conversation', true)], external: [extLoop], agents: [], sections: [], selectedId: null,
       needsYouGoals: new Set(['goal']), onSelect() {}, onNew() {}, onNewIn() {}, onThreadMenu() {}, onSectionMenu() {}, onNewSection() {}, onOpenSettings() {},
     }));
-    assert.match(html, /Plain conversation/, 'Chat tab shows ordinary conversations');
-    assert.doesNotMatch(html, /Goal conversation/, 'Chat tab excludes loop conversations so they do not appear in both tabs');
-    assert.doesNotMatch(html, /External loop/, 'Chat tab excludes external loop conversations');
+    // Default active tab is loop (first column) and legacy kindFilter="all" normalizes to loop.
+    assert.match(html, /data-testid="sidebar-segment"/, 'top segmented tab bar is rendered');
+    assert.ok(html.indexOf('data-testid="sidebar-seg-loop"') < html.indexOf('data-testid="sidebar-seg-chat"'), 'loop occupies the first column before Chat');
+    assert.match(html, /data-testid="sidebar-seg-loop"[^>]*aria-pressed="true"/);
+    assert.match(html, /data-testid="sidebar-seg-chat"[^>]*aria-pressed="false"/);
+    assert.match(html, /Goal conversation/, 'loop tab shows loop conversations by default');
+    assert.match(html, /External loop/, 'loop tab shows external loop conversations by default');
+    assert.doesNotMatch(html, /Plain conversation/, 'loop tab excludes ordinary conversations');
+    assert.match(html, /class="thread-row-loop is-waiting"[^>]*><svg width="10" height="10"/, 'waiting Loop row shows a compact 10px ∞ mark');
+    assert.match(html, /class="thread-row-dot is-idle"[^>]*><\/span><span class="thread-title">External loop/, 'idle Loop row stays a quiet 6px dot instead of repeating ∞');
     // The list is by time by default: day labels, no folder headings.
     assert.match(html, /<nav class="thread-groups activity"/, 'the default list is by time, not by folder');
     assert.doesNotMatch(html, /group-name/, 'the time list has no folder or section headings');
     assert.match(html, /data-testid="sidebar-order-btn"[^>]*aria-pressed="true"/, 'the order button sits beside search, pressed in while the list is by time');
-    // The switch is the bell it always was, in both orders; its red dot still alerts for a Goal waiting on the person even while viewing Chat.
     assert.match(html, /data-testid="sidebar-order-btn"[^>]*>[\s\S]*?M6\.5 16\.5v-5\.6a5\.5 5\.5 0 0111 0v5\.6/, 'the order button is the bell, as it always was');
     assert.match(html, /data-testid="sidebar-order-btn"[\s\S]*?<span class="bell-dot"/, 'the bell shows its dot while something waits on the person');
     assert.doesNotMatch(html, /data-testid="sidebar-order-btn"[\s\S]{0,600}?M12 3\.5l1\.6 2\.3/, 'the order button is not a folder or a clock');
-    assert.match(html, /data-testid="sidebar-segment"/, 'top segmented tab bar is rendered');
-    assert.match(html, /data-testid="sidebar-seg-chat"[^>]*aria-pressed="true"/);
-    assert.match(html, /data-testid="sidebar-seg-loop"[^>]*aria-pressed="false"/);
     assert.doesNotMatch(html, /sidebar-filter-all|sidebar-filter-loop|sidebar-filter-steward/, 'workspace strip does not inline Loop or Steward chips');
     assert.equal((html.match(/data-testid="loop-cycle-icon"/g) ?? []).length, 1, 'Sidebar renders orbital infinity icon only once in the top-left brand');
     assert.match(html, /brand-orbital[\s\S]*data-loop-cycle-state="idle"/);
-    assert.match(html, /class="thread-row-dot is-idle"[^>]*><\/span><span class="thread-title">Plain conversation/, 'ordinary row keeps its 6px dot');
 
-    Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: { getItem(key: string) { return key.endsWith('.kindFilter') ? 'main' : key.endsWith('.activity') ? '1' : null; } } });
-    const loopTabHtml = renderToStaticMarkup(createElement(Sidebar, {
+    Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: { getItem(key: string) { return key.endsWith('.kindFilter') ? 'ordinary' : key.endsWith('.activity') ? '1' : null; } } });
+    const chatTabHtml = renderToStaticMarkup(createElement(Sidebar, {
       threads: [thread('Plain conversation'), thread('Goal conversation', true)], external: [extLoop], agents: [], sections: [], selectedId: null,
       needsYouGoals: new Set(['goal']), onSelect() {}, onNew() {}, onNewIn() {}, onThreadMenu() {}, onSectionMenu() {}, onNewSection() {}, onOpenSettings() {},
     }));
-    assert.match(loopTabHtml, /data-testid="sidebar-seg-chat"[^>]*aria-pressed="false"/);
-    assert.match(loopTabHtml, /data-testid="sidebar-seg-loop"[^>]*aria-pressed="true"/);
-    assert.match(loopTabHtml, /Goal conversation/, 'loop tab shows loop conversations');
-    assert.match(loopTabHtml, /External loop/, 'loop tab shows external loop conversations');
-    assert.doesNotMatch(loopTabHtml, /Plain conversation/, 'loop tab excludes ordinary conversations');
-    assert.match(loopTabHtml, /class="thread-row-loop is-waiting"[^>]*><svg width="10" height="10"/, 'waiting Loop row shows a compact 10px ∞ mark');
-    assert.match(loopTabHtml, /class="thread-row-dot is-idle"[^>]*><\/span><span class="thread-title">External loop/, 'idle Loop row stays a quiet 6px dot instead of repeating ∞');
+    assert.match(chatTabHtml, /data-testid="sidebar-seg-chat"[^>]*aria-pressed="true"/);
+    assert.match(chatTabHtml, /data-testid="sidebar-seg-loop"[^>]*aria-pressed="false"/);
+    assert.match(chatTabHtml, /Plain conversation/, 'Chat tab shows ordinary conversations');
+    assert.doesNotMatch(chatTabHtml, /Goal conversation/, 'Chat tab excludes loop conversations so they do not appear in both tabs');
+    assert.doesNotMatch(chatTabHtml, /External loop/, 'Chat tab excludes external loop conversations');
+    assert.match(chatTabHtml, /class="thread-row-dot is-idle"[^>]*><\/span><span class="thread-title">Plain conversation/, 'ordinary row keeps its 6px dot');
+    // The bell red dot still alerts for a Goal waiting on the person even while viewing Chat.
+    assert.match(chatTabHtml, /data-testid="sidebar-order-btn"[\s\S]*?<span class="bell-dot"/, 'the bell keeps its dot on Chat tab');
 
-    Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: { getItem(key: string) { return key.endsWith('.loopx') || key.endsWith('.activity') ? '1' : null; } } });
+    Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: { getItem(key: string) { return key.endsWith('.kindFilter') ? 'ordinary' : key.endsWith('.loopx') || key.endsWith('.activity') ? '1' : null; } } });
     assert.match(html, new RegExp(t('sidebar.search')));
     assert.match(html, /data-testid="sidebar-settings-btn"[^>]*aria-label="[^"]*"[\s\S]*?M12 3\.5l1\.6 2\.3/, 'sidebar footer renders the gear icon for settings, as it always did');
     assert.doesNotMatch(html, /<line x1="4" y1="8\.5"/, 'sidebar footer does not render the sliders icon');
@@ -73,8 +76,14 @@ test('the sidebar keeps mutually exclusive segment tabs, active-only 10px ∞ Lo
     }));
     assert.equal((runningHtml.match(/data-testid="loop-cycle-icon"/g) ?? []).length, 1);
     assert.match(runningHtml, /brand-orbital[\s\S]*data-loop-cycle-state="running"/);
-    assert.match(runningHtml, /class="thread-row-loop is-running"[^>]*><svg width="10" height="10"/);
+    Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: { getItem(key: string) { return key.endsWith('.loopx') || key.endsWith('.activity') ? '1' : null; } } });
+    const runningLoopHtml = renderToStaticMarkup(createElement(Sidebar, {
+      threads: [thread('Running loop', true, 'running')], agents: [], sections: [], selectedId: null,
+      needsYouGoals: new Set<string>(), onSelect() {}, onNew() {}, onNewIn() {}, onThreadMenu() {}, onSectionMenu() {}, onNewSection() {}, onOpenSettings() {},
+    }));
+    assert.match(runningLoopHtml, /class="thread-row-loop is-running"[^>]*><svg width="10" height="10"/);
 
+    Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: { getItem(key: string) { return key.endsWith('.kindFilter') ? 'ordinary' : key.endsWith('.activity') ? '1' : null; } } });
     const parent = thread('Parent thread');
     const forkChild = thread('Fork branch', false, 'running');
     const teamChild = thread('Team member', false, 'running');
@@ -97,7 +106,7 @@ test('the sidebar keeps mutually exclusive segment tabs, active-only 10px ∞ Lo
 
 test('the workspace strip stays one row: All, a few real projects, one overflow button, and no decorative dots', () => {
   const storage = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
-  Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: { getItem(key: string) { return key.endsWith('.loopx') || key.endsWith('.activity') ? '1' : null; } } });
+  Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: { getItem(key: string) { return key.endsWith('.kindFilter') ? 'ordinary' : key.endsWith('.loopx') || key.endsWith('.activity') ? '1' : null; } } });
   try {
     // Sixteen folders the way a real machine collects them: real repos, per-task worktrees, hidden
     // settings folders, temp folders and hash-named ones.
@@ -132,8 +141,8 @@ test('the workspace strip stays one row: All, a few real projects, one overflow 
 
 test('the list is by time until the order button asks for folders; both show the same strip and one line per row', () => {
   const storage = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
-  const byTime = { getItem(key: string) { return key.endsWith('.activity') ? '1' : null; } };
-  const byFolder = { getItem(key: string) { return key.endsWith('.activity') ? '0' : null; } };
+  const byTime = { getItem(key: string) { return key.endsWith('.kindFilter') ? 'ordinary' : key.endsWith('.activity') ? '1' : null; } };
+  const byFolder = { getItem(key: string) { return key.endsWith('.kindFilter') ? 'ordinary' : key.endsWith('.activity') ? '0' : null; } };
   const thread = (id: string, cwd: string, at: string) => ({ id, title: id, agent: 'codex', cwd, cwdReal: cwd, status: 'idle', queued: [], createdAt: at, updatedAt: at } as Partial<Thread>) as Thread;
   const threads = [thread('alpha', '/code/api-service', '2026-03-02T10:00:00'), thread('beta', '/code/web-app', '2026-03-01T10:00:00'), thread('gamma', '/code/api-service', '2026-02-20T10:00:00')];
   const props = { threads, agents: [], sections: [], selectedId: null, needsYouGoals: new Set<string>(), onSelect() {}, onNew() {}, onNewIn() {}, onThreadMenu() {}, onSectionMenu() {}, onNewSection() {}, onOpenSettings() {} };
@@ -262,6 +271,7 @@ test('Calli sub-conversation drawer renders stacked mini-icons when collapsed, f
         onSelect() {}, onNew() {}, onNewIn() {}, onThreadMenu() {}, onSectionMenu() {}, onNewSection() {}, onOpenSettings() {},
       }));
     });
+    await act(async () => { renderer.root.findByProps({ 'data-testid': 'sidebar-seg-chat' }).props.onClick(); });
     const remoteBranchBtn = renderer.root.findByProps({ 'data-thread-id': 'remote-fork' });
     await act(async () => { remoteBranchBtn.props.onClick(); });
     assert.deepEqual(openedElsewhere, [['gpu', 'remote-fork']]);
@@ -291,14 +301,15 @@ test('Calli sub-conversation drawer renders stacked mini-icons when collapsed, f
         onSelect() {}, onNew() {}, onNewIn() {}, onThreadMenu() {}, onSectionMenu() {}, onNewSection() {}, onOpenSettings() {},
       }));
     });
-    assert.equal(renderer.root.findAllByProps({ 'data-thread-id': 'loop-team-only' }).length, 0, 'loop row stays out of Chat tab');
-    assert.equal(renderer.root.findAllByProps({ 'data-thread-id': 'chat-with-team' }).length, 1, 'ordinary chat renders in Chat tab');
-    assert.equal(renderer.root.findAllByProps({ 'data-thread-id': 'chat-team-member' }).length, 1, 'ordinary chat keeps team members in sidebar drawer');
-    await act(async () => { renderer.root.findByProps({ 'data-testid': 'sidebar-seg-loop' }).props.onClick(); });
-    assert.equal(renderer.root.findAllByProps({ 'data-thread-id': 'loop-team-only' }).length, 1, 'loop row renders in loop tab');
+    // Default active tab is loop: loop row renders without internal team/dispatched clutter, ordinary chat stays in Chat tab.
+    assert.equal(renderer.root.findAllByProps({ 'data-thread-id': 'loop-team-only' }).length, 1, 'loop row renders in default loop tab');
     assert.equal(renderer.root.findAllByProps({ 'data-thread-id': 'chat-with-team' }).length, 0, 'ordinary chat stays out of loop tab');
     assert.equal(renderer.root.findAllByProps({ 'data-thread-id': 'loop-team-member' }).length, 0, 'loop internal team members stay out of sidebar drawer');
     assert.equal(renderer.root.findAllByProps({ 'data-thread-id': 'loop-dispatched' }).length, 0, 'loop dispatched subtasks stay out of sidebar drawer');
+    await act(async () => { renderer.root.findByProps({ 'data-testid': 'sidebar-seg-chat' }).props.onClick(); });
+    assert.equal(renderer.root.findAllByProps({ 'data-thread-id': 'loop-team-only' }).length, 0, 'loop row stays out of Chat tab');
+    assert.equal(renderer.root.findAllByProps({ 'data-thread-id': 'chat-with-team' }).length, 1, 'ordinary chat renders in Chat tab');
+    assert.equal(renderer.root.findAllByProps({ 'data-thread-id': 'chat-team-member' }).length, 1, 'ordinary chat keeps team members in sidebar drawer');
     await act(async () => { renderer.unmount(); });
 
     // When a loop ALSO has a user-created manual fork, only the manual fork shows under the loop row (collapsed by default when idle).
@@ -368,22 +379,34 @@ test('three-tab segment (Chat / loop / Steward) stays mutually exclusive, scopes
     const visibleIds = () => renderer.root.findAll((n) => typeof n.props?.['data-thread-id'] === 'string').map((n) => n.props['data-thread-id']);
     const chipLabels = () => renderer.root.findAllByProps({ className: 'sidebar-ws-chip-label' }).map((n) => n.children.join(''));
 
-    // Default Chat tab: only ordinary threads, workspace strip scoped to ordinary threads (alpha, gamma + folded /tmp), no inline loop/steward chips.
-    assert.match(renderer.root.findByProps({ 'data-testid': 'sidebar-segment' }).props.className, /sidebar-segment-3/);
+    // Default loop tab (first column): only loop threads, workspace strip scoped to loop threads (alpha, beta — no gamma or /tmp).
+    const segment = renderer.root.findByProps({ 'data-testid': 'sidebar-segment' });
+    assert.match(segment.props.className, /sidebar-segment-3/);
+    assert.deepEqual(
+      segment.findAllByType('button').map((btn) => btn.props['data-testid']),
+      ['sidebar-seg-loop', 'sidebar-seg-chat', 'sidebar-seg-steward'],
+      'segment order is [loop | Chat | Steward]',
+    );
+    assert.equal(renderer.root.findByProps({ 'data-testid': 'sidebar-seg-loop' }).props['aria-pressed'], true);
+    assert.equal(renderer.root.findByProps({ 'data-testid': 'sidebar-seg-chat' }).props['aria-pressed'], false);
+    assert.equal(renderer.root.findByProps({ 'data-testid': 'sidebar-seg-steward' }).props['aria-pressed'], false);
+    assert.deepEqual(visibleIds().sort(), ['alpha-loop', 'beta-loop']);
+    assert.deepEqual(chipLabels().sort(), ['alpha', 'beta'], 'loop workspace chips exclude chat-only workspaces');
+    assert.equal(renderer.root.findAllByProps({ 'data-testid': 'sidebar-ws-more' }).length, 0, 'loop tab has no hidden or secondary folders');
+
+    // Switch to Chat tab: only ordinary threads, workspace strip scoped to ordinary threads (alpha, gamma + folded /tmp).
+    await act(async () => { renderer.root.findByProps({ 'data-testid': 'sidebar-seg-chat' }).props.onClick(); });
     assert.equal(renderer.root.findByProps({ 'data-testid': 'sidebar-seg-chat' }).props['aria-pressed'], true);
     assert.equal(renderer.root.findByProps({ 'data-testid': 'sidebar-seg-loop' }).props['aria-pressed'], false);
-    assert.equal(renderer.root.findByProps({ 'data-testid': 'sidebar-seg-steward' }).props['aria-pressed'], false);
     assert.deepEqual(visibleIds().sort(), ['alpha-chat', 'gamma-chat', 'tmp-chat']);
     assert.deepEqual(chipLabels().sort(), ['alpha', 'gamma'], 'Chat workspace chips exclude loop-only workspaces');
     assert.equal(renderer.root.findByProps({ 'data-testid': 'sidebar-ws-more' }).props['aria-haspopup'], 'dialog', 'compact mode keeps bottom sheet dialog trigger');
 
-    // Switch to loop tab: only loop threads, workspace strip scoped to loop threads (alpha, beta — no gamma or /tmp).
+    // Switch back to loop tab and verify clicking active loop tab again stays on loop without leaving Steward.
     await act(async () => { renderer.root.findByProps({ 'data-testid': 'sidebar-seg-loop' }).props.onClick(); });
     assert.equal(renderer.root.findByProps({ 'data-testid': 'sidebar-seg-chat' }).props['aria-pressed'], false);
     assert.equal(renderer.root.findByProps({ 'data-testid': 'sidebar-seg-loop' }).props['aria-pressed'], true);
     assert.deepEqual(visibleIds().sort(), ['alpha-loop', 'beta-loop']);
-    assert.deepEqual(chipLabels().sort(), ['alpha', 'beta'], 'loop workspace chips exclude chat-only workspaces');
-    assert.equal(renderer.root.findAllByProps({ 'data-testid': 'sidebar-ws-more' }).length, 0, 'loop tab has no hidden or secondary folders');
 
     // Clicking active loop tab again keeps loop active (never reverts to all) and does not call onLeaveSteward.
     await act(async () => { renderer.root.findByProps({ 'data-testid': 'sidebar-seg-loop' }).props.onClick(); });
@@ -486,7 +509,7 @@ test('compact workspace bottom sheet delegates focus entry, forward/reverse Tab 
     return { prevented, stopped };
   };
 
-  Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: { getItem(key: string) { return key.endsWith('.activity') ? '1' : null; }, setItem() {} } });
+  Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: { getItem(key: string) { return key.endsWith('.kindFilter') ? 'ordinary' : key.endsWith('.activity') ? '1' : null; }, setItem() {} } });
   Object.defineProperty(globalThis, 'window', {
     configurable: true,
     value: { matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }), addEventListener() {}, removeEventListener() {} },
@@ -620,17 +643,27 @@ test('Sidebar migrates legacy kindFilter=all, consumes draftNav once, searches a
     await act(async () => {
       renderer = TestRenderer.create(createElement(Sidebar, { ...baseProps, selectedId: null }));
     });
-    // Legacy kindFilter="all" normalizes to "ordinary" (Chat), excluding loop rows.
+    // Legacy kindFilter="all" normalizes to "main" (loop), excluding ordinary chat rows.
+    assert.equal(renderer.root.findByProps({ 'data-testid': 'sidebar-seg-loop' }).props['aria-pressed'], true);
+    assert.equal(renderer.root.findByProps({ 'data-testid': 'sidebar-seg-chat' }).props['aria-pressed'], false);
+    assert.deepEqual(
+      renderer.root.findAll((n) => typeof n.props?.['data-thread-id'] === 'string').map((n) => n.props['data-thread-id']),
+      ['loop-1'],
+    );
+
+    // Navigating to ordinary chat-1 switches the active tab to Chat and remembers the choice.
+    await act(async () => {
+      renderer.update(createElement(Sidebar, { ...baseProps, selectedId: 'chat-1' }));
+    });
     assert.equal(renderer.root.findByProps({ 'data-testid': 'sidebar-seg-chat' }).props['aria-pressed'], true);
-    assert.equal(renderer.root.findByProps({ 'data-testid': 'sidebar-seg-loop' }).props['aria-pressed'], false);
     assert.deepEqual(
       renderer.root.findAll((n) => typeof n.props?.['data-thread-id'] === 'string').map((n) => n.props['data-thread-id']),
       ['chat-1'],
     );
 
-    // Navigating to loop-1 switches the active tab to "loop".
+    // Manually clicking loop while chat-1 stays selected does not snap back.
     await act(async () => {
-      renderer.update(createElement(Sidebar, { ...baseProps, selectedId: 'loop-1' }));
+      renderer.root.findByProps({ 'data-testid': 'sidebar-seg-loop' }).props.onClick();
     });
     assert.equal(renderer.root.findByProps({ 'data-testid': 'sidebar-seg-loop' }).props['aria-pressed'], true);
     assert.deepEqual(
@@ -638,9 +671,15 @@ test('Sidebar migrates legacy kindFilter=all, consumes draftNav once, searches a
       ['loop-1'],
     );
 
-    // Manually clicking Chat while loop-1 stays selected does not snap back.
+    // Explicitly switching to Chat stays on Chat even if mainDraftActive toggles (e.g. closing Settings).
     await act(async () => {
       renderer.root.findByProps({ 'data-testid': 'sidebar-seg-chat' }).props.onClick();
+    });
+    await act(async () => {
+      renderer.update(createElement(Sidebar, { ...baseProps, selectedId: null, mainDraftActive: false }));
+    });
+    await act(async () => {
+      renderer.update(createElement(Sidebar, { ...baseProps, selectedId: null, mainDraftActive: true }));
     });
     assert.equal(renderer.root.findByProps({ 'data-testid': 'sidebar-seg-chat' }).props['aria-pressed'], true);
     assert.deepEqual(
