@@ -559,18 +559,12 @@ export function projectTodoQuotaPlanning(value: unknown): JsonObject {
       const ackSources = Array.isArray(summary.backlog_hygiene_ack_sources) ? summary.backlog_hygiene_ack_sources : [];
       const priorDigests = extractTriagedBacklogHygieneDigests(ackSources, agent);
       wire.triaged_backlog_hygiene_digests = priorDigests;
-      const maxFindings = typeof summary.backlog_hygiene_max_findings === "number" &&
-        Number.isSafeInteger(summary.backlog_hygiene_max_findings) &&
-        summary.backlog_hygiene_max_findings >= 1 &&
-        summary.backlog_hygiene_max_findings <= 512
-        ? summary.backlog_hygiene_max_findings
-        : 16;
       const hygiene = projectTodoBacklogHygieneTriage({
         todos: fullTodos,
         options: {
           observed_at: request.current_time,
           agent_id: agent,
-          max_findings: maxFindings,
+          max_findings: 16,
         },
         prior_triaged_digests: priorDigests,
       });

@@ -377,7 +377,7 @@ def project_quota_wires_with_head_checks(
 
 def attach_backlog_hygiene_request(
     request: dict[str, object], *, consume_backlog_hygiene: bool,
-    hygiene_ack_sources: Sequence[Mapping[str, object]] = (), max_findings: int | None = None,
+    hygiene_ack_sources: Sequence[Mapping[str, object]] = (),
 ) -> dict[str, object] | None:
     """Attach optional TS backlog hygiene request fields onto one quota summary request."""
     raw = request.get("summary_request")
@@ -386,8 +386,6 @@ def attach_backlog_hygiene_request(
         summary_req["consume_backlog_hygiene"] = True
         if hygiene_ack_sources:
             summary_req["backlog_hygiene_ack_sources"] = list(hygiene_ack_sources)
-        if max_findings is not None:
-            summary_req["backlog_hygiene_max_findings"] = max_findings
     return summary_req
 
 
@@ -404,6 +402,20 @@ def decode_wire_backlog_hygiene(
     hygiene = cast(dict[str, object], raw_hygiene) if isinstance(raw_hygiene, dict) else None
     if raw_hygiene is not None and hygiene is None:
         raise RuntimeError("invalid prepared quota todo backlog hygiene report")
+    if hygiene is not None:
+        overdue_ids = hygiene.get("current_agent_overdue_ready_deferred_todo_ids")
+        if not isinstance(overdue_ids, list) or any(
+            not isinstance(value, str) or not value.strip() for value in overdue_ids
+        ):
+            raise RuntimeError("invalid prepared quota todo backlog hygiene overdue deferred ids")
+        counts = hygiene.get("counts_by_finding")
+        if not isinstance(counts, Mapping):
+            raise RuntimeError("invalid prepared quota todo backlog hygiene counts")
+        raw_expected = counts.get("current_agent_overdue_ready_deferred", 0)
+        if type(raw_expected) is not int or raw_expected < 0 or raw_expected > len(
+            {value.strip().lower() for value in overdue_ids}
+        ):
+            raise RuntimeError("incomplete prepared quota todo backlog hygiene overdue deferred ids")
     if not include_digests:
         out["report"] = hygiene
         return

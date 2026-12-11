@@ -505,7 +505,6 @@ def select_quota_todo_summaries_with_terminal(
     user_source: object, agent_source: object, *, agent_identity: PayloadView | None,
     consume_backlog_hygiene: bool = False,
     backlog_hygiene_out: Payload | None = None,
-    backlog_hygiene_max_findings: int | None = None,
 ) -> tuple[Payload | None, Payload | None, list[Payload]]:
     """Read two summaries and complete Agent terminal rows in one transaction.
 
@@ -529,7 +528,6 @@ def select_quota_todo_summaries_with_terminal(
         if role == "agent":
             attach_backlog_hygiene_request(
                 request, consume_backlog_hygiene=consume_backlog_hygiene,
-                max_findings=backlog_hygiene_max_findings,
             )
         requests.append(request)
     summaries: dict[str, Payload] = {}

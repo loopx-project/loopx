@@ -8,7 +8,7 @@ from typing import Any
 
 import pytest
 
-from canonical_authority_fixture import isolate_sqlite_runtime
+from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime
 from loopx.control_plane.goals.goal_vision_policy import (
     DEFAULT_EFFECTIVE_TURN_REPLAN_THRESHOLD,
 )
@@ -16,15 +16,20 @@ from loopx.control_plane.status.autonomous_replan_projection import (
     AUTONOMOUS_REPLAN_PERIODIC_RUN_THRESHOLD,
     derive_open_replan_obligation_inventory,
 )
+from loopx.control_plane.todos.quota_selection import decode_wire_backlog_hygiene
 from loopx.control_plane.work_items.autonomous_replan_ack import (
     AUTONOMOUS_REPLAN_ACK_MATERIAL_RUN_WINDOW,
     latest_autonomous_replan_ack_for_projection,
 )
 from loopx.control_plane.work_items.replan_history_codec import project_replan_history
+from loopx.control_plane.work_items.semantic_replan_writeback import (
+    _unaccounted_overdue_ready_deferred_todo_ids,
+)
 from tests.control_plane.test_quota_settlement_cli import (
     AGENT_ID,
     GOAL_ID,
     TODO_ID,
+    _initialize_fixture_authority,
     _run_cli,
     _write_fixture,
 )
@@ -513,6 +518,202 @@ def test_periodic_replan_rejects_unaccounted_overdue_deferred_todo_and_accepts_a
             },
         }
         vision_path.write_text(json.dumps(updated_vision), encoding="utf-8")
+
+    rc, accepted = _run_cli(registry, runtime, *refresh_args, cwd=project)
+    assert rc == 0, accepted
+    assert accepted["appended"] is True
+    assert accepted["autonomous_replan_ack"]["semantic_delta"]["accepted"] is True
+
+
+def test_overdue_deferred_extractors_fail_closed_when_count_exceeds_extracted_ids() -> None:
+    truncated_without_field = {
+        "counts_by_finding": {"current_agent_overdue_ready_deferred": 1},
+        "findings": [],
+    }
+    with pytest.raises(RuntimeError, match="incomplete todo backlog hygiene"):
+        _unaccounted_overdue_ready_deferred_todo_ids(
+            truncated_without_field,
+            agent_vision={"todo_delta": []},
+        )
+
+    partial_id_list = {
+        "counts_by_finding": {"current_agent_overdue_ready_deferred": 2},
+        "current_agent_overdue_ready_deferred_todo_ids": ["todo_only_one"],
+        "findings": [],
+    }
+    with pytest.raises(RuntimeError, match="incomplete todo backlog hygiene"):
+        _unaccounted_overdue_ready_deferred_todo_ids(
+            partial_id_list,
+            agent_vision={"todo_delta": ["retain:todo_only_one"]},
+        )
+
+    with pytest.raises(RuntimeError, match="incomplete prepared quota todo backlog hygiene"):
+        decode_wire_backlog_hygiene(
+            {"todo_backlog_hygiene": partial_id_list},
+            {},
+        )
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_periodic_replan_enforces_overdue_deferred_gate_with_512_older_other_agent_deferred_todos(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    provider: str,
+) -> None:
+    if provider == "sqlite":
+        isolate_sqlite_runtime(tmp_path, monkeypatch)
+
+    peer_agent = "codex-peer-backlog"
+    overdue_todo_id = "todo_self_overdue_513"
+    project, runtime, registry = _write_fixture(tmp_path, provider=None)
+
+    registry_data = json.loads(registry.read_text(encoding="utf-8"))
+    registry_data["goals"][0]["coordination"]["registered_agents"] = [AGENT_ID, peer_agent]
+    registry_data["goals"][0]["quota"]["allowed_slots"] = 10
+    registry_data["goals"][0]["execution_profile"] = {}
+    registry.write_text(json.dumps(registry_data, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+
+    state_path = project / f".codex/goals/{GOAL_ID}/ACTIVE_GOAL_STATE.md"
+    extra_lines: list[str] = []
+    for index in range(1, 513):
+        peer_todo_id = f"todo_peer_overdue_{index:03d}"
+        extra_lines.append(
+            f"- [ ] [P2] Older peer overdue deferred task {index:03d}.\n"
+            f"  <!-- loopx:todo todo_id={peer_todo_id} status=deferred "
+            f"claimed_by={peer_agent} task_class=advancement_task action_kind=validate "
+            f"resume_when=resume_at:2019-01-01T00:00:00Z -->\n"
+        )
+    extra_lines.append(
+        "- [ ] [P2] Current agent overdue ready deferred task 513.\n"
+        f"  <!-- loopx:todo todo_id={overdue_todo_id} status=deferred "
+        f"claimed_by={AGENT_ID} task_class=advancement_task action_kind=validate "
+        "resume_when=resume_at:2020-01-01T00:00:00Z -->\n"
+    )
+    state_path.write_text(
+        state_path.read_text(encoding="utf-8") + "".join(extra_lines),
+        encoding="utf-8",
+    )
+    _initialize_fixture_authority(project, runtime, provider=provider)
+
+    for index in range(1, 7):
+        _settle_open_todo_turn(
+            project,
+            registry,
+            runtime,
+            turn_instance_id=f"mixed-512-turn-{index}",
+        )
+
+    replan_turn = "mixed-512-periodic-replan-turn"
+    rc, guard = _run_cli(
+        registry,
+        runtime,
+        "quota",
+        "should-run",
+        "--codex-app",
+        "--goal-id",
+        GOAL_ID,
+        "--agent-id",
+        AGENT_ID,
+        "--turn-instance-id",
+        replan_turn,
+    )
+    assert rc == 0 and guard["should_run"] is True, guard
+    obligation = guard["autonomous_replan_obligation"]
+    assert obligation["triggers"][0]["kind"] == "periodic_review_due"
+    hygiene = guard.get("todo_backlog_hygiene") or {}
+    # Display findings stay bounded and saturated by older other-agent overdue items,
+    # while the untruncated current-agent overdue IDs field retains todo_self_overdue_513.
+    assert hygiene["counts_by_finding"]["orphaned_other_agent_ready_deferred"] == 512
+    assert hygiene["counts_by_finding"]["current_agent_overdue_ready_deferred"] == 1
+    assert all(
+        finding.get("todo_id") != overdue_todo_id
+        for finding in hygiene.get("findings", [])
+    )
+    assert hygiene["current_agent_overdue_ready_deferred_todo_ids"] == [overdue_todo_id]
+
+    stride_control = guard["replan_action_packet"]["stride_control"]
+    stride_decision = dict(stride_control["minimal_example"])
+    stride_decision["action"] = "verify"
+    stride_decision["basis"] = "supported_progress"
+
+    rc, bound_guard = _run_cli(
+        registry,
+        runtime,
+        "quota",
+        "should-run",
+        "--codex-app",
+        "--goal-id",
+        GOAL_ID,
+        "--agent-id",
+        AGENT_ID,
+        "--todo-id",
+        TODO_ID,
+        "--turn-instance-id",
+        replan_turn,
+    )
+    assert rc == 0 and bound_guard["should_run"] is True, bound_guard
+    assert (
+        bound_guard["heartbeat_receipt"]["semantic_replan_obligation_id"]
+        == obligation["obligation_id"]
+    )
+
+    vision_path = tmp_path / "vision_mixed_512.json"
+    base_vision: dict[str, Any] = {
+        "schema_version": "goal_vision_replan_contract_v0",
+        "agent_id": AGENT_ID,
+        "state": "active",
+        "vision_patch": {
+            "acceptance_summary": "Reviewed periodic progress across mixed multi-agent backlog.",
+        },
+        "path_delta": {
+            "schema_version": "goal_path_delta_v0",
+            "outcome": "continue",
+            "prior_assumption": "Current route stays bounded.",
+            "observed_reality": "Periodic review inspected mixed 512+1 backlog.",
+            "retained": ["Retain active delivery route."],
+            "evidence_refs": ["evidence:periodic-review-mixed-512"],
+        },
+        "stride_decision": stride_decision,
+        "todo_delta": [f"retain:{TODO_ID}"],
+    }
+    vision_path.write_text(json.dumps(base_vision), encoding="utf-8")
+
+    refresh_args = (
+        "refresh-state",
+        "--goal-id",
+        GOAL_ID,
+        "--agent-id",
+        AGENT_ID,
+        "--todo-id",
+        TODO_ID,
+        "--turn-instance-id",
+        replan_turn,
+        "--agent-vision-json",
+        str(vision_path),
+        "--classification",
+        "bounded_replan_progress",
+        "--delivery-batch-scale",
+        "implementation",
+        "--delivery-outcome",
+        "outcome_progress",
+        "--no-global-sync",
+        "--suppress-external-sinks",
+    )
+
+    rc, rejected = _run_cli(registry, runtime, *refresh_args, cwd=project)
+    assert rc == 1, rejected
+    assert rejected["appended"] is False, rejected
+    assert (
+        rejected["replan_transition"]["reason_code"]
+        == "overdue_ready_deferred_todos_unaccounted"
+    ), rejected
+    assert rejected["replan_transition"]["unaccounted_overdue_todo_ids"] == [overdue_todo_id]
+
+    accounted_vision = {
+        **base_vision,
+        "todo_delta": [f"retain:{TODO_ID}", f"retain:{overdue_todo_id}"],
+    }
+    vision_path.write_text(json.dumps(accounted_vision), encoding="utf-8")
 
     rc, accepted = _run_cli(registry, runtime, *refresh_args, cwd=project)
     assert rc == 0, accepted

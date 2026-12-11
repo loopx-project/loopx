@@ -191,11 +191,54 @@ def _unaccounted_overdue_ready_deferred_todo_ids(
     *,
     agent_vision: Mapping[str, Any] | None,
 ) -> list[str]:
+    if hygiene_report is None:
+        return []
     if not isinstance(hygiene_report, Mapping):
-        return []
-    findings = hygiene_report.get("findings")
-    if not isinstance(findings, list):
-        return []
+        raise RuntimeError("invalid todo backlog hygiene report")
+    counts = hygiene_report.get("counts_by_finding")
+    expected_count = 0
+    if counts is not None:
+        if not isinstance(counts, Mapping):
+            raise RuntimeError("invalid todo backlog hygiene counts_by_finding")
+        raw_expected = counts.get("current_agent_overdue_ready_deferred", 0)
+        if type(raw_expected) is not int or raw_expected < 0:
+            raise RuntimeError(
+                "invalid todo backlog hygiene current_agent_overdue_ready_deferred count"
+            )
+        expected_count = raw_expected
+    raw_ids = hygiene_report.get("current_agent_overdue_ready_deferred_todo_ids")
+    extracted_ids: set[str]
+    if isinstance(raw_ids, list):
+        extracted_ids = set()
+        for raw_id in raw_ids:
+            if not isinstance(raw_id, str) or not raw_id.strip():
+                raise RuntimeError(
+                    "invalid todo backlog hygiene current_agent_overdue_ready_deferred_todo_ids"
+                )
+            extracted_ids.add(raw_id.strip().lower())
+    elif raw_ids is None:
+        findings = hygiene_report.get("findings")
+        if findings is None:
+            extracted_ids = set()
+        elif isinstance(findings, list):
+            extracted_ids = {
+                todo_id
+                for finding in findings
+                if isinstance(finding, Mapping)
+                and finding.get("finding_code") == "current_agent_overdue_ready_deferred"
+                and (todo_id := str(finding.get("todo_id") or "").strip().lower())
+            }
+        else:
+            raise RuntimeError("invalid todo backlog hygiene findings")
+    else:
+        raise RuntimeError(
+            "invalid todo backlog hygiene current_agent_overdue_ready_deferred_todo_ids"
+        )
+    if expected_count > len(extracted_ids):
+        raise RuntimeError(
+            "incomplete todo backlog hygiene current_agent_overdue_ready_deferred_todo_ids: "
+            f"expected {expected_count}, extracted {len(extracted_ids)}"
+        )
     accounted_todo_ids = {
         todo_id.strip().lower()
         for _, todo_id in parse_vision_todo_delta_entries(
@@ -203,14 +246,7 @@ def _unaccounted_overdue_ready_deferred_todo_ids(
         )
         if todo_id.strip()
     }
-    return sorted({
-        todo_id
-        for finding in findings
-        if isinstance(finding, Mapping)
-        and finding.get("finding_code") == "current_agent_overdue_ready_deferred"
-        and (todo_id := str(finding.get("todo_id") or "").strip().lower())
-        and todo_id not in accounted_todo_ids
-    })
+    return sorted(todo_id for todo_id in extracted_ids if todo_id not in accounted_todo_ids)
 
 
 def _obligation_was_created_by_current_completion(
@@ -419,7 +455,6 @@ def qualify_replan_writeback(
         agent_identity=agent_identity,
         consume_backlog_hygiene=True,
         backlog_hygiene_out=backlog_hygiene_out,
-        backlog_hygiene_max_findings=512,
     )
     agent_todo_completion_items = (
         [
