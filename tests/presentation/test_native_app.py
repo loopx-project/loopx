@@ -297,6 +297,75 @@ def test_freshly_started_process_waits_for_gui_registration_without_killing(prof
     launch.assert_not_called()
 
 
+def test_long_lived_process_reregistering_gui_before_sigterm_focuses_without_killing(profile, monkeypatch):
+    home, spec = profile
+    app_path = bundle(home)
+    exe = app.executable(app_path)
+    spec["app"] = str(app_path)
+
+    monkeypatch.setattr(app.time, "sleep", lambda _: None)
+    monkeypatch.setattr(app, "running", Mock(return_value=42))
+    focus_outputs = iter(["detached\n", "focused\n"])
+    focus_calls = 0
+
+    def fake_run(cmd, **kwargs):
+        nonlocal focus_calls
+        if cmd[0] == "/usr/bin/osascript":
+            focus_calls += 1
+            return subprocess.CompletedProcess(cmd, 0, stdout=next(focus_outputs), stderr="")
+        if cmd[0] == "/bin/ps":
+            return subprocess.CompletedProcess(cmd, 0, stdout=f"{os.getuid()} 01:00:00 {exe}\n", stderr="")
+        raise AssertionError(f"unexpected subprocess.run: {cmd}")
+
+    monkeypatch.setattr(app.subprocess, "run", fake_run)
+    kill = Mock()
+    monkeypatch.setattr(app.os, "kill", kill)
+    launch = Mock()
+    monkeypatch.setattr(app.subprocess, "Popen", launch)
+
+    result = app.open_codex(home, spec, preflight=Mock())
+    assert result["action"] == "focused"
+    assert result["pid"] == 42
+    assert "recovered_detached_pid" not in result
+    assert focus_calls == 2
+    kill.assert_not_called()
+    launch.assert_not_called()
+
+
+def test_long_lived_process_focus_error_before_sigterm_fails_closed(profile, monkeypatch):
+    home, spec = profile
+    app_path = bundle(home)
+    exe = app.executable(app_path)
+    spec["app"] = str(app_path)
+
+    monkeypatch.setattr(app.time, "sleep", lambda _: None)
+    monkeypatch.setattr(app, "running", Mock(return_value=42))
+    focus_calls = 0
+
+    def fake_run(cmd, **kwargs):
+        nonlocal focus_calls
+        if cmd[0] == "/usr/bin/osascript":
+            focus_calls += 1
+            if focus_calls == 1:
+                return subprocess.CompletedProcess(cmd, 0, stdout="detached\n", stderr="")
+            raise subprocess.CalledProcessError(1, cmd, stderr="Could not focus App")
+        if cmd[0] == "/bin/ps":
+            return subprocess.CompletedProcess(cmd, 0, stdout=f"{os.getuid()} 01:00:00 {exe}\n", stderr="")
+        raise AssertionError(f"unexpected subprocess.run: {cmd}")
+
+    monkeypatch.setattr(app.subprocess, "run", fake_run)
+    kill = Mock()
+    monkeypatch.setattr(app.os, "kill", kill)
+    launch = Mock()
+    monkeypatch.setattr(app.subprocess, "Popen", launch)
+
+    with pytest.raises(ValueError, match="Could not focus the running App"):
+        app.open_codex(home, spec, preflight=Mock())
+    assert focus_calls == 2
+    kill.assert_not_called()
+    launch.assert_not_called()
+
+
 def test_live_focus_failure_fails_closed_without_terminating(profile, monkeypatch):
     home, spec = profile
     spec["app"] = str(bundle(home))

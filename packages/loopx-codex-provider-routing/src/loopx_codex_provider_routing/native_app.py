@@ -254,6 +254,8 @@ def _recover_detached(exe, spec, pid):
         if running(exe, spec) is None:
             return 'recovered', pid
         raise ValueError('App ownership changed before detached recovery; inspect before retrying')
+    if _focus_running(pid) == 'focused':
+        return 'focused', pid
     try:
         os.kill(pid, signal.SIGTERM)
     except ProcessLookupError:
