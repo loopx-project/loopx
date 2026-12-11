@@ -1721,6 +1721,9 @@ class PendingInboxAttentionProbe:
     signal_keys: tuple[str, ...] = ()
 
 
+_MAX_ATTENTION_PROBE_PAGES = 32
+
+
 def probe_pending_inbox_attention(
     *,
     runtime_root: Path,
@@ -1728,7 +1731,7 @@ def probe_pending_inbox_attention(
     goal_id: str,
     agent_id: str,
 ) -> PendingInboxAttentionProbe:
-    """Inspect unassessed delegations/returns without conflating read errors with empty state."""
+    """Inspect unassessed delegations/returns across all attention pages without mutating receipts."""
     from ...control_plane.collaboration.goal_instance_scope import (
         collaboration_goal_scope,
     )
@@ -1737,43 +1740,168 @@ def probe_pending_inbox_attention(
         read_inbox_transaction,
     )
 
+    signals: list[str] = []
+    truncated = False
+    unavailable_inbox = 0
+    unavailable_returns = 0
+    unavailable_native = 0
+    native_scan_complete = True
+
+    def _collect_incoming(page_items: Any) -> None:
+        if not isinstance(page_items, list):
+            return
+        for item in page_items:
+            if not isinstance(item, dict):
+                continue
+            follow = item.get("receiver_followthrough")
+            needs_assessment = (
+                follow.get("assessment_required") is True
+                if isinstance(follow, dict)
+                else item.get("recorded_decision") is None
+                and not item.get("receiver_decision_recorded")
+            )
+            if needs_assessment and isinstance(item.get("request_id"), str):
+                rev = item.get("request_revision", 1)
+                digest = item.get("request_revision_digest") or item.get("request_digest") or ""
+                signals.append(f"in:{item['request_id']}:{rev}:{digest}")
+
+    def _collect_peer_returns(view: Any) -> None:
+        if not isinstance(view, dict):
+            return
+        for ret in view.get("items", []):
+            if isinstance(ret, dict) and isinstance(ret.get("request_id"), str):
+                result_key = ret.get("result_key") or "conclusion"
+                signals.append(
+                    f"ret:{ret['request_id']}:{result_key}:{ret.get('request_revision', 1)}"
+                )
+
+    def _collect_native_results(view: Any) -> None:
+        if not isinstance(view, dict):
+            return
+        for child in view.get("items", []):
+            if isinstance(child, dict) and isinstance(child.get("turn_instance_id"), str):
+                signals.append(f"child:{child['turn_instance_id']}")
+
+    def _collect_operation_handoffs(page: Mapping[str, Any]) -> None:
+        for op in page.get("operation_handoffs", []):
+            if isinstance(op, dict) and isinstance(op.get("operation_id"), str):
+                signals.append(f"op:{op['operation_id']}")
+
     try:
         with collaboration_goal_scope(
             registry_path, goal_id=goal_id, agents=(agent_id,)
         ) as goal_scope:
-            observed = read_inbox_transaction(
-                runtime_root,
-                {
+            def _read_page(
+                *, cursor: str | None = None, operation_cursor: str | None = None
+            ) -> tuple[dict[str, Any], dict[str, Any]]:
+                request_payload: dict[str, Any] = {
                     "operation": "turn_start",
                     "attention_only": True,
                     "goal_id": goal_id,
                     "agent_id": agent_id,
                     "read_command": "loopx manager-inbox read --attention-only",
-                },
-                scope=goal_scope,
-            )
-            observed.update(goal_id=goal_id, agent_id=agent_id)
-            inbox = cast(Callable[..., dict[str, Any]], _pending_result)(
-                runtime_root, observed, goal_scope, None
-            )
+                }
+                if cursor is not None:
+                    request_payload["cursor"] = cursor
+                if operation_cursor is not None:
+                    request_payload["operation_cursor"] = operation_cursor
+                obs = read_inbox_transaction(
+                    runtime_root, request_payload, scope=goal_scope
+                )
+                obs.update(goal_id=goal_id, agent_id=agent_id)
+                page = cast(Callable[..., dict[str, Any]], _pending_result)(
+                    runtime_root, obs, goal_scope, operation_cursor
+                )
+                return obs, page
+
+            observed, inbox = _read_page()
+            caller_goal_ref = goal_scope.caller_goal_ref
+
+            _collect_incoming(inbox.get("items"))
+            unavailable_inbox += int(inbox.get("unavailable_count") or 0)
+            in_cursor = inbox.get("next_cursor")
+            seen_in_cursors: set[str] = set()
+            in_pages = 1
+            while isinstance(in_cursor, str) and in_cursor and not in_cursor.endswith(":start"):
+                if in_pages >= _MAX_ATTENTION_PROBE_PAGES or in_cursor in seen_in_cursors:
+                    truncated = True
+                    break
+                seen_in_cursors.add(in_cursor)
+                _, next_inbox = _read_page(cursor=in_cursor)
+                in_pages += 1
+                _collect_incoming(next_inbox.get("items"))
+                unavailable_inbox += int(next_inbox.get("unavailable_count") or 0)
+                in_cursor = next_inbox.get("next_cursor")
+
+            raw_peer_returns = inbox.get("peer_returns")
+            peer_returns: dict[str, Any] = raw_peer_returns if isinstance(raw_peer_returns, dict) else {}
+            _collect_peer_returns(peer_returns)
+            unavailable_returns += int(peer_returns.get("unavailable_count") or 0)
+            pr_cursor = peer_returns.get("next_cursor")
+            if peer_returns.get("has_more") is True and not (isinstance(pr_cursor, str) and pr_cursor):
+                truncated = True
+            seen_pr_cursors: set[str] = set()
+            pr_pages = 1
+            while isinstance(pr_cursor, str) and pr_cursor:
+                if pr_pages >= _MAX_ATTENTION_PROBE_PAGES or pr_cursor in seen_pr_cursors:
+                    truncated = True
+                    break
+                seen_pr_cursors.add(pr_cursor)
+                _, next_page = _read_page(cursor=pr_cursor)
+                pr_pages += 1
+                raw_next_pr = next_page.get("peer_returns")
+                next_pr: dict[str, Any] = raw_next_pr if isinstance(raw_next_pr, dict) else {}
+                _collect_peer_returns(next_pr)
+                unavailable_returns += int(next_pr.get("unavailable_count") or 0)
+                pr_cursor = next_pr.get("next_cursor")
+                if next_pr.get("has_more") is True and not (isinstance(pr_cursor, str) and pr_cursor):
+                    truncated = True
+                    break
+
+            raw_native_results = inbox.get("native_child_results")
+            native_results: dict[str, Any] = raw_native_results if isinstance(raw_native_results, dict) else {}
+            _collect_native_results(native_results)
+            unavailable_native += int(native_results.get("unavailable_count") or 0)
+            if native_results.get("scan_complete") is False:
+                native_scan_complete = False
+            nr_cursor = native_results.get("next_cursor")
+            if native_results.get("has_more") is True and not (isinstance(nr_cursor, str) and nr_cursor):
+                truncated = True
+            seen_nr_cursors: set[str] = set()
+            nr_pages = 1
+            while isinstance(nr_cursor, str) and nr_cursor:
+                if nr_pages >= _MAX_ATTENTION_PROBE_PAGES or nr_cursor in seen_nr_cursors:
+                    truncated = True
+                    break
+                seen_nr_cursors.add(nr_cursor)
+                _, next_page = _read_page(cursor=nr_cursor)
+                nr_pages += 1
+                raw_next_nr = next_page.get("native_child_results")
+                next_nr: dict[str, Any] = raw_next_nr if isinstance(raw_next_nr, dict) else {}
+                _collect_native_results(next_nr)
+                unavailable_native += int(next_nr.get("unavailable_count") or 0)
+                if next_nr.get("scan_complete") is False:
+                    native_scan_complete = False
+                nr_cursor = next_nr.get("next_cursor")
+                if next_nr.get("has_more") is True and not (isinstance(nr_cursor, str) and nr_cursor):
+                    truncated = True
+                    break
+
+            _collect_operation_handoffs(inbox)
+            op_cursor = inbox.get("operation_handoff_next_cursor")
+            seen_op_cursors: set[str] = set()
+            op_pages = 1
+            while isinstance(op_cursor, str) and op_cursor:
+                if op_pages >= _MAX_ATTENTION_PROBE_PAGES or op_cursor in seen_op_cursors:
+                    truncated = True
+                    break
+                seen_op_cursors.add(op_cursor)
+                _, next_page = _read_page(operation_cursor=op_cursor)
+                op_pages += 1
+                _collect_operation_handoffs(next_page)
+                op_cursor = next_page.get("operation_handoff_next_cursor")
     except Exception:  # noqa: BLE001 - unreadable inbox is unavailable, never empty.
         return PendingInboxAttentionProbe(status="unavailable", digest=None)
-
-    signals: list[str] = []
-    for item in inbox.get("items", []):
-        if not isinstance(item, dict):
-            continue
-        follow = item.get("receiver_followthrough")
-        needs_assessment = (
-            follow.get("assessment_required") is True
-            if isinstance(follow, dict)
-            else item.get("recorded_decision") is None
-            and not item.get("receiver_decision_recorded")
-        )
-        if needs_assessment and isinstance(item.get("request_id"), str):
-            rev = item.get("request_revision", 1)
-            digest = item.get("request_revision_digest") or ""
-            signals.append(f"in:{item['request_id']}:{rev}:{digest}")
 
     context_obj = observed.get("context")
     agenda = (
@@ -1790,39 +1918,25 @@ def probe_pending_inbox_attention(
                 and isinstance(row.get("request_id"), str)
             ):
                 rev = row.get("request_revision", 1)
-                digest = row.get("request_digest") or ""
+                digest = row.get("request_digest") or row.get("request_revision_digest") or ""
                 signals.append(f"in:{row['request_id']}:{rev}:{digest}")
 
-    peer_returns = inbox.get("peer_returns", {})
-    for ret in peer_returns.get("items", []):
-        if isinstance(ret, dict) and isinstance(ret.get("request_id"), str):
-            signals.append(
-                f"ret:{ret['request_id']}:{ret.get('result_key', 'conclusion')}:{ret.get('request_revision', 1)}"
-            )
-
-    native_results = inbox.get("native_child_results", {})
-    for child in native_results.get("items", []):
-        if isinstance(child, dict) and isinstance(child.get("turn_instance_id"), str):
-            signals.append(f"child:{child['turn_instance_id']}")
-
-    for op in inbox.get("operation_handoffs", []):
-        if isinstance(op, dict) and isinstance(op.get("operation_id"), str):
-            signals.append(f"op:{op['operation_id']}")
-
+    if truncated:
+        return PendingInboxAttentionProbe(status="unavailable", digest=None)
     if not signals:
         complete = (
             isinstance(agenda, dict)
             and agenda.get("scan_complete") is True
-            and not inbox.get("unavailable_count")
-            and not peer_returns.get("unavailable_count")
-            and native_results.get("scan_complete") is not False
-            and not native_results.get("unavailable_count")
+            and not unavailable_inbox
+            and not unavailable_returns
+            and native_scan_complete
+            and not unavailable_native
         )
         return PendingInboxAttentionProbe(status="empty" if complete else "unavailable")
     unique = sorted(set(signals))
     digest_hex = hashlib.sha256(json.dumps(unique, separators=(",", ":")).encode("utf-8")).hexdigest()
     scope = json.dumps(
-        [str(runtime_root.resolve()), str(registry_path.resolve()), goal_id, agent_id, goal_scope.caller_goal_ref],
+        [str(runtime_root.resolve()), str(registry_path.resolve()), goal_id, agent_id, caller_goal_ref],
         sort_keys=True, separators=(",", ":"),
     )
     keys = tuple(hashlib.sha256(f"{scope}\0{signal}".encode("utf-8")).hexdigest() for signal in unique)
