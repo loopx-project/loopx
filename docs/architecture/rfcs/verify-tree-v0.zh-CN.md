@@ -113,6 +113,11 @@ Verify Tree 将产品用户旅程、内核状态机不变量与长程递归自�
 | **2. `Auto-Escalated`**<br/>*（按目标特征与物理观测自动升级）* | • **`Turn-0` 验证器独占 `Tier-2` 不可变留出集封存（`L3 out_of_tree_seal`）：** 检测到多轮 `MetricNode` 定量优化时，首轮建尺阶段在求解器写权限边界外生成由验证器持有的只读不可变快照（对求解器可写工作区文件执行独立 `0444` inode 拷贝，硬链接 `os.link` 仅允许用于已独立受写保护的只读材料），经验证器核实写隔离与 SHA-256 完整性后方才接纳留出读数；若无法建立或证实写隔离，则确定性受阻（或降级为 `diagnostic_only`），严禁推进保优棘轮<br/>• **`ABBA` 同父抗噪配对运行器：** 首轮双次基线探针检出指标抖动方差 `> 1%`（如墙钟延迟／吞吐）时自动启用；纯确定性指标保持单次运行省时<br/>• **`L4` 自校准平台期检测与五元组反事实分叉（`evaluateTrajectoryPlateau`）：** 斜率健康期（`No-Harm Gate`）保持静默；微增益落入经验噪声底内时导引复跑 `paired_abba` 消噪，仅在跨过噪声底后确认发生自校准步幅衰减或边际 Token-ROI 塌缩（支持可选 `theoretical_bound` 剩余缺口削减豁免）时激活跨族分叉，并附带死胡同候选排除与剩余预算可行性检查 | 不给简单任务强加双倍测速与分叉开销；一旦进入长程深水区，防过拟合、抗硬件噪声与跨族破局三大机制自动就位。 |
 | **3. `Explicit Opt-In / Owner-Gated`**<br/>*（人审拍板或显式插件挂载）* | • 门禁放宽或主指标重定义（强制 `Owner Gate` 人审）<br/>• 重隔离或外部算力 `WorkspaceProvider`（本地无特权 Git Worktree 默认作为一等 `L0/L1` 路径；Docker `--network none` 零出域认证、锁频远程 GPU 队列或集群执行器作为可选插件挂载）<br/>• 重型形式化证明叶节点（`Lean 4 / TLA+ / Quint`）与独立双会话 `Verifier-Critic` 裁判席 | 将高权限试卷修改权锁在人类手中，并将重型 IaaS／形式化工具链与核心微内核启动彻底解耦。 |
 
+- **时间与查询频次维度的留出集暴露度计量（Contamination Ledger）与三级验证漏斗（`planned_gap`，演进自 [PR #10775](https://github.com/loopx-project/loopx/pull/10775)）：**
+  [PR #10775](https://github.com/loopx-project/loopx/pull/10775) 已完成空间维度上的树外物理密封（`sealed_holdout_ref` + `SHA-256` 指纹防篡改），阻断了求解器对留出集的数据写入；但在多分支并发迭代下，即便盲测集具备 `0444` 只读隔离，反复读取同一份留出集挑选候选配方仍会触发多重假设检验下的**赢家诅咒（Winner's Curse，候选试得越多，随机噪声正向偏高的候选越容易胜出，系统性高估真实泛化能力）**，令标尺在统计意义上“热透失真”。LoopX 在空间密封之上补齐时间与查询频次维度的暴露度治理（`planned_gap`）：
+  1. **`sealed_holdout_ref` 单调暴露计数（`exposure_count`）：** 在 `sealed_holdout_ref` 元数据中维护只增不减的 `exposure_count`（累计被用于候选筛选或棘轮晋升裁决的次数；除非轮换全新未暴露留出分片或经人类 `Owner Gate` 显式拍板，严禁清零或回退）。
+  2. **产品化「秒级零调用受控重放 → 分钟级局部配对探针 → 小时级冰封留出集」三级漏斗与 Workbench 高暴露预警：** 日常分支迭代仅运行前两级（Tier-0 复用已录制基线输出／轨迹做秒级零调用确定性差分重放定位受影响样本，Tier-1 仅对受影响样本与构造边界反例运行分钟级 `paired_abba` 局部配对探针），只有越过统计显著性门槛的候选才获准消耗一次 `Tier-2` 冰封留出预算；一旦 `exposure_count` 越过暴露上限，Workbench 直接亮起**「留出集高暴露预警」**，防止过热标尺静默放行过拟合改动。
+
 ### 归属与权威
 
 每个协作状态机在所属契约与验证矩阵中声明其状态／决策 owner、可接受命令或观测、前置条件、副作用、提交点、回执及下游消费者，禁止把生产转换逻辑直接复制进测试模型充当预期真相。
@@ -311,7 +316,7 @@ Verify Tree 将 **Tier-0 / Tier-1 微基准**与 **Tier-2 / Tier-3 长程效果 
 2. **生产折叠入口的 `VerifiedClose` 切换条件：** 明确生产上下文折叠从消费普通完成回执切换为默认强制核验 Verify Tree 叶节点回执所需的持久索引路径与延迟预算。
 3. **跨领域代理 verifier 校准门槛：** 界定外部领域中低成本代理指标相对独立强检查所需的最小留出样本量与排序一致性下界。
 4. **`@loopx/verify-tree` 包与四路投影切换顺序：** 规划声明式 TypeScript `@loopx/verify-tree` 注册表与 `DomainVerifyTreePack` 加载器的分步落地顺序，经 `LOOPX_VERIFY_BIN` 平滑吸收过渡期 `tests/verify_tree/*.py` 黑盒探针而不产生双份 CI 维护负担。
-5. **`AcceptanceTree` 两阶段切换与从零新会话（Clean-Slate Session）实战验收顺序：** 先完成 **Stage-1** 基础融合与减法收敛——打通 `GoalAcceptance`、自主演化 `AcceptanceTree`（`GateNode` + `MetricNode`）、首屏自适应指标视图、零仪式感 Turn 自动恢复及领域无关的 `paired_abba`／`out_of_tree_seal` 通用叶节点执行器；达标后再启动 **Stage-2**，从全新零状态会话（禁止在维护分支预先手搓特化任务验收脚本）依托前沿强推理模型在可组合 `CLI` 轨迹检索与推理算子／调度等硬核场景自主完成指标定义与 `VerifyTree` 演化，并将实战暴露的摩擦反向沉淀为 LoopX 通用原语。
+5. **`AcceptanceTree` 两阶段切换、留出集暴露度台账与从零新会话（Clean-Slate Session）实战验收顺序：** 先完成 **Stage-1** 基础融合与减法收敛——打通 `GoalAcceptance`、自主演化 `AcceptanceTree`（`GateNode` + `MetricNode`）、首屏自适应指标视图、零仪式感 Turn 自动恢复及领域无关的 `paired_abba`／`out_of_tree_seal` 通用叶节点执行器（[PR #10775](https://github.com/loopx-project/loopx/pull/10775)），并在其上补齐时间与查询频次维度的留出集暴露度计量（`sealed_holdout_ref` 只增不减的 `exposure_count`、Tier-0 受控重放 → Tier-1 局部配对探针 → Tier-2 冰封留出集三级漏斗及 Workbench「留出集高暴露预警」）；同时推进 **Stage-2**，从全新零状态会话（禁止在维护分支预先手搓特化任务验收脚本）依托前沿强推理模型在可组合 `CLI` 轨迹检索与推理算子／调度等硬核场景自主完成指标定义与 `VerifyTree` 演化，并将实战暴露的摩擦反向沉淀为 LoopX 通用原语。
 
 ## Appendix A: Execution ledger / 执行记录
 

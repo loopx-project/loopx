@@ -353,6 +353,11 @@ architecture (`planned_gap` until Stage-1 runtime and Workbench cutover lands):
 | **2. `Auto-Escalated`**<br/>*(Activated by observed objective or variance signals)* | • **Turn-0 verifier-owned `Tier-2` immutable holdout sealing (`L3 out_of_tree_seal`):** when multi-turn `MetricNode` optimization begins, materializes a verifier-owned read-only snapshot outside the solver's write scope (using an independent `0444` inode copy for solver-writable workspace files and permitting `os.link` only for inputs already independently write-protected), verifying write isolation and SHA-256 integrity before admitting held-out readings; if write isolation cannot be established or verified, the verifier fails closed (or downgrades readings to `diagnostic_only`) and must never advance the ratchet<br/>• **`ABBA` same-parent paired runner:** auto-enabled when dual baseline probes show measurement noise variance `> 1%` (e.g., wall-clock latency/throughput), while deterministic metrics keep single-run speed<br/>• **`L4` self-calibrated plateau counterfactual branching (`evaluateTrajectoryPlateau`):** silent during healthy slope (`No-Harm Gate`), guiding repeat `paired_abba` de-noising when micro-gains fall inside the empirical noise floor and activating 5-tuple quiescent branching with dead-end exclusions and remaining-budget feasibility checks only after noise-cleared self-calibrated step decay or marginal Token-ROI collapse (honoring optional `theoretical_bound` remaining-gap relief) | Avoids double-run benchmark tax and branching overhead on routine tasks while automatically arming anti-overfitting, noise cancellation, and cross-family search on hard optimization plateaus. |
 | **3. `Explicit Opt-In / Owner-Gated`**<br/>*(Human-approved or pluggable heavy capabilities)* | • Gate relaxation or primary metric redefinition (mandatory `Owner Gate`)<br/>• Heavy isolated or remote-compute `WorkspaceProvider`s (local unprivileged Git worktrees remain first-class `L0/L1` by default; Docker `--network none` zero-egress qualification, locked-clock remote GPU queues, or cluster runners are opt-in plugins)<br/>• Heavy formal-proof leaves (`Lean 4 / TLA+ / Quint`) and independent dual-session `Verifier-Critic` seats | Keeps high-authority exam changes under human control and keeps heavy IaaS/formal toolchains decoupled from core startup. |
 
+- **Temporal holdout exposure accounting (Contamination Ledger) and three-tier verification funnel (`planned_gap`, extending [PR #10775](https://github.com/loopx-project/loopx/pull/10775)):**
+  Spatial out-of-tree physical sealing (`sealed_holdout_ref` + `SHA-256` tamper-proof integrity verification in [PR #10775](https://github.com/loopx-project/loopx/pull/10775)) blocks solver writes to held-out splits, yet repeated read-only candidate filtering across concurrent branches still degrades a static holdout through multiple-hypothesis selection bias (*Winner's Curse*, where the candidate with the largest positive noise fluctuation systematically wins and inflates observed generalization). LoopX therefore complements spatial sealing with temporal and query-frequency exposure accounting (`planned_gap`):
+  1. **Monotonic `exposure_count` in `sealed_holdout_ref` metadata:** Maintain an append-only, monotonically non-decreasing `exposure_count` tracking the cumulative number of times a sealed holdout split has been queried for candidate screening or ratchet promotion decisions; `exposure_count` cannot be reset or decremented without rotating to a fresh unexposed sealed split or clearing an explicit human `Owner Gate`.
+  2. **Productized three-tier verification funnel & Workbench high-exposure warning:** Gate held-out queries behind a progressive **"second-scale zero-call controlled replay → minute-scale localized paired probe → hour-scale frozen Tier-2 holdout"** funnel—routine branch iteration executes only the first two tiers (Tier-0 deterministic replay against recorded baseline outputs/traces to isolate changed cases, followed by Tier-1 `paired_abba` probes on impacted cases and boundary counterexamples), and only candidates clearing a statistically significant uplift threshold may consume one Tier-2 frozen-holdout exposure budget. Once `exposure_count` exceeds the configured exposure ceiling, Workbench directly surfaces a **"Holdout High-Exposure Warning"** (`留出集高暴露预警`) so over-queried yardsticks never silently certify overfitted gains.
+
 ### Ownership and authority
 
 Each cooperating state machine names its state/decision owner, accepted commands
@@ -829,15 +834,19 @@ quality and intervention retain their dedicated RFC owners.
    `DomainVerifyTreePack` loader so transitional `tests/verify_tree/*.py`
    black-box probes are absorbed cleanly via `LOOPX_VERIFY_BIN` without
    creating duplicate CI maintenance.
-5. **Two-stage `AcceptanceTree` cutover and clean-slate zero-session qualification:**
+5. **Two-stage `AcceptanceTree` cutover, temporal holdout exposure accounting, and clean-slate zero-session qualification:**
    Complete **Stage-1** foundational convergence first—fusing `GoalAcceptance`,
    autonomous `AcceptanceTree` evolution (`GateNode` + `MetricNode`), adaptive
    first-screen metric rendering, zero-ceremony turn recovery, and domain-neutral
-   `paired_abba` / `out_of_tree_seal` leaf runners—before launching **Stage-2**
-   external domain validation from brand-new zero-state sessions (without
-   pre-baking task-specific VerifyTree scripts in maintenance branches), using
-   frontier reasoning models on multi-hop CLI retrieval and systems/kernel
-   workloads while feeding exposed friction back into general LoopX primitives.
+   `paired_abba` / `out_of_tree_seal` leaf runners ([PR #10775](https://github.com/loopx-project/loopx/pull/10775)),
+   followed by temporal holdout exposure accounting (`sealed_holdout_ref`
+   monotonic `exposure_count`, the Tier-0 controlled-replay → Tier-1 localized
+   paired-probe → Tier-2 frozen-holdout funnel, and Workbench high-exposure
+   warnings)—before or alongside **Stage-2** external domain validation from
+   brand-new zero-state sessions (without pre-baking task-specific VerifyTree
+   scripts in maintenance branches), using frontier reasoning models on
+   multi-hop CLI retrieval and systems/kernel workloads while feeding exposed
+   friction back into general LoopX primitives.
 
 ## Appendix A: Execution ledger
 
