@@ -175,14 +175,58 @@ def _read_oar_session_epoch(runtime_root: Path, runtime: str, session_id: str) -
     path = _oar_epoch_state_path(runtime_root, runtime, session_id)
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
-        if isinstance(data, dict) and isinstance(data.get("epoch"), str) and data["epoch"]:
-            return str(data["epoch"])
+    except FileNotFoundError:
+        return session_id
     except (OSError, ValueError):
-        pass
-    return session_id
+        # Fail closed when an existing epoch marker cannot be read: force a fresh baseline.
+        return f"unreadable:{uuid.uuid4().hex}"
+    if isinstance(data, dict) and isinstance(data.get("epoch"), str) and data["epoch"]:
+        return str(data["epoch"])
+    return f"invalid:{uuid.uuid4().hex}"
 
 
-def _rotate_oar_session_epoch(runtime_root: Path, runtime: str, session_id: str) -> str:
+def _invalidate_oar_context_baseline(
+    runtime_root: Path,
+    runtime: str,
+    session_id: str,
+    *,
+    session_scope: str | None,
+    identity: Mapping[str, Any] | None,
+) -> bool:
+    if not session_scope or not isinstance(identity, Mapping):
+        return False
+    goal_id = identity.get("goal_id")
+    agent_id = identity.get("agent_id")
+    if not isinstance(goal_id, str) or not isinstance(agent_id, str):
+        return False
+    from .codex_context import captured_file_context_directory
+
+    scope = json.dumps([session_scope, session_id])
+    cursor = captured_file_context_directory(
+        runtime_root / "context-delivery",
+        host=f"oar:{runtime}",
+        session=scope,
+        goal_id=goal_id,
+        agent_id=agent_id,
+    )
+    session_file = Path(cursor) / "session.json"
+    try:
+        session_file.unlink()
+        return True
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return not session_file.exists()
+
+
+def _rotate_oar_session_epoch(
+    runtime_root: Path,
+    runtime: str,
+    session_id: str,
+    *,
+    session_scope: str | None = None,
+    identity: Mapping[str, Any] | None = None,
+) -> bool:
     path = _oar_epoch_state_path(runtime_root, runtime, session_id)
     next_epoch = uuid.uuid4().hex
     try:
@@ -192,9 +236,15 @@ def _rotate_oar_session_epoch(runtime_root: Path, runtime: str, session_id: str)
             encoding="utf-8",
         )
         path.chmod(0o600)
+        return True
     except OSError:
-        pass
-    return next_epoch
+        return _invalidate_oar_context_baseline(
+            runtime_root,
+            runtime,
+            session_id,
+            session_scope=session_scope,
+            identity=identity,
+        )
 
 
 def _build_oar_model_delivery(
@@ -355,6 +405,7 @@ def run_oar_turn_host(
     )
 
     compaction_observed = False
+    epoch_invalidated = True
     try:
         if resume_id and native_session_id != resume_id:
             raise BuiltInHostError("OAR did not resume the selected native session", failure_kind="contract_rejected")
@@ -410,11 +461,24 @@ def run_oar_turn_host(
         ) from exc
     finally:
         if compaction_observed and native_session_id:
-            _rotate_oar_session_epoch(runtime_root, resolved_runtime, native_session_id)
+            epoch_invalidated = _rotate_oar_session_epoch(
+                runtime_root,
+                resolved_runtime,
+                native_session_id,
+                session_scope=session_scope,
+                identity=authority.get("_work_identity") if isinstance(authority.get("_work_identity"), Mapping) else None,
+            )
         try:
             deadline.close(client, session_key)
         except Exception:
             pass
+
+    if not epoch_invalidated:
+        raise BuiltInHostError(
+            "OAR compaction observed but context epoch could not be persisted or invalidated",
+            failure_kind="unknown",
+            native_session_id=native_session_id or None,
+        )
 
     if goal_admission is not None:
         goal_admission.require_running(operation=f"oar_{resolved_runtime}_turn_complete")

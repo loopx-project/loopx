@@ -386,3 +386,102 @@ def test_oar_turn_host_pre_prompt_failure_preserves_error_and_closes_session(
         )
     assert closed_sessions == ["sess-key-1"]
     assert prompt_calls == 0
+
+
+def test_oar_compaction_epoch_write_failure_forces_full_baseline_or_fails_closed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Unwritable compaction epoch must never emit a pre-compaction delta on the resumed Turn."""
+    if os.name != "posix" or not hasattr(os, "getuid"):
+        pytest.skip("private capture context-read requires POSIX")
+    from loopx.control_plane.turn_driver.host_failure import BuiltInHostError
+    from loopx.control_plane.turn_driver.oar_turn_host import _oar_epoch_state_path
+
+    isolate_sqlite_runtime(tmp_path, monkeypatch)
+    fixture = _fixture_module()
+    project, runtime, _workspace, registry = fixture._write_fixture(tmp_path, turn_count=6)
+    state = project / ".codex/goals" / fixture.GOAL_ID / "ACTIVE_GOAL_STATE.md"
+    summary = parse_active_state_todos(state.read_text(encoding="utf-8"), state_path=state, item_limit=None)
+    initialize_canonical_authority(
+        runtime,
+        fixture.GOAL_ID,
+        build_todo_runtime_shadow_projection(
+            goal_id=fixture.GOAL_ID,
+            handoff_mode="soft_claim",
+            todos=summary["agent_todos"]["items"],
+        ),
+        state_path=state,
+        provider="sqlite",
+    )
+    candidate = {
+        "result_kind": "validated_progress",
+        "classification": "offline_oar_compaction_fail_closed",
+        "summary": "Verified compaction epoch write failure handling.",
+        "recommended_action": "Continue next work item.",
+        "next_action": "Proceed to next bounded step.",
+        "delivery_batch_scale": "single_surface",
+        "delivery_outcome": "outcome_progress",
+        "path_delta_mode": "unchanged",
+        "vision_unchanged_reason": "Compaction write-failure verification turn.",
+        "work_evidence": ["Verified offline artifact"],
+        "validation_evidence": ["Compaction fail-closed check passed"],
+    }
+    monkeypatch.setattr(
+        "loopx.control_plane.turn_driver.native_context_profile.private_capture_supported",
+        lambda: True,
+    )
+
+    # Case 1: epoch path occupied by a directory -> write raises IsADirectoryError;
+    # baseline invalidation + fail-closed epoch read guarantees Turn 3 sends full baseline.
+    client = _OfflineOarClient(native_session_id="oar-sess-dir-block", candidate=candidate)
+    client.emit_compaction_on_turns.add(2)
+    req1 = _build_sanitized_request(tmp_path, fixture, project, runtime, registry, tid="oar-dir-t1", action="start_new")
+    run_oar_turn_host(
+        req1, runtime_id="codex", runtime_root=runtime, project=project, permission_mode="read_only", oar_client=client
+    )
+    epoch_path = _oar_epoch_state_path(runtime, "codex", "oar-sess-dir-block")
+    orig_prompt_stream = client.prompt_stream
+
+    def _prompt_stream_block_epoch(params: dict[str, Any], *, on_event=None, **kwargs: Any) -> dict[str, Any]:
+        res = orig_prompt_stream(params, on_event=on_event, **kwargs)
+        if len(client.sent_prompts) == 2:
+            epoch_path.mkdir(parents=True, exist_ok=True)
+        return res
+
+    client.prompt_stream = _prompt_stream_block_epoch  # type: ignore[method-assign]
+
+    req2 = _build_sanitized_request(tmp_path, fixture, project, runtime, registry, tid="oar-dir-t2", action="resume")
+    run_oar_turn_host(
+        req2, runtime_id="codex", runtime_root=runtime, project=project, permission_mode="read_only", oar_client=client
+    )
+    assert '"mode":"delta"' in client.sent_prompts[1]
+
+    req3 = _build_sanitized_request(tmp_path, fixture, project, runtime, registry, tid="oar-dir-t3", action="resume")
+    generic_prompt_3 = render_prompt(extract_turn_authority(req3))
+    run_oar_turn_host(
+        req3, runtime_id="codex", runtime_root=runtime, project=project, permission_mode="read_only", oar_client=client
+    )
+    assert '"mode":"delta"' not in client.sent_prompts[2]
+    assert len(client.sent_prompts[2].encode("utf-8")) == len(generic_prompt_3.encode("utf-8"))
+
+    # Case 2: both epoch write AND baseline removal fail -> closes session cleanly and raises recoverable error.
+    closed: list[str] = []
+    orig_close = client.close_session
+
+    def _track_close(session_key: str, **kwargs: Any) -> None:
+        closed.append(session_key)
+        orig_close(session_key, **kwargs)
+
+    client.close_session = _track_close  # type: ignore[method-assign]
+    client.emit_compaction_on_turns.add(4)
+    monkeypatch.setattr(
+        "loopx.control_plane.turn_driver.oar_turn_host._invalidate_oar_context_baseline",
+        lambda *_a, **_kw: False,
+    )
+    req4 = _build_sanitized_request(tmp_path, fixture, project, runtime, registry, tid="oar-dir-t4", action="resume")
+    with pytest.raises(BuiltInHostError, match="compaction observed"):
+        run_oar_turn_host(
+            req4, runtime_id="codex", runtime_root=runtime, project=project, permission_mode="read_only", oar_client=client
+        )
+    assert closed == ["sk-oar-offline"]
