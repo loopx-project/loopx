@@ -267,7 +267,15 @@ def resolve_validated_progress_continuation_step(
                 receipt = ValidatedTurnReceipt.from_execution(execution)
             except (ValueError, KeyError, TypeError):
                 return None
-            if receipt.result_kind is not LoopXTurnResultKind.VALIDATED_PROGRESS:
+            if receipt.result_kind not in (
+                LoopXTurnResultKind.VALIDATED_PROGRESS,
+                LoopXTurnResultKind.REPLAN_REQUIRED,
+            ):
+                return None
+            if (
+                receipt.result_kind is LoopXTurnResultKind.REPLAN_REQUIRED
+                and (receipt.status != "committed" or execution.get("status") != "committed")
+            ):
                 return None
             if (
                 receipt.lineage.get("goal_id") != expected_goal
@@ -282,6 +290,12 @@ def resolve_validated_progress_continuation_step(
             completed_turns=len(prior_executions),
         )
         if budget.remaining <= 0:
+            return None
+        if (
+            latest_receipt is not None
+            and latest_receipt.result_kind is LoopXTurnResultKind.REPLAN_REQUIRED
+            and quota_decision is None
+        ):
             return None
         if quota_decision is not None and latest_receipt is not None:
             from ..quota.turn_envelope import compose_turn_decision
@@ -306,19 +320,40 @@ def resolve_validated_progress_continuation_step(
             except (ValueError, KeyError, TypeError):
                 return None
             if disposition.get("disposition") != LoopDisposition.RUN_NOW.value:
-                if not (
-                    allow_host_execution_preparation
-                    and disposition.get("disposition") == LoopDisposition.WAIT.value
-                    and quota_decision.get("should_run") is True
+                action_block = quota_decision.get("action")
+                selected_todo = quota_decision.get("selected_todo") or (
+                    action_block.get("selected_todo")
+                    if isinstance(action_block, Mapping)
+                    else None
+                )
+                settled_replan_resumed = (
+                    latest_receipt.result_kind is LoopXTurnResultKind.REPLAN_REQUIRED
+                    and disposition.get("disposition") == LoopDisposition.REPLAN.value
+                    and (
+                        quota_decision.get("should_run") is True
+                        or quota_decision.get("decision") == "run"
+                    )
                     and quota_decision.get("effective_action") == EffectiveAction.NORMAL_RUN.value
-                ):
-                    return None
-                prep = compact_execution_preparation_request(quota_decision)
-                if not (
-                    isinstance(prep, Mapping)
-                    and prep.get("goal_id") == expected_goal
-                    and prep.get("agent_id") == expected_agent
-                    and prep.get("todo_id") == expected_todo
-                ):
-                    return None
+                    and quota_decision.get("goal_id") == expected_goal
+                    and quota_decision.get("agent_id") == expected_agent
+                    and isinstance(selected_todo, Mapping)
+                    and selected_todo.get("todo_id") == expected_todo
+                    and selected_todo.get("claimed_by") in (None, expected_agent)
+                )
+                if not settled_replan_resumed:
+                    if not (
+                        allow_host_execution_preparation
+                        and disposition.get("disposition") == LoopDisposition.WAIT.value
+                        and quota_decision.get("should_run") is True
+                        and quota_decision.get("effective_action") == EffectiveAction.NORMAL_RUN.value
+                    ):
+                        return None
+                    prep = compact_execution_preparation_request(quota_decision)
+                    if not (
+                        isinstance(prep, Mapping)
+                        and prep.get("goal_id") == expected_goal
+                        and prep.get("agent_id") == expected_agent
+                        and prep.get("todo_id") == expected_todo
+                    ):
+                        return None
     return len(prior_executions)
