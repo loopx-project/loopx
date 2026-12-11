@@ -1195,3 +1195,234 @@ def test_native_chat_remote_ark_ma_cold_warm_and_compaction_prompts_vs_local_hos
     assert '"continuity_basis":"captured_file"' in local_t2
     assert "recovery.command" in local_t2
     assert '"recovery":{"command":' in local_t2
+
+
+def test_ark_ma_chat_adapter_releases_launch_guard_before_polling_and_tools(tmp_path: Path) -> None:
+    from contextlib import contextmanager
+
+    guard_state = {"active": False, "entered": 0, "exited": 0}
+    observed_requests: list[tuple[str, str, bool]] = []
+    observed_tool_guard_active: list[bool] = []
+    observed_stream_guard_active: list[bool] = []
+
+    @contextmanager
+    def tracking_guard():
+        guard_state["active"] = True
+        guard_state["entered"] += 1
+        try:
+            yield
+        finally:
+            guard_state["active"] = False
+            guard_state["exited"] += 1
+
+    class _StubHttpClient(ArkMaHttpClient):
+        def __init__(self) -> None:
+            super().__init__(
+                base_url="http://127.0.0.1:1/v1",
+                poll_interval_seconds=0.01,
+                environ={"ARK_API_KEY": "test-key"},
+            )
+            object.__setattr__(self, "_poll_step", 0)
+
+        def _request_json(
+            self,
+            method: str,
+            path: str,
+            *,
+            body: Any = None,
+            extra_headers: Any = None,
+            timeout_seconds: float | None = None,
+            deadline: float | None = None,
+        ) -> dict[str, Any]:
+            observed_requests.append((method, path, guard_state["active"]))
+            if method == "GET" and "/events" in path:
+                step = int(object.__getattribute__(self, "_poll_step"))
+                object.__setattr__(self, "_poll_step", step + 1)
+                if step == 0:
+                    return {"data": []}
+                if step == 1:
+                    return {
+                        "data": [
+                            {"id": "ev-user-1", "type": "user.message"},
+                            {"id": "ev-tool-1", "type": "agent.tool_use", "name": "bash", "input": {"command": "echo hi"}},
+                            {
+                                "id": "ev-req-1",
+                                "type": "session.status_idle",
+                                "stop_reason": {"type": "requires_action", "event_ids": ["ev-tool-1"]},
+                            },
+                        ]
+                    }
+                return {
+                    "data": [
+                        {"id": "ev-tr-1", "type": "user.tool_result"},
+                        {
+                            "id": "ev-msg-1",
+                            "type": "agent.message",
+                            "content": [{"type": "text", "text": "done cleanly"}],
+                        },
+                        {"id": "ev-idle-2", "type": "session.status_idle", "stop_reason": {"type": "end_turn"}},
+                    ]
+                }
+            if method == "POST" and "/events" in path:
+                ev_type = body["events"][0]["type"]
+                if ev_type == "user.message":
+                    return {"data": [{"id": "ev-user-1", "type": "user.message"}]}
+                return {"data": [{"id": "ev-tr-1", "type": "user.tool_result"}]}
+            raise AssertionError(f"Unexpected request: {method} {path}")
+
+    client = _StubHttpClient()
+    adapter = ArkMaChatAdapter(
+        work_dir=tmp_path,
+        ark_agent_id="agent-test",
+        session_id="sesn-existing",
+        client=client,
+        self_hosted_tools=True,
+    )
+    adapter._launch_guard = tracking_guard
+
+    from loopx.chat import ark_ma_chat_adapter as adapter_mod
+
+    original_builder = adapter_mod.build_workspace_self_hosted_tool_executor
+
+    def fake_tool_builder(*, work_dir: Path, read_only: bool = False):
+        def _exec(tool_use: Any, timeout: float | None) -> tuple[str, bool]:
+            observed_tool_guard_active.append(guard_state["active"])
+            return "ok", False
+
+        return _exec
+
+    adapter_mod.build_workspace_self_hosted_tool_executor = fake_tool_builder
+    try:
+        result = adapter.start_turn(
+            "hello",
+            event_sink=lambda kind, payload: observed_stream_guard_active.append(guard_state["active"]),
+        )
+    finally:
+        adapter_mod.build_workspace_self_hosted_tool_executor = original_builder
+
+    assert result["message"] == "done cleanly"
+    assert guard_state == {"active": False, "entered": 1, "exited": 1}
+    user_posts = [item for item in observed_requests if item[0] == "POST" and item[1].endswith("/events")]
+    assert user_posts[0][2] is True
+    assert user_posts[1][2] is False
+    poll_gets = [item for item in observed_requests if item[0] == "GET" and "/events" in item[1]]
+    assert poll_gets and all(active is False for _, _, active in poll_gets)
+    assert observed_tool_guard_active == [False]
+    assert observed_stream_guard_active and all(active is False for active in observed_stream_guard_active)
+
+
+def test_ark_ma_chat_adapter_rejected_launch_guard_blocks_dispatch(tmp_path: Path) -> None:
+    from contextlib import contextmanager
+
+    posted: list[Any] = []
+
+    @contextmanager
+    def rejecting_guard():
+        raise RuntimeError("goal_stopped_before_dispatch")
+        yield
+
+    class _NoPostClient(ArkMaHttpClient):
+        def _request_json(self, method: str, path: str, **kwargs: Any) -> dict[str, Any]:
+            if method == "GET":
+                return {"data": []}
+            posted.append((method, path))
+            return {"data": []}
+
+    adapter = ArkMaChatAdapter(
+        work_dir=tmp_path,
+        ark_agent_id="agent-test",
+        session_id="sesn-existing",
+        client=_NoPostClient(base_url="http://127.0.0.1:1/v1", environ={"ARK_API_KEY": "test-key"}),
+    )
+    adapter._launch_guard = rejecting_guard
+    with pytest.raises(RuntimeError, match="goal_stopped_before_dispatch"):
+        adapter.start_turn("hello")
+    assert posted == []
+
+
+def test_ark_ma_http_client_create_session_releases_launch_guard_before_readiness_poll() -> None:
+    from contextlib import contextmanager
+
+    guard_state = {"active": False, "entered": 0, "exited": 0}
+    observed: list[tuple[str, str, bool]] = []
+
+    @contextmanager
+    def tracking_guard():
+        guard_state["active"] = True
+        guard_state["entered"] += 1
+        try:
+            yield
+        finally:
+            guard_state["active"] = False
+            guard_state["exited"] += 1
+
+    class _CreateStubClient(ArkMaHttpClient):
+        def _request_json(self, method: str, path: str, **kwargs: Any) -> dict[str, Any]:
+            observed.append((method, path, guard_state["active"]))
+            if method == "POST" and path == "/sessions":
+                return {"id": "sesn-new", "status": "creating"}
+            if method == "GET" and path == "/sessions/sesn-new":
+                return {"id": "sesn-new", "status": "idle"}
+            raise AssertionError(f"Unexpected request: {method} {path}")
+
+    client = _CreateStubClient(
+        base_url="http://127.0.0.1:1/v1",
+        poll_interval_seconds=0.01,
+        environ={"ARK_API_KEY": "test-key"},
+    )
+    created = client.create_session(agent_id="agent-test", title="test", launch_guard=tracking_guard)
+    assert created["id"] == "sesn-new"
+    assert guard_state == {"active": False, "entered": 1, "exited": 1}
+    assert observed == [
+        ("POST", "/sessions", True),
+        ("GET", "/sessions/sesn-new", False),
+    ]
+
+
+def test_ark_ma_subprocess_client_releases_launch_guard_before_waiting_for_output(tmp_path: Path) -> None:
+    from contextlib import contextmanager
+    import sys
+    fcntl = pytest.importorskip("fcntl")
+    from loopx.control_plane.turn_driver.ark_ma_turn_host import ArkMaSubprocessClient
+
+    lock_file = tmp_path / "dispatch.lock"
+    lock_file.write_text("", encoding="utf-8")
+    fake_cli = tmp_path / "fake-cli.py"
+    fake_cli.write_text(
+        "import fcntl, json, sys, time\n"
+        f"lock_path = {str(lock_file)!r}\n"
+        "acquired = False\n"
+        "for _ in range(50):\n"
+        "    with open(lock_path, 'r+') as fh:\n"
+        "        try:\n"
+        "            fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)\n"
+        "            acquired = True\n"
+        "            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)\n"
+        "            break\n"
+        "        except BlockingIOError:\n"
+        "            time.sleep(0.02)\n"
+        "print(json.dumps({'type': 'agent.message', 'content': [{'type': 'text', 'text': 'unlocked' if acquired else 'still_locked'}]}))\n"
+        "print(json.dumps({'type': 'session.status_idle', 'stop_reason': {'type': 'end_turn'}}))\n",
+        encoding="utf-8",
+    )
+    wrapper = tmp_path / "fake-cli"
+    wrapper.write_text(f"#!/bin/sh\nexec {sys.executable} {fake_cli} \"$@\"\n", encoding="utf-8")
+    wrapper.chmod(0o755)
+
+    @contextmanager
+    def file_lock_guard():
+        with open(lock_file, "r+", encoding="utf-8") as fh:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+
+    client = ArkMaSubprocessClient(cli_executable=str(wrapper))
+    events = client.send_turn_events(
+        session_id="sesn-sub",
+        text="hello",
+        timeout_seconds=10.0,
+        launch_guard=file_lock_guard,
+    )
+    assert events[0]["content"][0]["text"] == "unlocked"
