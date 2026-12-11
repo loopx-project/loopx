@@ -14,9 +14,19 @@ import pytest
 
 from tests.control_plane.codex_checkpoint_fixture import read_cli_policy_payload
 
-from canonical_authority_fixture import assert_todo_read_unchanged, isolate_sqlite_runtime, promoted_create_fixture
+from canonical_authority_fixture import (
+    assert_todo_read_unchanged,
+    managed_module_sqlite_runtime,
+    promoted_create_fixture,
+)
 from test_quota_authority_settlement_journey import _source
 import test_quota_settlement_cli as settlement
+
+
+@pytest.fixture(autouse=True, scope="module")
+def _module_sqlite_runtime(tmp_path_factory):
+    with managed_module_sqlite_runtime(tmp_path_factory, prefix="todo-writer-isolation-"):
+        yield
 
 
 def test_todo_mutation_import_does_not_load_status():
@@ -39,12 +49,13 @@ def retirement_wheel():
 
 
 @pytest.fixture(
+    scope="module",
     params=["source"] + (["wheel"] if "LOOPX_TODO_RETIREMENT_WHEEL" in os.environ else []),
     ids=lambda arm: "installed-wheel" if arm == "wheel" else "source",
 )
-def isolated_todo_distribution(tmp_path, monkeypatch, request):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
-    package_root = tmp_path / "package"
+def _module_isolated_todo_distribution(tmp_path_factory, request):
+    work_dir = tmp_path_factory.mktemp("isolated-todo-dist-")
+    package_root = work_dir / "package"
     package = package_root / "loopx"
     command = [sys.executable, "-S", "-m", "loopx.cli"]
     if request.param == "source":
@@ -54,7 +65,7 @@ def isolated_todo_distribution(tmp_path, monkeypatch, request):
         installed = subprocess.run(
             ["uv", "pip", "install", "--no-deps", "--python", sys.executable,
              "--target", str(package_root), str(request.getfixturevalue("retirement_wheel"))],
-            cwd=tmp_path, capture_output=True, text=True, timeout=120,
+            cwd=work_dir, capture_output=True, text=True, timeout=120,
         )
         assert installed.returncode == 0, installed.stdout + installed.stderr
         entry = package_root / "bin/loopx"
@@ -63,12 +74,13 @@ def isolated_todo_distribution(tmp_path, monkeypatch, request):
     # Keep dependencies available without processing editable-install .pth files.
     # Their import finder can silently borrow a deleted module from the checkout.
     dependencies = dict.fromkeys(sysconfig.get_paths()[key] for key in ("purelib", "platlib"))
-    monkeypatch.setenv("PYTHONPATH", os.pathsep.join([str(package_root), *dependencies]))
+    pythonpath = os.pathsep.join([str(package_root), *dependencies])
+    env = {**os.environ, "PYTHONPATH": pythonpath}
     provenance = json.loads(subprocess.check_output(
         [sys.executable, "-S", "-c", "import json,loopx; from importlib import metadata; "
          "print(json.dumps({'module':loopx.__file__, "
          "'distribution':str(metadata.distribution('loopx').locate_file(''))}))"],
-        cwd=tmp_path, text=True,
+        cwd=work_dir, env=env, text=True,
     ))
     assert Path(provenance["module"]) == package / "__init__.py"
     if request.param == "wheel":
@@ -77,6 +89,13 @@ def isolated_todo_distribution(tmp_path, monkeypatch, request):
         assert (package / "control_plane/todos/succession.ts").is_file()
         assert (package / "control_plane/effect_runtime_server.ts").is_file()
     _assert_source_todo_writers_absent(package)
+    return package, command, pythonpath
+
+
+@pytest.fixture
+def isolated_todo_distribution(monkeypatch, _module_isolated_todo_distribution):
+    package, command, pythonpath = _module_isolated_todo_distribution
+    monkeypatch.setenv("PYTHONPATH", pythonpath)
     return package, command
 
 
