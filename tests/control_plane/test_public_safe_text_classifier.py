@@ -574,12 +574,42 @@ def test_the_two_runtimes_read_the_same_contract_spelling() -> None:
     assert SHARED_CONNECTOR in typescript, "TypeScript connector drifted"
     assert SHARED_LABELS in typescript, "TypeScript label list drifted"
     assert f"[A-Za-z]{{{OPAQUE_VALUE_MIN_LENGTH},}}" in typescript, "TypeScript ceiling drifted"
-    assert "[a-z][a-z0-9+.-]{0,31}://" in typescript, "TypeScript URL scheme bound drifted"
-    assert "[a-z][a-z0-9+.-]{0,31}://" in OWNER_SECRET_LIKE.pattern
+    shared_url_scheme_guard = (
+        r"(?<![a-z0-9+.-])"
+        r"(?:(?:(?<=\w)[a-z][a-z0-9]*|[0-9][a-z0-9]*)?[+.-]+(?:[0-9][a-z0-9]*[+.-]+)*)?"
+        r"\b[a-z][a-z0-9+.-]*://"
+    )
+    assert shared_url_scheme_guard.replace("\\", "\\\\") in typescript, (
+        "TypeScript bounded URL scheme guard drifted"
+    )
+    assert shared_url_scheme_guard in OWNER_SECRET_LIKE.pattern
     assert SHARED_CONNECTOR in CONNECTED_CREDENTIAL_VALUE_SHAPE_PATTERN.pattern
     assert SHARED_CONNECTOR in QUOTED_CREDENTIAL_VALUE_SHAPE_PATTERN.pattern
     assert SHARED_LABELS in CONNECTED_CREDENTIAL_VALUE_SHAPE_PATTERN.pattern
     assert SHARED_LABELS in QUOTED_CREDENTIAL_VALUE_SHAPE_PATTERN.pattern
+
+
+def test_bounded_url_userinfo_scan_preserves_rfc3986_scheme_coverage() -> None:
+    # The linear-time anchor must preserve the exact RFC 3986 generic URI
+    # scheme syntax of the original `\b[a-z][a-z0-9+.-]*://` rule, including
+    # schemes longer than 32 characters and separator-prefixed boundaries.
+    sample_value = "sample" + "123"
+    for scheme in (
+        "https",
+        "git+https",
+        "custom+very-long-scheme-over-thirty-two-characters.v2",
+        "x" + "a" * 63,
+        "-https",
+        "123-https",
+        "_prefix-https",
+        "foo_123-git+https",
+    ):
+        url = f"{scheme}://deploy:{sample_value}@internal.example.com/repo"
+        assert _internal_rejects(url), scheme
+        assert _publication_rejects(url), scheme
+    for non_scheme in ("_https", "123https", "123-456", "---"):
+        url = f"{non_scheme}://deploy:{sample_value}@internal.example.com/repo"
+        assert not _internal_rejects(url), non_scheme
 
 
 def test_each_contract_signal_is_wired_to_its_own_arm() -> None:
