@@ -954,25 +954,15 @@ def maybe_commit_captured_peer_coordination_cursor(
 
 
 def _registered_goal_peer_ids(registry_goal: Mapping[str, Any]) -> list[str]:
+    from ...state_refresh import registered_agents_for_goal
+
     seen: set[str] = set()
     agents: list[str] = []
-    for candidate in (registry_goal.get("agents"), registry_goal.get("registered_agents")):
-        if isinstance(candidate, Mapping):
-            raw_ids: Sequence[Any] = list(candidate.keys())
-        elif isinstance(candidate, Sequence) and not isinstance(candidate, (str, bytes)):
-            raw_ids = candidate
-        else:
-            continue
-        for entry in raw_ids:
-            raw_id = entry.get("agent_id") or entry.get("id") if isinstance(entry, Mapping) else entry
-            normalized = normalize_todo_claimed_by(raw_id)
-            if normalized and normalized not in seen:
-                seen.add(normalized)
-                agents.append(normalized)
-    single = normalize_todo_claimed_by(registry_goal.get("agent_id"))
-    if single and single not in seen:
-        seen.add(single)
-        agents.append(single)
+    for candidate in registered_agents_for_goal(registry_goal):
+        normalized = normalize_todo_claimed_by(candidate)
+        if normalized and normalized not in seen:
+            seen.add(normalized)
+            agents.append(normalized)
     return agents
 
 

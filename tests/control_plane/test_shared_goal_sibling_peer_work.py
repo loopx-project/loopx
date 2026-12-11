@@ -11,7 +11,7 @@ from loopx.extensions.lark.managed_inbox_steering import format_mention_steering
 def test_single_agent_goal_returns_none_with_zero_overhead(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.setattr(
         "loopx.history.load_registry",
-        lambda _path: {"goals": [{"id": "g1", "agents": ["worker-a"]}]},
+        lambda _path: {"goals": [{"id": "g1", "coordination": {"registered_agents": ["worker-a"]}}]},
     )
     result = pcs.project_shared_goal_sibling_peer_work(
         registry_path=tmp_path / "registry.json",
@@ -26,7 +26,9 @@ def test_single_agent_goal_returns_none_with_zero_overhead(tmp_path: Path, monke
 def test_shared_goal_ranks_active_leased_and_highest_priority_sibling_work(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.setattr(
         "loopx.history.load_registry",
-        lambda _path: {"goals": [{"id": "g1", "agents": ["worker-a", "supervisor-b"]}]},
+        lambda _path: {
+            "goals": [{"id": "g1", "coordination": {"registered_agents": ["worker-a", "supervisor-b"]}}]
+        },
     )
     monkeypatch.setattr(
         "loopx.control_plane.todos.list_readback.list_goal_todos",
@@ -126,7 +128,9 @@ def test_many_agents_and_todos_stay_strictly_bounded_under_byte_cap(tmp_path: Pa
     ]
     monkeypatch.setattr(
         "loopx.history.load_registry",
-        lambda _path: {"goals": [{"id": "big-goal", "agents": agents}]},
+        lambda _path: {
+            "goals": [{"id": "big-goal", "coordination": {"registered_agents": agents}}]
+        },
     )
     monkeypatch.setattr(
         "loopx.control_plane.todos.list_readback.list_goal_todos",
