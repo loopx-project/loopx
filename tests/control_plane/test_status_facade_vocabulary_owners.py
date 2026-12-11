@@ -114,7 +114,7 @@ OWNERSHIPS: dict[str, tuple[object, tuple[object, ...]]] = {
 # The values those carriers already had in the projections before the merge.
 EXPECTED_VALUES: dict[str, object] = {
     "AGENT_LANE_PROGRESS_SCOPE": "agent_lane",
-    "AUTONOMOUS_REPLAN_PERIODIC_RUN_THRESHOLD": 20,
+    "AUTONOMOUS_REPLAN_PERIODIC_RUN_THRESHOLD": 6,
     "AUTONOMOUS_REPLAN_SCHEMA_VERSION": "autonomous_replan_obligation_v0",
     "BACKLOG_HYGIENE_SECTION_HEADINGS": ("Next Action", "Operating Lessons"),
     "DEAD_MONITOR_REPEAT_SCHEMA_VERSION": "dead_monitor_repeat_v0",

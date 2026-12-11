@@ -244,7 +244,15 @@ export function AcceptanceTreeAdaptiveCard({
         <div className="acceptance-tree-escalations">
           {tree.pairedAbbaActive && <span className="goal-accept-chip">{t('loopx.accept.tree.badgeAbba')}</span>}
           {tree.outOfTreeSealActive && <span className="goal-accept-chip">{t('loopx.accept.tree.badgeSealed')}</span>}
-          {tree.l4BranchingActive && <span className="goal-accept-chip is-stale">{t('loopx.accept.tree.badgeL4')}</span>}
+          {tree.l4BranchingActive && (
+            <span className="goal-accept-chip is-stale">
+              {tree.turnGuidance?.recommendedAction === 'retain_verified_checkpoint_budget_exhausted'
+                ? t('loopx.accept.tree.badgeL4BudgetHold')
+                : tree.turnGuidance?.recommendedAction === 'probe_counterfactual_mechanism_before_switching'
+                  ? t('loopx.accept.tree.badgeL4Probe')
+                  : t('loopx.accept.tree.badgeL4')}
+            </span>
+          )}
           {writable && hasRunnableNodes && onRunTree && (
             <button
               type="button"
@@ -262,8 +270,32 @@ export function AcceptanceTreeAdaptiveCard({
       {tree.turnGuidance && tree.turnGuidance.kind !== 'awaiting_owner_gate' && (
         <p className="acceptance-tree-m1-note" role="status" data-testid="acceptance-turn-guidance">
           {tree.turnGuidance.kind === 'stalled_l4_branching'
-            ? t('loopx.accept.tree.guidanceL4', tree.turnGuidance.bestCandidateRef ?? 'best')
-            : t('loopx.accept.tree.guidanceM1', tree.turnGuidance.failingGateIds.join(', ') || 'gate')}
+            ? `${
+                tree.turnGuidance.recommendedAction === 'retain_verified_checkpoint_budget_exhausted'
+                  ? t(
+                      'loopx.accept.tree.guidanceL4BudgetStop',
+                      tree.turnGuidance.bestCandidateRef ?? 'best',
+                      tree.turnGuidance.budgetFeasibilityStatus ?? 'deadline_infeasible',
+                    )
+                  : tree.turnGuidance.recommendedAction === 'probe_counterfactual_mechanism_before_switching'
+                    ? tree.turnGuidance.budgetFeasibilityStatus === 'deadline_infeasible' ||
+                      tree.turnGuidance.budgetFeasibilityStatus === 'token_infeasible' ||
+                      tree.turnGuidance.budgetFeasibilityStatus === 'eval_slot_infeasible'
+                      ? t(
+                          'loopx.accept.tree.guidanceL4FallbackProbe',
+                          tree.turnGuidance.bestCandidateRef ?? 'best',
+                          tree.turnGuidance.budgetFeasibilityStatus,
+                        )
+                      : t('loopx.accept.tree.guidanceL4Probe', tree.turnGuidance.bestCandidateRef ?? 'best')
+                    : t('loopx.accept.tree.guidanceL4', tree.turnGuidance.bestCandidateRef ?? 'best')
+              }${
+                tree.turnGuidance.deadEndExclusions && tree.turnGuidance.deadEndExclusions.length > 0
+                  ? ` · ${t('loopx.accept.tree.guidanceL4Exclusions', tree.turnGuidance.deadEndExclusions.join(', '))}`
+                  : ''
+              }`
+            : tree.turnGuidance.kind === 'noise_limited_micro_gains'
+              ? t('loopx.accept.tree.guidanceNoiseAbba', tree.turnGuidance.probeCandidateRef ?? 'candidate')
+              : t('loopx.accept.tree.guidanceM1', tree.turnGuidance.failingGateIds.join(', ') || 'gate')}
         </p>
       )}
 
@@ -408,25 +440,43 @@ function PackSuiteTreeBranch({
       </summary>
       {domains.length > 0 && (
         <div className="verify-tree-domain-list">
-          {domains.map(([domain, suites]) => (
-            <details key={domain} className="verify-tree-domain-node" open={domains.length <= 3}>
-              <summary>
-                <code>{domain}</code>
-                <span>{suites.length}</span>
-              </summary>
-              <ul className="verify-tree-suite-list">
-                {suites.map(suite => (
-                  <li key={`${pack.packId}-${suite.id}`}>
-                    <span className={`goal-accept-chip is-${suite.sha256Verified ? 'accepted' : 'unverified'}`}>
-                      {suite.sha256Short ?? 'sha256'}
-                    </span>
-                    <code>{suite.id}</code>
-                    {suite.lines !== null && <span className="verify-tree-suite-lines">{suite.lines}L</span>}
-                  </li>
-                ))}
-              </ul>
-            </details>
-          ))}
+          {domains.map(([domain, suites]) => {
+            const idCounts = new Map<string, number>();
+            const basenameCounts = new Map<string, number>();
+            for (const suite of suites) {
+              idCounts.set(suite.id, (idCounts.get(suite.id) ?? 0) + 1);
+              const base = suite.path.split('/').pop() || suite.path;
+              basenameCounts.set(base, (basenameCounts.get(base) ?? 0) + 1);
+            }
+            return (
+              <details key={domain} className="verify-tree-domain-node" open={domains.length <= 3}>
+                <summary>
+                  <code>{domain}</code>
+                  <span>{suites.length}</span>
+                </summary>
+                <ul className="verify-tree-suite-list">
+                  {suites.map(suite => {
+                    const base = suite.path.split('/').pop() || suite.path;
+                    const displayLabel =
+                      (idCounts.get(suite.id) ?? 0) <= 1
+                        ? suite.id
+                        : (basenameCounts.get(base) ?? 0) <= 1
+                          ? base
+                          : suite.path;
+                    return (
+                      <li key={`${pack.packId}:${suite.path}`}>
+                        <span className={`goal-accept-chip is-${suite.sha256Verified ? 'accepted' : 'unverified'}`}>
+                          {suite.sha256Short ?? 'sha256'}
+                        </span>
+                        <code>{displayLabel}</code>
+                        {suite.lines !== null && <span className="verify-tree-suite-lines">{suite.lines}L</span>}
+                      </li>
+                    );
+                  })}
+                </ul>
+              </details>
+            );
+          })}
         </div>
       )}
     </details>

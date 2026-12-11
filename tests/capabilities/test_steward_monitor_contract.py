@@ -873,6 +873,7 @@ def test_collect_signal_monitor_key_presence_and_quiet_zero_todo_reads(
         seen_rearm_cmds.append(list(cmd_args))
         return {"ok": True}
 
+    controller.write_goal_registry(str(actor["goal_id"]))
     monkeypatch.setattr(
         steward_monitor_signals, "is_exhausted_zero_write_followup_todo", lambda *_a, **_kw: True
     )
