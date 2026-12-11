@@ -348,3 +348,11 @@ def test_ownership_actions_still_require_identity_before_opening_registry(
     assert payload["reason_code"] == "invalid_continuation_request"
     assert "require --goal-id" in payload["reason"]
     assert not list(tmp_path.iterdir())
+
+
+def test_restore_cli_handles_over_8mib_markdown_transport(tmp_path):
+    large_text = ("handoff line payload " * 48 + "\n") * 8400
+    assert len(large_text.encode("utf-8")) > 8 * 1024 * 1024
+    code, payload = receive(tmp_path, large_text, input_format="markdown")
+    assert code == 0
+    assert payload == {"ok": True, "handoff_text": large_text}

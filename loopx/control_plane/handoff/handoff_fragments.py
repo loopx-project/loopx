@@ -89,7 +89,7 @@ def _budget_limits(max_lines: int | None, max_chars: int | None) -> tuple[int, i
 
 def _call_handoff_fragments(handler: str, params: dict[str, Any]) -> dict[str, Any]:
     try:
-        result = effect_runtime_result(handler, params)
+        result = effect_runtime_result(handler, params, large_local_snapshot=True)
     except EffectRuntimeRejected as exc:
         raise HandoffShardError(exc.diagnostic_code or "envelope", str(exc)) from None
     if not isinstance(result, dict):
