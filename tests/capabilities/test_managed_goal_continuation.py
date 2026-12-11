@@ -485,3 +485,35 @@ def test_idle_material_review_runs_when_replan_retained_and_skips_when_ineligibl
     monkeypatch.setattr(continuation, "_should_run_guard", fake_stopped)
     assert continuation.advance_idle_session(_Service(), Mock(), actor) is None
     assert guard_calls == [True]
+
+
+def test_material_review_bounded_recovery_escalates_after_exhaustion():
+    import pytest
+
+    page_ref = "sha256:" + "c" * 64
+    base_op = "material-review." + hashlib.sha256(page_ref.encode()).hexdigest()[:40]
+    failed_turn = {
+        "status": "completed",
+        "completed_at": "2020-01-01T00:00:00Z",
+        "response": {
+            "native_loopx": {
+                "status": "failed",
+                "effects": {"state_written": False, "quota_spent": False},
+            }
+        },
+    }
+    turns: dict[str, dict[str, object]] = {"managed." + base_op: failed_turn}
+
+    class _Store:
+        def turn_for_client(self, _sid, cid):
+            return turns.get(cid)
+
+    store = _Store()
+    assert continuation._resolve_material_review_operation_id(store, "s1", page_ref) == f"{base_op}.recovery"
+    turns[f"managed.{base_op}.recovery"] = failed_turn
+    assert continuation._resolve_material_review_operation_id(store, "s1", page_ref) == f"{base_op}.recovery.2"
+    turns[f"managed.{base_op}.recovery.2"] = failed_turn
+    assert continuation._resolve_material_review_operation_id(store, "s1", page_ref) == f"{base_op}.recovery.3"
+    turns[f"managed.{base_op}.recovery.3"] = failed_turn
+    with pytest.raises(RuntimeError, match="exhausted bounded recovery attempts"):
+        continuation._resolve_material_review_operation_id(store, "s1", page_ref)

@@ -6,8 +6,13 @@ from collections.abc import Callable, Sequence
 from typing import Any
 
 from ...cli_commands.lark_inbox import build_lark_operator_inbox_urgency_projector
+from ...control_plane.runtime.time import timestamp_age_at_least
 from .steward_commands import native_command, native_goal_source
-from .steward_monitor_turns import _past_precommit_cooldown, resolve_advancement_turn_id
+from .steward_monitor_turns import (
+    ADVANCEMENT_PRECOMMIT_RETRY_COOLDOWN_SECONDS,
+    _past_precommit_cooldown,
+    resolve_advancement_turn_id,
+)
 
 
 def _scoped_inbox_projector(
@@ -39,6 +44,7 @@ _NON_EXECUTABLE_SUMMARY_LANES = (
     "blocker_items",
 )
 _IDLE_MATERIAL_REVIEW_ACTIONS = frozenset({"terminal_no_followup", "monitor_quiet_skip"})
+MAX_MATERIAL_REVIEW_RECOVERY_ATTEMPTS = 3
 
 
 def _should_run_guard(
@@ -64,11 +70,7 @@ def _should_run_guard(
     )
 
 
-def _is_recoverable_material_review_failure(
-    turn: Any,
-    *,
-    now: float | None = None,
-) -> bool:
+def _is_zero_write_material_review_failure(turn: Any) -> bool:
     if not isinstance(turn, dict) or turn.get("status") != "completed":
         return False
     response = turn.get("response")
@@ -78,9 +80,22 @@ def _is_recoverable_material_review_failure(
     if not isinstance(native, dict) or native.get("status") != "failed":
         return False
     effects = native.get("effects")
-    if isinstance(effects, dict) and (effects.get("state_written") is True or effects.get("quota_spent") is True):
-        return False
-    return _past_precommit_cooldown(turn, now)
+    return not (
+        isinstance(effects, dict)
+        and (effects.get("state_written") is True or effects.get("quota_spent") is True)
+    )
+
+
+def _past_material_review_recovery_cooldown(
+    turn: Any,
+    *,
+    attempt: int,
+    now: float | None = None,
+) -> bool:
+    if attempt <= 1:
+        return _past_precommit_cooldown(turn, now)
+    cooldown = ADVANCEMENT_PRECOMMIT_RETRY_COOLDOWN_SECONDS * (2 ** (attempt - 1))
+    return timestamp_age_at_least(turn.get("completed_at"), cooldown, now=now)
 
 
 def _resolve_material_review_operation_id(
@@ -94,12 +109,27 @@ def _resolve_material_review_operation_id(
     first = store.turn_for_client(session, "managed." + base_op)
     if first is None:
         return base_op
-    if not _is_recoverable_material_review_failure(first, now=now):
+    latest = first
+    for attempt in range(1, MAX_MATERIAL_REVIEW_RECOVERY_ATTEMPTS + 1):
+        if not _is_zero_write_material_review_failure(latest):
+            return None
+        recovery_op = f"{base_op}.recovery" if attempt == 1 else f"{base_op}.recovery.{attempt}"
+        recorded = store.turn_for_client(session, "managed." + recovery_op)
+        if recorded is None:
+            if not _past_material_review_recovery_cooldown(latest, attempt=attempt, now=now):
+                return None
+            return recovery_op
+        latest = recorded
+    if not _is_zero_write_material_review_failure(latest):
         return None
-    recovery_op = f"{base_op}.recovery"
-    if store.turn_for_client(session, "managed." + recovery_op) is not None:
+    if not _past_material_review_recovery_cooldown(
+        latest, attempt=MAX_MATERIAL_REVIEW_RECOVERY_ATTEMPTS + 1, now=now
+    ):
         return None
-    return recovery_op
+    raise RuntimeError(
+        "operator inbox material review page exhausted bounded recovery attempts without settlement; "
+        "inspect existing inbox receipts and complete ACK manually"
+    )
 
 
 def _submit_idle_material_review(

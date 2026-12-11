@@ -482,6 +482,7 @@ def test_idle_managed_employee_runs_native_material_review_work_lane_and_dedupli
     captured_prompts: list[str] = []
     adapter = controller.adapters[sid]
     phase = {"step": "unsettled_with_unacked_reply"}
+    reply_writes = {"count": 0}
 
     from loopx.extensions.lark.event_inbox import (
         acknowledge_lark_event_inbox,
@@ -504,6 +505,11 @@ def test_idle_managed_employee_runs_native_material_review_work_lane_and_dedupli
                 provider_receipt="sha256:" + "a" * 64,
                 reply_message_id="om_reply_1",
             )
+            reply_writes["count"] += 1
+        elif step == "transient_ack_failure":
+            # First recovery sees prior verified reply receipt (no duplicate send),
+            # but hits a transient local ACK write failure leaving the item un-ACKed.
+            assert "Recovery check:" in prompt and "om_idle_plain_1 (reply)" in prompt
         elif step == "recover_ack_only":
             # Recovery sees prior verified reply receipt and ONLY ACKs without re-sending.
             assert "Recovery check:" in prompt and "om_idle_plain_1 (reply)" in prompt
@@ -560,17 +566,33 @@ def test_idle_managed_employee_runs_native_material_review_work_lane_and_dedupli
     assert "lark-inbox drain" in captured_prompts[0]
     assert "NOT auto-posted" in captured_prompts[0]
 
-    # 2. Recovery case: after precommit cooldown, unsettled page stays recoverable and checks prior receipts first.
+    # 2. Transient recovery failure: first recovery hits an ACK write error without resending;
+    # once storage recovers, the next bounded recovery (.recovery.2) reuses the verified reply receipt and ACKs.
     monkeypatch.setattr(
-        "loopx.capabilities.native_chat.managed_goal_continuation._past_precommit_cooldown",
-        lambda _turn, _now=None: True,
+        "loopx.capabilities.native_chat.managed_goal_continuation._past_material_review_recovery_cooldown",
+        lambda _turn, *, attempt, now=None: True,
     )
+    phase["step"] = "transient_ack_failure"
+    recovery_turn_1 = advance_idle_session(employee, StewardMonitor(controller), actor)
+    assert recovery_turn_1 is not None
+    assert recovery_turn_1["client_turn_id"] == f"{turn['client_turn_id']}.recovery"
+    finished_recovery_1 = controller.wait_for_turn(
+        session_id=sid, turn_id=recovery_turn_1["turn_id"], timeout_sec=20
+    )
+    assert finished_recovery_1["status"] == "completed", finished_recovery_1.get("error")
+    recovery_native_1 = finished_recovery_1["response"]["native_loopx"]
+    assert recovery_native_1.get("status") == "failed", recovery_native_1
+    assert recovery_native_1["effects"]["quota_spent"] is False
+    assert recovery_native_1["effects"]["state_written"] is False
+    assert inspect_lark_event_inbox(project=project, config_path=config, limit=10)["pending_count"] == 1
+    assert reply_writes["count"] == 1
+
     phase["step"] = "recover_ack_only"
-    recovery_turn = advance_idle_session(employee, StewardMonitor(controller), actor)
-    assert recovery_turn is not None
-    assert recovery_turn["client_turn_id"] == f"{turn['client_turn_id']}.recovery"
+    recovery_turn_2 = advance_idle_session(employee, StewardMonitor(controller), actor)
+    assert recovery_turn_2 is not None
+    assert recovery_turn_2["client_turn_id"] == f"{turn['client_turn_id']}.recovery.2"
     finished_recovery = controller.wait_for_turn(
-        session_id=sid, turn_id=recovery_turn["turn_id"], timeout_sec=20
+        session_id=sid, turn_id=recovery_turn_2["turn_id"], timeout_sec=20
     )
     assert finished_recovery["status"] == "completed", finished_recovery.get("error")
     recovery_native = finished_recovery["response"]["native_loopx"]
@@ -579,6 +601,7 @@ def test_idle_managed_employee_runs_native_material_review_work_lane_and_dedupli
     assert recovery_native["effects"]["state_written"] is True
     assert recovery_native["receipt"]["lineage"]["work_lane_obligation_id"].startswith("work_lane-")
     assert inspect_lark_event_inbox(project=project, config_path=config, limit=10)["pending_count"] == 0
+    assert reply_writes["count"] == 1
 
     # Settled inbox stays quiet (drain any replan turn triggered by committed state writeback).
     post_replan = advance_idle_session(employee, StewardMonitor(controller), actor)
