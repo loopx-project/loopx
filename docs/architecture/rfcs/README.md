@@ -681,6 +681,14 @@ Paired diffs do not certify translation accuracy.
   - **Current boundary:** Reviewed interventions become private decision tests.
     A held-out comparison against a simple Goal check gates the proposed
     scoped trial for net human attention savings.
+- [Bounded Session Retrieval Mechanism Study and Evaluation Plan v0](session-retrieval-benchmark-study-v0.md)
+  ([中文版](session-retrieval-benchmark-study-v0.zh-CN.md))
+  - **Delivery on `main`:** Proposal only.
+  - **Current boundary:** Preregisters a paired Lane-2 mechanism study across
+    control-state only, LoopX bounded SQLite retrieval, out-of-process Obelisk
+    CLI (`raw` vs. LoopX SPI-bounded), and full-history ceilings, gating Stage 2
+    `EdgeBench` checkpoint/full-budget runs on Stage 1 dual-model `microbench`
+    uplift and clean `M1–M3` sentinels without changing any default-off setting.
 - [Long-Horizon Harness Benchmark and Research Program v0](long-horizon-harness-benchmark-research-program-v0.md)
   ([中文版](long-horizon-harness-benchmark-research-program-v0.zh-CN.md))
   - **Delivery on `main`:** Active research and engineering program.
