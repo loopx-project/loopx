@@ -236,7 +236,8 @@ usage 读模型位置不变。准入是"一个纯函数加一次持久写"，因
 - `loopx quota status` 增加 `spend_ceiling` 块：已配置上限、已观测花费、余量、窗口、覆盖度
   与最近一次拒绝原因。
 - 类型化原因码：`spend_ceiling_exceeded`、`spend_measurement_unreadable`、
-  `spend_price_unknown`、`spend_launch_bound_unavailable`、`spend_reservation_breach`、
+  `spend_price_unknown`、`spend_launch_bound_unit_mismatch`、
+  `spend_launch_bound_unavailable`、`spend_reservation_breach`、
   `spend_ceiling_conflict`。
 - 运维动作：配置、预览、读取，以及附带无法再花费声明的预留释放。任何动作都不得按时间
   自动释放预留。

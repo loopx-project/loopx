@@ -32,6 +32,7 @@ export type SpendReason =
   | "spend_measurement_unreadable"
   | "spend_measurement_incomplete"
   | "spend_price_unknown"
+  | "spend_launch_bound_unit_mismatch"
   | "spend_launch_bound_unavailable"
   | "unconfigured";
 
@@ -139,6 +140,7 @@ const SPEND_REASONS = [
   "spend_measurement_unreadable",
   "spend_measurement_incomplete",
   "spend_price_unknown",
+  "spend_launch_bound_unit_mismatch",
   "spend_launch_bound_unavailable",
   "unconfigured",
 ] as const;
@@ -504,6 +506,13 @@ function evaluateRule(rule: Rule, observation: SpendObservation | null,
       : null,
     warning: null,
   };
+  // A declared bound must be expressed in the same unit the rule measures,
+  // whatever the mode: soft rules still hold the bound at admission, so a
+  // cross-unit amount would settle against a mismatch. Surface it as a typed
+  // decision instead of rejecting the whole request.
+  if (launchBound && launchBound.unit !== rule.unit) {
+    return {...base, decision: "deny", reason_code: "spend_launch_bound_unit_mismatch"};
+  }
   if (!observation || observation.coverage === "unreadable") {
     // A hard ceiling never admits on unprovable spend; only soft mode may warn.
     if (rule.mode === "soft" && rule.unknown_spend === "admit_with_warning") {
@@ -543,6 +552,7 @@ const REASON_PRECEDENCE: SpendReason[] = [
   "spend_measurement_unreadable",
   "spend_measurement_incomplete",
   "spend_price_unknown",
+  "spend_launch_bound_unit_mismatch",
   "spend_launch_bound_unavailable",
   "spend_ceiling_exceeded",
 ];
@@ -624,11 +634,10 @@ function observation(value: unknown, ruleUnit: SpendUnit | null): SpendObservati
   return {unit: u, observed, coverage};
 }
 
-function launchBound(value: unknown, ruleUnit: SpendUnit | null): SpendLaunchBound | null {
+function launchBound(value: unknown): SpendLaunchBound | null {
   if (value == null) return null;
   const p = requireJsonObject(value, "launch bound");
   const u = unit(p.unit);
-  if (ruleUnit && u !== ruleUnit) fail("launch bound unit does not match the ceiling unit");
   const amount = positiveAmount(p.amount, u);
   return {
     unit: u,
@@ -749,8 +758,7 @@ export async function manageSpendCeiling(p: JsonObject): Promise<JsonObject> {
       }
       const observed = observations(p.observations, rules);
       confirmSettlements(store, visibleRunUsage(p.visible_run_usage), observed, store.rules);
-      const units = new Set(rules.map(r => r.unit));
-      const bound = launchBound(p.launch_bound, units.size === 1 ? [...units][0] : null);
+      const bound = launchBound(p.launch_bound);
       const decision = evaluateSpendDecision({
         goalId: goal, agentId: s.agent_id, rules,
         observations: observed, launchBound: bound,
