@@ -12,7 +12,7 @@ import { imagePathNote } from '../../attachments.js';
 import { goalContextBlock } from './context.js';
 import { applyProposal, boundedVisibleText, CoreError, coreJson, goalLocale, grantedWorkspaces, loadProposal, previewGoalCreate, registeredGoalRoot, workspaceRef, type GoalDraft } from './core.js';
 import { coreUrl } from './proxy.js';
-import { cliFromEnv, ControllerProfileContextConflict, GoalStateCache, GoalStatusUnavailable, previewControllerProfile, readControllerLaunch, readControllerTurn, readGoalState, startControllerRole, submitControllerInput, type ControllerProfileInput, type ControllerTurnSubject, type GoalState, type LoopxCli } from './status.js';
+import { cliFromEnv, ControllerProfileContextConflict, GoalStateCache, GoalStatusUnavailable, oarRuntimeForAdapter, previewControllerProfile, readControllerLaunch, readControllerTurn, readGoalState, startControllerRole, submitControllerInput, type ControllerProfileInput, type ControllerTurnSubject, type GoalState, type LoopxCli } from './status.js';
 import { isSessionLoopxCleared, type LoopxLookup, type SessionLoopx } from '../../session-enrich.js';
 
 export interface LoopxDeps {
@@ -164,13 +164,21 @@ export class LoopxService implements LoopxHooks {
     return {
       bindings: () => {
         this.bindingsRead ??= coreJson<{
-          bindings?: Array<{ session_id?: string; goal_id?: string; goal_title?: string | null; host_surface?: string }>;
+          bindings?: Array<{ session_id?: string; goal_id?: string; goal_title?: string | null; host_surface?: string; agent_id?: string | null }>;
           managed_upstream_sessions?: Array<{ session_id?: string }>;
           managed_upstream_complete?: boolean;
         }>('/api/attached-sessions', {}, this.core).then((res) => {
-          const out = new Map<string, { goalId: string; goalTitle: string | null; hostSurface: string }>();
+          const out = new Map<string, { goalId: string; goalTitle: string | null; hostSurface: string; agentId?: string | null }>();
           for (const row of res.bindings ?? []) {
-            if (typeof row.session_id === 'string' && typeof row.goal_id === 'string') out.set(row.session_id, { goalId: row.goal_id, goalTitle: row.goal_title ?? null, hostSurface: String(row.host_surface ?? '') });
+            if (typeof row.session_id === 'string' && typeof row.goal_id === 'string') {
+              const agentId = typeof row.agent_id === 'string' && row.agent_id.trim() ? row.agent_id.trim() : null;
+              out.set(row.session_id, {
+                goalId: row.goal_id,
+                goalTitle: row.goal_title ?? null,
+                hostSurface: String(row.host_surface ?? ''),
+                ...(agentId ? { agentId } : {}),
+              });
+            }
           }
           const sessions = res.managed_upstream_sessions;
           const complete = res.managed_upstream_complete === undefined
@@ -270,7 +278,7 @@ export class LoopxService implements LoopxHooks {
       try { if (root) workspace = realpathSync(root); } catch { /* the root is gone; the thread's own directory stands */ }
       if (!isWithinWorkdirs(workspace, this.deps.dirs.all())) workspace = thread.cwd;
       this.bindings.set(thread.id, {
-        goalId: info.goalId, goalAgentId, managedAgentId: earlier?.managedAgentId ?? null, goalInstanceId: earlier?.goalInstanceId ?? null,
+        goalId: info.goalId, goalAgentId, managedAgentId: info.agentId ?? earlier?.managedAgentId ?? null, goalInstanceId: earlier?.goalInstanceId ?? null,
         workspace, permission, goalTitle: titles.get(info.goalId) ?? info.goalTitle, basis: info.basis, source: info.source,
       });
       manager.announceLoopx(thread.id);
@@ -575,7 +583,10 @@ export class LoopxService implements LoopxHooks {
         ...(typeof input.model === 'string' && input.model ? { model: input.model } : {}),
         ...(typeof input.effort === 'string' && input.effort ? { effort: input.effort } : {}),
       });
-      this.bindings.set(thread.id, { goalId, goalAgentId, managedAgentId: earlier?.managedAgentId ?? null, goalInstanceId: earlier?.goalInstanceId ?? null, workspace, permission, goalTitle: state.title, basis: 'workbench', source: 'join' });
+      const namedManagedAgentId = typeof input.managedAgentId === 'string' && input.managedAgentId.trim()
+        ? input.managedAgentId.trim()
+        : (typeof input.agentId === 'string' && input.agentId.trim() ? input.agentId.trim() : null);
+      this.bindings.set(thread.id, { goalId, goalAgentId, managedAgentId: namedManagedAgentId ?? earlier?.managedAgentId ?? null, goalInstanceId: earlier?.goalInstanceId ?? null, workspace, permission, goalTitle: state.title, basis: 'workbench', source: 'join' });
       manager.announceLoopx(thread.id);
       manager.autoHandover.setOverride(thread.id, false);
       const text = typeof input.text === 'string' && input.text.trim() ? input.text.trim() : '';
@@ -594,6 +605,7 @@ export class LoopxService implements LoopxHooks {
     goalId: string;
     threadId?: string | null;
     agent?: string;
+    managedAgentId?: string | null;
     permission?: LoopxPermission;
     cwd?: string;
   }): Promise<{ goalId: string; goalTitle: string; workspace: string; permission: LoopxPermission }> {
@@ -634,10 +646,15 @@ export class LoopxService implements LoopxHooks {
     const workspace = await this.resolveGoalWorkspace(goalId, [input.cwd, threadBaseCwd]);
 
     if (thread && this.manager) {
+      const explicitManagedAgentId = typeof input.managedAgentId === 'string' && input.managedAgentId.trim()
+        ? input.managedAgentId.trim()
+        : (typeof thread.loopxInfo?.agentId === 'string' && thread.loopxInfo.agentId.trim()
+          ? thread.loopxInfo.agentId.trim()
+          : null);
       this.bindings.set(thread.id, {
         goalId,
         goalAgentId,
-        managedAgentId: earlier?.managedAgentId ?? null,
+        managedAgentId: explicitManagedAgentId ?? earlier?.managedAgentId ?? null,
         goalInstanceId: earlier?.goalInstanceId ?? null,
         workspace,
         permission,
@@ -988,7 +1005,9 @@ export class LoopxService implements LoopxHooks {
   async controllerProfile(threadId: string, input: { workspace?: unknown; validator?: unknown; todoId?: unknown; deadline?: unknown; contextStrategy?: unknown }) {
     const binding = this.bindings.get(threadId);
     const thread = binding && this.manager?.threadView(threadId);
-    if (!binding || !thread || this.deps.adapters.get(thread.agent)?.id !== 'codex') {
+    const adapter = binding && thread ? this.deps.adapters.get(thread.agent) : undefined;
+    const oarRuntime = adapter ? oarRuntimeForAdapter(adapter.id) : null;
+    if (!binding || !thread || (adapter?.id !== 'codex' && !oarRuntime)) {
       throw new HttpError(404, 'controller_profile_unavailable', { code: 'controller_profile_unavailable' });
     }
     if (binding.permission !== 'workspace_auto') {
@@ -1025,6 +1044,7 @@ export class LoopxService implements LoopxHooks {
     const instance = randomUUID();
     const profile: ControllerProfileInput = { goalId: binding.goalId,
       agentId: binding.managedAgentId ?? binding.goalAgentId, project, workspace, deadline, contextStrategy,
+      ...(oarRuntime ? { oarRuntime } : {}),
       ...(todoId === undefined ? { validator: validator! } : { todoId, instance }) };
     const configDir = todoId === undefined ? undefined
       : (await this.deps.adapters.get(thread.agent)?.sessionLocation?.(null, thread.cwd))?.configDir;
@@ -1034,10 +1054,10 @@ export class LoopxService implements LoopxHooks {
           ? ControllerProfileContextConflict.code : 'controller_profile_unavailable';
         throw new HttpError(409, code, { code });
       });
-    if (!fingerprint) return preview;
+    if (!fingerprint && !(oarRuntime && preview.workSelected)) return preview;
     const dir = join(this.deps.dataDir, 'loopx-controller-launches');
     mkdirSync(dir, { recursive: true, mode: 0o700 });
-    const reviewed: ReviewedControllerLaunch = { threadId, goalInstanceId: binding.goalInstanceId, profile, fingerprint, configDir };
+    const reviewed: ReviewedControllerLaunch = { threadId, goalInstanceId: binding.goalInstanceId, profile, fingerprint: fingerprint ?? '', configDir };
     writeFileSync(join(dir, instance + '.json'), JSON.stringify(reviewed), { flag: 'wx', mode: 0o600, flush: true });
     return { ...preview, launchId: instance, workerWorkspace: relative(profile.project, profile.workspace) };
   }
@@ -1063,8 +1083,11 @@ export class LoopxService implements LoopxHooks {
     const reviewChanged = file + '.review-changed';
     if (execute && !existsSync(started)) {
       const adapter = this.deps.adapters.get(thread.agent);
+      const oarRuntime = adapter ? oarRuntimeForAdapter(adapter.id) : null;
       const configDir = (await adapter?.sessionLocation?.(null, thread.cwd))?.configDir;
-      if (adapter?.id !== 'codex' || configDir !== reviewed.configDir
+      if ((adapter?.id !== 'codex' && oarRuntime !== reviewed.profile.oarRuntime)
+        || (!oarRuntime && adapter?.id !== 'codex')
+        || configDir !== reviewed.configDir
         || await this.resolveGoalWorkspace(binding.goalId, [binding.workspace]) !== reviewed.profile.project
         || this.bindings.get(threadId) !== binding) throw new HttpError(409, 'The reviewed Goal conversation changed');
       try {

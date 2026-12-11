@@ -173,12 +173,13 @@ def test_pi_extension_never_infers_prompt_origin_from_compaction() -> None:
     assert "session_compact" not in adapter
     assert "hostGenerated" not in adapter
     assert "hostGenerated" not in runtime
-    # Every pause keeps a durable reason, and both pause paths report it: the
-    # previous silent user-prompt pause is what made a stalled loop look healthy.
-    assert 'pauseReason: "user_prompt"' in runtime
+    # Durable pauses keep an explicit reason (explicit_pause, aborted,
+    # auth_expired), while ordinary in-band user guidance keeps autoResume armed.
+    assert 'reason = "explicit_pause"' in runtime
     assert 'pauseReason: "aborted"' in runtime
+    assert '"auth_expired"' in runtime
     assert 'pauseReason: ""' in runtime
-    assert "auto-continuation paused by user input" in runtime
+    assert "auto-continuation paused" in runtime
 
 
 def test_pi_extension_declares_the_packet_fields_it_reads() -> None:

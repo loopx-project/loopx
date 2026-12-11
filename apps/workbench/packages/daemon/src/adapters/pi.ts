@@ -471,7 +471,9 @@ export function piGoalSnapshot(bridge: PiGoalBridgeState | null): GoalSnapshot |
   const paused = bridge.autoResume === false;
   let objective = bridge.goalId;
   if (paused) {
-    if (bridge.pauseReason === 'user_prompt') objective = `${bridge.goalId}（因用户输入已暂停自动续跑）`;
+    if (bridge.pauseReason === 'explicit_pause') objective = `${bridge.goalId}（已手动暂停自动续跑）`;
+    else if (bridge.pauseReason === 'auth_expired') objective = `${bridge.goalId}（因认证失效已暂停自动续跑）`;
+    else if (bridge.pauseReason === 'user_prompt') objective = `${bridge.goalId}（因用户输入已暂停自动续跑）`;
     else if (bridge.pauseReason === 'aborted') objective = `${bridge.goalId}（已中断并暂停自动续跑）`;
     else objective = `${bridge.goalId}（自动续跑已暂停）`;
   }
@@ -1147,8 +1149,9 @@ export class PiRpcAdapter implements AgentAdapter {
     const sessionPath = await findSessionFile(join(configDir, 'sessions'), agentSessionId, 1, (name, id) => name.endsWith(`_${id}.jsonl`));
     const coreSessionIds = piCoreSessionIds(sessionPath, this.env);
     const bridge = sessionPath && cwd ? await readPiGoalBridgeState(sessionPath, cwd, this.env) : null;
+    const bridgeAgentId = typeof bridge?.agentId === 'string' && bridge.agentId.trim() ? bridge.agentId.trim() : undefined;
     const loopxGoalHint = bridge && bridge.terminal !== true
-      ? { goalId: bridge.goalId, kind: 'activation' as const }
+      ? { goalId: bridge.goalId, kind: 'activation' as const, ...(bridgeAgentId ? { agentId: bridgeAgentId } : {}) }
       : null;
     return {
       configDir,

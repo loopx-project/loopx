@@ -6,7 +6,7 @@ import { test } from 'node:test';
 import { corePermission, fromCorePermission, goalAgentFor, goalThreadMode, LoopxBindings, permissionAvailable, type GoalAdapter, type LoopxBinding } from '../src/adapters/loopx/binding.js';
 import { goalContextBlock } from '../src/adapters/loopx/context.js';
 import { boundedVisibleText, goalCreateRequest, goalLocale, workspaceRef } from '../src/adapters/loopx/core.js';
-import { GoalStateCache, GoalStatusUnavailable, projectGoalState, readControllerTurn, readGoalState } from '../src/adapters/loopx/status.js';
+import { GoalStateCache, GoalStatusUnavailable, oarRuntimeForAdapter, previewControllerProfile, projectGoalState, readControllerTurn, readGoalState, roleArguments } from '../src/adapters/loopx/status.js';
 
 const payload = (over: Record<string, unknown> = {}) => ({
   goal_filter: 'g1',
@@ -233,4 +233,64 @@ test('registry membership keeps a stopped or unreadable Goal distinct from a del
     error => error instanceof GoalStatusUnavailable && error.goalTitle === undefined);
   const removed = { ...registered, registry_member: false, status: 'legacy-runtime' };
   assert.throws(() => projectGoalState({ ...payload(), run_history: { goals: [removed] } }, 'g1'), /goal_not_found/);
+});
+
+test('OAR-managed Workbench runtimes map to --host oar --oar-runtime <runtime> with named agent_id', async () => {
+  assert.equal(oarRuntimeForAdapter('pi'), 'pi');
+  assert.equal(oarRuntimeForAdapter('opencode'), 'opencode');
+  assert.equal(oarRuntimeForAdapter('agy'), 'antigravity');
+  assert.equal(oarRuntimeForAdapter('codex'), null);
+
+  const oarArgs = roleArguments({
+    goalId: 'personal-loopx-maintenance',
+    agentId: 'edgebench-analysis-20261004',
+    project: 'personal-loopx-maintenance',
+    workspace: '/w',
+    deadline: 1800,
+    validator: 'true',
+    oarRuntime: 'pi',
+  });
+  assert.deepEqual(oarArgs.slice(0, 10), [
+    '--goal-id', 'personal-loopx-maintenance',
+    '--agent-id', 'edgebench-analysis-20261004',
+    '--project', 'personal-loopx-maintenance',
+    '--host', 'oar',
+    '--oar-runtime', 'pi',
+  ]);
+  assert.equal(oarArgs.includes('--codex-controller-worker-preview'), false);
+
+  const previewFixture = {
+    ok: true,
+    schema_version: 'loopx_turn_execution_v0',
+    mode: 'run_once',
+    dry_run: true,
+    status: 'preview',
+    host: 'oar',
+    effects: { host_invoked: false, state_written: false, quota_spent: false, scheduler_acknowledged: false },
+    route: { host: 'oar', would_invoke_host: true, selected_todo_id: 'todo_1' },
+  };
+  const cli = {
+    registry: 'fixture-registry.json',
+    command: [
+      process.execPath,
+      '-e',
+      `const args = process.argv.slice(2);
+       if (!args.includes('--host') || args[args.indexOf('--host') + 1] !== 'oar') process.exit(1);
+       if (!args.includes('--oar-runtime') || args[args.indexOf('--oar-runtime') + 1] !== 'pi') process.exit(2);
+       if (!args.includes('--agent-id') || args[args.indexOf('--agent-id') + 1] !== 'edgebench-analysis-20261004') process.exit(3);
+       console.log(JSON.stringify(${JSON.stringify(previewFixture)}));`,
+      '--',
+    ],
+  };
+  const preview = await previewControllerProfile(cli, {
+    goalId: 'personal-loopx-maintenance',
+    agentId: 'edgebench-analysis-20261004',
+    project: 'personal-loopx-maintenance',
+    workspace: '/w',
+    deadline: 1800,
+    todoId: 'todo_1',
+    instance: 'turn-1',
+    oarRuntime: 'pi',
+  });
+  assert.deepEqual(preview, { iterationContext: 'fresh', operatorInput: false, workSelected: true });
 });

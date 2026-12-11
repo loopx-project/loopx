@@ -488,7 +488,7 @@ export interface AgentAdapter {
     /** Alternate host session ids this adapter registers in Core bindings (e.g. path-digested keys). */
     coreSessionIds?: string[];
     /** Durable host-bridge Goal clue discovered alongside the session file. */
-    loopxGoalHint?: { goalId: string; kind: 'bootstrap' | 'activation' } | null;
+    loopxGoalHint?: { goalId: string; kind: 'bootstrap' | 'activation'; agentId?: string } | null;
   }>;
   /**
    * Copies a session file of another instance of the same agent (another account) into this
