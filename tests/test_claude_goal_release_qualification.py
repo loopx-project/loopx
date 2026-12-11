@@ -184,14 +184,44 @@ def test_real_claude_stdio_mcp_binding_and_identity_gate(tmp_path):
                     [sys.executable, str(entry), "off"],
                     check=True, cwd=nested, env=params.env, capture_output=True, timeout=30,
                 )
-                assert not (project / ".claude" / "loop.md").exists()
-                for tool, arguments in (
-                    ("host_prompt", {}),
-                    ("should_run", {}),
-                    ("claim_task", {"todo_id": "todo_reducer", "agent_id": runner.shared.AGENT}),
+                loop_md = project / ".claude" / "loop.md"
+                assert not loop_md.exists()
+
+                async def assert_disarmed() -> None:
+                    for tool, arguments in (
+                        ("host_prompt", {}),
+                        ("should_run", {}),
+                        ("claim_task", {"todo_id": "todo_reducer", "agent_id": runner.shared.AGENT}),
+                    ):
+                        stopped = await session.call_tool(tool, arguments)
+                        assert json.loads(stopped.content[0].text)["ok"] is False
+
+                await assert_disarmed()
+                status_off = subprocess.run(
+                    [sys.executable, str(entry), "status"],
+                    check=True, cwd=nested, env=params.env, capture_output=True, text=True, timeout=30,
+                )
+                assert f"goal      : {runner.shared.GOAL}" in status_off.stdout
+                assert "not armed" in status_off.stdout
+
+                # Ordinary native Claude `.claude/loop.md` (no LoopX marker) and
+                # invalid/unregistered markers must NOT re-arm LoopX on this connection.
+                loop_md.parent.mkdir(parents=True, exist_ok=True)
+                for non_armed_content in (
+                    "Check open pull requests every 10 minutes and summarize failures.\n",
+                    "<!-- loopx:armed {not json} -->\n",
+                    f'<!-- loopx:armed {json.dumps({"goal_id": runner.shared.GOAL})} -->\n',
+                    f'<!-- loopx:armed {json.dumps({"goal_id": "unknown-goal", "agent_id": runner.shared.AGENT})} -->\n',
+                    f'<!-- loopx:armed {json.dumps({"goal_id": runner.shared.GOAL, "agent_id": "unregistered-agent"})} -->\n',
                 ):
-                    stopped = await session.call_tool(tool, arguments)
-                    assert json.loads(stopped.content[0].text)["ok"] is False
+                    loop_md.write_text(non_armed_content, encoding="utf-8")
+                    await assert_disarmed()
+                    status_native = subprocess.run(
+                        [sys.executable, str(entry), "status"],
+                        check=True, cwd=nested, env=params.env, capture_output=True, text=True, timeout=30,
+                    )
+                    assert f"goal      : {runner.shared.GOAL}" in status_native.stdout
+                    assert "not armed" in status_native.stdout
 
                 subprocess.run(
                     [sys.executable, str(entry), "on"],
@@ -204,6 +234,90 @@ def test_real_claude_stdio_mcp_binding_and_identity_gate(tmp_path):
                 assert resumed_guard["selected_todo"]["todo_id"] == "todo_reducer"
     asyncio.run(exercise())
     assert state.read_bytes() == before
+
+
+def test_file_backed_claude_stdio_mcp_keeps_native_loop_md_disarmed(tmp_path):
+    pytest.importorskip("mcp.server.fastmcp")
+    from mcp import ClientSession, StdioServerParameters
+    from mcp.client.stdio import stdio_client
+    from loopx.claude_goal_mode.scripts.goalmode_cmd import write_loop_md
+
+    spec = importlib.util.spec_from_file_location(
+        "heartbeat_fixture_file", REPO / "examples/control_plane/heartbeat-quota-flow-smoke.py",
+    )
+    fixture = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(fixture)
+    project, runtime, registry = fixture.write_fixture(tmp_path)
+    config = json.loads(registry.read_text(encoding="utf-8"))
+    goal = config["goals"][0]
+    goal_id = goal["id"]
+    agent_id = runner.shared.AGENT
+    goal["coordination"] = {"registered_agents": [agent_id]}
+    registry.write_text(json.dumps(config), encoding="utf-8")
+    runtime.mkdir(parents=True, exist_ok=True)
+    (runtime / "registry.global.json").write_text(json.dumps(config), encoding="utf-8")
+
+    launcher = project / "bin/loopx"
+    launcher.parent.mkdir(parents=True, exist_ok=True)
+    launcher.write_text(
+        "#!/bin/sh\nexport LOOPX_PYTHON=" + shlex.quote(sys.executable) + "\nexec "
+        + shlex.join([
+            str(REPO / "scripts/loopx"),
+            "--registry", str(registry),
+            "--runtime-root", str(runtime),
+        ]) + ' "$@"\n',
+        encoding="utf-8",
+    )
+    launcher.chmod(0o700)
+
+    write_loop_md(project, goal_id, agent_id)
+    params = StdioServerParameters(
+        command=sys.executable,
+        args=[str(REPO / "loopx/claude_goal_mode/mcp/loopx_mcp.py")],
+        cwd=str(project),
+        env=runner.shared.host_environment(tmp_path, launcher),
+    )
+    entry = REPO / "loopx/claude_goal_mode/scripts/goalmode_cmd.py"
+
+    async def exercise():
+        async with stdio_client(params) as (read, write):
+            async with ClientSession(read, write) as session:
+                await session.initialize()
+                armed_guard = json.loads((await session.call_tool("should_run", {})).content[0].text)
+                assert armed_guard["ok"] is True
+                todo_id = armed_guard["selected_todo"]["todo_id"]
+
+                subprocess.run(
+                    [sys.executable, str(entry), "off"],
+                    check=True, cwd=project, env=params.env, capture_output=True, timeout=30,
+                )
+                loop_md = project / ".claude" / "loop.md"
+                loop_md.parent.mkdir(parents=True, exist_ok=True)
+                loop_md.write_text("Run native Claude checklist every 15m.\n", encoding="utf-8")
+
+                for tool, arguments in (
+                    ("host_prompt", {}),
+                    ("should_run", {}),
+                    ("claim_task", {"todo_id": todo_id, "agent_id": agent_id}),
+                ):
+                    stopped = await session.call_tool(tool, arguments)
+                    assert json.loads(stopped.content[0].text)["ok"] is False
+
+                status_out = subprocess.run(
+                    [sys.executable, str(entry), "status"],
+                    check=True, cwd=project, env=params.env, capture_output=True, text=True, timeout=30,
+                )
+                assert f"goal      : {goal_id}" in status_out.stdout
+                assert "not armed" in status_out.stdout
+
+                subprocess.run(
+                    [sys.executable, str(entry), "on"],
+                    check=True, cwd=project, env=params.env, capture_output=True, timeout=30,
+                )
+                resumed = json.loads((await session.call_tool("should_run", {})).content[0].text)
+                assert resumed["ok"] is True and resumed["goal_id"] == goal_id
+
+    asyncio.run(exercise())
 
 
 def _run_projected_action(

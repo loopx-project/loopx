@@ -36,7 +36,7 @@ DEFAULT_AGENT = "cc"
 
 # registry-driven context, shared with the hooks/MCP
 sys.path.insert(0, str(HERE.parent / "hooks"))
-from goal_state import goal_context, find_registry, loop_md_path  # noqa: E402
+from goal_state import find_registry, goal_context, is_armed, loop_md_path  # noqa: E402
 from stdio_utf8 import pin_utf8_stdio  # noqa: E402
 from loopx.control_plane.heartbeat.rules import (  # noqa: E402
     HOST_LOOP_SAFETY_RULE,
@@ -183,7 +183,7 @@ def print_status(ctx):
         if t:
             print(f"   ▸ {t}")
     armed_root = Path(ctx.get("project_root") or Path.cwd())
-    armed = "armed (.claude/loop.md present)" if loop_md_path(armed_root).exists() else "not armed (run /loopx to arm)"
+    armed = "armed (.claude/loop.md present)" if is_armed(armed_root) else "not armed (run /loopx to arm)"
     print(f"loop      : {armed} — drive with native /loop")
 
 

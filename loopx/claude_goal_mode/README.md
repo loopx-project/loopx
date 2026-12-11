@@ -129,10 +129,12 @@ server load.
 /loopx off        # disarm LoopX Goal mode for this project
 ```
 
-The Claude MCP adapter reads the project's armed state on every call. After
-`/loopx off`, a pending Claude wakeup cannot start LoopX work through that
-adapter. The Goal and its Todos remain available via `/loopx status`. Use
-`/loopx on` to re-arm the project. Claude owns the native timer. Press Esc
+The Claude MCP adapter reads the project's armed binding from the `loopx:armed`
+marker in `.claude/loop.md` on every call. After `/loopx off` — including if
+you later write an ordinary native Claude `.claude/loop.md` without a valid
+LoopX Goal and Agent marker — a pending Claude wakeup cannot start LoopX work
+through that adapter. The Goal and its Todos remain available via `/loopx status`.
+Use `/loopx on` to re-arm the project. Claude owns the native timer. Press Esc
 while a self-paced loop waits, or ask Claude to cancel a fixed-interval job.
 See [Claude Code's scheduling controls](https://code.claude.com/docs/en/scheduled-tasks#stop-a-loop).
 
