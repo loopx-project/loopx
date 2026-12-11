@@ -28,6 +28,7 @@
   "goal.checkpoint_read_context.resolve",
   "goal.checkpoint_read_context.commit",
   "goal.checkpoint_read_context.inspect_replay",
+  "goal.global_registry_health.evaluate",
   "performance_diagnosis.inspect",
   "progress_review.context.qualify",
   "state.recovery.archive.verify",
