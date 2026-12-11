@@ -37,5 +37,11 @@
   "explore.counterfactual_continuation.evaluate",
   "explore.evolutionary_population.evaluate",
   "explore.trajectory_plateau.evaluate",
-  "explore.checkpoint_ratchet.evaluate"
+  "explore.checkpoint_ratchet.evaluate",
+  "handoff.fragments.split",
+  "handoff.fragments.parse",
+  "handoff.fragments.reassemble",
+  "handoff.fragments.restore",
+  "handoff.fragments.extract",
+  "handoff.fragments.manifest"
 ]
