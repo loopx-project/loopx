@@ -1328,6 +1328,23 @@ export function TimelineDispatchCard({
   );
 }
 
+export function resetPatrolSummaryScroll(container: HTMLElement | null): void {
+  if (!container) return;
+  if (typeof container.scrollTop === 'number' && container.scrollTop !== 0) {
+    container.scrollTop = 0;
+  }
+  if (typeof container.scrollLeft === 'number' && container.scrollLeft !== 0) {
+    container.scrollLeft = 0;
+  }
+  if (typeof container.querySelectorAll === 'function') {
+    const clampedNodes = container.querySelectorAll<HTMLElement>('.wb-patrol-md, .wb-patrol-line');
+    for (const node of clampedNodes) {
+      if (typeof node.scrollTop === 'number' && node.scrollTop !== 0) node.scrollTop = 0;
+      if (typeof node.scrollLeft === 'number' && node.scrollLeft !== 0) node.scrollLeft = 0;
+    }
+  }
+}
+
 export function TimelinePatrolCard({
   event,
   taskTitle,
@@ -1342,29 +1359,78 @@ export function TimelinePatrolCard({
   onOpenThread?: (threadId: string) => void;
 }) {
   const [expanded, setExpanded] = useState(false);
+  const bodyId = useId();
+  const toggleRef = useRef<HTMLButtonElement | null>(null);
+  const bodyRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!expanded) {
+      if (
+        typeof document !== 'undefined' &&
+        document.activeElement &&
+        typeof bodyRef.current?.contains === 'function' &&
+        bodyRef.current.contains(document.activeElement)
+      ) {
+        toggleRef.current?.focus({ preventScroll: true });
+      }
+      resetPatrolSummaryScroll(bodyRef.current);
+    }
+  }, [expanded]);
+
   const formatted = formatPatrolEventDisplay(event, taskTitle);
   if (!formatted.summary) return null;
   const timeStr = event.createdAt ? clockLabel(event.createdAt) : '';
+  const showHeadline = Boolean(formatted.headline && formatted.headline !== t('mainConv.patrol.tag'));
 
   return (
     <div className="row timeline-patrol-row" data-testid="timeline-patrol-card" data-patrol-id={event.id} data-patrol-kind={event.kind}>
       <aside className={`wb-patrol-card is-inline is-${formatted.tone}`} data-testid="wb-patrol-card" aria-label={t('mainConv.patrol.tag')}>
         <div className="wb-patrol-head">
-          <span className="wb-patrol-tag">{t('mainConv.patrol.tag')}</span>
-          {formatted.headline && formatted.headline !== t('mainConv.patrol.tag') && (
-            <span className={`wb-patrol-headline is-${formatted.tone}`} data-testid="wb-patrol-headline">
-              {formatted.headline}
+          <div className="wb-patrol-head-meta">
+            <span className="wb-patrol-tag">{t('mainConv.patrol.tag')}</span>
+            {showHeadline && (
+              <span className={`wb-patrol-headline is-${formatted.tone}`} data-testid="wb-patrol-headline">
+                <span className="wb-patrol-dot" aria-hidden="true" />
+                {formatted.headline}
+              </span>
+            )}
+            {timeStr && (
+              <>
+                <span className="wb-patrol-sep" aria-hidden="true">·</span>
+                <time className="wb-patrol-time" dateTime={event.createdAt}>{timeStr}</time>
+              </>
+            )}
+          </div>
+          <button
+            ref={toggleRef}
+            type="button"
+            className="wb-patrol-toggle"
+            data-testid="wb-patrol-toggle"
+            aria-expanded={expanded}
+            aria-controls={bodyId}
+            onClick={() => setExpanded((v) => !v)}
+          >
+            <span>{expanded ? t('mainConv.patrol.collapse') : t('mainConv.patrol.expand')}</span>
+            <span className={`wb-patrol-toggle-chev${expanded ? ' is-open' : ''}`} aria-hidden="true">
+              <IconChevron size={12} open />
             </span>
-          )}
-          {timeStr && <time className="wb-patrol-time" dateTime={event.createdAt}>{timeStr}</time>}
+          </button>
         </div>
-        <div className={`wb-patrol-body${expanded ? ' is-expanded' : ''}`}>
+        <div
+          id={bodyId}
+          ref={bodyRef}
+          className={`wb-patrol-body${expanded ? ' is-expanded' : ''}`}
+          onBlur={() => {
+            if (!expanded) resetPatrolSummaryScroll(bodyRef.current);
+          }}
+        >
           <EntityMarkdown
             text={formatted.summary}
             entityIndex={entityIndex}
             onOpenEntity={onOpenEntity}
             onOpenThread={onOpenThread}
             className="markdown wb-patrol-md"
+            linkTabIndex={expanded ? undefined : -1}
           />
           {expanded && formatted.technicalDetail && (
             <div className="wb-patrol-tech" data-testid="wb-patrol-tech-detail">
@@ -1373,15 +1439,6 @@ export function TimelinePatrolCard({
             </div>
           )}
         </div>
-        <button
-          type="button"
-          className="wb-patrol-toggle"
-          data-testid="wb-patrol-toggle"
-          aria-expanded={expanded}
-          onClick={() => setExpanded((v) => !v)}
-        >
-          {expanded ? t('mainConv.patrol.collapse') : t('mainConv.patrol.expand')}
-        </button>
       </aside>
     </div>
   );
