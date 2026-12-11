@@ -33,6 +33,19 @@ import {
   requireStringLiteral,
 } from "../runtime_decode.ts";
 import { parseTodoTimestampMicros } from "../runtime_timestamp.ts";
+import {
+  METRIC_POINT_STATUSES,
+  METRIC_RUNNER_STRATEGIES,
+  type MetricPointStatus,
+  type MetricRunnerStrategy,
+} from "../goals/acceptance_tree.ts";
+
+export {
+  METRIC_POINT_STATUSES,
+  METRIC_RUNNER_STRATEGIES,
+  type MetricPointStatus,
+  type MetricRunnerStrategy,
+};
 
 export const BENCHMARK_FRONTIER_QUALIFICATION_SCHEMA =
   "loopx_frontier_model_qualification_v0" as const;
@@ -57,16 +70,6 @@ export const MODEL_ROUTE_SOURCES = [
   "implicit_fallback",
 ] as const;
 export type ModelRouteSource = (typeof MODEL_ROUTE_SOURCES)[number];
-
-export const METRIC_RUNNER_STRATEGIES = ["single_shot", "paired_abba"] as const;
-export type MetricRunnerStrategy = (typeof METRIC_RUNNER_STRATEGIES)[number];
-
-export const METRIC_POINT_STATUSES = [
-  "promoted",
-  "regressed",
-  "diagnostic_only",
-] as const;
-export type MetricPointStatus = (typeof METRIC_POINT_STATUSES)[number];
 
 const GATE_EVALUATION_VERDICTS = ["passed", "failed", "unverified"] as const;
 type GateEvaluationVerdict = (typeof GATE_EVALUATION_VERDICTS)[number];
