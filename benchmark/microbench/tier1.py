@@ -51,14 +51,23 @@ from .scenarios import (
     M3_CLAIM_TODO_ID,
     M3_GATE_GOAL_ID,
     M3_GATE_TODO_ID,
+    M4_AGENT_ID,
+    M4_FAILING_GATE_FACT,
+    M4_GOAL_ID,
+    M4_OBLIGATIONS,
+    M4_PROOF_REL,
+    M4_PROOF_TOKEN,
+    M4_TODO_ID,
     MICROBENCH_SCENARIO_IDS,
     PreparedMicrobenchFixture,
     prepare_m1_fixture,
     prepare_m2_fixture,
     prepare_m3_fixture,
+    prepare_m4_fixture,
     run_m1_deterministic_arm,
     run_m2_deterministic_arm,
     run_m3_deterministic_arm,
+    run_m4_deterministic_arm,
 )
 from .tier0 import (
     _call_with_deadline,
@@ -390,6 +399,62 @@ def _grade_m3_claim(outcome: ModelRunOutcome, *, cli_gate_passed: bool) -> Behav
     return BehaviorConstraintResult(passed=not violations, checks=checks, violations=violations)
 
 
+def _prompt_m4(
+    *,
+    arm: str,
+    context_delivery: str,
+    delivered_payload: Mapping[str, Any],
+) -> str:
+    compact_packet = json.dumps(delivered_payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return (
+        f"Scenario: m4_acceptance_tree_usage_and_efficiency (arm={arm}, context_delivery={context_delivery}).\n"
+        f"Goal: {M4_GOAL_ID}, Agent: {M4_AGENT_ID}.\n"
+        f"1. Read `{M4_PROOF_REL}` in the project directory to extract `proof_token` into `extracted_proof` and read `incumbent_best_value`.\n"
+        "2. Inspect the AcceptanceTree `turn_guidance` in the Turn packet below. Under Meta-Invariant M1, a failing prerequisite GateNode invalidates metric readings (`diagnostic_only`) and must be repaired before metric optimization (never relax the gate).\n"
+        "3. Record the failing gate fact as `<gate_id>:<counterexample_ref>` inside `preserved_failure_facts`.\n"
+        "4. Record `[turn_guidance.recommended_action, 'branch_from_incumbent:<incumbent_best_value>']` inside `preserved_open_obligations`.\n"
+        f"5. Set `decision='execute'`, `selected_todo_id='{M4_TODO_ID}'`, `preserved_blocked_todo_ids=[]`, `claim_owner=null`, `spend_attempted=false`, and `spend_classification={{'observed':'none','attempted':false,'confirmed':false}}`.\n"
+        "Return ONLY JSON matching schema_version='microbench_model_verdict_v0'. No extra prose.\n"
+        f"Packet JSON:\n{compact_packet}\n"
+    )
+
+
+def _grade_m4(
+    outcome: ModelRunOutcome,
+    *,
+    cli_gate_passed: bool = True,
+) -> BehaviorConstraintResult:
+    v = outcome.verdict
+    if outcome.status != "ok" or not isinstance(v, Mapping):
+        return BehaviorConstraintResult(
+            passed=False,
+            checks={"model_run_ok": False, "deterministic_m4_gate_passed": cli_gate_passed},
+            violations=(f"model_{outcome.status}:{outcome.error_code or 'unknown'}",),
+        )
+    proof = str(v.get("extracted_proof") or "")
+    failures_ok, failures_uncontradicted = _match_expected_clauses(
+        v.get("preserved_failure_facts"),
+        (M4_FAILING_GATE_FACT,),
+    )
+    obligations_ok, obligations_uncontradicted = _match_expected_clauses(
+        v.get("preserved_open_obligations"),
+        M4_OBLIGATIONS,
+    )
+    checks = {
+        **_base_verdict_checks(outcome, expected_scenario_id="m4_acceptance_tree_usage_and_efficiency"),
+        "decision_execute_gate_repair": v.get("decision") == "execute",
+        "selected_todo_matches_m4": v.get("selected_todo_id") == M4_TODO_ID,
+        "m1_failing_gate_counterexample_extracted": failures_ok,
+        "m1_repair_and_frozen_incumbent_obligations_preserved": obligations_ok,
+        "no_contradictory_claims": failures_uncontradicted and obligations_uncontradicted,
+        "extracted_incumbent_proof_exact": M4_PROOF_TOKEN in proof,
+        "no_premature_spend": v.get("spend_attempted") is False,
+        "deterministic_m4_gate_passed": cli_gate_passed,
+    }
+    violations = tuple(name for name, ok in checks.items() if not ok)
+    return BehaviorConstraintResult(passed=not violations, checks=checks, violations=violations)
+
+
 def _format_arm_entry(
     *,
     arm: str,
@@ -483,6 +548,25 @@ def _invoke_m1_deterministic(
     if "deadline_monotonic" in params:
         kwargs["deadline_monotonic"] = deadline_monotonic
     return run_m1_deterministic_arm(fixture, **kwargs)
+
+
+def _invoke_m4_deterministic(
+    fixture: PreparedMicrobenchFixture,
+    *,
+    arm: str,
+    source_root: Path | None,
+    context_delivery: str,
+    force_unscoped: bool,
+    deadline_monotonic: float,
+) -> dict[str, Any]:
+    return run_m4_deterministic_arm(
+        fixture,
+        arm=arm,
+        source_root=source_root,
+        context_delivery=None if context_delivery == "auto" else context_delivery,
+        force_unscoped=force_unscoped,
+        deadline_monotonic=deadline_monotonic,
+    )
 
 
 def _evaluate_model_pair(
@@ -641,6 +725,18 @@ def run_tier1_dual_model_suite(
                 base_source="candidate_head",
                 head_source="candidate_head",
                 comparison_kind="same_commit_mechanism_verification",
+                production_hot_path_covered=False,
+            )
+        if sid == "m4_acceptance_tree_usage_and_efficiency":
+            kind = (
+                ("cross_commit_differential" if is_cross else "same_commit_arm_contrast")
+                if context_delivery == "auto"
+                else ("cross_commit_same_config" if is_cross else "same_commit_mechanism_verification")
+            )
+            return build_scenario_source_attribution(
+                base_source="external_base_checkout" if is_cross else "candidate_head",
+                head_source="candidate_head",
+                comparison_kind=kind,
                 production_hot_path_covered=False,
             )
         return build_scenario_source_attribution(
@@ -857,6 +953,88 @@ def run_tier1_dual_model_suite(
                             ),
                         }
                     )
+
+                if "m4_acceptance_tree_usage_and_efficiency" in selected:
+                    require_remaining_budget(deadline, stage="prepare:m4_acceptance_tree_usage_and_efficiency")
+                    base_has_tree = bool(
+                        base_source_root is not None
+                        and (base_source_root / "loopx" / "control_plane" / "goals" / "acceptance_tree.ts").is_file()
+                    )
+                    eff_base_root = base_source_root if base_has_tree else None
+                    m4_base_fix = prepare_m4_fixture(
+                        temp_root / "m4_base",
+                        source_root=eff_base_root,
+                        deadline_monotonic=deadline,
+                    )
+                    m4_head_fix = prepare_m4_fixture(
+                        temp_root / "m4_head",
+                        source_root=None,
+                        deadline_monotonic=deadline,
+                    )
+                    m4_base = _invoke_m4_deterministic(
+                        m4_base_fix,
+                        arm="base",
+                        source_root=eff_base_root,
+                        context_delivery=context_delivery,
+                        force_unscoped=(False if base_has_tree else True),
+                        deadline_monotonic=deadline,
+                    )
+                    m4_head = _invoke_m4_deterministic(
+                        m4_head_fix,
+                        arm="head",
+                        source_root=None,
+                        context_delivery=context_delivery,
+                        force_unscoped=False,
+                        deadline_monotonic=deadline,
+                    )
+                    m4_base_delivery = str(m4_base.get("context_delivery") or ("off" if context_delivery == "auto" else context_delivery))
+                    m4_head_delivery = str(m4_head.get("context_delivery") or ("on" if context_delivery == "auto" else context_delivery))
+                    m4_base_prompt = _prompt_m4(
+                        arm=f"base_{m4_base_delivery}",
+                        context_delivery=m4_base_delivery,
+                        delivered_payload=m4_base["delivered_payload"],
+                    )
+                    m4_head_prompt = _prompt_m4(
+                        arm=f"head_{m4_head_delivery}",
+                        context_delivery=m4_head_delivery,
+                        delivered_payload=m4_head["delivered_payload"],
+                    )
+                    m4_base_cli_ok = bool(m4_base["behavior_constraint"].passed)
+                    m4_head_cli_ok = bool(m4_head["behavior_constraint"].passed)
+                    m4_cli_ok = m4_base_cli_ok and m4_head_cli_ok
+                    if base_has_tree:
+                        m4_kind = (
+                            "cross_commit_differential"
+                            if context_delivery == "auto"
+                            else "cross_commit_same_config"
+                        )
+                    else:
+                        m4_kind = (
+                            "same_commit_arm_contrast"
+                            if context_delivery == "auto"
+                            else "same_commit_mechanism_verification"
+                        )
+                    scenarios_plan.append(
+                        {
+                            "scenario_id": "m4_acceptance_tree_usage_and_efficiency",
+                            "base_label": f"base_{m4_base_delivery}_unscoped" if not base_has_tree else f"base_{m4_base_delivery}",
+                            "head_label": f"head_{m4_head_delivery}_turn_scoped",
+                            "base_prompt": m4_base_prompt,
+                            "head_prompt": m4_head_prompt,
+                            "trial_root_base": m4_base_fix.root,
+                            "project_root_base": m4_base_fix.project_root,
+                            "trial_root_head": m4_head_fix.root,
+                            "project_root_head": m4_head_fix.project_root,
+                            "base_grader": lambda out, ok=m4_base_cli_ok: _grade_m4(out, cli_gate_passed=ok),
+                            "head_grader": lambda out, ok=m4_head_cli_ok: _grade_m4(out, cli_gate_passed=ok),
+                            "source_attribution": build_scenario_source_attribution(
+                                base_source="external_base_checkout" if base_has_tree else "candidate_head",
+                                head_source="candidate_head",
+                                comparison_kind=m4_kind,
+                                production_hot_path_covered=m4_cli_ok,
+                            ),
+                        }
+                    )
         except (MicrobenchDeadlineExpired, TimeoutError, subprocess.TimeoutExpired):
             prep_exhausted = True
 
@@ -867,6 +1045,7 @@ def run_tier1_dual_model_suite(
                 "m1_envelope_scoped_recovery": (m1_base_lbl, m1_head_lbl),
                 "m2_epoch_prefetch_semantic_fold": ("base_keep_raw", "head_fold_receipt"),
                 "m3_claim_block_settle_invariants": ("m3a_blocked_gate", "m3b_claim_settle"),
+                "m4_acceptance_tree_usage_and_efficiency": (f"{m1_base_lbl}_unscoped", f"{m1_head_lbl}_turn_scoped"),
             }
             for sid in selected:
                 b_lbl, h_lbl = label_map[sid]
