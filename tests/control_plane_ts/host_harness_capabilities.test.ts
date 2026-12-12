@@ -105,6 +105,7 @@ test("canonical flagship descriptors cover all three integration tiers truthfull
     "managed_thread_resume",
     "local_file_pointer_read",
     "session_identity_binding",
+    "in_tree_span_fold",
   ]);
   assert.deepEqual(CODEX_APP_SERVER_HOST_CAPABILITIES.hook_events, []);
   assert.equal(CODEX_APP_SERVER_HOST_CAPABILITIES.native_goal_primitive, false);
@@ -153,7 +154,7 @@ test("canonical flagship descriptors cover all three integration tiers truthfull
 
   assert.equal(DSH_HOST_CAPABILITIES.integration_tier, "in_tree_codesigned");
   assert.deepEqual(DSH_HOST_CAPABILITIES.supported_capabilities, [
-    "local_file_pointer_read", "session_identity_binding",
+    "local_file_pointer_read", "session_identity_binding", "in_tree_span_fold",
   ]);
   assert.deepEqual(DSH_HOST_CAPABILITIES.hook_events, []);
   assert.equal(DSH_HOST_CAPABILITIES.native_goal_primitive, false);
@@ -192,8 +193,13 @@ test("capability lookup and tier/capability list filters behave deterministicall
     hostSupportsCapability("codex-app-server", "managed_thread_resume"),
     true,
   );
+  assert.equal(
+    hostSupportsCapability("codex-app-server", "in_tree_span_fold"),
+    true,
+  );
   assert.equal(hostSupportsCapability("codex-cli", "epoch_reset"), true);
   assert.equal(hostSupportsCapability("codex-cli", "fold_and_prefetch"), false);
+  assert.equal(hostSupportsCapability("codex-cli", "in_tree_span_fold"), false);
   assert.equal(hostSupportsCapability("codex-cli", "quiet_turn"), true);
   assert.equal(hostSupportsCapability("codex-cli", "managed_thread_resume"), true);
   assert.equal(hostSupportsCapability("codex-cli", "compact_hook"), false);
@@ -249,6 +255,10 @@ test("capability lookup and tier/capability list filters behave deterministicall
     ["codex-cli-hooks"],
   );
   assert.deepEqual(
+    listHostCapabilities({ capability: "in_tree_span_fold" }).map((item) => item.host_id),
+    ["codex-app-server", "dsh"],
+  );
+  assert.deepEqual(
     listHostCapabilities({ capability: "native_context_budget" }).map((item) => item.host_id),
     [],
   );
@@ -267,7 +277,9 @@ test("runtime aliases keep file-based and hook-based continuity independent", ()
   assert.equal(hostSupportsCapability("codex_app", "delta_lifecycle_hook"), false);
   assert.equal(hostSupportsCapability("codex-cli-hooks", "delta_lifecycle_hook"), true);
   assert.equal(hostSupportsCapability("codex-cli-hooks", "delta_captured_file"), false);
-  assert.equal(hostSupportsCapability("dsh", "in_tree_span_fold"), false);
+  assert.equal(hostSupportsCapability("dsh", "in_tree_span_fold"), true);
+  assert.equal(hostSupportsCapability("codex_app_server", "in_tree_span_fold"), true);
+  assert.equal(hostSupportsCapability("codex_cli", "in_tree_span_fold"), false);
   assert.equal(hostSupportsCapability("trae_app", "session_identity_binding"), true);
   assert.equal(hostSupportsCapability("trae_app", "delta_captured_file"), false);
   assert.equal(getHostCapabilities("codex-app-ssh"), null);

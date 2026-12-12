@@ -188,6 +188,9 @@ def test_ark_ma_turn_host_lifecycle_delta_compaction_and_fail_closed_guards(tmp_
     if os.name != "posix" or not hasattr(os, "getuid"):
         pytest.skip("private capture context-read requires POSIX")
     isolate_sqlite_runtime(tmp_path, monkeypatch)
+    local = tmp_path / "skills"
+    local.mkdir()
+    monkeypatch.setenv("LOOPX_SKILLS_DIR", str(local))
     fixture = _fixture_module()
     project, runtime, _workspace, registry = fixture._write_fixture(tmp_path, turn_count=3)
     state = project / ".codex/goals" / fixture.GOAL_ID / "ACTIVE_GOAL_STATE.md"
@@ -264,6 +267,9 @@ def test_ark_ma_turn_host_lifecycle_delta_compaction_and_fail_closed_guards(tmp_
     turn1_prompt = client.sent_turns[0]["text"]
     assert "Turn request:" in turn1_prompt
     assert "The private capture may be unreadable from sandboxed tools." in turn1_prompt
+    assert "`loopx-project`" in turn1_prompt
+    assert "Loaded LoopX workflow skills" not in turn1_prompt
+    assert "local-only guidance" not in turn1_prompt
     assert "remote managed sandbox cannot access control-plane host files" in turn1_prompt
     assert '"sources_offloaded":true' not in turn1_prompt
     assert '"context_read"' not in turn1_prompt
@@ -598,3 +604,62 @@ def test_public_cli_ark_managed_agent_enforces_explicit_timeout_seconds(tmp_path
     assert res["effects"]["quota_spent"] is False, res
     assert res["quota_slot_spend_count"] == 0, res
     assert (res.get("host_failure") or {}).get("kind") == "executor_timeout", res
+
+
+def test_ark_ma_subprocess_client_tolerates_bad_stderr_but_rejects_corrupt_stdout(
+    tmp_path: Path,
+) -> None:
+    """Diagnostic stderr tolerates invalid UTF-8 bytes; structured JSON/NDJSON stdout fails closed without rewriting IDs."""
+    import stat
+    from loopx.control_plane.turn_driver.ark_ma_turn_host import (
+        ArkMaClientError,
+        ArkMaSubprocessClient,
+    )
+
+    bad_stderr_cli = tmp_path / "bad_stderr_cli.py"
+    bad_stderr_cli.write_text(
+        f"#!{sys.executable}\n"
+        "import json, sys\n"
+        "sys.stderr.buffer.write(b'warn: truncated \\xe4\\xb8 utf8\\n')\n"
+        "if 'create' in sys.argv:\n"
+        "    print(json.dumps({'Result': {'Id': 'sesn-clean-01'}}))\n"
+        "    raise SystemExit(0)\n"
+        "if 'send' in sys.argv:\n"
+        "    print(json.dumps({'type': 'session.thread_status_idle', 'stop_reason': {'type': 'end_turn'}}))\n"
+        "    raise SystemExit(0)\n"
+        "raise SystemExit(2)\n",
+        encoding="utf-8",
+    )
+    bad_stderr_cli.chmod(bad_stderr_cli.stat().st_mode | stat.S_IXUSR)
+
+    ok_client = ArkMaSubprocessClient(cli_executable=str(bad_stderr_cli))
+    created = ok_client.create_session(agent_id="a1", environment_id="e1", title="test")
+    assert created["Result"]["Id"] == "sesn-clean-01"
+    events = ok_client.send_turn_events(session_id="sesn-clean-01", text="hi")
+    assert len(events) == 1
+
+    corrupt_stdout_cli = tmp_path / "corrupt_stdout_cli.py"
+    corrupt_stdout_cli.write_text(
+        f"#!{sys.executable}\n"
+        "import sys\n"
+        "if 'create' in sys.argv:\n"
+        "    sys.stdout.buffer.write(b'{\"Result\":{\"Id\":\"sesn-\\xff-bad\"}}\\n')\n"
+        "    raise SystemExit(0)\n"
+        "if 'send' in sys.argv:\n"
+        "    sys.stdout.buffer.write(b'{\"type\":\"\\xff\"}\\n')\n"
+        "    raise SystemExit(0)\n"
+        "raise SystemExit(2)\n",
+        encoding="utf-8",
+    )
+    corrupt_stdout_cli.chmod(corrupt_stdout_cli.stat().st_mode | stat.S_IXUSR)
+
+    bad_client = ArkMaSubprocessClient(cli_executable=str(corrupt_stdout_cli))
+    with pytest.raises(ArkMaClientError) as create_exc:
+        bad_client.create_session(agent_id="a1", environment_id="e1", title="test")
+    assert create_exc.value.failure_kind == "contract_rejected"
+    assert "non-UTF-8 stdout" in str(create_exc.value)
+
+    with pytest.raises(ArkMaClientError) as send_exc:
+        bad_client.send_turn_events(session_id="sesn-clean-01", text="hi")
+    assert send_exc.value.failure_kind == "contract_rejected"
+    assert "non-UTF-8 stdout" in str(send_exc.value)

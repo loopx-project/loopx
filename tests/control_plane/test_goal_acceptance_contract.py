@@ -150,7 +150,23 @@ def test_routing_and_result_error_boundaries(monkeypatch: pytest.MonkeyPatch, tm
     with pytest.raises(acceptance.GoalAcceptanceRejected) as rejected:
         acceptance._result("goal.acceptance.configure", {})
     assert rejected.value.code == "bad_req"
+    assert rejected.value.status == "rejected"
     assert rejected.value.payload == {"error_detail": "bad doc"}
+
+    monkeypatch.setattr(
+        acceptance,
+        "effect_runtime_result",
+        lambda *_a, **_kw: {
+            "status": "conflict",
+            "reason_code": "goal_acceptance_provider_revision_mismatch",
+            "reason": "private local path should never enter payload",
+        },
+    )
+    with pytest.raises(acceptance.GoalAcceptanceRejected) as conflict:
+        acceptance._result("goal.acceptance.tree", {})
+    assert conflict.value.code == "goal_acceptance_provider_revision_mismatch"
+    assert conflict.value.status == "conflict"
+    assert conflict.value.payload == {}
 
 
 def test_lifecycle_refine_handoff_and_objective_guards(

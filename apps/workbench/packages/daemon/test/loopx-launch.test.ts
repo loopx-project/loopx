@@ -129,7 +129,7 @@ test('a directory inside LOOPX_WORKBENCH_WORKDIRS works with or without pre-gran
 
   // Outside LOOPX_WORKBENCH_WORKDIRS or missing directories are still strictly rejected with 400.
   const outside = realpathSync(mkdtempSync(join(tmpdir(), 'loopx-outside-')));
-  await rejects(service.preview({ ...launch, cwd: outside, permission: 'read_only' }), 400);
+  await rejects(service.preview({ ...launch, cwd: outside, permission: 'read_only' }), 400, 'workspace_not_granted');
   await rejects(service.preview({ ...launch, cwd: join(root, 'does-not-exist'), permission: 'read_only' }), 400);
 });
 
@@ -142,6 +142,18 @@ test('a confirmation cannot raise the permission it was previewed with', async (
   assert.equal(threads.length, 0);
   const done = await service.apply({ proposalId: preview.proposalId, agent: 'codex' });
   assert.equal(service.binding(done.threadId)!.permission, 'read_only');
+});
+
+test('full access is a Workbench choice confirmed against the reviewed Core write grant', async () => {
+  const { service, dataDir } = harness();
+  const preview = await service.preview({ ...launch, cwd: granted, permission: 'full_access' });
+  const proposal = proposals.get(preview.proposalId);
+  assert.equal(proposal.normalized_parameters.permission, 'workspace_write_on_confirmation');
+  proposal.normalized_parameters.permission = 'read_only';
+  await rejects(service.apply({ proposalId: preview.proposalId, permission: 'full_access' }), 409);
+  proposal.normalized_parameters.permission = 'workspace_write_on_confirmation';
+  const result = await service.apply({ proposalId: preview.proposalId, permission: 'full_access' });
+  assert.equal(new LoopxBindings(join(dataDir, 'loopx-threads.json')).get(result.threadId)?.permission, 'full_access');
 });
 
 test('a launch whose first message failed sends it on retry instead of reporting success', async () => {
@@ -197,6 +209,12 @@ test('joining a Goal works in its registered root, read-only unless the Goal was
   assert.equal(joined.workspace, granted);
   assert.equal(joined.permission, 'read_only');
   assert.equal(threads.at(-1)!.cwd, granted);
+  await rejects(service.join({ goalId: 'g-a', agent: 'codex', permission: 'full_access' }), 409, 'permission_mismatch');
+  service.bindings.update(joined.threadId, { permission: 'workspace_auto' });
+  await rejects(service.join({ goalId: 'g-a', agent: 'codex', permission: 'full_access' }), 409, 'permission_mismatch');
+  service.bindings.update(joined.threadId, { permission: 'full_access' });
+  assert.equal((await service.join({ goalId: 'g-a', agent: 'codex', permission: 'full_access' })).permission, 'full_access');
+  assert.equal((await service.join({ goalId: 'g-a', agent: 'codex' })).permission, 'workspace_auto');
   await rejects(service.join({ goalId: 'g-unknown', agent: 'codex' }), 409, 'goal_root_unknown');
 });
 
@@ -323,7 +341,10 @@ test('the granted directories and allowed workdirs carry where they are here, so
   assert.equal(status, 200);
   assert.equal(payload.workspaces[0].ref, workspaceRef(granted));
   assert.equal(payload.workspaces[0].path, granted);
-  assert.ok(payload.workspaces.some((w: { path: string }) => w.path === root), 'allowed workdir roots are also selectable');
+  assert.equal(payload.workspaces[0].granted, true);
+  const localRoot = payload.workspaces.find((w: { path: string }) => w.path === root);
+  assert.ok(localRoot, 'allowed workdir roots are also returned');
+  assert.equal(localRoot.granted, false, 'local-only workdir roots are marked granted=false so GoalConfirm prefers Core-granted roots');
 });
 
 test('capabilities say whose writing a sandbox holds to the workspace, and writing is every agent’s default', async () => {

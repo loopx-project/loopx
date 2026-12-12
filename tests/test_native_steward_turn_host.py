@@ -967,6 +967,30 @@ def test_new_native_user_gate_wins_immediately_before_app_server_dispatch(stewar
     assert not [row for row in calls if row["method"] == "turn/start"]
 
 
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+@pytest.mark.parametrize("explicit", [False, True])
+def test_preclaimed_task_uses_its_execution_lease_at_admission(steward, tmp_path, monkeypatch, provider, explicit):
+    service, session, actor, todo_id, _, capture = managed_fixture(steward, tmp_path, monkeypatch, provider)
+    _, runtime, *_ = steward
+    agent = actor["agent_id"]
+    target = ["--goal-id", actor["goal_id"], "--todo-id", todo_id]
+    cli(runtime, "handoff-mode", "set", "--goal-id", actor["goal_id"], "--mode", "hard_lease")
+    cli(runtime, "todo", "claim", *target, "--agent-id", agent, "--claimed-by", agent)
+    original = cli(runtime, "task-lease", "inspect", *target)["lease"]
+    before = capture.read_bytes()
+    accepted, created = service.submit(
+        session["session_id"], agent_id=agent, operation_id="consume-claim", todo_id=todo_id if explicit else None,
+    )
+    assert created
+    result = finish(runtime, accepted)["response"]["native_loopx"]
+    assert result["status"] == "committed" and result["receipt"]["lineage"]["todo_id"] == todo_id
+    assert result["effects"]["state_written"] and result["effects"]["quota_spent"]
+    assert sum(json.loads(row)["method"] == "turn/start" for row in capture.read_bytes()[len(before):].splitlines()) == 1
+    settled = cli(runtime, "task-lease", "inspect", *target)["lease"]
+    assert settled["lease_epoch"] == original["lease_epoch"] + 1
+    assert settled["idempotency_key"] == accepted["loopx_request"]["turn_instance_id"]
+
+
 @pytest.mark.parametrize("provider", ["sqlite"])
 def test_managed_host_does_not_borrow_another_execution_lease(steward, tmp_path, monkeypatch, provider):
     service, session, actor, todo_id, _, capture = managed_fixture(steward, tmp_path, monkeypatch, provider)

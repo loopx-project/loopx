@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import test from "node:test";
 import {planStewardReport} from "../../loopx/control_plane/collaboration/steward_reports.ts";
 import {admitManagedSessionIdentity, admitManagedSessionTurn, admitStewardManagedTurn, bindStewardManagedActor, observeManagedWork} from "../../loopx/control_plane/collaboration/steward_managed_mode.ts";
@@ -25,6 +26,16 @@ test("a managed work identity is registration-bound and never chosen from the ex
       agent_id: "writer", session_id: session.session_id, workspace_path: "/workspace"}};
   const params = {goal, goal_active: true, session, request, queued_turn_count: 0};
   assert.deepEqual(admitManagedSessionTurn(params).actor, request.actor);
+  const revisions = {todo_b: "advancement." + "b".repeat(40), todo_a: "advancement." + "a".repeat(40)};
+  const digest = createHash("sha256").update(revisions.todo_a + "|" + revisions.todo_b).digest("hex").slice(0, 40);
+  const selection = {...request, advancement_choices: revisions, turn_instance_id: "managed-session.advancement.choice." + digest};
+  const automatic = {...params, session: {...session, continue_goal: true}, request: selection};
+  assert.deepEqual(admitManagedSessionTurn(automatic).actor, request.actor);
+  assert.throws(() => admitManagedSessionTurn({...automatic, session}));
+  for (const change of [{turn_instance_id: "different"}, {todo_id: "todo_a"}, {advancement_choices: {}},
+      {advancement_choices: {...revisions, todo_a: null}}, {advancement_choices: {todo_a: revisions.todo_a}}]) {
+    assert.throws(() => admitManagedSessionTurn({...automatic, request: {...selection, ...change}}));
+  }
   for (const changed of [{managed_agent_id: "reviewer"}, {managed_agent_id: undefined, channel_id: "goal.project"},
     {goal_instance_id: "replaced"}, {managed_workspace_path: "/other"}, {executor_endpoint_id: "other"}]) {
     assert.throws(() => admitManagedSessionTurn({...params, session: {...session, ...changed}}));

@@ -29,6 +29,16 @@ export interface ManagedExecutorOption {
   reason: string | null;
 }
 
+export function canLaunchManagedExecutor(item: ManagedExecutorOption): boolean {
+  return item.available || item.managedUnrestrictedAvailable;
+}
+
+export function selectPreferredManagedExecutor(options: readonly ManagedExecutorOption[], selectedId?: string): ManagedExecutorOption | undefined {
+  return options.find(item => item.id === selectedId && canLaunchManagedExecutor(item))
+    ?? options.find(item => item.available)
+    ?? options.find(canLaunchManagedExecutor);
+}
+
 export interface ManagedTurnControlState {
   available: boolean;
   reason: string | null;

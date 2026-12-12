@@ -571,6 +571,103 @@ def test_mounted_verify_tree_explorer_and_goal_pack_binding_redact_local_paths(t
     }
     assert bound_gate_packs == {"ext-core-deep", "ext-held-out-bench"}
 
+    # Verify v2 directory-discovery (`domain_verify_tree_pack_manifest_v2`) pack explorer parity & boundary safety
+    v2_repo = tmp_path / "private-v2-trees"
+    for pid, tier, sub_dir, s_name in (
+        ("v2-core-deep", "L2_private_deep", "suites/control_plane", "test_nextgen_lease_fencing_tree.py"),
+        ("v2-held-out-eval", "L3_held_out", "suites", "test_held_out_eval_tree.py"),
+        ("v2-held-out-bench", "L3_held_out", "suites", "test_held_out_bench_tree.py"),
+    ):
+        p_root = v2_repo / "packs" / pid
+        s_dir = p_root / sub_dir
+        s_dir.mkdir(parents=True)
+        (s_dir / "_helpers.py").write_text("HELPER = 1\n", encoding="utf-8")
+        (s_dir / s_name).write_text("def test_v2_leaf():\n    assert True\n", encoding="utf-8")
+        (p_root / "manifest.json").write_text(
+            json.dumps(
+                {
+                    "schema_version": "domain_verify_tree_pack_manifest_v2",
+                    "pack_id": pid,
+                    "tier": tier,
+                    "description": f"{pid} v2 directory pack",
+                    "suite_discovery": {"dir": "suites", "pattern": "test_*.py"},
+                }
+            ),
+            encoding="utf-8",
+        )
+    subprocess.run(["git", "init", "-q"], cwd=v2_repo, check=True)
+    subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=v2_repo, check=True)
+    subprocess.run(["git", "config", "user.name", "Test"], cwd=v2_repo, check=True)
+    subprocess.run(["git", "add", "."], cwd=v2_repo, check=True)
+    subprocess.run(["git", "commit", "-qm", "init v2 packs"], cwd=v2_repo, check=True)
+
+    mc_v2 = tmp_path / "mc_v2.json"
+    mc_v2.write_text(
+        json.dumps(
+            {
+                "schema_version": "verify_tree_packs_machine_configuration_v0",
+                "packs": [
+                    {
+                        "pack_id": "v2-core-deep",
+                        "repository": "example-org/private-v2-trees",
+                        "local_path": str(v2_repo),
+                        "access_mode": "read_write_pr",
+                        "tiers": ["L2_private_deep"],
+                    },
+                    {
+                        "pack_id": "v2-held-out-eval",
+                        "repository": "example-org/private-v2-trees",
+                        "local_path": str(v2_repo),
+                        "access_mode": "read_write_pr",
+                        "tiers": ["L3_held_out"],
+                    },
+                    {
+                        "pack_id": "v2-held-out-bench",
+                        "repository": "example-org/private-v2-trees",
+                        "local_path": str(v2_repo),
+                        "access_mode": "read_write_pr",
+                        "tiers": ["L3_held_out"],
+                    },
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    code, prev_v2 = _run_cli(
+        repo_root, home, *base_opts, "machine-config", "preview",
+        "--namespace", "verify_tree_packs", "--config-json", str(mc_v2),
+    )
+    assert code == 0, prev_v2
+    code, app_v2 = _run_cli(
+        repo_root, home, *base_opts, "machine-config", "apply",
+        "--namespace", "verify_tree_packs", "--config-json", str(mc_v2),
+        "--expected-plan-revision", str(prev_v2["plan_revision"]), "--execute",
+    )
+    assert code == 0, app_v2
+
+    exp_v2 = build_mounted_verify_tree_explorer(runtime, repo_root=project, include_local_suites=True)
+    assert str(tmp_path) not in json.dumps(exp_v2)
+    assert exp_v2["total_external_packs"] == 3
+    assert exp_v2["total_external_suites"] == 3
+    by_pid = {p["pack_id"]: p for p in exp_v2["external_packs"]}
+    assert by_pid["v2-core-deep"]["suite_count"] == 1
+    assert by_pid["v2-core-deep"]["verified_suite_count"] == 1
+    assert by_pid["v2-core-deep"]["suites"][0]["id"] == "lease_fencing"
+    assert by_pid["v2-core-deep"]["suites"][0]["domain"] == "control_plane"
+    assert by_pid["v2-core-deep"]["suites"][0]["lines"] == 2
+    assert by_pid["v2-core-deep"]["suites"][0]["sha256_verified"] is True
+    assert by_pid["v2-held-out-eval"]["suites"][0]["id"] == "held_out_eval"
+    assert by_pid["v2-held-out-eval"]["suites"][0]["domain"] == "L3_held_out"
+    assert by_pid["v2-held-out-bench"]["suites"][0]["id"] == "held_out_bench"
+
+    # Corrupting v2 discovery directory with an unmatched .py file fails closed to 0 suites
+    (v2_repo / "packs" / "v2-held-out-bench" / "suites" / "unmatched_orphan.py").write_text(
+        "X = 1\n", encoding="utf-8"
+    )
+    exp_corrupt = build_mounted_verify_tree_explorer(runtime, repo_root=project, include_local_suites=True)
+    by_pid_corrupt = {p["pack_id"]: p for p in exp_corrupt["external_packs"]}
+    assert by_pid_corrupt["v2-held-out-bench"]["suite_count"] == 0
+
 
 def test_cli_strict_inequality_batch_parity_and_metric_redefinition_fresh_history(tmp_path: Path) -> None:
     repo_root = Path(__file__).resolve().parents[2]
@@ -1061,3 +1158,224 @@ def test_cli_run_tree_high_jitter_baseline_preconditions_and_two_arm_abba(tmp_pa
     assert m_valid["history"][-1]["runner_strategy"] == "paired_abba"
     assert m_valid["history"][-1]["status"] == "promoted"
     assert m_valid["ratchet"]["best_value"] is not None
+
+
+def test_run_tree_tolerates_unrelated_goal_journal_writes_while_failing_closed_on_concurrent_tree_mutation(
+    tmp_path: Path,
+) -> None:
+    repo_root = Path(__file__).resolve().parents[2]
+    home = tmp_path / "home"
+    project = tmp_path / "project"
+    home.mkdir()
+    project.mkdir()
+    runtime = home / ".loopx"
+    registry = project / ".loopx" / "registry.json"
+    base_opts = ("--registry", str(registry), "--runtime-root", str(runtime))
+
+    code, boot = _run_cli(
+        repo_root, home, *base_opts, "bootstrap",
+        "--project", str(project), "--goal-id", "concurrent-sqlite-goal",
+        "--objective", "Verify concurrent SQLite run-tree fencing",
+    )
+    assert code == 0, boot
+    code, reg = _run_cli(
+        repo_root, home, *base_opts, "register-agent",
+        "--goal-id", "concurrent-sqlite-goal", "--agent-id", "solver", "--execute",
+    )
+    assert code == 0, reg
+
+    code, insp0 = _run_cli(repo_root, home, *base_opts, "goal-acceptance", "inspect", "--goal-id", "concurrent-sqlite-goal")
+    assert code == 0, insp0
+    marker = tmp_path / "gate_entered.flag"
+    unblock = tmp_path / "gate_unblock.flag"
+    check_script = (
+        f"from pathlib import Path; import time; "
+        f"Path({str(marker)!r}).write_text('1'); "
+        f"deadline = time.time() + 15.0\n"
+        f"while not Path({str(unblock)!r}).exists() and time.time() < deadline:\n"
+        f"    time.sleep(0.05)\n"
+    )
+    boot_doc = tmp_path / "boot_conc.json"
+    boot_doc.write_text(
+        json.dumps(
+            {
+                "gates": [
+                    {
+                        "id": "gate.slow_leaf",
+                        "title": "Out-of-lock leaf command",
+                        "check_argv": [sys.executable, "-c", check_script],
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    code, booted = _run_cli(
+        repo_root, home, *base_opts, "goal-acceptance", "bootstrap-tree",
+        "--goal-id", "concurrent-sqlite-goal", "--agent-id", "solver",
+        "--document", str(boot_doc),
+        "--expected-provider-revision", str(insp0["provider_revision"]),
+        "--operation-id", "op-conc-boot", "--execute",
+    )
+    assert code == 0, booted
+    rev_before = str(booted["provider_revision"])
+
+    import time
+
+    # 1. Unrelated Goal journal write (Todo add) advances SQLite provider_revision mid-run;
+    # run-tree succeeds because AcceptanceTree.digest is unchanged!
+    env = {**os.environ, "HOME": str(home)}
+    run_proc = subprocess.Popen(
+        [
+            sys.executable, "-m", "loopx.cli", "--format", "json", *base_opts,
+            "goal-acceptance", "run-tree", "--goal-id", "concurrent-sqlite-goal",
+            "--agent-id", "solver", "--expected-provider-revision", rev_before,
+            "--operation-id", "op-conc-run-ok", "--candidate-ref", "cand-conc-1", "--execute",
+        ],
+        cwd=repo_root, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )
+    deadline = time.time() + 15.0
+    while not marker.exists() and time.time() < deadline:
+        time.sleep(0.05)
+    assert marker.exists()
+    code, added_todo = _run_cli(
+        repo_root, home, *base_opts, "todo", "add",
+        "--goal-id", "concurrent-sqlite-goal", "--role", "agent",
+        "--text", "Unrelated peer Todo advancing SQLite revision",
+    )
+    assert code == 0, added_todo
+    unblock.write_text("1", encoding="utf-8")
+    out1, err1 = run_proc.communicate(timeout=30)
+    assert run_proc.returncode == 0, f"{out1}\n{err1}"
+    res1 = json.loads(out1)
+    assert res1["ok"] is True
+    assert res1["goal_acceptance_contract"]["acceptance_tree"]["gates"][0]["verdict"] == "passed"
+
+    # 2. Concurrent AcceptanceTree mutation (`evolve-tree`) shifts tree digest mid-run; run-tree MUST fail closed!
+    marker.unlink()
+    unblock.unlink()
+    code, insp2 = _run_cli(repo_root, home, *base_opts, "goal-acceptance", "inspect", "--goal-id", "concurrent-sqlite-goal")
+    assert code == 0, insp2
+    run_proc2 = subprocess.Popen(
+        [
+            sys.executable, "-m", "loopx.cli", "--format", "json", *base_opts,
+            "goal-acceptance", "run-tree", "--goal-id", "concurrent-sqlite-goal",
+            "--agent-id", "solver", "--expected-provider-revision", str(insp2["provider_revision"]),
+            "--operation-id", "op-conc-run-fail", "--candidate-ref", "cand-conc-2", "--execute",
+        ],
+        cwd=repo_root, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )
+    deadline = time.time() + 15.0
+    while not marker.exists() and time.time() < deadline:
+        time.sleep(0.05)
+    assert marker.exists()
+    evolve_doc = tmp_path / "evolve_conc.json"
+    evolve_doc.write_text(
+        json.dumps({"append_gates": [{"id": "gate.concurrent_extra", "title": "Concurrent gate"}]}),
+        encoding="utf-8",
+    )
+    code, evolved_conc = _run_cli(
+        repo_root, home, *base_opts, "goal-acceptance", "evolve-tree",
+        "--goal-id", "concurrent-sqlite-goal", "--agent-id", "solver",
+        "--document", str(evolve_doc),
+        "--expected-provider-revision", str(insp2["provider_revision"]),
+        "--operation-id", "op-conc-evolve", "--execute",
+    )
+    assert code == 0, evolved_conc
+    unblock.write_text("1", encoding="utf-8")
+    out2, err2 = run_proc2.communicate(timeout=30)
+    assert run_proc2.returncode != 0, f"{out2}\n{err2}"
+    res2 = json.loads(out2)
+    assert res2["ok"] is False
+    assert res2.get("error_code") == "goal_acceptance_provider_revision_mismatch"
+    assert "goal_acceptance_provider_revision_mismatch" in str(res2["error"])
+
+
+def test_v2_suite_discovery_preserves_distinct_relative_paths_on_short_id_collision(tmp_path: Path) -> None:
+    from loopx.capabilities.machine_configuration.verify_tree_packs import (
+        build_mounted_verify_tree_explorer,
+    )
+
+    repo_root = Path(__file__).resolve().parents[2]
+    home = tmp_path / "home"
+    home.mkdir()
+    runtime = home / ".loopx"
+    project = tmp_path / "proj"
+    (project / "tests" / "verify_tree").mkdir(parents=True)
+    registry = project / ".loopx" / "registry.json"
+    base_opts = ("--registry", str(registry), "--runtime-root", str(runtime))
+    code, boot = _run_cli(
+        repo_root, home, *base_opts, "bootstrap",
+        "--project", str(project), "--goal-id", "v2-collision-goal",
+        "--objective", "Verify colliding v2 suite IDs preserve distinct relative paths",
+    )
+    assert code == 0, boot
+
+    ext_repo = tmp_path / "mounted-v2-collision-repo"
+    sdir = ext_repo / "packs" / "v2-pack" / "suites"
+    sdir.mkdir(parents=True)
+    (sdir / "test_parser.py").write_text("def test_p1():\n    assert True\n", encoding="utf-8")
+    (sdir / "test_parser_tree.py").write_text("def test_p2():\n    assert 2 == 2\n", encoding="utf-8")
+    (sdir / "test_other.py").write_text("def test_o():\n    assert 3 == 3\n", encoding="utf-8")
+    (ext_repo / "packs" / "v2-pack" / "manifest.json").write_text(
+        json.dumps(
+            {
+                "schema_version": "domain_verify_tree_pack_manifest_v2",
+                "pack_id": "v2-pack",
+                "tier": "L2_private_deep",
+                "suite_discovery": {"dir": "suites", "pattern": "test_*.py"},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    mc_doc = tmp_path / "mc_v2_collision.json"
+    mc_doc.write_text(
+        json.dumps(
+            {
+                "schema_version": "verify_tree_packs_machine_configuration_v0",
+                "packs": [
+                    {
+                        "pack_id": "v2-pack",
+                        "repository": "example-org/private-verify-trees",
+                        "local_path": str(ext_repo),
+                        "access_mode": "read_write_pr",
+                        "tiers": ["L2_private_deep"],
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    code, preview = _run_cli(
+        repo_root, home, *base_opts, "machine-config", "preview",
+        "--namespace", "verify_tree_packs", "--config-json", str(mc_doc),
+    )
+    assert code == 0, preview
+    code, applied = _run_cli(
+        repo_root, home, *base_opts, "machine-config", "apply",
+        "--namespace", "verify_tree_packs", "--config-json", str(mc_doc),
+        "--expected-plan-revision", str(preview["plan_revision"]), "--execute",
+    )
+    assert code == 0, applied
+
+    explorer1 = build_mounted_verify_tree_explorer(runtime, repo_root=project, include_local_suites=True)
+    suites1 = explorer1["external_packs"][0]["suites"]
+    assert [s["path"] for s in suites1] == [
+        "suites/test_other.py",
+        "suites/test_parser.py",
+        "suites/test_parser_tree.py",
+    ]
+    assert [s["id"] for s in suites1] == ["other", "parser", "parser"]
+    assert len({s["sha256_short"] for s in suites1}) == 3
+
+    (sdir / "test_parser.py").unlink()
+    (sdir / "test_a.py").write_text("def test_a():\n    assert 4 == 4\n", encoding="utf-8")
+    explorer2 = build_mounted_verify_tree_explorer(runtime, repo_root=project, include_local_suites=True)
+    suites2 = explorer2["external_packs"][0]["suites"]
+    assert [s["path"] for s in suites2] == [
+        "suites/test_a.py",
+        "suites/test_other.py",
+        "suites/test_parser_tree.py",
+    ]
+    assert [s["id"] for s in suites2] == ["a", "other", "parser"]

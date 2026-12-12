@@ -2,9 +2,9 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import * as React from 'react';
 import { act, create, type ReactTestRenderer } from 'react-test-renderer';
-import { AcceptanceTreeAdaptiveCard, GoalAcceptance } from '../src/components/GoalAcceptance.js';
+import { AcceptanceTreeAdaptiveCard, GoalAcceptance, UnifiedVerifyTreeExplorer } from '../src/components/GoalAcceptance.js';
 import { GoalDetails } from '../src/components/GoalDetails.js';
-import { criterionStates, displayStatus, parseContract, parseObservation, pickPreparedPlan, resolveAcceptanceTreeView, type Checks } from '../src/loopx/acceptance.js';
+import { criterionStates, displayStatus, parseContract, parseMountedVerifyTree, parseObservation, pickPreparedPlan, resolveAcceptanceTreeView, type Checks } from '../src/loopx/acceptance.js';
 import type { LoopxGoal } from '../src/loopx/status.js';
 
 (globalThis as unknown as { React: typeof React }).React = React;
@@ -136,6 +136,7 @@ const rawQuantitativeTree = {
       metric: 'latency_ms',
       unit: 'ms',
       higher_is_better: false,
+      theoretical_bound: 0,
       primary: true,
       prerequisite_gate_ids: ['gate.correctness', 'gate.crash_replay'],
       runner_strategy: 'paired_abba',
@@ -782,6 +783,14 @@ test('GoalAcceptance renders L4 stall turn guidance and dispatches run-tree for 
           best_value: 11.6,
           best_candidate_ref: 'cand-1',
           consecutive_stall_count: 2,
+          plateau_reason: 'step_decay_or_non_advancing',
+          dead_end_exclusions: ['cand-tweak-a', 'cand-tweak-b'],
+          budget_feasibility: {
+            status: 'feasible',
+            remaining_work_window_minutes: 35,
+            switch_mechanism_disposition: 'probe_then_decide',
+            reversible_probe_feasible: true,
+          },
         },
       ],
       pending_owner_gate: null,
@@ -894,7 +903,10 @@ test('GoalAcceptance renders L4 stall turn guidance and dispatches run-tree for 
     });
 
     const guidanceEl = renderer!.root.findByProps({ 'data-testid': 'acceptance-turn-guidance' });
-    assert.match(JSON.stringify(guidanceEl.children), /cand-1/);
+    const guidanceText = JSON.stringify(guidanceEl.children);
+    assert.match(guidanceText, /cand-1/);
+    assert.match(guidanceText, /cand-tweak-a, cand-tweak-b/);
+    assert.doesNotMatch(guidanceText, /1\.5%/);
 
     const runTreeBtn = renderer!.root.findByProps({ 'data-testid': 'run-acceptance-tree-btn' });
     await act(async () => {
@@ -1530,6 +1542,7 @@ test('GoalResearch progressively discloses multi-point Yardstick fidelity, front
       metric: 'p99_ms',
       unit: 'ms',
       higher_is_better: false,
+      theoretical_bound: 0,
       primary: true,
       prerequisite_gate_ids: ['g-holdout'],
       runner_strategy: 'paired_abba',
@@ -1559,6 +1572,7 @@ test('GoalResearch progressively discloses multi-point Yardstick fidelity, front
     goal_acceptance_contract: { acceptance_tree: treePayload },
   });
   const treeView = obs!.contract!.acceptanceTree!;
+  assert.equal(treeView.metrics[0]!.theoreticalBound, 0);
   const summary = summarizeYardstickFidelity(treeView);
   assert.equal(summary.pairedAbbaActive, true);
   assert.equal(summary.sealedHoldoutCount, 1);
@@ -1794,5 +1808,382 @@ test('GoalResearch Yardstick fidelity distinguishes unpaired single-arm diagnost
   } finally {
     await act(async () => renderer?.unmount());
     globalThis.fetch = saved;
+  }
+});
+
+test('GoalAcceptance renders noise_limited_micro_gains paired ABBA repeat guidance without L4 stall badge', async () => {
+  const saved = globalThis.fetch;
+  let renderer: ReactTestRenderer | undefined;
+  const noisyTree = {
+    ...rawQuantitativeTree,
+    pending_owner_gate: null,
+    milestone_status: 'ratchet_promoted',
+    capability_profile: {
+      ...rawQuantitativeTree.capability_profile,
+      paired_abba_active: true,
+      l4_stall_branching_active: false,
+    },
+    turn_guidance: {
+      schema_version: 'acceptance_tree_turn_guidance_v0',
+      kind: 'noise_limited_micro_gains',
+      recommended_action: 'verify_micro_gain_with_paired_abba',
+      failing_gates: [],
+      stalled_metrics: [],
+      noise_limited_metrics: [
+        {
+          id: 'metric.latency',
+          metric: 'latency_ms',
+          unit: 'ms',
+          incumbent_value: 11.6,
+          incumbent_candidate_ref: 'cand-1',
+          probe_candidate_ref: 'cand-noise-probe',
+          runner_strategy: 'paired_abba',
+        },
+      ],
+      pending_owner_gate: null,
+    },
+  };
+  globalThis.fetch = async (input) => {
+    if (String(input).includes('goal-acceptance')) {
+      return Response.json({
+        ok: true,
+        goal_id: 'g-noise',
+        provider_revision: 'rev-noise-1',
+        goal_acceptance_contract: { acceptance_tree: noisyTree },
+      });
+    }
+    return Response.json({ proposals: [] });
+  };
+
+  try {
+    const goal: LoopxGoal = {
+      goalId: 'g-noise',
+      title: 'Noisy Kernel Goal',
+      status: 'active',
+      activationState: 'active',
+      objective: 'Optimize latency < 15ms',
+      parentId: null,
+      agents: [],
+      lifecyclePhase: null,
+      updatedAt: null,
+    };
+    await act(async () => {
+      renderer = create(React.createElement(GoalAcceptance, { token: 'tok', goal }));
+      await tick();
+    });
+    const guidanceEl = renderer!.root.findByProps({ 'data-testid': 'acceptance-turn-guidance' });
+    const textContent = JSON.stringify(guidanceEl.children);
+    assert.match(textContent, /cand-noise-probe/);
+    assert.match(textContent, /ABBA/);
+    assert.doesNotMatch(textContent, /1\.5%/);
+  } finally {
+    await act(async () => renderer?.unmount());
+    globalThis.fetch = saved;
+  }
+});
+
+test('GoalAcceptance honors L4 plateau budget dispositions across ample probe, fallback bounded probe, deadline-infeasible stop, and unknown budget branching', async () => {
+  const { t } = await import('../src/i18n/index.js');
+  const saved = globalThis.fetch;
+  let renderer: ReactTestRenderer | undefined;
+  let currentTree: Record<string, unknown> = {};
+
+  const buildStalledTree = (
+    recommendedAction: string,
+    budgetFeasibility: Record<string, unknown>,
+  ) => ({
+    ...rawQuantitativeTree,
+    pending_owner_gate: null,
+    milestone_status: 'stalled_l4_branching',
+    capability_profile: {
+      ...rawQuantitativeTree.capability_profile,
+      l4_stall_branching_active: true,
+    },
+    turn_guidance: {
+      schema_version: 'acceptance_tree_turn_guidance_v0',
+      kind: 'stalled_l4_branching',
+      recommended_action: recommendedAction,
+      failing_gates: [],
+      stalled_metrics: [
+        {
+          id: 'metric.latency',
+          metric: 'latency_ms',
+          unit: 'ms',
+          best_value: 11.6,
+          best_candidate_ref: 'cand-best-v3',
+          consecutive_stall_count: 2,
+          plateau_reason: 'step_decay_or_non_advancing',
+          dead_end_exclusions: ['cand-tweak-a', 'cand-tweak-b'],
+          budget_feasibility: budgetFeasibility,
+        },
+      ],
+      pending_owner_gate: null,
+    },
+  });
+
+  globalThis.fetch = async (input) => {
+    const url = String(input);
+    if (url.includes('goal-acceptance')) {
+      const gid = new URL(url, 'http://localhost').searchParams.get('goal_id') ?? 'g-budget';
+      return Response.json({
+        ok: true,
+        goal_id: gid,
+        provider_revision: 'rev-budget-1',
+        goal_acceptance_contract: { acceptance_tree: currentTree },
+      });
+    }
+    return Response.json({ proposals: [] });
+  };
+
+  const makeGoal = (id: string): LoopxGoal => ({
+    goalId: id,
+    title: 'Budgeted Plateau Goal',
+    status: 'active',
+    activationState: 'active',
+    objective: 'Optimize latency < 15ms',
+    parentId: null,
+    agents: [],
+    lifecyclePhase: null,
+    updatedAt: null,
+  });
+
+  try {
+    // 1. Ample 45m budget (probe_then_decide): recommends reversible probe before full switch
+    currentTree = buildStalledTree('probe_counterfactual_mechanism_before_switching', {
+      status: 'feasible',
+      remaining_work_window_minutes: 40,
+      switch_mechanism_disposition: 'probe_then_decide',
+      bounded_probe_status: 'feasible',
+      bounded_probe_disposition: 'probe_then_decide',
+      reversible_probe_feasible: true,
+    });
+    await act(async () => {
+      renderer = create(React.createElement(GoalAcceptance, { token: 'tok', goal: makeGoal('g-budget-ample') }));
+      await tick();
+    });
+    let cardText = JSON.stringify(renderer!.toJSON());
+    assert.ok(cardText.includes(t('loopx.accept.tree.badgeL4Probe')));
+    assert.ok(cardText.includes(t('loopx.accept.tree.guidanceL4Probe', 'cand-best-v3')));
+
+    // 2. Intermediate budget: full switch deadline_infeasible, smaller bounded probe feasible
+    currentTree = buildStalledTree('probe_counterfactual_mechanism_before_switching', {
+      status: 'deadline_infeasible',
+      remaining_work_window_minutes: 9,
+      switch_mechanism_disposition: 'reject_infeasible',
+      bounded_probe_status: 'feasible',
+      bounded_probe_disposition: 'viable_direct_continuation',
+      reversible_probe_feasible: false,
+    });
+    await act(async () => {
+      renderer!.update(React.createElement(GoalAcceptance, { token: 'tok', goal: makeGoal('g-budget-fallback') }));
+      await tick();
+    });
+    cardText = JSON.stringify(renderer!.toJSON());
+    assert.ok(cardText.includes(t('loopx.accept.tree.guidanceL4FallbackProbe', 'cand-best-v3', 'deadline_infeasible')));
+
+    // 3. Exhausted 6m budget with 5m eval (1m work window, probe=false): stops unconfirmable branching and retains checkpoint
+    // even if a legacy payload still carried recommended_action='branch_counterfactual_architecture_from_best_checkpoint'!
+    currentTree = buildStalledTree('branch_counterfactual_architecture_from_best_checkpoint', {
+      status: 'deadline_infeasible',
+      remaining_work_window_minutes: 1,
+      switch_mechanism_disposition: 'reject_infeasible',
+      bounded_probe_status: 'deadline_infeasible',
+      bounded_probe_disposition: 'reject_infeasible',
+      reversible_probe_feasible: false,
+    });
+    await act(async () => {
+      renderer!.update(React.createElement(GoalAcceptance, { token: 'tok', goal: makeGoal('g-budget-stop') }));
+      await tick();
+    });
+    cardText = JSON.stringify(renderer!.toJSON());
+    assert.ok(cardText.includes(t('loopx.accept.tree.badgeL4BudgetHold')));
+    assert.ok(cardText.includes(t('loopx.accept.tree.guidanceL4BudgetStop', 'cand-best-v3', 'deadline_infeasible')));
+    assert.equal(cardText.includes(t('loopx.accept.tree.guidanceL4', 'cand-best-v3')), false);
+
+    // 4. Unknown budget bounds: recommends counterfactual architecture branching
+    currentTree = buildStalledTree('branch_counterfactual_architecture_from_best_checkpoint', {
+      status: 'unknown_budget_bounds',
+      remaining_work_window_minutes: null,
+      switch_mechanism_disposition: null,
+      bounded_probe_status: 'unknown_budget_bounds',
+      bounded_probe_disposition: null,
+      reversible_probe_feasible: null,
+    });
+    await act(async () => {
+      renderer!.update(React.createElement(GoalAcceptance, { token: 'tok', goal: makeGoal('g-budget-unknown') }));
+      await tick();
+    });
+    cardText = JSON.stringify(renderer!.toJSON());
+    assert.ok(cardText.includes(t('loopx.accept.tree.badgeL4')));
+    assert.ok(cardText.includes(t('loopx.accept.tree.guidanceL4', 'cand-best-v3')));
+
+    // 5. Multi-metric L4-ROUTE-SCOPE permutation control ([A, B] vs [B, A]):
+    // Metric A (sample-1) is token_infeasible with bounded_probe reject_infeasible; Metric B (sample-2)
+    // has a feasible probe_then_decide route. Both [A, B] and [B, A] MUST render sample-2 and never sample-1!
+    const metricA = {
+      id: 'metric.a',
+      metric: 'heavy_eval',
+      unit: 'pts',
+      primary: true,
+      best_value: 200,
+      best_candidate_ref: 'sample-1',
+      consecutive_stall_count: 2,
+      dead_end_exclusions: ['a-flat-1'],
+      budget_feasibility: {
+        status: 'token_infeasible',
+        remaining_work_window_minutes: 40,
+        switch_mechanism_disposition: 'reject_infeasible',
+        bounded_probe_status: 'token_infeasible',
+        bounded_probe_disposition: 'reject_infeasible',
+        reversible_probe_feasible: false,
+        recommended_action: 'retain_verified_checkpoint_budget_exhausted',
+      },
+    };
+    const metricB = {
+      id: 'metric.b',
+      metric: 'light_eval',
+      unit: 'pts',
+      primary: false,
+      best_value: 200,
+      best_candidate_ref: 'sample-2',
+      consecutive_stall_count: 2,
+      dead_end_exclusions: ['b-flat-1'],
+      budget_feasibility: {
+        status: 'feasible',
+        remaining_work_window_minutes: 40,
+        switch_mechanism_disposition: 'probe_then_decide',
+        bounded_probe_status: 'feasible',
+        bounded_probe_disposition: 'probe_then_decide',
+        reversible_probe_feasible: true,
+        recommended_action: 'probe_counterfactual_mechanism_before_switching',
+      },
+    };
+    for (const [tag, rows] of [
+      ['ab', [metricA, metricB]],
+      ['ba', [metricB, metricA]],
+    ] as const) {
+      currentTree = {
+        ...rawQuantitativeTree,
+        pending_owner_gate: null,
+        milestone_status: 'stalled_l4_branching',
+        capability_profile: {
+          ...rawQuantitativeTree.capability_profile,
+          l4_stall_branching_active: true,
+        },
+        turn_guidance: {
+          schema_version: 'acceptance_tree_turn_guidance_v0',
+          kind: 'stalled_l4_branching',
+          recommended_action: 'probe_counterfactual_mechanism_before_switching',
+          failing_gates: [],
+          stalled_metrics: rows,
+          pending_owner_gate: null,
+        },
+      };
+      await act(async () => {
+        renderer!.update(React.createElement(GoalAcceptance, { token: 'tok', goal: makeGoal(`g-budget-${tag}`) }));
+        await tick();
+      });
+      cardText = JSON.stringify(renderer!.toJSON());
+      assert.ok(cardText.includes(t('loopx.accept.tree.badgeL4Probe')));
+      assert.ok(cardText.includes(t('loopx.accept.tree.guidanceL4Probe', 'sample-2')));
+      assert.ok(cardText.includes('b-flat-1'));
+      assert.equal(cardText.includes(t('loopx.accept.tree.guidanceL4Probe', 'sample-1')), false);
+      assert.equal(cardText.includes('a-flat-1'), false);
+    }
+  } finally {
+    await act(async () => renderer?.unmount());
+    globalThis.fetch = saved;
+  }
+});
+
+test('UnifiedVerifyTreeExplorer keys suite rows by relative path and removes deleted colliding short-ID rows on live refresh', async () => {
+  let renderer: ReactTestRenderer | undefined;
+  const initialMounted = parseMountedVerifyTree({
+    schema_version: 'mounted_verify_tree_explorer_v0',
+    local_path_redacted: true,
+    public_pack: null,
+    external_packs: [
+      {
+        pack_id: 'v2-collision-pack',
+        repository: 'example-org/private-verify-trees',
+        tiers: ['L2_private_deep'],
+        access_mode: 'read_write_pr',
+        mount_status: 'mounted_verified',
+        git_head: '1234567890abcdef',
+        manifest_sha256: `sha256:${'a'.repeat(64)}`,
+        description: 'v2 discovery pack with colliding short IDs',
+        suite_count: 3,
+        verified_suite_count: 3,
+        bound_gate_id: 'gate.pack.v2_collision_pack',
+        bound_gate_verdict: 'passed',
+        suites: [
+          { id: 'other', domain: 'L2_private_deep', path: 'suites/test_other.py', sha256_short: 'cccc33333333', lines: 12, sha256_verified: true },
+          { id: 'parser', domain: 'L2_private_deep', path: 'suites/test_parser.py', sha256_short: 'aaaa11111111', lines: 20, sha256_verified: true },
+          { id: 'parser', domain: 'L2_private_deep', path: 'suites/test_parser_tree.py', sha256_short: 'bbbb22222222', lines: 35, sha256_verified: true },
+        ],
+      },
+    ],
+    total_external_packs: 1,
+    total_external_suites: 3,
+    unbound_external_pack_ids: [],
+  });
+  assert.ok(initialMounted);
+
+  const refreshedMounted = parseMountedVerifyTree({
+    schema_version: 'mounted_verify_tree_explorer_v0',
+    local_path_redacted: true,
+    public_pack: null,
+    external_packs: [
+      {
+        pack_id: 'v2-collision-pack',
+        repository: 'example-org/private-verify-trees',
+        tiers: ['L2_private_deep'],
+        access_mode: 'read_write_pr',
+        mount_status: 'mounted_verified',
+        git_head: '1234567890abcdef',
+        manifest_sha256: `sha256:${'b'.repeat(64)}`,
+        description: 'v2 discovery pack after suite refresh',
+        suite_count: 3,
+        verified_suite_count: 3,
+        bound_gate_id: 'gate.pack.v2_collision_pack',
+        bound_gate_verdict: 'passed',
+        suites: [
+          { id: 'a', domain: 'L2_private_deep', path: 'suites/test_a.py', sha256_short: 'dddd44444444', lines: 18, sha256_verified: true },
+          { id: 'other', domain: 'L2_private_deep', path: 'suites/test_other.py', sha256_short: 'cccc33333333', lines: 12, sha256_verified: true },
+          { id: 'parser', domain: 'L2_private_deep', path: 'suites/test_parser_tree.py', sha256_short: 'bbbb22222222', lines: 35, sha256_verified: true },
+        ],
+      },
+    ],
+    total_external_packs: 1,
+    total_external_suites: 3,
+    unbound_external_pack_ids: [],
+  });
+  assert.ok(refreshedMounted);
+
+  try {
+    await act(async () => {
+      renderer = create(React.createElement(UnifiedVerifyTreeExplorer, { mounted: initialMounted! }));
+    });
+    const listBefore = renderer!.root.findByProps({ className: 'verify-tree-suite-list' });
+    const rowsBefore = listBefore.findAllByType('li');
+    assert.equal(rowsBefore.length, 3);
+    const beforeLabels = rowsBefore.map(li => li.findByType('code').children.join(''));
+    assert.deepEqual(beforeLabels, ['other', 'test_parser.py', 'test_parser_tree.py']);
+
+    await act(async () => {
+      renderer!.update(React.createElement(UnifiedVerifyTreeExplorer, { mounted: refreshedMounted! }));
+    });
+    const listAfter = renderer!.root.findByProps({ className: 'verify-tree-suite-list' });
+    const rowsAfter = listAfter.findAllByType('li');
+    assert.equal(rowsAfter.length, 3, 'live refresh must unmount removed colliding row instead of leaving 4 DOM rows');
+    const afterLabels = rowsAfter.map(li => li.findByType('code').children.join(''));
+    assert.deepEqual(afterLabels, ['a', 'other', 'parser']);
+    const afterJson = JSON.stringify(renderer!.toJSON());
+    assert.equal(afterJson.includes('aaaa11111111'), false, 'deleted test_parser.py digest must not remain after live refresh');
+    assert.equal(afterJson.includes('test_parser.py'), false);
+    assert.ok(afterJson.includes('dddd44444444'));
+    assert.ok(afterJson.includes('bbbb22222222'));
+  } finally {
+    await act(async () => renderer?.unmount());
   }
 });

@@ -571,17 +571,22 @@ class FirstPartyHostGoalAdmission:
         with self._legacy_lifetime(operation=operation, launch=True):
             yield
 
-    def require_running(self, *, operation: str) -> None:
-        """Recheck the admitted Goal for an already-dispatched native Turn."""
+    @contextmanager
+    def running_lifetime(self, *, operation: str) -> Iterator[None]:
+        """Fence an already-dispatched Turn, including read-only result collection."""
+        with ExitStack() as scope:
+            try:
+                scope.enter_context(
+                    self.current_lifetime(operation=operation) if self.source_profile
+                    else self._legacy_lifetime(operation=operation, launch=False)
+                )
+            except (EffectRuntimeRemoteError, EffectRuntimeStartupError, OSError) as exc:
+                raise FirstPartyHostRuntimeRejected("goal_authority_unavailable") from exc
+            yield
 
-        try:
-            if self.source_profile:
-                self.require_current()
-            else:
-                with self._legacy_lifetime(operation=operation, launch=False):
-                    pass
-        except (EffectRuntimeRemoteError, EffectRuntimeStartupError, OSError) as exc:
-            raise FirstPartyHostRuntimeRejected("goal_authority_unavailable") from exc
+    def require_running(self, *, operation: str) -> None:
+        with self.running_lifetime(operation=operation):
+            pass
 
     @contextmanager
     def _legacy_lifetime(self, *, operation: str, launch: bool) -> Iterator[None]:

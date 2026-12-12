@@ -7,7 +7,7 @@ import {isBlockedLifecycleTransition} from "./todo_blocked_lifecycle.ts";
 import {isDeferredReopen} from "./todo_deferred_lifecycle.ts";
 import {planTodoPriority} from "../todos/priority.ts";
 import type {JsonObject} from "../effect_program.ts";
-import {AuthorityStoreProtocolError, canonicalAuthorityObject, canonicalAuthorityBytes,
+import {AuthorityStoreProtocolError, authorityUnicodeCompare, canonicalAuthorityObject, canonicalAuthorityBytes,
   requireAuthorityBoolean, requireAuthorityDate, requireAuthorityStoreId} from "./authority_store_codec.ts";
 import {normalizeRegisteredTodoAgents, normalizeTodoAgent} from "./todo_agents.ts";
 import {canonicalTodoRecord} from "./todo_presentation.ts";
@@ -183,7 +183,7 @@ export function normalizeTodoUpdateInput(
 
 export function prepareUpdatedTodo(
   todo: JsonObject, input: NormalizedCoordinationTodoUpdateInput, head: JsonObject, kind: "planning" | "user_completion" = "planning",
-): {next: JsonObject; changed: boolean; clearFields: string[]; monitorTransition?: JsonObject} {
+): {next: JsonObject; changed: boolean; clearFields: string[]; writtenFields: string[]; monitorTransition?: JsonObject} {
   // Copy-only edits must honor the same imported-policy repair as field plans.
   // Receipt replay is handled before materialization by the transaction owner.
   validateLegacyContinuationPolicyRepair(todo, input.planning_intent ?? {}, input.todo_id);
@@ -194,6 +194,10 @@ export function prepareUpdatedTodo(
       "removed continuation policy repair must be submitted without copy edits",
     );
   }
+  const writtenFields = new Set<string>([
+    ...Object.keys(input.patch),
+    ...input.clear_fields,
+  ]);
   const next: JsonObject = {...todo, ...input.patch};
   for (const field of input.clear_fields) delete next[field];
   // Preserve the public planner's legacy metadata semantics. Raw copy edits
@@ -208,6 +212,7 @@ export function prepareUpdatedTodo(
   if (removedContinuationPolicy !== null) {
     delete next.removed_continuation_policy;
     clearFields.add("removed_continuation_policy");
+    writtenFields.add("removed_continuation_policy");
   }
   let monitorTransition: JsonObject | undefined;
   if (Object.keys(input.planning_intent ?? {}).length || input.monitor_observation !== undefined) {
@@ -220,6 +225,24 @@ export function prepareUpdatedTodo(
     const updates = plan.updates;
     monitorTransition = plan.monitorTransition;
     for (const [field, value] of Object.entries(updates)) {
+      if (field === "todo_id" || field === "last_actor_agent_id") {
+        // Synthetic envelope/audit keys are not domain field writes.
+      } else if (field === "status") {
+        if (Object.hasOwn(intent, "status") || value !== todo.status) {
+          writtenFields.add("status");
+        }
+      } else if (field === "priority" || field === "title") {
+        if (
+          Object.hasOwn(intent, "priority") ||
+          intent.clear_priority === true ||
+          Object.hasOwn(input.patch, "text") ||
+          value !== todo[field]
+        ) {
+          writtenFields.add(field);
+        }
+      } else {
+        writtenFields.add(field);
+      }
       // Markdown compatibility omits empty scalar metadata. Treat an
       // explicit empty planning scalar as a clear in the canonical record as
       // well; omission and clear are no longer conflated by the planner.
@@ -234,8 +257,13 @@ export function prepareUpdatedTodo(
       delete next.resume_ready;
       clearFields.add("resume_condition");
       clearFields.add("resume_ready");
+      writtenFields.add("resume_condition");
+      writtenFields.add("resume_ready");
     }
     next.done = next.status === "done" || next.status === "deferred";
+    if (next.done !== todo.done) {
+      writtenFields.add("done");
+    }
   }
   // Derive text/title/priority together from the original record and caller intent.
   // This runs within the same admitted head/CAS and never rewrites receipt intent.
@@ -245,6 +273,18 @@ export function prepareUpdatedTodo(
   Object.assign(next, priorityUpdate);
   if (priorityUpdate.priority === null) {
     delete next.priority; delete next.title; clearFields.add("priority"); clearFields.add("title");
+    writtenFields.add("priority"); writtenFields.add("title");
+  } else {
+    for (const field of Object.keys(priorityUpdate)) {
+      if (
+        Object.hasOwn(input.planning_intent ?? {}, "priority") ||
+        input.planning_intent?.clear_priority === true ||
+        Object.hasOwn(input.patch, "text") ||
+        priorityUpdate[field] !== todo[field]
+      ) {
+        writtenFields.add(field);
+      }
+    }
   }
   if (kind === "user_completion" && (todo.status !== "done" || Object.hasOwn(input.planning_intent ?? {}, "task_class"))) {
     planTodoAuthoringScope({schema_version: TODO_AUTHORING_SCOPE_REQUEST_SCHEMA, command: "class", role: "user", todo: next,
@@ -259,9 +299,27 @@ export function prepareUpdatedTodo(
   delete originalBeforeAudit.updated_at;
   const changed = !canonicalAuthorityBytes(changedBeforeAudit).equals(
     canonicalAuthorityBytes(originalBeforeAudit));
+  for (const field of new Set([...Object.keys(originalBeforeAudit), ...Object.keys(changedBeforeAudit)])) {
+    const hadBefore = Object.hasOwn(originalBeforeAudit, field);
+    const hasAfter = Object.hasOwn(changedBeforeAudit, field);
+    if (
+      hadBefore !== hasAfter ||
+      (hadBefore && !canonicalAuthorityBytes(originalBeforeAudit[field]).equals(
+        canonicalAuthorityBytes(changedBeforeAudit[field]),
+      ))
+    ) {
+      writtenFields.add(field);
+    }
+  }
   if (!changed) {
     next.last_actor_agent_id = todo.last_actor_agent_id;
     next.updated_at = todo.updated_at;
   }
-  return {next, changed, clearFields: [...clearFields], ...(monitorTransition ? {monitorTransition} : {})};
+  return {
+    next,
+    changed,
+    clearFields: [...clearFields],
+    writtenFields: [...writtenFields].sort(authorityUnicodeCompare),
+    ...(monitorTransition ? {monitorTransition} : {}),
+  };
 }

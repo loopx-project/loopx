@@ -107,22 +107,24 @@ test("No-Harm Gate projectAcceptanceTreeTurnGuidance stays silent during healthy
   assert.equal(m1Guidance!.failing_gates[0]!.id, "gate.correctness_invariants");
   assert.equal(m1Guidance!.failing_gates[0]!.counterexample_ref, "corrupt_index");
 
-  // L4 consecutive <1.5% stalls: emits stalled_l4_branching anchored to best verified checkpoint
+  // L4 self-calibrated plateau (distinct_candidates >= 3): after baseline 12.0, two non-advancing attempts
+  // emit stalled_l4_branching anchored to best verified checkpoint + dead-end exclusions + budget feasibility
   const stall1 = evaluateAcceptanceTree(healthy, {
     candidate_ref: "cand-stall-1",
     gate_results: [
       { gate_id: "gate.correctness_invariants", passed: true },
-      { gate_id: "gate.target_threshold", passed: true, observed_value: 11.95 },
+      { gate_id: "gate.target_threshold", passed: true, observed_value: 12.2 },
     ],
-    metric_readings: [{ metric_id: mid, value: 11.95, candidate_ref: "cand-stall-1", turn_index: 2 }],
+    metric_readings: [{ metric_id: mid, value: 12.2, candidate_ref: "cand-stall-1", turn_index: 2 }],
   });
+  assert.equal(projectAcceptanceTreeTurnGuidance(stall1), null);
   const stall2 = evaluateAcceptanceTree(stall1, {
     candidate_ref: "cand-stall-2",
     gate_results: [
       { gate_id: "gate.correctness_invariants", passed: true },
-      { gate_id: "gate.target_threshold", passed: true, observed_value: 11.9 },
+      { gate_id: "gate.target_threshold", passed: true, observed_value: 12.1 },
     ],
-    metric_readings: [{ metric_id: mid, value: 11.9, candidate_ref: "cand-stall-2", turn_index: 3 }],
+    metric_readings: [{ metric_id: mid, value: 12.1, candidate_ref: "cand-stall-2", turn_index: 3 }],
   });
   const l4Guidance = projectAcceptanceTreeTurnGuidance(stall2);
   assert.notEqual(l4Guidance, null);
@@ -131,7 +133,15 @@ test("No-Harm Gate projectAcceptanceTreeTurnGuidance stays silent during healthy
     l4Guidance!.recommended_action,
     "branch_counterfactual_architecture_from_best_checkpoint",
   );
-  assert.equal(l4Guidance!.stalled_metrics[0]!.best_candidate_ref, "cand-stall-2");
+  assert.equal(l4Guidance!.stalled_metrics[0]!.best_candidate_ref, "cand-1");
+  assert.deepEqual(l4Guidance!.stalled_metrics[0]!.dead_end_exclusions, [
+    "cand-stall-1",
+    "cand-stall-2",
+  ]);
+  assert.equal(
+    l4Guidance!.stalled_metrics[0]!.budget_feasibility.status,
+    "unknown_budget_bounds",
+  );
 });
 
 test("runAcceptanceTreeLeaves enforces two-arm baseline preconditions before recording paired_abba and rejects invalid explicit baseline paths", async () => {

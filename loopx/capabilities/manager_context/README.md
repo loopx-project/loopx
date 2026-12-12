@@ -254,13 +254,16 @@ awaiting explicit requester consumption. The same read model is returned by
 private agenda contains current-purpose excerpts and explicit links, not source
 transcripts, result bodies or receiver rationale.
 
-The agenda also carries a bounded `return_attention` projection for sent peer
-requests whose returned result has not been consumed. It contains only the
-request/revision identity, result keys and delivery/consumption state. Native
-context delivery places this projection in the next Turn's opening before long
-work-context sources, while the full result text remains behind the existing
-`manager-inbox read` command. This preserves asynchronous pull semantics and
-does not interrupt an active Turn or treat visibility as consumption.
+The agenda also carries bounded `incoming_attention` (pending incoming requests,
+prioritizing unassessed `assess_request` items) and `return_attention` (sent peer
+requests whose returned result has not been consumed) projections. Each entry
+contains only bounded request/revision identity and state (never full request
+prose or result bodies). When the bounded pre-read produces an agenda, native
+context delivery shows the non-empty summaries before long sources, even if
+`context_details` holds the full rows. If the candidates exceed one page, the
+opening marks the pending read as deferred. Counts and identities remain
+unknown until the agent runs the original Turn-bound `manager-inbox read` and
+follows pagination. Neither visibility nor deferral implies adoption or consumption.
 
 A Turn-bound `manager-inbox read --attention-only` can show a summary for a
 current incoming request that has a verified read and receiver decision. Each

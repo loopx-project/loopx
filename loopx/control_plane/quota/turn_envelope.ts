@@ -1055,6 +1055,21 @@ function projectThinCapturedModelContext(decision: JsonObject, view: JsonObject)
       pointer: "/user_todo_summary",
     };
   }
+  const origHygiene = jsonObject(decision.todo_backlog_hygiene);
+  if (!isReplanTurn && origHygiene && Object.hasOwn(thin, "todo_backlog_hygiene")) {
+    recordOffload("/todo_backlog_hygiene", origHygiene);
+    const triage = jsonObject(origHygiene.replan_triage_hint);
+    const findingsCount = Array.isArray(origHygiene.findings) ? origHygiene.findings.length : 0;
+    const truncated = typeof origHygiene.truncated_finding_count === "number" ? origHygiene.truncated_finding_count : 0;
+    thin.todo_backlog_hygiene = {
+      ...pickTyped(origHygiene, {schema_version: "string", summary_digest: "string"}),
+      finding_count: findingsCount + truncated,
+      ...(typeof triage?.triage_recommended === "boolean" ? {triage_recommended: triage.triage_recommended} : {}),
+      ...(typeof triage?.suppressed_by_digest === "boolean" ? {suppressed_by_digest: triage.suppressed_by_digest} : {}),
+      offloaded: true,
+      pointer: "/todo_backlog_hygiene",
+    };
+  }
 
   // 3. Offload heavy diagnostic / backlog / horizon top-level sections.
   for (const field of THIN_OFFLOAD_TOP_LEVEL_KEYS) {

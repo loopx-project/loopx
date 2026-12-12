@@ -2,11 +2,13 @@
 import { localeTag, t } from '../i18n';
 import { loopxApiPath } from './host-url';
 
-export type GoalPermission = 'read_only' | 'workspace_auto';
+export type GoalPermission = 'read_only' | 'workspace_auto' | 'full_access';
 
 export interface GoalBinding {
   goalId: string;
   goalAgentId: string;
+  goalTitle?: string;
+  basis?: 'core' | 'content' | 'workbench';
   managedAgentId: string | null;
   goalInstanceId: string | null;
   workspace: string;
@@ -21,7 +23,7 @@ export interface GoalAgentCapability {
   available: boolean;
   reason?: string;
   /** `sandboxed`: whether writing is held to the workspace by a sandbox, or only by instruction. */
-  permissions: { id: GoalPermission; available: boolean; reason?: string; isDefault?: boolean; sandboxed?: boolean }[];
+  permissions: { id: GoalPermission; available: boolean; reason?: string; isDefault?: boolean; sandboxed?: boolean; dispatchUnavailable?: boolean }[];
 }
 
 export interface GoalTodoGroup { total: number; open: number; items: { id: string; text: string; status: string }[]; complete: boolean }
@@ -101,9 +103,16 @@ export const fetchGoalCapabilities = (token: string | undefined, signal?: AbortS
   call<{ agents: GoalAgentCapability[] }>(token, '/api/loopx/capabilities', undefined, signal).then((r) => r.agents);
 
 /** The directories the core lets a Goal be created in; `path` is where that is here, null when this machine cannot tell. */
-export interface GoalWorkspace { ref: string; title: string; path: string | null }
+export interface GoalWorkspace { ref: string; title: string; path: string | null; granted?: boolean }
 export const fetchGoalWorkspaces = (token: string | undefined, signal?: AbortSignal) =>
   call<{ workspaces: GoalWorkspace[] }>(token, '/api/loopx/workspaces', undefined, signal).then((r) => r.workspaces);
+
+/** Prefer located Core grants. A local-only host can still accept a verified path at preview. */
+export function selectableGoalWorkspaces(workspaces: readonly GoalWorkspace[]): GoalWorkspace[] {
+  const withPath = workspaces.filter((w) => Boolean(w.path));
+  const coreGranted = withPath.filter((w) => w.granted === true);
+  return coreGranted.length > 0 ? coreGranted : withPath;
+}
 
 export interface LaunchInput { agent: string; cwd: string; permission: GoalPermission; objective: string; title?: string; completion?: string; boundary?: string }
 export const previewGoal = (token: string | undefined, input: LaunchInput, signal?: AbortSignal) =>
@@ -187,7 +196,8 @@ export function submitControllerText(
 
 /** Which permission a new Goal conversation starts under for this agent: the agent's own default, else the first available. */
 export function defaultGoalPermission(cap: GoalAgentCapability | undefined): GoalPermission {
-  return cap?.permissions.find((p) => p.available && p.isDefault)?.id ?? cap?.permissions.find((p) => p.available)?.id ?? 'read_only';
+  const available = cap?.permissions.filter(p => p.available && p.id !== 'full_access');
+  return available?.find(p => p.isDefault)?.id ?? available?.[0]?.id ?? 'read_only';
 }
 
 /**
@@ -195,10 +205,12 @@ export function defaultGoalPermission(cap: GoalAgentCapability | undefined): Goa
  * such: the agent is only told to stay in the directory. Unknown counts as unsandboxed.
  */
 export const permissionCopy = (p: GoalPermission, cap?: GoalAgentCapability): { label: string; hint: string } => {
-  if (p === 'read_only') return { label: t('loopx.goal.perm.read_only'), hint: t('loopx.goal.perm.read_only.hint') };
+  if (p === 'full_access') return { label: t('loopx.goal.perm.full_access'), hint: t('loopx.goal.perm.full_access.hint') };
+  const dispatchHint = cap?.permissions.find(row => row.id === p)?.dispatchUnavailable ? ' ' + t('loopx.goal.dispatchUnavailable') : '';
+  if (p === 'read_only') return { label: t('loopx.goal.perm.read_only'), hint: t('loopx.goal.perm.read_only.hint') + dispatchHint };
   const sandboxed = cap?.permissions.find((row) => row.id === 'workspace_auto')?.sandboxed === true;
   return sandboxed
-    ? { label: t('loopx.goal.perm.workspace_auto'), hint: t('loopx.goal.perm.workspace_auto.hint') }
+    ? { label: t('loopx.goal.perm.workspace_auto'), hint: t('loopx.goal.perm.workspace_auto.hint') + dispatchHint }
     : { label: t('loopx.goal.perm.workspace_open'), hint: t('loopx.goal.perm.workspace_open.hint') };
 };
 

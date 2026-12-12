@@ -110,7 +110,9 @@ try {
         });
       });
       req.setTimeout(30000, () => req.destroy(new Error('Timed out; retry with the same request-id.')));
-      req.on('error', rejectPromise);
+      req.on('error', error => rejectPromise(error.code === 'EPERM' && error.syscall === 'connect'
+        ? new Error('Dispatch connection denied (EPERM). Use Manual dispatch in the Workbench composer menu, or explicitly select Full access (no sandbox) for agent dispatch.')
+        : error));
       req.end(payload);
     });
     if (args[0] === 'main-tasks') {

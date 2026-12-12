@@ -1,6 +1,6 @@
 """Thin persistent Keep-Alive Python client for LoopX's TS OarSessionHost daemon.
 
-Deep fusion of LoopX x OAR (@botiverse/oar@0.144.0):
+LoopX integration with @botiverse/oar.
 - Launches and reuses the standalone Node 24 ``session_host_server.ts`` daemon
   over loopback NDJSON/TCP with persistent Keep-Alive connections.
 - Supports both unary RPCs and live NDJSON streaming RPCs (``prompt_stream``)
@@ -277,6 +277,31 @@ def oar_package_manifest_path() -> Path:
     """Match Node's preference for the wheel's adjacent dependency bundle."""
     embedded = _server_entrypoint().parent / "node_modules" / "@botiverse" / "oar" / "package.json"
     return embedded if embedded.is_file() else _repo_root() / "node_modules" / "@botiverse" / "oar" / "package.json"
+
+
+def _read_package_json(path: Path) -> dict[str, object]:
+    try:
+        package = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return package if isinstance(package, dict) else {}
+
+
+def _oar_dependency() -> tuple[str | None, str | None]:
+    """Source checkouts must run the pinned adapter. Wheels ship their own bundle."""
+    path = oar_package_manifest_path()
+    raw = _read_package_json(path).get("version")
+    version = raw if isinstance(raw, str) and raw else None
+    root = _repo_root()
+    if path == root / "node_modules" / "@botiverse" / "oar" / "package.json":
+        deps = _read_package_json(root / "package.json").get("dependencies")
+        pin = deps.get("@botiverse/oar") if isinstance(deps, dict) else None
+        if not version or pin != version:
+            return version, (
+                f"@botiverse/oar {version or 'not installed'} does not match the checkout "
+                f"({pin or 'missing pin'}). Run npm ci in the checkout before starting a session."
+            )
+    return version, None if version else "@botiverse/oar not installed"
 
 
 _FINGERPRINT_CACHE_LOCK = threading.Lock()
@@ -828,6 +853,9 @@ class OarSessionClient:
 
     def _ensure_daemon(self, *, deadline: float | None = None) -> OarHostEndpoint:
         self._containment.reap_exited()
+        _, error = _oar_dependency()
+        if error:
+            raise OarHostError("oar_host_unavailable", error, failure_kind="contract_rejected")
         fingerprint = _source_fingerprint()
         _ensure_private_runtime_dir(self._runtime_dir)
         suffix = "-scripted" if self._allow_scripted_runtime else ""
@@ -1934,21 +1962,20 @@ def default_oar_client() -> OarSessionClient:
 def collect_oar_runtime_readiness() -> dict[str, object]:
     """Non-throwing readiness summary for ``loopx doctor`` and diagnostics."""
     probe = probe_node()
-    pkg_path = oar_package_manifest_path()
-    oar_version: str | None = None
-    if pkg_path.is_file():
-        try:
-            oar_version = str(json.loads(pkg_path.read_text(encoding="utf-8")).get("version") or "") or None
-        except (OSError, json.JSONDecodeError):
-            oar_version = None
+    return oar_runtime_readiness(node_ready=probe.ready, node_status=probe.status, version=probe.version)
+
+
+def oar_runtime_readiness(*, node_ready: bool, node_status: str, version: str | None) -> dict[str, object]:
+    """Use the caller's Node observation so doctor only probes the runtime once."""
+    oar_version, dependency_error = _oar_dependency()
     legacy_error = legacy_execution_engine_env_error()
-    ready = probe.ready and oar_version is not None and legacy_error is None
+    ready = node_ready and dependency_error is None and legacy_error is None
     result: dict[str, object] = {
         "schema_version": "loopx_oar_readiness_v0",
         "ready": ready,
         "engine_selected": True,
-        "node_status": probe.status,
-        "detected_node_version": probe.version,
+        "node_status": node_status,
+        "detected_node_version": version,
         "minimum_node_version": MINIMUM_NODE_VERSION_TEXT,
         "oar_package_installed": oar_version is not None,
         "oar_version": oar_version,
@@ -1956,6 +1983,8 @@ def collect_oar_runtime_readiness() -> dict[str, object]:
             "windows_job_object" if os.name == "nt" else "posix_process_group"
         ),
     }
+    if dependency_error is not None:
+        result["oar_dependency_error"] = dependency_error
     if legacy_error is not None:
         result["legacy_engine_error"] = legacy_error
     return result

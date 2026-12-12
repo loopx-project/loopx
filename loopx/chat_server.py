@@ -26,6 +26,7 @@ from .zcode_goal_mode.api import ZCodeGoalRequestMixin
 from .chat import TodoReviewPreviewConflict, redact_local_paths
 from .chat_agent import CodexChatAgentError
 from .capabilities.native_chat.project_context import ChatProjectContexts
+from .chat.action_normalization import WorkspaceNotGranted
 from .chat.attachments import (
     CHAT_JSON_MAX_BYTES,
     CHAT_TURN_MAX_BODY_BYTES,
@@ -1242,6 +1243,9 @@ class ChatRequestHandler(
                 status=400,
                 error_code=exc.code,
             )
+            return
+        except WorkspaceNotGranted as exc:
+            self._send_error(str(exc), status=400, error_code="workspace_not_granted")
             return
         except (KeyError, ValueError) as exc:
             self._send_error(str(exc), status=400, error_code="invalid_action_preview")

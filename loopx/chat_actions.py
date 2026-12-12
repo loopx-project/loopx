@@ -431,7 +431,10 @@ class ChatActionService(
             raise _AgentUnavailableError("selected Agent endpoint is not healthy", capability=row)
         if requires_tools and row.get("tool_calls") is not True:
             raise ValueError("selected Agent endpoint cannot execute Goal tools")
-        if str(row.get("trust_scope") or "") not in {"read_only", "workspace_write"}:
+        # Only host-owned creation binds a managed OAR endpoint without opening ordinary Chat.
+        managed_oar = (not require_healthy and row.get("source") == "builtin_oar"
+            and row.get("trust_scope") == "unrestricted_native" and row.get("managed_unrestricted_available") is True)
+        if not managed_oar and str(row.get("trust_scope") or "") not in {"read_only", "workspace_write"}:
             raise ValueError("selected Agent endpoint has an incompatible trust scope")
         endpoint_registry = getattr(self.runtime_controller, "endpoint_registry", None)
         endpoint = (
@@ -746,7 +749,7 @@ class ChatActionService(
         )
         # The workspace is already verified. Keep its identity if the Agent
         # goes offline between preview and confirmation.
-        self._agent_eligibility(
+        endpoint = self._agent_eligibility(
             str(parameters.get("agent_id") or "codex"),
             project=project,
             require_healthy=parameters.get("open_session") is not False,
@@ -876,6 +879,8 @@ class ChatActionService(
         opening_session_id = _receipt_id({"goal_create": proposal_id, "goal_id": goal_id})
         managed_agent_raw = _as_dict(creation_plan.get("creationSession")).get("managedAgentId")
         expected_managed_agent = str(managed_agent_raw) if managed_agent_raw else None
+        if not open_session and endpoint.get("managed_unrestricted_available") is True:
+            expected_managed_agent = agent_id
         first_turn_info = _as_dict(progress.get("firstTurn"))
         progress_session_id = str(progress.get("sessionId") or "")
         if open_session and not first_turn_info and not progress_session_id and turn_store is not None:
@@ -973,7 +978,7 @@ class ChatActionService(
                 "outcome": "first_session_opened", "session_id": session_id, "channel_id": session["channel_id"],
                 **({"managed_agent_id": session["managed_agent_id"], "goal_instance_id": session.get("goal_instance_id")}
                    if session.get("managed_agent_id") is not None else {}),
-                **({"upstream_thread_id": session.get("upstream_thread_id")} if creation_execution else {}),
+                **({"upstream_thread_id": session.get("upstream_thread_id")} if creation_execution.get("requested") else {}),
             })
             first_turn, created = self.runtime_controller.submit_turn(
                 session_id=session_id, client_turn_id=f"goal-start-{proposal_id}",
@@ -993,7 +998,7 @@ class ChatActionService(
             })
         elif first_turn_gate is not None:
             self.store.save_checkpoint(proposal_id, step="first_turn_gated", receipt={"outcome": "first_turn_gated", "gate": first_turn_gate})
-            if creation_execution:
+            if creation_execution.get("requested"):
                 # An applied receipt is immutable. Keep this confirmed start
                 # retryable until its original Session/request is retained;
                 # quota denial cannot silently discard the requested work.
@@ -1576,7 +1581,8 @@ class ChatActionService(
         parameters = proposal.get("normalized_parameters")
         action_kind = proposal.get("action_kind")
         if isinstance(parameters, dict) and (action_kind in {"todo.create", "monitor.create"}
-                or (action_kind == "goal.create" and parameters.get("start_execution") is True)):
+                or (action_kind == "goal.create" and (parameters.get("start_execution") is True
+                    or parameters.get("permission") == "workspace_write_on_confirmation"))):
             with self._creation_lock(proposal_id) as held:
                 if held is None:
                     raise ActionConflictError("The original confirmation is in progress. Retry it when it finishes.")

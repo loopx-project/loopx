@@ -346,6 +346,15 @@ def _record_failure(
     return delay
 
 
+def wake_managed_continuation(controller: StewardControllerProtocol, session_id: str, turn: Mapping[str, object]) -> None:
+    """Let the next idle tick recheck admission once. Keep every failure deadline."""
+    from .managed_goal_continuation import should_wake_managed_continuation
+
+    if should_wake_managed_continuation(turn):
+        cache: dict[str, float] = _ensure_dict_cache(controller, "_steward_monitor_next_check")
+        cache.pop("session." + session_id, None)
+
+
 def clear_steward_monitor_check_hints(controller: StewardControllerProtocol, owner_key: str) -> None:
     """Reset ephemeral pump throttle and failure-backoff hints for one owner."""
     exact_keys = {

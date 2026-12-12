@@ -18,6 +18,7 @@ import { basename, join } from 'node:path';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import type { EmittedEvent } from '../events.js';
 import { commandExists } from '../util.js';
+import { sanitizeSessionTitle } from '../session-title.js';
 import { titlePlan } from './plans.js';
 import { CODEX_ICON } from './icons.js';
 import { configDirectory, findSessionFile, quoteArg } from './session-location.js';
@@ -56,7 +57,7 @@ import type {
 
 type ApprovalsReviewer = 'user' | 'auto_review';
 /** Permission levels only a LoopX Goal conversation uses; never offered in the picker. */
-type LoopxPolicy = 'loopx_read_only' | 'loopx_workspace_auto';
+type LoopxPolicy = 'loopx_read_only' | 'loopx_workspace_auto' | 'loopx_full_access';
 
 /** One hub permission level, as the sandbox, approval policy and native reviewer Codex exposes. */
 const CODEX_MODES: Record<PermissionMode | LoopxPolicy, { sandbox: string; approvalPolicy: string; approvalsReviewer: ApprovalsReviewer }> = {
@@ -64,8 +65,8 @@ const CODEX_MODES: Record<PermissionMode | LoopxPolicy, { sandbox: string; appro
   ask: { sandbox: 'read-only', approvalPolicy: 'on-request', approvalsReviewer: 'user' },
   auto_edit: { sandbox: 'workspace-write', approvalPolicy: 'on-request', approvalsReviewer: 'auto_review' },
   full_access: { sandbox: 'danger-full-access', approvalPolicy: 'never', approvalsReviewer: 'user' },
-  // A LoopX Goal conversation never asks: the sandbox is the whole boundary (read-only, or the Goal's
-  // own directory), so what it does not allow is refused rather than put to the person.
+  // Goal modes apply the user's selected sandbox without approval prompts.
+  loopx_full_access: { sandbox: 'danger-full-access', approvalPolicy: 'never', approvalsReviewer: 'user' },
   loopx_read_only: { sandbox: 'read-only', approvalPolicy: 'never', approvalsReviewer: 'user' },
   loopx_workspace_auto: { sandbox: 'workspace-write', approvalPolicy: 'never', approvalsReviewer: 'user' },
 };
@@ -76,7 +77,7 @@ function codexSessionSummary(t: any): AgentSessionSummary {
   return {
     id: String(t?.id ?? ''),
     cwd: String(t?.cwd ?? ''),
-    title: (title ?? '').slice(0, 80),
+    title: sanitizeSessionTitle(title ?? ''),
     updatedAt: typeof t?.updatedAt === 'number' ? new Date(t.updatedAt * 1000).toISOString() : null,
   };
 }
@@ -899,9 +900,7 @@ class CodexSession implements AgentSession {
         input: [
           ...(input.text ? [{ type: 'text', text: skill ? `$${skill.name}${args ? ` ${args}` : ''}` : input.text }] : []),
           ...(skill ? [{ type: 'skill', name: skill.name, path: skill.path }] : []),
-          ...(this.inlineImages
-            ? input.images.map((img) => ({ type: 'image', url: `data:${img.mimeType};base64,${img.data}` }))
-            : input.images.filter((img) => typeof img.path === 'string').map((img) => ({ type: 'localImage', path: img.path }))),
+          ...this.imageItems(input.images),
         ],
         ...this.turnOverrides(),
       });
@@ -967,6 +966,21 @@ class CodexSession implements AgentSession {
       turnId: this.turn.id, approvalsReviewer: codex.approvalsReviewer });
     if (this.turn?.goal) await this.peer.request('thread/settings/update', { threadId: this.agentSessionId, approvalPolicy: codex.approvalPolicy,
       approvalsReviewer: codex.approvalsReviewer, sandboxPolicy: this.overrides.sandboxPolicy });
+  }
+
+  private imageItems(images: TurnInput['images']) {
+    return this.inlineImages
+      ? images.map(img => ({ type: 'image', url: `data:${img.mimeType};base64,${img.data}` }))
+      : images.filter(img => typeof img.path === 'string').map(img => ({ type: 'localImage', path: img.path }));
+  }
+
+  steer({ text, images }: TurnInput): Promise<void> | undefined {
+    const turn = this.turn;
+    if (!turn?.id || turn.awaitingId || turn.compact || turn.cancelRequested) return;
+    return this.peer.request('turn/steer', {
+      threadId: this.agentSessionId, expectedTurnId: turn.id,
+      input: [...(text ? [{ type: 'text', text }] : []), ...this.imageItems(images)],
+    });
   }
 
   async cancel(): Promise<void> {
@@ -1095,6 +1109,7 @@ export class CodexAppServerAdapter implements AgentAdapter {
   readonly icon = CODEX_METADATA.icon;
   readonly installGuide = CODEX_METADATA.installGuide;
   readonly capabilities = {
+    steering: true,
     memory: true,
     realtimeVoice: true,
     workModes: ['execute', 'plan'] as const,

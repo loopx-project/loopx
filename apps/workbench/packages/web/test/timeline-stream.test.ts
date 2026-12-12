@@ -1,10 +1,12 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 import { createElement } from 'react';
 import { act, create, type ReactTestRenderer } from 'react-test-renderer';
 import { buildTimeline, groupByTurn, type StoredEvent } from '../src/timeline.js';
-import { classifyPatrolEvent, interleaveTimelineOverlays } from '../src/loopx/timeline-stream.js';
+import { classifyPatrolEvent, formatPatrolEventDisplay, interleaveTimelineOverlays } from '../src/loopx/timeline-stream.js';
 import {
+  resetPatrolSummaryScroll,
   TimelineDispatchCard,
   TimelinePatrolCard,
   TimelinePatrolRoutineRow,
@@ -240,4 +242,275 @@ test('TimelinePatrolCard expands and renders entity blue links; TimelinePatrolRo
   });
   assert.equal(routineRenderer.root.findAllByProps({ 'data-testid': 'wb-patrol-routine-list' }).length, 1);
   routineRenderer.unmount();
+});
+
+test('TimelinePatrolCard places toggle in header across all patrol tones and preserves click + keyboard jumps', async () => {
+  Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
+  const entityIndex = buildEntityLinkIndex([
+    { kind: 'task', id: 'task_lightbox', title: 'Rebuild gallery lightbox' },
+  ]);
+
+  const cases: Array<{ kind: string; expectedTone: 'neutral' | 'ok' | 'warn' | 'error'; detail: string }> = [
+    { kind: 'loop_supervision_resumed', expectedTone: 'ok', detail: 'Supervision active' },
+    { kind: 'loop_supervision_paused', expectedTone: 'neutral', detail: 'Supervision paused' },
+    { kind: 'review_accepted', expectedTone: 'ok', detail: 'Rebuild gallery lightbox accepted' },
+    { kind: 'review_pending_verification', expectedTone: 'warn', detail: 'agent_reported: missing independent proof' },
+    { kind: 'review_rework_sent', expectedTone: 'warn', detail: 'Sent Rebuild gallery lightbox for rework' },
+    { kind: 'review_escalated', expectedTone: 'error', detail: 'Escalated Rebuild gallery lightbox to owner' },
+    { kind: 'no_progress_detected', expectedTone: 'error', detail: 'No progress detected on worker' },
+    { kind: 'transient_retry_scheduled', expectedTone: 'neutral', detail: 'Scheduled automatic retry' },
+    { kind: 'free_text_question_detected', expectedTone: 'warn', detail: 'Worker asked for confirmation' },
+    { kind: 'periodic_patrol_summary', expectedTone: 'neutral', detail: 'Checked 3 tasks: all healthy' },
+  ];
+
+  for (const item of cases) {
+    const formatted = formatPatrolEventDisplay(
+      { kind: item.kind, detail: item.detail },
+      'Rebuild gallery lightbox',
+    );
+    assert.equal(formatted.tone, item.expectedTone, `tone for ${item.kind}`);
+
+    let renderer!: ReactTestRenderer;
+    await act(async () => {
+      renderer = create(
+        createElement(TimelinePatrolCard, {
+          event: makePatrol({
+            id: 100,
+            kind: item.kind,
+            detail: item.detail,
+            createdAt: '2026-12-09T04:26:00Z',
+          }),
+          taskTitle: 'Rebuild gallery lightbox',
+          entityIndex,
+        }),
+      );
+    });
+
+    const card = renderer.root.findByProps({ 'data-testid': 'wb-patrol-card' });
+    assert.match(String(card.props.className), new RegExp(`\\bis-${item.expectedTone}\\b`));
+
+    // Toggle must live inside the top header row so the collapsed card stays on a compact 2-row rhythm.
+    const head = card.findByProps({ className: 'wb-patrol-head' });
+    const toggle = head.findByProps({ 'data-testid': 'wb-patrol-toggle' });
+    const body = card.find((node) => typeof node.props?.className === 'string' && node.props.className.startsWith('wb-patrol-body'));
+    assert.equal(toggle.props['aria-expanded'], false);
+    assert.ok(toggle.props['aria-controls']);
+    assert.equal(toggle.props['aria-controls'], body.props.id);
+
+    // Headline uses a quiet status dot instead of a heavy pill.
+    const headline = head.findByProps({ 'data-testid': 'wb-patrol-headline' });
+    assert.ok(headline.findByProps({ className: 'wb-patrol-dot' }));
+
+    // Toggle expands and collapses cleanly.
+    await act(async () => { toggle.props.onClick(); });
+    assert.equal(head.findByProps({ 'data-testid': 'wb-patrol-toggle' }).props['aria-expanded'], true);
+    assert.match(String(body.props.className), /\bis-expanded\b/);
+    await act(async () => { head.findByProps({ 'data-testid': 'wb-patrol-toggle' }).props.onClick(); });
+    assert.equal(head.findByProps({ 'data-testid': 'wb-patrol-toggle' }).props['aria-expanded'], false);
+
+    renderer.unmount();
+  }
+
+  // Verify both click and keyboard Enter/Space trigger entity and thread navigation callbacks.
+  const linkEntityIndex = buildEntityLinkIndex([
+    { kind: 'task', id: 'task_lightbox', title: 'Rebuild gallery lightbox' },
+    { kind: 'thread', id: 'th-worker-9', title: 'Worker verification thread' },
+  ]);
+  const openedEntities: string[] = [];
+  const openedThreads: string[] = [];
+  let linkRenderer!: ReactTestRenderer;
+  await act(async () => {
+    linkRenderer = create(
+      createElement(TimelinePatrolCard, {
+        event: makePatrol({
+          id: 200,
+          kind: 'review_rework_sent',
+          detail: 'Check Rebuild gallery lightbox and Worker verification thread.',
+          createdAt: '2026-12-09T04:26:00Z',
+        }),
+        entityIndex: linkEntityIndex,
+        onOpenEntity: (target) => openedEntities.push(`${target.kind}:${target.id}`),
+        onOpenThread: (threadId) => openedThreads.push(threadId),
+      }),
+    );
+  });
+
+  const taskLink = linkRenderer.root.findByProps({ 'data-entity-id': 'task_lightbox' });
+  const threadLink = linkRenderer.root.findByProps({ 'data-entity-id': 'th-worker-9' });
+  // While collapsed, inline links stay out of sequential Tab order (tabIndex=-1) so wrapped
+  // narrow-viewport links cannot trap focus or scroll the 1-line clipped summary mid-sentence,
+  // while pointer clicks on visible first-line links continue to work directly.
+  assert.equal(taskLink.props.tabIndex, -1);
+  assert.equal(threadLink.props.tabIndex, -1);
+  await act(async () => {
+    taskLink.props.onClick({ preventDefault() {}, currentTarget: { focus() {} } });
+    threadLink.props.onClick({ preventDefault() {}, currentTarget: { focus() {} } });
+  });
+  assert.deepEqual(openedEntities, ['task:task_lightbox']);
+  assert.deepEqual(openedThreads, ['th-worker-9']);
+
+  // Expanding restores sequential keyboard tabbability (tabIndex=0) and Enter/Space activation.
+  await act(async () => {
+    linkRenderer.root.findByProps({ 'data-testid': 'wb-patrol-toggle' }).props.onClick();
+  });
+  const expandedTaskLink = linkRenderer.root.findByProps({ 'data-entity-id': 'task_lightbox' });
+  const expandedThreadLink = linkRenderer.root.findByProps({ 'data-entity-id': 'th-worker-9' });
+  assert.equal(expandedTaskLink.props.tabIndex, 0);
+  assert.equal(expandedThreadLink.props.tabIndex, 0);
+  await act(async () => {
+    expandedTaskLink.props.onKeyDown({ key: 'Enter', preventDefault() {} });
+    expandedThreadLink.props.onKeyDown({ key: ' ', preventDefault() {} });
+  });
+  assert.deepEqual(openedEntities, ['task:task_lightbox', 'task:task_lightbox']);
+  assert.deepEqual(openedThreads, ['th-worker-9', 'th-worker-9']);
+  linkRenderer.unmount();
+});
+
+test('TimelinePatrolCard keeps collapsed 1-line summary anchored at scrollTop=0 across blur and expand-collapse cycles', async () => {
+  Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
+  const entityIndex = buildEntityLinkIndex([
+    { kind: 'task', id: 'task_gallery', title: 'Gallery verification task' },
+    { kind: 'thread', id: 'th-gallery', title: 'Gallery review thread' },
+  ]);
+
+  const mockMdNode = { scrollTop: 0, scrollLeft: 0 };
+  const mockLinkTarget = { tagName: 'A' };
+  let focusContainedInBody = false;
+  let toggleFocusCalls = 0;
+  let togglePreventScrollValues: boolean[] = [];
+
+  const mockBodyDom = {
+    scrollTop: 0,
+    scrollLeft: 0,
+    contains: (node: unknown) => focusContainedInBody && node === mockLinkTarget,
+    querySelectorAll: (selector: string) => (selector.includes('.wb-patrol-md') ? [mockMdNode] : []),
+  };
+  const mockToggleDom = {
+    focus: (opts?: { preventScroll?: boolean }) => {
+      toggleFocusCalls += 1;
+      togglePreventScrollValues.push(Boolean(opts?.preventScroll));
+    },
+  };
+
+  const prevDocument = (globalThis as { document?: unknown }).document;
+  (globalThis as { document?: unknown }).document = { activeElement: mockLinkTarget };
+
+  try {
+    let renderer!: ReactTestRenderer;
+    await act(async () => {
+      renderer = create(
+        createElement(TimelinePatrolCard, {
+          event: makePatrol({
+            id: 301,
+            kind: 'review_rework_sent',
+            detail:
+              'Please check the updated screenshots and the acceptance criteria. Gallery verification task, Gallery review thread, and https://example.com/spec .',
+            createdAt: '2026-12-11T08:00:00Z',
+          }),
+          entityIndex,
+          onOpenEntity: () => {},
+          onOpenThread: () => {},
+        }),
+        {
+          createNodeMock: (element) => {
+            if (element.type === 'button' && (element.props as Record<string, unknown>)['data-testid'] === 'wb-patrol-toggle') {
+              return mockToggleDom;
+            }
+            if (
+              element.type === 'div' &&
+              typeof (element.props as Record<string, unknown>).className === 'string' &&
+              String((element.props as Record<string, unknown>).className).startsWith('wb-patrol-body')
+            ) {
+              return mockBodyDom;
+            }
+            return null;
+          },
+        },
+      );
+    });
+
+    // Collapsed: task, thread, and web links all carry tabIndex=-1 so wrapped second-line links stay out of Tab order.
+    const collapsedAnchors = renderer.root.findAllByType('a');
+    assert.equal(collapsedAnchors.length, 3);
+    for (const anchor of collapsedAnchors) {
+      assert.equal(anchor.props.tabIndex, -1);
+    }
+
+    // If a fallback engine ever scrolled the collapsed body/markdown node, blur immediately resets scrollTop/scrollLeft to 0.
+    mockBodyDom.scrollTop = 19.5;
+    mockBodyDom.scrollLeft = 6;
+    mockMdNode.scrollTop = 19.5;
+    mockMdNode.scrollLeft = 4;
+    const collapsedBody = renderer.root.find(
+      (node) => typeof node.props?.className === 'string' && node.props.className.startsWith('wb-patrol-body'),
+    );
+    await act(async () => {
+      collapsedBody.props.onBlur();
+    });
+    assert.equal(mockBodyDom.scrollTop, 0);
+    assert.equal(mockBodyDom.scrollLeft, 0);
+    assert.equal(mockMdNode.scrollTop, 0);
+    assert.equal(mockMdNode.scrollLeft, 0);
+
+    // Expand: entity/thread links become tabIndex=0 and web links revert to native tabbability (tabIndex=undefined).
+    await act(async () => {
+      renderer.root.findByProps({ 'data-testid': 'wb-patrol-toggle' }).props.onClick();
+    });
+    const expandedTask = renderer.root.findByProps({ 'data-entity-id': 'task_gallery' });
+    const expandedThread = renderer.root.findByProps({ 'data-entity-id': 'th-gallery' });
+    const expandedWeb = renderer.root.find((node) => node.type === 'a' && node.props.href === 'https://example.com/spec');
+    assert.equal(expandedTask.props.tabIndex, 0);
+    assert.equal(expandedThread.props.tabIndex, 0);
+    assert.equal(expandedWeb.props.tabIndex, undefined);
+
+    // Simulate non-zero scroll + active focus inside body while expanded, then re-collapse:
+    // focus returns to header toggle with preventScroll=true and scrollTop resets to 0.
+    mockBodyDom.scrollTop = 19.5;
+    mockMdNode.scrollTop = 19.5;
+    focusContainedInBody = true;
+    await act(async () => {
+      renderer.root.findByProps({ 'data-testid': 'wb-patrol-toggle' }).props.onClick();
+    });
+    assert.equal(mockBodyDom.scrollTop, 0);
+    assert.equal(mockMdNode.scrollTop, 0);
+    assert.equal(toggleFocusCalls, 1);
+    assert.deepEqual(togglePreventScrollValues, [true]);
+    for (const anchor of renderer.root.findAllByType('a')) {
+      assert.equal(anchor.props.tabIndex, -1);
+    }
+
+    resetPatrolSummaryScroll(null);
+    renderer.unmount();
+  } finally {
+    if (prevDocument === undefined) {
+      delete (globalThis as { document?: unknown }).document;
+    } else {
+      (globalThis as { document?: unknown }).document = prevDocument;
+    }
+  }
+});
+
+test('workbench-surface.css keeps patrol cards full-width, neutral-tokenized, and free of bright blue link clutter', () => {
+  const css = fs.readFileSync(new URL('../src/workbench-surface.css', import.meta.url), 'utf8');
+  const cardBlock = css.match(/\.wb-patrol-card\s*\{[^}]+\}/)?.[0] ?? '';
+  assert.ok(cardBlock, 'expected .wb-patrol-card rule');
+  assert.match(cardBlock, /width:\s*100%/);
+  assert.doesNotMatch(cardBlock, /max-width:\s*460px/);
+  assert.match(cardBlock, /background:\s*var\(--surface-2\)/);
+  assert.doesNotMatch(cardBlock, /#f4f5f7/i);
+
+  const tagBlock = css.match(/\.wb-patrol-tag\s*\{[^}]+\}/)?.[0] ?? '';
+  assert.ok(tagBlock, 'expected .wb-patrol-tag rule');
+  assert.doesNotMatch(tagBlock, /#1677ff/i);
+
+  const linkBlock = css.match(/\.markdown\.wb-patrol-md a[\s\S]*?\{[^}]+\}/)?.[0] ?? '';
+  assert.ok(linkBlock, 'expected restrained .markdown.wb-patrol-md a rule');
+  assert.match(linkBlock, /color:\s*var\(--text\)/);
+  assert.match(linkBlock, /text-decoration:\s*none/);
+
+  const clampBlock =
+    css.match(/\.wb-patrol-body:not\(\.is-expanded\)\s+\.wb-patrol-line,\s*\.wb-patrol-body:not\(\.is-expanded\)\s+\.wb-patrol-md\s*\{[^}]+\}/)?.[0] ?? '';
+  assert.ok(clampBlock, 'expected collapsed 1-line clamp rule for .wb-patrol-line and .wb-patrol-md');
+  assert.match(clampBlock, /-webkit-line-clamp:\s*1/);
+  assert.match(clampBlock, /overflow:\s*clip/);
 });

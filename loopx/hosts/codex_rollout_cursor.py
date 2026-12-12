@@ -20,6 +20,8 @@ from ..control_plane.agents.host_thread_activity import (
 
 CHUNK_BYTES = 256 * 1024
 _ANCHOR_BYTES = 64
+# Version 1 could retain a start marker across a task_completed record.
+_CACHE_VERSION = 2
 
 
 class Reader:
@@ -57,7 +59,7 @@ class Fact:
                 turn_started_at=self.record["timestamp"],
                 last_event_at=last_event.record["timestamp"],
             )
-        if kind in ("task_complete", "turn_aborted"):
+        if kind in ("task_complete", "task_completed", "turn_aborted"):
             return HostThreadActivity(
                 state=HostThreadState.IDLE,
                 last_turn_ended_at=self.record["timestamp"],
@@ -404,7 +406,7 @@ class RolloutCursor:
         if any(f.end - f.start > SMALL_RECORD_BYTES for f in (latest, marker)):
             return
         body = {
-            "version": 1,
+            "version": _CACHE_VERSION,
             "binding": self.binding,
             "identity": self.identity,
             "size": self.size,
@@ -455,7 +457,7 @@ class RolloutCursor:
             encoded = json.dumps(body, sort_keys=True, separators=(",", ":"))
             if (
                 wrapper["sha256"] != hashlib.sha256(encoded.encode()).hexdigest()
-                or body["version"] != 1
+                or body["version"] != _CACHE_VERSION
                 or body["binding"] != self.binding
             ):
                 return
