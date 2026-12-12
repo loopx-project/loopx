@@ -882,6 +882,8 @@ function sameSchedulerContract(left, right) {
 export function createGoalLoop(options) {
   const { quotaProbe, sendMessage, setTimer, clearTimer, workbenchThreadId } = options
   const timers = new Map()
+  // Only the wait itself survives restart. A streak never grants another run.
+  const failureDelays = new Map()
   const evaluations = new Map()
   const contexts = new Map()
   const authorities = new Map()
@@ -1021,14 +1023,18 @@ export function createGoalLoop(options) {
       canCheck = (row) => casMatches(row, expected)
     }
 
+    const failure = failureDelays.get(key)
+    const delay = failure?.pending && failure.generation === binding.generation ? failure.minutes : 0
+    if (delay) failure.pending = false
     const retryProbe = async () => {
       if (!isCurrent()) return
-      const retry = checkpoint(binding, DEFAULT_RETRY_MINUTES)
+      const minutes = delay || DEFAULT_RETRY_MINUTES
+      const retry = checkpoint(binding, minutes)
       if (workbenchThreadId) {
         const saved = await store.write(key, retry, expected)
         if (!saved || !isCurrent()) return
       }
-      scheduleEvaluation(key, DEFAULT_RETRY_MINUTES, wakeGuard(retry.pendingWake))
+      scheduleEvaluation(key, minutes, wakeGuard(retry.pendingWake))
     }
     if (workbenchThreadId) persistRetry = retryProbe
     let decision
@@ -1074,6 +1080,9 @@ export function createGoalLoop(options) {
       }
 
       if (shouldRunNow(nextDecision)) {
+        // A run permit does not imply that the host can currently execute.
+        // Discard it and obtain a fresh decision after the retry delay.
+        if (delay) return retryProbe()
         if (yieldToQueue(key, canCheck)) return
         cancelScheduled(key)
         const schedulerCommit = await store.write(
@@ -1331,7 +1340,7 @@ export function createGoalLoop(options) {
           disposed || timers.has(key) || evaluations.has(key) || !services.isIdle()) return
       scheduleEvaluation(key, (wake.dueAt - Date.now()) / 60_000, wakeGuard(wake))
     },
-    async settle(key) {
+    async settle(key, { failed = false } = {}) {
       if (disposed) return
       const instanceEpoch = epoch
       const services = contexts.get(key)
@@ -1347,6 +1356,12 @@ export function createGoalLoop(options) {
       }
       if (disposed || epoch !== instanceEpoch) return
       if (!binding || binding.terminal || binding.autoResume === false) return
+      if (failed) {
+        const previous = failureDelays.get(key)
+        const minutes = previous && previous.generation === binding.generation
+          ? Math.min(60, previous.minutes * 2) : DEFAULT_RETRY_MINUTES
+        failureDelays.set(key, { generation: binding.generation, minutes, pending: true })
+      } else failureDelays.delete(key)
       await evaluateIdle(key)
     },
     // Host-observed interactive/RPC in-band guidance defers scheduled/in-flight
@@ -1443,6 +1458,7 @@ export function createGoalLoop(options) {
     dispose() {
       disposed = true
       epoch += 1
+      failureDelays.clear()
       cancelAll()
     },
   }
