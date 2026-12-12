@@ -799,6 +799,21 @@ echo daemon > packages/daemon/dist/index.js
 
     assert not sync()["ok"]
     assert git("rev-parse", "HEAD") == revision and web.read_text() == "old web"
+    note = home / "retry.txt"
+    note.write_text("keep this")
+    monkeypatch.setattr(upgrade, "_upgrade_desktop", lambda *_: {"ok": True, "status": "ready"})
+
+    def finish():
+        return upgrade.finish_upgrade(
+            {**payload, "ok": True, "desktop_upgrade": {"status": "planned"}}, timeout_seconds=15,
+        )
+
+    blocked = finish()
+    assert blocked["workbench_upgrade"]["status"] == "preserved_local_edits"
+    assert blocked["ok"] is blocked["upgrade_complete"] is False
+    assert "Workbench" in blocked["recommended_action"]
+    assert len(attempts) == 1 and note.read_text() == "keep this" and web.read_text() == "old web"
+    note.unlink()
     assert sync()["status"] == "updated"
     assert web.read_text().strip() == "web"
     assert sync()["status"] == "current" and len(attempts) == 2
@@ -807,6 +822,11 @@ echo daemon > packages/daemon/dist/index.js
         assert sync()["status"] == "updated"
         assert sync()["status"] == "current"
     assert len(attempts) == 5
+    note.write_text("unrelated")
+    assert finish()["upgrade_complete"] is True
+    assert note.read_text() == "unrelated" and len(attempts) == 5
     shared.write_text("local edits")
-    assert sync()["status"] == "preserved_local_edits"
+    blocked = finish()
+    assert blocked["workbench_upgrade"]["status"] == "preserved_local_edits"
+    assert blocked["upgrade_complete"] is False
     assert len(attempts) == 5 and shared.read_text() == "local edits"

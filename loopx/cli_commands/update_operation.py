@@ -107,6 +107,13 @@ def _worker_request(
         routes.append(str(Path(args.runtime_root).expanduser().absolute()))
     for field in ("repo", "ref", "archive_url"):
         routes.append(getattr(args, field, None) or os.environ.get("LOOPX_" + field.upper(), ""))
+    # The Desktop launch forwards the explicit runtime selector. Keep one
+    # installation lock and bind only the observation to this selection.
+    if args.command == "upgrade":
+        executable = os.environ.get("LOOPX_BIN", "")
+        routes.append(executable)
+        if executable and not os.path.isabs(executable):
+            routes.extend([os.getcwd(), os.environ.get("PATH", "") if not os.path.dirname(executable) else ""])
     fingerprint = hashlib.sha256(json.dumps(routes).encode()).hexdigest()
     return {"argv": argv, "installation_key": key, "routes_sha256": fingerprint}
 

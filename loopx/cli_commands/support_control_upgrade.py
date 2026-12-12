@@ -398,15 +398,18 @@ def _sync_workbench_for_upgrade(
             capture_output=True, text=True, encoding="utf-8", timeout=15,
         )
         dirty.check_returncode()
+        # A previous installer may have switched Git before npm failed.
+        # Preserve edits without letting their presence vouch for stale files.
+        verified = (_checkout_revision(home) == revision and _workbench_ready(app_dir)
+                    and standalone_matches(app_dir, revision))
         if dirty.stdout.strip():
             return {
-                "ok": _workbench_ready(app_dir),
+                "ok": verified,
                 "status": "preserved_local_edits",
                 "workbench_dir": str(app_dir),
                 "changes_applied": False,
             }
-        if (_checkout_revision(home) == revision and _workbench_ready(app_dir)
-                and standalone_matches(app_dir, revision)):
+        if verified:
             return {
                 "ok": True,
                 "status": "current",
@@ -546,7 +549,10 @@ def finish_upgrade(
         )
     elif previous_complete and not workbench_ready:
         # Keep an earlier prompt or runtime recovery action when more than one stage failed.
-        if workbench.get("status") in {"explicit_unbuilt", "preserved_local_edits"}:
+        if workbench.get("status") == "preserved_local_edits":
+            action = ("Save your Workbench edits and restore a clean checkout, "
+                      "or set LOOPX_WORKBENCH_DIR to an intentionally built local copy.")
+        elif workbench.get("status") == "explicit_unbuilt":
             action = "Build the selected Workbench checkout without discarding local edits."
         elif workbench.get("status") == "prerequisites_missing":
             action = "Install Git, Node.js and npm for Workbench."

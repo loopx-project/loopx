@@ -122,6 +122,26 @@ def test_active_worker_is_reattached_and_status_never_starts_an_install(tmp_path
         with pytest.raises(ValueError, match="update status"):
             operations.start_or_observe(args, registry)
     assert operations.read_operation()["status"] == "running"
+    # Desktop restarts with the caller's explicit CLI. The installation lock is shared,
+    # but a different runtime selection cannot borrow this operation's result.
+    with monkeypatch.context() as desktop:
+        args.command = "upgrade"
+        first = str(tmp_path / "runtime A" / "loopx")
+        desktop.setenv("LOOPX_BIN", first)
+        key = operations.installation_key()
+        pinned = operations._worker_request(args, registry, False, key)
+        assert first not in json.dumps(pinned)
+        operations.atomic_json(folder / "request.json", pinned)
+        assert operations.start_or_observe(args, registry)["reattached"]
+        for selected in (str(tmp_path / "runtime B" / "loopx"), ""):
+            desktop.setenv("LOOPX_BIN", selected)
+            assert operations.installation_key() == key
+            with pytest.raises(operations.ActiveUpdateConflict, match="update status"):
+                operations.start_or_observe(args, registry)
+        desktop.setenv("LOOPX_BIN", "selected-cli")
+        other = operations._worker_request(args, registry, False, key)
+        desktop.setenv("PATH", str(tmp_path))
+        assert operations._worker_request(args, registry, False, key) != other
     operations.atomic_json(folder / "result.json", {"ok": False, "error": "activation failed"})
     assert operations.read_operation()["status"] == "failed"
 
