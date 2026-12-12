@@ -13,13 +13,33 @@ import { BARE_SHA256_PATTERN } from "./content_digest.ts";
 export const MAX_LOCAL_SNAPSHOT_BYTES = 64 * 1024 * 1024;
 export const MAX_INLINE_RESPONSE_BYTES = 8 * 1024 * 1024;
 
-/** The inode identity the package-owned Windows helper verified by handle. */
+/** The inode identity the package-owned Windows helper verified by handle.
+ * Every field arrives as fixed-width lowercase hex so a legal NTFS file
+ * reference keeps its full width across the JSON boundary: sequence bits in
+ * the high orders of the 64-bit reference legitimately exceed the 2^53 exact
+ * Number range (MS-FSCC FILE_ID_INFO), so decoding goes through BigInt and
+ * the comparison uses the same-caliber bigint handle stat. */
 interface WindowsSnapshotIdentity {
-  volumeSerialNumber: number;
-  fileIndex: number;
+  volumeSerialNumber: bigint;
+  fileIndex: bigint;
+  fileIndexHigh: bigint;
 }
 
-function parseWindowsSnapshotIdentity(stdout: string): WindowsSnapshotIdentity {
+/** FILE_ID_INFO.VolumeSerialNumber (DWORD) is what libuv reports as st_dev. */
+const VOLUME_SERIAL_HEX = /^[0-9a-f]{8}$/;
+/** The low 64 bits of FILE_ID_INFO.FileId (FILE_ID_128) are what libuv
+ * reports as st_ino on NTFS; the helper reports the high 64 bits separately
+ * because uv_stat_t.st_ino cannot observe them. */
+const FILE_INDEX_HEX = /^[0-9a-f]{16}$/;
+
+function decodeHexIdentity(value: unknown, pattern: RegExp): bigint {
+  if (typeof value !== "string" || !pattern.test(value)) {
+    throw new Error("private snapshot helper facts are invalid");
+  }
+  return BigInt(`0x${value}`);
+}
+
+export function parseWindowsSnapshotIdentity(stdout: string): WindowsSnapshotIdentity {
   let parsed: unknown;
   try {
     parsed = JSON.parse(stdout);
@@ -30,13 +50,32 @@ function parseWindowsSnapshotIdentity(stdout: string): WindowsSnapshotIdentity {
     throw new Error("private snapshot helper facts are invalid");
   }
   const record = parsed as Record<string, unknown>;
-  const volume = record["volume_serial_number"];
-  const fileIndex = record["file_index"];
-  if (typeof volume !== "number" || !Number.isSafeInteger(volume) || volume < 0 ||
-      typeof fileIndex !== "number" || !Number.isSafeInteger(fileIndex) || fileIndex < 0) {
-    throw new Error("private snapshot helper facts are invalid");
+  return {
+    volumeSerialNumber: decodeHexIdentity(record["volume_serial_number"], VOLUME_SERIAL_HEX),
+    fileIndex: decodeHexIdentity(record["file_index"], FILE_INDEX_HEX),
+    fileIndexHigh: decodeHexIdentity(record["file_index_high"], FILE_INDEX_HEX),
+  };
+}
+
+/** Match the opened handle against the helper-verified identity, same caliber
+ * per side: libuv's bigint handle stat carries st_dev as the 32-bit volume
+ * serial and st_ino as the low 64 bits of the file ID (FILE_ALL_INFORMATION
+ * InternalInformation.IndexNumber, the zero-padded low half of the MS-FSCC
+ * FILE_ID_INFO.FileId 128-bit value; CPython's os.fstat reports the recombined
+ * 128-bit st_ino, which the helper splits back into halves). A nonzero high
+ * half means the filesystem's identity exceeds the 64 bits the handle stat
+ * can observe, so it cannot be pinned and fails closed instead of comparing. */
+export function verifyWindowsSnapshotHandleIdentity(
+  identity: WindowsSnapshotIdentity,
+  handleStats: {isFile(): boolean; dev: bigint; ino: bigint},
+): void {
+  if (identity.fileIndexHigh !== 0n) {
+    throw new Error("private snapshot file identity exceeds the observable handle width");
   }
-  return {volumeSerialNumber: volume, fileIndex};
+  if (!handleStats.isFile() || handleStats.dev !== identity.volumeSerialNumber ||
+      handleStats.ino !== identity.fileIndex) {
+    throw new Error("invalid private snapshot file");
+  }
 }
 
 async function verifyWindowsPrivateSnapshotLeaf(path: string): Promise<WindowsSnapshotIdentity> {
@@ -66,11 +105,9 @@ async function privateFile(path: string, flags: number): Promise<FileHandle> {
     const identity = await verifyWindowsPrivateSnapshotLeaf(path);
     const file = await open(path, flags);
     try {
-      const stat = await file.stat();
-      if (!stat.isFile() || stat.dev !== identity.volumeSerialNumber ||
-          stat.ino !== identity.fileIndex) {
-        throw new Error("invalid private snapshot file");
-      }
+      // bigint keeps the handle identity in the same caliber the helper
+      // reported; a Number comparison would lose legal wide IDs.
+      verifyWindowsSnapshotHandleIdentity(identity, await file.stat({bigint: true}));
       return file;
     } catch (error) {
       await file.close();
@@ -105,6 +142,7 @@ const PRIVATE_SNAPSHOT_FAILURE_STAGES: Readonly<Record<string, string>> = {
   "invalid private snapshot directory": "parent-admission",
   "private snapshot is a symlink": "leaf-admission",
   "invalid private snapshot file": "leaf-admission",
+  "private snapshot file identity exceeds the observable handle width": "identity-width",
   "private snapshot ACL helper unavailable": "helper-availability",
   "private snapshot helper facts are not JSON": "helper-facts",
   "private snapshot helper facts are invalid": "helper-facts",

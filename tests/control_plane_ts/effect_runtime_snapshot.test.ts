@@ -194,7 +194,11 @@ test("hard-linked response sink is rejected without clobbering the external file
 /** Stand-in for the package-owned Windows snapshot helper.
  * Its oracle contract: the helper owns existence, leaf type and the
  * exclusive-name verdict through real handles, then reports the verified
- * inode identity on stdout. It never mirrors the TS admission under test. */
+ * inode identity on stdout in the fixed-width hex receipt (volume serial as
+ * 8 hex digits, file ID low and high 64-bit halves as 16 hex digits each).
+ * Its verdict knobs stretch the numeric range so the suite can distinguish a
+ * facts decode refusal from a real handle-identity mismatch. It never mirrors
+ * the TS admission under test. */
 const FAKE_WINDOWS_HELPER_SOURCE = `#!/usr/bin/env python3
 import json
 import os
@@ -218,11 +222,29 @@ def main() -> int:
         return 1
     with leaf.open("rb") as handle:
         info = os.fstat(handle.fileno())
-    file_index = info.st_ino
+    mask = (1 << 64) - 1
+    volume = format(info.st_dev & 0xFFFFFFFF, "08x")
+    low = info.st_ino & mask
     if verdict == "wrong-identity":
-        file_index = file_index + 1
-    sys.stdout.write(json.dumps(
-        {"volume_serial_number": info.st_dev, "file_index": file_index}))
+        low = (low + 1) & mask
+    if verdict == "wide-identity":
+        # A legal wide low-64 file reference above the 2^53 exact-Number
+        # range: it must decode and reach the handle comparison.
+        low = 0x0020000000000001
+    if verdict == "wide-high-half":
+        # A filesystem whose identity exceeds the 64 bits the handle stat can
+        # observe: fail closed at the comparison, not at decode.
+        sys.stdout.write(json.dumps({
+            "volume_serial_number": volume,
+            "file_index": format(low, "016x"),
+            "file_index_high": "0000000000000001",
+        }))
+        return 0
+    sys.stdout.write(json.dumps({
+        "volume_serial_number": volume,
+        "file_index": format(low, "016x"),
+        "file_index_high": format(info.st_ino >> 64, "016x"),
+    }))
     return 0
 
 
@@ -390,6 +412,59 @@ test("windows sink admission reports a missing helper with a typed recovery hint
       if (originalPython === undefined) delete process.env.LOOPX_EFFECT_RUNTIME_PYTHON_BIN;
       else process.env.LOOPX_EFFECT_RUNTIME_PYTHON_BIN = originalPython;
     }
+  } finally {
+    await removeFixture(directory);
+  }
+});
+
+// A legal wide low-64 NTFS file reference just above the 2^53 exact-Number
+// boundary: sequence bits push real IDs past it, so every identity hop is
+// exercised at full width.
+const WIDE_LEGAL_FILE_INDEX = 0x0020000000000001n;
+
+test("windows sink admission reaches the handle comparison for a legal wide file id", async (t) => {
+  if (process.platform === "win32") {
+    t.skip("the fake helper executable needs a POSIX host");
+    return;
+  }
+  // The receipt keeps the full width, so the admission must not refuse it at
+  // decode; the mismatch against this host's real handle is typed downstream.
+  const directory = await createFixtureDirectory();
+  try {
+    const path = join(directory, "response.json");
+    await writeFile(path, "", {mode: 0o600});
+    await withFakeWindowsAdmission(async () => {
+      process.env.LOOPX_TEST_SNAPSHOT_HELPER_VERDICT = "wide-identity";
+      try {
+        const error = await rejectedSinkAdmission(path);
+        assert.deepEqual(error.details, ["private snapshot admission stage: leaf-admission"]);
+      } finally {
+        delete process.env.LOOPX_TEST_SNAPSHOT_HELPER_VERDICT;
+      }
+    });
+  } finally {
+    await removeFixture(directory);
+  }
+});
+
+test("windows sink admission fails closed when the file identity exceeds the handle width", async (t) => {
+  if (process.platform === "win32") {
+    t.skip("the fake helper executable needs a POSIX host");
+    return;
+  }
+  const directory = await createFixtureDirectory();
+  try {
+    const path = join(directory, "response.json");
+    await writeFile(path, "", {mode: 0o600});
+    await withFakeWindowsAdmission(async () => {
+      process.env.LOOPX_TEST_SNAPSHOT_HELPER_VERDICT = "wide-high-half";
+      try {
+        const error = await rejectedSinkAdmission(path);
+        assert.deepEqual(error.details, ["private snapshot admission stage: identity-width"]);
+      } finally {
+        delete process.env.LOOPX_TEST_SNAPSHOT_HELPER_VERDICT;
+      }
+    });
   } finally {
     await removeFixture(directory);
   }

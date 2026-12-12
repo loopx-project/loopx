@@ -195,6 +195,26 @@ def _windows_handle_leaf_facts(path: Path) -> _WindowsLeafFacts:
         kernel.CloseHandle(handle)
 
 
+def windows_snapshot_identity_receipt(st_dev: int, st_ino: int) -> dict[str, str]:
+    """Format the verified inode identity as fixed-width hex strings.
+
+    JSON numbers cannot carry the full width: NTFS file references carry
+    sequence bits in their high orders, so a legal 64-bit ID exceeds the
+    2^53 exact-Number range, and CPython reports the full MS-FSCC
+    FILE_ID_INFO.FileId (FILE_ID_128) recombined into st_ino. The receipt
+    keeps every half lossless: ``volume_serial_number`` is the 32-bit
+    volume serial as 8 hex digits, ``file_index`` is the low 64 bits of
+    the file ID as 16 hex digits, and ``file_index_high`` is the high 64
+    bits as 16 hex digits.
+    """
+    mask_64 = (1 << 64) - 1
+    return {
+        "volume_serial_number": format(st_dev & 0xFFFFFFFF, "08x"),
+        "file_index": format(st_ino & mask_64, "016x"),
+        "file_index_high": format(st_ino >> 64, "016x"),
+    }
+
+
 def _windows_long_form(path_text: str) -> str | None:
     """Resolve a Windows path to its long form, or None when unavailable."""
     import ctypes as ct
@@ -430,11 +450,11 @@ if __name__ == "__main__":
                 # The verified inode identity pins the caller's later open to
                 # the leaf whose name set and DACL were just admitted. Both
                 # sources are handle-based, so a path swap after admission is
-                # rejected by the identity match.
+                # rejected by the identity match. Fixed-width hex keeps the
+                # full legal ID width lossless across the JSON boundary.
                 opened = os.fstat(handle.fileno())
-                sys.stdout.write(json.dumps({
-                    "volume_serial_number": opened.st_dev,
-                    "file_index": opened.st_ino,
-                }))
+                sys.stdout.write(json.dumps(
+                    windows_snapshot_identity_receipt(opened.st_dev, opened.st_ino)
+                ))
     except OSError:
         raise SystemExit(1) from None

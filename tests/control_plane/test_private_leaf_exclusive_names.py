@@ -9,6 +9,7 @@ wrapping them is Windows-resident.
 
 from __future__ import annotations
 
+import json
 import os
 import stat
 import tempfile
@@ -20,6 +21,7 @@ from loopx.control_plane.runtime.private_permissions import (
     _windows_leaf_name_contained,
     _windows_strip_device_prefix,
     require_private_path,
+    windows_snapshot_identity_receipt,
 )
 
 PARENT = r"C:\Users\u\AppData\Local\Temp\loopx-effect-ab12cd34"
@@ -43,7 +45,7 @@ def test_leaf_name_in_a_sibling_directory_is_not_contained() -> None:
 
 def test_hard_linked_name_outside_the_parent_is_not_contained() -> None:
     assert not _windows_leaf_name_contained(
-        r"C:\Users\u\Documents\sentinel.json", PARENT,
+        r"C:\Shared\sentinel.json", PARENT,
     )
 
 
@@ -61,7 +63,7 @@ def test_prefixed_hard_linked_name_outside_the_parent_is_not_contained() -> None
     # FindFirstFileNameW enumerates \\?\-prefixed names; the verdict applies to
     # the ordinary spelling.
     assert not _windows_leaf_name_contained(
-        "\\\\?\\C:\\Users\\u\\Documents\\sentinel.json", PARENT,
+        "\\\\?\\C:\\Shared\\sentinel.json", PARENT,
     )
 
 
@@ -85,3 +87,34 @@ def test_posix_exclusive_leaf_still_reads_ordinary_mode_facts(tmp_path: Path) ->
     require_private_path(leaf)
     info = leaf.lstat()
     assert stat.S_ISREG(info.st_mode) and info.st_nlink == 1
+
+
+def test_identity_receipt_is_lossless_hex_for_an_ordinary_identity() -> None:
+    receipt = windows_snapshot_identity_receipt(0x1A2B3C4D, 0x1234)
+    assert receipt == {
+        "volume_serial_number": "1a2b3c4d",
+        "file_index": "0000000000001234",
+        "file_index_high": "0000000000000000",
+    }
+    assert json.loads(json.dumps(receipt)) == receipt
+
+
+def test_identity_receipt_keeps_a_legal_wide_low_half_lossless() -> None:
+    # A legal 64-bit file reference with high-order sequence bits above the
+    # 2^53 exact-Number range must survive the JSON boundary unchanged.
+    receipt = windows_snapshot_identity_receipt(0xFFFFFFFF, 0x0020000000000001)
+    assert receipt["file_index"] == "0020000000000001"
+    assert receipt["file_index_high"] == "0000000000000000"
+
+
+def test_identity_receipt_reports_the_full_128_bit_file_id() -> None:
+    # CPython recombines MS-FSCC FILE_ID_INFO.FileId into st_ino; the receipt
+    # splits the halves so the Node caller sees the same caliber as libuv.
+    receipt = windows_snapshot_identity_receipt(0x1A2B3C4D, (0x1 << 64) | 0x1234)
+    assert receipt["file_index"] == "0000000000001234"
+    assert receipt["file_index_high"] == "0000000000000001"
+
+
+def test_identity_receipt_masks_the_volume_serial_to_its_dword_width() -> None:
+    receipt = windows_snapshot_identity_receipt((1 << 40) | 0x1A2B3C4D, 0x1234)
+    assert receipt["volume_serial_number"] == "1a2b3c4d"
