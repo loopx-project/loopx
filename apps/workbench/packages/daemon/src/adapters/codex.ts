@@ -900,9 +900,7 @@ class CodexSession implements AgentSession {
         input: [
           ...(input.text ? [{ type: 'text', text: skill ? `$${skill.name}${args ? ` ${args}` : ''}` : input.text }] : []),
           ...(skill ? [{ type: 'skill', name: skill.name, path: skill.path }] : []),
-          ...(this.inlineImages
-            ? input.images.map((img) => ({ type: 'image', url: `data:${img.mimeType};base64,${img.data}` }))
-            : input.images.filter((img) => typeof img.path === 'string').map((img) => ({ type: 'localImage', path: img.path }))),
+          ...this.imageItems(input.images),
         ],
         ...this.turnOverrides(),
       });
@@ -968,6 +966,21 @@ class CodexSession implements AgentSession {
       turnId: this.turn.id, approvalsReviewer: codex.approvalsReviewer });
     if (this.turn?.goal) await this.peer.request('thread/settings/update', { threadId: this.agentSessionId, approvalPolicy: codex.approvalPolicy,
       approvalsReviewer: codex.approvalsReviewer, sandboxPolicy: this.overrides.sandboxPolicy });
+  }
+
+  private imageItems(images: TurnInput['images']) {
+    return this.inlineImages
+      ? images.map(img => ({ type: 'image', url: `data:${img.mimeType};base64,${img.data}` }))
+      : images.filter(img => typeof img.path === 'string').map(img => ({ type: 'localImage', path: img.path }));
+  }
+
+  steer({ text, images }: TurnInput): Promise<void> | undefined {
+    const turn = this.turn;
+    if (!turn?.id || turn.awaitingId || turn.compact || turn.cancelRequested) return;
+    return this.peer.request('turn/steer', {
+      threadId: this.agentSessionId, expectedTurnId: turn.id,
+      input: [...(text ? [{ type: 'text', text }] : []), ...this.imageItems(images)],
+    });
   }
 
   async cancel(): Promise<void> {
@@ -1096,6 +1109,7 @@ export class CodexAppServerAdapter implements AgentAdapter {
   readonly icon = CODEX_METADATA.icon;
   readonly installGuide = CODEX_METADATA.installGuide;
   readonly capabilities = {
+    steering: true,
     memory: true,
     realtimeVoice: true,
     workModes: ['execute', 'plan'] as const,

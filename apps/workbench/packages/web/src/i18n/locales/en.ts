@@ -2350,6 +2350,8 @@ export const en: Messages = {
   'composer.images': (n: number) => `${n} ${n === 1 ? 'image' : 'images'}`,
   'composer.videos': (n: number) => `${n} ${n === 1 ? 'video' : 'videos'}`,
   'composer.files': (n: number) => `${n} ${n === 1 ? 'file' : 'files'}`,
+  'composer.prioritize': 'Prioritize',
+  'composer.prioritizeHint': 'Send during this turn if possible, otherwise move to the front of the queue',
   'composer.sendNowHint': 'Interrupt this turn and send this one now',
   'composer.sendNow': 'Send now',
   'composer.editQueued': 'Take back into the composer to edit',

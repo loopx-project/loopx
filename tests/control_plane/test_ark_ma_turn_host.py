@@ -188,6 +188,9 @@ def test_ark_ma_turn_host_lifecycle_delta_compaction_and_fail_closed_guards(tmp_
     if os.name != "posix" or not hasattr(os, "getuid"):
         pytest.skip("private capture context-read requires POSIX")
     isolate_sqlite_runtime(tmp_path, monkeypatch)
+    local = tmp_path / "skills"
+    local.mkdir()
+    monkeypatch.setenv("LOOPX_SKILLS_DIR", str(local))
     fixture = _fixture_module()
     project, runtime, _workspace, registry = fixture._write_fixture(tmp_path, turn_count=3)
     state = project / ".codex/goals" / fixture.GOAL_ID / "ACTIVE_GOAL_STATE.md"
@@ -264,6 +267,9 @@ def test_ark_ma_turn_host_lifecycle_delta_compaction_and_fail_closed_guards(tmp_
     turn1_prompt = client.sent_turns[0]["text"]
     assert "Turn request:" in turn1_prompt
     assert "The private capture may be unreadable from sandboxed tools." in turn1_prompt
+    assert "`loopx-project`" in turn1_prompt
+    assert "Loaded LoopX workflow skills" not in turn1_prompt
+    assert "local-only guidance" not in turn1_prompt
     assert "remote managed sandbox cannot access control-plane host files" in turn1_prompt
     assert '"sources_offloaded":true' not in turn1_prompt
     assert '"context_read"' not in turn1_prompt

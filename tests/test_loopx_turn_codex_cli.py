@@ -413,7 +413,8 @@ result = {
 }
 result.update(json.loads(os.environ.get("FAKE_CODEX_RESULT_FIELDS", "{}")))
 if selecting:
-    result = json.loads(os.environ["FAKE_CODEX_SELECTION"])
+    # Preserve the exact host message, including ambiguous or invalid JSON.
+    supplement = os.environ["FAKE_CODEX_SELECTION"]
 
 _send({
     "method": "item/completed",

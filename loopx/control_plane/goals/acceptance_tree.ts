@@ -24,6 +24,7 @@
  *    "Research Mode" toggles.
  */
 
+import { createRequire } from "node:module";
 import type { JsonObject } from "../effect_program.ts";
 import {
   evaluateBudgetedContinuationPlan,
@@ -31,10 +32,7 @@ import {
   type RouteFeasibilityStatus,
 } from "../capabilities/budgeted_continuation.ts";
 import { isExploreEvidenceRef } from "../capabilities/explore_evidence_ref.ts";
-import {
-  evaluateTrajectoryPlateau,
-  type TrajectoryPlateauEvaluation,
-} from "../capabilities/trajectory_plateau.ts";
+import type { TrajectoryPlateauEvaluation } from "../capabilities/trajectory_plateau.ts";
 import {
   AuthorityStoreProtocolError,
   authorityUnicodeCompare,
@@ -2087,6 +2085,35 @@ function medianNumbers(values: readonly number[]): number {
     : (sorted[mid - 1]! + sorted[mid]!) / 2;
 }
 
+/** Deferred trajectory-plateau operator (`../capabilities/trajectory_plateau.ts`).
+ *
+ * Placement rationale (measurement-contract routing): the plateau operator
+ * transitively loads the Explore measurement stack (`explore_measurements.ts`
+ * via `trajectory_plateau.ts` and `yardstick_fidelity.ts`), while this module
+ * sits on the Effect-runtime cold-start path (`effect_program.ts` ->
+ * `interaction_contract.ts` -> `acceptance_contract.ts` -> here). A static
+ * import therefore pulled the Explore measurement stack into every ordinary
+ * turn. The operator is advisory-only and runs exclusively where L4 stall
+ * detection consumes it (`evaluateMetricPlateauForBasis`, reached from
+ * metric-trajectory evaluation and stalled-guidance projection), so the load
+ * owner is that consumption site. ESM has no synchronous dynamic import and
+ * both consumers are synchronous, so the module resolves there on first use
+ * via require(esm) (Node >= 22.12, type-stripped `.ts`; CI runs Node 24) and
+ * memoizes. `import type` keeps the plateau result type erased at runtime.
+ */
+type TrajectoryPlateauOperatorModule = typeof import("../capabilities/trajectory_plateau.ts");
+
+const requireTrajectoryPlateauOperator = createRequire(import.meta.url);
+
+let trajectoryPlateauOperator: TrajectoryPlateauOperatorModule | null = null;
+
+function trajectoryPlateauOperatorModule(): TrajectoryPlateauOperatorModule {
+  trajectoryPlateauOperator ??= requireTrajectoryPlateauOperator(
+    "../capabilities/trajectory_plateau.ts",
+  ) as TrajectoryPlateauOperatorModule;
+  return trajectoryPlateauOperator;
+}
+
 function evaluateMetricPlateauForBasis(params: {
   readonly goalId: string;
   readonly basisDigest: string;
@@ -2158,6 +2185,7 @@ function evaluateMetricPlateauForBasis(params: {
     calibrationRepeats = [0, effectiveSigma * Math.SQRT2];
   }
 
+  const { evaluateTrajectoryPlateau } = trajectoryPlateauOperatorModule();
   const plateau = evaluateTrajectoryPlateau({
     node_id: nodeKey,
     authoritative,

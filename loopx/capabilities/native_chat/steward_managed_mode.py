@@ -781,7 +781,8 @@ class ManagedSessionTurn:
                todo_id: str | None = None, monitor_deadline: str | None = None,
                report_window: dict[str, Any] | None = None,
                scheduled_window: dict[str, Any] | None = None,
-               _automatic: bool = False, _creation_request: dict[str, Any] | None = None) -> tuple[dict[str, Any], bool]:
+               _automatic: bool = False, _creation_request: dict[str, Any] | None = None,
+               _advancement_choices: dict[str, str] | None = None) -> tuple[dict[str, Any], bool]:
         from ...attached_session import managed_session_goal_commit
         from .steward_commands import native_goal_source
         controller = self.controller
@@ -791,6 +792,8 @@ class ManagedSessionTurn:
                 row = self.store.load_session(session_id)
                 if not row or row.get("continue_goal") is not True or row.get("active_turn_id") or self.store.queued_turns(session_id):
                     raise ValueError("the original managed Session is unavailable for automatic continuation")
+                if _advancement_choices is not None:
+                    request["advancement_choices"] = _advancement_choices
             if _creation_request is not None:
                 request["creation_request"] = _creation_request
             if scheduled_window is not None:
@@ -1050,7 +1053,26 @@ class ManagedSessionTurn:
 
     def recheck_observation(self, request: dict[str, Any]) -> None:
         basis = self.validation_basis
-        if basis is None or self._validation_source(request, basis["todo_id"], allow_observation=True) != basis:
+        if basis is None:
+            raise ValueError("the observed original task or its acceptance changed")
+        fresh = self._validation_source(request, basis["todo_id"], allow_observation=True)
+        if not self.allow_undeclared_progress:
+            if fresh != basis:
+                raise ValueError("the observed original task or its acceptance changed")
+            return
+        # Write-authorized undeclared turns may update Todo lifecycle state directly
+        # via LoopX CLI (aligned with `loopx quota`); still guard immutable task
+        # identity and acceptance declaration fields against drift or tampering.
+        immutable_keys = (
+            "todo_id",
+            "role",
+            "text",
+            "plan",
+            "completion_validation_required",
+            "completion_validation_sha256",
+            "task_repository",
+        )
+        if any(fresh.get(key) != basis.get(key) for key in immutable_keys):
             raise ValueError("the observed original task or its acceptance changed")
 
     def validator(self, request: dict[str, Any], *, turn_id: str):
