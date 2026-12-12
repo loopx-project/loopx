@@ -49,7 +49,7 @@ type Load =
     exploration?: LoopxGoalDetail;
     detailFailed?: boolean;
     previous?: GoalSurfaceDocument['dataModel'];
-    foldMonitoring?: boolean;
+    unobserved?: boolean;
     emptyLocal?: boolean;
     loops: StitchLoop[];
     /** The hub knows Stitch Loops. */
@@ -158,7 +158,7 @@ function GoalSurfaceRenderer({ api, hostId = null, token, goalId, goalTitle = ''
         const last = before?.load;
         // Keep one distinct, validated Explore observation for local inspection only.
         if (load.kind === 'ready' && load.exploration && last?.kind === 'ready' && last.exploration
-          && last.hostKey === hostKey && last.goalId === goalId && !last.foldMonitoring && !load.foldMonitoring) {
+          && last.hostKey === hostKey && last.goalId === goalId && !last.unobserved && !load.unobserved) {
           const from = last.document.dataModel;
           const to = load.document.dataModel;
           if (from.loop?.id === to.loop?.id && (from.evidence?.length || from.metric)) {
@@ -199,7 +199,7 @@ function GoalSurfaceRenderer({ api, hostId = null, token, goalId, goalTitle = ''
         settle({
           kind: 'ready', hostKey, goalId, document: saved.document, loops: rows, loopsSupported, writable: !api.demo, live: true,
           exploration, detailFailed: explore && !exploration,
-          foldMonitoring: !loop && !envelope?.loop && !envelope?.activeCycle && unobservedExplore(saved.document),
+          unobserved: !loop && !envelope?.loop && !envelope?.activeCycle && unobservedExplore(saved.document),
           // The daemon's reason, when it refused the saved layout and sent one it made instead.
           refused: saved.refused ? { surface: null, issues: [{ code: 'hub_refused', path: '/surface', detail: saved.refused }] } : null,
         });
@@ -376,11 +376,11 @@ function GoalSurfaceRenderer({ api, hostId = null, token, goalId, goalTitle = ''
     </div>}
     {ready?.exploration && renderExploration && !issues.length ? <>
       {reading ? <div className="goal-home-loading" role="status" aria-busy="true">{t('common.loading')}</div>
-        : renderExploration(ready.exploration, ready.foldMonitoring ? { goal: ready.document.dataModel.goal } : ready.document.dataModel, ready.previous)}
-      {ready.foldMonitoring ? <details className="goal-home-monitoring">
+        : renderExploration(ready.exploration, ready.unobserved ? { goal: ready.document.dataModel.goal } : ready.document.dataModel, ready.previous)}
+      <details className="goal-home-monitoring">
         <summary>{t('loopx.home.monitoring')}</summary>
         {content}
-      </details> : content}
+      </details>
     </> : content}
     {ready?.emptyLocal && !(ready.exploration && renderExploration) && <button type="button" className="ghost" onClick={onClassic}>
       {t('loopx.tabOverview')} · {t('loopx.home.explore')}

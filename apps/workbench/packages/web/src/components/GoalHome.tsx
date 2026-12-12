@@ -4,39 +4,59 @@ import { copyText } from '../clipboard';
 import { formatNumber, t } from '../i18n';
 import type { AcceptanceTreeView } from '../loopx/acceptance';
 import type { LoopxGoalDetail } from '../loopx/goal-detail';
-import { homeBasis, goalHome, type Direction, type HomeDestination, type HomeTarget } from '../loopx/goal-home';
+import { homeBasis, goalHome, type Direction, type HomeDestination, type HomeScene, type HomeTarget } from '../loopx/goal-home';
 import { goalStatusInfo } from '../loopx/goal-summary';
 import { readObjectiveRevision, type GoalObjectiveRevision } from '../loopx/governance';
 import type { LoopxGoal } from '../loopx/status';
 import { DialogSurface } from './Dialog';
 import { GoalLandscape, IdeaArt } from './GoalHomeArt';
-import { GoalSurfaceCanvas } from './GoalSurfaceCatalog';
+import { GoalSurfaceCanvas, Sparkline } from './GoalSurfaceCatalog';
 import { IconArrowLeft, IconArrowRight, IconChevronRight, IconClose, IconCornerUpLeft, IconHand, IconList, IconSearch, IconRefresh, IconSliders, IconSparkle, IconTarget } from './icons';
 
 const openLabel = (row?: Direction) => row?.task ? t('entity.openTask')
   : row?.destination === 'draft' || row?.destination === 'files' ? t('loopx.home.draft')
   : row?.destination === 'acceptance' ? t('loopx.home.acceptance') : t('loopx.home.tasks');
 
-function HomeDialog({ title, children, tools, onClose }: { title: string; children: ReactNode; tools?: ReactNode; onClose: () => void }) {
+type Theme = { scene: HomeScene; failed?: boolean };
+export type HomeDraft = Direction & Theme;
+
+function HomeDialog({ title, children, tools, footer, theme, bodyKey, onClose }: {
+  title: string; children: ReactNode; tools?: ReactNode; footer?: ReactNode; theme: Theme; onClose: () => void;
+  bodyKey?: string;
+}) {
   const headingId = useId();
-  const sheet = <DialogSurface labelledBy={headingId} className="goal-home-dialog" onClose={onClose}>
-    <div className="goal-home-row">
+  const sheet = <DialogSurface labelledBy={headingId} className="goal-home-dialog" onClose={onClose}
+    data-scene={theme.scene} data-failed={theme.failed}>
+    <header className="goal-home-row">
       <h2 id={headingId}>{title}</h2>
       {tools}
       <button type="button" className="icon-btn" aria-label={t('common.close')} onClick={onClose}><IconClose /></button>
-    </div>
-    {children}
+    </header>
+    <div key={bodyKey} className="goal-home-dialog-body">{children}</div>
+    {footer && <footer className="goal-home-dialog-footer">{footer}</footer>}
   </DialogSurface>;
   return typeof document !== 'undefined' && document.body ? createPortal(sheet, document.body) : sheet;
 }
 
-function Basis({ data, expanded = false }: { data: NonNullable<Direction['basis']>; expanded?: boolean }) {
+function Basis({ data, expanded = false, trialId }: { data: NonNullable<Direction['basis']>; expanded?: boolean; trialId?: string }) {
   return <div className="gs goal-home-basis">
     <GoalSurfaceCanvas surface={homeBasis(data, expanded)}
-      ctx={{ data, writable: false, busy: false, busyAction: null, run: () => {} }}
+      ctx={{ data, trialId, writable: false, busy: false, busyAction: null, run: () => {} }}
       fallback={<p role="alert">{t('a2ui.rejected.title')}</p>} />
   </div>;
 }
+
+function SolutionLines({ comparison, trialId }: { comparison: Direction; trialId?: string }) {
+  return <span className="goal-home-solutions">{comparison.basis?.solutions?.map(option => {
+    const tag = option.id === comparison.basis?.selectedSolutionId ? t('a2ui.solution.selected')
+      : option.recommended ? t('a2ui.solution.recommended') : null;
+    return <span key={option.id} data-trying={trialId === option.id || undefined}>
+      {tag && <em>{tag}</em>}<strong>{option.title}</strong> {option.summary}
+    </span>;
+  })}</span>;
+}
+
+const metricNumber = (value: number) => formatNumber(value, { maximumSignificantDigits: 15 });
 
 function draftQuestion({ objective, title, reason, source, evidence, basis }: Direction) {
   let question = t('loopx.home.question', objective || '', title, reason);
@@ -55,23 +75,27 @@ function draftQuestion({ objective, title, reason, source, evidence, basis }: Di
 }
 
 export function ExplorationDraft({ direction, objective, initialEdit, onClose }: {
-  direction: Direction; objective?: string | null; initialEdit?: string; onClose: (edit?: string) => void;
+  direction: HomeDraft; objective?: string | null; initialEdit?: string; onClose: (edit?: string) => void;
 }) {
   const [edit, setEdit] = useState(initialEdit);
-  const text = edit ?? draftQuestion(direction);
+  const original = draftQuestion(direction);
+  const text = edit ?? original;
   const [copied, setCopied] = useState<boolean>();
-  return <HomeDialog title={t('loopx.home.draft')} onClose={() => onClose(edit)}>
-    <textarea rows={7} aria-label={t('loopx.home.draft')} value={text} onChange={event => {
-      setEdit(event.target.value);
-      setCopied(undefined);
-    }} />
-    <p className="goal-home-note">{t('loopx.home.draftHint')}</p>
-    {direction.objective !== objective ? <p role="status">{t('loopx.home.changed')}</p>
-      : direction.outdated && <p role="status">{t('loopx.home.basisChanged')}</p>}
+  const update = (value: string) => {
+    setEdit(value === original ? undefined : value);
+    setCopied(undefined);
+  };
+  return <HomeDialog title={t('loopx.home.draft')} theme={direction} onClose={() => onClose(edit)} footer={<>
+    {copied === false && <p role="alert">{t('view.copyFailed')}</p>}
     <button type="button" className="goal-home-primary" disabled={!text.trim()} onClick={async () => setCopied(await copyText(text))}>
       {copied ? t('common.copied') : t('common.copy')}
     </button>
-    {copied === false && <p role="alert">{t('view.copyFailed')}</p>}
+    {edit !== undefined && <button type="button" className="ghost" onClick={() => update(original)}>{t('loopx.home.resetDraft')}</button>}
+  </>}>
+    <textarea rows={7} aria-label={t('loopx.home.draft')} value={text} onChange={event => update(event.target.value)} />
+    <p className="goal-home-note">{t('loopx.home.draftHint')}</p>
+    {direction.objective !== objective ? <p role="status">{t('loopx.home.changed')}</p>
+      : direction.outdated && <p role="status">{t('loopx.home.basisChanged')}</p>}
   </HomeDialog>;
 }
 
@@ -114,7 +138,7 @@ export function GoalHome({ token, goalId, detail, goal, tree, observations, prev
   draftEdits: Record<string, string>;
   failed?: boolean;
   onChoose: (choice?: string) => void;
-  onDraft: React.Dispatch<React.SetStateAction<Direction | undefined>>;
+  onDraft: React.Dispatch<React.SetStateAction<HomeDraft | undefined>>;
   onOpen: (section: HomeDestination, row?: HomeTarget) => void;
 }) {
   const { heading, title, objective, directions, scene, reading, hasMetric, completed } = useMemo(
@@ -149,8 +173,11 @@ export function GoalHome({ token, goalId, detail, goal, tree, observations, prev
   }, [choice]);
   const current = chosen ?? directions[0];
   const ideas = directions.filter(row => row !== current);
-  const offset = ideas.length ? batch * 3 % ideas.length : 0;
-  const visible = [...ideas.slice(offset), ...ideas.slice(0, offset)].slice(0, 3);
+  const pages = Math.ceil(ideas.length / 3);
+  const page = batch < pages ? batch : 0;
+  const visible = ideas.slice(page * 3, page * 3 + 3);
+  const landmark = failed ? 'unavailable' : scene ?? 'start';
+  const theme: Theme = { scene: landmark, failed: tree?.gates.some(gate => gate.verdict === 'failed') || undefined };
   const pair = preview && (ideas.find(row => row.trials?.includes(preview)) ?? preview);
   const previewIndex = pair ? ideas.indexOf(pair) : -1;
   const choose = (direction?: Direction) => {
@@ -161,7 +188,7 @@ export function GoalHome({ token, goalId, detail, goal, tree, observations, prev
   };
   const open = (row: Direction) => {
     setDialog(null);
-    if (row.destination === 'draft' || row.destination === 'files') onDraft(row);
+    if (row.destination === 'draft' || row.destination === 'files') onDraft({ ...row, ...theme });
     else onOpen(row.destination, { task: row.task, acceptance: row.acceptance });
   };
   const trialButtons = (comparison: Direction, selected: Direction, pick: (row: Direction) => void) =>
@@ -170,13 +197,21 @@ export function GoalHome({ token, goalId, detail, goal, tree, observations, prev
         onClick={() => pick(trial === selected ? comparison : trial)}>{trial.title}</button>)}
     </div>;
   const label = (row: Direction) => draftEdits[row.id] !== undefined ? t('loopx.home.saved') : openLabel(row);
-  const sheet = (dialog === 'source' || dialog === 'adjust' || preview) && <HomeDialog
+  const sheet = (dialog === 'source' || dialog === 'adjust' || preview) && <HomeDialog theme={theme}
+    bodyKey={pair?.id}
     title={dialog === 'source' ? t('loopx.home.current') : dialog === 'adjust' ? t('loopx.home.adjust') : t('loopx.home.preview')}
     tools={previewIndex >= 0 && ideas.length > 1 && <div className="goal-home-cycle">
       <button type="button" aria-label={t('loopx.home.previousIdea')} onClick={() => setDialog(ideas[(previewIndex + ideas.length - 1) % ideas.length].id)}><IconArrowLeft /></button>
       <button type="button" aria-label={t('loopx.home.nextIdea')} onClick={() => setDialog(ideas[(previewIndex + 1) % ideas.length].id)}><IconArrowRight /></button>
     </div>}
-    onClose={() => setDialog(null)}>
+    onClose={() => setDialog(null)}
+    footer={preview && <>
+      <p className="goal-home-note">{t('loopx.home.local')}</p>
+      <button type="button" className="goal-home-primary" onClick={() => choose(preview)}>
+        {t('loopx.home.adopt')}<IconArrowRight />
+      </button>
+      <button type="button" className="ghost" onClick={() => open(preview)}>{label(preview)}</button>
+    </>}>
     {dialog === 'source' ? <>
       {title && title !== objective && <h3>{title}</h3>}
       <GoalSource key={refreshKey} token={token} goalId={goalId} summary={objective} />
@@ -187,22 +222,16 @@ export function GoalHome({ token, goalId, detail, goal, tree, observations, prev
         <h3 key={preview.id} aria-live="polite">{preview.title}</h3>
         {(preview.basis || preview.reason !== preview.evidence) && <p>{preview.reason}</p>}
         {pair && trialButtons(pair, preview, row => setDialog(row.id))}
-        {preview.basis ? <Basis key={'basis-' + pair?.id} data={preview.basis} expanded />
-          : <blockquote><b>{preview.source}</b>{preview.evidence}</blockquote>}
-        <p className="goal-home-note">{t('loopx.home.local')}</p>
-        <button type="button" className="goal-home-primary" onClick={() => choose(preview)}>
-          {t('loopx.home.adopt')}<IconArrowRight />
-        </button>
-        <button type="button" className="ghost" onClick={() => open(preview)}>{label(preview)}</button>
+        {preview.basis ? <Basis data={preview.basis} trialId={preview.trialId} expanded />
+          : preview.evidence !== preview.title && <blockquote><b>{preview.source}</b>{preview.evidence}</blockquote>}
       </>}
   </HomeDialog>;
 
   const past = history && previous?.goal.id === goalId ? previous : undefined;
-  const landmark = failed ? 'unavailable' : scene ?? 'start';
   const StepIcon = current?.task?.role === 'user' || tree?.pendingOwnerGate ? IconHand
     : current?.task ? IconList : current?.basis?.evidence?.length ? IconSearch : IconArrowRight;
   const gap = current?.acceptance && 'gap' in current.acceptance ? current.acceptance.gap : null;
-  return <div className="goal-home" data-scene={landmark} data-failed={tree?.gates.some(gate => gate.verdict === 'failed') || undefined}>
+  return <div className="goal-home" data-scene={landmark} data-failed={theme.failed}>
     <header className="goal-home-hero">
       <GoalLandscape key={landmark} scene={landmark} />
       <div className="goal-home-heading">
@@ -229,28 +258,32 @@ export function GoalHome({ token, goalId, detail, goal, tree, observations, prev
           <div className="goal-home-step" aria-live="polite">
             <div key={current?.id} className="goal-home-summary">
               <h3>{current?.title || t('loopx.home.noNext')}</h3>
-              {current && <p>{current.reason}</p>}
+              {current?.trials ? <SolutionLines comparison={current} /> : current && <p>{current.reason}</p>}
               {gap?.evidenceRequired && <p className="goal-home-required"><strong>{t('loopx.accept.required')}</strong> {gap.evidenceRequired}</p>}
               {chosen && <small>{t('loopx.home.chosen')}</small>}
             </div>
-            {hasMetric && <div className="goal-home-reading" data-state={reading?.freshness ?? 'unavailable'}>
+            {hasMetric && <div className="goal-home-reading" data-state={reading?.freshness ?? 'unavailable'}
+              key={reading?.observedAt ?? reading?.current}>
               {reading && reading.current != null ? <>
                 <span>{reading.label}</span>
-                <strong>{formatNumber(reading.current, { maximumSignificantDigits: 15 })} {reading.unit}</strong>
-                {reading.freshness === 'stale' ? <span>{t('a2ui.metric.stale')}</span> : reading.delta && <span>{reading.delta}</span>}
+                <strong>{metricNumber(reading.current)} {reading.unit}</strong>
+                <Sparkline points={reading.history} />
+                {reading.target != null && <span>{t('a2ui.metric.target', [metricNumber(reading.target), reading.unit].filter(Boolean).join(' '))}</span>}
+                {reading.delta && <span>{reading.delta}</span>}
+                <span>{t(reading.freshness === 'stale' ? 'a2ui.metric.stale' : 'loopx.home.fresh')}</span>
               </> : <>— {t('a2ui.metric.noReading')}</>}
             </div>}
             {current?.trials && trialButtons(current, current, choose)}
-            {current && <button type="button" ref={step} className="goal-home-primary" onClick={() => open(current)}>
-              {label(current)}<IconArrowRight />
-            </button>}
+            <button type="button" ref={step} className="goal-home-primary" onClick={() => current ? open(current) : onOpen('tasks')}>
+              {current ? label(current) : t('loopx.home.tasks')}<IconArrowRight />
+            </button>
           </div>
           {completed && current?.task?.role === 'agent' && <button type="button" className="goal-home-done"
             onClick={() => onOpen('tasks', { task: { todoId: completed.id, role: 'agent' } })}>
             <span>{t('loopx.tasks.state.done')}</span><b>{completed.text}</b><IconChevronRight size={14} />
           </button>}
           <div className="goal-home-links">
-            {current?.basis && <Basis key={current.id} data={current.basis} />}
+            {current?.basis && <Basis key={current.id} data={current.basis} trialId={current.trialId} />}
             {previous && <button type="button" onClick={() => setHistory(true)}>{t('loopx.home.previous')}</button>}
             {(current?.destination === 'files' || completed && current?.task?.role === 'agent') &&
               <button type="button" className="goal-home-files" onClick={() => onOpen('files')}>{t('loopx.home.files')}</button>}
@@ -260,17 +293,22 @@ export function GoalHome({ token, goalId, detail, goal, tree, observations, prev
       {!past && ideas.length > 0 && <section className="goal-home-explore">
         <div className="goal-home-row">
           <h2><IconSparkle size={18} />{t('loopx.home.explore')}</h2>
-          {ideas.length > 3 && <div className="goal-home-cycle">
-            {offset !== 0 && <button type="button" aria-label={t('loopx.home.resetBatch')} onClick={() => setBatch(0)}><IconCornerUpLeft size={16} /></button>}
-            <button type="button" onClick={() => setBatch(value => value + 1)}>
-              <IconRefresh size={16} />{t('loopx.home.more')}
+          {pages > 1 && <div className="goal-home-cycle">
+            {page !== 0 && <button type="button" aria-label={t('loopx.home.resetBatch')} onClick={() => setBatch(0)}><IconCornerUpLeft size={16} /></button>}
+            <button type="button" onClick={() => setBatch((page + 1) % pages)}>
+              <IconRefresh size={16} />{t('loopx.home.more', page + 1, pages)}
             </button>
           </div>}
         </div>
         <div className="goal-home-ideas" aria-live="polite">
-          {visible.map(row => <button key={row.id} type="button" aria-haspopup="dialog" onClick={() => setDialog(row.id)}>
+          {visible.map(row => <button key={row.id} type="button" aria-haspopup="dialog"
+            onClick={() => setDialog(row.trials?.includes(current) ? current.id : row.id)}>
             <IdeaArt row={row} />
-            <span><b>{row.title}</b><small>{draftEdits[row.id] !== undefined ? t('loopx.home.saved') : row.reason}</small></span><IconChevronRight size={16} />
+            <span><b>{row.title}</b>
+              {row.trials && <SolutionLines comparison={row} trialId={preview?.trialId ?? current?.trialId} />}
+              {draftEdits[row.id] !== undefined ? <small>{t('loopx.home.saved')}</small>
+                : !row.trials && row.reason !== row.source && <small>{row.reason}</small>}
+            </span><IconChevronRight size={16} />
           </button>)}
         </div>
       </section>}

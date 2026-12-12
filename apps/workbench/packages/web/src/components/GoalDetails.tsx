@@ -5,7 +5,7 @@ import { failureLabel, loopxFailureOf, type LoopxAttention, type LoopxGoal } fro
 import { fetchGoalDetail, type LoopxGoalDetail } from '../loopx/goal-detail';
 import { getLoopxHostId } from '../loopx/host-url';
 import { goalConversation, type GoalSection } from '../loopx/goal-navigation';
-import type { Direction, HomeDestination, HomeTarget } from '../loopx/goal-home';
+import type { HomeDestination, HomeTarget } from '../loopx/goal-home';
 import { statusWord } from '../loopx/launch';
 import { canLaunchManagedExecutor, fetchManagedExecutors, hasRegisteredExternalThreads, probeOriginalConversations, type OriginalConversationsProbe } from '../loopx/original-conversations';
 import { formatDateTime, t } from '../i18n';
@@ -15,7 +15,7 @@ import { OriginalConversations } from './OriginalConversations';
 import { GoalFiles } from './GoalFiles';
 import { AcceptanceTreeAdaptiveCard, GoalAcceptance } from './GoalAcceptance';
 import { GoalProgressHero } from './GoalProgressHero';
-import { ExplorationDraft, GoalHome } from './GoalHome';
+import { ExplorationDraft, GoalHome, type HomeDraft } from './GoalHome';
 import { readAcceptance, resolveAcceptanceTreeView, resolveTreeOwnerGate, runGoalAcceptanceTree, type AcceptanceTreeView } from '../loopx/acceptance';
 import { GoalResearch } from './GoalResearch';
 import { GoalReports } from './GoalReports';
@@ -120,7 +120,7 @@ function GoalOverviewRead({
   choice?: string;
   draftEdits: Record<string, string>;
   onChoose: (choice?: string) => void;
-  onDraft: React.Dispatch<React.SetStateAction<Direction | undefined>>;
+  onDraft: React.Dispatch<React.SetStateAction<HomeDraft | undefined>>;
   onOpen: (section: HomeDestination, target?: HomeTarget) => void;
   onMutated?: () => void;
   onRefresh?: () => void;
@@ -349,7 +349,7 @@ export function GoalDetails({ token, goalId, machineAvailable = true, surfaceApi
   const readSurfaceMode = () => Boolean(surfaceApi) && readGoalSurfaceMode(surfaceModeStorage(), hostId, goalId);
   const [surface, setSurface] = useState(() => ({ goalId, hostId, on: readSurfaceMode() }));
   const [choice, setChoice] = useState<string>();
-  const [draft, setDraft] = useState<Direction>();
+  const [draft, setDraft] = useState<HomeDraft>();
   const [draftEdits, setDraftEdits] = useState<Record<string, string>>({});
   const [focus, setFocus] = useState<HomeTarget>();
   const [sectionOpens, setSectionOpens] = useState<Partial<Record<GoalDetailTabId, number>>>({});
@@ -595,7 +595,12 @@ export function GoalDetails({ token, goalId, machineAvailable = true, surfaceApi
   return <div className="goal-details" data-goal-detail={goalId}>
     {draft && <ExplorationDraft direction={draft} objective={goal?.objective} initialEdit={draftEdits[draft.id]}
       onClose={edit => {
-        if (edit !== undefined) setDraftEdits(previous => ({ ...previous, [draft.id]: edit }));
+        if (edit !== draftEdits[draft.id]) setDraftEdits(previous => {
+          const next = { ...previous };
+          if (edit === undefined) delete next[draft.id];
+          else next[draft.id] = edit;
+          return next;
+        });
         setDraft(undefined);
       }} />}
     {directReader ? <>
