@@ -1126,12 +1126,84 @@ class ArkMaHttpClient:
                     raise_if_idle_stalled(exc)
                 raise
             status = str(session_state.get("status") or "").strip().lower()
-            if status == "idle" and anchor_seen and any(
-                str(ev.get("type") or "").strip() in {"agent.message", "assistant.message", "session.error"}
-                for ev in collected[round_start_idx:]
-            ):
+            if status == "idle":
+                # Re-poll events after observing idle: in self-hosted tool mode,
+                # `status == "idle"` also signals `stop_reason.type == "requires_action"`,
+                # which may have landed after the preceding /events poll while a preamble
+                # agent.message was already collected.
+                try:
+                    catchup_events = self._list_session_events(
+                        session_id,
+                        stop_ids=seen_ids,
+                        latest_prior_id=latest_prior_id if anchor_event_id is None else None,
+                        anchor_event_id=anchor_event_id,
+                        limit=50,
+                        deadline=active_deadline(),
+                    )
+                except ArkMaClientError as exc:
+                    if exc.failure_kind == "executor_timeout":
+                        raise_if_idle_stalled(exc)
+                    raise
+                prev_catchup = len(collected)
                 remaining()
-                return collected
+                anchor_seen, catchup_terminal, catchup_requires_action, catchup_non_action_terminal = (
+                    self._consume_polled_events(
+                        catchup_events,
+                        seen_ids=seen_ids,
+                        emitted_ids=emitted_ids,
+                        anchor_event_id=anchor_event_id,
+                        anchor_seen=anchor_seen,
+                        collected=collected,
+                        on_event=on_event,
+                        tool_use_by_id=tool_use_by_id,
+                        submitted_tool_use_ids=submitted_tool_use_ids,
+                        has_tool_executor=tool_executor is not None,
+                    )
+                )
+                if len(collected) > prev_catchup:
+                    last_activity = time.monotonic()
+                terminal_seen = terminal_seen or catchup_terminal
+                if catchup_requires_action and not catchup_non_action_terminal and tool_executor is not None:
+                    if max_tool_rounds is not None and tool_rounds >= max(1, max_tool_rounds):
+                        raise ArkMaClientError(
+                            f"Ark MA self-hosted tool continuation exceeded max_tool_rounds ({max_tool_rounds})",
+                            failure_kind="contract_rejected",
+                        )
+                    resumed, new_anchor = self._execute_requires_action_round(
+                        session_id=session_id,
+                        quoted=quoted,
+                        session_thread_id=session_thread_id,
+                        requires_action_ids=catchup_requires_action,
+                        tool_use_by_id=tool_use_by_id,
+                        submitted_tool_use_ids=submitted_tool_use_ids,
+                        collected=collected,
+                        seen_ids=seen_ids,
+                        tool_executor=tool_executor,
+                        cancel_event=cancel_event,
+                        deadline=deadline,
+                        remaining_fn=remaining,
+                    )
+                    if not resumed:
+                        return collected
+                    last_activity = time.monotonic()
+                    if new_anchor:
+                        anchor_event_id = new_anchor
+                        anchor_seen = False
+                        if on_anchor is not None:
+                            on_anchor(new_anchor)
+                    round_start_idx = len(collected)
+                    tool_rounds += 1
+                    terminal_seen = False
+                    continue
+                if terminal_seen or (
+                    anchor_seen
+                    and any(
+                        str(ev.get("type") or "").strip() in {"agent.message", "assistant.message", "session.error"}
+                        for ev in collected[round_start_idx:]
+                    )
+                ):
+                    remaining()
+                    return collected
             if status in {"failed", "error", "terminated", "deleted"}:
                 raise ArkMaClientError(f"Ark MA session entered terminal status '{status}' during turn")
             rem = remaining()

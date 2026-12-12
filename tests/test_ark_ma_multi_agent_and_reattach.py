@@ -733,3 +733,99 @@ def test_ark_ma_preamble_before_tool_round_does_not_cause_premature_idle_exit(
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_ark_ma_idle_catchup_executes_requires_action_after_round0_preamble(
+    tmp_path: Path,
+) -> None:
+    """Regression: when poll 1 sees a round-0 preamble agent.message and GET /sessions
+    immediately observes status=idle due to requires_action landing between /events and
+    /sessions, the client must re-poll /events and execute the tool instead of exiting early."""
+    work_dir = tmp_path / "workspace"
+    work_dir.mkdir()
+    (work_dir / "target.txt").write_text("caught-after-idle\n", encoding="utf-8")
+
+    events_store: list[dict[str, Any]] = []
+    phase = {"events_polls": 0, "tool_executed": False}
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+            return
+
+        def _send(self, code: int, payload: dict[str, Any]) -> None:
+            body = json.dumps(payload).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self) -> None:  # noqa: N802
+            path = self.path.split("?", 1)[0]
+            if path.endswith("/events"):
+                if any(ev.get("type") == "user.message" for ev in events_store):
+                    phase["events_polls"] += 1
+                    # Poll 1: only preamble agent.message is visible yet (no tool_use yet!)
+                    # Poll 2 (post-idle catch-up): tool_use + requires_action have landed!
+                    if phase["events_polls"] == 2:
+                        events_store.extend([
+                            {"id": "evt-tu-r0", "type": "agent.tool_use", "name": "read", "input": {"path": "target.txt"}},
+                            {
+                                "id": "evt-ra-r0",
+                                "type": "session.status_idle",
+                                "stop_reason": {"type": "requires_action", "event_ids": ["evt-tu-r0"]},
+                            },
+                        ])
+                self._send(200, {"data": list(events_store), "has_more": False})
+                return
+            # Session already transitioned to idle(requires_action) right after poll 1!
+            self._send(200, {"id": "sesn-r0-race", "status": "idle"})
+
+        def do_POST(self) -> None:  # noqa: N802
+            length = int(self.headers.get("Content-Length") or "0")
+            body = json.loads(self.rfile.read(length).decode("utf-8")) if length else {}
+            ev = (body.get("events") or [{}])[0]
+            if ev.get("type") == "user.message":
+                events_store.extend([
+                    {"id": "evt-u-r0", "type": "user.message", "content": ev.get("content")},
+                    {"id": "evt-pre-r0", "type": "agent.message", "content": [{"type": "text", "text": "Starting read..."}]},
+                ])
+                self._send(200, {"data": [{"id": "evt-u-r0"}]})
+                return
+            if ev.get("type") == "user.tool_result":
+                phase["tool_executed"] = True
+                txt = "".join(b.get("text", "") for b in (ev.get("content") or []) if isinstance(b, dict))
+                events_store.extend([
+                    {"id": "evt-tr-r0", **ev},
+                    {"id": "evt-final-r0", "type": "agent.message", "content": [{"type": "text", "text": f"DONE:{txt.strip()}"}]},
+                    {"id": "evt-idle-r0", "type": "session.status_idle", "stop_reason": {"type": "end_turn"}},
+                ])
+                self._send(200, {"data": [{"id": "evt-tr-r0"}]})
+                return
+            self._send(200, {"data": []})
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    port = server.server_address[1]
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        client = ArkMaHttpClient(
+            base_url=f"http://127.0.0.1:{port}/api/v3",
+            api_key_env="ARK_API_KEY",
+            poll_interval_seconds=0.05,
+            environ={"ARK_API_KEY": "test-key"},
+        )
+        adapter = ArkMaChatAdapter.start(
+            work_dir=work_dir,
+            resume_thread_id="sesn-r0-race",
+            ark_agent_id="agent-r0-race",
+            client=client,
+            self_hosted_tools=True,
+            environ={"ARK_API_KEY": "test-key"},
+        )
+        resp = adapter.start_turn("read target", event_sink=None)
+        assert phase["tool_executed"] is True
+        assert "DONE:" in resp["message"]
+        assert "caught-after-idle" in resp["message"]
+    finally:
+        server.shutdown()
+        server.server_close()
