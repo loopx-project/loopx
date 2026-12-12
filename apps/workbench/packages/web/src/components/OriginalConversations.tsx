@@ -755,9 +755,11 @@ export function ManagedConversation({ handoff, threadId, token, active, onSource
   const initial = { goalId, agentId, instance: goalInstanceId, sessionId: handoff.sessionId, updatedAt: null };
   return <section className="thread attached-history" aria-label={t('loopx.handoff.managed')}>
     <div className="attached-tools">
-      <span>{handoff.model} · {handoff.effort}
-        {handoff.subscriptionSlot && <> · {t('loopx.handoff.subscription')} {handoff.subscriptionSlot}</>}</span>
-      {cadence && cadence.minIntervalMinutes > 0 && <span className="agent-handoff-cadence">{cadenceLabel(cadence)}</span>}
+      <span className="managed-route">
+        <span>{handoff.model} · {handoff.effort}</span>
+        {handoff.subscriptionSlot && <span>{t('loopx.handoff.subscription')} {handoff.subscriptionSlot}</span>}
+        {cadence && cadence.minIntervalMinutes > 0 && <span className="agent-handoff-cadence">{cadenceLabel(cadence)}</span>}
+      </span>
       <button className="ghost" type="button" onClick={onSource}>{t('loopx.attached.source')}</button>
     </div>
     <AgentConversations key={handoff.sessionId} initial={initial} handoffs={[handoff]} directReader active={active}

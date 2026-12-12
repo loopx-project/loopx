@@ -4016,6 +4016,8 @@ a.pop-item {
 .attached-tools input { flex: 1; min-width: 0; font-size: 16px; background: transparent; color: var(--text); border: none; }
 .attached-tools > span { margin-inline-end: auto; color: var(--text); font-weight: 550; }
 .attached-tools .ghost { padding-inline: 7px; font-size: 12px; }
+.managed-route { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 14px; min-width: 0; overflow-wrap: anywhere; }
+.managed-route + button { flex-shrink: 0; white-space: nowrap; }
 .attached-history .row .ghost { align-self: flex-start; margin-top: 8px; }
 .attached-history .row.user .ghost { align-self: flex-end; }
 .attached-history .original-messages { grid-template-columns: minmax(0, 1fr); margin-top: 0; }
