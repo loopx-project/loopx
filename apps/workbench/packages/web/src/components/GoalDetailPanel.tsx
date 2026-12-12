@@ -212,6 +212,7 @@ export function GoalDetailPanel({
                 goalId={goalId}
                 machineAvailable={machineAvailable}
                 goal={goal}
+                attention={attention}
                 threads={threads}
                 refreshKey={refreshKey + localRevision}
                 onBrowseFiles={onBrowseFiles}

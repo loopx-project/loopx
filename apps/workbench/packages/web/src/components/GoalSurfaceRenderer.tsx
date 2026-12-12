@@ -13,11 +13,12 @@
 import { useEffect, useId, useMemo, useRef, useState, type ReactNode } from 'react';
 import { ApiError, type Api } from '../api';
 import {
-  GOAL_SURFACE_STAGES, asA2UISurface, describeSurfaceIssue, loopStateOf, nextGoalSurfaceStage,
+  GOAL_SURFACE_STAGES, asA2UISurface, describeSurfaceIssue, loopStateOf, measuredSamples, nextGoalSurfaceStage,
   readGoalSurfaceDocument, stageFromCycleStage, synthesizeLocalGoalSurface, validateA2UISurface, validateGoalSurfaceDataModel,
   type A2UIValidationIssue, type AllowedSurfaceActionId, type GoalSurfaceActionResult, type GoalSurfaceDocument,
   type GoalSurfaceStage, type StitchLoop,
 } from '../a2ui/goal-surface';
+import type { LoopxGoalDetail } from '../loopx/goal-detail';
 import { failureLabel, loopxFailureOf } from '../loopx/status';
 import { t, type MessageKey } from '../i18n';
 import { Dialog } from './Dialog';
@@ -43,6 +44,8 @@ type Load =
     hostKey: string;
     goalId: string;
     document: GoalSurfaceDocument;
+    exploration?: LoopxGoalDetail;
+    emptyLocal?: boolean;
     loops: StitchLoop[];
     /** The hub knows Stitch Loops. */
     loopsSupported: boolean;
@@ -60,6 +63,18 @@ type Load =
 
 const isRecord = (value: unknown): value is Record<string, unknown> => typeof value === 'object' && value !== null && !Array.isArray(value);
 const words = (value: unknown): string | null => (typeof value === 'string' ? value : null);
+
+// The daemon's default Explore layout shows telemetry. Its checklist comes from Goal tasks,
+// which are actionable in the overview and do not by themselves supply an observation.
+function unobservedExplore({ stage, dataModel: data, surface }: GoalSurfaceDocument) {
+  const metric = data.metric;
+  return stage === 'explore' && !data.loop && !data.secondaryMetric &&
+    !data.evidence?.length && !data.solutions?.length && !data.selectedSolutionId &&
+    !data.memory?.length && !data.hypotheses?.length && !data.table && !data.pr && !data.visual &&
+    !data.goal.recommendedAction && !data.goal.todoProgress && !surface.components.some(node => node.type === 'Checklist') &&
+    metric?.freshness === 'unavailable' && metric.current == null && metric.after == null && metric.target == null &&
+    !metric.watch && !metric.observedAt && !measuredSamples(metric.history).length && !measuredSamples(metric.watchHistory).length;
+}
 
 /** Draws a layout, or what `fallback` says when the layout fails the catalog. */
 export function GoalSurfaceCanvas({ surface, ctx, fallback }: { surface: unknown; ctx: SurfaceContext; fallback: ReactNode }) {
@@ -94,7 +109,7 @@ function SurfaceRefused({ issues, onReset, onClassic }: { issues: A2UIValidation
   </div>;
 }
 
-function GoalSurfaceRenderer({ api, hostId = null, token, goalId, goalTitle = '', refreshKey = 0, onClassic, onChanged }: {
+function GoalSurfaceRenderer({ api, hostId = null, token, goalId, goalTitle = '', refreshKey = 0, onClassic, onChanged, renderExploration }: {
   api: Api;
   /** Host identity scoping drafts and live surface reads; null/empty for the local hub. */
   hostId?: string | null;
@@ -106,6 +121,7 @@ function GoalSurfaceRenderer({ api, hostId = null, token, goalId, goalTitle = ''
   refreshKey?: number;
   /** Returns to the classic tabs. */
   onClassic: () => void;
+  renderExploration?: (detail: LoopxGoalDetail) => ReactNode;
   onChanged?: () => void;
 }) {
   const hostKey = hostId ?? '';
@@ -113,7 +129,8 @@ function GoalSurfaceRenderer({ api, hostId = null, token, goalId, goalTitle = ''
   const [stage, setStage] = useState<GoalSurfaceStage | null>(null);
   const [current, setCurrent] = useState<GoalSurfaceStage>('explore');
   const [revision, setRevision] = useState(0);
-  const [load, setLoad] = useState<Load | null>(null);
+  const [snapshot, setSnapshot] = useState<{ refreshKey: number; load: Load } | null>(null);
+  const load = snapshot?.refreshKey === refreshKey ? snapshot.load : null;
   const [reading, setReading] = useState(false);
   const [inspector, setInspector] = useState(false);
   const [loopDialog, setLoopDialog] = useState(false);
@@ -141,7 +158,8 @@ function GoalSurfaceRenderer({ api, hostId = null, token, goalId, goalTitle = ''
     let active = true;
     const controller = new AbortController();
     setReading(true);
-    const settle = (next: Load) => { if (active) { setLoad(next); setReading(false); } };
+    setConfirming(null);
+    const settle = (load: Load) => { if (active) { setSnapshot({ refreshKey, load }); setReading(false); } };
     void Promise.all([
       api.getGoalDetail(goalId, controller.signal).then(value => ({ value }), (cause: unknown) => ({ cause })),
       api.getGoalSurface(goalId, stage ?? undefined, controller.signal).then(value => ({ value }), (cause: unknown) => ({ cause })),
@@ -163,6 +181,8 @@ function GoalSurfaceRenderer({ api, hostId = null, token, goalId, goalTitle = ''
         if (stage === null) setCurrent(saved.document.stage);
         settle({
           kind: 'ready', hostKey, goalId, document: saved.document, loops: rows, loopsSupported, writable: !api.demo, live: true,
+          exploration: envelope?.source === 'synthesized' && !saved.refused && !loop && !envelope.loop && !envelope.activeCycle &&
+            'value' in detail && detail.value.goalId === goalId && unobservedExplore(saved.document) ? detail.value : undefined,
           // The daemon's reason, when it refused the saved layout and sent one it made instead.
           refused: saved.refused ? { surface: null, issues: [{ code: 'hub_refused', path: '/surface', detail: saved.refused }] } : null,
         });
@@ -179,6 +199,7 @@ function GoalSurfaceRenderer({ api, hostId = null, token, goalId, goalTitle = ''
         hostKey,
         goalId,
         document: fallback,
+        emptyLocal: !loop && !fallback.dataModel.goal.recommendedAction && !fallback.dataModel.goal.todoProgress && !fallback.dataModel.table,
         loops: rows, loopsSupported,
         writable: loopsSupported && live,
         // The saved layout was refused: the default is on screen, and the refusal stays above it.
@@ -332,9 +353,18 @@ function GoalSurfaceRenderer({ api, hostId = null, token, goalId, goalTitle = ''
         busy={reading && stage !== null && document.stage !== stage}
         onSaved={handleInspectorSaved} />
     </div>}
-    {content}
+    {ready?.exploration && renderExploration && !issues.length ? <>
+      {renderExploration(ready.exploration)}
+      <details className="goal-home-monitoring">
+        <summary>{t('loopx.home.monitoring')}</summary>
+        {content}
+      </details>
+    </> : content}
+    {ready?.emptyLocal && <button type="button" className="ghost" onClick={onClassic}>
+      {t('loopx.tabOverview')} · {t('loopx.home.explore')}
+    </button>}
 
-    {confirming && <Dialog
+    {confirming && ready?.writable && !reading && <Dialog
       title={confirmWords().title}
       message={confirmWords().message}
       input={confirming.actionId === 'dismiss_cycle' ? { label: t('a2ui.confirm.dismiss.reason'), initial: '' } : undefined}
