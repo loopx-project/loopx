@@ -882,19 +882,3 @@ def build_work_lane_contract(
             else "wait quietly for new external evidence"
         ),
     }
-
-
-def operator_inbox_material_review_lane_fields(payload: dict[str, Any] | None) -> tuple[str, int]:
-    """Read canonical material_review_page_ref and bounded drain_limit from a decision or contract."""
-    if not isinstance(payload, dict):
-        return "", 20
-    lane = payload.get("work_lane_contract")
-    if not isinstance(lane, dict):
-        work_contract = payload.get("work_contract")
-        lane = work_contract.get("work_lane_contract") if isinstance(work_contract, dict) else None
-    if not isinstance(lane, dict):
-        return "", 20
-    page_ref = str(lane.get("material_review_page_ref") or "").strip()
-    raw_limit = lane.get("drain_limit")
-    drain_limit = max(1, min(int(raw_limit) if isinstance(raw_limit, int) else 20, 100))
-    return page_ref, drain_limit

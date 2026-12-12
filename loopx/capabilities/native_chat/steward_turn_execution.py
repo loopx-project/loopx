@@ -219,7 +219,7 @@ def _capture_managed_material_review_page(
         material_review_page_existing_receipts,
         resolve_goal_lark_inbox_scope,
     )
-    from ...control_plane.work_items.work_lane import operator_inbox_material_review_lane_fields
+    from ...control_plane.work_items.interaction_contract import operator_inbox_material_review_lane_fields
 
     page_ref, limit = operator_inbox_material_review_lane_fields(authority)
     if not page_ref:
@@ -354,7 +354,7 @@ def _managed_work_lane_validator(
                     "recovery_kind": "repair_required",
                     "summary": f"unsupported result_kind for operator inbox material review work lane: {result_kind}",
                 }
-            from ...control_plane.work_items.work_lane import operator_inbox_material_review_lane_fields
+            from ...control_plane.work_items.interaction_contract import operator_inbox_material_review_lane_fields
 
             plan_page_ref, _ = operator_inbox_material_review_lane_fields(plan)
             expected_page_ref = str(

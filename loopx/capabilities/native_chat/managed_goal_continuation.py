@@ -298,7 +298,7 @@ def _submit_idle_material_review(
         or guard.get("effective_action") != EffectiveAction.OPERATOR_INBOX_MATERIAL_REVIEW_DUE.value
     ):
         return None
-    from ...control_plane.work_items.work_lane import operator_inbox_material_review_lane_fields
+    from ...control_plane.work_items.interaction_contract import operator_inbox_material_review_lane_fields
 
     page_ref, drain_limit = operator_inbox_material_review_lane_fields(guard)
     if not page_ref:
