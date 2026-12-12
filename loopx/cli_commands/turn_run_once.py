@@ -70,6 +70,8 @@ from .turn_settlement_probes import (
     append_turn_settlement_event,
     build_turn_settlement_resolvers,
     finish_turn_explore_delivery,
+    quota_closeout_projection,
+    read_original_settlement,
     require_settlement_effect_ref,
 )
 from .turn_todo_writeback import (
@@ -534,6 +536,11 @@ def execute_turn_run_once(
                         )
                         # Turn callbacks acknowledge committed data, including
                         # the original primary record returned on receipt repair.
+                        if result.get("delivery_outcome") == "outcome_gap":
+                            refresh["quota_closeout"] = quota_closeout_projection(read_original_settlement(
+                                runtime_root=runtime_root, registry_path=registry_path,
+                                goal_ref=goal_ref, settlement_identity=settlement_identity,
+                            ))
                         return {**refresh, "appended": True}
                 if staged_successor is not None:
                     staged_info, cleanup_diag = cleanup_staged_replan_successor_on_abort(
