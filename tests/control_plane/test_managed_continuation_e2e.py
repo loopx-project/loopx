@@ -4,9 +4,7 @@ from __future__ import annotations
 
 import pytest
 
-from loopx.capabilities.native_chat import managed_goal_continuation as continuation
-from loopx.capabilities.native_chat.steward_managed_mode import ManagedSessionTurn
-from loopx.capabilities.native_chat.steward_monitor import StewardMonitor
+from loopx.capabilities.native_chat.steward_monitor_pump import pump_managed_session_monitors
 from test_original_task_entry import (
     cart_host as cart_host,
     create_cart,
@@ -18,7 +16,7 @@ from test_original_task_entry import (
 def test_real_idle_advance_chains_validated_progress_across_file_and_sqlite(
     environment, cart_host, storage_provider, monkeypatch
 ):
-    """Real advance_idle_session + native admission chains .progress.1 after committed validated_progress."""
+    """The next idle tick chains .progress.1 without waiting for the 60-second watch poll."""
     import json
 
     configure, *_ = environment
@@ -65,9 +63,6 @@ def test_real_idle_advance_chains_validated_progress_across_file_and_sqlite(
     )
     assert approved.returncode == 0, approved.stdout + approved.stderr
 
-    employee = ManagedSessionTurn(controller)
-    actor = employee._request(sid, "codex", "read")["actor"]
-    monitor = StewardMonitor(controller)
     todo_id = ids["todo_ids"][0]
     cart_path = project / "cart.py"
     cart_path.write_text(
@@ -119,8 +114,7 @@ def test_real_idle_advance_chains_validated_progress_across_file_and_sqlite(
     )
 
     # Turn 1: real advance_idle_session launches initial advancement Turn and commits validated_progress.
-    first = continuation.advance_idle_session(employee, monitor, actor)
-    assert first is not None
+    first, = pump_managed_session_monitors(controller)
     assert first["loopx_request"]["todo_id"] == todo_id
     first_done = controller.wait_for_turn(session_id=sid, turn_id=first["turn_id"], timeout_sec=20)
     assert first_done["status"] == "completed", first_done.get("error")
@@ -130,8 +124,7 @@ def test_real_idle_advance_chains_validated_progress_across_file_and_sqlite(
     assert first_native["effects"]["quota_spent"] is True
 
     # Turn 2: real advance_idle_session chains .progress.1 via loop_controller + bound native admission.
-    second = continuation.advance_idle_session(employee, monitor, actor)
-    assert second is not None, f"expected .progress.1 continuation on {storage_provider}"
+    second, = pump_managed_session_monitors(controller)
     assert second["loopx_request"]["todo_id"] == todo_id
     assert second["client_turn_id"] == f"{first['client_turn_id']}.progress.1"
     second_done = controller.wait_for_turn(session_id=sid, turn_id=second["turn_id"], timeout_sec=20)

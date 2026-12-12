@@ -3592,6 +3592,7 @@ export const zh = {
   'loopx.goal.moreSections': '更多',
   'loopx.original.externalReadOnly': '外部宿主 · 只读',
   'loopx.original.executor': '执行器',
+  'loopx.original.noSandbox': '无只读沙箱',
   'loopx.original.startManaged': '启动受管回合',
   'loopx.original.startingManaged': '正在启动…',
   'loopx.original.advanceTurn': '推进一轮',

@@ -76,6 +76,26 @@ Goal/Agent/Todo/Turn 重入 guard；新 key、递增 version/epoch、当前归�
 不在此路径内；未获准时遵循 guard 的失权收尾。可信 CLI Host 的存活续租与此
 恢复机制不同，Codex App 尚未接入后台自动续租。
 
+## Workspace retirement after a settled wait
+
+For registry-alias Goals on local File and SQLite authority, `refresh-state --settle-turn`
+can release the workspace lease for a settled causal wait. The control plane verifies the
+original no-spend settlement, the still-pending Todo or Monitor dependency, the
+exact lease generation and other unsettled Turns before releasing it. The wait
+and its observation clock remain in effect. A fresh guard can admit independent
+work in that checkout.
+
+Use the same refresh identity to recover an uncertain retirement result. The
+original settlement and the lease operation retain their own receipts. The
+refresh result includes `causal_wait_lease_retirement`, and `task-lease inspect`
+shows the current lease.
+
+从注册表别名寻址的本地 File 和 SQLite Goal 中，`refresh-state --settle-turn` 会在因果等待结算后
+核对原零扣额回执、当前 Todo 或监控依赖、精确租约代际和其他未结回合。符合条件
+时退役工作区租约，独立工作可以通过新 guard 在该 checkout 准入。等待和观测
+时钟继续生效。退租结果不确定时可沿原 refresh 身份重试，在
+`causal_wait_lease_retirement` 和 `task-lease inspect` 读回结果。
+
 ## Repository-relative scope identity
 
 New canonical acquisitions freeze the Todo's normalized `task_repository` as

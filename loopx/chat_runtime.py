@@ -1199,12 +1199,16 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
                         self.store.append_event(session_id, turn_id, kind="steward.memory", payload=memory_receipt)
                 except Exception:  # noqa: BLE001 - memory writeback must fail open without breaking Turn completion.
                     pass
-            self.store.finalize_managed_turn_completion(
+            finalized = self.store.finalize_managed_turn_completion(
                 session_id,
                 turn_id,
                 coordination_runtime_root=self.coordination_runtime_root,
             )
             if current_session.get("continue_goal") is True:
+                if native_loopx and native_request.get("work_kind") == "native_turn" and finalized:
+                    from .capabilities.native_chat.steward_monitor_pump import wake_managed_continuation
+                    from .capabilities.native_chat.steward_turn_common import monitor_controller_for
+                    wake_managed_continuation(monitor_controller_for(self), session_id, finalized)
                 try:
                     from .extensions.lark.managed_inbox_steering import (
                         finalize_managed_inbox_mention_turn,
