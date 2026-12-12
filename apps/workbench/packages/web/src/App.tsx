@@ -157,7 +157,7 @@ import { LoopCycleIcon } from './components/LoopCycleIcon';
 import { LoopRightRail } from './components/LoopRightRail';
 import { parseLoopSupervisionIntent, recordLoopTaskSeen, useLoopMatterState } from './loopx/supervision';
 import { SendCancelled } from './drafts';
-import { defaultGoalPermission, fetchGoalCapabilities, goalOf, isWorkspaceGrantError, LoopxError, type GoalAgentCapability, type GoalPermission, type LaunchImage } from './loopx/launch';
+import { defaultGoalPermission, fetchGoalCapabilities, goalOf, LoopxError, type GoalAgentCapability, type GoalPermission, type LaunchImage } from './loopx/launch';
 import { ExtensionsPage } from './components/ExtensionsPage';
 import { VoiceOrb, VoiceControls } from './components/VoiceOrb';
 import { useVoiceSession } from './voice-session';
@@ -173,7 +173,7 @@ import { cachedAgentMarks, cachedThreads, rememberAgentMarks, rememberThreads } 
 import { cachedAgents, cachedDraft, cachedModels, rememberAgents, rememberDraft, rememberModels } from './host-cache';
 import { clampSidebarWidth, defaultSidebarWidth, forkGroupsByRoot, initialDraftMain, ownRows, savedKindFilter, savedSidebarWidth, SIDEBAR_MAX_WIDTH, SIDEBAR_MIN_WIDTH, type HostSource } from './sidebar';
 import { enabledViews, extensionHash, looksLikeExtensionRoute, resolveExtensionRoute } from './extensions/routes';
-import { AgentPicker, type DiscoveredAccount, type DiscoveredAgent, effortsForModel, imagesBlocked, imagesNote, modelName, offeredAgent, resolveModel, speedsForModel, ModelPicker, PermissionPicker, UsageMeter, WorkspacePicker } from './components/Pickers';
+import { AgentPicker, type DiscoveredAccount, type DiscoveredAgent, effortsForModel, imagesBlocked, imagesNote, modelName, offeredAgent, fitDraftModelPreference, ModelPicker, PermissionPicker, UsageMeter, WorkspacePicker } from './components/Pickers';
 import { Sidebar, SIDEBAR_SHORTCUT } from './components/Sidebar';
 import { ThreadView } from './components/ThreadView';
 import { currentPlan, PlanButton } from './components/PlanPanel';
@@ -183,7 +183,7 @@ import { NewProjectDialog, ProjectPicker, RootsDialog } from './components/Proje
 import { NoteMarks, type NoteMark } from './components/NoteMarks';
 import { ConnectDialog, DemoBar } from './components/ConnectDialog';
 import { DemoApi, DemoError } from './demo/DemoApi';
-import { EMPTY_MODEL_PREFERENCE, type DraftModelPreference } from '../../daemon/src/model-preferences';
+import { EMPTY_MODEL_PREFERENCE } from '../../daemon/src/model-preferences';
 import { ThreadQuickSwitch } from './components/ThreadQuickSwitch';
 import { IconDownload, IconCheck, IconBell, AgentMark, IconActivity, IconAgents, IconArchive, IconArrowDown, IconBack, IconClose, IconEdit, IconFolder, IconFork, IconGauge, IconGlobe, IconInfo, IconList, IconMenu, IconSettings, IconMore, IconOverview, IconPalette, IconPlus, IconPuzzle, IconRefresh, IconServer, IconShield, IconSidebar, IconSignIn, IconSignOut, IconSparkle, IconTerminal, IconTrace, IconLanguage, IconWaveform, IconSideChat, LooMark } from './components/icons';
 import { StatReadings } from './components/SessionStats';
@@ -321,18 +321,6 @@ function savedMemberDefaults(key: string): Record<string, MemberDefault> {
   } catch {
     return {};
   }
-}
-
-function fitDraftModelPreference(value: DraftModelPreference, models: ModelOption[], effortLevels: string[], canSpeed: boolean): DraftModelPreference {
-  const resolved = value.model && models.length > 0 ? resolveModel(models, value.model) : undefined;
-  const impliedEffort = value.model && resolved && resolved.id !== value.model ? value.model.slice(resolved.id.length + 1) : null;
-  const model = value.model && models.length > 0 ? (resolved?.id ?? null) : value.model;
-  const levels = effortsForModel(models, model, effortLevels);
-  const rawEffort = value.effort ?? impliedEffort;
-  const effort = rawEffort && (levels.includes(rawEffort) || (models.length === 0 && effortLevels.length === 0)) ? rawEffort : null;
-  const speeds = speedsForModel(models, model);
-  const speed = canSpeed && value.speed && (models.length === 0 || speeds.some((option) => option.id === value.speed)) ? value.speed : null;
-  return { model, effort, speed };
 }
 
 /** The model and thinking effort for one instance's members: a quiet mark until something is chosen. */
@@ -2607,7 +2595,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
     } catch (e) {
       if (e instanceof OneClickError) goalAttempt.current = e.attempt ?? null;
       // A directory the core has not granted is chosen in the dialog: it opens for that, with the words and the attachments.
-      if (isWorkspaceGrantError(e)) {
+      if (e instanceof LoopxError && e.code === 'workspace_not_granted') {
         return await new Promise<void>((resolve, reject) => setPendingGoal({ text, images, videos, onCreated: created, resolve, reject }));
       }
       throw e instanceof LoopxError && e.code === 'loopx_core_unavailable' ? new Error(t('loopx.goal.coreDown')) : e;
@@ -5496,6 +5484,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
       {pendingGoal && (
         <GoalConfirm api={api} token={token} agent={draftAgent} agentLabel={agentLabel} cwd={draftCwd} permission={draftGoalLevel} prefill={pendingGoal} text={pendingGoal.text}
           model={draftModel} effort={draftEffort} images={pendingGoal.images}
+          agentEfforts={id => agents.find(a => a.id === id)?.capabilities.effortLevels ?? []}
           onCancel={() => { pendingGoal.reject(new SendCancelled()); setPendingGoal(null); }}
           onCreated={(threadId, scheduleError) => {
             pendingGoal.onCreated?.(threadId); pendingGoal.resolve(); setPendingGoal(null); setDraftMain(false); setSelectedId(threadId); setView('thread'); goalsChanged();

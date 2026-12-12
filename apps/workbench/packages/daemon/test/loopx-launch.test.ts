@@ -129,7 +129,7 @@ test('a directory inside LOOPX_WORKBENCH_WORKDIRS works with or without pre-gran
 
   // Outside LOOPX_WORKBENCH_WORKDIRS or missing directories are still strictly rejected with 400.
   const outside = realpathSync(mkdtempSync(join(tmpdir(), 'loopx-outside-')));
-  await rejects(service.preview({ ...launch, cwd: outside, permission: 'read_only' }), 400);
+  await rejects(service.preview({ ...launch, cwd: outside, permission: 'read_only' }), 400, 'workspace_not_granted');
   await rejects(service.preview({ ...launch, cwd: join(root, 'does-not-exist'), permission: 'read_only' }), 400);
 });
 

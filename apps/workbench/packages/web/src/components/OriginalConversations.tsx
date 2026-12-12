@@ -98,6 +98,18 @@ type LiveTurnView = {
   error: string | null;
 };
 
+function ContinuationSwitch({ checked, disabled, onChange, launching }: {
+  checked: boolean; disabled: boolean; onChange: () => void; launching?: boolean;
+}) {
+  const label = t('loopx.original.autoContinue');
+  return <label className="original-continue-toggle">
+    {label}
+    <button type="button" role="switch" className="personal-switch" aria-label={label} aria-checked={checked}
+      data-managed-continue={launching ? undefined : 'true'} data-managed-start-continue={launching ? 'true' : undefined}
+      disabled={disabled} onClick={onChange}><span /></button>
+  </label>;
+}
+
 type SessionScopedError = {
   sessionId: string;
   message: string;
@@ -457,7 +469,8 @@ function AgentConversations({ goalId, agentId, token, binding, directReader, act
       let turnError: string | null = null;
       if (autoContinueOnStart) {
         try {
-          await configureManagedContinuation(opened, token, signal, { continueGoal: true });
+          const saved = await configureManagedContinuation(opened, token, signal, { continueGoal: true });
+          if (!saved.continueGoal) startContinueErr = t('loopx.original.controlError');
         } catch (continueErr) {
           if (!signal.aborted && actionGenRef.current === gen) {
             startContinueErr = continueErr instanceof Error && continueErr.message.trim()
@@ -503,7 +516,7 @@ function AgentConversations({ goalId, agentId, token, binding, directReader, act
     const { signal, gen } = nextActionSignal();
     setControlBusyOp({ sessionId, gen });
     setControlError(null);
-    setStartContinueError(curr => (curr && curr.sessionId === sessionId ? null : curr));
+    // A manual Turn cannot confirm or repair a failed continuation setting.
     try {
       const ack = await runManagedTurn(selected, token, signal, crypto.randomUUID());
       if (signal.aborted || actionGenRef.current !== gen) return;
@@ -531,7 +544,6 @@ function AgentConversations({ goalId, agentId, token, binding, directReader, act
     const { signal, gen } = nextActionSignal();
     setControlBusyOp({ sessionId, gen });
     setControlError(null);
-    setStartContinueError(curr => (curr && curr.sessionId === sessionId ? null : curr));
     const nextContinue = !control.continueGoal;
     const routesToPreserve = control.replyRoutes.length > 0 ? control.replyRoutes : preservedRoutesRef.current;
     try {
@@ -569,7 +581,6 @@ function AgentConversations({ goalId, agentId, token, binding, directReader, act
     const { signal, gen } = nextActionSignal();
     setControlBusyOp({ sessionId, gen });
     setControlError(null);
-    setStartContinueError(curr => (curr && curr.sessionId === sessionId ? null : curr));
     try {
       await interruptManagerTurn(token, sessionId, activeTurn.turnId);
     } catch (cause) {
@@ -638,17 +649,7 @@ function AgentConversations({ goalId, agentId, token, binding, directReader, act
               {controlBusy ? t('loopx.original.advancingTurn') : t('loopx.original.advanceTurn')}
             </button>
           )}
-          <button
-            type="button"
-            role="switch"
-            aria-checked={control.continueGoal}
-            className={`ghost original-continue-toggle${control.continueGoal ? ' is-on' : ''}`}
-            data-managed-continue="true"
-            disabled={controlBusy}
-            onClick={() => void handleToggleContinue()}
-          >
-            {t('loopx.original.autoContinue')}
-          </button>
+          <ContinuationSwitch checked={control.continueGoal} disabled={controlBusy} onChange={() => void handleToggleContinue()} />
           {control.replyRoutes.length > 0 && (
             <span className="original-route-tags" data-managed-routes="true">
               {control.replyRoutes.map(route => (
@@ -680,7 +681,7 @@ function AgentConversations({ goalId, agentId, token, binding, directReader, act
         <strong>{row.updatedAt && Number.isFinite(Date.parse(row.updatedAt)) ? formatDateTime(row.updatedAt) : row.agentId}</strong>
         <small>{row.sessionId}</small>
       </button></li>)}</ul> : <div className="original-empty-launch">
-        {!externalThreads.length && <p className="goal-empty">{t('loopx.original.empty')}</p>}
+        {!externalThreads.length && !(canManage && executor) && <p className="goal-empty">{t('loopx.original.empty')}</p>}
         {canManage && <div className="original-launch-bar" data-managed-launch="true">
           {executors.length > 0 && (
             <Popover label={t('loopx.original.executor')} triggerClassName="ghost" placement="below"
@@ -697,20 +698,11 @@ function AgentConversations({ goalId, agentId, token, binding, directReader, act
             </Popover>
           )}
           {executor?.managedUnrestrictedAvailable && <span className="original-control-reason">{t('loopx.original.noSandbox')}</span>}
+          <ContinuationSwitch launching checked={autoContinueOnStart} disabled={launching}
+            onChange={() => setAutoContinueOnStart(value => !value)} />
           <button
             type="button"
-            role="switch"
-            aria-checked={autoContinueOnStart}
-            className={`ghost original-continue-toggle${autoContinueOnStart ? ' is-on' : ''}`}
-            data-managed-start-continue="true"
-            disabled={launching}
-            onClick={() => setAutoContinueOnStart(value => !value)}
-          >
-            {t('loopx.original.autoContinue')}
-          </button>
-          <button
-            type="button"
-            className="ghost"
+            className="primary"
             data-managed-start="true"
             disabled={launching || !executor}
             onClick={() => void handleStartManaged()}
@@ -760,8 +752,8 @@ export function OriginalConversations({ goalId, agents, token, binding, directRe
   const externalThreads = agent ? (hostTurns?.threads ?? []).filter(row => row.agent === agent) : [];
   return <>
     {directReader && (agents.length === 1 || !agent) && <p className="managed-goal-agent">{agent ?? t('loopx.original.choose')}</p>}
-    {agents.length > 1 && <div role="group" aria-label={t('loopx.original.choose')}>{agents.map(id =>
-      <button type="button" key={id} className="ghost" aria-pressed={id === agent} onClick={() => choose(id)}>{id}</button>)}</div>}
+    {agents.length > 1 && <div className="original-agent-choices" role="group" aria-label={t('loopx.original.choose')}>{agents.map(id =>
+      <button type="button" key={id} className="ghost" aria-pressed={id === agent} onClick={() => choose(id)}>{id === agent && <IconCheck size={14} />}{id}</button>)}</div>}
     {agent && <AgentConversations directReader={directReader} active={active} key={JSON.stringify([agent, token])} binding={binding} goalId={goalId} agentId={agent} token={token} externalThreads={externalThreads} />}
   </>;
 }

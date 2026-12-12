@@ -140,6 +140,23 @@ test('GoalConfirm runs initial preview immediately, collapses optional details, 
   assert.ok(highOption);
   await act(async () => { highOption.props.onClick(); await flush(); });
 
+  // Looking at another model or agent is reversible inside this dialog.
+  const choose = async (choices: React.ReactElement[], id: string) => {
+    const choice = choices.find(item => item.key === id)!;
+    await act(async () => { choice.props.onClick(); await flush(); await flush(); });
+  };
+  const models = () => popovers().find(p => p.props.triggerTestId === 'goal-confirm-model')!;
+  const effort = () => popovers().find(p => p.props.triggerTestId === 'goal-confirm-effort')!;
+  await choose(models().props.children(() => {}), 'google-ai-ultra/gemini-4-hydrogen');
+  assert.notEqual(effort().props.trigger, 'high');
+  await choose(models().props.children(() => {}), 'google-ai-ultra/gemini-4-carbon');
+  assert.equal(effort().props.trigger, 'high');
+  await choose(popovers()[0]!.props.children(() => {}), 'codex');
+  assert.equal(effort().props.trigger, 'medium');
+  await choose(popovers()[0]!.props.children(() => {}), 'pi');
+  assert.match(String(models().props.trigger), /Gemini 4 Carbon/);
+  assert.equal(effort().props.trigger, 'high');
+
   // Wait for 220ms edit debounce to refresh preview after agent switch.
   await act(async () => {
     await new Promise(resolve => setTimeout(resolve, 260));
@@ -192,27 +209,6 @@ test('GoalConfirm auto-expands advanced options when prefill includes a schedule
   const advanced = ui.root.findByProps({ 'data-goal-confirm-advanced': 'true' });
   assert.equal(advanced.props.open, true);
   await act(async () => ui.unmount());
-});
-
-test('isWorkspaceGrantError treats Core invalid_action_preview workspace root refusals like workspace_not_granted', async () => {
-  const { isWorkspaceGrantError, LoopxError } = await import('../src/loopx/launch.js');
-  assert.equal(isWorkspaceGrantError(new LoopxError('not granted', 409, 'workspace_not_granted')), true);
-  assert.equal(
-    isWorkspaceGrantError(
-      new LoopxError(
-        '所选目录不在允许的工作区范围内，请重新选择。',
-        409,
-        'invalid_action_preview',
-        undefined,
-        'workspace_path must lie within a server-configured workspace root (--scan-path)',
-      ),
-    ),
-    true,
-  );
-  assert.equal(
-    isWorkspaceGrantError(new LoopxError('objective required', 409, 'invalid_action_preview', undefined, 'objective is required')),
-    false,
-  );
 });
 
 test('selectableGoalWorkspaces keeps only Core-granted directories when granted metadata is present', async () => {

@@ -1183,10 +1183,25 @@
   gap: 8px;
 }
 
-.original-continue-toggle.is-on {
+.original-agent-choices,
+.original-continue-toggle {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.original-agent-choices .ghost { gap: 5px; max-width: 100%; overflow-wrap: anywhere; }
+.original-agent-choices .ghost[aria-pressed='true'] {
+  background: var(--surface-2);
   border-color: var(--text);
-  color: var(--text);
-  font-weight: 550;
+}
+
+.original-continue-toggle {
+  min-height: 36px;
+  flex-wrap: nowrap;
+  font-size: 13px;
+  cursor: pointer;
 }
 
 .original-route-tags {
@@ -1216,8 +1231,8 @@
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 8px;
-  margin-top: 8px;
+  gap: 10px 14px;
+  margin-top: 16px;
 }
 
 .original-live-turn {

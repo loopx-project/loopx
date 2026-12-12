@@ -85,26 +85,7 @@ export function formatLoopxErrorMessage(raw: string, code?: string): string {
 
 /** The daemon refused or the core was unreachable. `code` names the case the card handles itself. */
 export class LoopxError extends Error {
-  constructor(
-    message: string,
-    readonly status: number,
-    readonly code?: string,
-    readonly candidates?: { title: string }[],
-    readonly rawMessage?: string,
-  ) { super(message); }
-}
-
-const WORKSPACE_OUTSIDE_RE = /^(?:cwd is not in the allowed workdirs|workspace_path must lie within a server-configured workspace root.*)$/i;
-
-/** True when Core/daemon rejected the chosen workspace so GoalConfirm should open to pick an authorized directory. */
-export function isWorkspaceGrantError(error: unknown): boolean {
-  if (!(error instanceof LoopxError)) return false;
-  if (error.code === 'workspace_not_granted') return true;
-  if (error.code === 'invalid_action_preview') {
-    const raw = (error.rawMessage ?? error.message).trim();
-    return WORKSPACE_OUTSIDE_RE.test(raw);
-  }
-  return false;
+  constructor(message: string, readonly status: number, readonly code?: string, readonly candidates?: { title: string }[]) { super(message); }
 }
 
 async function call<T>(token: string | undefined, path: string, body?: unknown, signal?: AbortSignal): Promise<T> {
@@ -114,10 +95,7 @@ async function call<T>(token: string | undefined, path: string, body?: unknown, 
     ...(body === undefined ? {} : { body: JSON.stringify(body) }),
   });
   const json = await res.json().catch(() => ({})) as { error?: string; code?: string; candidates?: { title: string }[] };
-  if (!res.ok) {
-    const raw = json.error ?? `HTTP ${res.status}`;
-    throw new LoopxError(formatLoopxErrorMessage(raw, json.code), res.status, json.code, json.candidates, raw);
-  }
+  if (!res.ok) throw new LoopxError(formatLoopxErrorMessage(json.error ?? `HTTP ${res.status}`, json.code), res.status, json.code, json.candidates);
   return json as T;
 }
 
@@ -129,7 +107,7 @@ export interface GoalWorkspace { ref: string; title: string; path: string | null
 export const fetchGoalWorkspaces = (token: string | undefined, signal?: AbortSignal) =>
   call<{ workspaces: GoalWorkspace[] }>(token, '/api/loopx/workspaces', undefined, signal).then((r) => r.workspaces);
 
-/** Prefer Core-granted directories with a local path so the picker never offers ungranted local roots that preview rejects. */
+/** Prefer located Core grants. A local-only host can still accept a verified path at preview. */
 export function selectableGoalWorkspaces(workspaces: readonly GoalWorkspace[]): GoalWorkspace[] {
   const withPath = workspaces.filter((w) => Boolean(w.path));
   const coreGranted = withPath.filter((w) => w.granted === true);

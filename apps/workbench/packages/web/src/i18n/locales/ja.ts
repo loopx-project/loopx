@@ -3593,7 +3593,7 @@ export const ja: Messages = {
   'loopx.original.externalReadOnly': '外部ホスト · 読み取り専用',
   'loopx.original.executor': 'ランタイム',
   'loopx.original.noSandbox': '読み取り専用のサンドボックスなし',
-  'loopx.original.startManaged': '管理ターンを開始',
+  'loopx.original.startManaged': '実行を開始',
   'loopx.original.startingManaged': '開始中…',
   'loopx.original.advanceTurn': '1ターン進める',
   'loopx.original.advancingTurn': '実行中…',

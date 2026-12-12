@@ -6,6 +6,8 @@ import { t } from '../i18n';
 import { Dialog } from './Dialog';
 import { IconCheck, IconHand, IconShield, IconShieldAlert, LooMark } from './icons';
 import { Popover } from './Popover';
+import { effortsForModel, fitDraftModelPreference, resolveModel } from './Pickers';
+import { applyModelPreference, type DraftModelPreference, type ModelPreferencePatch } from '../model-preferences';
 import type { Api, ModelOption } from '../api';
 import type { LoopSuggestedSchedule } from '../loopx/discovery';
 import type { LaunchImage } from '../loopx/launch';
@@ -67,6 +69,7 @@ interface ConfirmProps {
   prefill?: GoalPrefill;
   model: string | null;
   effort: string | null;
+  agentEfforts?: (agent: string) => string[];
   /** Pictures attached in the composer, for the Goal's first message. */
   images?: LaunchImage[];
   onCreated: (threadId: string, scheduleError?: string) => void;
@@ -74,7 +77,7 @@ interface ConfirmProps {
 }
 
 /** All entrypoints review the same proposal; automation stays off until explicitly selected. */
-export function GoalConfirm({ api, token, agent: draftAgent, agentLabel, cwd: draftCwd, permission: draftPermission, text, prefill, model, effort, images, onCreated, onCancel }: ConfirmProps) {
+export function GoalConfirm({ api, token, agent: draftAgent, agentLabel, cwd: draftCwd, permission: draftPermission, text, prefill, model, effort, agentEfforts, images, onCreated, onCancel }: ConfirmProps) {
   const [agent, setAgent] = useState(draftAgent);
   const [permission, setPermission] = useState(prefill?.initialPermission ?? draftPermission);
   const [cwd, setCwd] = useState(prefill?.initialCwd ?? draftCwd);
@@ -85,8 +88,12 @@ export function GoalConfirm({ api, token, agent: draftAgent, agentLabel, cwd: dr
   const [agents, setAgents] = useState<GoalAgentCapability[]>([]);
   const [workspaces, setWorkspaces] = useState<GoalWorkspace[]>([]);
   const [models, setModels] = useState<ModelOption[]>([]);
-  const [selectedModel, setSelectedModel] = useState<string | null>(model);
-  const [selectedEffort, setSelectedEffort] = useState<string | null>(effort);
+  // Dialog edits share the composer’s model rules, but never change its saved draft.
+  const [choices, setChoices] = useState(() => new Map<string, DraftModelPreference>([
+    [draftAgent, { model, effort, speed: null }],
+  ]));
+  const choose = (patch: ModelPreferencePatch) =>
+    setChoices(prev => new Map(prev).set(agent, applyModelPreference(prev.get(agent), patch)));
   // From a starter or a candidate the cadence comes prefilled and on: one click would have created it; everything stays editable here.
   const [scheduled, setScheduled] = useState(Boolean(prefill?.suggestedSchedule));
   const [cron, setCron] = useState(prefill?.suggestedSchedule?.cron ?? '0 10 * * *');
@@ -129,30 +136,19 @@ export function GoalConfirm({ api, token, agent: draftAgent, agentLabel, cwd: dr
     let active = true;
     void api.models(agent).then(list => {
       if (!active) return;
-      const safeList = Array.isArray(list) ? list : [];
-      setModels(safeList);
-      if (!safeList.length) return;
-      setSelectedModel(current => {
-        if (current && safeList.some(item => item.id === current)) return current;
-        return safeList.find(item => item.isDefault)?.id ?? safeList[0]!.id;
-      });
+      setModels(Array.isArray(list) ? list : []);
     }, () => {
       if (active) setModels([]);
     });
     return () => { active = false; };
   }, [api, agent]);
 
-  const activeModelOption = models.find(item => item.id === selectedModel)
-    ?? models.find(item => item.isDefault)
-    ?? models[0];
-  const effortOptions = activeModelOption?.efforts ?? [];
-
-  useEffect(() => {
-    if (!selectedEffort) return;
-    if (effortOptions.length > 0 && !effortOptions.includes(selectedEffort)) {
-      setSelectedEffort(null);
-    }
-  }, [effortOptions, selectedEffort]);
+  const levels = agentEfforts?.(agent) ?? [];
+  const { model: selectedModel, effort: selectedEffort } = fitDraftModelPreference(
+    choices.get(agent) ?? { model: null, effort: null, speed: null }, models, levels, false,
+  );
+  const activeModelOption = resolveModel(models, selectedModel);
+  const effortOptions = effortsForModel(models, selectedModel, levels);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -176,8 +172,6 @@ export function GoalConfirm({ api, token, agent: draftAgent, agentLabel, cwd: dr
     if (next === agent) return;
     setAgent(next);
     setModels([]);
-    setSelectedModel(next === draftAgent ? model : null);
-    setSelectedEffort(next === draftAgent ? effort : null);
     const permissions = agents.find(a => a.agent === next)?.permissions ?? [];
     if (!permissions.some(p => p.id === permission && p.available)) setPermission(defaultGoalPermission(agents.find(a => a.agent === next)));
   };
@@ -206,7 +200,7 @@ export function GoalConfirm({ api, token, agent: draftAgent, agentLabel, cwd: dr
   const error = currentReview?.error;
   const selectableWorkspaces = selectableGoalWorkspaces(workspaces);
   const activeModelLabel = activeModelOption?.label ?? selectedModel ?? t('loopx.goal.modelDefault');
-  const showModelRow = models.length > 0 || Boolean(selectedModel);
+  const showModelRow = models.length > 0 || Boolean(selectedModel) || effortOptions.length > 0;
   return <Dialog title={t('loopx.goal.createTitle')} confirmLabel={creating ? t('loopx.goal.creating') : t('loopx.goal.createGo')}
     confirmDisabled={!currentReview?.preview || !objective.trim() || !scheduleValid || creating} cancelDisabled={creating}
     className="goal-confirm" onConfirm={() => void create()} onCancel={onCancel}>
@@ -224,7 +218,7 @@ export function GoalConfirm({ api, token, agent: draftAgent, agentLabel, cwd: dr
                 <Popover disabled={creating} label={t('loopx.goal.model')} triggerLabel={t('loopx.goal.model')} trigger={activeModelLabel} triggerClassName="goal-confirm-select" triggerTestId="goal-confirm-model">
                   {close => models.map(m => (
                     <button key={m.id} type="button" className="pop-item" role="menuitemradio" aria-checked={m.id === (selectedModel ?? activeModelOption?.id)} disabled={creating}
-                      onClick={() => { setSelectedModel(m.id); if (m.efforts?.length && selectedEffort && !m.efforts.includes(selectedEffort)) setSelectedEffort(null); close(); }}>
+                      onClick={() => { choose({ model: m.id }); close(); }}>
                       <span className="pop-item-text">
                         <span className="pop-item-label">{m.label}</span>
                         {m.description && <span className="pop-item-hint">{m.description}</span>}
@@ -240,7 +234,7 @@ export function GoalConfirm({ api, token, agent: draftAgent, agentLabel, cwd: dr
                 <Popover disabled={creating} label={t('loopx.goal.effort')} triggerLabel={t('loopx.goal.effort')} trigger={selectedEffort ?? t('loopx.goal.effort')} triggerClassName="goal-confirm-select goal-confirm-effort" triggerTestId="goal-confirm-effort">
                   {close => effortOptions.map(level => (
                     <button key={level} type="button" className="pop-item" role="menuitemradio" aria-checked={selectedEffort === level} disabled={creating}
-                      onClick={() => { setSelectedEffort(level); close(); }}>
+                      onClick={() => { choose({ effort: level }); close(); }}>
                       <span className="pop-item-label">{level}</span>
                       {selectedEffort === level && <IconCheck size={14} />}
                     </button>
