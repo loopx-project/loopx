@@ -4,7 +4,7 @@
 - **替代 / 关闭：** 无
 - **交付成熟度：** 合并后 Partial：既有源码读取链路支持普通执行关联；方法收益及剩余目标架构尚未取得资格。
 - **作者 / 归属：** LoopX maintainers；源码事实由路径支持，目标架构和取舍为 AI 辅助提案，待维护者审阅确认。
-- **创建日期 / 最近规范修订：** 2026-11-14 / 2026-11-30
+- **创建日期 / 最近规范修订：** 2026-11-14 / 2026-12-12
 - **实现基线：** `8d7d234c6f55fa45fa5db0ad5a156dcaaf726d32`（第 4 节的 `main` 均指此版本）。
 - **语义镜像：** [English](mechanism-convergence-and-learning-loop-v0.md)
 - **关联：** [总体路线](loopx-overall-roadmap-v0.zh-CN.md)、[小内核](monorepo-distribution-split-v0.zh-CN.md)、[Controller/统一契约](controller-executor-unified-contract-v0.zh-CN.md)、[Target/Yardstick/Stride](target-yardstick-stride-decisions-v0.zh-CN.md)、[研究探索](research-exploration-control-plane-v0.zh-CN.md)、[记忆效用](post-outcome-memory-utility-attribution-v0.zh-CN.md)、[Goal 契约演化](goal-contract-evolution-v0.zh-CN.md)。
@@ -23,6 +23,7 @@
 2. **每个已准入工作有一个当前方法选择者。** 单会话由 Agent 判断，显式双角色 profile 由 Controller 判断。它比较在剩余预算内可完成的条件接续；Stride 定义尺度和复盘，Yardstick/Explore 提供测量与候选，Decision Context 核验所需事实，Core 校验合法性。
 3. **以决策片段连接反馈。** 在有意义的判断边界，关联当时状态、预期、实际方法、成本、观察和下一决定。反馈须改变预期、候选或后续安排，或有依据地支持继续；产物、消息和回执本身不是方法收益。
 4. **沿同一决策归属逐步改进策略。** 先验证当前模型的反馈采用，再校准预测，最后按证据决定是否学习价值估计或预算分配。Reward Memory 承载有范围的经验，Skill 承载合格过程，application 回执承担采用验证；它们服务于这条决策链。
+5. **督办按需开启。** 全局管家或 Goal 管家跟进自己发出的委派。Agent 自主推进和委派结果回传都不依赖督办（见 §5.7）。
 
 本文交付目标设计，不启动实验、训练模型、发布 Skill、启用能力或改变生产默认值。关键选择为 AI 辅助提案，待维护者确认。
 
@@ -240,6 +241,72 @@ Complete Turn 来源。已保存的执行尝试和受支持的回滚继续使用
 | 同状态、不同预算 | 若起初只剩 20 分钟，预计 25 分钟的确认来不及；不得照搬 B 或把未确认候选替换成成果。保留已验收产物，仅做仍可行的获准工作，或按原停止条件结束。 |
 | 下一任务与校准 | 合格经验携带该尾部条件及反例，适用的新任务可提前验证；对应事前耗时/结果预测用于其范围内校准，任务选择仍比较剩余预算和替代路线。Skill 或 Meta Model 并非此步前置。 |
 | 判断策略是否更好 | 沿原 pilot 对恢复等价的起点做匹配接续，后续按冻结策略评估新任务。比较终局成果与完整成本，保留失败；本例只说明反馈如何改变工作。 |
+
+### 5.7 可选督办：管家如何跟进委派
+
+管家通过督办确认委派的工作是否满足原要求、结果是否已回到原对话。
+
+**按 Goal 或全局范围开启督办。** 一个管家可合并检查多项委派，无需给每个 LoopX Agent
+配置督办任务。Goal 管家可由现有协调 Agent 担任，只跟进本 Goal 内的委派。
+全局管家可跨已授权的 Goal 跟进自己的委派。两种范围可独立启用，均沿用原有权限。
+
+**触发方式取决于管家如何运行。** 两种范围都可以使用以下任一方式。
+
+| 管家的运行方式 | 何时检查 |
+| --- | --- |
+| 长程个人 Agent（Personal Agent）担任管家 | 管家随 LoopX 自主推进，在已有的规划或复盘环节检查未结委派。无需额外定时任务。 |
+| 普通管家 | 用户按需启用一个 [Monitor Todo](../../reference/protocols/quota-monitor-observation-receipt-v0.md)（`continuous_monitor`）。到期批量观察，仅在出现值得处理的变化时交给管家判断。 |
+
+两条路径复用同一组督办工具。工具按授权读取当前版本的委派回执、关联工作进展、
+验收证据和剩余工作。Monitor Todo 可明确列出所需能力，声明本身不授予权限。
+例如，接收方已回传部分结果且列出待验证项，管家应保留未完成项。
+若关联工作已有新证据，即使没有新消息也不必催办。证据缺失时保留未知。
+确需跟进时，管家沿原委派补充询问，按请求版本和停滞阶段复用已有催办回执，
+避免两个入口重复提醒。执行前重新检查当前授权、停止状态和相关人工决策。
+
+**迁移与验收**
+
+先让 Goal 续跑直接读取工作状态，独立于巡检开关和故障退避。
+保留现有委派跟进预置及用户配置，用同一组委派验证两种触发方式，再退役重复判断。
+[Workbench](steward-unified-entry-v0.zh-CN.md) 保留会话授权和宿主操作，已归属 Goal 的会话只由原执行链驱动。
+不新增督办调度器或每轮必经的管家模型调用。
+
+关闭督办或巡检读取失败时，已启用自驱动的 Agent 仍应按原预算、权限和停止条件推进、
+验证、重规划和结算。委派协议仍负责投递、原路回传及失败恢复。
+关闭后，已排队的督办动作也不得继续催办。对照开启和关闭两组，核对实际交付、
+漏跟进、重复提醒、额外模型调用和人工介入成本。
+
+#### 5.7.1 Workbench 的职责迁移与代码退役
+
+以 [Workbench 的督办服务](../../../apps/workbench/packages/daemon/src/steward-supervision.ts)
+为例，先收敛授权和通知判断，再迁移巡检。**管家决定是否跟进委派，Workbench 负责
+读取会话事实、校验授权和执行宿主操作。** 下面按调用方列出拟议改动。
+
+| 现有路径 | 收敛后的职责与删除条件 |
+| --- | --- |
+| [Web 端](../../../apps/workbench/packages/web/src/loopx/supervision.ts)的 `executeLoopSupervision` 和 `useLoopMatterState` 都能逐项授权。后台在派发时调用 `autoGrantLoopTaskIfEligible`，还会定期调用 `reconcileStandingLoopSupervision` 补授权。 | 先让后台用同一条规则处理范围启停、新任务派发和重启补查。保留逐任务授权作为操作边界，显式撤销优先。范围接口能回读已授权、已撤销和跳过原因后，删除 Web 端的批量授权与撤销循环、`selectTasksForStandingSupervision` 自动补授及本地补授尝试记录。前端只提交用户选择并呈现回执。 |
+| [派发](../../../apps/workbench/packages/daemon/src/steward-dispatch.ts)和[主会话唤醒](../../../apps/workbench/packages/daemon/src/steward-main-wake.ts)用 `willAutoRetryFailedTask`、`willAutoReviewIdleTask` 预测是否暂缓通知，`tick` 再判断是否执行。 | 让普通会话的重试和评审路径在安排动作时记录对应任务和 Turn 的处理状态。派发与唤醒共读该状态，移除对未来动作的预测。保留发送前的新旧 Turn 核对和执行前的授权复核。若动作被撤销、耗尽或中断，重新检查是否仍欠原对话一次通知。 |
+| `tick` 扫描线程，`emitPeriodicLoopPatrolSummaries` 按父会话重算阻塞、待验收和摘要指纹。 | 将 `inspectTurn`、`detectNoProgressLoop`、`parseWorkerCloseout` 的结果按授权投影为会话事实。两种管家触发方式共用这些事实和[委派观察](../../../loopx/control_plane/collaboration/steward_monitor_presets.ts)的 `evaluateDelegationObservation`。仅对能核实原委派关联的工作，由管家统一判断停滞、合并提醒。覆盖原有提醒及去重后，移除该范围的定时汇总和为它重复进行的扫描。 |
+| `reviewTask` 既收集证据，也能触发返工。[收件箱](../../../apps/workbench/packages/daemon/src/steward-inbox.ts)展示问题、告警与验收结果。 | 保留普通会话的错误分类、限次重试、授权检查和人工验收入口。把证据读取与返工发送分开。自报完成仍待核验，管家读取已有评审结论，避免再次发起同一轮评审。已由 Goal 接管时，停用 Workbench 对该工作的自动重试和返工，收件箱只展示原执行链返回的状态。 |
+
+**切换边界。** 管家的观察范围与宿主的操作授权分开保存。开启 Monitor 不得自动授予重试或返工权限。
+沿原派发记录核对委派 ID、版本、任务、Turn 和回传目标。向管家提供所需的状态和证据引用，
+不复制会话全文。若两个入口同时要求返工，执行方按同一任务、Turn 和评审轮次只受理一次。
+结果未知时先查原回执。Workbench 的临时错误恢复仍遵守认证失效和额度耗尽时的暂停条件。
+
+**验收示例。** 在没有子任务时开启督办并明确授权后续任务，关闭页面后派发任务，再重启后台并重开页面。
+任务只能获得一次有效授权。随后撤销该授权，重开页面或后台补查均不得恢复它。
+另用一项已获重试授权的任务模拟临时失败、重试成功、交付待核验。主会话只收到一次待核验提醒。
+在重试前关闭督办时，旧重试不得执行，原失败仍应可见。
+
+先对同一批授权记录只读比较新旧判断，核对遗漏、误报和额外调用。
+每次只切换一个范围内的一种动作，切换前核清在途操作，回退时沿用原回执。
+独立运行的 Workbench 和无法关联委派的普通会话保留本地路径。
+只有最后一个消费者迁出后，才删除对应的定时器、存储读写和兼容分支。
+用 [Web 主会话](../../../apps/workbench/packages/web/test/main-conversations.test.ts)、
+[后台督办](../../../apps/workbench/packages/daemon/test/steward-supervision.test.ts)和
+[唤醒](../../../apps/workbench/packages/daemon/test/steward-main-wake.test.ts)测试验证上述场景，
+包括越权读取、只读任务返工和跨范围通知均被拒绝。
 
 ## 6. 备选方案、参照与主要代价
 
