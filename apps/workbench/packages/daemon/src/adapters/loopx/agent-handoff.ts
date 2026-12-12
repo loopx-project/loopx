@@ -154,13 +154,15 @@ export class AgentHandoff {
         }
       }
       const replay = checkpoint.phase === 'releasing';
-      if (!replay && checkpoint.revision !== revision) {
-        checkpoint = save({ ...checkpoint, revision, sourceUpdatedAt: native.updatedAt, clientTurnId: randomUUID(), turnId: undefined });
+      // Releasing is also the durable fence. Refresh proof on this same receiver
+      // without returning to reading, even if the previous unbind already committed.
+      if (checkpoint.revision !== revision) {
+        checkpoint = save({ ...checkpoint, revision, sourceUpdatedAt: native.updatedAt, clientTurnId: randomUUID(), turnId: undefined, promptDigest: undefined });
       }
       requireHandoff(checkpoint.sessionId && revision === checkpoint.revision, 'changed');
       const index = await pinSession(join(this.deps.dataDir, 'agent-handoffs'), prepared, checkpoint.sessionId);
       const command = readingInstructions(checkpoint, index);
-      if (!replay) {
+      if (!replay || !checkpoint.turnId) {
         const view = await this.core.receiver(checkpoint);
         if (!checkpoint.turnId) {
           requireHandoff(!view.active_turn && !view.session.active_turn_id || view.messages.some(m => m.role === 'user' && m.text === command), 'busy');
@@ -181,7 +183,7 @@ export class AgentHandoff {
         && promptDigest(question.text) === (checkpoint.promptDigest ?? promptDigest(command))
         && answer?.role === 'agent' && answer.turn_id === checkpoint.turnId, 'receiver');
       if (!receipt.read_ref || !answer.text.trim().endsWith('\nHANDOFF_READ ' + receipt.read_ref)) {
-        if (!replay) save({ ...checkpoint, clientTurnId: randomUUID(), turnId: undefined });
+        save({ ...checkpoint, clientTurnId: randomUUID(), turnId: undefined, promptDigest: undefined });
         requireHandoff(false, 'unread');
       }
       if (autoContinue) await this.core.prepare(checkpoint);

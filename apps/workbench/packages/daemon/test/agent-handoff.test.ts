@@ -45,7 +45,7 @@ async function setup(t: TestContext) {
   const registryGoal = () => JSON.parse(readFileSync(registry, 'utf8')).goals[0];
   const patchGoal = (patch: object) => writeFileSync(registry, JSON.stringify({ goals: [{ ...registryGoal(), ...patch }] }));
   const facts = { state: 'idle', clash: false, peerState: '', peerAfter: '', peerDrift: false, incomplete: false, read: true, late: false, changedModel: false,
-    subscription: '', denySlot: false, driftSlot: false, native: true, preflight: 'eligible', prepares: 0, failReadback: false, lostAck: false, enables: 0, opens: 0, turns: 0, instance: 'edition', actor: 'writer' };
+    reread: false, subscription: '', denySlot: false, driftSlot: false, native: true, preflight: 'eligible', prepares: 0, failReadback: false, lostAck: false, enables: 0, opens: 0, turns: 0, instance: 'edition', actor: 'writer' };
   const target = { last_activity_at: new Date(Date.now() - 5_000).toISOString(), goal_id: 'book', managed_agent_id: 'writer', channel_id: 'agent.writer', session_id: receiver,
     goal_instance_id: 'edition', session_mode: 'managed_runtime', agent_id: 'codex', executor_endpoint_id: 'codex',
     agent_model_id: model, agent_reasoning_effort: effort, active_turn_id: null, status: 'ready', continue_goal: false };
@@ -106,7 +106,7 @@ async function setup(t: TestContext) {
       case '/api/chat/sessions/' + receiver + '/turns': {
         const turn_id = randomUUID().replaceAll('-', '');
         facts.turns++;
-        assert.equal(released, undefined);
+        assert.equal(released, facts.reread ? true : undefined);
         assert.doesNotMatch(body.message, /Review chapter|Found typos|Final copy/);
         const match = /'session' '([^']+)' read_slice (\d+)\n/.exec(body.message)!;
         const page = await sessionCommand([match[1], 'read_slice', match[2]]);
@@ -436,6 +436,40 @@ test('interrupted readback resumes the release with no second receiver or model 
   assert.equal(facts.turns, 1);
   assert.equal(facts.opens, 1);
 });
+
+for (const kind of ['PLANNER_RESPONSE', 'TOOL_RESULT']) {
+  test('an append during interrupted release requires fresh proof on the same fenced receiver: ' + kind, async t => {
+    const { call, facts, selection, thread, registryGoal, source, manager, deps, target } = await setup(t);
+    const input = await selection();
+    facts.failReadback = true;
+    assert.equal((await call(input)).code, 'handoff_release');
+    assert.equal(registryGoal().released, true);
+    facts.failReadback = false;
+    facts.reread = true;
+    appendFileSync(source, JSON.stringify({ type: kind, content: 'Revision after release' }) + '\n');
+    const restarted = new LoopxService(deps);
+    manager.loopx = restarted;
+    const apply = (revision: string) => restarted.handoffs.apply(manager, thread.id, { ...input, revision });
+    const fresh = await restarted.handoffs.preview(manager, thread.id);
+    assert.notEqual(fresh.revision, input.revision);
+    await assert.rejects(apply(input.revision), /changed/);
+    assert.equal(facts.turns, 1);
+    facts.read = false;
+    await assert.rejects(apply(fresh.revision!), /unread/);
+    assert.equal(restarted.handoffLocked(thread.id), true);
+    assert.equal(restarted.binding(thread.id)?.handoff?.phase, 'releasing');
+    assert.equal(target.continue_goal, false);
+    assert.deepEqual([facts.opens, facts.turns, facts.enables], [1, 2, 0]);
+    facts.read = true;
+    const result = await apply(fresh.revision!);
+    assert.equal(result.handoff.phase, 'completed');
+    assert.equal(result.handoff.sessionId, receiver);
+    assert.equal(result.handoff.revision, fresh.revision);
+    assert.deepEqual([facts.opens, facts.turns, facts.enables], [1, 3, 1]);
+    // Replay checks host cleanup again (including a loaded watchdog), but cannot remove a binding twice.
+    assert.deepEqual([registryGoal().calls, registryGoal().writes], [2, 1]);
+  });
+}
 
 test('stop only the source wakes after reading, persist the stops and refuse rearming through old controls', async t => {
   const { call, selection, facts, thread, store, manager, deps } = await setup(t);

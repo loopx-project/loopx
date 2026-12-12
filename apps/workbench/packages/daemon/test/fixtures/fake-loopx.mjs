@@ -24,6 +24,7 @@ else if (args.includes('unbind-agent-thread')) {
   if (execute) {
     goal.released = true;
     goal.calls = (goal.calls ?? 0) + 1;
+    if (changed) goal.writes = (goal.writes ?? 0) + 1;
     writeFileSync(registry, JSON.stringify(data));
   }
   console.log(JSON.stringify({ ok: true, execute, dry_run: !execute, global_registry: registry, ...row,
