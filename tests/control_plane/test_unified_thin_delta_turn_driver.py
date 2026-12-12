@@ -493,10 +493,8 @@ def test_recheck_observation_allows_model_todo_lifecycle_updates_when_write_auth
 
 
 def test_turn_mode_workflow_skills_discovery_and_public_safe_catalog(tmp_path):
-    from loopx.control_plane.turn_driver.workflow_skills import (
-        discover_turn_workflow_skills,
-        format_turn_workflow_skills_prompt_block,
-    )
+    from loopx.workflow_skill_install import discover_turn_workflow_skills
+    from loopx.control_plane.turn_driver.host_candidate import format_turn_workflow_skills_prompt_block
     from loopx.skill_install_readback import PACKAGED_HOST_SKILL_IDS
 
     project = tmp_path / "demo-project"
@@ -514,7 +512,7 @@ def test_turn_mode_workflow_skills_discovery_and_public_safe_catalog(tmp_path):
     assert "loopx-self-repair" in skill_ids
     assert "loopx-custom-demo" in skill_ids
 
-    block = format_turn_workflow_skills_prompt_block(skills=skills, include_catalog=True)
+    block = format_turn_workflow_skills_prompt_block(skills)
     assert "`loopx-project`" in block
     assert "Loaded LoopX workflow skills (public-safe catalog):" in block
     assert "- loopx-project:" in block
@@ -524,7 +522,7 @@ def test_turn_mode_workflow_skills_discovery_and_public_safe_catalog(tmp_path):
 
 
 def test_ensure_turn_codex_workflow_skills_materializes_and_guards_symlinks(tmp_path):
-    from loopx.control_plane.turn_driver.workflow_skills import ensure_turn_codex_workflow_skills
+    from loopx.workflow_skill_install import ensure_turn_codex_workflow_skills
     from loopx.skill_install_readback import PACKAGED_HOST_SKILL_IDS
 
     # 1) Missing CODEX_HOME is not created unexpectedly.
@@ -606,7 +604,7 @@ def test_ensure_turn_codex_workflow_skills_preserves_customized_directories_on_b
     """Backfilling one missing packaged skill must preserve existing customized skills byte-for-byte."""
     import shutil
 
-    from loopx.control_plane.turn_driver.workflow_skills import ensure_turn_codex_workflow_skills
+    from loopx.workflow_skill_install import ensure_turn_codex_workflow_skills
     from loopx.skill_install_readback import PACKAGED_HOST_SKILL_IDS
     from loopx.workflow_skill_install import workflow_skill_install
 
@@ -655,7 +653,7 @@ def test_ensure_turn_codex_workflow_skills_repairs_half_installed_dir_and_surfac
     tmp_path,
 ):
     """An existing regular skill dir missing SKILL.md is safely backfilled while companion files survive."""
-    from loopx.control_plane.turn_driver.workflow_skills import ensure_turn_codex_workflow_skills
+    from loopx.workflow_skill_install import ensure_turn_codex_workflow_skills
     from loopx.skill_install_readback import PACKAGED_HOST_SKILL_IDS
 
     codex_home = tmp_path / ".codex-partial"
@@ -697,7 +695,7 @@ def test_turn_render_prompt_includes_workflow_skills_and_inline_autonomy():
         WORKFLOW_SKILLS_ROUTING_RULE,
     )
     from loopx.control_plane.turn_driver.host_candidate import render_prompt
-    from loopx.control_plane.turn_driver.workflow_skills import discover_turn_workflow_skills
+    from loopx.workflow_skill_install import discover_turn_workflow_skills
 
     authority = {
         "primary_action": "Execute admitted work",

@@ -4,7 +4,7 @@ import shlex
 from collections.abc import Mapping
 from typing import Any
 
-from ...command_invocation import loopx_cli_argv
+from ...command_invocation import candidate_discovery_argv, loopx_cli_argv
 from ...install_contract import render_host_cli_command
 from ..agents.capability_gate import runtime_capabilities_for_cli_projection
 from ..todos.contract import normalize_todo_id
@@ -94,11 +94,6 @@ def apply_action_selection_agent_gate(
     )
 
 
-def candidate_discovery_argv(goal_id: str) -> list[str]:
-    """Use the same bounded, non-binding queue read from Quota and managed Turns."""
-    return ["todo", "list", "--goal-id", goal_id, "--role", "agent", "--status", "open", "--limit", "50"]
-
-
 def apply_action_selection_cli_gate(
     channel: dict[str, Any],
     payload: Mapping[str, Any],
@@ -106,56 +101,33 @@ def apply_action_selection_cli_gate(
     if not action_portfolio_requires_explicit_selection(payload):
         return
     actions = channel.get("next_cli_actions")
-    command_template = (
-        actions[0]
-        if isinstance(actions, list)
-        and len(actions) == 1
-        and isinstance(actions[0], str)
-        else None
-    )
     channel["next_cli_actions"] = []
+    error = "explicit action selection requires one typed quota command template"
+    if not isinstance(actions, list) or len(actions) != 1 or not isinstance(actions[0], str):
+        raise RuntimeError(error)
+    try:
+        tokens = shlex.split(actions[0])
+        split = tokens.index("--format") + 2
+    except ValueError as exc:
+        raise RuntimeError(error) from exc
+    if (tokens[0] != loopx_cli_argv()[0] or split < 3
+            or tokens[split - 1:split + 2] != ["json", "quota", "should-run"]):
+        raise RuntimeError(error)
     goal_id = str(payload.get("goal_id") or "").strip()
-    command_args_template: str | None = None
-    route_prefix = "loopx --format json"
-    if command_template:
-        try:
-            command_tokens = shlex.split(command_template)
-        except ValueError:
-            command_tokens = []
-        try:
-            format_index = command_tokens.index("--format")
-        except ValueError:
-            format_index = -1
-        if (
-            format_index >= 1
-            and command_tokens[format_index : format_index + 2]
-            == ["--format", "json"]
-            and command_tokens[0] == loopx_cli_argv()[0]
-        ):
-            command_args_template = shlex.join(command_tokens[format_index + 2 :])
-            route_prefix = shlex.join(command_tokens[: format_index + 2])
-        else:
-            route_prefix = "loopx --format json"
-    if command_args_template is None:
-        raise RuntimeError(
-            "explicit action selection requires one typed quota command template"
-        )
-    channel.update(
-        {
-            "selection_required": True,
-            "selection_policy_ref": "$.action_portfolio.selection_policy",
-            "spend_policy": (
-                "no delivery or quota spend until one eligible action is "
-                "explicitly bound by rerunning quota in this turn"
-            ),
-            "selection_command": {
-                "schema_version": "action_selection_cli_command_v1",
-                "route_prefix": route_prefix,
-                "command_args_template": command_args_template,
-                "candidate_discovery_args": shlex.join(candidate_discovery_argv(goal_id)),
-            },
-        }
-    )
+    channel.update({
+        "selection_required": True,
+        "selection_policy_ref": "$.action_portfolio.selection_policy",
+        "spend_policy": (
+            "no delivery or quota spend until one eligible action is "
+            "explicitly bound by rerunning quota in this turn"
+        ),
+        "selection_command": {
+            "schema_version": "action_selection_cli_command_v1",
+            "route_prefix": shlex.join(tokens[:split]),
+            "command_args_template": shlex.join(tokens[split:]),
+            "candidate_discovery_args": shlex.join(candidate_discovery_argv(goal_id)),
+        },
+    })
 
 
 def delivery_spend_allowed(

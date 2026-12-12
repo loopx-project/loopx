@@ -206,6 +206,10 @@ def _backfill_missing_skill_md(source_dir: Path, target_dir: Path) -> str:
     return "backfilled_skill_md"
 
 
+class _InterruptedSkillInstall(RuntimeError):
+    """An existing recovery copy must be inspected by its owner."""
+
+
 def _install_one_skill(source: Path, target: Path) -> str:
     # Wheel/frozen skill data already includes this resource. A source install
     # materializes the same canonical file, then uses the existing hash/atomic
@@ -221,7 +225,7 @@ def _install_one_skill(source: Path, target: Path) -> str:
     ignored = (SKILL_VERSION_MARKER_FILENAME,)
     stale_backups = sorted(target.parent.glob(f".{target.name}.previous.*"))
     if stale_backups:
-        raise RuntimeError(
+        raise _InterruptedSkillInstall(
             f"workflow skill backup requires inspection: {stale_backups[0]}"
         )
     if target.is_dir() and hash_skill_tree(
@@ -238,7 +242,7 @@ def _install_one_skill(source: Path, target: Path) -> str:
         if target.exists():
             backup = target.with_name(f".{target.name}.previous.{os.getpid()}")
             if backup.exists():
-                raise RuntimeError(
+                raise _InterruptedSkillInstall(
                     f"workflow skill backup requires inspection: {backup}"
                 )
             target.replace(backup)
@@ -526,10 +530,15 @@ def workflow_skill_install(
                 )
                 preserved_any = True
                 continue
-            installed[skill_id] = _install_one_skill(
-                Path(source["skills_root"]) / skill_id,
-                target,
-            )
+            try:
+                installed[skill_id] = _install_one_skill(Path(source["skills_root"]) / skill_id, target)
+            except _InterruptedSkillInstall:
+                if not preserve_existing:
+                    raise
+                # Leave the interrupted installation and its recovery copy intact.
+                # Other packaged skills and the generated CLI entry remain repairable.
+                installed[skill_id] = "preserved_incomplete"
+                preserved_any = True
         entry_target = target_root / "loopx"
         if preserve_existing and (entry_target.exists() or entry_target.is_symlink()):
             # Generate outside the user's directory, then apply the same one-file
@@ -813,3 +822,16 @@ def ensure_turn_codex_workflow_skills(codex_home: Path) -> dict[str, Any]:
         "installed_skill_ids": installed,
         "reason": str(result.get("reason") or "one or more workflow skill directories could not be safely repaired"),
     }
+
+
+def prepare_codex_workflow_skills(codex_home: Path) -> None:
+    """Report packaged IDs only. The installer error may include private paths."""
+    result = ensure_turn_codex_workflow_skills(codex_home)
+    if result["status"] == "repair_required":
+        missing = ", ".join(result["incomplete_skill_ids"])
+        print(
+            f"LoopX workflow skills repair_required ({missing}). "
+            "Check permissions and interrupted install backups before restoring missing SKILL.md files. "
+            "Continuing with the available skills.",
+            file=sys.stderr,
+        )

@@ -631,7 +631,7 @@ def run_ark_ma_turn_host(
             epoch=epoch,
             remote_sandbox=True,
         )
-    from .workflow_skills import discover_turn_workflow_skills
+    from ...workflow_skill_install import discover_turn_workflow_skills
 
     prompt_text = render_prompt(
         authority,

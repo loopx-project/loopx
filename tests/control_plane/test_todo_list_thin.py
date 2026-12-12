@@ -299,7 +299,9 @@ def _run_cli(
 
 
 @pytest.mark.skipif(os.name != "posix", reason="POSIX pipes")
-def test_stdio_todo_read_without_scratch(tmp_path: Path, monkeypatch) -> None:
+@pytest.mark.parametrize("missing", [True, False])
+def test_stdio_todo_read_without_scratch(tmp_path: Path, monkeypatch, missing) -> None:
+    import errno
     import tempfile
 
     registry = _write_fixture(tmp_path)
@@ -307,7 +309,9 @@ def test_stdio_todo_read_without_scratch(tmp_path: Path, monkeypatch) -> None:
     assert expected["ok"] and expected["todos"]
 
     def no_scratch(*args, **kwargs):
-        raise FileNotFoundError("No usable temporary directory")
+        if missing:
+            raise FileNotFoundError("No usable temporary directory")
+        raise OSError(errno.EROFS, "Read-only file system")
 
     monkeypatch.setenv("LOOPX_EFFECT_RUNTIME_TRANSPORT", "stdio")
     monkeypatch.setattr(tempfile, "TemporaryDirectory", no_scratch)

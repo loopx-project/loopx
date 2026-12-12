@@ -105,7 +105,7 @@ def run_codex_operation_host(
     if worker is not None:
         profile["worker_identity"] = {"uid": worker.uid, "gid": worker.gid}
     else:
-        from .workflow_skills import prepare_codex_workflow_skills
+        from ...workflow_skill_install import prepare_codex_workflow_skills
 
         prepare_codex_workflow_skills(Path(profile["codex_home"]))
     if request_source is not None:

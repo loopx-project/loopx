@@ -784,7 +784,7 @@ def _render_prompt(
         WORKFLOW_SKILLS_ROUTING_RULE,
     ]
     if complete and local_kernel and not controller_dispatch:
-        from .workflow_skills import managed_todo_read
+        from ...command_invocation import managed_todo_read
 
         queue = managed_todo_read(_mapping(model_request.get("task_context")), request.get("goal_ref"))
         if queue:
@@ -1530,7 +1530,7 @@ def run_codex_cli_host(
     if epoch_binding_backup is not None and selected_document != epoch_binding_backup.get("document"):
         raise ValueError("native session binding changed before the EpochReset candidate launched")
     profile_home = Path(os.environ.get("CODEX_HOME") or "~/.codex").expanduser().resolve()
-    from .workflow_skills import prepare_codex_workflow_skills
+    from ...workflow_skill_install import prepare_codex_workflow_skills
 
     prepare_codex_workflow_skills(profile_home)
     profile_config = read_codex_user_config(profile_home) if session_scope == "agent" else None

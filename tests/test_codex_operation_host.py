@@ -760,12 +760,18 @@ def test_registered_source_tokens_survive_owned_native_prepare_and_store_readbac
 
 
 @pytest.mark.parametrize("operations", [False, True])
-def test_workflow_repair_visible_on_start_and_resume(tmp_path, monkeypatch, capsys, operations):
+@pytest.mark.parametrize("interrupted", [False, True])
+def test_workflow_repair_visible_on_start_and_resume(tmp_path, monkeypatch, capsys, operations, interrupted):
     from test_loopx_turn_codex_cli import _fake_codex
 
     home = tmp_path / "profile"
     incomplete = home / "skills" / "loopx-project" / "SKILL.md"
-    incomplete.mkdir(parents=True)
+    backup = home / "skills" / ".loopx-project.previous.interrupted" / "SKILL.md"
+    if interrupted:
+        backup.parent.mkdir(parents=True)
+        backup.write_text("user recovery copy")
+    else:
+        incomplete.mkdir(parents=True)
     monkeypatch.setenv("CODEX_HOME", str(home))
     if operations:
         executable = tmp_path / "fake-codex-operation"
@@ -789,7 +795,12 @@ def test_workflow_repair_visible_on_start_and_resume(tmp_path, monkeypatch, caps
         captured = capsys.readouterr()
         assert "repair_required" in captured.err and "loopx-project" in captured.err
         assert str(home) not in captured.err and "repair_required" not in captured.out
-        assert incomplete.is_dir()
+        assert (home / "skills" / "loopx" / "SKILL.md").is_file()
+        if interrupted:
+            assert backup.read_text() == "user recovery copy"
+            assert not incomplete.exists()
+        else:
+            assert incomplete.is_dir()
     assert sessions[0] == sessions[1]
 
 

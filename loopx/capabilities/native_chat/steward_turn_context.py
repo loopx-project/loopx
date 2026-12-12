@@ -445,7 +445,7 @@ def build_steward_turn_prompt(
             if remote_only_sandbox is not None
             else is_ark_ma_host
         )
-        from ...control_plane.turn_driver.workflow_skills import discover_turn_workflow_skills
+        from ...workflow_skill_install import discover_turn_workflow_skills
 
         prompt = str(
             render_prompt(
