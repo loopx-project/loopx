@@ -219,6 +219,36 @@ class NativeAccounts:
         native = self.transport(adapter, "status")
         return self._projection(state, native)
 
+    def _conversation_owner(self, codex_home: Path):
+        from .native_host import NativeHost
+
+        state = self._load()
+        adapter = state.get("adapter")
+        if (not adapter or not state.get("policy", {}).get("enabled") or state.get("intent")
+                or Path(adapter["profile"]["home"]).resolve() != codex_home.resolve()):
+            raise HostError("subscription_unavailable")
+        return state, NativeHost(adapter, reconcile_services=False)
+
+    def _conversation_slots(self, state: dict, owner) -> tuple[list[str], str]:
+        native = owner.status(adopt_current=False)
+        projected = self._projection(state, native)
+        slots = policy({"operation": "conversation-subscriptions", "now": self.clock(),
+                        "native": projected})["slots"]
+        return slots, native["active_slot"]
+
+    def conversation_subscriptions(self, *, codex_home: Path) -> list[str]:
+        """Local labels only. Never adopt a login, refresh or start an observer from Chat."""
+        if not self._load().get("policy", {}).get("enabled"):
+            return []
+        with self._lock(wait_seconds=4):
+            state, owner = self._conversation_owner(codex_home)
+            with owner.manager.lock(enrollment=True):
+                return self._conversation_slots(state, owner)[0]
+
+    def conversation_subscription(self, *, codex_home: Path, slot: str,
+                                  account_ref: str | None = None) -> ConversationSubscription:
+        return ConversationSubscription(self, codex_home, slot, account_ref)
+
     def conversation_epoch(self, *, codex_home: Path, consumer: str = "worker", model: str | None = None) -> tuple[str, str] | None:
         """An existing Chat process observes the native owner's login revision.
 
@@ -580,6 +610,54 @@ class NativeAccounts:
             state.update(native=native, launch_failed=False, code=None)
             atomic(self.path, state)
             return self._projection(state)
+
+
+class ConversationSubscription:
+    """One approved native identity for an ephemeral Codex app-server.
+
+    The account owner keeps refresh authority. A renewal can be consumed by
+    the existing process. A replacement account must be selected afresh.
+    """
+
+    def __init__(self, provider: NativeAccounts, home: Path, slot: str, expected: str | None):
+        self.provider, self.home, self.slot = provider, home, slot
+        self.account_ref = expected
+        self._revision = None
+        self._observe()
+
+    def _observe(self, *, login=False, refresh=False, previous=None):
+        from .native_host import model_login
+
+        with self.provider._lock(wait_seconds=8):
+            state, owner = self.provider._conversation_owner(self.home)
+            with owner.manager.lock(enrollment=True):
+                slots, current = self.provider._conversation_slots(state, owner)
+                if self.slot not in slots:
+                    raise HostError("subscription_unavailable")
+                original = owner.accounts.read_private(owner.manager.slot(self.slot))
+                raw = owner.accounts.read_private(owner.manager.auth) if current == self.slot else original
+                identity = owner.accounts.identity(original)
+                if (owner.accounts.auth_kind(raw) != "subscription"
+                        or owner.accounts.identity(raw) != identity
+                        or self.account_ref is not None and self.account_ref != identity):
+                    raise HostError("subscription_changed")
+                self.account_ref = identity
+                revision = hashlib.sha256(raw).hexdigest()
+                if refresh and self._revision == revision:
+                    raise HostError("subscription_renewal_pending")
+                self._revision = revision
+                if login:
+                    result = model_login(raw)
+                    if previous is not None and previous != result["chatgptAccountId"]:
+                        raise HostError("subscription_changed")
+                    return result
+
+    @property
+    def epoch(self) -> tuple[str, str]:
+        return self.slot, self._revision
+
+    def read(self, *, refresh: bool = False, previous_account_id: str | None = None) -> dict[str, str]:
+        return self._observe(login=True, refresh=refresh, previous=previous_account_id)
 
 
 class Watcher:
