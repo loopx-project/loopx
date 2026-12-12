@@ -1,0 +1,145 @@
+"""Managed account selection through HTTP, local store and the native process boundary."""
+import http.client
+import json
+import threading
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from loopx.capabilities.native_chat import codex_auth, managed_subscription as pins
+from loopx.chat_agent import CodexChatAgentError
+from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
+from test_native_steward_turn_host import managed_fixture, finish, steward  # noqa: F401
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_subscription_reaches_first_message_and_cold_managed_turn(steward, tmp_path, monkeypatch, provider):
+    original, other, actor, todo_id, _, capture = managed_fixture(steward, tmp_path, monkeypatch, provider)
+    store, controller, *_ = steward
+    fake = Path(controller.codex_bin)
+    source = fake.read_text().replace('active_turn = None', 'signed = False\nactive_turn = None', 1)
+    source = source.replace('    elif method in {"thread/start", "thread/resume"}:', '''    elif method == "config/read":
+        assert 'cli_auth_credentials_store="ephemeral"' in sys.argv
+        assert 'model_provider="openai"' in sys.argv
+        result = {"config": {"cli_auth_credentials_store": "ephemeral", "model_provider": "openai"}, "layers": []}
+    elif method == "account/read":
+        result = {"account": {"type": "chatgpt"} if signed else None}
+    elif method == "account/login/start":
+        signed = request["params"] == {"type": "chatgptAuthTokens", "chatgptAccountId": "synthetic",
+                                      "accessToken": "synthetic-proof"}
+        result = {"type": "chatgptAuthTokens"}
+    elif method == "model/list":
+        result = {"data": [{"id": "example", "supportedReasoningEfforts": [{"reasoningEffort": "high"}]}]}
+    elif method in {"thread/start", "thread/resume"}:
+        assert signed and request["params"]["modelProvider"] == "openai"''')
+    source = source.replace('result = {"thread": {"id": "durable-thread"}}',
+        'result = {"thread": {"id": "durable-thread"}, "model": "example", "modelProvider": "openai", "reasoningEffort": "high"}')
+    fake.write_text(source)
+    monkeypatch.setattr(codex_auth, "recorded_provider", lambda *_: "openai")
+    monkeypatch.setattr(codex_auth, "prepare_conversation_transport", lambda *_a, **_kw: pytest.fail("default transport"))
+    reference = "a" * 64
+    active = [reference]
+    calls = []
+
+    class Owner:
+        def __init__(self, root):
+            assert root == controller.coordination_runtime_root
+
+        def conversation_subscriptions(self, *, codex_home):
+            return ["approved"]
+
+        def conversation_subscription(self, *, codex_home, slot, account_ref):
+            calls.append((slot, account_ref))
+            if slot != "approved":
+                raise RuntimeError("synthetic-private-detail")
+            return SimpleNamespace(slot=slot, account_ref=active[0], epoch=("approved", "one"),
+                read=lambda: {"accessToken": "synthetic-proof", "chatgptAccountId": "synthetic"})
+
+    monkeypatch.setattr(pins, "import_module", lambda _: SimpleNamespace(NativeAccounts=Owner))
+    server = ChatHTTPServer(("127.0.0.1", 0), ChatRequestHandler)
+    server.runtime_controller, server.chat_store, server.verbose = controller, store, False
+    server.registry_path, server.selected_goal_id = controller.registry_path, actor["goal_id"]
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+
+    def request(body=None):
+        conn = http.client.HTTPConnection(*server.server_address, timeout=25)
+        try:
+            conn.request("GET" if body is None else "POST",
+                "/api/chat/managed-subscriptions" if body is None else "/api/chat/sessions",
+                None if body is None else json.dumps(body), headers={"Content-Type": "application/json"})
+            result = conn.getresponse()
+            return result.status, json.loads(result.read())
+        finally:
+            conn.close()
+
+    try:
+        before = capture.read_bytes()
+        assert request() == (200, {"ok": True, "slots": ["approved"]})
+        args = {"goal_id": actor["goal_id"], "managed_agent_id": actor["agent_id"], "mode": "new",
+                "agent_id": "codex", "subscription_slot": "approved", "agent_model_id": "example",
+                "agent_reasoning_effort": "high"}
+        for fields in ({"subscription_slot": None}, {"subscription_slot": "../wrong"}, {"agent_id": "other"},
+                       {"mode": "resume_latest"}, {"managed_agent_id": None}, {"subscription_slot": "offline"}):
+            code, result = request({**args, **fields})
+            assert 400 <= code < 500 and "synthetic-private-detail" not in json.dumps(result)
+        assert capture.read_bytes() == before
+        code, data = request(args)
+        assert code == 201, data
+        sid = data["session_id"]
+        assert sid != other["session_id"] and not data["resumed"]
+        assert data["session"]["subscription_slot"] == "approved"
+        assert reference not in json.dumps(data) and "synthetic-proof" not in json.dumps(data)
+        saved = store.load_session(sid)
+        assert saved["managed_subscription"] == {"slot": "approved", "account_ref": reference}
+        assert "synthetic-proof" not in json.dumps(saved)
+        with pytest.raises(ValueError):
+            store.update_session(sid, managed_subscription=None)
+        with pytest.raises(ValueError):
+            store.update_session(sid, agent_id="other")
+        assert "managed_subscription" not in store.load_session(other["session_id"])
+        controller.adapters.pop(sid).close_session()
+        turn, created = original.submit(sid, agent_id=actor["agent_id"], operation_id="automatic", todo_id=todo_id)
+        completed = finish(controller, turn)
+        assert created and completed["status"] == "completed", completed.get("error_code")
+        assert completed["response"]["native_loopx"]["status"] == "committed"
+        assert ("approved", reference) in calls
+        observed = [json.loads(line)["method"] for line in capture.read_bytes()[len(before):].splitlines()]
+        assert observed.count("account/login/start") == 2
+        assert observed.count("thread/start") == observed.count("thread/resume") == observed.count("turn/start") == 1
+        active[0] = "b" * 64
+        with pytest.raises(CodexChatAgentError):
+            controller._ensure_adapter(saved, work_dir=Path(saved["managed_workspace_path"]), objective="Resume")
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+@pytest.mark.parametrize("fault", ["custom", "alias", "persistent", "alternate", "logged_in", "missing", "effort"])
+def test_subscription_rejects_inherited_routes_and_unsupported_models_before_thread_or_turn(fault):
+    config = {"config": {"model_provider": "openai", "cli_auth_credentials_store": "ephemeral"}, "layers": []}
+    if fault == "custom":
+        config["layers"].append({"config": {"openai_base_url": "https://example.invalid"}})
+    if fault == "alias":
+        config["layers"].append({"config": {"model_providers": {"openai": {}}}})
+    if fault == "persistent":
+        config["config"]["cli_auth_credentials_store"] = "file"
+    if fault == "alternate":
+        config["config"]["chatgpt_base_url"] = "https://example.invalid"
+    seen = []
+
+    def rpc(method, params, *, request_id):
+        seen.append(method)
+        if method == "account/read":
+            return {"account": {"type": "chatgpt"} if fault == "logged_in" or request_id == 42 else None}
+        if method == "account/login/start":
+            return {"type": "chatgptAuthTokens"}
+        if method == "model/list":
+            return {"data": [] if fault == "missing" else [{"id": "example", "supportedReasoningEfforts": []}]}
+        pytest.fail("unqualified invocation")
+
+    session = SimpleNamespace(_request=rpc, _runtime_error=ValueError)
+    with pytest.raises(CodexChatAgentError, match="subscription"):
+        pins.authenticate(session, SimpleNamespace(read=lambda: {}), config, "example", "high")
+    if fault not in ("missing", "effort"):
+        assert "account/login/start" not in seen
