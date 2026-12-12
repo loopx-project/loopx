@@ -1397,6 +1397,23 @@ test("empty runnable advancement frontier rejects prose-only fresh_vision_path_o
     stride_decision: strideDecision(),
   };
 
+  const full = proseOnlyVision.stride_decision;
+  const compact = {
+    ...full, schema_version: "stride_decision_v3",
+    axes: Object.fromEntries(Object.entries(full.axes).map(([key, axis]) => [key, axis.plan])),
+    next_probe: {scope: full.next_probe.scope, minimum_evidence: full.next_probe.minimum_evidence},
+  };
+  for (const open of [0, 1]) {
+    const review = projectReplanSemantics({
+      operation: "qualify", obligation: periodicObligation,
+      agent_vision: {...proseOnlyVision, stride_decision: compact},
+      open_runnable_advancement_count: open,
+    });
+    assert.equal(review.accepted, open === 1);
+    if (!open) assert.equal(review.reason_code, "replan_empty_frontier_requires_actionable_transition");
+    else assert.deepEqual(review.satisfying_outcomes, ["fresh_vision_path_outcome"]);
+  }
+
   // The periodic/long-chain retain exit cannot be widened by adding
   // another review trigger. Bounded reviews have their own discharge rules.
   for (const [kinds, outcome, accepted] of [
