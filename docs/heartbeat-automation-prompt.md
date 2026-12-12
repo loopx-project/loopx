@@ -742,7 +742,9 @@ retain its identity, and read back its prompt/status. Otherwise call it only whe
 RRULE update, run `loopx` with
 `scheduler_hint.app_automation.ack_hint.cli_args`; current payloads use
 `quota scheduler-ack-current` so LoopX re-reads the latest hint and owns the
-progression/reset state. The ACK settles that RRULE. Its
+progression/reset state. Pass `cli_args` as an argument array; a host that only
+accepts a command string must shell-quote every element, because the RRULE
+contains `;`. The ACK settles that RRULE. Its
 `post_ack_contract.owner=host` scopes the wait to the next scheduling decision.
 Follow the original Turn contract for work and settlement still due. An immediate
 final guard may verify the same target without advancing the poll clock.
