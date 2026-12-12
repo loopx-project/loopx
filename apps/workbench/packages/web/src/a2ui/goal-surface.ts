@@ -1113,12 +1113,12 @@ export function parseStitchLoop(raw: unknown): StitchLoop | null {
 /** The loops the daemon lists, the one changed last first: that is the one a Goal's surface is about. */
 export function parseStitchLoops(payload: unknown, goalId?: string | null): StitchLoop[] {
   if (!isRecord(payload) || payload.ok === false || !Array.isArray(payload.loops)) {
-    throw new Error('the hub did not send a Stitch Loop list');
+    throw new Error('the hub did not send a loop list');
   }
   const loops: StitchLoop[] = [];
   for (const row of payload.loops) {
     const loop = parseStitchLoop(row);
-    if (!loop) throw new Error('the hub sent an invalid Stitch Loop');
+    if (!loop) throw new Error('the hub sent an invalid loop');
     if (!goalId || loop.goalId === goalId) loops.push(loop);
   }
   return loops.sort((a, b) => stamp(b.updatedAt) - stamp(a.updatedAt));

@@ -91,7 +91,7 @@ function parseStage(raw: unknown, required = false): GoalSurfaceStage | null {
 }
 
 function requireLoopService(loops: ProductLoopsService | undefined): ProductLoopsService {
-  if (!loops) throw new HttpError(503, 'Stitch loop service is unavailable on this daemon');
+  if (!loops) throw new HttpError(503, 'Loop service is unavailable on this daemon');
   return loops;
 }
 
@@ -103,7 +103,7 @@ function requireGoalLoop(loops: ProductLoopsService, goalId: string, loopId?: un
     return loop;
   }
   const loop = loops.latestLoopForGoal(goalId);
-  if (!loop) throw new HttpError(409, 'No stitch loop is attached to this Goal');
+  if (!loop) throw new HttpError(409, 'No loop is attached to this Goal');
   return loop;
 }
 
@@ -145,7 +145,7 @@ function parseStitchLoopPath(path: string): LoopPath | null {
       action: parts[3] as NonNullable<LoopPath['action']>,
     };
   }
-  throw new HttpError(404, 'Unknown stitch-loop route');
+  throw new HttpError(404, 'Unknown loop route');
 }
 
 export function createStitchLoopRouter(deps: StitchLoopRouterDeps) {
@@ -428,7 +428,7 @@ export function createStitchLoopRouter(deps: StitchLoopRouterDeps) {
       deps.sendJson(res, 200, { ok: true, loop: updated, activeCycle: updated.cycle });
       return;
     }
-    throw new HttpError(404, 'Unknown stitch-loop action');
+    throw new HttpError(404, 'Unknown loop action');
   }
 
   async function handleMcp(

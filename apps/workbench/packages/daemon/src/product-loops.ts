@@ -1380,7 +1380,7 @@ export class ProductLoopsService {
       .join('\n') || '- None';
     const lessons = loop.memory.slice(0, 5).map(entry => `- [${entry.verdict}] ${entry.lesson}`).join('\n');
     return [
-      `Open Stitch Loop sandbox build for "${loop.name}" (${loop.template}).`,
+      `Open Goal loop sandbox build for "${loop.name}" (${loop.template}).`,
       `Native Goal: ${loop.goalId ?? 'unattached'}.`,
       `Target metric: ${loop.metric.label}; current ${loop.metric.currentValue ?? 'unknown'}${loop.metric.unit}; target ${loop.metric.targetValue ?? 'unknown'}${loop.metric.unit}.`,
       `Selected solution: ${solution.title}`,

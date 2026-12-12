@@ -176,7 +176,7 @@ export function createStitchToolBridge(deps: StitchToolBridgeDeps) {
     if (!goalId) throw new HttpError(400, 'loopId or goalId is required');
     const loops = deps.loops.listLoops({ goalId }).sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt));
     const loop = loops[0];
-    if (!loop) throw new HttpError(404, `No stitch loop attached to Goal ${goalId}`);
+    if (!loop) throw new HttpError(404, `No loop attached to Goal ${goalId}`);
     return loop;
   }
 
