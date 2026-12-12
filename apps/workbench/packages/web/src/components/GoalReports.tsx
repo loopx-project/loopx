@@ -2,8 +2,10 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import Markdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import { formatDateTime, t } from '../i18n';
+import { ReportSchedule } from './ReportSchedule';
 import { downloadBlob } from '../images';
 import { ActionError } from '../loopx/actions';
+import { getLoopxHostId } from '../loopx/host-url';
 import { goalOverviewHash } from '../loopx/goal-navigation';
 import {
   buildReportRevisionNote,
@@ -40,6 +42,7 @@ export function GoalReports({
   token,
   goalId,
   readOnly = false,
+  machineAvailable = true,
   availableAgents = [],
   initialReportId = null,
   onSelectReport,
@@ -48,6 +51,7 @@ export function GoalReports({
   token: string | undefined;
   goalId: string;
   readOnly?: boolean;
+  machineAvailable?: boolean;
   availableAgents?: readonly string[];
   initialReportId?: string | null;
   onSelectReport?: (todoId: string | null) => void;
@@ -72,12 +76,17 @@ export function GoalReports({
   const activeDraftKey = detail ? reportDraftKey(goalId, detail.row) : null;
   const feedback = activeDraftKey ? (feedbackByKey[activeDraftKey] ?? '') : '';
 
+  const hostId = getLoopxHostId();
+  const [reload, setReload] = useState(0);
+  const selectionCallback = useRef(onSelectReport);
+  selectionCallback.current = onSelectReport;
   const generation = useRef(0);
   const autoOpenedId = useRef<string | null>(null);
 
   const openReport = useCallback(async (row: ReportReviewRow, isCurrent?: () => boolean) => {
     const tokenGen = ++generation.current;
-    const stillCurrent = isCurrent ?? (() => tokenGen === generation.current);
+    const stillCurrent = () => tokenGen === generation.current && getLoopxHostId() === hostId
+      && machineAvailable && (!isCurrent || isCurrent());
     setBusy(true);
     setError(null);
     setDownloadError(false);
@@ -116,7 +125,7 @@ export function GoalReports({
       // Local passive session marker only; reading never calls Core mutation.
       const viewedKey = reportDraftKey(goalId, read.row);
       setViewedIds(prev => (prev[viewedKey] ? prev : { ...prev, [viewedKey]: true }));
-      onSelectReport?.(row.todoId);
+      if (!isCurrent) selectionCallback.current?.(row.todoId);
     } catch (cause) {
       if (!stillCurrent()) return;
       const msg = cause instanceof ActionError && cause.status === 409
@@ -126,11 +135,11 @@ export function GoalReports({
     } finally {
       if (stillCurrent()) setBusy(false);
     }
-  }, [token, goalId, onSelectReport]);
+  }, [token, goalId, hostId, machineAvailable]);
 
-  const loadList = useCallback(async (cursor?: string, append = false) => {
+  const loadList = useCallback(async (cursor?: string, append = false, keepBusy = false) => {
     const tokenGen = ++generation.current;
-    const stillCurrent = () => tokenGen === generation.current;
+    const stillCurrent = () => tokenGen === generation.current && getLoopxHostId() === hostId && machineAvailable;
     setBusy(true);
     setError(null);
     if (!append) setDetail(null);
@@ -149,9 +158,9 @@ export function GoalReports({
       setError(`${t('loopx.reports.loadFailed')} ${cause instanceof Error ? cause.message : String(cause)}`);
       return undefined;
     } finally {
-      if (stillCurrent()) setBusy(false);
+      if (stillCurrent() && !keepBusy) setBusy(false);
     }
-  }, [token, goalId]);
+  }, [token, goalId, hostId, machineAvailable]);
 
   useEffect(() => {
     autoOpenedId.current = null;
@@ -159,42 +168,59 @@ export function GoalReports({
     setDetail(null);
     setDownloadError(false);
     setActionError(null);
+    setPreviewUrl(null);
+    setError(null);
+    if (!machineAvailable) {
+      generation.current++;
+      setBusy(false);
+      setError(t('loopx.reports.machineUnavailable'));
+      return;
+    }
     let active = true;
     void (async () => {
-      const first = await loadList();
-      if (!active || !first || !first.available || !initialReportId) return;
-      let match = first.items.find(item => item.todoId === initialReportId);
-      let cursor = first.nextCursor;
-      while (!match && cursor && active) {
-        const more = await loadList(cursor, true);
-        if (!active || !more) break;
-        match = more.items.find(item => item.todoId === initialReportId);
-        cursor = more.nextCursor;
-      }
-      if (active && match && autoOpenedId.current !== initialReportId) {
-        autoOpenedId.current = initialReportId;
-        await openReport(match, () => active);
+      try {
+        const first = await loadList(undefined, false, Boolean(initialReportId));
+        if (!active || !first || !first.available || !initialReportId) return;
+        let match = first.items.find(item => item.todoId === initialReportId);
+        let cursor = first.nextCursor;
+        while (!match && cursor && active) {
+          const more = await loadList(cursor, true, true);
+          if (!active || !more || !more.available) return;
+          match = more.items.find(item => item.todoId === initialReportId);
+          cursor = more.nextCursor;
+        }
+        if (active && match && autoOpenedId.current !== initialReportId) {
+          autoOpenedId.current = initialReportId;
+          await openReport(match, () => active);
+        } else if (active && getLoopxHostId() === hostId) {
+          setError(t('loopx.reports.linkUnavailable'));
+        }
+      } finally {
+        if (active && getLoopxHostId() === hostId) setBusy(false);
       }
     })();
     return () => {
       active = false;
       generation.current++;
     };
-  }, [goalId, initialReportId, loadList, openReport]);
+  }, [goalId, initialReportId, hostId, machineAvailable, reload, loadList, openReport]);
 
   useEffect(() => {
     setFeedbackByKey({});
     setViewedIds({});
-  }, [goalId]);
+  }, [goalId, hostId]);
 
   const closeReader = () => {
+    generation.current++;
+    setBusy(false);
+    setError(null);
     setDownloadError(false);
     autoOpenedId.current = null;
     setDetail(null);
     setPreviewUrl(null);
     setPreviewFallbackNotice(false);
     setActionError(null);
-    onSelectReport?.(null);
+    selectionCallback.current?.(null);
   };
 
   const copyWorkbenchLink = async (todoId: string) => {
@@ -289,13 +315,18 @@ export function GoalReports({
     <div className="goal-reports" data-goal-reports={goalId} aria-busy={busy || actionBusy}>
       <div className="goal-acceptance-head">
         <h2>{t('loopx.reports.title')}</h2>
-        <button type="button" className="ghost" disabled={busy || actionBusy} onClick={() => void loadList()}>
+        <button type="button" className="ghost" disabled={busy || actionBusy || !machineAvailable} onClick={() => { setBusy(true); setReload(value => value + 1); }}>
           {t('loopx.reports.refresh')}
         </button>
       </div>
 
+      <ReportSchedule key={`${goalId}:${token ?? ""}`} token={token} goalId={goalId} readOnly={readOnly} machineAvailable={machineAvailable} />
+
       {busy && !detail ? <p role="status" className="goal-acceptance-note">{t('loopx.reports.loading')}</p> : null}
       {error ? <p role="alert" className="goal-failure">{error}</p> : null}
+      {initialReportId && !detail && !busy ? (
+        <button type="button" className="ghost" onClick={closeReader}>{t('loopx.reports.back')}</button>
+      ) : null}
 
       {page && !page.available ? (
         <p className="goal-empty" role="status">{t('loopx.reports.authorityUnavailable')}</p>
@@ -461,7 +492,7 @@ export function GoalReports({
             </div>
           ) : null}
         </div>
-      ) : page?.available ? (
+      ) : page?.available && !initialReportId ? (
         <>
           {!busy && !page.items.length ? (
             <p className="goal-empty">{page.nextCursor ? t('loopx.reports.emptyPage') : t('loopx.reports.empty')}</p>

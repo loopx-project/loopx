@@ -33,6 +33,7 @@ from ..control_plane.turn_driver.native_context_profile import (
     NATIVE_CONTEXT_PAGE_OUTPUT_BYTES,
     native_context_page_budget,
 )
+from ..control_plane.turn_driver.native_selection_layout import selection_prefix_has_pointers
 
 
 def _capture_selection_transport_template(payload: dict[str, Any], args: argparse.Namespace, *,
@@ -192,29 +193,14 @@ def _page_output_size(page: dict[str, Any]) -> int:
     return len(json.dumps(page, ensure_ascii=False, separators=(",", ":")).encode("utf-8")) + len(os.linesep)
 
 
-def _contains_complete_selection_rows(content: str, required: set[str]) -> bool:
-    # A page can end inside a row. Decode top-level rows from the complete
-    # prefix so quoted or nested detail cannot stand in for delivered evidence.
-    header = '{"schema_version":"context_capture_selection_v1","selections":['
-    if not content.startswith(header):
-        return False
-    decoder = json.JSONDecoder()
-    missing = set(required)
-    offset = len(header)
-    while offset < len(content):
-        try:
-            row, offset = decoder.raw_decode(content, offset)
-        except json.JSONDecodeError:
-            return False
-        if not isinstance(row, dict) or not isinstance(row.get("pointer"), str):
-            return False
-        missing.discard(row["pointer"])
-        if not missing:
-            return True
-        if content[offset:offset + 1] != ",":
-            return False
-        offset += 1
-    return False
+_MIN_CONTEXT_READ_OUTPUT_BYTES = _page_output_size({"ok": False})
+
+
+def _fit_context_read_failure(limit: int, *frames: dict[str, Any]) -> dict[str, Any]:
+    for frame in frames:
+        if _page_output_size(frame) <= limit:
+            return frame
+    return {"ok": False}
 
 
 def _selected_probe_instruction(capture: dict[str, Any],
@@ -240,7 +226,7 @@ def _with_next_probe_instruction(page: dict[str, Any], probe: tuple[set[str], st
     if probe is None:
         return page
     required, text = probe
-    if not _contains_complete_selection_rows(page["content"], required):
+    if not selection_prefix_has_pointers(page["content"], required):
         return page
     opening = {**page, "next_probe_instruction": text}
     opening_size = _page_output_size(opening)
@@ -255,7 +241,7 @@ def _with_next_probe_instruction(page: dict[str, Any], probe: tuple[set[str], st
             shorter = fit(output_limit - reserved)
         except ValueError:
             return page
-        if _contains_complete_selection_rows(shorter["content"], required):
+        if selection_prefix_has_pointers(shorter["content"], required):
             return {**shorter, "next_probe_instruction": text}
     return page
 
@@ -400,12 +386,9 @@ def _selection_refusal(payload: dict[str, Any], rejection: dict[str, Any], *,
                 page_bytes=page_bytes, max_page_output_bytes=recovery_limit, reader_argv=route)
     except (OSError, ValueError, EffectRuntimeRemoteError, EffectRuntimeStartupError):
         pass  # Read-only captures can still use the explicit parent if it fits.
-    for result in ({**failure, "recovery_command": command}, {**diagnostic, "recovery_command": command},
-                   {**diagnostic, "reason": "Increase the output limit and retry this read on the same capture."},
-                   diagnostic):
-        if _page_output_size(result) <= limit:
-            return result
-    return {"ok": False}
+    return _fit_context_read_failure(limit, {**failure, "recovery_command": command},
+        {**diagnostic, "recovery_command": command},
+        {**diagnostic, "reason": "Increase the output limit and retry this read on the same capture."}, diagnostic)
 
 
 def read_context_capture(args: argparse.Namespace, *, presentation: dict[str, Any] | None = None,
@@ -559,13 +542,13 @@ def read_context_capture(args: argparse.Namespace, *, presentation: dict[str, An
                     "recovery": ("Use recovery_command to read the original capture from offset zero; "
                         if initial_read else "Use recovery_command to restart the original selected read from offset zero; ")
                     + "this read performs no guard, admission or spend."}
-            except EffectRuntimeStartupError:
+            except EffectRuntimeStartupError as startup_error:
                 # Retry the verified source, even if the native session later
                 # points to another capture. Pinned references own their scope.
                 unpinned = pinned_selection is None
                 compact = bound_route is not None
-                runtime_retry_command = context_capture_read_command(
-                    path, digest, offset=offset,
+                retry_options: dict[str, Any] = dict(
+                    offset=offset,
                     page_bytes=args.page_bytes if compact else size,
                     max_page_output_bytes=getattr(args, "max_page_output_bytes", None) if compact else output_limit,
                     select=selectors if unpinned else None,
@@ -575,6 +558,21 @@ def read_context_capture(args: argparse.Namespace, *, presentation: dict[str, An
                     initial_read=initial_read if unpinned else False,
                     reference_file=reference_file, reader_argv=reader_argv, compact=compact,
                 )
+                runtime_retry_command = context_capture_read_command(path, digest, **retry_options)
+                if context_dir and output_limit is not None and _page_output_size({
+                    "ok": False, "schema_version": "context_capture_page_v1",
+                    "diagnostic_code": startup_error.diagnostic_code, "recovery_command": runtime_retry_command,
+                }) > output_limit:
+                    from ..control_plane.turn_driver.codex_context import write_codex_context_retry_reference
+
+                    try:
+                        route = validate_context_reader_route(reader_argv or current_loopx_cli_argv())
+                        retry_reference = write_codex_context_retry_reference(context_dir, path, digest, route)
+                        runtime_retry_command = context_capture_read_command(path, digest, **{
+                            **retry_options, "reference_file": retry_reference, "reader_argv": route, "compact": True,
+                        })
+                    except (OSError, ValueError):
+                        pass  # The verified original may only be accessible through an already pinned route.
                 raise
             if rejection := plan.get("rejected_selection"):
                 # TS alone resolves the nearest container. Reuse the original
@@ -647,6 +645,17 @@ def read_context_capture(args: argparse.Namespace, *, presentation: dict[str, An
                 "no guard, admission or spend was performed.")
         if runtime_retry_command is not None:
             result["recovery_command"] = runtime_retry_command
+            if output_limit is not None:
+                diagnostic = {key: result[key] for key in ("ok", "schema_version", "diagnostic_code")}
+                retry = {**diagnostic, "recovery_command": runtime_retry_command}
+                recovery = (
+                    "Restore the runtime and use an already pinned original reference; session lookup may advance."
+                    if context_dir else
+                    "Restore the runtime, then retry the same capture, selection and offset."
+                )
+                return _fit_context_read_failure(output_limit, result, {**retry, "reason": result["reason"]}, retry,
+                    {**diagnostic, "reason": result["reason"], "recovery": recovery},
+                    {**diagnostic, "recovery": recovery}, diagnostic)
         if isinstance(exc, EffectRuntimeRemoteError):
             result["error_kind"] = exc.error_kind
             if exc.error_kind == "request_rejected":

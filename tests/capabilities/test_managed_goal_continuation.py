@@ -275,3 +275,400 @@ def test_real_quota_advances_independent_todo_when_selected_todo_retained(
     second_result = continuation.advance_idle_session(service, monitor, employee_actor)
     assert second_result is None
     assert len(submitted) == 1
+
+
+def test_acquire_steward_task_lease_recovers_from_historical_identity_mismatch(monkeypatch):
+    import pytest
+
+    from loopx.capabilities.native_chat import steward_commands
+
+    acquire_keys: list[str] = []
+
+    def fake_native_command(_controller, argv, **_kwargs):
+        if argv[:2] == ["task-lease", "inspect"]:
+            return {
+                "ok": True,
+                "active": False,
+                "lease": {
+                    "version": 14,
+                    "idempotency_key": "managed-session.other-turn-in-between",
+                    "owner": "worker",
+                },
+            }
+        assert argv[:2] == ["task-lease", "acquire"]
+        key = argv[argv.index("--idempotency-key") + 1]
+        acquire_keys.append(key)
+        if key == "managed-session.advancement.abc":
+            raise steward_commands.NativeStewardCommandError(
+                {
+                    "ok": False,
+                    "error_code": "coordination_operation_identity_mismatch",
+                    "error": "operation id already names a different coordination request",
+                }
+            )
+        return {"ok": True, "lease": {"version": 15, "idempotency_key": key, "owner": "worker"}}
+
+    monkeypatch.setattr(steward_commands, "native_command", fake_native_command)
+    request = {
+        "actor": {"goal_id": "g1", "agent_id": "worker"},
+        "todo_id": "todo_1",
+        "turn_instance_id": "managed-session.advancement.abc",
+    }
+    lease = steward_commands.acquire_steward_task_lease(
+        Mock(),
+        request,
+        "turn-99",
+        recovery=False,
+        admission_retry=False,
+        claim_args=None,
+    )
+    assert acquire_keys == [
+        "managed-session.advancement.abc",
+        "managed-session.advancement.abc.admission-retry.turn-99",
+    ]
+    assert lease["version"] == 15
+
+    active_keys: list[str] = []
+
+    def fake_active_command(_controller, argv, **_kwargs):
+        if argv[:2] == ["task-lease", "inspect"]:
+            return {"ok": True, "active": True, "lease": {"version": 15, "idempotency_key": "other", "owner": "peer"}}
+        active_keys.append(argv[argv.index("--idempotency-key") + 1])
+        raise steward_commands.NativeStewardCommandError(
+            {"ok": False, "error_code": "coordination_operation_identity_mismatch", "error": "mismatch"}
+        )
+
+    monkeypatch.setattr(steward_commands, "native_command", fake_active_command)
+    with pytest.raises(steward_commands.NativeStewardCommandError):
+        steward_commands.acquire_steward_task_lease(
+            Mock(),
+            request,
+            "turn-100",
+            recovery=False,
+            admission_retry=False,
+            claim_args=None,
+        )
+    assert active_keys == ["managed-session.advancement.abc"]
+
+
+def _qualified_progress_execution(
+    *,
+    goal_id: str = "g1",
+    agent_id: str = "worker",
+    todo_id: str = "todo_1",
+    turn_key: str = "sha256:" + "a" * 64,
+    effect_id: str = "eff_1",
+    result_kind: str = "validated_progress",
+    replayed: bool = False,
+    include_settlement: bool = True,
+    scheduler_completed: bool = True,
+) -> dict[str, object]:
+    effects = (
+        {"host_invoked": False, "state_written": False, "quota_spent": False}
+        if replayed
+        else {"host_invoked": True, "state_written": True, "quota_spent": True}
+    )
+    payload: dict[str, object] = {
+        "schema_version": "loopx_turn_execution_v0",
+        "status": "committed",
+        "result_kind": result_kind,
+        "dry_run": False,
+        "replayed": replayed,
+        "quota_slot_spend_count": 1,
+        "effects": effects,
+        "scheduler": {"completed": scheduler_completed},
+        "receipt": {
+            "schema_version": "loopx_turn_receipt_validation_v0",
+            "ok": True,
+            "status": "committed",
+            "result_kind": result_kind,
+            "turn_key": turn_key,
+            "settlement_effect_id": effect_id,
+            "lineage": {
+                "goal_id": goal_id,
+                "agent_id": agent_id,
+                "todo_id": todo_id,
+            },
+        },
+    }
+    if include_settlement:
+        payload["settlement_result"] = {
+            "ok": True,
+            "receipts": [
+                {"step_kind": "validation", "effect_id": effect_id, "status": "committed"},
+                {"step_kind": "durable_writeback", "effect_id": effect_id, "status": "committed"},
+                {"step_kind": "quota_spend", "effect_id": effect_id, "status": "committed"},
+            ]
+        }
+    return payload
+
+
+def test_managed_continuation_delegates_validated_progress_chain_to_loop_controller():
+    from loopx.capabilities.native_chat.steward_monitor_turns import advancement_turn_id
+    from loopx.capabilities.native_chat.steward_turn_common import native_steward_client_id
+    from loopx.control_plane.turn_driver.loop_controller import (
+        resolve_validated_progress_continuation_step,
+    )
+
+    actor = {"goal_id": "g1", "agent_id": "worker", "session_id": "s1"}
+    todo = {"todo_id": "todo_1", "updated_at": "2026-01-01T00:00:00Z"}
+    base = advancement_turn_id(todo)
+    turns: dict[str, dict[str, object]] = {}
+
+    class _Store:
+        def turn_for_client(self, _sid, client_id):
+            return turns.get(client_id)
+
+    store = _Store()
+
+    # Initial attempt before any recorded Turn uses base operation id.
+    assert continuation._resolve_managed_advancement_operation_id(store, actor, todo, max_turns=3) == base
+
+    # After a TS-qualified committed validated_progress Turn, advances to .progress.1.
+    turns[native_steward_client_id(actor, base)] = {
+        "status": "completed",
+        "response": {"native_loopx": _qualified_progress_execution(turn_key="sha256:" + "1" * 64, effect_id="eff_1")},
+    }
+    assert continuation._resolve_managed_advancement_operation_id(store, actor, todo, max_turns=3) == f"{base}.progress.1"
+
+    # Replay-settled committed validated_progress Turn is also qualified by loop_controller.ts.
+    turns[native_steward_client_id(actor, f"{base}.progress.1")] = {
+        "status": "completed",
+        "response": {
+            "native_loopx": _qualified_progress_execution(
+                turn_key="sha256:" + "2" * 64, effect_id="eff_2", replayed=True
+            )
+        },
+    }
+    assert continuation._resolve_managed_advancement_operation_id(store, actor, todo, max_turns=3) == f"{base}.progress.2"
+
+    # Reaching bounded max_turns stops cleanly (fail-closed).
+    turns[native_steward_client_id(actor, f"{base}.progress.2")] = {
+        "status": "completed",
+        "response": {"native_loopx": _qualified_progress_execution(turn_key="sha256:" + "3" * 64, effect_id="eff_3")},
+    }
+    assert continuation._resolve_managed_advancement_operation_id(store, actor, todo, max_turns=3) is None
+
+    # Direct control-plane helper enforces TS qualifyExecution invariants (fail-closed).
+    lineage = {"goal_id": "g1", "agent_id": "worker", "todo_id": "todo_1"}
+    assert (
+        resolve_validated_progress_continuation_step(
+            prior_executions=[_qualified_progress_execution(include_settlement=False)],
+            lineage=lineage,
+            max_turns=3,
+        )
+        is None
+    )
+    assert (
+        resolve_validated_progress_continuation_step(
+            prior_executions=[_qualified_progress_execution(scheduler_completed=False)],
+            lineage=lineage,
+            max_turns=3,
+        )
+        is None
+    )
+    assert (
+        resolve_validated_progress_continuation_step(
+            prior_executions=[_qualified_progress_execution(todo_id="todo_other")],
+            lineage=lineage,
+            max_turns=3,
+        )
+        is None
+    )
+    assert (
+        resolve_validated_progress_continuation_step(
+            prior_executions=[_qualified_progress_execution(result_kind="wait")],
+            lineage=lineage,
+            max_turns=3,
+        )
+        is None
+    )
+
+    # Running turn in chain fails closed without launching a duplicate.
+    turns[native_steward_client_id(actor, f"{base}.progress.2")] = {"status": "running"}
+    assert continuation._resolve_managed_advancement_operation_id(store, actor, todo, max_turns=3) is None
+
+
+def test_resolve_validated_progress_continuation_resumes_retained_todo_after_settled_replan():
+    from loopx.control_plane.quota.turn_envelope import compose_turn_decision
+    from loopx.control_plane.turn_driver.loop_controller import (
+        resolve_validated_progress_continuation_step,
+    )
+
+    lineage = {"goal_id": "g1", "agent_id": "worker", "todo_id": "todo_1"}
+    progress_exec = _qualified_progress_execution(
+        turn_key="sha256:" + "1" * 64, effect_id="eff_1", result_kind="validated_progress",
+    )
+    settled_replan = _qualified_progress_execution(
+        turn_key="sha256:" + "2" * 64, effect_id="eff_2", result_kind="replan_required",
+    )
+    uncommitted_replan = _qualified_progress_execution(
+        turn_key="sha256:" + "3" * 64, effect_id="eff_3", result_kind="replan_required",
+    )
+    uncommitted_replan["status"] = "stopped"
+    uncommitted_replan["receipt"]["status"] = "stopped"
+
+    def _raw_decision(
+        *,
+        effective_action: str = "normal_run",
+        todo_id: str = "todo_1",
+        claimed_by: str = "worker",
+        decision: str = "run",
+        delivery_allowed: bool = True,
+        turn_binding_required: bool = False,
+    ) -> dict[str, object]:
+        return {
+            "ok": True,
+            "goal_id": "g1",
+            "agent_id": "worker",
+            "agent_identity": {"agent_id": "worker"},
+            "decision": decision,
+            "should_run": decision == "run",
+            "effective_action": effective_action,
+            "state": "eligible",
+            "recommended_action": "Advance.",
+            "selected_todo": {
+                "todo_id": todo_id,
+                "claimed_by": claimed_by,
+                "status": "open",
+                "task_class": "advancement_task",
+                "text": "Advance.",
+            },
+            "interaction_contract": {
+                "schema_version": "loopx_interaction_contract_v0",
+                "mode": effective_action,
+                "user_channel": {"action_required": False, "notify": "DONT_NOTIFY"},
+                "agent_channel": {
+                    "must_attempt": True,
+                    "delivery_allowed": delivery_allowed,
+                    "quiet_noop_allowed": False,
+                },
+                "cli_channel": {
+                    "spend_after_validation": True,
+                    "turn_binding_required": turn_binding_required,
+                },
+            },
+            "open_count": 0,
+            "action_required": False,
+        }
+
+    def _envelope(**kw: object) -> dict[str, object]:
+        return compose_turn_decision(_raw_decision(**kw))
+
+    # Committed replan_required resumes once canonical quota confirms normal_run for the same retained Todo.
+    live_raw = _raw_decision()
+    live_raw.pop("agent_id")
+    assert (
+        resolve_validated_progress_continuation_step(
+            prior_executions=[progress_exec, settled_replan],
+            lineage=lineage,
+            max_turns=3,
+            quota_decision=live_raw,
+        )
+        == 2
+    )
+    assert (
+        resolve_validated_progress_continuation_step(
+            prior_executions=[settled_replan],
+            lineage=lineage,
+            max_turns=3,
+            quota_decision=_envelope(),
+        )
+        == 1
+    )
+    # Without canonical quota confirmation, still fails closed.
+    assert (
+        resolve_validated_progress_continuation_step(
+            prior_executions=[progress_exec, settled_replan],
+            lineage=lineage,
+            max_turns=3,
+            quota_decision=None,
+        )
+        is None
+    )
+    # If replan is still open, fails closed.
+    assert (
+        resolve_validated_progress_continuation_step(
+            prior_executions=[progress_exec, settled_replan],
+            lineage=lineage,
+            max_turns=3,
+            quota_decision=_envelope(effective_action="autonomous_replan_required"),
+        )
+        is None
+    )
+    # If quota selected another Todo or another claim owner, fails closed.
+    assert (
+        resolve_validated_progress_continuation_step(
+            prior_executions=[progress_exec, settled_replan],
+            lineage=lineage,
+            max_turns=3,
+            quota_decision=_envelope(todo_id="todo_other"),
+        )
+        is None
+    )
+    assert (
+        resolve_validated_progress_continuation_step(
+            prior_executions=[progress_exec, settled_replan],
+            lineage=lineage,
+            max_turns=3,
+            quota_decision=_envelope(claimed_by="other_agent"),
+        )
+        is None
+    )
+    # Uncommitted replan_required fails closed.
+    assert (
+        resolve_validated_progress_continuation_step(
+            prior_executions=[progress_exec, uncommitted_replan],
+            lineage=lineage,
+            max_turns=3,
+            quota_decision=_envelope(),
+        )
+        is None
+    )
+    # Committed replan_required without durable settlement receipts fails closed in TS qualifyExecution.
+    unsettled_committed_replan = _qualified_progress_execution(
+        turn_key="sha256:" + "4" * 64,
+        effect_id="eff_4",
+        result_kind="replan_required",
+        include_settlement=False,
+    )
+    assert (
+        resolve_validated_progress_continuation_step(
+            prior_executions=[progress_exec, unsettled_committed_replan],
+            lineage=lineage,
+            max_turns=3,
+            quota_decision=_raw_decision(),
+        )
+        is None
+    )
+    # Fresh normal_run with delivery_allowed=False or turn_binding_required=True without host prep fails closed.
+    assert (
+        resolve_validated_progress_continuation_step(
+            prior_executions=[progress_exec, settled_replan],
+            lineage=lineage,
+            max_turns=3,
+            quota_decision=_raw_decision(delivery_allowed=False),
+            allow_host_execution_preparation=True,
+        )
+        is None
+    )
+    assert (
+        resolve_validated_progress_continuation_step(
+            prior_executions=[progress_exec, settled_replan],
+            lineage=lineage,
+            max_turns=3,
+            quota_decision=_raw_decision(turn_binding_required=True),
+            allow_host_execution_preparation=False,
+        )
+        is None
+    )
+    # BoundedTurnBudget cap still applies strictly across progress + settled replan turns.
+    assert (
+        resolve_validated_progress_continuation_step(
+            prior_executions=[progress_exec, settled_replan],
+            lineage=lineage,
+            max_turns=2,
+            quota_decision=_envelope(),
+        )
+        is None
+    )

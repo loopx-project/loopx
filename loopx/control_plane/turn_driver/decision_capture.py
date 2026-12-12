@@ -10,6 +10,7 @@ from pathlib import Path
 import socket
 import stat
 import tempfile
+from typing import Any
 
 from ...hosts.capabilities import host_supports_capability
 from ..content_digest import BARE_SHA256_PATTERN
@@ -171,6 +172,16 @@ def read_turn_observation_text(path: Path) -> str:
 
 
 @dataclass(frozen=True)
+class LocalChatHostRunner:
+    """An in-process managed chat whose native client can read local capture files."""
+
+    run: Callable[[Mapping[str, Any]], dict[str, Any]]
+
+    def __call__(self, request: Mapping[str, Any]) -> dict[str, Any]:
+        return self.run(request)
+
+
+@dataclass(frozen=True)
 class StagedTurnDecisionCapture:
     """Validated private IO, published only after the native start is admitted."""
 
@@ -206,6 +217,7 @@ class StagedTurnDecisionCapture:
 
 def stage_turn_decision_capture(
     plan: PayloadView, *, journal_path: Path, decision: PayloadView | None, existing_journal: bool,
+    local_capture_reader: bool = False,
 ) -> StagedTurnDecisionCapture:
     """Validate under the journal lock before admission, without publishing IO.
 
@@ -229,14 +241,15 @@ def stage_turn_decision_capture(
     host = plan.get("host")
     host_kind = host.get("kind") if isinstance(host, Mapping) else None
     reader_admitted = current and (
-        host_kind == "generic-cli"
-        or (isinstance(host_kind, str) and host_kind in ("codex-cli", "codex-app-server")
+        local_capture_reader or host_kind == "generic-cli"
+        or host_kind in ("oar", "ark-managed-agent")
+        or (isinstance(host_kind, str) and host_kind in ("codex-cli", "codex-app-server", "dsh")
             and host_supports_capability(host_kind, "local_file_pointer_read"))
     )
     expected_byte_digest: str | None = None
     text = read_turn_observation_text(path) if existed else None
     if text is not None:
-        if reader_admitted and isinstance(capture, Mapping) and "sha256" in capture:
+        if current and isinstance(capture, Mapping) and "sha256" in capture:
             raw_digest = capture["sha256"]
             if (not isinstance(raw_digest, str)
                     or hashlib.sha256(text.encode("utf-8")).hexdigest() != raw_digest):

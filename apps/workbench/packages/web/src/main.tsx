@@ -1,15 +1,17 @@
 import './storage-migration';
-import { StrictMode, useState } from 'react';
+import { StrictMode, useEffect, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { App, type AppStart } from './App';
 import { loadToken, saveToken } from './api';
 import { loadHost, saveHost } from './hosts';
+import { captureLinkToken } from './link-auth';
 import { localeTag } from './i18n';
 import 'katex/dist/katex.min.css';
 import './styles.css';
 import './liquid-glass.css';
 import './markdown-html.css';
 import './workbench-surface.css';
+import './components/goal-surface.css';
 
 // The language was settled when the i18n module loaded; the page says so for fonts, screen readers and spell check.
 document.documentElement.lang = localeTag();
@@ -23,6 +25,18 @@ function Root() {
   const [token, setToken] = useState(loadToken);
   // Set when the app starts over on the demo with the connect dialog open, and why.
   const [connect, setConnect] = useState<{ reason?: string } | undefined>();
+  useEffect(() => {
+    const onHash = () => {
+      if (captureLinkToken() !== 'kept') return;
+      const next = loadToken();
+      if (!next) return;
+      setToken(next);
+      setConnect(undefined);
+      setAt({ hostId: loadHost() });
+    };
+    window.addEventListener('hashchange', onHash);
+    return () => window.removeEventListener('hashchange', onHash);
+  }, []);
   // Without a token there is only the demo, which is no machine.
   const hostId = token ? at.hostId : null;
   return (

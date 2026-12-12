@@ -25,6 +25,8 @@ from typing import Any
 
 import pytest
 
+from loopx.chat_action_store import ChatActionStore
+from loopx.chat_actions import ChatActionService
 from loopx.control_plane.coordination.local_authority import (
     LocalCoordinationAuthorityRejection,
     read_canonical_todos_if_promoted,
@@ -33,11 +35,13 @@ from loopx.control_plane.coordination.runtime_shadow import (
     build_todo_runtime_shadow_projection,
 )
 from loopx.control_plane.effect_runtime import restart_effect_runtime
+from loopx.control_plane.goals.acceptance import inspect_goal_acceptance
 from loopx.control_plane.quota.turn_envelope import (
     build_semantic_unit_fold_swap,
     plan_next_turn_semantic_unit_fold_projection,
     record_semantic_unit_anchor,
 )
+from loopx.control_plane.testing.canary_harness import run_json_cli_result
 from loopx.control_plane.todos.contract import format_todo_metadata_line
 from loopx.control_plane.todos.text import normalize_new_todo
 from loopx.control_plane.turn_driver import load_turn_journal, turn_journal_path
@@ -66,7 +70,6 @@ from tests.test_loopx_turn_codex_cli import _fake_codex
 from tests.test_loopx_turn_driver import _write_live_fixture
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-VERIFIED_CLOSE_MODULE = REPO_ROOT / "tests/control_plane_ts/fixtures/verifier_hook_contract.ts"
 
 
 @pytest.fixture(autouse=True)
@@ -155,6 +158,101 @@ def _canonical_records(registry: Path) -> dict[str, dict[str, Any]]:
         item["todo_id"]: item
         for item in list_goal_todos(registry_path=registry, goal_id="goal-verify")["todos"]
     }
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_verify_tree_metric_evidence_requires_the_current_owner_threshold(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    provider: str,
+) -> None:
+    registry, runtime, _ = _setup_canonical_todo_workspace(tmp_path, monkeypatch, provider=provider)
+    project = tmp_path / "project"
+    report = project / "metric.json"
+    report.write_text(json.dumps({"control_plane_tax_ratio": "0.04"}), encoding="utf-8")
+    declaration = tmp_path / "acceptance.json"
+
+    def cli(*args: str) -> tuple[int, dict[str, Any]]:
+        return run_json_cli_result(
+            "goal-acceptance", *args, "--goal-id", "goal-verify",
+            registry_path=registry, runtime_root=runtime,
+        )
+
+    def propose_limit(limit_percent: int) -> None:
+        checker = project / f"check_tax_{limit_percent}_percent.py"
+        checker.write_text(
+            "import json\n"
+            "from decimal import Decimal\n"
+            "from pathlib import Path\n"
+            "report = json.loads(Path('metric.json').read_text())\n"
+            "observed = Decimal(report['control_plane_tax_ratio'])\n"
+            f"maximum = Decimal({limit_percent}) / 100\n"
+            "raise SystemExit(0 if observed.is_finite() and 0 <= observed <= maximum else 1)\n",
+            encoding="utf-8",
+        )
+        declaration.write_text(json.dumps({
+            "scope": {"kind": "selected_work", "todo_ids": ["todo_target"]},
+            "objective": "Keep the control-plane tax within the accepted limit",
+            "non_goals": [],
+            "bindings": [{"todo_id": "todo_target", "criterion_ids": ["tax"]}],
+            "criteria": [{
+                "id": "tax", "description": "Check the measured control-plane tax",
+                "validation_argv": ["loopx:python", checker.name],
+                "validation_timeout_seconds": 5,
+                "validation_files": [{"path": checker.name, "sha256": hashlib.sha256(checker.read_bytes()).hexdigest()}],
+                "oracle": {"kind": "owner_pinned_oracle", "source_id": "verify-tree-tax",
+                           "input_refs": [], "output_refs": [report.name]},
+            }],
+        }), encoding="utf-8")
+
+    code, initial = cli("inspect")
+    assert code == 0, initial
+    propose_limit(5)
+    code, configured = cli("configure", "--document", str(declaration),
+                           "--expected-provider-revision", initial["provider_revision"], "--execute")
+    assert code == 0, configured
+    code, accepted = cli("verify", "--execute")
+    assert code == 0 and accepted["checks_passed"], accepted
+    first = accepted["goal_acceptance_contract"]
+    assert first["criteria"][0]["oracle"]["state"] == "current"
+    first_evidence = first["verification"]["results"][0]["oracle_evidence"]
+    assert first_evidence["output_versions"] == [{
+        "ref": report.name, "sha256": hashlib.sha256(report.read_bytes()).hexdigest(),
+    }]
+
+    propose_limit(3)
+    code, prepared = cli("prepare", "--document", str(declaration), "--agent-id", "agent-a",
+                         "--operation-id", "tighten-tax-limit", "--execute")
+    assert code == 0 and prepared["prepared"] and not prepared["executed"], prepared
+    assert cli("inspect")[1]["goal_acceptance_contract"] == first
+    service = ChatActionService(store=ChatActionStore(runtime / "chat" / "actions"), registry_path=registry)
+    applied = service.apply(prepared["proposal"]["proposal_id"])["proposal"]
+    assert applied["status"] == "applied" and applied["receipt"]["checks_passed"] is False
+    code, current = cli("inspect")
+    assert code == 0, current
+    contract = current["goal_acceptance_contract"]
+    assert contract["revision"] == first["revision"] + 1 and contract["digest"] != first["digest"]
+    assert contract["criteria"][0]["oracle"]["state"] == "failed"
+    assert contract["verification"]["contract_revision"] == contract["revision"]
+    assert contract["verification"]["results"][0]["passed"] is False
+
+    propose_limit(10)
+    code, denied = cli("configure", "--document", str(declaration), "--agent-id", "agent-a",
+                       "--expected-provider-revision", current["provider_revision"], "--execute")
+    assert code != 0, denied
+    assert cli("inspect")[1]["goal_acceptance_contract"] == contract
+
+    report.write_text(json.dumps({"control_plane_tax_ratio": "0.03"}), encoding="utf-8")
+    code, qualified = cli("verify", "--execute")
+    assert code == 0 and qualified["checks_passed"], qualified
+    latest = qualified["goal_acceptance_contract"]
+    evidence = latest["verification"]["results"][0]["oracle_evidence"]
+    assert latest["revision"] == latest["verification"]["contract_revision"] == contract["revision"]
+    assert latest["criteria"][0]["oracle"]["state"] == "current"
+    assert evidence["source_digest"] != first_evidence["source_digest"]
+    assert evidence["output_versions"] == [{
+        "ref": report.name, "sha256": hashlib.sha256(report.read_bytes()).hexdigest(),
+    }]
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
@@ -383,35 +481,15 @@ def test_verify_tree_stale_lease_generation_isolation(
     assert released["lease"]["status"] == "released"
 
 
-def _run_verified_close_contract(cases: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    script = f"""
-import {{ recommendVerifiedClose }} from {json.dumps(VERIFIED_CLOSE_MODULE.as_uri())};
-import {{ readFileSync }} from "node:fs";
-const cases = JSON.parse(readFileSync(0, "utf8"));
-const results = cases.map((item) => {{
-  const receipts = new Map(Object.entries(item.receipts));
-  const evidence = new Map(Object.entries(item.evidence));
-  return recommendVerifiedClose(item.request, {{
-    readReceipt: (ref) => receipts.get(ref),
-    readEvidence: (ref) => evidence.get(ref),
-  }});
-}});
-process.stdout.write(JSON.stringify(results));
-"""
-    proc = subprocess.run(
-        ["node", "--no-warnings", "--experimental-strip-types", "--input-type=module", "-e", script],
-        input=json.dumps(cases),
-        capture_output=True,
-        text=True,
-        timeout=30,
-        check=True,
-    )
-    return json.loads(proc.stdout)
-
-
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
 def test_verify_tree_basis_consistency_fold_guard_keeps_raw_on_mismatch(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str,
 ) -> None:
+    if provider == "sqlite":
+        isolate_sqlite_runtime(tmp_path, monkeypatch)
+    todo_id = "todo_fold"
+    project, runtime, registry = _write_live_fixture(tmp_path, provider=provider, todo_id=todo_id)
+    goal_id, agent_id = "loopx-turn-fixture", "codex-fixture"
     source_path = tmp_path / "unit-source.json"
     source_path.write_text('{"status":"done"}\n', encoding="utf-8")
     source_ref = {
@@ -423,21 +501,21 @@ def test_verify_tree_basis_consistency_fold_guard_keeps_raw_on_mismatch(
         "turn_envelope": {"schema_version": "loopx_turn_envelope_v0"},
         "parent_prefix": "Retain acceptance criteria and failure facts.",
         "exploratory_context": [
-            {"todo_id": "todo_fold", "text": "exploratory trace " * 512}
+            {"todo_id": todo_id, "text": "exploratory trace " * 512}
         ],
     }
     prefix_digest = compute_turn_parent_prefix_digest(
         host_request,
-        goal_id="goal-verify",
-        agent_id="agent-a",
+        goal_id=goal_id,
+        agent_id=agent_id,
         context_epoch="epoch-1",
-        ignore_exploratory_todo_id="todo_fold",
+        ignore_exploratory_todo_id=todo_id,
     )
     covered_digests = _covered_exploratory_digests(
-        recorded_baseline=None, request=host_request, todo_id="todo_fold"
+        recorded_baseline=None, request=host_request, todo_id=todo_id
     )
     anchor = record_semantic_unit_anchor(
-        todo_id="todo_fold",
+        todo_id=todo_id,
         turn_instance_id="turn-fold-1",
         anchor_step_index=2,
         anchor_surface_seq=4,
@@ -445,7 +523,7 @@ def test_verify_tree_basis_consistency_fold_guard_keeps_raw_on_mismatch(
         context_epoch="epoch-1",
     )
     completion_receipt = {
-        "todo_id": "todo_fold",
+        "todo_id": todo_id,
         "completion_receipt_id": "cqr_fold_1",
         "exit_code": 0,
         "sha256": "c" * 64,
@@ -456,7 +534,7 @@ def test_verify_tree_basis_consistency_fold_guard_keeps_raw_on_mismatch(
     base_swap_kwargs = dict(
         enabled=True,
         anchor=anchor,
-        todo_id="todo_fold",
+        todo_id=todo_id,
         turn_instance_id="turn-fold-1",
         context_epoch="epoch-1",
         prefix_digest=prefix_digest,
@@ -478,8 +556,8 @@ def test_verify_tree_basis_consistency_fold_guard_keeps_raw_on_mismatch(
         request=host_request,
         latest_fold=latest_fold,
         fold_cfg={"replace_exploratory_context": True},
-        goal_id="goal-verify",
-        agent_id="agent-a",
+        goal_id=goal_id,
+        agent_id=agent_id,
         context_epoch="epoch-1",
     )
     assert matched_projection["decision"] != "keep_raw"
@@ -502,8 +580,8 @@ def test_verify_tree_basis_consistency_fold_guard_keeps_raw_on_mismatch(
         request={**host_request, "parent_prefix": "Acceptance basis changed."},
         latest_fold=latest_fold,
         fold_cfg={"replace_exploratory_context": True},
-        goal_id="goal-verify",
-        agent_id="agent-a",
+        goal_id=goal_id,
+        agent_id=agent_id,
         context_epoch="epoch-1",
     )
     assert drifted_prefix_projection["decision"] == "keep_raw"
@@ -513,26 +591,56 @@ def test_verify_tree_basis_consistency_fold_guard_keeps_raw_on_mismatch(
     drifted_source_projection = plan_next_turn_semantic_unit_fold_projection(
         request={
             **host_request,
-            "exploratory_context": [{"todo_id": "todo_fold", "text": "tampered trace"}],
+            "exploratory_context": [{"todo_id": todo_id, "text": "tampered trace"}],
         },
         latest_fold=latest_fold,
         fold_cfg={"replace_exploratory_context": True},
-        goal_id="goal-verify",
-        agent_id="agent-a",
+        goal_id=goal_id,
+        agent_id=agent_id,
         context_epoch="epoch-1",
     )
     assert drifted_source_projection["decision"] == "keep_raw"
     assert drifted_source_projection["fold_payload"]["operator"] == "KeepRaw"
     assert drifted_source_projection["fold_payload"]["fallback_reason"] == "source_digest_mismatch"
 
-    # Also verify VerifiedClose basis-digest matching against candidate_sha and acceptance_digest.
+    def cli(*args: str) -> dict[str, Any]:
+        code, result = run_json_cli_result(
+            "goal-acceptance", *args, "--goal-id", goal_id,
+            registry_path=registry, runtime_root=runtime, cwd=project,
+        )
+        assert code == 0 and result["ok"], result
+        return result
+
+    def acceptance_basis(requirement_id: str, description: str) -> dict[str, Any]:
+        document = tmp_path / "acceptance.json"
+        document.write_text(json.dumps({
+            "outcome_id": "verified-export",
+            "owner_agent_id": agent_id,
+            "objective": "Produce a verified export",
+            "todo_ids": [todo_id],
+            "requirements": [{"id": requirement_id, "description": description}],
+            "source": {"ref": f"fixture:{requirement_id}", "summary": description},
+        }), encoding="utf-8")
+        revision = cli("inspect")["provider_revision"]
+        refined = cli(
+            "refine", "--agent-id", agent_id, "--document", str(document),
+            "--operation-id", requirement_id, "--expected-provider-revision", revision, "--execute",
+        )
+        assert refined["status"] == "applied"
+        acceptance = inspect_goal_acceptance(
+            registry_path=registry, runtime_root=str(runtime), goal_id=goal_id, todo_id=todo_id,
+            context_agent_id=agent_id, include_work_details=False,
+        )
+        return acceptance["outcome_context"]
+
+    initial_basis = acceptance_basis("content", "Verify the complete export")
     identity = {
-        "goal_id": "goal-verify",
-        "todo_id": "todo_fold",
+        "goal_id": goal_id,
+        "todo_id": todo_id,
         "parent_epoch_ref": "epoch-1",
         "child_scope_ref": "scope-1",
-        "candidate_sha": "sha256:" + ("a" * 64),
-        "acceptance_digest": "b" * 64,
+        "candidate_sha": f"sha256:{source_ref['sha256']}",
+        "acceptance_digest": initial_basis["acceptance_digest"],
         "verifier_version": "v0",
     }
     receipt = {
@@ -548,36 +656,47 @@ def test_verify_tree_basis_consistency_fold_guard_keeps_raw_on_mismatch(
         "source:1": {"ref": "source:1", "role": "source", "identity": identity},
         "summary:1": {"ref": "summary:1", "role": "summary", "identity": identity},
     }
-    base_req = {
+    verifier_gate = {
+        "enabled": True,
         "identity": identity,
+        "receipt": receipt,
         "receipt_ref": "receipt:1",
         "overlap": "low",
         "open_obligations": False,
+        "evidence": evidence,
     }
-    vc_results = _run_verified_close_contract(
-        [
-            {"request": base_req, "receipts": {"receipt:1": receipt}, "evidence": evidence},
-            {
-                "request": {
-                    **base_req,
-                    "identity": {**identity, "candidate_sha": "sha256:" + ("f" * 64)},
-                },
-                "receipts": {"receipt:1": receipt},
-                "evidence": evidence,
-            },
-            {
-                "request": {
-                    **base_req,
-                    "identity": {**identity, "acceptance_digest": "f" * 64},
-                },
-                "receipts": {"receipt:1": receipt},
-                "evidence": evidence,
-            },
-        ]
+    verified_fold = build_semantic_unit_fold_swap(
+        **base_swap_kwargs, goal_id=goal_id, verifier_gate=verifier_gate,
     )
-    assert vc_results[0]["action"] == "FoldToReceipt"
-    assert vc_results[1] == {"action": "KeepRaw"}
-    assert vc_results[2] == {"action": "KeepRaw"}
+    assert verified_fold["operator"] == "FoldToReceipt", verified_fold
+    assert verified_fold["verifier_gate"]["identity"] == identity
+    wrong_candidate = build_semantic_unit_fold_swap(
+        **base_swap_kwargs, goal_id=goal_id, verifier_gate={
+            **verifier_gate, "identity": {**identity, "candidate_sha": "sha256:" + "f" * 64},
+        },
+    )
+    assert wrong_candidate["operator"] == "KeepRaw"
+
+    def replay_fold(basis: dict[str, Any]) -> dict[str, Any]:
+        return plan_next_turn_semantic_unit_fold_projection(
+            request=host_request,
+            latest_fold={**verified_fold, "covered_exploratory_digests": covered_digests},
+            fold_cfg={
+                "replace_exploratory_context": True,
+                "verifier_gate": {"enabled": True, "acceptance_digest": basis["acceptance_digest"]},
+            },
+            goal_id=goal_id, agent_id=agent_id, context_epoch="epoch-1",
+        )
+
+    current_replay = replay_fold(initial_basis)
+    assert current_replay["projected_fold"]["operator"] == "FoldToReceipt", current_replay
+    revised_basis = acceptance_basis("ordering", "Verify that the export preserves ordering")
+    assert revised_basis["outcome_revision"] > initial_basis["outcome_revision"]
+    assert revised_basis["acceptance_digest"] != initial_basis["acceptance_digest"]
+    stale_replay = replay_fold(revised_basis)
+    assert stale_replay["decision"] == "keep_raw"
+    assert stale_replay["fold_payload"]["fallback_reason"] == "verifier_scope_mismatch"
+    assert stale_replay["fold_payload"]["preserves_raw_state"] is True
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
@@ -985,6 +1104,120 @@ def test_invariant_7_verify_tree_typescript_spine_and_anti_drift_guard() -> None
     assert bindings["loopx-core-deep"]["status"] == "skipped_unmounted_public_contributor"
 
 
+def test_verify_tree_frontier_blocks_metrics_when_a_transitive_behavior_gate_regresses() -> None:
+    script = """
+import assert from "node:assert/strict";
+import { LOOPX_VERIFY_TREE_PACK, projectVerifyTreeFrontier } from "./loopx/control_plane/verify_tree/index.ts";
+
+const pack = LOOPX_VERIFY_TREE_PACK;
+const projectBenchmark = (candidate) => projectVerifyTreeFrontier({ pack: candidate, maxItems: 32 })
+  .gap_frontier.find((item) => item.node_id === "B02");
+assert.equal(pack.benchmarks.find((node) => node.id === "B01").maturity, "qualified_on_main");
+assert.equal(projectBenchmark(pack).m1_unblocked, true);
+
+// B02 reaches SYS-2 only through B01 and reaches SYS-4 through both paths.
+for (const prerequisite of ["SYS-2", "SYS-4"]) {
+  const regressed = {
+    ...pack,
+    systemInvariants: pack.systemInvariants.map((node) =>
+      node.id === prerequisite ? { ...node, maturity: "candidate_in_review" } : node),
+  };
+  const metric = projectBenchmark(regressed);
+  assert.equal(metric.m1_unblocked, false);
+  assert.equal(metric.m1_priority_rank, 5);
+  assert.deepEqual(metric.blocking_prerequisite_ids, [prerequisite]);
+}
+"""
+    completed = subprocess.run(
+        ["node", "--no-warnings", "--input-type=module", "-e", script],
+        cwd=REPO_ROOT, capture_output=True, text=True, timeout=30, check=False,
+    )
+    assert completed.returncode == 0, completed.stdout + completed.stderr
+
+
+@pytest.mark.parametrize("failure", [None, "execution", "checkout"])
+def test_local_verify_tree_workspace_cleans_up_without_touching_the_source(
+    tmp_path: Path, failure: str | None
+) -> None:
+    repository = tmp_path / "source"
+    repository.mkdir()
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+
+    def git(*args: str) -> str:
+        return subprocess.check_output(
+            ["git", "-c", "core.hooksPath=/dev/null", *args],
+            cwd=repository,
+            text=True,
+            timeout=15,
+        ).strip()
+
+    git("init", "--quiet", "--initial-branch=main")
+    git("config", "user.name", "Test")
+    git("config", "user.email", "test@example.invalid")
+    tracked = repository / "probe.txt"
+    tracked.write_text("committed", encoding="utf-8")
+    (repository / ".gitattributes").write_text("probe.txt filter=probe\n", encoding="utf-8")
+    git("add", "probe.txt", ".gitattributes")
+    git("commit", "--quiet", "-m", "Add verification input")
+    commit = git("rev-parse", "HEAD")
+    tracked.write_text("staged", encoding="utf-8")
+    git("add", "probe.txt")
+    tracked.write_text("working", encoding="utf-8")
+    if failure == "checkout":
+        git("config", "filter.probe.smudge", "false")
+        git("config", "filter.probe.required", "true")
+
+    before = git("worktree", "list", "--porcelain"), git("status", "--porcelain")
+    script = """
+import assert from "node:assert/strict";
+import { readFile, writeFile } from "node:fs/promises";
+import { dirname, join } from "node:path";
+import { withLocalVerifyTreeWorkspace } from "./loopx/control_plane/verify_tree/index.ts";
+
+const [repository, commit, failure] = process.argv.slice(1);
+const error = new Error("verification failure");
+let entered = false;
+const verify = () => withLocalVerifyTreeWorkspace({ repository, commit }, async (workspace) => {
+    entered = true;
+    assert.equal(workspace.commit, commit);
+    assert.equal(await readFile(join(workspace.cwd, "probe.txt"), "utf8"), "committed");
+    await writeFile(join(workspace.cwd, "result.json"), "result");
+    if (failure === "execution") throw error;
+    return dirname(workspace.cwd);
+});
+
+if (failure === "checkout") {
+    await assert.rejects(verify, /smudge filter probe failed/u);
+    assert.equal(entered, false);
+} else if (failure === "execution") {
+    await assert.rejects(verify, (rejection) => rejection === error);
+    assert.equal(entered, true);
+} else {
+    const scratch = await verify();
+    await assert.rejects(readFile(join(scratch, "checkout", "result.json")), { code: "ENOENT" });
+}
+"""
+    completed = subprocess.run(
+        [
+            "node", "--no-warnings", "--input-type=module", "-e", script,
+            str(repository), commit, failure or "",
+        ],
+        cwd=REPO_ROOT,
+        env={**os.environ, "TMPDIR": str(scratch), "TEMP": str(scratch), "TMP": str(scratch),
+             "GIT_INDEX_FILE": str(tmp_path / "other-index")},
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert completed.returncode == 0, completed.stdout + completed.stderr
+    assert list(scratch.iterdir()) == []
+    assert (git("worktree", "list", "--porcelain"), git("status", "--porcelain")) == before
+    assert git("show", ":probe.txt") == "staged"
+    assert tracked.read_text(encoding="utf-8") == "working"
+
+
 @pytest.mark.parametrize("provider", ["file", "sqlite"], ids=["file", "sqlite"])
 def test_verify_tree_workspace_guard_replan_precedence_and_bounce_escalation(
     tmp_path: Path,
@@ -1130,3 +1363,393 @@ def test_verify_tree_workspace_guard_replan_precedence_and_bounce_escalation(
     assert wake3["workspace_guard_stall"]["consecutive_bounces"] == 2
     assert wake3["heartbeat_receipt"]["stall_observation"] == "workspace_guard_stall_escalated"
     assert wake3["autonomous_replan_obligation"]["triggers"][0]["kind"] == "workspace_guard_stall"
+
+
+def test_verify_tree_rejects_one_sided_subsystem_links() -> None:
+    script = """
+      import assert from "node:assert/strict";
+      import { evaluateVerifyTreeDrift } from "./loopx/control_plane/verify_tree/drift_guard.ts";
+      import { LOOPX_VERIFY_TREE_PACK } from "./loopx/control_plane/verify_tree/pack_loopx.ts";
+
+      const validate = (pack) => evaluateVerifyTreeDrift({ pack, checkRepoFilesystem: false });
+      assert.ok(validate(LOOPX_VERIFY_TREE_PACK).ok);
+
+      for (const [collection, parentId, parentField] of [
+        ["journeys", "J08", "parentJourneyIds"],
+        ["benchmarks", "B01", "parentBenchmarkIds"],
+      ]) {
+        for (const missingParentDeclaration of [false, true]) {
+          const pack = structuredClone(LOOPX_VERIFY_TREE_PACK);
+          const branch = pack.subsystemBranches.find(({ id }) => id === "S3");
+          const parent = pack[collection].find(({ id }) => id === parentId);
+          assert.ok(branch[parentField].includes(parentId));
+          assert.ok(parent.subsystemBranchIds.includes(branch.id));
+
+          if (missingParentDeclaration) {
+            parent.subsystemBranchIds = parent.subsystemBranchIds.filter((id) => id !== branch.id);
+          } else {
+            branch[parentField] = branch[parentField].filter((id) => id !== parentId);
+          }
+
+          const report = validate(pack);
+          const subject = missingParentDeclaration ? branch.id : parentId;
+          assert.equal(report.ok, false);
+          assert.ok(report.findings.some((finding) =>
+            finding.code === "BROKEN_NODE_REF" && finding.subject === subject));
+        }
+      }
+
+      const cyclic = structuredClone(LOOPX_VERIFY_TREE_PACK);
+      const branch = cyclic.subsystemBranches.find(({ id }) => id === "S3");
+      branch.efficiencyGate = {
+        metricSummary: "Branch impact",
+        hardPrerequisiteIds: ["J08"],
+        onPrerequisiteFailure: "diagnostic_only",
+      };
+      assert.ok(validate(cyclic).findings.some((finding) => finding.code === "DAG_CYCLE"));
+    """
+    result = subprocess.run(
+        ["node", "--no-warnings", "--experimental-strip-types", "--input-type=module", "-e", script],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.parametrize(
+    ("pack_id", "invariant"),
+    [
+        ("sample.pipeline", "Completion order matches dispatch order"),
+        ("sample.interaction", "Approval binds the current revision"),
+    ],
+)
+def test_domain_pack_tree_checks_manifest_binding_without_running_leaves(
+    pack_id: str, invariant: str, tmp_path: Path,
+) -> None:
+    module = (REPO_ROOT / "loopx/control_plane/verify_tree/index.ts").as_uri()
+    script = f"""
+      import assert from "node:assert/strict";
+      import {{ execFileSync }} from "node:child_process";
+      import {{ createHash }} from "node:crypto";
+      import {{ existsSync, mkdirSync, writeFileSync }} from "node:fs";
+      import {{ join }} from "node:path";
+      import {{ runDomainPackOperator, validateDomainPackTree }} from {json.dumps(module)};
+      import {{ qualifyDomainPackExecution, validateDomainPackManifest }} from "./loopx/control_plane/domain_pack/manifest.ts";
+      const [id, invariant, scratch] = process.argv.slice(1);
+      const tree = {{
+        packId: id, packVersion: "1.0.0", zeroEgressRequired: true,
+        rfcPair: ["example.en.md", "example.zh.md"],
+        rootOutcome: {{ kind: "root_outcome", id: "root", statement: invariant,
+          metaInvariants: [], domainIds: ["domain", "other"] }},
+        domains: [{{ kind: "domain", id: "domain", title: invariant,
+          journeyIds: ["journey"], benchmarkIds: ["bench"] }},
+          {{ kind: "domain", id: "other", title: "Other domain", journeyIds: [], benchmarkIds: [] }}],
+        systemInvariants: [], subsystemBranches: [],
+        benchmarks: [{{ kind: "benchmark", id: "bench", domainId: "domain",
+          title: "Sample throughput", tier: "tier0_tier1_microbench", maturity: "planned_gap",
+          failureModesCovered: ["Throughput falls"], requiresSystemInvariants: [],
+          counterexample: "The throughput falls while behavior holds",
+          leafBindings: [{{ id: "benchmark-oracle", runner: "out_of_tree_oracle",
+            lifecycle: "active", path: "intentionally-absent/bench.json",
+            writeBoundaryIsolated: true, summary: "Out-of-tree benchmark oracle" }}],
+          efficiencyGate: {{ metricSummary: "Sample throughput", hardPrerequisiteIds: ["journey"],
+            onPrerequisiteFailure: "diagnostic_only" }} }}],
+        journeys: [{{ kind: "journey", id: "journey", domainId: "domain",
+          title: invariant, maturity: "planned_gap", productInvariants: [invariant],
+          requiresSystemInvariants: [], counterexample: "The invariant fails",
+          leafBindings: [{{ id: "oracle", runner: "out_of_tree_oracle",
+            lifecycle: "active", path: "intentionally-absent/oracle.json",
+            writeBoundaryIsolated: true, summary: "Out-of-tree oracle" }}] }}],
+      }};
+      const manifest = {{
+        schema_version: "loopx_domain_pack_manifest_v0", pack_id: id,
+        pack_version: "1.0.0", title: invariant,
+        capabilities: [{{ capability_id: "sample.operator", kind: "operator",
+          entrypoint: "operator.ts", side_effect: "read_only", requires_network: false }}],
+        verify_tree_pack: {{ pack_id: id, tiers: ["L0_core", "L1_public"],
+          optional_for_public_contributors: false }},
+        external_event_ledger: {{ enabled: true, schema_version: "loopx_external_event_ledger_v0",
+          editable_by_owner: true, zero_egress_required: true }},
+        byoc_policy: {{ zero_egress_required: true, network_policy: "zero_egress",
+          allowed_hosts: [], require_telemetry_suppressed: true }},
+        authority_policy: {{ grants_goal_authority: false, grants_merge_authority: false,
+          require_explicit_owner_gate_for_external_writes: true }},
+      }};
+      assert.deepEqual(validateDomainPackTree(manifest, tree),
+        {{ ok: true, violations: [], findings: [] }});
+      const wrongTree = validateDomainPackTree(manifest, {{ ...tree, packId: "other.tree" }});
+      assert.equal(wrongTree.ok, false);
+      assert.equal(wrongTree.violations[0].field, "verify_tree_pack.pack_id");
+      const weaker = validateDomainPackTree(manifest, {{ ...tree, zeroEgressRequired: false }});
+      assert.equal(weaker.ok, false);
+      assert.equal(weaker.violations[0].field, "zeroEgressRequired");
+      for (const [byocRequired, ledgerEnabled, ledgerRequired, expectedRequired] of [
+        [false, true, true, true],
+        [true, true, false, true],
+        [false, true, false, false],
+        [false, false, true, false],
+      ]) {{
+        const policy = {{
+          ...manifest,
+          byoc_policy: {{ ...manifest.byoc_policy, zero_egress_required: byocRequired }},
+          external_event_ledger: {{
+            ...manifest.external_event_ledger,
+            enabled: ledgerEnabled, zero_egress_required: ledgerRequired,
+          }},
+        }};
+        const declaration = validateDomainPackTree(policy, {{ ...tree, zeroEgressRequired: false }});
+        const qualification = qualifyDomainPackExecution({{ manifest: policy, env: {{}} }});
+        assert.equal(declaration.ok, !expectedRequired);
+        assert.equal(qualification.zero_egress_enforced, expectedRequired);
+        assert.equal(qualification.qualified, !expectedRequired);
+        if (expectedRequired) {{
+          assert.equal(declaration.violations[0].code, "domain_verify_tree_zero_egress_required");
+          assert.ok(qualification.violations.some((finding) => finding.code === "byoc_zero_egress_env_required"));
+        }}
+      }}
+      const broken = validateDomainPackTree(manifest, {{
+        ...tree, rootOutcome: {{ ...tree.rootOutcome, domainIds: ["missing-domain"] }},
+      }});
+      assert.equal(broken.ok, false);
+      assert.ok(broken.findings.some((finding) => finding.code === "BROKEN_NODE_REF"));
+
+      const input = {{ manifest, tree, capabilityId: "sample.operator", input: [] }};
+      const host = {{
+        workspace: {{ repository: "", commit: "" }},
+        qualification: {{ env: {{}} }},
+        operator: {{
+          manifestDigest: validateDomainPackManifest(manifest).manifest_digest,
+          capabilityId: input.capabilityId,
+          run: async () => assert.fail("A rejected declaration reached the operator"),
+        }},
+      }};
+      const badManifest = await runDomainPackOperator({{ ...input, manifest: null }}, host);
+      assert.equal(badManifest.ok, false);
+      const group = {{ kind: "domain", id: "other-domain", title: "Other domain",
+                      journeyIds: [], benchmarkIds: [] }};
+      const structuralGate = {{
+        ...tree,
+        rootOutcome: {{ ...tree.rootOutcome, domainIds: [...tree.rootOutcome.domainIds, group.id] }},
+        domains: [...tree.domains, group],
+        journeys: [{{ ...tree.journeys[0], efficiencyGate: {{ metricSummary: "Cost",
+          hardPrerequisiteIds: [group.id], onPrerequisiteFailure: "diagnostic_only" }} }}],
+      }};
+      const invalidGate = validateDomainPackTree(manifest, structuralGate);
+      assert.equal(invalidGate.ok, false, "A structural Domain cannot qualify an efficiency gate");
+      assert.deepEqual(invalidGate.findings.map((finding) => [finding.code, finding.subject]),
+        [["BROKEN_NODE_REF", "journey"]]);
+      const wrongBinding = await runDomainPackOperator({{
+        ...input, tree: {{ ...tree, packId: "other.tree" }},
+      }}, host);
+      assert.equal(wrongBinding.violations[0].code, "domain_verify_tree_pack_id_mismatch");
+      const unregistered = await runDomainPackOperator({{ ...input, capabilityId: "other.operator" }}, host);
+      assert.equal(unregistered.violations[0].code, "domain_pack_operator_not_registered");
+      const unguarded = await runDomainPackOperator(input, host);
+      assert.ok(unguarded.violations.some((finding) => finding.code === "byoc_zero_egress_guard_unavailable"));
+
+      const verifier = join(scratch, "external");
+      const repository = join(scratch, "candidate");
+      const git = (cwd, ...args) => execFileSync("git", ["-C", cwd, ...args],
+        {{ encoding: "utf8" }}).trim();
+      const commit = (cwd) => {{
+        git(cwd, "add", "--", ".");
+        git(cwd, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "Pin fixture");
+        return git(cwd, "rev-parse", "HEAD");
+      }};
+      for (const cwd of [verifier, repository]) {{
+        mkdirSync(cwd);
+        git(cwd, "init", "-q", "--template=");
+      }}
+      const tier = "L2_private_deep";
+      const sha = (value) => createHash("sha256").update(value).digest("hex");
+      mkdirSync(join(verifier, "suites"));
+      writeFileSync(join(verifier, "suites/test_oracle.py"), "def test_ok(): pass\\n");
+      const externalBytes = JSON.stringify({{
+        schema_version: "domain_verify_tree_pack_manifest_v2",
+        pack_id: id, tier,
+        suite_discovery: {{ dir: "suites", pattern: "test_*.py" }},
+      }});
+      writeFileSync(join(verifier, "manifest.json"), externalBytes);
+      const v2CanonicalSha = sha([
+        "domain_verify_tree_pack_manifest_v2",
+        `manifest\\t${{sha(externalBytes)}}`,
+        `suite\\tsuites/test_oracle.py\\t${{sha("def test_ok(): pass\\n")}}`,
+      ].join("\\n") + "\\n");
+      const externalHead = commit(verifier);
+      writeFileSync(join(repository, "operator.ts"), "fixture");
+      const candidate = commit(repository);
+      const pin = {{
+        pack_id: id, repository: "public/reference", tier, manifest_path: "manifest.json",
+        mount_env_var: "REFERENCE_VERIFY_TREE_MOUNT",
+        pinned_revision: externalHead, manifest_sha256: v2CanonicalSha,
+      }};
+      const privateManifest = {{
+        ...manifest, verify_tree_pack: {{
+          ...manifest.verify_tree_pack, tiers: ["L0_core", "L1_public", tier],
+          pinned_revision: externalHead, manifest_sha256: pin.manifest_sha256,
+        }},
+      }};
+      const privateInput = {{ ...input, manifest: privateManifest }};
+      assert.ok(validateDomainPackTree(privateManifest, {{ ...tree, externalPackBindings: [pin] }}).ok);
+
+      const behaviorGate = {{
+        kind: "system_invariant", id: "behavior", title: invariant,
+        ownerContract: "sample contract", maturity: "qualified_on_main",
+        predicateSummary: invariant, counterexample: "The invariant fails",
+        leafBindings: tree.journeys[0].leafBindings,
+      }};
+      const withTaxLimit = (maxControlPlaneTaxRatio) => ({{
+        ...tree, systemInvariants: [behaviorGate],
+        journeys: [{{ ...tree.journeys[0], efficiencyGate: {{
+          metricSummary: "Control-plane tax", hardPrerequisiteIds: [behaviorGate.id],
+          maxControlPlaneTaxRatio, onPrerequisiteFailure: "diagnostic_only",
+        }} }}],
+      }});
+
+      let calls = 0;
+      let workspacePath;
+      const externalHost = {{
+        workspace: {{ repository, commit: candidate }},
+        qualification: {{
+          env: {{ LOOPX_BYOC_ZERO_EGRESS: "1", [pin.mount_env_var]: verifier }},
+          byoc_guard: {{ ready: true, reason: "test_observation", telemetry_suppressed: true }},
+        }},
+        externalVerifyTree: pin,
+        operator: {{
+          ...host.operator,
+          manifestDigest: validateDomainPackManifest(privateManifest).manifest_digest,
+          run: async (_, workspace) => {{
+            calls++;
+            workspacePath = workspace.cwd;
+            return git(workspace.cwd, "rev-parse", "HEAD");
+          }},
+        }},
+      }};
+      for (const invalidLimit of [NaN, Infinity, -Infinity, -0.01, 0, 0.2501]) {{
+        const thresholdInput = {{ ...privateInput, tree: withTaxLimit(invalidLimit) }};
+        const invalid = await runDomainPackOperator(thresholdInput, externalHost);
+        assert.equal(invalid.ok, false, `Accepted tax limit ${{invalidLimit}}`);
+        assert.deepEqual(invalid.findings.map((item) => [item.code, item.subject]),
+          [["INVALID_EFFICIENCY_GATE", "journey"]]);
+        assert.equal(calls, 0);
+      }}
+      assert.ok(validateDomainPackTree(manifest, withTaxLimit(0.25)).ok);
+      const verified = await runDomainPackOperator({{ ...privateInput, tree: withTaxLimit(0.05) }}, externalHost);
+      assert.ok(verified.ok, JSON.stringify(verified));
+      assert.equal(verified.output, candidate);
+      assert.deepEqual(verified.observedExternalVerifyTree, {{
+        pack_id: id, status: "mounted_verified", pinned_revision: externalHead,
+        manifest_sha256: pin.manifest_sha256, tiers: [tier],
+      }});
+      assert.equal(calls, 1);
+      assert.ok(!existsSync(workspacePath));
+      const detachedDomain = await runDomainPackOperator({{
+        ...privateInput, tree: {{ ...tree, rootOutcome: {{ ...tree.rootOutcome, domainIds: ["other"] }} }},
+      }}, externalHost);
+      assert.equal(detachedDomain.ok, false);
+      assert.ok(detachedDomain.findings.some((finding) =>
+        finding.code === "BROKEN_NODE_REF" && finding.subject === "domain"));
+      assert.equal(calls, 1);
+      const unavailable = await runDomainPackOperator(privateInput, {{
+        ...externalHost,
+        qualification: {{
+          ...externalHost.qualification,
+          env: {{ LOOPX_BYOC_ZERO_EGRESS: "1" }},
+          mounted_verify_tree_packs: [verified.observedExternalVerifyTree],
+        }},
+      }});
+      assert.equal(unavailable.violations[0].code, "verify_tree_pack_not_mounted");
+      for (const [binding, finding] of [
+        [{{ ...pin, pinned_revision: "0".repeat(40) }}, "EXTERNAL_PACK_REVISION_MISMATCH"],
+        [{{ ...pin, manifest_sha256: "0".repeat(64) }}, "EXTERNAL_PACK_MANIFEST_MISMATCH"],
+      ]) {{
+        const mismatch = await runDomainPackOperator(privateInput, {{ ...externalHost, externalVerifyTree: binding }});
+        assert.equal(mismatch.violations[0].code, "verify_tree_pack_unverified");
+        assert.ok(mismatch.findings.some((item) => item.code === finding));
+      }}
+      const wrongTier = await runDomainPackOperator(privateInput, {{
+        ...externalHost, externalVerifyTree: {{ ...pin, tier: "L3_private_eval" }},
+      }});
+      assert.equal(wrongTier.violations[0].code, "domain_verify_tree_external_binding_mismatch");
+      assert.equal(calls, 1);
+      assert.equal(git(repository, "worktree", "list", "--porcelain").split("worktree ").length, 2);
+      console.log(JSON.stringify({{ manifest, tree }}));
+    """
+    proc = subprocess.run(
+        ["node", "--no-warnings", "--experimental-strip-types", "--input-type=module",
+         "-e", script, pack_id, invariant, str(tmp_path)],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+
+    cli = REPO_ROOT / "loopx/control_plane/verify_tree/domain_pack_validate_cli.ts"
+    request = json.loads(proc.stdout)
+    bad_tree = {**request, "tree": {**request["tree"], "relatedOpenPrWatches": [None]}}
+    wrong_binding = {**request, "tree": {**request["tree"], "packId": "other.pack"}}
+    ledger_only = {
+        "manifest": {
+            **request["manifest"],
+            "byoc_policy": {**request["manifest"]["byoc_policy"], "zero_egress_required": False},
+        },
+        "tree": {**request["tree"], "zeroEgressRequired": False},
+    }
+
+    def validate(value: dict[str, Any], exit_code: int) -> dict[str, Any]:
+        result = subprocess.run(
+            ["node", "--no-warnings", "--experimental-strip-types", str(cli)],
+            input=json.dumps(value),
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        assert result.returncode == exit_code, result.stderr
+        response = json.loads(result.stdout)
+        assert response["ok"] is (exit_code == 0)
+        return response
+
+    for value, exit_code, error_code in (
+        (request, 0, None),
+        (ledger_only, 1, "domain_verify_tree_zero_egress_required"),
+        (wrong_binding, 1, "domain_verify_tree_pack_id_mismatch"),
+        (bad_tree, 2, "invalid_domain_pack_validation_input"),
+    ):
+        response = validate(value, exit_code)
+        if error_code is not None:
+            assert response["violations"][0]["code"] == error_code
+
+    for new_runner in ("paired_abba", "out_of_tree_seal"):
+        swapped_benchmarks = [
+            {
+                **bench,
+                "leafBindings": [
+                    {**leaf, "runner": new_runner} for leaf in bench["leafBindings"]
+                ],
+            }
+            for bench in request["tree"]["benchmarks"]
+        ]
+        validate({**request, "tree": {**request["tree"], "benchmarks": swapped_benchmarks}}, 0)
+
+    tree = request["tree"]
+    primary, other = tree["domains"]
+    broken_membership = [
+        ("domain", tree | {"rootOutcome": tree["rootOutcome"] | {"domainIds": ["other"]}}),
+    ]
+    for field, node_id in (("journeyIds", "journey"), ("benchmarkIds", "bench")):
+        broken_membership.extend([
+            (node_id, tree | {"domains": [primary | {field: []}, other]}),
+            ("other", tree | {"domains": [primary, other | {field: [node_id]}]}),
+        ])
+    for subject, invalid_tree in broken_membership:
+        response = validate(request | {"tree": invalid_tree}, 1)
+        assert any(
+            item["code"] == "BROKEN_NODE_REF" and item["subject"] == subject
+            for item in response["findings"]
+        )

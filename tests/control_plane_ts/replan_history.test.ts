@@ -385,6 +385,21 @@ test("malformed typed facts fail visibly rather than falling back to Python poli
   ]) assert.throws(() => projectReplanHistory(request([run(1, patch)])));
 });
 
+test("null or omitted monitor on non-poll rows normalizes to empty monitor without breaking periodic review", () => {
+  const compactRows = Array.from({ length: 20 }, (_, idx) =>
+    run(20 - idx, { observed_at: null, monitor: null, turn_id: `compact-${20 - idx}` }),
+  );
+  assert.equal(trigger(compactRows)?.kind, "periodic_review_due");
+  const omittedMonitorRows = Array.from({ length: 20 }, (_, idx) => {
+    const row: Record<string, unknown> = {
+      ...run(20 - idx, { observed_at: null, turn_id: `omitted-${20 - idx}` }),
+    };
+    delete row.monitor;
+    return row as JsonObject;
+  });
+  assert.equal(trigger(omittedMonitorRows)?.kind, "periodic_review_due");
+});
+
 // Transport parity covers representative policy cases without another reducer.
 // Large histories remain complete; snapshot validation precedes policy evaluation.
 import { createHash } from "node:crypto";

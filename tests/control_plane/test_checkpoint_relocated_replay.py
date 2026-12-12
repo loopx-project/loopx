@@ -11,10 +11,16 @@ import shutil
 
 import pytest
 
-from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime
+from tests.control_plane.canonical_authority_fixture import managed_module_sqlite_runtime
 from tests.managed_effect_runtime_fixture import stop_disposable_effect_runtimes
 from tests.control_plane.test_checkpoint_read_context import _missing
 from tests.control_plane.test_quota_settlement_cli import GOAL_ID, _run_cli, _spend_run_count
+
+
+@pytest.fixture(autouse=True, scope="module")
+def _module_sqlite_runtime(tmp_path_factory: pytest.TempPathFactory):
+    with managed_module_sqlite_runtime(tmp_path_factory, prefix="checkpoint-relocated-replay-"):
+        yield
 
 
 @pytest.fixture(autouse=True)
@@ -37,8 +43,7 @@ def _historical_records(runtime: Path) -> dict[str, bytes]:
     return {str(path.relative_to(goal)): path.read_bytes() for path in paths}
 
 
-def _relocated_checkpoint(tmp_path: Path, monkeypatch, provider: str):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
+def _relocated_checkpoint(tmp_path: Path, provider: str):
     project, runtime, registry, binding, delivery, original = _missing(tmp_path, provider=provider)
     rc, context = _run_cli(registry, runtime, "checkpoint-context", *binding, cwd=project)
     assert rc == 0, context
@@ -61,10 +66,10 @@ def _relocated_checkpoint(tmp_path: Path, monkeypatch, provider: str):
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 def test_public_checkpoint_replay_returns_relocated_artifacts_without_rewriting_history(
-    tmp_path: Path, monkeypatch, provider: str,
+    tmp_path: Path, provider: str,
 ):
     project, runtime, relocated, registry, replay_args, committed = _relocated_checkpoint(
-        tmp_path, monkeypatch, provider,
+        tmp_path, provider,
     )
     original_records = _historical_records(runtime)
     copied_records = _historical_records(relocated)
@@ -101,14 +106,22 @@ def _hardlink_or_skip(existing: Path, path: Path) -> None:
         raise
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("field", ["json_path", "markdown_path"])
-@pytest.mark.parametrize("failure", ["missing", "symlink", "hardlink"])
+@pytest.mark.parametrize(
+    "provider,field,failure",
+    [
+        ("file", "json_path", "missing"),
+        ("sqlite", "markdown_path", "missing"),
+        ("sqlite", "json_path", "symlink"),
+        ("file", "markdown_path", "symlink"),
+        ("file", "json_path", "hardlink"),
+        ("sqlite", "markdown_path", "hardlink"),
+    ],
+)
 def test_public_checkpoint_replay_rejects_missing_or_linked_relocated_artifacts(
-    tmp_path: Path, monkeypatch, provider: str, field: str, failure: str,
+    tmp_path: Path, provider: str, field: str, failure: str,
 ):
     project, runtime, relocated, registry, replay_args, committed = _relocated_checkpoint(
-        tmp_path, monkeypatch, provider,
+        tmp_path, provider,
     )
     original_records = _historical_records(runtime)
     original_path = Path(committed[field])
@@ -162,7 +175,6 @@ def test_public_checkpoint_commit_does_not_truncate_hard_linked_artifacts(
     from loopx import state_refresh
     from loopx.history import reserve_unique_run_paths as reserve_real
 
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry, binding, delivery, _original = _missing(tmp_path, provider=provider)
     rc, context = _run_cli(registry, runtime, "checkpoint-context", *binding, cwd=project)
     assert rc == 0, context
@@ -204,3 +216,18 @@ def test_public_checkpoint_commit_does_not_truncate_hard_linked_artifacts(
     assert rc == 1 and rejected["ok"] is False, rejected
     assert rejected["error_code"] == "checkpoint_commit_unknown", rejected
     assert "checkpoint artifact is not a regular file" in rejected["error"]
+
+
+def test_checkpoint_context_io_streaming_file_sha256_parity(tmp_path: Path) -> None:
+    import hashlib
+
+    from loopx.control_plane.goals.checkpoint_context_io import _file_sha256
+
+    empty = tmp_path / "empty.jsonl"
+    empty.write_bytes(b"")
+    assert _file_sha256(empty) == hashlib.sha256(b"").hexdigest()
+
+    multi_chunk = tmp_path / "multi-chunk.jsonl"
+    payload = (b'{"classification":"checkpoint-seed","pad":"' + b"z" * 4096 + b'"}\n') * 160
+    multi_chunk.write_bytes(payload)
+    assert _file_sha256(multi_chunk) == hashlib.sha256(payload).hexdigest()

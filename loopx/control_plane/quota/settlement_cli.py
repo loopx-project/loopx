@@ -616,6 +616,9 @@ def quota_rollout_details(
         "quiet_noop_allowed": bool(agent_channel.get("quiet_noop_allowed")),
         "closeout_required": closeout_required,
     }
+    runtime_profile = scheduler_runtime_profile_for_execution_context(scheduler_execution_context)
+    if replan_obligation_id and runtime_profile is SchedulerRuntimeProfile.CODEX_APP_HEARTBEAT:
+        details["scheduler_runtime_profile"] = SchedulerRuntimeProfile.CODEX_APP_HEARTBEAT.value
     if closeout_required:
         details.update(heartbeat_admission_resume_details(todo_id=todo_id, selected_todo=selected_todo))
         details.update(heartbeat_admission_next_action_details(
@@ -689,15 +692,25 @@ def quota_rollout_details(
     if workspace_causality:
         details.update(delivery_workspace_causality_event_fields(workspace_causality))
     preparation = agent_channel.get("execution_preparation")
-    if (
+    native_work_inbox = (
         todo_id
         and (closeout_required or (isinstance(preparation, Mapping) and preparation.get("state") == "claim_required"))
-        and scheduler_runtime_profile_for_execution_context(scheduler_execution_context) in {
+        and runtime_profile in {
             SchedulerRuntimeProfile.CODEX_APP_HEARTBEAT,
             SchedulerRuntimeProfile.CODEX_APP_SSH_VISIBLE,
             SchedulerRuntimeProfile.ANTIGRAVITY_APP,
         }
-    ):
+    )
+    native_replan_inbox = (
+        not todo_id
+        and replan_obligation_id
+        and runtime_profile is SchedulerRuntimeProfile.CODEX_APP_HEARTBEAT
+        and payload.get("ok") is True
+        and payload.get("should_run") is True
+        and payload.get("normal_delivery_allowed") is False
+        and payload.get("effective_action") == EffectiveAction.AUTONOMOUS_REPLAN_REQUIRED.value
+    )
+    if native_work_inbox or native_replan_inbox:
         try:
             details["admitted_directory_sha256"] = native_workspace_digest(native_preparation_workspace(Path.cwd()))
         except (OSError, ValueError):

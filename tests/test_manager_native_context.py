@@ -492,3 +492,150 @@ def test_prepare_turn_context_slims_trusted_owner_antigravity_and_preserves_off_
     else:
         assert call == {"remote_evidence": True}
         assert "native_shell_read_guidance" not in result
+
+
+def test_primed_turn_elides_unchanged_subsections_inside_changed_goal(tmp_path, monkeypatch):
+    monkeypatch.delenv("LOOPX_CONTEXT_DELIVERY", raising=False)
+    monkeypatch.delenv("LOOPX_MANAGER_DELTA_DELIVERY", raising=False)
+
+    def _build_snapshot(snapshot_id: str, delivery_summary: str) -> dict:
+        return {
+            "schema_version": "manager_turn_context_v1",
+            "snapshot_id": snapshot_id,
+            "authorization_scope_id": "scope-subdelta-1",
+            "coverage": {"complete": True},
+            "context_delegation": {
+                "source_id": f"req-{snapshot_id}",
+                "mode": "context_only",
+                "targets": [{"goal_id": "active-goal", "agent_id": "worker-a"}],
+            },
+            "goals": [
+                {
+                    "goal_id": "active-goal",
+                    "description": "Short",
+                    "attention": {
+                        "status": "read",
+                        "source": "sqlite_v0",
+                        "authority_revision": "sqlite:rev:1",
+                        "coverage": {"known": 5, "included": 5, "omitted": 0},
+                        "items": [
+                            {
+                                "todo_id": f"att_{i}",
+                                "owner_must_act": i == 0,
+                                "blocker": {"cause": f"Blocker {i} " + ("细节说明" * 80)},
+                            }
+                            for i in range(5)
+                        ],
+                    },
+                    "current_todos": {
+                        "status": "read",
+                        "source": "sqlite_v0",
+                        "source_revision": "sha256:" + ("a" * 64),
+                        "observed_at": f"2026-12-08T00:0{0 if snapshot_id == 'snap-1' else 5}:00Z",
+                        "authority_revision": "sqlite:rev:1",
+                        "coverage": {"active": 8, "included": 8, "omitted": 0},
+                        "todos": [
+                            {
+                                "todo_id": f"todo_{i}",
+                                "priority": "P0" if i < 2 else "P1",
+                                "status": "open",
+                                "task_class": "advancement_task",
+                                "claimed_by": "worker-a",
+                                "title": f"Task {i}: " + ("详细验收标准与边界约束" * 30),
+                            }
+                            for i in range(8)
+                        ],
+                    },
+                    "agents": [
+                        {
+                            "agent_id": f"worker-{i}",
+                            "source_verified": True,
+                            "waiting_on": None,
+                            "todos": [
+                                {"todo_id": f"t_{i}_{j}", "title": "Agent todo detail " + ("x" * 120)}
+                                for j in range(4)
+                            ],
+                        }
+                        for i in range(4)
+                    ],
+                    "goal_lifecycle": {
+                        "schema_version": "goal_lifecycle_readback_v0",
+                        "status": "ready",
+                        "milestones": [
+                            {"id": f"m{i}", "title": f"Milestone {i} " + ("里程碑描述" * 40), "status": "open"}
+                            for i in range(4)
+                        ],
+                        "guards": [
+                            {"id": f"g{i}", "blocking": i == 0, "summary": "Guard condition " + ("y" * 120)}
+                            for i in range(3)
+                        ],
+                    },
+                    "recent_delivery_history": {
+                        "status": "read",
+                        "observed_at": f"2026-12-08T00:0{0 if snapshot_id == 'snap-1' else 5}:00Z",
+                        "deliveries": [
+                            {"todo_id": "todo_0", "summary": delivery_summary + (" 详情" * 200)},
+                        ],
+                    },
+                },
+            ],
+        }
+
+    adapter = _adapter()
+    adapter.cascade_id = "cascade-subdelta-1"
+    adapter._system_primed = False
+    adapter._manager_context_delta_baseline = None
+    adapter._pending_context_delta_state = None
+
+    snap1 = _build_snapshot("snap-1", "First delivery")
+    turn1 = native_manager_context(snap1, adapter, runtime_root=tmp_path, capture_root=tmp_path)
+    assert "context_delta" not in turn1
+    assert adapter._pending_context_delta_state is not None
+
+    # Simulate Turn 1 completion committing the delta baseline on the same cascade.
+    adapter._manager_context_delta_baseline = adapter._pending_context_delta_state.baseline
+    adapter._pending_context_delta_state = None
+    adapter._system_primed = True
+
+    # Turn 2: only recent_delivery_history changed; current_todos/attention/agents/goal_lifecycle
+    # are semantically unchanged (even though current_todos.observed_at ticked).
+    snap2 = _build_snapshot("snap-2", "Second newer delivery")
+    turn2 = native_manager_context(snap2, adapter, runtime_root=tmp_path, capture_root=tmp_path)
+    assert "context_delta" in turn2
+    delta = turn2["context_delta"]
+    assert delta["base_snapshot_id"] == "snap-1"
+    assert delta["changed_goal_ids"] == ["active-goal"]
+    elided = set(delta["unchanged_goal_subsections"]["active-goal"])
+    assert {"current_todos", "attention", "agents", "goal_lifecycle"} <= elided
+    assert "recent_delivery_history" not in elided
+    # Tiny description stays inline rather than being inflated by a stub.
+    assert turn2["goals"][0]["description"] == "Short"
+    assert "description" not in elided
+
+    goal2 = turn2["goals"][0]
+    for subkey in ("current_todos", "attention", "agents", "goal_lifecycle"):
+        assert goal2[subkey]["unchanged_since_snapshot"] == "snap-1"
+        assert goal2[subkey]["read_reference"]["pointer"] == f"/goals/0/{subkey}"
+    # Redundant agents_read_reference is removed when agents itself is elided.
+    assert "agents_read_reference" not in goal2
+    # Changed sub-section stays freshly projected (not marked unchanged).
+    assert "unchanged_since_snapshot" not in goal2["recent_delivery_history"]
+
+    # Sub-section delta meaningfully shrinks the changed active Goal vs full offloaded view.
+    full_offloaded = adapter._pending_context_delta_state.full_offloaded_context
+    assert len(json.dumps(turn2["goals"][0], ensure_ascii=False)) < len(
+        json.dumps(full_offloaded["goals"][0], ensure_ascii=False)
+    )
+    # Rollover fallback retains the complete un-elided Turn-1 offloaded view.
+    assert "unchanged_since_snapshot" not in full_offloaded["goals"][0]["current_todos"]
+    # Exact snapshot & pointer readbacks still work losslessly.
+    assert _read(goal2["current_todos"]["read_reference"]["command"])["selections"] == [
+        {"pointer": "/goals/0/current_todos", "value": snap2["goals"][0]["current_todos"]}
+    ]
+    assert _read(turn2["context_read"]["recovery_command"]) == snap2
+
+    # Negative case: when delta delivery is disabled or cascade_id changes, no sub-section elision occurs.
+    adapter.cascade_id = "cascade-different"
+    turn3 = native_manager_context(snap2, adapter, runtime_root=tmp_path, capture_root=tmp_path)
+    assert "context_delta" not in turn3
+    assert "unchanged_since_snapshot" not in turn3["goals"][0]["current_todos"]

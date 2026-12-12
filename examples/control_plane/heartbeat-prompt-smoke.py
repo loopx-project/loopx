@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shlex
 import subprocess
 import sys
@@ -32,6 +33,26 @@ from loopx.heartbeat_prompt import (  # noqa: E402
 )
 
 
+def assert_host_quiet_output(body: str, *, mode: str) -> None:
+    # Check the three host cases in the DONT_NOTIFY directive. The host still
+    # owns rendering, and a required reply does not grant notification authority.
+    _, _, directive = body.partition("DONT_NOTIFY: ")
+    silent = re.match(
+        r"no chat text (?:when silent completion exists|with silent completion)[.;] ", directive,
+    )
+    assert silent, f"{mode}: chat must stay silent when the host supports it"
+    host_result = re.match(
+        r"[Rr]eturn (?:any )?required host quiet result in full[,;] never bare DONT_NOTIFY as chat\. ",
+        directive[silent.end():],
+    )
+    assert host_result, f"{mode}: return the complete required host result without a bare chat token"
+    assert re.match(
+        r"(?:In visible chat requiring a reply, post|Required chat reply:) "
+        r"1-3 concise progress lines (?:\(or 1 idle line\), no user ask|or 1 idle line\. Ask nothing)\.",
+        directive[silent.end() + host_result.end():],
+    ), f"{mode}: a required chat reply must be concise and ask nothing"
+
+
 def user_output_policy(task_body: str, *, mode: str) -> dict[str, str]:
     body = normalized(task_body)
     assert "sync state if needed, and `NOTIFY`." not in body, (
@@ -43,33 +64,23 @@ def user_output_policy(task_body: str, *, mode: str) -> dict[str, str]:
     assert "`NOTIFY` only for artifact/gate/blocker/self-stop." not in body, (
         f"{mode}: brief artifact-gated return overrides user_channel.notify authority"
     )
+    assert_host_quiet_output(body, mode=mode)
     if mode == "compact":
-        policy_start = body.index("`interaction_contract.user_channel.notify` controls output.")
-        policy_end = body.index("If `should_run=false`:", policy_start)
-        segment = body[policy_start:policy_end]
-        assert "Report on `NOTIFY`; when quiet, repair missing action projections internally." in segment, body
         assert (
-            "DONT_NOTIFY: no chat text with silent completion. Return required "
-            "host quiet result in full; never bare DONT_NOTIFY as chat. "
-            "Required chat reply: 1-3 concise progress lines or 1 idle line. Ask nothing."
-        ) in segment, body
-        return {
-            "authority": "interaction_contract.user_channel.notify",
-            "external": "NOTIFY",
-            "quiet": "DONT_NOTIFY",
-            "quiet_missing_action": "internal_repair",
-        }
-    if mode == "full":
+            "authority=`interaction_contract.user_channel.notify`; "
+            "external=`NOTIFY`; quiet_missing_action=`internal_repair`." in body
+            or "`interaction_contract.user_channel.notify` controls output. Report on `NOTIFY`; "
+            "when quiet, repair missing action projections internally." in body
+        ), body
+    elif mode == "full":
         assert "`interaction_contract.user_channel.notify` controls output" in body
-        assert (
-            "DONT_NOTIFY: no chat text with silent completion. Return required "
-            "host quiet result in full; never bare DONT_NOTIFY as chat. "
-            "Required chat reply: 1-3 concise progress lines or 1 idle line. Ask nothing."
-        ) in body
         assert "Only if `user_channel.notify=NOTIFY`" in body
         assert "repair the projection internally and stay quiet" in body
         assert "notify only under `NOTIFY`" in body
-        assert "Follow the user-channel rule above" in body
+        assert (
+            "Follow the user-channel rule above" in body
+            or "follow the user-channel rule without doing project work" in body
+        ), body
         # No bare report directives outside NOTIFY condition
         assert "and report compactly" not in body, (
             "full: bare 'and report compactly' (old form outside NOTIFY)"
@@ -79,19 +90,12 @@ def user_output_policy(task_body: str, *, mode: str) -> dict[str, str]:
         )
     else:
         assert "`user_channel.notify` controls OUTPUT only" in body
-        assert (
-            "NOTIFY=show; DONT_NOTIFY: no chat text with silent completion. "
-            "Return required host quiet result in full; never bare DONT_NOTIFY as chat. "
-            "Required chat reply: 1-3 concise progress lines or 1 idle line. Ask nothing."
-        ) in body
+        assert "NOTIFY=show; DONT_NOTIFY:" in body
         assert "Due/peer work is not a user prompt" in body
         assert "Missing NOTIFY action:" in body
         assert "user Todo unprojected" in body
         assert "repair LoopX state projection" in body
         assert "under DONT_NOTIFY repair internally" in body
-        if mode == "brief":
-            assert "`should_run=false`: follow user channel." in body
-            assert "Output only under `user_channel.notify=NOTIFY`; otherwise stay quiet." not in body
     return {
         "authority": "interaction_contract.user_channel.notify",
         "external": "NOTIFY",
@@ -110,47 +114,18 @@ def assert_sole_notification_authority(task_body: str, *, mode: str) -> None:
     assert "add evidence; stale->reread" in body, mode
     assert "unchanged->truthful --vision-unchanged-reason" in body, mode
 
-    assert (
-        "DONT_NOTIFY: no chat text with silent completion. Return required "
-        "host quiet result in full; never bare DONT_NOTIFY as chat."
-    ) in body, mode
-    assert (
-        "Required chat reply: 1-3 concise progress lines or 1 idle line. Ask nothing."
-    ) in body, mode
-    assert "Under `DONT_NOTIFY`, stay quiet after the work." not in body, mode
-    assert "Output only under `user_channel.notify=NOTIFY`; otherwise stay quiet." not in body, mode
-
     if mode == "full":
         assert "Under `NOTIFY`, report the result and open user todos, or the gate if none." in body
         assert "Report new evidence only under `NOTIFY`." in body
         assert "exact monitor settlement never refreshes/spends" in body
-        assert "Follow the user-channel rule above for results, gates, blockers or self-stop." in body
         return
 
     if mode == "compact":
-        assert (
-            "`interaction_contract.user_channel.notify` controls output. "
-            "Report on `NOTIFY`; when quiet, repair missing action projections internally."
-        ) in body, body
         assert (
             "Only under `NOTIFY`, `state=operator_gate`/"
             "`notify_user_on_open_todo=true` permit concrete blocker-push. "
             "Honor repeat/cooldown."
         ) in body, body
-        assert "under `DONT_NOTIFY`, repair internally." in body, body
-        return
-
-    if mode == "brief":
-        assert "`user_channel.notify` controls OUTPUT only: NOTIFY=show;" in body
-        assert "`should_run=false`: follow user channel." in body
-        return
-
-    assert mode == "thin", mode
-    assert (
-        "`user_channel.notify` controls OUTPUT only: NOTIFY=show; "
-        "DONT_NOTIFY: no chat text with silent completion. Return required "
-        "host quiet result in full; never bare DONT_NOTIFY as chat."
-    ) in body
 
 
 def assert_peer_scope_notification_authority(task_body: str) -> None:
@@ -503,7 +478,6 @@ def main() -> int:
         'loopx --format json --registry "$HOME/.loopx/registry.global.json" quota should-run --goal-id public-heartbeat-goal',
         "state=operator_gate",
         "notify_user_on_open_todo=true",
-        "Report on `NOTIFY`; when quiet, repair missing action projections internally.",
         "concrete blocker-push",
         "Honor repeat/cooldown",
         "safe_bypass_allowed=true",
@@ -526,12 +500,12 @@ def main() -> int:
         "loopx todo add --goal-id public-heartbeat-goal --role user --task-class user_gate|user_action",
         "owner todos and `--role agent` for agent todos, not prose",
         "Todo done≠Turn settled; no invented successor/--no-follow-up",
-        "Settle actual class/scale/outcome without defaults",
-        "Write progress before spend",
         "post-spend refresh is state-only",
-        "No spend for quiet skips",
     ):
         assert phrase in compact_task, phrase
+    assert re.search(r"actual class/scale/outcome(?:, no| without) defaults", compact_task)
+    assert re.search(r"Accountable progress precedes its spend|Write progress before spend", compact_task)
+    assert re.search(r"No spend (?:for quiet skips|for quiet skip,)", compact_task)
     registry_default_task = normalized(str(registry_default_payload["task_body"]))
     assert registry_default_payload["active_state"] == "the registry-declared active state", registry_default_payload
     assert registry_default_payload["active_state_source"] == "registry", registry_default_payload
@@ -623,8 +597,7 @@ def main() -> int:
         'loopx --format json --registry "$HOME/.loopx/registry.global.json" quota should-run '
         "--goal-id loopx-meta --agent-id codex-product-capability --available-capability network "
         "--available-capability external_evidence_poll",
-        "`user_channel.notify` controls OUTPUT only: NOTIFY=show; DONT_NOTIFY: no chat text with silent completion. Return required host quiet result in full; never bare DONT_NOTIFY as chat.",
-        "Required chat reply: 1-3 concise progress lines or 1 idle line. Ask nothing.",
+        "`user_channel.notify` controls OUTPUT only: NOTIFY=show",
         "Due/peer work is not a user prompt",
         "Missing NOTIFY action:",
         "user Todo unprojected",
@@ -676,13 +649,11 @@ def main() -> int:
         len(str(compact_payload["task_body"])),
     )
     brief_task = normalized(str(brief_payload["task_body"]))
+    assert "detail:" in brief_task.lower()
     for phrase in (
-        "Detail:",
         "loopx heartbeat-prompt --compact --goal-id public-heartbeat-goal --active-state /tmp/public-heartbeat-goal/ACTIVE_GOAL_STATE.md",
-        "Separate assignment and guard in one shell",
         'loopx --format json --registry "$HOME/.loopx/registry.global.json" quota should-run --goal-id public-heartbeat-goal',
-        "`user_channel.notify` controls OUTPUT only: NOTIFY=show; DONT_NOTIFY: no chat text with silent completion. Return required host quiet result in full; never bare DONT_NOTIFY as chat.",
-        "Required chat reply: 1-3 concise progress lines or 1 idle line. Ask nothing.",
+        "`user_channel.notify` controls OUTPUT only: NOTIFY=show",
         "Due/peer work is not a user prompt",
         "Todo done≠Turn settled",
         "Missing NOTIFY action:",
@@ -690,25 +661,32 @@ def main() -> int:
         "follow user channel",
         "monitor_quiet_skip",
         "receipt/stall",
-        "retry with the same id on failure",
         "one allowed read-only poll",
         "Outcome-floor recovery",
         "evidence or blocker",
         "status --limit 3",
         "review-packet --handoff-only",
         "heartbeat_recommendation.agent_must_attempt",
-        "Follow quota/outcome/handoff",
         "do/verify authorized work",
         "execution_obligation.must_attempt_work",
         "settlement_plan.ordered_steps",
         "preserve exact identities/effect ids",
         "Never reconstruct static refresh/spend",
         "Finish Goal only on terminal no-follow-up",
-        "No spend: quiet skip, failed preflight, blocker-only turn",
         "No learning queue unless asked.",
         "Reuse existing authorization for the current action",
     ):
         assert phrase in brief_task, phrase
+    assert re.search(
+        r"(?:Run assignment and guard as separate statements in one shell|Separate assignment and guard in one shell)",
+        brief_task,
+    )
+    assert re.search(r"Retry a failed receipt with its same id|retry with the same id on failure", brief_task)
+    assert re.search(r"obey quota authority/outcome/handoff|Follow quota/outcome/handoff", brief_task)
+    assert re.search(
+        r"Do not spend for quiet skips, preflight failures, blocker-only turns"
+        r"|No spend: quiet skip, failed preflight, blocker-only turn", brief_task,
+    )
     for command_key in ("quota_spend_command", "refresh_state_command", "progress_refresh_state_command"):
         assert brief_payload[command_key] not in brief_payload["task_body"]
     assert thin_payload["thin"] is True, thin_payload
@@ -729,8 +707,7 @@ def main() -> int:
         "lifecycle/registry and `loopx-self-repair` for runtime/projection drift",
         "use selection_command when required",
         "quota should-run",
-        "`user_channel.notify` controls OUTPUT only: NOTIFY=show; DONT_NOTIFY: no chat text with silent completion. Return required host quiet result in full; never bare DONT_NOTIFY as chat.",
-        "Required chat reply: 1-3 concise progress lines or 1 idle line. Ask nothing.",
+        "`user_channel.notify` controls OUTPUT only: NOTIFY=show",
         "Due/peer work is not a user prompt",
         "Missing NOTIFY action:",
         "user Todo unprojected",

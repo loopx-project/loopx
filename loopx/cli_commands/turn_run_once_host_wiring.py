@@ -19,6 +19,7 @@ from ..control_plane.goals.first_party_host_admission import (
 )
 from ..control_plane.quota.settlement import SettlementIdentity
 from ..control_plane.turn_driver import inspect_loopx_turn_journal
+from ..control_plane.turn_driver.decision_capture import LocalChatHostRunner
 from ..control_plane.turn_driver.quiet_turn_store import build_cli_quiet_turn_option
 from ..hosts.capabilities import builtin_native_session_file
 from ..usage_ping import capture_failure
@@ -86,7 +87,9 @@ def resolve_turn_host_execution_binding(
     session_binding_resolver: Callable[[Mapping[str, Any]], dict[str, Any] | None] | None = None
     dispatch_operation: str | None = None
 
-    if args.host == "codex-app-server" or (args.host == "oar" and native_host_runner is not None):
+    if args.host == "codex-app-server" or (
+        args.host in {"oar", "ark-managed-agent"} and native_host_runner is not None
+    ):
         assert native_host_runner is not None
         native_admission = (goal_admission or FirstPartyHostGoalAdmission.for_plan(
             registry_path=registry_path, goal_id=args.goal_id, planned_goal_ref=goal_ref,
@@ -96,7 +99,7 @@ def resolve_turn_host_execution_binding(
             return native_host_runner(request, lambda: native_admission.launch_lifetime(
                 operation="native_conversation_turn_launch"))
 
-        host_runner = run_native_host
+        host_runner = LocalChatHostRunner(run_native_host)
         session_binding_resolver = native_session_binding_resolver
     elif args.host == "codex-cli":
         if role_preview is not None:
@@ -193,6 +196,44 @@ def resolve_turn_host_execution_binding(
             ))
 
         session_binding_resolver = resolve_oar_session
+    elif args.host == "ark-managed-agent":
+        from ..control_plane.turn_driver.ark_ma_turn_host import (
+            ark_ma_turn_session_file,
+            build_ark_ma_turn_host_runner,
+        )
+
+        def _observe_ark_summary(summary: Any) -> None:
+            if observe_usage is None:
+                return
+            measurement = summary.host_attempt_usage_measurement()
+            if measurement is not None:
+                observe_usage(measurement)
+
+        host_runner = build_ark_ma_turn_host_runner(
+            args,
+            runtime_root=runtime_root,
+            registry_path=registry_path,
+            goal_ref=goal_ref,
+            goal_admission=goal_admission,
+            current_launch_decision=current_launch_decision,
+            on_event_summary=_observe_ark_summary,
+        )
+
+        def resolve_ark_ma_session(envelope: Mapping[str, Any]) -> dict[str, str] | None:
+            session_scope = str((payload.get("session", {}).get("context_policy") or {}).get("binding_scope") or "todo")
+            return cast(dict[str, str] | None, run_once_module.codex_cli_session_binding(
+                runtime_root, goal_admission=goal_admission, host="ark-managed-agent",
+                session_scope=session_scope,
+                session_file=ark_ma_turn_session_file(
+                    getattr(args, "ark_ma_env", None),
+                    str(getattr(args, "ark_ma_agent_id", None) or ""),
+                ),
+                include_native_session_digest=True,
+                **({"work_contract": payload["work_contract"]} if "work_contract" in payload
+                   else {"turn_envelope": envelope}),
+            ))
+
+        session_binding_resolver = resolve_ark_ma_session
 
     return host_runner, session_binding_resolver, dispatch_operation
 
@@ -305,7 +346,7 @@ def resolve_turn_execution_wiring(
         observed_host_usage = measurement
 
     observe_codex_usage = (
-        args.host == "codex-cli"
+        args.host in {"codex-cli", "ark-managed-agent"}
         and role_preview is None
         and not getattr(args, "codex_operation_tools", False)
     )

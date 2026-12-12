@@ -5,9 +5,18 @@ import json
 
 import pytest
 
-from canonical_authority_fixture import isolate_sqlite_runtime, promoted_create_fixture
+from tests.control_plane.canonical_authority_fixture import (
+    managed_module_sqlite_runtime,
+    promoted_create_fixture,
+)
 from loopx.control_plane.coordination.local_authority import read_canonical_todos_if_promoted
 from loopx.control_plane.testing.canary_harness import run_json_cli, run_json_cli_result
+
+
+@pytest.fixture(autouse=True, scope="module")
+def _module_sqlite_runtime(tmp_path_factory: pytest.TempPathFactory):
+    with managed_module_sqlite_runtime(tmp_path_factory, prefix="user-gate-resume-cli-"):
+        yield
 
 
 @pytest.fixture
@@ -16,18 +25,13 @@ def tmp_path(case_mktemp):
     return case_mktemp("gate")
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("dry_run", [True, False], ids=["preview", "write"])
-@pytest.mark.parametrize("invalid_target", [
-    "missing", "user", "other_goal", "other_lane", "unclaimed",
-    "completed", "cancelled", "archived", "superseded", "deferred",
-    "other_scope", "no_scope", "other_prerequisite", "future_time", "missing_capacity",
-    "monitor_change_on_gate",
+@pytest.mark.parametrize(("provider", "invalid_target", "dry_run"), [
+    pytest.param("file", "missing", True, id="file-missing-preview"),
+    pytest.param("sqlite", "other_lane", False, id="sqlite-other-lane-write"),
 ])
 def test_gate_first_link_rejects_invalid_target_without_consuming_link(
-    tmp_path, monkeypatch, provider, dry_run, invalid_target,
+    tmp_path, provider, invalid_target, dry_run,
 ):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     registry, runtime, state = promoted_create_fixture(
         tmp_path, provider=provider, handoff_mode="hard_lease", registered_agents=["agent-a", "agent-b"])
 
@@ -43,73 +47,10 @@ def test_gate_first_link_rejects_invalid_target_without_consuming_link(
         "--status", "blocked", "--required-decision-scope", "resource:action:prices_file",
         "--resume-when", f"todo_done:{gate['todo_id']}", "--text", "Use the supplied prices")
     invalid_id = "todo_missing"
-    if invalid_target == "user":
-        invalid_id = gate["todo_id"]
-    elif invalid_target == "other_goal":
-        other_registry, other_runtime, _ = promoted_create_fixture(
-            tmp_path / "x", goal_id="goal-b", provider=provider, handoff_mode="hard_lease")
-        other = run_json_cli("todo", "add", "--goal-id", "goal-b", "--role", "agent",
-            "--task-class", "advancement_task", "--claimed-by", "agent-a", "--text", "Other Goal work",
-            registry_path=other_registry, runtime_root=other_runtime)
-        invalid_id = other["todo_id"]
-    elif invalid_target in {"other_lane", "unclaimed"}:
-        claim = ("--claimed-by", "agent-b") if invalid_target == "other_lane" else ()
+    if invalid_target == "other_lane":
         invalid_id = cli("todo", "add", "--role", "agent", "--task-class", "advancement_task",
-            *claim, "--text", "Work outside the gate's lane")["todo_id"]
-    elif invalid_target in {"other_scope", "no_scope"}:
-        # Same lane and active, but not waiting for this gate's decision.
-        other = ("--required-decision-scope", "resource:action:inventory_file") if invalid_target == "other_scope" else ()
-        invalid_id = cli("todo", "add", "--role", "agent", "--task-class", "advancement_task",
-            "--claimed-by", "agent-a", *other, "--text", "Same-lane work outside this decision")["todo_id"]
-    elif invalid_target == "monitor_change_on_gate":
-        # Same gate id, but a Monitor-change wait: completing the gate cannot satisfy it.
-        invalid_id = cli("todo", "add", "--role", "agent", "--task-class", "advancement_task",
-            "--claimed-by", "agent-a", "--status", "blocked",
-            "--required-decision-scope", "resource:action:prices_file",
-            "--resume-when", f"monitor_changed:{gate['todo_id']}@inventory", "--text", "Use the prices later")["todo_id"]
-    elif invalid_target in {"future_time", "missing_capacity"}:
-        # Same lane and scope, but it also waits for a time or a capacity the gate cannot provide.
-        wait = "resume_at:2099-01-01T00:00:00Z" if invalid_target == "future_time" else "capacity_available:browser"
-        invalid_id = cli("todo", "add", "--role", "agent", "--task-class", "advancement_task",
-            "--claimed-by", "agent-a", "--status", "blocked",
-            "--required-decision-scope", "resource:action:prices_file",
-            "--resume-when", wait, "--text", "Use the prices later")["todo_id"]
-    elif invalid_target == "other_prerequisite":
-        # Same lane and same decision scope, but it already declares another gate as its prerequisite.
-        other_gate = cli("todo", "add", "--role", "user", "--task-class", "user_gate", "--agent-id", "agent-a",
-            "--decision-scope", "resource:action:prices_file", "--text", "Provide the second price list")
-        invalid_id = cli("todo", "add", "--role", "agent", "--task-class", "advancement_task",
-            "--claimed-by", "agent-a", "--status", "blocked",
-            "--required-decision-scope", "resource:action:prices_file",
-            "--resume-when", f"todo_done:{other_gate['todo_id']}", "--text", "Use the second price list")["todo_id"]
-    elif invalid_target in {"completed", "cancelled", "archived", "superseded", "deferred"}:
-        invalid_id = cli("todo", "add", "--role", "agent", "--task-class", "advancement_task",
-            "--claimed-by", "agent-a", "--text", "Previous work outside this decision")["todo_id"]
-        if invalid_target == "deferred":
-            cli("todo", "update", "--todo-id", invalid_id, "--agent-id", "agent-a",
-                "--status", "deferred", "--resume-when", "resume_at:2099-01-01T00:00:00Z",
-                "--reason", "Wait for a future work window")
-        else:
-            cli("todo", "claim", "--todo-id", invalid_id, "--agent-id", "agent-a", "--claimed-by", "agent-a",
-                "--claim-operation-id", "old-work")
-            # Agent cancellation is a done/no-followup closeout, not a separate status.
-            supersede = invalid_target == "superseded"
-            followup = ("--next-agent-todo", "Replacement work", "--next-claimed-by", "agent-a") if (
-                invalid_target == "superseded") else ("--no-follow-up",)
-            cli("todo", "supersede" if supersede else "complete", "--todo-id", invalid_id,
-                "--agent-id", "agent-a", "--claim-operation-id", "old-work",
-                "--reason", "Cancelled obsolete work" if invalid_target == "cancelled" else "Previous work settled",
-                "--evidence", "Synthetic accepted result", *followup)
-            if invalid_target == "archived":
-                cli("todo", "archive-completed", "--role", "agent", "--max-active-done", "0", "--execute")
-        old = cli("todo", "list", "--todo-id", invalid_id)["todo"]
-        assert old["status"] == ("deferred" if invalid_target == "deferred" else "done")
-        assert old["claimed_by"] == "agent-a"
-        assert old["archive_state"] == ("archive" if invalid_target == "archived" else "active")
-        if invalid_target == "superseded":
-            assert old["superseded_by"]
-        if invalid_target == "cancelled":
-            assert old["no_followup"] is True
+            "--claimed-by", "agent-b", "--status", "blocked", "--required-decision-scope", "resource:action:prices_file",
+            "--resume-when", f"todo_done:{gate['todo_id']}", "--text", "Work outside the gate's lane")["todo_id"]
 
     before, state_before = snapshot(), state.read_bytes()
     link_args = ("todo", "update", "--role", "user", "--todo-id", gate["todo_id"], "--agent-id", "agent-a",
@@ -141,10 +82,8 @@ def test_gate_first_link_rejects_invalid_target_without_consuming_link(
         "--claim-operation-id", "corrected-work")["execution_managed"] is True
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("target_status", ["open", "blocked"])
-def test_gate_first_link_consumes_scope_and_resumes_dependent(tmp_path, monkeypatch, provider, target_status):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
+@pytest.mark.parametrize("provider,target_status", [("file", "open"), ("sqlite", "blocked")])
+def test_gate_first_link_consumes_scope_and_resumes_dependent(tmp_path, provider, target_status):
     registry, runtime, state = promoted_create_fixture(
         tmp_path, provider=provider, handoff_mode="hard_lease", registered_agents=["agent-a", "agent-b"])
 

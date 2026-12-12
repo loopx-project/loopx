@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import type { Thread } from '../api';
+import type { Api, Thread } from '../api';
 import { t } from '../i18n';
 import type { GoalSection } from '../loopx/goal-navigation';
 import { goalStatusInfo, goalTodoProgress, isPlaceholderGoalText } from '../loopx/goal-summary';
@@ -15,7 +15,10 @@ export const GOAL_PANEL_DEFAULT_WIDTH = 448;
 
 export interface GoalDetailPanelProps {
   token: string | undefined;
+  surfaceApi?: Api;
+  hostId?: string | null;
   goalId: string;
+  machineAvailable?: boolean;
   title: string;
   goal?: LoopxGoal;
   attention?: LoopxAttention;
@@ -31,6 +34,7 @@ export interface GoalDetailPanelProps {
   onBack?: () => void;
   onBrowseFiles: (threadId: string) => void;
   onOpenConversation?: () => void;
+  onOpenManagedSession?: () => void;
   onChanged: () => void;
 }
 
@@ -41,7 +45,10 @@ export interface GoalDetailPanelProps {
  */
 export function GoalDetailPanel({
   token,
+  surfaceApi,
+  hostId = null,
   goalId,
+  machineAvailable = true,
   title,
   goal,
   attention,
@@ -56,6 +63,7 @@ export function GoalDetailPanel({
   onBack,
   onBrowseFiles,
   onOpenConversation,
+  onOpenManagedSession,
   onChanged,
 }: GoalDetailPanelProps) {
   const [localRevision, setLocalRevision] = useState(0);
@@ -142,6 +150,16 @@ export function GoalDetailPanel({
             )}
           </div>
           <div className="goal-sidebar-controls">
+            {onOpenManagedSession && goal?.registeredAgents?.length ? (
+              <button
+                type="button"
+                className="ghost goal-sidebar-managed"
+                data-testid="goal-sidebar-open-managed"
+                onClick={onOpenManagedSession}
+              >
+                {t('loopx.original.openManaged')}
+              </button>
+            ) : null}
             {goal && (goal.activationState === 'active' || goal.activationState === 'stopped') && (
               <GoalLifecycle token={token} goal={goal} onChanged={handleChanged} placement="below" />
             )}
@@ -189,7 +207,10 @@ export function GoalDetailPanel({
               <GoalDetails
                 key={goalId}
                 token={token}
+                surfaceApi={surfaceApi}
+                hostId={hostId}
                 goalId={goalId}
+                machineAvailable={machineAvailable}
                 goal={goal}
                 threads={threads}
                 refreshKey={refreshKey + localRevision}

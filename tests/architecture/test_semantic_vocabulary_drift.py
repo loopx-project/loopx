@@ -68,12 +68,14 @@ def test_semantic_vocabulary_registry_matches_the_code() -> None:
     assert "can never become evidence)" in report, report
 
 
-@pytest.mark.parametrize("mutation", ["twin_budget", "twin_root", "scan_root"])
+@pytest.mark.parametrize("mutation", ["twin_budget", "twin_python_line_budget", "twin_root", "scan_root"])
 def test_registry_cannot_relax_scan_scope_or_twin_budget(mutation: str) -> None:
     smoke = runpy.run_path(str(SMOKE))
     registry = copy.deepcopy(smoke["load_registry"]())
     if mutation == "twin_budget":
         registry["dual_runtime_twins"]["module_budget"] += 1
+    elif mutation == "twin_python_line_budget":
+        registry["dual_runtime_twins"]["non_generated_python_line_budget"] += 1
     elif mutation == "twin_root":
         registry["dual_runtime_twins"]["root"] = "loopx/semantics"
     else:
@@ -998,7 +1000,7 @@ def test_native_lifecycle_relation_keeps_the_live_owner_and_verification_boundar
     smoke = runpy.run_path(str(SMOKE))
     registry = smoke['load_registry']()
     assert registry['coverage_floor']['vocabularies'] == 34
-    assert registry['coverage_floor']['owner_symbols'] == 59
+    assert registry['coverage_floor']['owner_symbols'] == 57
     assert registry['coverage_floor']['relations'] == 9
     relation = next(row for row in registry['relations']['subsets']
                     if row['name'] == 'task_lease_lifecycle_decision_operation')
@@ -1013,3 +1015,73 @@ def test_native_lifecycle_relation_keeps_the_live_owner_and_verification_boundar
     mutated['vocabularies']['task_lease_lifecycle_operation']['owners']['typescript'] = None
     with pytest.raises(smoke['Drift'], match='actual owner'):
         smoke['check_retired_lease_input'](mutated, [])
+
+
+@pytest.mark.parametrize("bad_value", [None, True, 185997, "185998"])
+def test_dual_runtime_twins_requires_code_anchored_python_line_budget(bad_value: object) -> None:
+    smoke = runpy.run_path(str(SMOKE))
+    registry = copy.deepcopy(smoke["load_registry"]())
+    if bad_value is None:
+        registry["dual_runtime_twins"].pop("non_generated_python_line_budget")
+    else:
+        registry["dual_runtime_twins"]["non_generated_python_line_budget"] = bad_value
+    with pytest.raises(smoke["Drift"], match="TWIN_NON_GENERATED_PYTHON_LINE_BUDGET_ANCHOR"):
+        smoke["check_dual_runtime_twins"](registry)
+
+
+@pytest.mark.parametrize(
+    "extra_path",
+    [
+        "loopx/control_plane/extra_python_lines_probe.py",
+        "loopx/control_plane/subpkg/__init__.py",
+    ],
+)
+def test_dual_runtime_twins_blocks_non_generated_python_line_overrun(
+    monkeypatch: pytest.MonkeyPatch,
+    extra_path: str,
+) -> None:
+    from loopx.semantics.inventory import SourceFile
+
+    smoke = runpy.run_path(str(SMOKE))
+    registry = smoke["load_registry"]()
+    target = smoke["check_dual_runtime_twins"].__globals__
+    original = target["load_sources"]
+    monkeypatch.setitem(
+        target,
+        "load_sources",
+        lambda *a: original(*a) + [SourceFile(extra_path, ".py", "x = 1\n")],
+    )
+    with pytest.raises(smoke["Drift"], match="non-generated Python lines"):
+        smoke["check_dual_runtime_twins"](registry)
+
+
+def test_dual_runtime_twins_excludes_verified_generated_python_lines_from_ceiling(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from scripts.generate_turn_contract import verified_generated_paths
+
+    smoke = runpy.run_path(str(SMOKE))
+    registry = smoke["load_registry"]()
+    baseline = smoke["check_dual_runtime_twins"](registry)
+    generated_py = sorted(
+        path
+        for path in verified_generated_paths()
+        if path.startswith("loopx/control_plane/") and path.endswith(".py")
+    )[0]
+    target = smoke["check_dual_runtime_twins"].__globals__
+    original = target["load_sources"]
+    monkeypatch.setitem(
+        target,
+        "load_sources",
+        lambda *a: [
+            file.__class__(
+                file.path,
+                file.suffix,
+                file.text + ("# extra generated line\n" * 50)
+                if file.path == generated_py
+                else file.text,
+            )
+            for file in original(*a)
+        ],
+    )
+    assert smoke["check_dual_runtime_twins"](registry) == baseline

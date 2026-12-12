@@ -41,6 +41,7 @@ from .goal_instance_scope import (
     collaboration_goal_scope,
     decide_collaboration_lifecycle,
     goal_accepts_collaboration,
+    retry_mailbox_operation,
 )
 from ...agent_registry import registered_agent_ids_for_goal
 from ...thread_agent_binding import resolve_thread_agent_binding
@@ -199,6 +200,32 @@ def _publication_lock(root: Path, request_id: str, scope, operation_path: Path, 
             yield
 
 
+def _evaluate_delegation_dag_guard(
+    source_agent_id: str,
+    target_agent_id: str,
+    ancestor_hops: list[dict[str, Any]],
+    *,
+    max_hop_depth: int | None = None,
+    already_committed: bool = False,
+) -> dict[str, Any]:
+    """Enforce transitive delegation DAG cycle and max_hop_depth via the TS owner."""
+    from ..effect_runtime import EffectRuntimeRejected, effect_runtime_result
+
+    payload: dict[str, Any] = {
+        "source_agent_id": source_agent_id,
+        "target_agent_id": target_agent_id,
+        "ancestor_hops": ancestor_hops,
+    }
+    if max_hop_depth is not None:
+        payload["max_hop_depth"] = max_hop_depth
+    if already_committed:
+        payload["already_committed"] = True
+    try:
+        return dict(effect_runtime_result("collaboration.delegation.dag_guard", payload))
+    except EffectRuntimeRejected as exc:
+        raise ValueError(str(exc)) from exc
+
+
 @effect_runtime_request_scope()
 def request(
     root,
@@ -212,6 +239,7 @@ def request(
     *,
     caller_goal_ref=None,
     host_route=None,
+    max_hop_depth: int | None = None,
 ):
     normalized = normalize_request(
         {"goal_id": goal_id, "agent_id": target_agent_id, "brief": brief}
@@ -254,6 +282,7 @@ def request(
                     "peer host route is not bound to the receiving Agent"
                 )
         inherited = None
+        ancestor_hops: list[dict[str, Any]] = []
         if parent_request_id:
             parent = _entry(
                 root,
@@ -262,14 +291,20 @@ def request(
                 parent_request_id,
                 scope=goal_scope,
             )
-            require_parent_context_access(
+            access = require_parent_context_access(
                 root, registry, parent, target_agent_id, scope=goal_scope
             )
+            ancestor_hops = list(access.get("ancestor_hops") or [])
             inherited = parent.get("inherited_context") or {
                 "request_id": parent_request_id,
                 "message": parent["message"],
                 **({"brief": parent["brief"]} if "brief" in parent else {}),
             }
+        configured_max_hops = max_hop_depth
+        if configured_max_hops is None:
+            coordination = goal_scope.goal.get("coordination")
+            if isinstance(coordination, dict) and "max_delegation_hop_depth" in coordination:
+                configured_max_hops = coordination.get("max_delegation_hop_depth")
         source_id, operation_path = _operation_address(root, goal_scope, source_agent_id, operation_id)
         request_id = _hash(
             [source_id, _target(goal_id, target_agent_id, goal_scope)]
@@ -309,6 +344,15 @@ def request(
                 prior_entry = _read_file(path)
             plan = plan_request_publication(row,
                 entry=prior_entry, operation=prior_operation)
+            # Tightened max_hop_depth ceilings govern new publications only; an
+            # already-committed identical operation recovers its original receipt.
+            dag_guard = _evaluate_delegation_dag_guard(
+                source_agent_id,
+                target_agent_id,
+                ancestor_hops,
+                max_hop_depth=configured_max_hops,
+                already_committed=prior_operation is not None or bool(plan["replayed"]),
+            )
             route = peer_mailbox.route_for_request(plan["operation"])
             route_path = _root(root) / "roundtrips" / (request_id + ".json")
             if route_path.exists() and _read_file(route_path) != route:
@@ -339,6 +383,7 @@ def request(
             "todo_created": False,
             "priority_changed": False,
             "execution_interrupted": False,
+            "delegation_dag": dag_guard,
         }
 
 
@@ -370,11 +415,11 @@ def read_turn_peer_returns(root, registry, goal_id, agent_id, *,
 
     _runtime_fingerprint_for_request()
     try:
-        with collaboration_goal_scope(
+        return retry_mailbox_operation(
+            lambda scope: returns(root, goal_id, agent_id, mark_read=True, scope=scope,
+                                  turn_instance_id=turn_instance_id, cursor=cursor),
             registry, goal_id=goal_id, agents=(agent_id,), caller_goal_ref=caller_goal_ref,
-        ) as scope:
-            return returns(root, goal_id, agent_id, mark_read=True, scope=scope,
-                           turn_instance_id=turn_instance_id, cursor=cursor)
+        )
     except EffectRuntimeResponseAmbiguous as exc:
         raise ValueError(
             "Peer result delivery is uncertain. Repeat the same peer result read in this work Turn "
@@ -503,13 +548,8 @@ def consume_return(
 
     turn_instance_id = normalize_turn_instance_id(turn_instance_id)
     if scope is None and registry is not None:
-        with collaboration_goal_scope(
-            registry,
-            goal_id=goal_id,
-            agents=(agent_id,),
-            caller_goal_ref=caller_goal_ref,
-        ) as goal_scope:
-            return consume_return(
+        return retry_mailbox_operation(
+            lambda goal_scope: consume_return(
                 root,
                 goal_id,
                 agent_id,
@@ -519,7 +559,12 @@ def consume_return(
                 turn_instance_id=turn_instance_id,
                 disposition=disposition,
                 read_token=read_token,
-            )
+            ),
+            registry,
+            goal_id=goal_id,
+            agents=(agent_id,),
+            caller_goal_ref=caller_goal_ref,
+        )
     if not turn_instance_id:
         raise ValueError("peer result acknowledgement requires the current Turn identity")
     if disposition not in {"accepted", "deferred", "rejected"}:
@@ -555,15 +600,18 @@ def consume_return(
     ):
         raise ValueError("peer return scope mismatch")
     folder = _root(root) / "replies" / request_id
-    from .inbox import result_paths, result_identity_matches
+    from .inbox import result_identity_matches
 
-    result_path = next((p for p in result_paths(folder) if p.stem == result_key and p.stem != "decision"), None)
-    if result_path is None:
+    if not peer_mailbox.is_conclusion_key(result_key):
         raise ValueError("read the peer conclusion before acknowledging it; requested result is unavailable")
+    result_path = folder / (result_key + ".json")
+    try:
+        reply = _read(result_path)
+    except FileNotFoundError as exc:
+        raise ValueError("read the peer conclusion before acknowledging it; requested result is unavailable") from exc
     delivery_path = result_path.with_name(result_key + ".delivery.json")
     if not delivery_path.exists():
         raise ValueError("read the peer conclusion before acknowledging it")
-    reply = _read(result_path)
     if not result_identity_matches(reply, row, result_path) or reply.get("phase") != "conclusion" or any(
         reply.get(k) != row.get(k)
         for k in (
@@ -710,6 +758,7 @@ def read_inbox(
     caller_goal_ref=None,
     turn_instance_id=None,
     attention_only=False,
+    summarize_assessed_requests=False,
 ):
     """Read the Inbox. Only the host's invocation-bound reader supplies a Turn ID."""
     from .inbox import _pending_result
@@ -727,12 +776,12 @@ def read_inbox(
         **({"turn_instance_id": turn_instance_id} if turn_instance_id else {})}
     if attention_only:
         read_arguments["attention_only"] = True
+        if summarize_assessed_requests:
+            read_arguments["summarize_assessed_requests"] = True
     # Resolve the observation and receipt runtime revision before taking the
     # Goal lock. Authority is still loaded and checked at each read stage.
     _runtime_fingerprint_for_request()
-    with collaboration_goal_scope(
-        registry, goal_id=goal_id, agents=(agent_id,), caller_goal_ref=caller_goal_ref,
-    ) as goal_scope:
+    def observe(goal_scope):
         read_scope = {"goal_id": goal_id, "agent_id": agent_id,
             "goal_ref": dict(goal_scope.caller_goal_ref or {}) if goal_scope.exact else None}
         try:
@@ -747,8 +796,13 @@ def read_inbox(
                 read_arguments=read_arguments) from exc
         snapshot.update(goal_id=goal_id, agent_id=agent_id)
         result = _pending_result(root, snapshot, goal_scope, operation_cursor)
-        observed_goal = dict(goal_scope.goal)
-        observed_goal_ref = dict(goal_scope.caller_goal_ref or {}) if goal_scope.exact else None
+        return snapshot, result, read_scope, goal_scope
+
+    snapshot, result, read_scope, observed_scope = retry_mailbox_operation(
+        observe, registry, goal_id=goal_id, agents=(agent_id,), caller_goal_ref=caller_goal_ref,
+    )
+    observed_goal = dict(observed_scope.goal)
+    observed_goal_ref = read_scope["goal_ref"]
 
     include_context = request_id is None and not any(snapshot.get(route) is True for route in (
         "native_child_continuation", "outgoing_continuation",
@@ -771,11 +825,9 @@ def read_inbox(
             if item.get("brief"):
                 item["input_readiness"] = _input_readiness_for_goal(observed_goal, item["brief"], workspace=workspace)
         work = receiver_work_observations(root, registry, result["items"])
-        with collaboration_goal_scope(
-            registry, goal_id=goal_id, agents=(agent_id,), caller_goal_ref=observed_goal_ref,
-        ) as goal_scope:
+        def record(goal_scope):
             try:
-                final = read_inbox_transaction(root, {
+                return read_inbox_transaction(root, {
                     "operation": "record_read", "goal_id": goal_id, "agent_id": agent_id,
                     "items": result["items"],
                     "deliveries": snapshot["deliveries"], "work_observations": work,
@@ -787,6 +839,10 @@ def read_inbox(
                 raise InboxReadResponseAmbiguous(exc, stage="record_read", scope=read_scope,
                     read_arguments=read_arguments, items=result["items"], deliveries=snapshot["deliveries"],
                     native_child_result_ids=snapshot.get("native_child_result_ids", [])) from exc
+
+        final = retry_mailbox_operation(
+            record, registry, goal_id=goal_id, agents=(agent_id,), caller_goal_ref=observed_goal_ref,
+        )
         if unavailable := final.get("unavailable_peer_reads"):
             addresses = set(unavailable["addresses"])
             returns = result["peer_returns"]

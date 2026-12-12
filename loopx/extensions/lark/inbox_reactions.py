@@ -829,7 +829,7 @@ def _reconcile_outbound_input_reactions(
     config = load_lark_event_inbox_config(project=project, config_path=config_path)
     if not config["enabled"] or not MESSAGE_ID_PATTERN.fullmatch(message_id):
         raise ValueError("outbound feedback requires an enabled inbox and exact message")
-    if config["reply"].get("received_reaction_policy") != "retain":
+    if config["reply"].get("received_reaction_policy", "retain") != "retain":
         raise ValueError("outbound feedback requires retained receipt feedback")
     inbox = config["inbox_path"]
     with lark_inbox_reaction_lock(inbox=inbox, message_id=message_id):
@@ -1030,7 +1030,7 @@ def _mark_lark_event_inbox_processing_locked(
         created_count = creation["created_count"]
 
     deleted_count = 0
-    if received is not None and config["reply"].get("received_reaction_policy") != "retain":
+    if received is not None and config["reply"].get("received_reaction_policy", "retain") != "retain":
         if not _delete_reaction(
             runner=runner,
             profile=profile,
@@ -1117,7 +1117,7 @@ def _complete_lark_event_inbox_reactions_locked(
     )
     # A received ACK records consumption, not unfinished processing. Retention
     # keeps that provider receipt visible after the answer and across replay.
-    if config["reply"].get("received_reaction_policy") == "retain":
+    if config["reply"].get("received_reaction_policy", "retain") == "retain":
         receipts = {phase: row for phase, row in receipts.items() if phase != "received"}
     configured = bool(
         config["reply"].get("received_reaction_emoji")

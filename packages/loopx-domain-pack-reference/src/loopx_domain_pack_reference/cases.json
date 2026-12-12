@@ -1,0 +1,14 @@
+{
+  "pipeline": {
+    "invariant": "Completions follow input order",
+    "counterexample": "A later input retires first",
+    "input": [3, 1, 2],
+    "expected": [3, 4, 6]
+  },
+  "interaction": {
+    "invariant": "Only a current approval applies a revision",
+    "counterexample": "A stale approval changes state",
+    "input": [["revise", 0], ["approve", 1], ["revise", 1], ["apply", 1], ["approve", 2], ["apply", 2]],
+    "expected": [0, 0, 0, 0, 0, 1]
+  }
+}

@@ -7,6 +7,7 @@ import { join } from 'node:path';
 import { after, before, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { CodexAppServerAdapter } from '../src/adapters/codex.js';
+import { piSessionKey, PiRpcAdapter } from '../src/adapters/pi.js';
 import { LoopxService } from '../src/adapters/loopx/service.js';
 import { LocalSessions } from '../src/local-sessions.js';
 import { goalClues, lastGoal, readSessionEnds } from '../src/session-classify.js';
@@ -51,11 +52,32 @@ mkdirSync(goalRoot);
 let server: Server;
 let core: URL;
 const coreBindings: Array<Record<string, string>> = [];
+const coreManagedUpstreams: Array<Record<string, string>> = [];
+let coreManagedUpstreamComplete: boolean | undefined = true;
+let coreAttachedSessionsAvailable = true;
 
 before(async () => {
   server = createServer((req, res) => {
+    if (req.url === '/api/attached-sessions' && !coreAttachedSessionsAvailable) {
+      res.writeHead(503);
+      res.end();
+      return;
+    }
     res.writeHead(200, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify(req.url === '/api/attached-sessions' ? { ok: true, bindings: coreBindings } : { ok: true }));
+    res.end(
+      JSON.stringify(
+        req.url === '/api/attached-sessions'
+          ? {
+              ok: true,
+              bindings: coreBindings,
+              ...(coreManagedUpstreamComplete === undefined ? {} : {
+                managed_upstream_sessions: coreManagedUpstreams,
+                managed_upstream_complete: coreManagedUpstreamComplete,
+              }),
+            }
+          : { ok: true },
+      ),
+    );
   });
   await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
   core = new URL(`http://127.0.0.1:${(server.address() as AddressInfo).port}`);
@@ -103,6 +125,7 @@ function world(fixtures: Fixture[]) {
   } as never);
   const local: LocalSessions = new LocalSessions({
     adapters: adapters as never, workdirs: () => [root], importedSessions: () => new Map([...threads.values()].map((t) => [t.id.replace('thread-', ''), t.agent])),
+    coreManagedSessions: () => service.coreManagedUpstreamIds(),
     instances: () => [{ id: 'codex', hidden: false, store: 'codex:' }],
     enricher: new SessionEnricher(service.lookup()),
     onScanned: () => service.syncSoon(() => local.all()),
@@ -396,4 +419,431 @@ test('an activation at the exact beginning of the tail survives a partial read',
   assert.ok(partial);
   assert.equal(partial.complete, false);
   assert.deepEqual(clues(partial.text), [{ goalId: 'g-tail', kind: 'activation' }]);
+});
+
+test('Core-owned managed_runtime upstream sessions stay out of ordinary local sessions and never auto-import', async () => {
+  coreBindings.length = 0;
+  coreManagedUpstreams.length = 0;
+  coreManagedUpstreams.push(
+    { session_id: 's-managed-plain', core_session_id: 'core-1', goal_id: 'g-core', managed_agent_id: 'codex', adapter_kind: 'oar_runtime' },
+    { session_id: 's-managed-with-clue', core_session_id: 'core-2', goal_id: 'g-text', managed_agent_id: 'codex', adapter_kind: 'codex_app_server' },
+  );
+  try {
+    const { local, service, imports } = world([
+      { id: 's-managed-plain', text: 'Core OAR agy-cli managed turn transcript' },
+      { id: 's-managed-with-clue', text: bootstrap('g-text') },
+      { id: 's-ordinary', text: 'Regular local conversation' },
+    ]);
+    await local.scan();
+
+    // Neither Core-owned upstream session leaks into LocalSessions.page() (`对话`).
+    const pageIds = local.page(50, null).sessions.map((s) => s.sessionId);
+    assert.deepEqual(pageIds, ['s-ordinary']);
+
+    // Neither Core-owned upstream session is tagged with session.loopx or auto-imported by syncSessions().
+    const byId = new Map(local.all().map((s) => [s.sessionId, s]));
+    assert.equal(byId.get('s-managed-plain')?.loopx, undefined);
+    assert.equal(byId.get('s-managed-with-clue')?.loopx, undefined);
+    assert.deepEqual(imports, []);
+    assert.deepEqual([...service.coreManagedUpstreamIds()].sort(), ['s-managed-plain', 's-managed-with-clue']);
+
+    // Transient Core metadata read failure (incomplete empty list) must retain
+    // previously confirmed ownership and never auto-import Core-owned upstreams.
+    coreManagedUpstreams.length = 0;
+    coreManagedUpstreamComplete = false;
+    await local.scan();
+    assert.deepEqual(local.page(50, null).sessions.map((s) => s.sessionId), ['s-ordinary']);
+    assert.deepEqual(imports, []);
+    assert.deepEqual([...service.coreManagedUpstreamIds()].sort(), ['s-managed-plain', 's-managed-with-clue']);
+
+    // Once Core returns a complete snapshot explicitly releasing closed upstreams,
+    // the known set updates cleanly.
+    coreManagedUpstreamComplete = true;
+    coreManagedUpstreams.push(
+      { session_id: 's-managed-plain', core_session_id: 'core-1', goal_id: 'g-core', managed_agent_id: 'codex', adapter_kind: 'oar_runtime' },
+    );
+    await local.scan();
+    assert.deepEqual([...service.coreManagedUpstreamIds()], ['s-managed-plain']);
+  } finally {
+    coreManagedUpstreams.length = 0;
+    coreManagedUpstreamComplete = true;
+  }
+});
+
+test('a successful legacy Core bindings response still permits an ordinary Goal session import', async () => {
+  coreBindings.length = 0;
+  coreManagedUpstreamComplete = undefined;
+  try {
+    const { local, imports } = world([{ id: 's-legacy-goal', text: bootstrap('g-text') }]);
+    await local.scan();
+    assert.deepEqual(imports, ['s-legacy-goal']);
+  } finally {
+    coreManagedUpstreamComplete = true;
+  }
+});
+
+for (const available of [true, false]) {
+  test(`a first scan waits to auto-import until Core ownership is ${available ? 'complete' : 'available'}`, async () => {
+    coreBindings.length = 0;
+    coreManagedUpstreams.length = 0;
+    coreManagedUpstreamComplete = false;
+    coreAttachedSessionsAvailable = available;
+    try {
+      const { local, imports } = world([
+        { id: 's-unconfirmed-managed', text: bootstrap('g-text') },
+        { id: 's-ordinary-goal', text: bootstrap('g-text') },
+        { id: 's-ordinary-chat', text: 'Regular local conversation' },
+      ]);
+      await local.scan();
+      assert.deepEqual(imports, []);
+      assert.ok(local.page(50, null).sessions.some((row) => row.sessionId === 's-ordinary-chat'));
+
+      coreAttachedSessionsAvailable = true;
+      coreManagedUpstreamComplete = true;
+      coreManagedUpstreams.push({ session_id: 's-unconfirmed-managed' });
+      await local.scan();
+      assert.deepEqual(imports, ['s-ordinary-goal']);
+      assert.ok(!local.page(50, null).sessions.some((row) => row.sessionId === 's-unconfirmed-managed'));
+    } finally {
+      coreAttachedSessionsAvailable = true;
+      coreManagedUpstreamComplete = true;
+      coreManagedUpstreams.length = 0;
+    }
+  });
+}
+
+function piActivateCall(id: string, args: Record<string, unknown>): string {
+  return JSON.stringify({
+    type: 'message',
+    message: {
+      role: 'assistant',
+      content: [{ type: 'toolCall', id, name: 'loopx_goal_activate', arguments: args }],
+    },
+  });
+}
+
+function piActivateResult(
+  toolCallId: string,
+  payload: unknown,
+  opts: { isError?: boolean; includeToolName?: boolean; rawText?: string } = {},
+): string {
+  const text = opts.rawText ?? JSON.stringify(payload);
+  return JSON.stringify({
+    type: 'message',
+    message: {
+      role: 'toolResult',
+      toolCallId,
+      ...(opts.includeToolName === false ? {} : { toolName: 'loopx_goal_activate' }),
+      content: [{ type: 'text', text }],
+      details: {},
+      isError: opts.isError ?? false,
+    },
+  });
+}
+
+test('session-classify requires paired ok:true toolResult for Pi loopx_goal_activate while rejecting failures and temp fixtures', () => {
+  const piConfirmed = [
+    piActivateCall('c1', { goal_id: 'g-pi-tool', registry_path: '/work/proj/.loopx/registry.json' }),
+    piActivateResult('c1', {
+      version: 1,
+      schema_version: 'loopx_pi_goal_activation_v0',
+      operation: 'loopx_activate',
+      ok: true,
+      message: 'LoopX-backed Pi goal activated.',
+      goalId: 'g-pi-tool',
+    }),
+  ].join('\n');
+  const piConfirmedWithoutToolName = [
+    piActivateCall('c-noname', { activationToken: 'tok-1', objective: 'work' }),
+    piActivateResult('c-noname', { ok: true, operation: 'loopx_activate', goalId: 'g-from-result' }, { includeToolName: false }),
+  ].join('\n');
+  const piGuided = JSON.stringify({
+    type: 'message',
+    message: {
+      role: 'user',
+      content: [
+        { type: 'text', text: JSON.stringify({ ok: true, schema_version: 'loopx_start_goal_guided_v0', goal_id: 'g-pi-guided', project: '/work/proj' }) },
+      ],
+    },
+  });
+  const piTemp = [
+    piActivateCall('c2', { goal_id: 'g-tmp', registry_path: '/tmp/test/.loopx/registry.json' }),
+    piActivateResult('c2', { ok: true, operation: 'loopx_activate', goalId: 'g-tmp' }),
+  ].join('\n');
+  const piTempCamel = [
+    piActivateCall('c2b', { goalId: 'g-tmp-camel', registryPath: '/tmp/test/.loopx/registry.json' }),
+    piActivateResult('c2b', { ok: true, operation: 'loopx_activate', goalId: 'g-tmp-camel' }),
+  ].join('\n');
+  const piErrorFlag = [
+    piActivateCall('c3', { goalId: 'g-pi-err', registryPath: '/work/proj/.loopx/registry.json' }),
+    piActivateResult('c3', { ok: true, operation: 'loopx_activate', goalId: 'g-pi-err' }, { isError: true }),
+  ].join('\n');
+  const piMalformed = [
+    piActivateCall('c4', { goalId: 'g-pi-bad', registryPath: '/work/proj/.loopx/registry.json' }),
+    piActivateResult('c4', null, { rawText: '{"ok": true' }),
+  ].join('\n');
+  const piMismatchedId = [
+    piActivateCall('c5', { goalId: 'g-pi-mismatch', registryPath: '/work/proj/.loopx/registry.json' }),
+    piActivateResult('c-other', { ok: true, operation: 'loopx_activate', goalId: 'g-pi-mismatch' }),
+  ].join('\n');
+
+  assert.deepEqual(goalClues(piConfirmed), { clues: [{ goalId: 'g-pi-tool', kind: 'activation' }], understood: true });
+  assert.deepEqual(goalClues(piConfirmedWithoutToolName), { clues: [{ goalId: 'g-from-result', kind: 'activation' }], understood: true });
+  assert.deepEqual(clues(piGuided), [{ goalId: 'g-pi-guided', kind: 'activation' }]);
+  assert.deepEqual(goalClues(piTemp), { clues: [], understood: true });
+  assert.deepEqual(goalClues(piTempCamel), { clues: [], understood: true });
+  assert.deepEqual(goalClues(piErrorFlag), { clues: [], understood: true });
+  assert.deepEqual(goalClues(piMalformed), { clues: [], understood: false });
+  assert.deepEqual(goalClues(piMismatchedId), { clues: [], understood: false });
+});
+
+function createPiEnrichWorld(sessions: Array<{ uuid: string; lines: string[]; timestamp?: string }>) {
+  const piBase = mkdtempSync(join(tmpdir(), 'pi-loopx-activate-'));
+  const piConfigDir = join(piBase, 'pi-agent');
+  const piSessionDir = join(piConfigDir, 'sessions', '--goal-work--');
+  mkdirSync(piSessionDir, { recursive: true });
+  const keys = new Map<string, string>();
+  for (const s of sessions) {
+    const stamp = s.timestamp ?? '2026-12-11T02-00-00-000Z';
+    const file = join(piSessionDir, `${stamp}_${s.uuid}.jsonl`);
+    const header = JSON.stringify({ type: 'session', version: 3, id: s.uuid, cwd: goalRoot });
+    writeFileSync(file, `${[header, ...s.lines].join('\n')}\n`);
+    keys.set(s.uuid, piSessionKey(file));
+  }
+  const piAdapter = new PiRpcAdapter(['pi'], { PI_CODING_AGENT_DIR: piConfigDir });
+  const adapters = new Map([['pi', piAdapter]]);
+  const registry = join(mkdtempSync(join(tmpdir(), 'pi-loopx-activate-reg-')), 'registry.json');
+  writeFileSync(registry, JSON.stringify({ goals: [{ id: 'g-core', repo: goalRoot }, { id: 'g-text', repo: goalRoot }] }));
+  const fake = fileURLToPath(new URL('./fixtures/fake-loopx.mjs', import.meta.url));
+  const service = new LoopxService({
+    dataDir: mkdtempSync(join(tmpdir(), 'pi-loopx-activate-data-')),
+    core,
+    adapters: adapters as never,
+    dirs: { all: () => [root] } as never,
+    cli: { command: [process.execPath, fake], registry },
+  });
+  const local = new LocalSessions({
+    adapters: adapters as never,
+    workdirs: () => [root],
+    importedSessions: () => new Map(),
+    coreManagedSessions: () => service.coreManagedUpstreamIds(),
+    instances: () => [{ id: 'pi', hidden: false, store: 'pi:' }],
+    enricher: new SessionEnricher(service.lookup()),
+  });
+  return { local, service, keys };
+}
+
+test('Pi loopx_goal_activate with paired structured ok: true toolResult classifies as Loop (basis: content, source: activation)', async () => {
+  coreBindings.length = 0;
+  const uuid = '01a2608e-dc8e-7067-b37e-222222222221';
+  const { local } = createPiEnrichWorld([
+    {
+      uuid,
+      lines: [
+        piActivateCall('call-ok-1', { goalId: 'g-text', registryPath: '/work/proj/.loopx/registry.json', activationToken: 'tok', objective: 'run' }),
+        piActivateResult('call-ok-1', {
+          version: 1,
+          schema_version: 'loopx_pi_goal_activation_v0',
+          operation: 'loopx_activate',
+          ok: true,
+          message: 'LoopX-backed Pi goal activated.',
+          goalId: 'g-text',
+        }),
+      ],
+    },
+  ]);
+
+  await local.scan();
+  const row = local.find(uuid)!;
+  assert.ok(row);
+  assert.equal(row.loopx?.goalId, 'g-text');
+  assert.equal(row.loopx?.basis, 'content');
+  assert.equal(row.loopx?.source, 'activation');
+});
+
+test('Pi loopx_goal_activate with paired structured ok: false toolResult stays an ordinary session even for a registered Goal', async () => {
+  coreBindings.length = 0;
+  const uuidRejected = '01a2608e-dc8e-7067-b37e-222222222222';
+  const uuidError = '01a2608e-dc8e-7067-b37e-222222222223';
+  const { local } = createPiEnrichWorld([
+    {
+      uuid: uuidRejected,
+      timestamp: '2026-12-11T02-01-00-000Z',
+      lines: [
+        piActivateCall('call-reject-1', { goalId: 'g-text', registryPath: '/work/proj/.loopx/registry.json', activationToken: 'bad-tok', objective: 'run' }),
+        piActivateResult('call-reject-1', {
+          version: 1,
+          schema_version: 'loopx_pi_goal_activation_v0',
+          operation: 'loopx_activate',
+          ok: false,
+          error: 'Pi session authority rejected',
+          error_code: 'authority_mismatch',
+        }),
+      ],
+    },
+    {
+      uuid: uuidError,
+      timestamp: '2026-12-11T02-02-00-000Z',
+      lines: [
+        piActivateCall('call-err-1', { goalId: 'g-text', registryPath: '/work/proj/.loopx/registry.json', activationToken: 'tok', objective: 'run' }),
+        piActivateResult('call-err-1', { ok: true, operation: 'loopx_activate', goalId: 'g-text' }, { isError: true }),
+      ],
+    },
+  ]);
+
+  await local.scan();
+  for (const id of [uuidRejected, uuidError]) {
+    const row = local.find(id)!;
+    assert.ok(row);
+    assert.equal(row.loopx, undefined);
+    assert.equal(isSessionLoopxCleared(row), true);
+  }
+});
+
+test('Pi loopx_goal_activate with missing or truncated toolResult stays ordinary unless an authoritative Core binding is present', async () => {
+  coreBindings.length = 0;
+  const uuidMissing = '01a2608e-dc8e-7067-b37e-222222222224';
+  const uuidTruncated = '01a2608e-dc8e-7067-b37e-222222222225';
+  const uuidCoreWins = '01a2608e-dc8e-7067-b37e-222222222226';
+  const { local, keys } = createPiEnrichWorld([
+    {
+      uuid: uuidMissing,
+      timestamp: '2026-12-11T02-03-00-000Z',
+      lines: [
+        piActivateCall('call-missing-1', { goalId: 'g-text', registryPath: '/work/proj/.loopx/registry.json', activationToken: 'tok', objective: 'run' }),
+      ],
+    },
+    {
+      uuid: uuidTruncated,
+      timestamp: '2026-12-11T02-04-00-000Z',
+      lines: [
+        piActivateCall('call-trunc-1', { goalId: 'g-text', registryPath: '/work/proj/.loopx/registry.json', activationToken: 'tok', objective: 'run' }),
+        '{"type":"message","message":{"role":"toolResult","toolCallId":"call-trunc-1","content":[{"type":"text","text":"{\\"ok\\":tr',
+      ],
+    },
+    {
+      uuid: uuidCoreWins,
+      timestamp: '2026-12-11T02-05-00-000Z',
+      lines: [
+        piActivateCall('call-core-1', { goalId: 'g-text', registryPath: '/work/proj/.loopx/registry.json', activationToken: 'tok', objective: 'run' }),
+      ],
+    },
+  ]);
+
+  coreBindings.push({
+    host_surface: 'pi',
+    session_id: keys.get(uuidCoreWins)!,
+    goal_id: 'g-core',
+    goal_title: 'Authoritative Core Goal',
+    agent_id: 'pi',
+  });
+
+  try {
+    await local.scan();
+    for (const id of [uuidMissing, uuidTruncated]) {
+      const row = local.find(id)!;
+      assert.ok(row);
+      assert.equal(row.loopx, undefined);
+      assert.equal(isSessionLoopxCleared(row), false);
+    }
+    const coreRow = local.find(uuidCoreWins)!;
+    assert.ok(coreRow);
+    assert.equal(coreRow.loopx?.basis, 'core');
+    assert.equal(coreRow.loopx?.source, 'pi');
+    assert.equal(coreRow.loopx?.goalId, 'g-core');
+  } finally {
+    coreBindings.length = 0;
+  }
+});
+
+test('Pi sessions match Core path-digested bindings and .loopx/pi bridge state to bind existing Workbench threads into Loop', async () => {
+  const piBase = mkdtempSync(join(tmpdir(), 'pi-loopx-enrich-'));
+  const piConfigDir = join(piBase, 'pi-agent');
+  const piSessionDir = join(piConfigDir, 'sessions', '--goal-work--');
+  mkdirSync(piSessionDir, { recursive: true });
+  mkdirSync(join(goalRoot, '.loopx', 'pi'), { recursive: true });
+
+  const uuidCore = '01a2608e-dc8e-7067-b37e-84727cbb0e6a';
+  const fileCore = join(piSessionDir, `2026-12-10T15-25-05-038Z_${uuidCore}.jsonl`);
+  writeFileSync(fileCore, `${JSON.stringify({ type: 'session', version: 3, id: uuidCore, cwd: goalRoot })}\n${JSON.stringify({ type: 'message', message: { role: 'user', content: [{ type: 'text', text: 'continue' }] } })}\n`);
+  const keyCore = piSessionKey(fileCore);
+
+  const uuidBridge = '01a2608e-dc8e-7067-b37e-111111111111';
+  const fileBridge = join(piSessionDir, `2026-12-10T16-00-00-000Z_${uuidBridge}.jsonl`);
+  writeFileSync(fileBridge, `${JSON.stringify({ type: 'session', version: 3, id: uuidBridge, cwd: goalRoot })}\n${JSON.stringify({ type: 'message', message: { role: 'user', content: [{ type: 'text', text: 'check bridge' }] } })}\n`);
+  const keyBridge = piSessionKey(fileBridge);
+  writeFileSync(join(goalRoot, '.loopx', 'pi', `${keyBridge}.json`), JSON.stringify({
+    schemaVersion: 'loopx_pi_goal_bridge_v0',
+    directory: goalRoot,
+    goalId: 'g-text',
+    agentId: 'pi',
+    autoResume: false,
+    terminal: false,
+    pauseReason: 'user_prompt',
+    sessionKey: keyBridge,
+  }));
+
+  coreBindings.length = 0;
+  coreBindings.push({
+    host_surface: 'pi',
+    session_id: keyCore,
+    goal_id: 'g-core',
+    goal_title: 'LoopX Core Goal',
+    agent_id: 'edgebench-analysis-20261004',
+  });
+
+  const piAdapter = new PiRpcAdapter(['pi'], { PI_CODING_AGENT_DIR: piConfigDir });
+  const adapters = new Map([['pi', piAdapter]]);
+  const registry = join(mkdtempSync(join(tmpdir(), 'pi-loopx-reg-')), 'registry.json');
+  writeFileSync(registry, JSON.stringify({ goals: [{ id: 'g-core', repo: goalRoot }, { id: 'g-text', repo: goalRoot }] }));
+  const fake = fileURLToPath(new URL('./fixtures/fake-loopx.mjs', import.meta.url));
+  const service = new LoopxService({
+    dataDir: mkdtempSync(join(tmpdir(), 'pi-loopx-data-')),
+    core,
+    adapters: adapters as never,
+    dirs: { all: () => [root] } as never,
+    cli: { command: [process.execPath, fake], registry },
+  });
+  const announced: string[] = [];
+  const existingThread = { id: 'thread-bench-pi', agent: 'pi', cwd: goalRoot };
+  const threads = new Map<string, { id: string; agent: string; cwd: string }>([
+    [`pi/${uuidCore}`, existingThread],
+  ]);
+  service.attach({
+    threadOfSession: (agent: string, id: string) => threads.get(`${agent}/${id}`) ?? null,
+    importSession: async ({ agent, sessionId }: { agent: string; sessionId: string }) => {
+      const thread = { id: `thread-${sessionId}`, agent, cwd: goalRoot };
+      threads.set(`${agent}/${sessionId}`, thread);
+      return thread;
+    },
+    announceLoopx: (id: string) => announced.push(id),
+    autoHandover: { setOverride: () => {} },
+  } as never);
+  const local = new LocalSessions({
+    adapters: adapters as never,
+    workdirs: () => [root],
+    importedSessions: () => new Map([[uuidCore, 'pi']]),
+    coreManagedSessions: () => service.coreManagedUpstreamIds(),
+    instances: () => [{ id: 'pi', hidden: false, store: 'pi:' }],
+    enricher: new SessionEnricher(service.lookup()),
+    onScanned: () => service.syncSoon(() => local.all()),
+  });
+
+  await local.scan();
+  await service.syncSessions(local.all(), 0);
+
+  const coreRow = local.find(uuidCore)!;
+  assert.equal(coreRow.loopx?.basis, 'core');
+  assert.equal(coreRow.loopx?.source, 'pi');
+  assert.equal(coreRow.loopx?.goalId, 'g-core');
+
+  const bridgeRow = local.find(uuidBridge)!;
+  assert.equal(bridgeRow.loopx?.basis, 'content');
+  assert.equal(bridgeRow.loopx?.goalId, 'g-text');
+
+  // Existing Workbench Pi thread now receives LoopxBinding -> moves from "对话" into "Loop".
+  const bound = service.binding('thread-bench-pi');
+  assert.equal(bound?.goalId, 'g-core');
+  assert.equal(bound?.goalAgentId, 'pi');
+  assert.ok(announced.includes('thread-bench-pi'));
 });

@@ -58,6 +58,7 @@ export interface StewardBoardProps {
   activeGoalDetailId?: string | null;
   onOpenGoalDetail?: (goal: LoopxGoal, opts?: { section?: GoalSection | null; reportId?: string | null }) => void;
   onOpenLarkBridge?: () => void;
+  onOpenStewardNotify?: () => void;
   workerReview?: { api: Api; matters: Todo[]; retry?: () => void };
   onClose: () => void;
   onRefresh: () => void;
@@ -107,6 +108,7 @@ export function StewardBoard({
   activeGoalDetailId,
   onOpenGoalDetail,
   onOpenLarkBridge,
+  onOpenStewardNotify,
   workerReview,
   onClose,
   onRefresh,
@@ -759,6 +761,7 @@ export function StewardBoard({
       onOpenGoalDetail={onOpenGoalDetail}
       onPeekSession={onPeekSession}
       onOpenLarkBridge={onOpenLarkBridge}
+      onOpenStewardNotify={onOpenStewardNotify}
     />
   );
 

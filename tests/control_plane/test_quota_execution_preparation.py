@@ -1350,6 +1350,9 @@ def test_native_hook_replays_the_original_claim_after_guard_timeout(
             assert receipt["readiness_workdir"] == str(Path(__file__).resolve().parents[2])
             guard = shlex.split(receipt["readiness_command"])
             assert "should-run" in guard and "--begin-turn" not in guard
+            assert guard[guard.index("--codex-context-dir") + 1] == str(native)
+            staged_capture = Path(guard[guard.index("--decision-output-dir") + 1])
+            assert staged_capture != native and staged_capture.parent == native
             assert guard[guard.index("--registry") + 1] == str(registry)
             assert guard[guard.index("--runtime-root") + 1] == str(runtime)
             assert guard[guard.index("--context-delivery") + 1] == delivery[1]

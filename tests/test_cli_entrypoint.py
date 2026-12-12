@@ -1002,7 +1002,6 @@ for mod in (
     "loopx.todos",
     "loopx.control_plane.turn_driver.executor",
     "loopx.control_plane.quota.slot_accounting",
-    "loopx.control_plane.quota.void_commit",
 ):
     assert mod not in sys.modules, f"eager import leaked {mod}"
 assert callable(cmds.handle_version_command)

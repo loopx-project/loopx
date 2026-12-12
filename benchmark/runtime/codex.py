@@ -6,7 +6,7 @@ import hashlib
 import json
 import math
 import os
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -18,8 +18,112 @@ DEFAULT_REPLAN_AFTER_TURNS = 6
 LOOPX_BENCHMARK_CLAIM_TTL_ENV = "LOOPX_BENCHMARK_CLAIM_TTL_SECONDS"
 LOOPX_BENCHMARK_SEMANTIC_UNIT_FOLD_ENV = "LOOPX_BENCHMARK_SEMANTIC_UNIT_FOLD_JSON"
 LOOPX_BENCHMARK_CONTEXT_STRATEGY_MODE_ENV = "LOOPX_BENCHMARK_CONTEXT_STRATEGY_MODE"
+LOOPX_BENCHMARK_WORKLOAD_CLASS_ENV = "LOOPX_BENCHMARK_WORKLOAD_CLASS"
+LOOPX_BENCHMARK_ALLOW_FRONTIER_MODELS_ENV = "LOOPX_BENCHMARK_ALLOW_FRONTIER_MODELS"
 CONTEXT_STRATEGY_MODES = ("off", "auto")
 _MAX_CLAIM_TTL_SECONDS = 86400
+
+
+def resolve_benchmark_workload_class(
+    workload_class: str | None = None,
+    *,
+    env: Mapping[str, str] | None = None,
+) -> str:
+    """Resolve explicit or environment-configured benchmark workload class."""
+    source_env = os.environ if env is None else env
+    if isinstance(workload_class, str) and workload_class.strip():
+        return workload_class.strip()
+    env_workload = (source_env.get(LOOPX_BENCHMARK_WORKLOAD_CLASS_ENV) or "").strip()
+    return env_workload or "routine_smoke"
+
+
+def parse_frontier_allowlist_env(
+    env: Mapping[str, str] | None = None,
+) -> tuple[str, ...]:
+    """Parse optional LOOPX_BENCHMARK_ALLOW_FRONTIER_MODELS (JSON array or comma-separated slugs)."""
+    source_env = os.environ if env is None else env
+    raw = (source_env.get(LOOPX_BENCHMARK_ALLOW_FRONTIER_MODELS_ENV) or "").strip()
+    if not raw:
+        return ()
+    if raw.startswith("["):
+        try:
+            parsed = json.loads(raw)
+        except json.JSONDecodeError as exc:
+            raise ValueError(
+                f"{LOOPX_BENCHMARK_ALLOW_FRONTIER_MODELS_ENV} must be valid JSON array or comma-separated slugs"
+            ) from exc
+        if not isinstance(parsed, list) or any(not isinstance(item, str) for item in parsed):
+            raise ValueError(
+                f"{LOOPX_BENCHMARK_ALLOW_FRONTIER_MODELS_ENV} JSON value must be a list of strings"
+            )
+        candidates = [item.strip() for item in parsed if item.strip()]
+    else:
+        candidates = [part.strip() for part in raw.split(",") if part.strip()]
+    return tuple(dict.fromkeys(candidates))
+
+
+def resolve_benchmark_frontier_allowlist(
+    explicit_frontier_allowlist: Sequence[str] = (),
+    *,
+    env: Mapping[str, str] | None = None,
+) -> tuple[str, ...]:
+    """Combine explicit frontier allowlist entries with LOOPX_BENCHMARK_ALLOW_FRONTIER_MODELS."""
+    explicit_items: list[str] = []
+    for item in explicit_frontier_allowlist:
+        if not isinstance(item, str):
+            raise ValueError("explicit_frontier_allowlist entries must be strings")
+        cleaned = item.strip()
+        if cleaned:
+            explicit_items.append(cleaned)
+    return tuple(
+        dict.fromkeys([*explicit_items, *parse_frontier_allowlist_env(env)])
+    )
+
+
+def format_frontier_allowlist_env(models: Sequence[str]) -> str:
+    """Serialize non-empty frontier allowlist entries for worker environment transport."""
+    normalized = [
+        item.strip()
+        for item in models
+        if isinstance(item, str) and item.strip()
+    ]
+    deduped = list(dict.fromkeys(normalized))
+    return json.dumps(deduped) if deduped else ""
+
+
+def enforce_benchmark_model_routing_guard(
+    model: str,
+    *,
+    effort: str | None = None,
+    workload_class: str | None = None,
+    model_source: str = "explicit",
+    explicit_frontier_allowlist: Sequence[str] = (),
+    env: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
+    """Validate benchmark model routing through the TS frontier-qualification owner.
+
+    Unconditionally blocks legacy 1017 / Seed-1.6 weak fallbacks across all runs;
+    when ``workload_class`` (or ``LOOPX_BENCHMARK_WORKLOAD_CLASS``) selects a
+    frontier workload (``systems_reasoning``, ``multi_hop_cli``, or
+    ``autonomous_acceptance_evolution``), enforces full frontier model and effort
+    qualification.
+    """
+    from loopx.capabilities.benchmark_toolkit.frontier_qualification import (
+        require_qualified_frontier_model_route,
+    )
+
+    effective_workload = resolve_benchmark_workload_class(workload_class, env=env)
+    effective_allowlist = resolve_benchmark_frontier_allowlist(
+        explicit_frontier_allowlist,
+        env=env,
+    )
+    return require_qualified_frontier_model_route(
+        model,
+        workload_class=effective_workload,
+        model_source=model_source,
+        effort=effort,
+        explicit_frontier_allowlist=effective_allowlist,
+    )
 
 
 def normalize_semantic_unit_fold_json(value: str | None) -> str | None:
@@ -864,6 +968,9 @@ def codex_settings(
     base_url: str, wire_api: str, web_search: str = "disabled",
     model_catalog: Path | None = None, model_catalog_destination: Path | None = None,
     claim_ttl_seconds: int | None = None,
+    workload_class: str | None = None,
+    explicit_frontier_allowlist: Sequence[str] = (),
+    env: Mapping[str, str] | None = None,
 ) -> str:
     """Render fixed settings for the worker and its fresh checkpoint receiver.
 
@@ -872,6 +979,13 @@ def codex_settings(
     claim_ttl = normalize_claim_ttl_seconds(claim_ttl_seconds)
     if not model or not effort:
         raise ValueError("model and effort are required")
+    enforce_benchmark_model_routing_guard(
+        model,
+        effort=effort,
+        workload_class=workload_class,
+        explicit_frontier_allowlist=explicit_frontier_allowlist,
+        env=env,
+    )
     if wire_api not in {"responses", "chat"}:
         raise ValueError("unsupported provider wire_api")
     if web_search not in {"disabled", "cached", "live"}:
@@ -909,6 +1023,11 @@ def codex_settings(
             "[features]",
             f"goals = {str(execution.native_goal).lower()}",
             "unified_exec = true",
+            *(
+                ["multi_agent = false", "multi_agent_v2 = false"]
+                if base_url and execution.native_child_limit is None
+                else []
+            ),
             *(["hooks = true"] if execution.official_stop_hook else []),
             *(["[agents]", f"max_concurrent_threads_per_session = {execution.native_child_limit}"]
               if execution.native_child_limit is not None else []),
@@ -925,6 +1044,7 @@ def codex_settings(
                 f"base_url = {json.dumps(base_url)}",
                 f"wire_api = {json.dumps(wire_api)}",
                 'env_key = "OPENAI_API_KEY"',
+                "supports_websockets = false",
                 "request_max_retries = 8",
                 "stream_max_retries = 8",
                 "stream_idle_timeout_ms = 300000",
@@ -951,6 +1071,9 @@ def prepare_codex_home(
     model_catalog: Path | None = None,
     model_catalog_destination: Path | None = None,
     claim_ttl_seconds: int | None = None,
+    workload_class: str | None = None,
+    explicit_frontier_allowlist: Sequence[str] = (),
+    env: Mapping[str, str] | None = None,
 ) -> None:
     """Materialize fixed inputs once; never delete sessions between iterations.
 
@@ -982,6 +1105,9 @@ def prepare_codex_home(
         base_url=base_url, wire_api=wire_api, web_search=web_search,
         model_catalog=model_catalog, model_catalog_destination=model_catalog_destination,
         claim_ttl_seconds=claim_ttl_seconds,
+        workload_class=workload_class,
+        explicit_frontier_allowlist=explicit_frontier_allowlist,
+        env=env,
     )
     home.mkdir(parents=True, exist_ok=True)
     config = home / "config.toml"

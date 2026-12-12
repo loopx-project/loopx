@@ -22,6 +22,7 @@ from loopx.cli_commands.update_artifact import extract_artifact, file_hash, vali
 from loopx.file_lock import exclusive_file_lock
 from loopx.hosts.oar_distribution import OAR_DIRECTORY, committed_oar_inputs, prepared_oar_bundle
 from scripts.qualify_runtime_artifact import observe_default_contract
+from scripts.runtime_artifact import PATHS as RUNTIME_SOURCE_PATHS
 
 
 _ARCHIVE_NAME = "runtime-source.tar.gz"
@@ -40,12 +41,8 @@ def build(root: Path) -> None:
         ["git", "rev-parse", "HEAD"], cwd=root, text=True
     ).strip()
     subprocess.run(
-        [sys.executable, str(root / "scripts/chat_bundle.py"), "ensure"],
-        cwd=root,
-        check=True,
-    )
-    subprocess.run(
-        [sys.executable, str(root / "scripts/chat_bundle.py"), "verify", "--source"],
+        [sys.executable, str(root / "scripts/chat_bundle.py"), "ensure",
+         "--source-revision", revision],
         cwd=root,
         check=True,
     )
@@ -83,20 +80,8 @@ def _build_archive(root: Path, revision: str, staging: Path) -> Path:
         text=True,
     ).strip()
     archive_paths = [
-        "loopx",
-        "scripts",
-        "skills",
-        "docs",
-        "man",
-        "examples",
-        "apps/presentation",
+        *RUNTIME_SOURCE_PATHS,
         *(["apps/workbench"] if workbench_entries else []),
-        ".github",
-        "README.md",
-        "LICENSE",
-        "pyproject.toml",
-        "setup.py",
-        "MANIFEST.in",
         *npm_inputs,
     ]
     subprocess.run(

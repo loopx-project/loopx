@@ -26,6 +26,7 @@ from .session_recovery import (
     SessionBindingResolver,
     assess_failed_turn_retry_request,
 )
+from .transaction import TRANSACTION_PHASES
 from .turn_journal_runtime import interpret_turn_journal_projection
 
 
@@ -73,10 +74,12 @@ class TurnRecoveryAssessment:
 
 
 def host_attempt_requirements(
-    journal: Mapping[str, Any] | None,
+    journal: Mapping[str, Any] | None, *, terminal_role_replay: bool = False,
 ) -> tuple[bool, bool, Mapping[str, Any] | None]:
     """Choose the Host attempt, result retry and recorded complete input."""
     if journal is None:
+        if terminal_role_replay:
+            raise ValueError("The original role Turn has no terminal receipt")
         return True, False, None
     receipt = journal.get("receipt")
     retry_validation = (
@@ -144,17 +147,41 @@ def assess_existing_turn_recovery(
     )
 
 
+def accept_recovered_host_result(
+    journal: dict[str, Any], plan: Mapping[str, Any], result: Mapping[str, Any] | None, *,
+    validator: Callable[..., dict[str, Any]], completion_lifecycle_configured: bool,
+    persist_journal: Callable[[Mapping[str, Any]], None],
+) -> bool:
+    if result is None:
+        return False
+    validation = validator(plan, result, completion_lifecycle_configured=completion_lifecycle_configured)
+    if not validation.get("ok"):
+        return False
+    accepted = validation["result"]
+    journal.update(host_result=accepted, result_kind=accepted["result_kind"],
+        completed_phases=list(TRANSACTION_PHASES[:2]))
+    persist_journal(journal)
+    return True
+
+
 def assess_locked_turn_recovery(
     journal: Mapping[str, Any], request: Mapping[str, Any], *,
     goal_id: str, agent_id: str, turn_key: str, retry_failed: bool,
     session_binding_resolver: SessionBindingResolver | None,
     recover_original_result: Callable[[], bool],
+    terminal_role_replay: bool = False,
 ) -> tuple[TurnRecoveryAssessment, bool]:
     """Reassess under the caller's journal lock after an original result is proven."""
     assess = partial(assess_existing_turn_recovery, journal, request,
         goal_id=goal_id, agent_id=agent_id, turn_key=turn_key, retry_failed=retry_failed,
         session_binding_resolver=session_binding_resolver)
     assessment = assess()
+    if terminal_role_replay:
+        if (assessment.decision.get("action"), assessment.decision.get("reason")) != (
+            "return_existing", "terminal_result_retained",
+        ):
+            raise ValueError("The original role Turn has no valid terminal receipt")
+        return assessment, False
     if assessment.decision.get("reason") == "host_outcome_unknown" and recover_original_result():
         return assess(), True
     return assessment, False
@@ -376,11 +403,20 @@ def host_result_contract_retry_remediation(
         )
         safe_summary = _redact_remediation_detail(raw_summary, limit=240)
         if autonomous_replan:
+            stride_hint = (
+                " For stride_review_basis_mismatch, cite only delivered evidence_ref IDs from "
+                "review.recent_evidence or decision_followthrough (never previous_decision.evidence_ref), "
+                "and set previous_review.adoption='unknown' and goal_gain='unknown' (plus "
+                "information_gain='unknown' when decision_followthrough.observations is empty) when "
+                "no subsequent observation links to planned_work."
+                if "stride_review_basis_mismatch" in str(raw_summary)
+                else ""
+            )
             return (
                 f"Prior autonomous_replan validation failed: {safe_summary}. "
                 "Fix the rejected fields (keep replan_successor_json.text <= 600 chars, and when "
                 "changing durable vision fields include path_delta with "
-                "schema_version='goal_path_delta_v0' and outcome='replan' or omit agent_vision_json)."
+                f"schema_version='goal_path_delta_v0' and outcome='replan' or omit agent_vision_json).{stride_hint}"
             )
         return (
             f"Prior task validation failed: {safe_summary}. "

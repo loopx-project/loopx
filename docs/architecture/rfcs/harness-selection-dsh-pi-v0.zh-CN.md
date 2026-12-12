@@ -496,7 +496,7 @@ binding。本阶段交付分配边界及可用性 fallback，不从对话 prose 
 验证：`tests/capabilities/test_steward_executor_machine_defaults.py`、
 `tests/test_manager_channel_binding.py`、`tests/test_chat_machine_configuration_api.py`、
 `tests/capabilities/test_capability_configuration_ui.py`，以及
-`apps/presentation/dashboard/src/features/personal-workspace/personal-workspace-contract.test.mjs`。
+`deprecated/dashboard/src/features/personal-workspace/personal-workspace-contract.test.mjs`。
 
 ### 管家回答身份与 Runtime 选择（2026-09-16）
 

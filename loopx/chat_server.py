@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+from .capabilities.machine_configuration.verify_tree_packs import (
+    VerifyTreePacksAcceptanceHttpMixin,
+)
 from .control_plane.goals.acceptance_http import GoalAcceptanceRequestMixin
 
 import json
 import mimetypes
-import re
 import time
 import uuid
 from collections.abc import Callable, Mapping
@@ -38,9 +40,11 @@ from .chat.goal_subagent_api import (
     add_goal_subagent_capability,
     add_goal_subagent_routes,
 )
+from .chat.ingress_common import ChatTurnAcceptanceReadError
 from .chat.result_files_api import ChatResultFilesRequestMixin
 from .capabilities.native_chat.model_settings_api import ChatModelSettingsRequestMixin
 from .capabilities.native_chat.queue_api import ChatQueueRequestMixin
+from .capabilities.machine_configuration.verify_tree_packs import VerifyTreePacksAcceptanceHttpMixin
 from .chat.status_api import ChatStatusRequestMixin
 from .chat.todo_source import review_todo_create
 from .chat_runtime import (
@@ -138,6 +142,7 @@ from .status_server import (
     DisconnectSafeHTTPServer,
     is_client_disconnect_error,
     is_loopback_host,
+    loopback_authority,
     parse_strict_json_object,
     send_http_response,
 )
@@ -166,23 +171,8 @@ CHAT_ACTIONS_PATH = "/api/actions"
 CHAT_ACTION_PREVIEW_PATH = f"{CHAT_ACTIONS_PATH}/preview"
 
 
-_CHAT_HOST_AUTHORITY = re.compile(
-    r"(127\.0\.0\.1|localhost|\[::1\])(?::([0-9]{1,5}))?", re.ASCII | re.IGNORECASE
-)
-
-
-def _chat_authority(value: str) -> tuple[str, int] | None:
-    match = _CHAT_HOST_AUTHORITY.fullmatch(value)
-    if match is None:
-        return None
-    port = int(match.group(2) or 80)
-    if not 1 <= port <= 65535:
-        return None
-    return match.group(1).lower(), port
-
-
 def _chat_origin_allowed(origin: str, host: tuple[str, int]) -> bool:
-    return origin.startswith("http://") and _chat_authority(origin.removeprefix("http://")) == host
+    return origin.startswith("http://") and loopback_authority(origin.removeprefix("http://")) == host
 
 
 def chat_cors_response_headers(origin: str | None) -> dict[str, str]:
@@ -338,6 +328,7 @@ class ChatRequestHandler(
     ChatModelSettingsRequestMixin,
     ChatQueueRequestMixin,
     GoalSourceRequestMixin,
+    VerifyTreePacksAcceptanceHttpMixin,
     GoalAcceptanceRequestMixin,
     ZCodeGoalRequestMixin,
     PrivateConversationRequestMixin,
@@ -361,7 +352,7 @@ class ChatRequestHandler(
         self._cors_origin: str | None = None
         hosts = self.headers.get_all("Host", [])
         origins = self.headers.get_all("Origin", [])
-        host = _chat_authority(hosts[0]) if len(hosts) == 1 else None
+        host = loopback_authority(hosts[0]) if len(hosts) == 1 else None
         if host is None or len(origins) > 1 or (origins and not _chat_origin_allowed(origins[0], host)):
             self._send_error("LoopX Chat requires a loopback Host and an allowed browser origin.", status=403)
             return False
@@ -535,6 +526,7 @@ class ChatRequestHandler(
                         "next_action": "Reconnect the Goal from its project root, then retry.",
                     },
                 )
+            host_container = _compact_text(self.headers.get("X-LoopX-Host-Container"), limit=40) or None
             session, resumed = open_chat_session(
                 controller=self.server.runtime_controller,
                 context_kind=context_kind,
@@ -547,6 +539,7 @@ class ChatRequestHandler(
                 **({"managed_agent_id": body["managed_agent_id"]} if "managed_agent_id" in body else {}),
                 **({"agent_reasoning_effort": requested_effort} if requested_effort is not None else {}),
                 **({"project_ref": project_ref} if context_kind == "project" else {}),
+                **({"host_container": host_container} if context_kind == "manager" and host_container else {}),
             )
         except CodexChatAgentError as exc:
             self._send_error(str(exc), status=424, gate=exc.gate, error_code=exc.error_code)
@@ -715,7 +708,7 @@ class ChatRequestHandler(
                              error_code="runtime_error" if exc.error_code == "resume_failed" else exc.error_code,
                              delivery_state="not_delivered", turn_replay_safe=True)
             return
-        except ChatTurnAcceptanceUnavailableError:
+        except (ChatTurnAcceptanceUnavailableError, ChatTurnAcceptanceReadError):
             self._send_error(
                 "Chat turn acceptance is temporarily unavailable.",
                 status=503,
@@ -1532,12 +1525,49 @@ class ChatRequestHandler(
             return
         if path == "/api/attached-sessions":
             # Read-only list of the external-session bindings the registry
-            # accepts (host, session id, Goal, Agent); it opens nothing.
+            # accepts (host, session id, Goal, Agent) plus Core-owned managed
+            # upstream session IDs so local session scanners suppress them from
+            # ordinary chat lists and never auto-import/dual-write them.
             try:
                 goals = registry_goals(load_registry(self.server.registry_path))
             except (OSError, ValueError):
                 goals = []
-            self._send_json({"ok": True, "bindings": list_attached_session_bindings(goals)})
+            managed_upstream: list[dict[str, str | None]] = []
+            managed_upstream_complete = True
+
+            def _mark_incomplete(_path: Path, _exc: Exception) -> None:
+                nonlocal managed_upstream_complete
+                managed_upstream_complete = False
+
+            try:
+                for _, row in self.server.chat_store.iter_session_metadata(on_error=_mark_incomplete):
+                    if row.get("status") == "closed":
+                        continue
+                    if row.get("session_mode") != "managed_runtime":
+                        continue
+                    upstream = str(row.get("upstream_thread_id") or "").strip()
+                    if not upstream:
+                        continue
+                    managed_upstream.append(
+                        {
+                            "session_id": upstream,
+                            "core_session_id": str(row.get("session_id") or ""),
+                            "goal_id": str(row.get("goal_id") or "") or None,
+                            "managed_agent_id": str(row.get("managed_agent_id") or "") or None,
+                            "adapter_kind": str(row.get("adapter_kind") or "") or None,
+                        }
+                    )
+            except (OSError, ValueError):
+                managed_upstream = []
+                managed_upstream_complete = False
+            self._send_json(
+                {
+                    "ok": True,
+                    "bindings": list_attached_session_bindings(goals),
+                    "managed_upstream_sessions": managed_upstream,
+                    "managed_upstream_complete": managed_upstream_complete,
+                }
+            )
             return
         if path == CHAT_READINESS_PATH:
             # Readiness pairs the frontend with this loaded service artifact.
@@ -1550,11 +1580,15 @@ class ChatRequestHandler(
             # The channel and adapter rows share one fresh endpoint observation;
             # separate requests and execution retain their own discovery.
             adapters = self.server.runtime_controller.capabilities()
+            host_container = _compact_text(self.headers.get("X-LoopX-Host-Container"), limit=40) or None
             capabilities = {
                 "ok": True,
                 "schema_version": "loopx_chat_capabilities_v1",
                 "manager": manager_capabilities_projection(
-                    self.server.runtime_controller, self.server.chat_store, endpoint_capabilities=adapters,
+                    self.server.runtime_controller,
+                    self.server.chat_store,
+                    endpoint_capabilities=adapters,
+                    host_container=host_container,
                 ),
                 "runtime_identity": self.server.runtime_identity,
                 "agent_backend": "multi_adapter",

@@ -20,6 +20,7 @@ from .effect_program import (
     SETTLEMENT_IDENTITY_SCHEMA_VERSION,
     SETTLEMENT_PLAN_SCHEMA_VERSION,
     SETTLEMENT_RECEIPT_SCHEMA_VERSION,
+    SettlementBindingKind,
     SettlementFailure,
     SettlementFailureKind,
     SettlementIdentity,
@@ -191,6 +192,8 @@ class QuotaSettlementReadback:
     admission_next_action_basis: str | None = None
     prepared_lease: dict[str, Any] | None = None
     prepared_lease_required: bool = False
+    claim_lease_epoch: int | None = None
+    legacy_claim_only_admission: bool = False
     native_inbox_directory_matches: bool | None = None
 
 
@@ -206,7 +209,7 @@ def _absolute_command_path(path: Path | None) -> Path | None:
 
 
 def receipt_bound_execution_preparation(
-    readback: QuotaSettlementReadback, *, runtime_root: Path | None,
+    readback: QuotaSettlementReadback, *, runtime_root: Path | None, workspace_path: Path | None = None,
 ) -> dict[str, Any] | None:
     """Resolve live proof only against the generation admitted by this receipt."""
     from .execution_preparation import matching_active_task_lease_preparation
@@ -217,7 +220,7 @@ def receipt_bound_execution_preparation(
     return matching_active_task_lease_preparation(
         runtime_root=runtime_root, goal_id=identity.goal_id,
         todo_id=identity.todo_id, agent_id=identity.agent_id,
-        prepared_lease=readback.prepared_lease,
+        prepared_lease=readback.prepared_lease, workspace_path=workspace_path,
     )
 
 
@@ -257,6 +260,61 @@ def build_receipt_bound_cli_settlement_plan(
         ),
         auxiliary_monitor_poll_committed=auxiliary_monitor_poll_committed,
     )
+
+
+def settled_codex_replan_identity(
+    readback: QuotaSettlementReadback | None,
+) -> SettlementIdentity | None:
+    from ..scheduler.execution_context import SchedulerRuntimeProfile
+
+    if readback is None:
+        return None
+    identity = readback.identity.value
+    heartbeat = readback.heartbeat_receipt or {}
+    details = heartbeat.get("details")
+    if (
+        identity is None
+        or identity.binding_kind != SettlementBindingKind.AUTONOMOUS_REPLAN
+        or readback.replay_phase != ReceiptBoundReplayPhase.SETTLED
+        or (readback.progress or {}).get("closeout_kind") != "typed_blocked_writeback_no_spend"
+        or not isinstance(details, Mapping)
+        or details.get("scheduler_runtime_profile") != SchedulerRuntimeProfile.CODEX_APP_HEARTBEAT.value
+    ):
+        return None
+    return identity
+
+
+def attach_settled_replan_scheduler_handoff(
+    payload: dict[str, Any],
+    readback: QuotaSettlementReadback,
+    *,
+    registry_path: Path,
+    runtime_root: Path,
+    goal_ref: Mapping[str, object] | None,
+) -> None:
+    """Return a fresh observation route without creating another work Turn."""
+    identity = settled_codex_replan_identity(readback)
+    if payload.get("ok") is not True or identity is None:
+        return
+    argv = [
+        *loopx_cli_argv(), "--registry", str(registry_path.resolve()),
+        "--runtime-root", str(runtime_root.resolve()), "--format", "json",
+        "quota", "should-run", "--codex-app", "--dry-run", "--scheduler-observation",
+        "--goal-id", identity.goal_id, "--agent-id", identity.agent_id,
+        "--settled-replan-turn-id", identity.turn_instance_id,
+    ]
+    if goal_ref is not None:
+        argv.extend(["--goal-instance-id", str(goal_ref["goal_instance_id"])])
+    payload["scheduler_handoff"] = {
+        "kind": "scheduler_handoff",
+        "owner": "host",
+        "inside_agent_settlement": False,
+        "original_settlement_identity": identity.as_dict(),
+        "read_only": True,
+        "command": render_owed_host_command(argv),
+        "instruction": "Read the current scheduler projection once before yielding. "
+                       "The observation carries no scheduler write or work admission.",
+    }
 
 
 def attach_settlement_progress(
@@ -388,8 +446,11 @@ def render_settlement_progress_markdown(payload: dict[str, Any]) -> list[str]:
         identity = recovery["settlement_identity"]
         label = "Pending settlement" if recovery.get("settlement_progress") else "Settlement readback"
         lines = [f"- {label}: `{identity['turn_instance_id']}`", recovery["instruction"]]
-        if workspace := recovery.get("delivery_workspace_path"):
-            lines.append(f"- Run the recovery guard from `{workspace}`.")
+        if guard_workspace := recovery.get("recovery_guard_workspace_path"):
+            lines.append(f"- Run the recovery guard from `{guard_workspace}`.")
+        delivery_workspace = recovery.get("delivery_workspace_path")
+        if delivery_workspace and delivery_workspace != guard_workspace:
+            lines.append(f"- Delivery workspace for the retried writeback: `{delivery_workspace}`.")
         for command in recovery["next_cli_actions"]:
             lines.extend(["", "```sh", command, "```"])
         return lines
@@ -735,6 +796,8 @@ def read_heartbeat_settlement(
         admission_next_action_basis=_optional_readback_text(payload.get("admission_next_action_basis")),
         prepared_lease=_optional_readback_record(payload.get("prepared_lease")),
         prepared_lease_required=payload.get("prepared_lease_required") is True,
+        claim_lease_epoch=payload.get("claim_lease_epoch") if type(payload.get("claim_lease_epoch")) is int else None,
+        legacy_claim_only_admission=payload.get("legacy_claim_only_admission") is True,
         native_inbox_directory_matches=payload["native_inbox_directory_matches"] is True
         if "native_inbox_directory_matches" in payload else None,
     )

@@ -118,7 +118,7 @@ def test_core_staging_excludes_workspace_and_reuses_kernel_bytes(tmp_path):
     review = staged / "loopx/capabilities/pr_review_queue"
     assert {path.name for path in review.iterdir()} == {
         "__init__.py", "catalog_entry.py", "goal_configuration.py", "machine_defaults.py",
-        "order.py", "review_body.py", "scheduling.py", "README.md",
+        "markdown_images.py", "order.py", "review_body.py", "scheduling.py", "README.md",
     }
     assert not (staged / "loopx/cli_commands/pr_review.py").exists()
     assert not (staged / "loopx/pr_review.py").exists()
@@ -420,6 +420,7 @@ def without_node(case_mktemp):
         "TEMP": str(directory),
         "TMP": str(directory),
         "LOOPX_REGISTRY": "",
+        "LOOPX_NODE_BIN": "",
     }
 
 
@@ -429,6 +430,7 @@ def test_installed_core_reads_empty_status_without_node(core_python, tmp_path, w
     prefix = ["--runtime-root", str(tmp_path / "runtime")]
     if configured:
         registry.write_text('{"schema_version": 1, "goals": []}', encoding="utf-8")
+        (tmp_path / "runtime").mkdir()
         prefix += ["--registry", str(registry)]
     arguments = [*prefix, "status", "--format", "json"]
 
@@ -446,6 +448,18 @@ def test_installed_core_reads_empty_status_without_node(core_python, tmp_path, w
         ).stdout)
         assert full["diagnostic_code"] == "node_unavailable"
         assert "projection_cache" not in full
+
+
+def test_installed_core_empty_status_preserves_invalid_node_diagnostic(core_python, tmp_path, without_node):
+    # A launcher that works but returns a non-Node version is a distinct failure.
+    result = _run(
+        core_python, ["--runtime-root", str(tmp_path / "runtime"), "status", "--format", "json"], tmp_path,
+        environment={**without_node, "LOOPX_NODE_BIN": core_python}, expected=1,
+    )
+    payload = json.loads(result.stdout)
+    assert payload["ok"] is False
+    assert payload["diagnostic_code"] == "node_probe_invalid_version"
+    assert "projection_envelope" not in payload
 
 
 def test_installed_core_connect_reports_missing_node_before_writes(core_python, tmp_path, without_node):
@@ -1670,16 +1684,38 @@ def test_installed_core_codex_prepares_only_an_admitted_valid_request(core_pytho
     assert original["user_todo_summary"]["gate_open_items"] == []
     assert "monitor_due_items" not in context["agent_todo_summary"]
     assert "gate_open_items" not in context["user_todo_summary"]
-    if model_input.get("detail_ref", {}).get("offloaded_pointers"):
+    detail = model_input["detail_ref"]
+    user_summary = context["user_todo_summary"]
+    expected_counts = original["user_todo_summary"]["work_counts"]
+    if detail.get("offloaded_pointers"):
         assert context["agent_todo_summary"]["offloaded"] is True
         assert context["agent_todo_summary"]["open_count"] == original["agent_todo_summary"]["open_count"]
-        assert "/agent_todo_summary" in model_input["detail_ref"]["offloaded_pointers"]
+        assert "/agent_todo_summary" in detail["offloaded_pointers"]
+        assert user_summary["offloaded"] is True
+        assert user_summary["open_count"] == original["user_todo_summary"]["open_count"]
+        assert user_summary["pointer"] == "/user_todo_summary"
+        assert user_summary["pointer"] in detail["offloaded_pointers"]
+        assert "work_counts" not in user_summary
+
+        pointer = f"{user_summary['pointer']}/work_counts"
+        reader = shlex.split(detail["context_read_command"])
+        assert Path(reader[0]).resolve() == Path(core_python).resolve()
+        assert reader[-2:] == ["--select", "<pointer>"]
+        selected = subprocess.run(
+            [*reader[:-1], pointer], cwd=workspace, env=_environment(core_python, environment),
+            capture_output=True, text=True, check=True, timeout=45,
+        )
+        page = json.loads(selected.stdout)
+        assert page["ok"] is True and page["offset"] == 0 and page["eof"] is True
+        assert page["sha256"] == detail["captured_decision"]["sha256"]
+        assert len(page["content"].encode("utf-8")) == page["total_bytes"]
+        assert json.loads(page["content"])["selections"] == [{"pointer": pointer, "value": expected_counts}]
     else:
         assert (
             context["agent_todo_summary"]["first_executable_items"]
             == original["agent_todo_summary"]["first_executable_items"]
         )
-    assert context["user_todo_summary"]["work_counts"] == original["user_todo_summary"]["work_counts"]
+        assert user_summary["work_counts"] == expected_counts
     assert model_input["source_decision_hash"] == original["contract_binding"]["content_hash"]
     assert replay["replayed"] is True and all(value is False for value in replay["effects"].values())
     assert len(log.read_text().splitlines()) == 1 and _spends(runtime) == 1

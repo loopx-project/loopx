@@ -12,16 +12,27 @@ import sys
 
 import pytest
 
-from canonical_authority_fixture import isolate_sqlite_runtime
+from tests.control_plane.canonical_authority_fixture import managed_module_sqlite_runtime
 from loopx.control_plane.testing.canary_harness import run_json_cli
 from tests.control_plane.test_monitor_followthrough_contract import AGENT_ID, GOAL_ID, _write_fixture
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("scoped_gate", [False, True])
-@pytest.mark.parametrize("bound_turn", [False, True])
-def test_poll(tmp_path, monkeypatch, provider, scoped_gate, bound_turn):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
+@pytest.fixture(autouse=True, scope="module")
+def _module_sqlite_runtime(tmp_path_factory: pytest.TempPathFactory):
+    with managed_module_sqlite_runtime(tmp_path_factory, prefix="monitor-due-requeue-"):
+        yield
+
+
+@pytest.mark.parametrize(
+    "provider,scoped_gate,bound_turn",
+    [
+        ("file", False, False),
+        ("sqlite", False, True),
+        ("file", True, True),
+        ("sqlite", True, False),
+    ],
+)
+def test_poll(tmp_path, provider, scoped_gate, bound_turn):
     registry, runtime, _ = _write_fixture(tmp_path, provider=provider)
 
     def call(*args):
@@ -110,7 +121,6 @@ def test_powershell_uses_exact_cli_and_monitor_receipt(tmp_path, monkeypatch, pr
     shell = shutil.which("pwsh")
     if shell is None:
         pytest.skip("PowerShell is unavailable")
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     registry, runtime, _ = _write_fixture(tmp_path, provider=provider, handoff_mode="hard_lease")
     scope = ("--goal-id", GOAL_ID, "--agent-id", AGENT_ID, "--runtime-profile", "generic_cli")
     monitor = run_json_cli("todo", "add", "--goal-id", GOAL_ID, "--role", "agent",

@@ -116,14 +116,52 @@ def derive_open_replan_obligation_inventory(
     goal: Mapping[str, Any],
     state_text: str = "",
     goal_ref: Mapping[str, str] | None = None,
+    registry_path: Any = None,
+    source_admission: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Derive open replan obligations from the authoritative quota run-history ledger."""
-    del goal, state_text
-    from ...history import load_index
+    del state_text
+    from pathlib import Path
+
+    from ...history import load_index_snapshot
+    from ..goals.goal_vision_policy import DEFAULT_EFFECTIVE_TURN_REPLAN_THRESHOLD
     from ..runtime.time import chronology_key
     from ..work_items.autonomous_replan_obligation import run_history_agent_id
+    from ..work_items.replan_history_codec import effective_turn_cadence_context
 
-    runs, _ = load_index(runtime_root / "goals" / goal_id / "runs" / "index.jsonl")
+    resolved_runtime_root = Path(runtime_root) if runtime_root is not None else None
+    goal_payload = dict(goal) if isinstance(goal, Mapping) else {}
+    goal_payload.setdefault("id", goal_id)
+    raw_profile = goal_payload.get("execution_profile")
+    profile = dict(raw_profile) if isinstance(raw_profile, Mapping) else {}
+    if (
+        "replan_after_completed_todos" not in profile
+        and "replan_after_effective_turns" not in profile
+    ):
+        profile["replan_after_effective_turns"] = (
+            DEFAULT_EFFECTIVE_TURN_REPLAN_THRESHOLD
+        )
+        goal_payload["execution_profile"] = profile
+    effective_turn_cadence = (
+        effective_turn_cadence_context(
+            goal_payload,
+            resolved_runtime_root,
+            registry_path=Path(registry_path) if registry_path is not None else None,
+            goal_ref=dict(goal_ref) if goal_ref is not None else None,
+            source_admission=(
+                dict(source_admission) if source_admission is not None else None
+            ),
+        )
+        if resolved_runtime_root is not None
+        else None
+    )
+
+    # Replan obligation derivation inspects recorded decision history only;
+    # artifact existence is a separate read-time filesystem observation.
+    runs = load_index_snapshot(
+        runtime_root / "goals" / goal_id / "runs" / "index.jsonl",
+        include_artifact_status=False,
+    ).records
     if goal_ref is not None:
         runs = [run for run in runs if run.get("goal_ref") == dict(goal_ref)]
     newest_first_runs = [
@@ -150,6 +188,7 @@ def derive_open_replan_obligation_inventory(
                 newest_first_runs,
                 agent_todos=None,
                 agent_id=agent_id,
+                effective_turn_cadence=effective_turn_cadence,
             )
         )
     }
@@ -159,6 +198,7 @@ def derive_open_replan_obligation_inventory(
     goal_level = autonomous_replan_obligation_from_runs(
         newest_first_runs,
         agent_todos=None,
+        effective_turn_cadence=effective_turn_cadence,
     )
     if goal_level:
         derived["autonomous_replan_obligation"] = goal_level

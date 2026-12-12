@@ -11,9 +11,15 @@ from test_native_steward_private import steward as steward_fixture, finish
 from loopx.capabilities.machine_configuration.builtins import build_builtin_machine_configuration_registry
 from loopx.capabilities.machine_configuration.store import configure_machine_configuration
 from loopx.control_plane.todos.list_readback import list_goal_todos
-from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime
+from tests.control_plane.canonical_authority_fixture import managed_module_sqlite_runtime
 
 steward = steward_fixture
+
+
+@pytest.fixture(autouse=True, scope="module")
+def _module_sqlite_runtime(tmp_path_factory):
+    with managed_module_sqlite_runtime(tmp_path_factory, prefix="native-steward-managed-"):
+        yield
 
 
 def original(steward):
@@ -54,8 +60,7 @@ def storage(runtime, provider):
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
-def test_native_preparation_preserves_original_and_creates_one_real_actor(steward, tmp_path, monkeypatch, provider):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
+def test_native_preparation_preserves_original_and_creates_one_real_actor(steward, provider):
     store, runtime, _, transport, binding, capture, _ = steward
     sid, service = original(steward)
     storage(runtime, provider)
@@ -92,8 +97,7 @@ def test_native_preparation_preserves_original_and_creates_one_real_actor(stewar
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
-def test_retained_actor_on_another_executor_does_not_block_captured_project_work(steward, tmp_path, monkeypatch, provider):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
+def test_retained_actor_on_another_executor_does_not_block_captured_project_work(steward, monkeypatch, provider):
     store, runtime, external, transport, binding, capture, _ = steward
     sid, service = original(steward)
     storage(runtime, provider)
@@ -164,8 +168,7 @@ def test_rejected_preparation_has_no_native_goal_or_model_effect(steward, fault)
     assert service.health(binding["binding_id"])["prepared"] is False
 
 
-def test_preparation_recovers_native_creation_after_registration_loses_response(steward, tmp_path, monkeypatch):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
+def test_preparation_recovers_native_creation_after_registration_loses_response(steward, monkeypatch):
     _, runtime, _, _, binding, capture, _ = steward
     sid, service = original(steward)
     storage(runtime, "sqlite")
@@ -192,13 +195,12 @@ def test_preparation_recovers_native_creation_after_registration_loses_response(
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
-def test_http_preparation_requires_current_preview_and_reads_original_binding(steward, tmp_path, monkeypatch, provider):
+def test_http_preparation_requires_current_preview_and_reads_original_binding(steward, provider):
     import http.client
     import threading
     from types import SimpleNamespace
     from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
 
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     store, runtime, _, transport, binding, capture, _ = steward
     sid, _ = original(steward)
     storage(runtime, provider)
@@ -248,10 +250,19 @@ def test_http_preparation_requires_current_preview_and_reads_original_binding(st
         code, readback = request(base)
         assert code == 200
         row = next(row for row in readback["connections"] if row["binding_id"] == binding["binding_id"])
-        assert row["managed_steward"] == {"available": True, "prepared": True, "scheduling_enabled": False,
+        managed_steward = row["managed_steward"]
+        assert {k: v for k, v in managed_steward.items() if k != "presets"} == {
+            "available": True, "prepared": True, "scheduling_enabled": False,
             "goal_active": True, "monitor": None,
             "report": {"available": True, "configured": False, "enabled": False},
-            "goal_id": applied["actor"]["goal_id"], "agent_id": "steward", "session_id": sid}
+            "goal_id": applied["actor"]["goal_id"], "agent_id": "steward", "session_id": sid,
+        }
+        assert [p["preset_id"] for p in managed_steward["presets"]] == [
+            "steward-portfolio-watch",
+            "steward-delegation-followthrough",
+            "steward-stalled-pr-followthrough",
+        ]
+        assert all(p["default_enabled"] is True and p["enabled"] is False for p in managed_steward["presets"])
         assert store.messages(sid) == before_history and capture.read_bytes() == before_calls
         assert request(route, {**body, "plan_id": preview["plan"]["plan_id"]})[1]["idempotent"]
         monitor_route = route + "/monitor"

@@ -67,7 +67,7 @@ STANDARD_CAPABILITY_DISTRIBUTIONS = (
 PR_REVIEW_DIRECTORY = Path("loopx/capabilities/pr_review_queue")
 PR_REVIEW_CORE_FILES = {
     "__init__.py", "catalog_entry.py", "goal_configuration.py", "machine_defaults.py",
-    "order.py", "review_body.py", "scheduling.py", "README.md",
+    "markdown_images.py", "order.py", "review_body.py", "scheduling.py", "README.md",
 }
 ISSUE_FIX_DIRECTORY = Path("loopx/capabilities/issue_fix")
 # Generic PR dependencies and existing acknowledgements retain their readback

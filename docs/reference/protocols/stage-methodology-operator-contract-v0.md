@@ -133,6 +133,11 @@ bounds `null`) and evaluates candidate continuation routes:
   cooldown expiry.
 - Uses the sum of known nonnegative token costs as a lower bound. A route
   above the ceiling is infeasible even when its full cost is unknown.
+- Under a finite token budget, a reversible probe requires known estimates that
+  cover the probe plus the baseline continuation and its confirmation. When the
+  candidate combines probe and implementation tokens, its full non-confirmation
+  token estimate bounds the probe. Unknown or insufficient fallback affordability
+  keeps `reversible_probe_window_feasible` false.
 - Uses a baseline route's expected gain as a decision reference only when its
   costs fit the known budget. Otherwise the measured incumbent supplies a
   zero-gain reference. Without a measured incumbent the reference is `null`.
@@ -217,12 +222,20 @@ thresholds (eliminating hardcoded absolute $\epsilon$ or fixed percentage floors
   $|x_1 - x_2| / \sqrt{2}$ for $m = 2$, `0` when deterministic). Positive micro-gains
   inside $(0, 2\hat{\sigma}_{\text{noise}}]$ emit `noise_limited_micro_gains`
   (`verify_with_repeat_measurements`) instead of premature cold resets.
-- **Self-calibrating step & remaining-gap scale**: computes
-  `median_productive_gain` across prior noise-cleared incumbent advancements and
-  sets `effective_step_floor = max(2 * noise_sigma, 0.15 * median_productive_gain)`,
+- **Self-calibrating step, log-ratio & remaining-gap scale**: computes
+  `median_productive_gain` across prior noise-cleared incumbent advancements in
+  log-gain domain (geometric tie-breaking $\exp(\operatorname{median}(\ln \Delta U))$
+  over positive step deltas so a single huge Turn-1 cold-start jump such as
+  `100 -> 1000 -> 1050 -> 1100` cannot linearly skew a two-sample arithmetic mean
+  into a false plateau while preserving exact positive unit-scaling homogeneity
+  and zero-crossing/signed safety), pairs strictly-positive ratio-scale
+  trajectories with multiplicative log-step relief $|\Delta \ln v| = |\ln(v_{\text{now}} / v_{\text{incumbent}})|$
+  (protecting reciprocal latency/cost halvings and post-jump percentage climbs),
+  and sets `effective_step_floor = max(2 * noise_sigma, 0.15 * median_productive_gain)`,
   naturally scaling across high-base objectives (e.g. `49.6B` with `+0.02B`
-  steps), sub-unit `[0, 1]` metrics, and lower-is-better costs. When an optional
-  `theoretical_bound` is supplied, remaining-gap reduction ratios
+  steps), sub-unit `[0, 1]` metrics, and lower-is-better costs while requiring a
+  cold-start observation window of at least `distinct_candidates >= 3`. When an
+  optional `theoretical_bound` is supplied, remaining-gap reduction ratios
   $(g_{\text{prev}} - g_{\text{now}}) / g_{\text{prev}}$ prevent upper-bound
   compression (e.g. `0.980 -> 0.992`) from false plateau triggers.
 - **Token-ROI & proxy-cliff fusion**: optionally incorporates

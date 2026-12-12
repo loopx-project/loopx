@@ -1,18 +1,22 @@
 import { AgentLoginRecovery, needsAgentLogin } from './components/AgentLoginRecovery';
-import { AgentInstallRecovery } from './components/AgentInstallRecovery';
+import { AgentInstallRecovery, ExternalAppNotice, isExternalAppDrivenSession } from './components/AgentInstallRecovery';
 import { createPortal } from 'react-dom';
 import { GitPanel } from './components/GitPanel';
 import { SettingsPage, type SettingsGroup } from './components/SettingsPage';
-import { AssistantSettingsPage, assistantTitle } from './components/AssistantSettingsPage';
+import { assistantTitle } from './components/AssistantSettingsPage';
 import { PageNavigation, SettingsSection, usePageNavigation } from './components/PageNavigation';
-import { PushSettingsDialog } from './components/PushSettingsDialog';
-import { LoopxNotifySettings } from './components/LoopxNotifySettings';
-import { LoopxLarkBridgeSettings } from './components/LoopxLarkBridgeSettings';
+import { NotificationsSettings } from './components/NotificationsSettings';
+import { FeishuIntegrationsSettings } from './components/FeishuIntegrationsSettings';
+import {
+  resolveSettingsParentPath,
+  resolveSettingsRoute,
+  type FeishuIntegrationsSectionId,
+  type NotificationsSectionId,
+} from './settings-routes';
 import { LoopxBackupSettings } from './components/LoopxBackupSettings';
 import { CommandPalette } from './components/CommandPalette';
 import { isPaletteChord, type PaletteItem } from './command-palette';
 import { browserAlertsWanted, browserPermission, newlyWaiting } from './loopx/notify';
-import { FeishuSettingsDialog } from './components/FeishuSettingsDialog';
 import { GeneralSettingsDialog } from './components/GeneralSettingsDialog';
 import { AutoHandoverNotice, HandoverSettingsDialog } from './components/AutoHandover';
 import { useWorkSources, WorkSummary } from './extensions/work';
@@ -167,7 +171,7 @@ import { machineSummaries, threadMachine, parseThreadLink } from './extensions/p
 import { createThreadFeed } from './extensions/thread-feed';
 import { cachedAgentMarks, cachedThreads, rememberAgentMarks, rememberThreads } from './thread-cache';
 import { cachedAgents, cachedDraft, cachedModels, rememberAgents, rememberDraft, rememberModels } from './host-cache';
-import { clampSidebarWidth, defaultSidebarWidth, forkGroupsByRoot, ownRows, savedSidebarWidth, SIDEBAR_MAX_WIDTH, SIDEBAR_MIN_WIDTH, type HostSource } from './sidebar';
+import { clampSidebarWidth, defaultSidebarWidth, forkGroupsByRoot, initialDraftMain, ownRows, savedKindFilter, savedSidebarWidth, SIDEBAR_MAX_WIDTH, SIDEBAR_MIN_WIDTH, type HostSource } from './sidebar';
 import { enabledViews, extensionHash, looksLikeExtensionRoute, resolveExtensionRoute } from './extensions/routes';
 import { AgentPicker, type DiscoveredAccount, type DiscoveredAgent, effortsForModel, imagesBlocked, imagesNote, modelName, offeredAgent, resolveModel, speedsForModel, ModelPicker, PermissionPicker, UsageMeter, WorkspacePicker } from './components/Pickers';
 import { Sidebar, SIDEBAR_SHORTCUT } from './components/Sidebar';
@@ -503,7 +507,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
   const goalFocusSeq = useRef(0);
   const [goalDetailFocus, setGoalDetailFocus] = useState<(GoalDetailFocusState & { api: Api }) | null>(null);
   const [machinePath, setMachinePath] = useState(() => window.location.hash.startsWith('#/machines/') ? window.location.hash.slice('#/machines/'.length) : '');
-  const [settingsPath, setSettingsPath] = useState(() => start === 'machines' ? 'machines' : window.location.hash.replace(/^#\/settings\/?/, ''));
+  const [settingsPath, setSettingsPath] = useState(() => start === 'machines' ? 'machines' : resolveSettingsRoute(window.location.hash.replace(/^#\/settings\/?/, '')).canonicalPath);
   // `list`: the phone's thread list was open, so closing settings goes back to it.
   const settingsOrigin = useRef<{ view: MainView; thread: string | null; hash: string; scroll: number; pinned: boolean; entry: string; list: boolean } | null>(null);
   // The hub's "back" (what the top-left button does), run when a back swipe reaches the history
@@ -644,6 +648,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
       .then((thread) => {
         setThreads((prev) => [thread, ...prev.filter((t) => t.id !== thread.id)]);
         setExternalSessions((prev) => prev.filter((s) => `${s.agent}:${s.sessionId}` !== key));
+        setDraftMain(false);
         setSelectedId(thread.id);
         setImportingExternal(null);
         // Importing a session from outside the project roots adds its directory there: show it.
@@ -732,7 +737,22 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
   // A new thread may start in a git worktree of its directory; offered only when the directory is in a repository.
   const [draftWorktree, setDraftWorktree] = useState(false);
   // Starting a thing: enters Goal-backed Main Conversation mode directly without a manual LoopX toggle.
-  const [draftMain, setDraftMain] = useState(false);
+  const [draftMain, setDraftMain] = useState(() => {
+    const storagePrefix = showcase ? 'calli.showcase.sidebar' : 'calli.sidebar';
+    let storedKind = null;
+    try {
+      storedKind = savedKindFilter(window.localStorage.getItem(`${storagePrefix}.kindFilter`));
+    } catch {
+      storedKind = null;
+    }
+    return initialDraftMain({
+      demo,
+      showcase: Boolean(showcase),
+      hasStartThreadOrDraft: typeof start === 'object' && ('thread' in start || 'draft' in start),
+      hash: window.location.hash,
+      storedKind,
+    });
+  });
   const [goalCaps, setGoalCaps] = useState<GoalAgentCapability[]>([]);
   const [draftGoalPermission, setDraftGoalPermission] = useState<GoalPermission | null>(null);
   // The dialog a Goal is created from when the composer's settings cannot be used as they stand; the words, the pictures and the files travel with it.
@@ -740,6 +760,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
   const [worktreeOffer, setWorktreeOffer] = useState<{ cwd: string; branch: string | null; changes: number } | null>(null);
   const [draftSectionId, setDraftSectionId] = useState<string | null>(null);
   const [draftWorkMode, setDraftWorkMode] = useState<WorkMode>('execute');
+  const [changingGoalPermission, setChangingGoalPermission] = useState(false);
   const [modeBusy, setModeBusy] = useState(false);
   /** Writing mode for a thread not started yet: switched on once the first message creates it. */
   const [draftWriting, setDraftWriting] = useState<WritingStage | null>(null);
@@ -1238,7 +1259,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
         setView(next);
         if (next === 'schedules') setSchedulePath(hash.startsWith('#/schedules/') ? hash.slice('#/schedules/'.length) : '');
       if (next === 'machines') setMachinePath(hash.startsWith('#/machines/') ? hash.slice('#/machines/'.length) : '');
-        if (next === 'settings') setSettingsPath(hash.replace(/^#\/settings\/?/, ''));
+        if (next === 'settings') setSettingsPath(resolveSettingsRoute(hash.replace(/^#\/settings\/?/, '')).canonicalPath);
         if (next !== 'steward' && next !== 'goals') {
           setGoalRequest(null);
           setGoalOrigin(null);
@@ -1370,7 +1391,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
     if (startupSettings.startupPage === 'recent-thread') {
       const recent = topLevelThreads.filter(thread => !thread.archivedAt)
         .reduce<Thread | null>((latest, thread) => !latest || thread.updatedAt > latest.updatedAt ? thread : latest, null);
-      if (recent) { setSelectedIdState(recent.id); setDrawer(false); }
+      if (recent) { setDraftMain(false); setSelectedIdState(recent.id); setDrawer(false); }
     }
   }, [startupSettings, observedAt, topLevelThreads]);
 
@@ -1896,9 +1917,10 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
   const activeAgentInfo = agents.find(agent => agent.id === activeAgent);
   const activeCliMissing = Boolean(activeAgentInfo?.capabilities.cliInstall &&
     (!activeAgentInfo.available || (missingCli?.api === api && missingCli.agent === activeAgent)));
+  const externalAppDriven = isExternalAppDrivenSession(selected, activeAgentInfo, activeInstallDraft);
   const installAgent = activeInstallDraft
     ? agents.find(agent => agent.id === activeInstallDraft.agent)
-    : activeCliMissing ? activeAgentInfo : undefined;
+    : activeCliMissing && !externalAppDriven ? activeAgentInfo : undefined;
   const commandsKey = `${activeAgent}\n${activeCwd}`;
   const activeCatalog = useRef({ api, agent: activeAgent, view });
   activeCatalog.current = { api, agent: activeAgent, view };
@@ -2385,6 +2407,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
         ? prev.map((t) => (t.id === thread.id ? thread : t))
         : [thread, ...prev],
     );
+    setDraftMain(false);
     setSelectedId(thread.id);
     setView('thread');
     setDrawer(false);
@@ -2716,12 +2739,14 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
   };
 
   const pick = (id: string) => navigate(() => {
+    setDraftMain(false);
     setGoalOrigin(null);
     setGoalRequest(null);
     setView('thread'); setSelectedId(id); setDrawer(false);
   });
 
-  const openSettings = (path = '') => {
+  const openSettings = (rawPath = '') => {
+    const path = rawPath ? resolveSettingsRoute(rawPath).canonicalPath : '';
     if (onSettings && settingsPath === path) return;
     navigate(() => {
       if (!onSettings) {
@@ -2751,7 +2776,8 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
     if (termOpen) { setTermOpen(false); setTerminalTarget(null); setTerminalClient(null); return true; }
     if (activeOverviewDetail) { closeOverviewDetail(); return true; }
     if (onSettings) {
-      if (settingsPath.includes('/')) openSettings(settingsPath.slice(0, settingsPath.lastIndexOf('/')));
+      const parent = resolveSettingsParentPath(settingsPath);
+      if (parent !== null) openSettings(parent);
       else if (settingsPath && !(settingsOrigin.current?.entry === 'quota' && settingsPath === 'quota')) openSettings('');
       else closeSettings();
       return true;
@@ -3126,6 +3152,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
     setDraftSectionId(null);
     setGoalOrigin(null);
     setGoalRequest(null);
+    setDraftGoalPermission(null);
     setDraftMain(true);
     const preferredCwd = opts.cwd ?? (draftCwd || roots[0]?.path || '');
     if (preferredCwd) setDraftCwd(preferredCwd);
@@ -3492,8 +3519,19 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
       </div>} />}
     </Popover>);
 
+  const currentGoal = goalOf(selected);
   const left = (<>
-    {goalOf(selected) ? null : !selected && draftMain ? (
+    {currentGoal && selected ? (
+      <GoalPermissionPicker capability={goalCaps.find(cap => cap.agent === selected.agent)} value={currentGoal.permission}
+        openSignal={permissionSignal} disabled={running || changingGoalPermission} onChange={next => {
+          if (next === currentGoal.permission) return;
+          setChangingGoalPermission(true);
+          void api.changeGoalPermission(selected.id, currentGoal.permission, next)
+            .then(updated => setThreads(prev => prev.map(thread => thread.id === updated.id ? updated : thread)))
+            .catch(error => { void refreshThreads(); handleError(error); })
+            .finally(() => setChangingGoalPermission(false));
+        }} />
+    ) : !selected && draftMain ? (
       <GoalPermissionPicker capability={goalCap} value={draftGoalLevel} onChange={setDraftGoalPermission} />
     ) : (
       <PermissionPicker
@@ -3964,6 +4002,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
     </>
   );
 
+  const resolvedSettings = resolveSettingsRoute(settingsPath);
   const settingsGroups: SettingsGroup[] = [
     { label: t('settings.preferences'), entries: [
       ...(!demo ? [{ id: 'general', label: t('general.title'), icon: IconSettings, render: () => <GeneralSettingsDialog api={api} onSave={value => { setStartupSettings(value); setExternalNonce(n => n + 1); setTodosKey(k => k + 1); goalsChanged(); }} onClose={closeSettings} /> }] : []),
@@ -3973,11 +4012,41 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
         {[{ id: 'system' as const, name: t('locale.system') }, ...LOCALES].map(l => <button key={l.id} className="settings-link-row" role="radio" aria-checked={localeChoice() === l.id} onClick={() => navigate(() => chooseLocale(l.id))}><span>{l.name}</span>{localeChoice() === l.id && <IconCheck size={16} />}</button>)}
       </div></SettingsSection> },
       ...(!demo ? [
-        { id: 'push', label: t('push.title'), icon: IconBell, render: () => <PushSettingsDialog api={api} onClose={closeSettings} /> },
-        { id: 'loopx-notify', label: t('loopx.notify.title'), icon: IconBell, render: () => <LoopxNotifySettings token={token} goals={loopxStatus?.goals ?? []} notifications={loopxStatus?.notifications ?? []} failed={loopxRead.failure !== null} onChanged={loopxRead.reload} /> },
-        { id: 'loopx-lark-bridge', label: t('loopx.bridge.title'), icon: IconGlobe, render: () => <LoopxLarkBridgeSettings token={token} failed={loopxRead.failure !== null} /> },
+        {
+          id: 'notifications',
+          label: t('notifications.title'),
+          icon: IconBell,
+          render: () => (
+            <NotificationsSettings
+              api={api}
+              token={token}
+              goals={loopxStatus?.goals ?? []}
+              notifications={loopxStatus?.notifications ?? []}
+              failed={loopxRead.failure !== null}
+              onChanged={loopxRead.reload}
+              focusSection={resolvedSettings.entryId === 'notifications' ? (resolvedSettings.focusSection as NotificationsSectionId | null) : null}
+              onNavigate={openSettings}
+            />
+          ),
+        },
+        {
+          id: 'feishu-integrations',
+          label: t('feishuIntegrations.title'),
+          icon: IconGlobe,
+          render: () => (
+            <FeishuIntegrationsSettings
+              hostId={hostId}
+              api={api}
+              agents={agents}
+              token={token}
+              failed={!hostUp || loopxRead.failure !== null}
+              focusSection={resolvedSettings.entryId === 'feishu-integrations' ? (resolvedSettings.focusSection as FeishuIntegrationsSectionId | null) : null}
+              subview={resolvedSettings.entryId === 'feishu-integrations' ? resolvedSettings.subview : null}
+              onNavigate={openSettings}
+            />
+          ),
+        },
         { id: 'loopx-backup', label: t('loopx.backup.title'), icon: IconArchive, render: () => <LoopxBackupSettings token={token} goals={loopxStatus?.goals ?? []} failed={loopxRead.failure !== null} /> },
-        { id: 'feishu', label: t('feishu.title'), icon: IconSideChat, render: () => <FeishuSettingsDialog api={api} agents={agents} onClose={closeSettings} /> },
         { id: 'dispatch', label: t('dispatchSettings.title'), icon: IconFork, render: () => <DispatchSettingsSection api={api} agents={agents} modelsByAgent={modelsByAgent} threads={threads} settings={dispatchPresets} onSettingsChange={setDispatchPresets} onNeedModels={(agentId) => needModels(agentId)} /> },
         { id: 'handover', label: t('auto.title'), icon: IconAgents, render: () => <HandoverSettingsDialog api={api} agents={agents} onClose={closeSettings} /> },
       ] : []),
@@ -4021,7 +4090,8 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
         toggleGoalPanel({ threadId: null, goalId: goal.goalId, section: opts?.section ?? null, reportId: opts?.reportId ?? null });
       }}
       onPeekSession={(target, title) => { if (!persistent) close(); peekStewardSession(target, title); }}
-      onOpenLarkBridge={() => openSettings('loopx-lark-bridge')}
+      onOpenLarkBridge={() => openSettings('feishu-integrations/bridge')}
+      onOpenStewardNotify={() => openSettings('notifications/steward')}
       onOpenThread={id => { if (!persistent) close(); openThreadById(id); }}
       onBrowseFiles={threadId => { if (!persistent) close(); setFilesThreadId(threadId); setFiles({ path: null, seq: ++filesSeq.current }); }}
       onOpenAll={showcase ? undefined : () => { if (!persistent) close(); openGoalsBoard(); }} />
@@ -4521,6 +4591,10 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
 
         {demo && (showcase ? showcase.notice(selectedId, extWant) : <DemoBar compact={compact} onConnect={askToConnect} />)}
 
+        {view === 'thread' && externalAppDriven && activeAgentInfo?.capabilities.cliInstall && !('configuredExecutable' in activeAgentInfo.capabilities.cliInstall) && (
+          <ExternalAppNotice guide={activeAgentInfo.capabilities.cliInstall} />
+        )}
+
         {view === 'thread' && installAgent?.capabilities.cliInstall && <AgentInstallRecovery
           key={`${installAgent.id}:${hostId ?? 'local'}`} guide={installAgent.capabilities.cliInstall}
           prepared={Boolean(activeInstallDraft)} canSend={Boolean(activeAgent && activeAgentInfo?.available)}
@@ -4683,9 +4757,10 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
             <article className="managed-goal-page">
               {loopxRead.failure ? <p role="alert">{failureLabel(loopxRead.failure)} <button className="ghost" onClick={loopxRead.reload}>{t('common.retry')}</button></p>
                 : !readerGoal ? <p role="status">{t(loopxStatus ? 'loopx.goal.stateUnavailable' : 'common.loading')}</p>
-                : <GoalDetails token={token} goalId={readerGoalId} goal={readerGoal} threads={threads}
+                : <GoalDetails machineAvailable={hostUp && (!hostId || hostsLoaded)} token={token} goalId={readerGoalId} goal={readerGoal} threads={threads}
                     section={goalRequest?.section ?? null}
                     directReader onChanged={goalsChanged}
+                    surfaceApi={api} hostId={hostId}
                     onSectionChange={view === 'goals' ? (nextSection) => {
                       setGoalRequest(prev => syncGoalReaderSection(prev, readerGoalId, nextSection));
                     } : undefined}
@@ -4929,7 +5004,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
           sendDisabled={activeCliMissing || (activeInstallDraft !== null && !activeAgentInfo?.available) || controller.discovering || controller.unavailable || (controller.turn ? !controller.canSend : !selected && ((!draftCwd && (!draftScratch || draftMain)) || modelPreferences.status !== 'ready'))}
           sendLabel={controller.turn ? () => t('loopx.controller.send') : undefined}
           delivery={controller.delivery}
-          placeholder={controller.turn ? t(controller.canSend ? 'loopx.controller.placeholder' : 'loopx.controller.readOnly') : voice.state.active ? t('app.placeholder.continue') : onRouterThread && !running ? t('pet.threadPlaceholder') : demo ? t('app.placeholder.demo') : workMode === 'plan' && !running ? t('composerMenu.planOn') : writing && !running ? t('writing.placeholder') : selected ? (running ? t('sideChat.queuePlaceholder') : selectedMainGoalId ? t('mainConv.continueLoop') : t('app.placeholder.continue')) : draftMain ? t('mainConv.draftPlaceholder') : draftScratch ? t('app.placeholder.scratch') : t('app.placeholder.startIn', folderName(draftCwd))}
+          placeholder={controller.turn ? t(controller.canSend ? 'loopx.controller.placeholder' : 'loopx.controller.readOnly') : externalAppDriven && activeAgentInfo?.capabilities.cliInstall && !('configuredExecutable' in activeAgentInfo.capabilities.cliInstall) ? t('agentInstall.externalAppPlaceholder', activeAgentInfo.capabilities.cliInstall.name) : voice.state.active ? t('app.placeholder.continue') : onRouterThread && !running ? t('pet.threadPlaceholder') : demo ? t('app.placeholder.demo') : workMode === 'plan' && !running ? t('composerMenu.planOn') : writing && !running ? t('writing.placeholder') : selected ? (running ? t('sideChat.queuePlaceholder') : selectedMainGoalId ? t('mainConv.continueLoop') : t('app.placeholder.continue')) : draftMain ? t('mainConv.draftPlaceholder') : draftScratch ? t('app.placeholder.scratch') : t('app.placeholder.startIn', folderName(draftCwd))}
           onSend={controller.turn ? async (text, images, mentions, videos = [], _created, refs, identity) => {
             try {
               if (images.length || mentions?.length || videos.length || refs?.length) throw new Error(t('loopx.controller.textOnly'));
@@ -5074,7 +5149,8 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
             toggleGoalPanel({ threadId: null, goalId: goal.goalId, section: opts?.section ?? null, reportId: opts?.reportId ?? null });
           }}
           workerReview={workerReviewCount || workerReviewFailed ? { api, matters: workerReviewMatters, retry: workerReviewFailed ? reloadTodos : undefined } : undefined}
-          onOpenLarkBridge={() => openSettings('loopx-lark-bridge')}
+          onOpenLarkBridge={() => openSettings('feishu-integrations/bridge')}
+          onOpenStewardNotify={() => openSettings('notifications/steward')}
           onClose={closeStewardBoard}
           onRefresh={() => {
             loopxRead.reload();
@@ -5289,6 +5365,9 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
           <GoalDetailPanel
             key={`${hostId ?? ''}:${activeGoalPanel.threadId ?? 'steward'}:${activeGoalPanel.goalId}`}
             token={token}
+            surfaceApi={api}
+            hostId={hostId}
+            machineAvailable={hostUp && (!hostId || hostsLoaded)}
             goalId={activeGoalPanel.goalId}
             title={panelTitle}
             goal={panelGoal}
@@ -5312,6 +5391,15 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
                 ? () => {
                     setGoalPanel(null);
                     if (onSteward || boundThread.id !== selectedId) openThreadById(boundThread.id);
+                  }
+                : undefined
+            }
+            onOpenManagedSession={
+              panelGoal?.registeredAgents?.length && token && !api.demo && !hostId
+                ? () => {
+                    setGoalPanel(null);
+                    setOverviewDetail(null);
+                    openGoal(activeGoalPanel.goalId, 'conversations');
                   }
                 : undefined
             }

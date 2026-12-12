@@ -7,7 +7,7 @@ import sys
 from pathlib import Path
 
 import pytest
-from canonical_authority_fixture import initialize_canonical_authority, isolate_sqlite_runtime
+from canonical_authority_fixture import initialize_canonical_authority, managed_module_sqlite_runtime
 
 from loopx.capabilities.explore.research_evidence import append_research_observation
 from loopx.capabilities.explore.result_log import (
@@ -18,6 +18,12 @@ from loopx.control_plane.coordination.runtime_shadow import build_todo_runtime_s
 from loopx.control_plane.effect_runtime import restart_effect_runtime
 from loopx.todos import complete_goal_todo
 from loopx.capabilities.explore.research_frontier import build_research_composition_frontier, prepare_research_replan_evidence
+
+
+@pytest.fixture(autouse=True, scope="module")
+def _module_sqlite_runtime(tmp_path_factory: pytest.TempPathFactory):
+    with managed_module_sqlite_runtime(tmp_path_factory, prefix="research-exec-auth-"):
+        yield
 
 
 def observation(node: str) -> dict:
@@ -68,16 +74,18 @@ def test_native_snapshot_holds_inherited_mode_and_graph_until_release(tmp_path):
         process.communicate(timeout=10)
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("completed_before_invalidation", [False, True])
+@pytest.mark.parametrize(
+    "provider,completed_before_invalidation",
+    [("file", False), ("sqlite", True)],
+    ids=["file-open", "sqlite-completed"],
+)
 def test_transitive_research_eligibility_preserves_completed_history(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str, completed_before_invalidation: bool,
+    tmp_path: Path, provider: str, completed_before_invalidation: bool,
 ) -> None:
     from loopx.control_plane.coordination.local_authority import read_canonical_todos_if_promoted
     from loopx.control_plane.todos.provider_terminal_lifecycle import archive_canonical_todos_if_promoted
     from loopx.control_plane.work_items.task_lease import acquire_task_lease
 
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     try:
         goal, agent = "research-ancestry-fixture", "fixture-agent"
         state = tmp_path / "ACTIVE_GOAL_STATE.md"
@@ -182,12 +190,14 @@ def test_transitive_research_eligibility_preserves_completed_history(
         restart_effect_runtime()
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("canonical_owner", ["fixture-agent", "other-agent"])
+@pytest.mark.parametrize(
+    "provider,canonical_owner",
+    [("file", "fixture-agent"), ("sqlite", "other-agent")],
+    ids=["file-owner", "sqlite-other-owner"],
+)
 def test_execution_attribution_reads_promoted_provider(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str, canonical_owner: str,
+    tmp_path: Path, provider: str, canonical_owner: str,
 ) -> None:
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     try:
         goal = "research-provider-fixture"
         state = tmp_path / "ACTIVE_GOAL_STATE.md"
@@ -247,16 +257,31 @@ def test_execution_attribution_reads_promoted_provider(
         restart_effect_runtime()
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("resolution", ["observed", "dismissed", "deferred"])
-@pytest.mark.parametrize("mode_source,diagnostic_timing", [
-    ("goal", None), ("goal", "before_activation"), ("goal", "after_activation"), ("machine", None),
-])
+@pytest.mark.parametrize(
+    "provider,resolution,mode_source,diagnostic_timing",
+    [
+        ("file", "observed", "goal", None),
+        ("sqlite", "observed", "goal", "before_activation"),
+        ("file", "dismissed", "goal", "after_activation"),
+        ("sqlite", "dismissed", "machine", None),
+        ("file", "deferred", "goal", "before_activation"),
+        ("sqlite", "deferred", "goal", None),
+        ("sqlite", "observed", "machine", None),
+    ],
+    ids=[
+        "file-observed-goal",
+        "sqlite-observed-goal-before",
+        "file-dismissed-goal-after",
+        "sqlite-dismissed-machine",
+        "file-deferred-goal-before",
+        "sqlite-deferred-goal",
+        "sqlite-observed-machine",
+    ],
+)
 def test_native_completion_refuses_missing_result_and_accepts_exact_observation(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str, resolution: str,
     mode_source: str, diagnostic_timing: str | None,
 ) -> None:
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     try:
         goal, agent = "research-native-fixture", "fixture-agent"
         state = tmp_path / "ACTIVE_GOAL_STATE.md"

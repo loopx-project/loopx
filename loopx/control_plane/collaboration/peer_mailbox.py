@@ -9,9 +9,14 @@ import json
 import re
 import sqlite3
 import tempfile
+from collections.abc import Callable
 from contextlib import closing, contextmanager
+from contextvars import ContextVar
 from os import fsencode
 from pathlib import Path
+from random import uniform
+from time import sleep
+from typing import TypeVar
 from urllib.parse import quote_from_bytes
 
 from ..content_digest import BARE_SHA256_PATTERN
@@ -19,6 +24,9 @@ from ..runtime.document_io import atomic_write_state_text, fsync_state_directory
 
 DATABASE = Path("peer-mailbox-v1/messages.sqlite3")
 PROVISIONED = DATABASE.parent.with_suffix(".initialized")
+# Only operations with a full fenced retry use the shorter wait. Request
+# publication and result writers still rely on SQLite's ordinary wait.
+_lock_wait_seconds = ContextVar("peer_mailbox_lock_wait_seconds", default=5.0)
 _QUERIES = json.loads(Path(__file__).with_name("peer_message_queries.json").read_text(encoding="utf-8"))
 _SCHEMA = """
 CREATE TABLE requests (
@@ -44,6 +52,30 @@ CREATE TABLE results (
 );
 CREATE INDEX result_inbox ON results(recipient_scope, operation, result_key) WHERE consumed IS NULL;
 """
+
+
+class PeerMailboxBusyError(OSError):
+    """The local SQLite mailbox could not acquire a database lock."""
+
+
+_Result = TypeVar("_Result")
+
+
+def retry_busy(attempt: Callable[[], _Result]) -> _Result:
+    """Retry a complete attempt after its caller has released all fences."""
+    def run_attempt() -> _Result:
+        token = _lock_wait_seconds.set(0.25)
+        try:
+            return attempt()
+        finally:
+            _lock_wait_seconds.reset(token)
+
+    for delay in (0.02, 0.06, 0.12, 0.20):
+        try:
+            return run_attempt()
+        except PeerMailboxBusyError:
+            sleep(uniform(delay / 2, delay))
+    return run_attempt()
 
 
 def _mark_provisioned(provisioned: Path, *, sync_existing: bool = False) -> None:
@@ -89,7 +121,10 @@ def _connection(path: Path, *, write: bool = False):
     # the extended-length prefix as a host, which SQLite rejects.
     filename = quote_from_bytes(fsencode(path.absolute()), safe="")
     try:
-        with closing(sqlite3.connect(f"file:{filename}?mode={mode}", uri=True)) as db, db:
+        connection = sqlite3.connect(
+            f"file:{filename}?mode={mode}", uri=True, timeout=_lock_wait_seconds.get(),
+        )
+        with closing(connection) as db, db:
             if write:
                 _mark_provisioned(path.parents[1] / PROVISIONED)
                 db.execute("PRAGMA foreign_keys=ON")
@@ -101,7 +136,12 @@ def _connection(path: Path, *, write: bool = False):
             raise OSError(
                 "peer mailbox database is damaged; restore the existing mailbox and retry the same operation"
             ) from exc
-        raise OSError("peer mailbox transaction failed") from exc
+        error_name = getattr(exc, "sqlite_errorname", None)
+        detail = f" ({error_name})" if error_name else ""
+        message = f"peer mailbox transaction failed{detail}"
+        if code == sqlite3.SQLITE_BUSY:
+            raise PeerMailboxBusyError(f"io_busy: {message}. Retry the same mailbox operation.") from exc
+        raise OSError(message) from exc
 
 
 def _body(value: dict) -> str:
@@ -137,6 +177,10 @@ def _decode(body: str) -> dict:
     return value
 
 
+def is_conclusion_key(key: object) -> bool:
+    return isinstance(key, str) and re.fullmatch(r"conclusion(?:-[0-9]{8})?", key) is not None
+
+
 def read_message(path: Path) -> dict | None:
     if (len(path.parents) < 4 or path.parents[2].name != "manager-context"
             or path.parents[3].name != ".local" or path.suffix != ".json"):
@@ -146,7 +190,7 @@ def read_message(path: Path) -> dict | None:
         return receiver_entry(path)
     if lane == "peer-operations" and BARE_SHA256_PATTERN.fullmatch(path.stem):
         return operation(path)
-    if lane == "replies" and re.fullmatch(r"conclusion(?:-[0-9]{8})?", path.stem):
+    if lane == "replies" and is_conclusion_key(path.stem):
         return result(path)
     return None
 
@@ -258,7 +302,7 @@ def publish(path: Path, value: dict, receiver_scope: str, entry: dict) -> None:
 def result_keys(folder: Path) -> list[str]:
     keys = [row[0] for row in _read(folder.parents[1],
             _QUERIES["resultKeys"], (folder.name,))]
-    if any(not isinstance(key, str) or not re.fullmatch(r"conclusion(?:-[0-9]{8})?", key) for key in keys):
+    if any(not is_conclusion_key(key) for key in keys):
         raise ValueError("invalid peer result key")
     return keys
 

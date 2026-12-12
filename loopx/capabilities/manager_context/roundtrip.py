@@ -474,7 +474,7 @@ def _saved_answer_rows(messages, message_id, expected_turn_id):
 
 
 def project_chat_session_snapshot(root, store, session_id, *, registry,
-                                  message_limit=None, message_cursor=None, turn_id=None, report_message_id=None,
+                                  message_limit=None, message_cursor=None, message_order=None, turn_id=None, report_message_id=None,
                                   resume_from=None, project_history_messages=None, include_turn_error=False):
     """Project return delivery state into one existing Chat snapshot."""
 
@@ -514,7 +514,8 @@ def project_chat_session_snapshot(root, store, session_id, *, registry,
         return None  # Bound the complete visible stream, including provider-only notices.
     from .chat_history import page_chat_messages
     page = (page_chat_messages(session_id, snapshot["messages"], limit=message_limit,
-                              cursor=message_cursor, turn_id=turn_id) if message_limit is not None else None)
+                              cursor=message_cursor, turn_id=turn_id,
+                              tail=message_order == "tail") if message_limit is not None else None)
     context_messages = snapshot["messages"] if report_context is None else report_context
     if page is not None:
         context_messages = context_messages[:page["message_page"]["total"]]
@@ -540,15 +541,20 @@ def parse_chat_history_selection(query):
     from .chat_history import MAX_KNOWN_HISTORY_MESSAGES
     keys = set(query)
     report = "report_message_id" in keys
-    if (keys - {"message_limit", "message_cursor", "turn_id", "known_history",
+    if (keys - {"message_limit", "message_cursor", "message_order", "turn_id", "known_history",
                       "task_goal_id", "task_todo_id", "report_message_id"}
             or any(len(values) != 1 or not values[0] for values in query.values())
             or (report and keys - {"report_message_id", "turn_id"})
-            or (not report and "message_limit" not in keys and keys & {"message_cursor", "turn_id", "known_history"})):
+            or (not report and "message_limit" not in keys and keys & {"message_cursor", "message_order", "turn_id", "known_history"})):
         raise ValueError("invalid history page arguments")
     limit = int(query["message_limit"][0]) if "message_limit" in query else None
     if limit is not None and not 1 <= limit <= 200:
         raise ValueError("message_limit must be between 1 and 200")
+    order = query.get("message_order", [None])[0]
+    if order is not None and order != "tail":
+        raise ValueError("invalid history page order")
+    if order == "tail" and "known_history" in keys:
+        raise ValueError("invalid history resume arguments")
     task_scope = None
     if "task_goal_id" in query or "task_todo_id" in query:
         if not {"turn_id", "message_limit", "task_goal_id", "task_todo_id"} <= query.keys():
@@ -567,8 +573,8 @@ def parse_chat_history_selection(query):
             raise ValueError("invalid known history proof")
         parsed_basis = (basis, count, proof)
     return {"message_limit": limit, "message_cursor": query.get("message_cursor", [None])[0],
-            "turn_id": query.get("turn_id", [None])[0], "known_history": parsed_basis, "task_scope": task_scope,
-            "report_message_id": query.get("report_message_id", [None])[0]}
+            "message_order": order, "turn_id": query.get("turn_id", [None])[0], "known_history": parsed_basis,
+            "task_scope": task_scope, "report_message_id": query.get("report_message_id", [None])[0]}
 
 
 def prepare_chat_history_session(store, session_id, selection, *, recover_turn):
@@ -609,11 +615,12 @@ def read_chat_history_selection(root, store, session_id, *, registry, selection,
     if basis is None:
         snapshot = project_chat_session_snapshot(root, store, session_id, registry=registry,
             message_limit=selection["message_limit"], message_cursor=selection["message_cursor"],
+            message_order=selection.get("message_order"),
             turn_id=selection["turn_id"], project_history_messages=project_history_messages,
             report_message_id=selection["report_message_id"],
             include_turn_error=selection["task_scope"] is not None)
         snapshot["messages"] = project_provider(snapshot["messages"])
-        if selection["message_limit"] == 200 and selection["turn_id"] is None:
+        if selection["message_limit"] == 200 and selection["turn_id"] is None and selection.get("message_order") != "tail":
             page = snapshot["message_page"]
             if 1 <= page["total"] <= MAX_KNOWN_HISTORY_MESSAGES:
                 page["visible_page_sha256"] = _visible_history_page_digest(

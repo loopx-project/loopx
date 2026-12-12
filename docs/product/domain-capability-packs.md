@@ -97,6 +97,24 @@ The first enablement should be a visible registry or owner decision. Later
 turns may use the enabled pack autonomously only within that recorded goal
 boundary.
 
+### Run the local reference smoke
+
+Run the two synthetic samples from a Git worktree with Python dependencies and
+Node.js 24 available.
+
+```sh
+uv run --extra test python examples/control_plane/domain-pack-local-worktree-smoke.py
+```
+
+The smoke validates each manifest, runs the operators in separate processes,
+and reports counterexamples for reversed pipeline completions and stale
+interaction approvals. The operator and oracle share the worktree's write
+permissions, so the VerifyTree guard reports `WRITE_BOUNDARY_VIOLATION` for
+the local leaf. The smoke expects that refusal and checks that broken tree
+references are also rejected. Formal zero-egress qualification refuses the
+local run without the BYOC profile. The samples require no container, network
+access, or elevated privileges.
+
 ## Generic Capabilities
 
 These capabilities are not ML-specific and should be available in the default

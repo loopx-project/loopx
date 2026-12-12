@@ -20,6 +20,7 @@ from ...control_plane.turn_driver.transaction import (
     LOOPX_TURN_RECEIPT_VALIDATION_SCHEMA_VERSION,
 )
 from ...control_plane.turn_driver.turn_contract_generated import LoopXTurnResultKind
+from ...control_plane.work_items.delivery_outcome import DeliveryOutcome
 
 if TYPE_CHECKING:
     from ...chat_runtime import ChatRuntimeAdapter
@@ -624,6 +625,8 @@ def normalize_report_kernel_candidate(candidate: Mapping[str, object]) -> dict[s
     normalized["result_kind"] = "validated_completion"
     if normalized.get("delivery_batch_scale") == "multi_surface_or_implementation":
         normalized["delivery_batch_scale"] = "multi_surface"
+    if normalized.get("delivery_outcome") == DeliveryOutcome.SURFACE_ONLY.value:
+        normalized["delivery_outcome"] = DeliveryOutcome.OUTCOME_PROGRESS.value
     return normalized
 
 

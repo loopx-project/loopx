@@ -5,6 +5,17 @@ computed `quota should-run` decision. It gives an agent the next action and its
 safety contract without replaying every diagnostic lane in the full quota
 payload.
 
+A managed single-Goal work Turn derives its opening from quota's progressive
+selection of the admitted decision. The current task, write scope and approval
+constraints accompany the work. Supporting evidence remains addressable in
+the original capture. On later Turns in the same native session, quota's
+`context_delivery_v1` codec compares private model-input captures, including
+the output instructions. The host sends the delta only when its actual UTF-8
+prompt is smaller. A changed session, observed context generation or policy
+starts with a full opening. A host without compaction telemetry relies on
+verified files for recovery. The current reader accepts `/instructions` and
+`/request/task_context`. File comparison establishes no model-read receipt.
+
 This page documents the historical representation and its current read and
 recovery boundaries. New quota decisions with an interaction contract compose
 the complete v1 source before capture and encoding. Historical captures retain
@@ -418,9 +429,13 @@ When the first writeback fails for a Turn that requires a delivery workspace,
 `settlement_recovery.delivery_workspace_path` retains an explicitly supplied
 directory only when it satisfies the original Todo's delivery workspace
 requirements, and the recovery command resolves `--registry` to its verified
-absolute path. Run the recovery guard from that directory so it can recheck
-the original Todo's worktree authority; ineligible or missing directories omit
-`delivery_workspace_path` while preserving the recovery command.
+absolute path. On retry, pass that directory as `--delivery-workspace-path`.
+Run the guard from `settlement_recovery.recovery_guard_workspace_path` when present.
+For a hard-lease Turn, this field is present only if the failed caller's
+directory still matches the admitted lease. Otherwise, run the guard from the
+original lease worktree and follow its current recovery decision. Soft-claim
+recovery uses the verified delivery worktree. Missing or ineligible directories
+leave their corresponding hints absent and preserve the recovery command.
 
 Callers that need a compact result can add `--settlement-receipt` to
 `refresh-state --settle-turn`. A successful settled result provides its exact
@@ -474,8 +489,11 @@ JSON 的 `quota_spend` 保留子扣额的失败响应，包括工作区 guard �
 核验的回执判断已提交的效果。
 如果原轮次需要交付工作区，且首次写回失败时明确提供了满足原 Todo 交付工作区要求的目录，
 `settlement_recovery.delivery_workspace_path` 会保留该路径，且恢复命令会将
-`--registry` 解析为已验证的绝对路径。从该目录运行恢复 guard，由 guard 重新核对
-原 Todo 的工作树权限；目录缺失或不合资格时省略该字段，保留原恢复命令。
+`--registry` 解析为已验证的绝对路径。重试写回时通过 `--delivery-workspace-path` 传入该目录。有
+`settlement_recovery.recovery_guard_workspace_path` 时，从该目录运行恢复 guard。
+硬租约轮次仅在失败调用方的目录仍与准入租约匹配时返回此字段。否则从原租约工作树
+运行 guard，按其当前恢复决定继续。软领取恢复使用已验证的交付工作树。
+目录缺失或不合资格时省略相应字段，保留原恢复命令。
 
 需要紧凑回执时，在 `refresh-state --settle-turn` 后加 `--settlement-receipt`。
 结算成功后可直接核对本次身份和回执，用 `result_details.command` 读取完整结果。

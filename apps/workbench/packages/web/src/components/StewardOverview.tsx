@@ -2,14 +2,22 @@ import { useEffect, useRef, useState, type ReactNode } from 'react';
 import type { Api, StewardGovernanceTier, StewardLedgerItem, StewardLedgerSnapshot, Thread, Todo } from '../api';
 import { formatDateTime, t } from '../i18n';
 import { joinGoalConversation } from '../loopx/join';
-import { fetchLarkBridgeSnapshot, isBridgeListenerLive, resolveBoundStewardGoalId, type LarkBridgeSnapshot } from '../loopx/lark-bridge';
+import {
+  fetchLarkBridgeSnapshot,
+  isBridgeListenerLive,
+  isStandardStewardMonitor,
+  resolveBoundStewardGoalId,
+  summarizeStewardMonitorSchedule,
+  type LarkBridgeSnapshot,
+} from '../loopx/lark-bridge';
 import { goalConversation, hasGoalConversations, type GoalRequest, type GoalSection } from '../loopx/goal-navigation';
 import { selectGoalSummary } from '../loopx/goal-summary';
 import { needsYouGoalIds, countHostTurnStates, resolveStewardMonitorGoal, type LoopxAttention, type LoopxGoal, type LoopxStatusFailure } from '../loopx/status';
-import { executeTodoMutationOneClick, fetchGoalTasks, monitorTasks, type Task } from '../loopx/tasks';
+import { executeTodoMutationOneClick, fetchGoalTasks, monitorTasks, TodoApiError, type Task } from '../loopx/tasks';
 import { formatScopeFolderTail, redactRawPathsInText } from '../loopx/supervision';
 import { GoalDetails } from './GoalDetails';
 import { GoalLifecycle } from './GoalLifecycle';
+import { formatMonitorRunReceipt } from './GoalTodoInspector';
 import { MatterSignals } from './MatterSignals';
 import { IconChevron, IconChevronRight, IconHand, IconPlay, IconRefresh, IconStop, IconCrab } from './icons';
 
@@ -60,6 +68,7 @@ export function StewardOverview({
   stewardMonitorGoal: parentStewardMonitorGoal,
   onPeekSession,
   onOpenLarkBridge,
+  onOpenStewardNotify,
   onOpenGoalDetail,
   activeGoalDetailId,
 }: {
@@ -84,6 +93,7 @@ export function StewardOverview({
   stewardMonitorGoal?: LoopxGoal | null;
   onPeekSession?: (target: StewardLedgerItem['jumpTarget'], title?: string) => void;
   onOpenLarkBridge?: () => void;
+  onOpenStewardNotify?: () => void;
   /** Opens full Goal details in the docked right sidebar instead of inline inside the 340px dock. */
   onOpenGoalDetail?: (goal: LoopxGoal, opts?: { section?: GoalSection | null; reportId?: string | null }) => void;
   activeGoalDetailId?: string | null;
@@ -267,11 +277,16 @@ export function StewardOverview({
       </div>
 
       {bridgeSnap && (bridgeSnap.connections.length > 0 || bridgeSnap.goalConnections.length > 0 || bridgeSnap.stopRecoveries.length > 0) && (
-        <StewardBridgeStrip snap={bridgeSnap} onManage={onOpenLarkBridge} />
+        <StewardBridgeStrip
+          snap={bridgeSnap}
+          onManage={onOpenLarkBridge}
+          onOpenStewardNotify={onOpenStewardNotify ?? onOpenLarkBridge}
+        />
       )}
 
       {showGoals && !failure && stewardMonitorGoal && (
         <StewardMonitorGroup
+          key={stewardMonitorGoal.goalId}
           token={token}
           goal={stewardMonitorGoal}
           onChanged={onChanged}
@@ -664,6 +679,20 @@ function SupervisedTaskRow({
   );
 }
 
+/** Format a Core monitor mutation failure into clear owner-facing language instead of raw gate boilerplate. */
+export function formatStewardMonitorError(err: unknown): string {
+  if (err instanceof TodoApiError && err.gate) {
+    if (err.gate.kind === 'monitor_carrier_busy') {
+      return t('loopx.stewardMonitors.carrierBusy');
+    }
+    const parts = [err.gate.summary, err.gate.nextAction]
+      .map((part) => (typeof part === 'string' ? part.trim() : ''))
+      .filter(Boolean);
+    if (parts.length > 0) return parts.join(' ');
+  }
+  return err instanceof Error ? err.message : String(err);
+}
+
 function StewardMonitorGroup({
   token,
   goal,
@@ -678,9 +707,9 @@ function StewardMonitorGroup({
   const [monitorState, setMonitorState] = useState<{ goalId: string; items: Task[] } | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [rev, setRev] = useState(0);
-  const [busyId, setBusyId] = useState<string | null>(null);
+  const [busyAction, setBusyAction] = useState<{ id: string; kind: 'run_now' | 'block' } | null>(null);
   const [rowError, setRowError] = useState<Record<string, string>>({});
-  const [triggered, setTriggered] = useState<Record<string, boolean>>({});
+  const [triggered, setTriggered] = useState<Record<string, string | null>>({});
   useEffect(() => {
     setMonitorState((prev) => (prev && prev.goalId === goal.goalId ? prev : null));
     setError(null);
@@ -711,9 +740,13 @@ function StewardMonitorGroup({
   const monitors = monitorState && monitorState.goalId === goal.goalId ? monitorState.items : null;
   const boundGoalId = monitorState && monitorState.goalId === goal.goalId ? monitorState.goalId : null;
 
-  const runNow = async (task: Task) => {
-    if (!boundGoalId || boundGoalId !== goal.goalId) return;
-    setBusyId(task.id);
+  const changeMonitor = async (task: Task, kind: 'run_now' | 'block') => {
+    if (!boundGoalId || boundGoalId !== goal.goalId || busyAction) return;
+    const isCustom = !isStandardStewardMonitor(task.targetKey);
+    if (task.state !== 'open') return;
+    if (kind === 'block' && (!task.owner || !isCustom)) return;
+    const actionLabel = t(kind === 'block' ? 'loopx.stewardMonitors.pause' : 'loopx.monitors.runNow');
+    setBusyAction({ id: task.id, kind });
     setRowError((prev) => {
       const next = { ...prev };
       delete next[task.id];
@@ -725,27 +758,92 @@ function StewardMonitorGroup({
         todoId: task.id,
         role: task.role,
         taskClass: task.taskClass,
-        kind: 'run_now',
-        summary: `${t('loopx.monitors.runNow')}: ${task.text}`,
+        kind,
+        summary: `${actionLabel}: ${task.text}`,
         ...(task.owner ? { agentId: task.owner } : {}),
+        ...(kind === 'block' ? { note: t('loopx.stewardMonitors.pauseReason') } : {}),
       });
-      if (res.error || res.status === 'failed' || res.status === 'gated') {
+      if (res.error || res.status !== 'applied') {
         throw new Error(res.error ?? t('loopx.coreAction.gatedNotice'));
       }
-      setTriggered((prev) => ({ ...prev, [task.id]: true }));
-      setRev((v) => v + 1);
+      if (kind === 'block') {
+        const latest = monitorTasks(await fetchGoalTasks(token, boundGoalId));
+        setMonitorState({ goalId: boundGoalId, items: latest });
+        if (latest.find((item) => item.id === task.id)?.state !== 'blocked') {
+          throw new Error(t('loopx.stewardMonitors.pauseUnconfirmed'));
+        }
+        setTriggered((prev) => ({ ...prev, [task.id]: null }));
+      } else {
+        setTriggered((prev) => ({ ...prev, [task.id]: formatMonitorRunReceipt(res) }));
+        setRev((v) => v + 1);
+      }
       onChanged();
     } catch (err) {
       setRowError((prev) => ({
         ...prev,
-        [task.id]: err instanceof Error ? err.message : String(err),
+        [task.id]: formatStewardMonitorError(err),
       }));
     } finally {
-      setBusyId((cur) => (cur === task.id ? null : cur));
+      setBusyAction((cur) => (cur?.id === task.id ? null : cur));
     }
   };
 
+  const renderMonitorRow = (task: Task) => {
+    const isCustom = !isStandardStewardMonitor(task.targetKey);
+    const canPause = isCustom && task.state === 'open' && Boolean(task.owner);
+    const isRowBusy = busyAction?.id === task.id;
+    const isTriggering = isRowBusy && busyAction?.kind === 'run_now';
+    const isPausing = isRowBusy && busyAction?.kind === 'block';
+    const nextText = task.nextDueAt && Number.isFinite(Date.parse(task.nextDueAt))
+      ? (Date.parse(task.nextDueAt) <= Date.now()
+          ? `${t('loopx.monitors.dueNow')} · ${formatDateTime(task.nextDueAt)}`
+          : formatDateTime(task.nextDueAt))
+      : t('loopx.monitors.unscheduled');
+    return (
+      <div key={task.id} className="overview-goal" data-steward-monitor-row={task.id} aria-busy={isRowBusy}>
+        <div className="overview-goal-heading">
+          <span className="overview-goal-title" title={task.text}>{task.text}</span>
+        </div>
+        <div className="overview-goal-vitals">
+          {task.cadence && <span>{task.cadence}</span>}
+          <span>{task.state !== 'open' ? t(`loopx.tasks.state.${task.state}`) : nextText}</span>
+          {task.state === 'open' && triggered[task.id] && <span data-monitor-run-receipt={task.id}>{triggered[task.id]}</span>}
+        </div>
+        <div className="overview-goal-actions">
+          <button
+            type="button"
+            className="overview-more"
+            data-monitor-run-now={task.id}
+            disabled={busyAction !== null || task.state !== 'open'}
+            onClick={() => void changeMonitor(task, 'run_now')}
+          >
+            {isTriggering ? t('loopx.stewardMonitors.triggering') : t('loopx.monitors.runNow')}
+          </button>
+          {canPause && (
+            <button
+              type="button"
+              className="overview-more"
+              data-monitor-pause={task.id}
+              disabled={busyAction !== null}
+              onClick={() => void changeMonitor(task, 'block')}
+            >
+              {isPausing ? t('loopx.stewardMonitors.pausing') : t('loopx.stewardMonitors.pause')}
+            </button>
+          )}
+          <button type="button" className="overview-more" onClick={onExpandGoal}>
+            {t('loopx.stewardMonitors.openGoal')}
+          </button>
+        </div>
+        {rowError[task.id] && <p className="overview-empty overview-attention" role="alert">{rowError[task.id]}</p>}
+      </div>
+    );
+  };
+
   if (monitors !== null && monitors.length === 0 && !error) return null;
+  const groups = monitors && ([
+    { title: 'loopx.stewardMonitors.standard', tasks: monitors.filter(task => isStandardStewardMonitor(task.targetKey)) },
+    { title: 'loopx.stewardMonitors.custom', tasks: monitors.filter(task => !isStandardStewardMonitor(task.targetKey)) },
+  ] as const);
 
   return (
     <GoalGroup
@@ -756,57 +854,50 @@ function StewardMonitorGroup({
     >
       <div className="steward-monitor-group" data-steward-monitors-goal={goal.goalId}>
         {error && <p className="overview-empty overview-attention" role="alert">{error}</p>}
-        {monitors === null ? (
+        {groups === null ? (
           <p className="overview-empty" role="status">{t('common.loading')}</p>
         ) : (
-          monitors.map((task) => {
-            const nextText = task.nextDueAt && Number.isFinite(Date.parse(task.nextDueAt))
-              ? (Date.parse(task.nextDueAt) <= Date.now()
-                  ? `${t('loopx.monitors.dueNow')} · ${formatDateTime(task.nextDueAt)}`
-                  : formatDateTime(task.nextDueAt))
-              : t('loopx.monitors.unscheduled');
-            return (
-              <div key={task.id} className="overview-goal" data-steward-monitor-row={task.id}>
-                <div className="overview-goal-heading">
-                  <span className="overview-goal-title" title={task.text}>{task.text}</span>
-                </div>
-                <div className="overview-goal-vitals">
-                  {task.cadence && <span>{task.cadence}</span>}
-                  <span>{nextText}</span>
-                  {triggered[task.id] && <span>{t('loopx.stewardMonitors.triggered')}</span>}
-                </div>
-                <div className="overview-goal-actions">
-                  <button
-                    type="button"
-                    className="overview-more"
-                    data-monitor-run-now={task.id}
-                    disabled={busyId === task.id}
-                    aria-busy={busyId === task.id}
-                    onClick={() => void runNow(task)}
-                  >
-                    {t('loopx.monitors.runNow')}
-                  </button>
-                  <button type="button" className="overview-more" onClick={onExpandGoal}>
-                    {t('loopx.stewardMonitors.openGoal')}
-                  </button>
-                </div>
-                {rowError[task.id] && <p className="overview-empty overview-attention" role="alert">{rowError[task.id]}</p>}
-              </div>
-            );
-          })
+          groups.filter(group => group.tasks.length > 0).map(group => (
+            <div key={group.title}>
+              <h4 className="steward-monitor-group-heading">{t(group.title)}</h4>
+              {group.tasks.map(renderMonitorRow)}
+            </div>
+          ))
         )}
       </div>
     </GoalGroup>
   );
 }
 
-function StewardBridgeStrip({ snap, onManage }: { snap: LarkBridgeSnapshot; onManage?: () => void }) {
+function StewardBridgeStrip({
+  snap,
+  onManage,
+  onOpenStewardNotify,
+}: {
+  snap: LarkBridgeSnapshot;
+  onManage?: () => void;
+  onOpenStewardNotify?: () => void;
+}) {
   const total = snap.connections.length;
   const live = snap.connections.filter(c => isBridgeListenerLive(c.listenerStatus)).length;
   const stewardConn = snap.connections.find(c => c.bindingId === snap.appStewardBindingId)
     ?? snap.connections.find(c => c.contextKind === 'steward')
     ?? null;
-  const monitor = stewardConn?.managedSteward?.monitor ?? null;
+  const steward = stewardConn?.managedSteward;
+  const nextDueAt = steward ? summarizeStewardMonitorSchedule(steward).nextDueAt : null;
+  const ownerAttn = stewardConn?.ownerAttention ?? null;
+  const ownerAttnEnabled = ownerAttn?.available ? ownerAttn.enabled : stewardConn?.ownerAttentionEnabled ?? null;
+  const ownerAttnWarn = Boolean(
+    ownerAttn?.available && ownerAttn.enabled && (ownerAttn.failedCount > 0 || ownerAttn.errorCode),
+  );
+  const ownerNotifyLabel =
+    ownerAttnEnabled === null
+      ? null
+      : ownerAttnWarn
+        ? t('loopx.bridge.stripOwnerNotifyWarn')
+        : ownerAttnEnabled
+          ? t('loopx.bridge.stripOwnerNotifyOn')
+          : t('loopx.bridge.stripOwnerNotifyOff');
   return (
     <div className="steward-bridge-strip" data-testid="steward-bridge-strip">
       <div className="steward-bridge-strip-main">
@@ -816,9 +907,32 @@ function StewardBridgeStrip({ snap, onManage }: { snap: LarkBridgeSnapshot; onMa
             <span>{t('loopx.bridge.openSummary', live, total)}</span>
           </span>
         )}
-        {monitor?.nextDueAt && Number.isFinite(Date.parse(monitor.nextDueAt)) && (
+        {ownerNotifyLabel && (
+          onOpenStewardNotify ? (
+            <button
+              type="button"
+              className={`steward-bridge-notify-btn${ownerAttnWarn ? ' is-warn' : ownerAttnEnabled ? ' is-on' : ''}`}
+              data-testid="steward-bridge-owner-notify"
+              onClick={onOpenStewardNotify}
+            >
+              <span
+                className={`loopx-bridge-dot is-${ownerAttnWarn ? 'warn' : ownerAttnEnabled ? 'live' : 'muted'}`}
+                aria-hidden="true"
+              />
+              <span>{ownerNotifyLabel}</span>
+            </button>
+          ) : (
+            <span
+              className={`steward-bridge-strip-sub${ownerAttnWarn ? ' personal-warning' : ''}`}
+              data-testid="steward-bridge-owner-notify"
+            >
+              {ownerNotifyLabel}
+            </span>
+          )
+        )}
+        {nextDueAt !== null && (
           <span className="steward-bridge-strip-sub">
-            {t('loopx.bridge.nextWakeup', formatDateTime(monitor.nextDueAt))}
+            {t('loopx.bridge.nextWakeup', formatDateTime(nextDueAt))}
           </span>
         )}
         {snap.stopRecoveries.length > 0 && (

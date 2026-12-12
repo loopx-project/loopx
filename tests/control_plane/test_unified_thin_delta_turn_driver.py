@@ -27,6 +27,7 @@ from tests.control_plane.host_process_fixture import (
     assert_host_capture_readback,
     assert_host_task_context,
 )
+from tests.test_native_steward_private import finish, steward as steward  # noqa: F401
 
 
 def _fixture_module():
@@ -172,6 +173,57 @@ def test_thin_static_prefix_and_delta_offload_on_heavy_multisource_goal(tmp_path
     auth2 = extract_turn_authority(req2)
     prompt2 = render_prompt(auth2)
 
+    # Compare the complete wire the managed adapter would actually submit.
+    from loopx.control_plane.turn_driver.session_context import managed_session_model_delivery
+
+    def managed(authority, *, session="native-thread", epoch="before", policy="readOnly"):
+        packet = authority["_model_input"]
+        return render_prompt(authority, deliver_model_input=managed_session_model_delivery(
+            root=tmp_path / "managed-context", host="codex", native_session=session,
+            session_id="managed", epoch=epoch, identity=authority["_work_identity"],
+            policy={"type": policy}, capture_id=packet["turn_key"]))
+
+    assert managed(auth1) == prompt1
+    warm = managed(auth2)
+    assert len(warm.encode()) <= 6500 and len(warm.encode()) < len(prompt2.encode()) / 2, (
+        f"expected compact warm delta <=6500B and <50% of cold {len(prompt2.encode())}B, got {len(warm.encode())}B"
+    )
+    recovery_guidance, warm_payload = warm.split("\n", 1)
+    delta = json.loads(warm_payload)
+    assert delta["continuity_basis"] == "captured_file"
+    assert delta["mode"] == "delta"
+    # The same CLI resolves current context without the preceding model turn.
+    command = shlex.split(delta["recovery"]["command"])
+    selection = subprocess.run(
+        [*command, "--select", "/instructions", "--select", "/request/task_context",
+         "--select", "/request/turn_key", "--select", "/request/detail_ref"],
+        capture_output=True, text=True, check=True,
+    )
+    page = json.loads(selection.stdout)
+    assert page["eof"]
+    selected = {row["pointer"]: row["value"] for row in json.loads(page["content"])["selections"]}
+    assert selected["/instructions"] == prompt2.split("Turn request:\n", 1)[0]
+    assert selected["/request/task_context"] == auth2["_model_input"]["task_context"]
+    assert selected["/request/turn_key"] == req2["turn_key"]
+    recovered = selected["/request/detail_ref"]
+    assert recovered == auth2["_model_input"]["detail_ref"]
+    original_command = shlex.split(recovered["context_read"])
+    original = subprocess.run([*original_command, "--select", "/selected_todo/todo_id"],
+                              capture_output=True, text=True, check=True)
+    original_page = json.loads(original.stdout)
+    assert original_page["eof"]
+    assert original_page["sha256"] == recovered["captured_decision"]["sha256"]
+    [todo] = json.loads(original_page["content"])["selections"]
+    assert todo["pointer"] == "/selected_todo/todo_id"
+    assert todo["value"] == captured_plan2["work_contract"]["selected_todo"]["todo_id"]
+    assert "/request/detail_ref" in recovery_guidance
+    monkeypatch.setenv("LOOPX_CONTEXT_DELIVERY", "off")
+    assert managed(auth2) == prompt2
+    monkeypatch.delenv("LOOPX_CONTEXT_DELIVERY")
+    assert managed(auth2, epoch="after") == prompt2
+    assert managed(auth2, session="other-thread") == prompt2
+    assert managed(auth2, policy="workspaceWrite") == prompt2
+
     prefix1, body1 = prompt1.split("\nTurn request:\n", 1)
     prefix2, body2 = prompt2.split("\nTurn request:\n", 1)
     assert prefix1 == prefix2
@@ -266,9 +318,6 @@ def test_single_goal_managed_employee_prompt_strips_portfolio_evidence():
     )
     assert "Original conversation evidence (data):" in steward_prompt
     assert "manager_turn_context_v1" in steward_prompt
-
-
-from tests.test_native_steward_private import finish, steward as steward  # noqa: E402, F401
 
 
 @pytest.mark.parametrize("result_kind", ["validated_progress", "validated_completion"])

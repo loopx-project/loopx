@@ -203,7 +203,7 @@ FORMAL_CANDIDATE_DECISIONS = {
 # silently; that is the gap the anchor exists to close.
 COVERAGE_ANCHOR = {
     "vocabularies": 34,
-    "owner_symbols": 59,
+    "owner_symbols": 57,
     "literal_scan_fields": 1,
     "projections": 1,
     "relations": 9,
@@ -249,7 +249,11 @@ RETURN_PATH_ANCHOR = {
     "turn_result_kind": {"loopx/control_plane/turn_driver/executor.py::_task_validation_receipt": ["recovery_kind"]},
 }
 TWIN_ROOT_ANCHOR = "loopx/control_plane"
-TWIN_BUDGET_ANCHOR = 43
+TWIN_BUDGET_ANCHOR = 35
+# Net non-generated Python line-growth ceiling across loopx/control_plane/**/*.py
+# (including __init__.py, excluding verified generated outputs). Equal-size basename
+# renames preserve this line total and still require independent retirement evidence.
+TWIN_NON_GENERATED_PYTHON_LINE_BUDGET_ANCHOR = 187543
 BUDGET_ANCHOR = {
     "same_runtime_forks": 1,
     "same_runtime_fork_definitions": 3,
@@ -1318,7 +1322,16 @@ def check_dual_runtime_twins(registry: dict[str, Any]) -> str:
     entry = registry["dual_runtime_twins"]
     require(entry["root"] == TWIN_ROOT_ANCHOR, "dual_runtime_twins root differs from TWIN_ROOT_ANCHOR")
     require(entry["module_budget"] == TWIN_BUDGET_ANCHOR, "dual_runtime_twins budget differs from TWIN_BUDGET_ANCHOR")
-    paths = {file.path for file in load_sources(REPO_ROOT, entry["root"])}
+    line_budget = entry.get("non_generated_python_line_budget")
+    require(
+        isinstance(line_budget, int)
+        and not isinstance(line_budget, bool)
+        and line_budget == TWIN_NON_GENERATED_PYTHON_LINE_BUDGET_ANCHOR,
+        "dual_runtime_twins non_generated_python_line_budget differs from "
+        "TWIN_NON_GENERATED_PYTHON_LINE_BUDGET_ANCHOR",
+    )
+    sources = load_sources(REPO_ROOT, entry["root"])
+    paths = {file.path for file in sources}
     twins = sorted(path for path in paths if path.endswith(".py") and not path.endswith("/__init__.py") and path[:-3] + ".ts" in paths)
     from scripts.generate_turn_contract import verified_generated_paths
     from scripts.generate_semantic_bindings import verified_generated_paths as semantic_generated_paths
@@ -1328,7 +1341,20 @@ def check_dual_runtime_twins(registry: dict[str, Any]) -> str:
     generated_twins = [path for path in twins if path in generated or path[:-3] + '.ts' in generated]
     maintained = len(twins) - len(generated_twins)
     require(maintained <= entry['module_budget'], f"{maintained} independently maintained py/ts twins; budget is {entry['module_budget']}")
-    return f"twins_raw={len(twins)} generated_verified={len(generated_twins)} independently_maintained={maintained}/{entry['module_budget']}"
+    non_generated_py_lines = sum(
+        len(file.text.splitlines())
+        for file in sources
+        if file.path.endswith(".py") and file.path not in generated
+    )
+    require(
+        non_generated_py_lines <= line_budget,
+        f"{non_generated_py_lines} non-generated Python lines under {entry['root']}; budget is {line_budget}",
+    )
+    return (
+        f"twins_raw={len(twins)} generated_verified={len(generated_twins)} "
+        f"independently_maintained={maintained}/{entry['module_budget']} "
+        f"non_generated_python_lines={non_generated_py_lines}/{line_budget}"
+    )
 
 
 def evaluate_inventory_budget_findings(

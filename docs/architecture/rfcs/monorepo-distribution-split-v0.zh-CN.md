@@ -302,6 +302,12 @@ Worker 目录之外、无需参数的单个可执行程序。Turn 绑定原验�
 
 ### 职责与安装验收
 
+参考领域包使用一个受支持的 Python 模块 `loopx.domain_packs.operator_runtime`。
+Core 在调用进程内检查 BYOC 隔离状态，并提供受支持的 Node 命令和算子模块 URI。
+该模块导出 `validateDomainPackManifest` 与 `runDomainPackOperator`。
+扩展负责固定样例、预期输出和 JSON 传输。若 Core 构建缺少算子接口，
+扩展的 doctor 必须在激活前拒绝。
+
 目录重组与发行物拆分分别验收。每次移动说明规则的唯一 owner、变更 caller、
 import 方向、剩余兼容接缝和从失败定位 owner 的路径。每个发行物通过支持的命令
 验证干净最小安装、缺少可选包、升级与回滚。跨运行时成本复用 TS 迁移兑现表，

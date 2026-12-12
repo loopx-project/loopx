@@ -17,11 +17,17 @@ from loopx.capabilities.machine_configuration.context_delivery import (
     CONTEXT_DELIVERY_MACHINE_SCHEMA, INDEPENDENT_CONTEXT_SCHEMA,
 )
 from loopx.control_plane.turn_driver.decision_capture import read_context_read_reference
-from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime
+from tests.control_plane.canonical_authority_fixture import managed_module_sqlite_runtime
 from tests.control_plane.test_quota_settlement_cli import (
     AGENT_ID, GOAL_ID, TODO_ID, _heartbeat_receipt_count, _initialize_fixture_authority,
     _spend_run_count, _write_fixture,
 )
+
+
+@pytest.fixture(autouse=True, scope="module")
+def _module_sqlite_runtime(tmp_path_factory: pytest.TempPathFactory):
+    with managed_module_sqlite_runtime(tmp_path_factory, prefix="context-machine-config-"):
+        yield
 
 
 def _invoke_loopx_entrypoint(argv: list[str], *, cwd: Path | None = None) -> tuple[int, str, str]:
@@ -304,11 +310,9 @@ def test_native_configuration_defaults_on_and_later_explicit_off(tmp_path):
     assert json.loads(completed.stdout) == {} and list(root.iterdir()) == before
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("stored_mode", [None, "on"])
+@pytest.mark.parametrize("provider,stored_mode", [("file", None), ("sqlite", "on")])
 @pytest.mark.skipif(os.name != "posix", reason="Native continuity uses POSIX private directories and locks")
 def test_machine_on_reaches_real_guard_and_same_capture_readback_without_readmission(tmp_path, monkeypatch, provider, stored_mode):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     monkeypatch.setenv("CODEX_THREAD_ID", "machine-context-session")
     monkeypatch.delenv("CODEX_ROLLOUT_TRACE_ROOT", raising=False)
     project, runtime, registry = _write_fixture(tmp_path)
@@ -403,8 +407,7 @@ def test_machine_on_reaches_real_guard_and_same_capture_readback_without_readmis
 
 
 @pytest.mark.skipif(os.name != "posix", reason="Native continuity uses POSIX private directories and locks")
-def test_bootstrap_reloads_machine_setting_and_preserves_explicit_off(tmp_path, monkeypatch):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
+def test_bootstrap_reloads_machine_setting_and_preserves_explicit_off(tmp_path):
     project, runtime, registry = _write_fixture(tmp_path)
     _initialize_fixture_authority(project, runtime)
     original_registry = registry.read_bytes()
@@ -461,11 +464,9 @@ def test_explicit_on_first_use_uses_same_private_default_without_machine_setting
     assert not list(root.iterdir()), "setup does not manufacture retained-input evidence"
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("native_id", [None, "uninitialized-native-session"])
+@pytest.mark.parametrize("provider,native_id", [("file", None), ("sqlite", "uninitialized-native-session")])
 @pytest.mark.skipif(os.name != "posix", reason="Native captured delivery uses POSIX private directories")
 def test_default_guard_without_native_session_delivers_current_source_once(tmp_path, monkeypatch, provider, native_id):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     monkeypatch.delenv("CODEX_THREAD_ID", raising=False)
     if native_id is not None:
         monkeypatch.setenv("CODEX_THREAD_ID", native_id)
@@ -498,7 +499,6 @@ def test_default_guard_without_native_session_delivers_current_source_once(tmp_p
 
 @pytest.mark.skipif(os.name != "posix", reason="Native captured delivery checks POSIX private directories")
 def test_sessionless_fallback_does_not_hide_an_unsafe_context_root(tmp_path, monkeypatch):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     monkeypatch.delenv("CODEX_THREAD_ID", raising=False)
     project, runtime, registry = _write_fixture(tmp_path, provider="sqlite")
     unsafe = tmp_path / "unsafe-context"
@@ -537,7 +537,6 @@ def test_native_worker_default_on_and_explicit_off_isolation(tmp_path, monkeypat
     from tests.control_plane.test_codex_context_boundary import _input_text, _native_fixture
     import sys
 
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     binary, env, workspace, home = _native_fixture(tmp_path)
     project, runtime, registry = _write_fixture(workspace)
     _initialize_fixture_authority(project, runtime, provider=provider)

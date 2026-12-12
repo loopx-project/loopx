@@ -9,7 +9,7 @@ import { createHash } from "node:crypto";
 import {posix, win32} from "node:path";
 import type { JsonObject } from "../runtime_decode.ts";
 import { jsonObject, requireJsonObject, requireNonEmptyString } from "../runtime_decode.ts";
-import { floorEpochSecondsMicros, parseTodoTimestampMicros } from "../runtime_timestamp.ts";
+import { floorEpochSecondsMicros, parseIsoTimestamp, parseTodoTimestampMicros } from "../runtime_timestamp.ts";
 import { EffectRuntimeRequestError } from "../effect_runtime_errors.ts";
 import { ENVELOPED_SHA256_PATTERN } from "../content_digest.ts";
 import {boundConversationExecutorMatches, goalAgentConversationIdentity, resolveConversationScope} from "./conversation_scope.ts";
@@ -17,6 +17,22 @@ import {readTurnSelectionRejection} from "../turn_driver/selection_rejection.ts"
 import {EffectiveAction} from "../quota/effective_action.generated.ts";
 import {projectTurnBoundary, turnPlanWorkSource} from "../quota/turn_envelope.ts";
 import {projectGoalCreationExecutionRequest} from "../goals/creation_execution.ts";
+import {
+  headBindingExplicitlyBindsCurrentHead,
+  isCommentedRequestChangesObjection,
+  parseHeadCommitTime,
+} from "../capabilities/pr_review_approval_closeout.ts";
+import {
+  evaluateDelegationObservation,
+  normalizeDelegationFilter,
+  planStewardMonitorPresets,
+  projectStewardMonitorPresets,
+  STEWARD_MONITOR_MAX_CADENCE_MINUTES,
+  STEWARD_MONITOR_MIN_CADENCE_MINUTES,
+  STEWARD_STANDARD_MONITOR_PRESETS,
+} from "./steward_monitor_presets.ts";
+
+export {projectStewardMonitorPresets, STEWARD_STANDARD_MONITOR_PRESETS};
 
 /** A stopped observation may get a new Chat carrier for the same native
  * identity. After a recovery starts, only another proven process restart or a
@@ -410,9 +426,10 @@ function admitReportSelectionRecovery(params: JsonObject, request: JsonObject, s
   }
 }
 
-const OAR_MANAGED_AGENT_ENDPOINTS = new Set(["agy-cli"]);
+const OAR_MANAGED_AGENT_ENDPOINTS = new Set(["agy-cli", "pi", "opencode"]);
+const OAR_MANAGED_RUNTIME_IDS = new Set(["antigravity", "pi", "opencode"]);
 
-function managedSessionHostForSession(session: JsonObject): "codex-app-server" | "oar" | null {
+function managedSessionHostForSession(session: JsonObject): "codex-app-server" | "oar" | "ark-managed-agent" | null {
   if (
     session.agent_id === "codex"
     && session.executor_endpoint_id === "codex"
@@ -427,6 +444,13 @@ function managedSessionHostForSession(session: JsonObject): "codex-app-server" |
     && session.adapter_kind === "oar_runtime"
   ) {
     return "oar";
+  }
+  if (
+    session.agent_id === "ark-managed-agent"
+    && session.executor_endpoint_id === "ark-managed-agent"
+    && session.adapter_kind === "ark_managed_agent"
+  ) {
+    return "ark-managed-agent";
   }
   return null;
 }
@@ -967,27 +991,35 @@ function isStewardNativeMonitorTodo(row: JsonObject): boolean {
 /** The monitor Todo is the configuration authority; the binding stores no toggle. */
 export function planStewardMonitor(params: JsonObject): JsonObject {
   const current = stewardManagedBasis(params, true);
-  if (!current.actor || !current.goal || params.operation === "enable" && params.goal_active !== true) {
+  if (!current.actor || !current.goal || (params.operation === "enable" && params.presets == null && params.goal_active !== true)) {
     throw new EffectRuntimeRequestError("prepare the original active steward first");
   }
   if (!["enable", "pause"].includes(String(params.operation))
       || !Number.isSafeInteger(params.cadence_minutes)
-      || Number(params.cadence_minutes) < 30 || Number(params.cadence_minutes) > 1440
+      || Number(params.cadence_minutes) < STEWARD_MONITOR_MIN_CADENCE_MINUTES
+      || Number(params.cadence_minutes) > STEWARD_MONITOR_MAX_CADENCE_MINUTES
       || !Array.isArray(params.todos)) {
-    throw new EffectRuntimeRequestError("select a monitor operation and a cadence of 30..1440 minutes");
+    throw new EffectRuntimeRequestError(
+      `select a monitor operation and a cadence of ${STEWARD_MONITOR_MIN_CADENCE_MINUTES}..${STEWARD_MONITOR_MAX_CADENCE_MINUTES} minutes`,
+    );
   }
-  const matches = params.todos.map(value => requireJsonObject(value, "native Todo"))
-    .filter(row => row.target_key === STEWARD_MONITOR_TARGET);
-  if (matches.length > 1 || matches.some(row => !isStewardMonitorTodo(row) || !["open", "blocked"].includes(String(row.status)))) {
-    throw new EffectRuntimeRequestError("the native steward monitor is ambiguous or belongs to another owner");
-  }
-  const todo = matches[0] ?? null;
+  const todos = params.todos.map(value => requireJsonObject(value, "native Todo"));
+  const {primaryTodo, plannedPresets} = planStewardMonitorPresets({
+    actor: current.actor,
+    operation: String(params.operation),
+    cadence_minutes: Number(params.cadence_minutes),
+    todos,
+    presets: params.presets,
+    enable_standard_presets: params.enable_standard_presets,
+    authorized_goals: params.authorized_goals,
+    goal_active: params.goal_active === true,
+  });
   const planId = createHash("sha256").update(JSON.stringify([
-    current.actor, params.operation, params.cadence_minutes, todo,
+    current.actor, params.operation, params.cadence_minutes, primaryTodo, plannedPresets,
   ])).digest("hex");
   return {schema_version: "loopx_steward_monitor_plan_v0", plan_id: planId,
     actor: current.actor, operation: params.operation, cadence_minutes: params.cadence_minutes,
-    target_key: STEWARD_MONITOR_TARGET, todo, model_invoked: false};
+    target_key: STEWARD_MONITOR_TARGET, todo: primaryTodo, presets: plannedPresets, model_invoked: false};
 }
 
 /** Hash observed material fields, not collection clocks or the monitor's own bookkeeping. */
@@ -1045,7 +1077,9 @@ function normalizeRepositorySlug(value: unknown, label: string): string {
 export function normalizeStewardSignalMonitorScope(value: unknown): JsonObject | null {
   if (value === undefined || value === null) return null;
   const scope = requireJsonObject(value, "steward monitor signal scope");
-  const allowedKeys = new Set(["schema_version", "include_portfolio", "include_inbox", "repositories", "pr_filter"]);
+  const allowedKeys = new Set([
+    "schema_version", "include_portfolio", "include_inbox", "repositories", "pr_filter", "delegation_filter",
+  ]);
   for (const key of Object.keys(scope)) {
     if (!allowedKeys.has(key)) {
       throw new EffectRuntimeRequestError(`unsupported signal_scope field: ${key}`);
@@ -1137,12 +1171,16 @@ export function normalizeStewardSignalMonitorScope(value: unknown): JsonObject |
     }
     normalizedFilter = nextFilter;
   }
+  const normalizedDelegationFilter = scope.delegation_filter !== undefined && scope.delegation_filter !== null
+    ? normalizeDelegationFilter(scope.delegation_filter)
+    : null;
   return {
     schema_version: SIGNAL_SCOPE_SCHEMA,
     include_portfolio: includePortfolio,
     include_inbox: includeInbox,
     ...(normalizedRepositories !== null ? { repositories: normalizedRepositories } : {}),
     ...(normalizedFilter !== null ? { pr_filter: normalizedFilter } : {}),
+    ...(normalizedDelegationFilter !== null ? { delegation_filter: normalizedDelegationFilter } : {}),
   };
 }
 
@@ -1177,10 +1215,18 @@ function isIndependentRepositoryReview(review: JsonObject): boolean {
   );
 }
 
+function parseItemHeadCommitTime(item?: JsonObject): number {
+  if (!item) return Number.NEGATIVE_INFINITY;
+  const headOid = typeof item.headRefOid === "string" ? item.headRefOid.trim().toLowerCase() : undefined;
+  return parseHeadCommitTime(item.head_committed_at, item, headOid);
+}
+
 function actionableExactHeadReviewVerdict(
   review: JsonObject,
+  headCommitTime: number = Number.NEGATIVE_INFINITY,
 ): "DISMISSED" | "CONFLICT" | "APPROVE" | "REQUEST_CHANGES" | null {
-  if (review.state === "DISMISSED") return "DISMISSED";
+  const state = String(review.state ?? "").trim().toUpperCase();
+  if (state === "DISMISSED") return "DISMISSED";
   const verdict = review.verdict === "APPROVE" || review.verdict === "REQUEST_CHANGES" ? review.verdict : null;
   if (review.valid_verdict_review === true) {
     if (verdict === "APPROVE" && review.author_is_pr_author !== true && isDisqualifiedIndependentApprover(review)) {
@@ -1198,6 +1244,31 @@ function actionableExactHeadReviewVerdict(
   }
   if (formal !== null && verdict !== null && formal !== verdict) return "CONFLICT";
   if (formal !== null) return formal;
+  let coversHeadCommit: boolean | undefined;
+  if (typeof review.covers_head_commit === "boolean") {
+    coversHeadCommit = review.covers_head_commit;
+  } else if (Number.isFinite(headCommitTime)) {
+    const submittedMs = typeof review.submitted_at === "string"
+      ? parseIsoTimestamp(review.submitted_at)?.getTime() ?? null
+      : null;
+    coversHeadCommit = submittedMs !== null && submittedMs >= headCommitTime;
+  }
+  const explicitHeadBinding = headBindingExplicitlyBindsCurrentHead(review.head_binding);
+  const explicitlyBindsHead = explicitHeadBinding !== null
+    ? explicitHeadBinding
+    : review.explicitly_binds_head === true;
+  if (
+    isCommentedRequestChangesObjection({
+      state,
+      verdict,
+      isPrAuthor: review.author_is_pr_author === true,
+      reviewerDeclaration: review.reviewer_declaration,
+      coversHeadCommit,
+      explicitlyBindsHead,
+    })
+  ) {
+    return "REQUEST_CHANGES";
+  }
   return null;
 }
 
@@ -1230,6 +1301,7 @@ function classifyApprovalSources(review: JsonObject): string[] {
 
 function activeExactHeadReviewMap(
   reviewSummary: JsonObject,
+  headCommitTime: number = Number.NEGATIVE_INFINITY,
 ): { latestByActor: Map<string, { verdict: string; declaration: string; review: JsonObject }>; hasConflict: boolean } {
   const exactReviews = Array.isArray(reviewSummary.exact_head_reviews) ? reviewSummary.exact_head_reviews : [];
   const latestByActor = new Map<string, { verdict: string; declaration: string; review: JsonObject }>();
@@ -1238,7 +1310,7 @@ function activeExactHeadReviewMap(
   for (const entry of exactReviews) {
     const review = jsonObject(entry);
     if (!review) continue;
-    const actionable = actionableExactHeadReviewVerdict(review);
+    const actionable = actionableExactHeadReviewVerdict(review, headCommitTime);
     if (actionable === null) continue;
     const loginKey = String(review.author_login ?? "").trim().toLowerCase();
     const actorKey = `${loginKey}\0${String(review.reviewer_declaration ?? "").trim().toLowerCase()}`;
@@ -1292,7 +1364,7 @@ function hasMatchingApprovedReviewerDeclaration(item: JsonObject, requiredTokens
   if (!reviewSummary || reviewSummary.effective_verdict !== "APPROVE" || reviewSummary.has_review_conflict === true) {
     return false;
   }
-  const { latestByActor, hasConflict } = activeExactHeadReviewMap(reviewSummary);
+  const { latestByActor, hasConflict } = activeExactHeadReviewMap(reviewSummary, parseItemHeadCommitTime(item));
   if (hasConflict || hasActiveRequestChanges(latestByActor)) return false;
   return Array.from(latestByActor.values()).some(
     (entry) => entry.verdict === "APPROVE" && requiredTokens.some((tok) => entry.declaration.includes(tok)),
@@ -1304,7 +1376,7 @@ function collectApprovalSources(item: JsonObject): string[] {
   if (!reviewSummary || reviewSummary.effective_verdict !== "APPROVE" || reviewSummary.has_review_conflict === true) {
     return [];
   }
-  const { latestByActor, hasConflict } = activeExactHeadReviewMap(reviewSummary);
+  const { latestByActor, hasConflict } = activeExactHeadReviewMap(reviewSummary, parseItemHeadCommitTime(item));
   if (hasConflict || hasActiveRequestChanges(latestByActor)) return [];
   const sources = new Set<string>();
   for (const entry of latestByActor.values()) {
@@ -1475,7 +1547,9 @@ function filterScopedRepositoryItems(
     if (hasIncompleteReviewCoverage(item, reviewSummary)) {
       return { items: [], observationIncomplete: true };
     }
-    const exactReviewState = reviewSummary !== null ? activeExactHeadReviewMap(reviewSummary) : null;
+    const exactReviewState = reviewSummary !== null
+      ? activeExactHeadReviewMap(reviewSummary, parseItemHeadCommitTime(item))
+      : null;
     const activeExactRequestChanges = exactReviewState !== null
       && (exactReviewState.hasConflict || hasActiveRequestChanges(exactReviewState.latestByActor));
     if (
@@ -1650,6 +1724,19 @@ export function observeStewardSignalMonitor(params: JsonObject): JsonObject {
     }
   }
   const prFilter = signalScope === null ? null : jsonObject(signalScope.pr_filter);
+  const delegationFilter = signalScope === null ? null : jsonObject(signalScope.delegation_filter);
+  const delegationSnapshot = params.delegation_snapshot == null ? null
+    : requireJsonObject(params.delegation_snapshot, "delegation signal");
+  const delegationEval = delegationFilter !== null
+    ? evaluateDelegationObservation(
+      delegationSnapshot,
+      delegationFilter,
+      params.observed_at ?? delegationSnapshot?.observed_at ?? repo?.observed_at,
+    )
+    : null;
+  if (delegationEval?.observationIncomplete) {
+    return incompleteObservation;
+  }
   const rawMinStalledHours = prFilter?.min_stalled_hours;
   const usesStalledAgeFilter = typeof rawMinStalledHours === "number"
     && Number.isFinite(rawMinStalledHours)
@@ -1685,6 +1772,7 @@ export function observeStewardSignalMonitor(params: JsonObject): JsonObject {
       portfolio_hash: includePortfolio ? (portfolio?.result_hash ?? null) : null,
       inbox_items: includeInbox ? inboxItems : [],
       repository_items: hashedRepoItems,
+      ...(delegationEval !== null ? { delegation_buckets: delegationEval.hashedBuckets } : {}),
     };
   const clocks = new Set(["snapshot_id", "portfolio_snapshot_id", "collected_at",
     "collection_completed_at", "generated_at", "evaluated_at", "age_seconds", "observed_at"]);
@@ -1702,13 +1790,30 @@ export function observeStewardSignalMonitor(params: JsonObject): JsonObject {
     ? buildApprovalSourceBuckets(scopedRepoItems, multiRepo)
     : null;
   const resultHash = "sha256:" + createHash("sha256").update(JSON.stringify(canonical(facts))).digest("hex");
+  const pureDelegationBaseline =
+    delegationEval !== null
+    && previousHash === null
+    && !includePortfolio
+    && !includeInbox
+    && hashedRepoItems === null;
+  const materialChange = pureDelegationBaseline
+    ? (
+      delegationEval.buckets.newly_concluded.length
+      + delegationEval.buckets.stalled_unacknowledged.length
+      + delegationEval.buckets.stalled_in_flight.length
+    ) > 0
+    : previousHash !== resultHash;
   return {
     result_hash: resultHash,
-    material_change: previousHash !== resultHash,
+    material_change: materialChange,
     observation_incomplete: false,
     own_monitor_bookkeeping_excluded: true,
     ...(scopedRepoItems !== null ? { scoped_repository_items: scopedRepoItems } : {}),
     ...(approvalSourceBuckets !== null ? { approval_source_buckets: approvalSourceBuckets } : {}),
+    ...(delegationEval !== null ? {
+      delegation_buckets: delegationEval.buckets,
+      delegation_summary: delegationEval.summary,
+    } : {}),
   };
 }
 
@@ -1775,7 +1880,10 @@ export function canonicalNativeTaskSandboxPolicy(params: JsonObject): JsonObject
   const undeclaredTask = validation.state === "unbound" && validation.reason === "no_declaration"
     && validation.source === null && validation.canonical_done === false
     && Array.isArray(validation.effects) && validation.effects.length === 0;
-  const hostSupported = params.host === "codex-app-server" || params.host === "oar";
+  const hostSupported =
+    params.host === "codex-app-server"
+    || params.host === "oar"
+    || params.host === "ark-managed-agent";
   if (!(hostSupported && actor.schema_version === "loopx_managed_session_actor_v0"
     && typeof actor.workspace_path === "string" && actor.workspace_path.length > 0
     && identity.goal_id === actor.goal_id && identity.agent_id === actor.agent_id
@@ -1794,8 +1902,10 @@ export function canonicalNativeTaskSandboxPolicy(params: JsonObject): JsonObject
     // unrestricted_explicit and authority.normal_delivery_allowed === true, grant
     // workspace_write unless the Goal boundary explicitly sets write_scope: [] read-only
     // or the active lease restricts write_scopes to a narrower non-wildcard scope.
-    if (params.oar_runtime_id !== "antigravity") {
-      throw new EffectRuntimeRequestError("native OAR host policy requires antigravity unrestricted_explicit runtime");
+    if (typeof params.oar_runtime_id !== "string" || !OAR_MANAGED_RUNTIME_IDS.has(params.oar_runtime_id)) {
+      throw new EffectRuntimeRequestError(
+        "native OAR host policy requires an authorized unrestricted_explicit runtime (antigravity, pi, or opencode)",
+      );
     }
     const lease = requireJsonObject(params.task_lease, "current original Task write lease");
     if (lease.schema_version !== "task_lease_v0" || lease.status !== "active"
@@ -1815,8 +1925,32 @@ export function canonicalNativeTaskSandboxPolicy(params: JsonObject): JsonObject
     return {
       type: "unrestricted_explicit",
       permissionMode: "unrestricted_explicit",
-      oarRuntimeId: "antigravity",
+      oarRuntimeId: params.oar_runtime_id,
       sandboxEnforced: false,
+      readOnlyEnforced: false,
+      workspacePath: workspace,
+      admittedWriteScope: hasWorkspaceWriteGrant ? "workspace_write" : "read_only_advisory",
+    };
+  }
+  if (params.host === "ark-managed-agent") {
+    const lease = requireJsonObject(params.task_lease, "current original Task write lease");
+    if (lease.schema_version !== "task_lease_v0" || lease.status !== "active"
+        || lease.goal_id !== actor.goal_id || lease.todo_id !== validation.todo_id || lease.owner !== actor.agent_id
+        || !Number.isSafeInteger(lease.version) || Number(lease.version) < 1
+        || !Array.isArray(lease.write_scopes)) {
+      throw new EffectRuntimeRequestError("native Task writes require the same current execution lease");
+    }
+    const paths = actor.workspace_path.startsWith("/") ? posix : win32;
+    if (!paths.isAbsolute(actor.workspace_path)) {
+      throw new EffectRuntimeRequestError("native filesystem policy requires the original absolute workspace");
+    }
+    const workspace = paths.resolve(actor.workspace_path);
+    const explicitReadOnlyBoundary = Array.isArray(boundary.write_scope) && boundary.write_scope.length === 0;
+    const hasWorkspaceWriteGrant = !explicitReadOnlyBoundary
+      && (lease.write_scopes.length === 0 || lease.write_scopes.includes("**"));
+    return {
+      type: "remote_managed_sandbox",
+      sandboxEnforced: true,
       readOnlyEnforced: false,
       workspacePath: workspace,
       admittedWriteScope: hasWorkspaceWriteGrant ? "workspace_write" : "read_only_advisory",

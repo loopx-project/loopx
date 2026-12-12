@@ -264,8 +264,6 @@ def test_private_reply_discovery_uses_the_same_windows_fresh_read_fallback(tmp_p
 
 
 def test_large_terminal_turn_header_probe_and_strict_fallback(original_store, monkeypatch):
-    import loopx.chat_store as chat_store_mod
-
     store, sid = original_store
     payload_attachment = [{"mime_type": "image/png", "data_url": "data:image/png;base64," + ("A" * 16384)}]
     turn, _ = store.create_queued_turn(
@@ -278,14 +276,14 @@ def test_large_terminal_turn_header_probe_and_strict_fallback(original_store, mo
 
     fresh_store = ChatSessionStore(store.root.parent, startup_maintenance=False)
     full_reads = []
-    orig_read_json = chat_store_mod._read_json
+    original_read_text = Path.read_text
 
-    def tracking_read(path):
+    def tracking_read(path, *args, **kwargs):
         if path.parent.name == "turns":
             full_reads.append(path.stem)
-        return orig_read_json(path)
+        return original_read_text(path, *args, **kwargs)
 
-    monkeypatch.setattr(chat_store_mod, "_read_json", tracking_read)
+    monkeypatch.setattr(Path, "read_text", tracking_read)
     # Cold miss uses header probe and avoids full 16KB json parse.
     assert fresh_store.turn_for_client(sid, "nonexistent-client") is None
     assert full_reads == []

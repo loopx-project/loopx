@@ -26,7 +26,7 @@ function applyChanges(source: Record<string, unknown>, projection: Record<string
   return result;
 }
 
-function makeHeavyDecision(sourcePayload: string, todoNote: string): Record<string, unknown> {
+function makeHeavyDecision(sourcePayload: string, todoNote: string, extraSources: Record<string, unknown>[] = []): Record<string, unknown> {
   const todo = {
     schema_version: "todo_item_v0",
     todo_id: "todo_primary_01",
@@ -142,6 +142,7 @@ function makeHeavyDecision(sourcePayload: string, todoNote: string): Record<stri
             {source: "selected_todo", content: {todo}},
             {source: "goal_state", content: {full_source: true, text: sourcePayload}},
             {source: "doc_registry", content: {entries: Array.from({length: 20}, (_, i) => ({id: `doc-${i}`, body: "d".repeat(2000)}))}},
+            ...extraSources,
           ],
         },
       },
@@ -249,4 +250,134 @@ test("thin captured projection compacts >250KB decision to <=8KB with stable sec
   assert.equal(hookRows[0].observation_count, 1);
   assert.equal(hookRows[0].agent_read_required, true);
   assert.equal("readback" in hookRows[0], false);
+});
+
+
+test("captured host opening carries quota's original unread pointer and the current write scope", () => {
+  const decision = makeHeavyDecision("goal", "todo", [{kind: "explore_turn_context", source: "explore",
+    content: {ok: true, graph_enabled: true, graph: {writeback_results: ["work".repeat(5000)]}}}]);
+  const binding = decision.contract_binding as Record<string, unknown>;
+  const capture = {schema_version: "loopx_turn_host_request_v1", turn_key: "sha256:" + "1".repeat(64),
+    source_decision_hash: binding.content_hash};
+  const projected = evaluateTurnEnvelope({operation: "host_context", payload: decision, complete_host_request: capture,
+    include_model_context: true, original_context_readable: true, model_context_read_command: "read --select '<pointer>'"});
+  const view = applyChanges(decision, projected.model_context_changes as Record<string, unknown>);
+  const pointer = "/interaction_contract/agent_channel/work_context/sources/3/content/graph/writeback_results";
+  const details = view.context_details as Record<string, unknown>;
+  const unread = details.unread_context_index as Record<string, unknown>;
+  assert.ok((unread.pointers as string[]).includes(pointer));
+  assert.equal(details.command_template, "read --select '<pointer>'");
+  const boundary = view.goal_boundary as Record<string, Record<string, unknown>>;
+  assert.deepEqual(boundary.checkpointed_boundary_authority.active_write_scope, ["**"]);
+});
+
+
+test("projectThinCapturedModelContext offloads todo_backlog_hygiene on normal captured turns and retains inline on replan turns", () => {
+  const hygiene = {
+    schema_version: "todo_backlog_hygiene_v0",
+    observed_at: "2026-12-11T00:00:00Z",
+    agent_id: "codex-alpha",
+    thresholds: {stale_days: 7, max_findings: 8, done_anchor_limit: 50},
+    totals: {open_count: 14, done_count: 42, finding_count: 8},
+    counts_by_finding: {stale_open: 5, duplicate_candidate: 3},
+    owner_breakdown: [{agent_id: "codex-alpha", count: 8}],
+    findings: Array.from({length: 8}, (_, index) => ({
+      finding_id: `hyg_${index}`,
+      kind: "stale_open",
+      todo_id: `todo_stale_${index}`,
+      summary: `Stale open Todo item ${index} awaiting triage or closure during next replan.`,
+    })),
+    truncated_finding_count: 2,
+    summary_digest: "a".repeat(64),
+    replan_triage_hint: {
+      triage_recommended: true,
+      suppressed_by_digest: false,
+      reason: "new backlog hygiene findings exceed threshold",
+    },
+  };
+
+  const baseDecision = makeHeavyDecision("goal", "todo");
+  const rawNormal = {...baseDecision, todo_backlog_hygiene: hygiene};
+  delete (rawNormal as Record<string, unknown>).schema_version;
+  delete (rawNormal as Record<string, unknown>).contract_binding;
+  const normalComplete = evaluateTurnEnvelope({
+    operation: "compose_complete",
+    payload: rawNormal,
+    scheduler_execution_args: "",
+  });
+  const normalHeader = {
+    schema_version: "loopx_turn_host_request_v1",
+    turn_key: "sha256:" + "1".repeat(64),
+    source_decision_hash: (normalComplete.contract_binding as Record<string, string>).content_hash,
+  };
+  const normalThin = evaluateTurnEnvelope({
+    operation: "host_context",
+    payload: normalComplete,
+    complete_host_request: normalHeader,
+    include_model_context: true,
+    original_context_readable: true,
+  });
+  const normalPointers = normalThin.model_context_offloaded_pointers as string[];
+  const normalDigests = normalThin.model_context_section_digests as Record<string, string>;
+  assert.ok(normalPointers.includes("/todo_backlog_hygiene"));
+  assert.match(normalDigests["/todo_backlog_hygiene"], /^[0-9a-f]{16}$/);
+  const normalView = applyChanges(normalComplete, normalThin.model_context_changes as Record<string, unknown>);
+  assert.deepEqual(normalView.todo_backlog_hygiene, {
+    schema_version: "todo_backlog_hygiene_v0",
+    summary_digest: "a".repeat(64),
+    finding_count: 10,
+    triage_recommended: true,
+    suppressed_by_digest: false,
+    offloaded: true,
+    pointer: "/todo_backlog_hygiene",
+  });
+  assert.ok(
+    JSON.stringify(normalView.todo_backlog_hygiene).length < JSON.stringify(hygiene).length / 4,
+    "compact todo_backlog_hygiene stub must be >75% smaller than full report",
+  );
+  assert.deepEqual(normalComplete.todo_backlog_hygiene, hygiene);
+
+  // Non-captured fallback retains full todo_backlog_hygiene inline.
+  const inlineResult = evaluateTurnEnvelope({
+    operation: "host_context",
+    payload: normalComplete,
+    complete_host_request: normalHeader,
+    include_model_context: true,
+    original_context_readable: false,
+  });
+  assert.equal(inlineResult.model_context_offloaded_pointers, undefined);
+  const inlineView = applyChanges(normalComplete, inlineResult.model_context_changes as Record<string, unknown>);
+  assert.deepEqual(inlineView.todo_backlog_hygiene, hygiene);
+
+  // Replan turns retain full todo_backlog_hygiene inline for immediate triage.
+  const rawReplan = {
+    ...rawNormal,
+    effective_action: "autonomous_replan_required",
+    replan_action_packet: {
+      schema_version: "replan_action_packet_v0",
+      decision: "replan_required",
+      obligation_id: "ob-hygiene-1",
+    },
+  };
+  const replanComplete = evaluateTurnEnvelope({
+    operation: "compose_complete",
+    payload: rawReplan,
+    scheduler_execution_args: "",
+  });
+  const replanHeader = {
+    schema_version: "loopx_turn_host_request_v1",
+    turn_key: "sha256:" + "2".repeat(64),
+    source_decision_hash: (replanComplete.contract_binding as Record<string, string>).content_hash,
+  };
+  const replanThin = evaluateTurnEnvelope({
+    operation: "host_context",
+    payload: replanComplete,
+    complete_host_request: replanHeader,
+    include_model_context: true,
+    original_context_readable: true,
+  });
+  const replanPointers = (replanThin.model_context_offloaded_pointers as string[] | undefined) ?? [];
+  assert.equal(replanPointers.includes("/todo_backlog_hygiene"), false);
+  const replanView = applyChanges(replanComplete, replanThin.model_context_changes as Record<string, unknown>);
+  assert.deepEqual(replanView.todo_backlog_hygiene, hygiene);
 });

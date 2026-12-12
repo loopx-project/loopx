@@ -23,7 +23,7 @@ from collections.abc import Callable, Mapping, Sequence
 from contextlib import nullcontext
 from pathlib import Path
 import threading
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 from ..attached_session import (
     managed_session_goal_commit,
@@ -75,6 +75,7 @@ from ..control_plane.turn_driver.execution_profile import managed_execution_prof
 from ..control_plane.turn_driver.host_binding import MANAGED_TURN_HOST
 from ..file_lock import exclusive_cross_runtime_file_lock
 from ..hosts.kiro_cli import KIRO_CLI_CHAT_AGENT_ID, kiro_cli_chat_command
+from .ark_ma_chat_adapter import ARK_MA_CHAT_AGENT_ID, ArkMaChatAdapter
 from .coordination import PROJECT_CONTEXT_VERSION
 
 if TYPE_CHECKING:
@@ -224,6 +225,7 @@ def open_chat_session(
     agent_reasoning_effort: str | None = None,
     project_ref: str | None = None,
     managed_agent_id: str | None = None,
+    host_container: str | None = None,
 ) -> tuple[dict[str, Any], bool]:
     """Return ``(session, resumed)`` for one entry-point request."""
 
@@ -255,6 +257,7 @@ def open_chat_session(
             executor_endpoint_id=requested_endpoint or None,
             mode=mode,
             agent_model_id=agent_model_id or None,
+            host_container=host_container,
             **({"agent_reasoning_effort": agent_reasoning_effort} if agent_reasoning_effort is not None else {}),
         )
     if context_kind == "project":
@@ -300,10 +303,15 @@ def goal_creation_display_message(store: ChatSessionStore, *, session_id: str, c
 
 def _supports_live_model_id(adapter: object) -> bool:
     from .oar_chat_adapter import OarChatAdapter
+    from .ark_ma_chat_adapter import ArkMaChatAdapter
 
-    return isinstance(adapter, (ACPStdioAdapter, CodexAppServerAdapter, OarChatAdapter)) or (
+    return isinstance(adapter, (ACPStdioAdapter, CodexAppServerAdapter, OarChatAdapter, ArkMaChatAdapter)) or (
         getattr(adapter, "adapter_kind", None) == "antigravity_ls"
     )
+
+
+def _current_model_id(adapter: object) -> str | None:
+    return cast(str | None, getattr(adapter, "current_model_id", None))
 
 
 def _has_unconfirmed_oar_abort_turn(
@@ -447,12 +455,26 @@ class ChatSessionLifecycleMixin:
                 work_dir=work_dir, agent_id=agent_id)
         if agent_id == "antigravity":
             from ..capabilities.native_chat.antigravity_adapter import AntigravityAdapter
-            if execution_mode or project_context is not None or read_only_review:
+            owner_project = (
+                project_context is not None
+                and project_context.get("audience") == "bound_owner"
+                and project_context.get("filesystem_scope") != "workspace_only"
+            )
+            if execution_mode or read_only_review or (project_context is not None and not owner_project):
                 raise CodexChatAgentError(
-                    "Antigravity supports Chat and Steward; use Codex for governed workspace execution.",
+                    "Antigravity supports Chat, Steward, and owner-private project Chat; use Codex for governed workspace execution.",
                     gate=None, error_code="unsupported_configuration")
+            antigravity_profile = (
+                "trusted_owner"
+                if owner_project and project_context is not None and project_context.get("grant") == "workspace_write"
+                else str(native_context["runtime_profile"])
+            )
             return AntigravityAdapter.start(
-                work_dir=work_dir, **native_context, resume_thread_id=resume_thread_id,
+                work_dir=work_dir,
+                objective=str(native_context["objective"]),
+                runtime_profile=antigravity_profile,
+                workspace_instructions_loaded=bool(native_context.get("workspace_instructions_loaded", False)),
+                resume_thread_id=resume_thread_id,
                 history=history, executor_model=model_config,
                 idle_timeout_sec=self.idle_timeout_sec, hard_timeout_sec=self.hard_timeout_sec)
         if agent_id == "codex":
@@ -495,6 +517,13 @@ class ChatSessionLifecycleMixin:
             return self._start_acp_adapter(
                 command=kiro_cli_chat_command(self.kiro_cli_bin), work_dir=work_dir,
                 resume_thread_id=resume_thread_id, execution_mode=execution_mode, agent_config=agent_config)
+        if agent_id == ARK_MA_CHAT_AGENT_ID:
+            return ArkMaChatAdapter.start(
+                work_dir=work_dir,
+                resume_thread_id=resume_thread_id,
+                context_summary=f"{goal_id}: {objective}".strip() if goal_id is not None else objective.strip(),
+                timeout_sec=self.hard_timeout_sec if self.hard_timeout_sec is not None else 600.0,
+            )
         endpoint = self.endpoint_registry.get(agent_id)
         if endpoint is not None:
             return self._start_acp_adapter(
@@ -852,6 +881,7 @@ class ChatSessionLifecycleMixin:
             raise CodexChatAgentError(
                 "The attached host Session must be served by its existing host bridge.",
                 error_code="attached_session_requires_host_bridge",
+                gate=None,
             )
         # Session open and resume preserve the same admitted, unstarted request.
         active_id = session.get("active_turn_id")
@@ -954,13 +984,17 @@ class ChatSessionLifecycleMixin:
             else alloc.restored_executor_model(session)
         )
         last_model = session.get("agent_model_id")
-        requested_model = last_model
+        requested_model = last_model or (
+            session.get("requested_agent_model_id") if session["agent_id"] == "antigravity" else None
+        )
         if session["agent_id"] == "codex":
-            # In a Steward binding the allocation supplies the default. Old
-            # observed settings are only a fallback for unallocated Sessions.
+            # Codex resolves trusted project defaults on resume. Older private
+            # project Sessions recorded an observed model without a model choice.
+            bound_project_defaults = (session.get("project_context") or {}).get("audience") == "bound_owner"
+            steward_defaults = manager_runtime is not None and executor_model is not None
             requested_model = session.get(
                 "requested_agent_model_id",
-                None if manager_runtime is not None and executor_model is not None else last_model,
+                None if bound_project_defaults or steward_defaults else last_model,
             )
         agent_config = executor_model if quota_route else {
             **(session.get("codex_chat_configuration") or {}),
@@ -1205,11 +1239,11 @@ class ChatSessionLifecycleMixin:
                     check_route_configuration()
                 self.loopx_mode.commit_recovery(session_id, native_recovery)
                 if native_account_epoch is not None:
-                    adapter._native_account_epoch = native_account_epoch
+                    setattr(adapter, "_native_account_epoch", native_account_epoch)
                 with self.lock:
                     self.adapters[session_id] = adapter
                 if not quota_route and _supports_live_model_id(adapter):
-                    self.store.update_session(session_id, agent_model_id=adapter.current_model_id, **observed_settings)
+                    self.store.update_session(session_id, agent_model_id=_current_model_id(adapter), **observed_settings)
                 if session.get("agent_id") == "codex" and session.get("codex_home") is None:
                     # A legacy session is bound only after successful upstream resume,
                     # not when a service happens to start in a new environment.
@@ -1245,7 +1279,7 @@ class ChatSessionLifecycleMixin:
                             agent_id=selected_agent, executor_endpoint_id=selected_agent,
                             adapter_kind="codex_app_server" if selected_agent == "codex" else "antigravity_ls",
                             upstream_mode="chat" if selected_agent == "codex" else "default",
-                            agent_model_id=adapter.current_model_id, **observed_settings,
+                            agent_model_id=_current_model_id(adapter), **observed_settings,
                             manager_quota_block=quota_route["blocked_primary"], metadata_review=metadata_fallback,
                             answer_review_admission=answer_fallback, quota_recovery=quota_fallback,
                             preparation_recovery_attempt=preparation_attempt if preparation_retry else None,

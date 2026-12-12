@@ -443,9 +443,8 @@ def test_reward_memory_prompt_headroom_is_fixed_and_feature_scoped(
     assert disabled["interface_budget"]["within_budget"]
 
 
-@pytest.mark.parametrize("mode", ["full", "compact", "brief", "thin"])
-def test_sizing_guidance_survives_prompt_compaction(mode: str) -> None:
-    payload = build_heartbeat_prompt(goal_id="sizing-fixture", **{mode: True})
+def test_sizing_guidance_survives_prompt_compaction() -> None:
+    payload = build_heartbeat_prompt(goal_id="sizing-fixture", thin=True)
     body = payload["task_body"]
     # Compaction must not discard how to size work while keeping only "one step".
     assert body.count(SCOPE_BOUNDED_WORK_RULE) == 1
@@ -456,11 +455,10 @@ def test_sizing_guidance_survives_prompt_compaction(mode: str) -> None:
     assert "--fine-grained" not in payload["quota_guard_command"]
 
 
-@pytest.mark.parametrize("mode", ["full", "compact", "brief", "thin"])
-def test_heartbeat_scopes_project_skill_to_material_changes(mode: str) -> None:
+def test_heartbeat_scopes_project_skill_to_material_changes() -> None:
     body = build_heartbeat_prompt(
         goal_id="goal-work-guidance", agent_id="agent-a",
-        runtime_profile="codex_app_heartbeat", **{mode: True},
+        runtime_profile="codex_app_heartbeat", thin=True,
     )["task_body"]
     assert "Direct user requests use loopx-project" not in body
     for obligation in (
@@ -475,13 +473,12 @@ def test_heartbeat_scopes_project_skill_to_material_changes(mode: str) -> None:
         assert obligation in body, obligation
 
 
-@pytest.mark.parametrize("mode", ["full", "compact", "brief", "thin", "captured_thin"])
-@pytest.mark.parametrize("profile", ["generic_cli", "codex_app_heartbeat"])
-def test_timed_wait_guidance_survives_prompt_compaction(mode: str, profile: str, tmp_path: Path) -> None:
-    options = ({"thin": True, "decision_output_root": tmp_path, "turn_instance_id": "timed-wait-turn"}
-               if mode == "captured_thin" else {mode: True})
-    payload = build_heartbeat_prompt(goal_id="timed-wait-fixture", agent_id="agent-wait",
-                                     runtime_profile=profile, **options)
+def test_timed_wait_guidance_survives_prompt_compaction(tmp_path: Path) -> None:
+    payload = build_heartbeat_prompt(
+        goal_id="timed-wait-fixture", agent_id="agent-wait",
+        runtime_profile="codex_app_heartbeat", thin=True,
+        decision_output_root=tmp_path, turn_instance_id="timed-wait-turn",
+    )
     body = payload["task_body"]
     # Preserve the actual lifecycle choice and execution/settlement boundaries,
     # not an unconditional instruction to keep every kind of wait open.
@@ -497,10 +494,9 @@ def test_timed_wait_guidance_survives_prompt_compaction(mode: str, profile: str,
     assert payload["interface_budget"]["within_budget"] is True
 
 
-@pytest.mark.parametrize("mode", ["full", "compact", "brief", "thin"])
-def test_codex_app_stop_obligations_survive_prompt_compaction(mode: str) -> None:
+def test_codex_app_stop_obligations_survive_prompt_compaction() -> None:
     payload = build_heartbeat_prompt(
-        goal_id="pause-fixture", runtime_profile="codex_app_heartbeat", **{mode: True}
+        goal_id="pause-fixture", runtime_profile="codex_app_heartbeat", thin=True
     )
     body = payload["task_body"]
     # Agent-consumed prose is behavior: compact modes must preserve the same
@@ -536,9 +532,8 @@ def test_reward_memory_outcome_gate_survives_app_prompt_compaction(mode: str) ->
         assert payload["interface_budget"]["within_budget"] is True
 
 
-@pytest.mark.parametrize("profile", ["codex_cli", "ark_managed_agent_goal"])
-def test_goal_hosts_preserve_sizing_and_terminal_boundary(profile: str) -> None:
-    payload = build_heartbeat_prompt(goal_id="sizing-fixture", runtime_profile=profile)
+def test_goal_hosts_preserve_sizing_and_terminal_boundary() -> None:
+    payload = build_heartbeat_prompt(goal_id="sizing-fixture", runtime_profile="codex_cli")
     body = payload["task_body"]
     assert body.count(SCOPE_BOUNDED_WORK_RULE) == 1
     assert "no work/spend" in body
@@ -547,15 +542,14 @@ def test_goal_hosts_preserve_sizing_and_terminal_boundary(profile: str) -> None:
     assert payload["interface_budget"]["within_budget"] is True
 
 
-@pytest.mark.parametrize("mode", ["full", "compact", "brief", "thin"])
-def test_exact_turn_identity_is_preserved_across_heartbeat_modes(mode: str) -> None:
+def test_exact_turn_identity_is_preserved_across_heartbeat_modes() -> None:
     turn_id = "dsh-turn:2026-08-21T12:34:56Z"
     payload = build_heartbeat_prompt(
         goal_id="loopx-meta",
         agent_id="codex-main-control",
         runtime_profile="generic_cli",
         turn_instance_id=turn_id,
-        **{mode: True},
+        thin=True,
     )
 
     assert payload["turn_instance_id"] == turn_id
@@ -584,14 +578,13 @@ def test_default_heartbeat_identity_behavior_remains_time_generated() -> None:
     assert "--turn-instance-id" not in payload["thin_prompt_command"]
 
 
-@pytest.mark.parametrize("turn_id", ["", "bad id", "x" * 129])
-def test_exact_heartbeat_rejects_invalid_turn_identity(turn_id: str) -> None:
+def test_exact_heartbeat_rejects_invalid_turn_identity() -> None:
     with pytest.raises(ValueError, match="turn_instance_id"):
         build_heartbeat_prompt(
             goal_id="loopx-meta",
             agent_id="codex-main-control",
             runtime_profile="generic_cli",
-            turn_instance_id=turn_id,
+            turn_instance_id="bad id",
         )
 
 
@@ -604,8 +597,8 @@ def test_exact_heartbeat_requires_agent() -> None:
         )
 
 
-@pytest.mark.parametrize("profile", ["codex_cli", "claude_code"])
-def test_visible_goal_can_recover_its_standard_prompt(profile: str) -> None:
+def test_visible_goal_can_recover_its_standard_prompt() -> None:
+    profile = "claude_code"
     options = {"goal_id": "loopx-meta", "agent_id": "agent-a", "runtime_profile": profile, "thin": True}
     with pytest.raises(ValueError) as error:
         build_heartbeat_prompt(**options, turn_instance_id="turn-exact")

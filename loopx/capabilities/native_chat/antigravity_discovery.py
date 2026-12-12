@@ -64,25 +64,27 @@ class CommandRunner(Protocol):
 ANTIGRAVITY_DEFAULT_MODEL = "gemini-4-argon-high"
 ANTIGRAVITY_DEFAULT_REASONING_EFFORT = "high"
 
+_ANTIGRAVITY_MODEL_SPECS: tuple[tuple[str, tuple[tuple[str, str], ...]], ...] = (
+    ("argon", (("high", "MODEL_PLACEHOLDER_M417"), ("medium", "MODEL_PLACEHOLDER_M418"), ("low", "MODEL_PLACEHOLDER_M419"))),
+    ("carbon", (("high", "MODEL_PLACEHOLDER_M427"), ("medium", "MODEL_PLACEHOLDER_M437"), ("low", "MODEL_PLACEHOLDER_M438"))),
+    ("neon", (("xhigh", "MODEL_PLACEHOLDER_M535"), ("high", "MODEL_PLACEHOLDER_M532"), ("medium", "MODEL_PLACEHOLDER_M533"), ("low", "MODEL_PLACEHOLDER_M534"))),
+    ("hydrogen", (("xhigh", "MODEL_PLACEHOLDER_M528"), ("high", "MODEL_PLACEHOLDER_M525"), ("medium", "MODEL_PLACEHOLDER_M526"), ("low", "MODEL_PLACEHOLDER_M527"))),
+)
 ANTIGRAVITY_MODEL_PLACEHOLDERS: dict[str, str] = {
-    "gemini-4-argon-high": "MODEL_PLACEHOLDER_M417",
-    "gemini-4-argon-medium": "MODEL_PLACEHOLDER_M418",
-    "gemini-4-argon-low": "MODEL_PLACEHOLDER_M419",
-    "gemini-4-carbon-high": "MODEL_PLACEHOLDER_M427",
-    "gemini-4-carbon-medium": "MODEL_PLACEHOLDER_M437",
-    "gemini-4-carbon-low": "MODEL_PLACEHOLDER_M438",
+    f"gemini-4-{family}-{effort}": placeholder
+    for family, efforts in _ANTIGRAVITY_MODEL_SPECS
+    for effort, placeholder in efforts
 }
-
 ANTIGRAVITY_MODEL_OPTIONS: tuple[AntigravityModelOptionDict, ...] = tuple(
     {
         "id": f"gemini-4-{family}-{effort}",
-        "display_name": f"Gemini 4 {family.title()} ({effort.title()})",
+        "display_name": f"Gemini 4 {family.title()} ({'XHigh' if effort == 'xhigh' else effort.title()})",
         "is_default": family == "argon" and effort == "high",
         "default_reasoning_effort": effort,
         "supported_reasoning_efforts": [{"reasoning_effort": effort}],
     }
-    for family in ("argon", "carbon")
-    for effort in ("high", "medium", "low")
+    for family, efforts in _ANTIGRAVITY_MODEL_SPECS
+    for effort, _ in efforts
 )
 
 
@@ -483,20 +485,23 @@ def discover_antigravity_language_server(
     """
     source_env = os.environ if env is None else env
     explicit_token = str(source_env.get("ANTIGRAVITY_CSRF_TOKEN") or "").strip()
-    raw_url = str(
-        source_env.get("ANTIGRAVITY_LS_URL")
-        or (source_env.get("ANTIGRAVITY_LS_ADDRESS") if explicit_token else "")
-        or ""
+    explicit_ls_url = str(source_env.get("ANTIGRAVITY_LS_URL") or "").strip()
+    inherited_ls_address = str(
+        (source_env.get("ANTIGRAVITY_LS_ADDRESS") if explicit_token else "") or ""
     ).strip()
+    raw_url = explicit_ls_url or inherited_ls_address
     explicit_url = f"http://{raw_url}" if raw_url and "://" not in raw_url else raw_url
     if explicit_url or explicit_token:
         if not explicit_url or not explicit_token:
             return None
         try:
             explicit_url = _local_url(explicit_url)
-            timeout = 2.5 if deadline is None else min(2.5, deadline - monotonic_fn())
-            if timeout <= 0:
-                return None
+        except ValueError:
+            return None
+        timeout = 2.5 if deadline is None else min(2.5, deadline - monotonic_fn())
+        if timeout <= 0:
+            return None
+        try:
             return _probe_model_config(
                 explicit_url.rstrip("/"),
                 explicit_token,
@@ -506,8 +511,12 @@ def discover_antigravity_language_server(
                 include_model_config=include_model_config,
                 rpc_post_fn=rpc_post_fn,
             )
-        except (CodexChatAgentError, ValueError):
-            return None
+        except CodexChatAgentError:
+            # Explicit ANTIGRAVITY_LS_URL pins fail closed; inherited session
+            # ANTIGRAVITY_LS_ADDRESS goes stale when Antigravity restarts while
+            # a detached LoopX server stays alive, so fall back to live discovery.
+            if explicit_ls_url:
+                return None
 
     process_timeout = 3.0 if deadline is None else min(3.0, deadline - monotonic_fn())
     if process_timeout <= 0:
@@ -656,18 +665,19 @@ def resolve_antigravity_model_placeholder(
     """Return `(canonical_model_id, model_placeholder)` for Antigravity."""
     raw_model = str(model_id or "").strip().lower()
     effort = str(reasoning_effort or "").strip().lower()
-    if effort and effort not in {"low", "medium", "high"}:
+    if effort and effort not in {"low", "medium", "high", "xhigh"}:
         raise CodexChatAgentError(
-            "Choose low, medium, or high for Antigravity.",
+            "Choose low, medium, high, or xhigh for Antigravity.",
             gate=None,
             error_code="unsupported_configuration",
         )
-    if not raw_model or raw_model in {"argon", "gemini-4-argon"}:
-        canonical = f"gemini-4-argon-{effort or 'high'}"
-    elif raw_model in {"carbon", "gemini-4-carbon"}:
-        canonical = f"gemini-4-carbon-{effort or 'high'}"
-    else:
-        canonical = raw_model
+    family_alias = {
+        "": "argon", "argon": "argon", "gemini-4-argon": "argon",
+        "carbon": "carbon", "gemini-4-carbon": "carbon",
+        "neon": "neon", "gemini-4-neon": "neon",
+        "hydrogen": "hydrogen", "gemini-4-hydrogen": "hydrogen",
+    }.get(raw_model)
+    canonical = f"gemini-4-{family_alias}-{effort or 'high'}" if family_alias else raw_model
     if (
         canonical not in ANTIGRAVITY_MODEL_PLACEHOLDERS
         or effort and canonical.rsplit("-", 1)[-1] != effort
@@ -692,7 +702,7 @@ def resolve_antigravity_model_placeholder(
     return canonical, placeholder
 
 
-def _discovered_model_configs(
+def read_discovered_model_configs(
     discovered: JsonMap,
     *,
     rpc_post_fn: RpcPostFn = _rpc_post,
@@ -726,7 +736,7 @@ def offered_antigravity_model_options(
             gate=None,
             error_code="antigravity_unavailable",
         )
-    configs = _discovered_model_configs(discovered, rpc_post_fn=rpc_post_fn)
+    configs = read_discovered_model_configs(discovered, rpc_post_fn=rpc_post_fn)
     options: list[AntigravityModelOptionDict] = []
     for item in ANTIGRAVITY_MODEL_OPTIONS:
         try:

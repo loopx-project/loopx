@@ -279,7 +279,7 @@ not an installed-App upgrade or a claim that a process stopped.
 
 | Previous task detail | Task detail with explicit resume |
 | --- | --- |
-| ![Deferred task with completion controls](../../apps/presentation/dashboard/smoke/assets/todo-lifecycle/before-deferred.png) | ![Deferred task with resume controls](../../apps/presentation/dashboard/smoke/assets/todo-lifecycle/after-deferred.png) |
+| ![Deferred task with completion controls](../../deprecated/dashboard/smoke/assets/todo-lifecycle/before-deferred.png) | ![Deferred task with resume controls](../../deprecated/dashboard/smoke/assets/todo-lifecycle/after-deferred.png) |
 
 ### Action help and argument recovery
 
