@@ -157,11 +157,24 @@ test("explicit /loopx pause and /loopx stop persist explicit_pause until /loopx 
     assert.equal(h.probes(), probes);
     assert.equal(h.outgoing.length, 0);
     await h.restart();
+    await h.emit("input", {source: "rpc", text: "Review the sample"});
     await h.settle();
     assert.equal(h.probes(), probes);
+    assert.equal((await h.read()).pauseReason, "explicit_pause");
     await h.command("resume");
     assert.equal(h.probes(), probes + 1);
-    assert.equal(h.outgoing.length, 1);
+    assert.equal(h.outgoing.shift(), "Synthetic task body");
+    const resumed = await h.read();
+    h.busy();
+    await h.emit("input", {source: "rpc", streamingBehavior: "followUp", text: "Compare the next sample"});
+    await h.emit("agent_end", {messages: [{role: "assistant", stopReason: "stop"}]});
+    await h.settle();
+    assert.equal(h.probes(), probes + 2);
+    assert.deepEqual(h.outgoing, ["Synthetic task body"]);
+    const current = await h.read();
+    assert.equal(current.autoResume, true);
+    assert.equal(current.generation, resumed.generation);
+    assert.equal(current.pauseReason, "");
   }
 });
 
