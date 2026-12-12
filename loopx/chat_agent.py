@@ -833,8 +833,8 @@ class CodexChatAgentSession:
             codex_auth.authenticate_api_transport(session, api_transport)
             if permissions_profile:
                 session._host_model_auth = codex_auth.authenticate_isolated(session, base_home, runtime_home, resolved, api_transport=api_transport)
-            read_project_defaults = project_context is not None and bool(resume_thread_id) and (
-                model is None or reasoning_effort is None
+            inherit_model = subscription is not None or (
+                project_context is not None and bool(resume_thread_id) and (model is None or reasoning_effort is None)
             )
             # A resumed native thread can retain yesterday's API provider after
             # the account owner has switched back to a subscription (or vice
@@ -842,7 +842,7 @@ class CodexChatAgentSession:
             # copying auth, restarting clients or replacing the original thread.
             follow_native_provider = bool(existing_thread_id and not execution_mode
                 and (not permissions_profile or metadata_review_context is not None) and not provider_override)
-            read_native_config = read_project_defaults or bool(permissions_profile) or owner_git_write or follow_native_provider or api_transport is not None or retain_transport
+            read_native_config = inherit_model or bool(permissions_profile) or owner_git_write or follow_native_provider or api_transport is not None or retain_transport
             if read_native_config:
                 # Resume otherwise inherits the old thread's model/effort, even
                 # when the owner's effective workspace configuration has changed.
@@ -855,8 +855,6 @@ class CodexChatAgentSession:
                 effective = config_result.get("config", {})
                 if not isinstance(effective, dict):
                     raise session._runtime_error("Codex returned an invalid project configuration.")
-                if subscription is not None:
-                    managed_subscription.authenticate(session, subscription, config_result, model, reasoning_effort)
                 lower_transport = codex_auth.lower_transport_configuration(config_result)
                 if api_transport is not None:
                     host_config = api_transport.configuration(host_config or {}, lower_transport)
@@ -902,13 +900,15 @@ class CodexChatAgentSession:
                     if provider is not None and (not isinstance(provider, str) or not provider.strip()):
                         raise session._runtime_error("Codex returned an invalid native provider.")
                     provider_override = provider or ""
-                if read_project_defaults and model is None:
+                if inherit_model and model is None:
                     model = selected.get("model")
-                if read_project_defaults and reasoning_effort is None:
+                if inherit_model and reasoning_effort is None:
                     reasoning_effort = selected.get("model_reasoning_effort")
                 if any(value is not None and (not isinstance(value, str) or not value.strip())
                        for value in (model, reasoning_effort)):
                     raise session._runtime_error("Codex returned invalid project model settings.")
+                if subscription is not None:
+                    catalog = managed_subscription.authenticate(session, subscription, config_result, model, reasoning_effort)
             if expected_native_provider and provider_override and provider_override != expected_native_provider:
                 raise session._runtime_error("Codex native history belongs to a different model provider.")
             thread_method = "thread/fork" if fork_thread_id else "thread/resume" if resume_thread_id else "thread/start"
@@ -970,6 +970,8 @@ class CodexChatAgentSession:
             session.resolved_model = thread_result.get("model")
             session.reasoning_effort = thread_result.get("reasoningEffort") or reasoning_effort
             session.resolved_reasoning_effort = thread_result.get("reasoningEffort")
+            if subscription is not None and (not model or not reasoning_effort):
+                managed_subscription.require_available(catalog, session.model, session.reasoning_effort)
             session.service_tier = thread_result.get("serviceTier")
             requested_tier = (host_config or {}).get("service_tier")
             # Native Fast mode may report its equivalent API tier, priority.

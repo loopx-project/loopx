@@ -14,7 +14,8 @@ from test_native_steward_turn_host import managed_fixture, finish, steward  # no
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
-def test_subscription_reaches_first_message_and_cold_managed_turn(steward, tmp_path, monkeypatch, provider):
+@pytest.mark.parametrize("selection", ["explicit", "config", "effort", "host"])
+def test_subscription_reaches_first_message_and_cold_managed_turn(steward, tmp_path, monkeypatch, provider, selection):
     original, other, actor, todo_id, _, capture = managed_fixture(steward, tmp_path, monkeypatch, provider)
     store, controller, *_ = steward
     fake = Path(controller.codex_bin)
@@ -35,7 +36,18 @@ def test_subscription_reaches_first_message_and_cold_managed_turn(steward, tmp_p
         assert signed and request["params"]["modelProvider"] == "openai"''')
     source = source.replace('result = {"thread": {"id": "durable-thread"}}',
         'result = {"thread": {"id": "durable-thread"}, "model": "example", "modelProvider": "openai", "reasoningEffort": "high"}')
+    if selection != "host":
+        configured = "other" if selection == "explicit" else "example"
+        effort = "high" if selection == "config" else "low"
+        source = source.replace('"model_provider": "openai"}, "layers": []',
+            f'"model_provider": "openai", "model": "{configured}", "model_reasoning_effort": "{effort}"}}, "layers": []')
+    missing = source.replace('"id": "example", "supportedReasoningEfforts"', '"id": "unavailable", "supportedReasoningEfforts"')
+    assert missing != source
     fake.write_text(source)
+
+    def methods(offset):
+        return [json.loads(line)["method"] for line in capture.read_bytes()[offset:].splitlines()]
+
     monkeypatch.setattr(codex_auth, "recorded_provider", lambda *_: "openai")
     monkeypatch.setattr(codex_auth, "prepare_api_transport", lambda *_a, **_kw: pytest.fail("default transport"))
     reference = "a" * 64
@@ -79,11 +91,26 @@ def test_subscription_reaches_first_message_and_cold_managed_turn(steward, tmp_p
         args = {"goal_id": actor["goal_id"], "managed_agent_id": actor["agent_id"], "mode": "new",
                 "agent_id": "codex", "subscription_slot": "approved", "agent_model_id": "example",
                 "agent_reasoning_effort": "high"}
+        if selection != "explicit":
+            args.pop("agent_model_id")
+        if selection in ("config", "host"):
+            args.pop("agent_reasoning_effort")
         for fields in ({"subscription_slot": None}, {"subscription_slot": "../wrong"}, {"agent_id": "other"},
                        {"mode": "resume_latest"}, {"managed_agent_id": None}, {"subscription_slot": "offline"}):
             code, result = request({**args, **fields})
             assert 400 <= code < 500 and "synthetic-private-detail" not in json.dumps(result)
         assert capture.read_bytes() == before
+        unsupported = source.replace('"reasoningEffort": "high"}]}]', '"reasoningEffort": "low"}]}]')
+        assert unsupported != source
+        for unavailable_source in (missing, unsupported):
+            fake.write_text(unavailable_source)
+            code, data = request(args)
+            denied = methods(len(before))
+            assert code == 424 and "model/list" in denied and "turn/start" not in denied, (code, denied)
+            if selection != "host":
+                assert "thread/start" not in denied
+            before = capture.read_bytes()
+        fake.write_text(source)
         code, data = request(args)
         assert code == 201, data
         sid = data["session_id"]
@@ -112,13 +139,31 @@ def test_subscription_reaches_first_message_and_cold_managed_turn(steward, tmp_p
             assert store.turn_for_client(sid, "managed.automatic") is None
             assert store.load_session(sid)["active_turn_id"] is None
             assert capture.read_bytes() == prior
+        initial = methods(len(before))
         active[0] = reference
+        fake.write_text(missing)
+        with pytest.raises(CodexChatAgentError) as unavailable:
+            original.submit(sid, **automatic)
+        assert unavailable.value.error_code == "model_auth_unavailable"
+        denied = methods(len(prior))
+        assert "model/list" in denied and "turn/start" not in denied
+        if selection != "host":
+            assert "thread/resume" not in denied
+        # Model discovery runs after durable acceptance. Keep this failed
+        # operation replayable without dispatch, then retry with a new wake.
+        rejected = store.turn_for_client(sid, "managed.automatic")
+        assert rejected["status"] == "failed" and store.load_session(sid)["active_turn_id"] is None
+        assert original.submit(sid, **automatic) == (rejected, False)
+        automatic["operation_id"] = "available-again"
+        restored = len(capture.read_bytes())
+        fake.write_text(source)
         turn, created = original.submit(sid, **automatic)
         completed = finish(controller, turn)
         assert created and completed["status"] == "completed", completed.get("error_code")
         assert completed["response"]["native_loopx"]["status"] == "committed"
         assert ("approved", reference) in calls
-        observed = [json.loads(line)["method"] for line in capture.read_bytes()[len(before):].splitlines()]
+        observed = initial + methods(restored)
+        assert observed.count("model/list") == 2
         assert observed.count("account/login/start") == 2
         assert observed.count("thread/start") == observed.count("thread/resume") == observed.count("turn/start") == 1
         active[0] = "b" * 64

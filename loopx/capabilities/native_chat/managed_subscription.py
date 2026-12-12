@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Mapping, Protocol
 
 if TYPE_CHECKING:
-    from ...chat_agent import CodexChatAgentSession
+    from ...chat_agent import CodexChatAgentError, CodexChatAgentSession
 
 
 class ModelSubscription(Protocol):
@@ -100,7 +100,7 @@ def _native_configuration(result: Mapping[str, Any]) -> bool:
 
 
 def authenticate(session: CodexChatAgentSession, broker: ModelSubscription,
-                 config: Mapping[str, Any], model: str | None, effort: str | None) -> None:
+                 config: Mapping[str, Any], model: str | None, effort: str | None) -> Mapping[str, Any]:
     """Use only a new ephemeral process and the native model-only login RPC."""
     try:
         if not _native_configuration(config):
@@ -114,14 +114,31 @@ def authenticate(session: CodexChatAgentSession, broker: ModelSubscription,
         observed = session._request("account/read", {"refreshToken": False}, request_id=42)
         if (observed.get("account") or {}).get("type") != "chatgpt":
             raise ValueError()
-        if model:
-            catalog = session._request("model/list", {"includeHidden": False, "limit": 100}, request_id=43)
-            if not any(model in (row.get("model"), row.get("id"))
-                       and (not effort or any(o.get("reasoningEffort") == effort
-                           for o in row.get("supportedReasoningEfforts", []))) for row in catalog.get("data", [])):
-                raise ValueError()
+        catalog = session._request("model/list", {"includeHidden": False, "limit": 100}, request_id=43)
     except Exception:
-        from ...chat_agent import CodexChatAgentError
-        raise CodexChatAgentError(
-            "The selected subscription or model is unavailable. Check the original subscription and model.",
-            error_code="model_auth_unavailable", gate=None) from None
+        raise _unavailable() from None
+    if model is not None:
+        require_available(catalog, model, effort)
+    return catalog
+
+
+def require_available(catalog: Mapping[str, Any], model: str | None, effort: str | None) -> None:
+    """Validate the resolved selection against this process's subscription before inference."""
+    rows = catalog.get("data") if isinstance(catalog, Mapping) else None
+    if model and isinstance(rows, list):
+        for row in rows:
+            if not isinstance(row, Mapping) or model not in (row.get("model"), row.get("id")):
+                continue
+            options = row.get("supportedReasoningEfforts")
+            if effort is None or (isinstance(options, list) and any(
+                isinstance(option, Mapping) and option.get("reasoningEffort") == effort for option in options
+            )):
+                return
+    raise _unavailable()
+
+
+def _unavailable() -> CodexChatAgentError:
+    from ...chat_agent import CodexChatAgentError
+    return CodexChatAgentError(
+        "The selected subscription or model is unavailable. Check the original subscription and model.",
+        error_code="model_auth_unavailable", gate=None)
