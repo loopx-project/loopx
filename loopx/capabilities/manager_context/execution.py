@@ -248,6 +248,9 @@ def handoff_message(
     Display limits do not change the full normalized brief in the inbox.
     The sender's free-form message cannot establish delivery or completion.
     """
+    if "followup_key" in receipt:
+        label = recipient_label or receipt["agent_id"]
+        return f"{label} 的原委派已有提醒。" if receipt["replayed"] else f"已在 {label} 的原委派上留下提醒，对方下次查收时可见。"
     blocks = [f"**已转交给 `{recipient_label or receipt['agent_id']}`。**"]
 
     def preview(value: str, limit: int) -> str:

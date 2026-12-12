@@ -617,7 +617,7 @@ def handle_manager_inbox(args, registry_path, runtime_root):
                     "escalate_after_seconds": args.escalate_after_seconds,
                 }, scope=scope)
         elif args.manager_inbox_action == "status":
-            from ..capabilities.manager_context.tracking import query
+            from ..capabilities.manager_context.tracking import followthrough_page, query
 
             result = {
                 "ok": True,
@@ -632,6 +632,7 @@ def handle_manager_inbox(args, registry_path, runtime_root):
                     limit=args.limit,
                 ),
             }
+            result["rows"] = followthrough_page(runtime_root, result)
         else:
             result = acknowledge(
                 runtime_root,
