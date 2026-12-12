@@ -55,11 +55,14 @@
 }
 .gs-stage[aria-pressed='true'] .gs-stage-no { background: var(--gs-ink); color: var(--gs-panel); }
 .gs-bar-tools { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-inline-start: auto; min-width: 0; }
+.gs-origin { display: flex; align-items: center; gap: 6px; margin-inline-start: auto; }
+.gs-origin + .gs-bar-tools { margin-inline-start: 0; }
 .gs-tool, .gs-outcome-close {
   display: inline-flex; align-items: center; justify-content: center; gap: 6px; height: 30px; padding: 0 10px;
   border: 0; border-radius: var(--radius-pill); background: transparent; color: var(--gs-ink-2);
   font: inherit; font-size: 13px; cursor: pointer;
 }
+.gs-tool:disabled { opacity: 0.55; cursor: default; }
 .gs-tool:hover:not(:disabled), .gs-tool[aria-expanded='true'] { background: var(--hover); color: var(--gs-ink); }
 .gs-source {
   padding: 3px 8px; border: 1px solid var(--gs-line); border-radius: var(--radius-pill);
@@ -99,6 +102,14 @@
   font-size: 13px; line-height: 1.45;
 }
 .gs-notice .ghost { width: auto; min-height: 30px; padding: 0 12px; font-size: 13px; }
+.gs-generating {
+  display: flex; align-items: center; gap: 8px; padding: 8px 12px;
+  background: var(--gs-well); border-radius: var(--radius-sm); color: var(--gs-ink-2);
+}
+.gs-generating > svg { color: var(--gs-note-ink); }
+@media (prefers-reduced-motion: no-preference) {
+  .gs-generating > svg { animation: pulse 2s ease-in-out infinite; }
+}
 
 /* A refused layout: what was wrong, and two ways on. */
 .gs-refused {
@@ -136,6 +147,8 @@
 
 /* ---------- The surface ---------- */
 .gs-canvas, .gs-stack { display: flex; flex-direction: column; gap: 12px; min-width: 0; }
+.gs .acceptance-tree-m1-note { color: var(--gs-warn-ink); }
+.gs .acceptance-tree-curve .curve-point.is-diagnostic_only { stroke: var(--gs-warn-ink); }
 .gs-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; min-width: 0; }
 .gs-grid[data-columns='1'] { grid-template-columns: minmax(0, 1fr); }
 .gs-grid[data-columns='3'] { grid-template-columns: repeat(3, minmax(0, 1fr)); }
@@ -326,7 +339,7 @@
 .gs-check input:disabled { cursor: default; }
 .gs-check-text { flex: 1 1 auto; min-width: 0; color: var(--gs-ink); font-size: 13px; line-height: 1.5; overflow-wrap: anywhere; }
 .gs-check[data-done] .gs-check-text { color: var(--gs-ink-2); text-decoration: line-through; text-decoration-color: var(--gs-faint); }
-.gs-owner { flex: none; padding-block-start: 2px; color: var(--gs-ink-2); font-size: 12px; }
+.gs-owner, .gs-check-state { flex: none; padding-block-start: 2px; color: var(--gs-ink-2); font-size: 12px; }
 
 /* DataTable: tabular figures, because the rows are there to be compared. */
 .gs-table-wrap { overflow-x: auto; border: 1px solid var(--gs-line); border-radius: var(--radius-sm); }
@@ -423,12 +436,20 @@ pre.gs-json { min-height: 0; max-height: none; border: 0; padding: 4px 0 8px 24p
 @container gs (max-width: 560px) {
   .gs-grid, .gs-visual { grid-template-columns: minmax(0, 1fr); }
 }
+@container gs (max-width: 960px) {
+  .gs-tool[aria-controls] span { display: none; }
+}
 @container gs (max-width: 440px) {
+  .gs-bar { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 4px; }
+  .gs-stages { flex-wrap: nowrap; justify-content: space-between; gap: 0; }
   .gs-stage-no { display: none; }
-  .gs-stage { padding-inline: 10px; }
-  .gs-bar-tools { width: 100%; margin-inline-start: 0; }
-  .gs-loop { flex: 1 1 auto; max-width: none; }
-  .gs-loop-state, .gs-tool span, .gs-source { display: none; }
+  .gs-stage { padding-inline: 4px; }
+  .gs-origin { flex-direction: column; gap: 0; }
+  .gs-origin .gs-meta { margin: 0; }
+  .gs-bar-tools { grid-column: 1 / -1; flex-wrap: nowrap; justify-content: flex-end; gap: 4px; }
+  .gs-tool { min-width: 32px; padding-inline: 6px; white-space: nowrap; }
+  .gs-loop { flex: 1; min-width: 0; max-width: none; }
+  .gs-loop-state, .gs-tool span { display: none; }
   .gs-tab { padding: 0 8px; }
   .gs-tab svg { display: none; }
   .gs-card { padding: 12px; }
@@ -443,4 +464,5 @@ pre.gs-json { min-height: 0; max-height: none; border: 0; padding: 4px 0 8px 24p
 .goal-details > .goal-surface-switch:hover { background: var(--hover); color: var(--text); }
 .goal-details > .goal-surface-switch[aria-pressed='true'] { background: var(--hover); border-color: var(--border-strong); color: var(--text); font-weight: 600; }
 .managed-goal-sections > .goal-surface-switch { border-radius: 6px; }
+.managed-goal-sections > .goal-surface-switch[data-has-override]::after { content: ""; width: 6px; height: 6px; border-radius: 50%; background: var(--chart-1); }
 .managed-goal-sections > .goal-surface-switch[aria-pressed='true'] { background: var(--hover); color: var(--text); font-weight: 600; }

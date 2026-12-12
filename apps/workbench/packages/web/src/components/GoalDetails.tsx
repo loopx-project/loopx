@@ -1,10 +1,11 @@
 import { Fragment, lazy, Suspense, useEffect, useRef, useState, type ReactNode } from 'react';
 import type { Api, Thread } from '../api';
-import { readGoalSurfaceMode, surfaceModeStorage, writeGoalSurfaceMode } from '../a2ui/goal-surface';
-import { failureLabel, loopxFailureOf, type LoopxGoal } from '../loopx/status';
+import { type GoalSurfaceChangedEvent, readGoalSurfaceMode, surfaceModeStorage, writeGoalSurfaceMode } from '../a2ui/goal-surface';
+import { failureLabel, loopxFailureOf, type LoopxAttention, type LoopxGoal } from '../loopx/status';
 import { fetchGoalDetail, type LoopxGoalDetail } from '../loopx/goal-detail';
+import { getLoopxHostId } from '../loopx/host-url';
 import { goalConversation, type GoalSection } from '../loopx/goal-navigation';
-import { isPlaceholderGoalText } from '../loopx/goal-summary';
+import type { HomeDestination, HomeTarget } from '../loopx/goal-home';
 import { statusWord } from '../loopx/launch';
 import { canLaunchManagedExecutor, fetchManagedExecutors, hasRegisteredExternalThreads, probeOriginalConversations, type OriginalConversationsProbe } from '../loopx/original-conversations';
 import { formatDateTime, t } from '../i18n';
@@ -14,12 +15,13 @@ import { OriginalConversations } from './OriginalConversations';
 import { GoalFiles } from './GoalFiles';
 import { AcceptanceTreeAdaptiveCard, GoalAcceptance } from './GoalAcceptance';
 import { GoalProgressHero } from './GoalProgressHero';
+import { ExplorationDraft, GoalHome, type HomeDraft } from './GoalHome';
 import { readAcceptance, resolveAcceptanceTreeView, resolveTreeOwnerGate, runGoalAcceptanceTree, type AcceptanceTreeView } from '../loopx/acceptance';
 import { GoalResearch } from './GoalResearch';
 import { GoalReports } from './GoalReports';
 import { GoalGovernance } from './GoalGovernance';
 import { Popover } from './Popover';
-import { IconCheck, IconChevron, IconSurface } from './icons';
+import { IconAlertTriangle, IconCheck, IconChevron, IconSurface } from './icons';
 
 const GoalSurfaceRenderer = lazy(() => import('./GoalSurfaceRenderer'));
 
@@ -31,10 +33,15 @@ const DIRECT_PRIMARY_TABS: readonly GoalDetailTabId[] = ['overview', 'tasks', 'f
 /** Heavy readers mount only after their section is opened, and stop reading when it closes. */
 function GoalDetailSection({ label, children, initiallyOpen = false, forceOpenSignal = 0 }: { label: string; children: ReactNode; initiallyOpen?: boolean; forceOpenSignal?: number }) {
   const [open, setOpen] = useState(initiallyOpen);
+  const trigger = useRef<HTMLButtonElement>(null);
   useEffect(() => { if (initiallyOpen) setOpen(true); }, [initiallyOpen]);
-  useEffect(() => { if (forceOpenSignal > 0) setOpen(true); }, [forceOpenSignal]);
+  useEffect(() => {
+    if (!forceOpenSignal) return;
+    setOpen(true);
+    if (!trigger.current?.parentElement?.contains(document.activeElement)) trigger.current?.focus();
+  }, [forceOpenSignal]);
   return <section className="goal-detail-section">
-    <button type="button" className="goal-detail-toggle" aria-expanded={open} onClick={() => setOpen(!open)}>
+    <button ref={trigger} type="button" className="goal-detail-toggle" aria-expanded={open} onClick={() => setOpen(!open)}>
       <IconChevron size={12} open={open} /><span>{label}</span>
     </button>
     {open && <div className="goal-detail-body">{children}</div>}
@@ -92,41 +99,53 @@ export function mergeOverviewLiveTreeSnapshot(
 function GoalOverviewRead({
   token,
   goalId,
+  refreshKey,
   goal,
   writable = false,
   compactOverview,
-  onOpenAcceptance,
-  onOpenTasks,
+  choice,
+  draftEdits,
+  onChoose,
+  onDraft,
+  onOpen,
   onMutated,
   onRefresh,
 }: {
   token?: string;
   goalId: string;
+  refreshKey: number;
   goal?: LoopxGoal;
   writable?: boolean;
   compactOverview?: { hideStatus?: boolean; hideObjective?: boolean; hideTodoProgress?: boolean };
-  onOpenAcceptance?: () => void;
-  onOpenTasks?: () => void;
+  choice?: string;
+  draftEdits: Record<string, string>;
+  onChoose: (choice?: string) => void;
+  onDraft: React.Dispatch<React.SetStateAction<HomeDraft | undefined>>;
+  onOpen: (section: HomeDestination, target?: HomeTarget) => void;
   onMutated?: () => void;
   onRefresh?: () => void;
 }) {
-  const [read, setRead] = useState<{ detail: LoopxGoalDetail | null; error: string | null }>({ detail: null, error: null });
+  const [read, setRead] = useState<{ refreshKey: number; detail?: LoopxGoalDetail; error?: string } | null>(null);
   const [revision, setRevision] = useState(0);
+  const [progressOpen, setProgressOpen] = useState(false);
   const [gateBusy, setGateBusy] = useState(false);
   const [treeRunning, setTreeRunning] = useState(false);
   const [liveTree, setLiveTree] = useState<OverviewLiveTreeSnapshot | null>(null);
   const [gateError, setGateError] = useState('');
   const gateFlight = useRef(false);
   const goalIdRef = useRef(goalId);
-  goalIdRef.current = goalId;
+  const canWrite = useRef(writable ? refreshKey : null);
+  canWrite.current = writable ? refreshKey : null;
+  const host = getLoopxHostId();
+  const stillWritable = () => goalIdRef.current === goalId && canWrite.current === refreshKey && host === getLoopxHostId();
   const parentContract = goal?.acceptance?.goalId === goalId ? goal.acceptance.contract : null;
   const parentNativeRevision = parentContract?.acceptanceTree?.revision ?? null;
   const parentNativeRevisionRef = useRef<number | null>(parentNativeRevision);
   parentNativeRevisionRef.current = parentNativeRevision;
   const parentTree = parentContract ? resolveAcceptanceTreeView(parentContract) : null;
   useEffect(() => {
-    setGateError('');
-    setLiveTree(null);
+    goalIdRef.current = goalId;
+    return () => { goalIdRef.current = ''; };
   }, [goalId]);
   useEffect(() => {
     if (!liveTree) return;
@@ -137,16 +156,26 @@ function GoalOverviewRead({
   useEffect(() => {
     let active = true;
     const controller = new AbortController();
-    setRead({ detail: null, error: null });
+    setRead(null);
     void fetchGoalDetail(token, goalId, { signal: controller.signal }).then(
-      detail => { if (active) setRead({ detail, error: null }); },
-      cause => { if (active && !controller.signal.aborted) setRead({ detail: null, error: failureLabel(loopxFailureOf(cause)) }); },
+      detail => { if (active) setRead({ refreshKey, detail }); },
+      cause => { if (active && !controller.signal.aborted) setRead({ refreshKey, error: failureLabel(loopxFailureOf(cause)) }); },
     );
     return () => { active = false; controller.abort(); };
-  }, [token, goalId, revision]);
-  if (read.error) return <p className="goal-failure" role="alert">{read.error} <button type="button" className="ghost" onClick={() => { setRevision(value => value + 1); onRefresh?.(); }}>{t('common.retry')}</button></p>;
-  if (!read.detail) return <p className="goal-empty" role="status">{t('common.loading')}</p>;
-  const detail = read.detail;
+  }, [token, goalId, revision, refreshKey]);
+  const overviewTree = reconcileOverviewAcceptanceTree(goalId, parentTree, parentNativeRevision, liveTree);
+  const { detail = null, error } = read?.refreshKey === refreshKey ? read : {};
+  const home = (detail || goal?.goalId === goalId) && <GoalHome token={token} goalId={goalId} detail={detail} refreshKey={refreshKey}
+    goal={goal?.goalId === goalId ? goal : undefined} tree={overviewTree} failed={!!error}
+    choice={choice} draftEdits={draftEdits} onChoose={onChoose} onOpen={onOpen} onDraft={onDraft} />;
+  if (!detail) return <div className="goal-detail-overview">{home}
+    {error ? <div className="goal-failure goal-home-failure" role="alert">
+      <IconAlertTriangle size={19} />
+      <div><strong>{t('loopx.home.readFailed')}</strong><p>{error}</p></div>
+      <button type="button" className="ghost" onClick={() => { setRevision(value => value + 1); onRefresh?.(); }}>{t('common.retry')}</button>
+    </div>
+      : <p className="goal-home-loading" role="status" aria-busy="true">{t('common.loading')}</p>}
+  </div>;
   const observation = detail.hostTurns;
   const openTurns = observation?.threads.filter(row => row.state === 'turn_open').length ?? 0;
   const soonestMonitor = detail.monitors[0] ?? null;
@@ -155,8 +184,8 @@ function GoalOverviewRead({
         ? `${t('loopx.monitors.dueNow')} · ${formatDateTime(soonestMonitor.nextDueAt)}`
         : formatDateTime(soonestMonitor.nextDueAt))
     : t('loopx.monitors.unscheduled');
-  const recommendation = detail.recommendedAction && !isPlaceholderGoalText(detail.recommendedAction) ? detail.recommendedAction : null;
-  const overviewTree = reconcileOverviewAcceptanceTree(goalId, parentTree, parentNativeRevision, liveTree);
+  const onOpenAcceptance = () => onOpen('acceptance', overviewTree?.pendingOwnerGate
+    ? { acceptance: { ownerId: overviewTree.pendingOwnerGate.gateId } } : undefined);
   const handleOverviewOwnerGate = async (decision: 'approve' | 'reject') => {
     if (gateFlight.current || !writable || !overviewTree?.pendingOwnerGate) return;
     const targetGoalId = goalId;
@@ -166,6 +195,7 @@ function GoalOverviewRead({
     setGateError('');
     try {
       const readback = await readAcceptance(token, targetGoalId);
+      if (!stillWritable()) return;
       const liveGateId = readback.contract?.acceptanceTree?.pendingOwnerGate?.gateId ?? null;
       if (liveGateId !== expectedGateId) {
         throw new Error('stale_owner_gate');
@@ -197,6 +227,7 @@ function GoalOverviewRead({
     setGateError('');
     try {
       const readback = await readAcceptance(token, targetGoalId);
+      if (!stillWritable()) return;
       const ran = await runGoalAcceptanceTree(token, targetGoalId, readback.providerRevision, { run_mounted_packs: true });
       if (goalIdRef.current !== targetGoalId) return;
       const nextTree = ran.contract?.acceptanceTree ?? null;
@@ -221,6 +252,7 @@ function GoalOverviewRead({
     onRefresh?.();
     if ((liveTree && liveTree.goalId === goalId) || overviewTree) {
       const targetGoalId = goalId;
+      setGateError('');
       void readAcceptance(token, targetGoalId)
         .then(readback => {
           if (goalIdRef.current !== targetGoalId) return;
@@ -232,24 +264,18 @@ function GoalOverviewRead({
             }),
           );
         })
-        .catch(() => {});
+        .catch(() => {
+          if (goalIdRef.current === targetGoalId) setGateError(t('loopx.accept.unavailable'));
+        });
     }
   };
   const statusText = !compactOverview?.hideStatus ? statusWord(detail.status ?? goal?.status ?? 'unknown') : null;
   return <div className="goal-detail-overview">
-    <GoalProgressHero
-      detail={detail}
-      goal={goal}
-      tree={overviewTree}
-      observation={goal?.acceptance ?? null}
-      hideObjective={Boolean(compactOverview?.hideObjective)}
-      statusLabel={statusText}
-      onOpenAcceptance={onOpenAcceptance}
-      onOpenTasks={onOpenTasks}
-    />
+    {home}
     {overviewTree && (
       <AcceptanceTreeAdaptiveCard
         tree={overviewTree}
+        summarized={goal?.objective}
         compact
         writable={writable}
         busy={gateBusy || treeRunning}
@@ -259,6 +285,15 @@ function GoalOverviewRead({
       />
     )}
     {gateError ? <p role="alert" className="goal-failure">{gateError}</p> : null}
+    <div className="goal-home-row goal-home-data">
+      <button type="button" aria-expanded={progressOpen} onClick={() => setProgressOpen(!progressOpen)}>
+        <IconChevron size={14} open={progressOpen} />{t('loopx.home.progress')}
+      </button>
+      <button type="button" onClick={handleManualRefresh}>{t('loopx.goal.refresh')}</button>
+    </div>
+    <div hidden={!progressOpen}>
+    <GoalProgressHero detail={detail} goal={goal} tree={overviewTree} observation={goal?.acceptance ?? null}
+      hideObjective statusLabel={statusText} onOpenAcceptance={onOpenAcceptance} onOpenTasks={() => onOpen('tasks')} />
     {detail.monitors.length > 0 && (
       <p className="goal-detail-monitors">
         {t('loopx.monitors.summaryLine', detail.monitors.length, nextWakeText)}
@@ -283,17 +318,18 @@ function GoalOverviewRead({
         {row.lastEventAt && <> · {t('loopx.hostTurns.lastEvent')} <time dateTime={row.lastEventAt}>{formatDateTime(row.lastEventAt)}</time></>}
       </li>)}</ul>
     </details> : <p>{t('loopx.hostTurns.unavailable')}</p>}
-    {recommendation && <p className="goal-detail-recommendation">{recommendation}</p>}
-    <button type="button" className="ghost" onClick={handleManualRefresh}>{t('loopx.goal.refresh')}</button>
+    </div>
   </div>;
 }
 
 /** Shared in-place Goal details; an unbound Core Goal is a read-only reader. */
-export function GoalDetails({ token, goalId, machineAvailable = true, surfaceApi, hostId = null, goal, threads, refreshKey = 0, onBrowseFiles, onOpenConversation, directReader, section = null, reportId = null, onSectionChange, onSelectReport, onChanged, compactOverview }: {
+export function GoalDetails({ token, goalId, machineAvailable = true, surfaceApi, surfaceEvent, hostId = null, goal, attention, threads, refreshKey = 0, onBrowseFiles, onOpenConversation, directReader, section = null, reportId = null, onSectionChange, onSelectReport, onChanged, compactOverview }: {
   surfaceApi?: Api;
+  surfaceEvent?: GoalSurfaceChangedEvent;
   hostId?: string | null;
   machineAvailable?: boolean;
   token?: string; goalId: string; goal?: LoopxGoal; threads: Thread[]; refreshKey?: number;
+  attention?: LoopxAttention;
   onBrowseFiles: (threadId: string) => void; onOpenConversation?: () => void;
   directReader?: boolean;
   /** The section a link named, open from the start. */
@@ -317,19 +353,40 @@ export function GoalDetails({ token, goalId, machineAvailable = true, surfaceApi
   onSectionChangeRef.current = onSectionChange;
   const readSurfaceMode = () => Boolean(surfaceApi) && readGoalSurfaceMode(surfaceModeStorage(), hostId, goalId);
   const [surface, setSurface] = useState(() => ({ goalId, hostId, on: readSurfaceMode() }));
+  const [choice, setChoice] = useState<string>();
+  const [draft, setDraft] = useState<HomeDraft>();
+  const [draftEdits, setDraftEdits] = useState<Record<string, string>>({});
+  const [focus, setFocus] = useState<HomeTarget>();
+  const [sectionOpens, setSectionOpens] = useState<Partial<Record<GoalDetailTabId, number>>>({});
   if (surface.goalId !== goalId || surface.hostId !== hostId) {
     setSurface({ goalId, hostId, on: readSurfaceMode() });
+    setChoice(undefined);
+    setDraft(undefined);
+    setDraftEdits({});
+    setFocus(undefined);
+    setSectionOpens({});
   }
   const surfaceOn = Boolean(surfaceApi) && surface.on;
-  const showSurface = surfaceOn && (section === null || section === 'overview') && !reportId;
+  // A deep link wins on arrival. Drawers have no route callback, so an explicit switch is local.
+  const [openedHere, setOpenedHere] = useState(false);
+  useEffect(() => setOpenedHere(false), [hostId, goalId, section, reportId]);
+  const showSurface = surfaceOn && (openedHere || ((section === null || section === 'overview') && !reportId));
   const showSurfaceRef = useRef(showSurface);
   showSurfaceRef.current = showSurface;
   const switchSurface = (on: boolean) => {
     writeGoalSurfaceMode(surfaceModeStorage(), hostId, goalId, on);
     setSurface({ goalId, hostId, on });
+    setOpenedHere(on);
     if (on) onSectionChangeRef.current?.('overview');
   };
   const [localRefresh, setLocalRefresh] = useState(0);
+  // A poll recreates objects even if nothing changed. Refresh mounted readers only when
+  // this Goal's intent, work or acceptance changed, or an explicit refresh was requested.
+  const signature = JSON.stringify([hostId, goalId, goal?.title, goal?.objective, goal?.updatedAt,
+    goal?.status, goal?.activationState, goal?.lifecyclePhase, goal?.acceptance?.contract?.acceptanceTree?.revision,
+    attention?.goalId === goalId ? attention : null, refreshKey, localRefresh]);
+  const [snapshot, setSnapshot] = useState({ signature, version: 0 });
+  if (signature !== snapshot.signature) setSnapshot({ signature, version: snapshot.version + 1 });
   const [probeRefresh, setProbeRefresh] = useState(0);
   const [selectedReportId, setSelectedReportId] = useState<string | null>(reportId ?? null);
   const [reportsFocused, setReportsFocused] = useState(section === 'reports' || Boolean(reportId));
@@ -339,8 +396,6 @@ export function GoalDetails({ token, goalId, machineAvailable = true, surfaceApi
   );
   const [externalSessionsProbe, setExternalSessionsProbe] = useState<OriginalConversationsProbe | null>(null);
   const [reportOpenNonce, setReportOpenNonce] = useState(0);
-  const [acceptanceOpenNonce, setAcceptanceOpenNonce] = useState(0);
-  const [tasksOpenNonce, setTasksOpenNonce] = useState(0);
   const userSelectedRef = useRef(false);
   const autoFocusAllowedRef = useRef(true);
   const prevGoalIdRef = useRef(goalId);
@@ -414,7 +469,8 @@ export function GoalDetails({ token, goalId, machineAvailable = true, surfaceApi
     setLocalRefresh(v => v + 1);
     onChanged?.();
   };
-  const selectDirectSection = (id: GoalDetailTabId) => {
+  const selectDirectSection = (id: GoalDetailTabId, target?: HomeTarget) => {
+    setFocus(target);
     switchSurface(false);
     userSelectedRef.current = true;
     if (id === 'conversations') setConversationsMounted(true);
@@ -424,23 +480,25 @@ export function GoalDetails({ token, goalId, machineAvailable = true, surfaceApi
     }
   };
 
+  const openFromHome = (id: HomeDestination, target?: HomeTarget) => {
+    setSectionOpens(prev => ({ ...prev, [id]: (prev[id] ?? 0) + 1 }));
+    selectDirectSection(id, target);
+  };
   const showControllerProfile = Boolean(bound?.loopx && (bound.agent === 'codex' || bound.loopx.goalAgentId === 'codex'));
   const sections: { id: GoalDetailTabId; label: string; open: boolean; body: ReactNode }[] = [
     { id: 'overview', label: t('loopx.tabOverview'), open: section === 'overview', body: (
       <GoalOverviewRead
+        key={JSON.stringify([hostId, goalId])}
+        refreshKey={snapshot.version}
         token={token}
         goalId={goalId}
         goal={goal}
         writable={Boolean(bound) && goal?.activationState === 'active'}
         compactOverview={compactOverview}
-        onOpenAcceptance={() => {
-          setAcceptanceOpenNonce(n => n + 1);
-          selectDirectSection('acceptance');
-        }}
-        onOpenTasks={() => {
-          setTasksOpenNonce(n => n + 1);
-          selectDirectSection('tasks');
-        }}
+        choice={choice} draftEdits={draftEdits}
+        onChoose={setChoice}
+        onDraft={setDraft}
+        onOpen={openFromHome}
         onMutated={handleMutated}
         onRefresh={() => {
           autoFocusAllowedRef.current = false;
@@ -456,7 +514,7 @@ export function GoalDetails({ token, goalId, machineAvailable = true, surfaceApi
       body: <GoalControllerProfile key={bound.id} token={token} goalId={goalId} threadId={bound.id} writable={bound.loopx.permission !== 'read_only'} />,
     }] : []),
     { id: 'tasks', label: t('loopx.tabTasks'), open: section === 'tasks', body: (
-      <GoalTasks token={token} goalId={goalId} refreshKey={refreshKey + localRefresh} readOnly={!bound} allowMonitorRunNow={Boolean(token) && goal?.activationState !== 'stopped'} onOpenReport={todoId => { setSelectedReportId(todoId); setReportsFocused(true); selectDirectSection('reports'); setReportOpenNonce(n => n + 1); onSelectReport?.(todoId); }} onChanged={handleMutated} />
+      <GoalTasks key={JSON.stringify([hostId, goalId])} token={token} goalId={goalId} focusTask={focus?.task} refreshKey={snapshot.version} readOnly={!bound} allowMonitorRunNow={Boolean(token) && goal?.activationState !== 'stopped'} onOpenReport={todoId => { setSelectedReportId(todoId); setReportsFocused(true); selectDirectSection('reports'); setReportOpenNonce(n => n + 1); onSelectReport?.(todoId); }} onChanged={handleMutated} />
     ) },
     { id: 'conversations', label: t('loopx.original.title'), open: section === 'conversations', body: (
       <OriginalConversations directReader={directReader} binding={bound?.loopx} key={goalId} token={token} goalId={goalId} agents={goal?.registeredAgents} hostTurns={goal?.hostTurns} />
@@ -465,7 +523,7 @@ export function GoalDetails({ token, goalId, machineAvailable = true, surfaceApi
       <GoalFiles token={token} goalId={goalId} threads={threads} onBrowse={onBrowseFiles} onOpenConversations={bound ? onOpenConversation : undefined} />
     ) },
     { id: 'acceptance', label: t('loopx.accept.title'), open: section === 'acceptance', body: (
-      goal ? <GoalAcceptance token={token} goal={goal} readOnly={!bound} /> : <p className="goal-empty" role="status">{t('loopx.goal.stateUnavailable')}</p>
+      goal?.goalId === goalId ? <GoalAcceptance key={goalId} token={token} goal={goal} focus={focus?.acceptance} readOnly={!bound} /> : <p className="goal-empty" role="status">{t('loopx.goal.stateUnavailable')}</p>
     ) },
     { id: 'research', label: t('loopx.tabResearch'), open: section === 'research', body: (
       <GoalResearch machineAvailable={machineAvailable} token={token} goalId={goalId} goal={goal} />
@@ -519,6 +577,7 @@ export function GoalDetails({ token, goalId, machineAvailable = true, surfaceApi
     className="goal-surface-switch"
     data-testid="managed-goal-surface"
     aria-pressed={showSurface}
+    data-has-override={!showSurface && surfaceEvent?.goalId === goalId && surfaceEvent.source === 'agent_override' ? 'true' : undefined}
     title={t(showSurface ? 'a2ui.mode.hide' : 'a2ui.mode.show')}
     onClick={() => switchSurface(!showSurface)}
   >
@@ -529,17 +588,32 @@ export function GoalDetails({ token, goalId, machineAvailable = true, surfaceApi
       <GoalSurfaceRenderer
         key={`${hostId ?? ''}:${goalId}`}
         api={surfaceApi}
+        surfaceEvent={surfaceEvent}
         hostId={hostId}
         token={token}
         goalId={goalId}
         goalTitle={goal?.title}
-        refreshKey={refreshKey + localRefresh}
+        refreshKey={snapshot.version}
         onClassic={() => switchSurface(false)}
+        renderExploration={(detail, observations, previous) => <GoalHome observations={observations} previous={previous} token={token} goalId={goalId} detail={detail} refreshKey={snapshot.version}
+          goal={goal?.goalId === goalId ? goal : undefined}
+          tree={goal?.acceptance?.goalId === goalId ? resolveAcceptanceTreeView(goal.acceptance.contract) : null}
+          choice={choice} draftEdits={draftEdits} onChoose={setChoice} onOpen={openFromHome} onDraft={setDraft} />}
         onChanged={handleMutated}
       />
     </Suspense>;
 
   return <div className="goal-details" data-goal-detail={goalId}>
+    {draft && <ExplorationDraft direction={draft} objective={goal?.objective} initialEdit={draftEdits[draft.id]}
+      onClose={edit => {
+        if (edit !== draftEdits[draft.id]) setDraftEdits(previous => {
+          const next = { ...previous };
+          if (edit === undefined) delete next[draft.id];
+          else next[draft.id] = edit;
+          return next;
+        });
+        setDraft(undefined);
+      }} />}
     {directReader ? <>
       <nav className="managed-goal-sections" aria-label={t('loopx.tabs')}>
         {primarySections.map(item => <button type="button" key={item.id}
@@ -612,7 +686,7 @@ export function GoalDetails({ token, goalId, machineAvailable = true, surfaceApi
       {surfaceSwitch && <nav className="managed-goal-sections" aria-label={t('loopx.tabs')}>{surfaceSwitch}</nav>}
       {surfacePanel}
       {!showSurface && sections.map(item => <GoalDetailSection key={item.id} label={item.label} initiallyOpen={item.open}
-        forceOpenSignal={item.id === 'reports' ? reportOpenNonce : item.id === 'acceptance' ? acceptanceOpenNonce : item.id === 'tasks' ? tasksOpenNonce : 0}>{item.body}</GoalDetailSection>)}
+        forceOpenSignal={item.id === 'reports' ? reportOpenNonce : sectionOpens[item.id]}>{item.body}</GoalDetailSection>)}
     </>}
   </div>;
 }

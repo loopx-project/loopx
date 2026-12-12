@@ -13,10 +13,16 @@
  * offline), `synthesizeLocalGoalSurface` builds a deterministic one from the Goal's own status,
  * so the page shows live state instead of waiting for it or inventing it.
  */
+import {
+  safeTreeText, treeLimits, validTreeComponent, type GoalSurfaceAcceptanceTree, type GoalSurfaceMountedVerifyTree,
+} from '../../../daemon/src/a2ui-verify-tree';
 import { formatDateTime, t, type MessageKey } from '../i18n';
+import { en } from '../i18n/locales/en';
 import type { LoopxGoalDetail } from '../loopx/goal-detail';
-import { isPlaceholderGoalText } from '../loopx/goal-summary';
+import { selectGoalSummary } from '../loopx/goal-summary';
 import { statusWord } from '../loopx/launch';
+
+export type { GoalSurfaceAcceptanceTree, GoalSurfaceMountedVerifyTree } from '../../../daemon/src/a2ui-verify-tree';
 
 export type A2UIVersion = 'a2ui/0.9';
 export type A2UICatalogId = 'loopx-workbench-v0';
@@ -29,7 +35,7 @@ export const A2UI_COMPONENT_TYPES = [
   'StatusBanner', 'MetricCard', 'TrendChart',
   'EvidenceList', 'SolutionCompare', 'VisualBeforeAfter', 'DiffPreview',
   'Checklist', 'DataTable', 'HypothesisTree', 'MemoryList',
-  'ActionBar',
+  'AcceptanceTreeCard', 'VerifyTreeExplorer', 'ActionBar',
 ] as const;
 export type A2UIComponentType = (typeof A2UI_COMPONENT_TYPES)[number];
 
@@ -45,7 +51,7 @@ export const GOAL_SURFACE_STAGES: readonly GoalSurfaceStage[] = ['explore', 'dec
 /** The only actions a surface can ask for. None of them merges or publishes anything. */
 export const ALLOWED_SURFACE_ACTION_IDS = [
   'advance_stage', 'run_probe', 'select_solution', 'dismiss_cycle', 'start_build',
-  'toggle_checklist', 'refresh_reflect', 'pause_loop', 'resume_loop', 'reset_surface',
+  'toggle_checklist', 'refresh_reflect', 'pause_loop', 'resume_loop', 'reset_surface', 'regenerate_surface',
 ] as const;
 export type AllowedSurfaceActionId = (typeof ALLOWED_SURFACE_ACTION_IDS)[number];
 
@@ -67,7 +73,7 @@ export type StitchCycleStage =
 export interface A2UIBinding { $bind: string }
 /** Either a literal or a binding. A binding is how a surface stays true when the data changes. */
 export type A2UIValue<T> = T | A2UIBinding;
-export const bind = (pointer: string): A2UIBinding => ({ $bind: pointer });
+export const bind = <Path extends string>(pointer: Path) => ({ $bind: pointer });
 
 interface A2UIComponentBase { id: string }
 export interface A2UIStack extends A2UIComponentBase { type: 'Stack'; children?: string[] }
@@ -119,6 +125,15 @@ export interface A2UIChecklist extends A2UIComponentBase { type: 'Checklist'; ti
 export interface A2UIDataTable extends A2UIComponentBase { type: 'DataTable'; title?: A2UIValue<string>; table?: A2UIValue<GoalSurfaceTable | null> }
 export interface A2UIHypothesisTree extends A2UIComponentBase { type: 'HypothesisTree'; title?: A2UIValue<string>; items?: A2UIValue<GoalSurfaceHypothesis[]> }
 export interface A2UIMemoryList extends A2UIComponentBase { type: 'MemoryList'; title?: A2UIValue<string>; items?: A2UIValue<GoalSurfaceMemoryEntry[]> }
+export interface A2UIAcceptanceTreeCard extends A2UIComponentBase {
+  type: 'AcceptanceTreeCard';
+  tree: { $bind: '/acceptanceTree' };
+  compact?: boolean;
+}
+export interface A2UIVerifyTreeExplorer extends A2UIComponentBase {
+  type: 'VerifyTreeExplorer';
+  mounted: { $bind: '/mountedVerifyTree' };
+}
 /** One button of an ActionBar. `actionId` is a literal: data can never choose which action runs. */
 export interface A2UISurfaceAction {
   /** The button's words. Left out, the button is named after what the action does. */
@@ -133,7 +148,7 @@ export interface A2UIActionBar extends A2UIComponentBase { type: 'ActionBar'; hi
 export type A2UIComponent =
   | A2UIStack | A2UIGrid | A2UISection | A2UIStatusBanner | A2UIMetricCard | A2UITrendChart
   | A2UIEvidenceList | A2UISolutionCompare | A2UIVisualBeforeAfter | A2UIDiffPreview | A2UIChecklist
-  | A2UIDataTable | A2UIHypothesisTree | A2UIMemoryList | A2UIActionBar;
+  | A2UIDataTable | A2UIHypothesisTree | A2UIMemoryList | A2UIAcceptanceTreeCard | A2UIVerifyTreeExplorer | A2UIActionBar;
 
 export interface A2UISurfaceSpec {
   version: A2UIVersion;
@@ -265,6 +280,8 @@ export interface GoalSurfaceDataModel {
   table?: GoalSurfaceTable | null;
   memory?: GoalSurfaceMemoryEntry[];
   loop?: GoalSurfaceLoop | null;
+  readonly acceptanceTree?: GoalSurfaceAcceptanceTree | null;
+  readonly mountedVerifyTree?: GoalSurfaceMountedVerifyTree | null;
 }
 
 /** What a loop's current cycle produced. Each field is absent until the cycle has it. */
@@ -286,12 +303,48 @@ export type GoalSurfaceLoopState = GoalSurfaceLoop & GoalSurfaceCycle;
 /** Who wrote the layout on screen, in the daemon's words: someone who saved it for the Goal, or nobody. */
 export type GoalSurfaceSource = 'agent_override' | 'synthesized';
 
+export interface GoalSurfaceGenerateOptions {
+  stage?: GoalSurfaceStage;
+  instruction?: string;
+  agent?: string;
+  model?: string | null;
+  reactive?: boolean;
+}
+
+interface SurfaceMetadata {
+  revision?: number;
+  authoredBy?: string | null;
+  stateHash?: string;
+  overrideStateHash?: string | null;
+  reactive?: boolean;
+  generation?: {
+    status: 'idle' | 'generating' | 'ready' | 'failed';
+    startedAt?: string;
+    finishedAt?: string;
+    agent?: string;
+    model?: string | null;
+    error?: string;
+  };
+}
+
+export interface GoalSurfaceChangedEvent {
+  goalId: string;
+  stage: GoalSurfaceStage | null;
+  source: GoalSurfaceSource;
+  revision: number;
+  status: 'generating' | 'ready' | 'failed' | 'reset';
+  authoredBy?: string;
+  stateHash?: string;
+  error?: string;
+}
+
 /**
  * What `GET /api/loopx/goal-surfaces/:goalId` answers, and what every write answers back.
  * `validationError` is set when the daemon refused a saved layout and sent one it made instead;
  * `toast` is what the daemon says a write did.
  */
-export interface GoalSurfaceEnvelope {
+export interface GoalSurfaceEnvelope extends SurfaceMetadata {
+  deduped?: boolean;
   ok?: true;
   goalId: string;
   stage: GoalSurfaceStage;
@@ -307,7 +360,7 @@ export interface GoalSurfaceEnvelope {
 }
 
 /** The layout and the data it binds to, as the page renders them. */
-export interface GoalSurfaceDocument {
+export interface GoalSurfaceDocument extends SurfaceMetadata {
   goalId: string;
   stage: GoalSurfaceStage;
   surface: A2UISurfaceSpec;
@@ -373,7 +426,7 @@ export interface A2UICatalogEntry {
   sample: A2UIComponent;
 }
 
-/** The fifteen components, in the order the inspector lists them. */
+/** The components, in the order the inspector lists them. */
 export const CATALOG_SPEC: readonly A2UICatalogEntry[] = [
   { type: 'Stack', role: 'layout', sample: { id: 'custom-stack', type: 'Stack', children: [] } },
   { type: 'Grid', role: 'layout', sample: { id: 'custom-grid', type: 'Grid', columns: 2, children: [] } },
@@ -395,6 +448,8 @@ export const CATALOG_SPEC: readonly A2UICatalogEntry[] = [
   { type: 'DataTable', role: 'research', sample: { id: 'custom-table', type: 'DataTable', table: bind('/table') } },
   { type: 'HypothesisTree', role: 'research', sample: { id: 'custom-hypotheses', type: 'HypothesisTree', items: bind('/hypotheses') } },
   { type: 'MemoryList', role: 'memory', sample: { id: 'custom-memory', type: 'MemoryList', items: bind('/memory') } },
+  { type: 'AcceptanceTreeCard', role: 'acceptance', sample: { id: 'custom-acceptance', type: 'AcceptanceTreeCard', tree: bind('/acceptanceTree') } },
+  { type: 'VerifyTreeExplorer', role: 'acceptance', sample: { id: 'custom-verify', type: 'VerifyTreeExplorer', mounted: bind('/mountedVerifyTree') } },
   { type: 'ActionBar', role: 'action', sample: { id: 'custom-actions', type: 'ActionBar', hint: bind('/goal/recommendedAction'), actions: [{ actionId: 'advance_stage', style: 'primary' }] } },
 ];
 
@@ -428,6 +483,8 @@ const CATALOG_DESCRIPTION_KEYS: Record<A2UIComponentType, MessageKey> = {
   DataTable: 'a2ui.catalog.desc.DataTable',
   HypothesisTree: 'a2ui.catalog.desc.HypothesisTree',
   MemoryList: 'a2ui.catalog.desc.MemoryList',
+  AcceptanceTreeCard: 'a2ui.catalog.desc.AcceptanceTreeCard',
+  VerifyTreeExplorer: 'a2ui.catalog.desc.VerifyTreeExplorer',
   ActionBar: 'a2ui.catalog.desc.ActionBar',
 };
 export const catalogRoleLabel = (role: A2UICatalogRole): string => t(CATALOG_ROLE_KEYS[role]);
@@ -584,6 +641,34 @@ const recordShape = (fields: Record<string, Shape>): Shape => value => isRecord(
   && !Object.prototype.hasOwnProperty.call(value, '$bind')
   && Object.entries(fields).every(([key, shape]) => shape(own(value, key)));
 const optionalText = optional(nullable(stringShape));
+const revisionShape: Shape = value => typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
+const generationShape = recordShape({
+  status: oneOf('idle', 'generating', 'ready', 'failed'),
+  startedAt: optional(stringShape), finishedAt: optional(stringShape), agent: optional(stringShape),
+  model: optionalText, error: optional(stringShape),
+});
+const metadataFields = {
+  revision: optional(revisionShape), authoredBy: optionalText, stateHash: optional(stringShape),
+  overrideStateHash: optionalText, reactive: optional(boolShape), generation: optional(generationShape),
+};
+const changeFields = {
+  goalId: idShape, stage: nullable(isGoalSurfaceStage), source: oneOf('agent_override', 'synthesized'),
+  revision: revisionShape, status: oneOf('generating', 'ready', 'failed', 'reset'),
+  authoredBy: optional(stringShape), stateHash: optional(stringShape), error: optional(stringShape),
+};
+const changeShape = recordShape(changeFields);
+
+/** A stream notification invalidates a read. It never supplies the layout or action authority. */
+export function readGoalSurfaceChangedEvent(data: unknown): GoalSurfaceChangedEvent | null {
+  if (!isRecord(data) || !changeShape(data)) return null;
+  const event: Record<string, unknown> = {};
+  for (const key of Object.keys(changeFields)) {
+    const value = own(data, key);
+    if (value !== undefined) event[key] = value;
+  }
+  return event as unknown as GoalSurfaceChangedEvent;
+}
+
 const directionShape = oneOf('higher_is_better', 'lower_is_better');
 const freshnessShape = oneOf('fresh', 'stale', 'unavailable');
 const historyShape = list(nullable(numberShape));
@@ -614,7 +699,63 @@ const tableShape = recordShape({ headers: list(stringShape), rows: list(recordSh
 const verdictShape = oneOf('improved', 'neutral', 'regressed', 'inconclusive');
 const memoryShape = list(recordShape({ id: optional(stringShape), verdict: verdictShape, text: stringShape, createdAt: optionalText }));
 const cycleStageShape = oneOf('observing', 'suggested', 'solving', 'awaiting_direction', 'building', 'pr_open', 'reflecting', 'settled', 'dismissed', 'failed');
+const treeList = (shape: Shape, limit: number = treeLimits.items): Shape =>
+  value => Array.isArray(value) && value.length <= limit && value.every(shape);
+const treeText: Shape = value => safeTreeText(value) && value.length <= treeLimits.text;
+const treeId: Shape = value => idShape(value) && treeText(value);
+const nullableTreeText = nullable(treeText);
+const optionalTreeText = optional(nullableTreeText);
+const tierShape = oneOf('default_on', 'auto_escalated', 'owner_gated');
+const gateVerdict = oneOf('unverified', 'passed', 'failed');
+const runnerShape = oneOf('single_shot', 'paired_abba');
+const acceptanceTreeShape = recordShape({
+  revision: revisionShape, objective: treeText, firstScreenMode: oneOf('climbing_curve', 'compact_gates'),
+  activeTier: tierShape, milestoneStatus: treeText, pairedAbbaActive: boolShape, outOfTreeSealActive: boolShape, l4BranchingActive: boolShape,
+  gates: treeList(recordShape({
+    id: treeId, title: treeText, tier: tierShape, verdict: gateVerdict, thresholdLabel: nullable(safeTreeText),
+    counterexampleRef: nullableTreeText, sealedHoldout: boolShape, externalPackId: nullableTreeText,
+    addedBy: oneOf('cold_start', 'agent_tightening', 'owner'), hasCheckArgv: optional(boolShape),
+  }), treeLimits.gates),
+  metrics: treeList(recordShape({
+    id: treeId, title: treeText, metric: treeText, unit: treeText, higherIsBetter: boolShape, primary: boolShape,
+    theoreticalBound: optional(nullable(numberShape)), runnerStrategy: runnerShape, sealedHoldout: boolShape,
+    baselineValue: nullable(numberShape), bestValue: nullable(numberShape), bestBasisDigest: optionalTreeText,
+    historicalBestValue: optional(nullable(numberShape)), historicalBestCandidateRef: optionalTreeText,
+    windowStartBestValue: optional(nullable(numberShape)), bestCandidateRef: nullableTreeText, l4Escalated: boolShape,
+    supersededRevisionCount: optional(revisionShape), hasMeasureArgv: optional(boolShape),
+    history: treeList(recordShape({
+      turnIndex: numberShape, candidateRef: treeText, value: numberShape, status: oneOf('promoted', 'regressed', 'diagnostic_only'),
+      runnerStrategy: runnerShape, recordedAt: treeText, failingGateIds: treeList(treeText),
+      basisDigest: optionalTreeText, relativeVariance: optional(nullable(numberShape)),
+    }), treeLimits.history),
+  }), treeLimits.metrics),
+  pendingOwnerGate: nullable(recordShape({
+    gateId: treeId, requestedBy: treeText, requestedAt: treeText, reason: treeText,
+    violations: treeList(recordShape({ code: treeText, subject: treeText, detail: treeText })),
+  })),
+  turnGuidance: optional(nullable(recordShape({
+    kind: oneOf('blocked_m1_prerequisite', 'noise_limited_micro_gains', 'stalled_l4_branching', 'awaiting_owner_gate'),
+    recommendedAction: treeText, selectedMetricId: optionalTreeText, failingGateIds: treeList(treeText),
+    bestCandidateRef: nullableTreeText, probeCandidateRef: optionalTreeText, deadEndExclusions: optional(treeList(treeText)),
+    budgetFeasibilityStatus: optionalTreeText, remainingWorkWindowMinutes: optional(nullable(numberShape)),
+    switchMechanismDisposition: optionalTreeText, boundedProbeStatus: optionalTreeText, boundedProbeDisposition: optionalTreeText,
+    reversibleProbeFeasible: optional(nullable(boolShape)), plateauReason: optional(nullable(oneOf('step_decay_or_non_advancing', 'token_roi_collapsed'))),
+  }))),
+});
+const packShape = recordShape({
+  packId: treeId, repository: nullableTreeText, tiers: treeList(treeText), accessMode: nullableTreeText,
+  mountStatus: treeText, gitHead: nullableTreeText, manifestSha256: nullableTreeText, description: nullableTreeText,
+  suiteCount: revisionShape, verifiedSuiteCount: revisionShape, boundGateId: nullableTreeText, boundGateVerdict: nullable(gateVerdict),
+  suites: treeList(recordShape({
+    id: treeId, domain: treeText, path: treeText, sha256Short: nullableTreeText, lines: nullable(numberShape), sha256Verified: boolShape,
+  }), treeLimits.suites),
+});
+const mountedVerifyTreeShape = recordShape({
+  publicPack: nullable(packShape), externalPacks: treeList(packShape, treeLimits.packs),
+  totalExternalPacks: revisionShape, totalExternalSuites: revisionShape, unboundExternalPackIds: treeList(treeId, treeLimits.packs),
+});
 const dataFields: Record<string, Shape> = {
+  acceptanceTree: optional(nullable(acceptanceTreeShape)), mountedVerifyTree: optional(nullable(mountedVerifyTreeShape)),
   goal: recordShape({ id: idShape, title: stringShape, sinceDelta: optionalText,
     stage: optional(nullable(oneOf(...GOAL_SURFACE_STAGES))), kind: optionalText, status: optionalText,
     recommendedAction: optionalText, todoProgress: optionalText }),
@@ -680,6 +821,7 @@ function checkActions(value: unknown, path: string, issues: A2UIValidationIssue[
 
 /** Checks top-level and props literals; only top-level container children place nodes. */
 function checkComponentFields(type: string, raw: Record<string, unknown>, at: string, issues: A2UIValidationIssue[]): string[] {
+  if (!validTreeComponent(raw)) issues.push({ code: 'field_shape', path: at });
   const children: string[] = [];
   const checkFields = (fields: Record<string, unknown>, base: string, props = false): void => {
     for (const key of Object.keys(fields)) {
@@ -905,6 +1047,12 @@ const deltaText = (before: number, after: number, unit: string): string => {
   return `${before}${unit} -> ${after}${unit} (${delta > 0 ? '+' : ''}${delta}${unit})`;
 };
 
+/** Keep actual zeros, but do not repeat the identical baseline and value in the daemon's delta format. */
+export function metricChange(metric: GoalSurfaceMetric) {
+  const { current, unit, delta } = metric;
+  return current !== null && delta === deltaText(current, current, unit ?? '') ? null : delta;
+}
+
 function currentWatch(cycle: Record<string, unknown> | null, direction: unknown, memory: unknown): GoalSurfaceMetric['watch'] {
   const cycleId = text(cycle?.id);
   const reflection = isRecord(cycle?.reflection) ? cycle.reflection : null;
@@ -1042,12 +1190,12 @@ export function parseStitchLoop(raw: unknown): StitchLoop | null {
 /** The loops the daemon lists, the one changed last first: that is the one a Goal's surface is about. */
 export function parseStitchLoops(payload: unknown, goalId?: string | null): StitchLoop[] {
   if (!isRecord(payload) || payload.ok === false || !Array.isArray(payload.loops)) {
-    throw new Error('the hub did not send a Stitch Loop list');
+    throw new Error('the hub did not send a loop list');
   }
   const loops: StitchLoop[] = [];
   for (const row of payload.loops) {
     const loop = parseStitchLoop(row);
-    if (!loop) throw new Error('the hub sent an invalid Stitch Loop');
+    if (!loop) throw new Error('the hub sent an invalid loop');
     if (!goalId || loop.goalId === goalId) loops.push(loop);
   }
   return loops.sort((a, b) => stamp(b.updatedAt) - stamp(a.updatedAt));
@@ -1095,13 +1243,19 @@ export function readGoalSurfaceDocument(payload: unknown, goalId: string, fallba
   for (const key of ['updatedAt', 'validationError', 'toast']) {
     if (!optionalText(own(payload, key))) issues.push({ code: 'document_invalid', path: `/${key}` });
   }
+  const metadata: Record<string, unknown> = {};
+  for (const [key, shape] of Object.entries(metadataFields)) {
+    const value = own(payload, key);
+    if (!shape(value)) issues.push({ code: 'document_invalid', path: `/${key}` });
+    else if (value !== undefined) metadata[key] = value;
+  }
   issues.push(...validateGoalSurfaceDataModel(dataModel, goalId).map(issue => ({ ...issue, path: `/dataModel${issue.path}` })));
   if (issues.length) return { issues };
   return {
     document: {
       goalId, stage, surface: asA2UISurface(surface), dataModel: dataModel as unknown as GoalSurfaceDataModel,
       source: payload.source === 'agent_override' ? 'agent_override' : 'synthesized',
-      updatedAt: text(own(payload, 'updatedAt')),
+      ...metadata, updatedAt: text(own(payload, 'updatedAt')),
     },
     refused: text(own(payload, 'validationError')),
   };
@@ -1114,6 +1268,37 @@ export function readGoalSurfaceAction(payload: unknown): GoalSurfaceActionResult
   if (stage !== undefined && !isGoalSurfaceStage(stage)) throw new Error('the hub sent an invalid surface action stage');
   if (!optionalText(own(payload, 'toast'))) throw new Error('the hub sent an invalid surface action message');
   return { stage: isGoalSurfaceStage(stage) ? stage : null, message: text(own(payload, 'toast')) };
+}
+
+/** Match only this action's stock daemon receipt. Custom text and unknown results stay verbatim. */
+export function describeSurfaceAction(action: AllowedSurfaceActionId, message: string): string {
+  if (!message) return t('a2ui.action.done');
+  switch (action) {
+    case 'advance_stage': {
+      const stage = GOAL_SURFACE_STAGES.find(name => message === en['a2ui.receipt.advance_stage'](name));
+      return stage ? t('a2ui.receipt.advance_stage', t(`a2ui.stage.${stage}`)) : message;
+    }
+    case 'run_probe': {
+      if (message === en['a2ui.receipt.unavailable']) return t('a2ui.receipt.unavailable');
+      const probe = /^Probe complete: (no value|-?\d+(?:\.\d+)?(?:e[+-]?\d+)?) (.*)$/.exec(message);
+      if (!probe) return message;
+      const value = probe[1] === 'no value' ? t('a2ui.metric.noReading') : probe[1];
+      return t('a2ui.receipt.run_probe', value, probe[2]);
+    }
+    case 'refresh_reflect': {
+      const verdict = /^Reflection: (\w+)$/.exec(message)?.[1];
+      return verdictShape(verdict) ? t('a2ui.receipt.refresh_reflect', t(`a2ui.memory.verdict.${verdict as GoalSurfaceMemoryVerdict}`)) : message;
+    }
+    case 'start_build':
+      if (message === en['a2ui.receipt.buildFailed']) return t('a2ui.receipt.buildFailed');
+      if (message === en['a2ui.receipt.branchReady']) return t('a2ui.receipt.branchReady');
+      break;
+    case 'toggle_checklist':
+      if (message === en['a2ui.receipt.reopened']) return t('a2ui.receipt.reopened');
+      break;
+  }
+  const key = `a2ui.receipt.${action}` as const;
+  return message === en[key] ? t(key) : message;
 }
 
 // ---------------------------------------------------------------------------------------
@@ -1199,7 +1384,7 @@ export function synthesizeLocalGoalSurface(
   const stopped = detail.activationState === 'stopped' || status === 'stopped';
   const unreadable = status === 'unknown' || status === 'state_incomplete' || status === 'state_projection_gap' || status === 'run_artifact_missing';
   const tone: A2UIStatusTone = waitingOnYou ? 'warn' : unreadable ? 'danger' : stopped ? 'neutral' : 'info';
-  const recommendation = detail.recommendedAction && !isPlaceholderGoalText(detail.recommendedAction) ? detail.recommendedAction : null;
+  const recommendation = selectGoalSummary(detail.title, [detail.nextAction, detail.recommendedAction]);
 
   const dataModel: GoalSurfaceDataModel = {
     goal: {

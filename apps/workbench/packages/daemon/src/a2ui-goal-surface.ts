@@ -1,6 +1,10 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import {
+  validTreeComponent, type GoalSurfaceAcceptanceTree, type GoalSurfaceMountedVerifyTree,
+} from './a2ui-verify-tree.js';
+export type { GoalSurfaceAcceptanceTree, GoalSurfaceMountedVerifyTree } from './a2ui-verify-tree.js';
 
 export const A2UI_VERSION = 'a2ui/0.9' as const;
 export const A2UI_CATALOG_ID = 'loopx-workbench-v0' as const;
@@ -23,6 +27,8 @@ export const A2UI_COMPONENT_TYPES = [
   'DataTable',
   'HypothesisTree',
   'MemoryList',
+  'AcceptanceTreeCard',
+  'VerifyTreeExplorer',
   'ActionBar',
 ] as const;
 
@@ -42,6 +48,7 @@ export const ALLOWED_SURFACE_ACTION_IDS = [
   'pause_loop',
   'resume_loop',
   'reset_surface',
+  'regenerate_surface',
 ] as const;
 
 export type AllowedSurfaceActionId = (typeof ALLOWED_SURFACE_ACTION_IDS)[number];
@@ -55,7 +62,7 @@ export type ReflectionVerdictKind = 'improved' | 'neutral' | 'regressed' | 'inco
 export interface A2UIAction {
   label: string;
   actionId: AllowedSurfaceActionId;
-  style?: 'primary' | 'positive' | 'secondary' | 'danger' | string;
+  style?: 'primary' | 'positive' | 'secondary';
 }
 
 export interface A2UIComponent {
@@ -212,6 +219,25 @@ export interface GoalSurfaceDataModel {
   table?: GoalTable;
   memory: GoalMemory[];
   loop: GoalLoopRef | null;
+  readonly acceptanceTree?: GoalSurfaceAcceptanceTree | null;
+  readonly mountedVerifyTree?: GoalSurfaceMountedVerifyTree | null;
+}
+
+/** Bound readings and timestamps can change without requiring a different layout. */
+export function computeSurfaceStateHash(stage: GoalSurfaceStage, data: GoalSurfaceDataModel): string {
+  const severity = { high: 0, medium: 0, low: 0 };
+  for (const item of data.evidence) severity[item.severity]++;
+  return createHash('sha256').update(JSON.stringify({
+    stage, kind: data.goal.kind, phase: data.loop?.cycleStage, state: data.loop?.state,
+    treeRevision: data.acceptanceTree?.revision,
+    ownerGate: data.acceptanceTree?.pendingOwnerGate?.gateId,
+    milestone: data.acceptanceTree?.milestoneStatus,
+    externalPacks: data.mountedVerifyTree?.totalExternalPacks,
+    severity, solutions: data.solutions.length, selected: data.selectedSolutionId,
+    secondary: !!data.secondaryMetric, watch: !!data.metric.watch,
+    visual: !!data.visual, pr: !!data.pr, table: !!data.table,
+    checklist: !!data.checklist.length, hypotheses: !!data.hypotheses.length, memory: !!data.memory.length,
+  })).digest('hex').slice(0, 16);
 }
 
 export type A2UIValidationResult =
@@ -252,6 +278,26 @@ function arrayOf(value: unknown, check: (item: unknown) => boolean): boolean {
 }
 
 const stringArray = (value: unknown): boolean => arrayOf(value, item => typeof item === 'string');
+const binding = (value: unknown): boolean =>
+  isRecord(value) && Object.keys(value).length === 1 && isSafeJsonPointer(value.$bind);
+
+const text = (v: unknown) => typeof v === 'string';
+const optionalText = (v: unknown) => v === null || text(v);
+const reading = (v: unknown) => v === null || Number.isFinite(v);
+const history = (v: unknown) => arrayOf(v, reading);
+const direction = (v: unknown) => v === 'higher_is_better' || v === 'lower_is_better';
+const freshness = (v: unknown) => v === 'fresh' || v === 'stale' || v === 'unavailable';
+const literalFields: Record<string, Record<string, (value: unknown) => boolean>> = {
+  Grid: { columns: v => v === 1 || v === 2 || v === 3 },
+  Section: { title: text, open: v => typeof v === 'boolean' },
+  StatusBanner: { title: text, subtitle: optionalText, tone: v => ['neutral', 'positive', 'warn', 'danger', 'info'].includes(v as string) },
+  MetricCard: { label: text, value: reading, unit: text, target: reading, direction, delta: optionalText,
+    freshness, sparkline: history, observedAt: optionalText, note: optionalText },
+  TrendChart: { title: text, points: history, target: reading, unit: text, direction, freshness, note: optionalText },
+  EvidenceList: { title: text }, SolutionCompare: { title: text, selectedId: optionalText },
+  VisualBeforeAfter: { title: text }, Checklist: { title: text }, DataTable: { title: text },
+  HypothesisTree: { title: text }, MemoryList: { title: text }, ActionBar: { hint: optionalText },
+};
 
 /** Rich fields bind as a whole; a literal must satisfy every nested catalog field. */
 function validRichLiteral(type: string, value: unknown): boolean {
@@ -314,6 +360,7 @@ export function validateA2UISurface(spec: unknown): A2UIValidationResult {
   }
   if (spec.components.length > MAX_COMPONENTS) {
     fail(`Surface has ${spec.components.length} components; the limit is ${MAX_COMPONENTS}`);
+    return { ok: false, errors, error: errors.join('; ') };
   }
 
   // Reject prototype-polluting keys and dangerous pointer segments anywhere in the document.
@@ -328,6 +375,7 @@ export function validateA2UISurface(spec: unknown): A2UIValidationResult {
       for (const item of current.value) stack.push({ value: item, depth: current.depth + 1 });
       continue;
     }
+    if (typeof current.value === 'number' && !Number.isFinite(current.value)) fail('Expected a finite number');
     if (!isRecord(current.value)) continue;
     for (const [key, value] of Object.entries(current.value)) {
       if (FORBIDDEN_KEYS.has(key)) fail(`Forbidden object key: ${key}`);
@@ -382,24 +430,36 @@ export function validateA2UISurface(spec: unknown): A2UIValidationResult {
       }
     }
 
+    if (!validTreeComponent(component)) fail(`Component "${component.id}" requires a read-only tree binding`);
     const richField = component.type === 'VisualBeforeAfter' ? 'data'
       : component.type === 'DiffPreview' ? 'pr'
         : component.type === 'DataTable' ? 'table'
           : ['EvidenceList', 'SolutionCompare', 'Checklist', 'HypothesisTree', 'MemoryList'].includes(String(component.type)) ? 'items' : null;
-    if (richField) {
-      for (const fields of [component, component.props]) {
-        if (!isRecord(fields) || fields[richField] === undefined) continue;
-        const value = fields[richField];
-        const bound = isRecord(value) && Object.keys(value).length === 1 && isSafeJsonPointer(value.$bind);
-        if (!bound && !validRichLiteral(String(component.type), value)) {
-          fail(`Component "${component.id}" has invalid ${richField} literal`);
-        }
-      }
+    const props = component.props;
+    if (props !== undefined && (!isRecord(props) || Object.hasOwn(props, '$bind'))) {
+      fail(`Component "${component.id}" has invalid props`);
     }
-
-    const actionContainers = [component.actions, isRecord(component.props) ? component.props.actions : undefined];
-    for (const actions of actionContainers) {
+    const title = component.title ?? (isRecord(props) ? props.title : undefined);
+    if (component.type === 'StatusBanner' && !text(title) && !binding(title)) {
+      fail(`StatusBanner "${component.id}" requires a title`);
+    }
+    for (const fields of [component, props]) {
+      if (!isRecord(fields)) continue;
+      for (const [key, value] of Object.entries(fields)) {
+        if (['id', 'type', 'props', 'children'].includes(key)) {
+          if (fields === props) fail(`Component "${component.id}" cannot place ${key} in props`);
+          continue;
+        }
+        if (key === 'actions' || value === undefined || binding(value)) continue;
+        const shapes = literalFields[String(component.type)];
+        const valid = key === richField ? validRichLiteral(String(component.type), value)
+          : shapes && Object.hasOwn(shapes, key) ? shapes[key](value)
+            : value === null || typeof value !== 'object';
+        if (!valid) fail(`Component "${component.id}" has invalid ${key} literal`);
+      }
+      const actions = fields.actions;
       if (actions === undefined) continue;
+      if (component.type !== 'ActionBar') fail(`Only ActionBar can have actions`);
       if (!Array.isArray(actions)) {
         fail(`ActionBar "${component.id}" actions must be an array`);
         continue;
@@ -410,6 +470,11 @@ export function validateA2UISurface(spec: unknown): A2UIValidationResult {
           continue;
         }
         const actionId = action.actionId;
+        if (action.style !== undefined && !['primary', 'positive', 'secondary'].includes(action.style as string)) {
+          fail(`ActionBar "${component.id}" has an invalid action style`);
+        }
+        if (action.label !== undefined && !text(action.label) && !binding(action.label)) fail('Invalid action label');
+        if (action.payload !== undefined && !isRecord(action.payload)) fail('Invalid action payload');
         if (typeof actionId !== 'string' || !ACTION_IDS.has(actionId)) {
           fail(`ActionBar "${component.id}" has disallowed actionId: ${String(actionId)}`);
         }
@@ -552,7 +617,7 @@ function component(id: string, type: A2UIComponentType, fields: Record<string, u
   return { id, type, ...fields };
 }
 
-function action(label: string, actionId: AllowedSurfaceActionId, style = 'secondary'): A2UIAction {
+function action(label: string, actionId: AllowedSurfaceActionId, style: A2UIAction['style'] = 'secondary'): A2UIAction {
   return { label, actionId, style };
 }
 
@@ -626,6 +691,13 @@ export function synthesizeGoalSurface(
     subtitle: bind('/goal/sinceDelta'),
   }));
   rootChildren.push('banner');
+
+  if (stage === 'review' && dataModel.acceptanceTree) {
+    rootChildren.push(add(component('acceptance', 'AcceptanceTreeCard', { tree: bind('/acceptanceTree') })));
+  }
+  if (stage === 'review' && dataModel.mountedVerifyTree) {
+    rootChildren.push(add(component('verify', 'VerifyTreeExplorer', { mounted: bind('/mountedVerifyTree') })));
+  }
 
   const metricValuePointer = stage === 'watch' && showAfter ? '/metric/after' : '/metric/current';
   const metricDeltaPointer = stage === 'watch' && showAfter ? '/metric/afterDelta' : '/metric/delta';
@@ -759,7 +831,15 @@ export function synthesizeGoalSurface(
   return root(rootChildren);
 }
 
-interface OverrideRecord {
+interface OverrideMetadata {
+  stateHash?: string;
+  generatorAgent?: string;
+  generatorModel?: string | null;
+  trigger?: 'user_generate' | 'reactive' | 'mcp' | 'inspector';
+}
+
+export interface OverrideRecord extends OverrideMetadata {
+  revision?: number;
   goalId: string;
   stage: GoalSurfaceStage | null;
   authoredBy: string;
@@ -767,13 +847,26 @@ interface OverrideRecord {
   updatedAt: string;
 }
 
-export interface GoalSurfaceOverrideRead {
+export interface GoalSurfaceOverrideRead extends OverrideMetadata {
+  revision?: number;
   surface: A2UISurfaceSpec | null;
   source: 'agent_override' | 'synthesized';
   validationError?: string;
   authoredBy?: string;
   updatedAt?: string;
 }
+
+export type SurfaceChange = {
+  goalId: string;
+  stage: GoalSurfaceStage | null;
+  source: GoalSurfaceOverrideRead['source'];
+  revision: number;
+  status: 'generating' | 'ready' | 'failed' | 'reset';
+  authoredBy?: string;
+  stateHash?: string;
+  error?: string;
+};
+export type SurfaceListener = (change: SurfaceChange) => void;
 
 function goalDirectory(dataDir: string, goalId: string): string {
   const safe = goalId.replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 72) || 'goal';
@@ -783,7 +876,7 @@ function goalDirectory(dataDir: string, goalId: string): string {
 
 const MAX_GOAL_STATE_DIRS = 256;
 const MAX_CHECKLIST_ITEMS = 200;
-const MAX_SURFACE_JSON_BYTES = 128 * 1024;
+export const MAX_SURFACE_JSON_BYTES = 128 * 1024;
 
 function surfaceJsonBytes(surface: unknown): number | null {
   try {
@@ -807,7 +900,46 @@ function readJson(path: string): unknown {
 
 /** File-backed agent overrides and checklist state; all reads fail closed to synthesized UI. */
 export class GoalSurfaceStore {
+  private readonly listeners = new Set<SurfaceListener>();
+
   constructor(private readonly dataDir: string) {}
+
+  subscribe(listener: SurfaceListener): () => void {
+    this.listeners.add(listener);
+    return () => this.listeners.delete(listener);
+  }
+
+  private notify(goalId: string, stage: GoalSurfaceStage | null, status: 'ready' | 'reset', saved?: OverrideRecord): void {
+    if (!this.listeners.size) return;
+    const record = saved ?? this.readOverride(goalId, stage ?? this.getStoredStage(goalId) ?? 'explore');
+    const change: SurfaceChange = {
+      goalId, stage, status, source: record.surface ? 'agent_override' : 'synthesized',
+      revision: record.revision ?? 0, authoredBy: record.authoredBy, stateHash: record.stateHash,
+    };
+    for (const listener of this.listeners) {
+      try { listener(change); } catch { /* A disconnected reader cannot undo a committed write. */ }
+    }
+  }
+
+  private settings(goalId: string): { revision: number; reactive: boolean } {
+    const path = join(this.dir(goalId), 'settings.json');
+    if (existsSync(path)) {
+      const value = readJson(path);
+      if (isRecord(value) && Number.isSafeInteger(value.revision)) {
+        return { revision: value.revision as number, reactive: value.reactive === true };
+      }
+    }
+    return { revision: 0, reactive: false };
+  }
+
+  getReactiveEnabled(goalId: string): boolean {
+    try { return this.settings(goalId).reactive; } catch { return false; }
+  }
+
+  setReactiveEnabled(goalId: string, reactive: boolean): void {
+    this.prepareGoalWrite(goalId);
+    atomicWriteJson(join(this.dir(goalId), 'settings.json'), { ...this.settings(goalId), reactive });
+  }
 
   private dir(goalId: string): string {
     if (!isNonEmptyString(goalId) || goalId.length > 200) {
@@ -850,6 +982,7 @@ export class GoalSurfaceStore {
     stage: GoalSurfaceStage | null,
     surface: A2UISurfaceSpec,
     authoredBy = 'agent',
+    options: OverrideMetadata & { activate?: boolean; reactive?: boolean } = {},
   ): OverrideRecord {
     const validation = validateA2UISurface(surface);
     if (!validation.ok) {
@@ -864,7 +997,14 @@ export class GoalSurfaceStore {
       throw new GoalSurfaceValidationError(`Surface JSON exceeds the ${MAX_SURFACE_JSON_BYTES}-byte persistence limit`);
     }
     this.prepareGoalWrite(goalId);
+    // Reserve the next revision before publishing. A reset must not reuse an earlier revision.
+    const settings = this.settings(goalId);
+    const revision = settings.revision + 1;
+    const { activate, reactive = settings.reactive, ...metadata } = options;
+    atomicWriteJson(join(this.dir(goalId), 'settings.json'), { reactive, revision });
     const record: OverrideRecord = {
+      ...metadata,
+      revision,
       goalId,
       stage,
       authoredBy: authoredBy.slice(0, 120) || 'agent',
@@ -872,6 +1012,8 @@ export class GoalSurfaceStore {
       updatedAt: new Date().toISOString(),
     };
     atomicWriteJson(this.surfacePath(goalId, stage), record);
+    if (activate && stage) this.writeStage(goalId, stage);
+    this.notify(goalId, stage, 'ready', record);
     return record;
   }
 
@@ -915,6 +1057,12 @@ export class GoalSurfaceStore {
       return {
         surface: surface as unknown as A2UISurfaceSpec,
         source: 'agent_override',
+        revision: Number.isSafeInteger(record?.revision) ? record?.revision as number : undefined,
+        stateHash: typeof record?.stateHash === 'string' ? record.stateHash : undefined,
+        generatorAgent: typeof record?.generatorAgent === 'string' ? record.generatorAgent : undefined,
+        generatorModel: typeof record?.generatorModel === 'string' || record?.generatorModel === null ? record.generatorModel : undefined,
+        trigger: record?.trigger === 'user_generate' || record?.trigger === 'reactive'
+          || record?.trigger === 'mcp' || record?.trigger === 'inspector' ? record.trigger : undefined,
         authoredBy: typeof record?.authoredBy === 'string' ? record.authoredBy : undefined,
         updatedAt: typeof record?.updatedAt === 'string' ? record.updatedAt : undefined,
       };
@@ -925,13 +1073,15 @@ export class GoalSurfaceStore {
   deleteOverride(goalId: string, stage?: GoalSurfaceStage): void {
     if (stage) {
       rmSync(this.surfacePath(goalId, stage), { force: true });
-      return;
+    } else {
+      const dir = this.dir(goalId);
+      if (existsSync(dir)) {
+        for (const name of readdirSync(dir)) {
+          if (name.startsWith('surface-') && name.endsWith('.json')) rmSync(join(dir, name), { force: true });
+        }
+      }
     }
-    const dir = this.dir(goalId);
-    if (!existsSync(dir)) return;
-    for (const name of readdirSync(dir)) {
-      if (name.startsWith('surface-') && name.endsWith('.json')) rmSync(join(dir, name), { force: true });
-    }
+    this.notify(goalId, stage ?? null, 'reset');
   }
 
   private checklistPath(goalId: string): string {
@@ -965,6 +1115,7 @@ export class GoalSurfaceStore {
     this.prepareGoalWrite(goalId);
     items[itemId] = Boolean(done);
     atomicWriteJson(this.checklistPath(goalId), { goalId, updatedAt: new Date().toISOString(), items });
+    this.notify(goalId, this.getStoredStage(goalId), 'ready');
     return items;
   }
 
@@ -989,6 +1140,11 @@ export class GoalSurfaceStore {
       throw new GoalSurfaceValidationError(`Invalid stage: ${String(stage)}`);
     }
     this.prepareGoalWrite(goalId);
+    this.writeStage(goalId, stage);
+    this.notify(goalId, stage, 'ready');
+  }
+
+  private writeStage(goalId: string, stage: GoalSurfaceStage): void {
     atomicWriteJson(this.stagePath(goalId), { goalId, stage, updatedAt: new Date().toISOString() });
   }
 }

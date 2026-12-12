@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import * as React from 'react';
 import { act, create, type ReactTestInstance, type ReactTestRenderer } from 'react-test-renderer';
-import { countHostTurnStates, parseLoopxStatus } from '../src/loopx/status';
+import { countHostTurnStates, parseLoopxStatus, type LoopxGoal } from '../src/loopx/status';
 import { parseGoalDetail } from '../src/loopx/goal-detail';
 import { monitorTasks, parseGoalTasks, TodoApiError } from '../src/loopx/tasks';
 import type { Api } from '../src/api';
@@ -1342,15 +1342,13 @@ test('StewardMonitorGroup shows in-flight triggering label and formats monitor_c
   };
 
   try {
-    const stewardGoal = {
+    const stewardGoal: LoopxGoal = {
       goalId: 'steward-agent-busy',
       parentId: null, objective: null, lifecyclePhase: null, agents: [],
       title: 'Steward monitoring',
       status: 'active',
       activationState: 'active',
       updatedAt: '2026-12-10T08:00:00Z',
-      openUserTodos: 0,
-      openAgentTodos: 1,
       hostTurns: null,
     };
     await act(async () => {

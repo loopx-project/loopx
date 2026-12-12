@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import type { GoalBinding } from '../src/loopx/launch.js';
 import { isExternalAppDrivenSession } from '../src/components/AgentInstallRecovery.js';
 import { externalThreadRow, sanitizeSidebarTitle } from '../src/sidebar.js';
 
@@ -21,12 +22,17 @@ test('isExternalAppDrivenSession distinguishes active macOS Antigravity App thre
   const agyCoreThread = {
     agent: 'agy',
     origin: null as 'app' | 'cli' | null,
-    loopx: { goalId: 'personal-loopx-maintenance', basis: 'core' as const } as any,
+    loopx: {
+      goalId: 'personal-loopx-maintenance', goalAgentId: 'agy', managedAgentId: null, goalInstanceId: null,
+      workspace: 'project', permission: 'read_only', basis: 'core', goalTitle: 'Maintenance',
+    } satisfies GoalBinding,
     loopxInfo: { goalId: 'personal-loopx-maintenance', goalTitle: 'LoopX 公开产品与维护', basis: 'core' as const, source: 'agy' },
   };
 
   // Active Antigravity App session suppresses the false "missing agy" error banner.
   assert.equal(isExternalAppDrivenSession(agyCoreThread, agyAgent, null), true);
+  assert.equal(isExternalAppDrivenSession({ ...agyCoreThread, loopxInfo: null }, agyAgent, null), true);
+  assert.equal(isExternalAppDrivenSession({ ...agyCoreThread, loopx: null }, agyAgent, null), true);
   assert.equal(isExternalAppDrivenSession({ agent: 'agy', origin: 'app' }, agyAgent, null), true);
   assert.equal(isExternalAppDrivenSession({ agent: 'agy', origin: 'app' }, { ...agyAgent, externalApp: false }, null), true);
 

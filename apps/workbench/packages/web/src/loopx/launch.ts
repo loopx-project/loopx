@@ -1,19 +1,12 @@
 /** The daemon's LoopX Goal routes (`/api/loopx/...`): who can hold a Goal, launching one, and its bar. */
+import type { LoopxBinding } from '../../../daemon/src/adapters/loopx/binding';
 import { localeTag, t } from '../i18n';
 import { loopxApiPath } from './host-url';
 
-export type GoalPermission = 'read_only' | 'workspace_auto' | 'full_access';
+export type GoalPermission = LoopxBinding['permission'];
 
-export interface GoalBinding {
-  goalId: string;
-  goalAgentId: string;
-  goalTitle?: string;
-  basis?: 'core' | 'content' | 'workbench';
-  managedAgentId: string | null;
-  goalInstanceId: string | null;
-  workspace: string;
-  permission: GoalPermission;
-}
+export type GoalBinding = Pick<LoopxBinding,
+  'goalId' | 'goalAgentId' | 'managedAgentId' | 'goalInstanceId' | 'workspace' | 'permission' | 'goalTitle' | 'basis'>;
 
 /** The binding a thread carries when it is a Goal conversation; absent on an ordinary thread. */
 export const goalOf = (thread: object | null | undefined): GoalBinding | null => (thread as { loopx?: GoalBinding | null } | null | undefined)?.loopx ?? null;

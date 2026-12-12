@@ -121,6 +121,7 @@ import { StewardPage } from './components/StewardPage';
 import { StewardBoard } from './components/StewardBoard';
 import { StewardSignalReview } from './components/StewardSignalReview';
 import { StewardOverview } from './components/StewardOverview';
+import { readGoalSurfaceChangedEvent, type GoalSurfaceChangedEvent } from './a2ui/goal-surface';
 import { buildStewardBoardModel, useStewardSurface, type StewardBoardLaneId } from './loopx/steward-board';
 import { useLoopxStatus } from './loopx/use-status';
 import { setLoopxHostId } from './loopx/host-url';
@@ -1570,6 +1571,9 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
     rememberDraft(hostId, { agent: draftAgent, cwd: draftScratch ? '' : draftCwd, scratch: draftScratch && scratchAvailable });
   }, [keepThreads, hostId, selected, draftAgent, draftCwd, draftScratch, scratchAvailable]);
 
+  const [surfaceChanges, setSurfaceChanges] = useState<{ api: Api; events: Map<string, GoalSurfaceChangedEvent> }>();
+  const surfaceEvents = surfaceChanges?.api === api ? surfaceChanges.events : undefined;
+
   // Thread-list changes, pushed by the daemon. Refresh is debounced.
   useEffect(() => {
     if (!api) return;
@@ -1605,6 +1609,13 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
           await api.stream<StoredEvent>(
             '/api/stream',
             (ev) => {
+              if (ev.type === 'goal_surface.changed') {
+                const change = readGoalSurfaceChangedEvent(ev.data);
+                if (change && !ctrl.signal.aborted) setSurfaceChanges(prev => ({
+                  api, events: new Map(prev?.api === api ? prev.events : undefined).set(change.goalId, change),
+                }));
+                return;
+              }
               if (ev.type === 'extensions.changed') void reloadExtensions();
               else if (ev.type === 'quota.updated') {
                 const { agent, quota } = ev.data as { agent: string; quota: PlanQuota };
@@ -1622,6 +1633,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
             ctrl.signal,
             undefined,
             () => {
+              if (attempt > 0) setSurfaceChanges(undefined);
               threadFeed.stream(true);
               // Catch a receipt that changed between the initial Todo read and subscribing.
               scheduleTodoRead();
@@ -3703,7 +3715,6 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
   const dispatchedParent = selected && !atMember ? dispatchedParentByChild.get(selected.id) ?? null : null;
   const [backStripDismissed, setBackStripDismissed] = useState(false);
   useEffect(() => { setBackStripDismissed(false); }, [selectedId]);
-  useEffect(() => { setBackStripDismissed(false); }, [readerGoalId]);
   const controllerSuppressed = suppressOrdinaryActionSheet(controller);
   const selectedMainGoalId = useMemo(() => {
     if (!selected || isOptimisticThreadId(selected.id) || api?.demo) return null;
@@ -3951,9 +3962,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
           : fromGoalsThread
             ? { label: t('loopx.goalsPage.backToGoals'), title: t('loopx.goalsPage.title'), onBack: openGoalsPage }
             : null
-      : readerGoalId
-        ? { label: t('loopx.goalsPage.backToGoals'), title: t('loopx.goalsPage.title'), onBack: openGoalsPage }
-        : null
+      : null
     : null;
 
   // Older daemons advertise /compact before they expose the dedicated capability.
@@ -4319,7 +4328,11 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
             <button className="icon-btn menu-btn" aria-label={t('mainConv.backToMain')} onClick={() => pick(dispatchedParent.id)}>
               <IconBack size={22} />
             </button>
-          ) : compact && (readerGoalId || fromGoalsThread) ? (
+          ) : readerGoalId ? (
+            <button type="button" className="ghost goal-reader-back" aria-label={t('loopx.goalsPage.backToGoals')} onClick={openGoalsPage}>
+              <IconBack size={18} /><span>{t('loopx.goalsPage.backToGoals')}</span>
+            </button>
+          ) : compact && fromGoalsThread ? (
             <button className="icon-btn menu-btn" aria-label={t('loopx.goalsPage.backToGoals')} onClick={openGoalsPage}>
               <IconBack size={22} />
             </button>
@@ -4347,7 +4360,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
           <div className="topbar-heading">
             {/* Every page names itself here, the way a thread does: the bar is never left blank. */}
             {/* On a phone there is no room for the tag: the title itself opens where the thread runs. */}
-            <div className="topbar-title-pill">
+            <div className="topbar-title-pill" data-goal-title={Boolean(readerGoalId && hostUp) || undefined}>
               {placeShown && !compact && selected?.cwd && (
                 <span className="topbar-breadcrumb-wrap">
                   <ThreadPlace thread={selected!} agent={agentLabel(selected!.agent)} host={host?.label} title={<span className="topbar-breadcrumb-ws">{threadProjectName(selected)}</span>} />
@@ -4758,9 +4771,10 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
               {loopxRead.failure ? <p role="alert">{failureLabel(loopxRead.failure)} <button className="ghost" onClick={loopxRead.reload}>{t('common.retry')}</button></p>
                 : !readerGoal ? <p role="status">{t(loopxStatus ? 'loopx.goal.stateUnavailable' : 'common.loading')}</p>
                 : <GoalDetails machineAvailable={hostUp && (!hostId || hostsLoaded)} token={token} goalId={readerGoalId} goal={readerGoal} threads={threads}
+                    attention={loopxStatus?.attention.find(item => item.goalId === readerGoalId)}
                     section={goalRequest?.section ?? null}
                     directReader onChanged={goalsChanged}
-                    surfaceApi={api} hostId={hostId}
+                    surfaceApi={api} hostId={hostId} surfaceEvent={surfaceEvents?.get(readerGoalId)}
                     onSectionChange={view === 'goals' ? (nextSection) => {
                       setGoalRequest(prev => syncGoalReaderSection(prev, readerGoalId, nextSection));
                     } : undefined}
@@ -5366,6 +5380,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
             key={`${hostId ?? ''}:${activeGoalPanel.threadId ?? 'steward'}:${activeGoalPanel.goalId}`}
             token={token}
             surfaceApi={api}
+            surfaceEvent={surfaceEvents?.get(activeGoalPanel.goalId)}
             hostId={hostId}
             machineAvailable={hostUp && (!hostId || hostsLoaded)}
             goalId={activeGoalPanel.goalId}

@@ -1,5 +1,5 @@
 /**
- * The fifteen components a Goal surface can name, drawn with the Workbench's own tokens.
+ * The components a Goal surface can name, drawn with the Workbench's own tokens.
  *
  * A component holds no number or sentence of its own: each field is a literal from the layout or a
  * pointer into the DataModel, resolved here just before it is drawn. A field that names nothing,
@@ -8,9 +8,11 @@
  * A reading that was never measured stays missing. A metric with no value, or whose source is
  * down, says so: it is never drawn as a zero, and a trend keeps its gaps.
  */
-import { useEffect, useId, useRef, useState, type ReactElement, type ReactNode, type RefObject } from 'react';
+import { useEffect, useId, useMemo, useRef, useState, type ReactElement, type ReactNode, type RefObject } from 'react';
+import { AcceptanceTreeAdaptiveCard, UnifiedVerifyTreeExplorer } from './GoalAcceptance';
 import { formatDate, formatDateTime, formatNumber, t, type MessageKey } from '../i18n';
 import {
+  asA2UISurface, validateA2UISurface, validateGoalSurfaceDataModel,
   bind, historyTailState, isA2UIBinding, isMetricUnavailable, measuredSamples, resolveBinding, safeSurfaceUrl,
   type A2UIActionBar, type A2UIChecklist, type A2UIComponent, type A2UIDataTable, type A2UIDiffPreview,
   type A2UIEvidenceList, type A2UIGrid, type A2UIHypothesisTree, type A2UIMemoryList, type A2UIMetricCard,
@@ -27,8 +29,11 @@ import {
 /** What a component needs beyond its own fields: the data it binds to, and how it asks for an action. */
 export interface SurfaceContext {
   data: GoalSurfaceDataModel;
+  /** Local preview only. The selected solution still comes from the document. */
+  trialId?: string;
   /** False when the hub takes no surface actions: nothing is then drawn as a control. */
   writable: boolean;
+  canGenerate?: boolean;
   /** An action is running: every control waits for it. */
   busy: boolean;
   /** The action that is running, so its own button can say so. */
@@ -86,6 +91,7 @@ const ACTION_LABELS: Record<AllowedSurfaceActionId, MessageKey> = {
   pause_loop: 'a2ui.action.pause_loop',
   resume_loop: 'a2ui.action.resume_loop',
   reset_surface: 'a2ui.action.reset_surface',
+  regenerate_surface: 'a2ui.action.regenerate_surface',
 };
 
 /** The width of an element as laid out, so a chart can be drawn in real pixels. Zero before the first measure. */
@@ -153,7 +159,7 @@ function StatusBanner({ component, resolve }: NodeProps<A2UIStatusBanner>) {
 }
 
 /** A line without axes: the shape of a series, gaps included. */
-function Sparkline({ points }: { points: MetricHistory }) {
+export function Sparkline({ points }: { points: MetricHistory }) {
   const samples = measuredSamples(points);
   if (samples.length < 2) return null;
   const width = 96, height = 28, inset = 3;
@@ -371,7 +377,7 @@ function SolutionCompare({ component, resolve, ctx }: NodeProps<A2UISolutionComp
       const risk = oneOf(item.risk, ['low', 'medium', 'high'] as const);
       const selected = id !== null && id === selectedId;
       const tradeoffs = strings(item.tradeoffs);
-      return <article className="gs-solution" key={id ?? index} data-selected={selected || undefined}>
+      return <article className="gs-solution" key={id ?? index} data-selected={selected || undefined} data-trial={id === ctx.trialId || undefined}>
         <div className="gs-row-head">
           <p className="gs-row-title">{item.title}</p>
           {item.recommended && <Chip tone="positive">{t('a2ui.solution.recommended')}</Chip>}
@@ -481,9 +487,10 @@ function Checklist({ component, resolve, ctx }: NodeProps<A2UIChecklist>) {
       const done = item.done === true;
       const label = item.text ?? '';
       return <li className="gs-check" key={id ?? index} data-done={done || undefined}>
-        {/* Where the hub takes no action, the box only reports: it cannot be changed from here. */}
-        <input type="checkbox" checked={done} aria-label={t('a2ui.checklist.toggle', label)} disabled={ctx.busy || !ctx.writable || id === null}
-          onChange={() => { if (id !== null) ctx.run('toggle_checklist', { itemId: id, done: !done }); }} />
+        {ctx.writable && id !== null
+          ? <input type="checkbox" checked={done} aria-label={t('a2ui.checklist.toggle', label)} disabled={ctx.busy}
+              onChange={() => ctx.run('toggle_checklist', { itemId: id, done: !done })} />
+          : <span className="gs-check-state">{t(done ? 'loopx.tasks.state.done' : 'loopx.tasks.state.open')}</span>}
         <span className="gs-check-text">{label}</span>
         {text(item.owner) && <span className="gs-owner">{item.owner}</span>}
       </li>;
@@ -568,6 +575,7 @@ function ActionBar({ component, resolve, ctx }: NodeProps<A2UIActionBar>) {
   return <div className="gs-actionbar">
     {hint && <p className="gs-actions-hint">{hint}</p>}
     <div className="gs-actions-row">{(component.actions ?? []).map((action, index) => {
+      if (action.actionId === 'regenerate_surface' && ctx.canGenerate === false) return null;
       const label = text(resolve(action.label)) ?? t(ACTION_LABELS[action.actionId]);
       const working = ctx.busyAction === action.actionId;
       // `positive` is the daemon's word for the filled button.
@@ -601,6 +609,26 @@ export function SurfaceNode({ id, components, ctx }: { id: string; components: R
     case 'DataTable': return <DataTable component={component} resolve={resolve} ctx={ctx} />;
     case 'HypothesisTree': return <HypothesisTree component={component} resolve={resolve} ctx={ctx} />;
     case 'MemoryList': return <MemoryList component={component} resolve={resolve} ctx={ctx} />;
+    case 'AcceptanceTreeCard': {
+      const tree = resolve<GoalSurfaceDataModel['acceptanceTree']>(component.tree);
+      return tree ? <AcceptanceTreeAdaptiveCard tree={tree} compact={component.compact} /> : <Empty>{t('a2ui.acceptance.unavailable')}</Empty>;
+    }
+    case 'VerifyTreeExplorer': {
+      const mounted = resolve<GoalSurfaceDataModel['mountedVerifyTree']>(component.mounted);
+      return mounted ? <UnifiedVerifyTreeExplorer mounted={mounted} /> : <Empty>{t('a2ui.verify.unavailable')}</Empty>;
+    }
     case 'ActionBar': return <ActionBar component={component} resolve={resolve} ctx={ctx} />;
   }
+}
+
+/** Draws a layout, or what `fallback` says when the layout fails the catalog. */
+export function GoalSurfaceCanvas({ surface, ctx, fallback }: { surface: unknown; ctx: SurfaceContext; fallback: ReactNode }) {
+  // Checked here, at the last moment before anything is drawn: a layout that reaches this point
+  // from the hub, from a draft, or from a later edit gets the same answer.
+  const issues = useMemo(() => [...validateA2UISurface(surface), ...validateGoalSurfaceDataModel(ctx.data)], [surface, ctx.data]);
+  if (issues.length) return <>{fallback}</>;
+  const spec = asA2UISurface(surface);
+  return <div className="gs-canvas" data-surface-id={spec.surfaceId}>
+    <SurfaceNode id={spec.rootId} components={new Map(spec.components.map(component => [component.id, component]))} ctx={ctx} />
+  </div>;
 }

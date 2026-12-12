@@ -1,26 +1,29 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import {
+  ALLOWED_SURFACE_ACTION_IDS,
+  computeSurfaceStateHash,
   GOAL_SURFACE_STAGES,
   GoalSurfaceValidationError,
   nextGoalSurfaceStage,
   synthesizeGoalSurface,
-  validateA2UISurface,
   type A2UISurfaceSpec,
   type GoalSurfaceStage,
 } from './a2ui-goal-surface.js';
 import { HttpError } from './errors.js';
+import type { GenerationStatus, GoalSurfaceGenerator } from './goal-surface-generator.js';
 import {
   ProductLoopsService,
-  stageForCycle,
   type LoopCycle,
   type ProductLoopRecord,
 } from './product-loops.js';
 import { createStitchToolBridge } from './stitch-tool-bridge.js';
 
-export type GoalDetailLoader = (goalId: string) => Promise<unknown> | unknown;
+export type GoalDetailLoader = (goalId: string, stage?: GoalSurfaceStage) => Promise<unknown> | unknown;
 
 export interface StitchLoopRouterDeps {
   loops?: ProductLoopsService;
+  generator?: GoalSurfaceGenerator;
+  activeStreamClients?: () => number;
   goalDetailLoader?: GoalDetailLoader;
   goalDetailTimeoutMs?: number;
   readJson: (req: IncomingMessage) => Promise<any>;
@@ -32,6 +35,13 @@ interface GoalSurfaceEnvelope {
   goalId: string;
   stage: GoalSurfaceStage;
   source: 'agent_override' | 'synthesized';
+  revision: number;
+  authoredBy: string | null;
+  stateHash: string;
+  overrideStateHash: string | null;
+  reactive: boolean;
+  generation: GenerationStatus;
+  deduped?: boolean;
   surface: A2UISurfaceSpec;
   dataModel: ReturnType<ProductLoopsService['buildGoalSurfaceDataModel']>;
   loop: ProductLoopRecord | null;
@@ -44,10 +54,7 @@ interface GoalSurfaceEnvelope {
 const GOAL_PREFIX = '/api/loopx/goal-surfaces';
 const LOOP_PREFIX = '/api/loopx/stitch-loops';
 const MCP_PATH = '/api/loopx/stitch-mcp';
-const GOAL_ACTIONS = new Set([
-  'advance_stage', 'run_probe', 'select_solution', 'dismiss_cycle', 'start_build',
-  'toggle_checklist', 'refresh_reflect', 'pause_loop', 'resume_loop', 'reset_surface',
-]);
+const GOAL_ACTIONS = new Set<string>(ALLOWED_SURFACE_ACTION_IDS);
 
 const messageOf = (error: unknown) => error instanceof Error ? error.message : String(error);
 
@@ -84,19 +91,8 @@ function parseStage(raw: unknown, required = false): GoalSurfaceStage | null {
 }
 
 function requireLoopService(loops: ProductLoopsService | undefined): ProductLoopsService {
-  if (!loops) throw new HttpError(503, 'Stitch loop service is unavailable on this daemon');
+  if (!loops) throw new HttpError(503, 'Loop service is unavailable on this daemon');
   return loops;
-}
-
-function latestLoopForGoal(loops: ProductLoopsService, goalId: string): ProductLoopRecord | null {
-  const matching = loops.listLoops({ goalId });
-  matching.sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt));
-  return matching[0] ?? null;
-}
-
-function currentStageForGoal(loops: ProductLoopsService, goalId: string): GoalSurfaceStage {
-  const loop = latestLoopForGoal(loops, goalId);
-  return loops.surfaceStore.getStoredStage(goalId) ?? stageForCycle(loop?.cycle?.stage, loop?.state);
 }
 
 function requireGoalLoop(loops: ProductLoopsService, goalId: string, loopId?: unknown): ProductLoopRecord {
@@ -106,18 +102,25 @@ function requireGoalLoop(loops: ProductLoopsService, goalId: string, loopId?: un
     if (loop.goalId !== goalId) throw new HttpError(404, 'Loop is not attached to this Goal');
     return loop;
   }
-  const loop = latestLoopForGoal(loops, goalId);
-  if (!loop) throw new HttpError(409, 'No stitch loop is attached to this Goal');
+  const loop = loops.latestLoopForGoal(goalId);
+  if (!loop) throw new HttpError(409, 'No loop is attached to this Goal');
   return loop;
 }
 
-function parseGoalPath(path: string): { goalId: string; action: boolean } | null {
+interface GoalPath {
+  goalId: string;
+  action?: 'action' | 'generate';
+}
+
+function parseGoalPath(path: string): GoalPath | null {
   if (path === GOAL_PREFIX || path === `${GOAL_PREFIX}/`) throw new HttpError(404, 'goalId is required');
   if (!path.startsWith(`${GOAL_PREFIX}/`)) return null;
   const rest = path.slice(GOAL_PREFIX.length + 1);
   const parts = rest.split('/');
-  if (parts.length === 1) return { goalId: decodeSegment(parts[0], 'goalId'), action: false };
-  if (parts.length === 2 && parts[1] === 'action') return { goalId: decodeSegment(parts[0], 'goalId'), action: true };
+  if (parts.length === 1) return { goalId: decodeSegment(parts[0], 'goalId') };
+  if (parts.length === 2 && (parts[1] === 'action' || parts[1] === 'generate')) {
+    return { goalId: decodeSegment(parts[0], 'goalId'), action: parts[1] };
+  }
   throw new HttpError(404, 'Unknown goal-surface route');
 }
 
@@ -142,15 +145,20 @@ function parseStitchLoopPath(path: string): LoopPath | null {
       action: parts[3] as NonNullable<LoopPath['action']>,
     };
   }
-  throw new HttpError(404, 'Unknown stitch-loop route');
+  throw new HttpError(404, 'Unknown loop route');
 }
 
 export function createStitchLoopRouter(deps: StitchLoopRouterDeps) {
   const detailCache = new Map<string, { at: number; value: unknown }>();
+  const { generator } = deps;
+  if (generator) {
+    deps.loops?.setReactiveHook(goalId => generator.maybeGenerateReactive(goalId, deps.activeStreamClients, loadGoalDetail));
+  }
 
-  async function loadGoalDetail(goalId: string): Promise<unknown> {
+  async function loadGoalDetail(goalId: string, stage?: GoalSurfaceStage): Promise<unknown> {
     if (!deps.goalDetailLoader) return undefined;
-    const cached = detailCache.get(goalId);
+    // Review must see the latest tree revision and owner gate, including loss of Core access.
+    const cached = stage === 'review' ? undefined : detailCache.get(goalId);
     if (cached && Date.now() - cached.at < 5_000) return cached.value;
     try {
       const timeout = deps.goalDetailTimeoutMs ?? 2_500;
@@ -158,7 +166,7 @@ export function createStitchLoopRouter(deps: StitchLoopRouterDeps) {
         Promise.resolve().then(() => deps.goalDetailLoader!(goalId)),
         new Promise<undefined>(resolve => setTimeout(() => resolve(undefined), timeout).unref?.()),
       ]);
-      if (detail !== undefined) {
+      if (stage !== 'review' && detail !== undefined) {
         if (detailCache.size >= 200) detailCache.delete(detailCache.keys().next().value ?? '');
         detailCache.set(goalId, { at: Date.now(), value: detail });
       }
@@ -175,9 +183,9 @@ export function createStitchLoopRouter(deps: StitchLoopRouterDeps) {
     requestedStage?: GoalSurfaceStage | null,
     toast?: string,
   ): Promise<GoalSurfaceEnvelope> {
-    const loop = latestLoopForGoal(loops, goalId);
-    const stage = requestedStage ?? currentStageForGoal(loops, goalId);
-    const detail = await loadGoalDetail(goalId);
+    const detail = await loadGoalDetail(goalId, requestedStage ?? loops.currentSurfaceStage(goalId));
+    const loop = loops.latestLoopForGoal(goalId);
+    const stage = requestedStage ?? loops.currentSurfaceStage(goalId, loop);
     const dataModel = loops.buildGoalSurfaceDataModel(goalId, detail, stage);
     const override = loops.surfaceStore.readOverride(goalId, stage);
     const surface = override.surface ?? synthesizeGoalSurface(goalId, stage, dataModel);
@@ -186,6 +194,12 @@ export function createStitchLoopRouter(deps: StitchLoopRouterDeps) {
       goalId,
       stage,
       source: override.source,
+      revision: override.revision ?? 0,
+      authoredBy: override.authoredBy ?? null,
+      stateHash: computeSurfaceStateHash(stage, dataModel),
+      overrideStateHash: override.stateHash ?? null,
+      reactive: loops.surfaceStore.getReactiveEnabled(goalId),
+      generation: generator?.statusOf(goalId, stage, override.revision ?? 0) ?? { status: 'idle' },
       surface,
       dataModel,
       loop,
@@ -201,7 +215,7 @@ export function createStitchLoopRouter(deps: StitchLoopRouterDeps) {
     res: ServerResponse,
     url: URL,
     method: string,
-    parsed: { goalId: string; action: boolean },
+    parsed: GoalPath,
   ): Promise<void> {
     const loops = requireLoopService(deps.loops);
     const { goalId } = parsed;
@@ -215,12 +229,9 @@ export function createStitchLoopRouter(deps: StitchLoopRouterDeps) {
       if (method === 'PUT') {
         const body = await deps.readJson(req);
         if (!isObject(body)) throw new HttpError(400, 'request body must be an object');
-        const validation = validateA2UISurface(body.surface);
-        if (!validation.ok) throw new GoalSurfaceValidationError(validation.error, validation.errors);
-        const stage = parseStage(body.stage) ?? currentStageForGoal(loops, goalId);
+        const stage = parseStage(body.stage) ?? loops.currentSurfaceStage(goalId);
         const authoredBy = typeof body.authoredBy === 'string' ? body.authoredBy.slice(0, 120) : 'agent';
-        loops.surfaceStore.putOverride(goalId, stage, body.surface as A2UISurfaceSpec, authoredBy);
-        loops.surfaceStore.setStoredStage(goalId, stage);
+        loops.surfaceStore.putOverride(goalId, stage, body.surface, authoredBy, { trigger: 'inspector', activate: true });
         deps.sendJson(res, 200, await envelope(loops, goalId, stage, 'Goal surface saved'));
         return;
       }
@@ -236,13 +247,32 @@ export function createStitchLoopRouter(deps: StitchLoopRouterDeps) {
     if (method !== 'POST') throw new HttpError(405, 'method not allowed');
     const body = await deps.readJson(req);
     if (!isObject(body)) throw new HttpError(400, 'request body must be an object');
-    const actionId = body.actionId;
+    const actionId = parsed.action === 'generate' ? 'regenerate_surface' : body.actionId;
     if (typeof actionId !== 'string' || !GOAL_ACTIONS.has(actionId)) {
       throw new HttpError(400, `Unknown or disallowed actionId: ${String(actionId)}`);
     }
-    const payload = isObject(body.payload) ? body.payload : {};
+    const payload = parsed.action === 'generate' ? body : isObject(body.payload) ? body.payload : {};
     const queryStage = parseStage(url.searchParams.get('stage'));
-    const currentStage = queryStage ?? currentStageForGoal(loops, goalId);
+    if (actionId === 'regenerate_surface') {
+      const stage = parseStage(payload.stage) ?? queryStage ?? undefined;
+      const { instruction, agent, model, reactive } = payload;
+      if (instruction !== undefined && (typeof instruction !== 'string' || instruction.length > 500)) {
+        throw new HttpError(400, 'instruction must be a string of at most 500 characters');
+      }
+      if (agent !== undefined && (typeof agent !== 'string' || !agent.trim() || agent.length > 120)) {
+        throw new HttpError(400, 'Invalid agent');
+      }
+      if (model != null && (typeof model !== 'string' || !model.trim() || model.length > 200)) {
+        throw new HttpError(400, 'Invalid model');
+      }
+      if (reactive !== undefined && typeof reactive !== 'boolean') throw new HttpError(400, 'Invalid reactive flag');
+      if (!generator) throw new HttpError(409, 'no_surface_agent', { code: 'no_surface_agent' });
+      const result = await generator.generate(goalId, { stage, instruction, agent, model, reactive }, loadGoalDetail);
+      const document = await envelope(loops, goalId, result.stage, 'Goal surface generated');
+      deps.sendJson(res, 200, { ...document, deduped: result.deduped });
+      return;
+    }
+    const currentStage = queryStage ?? loops.currentSurfaceStage(goalId);
     let responseStage: GoalSurfaceStage | null = queryStage;
     let toast = 'Action completed';
 
@@ -251,7 +281,9 @@ export function createStitchLoopRouter(deps: StitchLoopRouterDeps) {
       loops.surfaceStore.setStoredStage(goalId, responseStage);
       toast = `Switched to ${responseStage}`;
     } else if (actionId === 'reset_surface') {
-      loops.surfaceStore.deleteOverride(goalId);
+      const stage = payload.stage === undefined ? undefined : parseStage(payload.stage, true)!;
+      loops.surfaceStore.deleteOverride(goalId, stage);
+      responseStage = stage ?? queryStage;
       toast = 'Synthesized surface restored';
     } else if (actionId === 'toggle_checklist') {
       const itemId = payload.itemId ?? payload.id;
@@ -397,7 +429,7 @@ export function createStitchLoopRouter(deps: StitchLoopRouterDeps) {
       deps.sendJson(res, 200, { ok: true, loop: updated, activeCycle: updated.cycle });
       return;
     }
-    throw new HttpError(404, 'Unknown stitch-loop action');
+    throw new HttpError(404, 'Unknown loop action');
   }
 
   async function handleMcp(

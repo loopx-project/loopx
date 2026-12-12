@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
+import type { GoalSurfaceChangedEvent } from '../a2ui/goal-surface';
 import type { Api, Thread } from '../api';
 import { t } from '../i18n';
 import type { GoalSection } from '../loopx/goal-navigation';
@@ -16,6 +17,7 @@ export const GOAL_PANEL_DEFAULT_WIDTH = 448;
 export interface GoalDetailPanelProps {
   token: string | undefined;
   surfaceApi?: Api;
+  surfaceEvent?: GoalSurfaceChangedEvent;
   hostId?: string | null;
   goalId: string;
   machineAvailable?: boolean;
@@ -46,6 +48,7 @@ export interface GoalDetailPanelProps {
 export function GoalDetailPanel({
   token,
   surfaceApi,
+  surfaceEvent,
   hostId = null,
   goalId,
   machineAvailable = true,
@@ -208,15 +211,17 @@ export function GoalDetailPanel({
                 key={goalId}
                 token={token}
                 surfaceApi={surfaceApi}
+                surfaceEvent={surfaceEvent}
                 hostId={hostId}
                 goalId={goalId}
                 machineAvailable={machineAvailable}
                 goal={goal}
+                attention={attention}
                 threads={threads}
                 refreshKey={refreshKey + localRevision}
                 onBrowseFiles={onBrowseFiles}
                 onOpenConversation={onOpenConversation}
-                section={section}
+                section={section ?? (!missing && !reportId ? 'overview' : null)}
                 reportId={reportId}
                 onChanged={handleChanged}
                 compactOverview={{

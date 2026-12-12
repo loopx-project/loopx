@@ -8,6 +8,7 @@ import {
   A2UI_COMPONENT_TYPES,
   A2UI_VERSION,
   ALLOWED_SURFACE_ACTION_IDS,
+  computeSurfaceStateHash,
   GoalSurfaceStore,
   GoalSurfaceValidationError,
   GOAL_SURFACE_STAGES,
@@ -20,8 +21,10 @@ import {
   type GoalSurfaceDataModel,
   type GoalSurfaceStage,
 } from '../src/a2ui-goal-surface.js';
+import { ProductLoopsService } from '../src/product-loops.js';
 
 const scratch = mkdtempSync(join(tmpdir(), 'loopx-a2ui-test-'));
+const loops = new ProductLoopsService({ dataDir: scratch });
 after(() => rmSync(scratch, { recursive: true, force: true }));
 
 const dataModel: GoalSurfaceDataModel = {
@@ -76,19 +79,168 @@ function assertRejected(label: string, surface: unknown): void {
   if (!result.ok) assert.ok(result.errors.length > 0, `${label}: error details required`);
 }
 
-test('contract has exactly 15 components, 10 actions, and four stages', () => {
-  assert.equal(A2UI_COMPONENT_TYPES.length, 15);
+test('contract has exactly 17 components, 11 actions, and four stages', () => {
+  assert.equal(A2UI_COMPONENT_TYPES.length, 17);
   assert.deepEqual([...A2UI_COMPONENT_TYPES], [
     'Stack', 'Grid', 'Section', 'StatusBanner', 'MetricCard', 'TrendChart', 'EvidenceList',
     'SolutionCompare', 'VisualBeforeAfter', 'DiffPreview', 'Checklist', 'DataTable',
-    'HypothesisTree', 'MemoryList', 'ActionBar',
+    'HypothesisTree', 'MemoryList', 'AcceptanceTreeCard', 'VerifyTreeExplorer', 'ActionBar',
   ]);
-  assert.equal(ALLOWED_SURFACE_ACTION_IDS.length, 10);
+  assert.equal(ALLOWED_SURFACE_ACTION_IDS.length, 11);
+  assert.ok(ALLOWED_SURFACE_ACTION_IDS.includes('regenerate_surface'));
   assert.equal(GOAL_SURFACE_STAGES.length, 4);
   assert.ok(!ALLOWED_SURFACE_ACTION_IDS.includes('merge_pr' as any));
   assert.ok(!ALLOWED_SURFACE_ACTION_IDS.includes('auto_merge' as any));
   assert.equal(nextGoalSurfaceStage('explore'), 'decide');
   assert.equal(nextGoalSurfaceStage('watch'), 'explore');
+});
+
+test('catalog validates top-level and props fields as the renderer does', () => {
+  for (const wrapped of [false, true]) {
+    const one = (type: string, fields: object) => ({
+      version: A2UI_VERSION, rootId: 'r', components: [{ id: 'r', type, ...(wrapped ? { props: fields } : fields) }],
+    });
+    const action = { actionId: 'regenerate_surface', style: 'positive' };
+    const title = { $bind: '/goal/title' };
+    assertRejected('action style', one('ActionBar', { actions: [{ ...action, style: 'danger' }] }));
+    assertRejected('misplaced action', one('Stack', { actions: [action] }));
+    assertRejected('title required', one('StatusBanner', {}));
+    assertRejected('title shape', one('StatusBanner', { title: 42 }));
+    for (const columns of [4, 0, '2', null]) assertRejected('grid columns', one('Grid', { columns }));
+    assertRejected('unknown object', one('Section', { extra: { text: 'oops' } }));
+    assertRejected('unknown array', one('MetricCard', { extra: [] }));
+    for (const valid of [one('ActionBar', { actions: [action] }), one('StatusBanner', { title }),
+      one('Grid', { columns: 3 }), one('Section', { extra: title }), one('TrendChart', { points: [1, null] })]) {
+      assert.equal(validateA2UISurface(valid).ok, true);
+    }
+  }
+});
+
+test('both catalogs require the exact read-only tree bindings, including in props', async () => {
+  const web = await import('../../web/src/a2ui/goal-surface.js');
+  assert.deepEqual(A2UI_COMPONENT_TYPES, web.A2UI_COMPONENT_TYPES);
+  assert.deepEqual(ALLOWED_SURFACE_ACTION_IDS, web.ALLOWED_SURFACE_ACTION_IDS);
+  for (const [type, key, path] of [
+    ['AcceptanceTreeCard', 'tree', '/acceptanceTree'], ['VerifyTreeExplorer', 'mounted', '/mountedVerifyTree'],
+  ]) {
+    const fields = { [key]: { $bind: path } };
+    const check = (props: object, valid: boolean) => {
+      const spec = { version: A2UI_VERSION, rootId: 'r', components: [{ id: 'r', type, ...props }] };
+      assert.equal(validateA2UISurface(spec).ok, valid, JSON.stringify(props));
+      assert.equal(web.validateA2UISurface(spec).length === 0, valid, JSON.stringify(props));
+    };
+    for (const wrapped of [false, true]) {
+      const wrap = (value: object) => wrapped ? { props: value } : value;
+      check(wrap(fields), true);
+      check(wrap({ ...fields, compact: false }), type === 'AcceptanceTreeCard');
+      for (const bad of [{}, { [key]: null }, { [key]: { gates: [] } }, { [key]: { $bind: '/goal' } },
+        { [key]: { $bind: path, extra: true } }, { ...fields, writable: true }, { ...fields, actions: [] },
+        { ...fields, compact: 'yes' }, { ...fields, compact: { $bind: '/goal' } }, { ...fields, onRunTree: 'run-tree' },
+        { ...fields, children: [] }, { ...fields, unknown: { $bind: path } }]) check(wrap(bad), false);
+    }
+    check({ ...fields, props: { [key]: { $bind: '/goal' } } }, false);
+    check({ ...fields, props: { onBindMountedPacks: true } }, false);
+  }
+});
+
+test('review binds bounded Core trees and hashes structural changes independently of live samples', () => {
+  const raw = {
+    goal_acceptance_contract: { acceptance_tree: {
+      schema_version: 'loopx_goal_acceptance_tree_v0', revision: 3, milestone_status: 'held',
+      gates: Array.from({ length: 70 }, (_, i) => ({ id: 'g' + i, verdict: i === 69 ? 'failed' : 'passed' })),
+      metrics: Array.from({ length: 10 }, (_, i) => ({ id: 'm' + i, history: Array.from({ length: 90 }, (_, value) => ({ value })) })),
+      pending_owner_gate: { gate_id: 'gate', reason: 'Review' },
+    } },
+    mounted_verify_tree: { schema_version: 'mounted_verify_tree_explorer_v0', total_external_packs: 18,
+      total_external_suites: 3600, unbound_external_pack_ids: Array.from({ length: 18 }, (_, i) => 'p' + i),
+      external_packs: Array.from({ length: 18 }, (_, i) => ({ pack_id: 'p' + i,
+        suites: Array.from({ length: 200 }, (_, j) => ({ id: 's' + j, path: 'suite/' + j })) })) },
+  };
+  const model = loops.buildGoalSurfaceDataModel('g', raw, 'review');
+  const tree = model.acceptanceTree!;
+  const mounted = model.mountedVerifyTree!;
+  assert.equal(tree.gates.length, 64);
+  assert.equal(tree.gates[0].id, 'g69');
+  assert.equal(tree.metrics.length, 8);
+  assert.equal(tree.metrics[0].history.length, 64);
+  assert.equal(tree.metrics[0].history.at(-1)?.value, 89);
+  assert.equal(mounted.externalPacks.length, 16);
+  assert.equal(mounted.externalPacks[0].suites.length, 128);
+  assert.equal(mounted.totalExternalPacks, 18);
+  assert.equal(mounted.totalExternalSuites, 3600);
+  assert.equal(mounted.unboundExternalPackIds.length, 16);
+  const review = synthesizeGoalSurface('g', 'review', model);
+  assert.equal(validateA2UISurface(review).ok, true);
+  assert.deepEqual(review.components.filter(c => c.type.includes('Tree')), [
+    { id: 'acceptance', type: 'AcceptanceTreeCard', tree: { $bind: '/acceptanceTree' } },
+    { id: 'verify', type: 'VerifyTreeExplorer', mounted: { $bind: '/mountedVerifyTree' } },
+  ]);
+  for (const stage of ['explore', 'decide', 'watch'] as const) {
+    assert.equal(synthesizeGoalSurface('g', stage, model).components.some(c => c.type === 'AcceptanceTreeCard' || c.type === 'VerifyTreeExplorer'), false);
+  }
+  const hash = computeSurfaceStateHash('review', model);
+  for (const change of [{ revision: 4 }, { milestoneStatus: 'passed' }, { pendingOwnerGate: null },
+    { pendingOwnerGate: { ...tree.pendingOwnerGate!, gateId: 'another' } }]) {
+    assert.notEqual(computeSurfaceStateHash('review', { ...model, acceptanceTree: { ...tree, ...change } }), hash);
+  }
+  assert.notEqual(computeSurfaceStateHash('review', { ...model, mountedVerifyTree: { ...mounted, totalExternalPacks: 19 } }), hash);
+  tree.metrics[0].history[0].value++;
+  assert.equal(computeSurfaceStateHash('review', model), hash);
+});
+
+test('review can show either tree alone and ignores a foreign nested contract', () => {
+  const tree = { schema_version: 'loopx_goal_acceptance_tree_v0', revision: 1, goal_id: 'g' };
+  const mounted = { schema_version: 'mounted_verify_tree_explorer_v0', public_pack: { pack_id: 'core' } };
+  const types = (input: object) => {
+    const model = loops.buildGoalSurfaceDataModel('g', input, 'review');
+    return synthesizeGoalSurface('g', 'review', model).components.filter(c => c.type.includes('Tree')).map(c => c.type);
+  };
+  assert.deepEqual(types({ goal_acceptance_contract: { acceptance_tree: tree } }), ['AcceptanceTreeCard']);
+  assert.deepEqual(types({ goal_acceptance_contract: { acceptance_tree: { ...tree, goal_id: 'foreign' } },
+    mounted_verify_tree: mounted }), ['VerifyTreeExplorer']);
+  assert.deepEqual(types({ goal_acceptance_contract: { acceptance_tree: {} }, mounted_verify_tree: {} }), []);
+});
+
+test('state hash tracks layout decisions and ignores bound readings, history and timestamps', () => {
+  const hash = computeSurfaceStateHash('explore', dataModel);
+  assert.match(hash, /^[0-9a-f]{16}$/);
+  const tick = structuredClone(dataModel);
+  Object.assign(tick.metric, { current: 19, history: [1, 2, 3], delta: '+18', observedAt: 'later' });
+  tick.goal.sinceDelta = 'just now';
+  tick.secondaryMetric!.current = 0;
+  tick.evidence[0].observedAt = 'now';
+  assert.equal(computeSurfaceStateHash('explore', tick), hash);
+  assert.notEqual(computeSurfaceStateHash('review', tick), hash);
+  for (const change of [
+    { evidence: [{ ...dataModel.evidence[0], severity: 'medium' as const }] }, { solutions: [] },
+    { selectedSolutionId: null }, { visual: undefined }, { pr: undefined }, { table: undefined },
+    { secondaryMetric: undefined }, { hypotheses: [] }, { memory: [] }, { checklist: [] },
+    { loop: { ...dataModel.loop!, cycleStage: 'building' } },
+  ]) assert.notEqual(computeSurfaceStateHash('explore', { ...dataModel, ...change }), hash);
+});
+
+test('override revisions survive restart and reset, notifications follow successful writes only', () => {
+  const dir = join(scratch, 'revisions');
+  const store = new GoalSurfaceStore(dir);
+  const events: string[] = [];
+  const off = store.subscribe(event => events.push(event.status));
+  const first = store.putOverride('g', 'watch', baseSurface());
+  assert.equal(first.revision, 1);
+  assert.throws(() => store.putOverride('g', 'watch', { ...baseSurface(), rootId: 'missing' }));
+  assert.equal(store.getReactiveEnabled('g'), false);
+  store.setReactiveEnabled('g', true);
+  store.setStoredStage('g', 'watch');
+  store.setChecklistItem('g', 'one', true);
+  store.deleteOverride('g', 'watch');
+  off();
+  store.setChecklistItem('g', 'one', false);
+  assert.deepEqual(events, ['ready', 'ready', 'ready', 'reset']);
+  const reloaded = new GoalSurfaceStore(dir);
+  assert.equal(reloaded.getReactiveEnabled('g'), true);
+  assert.equal(reloaded.getReactiveEnabled('other'), false);
+  assert.equal(reloaded.putOverride('g', 'watch', baseSurface()).revision, 2);
+  assert.equal(reloaded.putOverride('g', 'watch', baseSurface()).revision, 3);
+  assert.equal(reloaded.readOverride('g', 'watch').revision, 3);
 });
 
 test('every synthesized stage validates and every binding resolves against the DataModel', () => {
