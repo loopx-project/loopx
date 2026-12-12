@@ -30,7 +30,6 @@ export interface LeaseConflictDiagnosticsInput {
   provider_revision?: string | null;
   now: Date;
   actor_agent_id?: string | null;
-  planning_intent?: JsonObject;
   recovery?: JsonObject;
   lifecycle_operation?: "renew" | "transfer" | "release";
   owner?: string | null;
@@ -175,30 +174,14 @@ function buildNextActionCommand(
   if (foreignActiveHolder) {
     return inspectLease();
   }
-  if (reason_code === "version_mismatch" ||
+  // A transition missing user input cannot be rebuilt with the original proof.
+  if (reason_code === "update_lease_status_transition_unsupported" ||
+      reason_code === "version_mismatch" ||
       reason_code === "version_required" ||
       reason_code === "lease_cas_mismatch" ||
       reason_code === "blocked_lifecycle_active_lease" ||
       reason_code === "deferred_resume_active_lease") {
     return inspectLease();
-  }
-  if (reason_code === "update_lease_status_transition_unsupported") {
-    const intent = input.planning_intent ?? {};
-    if (todo?.status === "open" && intent.status === "deferred") {
-      const args = ["loopx", "todo", "update", "--goal-id", goal_id, "--todo-id", todo_id];
-      if (input.actor_agent_id) args.push("--agent-id", input.actor_agent_id);
-      args.push("--status", "deferred",
-        "--reason", nonEmptyString(intent.reason) ?? "<reason>",
-        "--resume-when", nonEmptyString(intent.resume_when) ?? "<resume-when>");
-      return shellJoin(args);
-    }
-    if (todo?.status === "open" && intent.status === "blocked") {
-      const args = ["loopx", "todo", "update", "--goal-id", goal_id, "--todo-id", todo_id];
-      if (input.actor_agent_id) args.push("--agent-id", input.actor_agent_id);
-      args.push("--status", "blocked", "--reason", nonEmptyString(intent.reason) ?? "<reason>");
-      return shellJoin(args);
-    }
-    return listTodo();
   }
   if ((reason_code === "lease_fence_required" || reason_code === "handoff_mode_requires_lease") &&
       input.recovery?.action === "claim_task" && input.actor_agent_id) {

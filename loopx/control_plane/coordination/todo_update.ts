@@ -244,7 +244,6 @@ export async function executeCoordinationTodoUpdate(
         provider_revision: head.provider_revision,
         now: input.now,
         actor_agent_id: input.actor_agent_id,
-        planning_intent: input.planning_intent,
       }),
     };
   }
@@ -269,7 +268,6 @@ export async function executeCoordinationTodoUpdate(
             provider_revision: head.provider_revision,
             now: input.now,
             actor_agent_id: input.actor_agent_id,
-            planning_intent: input.planning_intent,
           }),
         };
       }
@@ -289,7 +287,6 @@ export async function executeCoordinationTodoUpdate(
           provider_revision: head.provider_revision,
           now: input.now,
           actor_agent_id: input.actor_agent_id,
-          planning_intent: input.planning_intent,
           recovery,
         }),
       };
@@ -311,7 +308,6 @@ export async function executeCoordinationTodoUpdate(
         provider_revision: head.provider_revision,
         now: input.now,
         actor_agent_id: input.actor_agent_id,
-        planning_intent: input.planning_intent,
         recovery: rejected.recovery,
       }),
     };
@@ -488,7 +484,6 @@ export async function executeCoordinationTodoUpdate(
         provider_revision: latestRevision,
         now: input.now,
         actor_agent_id: input.actor_agent_id,
-        planning_intent: input.planning_intent,
       }),
     };
   };

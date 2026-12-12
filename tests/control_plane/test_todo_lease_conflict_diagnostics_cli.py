@@ -197,7 +197,7 @@ def test_cli_positive_same_owner_and_negative_foreign_and_stale_cas_diagnostics(
     assert readback is not None
     assert stale_todo_cas["provider_revision"] == readback["provider_revision"]
 
-    # 4. Negative (leased status transition missing --reason): returns actionable one-step next_action_command
+    # A rejected transition cannot be replayed against a new grant to the same actor.
     missing_reason = cli(
         "todo", "update", "--goal-id", "goal-a", "--todo-id", todo_id,
         "--agent-id", "agent-a", "--status", "deferred",
@@ -207,8 +207,25 @@ def test_cli_positive_same_owner_and_negative_foreign_and_stale_cas_diagnostics(
     )
     assert missing_reason["error_code"] == "update_lease_status_transition_unsupported"
     assert missing_reason["lease_version"] == 3
-    assert "--status deferred" in missing_reason["next_action_command"]
-    assert "--reason" in missing_reason["next_action_command"]
+    released = cli(
+        "task-lease", "release", "--goal-id", "goal-a", "--todo-id", todo_id,
+        "--owner", "agent-a", "--idempotency-key", "exec-key-2", "--expected-version", "3",
+    )
+    assert released["lease"]["status"] == "released"
+    replacement = cli(
+        "task-lease", "acquire", "--goal-id", "goal-a", "--todo-id", todo_id,
+        "--owner", "agent-a", "--idempotency-key", "exec-key-3", "--expected-version", "3",
+    )
+    assert replacement["lease"]["version"] == 4
+    before = cli("todo", "list", "--goal-id", "goal-a", "--todo-id", todo_id)
+    checked = run_next_action(missing_reason["next_action_command"])
+    assert checked["lease"]["version"] == 4
+    current = cli("task-lease", "inspect", "--goal-id", "goal-a", "--todo-id", todo_id)
+    assert current["lease"] == checked["lease"]
+    assert current["lease"]["status"] == "active"
+    after = cli("todo", "list", "--goal-id", "goal-a", "--todo-id", todo_id)
+    assert after["todo"]["status"] == "open"
+    assert after["authority_read"]["provider_revision"] == before["authority_read"]["provider_revision"]
 
 
 @pytest.mark.skipif(

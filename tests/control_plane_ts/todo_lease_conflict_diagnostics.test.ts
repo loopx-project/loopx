@@ -276,8 +276,7 @@ for (const provider of ["file", "sqlite"] as const) {
     assert.equal(statusUnsupported.lease_owner, "agent-a");
     assert.equal(statusUnsupported.lease_version, 4);
     assert.equal(statusUnsupported.provider_revision, head.provider_revision);
-    assert.ok(String(statusUnsupported.next_action_command).includes("--status deferred"));
-    assert.ok(String(statusUnsupported.next_action_command).includes("--reason"));
+    assert.match(String(statusUnsupported.next_action_command), /^loopx task-lease inspect /);
   });
 
   providerTest(`${provider}: stale scoped task-lease acquire preserves scopes/worktree/ttl or falls back to inspect when bound worktree path is unavailable`, async t => {
