@@ -19,6 +19,7 @@ import pytest
 
 from loopx.cli import main as cli_main
 from loopx.control_plane.effect_runtime import effect_runtime_result
+from loopx.cli_commands.host_bound_capability import argv_digest
 from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime
 from tests.test_loopx_turn_driver import _write_live_fixture
 
@@ -86,6 +87,49 @@ json.dump(o, sys.stdout)
 """
 
 
+def _install_launcher(
+    project: Path,
+    *,
+    echo_readback: bool,
+    require_bound: bool = True,
+    wrong_readback: bool = False,
+    declare: bool = True,
+    declared_digest_argv: list[str] | None = None,
+    declared_max_tokens: int = 1000,
+) -> list[str]:
+    """Ship a real launcher file plus the capability it declares beside it.
+
+    A hard bound is bound to the exact argparse argv, so a synthetic inline
+    ``python -c`` Host can never carry one; the fixture writes an executable
+    launcher and the JSON declaration its distribution would ship.
+    """
+    script = project / "host-launcher"
+    script.write_text(
+        f"#!{sys.executable}\n" + _host_script(
+            echo_readback=echo_readback, require_bound=require_bound,
+            wrong_readback=wrong_readback,
+        ),
+        encoding="utf-8",
+    )
+    script.chmod(0o755)
+    argv = [str(script)]
+    if declare:
+        declaration = script.with_name(script.name + ".loopx-host-bound.json")
+        declaration.write_text(
+            json.dumps({
+                "schema_version": "loopx_host_bound_capability_v0",
+                "launcher": str(script.resolve()),
+                "argv_digest": argv_digest(declared_digest_argv or argv),
+                "hard_bound": [
+                    {"unit": "tokens", "max_amount": declared_max_tokens},
+                ],
+                "readback_field": "spend_launch_bound_readback",
+            }),
+            encoding="utf-8",
+        )
+    return argv
+
+
 def _run_once(
     *,
     registry: Path,
@@ -96,7 +140,13 @@ def _run_once(
     echo_readback: bool = True,
     require_bound: bool = True,
     wrong_readback: bool = False,
+    host_argv: list[str] | None = None,
 ) -> tuple[int, dict]:
+    if host_argv is None:
+        host_argv = _install_launcher(
+            project, echo_readback=echo_readback,
+            require_bound=require_bound, wrong_readback=wrong_readback,
+        )
     args = [
         "--registry", str(registry),
         "--runtime-root", str(runtime),
@@ -109,10 +159,7 @@ def _run_once(
         "--project", str(project),
         "--host-adapter-request-schema", "loopx_turn_host_request_v1",
         "--host-command-json",
-        json.dumps([sys.executable, "-c", _host_script(
-            echo_readback=echo_readback, require_bound=require_bound,
-            wrong_readback=wrong_readback,
-        )]),
+        json.dumps(host_argv),
         "--validation-command-json", json.dumps([sys.executable, "-c", VALIDATION_SCRIPT]),
         "--spend-ceiling-guard",
         "--no-global-sync",
@@ -168,6 +215,116 @@ def test_hard_ceiling_refuses_an_operator_estimate_before_launch(
         "scheduler_acknowledged": False,
     }
     assert not capture.exists()
+    assert _reservations(runtime) == []
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_hard_ceiling_refuses_a_host_without_a_capability_declaration(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str,
+) -> None:
+    if provider == "sqlite":
+        isolate_sqlite_runtime(tmp_path, monkeypatch)
+    project, runtime, registry = _write_live_fixture(tmp_path, provider=provider)
+    _configure_rule(runtime, mode="hard")
+    capture = project / "host-request.json"
+    host_argv = _install_launcher(
+        project, echo_readback=True, require_bound=False, declare=False,
+    )
+
+    code, payload = _run_once(
+        registry=registry, runtime=runtime, project=project,
+        capture=capture, host_argv=host_argv,
+        extra=["--host-hard-token-budget", "100"],
+    )
+
+    assert code == 1, payload
+    assert payload["status"] == "spend_ceiling_unavailable"
+    assert payload["spend_ceiling"]["reason_code"] == "spend_launch_bound_unavailable"
+    assert not capture.exists()
+    assert not (project / "fixture-artifact.txt").exists()
+    assert _reservations(runtime) == []
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_hard_ceiling_refuses_a_declaration_for_another_command(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str,
+) -> None:
+    if provider == "sqlite":
+        isolate_sqlite_runtime(tmp_path, monkeypatch)
+    project, runtime, registry = _write_live_fixture(tmp_path, provider=provider)
+    _configure_rule(runtime, mode="hard")
+    capture = project / "host-request.json"
+    host_argv = _install_launcher(
+        project, echo_readback=True,
+        declared_digest_argv=["host-launcher", "--other-command"],
+    )
+
+    code, payload = _run_once(
+        registry=registry, runtime=runtime, project=project,
+        capture=capture, host_argv=host_argv,
+        extra=["--host-hard-token-budget", "100"],
+    )
+
+    assert code == 1, payload
+    assert payload["status"] == "spend_ceiling_unavailable"
+    assert payload["spend_ceiling"]["reason_code"] == "spend_launch_bound_unavailable"
+    assert not capture.exists()
+    assert not (project / "fixture-artifact.txt").exists()
+    assert _reservations(runtime) == []
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_hard_ceiling_refuses_a_request_above_the_declared_ceiling(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str,
+) -> None:
+    if provider == "sqlite":
+        isolate_sqlite_runtime(tmp_path, monkeypatch)
+    project, runtime, registry = _write_live_fixture(tmp_path, provider=provider)
+    _configure_rule(runtime, mode="hard")
+    capture = project / "host-request.json"
+    host_argv = _install_launcher(
+        project, echo_readback=True, declared_max_tokens=50,
+    )
+
+    code, payload = _run_once(
+        registry=registry, runtime=runtime, project=project,
+        capture=capture, host_argv=host_argv,
+        extra=["--host-hard-token-budget", "100"],
+    )
+
+    assert code == 1, payload
+    assert payload["status"] == "spend_ceiling_unavailable"
+    assert payload["spend_ceiling"]["reason_code"] == "spend_launch_bound_unavailable"
+    assert not capture.exists()
+    assert not (project / "fixture-artifact.txt").exists()
+    assert _reservations(runtime) == []
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_hard_ceiling_refuses_an_inline_host_command(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str,
+) -> None:
+    if provider == "sqlite":
+        isolate_sqlite_runtime(tmp_path, monkeypatch)
+    project, runtime, registry = _write_live_fixture(tmp_path, provider=provider)
+    _configure_rule(runtime, mode="hard")
+    capture = project / "host-request.json"
+    inline_argv = [
+        sys.executable, "-c",
+        _host_script(echo_readback=True),
+    ]
+
+    code, payload = _run_once(
+        registry=registry, runtime=runtime, project=project,
+        capture=capture, host_argv=inline_argv,
+        extra=["--host-hard-token-budget", "100"],
+    )
+
+    assert code == 1, payload
+    assert payload["status"] == "spend_ceiling_unavailable"
+    assert payload["spend_ceiling"]["reason_code"] == "spend_launch_bound_unavailable"
+    assert not capture.exists()
+    assert not (project / "fixture-artifact.txt").exists()
     assert _reservations(runtime) == []
 
 

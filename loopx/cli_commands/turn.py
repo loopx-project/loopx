@@ -881,7 +881,35 @@ def _handle_turn_command_scoped(
                 )
 
                 try:
-                    launch_bound = host_launch_bound_from_args(args, spend_turn_instance_id)
+                    # The bound must be carried by the exact command this
+                    # Turn launches, so take the same normalized argv the
+                    # execution path will use before any admission write.
+                    spend_host_argv: list[str] | None = None
+                    spend_project = Path(args.project).expanduser().resolve()
+                    if args.host == "generic-cli":
+                        from .turn_host_request import prepare_turn_host_arguments
+                        from ..control_plane.turn_driver.command_validation import (
+                            build_loopx_turn_command_validator,
+                            normalize_host_argv,
+                        )
+
+                        _, spend_raw_argv, _ = prepare_turn_host_arguments(
+                            args,
+                            native_host_runner=None,
+                            native_session_binding_resolver=None,
+                            native_task_validator=None,
+                            validator_builder=build_loopx_turn_command_validator,
+                        )
+                        spend_host_argv = (
+                            normalize_host_argv(spend_raw_argv)
+                            if spend_raw_argv is not None else None
+                        )
+                    launch_bound = host_launch_bound_from_args(
+                        args,
+                        spend_turn_instance_id,
+                        host_argv=spend_host_argv,
+                        project_root=spend_project,
+                    )
                     spend_admission = admit_turn_spend(
                         runtime_root=runtime_root,
                         goal_id=args.goal_id,
@@ -895,10 +923,19 @@ def _handle_turn_command_scoped(
                         # request it sends; admission holds against the same one.
                         payload["spend_launch_bound"] = dict(launch_bound)
                 except (OSError, ValueError, RuntimeError) as exc:
+                    from .host_bound_capability import (
+                        HostBoundCapabilityUnavailable,
+                    )
+
+                    spend_error: dict[str, Any] = {"error": str(exc)}
+                    if isinstance(exc, HostBoundCapabilityUnavailable):
+                        # The typed reason the quota owner uses for a hard
+                        # rule without a proof the selected Host can apply it.
+                        spend_error["reason_code"] = "spend_launch_bound_unavailable"
                     payload.update(
                         mode="run_once", status="spend_ceiling_unavailable",
                         execute=bool(args.execute), executed=False,
-                        spend_ceiling={"error": str(exc)},
+                        spend_ceiling=spend_error,
                     )
                     from ..capabilities.turn_start import attach_turn_start_effects
 
