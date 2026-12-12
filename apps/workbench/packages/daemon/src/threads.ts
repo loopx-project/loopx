@@ -3877,30 +3877,40 @@ export class ThreadManager {
     this.getThread(threadId);
     if (!opts.keepQueue) await this.coordination?.beforeStop(threadId);
     opts.authorize?.();
-    const mentions = opts.keepQueue ? [] : (this.queues.get(threadId) ?? []).flatMap(q => q.mentions ?? []);
-    const dropped = opts.keepQueue ? [] : (this.queues.get(threadId) ?? []).map((q) => q.displayText ?? q.text).filter(Boolean);
+    const waiting = opts.keepQueue ? [] : this.queues.get(threadId) ?? [];
     if (!opts.keepQueue) {
       const keys = this.store.routerSignals.waiting(threadId);
       if (keys.length) this.store.transaction(() => this.store.routerSignals.withdraw(keys, threadId, this.getThread(threadId).cwd));
-      for (const item of this.queues.get(threadId) ?? []) {
+      for (const item of waiting) {
         if (item[subscribedSignal]) this.store.stopQueuedWorkerSignal(item[subscribedSignal], 'withdrawn');
       }
     }
     // Transfer ownership to Stop before publishing an empty queue. A native
     // host may have settled while Workbench is still collecting usage.
-    const stopped = this.stopTurn(threadId, !opts.keepQueue);
-    if (!opts.keepQueue && this.queues.has(threadId)) this.setQueue(threadId, []);
-    await stopped;
+    const stopped = this.stopTurn(threadId, !opts.keepQueue && (this.running.has(threadId) || waiting.length > 0));
+    if (waiting.length) this.setQueue(threadId, []);
+    try {
+      await stopped;
+    } catch (error) {
+      // The caller cannot receive a draft from a failed request. Restore
+      // unacknowledged messages for manual recovery, never withdrawn signals.
+      for (const item of [...waiting].reverse()) {
+        if (!item[subscribedSignal] && !item.routerSignalKeys?.length) this.restoreQueueError(threadId, item, error);
+      }
+      throw error;
+    }
+    const mentions = waiting.flatMap(q => q.mentions ?? []);
+    const dropped = waiting.map(q => q.displayText ?? q.text).filter(Boolean);
     return { dropped, ...(mentions.length ? { mentions } : {}) };
   }
 
-  private async stopTurn(threadId: string, explicit = false): Promise<void> {
+  private async stopTurn(threadId: string, stopContinuation = false): Promise<void> {
     const run = this.running.get(threadId);
     if (run) run.cancelRequested = true;
     this.inputs.cancel(threadId, undefined, true);
     this.cancelApprovals(threadId);
     const session = this.sessions.get(threadId);
-    if (session) await session.cancel({ stopContinuation: explicit && !!run });
+    if (session) await session.cancel({ stopContinuation });
   }
 
   private approvalTurnIsCurrent(threadId: string, turnId: string): boolean {

@@ -574,6 +574,7 @@ class PiSession implements AgentSession {
   private queuedInput = false;
   private markerPresent = false;
   private stopping?: Promise<void>;
+  private pauseUnconfirmed = false;
 
   setQueuedInput(pending: boolean): void {
     this.queuedInput = pending;
@@ -581,7 +582,7 @@ class PiSession implements AgentSession {
   }
 
   private syncQueueMarker(): void {
-    const pending = !this.exited && (this.queuedInput || !!this.stopping);
+    const pending = !this.exited && (this.queuedInput || !!this.stopping || this.pauseUnconfirmed);
     if (!this.queueMarker || this.markerPresent === pending) return;
     try {
       if (pending) writeFileSync(this.queueMarker, '', { flag: 'wx', mode: 0o600 });
@@ -897,9 +898,17 @@ class PiSession implements AgentSession {
   async controlGoal(action: GoalControl): Promise<string> {
     if (action === 'show') return goalSummary(await this.goalState());
     const command = action === 'pause' ? '/loopx pause' : '/loopx stop';
-    await this.request('prompt', { message: command });
+    const reply = await this.request('prompt', { message: command });
+    this.confirmControl(command, reply);
     await this.refreshAndPushGoal();
     return action === 'pause' ? '目标自动续跑已暂停。' : '已停止当前目标循环。';
+  }
+
+  private confirmControl(message: string, reply: { disposition?: string } | undefined): void {
+    if (this.pauseUnconfirmed && reply?.disposition === 'handled' && /^\/loopx (pause|stop|resume)$/.test(message.trim())) {
+      this.pauseUnconfirmed = false;
+      this.syncQueueMarker();
+    }
   }
 
   private async nativeImages(): Promise<boolean> {
@@ -967,12 +976,13 @@ class PiSession implements AgentSession {
       }
       turn.submitted = true;
       hooks.emit({ type: 'turn.phase', data: { phase: 'prompt_sent' } });
-      await this.request('prompt', {
+      const reply = await this.request('prompt', {
         ...this.promptContent(message, input.images, native),
         // Pi can start an extension-driven run between the hub's idle check
         // and this RPC. Let Pi enqueue the message atomically in that case.
         streamingBehavior: 'followUp',
       });
+      this.confirmControl(message, reply);
       if (!effectiveText.trimStart().startsWith('/')) this.clearPlanInstruction = false;
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -1021,8 +1031,15 @@ class PiSession implements AgentSession {
     if (!options?.stopContinuation || !this.queueMarker) return this.abortTurn();
     this.stopping = this.stopContinuation();
     this.syncQueueMarker();
-    try { await this.stopping; }
-    finally {
+    try {
+      await this.stopping;
+      this.pauseUnconfirmed = false;
+    } catch (error) {
+      // A failed RPC is not permission to resume. The next explicit goal
+      // control or Stop can retry without discarding the original session.
+      this.pauseUnconfirmed = true;
+      throw error;
+    } finally {
       this.stopping = undefined;
       this.syncQueueMarker();
     }
@@ -1034,11 +1051,11 @@ class PiSession implements AgentSession {
     // there is nothing to abort. Keep the queue fence until the extension
     // has acknowledged pause. Never send a slash prompt to an unbound Pi.
     if (this.exited || (await this.goalState())?.status !== 'active') return;
-    const data = await this.request('get_commands', {}).catch(() => null);
-    if (Array.isArray(data?.commands)
-      && data.commands.some((c: { name: string; source: string }) => c?.name === 'loopx' && c.source === 'extension')) {
-      await this.controlGoal('pause');
-    }
+    const data = await this.request('get_commands', {});
+    if (!Array.isArray(data?.commands)) throw new Error('Pi did not report its commands');
+    if (!data.commands.some((c: { name: string; source: string }) => c?.name === 'loopx' && c.source === 'extension')) return;
+    await this.controlGoal('pause');
+    if ((await this.goalState())?.status === 'active') throw new Error('Pi did not confirm the pause');
   }
 
   private async abortTurn(): Promise<void> {

@@ -471,12 +471,14 @@ test('Pi sees pending input until the final queue item is withdrawn or delivered
   }
 });
 
-for (const { source, keepQueue } of [
+for (const { source, keepQueue, reject = '' } of [
   { source: 'extension', keepQueue: false },
   { source: 'prompt', keepQueue: false },
   { source: 'extension', keepQueue: true },
+  { source: 'extension', keepQueue: false, reject: 'catalog' },
+  { source: 'extension', keepQueue: false, reject: 'pause' },
 ]) {
-  test(`Pi settlement with ${source} and ${keepQueue ? 'keepQueue' : 'Stop'}`, { timeout: 10_000 }, async () => {
+  test(`Pi settlement with ${source} and ${keepQueue ? 'keepQueue' : 'Stop'}${reject && ' after rejected ' + reject}`, { timeout: 10_000 }, async () => {
     const dir = mkdtempSync(join(tmpdir(), 'pi-stop-'));
     const log = join(dir, 'stats');
     const sessionFile = join(dir, 'session.jsonl');
@@ -487,7 +489,7 @@ for (const { source, keepQueue } of [
     const store = new Store(dir);
     const adapter = new PiRpcAdapter([process.execPath, fixture], {
       LOOPX_PI_STATE_DIR: dir, FAKE_PI_SESSION_FILE: sessionFile, FAKE_PI_BRIDGE_FILE: bridge,
-      FAKE_PI_QUEUE_LOG: log, FAKE_PI_LOOPX_SOURCE: source,
+      FAKE_PI_QUEUE_LOG: log, FAKE_PI_LOOPX_SOURCE: source, FAKE_PI_REJECT_STOP: reject,
     });
     const manager = new ThreadManager(store, new Map([['pi', adapter]]), [dir], new AttachmentStore(dir));
     try {
@@ -495,9 +497,22 @@ for (const { source, keepQueue } of [
       await manager.startTurn(id, { text: 'first' });
       await waitUntil(() => existsSync(log + '1'), 'waiting on stats after agent_settled');
       const marker = readFileSync(log + '1', 'utf8');
-      await manager.startTurn(id, { text: 'queued', queue: true, fromUser: true });
+      const queued = await manager.startTurn(id, { text: 'queued', queue: true, fromUser: true });
+      assert.ok('queued' in queued);
+      if (reject) {
+        await assert.rejects(manager.cancelTurn(id), new RegExp(reject + ' unavailable'));
+        const [restored] = manager.threadView(id).queued;
+        assert.equal(restored?.id, queued.id);
+        assert.ok(restored?.error);
+        assert.equal(existsSync(log + '.pause'), reject === 'pause');
+        assert.equal(existsSync(marker), true);
+        writeFileSync(log + '1.release', '');
+        await waitUntil(() => store.getThread(id)?.status === 'idle', 'failed Stop returned');
+        assert.equal(existsSync(marker), true);
+      }
       assert.deepEqual((await manager.cancelTurn(id, { keepQueue })).dropped, keepQueue ? [] : ['queued']);
       const pause = !keepQueue && source === 'extension';
+      if (reject) assert.deepEqual(manager.threadView(id).queued, []);
       assert.equal(existsSync(log + '.pause'), pause);
       if (pause) assert.equal(readFileSync(log + '.pause', 'utf8'), 'true');
       assert.deepEqual(JSON.parse(readFileSync(bridge, 'utf8')), pause
