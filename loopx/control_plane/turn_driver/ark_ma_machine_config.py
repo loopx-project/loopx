@@ -39,6 +39,7 @@ class ArkMaAgentBinding:
     environment_id: str | None = None
     vault_ids: tuple[str, ...] = ()
     read_only_tools: bool = False
+    use_model_auth: bool | None = None
     source: str = "unset"
 
 
@@ -53,7 +54,7 @@ def default_ark_managed_agent_configuration() -> dict[str, Any]:
 def _normalize_single_binding(agent_key: str, raw: Any) -> dict[str, Any]:
     if not isinstance(raw, Mapping):
         raise ValueError(f"ark_managed_agent.agent_bindings.{agent_key} must be an object")
-    allowed = {"ark_agent_id", "environment_id", "vault_ids", "read_only_tools"}
+    allowed = {"ark_agent_id", "environment_id", "vault_ids", "read_only_tools", "use_model_auth"}
     unknown = sorted(set(raw) - allowed)
     if unknown:
         raise ValueError(
@@ -99,10 +100,17 @@ def _normalize_single_binding(agent_key: str, raw: Any) -> dict[str, Any]:
         raise ValueError(
             f"ark_managed_agent.agent_bindings.{agent_key}.read_only_tools must be a boolean"
         )
+    use_model_auth_raw = raw.get("use_model_auth", None)
+    if use_model_auth_raw is not None and type(use_model_auth_raw) is not bool:
+        raise ValueError(
+            f"ark_managed_agent.agent_bindings.{agent_key}.use_model_auth must be a boolean"
+        )
     normalized: dict[str, Any] = {
         "ark_agent_id": ark_agent_id,
         "read_only_tools": read_only_raw,
     }
+    if use_model_auth_raw is not None:
+        normalized["use_model_auth"] = use_model_auth_raw
     if environment_id is not None:
         normalized["environment_id"] = environment_id
     if vault_ids:
@@ -280,5 +288,6 @@ def resolve_ark_ma_agent_binding(
         environment_id=resolved_env,
         vault_ids=resolved_vaults,
         read_only_tools=bool(entry.get("read_only_tools", False)) if entry else False,
+        use_model_auth=entry.get("use_model_auth") if entry and "use_model_auth" in entry else None,
         source=resolved_source,
     )

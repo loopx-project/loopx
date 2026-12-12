@@ -292,6 +292,7 @@ def test_multi_agent_distinct_ark_ids_and_read_only_guardrail(tmp_path: Path, mo
                                 "ark_agent_id": "agent-ro-222",
                                 "environment_id": "env-ro-222",
                                 "read_only_tools": True,
+                                "use_model_auth": False,
                             },
                         },
                     }
@@ -302,6 +303,9 @@ def test_multi_agent_distinct_ark_ids_and_read_only_guardrail(tmp_path: Path, mo
         env = {
             "LOOPX_ARK_MA_BASE_URL": base_url,
             "ARK_API_KEY": "secret-test-key",
+            "LOOPX_ARK_MA_MODEL_AUTH_HEADER": "X-User-Model-Header-Authorization",
+            "LOOPX_ARK_MA_MODEL_AUTH_ENV": "BYOK_TOKEN",
+            "BYOK_TOKEN": "byok-secret-value",
             "LOOPX_ARK_MA_SELF_HOSTED_TOOLS": "1",
         }
         adapter_eng = ArkMaChatAdapter.start(
@@ -319,6 +323,10 @@ def test_multi_agent_distinct_ark_ids_and_read_only_guardrail(tmp_path: Path, mo
         assert adapter_eng.ark_agent_id == "agent-eng-111"
         assert adapter_ro.ark_agent_id == "agent-ro-222"
         assert adapter_ro.default_read_only_tools is True
+        assert isinstance(adapter_eng.client, ArkMaHttpClient)
+        assert isinstance(adapter_ro.client, ArkMaHttpClient)
+        assert adapter_eng.client.model_auth_env == "BYOK_TOKEN"
+        assert adapter_ro.client.model_auth_env is None
         assert [row["agent"]["id"] for row in state.created_sessions] == ["agent-eng-111", "agent-ro-222"]
 
         # Read-only agent must reject self-hosted write tool at runtime even on normal turn.
