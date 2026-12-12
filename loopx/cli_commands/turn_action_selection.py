@@ -13,6 +13,7 @@ from typing import Any
 
 from ..command_invocation import managed_todo_read
 from ..control_plane.goals.first_party_host_admission import FirstPartyHostGoalAdmission
+from ..control_plane.quota.effective_action import EffectiveAction
 from ..control_plane.turn_driver import codex_cli
 from ..control_plane.turn_driver.lane_fence import agent_lane_lock
 from ..control_plane.work_items.action_selection_contract import parse_todo_choice
@@ -73,7 +74,7 @@ def resolve_fresh_turn(
     try:
         resolved = owner.resolve()
         # A portfolio may collapse to a single executable task before observation.
-        if (native_selector and resolved.get("effective_action") == "normal_run"
+        if (native_selector and resolved.get("effective_action") == EffectiveAction.NORMAL_RUN.value
                 and not native_selector.allows(resolved)):
             raise ValueError("This conversation retained the current automatic task attempt")
         if (selectable and args.session_scope == "agent"
