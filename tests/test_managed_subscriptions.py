@@ -51,7 +51,7 @@ def test_subscription_reaches_first_message_and_cold_managed_turn(steward, tmp_p
 
         def conversation_subscription(self, *, codex_home, slot, account_ref):
             calls.append((slot, account_ref))
-            if slot != "approved":
+            if slot != "approved" or not active[0]:
                 raise RuntimeError("synthetic-private-detail")
             return SimpleNamespace(slot=slot, account_ref=active[0], epoch=("approved", "one"),
                 read=lambda: {"accessToken": "synthetic-proof", "chatgptAccountId": "synthetic"})
@@ -99,7 +99,21 @@ def test_subscription_reaches_first_message_and_cold_managed_turn(steward, tmp_p
             store.update_session(sid, agent_id="other")
         assert "managed_subscription" not in store.load_session(other["session_id"])
         controller.adapters.pop(sid).close_session()
-        turn, created = original.submit(sid, agent_id=actor["agent_id"], operation_id="automatic", todo_id=todo_id)
+        original.configure_continuation(sid, agent_id=actor["agent_id"], continue_goal=True)
+        # If the account observer is still starting, do not consume the automatic operation.
+        # The identical attempt must be usable once the owner can confirm its binding.
+        prior = capture.read_bytes()
+        automatic = dict(agent_id=actor["agent_id"], operation_id="automatic", todo_id=todo_id, _automatic=True)
+        for observed_ref in ("", "b" * 64):
+            active[0] = observed_ref
+            with pytest.raises(CodexChatAgentError) as error:
+                original.submit(sid, **automatic)
+            assert error.value.error_code == "model_auth_unavailable"
+            assert store.turn_for_client(sid, "managed.automatic") is None
+            assert store.load_session(sid)["active_turn_id"] is None
+            assert capture.read_bytes() == prior
+        active[0] = reference
+        turn, created = original.submit(sid, **automatic)
         completed = finish(controller, turn)
         assert created and completed["status"] == "completed", completed.get("error_code")
         assert completed["response"]["native_loopx"]["status"] == "committed"
