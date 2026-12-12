@@ -121,7 +121,7 @@ function GoalOverviewRead({
   onAskSteward?: (draft: string) => void;
   choices: string[];
   onChoose: (choices: string[]) => void;
-  onDraft: (direction: Direction) => void;
+  onDraft: React.Dispatch<React.SetStateAction<Direction | undefined>>;
   onOpen: (section: HomeDestination, task?: Direction['task']) => void;
   onMutated?: () => void;
   onRefresh?: () => void;
@@ -576,7 +576,7 @@ export function GoalDetails({ cadenceThreadId, onOpenCadenceThread, token, goalI
         goalTitle={goal?.title}
         refreshKey={snapshot.version}
         onClassic={() => switchSurface(false)}
-        renderExploration={detail => <GoalHome token={token} goalId={goalId} detail={detail} refreshKey={snapshot.version}
+        renderExploration={(detail, observations) => <GoalHome observations={observations} token={token} goalId={goalId} detail={detail} refreshKey={snapshot.version}
           goal={goal?.goalId === goalId ? goal : undefined}
           tree={goal?.acceptance?.goalId === goalId ? resolveAcceptanceTreeView(goal.acceptance.contract) : null}
           choices={choices} onChoose={setChoices} onOpen={openFromHome} onDraft={setDraft} />}

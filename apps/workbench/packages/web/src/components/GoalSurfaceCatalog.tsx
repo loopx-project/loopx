@@ -8,9 +8,10 @@
  * A reading that was never measured stays missing. A metric with no value, or whose source is
  * down, says so: it is never drawn as a zero, and a trend keeps its gaps.
  */
-import { useEffect, useId, useRef, useState, type ReactElement, type ReactNode, type RefObject } from 'react';
+import { useEffect, useId, useMemo, useRef, useState, type ReactElement, type ReactNode, type RefObject } from 'react';
 import { formatDate, formatDateTime, formatNumber, t, type MessageKey } from '../i18n';
 import {
+  asA2UISurface, validateA2UISurface, validateGoalSurfaceDataModel,
   bind, historyTailState, isA2UIBinding, isMetricUnavailable, measuredSamples, resolveBinding, safeSurfaceUrl,
   type A2UIActionBar, type A2UIChecklist, type A2UIComponent, type A2UIDataTable, type A2UIDiffPreview,
   type A2UIEvidenceList, type A2UIGrid, type A2UIHypothesisTree, type A2UIMemoryList, type A2UIMetricCard,
@@ -603,4 +604,16 @@ export function SurfaceNode({ id, components, ctx }: { id: string; components: R
     case 'MemoryList': return <MemoryList component={component} resolve={resolve} ctx={ctx} />;
     case 'ActionBar': return <ActionBar component={component} resolve={resolve} ctx={ctx} />;
   }
+}
+
+/** Draws a layout, or what `fallback` says when the layout fails the catalog. */
+export function GoalSurfaceCanvas({ surface, ctx, fallback }: { surface: unknown; ctx: SurfaceContext; fallback: ReactNode }) {
+  // Checked here, at the last moment before anything is drawn: a layout that reaches this point
+  // from the hub, from a draft, or from a later edit gets the same answer.
+  const issues = useMemo(() => [...validateA2UISurface(surface), ...validateGoalSurfaceDataModel(ctx.data)], [surface, ctx.data]);
+  if (issues.length) return <>{fallback}</>;
+  const spec = asA2UISurface(surface);
+  return <div className="gs-canvas" data-surface-id={spec.surfaceId}>
+    <SurfaceNode id={spec.rootId} components={new Map(spec.components.map(component => [component.id, component]))} ctx={ctx} />
+  </div>;
 }
