@@ -7,6 +7,7 @@ from typing import Any
 
 from ..agents.profile import AGENT_PROFILE_SCOPE_SUMMARY_MAX_CHARS
 from ..agents.runtime_model import PEER_AGENT_PROFILE_SCHEMA_VERSION
+from .task_body import markdown_code_span
 
 
 def normalize_agent_scope(value: Any) -> str | None:
@@ -91,6 +92,7 @@ def build_peer_identity_required_error(
     brief: bool,
     thin: bool,
     registered_agents: list[str],
+    policy_args: str = "",
 ) -> str:
     mode_arg = (
         " --thin"
@@ -105,11 +107,13 @@ def build_peer_identity_required_error(
     )
     base = (
         f"{cli_bin} heartbeat-prompt{mode_arg} "
-        f"--goal-id {shlex.quote(goal_id)}{active_state_arg}"
+        f"--goal-id {shlex.quote(goal_id)}{active_state_arg}{policy_args}"
     )
     examples = "; ".join(
-        f"`{base} --agent-id {shlex.quote(agent)} "
-        "--agent-scope 'peer task claims and leases'`"
+        markdown_code_span(
+            f"{base} --agent-id {shlex.quote(agent)} "
+            "--agent-scope 'peer task claims and leases'"
+        )
         for agent in registered_agents[:2]
     )
     return (

@@ -75,6 +75,7 @@ from ...project_prompt import (
     render_quota_guard_command,
     render_quota_spend_command,
     render_refresh_state_command,
+    shell_arg_for_host,
 )
 
 
@@ -126,6 +127,15 @@ def _reward_memory_rule_kwargs(
     }
 
 
+def _heartbeat_policy_args(material_rule: str | None, permission_rule: str | None) -> str:
+    # Bind explicit rules to a single argv element, including dash-prefixed values.
+    return "".join(
+        " " + shell_arg_for_host(f"{flag}={value}")
+        for flag, value in (("--material-rule", material_rule), ("--permission-rule", permission_rule))
+        if value
+    )
+
+
 def _heartbeat_regeneration_commands(
     *,
     cli_bin: str,
@@ -134,13 +144,14 @@ def _heartbeat_regeneration_commands(
     goal_id: str,
     active_state_arg: str,
     agent_args: str,
+    policy_args: str,
     capability_args: str,
     scheduler_args: str,
     turn_identity_arg: str,
 ) -> tuple[str, str, str, str]:
     suffix = (
         f" --goal-id {goal_id}{active_state_arg}{agent_args}"
-        f"{capability_args}{scheduler_args}{turn_identity_arg}"
+        f"{capability_args}{scheduler_args}{turn_identity_arg}{policy_args}"
     )
     command_prefix = render_cli_command_prefix(
         cli_bin=cli_bin,
@@ -169,6 +180,7 @@ def _heartbeat_prompt_commands(
     traex_visible_goal: bool,
     active_state_arg: str,
     agent_args: str,
+    policy_args: str,
     capability_args: str,
     turn_identity_arg: str,
     decision_output_root: Path | None,
@@ -239,6 +251,7 @@ def _heartbeat_prompt_commands(
         goal_id=goal_id,
         active_state_arg=active_state_arg,
         agent_args=agent_args,
+        policy_args=policy_args,
         capability_args=capability_args,
         scheduler_args=scheduler_args,
         turn_identity_arg=turn_identity_arg,
@@ -481,6 +494,7 @@ def build_heartbeat_prompt(
             validate_visible_goal_policy_rule(field="agent_scope", value=scope)
     if normalized_agent_scopes and not normalized_agent_id:
         raise ValueError("--agent-scope requires --agent-id so claimed_by uses a registered agent")
+    policy_args = _heartbeat_policy_args(material_queue_rule, permission_rule)
     normalized_registered_agents = normalize_registered_agents(registered_agents)
     if normalized_registered_agents and not normalized_agent_id:
         raise ValueError(
@@ -493,6 +507,7 @@ def build_heartbeat_prompt(
                 brief=brief,
                 thin=thin,
                 registered_agents=normalized_registered_agents,
+                policy_args=policy_args,
             )
         )
     if normalized_agent_id:
@@ -558,6 +573,7 @@ def build_heartbeat_prompt(
         traex_visible_goal=traex_visible_goal,
         active_state_arg=active_state_arg,
         agent_args=agent_args,
+        policy_args=policy_args,
         capability_args=capability_args,
         turn_identity_arg=turn_identity_arg,
         decision_output_root=decision_output_root,
@@ -793,15 +809,14 @@ def build_heartbeat_prompt_error_payload(
     capability_args = render_available_capability_args(
         projected_available_capabilities
     )
-    command_prefix = render_cli_command_prefix(
-        cli_bin=cli_bin,
-        runtime_root=runtime_root,
-        registry_path=registry_path,
+    expanded_prompt_command, compact_prompt_command, brief_prompt_command, thin_prompt_command = (
+        _heartbeat_regeneration_commands(
+            cli_bin=cli_bin, runtime_root=runtime_root, registry_path=registry_path,
+            goal_id=goal_id, active_state_arg=active_state_arg, agent_args=agent_args,
+            capability_args=capability_args, scheduler_args="", turn_identity_arg="",
+            policy_args=_heartbeat_policy_args(material_queue_rule, permission_rule),
+        )
     )
-    expanded_prompt_command = f"{command_prefix} heartbeat-prompt --full --goal-id {goal_id}{active_state_arg}{agent_args}{capability_args}"
-    compact_prompt_command = f"{command_prefix} heartbeat-prompt --compact --goal-id {goal_id}{active_state_arg}{agent_args}{capability_args}"
-    brief_prompt_command = f"{command_prefix} heartbeat-prompt --brief --goal-id {goal_id}{active_state_arg}{agent_args}{capability_args}"
-    thin_prompt_command = f"{command_prefix} heartbeat-prompt --thin --goal-id {goal_id}{active_state_arg}{agent_args}{capability_args}"
     normalized_registered_agents = normalize_registered_agents(registered_agents)
     payload = {
         "ok": False,
