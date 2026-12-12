@@ -709,7 +709,7 @@ def test_collect_agent_execution_facts_reads_live_core_managed_session_and_ignor
     )
     facts = collect_agent_execution_facts(runtime_root=tmp_path, status_payload=payload)
     assert facts is not None
-    assert facts[WORKING_AGENT]["managed_session_active"] is True
+    assert facts[WORKING_AGENT]["managed_session_active_goal_ids"] == [GOAL_ID]
     assert facts[WORKING_AGENT]["managed_session_id"] == "sess_live_001"
     assert facts[WORKING_AGENT]["managed_session_activity_at"] == now_iso
 
@@ -734,7 +734,7 @@ def test_collect_agent_execution_facts_reads_live_core_managed_session_and_ignor
     )
     stale_facts = collect_agent_execution_facts(runtime_root=tmp_path, status_payload=payload)
     assert stale_facts is not None
-    assert stale_facts[WORKING_AGENT].get("managed_session_active") is not True
+    assert not stale_facts[WORKING_AGENT].get("managed_session_active_goal_ids")
 
 
 def test_idle_managed_session_preserves_stale_claim_hint_and_status_reads_sessions_once_across_goals(
@@ -754,7 +754,7 @@ def test_idle_managed_session_preserves_stale_claim_hint_and_status_reads_sessio
         for idx in range(goal_count):
             gid = GOAL_ID if idx == 0 else f"other-goal-{idx}"
             aid = WORKING_AGENT if idx == 0 else f"worker-{idx}"
-            goals.append({"goal_id": gid, "registered_agents": [aid], "agent_model": "peer_v1"})
+            goals.append({"id": gid, "coordination": {"registered_agents": [aid]}})
             todos.append({
                 "todo_id": f"todo_old_{idx}",
                 "goal_id": gid,
@@ -812,7 +812,7 @@ def test_idle_managed_session_preserves_stale_claim_hint_and_status_reads_sessio
     read_counts.append(0)
     facts_1 = ef_mod.collect_agent_execution_facts(runtime_root=tmp_path, status_payload=one_goal_payload)
     assert facts_1 is not None
-    assert facts_1[WORKING_AGENT].get("managed_session_active") is not True
+    assert not facts_1[WORKING_AGENT].get("managed_session_active_goal_ids")
     proj_idle = build_agent_management_projection(one_goal_payload, execution_facts=facts_1)
     row_idle = next(item for item in proj_idle["agents"] if item["agent_id"] == WORKING_AGENT)
     assert row_idle["last_activity_at"] == now_iso
@@ -867,18 +867,27 @@ def test_collect_agent_execution_facts_filters_by_goal_before_capping_unrelated_
     )
     facts = collect_agent_execution_facts(runtime_root=tmp_path, status_payload=payload)
     assert facts is not None
-    assert facts[WORKING_AGENT]["managed_session_active"] is True
+    assert facts[WORKING_AGENT]["managed_session_active_goal_ids"] == [GOAL_ID]
     assert facts[WORKING_AGENT]["managed_session_id"] == "zzzz-live-session"
     projection = build_agent_management_projection(payload, execution_facts=facts)
     row = next(item for item in projection["agents"] if item["agent_id"] == WORKING_AGENT)
     assert row["state"] == "executing"
     assert "stale_claim_hint" not in row
 
+    # A running Turn belonging to a different session or ID cannot prove activity here.
+    for mismatch in ({"session_id": "other-session"}, {"turn_id": "other-turn"}):
+        (live_dir / "turns" / "turn_live_1.json").write_text(
+            json.dumps({"status": "running", **mismatch}), encoding="utf-8",
+        )
+        mismatched = collect_agent_execution_facts(runtime_root=tmp_path, status_payload=payload)
+        assert mismatched is not None
+        assert not mismatched[WORKING_AGENT].get("managed_session_active_goal_ids")
+
     # Finished Turn record must NOT report executing.
     (live_dir / "turns" / "turn_live_1.json").write_text(json.dumps({"status": "completed"}), encoding="utf-8")
     finished_facts = collect_agent_execution_facts(runtime_root=tmp_path, status_payload=payload)
     assert finished_facts is not None
-    assert finished_facts[WORKING_AGENT].get("managed_session_active") is not True
+    assert not finished_facts[WORKING_AGENT].get("managed_session_active_goal_ids")
     finished_row = next(
         item for item in build_agent_management_projection(payload, execution_facts=finished_facts)["agents"]
         if item["agent_id"] == WORKING_AGENT
@@ -889,9 +898,59 @@ def test_collect_agent_execution_facts_filters_by_goal_before_capping_unrelated_
     (live_dir / "turns" / "turn_live_1.json").unlink()
     missing_facts = collect_agent_execution_facts(runtime_root=tmp_path, status_payload=payload)
     assert missing_facts is not None
-    assert missing_facts[WORKING_AGENT].get("managed_session_active") is not True
+    assert not missing_facts[WORKING_AGENT].get("managed_session_active_goal_ids")
     missing_row = next(
         item for item in build_agent_management_projection(payload, execution_facts=missing_facts)["agents"]
         if item["agent_id"] == WORKING_AGENT
     )
     assert missing_row["state"] != "executing"
+
+
+@pytest.mark.parametrize("status", ["queued", "running"])
+def test_only_work_in_the_claim_goal_clears_a_stale_hint(tmp_path, status) -> None:
+    from loopx.chat_store import ChatSessionStore
+    from loopx.control_plane.agents.execution_facts import collect_agent_execution_facts
+
+    store = ChatSessionStore(tmp_path)
+    goals = ["busy-goal", "claim-goal"]
+    payload = {
+        "run_history": {"goals": [
+            {"id": goal, "coordination": {"registered_agents": [WORKING_AGENT]}}
+            for goal in goals
+        ]},
+        "todo_index": {"items": [{
+            "todo_id": "todo_old_claim", "goal_id": "claim-goal", "status": "open", "role": "agent",
+            "task_class": "advancement_task", "claimed_by": WORKING_AGENT, "updated_at": SUSPECTED_STALE_AT,
+            "text": "Confirm delivery",
+        }]},
+    }
+
+    def observe():
+        facts = collect_agent_execution_facts(runtime_root=tmp_path, status_payload=payload)
+        projection = build_agent_management_projection(payload, execution_facts=facts)
+        return next(row for row in projection["agents"] if row["agent_id"] == WORKING_AGENT)
+
+    for goal in goals:
+        session = store.create_session(
+            goal_id=goal, agent_id="codex", managed_agent_id=WORKING_AGENT,
+            managed_workspace_path=str(tmp_path), channel_id=f"agent.{WORKING_AGENT}",
+            adapter_kind="codex_app_server", upstream_thread_id=f"thread-{goal}",
+        )
+        assert observe()["stale_claim_hint"]["state"] == "suspected_stale"
+        session_id = session["session_id"]
+        turn, created = store.create_turn(session_id, client_turn_id=f"check-{goal}", message="Check progress")
+        assert created
+        if status == "running":
+            store.update_turn(session_id, turn["turn_id"], status=status)
+        row = observe()
+        assert row["state"] == "executing"
+        assert row["current_todo"]["goal_id"] == "claim-goal"
+        if goal == "busy-goal":
+            assert row["stale_claim_hint"]["state"] == "suspected_stale"
+        else:
+            assert "stale_claim_hint" not in row
+
+    store.update_turn(session_id, turn["turn_id"], status="completed")
+    row = observe()
+    assert row["state"] == "executing"
+    assert row["stale_claim_hint"]["state"] == "suspected_stale"

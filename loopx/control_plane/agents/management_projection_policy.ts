@@ -639,12 +639,11 @@ function staleClaimHint(
   todo: JsonObject | null,
   agentId: string,
   nowUtcMs: number,
-  execution: JsonObject | null = null,
+  activeManagedGoals: readonly string[],
 ): JsonObject | null {
   if (!todo || isDone(todo) || todo.task_class === "continuous_monitor") return null;
-  if (execution && execution.managed_session_active === true) {
-    return null;
-  }
+  // Working on a different Goal is not evidence of progress on this claim.
+  if (typeof todo.goal_id === "string" && activeManagedGoals.includes(todo.goal_id)) return null;
   const claimedBy = todoAgentId(todo) ?? agentId;
   if (!claimedBy) return null;
   const activitySource = isPythonTruthy(todo.updated_at) ? todo.updated_at : todo.latest_event_at;
@@ -758,7 +757,7 @@ function deriveAgentState(
   return WORKER_LIFECYCLE_STATE_REGISTERED;
 }
 
-function buildExecutionRow(facts: unknown): JsonObject | null {
+function buildExecutionRow(facts: unknown, activeManagedGoals: readonly string[]): JsonObject | null {
   if (!isPlainObject(facts)) return null;
   const row: JsonObject = {};
   const lane = compact(facts.lane, 40);
@@ -777,7 +776,7 @@ function buildExecutionRow(facts: unknown): JsonObject | null {
   if (facts.delegation_worker_active === true) {
     row.delegation_worker_active = true;
   }
-  if (facts.managed_session_active === true) {
+  if (activeManagedGoals.length > 0) {
     row.managed_session_active = true;
   }
   const managedSessionId = compact(facts.managed_session_id, 80);
@@ -877,7 +876,10 @@ function buildAgentRow(
     for (const ref of todoHandoffs) appendUnique(handoffRefs, ref);
   }
 
-  const execution = buildExecutionRow(factsByAgent[agentId]);
+  const facts = factsByAgent[agentId];
+  const activeManagedGoals = asList(asDict(facts).managed_session_active_goal_ids)
+    .filter((id): id is string => typeof id === "string" && id.trim().length > 0);
+  const execution = buildExecutionRow(facts, activeManagedGoals);
   const bindingCandidates = sessionBindingCandidates.get(agentId);
   const agentRow: Record<string, JsonValue | undefined> = {
     agent_id: agentId,
@@ -914,7 +916,7 @@ function buildAgentRow(
     agentRow.blocked_on = buildTodoRow(blocked);
   }
 
-  const staleHint = staleClaimHint(current, agentId, nowUtcMs, execution);
+  const staleHint = staleClaimHint(current, agentId, nowUtcMs, activeManagedGoals);
   if (staleHint) agentRow.stale_claim_hint = staleHint;
 
   return nonemptyDict(agentRow);

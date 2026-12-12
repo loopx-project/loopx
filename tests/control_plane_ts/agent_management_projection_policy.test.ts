@@ -165,9 +165,8 @@ test("active Core managed session promotes agent state to executing, freshens la
     run_history: {
       goals: [
         {
-          goal_id: "demo-goal",
-          registered_agents: ["worker-ma"],
-          agent_model: "peer_v1",
+          id: "demo-goal",
+          coordination: {registered_agents: ["worker-ma"]},
         },
       ],
     },
@@ -194,7 +193,7 @@ test("active Core managed session promotes agent state to executing, freshens la
         lane: "released",
         delegation_worker_active: false,
         lease: {status: "active", expired: true},
-        managed_session_active: true,
+        managed_session_active_goal_ids: ["demo-goal", "second-goal"],
         managed_session_id: "dd87074709ab40b5870c84c440c8c167",
         managed_session_activity_at: "2026-12-11T07:25:00Z",
       },
@@ -210,6 +209,16 @@ test("active Core managed session promotes agent state to executing, freshens la
   assert.equal(agents[0].stale_claim_hint, undefined);
   const execution = agents[0].execution as Record<string, unknown>;
   assert.equal(execution.managed_session_active, true);
+  assert.equal(execution.managed_session_active_goal_ids, undefined);
+  const other = projectAgentManagement({
+    status_payload: statusPayload,
+    execution_facts: {"worker-ma": {managed_session_active_goal_ids: ["other-goal"]}},
+    execution_facts_collected: true,
+    now_utc_iso: "2026-12-11T07:30:00Z",
+  });
+  const worker = (other.agents as Array<Record<string, unknown>>)[0]!;
+  assert.equal(worker.state, "executing");
+  assert.equal((worker.stale_claim_hint as Record<string, unknown>)?.state, "suspected_stale");
   assert.equal(execution.managed_session_id, "dd87074709ab40b5870c84c440c8c167");
 
   // Three-state parity: no session and empty idle session both preserve suspected_stale
@@ -232,7 +241,7 @@ test("active Core managed session promotes agent state to executing, freshens la
       "worker-ma": {
         lane: "absent",
         delegation_worker_active: false,
-        managed_session_active: false,
+        managed_session_active_goal_ids: [],
         managed_session_id: "dd87074709ab40b5870c84c440c8c167",
         managed_session_activity_at: "2026-12-11T07:29:00Z",
       },

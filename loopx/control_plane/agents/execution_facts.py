@@ -9,7 +9,8 @@ running work, so the agent management projection can derive `executing` and
   `turn_lane_liveness`; a delegated member executes inside its own lane too;
 - the delegation worker: an in-flight delegation journal row whose operation
   lock and the delegated Todo's execution slot are held by one live process;
-- the task leases on the Goal's open Todos, read from the canonical head.
+- the task leases on the Goal's open Todos, read from the canonical head,
+- active managed turns, grouped by registered agent and Goal.
 
 It writes nothing, takes no lock and keeps no state of its own: every input is
 owned elsewhere and this is a bounded read model over them. A fact that cannot
@@ -249,7 +250,7 @@ def _managed_chat_session_facts_by_goal(
         if not agent_id:
             continue
         session_id = str(session.get("session_id") or session_dir.name).strip()
-        if not _SAFE_SESSION_TOKEN_RE.fullmatch(session_id):
+        if session_id != session_dir.name or not _SAFE_SESSION_TOKEN_RE.fullmatch(session_id):
             continue
 
         raw_activity = str(session.get("last_activity_at") or session.get("updated_at") or "").strip()
@@ -296,11 +297,14 @@ def _is_managed_session_turn_running(
         session.get("status") != "busy"
         or not isinstance(active_turn_id, str)
         or not _SAFE_SESSION_TOKEN_RE.fullmatch(active_turn_id)
+        or (session_dir / "turns").is_symlink()
     ):
         return False
     turn = _read_managed_session_json(session_dir / "turns" / f"{active_turn_id}.json")
     turn_running = (
         isinstance(turn, dict)
+        and turn.get("session_id", session_dir.name) == session_dir.name
+        and turn.get("turn_id", active_turn_id) == active_turn_id
         and str(turn.get("status") or "") in _MANAGED_SESSION_ACTIVE_TURN_STATUSES
     )
     return bool(turn_running and activity_dt is not None and (at - activity_dt) <= _MANAGED_SESSION_MAX_ACTIVE_AGE)
@@ -332,9 +336,9 @@ def _record_managed_session_fact(
             prev["managed_session_id"] = session_id
 
 
-def _merge_managed_session_row(row: dict[str, Any], ms: Mapping[str, Any]) -> None:
+def _merge_managed_session_row(row: dict[str, Any], ms: Mapping[str, Any], goal_id: str) -> None:
     if ms.get("managed_session_active"):
-        row["managed_session_active"] = True
+        row.setdefault("managed_session_active_goal_ids", []).append(goal_id)
     if ms.get("managed_session_activity_at"):
         prev_ts = row.get("managed_session_activity_at")
         if not isinstance(prev_ts, str) or str(ms["managed_session_activity_at"]) > prev_ts:
@@ -364,12 +368,12 @@ def collect_agent_execution_facts(
     facts: dict[str, dict[str, Any]] = {}
     at = now_utc()
     normalized_goals: list[tuple[str, Mapping[str, Any]]] = []
-    for raw_goal_id, agents in projected_agent_goals(dict(status_payload)).items():
+    for raw_goal_id, projected in projected_agent_goals(dict(status_payload)).items():
         try:
             goal_id = normalize_goal_id(raw_goal_id)
         except TaskLeaseError:
             continue
-        normalized_goals.append((goal_id, agents))
+        normalized_goals.append((goal_id, projected))
     managed_sessions_by_goal = _managed_chat_session_facts_by_goal(
         root, goal_ids={goal_id for goal_id, _ in normalized_goals}, at=at
     )
@@ -392,11 +396,11 @@ def collect_agent_execution_facts(
                 row["delegation_worker_active"] = True
             ms = managed_sessions.get(agent_id)
             if ms:
-                _merge_managed_session_row(row, ms)
+                _merge_managed_session_row(row, ms, goal_id)
             if leases is None and work["open_todo_ids"]:
                 _merge_lease(row, {"status": LEASE_STATUS_UNAVAILABLE})
         for lease in leases or []:
             owner = normalize_todo_claimed_by(lease.get("owner"))
-            if owner in agents:
+            if owner is not None and owner in agents:
                 _merge_lease(facts[owner], _lease_fact(lease, at=at))
     return facts
