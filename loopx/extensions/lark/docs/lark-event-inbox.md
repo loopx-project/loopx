@@ -364,13 +364,13 @@ received reaction. The default `Get` satisfies that requirement; when the read
 acknowledgement is explicitly disabled, processing reaction must also be
 disabled. When both are configured, the host should run
 `lark-inbox processing` immediately before interpreting an actionable item.
-`reply.received_reaction_policy` selects `transient` (the generic Inbox default)
-or `retain`. With `transient`, LoopX first adds the processing reaction and then
-removes the received reaction; a verified source-thread reply removes remaining
-lifecycle reactions. With `retain`, the received reaction remains visible during
-processing and after the answer; completion removes only processing reactions.
-Generated manager routes default to `retain`, so their `Get` receipt does not
-disappear when the answer arrives. Bound Goal routes keep `transient` behavior.
+`reply.received_reaction_policy` selects `retain` (the generic Inbox and
+generated route default) or `transient`. With `retain`, the received reaction
+remains visible during processing and after the answer; completion removes only
+processing reactions so the `Get` receipt does not disappear when the answer
+arrives. With explicit `transient`, LoopX first adds the processing reaction and
+then removes the received reaction; a verified source-thread reply removes
+remaining lifecycle reactions.
 Retention uses the existing private reaction ledger across restart and replay;
 it neither recreates reactions on historical messages nor means work completed.
 If the provider cannot delete a transient reaction, the operation fails with a

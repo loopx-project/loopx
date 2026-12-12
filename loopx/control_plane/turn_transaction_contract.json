@@ -1,5 +1,6 @@
 {
   "schema_version": "loopx_turn_transaction_contract_v0",
+  "blocked_closeout": "typed_blocked_writeback_no_spend",
   "phases": [
     "host_execute",
     "typed_result",

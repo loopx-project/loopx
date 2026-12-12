@@ -871,6 +871,11 @@ export function projectReplanSemantics(value: unknown): JsonObject {
   // can finish its original review, but cannot by itself establish its successor.
   const repeatsClosedStage = vision.state === "vision_closed" && triggerKinds(obligation).includes("vision_successor_required");
   const freshPath = !repeatsClosedStage && evidenceLinkedPath && FRESH_PATH_DISPOSITIONS.has(pathOutcome);
+  // Only cadence and long-chain reviews rely on retaining useful work.
+  // A proposed delta cannot override a known empty lane. Blocked-backlog
+  // reviews and evidence-driven replans keep their own settlement rules.
+  const emptyAdvancementFrontier = freshPath && request.open_runnable_advancement_count === 0 &&
+    triggerKinds(obligation).some(kind => kind === "periodic_review_due" || kind === "long_todo_chain");
   const independentStride = isLiveStrideDecisionSchema(strideDecision?.schema_version);
   const missingStride = (freshPath || requiredStrideReview) &&
     (!strideDecision || !independentStride);
@@ -911,10 +916,13 @@ export function projectReplanSemantics(value: unknown): JsonObject {
   if (freshPath && !missingStride && !staleStride && !reviewMismatch && !outcomes.includes("fresh_vision_path_outcome")) {
     outcomes.push("fresh_vision_path_outcome");
   }
-  if (repeatsClosedStage || staleStride || missingStride || reviewMismatch) outcomes = outcomes.filter(outcome => outcome !== "fresh_vision_path_outcome");
+  if (repeatsClosedStage || emptyAdvancementFrontier || staleStride || missingStride || reviewMismatch) {
+    outcomes = outcomes.filter(outcome => outcome !== "fresh_vision_path_outcome");
+  }
   const satisfying = inconsistentTerminal || ((requiredStrideReview || hasMetaGoal) && (missingStride || missingStridePath || staleStride || reviewMismatch))
     || (selectedComparison && (staleStride || reviewMismatch))
     ? [] : outcomes.filter(outcome => required.includes(outcome as SemanticOutcome));
+  const emptyFrontierRefused = emptyAdvancementFrontier && !satisfying.length && !inconsistentTerminal;
   const replayRefused = (replayed || knownBlocker) && !satisfying.length && !inconsistentTerminal;
   const identityRefused = identityWithoutEvidence && !satisfying.length && !inconsistentTerminal;
   return {
@@ -943,6 +951,7 @@ export function projectReplanSemantics(value: unknown): JsonObject {
       : staleStride ? "stride decision must reference the admitted replan obligation; reassess against its evidence"
       : reviewMismatch ? reviewMismatch
       : repeatsClosedStage ? "The previous stage is already closed. Establish the next bounded vision or record an evidenced lane disposition."
+      : emptyFrontierRefused ? "The current agent has no runnable advancement Todo. Create a runnable successor, record a new concrete blocker, or verify terminal coverage before closing this replan."
       : inconsistentTerminal ? "coverage-backed no-follow-up requires agent_vision.state=no_followup and path_delta.outcome=stop"
       : replayRefused ? (knownBlocker
         ? "replan does not accept a blocker already recorded in its baseline, window or coverage ledger"
@@ -953,6 +962,7 @@ export function projectReplanSemantics(value: unknown): JsonObject {
       : missingStridePath && !satisfying.length ? {reason_code: "stride_path_evidence_required"}
       : staleStride && !satisfying.length ? {reason_code: "stride_reference_obligation_mismatch"}
       : reviewMismatch && !satisfying.length ? {reason_code: "stride_review_basis_mismatch"}
+      : emptyFrontierRefused ? {reason_code: "replan_empty_frontier_requires_actionable_transition"}
       : inconsistentTerminal ? {reason_code: "no_followup_vision_path_inconsistent"}
       : replayRefused ? {reason_code: "progress_observation_replayed"}
       : identityRefused ? {reason_code: "progress_identity_without_new_evidence"} : {}),

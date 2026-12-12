@@ -8,10 +8,8 @@ import pytest
 
 from loopx.control_plane.turn_driver.codex_cli import (
     _OAR_CODEX_BINARY_CACHE,
-    CodexFailureObservation,
     _codex_binary_cache_key,
     _codex_binary_supports_oar,
-    _codex_error_info_category,
     _require_codex_oar_binary,
     run_codex_cli_host,
 )
@@ -20,6 +18,7 @@ from loopx.control_plane.turn_driver.host_failure import (
     build_host_failure_record,
     host_failure_retry_available,
 )
+from loopx.hosts.codex_exec import CodexFailureObservation, codex_error_info_category
 from loopx.hosts.oar_client import (
     OAR_EXECUTION_ENGINE_ENV,
     OAR_LEGACY_ENGINE_REMOVED_CODE,
@@ -64,9 +63,20 @@ def _minimal_request() -> dict[str, object]:
     [
         ("UsageLimitExceeded", ("quota_exhausted", True)),
         ("serverOverloaded", ("provider_overloaded", True)),
+        ("internalServerError", ("provider_overloaded", True)),
+        ("badGateway", ("provider_overloaded", True)),
+        ("responseStreamDisconnected", ("transport_lost", True)),
+        ({"responseStreamDisconnected": {}}, ("transport_lost", True)),
+        ({"responseStreamDisconnected": {"httpStatusCode": None}}, ("transport_lost", True)),
+        ({"responseStreamDisconnected": {"httpStatusCode": 503}}, ("provider_overloaded", True)),
+        ({"responseStreamDisconnected": {"httpStatusCode": 401}}, ("auth_failed", True)),
+        ({"responseStreamDisconnected": {"httpStatusCode": 418}}, (None, True)),
         ("unauthorized", ("auth_failed", True)),
         ({"httpConnectionFailed": {"httpStatusCode": 429}}, ("rate_limited", True)),
+        ({"httpConnectionFailed": {"httpStatusCode": 500}}, ("provider_overloaded", True)),
+        ({"httpConnectionFailed": {"httpStatusCode": 502}}, ("provider_overloaded", True)),
         ({"httpConnectionFailed": {"httpStatusCode": 503}}, ("provider_overloaded", True)),
+        ({"httpConnectionFailed": {"httpStatusCode": 504}}, ("provider_overloaded", True)),
         ({"httpConnectionFailed": {"httpStatusCode": 401}}, ("auth_failed", True)),
         ("new_unknown_variant", (None, True)),
         (None, (None, False)),
@@ -76,7 +86,24 @@ def test_codex_error_info_category_classifies_rollout_recovery_codes(
     raw_info: object,
     expected: tuple[str | None, bool],
 ) -> None:
-    assert _codex_error_info_category(raw_info) == expected
+    assert codex_error_info_category(raw_info) == expected
+    if raw_info is not None:
+        event = {
+            "method": "turn/completed",
+            "params": {
+                "threadId": "thr-1",
+                "turn": {
+                    "id": "turn-1",
+                    "status": "failed",
+                    "items": [],
+                    "error": {"message": "stream fault", "codexErrorInfo": raw_info},
+                },
+            },
+        }
+        expected_cat = expected[0] if expected[0] is not None else "unknown"
+        observation = CodexFailureObservation()
+        observation.observe_event(event)
+        assert observation.category() == expected_cat
 
 
 @pytest.mark.parametrize(

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import json
+import shlex
 from pathlib import Path
 from types import MappingProxyType
 import pytest
@@ -140,6 +141,72 @@ def test_mapping_proxy_projection_and_non_mutating_compaction() -> None:
     assert "Ask \\| operator" in md
     assert "contract_errors_truncated: total=4" in md
     assert "## Orphaned Goal State" in md
+
+
+@pytest.mark.parametrize("agents", [["peer-a"], ["peer-a", "peer-b"], ["peer-a", "peer-b", "peer-c"]])
+def test_diagnose_offers_scoped_retries_without_selecting_a_peer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, agents: list[str]
+) -> None:
+    from loopx.control_plane.testing.quota_fixtures import quota_status_payload
+
+    status = quota_status_payload(
+        goal_id="demo", status="active_state_agent_todo", recommended_action="continue",
+        coordination={"agent_model": "peer_v1", "registered_agents": agents},
+    )
+    monkeypatch.setattr(diagnose, "collect_status", lambda **_kw: status)
+    registry = tmp_path / "project files" / "registry.json"
+    runtime = str(tmp_path / "shared runtime")
+    result = diagnose.collect_diagnosis(
+        registry_path=registry, runtime_root_override=runtime, limit=2,
+        goal_id="demo", available_capabilities=["network"],
+    )
+    selected = result["selected"]
+    assert isinstance(selected, dict) and selected["agent_id"] is None
+    signals = selected["quota_signals"]
+    assert signals["should_run"] is False
+    assert signals["effective_action"] == "automation_prompt_upgrade_required"
+    assert "--agent-id" in selected["recommended_action"]
+    assert "Regenerate" not in diagnose.render_diagnosis_markdown(result)
+    assert "stale" not in signals["reason"]
+    contract = selected["interaction_contract"]
+    assert contract["agent_channel"]["primary_action"] == selected["recommended_action"]
+    assert contract["cli_channel"]["spend_allowed_now"] is False
+    assert contract["cli_channel"]["next_cli_actions"] == selected["agent_commands"]
+    assert "host update" not in contract["cli_channel"]["spend_policy"]
+    assert ("Increase --limit" in selected["recommended_action"]) == (len(agents) > 2)
+    commands = [shlex.split(cmd) for cmd in selected["agent_commands"]]
+    for kind in ("diagnose", "quota"):
+        retries = [cmd for cmd in commands if kind in cmd]
+        assert [cmd[cmd.index("--agent-id") + 1] for cmd in retries] == agents[:2]
+        for cmd in retries:
+            assert cmd[cmd.index("--registry") + 1] == str(registry)
+            assert cmd[cmd.index("--runtime-root") + 1] == runtime
+            assert cmd[cmd.index("--available-capability") + 1] == "network"
+
+
+@pytest.mark.parametrize(("agent_id", "migration", "action"), [
+    ("peer-a", False, "normal_run"),
+    (None, True, "automation_prompt_upgrade_required"),
+    (None, False, "terminal_no_followup"),
+])
+def test_diagnose_preserves_scoped_migration_and_terminal_guidance(
+    agent_id: str | None, migration: bool, action: str,
+) -> None:
+    quota = {
+        "goal_id": "demo", "effective_action": action, "recommended_action": "original",
+        "automation_prompt_upgrade": {
+            "registry_migration_required": migration, "registered_agents": ["peer-a", "peer-b"],
+        },
+    }
+    packet = diagnose._build_goal_packet(
+        status_payload={}, item=None, quota=quota, registry_path=Path("registry.json"),
+        limit=2, agent_id=agent_id,
+    )
+    assert packet["recommended_action"] == "original"
+    commands = packet["agent_commands"]
+    assert isinstance(commands, list)
+    assert all("peer-b" not in cmd for cmd in commands)
+    assert ("--agent-id peer-a" in commands[0]) == bool(agent_id)
 
 
 def test_collect_diagnosis_isolates_quota_errors_and_handles_orphans(

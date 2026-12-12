@@ -1383,3 +1383,111 @@ test("prose-only as_needed vision ACK enforces bounded anti-spin cooldown then r
     now: "2026-12-07T09:00:00Z",
   }).acknowledged, true);
 });
+
+test("empty runnable advancement frontier rejects prose-only fresh_vision_path_outcome", () => {
+  const periodicObligation = {
+    obligation_id: defaultObligationId,
+    replan_context: {context_id: defaultContextId},
+    triggers: [{kind: "periodic_review_due"}],
+  };
+  const proseOnlyVision = {
+    vision_patch: {acceptance_summary: "Current monitor queue looks quiet."},
+    path_delta: {outcome: "no_change", evidence_refs: ["evidence:monitor-poll"]},
+    todo_delta: [],
+    stride_decision: strideDecision(),
+  };
+
+  // The periodic/long-chain retain exit cannot be widened by adding
+  // another review trigger. Bounded reviews have their own discharge rules.
+  for (const [kinds, outcome, accepted] of [
+    [["long_todo_chain"], "replan", false],
+    [["unconditioned_blocked_backlog", "periodic_review_due"], "continue", false],
+    [["unconditioned_blocked_backlog"], "continue", true],
+    [["typed_progress_repeat"], "replan", true],
+  ] as [string[], string, boolean][]) {
+    const review = projectReplanSemantics({
+      operation: "qualify",
+      obligation: {...periodicObligation, triggers: kinds.map(kind => ({kind}))},
+      agent_vision: {...proseOnlyVision, path_delta: {...proseOnlyVision.path_delta, outcome}},
+      open_runnable_advancement_count: 0,
+    });
+    assert.equal(review.accepted, accepted, kinds.join(", "));
+    if (!accepted) assert.equal(review.reason_code, "replan_empty_frontier_requires_actionable_transition");
+  }
+
+  const rejected = projectReplanSemantics({
+    operation: "qualify",
+    obligation: periodicObligation,
+    agent_vision: proseOnlyVision,
+    open_runnable_advancement_count: 0,
+  });
+  assert.equal(rejected.accepted, false);
+  assert.equal(rejected.reason_code, "replan_empty_frontier_requires_actionable_transition");
+  assert.deepEqual(rejected.satisfying_outcomes, []);
+
+  // Retaining an existing watch-only monitor on an empty runnable advancement frontier must also fail closed.
+  const rejectedRetainMonitor = projectReplanSemantics({
+    operation: "qualify",
+    obligation: periodicObligation,
+    agent_vision: {
+      ...proseOnlyVision,
+      todo_delta: ["retain:todo_watch_monitor_1"],
+    },
+    open_runnable_advancement_count: 0,
+  });
+  assert.equal(rejectedRetainMonitor.accepted, false);
+  assert.equal(rejectedRetainMonitor.reason_code, "replan_empty_frontier_requires_actionable_transition");
+  assert.deepEqual(rejectedRetainMonitor.satisfying_outcomes, []);
+
+  const retained = projectReplanSemantics({
+    operation: "qualify",
+    obligation: periodicObligation,
+    agent_vision: proseOnlyVision,
+    open_runnable_advancement_count: 1,
+  });
+  assert.equal(retained.accepted, true);
+  assert.deepEqual(retained.satisfying_outcomes, ["fresh_vision_path_outcome"]);
+
+  const withTodoDelta = projectReplanSemantics({
+    operation: "qualify",
+    obligation: periodicObligation,
+    agent_vision: {
+      ...proseOnlyVision,
+      todo_delta: [{action: "add", todo_id: "todo_next_slice"}],
+    },
+    open_runnable_advancement_count: 0,
+  });
+  // Declaring a creation cannot override a verified empty frontier.
+  assert.equal(withTodoDelta.accepted, false);
+  assert.deepEqual(withTodoDelta.satisfying_outcomes, []);
+  const unknown = projectReplanSemantics({
+    operation: "qualify", obligation: periodicObligation, agent_vision: proseOnlyVision,
+  });
+  assert.deepEqual(unknown.satisfying_outcomes, ["fresh_vision_path_outcome"]);
+
+  const withBlocker = projectReplanSemantics({
+    operation: "qualify",
+    obligation: periodicObligation,
+    observation_delta: {delta_kinds: ["new_concrete_blocker"]},
+    agent_vision: proseOnlyVision,
+    open_runnable_advancement_count: 0,
+  });
+  assert.equal(withBlocker.accepted, true);
+  assert.deepEqual(withBlocker.satisfying_outcomes, ["new_concrete_blocker"]);
+
+  const withTerminalStop = projectReplanSemantics({
+    operation: "qualify",
+    obligation: periodicObligation,
+    observation_delta: {delta_kinds: ["coverage_backed_no_followup"]},
+    agent_vision: {
+      state: "no_followup",
+      vision_patch: {acceptance_summary: "Verified terminal scope coverage."},
+      path_delta: {outcome: "stop", evidence_refs: ["evidence:terminal-coverage"]},
+      todo_delta: [],
+      stride_decision: strideDecision(),
+    },
+    open_runnable_advancement_count: 0,
+  });
+  assert.equal(withTerminalStop.accepted, true);
+  assert.deepEqual(withTerminalStop.satisfying_outcomes, ["coverage_backed_no_followup"]);
+});

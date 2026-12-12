@@ -80,7 +80,7 @@ const SECRET_WORDS = 'token|secret|passw(?:or)?d|api[_-]?key|access[_-]?key|priv
 const NOT_A_SECRET_SUFFIX = '(?![-_](?:file|path|name|id|type|url|uri|dir|directory|handler|helper|cmd|command|script|source|mode|algorithm|alg)(?![A-Za-z0-9_]))';
 // Values that name a setting rather than a secret, so `tokenizer: true` stays readable.
 const SETTING_VALUE = '(?!(?:true|false|none|null|yes|no)(?![A-Za-z0-9_]))';
-// `KEY=value`, `"password": "value"` and `--token=value`; then `--access-token value`. Each is guarded
+// `KEY=<value>`, `"password": "<value>"` and `--token=<value>`; then `--access-token <value>`. Each is guarded
 // by a look-behind, so a long run of name characters is attempted once rather than again from every
 // position inside it.
 const SECRET_ASSIGNMENT_RE = new RegExp(

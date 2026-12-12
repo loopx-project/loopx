@@ -34,6 +34,7 @@ from ..agents.identity import (
     build_identity_aware_prompt_upgrade,
     build_quota_agent_identity,
 )
+from ..agents.supervisor import project_supervised_peer_alerts
 from ..effect_program import ReceiptBoundMonitorPhase, ReceiptBoundReplayPhase
 from ..goals.goal_frontier import (
     build_goal_frontier_projection_context_from_status,
@@ -194,6 +195,7 @@ class _QuotaDecisionPreparation:
     agent_todo_terminal_source_items: list[dict[str, Any]] | None = None
     todo_backlog_hygiene: dict[str, Any] | None = None
     triaged_backlog_hygiene_digests: list[str] | None = None
+    supervised_peer_alerts: dict[str, Any] | None = None
 
     @property
     def inbox_priority_due(self) -> bool:
@@ -1233,4 +1235,5 @@ def _prepare_quota_should_run_item(
         agent_todo_terminal_source_items=agent_todo_display_views["terminal"],
         todo_backlog_hygiene=todo_backlog_hygiene,
         triaged_backlog_hygiene_digests=triaged_backlog_hygiene_digests,
+        supervised_peer_alerts=project_supervised_peer_alerts(goal=registry_goal, current_agent_id=boundary_agent_id or requested_agent_id, status_payload=status_payload, latest_runs=_goal_latest_runs(status_payload, goal_id=safe_goal_id)),
     )

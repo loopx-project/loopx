@@ -37,7 +37,7 @@ from loopx.control_plane.testing.model_tool_behavior import (
     execute_loopx_cli,
     loopx_command_tokens,
 )
-from loopx.control_plane.turn_driver.codex_cli import CodexFailureObservation
+from loopx.hosts.codex_exec import CodexFailureObservation
 
 from .metrics import (
     EfficiencyMetrics,

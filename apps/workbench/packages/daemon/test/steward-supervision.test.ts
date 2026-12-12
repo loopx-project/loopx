@@ -1737,9 +1737,9 @@ test('outer steward supervision never retries or continues LoopX Goal-bound thre
           ? {
               ...t,
               loopx: {
-                goalId: 'personal-loopx-maintenance',
+                goalId: 'sample-project-maintenance',
                 goalAgentId: 'pi',
-                managedAgentId: 'edgebench-analysis-20261004',
+                managedAgentId: 'sample-validation-agent',
                 goalInstanceId: null,
                 workspace: t.cwd,
                 permission: 'workspace_auto' as const,
@@ -1805,7 +1805,7 @@ test('pre-scan ignores non-admitted Goal-bound thread failures so admitted non-G
           ? {
               ...t,
               loopx: {
-                goalId: 'personal-loopx-maintenance',
+                goalId: 'sample-project-maintenance',
                 goalAgentId: 'codex',
                 managedAgentId: 'codex-seat',
                 goalInstanceId: null,

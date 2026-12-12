@@ -657,6 +657,17 @@ Paired diffs do not certify translation accuracy.
     coverage-labeled figures, work grouped by owner, all-work rail, shared
     selection and since-last-look delta. M1 requires first-screen preview
     approval. No new authority, Todo field, lifetime usage or Lark parity.
+- [Open Stitch Loop × A2UI Goal Surfaces v0](open-stitch-loop-a2ui-goal-surfaces-v0.md)
+  ([中文版](open-stitch-loop-a2ui-goal-surfaces-v0.zh-CN.md))
+  - **Delivery on `main`:** Proposal only; no surface mode, Stitch Loop
+    route or tool is shipped.
+  - **Current boundary:** Adds an opt-in declarative A2UI Goal Surface inside
+    the existing Workbench `GoalDetails` panel and a Goal-bound Stitch Loop
+    (`suggest → solution → build → reflect`) owned by TypeScript in
+    `apps/workbench`. A fifteen-component catalog fails closed to the classic
+    tabs, layout binds by JSON Pointer to a daemon-owned DataModel, and opening
+    a page calls no model. A pull request is the highest autonomous outcome.
+    Core keeps Goal, Todo and Reward Memory authority. No default change.
 - [Live Team Workspace v0](live-team-workspace-v0.md)
   ([中文版](live-team-workspace-v0.zh-CN.md))
   - **Delivery on `main`:** Partial: bounded team inspection and readable Goal Chat

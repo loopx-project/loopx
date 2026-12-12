@@ -64,6 +64,9 @@ def _first_turn_args(
         ])
     elif deadline is not None:
         raise ValueError("--timeout-seconds for start-goal requires --codex-controller-worker-preview.")
+    elif host == "codex-cli":
+        # The first-task contract limits writes to the explicit --write-dir.
+        host_args.extend(["--codex-sandbox", "read-only"])
     if host == "generic-cli":
         if not args.host_adapter_command_json:
             raise ValueError("Select --host codex-cli or supply --host-adapter-command-json for a generic adapter.")

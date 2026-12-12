@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import {currentActionSelectionAdmission, actionSelectionNeedsRecovery,
+import {currentActionSelectionAdmission, actionSelectionNeedsRecovery, projectActionSelectionRecovery,
   assertActionSelectionConsistency} from "../../loopx/control_plane/work_items/action_selection_admission.ts";
 import {normalizeTodoId} from "../../loopx/control_plane/work_items/task_lease_acquire.ts";
 import type {JsonObject} from "../../loopx/control_plane/effect_program.ts";
@@ -151,4 +151,22 @@ test("refusal keeps re-entry guidance but rejects stale work and settlement gran
   assert.throws(() => assertActionSelectionConsistency({...packet, safe_bypass_allowed: true}, interaction), /unadmitted/);
   assert.throws(() => assertActionSelectionConsistency(packet, {...interaction,
     cli_channel: {...interaction.cli_channel, selection_command: {}}}), /unadmitted/);
+});
+
+test("both refusal kinds close every delivery, spend and bypass grant", () => {
+  for (const state of ["rejected", "deferred"]) {
+    const packet = source(state);
+    const result = projectActionSelectionRecovery({
+      packet, agent_must_attempt: false, agent_delivery_allowed: false,
+    });
+    assert.equal(result.required, true);
+    const fields = result.fields as JsonObject;
+    assert.equal(fields.error_code, "quota_action_selection_" + state);
+    for (const flag of ["should_run", "normal_delivery_allowed", "recovery_delivery_allowed",
+      "workspace_repair_allowed", "capability_repair_allowed", "self_repair_allowed", "safe_bypass_allowed",
+      "spend_allowed_now", "spend_after_validation", "actionable_by_codex"]) {
+      assert.equal(fields[flag], false, flag);
+    }
+    assertActionSelectionConsistency({...packet, ...fields}, {});
+  }
 });

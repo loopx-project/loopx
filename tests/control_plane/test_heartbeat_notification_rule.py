@@ -342,7 +342,7 @@ def test_heartbeat_quiet_rule_is_host_neutral_and_forbids_bare_token() -> None:
 
     wake_prompt = bootstrap_prompt(
         argparse.Namespace(
-            goal_id="personal-loopx-maintenance",
+            goal_id="sample-project-maintenance",
             agent_id="antigravity",
             cli_bin="/usr/local/bin/loopx",
             registry="/tmp/registry.json",
