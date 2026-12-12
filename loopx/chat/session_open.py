@@ -31,7 +31,7 @@ from ..attached_session import (
     select_current_attached_session,
 )
 from ..capabilities.manager_runtime import manager_runtime_session_fields
-from ..capabilities.native_chat import codex_context, project_context as project_context_policy
+from ..capabilities.native_chat import codex_context, managed_subscription, project_context as project_context_policy
 from ..capabilities.native_chat.codex_adapter import (
     CodexAppServerAdapter,
     NativeHistoryRestoration,
@@ -225,10 +225,14 @@ def open_chat_session(
     agent_reasoning_effort: str | None = None,
     project_ref: str | None = None,
     managed_agent_id: str | None = None,
+    subscription_slot: str | None = None,
     host_container: str | None = None,
 ) -> tuple[dict[str, Any], bool]:
     """Return ``(session, resumed)`` for one entry-point request."""
 
+    if subscription_slot is not None and (context_kind != "goal" or not managed_agent_id
+            or requested_endpoint != "codex" or mode != "new" or not managed_subscription.valid_slot(subscription_slot)):
+        raise ValueError("Choose a subscription only when starting a registered managed Codex conversation.")
     if managed_agent_id is not None and context_kind != "goal":
         raise ValueError("a registered managed Agent requires its local Goal conversation")
 
@@ -280,6 +284,7 @@ def open_chat_session(
         channel_id=f"goal.{goal_id}",
         agent_goal_id=goal_id,
         **({"managed_agent_id": managed_agent_id} if managed_agent_id is not None else {}),
+        **({"subscription_slot": subscription_slot} if subscription_slot is not None else {}),
         agent_model_id=agent_model_id or None,
         **({"agent_reasoning_effort": agent_reasoning_effort} if agent_reasoning_effort is not None else {}),
     )
@@ -426,6 +431,7 @@ class ChatSessionLifecycleMixin:
         project_context: dict[str, str] | None = None,
         agent_config: dict[str, str] | None = None,
         codex_home_override: Path | None = None,
+        subscription: managed_subscription.ModelSubscription | None = None,
         read_only_review: bool = False,
         metadata_review_context: dict[str, Any] | None = None,
         answer_review_context: dict[str, Any] | None = None,
@@ -484,6 +490,7 @@ class ChatSessionLifecycleMixin:
                 resume_thread_id=resume_thread_id, execution_mode=execution_mode, project_context=project_context,
                 project_coordination=project_coordination, loopx_tools=loopx_tools, check_preparation=check_preparation,
                 managed_read_default=managed_read_default, codex_home_override=codex_home_override,
+                subscription=subscription,
                 read_only_review=read_only_review, metadata_review_context=metadata_review_context,
                 answer_review_context=answer_review_context, history_check=history_check,
                 working_continuation=working_continuation)
@@ -569,6 +576,7 @@ class ChatSessionLifecycleMixin:
         agent_goal_id: str | None = None,
         goal_instance_id: str | None = None,
         managed_agent_id: str | None = None,
+        subscription_slot: str | None = None,
         session_id: str | None = None,
         manager_executor_allocation: Mapping[str, Any] | None = None,
         project_ref: str | None = None,
@@ -602,6 +610,9 @@ class ChatSessionLifecycleMixin:
             ):
                 raise CodexChatAgentError("This Agent does not offer reasoning choices.",
                                           error_code="unsupported_configuration", gate=None)
+        if subscription_slot is not None and (mode != "new" or not managed_agent_id or agent_id != "codex"
+                or goal_id in (None, MANAGER_AGENT_GOAL_ID) or not managed_subscription.valid_slot(subscription_slot)):
+            raise ValueError("Subscription selection requires a new managed Codex conversation.")
         if mode not in {"resume_latest", "new"}:
             raise ValueError("mode must be resume_latest or new")
         if session_id is not None and mode != "new":
@@ -776,8 +787,12 @@ class ChatSessionLifecycleMixin:
             if latest is not None:
                 self._ensure_adapter(latest, work_dir=work_dir, objective=objective)
                 return self.store.load_session(latest["session_id"]) or latest, True
+            subscription = managed_subscription.resolve(
+                self.coordination_runtime_root, selected_codex_home, subscription_slot,
+            ) if subscription_slot is not None else None
             adapter = self._start_adapter(
                 agent_id=agent_id,
+                subscription=subscription,
                 work_dir=work_dir,
                 goal_id=agent_goal_id or goal_id,
                 objective=objective,
@@ -794,17 +809,21 @@ class ChatSessionLifecycleMixin:
                     **({"reasoning_effort": agent_reasoning_effort} if agent_reasoning_effort else {}),
                 } or None,
                 codex_home_override=selected_codex_home,
-                **({"oar_permission_mode": "unrestricted_explicit"} if explicit_unrestricted_oar else {}),
+                oar_permission_mode="unrestricted_explicit" if explicit_unrestricted_oar else "read_only",
             )
             try:
                 require_managed_agent_session(self, selected_scope, work_dir)
                 observed_settings = self._observed_model_settings(adapter, agent_reasoning_effort, agent_model_id)
+                if subscription is not None:
+                    setattr(adapter, "_native_account_epoch", subscription.epoch)
                 persisted = self.store.create_session(
-                    **({"session_id": session_id} if session_id is not None else {}),
+                    managed_subscription=({"slot": subscription.slot, "account_ref": subscription.account_ref}
+                                          if subscription is not None else None),
+                    session_id=session_id,
                     goal_id=goal_id,
                     goal_instance_id=goal_instance_id,
-                    **({"managed_agent_id": managed_agent_id, "managed_workspace_path": str(work_dir.resolve())}
-                       if managed_agent_id is not None else {}),
+                    managed_agent_id=managed_agent_id,
+                    managed_workspace_path=str(work_dir.resolve()) if managed_agent_id is not None else None,
                     agent_id=agent_id,
                     executor_endpoint_id=agent_id,
                     adapter_kind=str(capability["adapter_kind"]),
@@ -1003,7 +1022,14 @@ class ChatSessionLifecycleMixin:
                if session.get("requested_agent_reasoning_effort") else {}),
         }
         native_account_epoch = None
-        if selected_agent == "codex" and (
+        subscription = None
+        if "managed_subscription" in session:
+            if selected_agent != "codex" or not session.get("managed_agent_id") or quota_route:
+                raise ValueError("The selected subscription requires its original Codex conversation.")
+            subscription = managed_subscription.resolve_saved(
+                self.coordination_runtime_root, selected_codex_home, session)
+            native_account_epoch = subscription.epoch
+        elif selected_agent == "codex" and (
             active
             and active_id == accepted_turn_id
             and active.get("status") == "queued"
@@ -1193,11 +1219,12 @@ class ChatSessionLifecycleMixin:
                 manager_runtime=manager_runtime, project_context=session.get("project_context"),
                 agent_config=agent_config or None,
                 codex_home_override=selected_codex_home, read_only_review=bool(recovery.get("read_only_review")),
+                subscription=subscription,
                 metadata_review_context=session.get("steward_context") if metadata_fallback else None,
                 answer_review_context=session.get("steward_context") if answer_fallback else None,
                 history_check=history_restore.check,
-                **({"working_continuation": working_continuation} if working_continuation is not None else {}),
-                **({"oar_permission_mode": "unrestricted_explicit"} if resume_unrestricted_oar else {}))
+                working_continuation=working_continuation,
+                oar_permission_mode="unrestricted_explicit" if resume_unrestricted_oar else "read_only")
             try:
                 # Recovery reads back the provider-restored configuration.
                 expected_model = session.get("requested_agent_model_id") if settings_changed else None
