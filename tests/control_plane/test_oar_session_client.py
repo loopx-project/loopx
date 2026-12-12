@@ -364,6 +364,8 @@ def test_build_oar_codex_session_params_enforces_sandbox_and_write_dir(tmp_path:
     assert params["permissionMode"] == "workspace_write"
     assert params["writeDirectory"] == str(tmp_path / "src")
     assert params["resume"] == "thread-abc"
+    if os.name == "posix":
+        assert 'shell_environment_policy.set.LOOPX_EFFECT_RUNTIME_TRANSPORT="stdio"' in params["launchArgs"]
     assert params["outputSchema"] == {"type": "object"}
     assert params["mcpServers"][0]["name"] == "loopx_delegation"
     assert params["mcpServers"][0]["env"] == {"LOOPX_TURN_KEY": "sha256:abc"}

@@ -895,13 +895,21 @@ def _request_with_info(
         request["keep_alive"] = True
     with ExitStack() as stack:
         response_sink: Path | None = None
+        directory: Path | None = None
         if large_local_snapshot:
             if method not in LOCAL_SNAPSHOT_METHODS:
                 raise EffectRuntimeRejected(
                     "local snapshot transport is unavailable for this method",
                     diagnostic_code="invalid_request",
                 )
-            directory = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="loopx-effect-")))
+            try:
+                directory = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="loopx-effect-")))
+            except (FileNotFoundError, PermissionError):
+                # A read-only Codex shell has no scratch space. A pure Todo
+                # read can use the bounded pipe directly before any dispatch.
+                if pipe is None or method != "todo.read":
+                    raise
+        if directory is not None:
             protect_private_path(directory, directory=True)
             response_sink = directory / "response.json"
             _prepare_private_snapshot_file(response_sink)

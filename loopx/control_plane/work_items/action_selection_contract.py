@@ -94,6 +94,11 @@ def apply_action_selection_agent_gate(
     )
 
 
+def candidate_discovery_argv(goal_id: str) -> list[str]:
+    """Use the same bounded, non-binding queue read from Quota and managed Turns."""
+    return ["todo", "list", "--goal-id", goal_id, "--role", "agent", "--status", "open", "--limit", "50"]
+
+
 def apply_action_selection_cli_gate(
     channel: dict[str, Any],
     payload: Mapping[str, Any],
@@ -147,11 +152,7 @@ def apply_action_selection_cli_gate(
                 "schema_version": "action_selection_cli_command_v1",
                 "route_prefix": route_prefix,
                 "command_args_template": command_args_template,
-                "candidate_discovery_args": (
-                    "todo list"
-                    f" --goal-id {shlex.quote(goal_id)}"
-                    " --role agent --status open --limit 50"
-                ),
+                "candidate_discovery_args": shlex.join(candidate_discovery_argv(goal_id)),
             },
         }
     )

@@ -105,9 +105,9 @@ def run_codex_operation_host(
     if worker is not None:
         profile["worker_identity"] = {"uid": worker.uid, "gid": worker.gid}
     else:
-        from .workflow_skills import ensure_turn_codex_workflow_skills
+        from .workflow_skills import prepare_codex_workflow_skills
 
-        ensure_turn_codex_workflow_skills(Path(profile["codex_home"]))
+        prepare_codex_workflow_skills(Path(profile["codex_home"]))
     if request_source is not None:
         profile["operation_request"] = request_source.profile(source_route)
     admission = goal_admission or FirstPartyHostGoalAdmission.for_plan(
@@ -170,6 +170,7 @@ def run_codex_operation_host(
             resume_thread_id=binding["session_id"] if binding else None,
             dynamic_tools=[operations.OPERATION_TOOL],
             host_config=host_config,
+            managed_context_reader=worker is None,
             **({"worker_identity": worker} if worker is not None else {}),
             launch_guard=lambda: admission.launch_lifetime(operation="codex_operation_process_launch"),
             response_timeout_sec=30 if timeout_seconds is None else min(timeout_seconds, 30),
@@ -254,7 +255,7 @@ def run_codex_operation_host(
             admission.require_running(operation="codex_operation_turn_continue")
             next_goal_check = time.monotonic() + _RUNNING_GOAL_CHECK_SECONDS
 
-        input_text, result_schema = prepare_codex_cli_input(request)
+        input_text, result_schema = prepare_codex_cli_input(request, local_kernel=worker is None)
         result = session.send(
             input_text
             + "\nUse loopx_operation for context/pending/prepare/inspect/consume/report. "

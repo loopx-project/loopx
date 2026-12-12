@@ -268,12 +268,12 @@ def test_operation_cli_observes_verified_stop_at_each_native_boundary(
     else:
         prepare_input = codex_operation_host.prepare_codex_cli_input
 
-        def stopped_prepare_input(request):
+        def stopped_prepare_input(request, **options):
             # App-server/thread initialization already completed, but the
             # request must never cross the native model Turn boundary.
             assert native_start.exists()
             stop()
-            return prepare_input(request)
+            return prepare_input(request, **options)
 
         monkeypatch.setattr(codex_operation_host, "prepare_codex_cli_input", stopped_prepare_input)
     code, payload = _run(registry, runtime, project, host_arguments)
@@ -330,10 +330,10 @@ def test_actual_launch_consumes_current_source_quota_and_health(
         else:
             prepare_input = codex_cli.prepare_codex_cli_input
 
-            def missing_state_prepare_input(request):
+            def missing_state_prepare_input(request, **options):
                 assert turn_host_lineage(request)["todo_id"] == "todo_fixture0001"
                 remove_state()
-                return prepare_input(request)
+                return prepare_input(request, **options)
 
             monkeypatch.setattr(codex_cli, "prepare_codex_cli_input", missing_state_prepare_input)
 
@@ -407,12 +407,12 @@ def test_actual_launch_preserves_same_turn_inbox_read_scope(
         owner = codex_operation_host if operation_tools else codex_cli
         prepare_input = owner.prepare_codex_cli_input
 
-        def changed_inbox_prepare_input(request):
+        def changed_inbox_prepare_input(request, **options):
             nonlocal pending_count
             # A later message was not in this Turn's initial required read.
             # Operation Host is already open here, before its model Turn.
             pending_count = 2
-            return prepare_input(request)
+            return prepare_input(request, **options)
 
         monkeypatch.setattr(owner, "prepare_codex_cli_input", changed_inbox_prepare_input)
     code, payload = _run(registry, runtime, project, host_arguments)

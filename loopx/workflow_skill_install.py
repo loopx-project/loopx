@@ -432,7 +432,9 @@ def workflow_skill_install(
     reuse_agy_entry = cli_bin is None and host_surface in {"agy", "antigravity-app"}
     prior_cli_bin = agy_entry_cli_bin(target_root) if reuse_agy_entry else None
     effective_cli_bin = cli_bin or prior_cli_bin or "loopx"
-    entry_preview = materialize_loopx_entry_skill(
+    # Auto-repair never replaces an existing entry. Previewing it as an
+    # explicit upgrade can reject a custom file before repairing its siblings.
+    entry_preview = {} if execute and preserve_existing else materialize_loopx_entry_skill(
         skills_dir=target_root,
         execute=False,
         cli_bin=effective_cli_bin,
@@ -482,7 +484,7 @@ def workflow_skill_install(
             "install_command": interpreter_invocation(install_command[0], install_command[1:]),
         }
 
-    if entry_preview["status"] not in MANAGED_ENTRY_PREVIEW_STATUSES:
+    if not preserve_existing and entry_preview["status"] not in MANAGED_ENTRY_PREVIEW_STATUSES:
         return {
             "ok": False,
             "schema_version": WORKFLOW_SKILL_INSTALL_SCHEMA_VERSION,
@@ -529,22 +531,15 @@ def workflow_skill_install(
                 target,
             )
         entry_target = target_root / "loopx"
-        entry_has_skill_md = (
-            entry_target.is_dir()
-            and not entry_target.is_symlink()
-            and (entry_target / "SKILL.md").is_file()
-            and not (entry_target / "SKILL.md").is_symlink()
-        )
-        entry_unsafe_incomplete = (
-            entry_target.is_symlink()
-            or (entry_target.exists() and not entry_target.is_dir())
-            or (entry_target.is_dir() and ((entry_target / "SKILL.md").is_symlink() or (entry_target / "SKILL.md").is_dir()))
-        )
-        if preserve_existing and entry_has_skill_md:
-            entry = {"status": "preserved_existing", "skill_path": str(entry_target / "SKILL.md")}
-            preserved_any = True
-        elif preserve_existing and entry_unsafe_incomplete:
-            entry = {"status": "preserved_incomplete", "skill_path": str(entry_target / "SKILL.md")}
+        if preserve_existing and (entry_target.exists() or entry_target.is_symlink()):
+            # Generate outside the user's directory, then apply the same one-file
+            # repair as for packaged skills. Never touch existing companion files.
+            with tempfile.TemporaryDirectory() as staging:
+                materialize_loopx_entry_skill(
+                    skills_dir=Path(staging), execute=True, cli_bin=effective_cli_bin, host_surface=host_surface,
+                )
+                status = _backfill_missing_skill_md(Path(staging) / "loopx", entry_target)
+            entry = {"status": status, "skill_path": str(entry_target / "SKILL.md")}
             preserved_any = True
         else:
             entry = materialize_loopx_entry_skill(
@@ -585,7 +580,9 @@ def workflow_skill_install(
             if installed.get(skill_id) == "preserved_incomplete"
             or not (target_root / skill_id / "SKILL.md").is_file()
         ]
-        all_present = not incomplete_skill_ids and entry.get("status") != "preserved_incomplete"
+        if entry.get("status") == "preserved_incomplete":
+            incomplete_skill_ids.append("loopx")
+        all_present = not incomplete_skill_ids
         return {
             "ok": all_present,
             "schema_version": WORKFLOW_SKILL_INSTALL_SCHEMA_VERSION,
@@ -778,55 +775,41 @@ def ensure_turn_codex_workflow_skills(codex_home: Path) -> dict[str, Any]:
     skills_dir = home / "skills"
     if skills_dir.is_symlink():
         return {"ok": False, "status": "skipped_symlink_skills_dir", "installed_skill_ids": []}
-    missing = [
-        skill_id
-        for skill_id in PACKAGED_HOST_SKILL_IDS
-        if not (skills_dir / skill_id / "SKILL.md").is_file()
-    ]
+    # Use the same complete set as workflow_skill_install's readback. The
+    # generated entry lives alongside the seven source-backed skill directories.
+    required = ARK_MANAGED_AGENT_REQUIRED_SKILL_IDS
+
+    def present(skill_id: str) -> bool:
+        directory = skills_dir / skill_id
+        document = directory / "SKILL.md"
+        return not directory.is_symlink() and not document.is_symlink() and document.is_file()
+
+    missing = [skill_id for skill_id in required if not present(skill_id)]
     if not missing:
-        return {"ok": True, "status": "already_loaded", "installed_skill_ids": list(PACKAGED_HOST_SKILL_IDS)}
+        return {"ok": True, "status": "already_loaded", "installed_skill_ids": list(required)}
     if not os.access(home, os.W_OK) or (skills_dir.exists() and not os.access(skills_dir, os.W_OK)):
-        return {
-            "ok": False,
-            "status": "repair_required",
-            "missing_skill_ids": missing,
-            "incomplete_skill_ids": missing,
-            "installed_skill_ids": [sid for sid in PACKAGED_HOST_SKILL_IDS if sid not in missing],
-            "reason": "skills directory is not writable for automatic workflow skill backfill",
-        }
-    source = resolve_workflow_skill_source()
-    if not source.get("available"):
-        return {
-            "ok": True,
-            "status": "skipped_source_unavailable",
-            "missing_skill_ids": missing,
-            "installed_skill_ids": [],
-        }
-    try:
-        result = workflow_skill_install(skills_dir=skills_dir, execute=True, preserve_existing=True)
-    except OSError as exc:
-        return {
-            "ok": False,
-            "status": "repair_required",
-            "missing_skill_ids": missing,
-            "incomplete_skill_ids": missing,
-            "installed_skill_ids": [],
-            "reason": str(exc),
-        }
-    present = [sid for sid in PACKAGED_HOST_SKILL_IDS if (skills_dir / sid / "SKILL.md").is_file()]
-    incomplete = list(result.get("incomplete_skill_ids") or [sid for sid in PACKAGED_HOST_SKILL_IDS if sid not in present])
+        result = {"reason": "skills directory is not writable for automatic workflow skill backfill"}
+    else:
+        try:
+            result = workflow_skill_install(skills_dir=skills_dir, execute=True, preserve_existing=True)
+        except OSError as exc:
+            result = {"reason": str(exc)}
+    # Trust what the next Host can actually read, including a partially
+    # successful install or a preserved but incomplete entry directory.
+    installed = [skill_id for skill_id in required if present(skill_id)]
+    incomplete = [skill_id for skill_id in required if skill_id not in installed]
     if result.get("ok") and not incomplete:
         return {
             "ok": True,
             "status": "installed",
             "missing_skill_ids": missing,
-            "installed_skill_ids": present,
+            "installed_skill_ids": installed,
         }
     return {
         "ok": False,
         "status": "repair_required",
         "missing_skill_ids": missing,
         "incomplete_skill_ids": incomplete,
-        "installed_skill_ids": present,
+        "installed_skill_ids": installed,
         "reason": str(result.get("reason") or "one or more workflow skill directories could not be safely repaired"),
     }

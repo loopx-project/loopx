@@ -546,6 +546,24 @@ def test_ensure_turn_codex_workflow_skills_materializes_and_guards_symlinks(tmp_
     assert second["ok"] is True
     assert second["status"] == "already_loaded"
 
+    # The generated entry routes a managed session to the Kernel. It can go
+    # missing independently of all the packaged workflow directories.
+    entry = codex_home / "skills" / "loopx" / "SKILL.md"
+    original = entry.read_bytes()
+    entry.unlink()
+    (entry.parent / "notes.md").write_text("custom")
+    recovered = ensure_turn_codex_workflow_skills(codex_home)
+    assert recovered["status"] == "installed"
+    assert recovered["missing_skill_ids"] == ["loopx"]
+    assert "loopx" in recovered["installed_skill_ids"]
+    assert entry.read_bytes() == original
+    assert (entry.parent / "notes.md").read_text() == "custom"
+    entry.unlink()
+    entry.mkdir()
+    refused = ensure_turn_codex_workflow_skills(codex_home)
+    assert refused["status"] == "repair_required" and refused["incomplete_skill_ids"] == ["loopx"]
+    assert entry.is_dir()
+
     # 3) Symlinked skills/ directory is refused without following symlinks.
     symlink_home = tmp_path / ".codex-symlink"
     symlink_home.mkdir()
@@ -556,6 +574,30 @@ def test_ensure_turn_codex_workflow_skills_materializes_and_guards_symlinks(tmp_
     assert refused["ok"] is False
     assert refused["status"] == "skipped_symlink_skills_dir"
     assert not (external_target / "loopx-project").exists()
+
+
+def test_workflow_repair_is_independent_of_custom_or_blocked_entry(tmp_path):
+    from loopx.workflow_skill_install import ensure_turn_codex_workflow_skills
+
+    entry = tmp_path / "skills" / "loopx" / "SKILL.md"
+    entry.parent.mkdir(parents=True)
+    entry.write_bytes(b"---\nname: loopx\ndescription: custom\n---\n# Custom\n")
+    custom = entry.read_bytes()
+    sibling = tmp_path / "skills" / "loopx-project" / "SKILL.md"
+    assert ensure_turn_codex_workflow_skills(tmp_path)["ok"]
+    assert entry.read_bytes() == custom and sibling.is_file()
+    entry.unlink()
+    entry.mkdir()
+    sibling.unlink()
+    partial = ensure_turn_codex_workflow_skills(tmp_path)
+    assert partial["incomplete_skill_ids"] == ["loopx"]
+    assert entry.is_dir() and sibling.is_file()
+    entry.rmdir()
+    outside = tmp_path / "other"
+    outside.mkdir()
+    (entry.parent / "agents").symlink_to(outside, target_is_directory=True)
+    assert ensure_turn_codex_workflow_skills(tmp_path)["ok"]
+    assert entry.is_file() and not list(outside.iterdir())
 
 
 def test_ensure_turn_codex_workflow_skills_preserves_customized_directories_on_backfill_and_resume(
