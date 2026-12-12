@@ -373,6 +373,425 @@ def test_acquire_steward_task_lease_recovers_from_historical_identity_mismatch(m
     assert active_keys == ["managed-session.advancement.abc"]
 
 
+def test_acquire_steward_task_lease_renews_same_agent_active_lease_and_rejects_peer(monkeypatch, tmp_path):
+    import pytest
+
+    from loopx.capabilities.native_chat import steward_commands
+
+    claim_key = "claim-" + "a" * 64
+    exec_key = "managed-session.advancement.next"
+    calls: list[list[str]] = []
+    live_lease = {
+        "version": 2,
+        "lease_epoch": 2,
+        "idempotency_key": claim_key,
+        "owner": "worker",
+        "status": "active",
+    }
+
+    def fake_same_owner(_controller, argv, **_kwargs):
+        calls.append(list(argv))
+        if argv[:2] == ["task-lease", "inspect"]:
+            return {"ok": True, "active": True, "lease": dict(live_lease)}
+        if argv[:2] == ["task-lease", "acquire"]:
+            raise steward_commands.NativeStewardCommandError({"ok": False, "error_code": "todo_lease_conflict"})
+        assert argv[:2] == ["task-lease", "transfer"]
+        assert argv[argv.index("--owner") + 1] == "worker"
+        assert argv[argv.index("--idempotency-key") + 1] == claim_key
+        assert argv[argv.index("--new-owner") + 1] == "worker"
+        assert argv[argv.index("--new-idempotency-key") + 1] == exec_key
+        assert argv[argv.index("--expected-version") + 1] == "2"
+        live_lease.update({"version": 3, "lease_epoch": 3, "idempotency_key": exec_key})
+        return {"ok": True, "lease": dict(live_lease)}
+
+    monkeypatch.setattr(steward_commands, "native_command", fake_same_owner)
+    monkeypatch.setattr(steward_commands, "_has_active_unsettled_turn_for_claim", lambda *_a, **_kw: False)
+    monkeypatch.setattr(steward_commands, "native_goal_source", lambda *_a, **_kw: (tmp_path / "reg.json", tmp_path))
+    request = {
+        "actor": {"goal_id": "g1", "agent_id": "worker"},
+        "todo_id": "todo_1",
+        "turn_instance_id": exec_key,
+    }
+    adopted = steward_commands.acquire_steward_task_lease(
+        Mock(),
+        request,
+        "turn-101",
+        recovery=False,
+        admission_retry=False,
+        claim_args=None,
+    )
+    assert adopted["version"] == 3
+    assert adopted["lease_epoch"] == 3
+    assert adopted["idempotency_key"] == exec_key
+    assert [c[:2] for c in calls] == [["task-lease", "inspect"], ["task-lease", "inspect"], ["task-lease", "transfer"]]
+
+    # A second live Turn for the same agent sees the consumed execution key and MUST fail closed
+    # without mutating Turn 1's active lease version or epoch.
+    calls.clear()
+    with pytest.raises(steward_commands.NativeStewardCommandError):
+        steward_commands.acquire_steward_task_lease(
+            Mock(),
+            {**request, "turn_instance_id": "managed-session.advancement.second"},
+            "turn-102",
+            recovery=False,
+            admission_retry=False,
+            claim_args=None,
+        )
+    assert [c[:2] for c in calls] == [["task-lease", "inspect"], ["task-lease", "acquire"]]
+    assert live_lease == {
+        "version": 3,
+        "lease_epoch": 3,
+        "idempotency_key": exec_key,
+        "owner": "worker",
+        "status": "active",
+    }
+
+    # Turn 1's own idempotent resume_turn_key path matches its transferred execution key cleanly.
+    calls.clear()
+    resumed = steward_commands.acquire_steward_task_lease(
+        Mock(),
+        {**request, "resume_turn_key": "sha256:" + "9" * 64},
+        "turn-101",
+        recovery=False,
+        admission_retry=False,
+        claim_args=None,
+    )
+    assert resumed == live_lease
+    assert [c[:2] for c in calls] == [["task-lease", "inspect"]]
+
+
+    # Another concurrent execution lease owned by the same agent (non-claim-* key)
+    # and periodic-report work must still go through acquire fencing.
+    for extra_key, extra_work_kind in (("another-execution", "native_turn"), (claim_key, "report")):
+        fenced_calls: list[list[str]] = []
+
+        def fake_fenced(_controller, argv, _k=extra_key, **_kwargs):
+            fenced_calls.append(list(argv))
+            if argv[:2] == ["task-lease", "inspect"]:
+                return {
+                    "ok": True,
+                    "active": True,
+                    "lease": {
+                        "version": 2,
+                        "lease_epoch": 2,
+                        "idempotency_key": _k,
+                        "owner": "worker",
+                        "status": "active",
+                    },
+                }
+            raise steward_commands.NativeStewardCommandError({"ok": False, "error_code": "todo_lease_conflict"})
+
+        monkeypatch.setattr(steward_commands, "native_command", fake_fenced)
+        with pytest.raises(steward_commands.NativeStewardCommandError):
+            steward_commands.acquire_steward_task_lease(
+                Mock(),
+                {**request, "work_kind": extra_work_kind},
+                "turn-102",
+                recovery=False,
+                admission_retry=False,
+                claim_args=None,
+            )
+        assert [c[:2] for c in fenced_calls] == [["task-lease", "inspect"], ["task-lease", "acquire"]]
+
+    # Active lease owned by another peer must still attempt acquire and fail closed.
+    peer_calls: list[list[str]] = []
+
+    def fake_peer_owner(_controller, argv, **_kwargs):
+        peer_calls.append(list(argv))
+        if argv[:2] == ["task-lease", "inspect"]:
+            return {
+                "ok": True,
+                "active": True,
+                "lease": {"version": 2, "idempotency_key": "claim-peer", "owner": "peer-agent", "status": "active"},
+            }
+        raise steward_commands.NativeStewardCommandError(
+            {"ok": False, "error_code": "todo_lease_conflict", "error": "todo_lease_conflict"}
+        )
+
+    monkeypatch.setattr(steward_commands, "native_command", fake_peer_owner)
+    with pytest.raises(steward_commands.NativeStewardCommandError):
+        steward_commands.acquire_steward_task_lease(
+            Mock(),
+            request,
+            "turn-102",
+            recovery=False,
+            admission_retry=False,
+            claim_args=None,
+        )
+    assert [c[:2] for c in peer_calls] == [["task-lease", "inspect"], ["task-lease", "acquire"]]
+
+
+def test_adopt_claim_lease_transfer_blocks_second_live_turn_and_preserves_first_proof(tmp_path, monkeypatch):
+    """Both File and SQLite backends atomically consume the claim preparation lease via transfer."""
+    import io
+    import json
+    from contextlib import redirect_stdout
+    from types import SimpleNamespace
+    import pytest
+
+    from loopx.capabilities.native_chat import steward_commands
+    from loopx.cli import main as cli_main
+
+    for provider in ("file", "sqlite"):
+        base_dir = tmp_path / provider
+        proj = base_dir / "proj"
+        proj.mkdir(parents=True)
+        reg = base_dir / "registry.json"
+        rt = base_dir / "runtime"
+        rt.mkdir(parents=True)
+        base = ["--format", "json", "--registry", str(reg), "--runtime-root", str(rt)]
+
+        def run_cli(*args: str):
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = cli_main([*base, *args])
+            return rc, json.loads(buf.getvalue())
+
+        rc, out = run_cli("connect", "--goal-id", "g1", "--project", str(proj), "--objective", "Test")
+        assert rc == 0, out
+        rc, out = run_cli("register-agent", "--goal-id", "g1", "--agent-id", "worker", "--execute")
+        assert rc == 0, out
+        rc, out = run_cli("handoff-mode", "set", "--goal-id", "g1", "--mode", "hard_lease")
+        assert rc == 0, out
+        if provider == "file":
+            plan_file = base_dir / "migration-plan.json"
+            rc, plan = run_cli(
+                "authority-archive", "plan-migration", "--goal-id", "g1",
+                "--plan", str(plan_file), "--provider", "file",
+            )
+            assert rc == 0, plan
+            rc, out = run_cli(
+                "authority-archive", "migrate", "--goal-id", "g1",
+                "--plan", str(plan_file), "--plan-sha256", plan["plan_sha256"], "--execute",
+            )
+            assert rc == 0, out
+        rc, added = run_cli(
+            "todo", "add", "--goal-id", "g1", "--role", "agent", "--priority", "P1",
+            "--task-class", "advancement_task", "--text", "Work", "--execute",
+        )
+        assert rc == 0, added
+        todo_id = added["todo_id"]
+        rc, claimed = run_cli(
+            "todo", "claim", "--goal-id", "g1", "--todo-id", todo_id, "--agent-id", "worker", "--claimed-by", "worker",
+        )
+        assert rc == 0, claimed
+        assert str(claimed.get("source_authority") or "").startswith(provider), claimed
+
+        ctrl = SimpleNamespace(registry_path=reg, coordination_runtime_root=rt)
+        req1 = {"actor": {"goal_id": "g1", "agent_id": "worker"}, "todo_id": todo_id, "turn_instance_id": "turn-exec-1"}
+        lease1 = steward_commands.acquire_steward_task_lease(
+            ctrl, req1, "t1", recovery=False, admission_retry=False, claim_args=None,
+        )
+        assert lease1["idempotency_key"] == "turn-exec-1"
+        assert lease1["version"] == 2 and lease1["lease_epoch"] == 2
+
+        req2 = {"actor": {"goal_id": "g1", "agent_id": "worker"}, "todo_id": todo_id, "turn_instance_id": "turn-exec-2"}
+        with pytest.raises(steward_commands.NativeStewardCommandError):
+            steward_commands.acquire_steward_task_lease(
+                ctrl, req2, "t2", recovery=False, admission_retry=False, claim_args=None,
+            )
+        rc, inspected = run_cli("task-lease", "inspect", "--goal-id", "g1", "--todo-id", todo_id)
+        assert rc == 0 and inspected["active"] is True
+        assert inspected["lease"]["idempotency_key"] == "turn-exec-1"
+        assert inspected["lease"]["version"] == 2 and inspected["lease"]["lease_epoch"] == 2
+
+        resumed = steward_commands.acquire_steward_task_lease(
+            ctrl, {**req1, "resume_turn_key": "sha256:" + "1" * 64}, "t1",
+            recovery=False, admission_retry=False, claim_args=None,
+        )
+        assert resumed["version"] == 2 and resumed["idempotency_key"] == "turn-exec-1"
+
+        # Variant 2: Turn 1 claims natively via claim_args (preparation path) and stays open.
+        # Lease must be bound to Turn 1's turn_instance_id immediately so Turn 2 cannot hijack it.
+        rc, added2 = run_cli(
+            "todo", "add", "--goal-id", "g1", "--role", "agent", "--priority", "P1",
+            "--task-class", "advancement_task", "--text", "Native claim work", "--execute",
+        )
+        assert rc == 0, added2
+        todo2 = added2["todo_id"]
+        req_native_1 = {"actor": {"goal_id": "g1", "agent_id": "worker"}, "todo_id": todo2, "turn_instance_id": "turn-native-1"}
+        claim_args = [
+            "todo", "claim", "--goal-id", "g1", "--todo-id", todo2,
+            "--agent-id", "worker", "--claimed-by", "worker",
+        ]
+        native_lease1 = steward_commands.acquire_steward_task_lease(
+            ctrl, req_native_1, "tn1", recovery=False, admission_retry=False, claim_args=claim_args,
+        )
+        assert native_lease1["idempotency_key"] == "turn-native-1"
+        assert native_lease1["version"] == 2 and native_lease1["lease_epoch"] == 2
+
+        # Same-Turn replay with identical claim_args/turn_id returns Turn 1's bound lease idempotently.
+        native_replay = steward_commands.acquire_steward_task_lease(
+            ctrl, req_native_1, "tn1", recovery=False, admission_retry=False, claim_args=claim_args,
+        )
+        assert native_replay["idempotency_key"] == "turn-native-1"
+        assert native_replay["version"] == 2 and native_replay["lease_epoch"] == 2
+
+        # Concurrent Turn 2 for the same agent (explicit selection, no claim_args) must be rejected
+        # and MUST leave Turn 1's lease proof intact on both file and sqlite backends.
+        req_native_2 = {"actor": {"goal_id": "g1", "agent_id": "worker"}, "todo_id": todo2, "turn_instance_id": "turn-native-2"}
+        with pytest.raises(steward_commands.NativeStewardCommandError):
+            steward_commands.acquire_steward_task_lease(
+                ctrl, req_native_2, "tn2", recovery=False, admission_retry=False, claim_args=None,
+            )
+        # Variant 2b (Dual automatic claim): Concurrent Turn 2 ALSO passes claim_args while Turn 1 is live.
+        # Must be rejected BEFORE mutating Turn 1's lease version/epoch or releasing it, and Turn 1's
+        # _task_lease_proof check must remain valid!
+        with pytest.raises(steward_commands.NativeStewardCommandError):
+            steward_commands.acquire_steward_task_lease(
+                ctrl, req_native_2, "tn2-auto", recovery=False, admission_retry=False, claim_args=claim_args,
+            )
+        rc, inspected2 = run_cli("task-lease", "inspect", "--goal-id", "g1", "--todo-id", todo2)
+        assert rc == 0 and inspected2["active"] is True
+        assert inspected2["lease"]["idempotency_key"] == "turn-native-1"
+        assert inspected2["lease"]["version"] == 2 and inspected2["lease"]["lease_epoch"] == 2
+
+        # Variant 3: External CLI admits Turn 1 on a `todo claim` lease (`closeout_required=True`).
+        # A subsequent managed Turn 2 (claim_args=None) must NOT transfer Turn 1's lease, and Turn 1
+        # must still commit its original `refresh-state` writeback cleanly on both file and sqlite.
+        rc, added3 = run_cli(
+            "todo", "add", "--goal-id", "g1", "--role", "agent", "--priority", "P1",
+            "--task-class", "advancement_task", "--text", "CLI admitted work", "--execute",
+        )
+        assert rc == 0, added3
+        todo3 = added3["todo_id"]
+        rc, claimed3 = run_cli(
+            "todo", "claim", "--goal-id", "g1", "--todo-id", todo3,
+            "--agent-id", "worker", "--claimed-by", "worker",
+        )
+        assert rc == 0, claimed3
+        rc, insp3_init = run_cli("task-lease", "inspect", "--goal-id", "g1", "--todo-id", todo3)
+        assert rc == 0 and insp3_init["active"] is True, insp3_init
+        lease3 = insp3_init["lease"]
+        orig_key3 = lease3["idempotency_key"]
+        rc, admitted3 = run_cli(
+            "quota", "should-run", "--goal-id", "g1", "--agent-id", "worker",
+            "--codex-app", "--turn-instance-id", "cli-turn-1", "--todo-id", todo3,
+            "--context-delivery", "off",
+        )
+        assert rc == 0 and admitted3["effective_action"] == "normal_run", admitted3
+        hb = admitted3.get("heartbeat_receipt") or {}
+        assert hb.get("status") == "committed" and hb.get("closeout_required") is True, hb
+
+        # Managed Turn 2 tries to take over with a different turn_instance_id -> must be rejected!
+        req_cli_conflict = {
+            "actor": {"goal_id": "g1", "agent_id": "worker"},
+            "todo_id": todo3,
+            "turn_instance_id": "managed-turn-2",
+        }
+        with pytest.raises(steward_commands.NativeStewardCommandError):
+            steward_commands.acquire_steward_task_lease(
+                ctrl, req_cli_conflict, "m2", recovery=False, admission_retry=False, claim_args=None,
+            )
+        # Variant 3b: Managed Turn 2 re-claims the same Todo via claim_args -> MUST ALSO be rejected!
+        claim_args3 = [
+            "todo", "claim", "--goal-id", "g1", "--todo-id", todo3,
+            "--agent-id", "worker", "--claimed-by", "worker",
+        ]
+        with pytest.raises(steward_commands.NativeStewardCommandError):
+            steward_commands.acquire_steward_task_lease(
+                ctrl,
+                {**req_cli_conflict, "turn_instance_id": "managed-turn-2-reclaim"},
+                "m2-reclaim",
+                recovery=False,
+                admission_retry=False,
+                claim_args=claim_args3,
+            )
+        rc, inspected3 = run_cli("task-lease", "inspect", "--goal-id", "g1", "--todo-id", todo3)
+        assert rc == 0 and inspected3["active"] is True
+        assert inspected3["lease"]["idempotency_key"] == orig_key3
+        assert inspected3["lease"]["version"] == 1 and inspected3["lease"]["lease_epoch"] == 1
+
+        # CLI Turn 1 still executes its real `refresh-state` writeback cleanly using its original proof.
+        rc, wb = run_cli(
+            "refresh-state", "--goal-id", "g1", "--agent-id", "worker",
+            "--turn-instance-id", "cli-turn-1",
+            "--todo-id", todo3,
+            "--task-lease-expected-version", str(lease3["version"]),
+            "--task-lease-idempotency-key", str(orig_key3),
+            "--classification", "bounded_progress",
+            "--delivery-batch-scale", "single_surface",
+            "--delivery-outcome", "outcome_progress",
+            "--delivery-boundary", "in_flight_continuation",
+            "--next-action", "Continue next task.",
+            "--progress-result-class", "advanced",
+            "--progress-evidence-id", "evidence:cli-turn-1-preserved",
+            "--no-global-sync",
+            "--suppress-external-sinks",
+        )
+        assert rc == 0, wb
+
+        # Variant 4: CLI admission interleaves AFTER outer inspect and BEFORE the locked adoption check.
+        # Holding the shared rollout_event_log lock serializes admission and transfer, so the locked
+        # re-check observes the newly admitted CLI Turn and refuses transfer while CLI Turn 1 commits.
+        rc, out = run_cli("register-agent", "--goal-id", "g1", "--agent-id", "worker-race", "--execute")
+        assert rc == 0, out
+        rc, added4 = run_cli(
+            "todo", "add", "--goal-id", "g1", "--role", "agent", "--priority", "P1",
+            "--task-class", "advancement_task", "--text", "Interleaved CLI admission work", "--execute",
+        )
+        assert rc == 0, added4
+        todo4 = added4["todo_id"]
+        rc, claimed4 = run_cli(
+            "todo", "claim", "--goal-id", "g1", "--todo-id", todo4,
+            "--agent-id", "worker-race", "--claimed-by", "worker-race",
+        )
+        assert rc == 0, claimed4
+        rc, insp4_init = run_cli("task-lease", "inspect", "--goal-id", "g1", "--todo-id", todo4)
+        lease4 = insp4_init["lease"]
+        orig_key4 = lease4["idempotency_key"]
+
+        orig_try_adopt = steward_commands._try_adopt_claim_lease
+        interleaved = {"done": False}
+
+        def _interleave_cli_admission_before_lock(*args, **kwargs):
+            if not interleaved["done"]:
+                interleaved["done"] = True
+                rc_adm, adm4 = run_cli(
+                    "quota", "should-run", "--goal-id", "g1", "--agent-id", "worker-race",
+                    "--codex-app", "--turn-instance-id", "cli-interleaved-1", "--todo-id", todo4,
+                    "--context-delivery", "off",
+                )
+                assert rc_adm == 0 and (adm4.get("heartbeat_receipt") or {}).get("closeout_required") is True, adm4
+            return orig_try_adopt(*args, **kwargs)
+
+        monkeypatch.setattr(steward_commands, "_try_adopt_claim_lease", _interleave_cli_admission_before_lock)
+        try:
+            with pytest.raises(steward_commands.NativeStewardCommandError):
+                steward_commands.acquire_steward_task_lease(
+                    ctrl,
+                    {"actor": {"goal_id": "g1", "agent_id": "worker-race"}, "todo_id": todo4, "turn_instance_id": "managed-race-2"},
+                    "m4",
+                    recovery=False,
+                    admission_retry=False,
+                    claim_args=None,
+                )
+        finally:
+            monkeypatch.setattr(steward_commands, "_try_adopt_claim_lease", orig_try_adopt)
+
+        rc, insp4_after = run_cli("task-lease", "inspect", "--goal-id", "g1", "--todo-id", todo4)
+        assert rc == 0 and insp4_after["active"] is True
+        assert insp4_after["lease"]["idempotency_key"] == orig_key4
+        assert insp4_after["lease"]["version"] == 1 and insp4_after["lease"]["lease_epoch"] == 1
+        rc, wb4 = run_cli(
+            "refresh-state", "--goal-id", "g1", "--agent-id", "worker-race",
+            "--turn-instance-id", "cli-interleaved-1",
+            "--todo-id", todo4,
+            "--task-lease-expected-version", str(lease4["version"]),
+            "--task-lease-idempotency-key", str(orig_key4),
+            "--classification", "bounded_progress",
+            "--delivery-batch-scale", "single_surface",
+            "--delivery-outcome", "outcome_progress",
+            "--delivery-boundary", "in_flight_continuation",
+            "--next-action", "Continue next task.",
+            "--progress-result-class", "advanced",
+            "--progress-evidence-id", "evidence:cli-interleaved-1",
+            "--no-global-sync",
+            "--suppress-external-sinks",
+        )
+        assert rc == 0, wb4
+
+
 def _qualified_progress_execution(
     *,
     goal_id: str = "g1",

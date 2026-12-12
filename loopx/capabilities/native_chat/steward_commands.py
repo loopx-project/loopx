@@ -6,6 +6,7 @@ Arguments are constructed by the host, never accepted from a model or HTTP body.
 from __future__ import annotations
 
 import argparse
+import re
 from collections.abc import Callable, Mapping
 from datetime import timedelta, timezone
 from pathlib import Path
@@ -173,6 +174,242 @@ def native_command(
     return result
 
 
+def _adopt_same_agent_claim_lease(
+    controller: Any,
+    *,
+    todo_args: list[str],
+    owner: str,
+    retained: Mapping[str, Any],
+    new_idempotency_key: str,
+) -> dict[str, Any]:
+    """Atomically transfer the calling agent's preparation claim lease to this Turn's execution key."""
+    existing_key = str(retained.get("idempotency_key") or "").strip()
+    if not existing_key:
+        raise ValueError("active task lease is missing its idempotency_key")
+    transferred = native_command(
+        controller,
+        [
+            "task-lease",
+            "transfer",
+            *todo_args,
+            "--owner",
+            owner,
+            "--idempotency-key",
+            existing_key,
+            "--new-owner",
+            owner,
+            "--new-idempotency-key",
+            new_idempotency_key,
+            "--ttl-seconds",
+            "3600",
+            "--expected-version",
+            str(retained["version"]),
+        ],
+    ).get("lease")
+    if not isinstance(transferred, dict):
+        raise ValueError("native task lease transfer did not return a lease")
+    return transferred
+
+
+_CLAIM_PREPARATION_LEASE_KEY_RE = re.compile(r"^claim-[0-9a-f]{64}$")
+
+
+def _is_adoptable_same_agent_claim_lease(
+    request: Mapping[str, Any],
+    observed: Mapping[str, Any],
+    retained: Any,
+    *,
+    owner: str,
+) -> bool:
+    """Return True only for the same agent's canonical `todo claim` preparation lease."""
+    if request.get("work_kind") == "report":
+        return False
+    if observed.get("active") is not True or not isinstance(retained, dict):
+        return False
+    if retained.get("owner") != owner:
+        return False
+    return _CLAIM_PREPARATION_LEASE_KEY_RE.fullmatch(
+        str(retained.get("idempotency_key") or "").strip()
+    ) is not None
+
+
+def _has_active_unsettled_turn_for_claim(
+    controller: Any,
+    request: Mapping[str, Any],
+    *,
+    owner: str,
+    registry_path: Path | None = None,
+    runtime_root: Path | None = None,
+) -> bool:
+    """Fail closed when another unsettled Turn already owns this agent's claimed Todo."""
+    from ...control_plane.quota.unsettled_host_turn import owed_host_turn_recovery
+
+    goal_id = str(request["actor"]["goal_id"])
+    todo_id = str(request["todo_id"])
+    target_turn = str(request["turn_instance_id"])
+    if registry_path is None or runtime_root is None:
+        registry_path, runtime_root = native_goal_source(controller, goal_id)
+    owed = owed_host_turn_recovery(
+        registry_path=registry_path,
+        runtime_root=runtime_root,
+        goal_id=goal_id,
+        agent_id=owner,
+    )
+    if not isinstance(owed, Mapping):
+        return False
+    prior_turn = str(owed.get("prior_turn_instance_id") or owed.get("turn_instance_id") or "").strip()
+    if prior_turn and prior_turn == target_turn:
+        return False
+    prior_todo = str(owed.get("todo_id") or "").strip()
+    return not prior_todo or prior_todo == todo_id
+
+
+def _try_adopt_claim_lease(
+    controller: Any,
+    request: Mapping[str, Any],
+    *,
+    todo_args: list[str],
+    owner: str,
+    expected_claim_key: str | None = None,
+) -> dict[str, Any] | None:
+    """Atomically check unsettled Turn ownership and CAS-transfer a claim lease under the admission lock."""
+    from ...file_lock import exclusive_cross_runtime_file_lock
+    from ...rollout_event_log import rollout_event_log_path
+
+    goal_id = str(request["actor"]["goal_id"])
+    target_key = str(request["turn_instance_id"])
+    registry_path, runtime_root = native_goal_source(controller, goal_id)
+    log_path = rollout_event_log_path(runtime_root, goal_id)
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    with exclusive_cross_runtime_file_lock(log_path, operation="steward_adopt_claim_lease"):
+        observed = native_command(controller, ["task-lease", "inspect", *todo_args])
+        retained = observed.get("lease")
+        if (
+            observed.get("active") is True
+            and isinstance(retained, dict)
+            and retained.get("owner") == owner
+            and retained.get("idempotency_key") == target_key
+        ):
+            return retained
+        if not _is_adoptable_same_agent_claim_lease(request, observed, retained, owner=owner):
+            return None
+        if (
+            expected_claim_key is not None
+            and isinstance(retained, dict)
+            and str(retained.get("idempotency_key") or "").strip() != expected_claim_key
+        ):
+            return None
+        if _has_active_unsettled_turn_for_claim(
+            controller,
+            request,
+            owner=owner,
+            registry_path=registry_path,
+            runtime_root=runtime_root,
+        ):
+            return None
+        return _adopt_same_agent_claim_lease(
+            controller,
+            todo_args=todo_args,
+            owner=owner,
+            retained=retained,
+            new_idempotency_key=target_key,
+        )
+
+
+def _bind_native_claim_lease(
+    controller: Any,
+    request: Mapping[str, Any],
+    *,
+    todo_args: list[str],
+    owner: str,
+    claimed_lease: dict[str, Any],
+) -> dict[str, Any]:
+    """Bind a freshly claimed preparation lease to this Turn's execution key before handoff."""
+    target_key = str(request["turn_instance_id"])
+    claim_key = str(claimed_lease.get("idempotency_key") or "").strip()
+    if request.get("work_kind") == "report":
+        return claimed_lease
+    if claim_key == target_key:
+        return claimed_lease
+    if _CLAIM_PREPARATION_LEASE_KEY_RE.fullmatch(claim_key) is None:
+        raise NativeStewardCommandError({
+            "ok": False,
+            "error_code": "todo_lease_conflict",
+            "error": "Todo already has an active execution lease held by another Turn",
+        })
+    adopted = _try_adopt_claim_lease(
+        controller,
+        request,
+        todo_args=todo_args,
+        owner=owner,
+        expected_claim_key=claim_key,
+    )
+    if adopted is not None:
+        return adopted
+    raise NativeStewardCommandError({
+        "ok": False,
+        "error_code": "todo_lease_conflict",
+        "error": "claim preparation lease is already bound to an unsettled or competing Turn",
+    })
+
+
+def _acquire_claim_args_lease(
+    controller: Any,
+    request: Mapping[str, Any],
+    turn_id: str,
+    *,
+    goal_args: list[str],
+    todo_args: list[str],
+    claim_args: list[str],
+) -> dict[str, Any]:
+    """Atomically guard and bind a native `claim_args` preparation lease per Todo."""
+    from ...file_lock import exclusive_file_lock
+
+    actor = request["actor"]
+    goal_id = str(actor["goal_id"])
+    owner = str(actor["agent_id"])
+    target_key = str(request["turn_instance_id"])
+    _reg_path, runtime_root = native_goal_source(controller, goal_id)
+    claim_lock = runtime_root / "goals" / goal_id / "task-leases" / f"{request['todo_id']}.steward-claim"
+    claim_lock.parent.mkdir(parents=True, exist_ok=True)
+    with exclusive_file_lock(claim_lock, operation="steward_native_claim_lease"):
+        pre = native_command(controller, ["task-lease", "inspect", *todo_args])
+        pre_lease = pre.get("lease")
+        if pre.get("active") is True and isinstance(pre_lease, dict):
+            if pre_lease.get("owner") == owner and pre_lease.get("idempotency_key") == target_key:
+                return pre_lease
+            if _is_adoptable_same_agent_claim_lease(request, pre, pre_lease, owner=owner):
+                adopted = _try_adopt_claim_lease(
+                    controller,
+                    request,
+                    todo_args=todo_args,
+                    owner=owner,
+                    expected_claim_key=str(pre_lease.get("idempotency_key") or "").strip(),
+                )
+                if adopted is not None:
+                    return adopted
+            raise NativeStewardCommandError({
+                "ok": False,
+                "error_code": "todo_lease_conflict",
+                "error": "Todo already has an active execution lease held by another Turn or owner",
+            })
+        operation_id = f"todo-claim:native-turn:{turn_id}"
+        claim = native_command(controller, [*claim_args, "--claim-operation-id", operation_id])
+        if claim.get("claim_operation_id") != operation_id:
+            raise ValueError("native task preparation did not return its original claim")
+        receipts = native_command(controller, ["todo", "receipt", *goal_args, "--operation-id", operation_id])["receipts"]
+        lease = receipts[0]["result"].get("lease") if len(receipts) == 1 else None
+        if not isinstance(lease, dict):
+            raise ValueError("native task preparation could not read back its original lease")
+        return _bind_native_claim_lease(
+            controller,
+            request,
+            todo_args=todo_args,
+            owner=owner,
+            claimed_lease=lease,
+        )
+
+
 def acquire_steward_task_lease(
     controller: Any,
     request: Mapping[str, Any],
@@ -187,15 +424,14 @@ def acquire_steward_task_lease(
     goal_args = ["--goal-id", actor["goal_id"]]
     todo_args = [*goal_args, "--todo-id", request["todo_id"]]
     if claim_args is not None:
-        operation_id = f"todo-claim:native-turn:{turn_id}"
-        claim = native_command(controller, [*claim_args, "--claim-operation-id", operation_id])
-        if claim.get("claim_operation_id") != operation_id:
-            raise ValueError("native task preparation did not return its original claim")
-        receipts = native_command(controller, ["todo", "receipt", *goal_args, "--operation-id", operation_id])["receipts"]
-        lease = receipts[0]["result"].get("lease") if len(receipts) == 1 else None
-        if not isinstance(lease, dict):
-            raise ValueError("native task preparation could not read back its original lease")
-        return lease
+        return _acquire_claim_args_lease(
+            controller,
+            request,
+            turn_id,
+            goal_args=goal_args,
+            todo_args=todo_args,
+            claim_args=claim_args,
+        )
 
     observed = native_command(controller, ["task-lease", "inspect", *todo_args])
     retained = observed.get("lease")
@@ -206,6 +442,24 @@ def acquire_steward_task_lease(
                 or retained.get("idempotency_key") != request["turn_instance_id"]):
             raise ValueError("the original report launch lease is no longer active")
         return retained
+    if (
+        not recovery
+        and not request.get("resume_turn_key")
+        and _is_adoptable_same_agent_claim_lease(
+            request,
+            observed,
+            retained,
+            owner=str(actor["agent_id"]),
+        )
+    ):
+        adopted = _try_adopt_claim_lease(
+            controller,
+            request,
+            todo_args=todo_args,
+            owner=str(actor["agent_id"]),
+        )
+        if adopted is not None:
+            return adopted
 
     version = retained["version"] if retained else 0
     suffix = (".validation-recovery." + str(version) if recovery else
