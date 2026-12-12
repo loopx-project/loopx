@@ -4504,6 +4504,7 @@ button.goal-distance-chip:hover {
   .steward-board-disclosure-chevron { transition: none; }
 }
 
+.goal-cadence button[aria-disabled='true'] { opacity: .55; cursor: default; }
 .report-schedule { margin: 12px 0; }
 .report-schedule summary { cursor: pointer; padding: 8px 0; }
 .goal-report-schedule-body { display: grid; gap: 10px; overflow-wrap: anywhere; }

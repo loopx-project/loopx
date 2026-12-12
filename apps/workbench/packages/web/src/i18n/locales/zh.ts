@@ -5146,6 +5146,22 @@ export const zh = {
   'a2ui.synth.openWork': '未完成的工作',
   'a2ui.synth.openWorkPartial': (shown: number, total: number) => `未完成的工作 · 列出 ${shown}/${total}`,
   'a2ui.synth.monitors': '周期巡检',
+  'loopx.cadence.title': '自动执行间隔',
+  'loopx.cadence.boundary': '分别约束每个 Agent。受管 Turn 在启动前检查；其他宿主仅提供排程建议。不创建排程、不保证下次运行时间；手动执行和更严格的 Agent 规则不变。',
+  'loopx.cadence.absent': '尚未设置 Goal 级间隔。',
+  'loopx.cadence.zero': 'Goal 级间隔已明确设为 0（不限制）。',
+  'loopx.cadence.current': (minutes: number) => `当前 Goal 级间隔：${minutes} 分钟`,
+  'loopx.cadence.minutes': '最小间隔（分钟）',
+  'loopx.cadence.range': '0–525600；0 仅取消此 Goal 级限制，不停止自动执行。',
+  'loopx.cadence.reduction': '我允许缩短或取消此间隔，自动执行可能更频繁。',
+  'loopx.cadence.confirm': '确认保存间隔',
+  'loopx.cadence.preview': (minutes: number) => `将 Goal 级间隔设为 ${minutes} 分钟。确认后仅保存此规则，不启动执行。`,
+  'loopx.cadence.saved': '间隔已保存并从同一机器核对。',
+  'loopx.cadence.reloadRequired': '先重新读取当前机器状态，再编辑。',
+  'loopx.cadence.writeUnknown': '写入结果尚未核验，可能已保存；不要重复提交。',
+  'loopx.cadence.openContext': (title: string) => `在「${title}」中编辑间隔`,
+  'loopx.cadence.contextUnavailable': '无法核验当前工作会话；请重新读取或选择已有可写会话。',
+  'loopx.cadence.readOnly': '只读查看；需要已有可写工作会话才能编辑。',
 };
 
 export type Messages = typeof zh;
