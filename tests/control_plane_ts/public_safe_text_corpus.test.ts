@@ -228,3 +228,57 @@ test("the narrower tier still rejects every value and assignment shape", () => {
     assert.doesNotThrow(() => checkpoint(value), value.slice(0, 24));
   }
 });
+
+test("URL userinfo credential scan stays bounded on long separator runs and preserves RFC 3986 scheme coverage", () => {
+  const secretPart = "sample" + "123";
+  for (const url of [
+    `https://deploy:${secretPart}@internal.example.com/repo`,
+    `http://deploy:${secretPart}@internal.example.com/repo`,
+    `ssh://deploy:${secretPart}@internal.example.com/repo`,
+    `git+https://deploy:${secretPart}@internal.example.com/repo`,
+    `postgres://deploy:${secretPart}@internal.example.com/app`,
+    `-https://deploy:${secretPart}@internal.example.com/repo`,
+    `123-https://deploy:${secretPart}@internal.example.com/repo`,
+    `_prefix-https://deploy:${secretPart}@internal.example.com/repo`,
+    `foo_123-git+https://deploy:${secretPart}@internal.example.com/repo`,
+    `custom+very-long-scheme-over-thirty-two-characters.v2://deploy:${secretPart}@internal.example.com/repo`,
+    `x${"a".repeat(63)}://deploy:${secretPart}@internal.example.com/repo`,
+  ]) {
+    assert.ok(
+      INTERNAL_STATE_SHAPE_PATTERNS.some((pattern) => pattern.test(url)),
+      url.split("://")[0],
+    );
+  }
+  for (const url of [
+    `_https://deploy:${secretPart}@internal.example.com/repo`,
+    `123https://deploy:${secretPart}@internal.example.com/repo`,
+    `123-456://deploy:${secretPart}@internal.example.com/repo`,
+    `---://deploy:${secretPart}@internal.example.com/repo`,
+    `custom+very-long-scheme-over-thirty-two-characters.v2://example.com/docs/public-guide`,
+  ]) {
+    assert.equal(
+      INTERNAL_STATE_SHAPE_PATTERNS.some((pattern) => pattern.test(url)),
+      false,
+      url.split("://")[0],
+    );
+  }
+  for (const [label, payload] of [
+    ["a-", `/* ${"a-".repeat(50000)} */`],
+    ["a.", `/* ${"a.".repeat(50000)} */`],
+    ["a+", `/* ${"a+".repeat(50000)} */`],
+    ["1-", `/* ${"1-".repeat(50000)} */`],
+    ["1-a-", `/* ${"1-a-".repeat(25000)} */`],
+    ["+++", `/* ${"+".repeat(100000)} */`],
+    ["...", `/* ${".".repeat(100000)} */`],
+    ["1--", `/* ${"1--".repeat(33000)} */`],
+    ["_a-", `/* _${"a-".repeat(50000)} */`],
+  ] as const) {
+    const started = performance.now();
+    assert.equal(
+      INTERNAL_STATE_SHAPE_PATTERNS.some((pattern) => pattern.test(payload)),
+      false,
+    );
+    const elapsedMs = performance.now() - started;
+    assert.ok(elapsedMs < 1000, `${label} took ${elapsedMs.toFixed(1)}ms`);
+  }
+});

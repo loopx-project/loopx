@@ -47,7 +47,7 @@ interpretation table。进入 Kernel 实现前，建议先读第 1 讲，再按�
 
 ### 环境与证据范围 {#checkpoint-environment}
 
-测试命令在完整 LoopX 源码 checkout 的根目录执行，不在业务项目中执行。需要 Python 3.11+、Node.js 22.22.3+、uv 与 test extra；安装依赖可能访问包源。先记录实际 checkout：
+测试命令在完整 LoopX 源码 checkout 的根目录执行，不在业务项目中执行。需要 Python 3.11+、Node.js 24.21.0+、uv 与 test extra；安装依赖可能访问包源。先记录实际 checkout：
 
 ```bash
 git rev-parse HEAD

@@ -43,17 +43,24 @@ import { sendToolArtifact } from './borrowing-server.js';
 import { PetService } from './pets.js';
 import { CoreError, coreJson } from './adapters/loopx/core.js';
 import { corePath, coreUrl, proxyToCore } from './adapters/loopx/proxy.js';
+import { isLoopxPermission } from './adapters/loopx/binding.js';
 import type { LoopxService } from './adapters/loopx/service.js';
 import { LinkTokens } from './link-tokens.js';
 import { todoStages } from './todo-stage.js';
 import { teamMessage } from './teams.js';
 import type { LoopDiscovery } from './loop-discovery.js';
 import type { LoopGoalDraft } from './loop-goal-draft.js';
+import type { ProductLoopsService } from './product-loops.js';
+import { createStitchLoopRouter, type GoalDetailLoader } from './stitch-loop-routes.js';
 
 export interface HttpDeps {
   loopx?: LoopxService;
   loopDiscovery?: LoopDiscovery;
   loopGoalDraft?: LoopGoalDraft;
+  /** Local product-loop state and A2UI Goal surfaces. Routes stay available without Core. */
+  loops?: ProductLoopsService;
+  /** Best-effort native Goal title/todo/acceptance projection; failures degrade to local data. */
+  goalDetailLoader?: GoalDetailLoader;
   /** Optional explicit LoopX Core URL override (defaults to `loopx.coreEndpoint` when attached). */
   coreUrl?: URL;
   push?: PushService;
@@ -320,6 +327,12 @@ function serveDownload(
 export function createHttpServer(deps: HttpDeps): Server {
   const { manager, registry, terminals, desktop, hosts, scheduler, extensions, voice, trusted, token, webDir, version, autotitle, localSessions, machineUsage } = deps;
   const pets = deps.pets ?? new PetService();
+  const stitchLoopRouter = createStitchLoopRouter({
+    loops: deps.loops,
+    goalDetailLoader: deps.goalDetailLoader,
+    readJson,
+    sendJson,
+  });
   const withCurrentRoots = <T>(operation: () => Promise<T>) =>
     manager.dirs ? manager.dirs.withCurrentRoots(operation) : operation();
 
@@ -451,6 +464,10 @@ export function createHttpServer(deps: HttpDeps): Server {
       if (!goalDraft) throw new HttpError(503, 'goal draft unavailable');
       return sendJson(res, 200, await goalDraft.draft(await readJson(req)));
     }
+
+    // Workbench-owned Goal surfaces and product loops precede the Core proxy so they also work
+    // when LoopX Core is stopped. Unknown actions fail closed here and never become Core writes.
+    if (await stitchLoopRouter(req, res, url, method)) return;
 
     // App-port report preview grant: Bearer-authenticated, zero Core mutation, issues a path-scoped
     // cookie for the isolated preview origin.
@@ -1416,10 +1433,20 @@ export function createHttpServer(deps: HttpDeps): Server {
       );
     }
 
+    if (method === 'GET' && path === '/api/steward/supervision/loop') {
+      if (!deps.stewardLedger) throw new HttpError(404, 'steward supervision unavailable');
+      const goalId = url.searchParams.get('goalId')?.trim() || null;
+      const parentThreadId = url.searchParams.get('parentThreadId')?.trim() || null;
+      const policy = deps.stewardLedger.supervision.getLoopSupervisionPolicy({ goalId, parentThreadId });
+      if (!policy) throw new HttpError(400, 'loop_scope_required');
+      return sendJson(res, 200, policy);
+    }
+
     if (method === 'POST' && path === '/api/steward/supervision/loop') {
       if (!deps.stewardLedger) throw new HttpError(404, 'steward supervision unavailable');
       const body = await readJson(req);
       if (typeof body.enabled !== 'boolean') throw new HttpError(400, 'invalid_loop_supervision_enabled');
+      const source = body.source === 'chat_input' ? 'chat_input' : body.source === 'top_bar' ? 'top_bar' : undefined;
       return sendJson(
         res,
         200,
@@ -1428,6 +1455,7 @@ export function createHttpServer(deps: HttpDeps): Server {
           parentThreadId: typeof body.parentThreadId === 'string' ? body.parentThreadId : null,
           enabled: body.enabled,
           reason: typeof body.reason === 'string' ? body.reason : undefined,
+          source,
         }),
       );
     }
@@ -1459,7 +1487,14 @@ export function createHttpServer(deps: HttpDeps): Server {
     if (method === 'POST' && stewardAlertMatch) {
       if (!deps.stewardLedger) throw new HttpError(404, 'steward supervision unavailable');
       const threadId = decodeURIComponent(stewardAlertMatch[1]!);
-      return sendJson(res, 200, deps.stewardLedger.supervision.dismissAlert(threadId));
+      const body = await readJson(req).catch(() => ({} as Record<string, unknown>));
+      return sendJson(
+        res,
+        200,
+        deps.stewardLedger.supervision.dismissAlert(threadId, {
+          resumeAuthFence: body.resumeAuthFence === true,
+        }),
+      );
     }
 
     const stewardCoreActionDismissMatch = /^\/api\/steward\/core-actions\/([^/]+)\/dismiss$/.exec(path);
@@ -1475,14 +1510,7 @@ export function createHttpServer(deps: HttpDeps): Server {
       const taskId = decodeURIComponent(stewardTaskPromoteMatch[1]!);
       const body = await readJson(req);
       const mode = body.mode !== undefined ? body.mode : typeof body.goalId === 'string' && body.goalId.trim() ? 'attach' : 'create';
-      if (
-        body.permission !== undefined &&
-        body.permission !== null &&
-        body.permission !== 'read_only' &&
-        body.permission !== 'workspace_auto'
-      ) {
-        throw new HttpError(400, 'permission must be read_only or workspace_auto');
-      }
+      if (body.permission != null && !isLoopxPermission(body.permission)) throw new HttpError(400, 'invalid Goal permission');
       return sendJson(
         res,
         200,
@@ -1493,10 +1521,7 @@ export function createHttpServer(deps: HttpDeps): Server {
           objective: typeof body.objective === 'string' ? body.objective : undefined,
           completion: typeof body.completion === 'string' ? body.completion : undefined,
           boundary: typeof body.boundary === 'string' ? body.boundary : undefined,
-          permission:
-            body.permission === 'read_only' || body.permission === 'workspace_auto'
-              ? body.permission
-              : undefined,
+          permission: body.permission ?? undefined,
           cwd: typeof body.cwd === 'string' ? body.cwd : undefined,
           agent: typeof body.agent === 'string' ? body.agent : undefined,
           acceptLanguage: typeof req.headers['accept-language'] === 'string' ? req.headers['accept-language'] : undefined,
