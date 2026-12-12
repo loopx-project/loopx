@@ -370,11 +370,17 @@ PROVIDER_TOKEN_SHAPE_PATTERN_SOURCE = (
     r"\bpypi-[a-z0-9_-]{20,}|"
     r"\beyj[a-z0-9_-]{10,}\.[a-z0-9_-]{10,}\.[a-z0-9_-]{10,}\b"
 )
+# Anchor each candidate scan at the start of a maximal `[a-z0-9+.-]` run so
+# long hyphen/dot/plus runs without `://` cannot retry `\b[a-z]` at every
+# separator boundary (O(N) instead of O(N^2)), while preserving full
+# RFC 3986 section 3.1 generic URI scheme syntax with no length cap.
 _URL_USERINFO_CREDENTIAL_PATTERN_SOURCE = (
+    r"(?<![a-z0-9+.-])"
+    r"(?:(?:(?<=\w)[a-z][a-z0-9]*|[0-9][a-z0-9]*)?[+.-]+(?:[0-9][a-z0-9]*[+.-]+)*)?"
     r"\b[a-z][a-z0-9+.-]*://[^/\s:@`'\"<>]+:[^/\s@`'\"<>]+@[^\s`'\"<>]*"
 )
 _PRESENTATION_COMPOUND_CREDENTIAL_ASSIGNMENT_SOURCE = (
-    r"\b(?:(?:aws[_-]?)?secret[_-]?access[_-]?key|secret[_-]?key|refresh[_-]?token"
+    r"\b(?:(?:aws[_-]?)?(?:secret[_-]?)?access[_-]?key|secret[_-]?key|refresh[_-]?token"
     r"|[a-z0-9_]+[_-](?:pass" + r"word|sec" + r"ret))[\"']?\s*[:=]"
 )
 PRESENTATION_PUBLIC_BOUNDARY_PATTERNS: tuple[
@@ -401,7 +407,7 @@ PRESENTATION_PUBLIC_BOUNDARY_PATTERNS: tuple[
     (
         "credential assignment",
         re.compile(
-            r"\b(?:api[_-]?key|auth[_-]?token|access[_-]?token)\s*[:=]",
+            r"\b(?:api[_-]?key|auth[_-]?token|access[_-]?token)[\"']?\s*[:=]",
             re.IGNORECASE,
         ),
     ),
