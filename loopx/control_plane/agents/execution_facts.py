@@ -272,7 +272,10 @@ def _managed_chat_session_facts(
             and _SAFE_SESSION_TOKEN_RE.fullmatch(active_turn_id)
         ):
             turn = _read_managed_session_json(session_dir / "turns" / f"{active_turn_id}.json")
-            turn_running = turn is None or str(turn.get("status") or "") in _MANAGED_SESSION_ACTIVE_TURN_STATUSES
+            turn_running = (
+                isinstance(turn, dict)
+                and str(turn.get("status") or "") in _MANAGED_SESSION_ACTIVE_TURN_STATUSES
+            )
             if turn_running and activity_dt is not None and (at - activity_dt) <= _MANAGED_SESSION_MAX_ACTIVE_AGE:
                 active = True
 

@@ -784,3 +784,25 @@ def test_collect_agent_execution_facts_filters_by_goal_before_capping_unrelated_
     row = next(item for item in projection["agents"] if item["agent_id"] == WORKING_AGENT)
     assert row["state"] == "executing"
     assert "stale_claim_hint" not in row
+
+    # Finished Turn record must NOT report executing.
+    (live_dir / "turns" / "turn_live_1.json").write_text(json.dumps({"status": "completed"}), encoding="utf-8")
+    finished_facts = collect_agent_execution_facts(runtime_root=tmp_path, status_payload=payload)
+    assert finished_facts is not None
+    assert finished_facts[WORKING_AGENT].get("managed_session_active") is not True
+    finished_row = next(
+        item for item in build_agent_management_projection(payload, execution_facts=finished_facts)["agents"]
+        if item["agent_id"] == WORKING_AGENT
+    )
+    assert finished_row["state"] != "executing"
+
+    # Missing active Turn record must fail closed (never infer executing from busy session alone).
+    (live_dir / "turns" / "turn_live_1.json").unlink()
+    missing_facts = collect_agent_execution_facts(runtime_root=tmp_path, status_payload=payload)
+    assert missing_facts is not None
+    assert missing_facts[WORKING_AGENT].get("managed_session_active") is not True
+    missing_row = next(
+        item for item in build_agent_management_projection(payload, execution_facts=missing_facts)["agents"]
+        if item["agent_id"] == WORKING_AGENT
+    )
+    assert missing_row["state"] != "executing"
