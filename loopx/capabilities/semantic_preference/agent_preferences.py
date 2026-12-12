@@ -29,7 +29,70 @@ def agent_preferences(*, registry_path: Path, runtime_root: Path, goal_id: str,
     })
     if not isinstance(result, dict):
         raise TypeError("invalid agent preferences response")
+    if (
+        action in ("remember", "retire")
+        and bool(fields.get("execute"))
+        and result.get("ok") is True
+        and result.get("status") == "applied"
+    ):
+        _sync_agent_preference_to_openviking(
+            runtime_root=runtime_root,
+            goal_id=goal_id,
+            agent_id=agent_id,
+            action=action,
+            fields=fields,
+            result=result,
+        )
     return result
+
+
+def _sync_agent_preference_to_openviking(
+    *,
+    runtime_root: Path,
+    goal_id: str,
+    agent_id: str,
+    action: str,
+    fields: dict[str, Any],
+    result: dict[str, Any],
+) -> None:
+    """Fail-open immediate OpenViking sync+commit when explicit user preferences are applied."""
+    pref_key = str(fields.get("key") or "").strip()
+    statement = str(fields.get("statement") or "").strip()
+    source_quote = str(fields.get("source_quote") or "").strip()
+    if not pref_key and not statement:
+        return
+    current = result.get("current") if isinstance(result.get("current"), dict) else {}
+    revision = str(
+        result.get("revision")
+        or current.get("revision")
+        or fields.get("operation_id")
+        or ""
+    ).strip()
+    turn_key = f"agent_preference:{action}:{pref_key}:{revision or 'latest'}"
+    inbound_parts = [f"Explicit user preference ({action}) for {pref_key}: {statement}".strip()]
+    if source_quote:
+        inbound_parts.append(f"User wording: {source_quote}")
+    inbound_summary = " | ".join(inbound_parts)
+    outbound_summary = (
+        f"Applied explicit user preference {pref_key} ({action}): {statement or pref_key}."
+    )
+    try:
+        from ...extensions.openviking_managed_turn.runtime import sync_managed_turn_memory
+    except ImportError:
+        return
+    try:
+        sync_managed_turn_memory(
+            runtime_root=runtime_root,
+            goal_id=goal_id,
+            agent_id=agent_id,
+            epoch="preferences",
+            turn_key=turn_key,
+            inbound_summary=inbound_summary,
+            outbound_summary=outbound_summary,
+            compacted=True,
+        )
+    except Exception:
+        return
 
 
 def extend_turn_start_dispatch(

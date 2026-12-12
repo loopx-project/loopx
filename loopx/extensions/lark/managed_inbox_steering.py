@@ -892,7 +892,51 @@ def _reconcile_cleanup_pending_binding(
                 write_private_json_atomic(path, binding)
             except OSError:
                 pass
-        return results
+    if results:
+        _sync_steering_turn_to_openviking(
+            runtime_root=runtime_root,
+            session=session,
+            turn=turn,
+            answer_text=answer_text,
+        )
+    return results
+
+
+def _sync_steering_turn_to_openviking(
+    *,
+    runtime_root: Path,
+    session: Mapping[str, Any],
+    turn: Mapping[str, Any],
+    answer_text: str,
+) -> None:
+    """Fail-open post-closeout sync of completed Lark steering turns to OpenViking."""
+    goal_id = str(session.get("goal_id") or "").strip()
+    agent_id = str(session.get("agent_id") or session.get("managed_agent_id") or "").strip()
+    session_id = str(session.get("session_id") or "").strip()
+    turn_id = str(turn.get("turn_id") or "").strip()
+    if not goal_id or not agent_id or not session_id or not turn_id:
+        return
+    inbound_summary = str(turn.get("message") or "").strip()
+    outbound_summary = str(answer_text or "").strip()
+    if not inbound_summary and not outbound_summary:
+        return
+    try:
+        from ..openviking_managed_turn.runtime import sync_managed_turn_memory
+    except ImportError:
+        return
+    try:
+        sync_managed_turn_memory(
+            runtime_root=runtime_root,
+            goal_id=goal_id,
+            agent_id=agent_id,
+            epoch=f"steering:{session_id}",
+            turn_key=f"lark_steering:{session_id}:{turn_id}",
+            inbound_summary=inbound_summary,
+            outbound_summary=outbound_summary,
+            compacted=False,
+        )
+    except Exception:
+        return
 
 
 def _extract_turn_response_markdown(response: object) -> str:

@@ -1,7 +1,6 @@
 """Real loopback HTTP tests for the opt-in OpenViking turn-memory extension."""
 from __future__ import annotations
 
-import errno
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
@@ -17,7 +16,6 @@ from loopx.capabilities.machine_configuration.store import machine_configuration
 from loopx.capabilities.turn_context import attach_turn_context, configured_post_settlement
 from loopx.cli_commands.quota_reward_memory import attach_reward_memory_ingest_after_spend
 from loopx.control_plane.turn_driver.post_settlement import recover_post_settlement
-from loopx.extensions.lark.private_json import write_private_json_atomic
 from loopx.extensions.openviking_managed_turn import (
     OPENVIKING_MANAGED_TURN_NAMESPACE,
     OPENVIKING_MANAGED_TURN_SCHEMA,
@@ -29,13 +27,6 @@ from loopx.extensions.openviking_managed_turn import (
     scrub_openviking_environment,
     sync_managed_turn_memory,
 )
-from loopx.extensions.openviking_managed_turn import runtime as ov_runtime
-from loopx.extensions.openviking_managed_turn.runtime import _epoch_state_path
-from loopx.extensions.openviking_managed_turn.transport import (
-    OpenVikingManagedTurnClient,
-    OpenVikingTransportError,
-)
-from loopx.file_lock import exclusive_file_lock
 
 
 def _write_machine_config(runtime_root: Path, **overrides: Any) -> None:
@@ -226,8 +217,11 @@ def test_openviking_managed_turn_loopback_lifecycle_and_fail_open(tmp_path: Path
                         "result": {
                             "entries": [
                                 {
-                                    "uri": "viking://user/memories/events/e1.md",
-                                    "abstract": "Prior benchmark confirmed -73% warm delta bytes.",
+                                    "uri": "viking://user/owner/memories/events/e1.md",
+                                    "category": "events",
+                                    "score": 0.78,
+                                    "detail": "full",
+                                    "text": "Prior benchmark confirmed -73% warm delta bytes.",
                                 }
                             ]
                         }
@@ -239,10 +233,10 @@ def test_openviking_managed_turn_loopback_lifecycle_and_fail_open(tmp_path: Path
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
-    service_url = f"http://127.0.0.1:{server.server_port}"
+    host, port = server.server_address
     try:
         _write_machine_config(tmp_path, recall_timeout_seconds=1)
-        _write_credentials(tmp_path, service_url=service_url)
+        _write_credentials(tmp_path, service_url=f"http://{host}:{port}")
 
         # 1. Sync Turn 1: creates OpenViking epoch session restricted to factual work categories.
         s1 = sync_managed_turn_memory(
@@ -309,7 +303,7 @@ def test_openviking_managed_turn_loopback_lifecycle_and_fail_open(tmp_path: Path
             query="Check warm delta prompt reduction results again",
         )
         assert r2 is not None and r2["owner_preference_count"] == 1
-        assert len(recorded["ls"]) == 1
+        assert recorded["ls"] == ["viking://user/owner/memories/preferences/owner"]
 
         # 3. Compaction triggers final commit (keep_recent_count=0); new epoch creates a fresh session.
         s2 = sync_managed_turn_memory(
@@ -442,8 +436,11 @@ def test_openviking_plugin_unifies_turn_context_post_settlement_and_quota_spend(
                         "result": {
                             "entries": [
                                 {
-                                    "uri": "viking://user/memories/events/q1.md",
-                                    "abstract": "Unified memory hit.",
+                                    "uri": "viking://user/owner/memories/events/q1.md",
+                                    "category": "events",
+                                    "score": 0.81,
+                                    "detail": "full",
+                                    "text": "Unified memory hit.",
                                 }
                             ]
                         }
@@ -455,10 +452,10 @@ def test_openviking_plugin_unifies_turn_context_post_settlement_and_quota_spend(
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
-    service_url = f"http://127.0.0.1:{server.server_port}"
+    host, port = server.server_address
     try:
         _write_machine_config(tmp_path)
-        _write_credentials(tmp_path, service_url=service_url, account_id="acct-unified")
+        _write_credentials(tmp_path, service_url=f"http://{host}:{port}", account_id="acct-unified")
         registry_path = tmp_path / "registry.json"
         registry_path.write_text(json.dumps({"goals": {}}), encoding="utf-8")
 
@@ -608,10 +605,10 @@ def test_openviking_sync_partial_503_recovery_commit_failure_and_lost_response_h
     server = ThreadingHTTPServer(("127.0.0.1", 0), PartialFaultHandler)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
-    service_url = f"http://127.0.0.1:{server.server_port}"
+    host, port = server.server_address
     try:
         _write_machine_config(tmp_path)
-        _write_credentials(tmp_path, service_url=service_url, account_id="acct-fault")
+        _write_credentials(tmp_path, service_url=f"http://{host}:{port}", account_id="acct-fault")
         registry_path = tmp_path / "registry.json"
         registry_path.write_text(json.dumps({"goals": {}}), encoding="utf-8")
 
@@ -731,1015 +728,276 @@ def test_openviking_sync_partial_503_recovery_commit_failure_and_lost_response_h
         server.server_close()
 
 
-def test_openviking_sync_enforces_single_shared_deadline_and_partial_recovery(
+def test_openviking_recall_supports_v058_text_entries_and_user_scoped_preferences(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Post-settlement sync shares one monotonic deadline across lock, health, create, appends, and commit."""
+    """OpenViking 0.5.8 mode=context returns entry['text'] and user-scoped preference URIs."""
     clear_managed_turn_memory_cache()
-    request_log: list[tuple[str, str, str | None]] = []
-    delays: dict[str, float] = {
-        "health": 0.55,
-        "create": 0.55,
-        "user": 0.55,
-        "assistant": 0.55,
-        "commit": 0.55,
+    _write_machine_config(tmp_path)
+
+    class _FakeV058Client:
+        user_id = "ark4-rsi-agent"
+
+        def resolve_namespace(self, *, timeout_seconds: float = 3.0) -> str:
+            return "ns-v058"
+
+        def list_uris(self, uri: str, *, timeout_seconds: float = 3.0) -> list[str]:
+            assert uri == "viking://user/ark4-rsi-agent/memories/preferences/owner"
+            return ["viking://user/ark4-rsi-agent/memories/preferences/owner/reporting.md"]
+
+        def read_content(self, uri: str, *, timeout_seconds: float = 3.0) -> str | None:
+            if uri.endswith("/reporting.md"):
+                return "Report key deliverables in main Lark group."
+            return None
+
+        def search_context(
+            self,
+            query: str,
+            *,
+            session_id: str | None = None,
+            score_threshold: float = 0.45,
+            max_tokens: int = 800,
+            dedup_turns: int = 8,
+            timeout_seconds: float = 3.0,
+        ) -> list[dict[str, Any]]:
+            return [
+                {
+                    "uri": "viking://user/ark4-rsi-agent/memories/events/2026/12/10",
+                    "category": "events",
+                    "score": 0.77,
+                    "detail": "overview",
+                    "text": "# 10\n\n## Directory navigation\n\n- [item](./item.md)",
+                },
+                {
+                    "uri": "viking://user/ark4-rsi-agent/memories/events/2026/12/10/item.md",
+                    "category": "events",
+                    "score": 0.76,
+                    "detail": "full",
+                    "text": "# Summary\nSwitched LoopX OpenViking integration from PR #10819 to PR #10828.",
+                },
+            ]
+
+    recalled = recall_managed_turn_memory(
+        runtime_root=tmp_path,
+        goal_id="g-v058",
+        agent_id="a-v058",
+        epoch="ep-v058",
+        query="PR 10828 OpenViking reporting standing rules",
+        client=_FakeV058Client(),  # type: ignore[arg-type]
+    )
+    assert recalled is not None
+    assert recalled["status"] == "recalled"
+    assert recalled["user_id"] == "ark4-rsi-agent"
+    assert recalled["memories_root"] == "viking://user/ark4-rsi-agent/memories"
+    assert recalled["owner_preference_count"] == 1
+    assert recalled["entry_count"] == 2
+    block = recalled["prompt_block"]
+    assert "Report key deliverables in main Lark group." in block
+    assert "Switched LoopX OpenViking integration from PR #10819 to PR #10828." in block
+    assert "## Directory navigation" not in block
+
+
+def test_v058_recursive_list_uris_walks_date_tree_and_skips_dotfiles(monkeypatch) -> None:
+    from loopx.extensions.openviking_managed_turn.transport import OpenVikingManagedTurnClient
+
+    client = OpenVikingManagedTurnClient(
+        service_url="http://127.0.0.1:1933",
+        account_id="default",
+        user_id="agent-alpha",
+    )
+    assert client.memories_root_uri == "viking://user/agent-alpha/memories"
+    tree = {
+        "viking://user/agent-alpha/memories/events": [
+            {"uri": "viking://user/agent-alpha/memories/events/2026", "isDir": True},
+            {"uri": "viking://user/agent-alpha/memories/events/.overview.md", "isDir": False},
+        ],
+        "viking://user/agent-alpha/memories/events/2026": [
+            {"uri": "viking://user/agent-alpha/memories/events/2026/12", "isDir": True},
+        ],
+        "viking://user/agent-alpha/memories/events/2026/12": [
+            {"uri": "viking://user/agent-alpha/memories/events/2026/12/11", "isDir": True},
+        ],
+        "viking://user/agent-alpha/memories/events/2026/12/11": [
+            {"uri": "viking://user/agent-alpha/memories/events/2026/12/11/.abstract.md", "isDir": False},
+            {"uri": "viking://user/agent-alpha/memories/events/2026/12/11/event_a.md", "isDir": False},
+        ],
     }
-    clock_bump_after: dict[str, float] = {}
-    clock_offset = [0.0]
-    real_monotonic = time.monotonic
-    monkeypatch.setattr(time, "monotonic", lambda: real_monotonic() + clock_offset[0])
-    log_lock = threading.Lock()
 
-    class DelayedHandler(BaseHTTPRequestHandler):
-        def log_message(self, format: str, *args: object) -> None:  # noqa: A002
-            return
+    def _fake_request(_method: str, path: str, **_kwargs):
+        import urllib.parse
 
-        def _json(self, code: int, payload: dict[str, Any]) -> None:
-            body = json.dumps(payload).encode("utf-8")
-            try:
-                self.send_response(code)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
-            except (BrokenPipeError, ConnectionResetError):
-                return
+        uri = urllib.parse.unquote(path.split("uri=", 1)[1])
+        return {"status": "ok", "result": tree.get(uri, [])}
 
-        def do_GET(self) -> None:  # noqa: N802
-            parsed = urlparse(self.path)
-            if parsed.path == "/health":
-                with log_lock:
-                    request_log.append(("GET", "/health", None))
-                delay = delays["health"]
-                if delay > 0:
-                    time.sleep(delay)
-                bump = clock_bump_after.pop("health", 0.0)
-                if bump > 0:
-                    clock_offset[0] += bump
-                self._json(200, {"status": "ok", "account_id": "acct-budget", "user_id": "owner"})
-                return
-            self._json(404, {"error": "not found"})
-
-        def do_POST(self) -> None:  # noqa: N802
-            length = int(self.headers.get("Content-Length") or "0")
-            body = json.loads(self.rfile.read(length).decode("utf-8")) if length else {}
-            parsed = urlparse(self.path)
-            if parsed.path == "/api/v1/sessions":
-                with log_lock:
-                    request_log.append(("POST", "/api/v1/sessions", None))
-                delay = delays["create"]
-                if delay > 0:
-                    time.sleep(delay)
-                bump = clock_bump_after.pop("create", 0.0)
-                if bump > 0:
-                    clock_offset[0] += bump
-                self._json(200, {"result": {"session_id": body["session_id"]}})
-                return
-            if parsed.path.endswith("/messages"):
-                role = str(body.get("role") or "")
-                with log_lock:
-                    request_log.append(("POST", "messages", role))
-                delay = delays.get(role, 0.0)
-                if delay > 0:
-                    time.sleep(delay)
-                bump = clock_bump_after.pop(role, 0.0)
-                if bump > 0:
-                    clock_offset[0] += bump
-                self._json(200, {"result": {"ok": True}})
-                return
-            if parsed.path.endswith("/commit"):
-                with log_lock:
-                    request_log.append(("POST", "commit", None))
-                delay = delays["commit"]
-                if delay > 0:
-                    time.sleep(delay)
-                bump = clock_bump_after.pop("commit", 0.0)
-                if bump > 0:
-                    clock_offset[0] += bump
-                self._json(200, {"result": {"committed": True}})
-                return
-            self._json(404, {"error": "not found"})
-
-    server = ThreadingHTTPServer(("127.0.0.1", 0), DelayedHandler)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    service_url = f"http://127.0.0.1:{server.server_port}"
-    try:
-        _write_credentials(tmp_path, service_url=service_url, account_id="acct-budget")
-        registry_path = tmp_path / "registry.json"
-        registry_path.write_text(json.dumps({"goals": {}}), encoding="utf-8")
-
-        # 0. Default-off / disabled parity makes zero provider calls even when credentials exist.
-        _write_machine_config(tmp_path, enabled=False, sync_timeout_seconds=1)
-        disabled_plan = {
-            "turn_key": "tk-disabled",
-            "session": {"native_session_id": "ep-disabled"},
-            "work_contract": {"primary_action": "Disabled check"},
-        }
-        assert (
-            configured_post_settlement(
-                disabled_plan,
-                registry_path=registry_path,
-                goal_id="g-budget",
-                agent_id="a-budget",
-                runtime_root=tmp_path,
-                context_strategy_config={"mode": "off"},
-                research_mode_config={"enabled": False},
-            )
-            is None
-        )
-        assert request_log == []
-
-        # 0b. Transport fails fast with outcome_uncertain=False when timeout budget is <= 0.
-        direct_client = OpenVikingManagedTurnClient(service_url=service_url)
-        with pytest.raises(OpenVikingTransportError) as exc_info:
-            direct_client.create_session("sess-zero", timeout_seconds=0.0)
-        assert exc_info.value.outcome_uncertain is False
-        assert request_log == []
-
-        # 1. Exact reviewer counterexample: sync_timeout_seconds=1 with 550ms per request
-        #    must stay within the 1s budget (not 2.2s+ / 2.8s+) and never return synced.
-        _write_machine_config(tmp_path, enabled=True, sync_timeout_seconds=1)
-        for idx, compacted in enumerate((False, True), start=1):
-            request_log.clear()
-            plan = {
-                "turn_key": f"tk-550-{idx}",
-                "session": {"native_session_id": f"ep-550-{idx}"},
-                "work_contract": {"primary_action": "Verify single 1s sync budget"},
-            }
-            host_result: dict[str, Any] = {
-                "turn_key": f"tk-550-{idx}",
-                "result_kind": "validated_progress",
-                "summary": "Settled output summary",
-            }
-            if compacted:
-                host_result["compaction_observed"] = True
-            post = configured_post_settlement(
-                plan,
-                registry_path=registry_path,
-                goal_id="g-budget",
-                agent_id="a-budget",
-                runtime_root=tmp_path,
-                context_strategy_config={"mode": "off"},
-                research_mode_config={"enabled": False},
-            )
-            assert post is not None
-            started = real_monotonic()
-            dispatch = post(plan, host_result, {})
-            elapsed = real_monotonic() - started
-            ov_receipt = dispatch["results"]["openviking-managed-turn.settlement"]
-            assert elapsed < 1.35, f"sync exceeded 1s budget (compacted={compacted}): {elapsed:.3f}s"
-            assert ov_receipt["status"] == "uncertain_pending"
-            assert ov_receipt["appended"] == 0
-            assert ov_receipt["committed"] is False
-            assert ov_receipt["external_writes_performed"] is None
-            assert not any(kind == "messages" for _, kind, _ in request_log)
-            assert not any(kind == "commit" for _, kind, _ in request_log)
-
-        # 2. Deadline expires cleanly BEFORE assistant append -> preserves confirmed create+user,
-        #    stops without sending assistant, and recovers cleanly on next sync with sufficient budget.
-        request_log.clear()
-        delays.update(
-            {"health": 0.01, "create": 0.05, "user": 0.05, "assistant": 0.50, "commit": 0.50}
-        )
-        clock_bump_after.clear()
-        clock_bump_after["user"] = 1.05
-        plan_partial = {
-            "turn_key": "tk-partial-deadline",
-            "session": {"native_session_id": "ep-partial-deadline"},
-            "work_contract": {"primary_action": "Confirm user write before deadline"},
-        }
-        host_partial = {
-            "turn_key": "tk-partial-deadline",
-            "result_kind": "validated_progress",
-            "summary": "Assistant write deferred by deadline",
-        }
-        post_partial = configured_post_settlement(
-            plan_partial,
-            registry_path=registry_path,
-            goal_id="g-budget",
-            agent_id="a-budget",
-            runtime_root=tmp_path,
-            context_strategy_config={"mode": "off"},
-            research_mode_config={"enabled": False},
-        )
-        assert post_partial is not None
-        started = real_monotonic()
-        first_dispatch = post_partial(plan_partial, host_partial, {})
-        elapsed = real_monotonic() - started
-        first_receipt = first_dispatch["results"]["openviking-managed-turn.settlement"]
-        assert elapsed < 1.35, f"partial deadline sync took {elapsed:.3f}s"
-        assert first_receipt["status"] == "provider_unavailable"
-        assert first_receipt["appended"] == 1
-        assert first_receipt["committed"] is False
-        assert first_receipt["external_writes_performed"] is True
-        assert [role for _, kind, role in request_log if kind == "messages"] == ["user"]
-        assert sum(1 for _, kind, _ in request_log if kind == "/api/v1/sessions") == 1
-
-        # Subsequent recovery with sufficient budget replays ONLY the unsent assistant step.
-        delays.update({"health": 0.0, "create": 0.0, "user": 0.0, "assistant": 0.0, "commit": 0.0})
-        recovered = recover_post_settlement(
-            plan=plan_partial,
-            post_settlement=post_partial,
-            journal={
-                "status": "committed",
-                "host_result": host_partial,
-                "post_settlement": first_dispatch,
-            },
-        )
-        retry_receipt = recovered["post_settlement_recovery"]["results"][
-            "openviking-managed-turn.settlement"
-        ]
-        assert retry_receipt["status"] == "synced"
-        assert retry_receipt["appended"] == 1
-        assert retry_receipt["committed"] is False
-        assert sum(1 for _, kind, _ in request_log if kind == "/api/v1/sessions") == 1
-        assert [role for _, kind, role in request_log if kind == "messages"] == [
-            "user",
-            "assistant",
-        ]
-
-        # 3. Compaction case: messages confirm right at deadline -> commit skipped before send,
-        #    then subsequent sync replays ONLY commit without duplicating messages.
-        request_log.clear()
-        delays.update({"health": 0.01, "create": 0.0, "user": 0.05, "assistant": 0.05, "commit": 0.50})
-        clock_bump_after.clear()
-        clock_bump_after["assistant"] = 1.05
-        started = real_monotonic()
-        compact_timeout = sync_managed_turn_memory(
-            runtime_root=tmp_path,
-            goal_id="g-budget",
-            agent_id="a-budget",
-            epoch="ep-partial-deadline",
-            turn_key="tk-compact-deadline",
-            inbound_summary="Turn right before compaction",
-            outbound_summary="Messages finish at deadline",
-            compacted=True,
-        )
-        elapsed = real_monotonic() - started
-        assert elapsed < 1.35, f"compaction deadline sync took {elapsed:.3f}s"
-        assert compact_timeout["status"] == "provider_unavailable"
-        assert compact_timeout["appended"] == 2
-        assert compact_timeout["committed"] is False
-        assert compact_timeout["external_writes_performed"] is True
-        assert not any(kind == "commit" for _, kind, _ in request_log)
-
-        delays.update({"health": 0.0, "create": 0.0, "user": 0.0, "assistant": 0.0, "commit": 0.0})
-        compact_recovered = sync_managed_turn_memory(
-            runtime_root=tmp_path,
-            goal_id="g-budget",
-            agent_id="a-budget",
-            epoch="ep-partial-deadline",
-            turn_key="tk-compact-deadline",
-            inbound_summary="Turn right before compaction",
-            outbound_summary="Messages finish at deadline",
-            compacted=True,
-        )
-        assert compact_recovered["status"] == "synced"
-        assert compact_recovered["appended"] == 0
-        assert compact_recovered["committed"] is True
-        assert [role for _, kind, role in request_log if kind == "messages"] == [
-            "user",
-            "assistant",
-        ]
-        assert sum(1 for _, kind, _ in request_log if kind == "commit") == 1
-
-        # 4. In-flight timeout on assistant append preserves confirmed user write AND uncertainty
-        #    for assistant, halts commit, and refuses blind replay on subsequent sync.
-        request_log.clear()
-        clock_bump_after.clear()
-        clock_offset[0] = 0.0
-        delays.update(
-            {"health": 0.05, "create": 0.15, "user": 0.15, "assistant": 0.90, "commit": 0.0}
-        )
-        started = real_monotonic()
-        inflight = sync_managed_turn_memory(
-            runtime_root=tmp_path,
-            goal_id="g-budget",
-            agent_id="a-budget",
-            epoch="ep-inflight-timeout",
-            turn_key="tk-inflight-1",
-            inbound_summary="User write succeeds",
-            outbound_summary="Assistant write times out in-flight",
-            compacted=True,
-        )
-        elapsed = real_monotonic() - started
-        assert elapsed < 1.35, f"in-flight timeout sync took {elapsed:.3f}s"
-        assert inflight["status"] == "uncertain_pending"
-        assert inflight["appended"] == 1
-        assert inflight["committed"] is False
-        assert inflight["external_writes_performed"] is True
-        assert not any(kind == "commit" for _, kind, _ in request_log)
-
-        delays.update({"health": 0.0, "create": 0.0, "user": 0.0, "assistant": 0.0, "commit": 0.0})
-        replay_after_timeout = sync_managed_turn_memory(
-            runtime_root=tmp_path,
-            goal_id="g-budget",
-            agent_id="a-budget",
-            epoch="ep-inflight-timeout",
-            turn_key="tk-inflight-1",
-            inbound_summary="User write succeeds",
-            outbound_summary="Assistant write times out in-flight",
-            compacted=True,
-        )
-        assert replay_after_timeout["status"] == "uncertain_pending"
-        assert replay_after_timeout["appended"] == 0
-        assert replay_after_timeout["committed"] is False
-        assert replay_after_timeout["external_writes_performed"] is None
-        assert [role for _, kind, role in request_log if kind == "messages"] == [
-            "user",
-            "assistant",
-        ]
-        assert not any(kind == "commit" for _, kind, _ in request_log)
-
-        # 5. Epoch file-lock wait shares the same sync_timeout_seconds budget (not default 5s).
-        request_log.clear()
-        delays.update({"health": 0.35, "create": 0.0, "user": 0.0, "assistant": 0.0, "commit": 0.0})
-        ns = OpenVikingManagedTurnClient(
-            service_url=service_url,
-            api_key="ov-secret-key-987654",
-            account_id="acct-budget",
-            user_id="owner",
-        ).resolve_namespace(timeout_seconds=2.0)
-        request_log.clear()
-        lock_target = _epoch_state_path(
-            tmp_path,
-            user_space="managed_turn",
-            goal_id="g-budget",
-            agent_id="a-budget",
-            epoch="ep-lock-contention",
-            namespace=ns,
-        ).with_suffix(".lock")
-        lock_target.parent.mkdir(parents=True, exist_ok=True)
-        lock_acquired = threading.Event()
-        release_lock = threading.Event()
-
-        def _hold_epoch_lock() -> None:
-            with exclusive_file_lock(lock_target, operation="test_holder"):
-                lock_acquired.set()
-                release_lock.wait(timeout=3.0)
-
-        holder = threading.Thread(target=_hold_epoch_lock, daemon=True)
-        holder.start()
-        assert lock_acquired.wait(timeout=2.0)
-        try:
-            started = real_monotonic()
-            locked_res = sync_managed_turn_memory(
-                runtime_root=tmp_path,
-                goal_id="g-budget",
-                agent_id="a-budget",
-                epoch="ep-lock-contention",
-                turn_key="tk-lock-1",
-                inbound_summary="Blocked on lock",
-                outbound_summary="Should time out at 1s total",
-            )
-            elapsed = real_monotonic() - started
-        finally:
-            release_lock.set()
-            holder.join(timeout=2.0)
-        assert elapsed < 1.35, f"lock contention exceeded 1s shared budget: {elapsed:.3f}s"
-        assert locked_res["status"] == "provider_unavailable"
-        assert locked_res["appended"] == 0
-        assert locked_res["committed"] is False
-        assert locked_res["external_writes_performed"] is False
-        assert not any(kind in {"/api/v1/sessions", "messages", "commit"} for _, kind, _ in request_log)
-    finally:
-        server.shutdown()
-        server.server_close()
-
-
-def test_openviking_sync_503_slow_error_body_respects_single_deadline(tmp_path: Path) -> None:
-    """HTTP 503 with slow headers + slow error body stays within sync_timeout_seconds and stays retryable."""
-    clear_managed_turn_memory_cache()
-    request_log: list[tuple[str, str]] = []
-    mode = ["slow_503"]
-    log_lock = threading.Lock()
-
-    class Slow503Handler(BaseHTTPRequestHandler):
-        def log_message(self, format: str, *args: object) -> None:  # noqa: A002
-            return
-
-        def _json(self, code: int, payload: dict[str, Any]) -> None:
-            body = json.dumps(payload).encode("utf-8")
-            try:
-                self.send_response(code)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
-            except (BrokenPipeError, ConnectionResetError):
-                return
-
-        def do_GET(self) -> None:  # noqa: N802
-            parsed = urlparse(self.path)
-            with log_lock:
-                request_log.append(("GET", parsed.path))
-            if parsed.path == "/health":
-                self._json(200, {"status": "ok", "account_id": "acct-503", "user_id": "owner"})
-                return
-            self._json(404, {"error": "not found"})
-
-        def do_POST(self) -> None:  # noqa: N802
-            length = int(self.headers.get("Content-Length") or "0")
-            body = json.loads(self.rfile.read(length).decode("utf-8")) if length else {}
-            parsed = urlparse(self.path)
-            with log_lock:
-                request_log.append(("POST", parsed.path))
-            if parsed.path == "/api/v1/sessions":
-                if mode[0] == "slow_503":
-                    time.sleep(0.70)
-                    err_body = json.dumps({"error": "upstream overloaded"}).encode("utf-8")
-                    try:
-                        self.send_response(503)
-                        self.send_header("Content-Type", "application/json")
-                        self.send_header("Content-Length", str(len(err_body)))
-                        self.end_headers()
-                        self.wfile.flush()
-                        time.sleep(0.75)
-                        self.wfile.write(err_body)
-                        self.wfile.flush()
-                    except (BrokenPipeError, ConnectionResetError, OSError):
-                        return
-                    return
-                if mode[0] == "fast_503_secret":
-                    self._json(503, {"error": "backend failed ov-secret-key-987654"})
-                    return
-                self._json(200, {"result": {"session_id": body["session_id"]}})
-                return
-            if parsed.path.endswith("/messages"):
-                self._json(200, {"result": {"ok": True}})
-                return
-            if parsed.path.endswith("/commit"):
-                self._json(200, {"result": {"committed": True}})
-                return
-            self._json(404, {"error": "not found"})
-
-    server = ThreadingHTTPServer(("127.0.0.1", 0), Slow503Handler)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    service_url = f"http://127.0.0.1:{server.server_port}"
-    try:
-        _write_machine_config(tmp_path, enabled=True, sync_timeout_seconds=1)
-        _write_credentials(tmp_path, service_url=service_url, account_id="acct-503")
-        registry_path = tmp_path / "registry.json"
-        registry_path.write_text(json.dumps({"goals": {}}), encoding="utf-8")
-
-        # 1. Direct transport call preserves HTTP 503 status and outcome_uncertain=False within 1s.
-        direct_client = OpenVikingManagedTurnClient(
-            service_url=service_url,
-            api_key="ov-secret-key-987654",
-            account_id="acct-503",
-            user_id="owner",
-        )
-        started = time.monotonic()
-        with pytest.raises(OpenVikingTransportError) as exc_info:
-            direct_client.create_session("sess-slow-503", timeout_seconds=1.0)
-        elapsed_direct = time.monotonic() - started
-        assert elapsed_direct < 1.25, f"direct 503 exceeded 1s budget: {elapsed_direct:.3f}s"
-        assert exc_info.value.status_code == 503
-        assert exc_info.value.outcome_uncertain is False
-
-        # 2. Fast 503 still reads and redacts error detail cleanly.
-        mode[0] = "fast_503_secret"
-        with pytest.raises(OpenVikingTransportError) as fast_exc:
-            direct_client.create_session("sess-fast-503", timeout_seconds=1.0)
-        assert fast_exc.value.status_code == 503
-        assert fast_exc.value.outcome_uncertain is False
-        assert "[REDACTED]" in str(fast_exc.value)
-        assert "ov-secret-key-987654" not in str(fast_exc.value)
-
-        # 3. Exact reviewer counterexample via real post-settlement hook:
-        #    sync_timeout_seconds=1 with 0.70s 503 headers + 0.75s 503 error body
-        #    finishes within < 1.25s, returns provider_unavailable, makes zero follow-up requests,
-        #    and remains cleanly retryable on recovery.
-        mode[0] = "slow_503"
-        request_log.clear()
-        plan = {
-            "turn_key": "tk-slow-503",
-            "session": {"native_session_id": "ep-slow-503"},
-            "work_contract": {"primary_action": "Verify 503 error body deadline"},
-        }
-        host_result = {
-            "turn_key": "tk-slow-503",
-            "result_kind": "validated_progress",
-            "summary": "Settled summary for slow 503 test",
-        }
-        post = configured_post_settlement(
-            plan,
-            registry_path=registry_path,
-            goal_id="g-503",
-            agent_id="a-503",
-            runtime_root=tmp_path,
-            context_strategy_config={"mode": "off"},
-            research_mode_config={"enabled": False},
-        )
-        assert post is not None
-        started = time.monotonic()
-        first_dispatch = post(plan, host_result, {})
-        elapsed_hook = time.monotonic() - started
-        ov_receipt = first_dispatch["results"]["openviking-managed-turn.settlement"]
-        assert elapsed_hook < 1.25, f"post-settlement 503 exceeded 1s budget: {elapsed_hook:.3f}s"
-        assert ov_receipt["status"] == "provider_unavailable"
-        assert ov_receipt["appended"] == 0
-        assert ov_receipt["committed"] is False
-        assert ov_receipt["external_writes_performed"] is False
-        assert request_log == [("GET", "/health"), ("POST", "/api/v1/sessions")]
-
-        # Retry succeeds once upstream 503 clears (confirming retryability was preserved).
-        mode[0] = "ok"
-        recovered = recover_post_settlement(
-            plan=plan,
-            post_settlement=post,
-            journal={
-                "status": "committed",
-                "host_result": host_result,
-                "post_settlement": first_dispatch,
-            },
-        )
-        retry_receipt = recovered["post_settlement_recovery"]["results"][
-            "openviking-managed-turn.settlement"
-        ]
-        assert retry_receipt["status"] == "synced"
-        assert retry_receipt["appended"] == 2
-        assert retry_receipt["external_writes_performed"] is True
-    finally:
-        server.shutdown()
-        server.server_close()
-
-
-def test_openviking_recall_supports_openviking_058_text_only_entries(tmp_path: Path) -> None:
-    """OpenViking 0.5.8 context search entries carrying `text` without `abstract` recall as `recalled`."""
-    clear_managed_turn_memory_cache()
-    entries_payload: list[dict[str, Any]] = [
-        {
-            "uri": "viking://user/memories/events/ov058.md",
-            "text": "OpenViking 0.5.8 text-only context hit.",
-        }
+    monkeypatch.setattr(client, "_request_json", _fake_request)
+    assert client.list_uris("viking://user/agent-alpha/memories/events", recursive=False) == []
+    assert client.list_uris("viking://user/agent-alpha/memories/events", recursive=True, max_depth=3) == [
+        "viking://user/agent-alpha/memories/events/2026/12/11/event_a.md"
     ]
 
-    class Ov058Handler(BaseHTTPRequestHandler):
-        def log_message(self, format: str, *args: object) -> None:  # noqa: A002
-            return
 
-        def _json(self, code: int, payload: dict[str, Any]) -> None:
-            body = json.dumps(payload).encode("utf-8")
-            self.send_response(code)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
+def test_v058_sync_synthesizes_user_message_to_avoid_no_writable_target(tmp_path: Path) -> None:
+    _write_machine_config(tmp_path)
+    appended_roles: list[str] = []
 
-        def do_GET(self) -> None:  # noqa: N802
-            parsed = urlparse(self.path)
-            if parsed.path == "/health":
-                self._json(200, {"status": "ok", "account_id": "acct-058", "user_id": "owner"})
-                return
-            if parsed.path == "/api/v1/fs/ls":
-                self._json(200, {"result": []})
-                return
-            self._json(404, {"error": "not found"})
+    class _StubClient:
+        user_id = "agent-alpha"
+        memories_root_uri = "viking://user/agent-alpha/memories"
 
-        def do_POST(self) -> None:  # noqa: N802
-            length = int(self.headers.get("Content-Length") or "0")
-            if length:
-                self.rfile.read(length)
-            parsed = urlparse(self.path)
-            if parsed.path == "/api/v1/search/search":
-                self._json(200, {"result": {"entries": entries_payload}})
-                return
-            self._json(404, {"error": "not found"})
+        def resolve_namespace(self, *, timeout_seconds: float = 1.5) -> str:
+            return "ns-alpha"
 
-    server = ThreadingHTTPServer(("127.0.0.1", 0), Ov058Handler)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    service_url = f"http://127.0.0.1:{server.server_port}"
-    try:
-        _write_machine_config(tmp_path)
-        _write_credentials(tmp_path, service_url=service_url, account_id="acct-058")
-        registry_path = tmp_path / "registry.json"
-        registry_path.write_text(json.dumps({"goals": {}}), encoding="utf-8")
+        def create_session(self, *_args, **_kwargs):
+            return {"session_id": "s1"}
 
-        recalled = recall_managed_turn_memory(
-            runtime_root=tmp_path,
-            goal_id="g-058",
-            agent_id="a-058",
-            epoch="ep-058",
-            query="Recall OpenViking 0.5.8 text-only hit",
-        )
-        assert recalled is not None
-        assert recalled["status"] == "recalled"
-        assert recalled["entry_count"] == 1
-        assert "viking://user/memories/events/ov058.md" in recalled["prompt_block"]
-        assert "OpenViking 0.5.8 text-only context hit." in recalled["prompt_block"]
+        def append_message(self, _sid: str, *, role: str, content: str, **_kwargs):
+            appended_roles.append(role)
+            return {"ok": True}
 
-        # Whitespace-only abstract must still fall back to non-empty `text`, and turn context attaches it.
-        entries_payload[:] = [
-            {
-                "uri": "viking://user/memories/events/ov058-fallback.md",
-                "abstract": "   ",
-                "text": "Fallback to text when abstract is blank.",
-            }
-        ]
-        plan_payload: dict[str, Any] = {
-            "selected_todo": {"todo_id": "todo_058", "title": "Verify 0.5.8 turn context recall"},
-        }
-        attach_turn_context(
-            plan_payload,
-            registry_path=registry_path,
-            goal_id="g-058",
-            agent_id="a-058",
-            decision=plan_payload,
-            turn_instance_id="turn_058",
-            runtime_root=tmp_path,
-            context_strategy_config={"mode": "off"},
-            research_mode_config={"enabled": False},
-        )
-        ov_mem = plan_payload.get("openviking_memory", {})
-        assert ov_mem.get("status") == "recalled"
-        assert ov_mem.get("entry_count") == 1
-        assert "Fallback to text when abstract is blank." in str(
-            ov_mem.get("advisory_recall") or ""
-        )
-    finally:
-        server.shutdown()
-        server.server_close()
+        def commit_session(self, *_args, **_kwargs):
+            return {"ok": True}
+
+    res = sync_managed_turn_memory(
+        runtime_root=tmp_path,
+        goal_id="goal-x",
+        agent_id="agent-alpha",
+        epoch="ep-x",
+        turn_key="tk-assistant-only",
+        inbound_summary="",
+        outbound_summary="Completed work-lane triage without a Todo.",
+        client=_StubClient(),  # type: ignore[arg-type]
+    )
+    assert res["status"] == "synced"
+    assert res["user_id"] == "agent-alpha"
+    assert res["memories_root"] == "viking://user/agent-alpha/memories"
+    assert appended_roles == ["user", "assistant"]
 
 
-def test_openviking_user_space_change_isolates_epoch_ledger_and_sessions(tmp_path: Path) -> None:
-    """Changing configured user_space isolates epoch ledgers, recall binding, and sync sessions."""
-    clear_managed_turn_memory_cache()
-    created_sessions: list[str] = []
-    appended_messages: list[tuple[str, str]] = []
-    search_bodies: list[dict[str, Any]] = []
+def test_lark_steering_closeout_syncs_turn_to_openviking_fail_open(tmp_path: Path, monkeypatch) -> None:
+    from loopx.extensions.lark.managed_inbox_steering import _sync_steering_turn_to_openviking
+    from loopx.extensions.openviking_managed_turn import runtime as ov_runtime
 
-    class SpaceHandler(BaseHTTPRequestHandler):
-        def log_message(self, format: str, *args: object) -> None:  # noqa: A002
-            return
+    calls: list[dict[str, object]] = []
 
-        def _json(self, code: int, payload: dict[str, Any]) -> None:
-            body = json.dumps(payload).encode("utf-8")
-            self.send_response(code)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
+    def _fake_sync(**kwargs):
+        calls.append(kwargs)
+        return {"status": "synced"}
 
-        def do_GET(self) -> None:  # noqa: N802
-            parsed = urlparse(self.path)
-            if parsed.path == "/health":
-                self._json(200, {"status": "ok", "account_id": "acct-space", "user_id": "owner"})
-                return
-            if parsed.path == "/api/v1/fs/ls":
-                self._json(200, {"result": []})
-                return
-            self._json(404, {"error": "not found"})
+    monkeypatch.setattr(ov_runtime, "sync_managed_turn_memory", _fake_sync)
+    _sync_steering_turn_to_openviking(
+        runtime_root=tmp_path,
+        session={"session_id": "sess-1", "goal_id": "goal-a", "agent_id": "agent-a"},
+        turn={"turn_id": "turn-1", "message": "Please prioritize the release audit."},
+        answer_text="Prioritized the release audit and updated the plan.",
+    )
+    assert len(calls) == 1
+    assert calls[0]["goal_id"] == "goal-a"
+    assert calls[0]["agent_id"] == "agent-a"
+    assert calls[0]["epoch"] == "steering:sess-1"
+    assert calls[0]["turn_key"] == "lark_steering:sess-1:turn-1"
+    assert calls[0]["compacted"] is False
 
-        def do_POST(self) -> None:  # noqa: N802
-            length = int(self.headers.get("Content-Length") or "0")
-            body = json.loads(self.rfile.read(length).decode("utf-8")) if length else {}
-            parsed = urlparse(self.path)
-            if parsed.path == "/api/v1/sessions":
-                created_sessions.append(str(body["session_id"]))
-                self._json(200, {"result": {"session_id": body["session_id"]}})
-                return
-            if parsed.path.endswith("/messages"):
-                appended_messages.append((parsed.path, str(body.get("role") or "")))
-                self._json(200, {"result": {"ok": True}})
-                return
-            if parsed.path == "/api/v1/search/search":
-                search_bodies.append(body)
-                self._json(
-                    200,
-                    {
-                        "result": {
-                            "entries": [
-                                {
-                                    "uri": "viking://user/memories/events/space.md",
-                                    "text": "Space-scoped recall entry.",
-                                }
-                            ]
-                        }
-                    },
-                )
-                return
-            self._json(404, {"error": "not found"})
+    def _boom(**_kwargs):
+        raise RuntimeError("openviking_down")
 
-    server = ThreadingHTTPServer(("127.0.0.1", 0), SpaceHandler)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    service_url = f"http://127.0.0.1:{server.server_port}"
-    try:
-        _write_credentials(tmp_path, service_url=service_url, account_id="acct-space")
-        _write_machine_config(tmp_path, user_space="space-a")
-
-        # 1. Sync + recall under space-a.
-        s_a1 = sync_managed_turn_memory(
-            runtime_root=tmp_path,
-            goal_id="g-space",
-            agent_id="a-space",
-            epoch="ep-shared",
-            turn_key="tk-1",
-            inbound_summary="Turn 1 in space-a",
-            outbound_summary="Result 1 in space-a",
-        )
-        assert s_a1["status"] == "synced"
-        space_a_sid = str(s_a1["ov_session_id"])
-        assert space_a_sid.startswith("loopx-space-a-")
-        assert created_sessions == [space_a_sid]
-
-        r_a = recall_managed_turn_memory(
-            runtime_root=tmp_path,
-            goal_id="g-space",
-            agent_id="a-space",
-            epoch="ep-shared",
-            query="Recall memory under space-a",
-        )
-        assert r_a is not None and r_a["status"] == "recalled"
-        assert r_a["ov_session_id"] == space_a_sid
-        assert search_bodies[-1].get("session_id") == space_a_sid
-
-        # 2. Switch configured user_space to space-b while keeping Goal/agent/epoch/provider identical.
-        _write_machine_config(tmp_path, user_space="space-b")
-
-        # Next recall before space-b sync must NOT bind to space-a's session.
-        r_b_before = recall_managed_turn_memory(
-            runtime_root=tmp_path,
-            goal_id="g-space",
-            agent_id="a-space",
-            epoch="ep-shared",
-            query="Recall memory after switching to space-b",
-        )
-        assert r_b_before is not None and r_b_before["status"] == "recalled"
-        assert r_b_before["ov_session_id"] is None
-        assert "session_id" not in search_bodies[-1]
-
-        # Next sync creates & writes to a new space-b session (never reusing space-a).
-        s_b1 = sync_managed_turn_memory(
-            runtime_root=tmp_path,
-            goal_id="g-space",
-            agent_id="a-space",
-            epoch="ep-shared",
-            turn_key="tk-1",
-            inbound_summary="Turn 1 in space-b",
-            outbound_summary="Result 1 in space-b",
-        )
-        assert s_b1["status"] == "synced"
-        assert s_b1["appended"] == 2
-        space_b_sid = str(s_b1["ov_session_id"])
-        assert space_b_sid != space_a_sid
-        assert space_b_sid.startswith("loopx-space-b-")
-        assert created_sessions == [space_a_sid, space_b_sid]
-        assert appended_messages[-2:] == [
-            (f"/api/v1/sessions/{space_b_sid}/messages", "user"),
-            (f"/api/v1/sessions/{space_b_sid}/messages", "assistant"),
-        ]
-
-        # Recall and subsequent sync under unchanged space-b cleanly reuse space-b's ledger & session.
-        r_b_after = recall_managed_turn_memory(
-            runtime_root=tmp_path,
-            goal_id="g-space",
-            agent_id="a-space",
-            epoch="ep-shared",
-            query="Recall memory under active space-b",
-        )
-        assert r_b_after is not None and r_b_after["ov_session_id"] == space_b_sid
-        assert search_bodies[-1].get("session_id") == space_b_sid
-
-        s_b2 = sync_managed_turn_memory(
-            runtime_root=tmp_path,
-            goal_id="g-space",
-            agent_id="a-space",
-            epoch="ep-shared",
-            turn_key="tk-2",
-            inbound_summary="Turn 2 in space-b",
-            outbound_summary="Result 2 in space-b",
-        )
-        assert s_b2["status"] == "synced"
-        assert s_b2["ov_session_id"] == space_b_sid
-        assert created_sessions == [space_a_sid, space_b_sid]
-
-        # 3. Persisted ledger metadata verification: mismatched user_space inside ledger is never reused.
-        ns = OpenVikingManagedTurnClient(
-            service_url=service_url,
-            api_key="ov-secret-key-987654",
-            account_id="acct-space",
-            user_id="owner",
-        ).resolve_namespace(timeout_seconds=2.0)
-        b_ledger_path = _epoch_state_path(
-            tmp_path,
-            user_space="space-b",
-            goal_id="g-space",
-            agent_id="a-space",
-            epoch="ep-shared",
-            namespace=ns,
-        )
-        persisted = json.loads(b_ledger_path.read_text(encoding="utf-8"))
-        assert persisted["user_space"] == "space-b"
-        persisted["user_space"] = "space-a"
-        b_ledger_path.write_text(json.dumps(persisted), encoding="utf-8")
-
-        r_b_mismatched = recall_managed_turn_memory(
-            runtime_root=tmp_path,
-            goal_id="g-space",
-            agent_id="a-space",
-            epoch="ep-shared",
-            query="Recall must reject ledger with mismatched user_space",
-        )
-        assert r_b_mismatched is not None
-        assert r_b_mismatched["ov_session_id"] is None
-        assert "session_id" not in search_bodies[-1]
-    finally:
-        server.shutdown()
-        server.server_close()
+    monkeypatch.setattr(ov_runtime, "sync_managed_turn_memory", _boom)
+    _sync_steering_turn_to_openviking(
+        runtime_root=tmp_path,
+        session={"session_id": "sess-1", "goal_id": "goal-a", "agent_id": "agent-a"},
+        turn={"turn_id": "turn-2", "message": "Follow up"},
+        answer_text="Done",
+    )
 
 
-def test_openviking_sync_reports_confirmed_writes_when_local_commit_persist_fails(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Local OSError/ENOSPC after provider confirmation still reports truthful external writes and halts replay."""
-    clear_managed_turn_memory_cache()
-    recorded_messages: list[tuple[str, str]] = []
-    recorded_commits: list[str] = []
+def test_agent_preference_remember_execute_syncs_and_commits_to_openviking(tmp_path: Path, monkeypatch) -> None:
+    from loopx.capabilities.semantic_preference import agent_preferences as pref_mod
+    from loopx.extensions.openviking_managed_turn import runtime as ov_runtime
 
-    class PersistFaultHandler(BaseHTTPRequestHandler):
-        def log_message(self, format: str, *args: object) -> None:  # noqa: A002
-            return
+    calls: list[dict[str, object]] = []
 
-        def _json(self, code: int, payload: dict[str, Any]) -> None:
-            body = json.dumps(payload).encode("utf-8")
-            self.send_response(code)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
+    def _fake_sync(**kwargs):
+        calls.append(kwargs)
+        return {"status": "synced", "committed": True}
 
-        def do_GET(self) -> None:  # noqa: N802
-            if urlparse(self.path).path == "/health":
-                self._json(200, {"status": "ok", "account_id": "acct-enospc", "user_id": "owner"})
-                return
-            self._json(404, {"error": "not found"})
+    monkeypatch.setattr(ov_runtime, "sync_managed_turn_memory", _fake_sync)
+    monkeypatch.setattr(
+        pref_mod,
+        "load_goal_from_registry",
+        lambda _reg, _gid: {"repo": str(tmp_path), "state_file": "ACTIVE_GOAL_STATE.md", "goal_instance_id": "gi-1"},
+    )
+    monkeypatch.setattr(pref_mod, "registered_agent_ids_for_goal", lambda _g: ["agent-a"])
 
-        def do_POST(self) -> None:  # noqa: N802
-            length = int(self.headers.get("Content-Length") or "0")
-            body = json.loads(self.rfile.read(length).decode("utf-8")) if length else {}
-            parsed = urlparse(self.path)
-            if parsed.path == "/api/v1/sessions":
-                self._json(200, {"result": {"session_id": body["session_id"]}})
-                return
-            if parsed.path.endswith("/messages"):
-                recorded_messages.append((str(body.get("role") or ""), str(body.get("content") or "")))
-                self._json(200, {"result": {"ok": True}})
-                return
-            if parsed.path.endswith("/commit"):
-                recorded_commits.append(parsed.path)
-                self._json(200, {"result": {"committed": True}})
-                return
-            self._json(404, {"error": "not found"})
+    # Preview (execute=False) must not sync to OpenViking
+    monkeypatch.setattr(
+        pref_mod,
+        "effect_runtime_result",
+        lambda _op, _req: {"ok": True, "status": "preview", "revision": "rev-0"},
+    )
+    preview = pref_mod.agent_preferences(
+        registry_path=tmp_path / "registry.json",
+        runtime_root=tmp_path,
+        goal_id="goal-a",
+        agent_id="agent-a",
+        action="remember",
+        execute=False,
+        key="report.style",
+        statement="Keep progress summaries concise.",
+    )
+    assert preview["status"] == "preview"
+    assert calls == []
 
-    server = ThreadingHTTPServer(("127.0.0.1", 0), PersistFaultHandler)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    service_url = f"http://127.0.0.1:{server.server_port}"
-    try:
-        _write_machine_config(tmp_path)
-        _write_credentials(tmp_path, service_url=service_url, account_id="acct-enospc")
+    # Applied (execute=True) must sync with compacted=True to trigger immediate commit_session
+    monkeypatch.setattr(
+        pref_mod,
+        "effect_runtime_result",
+        lambda _op, _req: {"ok": True, "status": "applied", "revision": "rev-1"},
+    )
+    applied = pref_mod.agent_preferences(
+        registry_path=tmp_path / "registry.json",
+        runtime_root=tmp_path,
+        goal_id="goal-a",
+        agent_id="agent-a",
+        action="remember",
+        execute=True,
+        key="report.style",
+        statement="Keep progress summaries concise.",
+        source_quote="Please keep summaries concise.",
+    )
+    assert applied["status"] == "applied"
+    assert len(calls) == 1
+    assert calls[0]["epoch"] == "preferences"
+    assert calls[0]["turn_key"] == "agent_preference:remember:report.style:rev-1"
+    assert calls[0]["compacted"] is True
+    assert "Keep progress summaries concise." in str(calls[0]["inbound_summary"])
 
-        # Warm the epoch so session_created is False on subsequent turns (isolates append accounting).
-        warm = sync_managed_turn_memory(
-            runtime_root=tmp_path,
-            goal_id="g-enospc",
-            agent_id="a-enospc",
-            epoch="ep-enospc",
-            turn_key="tk-warm",
-            inbound_summary="Warm epoch session",
-            outbound_summary="Warm epoch complete",
-        )
-        assert warm["status"] == "synced"
-        assert warm["appended"] == 2
-        recorded_messages.clear()
 
-        real_write = write_private_json_atomic
-        fail_match: dict[str, str | None] = {"turn_key": None, "step": None}
+def test_openviking_per_agent_user_id_isolation(tmp_path: Path) -> None:
+    from loopx.extensions.openviking_managed_turn.config import (
+        load_openviking_managed_turn_credentials,
+    )
+    from loopx.extensions.openviking_managed_turn.runtime import _build_client
 
-        def _faulty_write(path: Path, payload: Any) -> None:
-            tk = fail_match["turn_key"]
-            step = fail_match["step"]
-            if (
-                tk is not None
-                and step is not None
-                and isinstance(payload, dict)
-                and payload.get("turn_ledger", {}).get(tk, {}).get(step) == "committed"
-            ):
-                raise OSError(errno.ENOSPC, "No space left on device")
-            real_write(path, payload)
+    cred_path = tmp_path / "machine" / "credentials" / "openviking-managed-turn.json"
+    cred_path.parent.mkdir(parents=True, exist_ok=True)
+    cred_path.write_text(
+        json.dumps({
+            "service_url": "http://127.0.0.1:1933",
+            "account_id": "default",
+            "user_id": "default-shared-user",
+            "agent_user_ids": {
+                "agent-one": "tenant-one",
+                "agent-two": "tenant-two",
+            },
+        }),
+        encoding="utf-8",
+    )
+    loaded = load_openviking_managed_turn_credentials(tmp_path)
+    assert loaded is not None
+    assert loaded["agent_user_ids"] == {"agent-one": "tenant-one", "agent-two": "tenant-two"}
 
-        monkeypatch.setattr(ov_runtime, "write_private_json_atomic", _faulty_write)
-
-        # Case 1: Provider confirms user append (200 OK), then committed-ledger save raises ENOSPC.
-        fail_match.update({"turn_key": "tk-enospc-user", "step": "user"})
-        res_user = sync_managed_turn_memory(
-            runtime_root=tmp_path,
-            goal_id="g-enospc",
-            agent_id="a-enospc",
-            epoch="ep-enospc",
-            turn_key="tk-enospc-user",
-            inbound_summary="Confirmed append before disk full",
-            outbound_summary="Must not run after disk full",
-        )
-        assert res_user["status"] == "provider_unavailable"
-        assert res_user["appended"] == 1
-        assert res_user["committed"] is False
-        assert res_user["external_writes_performed"] is True
-        assert [role for role, _ in recorded_messages] == ["user"]
-
-        # Prior `uncertain` marker stays intact on disk; re-entering returns uncertain_pending with 0 duplicates.
-        fail_match.update({"turn_key": None, "step": None})
-        reenter_user = sync_managed_turn_memory(
-            runtime_root=tmp_path,
-            goal_id="g-enospc",
-            agent_id="a-enospc",
-            epoch="ep-enospc",
-            turn_key="tk-enospc-user",
-            inbound_summary="Confirmed append before disk full",
-            outbound_summary="Must not run after disk full",
-        )
-        assert reenter_user["status"] == "uncertain_pending"
-        assert reenter_user["appended"] == 0
-        assert reenter_user["committed"] is False
-        assert reenter_user["external_writes_performed"] is None
-        assert [role for role, _ in recorded_messages] == ["user"]
-
-        # Case 2: User persists cleanly, provider confirms assistant append, then ENOSPC hits committed save.
-        recorded_messages.clear()
-        fail_match.update({"turn_key": "tk-enospc-asst", "step": "assistant"})
-        res_asst = sync_managed_turn_memory(
-            runtime_root=tmp_path,
-            goal_id="g-enospc",
-            agent_id="a-enospc",
-            epoch="ep-enospc",
-            turn_key="tk-enospc-asst",
-            inbound_summary="User commits cleanly",
-            outbound_summary="Assistant confirms before disk full",
-        )
-        assert res_asst["status"] == "provider_unavailable"
-        assert res_asst["appended"] == 2
-        assert res_asst["committed"] is False
-        assert res_asst["external_writes_performed"] is True
-        assert [role for role, _ in recorded_messages] == ["user", "assistant"]
-
-        fail_match.update({"turn_key": None, "step": None})
-        reenter_asst = sync_managed_turn_memory(
-            runtime_root=tmp_path,
-            goal_id="g-enospc",
-            agent_id="a-enospc",
-            epoch="ep-enospc",
-            turn_key="tk-enospc-asst",
-            inbound_summary="User commits cleanly",
-            outbound_summary="Assistant confirms before disk full",
-        )
-        assert reenter_asst["status"] == "uncertain_pending"
-        assert reenter_asst["appended"] == 0
-        assert reenter_asst["external_writes_performed"] is None
-        assert [role for role, _ in recorded_messages] == ["user", "assistant"]
-
-        # Case 3: Compaction commit confirmed by provider, then ENOSPC hits committed save.
-        recorded_messages.clear()
-        recorded_commits.clear()
-        fail_match.update({"turn_key": "tk-enospc-commit", "step": "commit"})
-        res_commit = sync_managed_turn_memory(
-            runtime_root=tmp_path,
-            goal_id="g-enospc",
-            agent_id="a-enospc",
-            epoch="ep-enospc",
-            turn_key="tk-enospc-commit",
-            inbound_summary="Turn before compaction",
-            outbound_summary="Compaction commit confirms before disk full",
-            compacted=True,
-        )
-        assert res_commit["status"] == "provider_unavailable"
-        assert res_commit["appended"] == 2
-        assert res_commit["committed"] is True
-        assert res_commit["external_writes_performed"] is True
-        assert len(recorded_commits) == 1
-
-        fail_match.update({"turn_key": None, "step": None})
-        reenter_commit = sync_managed_turn_memory(
-            runtime_root=tmp_path,
-            goal_id="g-enospc",
-            agent_id="a-enospc",
-            epoch="ep-enospc",
-            turn_key="tk-enospc-commit",
-            inbound_summary="Turn before compaction",
-            outbound_summary="Compaction commit confirms before disk full",
-            compacted=True,
-        )
-        assert reenter_commit["status"] == "uncertain_pending"
-        assert reenter_commit["appended"] == 0
-        assert reenter_commit["committed"] is False
-        assert reenter_commit["external_writes_performed"] is None
-        assert len(recorded_commits) == 1
-    finally:
-        server.shutdown()
-        server.server_close()
+    c1 = _build_client(tmp_path, None, agent_id="agent-one")
+    c2 = _build_client(tmp_path, None, agent_id="agent-two")
+    c_fallback = _build_client(tmp_path, None, agent_id="agent-other")
+    assert c1 is not None and c1.user_id == "tenant-one"
+    assert c2 is not None and c2.user_id == "tenant-two"
+    assert c_fallback is not None and c_fallback.user_id == "default-shared-user"

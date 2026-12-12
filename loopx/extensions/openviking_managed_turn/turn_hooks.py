@@ -39,6 +39,27 @@ def _extract_turn_query(payload: Mapping[str, Any], decision: Mapping[str, Any] 
             pa = str(work.get("primary_action") or "").strip()
             if pa:
                 parts.append(pa)
+            wlc = work.get("work_lane_contract")
+            if isinstance(wlc, Mapping):
+                for key in ("lane", "obligation"):
+                    val = str(wlc.get(key) or "").strip()
+                    if val:
+                        parts.append(val)
+        wlc = source.get("work_lane_contract")
+        if isinstance(wlc, Mapping):
+            for key in ("lane", "obligation"):
+                val = str(wlc.get(key) or "").strip()
+                if val:
+                    parts.append(val)
+        if not parts:
+            route = source.get("route")
+            ea = (
+                str(route.get("effective_action") or "").strip()
+                if isinstance(route, Mapping)
+                else ""
+            ) or str(source.get("effective_action") or "").strip()
+            if ea:
+                parts.append(ea)
     return " ".join(dict.fromkeys(parts))[:600]
 
 
@@ -95,6 +116,8 @@ def openviking_turn_context_registration(
             "schema_version": recalled.get("schema_version"),
             "status": recalled.get("status"),
             "ov_session_id": recalled.get("ov_session_id"),
+            **({"user_id": recalled.get("user_id")} if recalled.get("user_id") else {}),
+            **({"memories_root": recalled.get("memories_root")} if recalled.get("memories_root") else {}),
             "owner_preference_count": recalled.get("owner_preference_count", 0),
             "entry_count": recalled.get("entry_count", 0),
             **({"advisory_recall": prompt_block.strip()} if prompt_block else {}),
@@ -142,7 +165,7 @@ def openviking_settlement_registration(
     ) -> Mapping[str, Any]:
         effective_plan = plan if isinstance(plan, Mapping) and plan else payload
         epoch = _resolve_turn_epoch(effective_plan, goal_id=goal_id, agent_id=agent_id)
-        inbound = _extract_turn_query(effective_plan, None)
+        inbound = _extract_turn_query(effective_plan, None) or f"governed turn for goal {goal_id}"
         result_kind = str(result.get("result_kind") or "").strip()
         summary = str(result.get("summary") or "").strip()
         outbound = " ".join(

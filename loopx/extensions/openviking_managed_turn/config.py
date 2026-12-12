@@ -134,7 +134,7 @@ def load_effective_openviking_managed_turn_setting(runtime_root: Path) -> dict[s
     return default_openviking_managed_turn_configuration()
 
 
-def load_openviking_managed_turn_credentials(runtime_root: Path) -> dict[str, str] | None:
+def load_openviking_managed_turn_credentials(runtime_root: Path) -> dict[str, Any] | None:
     """Load private OpenViking HTTP credentials from machine-local credential storage."""
     candidates = (
         runtime_root / "machine" / "credentials" / "openviking-managed-turn.json",
@@ -152,7 +152,7 @@ def load_openviking_managed_turn_credentials(runtime_root: Path) -> dict[str, st
         service_url = str(raw.get("service_url") or raw.get("url") or "").strip().rstrip("/")
         if not (service_url.startswith("http://") or service_url.startswith("https://")):
             continue
-        creds: dict[str, str] = {"service_url": service_url}
+        creds: dict[str, Any] = {"service_url": service_url}
         api_key = str(raw.get("api_key") or "").strip()
         if api_key:
             creds["api_key"] = api_key
@@ -162,5 +162,15 @@ def load_openviking_managed_turn_credentials(runtime_root: Path) -> dict[str, st
         user_id = str(raw.get("user_id") or "").strip()
         if user_id:
             creds["user_id"] = user_id
+        raw_agent_users = raw.get("agent_user_ids")
+        if isinstance(raw_agent_users, Mapping):
+            agent_user_ids: dict[str, str] = {}
+            for raw_aid, raw_uid in raw_agent_users.items():
+                aid = str(raw_aid or "").strip()
+                uid = str(raw_uid or "").strip()
+                if aid and uid and OPENVIKING_IDENTITY_RE.fullmatch(uid):
+                    agent_user_ids[aid] = uid
+            if agent_user_ids:
+                creds["agent_user_ids"] = agent_user_ids
         return creds
     return None
