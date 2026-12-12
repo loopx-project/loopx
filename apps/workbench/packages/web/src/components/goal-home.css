@@ -5,6 +5,7 @@
   overflow-wrap: anywhere;
 }
 .goal-home { container-type: inline-size; }
+.goal-home-monitoring > summary { padding: 12px 0; cursor: pointer; font-size: 13px; color: var(--muted); }
 .goal-sidebar:has(.goal-home) .goal-sidebar-summary,
 .goal-sidebar .goal-home-heading .loopx-status-pill { display: none; }
 .goal-sidebar:has(.goal-home-hero h2) .goal-sidebar-title {
@@ -61,6 +62,7 @@
 .goal-home h3, .goal-home-dialog h3 { font-size: 18px; font-weight: 620; line-height: 1.42; letter-spacing: -.02em; }
 .goal-home .goal-home-step p { margin-top: 6px; color: var(--goal-copy); font-size: 14px; line-height: 1.65; }
 .goal-home-step small { color: var(--goal-blue); }
+.goal-home .goal-home-files { margin-inline: auto; flex: none; color: var(--goal-blue); font-size: 14px; }
 .goal-home .goal-home-primary, .goal-home-dialog .goal-home-primary {
   margin-top: 16px; padding: 10px 19px; width: 100%; flex: none; border-radius: var(--radius-pill);
   background: var(--text); color: var(--bg); font-weight: 550; font-size: 14px;
@@ -80,6 +82,11 @@
 .goal-home-dialog blockquote { margin: 16px 0; padding: 16px; background: var(--goal-sky); border-radius: var(--radius); }
 .goal-home-dialog blockquote b { display: block; margin-bottom: 4px; }
 .goal-home-dialog .goal-home-note { font-size: 13px; color: var(--goal-copy); }
+.goal-home-dialog textarea {
+  width: 100%; min-height: 8em; resize: vertical; padding: 12px; border-radius: var(--radius);
+  color: var(--text); background: var(--surface); border: 1px solid var(--border-strong);
+  font: inherit; font-size: 16px; line-height: 1.5;
+}
 .goal-home-option { padding-block: 12px; width: 100%; justify-content: space-between; text-align: start; border-bottom: 1px solid var(--border); }
 .goal-home-option:hover { color: var(--goal-blue); }
 

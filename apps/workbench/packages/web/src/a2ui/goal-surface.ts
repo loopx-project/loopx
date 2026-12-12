@@ -15,7 +15,7 @@
  */
 import { formatDateTime, t, type MessageKey } from '../i18n';
 import type { LoopxGoalDetail } from '../loopx/goal-detail';
-import { isPlaceholderGoalText } from '../loopx/goal-summary';
+import { selectGoalSummary } from '../loopx/goal-summary';
 import { statusWord } from '../loopx/launch';
 
 export type A2UIVersion = 'a2ui/0.9';
@@ -1199,7 +1199,7 @@ export function synthesizeLocalGoalSurface(
   const stopped = detail.activationState === 'stopped' || status === 'stopped';
   const unreadable = status === 'unknown' || status === 'state_incomplete' || status === 'state_projection_gap' || status === 'run_artifact_missing';
   const tone: A2UIStatusTone = waitingOnYou ? 'warn' : unreadable ? 'danger' : stopped ? 'neutral' : 'info';
-  const recommendation = detail.recommendedAction && !isPlaceholderGoalText(detail.recommendedAction) ? detail.recommendedAction : null;
+  const recommendation = selectGoalSummary(detail.title, [detail.nextAction, detail.recommendedAction]);
 
   const dataModel: GoalSurfaceDataModel = {
     goal: {
