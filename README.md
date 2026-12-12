@@ -235,13 +235,17 @@ contract](docs/reference/protocols/lark-manager-context-authority-v0.md).
 loopx dashboard
 ```
 
-The [Workbench](apps/workbench/README.md#统一启动命令) brings agent conversations,
-approvals, and Todos together. The default source installer builds it alongside
-the CLI. Run `loopx workbench start` and open the private sign-in link it prints.
-Use `loopx workbench status` to check the service and its connection to Core.
-`loopx workbench stop` keeps your history and leaves Core running. To start at
-login on macOS or Linux, use `loopx workbench start --autostart`. Remove that
-registration with `loopx workbench stop --disable-autostart`.
+[Workbench](apps/workbench/README.md#统一启动命令) brings conversations, approvals,
+and Todos together. With Node.js and npm installed, the source installer
+builds Workbench alongside the CLI. To open a Goal, run
+`loopx workbench start --with-core` and open the private sign-in link it prints.
+This reuses a running Core or starts one for this instance. Use
+`loopx workbench status` to check the connection. `loopx workbench stop` keeps
+your history and stops only the Core it started.
+
+For Workbench alone, run `loopx workbench start`. On macOS or Linux, use
+`loopx workbench start --autostart` to start at login and
+`loopx workbench stop --disable-autostart` to remove that registration.
 
 `loopx dashboard` is the supported browser/PWA launch path. You can also download
 native desktop previews from the [current release](https://github.com/loopx-project/loopx/releases/latest);
