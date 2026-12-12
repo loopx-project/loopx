@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import shlex
 from collections.abc import Mapping
-from typing import Any
+from typing import Any, NamedTuple
 
 from ...command_invocation import loopx_cli_argv
 from ...install_contract import render_host_cli_command
@@ -221,6 +221,30 @@ def current_action_selection_admission(
     return selected, admitted
 
 
+class SelectionAdmission(NamedTuple):
+    selected_todo_id: str | None
+    admitted: bool
+    must_attempt: bool
+    delivery_allowed: bool | None
+
+
+def decision_selection_admission(
+    payload: Mapping[str, Any], *, requested_todo_id: str,
+) -> SelectionAdmission:
+    """Send the same current agent facts to Quota for every selected-work caller."""
+    interaction = payload.get("interaction_contract")
+    channel = interaction.get("agent_channel") if isinstance(interaction, Mapping) else None
+    agent = channel if isinstance(channel, Mapping) else {}
+    must_attempt = agent.get("must_attempt") is True
+    raw = agent.get("delivery_allowed")
+    delivery = raw if isinstance(raw, bool) else None
+    selected, admitted = current_action_selection_admission(
+        payload, requested_todo_id=requested_todo_id,
+        agent_must_attempt=must_attempt, agent_delivery_allowed=delivery,
+    )
+    return SelectionAdmission(selected, admitted, must_attempt, delivery)
+
+
 def action_selection_needs_recovery(
     payload: Mapping[str, Any], *, agent_must_attempt: bool = False,
     agent_delivery_allowed: bool | None = None,
@@ -383,6 +407,7 @@ def bind_action_selection_recovery_command(
     goal_id: str, agent_id: str | None, turn_instance_id: str | None,
     scheduler_args: str, available_capabilities: Any = None,
     goal_ref: Mapping[str, object] | None = None,
+    caller_guidance: dict[str, Any] | None = None,
 ) -> None:
     """Bind the existing recovery projection to the invoking CLI's exact argv."""
     if not action_selection_needs_recovery(payload):
@@ -393,6 +418,10 @@ def bind_action_selection_recovery_command(
         scheduler_args=scheduler_args, available_capabilities=available_capabilities,
         goal_ref=goal_ref,
     )
+    if caller_guidance:
+        from ..heartbeat.agent import heartbeat_guidance_argument
+
+        command += " " + shlex.quote(heartbeat_guidance_argument(caller_guidance))
     interaction = payload["interaction_contract"]
     interaction["agent_channel"]["primary_action"] = command
     interaction["cli_channel"]["next_cli_actions"] = [command]

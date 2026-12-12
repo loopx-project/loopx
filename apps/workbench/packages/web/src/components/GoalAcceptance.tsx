@@ -440,25 +440,43 @@ function PackSuiteTreeBranch({
       </summary>
       {domains.length > 0 && (
         <div className="verify-tree-domain-list">
-          {domains.map(([domain, suites]) => (
-            <details key={domain} className="verify-tree-domain-node" open={domains.length <= 3}>
-              <summary>
-                <code>{domain}</code>
-                <span>{suites.length}</span>
-              </summary>
-              <ul className="verify-tree-suite-list">
-                {suites.map(suite => (
-                  <li key={`${pack.packId}-${suite.id}`}>
-                    <span className={`goal-accept-chip is-${suite.sha256Verified ? 'accepted' : 'unverified'}`}>
-                      {suite.sha256Short ?? 'sha256'}
-                    </span>
-                    <code>{suite.id}</code>
-                    {suite.lines !== null && <span className="verify-tree-suite-lines">{suite.lines}L</span>}
-                  </li>
-                ))}
-              </ul>
-            </details>
-          ))}
+          {domains.map(([domain, suites]) => {
+            const idCounts = new Map<string, number>();
+            const basenameCounts = new Map<string, number>();
+            for (const suite of suites) {
+              idCounts.set(suite.id, (idCounts.get(suite.id) ?? 0) + 1);
+              const base = suite.path.split('/').pop() || suite.path;
+              basenameCounts.set(base, (basenameCounts.get(base) ?? 0) + 1);
+            }
+            return (
+              <details key={domain} className="verify-tree-domain-node" open={domains.length <= 3}>
+                <summary>
+                  <code>{domain}</code>
+                  <span>{suites.length}</span>
+                </summary>
+                <ul className="verify-tree-suite-list">
+                  {suites.map(suite => {
+                    const base = suite.path.split('/').pop() || suite.path;
+                    const displayLabel =
+                      (idCounts.get(suite.id) ?? 0) <= 1
+                        ? suite.id
+                        : (basenameCounts.get(base) ?? 0) <= 1
+                          ? base
+                          : suite.path;
+                    return (
+                      <li key={`${pack.packId}:${suite.path}`}>
+                        <span className={`goal-accept-chip is-${suite.sha256Verified ? 'accepted' : 'unverified'}`}>
+                          {suite.sha256Short ?? 'sha256'}
+                        </span>
+                        <code>{displayLabel}</code>
+                        {suite.lines !== null && <span className="verify-tree-suite-lines">{suite.lines}L</span>}
+                      </li>
+                    );
+                  })}
+                </ul>
+              </details>
+            );
+          })}
         </div>
       )}
     </details>

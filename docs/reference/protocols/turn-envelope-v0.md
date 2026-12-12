@@ -39,6 +39,17 @@ saved source retains original work, acceptance, Stop, required reads and
 permission facts. When progressive or Delta delivery returns navigation,
 follow its pinned reader for the same admission.
 
+The Codex App heartbeat passes its caller-supplied scopes and rules to
+`quota should-run` through `--heartbeat-guidance`. The initial work read and
+the private capture expose them at `interaction_contract.agent_channel.work_context.caller_guidance`.
+Same-Turn Todo selection carries the current inputs forward. A new invocation
+without those inputs omits the field. Admission, Stop and settlement continue
+to use their existing owners.
+
+Codex App 心跳将本次调用的作用域、权限说明和材料处理规则传给普通调度入口。
+首次工作读取和私有捕获都可回读这些内容。同轮选择待办时沿用本次输入，
+新调用省略输入时该字段也随之省略。准入、停止和结算仍由原控制面判断。
+
 ```bash
 loopx --format json quota should-run --goal-id <goal-id> --agent-id <agent-id> \
   --turn-instance-id <turn-id> --decision-output-dir ./complete-001
@@ -1247,14 +1258,19 @@ unknown nested portfolio version must fail closed. Ignoring an absent
 `continuation_hint` remains valid when reading stored v1 evidence, but it does
 not make a v1-only live decoder compatible with the v2 producer.
 
-`loopx turn plan` and `loopx turn run-once` have no agent selection phase before
-they build the host transaction. When such a Turn sees a v2 portfolio, its
-outer controller binds the advisory primary by rerunning the same current
-eligibility qualification, retains the portfolio in the envelope for audit,
-and marks the selected Todo with
-`selected_by=turn_controller_advisory_primary`. This deterministic compatibility
-path does not apply to heartbeat/model turns: their first response remains
-identity-less and delivery-blocked until the agent explicitly chooses.
+`loopx turn plan` and `loopx turn run-once` honor a pending choice from
+`quota should-run` for the same Turn. While that guard awaits an Agent's
+choice, a Turn that would bind ordinary work returns `action_selection_required`
+with the current portfolio when available. The caller can choose any eligible
+Todo using `--todo-id` with the same `--turn-instance-id`. Suggestions are
+non-binding. An existing binding or retained choice keeps its original identity
+through re-entry, including when a replan takes precedence.
+
+A standalone controller without a pending choice or explicit Todo can still
+use the v2 advisory primary. It retains the portfolio for audit and marks the
+choice with `selected_by=turn_controller_advisory_primary`. Both explicit and
+controller selections must pass the same current admission as Quota. A matching
+Todo id alone cannot authorize delivery or settlement.
 
 The compact envelope does not truncate those executable commands into unusable
 strings. It carries non-exhaustive `writeback.suggested_todo_ids` plus

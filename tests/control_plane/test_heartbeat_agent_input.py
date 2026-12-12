@@ -1,9 +1,10 @@
 from __future__ import annotations
 
 import json
-from pathlib import Path
+import shlex
 import subprocess
 import sys
+from pathlib import Path
 
 import pytest
 
@@ -71,7 +72,25 @@ def test_thin_cli_preserves_readable_admission_and_authority_with_host_scope(tmp
     assert budget["within_budget"] is True
     body = packet["task_body"]
     assert "Equal peer `worker-a` (peer_v1)" in body
-    assert f"scope: {scope}" in body
+    assert "scope: see --heartbeat-guidance below" in body
+    assert scope in body
+    guard_line = next(line for line in body.splitlines() if "quota should-run" in line)
+    guard_words = shlex.split(guard_line)
+    encoded_guidance, = (
+        word.split("=", 1)[1] for word in guard_words if word.startswith("--heartbeat-guidance=")
+    )
+    assert json.loads(encoded_guidance) == {"agent_scopes": [scope]}
+
+    # Non-Codex-App thin prompts continue to render scope inline without --heartbeat-guidance.
+    generic = json.loads(subprocess.check_output([
+        sys.executable, "-m", "loopx.entrypoint", "--format", "json",
+        "--registry", str(registry), "heartbeat-prompt", "--goal-id",
+        "synthetic-goal-validationx", "--agent-id", "worker-a", "--runtime-profile",
+        "generic_cli", "--thin", "--agent-scope", scope,
+    ], text=True))
+    assert generic["ok"] is True
+    assert f"scope: {scope}" in generic["task_body"]
+    assert "--heartbeat-guidance" not in generic["task_body"]
     assert "DONT_NOTIFY: no chat text" in body
     assert "required host quiet result in full" in body
     assert "required_reads before work" in body
@@ -95,6 +114,24 @@ def test_thin_cli_preserves_readable_admission_and_authority_with_host_scope(tmp
         "Honor root continuation, budget and stops",
     ):
         assert clause in body
+
+
+@pytest.mark.parametrize("resumed", [False, True])
+def test_thin_app_guard_is_the_single_source_of_current_scope_and_rules(tmp_path, monkeypatch, resumed):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    rule = "Only edit the active example."
+    scope = "Check the settlement once."
+    material = "Leave the shared queue unchanged."
+    body = build_heartbeat_prompt(
+        goal_id="local-example", agent_id="worker-a", registered_agents=["worker-a"], thin=True,
+        runtime_profile="codex_app_heartbeat", turn_instance_id="current-wake",
+        resumed_codex_session=resumed, agent_scopes=[scope], permission_rule=rule, material_queue_rule=material,
+    )["task_body"]
+    assert body.startswith("Resume " if resumed else "Advance ")
+    assert all(body.count(value) == 1 for value in (scope, rule, material))
+    guard = next(line for line in body.splitlines() if "quota should-run" in line)
+    encoded, = (word.split("=", 1)[1] for word in shlex.split(guard) if word.startswith("--heartbeat-guidance="))
+    assert json.loads(encoded) == {"agent_scopes": [scope], "permission_rule": rule, "material_queue_rule": material}
 
 
 def test_bound_codex_resume_shortens_wake_without_changing_the_guard(tmp_path):

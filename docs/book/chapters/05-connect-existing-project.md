@@ -189,7 +189,7 @@ git check-ignore -v .loopx/goals/example/ACTIVE_GOAL_STATE.md
 
 ## 二、确认当前安装，而不是只找到命令 {#verify-installation}
 
-本书基线要求 Python 3.11+ 和 Node.js 22.22.3+。本章代码块采用 POSIX shell；
+本书基线要求 Python 3.11+ 和 Node.js 24.21.0+。本章代码块采用 POSIX shell；
 原生 Windows PowerShell 7 用户应使用[安装指南](/loopx/docs/guides/installing-loopx/)中的等价步骤，
 无需仅为本教程使用 WSL。
 

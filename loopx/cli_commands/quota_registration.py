@@ -221,6 +221,10 @@ def register_quota_command(
         choices=["interactive", "isolated_headless", "hosted_automation"],
         help="Execution mode paired with --host-surface and --scheduler-owner.",
     )
+    quota_parser.add_argument(
+        "--heartbeat-guidance",
+        help="Current caller scopes and rules as JSON for should-run. Guidance grants no execution authority.",
+    )
     capture_group = quota_parser.add_mutually_exclusive_group()
     capture_group.add_argument(
         "--decision-output-dir",

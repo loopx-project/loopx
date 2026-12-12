@@ -861,8 +861,11 @@ test('OriginalConversations starts a managed session from empty state with chose
       return Response.json({
         ok: true,
         adapters: [
-          { agent_id: 'codex', display_name: 'Codex', available: true, steering: true },
-          { agent_id: 'agy-cli', display_name: 'AGY CLI', available: true, steering: true, managed_unrestricted_available: true },
+          { agent_id: 'codex', display_name: 'Codex', available: false },
+          ...['pi', 'opencode', 'agy-cli'].map(agent_id => ({
+            agent_id, available: false, managed_unrestricted_available: true,
+            unavailable_reason: 'oar_read_only_unavailable',
+          })),
         ],
       });
     }
@@ -907,9 +910,14 @@ test('OriginalConversations starts a managed session from empty state with chose
   ctx.after(() => act(() => ui.unmount()));
 
   // Select agy-cli executor and click Start managed turn.
+  const { t } = await import('../src/i18n');
+  assert.ok(JSON.stringify(ui.toJSON()).includes(t('loopx.original.noSandbox')));
   const { Popover } = await import('../src/components/Popover');
   const picker = ui.root.findByType(Popover);
   const options = picker.props.children(() => {});
+  assert.equal(options[0].props.disabled, true);
+  assert.equal(options[1].props['aria-checked'], true);
+  assert.equal(options[2].props.disabled, false);
   const executor = options.find((option: React.ReactElement) => option.key === 'agy-cli');
   assert.ok(executor && !executor.props.disabled);
   await act(async () => { executor.props.onClick(); });
