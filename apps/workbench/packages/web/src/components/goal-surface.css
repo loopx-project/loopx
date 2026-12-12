@@ -326,7 +326,7 @@
 .gs-check input:disabled { cursor: default; }
 .gs-check-text { flex: 1 1 auto; min-width: 0; color: var(--gs-ink); font-size: 13px; line-height: 1.5; overflow-wrap: anywhere; }
 .gs-check[data-done] .gs-check-text { color: var(--gs-ink-2); text-decoration: line-through; text-decoration-color: var(--gs-faint); }
-.gs-owner { flex: none; padding-block-start: 2px; color: var(--gs-ink-2); font-size: 12px; }
+.gs-owner, .gs-check-state { flex: none; padding-block-start: 2px; color: var(--gs-ink-2); font-size: 12px; }
 
 /* DataTable: tabular figures, because the rows are there to be compared. */
 .gs-table-wrap { overflow-x: auto; border: 1px solid var(--gs-line); border-radius: var(--radius-sm); }

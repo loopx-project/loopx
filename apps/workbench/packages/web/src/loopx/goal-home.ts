@@ -31,6 +31,7 @@ export interface Direction extends HomeTarget {
   basis?: GoalSurfaceDataModel;
   outdated?: boolean;
   trials?: Direction[];
+  trialId?: string;
 }
 
 /** The same bound sources, compact on the page and expanded when previewing an idea. */
@@ -108,17 +109,29 @@ export function goalHome(detail: LoopxGoalDetail | null, goal: LoopxGoal | undef
   const taskBasis = (item: LoopxTodoItem, role: 'user' | 'agent') => ({
     id: role + ':' + item.id, text: item.text, owner: t(role === 'user' ? 'a2ui.synth.you' : 'a2ui.synth.agent'), done: false,
   });
+  const addTask = (key: string, item: LoopxTodoItem, role: 'user' | 'agent') => {
+    const label = taskTitle(item);
+    const source = t(role === 'user' ? 'loopx.tasks.needsYou' : 'loopx.agentTodos');
+    const guard = acceptance?.coverage === 'partial'
+      ? acceptance.guards.find(row => row.todoId === item.id && (row.reason || row.evidenceRequired)) : undefined;
+    const reason = [item.note, guard?.evidenceRequired, item.evidence, guard?.reason].find(text => text && text !== label)
+      || (label !== item.text ? t('loopx.home.trialReason') : source);
+    const rows = guard ? [{ cells: [guard.reason || label, guard.evidenceRequired || t('loopx.accept.unknown')] }, ...checks] : checks;
+    // A task alone is already readable on the card. Keep its original text if shortened.
+    const basis = rows.length || label !== item.text ? {
+      ...(rows.length > 0 && { table: { ...table, rows } }),
+      ...(label !== item.text && { checklist: [taskBasis(item, role)] }),
+    } : undefined;
+    add(key, label, reason, 'tasks', source, item.text, basis, { task: { todoId: item.id, role } });
+  };
   if (gate) add(`owner:${gate.gateId}`, t('loopx.home.owner'), gate.reason, 'acceptance', check, gate.reason, undefined, { acceptance: { ownerId: gate.gateId } });
   if (failed) add(`failed:${failed.id}`, t('loopx.home.failed'), failed.title, 'acceptance', check, failed.title, { table }, { acceptance: { gateId: failed.id } });
-  if (user) add('user', user.text, t('loopx.home.userReason'), 'tasks', t('loopx.tasks.needsYou'), user.text,
-    { checklist: [taskBasis(user, 'user')] }, { task: { todoId: user.id, role: 'user' } });
+  if (user) addTask('user', user, 'user');
   else if (detail.userTodos.open > 0) add('user', t('loopx.distance.blocker.userTodos', detail.userTodos.open),
     t('loopx.home.userReason'), 'tasks', tasks, t('loopx.distance.blocker.userTodos', detail.userTodos.open));
   if (gap?.reason) add('gap', gap.resolutionHint || t('loopx.home.gap'), gap.reason, 'acceptance', check, gap.reason, { table }, { acceptance: { gap } });
   if (next && !isRedundantGoalSummary(agent?.text, next)) add('core', next, t('loopx.home.coreReason'), 'draft', t('loopx.home.core'), next);
-  if (agent) add('agent', taskTitle(agent), initial(agent) ? t('loopx.home.trialReason') : t('loopx.home.agentReason'),
-    'tasks', t('loopx.agentTodos'), agent.text,
-    { checklist: [taskBasis(agent, 'agent')] }, { task: { todoId: agent.id, role: 'agent' } });
+  if (agent) addTask('agent', agent, 'agent');
   if (unverified) add(`verify:${unverified.id}`, t('loopx.home.verify'), repeated && objective?.includes(completion) ? t('loopx.home.finishReason') : unverified.title,
     'acceptance', check, unverified.title, { table }, { acceptance: { gateId: unverified.id } });
 
@@ -146,7 +159,7 @@ export function goalHome(detail: LoopxGoalDetail | null, goal: LoopxGoal | undef
       { ...context, solutions, selectedSolutionId: data?.selectedSolutionId ?? null });
     // Trying a question locally must never move the daemon's selectedSolutionId.
     pair.trials = solutions.map(solution => ({
-      ...pair, id: JSON.stringify([pair.id, solution.id]), title: t('loopx.home.tryFirst', solution.title),
+      ...pair, id: JSON.stringify([pair.id, solution.id]), trialId: solution.id, title: t('loopx.home.tryFirst', solution.title),
       reason: solution.summary, evidence: [pair.reason, ...evidence.filter(line => line !== solution.summary)].join('\n'),
     }));
   }
@@ -175,8 +188,7 @@ export function goalHome(detail: LoopxGoalDetail | null, goal: LoopxGoal | undef
   }
   if (agent && other) add('order', t('loopx.home.parallel'), t('loopx.home.order', taskTitle(agent), taskTitle(other)),
     'draft', tasks, other.text, { checklist: [agent, other].map(row => taskBasis(row, 'agent')) });
-  if (other) add('other', taskTitle(other), t('loopx.home.agentReason'), 'tasks', t('loopx.agentTodos'), other.text,
-    { checklist: [taskBasis(other, 'agent')] }, { task: { todoId: other.id, role: 'agent' } });
+  if (other) addTask('other', other, 'agent');
 
   // An objective alone supports questions to try, never a claim that files, results or checks exist.
   if (objective) {

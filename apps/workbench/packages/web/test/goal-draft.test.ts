@@ -65,6 +65,15 @@ test('Edited questions survive reopening only for the same direction, Goal, host
     await act(async () => renderer!.update(page('a', 'local', 2)));
     await open();
     assert.equal(text(), 'My notes');
+    const reset = () => root().findAll(n => n.type === 'button' && n.children.includes(t('loopx.home.resetDraft')));
+    await act(async () => reset()[0].props.onClick());
+    assert.equal(text(), original);
+    assert.equal(reset().length, 0);
+    await close();
+    assert.ok(root().findByProps({ className: 'goal-home-primary' }).children.includes(t('loopx.home.draft')));
+    await open();
+    assert.equal(text(), original);
+    await edit('My notes');
     for (const next of [page('b'), page('b', 'remote')]) {
       await edit('Private');
       await close();
