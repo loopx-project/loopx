@@ -808,6 +808,7 @@ def _run_codex_via_oar(
     input_text: str | None = None,
     verify_oar_binary: bool = False,
     verify_opened_profile: Callable[[], None] | None = None,
+    parse_result: Callable[[str], dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Execute one bounded Codex Turn through LoopX's persistent ``OarSessionHost``."""
     from ..quota.turn_envelope import original_host_context_reader
@@ -998,7 +999,7 @@ def _run_codex_via_oar(
 
     raw_text = str(prompt_result.get("text") or "").strip()
     try:
-        result = _parse_codex_turn_result_payload(raw_text)
+        result = (parse_result or _parse_codex_turn_result_payload)(raw_text)
     except (ValueError, RecursionError) as exc:
         raise BuiltInHostError("codex_cli_final_result_missing", native_session_id=stored_id) from exc
     if not isinstance(result, dict):
@@ -1152,7 +1153,7 @@ def choose_codex_cli_todo(
     on_dispatch: Callable[[], None], on_usage: Callable[[Mapping[str, Any]], None],
 ) -> CodexAgentChoice:
     """Ask the current agent for a Todo ID without minting a work request or persisting a binding."""
-    from ..todos.contract import normalize_todo_id
+    from ..work_items.action_selection_contract import parse_todo_choice
 
     deadline = OarTurnDeadline(timeout_seconds)
     if sandbox is not None and sandbox not in CODEX_CLI_SANDBOXES:
@@ -1172,11 +1173,9 @@ def choose_codex_cli_todo(
         on_dispatch()
 
     def receive(answer: dict[str, Any], session_id: str | None) -> dict[str, Any]:
-        todo_id = answer.get("todo_id")
-        if (not session_id or set(answer) != {"todo_id"} or not isinstance(todo_id, str)
-                or not todo_id or normalize_todo_id(todo_id) != todo_id):
+        if not session_id:
             raise ValueError("Expected one typed Todo choice from the agent")
-        return {"todo_id": todo_id, "session_id": session_id}
+        return {**answer, "session_id": session_id}
 
     ensure_oar_execution_engine()
     admit_start()
@@ -1190,7 +1189,7 @@ def choose_codex_cli_todo(
         check_running=lambda: admission.require_running(operation="codex_cli_host_continue"),
         store_session=lambda _: None, discard_session=lambda: None, finish_result=receive,
         oar_client=default_oar_client(), goal_admission=admission, input_text=input_text,
-        on_usage_observed=on_usage, verify_oar_binary=True, verify_opened_profile=opened,
+        on_usage_observed=on_usage, verify_oar_binary=True, verify_opened_profile=opened, parse_result=parse_todo_choice,
     )
     return CodexAgentChoice(answer["todo_id"], answer["session_id"], launch.document, launch.profile_digest)
 

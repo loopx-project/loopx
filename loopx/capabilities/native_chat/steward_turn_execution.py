@@ -330,6 +330,62 @@ def execute_steward_turn(
                 allow_settled_self_release=allow_settled_self_release,
             )
 
+    def observation_policy() -> dict[str, object]:
+        return (
+            {
+                "type": "unrestricted_explicit",
+                "permissionMode": "unrestricted_explicit",
+                "oarRuntimeId": adapter.runtime_id,
+                "sandboxEnforced": False,
+                "readOnlyEnforced": False,
+                "workspacePath": str(admitted["workspace_path"]),
+                "admittedWriteScope": "read_only_advisory",
+            }
+            if isinstance(adapter, OarChatAdapter)
+            else {
+                "type": "remote_managed_sandbox",
+                "sandboxEnforced": True,
+                "readOnlyEnforced": False,
+                "workspacePath": str(admitted["workspace_path"]),
+                "admittedWriteScope": "read_only_advisory",
+            }
+            if isinstance(adapter, ArkMaChatAdapter)
+            else {"type": "readOnly", "networkAccess": False}
+        )
+
+    def select_task(
+        prompt: str, launch_scope: Callable[[], AbstractContextManager[None]],
+        on_usage: Callable[[Mapping[str, object]], None],
+    ) -> str:
+        """One observation on the accepted native session, before any task lease exists."""
+        if not original_thread:
+            raise ValueError("Selection requires the original managed thread")
+        current(None)
+        owner = cast(_GuardOwnerProtocol, adapter.session if isinstance(adapter, CodexAppServerAdapter) else adapter)
+        previous = owner._launch_guard
+
+        @contextmanager
+        def launch() -> Iterator[None]:
+            observed = host._observe(actor)
+            with previous() if previous else nullcontext():
+                current(observed)
+                with launch_scope():
+                    yield
+
+        owner._launch_guard = launch
+        try:
+            usage = {"on_usage_observed": on_usage} if usage_callback else {}
+            response = cast(_TurnAdapterProtocol, adapter).start_native_task_turn(
+                prompt, None, observation_policy(), **usage,
+            )
+        finally:
+            owner._launch_guard = previous
+        current(None)
+        answer = response.get("message")
+        if not isinstance(answer, str):
+            raise ValueError("A managed selection requires a typed Todo answer")
+        return answer
+
     def session_binding(envelope: Mapping[str, object]) -> dict[str, object]:
         current(None)
         identity = envelope.get("agent_identity") if envelope.get("schema_version") == "loopx_turn_envelope_v1" else envelope
@@ -605,29 +661,8 @@ def execute_steward_turn(
                 else sink_fn
             )
             if managed_native and dispatch_governance:
-                governance_policy: dict[str, object] = (
-                    {
-                        "type": "unrestricted_explicit",
-                        "permissionMode": "unrestricted_explicit",
-                        "oarRuntimeId": adapter.runtime_id,
-                        "sandboxEnforced": False,
-                        "readOnlyEnforced": False,
-                        "workspacePath": str(admitted["workspace_path"]),
-                        "admittedWriteScope": "read_only_advisory",
-                    }
-                    if isinstance(adapter, OarChatAdapter)
-                    else {
-                        "type": "remote_managed_sandbox",
-                        "sandboxEnforced": True,
-                        "readOnlyEnforced": False,
-                        "workspacePath": str(admitted["workspace_path"]),
-                        "admittedWriteScope": "read_only_advisory",
-                    }
-                    if isinstance(adapter, ArkMaChatAdapter)
-                    else {"type": "readOnly", "networkAccess": False}
-                )
                 response = as_mapping(typed_adapter.start_native_task_turn(
-                    prompt, invocation_sink, governance_policy,
+                    prompt, invocation_sink, observation_policy(),
                 ))
             elif managed_turn and not dispatch_governance:
                 assert managed_policy is not None
@@ -875,6 +910,11 @@ def execute_steward_turn(
                 native_host_runner=run,
                 native_session_binding_resolver=session_binding,
                 native_host_usage_readback=usage_readback,
+                native_task_selector=(
+                    select_task if managed_native and not request.get("todo_id")
+                    and not request.get("resume_turn_key") and not request.get("creation_request")
+                    else None
+                ),
                 native_execution_preparer=prepare_native_task if not report_work else None,
                 native_completion_lease_resolver=completion_lease_resolver,
                 native_task_validator=task_validator,
