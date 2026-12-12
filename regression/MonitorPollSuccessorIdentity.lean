@@ -42,4 +42,9 @@ theorem replay_keeps_receipt (ledger : Ledger) (effect : Nat) (original later : 
   · subst incoming; simp [commit, committed, Option.orElse]
   · simp [commit, same]
 
+
+#print axioms distinct_scoped_polls
+#print axioms fresh_scoped_receipt_rejects_old_target
+#print axioms replay_accepts_original_target
+#print axioms replay_keeps_receipt
 end MonitorPollSuccessorIdentity

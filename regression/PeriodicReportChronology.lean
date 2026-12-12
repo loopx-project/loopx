@@ -1,7 +1,7 @@
 import Std
 
 /-
-Run with Lean 4.22.0: lean -DwarningAsError=true regression/PeriodicReportChronology.lean
+Run with Lean 4.36.0: lean -DwarningAsError=true regression/PeriodicReportChronology.lean
 
 The model starts after rollout-event validation. `instant` is the number of
 microseconds from the earliest representable UTC instant. `idRank` represents
@@ -34,7 +34,7 @@ def completionsAt (completions : List Event) (stage : Event) : List Event :=
 private theorem stageEvents_sorted (events : List Event) :
     (stageEvents events).Pairwise (fun a b => beforeOrAt a b = true) := by
   apply List.Pairwise.filter
-  apply List.sorted_mergeSort
+  apply List.pairwise_mergeSort
   · intro a b c hab hbc
     simp only [beforeOrAt, decide_eq_true_eq] at *
     omega
