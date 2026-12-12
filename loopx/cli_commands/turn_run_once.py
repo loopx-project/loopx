@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING as _TYPE_CHECKING
 from typing import Any
 
 from ..capabilities.explore.composition_frontier import (
-    project_live_explore_composition_frontier,
+    project_live_explore_composition_frontier as project_live_explore_composition_frontier,
 )
 from ..capabilities.turn_context import configured_post_settlement
 from ..cli_rollout import append_cli_rollout_event
@@ -24,9 +24,11 @@ from ..control_plane.quota.execution_preparation import (
     read_active_task_lease_epoch,
 )
 from ..control_plane.quota.heartbeat_receipt import (
-    ensure_turn_heartbeat_settlement_receipt,
+    ensure_turn_heartbeat_settlement_receipt as ensure_turn_heartbeat_settlement_receipt,
 )
-from ..control_plane.quota.live_decision import build_live_quota_should_run_decision
+from ..control_plane.quota.live_decision import (
+    build_live_quota_should_run_decision as build_live_quota_should_run_decision,
+)
 from ..control_plane.quota.settlement import (
     SettlementIdentity,
     SettlementStepKind,
@@ -35,7 +37,9 @@ from ..control_plane.quota.settlement import (
 from ..control_plane.quota.settlement_workspace_causality import (
     build_delivery_workspace_causality,
 )
-from ..control_plane.quota.spend_sources import quota_spend_source_for_execution_context
+from ..control_plane.quota.spend_sources import (
+    quota_spend_source_for_execution_context as quota_spend_source_for_execution_context,
+)
 from ..control_plane.work_items.autonomous_replan_obligation import (
     replan_obligation_id_from_packet,
 )
@@ -51,13 +55,16 @@ from ..control_plane.turn_driver.host_input import resolve_host_input_renderer
 from ..control_plane.turn_driver.host_recovery import GenericHostRecoveryDescriptor
 from ..control_plane.turn_driver.recovery import CliStartReplay
 from ..control_plane.turn_driver.transaction import LoopXTurnResultKind
-from ..quota import spend_quota_slot
+from ..quota import spend_quota_slot as spend_quota_slot
 from ..state_refresh import refresh_state_run
 from ..control_plane.todos.path_resolution import resolve_todo_state_path
 from ..control_plane.turn_driver.codex_sessions import adopt_native_session_candidate
 from .turn_cadence import managed_cadence_start as managed_cadence_start
 from .turn_host_request import bind_codex_role_preview, prepare_turn_host_request
-from .turn_decision import collect_turn_status_payload, current_turn_host_launch_decision
+from .turn_decision import (
+    collect_turn_status_payload as collect_turn_status_payload,
+    current_turn_host_launch_decision,
+)
 from .turn_settlement_probes import (
     EXACT_SETTLEMENT_READBACK_NOT_FOUND as EXACT_SETTLEMENT_READBACK_NOT_FOUND,
     append_turn_settlement_event,
@@ -76,6 +83,7 @@ from .turn_todo_writeback import (
 )
 from .turn_run_once_host_wiring import (
     build_turn_run_once_exception_payload,
+    build_turn_settlement_callbacks,
     finalize_turn_run_once_result,
     resolve_turn_execution_wiring,
 )
@@ -783,78 +791,6 @@ def execute_turn_run_once(
             require_isolated_codex_writeback()
             return writeback(result, effect_ref=effect_ref)
 
-        def current_status() -> dict[str, object]:
-            return collect_turn_status_payload(
-                args,
-                registry_path=registry_path,
-                runtime_root_arg=runtime_root_arg,
-            )
-
-        def spend(*, effect_ref: str) -> dict[str, object]:
-            require_effect_ref(effect_ref, SettlementStepKind.QUOTA_SPEND)
-            spent = spend_quota_slot(
-                current_status(),
-                goal_id=args.goal_id,
-                slots=1,
-                execute=True,
-                source=(quota_spend_source_for_execution_context(
-                    payload.get("scheduler_execution_context"),
-                ) if (
-                    settlement_identity.replan_obligation_id
-                    or settlement_identity.request_subject is not None
-                    or settlement_identity.work_lane_obligation_id
-                ) else "adapter"),
-                agent_id=args.agent_id,
-                workspace_path=delivery_workspace_path,
-                replan_obligation_id=settlement_identity.replan_obligation_id,
-                turn_instance_id=(
-                    settlement_identity.turn_instance_id
-                    if (
-                        settlement_identity.replan_obligation_id
-                        or settlement_identity.request_subject is not None
-                        or settlement_identity.work_lane_obligation_id
-                    )
-                    else None
-                ),
-                available_capabilities=args.available_capabilities,
-                scheduler_execution_context=(
-                    payload.get("scheduler_execution_context")
-                    if isinstance(payload.get("scheduler_execution_context"), dict)
-                    else None
-                ),
-                operator_inbox_urgency_projector=operator_inbox_urgency_projector,
-                effect_ref=effect_ref,
-                registry_path=registry_path,
-                goal_ref=goal_ref,
-            )
-            if spent.get("ok") and (
-                spent.get("appended")
-                or spent.get("idempotent_replay")
-                or spent.get("receipt_repair_required")
-            ):
-                readback = read_heartbeat_settlement(
-                    runtime_root,
-                    goal_id=settlement_identity.goal_id,
-                    agent_id=settlement_identity.agent_id,
-                    todo_id=settlement_identity.todo_id,
-                    turn_instance_id=settlement_identity.turn_instance_id,
-                    replan_obligation_id=settlement_identity.replan_obligation_id,
-                    registry_path=registry_path,
-                    goal_ref=goal_ref,
-                )
-                if readback is None:
-                    raise RuntimeError(EXACT_SETTLEMENT_READBACK_NOT_FOUND)
-                event = readback.spend_event
-                if event is None:
-                    append_settlement_event(
-                        spent,
-                        event_kind="quota_spend",
-                        status="appended",
-                        details={"command": "turn run-once"},
-                    )
-                return {**spent, "appended": True, "effect_ref": effect_ref}
-            return spent
-
         (
             completion_readback,
             writeback_resolver,
@@ -871,46 +807,27 @@ def execute_turn_run_once(
             append_settlement_event=append_settlement_event,
             finish_explore_delivery=finish_explore_delivery,
         )
-
-        def scheduler(_spend_payload: dict[str, object]) -> dict[str, object]:
-            turn_scheduler_context = (
-                payload.get("scheduler_execution_context")
-                if isinstance(payload.get("scheduler_execution_context"), dict)
-                else None
-            )
-            latest = build_live_quota_should_run_decision(
-                current_status(),
-                goal_id=args.goal_id,
-                agent_id=args.agent_id,
-                available_capabilities=args.available_capabilities,
-                include_scheduler_detail=False,
-                codex_app_current_rrule=None,
-                registry_path=registry_path,
-                runtime_root=runtime_root,
-                route_source="loopx_turn_run_once",
-                scheduler_execution_context=turn_scheduler_context,
-                operator_inbox_urgency_projector=operator_inbox_urgency_projector,
-                bounded_research_frontier_projector=(
-                    project_live_explore_composition_frontier
-                ),
-                goal_ref=goal_ref,
-            )
-            hint = (
-                latest.get("scheduler_hint")
-                if isinstance(latest.get("scheduler_hint"), dict)
-                else {}
-            )
-            phase = hint.get("execution_phase")
-            return (
-                dict(phase)
-                if isinstance(phase, dict)
-                else {
-                    "disposition": "contract_error",
-                    "completed": False,
-                    "acknowledged": False,
-                    "apply_needed": False,
-                }
-            )
+        spend, scheduler, bind_heartbeat_settlement_receipt = build_turn_settlement_callbacks(
+            args=args,
+            payload=payload,
+            decision=decision,
+            selected_todo=selected_todo,
+            execution_context=execution_context,
+            registry_path=registry_path,
+            runtime_root=runtime_root,
+            runtime_root_arg=runtime_root_arg,
+            goal_ref=goal_ref,
+            delivery_workspace_path=delivery_workspace_path,
+            settlement_identity=settlement_identity,
+            replan_guard_scoped=replan_guard_scoped,
+            replan_obligation_id=replan_obligation_id,
+            task_lease_proof=lambda: task_lease_proof,
+            task_lease_epoch=lambda: task_lease_epoch,
+            operator_inbox_urgency_projector=operator_inbox_urgency_projector,
+            require_effect_ref=require_effect_ref,
+            append_settlement_event=append_settlement_event,
+            run_once_module=_sys.modules[__name__],
+        )
 
         dispatch_operation: str | None = None
 
@@ -938,39 +855,6 @@ def execute_turn_run_once(
                         and isinstance(recovery, Mapping)):
                     prior_launch_decision = current
             return launch
-
-        def bind_heartbeat_settlement_receipt(*, host_dispatch_turn_key: str | None = None) -> None:
-            replan_packet = execution_context["replan_action_packet"]
-            capability_guard = (
-                replan_packet.get("capability_guard")
-                if isinstance(replan_packet, Mapping)
-                else None
-            )
-            ensure_turn_heartbeat_settlement_receipt(
-                runtime_root,
-                settlement_identity,
-                semantic_replan_guard_scoped=replan_guard_scoped,
-                semantic_replan_obligation_id=replan_obligation_id,
-                semantic_replan_capability_guard=capability_guard,
-                quota_spend_source=(
-                    quota_spend_source_for_execution_context(payload.get("scheduler_execution_context"))
-                    if (
-                        settlement_identity.replan_obligation_id
-                        or settlement_identity.request_subject is not None
-                        or settlement_identity.work_lane_obligation_id
-                    )
-                    else None
-                ),
-                goal_ref=goal_ref,
-                task_lease_proof=task_lease_proof,
-                task_lease_epoch=task_lease_epoch,
-                selected_todo_at_admission=(
-                    (decision.get("selected_todo") if decision is not None else None)
-                    or (selected_todo if selected_todo else None)
-                ),
-                agent_lane_at_admission=decision.get("agent_lane_next_action") if decision is not None else None,
-                host_dispatch_turn_key=host_dispatch_turn_key,
-            )
 
         wiring = resolve_turn_execution_wiring(
             args=args,
