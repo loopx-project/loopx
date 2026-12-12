@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { ExecutorModelEditor } from './ExecutorModelEditor';
 import { StewardPreparation } from './StewardPreparation';
 import { getLoopxHostId } from '../loopx/host-url';
 import { formatDateTime, t } from '../i18n';
@@ -7,6 +8,7 @@ import {
   disconnectLarkBridge,
   fetchLarkBridgeOptions,
   fetchLarkBridgeSnapshot,
+  readBridgeSettings,
   isBridgeListenerLive,
   selectAppSteward,
   summarizeStewardMonitorSchedule,
@@ -44,6 +46,8 @@ function PrivateConnectionRow({
   hostId,
   revision,
   isPrimarySteward,
+  checking,
+  onModelSaved,
   token,
   busy,
   onBusy,
@@ -56,6 +60,8 @@ function PrivateConnectionRow({
   hostId: string | null;
   revision: number;
   isPrimarySteward: boolean;
+  checking: boolean;
+  onModelSaved: (label: string, next: LarkBridgeSnapshot) => void;
   token: string | undefined;
   busy: boolean;
   onBusy: (v: boolean) => void;
@@ -64,6 +70,7 @@ function PrivateConnectionRow({
   onError: (msg: string | null) => void;
   onManageNotify: () => void;
 }) {
+  const [editModel, setEditModel] = useState(false);
   const [prepareOpen, setPrepareOpen] = useState(false);
   const [confirmDisconnect, setConfirmDisconnect] = useState(false);
   const steward = conn.managedSteward;
@@ -118,19 +125,20 @@ function PrivateConnectionRow({
           <span className="loopx-bridge-tag">{kindLabel}</span>
           {isPrimarySteward && <span className="loopx-bridge-tag is-accent">{t('loopx.bridge.appStewardActive')}</span>}
         </div>
-        <ListenerStatusGlyph status={conn.listenerStatus} />
+        {checking ? <span className="loopx-bridge-status">{t('loopx.bridge.checking')}</span>
+          : <ListenerStatusGlyph status={conn.listenerStatus} />}
       </div>
 
       <p className="loopx-bridge-meta">
         <span>{conn.appRef}</span>
-        <span>{conn.executorEndpointId}</span>
+        <span>{[conn.executorEndpointId, conn.executorModel, conn.executorEffort].filter(Boolean).join(' · ')}</span>
         <span>{grantLabel}</span>
         {conn.pendingCount > 0 && <span>{t('loopx.bridge.pendingDeliveries', conn.pendingCount)}</span>}
         {conn.recoveryCount > 0 && <span className="personal-warning">{t('loopx.bridge.recoveryHold', conn.recoveryCount)}</span>}
       </p>
 
       {/* Status only: the switches and schedule editors live on the Notifications page. */}
-      {isOwnerSteward && (
+      {isOwnerSteward && !checking && (
         <p className="loopx-bridge-meta" data-testid={`steward-notify-summary-${conn.bindingId}`}>
           <span className={ownerNotify.warn ? 'personal-warning' : ''}>{ownerNotify.text}</span>
           {!scheduledSteward ? (
@@ -149,7 +157,8 @@ function PrivateConnectionRow({
 
       {prepareOpen && <StewardPreparation key={`${revision}:${token}`} token={token} hostId={hostId} connection={conn}
         onClose={(updated) => { setPrepareOpen(false); if (updated) onConnection(updated); }} />}
-      {confirmDisconnect ? (
+      {editModel ? <ExecutorModelEditor key={revision} project={conn} blocked={busy || !!conn.pendingCount || !!conn.recoveryCount} revision={revision} token={token} hostId={hostId}
+        onBusy={onBusy} onClose={() => setEditModel(false)} onSaved={onModelSaved} /> : confirmDisconnect ? (
         <div className="loopx-notify-confirm" role="region" aria-label={t('loopx.bridge.disconnect')}>
           <p>{t('loopx.bridge.disconnectConfirm', conn.appRef, conn.projectTitle)}</p>
           <div className="settings-actions-inline">
@@ -163,10 +172,16 @@ function PrivateConnectionRow({
         </div>
       ) : (
         <div className="loopx-bridge-actions">
+          {conn.editableProject && (
+            <button type="button" className="ghost" disabled={busy || !!conn.pendingCount || !!conn.recoveryCount}
+              aria-label={t('pickers.modelAndEffortFor', conn.projectTitle)} onClick={() => setEditModel(true)}>
+              {t('pickers.modelAndEffort')}
+            </button>
+          )}
           {isOwnerSteward && conn.grant === 'portfolio_read' && (
-            <button type="button" className="ghost" disabled={busy}
+            <button type="button" className="ghost" disabled={busy || checking}
               data-testid={`steward-prepare-${conn.bindingId}`} onClick={() => setPrepareOpen(true)}>
-              {steward?.prepared ? t('loopx.prepare.inspect') : t('loopx.prepare.title')}
+              {checking || steward?.prepared ? t('loopx.prepare.inspect') : t('loopx.prepare.title')}
             </button>
           )}
           {isOwnerSteward && (
@@ -249,6 +264,16 @@ export function LoopxLarkBridgeSettings({
   failed: boolean;
   onManageNotify: () => void;
 }) {
+  const [saved, setSaved] = useState('');
+  const [checking, setChecking] = useState(false);
+  const request = useRef(0);
+  const publishSnapshot = (next: LarkBridgeSnapshot) => {
+    request.current++;
+    setSaved('');
+    setChecking(false);
+    setLoading(false);
+    setSnapshot(next);
+  };
   const [snapshot, setSnapshot] = useState<LarkBridgeSnapshot | null>(null);
   const [options, setOptions] = useState<LarkBridgeOptions | null>(null);
   const [loading, setLoading] = useState(true);
@@ -262,30 +287,49 @@ export function LoopxLarkBridgeSettings({
   const [projectGrant, setProjectGrant] = useState<'workspace_read' | 'workspace_write'>('workspace_read');
 
   const load = useCallback(async (signal?: AbortSignal) => {
+    const id = ++request.current;
     setLoading(true);
     setLoadError(null);
     try {
+      // Bindings are cheap. Diagnostic scans can take much longer on busy machines.
+      void readBridgeSettings(token, signal, hostId).then(settings => {
+        if (signal?.aborted || id !== request.current) return;
+        setSnapshot(prev => prev && prev.revision >= settings.revision ? prev
+          : { ...settings, goalConnections: prev?.goalConnections ?? [], goalConnectionsError: null });
+        setChecking(true);
+      }).catch(() => { /* Older Core versions still serve the combined snapshot. */ });
       const snap = await fetchLarkBridgeSnapshot(token, signal);
-      if (signal?.aborted) return;
-      setSnapshot(snap);
-      if (snap.connections.length === 0) setConnectOpen(true);
+      if (signal?.aborted || id !== request.current) return;
+      setChecking(false);
+      setSnapshot(prev => prev && prev.revision > snap.revision ? prev : snap);
     } catch (err) {
-      if (signal?.aborted) return;
+      if (signal?.aborted || id !== request.current) return;
       setLoadError(err instanceof Error ? err.message : String(err));
     } finally {
-      if (!signal?.aborted) setLoading(false);
+      if (!signal?.aborted && id === request.current) {
+        request.current++;
+        setLoading(false);
+      }
     }
-  }, [token]);
+  }, [token, hostId]);
 
   useEffect(() => {
+    setSnapshot(null);
+    setChecking(false);
+    setSaved('');
+    setOptions(null);
     if (failed) {
       setLoading(false);
       return;
     }
     const controller = new AbortController();
     void load(controller.signal);
-    return () => controller.abort();
+    return () => { controller.abort(); request.current++; };
   }, [failed, load]);
+
+  useEffect(() => {
+    if (snapshot?.connections.length === 0) setConnectOpen(true);
+  }, [snapshot]);
 
   useEffect(() => {
     if (!connectOpen || failed || options) return;
@@ -316,7 +360,7 @@ export function LoopxLarkBridgeSettings({
         executorEndpointId: executorId,
         projectGrant,
       });
-      setSnapshot(next);
+      publishSnapshot(next);
       setConnectOpen(false);
     } catch (err) {
       setActionError(err instanceof Error ? err.message : String(err));
@@ -325,6 +369,12 @@ export function LoopxLarkBridgeSettings({
     }
   };
 
+  const modelSaved = (label: string, next: LarkBridgeSnapshot) => {
+    setSaved(label);
+    setChecking(true);
+    setSnapshot(prev => ({ ...next, goalConnections: prev?.goalConnections ?? [], goalConnectionsError: prev?.goalConnectionsError ?? null }));
+    void load();
+  };
   const liveCount = snapshot?.connections.filter((c) => isBridgeListenerLive(c.listenerStatus)).length ?? 0;
   const refreshButton = !failed ? (
     <button
@@ -333,6 +383,7 @@ export function LoopxLarkBridgeSettings({
       disabled={loading || busy}
       onClick={() => {
         setOptions(null);
+        setSaved('');
         void load();
       }}
     >
@@ -358,7 +409,7 @@ export function LoopxLarkBridgeSettings({
           <div className="loopx-bridge-section-head">
             <h3 className="settings-subtitle">
               {t('loopx.bridge.connections')}
-              {snapshot.connections.length > 0 && (
+              {!checking && snapshot.connections.length > 0 && (
                 <span className="loopx-bridge-count"> · {liveCount}/{snapshot.connections.length}</span>
               )}
             </h3>
@@ -372,6 +423,7 @@ export function LoopxLarkBridgeSettings({
             </div>
           </div>
 
+          {saved && <p className="bridge-model-saved" role="status">{t('loopx.bridge.modelSaved', saved)}</p>}
           {snapshot.stopRecoveries.length > 0 && (
             <p className="personal-warning" role="status">
               {t('loopx.bridge.stopRecoveries', snapshot.stopRecoveries.length)}
@@ -385,12 +437,14 @@ export function LoopxLarkBridgeSettings({
                   key={`${hostId}:${conn.bindingId}`}
                   hostId={hostId}
                   conn={conn}
+                  checking={checking && !loadError}
+                  onModelSaved={(label, next) => modelSaved(conn.projectTitle + ' · ' + label, next)}
                   revision={snapshot.revision}
                   isPrimarySteward={snapshot.appStewardBindingId === conn.bindingId}
                   token={token}
                   busy={busy}
                   onBusy={setBusy}
-                  onSnapshot={setSnapshot}
+                  onSnapshot={publishSnapshot}
                   onConnection={(updated) => setSnapshot(prev => prev ? {
                     ...prev, connections: prev.connections.map(item => item.bindingId === updated.bindingId ? updated : item),
                   } : prev)}
@@ -488,7 +542,7 @@ export function LoopxLarkBridgeSettings({
           )}
 
           <h3 className="settings-subtitle">{t('loopx.bridge.goalChannels')}</h3>
-          {snapshot.goalConnectionsError ? (
+          {checking && !snapshot.goalConnections.length ? <p role="status">{loadError || t('common.loading')}</p> : snapshot.goalConnectionsError ? (
             <p className="loopx-notify-note" role="status">
               {snapshot.goalConnectionsError.code === 'lark_cli_not_installed' || snapshot.goalConnectionsError.code === 'lark_cli_unavailable'
                 ? t('loopx.bridge.cliUnavailable')

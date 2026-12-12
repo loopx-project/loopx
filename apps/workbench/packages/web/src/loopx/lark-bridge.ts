@@ -9,7 +9,7 @@
  *
  * Every mutation confirms the outcome via Core readback and never retries a failed write automatically.
  */
-import { localeTag } from '../i18n';
+import { localeTag, t } from '../i18n';
 import { loopxApiPath } from './host-url';
 
 export type LarkListenerStatus =
@@ -145,6 +145,9 @@ export interface LarkBridgeConnection {
   projectTitle: string;
   contextAvailable: boolean;
   executorEndpointId: string;
+  executorModel?: string | null;
+  executorEffort?: string | null;
+  editableProject?: boolean;
   grant: string;
   audience: string;
   groupCount: number;
@@ -572,6 +575,11 @@ export function parsePrivateConnections(payload: unknown): {
       projectTitle: str(r.project_title) ?? projectRef,
       contextAvailable: r.context_available !== false,
       executorEndpointId: str(r.executor_endpoint_id) ?? 'unknown',
+      executorModel: str(r.executor_model),
+      executorEffort: str(r.executor_reasoning_effort),
+      editableProject: r.context_kind === 'project' && r.audience === 'owner' && r.context_available === true
+        && (r.grant === 'workspace_write' || r.grant === 'workspace_read')
+        && Array.isArray(r.agent_targets) && !r.agent_targets.length,
       grant: str(r.grant) ?? 'workspace_read',
       audience: str(r.audience) ?? 'owner',
       groupCount: int(r.group_count),
@@ -875,17 +883,32 @@ export async function fetchLarkBridgeOptions(
   };
 }
 
+export async function readBridgeSettings(token: string | undefined, signal?: AbortSignal, hostId?: string | null) {
+  const raw = await callBridge(token, PRIVATE_CONVERSATIONS_PATH + '?view=settings', { signal }, hostId);
+  return parsePrivateConnections(raw);
+}
+
 export interface ConnectLarkBridgeInput {
   appRef: string;
   projectRef: string;
   executorEndpointId: string;
   projectGrant: 'workspace_read' | 'workspace_write';
+  change?: { bindingId: string; revision: number; model: string; effort: string; hostId: string | null };
 }
 
 export async function connectLarkBridge(
   token: string | undefined,
   input: ConnectLarkBridgeInput,
 ): Promise<LarkBridgeSnapshot> {
+  const change = input.change;
+  if (change) {
+    const current = await readBridgeSettings(token, undefined, change.hostId);
+    const row = current.connections.find(item => item.bindingId === change.bindingId);
+    if (current.revision !== change.revision || !row?.editableProject || row.appRef !== input.appRef
+        || row.projectRef !== input.projectRef || row.grant !== input.projectGrant) {
+      throw new Error(t('loopx.bridge.modelStale'));
+    }
+  }
   try {
     await callBridge(token, `${PRIVATE_CONVERSATIONS_PATH}?response=minimal`, {
       method: 'POST',
@@ -895,8 +918,9 @@ export async function connectLarkBridge(
         executor_endpoint_id: input.executorEndpointId,
         context_kind: 'project',
         project_grant: input.projectGrant,
+        ...(change && { executor_model: change.model, executor_reasoning_effort: change.effort }),
       }),
-    });
+    }, change?.hostId);
   } catch (err) {
     const status = err instanceof LarkBridgeError ? err.status : 502;
     const code = err instanceof LarkBridgeError ? err.code : 'bridge_connect_failed';
@@ -905,7 +929,9 @@ export async function connectLarkBridge(
   }
   let after: LarkBridgeSnapshot;
   try {
-    after = await fetchLarkBridgeSnapshot(token);
+    after = change
+      ? { ...await readBridgeSettings(token, undefined, change.hostId), goalConnections: [], goalConnectionsError: null }
+      : await fetchLarkBridgeSnapshot(token);
   } catch (err) {
     const status = err instanceof LarkBridgeError ? err.status : 502;
     const code = err instanceof LarkBridgeError ? err.code : 'bridge_readback_failed';
@@ -919,7 +945,8 @@ export async function connectLarkBridge(
       row.executorEndpointId === input.executorEndpointId &&
       row.contextKind === 'project' &&
       row.audience === 'owner' &&
-      row.grant === input.projectGrant,
+      row.grant === input.projectGrant &&
+      (!change || (row.executorModel === change.model && row.executorEffort === change.effort)),
   );
   if (!confirmed) {
     throw new LarkBridgeError(

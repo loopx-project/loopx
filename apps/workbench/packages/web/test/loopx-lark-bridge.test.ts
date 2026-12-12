@@ -1127,3 +1127,137 @@ test('StewardOverview bridge strip links to notifications and shows only the nex
     globalThis.fetch = saved;
   }
 });
+
+test('private model switch preserves the grant and requires both saved selections on the same workspace', async () => {
+  const saved = globalThis.fetch;
+  const connection = { binding_id: 'original', app_ref: 'assistant', project_ref: 'notes', context_kind: 'project',
+    audience: 'owner', context_available: true, grant: 'workspace_write', agent_targets: [] as unknown[],
+    executor_endpoint_id: 'runtime', executor_model: 'new', executor_reasoning_effort: 'high' };
+  let revision = 3;
+  const input = { appRef: 'assistant', projectRef: 'notes', projectGrant: 'workspace_write' as const,
+    executorEndpointId: 'runtime', change: { bindingId: 'original', revision, model: 'new', effort: 'high', hostId: null } };
+  const writes: unknown[] = [];
+  try {
+    globalThis.fetch = async (path, init) => {
+      if (init?.method === 'POST') {
+        writes.push(JSON.parse(String(init.body)));
+        return Response.json({ ok: true });
+      }
+      assert.match(String(path), /private-conversations\?view=settings$/);
+      return Response.json({ revision, connections: [connection] });
+    };
+    revision++;
+    await assert.rejects(connectLarkBridge('tok', input));
+    revision--;
+    connection.agent_targets.push({ target_ref: 'keep' });
+    await assert.rejects(connectLarkBridge('tok', input));
+    connection.agent_targets = [];
+    connection.audience = 'group';
+    await assert.rejects(connectLarkBridge('tok', input));
+    assert.equal(writes.length, 0);
+    connection.audience = 'owner';
+    connection.executor_reasoning_effort = 'low';
+    await assert.rejects(connectLarkBridge('tok', input), { code: 'bridge_readback_unconfirmed' });
+    assert.deepEqual(writes, [{ app_ref: 'assistant', project_ref: 'notes', project_grant: 'workspace_write',
+      context_kind: 'project', executor_endpoint_id: 'runtime', executor_model: 'new', executor_reasoning_effort: 'high' }]);
+    connection.executor_reasoning_effort = 'high';
+    const next = await connectLarkBridge('tok', input);
+    assert.equal(next.connections[0].executorModel, 'new');
+    assert.equal(next.connections[0].executorEffort, 'high');
+  } finally { globalThis.fetch = saved; }
+});
+
+test('Steward preferences reject a stale preview and preserve the fallback model and policy', async () => {
+  const { readStewardModel, saveStewardModel } = await import('../src/loopx/executor-model');
+  const saved = globalThis.fetch;
+  const initial = { schema_version: 'steward_executor_machine_defaults_v1', executor_endpoint: 'first',
+    selection_policy: 'flexible', eligible_endpoints: ['first', 'second'],
+    endpoint_models: { first: { model: 'old', reasoning_effort: 'medium' } } };
+  let config = initial, revision = 'newer', writes = 0;
+  try {
+    globalThis.fetch = async (path, init) => {
+      assert.match(String(path), /hosts\/remote\/proxy\/loopx\/api\/chat\/machine-configuration/);
+      if (String(path).endsWith('/preview')) return Response.json({ current_revision: revision, plan_revision: 'plan' });
+      if (String(path).endsWith('/apply')) {
+        const body = JSON.parse(String(init?.body));
+        assert.equal(body.expected_plan_revision, 'plan');
+        assert.equal(body.namespace, 'steward_executor');
+        writes++;
+        config = body.namespace_configuration;
+        return Response.json({ transaction_id: 'receipt' });
+      }
+      return Response.json({ revision: 'first', machine_configuration: { namespaces: { steward_executor: config } } });
+    };
+    const source = await readStewardModel('tok', 'remote');
+    const choice = { endpoint: 'second', model: 'new', effort: 'high' };
+    await assert.rejects(saveStewardModel('tok', source, choice));
+    assert.equal(writes, 0);
+    revision = 'first';
+    const after = await saveStewardModel('tok', source, choice);
+    assert.equal(writes, 1);
+    assert.deepEqual(after.config, { ...initial, executor_endpoint: 'second', executor_model: 'new', executor_reasoning_effort: 'high',
+      endpoint_models: { ...initial.endpoint_models, second: { model: 'new', reasoning_effort: 'high' } } });
+  } finally { globalThis.fetch = saved; }
+});
+
+test('project model is visible before slow diagnostics and an older snapshot cannot overwrite it', async () => {
+  const saved = globalThis.fetch;
+  let renderer: ReactTestRenderer | undefined;
+  let finish!: (value: Response) => void;
+  const diagnostics = new Promise<Response>(resolve => { finish = resolve; });
+  const connection = { binding_id: 'notes', app_ref: 'assistant', project_ref: 'notes', project_title: 'Notes',
+    context_kind: 'project', audience: 'owner', context_available: true, grant: 'workspace_read', agent_targets: [],
+    executor_endpoint_id: 'runtime', executor_model: 'saved-model', executor_reasoning_effort: 'high' };
+  try {
+    globalThis.fetch = async (path, init) => {
+      assert.equal(init?.method ?? 'GET', 'GET');
+      if (String(path).endsWith('?view=settings')) return Response.json({ revision: 8, connections: [connection] });
+      if (String(path).endsWith('/private-conversations')) return diagnostics;
+      return Response.json({ connections: [] });
+    };
+    await act(async () => {
+      renderer = create(React.createElement(LoopxLarkBridgeSettings, { token: undefined, failed: false, onManageNotify: () => {} }));
+      await tick();
+    });
+    assert.match(textOf(renderer!.root), /saved-model · high/);
+    assert.ok(textOf(renderer!.root).includes(t('loopx.bridge.checking')));
+    await act(async () => {
+      finish(Response.json({ revision: 7, connections: [{ ...connection, executor_model: 'obsolete' }] }));
+      await tick();
+    });
+    assert.match(textOf(renderer!.root), /saved-model · high/);
+    assert.doesNotMatch(textOf(renderer!.root), /obsolete/);
+  } finally { renderer?.unmount(); globalThis.fetch = saved; }
+});
+
+test('Steward settings load independently of any Lark integration', async () => {
+  const { StewardSettings } = await import('../src/components/ExecutorModelEditor');
+  const saved = globalThis.fetch;
+  let renderer: ReactTestRenderer | undefined;
+  const calls: string[] = [];
+  try {
+    globalThis.fetch = async url => {
+      const route = String(url).split('/').at(-1)!;
+      calls.push(route);
+      if (route === 'capabilities') return Response.json({ adapters: [{ available: true, agent_id: 'local', display_name: 'Local' }] });
+      if (route === 'machine-configuration') return Response.json({ revision: 'current', machine_configuration: {
+        namespaces: { steward_executor: { executor_endpoint: 'local', executor_model: 'model', executor_reasoning_effort: 'high' } },
+      } });
+      if (route === 'agent-model-options') return Response.json({ agent_id: 'local', supported: true, model: {
+        options: [{ value: 'model', label: 'Available model', reasoning_efforts: ['high'] }],
+      } });
+      throw new Error('unexpected request');
+    };
+    await act(async () => {
+      renderer = create(React.createElement(StewardSettings, { hostId: null, onNavigate() {} }));
+      await tick();
+    });
+    assert.deepEqual(calls.sort(), ['agent-model-options', 'capabilities', 'machine-configuration']);
+    assert.match(textOf(renderer!.root), /Available model/);
+    assert.match(textOf(renderer!.root), /high/);
+    assert.equal(textOf(renderer!.root).includes(t('actions.save')), false);
+  } finally {
+    renderer?.unmount();
+    globalThis.fetch = saved;
+  }
+});
