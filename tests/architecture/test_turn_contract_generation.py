@@ -293,6 +293,12 @@ def test_non_generated_python_line_ceiling_caps_net_growth_not_equal_size_rename
     )
     assert baseline_match is not None
     baseline_maintained = int(baseline_match.group(3))
+    baseline_lines = int(baseline_match.group(5))
+    ceiling_lines = int(baseline_match.group(6))
+    overrun_lines = max(2, ceiling_lines - baseline_lines + 1)
+    probe_text = "def shim():\n" + "".join(
+        f"    _v{idx} = {idx}\n" for idx in range(overrun_lines - 2)
+    ) + "    return 1\n"
     target = smoke["check_dual_runtime_twins"].__globals__
     original = target["load_sources"]
 
@@ -302,7 +308,7 @@ def test_non_generated_python_line_ceiling_caps_net_growth_not_equal_size_rename
         "load_sources",
         lambda *a: (
             original(*a)
-            + [SourceFile("loopx/control_plane/extra_bridge_copy.py", ".py", "def shim():\n    return 1\n")]
+            + [SourceFile("loopx/control_plane/extra_bridge_copy.py", ".py", probe_text)]
         ),
     )
     with pytest.raises(smoke["Drift"], match="non-generated Python lines"):
@@ -329,4 +335,5 @@ def test_non_generated_python_line_ceiling_caps_net_growth_not_equal_size_rename
     assert match is not None
     _raw, _gen, maintained, _budget, py_lines, py_line_budget = map(int, match.groups())
     assert maintained == baseline_maintained - 1
-    assert py_lines == py_line_budget
+    assert py_lines == baseline_lines
+    assert py_lines <= py_line_budget

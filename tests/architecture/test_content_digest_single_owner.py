@@ -175,6 +175,7 @@ CONSUMER_MODULES = (
     "loopx.capabilities.issue_fix.outcome_projection",
     "loopx.capabilities.issue_fix.reviewer_notification",
     "loopx.capabilities.machine_configuration.store",
+    "loopx.capabilities.machine_configuration.verify_tree_packs",
     "loopx.capabilities.manager_context.execution",
     "loopx.capabilities.manager_context.roundtrip",
     "loopx.capabilities.manager_context.tracking",
@@ -267,6 +268,10 @@ UNREADABLE_CONSUMER_CONSTRUCTIONS: dict[str, str] = {
         "authoring_input_observations matches an escaped, local literal instruction "
         "inside a complete Markdown Todo line, not a whole-value digest. A focused "
         "fence pins its sole unreadable call, surrounding grammar and literal input."
+    ),
+    "loopx.capabilities.machine_configuration.verify_tree_packs": (
+        "_compile_discovery_pattern compiles a bounded `.py` filename glob validated "
+        "by _DISCOVERY_PATTERN_RE for VerifyTree v2 suite_discovery, not a whole-value digest."
     ),
 }
 
