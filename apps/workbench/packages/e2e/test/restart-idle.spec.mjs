@@ -133,3 +133,27 @@ test('a service pointing at another checkout stops before restarting', async (t)
   assert.ok(result.stderr.includes(`The service runs ${join(tmpdir(), 'loopx-workbench-restart-elsewhere')}, not ${repo}. Restart it from there.`), result.stderr);
   assert.equal(f.read('systemctl.log'), '');
 });
+
+test('restart accepts the daemon’s whitespace, quoted values and first assignment', async (t) => {
+  const f = await fixture(t, { threadsScript: seq(RUNNING, IDLE) });
+  const env = f.read('env').replace(/LOOPX_WORKBENCH_PORT=(\d+)/, '  LOOPX_WORKBENCH_PORT = "$1"  ')
+    .replace('LOOPX_WORKBENCH_TOKEN=test-token', [
+      '  LOOPX_WORKBENCH_TOKEN = "test-token"  ', 'LOOPX_WORKBENCH_TOKEN=unused',
+    ].join('\n'));
+  writeFileSync(join(f.state, 'env'), env);
+  const result = f.run(['--no-build']);
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  assert.match(result.stdout, /Waiting for 1 running thread/);
+  assert.match(f.read('systemctl.log'), /restart .*loopx-workbench/);
+  assert.doesNotMatch(result.stdout + result.stderr, /test-token|unused/);
+});
+
+test('permanent rejection while checking idleness stops with recovery guidance and never restarts', async (t) => {
+  const f = await fixture(t);
+  writeFileSync(join(f.state, 'env'), f.read('env').replace('test-token', 'synthetic-invalid'));
+  const result = f.run(['--no-build']);
+  assert.equal(result.status, 1, result.stdout + result.stderr);
+  assert.match(result.stderr, /check .*env/i);
+  assert.doesNotMatch(result.stdout + result.stderr, /synthetic-invalid/);
+  assert.equal(f.read('systemctl.log'), '');
+});

@@ -54,9 +54,32 @@ SERVICE_DIR="$(systemctl --user show -p WorkingDirectory --value "$NAME")"
 
 ENV_FILE="$(systemctl --user show -p Environment --value "$NAME" | tr ' ' '\n' | sed -nE 's/^(LOOPX_WORKBENCH|LOOCHAT|CALLI|RAH)_ENV_FILE=//p' | head -1)"
 ENV_FILE="${ENV_FILE:-$HOME/.config/$NAME/.env}"
-env_raw() { sed -n "s/^$1=//p" "$ENV_FILE" 2>/dev/null | tail -1 | sed -E "s/^['\"]|['\"]$//g"; }
-# LOOPX_WORKBENCH_<name>, else legacy LOOCHAT_/CALLI_/RAH_<name> from before the rename.
-env_get() { local v; v="$(env_raw "LOOPX_WORKBENCH_$1")"; [ -n "$v" ] || v="$(env_raw "LOOCHAT_$1")"; [ -n "$v" ] || v="$(env_raw "CALLI_$1")"; [ -n "$v" ] || v="$(env_raw "RAH_$1")"; echo "$v"; }
+# Match loadDotEnv and adoptLegacyEnv. An assignment can contain whitespace
+# and paired quotes. The first value for each name wins. Never source the file.
+env_get() {
+  awk -v field="$1" '
+    BEGIN { n = split("LOOPX_WORKBENCH LOOCHAT CALLI LIMI RAH", prefixes, " ") }
+    {
+      eq = index($0, "=")
+      if (!eq) next
+      name = substr($0, 1, eq - 1)
+      gsub(/^[[:space:]]+|[[:space:]]+$/, "", name)
+      if (name in values) next
+      value = substr($0, eq + 1)
+      gsub(/^[[:space:]]+|[[:space:]]+$/, "", value)
+      q = substr(value, 1, 1)
+      if ((q == "\"" || q == "\047") && q == substr(value, length(value)))
+        value = substr(value, 2, length(value) - 2)
+      values[name] = value
+    }
+    END {
+      for (i = 1; i <= n; ++i) {
+        name = prefixes[i] "_" field
+        if (name in values) { print values[name]; break }
+      }
+    }
+  ' "$ENV_FILE"
+}
 HOST="$(env_get HOST)"; HOST="${HOST:-127.0.0.1}"
 PORT="$(env_get PORT)"; PORT="${PORT:-8787}"
 TOKEN="$(env_get TOKEN)"
@@ -65,13 +88,14 @@ BASE="http://$HOST:$PORT"
 
 # Fetches a thread list. Status 0: answered, body on stdout. Status 1: no answer (busy or
 # broken; callers must keep waiting, not restart). Status 2: nothing is listening at $BASE at
-# all, so no turn can be running and restarting is safe.
+# all, so no turn can be running and restarting is safe. Status 3: access denied.
 fetch_threads() {
   local body rc=0
-  body="$(curl -sf -m 5 -H "Authorization: Bearer $TOKEN" "$BASE/api/threads$1")" || rc=$?
+  body="$(curl -sf -m 5 -w '%{http_code}' -H "Authorization: Bearer $TOKEN" "$BASE/api/threads$1")" || rc=$?
   [ "$rc" -ne 7 ] || return 2 # curl 7: connection refused
-  [ "$rc" -eq 0 ] || return 1
-  printf '%s' "$body"
+  if [ "$rc" -eq 22 ] && { [ "$body" = 401 ] || [ "$body" = 403 ]; }; then return 3; fi
+  [ "$rc" -eq 0 ] && [[ "$body" == *200 ]] || return 1
+  printf '%s' "${body%200}"
 }
 
 # Prints "<title> (<agent>)" for each running thread, archived ones included.
@@ -100,6 +124,9 @@ wait_until_idle() {
   while :; do
     rc=0
     list="$(running_threads)" || rc=$?
+    if [ "$rc" -eq 3 ]; then
+      die "Hub rejected the idle check. Check the service and its .env settings before restarting."
+    fi
     if [ "$rc" -eq 2 ]; then
       say "Nothing answers at $BASE; restarting brings the hub back."
       return 0
