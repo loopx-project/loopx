@@ -1236,13 +1236,6 @@
   margin-bottom: 10px;
 }
 
-.original-agent-chips {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 6px;
-}
-
 .original-register-trigger {
   font-size: 12px;
 }

@@ -6,7 +6,7 @@ import { GoalDetails } from '../src/components/GoalDetails';
 import { GoalDetailPanel } from '../src/components/GoalDetailPanel';
 import { LoopxGoalGroup } from '../src/components/LoopxGoalGroup';
 import { StewardOverview } from '../src/components/StewardOverview';
-import type { LoopxGoal } from '../src/loopx/status';
+import { parseLoopxStatus, type LoopxGoal } from '../src/loopx/status';
 import { legacyGoalRoute, type GoalSection } from '../src/loopx/goal-navigation';
 import { goalReaderHash, syncGoalReaderSection } from '../src/loopx/goals-page';
 import type { Thread } from '../src/api';
@@ -896,6 +896,18 @@ test('directReader syncs URL hash via onSectionChange on auto-focus and tab swit
   }
 });
 
+test('the Core bootstrap coordination record has no registered_agents until the first registration', () => {
+  const roster = (coordination: unknown) => parseLoopxStatus({
+    run_history: { goals: [{ id: 'new', activation_state: 'active', coordination }] },
+  }).goals[0]!.registeredAgents;
+  assert.deepEqual(roster({ write_scope: [], requires_parent_approval: ['write'] }), []);
+  assert.deepEqual(roster({ registered_agents: [] }), []);
+  assert.deepEqual(roster({ registered_agents: ['writer'] }), ['writer']);
+  for (const unavailable of [undefined, null, [], { registered_agents: null }, { registered_agents: [0] }]) {
+    assert.equal(roster(unavailable), undefined);
+  }
+});
+
 test('directReader keeps an empty External runs in More only when Core can start a managed turn, and it opens on the launcher', async () => {
   const saved = globalThis.fetch;
   let renderer: ReactTestRenderer | undefined;
@@ -916,11 +928,11 @@ test('directReader keeps an empty External runs in More only when Core can start
     if (path.includes('/api/actions')) return Response.json({ proposals: [] });
     return Response.json({ ok: true, items: [], total: 0, next_cursor: null });
   };
-  const render = async (activationState: string) => {
+  const render = async (activationState: string, registeredAgents = ['writer']) => {
     await act(async () => {
       renderer = create(React.createElement(GoalDetails, {
         goalId: 'g',
-        goal: { ...goal, activationState, registeredAgents: ['writer'] },
+        goal: { ...goal, activationState, registeredAgents },
         threads: [],
         directReader: true,
         onBrowseFiles() {},
@@ -951,6 +963,24 @@ test('directReader keeps an empty External runs in More only when Core can start
     managedAvailable = false;
     await render('active');
     assert.ok(!(await openMore()).includes(t('loopx.original.title')), 'no available executor keeps the empty External runs hidden');
+    await act(async () => renderer?.unmount());
+
+    await render('active', []);
+    assert.ok((await openMore()).includes(t('loopx.original.title')), 'registration is independent of executor availability');
+    await act(async () => {
+      renderer!.root.findByProps({ 'data-testid': 'managed-goal-more-conversations' }).props.onClick();
+      await tick();
+    });
+    await act(async () => {
+      renderer!.root.findByProps({ 'data-register-agent-open': 'true' }).props.onClick();
+      await tick();
+    });
+    assert.equal(renderer!.root.findByProps({ 'data-register-agent-submit': 'register' }).props.disabled, false);
+    assert.equal(renderer!.root.findAllByProps({ 'data-register-agent-submit': 'launch' }).length, 0);
+    assert.equal(renderer!.root.findAllByProps({ 'data-managed-start-continue': 'true' }).length, 0);
+    await act(async () => renderer?.unmount());
+    await render('stopped', []);
+    assert.ok(!(await openMore()).includes(t('loopx.original.title')));
     await act(async () => renderer?.unmount());
 
     executorAvailable = true;

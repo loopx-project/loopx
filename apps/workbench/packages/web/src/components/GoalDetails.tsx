@@ -397,13 +397,13 @@ export function GoalDetails({ cadenceThreadId, onOpenCadenceThread, token, goalI
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [directReader, goalId, token, registeredAgentsKey, refreshKey, localRefresh, probeRefresh]);
 
-  // An empty External runs (or a Goal with no registered agents yet) still carries a real action
-  // when Core can register a named agent and start a managed turn for this Goal.
+  // Registering the first employee does not need an executor. Probe launch
+  // availability only for an existing roster without any sessions.
   const [managedLaunchAvailable, setManagedLaunchAvailable] = useState(false);
   const goalStopped = goal?.activationState === 'stopped';
   const hasRegisteredAgents = Boolean(registeredAgentsKey);
   const canProbeManagedLaunch = Boolean(
-    directReader && !goalStopped && (!hasRegisteredAgents || externalSessionsProbe === 'empty'),
+    directReader && !goalStopped && hasRegisteredAgents && externalSessionsProbe === 'empty',
   );
   useEffect(() => {
     if (!canProbeManagedLaunch) {
@@ -505,7 +505,8 @@ export function GoalDetails({ cadenceThreadId, onOpenCadenceThread, token, goalI
     externalSessionsProbe === 'available'
     || externalSessionsProbe === 'error'
     || hasRegisteredExternalThreads(goal?.registeredAgents, goal?.hostTurns)
-    || managedLaunchAvailable
+    || (directReader && !goalStopped && goal?.registeredAgents?.length === 0)
+    || (canProbeManagedLaunch && managedLaunchAvailable)
     || section === 'conversations'
     || activeSection === 'conversations'
     || conversationsMounted;

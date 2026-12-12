@@ -141,8 +141,49 @@ type InitialAgentLaunch = {
   session: OriginalConversation | null;
   turn: ManagerActiveTurn | null;
   launchError: string | null;
-  controlError: string | null;
+  controlError: SessionScopedError | null;
+  startContinueError: SessionScopedError | null;
 };
+
+function launchFailure(error: unknown): string {
+  return error instanceof Error && error.message.trim() ? error.message.trim() : t('loopx.original.controlError');
+}
+
+async function launchEmployee(
+  input: Parameters<typeof startManagedSession>[0], continueGoal: boolean,
+): Promise<InitialAgentLaunch> {
+  const { token, signal, managedAgentId: agentId } = input;
+  const session = await startManagedSession(input);
+  signal.throwIfAborted();
+  const result: InitialAgentLaunch = {
+    agentId, session, turn: null, controlError: null, startContinueError: null, launchError: null,
+  };
+  const { sessionId } = session;
+  if (continueGoal) {
+    try {
+      const saved = await configureManagedContinuation(session, token, signal, { continueGoal: true });
+      // Core owns the first eligible turn too. A manual submission races its
+      // wake and has no work binding on a newly registered, empty Goal.
+      if (saved.continueGoal) return result;
+      result.startContinueError = { sessionId, message: t('loopx.original.controlError') };
+    } catch (error) {
+      signal.throwIfAborted();
+      const observed = await inspectManagedTurn(session, token, signal).catch(() => null);
+      signal.throwIfAborted();
+      if (observed?.continueGoal) return result;
+      result.startContinueError = { sessionId, message: launchFailure(error) };
+      if (!observed?.available) return result;
+    }
+    signal.throwIfAborted();
+  }
+  try {
+    const ack = await runManagedTurn(session, token, signal, crypto.randomUUID());
+    result.turn = { turnId: ack.turnId, status: ack.status, eventsPath: ack.eventsPath, startedAt: new Date().toISOString() };
+  } catch (error) {
+    result.controlError = { sessionId, message: launchFailure(error) };
+  }
+  return result;
+}
 
 function AgentConversations({ goalId, agentId, token, binding, directReader, active = true, externalThreads = [], initialLaunch = null }: { directReader?: boolean; active?: boolean; binding?: GoalBinding | null; goalId: string; agentId: string; token?: string; externalThreads?: HostTurnThread[]; initialLaunch?: InitialAgentLaunch | null }) {
   const matchedLaunch = initialLaunch && initialLaunch.agentId === agentId ? initialLaunch : null;
@@ -155,9 +196,8 @@ function AgentConversations({ goalId, agentId, token, binding, directReader, act
   const [liveTurn, setLiveTurn] = useState<LiveTurnView | null>(null);
   const [control, setControl] = useState<ManagedTurnControlState | null>(null);
   const [controlBusyOp, setControlBusyOp] = useState<{ sessionId: string; gen: number } | null>(null);
-  const [controlError, setControlError] = useState<SessionScopedError | null>(() =>
-    matchedLaunch?.session && matchedLaunch.controlError ? { sessionId: matchedLaunch.session.sessionId, message: matchedLaunch.controlError } : null);
-  const [startContinueError, setStartContinueError] = useState<SessionScopedError | null>(null);
+  const [controlError, setControlError] = useState<SessionScopedError | null>(() => matchedLaunch?.controlError ?? null);
+  const [startContinueError, setStartContinueError] = useState<SessionScopedError | null>(() => matchedLaunch?.startContinueError ?? null);
   const [executors, setExecutors] = useState<ManagedExecutorOption[]>([]);
   const [selectedExecutor, setSelectedExecutor] = useState('');
   const [autoContinueOnStart, setAutoContinueOnStart] = useState(true);
@@ -472,51 +512,15 @@ function AgentConversations({ goalId, agentId, token, binding, directReader, act
     setControlError(null);
     setStartContinueError(null);
     try {
-      const opened = await startManagedSession({
-        goalId,
-        managedAgentId: agentId,
-        executorId: executor.id,
-        token,
-        signal,
-      });
-      if (signal.aborted || actionGenRef.current !== gen) return;
-      let startedTurn: ManagerActiveTurn | null = null;
-      let startContinueErr: string | null = null;
-      let turnError: string | null = null;
-      if (autoContinueOnStart) {
-        try {
-          const saved = await configureManagedContinuation(opened, token, signal, { continueGoal: true });
-          if (!saved.continueGoal) startContinueErr = t('loopx.original.controlError');
-        } catch (continueErr) {
-          if (!signal.aborted && actionGenRef.current === gen) {
-            startContinueErr = continueErr instanceof Error && continueErr.message.trim()
-              ? continueErr.message.trim()
-              : t('loopx.original.controlError');
-          }
-        }
-      }
-      if (signal.aborted || actionGenRef.current !== gen) return;
-      try {
-        const ack = await runManagedTurn(opened, token, signal, crypto.randomUUID());
-        if (!signal.aborted && actionGenRef.current === gen) {
-          startedTurn = {
-            turnId: ack.turnId,
-            status: ack.status,
-            eventsPath: ack.eventsPath,
-            startedAt: new Date().toISOString(),
-          };
-        }
-      } catch (turnErr) {
-        if (!signal.aborted && actionGenRef.current === gen) {
-          turnError = turnErr instanceof Error && turnErr.message.trim() ? turnErr.message.trim() : t('loopx.original.controlError');
-        }
-      }
-      if (signal.aborted || actionGenRef.current !== gen) return;
-      if (startedTurn) pendingTurnRef.current = { sessionId: opened.sessionId, turn: startedTurn };
-      setStartContinueError(startContinueErr ? { sessionId: opened.sessionId, message: startContinueErr } : null);
-      setControlError(turnError ? { sessionId: opened.sessionId, message: turnError } : null);
+      const opened = await launchEmployee({
+        goalId, managedAgentId: agentId, executorId: executor.id, token, signal,
+      }, autoContinueOnStart);
+      if (signal.aborted || actionGenRef.current !== gen || !opened.session) return;
+      if (opened.turn) pendingTurnRef.current = { sessionId: opened.session.sessionId, turn: opened.turn };
+      setStartContinueError(opened.startContinueError);
+      setControlError(opened.controlError);
       setShowList(false);
-      select(opened);
+      select(opened.session);
     } catch (cause) {
       if (!signal.aborted && actionGenRef.current === gen) {
         setLaunchError(cause instanceof Error && cause.message.trim() ? cause.message.trim() : t('loopx.original.controlError'));
@@ -767,6 +771,8 @@ export function OriginalConversations({ goalId, agents, token, binding, directRe
   const [draftAgentId, setDraftAgentId] = useState('');
   const [registerExecutors, setRegisterExecutors] = useState<ManagedExecutorOption[]>([]);
   const [registerExecutor, setRegisterExecutor] = useState('');
+  const [registerContinue, setRegisterContinue] = useState(true);
+  const launcher = selectPreferredManagedExecutor(registerExecutors, registerExecutor);
   const [registerBusy, setRegisterBusy] = useState<'launch' | 'register' | null>(null);
   const [registerError, setRegisterError] = useState<string | null>(null);
   const [initialLaunch, setInitialLaunch] = useState<InitialAgentLaunch | null>(null);
@@ -777,11 +783,14 @@ export function OriginalConversations({ goalId, agents, token, binding, directRe
     registerCtrlRef.current = null;
     setLocalAgents([]);
     setRegisterOpen(false);
+    setRegisterContinue(true);
+    setRegisterExecutor('');
+    setRegisterExecutors([]);
     setDraftAgentId('');
     setRegisterBusy(null);
     setRegisterError(null);
     setInitialLaunch(null);
-  }, [goalId]);
+  }, [goalId, token]);
 
   useEffect(() => () => {
     registerCtrlRef.current?.abort();
@@ -792,18 +801,16 @@ export function OriginalConversations({ goalId, agents, token, binding, directRe
   );
 
   useEffect(() => {
-    if (!registerOpen || !canRegister || !active) return;
+    if (!registerOpen || !canRegister || !active) {
+      setRegisterExecutors([]);
+      setRegisterExecutor('');
+      setRegisterContinue(true);
+      return;
+    }
     const ctrl = new AbortController();
     void fetchManagedExecutors(token, ctrl.signal)
-      .then(list => {
-        if (ctrl.signal.aborted) return;
-        setRegisterExecutors(list);
-        const preferred = list.find(item => item.available) ?? list[0];
-        if (preferred) setRegisterExecutor(current => current || preferred.id);
-      })
-      .catch(() => {
-        if (!ctrl.signal.aborted) setRegisterExecutors([]);
-      });
+      .then(list => { if (!ctrl.signal.aborted) setRegisterExecutors(list); })
+      .catch(() => { if (!ctrl.signal.aborted) setRegisterExecutors([]); });
     return () => ctrl.abort();
   }, [registerOpen, canRegister, active, token]);
 
@@ -815,7 +822,7 @@ export function OriginalConversations({ goalId, agents, token, binding, directRe
   }
 
   async function handleRegisterSubmit(mode: 'launch' | 'register') {
-    if (registerBusy) return;
+    if (!active || !canRegister || registerBusy || (mode === 'launch' && !launcher)) return;
     const normalized = normalizeAgentIdDraft(draftAgentId);
     if (!normalized) {
       setRegisterError(t('loopx.original.registerAgentInvalid'));
@@ -842,66 +849,28 @@ export function OriginalConversations({ goalId, agents, token, binding, directRe
       const nextRoster = registered.registeredAgents.includes(registered.agentId)
         ? registered.registeredAgents
         : [...mergedAgents, registered.agentId];
-      setLocalAgents(nextRoster);
-      onAgentsChanged?.();
-
       let nextLaunch: InitialAgentLaunch | null = null;
-      if (mode === 'launch') {
+      if (mode === 'launch' && launcher) {
         try {
-          const opened = await startManagedSession({
-            goalId,
-            managedAgentId: registered.agentId,
-            executorId: registerExecutor || undefined,
-            token,
-            signal: ctrl.signal,
-          });
-          if (ctrl.signal.aborted) return;
-          let startedTurn: ManagerActiveTurn | null = null;
-          let turnError: string | null = null;
-          try {
-            const ack = await runManagedTurn(opened, token, ctrl.signal, crypto.randomUUID());
-            if (!ctrl.signal.aborted) {
-              startedTurn = {
-                turnId: ack.turnId,
-                status: ack.status,
-                eventsPath: ack.eventsPath,
-                startedAt: new Date().toISOString(),
-              };
-            }
-          } catch (turnErr) {
-            if (!ctrl.signal.aborted) {
-              turnError = turnErr instanceof Error && turnErr.message.trim()
-                ? turnErr.message.trim()
-                : t('loopx.original.controlError');
-            }
-          }
-          if (ctrl.signal.aborted) return;
+          nextLaunch = await launchEmployee({
+            goalId, managedAgentId: registered.agentId, executorId: launcher.id, token, signal: ctrl.signal,
+          }, registerContinue);
+        } catch (error) {
           nextLaunch = {
-            agentId: registered.agentId,
-            session: opened,
-            turn: startedTurn,
-            launchError: null,
-            controlError: turnError,
-          };
-        } catch (launchErr) {
-          if (ctrl.signal.aborted) return;
-          nextLaunch = {
-            agentId: registered.agentId,
-            session: null,
-            turn: null,
-            launchError: launchErr instanceof Error && launchErr.message.trim()
-              ? launchErr.message.trim()
-              : t('loopx.original.controlError'),
-            controlError: null,
+            agentId: registered.agentId, session: null, turn: null, launchError: launchFailure(error),
+            controlError: null, startContinueError: null,
           };
         }
       }
-
+      if (ctrl.signal.aborted) return;
+      // Publish the selection and its first Turn together even for an empty roster.
+      setLocalAgents(nextRoster);
       setInitialLaunch(nextLaunch);
       setRegisterOpen(false);
       setDraftAgentId('');
       setRegisterError(null);
       choose(registered.agentId);
+      onAgentsChanged?.();
     } catch (cause) {
       if (ctrl.signal.aborted) return;
       if (cause instanceof RegisterGoalAgentError && cause.errorKind === 'agent_identity_already_registered') {
@@ -925,7 +894,7 @@ export function OriginalConversations({ goalId, agents, token, binding, directRe
       data-register-agent-form="true"
       onSubmit={event => {
         event.preventDefault();
-        void handleRegisterSubmit('launch');
+        void handleRegisterSubmit(launcher ? 'launch' : 'register');
       }}
     >
       <div className="original-register-fields">
@@ -942,13 +911,13 @@ export function OriginalConversations({ goalId, agents, token, binding, directRe
             if (registerError) setRegisterError(null);
           }}
         />
-        {registerExecutors.length > 0 && (
+        {launcher && (
           <Popover
             label={t('loopx.original.executor')}
             triggerClassName="ghost"
             placement="below"
             disabled={registerBusy !== null}
-            trigger={<>{registerExecutors.find(item => item.id === registerExecutor)?.label || t('loopx.original.executor')} <IconChevron size={12} /></>}
+            trigger={<>{launcher.label} <IconChevron size={12} /></>}
           >
             {close => registerExecutors.map(item => (
               <button
@@ -956,33 +925,35 @@ export function OriginalConversations({ goalId, agents, token, binding, directRe
                 type="button"
                 role="menuitemradio"
                 className="pop-item"
-                aria-checked={registerExecutor === item.id}
-                disabled={!item.available}
+                aria-checked={launcher.id === item.id}
+                disabled={!canLaunchManagedExecutor(item)}
                 title={item.reason ?? undefined}
                 onClick={() => { setRegisterExecutor(item.id); close(); }}
               >
                 <span className="pop-item-text">{item.label}</span>
-                {registerExecutor === item.id && <IconCheck size={14} />}
+                {launcher.id === item.id && <IconCheck size={14} />}
               </button>
             ))}
           </Popover>
         )}
       </div>
+      {launcher && <ContinuationSwitch launching checked={registerContinue}
+        disabled={registerBusy !== null} onChange={() => setRegisterContinue(value => !value)} />}
       <div className="original-register-actions">
-        <button
+        {launcher && <button
           type="submit"
           className="primary"
           data-register-agent-submit="launch"
           disabled={registerBusy !== null}
         >
           {registerBusy === 'launch' ? t('loopx.original.startingManaged') : t('loopx.original.registerAndStart')}
-        </button>
+        </button>}
         <button
-          type="button"
-          className="ghost"
+          type={launcher ? 'button' : 'submit'}
+          className={launcher ? 'ghost' : 'primary'}
           data-register-agent-submit="register"
           disabled={registerBusy !== null}
-          onClick={() => void handleRegisterSubmit('register')}
+          onClick={launcher ? () => void handleRegisterSubmit('register') : undefined}
         >
           {registerBusy === 'register' ? t('loopx.original.registering') : t('loopx.original.registerOnly')}
         </button>

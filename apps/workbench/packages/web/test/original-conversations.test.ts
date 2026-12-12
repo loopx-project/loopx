@@ -1312,7 +1312,8 @@ test('normalizeAgentIdDraft matches Core agent registration token rules', async 
   assert.equal(normalizeAgentIdDraft('a' + 'b'.repeat(80)), null);
 });
 
-test('OriginalConversations registers a new named agent_id and launches its managed session in one click', async ctx => {
+for (const launch of ['continue', 'once', 'rejected']) test(
+  'OriginalConversations registers and starts an employee with continuation ' + launch, async ctx => {
   const React = await import('react');
   const { act, create } = await import('react-test-renderer');
   const { t: tr } = await import('../src/i18n');
@@ -1361,6 +1362,10 @@ test('OriginalConversations registers a new named agent_id and launches its mana
         return Response.json({ ok: true, session: newSession }, { status: 201 });
       }
       if (url === '/api/loopx/api/chat/sessions/managed-bench-pi-1/native-turn') {
+        if ('continue_goal' in body) {
+          if (launch === 'rejected') return Response.json({ error: 'Cannot arm this session' }, { status: 409 });
+          return Response.json({ ok: true, continue_goal: body.continue_goal, reply_routes: [] });
+        }
         return Response.json({
           ok: true,
           session_id: 'managed-bench-pi-1',
@@ -1425,6 +1430,11 @@ test('OriginalConversations registers a new named agent_id and launches its mana
     const openBtn = ui.root.findByProps({ 'data-register-agent-open': 'true' });
     await act(async () => { openBtn.props.onClick(); await flush(); await flush(); });
 
+    const toggle = ui.root.findByProps({ 'data-register-agent-form': 'true' })
+      .findByProps({ 'data-managed-start-continue': 'true' });
+    assert.equal(toggle.props['aria-checked'], true);
+    if (launch === 'once') await act(async () => toggle.props.onClick());
+
     // Type new agent_id and submit Register & start.
     const input = ui.root.findByProps({ 'data-register-agent-input': 'true' });
     await act(async () => { input.props.onChange({ target: { value: 'Bench Pi' } }); });
@@ -1441,10 +1451,14 @@ test('OriginalConversations registers a new named agent_id and launches its mana
     assert.deepEqual(posts.map(p => p.url), [
       '/api/loopx/api/chat/goals/agents',
       '/api/loopx/api/chat/sessions',
+      ...(launch === 'rejected' ? ['/api/loopx/api/chat/sessions/managed-bench-pi-1/native-turn'] : []),
       '/api/loopx/api/chat/sessions/managed-bench-pi-1/native-turn',
     ]);
     assert.deepEqual(posts[0]!.body, { goal_id: 'goal', agent_id: 'bench-pi', require_new: true });
     assert.equal(posts[1]!.body.managed_agent_id, 'bench-pi');
+    if (launch !== 'once') assert.deepEqual(posts[2]!.body, { agent_id: 'bench-pi', continue_goal: true });
+    assert.equal('operation_id' in posts.at(-1)!.body, launch !== 'continue');
+    assert.equal(JSON.stringify(ui.toJSON()).includes('Cannot arm this session'), launch === 'rejected');
     assert.equal(posts[1]!.body.agent_id, 'codex');
 
     const rendered = JSON.stringify(ui.toJSON());
