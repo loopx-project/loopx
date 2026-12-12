@@ -1171,6 +1171,8 @@ def _deliver_lark_inbox_outbound(
             verified_bot_aliases=bot_aliases or {},
         ))
     )
+    receipt_persisted: bool | None = None
+    receipt_persist_error: str | None = None
     if (
         verified
         and source_message_id
@@ -1186,8 +1188,10 @@ def _deliver_lark_inbox_outbound(
                 provider_receipt=receipt,
                 reply_message_id=reply_message_id,
             )
-        except (OSError, ValueError):
-            pass
+            receipt_persisted = True
+        except (OSError, ValueError) as exc:
+            receipt_persisted = False
+            receipt_persist_error = str(exc) or exc.__class__.__name__
     reaction_cleanup = (
         complete_lark_event_inbox_reactions(
             project=project,
@@ -1204,11 +1208,17 @@ def _deliver_lark_inbox_outbound(
     reaction_cleanup_verified = bool(finalize_reactions and
         reaction_cleanup is not None and reaction_cleanup.get("ok") is True
     )
-    completed = bool(verified and (not finalize_reactions or reaction_cleanup_verified))
+    completed = bool(
+        verified
+        and receipt_persisted is not False
+        and (not finalize_reactions or reaction_cleanup_verified)
+    )
     result = _result(
         status=(
             "sent_verified"
             if completed
+            else "sent_verified_receipt_unrecorded"
+            if verified and receipt_persisted is False
             else "sent_verified_cleanup_pending"
             if verified
             else "sent_unverified"
@@ -1226,6 +1236,8 @@ def _deliver_lark_inbox_outbound(
         blocker=(
             None
             if completed
+            else "lark_inbox_reply_receipt_persistence_failed"
+            if verified and receipt_persisted is False
             else "lark_inbox_reply_reaction_cleanup_pending"
             if verified
             else "lark_inbox_reply_not_verified"
@@ -1234,6 +1246,14 @@ def _deliver_lark_inbox_outbound(
         provider_preview_performed=True,
         provider_preview_verified=True,
     )
+    if receipt_persisted is not None:
+        result["receipt_persisted"] = receipt_persisted
+    if verified and receipt_persisted is False:
+        result["error_code"] = "reply_receipt_persistence_failed"
+        result["error"] = (
+            f"provider reply verified ({reply_message_id or 'ok'}) but local reply receipt persistence failed "
+            f"({receipt_persist_error}); do NOT resend — persist/readback local receipt before ACK"
+        )
     if guidance is not None:
         result["outbound_guidance"] = dict(guidance)
     result["reaction_cleanup_deferred"] = not finalize_reactions
@@ -1506,7 +1526,7 @@ def verify_lark_inbox_reply(
             "blocker": "provider_delivery_mismatch",
         }
     source_message_id = str(message_id or "").strip()
-    source_event = _captured_source_event(config, source_message_id) if reply_placement is not None else None
+    source_event = _captured_source_event(config, source_message_id) if source_message_id else None
     placement_ok = _verify_explicit_placement_readback(
         _read_placement_message(message, reply_placement, runner, base),
         chat_id=chat_id,
@@ -1529,13 +1549,29 @@ def verify_lark_inbox_reply(
             "reply_verified": False,
             "blocker": "provider_verification_unavailable",
         }
-    return _verified_reply_result(project=project, config_path=config_path, message_id=message_id,
-                                  runner=runner, finalize_reactions=finalize_reactions)
+    return _verified_reply_result(
+        project=project, config_path=config_path, config=config,
+        message_id=source_message_id, source_event=source_event,
+        provider_receipt=str(attempt.get("idempotency_key") or preview.get("idempotency_key") or provider_message_id),
+        reply_message_id=provider_message_id, runner=runner, finalize_reactions=finalize_reactions,
+    )
 
 
-def _verified_reply_result(*, project: str | Path, config_path: str | Path, message_id: str,
+def _verified_reply_result(*, project: str | Path, config_path: str | Path, config: Mapping[str, Any],
+                           message_id: str, source_event: Mapping[str, Any] | None,
+                           provider_receipt: str, reply_message_id: str,
                            runner: CommandRunner, finalize_reactions: bool) -> dict[str, Any]:
     """Completion still waits for the existing reaction-cleanup owner."""
+    receipt_persisted: bool | None = None
+    if message_id and isinstance(source_event, Mapping) and isinstance(source_event.get("event_id"), str) and source_event["event_id"]:
+        try:
+            record_verified_reply_receipt(
+                config, message_id, event_id=source_event["event_id"],
+                provider_receipt=provider_receipt, reply_message_id=reply_message_id,
+            )
+            receipt_persisted = True
+        except (OSError, ValueError):
+            receipt_persisted = False
     cleanup = complete_lark_event_inbox_reactions(
         project=project,
         config_path=config_path,
@@ -1543,10 +1579,13 @@ def _verified_reply_result(*, project: str | Path, config_path: str | Path, mess
         execute=True,
         runner=runner,
     ) if finalize_reactions else {"ok": True}
+    ok = cleanup.get("ok") is True and receipt_persisted is not False
     return {
-        "ok": cleanup.get("ok") is True,
+        "ok": ok,
         "verification_performed": True,
         "reply_verified": True,
+        "receipt_persisted": receipt_persisted,
+        **({"blocker": "reply_receipt_persistence_failed"} if receipt_persisted is False else {}),
         "reaction_cleanup_verified": finalize_reactions and cleanup.get("ok") is True,
         "reaction_cleanup_deferred": not finalize_reactions,
     }

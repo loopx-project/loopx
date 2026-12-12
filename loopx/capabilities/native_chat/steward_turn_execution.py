@@ -949,6 +949,11 @@ def execute_steward_turn(
                 managed_lease_request = dict(request)
                 managed_lease = managed_leases.enter_context(host._task_execution_lease(request, turn_id))
 
+        dispatch_material_review = bool(
+            managed_native
+            and request.get("todo_id") is None
+            and str(request.get("turn_instance_id") or "").startswith("managed-session.material-review.")
+        )
         managed_inbox_urgency_projector: Callable[..., dict[str, object]] | None = None
         scheduled_work = request.get("work_kind") == "scheduled_task"
         if managed_native or report_work or scheduled_work:
@@ -1043,11 +1048,6 @@ def execute_steward_turn(
         def managed_completion_lease_proof() -> dict[str, object]:
             return host._task_lease_proof(managed_lease_request or request, managed_lease)
 
-        dispatch_material_review = bool(
-            managed_native
-            and request.get("todo_id") is None
-            and str(request.get("turn_instance_id") or "").startswith("managed-session.material-review.")
-        )
         task_validator: Callable[[Mapping[str, object], Mapping[str, object]], Mapping[str, object]] | None = None
         completion_lease_resolver: Callable[[], Mapping[str, object]] | None = None
         if report_work:

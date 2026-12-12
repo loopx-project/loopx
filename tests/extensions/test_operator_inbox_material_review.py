@@ -974,3 +974,65 @@ def test_verify_original_material_page_accepts_verified_reply_receipt_and_ack(tm
     )["ok"]
     final = verify_material_review_page(**scope, page=page, expected=reference)
     assert final["settled_count"] == 2 and final["ok"] is True
+
+
+def test_reply_receipt_persistence_failure_surfaces_unrecorded_status_and_recovers_without_resend(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Provider delivery verified + local receipt OSError must not return ok=True/sent_verified."""
+    from test_lark_inbox_reactions import ReplyRunner, _fixture
+
+    from loopx.extensions.lark import inbox_reply as inbox_reply_mod
+    from loopx.extensions.lark.event_inbox import acknowledge_lark_event_inbox
+
+    config, _inbox, project = _fixture(tmp_path)
+    message_id = "om_reaction_fixture"
+    runner = ReplyRunner(readback_text="Verified reply text.")
+    attempts: list[dict[str, object]] = []
+    orig_record = inbox_reply_mod.record_verified_reply_receipt
+    monkeypatch.setattr(
+        inbox_reply_mod,
+        "record_verified_reply_receipt",
+        lambda *_a, **_kw: (_ for _ in ()).throw(OSError("simulated disk full")),
+    )
+
+    failed = inbox_reply_mod.reply_lark_event_inbox(
+        project=project,
+        config_path=config,
+        message_id=message_id,
+        text="Verified reply text.",
+        execute=True,
+        runner=runner,
+        delivery_attempt_recorder=attempts.append,
+    )
+    send_calls = [
+        args for args in runner.calls
+        if ("+messages-reply" in args or "+messages-send" in args) and "--dry-run" not in args
+    ]
+    assert len(send_calls) == 1
+    assert failed["ok"] is False
+    assert failed["status"] == "sent_verified_receipt_unrecorded"
+    assert failed["reply_verified"] is True
+    assert failed["receipt_persisted"] is False
+    assert failed["error_code"] == "reply_receipt_persistence_failed"
+    assert "do NOT resend" in str(failed.get("error") or "")
+
+    # Recovery via verify_lark_inbox_reply records the missing receipt without re-sending, then ACK settles cleanly.
+    monkeypatch.setattr(inbox_reply_mod, "record_verified_reply_receipt", orig_record)
+    recovered = inbox_reply_mod.verify_lark_inbox_reply(
+        project=project,
+        config_path=config,
+        message_id=message_id,
+        text="Verified reply text.",
+        attempt=attempts[0],
+        runner=runner,
+    )
+    assert recovered["ok"] is True
+    assert recovered["reply_verified"] is True
+    assert recovered["receipt_persisted"] is True
+    assert acknowledge_lark_event_inbox(project=project, config_path=config, message_ids=[message_id], execute=True)["ok"]
+    send_calls_after = [
+        args for args in runner.calls
+        if ("+messages-reply" in args or "+messages-send" in args) and "--dry-run" not in args
+    ]
+    assert len(send_calls_after) == 1
