@@ -1954,7 +1954,9 @@ waits remain available to the local scheduler instead of being emitted as App
 heartbeat RRULEs.
 CLI-produced ACK hints bind that argument vector to the exact registry and
 effective runtime root that produced `quota should-run`. Hosts must execute the
-complete vector; stripping its leading global options can route a
+complete vector as an argument array; a host that only accepts a command string
+must shell-quote every element, because the RRULE contains `;`. Stripping its
+leading global options can route a
 project-launched ACK into project-local scheduler state instead of the shared
 control plane. `fallback_hint.cli_args` receives the same registry and runtime
 root bindings. The bridge reads `scheduler_hint.app_automation` from the
