@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto'
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { delimiter, isAbsolute, join } from 'node:path'
-import { describe, expect, it, vi } from 'vitest'
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
 import { Context, Logger, LoggerService } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { SessionSeq } from '@deepseek-ai/dsh-session'
@@ -553,6 +553,20 @@ function makeDriver(fixture: RunnerFixture): LoopXContinuationDriver {
     retryDelaysMs: [0, 0],
   })
 }
+
+let isolatedDshHome: string | undefined
+
+beforeAll(() => {
+  isolatedDshHome = mkdtempSync(join(tmpdir(), 'dsh-driver-spec-home-'))
+  vi.stubEnv('DSH_HOME', isolatedDshHome)
+})
+
+afterAll(() => {
+  vi.unstubAllEnvs()
+  if (isolatedDshHome !== undefined) {
+    rmSync(isolatedDshHome, { recursive: true, force: true })
+  }
+})
 
 describe('driver diagnostic records', () => {
   it.each(['before', 'downstream'])('preserves user input with a throwing Cordis exporter in the %s batch', async phase => {
