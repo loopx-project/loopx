@@ -52,6 +52,8 @@ export interface LoopxBinding {
   /** A handoff is a pointer to one managed receiver. The original thread remains readable. */
   handoff?: HandoffCheckpoint;
   canHandoff?: boolean;
+  /** Only on live views. Retained checkpoints never hold a service restart. */
+  handoffInProgress?: boolean;
   nativeHistory?: boolean;
 }
 

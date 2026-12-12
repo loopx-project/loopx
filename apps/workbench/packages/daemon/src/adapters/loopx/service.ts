@@ -152,6 +152,7 @@ export class LoopxService implements LoopxHooks {
     const row = sessionId && this.attachments?.get(sessionId);
     const listed = row && row.goalId === binding.goalId && row.hostSurface === binding.source && row.agentId;
     return { ...binding, nativeHistory: true,
+      ...(this.handoffs.inProgress(threadId) ? { handoffInProgress: true } : {}),
       canHandoff: Boolean(binding.handoff || (!binding.goalMissing && (!this.attachments || !sessionId || listed))) };
   }
 
