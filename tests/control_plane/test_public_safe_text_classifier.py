@@ -392,6 +392,7 @@ def test_both_tiers_differ_from_the_old_rule_only_where_this_change_says() -> No
         "token_http_status_like_mixed_suffix",
         "token_http_status_code_copula",
         "token_out_of_range_three_digits",
+        "token_non_ascii_three_digits",
         "copula_token_single_digit_value",
         "token_assignment_colon",
         "raw_github_token_unlabeled",
@@ -610,6 +611,7 @@ def test_each_contract_signal_is_wired_to_its_own_arm() -> None:
     assert CONNECTED_CREDENTIAL_VALUE_SHAPE_PATTERN.search("X-Jwt-Token 401abc")
     assert CONNECTED_CREDENTIAL_VALUE_SHAPE_PATTERN.search("token is 401")
     assert CONNECTED_CREDENTIAL_VALUE_SHAPE_PATTERN.search("password 401")
+    assert CONNECTED_CREDENTIAL_VALUE_SHAPE_PATTERN.search("token 4\u0660\u0661")
 
 
 def test_private_text_patterns_are_the_categorized_patterns_in_order() -> None:

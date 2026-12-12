@@ -107,7 +107,7 @@ HTTP_STATUS_CODE_EXCLUSION_PATTERN_SOURCE = (
     r"(?!(?:"
     + "Bear"
     + r"er|tok"
-    + r"en)\s+[1-5]\d{2}(?![A-Za-z0-9._~+/=-]))"
+    + r"en)\s+[1-5][0-9]{2}(?![A-Za-z0-9._~+/=-]))"
 )
 # One connector definition, shared by the two connector arms so the Python and
 # TypeScript owners cannot drift on which separators and copulas count. `:` and

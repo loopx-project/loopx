@@ -266,6 +266,12 @@
       "note": "Numbers outside the 1xx-5xx HTTP status code range remain rejected as credential values."
     },
     {
+      "id": "token_non_ascii_three_digits",
+      "template": "{TOKEN_LOWER} 4\u0660\u0661",
+      "shape": "shaped_value_token",
+      "note": "HTTP status exclusion uses explicit ASCII [0-9] digits so localized Unicode decimals classify identically across Python and TypeScript."
+    },
+    {
       "id": "copula_password_digit_value",
       "template": "{PASSWORD_LOWER} is {DIGIT_VALUE}",
       "shape": "shaped_value_token",
