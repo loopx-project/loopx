@@ -479,7 +479,7 @@ test('switching from thread A files link to thread B and manually opening B side
     await act(async () => { renderer!.root.findByProps({ 'data-testid': 'goal-overview-expand' }).props.onClick(); await tick(); });
     await renderFor('tB');
     assert.equal(renderer!.root.findAllByType(GoalDetails).length, 1);
-    assert.equal(renderer!.root.findByType(GoalDetails).props.section, null);
+    assert.equal(renderer!.root.findByType(GoalDetails).props.section, 'overview');
     const filesToggle = renderer!.root
       .findAllByProps({ className: 'goal-detail-toggle' })
       .find(node => node.findAll(child => child.children.includes(t('loopx.tabFiles'))).length > 0)!;

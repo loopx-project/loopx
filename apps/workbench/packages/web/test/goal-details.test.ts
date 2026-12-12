@@ -71,6 +71,9 @@ test('a section a link named opens on arrival and reads only that section', asyn
 });
 
 test('Open Goal delegates to the right sidebar instead of expanding inline inside LoopxGoalGroup', async () => {
+  const saved = globalThis.fetch;
+  const paths: string[] = [];
+  globalThis.fetch = async input => { paths.push(String(input)); return Response.json(tasks); };
   let renderer: ReactTestRenderer | undefined;
   let opened = 0;
   const p = { token: undefined, thread, goal, onChanged() {}, detailOpen: false, onOpenDetail() { opened += 1; } };
@@ -86,7 +89,7 @@ test('Open Goal delegates to the right sidebar instead of expanding inline insid
     assert.equal(renderer!.root.findByProps({ 'data-testid': 'goal-overview-expand' }).props['aria-expanded'], true);
     await act(async () => renderer!.unmount());
 
-    // GoalDetailPanel mounts GoalDetails lazily inside the docked right sidebar.
+    // Opening a Goal defaults to its overview. Heavy secondary readers stay closed.
     await act(async () => {
       renderer = create(React.createElement(GoalDetailPanel, {
         token: undefined,
@@ -103,9 +106,11 @@ test('Open Goal delegates to the right sidebar instead of expanding inline insid
     assert.equal(renderer!.root.findAllByProps({ 'data-goal-detail': 'g' }).length, 1);
     assert.deepEqual(
       renderer!.root.findAllByProps({ className: 'goal-detail-toggle' }).map(button => button.props['aria-expanded']),
-      [false, false, false, false, false, false, false, false],
+      [true, false, false, false, false, false, false, false],
     );
-  } finally { await act(async () => renderer?.unmount()); }
+    assert.equal(renderer!.root.findByProps({ className: 'goal-home-hero' }).findByType('h2').children[0], goal.title);
+    assert.ok(paths.length && paths.every(path => path.includes('status.json')));
+  } finally { await act(async () => renderer?.unmount()); globalThis.fetch = saved; }
 });
 
 test('steward Goals share the same lazy details, including stopped Goals', async () => {

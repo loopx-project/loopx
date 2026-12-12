@@ -5,7 +5,14 @@
   overflow-wrap: anywhere;
 }
 .goal-home { container-type: inline-size; }
-.goal-sidebar-body:has(.goal-home) .goal-sidebar-summary { display: none; }
+.goal-sidebar:has(.goal-home) .goal-sidebar-summary,
+.goal-sidebar .goal-home-heading .loopx-status-pill { display: none; }
+.goal-sidebar:has(.goal-home-hero h2) .goal-sidebar-title {
+  position: absolute; width: 1px; height: 1px; clip-path: inset(50%);
+}
+.goal-sidebar .goal-sidebar-title {
+  display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden;
+}
 .goal-home h2, .goal-home h3, .goal-home p, .goal-home-dialog h2, .goal-home-dialog h3 { margin: 0; }
 .goal-home button, .goal-home-row button, .goal-home-option, .goal-home-primary {
   display: flex; align-items: center; justify-content: center; gap: 7px;
@@ -41,7 +48,6 @@
 }
 .goal-home-hero p { color: color-mix(in srgb, var(--goal-blue) 30%, var(--text)); font-size: 14px; line-height: 1.65; }
 .goal-home section { margin-top: 20px; }
-.goal-home section:first-child { margin-top: 0; }
 .goal-home-row, .goal-home-row h2 { display: flex; align-items: center; gap: 8px; }
 .goal-home-row { justify-content: space-between; margin-bottom: 6px; }
 .goal-home-row h2 { font-size: 18px; font-weight: 640; letter-spacing: -.025em; }
