@@ -3964,6 +3964,8 @@ export const ja: Messages = {
   'loopx.accept.tree.runTree': '検証を実行',
   'loopx.accept.tree.runPack': 'パック実行',
   'loopx.accept.tree.treeRan': 'AcceptanceTree の検証を実行し記録しました。',
+  'loopx.accept.tree.bootstrapTree': 'AcceptanceTree を初期化',
+  'loopx.accept.tree.treeBootstrapped': 'AcceptanceTree の初期骨格を作成しました。',
   'loopx.accept.tree.guidanceM1': (gates: string) => `M1 前提ゲート停止 · 指標昇格の前に失敗ゲート（${gates}）を修復してください。`,
   'loopx.accept.tree.guidanceL4': (ref: string) => `L4 自己較正プラトー · 検証済み最良チェックポイント ${ref} から別アーキテクチャ分岐を検討してください。`,
   'loopx.accept.tree.guidanceL4Probe': (ref: string) => `L4 自己較正プラトー · 完全切替の前に検証済み最良チェックポイント ${ref} から可逆プローブを実行してください。`,
@@ -4106,6 +4108,7 @@ export const ja: Messages = {
   'loopx.goal.status.state_incomplete': '状態記録が不完全',
   'loopx.goal.status.state_projection_gap': '状態記録に欠落あり',
   'loopx.goal.status.run_artifact_missing': '実行成果物なし',
+  'loopx.goal.status.side_effect_free_turn_archived': '副作用なしターンをアーカイブ済み',
   'loopx.goal.status.unknown': '状態不明',
   // wb-sessions
   'sessions.sourceApp': (agent: string) => `${agent} アプリ`,

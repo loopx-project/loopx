@@ -3,6 +3,7 @@ import { t } from '../i18n';
 import {
   adoptPlan,
   bindMountedVerifyTreePacks,
+  bootstrapGoalAcceptanceTree,
   criterionStates,
   displayStatus,
   operateAcceptance,
@@ -654,12 +655,36 @@ export function GoalAcceptance({ token, goal, readOnly = false }: { token: strin
     }
   };
 
+  const handleBootstrapTree = async () => {
+    if (flight.current || !writable || !readback) return;
+    flight.current = true; setBusy(true); setError(''); setNotice('');
+    try {
+      await bootstrapGoalAcceptanceTree(token, goal.goalId, readback.providerRevision);
+      setNotice(t('loopx.accept.tree.treeBootstrapped'));
+    } catch {
+      setError(t('loopx.accept.unconfirmed'));
+    } finally {
+      flight.current = false; setBusy(false); reload();
+    }
+  };
+
   const gaps = observation?.gaps ?? [], guards = observation?.guards ?? [];
   const confirmText = pending?.kind === 'clear-checks' ? t('loopx.accept.clearConfirm') : t('loopx.accept.runConfirm');
   return <section className="goal-acceptance" aria-label={t('loopx.accept.title')} aria-busy={busy}>
     <div className="goal-acceptance-head">
       <h2>{t('loopx.accept.title')}</h2>
       {checks ? <span className={`goal-accept-chip is-${displayStatus(checks)}`}>{statusWord(displayStatus(checks))}</span> : null}
+      {writable && !contract?.acceptanceTree ? (
+        <button
+          type="button"
+          className="ghost"
+          data-testid="bootstrap-acceptance-tree-btn"
+          disabled={busy}
+          onClick={() => void handleBootstrapTree()}
+        >
+          {t('loopx.accept.tree.bootstrapTree')}
+        </button>
+      ) : null}
     </div>
     <p className="goal-acceptance-note">{t('loopx.accept.note')}</p>
     {failed ? <p className="goal-failure" role="alert">{t('loopx.accept.unavailable')} <button type="button" className="ghost" onClick={reload}>{t('common.retry')}</button></p> : null}

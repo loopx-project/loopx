@@ -784,6 +784,24 @@ export const bindMountedVerifyTreePacks = (
     }),
   }).then(raw => parseReadback(goalId, raw));
 
+/** Owner or authenticated caller initializes a deterministic zero-regex AcceptanceTree skeleton (or structured nodes). */
+export const bootstrapGoalAcceptanceTree = (
+  token: string | undefined,
+  goalId: string,
+  providerRevision: string,
+  document: Record<string, unknown> = {},
+): Promise<Readback> =>
+  call<Record<string, unknown>>(token, ACCEPTANCE, {
+    method: 'POST',
+    body: JSON.stringify({
+      goal_id: goalId,
+      action: 'bootstrap-tree',
+      expected_provider_revision: providerRevision,
+      operation_id: `acceptance-bootstrap-tree:${crypto.randomUUID?.() ?? `${Date.now()}-${Math.random()}`}`,
+      document,
+    }),
+  }).then(raw => parseReadback(goalId, raw));
+
 /** Execute the Goal's AcceptanceTree leaves (`check_argv`, `measure_argv` with auto-ABBA escalation, and optional mounted external packs). */
 export const runGoalAcceptanceTree = (
   token: string | undefined,

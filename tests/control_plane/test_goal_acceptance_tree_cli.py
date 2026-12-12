@@ -89,7 +89,7 @@ def test_goal_acceptance_tree_cli_cold_start_m1_and_asymmetric_evolution(tmp_pat
     assert code == 0, inspected
     rev0 = str(inspected["provider_revision"])
 
-    # 1. Turn-1 cold-start bootstrap-tree by Agent without bespoke config
+    # 1. Turn-0 deterministic zero-regex cold-start bootstrap-tree by Agent (skeleton only, metrics=[])
     code, tree_boot = _run_cli(
         repo_root,
         home,
@@ -108,22 +108,68 @@ def test_goal_acceptance_tree_cli_cold_start_m1_and_asymmetric_evolution(tmp_pat
     )
     assert code == 0, tree_boot
     tree = tree_boot["goal_acceptance_contract"]["acceptance_tree"]  # type: ignore[index]
-    assert tree["capability_profile"]["first_screen_mode"] == "climbing_curve"
-    metric_id = tree["metrics"][0]["id"]
+    assert tree["capability_profile"]["first_screen_mode"] == "compact_gates"
+    assert [g["id"] for g in tree["gates"]] == ["gate.correctness_invariants"]
+    assert tree["metrics"] == []
     rev1 = str(tree_boot["provider_revision"])
 
-    # 2. Rightward monotonic tightening by Agent commits automatically
+    # 1b. Field-level readable validation error without echoing caller values on malformed evolve-tree document
+    bad_evolve_doc = tmp_path / "bad_evolve.json"
+    bad_evolve_doc.write_text(
+        json.dumps({"gates": [{"id": "secret/caller-value"}], "upsert_metrics": "not-an-array"}),
+        encoding="utf-8",
+    )
+    code, bad_evolve = _run_cli(
+        repo_root,
+        home,
+        *base_opts,
+        "goal-acceptance",
+        "evolve-tree",
+        "--goal-id",
+        goal_id,
+        "--agent-id",
+        "solver",
+        "--document",
+        str(bad_evolve_doc),
+        "--expected-provider-revision",
+        rev1,
+        "--operation-id",
+        "op-bad-evolve",
+        "--execute",
+    )
+    assert code == 1, bad_evolve
+    assert bad_evolve["error"] == "goal_acceptance_invalid_request"
+    assert "allowed fields: append_gates, update_gates" in str(bad_evolve.get("error_detail"))
+    assert "secret/caller-value" not in json.dumps(bad_evolve)
+
+    # 2. Turn-0 structured finalization + rightward monotonic tightening by Agent commits automatically
+    metric_id = "metric.latency"
     tighten_doc = tmp_path / "tighten.json"
     tighten_doc.write_text(
         json.dumps(
             {
                 "append_gates": [
                     {
+                        "id": "gate.target_threshold",
+                        "title": "Latency <= 15ms",
+                        "threshold": {"operator": "<=", "value": 15, "unit": "ms"},
+                    },
+                    {
                         "id": "gate.l2_private",
                         "title": "Mounted private L2 pack passes",
                         "external_pack_id": "loopx-core-deep",
+                    },
+                ],
+                "upsert_metrics": [
+                    {
+                        "id": metric_id,
+                        "title": "End-to-end latency",
+                        "metric": "latency_ms",
+                        "unit": "ms",
+                        "higher_is_better": False,
+                        "primary": True,
                     }
-                ]
+                ],
             }
         ),
         encoding="utf-8",
@@ -694,9 +740,35 @@ def test_cli_strict_inequality_batch_parity_and_metric_redefinition_fresh_histor
     code, insp0 = _run_cli(repo_root, home, *base_opts, "goal-acceptance", "inspect", "--goal-id", "strict-goal")
     assert code == 0, insp0
 
+    strict_boot_doc = tmp_path / "strict_boot.json"
+    strict_boot_doc.write_text(
+        json.dumps(
+            {
+                "gates": [
+                    {"id": "gate.correctness_invariants", "title": "Invariants pass"},
+                    {
+                        "id": "gate.target_threshold",
+                        "title": "Latency < 15ms",
+                        "threshold": {"operator": "<", "value": 15, "unit": "ms"},
+                    },
+                ],
+                "metrics": [
+                    {
+                        "id": "metric.latency",
+                        "title": "End-to-end latency",
+                        "metric": "latency_ms",
+                        "unit": "ms",
+                        "higher_is_better": False,
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
     code, bres = _run_cli(
         repo_root, home, *base_opts, "goal-acceptance", "bootstrap-tree",
         "--goal-id", "strict-goal", "--agent-id", "antigravity-architect",
+        "--document", str(strict_boot_doc),
         "--expected-provider-revision", str(insp0["provider_revision"]),
         "--operation-id", "strict-boot-1", "--execute",
     )
@@ -935,12 +1007,13 @@ def test_cli_run_tree_auto_bootstrap_executable_leaves_mounted_pack_attestation_
         "--operation-id", "op-auto-run-0", "--candidate-ref", "cand-0", "--execute",
     )
     assert code == 0, auto_ran
-    assert auto_ran["tree_execution_receipt"]["auto_bootstrapped"] is True
+    assert auto_ran["tree_execution_receipt"]["auto_bootstrapped"] is True  # type: ignore[index]
     tree_after_auto = auto_ran["goal_acceptance_contract"]["acceptance_tree"]  # type: ignore[index]
     assert "turn_guidance" not in tree_after_auto  # No-Harm Gate silence on healthy cold start!
+    assert tree_after_auto["metrics"] == []
 
     # 2. Tighten tree with real executable check_argv, measure_argv, and bound external pack, then run-tree!
-    metric_id = tree_after_auto["metrics"][0]["id"]
+    metric_id = "metric.latency"
     evolve_doc = tmp_path / "evolve_exec.json"
     evolve_doc.write_text(
         json.dumps(
@@ -950,21 +1023,25 @@ def test_cli_run_tree_auto_bootstrap_executable_leaves_mounted_pack_attestation_
                         "id": "gate.correctness_invariants",
                         "check_argv": [sys.executable, "-c", "raise SystemExit(0)"],
                     },
-                    {
-                        "id": "gate.target_threshold",
-                        "check_argv": [sys.executable, "-c", "print(11.2)"],
-                    },
                 ],
                 "append_gates": [
+                    {
+                        "id": "gate.target_threshold",
+                        "title": "Latency < 15ms",
+                        "threshold": {"operator": "<", "value": 15, "unit": "ms"},
+                        "check_argv": [sys.executable, "-c", "print(11.2)"],
+                    },
                     {
                         "id": "gate.pack.ext_core_deep",
                         "title": "External L2 pack (ext-core-deep)",
                         "external_pack_id": "ext-core-deep",
-                    }
+                    },
                 ],
                 "upsert_metrics": [
                     {
                         "id": metric_id,
+                        "metric": "latency_ms",
+                        "unit": "ms",
                         "higher_is_better": False,
                         "measure_argv": [sys.executable, "-c", "import json; print(json.dumps({'value': 11.2}))"],
                     }
@@ -990,7 +1067,7 @@ def test_cli_run_tree_auto_bootstrap_executable_leaves_mounted_pack_attestation_
     )
     assert code == 0, ran
     assert str(tmp_path) not in json.dumps(ran)
-    assert ran["tree_execution_receipt"]["attested_pack_ids"] == ["ext-core-deep"]
+    assert ran["tree_execution_receipt"]["attested_pack_ids"] == ["ext-core-deep"]  # type: ignore[index]
     ran_tree = ran["goal_acceptance_contract"]["acceptance_tree"]  # type: ignore[index]
     assert all(g["verdict"] == "passed" for g in ran_tree["gates"])
     assert ran_tree["metrics"][0]["ratchet"]["best_value"] == 11.2
@@ -1087,7 +1164,7 @@ def test_cli_run_tree_high_jitter_baseline_preconditions_and_two_arm_abba(tmp_pa
         "--operation-id", "op-abba-boot", "--execute",
     )
     assert code == 0, boot_tree
-    metric_id = boot_tree["goal_acceptance_contract"]["acceptance_tree"]["metrics"][0]["id"]  # type: ignore[index]
+    metric_id = "metric.latency"
 
     evolve_doc = tmp_path / "evolve_jitter.json"
     evolve_doc.write_text(
@@ -1095,10 +1172,23 @@ def test_cli_run_tree_high_jitter_baseline_preconditions_and_two_arm_abba(tmp_pa
             {
                 "update_gates": [
                     {"id": "gate.correctness_invariants", "check_argv": [sys.executable, "-c", "raise SystemExit(0)"]},
-                    {"id": "gate.target_threshold", "check_argv": [sys.executable, "-c", "print(11.0)"]},
+                ],
+                "append_gates": [
+                    {
+                        "id": "gate.target_threshold",
+                        "title": "Latency < 20ms",
+                        "threshold": {"operator": "<", "value": 20, "unit": "ms"},
+                        "check_argv": [sys.executable, "-c", "print(11.0)"],
+                    }
                 ],
                 "upsert_metrics": [
-                    {"id": metric_id, "higher_is_better": False, "measure_argv": [sys.executable, str(jitter_script)]}
+                    {
+                        "id": metric_id,
+                        "metric": "latency_ms",
+                        "unit": "ms",
+                        "higher_is_better": False,
+                        "measure_argv": [sys.executable, str(jitter_script)],
+                    }
                 ],
             }
         ),

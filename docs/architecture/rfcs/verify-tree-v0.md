@@ -221,9 +221,9 @@ never claimed as shipped `main` defaults):
   5. *Long-Horizon RSI & Effectiveness×Efficiency Benchmarks (`DOM-E`):* `B01`
      Tier-0/1 `M1`–`M3` dual-model microbenchmarks and `B02` Tier-2/3
      `FrontierCS-2 / SForge / EdgeBench` long-horizon meta-reasoning evaluations.
-- **`L3` Product Invariants × Shared System Invariants (`SYS-1`–`SYS-8` Ref-DAG) -> `L4` Counterexamples & Multi-Modal Leaf Verifiers:**
+- **`L3` Product Invariants × Shared System Invariants (`SYS-1`–`SYS-9` Ref-DAG) -> `L4` Counterexamples & Multi-Modal Leaf Verifiers:**
   Journeys declare local product invariants alongside typed DAG references
-  (`systemInvariantRefs`, zero copy-paste duplication) into eight shared kernel
+  (`systemInvariantRefs`, zero copy-paste duplication) into nine shared kernel
   invariants: **`SYS-1`** single pure-TS decision owner & File/SQLite/PG CAS
   authority; **`SYS-2`** exclusive lease & `lease_epoch` generation fencing;
   **`SYS-3`** once-only idempotent settlement & `prepared`/ambiguous commit
@@ -233,9 +233,12 @@ never claimed as shipped `main` defaults):
   preservation & `VerifiedClose` fold guard (`KeepRaw` fallback); **`SYS-6`**
   default-deny public/private, audience, source-lineage (64-op/16-depth/15s
   fail-closed) & BYOC zero-egress isolation; **`SYS-7`** claimant-fair
-  multi-agent replan liveness without spin; and **`SYS-8`** execution service
+  multi-agent replan liveness without spin; **`SYS-8`** execution service
   readiness stricter than process liveness (`free` plan 0%-used still
-  `plan_ineligible`) + spend/loop circuit breakers.
+  `plan_ineligible`) + spend/loop circuit breakers; and **`SYS-9`** zero-regex
+  deterministic `AcceptanceTree` construction, Turn-0 unpinned draft
+  finalization vs. Owner-pinned/post-measurement `Owner Gate` protection, and
+  compound multi-gate `M1` self-governance (*VerifyTree of VerifyTree*).
 
 ### Industrialized TypeScript representation and pluggable domain packs
 
@@ -276,7 +279,7 @@ standalone `@loopx/verify-tree` workspace package as `planned_gap`):
   Python tree DSL.
 - **3-tier public/private pack split via `externalPackBindings` (no Git Submodule):**
   - *Public L0/L1 (`loopx-project/loopx` — `loopx-self-host`, `pack_loopx.ts`):*
-    registers LoopX's Top-10 journeys (`J01`–`J10`), `SYS-1`–`SYS-8`, `S1`–`S6`,
+    registers LoopX's Top-10 journeys (`J01`–`J10`), `SYS-1`–`SYS-9`, `S1`–`S6`,
     `B01`–`B02`, and the 7 public L0/L1 suites so any open-source contributor can
     clone and verify `loopx` without private credentials or submodules.
   - *Private L2/L3 (`loopx-project/loopx-verify-trees` — `loopx-core-deep` at tier `L2_private_deep`, optional `L3_private_eval`):*
@@ -335,21 +338,25 @@ architecture (`planned_gap` until Stage-1 runtime and Workbench cutover lands):
 - **Asymmetric autonomous evolution law (preventing exam self-relaxation):**
   When an agent evolves its Goal `AcceptanceTree` autonomously from a clean
   session:
-  - **Monotonic tightening (`Append-Only Tightening`) is autonomous by default:**
-    upon discovering a new regression, edge-case shape, or Goodhart loophole
-    during execution, the agent may directly append new counterexample
-    `GateNode`s or stricter sub-cases without pausing for human approval.
-  - **Relaxation or metric redefinition (`Tree Relaxation`) requires a mandatory
+  - **Monotonic tightening (`Append-Only Tightening`) and Turn-0 draft finalization are autonomous by default:**
+    bare `bootstrap-tree` never guesses thresholds or metrics via natural-language
+    regexes (initializing only the deterministic `gate.correctness_invariants`
+    skeleton with `metrics: []`); in Turn-0 (before any baseline or reading exists),
+    an agent may declare parallel structured `GateNode`s and primary `MetricNode`s
+    (or refine an unpinned Turn-0 draft metric), and during execution may append
+    new counterexample `GateNode`s or stricter sub-cases without human pauses.
+  - **Relaxation or Owner-pinned / post-measurement metric redefinition (`Tree Relaxation`) requires a mandatory
     `Owner Gate`:** deleting an existing `GateNode`, lowering a verified floor,
-    unsealing a held-out `Tier-2` split, or changing the primary `MetricNode`
-    formula is blocked deterministically at the control-plane authority boundary
-    until approved by the human owner.
+    rewriting executable `check_argv` / `measure_argv`, unsealing a held-out
+    `Tier-2` split, or changing an Owner-pinned or already-measured primary
+    `MetricNode` is blocked deterministically at the control-plane authority
+    boundary until approved by the human owner.
 - **Three-tier progressive capability activation (zero Day-1 ceremony with
   automatic deep-water escalation):**
 
 | Activation tier | Included capabilities | Trigger & product surface behavior |
 | --- | --- | --- |
-| **1. `Default-On`**<br/>*(Zero-config baseline for every Goal)* | • Turn-1 extraction of lightweight `GateNode`s (`1–3`) plus an optional `MetricNode` from the natural-language goal<br/>• Single-way best-so-far ratchet (`L1`) and autonomous append-only counterexample tightening<br/>• **Adaptive first-screen Workbench surface** (retiring manual "Research Mode" toggles: Goals with a `MetricNode` automatically render the ratchet climbing curve; Goals with only `GateNode`s render a compact gate checklist)<br/>• `L2` high-watermark memory-tax-free context governance and semantic-milestone progress reports (promotion, stall, or blocker events) | Any `/loopx <goal>` starts immediately without pack files or internal lease/settlement jargon; simple bug-fix goals pay zero benchmark overhead while quantitative goals automatically surface climbing trajectories. |
+| **1. `Default-On`**<br/>*(Zero-config baseline for every Goal)* | • Deterministic zero-regex `bootstrap-tree` correctness skeleton (`gate.correctness_invariants`, `metrics: []`) plus structured Turn-0 `GateNode[]` / `MetricNode[]` construction (`SYS-9`, zero background LLM or regex guessing)<br/>• Single-way best-so-far ratchet (`L1`) and autonomous append-only counterexample tightening<br/>• **Adaptive first-screen Workbench surface** (retiring manual "Research Mode" toggles: Goals with a `MetricNode`—including external CLI/host-driven Goals—automatically render the ratchet climbing curve on Overview; Goals with only `GateNode`s render a compact gate checklist)<br/>• `L2` high-watermark memory-tax-free context governance and semantic-milestone progress reports (promotion, stall, or blocker events) | Any `/loopx <goal>` starts immediately without pack files or internal lease/settlement jargon; simple bug-fix goals pay zero benchmark overhead while quantitative goals automatically surface climbing trajectories. |
 | **2. `Auto-Escalated`**<br/>*(Activated by observed objective or variance signals)* | • **Turn-0 verifier-owned `Tier-2` immutable holdout sealing (`L3 out_of_tree_seal`):** when multi-turn `MetricNode` optimization begins, materializes a verifier-owned read-only snapshot outside the solver's write scope (using an independent `0444` inode copy for solver-writable workspace files and permitting `os.link` only for inputs already independently write-protected), verifying write isolation and SHA-256 integrity before admitting held-out readings; if write isolation cannot be established or verified, the verifier fails closed (or downgrades readings to `diagnostic_only`) and must never advance the ratchet<br/>• **`ABBA` same-parent paired runner:** auto-enabled when dual baseline probes show measurement noise variance `> 1%` (e.g., wall-clock latency/throughput), while deterministic metrics keep single-run speed<br/>• **`L4` self-calibrated plateau counterfactual branching (`evaluateTrajectoryPlateau`):** silent during healthy slope (`No-Harm Gate`), guiding repeat `paired_abba` de-noising when micro-gains fall inside the empirical noise floor and activating 5-tuple quiescent branching with dead-end exclusions and remaining-budget feasibility checks only after noise-cleared self-calibrated step decay or marginal Token-ROI collapse (honoring optional `theoretical_bound` remaining-gap relief) | Avoids double-run benchmark tax and branching overhead on routine tasks while automatically arming anti-overfitting, noise cancellation, and cross-family search on hard optimization plateaus. |
 | **3. `Explicit Opt-In / Owner-Gated`**<br/>*(Human-approved or pluggable heavy capabilities)* | • Gate relaxation or primary metric redefinition (mandatory `Owner Gate`)<br/>• Heavy isolated or remote-compute `WorkspaceProvider`s (local unprivileged Git worktrees remain first-class `L0/L1` by default; Docker `--network none` zero-egress qualification, locked-clock remote GPU queues, or cluster runners are opt-in plugins)<br/>• Heavy formal-proof leaves (`Lean 4 / TLA+ / Quint`) and independent dual-session `Verifier-Critic` seats | Keeps high-authority exam changes under human control and keeps heavy IaaS/formal toolchains decoupled from core startup. |
 
@@ -809,7 +816,7 @@ quality and intervention retain their dedicated RFC owners.
 - **Cross-machine release invariant consolidation:** Executable release checks across File and SQLite backends (`tests/control_plane/test_verify_tree_release_invariants.py`) are consolidated alongside existing Lean 4 proofs (`regression/`) and bounded host-lease/turn-recovery models (`tests/models/`); see [the VerifyTree consolidation checkpoint ledger](ledger/verify-tree-v0/2026-12-05-v2-4-2-consolidation-checkpoint.md) for exact baselines and retained M2/M3 open items.
 - **Multi-agent replan liveness and execution readiness:** Presentation-budget-independent deferred-resume fairness, peer-lane isolation for unclaimed cross-peer blocked successors, the Vision ACK anti-spin vs. liveness rewrite contract, and executor plan-entitlement readiness are pinned in [the multi-agent replan liveness VerifyTree checkpoint](ledger/verify-tree-v0/2026-12-06-multi-agent-replan-liveness-verify-tree.md) and enforced on real File + SQLite backends in `tests/control_plane/test_verify_tree_release_invariants.py`.
 - **Steward token efficiency and context continuity (`S1`–`S6`):** Lossless multi-section private-capture offload, commit-after-completion semantic delta delivery with cascade-rollover re-framing, source binding (`manager_input_matches`), `not_read` authority honesty, primed boilerplate elimination without Turn-1 clause loss, and behavior-gated token-efficiency ratchets are pinned in [the Steward token efficiency VerifyTree checkpoint](ledger/verify-tree-v0/2026-12-06-steward-token-efficiency-verify-tree.md); public L0/L1 context-delivery checks run in `loopx`, while deep L2 Steward suites live in the external private pack (`loopx-core-deep` in `loopx-project/loopx-verify-trees`).
-- **Unified TypeScript VerifyTree spine, anti-drift guard, and `externalPackBindings` public/private split:** The executable TypeScript spine and mechanical anti-drift guard (`loopx/control_plane/verify_tree/`, `examples/control_plane/verify-tree-drift-smoke.py`) encoding `J01`–`J10`, `B01`–`B02`, `SYS-1`–`SYS-8`, `S1`–`S6`, the 7 public L0/L1 suites, BYOC vertical RSI `DomainVerifyTreePack` schemas, `externalPackBindings` (`loopx-core-deep` in `loopx-project/loopx-verify-trees` with `LOOPX_PRIVATE_VERIFY_TREES_DIR` unmounted `skipped_unmounted_public_contributor` vs. mounted checkout/manifest/suite validation and optional pinned-revision/SHA-256 enforcement, zero Git submodules), and `qualified_on_main` vs. `candidate_in_review` vs. `planned_gap` boundaries are recorded in [the unified TypeScript tree and domain-pack checkpoint](ledger/verify-tree-v0/2026-12-06-unified-ts-tree-and-domain-pack-architecture.md).
+- **Unified TypeScript VerifyTree spine, anti-drift guard, and `externalPackBindings` public/private split:** The executable TypeScript spine and mechanical anti-drift guard (`loopx/control_plane/verify_tree/`, `examples/control_plane/verify-tree-drift-smoke.py`) encoding `J01`–`J10`, `B01`–`B02`, `SYS-1`–`SYS-9`, `S1`–`S6`, the 7 public L0/L1 suites, BYOC vertical RSI `DomainVerifyTreePack` schemas, `externalPackBindings` (`loopx-core-deep` in `loopx-project/loopx-verify-trees` with `LOOPX_PRIVATE_VERIFY_TREES_DIR` unmounted `skipped_unmounted_public_contributor` vs. mounted checkout/manifest/suite validation and optional pinned-revision/SHA-256 enforcement, zero Git submodules), and `qualified_on_main` vs. `candidate_in_review` vs. `planned_gap` boundaries are recorded in [the unified TypeScript tree and domain-pack checkpoint](ledger/verify-tree-v0/2026-12-06-unified-ts-tree-and-domain-pack-architecture.md).
 
 ## 12. Open decisions
 

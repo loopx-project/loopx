@@ -3966,6 +3966,8 @@ export const zh = {
   'loopx.accept.tree.runTree': '运行验收校验',
   'loopx.accept.tree.runPack': '运行此包',
   'loopx.accept.tree.treeRan': '已执行 AcceptanceTree 验收叶子并更新回执。',
+  'loopx.accept.tree.bootstrapTree': '初始化验收树',
+  'loopx.accept.tree.treeBootstrapped': '已初始化零正则 AcceptanceTree 骨架。',
   'loopx.accept.tree.guidanceM1': (gates: string) => `M1 前置门禁拦截 · 请先修复失败门禁（${gates}），恢复前指标读数不推进棘轮。`,
   'loopx.accept.tree.guidanceL4': (ref: string) => `L4 自校准平台停滞 · 建议从最佳已验证检查点 ${ref} 开展跨族架构分叉。`,
   'loopx.accept.tree.guidanceL4Probe': (ref: string) => `L4 自校准平台停滞 · 建议先从最佳已验证检查点 ${ref} 执行可逆机制探针，确认有效后再切换架构。`,
@@ -4108,6 +4110,7 @@ export const zh = {
   'loopx.goal.status.state_incomplete': '状态记录不完整',
   'loopx.goal.status.state_projection_gap': '状态记录有缺口',
   'loopx.goal.status.run_artifact_missing': '运行产物缺失',
+  'loopx.goal.status.side_effect_free_turn_archived': '无副作用回合已归档',
   'loopx.goal.status.unknown': '状态未知',
   // wb-sessions
   'sessions.sourceApp': (agent: string) => `${agent} app`,

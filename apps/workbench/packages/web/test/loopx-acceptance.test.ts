@@ -4,6 +4,7 @@ import * as React from 'react';
 import { act, create, type ReactTestRenderer } from 'react-test-renderer';
 import { AcceptanceTreeAdaptiveCard, GoalAcceptance, UnifiedVerifyTreeExplorer } from '../src/components/GoalAcceptance.js';
 import { GoalDetails } from '../src/components/GoalDetails.js';
+import { t } from '../src/i18n/index.js';
 import { criterionStates, displayStatus, parseContract, parseMountedVerifyTree, parseObservation, pickPreparedPlan, resolveAcceptanceTreeView, type Checks } from '../src/loopx/acceptance.js';
 import type { LoopxGoal } from '../src/loopx/status.js';
 
@@ -2185,5 +2186,158 @@ test('UnifiedVerifyTreeExplorer keys suite rows by relative path and removes del
     assert.ok(afterJson.includes('bbbb22222222'));
   } finally {
     await act(async () => renderer?.unmount());
+  }
+});
+
+test('External CLI/host-driven unbound Goal renders Overview AcceptanceTree fallback, localized side_effect_free_turn_archived status, and authenticated local-owner actions', async () => {
+  const saved = globalThis.fetch;
+  const posts: Array<Record<string, unknown>> = [];
+  let renderer: ReactTestRenderer | undefined;
+  let currentContract: Record<string, unknown> = {};
+  globalThis.fetch = async (input, init) => {
+    const url = String(input);
+    if (url.includes('status.json')) {
+      const gid = url.includes('g-legacy') ? 'g-legacy' : 'g-external';
+      return Response.json({
+        goal_filter: gid,
+        attention_queue: {
+          items: [{
+            goal_id: gid,
+            status: 'side_effect_free_turn_archived',
+            user_todos: { items: [], total_count: 0, open_count: 0, done_count: 0 },
+            agent_todos: { items: [], total_count: 2, open_count: 1, done_count: 1 },
+          }],
+        },
+      });
+    }
+    if (init?.method === 'POST' && url.includes('goal-acceptance')) {
+      const body = JSON.parse(String(init.body)) as Record<string, unknown>;
+      posts.push(body);
+      if (body.action === 'bootstrap-tree') {
+        currentContract = { acceptance_tree: { ...rawQuantitativeTree, metrics: [], pending_owner_gate: null, capability_profile: { ...rawQuantitativeTree.capability_profile, first_screen_mode: 'compact_gates' } } };
+      } else if (body.action === 'resolve-tree-gate') {
+        currentContract = { acceptance_tree: { ...rawQuantitativeTree, revision: 5, pending_owner_gate: null } };
+      }
+      return Response.json({
+        ok: true,
+        goal_id: String(body.goal_id),
+        provider_revision: 'rev-ext-2',
+        goal_acceptance_contract: currentContract,
+      });
+    }
+    if (url.includes('goal-acceptance')) {
+      return Response.json({
+        ok: true,
+        goal_id: url.includes('g-legacy') ? 'g-legacy' : 'g-external',
+        provider_revision: 'rev-ext-1',
+        goal_acceptance_contract: currentContract,
+      });
+    }
+    if (url.includes('/api/actions')) return Response.json({ proposals: [] });
+    return Response.json({ ok: true, items: [], total: 0, next_cursor: null });
+  };
+
+  try {
+    const legacyGoal: LoopxGoal = {
+      goalId: 'g-legacy',
+      title: 'Legacy Goal Without Tree',
+      status: 'side_effect_free_turn_archived',
+      activationState: 'active',
+      objective: 'Keep legacy Goal overview zero-intrusion',
+      parentId: null,
+      agents: ['codex'],
+      lifecyclePhase: null,
+      updatedAt: null,
+    };
+
+    // 1. Legacy external Goal with empty contract ({}) stays zero-intrusion on Overview while localizing statusWord
+    await act(async () => {
+      renderer = create(React.createElement(GoalDetails, {
+        token: 'tok',
+        goalId: 'g-legacy',
+        goal: legacyGoal,
+        threads: [],
+        directReader: true,
+        section: 'overview',
+        onBrowseFiles() {},
+      }));
+      await tick();
+      await tick();
+    });
+    const legacyJson = JSON.stringify(renderer!.toJSON());
+    assert.ok(legacyJson.includes(t('loopx.goal.status.side_effect_free_turn_archived')));
+    assert.equal(legacyJson.includes('side effect free turn archived'), false);
+    assert.equal(renderer!.root.findAllByProps({ 'data-testid': 'acceptance-tree-card' }).length, 0);
+
+    // 2. Authenticated local owner on unbound GoalAcceptance can 1-click initialize AcceptanceTree
+    await act(async () => {
+      renderer!.update(React.createElement(GoalDetails, {
+        token: 'tok',
+        goalId: 'g-legacy',
+        goal: legacyGoal,
+        threads: [],
+        directReader: true,
+        section: 'acceptance',
+        onBrowseFiles() {},
+      }));
+      await tick();
+      await tick();
+    });
+    const bootBtn = renderer!.root.findByProps({ 'data-testid': 'bootstrap-acceptance-tree-btn' });
+    await act(async () => {
+      bootBtn.props.onClick();
+      await tick();
+      await tick();
+    });
+    assert.equal(posts.length, 1);
+    assert.equal(posts[0]!.action, 'bootstrap-tree');
+    assert.equal(renderer!.root.findAllByProps({ 'data-testid': 'acceptance-tree-card' }).length, 1);
+
+    // 3. External CLI-driven Goal with AcceptanceTree renders climbing_curve & writable Owner Gate directly on Overview
+    await act(async () => renderer!.unmount());
+    currentContract = {
+      acceptance_tree: {
+        ...rawQuantitativeTree,
+        gates: rawQuantitativeTree.gates.map((g, idx) =>
+          idx === 0 ? { ...g, check_argv: ['pytest', '-q'] } : g,
+        ),
+      },
+    };
+    const extGoal: LoopxGoal = {
+      ...legacyGoal,
+      goalId: 'g-external',
+      title: 'External CLI Retrieval Goal',
+      objective: 'Maximize multi-hop recall under P99 <= 15ms and RSS <= 256MB',
+    };
+    await act(async () => {
+      renderer = create(React.createElement(GoalDetails, {
+        token: 'tok',
+        goalId: 'g-external',
+        goal: extGoal,
+        threads: [],
+        directReader: true,
+        section: 'overview',
+        onBrowseFiles() {},
+      }));
+      await tick();
+      await tick();
+    });
+    const extCard = renderer!.root.findByProps({ 'data-testid': 'acceptance-tree-card' });
+    assert.equal(extCard.props['data-first-screen-mode'], 'climbing_curve');
+    assert.equal(renderer!.root.findAllByType('svg').some(n => n.props.className === 'acceptance-tree-curve'), true);
+    assert.equal(renderer!.root.findAllByProps({ 'data-testid': 'run-acceptance-tree-btn' }).length, 1);
+    const gateCard = renderer!.root.findByProps({ 'data-testid': 'acceptance-owner-gate' });
+    const gateButtons = gateCard.findAllByType('button');
+    assert.equal(gateButtons.length, 3);
+    await act(async () => {
+      gateButtons[0]!.props.onClick();
+      await tick();
+      await tick();
+    });
+    assert.equal(posts.at(-1)!.action, 'resolve-tree-gate');
+    assert.deepEqual(posts.at(-1)!.document, { decision: 'reject' });
+  } finally {
+    await act(async () => renderer?.unmount());
+    globalThis.fetch = saved;
   }
 });
