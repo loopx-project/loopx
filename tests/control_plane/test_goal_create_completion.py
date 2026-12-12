@@ -426,7 +426,10 @@ def test_ordinary_goal_replans_after_first_todo_and_delivers_the_missing_section
         assert result.returncode == 0, result.stdout + result.stderr
         return json.loads(read_cli_context_for_oracle(result.stdout)[0])
 
-    review = read_action(decision["replan_action_packet"]["review"])
+    # The full captured decision can carry the inline packet. Read its staged CLI view.
+    from loopx.control_plane.quota.turn_envelope import project_captured_replan_cli_view
+    entry = project_captured_replan_cli_view(decision)
+    review = read_action(entry["replan_action_packet"]["review"])
     writeback = read_action(review["next"]["writeback"])
     stride = {**writeback["stride_control"]["minimal_example"],
         "basis": "unexplained_gap", "action": "verify", "axes": {

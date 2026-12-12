@@ -508,14 +508,19 @@ def test_oar_chat_adapter_steer_turn_surfaces_rejection_fail_closed(tmp_path: Pa
         adapter.close_session()
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-def test_managed_session_turn_executes_and_commits_on_oar_agy_cli(
-    steward, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str,
+@pytest.mark.parametrize("provider,endpoint,runtime_id", [
+    ("file", "agy-cli", "antigravity"), ("sqlite", "agy-cli", "antigravity"),
+    ("sqlite", "pi", "pi"), ("sqlite", "opencode", "opencode"),
+])
+def test_managed_session_turn_executes_and_commits_on_oar(
+    steward, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str, endpoint: str, runtime_id: str,
 ) -> None:
+    from loopx.configure_goal import configure_goal
+    from loopx.cli_commands import turn as turn_command
     from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime
 
     isolate_sqlite_runtime(tmp_path, monkeypatch)
-    _install_fake_cli(tmp_path, "agy", monkeypatch)
+    _install_fake_cli(tmp_path, "agy" if endpoint == "agy-cli" else endpoint, monkeypatch)
     sid, managed = original(steward)
     storage(steward[1], provider)
     binding = steward[4]
@@ -543,20 +548,20 @@ def test_managed_session_turn_executes_and_commits_on_oar_agy_cli(
         "summary": "Observed the source.", "next_action": "Validate it.",
     }
     fake_client = _FakeOarClient(responses=[
-        "Initial chat ok.", json.dumps(observation_result), json.dumps(candidate),
+        "Initial chat ok.", json.dumps(observation_result), json.dumps(candidate), json.dumps(observation_result),
     ])
     monkeypatch.setattr("loopx.chat.oar_chat_adapter.default_oar_client", lambda: fake_client)
 
     session, _ = runtime.open_session(
         goal_id=actor["goal_id"],
-        agent_id="agy-cli",
+        agent_id=endpoint,
         work_dir=workspace,
         objective="Execute Goal work via OAR Antigravity",
         channel_id=f"goal.{actor['goal_id']}",
         mode="new",
         managed_agent_id=actor["agent_id"],
     )
-    assert session["agent_id"] == "agy-cli"
+    assert session["agent_id"] == endpoint
     assert session["adapter_kind"] == "oar_runtime"
 
     # Initial interactive turn works on the same managed OAR session.
@@ -624,6 +629,7 @@ def test_managed_session_turn_executes_and_commits_on_oar_agy_cli(
     assert started_events
     disclosed = started_events[-1]["payload"]["sandbox_policy"]
     assert disclosed["type"] == "unrestricted_explicit"
+    assert disclosed["oarRuntimeId"] == runtime_id
     assert disclosed["sandboxEnforced"] is False
     assert disclosed["readOnlyEnforced"] is False
 
@@ -638,6 +644,24 @@ def test_managed_session_turn_executes_and_commits_on_oar_agy_cli(
     )
     assert replay_created is False
     assert len(fake_client.prompts) == prompt_count_before + 2
+
+    # The next admission is governance-only and must retain the same OAR runtime.
+    assert configure_goal(registry_path=runtime.registry_path, goal_id=actor["goal_id"],
+                          execution_replan_after_turns=1, execute=True)["ok"]
+    cli(runtime, "todo", "add", "--goal-id", actor["goal_id"], "--role", "agent",
+        "--text", "Check another source.", "--action-kind", "validate", "--claimed-by", actor["agent_id"], "--execute")
+    handle = turn_command.handle_turn_command
+    routes = []
+    def record_route(args, **kwargs):
+        routes.append((args.host, args.oar_runtime))
+        return handle(args, **kwargs)
+    monkeypatch.setattr(turn_command, "handle_turn_command", record_route)
+    review, _ = service.submit(session["session_id"], agent_id=actor["agent_id"], operation_id="oar-review")
+    done = finish(runtime, review)
+    assert done["status"] == "completed", done.get("error")
+    assert done["response"]["native_loopx"]["result_kind"] == "wait"
+    assert "Steward governance replan context" in fake_client.prompts[-1]["input"]
+    assert routes == [("oar", runtime_id)]
 
 
 @pytest.mark.parametrize(
