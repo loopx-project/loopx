@@ -26,8 +26,10 @@ function run(command, args, cwd = repoRoot) {
       ...process.env,
       PATH: ["/opt/homebrew/bin", "/usr/local/bin", process.env.PATH].filter(Boolean).join(":"),
       // The Homebrew prepend can shadow the job-selected Node with an older
-      // image default, so pin the LoopX node probe to this smoke's Node.
-      LOOPX_NODE_BIN: process.execPath,
+      // image default, so default the LoopX node probe to this smoke's own
+      // Node. An explicit non-blank LOOPX_NODE_BIN stays authoritative and
+      // passes through untouched to the probe's fail-closed semantics.
+      LOOPX_NODE_BIN: process.env.LOOPX_NODE_BIN?.trim() ? process.env.LOOPX_NODE_BIN : process.execPath,
     },
     stdio: ["ignore", "pipe", "pipe"],
   });
