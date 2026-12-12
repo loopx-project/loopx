@@ -170,3 +170,62 @@ test('a long cadence is never labeled stalled while an unavailable checkout gets
     { text: tr('loopx.handoff.retainedWait'), retry: false });
   assert.equal(continuationNotice(undefined, now), null);
 });
+
+test('the managed reader keeps the receiver status and its actions together outside the scrolling messages', async t => {
+  const { ManagedConversation } = await import('../src/components/OriginalConversations');
+  const { t: tr, formatDateTime, localeTag } = await import('../src/i18n');
+  const prior = Object.getOwnPropertyDescriptor(globalThis, 'React');
+  Object.assign(globalThis, { React });
+  t.after(() => {
+    if (prior) Object.defineProperty(globalThis, 'React', prior);
+    else Reflect.deleteProperty(globalThis, 'React');
+  });
+  const nextAt = Date.now() + 720 * 60_000;
+  let enabled = true;
+  const messages = Array.from({ length: 32 }, (_, i) => ({
+    role: 'agent', message_id: String(i), text: 'Delivery ' + i, created_at: new Date().toISOString(),
+  }));
+  t.mock.method(globalThis, 'fetch', async (path: string, init: RequestInit) => {
+    if (init.method === 'POST') {
+      assert.equal(path, '/api/loopx/api/chat/sessions/received/native-turn');
+      enabled = JSON.parse(String(init.body)).continue_goal;
+      return Response.json({ ok: true, continue_goal: enabled });
+    }
+    assert.equal(init.method ?? 'GET', 'GET');
+    if (path === '/api/loopx/agent-handoff/external') return Response.json({
+      handoff, cadence: { minIntervalMinutes: 720, eligibleNow: false, nextEligibleAtMs: nextAt - 60_000 },
+    });
+    if (path.includes('/native-turn?')) return Response.json({
+      ok: true, session_id: 'received', managed_agent_id: 'editor', available: true, continue_goal: enabled,
+      continuation: { state: 'scheduled', next_eligible_at_ms: nextAt, checked_at_ms: Date.now() },
+    });
+    if (path.endsWith('?goal_id=book&managed_agent_id=editor')) return Response.json({
+      ok: true, schema_version: 'loopx_chat_session_list_v1', goal_id: 'book', managed_agent_id: 'editor',
+      goal_instance_id: 'edition', sessions: [session],
+    });
+    assert.equal(path, '/api/loopx/api/chat/sessions/received');
+    return Response.json({ ok: true, session, schema_version: 'loopx_chat_store_v1', messages });
+  });
+  let ui!: ReactTestRenderer;
+  await act(async () => {
+    ui = create(React.createElement(ManagedConversation, {
+      handoff, threadId: 'external', active: true, token: 'test', onSource() {},
+    }));
+  });
+  t.after(async () => { await act(async () => ui.unmount()); });
+  const bar = ui.root.findByProps({ role: 'group', 'aria-label': tr('loopx.handoff.managed') });
+  assert.ok(bar.findAllByType('button').some(item => item.children.includes(tr('loopx.attached.source'))));
+  assert.equal(bar.findByProps({ role: 'switch' }).props['aria-checked'], true);
+  assert.ok(bar.findByProps({ 'data-managed-advance': 'true' }));
+  assert.equal(bar.findAllByType('ol').length, 0);
+  assert.equal(ui.root.findByProps({ className: 'original-messages' }).findAllByType('li').length, 32);
+  const hours = new Intl.NumberFormat(localeTag(), { style: 'unit', unit: 'hour', unitDisplay: 'long' });
+  assert.equal(bar.findByProps({ className: 'agent-handoff-cadence' }).children.join(''), tr('loopx.handoff.minimum', hours.format(12)));
+  const schedule = () => bar.findByProps({ role: 'status' }).findByType('span').children.join('');
+  assert.equal(schedule(), tr('loopx.handoff.earliest', formatDateTime(nextAt)));
+  // Older Core responses can omit the preparation flag. A fresh check still follows re-enabling.
+  await act(async () => { bar.findByProps({ role: 'switch' }).props.onClick(); });
+  assert.equal(bar.findAllByProps({ role: 'status' }).length, 0);
+  await act(async () => { bar.findByProps({ role: 'switch' }).props.onClick(); });
+  assert.equal(schedule(), tr('loopx.handoff.earliest', formatDateTime(nextAt)));
+});
