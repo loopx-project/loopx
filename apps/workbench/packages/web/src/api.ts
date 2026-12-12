@@ -1973,9 +1973,9 @@ const isRecord = (value: unknown): value is Record<string, unknown> => typeof va
  * an empty loop.
  */
 function answeredLoop(raw: unknown): StitchLoop {
-  if (isRecord(raw) && raw.ok === false) throw new ApiError('the hub refused the Stitch Loop request', raw, 502);
+  if (isRecord(raw) && raw.ok === false) throw new ApiError('the hub refused the loop request', raw, 502);
   const loop = parseStitchLoop(isRecord(raw) ? raw.loop : raw);
-  if (!loop) throw new ApiError('the hub did not send a Stitch Loop', {}, 502);
+  if (!loop) throw new ApiError('the hub did not send a loop', {}, 502);
   return loop;
 }
 
