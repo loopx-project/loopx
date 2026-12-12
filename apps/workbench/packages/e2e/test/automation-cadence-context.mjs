@@ -58,6 +58,34 @@ try {
         }
         const before = await posts();
         if (writable.length) {
+          // Keep the same mounted editor: collapse/reopen cannot release the request lock early,
+          // and a completed stale selection must release busy without replaying navigation.
+          let releaseSelection, selectionReached;
+          const selectionHeld = new Promise(resolve => { releaseSelection = resolve; });
+          const selectionArrived = new Promise(resolve => { selectionReached = resolve; });
+          const selectionPath = `/api/threads/${writable[0].id}`;
+          await page.route(`**${selectionPath}`, async route => {
+            const response = await route.fetch(); assert.equal(response.status(), 200);
+            selectionReached(); await selectionHeld; await route.fulfill({ response });
+          }, { times: 1 });
+          const samePanel = await panel.elementHandle();
+          await open.click(); await selectionArrived;
+          await summary.click(); await page.waitForFunction(() => !document.querySelector('.goal-cadence').open);
+          await summary.click(); await page.waitForFunction(() => document.querySelector('.goal-cadence').open);
+          const reload = panel.getByRole('button', { name: '重新读取', exact: true });
+          assert.equal(await reload.isDisabled(), true, 'pending selection still owns the request slot');
+          const selectionFinished = page.waitForEvent('requestfinished', request => new URL(request.url()).pathname === selectionPath);
+          releaseSelection(); await selectionFinished;
+          // Rendering turns, not an arbitrary response delay: the network request has finished.
+          await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+          assert.ok(await samePanel.evaluate(node => node === document.querySelector('.goal-cadence')), 'same component DOM survives reopen');
+          assert.equal(await panel.getAttribute('data-context-thread'), '', 'stale selection did not navigate');
+          assert.equal(await posts(), before, 'collapse/reopen never previews or writes');
+          await ready();
+          await panel.getByText('先重新读取当前机器状态，再编辑。', { exact: true }).waitFor();
+          assert.equal(await field.count(), 0, 'reopen requires an explicit fresh read');
+          await reload.click(); await ready();
+          assert.equal(await open.count(), writable.length);
           // A transient daemon read failure leaves this Goal link read-only, with no preview/write.
           await page.route(`**/api/threads/${writable[0].id}`, route => route.fulfill({ status: 503, json: { error: 'Synthetic binding unavailable' } }), { times: 1 });
           await open.click(); await panel.getByRole('alert').waitFor(); assert.equal(await field.count(), 0);

@@ -122,6 +122,33 @@ try {
         await page.emulateMedia({ colorScheme }); await shot(colorScheme);
         assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), 'no horizontal overflow');
       }
+      // An applied write with a held response retains its slot across collapse/reopen.
+      // Closing the UI is not cancellation and may neither repeat POST nor claim success.
+      const pendingValue = width === 1280 ? '81' : '82';
+      await input.fill(pendingValue); await preview.click(); await confirm.waitFor();
+      let releaseWrite, writeReached;
+      const writeHeld = new Promise(resolve => { releaseWrite = resolve; });
+      const writeArrived = new Promise(resolve => { writeReached = resolve; });
+      await page.route('**/automation-cadence/apply', async route => {
+        const res = await route.fetch(); assert.equal(res.status(), 200);
+        writeReached(); await writeHeld; await route.fulfill({ response: res });
+      }, { times: 1 });
+      const beforePendingWrite = await writes();
+      await confirm.click(); await writeArrived;
+      assert.equal((await inspect()).cadence.min_interval_minutes, Number(pendingValue), 'write has already committed');
+      for (let i = 0; i < 2; i++) {
+        await summary.click(); await page.waitForFunction(() => !document.querySelector('.goal-cadence').open);
+        await summary.click(); await page.waitForFunction(() => document.querySelector('.goal-cadence').open);
+        assert.equal(await reload.isDisabled(), true, 'reopen cannot take the outstanding write slot');
+        assert.equal(await confirm.count(), 0);
+      }
+      const writeFinished = page.waitForEvent('requestfinished', request => request.url().endsWith('/automation-cadence/apply'));
+      releaseWrite(); await writeFinished;
+      await panel.getByText('先重新读取当前机器状态，再编辑。', {exact:true}).waitFor();
+      assert.equal(await writes(), beforePendingWrite + 1);
+      assert.equal(await panel.getByText('间隔已保存并从同一机器核对。', {exact:true}).count(), 0);
+      await reload.click(); await input.waitFor(); assert.equal(await input.inputValue(), pendingValue);
+      assert.equal(await writes(), beforePendingWrite + 1, 'recovery only reads the committed result');
       assert.ok(editorPosts.every(path => /\/automation-cadence\/(preview|apply)$/.test(path)), JSON.stringify(editorPosts));
       permission = 'read_only'; editing = false;
       await page.reload(); await page.locator('.sidebar-inner').waitFor({state:'attached'});

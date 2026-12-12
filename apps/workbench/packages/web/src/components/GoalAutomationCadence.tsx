@@ -25,10 +25,17 @@ function Editor({ token, goalId, api, threadId, threads = [], onOpenThread, host
   const [saved, setSaved] = useState(false);
   const [uncertain, setUncertain] = useState(false);
   const generation = useRef(0);
-  const running = useRef(false);
+  const running = useRef<number | null>(null);
   const field = useRef<HTMLInputElement>(null);
   useEffect(() => () => { generation.current++; }, []);
   const active = (id: number) => generation.current === id && getLoopxHostId() === hostId;
+  // Visibility generations reject stale results; only the request owner releases its slot.
+  // Reopening must wait for that owner, including an already submitted write.
+  const release = (id: number) => {
+    if (running.current !== id) return;
+    running.current = null;
+    setBusy(false);
+  };
   const accept = (next: GoalCadence) => { setRead(next); setValue(String(next.minutes ?? 0)); setReduction(false); setPlan(null); };
   const verifyContext = async (id: string) => {
     if (!api || api.host !== hostId) throw new Error(t('loopx.cadence.contextUnavailable'));
@@ -39,15 +46,15 @@ function Editor({ token, goalId, api, threadId, threads = [], onOpenThread, host
   const openContext = async (thread: Thread) => {
     if (running.current || !onOpenThread) return;
     const id = ++generation.current;
-    running.current = true; setBusy(true); setError(null);
+    running.current = id; setBusy(true); setError(null);
     try { const fresh = await verifyContext(thread.id); if (active(id)) onOpenThread(fresh); }
     catch (e) { if (active(id)) setError(e instanceof Error ? e.message : String(e)); }
-    finally { running.current = false; if (active(id)) setBusy(false); }
+    finally { release(id); }
   };
   const load = async () => {
     if (running.current) { setBusy(true); return; }
     const id = ++generation.current;
-    running.current = true; setBusy(true); setError(null); setUncertain(false); setWritable(false); setRead(null); setPlan(null); setSaved(false);
+    running.current = id; setBusy(true); setError(null); setUncertain(false); setWritable(false); setRead(null); setPlan(null); setSaved(false);
     try {
       const next = await readGoalCadence(token, goalId, hostId);
       if (active(id)) accept(next);
@@ -57,7 +64,7 @@ function Editor({ token, goalId, api, threadId, threads = [], onOpenThread, host
       }
     }
     catch (e) { if (active(id)) setError(e instanceof Error ? e.message : String(e)); }
-    finally { running.current = false; setBusy(false); }
+    finally { release(id); }
   };
   const minutes = /^\d+$/.test(value) ? Number(value) : NaN;
   const reducing = read !== null && minutes < (read.minutes ?? 0);
@@ -65,7 +72,7 @@ function Editor({ token, goalId, api, threadId, threads = [], onOpenThread, host
   const act = async (apply: boolean) => {
     if (running.current || !writable || !read || !valid || (apply ? !plan : !!plan)) return;
     const id = ++generation.current;
-    running.current = true; setBusy(true); setError(null); setSaved(false);
+    running.current = id; setBusy(true); setError(null); setSaved(false);
     let submitted = false;
     try {
       if (!threadId) return;
@@ -81,7 +88,7 @@ function Editor({ token, goalId, api, threadId, threads = [], onOpenThread, host
       }
     } catch (e) {
       if (active(id)) { setUncertain(submitted); setWritable(false); setPlan(null); setRead(null); setError(e instanceof Error ? e.message : String(e)); }
-    } finally { running.current = false; setBusy(false); }
+    } finally { release(id); }
   };
   return <details data-context-thread={threadId ?? ''} className="goal-cadence report-schedule" open={open} onToggle={event => {
     if (event.currentTarget.open === open) return;
