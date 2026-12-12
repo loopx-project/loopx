@@ -28,7 +28,7 @@ try {
         if (editing && request.method() === 'POST' && request.url().includes('/loopx/api/')) editorPosts.push(new URL(request.url()).pathname);
       });
       // Only the conversation binding projection is synthetic. All cadence IO crosses real Core.
-      await page.route('**/*threads*', async route => {
+      await page.route(/\/threads(?:\/[^/?]+)?(?:\?.*)?$/, async route => {
         const url = new URL(route.request().url()); url.pathname = url.pathname.replace(/^\/api\/hosts\/[^/]+\/proxy/, '/api');
         if (route.request().method() !== 'GET' || !/^\/api\/threads(?:\/[^/]+)?$/.test(url.pathname)) return route.continue();
         const res = await route.fetch(); if (!res.ok()) return route.fulfill({ response: res });
@@ -63,6 +63,9 @@ try {
         await page.screenshot({ path: join(process.env.LOOPX_CADENCE_SHOTS, `${name}-${width}.png`), animations: 'disabled' });
       };
       await shot('closed'); await summary.click();
+      await panel.getByRole('button', { name: '在「Synthetic cadence work」中编辑间隔', exact: true }).click();
+      await page.locator(`.goal-cadence[data-context-thread="${bound.id}"]`).waitFor();
+      await summary.click();
       const input = panel.getByLabel('最小间隔（分钟）', { exact: true }); await input.waitFor(); editing = true;
       const preview = panel.getByRole('button', { name: '预览更改', exact: true });
       const confirm = panel.getByRole('button', { name: '确认保存间隔', exact: true });
@@ -113,7 +116,7 @@ try {
         await input.fill('100'); await preview.click(); await confirm.waitFor();
         editing = false; await page.goto(`${hub.base}/#/steward`); await choose('本机'); assert.equal(await confirm.count(), 0);
         await choose('fixture-node'); await page.goto(`${hub.base}/#/steward?goal=${encodeURIComponent(goalId)}&section=governance`);
-        await summary.click(); await input.waitFor(); editing = true; assert.equal(await confirm.count(), 0); assert.equal(await input.inputValue(), '80');
+        await summary.click(); await panel.getByRole('button', { name: '在「Synthetic cadence work」中编辑间隔', exact: true }).click(); await page.locator(`.goal-cadence[data-context-thread="${bound.id}"]`).waitFor(); await summary.click(); await input.waitFor(); editing = true; assert.equal(await confirm.count(), 0); assert.equal(await input.inputValue(), '80');
       }
       for (const colorScheme of ['light', 'dark']) {
         await page.emulateMedia({ colorScheme }); await shot(colorScheme);

@@ -1,3 +1,4 @@
+import type { Thread } from '../api';
 import { getLoopxHostId, loopxApiPath } from './host-url';
 
 /** Goal-only projection of the existing quota owner. No scheduler or admission decisions here. */
@@ -57,4 +58,11 @@ export async function applyGoalCadence(token: string | undefined, plan: CadenceP
   const current = await readGoalCadence(token, plan.read.goalId, plan.read.hostId);
   if (current.revision !== applied.revision || current.minutes !== applied.minutes) throw new Error('Interval changed during readback. Reload before editing.');
   return current;
+}
+
+/** Only the daemon's existing binding, in the explicitly selected machine's list. */
+export function isWritableCadenceThread(thread: Thread | undefined, goalId: string): thread is Thread {
+  return !!thread && !thread.archivedAt && !thread.loopxInfo?.missing
+    && thread.loopx?.goalId === goalId
+    && (thread.loopx.permission === 'workspace_auto' || thread.loopx.permission === 'full_access');
 }

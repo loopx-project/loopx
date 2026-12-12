@@ -5158,6 +5158,8 @@ export const zh = {
   'loopx.cadence.saved': '间隔已保存并从同一机器核对。',
   'loopx.cadence.reloadRequired': '先重新读取当前机器状态，再编辑。',
   'loopx.cadence.writeUnknown': '写入结果尚未核验，可能已保存；不要重复提交。',
+  'loopx.cadence.openContext': (title: string) => `在「${title}」中编辑间隔`,
+  'loopx.cadence.contextUnavailable': '无法核验当前工作会话；请重新读取或选择已有可写会话。',
   'loopx.cadence.readOnly': '只读查看；需要已有可写工作会话才能编辑。',
 };
 

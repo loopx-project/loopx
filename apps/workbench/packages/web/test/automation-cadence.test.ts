@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { applyGoalCadence, parseGoalCadence, previewGoalCadence, readGoalCadence } from '../src/loopx/automation-cadence';
+import { isWritableCadenceThread, applyGoalCadence, parseGoalCadence, previewGoalCadence, readGoalCadence } from '../src/loopx/automation-cadence';
 import { setLoopxHostId } from '../src/loopx/host-url';
 const result = (minutes: number | null = null, revision = 0) => ({ ok: true, schema_version: 'chat_automation_cadence_v0', goal_id: 'g', agent_id: null, automation_id: null,
   configuration_revision: revision, min_interval_minutes: minutes ?? 0, enabled: (minutes ?? 0) > 0,
@@ -63,4 +63,18 @@ test('late selected-machine responses are rejected', async () => {
     globalThis.fetch = async () => { setLoopxHostId('next'); return Response.json(result()); };
     await assert.rejects(readGoalCadence(undefined, 'g', null), /machine changed/);
   } finally { globalThis.fetch = original; setLoopxHostId(null); }
+});
+
+test('cadence uses only an active existing same-Goal binding, independent of list order', () => {
+  const rw = { id: 'w', archivedAt: null, loopx: { goalId: 'g', permission: 'workspace_auto' } } as import('../src/api').Thread;
+  const ro = { ...rw, id: 'r', loopx: { ...rw.loopx!, permission: 'read_only' as const } };
+  for (const rows of [[ro, rw], [rw, ro]]) {
+    assert.deepEqual(rows.filter(row => isWritableCadenceThread(row, 'g')).map(row => row.id), ['w']);
+    assert.equal(isWritableCadenceThread(rows.find(row => row.id === 'r'), 'g'), false);
+  }
+  for (const row of [undefined, ro, { ...rw, archivedAt: '2026-12-12' }, { ...rw, loopxInfo: { missing: true } },
+    { ...rw, loopx: undefined }, { ...rw, loopx: { ...rw.loopx, goalId: 'other' } },
+    { ...rw, loopx: { ...rw.loopx, permission: 'unknown' } }]) {
+    assert.equal(isWritableCadenceThread(row as typeof rw, 'g'), false);
+  }
 });

@@ -20,8 +20,8 @@ steward = importlib.import_module("test_native_steward_private").steward
 configured_local_report = importlib.import_module("test_native_steward_reports").configured_local_report
 
 
-@pytest.mark.parametrize("remote", [False, True])
-def test_packaged_goal_cadence(steward, tmp_path, monkeypatch, remote):
+@pytest.mark.parametrize("remote,script", [(False, "automation-cadence.mjs"), (True, "automation-cadence.mjs"), (False, "automation-cadence-context.mjs")])
+def test_packaged_goal_cadence(steward, tmp_path, monkeypatch, remote, script):
     store, runtime, _, transport, *_ = steward
     session, _, _, _ = configured_local_report(steward, tmp_path, monkeypatch, start_date="2099-01-01", review_required=True)
     goal_id = session["goal_id"]
@@ -79,7 +79,7 @@ def test_packaged_goal_cadence(steward, tmp_path, monkeypatch, remote):
     manifest = tmp_path / "fixture.json"
     manifest.write_text(json.dumps({"origin": f"http://127.0.0.1:{server.server_port}", "goalId": goal_id, "remote": remote}))
     try:
-        run = subprocess.run(["node", "apps/workbench/packages/e2e/test/automation-cadence.mjs", str(manifest)], cwd=ROOT, capture_output=True, text=True, timeout=240)
+        run = subprocess.run(["node", f"apps/workbench/packages/e2e/test/{script}", str(manifest)], cwd=ROOT, capture_output=True, text=True, timeout=240)
         assert run.returncode == 0, run.stdout + run.stderr
         assert configuration_summary(load_goal_from_registry(runtime.registry_path, goal_id)) == report
         assert runtime.registry_path.read_bytes() == registry_before

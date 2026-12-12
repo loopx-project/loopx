@@ -5167,5 +5167,7 @@ export const en: Messages = {
   'loopx.cadence.saved': 'Interval saved and verified on the same machine.',
   'loopx.cadence.reloadRequired': 'Read the current machine state before editing.',
   'loopx.cadence.writeUnknown': 'Write outcome unverified; it may have been saved. Do not resubmit.',
+  'loopx.cadence.openContext': (title: string) => `Edit interval in “${title}”`,
+  'loopx.cadence.contextUnavailable': 'Cannot verify this work session. Reload or choose an existing writable session.',
   'loopx.cadence.readOnly': 'Read-only view. An existing writable work session is required to edit.',
 };

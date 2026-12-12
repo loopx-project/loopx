@@ -7,7 +7,11 @@
 
 这个入口对应 Workbench 路线图 F5 的 automation cadence。它只编辑已有 Core
 `quota.automation_cadence.manage` 所拥有的 Goal 级规则，不创建新的调度器、权限或记账来源。
-只有已有可写 Goal 会话的用户可以在此编辑；只读会话仍可查看。
+从 Goal 链接打开时先只读展示。选择「在〈会话名称〉中编辑间隔」后，才会导航到
+同一机器、同一 Goal 已存在的活跃可写会话。列表顺序不会选择编辑权限。
+从某个工作会话打开详情时，保留该会话上下文；只读会话不会因为另有可写会话而变成可编辑。
+归档、其他 Goal、不可用或无法核验的会话不提供编辑；不会创建会话或改变权限。
+预览与确认前重新读取选定绑定，读取失败时先重新核对，不发送预览或写入。
 
 ## 如何理解间隔
 
@@ -21,7 +25,7 @@
 键盘可在预览后向前 Tab 到确认；「继续编辑」返回输入框并保留数值。
 
 <!-- Current user guide images show the location and the explicit confirmation journey, not a capture index. -->
-![桌面：在所选 Goal 的治理页预览间隔，再明确确认](assets/goal-interval-desktop.png)
+![桌面：保留只读上下文，明确选择已有可写会话](assets/goal-interval-desktop.png)
 
 ![窄屏：同一确认流程无需横向滚动](assets/goal-interval-mobile.png)
 
@@ -56,5 +60,7 @@ LOOPX_USAGE_PING=0 uv run --extra test python -m pytest -q \
 
 打包场景在 1280 和 390 px 验证惰性读取、键盘预览与确认、缩短授权、明确零值、
 版本冲突、已落盘但响应丢失后的 GET 恢复、关闭后的迟到预览，以及所选 relay 的正常读写。
+额外用 daemon 持久化的合成绑定验证只读/可写两种排列、显式会话导航、只读上下文、
+归档与其他 Goal 排除、绑定读取失败与恢复；不依赖浏览器伪造这些绑定。
 报告配置、其他 Goal 和更严格的 Agent 规则在测试后独立读回保持不变。
 `LOOPX_CADENCE_SHOTS` 可将本次截图存到忽略的目录；图片使用合成数据，不能作为真实宿主启动或费用保证。

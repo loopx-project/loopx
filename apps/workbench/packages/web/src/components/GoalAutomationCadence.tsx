@@ -1,15 +1,20 @@
 import { useEffect, useRef, useState } from 'react';
+import type { Api, Thread } from '../api';
 import { t } from '../i18n';
 import { getLoopxHostId } from '../loopx/host-url';
-import { applyGoalCadence, previewGoalCadence, readGoalCadence, type CadencePreview, type GoalCadence } from '../loopx/automation-cadence';
+import { isWritableCadenceThread, applyGoalCadence, previewGoalCadence, readGoalCadence, type CadencePreview, type GoalCadence } from '../loopx/automation-cadence';
 
-type Props = { token?: string; goalId: string; writable: boolean; machineAvailable: boolean };
+export type CadenceContext = {
+  api?: Api; threadId?: string | null; threads?: Thread[]; onOpenThread?: (thread: Thread) => void;
+};
+type Props = CadenceContext & { token?: string; goalId: string; machineAvailable: boolean };
 export function GoalAutomationCadence(props: Props) {
   const hostId = getLoopxHostId();
   if (!props.machineAvailable) return <p role="status">{t('loopx.reportSchedule.machineUnavailable')}</p>;
-  return <Editor key={JSON.stringify([hostId, props.goalId, props.token, props.writable])} {...props} hostId={hostId} />;
+  return <Editor key={JSON.stringify([hostId, props.goalId, props.token, props.threadId, isWritableCadenceThread(props.threads?.find(thread => thread.id === props.threadId), props.goalId)])} {...props} hostId={hostId} />;
 }
-function Editor({ token, goalId, writable, hostId }: Props & { hostId: string | null }) {
+function Editor({ token, goalId, api, threadId, threads = [], onOpenThread, hostId }: Props & { hostId: string | null }) {
+  const [writable, setWritable] = useState(false);
   const [open, setOpen] = useState(false);
   const [read, setRead] = useState<GoalCadence | null>(null);
   const [value, setValue] = useState('');
@@ -25,11 +30,32 @@ function Editor({ token, goalId, writable, hostId }: Props & { hostId: string | 
   useEffect(() => () => { generation.current++; }, []);
   const active = (id: number) => generation.current === id && getLoopxHostId() === hostId;
   const accept = (next: GoalCadence) => { setRead(next); setValue(String(next.minutes ?? 0)); setReduction(false); setPlan(null); };
+  const verifyContext = async (id: string) => {
+    if (!api || api.host !== hostId) throw new Error(t('loopx.cadence.contextUnavailable'));
+    const thread = await api.thread(id);
+    if (thread.id !== id || !isWritableCadenceThread(thread, goalId)) throw new Error(t('loopx.cadence.contextUnavailable'));
+    return thread;
+  };
+  const openContext = async (thread: Thread) => {
+    if (running.current || !onOpenThread) return;
+    const id = ++generation.current;
+    running.current = true; setBusy(true); setError(null);
+    try { const fresh = await verifyContext(thread.id); if (active(id)) onOpenThread(fresh); }
+    catch (e) { if (active(id)) setError(e instanceof Error ? e.message : String(e)); }
+    finally { running.current = false; if (active(id)) setBusy(false); }
+  };
   const load = async () => {
     if (running.current) { setBusy(true); return; }
     const id = ++generation.current;
-    running.current = true; setBusy(true); setError(null); setUncertain(false); setRead(null); setPlan(null); setSaved(false);
-    try { const next = await readGoalCadence(token, goalId, hostId); if (active(id)) accept(next); }
+    running.current = true; setBusy(true); setError(null); setUncertain(false); setWritable(false); setRead(null); setPlan(null); setSaved(false);
+    try {
+      const next = await readGoalCadence(token, goalId, hostId);
+      if (active(id)) accept(next);
+      if (threadId && isWritableCadenceThread(threads.find(thread => thread.id === threadId), goalId)) {
+        await verifyContext(threadId);
+        if (active(id)) setWritable(true);
+      }
+    }
     catch (e) { if (active(id)) setError(e instanceof Error ? e.message : String(e)); }
     finally { running.current = false; setBusy(false); }
   };
@@ -40,8 +66,13 @@ function Editor({ token, goalId, writable, hostId }: Props & { hostId: string | 
     if (running.current || !writable || !read || !valid || (apply ? !plan : !!plan)) return;
     const id = ++generation.current;
     running.current = true; setBusy(true); setError(null); setSaved(false);
+    let submitted = false;
     try {
+      if (!threadId) return;
+      await verifyContext(threadId);
+      if (!active(id)) return;
       if (apply && plan) {
+        submitted = true;
         const current = await applyGoalCadence(token, plan);
         if (active(id)) { accept(current); setSaved(true); }
       } else {
@@ -49,10 +80,10 @@ function Editor({ token, goalId, writable, hostId }: Props & { hostId: string | 
         if (active(id)) setPlan(next);
       }
     } catch (e) {
-      if (active(id)) { setUncertain(apply); setPlan(null); setRead(null); setError(e instanceof Error ? e.message : String(e)); }
+      if (active(id)) { setUncertain(submitted); setWritable(false); setPlan(null); setRead(null); setError(e instanceof Error ? e.message : String(e)); }
     } finally { running.current = false; setBusy(false); }
   };
-  return <details className="goal-cadence report-schedule" open={open} onToggle={event => {
+  return <details data-context-thread={threadId ?? ''} className="goal-cadence report-schedule" open={open} onToggle={event => {
     if (event.currentTarget.open === open) return;
     setOpen(event.currentTarget.open);
     if (event.currentTarget.open) void load();
@@ -77,7 +108,13 @@ function Editor({ token, goalId, writable, hostId }: Props & { hostId: string | 
             {plan ? <><button className="goal-task-btn is-primary" disabled={busy} onClick={() => void act(true)}>{t('loopx.cadence.confirm')}</button><button className="goal-task-btn" disabled={busy} onClick={() => { setPlan(null); field.current?.focus(); }}>{t('loopx.reportSchedule.edit')}</button></> : null}
           </div>
           {plan ? <p role="status">{t('loopx.cadence.preview', plan.change.min_interval_minutes)}</p> : null}
-        </> : <p>{t('loopx.cadence.readOnly')}</p>}
+        </> : <>
+          <p>{t('loopx.cadence.readOnly')}</p>
+          {onOpenThread && api ? <div className="goal-task-action-row">
+            {threads.filter(thread => isWritableCadenceThread(thread, goalId)).map(thread =>
+              <button key={thread.id} className="goal-task-btn" disabled={busy} onClick={() => void openContext(thread)}>{t('loopx.cadence.openContext', thread.title)}</button>)}
+          </div> : null}
+        </>}
       </> : null}
       <button className="ghost" disabled={busy} onClick={() => void load()}>{t('loopx.reportSchedule.reload')}</button>
     </div> : null}

@@ -5156,5 +5156,7 @@ export const ja: Messages = {
   'loopx.cadence.saved': '同じマシンで保存と読み戻しを確認しました。',
   'loopx.cadence.reloadRequired': '現在のマシン状態を読み直してから編集してください。',
   'loopx.cadence.writeUnknown': '書き込み結果は未確認です。保存済みの可能性があるため、再送しないでください。',
+  'loopx.cadence.openContext': (title: string) => `「${title}」で間隔を編集`,
+  'loopx.cadence.contextUnavailable': '作業セッションを確認できません。再読込するか、既存の書き込み可能なセッションを選択してください。',
   'loopx.cadence.readOnly': '読み取り専用です。編集には既存の書き込み可能な作業セッションが必要です。',
 };

@@ -289,7 +289,9 @@ function GoalOverviewRead({
 }
 
 /** Shared in-place Goal details; an unbound Core Goal is a read-only reader. */
-export function GoalDetails({ token, goalId, machineAvailable = true, surfaceApi, hostId = null, goal, threads, refreshKey = 0, onBrowseFiles, onOpenConversation, directReader, section = null, reportId = null, onSectionChange, onSelectReport, onChanged, compactOverview }: {
+export function GoalDetails({ cadenceThreadId, onOpenCadenceThread, token, goalId, machineAvailable = true, surfaceApi, hostId = null, goal, threads, refreshKey = 0, onBrowseFiles, onOpenConversation, directReader, section = null, reportId = null, onSectionChange, onSelectReport, onChanged, compactOverview }: {
+  cadenceThreadId?: string | null;
+  onOpenCadenceThread?: (thread: Thread) => void;
   surfaceApi?: Api;
   hostId?: string | null;
   machineAvailable?: boolean;
@@ -486,7 +488,7 @@ export function GoalDetails({ token, goalId, machineAvailable = true, surfaceApi
       />
     ) },
     { id: 'governance', label: t('loopx.tabGovernance'), open: section === 'governance', body: (
-      <GoalGovernance token={token} goalId={goalId} cadenceWritable={!!bound?.loopx && bound.loopx.permission !== 'read_only'} machineAvailable={machineAvailable} readOnly={!bound} onChanged={handleMutated} />
+      <GoalGovernance token={token} goalId={goalId} cadenceContext={{ api: surfaceApi, threadId: cadenceThreadId, threads, onOpenThread: onOpenCadenceThread }} machineAvailable={machineAvailable} readOnly={!bound} onChanged={handleMutated} />
     ) },
   ];
 
