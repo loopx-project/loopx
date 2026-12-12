@@ -805,6 +805,7 @@ def session_report_configuration_guard(
             window = as_dict(journal["window"])
             profile_ref = as_mapping(window.get("profile_ref"))
             folder = attempt_directory(root, window)
+            pre_dispatch_cancel = False
             if profile_ref.get("profile_id") == "session_task":
                 from .session_calendar_tasks import SessionCalendarTasks
 
@@ -827,13 +828,29 @@ def session_report_configuration_guard(
                         raise PendingStewardReportError("The original frozen report still requires verified delivery. Pause or restore the same plan; clear a known failed generation before changing its schedule or conversation.")
                     if frozen_actor is not None and failure:
                         cancellation = frozen_actor, window, failure
+            elif (
+                not folder.exists()
+                and proposed is None
+                and profile_ref.get("profile_id") != "session_task"
+                and not report_target._published_window(window)
+            ):
+                pre_actor = managed_reports._pre_dispatch_failed_actor(window)
+                failure = cancellable_reader(pre_actor, window) if pre_actor else None
+                if pre_actor is not None and failure:
+                    cancellation = pre_actor, window, failure
+                    pre_dispatch_cancel = True
 
         def after_verified_apply() -> None:
             assert cancellation is not None
             target_actor, target_window, target_failure = cancellation
             if configuration_summary(load_goal_from_registry(reg_path, goal_id) or {}) is not None:
                 raise ValueError("the original report configuration was not cleared")
-            if report_target._frozen_actor(target_window) != target_actor:
+            verified_actor = (
+                managed_reports._pre_dispatch_failed_actor(target_window)
+                if pre_dispatch_cancel
+                else report_target._frozen_actor(target_window)
+            )
+            if verified_actor != target_actor:
                 raise ValueError("the original failed report actor changed before cancellation")
             report_target._cancel_failed_window(target_actor, target_window, target_failure, cadence_locked=True)
 
@@ -965,6 +982,30 @@ class ManagedSessionReports(_StewardReportsBase):
             )
             else None
         )
+
+    def _pre_dispatch_failed_actor(self, window: dict[str, object]) -> dict[str, object] | None:
+        """Resolve the sole managed Session owning a verified pre-dispatch failed report window."""
+        from .steward_turn import report_turn
+
+        matches: list[dict[str, object]] = []
+        for row in self.controller.store.list_sessions():
+            if (
+                row.get("goal_id") != window.get("goal_id")
+                or row.get("managed_agent_id") != window.get("agent_id")
+                or row.get("status") == "closed"
+            ):
+                continue
+            sid = str(row.get("session_id") or "")
+            if not sid:
+                continue
+            try:
+                actor = as_dict(self.selected(sid)["actor"])
+            except (OSError, ValueError, KeyError, TypeError):
+                continue
+            turn = report_turn(self.controller.store, actor, window)
+            if self._pre_dispatch_failed_report(actor, window, turn) is not None:
+                matches.append(actor)
+        return matches[0] if len(matches) == 1 else None
 
     def delivery_current(self, session_id: str, window: dict[str, object]) -> bool:
         subscription, current = self.current_window(session_id)
