@@ -229,7 +229,12 @@ test("runAcceptanceTreeLeaves enforces two-arm baseline preconditions before rec
     const samplesAfterNoBase = (await readFile(traceFile, "utf8")).trim().split("\n");
     assert.equal(samplesAfterNoBase.length, 2);
 
-    const afterNoBase = evaluateAcceptanceTree(tree, noBaselineReceipts);
+    // The runner also returns execution bookkeeping. Match the authority's
+    // observation-only input and keep the evaluator strict about unknown keys.
+    const observations = ({ candidate_ref, gate_results, metric_readings }: typeof noBaselineReceipts) =>
+      ({ candidate_ref, gate_results, metric_readings });
+    assert.throws(() => evaluateAcceptanceTree(tree, noBaselineReceipts), /unsupported top-level field/);
+    const afterNoBase = evaluateAcceptanceTree(tree, observations(noBaselineReceipts));
     assert.equal(afterNoBase.metrics[0]!.runner_strategy, "paired_abba");
     assert.equal(afterNoBase.metrics[0]!.history[0]!.runner_strategy, "single_shot");
     assert.equal(afterNoBase.metrics[0]!.history[0]!.status, "diagnostic_only");
@@ -271,7 +276,7 @@ test("runAcceptanceTreeLeaves enforces two-arm baseline preconditions before rec
     assert.equal(pairedCwds.filter((p) => p.endsWith("baseline")).length, 2);
     assert.equal(pairedCwds.filter((p) => p.endsWith("candidate")).length, 2);
 
-    const evaluated = evaluateAcceptanceTree(afterNoBase, pairedReceipts);
+    const evaluated = evaluateAcceptanceTree(afterNoBase, observations(pairedReceipts));
     assert.equal(evaluated.metrics[0]!.runner_strategy, "paired_abba");
     assert.equal(evaluated.metrics[0]!.history.at(-1)!.runner_strategy, "paired_abba");
     assert.equal(evaluated.metrics[0]!.history.at(-1)!.status, "promoted");

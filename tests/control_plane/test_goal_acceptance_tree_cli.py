@@ -791,6 +791,27 @@ def test_cli_strict_inequality_batch_parity_and_metric_redefinition_fresh_histor
         }),
         encoding="utf-8",
     )
+    # Reject invalid positions before committing any part of a valid metric batch.
+    malformed = tmp_path / "invalid_index.json"
+    for case, value in enumerate((True, "2", [3])):
+        doc = json.loads(eq_doc.read_text(encoding="utf-8"))
+        if case == 0:
+            doc["turn_index"] = value
+            del doc["metric_readings"][0]["turn_index"]
+        else:
+            doc["metric_readings"][0]["turn_index"] = value
+        malformed.write_text(json.dumps(doc), encoding="utf-8")
+        code, error = _run_cli(
+            repo_root, home, *base_opts, "goal-acceptance", "evaluate-tree",
+            "--goal-id", "strict-goal", "--agent-id", "antigravity-architect",
+            "--expected-provider-revision", str(bres["provider_revision"]),
+            "--operation-id", f"invalid-index-{case}", "--document", str(malformed), "--execute",
+        )
+        assert code != 0 and error.get("error_code") == "goal_acceptance_invalid_request", error
+    code, unchanged = _run_cli(repo_root, home, *base_opts, "goal-acceptance", "inspect", "--goal-id", "strict-goal")
+    assert code == 0 and unchanged["provider_revision"] == bres["provider_revision"]
+    assert unchanged["goal_acceptance_contract"]["acceptance_tree"] == tree0
+
     code, eq_res = _run_cli(
         repo_root, home, *base_opts, "goal-acceptance", "evaluate-tree",
         "--goal-id", "strict-goal", "--agent-id", "antigravity-architect",
