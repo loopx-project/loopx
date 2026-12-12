@@ -986,6 +986,9 @@ def test_reply_receipt_persistence_failure_surfaces_unrecorded_status_and_recove
     from loopx.extensions.lark.event_inbox import acknowledge_lark_event_inbox
 
     config, _inbox, project = _fixture(tmp_path)
+    cfg_doc = json.loads(config.read_text(encoding="utf-8"))
+    cfg_doc["material_review"] = {"enabled": True, "drain_limit": 3}
+    config.write_text(json.dumps(cfg_doc), encoding="utf-8")
     message_id = "om_reaction_fixture"
     runner = ReplyRunner(readback_text="Verified reply text.")
     attempts: list[dict[str, object]] = []
@@ -1121,3 +1124,49 @@ def test_multipart_partial_readback_failure_withholds_event_receipt_until_full_b
     assert acknowledge_lark_event_inbox(**scope, message_ids=[message_id], execute=True)["ok"] is True
     verified_page = verify_material_review_page(**scope, page=page, expected=reference)
     assert verified_page["ok"] is True and verified_page["settled_count"] == 1
+
+
+@pytest.mark.parametrize("corrupt_ledger", [False, True])
+@pytest.mark.parametrize("long_reply", [False, True])
+def test_direct_reply_skips_material_review_receipt_ledger_when_disabled(
+    tmp_path: Path, corrupt_ledger: bool, long_reply: bool,
+) -> None:
+    """When material_review.enabled=False, direct replies neither create nor fail on replies/receipts.json."""
+    from test_lark_inbox_reactions import _fixture
+    from test_lark_rich_parts import RichProvider
+
+    from loopx.extensions.lark.inbox_reply import reply_lark_event_inbox
+
+    config, inbox, project = _fixture(tmp_path, lifecycle=False)
+    cfg_doc = json.loads(config.read_text(encoding="utf-8"))
+    cfg_doc["material_review"] = {"enabled": False}
+    config.write_text(json.dumps(cfg_doc), encoding="utf-8")
+
+    ledger_path = inbox / "replies" / "receipts.json"
+    if corrupt_ledger:
+        ledger_path.parent.mkdir(parents=True, exist_ok=True)
+        ledger_path.write_text("{invalid-json", encoding="utf-8")
+
+    text = (
+        "\n\n".join(f"段落 {idx}：" + ("甲" * 600) for idx in range(55))
+        if long_reply
+        else "简短直接回复内容。"
+    )
+    provider = RichProvider()
+    result = reply_lark_event_inbox(
+        project=project,
+        config_path=config,
+        message_id="om_reaction_fixture",
+        text=text,
+        content_format="markdown",
+        short_message_limit=None,
+        execute=True,
+        runner=provider,
+    )
+    assert result["ok"] is True, result
+    assert result["status"] == "sent_verified", result
+    assert result["reply_verified"] is True, result
+    if corrupt_ledger:
+        assert ledger_path.read_text(encoding="utf-8") == "{invalid-json"
+    else:
+        assert not ledger_path.exists()

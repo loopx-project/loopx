@@ -295,21 +295,28 @@ def verify_post_parts(*, receipt, intent_digest, attempt, arguments, resume=Fals
 def _complete_verified_post_batch(
     *, project, config_path, message_id, runner, finalize_reactions, receipt, state,
 ):
-    from .inbox_reply import _captured_source_event, _verified_reply_result
+    from .inbox_reply import (
+        _captured_source_event,
+        _verified_reply_result,
+        material_review_event_receipt_enabled,
+    )
 
     source_message_id = str(message_id or "").strip()
     config = None
     source_event = None
     reply_message_id = None
+    should_record_receipt = False
     if source_message_id:
         config = load_lark_event_inbox_config(project=project, config_path=config_path)
-        source_event = _captured_source_event(config, source_message_id)
-        attempts = state.get("delivery_part_attempts")
-        parts = state.get("delivery_parts") or []
-        if isinstance(attempts, Mapping) and parts:
-            last_attempt = attempts.get(str(len(parts) - 1))
-            if isinstance(last_attempt, Mapping):
-                reply_message_id = str(last_attempt.get("message_ref") or "").strip() or None
+        if material_review_event_receipt_enabled(config):
+            source_event = _captured_source_event(config, source_message_id)
+            attempts = state.get("delivery_part_attempts")
+            parts = state.get("delivery_parts") or []
+            if isinstance(attempts, Mapping) and parts:
+                last_attempt = attempts.get(str(len(parts) - 1))
+                if isinstance(last_attempt, Mapping):
+                    reply_message_id = str(last_attempt.get("message_ref") or "").strip() or None
+            should_record_receipt = bool(source_event and reply_message_id)
     return _verified_reply_result(
         project=project,
         config_path=config_path,
@@ -320,7 +327,7 @@ def _complete_verified_post_batch(
         source_event=source_event,
         provider_receipt=str(receipt or "").strip() or None,
         reply_message_id=reply_message_id,
-        record_event_receipt=bool(source_message_id and source_event and reply_message_id),
+        record_event_receipt=should_record_receipt,
     )
 
 

@@ -73,6 +73,14 @@ def _reply_receipt_ledger(inbox: Path) -> tuple[Path, dict[str, Any]]:
     return path, payload
 
 
+def material_review_event_receipt_enabled(config: Mapping[str, Any] | None) -> bool:
+    """Return True only when the route explicitly enables material_review."""
+    if not isinstance(config, Mapping):
+        return False
+    material_review = config.get("material_review")
+    return isinstance(material_review, Mapping) and material_review.get("enabled") is True
+
+
 def record_verified_reply_receipt(
     config: Mapping[str, Any],
     message_id: str,
@@ -1177,6 +1185,7 @@ def _deliver_lark_inbox_outbound(
     if (
         verified
         and record_event_receipt
+        and material_review_event_receipt_enabled(config)
         and source_message_id
         and isinstance(source_event, Mapping)
         and isinstance(source_event.get("event_id"), str)
@@ -1575,6 +1584,7 @@ def _verified_reply_result(*, project: str | Path, config_path: str | Path,
     if (
         record_event_receipt
         and config is not None
+        and material_review_event_receipt_enabled(config)
         and message_id
         and isinstance(source_event, Mapping)
         and isinstance(source_event.get("event_id"), str)
