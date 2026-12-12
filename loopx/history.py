@@ -56,7 +56,8 @@ from .control_plane.runtime.run_index_rebuild import (
     apply_reviewed_collision_rebuild,
     build_collision_rebuild_plan,
     collision_review_groups,
-    split_index_lines,
+    iter_physical_index_lines_with_offsets,
+    stream_duplicate_index_groups,
     validate_reviewed_collision_plan,
 )
 from .control_plane.runtime.time import chronology_key, now_local_iso, parse_timestamp
@@ -889,8 +890,7 @@ def inspect_index_duplicates(
     for current_goal_id, index_path in goal_indexes:
         if not index_path.exists():
             continue
-        with index_path.open(encoding="utf-8") as f:
-            file_raw_count, grouped = _group_index_lines(f)
+        file_raw_count, grouped = stream_duplicate_index_groups(index_path)
         raw_index_records += file_raw_count
 
         for key, records in grouped.items():
@@ -974,8 +974,7 @@ def repair_index_duplicates(
             if execute else nullcontext()
         )
         with lock:
-            raw_lines = split_index_lines(index_path.read_text(encoding="utf-8"))
-            file_raw_count, grouped = _group_index_lines(raw_lines)
+            file_raw_count, grouped = stream_duplicate_index_groups(index_path)
             raw_index_records += file_raw_count
 
             remove_lines: set[int] = set()
@@ -1008,9 +1007,14 @@ def repair_index_duplicates(
                 })
 
             if execute and remove_lines:
-                rewritten = [line for ln, line in enumerate(raw_lines, start=1) if ln not in remove_lines]
                 tmp_path = index_path.with_suffix(index_path.suffix + ".tmp")
-                tmp_path.write_text("".join(line + "\n" for line in rewritten), encoding="utf-8")
+                with tmp_path.open("wb") as out_stream:
+                    for line_number, _, _, line_bytes in iter_physical_index_lines_with_offsets(
+                        index_path
+                    ):
+                        if line_number not in remove_lines:
+                            out_stream.write(line_bytes)
+                            out_stream.write(b"\n")
                 tmp_path.replace(index_path)
 
     limited_groups = groups[: max(0, limit)]

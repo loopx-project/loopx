@@ -654,7 +654,7 @@ def _actual_work_window(
     publication_boundary: str | None = None,
 ) -> dict[str, str]:
     end = datetime.fromisoformat(completed_at.replace("Z", "+00:00"))
-    observed: list[datetime] = []
+    earliest: datetime | None = None
     boundary: datetime | None = None
     if publication_boundary:
         try:
@@ -666,21 +666,50 @@ def _actual_work_window(
         if boundary.tzinfo is None or boundary >= end:
             raise ValueError("periodic-report publication boundary is invalid")
         boundary = boundary.astimezone(end.tzinfo)
-        observed.append(boundary)
+        earliest = boundary
     run_index = runtime_root / "goals" / goal_id / "runs" / "index.jsonl"
-    if run_index.is_file():
+    # When publication_boundary is set, it is already the minimum allowed bound
+    # (every retained timestamp satisfies value >= boundary), so scanning
+    # runs/index.jsonl cannot lower the start timestamp.
+    if boundary is None and run_index.is_file():
+        agent_token_utf8 = json.dumps(agent_id, ensure_ascii=False).encode("utf-8")
+        agent_token_ascii = json.dumps(agent_id, ensure_ascii=True).encode("utf-8")
+        has_distinct_ascii = agent_token_ascii != agent_token_utf8
         try:
-            rows = run_index.read_text(encoding="utf-8").split("\n")
+            with run_index.open("rb") as handle:
+                for raw_bytes in handle:
+                    if (
+                        agent_token_utf8 not in raw_bytes
+                        and (not has_distinct_ascii or agent_token_ascii not in raw_bytes)
+                        and b"\\u" not in raw_bytes
+                    ):
+                        continue
+                    line_bytes = raw_bytes[:-1] if raw_bytes.endswith(b"\n") else raw_bytes
+                    if not line_bytes or not line_bytes.strip():
+                        continue
+                    try:
+                        row = json.loads(line_bytes.decode("utf-8"))
+                    except (UnicodeDecodeError, json.JSONDecodeError):
+                        continue
+                    if not isinstance(row, Mapping) or row.get("agent_id") != agent_id:
+                        continue
+                    raw = str(row.get("generated_at") or "").strip()
+                    try:
+                        value = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+                    except ValueError:
+                        continue
+                    if value.tzinfo is None or end.tzinfo is None:
+                        continue
+                    value = value.astimezone(end.tzinfo)
+                    if value <= end and (earliest is None or value < earliest):
+                        earliest = value
         except OSError:
-            rows = []
-        for raw_row in rows:
-            try:
-                row = json.loads(raw_row)
-            except json.JSONDecodeError:
+            pass
+    if boundary is None:
+        for fact in facts:
+            raw = str(fact.get("completed_at") or fact.get("updated_at") or "").strip()
+            if not raw:
                 continue
-            if not isinstance(row, Mapping) or row.get("agent_id") != agent_id:
-                continue
-            raw = str(row.get("generated_at") or "").strip()
             try:
                 value = datetime.fromisoformat(raw.replace("Z", "+00:00"))
             except ValueError:
@@ -688,22 +717,9 @@ def _actual_work_window(
             if value.tzinfo is None or end.tzinfo is None:
                 continue
             value = value.astimezone(end.tzinfo)
-            if value <= end and (boundary is None or value >= boundary):
-                observed.append(value)
-    for fact in facts:
-        raw = str(fact.get("completed_at") or fact.get("updated_at") or "").strip()
-        if not raw:
-            continue
-        try:
-            value = datetime.fromisoformat(raw.replace("Z", "+00:00"))
-        except ValueError:
-            continue
-        if value.tzinfo is None or end.tzinfo is None:
-            continue
-        value = value.astimezone(end.tzinfo)
-        if value <= end and (boundary is None or value >= boundary):
-            observed.append(value)
-    start = min(observed, default=end)
+            if value <= end and (earliest is None or value < earliest):
+                earliest = value
+    start = earliest if earliest is not None else end
     # The document protocol requires a non-empty half-open window. A stage with
     # only one timestamp still represents that exact completion instant.
     document_start = start if start < end else end - timedelta(microseconds=1)
