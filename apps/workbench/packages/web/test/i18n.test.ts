@@ -133,3 +133,15 @@ test('no Chinese is written into the interface outside the dictionaries', () => 
   walk(new URL('../src', import.meta.url).pathname);
   assert.deepEqual(offenders, []);
 });
+
+test('Goal previews and recovery keep the selected option and localized action names', () => {
+  for (const { id } of LOCALES) inLocale(id, () => {
+    assert.ok(t('loopx.home.tryFirst', 'Plan A').includes('Plan A'));
+    assert.ok(t('loopx.home.pair', 'Option A', 'Option B').includes('Option B'));
+    assert.notEqual(t('loopx.home.previous'), t('loopx.home.latest'));
+    assert.notEqual(t('loopx.home.nextIdea'), t('loopx.home.previousIdea'));
+  });
+  for (const key of ['previous', 'latest', 'previousIdea', 'nextIdea', 'saved', 'readFailed', 'resetBatch'] as const) {
+    assert.equal(new Set([zh[`loopx.home.${key}`], en[`loopx.home.${key}`], ja[`loopx.home.${key}`]]).size, 3);
+  }
+});

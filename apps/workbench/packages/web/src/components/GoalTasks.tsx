@@ -804,8 +804,11 @@ export function GoalTasks({ token, goalId, focusTask, refreshKey = 0, readOnly =
   }, [focusTask]);
   const focusReady = Boolean(data && focusTask && inspected === focusTask);
   useEffect(() => {
-    if (focusReady) section.current?.querySelector<HTMLButtonElement>('.goal-todo-inspector-head button')?.focus();
-  }, [focusReady]);
+    if (!focusReady) return;
+    const inspector = section.current?.querySelector<HTMLElement>('.goal-todo-inspector');
+    inspector?.querySelector<HTMLButtonElement>('.goal-todo-inspector-head button')?.focus({ preventScroll: true });
+    inspector?.scrollIntoView({ block: 'start' });
+  }, [focusReady, focusTask]);
 
   const change = (patch: Partial<Browse>) => {
     setBrowse(b => ({ ...b, ...patch }));

@@ -1,14 +1,17 @@
 .goal-home, .goal-home-dialog {
-  --goal-blue: color-mix(in srgb, var(--chart-1) 84%, var(--text));
-  --goal-sky: color-mix(in srgb, var(--chart-1) 6%, var(--surface));
-  --goal-copy: color-mix(in srgb, var(--muted) 88%, var(--text));
+  --goal-color: var(--chart-1);
+  --goal-ink: color-mix(in srgb, var(--goal-color) 64%, var(--text));
+  --goal-warning: color-mix(in srgb, var(--warn) 60%, var(--text));
+  --goal-sky: color-mix(in srgb, var(--goal-color) 7%, var(--surface));
+  --goal-copy: color-mix(in srgb, var(--muted) 70%, var(--text));
   overflow-wrap: anywhere;
 }
-.goal-home { container-type: inline-size; }
-.goal-home .goal-home-basis .gs-section-toggle { color: var(--goal-blue); justify-content: start; font-size: 13px; }
-.goal-home-dialog .goal-home-basis { margin-block: 14px; }
-.goal-home-dialog .goal-home-primary + .ghost { width: 100%; min-height: 44px; }
-.goal-home-monitoring > summary { padding: 12px 0; cursor: pointer; font-size: 13px; color: var(--muted); }
+.goal-home { container: home / inline-size; min-width: 0; }
+.goal-home[data-scene='decision'] { --goal-color: var(--warn); }
+.goal-home[data-scene='observation'] { --goal-color: var(--chart-3); }
+.goal-home[data-scene='review'][data-failed] { --goal-color: var(--danger); }
+.goal-home[data-scene='unavailable'] { --goal-color: var(--muted); }
+.managed-goal-page:has(.goal-home) { max-width: 70rem; }
 .goal-sidebar:has(.goal-home) .goal-sidebar-summary,
 .goal-sidebar .goal-home-heading .loopx-status-pill { display: none; }
 .goal-sidebar:has(.goal-home-hero h2) .goal-sidebar-title {
@@ -18,96 +21,164 @@
   display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden;
 }
 .goal-home h2, .goal-home h3, .goal-home p, .goal-home-dialog h2, .goal-home-dialog h3 { margin: 0; }
-.goal-home button, .goal-home-row button, .goal-home-option, .goal-home-primary {
-  display: flex; align-items: center; justify-content: center; gap: 7px;
+.goal-home button, .goal-home-row button, .goal-home-trials button, .goal-home-option, .goal-home-primary {
+  display: flex; align-items: center; justify-content: center; gap: 6px;
   min-height: 44px; padding: 0; border: 0; background: transparent; color: inherit; font: inherit; cursor: pointer;
 }
 .goal-home svg, .goal-home-option svg { flex: none; }
-.goal-home button:active, .goal-home-dialog button:active { transform: scale(.985); }
-.goal-home button:focus-visible, .goal-home-row button:focus-visible, .goal-home-dialog button:focus-visible {
-  outline: 2px solid var(--chart-1); outline-offset: 2px;
+.goal-home button:focus-visible, .goal-home-row button:focus-visible, .goal-home-dialog button:focus-visible,
+.goal-acceptance [tabindex='-1']:focus {
+  outline: 2px solid var(--chart-1); outline-offset: 2px; border-radius: var(--radius-xs);
 }
+.goal-acceptance [tabindex='-1']:focus { background: var(--surface-2); }
+.goal-todo-inspector, .goal-acceptance [tabindex='-1'] { scroll-margin-block: 20px; }
 .goal-home-loading {
-  display: grid; place-items: center; min-height: 220px; margin: 0;
-  color: var(--muted); background: var(--surface-2); border-radius: var(--radius-lg);
+  display: grid; place-items: center; min-height: 240px; margin: 0;
+  color: var(--muted); background: var(--surface-2); border-radius: var(--radius);
 }
+.goal-home-failure {
+  display: flex; gap: 12px; align-items: center; margin: 20px 0; padding: 16px;
+  color: var(--danger); border-radius: var(--radius); background: color-mix(in srgb, var(--danger) 6%, var(--surface));
+}
+.goal-home-failure svg, .goal-home-failure button { flex: none; }
+.goal-home-failure div { flex: 1; overflow-wrap: anywhere; }
+.goal-home-failure p { color: var(--text); font-size: 14px; margin: 4px 0 0; }
+.goal-details .goal-detail-overview .goal-home-failure .ghost { min-height: 44px; color: var(--text); }
+
+/* Leave the text on a quiet surface. The landscape stays below it in a narrow reader. */
 .goal-home-hero {
-  position: relative; isolation: isolate; overflow: hidden;
-  background: linear-gradient(110deg, var(--goal-sky), color-mix(in srgb, var(--chart-1) 10%, var(--surface)));
-  border-radius: var(--radius-lg); padding: 12px 5.7cqi min(29cqi, 122px);
+  position: relative; isolation: isolate; overflow: hidden; border-radius: var(--radius-lg);
+  padding: 6px clamp(16px, 5cqi, 24px) clamp(54px, 17cqi, 80px);
+  background: linear-gradient(115deg, var(--surface-2), var(--goal-sky));
 }
 .goal-home-hills {
-  position: absolute; bottom: 0; right: 0; width: min(100%, 420px); z-index: -1;
-  color: var(--chart-1); pointer-events: none; transform: scaleY(.74); transform-origin: bottom right;
+  position: absolute; bottom: 0; right: 0; width: min(100%, 480px); height: clamp(72px, 23cqi, 110px);
+  z-index: -1; color: var(--goal-color); pointer-events: none;
+  mask-image: linear-gradient(to right, transparent 41%, var(--text) 73%);
 }
-.goal-home-heading { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
-.goal-home-hero button { color: var(--goal-blue); font-weight: 600; font-size: 13px; }
-.goal-home-hero button:hover { text-decoration: underline; text-underline-offset: 4px; }
+.goal-home-heading { display: flex; align-items: center; flex-wrap: wrap; gap: 0 10px; margin-bottom: 4px; }
+.goal-home-heading .loopx-status-pill { font-size: 12px; white-space: normal; height: auto; min-height: 22px; line-height: 1.35; }
+.goal-home-heading .loopx-status-pill.is-attention { color: var(--goal-warning); }
+.goal-home-hero button { color: var(--goal-ink); font-weight: 600; font-size: 13px; }
+.goal-home-hero button:hover, .goal-home-links button:hover { text-decoration: underline; text-underline-offset: 4px; }
 .goal-home-hero h2, .goal-home-hero p, .goal-home-step h3, .goal-home-step p, .goal-home-ideas b, .goal-home-ideas small {
   display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; overflow: hidden;
 }
 .goal-home-hero h2 {
-  margin-bottom: 6px; font-size: clamp(21px, 7cqi, 29px); line-height: 1.27;
-  letter-spacing: -.032em; font-weight: 650; -webkit-line-clamp: 2;
+  font-size: clamp(22px, 7cqi, 28px); line-height: 1.3; letter-spacing: -.03em;
+  font-weight: 650; -webkit-line-clamp: 2; text-wrap: pretty;
 }
-.goal-home-hero p { color: color-mix(in srgb, var(--goal-blue) 30%, var(--text)); font-size: 14px; line-height: 1.65; }
-.goal-home > section { margin-top: 20px; }
-.goal-home-row, .goal-home-row h2 { display: flex; align-items: center; gap: 8px; }
-.goal-home-row { justify-content: space-between; margin-bottom: 6px; }
-.goal-home-row h2 { font-size: 18px; font-weight: 640; letter-spacing: -.025em; }
-.goal-home-row h2 svg { color: var(--goal-blue); }
-.goal-home-row button { font-size: 13px; color: var(--muted); flex: none; }
+.goal-home .goal-home-hero p {
+  margin-top: 6px; color: color-mix(in srgb, var(--text) 83%, var(--goal-color)); font-size: 15px; line-height: 1.55;
+}
+.goal-home-body { display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; margin-top: 14px; }
+.goal-home-row, .goal-home-row h2, .goal-home-cycle { display: flex; align-items: center; gap: 8px; }
+.goal-home-row { justify-content: space-between; margin-bottom: 4px; }
+.goal-home-row h2 { font-size: 16px; font-weight: 600; line-height: 1.4; letter-spacing: -.015em; }
+.goal-home-row h2 svg { color: var(--goal-ink); }
+.goal-home-row button, .goal-home-cycle button { color: var(--goal-copy, var(--muted)); font-size: 13px; flex: none; }
+.goal-home-cycle { gap: 0; }
+.goal-home-cycle button, .goal-home-row button { min-width: 44px; border-radius: var(--radius-sm); }
 .goal-home-row button:hover { color: var(--text); }
-.goal-home-step, .goal-home-ideas button {
-  background: var(--surface); border: 1px solid var(--border-strong); border-radius: var(--radius-lg);
-}
-.goal-home-step { padding: 18px; box-shadow: var(--shadow-card); }
-.goal-home-step h3, .goal-home-dialog > h3 { font-size: 18px; font-weight: 620; line-height: 1.42; letter-spacing: -.02em; }
-.goal-home .goal-home-step p { margin-top: 6px; color: var(--goal-copy); font-size: 14px; line-height: 1.65; }
-.goal-home-step small { color: var(--goal-blue); }
-.goal-home .goal-home-files { margin-inline: auto; flex: none; color: var(--goal-blue); font-size: 14px; }
+.goal-home-cycle button:hover { background: var(--hover); }
+.goal-home-step { display: grid; grid-template-columns: minmax(0, 1fr); gap: 14px; padding-top: 4px; }
+.goal-home-step h3, .goal-home-dialog > h3 { font-size: 20px; font-weight: 620; line-height: 1.4; letter-spacing: -.02em; }
+.goal-home .goal-home-step p { margin-top: 6px; color: var(--goal-copy); font-size: 14px; line-height: 1.55; }
+.goal-home .goal-home-step .goal-home-required { margin-top: 10px; color: var(--text); }
+.goal-home-required strong { margin-right: 5px; color: var(--goal-ink); font-weight: 550; }
+.goal-home-step small { display: block; margin-top: 8px; color: var(--goal-ink); font-size: 13px; }
 .goal-home .goal-home-primary, .goal-home-dialog .goal-home-primary {
-  margin-top: 16px; padding: 10px 19px; width: 100%; flex: none; border-radius: var(--radius-pill);
+  min-height: 44px; padding: 10px 18px; width: 100%; gap: 10px; border-radius: var(--radius-sm);
   background: var(--text); color: var(--bg); font-weight: 550; font-size: 14px;
 }
-.goal-home .goal-home-primary:hover, .goal-home-dialog .goal-home-primary:hover { background: var(--accent-soft); }
-.goal-home-ideas { display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; }
-.goal-home-ideas button { gap: 13px; padding: 16px 14px; justify-content: start; text-align: start; }
-.goal-home-ideas button:hover { border-color: var(--goal-blue); box-shadow: var(--shadow-card); }
-.goal-home-ideas svg:first-child { width: clamp(34px, 13.5cqi, 48px); color: var(--chart-1); }
-.goal-home-ideas svg:last-child { color: var(--muted); margin-inline-start: auto; }
-.goal-home-ideas b { font-size: 16px; font-weight: 610; line-height: 1.45; -webkit-line-clamp: 2; }
-.goal-home-ideas small { color: var(--goal-copy); margin-top: 3px; font-size: 13px; line-height: 1.5; }
-.goal-home-data { margin: 22px 0 0; padding-top: 8px; border-top: 1px solid var(--border); }
-.dialog.goal-home-dialog { width: min(480px, 100%); max-height: 88dvh; overflow: auto; overscroll-behavior: contain; }
-.goal-home-dialog .goal-home-row h2 { color: var(--goal-blue); font-size: 14px; }
+.goal-home .goal-home-primary:hover, .goal-home-dialog .goal-home-primary:hover { background: color-mix(in srgb, var(--text) 88%, var(--bg)); }
+.goal-home-dialog .goal-home-primary:disabled { opacity: .5; cursor: default; }
+.goal-home-reading {
+  display: flex; align-items: baseline; gap: 4px 10px; flex-wrap: wrap; color: var(--goal-ink);
+  font-size: 14px; font-variant-numeric: tabular-nums;
+}
+.goal-home-reading strong { font-size: 18px; }
+.goal-home-reading[data-state='stale'] span:last-child { color: var(--goal-warning); }
+.goal-home-reading[data-state='unavailable'] { color: var(--goal-copy); }
+.goal-home .goal-home-done {
+  margin-top: 6px; max-width: 100%; font-size: 14px; text-align: start;
+}
+.goal-home-done span { flex: none; color: var(--goal-copy); font-size: 13px; }
+.goal-home-done b { font-weight: 500; white-space: nowrap; text-overflow: ellipsis; overflow: hidden; }
+.goal-home-done:hover b { color: var(--goal-ink); }
+.goal-home-links { display: flex; flex-wrap: wrap; align-items: flex-start; gap: 0 18px; }
+.goal-home .goal-home-links button { color: var(--goal-ink); font-size: 13px; font-weight: 500; justify-content: start; }
+.goal-home-links .goal-home-basis { container-type: normal; }
+.goal-home-links .goal-home-basis:has(.gs-section-body) { flex-basis: 100%; container-type: inline-size; }
+.goal-home-basis .gs-card { box-shadow: none; background: var(--surface-2); border-color: transparent; }
+.goal-home-explore { border-top: 1px solid var(--border); padding-top: 8px; }
+.goal-home-ideas button {
+  gap: 12px; width: 100%; text-align: start; padding: 12px 0; justify-content: start;
+}
+.goal-home-ideas button + button { border-top: 1px solid var(--border); }
+.goal-home-symbol {
+  display: grid; place-items: center; flex: none; width: 34px; height: 34px;
+  background: var(--goal-sky); color: var(--goal-ink); border-radius: var(--radius);
+}
+.goal-home-ideas button > svg { margin-inline-start: auto; color: var(--muted); }
+.goal-home-ideas span { min-width: 0; }
+.goal-home-ideas b { font-size: 15px; font-weight: 600; line-height: 1.45; -webkit-line-clamp: 2; }
+.goal-home-ideas small { margin-top: 3px; color: var(--goal-copy); font-size: 13px; line-height: 1.5; -webkit-line-clamp: 2; }
+.goal-home-ideas button:hover b { color: var(--goal-ink); }
+.goal-home-ideas button:hover .goal-home-symbol { background: color-mix(in srgb, var(--goal-color) 14%, var(--surface)); }
+.goal-home-data { margin: 20px 0 0; padding-top: 8px; border-top: 1px solid var(--border); }
+.goal-home-monitoring > summary { padding: 12px 0; cursor: pointer; font-size: 13px; color: var(--muted); }
+.dialog.goal-home-dialog {
+  width: min(540px, 100%); max-height: 88dvh; overflow: auto; overscroll-behavior: contain;
+  padding: 12px clamp(16px, 4vw, 24px) 20px;
+}
+.goal-home-dialog .goal-home-row { position: sticky; top: -12px; background: var(--surface); z-index: 1; margin-bottom: 12px; }
+.goal-home-dialog .goal-home-row h2 { color: var(--goal-copy); font-size: 14px; margin-right: auto; }
 .goal-home-dialog > p, .goal-home-dialog blockquote { font-size: 15px; line-height: 1.65; white-space: pre-wrap; }
 .goal-home-dialog blockquote { margin: 16px 0; padding: 16px; background: var(--goal-sky); border-radius: var(--radius); }
 .goal-home-dialog blockquote b { display: block; margin-bottom: 4px; }
 .goal-home-dialog .goal-home-note { font-size: 13px; color: var(--goal-copy); }
+.goal-home-dialog .goal-home-basis { margin-block: 14px; }
+.goal-home-dialog .goal-home-primary + .ghost { margin-top: 6px; width: 100%; min-height: 44px; }
 .goal-home-dialog textarea {
   width: 100%; min-height: 8em; resize: vertical; padding: 12px; border-radius: var(--radius);
   color: var(--text); background: var(--surface); border: 1px solid var(--border-strong);
   font: inherit; font-size: 16px; line-height: 1.5;
 }
 .goal-home-option { padding-block: 12px; width: 100%; justify-content: space-between; text-align: start; border-bottom: 1px solid var(--border); }
-.goal-home-option:hover { color: var(--goal-blue); }
+.goal-home-option:hover { color: var(--goal-ink); }
+.goal-home-trials { display: flex; flex-wrap: wrap; gap: 8px; }
+.goal-home-trials button { flex: 1 1 140px; padding: 8px; font-size: 14px; border-radius: var(--radius-sm); background: var(--surface-2); }
+.goal-home-trials button:hover { background: var(--hover); }
+.goal-home-trials button[aria-pressed='true'] { background: var(--goal-sky); color: var(--goal-ink); box-shadow: inset 0 0 0 1px var(--goal-ink); }
 
-@container (min-width: 650px) {
-  .goal-home-hero { padding: 24px 32px 32px; min-height: 215px; }
-  .goal-home-hero h2 { font-size: clamp(29px, 4cqi, 38px); margin: 4px 0 10px; max-width: 64%; }
-  .goal-home-hero p { max-width: 54%; font-size: 16px; }
-  .goal-home-hills { width: 57%; transform: none; }
-  .goal-home > section { margin-top: 28px; }
-  .goal-home-row h2 { font-size: 20px; }
-  .goal-home-row button { font-size: 14px; }
-  .goal-home-step { display: flex; justify-content: space-between; align-items: center; gap: 24px; padding: 24px 26px; }
-  .goal-home-step h3 { font-size: 21px; }
-  .goal-home .goal-home-primary { margin: 0; width: auto; }
-  .goal-home-ideas { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 14px; }
-  .goal-home-ideas button { flex-direction: column; align-items: start; padding: 20px; position: relative; }
-  .goal-home-ideas svg:first-child { width: 60px; }
-  .goal-home-ideas svg:last-child { position: absolute; top: 20px; right: 20px; }
-  .goal-home-ideas b { font-size: 17px; }
-  .goal-home-ideas small { margin-top: 6px; font-size: 14px; }
+@container home (min-width: 650px) {
+  .goal-home-hero { min-height: 210px; padding: 24px 41% 32px 32px; }
+  .goal-home-hero h2 { font-size: clamp(28px, 3.6cqi, 38px); }
+  .goal-home .goal-home-hero p { margin-top: 10px; font-size: 16px; line-height: 1.6; }
+  .goal-home-hills { width: 49%; height: auto; mask-image: linear-gradient(to right, transparent, var(--text) 40%); }
+  .goal-home-body { margin: 24px 0; }
+  .goal-home-body:has(.goal-home-explore) { grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr); gap: 4cqi; }
+  .goal-home-row h2 { font-size: 17px; }
+  .goal-home-step { gap: 22px; padding-top: 14px; }
+  .goal-home-step h3 { font-size: clamp(22px, 2.5cqi, 27px); }
+  .goal-home .goal-home-step p { margin-top: 10px; font-size: 16px; }
+  .goal-home .goal-home-primary { width: fit-content; }
+  .goal-home-links { margin-top: 6px; }
+  .goal-home-explore { border: 0; border-inline-start: 1px solid var(--border); padding: 0 0 0 3cqi; }
+  .goal-home-ideas b { font-size: 16px; }
+  .goal-home-ideas small { font-size: 14px; }
 }
+@media (prefers-reduced-motion: no-preference) {
+  .goal-home-summary, .goal-home-reading, .goal-home-ideas button, .goal-home-dialog > h3,
+  .goal-home-basis .gs-section-body, .goal-home-dialog .goal-home-basis { animation: goal-shift 220ms ease-out; }
+  .goal-home-landmark { animation: goal-shift 320ms ease-out; }
+  .goal-home-trail { animation: goal-trace 320ms ease-out; }
+  .goal-home-ideas button > svg, .goal-home-primary svg { transition: transform 150ms ease-out; }
+  .goal-home-ideas button:hover > svg, .goal-home-primary:hover svg { transform: translateX(2px); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .dialog.goal-home-dialog { animation: none; }
+}
+@keyframes goal-shift { from { transform: translateY(4px); } }
+@keyframes goal-trace { from { stroke-dashoffset: 13; } }

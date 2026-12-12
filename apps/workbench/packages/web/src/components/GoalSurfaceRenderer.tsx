@@ -47,6 +47,8 @@ type Load =
     goalId: string;
     document: GoalSurfaceDocument;
     exploration?: LoopxGoalDetail;
+    detailFailed?: boolean;
+    previous?: GoalSurfaceDocument['dataModel'];
     foldMonitoring?: boolean;
     emptyLocal?: boolean;
     loops: StitchLoop[];
@@ -112,7 +114,7 @@ function GoalSurfaceRenderer({ api, hostId = null, token, goalId, goalTitle = ''
   refreshKey?: number;
   /** Returns to the classic tabs. */
   onClassic: () => void;
-  renderExploration?: (detail: LoopxGoalDetail, data: GoalSurfaceDocument['dataModel']) => ReactNode;
+  renderExploration?: (detail: LoopxGoalDetail, data: GoalSurfaceDocument['dataModel'], previous?: GoalSurfaceDocument['dataModel']) => ReactNode;
   onChanged?: () => void;
 }) {
   const hostKey = hostId ?? '';
@@ -150,7 +152,28 @@ function GoalSurfaceRenderer({ api, hostId = null, token, goalId, goalTitle = ''
     const controller = new AbortController();
     setReading(true);
     setConfirming(null);
-    const settle = (load: Load) => { if (active) { setSnapshot({ refreshKey, load }); setReading(false); } };
+    const settle = (load: Load) => {
+      if (!active) return;
+      setSnapshot(before => {
+        const last = before?.load;
+        // Keep one distinct, validated Explore observation for local inspection only.
+        if (load.kind === 'ready' && load.exploration && last?.kind === 'ready' && last.exploration
+          && last.hostKey === hostKey && last.goalId === goalId && !last.foldMonitoring && !load.foldMonitoring) {
+          const from = last.document.dataModel;
+          const to = load.document.dataModel;
+          if (from.loop?.id === to.loop?.id && (from.evidence?.length || from.metric)) {
+            const same = from.loop?.cycleId === to.loop?.cycleId &&
+              JSON.stringify([from.metric, from.evidence]) === JSON.stringify([to.metric, to.evidence]);
+            const previous = same ? last.previous : {
+              goal: from.goal, evidence: from.evidence ?? [], metric: from.metric ?? null, loop: from.loop ?? null,
+            };
+            return { refreshKey, load: { ...load, previous } };
+          }
+        }
+        return { refreshKey, load };
+      });
+      setReading(false);
+    };
     void Promise.all([
       api.getGoalDetail(goalId, controller.signal).then(value => ({ value }), (cause: unknown) => ({ cause })),
       api.getGoalSurface(goalId, stage ?? undefined, controller.signal).then(value => ({ value }), (cause: unknown) => ({ cause })),
@@ -170,11 +193,12 @@ function GoalSurfaceRenderer({ api, hostId = null, token, goalId, goalTitle = ''
       const saved = 'value' in stored ? readGoalSurfaceDocument(stored.value, goalId, cycleStage) : null;
       if (saved && 'document' in saved) {
         if (stage === null) setCurrent(saved.document.stage);
+        const explore = envelope?.source === 'synthesized' && !saved.refused && saved.document.stage === 'explore' &&
+          (!stage || stage === 'explore');
+        const exploration = explore && 'value' in detail && detail.value.goalId === goalId ? detail.value : undefined;
         settle({
           kind: 'ready', hostKey, goalId, document: saved.document, loops: rows, loopsSupported, writable: !api.demo, live: true,
-          exploration: envelope?.source === 'synthesized' && !saved.refused && saved.document.stage === 'explore' &&
-            (!stage || stage === 'explore') &&
-            'value' in detail && detail.value.goalId === goalId ? detail.value : undefined,
+          exploration, detailFailed: explore && !exploration,
           foldMonitoring: !loop && !envelope?.loop && !envelope?.activeCycle && unobservedExplore(saved.document),
           // The daemon's reason, when it refused the saved layout and sent one it made instead.
           refused: saved.refused ? { surface: null, issues: [{ code: 'hub_refused', path: '/surface', detail: saved.refused }] } : null,
@@ -336,6 +360,10 @@ function GoalSurfaceRenderer({ api, hostId = null, token, goalId, goalTitle = ''
         <button type="button" className="gs-outcome-close" aria-label={t('common.close')} onClick={() => setOutcome(null)}><IconClose size={12} /></button>
       </p>}
 
+    {ready?.detailFailed && renderExploration && <div className="goal-failure goal-home-failure" role="alert">
+      <IconAlertTriangle size={19} /><div>{t('loopx.home.readFailed')}</div>
+      <button type="button" className="ghost" disabled={reading} onClick={reload}>{t('common.retry')}</button>
+    </div>}
     {document && ready && !ready.live && <p className="gs-notice" role="status">
       <span>{t('a2ui.state.liveUnavailable')}</span>
       <button type="button" className="ghost" onClick={reload}>{t('common.retry')}</button>
@@ -346,8 +374,9 @@ function GoalSurfaceRenderer({ api, hostId = null, token, goalId, goalTitle = ''
         refused={ready?.refused ?? null} writable={!!ready?.writable} busy={reading}
         onSaved={handleInspectorSaved} />
     </div>}
-    {ready?.exploration && renderExploration && !reading && !issues.length ? <>
-      {renderExploration(ready.exploration, ready.document.dataModel)}
+    {ready?.exploration && renderExploration && !issues.length ? <>
+      {reading ? <div className="goal-home-loading" role="status" aria-busy="true">{t('common.loading')}</div>
+        : renderExploration(ready.exploration, ready.foldMonitoring ? { goal: ready.document.dataModel.goal } : ready.document.dataModel, ready.previous)}
       {ready.foldMonitoring ? <details className="goal-home-monitoring">
         <summary>{t('loopx.home.monitoring')}</summary>
         {content}
