@@ -13,6 +13,7 @@ from loopx.canary.maintainability_ratchet import (
     collect_module_metric_findings,
     collect_oversized_decision_functions,
     diff_scoped_module_ceiling_violations,
+    diff_scoped_pseudo_refactor_violations,
     evaluate_maintainability_findings,
     module_metric_baseline,
     module_metrics,
@@ -564,3 +565,167 @@ def test_module_ceiling_colocation_ignores_non_python_and_deleted_files(
         )
         == []
     )
+
+
+def test_pseudo_refactor_guardrail_catches_ast_mixin_glue_split_and_allows_real_shrink(
+    tmp_path: Path,
+) -> None:
+    from loopx.canary.premerge import _pseudo_refactor_guardrail_check
+
+    repo = tmp_path / "repo"
+    (repo / "loopx" / "pkg").mkdir(parents=True)
+    (repo / "loopx" / "pkg" / "engine.py").write_text(
+        "\n".join([f"x_{i} = {i}" for i in range(120)]) + "\n",
+        encoding="utf-8",
+    )
+    _git(repo, ["init", "-q"])
+    _git(repo, ["add", "."])
+    _git(repo, ["commit", "-q", "-m", "base"])
+
+    # Carve out an AST *Mixin class in a new sibling while net-increasing package lines (+30 glue).
+    (repo / "loopx" / "pkg" / "engine.py").write_text(
+        "\n".join([f"x_{i} = {i}" for i in range(60)]) + "\n",
+        encoding="utf-8",
+    )
+    (repo / "loopx" / "pkg" / "extra.py").write_text(
+        "class EngineExtraMixin:\n" + "\n".join([f"    y_{i} = {i}" for i in range(89)]) + "\n",
+        encoding="utf-8",
+    )
+    violations = diff_scoped_pseudo_refactor_violations(
+        repo,
+        ["loopx/pkg/engine.py", "loopx/pkg/extra.py"],
+        base_ref="HEAD",
+    )
+    assert len(violations) == 1
+    assert violations[0]["category"] == "mechanical_mixin_glue_split"
+    assert violations[0]["net_glue_lines"] == 30
+
+    check = _pseudo_refactor_guardrail_check(
+        changed_files=["loopx/pkg/engine.py", "loopx/pkg/extra.py"],
+        base_ref="HEAD",
+        execute=True,
+        repo_root=repo,
+    )
+    assert check is not None and check["ok"] is False
+    assert "mechanical Mixin/helper split" in check["detail"][0]
+
+    # Genuine shrink (total lines drop from 120 -> 100) clears the guardrail.
+    (repo / "loopx" / "pkg" / "extra.py").write_text(
+        "class EngineExtraMixin:\n" + "\n".join([f"    y_{i} = {i}" for i in range(39)]) + "\n",
+        encoding="utf-8",
+    )
+    assert (
+        diff_scoped_pseudo_refactor_violations(
+            repo,
+            ["loopx/pkg/engine.py", "loopx/pkg/extra.py"],
+            base_ref="HEAD",
+        )
+        == []
+    )
+
+
+def test_pseudo_refactor_guardrail_catches_additive_only_refactor_and_branch_merge_pollution(
+    tmp_path: Path,
+) -> None:
+    repo = tmp_path / "repo"
+    (repo / "loopx" / "core").mkdir(parents=True)
+    (repo / "loopx" / "core" / "existing.py").write_text("a = 1\n", encoding="utf-8")
+    _git(repo, ["init", "-q"])
+    _git(repo, ["add", "."])
+    _git(repo, ["commit", "-q", "-m", "base"])
+    base_sha = subprocess.check_output(
+        ["git", "-C", str(repo), "rev-parse", "HEAD"], text=True
+    ).strip()
+
+    # Additive-only refactor commit: claims refactor/unify, 0 deleted files, +180 production lines.
+    (repo / "loopx" / "core" / "wrapper.py").write_text(
+        "\n".join([f"line_{i} = {i}" for i in range(180)]) + "\n",
+        encoding="utf-8",
+    )
+    _git(repo, ["add", "."])
+    _git(repo, ["commit", "-q", "-m", "refactor: unify core wrapper"])
+
+    violations = diff_scoped_pseudo_refactor_violations(
+        repo, ["loopx/core/wrapper.py"], base_ref=base_sha
+    )
+    assert [v["category"] for v in violations] == ["additive_only_pseudo_refactor"]
+
+    # Deleting the old module turns it into genuine retirement and clears additive-only flag.
+    (repo / "loopx" / "core" / "existing.py").unlink()
+    _git(repo, ["add", "-A"])
+    _git(repo, ["commit", "-q", "-m", "refactor: retire existing module"])
+    assert (
+        diff_scoped_pseudo_refactor_violations(
+            repo, ["loopx/core/wrapper.py", "loopx/core/existing.py"], base_ref=base_sha
+        )
+        == []
+    )
+
+    # Merge commit + >= 25 changed files triggers branch_history_pollution.
+    _git(repo, ["checkout", "-q", "-b", "side", base_sha])
+    for i in range(25):
+        (repo / "loopx" / "core" / f"f_{i}.py").write_text("v = 1\n", encoding="utf-8")
+    _git(repo, ["add", "."])
+    _git(repo, ["commit", "-q", "-m", "side changes"])
+    _git(repo, ["checkout", "-q", "-"])
+    _git(repo, ["merge", "--no-ff", "-q", "side", "-m", "Merge branch 'side'"])
+
+    polluted = diff_scoped_pseudo_refactor_violations(
+        repo,
+        [f"loopx/core/f_{i}.py" for i in range(25)],
+        base_ref=base_sha,
+    )
+    assert any(v["category"] == "branch_history_pollution" for v in polluted)
+
+
+def test_pseudo_refactor_guardrail_allows_feat_commit_describing_refactor_rules_and_flags_deletion_only_mod(
+    tmp_path: Path,
+) -> None:
+    repo = tmp_path / "repo"
+    (repo / "loopx" / "core").mkdir(parents=True)
+    (repo / "loopx" / "core" / "a.py").write_text("a = 1\n", encoding="utf-8")
+    (repo / "loopx" / "core" / "b.py").write_text("b = 1\nc = 2\n", encoding="utf-8")
+    _git(repo, ["init", "-q"])
+    _git(repo, ["add", "."])
+    _git(repo, ["commit", "-q", "-m", "base"])
+    base_sha = subprocess.check_output(
+        ["git", "-C", str(repo), "rev-parse", "HEAD"], text=True
+    ).strip()
+
+    # Ordinary feat(...) commit whose title mentions anti-pseudo-refactor / refactor rules must pass.
+    (repo / "loopx" / "core" / "a.py").write_text(
+        "a = 1\n" + "\n".join(f"rule_{i} = {i}" for i in range(220)) + "\n",
+        encoding="utf-8",
+    )
+    (repo / "loopx" / "core" / "b.py").write_text("b = 1\n", encoding="utf-8")
+    _git(repo, ["add", "."])
+    _git(
+        repo,
+        [
+            "commit",
+            "-q",
+            "-m",
+            "feat(pr-review,canary): codify anti-pseudo-refactor guardrails for additive inflation",
+        ],
+    )
+    assert (
+        diff_scoped_pseudo_refactor_violations(
+            repo, ["loopx/core/a.py", "loopx/core/b.py"], base_ref=base_sha
+        )
+        == []
+    )
+    # Explicit refactor_intent=True still blocks the same +220/-1 deletion-only MODIFIED diff.
+    flagged_explicit = diff_scoped_pseudo_refactor_violations(
+        repo,
+        ["loopx/core/a.py", "loopx/core/b.py"],
+        base_ref=base_sha,
+        refactor_intent=True,
+    )
+    assert [v["category"] for v in flagged_explicit] == ["additive_only_pseudo_refactor"]
+
+    # Amending commit subject to refactor(...) with deletion-only MODIFIED file triggers the guardrail.
+    _git(repo, ["commit", "--amend", "-q", "-m", "refactor(core): unify runtime flow"])
+    flagged_refactor = diff_scoped_pseudo_refactor_violations(
+        repo, ["loopx/core/a.py", "loopx/core/b.py"], base_ref=base_sha
+    )
+    assert [v["category"] for v in flagged_refactor] == ["additive_only_pseudo_refactor"]

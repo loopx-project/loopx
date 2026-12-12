@@ -8,6 +8,7 @@ from importlib.util import resolve_name
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 from typing import Any, Mapping, Sequence
 
@@ -726,6 +727,199 @@ def diff_scoped_module_ceiling_violations(
                     "head_ceiling": head_ceiling,
                 }
             )
+    return sorted(violations, key=lambda item: str(item["id"]))
+
+
+_PSEUDO_REFACTOR_SPLIT_STEM_RE = re.compile(
+    r"(?:(?:^|[_-])mixins?$|_(?:helpers?|ops|methods|part\d+)$)",
+    re.IGNORECASE,
+)
+
+
+def _git_output(repository_root: Path, args: Sequence[str]) -> str | None:
+    result = subprocess.run(
+        ["git", *args],
+        cwd=repository_root,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+    )
+    return result.stdout if result.returncode == 0 else None
+
+
+def _defines_mixin_class(path: Path) -> bool:
+    try:
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    except (OSError, SyntaxError, UnicodeDecodeError):
+        return False
+    return any(
+        isinstance(node, ast.ClassDef) and node.name.endswith("Mixin")
+        for node in tree.body
+    )
+
+
+def diff_scoped_pseudo_refactor_violations(
+    repository_root: Path,
+    changed_files: Sequence[str],
+    *,
+    base_ref: str,
+    refactor_intent: bool | None = None,
+) -> list[dict[str, Any]]:
+    """Detect mechanical Mixin glue splits, additive-only pseudo-refactors, and branch pollution."""
+    from ..capabilities.pr_review_queue.architecture_assessment import (
+        claims_refactor_intent,
+    )
+
+    base = (base_ref or "origin/main").strip() or "origin/main"
+    violations: list[dict[str, Any]] = []
+
+    # 1. AST + line-delta mechanical Mixin/helper split check across changed loopx/**/*.py files.
+    by_dir: dict[str, list[tuple[str, int | None, int | None, Path]]] = {}
+    for changed in changed_files:
+        relative = str(changed).replace("\\", "/")
+        if not relative.startswith("loopx/") or not relative.endswith(".py"):
+            continue
+        checkout_path = repository_root / relative
+        base_text = _git_show_text(repository_root, base, relative)
+        base_lines = None if base_text is None else len(base_text.splitlines())
+        head_lines = module_metrics(checkout_path)["lines"] if checkout_path.is_file() else None
+        parent = Path(relative).parent.as_posix()
+        by_dir.setdefault(parent, []).append((relative, base_lines, head_lines, checkout_path))
+
+    for directory, entries in sorted(by_dir.items()):
+        has_deleted = any(base_l is not None and head_l is None for _, base_l, head_l, _ in entries)
+        if has_deleted:
+            continue
+        added_splits = [
+            rel
+            for rel, base_l, head_l, path in entries
+            if base_l is None
+            and head_l is not None
+            and (
+                bool(_PSEUDO_REFACTOR_SPLIT_STEM_RE.search(Path(rel).stem))
+                or _defines_mixin_class(path)
+            )
+        ]
+        if not added_splits:
+            continue
+        shrinking_siblings = [
+            rel
+            for rel, base_l, head_l, _ in entries
+            if base_l is not None and head_l is not None and (base_l - head_l) >= 20
+        ]
+        dir_base = sum(base_l or 0 for _, base_l, _, _ in entries)
+        dir_head = sum(head_l or 0 for _, _, head_l, _ in entries)
+        net_glue = dir_head - dir_base
+        if shrinking_siblings and net_glue >= 20:
+            violations.append(
+                {
+                    "id": _finding_id("mechanical_mixin_glue_split", display_path_text(directory)),
+                    "category": "mechanical_mixin_glue_split",
+                    "path": display_path_text(directory),
+                    "added_files": sorted(added_splits),
+                    "shrinking_siblings": sorted(shrinking_siblings),
+                    "dir_base_lines": dir_base,
+                    "dir_head_lines": dir_head,
+                    "net_glue_lines": net_glue,
+                }
+            )
+
+    # 2. Git commit-graph check for un-squashed branch-history pollution and additive-only refactor commits.
+    commit_count_raw = _git_output(repository_root, ["rev-list", "--count", f"{base}..HEAD"])
+    merge_count_raw = _git_output(repository_root, ["rev-list", "--count", "--merges", f"{base}..HEAD"])
+    commit_count = int(commit_count_raw.strip()) if commit_count_raw and commit_count_raw.strip().isdigit() else 0
+    merge_count = int(merge_count_raw.strip()) if merge_count_raw and merge_count_raw.strip().isdigit() else 0
+
+    numstat_raw = _git_output(
+        repository_root,
+        ["diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--numstat", base],
+    ) or ""
+    name_status_raw = _git_output(
+        repository_root,
+        ["diff", "--no-ext-diff", "--no-textconv", "--name-status", base],
+    ) or ""
+    deleted_paths: set[str] = set()
+    for status_line in name_status_raw.splitlines():
+        status_parts = status_line.split("\t")
+        if len(status_parts) >= 2 and status_parts[0].strip().upper() == "D":
+            deleted_paths.add(status_parts[1].replace("\\", "/"))
+
+    total_additions = 0
+    total_deletions = 0
+    prod_additions = 0
+    prod_deletions = 0
+    deleted_prod_files = 0
+    numstat_files = 0
+    for line in numstat_raw.splitlines():
+        parts = line.split("\t")
+        if len(parts) < 3:
+            continue
+        add_s, del_s, rel_path = parts[0], parts[1], parts[2].replace("\\", "/")
+        numstat_files += 1
+        added = int(add_s) if add_s.isdigit() else 0
+        deleted = int(del_s) if del_s.isdigit() else 0
+        total_additions += added
+        total_deletions += deleted
+        if rel_path.startswith("loopx/") and rel_path.endswith((".py", ".ts", ".tsx", ".js")):
+            prod_additions += added
+            prod_deletions += deleted
+            if rel_path in deleted_paths or (
+                not name_status_raw
+                and not (repository_root / rel_path).exists()
+                and _git_show_text(repository_root, base, rel_path) is not None
+            ):
+                deleted_prod_files += 1
+
+    effective_changed = max(len(changed_files), numstat_files)
+    total_churn = total_additions + total_deletions
+    if (
+        merge_count >= 1
+        and (effective_changed >= 25 or total_churn >= 1500 or commit_count >= 10)
+    ) or (
+        commit_count >= 15
+        and (effective_changed >= 30 or total_churn >= 2000)
+    ):
+        violations.append(
+            {
+                "id": "branch_history_pollution:HEAD",
+                "category": "branch_history_pollution",
+                "path": "HEAD",
+                "commit_count": commit_count,
+                "merge_commit_count": merge_count,
+                "changed_files": effective_changed,
+                "total_churn": total_churn,
+            }
+        )
+
+    if commit_count >= 1 or refactor_intent is not None:
+        subject = (_git_output(repository_root, ["log", "-1", "--format=%s"]) or "").strip()
+        claims_refactor = (
+            refactor_intent
+            if refactor_intent is not None
+            else claims_refactor_intent(subject)
+        )
+        net_prod = prod_additions - prod_deletions
+        if (
+            claims_refactor
+            and deleted_prod_files == 0
+            and net_prod >= 150
+            and prod_additions > prod_deletions * 1.5
+        ):
+            violations.append(
+                {
+                    "id": "additive_only_pseudo_refactor:HEAD",
+                    "category": "additive_only_pseudo_refactor",
+                    "path": "HEAD",
+                    "subject": subject,
+                    "production_additions": prod_additions,
+                    "production_deletions": prod_deletions,
+                    "net_production_lines": net_prod,
+                    "deleted_production_files": deleted_prod_files,
+                }
+            )
+
     return sorted(violations, key=lambda item: str(item["id"]))
 
 
