@@ -759,7 +759,7 @@ export function buildTimeline(events: StoredEvent[], speech: readonly VoiceTrans
           open.answer = null;
           open.work = null;
         }
-        items.push({ kind: 'user', key, turnId: turn, text: String(ev.data.text ?? ''), images: [], at: ev.ts, steered: true });
+        items.push({ kind: 'user', key, turnId: turn, text: String(ev.data.text ?? ''), images: Array.isArray(ev.data.images) ? ev.data.images : [], at: ev.ts, steered: true });
         break;
       }
       case 'turn.started': {

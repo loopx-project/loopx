@@ -287,8 +287,12 @@ rl.on('line', (line) => {
           return;
         }
         if (!running || cmd.message === 'reject guidance') return reply(null, false, 'guidance declined');
+        const delta = (cmd.images ?? []).map(img => {
+          if (img.type !== 'image' || img.path || img.mimeType !== 'image/png') throw Error('bad steer image');
+          return '[image:' + Buffer.from(img.data, 'base64').length + ']';
+        }).join('') + cmd.message;
         reply({ disposition: 'queued' });
-        out({ type: 'message_update', assistantMessageEvent: { type: 'text_delta', contentIndex: 0, delta: cmd.message } });
+        out({ type: 'message_update', assistantMessageEvent: { type: 'text_delta', contentIndex: 0, delta } });
         if (cmd.message === 'finish sample') {
           running = false;
           out({ type: 'agent_settled', aborted: false });

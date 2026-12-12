@@ -874,6 +874,17 @@ class PiSession implements AgentSession {
     return action === 'pause' ? '目标自动续跑已暂停。' : '已停止当前目标循环。';
   }
 
+  private async nativeImages(): Promise<boolean> {
+    const state = await this.request('get_state', {});
+    return !Array.isArray(state?.model?.input) || state.model.input.includes('image');
+  }
+
+  private promptContent(message: string, images: TurnInput['images'], native: boolean) {
+    if (!images.length) return { message };
+    if (!native) return { message: message + imagePathNote(images) };
+    return { message, images: images.map(({ data, mimeType }) => ({ type: 'image', data, mimeType })) };
+  }
+
   async prompt(input: TurnInput, hooks: TurnHooks): Promise<TurnResult> {
     if (this.turn || this.compacting) throw new Error('a turn is already running');
     let effectiveText = input.text;
@@ -910,12 +921,11 @@ class PiSession implements AgentSession {
       if (input.images.length) {
         hooks.emit({ type: 'turn.phase', data: { phase: 'image_check' } });
         // Ask the live session, avoiding a second process and its extension/MCP startup.
-        const state = await Promise.race([this.request('get_state', {}), result.then(() => null)]);
+        native = await Promise.race([this.nativeImages(), result.then(() => false)]);
         if (this.turn !== turn) return result;
-        native = !Array.isArray(state?.model?.input) || state.model.input.includes('image');
         hooks.emit({ type: 'turn.phase', data: { phase: 'image_ready', native } });
       }
-      let message = native ? effectiveText : effectiveText + imagePathNote(input.images);
+      let message = effectiveText;
       // Keep extension commands and prompt templates at the start of the message.
       // This is a conversational instruction, not a tool permission boundary.
       if (!effectiveText.trimStart().startsWith('/')) {
@@ -930,13 +940,10 @@ class PiSession implements AgentSession {
       turn.submitted = true;
       hooks.emit({ type: 'turn.phase', data: { phase: 'prompt_sent' } });
       await this.request('prompt', {
-        message,
+        ...this.promptContent(message, input.images, native),
         // Pi can start an extension-driven run between the hub's idle check
         // and this RPC. Let Pi enqueue the message atomically in that case.
         streamingBehavior: 'followUp',
-        ...(native && input.images.length
-          ? { images: input.images.map((img) => ({ type: 'image', data: img.data, mimeType: img.mimeType })) }
-          : {}),
       });
       if (!effectiveText.trimStart().startsWith('/')) this.clearPlanInstruction = false;
     } catch (err) {
@@ -968,11 +975,17 @@ class PiSession implements AgentSession {
     this.workMode = mode;
   }
 
-  steer(text: string): Promise<void> | undefined {
-    if (!this.turn?.started || this.turn.cancelRequested || this.compacting || this.activeCompaction) return;
-    // Pi checks streaming atomically with admission. Keep RPC input hooks and
-    // the same session even if the previous agent loop just settled.
-    return this.request('prompt', { message: text, streamingBehavior: 'steer' });
+  steer(input: TurnInput): Promise<void> | undefined {
+    const turn = this.turn;
+    if (!turn?.started || turn.cancelRequested || this.compacting || this.activeCompaction) return;
+    const submit = (native: boolean) => {
+      // Never let an image capability probe steer a successor or restart a stopped goal.
+      if (turn !== this.turn || turn.cancelRequested || this.compacting || this.activeCompaction) {
+        throw new Error('The active turn changed before image delivery');
+      }
+      return this.request('prompt', { ...this.promptContent(input.text, input.images, native), streamingBehavior: 'steer' });
+    };
+    return input.images.length ? this.nativeImages().then(submit) : submit(true);
   }
 
   async cancel(): Promise<void> {
