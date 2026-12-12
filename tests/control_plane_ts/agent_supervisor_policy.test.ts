@@ -332,3 +332,65 @@ test("buildSupervisorObservationPacket and prompt markdown enforce O(1) bounds a
   assert.equal(missingAll.decision_input_complete, false);
   assert.ok(((missingAll.payload_compaction as Record<string, unknown>).omitted_warning_count as number) > 50);
 });
+
+test("buildSupervisorObservationPacket preserves observed peers and separates off-page rows from truly missing peers on paginated projections", () => {
+  const peers = Array.from({length: 50}, (_, index) => `agent-${String(index + 1).padStart(2, "0")}`);
+  const supervisor = {agent_id: "agent-00", supervised_agents: peers};
+  // Simulate a single 24-row management projection page covering agent-00..agent-24
+  // where agent-05 is genuinely missing inside the loaded page and agent-25..agent-50 are off-page.
+  const loadedAgents: Array<Record<string, unknown>> = [{agent_id: "agent-00", state: "ready"}];
+  for (let index = 1; index <= 24; index += 1) {
+    if (index === 5) continue;
+    const agentId = `agent-${String(index).padStart(2, "0")}`;
+    loadedAgents.push(
+      index === 12
+        ? {agent_id: agentId, state: "executing", current_todo: {todo_id: "todo-12", title: "Active peer"}}
+        : {agent_id: agentId, state: "ready"},
+    );
+  }
+  const evidenceLogs: Record<string, {ok: boolean; ledger_count: number; matched_count: number; truncated: boolean; ledger: Array<Record<string, unknown>>}> = {};
+  for (const peerId of peers) {
+    evidenceLogs[peerId] = {ok: true, ledger_count: 1, matched_count: 1, truncated: false, ledger: []};
+  }
+
+  const packet = buildSupervisorObservationPacket(
+    "goal-paginated",
+    supervisor,
+    {
+      ok: true,
+      attention_queue: {items: [{goal_id: "goal-paginated", status: "active", waiting_on: "none"}]},
+      agent_management_projection: {
+        generated_at: "2026-12-12T10:00:00Z",
+        source_summary: {registered_agent_count: 51, projected_agent_count: loadedAgents.length},
+        agents: loadedAgents,
+      },
+    },
+    evidenceLogs,
+  );
+
+  const visiblePeers = packet.peers as Array<Record<string, unknown>>;
+  assert.equal(visiblePeers.length, MAX_SUPERVISOR_OBSERVATION_PEERS);
+  // agent-05 is genuinely missing within the loaded page (tier 0), agent-12 is active (tier 1),
+  // and the remaining 6 slots stay populated by observed ready peers — zero off-page placeholders.
+  assert.equal(visiblePeers[0].agent_id, "agent-05");
+  assert.equal(visiblePeers[0].state, "unknown");
+  assert.equal(visiblePeers[1].agent_id, "agent-12");
+  assert.equal(visiblePeers[1].state, "executing");
+  assert.ok(
+    visiblePeers.slice(1).every((row) => row.state !== "unknown" && row.state !== "not_loaded"),
+    `expected observed peers to retain visible slots, got ${JSON.stringify(visiblePeers.map((r) => [r.agent_id, r.state]))}`,
+  );
+  const fleet = packet.peer_fleet_summary as Record<string, unknown>;
+  assert.equal(fleet.total_supervised_count, 50);
+  assert.equal(fleet.visible_peer_count, MAX_SUPERVISOR_OBSERVATION_PEERS);
+  assert.equal(fleet.omitted_peer_count, 42);
+  assert.equal(fleet.distressed_peer_count, 1);
+  assert.equal(fleet.unloaded_peer_count, 26);
+  assert.equal(fleet.next_cursor, "agent-24");
+  const warnings = packet.warnings as string[];
+  assert.ok(warnings.includes("missing_agent_status:agent-05"));
+  assert.ok(warnings.includes("projection_page_truncated:26:after=agent-24"));
+  assert.ok(!warnings.includes("missing_agent_status:agent-25"));
+  const compaction = packet.payload_compaction as Record<string, unknown>;
+  assert.equal(compaction.full_detail_cold_path, "agent-directory --goal-id goal-paginated --cursor agent-24");
+});

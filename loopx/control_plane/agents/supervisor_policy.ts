@@ -32,6 +32,10 @@ const ACTIVE_PEER_STATES = new Set<string>([
   "active",
 ]);
 
+function compareCodePoint(left: string, right: string): number {
+  return left < right ? -1 : left > right ? 1 : 0;
+}
+
 const NEUTRAL_PEER_RUN_CLASSIFICATIONS = new Set<string>([
   "quota_slot_spent",
   "heartbeat_quiet_skip",
@@ -365,6 +369,26 @@ export function buildSupervisorObservationPacket(
   const contract = buildPeerSupervisorContract(goalId, supervisor);
   const attention = goalAttentionItem(statusPayload, goalId);
   const members = agentManagementItems(statusPayload);
+  const management = statusPayload.agent_management_projection;
+  const managementSummary = isPlainObject(management) && isPlainObject(management.source_summary)
+    ? management.source_summary
+    : {};
+  const managementAgents = isPlainObject(management) && Array.isArray(management.agents)
+    ? management.agents
+    : [];
+  let lastLoadedAgentId: string | null = null;
+  for (const row of managementAgents) {
+    if (!isPlainObject(row)) continue;
+    const id = compactPythonWhitespace(pythonStrOrEmpty(row.agent_id));
+    if (id && (lastLoadedAgentId === null || compareCodePoint(id, lastLoadedAgentId) > 0)) {
+      lastLoadedAgentId = id;
+    }
+  }
+  const registeredProjectionCount = intOrZero(managementSummary.registered_agent_count);
+  const projectedAgentCount = managementAgents.length > 0
+    ? managementAgents.length
+    : intOrZero(managementSummary.projected_agent_count);
+  const projectionPaginated = registeredProjectionCount > projectedAgentCount && lastLoadedAgentId !== null;
   const warnings: string[] = [];
   if (statusPayload.ok !== true) {
     warnings.push("status_projection_degraded");
@@ -383,15 +407,22 @@ export function buildSupervisorObservationPacket(
   let distressedPeerCount = 0;
   let activeExecutionPeerCount = 0;
   let managedSessionActiveCount = 0;
+  let unloadedPeerCount = 0;
   const supervisedAgents = contract.supervised_agents as string[];
   for (let index = 0; index < supervisedAgents.length; index += 1) {
     const agentId = supervisedAgents[index];
-    const member = members.get(agentId) ?? {};
+    const rawMember = members.get(agentId);
+    const memberPresent = rawMember !== undefined;
+    const member = rawMember ?? {};
+    const offPageUnloaded = !memberPresent
+      && projectionPaginated
+      && lastLoadedAgentId !== null
+      && compareCodePoint(agentId, lastLoadedAgentId) > 0;
     const rawEvidence = evidenceLogs[agentId];
     const evidence = isPlainObject(rawEvidence) ? rawEvidence : {};
     const ledger = Array.isArray(evidence.ledger) ? evidence.ledger : [];
     let hasPeerWarning = false;
-    if (Object.keys(member).length === 0) {
+    if (!memberPresent && !offPageUnloaded) {
       warnings.push(`missing_agent_status:${agentId}`);
       hasPeerWarning = true;
     }
@@ -399,10 +430,15 @@ export function buildSupervisorObservationPacket(
       warnings.push(`missing_evidence_log:${agentId}`);
       hasPeerWarning = true;
     }
+    if (offPageUnloaded) {
+      unloadedPeerCount += 1;
+    }
     const currentTodo = member.current_todo;
     const firstRow = ledger.length > 0 && isPlainObject(ledger[0]) ? ledger[0] : null;
-    const stateValue = isPythonTruthy(member.state) ? member.state! : "unknown";
-    const stateKey = pythonStrOrEmpty(stateValue).trim().toLowerCase() || "unknown";
+    const stateValue = offPageUnloaded
+      ? "not_loaded"
+      : (isPythonTruthy(member.state) ? member.state! : "unknown");
+    const stateKey = pythonStrOrEmpty(stateValue).trim().toLowerCase() || (offPageUnloaded ? "not_loaded" : "unknown");
     countsByState[stateKey] = (countsByState[stateKey] ?? 0) + 1;
     const executionSummary = summarizePeerExecution(member.execution);
     if (executionSummary.active === true) {
@@ -412,15 +448,17 @@ export function buildSupervisorObservationPacket(
       managedSessionActiveCount += 1;
     }
     const staleHint = member.stale_claim_hint ?? null;
-    const isDistressed = hasPeerWarning || staleHint !== null || DISTRESSED_PEER_STATES.has(stateKey);
+    const isDistressed = !offPageUnloaded
+      && (hasPeerWarning || staleHint !== null || DISTRESSED_PEER_STATES.has(stateKey));
     if (isDistressed) {
       distressedPeerCount += 1;
     }
     const isActive = isPlainObject(currentTodo) || ACTIVE_PEER_STATES.has(stateKey) || executionSummary.active === true;
-    const tier = isDistressed ? 0 : isActive ? 1 : 2;
+    const tier = isDistressed ? 0 : isActive ? 1 : offPageUnloaded ? 3 : 2;
     const row: JsonObject = {
       agent_id: agentId,
       state: stateValue,
+      ...(offPageUnloaded ? {projection_paginated: true} : {}),
       execution: executionSummary,
       current_todo: isPlainObject(currentTodo) ? {...currentTodo} : null,
       next_action: member.next_action ?? null,
@@ -438,6 +476,9 @@ export function buildSupervisorObservationPacket(
       },
     };
     rankedPeers.push({row, tier, index, stateKey});
+  }
+  if (unloadedPeerCount > 0 && lastLoadedAgentId !== null) {
+    warnings.push(`projection_page_truncated:${unloadedPeerCount}:after=${lastLoadedAgentId}`);
   }
 
   const peersTruncated = rankedPeers.length > MAX_SUPERVISOR_OBSERVATION_PEERS;
@@ -462,6 +503,8 @@ export function buildSupervisorObservationPacket(
     active_execution_peer_count: activeExecutionPeerCount,
     managed_session_active_count: managedSessionActiveCount,
     safe_for_host_restart: activeExecutionPeerCount === 0,
+    unloaded_peer_count: unloadedPeerCount,
+    ...(unloadedPeerCount > 0 && lastLoadedAgentId !== null ? {next_cursor: lastLoadedAgentId} : {}),
     counts_by_state: orderedStateCounts,
     truncated: omittedPeerCount > 0,
   };
@@ -472,7 +515,6 @@ export function buildSupervisorObservationPacket(
     rawUserTodos = attention.user_todos;
   }
   const userTodos = isPlainObject(rawUserTodos) ? rawUserTodos : {};
-  const management = statusPayload.agent_management_projection;
   const generatedAt = isPlainObject(management) ? (management.generated_at ?? null) : null;
 
   const contractErrorsTotal = isPythonTruthy(statusPayload.contract_errors_total_count)
@@ -489,6 +531,9 @@ export function buildSupervisorObservationPacket(
     ? intOrZero(userTodos.open)
     : intOrZero(userTodos.open_count);
 
+  const coldPath = unloadedPeerCount > 0 && lastLoadedAgentId !== null
+    ? `agent-directory --goal-id ${goalId} --cursor ${lastLoadedAgentId}`
+    : `agent-directory --goal-id ${goalId}`;
   return {
     ok: true,
     schema_version: SUPERVISOR_OBSERVATION_SCHEMA_VERSION,
@@ -512,16 +557,18 @@ export function buildSupervisorObservationPacket(
     peer_fleet_summary: peerFleetSummary,
     warnings: visibleWarnings,
     decision_input_complete: totalWarningCount === 0,
-    ...(omittedPeerCount > 0 || omittedWarningCount > 0
+    ...(omittedPeerCount > 0 || omittedWarningCount > 0 || unloadedPeerCount > 0
       ? {
         payload_compaction: {
           schema_version: SUPERVISOR_OBSERVATION_COMPACTION_SCHEMA_VERSION,
           max_visible_peers: MAX_SUPERVISOR_OBSERVATION_PEERS,
           omitted_peer_count: omittedPeerCount,
+          unloaded_peer_count: unloadedPeerCount,
           max_visible_warnings: MAX_SUPERVISOR_OBSERVATION_WARNINGS,
           omitted_warning_count: omittedWarningCount,
-          selection_policy: "distressed_then_active_then_idle",
-          full_detail_cold_path: `status --goal-id ${goalId}`,
+          selection_policy: "distressed_then_active_then_idle_then_unloaded",
+          full_detail_cold_path: coldPath,
+          ...(unloadedPeerCount > 0 && lastLoadedAgentId !== null ? {next_cursor: lastLoadedAgentId} : {}),
         },
       }
       : {}),

@@ -83,3 +83,135 @@ def test_unicode_separators_inside_json_are_not_record_boundaries(tmp_path, sepa
     before = path.read_bytes()
     assert log.SupervisorEventStore(path).load() == [event]
     assert path.read_bytes() == before
+
+
+def test_supervisor_observe_50_peers_hydrates_paginated_sqlite_projection_and_retrieves_omitted(tmp_path, monkeypatch):
+    from loopx.cli_runtime import main as loopx_main
+    from tests.control_plane.canonical_authority_fixture import (
+        isolate_sqlite_runtime,
+        promoted_create_fixture,
+    )
+
+    monkeypatch.setenv("LOOPX_USAGE_PING", "0")
+    isolate_sqlite_runtime(tmp_path, monkeypatch)
+    peers = [f"agent-{index:02d}" for index in range(1, 51)]
+    registry_path, runtime_root, _ = promoted_create_fixture(
+        tmp_path,
+        provider="sqlite",
+        goal_id="goal-fifty",
+        registered_agents=["agent-00", *peers],
+    )
+    registry_doc = json.loads(registry_path.read_text(encoding="utf-8"))
+    registry_doc["goals"][0]["coordination"]["supervisor"] = {
+        "agent_id": "agent-00",
+        "mode": "proposal_only",
+        "supervised_agents": peers,
+    }
+    registry_path.write_text(json.dumps(registry_doc, indent=2), encoding="utf-8")
+
+    def _run_json(argv: list[str]) -> dict:
+        import io
+        from contextlib import redirect_stdout
+
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            code = loopx_main(argv)
+        assert code == 0, buf.getvalue()
+        return json.loads(buf.getvalue())
+
+    added = _run_json(
+        [
+            "--format",
+            "json",
+            "--registry",
+            str(registry_path),
+            "--runtime-root",
+            str(runtime_root),
+            "todo",
+            "add",
+            "--goal-id",
+            "goal-fifty",
+            "--role",
+            "agent",
+            "--priority",
+            "P0",
+            "--claimed-by",
+            "agent-42",
+            "--operation-id",
+            "op-agent-42-work",
+            "--text",
+            "Advance page-2 peer work",
+        ]
+    )
+    assert added["ok"] is True
+
+    observed = _run_json(
+        [
+            "--format",
+            "json",
+            "--registry",
+            str(registry_path),
+            "--runtime-root",
+            str(runtime_root),
+            "supervisor-observe",
+            "--goal-id",
+            "goal-fifty",
+            "--agent-id",
+            "agent-00",
+        ]
+    )
+    assert observed["ok"] is True
+    fleet = observed["peer_fleet_summary"]
+    assert fleet["total_supervised_count"] == 50
+    assert fleet["visible_peer_count"] == 8
+    assert fleet["omitted_peer_count"] == 42
+    assert fleet["unloaded_peer_count"] == 0
+    assert fleet["distressed_peer_count"] == 0
+    visible = observed["peers"]
+    assert len(visible) == 8
+    assert all(row["state"] not in {"unknown", "not_loaded"} for row in visible), visible
+    assert visible[0]["agent_id"] == "agent-42"
+    assert visible[0]["current_todo"] is not None
+    cold_path = observed["payload_compaction"]["full_detail_cold_path"]
+    assert cold_path == "agent-directory --goal-id goal-fifty"
+
+    # Verify omitted peers beyond page 1 are genuinely retrievable via agent-directory pagination.
+    page1 = _run_json(
+        [
+            "--format",
+            "json",
+            "--registry",
+            str(registry_path),
+            "--runtime-root",
+            str(runtime_root),
+            "agent-directory",
+            "--goal-id",
+            "goal-fifty",
+            "--agent-id",
+            "agent-00",
+        ]
+    )
+    assert page1["ok"] is True
+    next_cursor = page1.get("pagination", {}).get("next_cursor") or page1.get("next_cursor")
+    assert isinstance(next_cursor, str) and next_cursor
+    page2 = _run_json(
+        [
+            "--format",
+            "json",
+            "--registry",
+            str(registry_path),
+            "--runtime-root",
+            str(runtime_root),
+            "agent-directory",
+            "--goal-id",
+            "goal-fifty",
+            "--agent-id",
+            "agent-00",
+            "--cursor",
+            next_cursor,
+        ]
+    )
+    assert page2["ok"] is True
+    page2_rows = page2.get("rows") or []
+    page2_ids = {row["agent_id"] for row in page2_rows if isinstance(row, dict) and "agent_id" in row}
+    assert "agent-42" in page2_ids

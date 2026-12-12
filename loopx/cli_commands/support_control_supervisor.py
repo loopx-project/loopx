@@ -6,6 +6,8 @@ from collections.abc import Callable
 from pathlib import Path
 
 from ..agent_registry import load_goal_from_registry, require_registered_agent_id
+from ..control_plane.agents.execution_facts import collect_agent_execution_facts
+from ..control_plane.agents.management_projection import build_agent_management_projection
 from ..control_plane.agents.supervisor import (
     build_supervisor_observation_packet,
     build_supervisor_prompt,
@@ -46,6 +48,89 @@ SUPERVISOR_CONTROL_COMMANDS = {
     "supervisor-observe",
     "supervisor-prompt",
 }
+MAX_SUPERVISOR_PROJECTION_PAGES = 64
+
+
+def _hydrate_supervised_agent_projection(
+    status_payload: dict[str, object],
+    *,
+    runtime_root: Path,
+    supervised_agents: list[str],
+) -> dict[str, object]:
+    """Walk agent_management_projection pages via after_agent_id until supervised peers are loaded."""
+
+    if not supervised_agents:
+        return status_payload
+    raw_projection = status_payload.get("agent_management_projection")
+    if not isinstance(raw_projection, dict):
+        return status_payload
+    raw_agents = raw_projection.get("agents")
+    if not isinstance(raw_agents, list) or not raw_agents:
+        return status_payload
+    source_summary = raw_projection.get("source_summary")
+    registered_count = (
+        int(source_summary.get("registered_agent_count") or 0)
+        if isinstance(source_summary, dict)
+        else 0
+    )
+    if registered_count <= len(raw_agents):
+        return status_payload
+    merged_agents: list[dict[str, object]] = [
+        dict(row) for row in raw_agents if isinstance(row, dict)
+    ]
+    seen_ids = {
+        str(row.get("agent_id") or "").strip()
+        for row in merged_agents
+        if str(row.get("agent_id") or "").strip()
+    }
+    target_ids = {
+        agent.strip()
+        for agent in supervised_agents
+        if isinstance(agent, str) and agent.strip()
+    }
+    if target_ids.issubset(seen_ids):
+        return status_payload
+    cursor = max(seen_ids) if seen_ids else ""
+    if not cursor:
+        return status_payload
+    execution_facts = collect_agent_execution_facts(
+        runtime_root=runtime_root,
+        status_payload=status_payload,
+    )
+    for _ in range(MAX_SUPERVISOR_PROJECTION_PAGES):
+        page = build_agent_management_projection(
+            status_payload,
+            execution_facts=execution_facts,
+            after_agent_id=cursor,
+        )
+        page_agents = page.get("agents") if isinstance(page, dict) else None
+        if not isinstance(page_agents, list) or not page_agents:
+            break
+        next_cursor = cursor
+        added = 0
+        for row in page_agents:
+            if not isinstance(row, dict):
+                continue
+            agent_id = str(row.get("agent_id") or "").strip()
+            if not agent_id:
+                continue
+            if agent_id > next_cursor:
+                next_cursor = agent_id
+            if agent_id not in seen_ids:
+                seen_ids.add(agent_id)
+                merged_agents.append(dict(row))
+                added += 1
+        if target_ids.issubset(seen_ids) or added == 0 or next_cursor == cursor:
+            break
+        cursor = next_cursor
+    updated_summary = dict(source_summary) if isinstance(source_summary, dict) else {}
+    updated_summary["projected_agent_count"] = len(merged_agents)
+    updated_projection = dict(raw_projection)
+    updated_projection["agents"] = merged_agents
+    updated_projection["source_summary"] = updated_summary
+    updated_status = dict(status_payload)
+    updated_status["agent_management_projection"] = updated_projection
+    return updated_status
 
 
 def register_supervisor_control_commands(
@@ -208,6 +293,11 @@ def handle_supervisor_control_command(
                 runtime_root_override=str(runtime_root),
                 limit=5,
                 goal_id=args.goal_id,
+            )
+            status_payload = _hydrate_supervised_agent_projection(
+                status_payload,
+                runtime_root=runtime_root,
+                supervised_agents=list(supervisor.get("supervised_agents") or []),
             )
             rollout_events = load_rollout_events(
                 rollout_event_log_path(runtime_root, args.goal_id),
