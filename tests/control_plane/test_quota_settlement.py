@@ -601,6 +601,16 @@ def test_only_terminal_closeout_requires_the_complete_settlement_chain(
         is None
     )
 
+    successor_replan = replace(incomplete, successor_replan_pending=True)
+    for no_follow_up in (False, True):
+        replan_error = _completion_settlement_error(
+            successor_replan,
+            no_follow_up=no_follow_up,
+        )
+        assert replan_error is not None
+        assert "successor_replan_required" in replan_error
+        assert "delivery_allowed=false" in replan_error
+
 
 @pytest.mark.parametrize(
     ("guard_state", "failure_kind"),

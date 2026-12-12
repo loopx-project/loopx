@@ -188,8 +188,21 @@ function binding(value: unknown): JsonObject {
     && ["all_registered", "selected"].includes(String(row.goal_scope))), "unsupported steward Goal scope");
   ensure(row.schema_version === BINDING_SCHEMA && ["project", "steward"].includes(String(row.context_kind))
     && (row.context_kind === "project" ? ["workspace_read", "workspace_write"].includes(String(row.grant)) : row.grant === "portfolio_read")
-    && (row.grant !== "workspace_write" || row.executor_endpoint_id === "codex") && row.enabled === true,
+    && (row.grant !== "workspace_write" || row.executor_endpoint_id === "codex"
+      || (!group && row.executor_endpoint_id === "antigravity")) && row.enabled === true,
     "unsupported conversation binding");
+  const hasExecutorModel = row.executor_model !== undefined;
+  const hasExecutorEffort = row.executor_reasoning_effort !== undefined;
+  ensure((!hasExecutorModel && !hasExecutorEffort) || row.context_kind === "project",
+    "executor model selection is only supported for project Chat bindings");
+  const executorModel = hasExecutorModel ? token(row.executor_model, "executor model") : undefined;
+  let executorEffort: string | undefined;
+  if (hasExecutorEffort) {
+    ensure(typeof row.executor_reasoning_effort === "string"
+      && ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"].includes(row.executor_reasoning_effort),
+      "executor reasoning effort is invalid");
+    executorEffort = row.executor_reasoning_effort;
+  }
   const targets = row.agent_targets === undefined ? [] : row.agent_targets;
   ensure(Array.isArray(targets) && targets.length <= 16 && ((row.context_kind === "project" && !group) || targets.length === 0),
     "invalid Agent target grant set");
@@ -205,6 +218,8 @@ function binding(value: unknown): JsonObject {
     operator_ref: ref(row.operator_ref, "verified operator identity"),
     context_kind: row.context_kind, project_ref: ref(row.project_ref, "workspace reference"),
     executor_endpoint_id: token(row.executor_endpoint_id, "executor endpoint"),
+    ...(executorModel !== undefined ? {executor_model: executorModel} : {}),
+    ...(executorEffort !== undefined ? {executor_reasoning_effort: executorEffort} : {}),
     grant: row.grant, enabled: true,
     ...(group ? {audience: "group", group_refs: groupRefs} : {}),
     ...(row.context_kind === "steward" ? {goal_ids: normalizeStewardGoalScope(row.goal_ids),

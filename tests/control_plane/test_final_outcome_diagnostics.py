@@ -206,9 +206,24 @@ def test_retry_history_uses_one_batch_and_never_retimes_the_source(monkeypatch):
     monkeypatch.setattr("loopx.control_plane.runtime.run_context_retention.now_utc_iso",
                         lambda: "2026-01-01T00:05:00Z")
     history = goal_semantic_history_from_runs([waiting] * 100 + [material_run()])
-    assert calls == [("quota.settlement.read", 100)]
+    # Older retries for the same (agent_id, todo_id) are shadowed by the newest
+    # non-quota row and do not need settlement qualification transport.
+    assert calls == [("quota.settlement.read", 1)]
     assert history["active_blocked_retry_runs"] == [waiting]
     assert waiting == original
+    # Distinct (agent_id, todo_id) waiting rows still qualify in one batch.
+    calls.clear()
+    distinct_waiting = [
+        {
+            **waiting,
+            "todo_id": f"todo_pending{i:03d}",
+            "blocked_retry": {**waiting["blocked_retry"], "todo_id": f"todo_pending{i:03d}"},
+        }
+        for i in range(5)
+    ]
+    distinct_history = goal_semantic_history_from_runs(distinct_waiting + [material_run()])
+    assert calls == [("quota.settlement.read", 5)]
+    assert distinct_history["active_blocked_retry_runs"] == distinct_waiting
     # One microsecond later the original clock expires; it is not renewed.
     monkeypatch.setattr("loopx.control_plane.runtime.run_context_retention.now_utc_iso",
                         lambda: "2026-01-01T00:05:00.000001Z")

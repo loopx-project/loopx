@@ -5,11 +5,16 @@ from __future__ import annotations
 
 import json
 import re
+import sys
 from pathlib import Path
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-ROOT_SOURCE = REPO_ROOT / "apps" / "presentation" / "dashboard"
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+from examples.legacy_dashboard_paths import legacy_dashboard_dir  # noqa: E402
+
+ROOT_SOURCE = legacy_dashboard_dir(REPO_ROOT)
 ROOT_BUNDLE = ROOT_SOURCE / "dist"
 CHAT_BUNDLE = REPO_ROOT / "loopx" / "web" / "chat"
 

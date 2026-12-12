@@ -95,7 +95,7 @@ def test_real_cli_rejects_partial_wait_edit_and_supports_explicit_repair(tmp_pat
 
 
 def test_public_update_commits_through_canonical_transaction(tmp_path, monkeypatch):
-    from loopx.control_plane.todos import authoring_scope, provider_update, resume_condition
+    from loopx.control_plane.todos import contract as authoring_scope, provider_update, resume_condition
 
     registry, _, _, waiting, successor = waiting_goal(tmp_path)
     actual = provider_update.effect_runtime_result

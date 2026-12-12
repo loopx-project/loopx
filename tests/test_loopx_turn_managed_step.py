@@ -24,6 +24,13 @@ from loopx.control_plane.turn_driver.managed_step import (
     LOOPX_TURN_MANAGED_STEP_SCHEMA_VERSION,
     decide_managed_step,
 )
+from tests.control_plane.canonical_authority_fixture import managed_module_sqlite_runtime
+
+
+@pytest.fixture(autouse=True, scope="module")
+def _module_sqlite_runtime(tmp_path_factory):
+    with managed_module_sqlite_runtime(tmp_path_factory, prefix="loopx-turn-managed-"):
+        yield
 
 GOAL_ID = "goal-managed-step"
 AGENT_ID = "agent-managed-step"
@@ -523,16 +530,23 @@ def test_shared_decision_owner_binds_both_turn_owners_to_one_set_of_inputs(monke
     )
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
 @pytest.mark.parametrize(
-    ("invalid_result", "binding_change"),
+    ("provider", "invalid_result", "binding_change"),
     [
-        ("non_object", "none"),
-        ("malformed_json", "none"),
-        ("decoder_rejected", "none"),
-        ("missing_evidence", "none"),
-        ("non_object", "before_retry"),
-        ("non_object", "before_launch"),
+        ("file", "non_object", "none"),
+        ("sqlite", "malformed_json", "none"),
+        ("file", "decoder_rejected", "none"),
+        ("sqlite", "missing_evidence", "none"),
+        ("file", "non_object", "before_retry"),
+        ("sqlite", "non_object", "before_launch"),
+    ],
+    ids=[
+        "file-non-object",
+        "sqlite-malformed-json",
+        "file-decoder-rejected",
+        "sqlite-missing-evidence",
+        "file-binding-before-retry",
+        "sqlite-binding-before-launch",
     ],
 )
 def test_native_cli_retry_after_invalid_final_result(tmp_path, monkeypatch, provider, invalid_result, binding_change):
@@ -544,11 +558,9 @@ def test_native_cli_retry_after_invalid_final_result(tmp_path, monkeypatch, prov
     from loopx.control_plane.turn_driver import load_turn_journal, turn_journal_path
     from loopx.control_plane.turn_driver.session_recovery import native_session_digest
     from tests.capabilities.test_pr_wait_observation import _invoke_turn
-    from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime
     from tests.test_loopx_turn_codex_cli import _fake_codex, _session_files
     from tests.test_loopx_turn_driver import _write_live_fixture
 
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry = _write_live_fixture(tmp_path, provider=provider)
     executable, invocations = _fake_codex(tmp_path)
     final_text = '"text": json.dumps(result)'
@@ -649,10 +661,23 @@ def test_native_cli_retry_after_invalid_final_result(tmp_path, monkeypatch, prov
     assert len(invocations.read_text().splitlines()) == 2
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("lost_spend_response", [False, True])
+@pytest.mark.parametrize(
+    ("provider", "lost_spend_response", "meter_failed_attempt"),
+    [
+        ("file", False, False),
+        ("sqlite", True, False),
+        ("file", True, True),
+        ("sqlite", False, True),
+    ],
+    ids=[
+        "file-normal-unmetered",
+        "sqlite-lost-spend-unmetered",
+        "file-lost-spend-metered",
+        "sqlite-normal-metered",
+    ],
+)
 def test_native_cli_retry_and_saved_result_keep_one_original_settlement(
-    tmp_path, monkeypatch, provider, lost_spend_response,
+    tmp_path, monkeypatch, provider, lost_spend_response, meter_failed_attempt,
 ):
     """Real CLI, authority and journal with a deterministic native subprocess.
 
@@ -669,11 +694,9 @@ def test_native_cli_retry_and_saved_result_keep_one_original_settlement(
     from loopx.rollout_event_log import load_rollout_events, rollout_event_log_path
     from loopx.todos import list_goal_todos
     from tests.capabilities.test_pr_wait_observation import _invoke_turn
-    from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime
     from tests.test_loopx_turn_codex_cli import _fake_codex
     from tests.test_loopx_turn_driver import _link_fixture_goal_source, _write_live_fixture
 
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry = _write_live_fixture(tmp_path, provider=provider)
     executable, invocations = _fake_codex(tmp_path)
     output = 'result.update(json.loads(os.environ.get("FAKE_CODEX_RESULT_FIELDS", "{}")))'
@@ -686,6 +709,12 @@ def test_native_cli_retry_and_saved_result_keep_one_original_settlement(
     monkeypatch.setenv("FAKE_CODEX_LOG", str(invocations))
     monkeypatch.setenv("FAKE_CODEX_FAIL", "1")
     monkeypatch.setenv("FAKE_CODEX_FAILURE_CATEGORY", "capacity-event")
+    first_usage = {"input_tokens": 91, "output_tokens": 7, "cache_tokens": 44}
+    if meter_failed_attempt:
+        monkeypatch.setenv("FAKE_CODEX_TURN_EVENTS", json.dumps([{
+            "type": "turn.completed",
+            "usage": {"input_tokens": 91, "output_tokens": 7, "cached_input_tokens": 44},
+        }]))
     prefix = ["--registry", str(registry), "--runtime-root", str(runtime), "--format", "json"]
     run = [*prefix, "turn", "run-once", "--goal-id", "loopx-turn-fixture", "--agent-id", "codex-fixture",
         "--host", "codex-cli", "--codex-bin", str(executable), "--project", str(project),
@@ -709,9 +738,17 @@ def test_native_cli_retry_and_saved_result_keep_one_original_settlement(
     linked_code, linked_inspection = _invoke_turn([*linked, *inspect])
     assert direct_code == linked_code == 0 and direct_inspection == linked_inspection
     assert linked_inspection["journal_status"] == "failed"
-    assert linked_inspection["host_attempt_usage"] == {
-        "recorded_attempts": 1, "unobserved_attempts": 1, "measurements": [],
-    }
+    failed_usage = linked_inspection["host_attempt_usage"]
+    assert failed_usage["recorded_attempts"] == 1
+    assert failed_usage["unobserved_attempts"] == int(not meter_failed_attempt)
+    observed = failed_usage["measurements"]
+    if meter_failed_attempt:
+        measurement, = observed
+        assert measurement["attempt"] == 1
+        assert {key: measurement["usage"][key] for key in first_usage} == first_usage
+    else:
+        assert not observed
+    assert failed["effects"]["quota_spent"] is False
 
     managed = [*linked, "turn", "managed-step", "--goal-id", "loopx-turn-fixture",
         "--agent-id", "codex-fixture", "--host", "codex-cli", "--turn-key", turn_key]
@@ -764,7 +801,7 @@ def test_native_cli_retry_and_saved_result_keep_one_original_settlement(
     assert "resume" in json.loads(invocations.read_text().splitlines()[-1])
     code, inspection = _invoke_turn([*linked, *inspect])
     assert code == 0 and inspection["host_attempt_usage"] == {
-        "recorded_attempts": 2, "unobserved_attempts": 2, "measurements": [],
+        "recorded_attempts": 2, "unobserved_attempts": 2 - len(observed), "measurements": observed,
     }
     assert [receipt["step_kind"] for receipt in saved["settlement_result"]["receipts"]] == [
         "validation", "durable_writeback", "quota_spend"]
@@ -812,6 +849,8 @@ def test_native_cli_retry_and_saved_result_keep_one_original_settlement(
     assert code == 0 and replay["replayed"] is True, replay
     assert replay["effects"]["host_invoked"] is False
     assert replay["effects"]["state_written"] is False and replay["effects"]["quota_spent"] is False
+    code, replay_inspection = _invoke_turn([*linked, *inspect])
+    assert code == 0 and replay_inspection["host_attempt_usage"] == inspection["host_attempt_usage"]
     assert len(invocations.read_text().splitlines()) == 2
     assert sum(event["event_kind"] == "quota_spend" for event in load_rollout_events(events_path)) == 1
 

@@ -10,6 +10,7 @@ type Probe = {
   todo_id?: string | null;
   replan_obligation_id?: string | null;
   request_subject?: ExecutionRequestSubject | null;
+  work_lane_obligation_id?: string | null;
 };
 
 const request = JSON.parse(await new Response(process.stdin).text()) as {probes: Probe[]};
@@ -21,6 +22,7 @@ const results = request.probes.map(probe => {
     todo_id: probe.todo_id ?? null,
     replan_obligation_id: probe.replan_obligation_id ?? null,
     ...(probe.request_subject == null ? {} : {request_subject: probe.request_subject}),
+    ...(probe.work_lane_obligation_id == null ? {} : {work_lane_obligation_id: probe.work_lane_obligation_id}),
   };
   try {
     const identity = settlementIdentity(input);

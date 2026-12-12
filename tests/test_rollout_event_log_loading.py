@@ -583,3 +583,26 @@ def test_iter_reverse_rollout_events_by_kind_matches_line_by_line_reverse_for_sm
             )
             == baseline
         )
+
+
+def test_iter_reverse_rollout_events_by_kind_handles_unicode_escape_and_literal_backslash(
+    tmp_path: Path,
+) -> None:
+    log_path = tmp_path / "escaped-events.jsonl"
+    raw_lines = [
+        b'{"event_kind":"quota_spend","id":"plain-1","schema_version":"loopx_rollout_event_v0"}',
+        b'{"event_kind":"quota_spend","id":"slash-2","note":"dir\\\\file","schema_version":"loopx_rollout_event_v0"}',
+        b'{"event_kind":"\\u0070r_review_ack","id":"u-escaped-3","schema_version":"loopx_rollout_event_v0"}',
+        b'{"event_kind":"pr_review_ack","id":"direct-4","schema_version":"loopx_rollout_event_v0"}',
+    ]
+    log_path.write_bytes(b"\n".join(raw_lines) + b"\n")
+
+    for size in (7, 64, 1024 * 1024):
+        events = list(
+            rollout_event_log.iter_reverse_rollout_events_by_kind(
+                log_path,
+                event_kind="pr_review_ack",
+                chunk_size=size,
+            )
+        )
+        assert [event["id"] for event in events] == ["direct-4", "u-escaped-3"]

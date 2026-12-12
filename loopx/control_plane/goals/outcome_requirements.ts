@@ -486,17 +486,28 @@ export function outcomePlanningReadback(acceptance: JsonObject, agentId: string)
  * Ownership alone neither establishes relevance nor proves independence.
  */
 export function outcomeContextNavigation(head: JsonObject, goalId: string, agentId: string,
-  todoId: string, acceptance: JsonObject): JsonObject | null {
+  todoId: string | null, acceptance: JsonObject): JsonObject | null {
   const declaration = acceptance.outcome_requirements as JsonObject | undefined;
   if (!declaration || !Array.isArray(declaration.outcomes)) return null;
   const outcomes = declaration.outcomes as JsonObject[];
   const work = indexCoordinationProjectionTodos(head, goalId).todos;
   const suggested = new Set<string>();
-  const related = new Set([todoId]);
+  const related = new Set<string>();
   const reasons = new Set<string>();
   if (declaration.current_lifetime !== true) reasons.add("outcome_lifetime_unavailable");
-  if (!work.has(todoId) || !outcomes.some(o => (o.todo_ids as string[]).includes(todoId)))
-    reasons.add("selected_work_unbound");
+  if (todoId !== null) {
+    related.add(todoId);
+    if (!work.has(todoId) || !outcomes.some(o => (o.todo_ids as string[]).includes(todoId)))
+      reasons.add("selected_work_unbound");
+  } else {
+    const owned = outcomes.filter(outcome => outcome.owner_agent_id === agentId);
+    if (!owned.length) return null;
+    for (const [id, item] of work) {
+      if (item.role === "agent" && item.claimed_by === agentId && item.status !== "done" &&
+          item.archive_state !== "archived") related.add(id);
+    }
+    for (const outcome of owned) suggested.add(String(outcome.id));
+  }
   if (Array.isArray(acceptance.criteria) && acceptance.criteria.length &&
       (acceptance.scope as JsonObject | undefined)?.kind !== "selected_work")
     reasons.add("goal_wide_acceptance");

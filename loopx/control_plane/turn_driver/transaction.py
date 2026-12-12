@@ -130,6 +130,13 @@ def build_loopx_turn_transaction_plan(
     settlement_identity: SettlementIdentity | None = None,
 ) -> dict[str, Any]:
     normalized_instance_id = normalize_turn_instance_id(turn_instance_id)
+    if (
+        normalized_instance_id is None
+        and settlement_identity is not None
+        and settlement_identity.todo_id is None
+        and settlement_identity.turn_instance_id
+    ):
+        normalized_instance_id = normalize_turn_instance_id(settlement_identity.turn_instance_id)
     identity = {
         "lineage": dict(lineage),
         "host": host,
@@ -240,7 +247,11 @@ def _settlement_identity(
         "todo_id": str(identity.get("todo_id") or ""),
         "effect_id": str(identity.get("effect_id") or ""),
     }
-    if identity.get("replan_obligation_id") is not None or identity.get("request_subject") is not None:
+    if (
+        identity.get("replan_obligation_id") is not None
+        or identity.get("request_subject") is not None
+        or identity.get("work_lane_obligation_id") is not None
+    ):
         try:
             parsed = SettlementIdentity.from_runtime_payload(identity)
         except RuntimeError:
@@ -248,6 +259,8 @@ def _settlement_identity(
         else:
             if parsed.request_subject is not None:
                 normalized["request_binding_id"] = parsed.binding_id
+            elif parsed.work_lane_obligation_id is not None:
+                normalized["work_lane_obligation_id"] = str(parsed.work_lane_obligation_id)
             else:
                 normalized["replan_obligation_id"] = str(parsed.replan_obligation_id)
     elif not all(normalized.values()):
@@ -360,6 +373,8 @@ def validate_loopx_turn_receipt(
                if settlement_identity.get("replan_obligation_id") else {}),
             **({"request_binding_id": settlement_identity["request_binding_id"]}
                if settlement_identity.get("request_binding_id") else {}),
+            **({"work_lane_obligation_id": settlement_identity["work_lane_obligation_id"]}
+               if settlement_identity.get("work_lane_obligation_id") else {}),
         },
         "settlement_effect_id": settlement_identity["effect_id"] or None,
         "result_kind": kind.value if kind is not None else None,

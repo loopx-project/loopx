@@ -1,0 +1,160 @@
+import { t } from '../i18n';
+import { statusWord, type GoalState } from './launch';
+import { countHostTurnStates, type LoopxAttention, type LoopxGoal } from './status';
+
+export type GoalStatusTone = 'running' | 'pending' | 'attention' | 'paused' | 'deleted' | 'issue' | 'neutral';
+
+export interface GoalStatusBadge {
+  label: string;
+  tone: GoalStatusTone;
+  /** True only when an observed host turn is actively running. */
+  live: boolean;
+}
+
+export interface GoalTodoProgress {
+  done: number;
+  total: number;
+  percent: number;
+}
+
+/** Matches boilerplate Goal-advancement prefixes emitted by Core todos when repeating the Goal title. */
+const GOAL_SUMMARY_PREFIX = /^(?:(?:推进|执行|完成|处理|继续|跟进)?(?:当前)?(?:目标|任务|goal)|(?:advance|continue|work\s+on|complete|execute|pursue)\s+(?:(?:this|the)\s+)?goal|goal)\s*[:：\-–—]\s*/i;
+
+/** System-generated bootstrap / domain-adapter boilerplate that adds zero real Goal context. */
+const PLACEHOLDER_GOAL_TEXT = [
+  /^initial\s+routing\s+is\s+owned\s+by\s+the\s+connected\s+domain\s+adapter\.?$/i,
+  /^improve\s+this\s+project\s+through\s+bounded,\s*verified\s+goal\s+segments\.?$/i,
+  /^(?:-\s*)?no\s+explicit\s+goal\s+document\s+was\s+provided\s+during\s+bootstrap\.?$/i,
+];
+
+/** Returns true when `raw` is a default bootstrap or routing placeholder rather than real Goal progress. */
+export function isPlaceholderGoalText(raw: string | null | undefined): boolean {
+  const trimmed = typeof raw === 'string' ? raw.trim() : '';
+  if (!trimmed) return true;
+  return PLACEHOLDER_GOAL_TEXT.some((pattern) => pattern.test(trimmed));
+}
+
+/** Returns true only when todos reflect real decomposition or completion (hides default 0/1 placeholder). */
+export function hasMeaningfulGoalProgress(progress: GoalTodoProgress | null | undefined): progress is GoalTodoProgress {
+  return Boolean(progress && (progress.total >= 2 || progress.done > 0));
+}
+
+/**
+ * Normalize a Goal title or candidate summary to detect mechanical boilerplate repetition
+ * (e.g. `[P1] Advance goal: <same title>` or truncated prefixes of the Goal title).
+ */
+function normalizeGoalComparisonText(raw: string): string {
+  let text = raw.trim();
+  // Strip leading priority markers like "[P1]", "(P0)", "P1:", "P2 -".
+  text = text.replace(/^(?:[[(（【]\s*P[0-4]\s*[\])）】]|P[0-4]\s*[:：\-–—])\s*/i, '');
+  // Strip mechanical advancement prefixes before comparing against the title.
+  text = text.replace(GOAL_SUMMARY_PREFIX, '');
+  return text
+    .replace(/\s+/g, ' ')
+    .replace(/(?:\.\.\.|…)+$/g, '')
+    .replace(/[。．.!！?？;；:：,，\s]+$/g, '')
+    .trim()
+    .toLocaleLowerCase();
+}
+
+/** Returns true when `candidate` merely repeats `title` or emits default system boilerplate. */
+export function isRedundantGoalSummary(title: string | null | undefined, candidate: string | null | undefined): boolean {
+  if (isPlaceholderGoalText(candidate)) return true;
+  const normCandidate = candidate ? normalizeGoalComparisonText(candidate) : '';
+  if (!normCandidate) return true;
+  const normTitle = title ? normalizeGoalComparisonText(title) : '';
+  if (!normTitle) return false;
+  if (normCandidate === normTitle) return true;
+  // Treat truncated prefixes of the title (or tiny punctuation/suffix echoes) as redundant.
+  if (normCandidate.length >= 8 && normTitle.startsWith(normCandidate)) return true;
+  if (normTitle.length >= 8 && normCandidate.startsWith(normTitle) && normCandidate.length <= normTitle.length + 4) return true;
+  return false;
+}
+
+/** Pick the first candidate summary that carries genuinely distinct next-step context beyond `title`. */
+export function selectGoalSummary(
+  title: string | null | undefined,
+  candidates: ReadonlyArray<string | null | undefined>,
+): string | null {
+  for (const raw of candidates) {
+    const trimmed = typeof raw === 'string' ? raw.trim() : '';
+    if (trimmed && !isRedundantGoalSummary(title, trimmed)) return trimmed;
+  }
+  return null;
+}
+
+/** Resolve truthful status label, semantic tone, and observed-liveness cue for a Goal. */
+export function goalStatusInfo(opts: {
+  missing?: boolean;
+  goal?: LoopxGoal | null;
+  state?: GoalState | null;
+  attention?: LoopxAttention | null;
+  freshness?: 'fresh' | 'unavailable' | null;
+}): GoalStatusBadge | null {
+  if (opts.missing) {
+    return { label: t('sidebar.loopxDeleted'), tone: 'deleted', live: false };
+  }
+  const activation = opts.goal?.activationState ?? opts.state?.activation ?? null;
+  const rawStatus = opts.state?.status ?? opts.goal?.status ?? opts.attention?.status ?? null;
+  if (activation === 'stopped' || rawStatus === 'stopped') {
+    return { label: t('loopx.stoppedShort'), tone: 'paused', live: false };
+  }
+  if (!rawStatus) {
+    if (opts.freshness === 'unavailable') {
+      return { label: t('loopx.goal.status.unknown'), tone: 'issue', live: false };
+    }
+    return null;
+  }
+
+  const label = statusWord(rawStatus);
+  const observedLive = countHostTurnStates(opts.goal?.hostTurns).live > 0;
+  const waitingOnUser =
+    rawStatus === 'active_state_user_gate'
+    || rawStatus === 'active_state_user_todo'
+    || opts.attention?.waitingOn === 'user'
+    || opts.attention?.waitingOn === 'owner';
+
+  if (waitingOnUser) {
+    return { label, tone: 'attention', live: observedLive };
+  }
+  if (
+    rawStatus === 'state_incomplete'
+    || rawStatus === 'state_projection_gap'
+    || rawStatus === 'run_artifact_missing'
+  ) {
+    return { label, tone: 'issue', live: false };
+  }
+  if (rawStatus === 'active' || observedLive) {
+    return { label, tone: 'running', live: observedLive };
+  }
+  if (
+    rawStatus === 'connected_without_run'
+    || rawStatus === 'active_state_agent_todo'
+    || rawStatus === 'state_refreshed'
+  ) {
+    return { label, tone: 'pending', live: false };
+  }
+  return { label, tone: 'neutral', live: false };
+}
+
+/** Compute bounded todo completion counts and percentage from live Goal bar state or cached attention. */
+export function goalTodoProgress(
+  state: GoalState | null | undefined,
+  attention: LoopxAttention | null | undefined,
+): GoalTodoProgress | null {
+  const total = state
+    ? state.agentTodos.total + state.userTodos.total
+    : attention
+      ? attention.agentTodos.total + attention.userTodos.total
+      : null;
+  const done = state
+    ? state.agentTodos.total + state.userTodos.total - state.agentTodos.open - state.userTodos.open
+    : attention
+      ? attention.agentTodos.done + attention.userTodos.done
+      : null;
+  if (total === null || done === null) return null;
+  const safeTotal = Math.max(0, total);
+  const safeDone = Math.max(0, Math.min(safeTotal, done));
+  const percent = safeTotal > 0 ? Math.min(100, Math.round((safeDone / safeTotal) * 100)) : 0;
+  return { done: safeDone, total: safeTotal, percent };
+}

@@ -29,7 +29,6 @@ from loopx.control_plane.quota import (
     slot_preview_settlement,
     slot_preview_workspace,
     spend_commit,
-    void_commit,
 )
 from loopx.control_plane.quota.settlement import QuotaSettlementReadback
 
@@ -214,7 +213,7 @@ def test_slot_accounting_modules_meet_zero_any_size_and_identity_contracts() -> 
         "build_quota_slot_void_preview_for_decision",
         "record_quota_slot_void_from_preview",
     ):
-        assert getattr(slot_accounting, name) is getattr(void_commit, name), name
+        assert callable(getattr(slot_accounting, name)), name
 
 
 @pytest.mark.parametrize("bad_goal_id", ["", "../escape", "nested/goal", "."])
@@ -521,11 +520,65 @@ def test_run_index_malformed_lines_isolation_and_lazy_tail_scan(
     )
 
     # OSError during read fails closed safely.
-    def raise_oserror(*_args: object, **_kwargs: object) -> str:
+    def raise_oserror(*_args: object, **_kwargs: object) -> object:
         raise OSError("unreadable index")
 
-    monkeypatch.setattr(Path, "read_text", raise_oserror)
+    monkeypatch.setattr(Path, "open", raise_oserror)
     assert slot_accounting._latest_unspent_turn_settlement_run(runtime, GOAL_ID) is None
+
+
+def test_iter_reversed_goal_run_index_records_multi_chunk_utf8_crlf_and_tail_early_exit(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    runtime = tmp_path / "runtime"
+    index_path = runtime / "goals" / GOAL_ID / "runs" / "index.jsonl"
+    index_path.parent.mkdir(parents=True, exist_ok=True)
+    chunk_size = slot_preview_settlement._REVERSE_INDEX_CHUNK_BYTES
+
+    # Row 1 exceeds 64 KiB with a multi-byte UTF-8 marker straddling chunk boundaries.
+    row1 = {"classification": "seed-long", "seq": 1, "pad": ("流" * 100) + ("a" * (chunk_size + 1024))}
+    # Row 2 uses CRLF and spans another chunk boundary.
+    row2 = {"classification": "seed-crlf", "seq": 2, "pad": "b" * (chunk_size + 512)}
+    # Row 3 is the latest qualifying delivery at EOF (no trailing newline).
+    row3 = {
+        "generated_at": "2026-01-01T00:05:00+00:00",
+        "classification": "validated_delivery_fixture",
+        "delivery_outcome": "outcome_progress",
+        "agent_id": AGENT_ID,
+        "marker": "尾行-utf8",
+    }
+    raw_payload = (
+        json.dumps(row1, ensure_ascii=False)
+        + "\n"
+        + json.dumps(row2, ensure_ascii=False)
+        + "\r\n"
+        + json.dumps(row3, ensure_ascii=False)
+    )
+    index_path.write_bytes(raw_payload.encode("utf-8"))
+
+    # Full chronological loader preserves exact multi-chunk order and UTF-8 fidelity.
+    assert slot_preview_settlement.load_goal_run_index_records(runtime, GOAL_ID) == [
+        row1,
+        row2,
+        row3,
+    ]
+
+    # Tail-first selection reads only the tail chunk and never parses earlier multi-chunk rows.
+    real_loads = json.loads
+    parse_calls = 0
+
+    def counting_loads(payload: str) -> object:
+        nonlocal parse_calls
+        parse_calls += 1
+        return real_loads(payload)
+
+    monkeypatch.setattr(json, "loads", counting_loads)
+    found = slot_preview_settlement.select_latest_unspent_turn_settlement_run(
+        runtime, GOAL_ID, agent_id=AGENT_ID
+    )
+    assert found == row3
+    assert parse_calls == 1
 
 
 def test_latest_run_monkeypatch_seam_and_status_mutation_isolation(

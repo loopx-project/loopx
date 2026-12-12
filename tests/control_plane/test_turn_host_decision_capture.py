@@ -18,8 +18,18 @@ from loopx.control_plane.turn_driver.decision_capture import (
 )
 from loopx.control_plane.turn_driver.journal_store import load_loopx_turn_plan_from_journal, turn_journal_path
 from loopx.control_plane.todos.active_state_todo_parser import parse_active_state_todos
-from tests.control_plane.canonical_authority_fixture import initialize_canonical_authority, isolate_sqlite_runtime
+from tests.control_plane.canonical_authority_fixture import (
+    initialize_canonical_authority,
+    isolate_sqlite_runtime,
+    managed_module_sqlite_runtime,
+)
 from tests.control_plane.host_process_fixture import assert_host_task_context
+
+
+@pytest.fixture(autouse=True, scope="module")
+def _module_sqlite_runtime(tmp_path_factory):
+    with managed_module_sqlite_runtime(tmp_path_factory, prefix="turn-host-decision-capture-"):
+        yield
 
 
 def _fixture_module():
@@ -95,44 +105,39 @@ def _shared_complete_host_request_seed(tmp_path_factory):
     from loopx.control_plane.quota.turn_envelope import build_turn_envelope
 
     root = tmp_path_factory.mktemp("shared-complete-host-request")
-    mp = pytest.MonkeyPatch()
-    try:
-        isolate_sqlite_runtime(root, mp)
-        fixture = _fixture_module()
-        project, runtime, _workspace, registry = fixture._write_fixture(root, turn_count=2)
-        state = project / ".codex/goals" / fixture.GOAL_ID / "ACTIVE_GOAL_STATE.md"
-        summary = parse_active_state_todos(state.read_text(), state_path=state, item_limit=None)
-        initialize_canonical_authority(
-            runtime,
-            fixture.GOAL_ID,
-            build_todo_runtime_shadow_projection(
-                goal_id=fixture.GOAL_ID,
-                handoff_mode="soft_claim",
-                todos=summary["agent_todos"]["items"],
-            ),
-            state_path=state,
-            provider="sqlite",
-        )
-        code, plan = fixture._run_cli([
-            "--registry", str(registry), "--runtime-root", str(runtime),
-            "--format", "json", "turn", "plan", "--goal-id", fixture.GOAL_ID,
-            "--agent-id", fixture.AGENT_ID, "--turn-instance-id", "optional-host-source",
-            "--host", "generic-cli", "--iteration-context", "fresh",
-            "--execution-mode", "isolated-headless", "--include-transaction-detail",
-        ])
-        assert code == 0, plan
-        contract = plan["work_contract"]
-        assert contract["schema_version"] == "loopx_turn_envelope_v1"
-        legacy = {
-            **build_loopx_turn_host_request(plan),
-            "schema_version": "loopx_turn_host_request_v0",
-            "turn_envelope": build_turn_envelope(contract),
-        }
-        legacy.pop("source_decision_hash", None)
-        legacy.pop("detail_ref", None)
-        return legacy, contract
-    finally:
-        mp.undo()
+    fixture = _fixture_module()
+    project, runtime, _workspace, registry = fixture._write_fixture(root, turn_count=2)
+    state = project / ".codex/goals" / fixture.GOAL_ID / "ACTIVE_GOAL_STATE.md"
+    summary = parse_active_state_todos(state.read_text(), state_path=state, item_limit=None)
+    initialize_canonical_authority(
+        runtime,
+        fixture.GOAL_ID,
+        build_todo_runtime_shadow_projection(
+            goal_id=fixture.GOAL_ID,
+            handoff_mode="soft_claim",
+            todos=summary["agent_todos"]["items"],
+        ),
+        state_path=state,
+        provider="sqlite",
+    )
+    code, plan = fixture._run_cli([
+        "--registry", str(registry), "--runtime-root", str(runtime),
+        "--format", "json", "turn", "plan", "--goal-id", fixture.GOAL_ID,
+        "--agent-id", fixture.AGENT_ID, "--turn-instance-id", "optional-host-source",
+        "--host", "generic-cli", "--iteration-context", "fresh",
+        "--execution-mode", "isolated-headless", "--include-transaction-detail",
+    ])
+    assert code == 0, plan
+    contract = plan["work_contract"]
+    assert contract["schema_version"] == "loopx_turn_envelope_v1"
+    legacy = {
+        **build_loopx_turn_host_request(plan),
+        "schema_version": "loopx_turn_host_request_v0",
+        "turn_envelope": build_turn_envelope(contract),
+    }
+    legacy.pop("source_decision_hash", None)
+    legacy.pop("detail_ref", None)
+    return legacy, contract
 
 
 @pytest.fixture
@@ -182,10 +187,9 @@ def test_staged_turn_capture_binds_exact_bytes_before_publication(_shared_comple
         pytest.param("file", "danger-full-access", id="danger-full-access-file"),
     ],
 )
-def test_codex_consumes_original_decision_inline(tmp_path, monkeypatch, provider, sandbox):
+def test_codex_consumes_original_decision_inline(tmp_path, provider, sandbox):
     from tests.control_plane.host_process_fixture import write_python_host_fixture
 
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     fixture = _fixture_module()
     project, runtime, workspace, registry = fixture._write_fixture(tmp_path, turn_count=2)
     state = project / ".codex/goals" / fixture.GOAL_ID / "ACTIVE_GOAL_STATE.md"
@@ -746,8 +750,7 @@ def test_typed_result_recovery_does_not_start_a_pending_goal_host(
         pytest.param("file", "", id="unconfirmed-file"),
     ],
 )
-def test_todo_scope_turn_requires_unambiguous_native_identity(tmp_path, monkeypatch, provider, returned_id):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
+def test_todo_scope_turn_requires_unambiguous_native_identity(tmp_path, provider, returned_id):
     fixture = _fixture_module()
     project, runtime, workspace, registry = fixture._write_fixture(tmp_path, turn_count=1)
     state = project / ".codex/goals" / fixture.GOAL_ID / "ACTIVE_GOAL_STATE.md"
@@ -821,7 +824,6 @@ def test_real_host_reads_original_capture_after_source_change(
         raise AssertionError("native launch reinterpreted historical selection")
 
     monkeypatch.setattr(turn_decision, "selected_turn_todo", legacy_launch_selection, raising=False)
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     f = _fixture_module()
     project, runtime, workspace, registry = f._write_fixture(tmp_path, turn_count=2)
     state = project / ".codex/goals" / f.GOAL_ID / "ACTIVE_GOAL_STATE.md"
@@ -883,7 +885,11 @@ def test_real_host_reads_original_capture_after_source_change(
     request = json.loads((workspace / "received.txt").read_text().split("Turn request:\n", 1)[1])
     assert "turn_envelope" not in request
     detail = request["detail_ref"]
-    source_detail = {key: value for key, value in detail.items() if key != "context_read"}
+    source_detail = {
+        key: value
+        for key, value in detail.items()
+        if key not in {"context_read", "context_read_command", "offloaded_pointers", "section_digests"}
+    }
     capture = detail["captured_decision"]
     assert capture["turn_instance_id"] == "original-observation"
     assert capture["turn_key"] == request["turn_key"]
@@ -899,6 +905,12 @@ def test_real_host_reads_original_capture_after_source_change(
     else:
         assert original.endswith(b"\n") and b"\n" not in original[:-1]
     source_a = json.loads(original)
+
+    def restore_original_capture():
+        descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(descriptor, "wb") as snapshot:
+            snapshot.write(original)
+
     assert_host_task_context(request, source_a)
     assert source_a["goal_id"] == f.GOAL_ID
     assert source_a["agent_identity"]["agent_id"] == f.AGENT_ID
@@ -973,7 +985,7 @@ def test_real_host_reads_original_capture_after_source_change(
             assert (workspace / "received.txt").read_bytes() == received_before
             assert f._quota_spend_count(runtime) == 0
             path.unlink()
-            path.write_bytes(original)
+            restore_original_capture()
         for corrupt in (True, False):
             if corrupt:
                 path.write_text(json.dumps({**source_a, "reason": "replaced evidence"}))
@@ -983,7 +995,7 @@ def test_real_host_reads_original_capture_after_source_change(
             assert code == 1, rejected
             assert (workspace / "received.txt").read_bytes() == received_before
             assert f._quota_spend_count(runtime) == 0
-            path.write_bytes(original)
+            restore_original_capture()
         # The snapshot remains readable when live work changes. Launching it
         # again also requires the current Todo to match the original work.
         if restore_live_work:
@@ -1027,7 +1039,7 @@ def test_real_host_reads_original_capture_after_source_change(
             staged.publish()
     else:
         assert complete_host_input(build_loopx_turn_host_request(staged.publish()))["detail_ref"] == source_detail
-    path.write_bytes(original)
+    restore_original_capture()
     path.write_text(json.dumps({**source_a, "reason": "changed during admission"}))
     changed = path.read_bytes()
     with pytest.raises(ValueError, match="changed before publication"):
@@ -1037,7 +1049,7 @@ def test_real_host_reads_original_capture_after_source_change(
     with pytest.raises(ValueError, match="missing"):
         staged.publish()
     assert not path.exists()
-    path.write_bytes(original)
+    restore_original_capture()
     assert complete_host_input(build_loopx_turn_host_request(staged.publish()))["detail_ref"] == source_detail
     assert path.read_bytes() == original
     # Corrupt/missing evidence cannot be replaced by the caller's new guard.
@@ -1221,8 +1233,7 @@ def test_complete_dsh_binds_session_and_tools_to_shared_work(
         pytest.param("file", "generic_stdio", id="generic-stdio-file"),
     ],
 )
-def test_real_dsh_cli_preserves_complete_input_and_once_only_settlement(tmp_path, monkeypatch, provider, launch):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
+def test_real_dsh_cli_preserves_complete_input_and_once_only_settlement(tmp_path, provider, launch):
     fixture = _fixture_module()
     project, runtime, workspace, registry = fixture._write_fixture(tmp_path, turn_count=2)
     state = project / ".codex/goals" / fixture.GOAL_ID / "ACTIVE_GOAL_STATE.md"
@@ -1279,10 +1290,9 @@ def test_real_dsh_cli_preserves_complete_input_and_once_only_settlement(tmp_path
 
 @pytest.mark.skipif(os.name != "posix", reason="the deterministic TraeX executable uses a POSIX shebang")
 def test_real_traex_cli_checks_the_adapter_before_dispatch_and_replays_once(
-    tmp_path, monkeypatch,
+    tmp_path,
 ):
     provider = "sqlite"
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     fixture = _fixture_module()
     project, runtime, workspace, registry = fixture._write_fixture(tmp_path, turn_count=2)
     state = project / ".codex/goals" / fixture.GOAL_ID / "ACTIVE_GOAL_STATE.md"
@@ -1312,7 +1322,12 @@ def test_real_traex_cli_checks_the_adapter_before_dispatch_and_replays_once(
         "original = Path(ref['path']).read_bytes()\n"
         "assert ref['source_hash_ref'] == '$.source_decision_hash'\n"
         "assert source['source_decision_hash'] == json.loads(original)['contract_binding']['content_hash']\n"
-        "assert json.loads(original)['interaction_contract']['agent_channel'] == contract['interaction_contract']['agent_channel']\n"
+        "orig_agent = json.loads(original)['interaction_contract']['agent_channel']\n"
+        "ctx_agent = contract['interaction_contract']['agent_channel']\n"
+        "for k in ('primary_action', 'must_attempt', 'delivery_allowed', 'quiet_noop_allowed', 'required_reads'):\n"
+        "    assert orig_agent[k] == ctx_agent[k], k\n"
+        "assert ctx_agent['work_context']['sources_offloaded'] is True\n"
+        "assert '/interaction_contract/agent_channel/work_context/sources' in source['detail_ref']['offloaded_pointers']\n"
         "assert ref['sha256'] == hashlib.sha256(original).hexdigest()\n"
         "assert 'run detail_ref.context_read' in prompt\n"
         "reader = source['detail_ref']['context_read']\n"
@@ -1863,13 +1878,15 @@ def test_task_view_resolves_authoring_and_explore_before_hiding_effects(_shared_
     pytest.param(True, False, False, id="different-question"),
     pytest.param(True, True, False, id="matching-question"),
     pytest.param(False, False, False, id="textual-question"),
-    pytest.param(True, True, True, id="same-candidate-already-passed"),
+    pytest.param(True, True, "same", id="same-candidate-already-passed"),
+    pytest.param(True, True, "alternate", id="alternate-candidate-already-passed"),
 ])
 def test_host_scopes_yardstick_and_retains_its_original_reader(_shared_complete_host_request, tmp_path, measured, matched, passing):
     from copy import deepcopy
 
     from loopx.control_plane.quota.turn_envelope import compose_turn_decision
     from loopx.control_plane.turn_driver.codex_cli import _prompt
+    from loopx.control_plane.turn_driver.host_candidate import extract_turn_authority
     from tests.control_plane.codex_checkpoint_fixture import selected_context_values
 
     request, original = _shared_complete_host_request
@@ -1891,10 +1908,14 @@ def test_host_scopes_yardstick_and_retains_its_original_reader(_shared_complete_
     candidate = "sha256:" + "a" * 64
     if passing:
         meta_goal["measurement_basis"]["verification"] = {"evaluation_ref": "independent-verifier", "threshold": 100}
+        verified_candidate = candidate if passing == "same" else "sha256:" + "b" * 64
         work["stride_meta_goal"]["current_passing_verification"] = {
-            "evidence_ref": "history:passing", "verification_result": {"candidate_ref": candidate, "value": 95},
+            "evidence_ref": "history:passing",
+            "verification_result": {"candidate_ref": verified_candidate, "value": 95},
         }
-        work["stride_meta_goal"]["latest_verification"]["verification_result"]["value"] = 114
+        work["stride_meta_goal"]["latest_verification"]["verification_result"] = {
+            "candidate_ref": "sha256:" + "c" * 64, "value": 114,
+        }
     cue = {
         "todo_id": todo_id, "acceptance_ref": "question:different" if measured and not matched else "question:current",
         "source_finding_id": "finding:current", "authoritative": profile, "proxy_order_reversed": True,
@@ -1931,23 +1952,20 @@ def test_host_scopes_yardstick_and_retains_its_original_reader(_shared_complete_
     )
     model = json.loads(_prompt(complete).split("Turn request:\n", 1)[1])
     context = model["task_context"]["interaction_contract"]["agent_channel"]["work_context"]
-    view = context["sources"][-1]["content"]["graph"]
     assert context["stride_meta_goal"] == work["stride_meta_goal"]
-    inline = matched and not passing
-    assert view["work_yardsticks"] == ([cue] if inline else [])
-    assert view["omitted_work_yardsticks"] == (1 if inline else 2)
-    projected_capture = view["work_yardstick_capture"]
-    assert "template" not in projected_capture and "work_yardstick_command" not in view
-    expected = {projected_capture["template_ref"]: template, view["work_yardstick_command_ref"]: query}
-    if inline:
-        assert projected_capture["guidance"] == guide["guidance"] and "guidance_ref" not in projected_capture
-    else:
-        assert "guidance" not in projected_capture
-        expected[projected_capture["guidance_ref"]] = guide["guidance"]
-        if passing:
-            index = len(work["sources"]) - 1
-            prefix = f"/interaction_contract/agent_channel/work_context/sources/{index}/content/graph"
-            expected[f"{prefix}/work_yardsticks/1"] = cue
+    assert "sources" not in context and context["sources_offloaded"] is True
+    assert context["sources_pointer"] == "/interaction_contract/agent_channel/work_context/sources"
+    assert context["source_index"][-1]["kind"] == "explore_turn_context"
+    assert "/interaction_contract/agent_channel/work_context/sources" in model["detail_ref"]["offloaded_pointers"]
+    index = len(work["sources"]) - 1
+    prefix = f"/interaction_contract/agent_channel/work_context/sources/{index}/content/graph"
+    expected = {
+        f"{prefix}/work_yardstick_capture/template": template,
+        f"{prefix}/work_yardstick_command": query,
+        f"{prefix}/work_yardstick_capture/guidance": guide["guidance"],
+    }
+    if not (matched and not passing) and passing:
+        expected[f"{prefix}/work_yardsticks/1"] = cue
     command = shlex.split(model["detail_ref"]["context_read"])
     assert command[command.index("--capture-sha256") + 1] == digest
     selectors = [argument for pointer in expected for argument in ("--select", pointer)]
@@ -1957,12 +1975,17 @@ def test_host_scopes_yardstick_and_retains_its_original_reader(_shared_complete_
     fields = selected_context_values(readback["content"])
     assert {pointer: fields[pointer] for pointer in expected} == expected
 
-    # Digest-free captures preserve the old, complete inline view.
+    # Generic OAR uses this full-source projection without a digest-bound reader.
+    # Existing guidance and unrelated cues remain inline.
     complete["detail_ref"]["captured_decision"].pop("sha256")
-    fallback = json.loads(_prompt(complete).split("Turn request:\n", 1)[1])
+    fallback = extract_turn_authority(complete)["_model_input"]
     assert "context_read" not in fallback["detail_ref"]
     fallback_context = fallback["task_context"]["interaction_contract"]["agent_channel"]["work_context"]
-    assert fallback_context["sources"][-1]["content"]["graph"] == graph
+    assert fallback_context["stride_meta_goal"] == work["stride_meta_goal"]
+    expected_graph = {**graph, "work_yardsticks": [graph["work_yardsticks"][0]],
+                      "omitted_work_yardsticks": 1} if passing else graph
+    assert fallback_context["sources"][-1]["content"]["graph"] == expected_graph
+    assert fallback["detail_ref"]["full_decision"] == complete["detail_ref"]["full_decision"]
     assert json.loads(capture.read_bytes()) == contract
 
 
@@ -1978,7 +2001,6 @@ def test_complete_codex_launch_shares_input_check_only_within_attempt(
     from loopx.control_plane.turn_driver.executor import MATERIAL_HOST_RESULT_KINDS
     from tests.test_codex_operation_host import FAKE_SERVER
 
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     request, _ = _shared_complete_host_request
     project, runtime, _workspace, registry = _fixture_module()._write_fixture(tmp_path, turn_count=2)
     expected_prompt, expected_schema = _prompt(request), codex_cli_result_schema(request)

@@ -97,10 +97,15 @@ to update safely and use the durable worker; a worker never hides a locked
 console executable from that guard.
 
 JSON stdout contains the final result (or background operation descriptor).
-Progress is NDJSON on stderr: operation id, phase, downloaded bytes, total
-(`null` when unknown), observed rate, elapsed time and last progress time.
-The worker refreshes observation every five seconds and marks ten seconds
-without progress explicitly; a heartbeat is not a new byte or completed stage.
+Progress is emitted on stderr: interactive terminals receive an in-place
+single-line progress display, while non-TTY logs and `--format json` NDJSON
+emit only on stage/status/stalled transitions, download milestones (20% or
+throttled intervals when bytes advance) and spaced heartbeats. Each NDJSON
+record carries operation id, phase, elapsed time, last progress time, stalled
+state, and transfer bytes/total (`null` when unknown)/rate during downloads,
+while `status.json` retains the full worker snapshot every five seconds and
+marks ten seconds without progress explicitly; a heartbeat is not a new byte
+or completed stage.
 Native App downloads show bytes, unknown totals, rate and stalled observation
 in **LoopX updates**, with existing check/install/recovery actions unchanged.
 
@@ -131,8 +136,7 @@ guards still apply.
 中文：普通 stable 用户继续使用 PyPI；pip/pipx 保留原环境和索引。snapshot 沿用
 既有 main/stable/固定 SHA，默认取带前端的预构建包。main 指最新通过 CI 的快照；
 源码构建须显式 `--source`，不会静默降级到整仓下载。旧版本或无法核实的目标须
-明确 `--allow-downgrade`。`--background` 返回 operation id，断线后用
-`update status` 回读原升级；JSON 结果在 stdout，持续进度在 stderr。下载缓存、
+明确 `--allow-downgrade`。`--background` 返回 operation id，断线后用 `update status` 回读原升级；JSON 结果在 stdout，stderr 输出进度（交互终端单行原地刷新，非 TTY 与 `--format json` 仅在阶段/卡顿切换、下载里程碑及节流心跳时输出精简记录，`status.json` 仍每 5 秒保留完整快照）。下载缓存、
 续传和可选可信镜像都校验同一制品；代理沿用用户配置。恢复旧可执行文件不回滚
 已迁移的数据。无 Node 时无需构建前端，但运行控制平面仍需下面要求的 Node。
 

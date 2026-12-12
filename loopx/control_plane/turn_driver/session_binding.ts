@@ -37,7 +37,7 @@ export function turnSessionPlan(request: JsonObject): {session: SessionPlan; err
     return result({action: "none", binding_status: "not_applicable", context_policy: context});
   }
   if ([...fields, "action_hash"].some(field => !lineage[field]) ||
-      !(lineage.todo_id || lineage.replan_obligation_id || lineage.request_binding_id)) {
+      !(lineage.todo_id || lineage.replan_obligation_id || lineage.request_binding_id || lineage.work_lane_obligation_id)) {
     return result({action: "reject", binding_status: "missing_turn_lineage"},
       "host-bound routes require goal, agent, todo, and action-hash lineage");
   }

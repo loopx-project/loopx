@@ -11,9 +11,11 @@ import shutil
 import subprocess
 import sys
 import time
+from types import SimpleNamespace
 import zipfile
 
 import pytest
+from loopx.hosts.oar_distribution import BUNDLE_MANIFEST as OAR_BUNDLE_MANIFEST, OAR_DIRECTORY
 from loopx.presentation.chat_bundle import (
     MANIFEST,
     legacy_dashboard_relpath,
@@ -62,7 +64,7 @@ def source(tmp_path, monkeypatch):
             raise subprocess.CalledProcessError(1, command)
         return subprocess.CompletedProcess(command, 0)
 
-    monkeypatch.setattr(builder.subprocess, "run", run)
+    monkeypatch.setattr(builder, "subprocess", SimpleNamespace(run=run))
     return generation
 
 
@@ -98,6 +100,37 @@ def test_source_update_and_asset_corruption_are_rejected(source, tmp_path):
     (builder.OUTPUT / "assets/one.js").write_text("corrupt")
     with pytest.raises(RuntimeError, match="bundle file changed"):
         validate_bundle(builder.OUTPUT)
+
+
+def test_ensure_pins_requested_revision_without_changing_ordinary_reuse(source, monkeypatch):
+    original_revision = "a" * 40
+    next_revision = "b" * 40
+    builder.build(None)
+    original = validate_bundle(builder.OUTPUT)
+    assert original["source_revision"] == original_revision
+
+    monkeypatch.setattr(builder, "_source_revision", lambda: next_revision)
+    builder.ensure()
+    assert validate_bundle(builder.OUTPUT) == original
+
+    with pytest.raises(RuntimeError, match="checkout revision"):
+        builder.ensure(source_revision="c" * 40)
+    assert validate_bundle(builder.OUTPUT) == original
+
+    revisions = iter([next_revision, "d" * 40])
+    with monkeypatch.context() as concurrent:
+        concurrent.setattr(builder, "_source_revision", lambda: next(revisions))
+        with pytest.raises(RuntimeError, match="checkout revision changed"):
+            builder.ensure(source_revision=next_revision)
+    assert validate_bundle(builder.OUTPUT) == original
+
+    builder.ensure(source_revision=next_revision)
+    rebuilt = validate_bundle(builder.OUTPUT)
+    assert rebuilt["source_revision"] == next_revision
+    assert rebuilt["source_files"] == original["source_files"]
+    source["fail"] = True
+    builder.ensure(source_revision=next_revision)
+    assert validate_bundle(builder.OUTPUT) == rebuilt
 
 
 def test_failed_build_preserves_existing_delivery(source):
@@ -457,21 +490,22 @@ def test_frontend_source_inputs_ignore_placeholder_checkout_line_endings(tmp_pat
 
 
 def test_packaged_oar_dependencies_are_not_chat_source_inputs(tmp_path):
-    # An installed archive ships the OAR npm runtime; a clean checkout does not.
-    # That payload is verified by validate_oar_bundle, so it must not leak into
-    # the Chat source fingerprint and make an archive install look stale.
-    dependency = tmp_path / "loopx/control_plane/oar/node_modules/@botiverse/oar"
+    oar = tmp_path / OAR_DIRECTORY
+    oar.mkdir(parents=True)
+    contract = oar / "contract.ts"
+    contract.write_text("export type Input = string;", encoding="utf-8")
+    source_before_install = builder.contract.source_inputs(tmp_path)
+    assert set(source_before_install) == {(OAR_DIRECTORY / "contract.ts").as_posix()}
+
+    dependency = oar / "node_modules" / "example-dependency"
     dependency.mkdir(parents=True)
-    (dependency / "package.json").write_text('{"name":"@botiverse/oar"}', encoding="utf-8")
-    (dependency / "runtime.ts").write_text("export {};", encoding="utf-8")
-    (tmp_path / "loopx/control_plane/oar/npm-runtime-manifest.json").write_text("{}", encoding="utf-8")
-    (tmp_path / "loopx/control_plane/oar/session_host_server.ts").write_text("export {};", encoding="utf-8")
+    (dependency / "package.json").write_text("{}", encoding="utf-8")
+    (dependency / "index.d.ts").write_text("export type Other = number;", encoding="utf-8")
+    (oar / OAR_BUNDLE_MANIFEST).write_text("{}", encoding="utf-8")
+    assert builder.contract.source_inputs(tmp_path) == source_before_install
 
-    inputs = builder.contract.source_inputs(tmp_path)
-
-    assert not any("oar/node_modules" in name for name in inputs)
-    assert "loopx/control_plane/oar/npm-runtime-manifest.json" not in inputs
-    assert "loopx/control_plane/oar/session_host_server.ts" in inputs
+    contract.write_text("export type Input = number;", encoding="utf-8")
+    assert builder.contract.source_inputs(tmp_path) != source_before_install
 
 
 @pytest.mark.parametrize("name", ["contract.ts", "contract.json"])
@@ -667,10 +701,8 @@ def test_chat_bundle_resolves_deprecated_dashboard_location(tmp_path, monkeypatc
 
 
 def test_repo_root_anchor_resolves_shared_modules_across_dashboard_depths(tmp_path):
-    anchor_src = (
-        Path(__file__).resolve().parents[2]
-        / "apps/presentation/dashboard/repo-root-anchor.mjs"
-    )
+    repo = Path(__file__).resolve().parents[2]
+    anchor_src = repo / legacy_dashboard_relpath(repo) / "repo-root-anchor.mjs"
     # Place a decoy sibling checkout one directory above repo_root so naive
     # relative traversal from deprecated/dashboard would escape into it.
     decoy = tmp_path / "loopx/control_plane"

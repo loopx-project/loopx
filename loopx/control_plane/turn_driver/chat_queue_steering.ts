@@ -160,6 +160,32 @@ export function planChatSteeringReadback(input: JsonObject): JsonObject {
       input.session_thread_id !== native.thread_id || input.adapter_thread_id !== native.thread_id) {
     return {action: "unresolved"};
   }
+  if (input.session_adapter_kind === "oar_runtime" || native.adapter_kind === "oar_runtime") {
+    const expectedDeliveryMode =
+      native.landed === "steered" ? "mid_turn_steer" :
+      native.landed === "queued" ? "queued_next_turn" : null;
+    if (
+      input.session_adapter_kind !== "oar_runtime" ||
+      native.adapter_kind !== "oar_runtime" ||
+      typeof input.session_id !== "string" || !input.session_id ||
+      native.session_id !== input.session_id ||
+      typeof receipt.client_ingress_id !== "string" || !receipt.client_ingress_id ||
+      native.client_ingress_id !== receipt.client_ingress_id ||
+      typeof input.expected_client_message_id !== "string" || !input.expected_client_message_id ||
+      native.client_message_id !== input.expected_client_message_id ||
+      receipt.status !== "pending" ||
+      receipt.error_code != null ||
+      expectedDeliveryMode == null ||
+      native.delivery_mode !== expectedDeliveryMode
+    ) {
+      return {action: "unresolved"};
+    }
+    return {
+      action: "confirmed",
+      landed: native.landed,
+      delivery_mode: native.delivery_mode,
+    };
+  }
   if (input.items == null) return {action: "read", turn_id: native.turn_id};
   if (input.inventory_complete !== true || !Array.isArray(input.items)) return {action: "unresolved"};
   const items = input.items.map(value => requireJsonObject(value, "native Turn entry"));

@@ -666,8 +666,19 @@ def _steward_with_repo(steward_comp, tmp_path):
     return steward_comp
 
 
-@pytest.mark.parametrize("decision", ["confirm", "cancel"])
-def test_steward_protected_merge_confirm_and_private_chat_report(steward, tmp_path, monkeypatch, decision) -> None:  # noqa: F811
+@pytest.mark.parametrize(("decision", "admin_bypass", "policy_blocked"), [
+    ("confirm", False, False),
+    ("confirm", True, False),
+    ("confirm", True, True),
+    ("reject", False, True),
+    ("stale", False, False),
+    ("cancel", True, True),
+])
+def test_steward_protected_merge_confirm_and_private_chat_report(
+    steward, tmp_path, monkeypatch, decision, admin_bypass, policy_blocked,  # noqa: F811
+) -> None:
+    from loopx.chat import _turn_prompt
+
     store, runtime, provider, transport, _, _, _ = _steward_with_repo(steward, tmp_path)
     head = "e" * 40
     merge_commit = "f" * 40
@@ -677,17 +688,17 @@ def test_steward_protected_merge_confirm_and_private_chat_report(steward, tmp_pa
     pr_open = _sample_pr(
         number=42,
         head_oid=head,
-        review_decision="REVIEW_REQUIRED",
-        merge_state="BLOCKED",
+        review_decision="REVIEW_REQUIRED" if policy_blocked else "APPROVED",
+        merge_state="BLOCKED" if policy_blocked else "CLEAN",
         reviews=[
             {
                 "id": "PRR_gpt_42",
-                "author": {"login": "loopx-agent"},
-                "state": "COMMENTED",
+                "author": {"login": "loopx-agent" if policy_blocked else "reviewer"},
+                "state": "COMMENTED" if policy_blocked else "APPROVED",
                 "commit": {"oid": head},
                 "submittedAt": "2030-01-01T08:30:00Z",
                 "body": _valid_bilingual_body(
-                    head_oid=head, verdict="APPROVE", reviewer=gpt_decl, author_owned=True
+                    head_oid=head, verdict="APPROVE", reviewer=gpt_decl, author_owned=policy_blocked
                 ),
             }
         ],
@@ -720,25 +731,39 @@ def test_steward_protected_merge_confirm_and_private_chat_report(steward, tmp_pa
 
     monkeypatch.setattr("loopx.chat_actions.subprocess.run", fake_gh)
 
-    response = {
-        "schema_version": "loopx_chat_agent_response_v0",
-        "message": "PR #42 已通过 exact-head GPT 评审，准备管理员合并预览。",
-        "proposals": [],
-        "protected_action": {
-            "operation": "merge",
-            "target": "https://github.com/org/repo/pull/42",
-            "summary": "Admin bypass squash merge PR #42 after GPT exact-head APPROVE",
-        },
-        "gate": None,
-    }
-    monkeypatch.setattr("loopx.chat_runtime.CodexAppServerAdapter.start_turn", lambda *_a, **_kw: response)
-    event = provider.event("steward-app", "ask-merge", "解决冲突、评审并合并 https://github.com/org/repo/pull/42")
+    def response_from_prompt(_adapter, message, *_args, **_kwargs):
+        prompt = _turn_prompt(message, runtime_profile="trusted_owner")
+        example = re.search(r'\{"operation":"merge"[^}]+\}', prompt)
+        assert example is not None
+        proposal = json.loads(example.group())
+        assert proposal["admin_bypass"] is True
+        proposal["target"] = "https://github.com/org/repo/pull/42"
+        if not admin_bypass:
+            assert "same merge shape with admin_bypass=false for an ordinary merge" in prompt
+            proposal["admin_bypass"] = False
+        return {
+            "schema_version": "loopx_chat_agent_response_v0",
+            "message": "PR #42 已通过评审。",
+            "proposals": [],
+            "protected_action": proposal,
+            "gate": None,
+        }
+
+    monkeypatch.setattr("loopx.chat_runtime.CodexAppServerAdapter.start_turn", response_from_prompt)
+    mode_text = "管理员合并（admin bypass）" if admin_bypass else "常规合并"
+    intent = "自合并" if admin_bypass else "解决冲突、评审并合并"
+    event = provider.event("steward-app", "ask-merge", f"{intent} https://github.com/org/repo/pull/42")
     transport.admit("steward-app", event)
     original = transport.core.pending()[0]
     assert finish(runtime, original)["status"] == "completed"
     transport.reconcile()
 
     assert state_box["merge_calls"] == []
+    if decision == "reject":
+        assert not transport.core.actions.store.list()
+        assert any("is not ready for a normal merge" in text for _, text in provider.writes)
+        return
+
     # Redelivery of the same owner event must reuse its preview before confirmation.
     transport.admit("steward-app", event)
     transport.reconcile()
@@ -747,11 +772,13 @@ def test_steward_protected_merge_confirm_and_private_chat_report(steward, tmp_pa
     assert preview["action_kind"] == "pr.merge"
     assert preview["permission_classification"] == "protected"
     assert preview["status"] == "preview_ready"
+    assert preview["normalized_parameters"]["admin_bypass"] is admin_bypass
+    assert ("REVIEW_REQUIRED" in preview["normalized_parameters"]["bypassed_gates"]) is policy_blocked
     assert any(
         profile == "steward-app"
         and "待确认受保护合并：https://github.com/org/repo/pull/42" in text
         and f"/confirm {preview['proposal_id']}" in text
-        and "REVIEW_REQUIRED" in text
+        and f"合并方式：{mode_text}" in text
         and "https://github.com/org/repo/pull/42#pullrequestreview-4201" in text
         for profile, text in provider.writes
     )
@@ -768,23 +795,30 @@ def test_steward_protected_merge_confirm_and_private_chat_report(steward, tmp_pa
         assert state_box["merge_calls"] == []
         return
 
-    # Confirm executes gh pr merge with exact head match and --admin, then reports in private chat
+    if decision == "stale":
+        pr_open["mergeStateStatus"] = "BLOCKED"
+
     cmd = f"/confirm {preview['proposal_id']}"
     transport.admit("steward-app", provider.event("steward-app", "confirm-merge", cmd))
     transport.reconcile()
+    if decision == "stale":
+        assert transport.core.actions.load(preview["proposal_id"])["status"] == "stale"
+        assert state_box["merge_calls"] == []
+        return
     assert len(state_box["merge_calls"]) == 1
     merge_cmd = state_box["merge_calls"][0]
-    assert "--admin" in merge_cmd
+    assert ("--admin" in merge_cmd) is admin_bypass
     assert "--match-head-commit" in merge_cmd and head in merge_cmd
     applied = transport.core.actions.load(preview["proposal_id"])
     assert applied["status"] == "applied"
     assert applied["receipt"]["resource_ids"]["merge_commit_oid"] == merge_commit
+    assert applied["receipt"]["admin_bypass_used"] is admin_bypass
     assert any(
         profile == "steward-app"
         and "已核实合入 PR：https://github.com/org/repo/pull/42" in text
         and merge_commit in text
         and "https://github.com/org/repo/pull/42#pullrequestreview-4201" in text
-        and "REVIEW_REQUIRED" in text
+        and f"合并方式：{mode_text}" in text
         for profile, text in provider.writes
     )
 
@@ -830,7 +864,9 @@ def test_steward_protected_merge_head_drift_and_crash_recovery(steward, tmp_path
         "schema_version": "loopx_chat_agent_response_v0",
         "message": "预览合入 PR #42。",
         "proposals": [],
-        "protected_action": {"operation": "merge", "target": "org/repo#42", "summary": "Merge #42"},
+        "protected_action": {
+            "operation": "merge", "target": "org/repo#42", "summary": "Merge #42", "admin_bypass": True,
+        },
         "gate": None,
     }
     monkeypatch.setattr("loopx.chat_runtime.CodexAppServerAdapter.start_turn", lambda *_a, **_kw: response)
@@ -2348,3 +2384,186 @@ def test_independent_review_contract_positive_and_negative_cases() -> None:
     assert observed_lifetime["approval_source_buckets"] == {
         "independent_review": [10296, 10297],
     }
+
+
+def test_commented_request_changes_fails_closed_without_weakening_approve() -> None:
+    head = "a" * 40
+    short_rc_body = (
+        f"Blocking issue found on head {head[:12]}.\n\n"
+        "English Verdict: REQUEST_CHANGES - missing edge-case guard.\n"
+    )
+    declared_peer_rc_body = (
+        "Reviewer: model_agent · gemini-4-pro · Antigravity\n\n"
+        f"Blocking issue found on head {head[:12]}.\n\n"
+        "English Verdict: REQUEST_CHANGES - missing edge-case guard.\n"
+    )
+    short_approve_body = (
+        "Reviewer: model_agent · gpt-6.2-sol · OpenAI\n\n"
+        f"Looks good on head {head[:12]}.\n\n"
+        "English Verdict: APPROVE - concise comment without headings.\n"
+    )
+
+    # (a) Non-author COMMENTED review with English Verdict: REQUEST_CHANGES and valid_verdict_review=False
+    # fails closed as REQUEST_CHANGES and creates a conflict against a concurrent approval.
+    pr_non_author_rc = summarize_github_pr_signal({
+        **_sample_pr(number=10401, head_oid=head, author="pr-author", review_decision="APPROVED"),
+        "reviews": [
+            {
+                "id": "PRR_10401_ok",
+                "state": "APPROVED",
+                "submittedAt": "2026-12-08T05:00:00Z",
+                "body": "LGTM",
+                "authorAssociation": "COLLABORATOR",
+                "author": {"__typename": "User", "login": "collab-approver"},
+                "commit": {"oid": head},
+            },
+            {
+                "id": "PRR_10401_rc",
+                "state": "COMMENTED",
+                "submittedAt": "2026-12-08T05:05:00Z",
+                "body": short_rc_body,
+                "authorAssociation": "CONTRIBUTOR",
+                "author": {"__typename": "User", "login": "peer-reviewer"},
+                "commit": {"oid": head},
+            },
+        ],
+    })
+    assert pr_non_author_rc["review_summary"]["effective_verdict"] == "REQUEST_CHANGES"
+    assert pr_non_author_rc["review_summary"]["has_review_conflict"] is True
+    assert pr_non_author_rc["review_summary"]["latest_request_changes_review_id"] == "PRR_10401_rc"
+    assert pr_non_author_rc["review_summary"]["stalled_since"] == "2026-12-08T05:05:00Z"
+    assert pr_non_author_rc["review_summary"]["approval_sources"] == []
+    rc_rec = next(r for r in pr_non_author_rc["review_summary"]["exact_head_reviews"] if r["id"] == "PRR_10401_rc")
+    assert rc_rec["valid_verdict_review"] is False
+    assert rc_rec["verdict"] == "REQUEST_CHANGES"
+
+    # (b) Shared-account peer with reviewer_declaration + COMMENTED REQUEST_CHANGES (valid_verdict_review=False)
+    # fails closed as REQUEST_CHANGES.
+    pr_declared_peer_rc = summarize_github_pr_signal({
+        **_sample_pr(number=10402, head_oid=head, author="shared-agent", review_decision="REVIEW_REQUIRED"),
+        "reviews": [
+            {
+                "id": "PRR_10402_rc",
+                "state": "COMMENTED",
+                "submittedAt": "2026-12-08T05:10:00Z",
+                "body": declared_peer_rc_body,
+                "authorAssociation": "OWNER",
+                "author": {"__typename": "User", "login": "shared-agent"},
+                "commit": {"oid": head},
+            },
+        ],
+    })
+    assert pr_declared_peer_rc["review_summary"]["effective_verdict"] == "REQUEST_CHANGES"
+    assert pr_declared_peer_rc["review_summary"]["latest_request_changes_review_id"] == "PRR_10402_rc"
+    assert pr_declared_peer_rc["review_summary"]["exact_head_reviews"][0]["valid_verdict_review"] is False
+    assert pr_declared_peer_rc["review_summary"]["exact_head_reviews"][0]["reviewer_declaration"] is not None
+
+    # (c) Non-author COMMENTED APPROVE with valid_verdict_review=False is STILL rejected (never weakens approval).
+    pr_short_approve = summarize_github_pr_signal({
+        **_sample_pr(number=10403, head_oid=head, author="pr-author", review_decision="REVIEW_REQUIRED"),
+        "reviews": [
+            {
+                "id": "PRR_10403_ok",
+                "state": "COMMENTED",
+                "submittedAt": "2026-12-08T05:15:00Z",
+                "body": short_approve_body,
+                "authorAssociation": "COLLABORATOR",
+                "author": {"__typename": "User", "login": "peer-reviewer"},
+                "commit": {"oid": head},
+            },
+        ],
+    })
+    assert pr_short_approve["review_summary"]["effective_verdict"] == "NONE"
+    assert pr_short_approve["review_summary"]["approval_sources"] == []
+    assert pr_short_approve["review_summary"]["exact_head_reviews"][0]["valid_verdict_review"] is False
+
+    # (d) PR author's own undeclared COMMENTED review without valid_verdict_review does NOT trigger REQUEST_CHANGES.
+    pr_undeclared_author = summarize_github_pr_signal({
+        **_sample_pr(number=10404, head_oid=head, author="pr-author", review_decision="REVIEW_REQUIRED"),
+        "reviews": [
+            {
+                "id": "PRR_10404_note",
+                "state": "COMMENTED",
+                "submittedAt": "2026-12-08T05:20:00Z",
+                "body": short_rc_body,
+                "authorAssociation": "OWNER",
+                "author": {"__typename": "User", "login": "pr-author"},
+                "commit": {"oid": head},
+            },
+        ],
+    })
+    assert pr_undeclared_author["review_summary"]["effective_verdict"] == "NONE"
+    assert pr_undeclared_author["review_summary"]["latest_request_changes_review_id"] is None
+
+
+@pytest.mark.parametrize(
+    "first_err,second_err",
+    [
+        (
+            'Post "https://api.github.com/graphql": EOF\n',
+            'Post "https://api.github.com/graphql": read tcp: connection reset by peer\n',
+        ),
+        (
+            'Post "https://api.github.com/graphql": unexpected EOF\n',
+            'Post "https://api.github.com/graphql": net/http: TLS handshake timeout\n',
+        ),
+        (
+            'Post "https://api.github.com/graphql": dial tcp: i/o timeout\n',
+            'Post "https://api.github.com/graphql": EOF\n',
+        ),
+    ],
+)
+def test_observe_github_repository_prs_retries_transient_transport_errors_and_fails_closed_on_permanent_errors(
+    first_err: str,
+    second_err: str,
+) -> None:
+    attempts: list[int] = []
+
+    def transient_runner(cmd, **_kwargs):
+        query_arg = next(arg for arg in cmd if arg.startswith("query="))
+        page_match = re.search(r"first:\s*(\d+),", query_arg)
+        assert page_match is not None
+        page_size = int(page_match.group(1))
+        attempts.append(page_size)
+        if page_size == 50:
+            return subprocess.CompletedProcess(cmd, 1, stdout="", stderr=first_err)
+        if page_size == 25:
+            return subprocess.CompletedProcess(cmd, 1, stdout="", stderr=second_err)
+        body = _graphql_page([_graphql_node(_sample_pr(number=301))], has_next_page=False, end_cursor=None)
+        return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(body), stderr="")
+
+    observed = observe_github_repository_prs("example/repo-a", runner=transient_runner)
+    assert observed["status"] == "ok"
+    assert [item["number"] for item in observed["items"]] == [301]
+    assert attempts == [50, 25, 15]
+
+    # Exhausted transient EOF retries still fail closed as unavailable.
+    exhausted_attempts: list[int] = []
+
+    def always_eof_runner(cmd, **_kwargs):
+        query_arg = next(arg for arg in cmd if arg.startswith("query="))
+        page_match = re.search(r"first:\s*(\d+),", query_arg)
+        assert page_match is not None
+        exhausted_attempts.append(int(page_match.group(1)))
+        return subprocess.CompletedProcess(cmd, 1, stdout="", stderr=first_err)
+
+    assert observe_github_repository_prs("example/repo-b", runner=always_eof_runner) == {
+        "status": "unavailable",
+        "repository": "example/repo-b",
+    }
+    assert exhausted_attempts == [50, 25, 15, 10]
+
+    # Permanent HTTP 401/403/404 errors MUST fail closed immediately on the first attempt without retry.
+    for permanent_err in ("gh: HTTP 401\n", "gh: HTTP 403\n", "gh: HTTP 404: Not Found\n"):
+        perm_calls = 0
+
+        def perm_runner(cmd, _err=permanent_err, **_kwargs):
+            nonlocal perm_calls
+            perm_calls += 1
+            return subprocess.CompletedProcess(cmd, 1, stdout="", stderr=_err)
+
+        assert observe_github_repository_prs("example/repo-a", runner=perm_runner) == {
+            "status": "unavailable",
+            "repository": "example/repo-a",
+        }
+        assert perm_calls == 1

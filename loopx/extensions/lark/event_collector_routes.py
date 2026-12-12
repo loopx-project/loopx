@@ -65,12 +65,6 @@ def _route_reconcile_candidate(
             raise ValueError(
                 "collector route reply profile must match the collector profile"
             )
-    if config["turn_start_sync"]["enabled"] and (
-        inbox["material_review"].get("enabled") is not True
-    ):
-        raise ValueError(
-            "collector turn_start_sync requires material_review on every route"
-        )
     return (
         {
             "route_key": route_key,

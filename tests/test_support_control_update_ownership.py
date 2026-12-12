@@ -95,9 +95,26 @@ def test_activation_has_no_registry_or_installation_dependency(monkeypatch, caps
     assert json.loads(capsys.readouterr().out) == payload
 
 
+def test_activation_routes_chat_runtime_alignment_without_port(monkeypatch, capsys):
+    from loopx.cli import main
+    payload = {"schema_version": "loopx_runtime_service_activation_v1", "ok": True,
+        "service": "chat", "status": "aligned", "readiness_verified": True}
+    monkeypatch.delenv("LOOPX_REGISTRY", raising=False)
+    with (mock.patch("loopx.cli_runtime.select_default_runtime_root", side_effect=AssertionError("no default store")),
+          mock.patch("loopx.runtime_activation.activate_runtime_services", return_value=payload) as activate,
+          mock.patch.object(update_module, "build_update_plan", side_effect=AssertionError("no install"))):
+        assert main([
+            "--format", "json", "update", "activate",
+            "--service", "chat", "--runtime-executable", "/abs/loopx",
+        ]) == 0
+    activate.assert_called_once_with(service="chat", port=8767, runtime_executable="/abs/loopx")
+    assert json.loads(capsys.readouterr().out) == payload
+
+
 @pytest.mark.parametrize("args", [
     ["activate", "--dry-run"], ["activate", "--ref", "main"],
     ["activate", "--background"], ["activate", "--port", "18767"],
+    ["activate", "--service", "chat", "--port", "18767", "--runtime-executable", "/abs/loopx"],
     ["plan", "--service", "chat"],
 ])
 def test_activation_flags_cannot_change_update_intent(args, capsys):

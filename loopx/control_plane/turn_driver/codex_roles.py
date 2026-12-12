@@ -78,7 +78,7 @@ def _continued_role_tokens(
     counts = codex_usage_counts(value)
     if counts is None or previous is None or source is None or not model:
         return None
-    delta = source.read_attempt(message, {**counts, "model": model})
+    delta = source.read_attempt(message, counts, model=model)
     if delta is None:
         return None
     tokens = {field: previous.get(field, 0) + delta[field] for field in ("input_tokens", "output_tokens")}

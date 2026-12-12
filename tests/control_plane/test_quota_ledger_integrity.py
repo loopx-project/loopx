@@ -707,3 +707,63 @@ def test_restoring_the_slot_count_releases_the_goal_again(tmp_path: Path) -> Non
         waiting_on="codex",
     )
     assert repaired_status["state"] == "eligible"
+
+
+def test_direct_child_artifact_fast_path_rejects_symlinks_hardlinks_and_dirs(
+    tmp_path: Path,
+) -> None:
+    runs_dir = (tmp_path / "runs").resolve()
+    runs_dir.mkdir(parents=True, exist_ok=True)
+
+    regular = runs_dir / "regular.json"
+    _write_artifact(regular, _spend_event(NOW - timedelta(minutes=10), slots=2))
+
+    outside = tmp_path / "outside.json"
+    _write_artifact(outside, _spend_event(NOW - timedelta(minutes=10), slots=1))
+
+    symlink_inside = runs_dir / "symlink_inside.json"
+    symlink_inside.symlink_to(regular)
+    symlink_outside = runs_dir / "symlink_outside.json"
+    symlink_outside.symlink_to(outside)
+
+    hardlink_src = runs_dir / "hardlink_src.json"
+    _write_artifact(hardlink_src, _spend_event(NOW - timedelta(minutes=10), slots=1))
+    hardlink_dup = runs_dir / "hardlink_dup.json"
+    hardlink_dup.hardlink_to(hardlink_src)
+
+    subdir_named_json = runs_dir / "dir.json"
+    subdir_named_json.mkdir()
+
+    obs_regular, reason_regular = quota_slot_observation(
+        _spend_row(regular, generated_at=NOW - timedelta(minutes=10)),
+        runs_dir=runs_dir,
+        goal_id=GOAL_ID,
+    )
+    assert reason_regular is None
+    assert obs_regular is not None and obs_regular[2] == 2
+
+    for bad_path in (symlink_inside, symlink_outside, hardlink_dup, subdir_named_json):
+        obs, reason = quota_slot_observation(
+            _spend_row(bad_path, generated_at=NOW - timedelta(minutes=10)),
+            runs_dir=runs_dir,
+            goal_id=GOAL_ID,
+        )
+        assert obs is None
+        assert reason == QUOTA_EVENT_UNREADABLE_ARTIFACT_MISSING
+
+    # Lexical traversal inside runs_dir falls back cleanly and stays readable.
+    nested_dir = runs_dir / "sub"
+    nested_dir.mkdir()
+    traversal_path = f"{nested_dir}/../regular.json"
+    obs_trav, reason_trav = quota_slot_observation(
+        {
+            "generated_at": (NOW - timedelta(minutes=10)).isoformat(),
+            "goal_id": GOAL_ID,
+            "classification": "quota_slot_spent",
+            "json_path": traversal_path,
+        },
+        runs_dir=runs_dir,
+        goal_id=GOAL_ID,
+    )
+    assert reason_trav is None
+    assert obs_trav is not None and obs_trav[2] == 2

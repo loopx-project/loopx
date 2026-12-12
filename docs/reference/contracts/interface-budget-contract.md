@@ -475,8 +475,8 @@ three affected JSON surfaces; dense-to-dense changes retain ordinary limits.
 ### Canonical CLI fixture qualification
 
 The historical quota policy rows explicitly use `--context-delivery off`,
-including detail selectors and the TurnEnvelope variant. Their complete JSON
-and Markdown, semantic keys, growth checks and ceilings remain unchanged.
+including detail selectors and the TurnEnvelope variant. The fixture checks
+complete JSON and Markdown, semantic keys, output growth and character ceilings.
 Default progressive navigation is a different transport: the real File/SQLite
 test follows its digest-bound recovery through every byte, checks the complete
 policy and unchanged effect log, and rejects a modified capture. Navigation
@@ -487,7 +487,7 @@ with one frozen current caller fixture, so a fixture revision alone cannot
 appear as a product output change.
 
 历史 quota 策略行显式使用 `--context-delivery off`，详情和 TurnEnvelope 变体同样适用；
-完整正文、语义、增长和原预算保留。默认渐进导航另经真实 File/SQLite reader 完整补读、
+夹具检查完整正文、语义键、输出增长和字符上限。默认渐进导航另经真实 File/SQLite reader 完整补读、
 effect 日志不变与原捕获被改写后的拒绝验证。分别计量导航和全部补读字节，不将短导航
 冒充完整决策或模型成本收益；生产默认不变。两端各自导入已固定的产品版本，并共用
 同一份冻结的当前调用夹具，避免将夹具修订误计为产品输出变化。
@@ -535,6 +535,46 @@ quota 小型／拥挤夹具为 9,558／10,225 字符、182／166 行，比同一
 10,000 字符／190 行。TurnEnvelope 为 10,681 JSON 字符，启用多子 Agent 后为
 12,268；Markdown 为 4,521 字符／135 行，stdout 上限调整为 13,000／4,800 字符、
 140 行。原失败保留；其它限制、集合增长、wire-byte 目标、执行权限及冻结实验标准不变。
+
+### Inline quota backlog hygiene
+
+The complete inline guard includes a backlog hygiene report with observed work
+counts, findings, and replan-triage state. The crowded case also carries the
+report in its autonomous replan context. The same fixture measured the
+integration parent `5dcab2f1b6f4` and main `01683204885f` with
+`quota should-run --context-delivery off`. [Backlog hygiene integration #10536](https://github.com/loopx-project/loopx/pull/10536)
+
+| Scenario | JSON characters | Markdown characters | Ceiling per format |
+| --- | ---: | ---: | ---: |
+| Small | 25,368 → 26,618 | 25,467 → 26,718 | 26,000 → 27,251 |
+| Crowded | 54,252 → 56,749 | 54,354 → 56,852 | 55,000 → 57,498 |
+| Multi-agent | 30,021 → 31,272 | 30,121 → 31,373 | 31,000 → 32,252 |
+
+All six current outputs exceeded their former ceilings. Each ceiling increases
+by the larger measured increase of its two formats. This preserves at least
+533, 646, and 879 characters of prior headroom across the three cases,
+respectively.
+
+Five small Markdown detail variants also exceeded their former ceilings. Each
+grew by 1,251 characters, so the ceilings rise by the same amount.
+
+| Detail selector | Markdown characters | Markdown ceiling |
+| --- | ---: | ---: |
+| `scheduler` and `goal-boundary` | 25,593 → 26,844 | 26,000 → 27,251 |
+| `vision` | 25,622 → 26,873 | 26,000 → 27,251 |
+| `agent-todos` | 26,416 → 27,667 | 27,000 → 28,251 |
+| `all` | 26,445 → 27,696 | 27,000 → 28,251 |
+
+The tables define character ceilings for complete inline output. The separate
+line, scale-growth, and progressive-transport checks continue to apply.
+
+完整内联 guard 携带 #10536 引入的待办积压检查报告，包含观测到的工作计数、发现项
+和重规划分诊状态。拥挤场景的自主重规划上下文也携带该报告。上表使用同一夹具和
+`quota should-run --context-delivery off`，对比合入前的 `5dcab2f1b6f4` 与主干
+`01683204885f`。六项当前输出均超过原字符上限。每个场景按两种格式中较大的实测
+增量校准，分别保留至少 533、646、879 字符的原余量。另有五项小型 Markdown
+详情输出各增加 1,251 字符并超过旧上限，按同等增量校准，实测值见表。校准涉及完整
+内联夹具的字符上限。行数、规模增长和渐进传输继续独立检查，运行时保留完整正文。
 
 ### Native fixture qualification
 

@@ -7,16 +7,24 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
-from canonical_authority_fixture import initialize_canonical_authority, isolate_sqlite_runtime
+from canonical_authority_fixture import (
+    initialize_canonical_authority,
+    managed_module_sqlite_runtime,
+)
 
 from loopx.control_plane.coordination.runtime_shadow import build_todo_runtime_shadow_projection
 
 REPO = Path(__file__).resolve().parents[2]
 
 
+@pytest.fixture(autouse=True, scope="module")
+def _module_sqlite_runtime(tmp_path_factory):
+    with managed_module_sqlite_runtime(tmp_path_factory, prefix="canonical-lease-lifecycle-"):
+        yield
+
+
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
-def test_public_lease_handover_replay_and_cleanup(tmp_path, monkeypatch, provider):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
+def test_public_lease_handover_replay_and_cleanup(tmp_path, provider):
     runtime, state, registry = tmp_path / "runtime", tmp_path / "state.md", tmp_path / "registry.json"
     goal = "lease-lifecycle"
     state.write_text("# Synthetic lease lifecycle\n\n## Agent Todo\n")
@@ -68,46 +76,42 @@ def test_public_lease_handover_replay_and_cleanup(tmp_path, monkeypatch, provide
         return json.loads(child.stdout)
 
     transfer_args = [*proof(), "--new-owner", "agent-b", "--new-idempotency-key", "execution-b", "--ttl-seconds", "600"]
-    try:
-        transferred = cli("transfer", *transfer_args)
-        assert transferred["ok"] and transferred["transferred"]
-        assert transferred["source_authority"] == provider + "_v0"
-        assert transferred["decision_read_from_provider"] is True and transferred["legacy_fallback_used"] is False
-        assert transferred["lease"]["owner"] == "agent-b"
-        assert transferred["lease"]["version"] == 4 and transferred["lease"]["lease_epoch"] == 8
-        assert transferred["lease"]["write_scopes"] == lease["write_scopes"]
-        after_transfer = head()
-        stale = cli("release", *proof(), expected_exit=1)
-        assert stale["error_code"] == "version_mismatch"
-        assert head() == after_transfer
-        renewed = cli("renew", *proof("agent-b", "execution-b", 4), "--ttl-seconds", "600")
-        assert renewed["lease"]["version"] == 5 and renewed["lease"]["lease_epoch"] == 8
-        released = cli("release", *proof("agent-b", "execution-b", 5))
-        assert released["released"] and released["lease"]["status"] == "released"
-        assert released["lease"]["version"] == 5 and released["lease"]["lease_epoch"] == 8
-        before_no_change = head()
-        no_change = cli("release", *proof("agent-a", "execution-retired", 11), todo_id="todo_retired")
-        assert no_change["status"] == "no_change" and no_change["released"] is True
-        assert no_change["idempotent"] is True
-        final = head()
-        assert final["head"] == before_no_change["head"]
-        for operation, args, original in [
-            ("transfer", transfer_args, transferred),
-            ("renew", [*proof("agent-b", "execution-b", 4), "--ttl-seconds", "600"], renewed),
-            ("release", proof("agent-b", "execution-b", 5), released),
-        ]:
-            replay = cli(operation, *args)
-            assert replay["status"] == "replayed" and replay["idempotent"] is True
-            assert replay["original_receipt"] == original["original_receipt"]
-            assert replay["lease"] == original["lease"]
-            assert "lease_path" not in replay
-            assert head() == final
-        inspected = cli("inspect")
-        assert inspected["active"] is False and inspected["lease"] == released["lease"]
-        assert inspected["source_authority"] == provider + "_v0"
-        assert final["head"]["todos"] == projection["todos"]
-        assert final["cursor"] == "5"
-        assert legacy_path.read_bytes() == legacy_bytes and not state.exists()
-    finally:
-        subprocess.run([sys.executable, "-c", "from loopx.control_plane.effect_runtime import effect_runtime_result; effect_runtime_result('runtime.shutdown',{},retry_safe=False)"],
-                       cwd=cli_repo, capture_output=True, text=True, timeout=30, check=True)
+    transferred = cli("transfer", *transfer_args)
+    assert transferred["ok"] and transferred["transferred"]
+    assert transferred["source_authority"] == provider + "_v0"
+    assert transferred["decision_read_from_provider"] is True and transferred["legacy_fallback_used"] is False
+    assert transferred["lease"]["owner"] == "agent-b"
+    assert transferred["lease"]["version"] == 4 and transferred["lease"]["lease_epoch"] == 8
+    assert transferred["lease"]["write_scopes"] == lease["write_scopes"]
+    after_transfer = head()
+    stale = cli("release", *proof(), expected_exit=1)
+    assert stale["error_code"] == "version_mismatch"
+    assert head() == after_transfer
+    renewed = cli("renew", *proof("agent-b", "execution-b", 4), "--ttl-seconds", "600")
+    assert renewed["lease"]["version"] == 5 and renewed["lease"]["lease_epoch"] == 8
+    released = cli("release", *proof("agent-b", "execution-b", 5))
+    assert released["released"] and released["lease"]["status"] == "released"
+    assert released["lease"]["version"] == 5 and released["lease"]["lease_epoch"] == 8
+    before_no_change = head()
+    no_change = cli("release", *proof("agent-a", "execution-retired", 11), todo_id="todo_retired")
+    assert no_change["status"] == "no_change" and no_change["released"] is True
+    assert no_change["idempotent"] is True
+    final = head()
+    assert final["head"] == before_no_change["head"]
+    for operation, args, original in [
+        ("transfer", transfer_args, transferred),
+        ("renew", [*proof("agent-b", "execution-b", 4), "--ttl-seconds", "600"], renewed),
+        ("release", proof("agent-b", "execution-b", 5), released),
+    ]:
+        replay = cli(operation, *args)
+        assert replay["status"] == "replayed" and replay["idempotent"] is True
+        assert replay["original_receipt"] == original["original_receipt"]
+        assert replay["lease"] == original["lease"]
+        assert "lease_path" not in replay
+        assert head() == final
+    inspected = cli("inspect")
+    assert inspected["active"] is False and inspected["lease"] == released["lease"]
+    assert inspected["source_authority"] == provider + "_v0"
+    assert final["head"]["todos"] == projection["todos"]
+    assert final["cursor"] == "5"
+    assert legacy_path.read_bytes() == legacy_bytes and not state.exists()

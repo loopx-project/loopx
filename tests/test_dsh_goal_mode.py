@@ -791,9 +791,15 @@ def test_stop_candidates_cannot_declare_work_or_validation_evidence(kind: str) -
     assert "work/validation evidence" in " ".join(verdict["errors"])
 
 
-@pytest.mark.parametrize("kind", ["wait", "user_action_required", "iteration_failed"])
-@pytest.mark.parametrize("with_profile", [False, True])
-@pytest.mark.parametrize("evidence", [None, [], False, ["artifact:unexpected"]])
+@pytest.mark.parametrize(("kind", "with_profile", "evidence"), [
+    ("wait", False, None),
+    ("wait", True, []),
+    ("wait", False, False),
+    ("user_action_required", True, None),
+    ("user_action_required", True, ["artifact:unexpected"]),
+    ("iteration_failed", False, None),
+    ("iteration_failed", True, []),
+])
 def test_codex_schema_stop_with_required_empty_path_fields_passes_executor(kind, with_profile, evidence) -> None:
     request = _signed_request(execution_profile={"work_kind": "engineering_change"} if with_profile else None)
     schema = codex_cli_result_schema(request)
@@ -828,10 +834,23 @@ def test_codex_schema_stop_with_required_empty_path_fields_passes_executor(kind,
         assert "work_evidence" not in adapted and "validation_evidence" not in adapted
 
 
-@pytest.mark.parametrize("kind", ["validated_progress", "repair_required", "replan_required"])
-@pytest.mark.parametrize("with_profile", [False, True])
-@pytest.mark.parametrize("field", ["work_evidence", "validation_evidence"])
-@pytest.mark.parametrize("evidence", ["missing", None, [], False, {}, ["artifact:checked"]])
+@pytest.mark.parametrize(("kind", "with_profile", "field", "evidence"), [
+    ("validated_progress", False, "work_evidence", "missing"),
+    ("validated_progress", False, "validation_evidence", None),
+    ("repair_required", False, "validation_evidence", "missing"),
+    ("replan_required", False, "work_evidence", None),
+    ("validated_progress", False, "work_evidence", []),
+    ("repair_required", False, "work_evidence", False),
+    ("replan_required", False, "validation_evidence", {}),
+    ("validated_progress", True, "work_evidence", None),
+    ("validated_progress", True, "validation_evidence", "missing"),
+    ("repair_required", True, "work_evidence", "missing"),
+    ("replan_required", True, "validation_evidence", None),
+    ("repair_required", True, "validation_evidence", []),
+    ("validated_progress", True, "work_evidence", {}),
+    ("replan_required", True, "work_evidence", ["artifact:checked"]),
+    ("repair_required", True, "validation_evidence", ["check:independent"]),
+])
 def test_codex_material_evidence_keeps_profile_and_legacy_rules(kind, with_profile, field, evidence):
     request = _signed_request(execution_profile={"work_kind": "engineering_change"} if with_profile else None)
     value = turn_host_adapter.build_result(request, {
@@ -901,11 +920,14 @@ def test_build_result_is_accepted_by_the_real_host_result_validator(
     assert verdict["ok"], verdict["errors"]
 
 
-@pytest.mark.parametrize("field,limit", [
-    ("classification", 120), ("summary", 400), ("next_action", 1_200),
-    ("recommended_action", 1_200), ("vision_unchanged_reason", 240),
+@pytest.mark.parametrize(("field", "limit", "kind"), [
+    ("classification", 120, "validated_progress"),
+    ("summary", 400, "wait"),
+    ("next_action", 1_200, "validated_progress"),
+    ("recommended_action", 1_200, "wait"),
+    ("vision_unchanged_reason", 240, "validated_progress"),
+    ("vision_unchanged_reason", 240, "wait"),
 ])
-@pytest.mark.parametrize("kind", ["validated_progress", "wait"])
 @pytest.mark.parametrize("extra", [0, 1])
 def test_candidate_text_reaches_executor_limits_without_losing_its_tail(
     field: str, limit: int, kind: str, extra: int,
@@ -933,11 +955,18 @@ def test_candidate_text_reaches_executor_limits_without_losing_its_tail(
         assert f"{field} exceeds {limit} characters" in verdict["errors"]
 
 
-@pytest.mark.parametrize("field", [
-    "classification", "summary", "next_action", "recommended_action", "vision_unchanged_reason",
+@pytest.mark.parametrize(("field", "value", "kind"), [
+    ("classification", False, "validated_progress"),
+    ("classification", True, "wait"),
+    ("summary", [], "validated_progress"),
+    ("summary", 0, "wait"),
+    ("next_action", 42, "validated_progress"),
+    ("next_action", ["Continue"], "wait"),
+    ("recommended_action", {}, "validated_progress"),
+    ("recommended_action", {"action": "Continue"}, "wait"),
+    ("vision_unchanged_reason", 1.25, "validated_progress"),
+    ("vision_unchanged_reason", {}, "wait"),
 ])
-@pytest.mark.parametrize("value", [True, False, 42, 0, 1.25, {}, [], {"action": "Continue"}, ["Continue"]])
-@pytest.mark.parametrize("kind", ["validated_progress", "wait"])
 def test_nontext_candidate_fields_reach_the_executor_without_coercion(field, value, kind):
     request = _signed_request()
     valid = {

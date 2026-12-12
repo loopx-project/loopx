@@ -387,3 +387,78 @@ def test_agent_lane_status_keeps_only_selected_semantic_context() -> None:
     assert isinstance(goals, list)
     contexts = goals[0]["semantic_history"]["agents"]
     assert [context["agent_id"] for context in contexts] == [AGENT_ID]
+
+
+def test_newer_non_replan_outcome_skips_older_blocked_replan_qualification(monkeypatch) -> None:
+    from loopx.control_plane.work_items import autonomous_replan_ack as codec
+
+    calls: list[tuple[str, int]] = []
+    real = codec.effect_runtime_result
+
+    def observe(method: str, params: dict[str, object], **kwargs: object) -> object:
+        calls.append((method, len(params["runs"])))  # type: ignore[arg-type]
+        return real(method, params, **kwargs)
+
+    monkeypatch.setattr(codec, "effect_runtime_result", observe)
+    newest_material = _run(
+        "2026-08-09T00:10:00Z",
+        delivery_outcome="outcome_progress",
+        vision_checkpoint=_checkpoint(
+            decision="unchanged_with_reason",
+            delivery_outcome="outcome_progress",
+        ),
+    )
+    older_replan = _run(
+        "2026-08-09T00:01:00Z",
+        replan_obligation_id="replan-old001",
+        delivery_outcome="outcome_gap",
+        vision_checkpoint=_checkpoint(
+            decision="unchanged_with_reason",
+            delivery_outcome="outcome_gap",
+        ),
+    )
+
+    history = goal_semantic_history_from_runs([newest_material] + [older_replan] * 20)
+    context = _agent_context(history, AGENT_ID)
+    assert calls == []
+    assert context["latest_outcome_vision_checkpoint_run"] is newest_material
+    assert context["latest_material_milestone_run"] is newest_material
+
+
+def test_agent_id_whitespace_does_not_fall_through_to_nested_fields() -> None:
+    whitespace_agent = _run(
+        "2026-08-09T00:05:00Z",
+        agent_id="   ",
+        vision_checkpoint=_checkpoint(decision="not_required"),
+    )
+    empty_agent = _run(
+        "2026-08-09T00:04:00Z",
+        agent_id="",
+        vision_checkpoint=_checkpoint(decision="not_required"),
+    )
+    history = goal_semantic_history_from_runs([whitespace_agent, empty_agent])
+    context = _agent_context(history, AGENT_ID)
+    assert context["latest_vision_checkpoint_run"] is empty_agent
+
+
+def test_latest_runs_with_agent_context_handles_unattributed_prefix_before_lane() -> None:
+    from loopx.control_plane.work_items.autonomous_replan_ack import (
+        AUTONOMOUS_REPLAN_PERIODIC_LOOKBACK,
+    )
+
+    unattributed = [
+        {
+            "generated_at": f"2026-08-09T00:{idx // 60:02d}:{idx % 60:02d}Z",
+            "goal_id": "semantic-goal",
+            "classification": "state_refreshed",
+        }
+        for idx in reversed(range(AUTONOMOUS_REPLAN_PERIODIC_LOOKBACK + 5))
+    ]
+    lane_run = _run("2026-08-09T00:00:00Z", agent_id=AGENT_ID)
+    runs = [*unattributed, lane_run]
+
+    window = latest_runs_with_agent_context(runs, limit=2, agent_lane_id=AGENT_ID)
+    assert len(window) == AUTONOMOUS_REPLAN_PERIODIC_LOOKBACK
+    assert window[0] is unattributed[0]
+    assert window[-1] is unattributed[AUTONOMOUS_REPLAN_PERIODIC_LOOKBACK - 1]
+    assert latest_runs_with_agent_context(unattributed, limit=2, agent_lane_id=AGENT_ID) == unattributed[:2]

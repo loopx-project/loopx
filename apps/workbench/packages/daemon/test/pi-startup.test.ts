@@ -1,8 +1,14 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { PiRpcAdapter } from '../src/adapters/pi.js';
+import { piSessionKey, PiRpcAdapter } from '../src/adapters/pi.js';
+import { AttachmentStore } from '../src/attachments.js';
 import type { EmittedEvent } from '../src/events.js';
+import { Store } from '../src/store.js';
+import { ThreadManager } from '../src/threads.js';
 import type { TurnHooks } from '../src/adapters/types.js';
 
 const fixture = fileURLToPath(new URL('./fixtures/fake-pi.mjs', import.meta.url));
@@ -61,3 +67,402 @@ test('model request milestone is emitted before the first output and cancellatio
     assert.equal((await result).stopReason, 'cancelled');
   } finally { await session.close(); }
 });
+
+test('handled slash commands stay attached when extension triggers follow-up and close when no-op', async () => {
+  const session = await new PiRpcAdapter([process.execPath, fixture]).start({ cwd: process.cwd() });
+  try {
+    const noopEvents: EmittedEvent[] = [];
+    const noopResult = await session.prompt({ text: '/handled-noop', images: [] }, hooks(noopEvents));
+    assert.equal(noopResult.stopReason, 'end_turn');
+    assert.deepEqual(noopEvents.filter(e => e.type === 'message.delta'), []);
+
+    const followupEvents: EmittedEvent[] = [];
+    const followupResult = await session.prompt({ text: '/handled-followup', images: [] }, hooks(followupEvents));
+    assert.equal(followupResult.stopReason, 'end_turn');
+    assert.equal(
+      followupEvents.filter(e => e.type === 'message.delta').map(e => e.data.text).join(''),
+      'extension follow-up reply',
+    );
+  } finally { await session.close(); }
+});
+
+test('unsolicited Pi background auto-continuation turns stream through SessionHooks', async () => {
+  const session = await new PiRpcAdapter([process.execPath, fixture]).start({ cwd: process.cwd() });
+  try {
+    const bgEvents: EmittedEvent[] = [];
+    let bgStartedId = '';
+    let bgStartedMeta: { background?: boolean } | undefined;
+    let bgFinished!: (res: { id: string; stopReason: string }) => void;
+    const bgDone = new Promise<{ id: string; stopReason: string }>((resolve) => { bgFinished = resolve; });
+
+    session.setSessionHooks?.({
+      turnStarted: (id, opts) => {
+        bgStartedId = id;
+        bgStartedMeta = opts;
+        return hooks(bgEvents);
+      },
+      turnFinished: (id, result) => {
+        bgFinished({ id, stopReason: result.stopReason });
+      },
+    });
+
+    const initialEvents: EmittedEvent[] = [];
+    const initial = await session.prompt({ text: 'trigger-bg-turn', images: [] }, hooks(initialEvents));
+    assert.equal(initial.stopReason, 'end_turn');
+    assert.equal(initialEvents.filter(e => e.type === 'message.delta').map(e => e.data.text).join(''), 'initial turn done');
+
+    const settled = await bgDone;
+    assert.equal(settled.id, bgStartedId);
+    assert.equal(settled.stopReason, 'end_turn');
+    assert.equal(bgStartedMeta?.background, true);
+    assert.equal(
+      bgEvents.filter(e => e.type === 'message.delta').map(e => e.data.text).join(''),
+      'background auto-continuation update',
+    );
+    assert.ok(bgEvents.some(e => e.type === 'turn.phase' && e.data.phase === 'model_request'));
+  } finally { await session.close(); }
+});
+
+test('Pi goalState surfaces user_prompt pause and /goal resume re-arms via /loopx resume', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'pi-goal-bridge-'));
+  const piConfigDir = join(dir, 'pi-agent');
+  const sessionDir = join(piConfigDir, 'sessions', '--proj--');
+  const projectDir = join(dir, 'proj');
+  mkdirSync(sessionDir, { recursive: true });
+  mkdirSync(join(projectDir, '.loopx', 'pi'), { recursive: true });
+  const sessionId = '01a2608e-dc8e-7067-b37e-84727cbb0e6a';
+  const sessionFile = join(sessionDir, `2026-12-10T15-25-05-038Z_${sessionId}.jsonl`);
+  writeFileSync(sessionFile, `${JSON.stringify({ type: 'session', version: 3, id: sessionId, cwd: projectDir })}\n`);
+  const key = piSessionKey(sessionFile);
+  const bridgeFile = join(projectDir, '.loopx', 'pi', `${key}.json`);
+  writeFileSync(bridgeFile, JSON.stringify({
+    schemaVersion: 'loopx_pi_goal_bridge_v0',
+    directory: projectDir,
+    goalId: 'personal-loopx-maintenance',
+    agentId: 'edgebench-analysis-20261004',
+    autoResume: false,
+    terminal: false,
+    pauseReason: 'user_prompt',
+    sessionKey: key,
+  }, null, 2));
+
+  const adapter = new PiRpcAdapter([process.execPath, fixture], {
+    PI_CODING_AGENT_DIR: piConfigDir,
+    FAKE_PI_SESSION_FILE: sessionFile,
+    FAKE_PI_BRIDGE_FILE: bridgeFile,
+  });
+
+  // Read-only adapter goalState works without starting a live Pi process.
+  const offline = await adapter.goalState(sessionId, projectDir);
+  assert.equal(offline?.status, 'paused');
+  assert.match(offline?.objective ?? '', /personal-loopx-maintenance.*用户输入/);
+
+  const goalSnapshots: Array<{ status: string; objective: string } | null> = [];
+  const session = await adapter.start({
+    cwd: projectDir,
+    resumeId: sessionId,
+    onGoal: (g) => goalSnapshots.push(g ? { status: g.status, objective: g.objective } : null),
+  });
+  try {
+    const livePaused = await session.goalState?.();
+    assert.equal(livePaused?.status, 'paused');
+
+    const resumeEvents: EmittedEvent[] = [];
+    const resumed = await session.prompt({ text: '/goal resume', images: [] }, hooks(resumeEvents));
+    assert.equal(resumed.stopReason, 'end_turn');
+    assert.equal(resumeEvents.filter(e => e.type === 'message.delta').map(e => e.data.text).join(''), 'loopx resumed');
+
+    const liveActive = await session.goalState?.();
+    assert.equal(liveActive?.status, 'active');
+    assert.equal(liveActive?.objective, 'personal-loopx-maintenance');
+    assert.ok(goalSnapshots.some(g => g?.status === 'active'));
+  } finally { await session.close(); }
+});
+
+test('ThreadManager surfaces offline Pi pause state and persists unsolicited Pi background turns', { timeout: 10_000 }, async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'pi-thread-bg-'));
+  const piConfigDir = join(dir, 'pi-agent');
+  const sessionDir = join(piConfigDir, 'sessions', '--work--');
+  const projectDir = join(dir, 'work');
+  const dataDir = join(dir, 'data');
+  mkdirSync(sessionDir, { recursive: true });
+  mkdirSync(join(projectDir, '.loopx', 'pi'), { recursive: true });
+  mkdirSync(dataDir, { recursive: true });
+
+  const sessionId = '01a2608e-dc8e-7067-b37e-999999999999';
+  const sessionFile = join(sessionDir, `2026-12-10T15-25-05-038Z_${sessionId}.jsonl`);
+  writeFileSync(sessionFile, `${JSON.stringify({ type: 'session', version: 3, id: sessionId, cwd: projectDir })}\n`);
+  const key = piSessionKey(sessionFile);
+  writeFileSync(join(projectDir, '.loopx', 'pi', `${key}.json`), JSON.stringify({
+    schemaVersion: 'loopx_pi_goal_bridge_v0',
+    directory: projectDir,
+    goalId: 'personal-loopx-maintenance',
+    agentId: 'edgebench-analysis-20261004',
+    autoResume: false,
+    terminal: false,
+    pauseReason: 'user_prompt',
+    sessionKey: key,
+  }, null, 2));
+
+  const store = new Store(dataDir);
+  const adapter = new PiRpcAdapter([process.execPath, fixture], {
+    PI_CODING_AGENT_DIR: piConfigDir,
+    FAKE_PI_SESSION_FILE: sessionFile,
+  });
+  const manager = new ThreadManager(store, new Map([['pi', adapter]]), [projectDir], new AttachmentStore(dataDir));
+  const waitUntil = async (condition: () => boolean) => {
+    const deadline = Date.now() + 8000;
+    while (!condition()) {
+      if (Date.now() > deadline) throw new Error('timed out waiting for Pi background turn');
+      await new Promise(resolve => setTimeout(resolve, 15));
+    }
+  };
+  try {
+    const thread = await manager.createThread({ agent: 'pi', cwd: projectDir });
+    store.updateThread(thread.id, { agentSessionId: sessionId });
+
+    // Offline read-only goalView shows the persisted pause state before Pi is spawned.
+    const pausedView = await manager.goalView(thread.id);
+    assert.equal(pausedView?.status, 'paused');
+    assert.match(pausedView?.objective ?? '', /personal-loopx-maintenance.*用户输入/);
+
+    // Prompt triggers an initial turn followed by an unsolicited background auto-continuation turn.
+    await manager.startTurn(thread.id, { text: 'trigger-bg-turn' });
+    await waitUntil(() => {
+      const events = manager.listEvents(thread.id, 0);
+      const bgStart = events.find(e => e.type === 'turn.started' && e.data.source === 'background');
+      if (!bgStart) return false;
+      return events.some(e => e.turnId === bgStart.turnId && e.type === 'turn.done');
+    });
+
+    const events = manager.listEvents(thread.id, 0);
+    const bgStart = events.find(e => e.type === 'turn.started' && e.data.source === 'background')!;
+    const bgText = events
+      .filter(e => e.turnId === bgStart.turnId && e.type === 'message.delta')
+      .map(e => String(e.data.text ?? ''))
+      .join('');
+    assert.equal(bgText, 'background auto-continuation update');
+    assert.equal(store.getThread(thread.id)?.status, 'idle');
+  } finally {
+    await manager.shutdown();
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('delayed get_session_stats does not bleed a native continuation into the settled Pi turn', { timeout: 10_000 }, async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'pi-thread-delayed-stats-'));
+  const projectDir = join(dir, 'work');
+  const dataDir = join(dir, 'data');
+  mkdirSync(projectDir, { recursive: true });
+  mkdirSync(dataDir, { recursive: true });
+
+  const store = new Store(dataDir);
+  const adapter = new PiRpcAdapter([process.execPath, fixture], {
+    FAKE_PI_STATS_DELAY_MS: '175',
+  });
+  const manager = new ThreadManager(store, new Map([['pi', adapter]]), [projectDir], new AttachmentStore(dataDir));
+  const waitUntil = async (condition: () => boolean) => {
+    const deadline = Date.now() + 8000;
+    while (!condition()) {
+      if (Date.now() > deadline) throw new Error('timed out waiting for delayed-stats turns to finish');
+      await new Promise(resolve => setTimeout(resolve, 15));
+    }
+  };
+  try {
+    const thread = await manager.createThread({ agent: 'pi', cwd: projectDir });
+
+    await manager.startTurn(thread.id, { text: 'trigger-bg-turn' });
+    await waitUntil(() => {
+      const events = manager.listEvents(thread.id, 0);
+      const starts = events.filter(e => e.type === 'turn.started');
+      if (starts.length < 2) return false;
+      return starts.every(start => events.some(e => e.turnId === start.turnId && e.type === 'turn.done'))
+        && store.getThread(thread.id)?.status === 'idle';
+    });
+
+    const events = manager.listEvents(thread.id, 0);
+    const starts = events.filter(e => e.type === 'turn.started');
+    assert.equal(starts.length, 2);
+
+    const manualStart = starts.find(e => e.data.source !== 'background');
+    const bgStart = starts.find(e => e.data.source === 'background');
+    assert.ok(manualStart?.turnId, 'expected manual turn.started event');
+    assert.ok(bgStart?.turnId, 'expected background turn.started event');
+    assert.notEqual(manualStart.turnId, bgStart.turnId);
+
+    const textFor = (turnId: string) => events
+      .filter(e => e.turnId === turnId && e.type === 'message.delta')
+      .map(e => String(e.data.text ?? ''))
+      .join('');
+    assert.equal(textFor(manualStart.turnId), 'initial turn done');
+    assert.equal(textFor(bgStart.turnId), 'background auto-continuation update');
+
+    const manualDone = events.find(e => e.turnId === manualStart.turnId && e.type === 'turn.done');
+    const bgDone = events.find(e => e.turnId === bgStart.turnId && e.type === 'turn.done');
+    assert.equal(manualDone?.data.stopReason, 'end_turn');
+    assert.equal(bgDone?.data.stopReason, 'end_turn');
+
+    const manualUsage = events.find(e => e.turnId === manualStart.turnId && e.type === 'usage.updated');
+    const bgUsage = events.find(e => e.turnId === bgStart.turnId && e.type === 'usage.updated');
+    assert.deepEqual(manualUsage?.data, { used: 1200, size: 200000, cost: { amount: 0.02, currency: 'USD' } });
+    assert.deepEqual(bgUsage?.data, { used: 1200, size: 200000, cost: { amount: 0.02, currency: 'USD' } });
+    assert.equal(store.getThread(thread.id)?.status, 'idle');
+  } finally {
+    await manager.shutdown();
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+const waitUntil = async (condition: () => boolean, label = 'condition') => {
+  const deadline = Date.now() + 8000;
+  while (!condition()) {
+    if (Date.now() > deadline) throw new Error(`timed out waiting for ${label}`);
+    await new Promise(resolve => setTimeout(resolve, 15));
+  }
+};
+
+test('back-to-back Pi background turns with delayed stats keep thread running until last turn finishes', { timeout: 10_000 }, async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'pi-thread-double-bg-'));
+  const projectDir = join(dir, 'work');
+  const dataDir = join(dir, 'data');
+  mkdirSync(projectDir, { recursive: true });
+  mkdirSync(dataDir, { recursive: true });
+
+  const store = new Store(dataDir);
+  const adapter = new PiRpcAdapter([process.execPath, fixture], {
+    FAKE_PI_STATS_DELAY_MS: '180',
+  });
+  const manager = new ThreadManager(store, new Map([['pi', adapter]]), [projectDir], new AttachmentStore(dataDir));
+  try {
+    const thread = await manager.createThread({ agent: 'pi', cwd: projectDir });
+
+    await manager.startTurn(thread.id, { text: 'trigger-double-bg-turn' });
+    // Wait until bg1 finishes (including delayed stats) while bg2 is already running and held by bg-turn2-release.
+    await waitUntil(() => {
+      const events = manager.listEvents(thread.id, 0);
+      const bgStarts = events.filter(e => e.type === 'turn.started' && e.data.source === 'background');
+      if (bgStarts.length < 2) return false;
+      const bg1 = bgStarts[0];
+      return events.some(e => e.turnId === bg1.turnId && e.type === 'turn.done')
+        && events.some(e => e.turnId === bg1.turnId && e.type === 'usage.updated');
+    }, 'bg1 turn.done while bg2 in flight');
+
+    const eventsMid = manager.listEvents(thread.id, 0);
+    const bgStartsMid = eventsMid.filter(e => e.type === 'turn.started' && e.data.source === 'background');
+    const bg2Mid = bgStartsMid[1];
+    assert.ok(!eventsMid.some(e => e.turnId === bg2Mid.turnId && e.type === 'turn.done'));
+    assert.equal(store.getThread(thread.id)?.status, 'running');
+    await new Promise(resolve => setTimeout(resolve, 40));
+    assert.equal(store.getThread(thread.id)?.status, 'running');
+
+    writeFileSync(join(projectDir, 'bg-turn2-release'), 'done');
+
+    await waitUntil(() => {
+      const events = manager.listEvents(thread.id, 0);
+      const starts = events.filter(e => e.type === 'turn.started');
+      return starts.length === 3
+        && starts.every(start => events.some(e => e.turnId === start.turnId && e.type === 'turn.done'))
+        && store.getThread(thread.id)?.status === 'idle';
+    }, 'all three turns done and thread idle');
+
+    const events = manager.listEvents(thread.id, 0);
+    const starts = events.filter(e => e.type === 'turn.started');
+    assert.equal(starts.length, 3);
+    const bgStarts = starts.filter(e => e.data.source === 'background');
+    assert.equal(bgStarts.length, 2);
+    const textFor = (turnId: string) => events
+      .filter(e => e.turnId === turnId && e.type === 'message.delta')
+      .map(e => String(e.data.text ?? ''))
+      .join('');
+    assert.equal(textFor(starts[0].turnId!), 'initial turn done');
+    assert.equal(textFor(bgStarts[0].turnId!), 'bg turn 1 update');
+    assert.equal(textFor(bgStarts[1].turnId!), 'bg turn 2 in flight');
+    assert.equal(store.getThread(thread.id)?.status, 'idle');
+  } finally {
+    await manager.shutdown();
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('cancelTurn clears an idle handled slash command awaiting get_state without rejecting the next prompt', { timeout: 10_000 }, async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'pi-handled-cancel-'));
+  const projectDir = join(dir, 'work');
+  const dataDir = join(dir, 'data');
+  mkdirSync(projectDir, { recursive: true });
+  mkdirSync(dataDir, { recursive: true });
+
+  const store = new Store(dataDir);
+  const adapter = new PiRpcAdapter([process.execPath, fixture], {
+    FAKE_PI_GET_STATE_DELAY_MS: '350',
+  });
+  const manager = new ThreadManager(store, new Map([['pi', adapter]]), [projectDir], new AttachmentStore(dataDir));
+  try {
+    const thread = await manager.createThread({ agent: 'pi', cwd: projectDir });
+
+    await manager.startTurn(thread.id, { text: '/handled-noop' });
+    // Wait long enough for /handled-noop RPC response to start the delayed get_state probe (350ms).
+    await new Promise(resolve => setTimeout(resolve, 60));
+
+    const cancelStartedAt = Date.now();
+    await manager.cancelTurn(thread.id);
+    const cancelElapsedMs = Date.now() - cancelStartedAt;
+    assert.ok(cancelElapsedMs < 250, `expected cancelTurn to clear without waiting for 350ms get_state, took ${cancelElapsedMs}ms`);
+    await waitUntil(() => store.getThread(thread.id)?.status === 'idle', 'cancelled handled turn idle');
+
+    // Immediately starting the next prompt must succeed instead of rejecting with "a turn is already running",
+    // and the late get_state reply from the cancelled probe must not finish the new turn.
+    await manager.startTurn(thread.id, { text: 'follow-up after stop' });
+    await new Promise(resolve => setTimeout(resolve, 400));
+    await waitUntil(() => {
+      const events = manager.listEvents(thread.id, 0);
+      const starts = events.filter(e => e.type === 'turn.started');
+      return starts.length === 2
+        && starts.every(start => events.some(e => e.turnId === start.turnId && e.type === 'turn.done'))
+        && store.getThread(thread.id)?.status === 'idle';
+    }, 'second turn done after late get_state');
+
+    const events = manager.listEvents(thread.id, 0);
+    const starts = events.filter(e => e.type === 'turn.started');
+    assert.equal(starts.length, 2);
+    const firstDone = events.find(e => e.turnId === starts[0].turnId && e.type === 'turn.done');
+    const secondDone = events.find(e => e.turnId === starts[1].turnId && e.type === 'turn.done');
+    assert.equal(firstDone?.data.stopReason, 'cancelled');
+    assert.equal(secondDone?.data.stopReason, 'end_turn');
+  } finally {
+    await manager.shutdown();
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+for (const command of ['/handled-streaming', '/handled-queued', '/handled-early-ack']) {
+  test(`stopping ${command} keeps a busy probe and its native follow-up in one turn`, { timeout: 10_000 }, async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'pi-busy-stop-'));
+    const store = new Store(dir);
+    const adapter = new PiRpcAdapter([process.execPath, fixture]);
+    const manager = new ThreadManager(store, new Map([['pi', adapter]]), [dir], new AttachmentStore(dir));
+    try {
+      const thread = await manager.createThread({ agent: 'pi', cwd: dir });
+      const events = () => manager.listEvents(thread.id, 0);
+      await manager.startTurn(thread.id, { text: command });
+      await waitUntil(() => existsSync(join(dir, 'probe-ready')), 'pending state probe');
+      const stopped = manager.cancelTurn(thread.id);
+      await waitUntil(() => events().some(e => e.type === 'turn.done' || (e.type === 'turn.phase' && e.data.phase === 'model_request')), 'busy reply');
+      writeFileSync(join(dir, 'release-native-start'), '');
+      await stopped;
+      await waitUntil(() => store.getThread(thread.id)?.status === 'idle', 'native cancellation');
+      const starts = events().filter(e => e.type === 'turn.started');
+      assert.equal(starts.length, 1);
+      const done = events().filter(e => e.type === 'turn.done');
+      assert.deepEqual(done.map(e => [e.turnId, e.data.stopReason]), [[starts[0].turnId, 'cancelled']]);
+      assert.ok(events().some(e => e.turnId === starts[0].turnId && e.type === 'message.delta' && e.data.text === 'in flight'));
+    } finally {
+      await manager.shutdown();
+      store.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+}

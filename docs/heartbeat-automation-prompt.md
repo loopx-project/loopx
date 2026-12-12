@@ -65,7 +65,8 @@ automation contract.
 Antigravity App (`--runtime-profile antigravity_app` or `--antigravity_app`)
 keeps a fixed resident session patrolling in place rather than relying on
 Codex's `automation_update`: bind the conversation's `Conversation ID` /
-`ANTIGRAVITY_CONVERSATION_ID` with `bind-agent-thread --with-agy-hooks --execute`
+`ANTIGRAVITY_CONVERSATION_ID` with `bind-agent-thread --with-agy-hooks --with-agy-watchdog --execute`
+on macOS (`--with-agy-hooks --execute` elsewhere)
 and `sync-global`, perform repository work and `quota should-run` in an isolated
 `.worktrees/` git worktree (leaving the primary checkout clean for
 `workspace_guard`), and suspend between wakes via in-session
@@ -475,6 +476,15 @@ loopx-canary heartbeat-prompt \
 
 ### Opt-in native context delivery
 
+For trusted-owner Antigravity Steward, ordinary bound conversations can start
+without prefetching Goal status, detailed Todo lists or remote evidence. The
+prompt identifies deferred coverage and uses the host's permitted shell for
+reads the current request needs. Explicit LoopX work and collaboration still
+read Goal status before running. Set `context_delivery.antigravity_mode` to
+`off` or set `LOOPX_CONTEXT_DELIVERY=off` to restore eager prefetch.
+Restricted, read-only review and observation-only paths retain their existing
+coverage rules.
+
 `--context-delivery {off,on}` defaults to `on` for supported native Codex
 App/SSH and benchmark heartbeat entries. Save the machine setting as off or
 pass `--context-delivery off` to disable. Other hosts and ordinary CLI keep
@@ -732,7 +742,9 @@ retain its identity, and read back its prompt/status. Otherwise call it only whe
 RRULE update, run `loopx` with
 `scheduler_hint.app_automation.ack_hint.cli_args`; current payloads use
 `quota scheduler-ack-current` so LoopX re-reads the latest hint and owns the
-progression/reset state. The ACK settles that RRULE. Its
+progression/reset state. Pass `cli_args` as an argument array; a host that only
+accepts a command string must shell-quote every element, because the RRULE
+contains `;`. The ACK settles that RRULE. Its
 `post_ack_contract.owner=host` scopes the wait to the next scheduling decision.
 Follow the original Turn contract for work and settlement still due. An immediate
 final guard may verify the same target without advancing the poll clock.

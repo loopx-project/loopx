@@ -70,7 +70,9 @@ def build(previous: Path | None, *, install: bool = False) -> None:
         _build(previous, install=install)
 
 
-def _build(previous: Path | None, *, install: bool) -> None:
+def _build(
+    previous: Path | None, *, install: bool, source_revision: str | None = None
+) -> None:
     dashboard = ROOT / contract.legacy_dashboard_relpath(ROOT)
     npm = shutil.which("npm.cmd" if os.name == "nt" else "npm")
     if not npm:
@@ -105,9 +107,12 @@ def _build(previous: Path | None, *, install: bool) -> None:
             raise RuntimeError(
                 "source changed while building; retry without concurrent edits"
             )
+        revision = _source_revision()
+        if source_revision is not None and revision != source_revision:
+            raise RuntimeError("Chat checkout revision changed during bundle preparation")
         old_assets, _ = previous_assets(previous)
         finish_delivery(
-            staged, previous, current, before, _source_revision(), old_assets=old_assets
+            staged, previous, current, before, revision, old_assets=old_assets
         )
     print(
         "Chat bundle built and verified; current and previous delivery assets retained."
@@ -203,23 +208,32 @@ def finish_delivery(
         raise
 
 
-def ensure(previous: Path | None = None) -> None:
+def _validate_delivery(source_revision: str | None) -> dict:
+    manifest = contract.validate_bundle(OUTPUT, source_root=ROOT)
+    if source_revision is not None and manifest.get("source_revision") != source_revision:
+        raise RuntimeError("Chat bundle belongs to a different source revision")
+    return manifest
+
+
+def ensure(previous: Path | None = None, *, source_revision: str | None = None) -> None:
     # Keep a qualified, read-only archive usable without creating a lock directory.
     try:
         if previous is None or previous.resolve() == OUTPUT.resolve():
-            contract.validate_bundle(OUTPUT, source_root=ROOT)
+            _validate_delivery(source_revision)
             return
     except RuntimeError:
         pass
     with _build_lock():
-        _ensure(previous)
+        _ensure(previous, source_revision=source_revision)
 
 
-def _ensure(previous: Path | None) -> None:
+def _ensure(previous: Path | None, *, source_revision: str | None = None) -> None:
     try:
-        manifest = contract.validate_bundle(OUTPUT, source_root=ROOT)
+        manifest = _validate_delivery(source_revision)
     except RuntimeError:
-        _build(previous, install=True)
+        if source_revision is not None and _source_revision() != source_revision:
+            raise RuntimeError("Chat checkout revision does not match the requested source revision")
+        _build(previous, install=True, source_revision=source_revision)
         return
     if previous is None or previous.resolve() == OUTPUT.resolve():
         return
@@ -427,6 +441,7 @@ def main() -> None:
     b.add_argument("--install", action="store_true")
     a = commands.add_parser("ensure")
     a.add_argument("--previous", type=Path)
+    a.add_argument("--source-revision", help="Require assets built from this checkout revision")
     v = commands.add_parser("verify")
     v.add_argument("--bundle", type=Path, default=OUTPUT)
     v.add_argument("--source", action="store_true")
@@ -440,7 +455,7 @@ def main() -> None:
     if args.command == "build":
         build(args.previous, install=args.install)
     elif args.command == "ensure":
-        ensure(args.previous)
+        ensure(args.previous, source_revision=args.source_revision)
     elif args.command == "verify":
         contract.validate_bundle(args.bundle, source_root=ROOT if args.source else None)
         print("Chat bundle verified")

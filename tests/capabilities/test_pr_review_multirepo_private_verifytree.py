@@ -683,6 +683,8 @@ def test_multirepo_target_exact_head_and_merge_readiness_fail_closed_on_repo_rea
 
     def fake_run_gh_json(args: list[str], *, cwd: Path | None = None):
         del cwd
+        if args[:1] == ["api"] and len(args) > 1 and "contents/.loopx/pr-review-profile.json" in args[1]:
+            raise RuntimeError("HTTP 404: Not Found")
         repo = args[args.index("--repo") + 1]
         gh_repos_called.append(repo)
         if repo == "loopx-project/loopx-verify-trees":

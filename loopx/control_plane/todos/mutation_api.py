@@ -22,7 +22,7 @@ from . import completion_validation as completion_validation_module
 from .completion_validation_projection import completion_validation_declaration
 from . import monitor_metadata as todo_monitor_metadata
 from .text import plan_todo_priority
-from .authoring_scope import plan_todo_creation_scope
+from .contract import plan_todo_creation_scope
 from ..coordination.local_authority import claim_canonical_todo_if_promoted
 from .provider_update import update_canonical_todo_if_promoted
 from .update_intent import build_canonical_update_intent
@@ -322,6 +322,8 @@ def update_goal_todo(
     routing_registry_witness: dict[str, str] | None = None,
     task_lease_idempotency_key: str | None = None,
     task_lease_expected_version: int | None = None,
+    require_lease_idempotency_key: str | None = None,
+    require_lease_expected_version: int | None = None,
     ttl_seconds: int | None = None,
     project: Path | None = None,
     state_file: Path | None = None,
@@ -360,6 +362,16 @@ def update_goal_todo(
     if task_lease_expected_version is not None and task_lease_idempotency_key is None:
         raise ValueError(
             "--task-lease-expected-version requires --task-lease-idempotency-key"
+        )
+    if require_lease_expected_version is not None and require_lease_idempotency_key is None:
+        raise ValueError(
+            "--require-lease-expected-version requires --require-lease-idempotency-key"
+        )
+    if require_lease_idempotency_key is not None and (
+            task_lease_idempotency_key is not None or ttl_seconds is not None):
+        raise ValueError(
+            "a bound recovery claim verifies the observed lease and allocates "
+            "no lease; it cannot combine with --task-lease-* or --ttl-seconds"
         )
     if not claim_only and ttl_seconds is not None:
         raise ValueError("ttl_seconds is supported only by todo claim")
@@ -411,6 +423,8 @@ def update_goal_todo(
             routing_registry_witness=routing_registry_witness,
             task_lease_idempotency_key=task_lease_idempotency_key,
             task_lease_expected_version=task_lease_expected_version,
+            require_lease_idempotency_key=require_lease_idempotency_key,
+            require_lease_expected_version=require_lease_expected_version,
             ttl_seconds=ttl_seconds,
             project=project,
             state_file=state_file,

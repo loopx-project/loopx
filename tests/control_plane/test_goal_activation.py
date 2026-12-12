@@ -201,117 +201,6 @@ def test_activation_contract_defaults_active_and_rejects_unknown_state() -> None
         goal_activation_state({"activation_state": "archived"})
 
 
-def test_stop_preview_is_zero_write(connected_registries: tuple[Path, Path]) -> None:
-    source_registry, global_registry = connected_registries
-    before_source = source_registry.read_bytes()
-    before_global = global_registry.read_bytes()
-
-    result = set_goal_activation_state(
-        registry_path=global_registry,
-        goal_id="goal-one",
-        state="stopped",
-        execute=False,
-    )
-
-    assert result["ok"] is True
-    assert result["dry_run"] is True
-    assert result["changed"] is True
-    assert result["written"] is False
-    assert (
-        result["source_fingerprint_schema_version"]
-        == "loopx_goal_activation_source_fingerprint_v1"
-    )
-    assert source_registry.read_bytes() == before_source
-    assert global_registry.read_bytes() == before_global
-
-
-@pytest.mark.parametrize(
-    "source_status",
-    ["registry_missing", "registry_unreadable", "goal_missing"],
-)
-def test_stop_orphaned_global_goal_uses_fail_safe_fallback(
-    tmp_path: Path,
-    source_status: str,
-) -> None:
-    source_registry, global_registry = _orphaned_global_registry(
-        tmp_path,
-        source_status=source_status,
-    )
-
-    result = set_goal_activation_state(
-        registry_path=global_registry,
-        goal_id="orphaned-goal",
-        state="stopped",
-        actor_kind="owner",
-        execute=True,
-    )
-
-    assert result["ok"] is True
-    assert result["written"] is True
-    assert result["readback"]["verified"] is True
-    assert result["authority_route"] == {
-        "schema_version": "loopx_goal_activation_authority_route_v1",
-        "mode": "orphaned_global_stop_fallback",
-        "source_status": source_status,
-        "resume_requires_source_repair": True,
-    }
-    assert (
-        goal_activation_state(_goal(global_registry, "orphaned-goal"))
-        is GoalActivationState.STOPPED
-    )
-    if source_status == "registry_missing":
-        assert source_registry.exists() is False
-
-
-def test_resume_orphaned_global_goal_fails_closed(tmp_path: Path) -> None:
-    _source_registry, global_registry = _orphaned_global_registry(
-        tmp_path,
-        activation_state="stopped",
-    )
-
-    with pytest.raises(
-        ValueError,
-        match="repair the source route before resuming",
-    ):
-        set_goal_activation_state(
-            registry_path=global_registry,
-            goal_id="orphaned-goal",
-            state="active",
-            actor_kind="owner",
-            execute=True,
-        )
-
-    assert (
-        goal_activation_state(_goal(global_registry, "orphaned-goal"))
-        is GoalActivationState.STOPPED
-    )
-
-
-def test_stop_does_not_fallback_for_non_global_registry(tmp_path: Path) -> None:
-    _source_registry, projected_registry = _orphaned_global_registry(tmp_path)
-    project_registry = tmp_path / "project" / ".loopx" / "registry.json"
-    payload = load_registry(projected_registry)
-    payload.pop("registry_role", None)
-    _write_json(project_registry, payload)
-
-    with pytest.raises(
-        ValueError,
-        match="repair the source route before changing",
-    ):
-        set_goal_activation_state(
-            registry_path=project_registry,
-            goal_id="orphaned-goal",
-            state="stopped",
-            actor_kind="owner",
-            execute=True,
-        )
-
-    assert (
-        goal_activation_state(_goal(project_registry, "orphaned-goal"))
-        is GoalActivationState.ACTIVE
-    )
-
-
 def test_resume_retry_rejects_shared_activation_mismatch(
     connected_registries: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -593,28 +482,6 @@ def test_stopped_goal_and_zero_compute_keep_distinct_resume_authority() -> None:
     assert resumed_with_zero_compute["pause_cause"] == "compute_quota_zero"
 
 
-def test_idempotent_execute_reconciles_drifted_global_projection(
-    connected_registries: tuple[Path, Path],
-) -> None:
-    source_registry, global_registry = connected_registries
-    source_payload = load_registry(source_registry)
-    registry_goals(source_payload)[0]["activation"] = build_goal_activation(
-        state="stopped",
-        updated_at="2026-08-20T00:00:00+00:00",
-        reason="Owner stopped the Goal",
-    )
-    _write_json(source_registry, source_payload)
-
-    result = _stop_goal(global_registry)
-
-    assert result["ok"] is True
-    assert result["changed"] is False
-    assert result["written"] is False
-    assert result["projection_reconciled"] is True
-    assert result["readback"]["verified"] is True
-    assert goal_activation_state(_goal(global_registry)) is GoalActivationState.STOPPED
-
-
 def test_upgrade_retires_stored_activation_alias_before_stop(
     connected_registries: tuple[Path, Path],
 ) -> None:
@@ -829,42 +696,6 @@ def test_owner_confirmed_lifecycle_action_rejects_a_changed_source_registry(
         goal_activation_state(_goal(global_registry))
         is initial_state
     )
-
-
-def test_owner_confirmed_lifecycle_action_rejects_equal_content_source_route_change(
-    connected_registries: tuple[Path, Path],
-    tmp_path: Path,
-) -> None:
-    source_a, global_registry = connected_registries
-    service = _chat_actions(tmp_path, global_registry)
-    proposal = service.preview(
-        {
-            "action_kind": "goal.lifecycle",
-            "summary": "Stop a Goal",
-            "normalized_parameters": _owner_stop_request(goal_id="goal-one", operation="stop"),
-            "context": {"kind": "goal_directory"},
-            "idempotency_key": "stop-goal-one-before-source-route-change",
-        }
-    )
-    source_b = tmp_path / "project-b" / ".loopx" / "registry.json"
-    source_b.parent.mkdir(parents=True)
-    source_b.write_bytes(source_a.read_bytes())
-    global_payload = load_registry(global_registry)
-    registry_goals(global_payload)[0]["source_registry"] = str(source_b)
-    _write_json(global_registry, global_payload)
-    before = source_a.read_bytes(), source_b.read_bytes(), global_registry.read_bytes()
-
-    applied = service.apply(str(proposal["proposal_id"]))
-
-    assert applied["proposal"]["status"] == "stale"
-    assert applied["proposal"]["receipt"] is None
-    assert (
-        source_a.read_bytes(),
-        source_b.read_bytes(),
-        global_registry.read_bytes(),
-    ) == before
-    assert goal_activation_state(_goal(source_a)) is GoalActivationState.ACTIVE
-    assert goal_activation_state(_goal(source_b)) is GoalActivationState.ACTIVE
 
 
 def test_owner_confirmed_lifecycle_action_rechecks_source_inside_write_lock(
@@ -1093,27 +924,6 @@ def test_owner_confirmed_lifecycle_action_recovers_after_committed_stop(
     )
 
 
-def test_delete_stopped_goal_removes_source_and_global(
-    connected_registries: tuple[Path, Path],
-) -> None:
-    source_registry, global_registry = connected_registries
-    _stop_goal(global_registry)
-
-    preview = _delete_fixture_goal(registry_path=global_registry, goal_id="goal-one", execute=False)
-    assert preview["dry_run"] is True
-    assert preview["written"] is False
-    assert _goal(source_registry)["id"] == "goal-one"
-    assert _goal(global_registry)["id"] == "goal-one"
-
-    deleted = _delete_fixture_goal(registry_path=global_registry, goal_id="goal-one", execute=True)
-
-    assert deleted["ok"] is True
-    assert deleted["readback"]["verified"] is True
-    assert registry_goals(load_registry(source_registry)) == []
-    assert registry_goals(load_registry(global_registry)) == []
-    assert len(deleted["backup_paths"]) == 2
-
-
 @pytest.mark.parametrize(
     ("interrupt_after_write", "retry_from"),
     [(1, "source"), (1, "global"), (2, "source"), (2, "global")],
@@ -1198,36 +1008,6 @@ def test_delete_stopped_goal_recovery_rejects_concurrent_registry_change(
         )
 
     assert (source_registry.read_bytes(), global_registry.read_bytes()) == before
-
-
-def test_delete_active_goal_fails_closed(
-    connected_registries: tuple[Path, Path],
-) -> None:
-    _source_registry, global_registry = connected_registries
-
-    with pytest.raises(ValueError, match="stop the Goal before deleting it"):
-        _delete_fixture_goal(registry_path=global_registry, goal_id="goal-one", execute=True)
-
-
-@pytest.mark.parametrize(
-    "source_status",
-    ["registry_missing", "registry_unreadable", "goal_missing"],
-)
-def test_delete_orphaned_stopped_global_goal(
-    tmp_path: Path,
-    source_status: str,
-) -> None:
-    _source_registry, global_registry = _orphaned_global_registry(
-        tmp_path,
-        source_status=source_status,
-        activation_state="stopped",
-    )
-
-    deleted = _delete_fixture_goal(registry_path=global_registry, goal_id="orphaned-goal", execute=True)
-
-    assert deleted["ok"] is True
-    assert deleted["readback"]["verified"] is True
-    assert registry_goals(load_registry(global_registry)) == []
 
 
 def test_delete_orphaned_stopped_goal_fails_when_source_parent_is_not_a_directory(

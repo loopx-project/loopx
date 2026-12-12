@@ -33,6 +33,8 @@ from .semantic_replan_guard_merge import (
     strip_semantic_replan_companions,
 )
 from .settlement_workspace_causality import (
+    build_delivery_workspace_causality,
+    delivery_workspace_causality_event_fields,
     delivery_workspace_causality_from_event_details,
 )
 from .spend_sources import TURN_SCOPED_SLOT_SPEND_SOURCES
@@ -131,6 +133,15 @@ def heartbeat_receipt_request_subject(event: Mapping[str, object] | None) -> dic
         "request_id", "request_revision", "request_digest", "execution_scope_sha256")}
 
 
+def heartbeat_receipt_work_lane_obligation_id(event: Mapping[str, object] | None) -> str | None:
+    """Transport a persisted work-lane obligation id from scalar event details."""
+    details = (event or {}).get("details")
+    if not isinstance(details, Mapping):
+        return None
+    raw = str(details.get("work_lane_obligation_id") or "").strip()
+    return raw or None
+
+
 @lru_cache(maxsize=256)
 def _receipt_selection(
     facts_json: str,
@@ -165,7 +176,7 @@ def _select_receipt_facts(
         details = event.get("details")
         facts.append({"run_id": event.get("run_id"), "details": {
             key: details[key] for key in (
-                "todo_id", "replan_obligation_id", "settlement_effect_id",
+                "todo_id", "replan_obligation_id", "work_lane_obligation_id", "settlement_effect_id",
                 "request_id", "request_revision", "request_digest", "execution_scope_sha256",
             ) if isinstance(details, Mapping) and key in details
         }})
@@ -281,9 +292,11 @@ def _host_dispatch_receipt_fields(
     from ..turn_driver.journal_store import TURN_KEY_RE
 
     if identity.binding_kind not in (
-        SettlementBindingKind.TODO, SettlementBindingKind.AUTONOMOUS_REPLAN,
+        SettlementBindingKind.TODO,
+        SettlementBindingKind.AUTONOMOUS_REPLAN,
+        SettlementBindingKind.WORK_LANE,
     ) or not TURN_KEY_RE.fullmatch(turn_key):
-        raise ValueError("Host dispatch requires a Todo or autonomous replan binding and its exact journal key")
+        raise ValueError("Host dispatch requires a Todo, autonomous replan or work lane binding and its exact journal key")
     previous_key = (
         previous_details.get("host_dispatch_turn_key")
         if isinstance(previous_details, Mapping) else None
@@ -319,6 +332,37 @@ def heartbeat_admission_next_action_details(
     if not isinstance(basis, str) or ENVELOPED_SHA256_PATTERN.fullmatch(basis) is None:
         return {}
     return {"admission_next_action_basis": basis}
+
+
+def _turn_admission_workspace_causality_update(
+    *,
+    todo_id: str | None,
+    selected_todo_at_admission: Mapping[str, object] | None,
+    observed_bound: bool,
+    effective_details: Mapping[str, object],
+) -> dict[str, object]:
+    """Resolve delivery-workspace causality fields to persist on Turn admission or non-delivery backfill."""
+    if (
+        todo_id is None
+        or not isinstance(selected_todo_at_admission, Mapping)
+        or selected_todo_at_admission.get("todo_id") != todo_id
+    ):
+        return {}
+    causality = build_delivery_workspace_causality(
+        selected_todo_at_admission,
+        source="selected_todo_contract",
+    )
+    if causality is None:
+        return {}
+    fields = delivery_workspace_causality_event_fields(causality)
+    if not observed_bound:
+        return fields
+    if (
+        fields.get("delivery_workspace_requirement") == "not_required"
+        and "delivery_workspace_requirement" not in effective_details
+    ):
+        return fields
+    return {}
 
 
 def ensure_turn_heartbeat_settlement_receipt(
@@ -409,6 +453,12 @@ def ensure_turn_heartbeat_settlement_receipt(
         else:
             rebound_lease_fields = None
         preserved_details: dict[str, object] = {}
+        causality_fields = _turn_admission_workspace_causality_update(
+            todo_id=identity.todo_id,
+            selected_todo_at_admission=selected_todo_at_admission,
+            observed_bound=observed is not None,
+            effective_details=effective_details,
+        )
         if effective is not None:
             if observed is not None:
                 preserved_details = dict(effective_details)
@@ -416,7 +466,11 @@ def ensure_turn_heartbeat_settlement_receipt(
                     all(effective_details.get(k) == v for k, v in rebound_lease_fields.items())
                     and (task_lease_epoch is not None or "prepared_lease_epoch" not in effective_details)
                 )
-                binding_unchanged = lease_unchanged and not dispatch_fields
+                binding_unchanged = (
+                    lease_unchanged
+                    and not dispatch_fields
+                    and not causality_fields
+                )
                 if not semantic_replan_guard_scoped:
                     if binding_unchanged:
                         return effective
@@ -455,10 +509,16 @@ def ensure_turn_heartbeat_settlement_receipt(
         details = {
             **preserved_details,
             **dispatch_fields,
+            **causality_fields,
             "turn_instance_id": identity.turn_instance_id,
             "todo_id": str(identity.todo_id or ""),
             "replan_obligation_id": str(identity.replan_obligation_id or ""),
             **(dict(identity.request_subject) if identity.request_subject is not None else {}),
+            **(
+                {"work_lane_obligation_id": identity.work_lane_obligation_id}
+                if identity.work_lane_obligation_id
+                else {}
+            ),
             "settlement_effect_id": identity.effect_id,
             "stall_observation": "not_applicable",
             "source": "loopx_turn_run_once",
@@ -1015,7 +1075,8 @@ def heartbeat_receipt_view(
     )
     effect_id = str(details.get("settlement_effect_id") or "").strip()
     request_subject = heartbeat_receipt_request_subject(event)
-    if (todo_id or replan_obligation_id or request_subject) and effect_id:
+    work_lane_obligation_id = heartbeat_receipt_work_lane_obligation_id(event)
+    if (todo_id or replan_obligation_id or request_subject or work_lane_obligation_id) and effect_id:
         identity = SettlementIdentity(
             goal_id=str(event.get("goal_id") or ""),
             agent_id=str(event.get("agent_id") or ""),
@@ -1023,6 +1084,7 @@ def heartbeat_receipt_view(
             turn_instance_id=turn_instance_id,
             replan_obligation_id=replan_obligation_id,
             request_subject=request_subject,
+            work_lane_obligation_id=work_lane_obligation_id,
         )
         receipt["settlement_identity"] = identity.as_dict()
         workspace_causality = delivery_workspace_causality_from_event_details(

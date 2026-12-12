@@ -615,6 +615,15 @@ Paired diffs do not certify translation accuracy.
     with rollback journaling and FULL synchronization remain proposed; live
     admission fencing, production-scale migration, WAL concurrency
     qualification, and default promotion remain open.
+- [Provider-Neutral Worker Session Retrieval v0](worker-session-retrieval-v0.md)
+  ([中文版](worker-session-retrieval-v0.zh-CN.md))
+  - **Delivery on `main`:** Proposal only.
+  - **Current boundary:** Defines the caller-agnostic, provider-neutral,
+    read-only, default-off `worker-session-retrieval` capability contract and
+    SPI (`locate` / `timeline` / `search` / `read-slice`) aligned with
+    `controller-executor-unified-contract-v0.md#worker-session-discovery`; no
+    runtime CLI, provider implementation, or default behavior change has
+    shipped.
 
 ## Operator Experience And Observability
 
@@ -648,6 +657,17 @@ Paired diffs do not certify translation accuracy.
     coverage-labeled figures, work grouped by owner, all-work rail, shared
     selection and since-last-look delta. M1 requires first-screen preview
     approval. No new authority, Todo field, lifetime usage or Lark parity.
+- [Open Stitch Loop × A2UI Goal Surfaces v0](open-stitch-loop-a2ui-goal-surfaces-v0.md)
+  ([中文版](open-stitch-loop-a2ui-goal-surfaces-v0.zh-CN.md))
+  - **Delivery on `main`:** Proposal only; no surface mode, Stitch Loop
+    route or tool is shipped.
+  - **Current boundary:** Adds an opt-in declarative A2UI Goal Surface inside
+    the existing Workbench `GoalDetails` panel and a Goal-bound Stitch Loop
+    (`suggest → solution → build → reflect`) owned by TypeScript in
+    `apps/workbench`. A fifteen-component catalog fails closed to the classic
+    tabs, layout binds by JSON Pointer to a daemon-owned DataModel, and opening
+    a page calls no model. A pull request is the highest autonomous outcome.
+    Core keeps Goal, Todo and Reward Memory authority. No default change.
 - [Live Team Workspace v0](live-team-workspace-v0.md)
   ([中文版](live-team-workspace-v0.zh-CN.md))
   - **Delivery on `main`:** Partial: bounded team inspection and readable Goal Chat

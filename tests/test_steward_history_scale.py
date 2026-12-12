@@ -305,3 +305,76 @@ def test_socket_disconnect_during_response_does_not_emit_secondary_503() -> None
     DummyQueueHandler()._session_queue("s1")
     assert errors == []
     assert hasattr(RequestControlMixin, "_request_inventory_read")
+
+
+def test_tail_paged_history_returns_latest_chronological_window_and_steps_backward(tmp_path: Path) -> None:
+    runtime_root, registry, store, sid = _create_steward_session(tmp_path)
+    for idx in range(7):
+        store.append_message(sid, role="user" if idx % 2 == 0 else "agent", message_id=f"m{idx}", text=f"msg {idx}")
+
+    with effect_runtime_request_scope():
+        sel_latest = parse_chat_history_selection({"message_limit": ["3"], "message_order": ["tail"]})
+        page1 = read_chat_history_selection(
+            runtime_root,
+            store,
+            sid,
+            registry=registry,
+            selection=sel_latest,
+            project_provider=lambda rows: rows,
+        )
+    assert [row["message_id"] for row in page1["messages"]] == ["m4", "m5", "m6"]
+    assert page1["message_page"]["offset"] == 4
+    assert page1["message_page"]["total"] == 7
+    assert page1["message_page"]["order"] == "tail"
+    assert page1["message_page"]["next_cursor"] is None
+    prev1 = page1["message_page"]["prev_cursor"]
+    assert isinstance(prev1, str) and prev1
+
+    with effect_runtime_request_scope():
+        sel_older = parse_chat_history_selection(
+            {"message_limit": ["3"], "message_order": ["tail"], "message_cursor": [prev1]}
+        )
+        page2 = read_chat_history_selection(
+            runtime_root,
+            store,
+            sid,
+            registry=registry,
+            selection=sel_older,
+            project_provider=lambda rows: rows,
+        )
+    assert [row["message_id"] for row in page2["messages"]] == ["m1", "m2", "m3"]
+    assert page2["message_page"]["offset"] == 1
+    prev2 = page2["message_page"]["prev_cursor"]
+    assert isinstance(prev2, str) and prev2
+
+    with effect_runtime_request_scope():
+        sel_oldest = parse_chat_history_selection(
+            {"message_limit": ["3"], "message_order": ["tail"], "message_cursor": [prev2]}
+        )
+        page3 = read_chat_history_selection(
+            runtime_root,
+            store,
+            sid,
+            registry=registry,
+            selection=sel_oldest,
+            project_provider=lambda rows: rows,
+        )
+    assert [row["message_id"] for row in page3["messages"]] == ["m0"]
+    assert page3["message_page"]["offset"] == 0
+    assert page3["message_page"]["prev_cursor"] is None
+
+    # Negative validation cases: invalid order, tail without limit, tail with known_history, cross-mode cursor.
+    with pytest.raises(ValueError, match="order"):
+        parse_chat_history_selection({"message_limit": ["3"], "message_order": ["reverse"]})
+    with pytest.raises(ValueError, match="page arguments"):
+        parse_chat_history_selection({"message_order": ["tail"]})
+    with pytest.raises(ValueError, match="resume"):
+        parse_chat_history_selection(
+            {"message_limit": ["200"], "message_order": ["tail"], "known_history": ["1:" + "a" * 64]}
+        )
+    cached = store.session_snapshot(sid, strict_messages=True, copy_messages=False)["messages"]
+    fwd_cursor = page_chat_messages(sid, cached, limit=3)["message_page"]["next_cursor"]
+    with pytest.raises(ValueError, match="cursor"):
+        page_chat_messages(sid, cached, limit=3, cursor=fwd_cursor, tail=True)
+    with pytest.raises(ValueError, match="cursor"):
+        page_chat_messages(sid, cached, limit=3, cursor=prev1, tail=False)

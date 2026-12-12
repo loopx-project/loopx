@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from loopx.contract import check_contract
 from loopx.control_plane.coordination.local_authority import (
     LocalCoordinationAuthorityRejection,
     LocalCoordinationAuthorityUnavailable,
@@ -44,12 +45,20 @@ from loopx.todos import (
 )
 from tests.control_plane.canonical_authority_fixture import (
     initialize_canonical_authority,
-    isolate_sqlite_runtime,
+    managed_module_sqlite_runtime,
 )
 
 GOAL_ID = "handoff-mode-gate"
 AGENT_A, AGENT_B, ORCHESTRATOR = "agent-a", "agent-b", "agent-orchestrator"
 DECISION_SCOPE = "direction:action:approve_handoff"
+
+
+@pytest.fixture(autouse=True, scope="module")
+def _module_sqlite_runtime(tmp_path_factory):
+    with managed_module_sqlite_runtime(
+        tmp_path_factory, prefix="canonical-handoff-invariants-",
+    ):
+        yield
 
 
 
@@ -241,8 +250,6 @@ def _force_bootstrap(
 
 @pytest.fixture(params=["file", "sqlite"])
 def canonical_workspace(request, tmp_path, monkeypatch):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
-
     def create(root, *, handoff_mode="soft_claim", retained=None, **kwargs):
         registry, state = _write_workspace(root, handoff_mode=handoff_mode, **kwargs)
         todos, leases = [], []
@@ -945,3 +952,89 @@ def test_invalid_requested_policy_leaves_canonical_authority_unchanged(
         set_goal_handoff_mode(registry_path=registry, goal_id=GOAL_ID, mode="banana")
     assert error.value.code == "invalid_handoff_mode"
     _unchanged(registry, state, before, display)
+
+
+@pytest.mark.parametrize("status", ["open", "deferred"])
+def test_hard_lease_prunes_retired_unregistered_excluded_agent_and_clears_warning(
+    tmp_path, canonical_workspace, status
+):
+    registry, state = canonical_workspace(tmp_path, handoff_mode="hard_lease")
+    retired_agent = "retired-peer"
+    raw_reg = json.loads(registry.read_text(encoding="utf-8"))
+    raw_reg["goals"][0]["coordination"]["registered_agents"].append(retired_agent)
+    registry.write_text(json.dumps(raw_reg), encoding="utf-8")
+
+    todo = add_goal_todo(
+        registry_path=registry,
+        goal_id=GOAL_ID,
+        role="agent",
+        text="Verify pruning retired excluded agent on hard_lease",
+        task_class="advancement_task",
+        claimed_by=AGENT_A,
+        excluded_agents=[ORCHESTRATOR, retired_agent],
+    )
+    if status == "deferred":
+        update_goal_todo(
+            registry_path=registry,
+            goal_id=GOAL_ID,
+            todo_id=todo["todo_id"],
+            agent_id=AGENT_A,
+            status="deferred",
+            reason="Wait for scheduled horizon",
+            resume_when="resume_at:2099-01-01T00:00:00Z",
+        )
+    else:
+        _acquire(registry, tmp_path, todo["todo_id"], owner=AGENT_A)
+
+    # Retire the agent from the Goal registry, leaving its exclusion persisted.
+    raw_reg["goals"][0]["coordination"]["registered_agents"] = [AGENT_A, AGENT_B, ORCHESTRATOR]
+    registry.write_text(json.dumps(raw_reg), encoding="utf-8")
+
+    contract_before = check_contract(
+        registry_path=registry,
+        runtime_root_override=str(tmp_path / "runtime"),
+        scan_roots=[],
+        limit=10,
+        goal_id_filter=GOAL_ID,
+        include_public_boundary_scan=False,
+    )
+    warning = (
+        f"{GOAL_ID}: canonical todo {todo['todo_id']} agent todo excludes an agent "
+        "that is not registered for this goal"
+    )
+    assert contract_before["ok"], contract_before["error_diagnostics"]
+    assert warning in contract_before["warnings"]
+
+    leases_before = _snapshot(registry)["leases"]
+    updated = update_goal_todo(
+        registry_path=registry,
+        goal_id=GOAL_ID,
+        todo_id=todo["todo_id"],
+        agent_id=AGENT_A,
+        excluded_agents=[ORCHESTRATOR],
+    )
+    assert updated["ok"]
+    assert _snapshot(registry)["leases"] == leases_before
+    assert _agent_todo(state, todo["todo_id"])["excluded_agents"] == [ORCHESTRATOR]
+
+    healthy_contract = check_contract(
+        registry_path=registry,
+        runtime_root_override=str(tmp_path / "runtime"),
+        scan_roots=[],
+        limit=10,
+        goal_id_filter=GOAL_ID,
+        include_public_boundary_scan=False,
+    )
+    assert healthy_contract["ok"]
+    assert warning not in healthy_contract["warnings"]
+
+    # Registered exclusion removal still requires lifecycle rejection on hard_lease.
+    with pytest.raises(LocalCoordinationAuthorityRejection) as error:
+        update_goal_todo(
+            registry_path=registry,
+            goal_id=GOAL_ID,
+            todo_id=todo["todo_id"],
+            agent_id=AGENT_A,
+            clear_excluded_agents=True,
+        )
+    assert error.value.code == "handoff_mode_requires_lease"

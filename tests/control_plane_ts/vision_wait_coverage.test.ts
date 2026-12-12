@@ -188,3 +188,37 @@ test("pr_merged deferred items and self-owned blocked prerequisites do not park 
     },
   }), null);
 });
+
+test("canonical goal_acceptance_contract gaps coexist with causal vision waits while strict gaps reject", () => {
+  const base = scheduledFrontier();
+  const [visionGap] = base.acceptance_gaps as JsonObject[];
+  for (const kind of ["goal_outcome_uncovered", "goal_acceptance_stale", "goal_acceptance_unbound"]) {
+    const contractGap: JsonObject = {
+      kind, source: "goal_acceptance_contract", agent_id: "agent-a",
+      frontier_revision: "a".repeat(64), vision_todo_ids: [],
+    };
+    for (const orderedGaps of [[visionGap, contractGap], [contractGap, visionGap]]) {
+      const wait = projectGoalVisionWaitState({...base, acceptance_gaps: orderedGaps})!;
+      assert.equal(wait.state, "waiting");
+      assert.equal(wait.deferred_acceptance_gap_count, 1);
+      assert.deepEqual(wait.deferred_acceptance_gap_kinds, ["vision_acceptance_gap"]);
+      assert.equal(wait.selected_todo_id, "todo_scheduled_6");
+    }
+    assert.equal(projectGoalVisionWaitState({...base, acceptance_gaps: [contractGap]}), null);
+    for (const badSource of [undefined, "unconfirmed_display", "latest_agent_vision"]) {
+      const mutated = badSource === undefined
+        ? (({source: _omit, ...rest}) => rest)(contractGap)
+        : {...contractGap, source: badSource};
+      assert.equal(projectGoalVisionWaitState({...base, acceptance_gaps: [visionGap, mutated]}), null);
+    }
+  }
+  for (const strictKind of [
+    "vision_checkpoint_missing", "vision_outcome_checkpoint_required",
+    "vision_successor_required", "required_agent_vision_missing", "unlinked_incoming_delegation",
+  ]) {
+    assert.equal(projectGoalVisionWaitState({
+      ...base,
+      acceptance_gaps: [visionGap, {kind: strictKind, source: "goal_acceptance_contract", vision_todo_ids: ["todo_scheduled_0"]}],
+    }), null);
+  }
+});

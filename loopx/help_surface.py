@@ -422,6 +422,7 @@ MANPAGE_COMMAND_HELP_ONLY = frozenset(
         "semantic-preference",
         "serve-status",
         "shared-goal-alignment",
+        "spend-ceiling",
         "uninstall-project",
         "value-connectors",
         "version",

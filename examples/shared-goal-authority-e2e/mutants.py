@@ -82,8 +82,8 @@ CASES = [
         'if (proposal.base_source_basis_digest !== derived.source_basis_digest) facts.push("base_source_basis_digest_mismatch");',
         'if (false) facts.push("base_source_basis_digest_mismatch");')),),
          'tests/control_plane_ts/goal_amendment_proposal.test.ts', 'canonical Todo bases cannot'),
-    Case('governance_reads_legacy_after_promotion', (('loopx/control_plane/goals/shared_goal_work_source.py', replacement(
-        '    state_text = ""', '    state_text = state_path.read_text(encoding="utf-8")')),), 'tests/control_plane/test_canonical_goal_governance.py::test_empty_canonical_is_authoritative_and_missing_display_is_not_repaired'),
+    Case('governance_reads_legacy_after_promotion', (('loopx/control_plane/goals/shared_goal_governance_runtime.ts', replacement(
+        '  const revisionBasis = "canonical_todo_snapshot";', '  const revisionBasis = "markdown_active_state"; await readFile(resolveStateFilePath(params.projectPath, goal)!, "utf8");')),), 'tests/control_plane/test_canonical_goal_governance.py::test_empty_canonical_is_authoritative_and_missing_display_is_not_repaired'),
     Case('delivery_wait_target_unbound', (('loopx/control_plane/todos/resume_condition.ts', replacement(
         'condition.target_todo_id !== spec.target || ', '')),),
          'tests/control_plane_ts/delivery_response.test.ts', 'exact dependency identity'),
@@ -168,13 +168,13 @@ CASES.extend([
 # The retained exact-release path still observes the durable promotion fence.
 CASES.append(Case("native_fence_remediation_truncated", (
     (COORDINATION + "legacy_writer_fence.ts", replacement(
-        'export const LEGACY_WRITER_FENCED_REMEDIATION =\n  "legacy coordination writer is fenced; use the promoted canonical authority ({authority_mode}) for goal {goal_id}; fence {fence_id}; the primary record was not changed";',
+        'export const LEGACY_WRITER_FENCED_REMEDIATION =\n  FENCE_STORAGE.fenced_remediation_template;',
         'export const LEGACY_WRITER_FENCED_REMEDIATION =\n  "legacy coordination writer is fenced";')),
 ), "tests/control_plane_ts/task_lease_lifecycle.test.ts",
    pattern="^exact legacy release honors an engaged promotion fence without writes$"))
 CASES.append(Case("python_fence_remediation_truncated", (
     (COORDINATION + "legacy_writer_fence.py", replacement(
-        'LEGACY_WRITER_FENCED_REMEDIATION = (\n    "legacy coordination writer is fenced; use the promoted canonical authority "\n    "({authority_mode}) for goal {goal_id}; fence {fence_id}; "\n    "the primary record was not changed"\n)',
+        'LEGACY_WRITER_FENCED_REMEDIATION: str = _FENCE_STORAGE["fenced_remediation_template"]',
         'LEGACY_WRITER_FENCED_REMEDIATION = "legacy coordination writer is fenced"')),
 ), "tests/control_plane/test_legacy_coordination_writer_fence.py::test_present_fence_delegates_to_typescript_and_blocks"))
 CASES.append(Case("fence_envelope_schema_leak", (

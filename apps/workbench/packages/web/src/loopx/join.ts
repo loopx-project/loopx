@@ -4,6 +4,8 @@
  * no earlier conversation here names none, and the daemon's answer says what it needs instead.
  */
 
+import { loopxApiPath } from './host-url';
+
 export interface JoinGoalInput {
   goalId: string;
   agent: string;
@@ -22,7 +24,7 @@ export interface JoinGoalResult {
 }
 
 export async function joinGoalConversation(token: string | undefined, input: JoinGoalInput, signal?: AbortSignal): Promise<JoinGoalResult> {
-  const res = await fetch('/api/loopx/launch/join', {
+  const res = await fetch(loopxApiPath('/api/loopx/launch/join'), {
     method: 'POST', signal,
     headers: { Authorization: `Bearer ${token ?? ''}`, 'Content-Type': 'application/json' },
     body: JSON.stringify({ goalId: input.goalId, agent: input.agent, ...(input.text ? { text: input.text } : {}), ...(input.cwd ? { cwd: input.cwd } : {}) }),

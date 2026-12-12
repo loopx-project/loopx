@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process';
-import { request as httpRequest, type ClientRequest, type IncomingMessage, type OutgoingHttpHeaders } from 'node:http';
-import { request as httpsRequest } from 'node:https';
+import { Agent as HttpAgent, request as httpRequest, type ClientRequest, type IncomingMessage, type OutgoingHttpHeaders } from 'node:http';
+import { Agent as HttpsAgent, request as httpsRequest } from 'node:https';
 import { connect } from 'node:net';
 import { homedir, hostname } from 'node:os';
 import WebSocket from 'ws';
@@ -41,10 +41,14 @@ export class RelayClient {
   private draining = false;
   private again = false;
   private readonly base: URL;
+  private readonly agent: HttpAgent | HttpsAgent;
 
   constructor(private readonly opts: RelayClientOptions) {
     this.base = new URL(opts.hubUrl);
     this.delay = opts.retryMs ?? 1_000;
+    // Keep active sockets unbounded so concurrent requests or long streams never starve poll/body/replies.
+    const agentOpts = { keepAlive: true, keepAliveMsecs: 15_000, maxFreeSockets: 8 };
+    this.agent = this.base.protocol === 'https:' ? new HttpsAgent(agentOpts) : new HttpAgent(agentOpts);
   }
 
   start(): void {
@@ -57,6 +61,7 @@ export class RelayClient {
     if (this.silence) clearTimeout(this.silence);
     this.ws?.terminate();
     this.ws = null;
+    this.agent.destroy();
     this.status = 'offline';
   }
 
@@ -72,19 +77,29 @@ export class RelayClient {
     };
     ws.on('open', () => {
       heard();
-      ws.send(JSON.stringify({ type: 'hello', version: this.opts.version, hostname: hostname() }));
+      ws.send(JSON.stringify({ type: 'hello', version: this.opts.version, hostname: hostname(), push: true }));
       this.status = 'online';
       this.connections++;
       this.error = undefined;
       this.delay = this.opts.retryMs ?? 1_000;
-      // Work may have queued up while this machine was away.
+      // Catch up any unclaimed work on reconnect (and warm the keep-alive HTTP pool).
       void this.drain();
     });
     ws.on('ping', heard);
     ws.on('message', (data) => {
+      if (this.ws !== ws || this.stopped) return;
       heard();
       try {
-        if ((JSON.parse(String(data)) as { type?: string }).type === 'wakeup') void this.drain();
+        const msg = JSON.parse(String(data)) as { type?: string; tasks?: unknown };
+        if (msg.type === 'tasks' && Array.isArray(msg.tasks)) {
+          for (const task of msg.tasks) {
+            if (task && typeof task === 'object' && typeof (task as RelayTaskSpec).id === 'string') {
+              void this.run(task as RelayTaskSpec);
+            }
+          }
+          return;
+        }
+        if (msg.type === 'wakeup') void this.drain();
       } catch {
         // Not a message of ours.
       }
@@ -165,11 +180,15 @@ export class RelayClient {
     if (!task.path.startsWith('/api/')) throw new Error('only /api/ is relayed');
     const local = httpRequest({ socketPath: this.opts.socket, method: task.method, path: task.path, headers: task.headers, agent: false });
     local.on('response', (up) => {
+      const contentType = Array.isArray(up.headers['content-type'])
+        ? up.headers['content-type'].join(',')
+        : String(up.headers['content-type'] ?? '');
+      const isEventStream = contentType.toLowerCase().includes('text/event-stream');
       const post = this.hub('POST', `/api/relay/tasks/${task.id}/result`, {
         'Content-Type': 'application/octet-stream',
         'x-relay-status': String(up.statusCode ?? 502),
         'x-relay-headers': Buffer.from(JSON.stringify(relayForwardable(up.headers))).toString('base64'),
-      });
+      }, { unpooled: isEventStream });
       // Streams pass as they come: no buffering of an event stream into one late chunk.
       post.flushHeaders();
       up.pipe(post);
@@ -227,7 +246,7 @@ export class RelayClient {
   /** Opens a tunnel to the hub and joins it to this daemon's socket, replaying the page's upgrade request. */
   private runUpgrade(task: Extract<RelayTaskSpec, { kind: 'upgrade' }>): void {
     if (!task.path.startsWith('/api/')) throw new Error('only /api/ is relayed');
-    const req = this.hub('GET', `/api/relay/tasks/${task.id}/tunnel`, { Connection: 'Upgrade', Upgrade: 'loopx-relay' });
+    const req = this.hub('GET', `/api/relay/tasks/${task.id}/tunnel`, { Connection: 'Upgrade', Upgrade: 'loopx-relay' }, { unpooled: true });
     req.on('upgrade', (_res, hub, head) => {
       const local = connect(this.opts.socket);
       local.write([`${task.method} ${task.path} HTTP/1.1`, 'host: localhost', ...task.headers, '', ''].join('\r\n'));
@@ -273,9 +292,13 @@ export class RelayClient {
     });
   }
 
-  private hub(method: string, path: string, headers: OutgoingHttpHeaders): ClientRequest {
+  private hub(method: string, path: string, headers: OutgoingHttpHeaders, opts?: { unpooled?: boolean }): ClientRequest {
     const url = new URL(path, this.base);
     const send = url.protocol === 'https:' ? httpsRequest : httpRequest;
-    return send(url, { method, agent: false, headers: { ...headers, Authorization: `Bearer ${this.opts.token}` } });
+    return send(url, {
+      method,
+      agent: opts?.unpooled ? false : this.agent,
+      headers: { ...headers, Authorization: `Bearer ${this.opts.token}` },
+    });
   }
 }

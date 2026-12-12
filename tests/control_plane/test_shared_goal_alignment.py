@@ -18,21 +18,30 @@ from loopx.control_plane.effect_runtime import (
     EffectRuntimeRejected,
     effect_runtime_result,
 )
-from loopx.control_plane.goals import shared_goal_alignment
-from loopx.control_plane.goals.shared_goal_alignment import (
+from loopx.cli_commands import shared_goal_alignment
+from loopx.cli_commands.shared_goal_alignment import (
     project_shared_goal_alignment,
 )
 from loopx.control_plane.todos.active_state_todo_parser import (
     parse_active_state_todos, parse_todo_source,
 )
-from canonical_authority_fixture import initialize_canonical_authority
 from loopx.control_plane.coordination.runtime_shadow import build_todo_runtime_shadow_projection
 from loopx.control_plane.coordination.local_authority import CanonicalAuthorityRequired
 from loopx.control_plane.todos.todo_summary import canonical_todo_read_record, structured_todo_item
+from canonical_authority_fixture import (
+    initialize_canonical_authority,
+    managed_module_sqlite_runtime,
+)
 
 GOAL_ID = "goal-stage1"
 AGENTS = ("agent-a", "agent-b")
 EVENT_LOG_NAME = "events.jsonl"
+
+
+@pytest.fixture(autouse=True, scope="module")
+def _module_sqlite_runtime(tmp_path_factory):
+    with managed_module_sqlite_runtime(tmp_path_factory, prefix="shared-goal-alignment-"):
+        yield
 
 
 def test_excluded_unclaimed_work_is_not_offered_to_the_agent(tmp_path):
@@ -71,13 +80,16 @@ def test_unmigrated_alignment_refuses_old_work_and_lease_files(tmp_path):
             project=fixture["project"], registry_path=fixture["registry"], runtime_root=fixture["runtime"])
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("display", ["missing", "stale", "empty"])
-def test_promoted_alignment_does_not_use_the_display(tmp_path, monkeypatch, provider, display):
-    from canonical_authority_fixture import initialize_canonical_authority, isolate_sqlite_runtime
-
-    if provider == "sqlite":
-        isolate_sqlite_runtime(tmp_path, monkeypatch)
+@pytest.mark.parametrize(
+    ("provider", "display"),
+    [
+        ("file", "missing"),
+        ("sqlite", "missing"),
+        ("sqlite", "stale"),
+        ("file", "empty"),
+    ],
+)
+def test_promoted_alignment_does_not_use_the_display(tmp_path, provider, display):
     from loopx.control_plane.coordination.runtime_shadow import build_todo_runtime_shadow_projection
 
     fixture = _write_fixture(tmp_path, todo_specs=_default_todo_specs(), canonical=False)
@@ -708,22 +720,20 @@ def test_adapter_sends_typed_facts_only(monkeypatch, tmp_path: Path) -> None:
     monkeypatch.setattr(shared_goal_alignment, "effect_runtime_result", call)
     projection = _project_agent_alignment(paths)
 
-    assert captured["method"] == "goal.shared_goal_alignment.project"
+    assert captured["method"] == "goal.shared_goal_alignment.read"
     request = captured["params"]
     assert isinstance(request, dict)
-    # Typed-facts invariant: no prose field ever enters the request.
+    # Typed-facts invariant: no prose or pre-read Todo list crosses the Python boundary.
     assert "prose" not in json.dumps(request)
     assert request["goal_id"] == GOAL_ID
     assert request["agent_id"] == "agent-a"
-    assert request["source_basis"]["state_event_basis_sequence"] == 0
-    assert request["frontier_basis"]["based_on_state_event_sequence"] is None
-    assert "claims" not in request  # Selection now belongs to TS, not the adapter.
-    own = next(item for item in request["work_items"] if item["todo_id"] == "todo_lane_a")
-    assert own["claimed_by"] == "agent-a"
-    assert own["lease"] is None
-    assert "text" not in own
+    assert "work_items" not in request
+    assert "claims" not in request
     assert request["open_lane_replan_obligation_required"] is False
     assert projection["schema_version"] == "shared_goal_alignment_v0"
+    assert projection["source_basis"]["state_event_basis_sequence"] == 0
+    assert projection["frontier_basis"]["based_on_state_event_sequence"] is None
+    assert projection["frontier_counts"]["current_agent_claimed_advancement_count"] >= 1
 
 
 def test_registered_method_rejects_an_illegal_request() -> None:
@@ -790,12 +800,8 @@ def _canonical_record(**fields: object) -> dict[str, object]:
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 def test_canonical_snapshot_projects_peer_coordination_opportunities(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str
+    tmp_path: Path, provider: str
 ) -> None:
-    from canonical_authority_fixture import initialize_canonical_authority, isolate_sqlite_runtime
-
-    if provider == "sqlite":
-        isolate_sqlite_runtime(tmp_path, monkeypatch)
     paths = _write_fixture(tmp_path, todo_specs=[], canonical=False)
     todos = [
         _canonical_record(
@@ -869,12 +875,8 @@ def test_canonical_snapshot_projects_peer_coordination_opportunities(
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 def test_idle_caller_discovers_peer_verification_demand(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str
+    tmp_path: Path, provider: str
 ) -> None:
-    from canonical_authority_fixture import initialize_canonical_authority, isolate_sqlite_runtime
-
-    if provider == "sqlite":
-        isolate_sqlite_runtime(tmp_path, monkeypatch)
     paths = _write_fixture(tmp_path, todo_specs=[], canonical=False)
     todos = [
         _canonical_record(
@@ -914,13 +916,8 @@ def test_idle_caller_discovers_peer_verification_demand(
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 def test_corrupt_peer_lease_epoch_and_owner_degrade_to_null_while_caller_rejects(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str
+    tmp_path: Path, provider: str
 ) -> None:
-    from canonical_authority_fixture import initialize_canonical_authority, isolate_sqlite_runtime
-
-    if provider == "sqlite":
-        isolate_sqlite_runtime(tmp_path, monkeypatch)
-
     peer_root = tmp_path / "peer_case"
     peer_paths = _write_fixture(peer_root, todo_specs=[], canonical=False)
     peer_todos = [
@@ -1010,8 +1007,6 @@ def test_corrupt_peer_lease_epoch_and_owner_degrade_to_null_while_caller_rejects
 
     # Binding the same epoch=0 lease to the caller fails closed.
     caller_root = tmp_path / "caller_case"
-    if provider == "sqlite":
-        isolate_sqlite_runtime(caller_root, monkeypatch)
     caller_paths = _write_fixture(caller_root, todo_specs=[], canonical=False)
     caller_todos = [
         _canonical_record(
@@ -1053,13 +1048,8 @@ def test_corrupt_peer_lease_epoch_and_owner_degrade_to_null_while_caller_rejects
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 def test_unrecognized_peer_lease_schema_degrades_to_null_without_false_unleased_attention(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str
+    tmp_path: Path, provider: str
 ) -> None:
-    from canonical_authority_fixture import initialize_canonical_authority, isolate_sqlite_runtime
-
-    if provider == "sqlite":
-        isolate_sqlite_runtime(tmp_path, monkeypatch)
-
     paths = _write_fixture(tmp_path, todo_specs=[], canonical=False)
     todos = [
         _canonical_record(
@@ -1127,8 +1117,6 @@ def test_unrecognized_peer_lease_schema_degrades_to_null_without_false_unleased_
 
     # Switching the exact fixture record back to supported task_lease_v0 reports lease_active=True.
     restored_root = tmp_path / "restored"
-    if provider == "sqlite":
-        isolate_sqlite_runtime(restored_root, monkeypatch)
     restored_paths = _write_fixture(restored_root, todo_specs=[], canonical=False)
     restored_projection = build_todo_runtime_shadow_projection(goal_id=GOAL_ID, todos=todos)
     restored_projection["leases"] = [

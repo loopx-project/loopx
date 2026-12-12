@@ -57,8 +57,10 @@ def test_cold_import_real_runtime_without_original_producers(tmp_path, monkeypat
     assert not (
         receiver / "loopx/control_plane/coordination/runtime_shadow_writer_adapter.py"
     ).exists()
-    for path in ("todos.py", "bootstrap.py",
-                 "control_plane/coordination/local_authority_shadow_outbox.py"):
+    assert not (
+        receiver / "loopx/control_plane/coordination/local_authority_shadow_outbox.py"
+    ).exists()
+    for path in ("todos.py", "bootstrap.py"):
         (receiver / "loopx" / path).unlink()
     env = {**os.environ, "PYTHONPATH": str(receiver)}
 

@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import NamedTuple
 
 from ..effect_runtime import effect_runtime_result as effect_runtime_result
+from ..goals.goal_vision_policy import DEFAULT_EFFECTIVE_TURN_REPLAN_THRESHOLD
 from ..runtime.time import parse_timestamp
 from .autonomous_replan_ack_history import (
     AckMapping,
@@ -28,7 +29,7 @@ from .autonomous_replan_ack_history import (
 )
 from .progress_observation import FRESH_VISION_PATH_DISPOSITIONS
 
-AUTONOMOUS_REPLAN_ACK_MATERIAL_RUN_WINDOW = 20
+AUTONOMOUS_REPLAN_ACK_MATERIAL_RUN_WINDOW = DEFAULT_EFFECTIVE_TURN_REPLAN_THRESHOLD
 AUTONOMOUS_REPLAN_ACK_RECOVERY_CANDIDATE_LIMIT = 8
 # A normal delivery appends both a durable run record and a neutral quota-spend
 # record. Keep enough internal history to observe the full material-run
@@ -323,10 +324,13 @@ def load_receipt_replan_ack_candidates(
     admission_event_id: str | None = None,
 ) -> list[AckObject]:
     """Read exact recovery candidates without widening ordinary status history."""
-    from ...history import load_index
+    from ...history import load_index_snapshot
     from ..runtime.time import chronology_key
 
-    runs, _ = load_index(runtime_root / "goals" / goal_id / "runs" / "index.jsonl")
+    runs = load_index_snapshot(
+        runtime_root / "goals" / goal_id / "runs" / "index.jsonl",
+        include_artifact_status=False,
+    ).records
     newest_first = [run for _, run in sorted(enumerate(runs),
         key=lambda item: (*chronology_key(item[1].get("generated_at")), item[0]), reverse=True)]
     return historical_ack_candidates_with_writeback_order(

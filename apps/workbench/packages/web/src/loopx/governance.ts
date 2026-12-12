@@ -9,6 +9,7 @@
  * alignment with Goal acceptance.
  */
 import { ActionError } from './actions';
+import { loopxApiPath } from './host-url';
 
 const ACCEPTANCE_PATH = '/api/loopx/api/chat/goal-acceptance';
 const ACTIONS_PATH = '/api/loopx/api/actions';
@@ -25,7 +26,7 @@ const stringList = (v: unknown): string[] =>
   list(v).filter((item): item is string => typeof item === 'string');
 
 async function callCore<T>(token: string | undefined, path: string, init: RequestInit = {}): Promise<T> {
-  const res = await fetch(path, {
+  const res = await fetch(loopxApiPath(path), {
     ...init,
     headers: {
       Authorization: `Bearer ${token ?? ''}`,

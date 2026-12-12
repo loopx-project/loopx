@@ -5,12 +5,18 @@ import type { JsonObject } from "../effect_program.ts";
 import { EffectRuntimeRequestError } from "../effect_runtime_errors.ts";
 import { parseExactGoalRef } from "../goals/goal_instance_identity.ts";
 import {
+  heartbeatReceiptFactFromEvent,
+  normalizeHeartbeatReplanObligationId,
+} from "../quota/heartbeat_receipt_identity.ts";
+import type { QuotaProjectionScope } from "../quota/source_admission.ts";
+import {
   atomicWriteJson,
   withFileMutationLock,
 } from "../effect_runtime_io.ts";
 import {
   goalRolloutEventLogPath,
   heartbeatReceiptStatus,
+  type GoalRolloutEventSnapshot,
 } from "../rollout_receipt_log.ts";
 import {
   requireBoolean as requiredBoolean,
@@ -1075,6 +1081,7 @@ export async function evaluateSchedulerHeartbeatCommit(
       "heartbeatReceiptTurnInstanceId",
     ).trim();
   let receiptGoalRef: JsonObject | null = null;
+  let quotaScope: QuotaProjectionScope = { kind: "alias" };
   if (options.heartbeatReceiptGoalRef !== undefined &&
       options.heartbeatReceiptGoalRef !== null) {
     const parsed = parseExactGoalRef(options.heartbeatReceiptGoalRef);
@@ -1084,6 +1091,7 @@ export async function evaluateSchedulerHeartbeatCommit(
         "heartbeat_receipt_goal_ref_invalid",
       );
     }
+    quotaScope = { kind: "exact_source", goalRef: parsed.value };
     receiptGoalRef = {
       goal_id: parsed.value.goalId.value,
       goal_instance_id: parsed.value.goalInstanceId.value,
@@ -1140,12 +1148,19 @@ export async function evaluateSchedulerHeartbeatCommit(
       goalInstanceId = lifetime.goalInstanceId;
     }
     if (receiptTurnInstanceId !== null) {
+      const replan: { rollout: GoalRolloutEventSnapshot | null } = { rollout: null };
       const status = await heartbeatReceiptStatus({
         runtimeRoot: request.runtime_root,
         goalId: request.scope.goalId,
         agentId: request.scope.agentId,
         turnInstanceId: receiptTurnInstanceId,
         goalRef: receiptGoalRef,
+        observeMatchingReceipt(event, rollout) {
+          const fact = heartbeatReceiptFactFromEvent(event);
+          if (fact.todo_id === null && normalizeHeartbeatReplanObligationId(fact.replan_obligation_id) !== null) {
+            replan.rollout = rollout;
+          }
+        },
       });
       if (status !== "fresh") {
         return result(
@@ -1158,6 +1173,18 @@ export async function evaluateSchedulerHeartbeatCommit(
             : "originating heartbeat receipt was superseded before scheduler commit",
           { reason_code: `heartbeat_receipt_${status}` },
         );
+      }
+      if (replan.rollout !== null) {
+        const { schedulerReplanHasBlockedCloseout } = await import("../quota/settlement_readback.ts");
+        if (await schedulerReplanHasBlockedCloseout(
+          replan.rollout, quotaScope, request.scope.agentId, receiptTurnInstanceId,
+        )) {
+          return result(
+            request, path, "conflict", existing,
+            "originating replan already settled without spend; its scheduler target is retired",
+            { reason_code: "heartbeat_replan_already_settled" },
+          );
+        }
       }
     }
     if (

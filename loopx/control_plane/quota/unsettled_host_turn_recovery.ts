@@ -311,6 +311,11 @@ async function preflightPriorHostTurnCloseoutForOwner(
         turn_instance_id: selected.prior_turn_instance_id,
         todo_id: selected.binding_id,
       }, request.owner) : null;
+    const archivalSideEffectFree = missingReceipts.length === 2
+      && readback.writeback_run == null && readback.writeback_event == null
+      && readback.spend_run == null && readback.spend_event == null
+      && readback.completion_event == null && readback.supersede_event == null
+      && !resumeJournalConfirmed && monitorPoll === null;
     return {
       schema_version: PRIOR_HOST_TURN_CLOSEOUT_PREFLIGHT_RESULT_SCHEMA,
       status: "candidate",
@@ -324,6 +329,10 @@ async function preflightPriorHostTurnCloseoutForOwner(
       missing_receipts: missingReceipts,
       recovery_admissions: { ...recoveryAdmissions(receipts ?? [], selected, missingReceipts, request),
         ...(executionLoss === null ? {} : {execution_loss: executionLoss}) },
+      archival_eligibility: {
+        side_effect_free: archivalSideEffectFree,
+        prior_recorded_at: optionalHeartbeatString(jsonObject(readback.heartbeat_receipt)?.recorded_at),
+      },
     };
   }
   return {

@@ -34,7 +34,7 @@ from loopx.control_plane.coordination.coordination_state_contract_generated impo
 )
 from loopx.control_plane.turn_driver import delivery_continuity
 from loopx.control_plane.coordination.coordination_state_contract_generated import LOCAL_AUTHORITY_SHADOW_EVIDENCE_SCHEMA as BRIDGE_SHADOW_EVIDENCE_SCHEMA, LOCAL_AUTHORITY_SHADOW_REQUEST_SCHEMA as BRIDGE_SHADOW_REQUEST_SCHEMA
-from loopx.control_plane.coordination.local_authority_shadow_outbox import (
+from loopx.control_plane.coordination.local_authority_shadow_history import (
     OUTBOX_ENTRY_SCHEMA,
 )
 from loopx.control_plane.coordination.runtime_shadow import (
@@ -224,3 +224,41 @@ def test_record_validation_rejects_required_fields_outside_declared_fields() -> 
             label="test record",
             reject_unknown=True,
         )
+
+
+def test_generator_rejects_invalid_fence_storage_and_resume_grammar(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import copy
+
+    generator = runpy.run_path(str(ROOT / "scripts/generate_coordination_state_contract.py"))
+    load = generator["load_contract"]
+    baseline = load()
+
+    def _run_mutated(mutate, match: str) -> None:
+        contract = copy.deepcopy(baseline)
+        mutate(contract)
+        path = tmp_path / "contract.json"
+        path.write_text(json.dumps(contract), encoding="utf-8")
+        monkeypatch.setitem(load.__globals__, "CONTRACT_PATH", path)
+        with pytest.raises(ValueError, match=match):
+            load()
+
+    _run_mutated(
+        lambda c: c["legacy_writer_fence_storage"].__setitem__("goal_digest_hex_length", 0),
+        "goal_digest_hex_length",
+    )
+    _run_mutated(
+        lambda c: c["legacy_writer_fence_storage"].__setitem__(
+            "fenced_remediation_template", "fenced without placeholders"
+        ),
+        "missing \\{authority_mode\\}",
+    )
+    _run_mutated(
+        lambda c: c["todo_resume_grammar"].__setitem__("todo_id_pattern", ""),
+        "todo_resume_grammar\\.todo_id_pattern",
+    )
+    _run_mutated(
+        lambda c: c["todo_resume_grammar"].__setitem__("kinds", ["todo_done", "todo_done"]),
+        "must not contain duplicates",
+    )

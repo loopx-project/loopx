@@ -9,7 +9,6 @@ if [[ -f "${REPO_ROOT}/deprecated/dashboard/package.json" ]]; then
 else
   DASHBOARD_DIR="${REPO_ROOT}/apps/presentation/dashboard"
 fi
-STATUS_PID=""
 CHAT_PID=""
 PYTHON_BIN=""
 CODEX_BIN="codex"
@@ -120,9 +119,6 @@ PY
 }
 
 cleanup() {
-  if [ -n "${STATUS_PID}" ]; then
-    kill "${STATUS_PID}" 2>/dev/null || true
-  fi
   if [ -n "${CHAT_PID}" ]; then
     kill "${CHAT_PID}" 2>/dev/null || true
   fi
@@ -131,7 +127,7 @@ cleanup() {
 trap cleanup EXIT INT TERM
 
 if ! PYTHON_BIN="$(bash "${SCRIPT_DIR}/loopx-python.sh")"; then
-  echo "LoopX requires Python 3.11 or newer to start status and Chat services." >&2
+  echo "LoopX requires Python 3.11 or newer to start the Chat service." >&2
   echo "From the repository root, prepare a project environment and retry:" >&2
   echo "  uv sync --extra test" >&2
   echo "  uv run --extra test bash scripts/dashboard-dev.sh" >&2
@@ -236,14 +232,6 @@ fi
 cd "${REPO_ROOT}"
 "${PYTHON_BIN}" "${REPO_ROOT}/scripts/chat_bundle.py" ensure || exit 1
 
-"${PYTHON_BIN}" -m loopx.cli serve-status \
-  --global-registry \
-  --host 127.0.0.1 \
-  --port 8766 \
-  ${GOAL_SUBAGENT_ARGS[@]+"${GOAL_SUBAGENT_ARGS[@]}"} \
-  --limit 80 &
-STATUS_PID=$!
-
 "${PYTHON_BIN}" -m loopx.cli chat \
   --global-registry \
   --host 127.0.0.1 \
@@ -255,16 +243,13 @@ STATUS_PID=$!
   --no-open &
 CHAT_PID=$!
 
-if ! wait_for_service "status" "http://127.0.0.1:8766/healthz" "${STATUS_PID}"; then
-  exit 1
-fi
 if ! wait_for_service "Chat" "http://127.0.0.1:8767/api/chat/capabilities" "${CHAT_PID}"; then
   exit 1
 fi
 
 echo "LoopX dashboard services:"
 echo "  UI:     http://127.0.0.1:5173/"
-echo "  Status: http://127.0.0.1:8766/status.json"
+echo "  Status: http://127.0.0.1:8767/status.json"
 echo "  Chat:   http://127.0.0.1:8767/api/chat/capabilities"
 
 cd "${DASHBOARD_DIR}"

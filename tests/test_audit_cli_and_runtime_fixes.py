@@ -161,7 +161,6 @@ def test_agy_native_input_accepts_ls_url_and_rejects_malformed_replies(
     monkeypatch, malformed_reply,
 ) -> None:
     from loopx.hosts.agy import host_runtime as mod
-    from loopx.capabilities.native_chat import antigravity_adapter as provider
 
     monkeypatch.delenv("ANTIGRAVITY_LS_ADDRESS", raising=False)
     monkeypatch.setenv("ANTIGRAVITY_LS_URL", "http://127.0.0.1:4321")
@@ -185,7 +184,7 @@ def test_agy_native_input_accepts_ls_url_and_rejects_malformed_replies(
         index, override = malformed_reply
         replies[index].update(override)
     responses = iter(replies)
-    monkeypatch.setattr(provider, "_rpc_post", lambda *_a, **_k: next(responses))
+    monkeypatch.setattr(mod, "_rpc_post", lambda *_a, **_k: next(responses))
     res = mod._native_input(args, "hello")
     if malformed_reply is None:
         assert res is not None and res[1:] == ("CASCADE_RUN_STATUS_IDLE", 1)
@@ -195,7 +194,6 @@ def test_agy_native_input_accepts_ls_url_and_rejects_malformed_replies(
 
 def test_agy_native_input_returns_no_anchor_when_rpc_fails(monkeypatch) -> None:
     from loopx.hosts.agy import host_runtime as mod
-    from loopx.capabilities.native_chat import antigravity_adapter as provider
     from loopx.chat_agent import CodexChatAgentError
 
     monkeypatch.setenv("ANTIGRAVITY_LS_ADDRESS", "127.0.0.1:4321")
@@ -204,7 +202,7 @@ def test_agy_native_input_returns_no_anchor_when_rpc_fails(monkeypatch) -> None:
     def raise_rpc(*_a, **_k):
         raise CodexChatAgentError("ls unavailable", gate=None)
 
-    monkeypatch.setattr(provider, "_rpc_post", raise_rpc)
+    monkeypatch.setattr(mod, "_rpc_post", raise_rpc)
     assert mod._native_input(argparse.Namespace(conversation_id="conv-1"), "hello") is None
 
 

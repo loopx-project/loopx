@@ -115,7 +115,8 @@ jobs:
     # A completed public release refreshes downloads from trusted current main.
     # PR validation, foreign runs and failed uploads must never deploy Pages.
     if: github.event_name != 'workflow_run' || (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.head_repository.full_name == github.repository && (github.event.workflow_run.event == 'release' || github.event.workflow_run.event == 'workflow_dispatch'))
-    runs-on: ubuntu-latest
+    # Pin to Ubuntu 24.04 until Playwright supports Ubuntu 26.04 (resolute) apt font packages.
+    runs-on: ubuntu-24.04
     timeout-minutes: 40
     steps:
       - name: Check out repository

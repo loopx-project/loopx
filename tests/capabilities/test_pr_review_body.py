@@ -18,6 +18,10 @@ def test_standalone_body_contains_enough_explanation_but_does_not_certify_truth(
     result = check_review_body(review_body(), head_oid=HEAD, behavior_bearing=True)
     assert result["valid"]
     assert not result["evidence_truth_verified"]
+    assert result["head_binding"] == {
+        "exact_head_mentioned": True,
+        "source": "review_body_visible_text",
+    }
 
 
 @pytest.mark.parametrize("case", json.loads((FIXTURES / "pr-review-history/cases.json").read_text()),
@@ -70,6 +74,10 @@ def test_review_hidden_in_html_comment_cannot_claim_published_conclusion():
     assert "missing_section:具体改动" in result["invalid_reasons"]
     assert "missing_exact_head" in result["invalid_reasons"]
     assert "missing_english_verdict" in result["invalid_reasons"]
+    assert result["head_binding"] == {
+        "exact_head_mentioned": False,
+        "source": "review_body_visible_text",
+    }
 
 
 def test_html_comments_do_not_supply_prose_or_change_visible_fence_state():
@@ -100,6 +108,10 @@ def test_verdict_and_head_inside_code_do_not_count_as_published_conclusion():
     result = check_review_body(body, head_oid=HEAD, behavior_bearing=True)
     assert "missing_english_verdict" in result["invalid_reasons"]
     assert "missing_exact_head" in result["invalid_reasons"]
+    assert result["head_binding"] == {
+        "exact_head_mentioned": False,
+        "source": "review_body_visible_text",
+    }
 
 
 def test_duplicate_sections_are_not_merged_into_a_passing_review():

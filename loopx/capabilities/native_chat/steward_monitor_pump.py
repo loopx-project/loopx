@@ -346,6 +346,15 @@ def _record_failure(
     return delay
 
 
+def wake_managed_continuation(controller: StewardControllerProtocol, session_id: str, turn: Mapping[str, object]) -> None:
+    """Let the next idle tick recheck admission once. Keep every failure deadline."""
+    from .managed_goal_continuation import should_wake_managed_continuation
+
+    if should_wake_managed_continuation(turn):
+        cache: dict[str, float] = _ensure_dict_cache(controller, "_steward_monitor_next_check")
+        cache.pop("session." + session_id, None)
+
+
 def clear_steward_monitor_check_hints(controller: StewardControllerProtocol, owner_key: str) -> None:
     """Reset ephemeral pump throttle and failure-backoff hints for one owner."""
     exact_keys = {
@@ -552,7 +561,32 @@ def _process_managed_session(
         turn = controller.store.load_turn(session_id, active_turn_id)
         if turn is not None and scheduled_task_completion_request(turn) is not None:
             controller.recover_exited_turn(session_id, active_turn_id)
+        elif turn and session.get("continue_goal") is True:
+            from ...extensions.lark.managed_inbox_steering import (
+                reconcile_pending_managed_inbox_deliveries,
+                steer_running_inbox,
+            )
+
+            observations = _ensure_dict_cache(controller, "_managed_inbox_live_observations")
+            try:
+                # list_sessions deliberately omits the private reply route.
+                enrolled = controller.store.load_session(session_id) or {}
+                reconcile_pending_managed_inbox_deliveries(controller, session=enrolled)
+                steer_running_inbox(ManagedSessionTurn(controller), enrolled, turn, observations)
+            except (OSError, RuntimeError, ValueError) as exc:
+                # The original receipt and the idle Inbox path remain authoritative.
+                _LOG.debug("Managed Inbox steer deferred (%s)", type(exc).__name__)
         return
+    if session.get("continue_goal") is True:
+        from ...extensions.lark.managed_inbox_steering import (
+            reconcile_pending_managed_inbox_deliveries,
+        )
+
+        try:
+            enrolled = controller.store.load_session(session_id) or {}
+            reconcile_pending_managed_inbox_deliveries(controller, session=enrolled)
+        except (OSError, RuntimeError, ValueError) as exc:
+            _LOG.debug("Managed Inbox delivery reconcile deferred (%s)", type(exc).__name__)
     if controller.store.queued_turns(session_id):
         return
     now_mono = time.monotonic()
@@ -591,6 +625,18 @@ def _process_managed_session(
                 return
         except (OSError, ValueError, KeyError, TypeError, RuntimeError) as exc:
             wctx.fail(report_fail_key, "A managed Session report is unavailable; its original window and other work are retained", exc, stage="managed_report")
+    goal_fail_key = _failure_key("continuation.session", session_id)
+    if session.get("continue_goal") is True and not wctx.active(goal_fail_key):
+        from .managed_goal_continuation import advance_idle_session
+
+        try:
+            accepted = advance_idle_session(service, monitor, request["actor"])
+            wctx.clear(goal_fail_key)
+            if accepted is not None:
+                changed.append(_coerce_dict(accepted))
+                return
+        except (OSError, ValueError, KeyError, TypeError, RuntimeError) as exc:
+            wctx.fail(goal_fail_key, "The original employee could not continue its Goal", exc, stage="managed_continuation")
     watch_fail_key, watch_target_key = _failure_key("watch.session", session_id), "managed-session-watch." + session_id
     if wctx.active(watch_fail_key, target_key=watch_target_key):
         return

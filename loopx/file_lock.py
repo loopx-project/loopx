@@ -897,6 +897,27 @@ def _effect_mutation_claim_path(path: Path, token: str) -> Path:
     return path.with_name(f"{path.name}.claim.{token_digest}")
 
 
+def _effect_mutation_abandonment_path(path: Path, token: str) -> Path:
+    token_digest = hashlib.sha256(token.encode("utf-8")).hexdigest()
+    return path.with_name(f"{path.name}.abandoned.{token_digest}")
+
+
+def _publish_effect_mutation_abandonment(
+    path: Path, token: str, identity: tuple[int, int, int, int] | None,
+) -> None:
+    # The Python scope has ended, but a native writer can still have the
+    # claim. Leave that claim authoritative and let a future acquirer try it.
+    if not _same_effect_file_identity(identity, _effect_file_identity(path)):
+        return
+    abandonment = _effect_mutation_abandonment_path(path, token)
+    try:
+        abandonment.touch(mode=0o600, exist_ok=False)
+        if not _same_effect_file_identity(identity, _effect_file_identity(path)):
+            abandonment.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
 def process_is_alive(pid: object) -> bool:
     """Probe a process without sending signals or console control events."""
 
@@ -953,7 +974,7 @@ def _effect_mutation_process_is_alive(pid: object) -> bool:
 def _read_effect_mutation_owner(path: Path) -> dict[str, object] | None:
     try:
         payload = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
         return None
     if not isinstance(payload, dict):
         return None
@@ -1131,7 +1152,15 @@ def _reclaim_stale_effect_mutation_lock(path: Path) -> bool:
     if identity is None:
         return False
     owner = _read_effect_mutation_owner(path)
-    if owner is not None and _effect_mutation_process_is_alive(owner.get("pid")):
+    abandonment = (
+        _effect_mutation_abandonment_path(path, str(owner["token"]))
+        if owner is not None else None
+    )
+    try:
+        abandoned = abandonment is not None and abandonment.is_file()
+    except OSError:
+        abandoned = False
+    if owner is not None and not abandoned and _effect_mutation_process_is_alive(owner.get("pid")):
         return False
     if owner is None:
         try:
@@ -1155,7 +1184,7 @@ def _reclaim_stale_effect_mutation_lock(path: Path) -> bool:
             current is None or current.get("token") != owner.get("token")
         ):
             return False
-        if current is not None and _effect_mutation_process_is_alive(
+        if current is not None and not abandoned and _effect_mutation_process_is_alive(
             current.get("pid")
         ):
             return False
@@ -1177,6 +1206,11 @@ def _reclaim_stale_effect_mutation_lock(path: Path) -> bool:
         if claim is not None:
             _release_effect_mutation_claim(claim)
     stale_path.unlink(missing_ok=True)
+    if abandoned and abandonment is not None:
+        try:
+            abandonment.unlink(missing_ok=True)
+        except OSError:
+            pass
 
     return True
 
@@ -1354,7 +1388,9 @@ def exclusive_mutation_file_lock(
         # the release operation recheck its token and claim before retiring it.
         released = _release_effect_mutation_lock(effect_lock_path, token, suppress_errors=True)
         if not released and _same_effect_file_identity(identity, _effect_file_identity(effect_lock_path)):
-            _release_effect_mutation_lock(effect_lock_path, token, suppress_errors=True)
+            released = _release_effect_mutation_lock(effect_lock_path, token, suppress_errors=True)
+            if not released:
+                _publish_effect_mutation_abandonment(effect_lock_path, token, identity)
 
 
 @contextmanager

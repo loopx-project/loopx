@@ -1426,7 +1426,7 @@ def resolve_codex_context_epoch_prefetch_hook(
     read_state_fn: Callable[[Path], dict[str, Any]],
     save_state_fn: Callable[[Path, dict[str, Any]], None],
     continuation_text: str,
-    raw_guidance_text: str,
+    raw_recovery_text: str,
 ) -> dict[str, Any] | None:
     """Resolve Stage-then-Swap EpochReset or KeepRaw output for SessionStart hooks."""
     cfg = (
@@ -1487,7 +1487,7 @@ def resolve_codex_context_epoch_prefetch_hook(
         hook_name,
         receipt,
         continuation_text=continuation_text,
-        raw_guidance_text=raw_guidance_text,
+        raw_recovery_text=raw_recovery_text,
     )
 
 
@@ -1496,7 +1496,7 @@ def _format_epoch_prefetch_hook_output(
     receipt: Mapping[str, Any],
     *,
     continuation_text: str,
-    raw_guidance_text: str,
+    raw_recovery_text: str,
 ) -> dict[str, Any]:
     epoch_meta = {
         "schema_version": receipt["schema_version"],
@@ -1523,9 +1523,7 @@ def _format_epoch_prefetch_hook_output(
         facts = json.dumps(receipt.get("preserved_failure_facts", []), ensure_ascii=False, sort_keys=True)
         obligations = json.dumps(receipt.get("preserved_open_obligations", []), ensure_ascii=False, sort_keys=True)
         additional_context = (
-            "LoopX model-context baseline invalidated. Saved files remain available. "
-            + continuation_text
-            + raw_guidance_text
+            raw_recovery_text
             + f"\nPreserved failure facts: {facts}"
             + f"\nPreserved open obligations: {obligations}"
             + f"\nPrefetch fallback notice (KeepRaw): {receipt.get('error_observation')}"

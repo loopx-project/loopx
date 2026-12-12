@@ -233,6 +233,9 @@ export async function findTurnJournalBySettlement(params: JsonObject): Promise<{
     agent_id: requireNonEmptyString(params.agent_id, "agent_id"),
     todo_id: params.todo_id == null ? null : requireNonEmptyString(params.todo_id, "todo_id"),
     request_subject: params.request_subject as import("../effect_program.ts").ExecutionRequestSubject | undefined,
+    work_lane_obligation_id: params.work_lane_obligation_id == null
+      ? undefined
+      : requireNonEmptyString(params.work_lane_obligation_id, "work_lane_obligation_id"),
     turn_instance_id: requireNonEmptyString(params.turn_instance_id, "turn_instance_id"),
   }));
   const evidence = await queryTurnJournal(params.runtime_root, identity, null);

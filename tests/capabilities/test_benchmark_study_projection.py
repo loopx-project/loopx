@@ -23,6 +23,7 @@ from loopx.capabilities.benchmark_toolkit import (
     read_benchmark_upload_receipt,
     simulate_benchmark_upload,
 )
+from tests.legacy_dashboard_paths import legacy_dashboard_dir
 from tests.source_cli import run_source_cli
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -1215,7 +1216,7 @@ def test_dashboard_projects_runtime_observations_into_the_campaign_block() -> No
 
 
 EXAMPLE_PATH = (
-    REPO_ROOT / "apps/presentation/dashboard/public/benchmark-study.example.json"
+    legacy_dashboard_dir(REPO_ROOT) / "public/benchmark-study.example.json"
 )
 _EXAMPLE_BENCHMARK_ID = "example-swe@1"
 _EXAMPLE_STUDY_ID = "four-arm-demo-v1"

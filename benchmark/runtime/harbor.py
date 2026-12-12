@@ -24,11 +24,15 @@ from .codex_offline import MODEL_CATALOG_REMOTE, CodexOffline, stage_portable_py
 from .codex import (
     DEFAULT_REPLAN_AFTER_TURNS,
     Execution,
+    LOOPX_BENCHMARK_ALLOW_FRONTIER_MODELS_ENV,
     LOOPX_BENCHMARK_CONTEXT_STRATEGY_MODE_ENV,
     LOOPX_BENCHMARK_SEMANTIC_UNIT_FOLD_ENV,
+    LOOPX_BENCHMARK_WORKLOAD_CLASS_ENV,
     aggregate_control_telemetry,
+    format_frontier_allowlist_env,
     normalize_claim_ttl_seconds,
     read_wake_receipts,
+    resolve_benchmark_frontier_allowlist,
     wake_directories,
 )
 from .layout import _ROOT, _SRC, _CONTROL, _CODEX_HOME, _REGISTRY, _LOOPX_RUNTIME
@@ -97,6 +101,8 @@ class BenchmarkCodex(CodexOffline):
         claim_ttl_seconds=None,
         semantic_unit_fold_json=None,
         context_strategy_mode="off",
+        workload_class=None,
+        allow_frontier_models=(),
         **kwargs,
     ):
         if "research_loop" in kwargs:
@@ -198,6 +204,15 @@ class BenchmarkCodex(CodexOffline):
         self.goal_id, self.agent_id = goal_id, agent_id
         self.defer_codex_home = defer_codex_home
         self.claim_ttl_seconds = normalize_claim_ttl_seconds(claim_ttl_seconds)
+        self.workload_class = (
+            workload_class.strip()
+            if isinstance(workload_class, str) and workload_class.strip()
+            else None
+        )
+        self.allow_frontier_models = resolve_benchmark_frontier_allowlist(
+            allow_frontier_models,
+            env={},
+        )
         self._task_path = "/usr/local/bin:/usr/bin:/bin"
         self._phase_number = 0
         self._seeded_todo_id: str | None = None
@@ -771,6 +786,38 @@ class BenchmarkCodex(CodexOffline):
                 ),
             }
         )
+        effective_workload = (
+            self.workload_class
+            or (self._get_env(LOOPX_BENCHMARK_WORKLOAD_CLASS_ENV) or "").strip()
+            or None
+        )
+        if effective_workload:
+            env[LOOPX_BENCHMARK_WORKLOAD_CLASS_ENV] = effective_workload
+        raw_model = (self.model_name or "").strip()
+        worker_model = raw_model.split("/", 1)[-1]
+        resolved_allowlist = list(
+            resolve_benchmark_frontier_allowlist(
+                self.allow_frontier_models,
+                env={
+                    LOOPX_BENCHMARK_ALLOW_FRONTIER_MODELS_ENV: self._get_env(
+                        LOOPX_BENCHMARK_ALLOW_FRONTIER_MODELS_ENV
+                    )
+                    or ""
+                },
+            )
+        )
+        if (
+            "/" in raw_model
+            and worker_model
+            and any(entry.lower() == raw_model.lower() for entry in resolved_allowlist)
+            and not any(
+                entry.lower() == worker_model.lower() for entry in resolved_allowlist
+            )
+        ):
+            resolved_allowlist.append(worker_model)
+        serialized_allowlist = format_frontier_allowlist_env(resolved_allowlist)
+        if serialized_allowlist:
+            env[LOOPX_BENCHMARK_ALLOW_FRONTIER_MODELS_ENV] = serialized_allowlist
         return env
 
     def _session_trajectories(self, roots: Iterable[Path]) -> list[Trajectory]:

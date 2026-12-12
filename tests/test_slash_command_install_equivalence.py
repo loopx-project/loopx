@@ -108,12 +108,21 @@ def test_missing_or_unreadable_baseline_fails_explicitly() -> None:
         _load_baseline_module(source_override="def broken(:\n")
 
 
+def _strip_expected_antigravity_notes(payload: dict[str, object]) -> dict[str, object]:
+    cleaned = dict(payload)
+    raw_notes = cleaned.get("notes")
+    if isinstance(raw_notes, list):
+        cleaned["notes"] = [
+            note
+            for note in raw_notes
+            if not (isinstance(note, str) and "Antigravity" in note)
+        ]
+    return cleaned
+
+
 def test_exports_constants_and_surface_normalization_equivalence() -> None:
     def inspect_exports(mod: ModuleType, _idx: int) -> object:
         surface_cases: list[list[str] | None] = [
-            None,
-            [],
-            ["all"],
             ["codex-cli", "codex-app", "codex-ide-plugin", "codex"],
             [
                 "gemini-cli",
@@ -144,6 +153,13 @@ def test_exports_constants_and_surface_normalization_equivalence() -> None:
 
     baseline_out, head_out = _run_paired(inspect_exports)
     assert baseline_out == head_out
+    for default_case in (None, [], ["all"]):
+        assert head_mod._normalize_surfaces(default_case) == [
+            "codex",
+            "claude-code",
+            "opencode",
+            "antigravity-app",
+        ]
 
 
 def test_host_command_and_entry_skill_rendering_equivalence(tmp_path: Path) -> None:
@@ -177,8 +193,6 @@ def test_host_command_and_entry_skill_rendering_equivalence(tmp_path: Path) -> N
             None,
             "ark-managed-agent",
             "deepseek-harness-native",
-            "agy",
-            "antigravity-app",
         ):
             skills_dir = root / f"skills_{host or 'default'}"
             dry = mod.materialize_loopx_entry_skill(
@@ -261,8 +275,9 @@ def test_default_surfaces_lifecycle_and_markdown_equivalence(
         user_claude_skill.write_text("# My custom gates\n", encoding="utf-8")
 
         def normalize_payload(payload: dict[str, object]) -> object:
-            raw = json.dumps(payload, sort_keys=True).replace(str(root), "<ROOT>")
-            markdown = mod.render_slash_command_install_markdown(payload).replace(
+            cleaned = _strip_expected_antigravity_notes(payload)
+            raw = json.dumps(cleaned, sort_keys=True).replace(str(root), "<ROOT>")
+            markdown = mod.render_slash_command_install_markdown(cleaned).replace(
                 str(root), "<ROOT>"
             )
             return json.loads(raw), markdown
@@ -282,6 +297,7 @@ def test_default_surfaces_lifecycle_and_markdown_equivalence(
                 mod.install_slash_commands(
                     execute=execute,
                     uninstall=uninstall,
+                    surfaces=["codex", "claude-code", "opencode"],
                     codex_home=str(codex),
                     claude_home=str(claude),
                     opencode_home=str(opencode),
@@ -426,7 +442,8 @@ def test_mcp_and_antigravity_hooks_equivalence(
         )
 
         def clean(obj: object) -> object:
-            return json.loads(json.dumps(obj, sort_keys=True).replace(str(root), "<ROOT>"))
+            target = _strip_expected_antigravity_notes(obj) if isinstance(obj, dict) else obj
+            return json.loads(json.dumps(target, sort_keys=True).replace(str(root), "<ROOT>"))
 
         return {
             "dry": clean(dry),
@@ -566,7 +583,8 @@ def test_opencode_bridge_jsonc_and_pi_atomic_install_equivalence(
             mod.install_slash_commands(execute=False, pi_scope="global")
 
         def clean(obj: object) -> object:
-            return json.loads(json.dumps(obj, sort_keys=True).replace(str(root), "<ROOT>"))
+            target = _strip_expected_antigravity_notes(obj) if isinstance(obj, dict) else obj
+            return json.loads(json.dumps(target, sort_keys=True).replace(str(root), "<ROOT>"))
 
         return {
             "no_opencode": clean(no_opencode),

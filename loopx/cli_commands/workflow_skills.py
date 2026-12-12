@@ -43,8 +43,8 @@ def register_workflow_skills_command(
     )
     parser.add_argument(
         "--cli-bin",
-        default="loopx",
-        help="LoopX executable name embedded in the generated $loopx entry skill.",
+        help="Executable embedded in the $loopx entry. Defaults to the existing managed "
+             "Antigravity command, or loopx for a new install.",
     )
     parser.add_argument(
         "--host-surface",

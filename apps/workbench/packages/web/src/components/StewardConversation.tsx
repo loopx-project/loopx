@@ -1,5 +1,6 @@
-import React, { Fragment, useEffect, useId, useMemo, useRef, useState } from 'react';
+import React, { Fragment, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { t } from '../i18n';
+import { useIsNarrow, useIsTouch } from '../hooks';
 import { copyText } from '../clipboard';
 import { clockLabel, splitNotes, splitUserQuote, withNotes } from '../timeline';
 import { buildEntityLinkIndex, type EntityLinkItem } from '../markdown-links';
@@ -16,22 +17,24 @@ import {
   groupStewardMessages,
   partitionStewardSurfaceCards,
   StewardInlineCards,
-  StewardQuietStatusBar,
   type EscalationResolvedReceipt,
 } from './StewardInlineCards';
-import {
-  buildStewardBoardModel,
-  type StewardBoardLaneId,
-  type StewardBoardModel,
+import type {
+  StewardBoardLaneId,
+  StewardBoardModel,
 } from '../loopx/steward-board';
 import { formatScopeFolderTail } from '../loopx/supervision';
 import { StewardWorkSteps } from './StewardWorkSteps';
 import {
-  applyManagerEvent, buildManagerTurnEventsPath, interruptManagerTurn, openManagerSession,
-  readManagerCapabilities, readManagerHistory, readManagerSessionSnapshot,
-  restoreTrustedOwnerProfile, sendManagerTurn, streamManagerEvents, switchManagerAgent,
+  applyManagerEvent, applyOlderManagerHistoryPage, buildManagerTurnEventsPath,
+  interruptManagerTurn, loadOlderManagerHistory, openManagerSession,
+  readManagerCapabilities, readManagerSessionSnapshot, reconcileManagerSnapshot,
+  restoreTrustedOwnerProfile, selectUnconfiguredStewardAutoRecovery, sendManagerTurn,
+  streamManagerEvents, switchManagerAgent,
   ManagerError, TRUSTED_OWNER_ENDPOINTS,
-  type ManagerActiveTurn, type ManagerCapabilities, type ManagerEvent, type ManagerMessage, type ManagerTurn,
+  type ManagerActiveTurn, type ManagerCapabilities, type ManagerEvent,
+  type ManagerHistoryGap, type ManagerHistoryPage,
+  type ManagerMessage, type ManagerTurn,
 } from '../loopx/manager';
 import type { LoopxStatusFailure } from '../loopx/status';
 
@@ -54,6 +57,8 @@ function folderTail(cwd: string): string {
 }
 
 const FOREGROUND_SYNC_THROTTLE_MS = 1000;
+const SUPPORTS_FIELD_SIZING =
+  typeof CSS !== 'undefined' && typeof CSS.supports === 'function' && CSS.supports('field-sizing', 'content');
 
 function sameManagerMessages(a: readonly ManagerMessage[] | null, b: readonly ManagerMessage[]): boolean {
   if (!a || a.length !== b.length) return false;
@@ -152,18 +157,12 @@ export function StewardConversation({
   ledgerCapture = true,
   surface: controlledSurface,
   onRefreshSurface,
-  boardModel: controlledBoardModel,
-  onOpenBoard,
-  boardOpen = false,
   onPeekSession,
   waitingGoals = [],
   entities,
   onOpenEntity,
-  stewardGoalId,
-  stewardMonitorCount,
   onOpenGoal,
   onOpenThread,
-  onOpenGoalsOverview,
   noteTargetKey,
   note,
   onNoteConsumed,
@@ -194,6 +193,8 @@ export function StewardConversation({
   onNoteConsumed?: (id: string) => void;
   onNotesChange?: (notes: DraftNote[]) => void;
 }) {
+  const narrow = useIsNarrow();
+  const isTouch = useIsTouch();
   const [sessionId, setSessionId] = useState<string | null>(null);
   const [messages, setMessages] = useState<ManagerMessage[] | null>(() => deferSessionOpen ? [] : null);
   const [error, setError] = useState<string | null>(null);
@@ -221,10 +222,86 @@ export function StewardConversation({
   const mentionId = useId();
   const mentionListRef = useRef<HTMLDivElement>(null);
   const composerAnchorRef = useRef<HTMLDivElement | null>(null);
+  const boxRef = useRef<HTMLDivElement | null>(null);
+  const [focused, setFocused] = useState(false);
+  const pressing = useRef(false);
+  const leaving = useRef<(() => void) | null>(null);
+  const boxPress = useRef<number | null>(null);
+  const ownsTarget = (target: EventTarget | null) =>
+    typeof Node !== 'undefined' && target instanceof Node && Boolean(boxRef.current?.contains?.(target) || composerAnchorRef.current?.contains?.(target));
+  const endBoxPress = () => {
+    if (boxPress.current === null) return;
+    globalThis.clearTimeout(boxPress.current);
+    boxPress.current = null;
+  };
+  const leave = () => {
+    leaving.current?.();
+    if (!pressing.current) return setFocused(false);
+    const off = () => {
+      if (typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
+        document.removeEventListener('pointerup', fold, true);
+        document.removeEventListener('pointercancel', fold, true);
+      }
+    };
+    const fold = () => {
+      off();
+      const timer = globalThis.setTimeout(() => { leaving.current = null; setFocused(false); }, 0);
+      leaving.current = () => globalThis.clearTimeout(timer);
+    };
+    if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+      document.addEventListener('pointerup', fold, true);
+      document.addEventListener('pointercancel', fold, true);
+      leaving.current = off;
+    } else {
+      setFocused(false);
+    }
+  };
+  useEffect(() => {
+    if (typeof document === 'undefined' || typeof document.addEventListener !== 'function') return;
+    const down = (e: PointerEvent) => {
+      pressing.current = true;
+      if (typeof Node !== 'undefined' && e.target instanceof Node && !ownsTarget(e.target)) {
+        endBoxPress();
+        if (!ownsTarget(document.activeElement)) leave();
+      }
+    };
+    const up = () => {
+      pressing.current = false;
+      if (boxPress.current !== null) {
+        globalThis.clearTimeout(boxPress.current);
+        boxPress.current = globalThis.setTimeout(endBoxPress, 1000) as unknown as number;
+      }
+    };
+    document.addEventListener('pointerdown', down, true);
+    document.addEventListener('pointerup', up);
+    document.addEventListener('pointercancel', up);
+    return () => {
+      if (typeof document.removeEventListener === 'function') {
+        document.removeEventListener('pointerdown', down, true);
+        document.removeEventListener('pointerup', up);
+        document.removeEventListener('pointercancel', up);
+      }
+      leaving.current?.();
+      endBoxPress();
+    };
+  }, []);
   const [localSurface, setLocalSurface] = useState<StewardSurfaceSnapshot | null>(null);
   const surfaceControlled = controlledSurface !== undefined;
   const surface = surfaceControlled ? controlledSurface : localSurface;
   const [escalationReceipts, setEscalationReceipts] = useState<EscalationResolvedReceipt[]>([]);
+  const [historyPage, setHistoryPage] = useState<ManagerHistoryPage | null>(null);
+  const historyPageRef = useRef<ManagerHistoryPage | null>(null);
+  const historyGapRef = useRef<ManagerHistoryGap | null>(null);
+  const updateHistoryPage = React.useCallback((next: ManagerHistoryPage | null) => {
+    historyPageRef.current = next;
+    setHistoryPage(next);
+  }, []);
+  const [loadingOlder, setLoadingOlder] = useState(false);
+  const [loadOlderError, setLoadOlderError] = useState<string | null>(null);
+  const olderAbortRef = useRef<AbortController | null>(null);
+  const expandedOlderRef = useRef(false);
+  const suppressNextBottomScrollRef = useRef(false);
+  const pendingScrollRestoreRef = useRef<{ scrollHeight: number; scrollTop: number } | null>(null);
   const [sessionOpening, setSessionOpening] = useState(false);
   const openingSession = useRef<AbortController | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
@@ -255,12 +332,20 @@ export function StewardConversation({
       clearInterval(timer);
     };
   }, [api, refreshSurface, surfaceControlled]);
-  useEffect(() => {
+  const canLookupSessions = Boolean(api && ledgerCapture !== false);
+  const mentionActive = canLookupSessions && (mentionRange !== null || pickerOpen);
+  const hasComposerContent = draft.trim() !== '' || notes.length > 0;
+  const collapsed = narrow && !hasComposerContent && !focused && !mentionActive;
+  useLayoutEffect(() => {
     const el = textareaRef.current;
     if (!el || !el.style) return;
+    if (SUPPORTS_FIELD_SIZING || collapsed || !draft) {
+      el.style.height = '';
+      return;
+    }
     el.style.height = 'auto';
-    el.style.height = `${Math.min(el.scrollHeight || 24, 180)}px`;
-  }, [draft]);
+    el.style.height = `${Math.min(el.scrollHeight || 24, 200)}px`;
+  }, [draft, collapsed]);
   const sessionRef = useRef<string | null>(null);
   const selectedAgentRef = useRef<string | undefined>(undefined);
   const messagesStateRef = useRef<ManagerMessage[] | null>(messages);
@@ -323,16 +408,56 @@ export function StewardConversation({
   const busy = sessionOpening || turn?.state === 'sending' || turn?.state === 'streaming' || turn?.state === 'stopping';
   const stoppable = turn?.state === 'streaming' || turn?.state === 'stopping';
 
-  const recordOpenFailure = (cause: unknown, signal?: AbortSignal) => {
+  const autoRecoveredRef = useRef(false);
+  const recordOpenFailure = async (
+    cause: unknown,
+    signal?: AbortSignal,
+    options?: { deferActiveTurnAttach?: boolean },
+  ): Promise<Awaited<ReturnType<typeof openManagerSession>> | null> => {
     setError(managerErrorText(cause, null));
     const failedAgent = (cause instanceof ManagerError && (cause.code === 'agent_endpoint_unavailable' || cause.code === 'manager_runtime_endpoint_unsupported'))
       ? parseUnavailableEndpoint(cause)?.agentId ?? null
       : null;
-    void readManagerCapabilities(token, failedAgent, signal).then(caps => {
-      if (signal?.aborted || !caps) return;
-      setCapabilities(caps);
-      setError(managerErrorText(cause, caps));
-    }).catch(() => undefined);
+    let caps: ManagerCapabilities | null = null;
+    try {
+      caps = await readManagerCapabilities(token, failedAgent, signal);
+    } catch {
+      return null;
+    }
+    if (signal?.aborted || !caps) return null;
+    const autoTarget = !autoRecoveredRef.current
+      ? selectUnconfiguredStewardAutoRecovery(cause, caps, selectedAgentRef.current)
+      : null;
+    if (autoTarget) {
+      autoRecoveredRef.current = true;
+      setError(null);
+      setCapabilities(null);
+      try {
+        const opened = await openManagerSession(token, signal, autoTarget.agentId);
+        if (signal?.aborted) return null;
+        selectedAgentRef.current = autoTarget.agentId;
+        sessionRef.current = opened.sessionId;
+        openedFor.current = token;
+        expandedOlderRef.current = false;
+        historyGapRef.current = null;
+        setSessionId(opened.sessionId);
+        setMessages(opened.messages);
+        updateHistoryPage(opened.historyPage);
+        setLoadOlderError(null);
+        if (opened.activeTurn && !options?.deferActiveTurnAttach) {
+          attachActiveTurnRef.current(opened.sessionId, opened.activeTurn);
+        }
+        return opened;
+      } catch (retryCause) {
+        if (signal?.aborted) return null;
+        setCapabilities(caps);
+        setError(managerErrorText(retryCause, caps));
+        return null;
+      }
+    }
+    setCapabilities(caps);
+    setError(managerErrorText(cause, caps));
+    return null;
   };
 
   const openedFor = useRef<string | undefined | null>(null);
@@ -349,11 +474,19 @@ export function StewardConversation({
       streamAbort.current?.abort();
       foregroundSyncAbort.current?.abort();
       foregroundSyncAbort.current = null;
+      olderAbortRef.current?.abort();
+      olderAbortRef.current = null;
+      expandedOlderRef.current = false;
+      historyGapRef.current = null;
       lastForegroundSyncAt.current = 0;
       sessionRef.current = null;
       openedFor.current = null;
       setSessionId(null);
+      updateHistoryPage(null);
+      setLoadingOlder(false);
+      setLoadOlderError(null);
       selectedAgentRef.current = undefined;
+      autoRecoveredRef.current = false;
       setDraft(''); updateNotes([]); setSelectionSheetText(null); setContextMenu(null); setError(null); setCapabilities(null);
       setMessages(deferSessionOpen ? [] : null);
       showTurn(null);
@@ -369,12 +502,16 @@ export function StewardConversation({
     setCapabilities(null);
     if (!sessionRef.current) setMessages(null);
     openManagerSession(token, controller.signal, selectedAgentRef.current)
-      .then(({ sessionId: id, messages: history, activeTurn }) => {
+      .then(({ sessionId: id, messages: history, activeTurn, historyPage: page }) => {
         if (!alive) return;
         sessionRef.current = id;
         openedFor.current = token;
+        expandedOlderRef.current = false;
+        historyGapRef.current = null;
         setSessionId(id);
         setMessages(history);
+        updateHistoryPage(page);
+        setLoadOlderError(null);
         if (activeTurn) attachActiveTurnRef.current(id, activeTurn);
       })
       .catch(cause => {
@@ -390,16 +527,31 @@ export function StewardConversation({
   const measureComposerClearance = () => {
     if (typeof document === 'undefined' || !messagesRef.current || !composerSlotRef.current) return;
     const top = composerSlotRef.current.getBoundingClientRect().top;
-    // Keep readable content above the entire 40px fade, with an 8px gap.
-    const clearance = messagesRef.current.getBoundingClientRect().bottom - top + 48;
+    // Keep readable content above the 20px fade, matching regular chat's 24px bottom clearance.
+    const clearance = messagesRef.current.getBoundingClientRect().bottom - top + 24;
     messagesRef.current.style.setProperty('--steward-composer-clearance', `${Math.max(0, clearance)}px`);
   };
   const { streamCards } = partitionStewardSurfaceCards(surface?.inlineCards ?? [], sessionId);
   const streamCardCount = streamCards.length;
+  useLayoutEffect(() => {
+    const restore = pendingScrollRestoreRef.current;
+    const container = messagesRef.current;
+    if (!restore || !container) return;
+    pendingScrollRestoreRef.current = null;
+    const delta = container.scrollHeight - restore.scrollHeight;
+    if (delta > 0) container.scrollTop = restore.scrollTop + delta;
+  }, [messages?.length]);
   useEffect(() => {
     measureComposerClearance();
+    if (suppressNextBottomScrollRef.current) {
+      suppressNextBottomScrollRef.current = false;
+      return;
+    }
     scrollAnchor.current?.scrollIntoView({ block: 'end' });
   }, [messages?.length, turn?.state, turn?.steps.length, turn?.workSteps?.length, turn?.answer, composerUnavailable, streamCardCount]);
+  useEffect(() => {
+    measureComposerClearance();
+  }, [collapsed, notes.length, draft]);
   useEffect(() => {
     if (typeof ResizeObserver !== 'function' || !composerSlotRef.current) return;
     const observer = new ResizeObserver(() => {
@@ -422,6 +574,7 @@ export function StewardConversation({
     sendAbort.current?.abort();
     streamAbort.current?.abort();
     foregroundSyncAbort.current?.abort();
+    olderAbortRef.current?.abort();
   }, []);
 
   useEffect(() => {
@@ -444,12 +597,27 @@ export function StewardConversation({
           if (controller.signal.aborted || sessionRef.current !== id) return;
           const currentTurn = turnRef.current;
           if (currentTurn && currentTurn.state !== 'idle') return;
-          if (!sameManagerMessages(messagesStateRef.current, snapshot.messages)) {
-            setMessages(snapshot.messages);
+          const reconciled = reconcileManagerSnapshot({
+            existing: messagesStateRef.current,
+            currentHistoryPage: historyPageRef.current,
+            gap: historyGapRef.current,
+            expandedOlder: expandedOlderRef.current,
+            snapshotMessages: snapshot.messages,
+            snapshotHistoryPage: snapshot.historyPage ?? null,
+          });
+          const messagesChanged = !sameManagerMessages(messagesStateRef.current, reconciled.messages);
+          const pageChanged = historyPageRef.current?.prevCursor !== reconciled.historyPage?.prevCursor
+            || historyPageRef.current?.offset !== reconciled.historyPage?.offset
+            || historyPageRef.current?.total !== reconciled.historyPage?.total;
+          expandedOlderRef.current = reconciled.expandedOlder;
+          historyGapRef.current = reconciled.gap;
+          if (messagesChanged || pageChanged) {
+            if (messagesChanged) setMessages(reconciled.messages);
+            if (pageChanged) updateHistoryPage(reconciled.historyPage);
             if (!snapshot.activeTurn && currentTurn?.state === 'idle') {
               showTurn(null);
             }
-            refreshSurface();
+            if (messagesChanged) refreshSurface();
           }
           if (snapshot.activeTurn) {
             attachActiveTurnRef.current(id, snapshot.activeTurn);
@@ -483,8 +651,6 @@ export function StewardConversation({
     };
   }, [token, coreDown, refreshSurface]);
 
-  const canLookupSessions = Boolean(api && ledgerCapture !== false);
-  const mentionActive = canLookupSessions && (mentionRange !== null || pickerOpen);
   const activeMentionQuery = mentionRange ? mentionRange.query : pickerQuery;
   const activeMentionId = mentionActive && mentionHits[mentionIndex] ? `${mentionId}-${mentionIndex}` : undefined;
   const closeMention = () => {
@@ -542,15 +708,18 @@ export function StewardConversation({
   );
 
   useEffect(() => {
-    if (!mentionActive || typeof document === 'undefined') return;
-    const onPointerDown = (event: MouseEvent) => {
-      if (composerAnchorRef.current && event.target instanceof Node && !composerAnchorRef.current.contains(event.target)) {
+    if (!mentionActive || typeof document === 'undefined' || typeof document.addEventListener !== 'function') return;
+    const onPointerDown = (event: PointerEvent) => {
+      if (composerAnchorRef.current && typeof Node !== 'undefined' && event.target instanceof Node && !composerAnchorRef.current.contains(event.target)) {
         setMentionRange(null);
         setPickerOpen(false);
+        setFocused(false);
       }
     };
-    document.addEventListener('mousedown', onPointerDown);
-    return () => document.removeEventListener('mousedown', onPointerDown);
+    document.addEventListener('pointerdown', onPointerDown);
+    return () => {
+      if (typeof document.removeEventListener === 'function') document.removeEventListener('pointerdown', onPointerDown);
+    };
   }, [mentionActive]);
 
   const selectMentionHit = (hit: StewardSessionFindHit) => {
@@ -566,14 +735,63 @@ export function StewardConversation({
     onPeekSession?.(hit.jumpTarget, hit.title);
   };
 
+  const loadEarlierHistory = async () => {
+    const id = sessionRef.current ?? sessionId;
+    const cursor = historyPage?.prevCursor;
+    if (!id || !cursor || loadingOlder) return;
+    olderAbortRef.current?.abort();
+    const controller = new AbortController();
+    olderAbortRef.current = controller;
+    setLoadingOlder(true);
+    setLoadOlderError(null);
+    try {
+      const older = await loadOlderManagerHistory(token, id, cursor, controller.signal);
+      if (controller.signal.aborted || sessionRef.current !== id) return;
+      if (messagesRef.current) {
+        pendingScrollRestoreRef.current = {
+          scrollHeight: messagesRef.current.scrollHeight,
+          scrollTop: messagesRef.current.scrollTop,
+        };
+      }
+      suppressNextBottomScrollRef.current = true;
+      const applied = applyOlderManagerHistoryPage({
+        current: messagesStateRef.current,
+        gap: historyGapRef.current,
+        olderMessages: older.messages,
+        olderHistoryPage: older.historyPage,
+      });
+      expandedOlderRef.current = applied.expandedOlder;
+      historyGapRef.current = applied.gap;
+      setMessages(applied.messages);
+      updateHistoryPage(applied.historyPage);
+    } catch (cause) {
+      if (controller.signal.aborted || sessionRef.current !== id) return;
+      setLoadOlderError(cause instanceof Error ? cause.message : t('loopx.stewardHistory.loadEarlierFailed'));
+    } finally {
+      if (olderAbortRef.current === controller) olderAbortRef.current = null;
+      setLoadingOlder(false);
+    }
+  };
+
   const finishTurn = (ended: ManagerTurn | null, id: string, attempt: number) => {
     if (!ended || attemptRef.current !== attempt || sessionRef.current !== id) return;
     // The stored history is the truth; the live turn is only its preview. Read it back once.
     const stillCurrent = () => attemptRef.current === attempt && sessionRef.current === id && turnRef.current?.turnId === ended.turnId;
-    readManagerHistory(token, id)
-      .then(history => {
+    readManagerSessionSnapshot(token, id)
+      .then(snapshot => {
         if (stillCurrent()) {
-          setMessages(history);
+          const reconciled = reconcileManagerSnapshot({
+            existing: messagesStateRef.current,
+            currentHistoryPage: historyPageRef.current,
+            gap: historyGapRef.current,
+            expandedOlder: expandedOlderRef.current,
+            snapshotMessages: snapshot.messages,
+            snapshotHistoryPage: snapshot.historyPage ?? null,
+          });
+          expandedOlderRef.current = reconciled.expandedOlder;
+          historyGapRef.current = reconciled.gap;
+          setMessages(reconciled.messages);
+          updateHistoryPage(reconciled.historyPage);
           showTurn(null);
           refreshSurface();
         }
@@ -675,6 +893,10 @@ export function StewardConversation({
     showTurn({ turnId: clientTurnId, eventsPath: '', state: 'sending', startedAt, steps: [], answer: '', error: null });
     setDraft('');
     updateNotes([]);
+    if (isTouch) {
+      textareaRef.current?.blur?.();
+      setFocused(false);
+    }
     setMessages(current => [...(current ?? []), { id: localId, role: 'user', text: body, createdAt: startedAt, turnId: null }]);
     const postController = new AbortController();
     sendAbort.current = postController;
@@ -725,20 +947,33 @@ export function StewardConversation({
     setSessionOpening(true);
     setError(null);
     try {
-      const opened = await openManagerSession(token, controller.signal, selectedAgentRef.current);
+      let opened: Awaited<ReturnType<typeof openManagerSession>>;
+      try {
+        opened = await openManagerSession(token, controller.signal, selectedAgentRef.current);
+      } catch (cause) {
+        if (controller.signal.aborted) return;
+        const recovered = await recordOpenFailure(cause, controller.signal, { deferActiveTurnAttach: true });
+        if (!recovered || controller.signal.aborted) {
+          if (!controller.signal.aborted && text.trim()) setDraft(text.trim());
+          return;
+        }
+        opened = recovered;
+      }
       if (controller.signal.aborted) return;
       sessionRef.current = opened.sessionId;
       openedFor.current = token;
+      expandedOlderRef.current = false;
+      historyGapRef.current = null;
       setSessionId(opened.sessionId);
       setMessages(opened.messages);
+      updateHistoryPage(opened.historyPage);
+      setLoadOlderError(null);
       if (opened.activeTurn) {
         if (text.trim()) setDraft(text.trim());
         attachActiveTurn(opened.sessionId, opened.activeTurn);
         return;
       }
       await sendInSession(text);
-    } catch (cause) {
-      if (!controller.signal.aborted) recordOpenFailure(cause, controller.signal);
     } finally {
       if (openingSession.current === controller) { openingSession.current = null; setSessionOpening(false); }
     }
@@ -771,19 +1006,6 @@ export function StewardConversation({
     return combined.length > 0 ? buildEntityLinkIndex(combined) : null;
   }, [entities, waitingGoals, surface]);
 
-  const fallbackBoardModel = useMemo(
-    () =>
-      controlledBoardModel
-        ? null
-        : buildStewardBoardModel({
-            surface,
-            waitingGoals,
-            ledger,
-            stewardMonitorCount,
-          }),
-    [controlledBoardModel, surface, waitingGoals, ledger, stewardMonitorCount],
-  );
-
   if (failure) {
     return <div className="steward-chat-failure">
       <p role="alert">{failure.kind === 'not-connected' ? t('loopx.notConnected')
@@ -804,11 +1026,15 @@ export function StewardConversation({
         <button type="button" disabled={switchingAgent !== null} onClick={() => {
           setError(null); setMessages(null); setCapabilities(null);
           openManagerSession(token, undefined, selectedAgentRef.current)
-            .then(({ sessionId: id, messages: history, activeTurn }) => {
+            .then(({ sessionId: id, messages: history, activeTurn, historyPage: page }) => {
               sessionRef.current = id;
               openedFor.current = token;
+              expandedOlderRef.current = false;
+              historyGapRef.current = null;
               setSessionId(id);
               setMessages(history);
+              updateHistoryPage(page);
+              setLoadOlderError(null);
               if (activeTurn) attachActiveTurn(id, activeTurn);
             })
             .catch(cause => recordOpenFailure(cause));
@@ -829,13 +1055,17 @@ export function StewardConversation({
             <button key={alt.agentId} type="button" disabled={switchingAgent !== null} onClick={() => {
               setSwitchingAgent(alt.agentId); setError(null); setMessages(null);
               switchManagerAgent(token, alt.agentId, capabilities)
-                .then(({ sessionId: id, messages: history, activeTurn }) => {
+                .then(({ sessionId: id, messages: history, activeTurn, historyPage: page }) => {
                   selectedAgentRef.current = alt.agentId;
                   sessionRef.current = id;
                   openedFor.current = token;
+                  expandedOlderRef.current = false;
+                  historyGapRef.current = null;
                   setCapabilities(null);
                   setSessionId(id);
                   setMessages(history);
+                  updateHistoryPage(page);
+                  setLoadOlderError(null);
                   if (activeTurn) attachActiveTurn(id, activeTurn);
                 })
                 .catch(cause => recordOpenFailure(cause))
@@ -849,7 +1079,6 @@ export function StewardConversation({
     </div>;
   }
 
-  const effectiveBoardModel = controlledBoardModel ?? fallbackBoardModel!;
   const activeStreamProposalIds = new Set(
     streamCards
       .filter((c): c is Extract<typeof c, { kind: 'escalation_approval' }> => c.kind === 'escalation_approval')
@@ -909,6 +1138,21 @@ export function StewardConversation({
       </div>
     </div> : null}
     <div className="steward-messages" ref={messagesRef} data-note-target={noteTargetKey} hidden={empty} {...gestures}>
+      {groupedMessages !== null && historyPage?.prevCursor ? (
+        <div className="steward-history-more">
+          <button
+            type="button"
+            className="steward-history-more-btn"
+            data-steward-load-earlier="true"
+            disabled={loadingOlder}
+            aria-busy={loadingOlder}
+            onClick={() => void loadEarlierHistory()}
+          >
+            {loadingOlder ? t('loopx.stewardHistory.loadingEarlier') : t('loopx.stewardHistory.loadEarlier')}
+          </button>
+          {loadOlderError ? <p className="steward-history-more-error" role="alert">{loadOlderError}</p> : null}
+        </div>
+      ) : null}
       {groupedMessages === null ? <p className="steward-hint">{t('common.loading')}</p>
         : groupedMessages.map(entry => entry.kind === 'background_fold'
           ? (
@@ -929,7 +1173,11 @@ export function StewardConversation({
               </div>
             </details>
           )
-          : entry.message.role === 'user'
+          : entry.message.role === 'error' ? (
+              <div key={entry.message.id} className="row assistant" data-message-key={entry.message.id}>
+                <p className="goal-failure"><strong>{t('status.error')}</strong> · {entry.message.text}</p>
+              </div>
+            ) : entry.message.role === 'user'
             ? (() => {
                 const noted = splitNotes(entry.message.text);
                 const { quote, body } = noted.notes.length > 0 ? { quote: null, body: noted.body } : splitUserQuote(noted.body);
@@ -1020,17 +1268,9 @@ export function StewardConversation({
       )}
       <div ref={scrollAnchor} />
     </div>
-    {/* Floating composer shell with at most 2 quiet board-entry pills (0px when idle). */}
+    {/* Unified composer shell matching regular chat (collapses to single-line pill on narrow screens). */}
     <div className="steward-composer-slot" ref={composerSlotRef}>
       <div className="steward-composer-inner">
-        <StewardQuietStatusBar
-          pills={effectiveBoardModel.quietPills}
-          boardOpen={boardOpen}
-          onOpenBoard={(lane) => {
-            if (onOpenBoard) onOpenBoard(lane);
-            else onOpenGoalsOverview?.();
-          }}
-        />
         <form className="composer steward-composer" onSubmit={event => { event.preventDefault(); void send(draft); }}>
           <div className="composer-anchor" ref={composerAnchorRef}>
             {mentionActive ? (
@@ -1112,12 +1352,29 @@ export function StewardConversation({
               </div>
             ) : null}
             <div
-              className="composer-box"
+              ref={boxRef}
+              className={`composer-box${collapsed ? ' collapsed' : ''}`}
               onPointerMove={(e) => {
                 if (e.pointerType !== 'mouse') return;
                 const r = e.currentTarget.getBoundingClientRect();
                 e.currentTarget.style.setProperty('--lg-mx', `${e.clientX - r.left}px`);
                 e.currentTarget.style.setProperty('--lg-my', `${e.clientY - r.top}px`);
+              }}
+              onPointerDownCapture={(e) => {
+                if (e.pointerType === 'mouse') return;
+                if (boxPress.current !== null) globalThis.clearTimeout(boxPress.current);
+                boxPress.current = globalThis.setTimeout(endBoxPress, 1500) as unknown as number;
+              }}
+              onClickCapture={() => {
+                if (boxPress.current !== null) globalThis.setTimeout(endBoxPress, 0);
+              }}
+              onFocus={() => {
+                leaving.current?.();
+                leaving.current = null;
+                setFocused(true);
+              }}
+              onBlur={(e) => {
+                if (!ownsTarget(e.relatedTarget) && boxPress.current === null) leave();
               }}
             >
               <span className="composer-sheen" aria-hidden="true" />
@@ -1195,10 +1452,11 @@ export function StewardConversation({
                 {canLookupSessions ? (
                   <button
                     type="button"
-                    className="steward-mention-btn tool-btn"
+                    className={`steward-mention-btn tool-btn${collapsed ? ' icon-only' : ''}`}
                     disabled={busy || messages === null}
                     aria-expanded={mentionActive}
                     aria-label={t('loopx.stewardMentionTitle')}
+                    title={t('loopx.stewardMentionTitle')}
                     onClick={() => {
                       if (mentionActive) {
                         setMentionRange(null);
@@ -1206,11 +1464,12 @@ export function StewardConversation({
                       } else {
                         setPickerQuery('');
                         setPickerOpen(true);
+                        setFocused(true);
                       }
                     }}
                   >
                     <span className="steward-mention-at" aria-hidden="true">@</span>
-                    <span>{t('loopx.stewardMentionButton')}</span>
+                    {!collapsed ? <span className="steward-mention-label">{t('loopx.stewardMentionButton')}</span> : null}
                   </button>
                 ) : null}
                 <div className="spacer" />
@@ -1240,6 +1499,7 @@ function parseUnavailableEndpoint(cause: ManagerError): { agentId: string; reaso
 
 function defaultAgentLabel(agentId: string): string {
   if (agentId === 'codex') return 'Codex';
+  if (agentId === 'antigravity') return 'Antigravity';
   if (agentId === 'claude-code') return 'Claude Code';
   if (agentId === 'kiro-cli') return 'Kiro CLI';
   return agentId;

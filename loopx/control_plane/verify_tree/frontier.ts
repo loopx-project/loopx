@@ -7,11 +7,13 @@ import {
   VERIFY_TREE_AUTHORITY_MODES,
   VERIFY_TREE_FRONTIER_SCHEMA_VERSION,
   VERIFY_TREE_GUIDANCE_TRIGGERS,
+  verifyTreeCheckNodes,
   type DomainVerifyTreePack,
   type ExternalPackBindingResult,
   type ExternalPackFrontierHealth,
   type IncidentVerifyTreeObligation,
   type VerifyTreeAuthorityMode,
+  type VerifyTreeCheckNode,
   type VerifyTreeFrontierItem,
   type VerifyTreeFrontierSnapshot,
   type VerifyTreeGuidanceTrigger,
@@ -103,15 +105,11 @@ function normalizeMaxItems(value: unknown): number {
   return value;
 }
 
-function buildMaturityById(
-  pack: DomainVerifyTreePack,
-): ReadonlyMap<string, VerifyTreeMaturity> {
-  const map = new Map<string, VerifyTreeMaturity>();
-  for (const inv of pack.systemInvariants) map.set(inv.id, inv.maturity);
-  for (const sub of pack.subsystemBranches) map.set(sub.id, sub.maturity);
-  for (const journey of pack.journeys) map.set(journey.id, journey.maturity);
-  for (const bench of pack.benchmarks) map.set(bench.id, bench.maturity);
-  return map;
+function behaviorPrerequisites(node: VerifyTreeCheckNode): readonly string[] {
+  return node.kind === "system_invariant" ? [] : [
+    ...node.requiresSystemInvariants,
+    ...(node.efficiencyGate?.hardPrerequisiteIds ?? []),
+  ];
 }
 
 function countSystemInvariantDependents(
@@ -129,16 +127,22 @@ function countSystemInvariantDependents(
 }
 
 function findUnqualifiedPrerequisites(
-  prerequisiteIds: readonly string[],
-  maturityById: ReadonlyMap<string, VerifyTreeMaturity>,
+  node: VerifyTreeCheckNode,
+  nodesById: ReadonlyMap<string, VerifyTreeCheckNode>,
 ): readonly string[] {
-  const seen = new Set<string>();
+  const seen = new Set([node.id]);
+  const pending = [...behaviorPrerequisites(node)];
   const blocking: string[] = [];
-  for (const id of prerequisiteIds) {
+  for (let index = 0; index < pending.length; index += 1) {
+    const id = pending[index]!;
     if (seen.has(id)) continue;
     seen.add(id);
-    if (maturityById.get(id) !== "qualified_on_main") {
+    const prerequisite = nodesById.get(id);
+    if (prerequisite?.maturity !== "qualified_on_main") {
       blocking.push(id);
+    } else {
+      // A node can retain its own qualification while an earlier gate regresses.
+      pending.push(...behaviorPrerequisites(prerequisite));
     }
   }
   return blocking;
@@ -211,7 +215,7 @@ export function projectVerifyTreeFrontier(
   const trigger = normalizeTrigger(options.trigger);
   const maxItems = normalizeMaxItems(options.maxItems);
 
-  const maturityById = buildMaturityById(pack);
+  const nodesById = new Map(verifyTreeCheckNodes(pack).map(node => [node.id, node]));
   const dependentCounts = countSystemInvariantDependents(pack);
   const candidates: VerifyTreeFrontierItem[] = [];
 
@@ -233,10 +237,7 @@ export function projectVerifyTreeFrontier(
 
   for (const sub of pack.subsystemBranches) {
     if (sub.maturity === "qualified_on_main") continue;
-    const blocking = findUnqualifiedPrerequisites(
-      [...sub.requiresSystemInvariants, ...(sub.efficiencyGate?.hardPrerequisiteIds ?? [])],
-      maturityById,
-    );
+    const blocking = findUnqualifiedPrerequisites(sub, nodesById);
     const unblocked = blocking.length === 0;
     candidates.push({
       node_id: sub.id,
@@ -254,10 +255,7 @@ export function projectVerifyTreeFrontier(
 
   for (const journey of pack.journeys) {
     if (journey.maturity === "qualified_on_main") continue;
-    const blocking = findUnqualifiedPrerequisites(
-      [...journey.requiresSystemInvariants, ...(journey.efficiencyGate?.hardPrerequisiteIds ?? [])],
-      maturityById,
-    );
+    const blocking = findUnqualifiedPrerequisites(journey, nodesById);
     const unblocked = blocking.length === 0;
     candidates.push({
       node_id: journey.id,
@@ -275,10 +273,7 @@ export function projectVerifyTreeFrontier(
 
   for (const bench of pack.benchmarks) {
     if (bench.maturity === "qualified_on_main") continue;
-    const blocking = findUnqualifiedPrerequisites(
-      [...bench.requiresSystemInvariants, ...bench.efficiencyGate.hardPrerequisiteIds],
-      maturityById,
-    );
+    const blocking = findUnqualifiedPrerequisites(bench, nodesById);
     const unblocked = blocking.length === 0;
     candidates.push({
       node_id: bench.id,

@@ -84,7 +84,7 @@ fn real_private_runtime_serves_and_rejects_stale_identity() {
             );
         }
         let status: serde_json::Value = serde_json::from_str(&response_body(
-            endpoints.port(ServiceKind::Status),
+            endpoints.port(ServiceKind::Chat),
             "/status.json",
         ))
         .unwrap();

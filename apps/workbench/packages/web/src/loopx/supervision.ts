@@ -791,7 +791,7 @@ export async function executeLoopSupervision({
     typeof api.stewardSetLoopSupervision === 'function' &&
     (eligibleTasks.length === 0 || eligibleGrantMap.size > 0)
   ) {
-    await api.stewardSetLoopSupervision({ goalId, parentThreadId, enabled: true });
+    await api.stewardSetLoopSupervision({ goalId, parentThreadId, enabled: true, source });
   }
 
   return {
@@ -824,8 +824,10 @@ export interface LoopMatterState {
   activeGrantsByTaskId: ReadonlyMap<string, StewardSupervisionGrant>;
   /** True if any task owned by this loop still has an active grant that can be revoked. */
   hasAnyLoopGrant: boolean;
-  /** Per-loop browser-scoped standing intent armed by explicit user action (bridges subsequent tasks while this loop is open/reopened). */
+  /** Per-loop standing supervision intent (server-persisted in SQLite, mirrored in localStorage while loading). */
   standingIntent: LoopStandingSupervisionIntent | null;
+  /** Optional pause fence reason when automatic supervision for this loop is paused (e.g. `auth_expired`, `usage_limit`, `owner_revoked_in_loop`). */
+  loopSupervisionPausedReason?: string | null;
   eligibleTaskCount: number;
   /** Per-task supervision events filtered strictly to task IDs owned by this loop (latest 3 for compact card). */
   loopRecentEvents: StewardSupervisionEventRecord[];
@@ -926,6 +928,27 @@ export function useLoopMatterState(params: {
     ]).then(([nextSurface, nextTasks, nextSup, nextGrants]) => {
       if (ctrl.signal.aborted || scopeRef.current !== expectedScope) return;
       if (nextSup) setSupervisionStatus(nextSup);
+      if (nextSurface && Object.prototype.hasOwnProperty.call(nextSurface, 'loopStandingSupervision')) {
+        const serverIntent: LoopStandingSupervisionIntent | null = nextSurface.loopStandingSupervision
+          ? {
+              armedAt: nextSurface.loopStandingSupervision.armedAt,
+              source: nextSurface.loopStandingSupervision.source === 'chat_input' ? 'chat_input' : 'top_bar',
+            }
+          : null;
+        if (serverIntent) writeLoopStandingIntent(expectedScope, serverIntent);
+        else clearLoopStandingIntent(expectedScope);
+        setStandingIntentByScope((prev) => {
+          const prevIntent = prev[expectedScope];
+          if (
+            prevIntent?.armedAt === serverIntent?.armedAt &&
+            prevIntent?.source === serverIntent?.source &&
+            expectedScope in prev
+          ) {
+            return prev;
+          }
+          return { ...prev, [expectedScope]: serverIntent };
+        });
+      }
       setSnapshot((prev) => {
         const same = prev.scopeKey === expectedScope;
         return {
@@ -953,6 +976,7 @@ export function useLoopMatterState(params: {
     ? supervisionStatus.enabled === true
     : surface?.supervisionEnabled === true;
   const loopSupervisionPaused = surface?.loopSupervisionPaused === true;
+  const loopSupervisionPausedReason = loopSupervisionPaused ? (surface?.loopSupervisionPausedReason ?? null) : null;
 
   // Bridge newly spawned tasks in THIS loop when a per-loop standing intent is armed while this loop is open/reopened.
   useEffect(() => {
@@ -1254,6 +1278,7 @@ export function useLoopMatterState(params: {
     activeGrantsByTaskId,
     hasAnyLoopGrant,
     standingIntent,
+    loopSupervisionPausedReason,
     eligibleTaskCount,
     loopRecentEvents,
     loopTimelineEvents,

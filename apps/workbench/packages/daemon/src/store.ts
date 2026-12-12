@@ -1025,14 +1025,19 @@ export class Store {
   }
   deleteTeam(id: string): void { this.db.prepare('DELETE FROM teams WHERE id = ?').run(id); }
 
+  private feishuTablesReady = false;
   /**
    * Feishu message -> thread. Both the owner's messages and the bot's replies are kept, so replying
    * to either one carries on the same thread. The table is created on first use.
    */
   private feishuTables(): void {
-    this.db.exec('CREATE TABLE IF NOT EXISTS feishu_links (message_id TEXT PRIMARY KEY, chat_id TEXT, thread_id TEXT NOT NULL, at INTEGER NOT NULL)');
+    if (this.feishuTablesReady) return;
+    this.db.exec('CREATE TABLE IF NOT EXISTS feishu_links (message_id TEXT PRIMARY KEY, chat_id TEXT, thread_id TEXT NOT NULL, at INTEGER NOT NULL, recipient TEXT)');
+    const columns = this.db.prepare('PRAGMA table_info(feishu_links)').all();
+    if (!columns.some(column => column.name === 'recipient')) this.db.exec('ALTER TABLE feishu_links ADD COLUMN recipient TEXT');
     this.db.exec('CREATE INDEX IF NOT EXISTS feishu_links_thread ON feishu_links (thread_id, at)');
     this.db.exec('CREATE TABLE IF NOT EXISTS feishu_seen (message_id TEXT PRIMARY KEY, at INTEGER NOT NULL)');
+    this.feishuTablesReady = true;
   }
   /** True the first time a message id is seen; Feishu redelivers events, and each message is handled once. */
   feishuSeen(messageId: string): boolean {
@@ -1041,9 +1046,14 @@ export class Store {
     this.db.prepare('DELETE FROM feishu_seen WHERE at < ?').run(now - 7 * 86_400_000);
     return this.db.prepare('INSERT OR IGNORE INTO feishu_seen (message_id, at) VALUES (?, ?)').run(messageId, now).changes > 0;
   }
-  feishuLink(messageId: string, chatId: string | null, threadId: string): void {
+  feishuLink(messageId: string, chatId: string | null, threadId: string, recipient: string | null = null): void {
     this.feishuTables();
-    this.db.prepare('INSERT OR REPLACE INTO feishu_links (message_id, chat_id, thread_id, at) VALUES (?, ?, ?, ?)').run(messageId, chatId, threadId, Date.now());
+    this.db.prepare('INSERT OR REPLACE INTO feishu_links (message_id, chat_id, thread_id, at, recipient) VALUES (?, ?, ?, ?, ?)').run(messageId, chatId, threadId, Date.now(), recipient);
+  }
+  feishuRecipientOf(messageId: string): string | null {
+    this.feishuTables();
+    const row = this.db.prepare('SELECT recipient FROM feishu_links WHERE message_id = ?').get(messageId);
+    return typeof row?.recipient === 'string' ? row.recipient : null;
   }
   feishuThreadOf(messageId: string): string | null {
     this.feishuTables();
@@ -1061,6 +1071,10 @@ export class Store {
   }
   saveHubSetting(key: string, value: unknown): void {
     this.db.prepare('INSERT INTO hub_settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value').run(key, JSON.stringify(value));
+  }
+
+  deleteHubSetting(key: string): void {
+    this.db.prepare('DELETE FROM hub_settings WHERE key = ?').run(key);
   }
 
   coordinationRecords(): Array<{ id: string; data: string }> {
@@ -1933,12 +1947,19 @@ export class Store {
     this.db.prepare('UPDATE threads SET writing = ? WHERE id = ?').run(writing ? JSON.stringify(writing) : null, id);
   }
 
-  /** The events of one turn, oldest first. */
-  listTurnEvents(threadId: string, turnId: string): StoredEvent[] {
+  /** The events of one turn, oldest first. Callers with the authoritative start can seek to it. */
+  listTurnEvents(threadId: string, turnId: string, startSeq = -Infinity): StoredEvent[] {
     const rows = this.db
-      .prepare('SELECT * FROM events WHERE thread_id = ? AND turn_id = ? ORDER BY seq ASC')
-      .all(threadId, turnId) as unknown as EventRow[];
+      .prepare('SELECT * FROM events WHERE thread_id = ? AND turn_id = ? AND seq >= ? ORDER BY seq ASC')
+      .all(threadId, turnId, startSeq) as unknown as EventRow[];
     return rows.map(toEvent);
+  }
+
+  latestStartedTurn(threadId: string): { turnId: string; seq: number } | null {
+    const row = this.db.prepare(
+      "SELECT turn_id, seq FROM events WHERE thread_id=? AND type='turn.started' AND turn_id IS NOT NULL ORDER BY seq DESC LIMIT 1",
+    ).get(threadId) as { turn_id: string; seq: number } | undefined;
+    return row ? { turnId: row.turn_id, seq: row.seq } : null;
   }
 
   /** Bounded conversation context for a voice coordinator; never reads tool payloads. */

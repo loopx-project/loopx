@@ -1,0 +1,755 @@
+from unittest.mock import Mock
+
+from loopx.capabilities.native_chat import managed_goal_continuation as continuation
+from loopx.capabilities.native_chat.steward_monitor_turns import advancement_turn_id
+
+
+def test_progress_admission_uses_the_session_executor_not_the_goal_agent(monkeypatch, tmp_path):
+    # Pre-import modules that bind collect_status / build_live_quota_should_run_decision at import time.
+    import loopx.cli_commands.turn_decision  # noqa: F401
+    from loopx.control_plane.quota import live_decision
+    from loopx.control_plane.scheduler import execution_context
+
+    monkeypatch.setattr(continuation, "native_goal_source", lambda *_: (tmp_path / "registry.json", tmp_path))
+    monkeypatch.setattr("loopx.status.collect_status", lambda **_: {})
+    monkeypatch.setattr(live_decision, "build_live_quota_should_run_decision", lambda _, **facts: facts)
+    actor = {"goal_id": "goal", "agent_id": "writer", "session_id": "original"}
+    for endpoint, adapter, host in [
+        ("codex", "codex_app_server", "codex-app-server"),
+        ("pi", "oar_runtime", "oar"), ("opencode", "oar_runtime", "oar"),
+        ("agy-cli", "oar_runtime", "oar"), ("ark-managed-agent", "ark_managed_agent", "ark-managed-agent"),
+    ]:
+        session = {"agent_id": endpoint, "executor_endpoint_id": endpoint, "adapter_kind": adapter}
+        facts = continuation._bound_continuation_decision(Mock(), actor=actor, session=session,
+            todo_id="original", turn_instance_id="next", allowed_reply_routes=())
+        assert facts["scheduler_execution_context"] == execution_context.scheduler_execution_context_for_turn(
+            host=host, execution_mode="isolated-headless")
+
+
+def test_idle_employee_advances_independent_admitted_todo_when_selected_retained(monkeypatch):
+    actor = {"schema_version": "loopx_managed_session_actor_v0", "goal_id": "example", "agent_id": "worker", "session_id": "original"}
+    primary = {"todo_id": "first", "claimed_by": "worker", "task_class": "advancement_task",
+               "status": "open", "priority": "P0", "updated_at": "2030-01-01"}
+    independent = {**primary, "todo_id": "second", "priority": "P1"}
+    default_guard = {"should_run": True, "effective_action": "normal_run", "selected_todo": primary}
+    seen_projectors = []
+    seen_argvs = []
+
+    def fake_native_command(_controller, argv, **kwargs):
+        seen_projectors.append(kwargs.get("operator_inbox_urgency_projector"))
+        seen_argvs.append(list(argv))
+        assert "--todo-id" not in argv, "dry-run quota guard must never pass --todo-id"
+        return default_guard
+
+    monkeypatch.setattr(continuation, "native_command", fake_native_command)
+    service, monitor = Mock(), Mock()
+    service.controller.registry_path = None
+    service.store.load_session.return_value = {"continue_goal": True, "continuation_reply_route": None}
+    monitor.todos.return_value = [primary, {**primary, "claimed_by": "peer", "todo_id": "foreign"},
+                                 {**primary, "task_class": "continuous_monitor"}, independent]
+    recorded = {"managed." + advancement_turn_id(primary)}
+    service.store.turn_for_client.side_effect = lambda sid, key: {} if key in recorded else None
+    service.submit.return_value = ({"turn_id": "result"}, True)
+    # Default guard still selects `first` (already attempted at its current revision),
+    # so continuation advances independent `second` once without ever re-submitting `first`
+    # or issuing an invalid `--dry-run --todo-id` guard call.
+    assert continuation.advance_idle_session(service, monitor, actor) == {"turn_id": "result"}
+    assert callable(seen_projectors[0])
+    assert len(seen_argvs) == 1
+    key = advancement_turn_id(independent)
+    service.submit.assert_called_once_with("original", agent_id="worker", operation_id=key,
+                                          todo_id="second", _automatic=True)
+    # Once `second` also has a retained attempt at its current revision, neither Todo re-runs.
+    recorded.add("managed." + key)
+    assert continuation.advance_idle_session(service, monitor, actor) is None
+    assert service.submit.call_count == 1
+    # Non-normal default guard action still blocks advancement.
+    default_guard.update(effective_action="unsettled_host_turn_recovery")
+    recorded.clear()
+    assert continuation.advance_idle_session(service, monitor, actor) is None
+    assert service.submit.call_count == 1
+
+
+def test_idle_employee_skips_blocked_or_dependent_fallback_todos(monkeypatch):
+    actor = {"schema_version": "loopx_managed_session_actor_v0", "goal_id": "example", "agent_id": "worker", "session_id": "original"}
+    primary = {"todo_id": "first", "claimed_by": "worker", "task_class": "advancement_task",
+               "status": "open", "priority": "P0", "updated_at": "2030-01-01"}
+    summary_blocked = {**primary, "todo_id": "second", "priority": "P1"}
+    dep_blocked = {**primary, "todo_id": "third", "priority": "P1", "depends_on": ["first"]}
+
+    def fake_native_command(_controller, argv, **_kwargs):
+        assert "--todo-id" not in argv
+        return {
+            "should_run": True,
+            "effective_action": "normal_run",
+            "selected_todo": primary,
+            "agent_todo_summary": {
+                "resume_blocked_items": [{"todo_id": "second"}],
+            },
+        }
+
+    monkeypatch.setattr(continuation, "native_command", fake_native_command)
+    service, monitor = Mock(), Mock()
+    service.controller.registry_path = None
+    service.store.load_session.return_value = {"continue_goal": True, "continuation_reply_route": None}
+    monitor.todos.return_value = [primary, summary_blocked, dep_blocked]
+    recorded = {"managed." + advancement_turn_id(primary)}
+    service.store.turn_for_client.side_effect = lambda sid, key: {} if key in recorded else None
+
+    assert continuation.advance_idle_session(service, monitor, actor) is None
+    service.submit.assert_not_called()
+
+
+def test_replan_is_bound_to_its_original_obligation(monkeypatch):
+    guard = {"should_run": True, "effective_action": "autonomous_replan_required",
+             "replan_action_packet": {"obligation_id": "revision-one"}}
+    monkeypatch.setattr(continuation, "native_command", lambda *args, **kwargs: guard)
+    service = Mock()
+    service.controller.registry_path = None
+    service.store.load_session.return_value = {"continue_goal": True, "continuation_reply_route": None}
+    service.store.turn_for_client.return_value = None
+    service.submit.return_value = ({"turn_id": "governance"}, True)
+    actor = {"schema_version": "loopx_managed_session_actor_v0", "goal_id": "example", "agent_id": "employee", "session_id": "original"}
+    assert continuation.advance_idle_session(service, Mock(), actor) == {"turn_id": "governance"}
+    assert "todo_id" not in service.submit.call_args.kwargs
+    service.store.turn_for_client.return_value = {"status": "completed"}
+    assert continuation.advance_idle_session(service, Mock(), actor) is None
+    assert service.submit.call_count == 1
+
+
+def test_reply_due_delivers_idle_mention_or_falls_back_when_already_delivered(monkeypatch):
+    from loopx.extensions.lark import managed_inbox_steering
+
+    actor = {"schema_version": "loopx_managed_session_actor_v0", "goal_id": "example", "agent_id": "worker", "session_id": "original"}
+    todo = {"todo_id": "todo_goal", "claimed_by": "worker", "task_class": "advancement_task",
+            "status": "open", "priority": "P0", "updated_at": "2030-01-01"}
+    guards = iter([
+        {"should_run": True, "effective_action": "lark_inbox_reply_due"},
+        {"should_run": True, "effective_action": "lark_inbox_reply_due"},
+        {"should_run": True, "effective_action": "normal_run", "selected_todo": todo},
+    ])
+    monkeypatch.setattr(continuation, "native_command", lambda *args, **kwargs: next(guards))
+    deliveries = iter([{"turn_id": "mention-turn", "origin": "lark"}, None])
+    monkeypatch.setattr(managed_inbox_steering, "deliver_idle_mention", lambda service, act, route: next(deliveries))
+
+    service, monitor = Mock(), Mock()
+    service.controller.registry_path = None
+    service.store.load_session.return_value = {"continue_goal": True, "continuation_reply_route": "group_a"}
+    service.store.turn_for_client.return_value = None
+    monitor.todos.return_value = [todo]
+    service.submit.return_value = ({"turn_id": "goal-turn"}, True)
+
+    assert continuation.advance_idle_session(service, monitor, actor) == {"turn_id": "mention-turn", "origin": "lark"}
+    service.submit.assert_not_called()
+
+    # When every enrolled-route mention was already delivered once, fall back to Goal work.
+    assert continuation.advance_idle_session(service, monitor, actor) == {"turn_id": "goal-turn"}
+    service.submit.assert_called_once_with(
+        "original",
+        agent_id="worker",
+        operation_id=advancement_turn_id(todo),
+        todo_id="todo_goal",
+        _automatic=True,
+    )
+
+
+from tests.test_native_steward_private import steward as steward  # noqa: E402, F401
+
+
+def test_real_quota_advances_independent_todo_when_selected_todo_retained(
+    steward, tmp_path, monkeypatch
+):
+    """Real quota should-run (unmocked native_command) advances independent Todo #2 without QUOTA_VALIDATION_FAILED."""
+    from loopx.capabilities.native_chat.steward_monitor import StewardMonitor
+    from tests.test_native_steward_turn_host import cli, managed_fixture
+
+    service, session, actor, todo1_id, _observation, _capture = managed_fixture(
+        steward, tmp_path, monkeypatch, provider="sqlite", validator=False
+    )
+    _store, runtime, *_ = steward
+    # Add an independent open Todo #2 (P1), a blocked Todo #3 (P0), and a future-deferred Todo #4 (P0).
+    todo2_id = cli(
+        runtime,
+        "todo",
+        "add",
+        "--goal-id",
+        actor["goal_id"],
+        "--role",
+        "agent",
+        "--claimed-by",
+        actor["agent_id"],
+        "--priority",
+        "P1",
+        "--text",
+        "Independent follow-up task two.",
+        "--execute",
+    )["todo_id"]
+    todo3_id = cli(
+        runtime,
+        "todo",
+        "add",
+        "--goal-id",
+        actor["goal_id"],
+        "--role",
+        "agent",
+        "--claimed-by",
+        actor["agent_id"],
+        "--priority",
+        "P0",
+        "--status",
+        "blocked",
+        "--reason",
+        "Waiting on external review signoff.",
+        "--text",
+        "Blocked task three must never be submitted.",
+        "--execute",
+    )["todo_id"]
+    todo4_id = cli(
+        runtime,
+        "todo",
+        "add",
+        "--goal-id",
+        actor["goal_id"],
+        "--role",
+        "agent",
+        "--claimed-by",
+        actor["agent_id"],
+        "--priority",
+        "P0",
+        "--status",
+        "deferred",
+        "--resume-when",
+        "resume_at:2099-01-01T00:00:00+00:00",
+        "--reason",
+        "Deferred until future schedule window.",
+        "--text",
+        "Future-deferred task four must never be submitted.",
+        "--execute",
+    )["todo_id"]
+    service.store.update_session(session["session_id"], continue_goal=True)
+    employee_actor = {
+        **actor,
+        "schema_version": "loopx_managed_session_actor_v0",
+        "session_id": session["session_id"],
+    }
+    monitor = StewardMonitor(runtime)
+    todos_by_id = {row["todo_id"]: row for row in monitor.todos(employee_actor)}
+    assert {todo1_id, todo2_id, todo3_id, todo4_id}.issubset(todos_by_id)
+    # Mark any pre-existing open Todos other than todo1_id/todo2_id as done so the test
+    # isolates exactly {todo1_id (retained), todo2_id (independent), todo3_id (blocked), todo4_id (deferred)}.
+    for tid, row in todos_by_id.items():
+        if tid not in {todo1_id, todo2_id, todo3_id, todo4_id} and row.get("status") == "open":
+            cli(runtime, "todo", "done", "--goal-id", actor["goal_id"], "--todo-id", tid, "--execute")
+
+    # Record a retained completed wait attempt for Todo #1 at its current updated_at.
+    todo1_op = advancement_turn_id(todos_by_id[todo1_id])
+    service.store.accept_managed_turn(
+        session["session_id"],
+        client_turn_id="managed." + todo1_op,
+        message="Prior retained attempt on Todo #1.",
+        display_message="Prior retained attempt on Todo #1.",
+        origin="native_loopx",
+        loopx_execution=True,
+        loopx_request={"actor": employee_actor, "todo_id": todo1_id},
+    )
+    prior_turn = service.store.turn_for_client(session["session_id"], "managed." + todo1_op)
+    assert prior_turn is not None
+    service.store.update_turn(session["session_id"], prior_turn["turn_id"], status="completed")
+    service.store.update_session(session["session_id"], active_turn_id=None)
+
+    submitted: list[dict[str, object]] = []
+
+    def recording_submit(session_id, *, agent_id, operation_id, todo_id=None, _automatic=False):
+        submitted.append(
+            {
+                "session_id": session_id,
+                "agent_id": agent_id,
+                "operation_id": operation_id,
+                "todo_id": todo_id,
+                "_automatic": _automatic,
+            }
+        )
+        # Record the submitted turn as retained so the next idle tick observes it.
+        accepted = service.store.accept_managed_turn(
+            session_id,
+            client_turn_id="managed." + operation_id,
+            message="Recorded automatic submission.",
+            display_message="Recorded automatic submission.",
+            origin="native_loopx",
+            loopx_execution=True,
+            loopx_request={"actor": employee_actor, "todo_id": todo_id},
+        )
+        service.store.update_turn(session_id, accepted.turn["turn_id"], status="completed")
+        service.store.update_session(session_id, active_turn_id=None)
+        return accepted.turn, accepted.created
+
+    monkeypatch.setattr(service, "submit", recording_submit)
+
+    # Real unmocked `quota should-run --dry-run` selects Todo #1 (retained), skips
+    # blocked Todo #3 and future-deferred Todo #4, and submits independent Todo #2 exactly once!
+    first_result = continuation.advance_idle_session(service, monitor, employee_actor)
+    assert first_result is not None
+    assert [row["todo_id"] for row in submitted] == [todo2_id]
+    assert submitted[0]["operation_id"] == advancement_turn_id(todos_by_id[todo2_id])
+
+    # Next idle tick: both Todo #1 and Todo #2 have retained attempts and Todo #3/#4 remain
+    # blocked/deferred -> returns None with zero extra submits.
+    second_result = continuation.advance_idle_session(service, monitor, employee_actor)
+    assert second_result is None
+    assert len(submitted) == 1
+
+
+def test_acquire_steward_task_lease_recovers_from_historical_identity_mismatch(monkeypatch):
+    import pytest
+
+    from loopx.capabilities.native_chat import steward_commands
+
+    acquire_keys: list[str] = []
+
+    def fake_native_command(_controller, argv, **_kwargs):
+        if argv[:2] == ["task-lease", "inspect"]:
+            return {
+                "ok": True,
+                "active": False,
+                "lease": {
+                    "version": 14,
+                    "idempotency_key": "managed-session.other-turn-in-between",
+                    "owner": "worker",
+                },
+            }
+        assert argv[:2] == ["task-lease", "acquire"]
+        key = argv[argv.index("--idempotency-key") + 1]
+        acquire_keys.append(key)
+        if key == "managed-session.advancement.abc":
+            raise steward_commands.NativeStewardCommandError(
+                {
+                    "ok": False,
+                    "error_code": "coordination_operation_identity_mismatch",
+                    "error": "operation id already names a different coordination request",
+                }
+            )
+        return {"ok": True, "lease": {"version": 15, "idempotency_key": key, "owner": "worker"}}
+
+    monkeypatch.setattr(steward_commands, "native_command", fake_native_command)
+    request = {
+        "actor": {"goal_id": "g1", "agent_id": "worker"},
+        "todo_id": "todo_1",
+        "turn_instance_id": "managed-session.advancement.abc",
+    }
+    lease = steward_commands.acquire_steward_task_lease(
+        Mock(),
+        request,
+        "turn-99",
+        recovery=False,
+        admission_retry=False,
+        claim_args=None,
+    )
+    assert acquire_keys == [
+        "managed-session.advancement.abc",
+        "managed-session.advancement.abc.admission-retry.turn-99",
+    ]
+    assert lease["version"] == 15
+
+    active_keys: list[str] = []
+
+    def fake_active_command(_controller, argv, **_kwargs):
+        if argv[:2] == ["task-lease", "inspect"]:
+            return {"ok": True, "active": True, "lease": {"version": 15, "idempotency_key": "other", "owner": "peer"}}
+        active_keys.append(argv[argv.index("--idempotency-key") + 1])
+        raise steward_commands.NativeStewardCommandError(
+            {"ok": False, "error_code": "coordination_operation_identity_mismatch", "error": "mismatch"}
+        )
+
+    monkeypatch.setattr(steward_commands, "native_command", fake_active_command)
+    with pytest.raises(steward_commands.NativeStewardCommandError):
+        steward_commands.acquire_steward_task_lease(
+            Mock(),
+            request,
+            "turn-100",
+            recovery=False,
+            admission_retry=False,
+            claim_args=None,
+        )
+    assert active_keys == ["managed-session.advancement.abc"]
+
+
+def _qualified_progress_execution(
+    *,
+    goal_id: str = "g1",
+    agent_id: str = "worker",
+    todo_id: str = "todo_1",
+    turn_key: str = "sha256:" + "a" * 64,
+    effect_id: str = "eff_1",
+    result_kind: str = "validated_progress",
+    replayed: bool = False,
+    include_settlement: bool = True,
+    scheduler_completed: bool = True,
+) -> dict[str, object]:
+    effects = (
+        {"host_invoked": False, "state_written": False, "quota_spent": False}
+        if replayed
+        else {"host_invoked": True, "state_written": True, "quota_spent": True}
+    )
+    payload: dict[str, object] = {
+        "schema_version": "loopx_turn_execution_v0",
+        "status": "committed",
+        "result_kind": result_kind,
+        "dry_run": False,
+        "replayed": replayed,
+        "quota_slot_spend_count": 1,
+        "effects": effects,
+        "scheduler": {"completed": scheduler_completed},
+        "receipt": {
+            "schema_version": "loopx_turn_receipt_validation_v0",
+            "ok": True,
+            "status": "committed",
+            "result_kind": result_kind,
+            "turn_key": turn_key,
+            "settlement_effect_id": effect_id,
+            "lineage": {
+                "goal_id": goal_id,
+                "agent_id": agent_id,
+                "todo_id": todo_id,
+            },
+        },
+    }
+    if include_settlement:
+        payload["settlement_result"] = {
+            "ok": True,
+            "receipts": [
+                {"step_kind": "validation", "effect_id": effect_id, "status": "committed"},
+                {"step_kind": "durable_writeback", "effect_id": effect_id, "status": "committed"},
+                {"step_kind": "quota_spend", "effect_id": effect_id, "status": "committed"},
+            ]
+        }
+    return payload
+
+
+def test_managed_continuation_delegates_validated_progress_chain_to_loop_controller():
+    from loopx.capabilities.native_chat.steward_monitor_turns import advancement_turn_id
+    from loopx.capabilities.native_chat.steward_turn_common import native_steward_client_id
+    from loopx.control_plane.turn_driver.loop_controller import (
+        resolve_validated_progress_continuation_step,
+    )
+
+    actor = {"goal_id": "g1", "agent_id": "worker", "session_id": "s1"}
+    todo = {"todo_id": "todo_1", "updated_at": "2026-01-01T00:00:00Z"}
+    base = advancement_turn_id(todo)
+    turns: dict[str, dict[str, object]] = {}
+
+    class _Store:
+        def turn_for_client(self, _sid, client_id):
+            return turns.get(client_id)
+
+    store = _Store()
+
+    # Initial attempt before any recorded Turn uses base operation id.
+    assert continuation._resolve_managed_advancement_operation_id(store, actor, todo, max_turns=3) == base
+
+    # After a TS-qualified committed validated_progress Turn, advances to .progress.1.
+    turns[native_steward_client_id(actor, base)] = {
+        "status": "completed",
+        "response": {"native_loopx": _qualified_progress_execution(turn_key="sha256:" + "1" * 64, effect_id="eff_1")},
+    }
+    assert continuation._resolve_managed_advancement_operation_id(store, actor, todo, max_turns=3) == f"{base}.progress.1"
+
+    # Replay-settled committed validated_progress Turn is also qualified by loop_controller.ts.
+    turns[native_steward_client_id(actor, f"{base}.progress.1")] = {
+        "status": "completed",
+        "response": {
+            "native_loopx": _qualified_progress_execution(
+                turn_key="sha256:" + "2" * 64, effect_id="eff_2", replayed=True
+            )
+        },
+    }
+    assert continuation._resolve_managed_advancement_operation_id(store, actor, todo, max_turns=3) == f"{base}.progress.2"
+
+    # Reaching bounded max_turns stops cleanly (fail-closed).
+    turns[native_steward_client_id(actor, f"{base}.progress.2")] = {
+        "status": "completed",
+        "response": {"native_loopx": _qualified_progress_execution(turn_key="sha256:" + "3" * 64, effect_id="eff_3")},
+    }
+    assert continuation._resolve_managed_advancement_operation_id(store, actor, todo, max_turns=3) is None
+
+    # Direct control-plane helper enforces TS qualifyExecution invariants (fail-closed).
+    lineage = {"goal_id": "g1", "agent_id": "worker", "todo_id": "todo_1"}
+    assert (
+        resolve_validated_progress_continuation_step(
+            prior_executions=[_qualified_progress_execution(include_settlement=False)],
+            lineage=lineage,
+            max_turns=3,
+        )
+        is None
+    )
+    assert (
+        resolve_validated_progress_continuation_step(
+            prior_executions=[_qualified_progress_execution(scheduler_completed=False)],
+            lineage=lineage,
+            max_turns=3,
+        )
+        is None
+    )
+    assert (
+        resolve_validated_progress_continuation_step(
+            prior_executions=[_qualified_progress_execution(todo_id="todo_other")],
+            lineage=lineage,
+            max_turns=3,
+        )
+        is None
+    )
+    assert (
+        resolve_validated_progress_continuation_step(
+            prior_executions=[_qualified_progress_execution(result_kind="wait")],
+            lineage=lineage,
+            max_turns=3,
+        )
+        is None
+    )
+
+    # Running turn in chain fails closed without launching a duplicate.
+    turns[native_steward_client_id(actor, f"{base}.progress.2")] = {"status": "running"}
+    assert continuation._resolve_managed_advancement_operation_id(store, actor, todo, max_turns=3) is None
+def test_task_lease_proof_allows_exact_generation_self_release_only_for_settled_todo(monkeypatch):
+    """Post-model lease check accepts exact-generation self-release when the Todo became blocked/done, and rejects drift or open drops."""
+    import pytest
+    from loopx.capabilities.native_chat import steward_commands
+    from loopx.capabilities.native_chat.steward_turn import StewardTurnHost
+
+    host = object.__new__(StewardTurnHost)
+    host.controller = object()
+    request = {
+        "actor": {"goal_id": "goal-1", "agent_id": "worker"},
+        "todo_id": "todo_1",
+    }
+    original_lease = {
+        "owner": "worker",
+        "idempotency_key": "managed-session.advancement.abc",
+        "lease_epoch": 3,
+        "version": 3,
+        "status": "active",
+    }
+
+    def _patch_native(observed_lease, todo_status):
+        def _fake(_ctl, argv, **_kw):
+            if argv[:2] == ["task-lease", "inspect"]:
+                return {"ok": True, "lease": observed_lease}
+            if argv[:2] == ["todo", "list"]:
+                return {"ok": True, "todo": {"todo_id": "todo_1", "status": todo_status}}
+            raise AssertionError(f"unexpected command: {argv}")
+        monkeypatch.setattr(steward_commands, "native_command", _fake)
+
+    # 1. Exact generation released after Todo transitioned to blocked or done -> accepted when flag enabled.
+    released_same = {**original_lease, "status": "released"}
+    for settled_status in ("blocked", "done", "deferred", "superseded"):
+        _patch_native(released_same, settled_status)
+        proof = host._task_lease_proof(request, original_lease, allow_settled_self_release=True)
+        assert proof == {
+            "task_lease_idempotency_key": "managed-session.advancement.abc",
+            "task_lease_expected_version": 3,
+        }
+
+    # 2. Default pre-model / report check (allow_settled_self_release=False) still rejects released lease.
+    _patch_native(released_same, "blocked")
+    with pytest.raises(ValueError, match="lease changed"):
+        host._task_lease_proof(request, original_lease)
+
+    # 3. Released lease while Todo is still open -> rejected even with allow_settled_self_release=True.
+    _patch_native(released_same, "open")
+    with pytest.raises(ValueError, match="lease changed"):
+        host._task_lease_proof(request, original_lease, allow_settled_self_release=True)
+
+    # 4. Different owner, epoch, version, or key -> always rejected.
+    for mutated in (
+        {**released_same, "owner": "peer-2"},
+        {**released_same, "lease_epoch": 4},
+        {**released_same, "version": 4},
+        {**released_same, "idempotency_key": "other-key"},
+    ):
+        _patch_native(mutated, "blocked")
+        with pytest.raises(ValueError, match="lease changed"):
+            host._task_lease_proof(request, original_lease, allow_settled_self_release=True)
+
+
+def test_resolve_validated_progress_continuation_resumes_retained_todo_after_settled_replan():
+    from loopx.control_plane.quota.turn_envelope import compose_turn_decision
+    from loopx.control_plane.turn_driver.loop_controller import (
+        resolve_validated_progress_continuation_step,
+    )
+
+    lineage = {"goal_id": "g1", "agent_id": "worker", "todo_id": "todo_1"}
+    progress_exec = _qualified_progress_execution(
+        turn_key="sha256:" + "1" * 64, effect_id="eff_1", result_kind="validated_progress",
+    )
+    settled_replan = _qualified_progress_execution(
+        turn_key="sha256:" + "2" * 64, effect_id="eff_2", result_kind="replan_required",
+    )
+    uncommitted_replan = _qualified_progress_execution(
+        turn_key="sha256:" + "3" * 64, effect_id="eff_3", result_kind="replan_required",
+    )
+    uncommitted_replan["status"] = "stopped"
+    uncommitted_replan["receipt"]["status"] = "stopped"
+
+    def _raw_decision(
+        *,
+        effective_action: str = "normal_run",
+        todo_id: str = "todo_1",
+        claimed_by: str = "worker",
+        decision: str = "run",
+        delivery_allowed: bool = True,
+        turn_binding_required: bool = False,
+    ) -> dict[str, object]:
+        return {
+            "ok": True,
+            "goal_id": "g1",
+            "agent_id": "worker",
+            "agent_identity": {"agent_id": "worker"},
+            "decision": decision,
+            "should_run": decision == "run",
+            "effective_action": effective_action,
+            "state": "eligible",
+            "recommended_action": "Advance.",
+            "selected_todo": {
+                "todo_id": todo_id,
+                "claimed_by": claimed_by,
+                "status": "open",
+                "task_class": "advancement_task",
+                "text": "Advance.",
+            },
+            "interaction_contract": {
+                "schema_version": "loopx_interaction_contract_v0",
+                "mode": effective_action,
+                "user_channel": {"action_required": False, "notify": "DONT_NOTIFY"},
+                "agent_channel": {
+                    "must_attempt": True,
+                    "delivery_allowed": delivery_allowed,
+                    "quiet_noop_allowed": False,
+                },
+                "cli_channel": {
+                    "spend_after_validation": True,
+                    "turn_binding_required": turn_binding_required,
+                },
+            },
+            "open_count": 0,
+            "action_required": False,
+        }
+
+    def _envelope(**kw: object) -> dict[str, object]:
+        return compose_turn_decision(_raw_decision(**kw))
+
+    # Committed replan_required resumes once canonical quota confirms normal_run for the same retained Todo.
+    live_raw = _raw_decision()
+    live_raw.pop("agent_id")
+    assert (
+        resolve_validated_progress_continuation_step(
+            prior_executions=[progress_exec, settled_replan],
+            lineage=lineage,
+            max_turns=3,
+            quota_decision=live_raw,
+        )
+        == 2
+    )
+    assert (
+        resolve_validated_progress_continuation_step(
+            prior_executions=[settled_replan],
+            lineage=lineage,
+            max_turns=3,
+            quota_decision=_envelope(),
+        )
+        == 1
+    )
+    # Without canonical quota confirmation, still fails closed.
+    assert (
+        resolve_validated_progress_continuation_step(
+            prior_executions=[progress_exec, settled_replan],
+            lineage=lineage,
+            max_turns=3,
+            quota_decision=None,
+        )
+        is None
+    )
+    # If replan is still open, fails closed.
+    assert (
+        resolve_validated_progress_continuation_step(
+            prior_executions=[progress_exec, settled_replan],
+            lineage=lineage,
+            max_turns=3,
+            quota_decision=_envelope(effective_action="autonomous_replan_required"),
+        )
+        is None
+    )
+    # If quota selected another Todo or another claim owner, fails closed.
+    assert (
+        resolve_validated_progress_continuation_step(
+            prior_executions=[progress_exec, settled_replan],
+            lineage=lineage,
+            max_turns=3,
+            quota_decision=_envelope(todo_id="todo_other"),
+        )
+        is None
+    )
+    assert (
+        resolve_validated_progress_continuation_step(
+            prior_executions=[progress_exec, settled_replan],
+            lineage=lineage,
+            max_turns=3,
+            quota_decision=_envelope(claimed_by="other_agent"),
+        )
+        is None
+    )
+    # Uncommitted replan_required fails closed.
+    assert (
+        resolve_validated_progress_continuation_step(
+            prior_executions=[progress_exec, uncommitted_replan],
+            lineage=lineage,
+            max_turns=3,
+            quota_decision=_envelope(),
+        )
+        is None
+    )
+    # Committed replan_required without durable settlement receipts fails closed in TS qualifyExecution.
+    unsettled_committed_replan = _qualified_progress_execution(
+        turn_key="sha256:" + "4" * 64,
+        effect_id="eff_4",
+        result_kind="replan_required",
+        include_settlement=False,
+    )
+    assert (
+        resolve_validated_progress_continuation_step(
+            prior_executions=[progress_exec, unsettled_committed_replan],
+            lineage=lineage,
+            max_turns=3,
+            quota_decision=_raw_decision(),
+        )
+        is None
+    )
+    # Fresh normal_run with delivery_allowed=False or turn_binding_required=True without host prep fails closed.
+    assert (
+        resolve_validated_progress_continuation_step(
+            prior_executions=[progress_exec, settled_replan],
+            lineage=lineage,
+            max_turns=3,
+            quota_decision=_raw_decision(delivery_allowed=False),
+            allow_host_execution_preparation=True,
+        )
+        is None
+    )
+    assert (
+        resolve_validated_progress_continuation_step(
+            prior_executions=[progress_exec, settled_replan],
+            lineage=lineage,
+            max_turns=3,
+            quota_decision=_raw_decision(turn_binding_required=True),
+            allow_host_execution_preparation=False,
+        )
+        is None
+    )
+    # BoundedTurnBudget cap still applies strictly across progress + settled replan turns.
+    assert (
+        resolve_validated_progress_continuation_step(
+            prior_executions=[progress_exec, settled_replan],
+            lineage=lineage,
+            max_turns=2,
+            quota_decision=_envelope(),
+        )
+        is None
+    )

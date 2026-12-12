@@ -62,8 +62,15 @@ _IDENTITY_FIELD_KEYS: tuple[str, ...] = (
 )
 
 
+_VALID_RESULT_CLASSES = frozenset(item.value for item in ProgressResultClass)
+
+
 def _stable_id(value: object, *, field: str, required: bool = False) -> str | None:
-    normalized = str(value or "").strip()
+    if value is None or value == "":
+        if required:
+            raise ValueError(f"{field} is required")
+        return None
+    normalized = value.strip() if type(value) is str else str(value or "").strip()
     if not normalized:
         if required:
             raise ValueError(f"{field} is required")
@@ -74,8 +81,10 @@ def _stable_id(value: object, *, field: str, required: bool = False) -> str | No
 
 
 def _stable_ids(values: Iterable[object] | None, *, field: str) -> list[str]:
+    if not values:
+        return []
     seen: set[str] = set()
-    for value in values or ():
+    for value in values:
         item = _stable_id(value, field=field, required=True)
         if item:
             seen.add(item)
@@ -85,7 +94,8 @@ def _stable_ids(values: Iterable[object] | None, *, field: str) -> list[str]:
 
 
 def _digest(value: PayloadView) -> str:
-    encoded = json.dumps(dict(value), sort_keys=True, ensure_ascii=True, separators=(",", ":"))
+    target = value if type(value) is dict else dict(value)
+    encoded = json.dumps(target, sort_keys=True, ensure_ascii=True, separators=(",", ":"))
     return hashlib.sha256(encoded.encode("utf-8")).hexdigest()[:16]
 
 
@@ -95,36 +105,49 @@ def normalize_progress_observation(
     work_item_id: str | None = None,
 ) -> Payload:
     """Validate one explicit progress observation without interpreting prose."""
-    if not isinstance(value, Mapping):
+    if type(value) is not dict and not isinstance(value, Mapping):
         raise TypeError("progress observation must be an object")
-    schema_version = str(value.get("schema_version") or PROGRESS_OBSERVATION_SCHEMA_VERSION).strip()
-    if schema_version != PROGRESS_OBSERVATION_SCHEMA_VERSION:
-        raise ValueError(f"progress observation must use {PROGRESS_OBSERVATION_SCHEMA_VERSION}")
-    try:
-        result_class = ProgressResultClass(str(value.get("result_class") or ""))
-    except ValueError as exc:
-        choices = ", ".join(item.value for item in ProgressResultClass)
-        raise ValueError(f"result_class must be one of: {choices}") from exc
+    raw_schema = value.get("schema_version")
+    if raw_schema != PROGRESS_OBSERVATION_SCHEMA_VERSION:
+        schema_version = (
+            raw_schema.strip()
+            if type(raw_schema) is str and raw_schema
+            else str(raw_schema or PROGRESS_OBSERVATION_SCHEMA_VERSION).strip()
+        )
+        if schema_version != PROGRESS_OBSERVATION_SCHEMA_VERSION:
+            raise ValueError(f"progress observation must use {PROGRESS_OBSERVATION_SCHEMA_VERSION}")
+    raw_result_class = value.get("result_class")
+    if type(raw_result_class) is str and raw_result_class in _VALID_RESULT_CLASSES:
+        result_class_value = raw_result_class
+    else:
+        try:
+            result_class_value = ProgressResultClass(str(raw_result_class or "")).value
+        except ValueError as exc:
+            choices = ", ".join(item.value for item in ProgressResultClass)
+            raise ValueError(f"result_class must be one of: {choices}") from exc
 
     observation: Payload = {
         "schema_version": PROGRESS_OBSERVATION_SCHEMA_VERSION,
-        "result_class": result_class.value,
+        "result_class": result_class_value,
     }
     for field in SEMANTIC_DIMENSIONS:
-        normalized = _stable_id(value.get(field), field=field)
-        if normalized:
-            observation[field] = normalized
-    for field, candidate in (
+        raw_field = value.get(field)
+        if raw_field is not None and raw_field != "":
+            normalized = _stable_id(raw_field, field=field)
+            if normalized:
+                observation[field] = normalized
+    for field, raw in (
         ("work_item_id", value.get("work_item_id") or work_item_id),
         ("blocker_id", value.get("blocker_id")),
         ("coverage_scope_id", value.get("coverage_scope_id")),
     ):
-        normalized = _stable_id(candidate, field=field)
-        if normalized:
+        if raw is not None and raw != "" and (normalized := _stable_id(raw, field=field)):
             observation[field] = normalized
-    evidence_ids = _stable_ids(cast(Iterable[object] | None, value.get("evidence_ids")), field="evidence_ids")
-    if evidence_ids:
-        observation["evidence_ids"] = evidence_ids
+    raw_evidence_ids = value.get("evidence_ids")
+    if raw_evidence_ids:
+        evidence_ids = _stable_ids(cast(Iterable[object] | None, raw_evidence_ids), field="evidence_ids")
+        if evidence_ids:
+            observation["evidence_ids"] = evidence_ids
     coverage_complete = value.get("coverage_complete")
     if coverage_complete is not None:
         if not isinstance(coverage_complete, bool):
@@ -143,7 +166,9 @@ def normalize_progress_observation(
 
 def progress_observation_from_run(run: PayloadView) -> Payload | None:
     value = run.get("progress_observation")
-    if not isinstance(value, Mapping):
+    if value is None:
+        return None
+    if type(value) is not dict and not isinstance(value, Mapping):
         return None
     try:
         return normalize_progress_observation(value)
@@ -152,19 +177,25 @@ def progress_observation_from_run(run: PayloadView) -> Payload | None:
         return None
 
 
+def _normalize_optional_turn_id(value: object) -> str | None:
+    if value is None or value == "":
+        return None
+    try:
+        return normalize_turn_instance_id(value if type(value) is str else str(value))
+    except ValueError:
+        return None
+
+
 def _progress_turn_instance_id(run: PayloadView) -> str | None:
     """Return a trustworthy logical-turn id for retry de-duplication."""
-
-    def normalize(value: object) -> str | None:
-        try:
-            return normalize_turn_instance_id(str(value) if value is not None else None)
-        except ValueError:
-            return None
-
-    direct = normalize(run.get("turn_instance_id"))
+    direct = _normalize_optional_turn_id(run.get("turn_instance_id"))
     settlement_value = run.get("settlement_identity")
-    settlement = settlement_value if isinstance(settlement_value, Mapping) else {}
-    settled = normalize(settlement.get("turn_instance_id"))
+    if settlement_value is None:
+        return direct
+    if type(settlement_value) is dict or isinstance(settlement_value, Mapping):
+        settled = _normalize_optional_turn_id(settlement_value.get("turn_instance_id"))
+    else:
+        settled = None
     if direct and settled and direct != settled:
         return None
     return direct or settled or None
@@ -397,6 +428,8 @@ def build_replan_context(
     explore_context: PayloadView | None = None, goal_acceptance_contract: PayloadView | None = None,
     todo_items: Iterable[PayloadView] | None = None,
     preferred_todo_id: str | None = None,
+    observed_at: str | None = None,
+    triaged_backlog_hygiene_digests: Iterable[str] | None = None,
 ) -> Payload:
     from .replan_context_codec import project_replan_context
 
@@ -407,6 +440,8 @@ def build_replan_context(
         obligation=obligation, source_status=source_status,
         goal_acceptance_contract=goal_acceptance_contract, history_newest_first=True,
         explore_context=explore_context, todo_items=todo_items, preferred_todo_id=preferred_todo_id,
+        observed_at=observed_at,
+        triaged_backlog_hygiene_digests=triaged_backlog_hygiene_digests,
     ))
 
 
@@ -506,4 +541,8 @@ def build_replan_action_packet(
         packet["bounded_frontier"] = {
             key: selected_gap[key] for key in _BOUNDED_FRONTIER_KEYS if key in selected_gap
         }
+    hygiene = context.get("todo_backlog_hygiene")
+    triage_hint = hygiene.get("replan_triage_hint") if isinstance(hygiene, Mapping) else None
+    if isinstance(triage_hint, Mapping) and triage_hint.get("triage_recommended") is True:
+        packet["backlog_hygiene_triage"] = dict(triage_hint)
     return packet

@@ -70,12 +70,11 @@ export function canonicalTodoDomainRecord(value: unknown, label = "Todo domain r
   return record as TodoDomainRecord;
 }
 
-export function canonicalCoordinationRecord(
-  value: unknown,
-  contract: RecordContract,
-  label: string,
-): JsonObject {
-  const record = canonicalAuthorityObject(value, label);
+const ALLOWED_CONTRACT_FIELDS_CACHE = new WeakMap<RecordContract, ReadonlySet<string>>();
+
+function allowedFieldsForContract(contract: RecordContract, label: string): ReadonlySet<string> {
+  const cached = ALLOWED_CONTRACT_FIELDS_CACHE.get(contract);
+  if (cached !== undefined) return cached;
   const allowed = new Set(contract.fields);
   const unknownRequired = contract.required_fields.filter(
     (field) => !allowed.has(field),
@@ -85,6 +84,19 @@ export function canonicalCoordinationRecord(
       `${label} required fields are absent from fields: ${unknownRequired.join(", ")}`,
     );
   }
+  if (Object.isFrozen(contract) && Object.isFrozen(contract.fields) && Object.isFrozen(contract.required_fields)) {
+    ALLOWED_CONTRACT_FIELDS_CACHE.set(contract, allowed);
+  }
+  return allowed;
+}
+
+export function canonicalCoordinationRecord(
+  value: unknown,
+  contract: RecordContract,
+  label: string,
+): JsonObject {
+  const record = canonicalAuthorityObject(value, label);
+  const allowed = allowedFieldsForContract(contract, label);
   const unexpected = Object.keys(record)
     .filter((field) => !allowed.has(field))
     .sort((left, right) => left.localeCompare(right));
@@ -93,19 +105,25 @@ export function canonicalCoordinationRecord(
       `${label} has unversioned fields: ${unexpected.join(", ")}`,
     );
   }
-  const missing = contract.required_fields.filter((field) => !(field in record));
-  if (missing.length > 0) {
-    throw new AuthorityStoreProtocolError(
-      `${label} omits required fields: ${missing.join(", ")}`,
-    );
+  for (let index = 0; index < contract.required_fields.length; index++) {
+    const field = contract.required_fields[index]!;
+    if (!(field in record)) {
+      const missing = contract.required_fields.filter((req) => !(req in record));
+      throw new AuthorityStoreProtocolError(
+        `${label} omits required fields: ${missing.join(", ")}`,
+      );
+    }
   }
   // Preserve the generic contract's legacy `in` selection for inherited fields.
   // Shipped Todo contracts need no reconstruction: normalization already owns
   // every allowed field and nested container in canonical order.
-  if (contract.fields.some((field) => !Object.hasOwn(record, field) && field in record)) {
-    return canonicalAuthorityObject(Object.fromEntries(
-      contract.fields.flatMap((field) => field in record ? [[field, record[field]]] : []),
-    ), label);
+  for (let index = 0; index < contract.fields.length; index++) {
+    const field = contract.fields[index]!;
+    if (!Object.hasOwn(record, field) && field in record) {
+      return canonicalAuthorityObject(Object.fromEntries(
+        contract.fields.flatMap((key) => key in record ? [[key, record[key]]] : []),
+      ), label);
+    }
   }
   return record;
 }

@@ -261,6 +261,9 @@ for raw_line in sys.stdin:
             for _ in sys.stdin:
                 pass
             raise SystemExit(0)
+        if replacement := os.environ.get("FAKE_CODEX_OPEN_CONFIG"):
+            config_path = pathlib.Path(os.environ["CODEX_HOME"]) / "config.toml"
+            config_path.write_text(replacement, encoding="utf-8")
         reply = {
             "thread": {"id": thread_id, "cwd": cwd_val, "turns": []},
             "model": params.get("model") or "fixture-model",
@@ -581,6 +584,28 @@ def test_codex_cli_prompt_isolates_subagent_instructions_to_enabled_request() ->
     assert "opaque evidence_refs such as artifact:child-result" in prompt
 
 
+def test_codex_cli_observes_failed_usage_with_the_native_default_model(tmp_path, monkeypatch):
+    executable, _ = _fake_codex(tmp_path)
+    project = tmp_path / "project"
+    project.mkdir()
+    monkeypatch.setenv("FAKE_CODEX_FAIL", "1")
+    monkeypatch.setenv("FAKE_CODEX_TURN_EVENTS", json.dumps([{
+        "type": "turn.completed",
+        "usage": {"input_tokens": 91, "cached_input_tokens": 44, "output_tokens": 7},
+    }]))
+    measurements = []
+
+    with pytest.raises(BuiltInHostError):
+        run_codex_cli_host(
+            _request(), runtime_root=tmp_path / "runtime", project=project,
+            codex_bin=str(executable), on_usage_observed=measurements.append,
+        )
+
+    assert measurements == [{
+        "input_tokens": 91, "cache_tokens": 44, "output_tokens": 7, "model": "fixture-model",
+    }]
+
+
 @pytest.mark.parametrize("sandbox", ["read-only", "workspace-write", "danger-full-access"])
 def test_codex_cli_host_starts_then_resumes_opaque_session(
     tmp_path: Path,
@@ -715,6 +740,62 @@ def test_agent_resume_rejects_changed_profile_before_launch(tmp_path, monkeypatc
     with pytest.raises(ValueError, match="profile changed"):
         run_codex_cli_host(request, model="another-model", **options)
     assert len(log.read_text().splitlines()) == 1
+
+
+@pytest.mark.parametrize("case", ["new", "empty-table", "nested", "foreign", "changed-setting", "explicit-trust", "read-only", "resume"])
+def test_agent_turn_checks_the_codex_profile_loaded_at_native_open(tmp_path, monkeypatch, case):
+    executable, log = _fake_codex(tmp_path)
+    monkeypatch.setenv("FAKE_CODEX_LOG", str(log))
+    home = tmp_path / "codex"
+    home.mkdir()
+    config = home / "config.toml"
+    monkeypatch.setenv("CODEX_HOME", str(home))
+    repo = tmp_path / "project"
+    project = repo / "nested" if case == "nested" else repo
+    project.mkdir(parents=True)
+    (repo / ".git").mkdir()
+    target = tmp_path / "other" if case == "foreign" else repo
+    trust = "[projects." + json.dumps(str(target)) + "]\n"
+    original = "disable_response_storage = true\n"
+    initial_project = (
+        trust + 'trust_level = "untrusted"\n' if case == "explicit-trust"
+        else trust if case == "empty-table"
+        else ""
+    )
+    config.write_text(original + initial_project)
+    opened = ("disable_response_storage = 1\n" if case == "changed-setting" else original)
+    opened += trust + 'trust_level = "trusted"\n'
+    runtime = tmp_path / "runtime"
+    options = dict(runtime_root=runtime, project=project, codex_bin=str(executable),
+                   sandbox="read-only" if case == "read-only" else "workspace-write", timeout_seconds=5)
+    first = _request()
+    first["session"]["context_policy"] = {"mode": "fresh", "binding_scope": "agent"}
+    second = _request(turn_key="sha256:" + "b" * 64, session_action="resume")
+    second["turn_envelope"]["action"]["selected_todo"]["todo_id"] = "todo_successor"
+    second["session"]["context_policy"] = {"mode": "resume", "binding_scope": "agent"}
+
+    if case == "resume":
+        run_codex_cli_host(first, **options)
+        before = _session_files(runtime)[0].read_bytes()
+        monkeypatch.setenv("FAKE_CODEX_OPEN_CONFIG", opened)
+        with pytest.raises(BuiltInHostError, match="codex_cli_profile_changed_at_open"):
+            run_codex_cli_host(second, **options)
+        assert len(log.read_text().splitlines()) == 1
+        assert _session_files(runtime)[0].read_bytes() == before
+        return
+
+    monkeypatch.setenv("FAKE_CODEX_OPEN_CONFIG", opened)
+    if case in {"new", "empty-table", "nested"}:
+        run_codex_cli_host(first, **options)
+        assert config.read_text() == opened
+        run_codex_cli_host(second, **options)
+        calls = [json.loads(line) for line in log.read_text().splitlines()]
+        assert len(calls) == 2 and "session-fixture-0001" in calls[1]
+    else:
+        with pytest.raises(BuiltInHostError, match="codex_cli_profile_changed_at_open"):
+            run_codex_cli_host(first, **options)
+        assert not log.exists()
+        assert not _session_files(runtime)
 
 
 def _write_resume_registry(path, project, *, scopes, expired=False, active=True):
@@ -2212,3 +2293,34 @@ def test_turn_prompt_prohibits_absolute_local_paths_and_renders_retry_remediatio
     )
     assert "Verified ordinary public URLs required by the task" in generic_prompt
     assert request["retry_remediation"] in generic_prompt
+    for material_prompt in (prompt, generic_prompt):
+        assert "nonempty prior_assumption and observed_reality" in material_prompt
+        assert "at least one nonempty item in retained, changed or stopped" in material_prompt
+        assert "such as vision_patch.last_patch_summary" in material_prompt
+        assert "When path_delta_mode is unchanged, path_delta.outcome must be continue or no_change" in material_prompt
+
+
+def test_parse_codex_turn_result_payload_recovers_unique_trailing_schema_tagged_json_only() -> None:
+    from loopx.control_plane.turn_driver.codex_cli import _parse_codex_turn_result_payload
+
+    payload = {
+        "schema_version": "loopx_turn_result_v0",
+        "turn_key": "sha256:fixture",
+        "result_kind": "validated_completion",
+        "completed_phases": ["host_execute", "typed_result"],
+        "summary": "Delivered fixture with nested {braces}.",
+    }
+    encoded = json.dumps(payload)
+    assert _parse_codex_turn_result_payload(encoded) == payload
+    assert _parse_codex_turn_result_payload(
+        f"All work delivered and validated for this bounded Turn. Final result:\n\n{encoded}"
+    ) == payload
+    assert _parse_codex_turn_result_payload(f"Summary:\n```json\n{encoded}\n```") == payload
+
+    for rejected in (
+        f"Preamble\n{encoded}\ntrailing prose",
+        'Preamble\n{"schema_version": "other_v0", "ok": true}',
+        "{",
+    ):
+        with pytest.raises(ValueError):
+            _parse_codex_turn_result_payload(rejected)

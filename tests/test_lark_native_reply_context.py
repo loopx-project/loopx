@@ -266,3 +266,71 @@ def test_original_source_can_continue_after_ancestry_verification_recovers(ordin
         transport.reconcile()
         assert len(store.list_sessions()) == 1 and all(profile == "notes-app" for profile, _ in provider.writes)
         assert "local reading preview" in row["message"]
+
+
+def test_native_continuation_compacts_exact_repeats_and_preserves_original_history(ordinary):  # noqa: F811
+    _, runtime, provider, transport = connect(ordinary)
+    request_http, capture = ordinary[3:5]
+    root_id, thread_id = "om_thread_root", "omt_dedup_thread"
+    chat_id = provider.event("notes-app", "setup", "Setup")["chat_id"]
+    brief = "Original thread brief " + "R" * 2000
+    root = {
+        "message_id": root_id, "chat_id": chat_id, "msg_type": "text",
+        "sender": {"id": provider.profile_apps["notes-app"], "sender_type": "app"},
+        "content": brief, "thread_id": thread_id, "thread_message_position": "-1", "thread_replies": [],
+    }
+    provider.messages[root_id] = root
+
+    def thread_message(label, text, position, *, reply):
+        event = provider.event("notes-app", label, text)
+        event.update(root_id=root_id, thread_id=thread_id)
+        if reply:
+            event["parent_id"] = root_id
+        provider.messages[event["message_id"]].update(event, thread_message_position=str(position))
+        root["thread_replies"].append(provider.messages[event["message_id"]])
+        return event
+
+    def dispatch(event):
+        assert transport.admit("notes-app", event)["status"] == "durably_accepted"
+        row = native_request(transport, event)
+        assert runtime.wait_for_turn(session_id=row["session_id"], turn_id=row["turn_id"],
+                                     timeout_sec=10)["status"] == "completed"
+        calls = [json.loads(line) for line in capture.read_text().splitlines()]
+        payload = [call["params"] for call in calls if call["method"] == "turn/start"][-1]
+        native = "".join(block.get("text", "") for block in payload["input"])
+        return row, native
+
+    with closing(runtime):
+        earlier = thread_message("earlier", "Earlier participant note", 0, reply=False)
+        first, native_first = dispatch(thread_message("first", "First source", 1, reply=True))
+        assert brief in native_first and "Earlier participant note" in native_first
+
+        thread_message("unseen", "New participant note", 2, reply=False)
+        second, native_second = dispatch(thread_message("second", "Second source", 3, reply=True))
+        assert second["session_id"] == first["session_id"]
+        assert '"already_in_session":true' in native_second
+        assert brief not in native_second and "Earlier participant note" not in native_second
+        assert "New participant note" in native_second and "Second source" in native_second
+        assert len(native_first) - len(native_second) > 2000
+        assert brief in second["message"] and "Earlier participant note" in second["message"]
+        status, history = request_http(f"/api/chat/sessions/{second['session_id']}?message_limit=200")
+        assert status == 200
+        user_rows = [row for row in history["messages"] if row["role"] == "user"]
+        assert user_rows[-1]["reply_context"]["parent"]["content"] == brief
+
+        edited = "Edited brief with the same message ID"
+        root["content"] = edited + "E" * 5000
+        provider.messages[earlier["message_id"]]["content"] = "Edited participant note"
+        _, native_third = dispatch(thread_message("third", "Third source", 4, reply=True))
+        assert edited in native_third and "Edited participant note" in native_third
+        assert '"complete":false' in native_third
+
+        _, native_fourth = dispatch(thread_message("fourth", "Repeat truncated brief", 5, reply=True))
+        assert edited in native_fourth and '"complete":false' in native_fourth
+        assert "Edited participant note" not in native_fourth
+
+        session_id = second["session_id"]
+        runtime._drop_owned_adapter(session_id, runtime.adapters[session_id])
+        resumed, native_resumed = dispatch(thread_message("resumed", "Resumed source", 6, reply=True))
+        assert resumed["session_id"] == session_id
+        assert edited in native_resumed and "Edited participant note" in native_resumed

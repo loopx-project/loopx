@@ -324,8 +324,9 @@ def test_display_usage_captures_bind_registered_successor_versions():
     from pathlib import Path
 
     from loopx.capabilities.benchmark_toolkit.trajectory_assessment_store import _pack_id
+    from tests.legacy_dashboard_paths import legacy_dashboard_dir
 
-    fixture = Path(__file__).resolve().parents[2] / "apps/presentation/dashboard/src/data/fixtures/research-usage-real-captures.json"
+    fixture = legacy_dashboard_dir(Path(__file__).resolve().parents[2]) / "src/data/fixtures/research-usage-real-captures.json"
     data = json.loads(fixture.read_text())
     lineage = {row["registered_pack_id"]: row for row in data["lineage"]}
     for captured in data["packs"]:

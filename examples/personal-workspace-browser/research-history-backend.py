@@ -106,6 +106,7 @@ def main():
         # owner and HTTP reader. It never enables model dispatch from the page.
         fixture_config = {**DEFAULT_CONFIG, "research_synthesis": False}
         fixture_config.pop("research_synthesis_revision", None)
+        analysis_sources = []
         for capture in captures:
             for index, analysis in enumerate(capture.get("analyses", [])):
                 source_root = root / f"analysis-{capture['goal_id']}-{index}"
@@ -123,6 +124,8 @@ def main():
                                            include_incomplete_usage=analysis.get("include_incomplete_usage", False),
                                            include_tool_context=analysis.get("include_tool_context", False),
                                            native_outcomes_json=analysis.get("native_outcomes_json"))
+                if analysis.get("usage_jsonl"):
+                    analysis_sources.append({"goal_id": capture["goal_id"], "index": index, "usage_path": str(source_root / analysis["usage_jsonl"])})
                 for language, output in analysis["outputs"].items():
                     # Exercise saved artifacts from before language-scoped
                     # generation without rewriting their registered identity.
@@ -225,6 +228,7 @@ def main():
         signal.signal(signal.SIGTERM, terminate)
         print(json.dumps({"port": server.server_port, "goal_id": goal_id,
             "goal_ids": [item["goal_id"] for item in captures],
+            "analysis_sources": analysis_sources,
             "event_count": sum(len(item["events"]) for item in captures),
             "url": f"http://127.0.0.1:{server.server_port}/chat/?goalId={goal_id}&view=research"}), flush=True)
         try:

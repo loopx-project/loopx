@@ -191,6 +191,9 @@ class _QuotaDecisionPreparation:
     vision_initialization_context: dict[str, Any] | None = None
     captured_local_workspace: dict[str, Any] | None = None
     workspace_guard_stall: dict[str, Any] | None = None
+    agent_todo_terminal_source_items: list[dict[str, Any]] | None = None
+    todo_backlog_hygiene: dict[str, Any] | None = None
+    triaged_backlog_hygiene_digests: list[str] | None = None
 
     @property
     def inbox_priority_due(self) -> bool:
@@ -263,6 +266,9 @@ def _prepare_quota_replan_context(
     receipt_bound_replan_review: Mapping[str, Any] | None,
     replan_explore_reader: Callable[[str, str | None], Mapping[str, Any] | None] | None,
     preferred_todo_id: str | None,
+    goal_ref: Mapping[str, object] | None,
+    todo_backlog_hygiene: dict[str, Any] | None = None,
+    triaged_backlog_hygiene_digests: list[str] | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any] | None]:
     """Project the current frontier and contextualize its receipt-bound review."""
     # Once the settlement owner verifies writeback, an old review's sources
@@ -295,6 +301,9 @@ def _prepare_quota_replan_context(
             receipt_bound_replan_review if reconstruct_review and receipt_bound_replan_guard_scoped else None
         ),
         preferred_todo_id=preferred_todo_id,
+        goal_ref=goal_ref,
+        todo_backlog_hygiene=todo_backlog_hygiene,
+        triaged_backlog_hygiene_digests=triaged_backlog_hygiene_digests,
     )
     replan_obligation = (
         None
@@ -322,6 +331,7 @@ def _prepare_quota_replan_context(
             goal_acceptance_contract=(agent_todo_summary or {}).get("goal_acceptance_contract"),
             todo_items=agent_todo_terminal_source_items,
             preferred_todo_id=preferred_todo_id,
+            triaged_backlog_hygiene_digests=triaged_backlog_hygiene_digests,
         )
     return goal_frontier_context, replan_obligation
 
@@ -737,6 +747,21 @@ def _apply_agent_scoped_user_todo_override(
     return {**item, "quota": quota}, quota, project_asset
 
 
+def _backlog_hygiene_ack_sources(
+    status_payload: dict[str, Any],
+    goal_id: str,
+    item: Mapping[str, Any],
+    project_asset: Mapping[str, Any] | None,
+) -> list[dict[str, Any]]:
+    sources = [*_goal_latest_runs(status_payload, goal_id=goal_id), item, project_asset or {}]
+    return [
+        {key: source[key] for key in ("agent_id", "autonomous_replan_ack", "agent_vision") if key in source}
+        for source in sources
+        if source.get("goal_id", goal_id) == goal_id
+        and isinstance(source.get("autonomous_replan_ack"), Mapping)
+    ]
+
+
 def _prepare_quota_should_run_item(
     status_payload: dict[str, Any],
     *,
@@ -768,6 +793,7 @@ def _prepare_quota_should_run_item(
     receipt_bound_guard_turn_instance_id: str | None = None,
     receipt_bound_replan_review: Mapping[str, Any] | None = None,
     reuse_fresh_canonical_snapshot: bool = False,
+    goal_ref: Mapping[str, object] | None = None,
 ) -> _QuotaDecisionPreparation:
     quota = cast(dict[str, Any], item.get("quota")) if isinstance(item.get("quota"), dict) else {}
     state = str(quota.get("state") or "unknown")
@@ -798,6 +824,7 @@ def _prepare_quota_should_run_item(
     latest_vision = latest_agent_vision_from_status_payload(
         status_payload, goal_id=safe_goal_id, agent_id=agent_frontier_id,
     )
+    backlog_hygiene_out: dict[str, object] = {}
     user_todo_summary, agent_todo_summary, agent_todo_display_views, user_todo_source_items = select_quota_todo_contexts(
         item.get("user_todos"),
         project_asset.get("user_todos") if project_asset else None,
@@ -807,7 +834,12 @@ def _prepare_quota_should_run_item(
         available_capabilities=effective_available_capabilities,
         reuse_fresh_canonical_snapshot=reuse_fresh_canonical_snapshot,
         consume_vision_wait_basis=latest_vision is not None,
+        consume_backlog_hygiene=True,
+        hygiene_ack_sources=_backlog_hygiene_ack_sources(status_payload, safe_goal_id, item, project_asset),
+        backlog_hygiene_out=backlog_hygiene_out,
     )
+    todo_backlog_hygiene = cast(dict[str, Any] | None, backlog_hygiene_out.get("report"))
+    triaged_backlog_hygiene_digests = cast(list[str], backlog_hygiene_out.get("triaged_digests", []))
     # Only this Agent source is consumed as summary, planning and retained
     # terminal rows below. User-source and general display calls stay single-view.
     agent_todo_source_items = agent_todo_display_views["summary"]
@@ -1079,6 +1111,9 @@ def _prepare_quota_should_run_item(
         receipt_bound_replan_review=receipt_bound_replan_review,
         replan_explore_reader=replan_explore_reader,
         preferred_todo_id=receipt_bound_todo_id,
+        goal_ref=goal_ref,
+        todo_backlog_hygiene=todo_backlog_hygiene,
+        triaged_backlog_hygiene_digests=triaged_backlog_hygiene_digests,
     )
     initial_choice = (
         requested_action_todo_id or retained_action_selection_todo_id
@@ -1101,8 +1136,9 @@ def _prepare_quota_should_run_item(
         return attach_receipt_replan_context(
             obligation, None, goal_id=safe_goal_id, agent_id=agent_frontier_id,
             source_status=status_payload, explore_reader=replan_explore_reader,
-            goal_acceptance_contract=(agent_todo_summary or {}).get("goal_acceptance_contract"),
+            goal_acceptance_contract=cast(Mapping[str, Any] | None, (agent_todo_summary or {}).get("goal_acceptance_contract")),
             todo_items=agent_todo_display_views["terminal"], preferred_todo_id=selected_todo_id,
+            triaged_backlog_hygiene_digests=triaged_backlog_hygiene_digests,
         ) or obligation
     replan_scope = goal_frontier_context.get("replan_scope") or {}
     goal_frontier_projection = (
@@ -1194,4 +1230,7 @@ def _prepare_quota_should_run_item(
         delivery_continuity_anchor=delivery_continuity_anchor,
         delivery_continuity_todo=delivery_continuity_todo,
         prioritize_initial_replan_todo=prioritize_initial_replan_todo,
+        agent_todo_terminal_source_items=agent_todo_display_views["terminal"],
+        todo_backlog_hygiene=todo_backlog_hygiene,
+        triaged_backlog_hygiene_digests=triaged_backlog_hygiene_digests,
     )

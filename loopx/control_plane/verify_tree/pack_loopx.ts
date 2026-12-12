@@ -352,9 +352,9 @@ export const LOOPX_VERIFY_TREE_PACK: DomainVerifyTreePack = {
       ownerContract: "loopx/control_plane/quota/resume_planning.ts",
       maturity: "qualified_on_main",
       predicateSummary:
-        "Per-agent deferred resume visibility survives global display caps, cross-peer unclaimed blocked successors never park unrelated idle peers, workspace_guard never silences zero-edit control-plane replanning, consecutive agent_workspace_repair bounces escalate via workspace_guard_stall, and prose-only as_needed Vision ACKs use bounded anti-spin cooldowns rather than permanent silence.",
+        "Per-agent deferred resume visibility survives global display caps, cross-peer unclaimed blocked successors never park unrelated idle peers, workspace_guard never silences zero-edit control-plane replanning, consecutive agent_workspace_repair bounces escalate via workspace_guard_stall, prose-only as_needed Vision ACKs use bounded anti-spin cooldowns, and an idle lane reviews stale unconditioned blockers once per qualified frontier revision.",
       counterexample:
-        "10 peer deferred todos fill cap=8 and starve peer at slot 11, canonical-checkout workspace_guard silences autonomous_replan_required or bounces forever with stall_observation=not_applicable, or a same-timestamp as_needed Vision ACK permanently silences an unclosed acceptance gap.",
+        "Peer Todos crowd out a scoped candidate, workspace_guard suppresses control-plane replan, a Vision ACK permanently silences an unclosed gap, or an unchanged stale-blocked frontier is either never reviewed or reviewed on every wake.",
       leafBindings: [RELEASE_INVARIANTS_LEAF, QUOTA_SETTLEMENT_TREE_LEAF],
       ledgerRefs: [LEDGER_MULTI_AGENT_LIVENESS],
     },

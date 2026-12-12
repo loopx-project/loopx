@@ -309,3 +309,51 @@ test("inspectCheckpointReplay rejects a symlinked run index", (t) => {
   assert.deepEqual(readFileSync(outside), outsideBytes);
   assert.equal(lstatSync(join(runsDir, "index.jsonl")).isSymbolicLink(), true);
 });
+
+test("inspectCheckpointReplay streams multi-chunk UTF-8, CRLF, malformed, tail, and conflicting rows", (t) => {
+  const root = runtime(t);
+  const runsDir = join(root, "goals", goalId, "runs");
+  mkdirSync(runsDir, {recursive: true});
+  const jsonPath = join(runsDir, jsonName);
+  const markdownPath = join(runsDir, markdownName);
+  writeJson(jsonPath, "streaming-checkpoint");
+  writeFileSync(markdownPath, "streaming markdown\n");
+  const prior = indexPrior(jsonPath, markdownPath);
+  const indexPath = join(runsDir, "index.jsonl");
+  const chunkSize = 256 * 1024;
+  // Multi-byte UTF-8 ("流" = 3 bytes) straddling the 256 KiB chunk boundary.
+  const utf8Prefix = '{"classification":"seed-utf8","pad":"';
+  const utf8PadLen = chunkSize - Buffer.byteLength(utf8Prefix, "utf8") - 1;
+  const line1 = `${utf8Prefix}${"a".repeat(utf8PadLen)}流"}\n`;
+  // CRLF straddling the second 256 KiB chunk boundary.
+  const crlfPrefix = '{"classification":"seed-crlf","pad":"';
+  const crlfSuffix = '"}\r\n';
+  const crlfTargetBytes = 2 * chunkSize - Buffer.byteLength(line1, "utf8") + 1;
+  const crlfPadLen = crlfTargetBytes - Buffer.byteLength(crlfPrefix, "utf8") - Buffer.byteLength(crlfSuffix, "utf8");
+  const line2 = `${crlfPrefix}${"b".repeat(crlfPadLen)}${crlfSuffix}`;
+  assert.equal(Buffer.byteLength(line1 + line2, "utf8"), 2 * chunkSize + 1);
+  const line3 = `${JSON.stringify(prior)}\n`;
+  writeFileSync(indexPath, line1 + line2 + line3, "utf8");
+
+  const replayed = inspect(root, prior);
+  assert.equal(replayed.ok, true);
+  assert.equal(replayed.replayed, true);
+  assert.equal(replayed.json_path, jsonPath);
+  assert.equal(replayed.markdown_path, markdownPath);
+
+  // Missing trailing newline fails closed before parsing.
+  writeFileSync(indexPath, (line1 + line2 + line3).slice(0, -1), "utf8");
+  assertHardLinkRejected(root, prior, /checkpoint index has an incomplete tail/);
+
+  // Malformed JSON after 256 KiB chunk boundaries fails closed.
+  writeFileSync(indexPath, `${line1}${line2}{malformed-after-chunk\n${line3}`, "utf8");
+  assertHardLinkRejected(root, prior, /checkpoint index is malformed/);
+
+  // Conflicting checkpoint decisions for the same effect_id fail closed.
+  const conflicting = {
+    ...prior,
+    refresh_recovery: {decision: "replay", vision_request_digest: "digest-conflict"},
+  };
+  writeFileSync(indexPath, `${line1}${line2}${line3}${JSON.stringify(conflicting)}\n`, "utf8");
+  assertHardLinkRejected(root, prior, /checkpoint index has conflicting decisions/);
+});

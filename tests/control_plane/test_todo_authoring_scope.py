@@ -171,7 +171,7 @@ def test_execution_exclusion_registration_and_claim_conflict_preserve_source(exe
 
 def test_execution_exclusion_owner_unavailable_does_not_write(execution_exclusion_goal, monkeypatch):
     registry, state, cli = execution_exclusion_goal
-    from loopx.control_plane.todos import authoring_scope
+    from loopx.control_plane.todos import contract as authoring_scope
     from loopx.control_plane.effect_runtime import EffectRuntimeStartupError
 
     effect = authoring_scope.effect_runtime_result

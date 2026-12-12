@@ -51,6 +51,7 @@ def attach_receipt_replan_context(
     todo_items: Iterable[Mapping[str, Any]] | None = None,
     receipt_bound_replan_obligation_id: str | None = None,
     preferred_todo_id: str | None = None,
+    triaged_backlog_hygiene_digests: Iterable[str] | None = None,
 ) -> dict[str, Any] | None:
     """Build the context for the current review and the exact lifecycle source."""
     from .progress_observation import build_replan_context
@@ -79,6 +80,7 @@ def attach_receipt_replan_context(
             source_status=source_status,
             explore_context=explore_context, goal_acceptance_contract=goal_acceptance_contract,
             todo_items=todos, preferred_todo_id=preferred_todo_id,
+            triaged_backlog_hygiene_digests=triaged_backlog_hygiene_digests,
         )
     if lifecycle_candidate:
         lifecycle_candidate["obligation"]["replan_context"] = lifecycle_candidate["source_obligation"]["replan_context"]

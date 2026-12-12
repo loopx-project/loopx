@@ -494,7 +494,8 @@ def test_killed_controller_leaves_partial_readable_native_observations(tmp_path,
     assert not (tmp_path / "junit.xml").exists()
 
 
-def test_worker_crash_does_not_invalidate_completed_timing_observations(tmp_path):
+@pytest.mark.parametrize("workers", [1, 2])
+def test_worker_crash_does_not_invalidate_completed_timing_observations(tmp_path, workers):
     (tmp_path / "test_subject.py").write_text(
         "import os\n"
         "def test_completed(): pass\n"
@@ -502,10 +503,15 @@ def test_worker_crash_does_not_invalidate_completed_timing_observations(tmp_path
         encoding="utf-8",
     )
     log = tmp_path / "crashed.log"
+    diagnostics = tmp_path / "diagnostics.json"
+    durations = tmp_path / "durations.json"
+    junit = tmp_path / "junit.xml"
     with log.open("w") as output:
         result = subprocess.run(
-            [sys.executable, "-m", "pytest", "-q", "-n", "1", "--max-worker-restart=0",
-             "-p", "scripts.ci.pytest_timing"],
+            [sys.executable, "-m", "pytest", "-q", "-n", str(workers), "--dist", "loadfile",
+             "--max-worker-restart=0", "-p", "scripts.ci.pytest_timing",
+             "--ci-diagnostics-file", str(diagnostics), "--ci-durations-out", str(durations),
+             "--junitxml", str(junit)],
             cwd=tmp_path, env=environment(), stdout=output, stderr=subprocess.STDOUT,
             timeout=30, check=False,
         )
@@ -517,6 +523,14 @@ def test_worker_crash_does_not_invalidate_completed_timing_observations(tmp_path
     assert report["execution_complete"] is False
     assert report["selected_cases"] == 2
     assert report["finished_cases"] == 1
+    diag = json.loads(diagnostics.read_text(encoding="utf-8"))
+    assert diag["pytest_exit_code"] == 1
+    assert diag["execution_complete"] is False
+    assert diag["in_flight_count"] == 0
+    assert diag["in_flight_cases"] == []
+    assert set(json.loads(durations.read_text(encoding="utf-8"))) == {"test_subject.py::test_completed"}
+    crashed = ET.parse(junit).find(".//testcase[@name='test_worker_exits']/error")
+    assert crashed is not None and "crashed" in (crashed.get("message") or "")
 
 def rows_log(tmp_path, rows):
     log = tmp_path / "records.log"

@@ -287,6 +287,7 @@ def render_loopx_turn_plan_markdown(
             f"- host: {host.get('kind')}",
             f"- execution_mode: {host.get('execution_mode')}",
             f"- route: {route.get('kind')}",
+            *([str(route["reason"])] if route.get("material_review_source") and route.get("reason") else []),
             f"- would_invoke_host: {route.get('would_invoke_host')}",
             ("- side_effects: registered capability observation"
              if isinstance(observation, dict) and (observation.get("uncertain_local_effects") or any(

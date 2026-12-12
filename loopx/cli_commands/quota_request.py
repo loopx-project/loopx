@@ -126,6 +126,10 @@ def register_quota_monitor_poll_request_arguments(
 
 def validate_quota_command_request(args: argparse.Namespace) -> None:
     command = args.quota_command
+    if getattr(args, "settled_replan_turn_id", None) is not None and not getattr(
+        args, "scheduler_observation", False
+    ):
+        raise QuotaCommandValidationError("--settled-replan-turn-id requires --scheduler-observation")
     if getattr(args, "material_change_scope", None) and (
         command != "monitor-poll" or not bool(getattr(args, "material_change", False))
     ):
@@ -217,6 +221,13 @@ def validate_scheduler_observation_request(args: argparse.Namespace) -> None:
     if args.quota_command != "should-run" or args.format != "json" or not args.agent_id:
         raise QuotaCommandValidationError(
             "--scheduler-observation requires quota should-run with JSON and --agent-id"
+        )
+    origin_turn_id = getattr(args, "settled_replan_turn_id", None)
+    if origin_turn_id is not None and (
+        not origin_turn_id.strip() or not args.codex_app or not args.dry_run
+    ):
+        raise QuotaCommandValidationError(
+            "--settled-replan-turn-id requires a nonempty Turn id, --codex-app and --dry-run"
         )
     for name in (
         "begin_turn", "turn_instance_id", "todo_id", "execute", "record_host_poll",

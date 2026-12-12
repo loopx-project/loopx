@@ -8,7 +8,7 @@ import os
 import re
 import subprocess
 from bisect import bisect_right
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -19,7 +19,11 @@ from ...file_lock import (
     LockAcquisitionPolicy,
     exclusive_file_lock,
 )
-from .event_collector import _executable_prefix, load_lark_event_collector_config
+from .event_collector import (
+    _executable_prefix,
+    load_lark_event_collector_config,
+    route_supports_turn_start_sync,
+)
 from .event_collector_runtime import (
     _create_lark_event_received_reaction,
     _delete_lark_event_reaction,
@@ -29,6 +33,9 @@ from .event_collector_runtime import (
 from .event_inbox import (
     MESSAGE_ID_PATTERN,
     ROUTE_KEY_PATTERN,
+    _event_attention_kind,
+    _event_from_file,
+    _load_processed,
     load_lark_event_inbox_config,
 )
 from .goal_channel_contracts import LarkTopicEventDecisionReason
@@ -43,9 +50,10 @@ from .group_history import (
 )
 from .group_history_cursor import group_history_source_fingerprint
 from .inbox_reactions import (
+    _load_turn_start_reads,
     ensure_lark_event_inbox_received_reaction,
     lark_inbox_pending_turn_start_read_message_ids,
-    record_lark_inbox_turn_start_read,
+    record_lark_inbox_turn_start_reads,
 )
 from .private_json import write_private_json_atomic
 from .routed_inbox import ingest_routed_lark_event_inbox, lark_inbox_config_kind
@@ -204,6 +212,129 @@ def _events_for_route(
     ]
 
 
+def _route_requires_attention_for_turn_start_read(
+    *, config: Mapping[str, Any], route: Mapping[str, Any]
+) -> bool:
+    # Direct Goal Topic inboxes explicitly opt their single route into
+    # turn-start sync (including chat-wide configured_chat_all context).
+    # Multi-route collectors may mix material_review routes with reply-only
+    # routes: on a collector route without material_review, only messages
+    # addressed to this bot enter the Agent reply lane and receive Get.
+    return (
+        config.get("schema_version") != "lark_turn_start_direct_inbox_v0"
+        and route["inbox"]["material_review"].get("enabled") is not True
+    )
+
+
+def _turn_start_read_candidate_ids(
+    *,
+    config: Mapping[str, Any],
+    route: Mapping[str, Any],
+    page_events: Sequence[Mapping[str, Any]],
+    historical_context_only: bool,
+    page_size: int,
+    backlog_cursor_message_id: str | None,
+) -> tuple[list[str], str | None]:
+    if historical_context_only:
+        return [str(event["message_id"]) for event in page_events], None
+    inbox_config = route["inbox"]
+    inbox_path = Path(inbox_config["inbox_path"])
+    if not inbox_path.is_dir():
+        return [], None
+    processed = _load_processed(inbox_path / "processed.json")
+    already_read = _load_turn_start_reads(inbox_path)
+    require_attention = _route_requires_attention_for_turn_start_read(
+        config=config,
+        route=route,
+    )
+    bot_display_name = str(inbox_config["reply"].get("bot_display_name") or "")
+    capture_scope = str(inbox_config["capture_scope"])
+
+    def _eligible(event: Mapping[str, Any] | None) -> bool:
+        if event is None or event.get("historical_context_only") is True:
+            return False
+        if (
+            require_attention
+            and _event_attention_kind(
+                event,
+                bot_display_name=bot_display_name,
+                capture_scope=capture_scope,
+            )
+            is None
+        ):
+            return False
+        return True
+
+    candidates: list[str] = []
+    seen_candidates: set[str] = set()
+    page_event_ids: set[str] = set()
+    decoded_count = 0
+
+    for raw_event in page_events:
+        mid = str(raw_event["message_id"])
+        if mid in page_event_ids:
+            continue
+        page_event_ids.add(mid)
+        if mid in processed or mid in already_read:
+            continue
+        direct = inbox_path / f"{mid}.json"
+        if not direct.is_file():
+            continue
+        decoded_count += 1
+        event = _event_from_file(direct)
+        if _eligible(event) and mid not in seen_candidates:
+            seen_candidates.add(mid)
+            candidates.append(mid)
+
+    remaining_budget = max(0, int(page_size) - decoded_count)
+    next_backlog_cursor: str | None = None
+    if remaining_budget > 0:
+        backlog_entries: list[tuple[str, Path]] = []
+        with os.scandir(inbox_path) as entries:
+            for entry in entries:
+                name = entry.name
+                if not name.endswith(".json") or name == "processed.json":
+                    continue
+                if not entry.is_file():
+                    continue
+                stem = name[:-5]
+                if MESSAGE_ID_PATTERN.fullmatch(stem) and (
+                    stem in processed
+                    or stem in already_read
+                    or stem in page_event_ids
+                ):
+                    continue
+                backlog_entries.append((stem, Path(entry.path)))
+        if backlog_entries:
+            backlog_entries.sort(key=lambda item: item[0])
+            stems = [item[0] for item in backlog_entries]
+            start = bisect_right(stems, backlog_cursor_message_id or "")
+            ordered = backlog_entries[start:] + backlog_entries[:start]
+            for stem, path in ordered[:remaining_budget]:
+                event = _event_from_file(path)
+                inspected_id = (
+                    str(event["message_id"])
+                    if event is not None
+                    and MESSAGE_ID_PATTERN.fullmatch(str(event.get("message_id") or ""))
+                    else (stem if MESSAGE_ID_PATTERN.fullmatch(stem) else None)
+                )
+                if inspected_id:
+                    next_backlog_cursor = inspected_id
+                if not _eligible(event):
+                    continue
+                assert event is not None
+                mid = str(event["message_id"])
+                if (
+                    mid in processed
+                    or mid in already_read
+                    or mid in seen_candidates
+                ):
+                    continue
+                seen_candidates.add(mid)
+                candidates.append(mid)
+    return candidates, next_backlog_cursor
+
+
 def _dispatch_cursor_path(project: Path, *, source_fingerprint: str) -> Path:
     match = SOURCE_FINGERPRINT_PATTERN.fullmatch(source_fingerprint)
     if match is None:
@@ -289,12 +420,16 @@ def _load_cursor(
         not isinstance(next_page_token, str) or not next_page_token.strip()
     ):
         raise ValueError("Lark turn-start sync cursor page token is invalid")
-    reaction_cursor_message_id = payload.get("reaction_cursor_message_id")
-    if reaction_cursor_message_id is not None and (
-        not isinstance(reaction_cursor_message_id, str)
-        or not MESSAGE_ID_PATTERN.fullmatch(reaction_cursor_message_id)
+    for cursor_field, label in (
+        ("reaction_cursor_message_id", "reaction cursor"),
+        ("backlog_cursor_message_id", "backlog cursor"),
     ):
-        raise ValueError("Lark turn-start sync reaction cursor is invalid")
+        cursor_value = payload.get(cursor_field)
+        if cursor_value is not None and (
+            not isinstance(cursor_value, str)
+            or not MESSAGE_ID_PATTERN.fullmatch(cursor_value)
+        ):
+            raise ValueError(f"Lark turn-start sync {label} is invalid")
     page_count = payload.get("page_count")
     message_count = payload.get("message_count")
     if (
@@ -347,10 +482,10 @@ def _window_state(
         "message_count": 0,
         "last_page_digest": "",
     }
-    if existing and existing.get("reaction_cursor_message_id"):
-        state["reaction_cursor_message_id"] = str(
-            existing["reaction_cursor_message_id"]
-        )
+    if existing:
+        for cursor_field in ("reaction_cursor_message_id", "backlog_cursor_message_id"):
+            if existing.get(cursor_field):
+                state[cursor_field] = str(existing[cursor_field])
     return state, transition
 
 
@@ -536,23 +671,30 @@ def _route_receipt(
                     route["inbox"]["inbox_path"] / f"{event['message_id']}.json"
                 ).is_file()
             ]
-            ingest = ingest_routed_lark_event_inbox(
-                project=config["project"],
-                config_path=config["config_path"],
-                events=[
-                    {
-                        **event,
-                        "route_key": route_key,
-                        **(
-                            {"historical_context_only": True}
-                            if historical_context_only
-                            else {}
-                        ),
-                    }
-                    for event in events
-                ],
-                execute=True,
-            )
+            if events:
+                ingest = ingest_routed_lark_event_inbox(
+                    project=config["project"],
+                    config_path=config["config_path"],
+                    events=[
+                        {
+                            **event,
+                            "route_key": route_key,
+                            **(
+                                {"historical_context_only": True}
+                                if historical_context_only
+                                else {}
+                            ),
+                        }
+                        for event in events
+                    ],
+                    execute=True,
+                )
+            else:
+                ingest = {
+                    "accepted_count": 0,
+                    "duplicate_count": 0,
+                    "write_performed": False,
+                }
             try:
                 verified_count = _verify_inbox_events(route, newly_missing)
             except ValueError:
@@ -564,14 +706,21 @@ def _route_receipt(
                     "local_private_state_mutated": bool(ingest["write_performed"]),
                 }
             try:
-                first_read_count = sum(
-                    int(
-                        record_lark_inbox_turn_start_read(
-                            inbox=route["inbox"]["inbox_path"],
-                            message_id=str(event["message_id"]),
-                        )
+                candidate_message_ids, next_backlog_cursor_message_id = (
+                    _turn_start_read_candidate_ids(
+                        config=config,
+                        route=route,
+                        page_events=events,
+                        historical_context_only=historical_context_only,
+                        page_size=page_size,
+                        backlog_cursor_message_id=(
+                            str(state.get("backlog_cursor_message_id") or "") or None
+                        ),
                     )
-                    for event in events
+                )
+                first_read_count = record_lark_inbox_turn_start_reads(
+                    inbox=route["inbox"]["inbox_path"],
+                    message_ids=candidate_message_ids,
                 )
                 reaction_enabled = emit_received_reactions and bool(
                     route["inbox"]["reply"].get("received_reaction_emoji")
@@ -643,6 +792,8 @@ def _route_receipt(
             }
             if reaction_message_ids:
                 updated["reaction_cursor_message_id"] = reaction_message_ids[-1]
+            if next_backlog_cursor_message_id:
+                updated["backlog_cursor_message_id"] = next_backlog_cursor_message_id
             try:
                 _write_cursor(cursor_path, updated)
                 readback = _load_cursor(
@@ -658,6 +809,7 @@ def _route_receipt(
                     "status": "cursor_readback_failed",
                     "error_code": "cursor_readback_failed",
                     "accepted_count": int(ingest["accepted_count"]),
+                    "first_read_count": first_read_count,
                     "external_read_performed": True,
                     "local_private_state_mutated": bool(ingest["write_performed"]),
                 }
@@ -749,8 +901,13 @@ def _dispatch_route_receipts(
                 )
             except (OSError, TypeError, ValueError):
                 return [_dispatch_failure("dispatch_cursor_unreadable")]
+            eligible_routes = [
+                route
+                for route in config["routes"]
+                if route_supports_turn_start_sync(route)
+            ]
             routes = _rotate_routes_after(
-                list(config["routes"]),
+                eligible_routes,
                 last_route_key=(cursor or {}).get("last_route_key"),
             )
             reaction_budget = _ReactionAttemptBudget(
@@ -861,7 +1018,11 @@ def sync_lark_turn_start_inbox(
     # independent of optional provider reactions, so it remains the sole
     # authority for whether this turn newly placed content in the Agent chain.
     observation_count = sum(
-        int(receipt.get("first_read_count") or receipt.get("accepted_count") or 0)
+        int(
+            receipt["first_read_count"]
+            if "first_read_count" in receipt
+            else receipt.get("accepted_count") or 0
+        )
         for receipt in receipts
     )
     agent_read_required = bool(observation_count)

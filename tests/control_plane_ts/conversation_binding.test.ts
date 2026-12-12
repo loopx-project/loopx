@@ -2387,3 +2387,97 @@ test("reconcile_steward_executor adopts flexible machine primary endpoint for id
     queue_empty: true,
   }), /reconciliation requires the idle original steward/);
 });
+
+test("owner-private project binding allows antigravity workspace_write and per-binding model while group and steward fail closed", () => {
+  const writableProject = {...project, grant: "workspace_write"};
+  const neonBinding = {
+    ...row,
+    executor_endpoint_id: "antigravity",
+    executor_model: "gemini-4-neon-high",
+    executor_reasoning_effort: "high",
+    grant: "workspace_write",
+  };
+  const configured = planConversationBinding({
+    ...request,
+    available_projects: [writableProject],
+    binding: neonBinding,
+  });
+  assert.equal(configured.changed, true);
+  assert.equal(configured.state.bindings[0].executor_endpoint_id, "antigravity");
+  assert.equal(configured.state.bindings[0].executor_model, "gemini-4-neon-high");
+  assert.equal(configured.state.bindings[0].executor_reasoning_effort, "high");
+  assert.equal(configured.state.bindings[0].grant, "workspace_write");
+
+  // Exact repeat is idempotent.
+  const repeated = planConversationBinding({
+    ...request,
+    current: configured.state,
+    expected_revision: configured.state.revision,
+    available_projects: [writableProject],
+    binding: {...neonBinding, binding_id: "9".repeat(24)},
+  });
+  assert.equal(repeated.changed, false);
+
+  // Changing executor_model requires a new binding_id and updates the state.
+  assert.throws(() => planConversationBinding({
+    ...request,
+    current: configured.state,
+    expected_revision: configured.state.revision,
+    available_projects: [writableProject],
+    binding: {...neonBinding, executor_model: "gemini-4-neon-xhigh", executor_reasoning_effort: "xhigh"},
+  }), /changed context requires a new binding identity/);
+
+  const switched = planConversationBinding({
+    ...request,
+    current: configured.state,
+    expected_revision: configured.state.revision,
+    available_projects: [writableProject],
+    binding: {
+      ...neonBinding,
+      binding_id: "8".repeat(24),
+      executor_model: "gemini-4-neon-xhigh",
+      executor_reasoning_effort: "xhigh",
+    },
+  });
+  assert.equal(switched.changed, true);
+  assert.equal(switched.state.bindings[0].executor_model, "gemini-4-neon-xhigh");
+  assert.equal(switched.state.bindings[0].executor_reasoning_effort, "xhigh");
+
+  // Group Chat remains strictly Codex-only.
+  assert.throws(() => planConversationBinding({
+    ...request,
+    available_projects: [writableProject],
+    available_group_refs: ["c".repeat(24)],
+    binding: {
+      ...neonBinding,
+      audience: "group",
+      group_refs: ["c".repeat(24)],
+    },
+  }), /group Chat requires a native project executor/);
+
+  // Steward bindings keep model authority in machine defaults and reject per-binding model pins.
+  assert.throws(() => planConversationBinding({
+    ...request,
+    available_projects: [writableProject],
+    binding: {
+      ...row,
+      context_kind: "steward",
+      grant: "portfolio_read",
+      goal_ids: [],
+      executor_endpoint_id: "antigravity",
+      executor_model: "gemini-4-neon-high",
+    },
+  }), /executor model selection is only supported for project Chat bindings/);
+
+  // Invalid reasoning effort or malformed model tokens fail closed.
+  assert.throws(() => planConversationBinding({
+    ...request,
+    available_projects: [writableProject],
+    binding: {...neonBinding, executor_reasoning_effort: "turbo"},
+  }), /executor reasoning effort is invalid/);
+  assert.throws(() => planConversationBinding({
+    ...request,
+    available_projects: [writableProject],
+    binding: {...neonBinding, executor_model: "bad model/with spaces"},
+  }), /executor model is invalid/);
+});

@@ -32,6 +32,31 @@ function workbenchBuild(dir: string, lifecycle = nodeHostLifecycle) {
   return app;
 }
 
+test('a Desktop recovery bundle stays subordinate to an operator pin', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'wb-desktop-bundle-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const state = join(root, 'state');
+  mkdirSync(state);
+  writeFileSync(join(state, '.env'), '');
+  const older = workbenchBuild(join(root, 'old'));
+  const bundled = workbenchBuild(join(root, 'current'));
+  const missing = join(root, 'explicit-missing');
+  const options = { action: 'start' as const, sourceRoot: root, pythonExecutable: '/core/bin/python' };
+  const previous = process.env.LOOPX_WORKBENCH_BUNDLED_DIR;
+  process.env.LOOPX_WORKBENCH_BUNDLED_DIR = bundled;
+  try {
+    assert.equal((await prepareLaunch(state, options)).app, realpathSync(bundled));
+    writeFileSync(join(state, 'launch.json'), JSON.stringify({ appDir: older, appDirPinned: false }));
+    assert.equal((await prepareLaunch(state, options)).app, realpathSync(bundled));
+    writeFileSync(join(state, 'launch.json'), JSON.stringify({ appDir: older, appDirPinned: true }));
+    assert.equal((await prepareLaunch(state, options)).app, realpathSync(older));
+    await assert.rejects(prepareLaunch(state, { ...options, appDir: missing }), /installed separately/);
+  } finally {
+    if (previous === undefined) delete process.env.LOOPX_WORKBENCH_BUNDLED_DIR;
+    else process.env.LOOPX_WORKBENCH_BUNDLED_DIR = previous;
+  }
+});
+
 test('a new daemon does not inherit its enclosing Workbench identity or relay authority', () => {
   const before = { ...process.env };
   try {
@@ -705,4 +730,34 @@ test('stopped launches follow the active release and retain saved external pins'
     if (LOOCHAT_HOME !== undefined) process.env.LOOCHAT_HOME = LOOCHAT_HOME;
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+test('missing or unbuilt Workbench emits typed error_code over CLI JSON', t => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'wb-err-code-')));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const entry = fileURLToPath(new URL('../../loopx/control_plane/runtime/workbench.ts', import.meta.url));
+  const runCli = (request: Record<string, unknown>) => {
+    const env: NodeJS.ProcessEnv = { ...process.env, HOME: join(root, 'empty-home') };
+    delete env.LOOPX_WORKBENCH_DIR;
+    delete env.LOOPX_WORKBENCH_BUNDLED_DIR;
+    delete env.LOOPX_WORKBENCH_HOME;
+    delete env.LOOCHAT_HOME;
+    const child = spawnSync(
+      process.execPath,
+      ['--no-warnings', '--experimental-strip-types', entry],
+      { input: JSON.stringify(request), encoding: 'utf8', env, timeout: 15_000 },
+    );
+    assert.equal(child.status, 1);
+    return JSON.parse(child.stdout);
+  };
+  const missing = runCli({ action: 'start', stateDir: join(root, 'state1'), sourceRoot: join(root, 'no-wb') });
+  assert.equal(missing.ok, false);
+  assert.equal(missing.error_code, 'workbench_not_installed');
+
+  const unbuilt = join(root, 'unbuilt-app');
+  mkdirSync(join(unbuilt, 'packages/daemon'), { recursive: true });
+  writeFileSync(join(unbuilt, 'packages/daemon/package.json'), '{}');
+  const broken = runCli({ action: 'start', stateDir: join(root, 'state2'), sourceRoot: root, appDir: unbuilt });
+  assert.equal(broken.ok, false);
+  assert.equal(broken.error_code, 'workbench_build_required');
 });

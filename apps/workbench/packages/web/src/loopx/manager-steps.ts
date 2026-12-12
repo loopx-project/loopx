@@ -1,4 +1,4 @@
-import type { TurnStep } from '../../../../../presentation/dashboard/src/data/turn-step-contract';
+import type { TurnStep } from '../../../../../../loopx/control_plane/presentation/turn_step_contract.ts';
 
 /** Read-only subset of the existing Core TurnStep DTO. No raw reasoning or new fields. */
 export type ManagerWorkStep = Pick<TurnStep, 'id' | 'kind' | 'state' | 'title' | 'verb' | 'detail' | 'exit_code' | 'duration_ms' | 'count'>;

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from typing import Any, Callable, Optional
 
-from ...boundary_authority import checkpointed_boundary_authority_summary
+from ...boundary_authority import checkpointed_boundary_authority_display_summary
 from ...orchestration import compact_orchestration_policy
 from ..presentation.goal_metadata import goal_parent_fields
 from .run_context_retention import (
@@ -44,13 +44,9 @@ def compact_goal_coordination(coordination: Any) -> dict[str, Any] | None:
     if not isinstance(coordination, dict):
         return None
     compact = dict(coordination)
-    authority_summary = checkpointed_boundary_authority_summary(coordination)
+    authority_summary = checkpointed_boundary_authority_display_summary(coordination)
     if authority_summary is not None:
-        compact["checkpointed_boundary_authority"] = {
-            key: value
-            for key, value in authority_summary.items()
-            if key != "entries"
-        }
+        compact["checkpointed_boundary_authority"] = authority_summary
     elif "checkpointed_boundary_authority" in compact:
         compact.pop("checkpointed_boundary_authority", None)
     return compact

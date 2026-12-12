@@ -281,9 +281,13 @@ def _normalized_goal_subscription(
             raise ValueError("goal periodic_report.timezone is unknown") from exc
     profile_preset = str(config.get("profile_preset") or "").strip() or None
     route_ref = str(config.get("route_ref") or "").strip() or None
+    from .goal_configuration import normalize_configuration, uses_default_review_destination
+
+    default_review = source == "goal_override" and uses_default_review_destination(config)
     if enabled:
         profile_preset = _text(profile_preset, "goal periodic_report.profile_preset")
-        route_ref = _text(route_ref, "goal periodic_report.route_ref")
+        if not default_review:
+            route_ref = _text(route_ref, "goal periodic_report.route_ref")
     subscription: dict[str, Any] = {
         "schema_version": GOAL_SUBSCRIPTION_SCHEMA,
         "goal_id": goal_id,
@@ -295,14 +299,12 @@ def _normalized_goal_subscription(
         "timezone": timezone_name,
     }
     if profile_preset == "session-task" or "task" in config:
-        from .goal_configuration import normalize_configuration
         # A machine default must never enroll a Goal into executable work.
         if source != "goal_override":
             raise ValueError("session tasks require an explicit Goal override")
         normalized = normalize_configuration(config)
         subscription["task"] = normalized["task"]
     if "review_required" in config:
-        from .goal_configuration import normalize_configuration
         subscription["review_required"] = normalize_configuration(config)["review_required"]
     schedule = normalize_report_cadence(config.get("schedule"))
     if schedule is not None:
@@ -335,7 +337,13 @@ def _invalid_goal_subscription_fields(config: Mapping[str, Any]) -> tuple[str, .
     except (TypeError, ValueError, ZoneInfoNotFoundError):
         invalid.append("timezone")
     if enabled is True:
-        for field in ("profile_preset", "route_ref"):
+        from .goal_configuration import uses_default_review_destination
+
+        default_review = uses_default_review_destination(config)
+        if default_review and not config.get("schedule") and "schedule" not in invalid:
+            invalid.append("schedule")
+        fields = ("profile_preset",) if default_review else ("profile_preset", "route_ref")
+        for field in fields:
             try:
                 _text(config.get(field), f"goal periodic_report.{field}")
             except (TypeError, ValueError):

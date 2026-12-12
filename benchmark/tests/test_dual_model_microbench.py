@@ -7,7 +7,6 @@ from pathlib import Path
 import stat
 import subprocess
 import sys
-import types
 from typing import Any
 
 import jsonschema
@@ -849,25 +848,9 @@ def test_tier0_and_tier1_attribute_m2_same_commit_mechanism_separately_from_cros
     monkeypatch.setattr(microbench_tier0, "prepare_m3_fixture", lambda root: root)
     monkeypatch.setattr(microbench_tier0, "run_m3_deterministic_arm", _stub_m3_arm)
 
-    stub_calls = 0
-    fake_pkg = types.ModuleType("loopx.control_plane.turn_driver")
-    fake_mod = types.ModuleType("loopx.control_plane.turn_driver.todo_unit_settlement")
-
-    def _prepare_turn_semantic_unit_context(*args: Any, **kwargs: Any) -> dict[str, Any]:
-        nonlocal stub_calls
-        del args, kwargs
-        stub_calls += 1
-        return {"ok": True}
-
-    fake_mod.prepare_turn_semantic_unit_context = _prepare_turn_semantic_unit_context  # type: ignore[attr-defined]
-    fake_pkg.todo_unit_settlement = fake_mod  # type: ignore[attr-defined]
-    monkeypatch.setitem(sys.modules, "loopx.control_plane.turn_driver", fake_pkg)
-    monkeypatch.setitem(sys.modules, "loopx.control_plane.turn_driver.todo_unit_settlement", fake_mod)
-
     report = run_tier0_differential(base_ref="origin/main")
     assert report["passed"] is True
     assert report["external_base_checkout_used"] is True
-    assert stub_calls == 0
     by_id = {row["scenario_id"]: row for row in report["scenarios"]}
 
     assert by_id["m1_envelope_scoped_recovery"]["source_attribution"]["comparison_kind"] == "cross_commit_differential"
@@ -880,8 +863,8 @@ def test_tier0_and_tier1_attribute_m2_same_commit_mechanism_separately_from_cros
     assert m2_attr["head_source"] == "candidate_head"
     assert m2_attr["comparison_kind"] == "same_commit_mechanism_verification"
     assert m2_attr["excluded_from_cross_commit_claims"] is True
-    assert m2_attr["production_hot_path_covered"] is False
-    assert m2_attr["excluded_from_production_hot_path_claims"] is True
+    assert m2_attr["production_hot_path_covered"] is True
+    assert m2_attr["excluded_from_production_hot_path_claims"] is False
 
     scope = report["claim_scope"]
     assert set(scope["cross_commit_scenarios"]) == {
@@ -890,9 +873,15 @@ def test_tier0_and_tier1_attribute_m2_same_commit_mechanism_separately_from_cros
     }
     assert "m2_epoch_prefetch_semantic_fold" in scope["same_commit_mechanism_scenarios"]
     assert "m2_epoch_prefetch_semantic_fold" in scope["excluded_from_cross_commit_claims"]
-    assert "m2_epoch_prefetch_semantic_fold" not in scope["production_hot_path_scenarios"]
-    assert "m2_epoch_prefetch_semantic_fold" in scope["excluded_from_production_hot_path_claims"]
+    assert "m2_epoch_prefetch_semantic_fold" in scope["production_hot_path_scenarios"]
+    assert "m2_epoch_prefetch_semantic_fold" not in scope["excluded_from_production_hot_path_claims"]
     assert_public_safe_payload(report)
+
+    def _run_m2_without_readback(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        result = microbench_scenarios.run_m2_deterministic_arm(*args, **kwargs)
+        return {**result, "production_settlement_readback_ok": False}
+
+    monkeypatch.setattr(microbench_tier1, "run_m2_deterministic_arm", _run_m2_without_readback)
 
     class _ValidM2Runner:
         provider = "synthetic"
@@ -940,10 +929,11 @@ def test_tier0_and_tier1_attribute_m2_same_commit_mechanism_separately_from_cros
         runners=[_ValidM2Runner()],
         scenarios=("m2_epoch_prefetch_semantic_fold",),
     )
-    assert stub_calls == 0
     assert t1_scope_report["passed"] is True
     t1_m2 = t1_scope_report["results"][0]
     assert t1_m2["semantic_unit_settlement_hook_available"] is True
+    assert t1_m2["source_attribution"]["comparison_kind"] == "same_commit_mechanism_verification"
+    assert t1_m2["source_attribution"]["excluded_from_cross_commit_claims"] is True
     assert t1_m2["source_attribution"]["production_hot_path_covered"] is False
     assert t1_m2["source_attribution"]["excluded_from_production_hot_path_claims"] is True
     assert "m2_epoch_prefetch_semantic_fold" not in t1_scope_report["claim_scope"]["production_hot_path_scenarios"]

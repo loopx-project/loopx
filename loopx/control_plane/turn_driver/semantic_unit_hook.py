@@ -522,33 +522,69 @@ def run_locked_semantic_unit_hook(
     event: Mapping[str, object],
 ) -> dict[str, object] | None:
     """Run opt-in Todo semantic-unit hook persistence cleanly inside the codex_context lock."""
-    if not (
-        semantic_unit_event_active(event)
-        and isinstance(hook_name, str)
-        and hook_name in {"PreCompact", "PostCompact", "SessionStart", "PostToolUse"}
+    same_binding = (
+        isinstance(hook_name, str)
         and updated.get("session_id") == session
         and updated.get("cwd") == event.get("cwd")
-    ):
-        return None
-    return apply_codex_context_semantic_unit_hook(
-        hook_name=hook_name,
-        state=state,
-        updated=updated,
-        event=event,
     )
+    if same_binding and semantic_unit_event_active(event) and hook_name in {
+        "PreCompact",
+        "PostCompact",
+        "SessionStart",
+        "PostToolUse",
+    }:
+        return apply_codex_context_semantic_unit_hook(
+            hook_name=hook_name,
+            state=state,
+            updated=updated,
+            event=event,
+        )
+    if same_binding and hook_name == "SessionStart" and event.get("source") == "compact":
+        handoff = _as_object_dict(updated.get("compaction_fold_handoff"))
+        additional_ctx = handoff.get("additional_context")
+        if (
+            handoff
+            and handoff.get("target_epoch") == updated.get("context_epoch")
+            and handoff.get("delivered") is not True
+            and isinstance(additional_ctx, str)
+            and additional_ctx.strip()
+        ):
+            updated["compaction_fold_handoff"] = {**handoff, "delivered": True}
+            return {
+                "hookSpecificOutput": {
+                    "hookEventName": hook_name,
+                    "additionalContext": additional_ctx,
+                    "semanticUnitCompactionHandoff": {
+                        "schema_version": handoff.get("schema_version"),
+                        "source_epoch": handoff.get("source_epoch"),
+                        "target_epoch": handoff.get("target_epoch"),
+                        "fold_count": handoff.get("fold_count"),
+                        "folds": handoff.get("folds"),
+                    },
+                }
+            }
+    return None
 
 
 def merge_semantic_unit_hook_output(
     target: dict[str, object],
     semantic_output: Mapping[str, object] | None,
 ) -> dict[str, object]:
-    """Attach semanticUnitAnchor / semanticUnitFold metadata onto an existing hook output."""
+    """Attach semanticUnitAnchor / semanticUnitFold / compaction handoff onto an existing hook output."""
     if semantic_output is None:
         return target
     fold_out = semantic_output.get("hookSpecificOutput")
     target_out = target.get("hookSpecificOutput")
     if isinstance(fold_out, Mapping) and isinstance(target_out, dict):
-        for key in ("semanticUnitAnchor", "semanticUnitFold"):
+        for key in ("semanticUnitAnchor", "semanticUnitFold", "semanticUnitCompactionHandoff"):
             if key in fold_out:
                 target_out[key] = fold_out[key]
+        extra_ctx = fold_out.get("additionalContext")
+        if isinstance(extra_ctx, str) and extra_ctx.strip():
+            existing_ctx = target_out.get("additionalContext")
+            if isinstance(existing_ctx, str) and existing_ctx.strip():
+                if extra_ctx not in existing_ctx:
+                    target_out["additionalContext"] = f"{existing_ctx}\n\n{extra_ctx}"
+            else:
+                target_out["additionalContext"] = extra_ctx
     return target

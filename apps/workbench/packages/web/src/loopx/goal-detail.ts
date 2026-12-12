@@ -4,6 +4,7 @@
  * not only the counts the sidebar's global read has, so the work page can list them.
  */
 import { LoopxStatusError, parseHostTurns, type HostTurnObservation, type LoopxTodoCounts } from './status';
+import { loopxApiPath } from './host-url';
 
 /** One todo row with its own identity, as the attention queue lists it. */
 export interface LoopxTodoItem {
@@ -88,7 +89,8 @@ function readMonitors(raw: unknown): GoalMonitorItem[] {
       status: typeof item.status === 'string' ? item.status : 'open',
       owner: typeof item.claimed_by === 'string' && item.claimed_by.trim() ? item.claimed_by.trim() : null,
       cadence: typeof item.cadence === 'string' && item.cadence.trim() ? item.cadence.trim() : null,
-      nextDueAt: typeof item.next_due_at === 'string' && Number.isFinite(Date.parse(item.next_due_at)) ? item.next_due_at : null,
+      nextDueAt: (item.status === 'open' || item.status == null)
+        && typeof item.next_due_at === 'string' && Number.isFinite(Date.parse(item.next_due_at)) ? item.next_due_at : null,
       lastCheckedAt: typeof item.last_checked_at === 'string' && Number.isFinite(Date.parse(item.last_checked_at)) ? item.last_checked_at : null,
       watchOnly: item.watch_only === true || item.watch_only === 'true',
     }))
@@ -149,10 +151,10 @@ function group(raw: unknown): LoopxTodoGroup {
   return { total, open, done, items, complete: items.length >= total };
 }
 
-export async function fetchGoalDetail(token: string | undefined, goalId: string, options: { signal?: AbortSignal } = {}): Promise<LoopxGoalDetail> {
+export async function fetchGoalDetail(token: string | undefined, goalId: string, options: { hostId?: string | null; signal?: AbortSignal } = {}): Promise<LoopxGoalDetail> {
   const headers: Record<string, string> = {};
   if (token) headers.Authorization = `Bearer ${token}`;
-  const response = await fetch(`/api/loopx/status.json?goal_id=${encodeURIComponent(goalId)}`, { headers, signal: options.signal });
+  const response = await fetch(loopxApiPath(`/api/loopx/status.json?goal_id=${encodeURIComponent(goalId)}`, options.hostId), { headers, signal: options.signal });
   if (response.status === 404) throw new LoopxStatusError('not-connected', 'the LoopX core is not proxied');
   if (response.status === 502) {
     const body = await response.json().catch(() => null);

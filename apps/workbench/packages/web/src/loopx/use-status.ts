@@ -5,7 +5,7 @@ import {
 } from './status';
 
 /** One shared status read for the board metadata and conversation overviews. */
-export function useLoopxStatus(token: string | undefined, refreshMs = 15000) {
+export function useLoopxStatus(token: string | undefined, refreshMs = 15000, hostId: string | null = null) {
   const [read, setRead] = useState<{ loading: boolean; status: LoopxStatus | null; failure: LoopxStatusFailure | null; at: number }>(
     { loading: Boolean(token), status: null, failure: null, at: 0 },
   );
@@ -19,7 +19,7 @@ export function useLoopxStatus(token: string | undefined, refreshMs = 15000) {
     let timer: ReturnType<typeof setTimeout>;
     const readOnce = async (signal: AbortSignal) => {
       try {
-        const status = await fetchLoopxStatus({ token, signal });
+        const status = await fetchLoopxStatus({ token, hostId, signal });
         if (active) setRead({ loading: false, status, failure: null, at: Date.now() });
       } catch (error) {
         if (error instanceof DOMException && error.name === 'AbortError') return;
@@ -31,6 +31,6 @@ export function useLoopxStatus(token: string | undefined, refreshMs = 15000) {
     const controller = new AbortController();
     void readOnce(controller.signal);
     return () => { active = false; clearTimeout(timer); controller.abort(); };
-  }, [token, refreshMs, nonce]);
+  }, [token, refreshMs, hostId, nonce]);
   return { ...read, reload: () => setNonce(value => value + 1) };
 }

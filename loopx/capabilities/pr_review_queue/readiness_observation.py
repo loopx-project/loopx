@@ -105,6 +105,28 @@ def readiness_material_state(
             "status": _text(visual.get("status")),
             "embedded_image_count": int(visual.get("embedded_image_count") or 0),
         }
+    profile_status = _mapping(item.get("review_profile_status"))
+    repository_profile = _mapping(item.get("repository_review_profile"))
+    if profile_status or repository_profile:
+        active_digest = _text(
+            profile_status.get("active_profile_digest")
+            or repository_profile.get("profile_digest")
+        )
+        if active_digest:
+            state["review_profile_status"] = {
+                "active_profile_digest": active_digest,
+                "observed_profile_digest": _text(
+                    profile_status.get("observed_profile_digest")
+                )
+                or None,
+                "observed_profile_binding_status": _text(
+                    profile_status.get("observed_profile_binding_status")
+                )
+                or None,
+                "prior_review_matches_profile": (
+                    profile_status.get("prior_review_matches_profile") is True
+                ),
+            }
     return state
 
 

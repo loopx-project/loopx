@@ -12,7 +12,7 @@ import json
 import os
 from pathlib import Path
 import threading
-from typing import Any, Iterator
+from typing import Any, Callable, Iterator
 import uuid
 from weakref import WeakValueDictionary
 
@@ -36,6 +36,7 @@ from .chat.ingress_common import (
     QUEUED_TURN_ATTACHMENTS_INVALID_CODE,
     QueuedTurnAttachmentRecoveryError,
 )
+from .chat.ingress_discovery import admission_turn_rows
 from .control_plane.chat_turn_acceptance import (
     CHAT_TURN_ACCEPTANCE_CAPSULE_SCHEMA,
     AcceptedManagedTurn,
@@ -534,11 +535,15 @@ class ChatSessionStore(ChatEventStreamMixin, ChatIngressStore):
                 "manager_executor_allocation", "agent_model_id", "agent_reasoning_effort", "agent_service_tier",
                 "requested_agent_model_id", "requested_agent_reasoning_effort", "goal_id",
                 "agent_id", "executor_endpoint_id", "adapter_kind", "manager_quota_block",
-                "answer_review", "parked_native_working", "native_working_checkpoint",
+                "answer_review", "parked_native_working", "native_working_checkpoint", "continue_goal",
+                "continuation_reply_route", "continuation_reply_routes",
             }
             unknown = set(changes) - allowed
             if unknown:
                 raise ValueError(f"unsupported chat session fields: {sorted(unknown)}")
+            if "continue_goal" in changes and (type(changes["continue_goal"]) is not bool
+                    or not payload.get("managed_agent_id") or payload.get("session_mode") != CHAT_SESSION_MODE_MANAGED):
+                raise ValueError("Goal continuation requires an original registered managed Session")
             if "answer_review" in changes and (type(changes["answer_review"]) is not bool
                     or changes["answer_review"] and payload.get("steward_context") is None):
                 raise ValueError("answer review requires a bound steward and a boolean adapter marker")
@@ -803,13 +808,20 @@ class ChatSessionStore(ChatEventStreamMixin, ChatIngressStore):
         return sorted(rows, key=_session_recency_key, reverse=True)
 
     def iter_session_metadata(self, *, goal_id: str | None = None, agent_id: str | None = None,
-                              channel_id: str | None = None) -> Iterator[tuple[Path, dict[str, Any]]]:
+                              channel_id: str | None = None,
+                              on_error: Callable[[Path, Exception], None] | None = None) -> Iterator[tuple[Path, dict[str, Any]]]:
         """Read discoverable Session records without reading transcript versions."""
         for path in self.sessions_root.glob("*/session.json"):
             try:
                 payload = _read_json(path)
-            except UnicodeDecodeError:
+            except (UnicodeDecodeError, OSError, ValueError) as exc:
+                if on_error is not None:
+                    on_error(path, exc)
                 # Direct Session reads remain strict. Discovery skips damaged metadata.
+                continue
+            if not payload:
+                if on_error is not None:
+                    on_error(path, ValueError("unreadable or empty session metadata"))
                 continue
             if (payload.get("schema_version") != CHAT_SESSION_SCHEMA_VERSION
                     or (goal_id and payload.get("goal_id") != goal_id)
@@ -1085,14 +1097,17 @@ class ChatSessionStore(ChatEventStreamMixin, ChatIngressStore):
             turns_dir = self._session_dir(session_token) / "turns"
             turns = []
             existing = None
-            for path, turn, fresh in self._turn_discovery_rows(session_token, turns_dir, _read_json):
-                if turn.get("schema_version") != CHAT_TURN_SCHEMA_VERSION:
-                    continue
+            for path, turn, fresh in admission_turn_rows(self, session_token, turns_dir):
                 # The planner needs live prepared Turns and the full
                 # current request when its client ID matches.
                 if existing is None and turn.get("client_turn_id") == client_id:
                     turn = self._matched_discovered_turn(session_token, client_id, path, fresh)
                     existing = turn
+                    # A settled terminal replay needs the original receipt,
+                    # transcript and queued event. No new or prepared Turn is
+                    # admitted from a partial read of the remaining history.
+                    if turn.get("status") in TERMINAL_TURN_STATES and "_acceptance" not in turn:
+                        break
                 turns.append(turn)
             session = self.load_session(session_token)
             active_turn = (
@@ -1130,7 +1145,7 @@ class ChatSessionStore(ChatEventStreamMixin, ChatIngressStore):
                 if plan.turn_id != candidate_turn_id:
                     raise ValueError("chat turn acceptance selected an invalid candidate")
                 turn_id = candidate_turn_id
-                payload = {
+                payload: dict[str, object] = {
                     "schema_version": CHAT_TURN_SCHEMA_VERSION,
                     "turn_id": turn_id,
                     "session_id": session_token,
@@ -1192,17 +1207,14 @@ class ChatSessionStore(ChatEventStreamMixin, ChatIngressStore):
                     plan.turn_id,
                     "settle_managed_chat_turn_acceptance",
                 ) as turn_path:
-                    settled = self.load_turn(session_token, plan.turn_id)
-                    if settled is None:
-                        raise ValueError("chat turn acceptance lost its prepared turn")
+                    settled = self._matched_discovered_turn(session_token, client_id, turn_path, None)
                     settled.pop("_acceptance", None)
                     _atomic_write_json(turn_path, settled, preserve_mode=True)
                 payload = settled
             else:
-                current = self.load_turn(session_token, plan.turn_id)
-                if current is None:
-                    raise ValueError("chat turn acceptance lost its replayed turn")
-                payload = current
+                payload = self._matched_discovered_turn(
+                    session_token, client_id, self._turn_path(session_token, plan.turn_id), None,
+                )
             return AcceptedManagedTurn(
                 turn=payload,
                 created=plan.created,
@@ -1750,8 +1762,13 @@ class ChatSessionStore(ChatEventStreamMixin, ChatIngressStore):
                 "active_turn_id", "last_error_code", "created_at", "updated_at", "last_activity_at",
             )
         } | {
-            **({"managed_agent_id": payload["managed_agent_id"], "goal_instance_id": payload.get("goal_instance_id")}
+            **({"managed_agent_id": payload["managed_agent_id"], "goal_instance_id": payload.get("goal_instance_id"),
+                **({"continue_goal": True} if payload.get("continue_goal") is True else {})}
                if payload.get("managed_agent_id") is not None else {}),
+            **({"continuation_reply_route": payload["continuation_reply_route"]}
+               if isinstance(payload.get("continuation_reply_route"), str) and payload["continuation_reply_route"] else {}),
+            **({"continuation_reply_routes": [r for r in payload["continuation_reply_routes"] if isinstance(r, str) and r]}
+               if isinstance(payload.get("continuation_reply_routes"), list) else {}),
             "transcript_revision": (
                 hashlib.sha256(str(revision).encode("ascii")).hexdigest()
                 if revision is not None else None

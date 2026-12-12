@@ -1,5 +1,12 @@
 import assert from "node:assert/strict";
-import { normalizeCollaborationRequest, normalizeCollaborationSourceContext, planCollaborationRequestPublication } from "../../loopx/control_plane/collaboration/semantic_request.ts";
+import {
+  DEFAULT_MAX_DELEGATION_HOP_DEPTH,
+  DELEGATION_DAG_GUARD_SCHEMA_VERSION,
+  evaluateDelegationDagGuard,
+  normalizeCollaborationRequest,
+  normalizeCollaborationSourceContext,
+  planCollaborationRequestPublication,
+} from "../../loopx/control_plane/collaboration/semantic_request.ts";
 
 const target = { goal_id: "allocation", agent_id: "reviewer" };
 const brief = {
@@ -76,3 +83,236 @@ for (const peer of [false, true]) {
     assert.throws(() => planCollaborationRequestPublication({...params, operation: {...operation, delivered_at: entry.delivered_at}}), /identity conflict/);
   }
 }
+
+// Transitive delegation DAG cycle & max_hop_depth circuit breaker.
+assert.deepEqual(
+  evaluateDelegationDagGuard({
+    source_agent_id: "builder",
+    target_agent_id: "reviewer",
+    ancestor_hops: [],
+  }),
+  {
+    schema_version: DELEGATION_DAG_GUARD_SCHEMA_VERSION,
+    admitted: true,
+    hop_depth: 1,
+    max_hop_depth: DEFAULT_MAX_DELEGATION_HOP_DEPTH,
+    agent_chain: ["builder", "reviewer"],
+    request_chain: [],
+  },
+);
+
+// Direct self-loop A -> A fails closed.
+assert.throws(
+  () => evaluateDelegationDagGuard({
+    source_agent_id: "builder",
+    target_agent_id: "builder",
+    ancestor_hops: [],
+  }),
+  /different receiving Agent/,
+);
+
+// 2-hop cycle A -> B -> A fails closed.
+assert.throws(
+  () => evaluateDelegationDagGuard({
+    source_agent_id: "reviewer",
+    target_agent_id: "builder",
+    ancestor_hops: [
+      {
+        request_id: "req-1",
+        source_kind: "peer",
+        source_agent_id: "builder",
+        agent_id: "reviewer",
+        parent_request_id: null,
+      },
+    ],
+  }),
+  /delegation DAG cycle detected: builder -> reviewer -> builder/,
+);
+
+// 3-hop cycle A -> B -> C -> A fails closed.
+assert.throws(
+  () => evaluateDelegationDagGuard({
+    source_agent_id: "analyst",
+    target_agent_id: "builder",
+    ancestor_hops: [
+      {
+        request_id: "req-2",
+        source_kind: "peer",
+        source_agent_id: "reviewer",
+        agent_id: "analyst",
+        parent_request_id: "req-1",
+      },
+      {
+        request_id: "req-1",
+        source_kind: "peer",
+        source_agent_id: "builder",
+        agent_id: "reviewer",
+        parent_request_id: null,
+      },
+    ],
+  }),
+  /delegation DAG cycle detected: builder -> reviewer -> analyst -> builder/,
+);
+
+// Manager-originated root (hop 0) -> builder -> reviewer -> analyst -> builder fails closed.
+assert.throws(
+  () => evaluateDelegationDagGuard({
+    source_agent_id: "analyst",
+    target_agent_id: "builder",
+    ancestor_hops: [
+      {
+        request_id: "req-2",
+        source_kind: "peer",
+        source_agent_id: "reviewer",
+        agent_id: "analyst",
+        parent_request_id: "req-1",
+      },
+      {
+        request_id: "req-1",
+        source_kind: "peer",
+        source_agent_id: "builder",
+        agent_id: "reviewer",
+        parent_request_id: "req-0",
+      },
+      {
+        request_id: "req-0",
+        source_kind: null,
+        source_agent_id: null,
+        agent_id: "builder",
+        parent_request_id: null,
+      },
+    ],
+  }),
+  /delegation DAG cycle detected: builder -> reviewer -> analyst -> builder/,
+);
+
+// Default max_hop_depth (4) admits hop 4 and trips at hop 5.
+const hop3Ancestors = [
+  { request_id: "req-3", source_kind: "peer", source_agent_id: "agent-c", agent_id: "agent-d", parent_request_id: "req-2" },
+  { request_id: "req-2", source_kind: "peer", source_agent_id: "agent-b", agent_id: "agent-c", parent_request_id: "req-1" },
+  { request_id: "req-1", source_kind: "peer", source_agent_id: "agent-a", agent_id: "agent-b", parent_request_id: null },
+];
+assert.deepEqual(
+  evaluateDelegationDagGuard({
+    source_agent_id: "agent-d",
+    target_agent_id: "agent-e",
+    ancestor_hops: hop3Ancestors,
+  }),
+  {
+    schema_version: DELEGATION_DAG_GUARD_SCHEMA_VERSION,
+    admitted: true,
+    hop_depth: 4,
+    max_hop_depth: 4,
+    agent_chain: ["agent-a", "agent-b", "agent-c", "agent-d", "agent-e"],
+    request_chain: ["req-1", "req-2", "req-3"],
+  },
+);
+assert.throws(
+  () => evaluateDelegationDagGuard({
+    source_agent_id: "agent-e",
+    target_agent_id: "agent-f",
+    ancestor_hops: [
+      { request_id: "req-4", source_kind: "peer", source_agent_id: "agent-d", agent_id: "agent-e", parent_request_id: "req-3" },
+      ...hop3Ancestors,
+    ],
+  }),
+  /delegation hop depth 5 exceeds max_hop_depth 4/,
+);
+
+// Custom max_hop_depth bounds and fail-closed invalid config / disconnected lineage.
+assert.throws(
+  () => evaluateDelegationDagGuard({
+    source_agent_id: "agent-c",
+    target_agent_id: "agent-d",
+    ancestor_hops: hop3Ancestors.slice(1),
+    max_hop_depth: 2,
+  }),
+  /delegation hop depth 3 exceeds max_hop_depth 2/,
+);
+for (const badMax of [0, -1, 17, 1.5, "2", true]) {
+  assert.throws(
+    () => evaluateDelegationDagGuard({
+      source_agent_id: "builder",
+      target_agent_id: "reviewer",
+      ancestor_hops: [],
+      max_hop_depth: badMax,
+    }),
+    /max_hop_depth must be an integer/,
+  );
+}
+assert.throws(
+  () => evaluateDelegationDagGuard({
+    source_agent_id: "wrong-caller",
+    target_agent_id: "analyst",
+    ancestor_hops: [
+      { request_id: "req-1", source_kind: "peer", source_agent_id: "builder", agent_id: "reviewer", parent_request_id: null },
+    ],
+  }),
+  /caller must match parent request recipient/,
+);
+assert.throws(
+  () => evaluateDelegationDagGuard({
+    source_agent_id: "analyst",
+    target_agent_id: "agent-d",
+    ancestor_hops: [
+      { request_id: "req-2", source_kind: "peer", source_agent_id: "reviewer", agent_id: "analyst", parent_request_id: "req-other" },
+      { request_id: "req-1", source_kind: "peer", source_agent_id: "builder", agent_id: "reviewer", parent_request_id: null },
+    ],
+  }),
+  /lineage is disconnected/,
+);
+
+// Tightened max_hop_depth allows already_committed replay recovery while rejecting new operations and cycles.
+const hop1Ancestor = [
+  { request_id: "req-1", source_kind: "peer", source_agent_id: "agent-a", agent_id: "agent-b", parent_request_id: null },
+];
+assert.deepEqual(
+  evaluateDelegationDagGuard({
+    source_agent_id: "agent-b",
+    target_agent_id: "agent-c",
+    ancestor_hops: hop1Ancestor,
+    max_hop_depth: 1,
+    already_committed: true,
+  }),
+  {
+    schema_version: DELEGATION_DAG_GUARD_SCHEMA_VERSION,
+    admitted: true,
+    hop_depth: 2,
+    max_hop_depth: 1,
+    agent_chain: ["agent-a", "agent-b", "agent-c"],
+    request_chain: ["req-1"],
+  },
+);
+assert.throws(
+  () => evaluateDelegationDagGuard({
+    source_agent_id: "agent-b",
+    target_agent_id: "agent-c",
+    ancestor_hops: hop1Ancestor,
+    max_hop_depth: 1,
+    already_committed: false,
+  }),
+  /delegation hop depth 2 exceeds max_hop_depth 1/,
+);
+assert.throws(
+  () => evaluateDelegationDagGuard({
+    source_agent_id: "agent-b",
+    target_agent_id: "agent-a",
+    ancestor_hops: hop1Ancestor,
+    max_hop_depth: 1,
+    already_committed: true,
+  }),
+  /delegation DAG cycle detected: agent-a -> agent-b -> agent-a/,
+);
+for (const badFlag of ["true", 1, {}]) {
+  assert.throws(
+    () => evaluateDelegationDagGuard({
+      source_agent_id: "agent-b",
+      target_agent_id: "agent-c",
+      ancestor_hops: hop1Ancestor,
+      max_hop_depth: 1,
+      already_committed: badFlag,
+    }),
+    /already_committed must be a boolean/,
+  );
+}
+console.log("delegation DAG circuit breaker contract passed");

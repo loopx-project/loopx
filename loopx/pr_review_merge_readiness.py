@@ -97,6 +97,8 @@ def fetch_github_pull_request(
     number: int,
     cwd: Path | None = None,
     wait_for_ci: bool = True,
+    load_base_profile: bool = False,
+    expected_head_oid: str | None = None,
 ) -> dict[str, Any]:
     fields = (
         "number,title,url,state,isDraft,reviewDecision,mergeStateStatus,mergeable,"
@@ -122,6 +124,21 @@ def fetch_github_pull_request(
         raise RuntimeError("GitHub returned an invalid pull-request readback")
     if wait_for_ci:
         _reconcile_cancelled_check_suites(payload, repo=repo, number=number, cwd=cwd)
+    if load_base_profile and (
+        expected_head_oid is None
+        or str(payload.get("headRefOid") or "").strip().lower()
+        == expected_head_oid.strip().lower()
+    ):
+        from .capabilities.pr_review_queue.repository_profile import (
+            attach_base_review_profiles_from_github,
+        )
+
+        attach_base_review_profiles_from_github(
+            [payload],
+            repository=repo,
+            cwd=cwd,
+            run_gh_json=_run_gh_json,
+        )
     return payload
 
 
@@ -226,6 +243,7 @@ def build_pr_merge_readiness_packet(
         generated_at=generated_at,
         fresh_audit_exact_heads=set(),
         wait_for_ci=wait_for_ci,
+        repository=repository,
     )
     payload = build_merge_readiness(
         repository=repository,

@@ -155,14 +155,37 @@ def test_project_grants_cannot_be_forged_widened_or_reused_after_revocation(ordi
         store.create_session(goal_id=None, agent_id="codex", adapter_kind="codex_app_server", upstream_thread_id="forged")
 
 
-def test_project_configuration_change_reaches_resumed_native_turn(ordinary):
+@pytest.mark.parametrize("legacy_bound", [False, True], ids=["ordinary", "legacy-private-binding"])
+def test_project_configuration_change_reaches_resumed_native_turn(ordinary, legacy_bound):
+    from loopx.capabilities.native_chat.conversation_bindings import ChatConversationBindings
+
     store, runtime, contexts, request, capture, fake, workspace = ordinary
     ref = contexts.available()[0]["project_ref"]
-    _, opened = request("/api/chat/sessions", {"context_kind": "project", "project_ref": ref})
+    route = {"project_ref": ref}
+    if legacy_bound:
+        bindings = ChatConversationBindings(root=store.root, project_contexts=contexts,
+            observe=lambda profile: {"transport_ref": profile, "provider_ref": "c" * 24,
+                                     "operator_ref": "d" * 24, "verified": True})
+        contexts.conversation_bindings = bindings
+        binding = bindings.configure(transport_ref="notes-app", project_ref=ref, executor_endpoint_id="codex")
+        route = {"conversation_binding_id": binding["binding_id"], "source_context": {
+            "source_ref": "a" * 24, "sender_ref": binding["operator_ref"], "private_human_message": True}}
+        opened, _ = runtime.open_session(goal_id=None, agent_id="codex", work_dir=workspace, objective="",
+                                         mode="resume_latest", **route)
+    else:
+        _, opened = request("/api/chat/sessions", {"context_kind": "project", "project_ref": ref})
     sid = opened["session_id"]
     original = store.load_session(sid)["upstream_thread_id"]
     assert runtime.adapters[sid].session.reasoning_effort == "xhigh"
     runtime.close()
+    if legacy_bound:
+        session_path = store._session_path(sid)
+        saved = json.loads(session_path.read_text())
+        # Older private bindings only recorded the observed native model.
+        assert saved["agent_model_id"] == "old-model"
+        saved.pop("requested_agent_model_id")
+        saved.pop("requested_agent_reasoning_effort")
+        session_path.write_text(json.dumps(saved))
     # Independent host observation changes between processes. The original
     # thread still reports xhigh unless the adapter applies that observation.
     (workspace / "effective-config.json").write_text(json.dumps({
@@ -173,11 +196,12 @@ def test_project_configuration_change_reaches_resumed_native_turn(ordinary):
         codex_bin=str(fake), project_contexts=contexts)
     with closing(restarted):
         resumed, was_resumed = restarted.open_session(goal_id=None, agent_id="codex",
-            work_dir=workspace, objective="continue", mode="resume_latest", project_ref=ref)
+            work_dir=workspace, objective="continue", mode="resume_latest", **route)
         assert was_resumed and resumed["session_id"] == sid
         assert resumed["upstream_thread_id"] == original
-        turn, _ = restarted.submit_turn(session_id=sid, client_turn_id="after-config-change",
-            message="Continue the original request.", work_dir=workspace, objective="continue")
+        turn, _ = restarted.enqueue_turn(session_id=sid, client_turn_id="after-config-change",
+            message="Continue the original request.", work_dir=workspace, objective="continue",
+            origin="lark" if legacy_bound else "web")
         assert restarted.wait_for_turn(session_id=sid, turn_id=turn["turn_id"], timeout_sec=10)["status"] == "completed"
     requests = [json.loads(line) for line in capture.read_text().splitlines()]
     assert sum(r.get("method") == "thread/start" for r in requests) == 1

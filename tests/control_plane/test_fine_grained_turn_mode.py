@@ -14,16 +14,20 @@ from loopx.configure_goal import configure_goal
 from loopx.control_plane.goals.goal_frontier import (
     build_goal_frontier_projection_context_from_status,
 )
-from loopx.control_plane.heartbeat.builder import (
-    FINE_GRAINED_TURN_RULE,
-    build_heartbeat_prompt,
+from loopx.control_plane.heartbeat.budget import NATIVE_GOAL_HOST_MAX_CHARS
+from loopx.control_plane.heartbeat.builder import build_heartbeat_prompt
+from loopx.control_plane.heartbeat.task_body import FINE_GRAINED_TURN_RULE_POINTER
+from loopx.control_plane.quota.live_decision import (
+    build_live_quota_should_run_decision,
 )
+from loopx.control_plane.quota.turn_envelope import build_turn_envelope
 from loopx.control_plane.testing.quota_fixtures import (
     quota_status_payload,
     quota_todo_item,
     quota_todo_summary,
 )
 from loopx.execution_profile import (
+    FINE_GRAINED_TURN_RULE,
     build_execution_profile,
     compact_execution_profile,
     execution_profile_is_fine_grained,
@@ -468,3 +472,103 @@ def test_configured_completion_cadence_reaches_the_active_frontier(mode, thresho
     assert gap["completed_todo_threshold"] == threshold
     assert gap["required_path_outcomes"] == ["continue", "no_change", "replan"]
     assert due["replan_obligation"]["required"] is True
+
+
+# Realistic route arguments: ~50-char absolute registry path, ~20-char ids.
+REALISTIC_ROUTE = {
+    "goal_id": "example-goal-20261202",
+    "registry_path": "/home/example/projects/demo/.loopx/registry.json",
+    "agent_id": "codex-cli-example-01",
+    "registered_agents": ["codex-cli-example-01"],
+}
+NATIVE_GOAL_HOSTS = {
+    "codex_cli": {"runtime_profile": "codex_cli"},
+    "codex_app_ssh_goal": {"runtime_profile": "codex_app_ssh_goal"},
+    "ark_managed_agent_goal": {"runtime_profile": "ark_managed_agent_goal"},
+    "traex-cli": {"runtime_profile": "generic_cli", "visible_goal_host": "traex-cli"},
+}
+
+
+@pytest.mark.parametrize("host", sorted(NATIVE_GOAL_HOSTS))
+def test_fine_native_goal_body_fits_host_cap_with_realistic_route(host: str) -> None:
+    standard = build_heartbeat_prompt(
+        thin=True, turn_granularity="standard", **REALISTIC_ROUTE, **NATIVE_GOAL_HOSTS[host]
+    )
+    fine = build_heartbeat_prompt(
+        thin=True, turn_granularity="fine", **REALISTIC_ROUTE, **NATIVE_GOAL_HOSTS[host]
+    )
+
+    assert len(fine["task_body"]) <= NATIVE_GOAL_HOST_MAX_CHARS
+    assert fine["task_body"] == f"{standard['task_body']}\n\n{FINE_GRAINED_TURN_RULE_POINTER}"
+
+
+def test_native_goal_overflow_names_route_arguments_when_no_custom_rules() -> None:
+    with pytest.raises(ValueError) as error:
+        build_heartbeat_prompt(
+            thin=True,
+            goal_id="g",
+            agent_id="a",
+            registered_agents=["a"],
+            registry_path="/" + "r" * 900 + "/registry.json",
+            runtime_profile="codex_cli",
+        )
+
+    message = str(error.value)
+    assert f"/{NATIVE_GOAL_HOST_MAX_CHARS} characters)" in message
+    assert "shorten long registry_path, runtime_root, goal_id or agent_id" in message
+
+
+def test_native_goal_overflow_names_only_supplied_contributors() -> None:
+    with pytest.raises(ValueError) as error:
+        build_heartbeat_prompt(
+            thin=True,
+            goal_id="g",
+            agent_id="a",
+            registered_agents=["a"],
+            runtime_profile="codex_cli",
+            permission_rule="Stay inside the documented scope. " * 40,
+        )
+
+    message = str(error.value)
+    assert "shorten permission_rule or long registry_path" in message
+
+
+def _should_run_packet(tmp_path: Path, turn_granularity: str) -> dict:
+    status = quota_status_payload(
+        goal_id=GOAL_ID,
+        status="active",
+        recommended_action="Inspect evidence",
+        coordination={"registered_agents": [AGENT_ID]},
+        project_asset_extra={
+            "execution_profile": compact_execution_profile(
+                build_execution_profile(turn_granularity=turn_granularity)
+            )
+        },
+    )
+    return build_live_quota_should_run_decision(
+        status,
+        goal_id=GOAL_ID,
+        agent_id=AGENT_ID,
+        available_capabilities=None,
+        include_scheduler_detail=False,
+        codex_app_current_rrule=None,
+        registry_path=tmp_path / "registry.json",
+        runtime_root=tmp_path / "runtime",
+    )
+
+
+def test_should_run_delivers_full_fine_rule_on_goal_boundary(tmp_path: Path) -> None:
+    fine = _should_run_packet(tmp_path, "fine")
+    standard = _should_run_packet(tmp_path, "standard")
+
+    fine_profile = fine["goal_boundary"]["execution_profile"]
+    assert fine_profile["turn_granularity"] == "fine"
+    assert fine_profile["turn_rule"] == FINE_GRAINED_TURN_RULE
+    assert fine["execution_profile"]["turn_granularity"] == "fine"
+    envelope = build_turn_envelope(fine)
+    assert envelope["boundary"]["execution_profile"]["turn_rule"] == FINE_GRAINED_TURN_RULE
+    assert envelope["compaction"]["within_budget"] is True
+
+    standard_profile = (standard.get("goal_boundary") or {}).get("execution_profile") or {}
+    assert "turn_granularity" not in standard_profile and "turn_rule" not in standard_profile
+    assert "turn_granularity" not in (standard.get("execution_profile") or {})

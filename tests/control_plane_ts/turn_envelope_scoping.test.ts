@@ -6,10 +6,11 @@ import {visionAuthoringContract} from "../../loopx/control_plane/goals/vision_ch
 import {progressiveContextPlan} from "../../loopx/control_plane/quota/progressive_context.ts";
 import {evaluateTurnEnvelope} from "../../loopx/control_plane/quota/turn_envelope.ts";
 import {canonicalHash} from "../../loopx/control_plane/quota/turn_envelope_codec.ts";
-import {replanGoalContext} from "../../loopx/control_plane/quota/turn_envelope_references.ts";
+import {replanGoalContext, resolveExploreGuidance} from "../../loopx/control_plane/quota/turn_envelope_references.ts";
 import {
   SCOPED_OUTCOME_PROJECTION_MODE,
   compactRoutineSettlementPlan,
+  capturedHostExploreGuidanceReadCommand,
   scopeTurnGoalAcceptance,
 } from "../../loopx/control_plane/quota/turn_envelope_scoping.ts";
 
@@ -939,6 +940,48 @@ test("compactRoutineSettlementPlan trims non-explore graph boilerplate on unsett
   replan.effective_action = "autonomous_replan_required";
   (replan as JsonObject).replan_action_packet = {schema_version: "replan_action_packet_v0"};
   assert.equal(compactRoutineSettlementPlan(replan, {captureReferenceFile: "/tmp/ref.json", cliArgv: ["loopx"]}), replan);
+});
+
+test("captured Host defers only known optional Explore authoring to the original observation", () => {
+  const source = baseNormalPayload(4);
+  const channel = (source.interaction_contract as JsonObject).agent_channel as JsonObject;
+  const context = channel.work_context as JsonObject;
+  const [explore, other] = context.sources as JsonObject[];
+  context.sources = [other, explore];
+  context.stride_meta_goal = {meta_goal: {todo_id: "todo-current"}, latest_verification: {evidence_ref: "evidence:measured-build"}};
+  const before = structuredClone(source);
+  const header = {turn_key: "sha256:" + "1".repeat(64), detail_ref: {captured_decision: {
+    path: "/private/fixture files/decision.json", sha256: "2".repeat(64), turn_key: "sha256:" + "1".repeat(64),
+  }}};
+  const project = (decision = source, capture: JsonObject = header, argv = ["loopx"]) =>
+    resolveExploreGuidance(decision, context, capturedHostExploreGuidanceReadCommand(decision, context, capture, argv));
+  const opening = project();
+  const [, projectedSource] = opening.sources as JsonObject[];
+  const graph = (projectedSource.content as JsonObject).graph as JsonObject;
+  const original = (explore.content as JsonObject).graph as JsonObject;
+  assert.deepEqual(source, before);
+  assert.equal(opening.stride_meta_goal, context.stride_meta_goal);
+  assert.equal((opening.sources as JsonObject[])[0], other);
+  assert.equal(graph.result_writeback_guidance, undefined);
+  assert.equal(graph.result_attachment_template, original.result_attachment_template);
+  assert.equal(graph.result_writeback_guidance_summary_only, true);
+  assert.equal(graph.result_writeback_guidance_cold_read_command,
+    `loopx --format json quota context-read --capture-file '/private/fixture files/decision.json' ` +
+    `--capture-sha256 ${"2".repeat(64)} --select /interaction_contract/agent_channel/work_context/sources/1/content/graph/result_writeback_guidance`);
+
+  assert.deepEqual(project(source, {}, ["loopx"]), context);
+  assert.deepEqual(project(source, header, []), context);
+  assert.deepEqual(project(source, {...header, turn_key: "sha256:" + "3".repeat(64)}), context);
+  assert.deepEqual(project({...source, selected_todo: {todo_id: "todo-current", required_capabilities: ["explore"]}}), context);
+  assert.deepEqual(project({...source, selected_todo: {todo_id: "another-todo"}}), context);
+  assert.deepEqual(project({...source, contract_binding: {include_vision_detail: true}}), context);
+  const unsettled = {...context, stride_meta_goal: {meta_goal: {todo_id: "todo-current"}}};
+  assert.equal(capturedHostExploreGuidanceReadCommand(source, unsettled, header, ["loopx"]), null);
+  const custom = structuredClone(context);
+  const customGraph = ((custom.sources as JsonObject[])[1].content as JsonObject).graph as JsonObject;
+  customGraph.result_writeback_guidance = "Exact caller-provided authoring contract.";
+  assert.deepEqual(resolveExploreGuidance(source, custom,
+    capturedHostExploreGuidanceReadCommand(source, custom, header, ["loopx"])), custom);
 });
 
 test("compactRoutineSettlementPlan keeps explore graph cold_read_command scoped to content.todo_id", () => {

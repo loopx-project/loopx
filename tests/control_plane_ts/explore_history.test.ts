@@ -1,8 +1,17 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {readFileSync} from "node:fs";
+import {fileURLToPath} from "node:url";
 import {parseExploreHistoryPage, projectExploreHistory, layoutExploreHistory, groupUnlinkedHistoryQuestions} from "../../loopx/control_plane/presentation/explore_history.ts";
-import {researchRecordGroups} from "../../apps/presentation/dashboard/src/features/personal-workspace/research-record-search.ts";
+import {importLegacyDashboardModule, legacyDashboardPath} from "./legacy_dashboard_paths.ts";
+
+const repoRoot = fileURLToPath(new URL("../../", import.meta.url));
+const {researchRecordGroups} = await importLegacyDashboardModule<{
+  researchRecordGroups: (
+    events: readonly unknown[],
+    nodes?: readonly unknown[],
+  ) => Array<{events: Array<{event_id: string}>}>;
+}>(repoRoot, "src/features/personal-workspace/research-record-search.ts");
 
 const goal = "history-fixture";
 const event = (extra: Record<string, unknown> = {}) => parseExploreHistoryPage({ok: true, goal_id: goal,
@@ -224,7 +233,7 @@ test("three unchanged research checkpoints retain their actual findings and miss
     ["edgebench-graph-checkpoint-history.json", "b105de360ed7d015ae5d7bf96b545879e12507b1fc97eaeb5fb6fa2c0bbc00ab", 134, 66, 68, 34],
     ["edgebench-ad-checkpoint-history.json", "de04b679e9f382b650e891e5c7dd7146bc690500435c511f107c9d24da4f4efa", 105, 48, 57, 0],
   ] as const) {
-    const capture = JSON.parse(readFileSync(new URL(`../../apps/presentation/dashboard/src/data/fixtures/${name}`, import.meta.url), "utf8"));
+    const capture = JSON.parse(readFileSync(legacyDashboardPath(repoRoot, "src/data/fixtures", name), "utf8"));
     const rows = parseExploreHistoryPage({ok: true, goal_id: capture.goal_id, total: capture.events.length, next_cursor: null, items: capture.events}, capture.goal_id).items;
     const view = projectExploreHistory(rows, capture.goal_id), timeline = buildExploreTimeline(view.nodes, view.edges, view.events);
     assert.equal(capture.source_sha256, digest);
@@ -270,4 +279,48 @@ test("decision history groups by declared question, never title, after time filt
     [["backfill", "old"], ["other"]], "Filter first; group ordering and counts reflect the selected interval");
   assert.deepEqual(groupExploreTimelineDecisions(timeline, 1), []);
   assert.equal(view.nodes.find(node => node.id === "a")!.latest.status, "open", "Presentation never changes the state owner");
+});
+
+test("cross-result_id explicit supersedes moves older refuted findings to node revisions and breaks cycles in append order", () => {
+  const nodeEvt = event({event_id: "n1", result_id: "node-a", title: "Kernel Node"});
+  const oldRefuted = event({
+    event_id: "ev-old-v1",
+    event_kind: "finding",
+    result_id: "finding-v1",
+    node_id: "node-a",
+    status: "refuted",
+    evidence_refs: ["artifact:v1-fail"],
+  });
+  const newConfirmed = event({
+    event_id: "ev-new-v2",
+    event_kind: "finding",
+    result_id: "finding-v2",
+    node_id: "node-a",
+    supersedes: "ev-old-v1",
+    status: "confirmed",
+    evidence_refs: ["artifact:v2-pass"],
+  });
+  const viewByEvent = projectExploreHistory([nodeEvt, oldRefuted, newConfirmed], goal);
+  assert.deepEqual(viewByEvent.findings.map(f => f.event_id), ["ev-new-v2"]);
+  assert.deepEqual(viewByEvent.nodes[0]!.findings.map(f => f.event_id), ["ev-new-v2"]);
+  assert.deepEqual(
+    viewByEvent.nodes[0]!.revisions.filter(r => r.event_kind === "finding").map(r => r.event_id),
+    ["ev-old-v1"],
+  );
+
+  // Explicit supersedes targeting result_id across multiple revisions of the old result_id
+  const oldRev2 = {...oldRefuted, event_id: "ev-old-v1b", evidence_refs: ["artifact:v1b-fail"]};
+  const newByResultId = {...newConfirmed, supersedes: "finding-v1"};
+  const viewByResult = projectExploreHistory([nodeEvt, oldRefuted, oldRev2, newByResultId], goal);
+  assert.deepEqual(viewByResult.findings.map(f => f.event_id), ["ev-new-v2"]);
+  assert.deepEqual(
+    viewByResult.nodes[0]!.revisions.filter(r => r.event_kind === "finding").map(r => r.event_id),
+    ["ev-old-v1", "ev-old-v1b"],
+  );
+
+  // Cycle safety: later appended finding remains unsuperseded survivor
+  const cycA = event({event_id: "cyc-a", event_kind: "finding", result_id: "ra", node_id: "node-a", supersedes: "cyc-b", status: "refuted"});
+  const cycB = event({event_id: "cyc-b", event_kind: "finding", result_id: "rb", node_id: "node-a", supersedes: "cyc-a", status: "confirmed"});
+  const viewCycle = projectExploreHistory([nodeEvt, cycA, cycB], goal);
+  assert.deepEqual(viewCycle.findings.map(f => f.event_id), ["cyc-b"]);
 });

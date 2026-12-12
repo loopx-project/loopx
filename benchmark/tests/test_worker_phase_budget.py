@@ -1089,7 +1089,18 @@ interrupted.wait(5)
     orig_popen = worker.subprocess.Popen
 
     def spy_popen(cmd, *args, **kwargs):
-        if isinstance(cmd, (list, tuple)) and cmd and str(cmd[0]) != "ioreg":
+        if (
+            isinstance(cmd, (list, tuple))
+            and cmd
+            and str(cmd[0]) != "ioreg"
+            and not (
+                Path(str(cmd[0])).name == "node"
+                and (
+                    list(cmd[1:]) == ["--version"]
+                    or any("effect_runtime_server.ts" in str(arg) for arg in cmd[1:])
+                )
+            )
+        ):
             popen_commands.append(list(cmd))
         return orig_popen(cmd, *args, **kwargs)
 
@@ -1167,7 +1178,18 @@ def test_turn_positive_shrink_flips_phase_selected_timeout_and_sets_budget_exhau
     orig_popen = worker.subprocess.Popen
 
     def spy_popen(cmd, *args, **kwargs):
-        if isinstance(cmd, (list, tuple)) and cmd and str(cmd[0]) != "ioreg":
+        if (
+            isinstance(cmd, (list, tuple))
+            and cmd
+            and str(cmd[0]) != "ioreg"
+            and not (
+                Path(str(cmd[0])).name == "node"
+                and (
+                    list(cmd[1:]) == ["--version"]
+                    or any("effect_runtime_server.ts" in str(arg) for arg in cmd[1:])
+                )
+            )
+        ):
             popen_commands.append(list(cmd))
         return orig_popen(cmd, *args, **kwargs)
 
@@ -1347,7 +1369,18 @@ out_path.write_text(json.dumps({{
     orig_popen = worker.subprocess.Popen
 
     def spy_popen(cmd, *args, **kwargs):
-        if isinstance(cmd, (list, tuple)) and cmd and str(cmd[0]) != "ioreg":
+        if (
+            isinstance(cmd, (list, tuple))
+            and cmd
+            and str(cmd[0]) != "ioreg"
+            and not (
+                Path(str(cmd[0])).name == "node"
+                and (
+                    list(cmd[1:]) == ["--version"]
+                    or any("effect_runtime_server.ts" in str(arg) for arg in cmd[1:])
+                )
+            )
+        ):
             popen_commands.append(list(cmd))
         return orig_popen(cmd, *args, **kwargs)
 

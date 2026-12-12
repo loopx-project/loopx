@@ -337,13 +337,25 @@ test("prose bytes may change only while the canonical previous partition remains
 });
 
 test("Python and TypeScript entry identity include the same root and lineage", async () => {
-  const source = sha("source"); const root = sha("root");
-  const script = "from loopx.control_plane.coordination.local_authority_shadow_outbox import entry_identity\nprint(entry_identity(goal_id='goal-a',partition='leases',seq=7,source_ref='" + source + "',capture_lineage_id='lineage-a',source_root_digest='" + root + "'))";
-  const result = await execFileAsync(PYTHON, ["-c", script],
-    { cwd: join(import.meta.dirname, "..", "..") });
-  assert.equal(result.stdout.trim(), outboxEntryIdentity("goal-a", "leases", 7, source, "lineage-a", root));
-  assert.notEqual(outboxEntryIdentity("goal-a", "leases", 7, source, "lineage-a", root),
+  const source = sha("source");
+  const root = sha("root");
+  const script = [
+    "import sys",
+    "from loopx.control_plane.coordination.local_authority_shadow_history import entry_identity",
+    "print(entry_identity(goal_id='goal-a', partition='leases', seq=7, source_ref=sys.argv[1],",
+    "    capture_lineage_id='lineage-a', source_root_digest=sys.argv[2]))",
+  ].join("\n");
+  const result = await execFileAsync(
+    PYTHON,
+    ["-c", script, source, root],
+    { cwd: join(import.meta.dirname, "..", "..") },
+  );
+  const identity = outboxEntryIdentity("goal-a", "leases", 7, source, "lineage-a", root);
+  assert.equal(result.stdout.trim(), identity);
+  assert.notEqual(identity,
     outboxEntryIdentity("goal-a", "leases", 7, source, "lineage-b", root));
+  assert.notEqual(identity,
+    outboxEntryIdentity("goal-a", "leases", 7, source, "lineage-a", sha("other root")));
 });
 
 test("Python and TypeScript share the stable Todo partition digest", async () => {

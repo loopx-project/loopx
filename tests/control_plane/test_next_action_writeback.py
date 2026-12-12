@@ -343,7 +343,7 @@ def test_canonical_step_uses_tasks_without_a_markdown_display(canonical_projecti
 
 
 def test_unavailable_canonical_reader_never_uses_stale_markdown(tmp_path, monkeypatch):
-    from loopx.control_plane.work_items import refresh_recommendation
+    from loopx.control_plane.work_items import recommendation_source_io as refresh_recommendation
     registry, state, runtime, _ = fixture(tmp_path)
     original_state = state.read_text()
     def unavailable(**kwargs):

@@ -93,6 +93,24 @@ def test_reply_context_lookup_does_not_trust_unrelated_text_mentions() -> None:
         {"mentions": [{"name": bot_name}], "mentioned": True, "parent_id": "om_parent"},
         bot_display_name=bot_name,
     )
+    assert lark_event_requires_reply_context_lookup(
+        {
+            "message_id": "om_reply",
+            "mentions": [{"name": bot_name}],
+            "mentioned": True,
+            "root_id": "om_root",
+        },
+        bot_display_name=bot_name,
+    )
+    assert not lark_event_requires_reply_context_lookup(
+        {
+            "message_id": "om_root",
+            "mentions": [{"name": bot_name}],
+            "mentioned": True,
+            "root_id": "om_root",
+        },
+        bot_display_name=bot_name,
+    )
 
 
 @pytest.mark.parametrize("raw,expected", [
@@ -264,6 +282,212 @@ def test_formatted_lookup_preserves_event_ancestry_and_thread_context() -> None:
     direct = enrich_lark_event_reply_context({"message_id": "om_current", "parent_id": "om_root"}, **options)
     assert direct["reply_context"]["content"] == "Review the draft."
     assert direct["parent_id"] == "om_root"
+
+    formatted = {**current, "reply_to": "om_root"}
+    alias = enrich_lark_event_reply_context({"message_id": "om_current"}, **{**options, "current_message": formatted})
+    assert alias["parent_id"] == "om_root"
+    assert alias["reply_context"] == direct["reply_context"]
+    assert not alias["reply_to_bot"]
+    unconfirmed = enrich_lark_event_reply_context({"message_id": "om_current", "reply_to": "om_root"}, **options)
+    assert not unconfirmed.get("parent_id")
+    assert "reply_context" not in unconfirmed
+    conflict = enrich_lark_event_reply_context({"message_id": "om_current", "parent_id": "om_other"},
+                                               **{**options, "current_message": formatted})
+    assert not conflict["reply_context_verified"]
+    assert conflict["message_context_status"] == "message_context_unavailable"
+    assert "reply_context" not in conflict
+
+
+def test_thread_reply_to_bot_authored_root_without_parent_id_sets_reply_to_bot() -> None:
+    bot_root = {
+        "message_id": "om_bot_root",
+        "chat_id": "oc_fixture",
+        "thread_id": "omt_bot_topic",
+        "thread_message_position": "-1",
+        "content": "Status update from bot.",
+        "sender": {"sender_type": "app", "id": "cli_fixture_bot"},
+    }
+    other_bot_root = {
+        **bot_root,
+        "message_id": "om_other_bot_root",
+        "thread_id": "omt_other_bot_topic",
+        "sender": {"sender_type": "app", "id": "cli_other_bot"},
+    }
+    human_reply = {
+        "message_id": "om_topic_reply",
+        "chat_id": "oc_fixture",
+        "root_id": "om_bot_root",
+        "thread_id": "omt_bot_topic",
+        "thread_message_position": "1",
+        "content": "Please continue with option B.",
+        "sender": {"sender_type": "user", "id": "ou_fixture"},
+    }
+    human_quote_of_human = {
+        "message_id": "om_human_quote",
+        "chat_id": "oc_fixture",
+        "root_id": "om_bot_root",
+        "parent_id": "om_topic_reply",
+        "thread_id": "omt_bot_topic",
+        "thread_message_position": "2",
+        "content": "Agreed with the previous note.",
+        "sender": {"sender_type": "user", "id": "ou_fixture_two"},
+    }
+    other_bot_reply = {
+        **human_reply,
+        "message_id": "om_other_bot_reply",
+        "sender": {"sender_type": "app", "id": "cli_other_bot"},
+    }
+    human_reply_to_other_bot = {
+        **human_reply,
+        "message_id": "om_reply_other_bot",
+        "root_id": "om_other_bot_root",
+        "thread_id": "omt_other_bot_topic",
+    }
+    messages = {
+        "om_bot_root": {**bot_root, "thread_replies": [human_reply, human_quote_of_human]},
+        "om_other_bot_root": {**other_bot_root, "thread_replies": [human_reply_to_other_bot]},
+        "om_topic_reply": human_reply,
+        "om_human_quote": human_quote_of_human,
+        "om_other_bot_reply": other_bot_reply,
+        "om_reply_other_bot": human_reply_to_other_bot,
+    }
+
+    def runner(argv: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        mid = argv[argv.index("--message-ids") + 1]
+        return subprocess.CompletedProcess(
+            argv,
+            0,
+            json.dumps({"ok": True, "data": {"messages": [messages[mid]]}}),
+            "",
+        )
+
+    options = dict(
+        runner=runner,
+        command_prefix=["lark-cli"],
+        profile="fixture-bot",
+        profile_app_id="cli_fixture_bot",
+        configured_chat_id="oc_fixture",
+        sleeper=lambda _: None,
+    )
+
+    # Feishu topic reply under a bot-authored root sets root_id + thread_id with empty parent_id.
+    enriched = enrich_lark_event_reply_context(
+        {"message_id": "om_topic_reply", "chat_id": "oc_fixture", "root_id": "om_bot_root"},
+        **options,
+    )
+    assert enriched["reply_context_verified"] is True
+    assert enriched["reply_to_bot"] is True
+    assert "parent_id" not in enriched
+    assert "reply_context" not in enriched
+    assert enriched["thread_context"]["root_message_id"] == "om_bot_root"
+
+    # Explicit parent_id pointing to another human inside the bot's topic stays reply_to_bot=False.
+    quoted_human = enrich_lark_event_reply_context(
+        {
+            "message_id": "om_human_quote",
+            "chat_id": "oc_fixture",
+            "root_id": "om_bot_root",
+            "parent_id": "om_topic_reply",
+        },
+        **options,
+    )
+    assert quoted_human["reply_context_verified"] is True
+    assert quoted_human["reply_to_bot"] is False
+
+    # Topic root authored by a different bot stays reply_to_bot=False.
+    other_root = enrich_lark_event_reply_context(
+        {"message_id": "om_reply_other_bot", "chat_id": "oc_fixture", "root_id": "om_other_bot_root"},
+        **options,
+    )
+    assert other_root["reply_context_verified"] is True
+    assert other_root["reply_to_bot"] is False
+
+    # Another app replying in this bot's topic stays reply_to_bot=False.
+    app_reply = enrich_lark_event_reply_context(
+        {"message_id": "om_other_bot_reply", "chat_id": "oc_fixture", "root_id": "om_bot_root"},
+        **options,
+    )
+    assert app_reply["reply_context_verified"] is True
+    assert app_reply["reply_to_bot"] is False
+
+    # A root message referencing itself cannot be a reply to itself.
+    self_root = enrich_lark_event_reply_context(
+        {"message_id": "om_bot_root", "chat_id": "oc_fixture", "root_id": "om_bot_root"},
+        **options,
+    )
+    assert self_root["reply_to_bot"] is False
+
+
+def test_thread_reply_to_bot_root_persists_and_projects_reply_due(tmp_path: Path) -> None:
+    from loopx.extensions.lark.event_inbox import (
+        ingest_lark_event_inbox,
+        project_lark_event_inbox_urgency,
+    )
+
+    project, _collector = _operation_callback_project(tmp_path)
+    inbox_config = project / ".loopx" / "config" / "lark" / "inbox.json"
+    ingest = ingest_lark_event_inbox(
+        project=project,
+        config_path=inbox_config,
+        events=[
+            {
+                "schema_version": "lark_event_inbox_event_v0",
+                "message_id": "om_topic_reply",
+                "root_id": "om_bot_root",
+                "thread_id": "omt_bot_topic",
+                "create_time": "2026-08-26T09:59:00Z",
+                "content": "Proceed with option B.",
+                "sender_type": "user",
+                "reply_context_verified": True,
+                "reply_to_bot": True,
+            },
+            {
+                "schema_version": "lark_event_inbox_event_v0",
+                "message_id": "om_unanchored_claim",
+                "create_time": "2026-08-26T09:59:01Z",
+                "content": "No parent or root id.",
+                "sender_type": "user",
+                "reply_context_verified": True,
+                "reply_to_bot": True,
+            },
+            {
+                "schema_version": "lark_event_inbox_event_v0",
+                "message_id": "om_self_root",
+                "root_id": "om_self_root",
+                "create_time": "2026-08-26T09:59:02Z",
+                "content": "Self root claim.",
+                "sender_type": "user",
+                "reply_context_verified": True,
+                "reply_to_bot": True,
+            },
+        ],
+        execute=True,
+    )
+    assert ingest["accepted_count"] == 3
+
+    saved_reply = json.loads(
+        (project / ".loopx/inbox/operation/om_topic_reply.json").read_text(encoding="utf-8")
+    )
+    assert "parent_id" not in saved_reply
+    assert saved_reply["root_id"] == "om_bot_root"
+    assert saved_reply["reply_to_bot"] is True
+    assert saved_reply["addressed_to_bot"] is True
+    assert saved_reply["addressing_source"] == "verified_reply"
+
+    saved_unanchored = json.loads(
+        (project / ".loopx/inbox/operation/om_unanchored_claim.json").read_text(encoding="utf-8")
+    )
+    assert saved_unanchored["reply_to_bot"] is False
+    saved_self_root = json.loads(
+        (project / ".loopx/inbox/operation/om_self_root.json").read_text(encoding="utf-8")
+    )
+    assert saved_self_root["reply_to_bot"] is False
+
+    urgency = project_lark_event_inbox_urgency(project=project, config_path=inbox_config)
+    assert urgency["reply_to_bot_count"] == 1
+    assert urgency["attention_required_count"] == 1
+    assert urgency["reply_due"] is True
+
 
 
 def _operation_callback_project(tmp_path: Path) -> tuple[Path, Path]:

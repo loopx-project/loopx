@@ -37,7 +37,7 @@ from loopx.kunluncode_goal_mode.runtime import (
 # separate packaging boundaries, so they are not required to agree on a
 # spelling. Bump MCP_SDK_VERSION alone; the probe and the user-facing message
 # below derive from it.
-MCP_SDK_VERSION = "1.28.1"
+MCP_SDK_VERSION = "1.30.0"
 MCP_REQUIREMENT = f"mcp=={MCP_SDK_VERSION}"
 MCP_SCRIPT = Path(__file__).with_name("server.py").resolve()
 DEFAULT_MCP_VENV = (

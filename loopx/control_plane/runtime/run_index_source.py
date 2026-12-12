@@ -1,0 +1,109 @@
+"""Decode the canonical JSONL Run index before projecting artifact availability."""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+from collections.abc import Callable
+from dataclasses import dataclass
+from pathlib import Path
+
+from .run_index_duplicates import index_identity
+
+
+RunIndexSourceRevision = tuple[int, int, int, int, int]
+
+
+@dataclass(frozen=True, slots=True)
+class RunIndexSnapshot:
+    records: list[dict[str, object]]
+    raw_count: int
+    digest: str | None
+    invalid_count: int = 0
+    # Rows that are not text at all, so even their goal and kind are unknown.
+    undecodable_count: int = 0
+    source_revision: RunIndexSourceRevision | None = None
+
+
+RunIndexObserver = Callable[[str, Path, RunIndexSourceRevision, RunIndexSnapshot], None]
+
+
+def _run_index_revision(info: os.stat_result) -> RunIndexSourceRevision:
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+def run_index_source_revision(path: Path) -> RunIndexSourceRevision | None:
+    """Identify a local index revision for reuse within the current read."""
+    try:
+        return _run_index_revision(path.stat())
+    except OSError:
+        return None
+
+
+def read_run_index_snapshot(
+    path: Path,
+    *,
+    tolerate_undecodable: bool,
+    skip_invalid_encoding: bool,
+    observe_source_revision: bool,
+) -> RunIndexSnapshot:
+    """Read stable source facts and merge existing index overlays in source order."""
+    try:
+        stream = path.open("rb")
+    except FileNotFoundError:
+        return RunIndexSnapshot(records=[], raw_count=0, digest=None)
+
+    records: list[dict[str, object]] = []
+    positions: dict[tuple[str, str, str], int] = {}
+    raw_count = 0
+    invalid_count = 0
+    undecodable_count = 0
+    digest = hashlib.sha256()
+
+    with stream:
+        revision = _run_index_revision(os.fstat(stream.fileno())) if observe_source_revision else None
+        for encoded_line in stream:
+            digest.update(encoded_line)
+            try:
+                line = encoded_line.decode("utf-8")
+            except UnicodeDecodeError:
+                if not (tolerate_undecodable or skip_invalid_encoding):
+                    raise
+                # A write torn inside a multibyte character leaves bytes that
+                # are not text. The caller asked to see the damage as a count.
+                raw_count += 1
+                invalid_count += 1
+                if tolerate_undecodable:
+                    undecodable_count += 1
+                continue
+            if not line.strip():
+                continue
+            raw_count += 1
+            try:
+                item = json.loads(line)
+            except json.JSONDecodeError:
+                invalid_count += 1
+                continue
+            if not isinstance(item, dict):
+                invalid_count += 1
+                continue
+
+            key = index_identity(item)
+            # These are observations, never persisted index authority.
+            item.pop("json_exists", None)
+            item.pop("markdown_exists", None)
+            if key in positions:
+                records[positions[key]].update(item)
+            else:
+                positions[key] = len(records)
+                records.append(item)
+        if revision is not None and revision != _run_index_revision(os.fstat(stream.fileno())):
+            revision = None
+    return RunIndexSnapshot(
+        records=records,
+        raw_count=raw_count,
+        digest=f"sha256:{digest.hexdigest()}",
+        invalid_count=invalid_count,
+        undecodable_count=undecodable_count,
+        source_revision=revision,
+    )

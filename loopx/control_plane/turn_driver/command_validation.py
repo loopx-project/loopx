@@ -11,7 +11,7 @@ from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
-from .transaction import LoopXTurnResultKind
+from .transaction import STOP_RESULT_KINDS, LoopXTurnResultKind
 
 
 HOST_ARG_MAX_COUNT = 32
@@ -43,6 +43,38 @@ def _normalize_argv(value: Sequence[str], *, label: str) -> list[str]:
 
 def normalize_host_argv(value: Sequence[str]) -> list[str]:
     return _normalize_argv(value, label="host")
+
+
+def turn_transport_refusal(
+    *,
+    argv: Sequence[str] | None,
+    built_in: bool,
+    role_profile: object,
+    needs_host: bool,
+    request_schema: str,
+    adapter_schema: str | None,
+    journal: Mapping[str, object] | None,
+    recovery: Mapping[str, object] | None,
+    task_validator: TaskValidator | None,
+    recorded_role_profile: object = None,
+) -> str | None:
+    """Check the selected transport against the locked journal before effects."""
+    if needs_host and role_profile != recorded_role_profile:
+        return "This Turn needs its original Host role profile before another invocation."
+    if argv is not None:
+        return host_request_schema_mismatch(request_schema, adapter_schema) if needs_host else None
+    if built_in:
+        return None
+    if needs_host or recovery is None or recovery["reinvoke_host"]:
+        return "This Turn needs a host invocation. Supply --host-adapter-command-json."
+    if recovery["resume_from"] == "validation" and task_validator is None:
+        stored_result = journal.get("host_result") if journal is not None else None
+        if (
+            not isinstance(stored_result, Mapping)
+            or str(stored_result.get("result_kind")) not in STOP_RESULT_KINDS
+        ):
+            return "The saved result still needs independent validation. Supply --validation-command-json."
+    return None
 
 
 def host_request_schema_mismatch(required_schema: str, declared_schema: str | None) -> str | None:

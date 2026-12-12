@@ -18,7 +18,7 @@ def queue_input_body(action="edit", revision=0, operation="input-1", message="Co
 @pytest.mark.parametrize("warm", [False, True])
 def test_http_replay_read_failure_preserves_one_dispatch(ordinary, monkeypatch, delivery, warm):  # noqa: F811
     import errno
-    from pathlib import Path
+    from loopx.chat import ingress_discovery
     from loopx.chat_store import ChatSessionStore
 
     store, runtime, contexts, request, capture, *_ = ordinary
@@ -32,29 +32,42 @@ def test_http_replay_read_failure_preserves_one_dispatch(ordinary, monkeypatch, 
         code, first = request(endpoint, body)
         assert code == 202
         assert runtime.wait_for_turn(session_id=sid, turn_id=first["turn_id"], timeout_sec=10)["status"] == "completed"
+        with runtime.lock:
+            queue_worker = runtime.session_queue_threads.get(sid)
+        if queue_worker is not None:
+            queue_worker.join(timeout=10)
+            assert not queue_worker.is_alive()
         if warm:
             store.queued_turns(sid, strict=True)
         else:
             store.__dict__.pop("_terminal_turn_discovery", None)
+        store._forget_client_turn_hint(sid, body["client_turn_id"])
         path, messages = store._turn_path(sid, first["turn_id"]), store.messages(sid)
-        original_read, count = Path.read_text, 0
+        original_read, count = ingress_discovery.read_strict_turn_state, 0
+        # Hit the replay readback for a warm managed request; otherwise
+        # hit the first strict verification of the existing Turn.
+        fail_at = 2 if warm and delivery is None else 1
 
-        def fail_once(candidate, *args, **kwargs):
+        def fail_once(candidate, *, session_id):
             nonlocal count
             if candidate == path:
                 count += 1
-                if count == (1 if warm else 2):
+                if count == fail_at:
                     raise OSError(errno.EIO, "synthetic transient read failure")
-            return original_read(candidate, *args, **kwargs)
+            return original_read(candidate, session_id=session_id)
 
         with monkeypatch.context() as patch:
-            patch.setattr(Path, "read_text", fail_once)
+            patch.setattr(ingress_discovery, "read_strict_turn_state", fail_once)
             code, response = request(endpoint, body)
-            assert code in {202, 400}
-            if code == 202:
-                assert response["turn_id"] == first["turn_id"] and not response["created"]
+            assert count == fail_at
+            assert code == 503, response
+            assert response["error_code"] == "chat_turn_acceptance_unavailable"
+            assert response["turn_replay_safe"] is True
+            assert "delivery_state" not in response
         assert ChatSessionStore(store.root.parent).messages(sid) == messages
-        assert request(endpoint, body)[1]["turn_id"] == first["turn_id"]
+        code, replayed = request(endpoint, body)
+        assert code == 202 and replayed["turn_id"] == first["turn_id"] and not replayed["created"]
+        assert request(endpoint, {**body, "message": "Different input with the same identity"})[0] == 400
         assert sum(json.loads(line).get("method") == "turn/start" for line in capture.read_text().splitlines()) == 1
     finally:
         runtime.close()

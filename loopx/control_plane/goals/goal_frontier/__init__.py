@@ -25,9 +25,13 @@ from ...todos.todo_semantics import (
     todo_summary_open_task_counts,
 )
 from ...todos.user_gate import open_todo_count as _open_todo_count
-from ...work_items.autonomous_replan_ack import autonomous_replan_ack_matches_frontier
+from ...work_items.autonomous_replan_ack import (
+    autonomous_replan_ack_matches_frontier as autonomous_replan_ack_matches_frontier,
+)
+from ...work_items.autonomous_replan_policy import AUTONOMOUS_REPLAN_DEFAULT_STOP_CONDITION
 from ...work_items.autonomous_replan_obligation import (
     MONITOR_NO_CHANGE_STREAK_THRESHOLD,
+    build_autonomous_replan_obligation_payload,
     ensure_replan_novelty_policy,
     with_replan_novelty_guidance,
 )
@@ -57,7 +61,8 @@ from .ack_policy import (
     _vision_gap_acknowledged as _vision_gap_acknowledged,
     _vision_gap_acknowledgement,
     attach_rejected_replan_feedback,
-    autonomous_replan_ack_satisfies_obligation,
+    frontier_review_acknowledged,
+    obligation_satisfied_by_ack,
     projected_autonomous_replan_ack_for_agent as projected_autonomous_replan_ack_for_agent,
     receipt_bound_delegation_successor_candidate,
     replan_successor_transition_ack,
@@ -125,7 +130,6 @@ Payload = dict[str, object]
 PayloadView = Mapping[str, object]
 
 AUTONOMOUS_REPLAN_SCOPE_SCHEMA_VERSION = "autonomous_replan_scope_v0"
-MONITOR_NO_CHANGE_STREAK_TRIGGER = "monitor_no_change_streak"
 
 _REPLAN_OWNER_KEYS = ("agent_id", "claimed_by", "bound_agent", "owner_agent", "target_agent", "blocks_agent")
 
@@ -567,6 +571,7 @@ def build_goal_frontier_projection_from_summaries(
     agent_todo_summary: Payload | None, work_lane_contract: PayloadView | None,
     replan_obligation: PayloadView | None, acceptance_gaps: Sequence[PayloadView] | None = None,
     vision_wait_state: PayloadView | None = None, fallback_gaps: list[Payload] | None = None,
+    todo_backlog_hygiene: PayloadView | None = None,
     _frontier_counts: dict[str, int] | None = None,
 ) -> Payload:
     user_counts = _summary_task_counts(user_todo_summary)
@@ -591,6 +596,7 @@ def build_goal_frontier_projection_from_summaries(
         monitor_only_lane=monitor_only_lane, replan_obligation=replan_obligation,
         acceptance_gaps=acceptance_gaps, vision_wait_state=vision_wait_state, fallback_gaps=fallback_gaps,
         deferred_successors=_deferred_successors(agent_todo_summary, agent_id=agent_id),
+        todo_backlog_hygiene=todo_backlog_hygiene,
     )
     source_completeness, terminal_state = derive_goal_terminal_state(
         user_todo_summary=user_todo_summary, agent_todo_summary=agent_todo_summary, projection=projection,
@@ -639,20 +645,6 @@ def _collect_source_acceptance_gaps(
     ):
         return [gap for gap in gaps if gap.get("kind") != outcome_continuity.VISION_CHECKPOINT_MISSING_TRIGGER]
     return gaps
-
-
-def _obligation_satisfied_by_ack(
-    obligation: Payload | None, ack: Payload | None, *,
-    acceptance_gaps: list[Payload], todo_succession_gap_open: bool,
-) -> bool:
-    return bool(
-        obligation
-        and autonomous_replan_ack_satisfies_obligation(
-            ack, replan_obligation=obligation, acceptance_gaps=acceptance_gaps,
-            todo_succession_gap_open=todo_succession_gap_open,
-        )
-        and autonomous_replan_ack_matches_frontier(ack, obligation)
-    )
 
 
 def _collect_historical_ack_candidates(
@@ -767,6 +759,9 @@ def build_goal_frontier_projection_context_from_status(
     receipt_bound_replan_review: PayloadView | None = None,
     replan_explore_reader: Callable[[str, str | None], PayloadView | None] | None = None,
     preferred_todo_id: str | None = None,
+    goal_ref: PayloadView | None = None,
+    todo_backlog_hygiene: PayloadView | None = None,
+    triaged_backlog_hygiene_digests: Sequence[str] | None = None,
 ) -> GoalFrontierProjectionContext:
     """Build the quota-facing goal-frontier read model.
 
@@ -827,7 +822,7 @@ def build_goal_frontier_projection_context_from_status(
         acceptance_gaps=source_acceptance_gaps, selectable_advancement_count=selectable_advancement_count,
     )
     acceptance_gaps = (
-        [gap for gap in source_acceptance_gaps if gap.get("kind") in GOAL_ACCEPTANCE_HOLD_TRIGGERS]
+        [gap for gap in source_acceptance_gaps if gap.get("kind") != VISION_ACCEPTANCE_GAP_TRIGGER]
         if vision_wait_state else source_acceptance_gaps
     )
     fallback_gap = declared_fallback_gap_from_agent_vision(
@@ -853,7 +848,7 @@ def build_goal_frontier_projection_context_from_status(
     # still owe this receipt even when the next decision has another duty.
     run_replan_transition_ack = replan_transition_ack
     run_transition_candidate: Payload = {"obligation": replan_obligation, "ack": replan_transition_ack}
-    if autonomous_replan_is_required(replan_obligation) and _obligation_satisfied_by_ack(
+    if autonomous_replan_is_required(replan_obligation) and obligation_satisfied_by_ack(
         replan_obligation, replan_transition_ack or effective_replan_ack,
         acceptance_gaps=source_acceptance_gaps, todo_succession_gap_open=todo_succession_gap_open,
     ):
@@ -886,6 +881,31 @@ def build_goal_frontier_projection_context_from_status(
         monitor_lane_semantically_valid=not goal_vision_state_is_closed(_as_dict(latest_agent_vision).get("state")),
         capability_obligation=_opt_dict(bounded_research.get("obligation")),
     )
+    if (
+        frontier_replan_obligation is None and replan_obligation is None
+        and goal_status == "active" and agent_id and agent_todo_source_items
+        and not vision_wait_state and not selectable_advancement_count
+        and not _ready_deferred_successor_count(agent_todo_summary, agent_id=agent_id)
+        and not _blocking_user_open_count(user_todo_summary)
+        and not _blocking_handoff_gate_count(agent_todo_summary, agent_id=agent_id)
+        and not safe_non_negative_int(summary.get("monitor_due_count"))
+        and any(todo.get("status") == "blocked" for todo in agent_todo_source_items)
+    ):
+        from ...work_items.replan_context_codec import project_blocked_backlog_trigger
+
+        trigger = project_blocked_backlog_trigger(
+            goal_id=goal_id, agent_id=agent_id, source_status=status_payload, todo_items=agent_todo_source_items,
+        )
+        if trigger is not None:
+            frontier_replan_obligation = build_autonomous_replan_obligation_payload(
+                schema_version="autonomous_replan_obligation_v0", stall_threshold=1,
+                trigger_count=1, triggers=[trigger], guidance_actions=[], todo_actions=[],
+                stop_condition=AUTONOMOUS_REPLAN_DEFAULT_STOP_CONDITION, agent_id=agent_id,
+                recommended_action=(
+                    "Review the bounded stale blocked Todo candidates against current Goal evidence and authority. "
+                    "Use existing lifecycle operations for any authorized disposition."
+                ),
+            )
     capability_transitions, frontier_transition_ack = _resolve_frontier_obligation_ack(
         bounded_research=bounded_research, frontier_replan_obligation=frontier_replan_obligation,
         agent_todo_summary=agent_todo_summary, agent_id=agent_id,
@@ -917,9 +937,11 @@ def build_goal_frontier_projection_context_from_status(
         review=receipt_bound_replan_review, obligation_id=receipt_bound_replan_obligation_id,
         agent_id=agent_id, agent_todo_summary=agent_todo_summary, agent_todo_items=agent_todo_source_items,
     )
-    if _obligation_satisfied_by_ack(
+    if frontier_review_acknowledged(
         frontier_replan_obligation, frontier_transition_ack or effective_replan_ack,
+        status_payload=status_payload, goal_id=goal_id, agent_id=agent_id, goal_ref=goal_ref,
         acceptance_gaps=source_acceptance_gaps, todo_succession_gap_open=todo_succession_gap_open,
+        allow_monitor_history=receipt_bound_replan_obligation_id is None,
     ):
         frontier_replan_obligation = None
         replan_transition_ack = frontier_transition_ack
@@ -937,12 +959,14 @@ def build_goal_frontier_projection_context_from_status(
         goal_acceptance_contract=_opt_dict(_as_dict(agent_todo_summary).get("goal_acceptance_contract")),
         receipt_bound_replan_obligation_id=receipt_bound_replan_obligation_id,
         preferred_todo_id=preferred_todo_id,
+        triaged_backlog_hygiene_digests=triaged_backlog_hygiene_digests,
     )
     goal_frontier_projection = build_goal_frontier_projection_from_summaries(
         goal_id=goal_id, agent_id=agent_id, user_todo_summary=user_todo_summary,
         agent_todo_summary=agent_todo_summary, work_lane_contract=work_lane_contract,
         replan_obligation=replan_obligation, acceptance_gaps=acceptance_gaps,
         vision_wait_state=vision_wait_state, fallback_gaps=declared_fallback_gaps,
+        todo_backlog_hygiene=todo_backlog_hygiene,
         _frontier_counts=frontier_counts,
     )
     if not autonomous_replan_is_required(replan_obligation) and (

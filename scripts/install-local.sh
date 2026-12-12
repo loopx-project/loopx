@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# Bash 3.2 spools here-documents in /tmp even when TMPDIR points elsewhere.
 usage() {
-  cat <<'EOF'
-Usage: install-local.sh [--help]
+  printf '%s\n' 'Usage: install-local.sh [--help]
 
 Install LoopX from the current checkout. Installation behavior is configured
 through environment variables; positional arguments are not supported.
@@ -20,12 +20,11 @@ Common environment variables:
   LOOPX_SKILLS_DIR=/path           Install workflow skills into this host-native root.
   LOOPX_SKILL_DEDUPE_OTHER_ROOT=1  Retire managed LoopX skill copies from the alternate well-known root.
   LOOPX_ENTRY_HOST_SURFACE=...     Bind generated $loopx to an exact host (ark-managed-agent).
-  LOOPX_INSTALL_SLASH_COMMANDS=0   Skip Codex and Claude command skills.
+  LOOPX_INSTALL_SLASH_COMMANDS=0   Skip Codex, Claude, OpenCode, and Antigravity command skills.
   LOOPX_INSTALL_OPENCODE=0         Install the OpenCode goal bridge surface.
   LOOPX_INSTALL_DESKTOP_APP=auto   Auto-install/update macOS LoopX.app (Workbench default; 1=force, 0=skip).
   LOOPX_DESKTOP_APP_DIR=/path      Destination directory for LoopX.app (default: /Applications or ~/Applications).
-  CODEX_HOME=/path                 Override the Codex home directory.
-EOF
+  CODEX_HOME=/path                 Override the Codex home directory.'
 }
 
 case "${1:-}" in
@@ -102,7 +101,7 @@ configure_python_runtime() {
     echo "Set LOOPX_PYTHON to a Python 3.11+ executable." >&2
     exit 2
   fi
-  if ! resolved="$("$requested" - <<'PY'
+  if ! resolved="$("$requested" -c '
 import sys
 
 if sys.version_info < (3, 11):
@@ -113,7 +112,7 @@ if sys.version_info < (3, 11):
     )
     raise SystemExit(2)
 print(sys.executable)
-PY
+' </dev/null
 )"; then
     echo "Set LOOPX_PYTHON to a Python 3.11+ executable." >&2
     exit 2
@@ -161,7 +160,7 @@ run_under_install_guard() {
   local guard_file="$releases_dir/.install-guard"
   LOOPX_INSTALL_GUARD_FILE="$guard_file" \
     LOOPX_INSTALL_SCRIPT="$repo_root/scripts/install-local.sh" \
-    exec "$python_bin" - "$@" <<'PY'
+    exec "$python_bin" -c '
 from pathlib import Path
 import fcntl
 import os
@@ -192,7 +191,7 @@ with guard_path.open("a+", encoding="utf-8") as guard:
     env = dict(os.environ)
     env["LOOPX_INSTALL_GUARD_HELD"] = "1"
     os.execve(script, [script, *sys.argv[1:]], env)
-PY
+' "$@" </dev/null
 }
 
 reserve_release_id() {
@@ -260,7 +259,7 @@ warn_stale_promotion_readiness() {
   local python_bin="${LOOPX_PYTHON:-python3}"
   # Reuse the same collector and registry resolution without importing every CLI.
   PYTHONSAFEPATH=1 PYTHONPATH="$repo_root${PYTHONPATH:+:$PYTHONPATH}" \
-    "$python_bin" - <<'PY_WARNING' || true
+    "$python_bin" -c '
 import argparse
 import os
 import sys
@@ -280,7 +279,7 @@ else:
     if payload.get("should_warn"):
         message = payload.get("warning_message") or "promotion-readiness evidence requires a canary readiness run before promotion."
         print(f"loopx install warning: {message}", file=sys.stderr)
-PY_WARNING
+' </dev/null || true
 }
 
 copy_platform="$(uname -s)"
@@ -311,7 +310,9 @@ copy_apps() {
   fi
   # Never copy development dependencies or build outputs from a working checkout.
   # Exclude them before copying so staging does not pay to copy and delete them.
-  "${LOOPX_PYTHON:-python3}" - "$src" "$dst" <<'PY'
+  "${LOOPX_PYTHON:-python3}" -c '
+from concurrent.futures import ThreadPoolExecutor
+import os
 from pathlib import Path
 import shutil
 import sys
@@ -320,7 +321,7 @@ excluded = {"node_modules", ".next", "dist", "build", "coverage"}
 
 def ignore(directory, names):
     root = Path(directory)
-    # Cargo's default output directory belongs to its manifest, not every
+    # The default Cargo output directory belongs to its manifest, not every
     # source/asset directory named target. It can also be a cache symlink.
     ignored = excluded | ({"target"} if (root / "Cargo.toml").is_file() else set())
     return [
@@ -328,8 +329,30 @@ def ignore(directory, names):
         if name in ignored and ((root / name).is_dir() or (root / name).is_symlink())
     ]
 
-shutil.copytree(sys.argv[1], sys.argv[2], symlinks=True, ignore=ignore)
-PY
+source, destination = map(Path, sys.argv[1:3])
+if sys.platform != "darwin":
+    shutil.copytree(source, destination, symlinks=True, ignore=ignore)
+    raise SystemExit(0)
+
+def copy_app(entry):
+    target = destination / entry.name
+    if entry.is_symlink():
+        target.symlink_to(os.readlink(entry))
+        shutil.copystat(entry, target, follow_symlinks=False)
+    elif entry.is_dir():
+        shutil.copytree(entry, target, symlinks=True, ignore=ignore)
+    else:
+        shutil.copy2(entry, target)
+
+# Top-level entries have independent destinations in this private release.
+entries = sorted(source.iterdir())
+ignored = set(ignore(source, [entry.name for entry in entries]))
+destination.mkdir(parents=True)
+with ThreadPoolExecutor(max_workers=4) as workers:
+    for _ in workers.map(copy_app, (entry for entry in entries if entry.name not in ignored)):
+        pass
+shutil.copystat(source, destination)
+' "$src" "$dst" </dev/null
 }
 
 append_legacy_line() {
@@ -379,11 +402,11 @@ install_symlink() {
   check_symlink_destination "$link" || return 1
   rm -f "$tmp"
   ln -s "$target" "$tmp"
-  LOOPX_LINK_TMP="$tmp" LOOPX_LINK_TARGET="$link" "${LOOPX_PYTHON:-python3}" - <<'PY'
+  LOOPX_LINK_TMP="$tmp" LOOPX_LINK_TARGET="$link" "${LOOPX_PYTHON:-python3}" -c '
 import os
 
 os.replace(os.environ["LOOPX_LINK_TMP"], os.environ["LOOPX_LINK_TARGET"])
-PY
+' </dev/null
 }
 
 install_workflow_skills() {
@@ -406,7 +429,7 @@ install_workflow_skills() {
   if ! LOOPX_SKILL_SCOPE_ROOT="$skills_source" \
       PYTHONSAFEPATH=1 \
       PYTHONPATH="$source_root${PYTHONPATH:+:$PYTHONPATH}" \
-      "${LOOPX_PYTHON:-python3}" - >"$skill_plan" <<'PY'
+      "${LOOPX_PYTHON:-python3}" -c '
 import os
 from pathlib import Path
 
@@ -419,7 +442,7 @@ for skill_id, scope in (
     + [(skill_id, "repo_only") for skill_id in projection["repo_only_skill_ids"]]
 ):
     print(f"{skill_id}\t{scope}")
-PY
+' >"$skill_plan" </dev/null
   then
     rm -f "$skill_plan"
     echo "loopx installer error: cannot classify workflow skill sources under $skills_source" >&2
@@ -466,14 +489,14 @@ PY
     skill_target="$skills_dir/$skill_name"
     skill_tmp="$(mktemp -d "$skills_dir/.${skill_name}.tmp.XXXXXX")"
     if ! PYTHONSAFEPATH=1 PYTHONPATH="$source_root${PYTHONPATH:+:$PYTHONPATH}" \
-      "${LOOPX_PYTHON:-python3}" - "$skill_source" "$skill_tmp" <<'PY'
+      "${LOOPX_PYTHON:-python3}" -c '
 import sys
 from pathlib import Path
 
 from loopx.workflow_skill_install import _install_one_skill
 
 _install_one_skill(Path(sys.argv[1]), Path(sys.argv[2]))
-PY
+' "$skill_source" "$skill_tmp" </dev/null
     then
       rm -rf "$skill_tmp"
       return 1
@@ -501,7 +524,7 @@ PY
         LOOPX_SKILL_ENTRY_HOST_SURFACE="$entry_host_surface" \
         PYTHONSAFEPATH=1 \
         PYTHONPATH="$source_root${PYTHONPATH:+:$PYTHONPATH}" \
-        "${LOOPX_PYTHON:-python3}" - <<'PY'
+        "${LOOPX_PYTHON:-python3}" -c '
 import os
 import sys
 from pathlib import Path
@@ -532,7 +555,7 @@ elif os.environ.get("LOOPX_SKILL_ENTRY_HOST_SURFACE"):
     ).unlink(missing_ok=True)
     print(
         "loopx installer error: exact-host entry skill was not materialized "
-        f"(status={status}, path={result['path']})",
+        "(status={}, path={})".format(status, result["path"]),
         file=sys.stderr,
     )
     raise SystemExit(1)
@@ -545,7 +568,7 @@ write_skill_install_readback(
 ego = reconcile_ego_browser_skill(
     skills_dir=Path(os.environ["LOOPX_SKILL_INSTALL_DIR"]), execute=True,
 )
-print(f"Ego skill: {ego['status']}: {ego['reason']}", file=sys.stderr)
+print("Ego skill: {}: {}".format(ego["status"], ego["reason"]), file=sys.stderr)
 if not ego["ok"]:
     raise SystemExit(1)
 if os.environ.get("LOOPX_SKILL_DEDUPE_OTHER_ROOT") != "0":
@@ -553,9 +576,9 @@ if os.environ.get("LOOPX_SKILL_DEDUPE_OTHER_ROOT") != "0":
         skills_dir=Path(os.environ["LOOPX_SKILL_INSTALL_DIR"]),
         execute=True,
     )
-    print(f"skill dedupe: {dedupe['reason']}", file=sys.stderr)
+    print("skill dedupe: {}".format(dedupe["reason"]), file=sys.stderr)
 print(status)
-PY
+' </dev/null
     )"; then
       return 1
     fi
@@ -585,7 +608,7 @@ preflight_workflow_skills() {
     LOOPX_SKILL_ENTRY_HOST_SURFACE="$entry_host_surface" \
     PYTHONSAFEPATH=1 \
     PYTHONPATH="$source_root${PYTHONPATH:+:$PYTHONPATH}" \
-    "${LOOPX_PYTHON:-python3}" - <<'PY'
+    "${LOOPX_PYTHON:-python3}" -c '
 import os
 import sys
 from pathlib import Path
@@ -596,7 +619,7 @@ from loopx.workflow_skills.ego_delivery import reconcile_ego_browser_skill
 
 ego = reconcile_ego_browser_skill(skills_dir=Path(os.environ["LOOPX_SKILL_INSTALL_DIR"]))
 if not ego["ok"]:
-    print(f"loopx installer error: {ego['reason']}", file=sys.stderr)
+    print("loopx installer error: {}".format(ego["reason"]), file=sys.stderr)
     raise SystemExit(1)
 
 result = materialize_loopx_entry_skill(
@@ -612,30 +635,30 @@ if os.environ.get("LOOPX_SKILL_ENTRY_HOST_SURFACE") and result["status"] in {
     readback = Path(os.environ["LOOPX_SKILL_INSTALL_DIR"]) / SKILL_INSTALL_READBACK_FILENAME
     print(
         "loopx installer error: exact-host entry skill cannot be materialized "
-        f"(status={result['status']}, path={result['path']}, readback={readback})",
+        "(status={}, path={}, readback={})".format(result["status"], result["path"], readback),
         file=sys.stderr,
     )
     raise SystemExit(1)
-PY
+' </dev/null
 }
 
 read_source_git_commit() {
   PYTHONSAFEPATH=1 PYTHONPATH="$repo_root${PYTHONPATH:+:$PYTHONPATH}" \
-    "$LOOPX_PYTHON" - "$repo_root" <<'PY_SOURCE'
+    "$LOOPX_PYTHON" -c '
 from pathlib import Path
 import sys
 
 from loopx.doctor_git import git_metadata_for_root
 
 print(git_metadata_for_root(Path(sys.argv[1]))["git_commit"] or "")
-PY_SOURCE
+' "$repo_root" </dev/null
 }
 
 verify_default_promotion() {
   LOOPX_VERIFY_LINK="$bin_dir/loopx" \
     LOOPX_VERIFY_RELEASE_DIR="$release_dir" \
     LOOPX_VERIFY_SOURCE_COMMIT="${LOOPX_RESOLVED_SOURCE_GIT_COMMIT:-$source_git_commit}" \
-    "${LOOPX_PYTHON:-python3}" - <<'PY'
+    "${LOOPX_PYTHON:-python3}" -c '
 from pathlib import Path
 import json
 import os
@@ -671,7 +694,7 @@ source = manifest.get("source") if isinstance(manifest.get("source"), dict) else
 if expected_commit and source.get("git_commit") != expected_commit:
     print("loopx installer error: release manifest does not match the intended source commit", file=sys.stderr)
     raise SystemExit(1)
-PY
+' </dev/null
 }
 
 validate_release_candidate() {
@@ -692,7 +715,7 @@ validate_release_candidate() {
     echo "loopx installer error: release candidate doctor validation failed" >&2
     return 1
   fi
-  LOOPX_CANDIDATE_DOCTOR_JSON="$doctor_json" "${LOOPX_PYTHON:-python3}" - <<'PY'
+  LOOPX_CANDIDATE_DOCTOR_JSON="$doctor_json" "${LOOPX_PYTHON:-python3}" -c '
 import json
 import os
 import sys
@@ -727,7 +750,7 @@ if payload.get("mode") != "deep" or not payload.get("ok") or missing or failed:
         file=sys.stderr,
     )
     raise SystemExit(1)
-PY
+' </dev/null
 }
 
 resolve_default_promotion() {
@@ -818,11 +841,11 @@ fi
 previous_release=""
 chat_bundle_args=(ensure)
 if [[ -L "$bin_dir/loopx" ]]; then
-  previous_release="$("${LOOPX_PYTHON:-python3}" - "$bin_dir/loopx" <<'PYTHON'
+  previous_release="$("${LOOPX_PYTHON:-python3}" -c '
 from pathlib import Path
 import sys
 print(Path(sys.argv[1]).resolve().parents[1])
-PYTHON
+' "$bin_dir/loopx" </dev/null
 )"
   previous_chat_assets="$previous_release/loopx/web/chat"
   if [[ -f "$previous_chat_assets/index.html" ]]; then
@@ -841,8 +864,7 @@ if [[ "$promote_default" == "0" ]]; then
   if [[ "$skills_dir_explicit" == "1" ]]; then
     install_workflow_skills "$repo_root/skills" "$repo_root" "$bin_dir/loopx-canary"
   fi
-  cat <<EOF
-loopx checkout installed as canary only
+  printf '%s\n' "loopx checkout installed as canary only
 - default executable: unchanged
 - canary executable: $bin_dir/loopx-canary
 - promotion mode: $promotion_mode
@@ -850,9 +872,8 @@ $skill_line
 - promote explicitly: LOOPX_PROMOTE_DEFAULT=1 $repo_root/scripts/install-local.sh
 
 Current shell can use the canary with:
-  export PATH="$bin_dir:\$PATH"
-  loopx-canary doctor
-EOF
+  export PATH=\"$bin_dir:\$PATH\"
+  loopx-canary doctor"
   exit 0
 fi
 
@@ -977,7 +998,7 @@ man_source="$release_dir/man/loopx.1"
 man_target="$man_dir/loopx.1.gz"
 if [[ -f "$man_source" ]]; then
   mkdir -p "$man_dir"
-  MAN_SOURCE="$man_source" MAN_TARGET="$man_target" "${LOOPX_PYTHON:-python3}" - <<'PY'
+  MAN_SOURCE="$man_source" MAN_TARGET="$man_target" "${LOOPX_PYTHON:-python3}" -c '
 from pathlib import Path
 import gzip
 import os
@@ -988,7 +1009,7 @@ target = Path(os.environ["MAN_TARGET"])
 target.parent.mkdir(parents=True, exist_ok=True)
 with source.open("rb") as raw, gzip.open(target, "wb", compresslevel=9) as zipped:
     shutil.copyfileobj(raw, zipped)
-PY
+' </dev/null
   chmod 0644 "$man_target"
   man_line="- manpage: $man_target"
 fi
@@ -1006,20 +1027,42 @@ fi
 
 update_stage skills
 install_workflow_skills "$release_dir/skills" "$release_dir" "$bin_dir/loopx"
+if [[ "$install_skill" != "0" && "$skills_dir_explicit" == "0" && -z "$entry_host_surface" ]]; then
+  agy_wf_json="$(run_loopx_cli "$bin_dir/loopx" --format json workflow-skills --install --host-surface antigravity-app 2>/dev/null || true)"
+  agy_wf_line="$(LOOPX_AGY_WF_JSON="$agy_wf_json" "${LOOPX_PYTHON:-python3}" -c '
+import json
+import os
+
+try:
+    payload = json.loads(os.environ["LOOPX_AGY_WF_JSON"])
+except ValueError:
+    payload = {}
+if not isinstance(payload, dict):
+    payload = {}
+skills_dir = payload.get("skills_dir")
+if payload.get("ok") and skills_dir:
+    print(f"- antigravity skills: {skills_dir}")
+else:
+    reason = payload.get("reason") or "install check failed"
+    print(f"- antigravity skills: install attempted ({reason}); run manually: loopx workflow-skills --install --host-surface antigravity-app")
+' </dev/null
+)"
+  skill_line="${skill_line:+$skill_line$'\n'}$agy_wf_line"
+fi
 
 slash_line="- slash commands: skipped"
 install_slash_commands="${LOOPX_INSTALL_SLASH_COMMANDS:-1}"
 slash_surfaces="${LOOPX_INSTALL_SLASH_COMMAND_SURFACES:-all}"
 if [[ "$install_slash_commands" != "0" ]]; then
   slash_args=(slash-commands --install)
-  IFS=',' read -ra slash_surface_list <<<"$slash_surfaces"
+  IFS=',' read -ra slash_surface_list < <(printf '%s\n' "$slash_surfaces")
   for slash_surface in "${slash_surface_list[@]}"; do
     if [[ -n "$slash_surface" ]]; then
       slash_args+=(--surface "$slash_surface")
     fi
   done
   if slash_json="$(run_loopx_cli "$bin_dir/loopx" --format json "${slash_args[@]}" 2>/dev/null)"; then
-    slash_line="$(LOOPX_SLASH_INSTALL_JSON="$slash_json" "${LOOPX_PYTHON:-python3}" - <<'PY'
+    slash_line="$(LOOPX_SLASH_INSTALL_JSON="$slash_json" "${LOOPX_PYTHON:-python3}" -c '
 import json
 import os
 
@@ -1029,15 +1072,17 @@ counts = summary.get("status_counts") or {}
 count_text = ",".join(f"{key}={counts[key]}" for key in sorted(counts)) or "none"
 parts = []
 if summary.get("codex_prompt_dir"):
-    parts.append(f"codex prompts: {summary['codex_prompt_dir']}")
+    parts.append("codex prompts: {}".format(summary["codex_prompt_dir"]))
 if summary.get("codex_skill_dir"):
-    parts.append(f"codex skills: {summary['codex_skill_dir']}")
+    parts.append("codex skills: {}".format(summary["codex_skill_dir"]))
 if summary.get("claude_skill_dir"):
-    parts.append(f"claude skills: {summary['claude_skill_dir']}")
+    parts.append("claude skills: {}".format(summary["claude_skill_dir"]))
+if summary.get("antigravity_app_skill_dir"):
+    parts.append("antigravity skills: {}".format(summary["antigravity_app_skill_dir"]))
 if not parts:
     parts.append("no supported surfaces selected")
-print(f"- slash commands: {'; '.join(parts)} ({count_text})")
-PY
+print("- slash commands: {} ({})".format("; ".join(parts), count_text))
+' </dev/null
 )"
   else
     slash_line="- slash commands: install attempted; run manually: loopx slash-commands --install"
@@ -1114,12 +1159,16 @@ if [[ "$should_install_desktop_app" == "1" ]]; then
       desktop_args+=(--app-dir "$desktop_app_dir")
     fi
     if desktop_json="$("${LOOPX_PYTHON:-python3}" "$desktop_installer" "${desktop_args[@]}" 2>/dev/null)"; then
-      desktop_app_line="$(LOOPX_DESKTOP_INSTALL_JSON="$desktop_json" "${LOOPX_PYTHON:-python3}" - <<'PY'
+      desktop_app_line="$(LOOPX_DESKTOP_INSTALL_JSON="$desktop_json" "${LOOPX_PYTHON:-python3}" -c '
 import json, os
 d = json.loads(os.environ["LOOPX_DESKTOP_INSTALL_JSON"])
 state = "reused" if d.get("reused") else "installed"
-print(f"- desktop app: {d.get('app_path')} ({state}, default_surface={d.get('default_surface', 'workbench')})")
-PY
+print(
+    "- desktop app: {} ({}, default_surface={})".format(
+        d.get("app_path"), state, d.get("default_surface", "workbench")
+    )
+)
+' </dev/null
 )"
     else
       desktop_app_line="- desktop app: install attempted; run manually: python3 \"$desktop_installer\" \"$desktop_src\""
@@ -1127,8 +1176,7 @@ PY
   fi
 fi
 
-cat <<EOF
-loopx installed locally
+printf '%s\n' "loopx installed locally
 - executable: $bin_dir/loopx
 - Codex App fallback executable: $bin_dir/loopx-apply-rrule
 - release: $release_dir
@@ -1148,9 +1196,8 @@ $desktop_app_line
 - basic usage statistics (after first-use notice): loopx usage-ping status; disable: loopx usage-ping disable
 
 Current shell can use it with:
-  export PATH="$bin_dir:\$PATH"
-  export MANPATH="$man_root:\${MANPATH:-}"
+  export PATH=\"$bin_dir:\$PATH\"
+  export MANPATH=\"$man_root:\${MANPATH:-}\"
   loopx doctor
   loopx first-run-report
-  man loopx
-EOF
+  man loopx"

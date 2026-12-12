@@ -68,7 +68,11 @@ class PrivateConversationRequestMixin:
             return {"binding_id": row["binding_id"], "app_ref": row["transport_ref"],
                     "context_kind": row["context_kind"], "project_ref": row["project_ref"],
                     "context_available": row["project_ref"] in titles,
-                    "executor_endpoint_id": row["executor_endpoint_id"], "grant": row["grant"],
+                    "executor_endpoint_id": row["executor_endpoint_id"],
+                    **({"executor_model": row["executor_model"]} if "executor_model" in row else {}),
+                    **({"executor_reasoning_effort": row["executor_reasoning_effort"]}
+                       if "executor_reasoning_effort" in row else {}),
+                    "grant": row["grant"],
                     "audience": row.get("audience", "owner")}
 
         # Source adapters receive a current projection for their own checks.
@@ -162,8 +166,19 @@ class PrivateConversationRequestMixin:
             if response is not None and response != ["minimal"]:
                 raise ValueError("Unknown private conversation connect response")
             body = self._read_json()
-            if set(body) - {"context_kind", "project_grant", "goal_scope", "audience", "group_ids"} != {"app_ref", "project_ref", "executor_endpoint_id"}:
+            if set(body) - {
+                "context_kind", "project_grant", "goal_scope", "audience", "group_ids",
+                "executor_model", "executor_reasoning_effort",
+            } != {"app_ref", "project_ref", "executor_endpoint_id"}:
                 raise ValueError("select an App, authorized workspace and executor")
+            executor_model = body.get("executor_model")
+            if "executor_model" in body and (not isinstance(executor_model, str) or not executor_model.strip()):
+                raise ValueError("executor_model must be a non-empty string")
+            executor_reasoning_effort = body.get("executor_reasoning_effort")
+            if "executor_reasoning_effort" in body and (
+                not isinstance(executor_reasoning_effort, str) or not executor_reasoning_effort.strip()
+            ):
+                raise ValueError("executor_reasoning_effort must be a non-empty string")
             profile = requested_profile = str(body["app_ref"])
             snapshot = build_lark_goal_topic_runtime_snapshot(
                 registry_path=self.server.registry_path, runtime_root_override=self.server.runtime_root_override)
@@ -223,7 +238,9 @@ class PrivateConversationRequestMixin:
                 goal_scope=str(body["goal_scope"]) if "goal_scope" in body else None,
                 audience=body.get("audience"), group_refs=group_refs, available_group_refs=available_group_refs,
                 expected_provider_ref=observed["provider_ref"],
-                expected_operator_ref=observed.get("operator_ref"))
+                expected_operator_ref=observed.get("operator_ref"),
+                executor_model=executor_model if "executor_model" in body else None,
+                executor_reasoning_effort=executor_reasoning_effort if "executor_reasoning_effort" in body else None)
             self.server.lark_goal_topic_runtime.refresh()
         except (ValueError, OSError, KeyError) as exc:
             self._send_error(str(exc), status=400)
@@ -276,18 +293,40 @@ class PrivateConversationRequestMixin:
         from ...capabilities.native_chat.steward_monitor import StewardMonitor
         try:
             body = self._read_json()
-            if (set(body) - {"binding_id", "operation", "cadence_minutes", "plan_id", "execute"}
+            allowed = {
+                "binding_id",
+                "operation",
+                "cadence_minutes",
+                "presets",
+                "enable_standard_presets",
+                "plan_id",
+                "execute",
+            }
+            raw_presets = body.get("presets")
+            if (set(body) - allowed
                     or not isinstance(body.get("binding_id"), str)
                     or not isinstance(body.get("operation"), str)
                     or body.get("operation") not in {"enable", "pause"}
-                    or type(body.get("cadence_minutes", 30)) is not int
+                    or type(body.get("cadence_minutes", 120)) is not int
                     or type(body.get("execute", False)) is not bool
+                    or type(body.get("enable_standard_presets", False)) is not bool
+                    or ("presets" in body and (
+                        not isinstance(raw_presets, list)
+                        or not raw_presets
+                        or any(not isinstance(item, dict) for item in raw_presets)
+                    ))
                     or ("plan_id" in body and not isinstance(body["plan_id"], str))):
                 raise ValueError("use the original steward monitor setting")
-            result = StewardMonitor(self.server.runtime_controller).configure(body["binding_id"],
-                operation=body["operation"], cadence_minutes=body.get("cadence_minutes", 30),
-                expected_plan_id=body.get("plan_id"), execute=body.get("execute", False))
-        except (ValueError, KeyError, OSError, RuntimeError):
+            result = StewardMonitor(self.server.runtime_controller).configure(
+                body["binding_id"],
+                operation=body["operation"],
+                cadence_minutes=body.get("cadence_minutes", 120),
+                presets=raw_presets,
+                enable_standard_presets=body.get("enable_standard_presets", False),
+                expected_plan_id=body.get("plan_id"),
+                execute=body.get("execute", False),
+            )
+        except (ValueError, KeyError, OSError, RuntimeError, TypeError):
             self._send_error("Native monitoring could not be changed. Refresh the original connection; existing work and receipts are retained.",
                 status=409, error_code="managed_steward_monitor_unavailable")
             return

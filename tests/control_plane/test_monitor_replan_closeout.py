@@ -103,3 +103,92 @@ def test_monitor_closeout(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provi
     assert "current_agent_next_action" not in hint
     rows = [json.loads(line) for line in index.read_text().splitlines()]
     assert sum(row.get("classification") == "quota_slot_spent" for row in rows) == 1
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_independent_acceptance_replan_does_not_reopen_a_settled_monitor_streak(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str,
+) -> None:
+    monitor = quota_todo_item(
+        todo_id="todo_monitor", title="Observe the external gate", archive_state="active",
+        task_class="continuous_monitor", claimed_by=AGENT, action_kind="monitor",
+        target_key="external-gate", cadence="30m", consecutive_no_change="5",
+        last_checked_at="2025-01-01T00:00:00Z", result_hash="stable-checksum",
+        next_due_at="2099-01-01T00:00:00Z", expires_at="2099-01-02T00:00:00Z",
+    )
+    call, runtime, index = _fixture(tmp_path, monkeypatch, provider, initial_todos=[monitor])
+    index.write_text("")
+    state = tmp_path / "project" / "ACTIVE_GOAL_STATE.md"
+    state.write_text(state.read_text() + "\n## User Todo / Owner Review Reading Queue\n")
+
+    def record_blocker(guard, turn: str, *, vision_state: str, blocker: str) -> str:
+        obligation = guard["autonomous_replan_obligation"]["obligation_id"]
+        vision = tmp_path / f"{turn}-vision.json"
+        vision.write_text(json.dumps({
+            "schema_version": "goal_vision_replan_contract_v0", "state": vision_state,
+            "vision_patch": {"acceptance_summary": "Validate the independent source artifact.",
+                "advancement_policy": "as_needed"},
+            "path_delta": {"outcome": "no_change", "prior_assumption": "The evidence could be read now.",
+                "observed_reality": f"The evidence owner confirmed the independent blocker {blocker}.",
+                "retained": ["The linked acceptance source."], "evidence_refs": [f"evidence:{blocker}"]},
+        }))
+        result = call("refresh-state", "--goal-id", GOAL, "--agent-id", AGENT,
+            "--turn-instance-id", turn, "--replan-obligation-id", obligation,
+            "--classification", "bounded_replan_progress", "--delivery-batch-scale", "single_surface",
+            "--delivery-outcome", "outcome_gap", "--progress-result-class", "blocked",
+            "--progress-blocker-id", blocker, "--progress-evidence-id", f"evidence:{blocker}",
+            "--agent-vision-json", str(vision), "--settle-turn", "--settlement-receipt",
+            "--no-global-sync", "--suppress-external-sinks")
+        assert result["settlement_progress"]["state"] == "settled", result["settlement_progress"]
+        ack = result["autonomous_replan_ack"]["semantic_delta"]
+        assert ack["obligation_id"] == obligation
+        assert ack["satisfying_outcomes"] == ["new_concrete_blocker"]
+        return obligation
+
+    monitor_review = _guard(call)
+    assert monitor_review["autonomous_replan_obligation"]["triggers"][0]["kind"] == "monitor_no_change_streak"
+    monitor_obligation = record_blocker(monitor_review, TURN,
+        vision_state="vision_drift_detected", blocker="external-gate-artifact-unavailable")
+    refinement = tmp_path / "independent-outcome.json"
+    refinement.write_text(json.dumps({
+        "outcome_id": "independent-artifact", "owner_agent_id": AGENT,
+        "objective": "Verify the independent artifact checksum.",
+        "requirements": [{"id": "checksum", "description": "Confirm the expected checksum."}],
+        "source": {"ref": "request:verify-checksum", "summary": "Owner acceptance criterion"},
+    }))
+    revision = call("goal-acceptance", "inspect", "--goal-id", GOAL)["provider_revision"]
+    call("goal-acceptance", "refine", "--goal-id", GOAL, "--agent-id", AGENT,
+        "--document", str(refinement), "--operation-id", "declare-independent-checksum",
+        "--expected-provider-revision", revision, "--execute")
+    acceptance_turn = "turn-independent-acceptance-review"
+    acceptance = _guard(call, acceptance_turn)
+    assert "goal_outcome_uncovered" in {
+        trigger["kind"] for trigger in acceptance["autonomous_replan_obligation"]["triggers"]
+    }
+    acceptance_obligation = record_blocker(acceptance, acceptance_turn,
+        vision_state="active", blocker="independent-acceptance-owner-unavailable")
+    assert acceptance_obligation != monitor_obligation
+
+    next_turn = _guard(call, "turn-after-independent-acceptance")
+    unexpected = next_turn.get("autonomous_replan_obligation")
+    assert unexpected is None, (unexpected["obligation_id"], monitor_obligation, unexpected["triggers"])
+    original = _guard(call)
+    assert original["heartbeat_receipt"]["settlement_identity"] == monitor_review["heartbeat_receipt"]["settlement_identity"]
+    assert original["effective_action"] == "heartbeat_settled_skip"
+
+    from loopx.control_plane.todos.monitor_metadata import MonitorPollObservation
+    from loopx.todos import update_goal_todo
+
+    observed = update_goal_todo(
+        registry_path=tmp_path / "registry.json", runtime_root_arg=str(runtime),
+        goal_id=GOAL, todo_id=monitor["todo_id"], role="agent", agent_id=AGENT,
+        monitor_metadata=MonitorPollObservation(
+            generated_at="2098-01-01T00:00:00Z", result_hash="stable-checksum",
+            material_change=False, monitor_effect_id="new-independent-poll", cadence="30m",
+            next_due_at="2099-01-01T00:00:00Z",
+        ),
+    )
+    assert observed["monitor_poll_transition"]["consecutive_no_change"] == 6
+    fresh = _guard(call, "turn-after-another-poll")["autonomous_replan_obligation"]
+    assert fresh["triggers"][0]["kind"] == "monitor_no_change_streak"
+    assert fresh["triggers"][0]["run_count"] == 6

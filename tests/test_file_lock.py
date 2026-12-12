@@ -6,6 +6,7 @@ from pathlib import Path
 import socket
 import subprocess
 import sys
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -313,6 +314,29 @@ def test_cross_runtime_lock_respects_a_live_typescript_holder(tmp_path: Path) ->
         )
 
 
+def test_cross_runtime_lock_recovers_a_stale_invalid_utf8_marker(tmp_path: Path) -> None:
+    target = tmp_path / ".goal-lifetime"
+    marker = target.with_name(f"{target.name}.ts-effect.lock")
+    contents = b'{"pid":' + str(os.getpid()).encode("ascii") + b',"token":"truncated-\xc3"}'
+    marker.write_bytes(contents)
+
+    with pytest.raises(LockAcquireTimeoutError):
+        with exclusive_cross_runtime_file_lock(target, timeout_seconds=0):
+            pytest.fail("a fresh malformed marker must retain the publication grace period")
+    assert marker.read_bytes() == contents
+
+    stale = time.time() - 60
+    os.utime(marker, (stale, stale))
+    with exclusive_cross_runtime_file_lock(target, timeout_seconds=0):
+        owner = json.loads(marker.read_bytes())
+        assert owner["pid"] == os.getpid()
+        assert owner["token"]
+        with pytest.raises(LockAcquireTimeoutError):
+            with exclusive_mutation_file_lock(target, timeout_seconds=0):
+                pytest.fail("a second writer must not enter while the new owner is live")
+    assert not marker.exists()
+
+
 def test_cross_runtime_lock_spaces_stale_checks_and_still_probes_at_deadline(
     tmp_path: Path, monkeypatch,
 ) -> None:
@@ -383,6 +407,36 @@ def test_cross_runtime_lock_reclaims_a_dead_typescript_holder(tmp_path: Path, st
         assert owner["pid"] == os.getpid()
 
     assert not effect_lock.exists()
+
+
+def test_cross_runtime_abandonment_keeps_live_native_claim_then_recovers(tmp_path: Path) -> None:
+    target = tmp_path / ".goal-lifetime"
+    effect_lock = file_lock._effect_mutation_lock_path(target)
+    native = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+    try:
+        with exclusive_cross_runtime_file_lock(target):
+            owner = json.loads(effect_lock.read_text(encoding="utf-8"))
+            assert owner["pid"] == os.getpid()
+            claim = file_lock._effect_mutation_claim_path(effect_lock, owner["token"])
+            claim.write_text(json.dumps({"pid": native.pid, "token": owner["token"]}), encoding="utf-8")
+
+        # The Python adopter remains alive after scope exit. The native caller
+        # keeps authority while its claim is live, even after Python abandons.
+        with pytest.raises(LockAcquireTimeoutError):
+            with exclusive_cross_runtime_file_lock(target, timeout_seconds=0):
+                pytest.fail("a live native claimant still owns the mutation marker")
+        native.kill()
+        native.wait(timeout=5)
+
+        with exclusive_cross_runtime_file_lock(target, timeout_seconds=0):
+            replacement = json.loads(effect_lock.read_text(encoding="utf-8"))
+            assert replacement["token"] != owner["token"]
+
+        assert not list(tmp_path.glob(f"{effect_lock.name}*"))
+    finally:
+        if native.poll() is None:
+            native.kill()
+            native.wait(timeout=5)
 
 
 def test_cross_runtime_lock_reclaims_a_stale_malformed_holder(tmp_path: Path) -> None:

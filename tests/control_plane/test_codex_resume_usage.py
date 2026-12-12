@@ -2,11 +2,14 @@
 
 from contextlib import closing
 import json
+from queue import Queue
 import sqlite3
 
 import pytest
 
-from loopx.control_plane.turn_driver.codex_resume_usage import CodexResumeUsageCapture
+from loopx.control_plane.turn_driver.codex_resume_usage import (
+    CodexResumeUsageCapture, codex_app_thread_usage,
+)
 
 
 SESSION = "fixture-thread"
@@ -35,6 +38,12 @@ def _request(response, usage, turn, thread, *, turn_id=TURN):
         "session_id": SESSION, "thread_id": SESSION, "turn_id": turn_id, "root_turn_id": turn_id,
         "response_id": response, "usage": _tokens(*usage), "turn_token_usage": _tokens(*turn),
         "thread_token_usage": _tokens(*thread),
+    })
+
+
+def _checkpoint(total, last):
+    return _event("token_count", info={
+        "total_token_usage": _tokens(*total), "last_token_usage": _tokens(*last),
     })
 
 
@@ -78,7 +87,7 @@ def test_only_the_bound_appended_attempt_supplies_resumed_usage(tmp_path, indexe
     capture = CodexResumeUsageCapture.before_launch(tmp_path, SESSION)
     assert capture is not None
     rows = _attempt()
-    terminal = {"input_tokens": 1650, "cache_tokens": 540, "output_tokens": 112, "model": "fixture-model"}
+    terminal = {"input_tokens": 1650, "cache_tokens": 540, "output_tokens": 112}
     expected_prompt = PROMPT
     if changed == "other_prompt":
         expected_prompt = "A different admitted work packet."
@@ -106,9 +115,164 @@ def test_only_the_bound_appended_attempt_supplies_resumed_usage(tmp_path, indexe
     records = _encoded(rows)
     with indexed_rollout.open("ab") as stream:
         stream.write(records[:-1] if changed == "partial_record" else records)
-    observed = capture.read_attempt(expected_prompt, terminal)
+    observed = capture.read_attempt(expected_prompt, terminal, model="fixture-model")
     assert observed == ({"input_tokens": 450, "cache_tokens": 240, "output_tokens": 32, "model": "fixture-model"}
                         if changed is None else None)
+
+
+@pytest.mark.parametrize("ambiguous", [False, True])
+def test_default_model_on_resume_requires_one_consistent_turn_context(tmp_path, indexed_rollout, ambiguous):
+    capture = CodexResumeUsageCapture.before_launch(tmp_path, SESSION)
+    assert capture is not None
+    rows = _attempt()
+    if ambiguous:
+        rows.insert(2, _row("turn_context", {"turn_id": TURN, "model": "unrelated-model"}))
+    with indexed_rollout.open("ab") as stream:
+        stream.write(_encoded(rows))
+    usage = capture.read_attempt(PROMPT, {"input_tokens": 1650, "cache_tokens": 540, "output_tokens": 112})
+    expected = {"input_tokens": 450, "cache_tokens": 240, "output_tokens": 32, "model": "fixture-model"}
+    assert usage == (None if ambiguous else expected)
+
+
+def test_app_thread_total_only_qualifies_the_acknowledged_turn(tmp_path, indexed_rollout):
+    capture = CodexResumeUsageCapture.before_launch(tmp_path, SESSION, home=tmp_path)
+    assert capture is not None
+    rows = _attempt()
+    rows.insert(4, _checkpoint((1560, 492, 106), (360, 192, 26)))
+    rows.insert(-1, _checkpoint((1650, 540, 112), (90, 48, 6)))
+    with indexed_rollout.open("ab") as stream:
+        stream.write(_encoded(rows))
+    terminal = codex_app_thread_usage({"tokenUsage": {
+        "last": {"inputTokens": 90, "cachedInputTokens": 48, "outputTokens": 6},
+        "total": {"inputTokens": 1650, "cachedInputTokens": 540, "outputTokens": 112},
+    }})
+    assert terminal is not None
+    assert capture.read_attempt(PROMPT, terminal, expected_turn_id="another-acknowledged-turn") is None
+    assert capture.read_attempt(PROMPT, terminal, expected_turn_id=TURN) == {
+        "input_tokens": 450, "cache_tokens": 240, "output_tokens": 32, "model": "fixture-model",
+    }
+
+
+@pytest.mark.parametrize("condition", ["first", "guard_rejected", "other_index_path", "history", "other_turn", "resume"])
+def test_app_send_reconciles_lazily_created_first_rollout(
+    tmp_path, indexed_rollout, monkeypatch, condition,
+):
+    from contextlib import contextmanager, nullcontext
+
+    from loopx import chat_agent
+    from loopx.extensions import process_runtime
+    from tests.test_chat_agent import _FakeAppServerProcess, _stub_app_server_process
+
+    indexed_rollout.unlink()
+    with closing(sqlite3.connect(tmp_path / "state_7.sqlite")) as connection:
+        connection.execute("DELETE FROM threads")
+        connection.commit()
+    process = _FakeAppServerProcess(thread_response={
+        "thread": {"id": SESSION, "path": str(indexed_rollout)},
+        "model": "fixture-model",
+    })
+    _stub_app_server_process(monkeypatch, process)
+    session = chat_agent.CodexChatAgentSession.start(
+        codex_bin="codex", work_dir=tmp_path, codex_home=tmp_path, goal_id="fixture",
+        objective="Observe the first native Turn.", model="fixture-model",
+        resume_thread_id=SESSION if condition == "resume" else None,
+    )
+    session.messages = Queue()
+    native_frames = []
+
+    def write_native_turn(_process, frame, **_kwargs):
+        packet = json.loads(frame)
+        native_frames.append(packet)
+        assert packet["method"] == "turn/start" and not indexed_rollout.exists()
+        [user_input] = packet["params"]["input"]
+        assert user_input["type"] == "text" and PROMPT in user_input["text"]
+        path = indexed_rollout.with_suffix(".other.jsonl") if condition == "other_index_path" else indexed_rollout
+        opening = (1200, 300, 80) if condition == "history" else (0, 0, 0)
+        counts = tuple(base + extra for base, extra in zip(opening, (450, 240, 32), strict=True))
+        prefix = _attempt()[:3]
+        prefix[-1]["payload"]["content"][0]["text"] = user_input["text"]
+        rows = [
+            _row("session_meta", {"id": SESSION}),
+            *prefix,
+            _request("first", (450, 240, 32), (450, 240, 32), counts),
+            _checkpoint(counts, (450, 240, 32)),
+            _event("task_complete", turn_id=TURN, root_turn_id=TURN),
+        ]
+        path.write_bytes(_encoded(rows))
+        with closing(sqlite3.connect(tmp_path / "state_7.sqlite")) as connection:
+            connection.execute("INSERT INTO threads VALUES (?, ?, 0)", (SESSION, str(path)))
+            connection.commit()
+        session.messages.put({"id": packet["id"], "result": {"turn": {"id": TURN}}})
+        session.messages.put({"method": "thread/tokenUsage/updated", "params": {
+            "threadId": SESSION, "turnId": "other-turn" if condition == "other_turn" else TURN,
+            "tokenUsage": {"total": dict(zip(("inputTokens", "cachedInputTokens", "outputTokens"), counts, strict=True))},
+        }})
+        session.messages.put({"method": "item/completed", "params": {
+            "threadId": SESSION, "turnId": TURN,
+            "item": {"type": "agentMessage", "phase": "final_answer", "text": '{"answer":"done"}'},
+        }})
+        session.messages.put({"method": "turn/completed", "params": {
+            "threadId": SESSION, "turn": {"id": TURN, "status": "completed"},
+        }})
+
+    @contextmanager
+    def reject_before_write():
+        raise ValueError("fixture launch rejected")
+        yield
+
+    observed = []
+    monkeypatch.setattr(process_runtime, "write_process_stdin_before_deadline", write_native_turn)
+    with closing(session):
+        if condition == "guard_rejected":
+            with pytest.raises(ValueError, match="fixture launch rejected"):
+                session.send(PROMPT, on_usage_observed=observed.append, turn_start_guard=reject_before_write)
+            assert not native_frames and not observed and not indexed_rollout.exists()
+        session.send(PROMPT, on_usage_observed=observed.append, turn_start_guard=nullcontext)
+    assert len(native_frames) == 1
+    expected = {"input_tokens": 450, "cache_tokens": 240, "output_tokens": 32, "model": "fixture-model"}
+    assert observed == ([expected] if condition in {"first", "guard_rejected"} else [])
+
+
+@pytest.mark.parametrize("missing_first", [True, False], ids=["missing-first", "missing-last"])
+def test_app_rejects_usage_when_a_completed_request_has_no_counter_record(tmp_path, indexed_rollout, missing_first):
+    capture = CodexResumeUsageCapture.before_launch(tmp_path, SESSION, home=tmp_path)
+    assert capture is not None
+    original = _attempt()
+    if missing_first:
+        rows = [
+            _checkpoint((1200, 300, 80), (10, 2, 1)),
+            _request("r2", (90, 48, 6), (90, 48, 6), (1290, 348, 86)),
+            _checkpoint((1290, 348, 86), (90, 48, 6)),
+        ]
+        terminal = {"input_tokens": 1290, "cache_tokens": 348, "output_tokens": 86}
+    else:
+        checkpoint = _checkpoint((1560, 492, 106), (360, 192, 26))
+        rows = [original[3], checkpoint, checkpoint]
+        terminal = {"input_tokens": 1560, "cache_tokens": 492, "output_tokens": 106}
+    with indexed_rollout.open("ab") as stream:
+        stream.write(_encoded([*original[:3], *rows, original[-1]]))
+    assert capture.read_attempt(PROMPT, terminal, expected_turn_id=TURN) is None
+
+
+@pytest.mark.parametrize("native_model", ["fixture-model", "other-model"])
+def test_continued_role_usage_is_bound_to_the_selected_model(tmp_path, indexed_rollout, native_model):
+    from loopx.control_plane.turn_driver.codex_roles import _continued_role_tokens
+
+    capture = CodexResumeUsageCapture.before_launch(tmp_path, SESSION)
+    assert capture is not None
+    rows = _attempt()
+    rows[1]["payload"]["model"] = native_model
+    with indexed_rollout.open("ab") as stream:
+        stream.write(_encoded(rows))
+
+    actual = _continued_role_tokens(
+        _tokens(1650, 540, 112),
+        _tokens(1200, 300, 80),
+        capture,
+        model="fixture-model",
+        message=PROMPT,
+    )
+    assert actual == (_tokens(1650, 540, 112) if native_model == "fixture-model" else None)
 
 
 def test_wrong_header_and_archived_source_cannot_supply_an_opening(tmp_path, indexed_rollout):
@@ -293,6 +457,7 @@ def test_compaction_surplus_cannot_mask_missing_ordinary_or_compaction_request(
 
     terminal = {"input_tokens": 1920, "cache_tokens": 680, "output_tokens": 125, "model": "fixture-model"}
     observed = capture.read_attempt(PROMPT, terminal)
+    assert capture.read_attempt(PROMPT, terminal, expected_turn_id=TURN) == observed
     if tamper in (None, "embedded_full_record_consistent"):
         assert observed == {
             "input_tokens": 1220,

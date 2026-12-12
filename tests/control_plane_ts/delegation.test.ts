@@ -270,6 +270,14 @@ test("only an unstarted native lane refusal keeps delegation queued", () => {
     result_kind: null, quota_slot_spend_count: 0, host: {executable: "not_invoked"}, effects};
   const input = {from: "running", to: "turn_returned", unstarted_turn: true, turn_execution: result};
   assert.deepEqual(transitionDelegationObservation(input), {status: "prepared"});
+  const key = "sha256:" + "a".repeat(64);
+  const resume = { ...input, unstarted_turn: false, resuming_turn_key: key };
+  const busy = { ...result, resume_turn_key: key };
+  assert.deepEqual(transitionDelegationObservation({...resume, turn_execution: busy}), {status: "running"});
+  for (const patch of [{resume_turn_key: null}, {resume_turn_key: "sha256:" + "b".repeat(64)},
+    {effects: {...effects, host_invoked: true}}, {reason: "runtime_unavailable"}, {replayed: true}])
+    assert.deepEqual(transitionDelegationObservation({...resume, turn_execution: {...busy, ...patch}}),
+      {status: "turn_returned"});
   // Existing callers and already journaled operations keep their old lifecycle.
   for (const unstarted_turn of [undefined, false, null, "true"])
     assert.deepEqual(transitionDelegationObservation({...input, unstarted_turn}), {status: "turn_returned"});
@@ -286,6 +294,21 @@ test("only an unstarted native lane refusal keeps delegation queued", () => {
     {status: "turn_returned"});
   assert.throws(() => transitionDelegationObservation({...input, from: "rejected"}), /transition/);
   assert.throws(() => transitionDelegationObservation({...input, to: "prepared"}), /transition/);
+});
+
+test("a contended read of the original Turn is not its result", () => {
+  const key = "sha256:" + "a".repeat(64);
+  const result = {schema_version: "loopx_turn_execution_v0", mode: "run_once", ok: false,
+    error_code: "lock_acquire_timeout", effects_scope: "current_invocation"};
+  const input = {from: "running", to: "turn_returned", resuming_turn_key: key, turn_execution: result};
+  assert.deepEqual(transitionDelegationObservation(input), {status: "running"});
+  assert.deepEqual(transitionDelegationObservation({...input, turn_execution: {...result, resume_turn_key: key}}), {status: "running"});
+  for (const resuming_turn_key of [null, ""])
+    assert.deepEqual(transitionDelegationObservation({...input, resuming_turn_key}), {status: "turn_returned"});
+  assert.deepEqual(transitionDelegationObservation({...input, unstarted_turn: true}), {status: "turn_returned"});
+  for (const patch of [{error_code: "validation_failed"}, {effects_scope: "original_turn"}, {mode: "plan"},
+    {status: "committed"}, {result_kind: "validation_failed"}, {resume_turn_key: "sha256:" + "b".repeat(64)}])
+    assert.deepEqual(transitionDelegationObservation({...input, turn_execution: {...result, ...patch}}), {status: "turn_returned"});
 });
 
 test("native interval waits retain only an unstarted effect-free operation", () => {

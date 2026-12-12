@@ -13,15 +13,20 @@ import pytest
 from loopx.control_plane.effect_runtime import effect_runtime_result
 
 from tests.control_plane.canonical_authority_fixture import (
-    assert_todo_read_unchanged, initialize_canonical_authority, isolate_sqlite_runtime,
+    assert_todo_read_unchanged, initialize_canonical_authority, managed_module_sqlite_runtime,
 )
 from loopx.control_plane.coordination.runtime_shadow import build_todo_runtime_shadow_projection
 from loopx.control_plane.coordination.coordination_state_contract import TODO_DOMAIN_READ_RECORD_SCHEMA_VERSION, TODO_DOMAIN_RECORD_FIELDS
 from loopx.control_plane.coordination.local_authority_shadow_projection import canonical_bytes
 
 
-def test_sqlite_cli_reopens_updates_and_recovers_missing_markdown(tmp_path, monkeypatch):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
+@pytest.fixture(autouse=True, scope="module")
+def _module_sqlite_runtime(tmp_path_factory):
+    with managed_module_sqlite_runtime(tmp_path_factory, prefix="sqlite-authority-cli-"):
+        yield
+
+
+def test_sqlite_cli_reopens_updates_and_recovers_missing_markdown(tmp_path):
     runtime, state, registry = tmp_path / "runtime", tmp_path / "state.md", tmp_path / "registry.json"
     state.write_text("# Synthetic goal\n\n## Agent Todo\n")
     registry.write_text(json.dumps({"common_runtime_root": str(runtime), "goals": [{
@@ -101,8 +106,7 @@ def test_sqlite_cli_reopens_updates_and_recovers_missing_markdown(tmp_path, monk
     ("database_missing", "local_authority_provider_missing"),
     ("database_corrupt", "local_authority_provider_open_failed"),
 ])
-def test_promotion_failure_evidence_survives_real_python_runtime(tmp_path, monkeypatch, fault, reason):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
+def test_promotion_failure_evidence_survives_real_python_runtime(tmp_path, fault, reason):
     runtime = tmp_path / "runtime"
     # Node resolves module URLs through symlinks; direct-entry detection needs
     # the same physical path in relocated installed-package test layouts.
@@ -147,12 +151,11 @@ def test_promotion_failure_evidence_survives_real_python_runtime(tmp_path, monke
 
 @pytest.mark.parametrize("bridge_modules_present", [True, False])
 def test_new_default_goal_settles_once_and_returns_current_writes_to_file(
-    tmp_path, monkeypatch, bridge_modules_present,
+    tmp_path, bridge_modules_present,
 ):
     """Join the shipped creation, ordinary work and reversible-exit owners."""
     from loopx.control_plane.effect_runtime import restart_effect_runtime
 
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime = tmp_path / "project", tmp_path / "runtime"
     project.mkdir()
     registry = project / ".loopx/registry.json"
@@ -163,9 +166,11 @@ def test_new_default_goal_settles_once_and_returns_current_writes_to_file(
     assert not (
         receiver / "loopx/control_plane/coordination/runtime_shadow_writer_adapter.py"
     ).exists()
+    assert not (
+        receiver / "loopx/control_plane/coordination/local_authority_shadow_outbox.py"
+    ).exists()
     if not bridge_modules_present:
-        for name in ("runtime_shadow.py", "local_authority_shadow_adapter.py",
-                     "local_authority_shadow_outbox.py"):
+        for name in ("runtime_shadow.py", "local_authority_shadow_adapter.py"):
             (receiver / "loopx/control_plane/coordination" / name).unlink()
     # Isolated interpreter, real full entrypoint, and verified copied-package
     # provenance on every command; no fallback to the test runner's checkout.
@@ -293,7 +298,6 @@ def test_installed_ordinary_lifecycle_keeps_archived_work_and_receipts_on_exit(
     A historical add/update/terminal retry must not resurrect archived work,
     repeat settlement or replace newer metadata after a provider conversion.
     """
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     monkeypatch.setenv("LOOPX_USAGE_PING", "0")
     project, runtime = tmp_path / "project", tmp_path / "runtime"
     project.mkdir()

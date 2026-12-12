@@ -1,0 +1,205 @@
+"""Opt-in generic CLI recovery from an original Host's private receipt."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+import os
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from ...file_lock import write_bytes_atomic
+from ..content_digest import BARE_SHA256_PATTERN
+from ..quota.turn_envelope import COMPLETE_TURN_PLAN_SCHEMA_VERSION
+from .command_validation import TaskValidator, normalize_host_argv
+from .decision_capture import open_regular_capture, private_capture_uid
+from .host_process_transport import (
+    HOST_PROCESS_PARENT_ENV,
+    HOST_PROCESS_RECORD_ENV,
+    HOST_RESULT_MAX_BYTES,
+    run_host_process,
+)
+
+MAX_DISPATCH_BYTES = 1_048_576
+# JSON can expand an ASCII control character to a six-byte escape.
+_MAX_CAPTURE_BYTES = 6 * MAX_DISPATCH_BYTES + 4096
+
+
+def require_host_recovery_support(
+    plan: Mapping[str, Any], host: Mapping[str, Any], *, host_runner: object, task_validator: object,
+) -> None:
+    if (host_runner is not None or host.get("kind") != "generic-cli" or task_validator is None
+            or plan.get("schema_version") != COMPLETE_TURN_PLAN_SCHEMA_VERSION):
+        raise ValueError("Host receipt recovery requires a complete generic-cli Turn and an independent validator")
+    private_capture_uid()
+
+
+@dataclass(frozen=True)
+class GenericHostRecoveryDescriptor:
+    """Trusted argv prefix for read-only lookup. Core appends the original Turn key."""
+
+    argv: tuple[str, ...]
+
+    @classmethod
+    def parse(cls, raw: str) -> GenericHostRecoveryDescriptor:
+        value = json.loads(raw)
+        if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
+            raise ValueError("--host-recovery-command-json must be a JSON string array")
+        # Keep room for the Turn key, which the operator cannot replace.
+        if not value:
+            raise ValueError("--host-recovery-command-json must contain a command")
+        return cls(tuple(normalize_host_argv([*value, "turn-key"])[:-1]))
+
+    def binding(self, project: Path) -> str:
+        return _digest(json.dumps([self.argv, str(project.resolve())], ensure_ascii=True))
+
+
+def prepare_host_invocation(
+    plan: Mapping[str, Any], *, host_argv: Sequence[str] | None,
+    host_runner: object, resume_existing_turn: bool,
+    host_recovery: GenericHostRecoveryDescriptor | None, task_validator: TaskValidator | None,
+) -> tuple[list[str] | None, dict[str, str | int]]:
+    """Normalize the existing external or built-in transport before admission."""
+    planned_host = plan.get("host") if isinstance(plan.get("host"), Mapping) else {}
+    if host_recovery is not None:
+        require_host_recovery_support(plan, planned_host, host_runner=host_runner, task_validator=task_validator)
+    if host_runner is not None and host_argv is not None:
+        raise ValueError("run-once accepts either host_argv or host_runner, not both")
+    if host_runner is None:
+        if host_argv is None and resume_existing_turn:
+            return None, {}
+        argv = normalize_host_argv(host_argv or [])
+        return argv, {"executable": Path(argv[0]).name, "argv_count": len(argv)}
+    return None, {"executable": "built-in", "kind": str(planned_host.get("kind") or "codex-cli")}
+
+
+def _argv_digest(argv: Sequence[str]) -> str:
+    return _digest(json.dumps(list(argv), ensure_ascii=True))
+
+
+def _digest(value: str) -> str:
+    return hashlib.sha256(value.encode("utf-8")).hexdigest()
+
+
+def _unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    value: dict[str, Any] = {}
+    for key, item in pairs:
+        if key in value:
+            raise ValueError("duplicate JSON key in Host recovery")
+        value[key] = item
+    return value
+
+
+def _reject_constant(_token: str) -> None:
+    raise ValueError("non-finite JSON constant in Host recovery")
+
+
+def _finite_float(token: str) -> float:
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError("non-finite JSON number in Host recovery")
+    return value
+
+
+def _strict_object(text: str) -> dict[str, Any]:
+    value = json.loads(
+        text, object_pairs_hook=_unique_object, parse_constant=_reject_constant, parse_float=_finite_float,
+    )
+    if not isinstance(value, dict):
+        raise ValueError("Host recovery requires a JSON object")
+    return value
+
+
+def _capture_path(journal_path: Path, attempt: int) -> Path:
+    return journal_path.with_suffix(f".host-dispatch-{attempt}.capture")
+
+
+def capture_host_dispatch(
+    path: Path, *, turn_key: str, attempt: int, request: str, argv: Sequence[str],
+    descriptor: GenericHostRecoveryDescriptor, project: Path,
+) -> str:
+    private_capture_uid()
+    if len(request.encode("utf-8")) > MAX_DISPATCH_BYTES:
+        raise ValueError("Host recovery dispatch exceeds the private capture budget")
+    raw = (json.dumps(
+        {
+            "turn_key": turn_key,
+            "attempt": attempt,
+            "stdin": request,
+            "stdin_sha256": _digest(request),
+            "host_argv_sha256": _argv_digest(argv),
+            "lookup_sha256": descriptor.binding(project),
+        },
+        ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False,
+    ) + "\n").encode("utf-8")
+    write_bytes_atomic(_capture_path(path, attempt), raw, mode=0o600, directory_mode=0o700, fsync_directory=True)
+    return hashlib.sha256(raw).hexdigest()
+
+
+def record_host_dispatch(
+    wire: str, *, journal: dict[str, Any], persist_journal: Callable[[Mapping[str, Any]], None],
+    path: Path, turn_key: str, argv: Sequence[str], descriptor: GenericHostRecoveryDescriptor,
+    project: Path,
+) -> None:
+    attempt = journal["host_attempt_count"]
+    digest = capture_host_dispatch(
+        path, turn_key=turn_key, attempt=attempt, request=wire, argv=argv, descriptor=descriptor, project=project,
+    )
+    journal["host_dispatch_capture"] = {"attempt": attempt, "sha256": digest}
+    persist_journal(journal)
+
+
+def recover_host_candidate(
+    path: Path, *, turn_key: str, attempt: object, binding: object, argv: Sequence[str] | None,
+    descriptor: GenericHostRecoveryDescriptor, project: Path, timeout_seconds: float | None,
+) -> dict[str, Any] | None:
+    if not isinstance(attempt, int) or isinstance(attempt, bool) or attempt < 1:
+        return None
+    if (not isinstance(binding, Mapping) or type(binding.get("attempt")) is not int
+            or binding["attempt"] != attempt):
+        return None
+    expected_sha256 = binding.get("sha256")
+    if not isinstance(expected_sha256, str) or BARE_SHA256_PATTERN.fullmatch(expected_sha256) is None:
+        return None
+    try:
+        uid = private_capture_uid()
+        with os.fdopen(open_regular_capture(_capture_path(path, attempt)), "rb") as stream:
+            info = os.fstat(stream.fileno())
+            if info.st_uid != uid or info.st_mode & 0o077:
+                return None
+            raw = stream.read(_MAX_CAPTURE_BYTES + 1)
+        if len(raw) > _MAX_CAPTURE_BYTES or hashlib.sha256(raw).hexdigest() != expected_sha256:
+            return None
+        capture = _strict_object(raw.decode("utf-8"))
+        request = capture.get("stdin")
+        if (
+            capture.get("turn_key") != turn_key or capture.get("attempt") != attempt
+            or capture.get("lookup_sha256") != descriptor.binding(project)
+            or not isinstance(request, str) or len(request.encode("utf-8")) > MAX_DISPATCH_BYTES
+            or capture.get("stdin_sha256") != _digest(request)
+            or (argv is not None and capture.get("host_argv_sha256") != _argv_digest(argv))
+        ):
+            return None
+        output: list[str] = []
+        environment = os.environ.copy()
+        environment.pop(HOST_PROCESS_RECORD_ENV, None)
+        environment.pop(HOST_PROCESS_PARENT_ENV, None)
+        process = run_host_process(
+            [*descriptor.argv, turn_key], project=project, input_text=request,
+            timeout_seconds=min(timeout_seconds or 30, 30),
+            stdout_limit_bytes=HOST_RESULT_MAX_BYTES + 256,
+            on_stdout=output.append, environment=environment,
+        )
+        if process["outcome"] != "exited" or process["returncode"] != 0 or not process["output_complete"]:
+            return None
+        response = _strict_object("".join(output))
+        if set(response) == {"ok", "candidate"} and response["ok"] is True:
+            candidate = response["candidate"]
+            if isinstance(candidate, dict):
+                return candidate
+    except (OSError, RuntimeError, ValueError, RecursionError):
+        pass
+    return None

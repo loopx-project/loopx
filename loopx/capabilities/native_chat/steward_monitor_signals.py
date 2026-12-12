@@ -6,7 +6,7 @@ from collections.abc import Callable, Mapping, Sequence
 import inspect
 import math
 from pathlib import Path
-from typing import Protocol
+from typing import Protocol, cast
 
 from ...chat_store import _atomic_write_json
 from ...control_plane.runtime.time import now_utc
@@ -21,6 +21,7 @@ from .steward_monitor_turns import (
     StewardReleaseLeaseFn,
     _coerce_dict,
     is_exhausted_zero_write_followup_todo,
+    is_terminal_rearmable_followup_todo,
     read_steward_monitor_scope,
     steward_monitor_snapshot_path,
 )
@@ -221,6 +222,169 @@ def _read_repository_snapshot(
     return result
 
 
+_MAX_DELEGATION_SCAN_ROWS = 120
+_DELEGATION_PAGE_SIZE = 12
+
+
+def _extract_open_user_gate_goal_ids(context: Mapping[str, object]) -> list[str]:
+    """Identify authorized Goals currently exposing an open Owner user_gate."""
+    raw_goals = context.get("goals")
+    if not isinstance(raw_goals, Sequence) or isinstance(raw_goals, (str, bytes)):
+        return []
+    closed_statuses = {"done", "completed", "cancelled", "superseded"}
+    gate_kinds = {"user_gate", "user_action", "approval_required", "owner_gate"}
+    flagged: set[str] = set()
+    for raw_goal in raw_goals:
+        if not isinstance(raw_goal, Mapping):
+            continue
+        gid = raw_goal.get("goal_id")
+        if not isinstance(gid, str) or not gid.strip():
+            continue
+        attention = raw_goal.get("attention")
+        raw_items: object = (
+            attention.get("items")
+            if isinstance(attention, Mapping)
+            else attention
+        )
+        if not isinstance(raw_items, Sequence) or isinstance(raw_items, (str, bytes)):
+            continue
+        for item in raw_items:
+            if not isinstance(item, Mapping):
+                continue
+            status = str(item.get("status") or "").strip().lower()
+            if status in closed_statuses:
+                continue
+            kind = str(item.get("kind") or "").strip().lower()
+            task_class = str(item.get("task_class") or "").strip().lower()
+            action_kind = str(item.get("action_kind") or "").strip().lower()
+            role = str(item.get("role") or "").strip().lower()
+            if (
+                kind in gate_kinds
+                or task_class == "user_action"
+                or action_kind == "user_gate"
+                or role == "user"
+            ):
+                flagged.add(gid.strip())
+                break
+    return sorted(flagged)
+
+
+def _read_delegation_snapshot(
+    *,
+    runtime_root: Path,
+    registry_path: Path | None,
+    actor: Mapping[str, object],
+    context: Mapping[str, object],
+    signal_scope: Mapping[str, object] | None,
+    session_scope_for_actor: _SessionScopeFn,
+    observed_at: str,
+) -> dict[str, object] | None:
+    """Collect outgoing steward delegation receipts via manager_context.tracking.
+
+    Fails closed by returning status='unavailable' on transient read errors so
+    observeStewardSignalMonitor never overwrites the last verified hash or wakes
+    the model spuriously.
+    """
+    if not isinstance(signal_scope, Mapping) or not isinstance(
+        signal_scope.get("delegation_filter"), Mapping
+    ):
+        return None
+    if not isinstance(registry_path, Path):
+        return {
+            "status": "unavailable",
+            "truncated": False,
+            "items": [],
+            "error": "delegation_tracking_unavailable",
+        }
+    from ..manager_context.inspection import handoff_receipt_readbacks
+    from ..manager_context.tracking import query as tracking_query
+
+    query_fn = cast(Callable[..., Mapping[str, object]], tracking_query)
+    readbacks_fn = cast(
+        Callable[[Path, Path, Sequence[Mapping[str, object]]], Sequence[Mapping[str, object]]],
+        handoff_receipt_readbacks,
+    )
+
+    actor_goal_id = str(actor.get("goal_id") or "")
+    try:
+        scoped_goals = session_scope_for_actor(actor)
+        if scoped_goals is None:
+            raw_goals = context.get("goals")
+            scoped_goals = [
+                str(row["goal_id"])
+                for row in (raw_goals if isinstance(raw_goals, Sequence) else [])
+                if isinstance(row, Mapping) and isinstance(row.get("goal_id"), str)
+            ]
+        target_goal_ids = sorted(
+            {gid for gid in scoped_goals if isinstance(gid, str) and gid and gid != actor_goal_id}
+        )
+        open_user_gate_goal_ids = _extract_open_user_gate_goal_ids(context)
+        if not target_goal_ids:
+            return {
+                "status": "ok",
+                "truncated": False,
+                "observed_at": observed_at,
+                "open_user_gate_goal_ids": open_user_gate_goal_ids,
+                "coverage": {"scan_complete": True, "unreadable": 0},
+                "items": [],
+            }
+        items: list[dict[str, object]] = []
+        offset = 0
+        matched = 0
+        scan_complete = True
+        unreadable = 0
+        latest_observed_at = observed_at
+        while offset < _MAX_DELEGATION_SCAN_ROWS:
+            page_result = query_fn(
+                runtime_root,
+                registry_path,
+                goal_ids=target_goal_ids,
+                owner_scope=True,
+                channel_id=None,
+                offset=offset,
+                limit=_DELEGATION_PAGE_SIZE,
+            )
+            if not isinstance(page_result, Mapping):
+                raise TypeError("delegation tracking query returned invalid payload")
+            raw_rows = page_result.get("rows")
+            if not isinstance(raw_rows, list):
+                raise TypeError("delegation tracking rows must be a list")
+            raw_matched = page_result.get("matched")
+            matched = raw_matched if isinstance(raw_matched, int) and not isinstance(raw_matched, bool) else 0
+            coverage = page_result.get("coverage")
+            if isinstance(coverage, Mapping):
+                if coverage.get("scan_complete") is False:
+                    scan_complete = False
+                raw_unreadable = coverage.get("unreadable")
+                if isinstance(raw_unreadable, int) and raw_unreadable > unreadable:
+                    unreadable = raw_unreadable
+            obs_at = page_result.get("observed_at")
+            if isinstance(obs_at, str) and obs_at:
+                latest_observed_at = obs_at
+            enriched = readbacks_fn(runtime_root, registry_path, raw_rows)
+            for row in enriched:
+                if isinstance(row, Mapping):
+                    items.append({str(k): v for k, v in row.items()})
+            offset += len(raw_rows)
+            if not raw_rows or offset >= matched:
+                break
+        return {
+            "status": "ok",
+            "truncated": matched > _MAX_DELEGATION_SCAN_ROWS,
+            "observed_at": latest_observed_at,
+            "open_user_gate_goal_ids": open_user_gate_goal_ids,
+            "coverage": {"scan_complete": scan_complete, "unreadable": unreadable},
+            "items": items,
+        }
+    except (OSError, ValueError, TypeError, KeyError, RuntimeError):
+        return {
+            "status": "unavailable",
+            "truncated": False,
+            "items": [],
+            "error": "delegation_tracking_unavailable",
+        }
+
+
 def _persist_signal_snapshot(
     *,
     runtime_root: Path,
@@ -257,6 +421,16 @@ def _persist_signal_snapshot(
             **(
                 {"approval_source_buckets": observation["approval_source_buckets"]}
                 if isinstance(observation.get("approval_source_buckets"), Mapping)
+                else {}
+            ),
+            **(
+                {"delegation_buckets": observation["delegation_buckets"]}
+                if isinstance(observation.get("delegation_buckets"), Mapping)
+                else {}
+            ),
+            **(
+                {"delegation_summary": observation["delegation_summary"]}
+                if isinstance(observation.get("delegation_summary"), Mapping)
                 else {}
             ),
             "observed_at": observed_at,
@@ -339,12 +513,24 @@ def collect_signal_monitor(
     )
     repo_snapshot = _read_repository_snapshot(todo, signal_scope, observe_github_prs)
     observed_at = now_utc().isoformat()
+    raw_registry_path = getattr(controller, "registry_path", None)
+    delegation_snapshot = _read_delegation_snapshot(
+        runtime_root=runtime_root,
+        registry_path=raw_registry_path if isinstance(raw_registry_path, Path) else None,
+        actor=actor,
+        context=context,
+        signal_scope=signal_scope,
+        session_scope_for_actor=session_scope_for_actor,
+        observed_at=observed_at,
+    )
     signal_request: dict[str, object] = {
         "portfolio_observation": portfolio,
         "inbox_items": inbox_items,
         "repository_snapshot": repo_snapshot,
         "previous_hash": todo.get("result_hash"),
     }
+    if delegation_snapshot is not None:
+        signal_request["delegation_snapshot"] = delegation_snapshot
     if signal_scope is not None:
         signal_request["signal_scope"] = signal_scope
         signal_request["observed_at"] = observed_at
@@ -377,6 +563,29 @@ def collect_signal_monitor(
     return observation, successor_args
 
 
+def _resolve_followup_journal_runtime_root(
+    controller: StewardControllerProtocol,
+    actor: Mapping[str, object],
+) -> tuple[Path | None, bool]:
+    """Return (runtime_root, lookup_failed) for native Turn journal reconciliation."""
+    raw_registry = getattr(controller, "registry_path", None)
+    raw_runtime_root = getattr(controller, "coordination_runtime_root", None)
+    goal_id = actor.get("goal_id")
+    if isinstance(raw_registry, Path):
+        if not isinstance(goal_id, str) or not goal_id:
+            return None, True
+        from .steward_commands import native_goal_source
+
+        try:
+            _, goal_root = native_goal_source(controller, goal_id)
+            return goal_root, False
+        except (OSError, ValueError, RuntimeError):
+            return None, True
+    if isinstance(raw_runtime_root, Path):
+        return raw_runtime_root, False
+    return None, False
+
+
 def rearm_exhausted_followup_if_needed(
     controller: StewardControllerProtocol,
     *,
@@ -387,8 +596,9 @@ def rearm_exhausted_followup_if_needed(
     acquire_lease: StewardAcquireLeaseFn,
     release_lease: StewardReleaseLeaseFn,
     run_command: StewardNativeCommandFn = native_command,
+    allow_terminal_rearm: bool = False,
 ) -> bool:
-    """Touch an exhausted zero-write follow-up Todo so later monitor ticks re-dispatch."""
+    """Touch an exhausted zero-write (or reconciled terminal zero-write on new signal/manual run) follow-up Todo so later monitor ticks re-dispatch."""
     followup_key = f"{FOLLOWUP_TARGET_PREFIX}{monitor_todo['todo_id']}"
     followup = next(
         (
@@ -398,9 +608,22 @@ def rearm_exhausted_followup_if_needed(
         ),
         None,
     )
-    if followup is None or not is_exhausted_zero_write_followup_todo(
-        controller.store, actor, followup
-    ):
+    if followup is None:
+        return False
+    journal_root, journal_root_failed = _resolve_followup_journal_runtime_root(controller, actor)
+    if journal_root_failed:
+        return False
+    eligible = is_exhausted_zero_write_followup_todo(
+        controller.store, actor, followup, runtime_root=journal_root
+    )
+    if not eligible and allow_terminal_rearm:
+        eligible = is_terminal_rearmable_followup_todo(
+            controller.store,
+            actor,
+            followup,
+            runtime_root=journal_root,
+        )
+    if not eligible:
         return False
     rearm_key = f"rearm-followup.{poll_turn_instance_id}"
     rearm_note = f"rearm-followup:{poll_turn_instance_id}"

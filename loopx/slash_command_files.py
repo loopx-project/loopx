@@ -145,6 +145,13 @@ def retire_managed_file(path: Path, *, execute: bool) -> str | None:
         return "skipped_user_file"
     if execute:
         path.unlink()
+        if (
+            path.name == "SKILL.md"
+            and path.parent.is_dir()
+            and not path.parent.is_symlink()
+            and not any(path.parent.iterdir())
+        ):
+            path.parent.rmdir()
     return "retired_managed_file" if execute else "would_retire_managed_file"
 
 
@@ -164,6 +171,7 @@ def install_skill_facade(
     uninstall: bool,
     invoke_prefix: str = "",
     flat: bool = False,
+    workflow_owned_entry: bool = False,
 ) -> None:
     """Install canonical skills and retire catalog aliases in every layout."""
     for spec in specs:
@@ -185,6 +193,21 @@ def install_skill_facade(
                     "invoke_as": [],
                     "replacement_command": spec["alias_for"],
                 })
+            continue
+        if workflow_owned_entry and spec["name"] == "loopx" and path.is_file():
+            status = (
+                "unchanged" if not uninstall and path.read_text(encoding="utf-8") == skill_facade_content(spec)
+                else "preserved_existing_loopx_skill"
+            )
+            installed.append({
+                "surface": surface,
+                "host_surfaces": list(host_surfaces),
+                "mechanism": mechanism,
+                "command": spec["command"],
+                "path": str(path),
+                "status": status,
+                "invoke_as": [f"{invoke_prefix}loopx"],
+            })
             continue
         if uninstall:
             installed.append(

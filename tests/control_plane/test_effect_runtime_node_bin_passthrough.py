@@ -75,6 +75,8 @@ def test_blank_or_unset_loopx_node_bin_falls_back_to_path(
     monkeypatch.setattr(node_probe.shutil, "which", lambda name: "/host/node" if name == "node" else None)
 
     assert node_probe.resolve_node_executable() == "/host/node"
+    action = node_probe.node_probe_remediation("node_unavailable")
+    assert action and "on PATH" in action and "LOOPX_NODE_BIN" not in action
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX permissions and symlink fixtures")
@@ -120,6 +122,7 @@ def test_missing_non_executable_directory_symlink_and_malformed_loopx_node_bin_f
         assert probe.executable is None, f"{label}: failed lookup must not leak executable"
         assert probe.status == "missing"
         assert probe.diagnostic_code == "node_unavailable"
+        assert probe.recommended_action and "LOOPX_NODE_BIN" in probe.recommended_action
         assert "private-secret" not in probe.failure_message
         assert "private-secret" not in str(probe.recommended_action)
 
@@ -160,6 +163,8 @@ def test_below_floor_and_broken_loopx_node_bin_fail_closed_without_path_fallback
     assert probe.diagnostic_code == expected_code
     assert probe.executable == str(bad_sidecar)
     assert probe.version == expected_version
+    if expected_code == "node_unavailable":
+        assert probe.recommended_action and "LOOPX_NODE_BIN" in probe.recommended_action
 
     with pytest.raises(effect_runtime.EffectRuntimeNodeProbeError) as raised:
         effect_runtime._node_executable()

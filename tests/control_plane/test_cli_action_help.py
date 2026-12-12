@@ -6,6 +6,8 @@ from pathlib import Path
 import pytest
 
 from loopx.cli import build_parser
+from loopx.control_plane.testing.canary_harness import run_json_cli_result
+from tests.control_plane.canonical_authority_fixture import promoted_create_fixture
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -21,6 +23,22 @@ ROOT = Path(__file__).resolve().parents[2]
      ["--note", "--next-agent-todo", "--task-lease-expected-version", "--task-lease-idempotency-key"]),
     (["todo", "update"], ["--note", "--update-operation-id", "--validation-command", "--resume-when"],
      ["--next-agent-todo", "--decision-outcome", "--result-file", "--task-lease-expected-version"]),
+    (["todo", "add"],
+     ["--role", "--text", "--operation-id", "--agent-id", "--replan-obligation-id",
+      "--turn-instance-id", "--validation-command", "--resume-when",
+      "--capability-gap-status", "--cadence"],
+     ["--clear-claim", "--self-merged", "--next-agent-todo", "--result-file", "--execute", "--evidence"]),
+    (["todo", "complete"],
+     ["--todo-id", "--note", "--evidence", "--result-file", "--completion-identity-key",
+      "--no-follow-up", "--next-agent-todo", "--successor-todo-id", "--capability-gap-status"],
+     ["--resume-when", "--cadence", "--excluded-agent", "--operation-id", "--text"]),
+    (["todo", "supersede"],
+     ["--todo-id", "--reason", "--claim-operation-id", "--next-agent-todo",
+      "--next-user-todo", "--successor-todo-id"],
+     ["--no-follow-up", "--decision-outcome", "--claimed-by", "--result-file", "--cadence"]),
+    (["todo", "archive-completed"],
+     ["--role", "--project", "--state-file", "--max-active-done", "--execute"],
+     ["--todo-id", "--next-agent-todo", "--decision-outcome", "--evidence", "--cadence", "--dry-run"]),
     (["todo", "receipt"], ["--operation-id"], ["--todo-id", "--claimed-by"]),
     (["todo", "result-read"], ["--todo-id"], ["--text", "--claimed-by"]),
     (["todo", "plan"], ["--agent-id", "--text"], ["--claimed-by", "--todo-id"]),
@@ -78,3 +96,70 @@ def test_help_does_not_mutate_reused_parser_or_change_claim_input(capsys):
     with pytest.raises(SystemExit):
         parser.parse_args(["todo", "--help"])
     assert "--next-agent-todo" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("action,limit", [
+    ("add", 15_000),
+    ("complete", 10_000),
+    ("supersede", 7_000),
+    ("archive-completed", 2_000),
+])
+def test_todo_lifecycle_help_is_bounded_without_changing_parser(capsys, monkeypatch, action, limit):
+    monkeypatch.setenv("COLUMNS", "80")
+    parser = build_parser()
+    # Action-scoped help is a projection of the common parser, not a new
+    # validation or state-mutation path.
+    argv = ["todo", action, "--goal-id", "fixture"]
+    before = vars(parser.parse_args(argv))
+    with pytest.raises(SystemExit) as exited:
+        parser.parse_args(["todo", action, "--help"])
+    assert exited.value.code == 0
+    output = capsys.readouterr().out
+    usage = output.split("\n\n", 1)[0]
+    assert f"todo {action}" in usage
+    assert "--goal-id" in usage and "[options]" in usage
+    assert len(output.encode("utf-8")) <= limit
+    assert vars(parser.parse_args(argv)) == before
+
+    with pytest.raises(SystemExit) as exited:
+        parser.parse_args(["todo", "--help"])
+    assert exited.value.code == 0
+    assert "--next-agent-todo" in capsys.readouterr().out
+
+
+def test_archive_help_preview_matches_real_state_readback(tmp_path, capsys):
+    registry, runtime, state = promoted_create_fixture(tmp_path, provider="sqlite")
+
+    def cli(*args):
+        code, payload = run_json_cli_result(
+            "todo", *args, "--goal-id", "goal-a",
+            registry_path=registry, runtime_root=runtime,
+        )
+        assert code == 0, payload
+        return payload
+
+    todo_id = cli("add", "--role", "user", "--text", "Completed fixture",
+                  "--task-class", "user_action", "--operation-id", "archive-help")["todo_id"]
+    cli("complete", "--todo-id", todo_id, "--agent-id", "agent-a",
+        "--no-follow-up", "--note", "Accepted fixture")
+    parser = build_parser()
+    with pytest.raises(SystemExit) as exited:
+        parser.parse_args(["todo", "archive-completed", "--help"])
+    assert exited.value.code == 0
+    output = " ".join(capsys.readouterr().out.split())
+    assert "omit --execute to preview without writing" in output
+    with pytest.raises(SystemExit) as exited:
+        parser.parse_args(["todo", "--help"])
+    assert exited.value.code == 0
+    parent = capsys.readouterr().out
+    assert "--dry-run" in parent and "--evidence" in parent
+
+    before = state.read_bytes()
+    args = ("archive-completed", "--role", "user", "--max-active-done", "0")
+    preview = cli(*args)
+    assert preview["dry_run"] is True
+    assert state.read_bytes() == before
+    archived = cli(*args, "--execute")
+    assert archived["dry_run"] is False
+    assert archived["moved_todo_ids"] == [todo_id]
+    assert state.read_bytes() != before

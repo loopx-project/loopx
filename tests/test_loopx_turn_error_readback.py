@@ -12,15 +12,21 @@ from loopx.cli_commands.turn_rendering import (
 
 
 @pytest.mark.parametrize("command", ["plan", "run-once"])
-def test_selection_refusal_keeps_quota_reason_in_json_and_markdown(command):
+@pytest.mark.parametrize("matching_id", [False, True])
+def test_selection_refusal_keeps_quota_reason_in_json_and_markdown(command, matching_id):
     calls = []
 
     def current_decision(**kwargs):
         calls.append(kwargs)
-        return {"status_health_ok": False, "action_selection_qualification": {
-            "requested_todo_id": "todo_fixture", "state": "deferred",
-            "reason": "control_repair", "recovery_action": "reenter_guard_without_selection",
-        }}
+        return {
+            "status_health_ok": False,
+            "selected_todo": {"todo_id": "todo_fixture"} if matching_id else None,
+            "interaction_contract": {"agent_channel": {"delivery_allowed": False}},
+            "action_selection_qualification": {
+                "requested_todo_id": "todo_fixture", "state": "deferred",
+                "reason": "control_repair", "recovery_action": "reenter_guard_without_selection",
+            },
+        }
 
     owner = FreshTurnDecisionOwner(
         status_payload={"contract_summary": {"errors": 3}},
@@ -192,20 +198,24 @@ def test_turn_decision_resolve_and_advisory_primary_share_single_effect_runtime_
     def build_advisory(*, requested_action_todo_id=None):
         advisory_scopes.append((requested_action_todo_id, effect_runtime._REQUEST_RUNTIME_REVISION.get()))
         if requested_action_todo_id is None:
-            return {"selected_todo": {"todo_id": "todo-primary"}}
-        return {"selected_todo": {"todo_id": requested_action_todo_id}}
+            return {"selected_todo": {"todo_id": "todo_primary"}}
+        return {
+            "ok": True, "should_run": True, "normal_delivery_allowed": True,
+            "selected_todo": {"todo_id": requested_action_todo_id, "selection_binding": "pending_action_selection"},
+            "interaction_contract": {"agent_channel": {"must_attempt": True, "delivery_allowed": True}},
+        }
 
     monkeypatch.setattr(
         turn_decision,
         "turn_controller_advisory_primary",
-        lambda _decision: ("todo-primary", {"candidate_count": 1}),
+        lambda _decision: ("todo_primary", {"candidate_count": 1}),
     )
 
     assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
     advisory_result = turn_decision.apply_controller_advisory_primary(build_advisory)
     assert advisory_result["selected_todo"]["selected_by"] == "turn_controller_advisory_primary"
     assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
-    assert [todo for todo, _ in advisory_scopes] == [None, "todo-primary"]
+    assert [todo for todo, _ in advisory_scopes] == [None, "todo_primary"]
     assert all(scope is not None for _, scope in advisory_scopes)
     assert len({id(scope) for _, scope in advisory_scopes}) == 1
 

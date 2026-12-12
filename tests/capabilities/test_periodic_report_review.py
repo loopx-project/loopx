@@ -282,6 +282,9 @@ def test_original_chat_store_can_be_separate_from_goal_authority(review_goal):
     queued = request_report_review(**review_goal, agent_id="researcher", bundle=review_bundle(),
         session_id=session["session_id"], session_store=store, execute=True)
     assert read_report_review(**review_goal, todo_id=queued["todo_id"])["source_session_id"] == session["session_id"]
+    assert read_report_review(**review_goal, todo_id=queued["todo_id"], session_store=store)["feedback_route"] == {
+        "kind": "managed", "session_id": session["session_id"],
+    }
 
 
 def test_real_http_material_reader_is_same_origin_and_keeps_canonical_state(review_goal, monkeypatch):

@@ -1,9 +1,14 @@
 # Benchmark Toolkit
 
 `benchmark-toolkit` is LoopX's built-in, provider-neutral surface for concurrency
-admission, permission, artifact, integrity, and reusable agent-runtime boundaries
-around benchmark experiments. It does not own benchmark-family runners, result
-ledgers, or scoring adapters.
+admission, permission, artifact, integrity, frontier-model routing qualification,
+`AcceptanceTree` `MetricNode` step/token/duration efficiency receipts, and
+reusable agent-runtime boundaries around benchmark experiments. It does not own
+benchmark-family runners, result ledgers, or scoring adapters.
+
+For **Stage-2** zero-state cold-start validation (`qualify-model-route`,
+`metric-efficiency-receipt`, `audit-clean-slate`, and primitive friction return),
+see [Stage-2 Clean-Slate Qualification](../../../docs/development/stage2-clean-slate-qualification.md).
 
 ## Runner-owned capacity drain planning
 
@@ -1069,6 +1074,28 @@ example its profile, cache, scratch, and artifact filesystems—not merely a gen
 host default such as `/tmp`; if that binding cannot be proven, report `unresolved`.
 LoopX never records raw metrics, paths, provider logs, or the receipt in the
 envelope, and the receipt does not grant launch authority.
+
+To generate a host-verified `benchmark_resource_headroom_receipt_v0` (including
+macOS `vm.swapusage` / `memory_pressure` swap-and-compressor saturation behind
+`Virtualization.framework` or QEMU guests, Linux `/proc/meminfo`, explicit
+runner-resolved persistent/scratch storage roots, file descriptors, and user
+process headroom) instead of hand-crafting synthetic `"sufficient"` receipts:
+
+```bash
+loopx benchmark resource-headroom-probe \
+  --persistent-path <runner-artifact-root> \
+  --temporary-path <runner-scratch-root> \
+  --provider-capacity-state sufficient \
+  --output resource-headroom.json \
+  --format json
+```
+
+Omitting `--persistent-path` or `--temporary-path` intentionally emits
+`unresolved` rather than probing a generic host default such as `/tmp`. On
+macOS, a positive `--min-macos-memory-free-percent` threshold reports
+`memory=unresolved` if `memory_pressure` fails, times out, or cannot be parsed,
+`insufficient` when the observed free percentage is below the threshold, and `0`
+explicitly disables the pressure check.
 
 ### Token capacity
 

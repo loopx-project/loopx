@@ -10,7 +10,10 @@ import time
 from datetime import UTC, datetime, timedelta
 
 import pytest
-from canonical_authority_fixture import initialize_canonical_authority, isolate_sqlite_runtime
+from canonical_authority_fixture import (
+    initialize_canonical_authority,
+    managed_module_sqlite_runtime,
+)
 
 from loopx.control_plane.coordination.coordination_state_contract import (
     TODO_DOMAIN_READ_RECORD_SCHEMA_VERSION, TODO_DOMAIN_RECORD_FIELDS,
@@ -23,8 +26,14 @@ from loopx.control_plane.turn_driver.host_process_transport import (
 from tests.control_plane.host_process_fixture import COUNTER_PROCESS_SOURCE
 
 
-def _build_canonical_execution(tmp_path, monkeypatch, *, provider: str, ttl_seconds: int = 8):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
+@pytest.fixture(scope="module", autouse=True)
+def _module_sqlite_runtime(tmp_path_factory):
+    """Share one disposable SQLite-enabled Effect runtime across this module."""
+    with managed_module_sqlite_runtime(tmp_path_factory, "leased-host-process-runtime"):
+        yield
+
+
+def _build_canonical_execution(tmp_path, *, provider: str, ttl_seconds: int = 4):
     state, registry, runtime = tmp_path / "state.md", tmp_path / "registry.json", tmp_path / "runtime"
     state.write_text("# Synthetic leased Host\n\n## Agent Todo\n")
     registry.write_text(json.dumps({"common_runtime_root": str(runtime), "goals": [{
@@ -61,21 +70,14 @@ def _build_canonical_execution(tmp_path, monkeypatch, *, provider: str, ttl_seco
     return context, command, selected
 
 
-def _shutdown_effect_runtime():
-    subprocess.run([sys.executable, "-c", "from loopx.control_plane.effect_runtime import effect_runtime_result;effect_runtime_result('runtime.shutdown',{},retry_safe=False)"],
-        capture_output=True, text=True, timeout=30, check=True)
-
-
 @pytest.fixture
-def canonical_execution(tmp_path, monkeypatch):
-    yield _build_canonical_execution(tmp_path, monkeypatch, provider="sqlite", ttl_seconds=8)
-    _shutdown_effect_runtime()
+def canonical_execution(tmp_path):
+    yield _build_canonical_execution(tmp_path, provider="sqlite", ttl_seconds=4)
 
 
 @pytest.fixture(params=["file", "sqlite"])
-def canonical_execution_by_provider(tmp_path, monkeypatch, request):
-    yield _build_canonical_execution(tmp_path, monkeypatch, provider=request.param, ttl_seconds=8)
-    _shutdown_effect_runtime()
+def canonical_execution_by_provider(tmp_path, request):
+    yield _build_canonical_execution(tmp_path, provider=request.param, ttl_seconds=4)
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX owned process-group qualification")
@@ -133,7 +135,7 @@ def test_real_renewal_faults_keep_original_deadline_and_identity(canonical_execu
     if fault == "rejected":
         context["renew_argv"] = [sys.executable, "-c", "import json;print(json.dumps({'ok':False}))"]
     elif fault == "hung":
-        context["renew_argv"] = [sys.executable, "-c", "import time;time.sleep(20)"]
+        context["renew_argv"] = [sys.executable, "-c", "import time;time.sleep(10)"]
     else:
         marker = tmp_path / "lost-reply"
         trace = tmp_path / "lease-commands.jsonl"
@@ -160,7 +162,7 @@ sys.exit(result.returncode)
         for field, phase in (("renew_argv", "renew"), ("read_argv", "read")):
             context[field] = [sys.executable, "-c", relay, str(marker), str(trace), phase,
                               str(held_deadline), *context[field]]
-    observed = run_host_process([sys.executable, "-c", "import time;time.sleep(10);print('finished')"],
+    observed = run_host_process([sys.executable, "-c", "import time;time.sleep(5);print('finished')"],
         project=tmp_path, input_text="", timeout_seconds=None, delegated_lease=context)
     evidence = {"original": context["lease"], "observed": observed,
                 "trace": trace.read_text() if fault in {"lost_reply", "late_reply"} and trace.exists() else ""}

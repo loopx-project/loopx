@@ -144,6 +144,18 @@ test('a confirmation cannot raise the permission it was previewed with', async (
   assert.equal(service.binding(done.threadId)!.permission, 'read_only');
 });
 
+test('full access is a Workbench choice confirmed against the reviewed Core write grant', async () => {
+  const { service, dataDir } = harness();
+  const preview = await service.preview({ ...launch, cwd: granted, permission: 'full_access' });
+  const proposal = proposals.get(preview.proposalId);
+  assert.equal(proposal.normalized_parameters.permission, 'workspace_write_on_confirmation');
+  proposal.normalized_parameters.permission = 'read_only';
+  await rejects(service.apply({ proposalId: preview.proposalId, permission: 'full_access' }), 409);
+  proposal.normalized_parameters.permission = 'workspace_write_on_confirmation';
+  const result = await service.apply({ proposalId: preview.proposalId, permission: 'full_access' });
+  assert.equal(new LoopxBindings(join(dataDir, 'loopx-threads.json')).get(result.threadId)?.permission, 'full_access');
+});
+
 test('a launch whose first message failed sends it on retry instead of reporting success', async () => {
   const { service, threads, turns } = harness('before');
   const preview = await service.preview({ ...launch, cwd: granted, permission: 'workspace_auto' });
@@ -197,6 +209,12 @@ test('joining a Goal works in its registered root, read-only unless the Goal was
   assert.equal(joined.workspace, granted);
   assert.equal(joined.permission, 'read_only');
   assert.equal(threads.at(-1)!.cwd, granted);
+  await rejects(service.join({ goalId: 'g-a', agent: 'codex', permission: 'full_access' }), 409, 'permission_mismatch');
+  service.bindings.update(joined.threadId, { permission: 'workspace_auto' });
+  await rejects(service.join({ goalId: 'g-a', agent: 'codex', permission: 'full_access' }), 409, 'permission_mismatch');
+  service.bindings.update(joined.threadId, { permission: 'full_access' });
+  assert.equal((await service.join({ goalId: 'g-a', agent: 'codex', permission: 'full_access' })).permission, 'full_access');
+  assert.equal((await service.join({ goalId: 'g-a', agent: 'codex' })).permission, 'workspace_auto');
   await rejects(service.join({ goalId: 'g-unknown', agent: 'codex' }), 409, 'goal_root_unknown');
 });
 
@@ -366,4 +384,36 @@ test('a long multiline prompt passes Core bounded-text validation while keeping 
   assert.equal(sent[1]!.text, explicitText.trim());
 
   await rejects(service.preview({ agent: 'codex', cwd: granted, permission: 'read_only', objective: '\u0007\u0000\r\n\t' }), 400);
+});
+
+test('pi and opencode adapters support workspace_auto Goal launch while rejecting read_only fail-closed', async () => {
+  const registry = join(mkdtempSync(join(tmpdir(), 'loopx-reg-pi-')), 'registry.json');
+  writeFileSync(registry, JSON.stringify({ goals: [{ id: 'g-pi', repo: granted }] }));
+  const fake = fileURLToPath(new URL('./fixtures/fake-loopx.mjs', import.meta.url));
+  const dataDir = mkdtempSync(join(tmpdir(), 'loopx-data-pi-'));
+  const service = new LoopxService({
+    dataDir, core,
+    adapters: new Map([
+      ['pi', { id: 'pi', capabilities: { permissionModes: [] } }],
+      ['opencode', { id: 'opencode', capabilities: { permissionModes: [] } }],
+    ]) as never,
+    dirs: { all: () => [root] } as never,
+    cli: { command: [process.execPath, fake], registry },
+  });
+  const manager = fakeManager('none', 'pi');
+  service.attach(manager.api as never);
+
+  const caps = service.capabilities();
+  for (const agentId of ['pi', 'opencode']) {
+    const row = caps.find((entry) => entry.agent === agentId);
+    assert.ok(row, `expected ${agentId} in Goal capabilities`);
+    assert.equal(row.permissions.find((p) => p.id === 'workspace_auto')?.available, true);
+    assert.equal(row.permissions.find((p) => p.id === 'read_only')?.available, false);
+    await rejects(service.preview({ agent: agentId, cwd: granted, permission: 'read_only', objective: 'Check read-only rejection' }), 400);
+    const preview = await service.preview({ agent: agentId, cwd: granted, permission: 'workspace_auto', objective: `Run public benchmark on ${agentId}` });
+    assert.equal(preview.workspace, granted);
+    assert.equal(proposals.get(preview.proposalId)?.normalized_parameters?.agent_id, agentId);
+    const applied = await service.apply({ proposalId: preview.proposalId, agent: agentId, permission: 'workspace_auto' });
+    assert.equal(applied.adapter, agentId);
+  }
 });

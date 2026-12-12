@@ -48,6 +48,8 @@ def configure_binding_flow(
     available_group_refs: list[str] | None,
     expected_provider_ref: str | None,
     expected_operator_ref: str | None,
+    executor_model: str | None = None,
+    executor_reasoning_effort: str | None = None,
     read_fn: Callable[[], BindingStateDict],
     observe_fn: ObserveAudienceFn,
     core_fn: CoreEffectFn,
@@ -62,11 +64,27 @@ def configure_binding_flow(
         context_kind != "steward" or goal_scope not in {"selected", "all_registered"}
     ):
         raise ValueError("select a supported steward Goal scope")
+    if (executor_model is not None or executor_reasoning_effort is not None) and context_kind != "project":
+        raise ValueError("executor model selection is only supported for project Chat bindings")
+    if executor_endpoint_id == "antigravity" and (
+        executor_model is not None or executor_reasoning_effort is not None
+    ):
+        from ...chat_agent import CodexChatAgentError
+        from .antigravity_discovery import resolve_antigravity_model_placeholder
+
+        try:
+            resolve_antigravity_model_placeholder(executor_model, executor_reasoning_effort)
+        except CodexChatAgentError as exc:
+            raise ValueError(str(exc)) from exc
     resolved_projects = _require_projects(projects)
     if project_grant is None:
         project_grant = (
             resolved_projects.workspace_grant
-            if context_kind == "project" and executor_endpoint_id == "codex"
+            if context_kind == "project"
+            and (
+                executor_endpoint_id == "codex"
+                or (executor_endpoint_id == "antigravity" and (audience or "owner") != "group")
+            )
             else "workspace_read"
         )
     if project_grant not in {"workspace_read", "workspace_write"} or (
@@ -88,6 +106,8 @@ def configure_binding_flow(
         available_group_refs=available_group_refs,
         expected_provider_ref=expected_provider_ref,
         expected_operator_ref=expected_operator_ref,
+        executor_model=executor_model,
+        executor_reasoning_effort=executor_reasoning_effort,
         observation=observation,
         read_fn=read_fn,
         core_fn=core_fn,
@@ -115,6 +135,8 @@ def _publish_configured_binding(
     available_group_refs: list[str] | None,
     expected_provider_ref: str | None,
     expected_operator_ref: str | None,
+    executor_model: str | None,
+    executor_reasoning_effort: str | None,
     observation: BindingPayloadView,
     read_fn: Callable[[], BindingStateDict],
     core_fn: CoreEffectFn,
@@ -148,6 +170,12 @@ def _publish_configured_binding(
         "context_kind": context_kind,
         "project_ref": project_ref,
         "executor_endpoint_id": executor_endpoint_id,
+        **({"executor_model": executor_model} if executor_model is not None else {}),
+        **(
+            {"executor_reasoning_effort": executor_reasoning_effort}
+            if executor_reasoning_effort is not None
+            else {}
+        ),
         "grant": project_grant if context_kind == "project" else "portfolio_read",
         "enabled": True,
         **(
@@ -176,6 +204,8 @@ def _publish_configured_binding(
                 "context_kind",
                 "project_ref",
                 "executor_endpoint_id",
+                "executor_model",
+                "executor_reasoning_effort",
                 "provider_ref",
                 "operator_ref",
                 "grant",

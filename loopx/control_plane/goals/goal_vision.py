@@ -12,6 +12,7 @@ from .vision_checkpoint import (
 
 GOAL_VISION_REPLAN_SCHEMA_VERSION = "goal_vision_replan_contract_v0"
 GOAL_PATH_DELTA_SCHEMA_VERSION = "goal_path_delta_v0"
+GOAL_VISION_TOTAL_LIMIT = 1800
 
 
 GOAL_VISION_FIELD_LIMITS: dict[str, int] = {

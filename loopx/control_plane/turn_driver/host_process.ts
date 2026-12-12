@@ -115,7 +115,13 @@ export async function runHostProcess(request: HostProcessRequest,
   const deadline = request.timeout_ms === null ? undefined : setTimeout(() => stop("timeout"), request.timeout_ms);
   let drainTimer: ReturnType<typeof setTimeout> | undefined;
   const exited = new Promise<void>(resolve => {
-    child.once("error", () => { outcome = "spawn_failed"; resolve(); });
+    child.once("error", () => {
+      // ChildProcess can emit errors after spawn too (for example on kill).
+      // Only the absence of a child PID certifies that dispatch never started.
+      if (child.pid === undefined) outcome = "spawn_failed";
+      else complete = false;
+      resolve();
+    });
     child.once("exit", (code, sig) => {
       base.returncode = code; base.signal = sig;
       // Descendants may hold inherited pipes forever after the leader exits.

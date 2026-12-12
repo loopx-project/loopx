@@ -1482,6 +1482,28 @@ identity use the existing projection-edit transport. This changes neither
 required-read obligations nor admission, settlement or the off path; it does
 not close C1/C2 adoption or establish model-outcome/full-cost benefit.
 
+Two C1 recovery slices are integrated on main. Codex candidate selection keeps
+a prior observation scoped to the same Goal, Agent, Session, epoch, surface and
+Todo. An unbound preview supplies no new observation, and choosing another Todo
+uses that Todo's scope. Role resume by original Turn key or instance ID uses the
+captured task. A settled Turn can return its retained receipt after removal of
+the task validator, while unfinished work still requires that validator.
+[#10599](https://github.com/loopx-project/loopx/pull/10599),
+[#10608](https://github.com/loopx-project/loopx/pull/10608).
+
+On isolated File and SQLite Goals, the installed Runtime `f780de521095`
+settled a Codex CLI role Turn with a deterministic Host fixture. The packaged
+main build `01683204885f` previewed that original Turn by key and instance ID, then
+returned its retained receipt through both addresses after removal of the task
+validator. A different role workspace was refused. Switching back to the
+installed CLI still returned the original receipt without a validator argument.
+Each Goal retained one quota debit and an unchanged journal.
+
+C9 keeps version-pinned readers available for admitted work and retains the
+explicit off path. Retire a replaced writer only after verifying its migrated
+callers, historical replay and rollback together. Installed App adoption and
+the matched single-session outcome and complete-cost comparison remain open.
+
 The existing initial reader also consumes complete acceptance navigation bound
 to the captured Goal/Agent/Todo and source revisions. Suggested outcome bodies
 reach the starting read, including peer dependencies; other outcomes remain

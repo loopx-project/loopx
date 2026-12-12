@@ -25,7 +25,7 @@ from loopx.control_plane.todos.active_state_todo_parser import parse_active_stat
 from loopx.control_plane.todos.completion_validation_accountability import (
     require_accountable_completion_validation,
 )
-from loopx.control_plane.work_items.refresh_recommendation import (
+from loopx.control_plane.work_items.recommendation_source_io import (
     resolve_refresh_recommendation,
 )
 from loopx.control_plane.work_items.semantic_replan_writeback import (
@@ -443,7 +443,7 @@ def test_todo_replan_guard_closes_later_utc_ack_across_offsets(
 def test_preview_refresh_uses_one_provider_read_and_refuses_unmigrated_source(
     tmp_path: Path, monkeypatch, promoted: bool
 ) -> None:
-    from loopx.control_plane.work_items import refresh_recommendation
+    from loopx.control_plane.work_items import recommendation_source_io as refresh_recommendation
 
     registry, path, goal = _fixture(tmp_path)
     if promoted:

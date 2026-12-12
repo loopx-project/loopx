@@ -358,7 +358,9 @@ class StewardMonitor:
         binding_id: str,
         *,
         operation: str,
-        cadence_minutes: int = 30,
+        cadence_minutes: int = 120,
+        presets: Sequence[Mapping[str, object]] | None = None,
+        enable_standard_presets: bool = False,
         expected_plan_id: str | None = None,
         execute: bool = False,
     ) -> dict[str, object]:
@@ -368,6 +370,8 @@ class StewardMonitor:
             binding_id=binding_id,
             operation=operation,
             cadence_minutes=cadence_minutes,
+            presets=presets,
+            enable_standard_presets=enable_standard_presets,
             expected_plan_id=expected_plan_id,
             execute=execute,
             read_todos=self.todos,
@@ -405,6 +409,8 @@ class StewardMonitor:
         actor: Mapping[str, object],
         monitor_todo: Mapping[str, object],
         poll_turn_instance_id: str,
+        *,
+        allow_terminal_rearm: bool = False,
     ) -> bool:
         return rearm_exhausted_followup_if_needed(
             self.controller,
@@ -415,6 +421,7 @@ class StewardMonitor:
             acquire_lease=self._acquire,
             release_lease=self._release,
             run_command=native_command,
+            allow_terminal_rearm=allow_terminal_rearm,
         )
 
     def observe(
@@ -528,8 +535,15 @@ class StewardMonitor:
             and todo.get("target_key") != TARGET
             and not successor_args
         ):
+            allow_terminal_rearm = bool(
+                observation.get("material_change")
+                or turn_instance_id.startswith("manual-run-now.")
+            )
             rearmed_followup = self._rearm_exhausted_followup_if_needed(
-                actor, todo, turn_instance_id
+                actor,
+                todo,
+                turn_instance_id,
+                allow_terminal_rearm=allow_terminal_rearm,
             )
         if successor_args or rearmed_followup:
             self._clear_next_check_hint(goal_id.removeprefix("steward-agent-"))

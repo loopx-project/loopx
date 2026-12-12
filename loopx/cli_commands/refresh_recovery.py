@@ -17,7 +17,11 @@ from ..control_plane.agents.workspace_guard import capture_delivery_workspace
 from ..control_plane.coordination.local_authority import read_canonical_todos_if_promoted
 from ..control_plane.effect_program import SettlementIdentity
 from ..control_plane.goals.state_resolution import resolve_goal_state
-from ..control_plane.quota.settlement import attach_settlement_progress, read_heartbeat_settlement
+from ..control_plane.quota.settlement import (
+    attach_settlement_progress,
+    read_heartbeat_settlement,
+    receipt_bound_execution_preparation,
+)
 from ..control_plane.quota.settlement_workspace_causality import (
     resolve_settlement_workspace_requirement,
     uses_registered_verification_workspace,
@@ -236,25 +240,30 @@ def attach_refresh_settlement_recovery(
             next_cli_actions=[owed["command"] if isinstance(owed, dict) else checkpoint_command or command],
             instruction="This response does not settle the original Turn. Follow its recovery with the same identity; "
                         "state-only updates and installation maintenance cannot replace accountable writeback.")
-        workspace = getattr(args, "delivery_workspace_path", None)
-        if (
-            workspace
-            and (readback.progress or {}).get("state") == "writeback_required"
-            and (readback.workspace_causality or {}).get("requirement") == "required"
-        ):
-            verified_workspace = _verified_recovery_delivery_workspace(
-                workspace,
-                registry=registry,
-                runtime_root=runtime_root,
-                args=args,
-                identity=identity,
-                workspace_causality=readback.workspace_causality,
-            )
-            if verified_workspace is not None:
-                recovery["delivery_workspace_path"] = verified_workspace
-                recovery["instruction"] += (
-                    " Use delivery_workspace_path as the recovery guard's working directory."
+        if (readback.progress or {}).get("state") == "writeback_required":
+            guard_workspace = None
+            if (readback.workspace_causality or {}).get("requirement") == "required":
+                guard_workspace = _verified_recovery_delivery_workspace(
+                    getattr(args, "delivery_workspace_path", None), registry=registry,
+                    runtime_root=runtime_root, args=args, identity=identity,
+                    workspace_causality=readback.workspace_causality,
                 )
+                if guard_workspace is not None:
+                    recovery["delivery_workspace_path"] = guard_workspace
+                    recovery["instruction"] += " Pass delivery_workspace_path as --delivery-workspace-path on writeback."
+            if readback.prepared_lease_required or readback.prepared_lease is not None:
+                guard_workspace = None
+                with suppress(OSError, RuntimeError, ValueError):
+                    caller = Path.cwd().resolve(strict=True)
+                    if receipt_bound_execution_preparation(
+                        readback, runtime_root=runtime_root, workspace_path=caller,
+                    ):
+                        guard_workspace = str(caller)
+                if guard_workspace is None:
+                    recovery["instruction"] += " Run the recovery guard from the original task lease's worktree."
+            if guard_workspace is not None:
+                recovery["recovery_guard_workspace_path"] = guard_workspace
+                recovery["instruction"] += " Use recovery_guard_workspace_path for the recovery guard."
         payload["settlement_recovery"] = recovery
     except (OSError, RuntimeError, ValueError) as error:
         # Preserve the original write result, including an already committed

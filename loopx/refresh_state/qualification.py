@@ -33,7 +33,7 @@ from ..control_plane.work_items.delivery_outcome import ACCOUNTABLE_DELIVERY_OUT
 from ..control_plane.work_items.recommendation_source_io import (
     recommendation_source_context,
 )
-from ..control_plane.work_items.refresh_recommendation import (
+from ..control_plane.work_items.recommendation_source_io import (
     resolve_refresh_recommendation,
 )
 from ..control_plane.work_items.replan_history_codec import (

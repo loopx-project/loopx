@@ -44,7 +44,7 @@ REQUEST_TRIAGE_INSTRUCTION = (
 )
 
 
-def read_inbox_transaction(root: Path, request: dict, *, scope=None) -> dict:
+def read_inbox_transaction(root: Path, request: dict, *, scope=None, protect_receipt_write: bool = False) -> dict:
     from ..effect_runtime import EffectRuntimeIOError, EffectRuntimeRejected, effect_runtime_result
 
     facts = {
@@ -57,6 +57,16 @@ def read_inbox_transaction(root: Path, request: dict, *, scope=None) -> dict:
         "observed_at": _now(),
         **request,
     }
+    if protect_receipt_write:
+        from ...file_lock import cross_runtime_lock_witness
+        from ..goals.source_session_registry_state import guard_path
+
+        if scope is None or scope.goal_id != request.get("goal_id"):
+            raise ValueError("protecting an Inbox receipt write requires its current Goal scope")
+        facts["goal_lock_witness"] = {
+            "registry_path": str(scope.registry_path),
+            **cross_runtime_lock_witness(guard_path(scope.registry_path, scope.goal_id)),
+        }
     if request.get("operation") == "record_read":
         facts["items"] = [{key: item[key] for key in (
             "goal_id", "agent_id", "goal_ref", "request_id", "request_revision", "request_revision_digest",
@@ -74,7 +84,8 @@ def read_inbox_transaction(root: Path, request: dict, *, scope=None) -> dict:
         # The native owner reports filesystem failures as typed runtime errors.
         # Callers and the CLI still classify them as IO failures; keep the
         # retryable/permanent diagnostic instead of leaking a runtime traceback.
-        raise OSError(f"{exc.diagnostic_code}: {exc}") from exc
+        error_type = peer_mailbox.PeerMailboxBusyError if exc.diagnostic_code == "io_busy" else OSError
+        raise error_type(f"{exc.diagnostic_code}: {exc}") from exc
     if not isinstance(result, dict):
         raise RuntimeError("native Inbox read must return an object")
     return result
@@ -396,15 +407,10 @@ def acknowledge(
     request_revision_digest: str | None = None,
 ) -> dict:
     if scope is None and registry is not None:
-        from .goal_instance_scope import collaboration_goal_scope
+        from .goal_instance_scope import retry_mailbox_operation
 
-        with collaboration_goal_scope(
-            registry,
-            goal_id=goal_id,
-            agents=(agent_id,),
-            caller_goal_ref=caller_goal_ref,
-        ) as goal_scope:
-            return acknowledge(
+        return retry_mailbox_operation(
+            lambda goal_scope: acknowledge(
                 runtime_root,
                 goal_id,
                 agent_id,
@@ -414,7 +420,12 @@ def acknowledge(
                 scope=goal_scope,
                 request_revision=request_revision,
                 request_revision_digest=request_revision_digest,
-            )
+            ),
+            registry,
+            goal_id=goal_id,
+            agents=(agent_id,),
+            caller_goal_ref=caller_goal_ref,
+        )
     target = _record_identity(goal_id, agent_id, scope)
     route = _registered_chat_route(runtime_root, request_id)
     include_peer = route is None

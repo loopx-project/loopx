@@ -5,6 +5,7 @@ import {canonicalAuthorityJson, canonicalAuthoritySha256, authorityUnicodeCompar
 import {COORDINATION_STATE_CONTRACT} from "../coordination/coordination_state_contract.generated.ts";
 import {compactPythonWhitespace, stripPythonWhitespace, normalizeTodoAgent} from "../coordination/todo_agents.ts";
 import {legacyTodoPriority} from "./priority.ts";
+import {parseTodoTimestampMicros} from "../runtime_timestamp.ts";
 import {normalizeTodoNoFollowup} from "./completion_state.ts";
 import {normalizeTodoResumeWhen, TODO_RESUME_NORMALIZE_REQUEST_SCHEMA_VERSION} from "./resume_condition.ts";
 import {normalizeTodoDecisionScope} from "./decision_metadata.ts";
@@ -20,20 +21,44 @@ export const id = (value: unknown): string | null => {
 };
 export const object = (value: unknown): JsonObject => value !== null && typeof value === "object" && !Array.isArray(value) ? value as JsonObject : {};
 export const text = (value: unknown): string => value == null ? "" : String(value);
+const boundary = "(?:(?<=[\\p{L}\\p{N}_])(?![\\p{L}\\p{N}_])|(?<![\\p{L}\\p{N}_])(?=[\\p{L}\\p{N}_]))";
+const TODO_ID_REF_PATTERN = new RegExp(boundary + "todo_[A-Za-z0-9_-]+" + boundary, "gu");
+
 export function ids(value: unknown): string[] {
+  if (value == null || value === "") return [];
   const values = Array.isArray(value) ? value : [value];
-  const found = values.flatMap(raw => (typeof raw === "object" && raw !== null ? JSON.stringify(raw) : text(raw || ""))
-    .match(new RegExp(boundary + "todo_[A-Za-z0-9_-]+" + boundary, "gu")) ?? []);
-  return [...new Set(found.map(id).filter((v): v is string => v !== null))];
+  if (values.length === 0) return [];
+  const seen = new Set<string>();
+  for (const raw of values) {
+    if (raw == null || raw === "") continue;
+    const rawStr = typeof raw === "object" ? JSON.stringify(raw) : text(raw);
+    if (!rawStr.includes("todo_")) continue;
+    const matches = rawStr.match(TODO_ID_REF_PATTERN);
+    if (!matches) continue;
+    for (const match of matches) {
+      const normalized = id(match);
+      if (normalized !== null) seen.add(normalized);
+    }
+  }
+  return [...seen];
 }
 const hash = (value: string): string => createHash("sha256").update(value).digest("hex");
 export const withoutNull = (value: JsonObject): JsonObject => Object.fromEntries(Object.entries(value).filter(([, v]) => v != null));
 
-export function compactTodoReadText(value: string, limit: number | null = 500): string {
-  const full = compactPythonWhitespace(value);
+function truncateCompactedText(full: string, limit: number | null): string {
   if (limit === null || full.length <= limit) return full;
-  const points = Array.from(full);
-  return points.length <= limit ? full : stripPythonWhitespace(points.slice(0, limit - 1).join("")) + "…";
+  for (let i = 0; i < full.length; i += 1) {
+    const code = full.charCodeAt(i);
+    if (code >= 0xd800 && code <= 0xdfff) {
+      const points = Array.from(full);
+      return points.length <= limit ? full : stripPythonWhitespace(points.slice(0, limit - 1).join("")) + "…";
+    }
+  }
+  return stripPythonWhitespace(full.slice(0, limit - 1)) + "…";
+}
+
+export function compactTodoReadText(value: string, limit: number | null = 500): string {
+  return truncateCompactedText(compactPythonWhitespace(value), limit);
 }
 export function pythonJson(value: unknown): string {
   const serialized = JSON.stringify(canonicalAuthorityJson(value));
@@ -41,7 +66,6 @@ export function pythonJson(value: unknown): string {
     ? serialized.replace(/[\u007f-\uffff]/g, ch => "\\u" + ch.charCodeAt(0).toString(16).padStart(4, "0"))
     : serialized;
 }
-const boundary = "(?:(?<=[\\p{L}\\p{N}_])(?![\\p{L}\\p{N}_])|(?<![\\p{L}\\p{N}_])(?=[\\p{L}\\p{N}_]))";
 const patterns = (values: string[]) => values.map(pattern => new RegExp(pattern.replace("(?i)", "").replaceAll("\\b", boundary).replaceAll("\\s", " "), "iu"));
 const classification = [
   [patterns(codec.TODO_HARD_MONITOR_PATTERNS), "continuous_monitor"],
@@ -225,13 +249,50 @@ export function handoffSource(item: JsonObject): JsonObject {
     goal_id: "", source: "", legacy_id: todoId ? null : legacyHandoffId(item)};
 }
 
+function createdAtMicros(value: JsonObject): bigint | null {
+  return typeof value.created_at === "string" ? parseTodoTimestampMicros(value.created_at.trim()) : null;
+}
+
+function creationTodoId(value: JsonObject): string {
+  return typeof value.todo_id === "string" ? value.todo_id : "";
+}
+
+/**
+ * Display positions in creation order. Providers store Todos by `todo_id`, a
+ * content hash, so the stored order says nothing about the order in which a
+ * planner wrote equal-priority steps. `created_at` carries microseconds and
+ * mixed UTC offsets, so it is compared as an exact instant through the shared
+ * Todo timestamp codec (the Markdown projection uses its Python peer).
+ * Missing or invalid times sort last. Equal instants and unusable times then
+ * break ties by `todo_id`, the same fallback as that projection; a duplicate
+ * id keeps stored order.
+ */
+function creationPositions(values: JsonObject[]): number[] {
+  const created = values.map(createdAtMicros);
+  const order = values.map((_, offset) => offset).sort((left, right) => {
+    const a = created[left]!, b = created[right]!;
+    if (a !== b) {
+      if (a === null) return 1;
+      if (b === null) return -1;
+      return a < b ? -1 : 1;
+    }
+    return authorityUnicodeCompare(creationTodoId(values[left]!), creationTodoId(values[right]!))
+      || left - right;
+  });
+  const positions = new Array<number>(values.length);
+  order.forEach((offset, rank) => { positions[offset] = rank + 1; });
+  return positions;
+}
+
 /** Provider records are already decoded. This changes presentation, never authority. */
 export function canonicalTodoReadItems(values: JsonObject[]): JsonObject[] {
+  const positions = creationPositions(values);
   return values.map((value, offset) => {
     const archived = value.archive_state === "archive", native = value.schema_version === "todo_domain_record_v0";
-    const row = {...value, ...(archived ? {source_section: "Completed Work Archive", index: offset + 1} : {}),
+    const index = positions[offset]!;
+    const row = {...value, ...(archived ? {source_section: "Completed Work Archive", index} : {}),
       ...(native ? {schema_version: "todo_item_v0", source_section: archived ? "Completed Work Archive" :
-        value.role === "agent" ? "Agent Todo" : "User Todo / Owner Review Reading Queue", index: offset + 1} : {})};
+        value.role === "agent" ? "Agent Todo" : "User Todo / Owner Review Reading Queue", index} : {})};
     return row;
   });
 }
@@ -242,7 +303,7 @@ export function normalizedTodoTextRevision(normalizedText: string): string | nul
 
 export function structureCanonicalTodo(item: JsonObject, role: unknown, section: unknown,
   limit: number | null = 500, revision = true): JsonObject {
-  const full = compactPythonWhitespace(text(item.text)), body = compactTodoReadText(full, limit);
+  const full = compactPythonWhitespace(text(item.text)), body = truncateCompactedText(full, limit);
   const normalizedStatus = stripPythonWhitespace(text(item.status)).toLowerCase();
   const status = ["open", "blocked", "done", "deferred"].includes(normalizedStatus) ? normalizedStatus : item.done ? "done" : "open";
   const parsed = legacyTodoPriority(body);

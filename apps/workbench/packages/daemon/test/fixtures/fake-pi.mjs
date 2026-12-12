@@ -5,7 +5,7 @@ if (process.argv.includes('--version')) { process.stdout.write('fixture 1.2.3\n'
 import { personalFixture } from './personal.mjs';
 import { coordinationFixture } from './coordination.mjs';
 import { contextReaderFixture } from './context-reader.mjs';
-import { existsSync, appendFileSync, readFileSync, watchFile, unwatchFile } from 'node:fs';
+import { existsSync, appendFileSync, readFileSync, writeFileSync, watchFile, unwatchFile } from 'node:fs';
 import { basename } from 'node:path';
 import { createInterface } from 'node:readline';
 
@@ -80,6 +80,9 @@ if (process.env.FAKE_PI_MANY_MODELS === '1') MODELS.push(...Array.from({ length:
 let currentModel = MODELS[0];
 let stateReads = 0;
 let pendingFirstOutput = null;
+let handledBusyState;
+let releaseBusyProbe;
+let acknowledgeBeforeState = false;
 
 const HIST_MESSAGES = [
   { role: 'system', content: '' },
@@ -236,8 +239,8 @@ rl.on('line', (line) => {
         else complete();
       }, Number(process.env.FAKE_COMPACT_DELAY ?? 20));
       return;
-    case 'get_session_stats':
-      return reply({
+    case 'get_session_stats': {
+      const answer = () => reply({
         sessionId,
         userMessages: 2,
         assistantMessages: 2,
@@ -246,6 +249,9 @@ rl.on('line', (line) => {
         cost: 0.02,
         contextUsage: { tokens: contextUnknown ? null : 1200, contextWindow: 200000, percent: contextUnknown ? null : 0.6 },
       });
+      const delay = Number(process.env.FAKE_PI_STATS_DELAY_MS);
+      return delay ? setTimeout(answer, delay) : answer();
+    }
     case 'clone':
       if (sessionId === 'uncloneable') return reply({ cancelled: true });
       sessionId = `${sessionId}-clone`;
@@ -255,11 +261,24 @@ rl.on('line', (line) => {
         const delay = Number(process.env.FAKE_PI_FORK_DELAY_MS);
         return delay ? setTimeout(answer, delay) : answer();
       }
-    case 'get_state':
-      if (++stateReads > 1 && process.env.FAKE_PI_IMAGE_CHECK_DELAY_MS) {
-        return setTimeout(() => reply({ sessionId, isStreaming: running, model: currentModel }), Number(process.env.FAKE_PI_IMAGE_CHECK_DELAY_MS));
+    case 'get_state': {
+      stateReads += 1;
+      if (handledBusyState) {
+        if (releaseBusyProbe) return reply({ sessionId, ...handledBusyState });
+        releaseBusyProbe = () => reply({ sessionId, ...handledBusyState });
+        writeFileSync('probe-ready', '');
+        return;
       }
-      return reply({ sessionId, isStreaming: running, model: currentModel });
+      const extra = process.env.FAKE_PI_SESSION_FILE ? { sessionFile: process.env.FAKE_PI_SESSION_FILE } : {};
+      const delayHandled = globalThis.__fakePiDelayHandledGetState ? Number(process.env.FAKE_PI_GET_STATE_DELAY_MS || 0) : 0;
+      if (delayHandled) globalThis.__fakePiDelayHandledGetState = false;
+      const delay = delayHandled
+        || (stateReads > 1 && process.env.FAKE_PI_IMAGE_CHECK_DELAY_MS ? Number(process.env.FAKE_PI_IMAGE_CHECK_DELAY_MS) : 0);
+      if (delay) {
+        return setTimeout(() => reply({ sessionId, isStreaming: running, model: currentModel, ...extra }), delay);
+      }
+      return reply({ sessionId, isStreaming: running, model: currentModel, ...extra });
+    }
     case 'prompt': {
       if (process.env.FAKE_PI_INBOUND_RECEIPTS && (cmd.message.includes('<loopx-context kind="lark-signals">') || cmd.message.includes('<loochat-lark-signals>'))) {
         const lines = cmd.message.split('\n').filter(line => line.startsWith('{"summary":'));
@@ -283,6 +302,87 @@ rl.on('line', (line) => {
       const askBody = cmd.message
         .replace(/<loopx-context kind="(?:fork-anchor|forks)">[\s\S]*?<\/loopx-context>/g, '')
         .replace(/<loochat-(?:fork-anchor|forks)>[\s\S]*?<\/loochat-(?:fork-anchor|forks)>/g, '');
+      if (['/handled-streaming', '/handled-queued', '/handled-early-ack'].includes(cmd.message)) {
+        acknowledgeBeforeState = cmd.message === '/handled-early-ack';
+        handledBusyState = cmd.message === '/handled-streaming' ? { isStreaming: true } : { pendingMessageCount: 1 };
+        return reply({ disposition: 'handled' });
+      }
+      if (cmd.message === '/handled-noop') {
+        if (process.env.FAKE_PI_GET_STATE_DELAY_MS) globalThis.__fakePiDelayHandledGetState = true;
+        return reply({ disposition: 'handled' });
+      }
+      if (cmd.message === '/handled-followup' || cmd.message === '/loopx resume') {
+        if (cmd.message === '/loopx resume' && process.env.FAKE_PI_BRIDGE_FILE && existsSync(process.env.FAKE_PI_BRIDGE_FILE)) {
+          const bridge = JSON.parse(readFileSync(process.env.FAKE_PI_BRIDGE_FILE, 'utf8'));
+          writeFileSync(process.env.FAKE_PI_BRIDGE_FILE, JSON.stringify({ ...bridge, autoResume: true, pauseReason: '' }, null, 2));
+        }
+        running = true;
+        reply({ disposition: 'handled' });
+        setTimeout(() => {
+          out({ type: 'agent_start' });
+          out({ type: 'message_start', message: { role: 'assistant', timestamp: Date.now() } });
+          out({ type: 'message_update', assistantMessageEvent: { type: 'text_delta', contentIndex: 0, delta: cmd.message === '/loopx resume' ? 'loopx resumed' : 'extension follow-up reply' } });
+          running = false;
+          out({ type: 'agent_settled', aborted: false });
+        }, 20);
+        return;
+      }
+      if (cmd.message === '/loopx pause') {
+        if (process.env.FAKE_PI_BRIDGE_FILE && existsSync(process.env.FAKE_PI_BRIDGE_FILE)) {
+          const bridge = JSON.parse(readFileSync(process.env.FAKE_PI_BRIDGE_FILE, 'utf8'));
+          writeFileSync(process.env.FAKE_PI_BRIDGE_FILE, JSON.stringify({ ...bridge, autoResume: false, pauseReason: 'user_prompt' }, null, 2));
+        }
+        return reply({ disposition: 'handled' });
+      }
+      if (askBody.trim().endsWith('trigger-bg-turn')) {
+        running = true;
+        reply({ disposition: 'started' });
+        out({ type: 'agent_start' });
+        out({ type: 'message_update', assistantMessageEvent: { type: 'text_delta', contentIndex: 0, delta: 'initial turn done' } });
+        running = false;
+        out({ type: 'agent_settled', aborted: false });
+        setTimeout(() => {
+          running = true;
+          out({ type: 'agent_start' });
+          out({ type: 'message_start', message: { role: 'assistant', timestamp: Date.now() } });
+          out({ type: 'message_update', assistantMessageEvent: { type: 'text_delta', contentIndex: 0, delta: 'background auto-continuation update' } });
+          running = false;
+          out({ type: 'agent_settled', aborted: false });
+        }, 25);
+        return;
+      }
+      if (askBody.trim().endsWith('trigger-double-bg-turn')) {
+        running = true;
+        reply({ disposition: 'started' });
+        out({ type: 'agent_start' });
+        out({ type: 'message_update', assistantMessageEvent: { type: 'text_delta', contentIndex: 0, delta: 'initial turn done' } });
+        running = false;
+        out({ type: 'agent_settled', aborted: false });
+        const delayMs = Number(process.env.FAKE_PI_STATS_DELAY_MS || 0);
+        setTimeout(() => {
+          running = true;
+          out({ type: 'agent_start' });
+          out({ type: 'message_start', message: { role: 'assistant', timestamp: Date.now() } });
+          out({ type: 'message_update', assistantMessageEvent: { type: 'text_delta', contentIndex: 0, delta: 'bg turn 1 update' } });
+          running = false;
+          out({ type: 'agent_settled', aborted: false });
+          setTimeout(() => {
+            running = true;
+            out({ type: 'agent_start' });
+            out({ type: 'message_start', message: { role: 'assistant', timestamp: Date.now() } });
+            out({ type: 'message_update', assistantMessageEvent: { type: 'text_delta', contentIndex: 0, delta: 'bg turn 2 in flight' } });
+            const releaseFile = 'bg-turn2-release';
+            const poll = setInterval(() => {
+              if (!existsSync(releaseFile)) return;
+              clearInterval(poll);
+              running = false;
+              out({ type: 'agent_settled', aborted: false });
+            }, 15);
+            poll.unref();
+          }, 25);
+        }, delayMs + 40);
+        return;
+      }
       if (cmd.message.startsWith('auto-compact')) {
         reply({ disposition: 'started' });
         const prefix = cmd.message.includes('legacy') ? 'auto_' : '';
@@ -580,6 +680,23 @@ rl.on('line', (line) => {
       return out({ type: 'agent_settled', aborted: false });
     }
     case 'abort':
+      if (releaseBusyProbe) {
+        if (acknowledgeBeforeState) reply({});
+        releaseBusyProbe();
+        // Deliver native events only after the client has processed the probe.
+        const poll = setInterval(() => {
+          if (!existsSync('release-native-start')) return;
+          clearInterval(poll);
+          out({ type: 'agent_start' });
+          out({ type: 'message_update', assistantMessageEvent: { type: 'text_delta', contentIndex: 0, delta: 'in flight' } });
+          releaseBusyProbe = handledBusyState = undefined;
+          out({ type: 'agent_settled', aborted: true });
+          if (!acknowledgeBeforeState) reply({});
+        }, 10);
+        poll.unref();
+        out({ type: 'message_start', message: { role: 'assistant', timestamp: Date.now() } });
+        return;
+      }
       if (pendingFirstOutput) { clearTimeout(pendingFirstOutput); pendingFirstOutput = null; }
       if (pendingTeamReview) { pendingTeamReview(); pendingTeamReview = null; }
       if (pendingCompact) { const cancelCompact = pendingCompact; pendingCompact = null; cancelCompact(); }

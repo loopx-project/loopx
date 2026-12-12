@@ -120,6 +120,44 @@ def test_native_task_consumes_owner_goal_checks(steward, tmp_path, monkeypatch, 
     assert capture.read_bytes() == current
 
 
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+@pytest.mark.parametrize("approved", [True, False], ids=["accepted", "rejected"])
+def test_managed_app_attempt_usage_survives_independent_validation(steward, tmp_path, monkeypatch, provider, approved):
+    from loopx.capabilities.native_chat.codex_adapter import CodexAppServerAdapter
+
+    service, session, actor, todo_id, observation, capture = managed_fixture(steward, tmp_path, monkeypatch, provider)
+    _, runtime, *_ = steward
+    if not approved:
+        observation.write_text("The independent readiness check must fail.")
+    start = CodexAppServerAdapter.start_native_task_turn
+    measured = {"input_tokens": 73, "cache_tokens": 12, "output_tokens": 7, "model": "fixture"}
+
+    def fixture_usage(adapter, message, sink, policy, *, on_usage_observed):
+        result = start(adapter, message, sink, policy)
+        on_usage_observed(measured)
+        return result
+
+    monkeypatch.setattr(CodexAppServerAdapter, "start_native_task_turn", fixture_usage)
+    accepted, _ = service.submit(session["session_id"], agent_id=actor["agent_id"], operation_id="usage", todo_id=todo_id)
+    result = finish(runtime, accepted)["response"]["native_loopx"]
+    assert result["status"] == ("committed" if approved else "failed")
+    assert result["effects"]["quota_spent"] is approved
+    turn_key = result["resume_turn_key"]
+
+    def inspect_usage():
+        return cli(runtime, "turn", "inspect-journal", "--goal-id", actor["goal_id"],
+                   "--agent-id", actor["agent_id"], "--turn-key", turn_key)["host_attempt_usage"]
+
+    expected = {"recorded_attempts": 1, "unobserved_attempts": 0, "measurements": [{
+        "attempt": 1, "usage": {**measured, "schema_version": "run_usage_v0", "measurement_kind": "absolute",
+            "provider": "codex", "source_snapshot_id": f"{turn_key}:host-attempt:1"},
+    }]}
+    assert inspect_usage() == expected
+    original_calls = capture.read_bytes()
+    assert not service.submit(session["session_id"], agent_id=actor["agent_id"], operation_id="usage", todo_id=todo_id)[1]
+    assert inspect_usage() == expected and capture.read_bytes() == original_calls
+
+
 @pytest.mark.parametrize("observation", [True, False], ids=["observation", "refuse-completion"])
 def test_managed_task_without_declared_checks_can_investigate_in_original_session(
     steward, tmp_path, monkeypatch, observation
@@ -155,6 +193,27 @@ def test_managed_task_without_declared_checks_can_investigate_in_original_sessio
     assert other_sessions
     for other in other_sessions:
         assert service.inspect(other["session_id"], operation_id="observe")["turn"] is None
+
+
+def test_managed_model_input_reaches_resumed_native_turn(steward, tmp_path, monkeypatch):
+    service, session, actor, todo, _, capture = managed_fixture(
+        steward, tmp_path, monkeypatch, provider="sqlite", validator=False,
+        candidate={"result_kind": "wait", "classification": "observation",
+                   "summary": "Recorded one observation.", "next_action": "Continue observing."})
+    offset = capture.stat().st_size
+    for operation in ("first-sample", "second-sample"):
+        submitted, created = service.submit(session["session_id"], agent_id=actor["agent_id"],
+            operation_id=operation, todo_id=todo)
+        assert created
+        assert finish(steward[1], submitted)["response"]["native_loopx"]["effects"]["host_invoked"]
+    calls = [json.loads(line) for line in capture.read_bytes()[offset:].splitlines()]
+    prompts = [row["params"]["input"][0]["text"] for row in calls if row["method"] == "turn/start"]
+    assert len(prompts) == 2
+    assert "Turn request:" in prompts[0]
+    assert '"continuity_basis":"captured_file"' in prompts[1]
+    assert '"goal_boundary":' in prompts[1]
+    assert '"requires_parent_approval":' in prompts[1]
+    assert len(prompts[1].encode()) < len(prompts[0].encode())
 
 
 @pytest.mark.parametrize("declared", [True, False])
@@ -852,8 +911,8 @@ def test_late_model_result_cannot_commit_after_the_original_source_changes(stewa
     from loopx.capabilities.native_chat.codex_adapter import CodexAppServerAdapter
     original_start = CodexAppServerAdapter.start_turn
 
-    def late(adapter, message, sink):
-        response = original_start(adapter, message, sink)
+    def late(adapter, message, sink, **kwargs):
+        response = original_start(adapter, message, sink, **kwargs)
         if fault == "revoked":
             provider.owner_ready = False
         elif fault == "retargeted":
@@ -891,11 +950,11 @@ def test_new_native_user_gate_wins_immediately_before_app_server_dispatch(stewar
     from loopx.capabilities.native_chat.codex_adapter import CodexAppServerAdapter
     original_start = CodexAppServerAdapter.start_turn
 
-    def gated(adapter, message, sink):
+    def gated(adapter, message, sink, **kwargs):
         cli(runtime, "todo", "add", "--goal-id", actor["goal_id"], "--role", "user",
             "--text", "Synthetic owner gate before model dispatch.", "--task-class", "user_gate",
             "--goal-bound", "--execute")
-        return original_start(adapter, message, sink)
+        return original_start(adapter, message, sink, **kwargs)
 
     monkeypatch.setattr(CodexAppServerAdapter, "start_turn", gated)
     before = capture.read_bytes()

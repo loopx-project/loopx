@@ -1,4 +1,4 @@
-"""Off-state Turn composition must not load report construction providers."""
+"""Turn composition loads report construction only for applicable hooks."""
 
 from __future__ import annotations
 
@@ -23,6 +23,7 @@ _CONSTRUCTION_MODULES = (
     "loopx.capabilities.periodic_report.project_progress_snapshot",
     "loopx.capabilities.periodic_report.stage_completion",
     "loopx.capabilities.periodic_report.request_action",
+    "loopx.capabilities.periodic_report.scheduled_review",
     "loopx.capabilities.periodic_report.todo_source",
 )
 
@@ -34,12 +35,26 @@ _CONSTRUCTION_MODULES = (
         ({"enabled": False, "profile_preset": "weekly"}, None, None),
         ({"enabled": False}, True, None),
         (None, False, None),
+        pytest.param(
+            {
+                "enabled": True,
+                "profile_preset": "weekly-progress",
+                "review_required": True,
+                "timezone": "UTC",
+                "schedule": {
+                    "schedule_id": "morning-review",
+                    "timezone": "UTC",
+                    "rrule": "FREQ=DAILY;BYHOUR=8;BYMINUTE=50",
+                },
+            },
+            None, None, id="private-calendar-has-no-stage-hook",
+        ),
         ({"enabled": "true"}, None, "enabled must be a boolean"),
         ({"enabled": False, "timezone": "unknown/timezone"}, None, "timezone is unknown"),
         (None, "true", "enabled must be a boolean"),
     ],
 )
-def test_disabled_turn_composition_keeps_validation_without_construction(
+def test_turn_composition_skips_construction_without_a_stage_hook(
     tmp_path: Path, override: object, default: object, warning: str | None
 ) -> None:
     goal: dict[str, object] = {"id": "fixture-goal"}
@@ -67,7 +82,7 @@ sys.dont_write_bytecode = True
 class RejectConstruction(importlib.abc.MetaPathFinder):
     def find_spec(self, fullname, path=None, target=None):
         if fullname in {_CONSTRUCTION_MODULES!r}:
-            raise AssertionError('off-state loaded construction: ' + fullname)
+            raise AssertionError('composition loaded construction without a stage hook: ' + fullname)
 sys.meta_path.insert(0, RejectConstruction())
 def reject_effect(event, args):
     assert event not in ('subprocess.Popen', 'os.system', 'os.posix_spawn', 'socket.connect'), event

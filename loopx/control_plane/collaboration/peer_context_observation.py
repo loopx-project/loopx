@@ -16,17 +16,32 @@ def require_parent_context_access(root: Path, registry: Path, parent: dict[str, 
     original = parent
     agents = {target_agent_id}
     seen = set()
+    ancestor_hops: list[dict[str, Any]] = []
+    max_lineage_walk = 32
     while True:
         if original["request_id"] in seen:
             raise ValueError("peer parent lineage contains a cycle")
+        if len(ancestor_hops) >= max_lineage_walk:
+            raise ValueError("peer parent lineage exceeds bounded traversal depth")
         seen.add(original["request_id"])
         agents.add(original["agent_id"])
+        ancestor_hops.append({
+            "request_id": original["request_id"],
+            "source_kind": original.get("source_kind"),
+            "source_agent_id": original.get("source_agent_id"),
+            "agent_id": original["agent_id"],
+            "parent_request_id": original.get("parent_request_id"),
+        })
         if original.get("source_kind") != "peer":
             break
         ancestor_id = original.get("parent_request_id")
         if not ancestor_id:
             # An independent local peer request has no inherited source grant.
-            return {"local_source": True, "source_id": original["source_id"]}
+            return {
+                "local_source": True,
+                "source_id": original["source_id"],
+                "ancestor_hops": ancestor_hops,
+            }
         original = _entry(root, scope.goal_id, original["source_agent_id"],
                           ancestor_id, scope=scope)
 
@@ -61,4 +76,8 @@ def require_parent_context_access(root: Path, registry: Path, parent: dict[str, 
         })
     except EffectRuntimeRejected as exc:
         raise ValueError(str(exc)) from exc
-    return {"local_source": local_source, "source_id": original["source_id"]}
+    return {
+        "local_source": local_source,
+        "source_id": original["source_id"],
+        "ancestor_hops": ancestor_hops,
+    }

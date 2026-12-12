@@ -47,7 +47,11 @@ export function ConnectDialog({ reason, onConnected, onCancel }: Props) {
           {t('connect.title')}
         </h2>
         {reason && <p className="connect-reason">{reason}</p>}
-        <p className="dialog-message">{t('connect.message')}</p>
+        <div className="dialog-message connect-recovery">
+          <p>{t('connect.recoveryLocal', 'loopx workbench start')}</p>
+          <p>{t('connect.recoveryRemote')}</p>
+        </div>
+        <p id="connect-token-note" className="field-hint">{t('connect.message')}</p>
         <label className="dialog-field connect-field">
           <span className="sr-only">{t('connect.token')}</span>
           <input
@@ -59,18 +63,17 @@ export function ConnectDialog({ reason, onConnected, onCancel }: Props) {
               setValue(e.target.value);
               setError(null);
             }}
-            placeholder="LOOPX_WORKBENCH_TOKEN"
+            placeholder={t('connect.token')}
             aria-label={t('connect.token')}
+            aria-describedby={error ? 'connect-token-note connect-token-error' : 'connect-token-note'}
             aria-invalid={error ? true : undefined}
             disabled={busy}
           />
         </label>
-        {error ? (
-          <p className="field-hint bad" role="alert">
+        {error && (
+          <p id="connect-token-error" className="field-hint bad" role="alert">
             {error}
           </p>
-        ) : (
-          <p className="field-hint">{t('connect.tokenHint')}</p>
         )}
         <div className="dialog-actions">
           <button type="button" className="ghost" onClick={onCancel} disabled={busy}>

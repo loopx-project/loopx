@@ -1,0 +1,679 @@
+import {compactPythonWhitespace} from "../coordination/python_whitespace.ts";
+import type {JsonObject, JsonValue} from "../effect_program.ts";
+import {EffectRuntimeRequestError} from "../effect_runtime_errors.ts";
+import {requireJsonObject} from "../runtime_decode.ts";
+
+export const PEER_SUPERVISOR_SCHEMA_VERSION = "peer_supervisor_v0";
+export const SUPERVISOR_CONTRACT_SCHEMA_VERSION = "peer_supervisor_contract_v0";
+export const SUPERVISOR_DECISION_SCHEMA_VERSION = "supervisor_decision_v0";
+export const SUPERVISOR_OBSERVATION_SCHEMA_VERSION = "supervisor_observation_v0";
+
+export const SUPERVISOR_DECISION_KINDS = ["observe", "inject", "handoff", "discard"] as const;
+export type SupervisorDecisionKind = (typeof SUPERVISOR_DECISION_KINDS)[number];
+
+export const HOST_CAPABILITIES_BY_DECISION: Readonly<Record<SupervisorDecisionKind, readonly string[]>> = {
+  observe: [],
+  inject: ["session_message_injection"],
+  handoff: ["session_state_fork", "workspace_state_transfer"],
+  discard: ["session_termination"],
+};
+
+const TODO_AGENT_CLAIM_PATTERN = /^[a-z][a-z0-9_.:@-]{0,79}$/u;
+const SHLEX_SAFE_PATTERN = /^[A-Za-z0-9_@%+=:,./-]+$/u;
+
+function isPlainObject(value: unknown): value is JsonObject {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function isPythonTruthy(value: unknown): boolean {
+  if (value === null || value === undefined || value === false || value === "") return false;
+  if (typeof value === "number") return value !== 0 && !Number.isNaN(value);
+  if (Array.isArray(value)) return value.length > 0;
+  if (isPlainObject(value)) return Object.keys(value).length > 0;
+  return true;
+}
+
+function pythonStrOrEmpty(value: unknown): string {
+  if (!isPythonTruthy(value)) return "";
+  if (typeof value === "string") return value;
+  if (typeof value === "boolean") return value ? "True" : "False";
+  if (typeof value === "number") return String(value);
+  return JSON.stringify(value);
+}
+
+function pythonFormatScalar(value: unknown): string {
+  if (value === null || value === undefined) return "None";
+  if (typeof value === "boolean") return value ? "True" : "False";
+  if (typeof value === "string" || typeof value === "number") return String(value);
+  return JSON.stringify(value);
+}
+
+function shlexQuote(value: string): string {
+  if (!value) return "''";
+  if (SHLEX_SAFE_PATTERN.test(value)) return value;
+  return `'${value.replaceAll("'", "'\"'\"'")}'`;
+}
+
+function normalizeTodoClaimedBy(value: unknown): string | null {
+  const candidate = compactPythonWhitespace(pythonStrOrEmpty(value))
+    .toLowerCase()
+    .replaceAll(" ", "-");
+  return candidate && TODO_AGENT_CLAIM_PATTERN.test(candidate) ? candidate : null;
+}
+
+function normalizeRegisteredAgents(values: unknown): string[] {
+  if (values === null || values === undefined) return [];
+  const items = Array.isArray(values) ? values : [values];
+  const agents: string[] = [];
+  for (const item of items) {
+    const raw = isPlainObject(item)
+      ? (isPythonTruthy(item.id)
+        ? item.id
+        : isPythonTruthy(item.agent_id)
+          ? item.agent_id
+          : item.name)
+      : item;
+    const agent = normalizeTodoClaimedBy(raw);
+    if (agent && !agents.includes(agent)) {
+      agents.push(agent);
+    }
+  }
+  return agents;
+}
+
+function normalizedTokens(values: unknown, field: string): string[] {
+  if (!Array.isArray(values)) {
+    throw new EffectRuntimeRequestError(`${field} must be a list`);
+  }
+  const normalized: string[] = [];
+  for (const value of values) {
+    const token = normalizeTodoClaimedBy(value);
+    if (!token) {
+      throw new EffectRuntimeRequestError(`${field} must contain public-safe tokens`);
+    }
+    if (!normalized.includes(token)) {
+      normalized.push(token);
+    }
+  }
+  if (normalized.length === 0) {
+    throw new EffectRuntimeRequestError(`${field} must not be empty`);
+  }
+  return normalized;
+}
+
+function requiredText(payload: JsonObject, field: string, limit = 400): string {
+  const value = compactPythonWhitespace(pythonStrOrEmpty(payload[field]));
+  if (!value) {
+    throw new EffectRuntimeRequestError(`${field} is required`);
+  }
+  if (Array.from(value).length > limit) {
+    throw new EffectRuntimeRequestError(`${field} exceeds ${limit} characters`);
+  }
+  return value;
+}
+
+function intOrZero(value: unknown): number {
+  if (typeof value === "boolean") return value ? 1 : 0;
+  if (typeof value === "number" && Number.isFinite(value)) return Math.trunc(value);
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    if (/^[+-]?\d+$/u.test(trimmed)) return Number.parseInt(trimmed, 10);
+  }
+  return 0;
+}
+
+export function normalizePeerSupervisor(
+  raw: unknown,
+  registeredAgents: unknown,
+): JsonObject | null {
+  if (raw === null || raw === undefined) return null;
+  if (isPlainObject(raw) && Object.keys(raw).length === 0) return null;
+  if (!isPlainObject(raw)) {
+    throw new EffectRuntimeRequestError("coordination.supervisor must be an object");
+  }
+  if (raw.enabled === false) return null;
+
+  const registered = normalizeRegisteredAgents(registeredAgents);
+  const agentId = normalizeTodoClaimedBy(raw.agent_id);
+  if (!agentId) {
+    throw new EffectRuntimeRequestError("coordination.supervisor.agent_id must be a registered agent id");
+  }
+  if (!registered.includes(agentId)) {
+    throw new EffectRuntimeRequestError(
+      `supervisor agent_id='${agentId}' is not registered; registered_agents=${registered.join(", ")}`,
+    );
+  }
+
+  const rawSupervised = raw.supervised_agents;
+  const supervised = rawSupervised !== null && rawSupervised !== undefined
+    ? normalizeRegisteredAgents(rawSupervised)
+    : registered.filter((agent) => agent !== agentId);
+  if (supervised.includes(agentId)) {
+    throw new EffectRuntimeRequestError("a supervisor cannot supervise its own agent session");
+  }
+  const unknown = supervised.filter((agent) => !registered.includes(agent));
+  if (unknown.length > 0) {
+    throw new EffectRuntimeRequestError(
+      `supervised agents must be registered peers; unknown=${unknown.join(", ")}`,
+    );
+  }
+  if (supervised.length === 0) {
+    throw new EffectRuntimeRequestError("a supervisor requires at least one other supervised peer");
+  }
+
+  return {
+    schema_version: PEER_SUPERVISOR_SCHEMA_VERSION,
+    enabled: true,
+    agent_id: agentId,
+    supervised_agents: supervised,
+    execution_mode: "proposal_only",
+  };
+}
+
+export function peerSupervisorForGoal(goal: unknown): JsonObject | null {
+  if (!isPlainObject(goal)) return null;
+  const coordination = goal.coordination;
+  if (!isPlainObject(coordination)) return null;
+  return normalizePeerSupervisor(
+    coordination.supervisor,
+    normalizeRegisteredAgents(coordination.registered_agents),
+  );
+}
+
+export function buildPeerSupervisorContract(
+  goalId: string,
+  supervisor: JsonObject,
+): JsonObject {
+  const agentId = pythonStrOrEmpty(supervisor.agent_id);
+  const supervisedAgents = normalizeRegisteredAgents(supervisor.supervised_agents);
+  return {
+    schema_version: SUPERVISOR_CONTRACT_SCHEMA_VERSION,
+    goal_id: goalId,
+    supervisor_agent_id: agentId,
+    supervised_agents: supervisedAgents,
+    peer_authority: "equal_identity_authority",
+    supervisor_authority: "proposal_only",
+    user_interaction: {
+      recommended_channel: agentId,
+      reason: "one synthesis channel is useful while several peers run",
+      user_may_interact_with_any_peer: true,
+      user_gates_remain_loopx_state: true,
+    },
+    observation_sources: [
+      "goal_status",
+      "supervisor_quota_contract",
+      "agent_status_projections",
+      "todo_projection",
+      "agent_evidence_logs",
+      "compact_runtime_effect_refs",
+    ],
+    decision_contract: {
+      schema_version: SUPERVISOR_DECISION_SCHEMA_VERSION,
+      kinds: [...SUPERVISOR_DECISION_KINDS],
+      required_fields: [
+        "decision_id",
+        "kind",
+        "reason_codes",
+        "evidence_refs",
+        "execution_status",
+      ],
+      conditional_fields: {
+        inject: ["target_agent_id", "message"],
+        handoff: ["source_agent_id", "target_agent_id", "state_ref"],
+        discard: ["target_agent_id", "state_ref"],
+      },
+    },
+    execution_policy: {
+      mode: "proposal_only",
+      required_host_capabilities_by_kind: {
+        observe: [...HOST_CAPABILITIES_BY_DECISION.observe],
+        inject: [...HOST_CAPABILITIES_BY_DECISION.inject],
+        handoff: [...HOST_CAPABILITIES_BY_DECISION.handoff],
+        discard: [...HOST_CAPABILITIES_BY_DECISION.discard],
+      },
+      missing_capability_behavior: "leave proposal unexecuted",
+      destructive_actions_require_explicit_host_authority: true,
+      durable_proposal_required: true,
+      host_receipt_required_for_executed_status: true,
+      proposal_is_execution_evidence: false,
+    },
+  };
+}
+
+function goalAttentionItem(statusPayload: JsonObject, goalId: string): JsonObject {
+  const attention = statusPayload.attention_queue;
+  const items = isPlainObject(attention) ? attention.items : null;
+  if (!Array.isArray(items)) return {};
+  for (const item of items) {
+    if (isPlainObject(item) && pythonStrOrEmpty(item.goal_id) === goalId) {
+      return {...item};
+    }
+  }
+  return {};
+}
+
+function agentManagementItems(statusPayload: JsonObject): Map<string, JsonObject> {
+  const projection = statusPayload.agent_management_projection;
+  const items = isPlainObject(projection) ? projection.agents : null;
+  const result = new Map<string, JsonObject>();
+  if (!Array.isArray(items)) return result;
+  for (const item of items) {
+    if (!isPlainObject(item)) continue;
+    const agentId = normalizeTodoClaimedBy(item.agent_id);
+    if (agentId) result.set(agentId, {...item});
+  }
+  return result;
+}
+
+function collectEvidenceRefs(member: JsonObject, evidenceLog: JsonObject): string[] {
+  const refs: string[] = [];
+  const memberRefs = member.evidence_refs;
+  if (Array.isArray(memberRefs)) {
+    for (const value of memberRefs) {
+      if (typeof value === "string" && value.trim()) {
+        refs.push(value);
+      }
+    }
+  }
+  const ledger = evidenceLog.ledger;
+  if (Array.isArray(ledger)) {
+    for (const row of ledger) {
+      if (!isPlainObject(row)) continue;
+      const candidates: Array<[string, unknown]> = [
+        ["rollout_event", row.event_id],
+        ["runtime_run", row.run_id],
+        ["run_history", row.run_ref],
+      ];
+      for (const [kind, rawValue] of candidates) {
+        const value = compactPythonWhitespace(pythonStrOrEmpty(rawValue));
+        const ref = value ? `${kind}:${value}` : "";
+        if (ref && !refs.includes(ref)) {
+          refs.push(ref);
+        }
+      }
+    }
+  }
+  return refs.slice(0, 8);
+}
+
+export function buildSupervisorObservationPacket(
+  goalId: string,
+  supervisor: JsonObject,
+  statusPayload: JsonObject,
+  evidenceLogs: JsonObject,
+): JsonObject {
+  const contract = buildPeerSupervisorContract(goalId, supervisor);
+  const attention = goalAttentionItem(statusPayload, goalId);
+  const members = agentManagementItems(statusPayload);
+  const warnings: string[] = [];
+  if (statusPayload.ok !== true) {
+    warnings.push("status_projection_degraded");
+  }
+  if (Object.keys(attention).length === 0) {
+    warnings.push(`missing_goal_status:${goalId}`);
+  }
+  const peerRows: JsonObject[] = [];
+  const supervisedAgents = contract.supervised_agents as string[];
+  for (const agentId of supervisedAgents) {
+    const member = members.get(agentId) ?? {};
+    const rawEvidence = evidenceLogs[agentId];
+    const evidence = isPlainObject(rawEvidence) ? rawEvidence : {};
+    const ledger = Array.isArray(evidence.ledger) ? evidence.ledger : [];
+    if (Object.keys(member).length === 0) {
+      warnings.push(`missing_agent_status:${agentId}`);
+    }
+    if (evidence.ok !== true) {
+      warnings.push(`missing_evidence_log:${agentId}`);
+    }
+    const currentTodo = member.current_todo;
+    const firstRow = ledger.length > 0 && isPlainObject(ledger[0]) ? ledger[0] : null;
+    peerRows.push({
+      agent_id: agentId,
+      state: isPythonTruthy(member.state) ? member.state! : "unknown",
+      current_todo: isPlainObject(currentTodo) ? {...currentTodo} : null,
+      next_action: member.next_action ?? null,
+      last_activity_at: member.last_activity_at ?? null,
+      workspace_ref: member.workspace_ref ?? null,
+      handoff_refs: Array.isArray(member.handoff_refs) ? member.handoff_refs.slice(0, 4) : [],
+      stale_claim_hint: member.stale_claim_hint ?? null,
+      evidence: {
+        ledger_count: intOrZero(evidence.ledger_count),
+        matched_count: intOrZero(evidence.matched_count),
+        truncated: evidence.truncated === true,
+        latest_recorded_at: firstRow ? (firstRow.recorded_at ?? null) : null,
+        latest_rows: ledger.slice(0, 3).filter(isPlainObject).map((row) => ({...row})),
+        effect_refs: collectEvidenceRefs(member, evidence),
+      },
+    });
+  }
+
+  const projectAsset = attention.project_asset;
+  let rawUserTodos: unknown = isPlainObject(projectAsset) ? projectAsset.user_todos : null;
+  if (!isPlainObject(rawUserTodos)) {
+    rawUserTodos = attention.user_todos;
+  }
+  const userTodos = isPlainObject(rawUserTodos) ? rawUserTodos : {};
+  const management = statusPayload.agent_management_projection;
+  const generatedAt = isPlainObject(management) ? (management.generated_at ?? null) : null;
+
+  const contractErrorsTotal = isPythonTruthy(statusPayload.contract_errors_total_count)
+    ? intOrZero(statusPayload.contract_errors_total_count)
+    : Array.isArray(statusPayload.contract_errors)
+      ? statusPayload.contract_errors.length
+      : 0;
+  const contractWarningsTotal = isPythonTruthy(statusPayload.contract_warnings_total_count)
+    ? intOrZero(statusPayload.contract_warnings_total_count)
+    : Array.isArray(statusPayload.contract_warnings)
+      ? statusPayload.contract_warnings.length
+      : 0;
+  const userOpenCount = isPythonTruthy(userTodos.open)
+    ? intOrZero(userTodos.open)
+    : intOrZero(userTodos.open_count);
+
+  return {
+    ok: true,
+    schema_version: SUPERVISOR_OBSERVATION_SCHEMA_VERSION,
+    mode: "read_only",
+    goal_id: goalId,
+    supervisor_agent_id: contract.supervisor_agent_id!,
+    observed_at: generatedAt,
+    status_health: {
+      ok: statusPayload.ok === true,
+      contract_error_count: contractErrorsTotal,
+      contract_warning_count: contractWarningsTotal,
+    },
+    goal: {
+      status: attention.status ?? null,
+      waiting_on: attention.waiting_on ?? null,
+      severity: attention.severity ?? null,
+      recommended_action: attention.recommended_action ?? null,
+      user_open_count: userOpenCount,
+    },
+    peers: peerRows,
+    warnings,
+    decision_input_complete: warnings.length === 0,
+    decision_contract: contract.decision_contract!,
+    execution_policy: contract.execution_policy!,
+    boundary: {
+      source: "LoopX public-safe status and agent evidence projections",
+      raw_logs_included: false,
+      raw_trajectories_included: false,
+      raw_transcripts_included: false,
+      write_authority: "none",
+    },
+  };
+}
+
+export function normalizeSupervisorDecision(
+  raw: unknown,
+  supervisor: JsonObject,
+): JsonObject {
+  if (!isPlainObject(raw)) {
+    throw new EffectRuntimeRequestError("supervisor decision must be an object");
+  }
+  const rawKind = pythonStrOrEmpty(raw.kind);
+  if (!SUPERVISOR_DECISION_KINDS.includes(rawKind as SupervisorDecisionKind)) {
+    throw new EffectRuntimeRequestError(
+      `kind must be one of: ${SUPERVISOR_DECISION_KINDS.join(", ")}`,
+    );
+  }
+  const kind = rawKind as SupervisorDecisionKind;
+
+  const decisionId = normalizeTodoClaimedBy(raw.decision_id);
+  if (!decisionId) {
+    throw new EffectRuntimeRequestError("decision_id must be a public-safe token");
+  }
+  const supervised = normalizeRegisteredAgents(supervisor.supervised_agents);
+  const result: JsonObject = {
+    schema_version: SUPERVISOR_DECISION_SCHEMA_VERSION,
+    decision_id: decisionId,
+    kind,
+    reason_codes: normalizedTokens(raw.reason_codes, "reason_codes"),
+    evidence_refs: normalizedTokens(raw.evidence_refs, "evidence_refs"),
+    execution_status: "proposal_only",
+    required_host_capabilities: [...HOST_CAPABILITIES_BY_DECISION[kind]],
+  };
+  if (kind === "observe") {
+    return result;
+  }
+
+  const targetAgentId = normalizeTodoClaimedBy(raw.target_agent_id);
+  if (!targetAgentId || !supervised.includes(targetAgentId)) {
+    throw new EffectRuntimeRequestError("target_agent_id must be one of the configured supervised peers");
+  }
+  result.target_agent_id = targetAgentId;
+
+  if (kind === "inject") {
+    result.message = requiredText(raw, "message");
+  } else if (kind === "handoff") {
+    const sourceAgentId = normalizeTodoClaimedBy(raw.source_agent_id);
+    if (!sourceAgentId || !supervised.includes(sourceAgentId)) {
+      throw new EffectRuntimeRequestError("source_agent_id must be one of the configured supervised peers");
+    }
+    if (sourceAgentId === targetAgentId) {
+      throw new EffectRuntimeRequestError("handoff source and target agents must differ");
+    }
+    result.source_agent_id = sourceAgentId;
+    result.state_ref = requiredText(raw, "state_ref", 240);
+  } else if (kind === "discard") {
+    result.state_ref = requiredText(raw, "state_ref", 240);
+  }
+  return result;
+}
+
+export function buildSupervisorPrompt(
+  goalId: string,
+  activeState: string,
+  supervisor: JsonObject,
+  cliBin = "loopx",
+): JsonObject {
+  const contract = buildPeerSupervisorContract(goalId, supervisor);
+  const agentId = pythonStrOrEmpty(contract.supervisor_agent_id);
+  const quotedGoal = shlexQuote(goalId);
+  const quotedAgent = shlexQuote(agentId);
+  const observeCommand = `${cliBin} --format json supervisor-observe --goal-id ${quotedGoal} --agent-id ${quotedAgent}`;
+  const decisionTemplate = {
+    schema_version: SUPERVISOR_DECISION_SCHEMA_VERSION,
+    decision_id: "<stable_public_safe_id>",
+    kind: "observe|inject|handoff|discard",
+    target_agent_id: "<required_except_observe>",
+    source_agent_id: "<required_for_handoff>",
+    message: "<required_for_inject>",
+    state_ref: "<required_for_handoff_or_discard>",
+    reason_codes: ["<typed_reason>"],
+    evidence_refs: ["<public_safe_compact_ref>"],
+    execution_status: "proposal_only",
+    required_host_capabilities: ["<from_contract>"],
+  };
+  const taskBody = [
+    `Supervise \`${goalId}\` using \`${activeState}\`.`,
+    "",
+    `You are \`${agentId}\`, an equal LoopX peer with an additional opt-in supervisor`,
+    "observation responsibility. You are not a durable leader and do not own other",
+    "peers' todos, sessions, merge rights, user gates, or quota.",
+    "",
+    "The user may use this task as the preferred synthesis channel while several",
+    "peers run, but may still talk to any peer. Keep all user decisions and gates in",
+    "LoopX state so every peer sees the same authority.",
+    "",
+    "Run your own quota guard. Then read one supervisor observation packet assembled",
+    "from read-only agent status and thin evidence projections. Do not impersonate",
+    "another peer's quota guard or reconstruct this packet from raw transcripts:",
+    "",
+    "```bash",
+    `${cliBin} --format json quota should-run --goal-id ${quotedGoal} --agent-id ${quotedAgent} --runtime-profile codex_cli`,
+    observeCommand,
+    "```",
+    "",
+    "Compare the peers' claimed work, evidence freshness, blockers, workspace state,",
+    "and effect references. Emit at most one typed decision:",
+    "",
+    "- `observe`: no intervention; evidence does not justify changing a run.",
+    "- `inject`: propose a bounded message to one existing session.",
+    "- `handoff`: propose continuing a target session from a named source state.",
+    "- `discard`: propose terminating a failed or harmful branch while preserving its",
+    "  compact evidence reference.",
+    "",
+    "Return the decision in this shape:",
+    "",
+    "```json",
+    JSON.stringify(decisionTemplate, null, 2),
+    "```",
+    "",
+    "Persist the exact decision before reporting it. Preview first, then append it",
+    "only after validation; the local JSON path is not stored:",
+    "",
+    "```bash",
+    `${cliBin} --format json supervisor-event propose --goal-id ${quotedGoal} --agent-id ${quotedAgent} --decision-json <decision.json>`,
+    `${cliBin} --format json supervisor-event propose --goal-id ${quotedGoal} --agent-id ${quotedAgent} --decision-json <decision.json> --execute`,
+    "```",
+    "",
+    "This prototype is proposal-only. Never claim an injection, handoff, discard, or",
+    "session termination happened unless a host adapter exposes every required",
+    "capability and appends a capability-matched `supervisor_host_receipt_v1` with",
+    "authority and evidence references. A proposal record is never execution",
+    "evidence. Missing capabilities leave the proposal unexecuted. Do not mutate",
+    "peer claims merely to make the proposal look resolved.",
+    "",
+  ].join("\n");
+
+  return {
+    ok: true,
+    goal_id: goalId,
+    active_state: activeState,
+    agent_id: agentId,
+    supervisor_contract: contract,
+    observe_command: observeCommand,
+    task_body: taskBody,
+  };
+}
+
+export function renderSupervisorObservationMarkdown(payload: JsonObject): string {
+  if (!isPythonTruthy(payload.ok)) {
+    const err = isPythonTruthy(payload.error) ? pythonFormatScalar(payload.error) : "unknown error";
+    return [
+      "# LoopX Supervisor Observation",
+      "",
+      "- ok: `False`",
+      `- error: ${err}`,
+    ].join("\n");
+  }
+  const warnings = Array.isArray(payload.warnings) ? payload.warnings : [];
+  const lines = [
+    "# LoopX Supervisor Observation",
+    "",
+    `- goal_id: \`${pythonFormatScalar(payload.goal_id)}\``,
+    `- supervisor_agent_id: \`${pythonFormatScalar(payload.supervisor_agent_id)}\``,
+    `- observed_at: \`${isPythonTruthy(payload.observed_at) ? pythonFormatScalar(payload.observed_at) : ""}\``,
+    `- decision_input_complete: \`${pythonFormatScalar(payload.decision_input_complete)}\``,
+    `- warning_count: \`${warnings.length}\``,
+    "",
+    "## Peers",
+    "",
+  ];
+  const peers = Array.isArray(payload.peers) ? payload.peers : [];
+  for (const peer of peers) {
+    if (!isPlainObject(peer)) continue;
+    const currentTodo = isPlainObject(peer.current_todo) ? peer.current_todo : {};
+    const evidence = isPlainObject(peer.evidence) ? peer.evidence : {};
+    const todoId = isPythonTruthy(currentTodo.todo_id) ? pythonFormatScalar(currentTodo.todo_id) : "";
+    const ledgerCount = isPythonTruthy(evidence.ledger_count) ? pythonFormatScalar(evidence.ledger_count) : "0";
+    lines.push(
+      `- \`${pythonFormatScalar(peer.agent_id)}\` state=\`${pythonFormatScalar(peer.state)}\` `
+      + `todo=\`${todoId}\` evidence=\`${ledgerCount}\``,
+    );
+  }
+  if (warnings.length > 0) {
+    lines.push("", "## Warnings", "");
+    for (const warning of warnings) {
+      lines.push(`- \`${pythonFormatScalar(warning)}\``);
+    }
+  }
+  return lines.join("\n");
+}
+
+export function renderSupervisorPromptMarkdown(payload: JsonObject): string {
+  if (!isPythonTruthy(payload.ok)) {
+    const err = isPythonTruthy(payload.error) ? pythonFormatScalar(payload.error) : "unknown error";
+    return [
+      "# LoopX Supervisor Prompt",
+      "",
+      "- ok: `False`",
+      `- error: ${err}`,
+    ].join("\n");
+  }
+  const contract = isPlainObject(payload.supervisor_contract) ? payload.supervisor_contract : {};
+  const supervised = Array.isArray(contract.supervised_agents)
+    ? contract.supervised_agents.map((item) => pythonFormatScalar(item))
+    : [];
+  return [
+    "# LoopX Supervisor Prompt",
+    "",
+    "- ok: `True`",
+    `- goal_id: \`${pythonFormatScalar(payload.goal_id)}\``,
+    `- agent_id: \`${pythonFormatScalar(payload.agent_id)}\``,
+    `- supervised_agents: \`${supervised.join(", ")}\``,
+    "- execution_mode: `proposal_only`",
+    "",
+    "## Task Body",
+    "",
+    pythonStrOrEmpty(payload.task_body),
+  ].join("\n");
+}
+
+export function evaluateSupervisorPolicy(value: unknown): JsonObject {
+  const request = requireJsonObject(value, "agent supervisor policy request");
+  const operation = typeof request.operation === "string" ? request.operation : "";
+  switch (operation) {
+    case "normalize_peer_supervisor":
+      return {result: normalizePeerSupervisor(request.raw, request.registered_agents)};
+    case "peer_supervisor_for_goal":
+      return {result: peerSupervisorForGoal(request.goal)};
+    case "build_peer_supervisor_contract":
+      return {
+        result: buildPeerSupervisorContract(
+          pythonStrOrEmpty(request.goal_id),
+          requireJsonObject(request.supervisor, "supervisor"),
+        ),
+      };
+    case "build_supervisor_observation_packet":
+      return {
+        result: buildSupervisorObservationPacket(
+          pythonStrOrEmpty(request.goal_id),
+          requireJsonObject(request.supervisor, "supervisor"),
+          requireJsonObject(request.status_payload, "status_payload"),
+          requireJsonObject(request.evidence_logs, "evidence_logs"),
+        ),
+      };
+    case "normalize_supervisor_decision":
+      return {
+        result: normalizeSupervisorDecision(
+          request.raw,
+          requireJsonObject(request.supervisor, "supervisor"),
+        ),
+      };
+    case "build_supervisor_prompt":
+      return {
+        result: buildSupervisorPrompt(
+          pythonStrOrEmpty(request.goal_id),
+          pythonStrOrEmpty(request.active_state),
+          requireJsonObject(request.supervisor, "supervisor"),
+          typeof request.cli_bin === "string" ? request.cli_bin : "loopx",
+        ),
+      };
+    case "render_supervisor_observation_markdown":
+      return {
+        markdown: renderSupervisorObservationMarkdown(
+          requireJsonObject(request.payload, "payload"),
+        ),
+      };
+    case "render_supervisor_prompt_markdown":
+      return {
+        markdown: renderSupervisorPromptMarkdown(
+          requireJsonObject(request.payload, "payload"),
+        ),
+      };
+    default:
+      throw new EffectRuntimeRequestError(`unsupported agent.supervisor.policy operation: ${operation}`);
+  }
+}

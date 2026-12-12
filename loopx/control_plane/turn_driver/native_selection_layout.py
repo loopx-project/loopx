@@ -1,9 +1,68 @@
 """Reversible wire encoding for an ordered native captured selection."""
 from __future__ import annotations
 
+import json
 from typing import Any
 
 PREFIX_SELECTION_SCHEMA = "context_capture_selection_v2"
+
+
+def _packed_selection_start(content: str, decoder: json.JSONDecoder) -> tuple[list[str], int] | None:
+    instruction = '{"instruction":'
+    table = ',"pointer_prefixes":'
+    selections = f',"schema_version":"{PREFIX_SELECTION_SCHEMA}","selections":['
+    if not content.startswith(instruction):
+        return None
+    try:
+        _, offset = decoder.raw_decode(content, len(instruction))
+        if not content.startswith(table, offset):
+            return None
+        prefixes, offset = decoder.raw_decode(content, offset + len(table))
+    except json.JSONDecodeError:
+        return None
+    if (not isinstance(prefixes, list) or not all(isinstance(prefix, str) for prefix in prefixes)
+            or not content.startswith(selections, offset)):
+        return None
+    return prefixes, offset + len(selections)
+
+
+def selection_prefix_has_pointers(content: str, required: set[str]) -> bool:
+    """Require complete top-level rows in either layout, even on a clipped page."""
+    flat_header = '{"schema_version":"context_capture_selection_v1","selections":['
+    decoder = json.JSONDecoder()
+    prefixes: list[str] | None = None
+    if content.startswith(flat_header):
+        offset = len(flat_header)
+    else:
+        packed = _packed_selection_start(content, decoder)
+        if packed is None:
+            return False
+        prefixes, offset = packed
+
+    missing = set(required)
+    while offset < len(content):
+        try:
+            row, offset = decoder.raw_decode(content, offset)
+        except json.JSONDecodeError:
+            return False
+        if prefixes is None:
+            if not isinstance(row, dict) or not isinstance(row.get("pointer"), str) or "value" not in row:
+                return False
+            pointer = row["pointer"]
+        else:
+            if not isinstance(row, list) or len(row) not in (3, 4):
+                return False
+            alias, suffix = row[:2]
+            if type(alias) is not int or not 0 <= alias < len(prefixes) or not isinstance(suffix, str):
+                return False
+            pointer = prefixes[alias] + suffix
+        missing.discard(pointer)
+        if not missing:
+            return True
+        if content[offset:offset + 1] != ",":
+            return False
+        offset += 1
+    return False
 
 
 def native_opening_prefix_threshold(plan: dict[str, Any] | None, output_bytes: int) -> int | None:

@@ -3,6 +3,7 @@ import { formatDateTime, t } from '../i18n';
 import { normalizeUserQuestions } from '../user-questions';
 import {
   ApiError,
+  type AgentLogin,
   type Api,
   type StewardEscalationReason,
   type StewardGovernanceTier,
@@ -42,6 +43,7 @@ import {
   type StewardBoardLaneId,
   type StewardQuietPill,
 } from '../loopx/steward-board';
+import { AgentLoginPanel } from './AgentLoginPanel';
 import { IconChevronRight, IconClose } from './icons';
 
 export interface StewardWaitingGoalItem {
@@ -605,7 +607,7 @@ export function formatEscalationPermissionMode(mode: string | null | undefined):
     case 'danger_full_access':
     case 'bypass_permissions':
     case 'yolo':
-      return t('permission.full_access');
+      return t('loopx.goal.perm.full_access');
     default:
       return cleanCardDisplayText(normalized.replace(/_/g, ' ')) || normalized;
   }
@@ -1070,6 +1072,8 @@ export function StewardInlineCards({
   const [freeTextMap, setFreeTextMap] = useState<Record<string, string>>({});
   const [openReplyMap, setOpenReplyMap] = useState<Record<string, boolean>>({});
   const [openOriginalMap, setOpenOriginalMap] = useState<Record<string, boolean>>({});
+  const [reloginByCard, setReloginByCard] = useState<Record<string, AgentLogin>>({});
+  const [terminalLoginByCard, setTerminalLoginByCard] = useState<Record<string, boolean>>({});
   const [pageIndex, setPageIndex] = useState(0);
 
   useEffect(() => {
@@ -1519,18 +1523,75 @@ export function StewardInlineCards({
         }
 
         if (card.kind === 'supervision_alert') {
+          const isAuthExpired = card.alertKind === 'auth_expired';
+          const canWizardRelogin = Boolean(
+            isAuthExpired && card.agentId && card.reloginMode === 'wizard' && typeof api.startAgentLogin === 'function',
+          );
+          const canTerminalRelogin = Boolean(
+            isAuthExpired && card.agentId && card.reloginMode === 'terminal' && typeof api.loginAgentTerminal === 'function',
+          );
+          const activeWizardLogin = reloginByCard[card.id] ?? null;
+          const terminalStarted = Boolean(terminalLoginByCard[card.id]);
+          const badgeLabel =
+            card.alertKind === 'no_progress'
+              ? t('loopx.stewardCard.noProgress')
+              : card.alertKind === 'auth_expired'
+                ? t('loopx.stewardCard.authExpired')
+                : card.alertKind === 'usage_limit'
+                  ? t('loopx.stewardCard.usageLimit')
+                  : t('loopx.stewardCard.supervisionAlert');
           return (
-            <section key={card.id} className="steward-card is-plan" data-card-kind="supervision_alert">
+            <section
+              key={card.id}
+              className="steward-card is-plan"
+              data-card-kind="supervision_alert"
+              data-alert-kind={card.alertKind}
+            >
               <div className="steward-card-head">
-                <span className="steward-card-badge is-warn">
-                  {card.alertKind === 'no_progress'
-                    ? t('loopx.stewardCard.noProgress')
-                    : t('loopx.stewardCard.supervisionAlert')}
-                </span>
+                <span className="steward-card-badge is-warn">{badgeLabel}</span>
                 <span className="steward-card-source">{redactRawPathsInText(card.threadTitle)}</span>
               </div>
               <div className="steward-card-title">{redactRawPathsInText(cleanCardDisplayText(card.summary))}</div>
               {card.detail && <p className="steward-card-meta">{redactRawPathsInText(cleanCardDisplayText(card.detail))}</p>}
+              {terminalStarted && (
+                <p className="steward-card-meta" role="status" data-testid="supervision-alert-relogin-terminal-hint">
+                  {t('loopx.stewardCard.reloginTerminalHint')}
+                </p>
+              )}
+              {activeWizardLogin && card.agentId && (
+                <AgentLoginPanel
+                  key={activeWizardLogin.id}
+                  api={api}
+                  agent={{ id: card.agentId, label: card.agentLabel || card.agentId }}
+                  initial={activeWizardLogin}
+                  onState={(next) => setReloginByCard((prev) => ({ ...prev, [card.id]: next }))}
+                  onReload={() => {}}
+                  onSuccess={() =>
+                    void runAction(card.id, async () => {
+                      setReloginByCard((prev) => {
+                        const next = { ...prev };
+                        delete next[card.id];
+                        return next;
+                      });
+                      await api.stewardDismissAlert(card.threadId, { resumeAuthFence: true });
+                    })
+                  }
+                  onCollapse={() =>
+                    setReloginByCard((prev) => {
+                      const next = { ...prev };
+                      delete next[card.id];
+                      return next;
+                    })
+                  }
+                  onDismiss={() =>
+                    setReloginByCard((prev) => {
+                      const next = { ...prev };
+                      delete next[card.id];
+                      return next;
+                    })
+                  }
+                />
+              )}
               {err && <p className="steward-card-err" role="alert">{err}</p>}
               <div className="steward-card-actions">
                 {card.alertKind === 'no_progress' && (
@@ -1546,6 +1607,82 @@ export function StewardInlineCards({
                     }
                   >
                     {t('loopx.stewardCard.stop')}
+                  </button>
+                )}
+                {canWizardRelogin && !activeWizardLogin && card.agentId && (
+                  <button
+                    type="button"
+                    className="steward-card-btn is-primary"
+                    data-testid="supervision-alert-relogin-btn"
+                    disabled={disabled}
+                    onClick={() =>
+                      void (async () => {
+                        setBusyId(card.id);
+                        setCardError((prev) => {
+                          const next = { ...prev };
+                          delete next[card.id];
+                          return next;
+                        });
+                        try {
+                          const login = await api.startAgentLogin(card.agentId!);
+                          setReloginByCard((prev) => ({ ...prev, [card.id]: login }));
+                        } catch (e) {
+                          setCardError((prev) => ({ ...prev, [card.id]: e instanceof Error ? e.message : String(e) }));
+                        } finally {
+                          setBusyId(null);
+                        }
+                      })()
+                    }
+                  >
+                    {t('loopx.stewardCard.relogin')}
+                  </button>
+                )}
+                {canTerminalRelogin && !terminalStarted && card.agentId && (
+                  <button
+                    type="button"
+                    className="steward-card-btn is-primary"
+                    data-testid="supervision-alert-relogin-btn"
+                    disabled={disabled}
+                    onClick={() =>
+                      void (async () => {
+                        setBusyId(card.id);
+                        setCardError((prev) => {
+                          const next = { ...prev };
+                          delete next[card.id];
+                          return next;
+                        });
+                        try {
+                          await api.loginAgentTerminal(card.agentId!);
+                          setTerminalLoginByCard((prev) => ({ ...prev, [card.id]: true }));
+                        } catch (e) {
+                          setCardError((prev) => ({ ...prev, [card.id]: e instanceof Error ? e.message : String(e) }));
+                        } finally {
+                          setBusyId(null);
+                        }
+                      })()
+                    }
+                  >
+                    {t('loopx.stewardCard.relogin')}
+                  </button>
+                )}
+                {canTerminalRelogin && terminalStarted && (
+                  <button
+                    type="button"
+                    className="steward-card-btn is-primary"
+                    data-testid="supervision-alert-relogin-resume-btn"
+                    disabled={disabled}
+                    onClick={() =>
+                      void runAction(card.id, async () => {
+                        setTerminalLoginByCard((prev) => {
+                          const next = { ...prev };
+                          delete next[card.id];
+                          return next;
+                        });
+                        await api.stewardDismissAlert(card.threadId, { resumeAuthFence: true });
+                      })
+                    }
+                  >
+                    {t('loopx.stewardCard.reloginDoneResume')}
                   </button>
                 )}
                 <button
@@ -2306,7 +2443,8 @@ export function StewardStatusDock({
                 const actionKey = `monitor:${loadedMonitorGoalId}:${task.id}`;
                 const isBusy = busyKey === actionKey;
                 const err = trayError[actionKey];
-                const triggered = triggeredMonitors[task.id] === true;
+                const isOpen = task.state === 'open';
+                const triggered = isOpen && triggeredMonitors[task.id] === true;
                 const rowGoalId = loadedMonitorGoalId;
                 return (
                   <li key={`${rowGoalId}:${task.id}`} className="steward-tray-item steward-tray-with-action" data-steward-monitor={task.id}>
@@ -2314,7 +2452,7 @@ export function StewardStatusDock({
                       <span className="steward-tray-title" title={task.text}>{task.text}</span>
                       <span className="steward-tray-sub">
                         {task.cadence ? `${task.cadence} · ` : ''}
-                        {formatMonitorDueLabel(task.nextDueAt)}
+                        {isOpen ? formatMonitorDueLabel(task.nextDueAt) : t(`loopx.tasks.state.${task.state}`)}
                         {triggered ? ` · ${t('loopx.stewardMonitors.triggered')}` : ''}
                       </span>
                       {err && <p className="steward-card-err" role="alert">{err}</p>}
@@ -2323,10 +2461,10 @@ export function StewardStatusDock({
                       type="button"
                       className="steward-tray-stop"
                       data-monitor-run-now={task.id}
-                      disabled={isBusy || rowGoalId !== stewardGoalId}
+                      disabled={isBusy || rowGoalId !== stewardGoalId || !isOpen}
                       aria-busy={isBusy}
                       onClick={() => {
-                        if (rowGoalId !== stewardGoalId) return;
+                        if (rowGoalId !== stewardGoalId || !isOpen) return;
                         void runTrayAction(actionKey, async () => {
                           const res = await executeTodoMutationOneClick(token, {
                             goalId: rowGoalId,

@@ -103,6 +103,15 @@ def manifest(body: bytes, url: str):
         "package_version": "1.2.3", "channel": "main", "size": len(body), "sha256": hashlib.sha256(body).hexdigest(), "urls": [url]}
 
 
+def test_update_resource_reads_bounded_installer_bytes():
+    script = b"#!/usr/bin/env bash\nexit 0\n"
+    with server(script) as (url, _state):
+        assert update.read_update_bytes(url, timeout=3) == script
+    with server(b"x" * (update.MAX_MANIFEST + 1)) as (url, _state):
+        with pytest.raises(ValueError, match="exceeds its size limit"):
+            update.read_update_bytes(url, timeout=3)
+
+
 @pytest.mark.parametrize("profile", [None, {}, {"surface": "future"},
     {"surface": "complete_turn", "schema_version": "loopx_turn_envelope_v0",
      "interaction_schema_version": "loopx_interaction_contract_v0"}])

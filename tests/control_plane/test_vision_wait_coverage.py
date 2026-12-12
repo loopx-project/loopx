@@ -531,3 +531,124 @@ def test_cli_current_agent_wait_preserves_canonical_blocker_priority(
     assert wait["selected_todo_id"] == "todo_source_a"
     assert wait["selected_todo_priority"] == priority
     assert wait["automatic_resume"] is False
+
+
+@pytest.mark.parametrize(
+    "contract_kind",
+    ["goal_outcome_uncovered", "goal_acceptance_stale", "goal_acceptance_unbound"],
+)
+def test_coexisting_goal_acceptance_triggers_keep_vision_parked_past_hourly_recheck(
+    monkeypatch, contract_kind: str,
+) -> None:
+    import loopx.control_plane.goals.goal_frontier as goal_frontier_mod
+    import loopx.control_plane.goals.goal_frontier.ack_policy as ack_policy_mod
+
+    clock_state = f"""# Active Goal State
+
+## Agent Todo
+
+- [ ] [P0] Resume scheduled campaign after quota window.
+  <!-- loopx:todo todo_id=todo_source_a status=deferred task_class=advancement_task claimed_by={AGENT} resume_when=resume_at:2099-01-01T00:00:00Z -->
+- [ ] [P1] Held contract task awaiting owner scope review.
+  <!-- loopx:todo todo_id=todo_held_contract status=blocked task_class=advancement_task claimed_by={AGENT} resume_when=resume_at:2099-01-02T00:00:00Z -->
+"""
+    run = vision_run(declared=False)
+    run["agent_vision"]["vision_patch"]["advancement_policy"] = "as_needed"
+    run["agent_vision"]["vision_patch"]["replan_trigger_summary"] = ""
+    run["agent_vision"]["todo_delta"] = ["retain:todo_source_a"]
+
+    def build_decision(frontier_rev: str, ack_run: dict | None) -> dict:
+        parsed = parse_active_state_todos(
+            clock_state,
+            item_limit=None,
+            goal={"latest_runs": [*( [ack_run] if ack_run else [] ), run]},
+        )
+        if contract_kind == "goal_outcome_uncovered":
+            parsed["agent_todos"]["goal_acceptance_contract"] = {
+                "outcome_requirements": {
+                    "acceptance_gaps": [
+                        {
+                            "kind": "goal_outcome_uncovered",
+                            "source": "goal_acceptance_contract",
+                            "agent_id": AGENT,
+                            "outcome_id": "outcome-a",
+                            "requirement_ids": ["req-1"],
+                            "frontier_revision": frontier_rev,
+                            "replan_trigger_summary": "All remaining advancement work linked to outcome outcome-a is waiting.",
+                            "acceptance_summary": "Deliver outcome A.",
+                            "vision_todo_ids": [],
+                        }
+                    ]
+                }
+            }
+        else:
+            hold_state = "stale" if contract_kind == "goal_acceptance_stale" else "unbound"
+            parsed["agent_todos"]["goal_acceptance_contract"] = {
+                "digest": frontier_rev,
+                "revision": 3,
+                "criteria": [{"id": "check-1", "command": ["true"]}],
+                "tasks": [{"todo_id": "todo_held_contract", "state": hold_state, "applicable": True}],
+            }
+        runs_list = [*( [ack_run] if ack_run else [] ), run]
+        payload = quota_status_payload(
+            goal_id=GOAL,
+            status="active",
+            recommended_action="Wait for scheduled window.",
+            agent_todos=parsed["agent_todos"],
+            user_todos=parsed.get("user_todos"),
+            coordination=COORDINATION,
+            latest_runs=runs_list,
+        )
+        return build_quota_should_run(
+            payload,
+            goal_id=GOAL,
+            agent_id=AGENT,
+            scheduler_execution_context=scheduler_execution_context_for_runtime_profile(
+                "antigravity_app"
+            ),
+        )
+
+    monkeypatch.setattr(goal_frontier_mod, "now_utc_iso", lambda: "2026-09-01T02:30:00Z")
+    monkeypatch.setattr(ack_policy_mod, "now_utc_iso", lambda: "2026-09-01T02:30:00Z")
+
+    rev_a = "a" * 64
+    unacked = build_decision(rev_a, ack_run=None)
+    unacked_frontier = unacked["goal_frontier_projection"]
+    assert unacked_frontier["vision_wait_state"]["state"] == "waiting"
+    assert [g["kind"] for g in unacked_frontier["acceptance_gaps"]] == [contract_kind]
+    assert unacked_frontier["replan_required"] is True
+    assert unacked["should_run"] is True
+
+    observed_rev = unacked_frontier["acceptance_gaps"][0]["frontier_revision"]
+    obligation_id = unacked["autonomous_replan_obligation"]["obligation_id"]
+    ack_run = {
+        "classification": "bounded_replan_progress",
+        "agent_id": AGENT,
+        "generated_at": "2026-09-01T00:05:00+00:00",
+        "autonomous_replan_ack": {
+            "schema_version": "autonomous_replan_ack_v0",
+            "recorded": True,
+            "agent_id": AGENT,
+            "generated_at": "2026-09-01T00:05:00+00:00",
+            "semantic_delta": {
+                "schema_version": "replan_semantic_delta_v0",
+                "accepted": True,
+                "obligation_id": obligation_id,
+                "trigger_kinds": [contract_kind],
+                "trigger_checkpoints": [{"kind": contract_kind, "frontier_revision": observed_rev}],
+                "outcomes": ["new_concrete_blocker"],
+                "satisfying_outcomes": ["new_concrete_blocker"],
+            },
+        },
+    }
+    acked_after_2h = build_decision(rev_a, ack_run=ack_run)
+    acked_frontier = acked_after_2h["goal_frontier_projection"]
+    assert acked_frontier["vision_wait_state"]["state"] == "waiting"
+    assert acked_frontier["replan_required"] is False
+    assert "vision_recheck_deadline" not in acked_frontier
+    assert acked_after_2h["should_run"] is False
+    assert acked_after_2h["effective_action"] == "agent_scope_wait"
+
+    changed_basis = build_decision("b" * 64, ack_run=ack_run)
+    assert changed_basis["goal_frontier_projection"]["replan_required"] is True
+    assert changed_basis["should_run"] is True

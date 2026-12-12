@@ -17,6 +17,7 @@ from .event_inbox import lark_event_mentions_bot
 from .goal_channel_transport import call, json_payload, lark_args, lark_provider_mention_identities
 from .inbox_reply import _message
 from .private_ingress import private_source_text, recovery_source_matches
+from .private_voice import voice_resource_sha256
 from .private_web_projection import _same_fields
 
 if TYPE_CHECKING:
@@ -277,6 +278,7 @@ class PrivateSourceVerificationMixin:
             if native.get("agent_target"):
                 self.bindings.resolve_agent_target(selected, _req_dict(native, "agent_target"))
             group = _mapping(selected["binding"]).get("audience") == "group"
+            voice_source = event.get("message_type") == "audio" and bool(record.get("voice_resource_sha256"))
             raw_obs = selected.get("observation")
             observation: PayloadView | None = raw_obs if isinstance(raw_obs, Mapping) else None
             if sender_identity is not None and observation is not None:
@@ -332,7 +334,7 @@ class PrivateSourceVerificationMixin:
                         (canonical, stop_root), observation = envelopes.result(), identity.result()
                 result, message = {"returncode": 0 if canonical else 1}, canonical
             else:
-                if render_content:
+                if render_content or voice_source:
                     with ThreadPoolExecutor(max_workers=2) as reads:
                         display = reads.submit(self._rendered_mget, profile, message_id)
                         envelope = reads.submit(self._group_source_message, profile, message_id)
@@ -344,7 +346,7 @@ class PrivateSourceVerificationMixin:
                 return None
             assert message is not None
             sender_id = _mapping(message["sender"])["id"]
-            if render_content and not group:
+            if (render_content or voice_source) and not group:
                 if (canonical is None
                         or not _valid_user_sender(canonical, chat_id, sender_id, msg_type=_msg_type(message), message_id=message_id)
                         or any(message.get(key) and canonical.get(key) != message[key] for key in ("root_id", "parent_id", "thread_id"))):
@@ -352,6 +354,8 @@ class PrivateSourceVerificationMixin:
                 if message.get("deleted") is True or canonical.get("deleted") is True:
                     return {"deleted": True} if report_private_recall else None
                 merged: Payload = {**canonical, "content": message.get("content")}
+                if voice_source and voice_resource_sha256(merged) != record["voice_resource_sha256"]:
+                    return None
             elif message.get("deleted") is True:
                 return None
             else:

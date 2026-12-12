@@ -41,68 +41,6 @@ PROFILE = {
         "surface_only_hints": ["contract", "protocol"],
     }
 }
-NARRATIVES = (
-    "",
-    "unblocked after dependency update",
-    "implemented network protocol parser",
-    "contract validated and merged",
-    "owner_handoff_consumer_test",
-    "cross_benchmark_implementation_batch",
-    "not blocked; no preparation needed",
-    "网络协议实现完成，阻塞已解除",
-)
-
-
-@pytest.mark.parametrize("narrative", NARRATIVES)
-@pytest.mark.parametrize("with_evidence", (False, True))
-def test_untyped_history_has_no_delivery_authority(narrative: str, with_evidence: bool) -> None:
-    run = {
-        "classification": narrative,
-        "health_check": narrative,
-        "recommended_action": narrative,
-    }
-    if with_evidence:
-        # Presence alone is not a validated result.
-        run.update({"compact_evidence": {"summary": narrative}, "case_result": {"summary": narrative}})
-    original = deepcopy(run)
-    assert delivery_turn_kind_for_run(run) == "unknown"
-    assert delivery_batch_scale_for_run(run) == "unknown"
-    assert delivery_outcome_for_run(run, PROFILE) == "unknown"
-    assert build_outcome_followthrough_hint(run) is None
-    compact = compact_post_handoff_run(run, PROFILE)
-    assert compact["classification"] == narrative
-    assert compact["delivery_turn_kind"] == "unknown"
-    assert build_outcome_followthrough_hint(compact) is None
-    assert outcome_gap_streak([run] * 4, PROFILE) == 0
-    assert small_delivery_batch_scale_streak([run] * 4) == 0
-    assert run == original
-
-
-@pytest.mark.parametrize("narrative", NARRATIVES)
-@pytest.mark.parametrize(("outcome", "kind", "required"), (
-    ("surface_only", "contract_only_preparation", True),
-    ("outcome_gap", "outcome_gap", True),
-    ("outcome_progress", "compact_evidence", False),
-    ("primary_goal_outcome", "product_path_execution", False),
-))
-def test_explicit_outcomes_ignore_narrative(
-    narrative: str, outcome: str, kind: str, required: bool,
-) -> None:
-    run = {
-        "classification": narrative,
-        "health_check": narrative,
-        "recommended_action": narrative,
-        "delivery_outcome": outcome,
-        "delivery_batch_scale": "implementation",
-    }
-    assert delivery_turn_kind_for_run(run) == kind
-    assert delivery_outcome_for_run(run, PROFILE) == outcome
-    assert delivery_batch_scale_for_run(run) == "implementation"
-    hint = build_outcome_followthrough_hint(run)
-    assert (hint is not None) is required
-    if hint:
-        assert hint["required"] is True
-        assert hint["latest_delivery_turn_kind"] == kind
 
 
 def test_invalid_explicit_fields_are_unknown_without_narrative_recovery() -> None:

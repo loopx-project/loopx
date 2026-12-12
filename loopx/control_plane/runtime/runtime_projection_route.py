@@ -58,13 +58,39 @@ def _resolved_source_registry(goal: dict[str, Any], *, registry_path: Path) -> P
     return path.resolve()
 
 
+def _default_global_runtime_root(registry_path: Path) -> Path | None:
+    for root in (paths.DEFAULT_RUNTIME_ROOT, paths.LEGACY_RUNTIME_ROOT):
+        if _same_path(registry_path, global_registry_path(root)):
+            return root.expanduser().resolve()
+    return None
+
+
+def _registry_is_global(
+    registry: dict[str, Any],
+    *,
+    registry_path: Path,
+    runtime_root: Path,
+) -> bool:
+    return (
+        registry.get("registry_role") == "global-local"
+        or _default_global_runtime_root(registry_path) is not None
+        or _same_path(registry_path, global_registry_path(runtime_root))
+    )
+
+
 def _registry_runtime_root(
     registry: dict[str, Any],
     *,
     registry_path: Path,
+    undeclared_runtime_root: Path | None = None,
 ) -> Path:
+    fallback = (
+        str(undeclared_runtime_root)
+        if undeclared_runtime_root is not None and not registry.get("common_runtime_root")
+        else None
+    )
     return resolve_runtime_root(
-        registry, None, registry_path=registry_path,
+        registry, fallback, registry_path=registry_path,
     ).expanduser().resolve()
 
 
@@ -99,6 +125,7 @@ def resolve_goal_source_runtime_route(
     registry_path: Path,
     goal_id: str,
     runtime_root_override: str | None = None,
+    undeclared_runtime_root: Path | None = None,
     registry: dict[str, Any] | None = None,
     source_snapshots: dict[Path, bytes | None] | None = None,
 ) -> dict[str, Any]:
@@ -109,7 +136,8 @@ def resolve_goal_source_runtime_route(
     runtime rather than treating the shared projection as the source of truth.
     An explicit runtime override remains authoritative for diagnostics and
     recovery commands. It also supplies the invoked runtime for an unbound
-    registry.
+    registry. Read models that already selected a runtime can supply it as a
+    fallback for an undeclared invoked registry while following linked sources.
     """
 
     invoked_registry = registry_path.expanduser().resolve()
@@ -145,13 +173,23 @@ def resolve_goal_source_runtime_route(
             source_runtime=runtime_root,
         )
 
-    invoked_runtime = _registry_runtime_root(
+    default_global_root = _default_global_runtime_root(invoked_registry)
+    if (
+        undeclared_runtime_root is not None
+        and default_global_root is not None
+        and not registry_payload.get("common_runtime_root")
+    ):
+        invoked_runtime = default_global_root
+    else:
+        invoked_runtime = _registry_runtime_root(
+            registry_payload,
+            registry_path=invoked_registry,
+            undeclared_runtime_root=undeclared_runtime_root,
+        )
+    registry_is_global = _registry_is_global(
         registry_payload,
         registry_path=invoked_registry,
-    )
-    registry_is_global = bool(registry_payload.get("registry_role") == "global-local") or _same_path(
-        invoked_registry,
-        global_registry_path(invoked_runtime),
+        runtime_root=invoked_runtime,
     )
     if not registry_is_global:
         return _goal_source_route_packet(
@@ -531,22 +569,17 @@ def _route_projection_is_current(
     source_generated_at: Any,
     marker_field: str,
 ) -> bool:
-    from ...history import load_index
+    from .runtime_projection_writer import has_complete_runtime_projection
 
-    rows, _ = load_index(
-        target_runtime_root / "goals" / goal_id / "runs" / "index.jsonl"
+    runs_dir = target_runtime_root / "goals" / goal_id / "runs"
+    return has_complete_runtime_projection(
+        runs_dir / "index.jsonl",
+        runs_dir=runs_dir,
+        goal_id=goal_id,
+        marker_field=marker_field,
+        identity_fields=("runtime_projection_route_id", "source_generated_at"),
+        identity=(route_id, source_generated_at),
     )
-    for row in rows:
-        marker = row.get(marker_field)
-        if (
-            isinstance(marker, dict)
-            and marker.get("runtime_projection_route_id") == route_id
-            and marker.get("source_generated_at") == source_generated_at
-            and row.get("json_exists") is True
-            and row.get("markdown_exists") is True
-        ):
-            return True
-    return False
 
 
 def _source_routes_for_registry(
@@ -561,9 +594,10 @@ def _source_routes_for_registry(
 ) -> list[tuple[Path, Path, str, str | None]]:
     if registry is None:
         registry = load_registry(registry_path)
-    is_global = bool(registry.get("registry_role") == "global-local") or _same_path(
-        registry_path,
-        global_registry_path(runtime_root),
+    is_global = _registry_is_global(
+        registry,
+        registry_path=registry_path,
+        runtime_root=runtime_root,
     )
     routes: list[tuple[Path, Path, str, str | None]] = []
     source_reads: dict[str, tuple[dict[str, Any] | None, str | None]] = {}
@@ -599,7 +633,7 @@ def _source_routes_for_registry(
             matches = [item for item in registry_goals(source_payload)
                        if str(item.get("id") or "") == current_goal_id] if source_payload is not None else []
             source_goal_observer(current_goal_id, matches[0] if len(matches) == 1 else None)
-        if source_payload is None:
+        if source_payload is None or (not is_global and not source_payload.get("common_runtime_root")):
             source_runtime = runtime_root
         else:
             source_runtime = resolve_runtime_root(source_payload, None)
@@ -679,9 +713,10 @@ def collect_runtime_projection_route_diagnostics(
     )
     if registry is None:
         registry = load_registry(registry_path)
-    registry_is_global = bool(registry.get("registry_role") == "global-local") or _same_path(
-        registry_path,
-        global_registry_path(runtime_root),
+    registry_is_global = _registry_is_global(
+        registry,
+        registry_path=registry_path,
+        runtime_root=runtime_root,
     )
     for source_registry, source_runtime, current_goal_id, source_error in source_routes:
         if source_error:

@@ -21,6 +21,7 @@ import pytest
 from loopx.capabilities.benchmark_toolkit.trajectory_assessment_store import (
     PackUnavailable, _verify_sources,
 )
+from tests.legacy_dashboard_paths import legacy_dashboard_dir
 
 ROOT = Path(__file__).resolve().parents[2]
 SPEC = importlib.util.spec_from_file_location(
@@ -33,7 +34,7 @@ SPEC.loader.exec_module(backend)
 
 @pytest.mark.parametrize("fixture", ["research-native-readback.json", "research-synthesis-readback.json"])
 def test_captured_analysis_materialization_preserves_declared_bytes_and_excerpts(tmp_path, fixture):
-    capture = json.loads((ROOT / "apps/presentation/dashboard/src/data/fixtures" / fixture).read_bytes())
+    capture = json.loads((legacy_dashboard_dir(ROOT) / "src/data/fixtures" / fixture).read_bytes())
     analysis = capture["analyses"][0]
     source_root = tmp_path / "analysis"
     input_path = backend.materialize_analysis(source_root, analysis)
@@ -77,7 +78,7 @@ def test_synthetic_provider_uses_selected_python_with_real_arguments_pipes_and_e
     "edgebench-portfolio-native-results.json", "edgebench-ad-native-results.json",
 ])
 def test_captured_analysis_fixture_serves_real_saved_results_without_source_mutation(tmp_path, monkeypatch, fixture_name):
-    fixture = ROOT / "apps/presentation/dashboard/src/data/fixtures" / fixture_name
+    fixture = legacy_dashboard_dir(ROOT) / "src/data/fixtures" / fixture_name
     capture = json.loads(fixture.read_bytes())
 
     class InspectingServer(backend.ChatHTTPServer):

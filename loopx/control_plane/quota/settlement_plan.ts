@@ -19,6 +19,14 @@ import {EffectiveAction} from "./effective_action.generated.ts";
 
 export const COMPOSED_CLI_SETTLEMENT_PLAN_SCHEMA_VERSION = "quota_settlement_plan_v2";
 
+function preparedLeaseArgs(preparation: JsonObject | null): string {
+  if (preparation?.handoff_mode !== "hard_lease") return "";
+  const proof = decodeTaskLeaseProof(preparation.lease_proof);
+  if (!proof) throw new Error("Prepared settlement requires the current task lease proof");
+  return " --task-lease-idempotency-key=" + normalizeIdempotencyKey(proof.idempotency_key) +
+    " --task-lease-expected-version " + proof.expected_version;
+}
+
 /** A transport projection over the existing plan, never a new settlement identity. */
 export function composedCliSettlementChannel(cli: JsonObject): JsonObject {
   const plan = jsonObject(cli.settlement_plan), actions = cli.next_cli_actions;
@@ -38,16 +46,7 @@ export function composedCliSettlementChannel(cli: JsonObject): JsonObject {
   if (actions.filter(command => command === writebackCommand).length !== 1
       || actions.filter(command => command === spendCommand).length !== 1
       || actions.indexOf(writebackCommand) >= actions.indexOf(spendCommand)) return cli;
-  const preparation = jsonObject(cli.execution_preparation);
-  const proof = preparation?.handoff_mode === "hard_lease"
-    ? decodeTaskLeaseProof(preparation.lease_proof) : null;
-  if (preparation?.handoff_mode === "hard_lease" && !proof) {
-    throw new Error("Prepared settlement requires the current task lease proof");
-  }
-  const fence = proof
-    ? " --task-lease-idempotency-key=" + normalizeIdempotencyKey(proof.idempotency_key) +
-       " --task-lease-expected-version " + proof.expected_version
-    : "";
+  const fence = preparedLeaseArgs(jsonObject(cli.execution_preparation));
   const composed = (command: string) => command + " --settle-turn --settlement-receipt" + fence;
   const newWriteback = {...writeback, command_template: composed(writebackCommand),
     ...(typeof writeback.semantic_closeout_command_template === "string"
@@ -64,21 +63,23 @@ export function composedCliSettlementChannel(cli: JsonObject): JsonObject {
 
 /** Compose the existing CLI plan for the exact admitted Turn. A soft claim
  * has no preparation record. A present preparation must prove readiness. */
-export function completeCliSettlementChannel(payload: JsonObject): JsonObject {
+export function completeCliSettlementChannel(payload: JsonObject, workLane: JsonObject | null = null): JsonObject {
   const interaction = jsonObject(payload.interaction_contract);
   const cli = jsonObject(interaction?.cli_channel) ?? {};
-  const identity = jsonObject(jsonObject(cli.settlement_plan)?.identity);
+  const plan = jsonObject(cli.settlement_plan);
+  const identity = jsonObject(plan?.identity);
   if (payload.should_run !== true || payload.effective_action !== EffectiveAction.NORMAL_RUN
       || payload.normal_delivery_allowed !== true
       || jsonObject(interaction?.agent_channel)?.delivery_allowed !== true
-      || !identity || identity.goal_id !== payload.goal_id
+      || !plan || !identity || identity.goal_id !== payload.goal_id
       || identity.agent_id !== jsonObject(payload.agent_identity)?.agent_id) return cli;
 
   const receipt = jsonObject(payload.heartbeat_receipt);
   const preparation = jsonObject(cli.execution_preparation);
-  const todoId = jsonObject(payload.selected_todo)?.todo_id;
+  const todo = jsonObject(payload.selected_todo);
+  const todoId = todo?.todo_id;
   if ((Object.hasOwn(cli, "execution_preparation") && !preparation)
-      || cli.selection_required === true || cli.spend_after_validation !== true
+      || cli.selection_required === true
       || (preparation && (preparation.schema_version !== EXECUTION_PREPARATION_SCHEMA_VERSION
         || preparation.state !== "ready" || preparation.delivery_allowed !== true
         || preparation.todo_id !== identity.todo_id || preparation.agent_id !== identity.agent_id))
@@ -88,7 +89,25 @@ export function completeCliSettlementChannel(payload: JsonObject): JsonObject {
       || typeof todoId !== "string" || !todoId || todoId !== identity.todo_id
       || typeof identity.turn_instance_id !== "string" || receipt.turn_instance_id !== identity.turn_instance_id
       || !isDeepStrictEqual(identity, receipt.settlement_identity)) return cli;
-  return composedCliSettlementChannel(cli);
+  if (cli.spend_after_validation === true) return composedCliSettlementChannel(cli);
+
+  if (cli.spend_after_validation !== false || preparation?.handoff_mode !== "hard_lease"
+      || todo?.task_class !== "continuous_monitor" || workLane?.obligation !== "attempt_due_monitor"
+      || workLane.must_attempt_work !== true || workLane.selected_todo_id !== todoId
+      || plan.schema_version !== SETTLEMENT_PLAN_SCHEMA_VERSION || !Array.isArray(plan.ordered_steps)) return cli;
+  const writebacks = plan.ordered_steps.map(jsonObject).filter(step => step?.kind === "durable_writeback");
+  const [writeback] = writebacks;
+  if (writebacks.length !== 1 || writeback?.owner !== "agent" || typeof writeback.command_template !== "string") return cli;
+
+  // A failed observation uses the existing writeback, under the admitted lease.
+  // The normal Monitor poll still owns successful observations and no quota is due.
+  const fence = preparedLeaseArgs(preparation);
+  const fenced = (command: string) => command.endsWith(fence) ? command : command + fence;
+  const monitorWriteback = {...writeback, command_template: fenced(writeback.command_template),
+    ...(typeof writeback.semantic_closeout_command_template === "string"
+      ? {semantic_closeout_command_template: fenced(writeback.semantic_closeout_command_template)} : {})};
+  return {...cli, settlement_plan: {...plan,
+    ordered_steps: plan.ordered_steps.map(step => step === writeback ? monitorWriteback : step)}};
 }
 
 /** Current continuation commands share the complete source's composition.

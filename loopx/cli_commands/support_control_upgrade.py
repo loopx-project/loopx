@@ -11,15 +11,20 @@ import json
 import os
 from pathlib import Path
 import plistlib
+import re
+import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from typing import Any
 import uuid
 from collections.abc import Callable
+from http.client import HTTPException
 
 from ..desktop_installation import desktop_installation_status
 from ..self_update import UpdateAction, build_update_plan, collect_doctor
+from .update_artifact import read_update_bytes
 
 APP_IDENTIFIER = "io.loopx.control-plane"
 
@@ -305,6 +310,148 @@ def _upgrade_desktop(plan: dict[str, Any], timeout_seconds: int) -> dict[str, An
             shutil.rmtree(receipt.with_suffix(".prepared"), ignore_errors=True)
 
 
+def _is_full_git_sha(value: Any) -> bool:
+    return isinstance(value, str) and bool(re.fullmatch(r"[0-9a-f]{40}", value))
+
+
+def _workbench_ready(app_dir: Path) -> bool:
+    return (
+        (app_dir / "packages/daemon/package.json").is_file()
+        and (app_dir / "packages/daemon/dist/index.js").is_file()
+        and (app_dir / "packages/daemon/dist/workbench-lifecycle.js").is_file()
+        and (app_dir / "packages/web/dist/index.html").is_file()
+        and (app_dir / "node_modules").is_dir()
+    )
+
+
+def _workbench_home() -> Path:
+    configured = os.environ.get("LOOPX_WORKBENCH_HOME", "").strip()
+    if configured:
+        return Path(configured).expanduser()
+    return Path.home() / ".local/share/loopx-workbench"
+
+
+def _installed_release_root(payload: dict[str, Any]) -> Path | None:
+    release_id = payload.get("execution", {}).get("installed_runtime_identity", {}).get("release_id")
+    if isinstance(release_id, str) and release_id:
+        releases_dir = Path(
+            os.environ.get("LOOPX_RELEASES_DIR") or (Path.home() / ".local/share/loopx/releases")
+        ).expanduser()
+        candidate = releases_dir / release_id
+        if candidate.is_dir():
+            return candidate
+    return None
+
+
+def _sync_workbench_for_upgrade(
+    payload: dict[str, Any],
+    *,
+    timeout_seconds: int,
+    progress: Callable[[str], None] = lambda _stage: None,
+) -> dict[str, Any]:
+    """Ensure a built Workbench matches the upgraded CLI revision when Desktop App is present.
+
+    Prebuilt CLI runtime archives cannot run npm during CLI installation, while
+    LoopX Desktop defaults to Workbench. When the upgraded CLI release does not
+    already ship a built apps/workbench, install or update the standalone
+    Workbench checkout at the exact verified commit SHA (never an unpinned ref),
+    preserving any explicit LOOPX_WORKBENCH_DIR or uncommitted local edits.
+    """
+    explicit_dir = os.environ.get("LOOPX_WORKBENCH_DIR", "").strip()
+    if explicit_dir:
+        app_dir = Path(explicit_dir).expanduser()
+        return {
+            "ok": _workbench_ready(app_dir),
+            "status": "explicit_ready" if _workbench_ready(app_dir) else "explicit_unbuilt",
+            "workbench_dir": str(app_dir),
+            "changes_applied": False,
+        }
+    release_root = _installed_release_root(payload)
+    if release_root and _workbench_ready(release_root / "apps/workbench"):
+        return {
+            "ok": True,
+            "status": "bundled",
+            "workbench_dir": str(release_root / "apps/workbench"),
+            "changes_applied": False,
+        }
+    identity = payload.get("execution", {}).get("installed_runtime_identity", {})
+    revision = identity.get("source_revision")
+    if not _is_full_git_sha(revision):
+        return {
+            "ok": True,
+            "status": "skipped_no_source_revision",
+            "changes_applied": False,
+        }
+    home = _workbench_home()
+    app_dir = home / "apps/workbench"
+    if app_dir.is_dir() and (home / ".git").exists():
+        head = subprocess.run(
+            ["git", "-C", str(home), "rev-parse", "HEAD"],
+            capture_output=True, text=True, encoding="utf-8", timeout=15,
+        )
+        dirty = subprocess.run(
+            ["git", "-C", str(home), "status", "--porcelain"],
+            capture_output=True, text=True, encoding="utf-8", timeout=15,
+        )
+        if dirty.returncode == 0 and dirty.stdout.strip():
+            return {
+                "ok": _workbench_ready(app_dir),
+                "status": "preserved_local_edits",
+                "workbench_dir": str(app_dir),
+                "changes_applied": False,
+            }
+        if head.returncode == 0 and head.stdout.strip() == revision and _workbench_ready(app_dir):
+            return {
+                "ok": True,
+                "status": "current",
+                "revision": revision,
+                "workbench_dir": str(app_dir),
+                "changes_applied": False,
+            }
+    if not all(shutil.which(tool) for tool in ("git", "node", "npm")):
+        return {
+            "ok": False,
+            "status": "prerequisites_missing",
+            "changes_applied": False,
+            "reason": "git, node, and npm are required to install or update standalone Workbench",
+        }
+    repo = payload.get("source", {}).get("repo") or "loopx-project/loopx"
+    if not isinstance(repo, str) or not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo):
+        repo = "loopx-project/loopx"
+    installer_url = f"https://raw.githubusercontent.com/{repo}/{revision}/apps/workbench/install.sh"
+    progress("Installing or updating LoopX Workbench for Desktop App")
+    with tempfile.TemporaryDirectory(prefix="loopx-workbench-upgrade-") as tmp:
+        installer_path = Path(tmp) / "install.sh"
+        installer_path.write_bytes(read_update_bytes(installer_url, timeout=min(timeout_seconds, 30)))
+        env = {
+            **os.environ,
+            "LOOPX_WORKBENCH_HOME": str(home),
+            "LOOPX_WORKBENCH_REPO": f"https://github.com/{repo}.git",
+            "LOOPX_WORKBENCH_REF": revision,
+        }
+        result = subprocess.run(
+            ["bash", str(installer_path), "--no-service"],
+            env=env, capture_output=True, text=True, encoding="utf-8",
+            timeout=timeout_seconds,
+        )
+    if result.returncode != 0 or not _workbench_ready(app_dir):
+        return {
+            "ok": False,
+            "status": "failed",
+            "revision": revision,
+            "workbench_dir": str(app_dir),
+            "changes_applied": False,
+            "returncode": result.returncode,
+        }
+    return {
+        "ok": True,
+        "status": "updated",
+        "revision": revision,
+        "workbench_dir": str(app_dir),
+        "changes_applied": True,
+    }
+
+
 def finish_upgrade(
     payload: dict[str, Any],
     *,
@@ -344,6 +491,18 @@ def finish_upgrade(
         }
         return payload
     try:
+        workbench = _sync_workbench_for_upgrade(
+            payload, timeout_seconds=timeout_seconds, progress=progress
+        )
+    except (OSError, ValueError, HTTPException, subprocess.SubprocessError) as error:
+        workbench = {
+            "ok": False,
+            "status": "failed",
+            "changes_applied": False,
+            "reason": type(error).__name__,
+        }
+    payload["workbench_upgrade"] = workbench
+    try:
         progress(
             "Preparing App update before restart; then verifying native service readiness"
         )
@@ -357,7 +516,7 @@ def finish_upgrade(
         }
     payload["desktop_upgrade"] = desktop
     payload["changes_applied"] = bool(
-        payload.get("changes_applied") or desktop.get("changes_applied")
+        payload.get("changes_applied") or workbench.get("changes_applied") or desktop.get("changes_applied")
     )
     payload["upgrade_complete"] = (
         payload.get("upgrade_complete", payload.get("ok")) and desktop["ok"]

@@ -186,11 +186,9 @@ test('StewardConversation renders inline cards, separated status dock pills, and
     const folds = renderer!.root.findAllByProps({ className: 'steward-bg-fold' });
     assert.equal(folds.length, 1);
 
-    // Steward chat renders at most 2 quiet board-entry pills (Needs you + In progress) and no 6-pill dock / floating tray.
-    const quietBar = renderer!.root.findByProps({ 'data-testid': 'steward-quiet-bar' });
-    assert.equal(quietBar.findAllByType('button').length, 2);
-    assert.equal(renderer!.root.findByProps({ 'data-steward-quiet-pill': 'needs_you' }).props['data-steward-quiet-count'], 4);
-    assert.equal(renderer!.root.findByProps({ 'data-steward-quiet-pill': 'in_progress' }).props['data-steward-quiet-count'], 2);
+    // Steward chat omits duplicate bottom status pills (topbar Matters entry owns StewardBoard) and keeps no 6-pill dock / floating tray.
+    assert.equal(renderer!.root.findAllByProps({ 'data-testid': 'steward-quiet-bar' }).length, 0);
+    assert.equal(renderer!.root.findAllByProps({ 'data-steward-quiet-pill': 'needs_you' }).length, 0);
     assert.equal(renderer!.root.findAllByProps({ 'data-dock-pill': 'reviewing' }).length, 0);
     assert.equal(renderer!.root.findAllByProps({ 'data-dock-pill': 'concerns' }).length, 0);
 
@@ -367,11 +365,11 @@ test('StewardConversation renders Slice 3 supervision cards (free_text_question,
       await tick();
     });
 
-    // Cross-thread Slice 3 supervision cards stay consolidated in the StewardBoard instead of duplicating in-stream.
+    // Cross-thread Slice 3 supervision cards stay consolidated in the StewardBoard instead of duplicating in-stream or adding bottom status bars.
     assert.equal(renderer!.root.findAllByProps({ 'data-card-kind': 'free_text_question' }).length, 0);
     assert.equal(renderer!.root.findAllByProps({ 'data-card-kind': 'supervision_alert' }).length, 0);
     assert.equal(renderer!.root.findAllByProps({ 'data-card-kind': 'review_escalated' }).length, 0);
-    assert.equal(renderer!.root.findByProps({ 'data-steward-quiet-pill': 'needs_you' }).props['data-steward-quiet-count'], 3);
+    assert.equal(renderer!.root.findAllByProps({ 'data-testid': 'steward-quiet-bar' }).length, 0);
 
     const boardModel = buildStewardBoardModel({ surface });
     let boardRenderer: ReactTestRenderer | undefined;
@@ -538,9 +536,9 @@ test('StewardConversation consolidates cross-Goal core_action_proposal cards int
       await tick();
     });
 
-    // Quiet status pill reflects total pending Core Action count (2) in needsYou.
-    const needsPill = renderer!.root.findByProps({ 'data-steward-quiet-pill': 'needs_you' });
-    assert.equal(needsPill.props['data-steward-quiet-count'], 2);
+    // Topbar Matters entry owns the authoritative count (2); no duplicate bottom quiet bar above composer.
+    assert.equal(renderer!.root.findAllByProps({ 'data-testid': 'steward-quiet-bar' }).length, 0);
+    assert.equal(buildStewardBoardModel({ surface }).topbarBadge?.count, 2);
 
     // ONLY the session-bound proposal renders in the chat stream;
     // the cross-Goal/historical proposal stays out of the chat stream.
@@ -1334,7 +1332,7 @@ test('EscalationApprovalCard renders cross-dir/permission metadata, full-path & 
   const expiresAt = '2026-12-08T09:30:00Z';
 
   // Pure helper checks
-  assert.equal(formatEscalationPermissionMode('full_access'), '完全访问权限');
+  assert.equal(formatEscalationPermissionMode('full_access'), '完全访问（无沙盒）');
   assert.equal(formatEscalationPermissionMode('auto_edit'), '帮我批准');
   assert.equal(formatEscalationPermissionMode('read_only'), '只读');
   assert.deepEqual(formatEscalationExpiry(expiresAt, nowMs), { text: '30 分钟内有效', expired: false });
@@ -1448,7 +1446,7 @@ test('EscalationApprovalCard renders cross-dir/permission metadata, full-path & 
     assert.match(defaultText, /30 分钟内有效/);
     assert.match(defaultText, /ops\/service/);
     assert.match(defaultText, /workspaces\/goal-alpha/);
-    assert.match(defaultText, /完全访问权限/);
+    assert.match(defaultText, /完全访问（无沙盒）/);
     assert.doesNotMatch(defaultText, /\bfull_access\b/, 'never expose raw permission enum');
     assert.match(defaultText, /将重启 :18980 并暂断活跃会话/);
     assert.equal(cardNode.findAllByProps({ 'data-escalation-full-path': 'true' }).length, 0, 'full path collapsed by default');
@@ -1822,5 +1820,119 @@ test('escalation_approval works in both StewardConversation and MainConversation
     });
     globalThis.fetch = originalFetch;
     if (oldLocation) Object.defineProperty(globalThis, 'location', oldLocation);
+  }
+});
+
+test('StewardInlineCards renders 1-click relogin for auth_expired alerts (terminal & wizard) and resumes auth fence on completion', async () => {
+  const terminalCalls: string[] = [];
+  const dismissCalls: Array<{ threadId: string; opts?: { resumeAuthFence?: boolean } }> = [];
+  const wizardCalls: string[] = [];
+  let changed = 0;
+
+  const fakeApi = {
+    loginAgentTerminal: async (agentId: string) => {
+      terminalCalls.push(agentId);
+      return { terminalId: 'term-relogin-1' };
+    },
+    startAgentLogin: async (agentId: string) => {
+      wizardCalls.push(agentId);
+      return { id: 'login-1', status: 'waiting', url: 'https://example.test/oauth' };
+    },
+    agentLogin: async () => ({ id: 'login-1', status: 'success' }),
+    stewardDismissAlert: async (threadId: string, opts?: { resumeAuthFence?: boolean }) => {
+      dismissCalls.push({ threadId, opts });
+      return { threadId, dismissed: true, resumedLoopScopeKey: 'goal:test' };
+    },
+  } as unknown as Api;
+
+  let renderer: ReactTestRenderer | undefined;
+  try {
+    await act(async () => {
+      renderer = create(
+        createElement(StewardInlineCards, {
+          api: fakeApi,
+          onChanged: () => {
+            changed += 1;
+          },
+          cards: [
+            {
+              id: 'alert:th-pi:t1',
+              kind: 'supervision_alert',
+              alertKind: 'auth_expired',
+              threadId: 'th-pi',
+              threadTitle: 'Bench Pi',
+              turnId: 't1',
+              summary: '账号登录或 OAuth 授权已失效，已暂停自动续跑与督办，请重新登录后恢复',
+              detail: 'OAuth token expired (7-day limit)',
+              retryCount: 0,
+              detectedAt: '2026-12-11T12:00:00Z',
+              agentId: 'pi',
+              agentLabel: 'pi',
+              reloginMode: 'terminal',
+            },
+          ],
+        }),
+      );
+      await tick();
+    });
+
+    const card = renderer!.root.findByProps({ 'data-alert-kind': 'auth_expired' });
+    assert.match(textOf(card), /认证已失效/);
+
+    // 1. Click 1-click relogin -> launches terminal login without prematurely dismissing alert.
+    await act(async () => {
+      card.findByProps({ 'data-testid': 'supervision-alert-relogin-btn' }).props.onClick();
+      await tick();
+    });
+    assert.deepEqual(terminalCalls, ['pi']);
+    assert.equal(dismissCalls.length, 0);
+    assert.ok(card.findByProps({ 'data-testid': 'supervision-alert-relogin-terminal-hint' }));
+
+    // 2. Click "已完成登录并恢复督办" -> dismisses alert with resumeAuthFence=true.
+    await act(async () => {
+      card.findByProps({ 'data-testid': 'supervision-alert-relogin-resume-btn' }).props.onClick();
+      await tick();
+    });
+    assert.deepEqual(dismissCalls, [{ threadId: 'th-pi', opts: { resumeAuthFence: true } }]);
+    assert.equal(changed, 1);
+
+    // 3. Wizard relogin mode starts inline AgentLoginPanel via api.startAgentLogin.
+    await act(async () => {
+      renderer!.update(
+        createElement(StewardInlineCards, {
+          api: fakeApi,
+          onChanged: () => {
+            changed += 1;
+          },
+          cards: [
+            {
+              id: 'alert:th-claude:t2',
+              kind: 'supervision_alert',
+              alertKind: 'auth_expired',
+              threadId: 'th-claude',
+              threadTitle: 'Claude Worker',
+              turnId: 't2',
+              summary: '账号登录或 OAuth 授权已失效',
+              detail: 'invalid_grant',
+              retryCount: 0,
+              detectedAt: '2026-12-11T12:05:00Z',
+              agentId: 'claude',
+              agentLabel: 'Claude',
+              reloginMode: 'wizard',
+            },
+          ],
+        }),
+      );
+      await tick();
+    });
+    const wizCard = renderer!.root.findByProps({ 'data-alert-kind': 'auth_expired' });
+    await act(async () => {
+      wizCard.findByProps({ 'data-testid': 'supervision-alert-relogin-btn' }).props.onClick();
+      await tick();
+      await tick();
+    });
+    assert.deepEqual(wizardCalls, ['claude']);
+  } finally {
+    await act(async () => renderer?.unmount());
   }
 });

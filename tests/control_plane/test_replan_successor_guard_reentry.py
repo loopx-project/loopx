@@ -311,6 +311,76 @@ def test_original_vision_review_accepts_bound_successor_after_frontier_changes(
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_receipt_bound_successor_does_not_probe_indexed_artifacts(
+    tmp_path, monkeypatch, capsys, provider,
+):
+    from loopx.cli import main
+    from loopx.control_plane.work_items.autonomous_replan_ack import load_receipt_replan_ack_candidates
+    from loopx.history import load_index_snapshot
+
+    call, runtime, index = _fixture(tmp_path, monkeypatch, provider, later_vision=True, future_monitor=False)
+    identity = _guard(call)["heartbeat_receipt"]["settlement_identity"]
+    call("todo", "add", "--goal-id", GOAL, "--role", "agent", "--claimed-by", AGENT,
+         "--text", "Advance another available source", "--task-class", "advancement_task",
+         "--action-kind", "validate", "--target-key", "another-source")
+
+    # These observation-only paths are intentionally absent. Keep the original
+    # decision history and receipt while making an artifact sweep detectable.
+    rows = [json.loads(line) for line in index.read_text().splitlines()]
+    artifacts = set()
+    for position, row in enumerate(rows):
+        for field, extension in (("json_path", ".json"), ("markdown_path", ".md")):
+            artifact = tmp_path / f"unavailable-{position}{extension}"
+            artifacts.add(str(artifact))
+            row[field] = str(artifact)
+    index.write_text("".join(json.dumps(row) + "\n" for row in rows))
+    observed = set()
+    real_stat = os.stat
+
+    def observe(path, **kwargs):
+        if isinstance(path, (str, Path)) and os.fspath(path) in artifacts:
+            observed.add(os.fspath(path))
+        return real_stat(path, **kwargs)
+
+    args = [
+        "--registry", str(tmp_path / "registry.json"), "--runtime-root", str(runtime),
+        "--format", "json", "todo", "add", "--goal-id", GOAL, "--role", "agent",
+        "--claimed-by", AGENT, "--text", "Verify an independent artifact",
+        "--task-class", "advancement_task", "--action-kind", "verify",
+        "--target-key", "independent-artifact", "--operation-id", "artifact-successor",
+        "--replan-obligation-id", identity["replan_obligation_id"], "--turn-instance-id", TURN,
+    ]
+    receipt_args = ("todo", "receipt", "--goal-id", GOAL, "--operation-id", "artifact-successor")
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "stat", observe)
+        assert main([*args, "--dry-run"]) == 0
+        assert json.loads(capsys.readouterr().out)["dry_run"] is True
+        assert call(*receipt_args)["status"] == "missing"
+        assert main(args) == 0
+        accepted = json.loads(capsys.readouterr().out)
+        assert accepted["settlement_identity"] == identity
+        assert accepted["replan_transition"]["outcome"] == "new_runnable_successor"
+        original_receipt = call(*receipt_args)
+        assert original_receipt["status"] == "found"
+        assert main(args) == 1
+        assert "no open replan obligation" in json.loads(capsys.readouterr().out)["error"]
+        assert call(*receipt_args)["receipts"] == original_receipt["receipts"]
+        assert not observed
+
+        assert load_receipt_replan_ack_candidates(
+            runtime, goal_id=GOAL, agent_id=AGENT, obligation_id=identity["replan_obligation_id"],
+        ) == []
+        assert not observed
+
+        displayed = load_index_snapshot(index).records
+        assert displayed and all(not row["json_exists"] and not row["markdown_exists"] for row in displayed)
+        assert observed == artifacts
+
+    saved = call("todo", "list", "--goal-id", GOAL, "--todo-id", accepted["todo_id"])
+    assert saved["todo"]["replan_obligation_id"] == identity["replan_obligation_id"]
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
 def test_projected_successor_closeout_guard_executes_original_turn(tmp_path, monkeypatch, provider):
     from loopx.command_invocation import loopx_cli_route
     from loopx.control_plane.scheduler.execution_context import scheduler_execution_context_for_runtime_profile

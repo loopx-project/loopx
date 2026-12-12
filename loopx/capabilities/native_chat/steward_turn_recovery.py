@@ -719,9 +719,18 @@ def settle_stopped_report_candidate(
     if request.get("validation_command") is not None:
         argv += ["--validation-command-json", json.dumps(request["validation_command"])]
     args = _build_selected_parser("turn").parse_args(argv)
-    args.host, args.session_scope = "codex-app-server", "agent"
+    args.host, args.session_scope = str(request.get("host") or "codex-app-server"), "agent"
+    if args.host == "oar":
+        args.oar_runtime = "antigravity"
     result: dict[str, object] = {}
     host_runner = host._build_replay_runner(normalize_report_candidate(raw_candidate))
+    from ...cli_commands.lark_inbox import build_lark_operator_inbox_urgency_projector
+
+    report_inbox_projector = build_lark_operator_inbox_urgency_projector(
+        runtime_root_arg=root,
+        allowed_reply_routes=(),
+        defer_material_review_preemption=True,
+    )
     with host._task_execution_lease(request, str(original["turn_id"]), recovery=True) as lease:
         handle_turn_command(
             args,
@@ -737,6 +746,7 @@ def settle_stopped_report_candidate(
             },
             native_task_validator=host._report_validator(request),
             native_completion_lease_resolver=lambda: host._task_lease_proof(request, lease),
+            native_operator_inbox_urgency_projector=report_inbox_projector,
         )
     return result
 
@@ -874,8 +884,17 @@ def recover_report_settlement(
                 "--execute",
             ]
         )
-        args.host, args.session_scope = "codex-app-server", "agent"
+        args.host, args.session_scope = str(request.get("host") or "codex-app-server"), "agent"
+        if args.host == "oar":
+            args.oar_runtime = "antigravity"
         result: dict[str, object] = {}
+        from ...cli_commands.lark_inbox import build_lark_operator_inbox_urgency_projector
+
+        report_inbox_projector = build_lark_operator_inbox_urgency_projector(
+            runtime_root_arg=root,
+            allowed_reply_routes=(),
+            defer_material_review_preemption=True,
+        )
         with (
             host._task_execution_lease(request, original_turn_id, recovery=True)
             if todo.get("status") == "open"
@@ -897,6 +916,7 @@ def recover_report_settlement(
                 native_completion_lease_resolver=(
                     (lambda: host._task_lease_proof(request, lease)) if lease else None
                 ),
+                native_operator_inbox_urgency_projector=report_inbox_projector,
             )
         # Retain the historical outer failure. The actual native owner
         # supplies the new event; no status or publication proof is forged.

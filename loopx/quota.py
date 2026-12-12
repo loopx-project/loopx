@@ -86,8 +86,8 @@ _PUBLIC_COMPAT_REEXPORTS = {
     "render_quota_scheduler_ack_markdown": "loopx.presentation.renderers.quota_markdown",
     "render_quota_should_run_markdown": "loopx.presentation.renderers.quota_markdown",
     "quota_slot_contribution": "loopx.control_plane.quota.ledger_readback",
-    "build_quota_slot_void_event": "loopx.control_plane.quota.void_commit",
-    "record_quota_slot_void_from_preview": "loopx.control_plane.quota.void_commit",
+    "build_quota_slot_void_event": "loopx.control_plane.quota.slot_accounting",
+    "record_quota_slot_void_from_preview": "loopx.control_plane.quota.slot_accounting",
     "render_quota_slot_preview_markdown": "loopx.presentation.renderers.quota_event_markdown",
 }
 _LAZY_PUBLIC_COMPAT_REEXPORTS = frozenset({
@@ -1122,7 +1122,7 @@ def build_quota_slot_void_preview(
     agent_id: str | None = None,
     operator_inbox_urgency_projector: Callable[..., dict[str, object]] | None = None,
 ) -> dict[str, object]:
-    from .control_plane.quota.void_commit import (
+    from .control_plane.quota.slot_accounting import (
         build_quota_slot_void_preview_for_decision,
         normalize_quota_void_goal_id as _normalize_quota_void_goal_id,
     )
@@ -1150,7 +1150,7 @@ def void_quota_slot(
     registry_path: Path | None = None,
     goal_ref: Mapping[str, object] | None = None,
 ) -> dict[str, object]:
-    from .control_plane.quota.void_commit import (
+    from .control_plane.quota.slot_accounting import (
         commit_quota_slot_void,
         normalize_quota_void_goal_id as _normalize_quota_void_goal_id,
     )

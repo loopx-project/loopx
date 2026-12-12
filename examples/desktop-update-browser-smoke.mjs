@@ -510,6 +510,16 @@ try {
   assert.equal(await page.locator("#repair").isEnabled(), false, "boot fallback must match the disabled repair control");
   nativeRuntimeSelection = undefined;
 
+  nativeState = { phase: "service_error", details: { code: "service_runtime_alignment_unavailable", show_runtime_recovery: true } };
+  nativeRuntimeSelection = { explicit: true, remembered: true };
+  await page.getByText(/请检查 LOOPX_BIN/).waitFor();
+  assert.equal(await page.locator("#forget-selection").isVisible(), false);
+  nativeRuntimeSelection = { explicit: false, remembered: true };
+  await page.getByRole("button", { name: "使用默认运行时" }).click();
+  await page.waitForFunction(() => document.querySelector("#forget-selection").hidden);
+  assert.equal(calls.at(-1).args.action, "forget_runtime_selection");
+  nativeRuntimeSelection = undefined;
+
   // A snapshot stuck in a terminal phase must turn the main status line into
   // its error projection (fresh Mac without Python 3.11+: installer exit 2),
   // not the pre-fix permanent loading shape. The projection is derived by the

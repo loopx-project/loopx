@@ -12,6 +12,12 @@ from typing import Literal, NoReturn, Protocol, overload
 from ...chat_store import ChatSessionStore, _atomic_write_json
 from ...control_plane.runtime.time import timestamp_age_at_least
 from ...control_plane.turn_driver.transaction import LOOPX_TURN_EXECUTION_SCHEMA_VERSION
+from .steward_followup_reconcile import (
+    TURN_DELIVERY_EFFECT_FIELDS as _TURN_DELIVERY_EFFECT_FIELDS,
+    has_no_turn_delivery_effects as _has_no_turn_delivery_effects,
+    has_steward_delivery_output as _has_steward_delivery_output,
+    is_reconciled_zero_write_terminal_followup_turn as _is_reconciled_zero_write_terminal_followup_turn,
+)
 from .steward_monitor_scope import (
     _MONITOR_TARGET_KEY_RE as _MONITOR_TARGET_KEY_RE,
     normalize_steward_monitor_scope as normalize_steward_monitor_scope,
@@ -439,7 +445,6 @@ _PRE_EXECUTION_STEWARD_LEASE_ERROR_PREFIXES = (
     "the native steward operation was not committed: todo_lease_conflict:",
     "the native steward operation was not committed: version_mismatch:",
 )
-_TURN_DELIVERY_EFFECT_FIELDS = ("state_written", "quota_spent", "scheduler_acknowledged")
 
 
 def _past_precommit_cooldown(turn: Mapping[str, object], now: float | None) -> bool:
@@ -454,15 +459,27 @@ def _zero_write_advancement_response(
 ) -> Mapping[str, object] | None:
     """Return native_loopx payload only when a completed Turn wrote zero Steward outputs and passed cooldown."""
     resp = turn.get("response")
-    if turn.get("status") != "completed" or not isinstance(resp, Mapping):
-        return None
-    if resp.get("steward_owner_report_queued") or resp.get("context_handoff") or resp.get("steward_user_action_receipts"):
+    if turn.get("status") != "completed" or not isinstance(resp, Mapping) or _has_steward_delivery_output(turn):
         return None
     nl = resp.get("native_loopx")
     if not isinstance(nl, Mapping) or nl.get("ok") is not False:
         return None
     version = nl.get("schema_version", LOOPX_TURN_EXECUTION_SCHEMA_VERSION)
     return nl if version == LOOPX_TURN_EXECUTION_SCHEMA_VERSION and _past_precommit_cooldown(turn, now) else None
+
+
+def _is_zero_write_wait_advancement_turn(
+    turn: Mapping[str, object], *, now: float | None = None,
+) -> bool:
+    """Return True when a completed follow-up Turn returned result_kind='wait' with zero writes."""
+    resp = turn.get("response")
+    nl = resp.get("native_loopx") if turn.get("status") == "completed" and isinstance(resp, Mapping) and not _has_steward_delivery_output(turn) else None
+    effects = nl.get("effects") if isinstance(nl, Mapping) else None
+    return (
+        isinstance(nl, Mapping) and nl.get("schema_version", LOOPX_TURN_EXECUTION_SCHEMA_VERSION) == LOOPX_TURN_EXECUTION_SCHEMA_VERSION
+        and _past_precommit_cooldown(turn, now) and nl.get("ok") is True and nl.get("status") == "stopped"
+        and nl.get("result_kind") == "wait" and isinstance(effects, Mapping) and _has_no_turn_delivery_effects(effects)
+    )
 
 
 def _is_zero_effect_pre_model_runtime_error_turn(turn: Mapping[str, object]) -> bool:
@@ -475,10 +492,8 @@ def _is_zero_effect_pre_model_runtime_error_turn(turn: Mapping[str, object]) -> 
     return err.startswith(_PRE_EXECUTION_STEWARD_LEASE_ERROR_PREFIXES)
 
 
-def _is_zero_effect_pre_dispatch_failed_advancement_turn(
-    turn: Mapping[str, object], *, now: float | None = None,
-) -> bool:
-    """Allow bounded retry only for outer Chat/Steward preparation failures before model launch."""
+def _is_zero_effect_pre_dispatch_failed_turn(turn: Mapping[str, object]) -> bool:
+    """Return True for outer Chat/Steward preparation failures before model launch."""
     if (
         turn.get("status") != "failed"
         or turn.get("origin") != "native_loopx"
@@ -486,12 +501,18 @@ def _is_zero_effect_pre_dispatch_failed_advancement_turn(
         or turn.get("response") is not None
         or turn.get("upstream_turn_id") is not None
         or turn.get("delta_count") != 0
-        or not _past_precommit_cooldown(turn, now)
     ):
         return False
     if turn.get("error_code") in _PRE_DISPATCH_ADVANCEMENT_ERROR_CODES:
         return turn.get("first_event_at") is None
     return _is_zero_effect_pre_model_runtime_error_turn(turn)
+
+
+def _is_zero_effect_pre_dispatch_failed_advancement_turn(
+    turn: Mapping[str, object], *, now: float | None = None,
+) -> bool:
+    """Allow bounded retry only for outer Chat/Steward preparation failures before model launch."""
+    return _is_zero_effect_pre_dispatch_failed_turn(turn) and _past_precommit_cooldown(turn, now)
 
 
 def _is_precommit_retryable_advancement_turn(
@@ -524,10 +545,6 @@ def _is_precommit_retryable_advancement_turn(
     # Unversioned Chat records may only carry a writeback refusal or partial effects.
     historical_refusal = eligibility.get("writeback") is False or recorded_effects.get("state_written") is False
     return historical_refusal and not any(recorded_effects.get(key) is True for key in _TURN_DELIVERY_EFFECT_FIELDS)
-
-
-def _has_no_turn_delivery_effects(effects: Mapping[str, object]) -> bool:
-    return all(effects.get(key) is False for key in _TURN_DELIVERY_EFFECT_FIELDS)
 
 
 def _is_zero_effect_selection_deferred_advancement_turn(
@@ -616,52 +633,65 @@ def resolve_advancement_turn_id(
     )
 
 
-def is_exhausted_zero_write_followup_todo(
-    store: StewardSessionStoreProtocol,
-    actor: Mapping[str, object],
-    todo: Mapping[str, object],
-    *,
-    now: float | None = None,
-) -> bool:
-    """Return True when an open monitor follow-up exhausted its per-revision retries with zero writes."""
+_FOLLOWUP_ATTEMPT_SUFFIXES = (
+    "",
+    ADVANCEMENT_ADMISSION_RETRY_SUFFIX,
+    ADVANCEMENT_PRECOMMIT_RETRY_SUFFIX,
+    ADVANCEMENT_ADMISSION_RETRY_SUFFIX + ADVANCEMENT_PRECOMMIT_RETRY_SUFFIX,
+    ADVANCEMENT_PRECOMMIT_RETRY_SUFFIX + ADVANCEMENT_ADMISSION_RETRY_SUFFIX,
+)
+
+
+def _open_monitor_followup_attempts(
+    store: StewardSessionStoreProtocol, actor: Mapping[str, object], todo: Mapping[str, object], *, now: float | None = None,
+) -> list[tuple[str, Mapping[str, object]]] | None:
     from .steward_turn import native_steward_client_id
 
-    if (
-        todo.get("status") != "open"
-        or todo.get("task_class") != "advancement_task"
-        or not str(todo.get("target_key") or "").startswith(FOLLOWUP_TARGET_PREFIX)
-    ):
-        return False
+    if todo.get("status") != "open" or todo.get("task_class") != "advancement_task" or not str(todo.get("target_key") or "").startswith(FOLLOWUP_TARGET_PREFIX):
+        return None
     cache: dict[str, Mapping[str, object] | None] = {}
-    if (
-        _resolve_advancement_turn_id_with_cache(
-            store, actor, todo, now=now, cache=cache
-        )
-        is not None
-    ):
-        return False
+    if _resolve_advancement_turn_id_with_cache(store, actor, todo, now=now, cache=cache) is not None:
+        return None
     base = advancement_turn_id(todo)
-    suffixes = (
-        "",
-        ADVANCEMENT_ADMISSION_RETRY_SUFFIX,
-        ADVANCEMENT_PRECOMMIT_RETRY_SUFFIX,
-        ADVANCEMENT_ADMISSION_RETRY_SUFFIX + ADVANCEMENT_PRECOMMIT_RETRY_SUFFIX,
-        ADVANCEMENT_PRECOMMIT_RETRY_SUFFIX + ADVANCEMENT_ADMISSION_RETRY_SUFFIX,
-    )
-    found_any = False
-    for suffix in suffixes:
-        turn = _cached_turn_lookup(
-            store, actor, base + suffix, cache, native_steward_client_id
+    attempts = [(base + s, t) for s in _FOLLOWUP_ATTEMPT_SUFFIXES if (t := _cached_turn_lookup(store, actor, base + s, cache, native_steward_client_id)) is not None]
+    return attempts or None
+
+
+def is_exhausted_zero_write_followup_todo(
+    store: StewardSessionStoreProtocol, actor: Mapping[str, object], todo: Mapping[str, object], *,
+    now: float | None = None, runtime_root: Path | None = None,
+) -> bool:
+    """Return True when an open monitor follow-up exhausted its per-revision retries with reconciled zero writes."""
+    attempts = _open_monitor_followup_attempts(store, actor, todo, now=now)
+    return attempts is not None and all(
+        (
+            _is_precommit_retryable_advancement_turn(t, now=now)
+            or _is_zero_effect_selection_deferred_advancement_turn(t, now=now)
+            or _is_zero_write_wait_advancement_turn(t, now=now)
         )
-        if turn is None:
-            continue
-        found_any = True
-        if not (
-            _is_precommit_retryable_advancement_turn(turn, now=now)
-            or _is_zero_effect_selection_deferred_advancement_turn(turn, now=now)
-        ):
-            return False
-    return found_any
+        and _is_reconciled_zero_write_terminal_followup_turn(
+            store, actor, attempt_id, t,
+            pre_dispatch_zero_write=_is_zero_effect_pre_dispatch_failed_turn(t),
+            runtime_root=runtime_root,
+        )
+        for attempt_id, t in attempts
+    )
+
+
+def is_terminal_rearmable_followup_todo(
+    store: StewardSessionStoreProtocol, actor: Mapping[str, object], todo: Mapping[str, object], *,
+    now: float | None = None, runtime_root: Path | None = None,
+) -> bool:
+    """Return True when an open follow-up has only reconciled terminal zero-write prior turns."""
+    attempts = _open_monitor_followup_attempts(store, actor, todo, now=now)
+    return attempts is not None and all(
+        _is_reconciled_zero_write_terminal_followup_turn(
+            store, actor, attempt_id, turn,
+            pre_dispatch_zero_write=_is_zero_effect_pre_dispatch_failed_turn(turn),
+            runtime_root=runtime_root,
+        )
+        for attempt_id, turn in attempts
+    )
 
 
 def steward_monitor_snapshot_path(

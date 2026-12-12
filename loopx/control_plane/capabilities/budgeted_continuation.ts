@@ -253,6 +253,8 @@ export function evaluateBudgetedContinuationPlan(params: JsonObject): BudgetedCo
 
   const confirmationMinutes = (route: NormalizedRouteInput, readyAt: number) =>
     route.requires_authoritative_eval ? Math.max(0, cooldown - readyAt) + evalDuration : 0;
+  const baselineTokens = baselineInput.expected_tokens;
+  const baselineConfirmationTokens = baselineInput.requires_authoritative_eval ? evalTokens : 0;
 
   const evaluateOne = (
     route: NormalizedRouteInput, safeGain: number | null, baselineFeasible = false,
@@ -300,8 +302,15 @@ export function evaluateBudgetedContinuationPlan(params: JsonObject): BudgetedCo
     const feasible = feasibilityStatus === "feasible" || feasibilityStatus === "feasible_with_unknown_bounds";
     const fallbackReadyAt = inFlight + route.probe_minutes + baselineInput.probe_minutes + baselineInput.implementation_minutes;
     const fallbackFinishesAt = fallbackReadyAt + confirmationMinutes(baselineInput, fallbackReadyAt);
+    // The route's non-confirmation token estimate bounds its probe component
+    // when the input combines probe and implementation costs.
+    const fallbackTokensFit = tokenBudget === null || (
+      route.expected_tokens !== null && baselineTokens !== null
+      && baselineConfirmationTokens !== null
+      && route.expected_tokens + baselineTokens + baselineConfirmationTokens <= tokenBudget
+    );
     const reversibleProbe = route.probe_minutes > 0 && feasible && baselineFeasible
-      && round6(fallbackFinishesAt) <= wallMinutes;
+      && round6(fallbackFinishesAt) <= wallMinutes && fallbackTokensFit;
 
     const dominated = feasible && safeGain !== null && route.expected_gain_max !== null
       && route.expected_gain_max <= safeGain;

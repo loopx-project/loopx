@@ -14,6 +14,61 @@ const flush = async () => { for (let i = 0; i < 6; i++) await tick(); };
 
 const SHA = 'c'.repeat(64);
 
+test('GoalReports uses the current feedback route to show availability', async () => {
+  const saved = globalThis.fetch;
+  const sessionId = 'd'.repeat(32);
+  const variants = [
+    { name: 'Managed', source: null, route: { kind: 'managed', session_id: sessionId }, unavailable: false, canSend: false },
+    { name: 'Unavailable', source: sessionId, route: null, unavailable: true, canSend: false },
+    { name: 'Steward', source: null, route: { kind: 'bound', session_id: sessionId, binding_id: 'b'.repeat(24) }, unavailable: false, canSend: true },
+    { name: 'Historical', source: sessionId, route: undefined, unavailable: false, canSend: false },
+    { name: 'Invalid', source: null, route: { kind: 'managed', session_id: 'invalid' }, unavailable: true, canSend: false },
+  ];
+  const rows = variants.map(({ name }) => ({
+    todo_id: `todo_${name.toLowerCase()}`, bundle_sha256: SHA, title: name, status: 'open',
+  }));
+  let renderer: ReactTestRenderer | undefined;
+  globalThis.fetch = async (input, init) => {
+    assert.equal(init?.method ?? 'GET', 'GET');
+    const path = new URL(String(input), 'http://localhost').pathname;
+    if (path === '/api/loopx/api/chat/report-reviews') {
+      return Response.json({ ok: true, items: rows, total: rows.length, next_cursor: null });
+    }
+    const index = rows.findIndex(row => path.endsWith(`/${row.todo_id}`));
+    assert.notEqual(index, -1, path);
+    const { source, route } = variants[index];
+    return Response.json({
+      ok: true, goal_id: 'g', review: rows[index], source_session_id: source, feedback_route: route,
+      artifacts: [{ artifact_id: 'md', renderer_id: 'markdown_v0', renderer_kind: 'markdown', content: '# Report' }],
+    });
+  };
+  try {
+    await act(async () => {
+      renderer = create(React.createElement(GoalReports, { token: 'tok', goalId: 'g', readOnly: true }));
+      await flush();
+    });
+    for (const [index, { name, unavailable, canSend }] of variants.entries()) {
+      await act(async () => {
+        renderer!.root.findByProps({ 'data-report-row': rows[index].todo_id }).props.onClick();
+        await flush();
+      });
+      const warnings = renderer!.root.findAll(n =>
+        n.type === 'p' && n.children.includes(t('loopx.reports.feedbackRouteUnavailable')));
+      const sendButtons = renderer!.root.findAll(n =>
+        n.type === 'button' && n.children.includes(t('loopx.reports.sendStewardFeedback')));
+      assert.equal(warnings.length, unavailable ? 1 : 0, name);
+      assert.equal(sendButtons.length, canSend ? 1 : 0, name);
+      await act(async () => {
+        renderer!.root.findAll(n => n.type === 'button' && n.children.includes(t('loopx.reports.back')))[0].props.onClick();
+        await flush();
+      });
+    }
+  } finally {
+    await act(async () => renderer?.unmount());
+    globalThis.fetch = saved;
+  }
+});
+
 test('GoalReports viewing stays strictly passive, falls back to Markdown on 503, and requires explicit confirmation for reject & accept', async () => {
   const saved = globalThis.fetch;
   let renderer: ReactTestRenderer | undefined;
@@ -307,4 +362,75 @@ test('GoalReports isolates revision feedback drafts across reports A and B', asy
     await act(async () => renderer?.unmount());
     globalThis.fetch = saved;
   }
+});
+
+test('linked report errors retain the exact target through retry and never substitute the list', async () => {
+  const saved = globalThis.fetch;
+  let renderer: ReactTestRenderer | undefined;
+  let mode: 'missing' | 'failure' | 'available' = 'missing';
+  const reads: string[] = [];
+  const target = { todo_id: 'todo_older', bundle_sha256: SHA, title: 'Older exact edition', status: 'open' };
+  globalThis.fetch = async (input, init) => {
+    assert.equal(init?.method ?? 'GET', 'GET');
+    const url = String(input); reads.push(url);
+    if (mode === 'failure') return Response.json({ error: 'Temporary unavailable' }, { status: 503 });
+    if (url.includes('/report-reviews/todo_older')) return Response.json({ ok: true, goal_id: 'g', review: target,
+      artifacts: [{ renderer_kind: 'markdown', content: '# Older exact edition' }] });
+    return Response.json({ available: true, items: mode === 'available' ? [target] : [], total: mode === 'available' ? 1 : 0, next_cursor: null });
+  };
+  try {
+    await act(async () => { renderer = create(React.createElement(GoalReports, { token: undefined, goalId: 'g', initialReportId: 'todo_older', readOnly: true })); await flush(); });
+    assert.equal(renderer!.root.findAllByProps({ role: 'alert' }).length, 1);
+    assert.equal(renderer!.root.findAll(n => Boolean(n.props['data-report-row'])).length, 0);
+    for (mode of ['failure', 'available'] as const) {
+      await act(async () => { renderer!.root.findAll(n => n.type === 'button' && n.children.includes(t('loopx.reports.refresh')))[0].props.onClick(); await flush(); });
+      assert.equal(renderer!.root.findAllByProps({ role: 'alert' }).length, mode === 'failure' ? 1 : 0);
+    }
+    assert.equal(renderer!.root.findAllByProps({ 'data-report-id': 'todo_older' }).length, 1);
+    assert.ok(reads.some(path => path.includes('/report-reviews/todo_older')));
+  } finally { await act(async () => renderer?.unmount()); globalThis.fetch = saved; }
+});
+
+test('linked reports ignore old reads after selecting another Goal or an unavailable machine', async () => {
+  const saved = globalThis.fetch;
+  let renderer: ReactTestRenderer | undefined;
+  let release: (response: Response) => void = () => {};
+  const reads: string[] = [];
+  globalThis.fetch = async input => {
+    const url = String(input); reads.push(url);
+    if (url.includes('goal_id=old')) return new Promise<Response>(resolve => { release = resolve; });
+    return Response.json({ available: true, items: [], total: 0, next_cursor: null });
+  };
+  try {
+    await act(async () => { renderer = create(React.createElement(GoalReports, { token: undefined, goalId: 'old', initialReportId: 'todo_old', readOnly: true })); await flush(); });
+    await act(async () => { renderer!.update(React.createElement(GoalReports, { token: undefined, goalId: 'new', initialReportId: 'todo_new', machineAvailable: false, readOnly: true })); await flush(); });
+    await act(async () => { release(Response.json({ available: true, items: [{ todo_id: 'todo_old', title: 'Old', bundle_sha256: SHA }], total: 1, next_cursor: null })); await flush(); });
+    assert.equal(reads.length, 1, 'unavailable machine does not issue a replacement read');
+    assert.equal(renderer!.root.findAllByProps({ 'data-report-id': 'todo_old' }).length, 0);
+    assert.equal(renderer!.root.findAllByProps({ role: 'alert' }).length, 1);
+  } finally { await act(async () => renderer?.unmount()); globalThis.fetch = saved; }
+});
+
+test('an exact link stays busy across pages and ignores unrelated callback renders', async () => {
+  const saved = globalThis.fetch;
+  let renderer: ReactTestRenderer | undefined;
+  let release: (response: Response) => void = () => {};
+  const reads: string[] = [];
+  globalThis.fetch = async input => {
+    const url = String(input); reads.push(url);
+    if (url.includes('cursor=next')) return new Promise<Response>(resolve => { release = resolve; });
+    return Response.json({ available: true, items: [], total: 1, next_cursor: 'next' });
+  };
+  try {
+    await act(async () => { renderer = create(React.createElement(GoalReports, { token: undefined, goalId: 'g', initialReportId: 'todo_old', readOnly: true, onSelectReport: () => {} })); await flush(); });
+    await act(async () => { renderer!.update(React.createElement(GoalReports, { token: undefined, goalId: 'g', initialReportId: 'todo_old', readOnly: true, onSelectReport: () => {} })); await flush(); });
+    assert.equal(reads.length, 2, 'callback identity must not restart target lookup');
+    assert.equal(renderer!.root.findByProps({ 'data-goal-reports': 'g' }).props['aria-busy'], true);
+    assert.equal(renderer!.root.findAll(n => n.type === 'button' && n.children.includes(t('loopx.reports.refresh')))[0].props.disabled, true);
+    await act(async () => { release(Response.json({ error: 'Later page unavailable' }, { status: 503 })); await flush(); });
+    const alert = renderer!.root.findByProps({ role: 'alert' });
+    assert.ok(alert.children.join('').includes('Later page unavailable'));
+    assert.ok(!alert.children.includes(t('loopx.reports.linkUnavailable')), 'a failed page does not prove that the target is missing');
+    assert.equal(renderer!.root.findAll(n => Boolean(n.props['data-report-row'])).length, 0);
+  } finally { await act(async () => renderer?.unmount()); globalThis.fetch = saved; }
 });

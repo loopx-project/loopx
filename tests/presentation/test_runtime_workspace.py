@@ -18,6 +18,7 @@ from loopx.capabilities.explore.result_log import build_explore_node_event, expl
 from loopx.control_plane.status.goal_source import GoalSource, GoalSourceReader, read_endpoint
 from loopx.presentation.runtime_workspace import RuntimeWorkspaceServer
 from loopx.presentation.runtime_workspace import main as runtime_workspace_main
+from tests.legacy_dashboard_paths import legacy_dashboard_dir
 
 
 class Source(GoalSource):
@@ -294,7 +295,7 @@ def test_default_entry_rejects_stale_bundle_before_opening_sources(monkeypatch, 
     monkeypatch.setattr("sys.argv", ["runtime-workspace", "--sources", str(tmp_path / "unused.json")])
 
     def invalid_bundle(_assets, *, source_root):
-        assert (source_root / "apps/presentation/dashboard/package.json").is_file()
+        assert (legacy_dashboard_dir(source_root) / "package.json").is_file()
         raise RuntimeError("stale or invalid: rebuild the chat bundle")
 
     monkeypatch.setattr("loopx.presentation.runtime_workspace.validate_bundle", invalid_bundle)

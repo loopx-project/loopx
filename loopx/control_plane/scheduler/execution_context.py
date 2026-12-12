@@ -513,6 +513,7 @@ def scheduler_execution_context_for_turn(
         # generic-cli scheduling surface, same as the pi visible alias.
         "dsh": HostSurface.GENERIC_CLI.value,
         "oar": HostSurface.GENERIC_CLI.value,
+        "ark-managed-agent": HostSurface.GENERIC_CLI.value,
     }.get(host, host)
     normalized_mode = {
         "interactive-visible": ExecutionMode.INTERACTIVE.value,

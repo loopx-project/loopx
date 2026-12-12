@@ -36,7 +36,11 @@ select = ["TID251"]
 "loopx/control_plane/status/goal_source.py" = ["TID251"]
 "loopx/control_plane/status/ssh_tunnel.py" = ["TID251"]
 "loopx/control_plane/testing/doubao_model_behavior_actor.py" = ["TID251"]
+# Ark Managed Agent direct HTTPS transport with bounded timeouts and secret-redacted errors.
+"loopx/control_plane/turn_driver/ark_ma_http_transport.py" = ["TID251"]
 "loopx/dashboard_launcher.py" = ["TID251"]
+# Steward voice transcription sends one HTTPS POST to a fixed provider endpoint.
+"loopx/extensions/lark/doubao_voice_transport.py" = ["TID251"]
 "loopx/extensions/lark/goal_channel_operation.py" = ["TID251"]
 # Native Chat connection setup sends one bounded request to a literal loopback origin.
 "loopx/extensions/lark/native_chat_transport.py" = ["TID251"]

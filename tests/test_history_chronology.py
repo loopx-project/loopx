@@ -351,3 +351,50 @@ def test_load_index_snapshot_rejects_comma_multi_object_and_preserves_u2028_and_
     assert braced_split_plus_comma_snap.raw_count == 3
     assert braced_split_plus_comma_snap.invalid_count == 3
     assert braced_split_plus_comma_snap.records == []
+
+
+def test_parse_timestamp_offset_fast_path_matches_full_normalizer() -> None:
+    from datetime import datetime, timezone
+
+    from loopx.control_plane.runtime.time import (
+        _parse_timestamp_text,
+        _stable_iso_timestamp_text,
+        parse_timestamp,
+    )
+
+    samples = [
+        "2026-12-09T02:38:31+08:00",
+        "2026-12-09T02:38:31.123456+08:00",
+        "2026-12-09T02:38:31-05:00",
+        "2026-12-09T02:38:31+00:00",
+        "2026-12-09T02:38:31-00:00",
+        "2026-12-09T02:38:31.5-00:00",
+        "2026-12-09T02:38:31Z",
+        "2026-12-09T02:38:31.123z",
+        "2026-12-09T24:00:00+08:00",
+        "2026-12-09T02:38:31+24:00",
+        "2026-12-09T02:38:31.+08:00",
+        "2026-12-09T02:38:31,250+08:00",
+        "2026-12-09T12:30.5+08:00",
+        "2026-12-09 02:38:31+08:00",
+        "2026-12-09T02:38:31.²+08:00",
+        "0001-01-01T00:00:00+08:00",
+        "9999-12-31T23:59:59-08:00",
+    ]
+    _parse_timestamp_text.cache_clear()
+    for raw in samples:
+        stable = _stable_iso_timestamp_text(raw)
+        expected: datetime | None
+        if stable is None:
+            expected = None
+        else:
+            try:
+                parsed = datetime.fromisoformat(stable)
+                expected = (
+                    parsed.replace(tzinfo=timezone.utc)
+                    if parsed.tzinfo is None
+                    else parsed.astimezone(timezone.utc)
+                )
+            except (ValueError, OverflowError):
+                expected = None
+        assert parse_timestamp(raw) == expected, f"mismatch for {raw!r}"

@@ -1041,6 +1041,7 @@ def test_held_complete_guard_checkpoint_binds_original_settlement_mode(tmp_path,
     from benchmark.runtime.checkpoint import held_quota_decision
     from benchmark.runtime.checkpoint_wake import CheckpointWake
     from benchmark.runtime.worker import heartbeat_body
+    from loopx.cli import build_parser
     from loopx.control_plane.effect_runtime import effect_runtime_result
     from loopx.control_plane.turn_driver.codex_agent_session import CodexAgentSession
     from loopx.control_plane.turn_driver.codex_sessions import _store_codex_cli_session
@@ -1085,7 +1086,9 @@ def test_held_complete_guard_checkpoint_binds_original_settlement_mode(tmp_path,
         body = heartbeat_body(env, TURN_ID, native_goal=False, decision_handoff_socket=host.socket_path)
         block = body.split("```sh\n", 1)[1].split("\n```", 1)[0]
         command = shlex.join(["/bin/bash", "-lc", block])
-        original = _guard_cli_arguments(command, {"cli": str(cli), "turn_instance_id": TURN_ID})
+        original, _ = _guard_cli_arguments(
+            command, {"cli": str(cli), "turn_instance_id": TURN_ID}, build_parser(),
+        )
         assert "--complete-turn" not in original and "--turn-envelope" not in original
         observed = original if mode_matches else [*original, "--complete-turn"]
         item = {"type": "commandExecution", "id": "pending-guard", "cwd": str(project),

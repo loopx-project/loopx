@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
 import shlex
 from pathlib import Path
 from typing import Any
@@ -14,7 +13,6 @@ from ..control_plane.effect_runtime import EffectRuntimeRemoteError, EffectRunti
 from ..control_plane.quota.error_codes import QuotaDecisionTransportError
 from ..control_plane.turn_driver.decision_capture import (
     CONTEXT_CAPTURE_NAVIGATION_GUIDANCE,
-    CONTEXT_CAPTURE_PAGE_GUIDANCE,
     CONTEXT_CAPTURE_READ_GUIDANCE,
     ContextSelectionDigestChanged,
     private_capture_uid,
@@ -32,108 +30,18 @@ from ..control_plane.turn_driver.native_context_profile import (
     NATIVE_CONTEXT_PAGE_OUTPUT_BYTES,
     native_context_page_budget,
 )
-
-
-def _capture_selection_transport_template(payload: dict[str, Any], args: argparse.Namespace, *,
-                                          capture_root: Path,
-                                          selection_output_limit_allowed: bool | None = None) -> str | None:
-    """Derive display argv without editing the captured decision."""
-    interaction = payload.get("interaction_contract")
-    if not isinstance(interaction, dict):
-        return None
-    cli = interaction.get("cli_channel")
-    if not isinstance(cli, dict):
-        return None
-    selection = cli.get("selection_command")
-    if not isinstance(selection, dict):
-        return None
-    presentation = {**payload, "interaction_contract": {**interaction,
-        "cli_channel": {**cli, "selection_command": dict(selection)}}}
-    bind_capture_selection_transport(
-        presentation,
-        args,
-        capture_root=capture_root,
-        selection_output_limit_allowed=selection_output_limit_allowed,
-    )
-    rendered = presentation["interaction_contract"]["cli_channel"]["selection_command"].get("command_args_template")
-    return rendered if isinstance(rendered, str) else None
-
-
-def bind_capture_selection_transport(payload: dict[str, Any], args: argparse.Namespace, *,
-                                     capture_root: Path | None = None,
-                                     capture_directory: Path | None = None,
-                                     selection_output_limit_allowed: bool | None = None) -> None:
-    """Retain caller display/capture options in the existing selection command.
-
-    Only transport argv is composed here; the typed quota owner still selects the
-    action and owns admission. Each selection invocation allocates a new capture.
-    """
-    root = getattr(args, "decision_output_root", None)
-    # A prepared reference binds one immutable directory. Same-Turn
-    # selection uses its parent to create a fresh sibling capture.
-    if capture_directory is not None and getattr(args, "prepared_capture_reference", False):
-        capture_root = capture_directory.parent
-    if root is None and capture_root is None:
-        return
-    interaction = payload.get("interaction_contract")
-    cli = interaction.get("cli_channel") if isinstance(interaction, dict) else None
-    selection = cli.get("selection_command") if isinstance(cli, dict) else None
-    if not isinstance(selection, dict):
-        return
-    template = selection.get("command_args_template")
-    if not isinstance(template, str):
-        return
-    # A saved capture can still carry the old boolean selectors. Rebind only
-    # the presented command to the current CLI; the original bytes stay intact.
-    words = [word for word in shlex.split(template) if word not in {"--turn-envelope", "--complete-turn"}]
-    options: dict[str, str] = {}
-    # A saved guard already carries its capture root. Preserve it unless this
-    # caller explicitly selects another; otherwise use the validated cache.
-    if root is not None or "--decision-output-root" not in words:
-        selected_root = root if root is not None else capture_root
-        assert selected_root is not None
-        options["--decision-output-root"] = str(Path(selected_root).expanduser().absolute())
-    if getattr(args, "decision_handoff_socket", None):
-        options["--decision-handoff-socket"] = args.decision_handoff_socket
-    # Selection is part of the same Turn, including a caller's explicit opt-out.
-    if getattr(args, "context_delivery", None) is not None:
-        options["--context-delivery"] = args.context_delivery
-    if getattr(args, "delta_delivery", None) is not None:
-        options["--delta-delivery"] = args.delta_delivery
-    if getattr(args, "codex_context_dir", None):
-        options["--codex-context-dir"] = args.codex_context_dir
-    if getattr(args, "codex_context_root", None):
-        options["--codex-context-root"] = args.codex_context_root
-    if selection_output_limit_allowed is None:
-        selection_output_limit_allowed = not (
-            getattr(args, "context_delivery", None) == "off"
-            and getattr(args, "delta_delivery", None) != "auto"
-        )
-    if selection_output_limit_allowed and getattr(args, "max_page_output_bytes", None) is not None:
-        options["--max-page-output-bytes"] = str(args.max_page_output_bytes)
-    replaced = set(options)
-    if not selection_output_limit_allowed:
-        replaced.add("--max-page-output-bytes")
-    if replaced & {"--codex-context-dir", "--codex-context-root"}:
-        replaced.update(("--codex-context-dir", "--codex-context-root"))
-    for option in replaced:
-        while option in words:
-            index = words.index(option)
-            del words[index:index + 2]
-    for option, value in options.items():
-        words.extend((option, value))
-    selection["command_args_template"] = shlex.join(words)
-
-
-
-def _observed_read_presentation(fields: dict[str, Any], text_append: dict[str, Any] | None = None) -> dict[str, Any]:
-    appended = text_append["pointer"] if text_append is not None else None
-    instruction = "These unchanged fields still apply. "
-    if appended is not None:
-        instruction += "For append_to_observed_text, append value to the previously delivered text. "
-    return {"previously_delivered_fields": [pointer for pointer in fields if pointer != appended],
-        "field_recovery": instruction + "If needed or uncertain, append --select "
-            "and the field pointer to recovery.command for its complete current body."}
+from .quota_context_transport import (
+    _MIN_CONTEXT_READ_OUTPUT_BYTES as _MIN_CONTEXT_READ_OUTPUT_BYTES,
+    _capture_selection_transport_template as _capture_selection_transport_template,
+    _fit_context_read_failure as _fit_context_read_failure,
+    _observed_read_presentation as _observed_read_presentation,
+    _page_output_size as _page_output_size,
+    _render_capture_page as _render_capture_page,
+    _selected_probe_instruction as _selected_probe_instruction,
+    _with_next_probe_instruction as _with_next_probe_instruction,
+    bind_capture_selection_transport as bind_capture_selection_transport,
+    validate_compact_recovery_budget as validate_compact_recovery_budget,
+)
 
 
 def _capture_page(path: Path, raw: bytes, digest: str, *, offset: int, size: int,
@@ -148,7 +56,8 @@ def _capture_page(path: Path, raw: bytes, digest: str, *, offset: int, size: int
                   initial_read: bool = False,
                   reference_file: Path | None = None,
                   reader_argv: list[str] | None = None,
-                  compact_reader: bool = False) -> dict[str, Any]:
+                  compact_reader: bool = False,
+                  next_probe: tuple[set[str], str] | None = None) -> dict[str, Any]:
     total = len(raw)
 
     def page(text: str) -> dict[str, Any]:
@@ -163,109 +72,26 @@ def _capture_page(path: Path, raw: bytes, digest: str, *, offset: int, size: int
     while end < total and raw[end] & 0xC0 == 0x80:
         end -= 1
     content = raw[offset:end].decode("utf-8")
-    result = page(content)
-    if output_limit is None or _page_output_size(result) <= output_limit:
-        return result
-    # EOF drops next_command: test it above before searching the monotone
-    # non-EOF prefix sizes. Never return a zero-progress continuation.
-    low, high = 1, len(content) - (end == total)
-    best = None
-    while low <= high:
-        middle = (low + high) // 2
-        candidate = page(content[:middle])
-        if _page_output_size(candidate) <= output_limit:
-            best, low = candidate, middle + 1
-        else:
-            high = middle - 1
-    if best is None:
-        raise ValueError("max-page-output-bytes cannot fit page metadata and one UTF-8 character; increase the limit for this same capture")
-    return best
+    def fit(limit: int | None) -> dict[str, Any]:
+        result = page(content)
+        if limit is None or _page_output_size(result) <= limit:
+            return result
+        # EOF drops next_command: test it before searching the monotone
+        # non-EOF prefix sizes. Never return a zero-progress continuation.
+        low, high = 1, len(content) - (end == total)
+        best = None
+        while low <= high:
+            middle = (low + high) // 2
+            candidate = page(content[:middle])
+            if _page_output_size(candidate) <= limit:
+                best, low = candidate, middle + 1
+            else:
+                high = middle - 1
+        if best is None:
+            raise ValueError("max-page-output-bytes cannot fit page metadata and one UTF-8 character; increase the limit for this same capture")
+        return best
 
-
-def _page_output_size(page: dict[str, Any]) -> int:
-    # Match cli_runtime.print_payload exactly, including print's newline.
-    return len(json.dumps(page, ensure_ascii=False, separators=(",", ":")).encode("utf-8")) + len(os.linesep)
-
-
-def _render_capture_page(path: Path, text: str, digest: str, *, offset: int, total: int,
-                         size: int, output_limit: int | None, instruction: bool,
-                         presentation: dict[str, Any] | None = None,
-                         next_page_bytes: int | None = None, next_page_output_bytes: int | None = None,
-                         select: list[str] | None = None, selection_sha256: str | None = None,
-                         list_fields: bool = False, list_depth: int | None = None, initial_read: bool = False,
-                         reference_file: Path | None = None, reader_argv: list[str] | None = None,
-                         compact_reader: bool = False) -> dict[str, Any]:
-    cursor = offset + len(text.encode("utf-8"))
-    result: dict[str, Any] = {**(presentation or {}), "ok": True, "schema_version": "context_capture_page_v1", "sha256": digest,
-        "offset": offset, "next_offset": cursor if cursor < total else None,
-        "total_bytes": total, "eof": cursor == total, "content": text}
-    if select is not None:
-        result["selection_sha256"] = selection_sha256
-        # The new initial view already names addresses in content; its
-        # short continuation pins that view's digest. Existing explicit
-        # selectors retain their original metadata and continuation.
-        if not initial_read:
-            result["selected_pointers"] = select
-        if list_fields:
-            result["list_fields"] = True
-        result["read_instruction"] = ("This is selected detail from the original capture, not a complete context read. "
-            "Offsets and EOF describe only this selected view. Follow next_command to finish it; "
-            "keep both digests. Detail delivery does not establish a full-context baseline or grant authority.")
-    elif instruction or (offset == 0 and output_limit is not None):
-        # A digest-bound native reference may be read in a fresh shell
-        # without its session lookup. Deliver paging obligations with the
-        # first bounded page rather than repeating them in file metadata.
-        # Historical unbounded readers retain their exact wire shape.
-        result["read_instruction"] = CONTEXT_CAPTURE_PAGE_GUIDANCE
-    if reference_file is not None and select is not None:
-        # Selected pages have never been full-input receipts. Give this
-        # compact transport a distinct schema so old observers cannot
-        # mistake an omitted digest for a full capture observation.
-        result["schema_version"] = "context_capture_selection_page_v1"
-        for key in ("sha256", "selection_sha256", "selected_pointers"):
-            result.pop(key, None)
-        result["reference_file"] = str(reference_file)
-        result["read_instruction"] = ("Selected detail only. Follow next_command for contiguous bytes; "
-            "the immutable reference pins both complete digests, which the CLI verifies on every page. "
-            "Offsets and EOF describe only this selected view. "
-            "EOF is not full-context retention, authority or freshness.")
-    if compact_reader:
-        result.pop("reference_file", None)  # The cursor already locates the immutable selection.
-    if cursor < total:
-        result["next_command"] = context_capture_read_command(path, digest, offset=cursor,
-            page_bytes=next_page_bytes if compact_reader else next_page_bytes or size,
-            max_page_output_bytes=next_page_output_bytes or output_limit,
-            select=None if initial_read or reference_file is not None else select,
-            selection_sha256=selection_sha256 if reference_file is None else None,
-            list_fields=list_fields if reference_file is None else False,
-            list_depth=list_depth if reference_file is None else None,
-            initial_read=initial_read if reference_file is None else False, reference_file=reference_file,
-            reader_argv=reader_argv, compact=compact_reader)
-    if compact_reader:
-        # The opening supplies the recovery instruction. Keep it on the last
-        # page, where the now-absent continuation leaves room for it.
-        if cursor < total:
-            result.pop("read_instruction", None)
-        else:
-            result["read_instruction"] = "Recovery read complete. Do not rerun admission."
-    return result
-
-
-def validate_compact_recovery_budget(reference: Path, limit: int, reader_argv: list[str]) -> None:
-    """Reserve enough for one escaped character and the longest compact cursor."""
-    # Use the largest decimal width of the bounded transport. A selected
-    # view may grow beyond the source when it repeats requested values.
-    from ..control_plane.effect_runtime import MAX_REQUEST_BYTES
-
-    offset = 10 ** len(str(MAX_REQUEST_BYTES))
-    selected = reference.with_name(reference.name + "." + "0" * 16)
-    for path, selection in ((reference, None), (selected, [""])):
-        frame = _render_capture_page(path, "\x00", "0" * 64, offset=offset,
-            total=offset * 9, size=1, output_limit=limit, instruction=False, select=selection,
-            list_fields=selection is not None,
-            reference_file=path, reader_argv=reader_argv, compact_reader=True)
-        if _page_output_size(frame) > limit:
-            raise ValueError("Output limit cannot fit a recovery page.")
+    return _with_next_probe_instruction(fit(output_limit), next_probe, output_limit, fit)
 
 
 
@@ -279,9 +105,12 @@ def _validate_context_page_window(offset: int, size: int, output_limit: int | No
 
 
 def _validate_pinned_selection(selection: dict[str, Any]) -> None:
+    selectors = selection.get("select")
     if (set(selection) - {"present_goal_narrative", "opening_context_instruction"}
             != {"select", "initial_read", "list_fields", "list_depth", "sha256"}
             or type(selection["initial_read"]) is not bool or type(selection["list_fields"]) is not bool
+            or (selectors is not None and (not isinstance(selectors, list)
+                or any(not isinstance(pointer, str) for pointer in selectors)))
             or ("present_goal_narrative" in selection and (
                 selection["present_goal_narrative"] is not True
                 or selection["list_fields"] or selection["initial_read"]))
@@ -324,12 +153,9 @@ def _selection_refusal(payload: dict[str, Any], rejection: dict[str, Any], *,
                 page_bytes=page_bytes, max_page_output_bytes=recovery_limit, reader_argv=route)
     except (OSError, ValueError, EffectRuntimeRemoteError, EffectRuntimeStartupError):
         pass  # Read-only captures can still use the explicit parent if it fits.
-    for result in ({**failure, "recovery_command": command}, {**diagnostic, "recovery_command": command},
-                   {**diagnostic, "reason": "Increase the output limit and retry this read on the same capture."},
-                   diagnostic):
-        if _page_output_size(result) <= limit:
-            return result
-    return {"ok": False}
+    return _fit_context_read_failure(limit, {**failure, "recovery_command": command},
+        {**diagnostic, "recovery_command": command},
+        {**diagnostic, "reason": "Increase the output limit and retry this read on the same capture."}, diagnostic)
 
 
 def read_context_capture(args: argparse.Namespace, *, presentation: dict[str, Any] | None = None,
@@ -351,15 +177,21 @@ def read_context_capture(args: argparse.Namespace, *, presentation: dict[str, An
         reference_file = getattr(args, "reference_file", None)
         pinned_selection = None
         bound_route = None
+        model_opening_selectors: list[str] | None = None
         if reference_file:
             requested_reference = Path(reference_file).expanduser().absolute()
             if value or digest or getattr(args, "codex_context_dir", None) or getattr(args, "codex_context_root", None):
                 raise ValueError("reference-file cannot be combined with capture or native session lookup")
-            if args.format != "json":
-                raise ValueError("reference-file requires JSON output")
             reference_file, reference = read_context_read_reference(reference_file)
             value, digest = reference["path"], reference["sha256"]
             pinned_selection = reference.get("selection")
+            if pinned_selection is not None:
+                _validate_pinned_selection(pinned_selection)
+                if (args.format == "markdown" and args.offset == 0 and not pinned_selection["initial_read"]
+                        and not pinned_selection["list_fields"] and "observed_read" not in reference):
+                    model_opening_selectors = pinned_selection["select"]
+            if args.format != "json" and not model_opening_selectors:
+                raise ValueError("reference-file requires JSON output")
             if bound_route := reference.get("reader_argv"):
                 if not same_context_reader_route(reader_argv or current_loopx_cli_argv(), bound_route):
                     raise ValueError("run the recovery command with its original LoopX executable")
@@ -368,10 +200,10 @@ def read_context_capture(args: argparse.Namespace, *, presentation: dict[str, An
         offset, size = args.offset, args.page_bytes
         output_limit = getattr(args, "max_page_output_bytes", None)
         if output_limit is not None and (type(output_limit) is not int or output_limit <= 0
-                or getattr(args, "format", None) != "json"):
+                or (args.format != "json" and not model_opening_selectors)):
             raise ValueError("max-page-output-bytes requires JSON output and a positive integer")
         if size is None:
-            if args.format == "json":
+            if args.format == "json" or model_opening_selectors:
                 if output_limit is None:
                     output_limit = NATIVE_CONTEXT_PAGE_OUTPUT_BYTES
                 size = max(8192, min(NATIVE_CONTEXT_PAGE_BYTES, output_limit))
@@ -392,6 +224,8 @@ def read_context_capture(args: argparse.Namespace, *, presentation: dict[str, An
             raise ValueError("context-read requires the original capture file and its exact SHA-256")
         _validate_context_page_window(offset, size, output_limit)
         path, raw, payload = _read_capture(value, digest)
+        if model_opening_selectors and _selected_probe_instruction(payload, model_opening_selectors) is None:
+            raise ValueError("reference-file requires JSON output")
         list_fields = getattr(args, "list_fields", False)
         list_depth = getattr(args, "list_depth", None)
         if list_depth is not None and (not list_fields or type(list_depth) is not int or not 1 <= list_depth <= 8):
@@ -403,7 +237,6 @@ def read_context_capture(args: argparse.Namespace, *, presentation: dict[str, An
         if pinned_selection is not None:
             if selectors is not None or initial_read or list_fields or list_depth is not None or selection_digest is not None:
                 raise ValueError("a pinned selection reference cannot change selectors; use the original capture reference")
-            _validate_pinned_selection(pinned_selection)
             if observation := reference.get("observed_read"):
                 from ..control_plane.turn_driver.native_first_read import observation_current, observed_first_read_fallback
 
@@ -449,7 +282,7 @@ def read_context_capture(args: argparse.Namespace, *, presentation: dict[str, An
         if selectors is None and not initial_read and selection_digest is not None:
             raise ValueError("selection-sha256 requires --select")
         if selectors is not None or initial_read:
-            if getattr(args, "format", None) != "json":
+            if args.format != "json" and not model_opening_selectors:
                 raise ValueError("selected context-read requires JSON output")
             if offset > 0 and selection_digest is None:
                 raise ValueError("selected continuation requires selection-sha256; follow next_command")
@@ -476,13 +309,13 @@ def read_context_capture(args: argparse.Namespace, *, presentation: dict[str, An
                     "recovery": ("Use recovery_command to read the original capture from offset zero; "
                         if initial_read else "Use recovery_command to restart the original selected read from offset zero; ")
                     + "this read performs no guard, admission or spend."}
-            except EffectRuntimeStartupError:
+            except EffectRuntimeStartupError as startup_error:
                 # Retry the verified source, even if the native session later
                 # points to another capture. Pinned references own their scope.
                 unpinned = pinned_selection is None
                 compact = bound_route is not None
-                runtime_retry_command = context_capture_read_command(
-                    path, digest, offset=offset,
+                retry_options: dict[str, Any] = dict(
+                    offset=offset,
                     page_bytes=args.page_bytes if compact else size,
                     max_page_output_bytes=getattr(args, "max_page_output_bytes", None) if compact else output_limit,
                     select=selectors if unpinned else None,
@@ -492,6 +325,21 @@ def read_context_capture(args: argparse.Namespace, *, presentation: dict[str, An
                     initial_read=initial_read if unpinned else False,
                     reference_file=reference_file, reader_argv=reader_argv, compact=compact,
                 )
+                runtime_retry_command = context_capture_read_command(path, digest, **retry_options)
+                if context_dir and output_limit is not None and _page_output_size({
+                    "ok": False, "schema_version": "context_capture_page_v1",
+                    "diagnostic_code": startup_error.diagnostic_code, "recovery_command": runtime_retry_command,
+                }) > output_limit:
+                    from ..control_plane.turn_driver.codex_context import write_codex_context_retry_reference
+
+                    try:
+                        route = validate_context_reader_route(reader_argv or current_loopx_cli_argv())
+                        retry_reference = write_codex_context_retry_reference(context_dir, path, digest, route)
+                        runtime_retry_command = context_capture_read_command(path, digest, **{
+                            **retry_options, "reference_file": retry_reference, "reader_argv": route, "compact": True,
+                        })
+                    except (OSError, ValueError):
+                        pass  # The verified original may only be accessible through an already pinned route.
                 raise
             if rejection := plan.get("rejected_selection"):
                 # TS alone resolves the nearest container. Reuse the original
@@ -525,12 +373,15 @@ def read_context_capture(args: argparse.Namespace, *, presentation: dict[str, An
                     reference_file, bound_route = None, None
         if offset > len(raw) or (offset < len(raw) and raw[offset] & 0xC0 == 0x80):
             raise ValueError("capture offset is outside the file or not a UTF-8 boundary; use the returned next offset")
+        next_probe = (_selected_probe_instruction(payload, selectors)
+            if offset == 0 and selectors is not None and not list_fields and (initial_read or pinned_selection is not None)
+            else None)
         page = _capture_page(path, raw, digest, offset=offset, size=size,
             output_limit=output_limit, instruction=bool(context_dir),
             presentation=presentation, next_page_bytes=next_page_bytes,
             next_page_output_bytes=next_page_output_bytes, select=selectors, selection_sha256=selection_digest,
             list_fields=list_fields, list_depth=list_depth, initial_read=initial_read, reference_file=reference_file,
-            reader_argv=reader_argv, compact_reader=bound_route is not None)
+            reader_argv=reader_argv, compact_reader=bound_route is not None, next_probe=next_probe)
         if delivery_proof is not None and page.get("ok") is True:
             from ..control_plane.goals.peer_coordination_digest_source import (
                 prove_page_delivered_peer_digest,
@@ -561,6 +412,17 @@ def read_context_capture(args: argparse.Namespace, *, presentation: dict[str, An
                 "no guard, admission or spend was performed.")
         if runtime_retry_command is not None:
             result["recovery_command"] = runtime_retry_command
+            if output_limit is not None:
+                diagnostic = {key: result[key] for key in ("ok", "schema_version", "diagnostic_code")}
+                retry = {**diagnostic, "recovery_command": runtime_retry_command}
+                recovery = (
+                    "Restore the runtime and use an already pinned original reference; session lookup may advance."
+                    if context_dir else
+                    "Restore the runtime, then retry the same capture, selection and offset."
+                )
+                return _fit_context_read_failure(output_limit, result, {**retry, "reason": result["reason"]}, retry,
+                    {**diagnostic, "reason": result["reason"], "recovery": recovery},
+                    {**diagnostic, "recovery": recovery}, diagnostic)
         if isinstance(exc, EffectRuntimeRemoteError):
             result["error_kind"] = exc.error_kind
             if exc.error_kind == "request_rejected":
@@ -618,17 +480,20 @@ def model_context_reference(view: dict[str, Any], *, reader_argv: list[str] | No
         return view
     if "first_read_command" in view:
         recovery = view["recovery"]
-        first_page_bytes, first_output_bytes = command_budget(view["first_read_command"])
+        first_command = view["first_read_command"]
+        first_page_bytes, first_output_bytes = command_budget(first_command)
+        words = shlex.split(first_command)
         if view.get("first_read_reference"):
             # The producer already pinned this same initial selection. Keep
             # that existing cursor instead of asking the reader to replan it.
             result["first_read_command"] = context_capture_read_command(Path(recovery["path"]), recovery["sha256"],
                 page_bytes=first_page_bytes, max_page_output_bytes=first_output_bytes,
-                reference_file=Path(view["first_read_reference"]), reader_argv=reader_argv)
+                reference_file=Path(view["first_read_reference"]), reader_argv=reader_argv,
+                output_format=words[words.index("--format") + 1])
         else:
             result["first_read_command"] = context_capture_read_command(Path(recovery["path"]), recovery["sha256"],
                 page_bytes=first_page_bytes, max_page_output_bytes=first_output_bytes,
-                initial_read="--initial-read" in shlex.split(view["first_read_command"]),
+                initial_read="--initial-read" in words,
                 reference_file=Path(result["recovery"]["reference_file"]), reader_argv=reader_argv)
         if "remaining_read_command" in view:
             result["remaining_read_command"] = view["remaining_read_command"]
@@ -723,6 +588,13 @@ def _native_context_reference(projected: dict[str, Any], reference: dict[str, An
             result["instruction"] = instruction
         elif initial_read_reference is not None:
             result["first_read_reference"] = str(initial_read_reference)
+            if not page_attached and _selected_probe_instruction(current_document, initial_read_pointers or ()):
+                ordinary_command = result["first_read_command"]
+                result["first_read_command"] = context_capture_read_command(current_path, current["sha256"],
+                    page_bytes=first_page_bytes, max_page_output_bytes=first_output_bytes,
+                    reference_file=initial_read_reference, reader_argv=reader_argv, output_format="markdown")
+                if not fits():
+                    result["first_read_command"] = ordinary_command
             if not fits():
                 result.pop("first_read_reference")  # Optional cursor must not displace the original recipe.
     # Prefer the concrete initial read over a broad scalar preview/root index.
@@ -891,7 +763,8 @@ def _bounded_initial_read(navigation: dict[str, Any], plan: dict[str, Any], *,
             if delivered_digest is not None:
                 delivery_proof["delivered_digest"] = delivered_digest
                 delivery_proof["captured_payload"] = document
-        return page
+        probe = _selected_probe_instruction(document, (row["pointer"] for row in plan["opening"]["selections"]))
+        return _with_next_probe_instruction(page, probe, output_bytes)
     except (OSError, ValueError):
         return None  # The same-capture ordinary reader is already available.
 
@@ -928,7 +801,10 @@ def _saved_context_read_page(args: argparse.Namespace, navigation: dict[str, Any
                     delivery_proof=delivery_proof)) is not None):
             return opening
         # Keep the already-budgeted page and cursor ahead of recovery metadata.
+        probe = page.pop("next_probe_instruction", None)
         page["navigation"] = page.pop("navigation")
+        if probe is not None:
+            page["next_probe_instruction"] = probe
     elif "recovery_command" not in page:
         page["recovery_command"] = recovery["command"]
     return page

@@ -36,6 +36,8 @@ Current co-located distributions, in directory order:
   `discussion_fact_v0` facts;
 - [`loopx-core`](loopx-core/README.md): standalone local task execution and
   recovery with the existing CLI and typed runtime;
+- [`loopx-domain-pack-reference`](loopx-domain-pack-reference/README.md):
+  two offline Domain Pack samples for the managed extension CLI;
 - [`loopx-finance-execution`](loopx-finance-execution/README.md): optional
   simulator for the human-confirmed finance operation envelope;
 - [`loopx-finance-value-discovery`](loopx-finance-value-discovery/README.md):

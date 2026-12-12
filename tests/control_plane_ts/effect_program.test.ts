@@ -74,6 +74,10 @@ function identityTypes(identity: BoundSettlementIdentity): void {
     const todo: null = identity.todo_id;
     const replan: string = identity.replan_obligation_id;
     void [todo, replan];
+  } else if (identity.binding_kind === "work_lane") {
+    const workLane: string = identity.work_lane_obligation_id;
+    const todo: null = identity.todo_id;
+    void [workLane, todo];
   } else {
     const request: "request" = identity.binding_kind;
     const todo: null = identity.todo_id;
@@ -172,6 +176,7 @@ test("settlement identity makes illegal dual bindings unrepresentable", () => {
   assert.deepEqual(settlementIdentity(identityInput), {
     ...identityInput,
     replan_obligation_id: null,
+    work_lane_obligation_id: null,
     binding_kind: "todo",
     binding_id: "todo",
     effect_id: "goal:agent:todo:turn",
@@ -505,4 +510,89 @@ test("settlement plan decoding rejects coerced and contradictory identities", ()
     assert.equal(result.value, null);
     assert.deepEqual(result.receipts, []);
   }
+});
+
+test("quota packet decoding fails closed on non-boolean should_run and missing capability_gate.action", () => {
+  const validContract = {
+    schema_version: "loopx_interaction_contract_v0",
+    mode: "bounded_delivery",
+    user_channel: { action_required: false, notify: "DONT_NOTIFY" },
+    agent_channel: {
+      must_attempt: true,
+      delivery_allowed: true,
+      quiet_noop_allowed: false,
+    },
+    cli_channel: {
+      next_cli_actions: [null, undefined, "", "   ", "loopx status"],
+    },
+  };
+
+  // Omitted should_run defaults fail-closed to false; null/missing capability_gate.action stays null.
+  const omitted = interpretQuotaShouldRunPacket({
+    decision: "wait",
+    effective_action: "quota_skip",
+    capability_gate: { reason: "blocked" },
+    interaction_contract: validContract,
+  });
+  assert.equal(omitted.observation.should_run, false);
+  assert.equal(omitted.interpretation.capability_action, null);
+  assert.deepEqual(omitted.next_effect.cli_actions, ["loopx status"]);
+
+  for (const gate of [undefined, {}, { action: null }, { action: "" }]) {
+    const turn = interpretQuotaShouldRunPacket({
+      decision: "run",
+      should_run: false,
+      capability_gate: gate,
+      interaction_contract: validContract,
+    });
+    assert.equal(turn.observation.should_run, false);
+    assert.equal(turn.interpretation.capability_action, null);
+  }
+
+  const withAction = interpretQuotaShouldRunPacket({
+    decision: "run",
+    should_run: true,
+    capability_gate: { action: "delegate", reason: "ok" },
+    interaction_contract: validContract,
+  });
+  assert.equal(withAction.observation.should_run, true);
+  assert.equal(withAction.interpretation.capability_action, "delegate");
+
+  // Non-boolean should_run (especially string "false") must never coerce to true.
+  for (const badShouldRun of ["false", "true", "0", "", 0, 1, null, {}, []]) {
+    assert.throws(
+      () =>
+        interpretQuotaShouldRunPacket({
+          decision: "run",
+          should_run: badShouldRun,
+          interaction_contract: validContract,
+        }),
+      /should_run must be a boolean/,
+      `expected non-boolean should_run=${JSON.stringify(badShouldRun)} to fail closed`,
+    );
+  }
+
+  // Non-string or whitespace-only capability_gate.action fails closed.
+  for (const badAction of [42, true, false, {}, [], "   "]) {
+    assert.throws(
+      () =>
+        interpretQuotaShouldRunPacket({
+          decision: "run",
+          should_run: false,
+          capability_gate: { action: badAction },
+          interaction_contract: validContract,
+        }),
+      /capability_gate\.action must be a non-empty string/,
+      `expected malformed capability_gate.action=${JSON.stringify(badAction)} to fail closed`,
+    );
+  }
+
+  // Nullish elements in turn-result string arrays never serialize as "None".
+  const turnResult = interpretTurnResultPacket({
+    result_kind: "wait",
+    completed_phases: [null, undefined, "host_execute", ""],
+    next_cli_actions: [null, undefined, "loopx status"],
+  });
+  assert.deepEqual(turnResult.request.context.completed_phases, ["host_execute"]);
+  assert.deepEqual(turnResult.next_effect.cli_actions, ["loopx status"]);
 });

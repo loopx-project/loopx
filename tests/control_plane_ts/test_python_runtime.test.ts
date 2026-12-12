@@ -7,6 +7,7 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 
 import { resolveTestPython } from "../../scripts/test-python.mjs";
+import { legacyDashboardRelpath } from "./legacy_dashboard_paths.ts";
 
 const root = fileURLToPath(new URL("../../", import.meta.url));
 
@@ -82,7 +83,9 @@ test("a worktree venv wins over an unusable system python3", t => {
 });
 
 test("test and browser smokes may not introduce bare python or python3 subprocess fallbacks", () => {
-  const directories = ["tests/control_plane_ts", "examples", "apps/presentation/dashboard/smoke"];
+  const legacySmoke = `${legacyDashboardRelpath(root)}/smoke`;
+  const directories = ["tests/control_plane_ts", "examples"];
+  if (existsSync(join(root, legacySmoke))) directories.push(legacySmoke);
   const offenders: string[] = [];
   // A bare `python` alias is not guaranteed to exist (and may point at an
   // incompatible interpreter), so direct launches, fallbacks and assigned

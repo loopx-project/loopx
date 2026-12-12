@@ -20,6 +20,8 @@ import {
   findAgyConversationDbStore,
   findAgyTranscript,
   getAgySession,
+  hasAgyAppStore,
+  isAgyAppStoreDir,
   listAgySessions,
   readAgyHistory,
   stageAgySessionToCli,
@@ -389,11 +391,21 @@ export class AgyAdapter extends AcpAdapter {
     if (cliCommand[0] !== 'agy') this.capabilities.cliInstall = agyCliInstallGuide(cliCommand[0]);
     const configuredIdle = Number(env.LOOPX_WORKBENCH_ACP_BACKGROUND_IDLE_MS ?? env.LOOCHAT_ACP_BACKGROUND_IDLE_MS ?? env.CALLI_ACP_BACKGROUND_IDLE_MS);
     this.backgroundIdleMs = Number.isFinite(configuredIdle) && configuredIdle > 0 ? configuredIdle : 1500;
+    const rawScheduleIdle = env.LOOPX_WORKBENCH_ACP_SCHEDULE_IDLE_MS;
+    const configuredScheduleIdle = rawScheduleIdle !== undefined ? Number(rawScheduleIdle) : NaN;
+    this.scheduleDetachIdleMs = rawScheduleIdle !== undefined && Number.isFinite(configuredScheduleIdle) && configuredScheduleIdle >= 0
+      ? configuredScheduleIdle
+      : this.backgroundIdleMs;
   }
 
   override async available(): Promise<boolean> {
     const bin = this.cliCommand[0];
     return commandExists(bin, this.env.PATH) || (windows && bin === 'agy' && commandExists('agy.exe', this.env.PATH));
+  }
+
+  async externalAppAvailable(): Promise<boolean> {
+    if (this.cliCommand[0] !== 'agy') return false;
+    return hasAgyAppStore(this.env);
   }
 
   protected readonly modeIds = { ask: ['default'], auto_edit: ['accept-edits'], full_access: ['auto'] };
@@ -600,7 +612,8 @@ export class AgyAdapter extends AcpAdapter {
     const safeId = agentSessionId && /^[a-z0-9_-]+$/i.test(agentSessionId) ? agentSessionId : null;
     if (!safeId) return { configDir: cliDir, sessionPath: null };
     const found = await findAgyTranscript(agyStoreDirs(this.env, cwd), safeId, false);
-    return { configDir: found?.storeDir ?? cliDir, sessionPath: found?.transcriptPath ?? null };
+    const origin = found ? (isAgyAppStoreDir(found.storeDir, this.env, cwd) ? 'app' as const : 'cli' as const) : null;
+    return { configDir: found?.storeDir ?? cliDir, sessionPath: found?.transcriptPath ?? null, origin };
   }
 
   /**

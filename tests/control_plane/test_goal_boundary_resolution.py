@@ -6,7 +6,10 @@ from datetime import datetime, timezone
 import pytest
 
 from loopx.boundary_authority import (
+    CHECKPOINTED_BOUNDARY_AUTHORITY_SCHEMA_VERSION,
     build_checkpointed_boundary_authority_entry,
+    checkpointed_boundary_authority_display_summary,
+    checkpointed_boundary_authority_summary,
     normalize_checkpointed_boundary_authority_entries,
 )
 from loopx.capabilities.explore.harness_gate import resolve_explore_harness_gate
@@ -275,6 +278,7 @@ def test_cba_folds_internally_without_cross_folding_against_goal_write_scope() -
 ])
 def test_checkpointed_authority_rejects_malformed_expiration(field, value) -> None:
     entry = {
+        "status": "active", "decision": "approve",
         "write_scope": ["worker/**"], "source": "operator-test",
         "recorded_at": "2026-01-01T00:00:00Z", field: value,
     }
@@ -297,6 +301,7 @@ def test_checkpointed_authority_rejects_malformed_expiration(field, value) -> No
 ])
 def test_checkpointed_authority_preserves_optional_expiration_and_precedence(expiration) -> None:
     entry = {
+        "status": "active", "decision": "approve",
         "write_scope": ["worker/**"], "source": "operator-test",
         "recorded_at": "2026-01-01T00:00:00Z", **expiration,
     }
@@ -309,12 +314,88 @@ def test_checkpointed_authority_preserves_optional_expiration_and_precedence(exp
 
 def test_checkpointed_authority_does_not_replace_invalid_primary_expiry_with_alias() -> None:
     normalized, = normalize_checkpointed_boundary_authority_entries([{
+        "status": "active", "decision": "approve",
         "write_scope": ["worker/**"], "source": "operator-test",
         "recorded_at": "2026-01-01T00:00:00Z", "expires_at": "invalid",
         "fresh_until": "2099-01-01T00:00:00Z",
     }])
     assert normalized["active"] is False
     assert normalized["inactive_reasons"] == ["invalid_expires_at"]
+
+
+@pytest.mark.parametrize(
+    ("overrides", "expected_status", "expected_decision", "expected_reasons"),
+    [
+        ({"status": "active"}, "active", "defer", ["decision_not_approved"]),
+        ({"status": "active", "decision": ""}, "active", "defer", ["decision_not_approved"]),
+        ({"status": "active", "decision": "   "}, "active", "defer", ["decision_not_approved"]),
+        ({"decision": "approve"}, "inactive", "approve", ["inactive_status"]),
+        ({"status": "", "decision": "approve"}, "inactive", "approve", ["inactive_status"]),
+        ({"status": "   ", "decision": "approve"}, "inactive", "approve", ["inactive_status"]),
+        ({}, "inactive", "defer", ["inactive_status", "decision_not_approved"]),
+    ],
+)
+def test_checkpointed_authority_fails_closed_when_decision_or_status_missing(
+    overrides: dict[str, object],
+    expected_status: str,
+    expected_decision: str,
+    expected_reasons: list[str],
+) -> None:
+    entry = {
+        "write_scope": ["worker/**"],
+        "source": "operator-test",
+        "recorded_at": "2026-01-01T00:00:00Z",
+        **overrides,
+    }
+    normalized, = normalize_checkpointed_boundary_authority_entries(
+        [entry], now=datetime(2026, 10, 5, tzinfo=timezone.utc),
+    )
+    assert normalized["status"] == expected_status
+    assert normalized["decision"] == expected_decision
+    assert normalized["active"] is False
+    assert normalized["inactive_reasons"] == expected_reasons
+    boundary = goal_boundary({"coordination": {"checkpointed_boundary_authority": [entry]}})
+    assert boundary is not None
+    assert boundary.get("write_scope", []) == []
+    assert boundary["checkpointed_boundary_authority"]["active_count"] == 0
+    assert boundary["checkpointed_boundary_authority"]["active_write_scope"] == []
+
+
+def test_checkpointed_authority_supports_explicit_operator_decision_alias() -> None:
+    normalized, = normalize_checkpointed_boundary_authority_entries([{
+        "status": "approved",
+        "operator_decision": "approve",
+        "write_scope": ["worker/**"],
+        "source": "operator-test",
+        "recorded_at": "2026-01-01T00:00:00Z",
+    }])
+    assert normalized["active"] is True
+    assert normalized["decision"] == "approve"
+    assert normalized["status"] == "approved"
+
+
+def test_compact_boundary_authority_summary_never_becomes_authority() -> None:
+    compact = {
+        "schema_version": CHECKPOINTED_BOUNDARY_AUTHORITY_SCHEMA_VERSION,
+        "active_count": 1,
+        "inactive_count": 0,
+        "active_write_scope": ["**"],
+    }
+    coordination = {"checkpointed_boundary_authority": compact}
+    assert checkpointed_boundary_authority_summary(coordination) is None
+    assert checkpointed_boundary_authority_display_summary(coordination) == compact
+    boundary = goal_boundary({"coordination": coordination})
+    assert boundary is None or boundary.get("write_scope", []) == []
+    assert boundary is None or "checkpointed_boundary_authority" not in boundary
+
+
+def test_build_checkpointed_boundary_authority_entry_rejects_blank_status() -> None:
+    with pytest.raises(ValueError, match="boundary authority status is required"):
+        build_checkpointed_boundary_authority_entry(
+            write_scopes=["docs/**"],
+            source="operator-test",
+            status="   ",
+        )
 
 
 def test_declared_available_capabilities_preserves_layer_order_and_deduplicates() -> None:

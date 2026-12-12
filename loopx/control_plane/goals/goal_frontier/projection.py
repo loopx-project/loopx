@@ -331,6 +331,7 @@ def build_goal_frontier_projection(
     deferred_successors: PayloadView | None = None,
     vision_wait_state: PayloadView | None = None,
     fallback_gaps: Sequence[PayloadView] | None = None,
+    todo_backlog_hygiene: PayloadView | None = None,
 ) -> Payload:
     replan_required = autonomous_replan_is_required(replan_obligation)
     blockers: list[str] = []
@@ -399,4 +400,8 @@ def build_goal_frontier_projection(
         projection["vision_wait_state"] = vision_wait_state
     if replan_required and isinstance(replan_obligation, dict):
         projection["autonomous_replan_decision"] = build_autonomous_replan_decision(replan_obligation)
+    if isinstance(todo_backlog_hygiene, Mapping):
+        triage_hint = todo_backlog_hygiene.get("replan_triage_hint")
+        if isinstance(triage_hint, Mapping) and triage_hint.get("triage_recommended") is True:
+            projection["backlog_hygiene_triage"] = dict(triage_hint)
     return projection

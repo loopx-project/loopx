@@ -5,6 +5,7 @@ import json
 from hashlib import sha256
 from typing import Any
 
+from ..runtime.json_clone import clone_json_mapping, clone_json_value
 from .handoff_note import todo_read_source
 
 
@@ -26,15 +27,15 @@ class _CanonicalTodoSummary(dict[str, Any]):
         self.rollout_log_stat = rollout_log_stat
 
     def __deepcopy__(self, memo: dict[int, Any]) -> _CanonicalTodoSummary:
-        from copy import deepcopy
-        result = _CanonicalTodoSummary({}, read=deepcopy(self.read, memo),
-            expected=deepcopy(self.expected, memo), field=self.field, digest=self.digest,
+        result = _CanonicalTodoSummary({}, read=clone_json_value(self.read, memo=memo),
+            expected=clone_json_value(self.expected, memo=memo), field=self.field, digest=self.digest,
             basis=self.basis, request_identity=self.request_identity,
-            evaluations=deepcopy(self.evaluations, memo), source_row_fields=self.source_row_fields,
+            evaluations=clone_json_value(self.evaluations, memo=memo),
+            source_row_fields=self.source_row_fields,
             handoff_gates_evaluated=self.handoff_gates_evaluated,
-            rollout_log_stat=deepcopy(self.rollout_log_stat, memo))
+            rollout_log_stat=clone_json_value(self.rollout_log_stat, memo=memo))
         memo[id(self)] = result
-        result.update(deepcopy(dict(self), memo))
+        result.update(clone_json_mapping(self, memo=memo))
         return result
 
 

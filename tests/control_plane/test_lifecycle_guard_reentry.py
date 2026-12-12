@@ -226,3 +226,143 @@ def test_native_cli_context_exposes_the_same_bound_lifecycle_reentry(
     assert guard[guard.index("--turn-instance-id") + 1] == turn
     assert guard[guard.index("--runtime-profile") + 1] == "generic_cli"
     assert guard[guard.index("--registry") + 1] == str(tmp_path / "registry.json")
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_successor_replan_turn_rejects_turn_scoped_completion_and_recovers_historical_reentry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str,
+) -> None:
+    from loopx.rollout_event_log import append_rollout_event, build_rollout_event, rollout_event_log_path
+
+    # Part 1: A new Turn-scoped completion under successor_replan_required
+    # (delivery_allowed=false) must fail closed instead of binding
+    # completion_turn_key to a non-closeout Turn.
+    due_todo_id = "todo_due_replan_guard"
+    due_todo = {
+        "schema_version": "todo_item_v0", "archive_state": "active",
+        "source_section": "Agent Todo", "todo_id": due_todo_id, "role": "agent", "index": 1,
+        "text": "Review matured deferred work before delivery.", "status": "deferred", "done": False,
+        "task_class": "advancement_task", "claimed_by": AGENT, "last_actor_agent_id": AGENT,
+        "resume_when": "resume_at:2000-01-01T00:00:00Z",
+    }
+    upstream_dir = tmp_path / "upstream"
+    upstream_dir.mkdir()
+    call_new, runtime_new, _ = _fixture(
+        upstream_dir, monkeypatch, provider, initial_todos=[due_todo],
+    )
+    turn_new = "turn-successor-replan-block"
+    admitted = _guard(call_new, turn_new)
+    assert admitted["effective_action"] == "successor_replan_required"
+    assert admitted["normal_delivery_allowed"] is False
+    blocked = call_new(
+        "todo", "complete", "--goal-id", GOAL, "--todo-id", due_todo_id,
+        "--agent-id", AGENT, "--turn-instance-id", turn_new,
+        "--evidence", "Attempted direct completion without requalifying the Turn.",
+        expected_code=1,
+    )
+    assert blocked["ok"] is False
+    assert blocked["settlement_blocked_completion"] is True
+    assert "successor_replan_required" in blocked["error"]
+    assert call_new("todo", "list", "--goal-id", GOAL, "--todo-id", due_todo_id)["todo"]["status"] == "deferred"
+
+    # Part 2: An already-committed historical Todo completed under a
+    # successor_replan_required (closeout_required=false) Turn can still
+    # finish lifecycle_reentry --no-follow-up without breaking normal spend gates.
+    hist_id = "todo_historical_replan_done"
+    hist_turn = "2026-12-08T10:08:33Z"
+    hist_key = f"{GOAL}:{AGENT}:{hist_id}:{hist_turn}"
+    hist_todo = {
+        "schema_version": "todo_item_v0", "archive_state": "active",
+        "source_section": "Agent Todo", "todo_id": hist_id, "role": "agent", "index": 1,
+        "text": "Previously completed under non-closeout successor_replan_required.",
+        "status": "done", "done": True, "task_class": "advancement_task",
+        "claimed_by": AGENT, "last_actor_agent_id": AGENT,
+        "note": "Historical outcome already accepted.",
+        "completed_at": "2026-12-08T10:12:54Z", "updated_at": "2026-12-08T10:12:54Z",
+        "completion_turn_key": hist_key, "completion_continuation": "active_goal",
+    }
+    historical_dir = tmp_path / "historical"
+    historical_dir.mkdir()
+    call_hist, runtime_hist, _ = _fixture(
+        historical_dir, monkeypatch, provider, initial_todos=[hist_todo],
+    )
+    log_path = rollout_event_log_path(runtime_hist, GOAL)
+    append_rollout_event(log_path, build_rollout_event(
+        goal_id=GOAL, event_kind="quota_should_run", agent_id=AGENT,
+        run_id=hist_turn, status="successor_replan_required",
+        summary="historical non-closeout successor replan",
+        details={
+            "ok": True, "should_run": True, "must_attempt_work": True,
+            "delivery_allowed": False, "closeout_required": False,
+            "quiet_noop_allowed": False, "interaction_mode": "successor_replan_required",
+            "todo_id": hist_id, "selected_todo_id": hist_id,
+            "turn_instance_id": hist_turn, "settlement_effect_id": hist_key,
+        },
+    ))
+    append_rollout_event(log_path, build_rollout_event(
+        goal_id=GOAL, event_kind="todo_complete", agent_id=AGENT,
+        todo_id=hist_id, run_id=hist_turn, status="done",
+        summary=f"todo complete recorded for {hist_id}",
+        details={
+            "command": "todo", "todo_command": "complete", "role": "agent",
+            "changed": True, "no_followup": False,
+            "completion_continuation": "active_goal", "settlement_effect_id": hist_key,
+        },
+    ))
+    closed = call_hist(
+        "todo", "complete", "--goal-id", GOAL, "--todo-id", hist_id,
+        "--agent-id", AGENT, "--completion-identity-key", hist_key,
+        "--no-follow-up",
+    )
+    assert closed["ok"] is True, closed
+    assert closed["completion_continuation"] == "no_followup"
+    assert closed["completion_recovery"] == "lifecycle_reentry_terminal_closeout"
+    assert closed["settlement_identity"]["effect_id"] == hist_key
+
+    # Part 3: A normal delivery Turn without writeback/spend receipts still
+    # fails closed on lifecycle_reentry --no-follow-up.
+    normal_id = "todo_normal_unsettled_done"
+    normal_turn = "2026-12-08T11:00:00Z"
+    normal_key = f"{GOAL}:{AGENT}:{normal_id}:{normal_turn}"
+    normal_todo = {
+        **hist_todo,
+        "todo_id": normal_id,
+        "text": "Normal delivery completion missing writeback and spend.",
+        "completion_turn_key": normal_key,
+    }
+    normal_dir = tmp_path / "normal_unsettled"
+    normal_dir.mkdir()
+    call_normal, runtime_normal, _ = _fixture(
+        normal_dir, monkeypatch, provider, initial_todos=[normal_todo],
+    )
+    normal_log = rollout_event_log_path(runtime_normal, GOAL)
+    append_rollout_event(normal_log, build_rollout_event(
+        goal_id=GOAL, event_kind="quota_should_run", agent_id=AGENT,
+        run_id=normal_turn, status="normal_run",
+        summary="normal delivery admission",
+        details={
+            "ok": True, "should_run": True, "must_attempt_work": True,
+            "delivery_allowed": True, "closeout_required": True,
+            "quiet_noop_allowed": False, "interaction_mode": "bounded_delivery",
+            "todo_id": normal_id, "selected_todo_id": normal_id,
+            "turn_instance_id": normal_turn, "settlement_effect_id": normal_key,
+        },
+    ))
+    append_rollout_event(normal_log, build_rollout_event(
+        goal_id=GOAL, event_kind="todo_complete", agent_id=AGENT,
+        todo_id=normal_id, run_id=normal_turn, status="done",
+        summary=f"todo complete recorded for {normal_id}",
+        details={
+            "command": "todo", "todo_command": "complete", "role": "agent",
+            "changed": True, "no_followup": False,
+            "completion_continuation": "active_goal", "settlement_effect_id": normal_key,
+        },
+    ))
+    denied = call_normal(
+        "todo", "complete", "--goal-id", GOAL, "--todo-id", normal_id,
+        "--agent-id", AGENT, "--completion-identity-key", normal_key,
+        "--no-follow-up",
+        expected_code=1,
+    )
+    assert denied["ok"] is False
+    assert "matching writeback and quota spend receipts" in str(denied.get("error") or "")

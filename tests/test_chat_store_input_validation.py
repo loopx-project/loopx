@@ -104,26 +104,67 @@ def test_managed_admission_uses_terminal_observations_and_full_replay(
     path = store._turn_path(sid, tid)
     assert store.queued_turns(sid, strict=True) == []
 
-    read_json = chat_store._read_json
+    read_text = Path.read_text
     reads = []
 
-    def observe_read(candidate: Path) -> dict:
+    def observe_read(candidate: Path, *args, **kwargs):
         if candidate == path:
             reads.append(candidate)
-        return read_json(candidate)
+        return read_text(candidate, *args, **kwargs)
 
-    monkeypatch.setattr(chat_store, "_read_json", observe_read)
+    monkeypatch.setattr(Path, "read_text", observe_read)
     _, created = store.create_turn(sid, client_turn_id="new-managed", message="New App request")
     assert created
     if file_change_fingerprint(path) is not None:
         assert not reads
 
     store.update_turn(sid, tid, response={"message": "Updated App answer"})
+    reads.clear()
     replay, created = store.create_turn(sid, **request)
     assert not created
     assert replay["turn_id"] == tid and replay["response"]["message"] == "Updated App answer"
+    assert reads
     with pytest.raises(ValueError, match="different request"):
         store.create_turn(sid, **{**request, "message": "Conflicting App request"})
+
+
+def test_settled_managed_replay_skips_later_unverified_history(tmp_path, monkeypatch):
+    from loopx.chat import ingress_discovery
+    from loopx.chat.ingress_common import ChatTurnAcceptanceReadError
+
+    store, sid = _dedup_store(tmp_path)
+    request = {"client_turn_id": "original-managed", "message": "Original App request"}
+    original, _ = store.create_turn(sid, **request)
+    tid = original["turn_id"]
+    store.update_turn(sid, tid, status="completed", response={"message": "Original answer"})
+    assert store.release_active_turn(sid, tid)
+    original_path = store._turn_path(sid, tid)
+    damaged_path = store._turn_path(sid, "unrelated-history")
+    damaged_path.write_text("{")
+    messages = store.messages(sid)
+    original_bytes = original_path.read_bytes()
+
+    # Exercise both directory orders without depending on the host filesystem.
+    order = [original_path, damaged_path]
+    monkeypatch.setattr(ingress_discovery, "iter_directory_entries",
+                        lambda directory, *, match: (list(order), {}))
+
+    replay = store.accept_managed_turn(sid, **request)
+    assert replay.turn["turn_id"] == tid
+    assert replay.turn["response"]["message"] == "Original answer"
+    assert not replay.created
+    assert not replay.dispatch_required
+    with pytest.raises(ValueError, match="different request"):
+        store.accept_managed_turn(sid, **{**request, "message": "Different request"})
+    with pytest.raises(ChatTurnAcceptanceReadError):
+        store.accept_managed_turn(sid, client_turn_id="new-managed", message="New request")
+
+    order.reverse()
+    with pytest.raises(ChatTurnAcceptanceReadError):
+        store.accept_managed_turn(sid, **request)
+    assert store.messages(sid) == messages
+    assert original_path.read_bytes() == original_bytes
+    assert set(original_path.parent.glob("*.json")) == {original_path, damaged_path}
 
 
 @pytest.mark.parametrize("managed", [False, True])
@@ -360,3 +401,20 @@ def test_concurrent_message_id_conflict_appends_only_one_payload(
     assert ("appended", stored["text"]) in outcomes
     conflict = next(detail for status, detail in outcomes if status == "conflict")
     assert "message_id" in conflict and "text" in conflict
+
+
+def test_public_session_projects_continuation_reply_routes_only_when_present(tmp_path: Path) -> None:
+    store, sid = _dedup_store(tmp_path)
+    base = store.load_session(sid)
+    assert base is not None
+    plain = store.public_session(base)
+    assert "continuation_reply_route" not in plain
+    assert "continuation_reply_routes" not in plain
+
+    with_routes = store.public_session({
+        **base,
+        "continuation_reply_route": "team-collab",
+        "continuation_reply_routes": ["team-requirements", "team-collab", "", None],
+    })
+    assert with_routes["continuation_reply_route"] == "team-collab"
+    assert with_routes["continuation_reply_routes"] == ["team-requirements", "team-collab"]

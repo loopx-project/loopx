@@ -158,7 +158,11 @@ def test_readback_mismatch_fails_closed_after_append(
     # read side blind, it must refuse the claim instead of reporting success.
     # The unpatched twin above is what makes this refusal about the read side
     # rather than about the fixture.
-    monkeypatch.setattr(runtime_projection_writer, "load_index", lambda path: ([], 0))
+    monkeypatch.setattr(
+        runtime_projection_writer,
+        "has_complete_runtime_projection",
+        lambda *_args, **_kwargs: False,
+    )
 
     with pytest.raises(OSError, match="did not pass index readback"):
         _call(tmp_path)
@@ -166,3 +170,127 @@ def test_readback_mismatch_fails_closed_after_append(
     # The guard protects the claim, not the bytes: the append already landed, so
     # a caller that retries must be prepared to meet `already_current`.
     assert len(_index_rows(tmp_path)) == 1
+
+
+def test_streaming_projection_stats_only_matching_rows_and_preserves_identity_updates(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    runs_dir = tmp_path / "runtime" / "goals" / GOAL_ID / "runs"
+    runs_dir.mkdir(parents=True, exist_ok=True)
+    index_path = runs_dir / "index.jsonl"
+    json_file = runs_dir / "matched.json"
+    md_file = runs_dir / "matched.md"
+    json_file.write_text("{}\n", encoding="utf-8")
+    md_file.write_text("# matched\n", encoding="utf-8")
+
+    marker = _record()[MARKER_FIELD]
+    identity = tuple(marker[field] for field in IDENTITY_FIELDS)
+    unrelated = [
+        json.dumps(
+            {
+                "generated_at": f"2026-09-25T08:{i:02d}:00+08:00",
+                "classification": "unrelated_run",
+                "json_path": str(runs_dir / f"missing-{i}.json"),
+                "markdown_path": str(runs_dir / f"missing-{i}.md"),
+            }
+        )
+        for i in range(40)
+    ]
+    # Escape the first letter of marker_field to verify \u-escaped JSON keys still parse.
+    escaped_key = f"\\u{ord(MARKER_FIELD[0]):04x}{MARKER_FIELD[1:]}"
+    escaped_row = (
+        '{"generated_at": "2026-09-25T09:00:00+08:00", '
+        f'"json_path": {json.dumps(str(json_file))}, '
+        f'"markdown_path": {json.dumps(str(md_file))}, '
+        f'"{escaped_key}": {json.dumps(marker)}}}'
+    )
+    index_path.write_text("\n".join([*unrelated, escaped_row]) + "\n", encoding="utf-8")
+
+    observed_counts: list[int] = []
+    real_observe = runtime_projection_writer._observe_run_artifacts
+
+    def spy_observe(records: Any, **kwargs: Any) -> None:
+        observed_counts.append(len(list(records)))
+        real_observe(records, **kwargs)
+
+    real_loads = json.loads
+    parse_calls = 0
+
+    def spy_loads(payload: str) -> Any:
+        nonlocal parse_calls
+        parse_calls += 1
+        return real_loads(payload)
+
+    monkeypatch.setattr(runtime_projection_writer, "_observe_run_artifacts", spy_observe)
+    monkeypatch.setattr(json, "loads", spy_loads)
+
+    assert runtime_projection_writer.has_complete_runtime_projection(
+        index_path,
+        runs_dir=runs_dir,
+        goal_id=GOAL_ID,
+        marker_field=MARKER_FIELD,
+        identity_fields=IDENTITY_FIELDS,
+        identity=identity,
+    ) is True
+    assert parse_calls == 1
+    assert observed_counts == [1]
+
+    # A later row sharing index_identity that clears marker_field invalidates the earlier match.
+    override_row = json.dumps(
+        {
+            "generated_at": "2026-09-25T09:00:00+08:00",
+            "json_path": str(json_file),
+            "markdown_path": str(md_file),
+            MARKER_FIELD: None,
+        }
+    )
+    index_path.write_text(
+        "\n".join([*unrelated, escaped_row, override_row]) + "\n",
+        encoding="utf-8",
+    )
+    assert runtime_projection_writer.has_complete_runtime_projection(
+        index_path,
+        runs_dir=runs_dir,
+        goal_id=GOAL_ID,
+        marker_field=MARKER_FIELD,
+        identity_fields=IDENTITY_FIELDS,
+        identity=identity,
+    ) is False
+
+
+def test_derive_open_replan_obligation_inventory_skips_eager_artifact_stat(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import loopx.history as history_mod
+    from loopx.control_plane.status.autonomous_replan_projection import (
+        derive_open_replan_obligation_inventory,
+    )
+
+    runs_dir = tmp_path / "goals" / GOAL_ID / "runs"
+    runs_dir.mkdir(parents=True, exist_ok=True)
+    (runs_dir / "index.jsonl").write_text(
+        json.dumps(
+            {
+                "generated_at": "2026-09-25T09:00:00+08:00",
+                "classification": "quota_monitor_poll",
+                "agent_id": "codex-peer-a",
+                "json_path": str(runs_dir / "missing.json"),
+                "markdown_path": str(runs_dir / "missing.md"),
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    def forbid_stat(*_args: Any, **_kwargs: Any) -> None:
+        raise AssertionError("_observe_run_artifacts must not run for replan derivation")
+
+    monkeypatch.setattr(history_mod, "_observe_run_artifacts", forbid_stat)
+    result = derive_open_replan_obligation_inventory(
+        runtime_root=tmp_path,
+        goal_id=GOAL_ID,
+        goal={"id": GOAL_ID},
+    )
+    assert isinstance(result, dict)

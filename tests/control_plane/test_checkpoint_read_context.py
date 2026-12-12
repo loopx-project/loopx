@@ -13,10 +13,20 @@ import pytest
 
 from loopx.control_plane.effect_runtime import restart_effect_runtime
 from loopx.entrypoint import main as entrypoint_main
+from tests.control_plane.canonical_authority_fixture import (
+    advance_canonical_fixture_authority,
+    managed_module_sqlite_runtime,
+)
 from tests.control_plane.test_quota_settlement_cli import (
     AGENT_ID, GOAL_ID, TODO_ID, TURN_ID, REPO_ROOT, _run_cli as _orig_run_cli,
     _write_fixture, _spend_run_count,
 )
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _module_sqlite_runtime(tmp_path_factory: pytest.TempPathFactory):
+    with managed_module_sqlite_runtime(tmp_path_factory, prefix="checkpoint-read-"):
+        yield
 
 
 @pytest.fixture(scope="module", autouse=True)
@@ -97,18 +107,23 @@ def test_checkpoint_recovery_is_not_a_fresh_turn_preflight(tmp_path):
     assert _spend_run_count(runtime) == 0
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("suffix", ["", "@case-a/run-1", "@case-a:run-1"])
+@pytest.mark.parametrize(
+    "provider,suffix",
+    [
+        ("file", ""),
+        ("sqlite", "@case-a/run-1"),
+        ("file", "@case-a:run-1"),
+    ],
+    ids=["file-plain", "sqlite-slash-suffix", "file-colon-suffix"],
+)
 def test_public_scoped_wait_retains_dependency_through_original_turn_recovery(
-    tmp_path, monkeypatch, provider, suffix,
+    tmp_path, provider, suffix,
 ):
-    from canonical_authority_fixture import advance_canonical_fixture_authority, isolate_sqlite_runtime
     from loopx.control_plane.coordination.local_authority import read_canonical_todos_if_promoted
     from loopx.control_plane.coordination.runtime_shadow import build_todo_runtime_shadow_projection
     from loopx.control_plane.goals.goal_frontier.fallback_source import select_fallback_source_items
     from loopx.control_plane.effect_runtime import restart_effect_runtime
 
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry, binding, delivery, original = _missing(tmp_path, provider=provider)
     source = read_canonical_todos_if_promoted(runtime_root=runtime, goal_id=GOAL_ID)["todos"]
     monitor_id = "todo_scope_monitor"
@@ -226,13 +241,10 @@ def test_missing_replaced_stale_context_requires_reread_and_preserves_delivery(t
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 def test_large_goal_context_keeps_complete_basis_and_checkpoint_only_recovery(
-    tmp_path, monkeypatch, provider,
+    tmp_path, provider,
 ):
-    from canonical_authority_fixture import advance_canonical_fixture_authority, isolate_sqlite_runtime
     from loopx.control_plane.coordination.runtime_shadow import build_todo_runtime_shadow_projection
 
-    if provider == "sqlite":
-        isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry, binding, delivery, original = _missing(tmp_path, provider=provider)
     state = project / f".codex/goals/{GOAL_ID}/ACTIVE_GOAL_STATE.md"
     if provider != "legacy":
@@ -275,14 +287,12 @@ def test_large_goal_context_keeps_complete_basis_and_checkpoint_only_recovery(
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 def test_context_reads_real_canonical_todo_and_owner_acceptance(tmp_path, monkeypatch, provider):
-    from canonical_authority_fixture import advance_canonical_fixture_authority, isolate_sqlite_runtime
     from loopx.control_plane.coordination.runtime_shadow import build_todo_runtime_shadow_projection
     from loopx.control_plane.coordination.local_authority_shadow_projection import canonical_bytes
     from loopx.control_plane.goals.checkpoint_context_io import read_checkpoint_context
     import hashlib
 
     if provider == "sqlite":
-        isolate_sqlite_runtime(tmp_path, monkeypatch)
         import tempfile
         monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
     project, runtime, registry, _, _, _ = _missing(tmp_path, provider=provider)

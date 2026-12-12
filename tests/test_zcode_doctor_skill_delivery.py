@@ -12,7 +12,9 @@ from loopx.slash_command_install import inspect_skill_facades, install_slash_com
 
 
 @pytest.fixture
-def doctor_context(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
+def doctor_context(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, installed_oar_manifest: None
+) -> Path:
     """Keep general doctor infrastructure and all host state in synthetic fixtures."""
     home = tmp_path / "home"
     zcode_home = home / ".zcode"

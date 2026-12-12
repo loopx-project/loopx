@@ -18,6 +18,12 @@ from pathlib import Path
 from typing import Any
 
 from .dsh import STEWARD_SEGMENT_ENV, managed_dsh_chat_binding
+from .ark_ma_chat_adapter import (
+    ARK_MA_CHAT_ADAPTER_KIND,
+    ARK_MA_CHAT_AGENT_ID,
+    ARK_MA_CHAT_DISPLAY_NAME,
+    ark_ma_chat_readiness,
+)
 from ..control_plane.operator_provider import operator_provider_environ
 from ..control_plane.turn_driver.host_binding import MANAGED_TURN_HOST
 from ..hosts.kiro_cli import (
@@ -47,17 +53,27 @@ OAR_CHAT_RUNTIME_BY_AGENT_ID: dict[str, dict[str, str]] = {
     spec["agent_id"]: spec for spec in OAR_CHAT_RUNTIME_SPECS
 }
 
+# Built-in OAR CLI endpoints explicitly authorized for managed Goal sessions
+# running with disclosed `unrestricted_explicit` permissions. Ordinary read-only
+# chats remain fail-closed with `oar_read_only_unavailable`.
+OAR_MANAGED_UNRESTRICTED_AGENT_IDS: frozenset[str] = frozenset({"agy-cli", "pi", "opencode"})
+OAR_MANAGED_UNRESTRICTED_RUNTIME_IDS: frozenset[str] = frozenset(
+    OAR_CHAT_RUNTIME_BY_AGENT_ID[agent_id]["runtime_id"]
+    for agent_id in OAR_MANAGED_UNRESTRICTED_AGENT_IDS
+)
+
 
 def oar_chat_endpoints(*, include_unavailable: bool = False) -> list[dict[str, Any]]:
     """Live PATH-probed capability rows for additional built-in OAR CLI runtimes."""
     rows: list[dict[str, Any]] = []
     for spec in OAR_CHAT_RUNTIME_SPECS:
         readiness = _executable_readiness(spec["executable"])
-        if not include_unavailable and readiness.get("available") is not True:
+        executable_installed = readiness.get("available") is True
+        if not include_unavailable and not executable_installed:
             continue
         # Core Chat opens these runtimes read-only. Their native tools currently
         # have no verified read-only mode, even when the executable is installed.
-        if readiness["available"]:
+        if executable_installed:
             readiness.update(available=False, unavailable_reason="oar_read_only_unavailable")
         rows.append(
             {
@@ -66,9 +82,14 @@ def oar_chat_endpoints(*, include_unavailable: bool = False) -> list[dict[str, A
                 "adapter_kind": OAR_CHAT_ADAPTER_KIND,
                 "oar_runtime_id": spec["runtime_id"],
                 **readiness,
+                "executable_installed": executable_installed,
+                "managed_unrestricted_available": bool(
+                    executable_installed and spec["agent_id"] in OAR_MANAGED_UNRESTRICTED_AGENT_IDS
+                ),
                 "streaming": True,
                 "resume": True,
                 "interrupt": True,
+                "steering": True,
                 "tool_calls": True,
                 # These OAR CLI runtimes refuse per-session native permission
                 # overrides and cannot enforce a read-only native tool sandbox.
@@ -105,6 +126,23 @@ def managed_host_capability(runtime_root: Path | None = None, *, verify_installa
         "sandbox_mode": STEWARD_SEGMENT_ENV["DSH_PERMISSION_MODE"],
         "execution_profile": profile,
         "output_token_budget": binding.get("output_token_budget"),
+        "source": "builtin",
+    }
+
+
+def ark_ma_chat_capability() -> dict[str, Any]:
+    """Live readiness row for Ark Managed Agent sessions (default-off until configured)."""
+    return {
+        "agent_id": ARK_MA_CHAT_AGENT_ID,
+        "display_name": ARK_MA_CHAT_DISPLAY_NAME,
+        "adapter_kind": ARK_MA_CHAT_ADAPTER_KIND,
+        **ark_ma_chat_readiness(),
+        "streaming": True,
+        "resume": True,
+        "interrupt": True,
+        "steering": False,
+        "tool_calls": True,
+        "trust_scope": "remote_sandbox",
         "source": "builtin",
     }
 
@@ -242,5 +280,6 @@ def builtin_chat_endpoints(
             "source": "builtin",
         },
         managed_host_capability(runtime_root),
+        ark_ma_chat_capability(),
         *oar_chat_endpoints(include_unavailable=include_unavailable_oar),
     ]

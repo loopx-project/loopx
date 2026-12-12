@@ -5,8 +5,10 @@ Installed clients resolve the packaged node_modules normally.
 """
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 import hashlib
+from itertools import islice
 import json
 import os
 from pathlib import Path, PurePosixPath
@@ -75,18 +77,36 @@ def _locked_packages(root: Path) -> dict[str, dict]:
 
 
 def _bundle_files(directory: Path) -> dict[str, str]:
-    files = {}
     modules = directory / "node_modules"
     if modules.is_symlink() or not modules.is_dir():
         raise RuntimeError("OAR dependency bundle has no private node_modules tree")
-    for path in sorted(modules.rglob("*")):
+
+    def read_entry(path: Path) -> tuple[str, str] | None:
         if path.is_symlink():
             raise RuntimeError("OAR dependency bundles cannot contain symbolic links")
-        if path.is_file():
-            if path.suffix.lower() in {".node", ".dll", ".dylib", ".so", ".exe"}:
-                raise RuntimeError("OAR dependency bundle contains a platform-specific binary")
-            files[path.relative_to(directory).as_posix()] = _sha256(path)
+        if not path.is_file():
+            return None
+        if path.suffix.lower() in {".node", ".dll", ".dylib", ".so", ".exe"}:
+            raise RuntimeError("OAR dependency bundle contains a platform-specific binary")
+        return path.relative_to(directory).as_posix(), _sha256(path)
+
+    paths = iter(sorted(modules.rglob("*")))
+    if sys.platform != "darwin":
+        return dict(entry for entry in map(read_entry, paths) if entry is not None)
+
+    files = {}
+    # Overlap file opens while keeping the verified tree order and a bounded batch.
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        while batch := list(islice(paths, 64)):
+            files.update(entry for entry in pool.map(read_entry, batch) if entry is not None)
     return files
+
+
+def _validate_package_versions(directory: Path, packages: dict[str, dict]) -> None:
+    for name, metadata in packages.items():
+        package = json.loads((directory / name / "package.json").read_text(encoding="utf-8"))
+        if package.get("version") != metadata["version"]:
+            raise RuntimeError(f"OAR bundled package version differs from the lock: {name}")
 
 
 def validate_oar_bundle(root: Path, directory: Path | None = None) -> Path:
@@ -104,15 +124,72 @@ def validate_oar_bundle(root: Path, directory: Path | None = None) -> Path:
         raise RuntimeError("OAR dependency bundle does not match the locked package set")
     if manifest.get("files") != _bundle_files(directory):
         raise RuntimeError("OAR dependency bundle files changed or are missing")
-    for name, metadata in packages.items():
-        package = json.loads((directory / name / "package.json").read_text(encoding="utf-8"))
-        if package.get("version") != metadata["version"]:
-            raise RuntimeError(f"OAR bundled package version differs from the lock: {name}")
+    _validate_package_versions(directory, packages)
     return directory
 
 
+def _strip_nested_module_trees(directory: Path) -> bool:
+    has_hard_links = False
+    with os.scandir(directory) as scanner:
+        entries = list(scanner)
+    for entry in entries:
+        path = Path(entry.path)
+        if entry.name == "node_modules":
+            if entry.is_dir(follow_symlinks=False):
+                shutil.rmtree(path)
+            else:
+                path.unlink()
+        elif entry.is_dir(follow_symlinks=False):
+            has_hard_links |= _strip_nested_module_trees(path)
+        elif entry.is_file(follow_symlinks=False):
+            has_hard_links |= entry.stat(follow_symlinks=False).st_nlink > 1
+        elif not entry.is_symlink():
+            raise RuntimeError("OAR dependency bundle contains an unexpected file type")
+    return has_hard_links
+
+
+def _relocate_package(source: Path, target: Path, *, copy_required: bool = False) -> None:
+    if not copy_required:
+        try:
+            source.rename(target)
+            return
+        except PermissionError:
+            pass
+    shutil.copytree(source, target, symlinks=True, ignore=shutil.ignore_patterns("node_modules"))
+
+
+def _move_locked_packages(install: Path, bundle: Path, packages: dict[str, dict]) -> None:
+    install = install.resolve()
+    holding = install.parent / "locked-packages"
+    holding.mkdir()
+    staged: dict[str, Path] = {}
+    # Park locked descendants first so a parent can discard its remaining
+    # node_modules without removing any of the dependencies the lock selects.
+    for index, name in enumerate(sorted(packages, reverse=True)):
+        source = install / name
+        if source.resolve() != source or not source.is_dir():
+            raise RuntimeError(f"OAR package must be a private installed directory: {name}")
+        package = json.loads((source / "package.json").read_text(encoding="utf-8"))
+        if package.get("version") != packages[name]["version"]:
+            raise RuntimeError(f"npm installed a different OAR dependency: {name}")
+        parked = holding / str(index)
+        _relocate_package(source, parked)
+        staged[name] = parked
+    for name in sorted(staged):
+        parked = staged[name]
+        target = bundle / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        # A copied package has its own files even if npm supplied hard links.
+        # Copy for that case and when file permissions prevent pruning in place.
+        try:
+            copy_required = _strip_nested_module_trees(parked)
+        except PermissionError:
+            copy_required = True
+        _relocate_package(parked, target, copy_required=copy_required)
+
+
 @contextmanager
-def prepared_oar_bundle(root: Path) -> Iterator[Path | None]:
+def prepared_oar_bundle(root: Path, *, staging_parent: Path | None = None) -> Iterator[Path | None]:
     """Reuse a verified sdist bundle, or prepare one in an isolated build tree."""
     if not (root / OAR_DIRECTORY / "session_host_server.ts").is_file():
         yield None  # Small non-OAR distributions retain their existing build behavior.
@@ -127,7 +204,7 @@ def prepared_oar_bundle(root: Path) -> Iterator[Path | None]:
     npm = shutil.which("npm.cmd" if os.name == "nt" else "npm")
     if npm is None:
         raise RuntimeError("Building OAR from a checkout requires Node.js and npm; install a wheel to use its bundled runtime")
-    with tempfile.TemporaryDirectory(prefix="loopx-oar-build-") as temporary:
+    with tempfile.TemporaryDirectory(prefix="loopx-oar-build-", dir=staging_parent) as temporary:
         staging = Path(temporary)
         install = staging / "install"
         install.mkdir()
@@ -142,15 +219,7 @@ def prepared_oar_bundle(root: Path) -> Iterator[Path | None]:
         if _inputs(root) != inputs:
             raise RuntimeError("OAR npm manifest/lock changed during the build")
         bundle = staging / "bundle"
-        for name, metadata in sorted(packages.items()):
-            source = install / name
-            package = json.loads((source / "package.json").read_text(encoding="utf-8"))
-            if package.get("version") != metadata["version"]:
-                raise RuntimeError(f"npm installed a different OAR dependency: {name}")
-            # Nested locked packages are copied through their own exact lock entry.
-            # Keep all published resources and licenses; omit npm's .bin links.
-            shutil.copytree(source, bundle / name, symlinks=True,
-                            ignore=shutil.ignore_patterns("node_modules"))
+        _move_locked_packages(install, bundle, packages)
         manifest = {
             "schema_version": _BUNDLE_SCHEMA,
             "inputs": inputs,
@@ -160,7 +229,12 @@ def prepared_oar_bundle(root: Path) -> Iterator[Path | None]:
         (bundle / BUNDLE_MANIFEST).write_text(
             json.dumps(manifest, sort_keys=True, indent=2) + "\n", encoding="utf-8",
         )
-        yield validate_oar_bundle(root, bundle)
+        # The manifest hashes come directly from this private staged tree.
+        # Recheck the source inputs before handing it to the installer or builder.
+        if _inputs(root) != inputs:
+            raise RuntimeError("OAR npm manifest/lock changed during the build")
+        _validate_package_versions(bundle, packages)
+        yield bundle
 
 
 def copy_oar_bundle(bundle: Path | None, destination: Path) -> None:
@@ -193,9 +267,21 @@ def stage_installed_oar(root: Path, destination: Path, *, prebuilt: bool) -> Non
     target = destination / OAR_DIRECTORY
     if prebuilt or (target / BUNDLE_MANIFEST).exists() or (target / "node_modules").exists():
         validate_oar_bundle(destination)
-    else:
-        with prepared_oar_bundle(destination) as bundle:
-            copy_oar_bundle(bundle, destination)
+        return
+
+    # The source installer owns this candidate. Prepare the verified tree on
+    # the same filesystem so it can be moved into place without another copy.
+    with prepared_oar_bundle(destination, staging_parent=target) as bundle:
+        if bundle is None or bundle == target:
+            return
+        prepared_modules = bundle / "node_modules"
+        installed_modules = target / "node_modules"
+        prepared_modules.rename(installed_modules)
+        try:
+            (bundle / BUNDLE_MANIFEST).rename(target / BUNDLE_MANIFEST)
+        except OSError:
+            installed_modules.rename(prepared_modules)
+            raise
 
 
 if __name__ == "__main__":

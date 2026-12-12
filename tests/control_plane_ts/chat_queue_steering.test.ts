@@ -36,6 +36,65 @@ test("native readback requires the saved client ID and its original thread, Turn
   ]) assert.equal(planChatSteeringReadback({...input, items, inventory_complete: true}).action, "unresolved");
 });
 
+test("OAR persisted steering confirmation requires exact host, session, turn, ingress, and landing binding", () => {
+  for (const [landed, deliveryMode] of [["steered", "mid_turn_steer"], ["queued", "queued_next_turn"]] as const) {
+    const native = {
+      adapter_kind: "oar_runtime",
+      session_id: "sess-oar-1",
+      client_ingress_id: "ingress-oar-1",
+      local_turn_id: "active",
+      thread_id: "native-agy-1",
+      turn_id: "oar-turn-1",
+      client_message_id: "loopx-steer-expected",
+      landed,
+      delivery_mode: deliveryMode,
+    };
+    const pendingReceipt = {
+      client_ingress_id: "ingress-oar-1",
+      mode: "live_steering",
+      status: "pending",
+      expected_turn_id: "active",
+      error_code: null,
+      message: "Adjust plan.",
+      native_steering: native,
+    };
+    const input = {
+      receipt: pendingReceipt,
+      session_id: "sess-oar-1",
+      session_adapter_kind: "oar_runtime",
+      expected_client_message_id: "loopx-steer-expected",
+      session_thread_id: "native-agy-1",
+      adapter_thread_id: "native-agy-1",
+      turn: {turn_id: "active", upstream_turn_id: "oar-turn-1"},
+    };
+    assert.deepEqual(planChatSteeringReadback(input), {
+      action: "confirmed",
+      landed,
+      delivery_mode: deliveryMode,
+    });
+
+    for (const change of [
+      {session_adapter_kind: "codex_app_server"},
+      {session_id: "sess-other"},
+      {expected_client_message_id: "loopx-steer-other"},
+      {session_thread_id: "other-thread"},
+      {adapter_thread_id: "other-thread"},
+      {turn: {turn_id: "other-turn", upstream_turn_id: "oar-turn-1"}},
+      {turn: {turn_id: "active", upstream_turn_id: "oar-turn-other"}},
+      {receipt: {...pendingReceipt, status: "failed", error_code: "live_steering_rejected"}},
+      {receipt: {...pendingReceipt, error_code: "live_steering_rejected"}},
+      {receipt: {...pendingReceipt, native_steering: {...native, landed: undefined, delivery_mode: undefined}}},
+      {receipt: {...pendingReceipt, native_steering: {...native, delivery_mode: landed === "steered" ? "queued_next_turn" : "mid_turn_steer"}}},
+      {receipt: {...pendingReceipt, native_steering: {...native, adapter_kind: "codex_app_server"}}},
+      {receipt: {...pendingReceipt, native_steering: {...native, session_id: "sess-other"}}},
+      {receipt: {...pendingReceipt, native_steering: {...native, client_ingress_id: "ingress-other"}}},
+      {receipt: {...pendingReceipt, native_steering: {...native, client_message_id: "loopx-steer-other"}}},
+    ]) {
+      assert.equal(planChatSteeringReadback({...input, ...change}).action, "unresolved");
+    }
+  }
+});
+
 test("input changes require the exact unclaimed web input revision, without native steering", () => {
   const f = facts();
   const request = {action: "edit", expected_revision: 0, operation_id: "edit-1", message: "Corrected input"};

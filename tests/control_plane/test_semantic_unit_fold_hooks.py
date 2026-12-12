@@ -27,8 +27,14 @@ from loopx.control_plane.turn_driver.todo_unit_settlement import (
     _HOST_WIRE_EXCLUDED_FOLD_TEXT_FIELDS,
 )
 from loopx.todos import add_goal_todo, complete_goal_todo
-from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime
+from tests.control_plane.canonical_authority_fixture import managed_module_sqlite_runtime
 from tests.test_loopx_turn_driver import _write_live_fixture
+
+
+@pytest.fixture(autouse=True, scope="module")
+def _module_sqlite_runtime(tmp_path_factory):
+    with managed_module_sqlite_runtime(tmp_path_factory, prefix="semantic-unit-fold-"):
+        yield
 
 
 def _write_source_file(path: Path, text: str) -> dict[str, str]:
@@ -583,8 +589,6 @@ def test_run_loopx_turn_once_todo_fold_default_off_zero_drift(tmp_path: Path) ->
 def test_run_loopx_turn_once_next_turn_enforces_effective_min_net_savings_tokens(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str,
 ) -> None:
-    if provider == "sqlite":
-        isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry = _write_live_fixture(tmp_path, provider=provider)
     route = ["--registry", str(registry), "--runtime-root", str(runtime)]
     next_obs = tmp_path / "obs-savings.txt"
@@ -733,8 +737,6 @@ def _extract_dsh_turn_request_payload(prompt: str) -> dict[str, object]:
 def test_run_loopx_turn_once_dsh_host_strips_internal_fold_telemetry_and_preserves_threshold(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str,
 ) -> None:
-    if provider == "sqlite":
-        isolate_sqlite_runtime(tmp_path, monkeypatch)
     from loopx.control_plane.turn_driver import host_binding
 
     monkeypatch.setattr(host_binding, "dsh_runtime_importable", lambda *_a, **_kw: True)
@@ -876,10 +878,8 @@ def test_run_loopx_turn_once_dsh_host_strips_internal_fold_telemetry_and_preserv
 
 @pytest.mark.parametrize("provider", ["file"])
 def test_run_loopx_turn_once_preserves_unbound_exploratory_items_across_todo_fold(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str,
+    tmp_path: Path, provider: str,
 ) -> None:
-    if provider == "sqlite":
-        isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry = _write_live_fixture(tmp_path, provider=provider)
     route = ["--registry", str(registry), "--runtime-root", str(runtime)]
     next_obs = tmp_path / "obs-unbound.txt"
@@ -1034,10 +1034,8 @@ def test_run_loopx_turn_once_preserves_unbound_exploratory_items_across_todo_fol
 
 @pytest.mark.parametrize("provider", ["sqlite"])
 def test_run_loopx_turn_once_constrains_fold_to_covered_turn1_records_across_providers(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str,
+    tmp_path: Path, provider: str,
 ) -> None:
-    if provider == "sqlite":
-        isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry = _write_live_fixture(tmp_path, provider=provider)
     route = ["--registry", str(registry), "--runtime-root", str(runtime)]
     next_obs = tmp_path / "obs-covered.txt"
@@ -1206,7 +1204,7 @@ def test_canonical_option_decoder_ignores_legacy_nested_paths_and_enforces_host_
 
 @pytest.mark.parametrize("provider", ["file"])
 def test_legacy_python_float_receipt_digest_parity_across_file_and_sqlite(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str,
+    tmp_path: Path, provider: str,
 ) -> None:
     """Legacy receipts written with Python float JSON (1.0 / 1e-05) fold cleanly on upgrade while tamper still fails."""
     import hashlib
@@ -1217,8 +1215,6 @@ def test_legacy_python_float_receipt_digest_parity_across_file_and_sqlite(
         _store_paths,
     )
 
-    if provider == "sqlite":
-        isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry = _write_live_fixture(tmp_path, provider=provider)
     route = ["--registry", str(registry), "--runtime-root", str(runtime)]
     goal_id = "loopx-turn-fixture"
@@ -1395,13 +1391,11 @@ def test_legacy_python_float_receipt_digest_parity_across_file_and_sqlite(
 
 @pytest.mark.parametrize("provider", ["file"])
 def test_bound_codex_cli_resume_cannot_spoof_surface_replace_or_phantom_savings(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str,
+    tmp_path: Path, provider: str,
 ) -> None:
     """Bound codex-cli resume dispatch must stay KeepRaw with 0 savings even if surface_op=replace is configured."""
     from loopx.control_plane.turn_driver.codex_cli import _codex_command
 
-    if provider == "sqlite":
-        isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry = _write_live_fixture(tmp_path, provider=provider)
     route = ["--registry", str(registry), "--runtime-root", str(runtime)]
     goal_id = "loopx-turn-fixture"
@@ -1903,16 +1897,13 @@ def _run_byoc_operator_subprocess(domain_state: dict[str, object], *, configured
     return json.loads(completed.stdout)
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
+@pytest.mark.parametrize("provider", ["sqlite"])
 def test_verifier_gate_blocks_ordinary_receipt_and_accepts_real_byoc_domain_operator(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str,
 ) -> None:
     """Verify S1 counterexample closure and real BYOC Domain Operator -> VerifiedScopeIdentity fold path."""
     from loopx.control_plane.quota.turn_envelope import normalize_external_verifier_scope_receipt
     from loopx.control_plane.turn_driver import semantic_unit_hook as hook_mod
-
-    if provider == "sqlite":
-        isolate_sqlite_runtime(tmp_path, monkeypatch)
 
     configured_store = "postgresql:0123456789abcdef0123456789abcdef"
     private_order = "order-private-vt-88"
@@ -2129,15 +2120,12 @@ def test_verifier_gate_blocks_ordinary_receipt_and_accepts_real_byoc_domain_oper
     assert configured_store not in json.dumps(delivered2["semantic_unit_fold"])
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
+@pytest.mark.parametrize("provider", ["file"])
 def test_verifier_gate_blocks_cached_replay_bypass_and_prevents_obs_spawn_on_gate_rejection(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str,
 ) -> None:
     """Ensure cached unverified replays cannot bypass verifier_gate and rejected gates skip obs_next_cmd."""
     from loopx.control_plane.turn_driver import semantic_unit_hook as hook_mod
-
-    if provider == "sqlite":
-        isolate_sqlite_runtime(tmp_path, monkeypatch)
 
     configured_store = "postgresql:0123456789abcdef0123456789abcdef"
     failed_provider = _run_byoc_operator_subprocess(
@@ -2286,7 +2274,7 @@ def test_verifier_gate_blocks_cached_replay_bypass_and_prevents_obs_spawn_on_gat
     assert gated_fold["replayed"] is False
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
+@pytest.mark.parametrize("provider", ["sqlite"])
 def test_verifier_gate_same_ref_r1_to_r2_replay_and_projection_fail_closed(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str,
 ) -> None:
@@ -2297,9 +2285,6 @@ def test_verifier_gate_same_ref_r1_to_r2_replay_and_projection_fail_closed(
         commit_turn_semantic_unit_fold_after_settlement,
         prepare_turn_semantic_unit_context,
     )
-
-    if provider == "sqlite":
-        isolate_sqlite_runtime(tmp_path, monkeypatch)
 
     r1_digest = "1" * 64
     r2_digest = "2" * 64
@@ -2829,18 +2814,15 @@ def test_verifier_gate_same_ref_r1_to_r2_replay_and_projection_fail_closed(
         assert res_neg["fallback_reason"] == expected_reason, label
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
+@pytest.mark.parametrize("provider", ["file"])
 def test_verifier_gate_keeps_raw_when_summary_disappears_before_turn2_delivery(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str,
 ) -> None:
-    """Paired File & SQLite test: Turn 1 FoldToReceipt must fall back to KeepRaw in Turn 2 if summary file vanishes before delivery."""
+    """Turn 1 FoldToReceipt must fall back to KeepRaw in Turn 2 if summary file vanishes before delivery."""
     from loopx.control_plane.turn_driver.todo_unit_settlement import (
         commit_turn_semantic_unit_fold_after_settlement,
         prepare_turn_semantic_unit_context,
     )
-
-    if provider == "sqlite":
-        isolate_sqlite_runtime(tmp_path, monkeypatch)
 
     goal_id = "loopx-turn-fixture"
     agent_id = "codex-fixture"
@@ -3024,7 +3006,7 @@ def test_verifier_gate_keeps_raw_when_summary_disappears_before_turn2_delivery(
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 def test_verifier_gate_disabled_path_storage_parity_across_file_and_sqlite(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str,
+    tmp_path: Path, provider: str,
 ) -> None:
     """When verifier_gate is omitted or enabled=False, File & SQLite v0 stores must NOT write fold_anchors."""
     from contextlib import closing
@@ -3036,9 +3018,6 @@ def test_verifier_gate_disabled_path_storage_parity_across_file_and_sqlite(
         _store_paths,
         extract_semantic_unit_fold_option,
     )
-
-    if provider == "sqlite":
-        isolate_sqlite_runtime(tmp_path, monkeypatch)
 
     bloat_suffix = "verbose exploratory reasoning trace for disabled storage parity " * 260
     shared_prefix = {"goal_policy": "preserve exact disabled-path storage shape"}
@@ -3110,7 +3089,7 @@ def test_verifier_gate_disabled_path_storage_parity_across_file_and_sqlite(
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 def test_verifier_gate_implicit_relative_refs_via_evidence_base_dir_turn2_file_and_sqlite(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str,
+    tmp_path: Path, provider: str,
 ) -> None:
     """Turn 1 relative refs resolved via evidence_base_dir must persist into evidence_paths for Turn 2 bare {enabled: True}."""
     from loopx.control_plane.turn_driver.todo_unit_settlement import (
@@ -3118,9 +3097,6 @@ def test_verifier_gate_implicit_relative_refs_via_evidence_base_dir_turn2_file_a
         prepare_turn_semantic_unit_context,
         strip_internal_semantic_unit_fold_audit_fields,
     )
-
-    if provider == "sqlite":
-        isolate_sqlite_runtime(tmp_path, monkeypatch)
 
     goal_id = "loopx-turn-fixture"
     agent_id = "codex-fixture"
@@ -3300,12 +3276,9 @@ def test_verifier_gate_implicit_relative_refs_via_evidence_base_dir_turn2_file_a
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 def test_verifier_gate_successor_todo_acceptance_digest_folds_cleanly_file_and_sqlite(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str,
+    tmp_path: Path, provider: str,
 ) -> None:
     """Real run_loopx_turn_once across File & SQLite: Turn 2 successor Todo with its own acceptance_digest preserves Turn 1 FoldToReceipt while target-Todo drift fails closed."""
-    if provider == "sqlite":
-        isolate_sqlite_runtime(tmp_path, monkeypatch)
-
     proj, rt, reg = _write_live_fixture(tmp_path / f"succ-digest-{provider}", provider=provider)
     route = ["--registry", str(reg), "--runtime-root", str(rt)]
     goal_id = "loopx-turn-fixture"

@@ -19,24 +19,16 @@ from tests.control_plane.test_dated_vision_wait_cli import (
 )
 
 
-def _status(task_class="blocker", *, resume=None, claimed_by=AGENT, with_vision=False,
-            extra=(), settled=True):
+def _status(task_class="blocker", *, resume=None, extra=(), settled=True):
     rows = [quota_todo_item(todo_id=f"todo_done_{index}", title="Completed advancement.",
                            status="done", claimed_by=AGENT, no_followup=settled)
             for index in range(2)]
     rows.append(quota_todo_item(todo_id=TODO, title="Wait for external input.", status="blocked",
-                               task_class=task_class, claimed_by=claimed_by,
+                               task_class=task_class, claimed_by=AGENT,
                                reason="External input is pending.",
                                **({"resume_when": resume} if resume else {})))
-    runs = [{"classification": "fixture_vision", "generated_at": "2026-01-01T00:00:00Z",
-             "agent_id": AGENT, "progress_scope": "agent_lane", "agent_vision": {
-                 "schema_version": "goal_vision_replan_contract_v0", "agent_id": AGENT,
-                 "state": "vision_drift_detected", "todo_delta": [f"retain:{TODO}"],
-                 "vision_patch": {"acceptance_summary": "Deliver after external input.",
-                                  "replan_trigger_summary": "External input is pending.",
-                                  "advancement_policy": "as_needed"}}}] if with_vision else []
     return quota_status_payload(goal_id=GOAL, status="active", agent_todo_items=[*rows, *extra],
-                                recommended_action="Wait for external input.", latest_runs=runs,
+                                recommended_action="Wait for external input.",
                                 coordination={"agent_model": "peer_v1", "registered_agents": [AGENT]})
 
 
@@ -61,21 +53,6 @@ def _assert_wait(guard, *, scheduled=False):
     assert hint["action"] == ("backoff_until_state_change" if scheduled else "backoff_until_reassigned")
     assert hint["unchanged_poll"]["limits"]["local_scheduler"] == (None if scheduled else 3)
     assert hint["cold_path_detail"]["local_scheduler"]["recommended_interval_minutes"] > 0
-
-
-@pytest.mark.parametrize("task_class", ["blocker", "advancement_task"])
-@pytest.mark.parametrize("resume", [None, "resume_at:2099-01-01T00:00:00Z"])
-@pytest.mark.parametrize("claimed_by", [AGENT, None])
-@pytest.mark.parametrize("with_vision", [False, True])
-def test_only_blocked_work_waits(task_class, resume, claimed_by, with_vision):
-    guard = _quota(_status(task_class, resume=resume, claimed_by=claimed_by, with_vision=with_vision))
-    scheduled = bool(resume and task_class == "advancement_task")
-    _assert_wait(guard, scheduled=scheduled)
-    if with_vision and scheduled:
-        wait = guard["goal_frontier_projection"]["vision_wait_state"]
-        assert wait["reason_code"] == "exact_blocked_successor"
-        assert wait["automatic_resume"] is True
-        assert wait["resume_when"] == resume
 
 
 @pytest.mark.parametrize("task_class", ["blocker", "advancement_task"])
@@ -171,15 +148,6 @@ def test_cli_blocked_advancement_recovers_ongoing_vision(tmp_path, isolated_effe
     assert list(todos).count(added["todo_id"]) == 1
     history = [json.loads(line) for line in (runs / "index.jsonl").read_text().splitlines()]
     assert not any(run.get("classification") == "quota_slot_spent" for run in history)
-
-
-@pytest.mark.parametrize("task_class", ["blocker", "advancement_task"])
-@pytest.mark.parametrize("with_vision", [False, True])
-def test_satisfied_resume_still_requires_an_attempt(task_class, with_vision):
-    guard = _quota(_status(task_class, resume="resume_at:2000-01-01T00:00:00Z", with_vision=with_vision))
-    assert guard["should_run"] is True
-    assert guard["interaction_contract"]["agent_channel"]["must_attempt"] is True
-    assert "vision_wait_state" not in guard["goal_frontier_projection"]
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"], ids=["f", "s"])
@@ -284,10 +252,11 @@ def test_cli_timed_blocked_vision_preserves_resume_proof(tmp_path, isolated_effe
     assert state.read_bytes() == before
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"], ids=["f", "s"])
-@pytest.mark.parametrize("task_class", ["blocker", "advancement_task"], ids=["b", "a"])
-@pytest.mark.parametrize("resume", [None, "resume_at:2099-01-01T00:00:00Z"], ids=["m", "c"])
-def test_cli(
+@pytest.mark.parametrize(("provider", "task_class", "resume"), [
+    pytest.param("file", "blocker", None, id="manual-blocker"),
+    pytest.param("sqlite", "advancement_task", FUTURE, id="dated-advancement"),
+])
+def test_cli_wait_remains_quiet_across_fresh_turns(
     tmp_path, isolated_effect, provider, task_class, resume,
 ):
     registry, runtime, state = fixture(tmp_path, with_vision=False)

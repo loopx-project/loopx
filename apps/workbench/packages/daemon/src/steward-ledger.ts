@@ -5,7 +5,7 @@ import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { AgentAdapter } from './adapters/types.js';
 import { coreJson } from './adapters/loopx/core.js';
-import type { LoopxBinding, LoopxPermission } from './adapters/loopx/binding.js';
+import { exceedsGoalPermission, isLoopxPermission, type LoopxBinding } from './adapters/loopx/binding.js';
 import type { LoopxService } from './adapters/loopx/service.js';
 import { HttpError } from './errors.js';
 import { GramExclusionIndex, sha256Text } from './gram-exclusion-index.js';
@@ -224,7 +224,7 @@ export interface StewardLedgerReadOptions {
   timeoutMs?: number;
 }
 
-const DEFAULT_CORE_GOALS_TIMEOUT_MS = 10_000;
+const DEFAULT_CORE_GOALS_TIMEOUT_MS = 20_000;
 
 interface CoreGoalEntry {
   goalId: string;
@@ -533,6 +533,17 @@ export class StewardLedgerService {
     const th = this.deps.store.getThread(threadId);
     if (!th) return null;
     return th.worktree?.of ?? th.cwd;
+  }
+
+  assertChildPermission(binding: LoopxBinding, threadId: string): void {
+    const latest = this.dispatch.latestTaskForThread(threadId);
+    const thread = this.deps.store.getThread(threadId);
+    const childBinding = this.loopxBinding(threadId);
+    if ((childBinding && exceedsGoalPermission(childBinding.permission, binding.permission))
+      || (binding.permission === 'read_only' && !latest?.readonly)
+      || (binding.permission !== 'full_access' && (latest?.permissionMode === 'full_access' || thread?.permissionMode === 'full_access'))) {
+      throw new HttpError(403, 'permission_escalation_denied');
+    }
   }
 
   /**
@@ -1823,12 +1834,7 @@ export function stewardServer(service: StewardLedgerService): Server {
               if (!targetWs || !isWithinWorkdirs(targetWs, [goalWorkspace])) {
                 throw new HttpError(403, 'cwd_outside_goal_workspace');
               }
-              if (binding.permission === 'read_only') {
-                const latest = service.dispatch.latestTaskForThread(rawTargetId);
-                if (latest && !latest.readonly) {
-                  throw new HttpError(403, 'permission_escalation_denied');
-                }
-              }
+              service.assertChildPermission(binding, rawTargetId);
             } else {
               const candidate = effectiveCwd && effectiveCwd.trim()
                 ? resolve(goalWorkspace, effectiveCwd.trim())
@@ -1905,7 +1911,7 @@ export function stewardServer(service: StewardLedgerService): Server {
           queue: params.queue === true,
           returnRoute: effectiveReturnRoute,
           clientRequestId: typeof rawClientRequestId === 'string' ? rawClientRequestId : undefined,
-        });
+        }, mainBinding?.permission);
       } else if (method === 'steward_agent_send') {
         const targetThreadId = String(params.threadId ?? params.thread_id ?? '');
         if (caller.role === 'main_conversation') {
@@ -1918,12 +1924,7 @@ export function stewardServer(service: StewardLedgerService): Server {
           if (!targetWs || !isWithinWorkdirs(targetWs, [binding.workspace])) {
             throw new HttpError(403, 'cwd_outside_goal_workspace');
           }
-          if (binding.permission === 'read_only') {
-            const latest = service.dispatch.latestTaskForThread(targetThreadId);
-            if (latest && !latest.readonly) {
-              throw new HttpError(403, 'permission_escalation_denied');
-            }
-          }
+          service.assertChildPermission(binding, targetThreadId);
         }
         const rawExpected = params.expectedLastTurnId !== undefined ? params.expectedLastTurnId : params.expected_last_turn_id;
         result = await service.dispatch.agentSend({
@@ -2034,23 +2035,13 @@ export function stewardServer(service: StewardLedgerService): Server {
         }
         const rawGoalId = params.goalId ?? params.goal_id;
         const rawPermission = params.permission;
-        if (
-          rawPermission !== undefined &&
-          rawPermission !== null &&
-          rawPermission !== 'read_only' &&
-          rawPermission !== 'workspace_auto'
-        ) {
-          throw new HttpError(400, 'permission must be read_only or workspace_auto');
-        }
+        if (rawPermission != null && !isLoopxPermission(rawPermission)) throw new HttpError(400, 'invalid Goal permission');
         result = await service.dispatch.promoteTaskToGoal(
           String(params.taskId ?? params.task_id ?? params.id ?? ''),
           {
             mode: 'attach',
             goalId: typeof rawGoalId === 'string' ? rawGoalId : undefined,
-            permission:
-              rawPermission === 'read_only' || rawPermission === 'workspace_auto'
-                ? (rawPermission as LoopxPermission)
-                : undefined,
+            permission: isLoopxPermission(rawPermission) ? rawPermission : undefined,
             cwd: typeof params.cwd === 'string' ? params.cwd : undefined,
             agent: typeof params.agent === 'string' ? params.agent : undefined,
           },

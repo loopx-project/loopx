@@ -2,7 +2,7 @@
 import type {JsonObject} from "../effect_program.ts";
 import {requireBoolean, requireJsonObject, requireNonEmptyString} from "../runtime_decode.ts";
 import {EffectRuntimeRequestError} from "../effect_runtime_errors.ts";
-import {readCanonicalSnapshot} from "../coordination/canonical_snapshot_page.ts";
+import {readCanonicalSnapshotInProcess} from "../coordination/canonical_snapshot_page.ts";
 import {readLocalCoordinationTodoSource} from "../coordination/local_authority_read.ts";
 import {LOCAL_COORDINATION_TODO_SNAPSHOT_PAGE_REQUEST_SCHEMA,
   LOCAL_COORDINATION_TODO_LIST_RESULT_SCHEMA} from "../coordination/coordination_state_contract.generated.ts";
@@ -362,7 +362,7 @@ async function collectCanonicalTodoSource(source: JsonObject, dependencies: Loca
   const todos: unknown[] = [], leases: unknown[] = [], guards: JsonObject = {};
   let after: unknown = null, first: JsonObject | null = null;
   do {
-    const page = await readCanonicalSnapshot({schema_version: LOCAL_COORDINATION_TODO_SNAPSHOT_PAGE_REQUEST_SCHEMA,
+    const page = await readCanonicalSnapshotInProcess({schema_version: LOCAL_COORDINATION_TODO_SNAPSHOT_PAGE_REQUEST_SCHEMA,
       runtime_root: source.runtime_root, goal_id: source.goal_id, include_leases: source.include_leases === true,
       projection_readback: source.projection_readback ?? null, after}, dependencies);
     if (page.status !== "page") return {

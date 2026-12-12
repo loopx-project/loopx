@@ -11,6 +11,15 @@ import {
   comparePublicationDates,
   sortBlogIndex,
 } from "../apps/presentation/site/public/blog/blog-index.js";
+import {
+  GISCUS_CONFIG,
+  GISCUS_ORIGIN,
+  buildGiscusAttributes,
+  classifyGiscusError,
+  discussionTermFor,
+  giscusLanguageFor,
+  mountBlogComments,
+} from "../apps/presentation/site/public/blog/blog-comments.js";
 
 async function collectArticleSlugs(localeDir, { exclude = [] } = {}) {
   const entries = await readdir(localeDir, { withFileTypes: true });
@@ -363,6 +372,17 @@ export async function validateBilingualBlog(blogDir) {
       for (const hreflang of ["en", "zh-CN", "x-default"]) {
         assertIncludes(articleHtml, `hreflang="${hreflang}"`, `Blog article is missing ${hreflang}: ${slug}`);
       }
+      const commentsScript = locale.language === "en" ? "../blog-comments.js" : "../../blog-comments.js";
+      assertIncludes(
+        articleHtml,
+        `id="comments" aria-labelledby="comments-heading" data-article-slug="${slug}" data-comments-lang="${locale.language}"`,
+        `Blog article must mount GitHub Discussions comments for its slug and locale: ${locale.language}/${slug}`,
+      );
+      assertIncludes(
+        articleHtml,
+        `<script type="module" src="${commentsScript}"></script>`,
+        `Blog article must load the shared blog-comments module: ${locale.language}/${slug}`,
+      );
     }
   }
 
@@ -712,5 +732,105 @@ if (process.argv[1] && resolve(process.argv[1]) === modulePath) {
     "中文主图恢复反馈口径也必须被配对标签检查拦下",
   );
   await assertScoreMismatchRejected(blogDir);
+  // Independent contract check for the shared giscus comments loader using real
+  // provider messages actually emitted under data-emit-metadata="0".
+  deepStrictEqual(discussionTermFor("agent-facing-kanban"), "blog:agent-facing-kanban");
+  deepStrictEqual(giscusLanguageFor("zh-CN"), "zh-CN");
+  deepStrictEqual(giscusLanguageFor("en"), "en");
+  deepStrictEqual(classifyGiscusError("Discussion not found"), "discussion_not_found");
+  deepStrictEqual(classifyGiscusError("Bad credentials"), "recoverable_session");
+  deepStrictEqual(classifyGiscusError("Invalid state value"), "recoverable_session");
+  deepStrictEqual(classifyGiscusError("State has expired"), "recoverable_session");
+  deepStrictEqual(classifyGiscusError("giscus is not installed on this repository"), "embed_unavailable");
+  deepStrictEqual(classifyGiscusError("API rate limit exceeded for loopx-project/loopx"), "widget_handled");
+  const zhAttrs = buildGiscusAttributes({ slug: "context-delivery", lang: "zh-CN" });
+  deepStrictEqual(zhAttrs["data-repo"], GISCUS_CONFIG.repo);
+  deepStrictEqual(zhAttrs["data-repo-id"], GISCUS_CONFIG.repoId);
+  deepStrictEqual(zhAttrs["data-category-id"], GISCUS_CONFIG.categoryId);
+  deepStrictEqual(zhAttrs["data-mapping"], "specific");
+  deepStrictEqual(zhAttrs["data-emit-metadata"], "0");
+  deepStrictEqual(zhAttrs["data-term"], "blog:context-delivery");
+  deepStrictEqual(zhAttrs["data-lang"], "zh-CN");
+  const enAttrs = buildGiscusAttributes({ slug: "context-delivery", lang: "en" });
+  deepStrictEqual(enAttrs["data-term"], zhAttrs["data-term"], "EN and ZH editions must share one discussion term");
+  deepStrictEqual(enAttrs["data-lang"], "en");
+  const makeCommentsFixture = ({ slug = "context-delivery", lang = "zh-CN" } = {}) => {
+    const appended = [];
+    const windowListeners = [];
+    const scriptListeners = new Map();
+    const statusEl = { textContent: "", hidden: true };
+    const container = {
+      dataset: {},
+      getAttribute: (name) => (name === "data-article-slug" ? slug : name === "data-comments-lang" ? lang : null),
+      querySelector: (selector) => (selector === ".article-comments-thread" ? { appendChild: (el) => appended.push(el) } : selector === ".article-comments-status" ? statusEl : null),
+    };
+    const fakeDocument = {
+      documentElement: { lang },
+      createElement: () => {
+        const attrs = {};
+        return {
+          attrs,
+          async: false,
+          setAttribute: (k, v) => { attrs[k] = v; },
+          addEventListener: (type, fn) => {
+            const list = scriptListeners.get(type) ?? [];
+            list.push(fn);
+            scriptListeners.set(type, list);
+          },
+        };
+      },
+    };
+    const fakeWindow = { addEventListener: (_type, fn) => windowListeners.push(fn) };
+    return { appended, windowListeners, scriptListeners, statusEl, container, fakeDocument, fakeWindow };
+  };
+  // 1) Normal new-article flow under emitMetadata="0": Discussion not found + resizeHeight stays ready with no fallback banner.
+  {
+    const fx = makeCommentsFixture({ lang: "zh-CN" });
+    deepStrictEqual(mountBlogComments(fx.container, { documentRef: fx.fakeDocument, windowRef: fx.fakeWindow }), true);
+    deepStrictEqual(mountBlogComments(fx.container, { documentRef: fx.fakeDocument, windowRef: fx.fakeWindow }), false, "Mounting comments must be idempotent");
+    deepStrictEqual(fx.appended.length, 1);
+    deepStrictEqual(fx.appended[0].attrs["data-term"], "blog:context-delivery");
+    deepStrictEqual(fx.container.dataset.commentsState, "loading");
+    // Unrelated origin messages must be ignored.
+    fx.windowListeners[0]({ origin: "https://example.invalid", data: { giscus: { error: "giscus is not installed on this repository" } } });
+    deepStrictEqual(fx.container.dataset.commentsState, "loading");
+    deepStrictEqual(fx.statusEl.hidden, true);
+    // Recoverable session errors and signOut reloads are handled by giscus without showing site fallback.
+    for (const recoverable of ["Bad credentials", "Invalid state value", "State has expired"]) {
+      fx.windowListeners[0]({ origin: GISCUS_ORIGIN, data: { giscus: { error: recoverable } } });
+      deepStrictEqual(fx.container.dataset.commentsState, "loading");
+      deepStrictEqual(fx.statusEl.hidden, true);
+    }
+    fx.windowListeners[0]({ origin: GISCUS_ORIGIN, data: { giscus: { signOut: true } } });
+    deepStrictEqual(fx.statusEl.hidden, true);
+    // Normal first-comment state: giscus emits "Discussion not found" before the first comment creates the thread.
+    fx.windowListeners[0]({ origin: GISCUS_ORIGIN, data: { giscus: { error: "Discussion not found" } } });
+    deepStrictEqual(fx.container.dataset.commentsState, "ready");
+    deepStrictEqual(fx.statusEl.hidden, true);
+    deepStrictEqual(fx.statusEl.textContent, "");
+    // Real emitMetadata="0" widget render signal (resizeHeight) keeps ready state cleanly.
+    fx.windowListeners[0]({ origin: GISCUS_ORIGIN, data: { giscus: { resizeHeight: 320 } } });
+    deepStrictEqual(fx.container.dataset.commentsState, "ready");
+    deepStrictEqual(fx.statusEl.hidden, true);
+  }
+  // 2) Known embed-unavailable error surfaces fallback and is not cleared by a subsequent error-box resizeHeight.
+  {
+    const fx = makeCommentsFixture({ lang: "en" });
+    deepStrictEqual(mountBlogComments(fx.container, { documentRef: fx.fakeDocument, windowRef: fx.fakeWindow }), true);
+    fx.windowListeners[0]({ origin: GISCUS_ORIGIN, data: { giscus: { error: "giscus is not installed on this repository" } } });
+    deepStrictEqual(fx.container.dataset.commentsState, "unavailable");
+    deepStrictEqual(fx.statusEl.hidden, false);
+    fx.windowListeners[0]({ origin: GISCUS_ORIGIN, data: { giscus: { resizeHeight: 240 } } });
+    deepStrictEqual(fx.container.dataset.commentsState, "unavailable");
+    deepStrictEqual(fx.statusEl.hidden, false);
+  }
+  // 3) Script load failure surfaces the site fallback message.
+  {
+    const fx = makeCommentsFixture({ lang: "zh-CN" });
+    deepStrictEqual(mountBlogComments(fx.container, { documentRef: fx.fakeDocument, windowRef: fx.fakeWindow }), true);
+    for (const onError of fx.scriptListeners.get("error") ?? []) onError();
+    deepStrictEqual(fx.container.dataset.commentsState, "unavailable");
+    deepStrictEqual(fx.statusEl.hidden, false);
+  }
   console.log(`blog-bilingual-index-smoke: ok (${articleSlugs.length} paired articles)`);
 }

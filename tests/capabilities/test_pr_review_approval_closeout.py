@@ -252,3 +252,578 @@ def test_cli_rejects_mixed_modes_before_github_read(monkeypatch, capsys):
     assert main(["--format", "json", "pr-review", "--repo", "owner/repo",
                  "--check-approval-closeout", f"42@{HEAD}", "--autonomous-observation"]) == 1
     assert "cannot be combined" in capsys.readouterr().out
+
+
+def _valid_bilingual_body(
+    head: str,
+    *,
+    verdict: str = "APPROVE",
+    reviewer_declaration: str | None = None,
+    author_owned_fallback: bool = False,
+) -> str:
+    body = (Path(__file__).parents[2] / "examples/fixtures/pr-review.body.md").read_text(encoding="utf-8")
+    body = body.replace("HEAD_OID", head).replace("VERDICT", verdict)
+    prefix_lines: list[str] = []
+    if reviewer_declaration:
+        prefix_lines.append(f"Reviewer: {reviewer_declaration}")
+    if author_owned_fallback:
+        title = (
+            "Approval conclusion (author-owned PR; GitHub blocks formal self-approval)"
+            if verdict == "APPROVE"
+            else "Request changes conclusion (author-owned PR; GitHub blocks formal self-review)"
+        )
+        prefix_lines.append(f"## {title}")
+    return ("\n\n".join(prefix_lines) + "\n\n" + body) if prefix_lines else body
+
+
+def _run_all_four_entrypoints(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    pr_author: str,
+    reviewer_login: str,
+    review_decision: str,
+    reviews: list[dict[str, object]],
+) -> dict[str, object]:
+    """Execute one identical complete PR review history across Steward, exact-head review, merge readiness, and closeout."""
+    import loopx.pr_review as pr_module
+    from loopx.capabilities.native_chat.github_pr_evidence import summarize_github_pr_signal
+    from loopx.capabilities.pr_review_queue import github_source
+    from loopx.capabilities.pr_review_queue.approval_closeout import read_github_approval_closeout
+    from loopx.control_plane.effect_runtime import effect_runtime_result
+    from loopx.pr_review_merge_readiness import build_pr_merge_readiness_packet
+
+    pr_payload = {
+        "number": 42,
+        "title": "Cross-entrypoint review parity",
+        "url": "https://github.com/owner/repo/pull/42",
+        "state": "OPEN",
+        "isDraft": False,
+        "mergeable": "MERGEABLE",
+        "mergeStateStatus": "CLEAN",
+        "reviewDecision": review_decision,
+        "headRefName": "codex/parity-test",
+        "headRefOid": HEAD,
+        "baseRefName": "main",
+        "baseRefOid": OLD,
+        "author": {"login": pr_author},
+        "createdAt": "2026-12-08T05:00:00Z",
+        "updatedAt": "2026-12-08T06:00:00Z",
+        "body": "Cross-entrypoint review parity test.",
+        "files": [{"path": "loopx/pr_review.py", "additions": 5, "deletions": 1}],
+        "changedFiles": 1,
+        "additions": 5,
+        "deletions": 1,
+        "commits": [{"oid": HEAD, "committedDate": "2026-12-08T05:00:00Z"}],
+        "reviews": [
+            {
+                "id": row["id"],
+                "url": row["html_url"],
+                "state": row["state"],
+                "submittedAt": row["submitted_at"],
+                "body": row["body"],
+                "authorAssociation": row["author_association"],
+                "author": {"__typename": "User", "login": row["user"]["login"], "is_bot": False},
+                "commit": {"oid": row["commit_id"]},
+            }
+            for row in reviews
+        ],
+        "reviews_complete": True,
+    }
+
+    # 1. Steward (Python signal summary + TS signal monitor).
+    steward_signal = summarize_github_pr_signal(pr_payload)
+    steward_rc_obs = effect_runtime_result(
+        "collaboration.steward.monitor.signal_observation",
+        {
+            "signal_scope": {
+                "schema_version": "steward_signal_monitor_scope_v0",
+                "include_portfolio": False,
+                "include_inbox": False,
+                "repositories": ["owner/repo"],
+                "pr_filter": {
+                    "exclude_drafts": True,
+                    "exclude_conflicting": False,
+                    "effective_verdicts": ["REQUEST_CHANGES"],
+                },
+            },
+            "previous_hash": None,
+            "repository_snapshot": {
+                "status": "ok",
+                "truncated": False,
+                "repositories": ["owner/repo"],
+                "items": [{**steward_signal, "repository": "owner/repo"}],
+            },
+        },
+    )
+    steward_approve_obs = effect_runtime_result(
+        "collaboration.steward.monitor.signal_observation",
+        {
+            "signal_scope": {
+                "schema_version": "steward_signal_monitor_scope_v0",
+                "include_portfolio": False,
+                "include_inbox": False,
+                "repositories": ["owner/repo"],
+                "pr_filter": {
+                    "exclude_drafts": True,
+                    "exclude_conflicting": False,
+                    "effective_verdicts": ["APPROVE"],
+                },
+            },
+            "previous_hash": None,
+            "repository_snapshot": {
+                "status": "ok",
+                "truncated": False,
+                "repositories": ["owner/repo"],
+                "items": [{**steward_signal, "repository": "owner/repo"}],
+            },
+        },
+    )
+
+    # 2. Direct exact-head review conclusion (selectPrReviewConclusion).
+    direct_conclusion = pr_module._review_conclusion(
+        pr_payload,
+        reviewer_login=reviewer_login,
+        behavior_bearing=True,
+    )
+
+    # 3. Merge readiness (build_pr_merge_readiness_packet -> build_merge_readiness).
+    readiness = build_pr_merge_readiness_packet(
+        pull_request=pr_payload,
+        repository="owner/repo",
+        expected_exact_head=f"42@{HEAD}",
+        reviewer_login=reviewer_login,
+        review_threads={"complete": True, "total_count": 0, "unresolved_count": 0},
+        source="fixture",
+        wait_for_ci=False,
+    )
+
+    # 4. Approval closeout (read_github_approval_closeout -> planPrReviewApprovalCloseout).
+    def fake_gh(args, **_kwargs):
+        if args[0] == "api":
+            return [reviews]
+        return {
+            "number": 42,
+            "headRefOid": HEAD,
+            "baseRefOid": OLD,
+            "state": "OPEN",
+            "reviewDecision": review_decision,
+            "author": {"login": pr_author},
+            "files": [{"path": "loopx/pr_review.py"}],
+            "changedFiles": 1,
+            "commits": [{"oid": HEAD, "committedDate": "2026-12-08T05:00:00Z"}],
+        }
+
+    monkeypatch.setattr(github_source, "run_gh_json", fake_gh)
+    monkeypatch.setattr(pr_module, "resolve_current_github_login", lambda: reviewer_login)
+    closeout = read_github_approval_closeout(repository="owner/repo", exact_head=f"42@{HEAD}")
+
+    return {
+        "steward_signal": steward_signal,
+        "steward_rc_items": steward_rc_obs["scoped_repository_items"],
+        "steward_approve_items": steward_approve_obs["scoped_repository_items"],
+        "direct_conclusion": direct_conclusion,
+        "readiness": readiness,
+        "closeout": closeout,
+    }
+
+
+@pytest.mark.parametrize("reverse_order", [False, True])
+def test_cross_entrypoint_parity_non_author_commented_request_changes(
+    monkeypatch: pytest.MonkeyPatch,
+    reverse_order: bool,
+) -> None:
+    short_rc = f"Found blocking edge case on {HEAD[:12]}.\n\nEnglish verdict: REQUEST_CHANGES - fix required.\n"
+    approve_row = review(10, "APPROVED", login="maintainer", head=HEAD) | {
+        "author_association": "MEMBER",
+        "body": _valid_bilingual_body(HEAD, verdict="APPROVE"),
+        "submitted_at": "2026-12-08T05:10:00Z" if not reverse_order else "2026-12-08T05:20:00Z",
+    }
+    rc_row = review(11, "COMMENTED", login="peer-reviewer", head=HEAD) | {
+        "author_association": "MEMBER",
+        "body": short_rc,
+        "submitted_at": "2026-12-08T05:20:00Z" if not reverse_order else "2026-12-08T05:10:00Z",
+    }
+    reviews = [rc_row, approve_row] if reverse_order else [approve_row, rc_row]
+
+    out = _run_all_four_entrypoints(
+        monkeypatch,
+        pr_author="contributor",
+        reviewer_login="maintainer",
+        review_decision="APPROVED",
+        reviews=reviews,
+    )
+    assert out["steward_signal"]["review_summary"]["effective_verdict"] == "REQUEST_CHANGES"
+    assert out["steward_signal"]["review_summary"]["has_review_conflict"] is True
+    assert len(out["steward_rc_items"]) == 1
+    assert len(out["steward_approve_items"]) == 0
+    assert out["direct_conclusion"]["valid"] is False
+    assert out["direct_conclusion"]["state"] == "COMMENTED"
+    assert out["direct_conclusion"]["verdict"] == "REQUEST_CHANGES"
+    assert out["direct_conclusion"]["reviewer"] == "peer-reviewer"
+    assert out["readiness"]["ready"] is False
+    assert "current_head_review_missing_or_invalid" in out["readiness"]["blocking_reasons"]
+    assert out["readiness"]["authority"]["admin_bypass_overrides_this_gate"] is False
+    assert out["closeout"]["status"] == "verification_required"
+    assert [row["review_id"] for row in out["closeout"]["blocking_reviews"]] == [11]
+    assert out["closeout"]["blocking_reviews"][0]["on_approved_head"] is True
+
+
+@pytest.mark.parametrize("reverse_order", [False, True])
+def test_cross_entrypoint_parity_declared_shared_account_commented_request_changes(
+    monkeypatch: pytest.MonkeyPatch,
+    reverse_order: bool,
+) -> None:
+    declared_rc = (
+        "Reviewer: model_agent · gpt-6.2-sol · OpenAI · runtime_reported · xhigh\n\n"
+        f"Blocking issue on {HEAD[:12]}.\n\n"
+        "English verdict: REQUEST_CHANGES - missing closeout parity.\n"
+    )
+    approve_row = review(20, "COMMENTED", login="shared-agent", head=HEAD) | {
+        "author_association": "MEMBER",
+        "body": _valid_bilingual_body(
+            HEAD,
+            verdict="APPROVE",
+            reviewer_declaration="model_agent · Gemini-3.1-Pro · Google · runtime_reported",
+            author_owned_fallback=True,
+        ),
+        "submitted_at": "2026-12-08T05:10:00Z" if not reverse_order else "2026-12-08T05:20:00Z",
+    }
+    rc_row = review(21, "COMMENTED", login="shared-agent", head=HEAD) | {
+        "author_association": "MEMBER",
+        "body": declared_rc,
+        "submitted_at": "2026-12-08T05:20:00Z" if not reverse_order else "2026-12-08T05:10:00Z",
+    }
+    reviews = [rc_row, approve_row] if reverse_order else [approve_row, rc_row]
+
+    out = _run_all_four_entrypoints(
+        monkeypatch,
+        pr_author="shared-agent",
+        reviewer_login="shared-agent",
+        review_decision="REVIEW_REQUIRED",
+        reviews=reviews,
+    )
+    assert out["steward_signal"]["review_summary"]["effective_verdict"] == "REQUEST_CHANGES"
+    assert out["steward_signal"]["review_summary"]["has_review_conflict"] is True
+    assert len(out["steward_rc_items"]) == 1
+    assert len(out["steward_approve_items"]) == 0
+    assert out["direct_conclusion"]["valid"] is False
+    assert out["direct_conclusion"]["state"] == "COMMENTED"
+    assert out["direct_conclusion"]["verdict"] == "REQUEST_CHANGES"
+    assert out["readiness"]["ready"] is False
+    assert "current_head_review_missing_or_invalid" in out["readiness"]["blocking_reasons"]
+    assert out["closeout"]["status"] == "verification_required"
+    assert [row["review_id"] for row in out["closeout"]["blocking_reviews"]] == [21]
+    assert out["closeout"]["blocking_reviews"][0]["on_approved_head"] is True
+
+
+def test_cross_entrypoint_negative_cases_preserve_approve_gates_and_ignore_ordinary_comments(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # (a) Unformatted COMMENTED APPROVE still cannot approve across any entrypoint.
+    unformatted_approve = review(30, "COMMENTED", login="peer-reviewer", head=HEAD) | {
+        "author_association": "MEMBER",
+        "body": f"Reviewer: model_agent · gpt-6.2-sol · OpenAI\n\nLooks fine on {HEAD[:12]}.\nEnglish verdict: APPROVE.\n",
+        "submitted_at": "2026-12-08T05:10:00Z",
+    }
+    out_invalid_approve = _run_all_four_entrypoints(
+        monkeypatch,
+        pr_author="contributor",
+        reviewer_login="maintainer",
+        review_decision="REVIEW_REQUIRED",
+        reviews=[unformatted_approve],
+    )
+    assert out_invalid_approve["steward_signal"]["review_summary"]["effective_verdict"] == "NONE"
+    assert len(out_invalid_approve["steward_approve_items"]) == 0
+    assert out_invalid_approve["direct_conclusion"]["valid"] is False
+    assert out_invalid_approve["readiness"]["ready"] is False
+    assert out_invalid_approve["closeout"]["status"] == "hold"
+    assert "exact_head_approval_missing" in out_invalid_approve["closeout"]["hold_reasons"]
+
+    # (b) Ordinary non-verdict follow-up comment does not override an existing APPROVED verdict.
+    valid_approve = review(31, "APPROVED", login="maintainer", head=HEAD) | {
+        "author_association": "MEMBER",
+        "body": _valid_bilingual_body(HEAD, verdict="APPROVE"),
+        "submitted_at": "2026-12-08T05:10:00Z",
+    }
+    follow_up_note = review(32, "COMMENTED", login="peer-reviewer", head=HEAD) | {
+        "author_association": "MEMBER",
+        "body": "Thanks for clarifying the edge case!",
+        "submitted_at": "2026-12-08T05:20:00Z",
+    }
+    out_follow_up = _run_all_four_entrypoints(
+        monkeypatch,
+        pr_author="contributor",
+        reviewer_login="maintainer",
+        review_decision="APPROVED",
+        reviews=[valid_approve, follow_up_note],
+    )
+    assert out_follow_up["steward_signal"]["review_summary"]["effective_verdict"] == "APPROVE"
+    assert out_follow_up["steward_signal"]["review_summary"]["has_review_conflict"] is False
+    assert len(out_follow_up["steward_approve_items"]) == 1
+    assert out_follow_up["direct_conclusion"]["valid"] is True
+    assert out_follow_up["direct_conclusion"]["verdict"] == "APPROVE"
+    assert out_follow_up["readiness"]["ready"] is True
+    assert out_follow_up["closeout"]["status"] == "clear"
+    assert out_follow_up["closeout"]["blocking_reviews"] == []
+
+    # (b2) Ordinary non-verdict follow-up comment does not override an existing CHANGES_REQUESTED verdict.
+    formal_rc = review(34, "CHANGES_REQUESTED", login="peer-reviewer", head=HEAD) | {
+        "author_association": "MEMBER",
+        "body": f"Please fix edge case on {HEAD[:12]}.\n",
+        "submitted_at": "2026-12-08T05:10:00Z",
+    }
+    out_follow_up_rc = _run_all_four_entrypoints(
+        monkeypatch,
+        pr_author="contributor",
+        reviewer_login="maintainer",
+        review_decision="CHANGES_REQUESTED",
+        reviews=[formal_rc, follow_up_note],
+    )
+    assert out_follow_up_rc["steward_signal"]["review_summary"]["effective_verdict"] == "REQUEST_CHANGES"
+    assert len(out_follow_up_rc["steward_rc_items"]) == 1
+    assert out_follow_up_rc["direct_conclusion"]["state"] == "CHANGES_REQUESTED"
+    assert out_follow_up_rc["readiness"]["ready"] is False
+    assert out_follow_up_rc["closeout"]["status"] == "hold"
+    assert [row["review_id"] for row in out_follow_up_rc["closeout"]["blocking_reviews"]] == [34]
+
+    # (c) Author's own undeclared COMMENTED review quoting REQUEST_CHANGES without valid formatting is ignored.
+    undeclared_author_rc = review(33, "COMMENTED", login="contributor", head=HEAD) | {
+        "author_association": "OWNER",
+        "body": f"Quoting earlier feedback on {HEAD[:12]}:\nEnglish verdict: REQUEST_CHANGES\n",
+        "submitted_at": "2026-12-08T05:25:00Z",
+    }
+    out_undeclared_author = _run_all_four_entrypoints(
+        monkeypatch,
+        pr_author="contributor",
+        reviewer_login="maintainer",
+        review_decision="APPROVED",
+        reviews=[valid_approve, undeclared_author_rc],
+    )
+    assert out_undeclared_author["steward_signal"]["review_summary"]["effective_verdict"] == "APPROVE"
+    assert out_undeclared_author["steward_signal"]["review_summary"]["has_review_conflict"] is False
+    assert out_undeclared_author["direct_conclusion"]["valid"] is True
+    assert out_undeclared_author["direct_conclusion"]["verdict"] == "APPROVE"
+    assert out_undeclared_author["readiness"]["ready"] is True
+    assert out_undeclared_author["closeout"]["status"] == "clear"
+    assert out_undeclared_author["closeout"]["blocking_reviews"] == []
+
+
+def test_cross_entrypoint_reattributed_pre_head_short_objection_vs_current_short_and_formal_blocker(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Reattributed pre-head short COMMENTED objections retain historical attribution across all 4 entrypoints,
+    while genuine post-head short objections and existing formal CHANGES_REQUESTED blockers remain active."""
+    valid_approve = review(40, "APPROVED", login="maintainer", head=HEAD) | {
+        "author_association": "MEMBER",
+        "body": _valid_bilingual_body(HEAD, verdict="APPROVE"),
+        "submitted_at": "2026-12-08T05:30:00Z",
+    }
+
+    # (1) Reattributed pre-head short COMMENTED objection (submitted at 04:30 before HEAD commit at 05:00,
+    # body does not bind HEAD, GitHub reassigned commit_id to HEAD) -> must NOT block HEAD anywhere.
+    reattributed_old_short = review(41, "COMMENTED", login="peer-reviewer", head=HEAD) | {
+        "author_association": "MEMBER",
+        "body": f"Found issue on {OLD[:12]}.\n\nEnglish verdict: REQUEST_CHANGES - fix old bug.\n",
+        "submitted_at": "2026-12-08T04:30:00Z",
+    }
+    out_reattributed = _run_all_four_entrypoints(
+        monkeypatch,
+        pr_author="contributor",
+        reviewer_login="maintainer",
+        review_decision="APPROVED",
+        reviews=[reattributed_old_short, valid_approve],
+    )
+    assert out_reattributed["steward_signal"]["review_summary"]["effective_verdict"] == "APPROVE"
+    assert out_reattributed["steward_signal"]["review_summary"]["has_review_conflict"] is False
+    assert len(out_reattributed["steward_rc_items"]) == 0
+    assert len(out_reattributed["steward_approve_items"]) == 1
+    assert out_reattributed["direct_conclusion"]["valid"] is True
+    assert out_reattributed["direct_conclusion"]["verdict"] == "APPROVE"
+    assert out_reattributed["direct_conclusion"]["reviewer"] == "maintainer"
+    assert out_reattributed["readiness"]["ready"] is True
+    assert out_reattributed["closeout"]["status"] == "clear"
+    assert out_reattributed["closeout"]["blocking_reviews"] == []
+
+    # (1b) Same reattributed pre-head case on a shared author-owned PR with a declared reviewer.
+    shared_approve = review(42, "COMMENTED", login="shared-agent", head=HEAD) | {
+        "author_association": "MEMBER",
+        "body": _valid_bilingual_body(
+            HEAD,
+            verdict="APPROVE",
+            reviewer_declaration="model_agent · Gemini-3.1-Pro · Google · runtime_reported",
+            author_owned_fallback=True,
+        ),
+        "submitted_at": "2026-12-08T05:30:00Z",
+    }
+    shared_reattributed_rc = review(43, "COMMENTED", login="shared-agent", head=HEAD) | {
+        "author_association": "MEMBER",
+        "body": (
+            "Reviewer: model_agent · gpt-6.2-sol · OpenAI · runtime_reported · xhigh\n\n"
+            f"Old issue on {OLD[:12]}.\n\n"
+            "English verdict: REQUEST_CHANGES - fix old head.\n"
+        ),
+        "submitted_at": "2026-12-08T04:30:00Z",
+    }
+    out_shared_reattributed = _run_all_four_entrypoints(
+        monkeypatch,
+        pr_author="shared-agent",
+        reviewer_login="shared-agent",
+        review_decision="REVIEW_REQUIRED",
+        reviews=[shared_reattributed_rc, shared_approve],
+    )
+    assert out_shared_reattributed["steward_signal"]["review_summary"]["effective_verdict"] == "APPROVE"
+    assert len(out_shared_reattributed["steward_rc_items"]) == 0
+    assert len(out_shared_reattributed["steward_approve_items"]) == 1
+    assert out_shared_reattributed["direct_conclusion"]["valid"] is True
+    assert out_shared_reattributed["direct_conclusion"]["verdict"] == "APPROVE"
+    assert out_shared_reattributed["readiness"]["ready"] is True
+    assert out_shared_reattributed["closeout"]["status"] == "clear"
+    assert out_shared_reattributed["closeout"]["blocking_reviews"] == []
+
+    # (2) Genuine post-head short COMMENTED objection (submitted at 05:15 >= HEAD 05:00) MUST block HEAD.
+    current_short = review(44, "COMMENTED", login="peer-reviewer", head=HEAD) | {
+        "author_association": "MEMBER",
+        "body": "Found blocking issue on current head.\n\nEnglish verdict: REQUEST_CHANGES - fix required.\n",
+        "submitted_at": "2026-12-08T05:15:00Z",
+    }
+    out_current = _run_all_four_entrypoints(
+        monkeypatch,
+        pr_author="contributor",
+        reviewer_login="maintainer",
+        review_decision="APPROVED",
+        reviews=[current_short, valid_approve],
+    )
+    assert out_current["steward_signal"]["review_summary"]["effective_verdict"] == "REQUEST_CHANGES"
+    assert len(out_current["steward_rc_items"]) == 1
+    assert len(out_current["steward_approve_items"]) == 0
+    assert out_current["direct_conclusion"]["valid"] is False
+    assert out_current["direct_conclusion"]["verdict"] == "REQUEST_CHANGES"
+    assert out_current["direct_conclusion"]["reviewer"] == "peer-reviewer"
+    assert out_current["readiness"]["ready"] is False
+    assert out_current["closeout"]["status"] == "verification_required"
+    assert [(row["review_id"], row["on_approved_head"]) for row in out_current["closeout"]["blocking_reviews"]] == [
+        (44, True),
+    ]
+
+    # (3a) Pre-head timestamp (5s clock skew) with short comment explicitly bound to full HEAD SHA blocks all 4 entrypoints.
+    explicit_head_short = review(45, "COMMENTED", login="peer-reviewer", head=HEAD) | {
+        "author_association": "MEMBER",
+        "body": f"Blocking issue at {HEAD}.\n\nEnglish verdict: REQUEST_CHANGES - fix required.\n",
+        "submitted_at": "2026-12-08T04:59:55Z",
+    }
+    out_explicit = _run_all_four_entrypoints(
+        monkeypatch,
+        pr_author="contributor",
+        reviewer_login="maintainer",
+        review_decision="APPROVED",
+        reviews=[explicit_head_short, valid_approve],
+    )
+    assert out_explicit["steward_signal"]["review_summary"]["effective_verdict"] == "REQUEST_CHANGES"
+    assert len(out_explicit["steward_rc_items"]) == 1
+    assert len(out_explicit["steward_approve_items"]) == 0
+    assert out_explicit["direct_conclusion"]["valid"] is False
+    assert out_explicit["direct_conclusion"]["verdict"] == "REQUEST_CHANGES"
+    assert out_explicit["direct_conclusion"]["head_binding"] == {
+        "exact_head_mentioned": True,
+        "source": "review_body_visible_text",
+    }
+    assert out_explicit["readiness"]["ready"] is False
+    assert out_explicit["closeout"]["status"] == "verification_required"
+    assert [(row["review_id"], row["on_approved_head"]) for row in out_explicit["closeout"]["blocking_reviews"]] == [
+        (45, True),
+    ]
+
+    # (3b) Pre-head timestamp (5s clock skew) with full compliant bilingual body explicitly bound to HEAD
+    # (only formal_review_state_required, zero review_body:* failures) MUST ALSO block all 4 entrypoints.
+    explicit_head_bilingual = review(46, "COMMENTED", login="peer-reviewer", head=HEAD) | {
+        "author_association": "MEMBER",
+        "body": _valid_bilingual_body(HEAD, verdict="REQUEST_CHANGES"),
+        "submitted_at": "2026-12-08T04:59:55Z",
+    }
+    out_explicit_bilingual = _run_all_four_entrypoints(
+        monkeypatch,
+        pr_author="contributor",
+        reviewer_login="maintainer",
+        review_decision="APPROVED",
+        reviews=[explicit_head_bilingual, valid_approve],
+    )
+    assert out_explicit_bilingual["steward_signal"]["review_summary"]["effective_verdict"] == "REQUEST_CHANGES"
+    assert len(out_explicit_bilingual["steward_rc_items"]) == 1
+    assert len(out_explicit_bilingual["steward_approve_items"]) == 0
+    assert out_explicit_bilingual["direct_conclusion"]["valid"] is False
+    assert out_explicit_bilingual["direct_conclusion"]["verdict"] == "REQUEST_CHANGES"
+    assert out_explicit_bilingual["direct_conclusion"]["invalid_reasons"] == ["formal_review_state_required"]
+    assert out_explicit_bilingual["direct_conclusion"]["head_binding"] == {
+        "exact_head_mentioned": True,
+        "source": "review_body_visible_text",
+    }
+    assert out_explicit_bilingual["readiness"]["ready"] is False
+    assert out_explicit_bilingual["closeout"]["status"] == "verification_required"
+    assert [
+        (row["review_id"], row["on_approved_head"])
+        for row in out_explicit_bilingual["closeout"]["blocking_reviews"]
+    ] == [(46, True)]
+
+    # (3c) Pre-head timestamp (5s clock skew) with unbound stale bilingual body (references OLD, or hides HEAD
+    # in an HTML comment) MUST be filtered consistently across all 4 entrypoints.
+    for review_id, stale_body in (
+        (47, _valid_bilingual_body(OLD, verdict="REQUEST_CHANGES")),
+        (48, f"<!-- {HEAD} -->\n" + _valid_bilingual_body(OLD, verdict="REQUEST_CHANGES")),
+    ):
+        unbound_stale = review(review_id, "COMMENTED", login="peer-reviewer", head=HEAD) | {
+            "author_association": "MEMBER",
+            "body": stale_body,
+            "submitted_at": "2026-12-08T04:59:55Z",
+        }
+        out_unbound = _run_all_four_entrypoints(
+            monkeypatch,
+            pr_author="contributor",
+            reviewer_login="maintainer",
+            review_decision="APPROVED",
+            reviews=[unbound_stale, valid_approve],
+        )
+        assert out_unbound["steward_signal"]["review_summary"]["effective_verdict"] == "APPROVE"
+        assert len(out_unbound["steward_rc_items"]) == 0
+        assert len(out_unbound["steward_approve_items"]) == 1
+        assert out_unbound["direct_conclusion"]["valid"] is True
+        assert out_unbound["direct_conclusion"]["verdict"] == "APPROVE"
+        assert out_unbound["readiness"]["ready"] is True
+        assert out_unbound["closeout"]["status"] == "clear"
+        assert out_unbound["closeout"]["blocking_reviews"] == []
+
+    # (4) Existing formal CHANGES_REQUESTED on OLD head is NOT overwritten by a reattributed pre-head
+    # short COMMENTED review OR by a genuine current-head short COMMENTED review from the same reviewer.
+    formal_old_rc = review(39, "CHANGES_REQUESTED", login="peer-reviewer", head=OLD) | {
+        "author_association": "MEMBER",
+        "body": f"Blocking defect on {OLD[:12]}.\n",
+        "submitted_at": "2026-12-08T04:00:00Z",
+    }
+    out_formal_plus_reattributed = _run_all_four_entrypoints(
+        monkeypatch,
+        pr_author="contributor",
+        reviewer_login="maintainer",
+        review_decision="CHANGES_REQUESTED",
+        reviews=[formal_old_rc, reattributed_old_short, valid_approve],
+    )
+    assert out_formal_plus_reattributed["direct_conclusion"]["valid"] is True
+    assert out_formal_plus_reattributed["direct_conclusion"]["verdict"] == "APPROVE"
+    assert out_formal_plus_reattributed["closeout"]["status"] == "verification_required"
+    assert [
+        (row["review_id"], row["on_approved_head"])
+        for row in out_formal_plus_reattributed["closeout"]["blocking_reviews"]
+    ] == [(39, False)]
+
+    out_formal_plus_current = _run_all_four_entrypoints(
+        monkeypatch,
+        pr_author="contributor",
+        reviewer_login="maintainer",
+        review_decision="CHANGES_REQUESTED",
+        reviews=[formal_old_rc, current_short, valid_approve],
+    )
+    assert out_formal_plus_current["direct_conclusion"]["verdict"] == "REQUEST_CHANGES"
+    assert out_formal_plus_current["readiness"]["ready"] is False
+    assert out_formal_plus_current["closeout"]["status"] == "verification_required"
+    assert [
+        (row["review_id"], row["on_approved_head"])
+        for row in out_formal_plus_current["closeout"]["blocking_reviews"]
+    ] == [(39, False), (44, True)]

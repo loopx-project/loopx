@@ -170,6 +170,7 @@ def register_periodic_report_commands(
     review.add_argument("--agent-id", required=True)
     review.add_argument("--bundle-json", required=True)
     review.add_argument("--session-id", help="Exact original managed report Session for feedback.")
+    review.add_argument("--chat-url", help="Local native Chat service for the default Steward route.")
     review.add_argument("--execute", action="store_true")
     request = commands.add_parser(
         "request",
@@ -198,12 +199,13 @@ def register_periodic_report_commands(
         "consume-pending",
         help=(
             "Render one pending durable intent to frozen local artifacts and queue "
-            "its configured Goal Channel delivery under the active subscription."
+            "delivery under the active subscription."
         ),
     )
     add_subcommand_format(consume_pending)
     consume_pending.add_argument("--goal-id", required=True)
     consume_pending.add_argument("--agent-id", required=True)
+    consume_pending.add_argument("--chat-url", help="Local native Chat service for the default Steward route.")
     consume_pending.add_argument("--execute", action="store_true")
     consume_pending.add_argument(
         "--extension-state-file",
@@ -529,12 +531,22 @@ def handle_periodic_report_command(
             return result
     try:
         if args.periodic_report_command == "request-review":
-            from .review import request_report_review
+            from .review import request_report_review, request_steward_delivery
             registry = load_registry(registry_path)
-            payload = request_report_review(registry_path=registry_path,
-                runtime_root=resolve_runtime_root(registry, runtime_root_arg, registry_path=registry_path),
+            root = resolve_runtime_root(registry, runtime_root_arg, registry_path=registry_path)
+            payload = request_report_review(registry_path=registry_path, runtime_root=root,
                 goal_id=args.goal_id, agent_id=args.agent_id,
                 bundle=_load_json_object(args.bundle_json, args.max_input_bytes), session_id=args.session_id, execute=args.execute)
+            if args.execute and args.session_id is None:
+                from ...chat.server_defaults import DEFAULT_CHAT_HOST, DEFAULT_CHAT_PORT
+
+                try:
+                    payload["delivery"] = request_steward_delivery(registry_path=registry_path, runtime_root=root,
+                        goal_id=args.goal_id, agent_id=args.agent_id, todo_id=payload["todo_id"],
+                        bundle_sha256=payload["bundle_sha256"], chat_url=getattr(args, "chat_url", None) or f"http://{DEFAULT_CHAT_HOST}:{DEFAULT_CHAT_PORT}")
+                except (ValueError, OSError, RuntimeError):
+                    # The review remains available in Results when native delivery cannot be verified.
+                    payload["delivery"] = {"status": "steward_delivery_unavailable", "delivered": False}
         elif args.periodic_report_command == "archive-openviking":
             payload = _archive_openviking(
                 _load_json_object(args.request_json, args.max_input_bytes),
@@ -609,6 +621,7 @@ def handle_periodic_report_command(
                 agent_id=args.agent_id,
                 execute=bool(args.execute),
                 provider_request_ports=ports,
+                chat_url=getattr(args, "chat_url", None),
             )
         elif args.periodic_report_command in {
             "configure-machine-defaults",

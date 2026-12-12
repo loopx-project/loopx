@@ -531,7 +531,7 @@ function spendIdentityMismatch(index: JsonObject, retained: JsonObject): boolean
   // introduced. Missing historical fields are unknown; explicit conflicts are
   // never authenticated by a matching timestamp or billing terms.
   return ["agent_id", "effect_ref", "turn_instance_id", "todo_id",
-    "replan_obligation_id", "settlement_identity", "goal_ref"].some(field => {
+    "replan_obligation_id", "work_lane_obligation_id", "settlement_identity", "goal_ref"].some(field => {
     const expected = index[field], actual = retained[field];
     return expected !== undefined && expected !== null && expected !== "" &&
       actual !== undefined && actual !== null && actual !== "" &&

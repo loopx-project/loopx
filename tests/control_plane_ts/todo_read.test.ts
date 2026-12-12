@@ -6,7 +6,8 @@ import {tmpdir} from "node:os";
 import {join} from "node:path";
 import test from "node:test";
 import {gunzipSync} from "node:zlib";
-import {readTodo, TODO_READ_REQUEST} from "../../loopx/control_plane/todos/read_projection.ts";
+import {monitorChangeScopeDigest} from "../../loopx/control_plane/todos/monitor_scope.ts";
+import {projectCanonicalTodoFields, readTodo, TODO_READ_REQUEST} from "../../loopx/control_plane/todos/read_projection.ts";
 import {readTodoRuntime} from "../../loopx/control_plane/todos/read_transport.ts";
 import {projectCanonicalQuotaBatch, readCanonicalTodoProjection, verifyCanonicalTodoAuthorityWitness} from "../../loopx/control_plane/todos/read_transaction.ts";
 import {goalRolloutEventLogPath} from "../../loopx/control_plane/rollout_receipt_log.ts";
@@ -992,3 +993,298 @@ test("single-role todo.read query preserves cross-role lineage, full text, empty
     /Todo read roles must be user or agent/,
   );
 });
+
+test("resume lineage projection preserves monitor/archived parity, exact detail narrowing, and fail-closed unselected validation", async () => {
+  const todos: JsonObject[] = [
+    row("todo_archived_done", {
+      index: 1,
+      role: "agent",
+      status: "done",
+      done: true,
+      archive_state: "archive",
+      source_section: "Completed Work Archive",
+      text: "Completed prerequisite task",
+    }),
+    row("todo_legacy_monitor", {
+      index: 2,
+      role: "agent",
+      status: "open",
+      done: false,
+      task_class: undefined,
+      text: "Watch PR status lane",
+      claimed_by: " Agent-Watch ",
+      task_repository: "owner/repo",
+      material_change_generation: "3",
+      material_change_scope_generations: `${monitorChangeScopeDigest("pr")}:3`,
+    }),
+    row("todo_wait_monitor", {
+      index: 3,
+      role: "agent",
+      status: "open",
+      done: false,
+      text: "Resume after monitor generation advances",
+      resume_when: "monitor_changed:todo_legacy_monitor@pr",
+      resume_monitor_generation: "2",
+      updated_at: "2026-10-19T06:00:00Z",
+    }),
+    row("todo_user_wait_archived", {
+      index: 4,
+      role: "user",
+      status: "open",
+      done: false,
+      task_class: "user_action",
+      text: "Follow up after archived task completes",
+      resume_when: "todo_done:todo_archived_done",
+      updated_at: "2026-10-19T06:05:00Z",
+    }),
+  ];
+
+  const full = await projectCanonicalTodoFields({
+    kind: "fields",
+    todos,
+    rollout_events: [],
+    observed_at: Date.parse(now) / 1000,
+    evaluated_at: now,
+  });
+  const agentItems = ((full.fields as JsonObject).agent_todos as JsonObject).items as JsonObject[];
+  const userItems = ((full.fields as JsonObject).user_todos as JsonObject).items as JsonObject[];
+  const waitMonitor = agentItems.find(item => item.todo_id === "todo_wait_monitor")!;
+  assert.equal(waitMonitor.resume_ready, true);
+  assert.equal((waitMonitor.resume_condition as JsonObject).kind, "monitor_changed");
+  const userWait = userItems.find(item => item.todo_id === "todo_user_wait_archived")!;
+  assert.equal(userWait.resume_ready, true);
+  assert.equal((userWait.resume_condition as JsonObject).kind, "todo_done");
+
+  // Exact single-todo_id query narrows presentation while preserving resume and succession parity.
+  const exact = await projectCanonicalTodoFields({
+    kind: "query",
+    todos,
+    rollout_events: [],
+    observed_at: Date.parse(now) / 1000,
+    evaluated_at: now,
+    query: {todo_id: "todo_wait_monitor"},
+  });
+  const exactAgentItems = ((exact.fields as JsonObject).agent_todos as JsonObject).items as JsonObject[];
+  assert.equal(exactAgentItems.length, 1);
+  assert.deepEqual(exactAgentItems[0], waitMonitor);
+  assert.deepEqual((((exact.fields as JsonObject).user_todos as JsonObject).items as JsonObject[]), []);
+
+  // Unselected active row with corrupt claimant must still fail closed on exact todo_id query.
+  const corruptClaimTodos = todos.map(item =>
+    item.todo_id === "todo_legacy_monitor" ? {...item, claimed_by: "bad/claim!!"} : item,
+  );
+  await assert.rejects(
+    () => projectCanonicalTodoFields({
+      kind: "query",
+      todos: corruptClaimTodos,
+      rollout_events: [],
+      observed_at: Date.parse(now) / 1000,
+      evaluated_at: now,
+      query: {todo_id: "todo_wait_monitor"},
+    }),
+    /summary claimant facts disagree/,
+  );
+
+  // Duplicate active succession identity must still reject on exact todo_id query.
+  const duplicateIdTodos = [
+    ...todos,
+    row("todo_legacy_monitor", {index: 5, role: "agent", status: "open", text: "Duplicate active row"}),
+  ];
+  const duplicateResult = await projectCanonicalTodoFields({
+    kind: "query",
+    todos: duplicateIdTodos,
+    rollout_events: [],
+    observed_at: Date.parse(now) / 1000,
+    evaluated_at: now,
+    query: {todo_id: "todo_missing_999"},
+  });
+  assert.equal((duplicateResult.rejection as JsonObject | undefined)?.phase, "succession");
+});
+
+for (const provider of ["file", "sqlite"] as const) {
+  test(`${provider} retained historical exact todo_id query preserves full-text monitor fallback past char 500`, async t => {
+    const root = await mkdtemp(join(tmpdir(), `loopx-retained-history-${provider}-`));
+    t.after(() => rm(root, {recursive: true, force: true}));
+    const goal = "goal-retained-monitor";
+    const state = join(root, "state.md");
+    await writeFile(state, "# Synthetic Goal\n");
+    if (provider === "sqlite") await selectLocalSqliteAuthority(root, goal, true);
+    const store = await openLocalAuthorityStore(root, goal);
+    const longPrefix = "Context details ".repeat(40);
+    assert.ok(longPrefix.length > 500);
+    const items: JsonObject[] = [
+      (() => {
+        const legacy = row("todo_hist_long_monitor", {
+          index: 1,
+          role: "agent",
+          status: "open",
+          done: false,
+          text: `${longPrefix} dependency monitor for upstream release gates`,
+          archive_state: "archive",
+          source_section: "Completed Work Archive",
+          material_change_generation: 7,
+        });
+        delete legacy.task_class;
+        return legacy;
+      })(),
+      row("todo_hist_wait_target", {
+        index: 2,
+        role: "agent",
+        status: "open",
+        done: false,
+        task_class: "advancement_task",
+        text: "Follow up after long monitor generation advances",
+        resume_when: "monitor_changed:todo_hist_long_monitor",
+        resume_monitor_generation: 6,
+        archive_state: "archive",
+        source_section: "Completed Work Archive",
+      }),
+    ].sort((a, b) => String(a.todo_id).localeCompare(String(b.todo_id)));
+    const projection = {
+      goal_id: goal,
+      handoff_mode: "soft_claim",
+      todos: items,
+      leases: [],
+      todo_read_model: coordinationTodoReadModel(items, TODO_CANONICAL_READ_RECORD_SCHEMA),
+    };
+    const committed = await store.commitAuthority({
+      expected_provider_revision: null,
+      operation_id: "seed-retained-monitor",
+      events: [],
+      next_projection: projection,
+      receipts: [],
+    });
+    assert.equal(committed.status, "applied", JSON.stringify(committed));
+    if (committed.status !== "applied") return;
+    const fence = await engageLegacyCoordinationWriterFence({
+      schema_version: "loopx_legacy_coordination_writer_fence_engage_request_v0",
+      runtime_root: root,
+      goal_id: goal,
+      state_path: state,
+      fence: {
+        schema_version: "loopx_legacy_coordination_writer_fence_v0",
+        state: "engaged",
+        goal_id: goal,
+        fence_id: "retained-monitor-fence",
+        source_version: "fixture",
+        source_projection_sha256: canonicalAuthoritySha256(projection),
+        expected_shadow_provider_revision: committed.provider_revision,
+      },
+    });
+    assert.equal(fence.status, "applied", JSON.stringify(fence));
+
+    const makeHistoricalQuery = (query: JsonObject) => ({
+      schema_version: TODO_READ_REQUEST,
+      kind: "query",
+      source: {runtime_root: root, goal_id: goal},
+      observed_at: Date.parse(now) / 1000,
+      evaluated_at: now,
+      query: {goal_id: goal, read_scope: "completed_history", state_file: state, ...query},
+    });
+
+    const listRead = await readTodo(makeHistoricalQuery({}), now);
+    const listTodos = ((listRead.payload as JsonObject).todos as JsonObject[]);
+    const listedWait = listTodos.find(item => item.todo_id === "todo_hist_wait_target")!;
+    assert.equal(listedWait.resume_ready, true);
+    assert.equal((listedWait.resume_condition as JsonObject).target_task_class, "continuous_monitor");
+
+    const detailRead = await readTodo(makeHistoricalQuery({todo_id: "todo_hist_wait_target"}), now);
+    const detailTodo = (detailRead.payload as JsonObject).todo as JsonObject;
+    assert.equal(detailTodo.todo_id, "todo_hist_wait_target");
+    assert.equal(detailTodo.resume_ready, true);
+    assert.equal((detailTodo.resume_condition as JsonObject).target_task_class, "continuous_monitor");
+    assert.equal(
+      (detailTodo.resume_condition as JsonObject).target_source_section,
+      (listedWait.resume_condition as JsonObject).target_source_section,
+    );
+    assert.deepEqual(detailTodo.resume_condition, listedWait.resume_condition);
+  });
+}
+
+for (const provider of ["file", "sqlite"] as const) {
+  test(`exact retained todo_done detail matches history list target_source_section on ${provider}`, async t => {
+    const root = await mkdtemp(join(tmpdir(), `loopx-todo-done-archive-section-${provider}-`));
+    t.after(() => rm(root, {recursive: true, force: true}));
+    const goal = `goal-todo-done-archive-${provider}`;
+    const state = join(root, "state.md");
+    await writeFile(state, "# Active Goal State\n\n## Agent Todo\n");
+    if (provider === "sqlite") await selectLocalSqliteAuthority(root, goal, true);
+    const now = "2026-12-09T09:00:00Z";
+    const store = await openLocalAuthorityStore(root, goal);
+    const items: JsonObject[] = [
+      row("todo_archived_prereq", {
+        index: 1,
+        role: "agent",
+        status: "done",
+        done: true,
+        task_class: "advancement_task",
+        text: "Archived prerequisite task",
+        completed_at: "2026-12-08T10:00:00Z",
+        archive_state: "archive",
+        source_section: "Completed Work Archive",
+      }),
+      row("todo_archived_waiter", {
+        index: 2,
+        role: "agent",
+        status: "open",
+        done: false,
+        task_class: "advancement_task",
+        text: "Wait on archived prerequisite",
+        resume_when: "todo_done:todo_archived_prereq",
+        archive_state: "archive",
+        source_section: "Completed Work Archive",
+      }),
+    ].sort((a, b) => String(a.todo_id).localeCompare(String(b.todo_id)));
+    const projection = {
+      goal_id: goal,
+      handoff_mode: "soft_claim",
+      todos: items,
+      leases: [],
+      todo_read_model: coordinationTodoReadModel(items, TODO_CANONICAL_READ_RECORD_SCHEMA),
+    };
+    const committed = await store.commitAuthority({
+      expected_provider_revision: null,
+      operation_id: "seed-archived-todo-done",
+      events: [],
+      next_projection: projection,
+      receipts: [],
+    });
+    assert.equal(committed.status, "applied", JSON.stringify(committed));
+    if (committed.status !== "applied") return;
+    const fence = await engageLegacyCoordinationWriterFence({
+      schema_version: "loopx_legacy_coordination_writer_fence_engage_request_v0",
+      runtime_root: root,
+      goal_id: goal,
+      state_path: state,
+      fence: {
+        schema_version: "loopx_legacy_coordination_writer_fence_v0",
+        state: "engaged",
+        goal_id: goal,
+        fence_id: "archived-todo-done-fence",
+        source_version: "fixture",
+        source_projection_sha256: canonicalAuthoritySha256(projection),
+        expected_shadow_provider_revision: committed.provider_revision,
+      },
+    });
+    assert.equal(fence.status, "applied", JSON.stringify(fence));
+
+    const makeQuery = (query: JsonObject) => ({
+      schema_version: TODO_READ_REQUEST,
+      kind: "query",
+      source: {runtime_root: root, goal_id: goal},
+      observed_at: Date.parse(now) / 1000,
+      evaluated_at: now,
+      query: {goal_id: goal, read_scope: "completed_history", state_file: state, ...query},
+    });
+    const listRead = await readTodo(makeQuery({}), now);
+    const listed = ((listRead.payload as JsonObject).todos as JsonObject[]).find(
+      item => item.todo_id === "todo_archived_waiter",
+    )!;
+    const detailRead = await readTodo(makeQuery({todo_id: "todo_archived_waiter"}), now);
+    const detail = (detailRead.payload as JsonObject).todo as JsonObject;
+    assert.equal(listed.resume_ready, true);
+    assert.equal(detail.resume_ready, true);
+    assert.deepEqual(detail.resume_condition, listed.resume_condition);
+    assert.equal((detail.resume_condition as JsonObject).target_source_section, "Agent Todo");
+  });
+}

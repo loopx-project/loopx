@@ -49,6 +49,17 @@ FINE_GRAINED_SMALL_SCALE_STREAK_THRESHOLD = 5
 FINE_GRAINED_PLANNING_GRANULARITY = "fine_checkpoint"
 FINE_GRAINED_TURN_WORK_BUDGET = "coherent_slice"
 FINE_GRAINED_CHECKPOINT_ACCOUNTING = "advancement_only"
+FINE_GRAINED_TURN_RULE = (
+    "Fine-grained planning contract: each Todo must be an independently verifiable checkpoint; "
+    "split independent decisions before delivery. Work follows one coherent direction "
+    "and may complete one or more causally related Agent advancement Todos. After each "
+    "completion inspect fresh evidence before creating or claiming a successor; continue "
+    "only while the direction remains unchanged. Validate and durably complete each Todo, "
+    "then perform accountable refresh and spend to settle the turn once after the work. "
+    "A direction change or bounded-chain review must use the existing replan obligation/"
+    "ACK path before further delivery. Protocol/setup and capability re-entry steps are "
+    "inline non-advancement work: never create Todos or settle a turn for them alone."
+)
 
 _LABEL_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:/-]{0,79}$")
 

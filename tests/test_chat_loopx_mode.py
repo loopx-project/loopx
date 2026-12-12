@@ -294,7 +294,10 @@ def test_queue_inbox_are_durable_distinct_and_steer_failure_is_not_downgraded(
     service.deliver_queue(sid, adapter, "later-native-turn")
     assert len(calls) == 1
 
-    def rejected(**_):
+    admitted_turn = service.store.load_session(sid)["active_turn_id"]
+
+    def rejected(**kwargs):
+        assert kwargs["expected_turn_id"] == admitted_turn
         raise RuntimeError("provider rejected steer")
 
     monkeypatch.setattr(service.controller, "steer_active_turn", rejected)

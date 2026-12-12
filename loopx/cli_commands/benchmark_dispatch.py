@@ -13,6 +13,7 @@ from .benchmark_boundary import (
 )
 from .benchmark_concurrency import (
     BENCHMARK_CONCURRENCY_COMMANDS,
+    BENCHMARK_CONCURRENCY_PROJECT_COMMANDS,
     handle_benchmark_concurrency_command,
     register_benchmark_concurrency_commands,
 )
@@ -50,13 +51,17 @@ from .benchmark_trajectory import (
     handle_benchmark_trajectory_command,
     register_benchmark_trajectory_commands,
 )
+from .benchmark_frontier import (
+    handle_benchmark_frontier_command,
+    register_benchmark_frontier_commands,
+)
 
 AddSubcommandFormat = Callable[[argparse.ArgumentParser], None]
 OutputFormat = Callable[..., str]
 PrintPayload = Callable[..., None]
 
 BENCHMARK_PROJECT_COMMANDS = (
-    BENCHMARK_CONCURRENCY_COMMANDS
+    BENCHMARK_CONCURRENCY_PROJECT_COMMANDS
     | BENCHMARK_EXPERIMENT_BOARD_COMMANDS
     | BENCHMARK_TOKEN_CAPACITY_COMMANDS
 )
@@ -147,6 +152,7 @@ def register_benchmark_command_group(
     register_benchmark_study_commands(benchmark_sub, add_subcommand_format)
     register_benchmark_golden_cases_commands(benchmark_sub, add_subcommand_format)
     register_benchmark_trajectory_commands(benchmark_sub, add_subcommand_format)
+    register_benchmark_frontier_commands(benchmark_sub, add_subcommand_format)
 
 
 def handle_benchmark_command(
@@ -158,6 +164,15 @@ def handle_benchmark_command(
 ) -> int | None:
     if args.command != "benchmark":
         return None
+    try:
+        handled = handle_benchmark_frontier_command(
+            args, print_payload=print_payload, output_format=output_format,
+        )
+    except (OSError, UnicodeError, ValueError) as exc:
+        print_payload({"ok": False, "error": str(exc)}, output_format(args), lambda p: f"Error: {p.get('error')}\n")
+        return 1
+    if handled is not None:
+        return handled
     handled = handle_benchmark_trajectory_command(
         args, registry_path=registry_path, print_payload=print_payload, output_format=output_format,
     )

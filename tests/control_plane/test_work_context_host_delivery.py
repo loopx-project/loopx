@@ -14,7 +14,9 @@ from loopx.control_plane.turn_driver.driver import build_loopx_turn_plan
 from loopx.control_plane.turn_driver.executor import build_loopx_turn_host_request
 from loopx.control_plane.turn_driver.host_candidate import extract_turn_authority, render_prompt
 from tests.control_plane.canonical_authority_fixture import (
-    initialize_canonical_authority, isolate_sqlite_runtime, read_fixture_todos,
+    initialize_canonical_authority,
+    managed_module_sqlite_runtime,
+    read_fixture_todos,
 )
 from tests.control_plane.host_process_fixture import assert_host_task_context
 from tests.control_plane.test_quota_settlement_cli import (
@@ -23,14 +25,19 @@ from tests.control_plane.test_quota_settlement_cli import (
 )
 
 
+@pytest.fixture(autouse=True, scope="module")
+def _module_sqlite_runtime(tmp_path_factory: pytest.TempPathFactory):
+    with managed_module_sqlite_runtime(tmp_path_factory, prefix="work-context-host-delivery-"):
+        yield
+
+
 @pytest.mark.parametrize('provider', ['file', 'sqlite'])
-def test_policy_observer_reads_original_signed_capture_after_todo_references(tmp_path, monkeypatch, provider):
+def test_policy_observer_reads_original_signed_capture_after_todo_references(tmp_path, provider):
     from loopx.control_plane.quota.turn_envelope import assert_complete_turn_decision, compose_turn_decision
     from loopx.control_plane.turn_driver.decision_capture import capture_progressive_context, write_decision_capture
     from tests.control_plane.canonical_authority_fixture import initialize_canonical_source_fixture
     from tests.control_plane.codex_checkpoint_fixture import read_cli_policy_payload
 
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry = _write_fixture(tmp_path)
     _configure_selectable_alternative(project)
     initialize_canonical_source_fixture(runtime, GOAL_ID,
@@ -76,13 +83,11 @@ def test_policy_observer_reads_original_signed_capture_after_todo_references(tmp
         read_cli_policy_payload(json.dumps(view), returncode=code)
 
 
-@pytest.mark.parametrize('provider', ['file', 'sqlite'])
-@pytest.mark.parametrize('repetitions', [1, 40])
-def test_authored_requirements_survive_capture_projection_and_host(tmp_path, monkeypatch, provider, repetitions):
+@pytest.mark.parametrize('provider,repetitions', [('sqlite', 1), ('file', 40)])
+def test_authored_requirements_survive_capture_projection_and_host(tmp_path, provider, repetitions):
     from loopx.control_plane.quota.turn_envelope import bind_turn_decision_capture
     from loopx.control_plane.todos.completed_archive import DEFAULT_MAX_ACTIVE_DONE_TODOS_BEFORE_ARCHIVE
 
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry = _write_fixture(tmp_path)
     state = _configure_read_only_todo(project)
     task = ('Compare the retained evidence / 保留原始证据. ' * repetitions
@@ -454,11 +459,11 @@ def _assert_optional_readbacks_survive_when_relevant(full):
         assert model["turn_start_capability_hook_dispatch"] == dispatch, case
 
 
-@pytest.mark.parametrize('provider', ['file', 'sqlite'])
-@pytest.mark.parametrize(('declaration', 'diagnostic'), [
-    ('version', 'unsupported complete Turn decision version'),
-    ('hash_codec', 'unsupported complete Turn decision hash codec'),
-    ('content_hash', 'complete Turn decision content integrity mismatch'),
+@pytest.mark.parametrize(('provider', 'declaration', 'diagnostic'), [
+    ('file', 'version', 'unsupported complete Turn decision version'),
+    ('sqlite', 'version', 'unsupported complete Turn decision version'),
+    ('file', 'hash_codec', 'unsupported complete Turn decision hash codec'),
+    ('sqlite', 'content_hash', 'complete Turn decision content integrity mismatch'),
 ])
 def test_real_turn_refuses_unsupported_consumer_version_before_launch(
     tmp_path, monkeypatch, provider, declaration, diagnostic,
@@ -470,7 +475,6 @@ def test_real_turn_refuses_unsupported_consumer_version_before_launch(
     from loopx.cli_commands import turn
     from tests.test_loopx_turn_driver import _write_live_fixture
 
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry = _write_live_fixture(tmp_path, provider=provider)
     original_builder = turn.build_loopx_turn_plan
     observed = []

@@ -43,6 +43,8 @@ import { displayForDesktop, PersonalBrowser } from './personal-browser.js';
 import { WorkerReports } from './worker-reports.js';
 import { LarkEvents } from './channels/lark-events.js';
 import { LoopxService } from './adapters/loopx/service.js';
+import { schedulePostListenWarmup, type PostListenWarmupHandle } from './startup-warmup.js';
+import { ProductLoopsService } from './product-loops.js';
 import { closeSync, existsSync, rmSync, writeSync } from 'node:fs';
 import { join } from 'node:path';
 
@@ -81,20 +83,6 @@ async function main(): Promise<void> {
     }),
   });
   const adapters = registry.adapters;
-  // Copies of known CLIs and signed-in accounts found on this machine join the list on their own
-  // (every 10 minutes); what the person removed stays out. An inline LOOPX_WORKBENCH_AGENTS_JSON hub (tests,
-  // scripts) owns its list outright and joins nothing, and LOOPX_WORKBENCH_AUTO_JOIN=off turns it off for
-  // anyone. The page's 「发现/添加」 entries keep working alongside. dispose(), called on shutdown,
-  // stops the timer.
-  registry.startAutoJoin();
-
-  // Model lists take a few seconds to probe, so start now instead of on the first page load.
-  for (const a of adapters.values()) {
-    void a
-      .available()
-      .then((ok) => (ok ? a.models() : []))
-      .catch((err) => console.error(`[${a.id}] could not read the model list: ${err instanceof Error ? err.message : err}`));
-  }
 
   // A live hub is marked by its collaboration socket, the first thing it binds. Probing before
   // anything is written keeps a second daemon from starting beside the first: recovery would end
@@ -119,8 +107,13 @@ async function main(): Promise<void> {
     workdirs: () => manager.allowedWorkdirs,
     hidden: () => config.hiddenSessionDirs,
     importedSessions: () => store.agentSessionOwners(),
+    coreManagedSessions: () => loopx.coreManagedUpstreamIds(),
     instances: () => registry.list().map((instance) => ({ id: instance.id, hidden: !!instance.hidden, store: sessionStoreKey(instance) })),
-    enricher: new SessionEnricher({ bindings: () => loopx.lookup().bindings(), goal: (goalId) => loopx.lookup().goal(goalId) }),
+    enricher: new SessionEnricher({
+      bindings: () => loopx.lookup().bindings(),
+      managedUpstreamIds: () => loopx.coreManagedUpstreamIds(),
+      goal: (goalId) => loopx.lookup().goal(goalId),
+    }),
     listAll: () => manager.generalSettings().autoImportLocal,
     onScanned: (): Promise<void> => loopx.syncSoon(() => localSessions.all()),
   }, { enabled: localScan });
@@ -161,15 +154,23 @@ async function main(): Promise<void> {
   manager.loopx = loopx;
   manager.sessionIndex = (sessionId) => localSessions.find(sessionId);
   manager.hiddenSessionDirs = config.hiddenSessionDirs;
-  localSessions.start();
-  machineUsage?.start();
+  const stitchLoops = new ProductLoopsService({
+    store,
+    manager,
+    adapters,
+    dataDir: config.dataDir,
+  });
+  stitchLoops.start();
+  const goalDetailLoader = (goalId: string) => loopx.goalSurfaceDetail(goalId);
   const interruptedTurns = manager.recoverInterrupted();
   manager.personal.proactive.recover();
   // Started after recovery: turns a restart cut off are not news from a Worker.
   const workerReports = new WorkerReports(manager);
   workerReports.start();
-  const push = new PushService(store, manager);
-  const feishu = new FeishuChat(store, manager);
+  // The push subscribes first, so it hears an event before the chat answers it, and stands back
+  // for whatever turn the chat itself announces. Should the chat then fail to deliver, the push says it.
+  const push = new PushService(store, manager, { chatRecipient: event => feishu.coveringRecipient(event) });
+  const feishu = new FeishuChat(store, manager, { onCarryFailed: event => push.coverFailed(event) });
   void feishu.configure();
   const personalPath = join(config.dataDir, 'personal', 'calli.sock');
   manager.personal.socket = personalPath;
@@ -259,7 +260,7 @@ async function main(): Promise<void> {
   // Login links (wl_… tokens) live with the rest of this daemon's state, so they survive a restart.
   const linkTokens = new LinkTokens(config.dataDir);
   await linkTokens.load();
-  const server = createHttpServer({ manager, loopx, push, feishu, registry, terminals, desktop, hosts, scheduler, extensions, voice, autotitle, localSessions, stewardLedger, machineUsage: machineUsage ?? undefined, linkTokens, token: config.token, webDir: config.webDir, version: VERSION, previewPort });
+  const server = createHttpServer({ manager, loopx, loops: stitchLoops, goalDetailLoader, push, feishu, registry, terminals, desktop, hosts, scheduler, extensions, voice, autotitle, localSessions, stewardLedger, machineUsage: machineUsage ?? undefined, linkTokens, token: config.token, webDir: config.webDir, version: VERSION, previewPort });
   // Same requests, other origin: preview frames load from here so their pages cannot reach the
   // app, while their own CSS and scripts load same-origin. Without the port, previews say so.
   const preview = createHttpServer({ manager, registry, terminals, hosts, scheduler, extensions, token: config.token, webDir: null, version: VERSION, previewPort, coreUrl: loopx.coreEndpoint });
@@ -268,7 +269,7 @@ async function main(): Promise<void> {
   });
   preview.listen(previewPort, config.host, () => console.log(`previews on http://${config.host}:${previewPort}`));
   // The same API on a socket only this user can open: how a hub on another machine reaches this one.
-  const local = config.socket ? createHttpServer({ manager, loopx, push, feishu, registry, terminals, desktop, scheduler, extensions, voice, autotitle, localSessions, stewardLedger, machineUsage: machineUsage ?? undefined, trusted: true, token: config.token, webDir: null, version: VERSION }) : null;
+  const local = config.socket ? createHttpServer({ manager, loopx, loops: stitchLoops, goalDetailLoader, push, feishu, registry, terminals, desktop, scheduler, extensions, voice, autotitle, localSessions, stewardLedger, machineUsage: machineUsage ?? undefined, trusted: true, token: config.token, webDir: null, version: VERSION }) : null;
   let ownsSocket = false;
   if (local && config.socket) {
     listenPrivate(local, config.socket)
@@ -288,6 +289,7 @@ async function main(): Promise<void> {
     console.log(`hub: connecting out to ${new URL(config.hub.url).origin}`);
   }
 
+  let postListenWarmup: PostListenWarmupHandle | null = null;
   server.listen(config.port, config.host, () => {
     if (process.argv.includes('--ready-fd=3')) {
       writeSync(3, 'ready\n');
@@ -298,6 +300,15 @@ async function main(): Promise<void> {
     if (config.host === '0.0.0.0' || config.host === '::') {
       console.warn('warning: listening on all interfaces. Bind to the VPN address instead.');
     }
+    // Kick off local transcript scanning, CLI/account auto-join, model probing, and usage metering
+    // only after the HTTP server is accepting requests so the first browser load responds immediately.
+    postListenWarmup = schedulePostListenWarmup({
+      startLocalSessions: () => localSessions.start(),
+      startAutoJoin: () => registry.startAutoJoin(),
+      startMachineUsage: machineUsage ? () => machineUsage.start() : undefined,
+      adapters: adapters.values(),
+      onModelError: (id, err) => console.error(`[${id}] could not read the model list: ${err instanceof Error ? err.message : err}`),
+    });
   });
 
   // Logs written before tool snapshots were collapsed keep one row per streamed fragment; the
@@ -325,6 +336,7 @@ async function main(): Promise<void> {
     hosts.dispose();
     relay?.stop();
     scheduler.dispose();
+    stitchLoops.stop();
     push.dispose();
     feishu.dispose();
     await voice.dispose();
@@ -339,7 +351,9 @@ async function main(): Promise<void> {
     stewardLedger.dispose();
     personal.close();
     rmSync(personalPath, { force: true });
+    postListenWarmup?.dispose();
     registry.dispose();
+    localSessions.stop();
     machineUsage?.stop();
     workerReports.stop();
     await larkEvents.dispose();

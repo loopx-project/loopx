@@ -1,15 +1,16 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Callable
 from datetime import timedelta
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
 from ...paths import validate_goal_id_path_segment
+from ..runtime.time import now_utc
 from .ledger_readback import net_quota_slot_spend, quota_slot_observation
 from .spend_sources import VISIBLE_GOAL_SLOT_SPEND_SOURCE
 from .usage_collector import UsageRowError, UsageSample, collect_usage_for_run
-from ..runtime.time import now_utc
 
 USAGE_PROXY_NOTE = (
     "run-history proxy; carries aggregate token/cost/duration, "
@@ -155,10 +156,13 @@ def build_usage_summary(
     *,
     parse_timestamp: ParseTimestamp,
     runtime_root: Path | None = None,
+    now: Any = None,
 ) -> dict[str, Any]:
-    now = now_utc()
-    cutoff_24h = now - timedelta(hours=24)
-    cutoff_7d = now - timedelta(days=7)
+    # A caller that also derives per-run window membership passes its own
+    # clock so the total and the membership flags share one cutoff instant.
+    current = now_utc() if now is None else now
+    cutoff_24h = current - timedelta(hours=24)
+    cutoff_7d = current - timedelta(days=7)
     totals = {
         "runs_24h": 0,
         "runs_7d": 0,
@@ -283,7 +287,7 @@ def build_usage_summary(
     return {
         "available": True,
         "source": "run_history",
-        "generated_at": now.isoformat(),
+        "generated_at": current.isoformat(),
         "sample_run_count": sample_count,
         "proxy_note": USAGE_PROXY_NOTE,
         "totals": totals,

@@ -272,7 +272,7 @@ function typedSettlementIdentityState(
   });
   let bindingMatches = selectedTodoId !== null && parsed.value.binding_kind === "todo"
     && parsed.value.todo_id === selectedTodoId && parsed.value.binding_id === selectedTodoId;
-  if (selectedTodoId === null && ["autonomous_replan", "request"].includes(parsed.value.binding_kind)) {
+  if (selectedTodoId === null && ["autonomous_replan", "request", "work_lane"].includes(parsed.value.binding_kind)) {
     try {
       bindingMatches = (scopedIdentity === undefined
         ? turnEnvelopeScopedSettlementIdentity(envelope, expectedTurnInstance) : scopedIdentity)?.effect_id

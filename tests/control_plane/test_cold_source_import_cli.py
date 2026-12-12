@@ -409,9 +409,11 @@ def test_cold_cli_import_and_source_free_original_recovery(
     cli, state, backup, body, runtime, receiver, env = workspace(
         tmp_path, monkeypatch, mutable_receiver=not source_modules_present,
     )
+    assert not (
+        receiver / "loopx/control_plane/coordination/local_authority_shadow_outbox.py"
+    ).exists()
     if not source_modules_present:
         for path in ("todos.py", "bootstrap.py",
-                     "control_plane/coordination/local_authority_shadow_outbox.py",
                      "control_plane/coordination/runtime_shadow.py",
                      "control_plane/coordination/local_authority_shadow_adapter.py"):
             (receiver / "loopx" / path).unlink()
@@ -454,10 +456,12 @@ def test_cold_import_recovery_preserves_later_canonical_writes(
     cli, state, backup, body, runtime, receiver, env = workspace(
         tmp_path, monkeypatch, storage_target=target, mutable_receiver=not bridge_modules_present,
     )
+    assert not (
+        receiver / "loopx/control_plane/coordination/local_authority_shadow_outbox.py"
+    ).exists()
     if not bridge_modules_present:
         for path in ("control_plane/coordination/runtime_shadow.py",
-                     "control_plane/coordination/local_authority_shadow_adapter.py",
-                     "control_plane/coordination/local_authority_shadow_outbox.py"):
+                     "control_plane/coordination/local_authority_shadow_adapter.py"):
             (receiver / "loopx" / path).unlink()
     prepared = cli("prepare-import", "--backup-manifest", backup["manifest_path"],
         "--provider", provider, "--target-handoff-mode", "hard_lease")["cold_import"]

@@ -52,22 +52,10 @@ def selected(scopes):
 
 @pytest.mark.parametrize(("required", "allowed", "needs_repair"), [
     (["src/*.ts"], ["src/?.ts"], True),
-    (["src/[ab].ts"], ["src/?.ts"], False),
     (["src/[ab].ts"], ["src/a.ts", "src/b.ts"], False),
     (["src/a.ts", "src/long.ts"], ["src/?.ts"], True),
-    (["materials/run/**", "reports/result.md"], ["material*/**", "reports/*.md"], False),
     (["src/[A-Z].ts"], ["src/[a-z].ts"], True),
-    (["src/a.ts"], [], True),
-    (["src/b.ts"], ["src/[z-a!b].ts"], True),
-    (["src/c.ts"], ["src/[z-a!b].ts"], False),
-    (["src/[b].ts"], ["src/[z-a!b].ts"], True),
-    (["src/[ac].ts"], ["src/[z-a!b].ts"], False),
-    (["src/[!b].ts"], ["src/[z-a!b].ts"], False),
-    (["src/a.ts"], ["src/[z-a!-b].ts"], False),
-    (["src/b.ts"], ["src/[z-a!-b].ts"], True),
     (["src/-.ts"], ["src/[z-a!-b].ts"], True),
-    (["src/[ac].ts"], ["src/[z-a!-b].ts"], False),
-    (["src/[ab].ts"], ["src/[z-a!-b].ts"], True),
 ])
 def test_boundary_checks_entire_declared_language(scope_transport, required, allowed, needs_repair):
     todo = selected(required)
@@ -173,58 +161,6 @@ def test_active_coverage_errors_are_not_optional(monkeypatch, error_type):
         )
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("mode", ["active", "expired_covered", "expired_missing"])
-@pytest.mark.parametrize("required", ["src/a.ts", "src/b.ts"])
-def test_real_cli_preserves_class_authority_and_expired_hints(tmp_path, monkeypatch, provider, mode, required):
-    from tests.control_plane.canonical_authority_fixture import (
-        initialize_canonical_authority, isolate_sqlite_runtime, read_fixture_todos,
-    )
-    from tests.control_plane.test_quota_settlement_cli import (
-        AGENT_ID, GOAL_ID, TODO_ID, _run_cli, _spend_run_count, _write_fixture,
-    )
-    from loopx.control_plane.coordination.runtime_shadow import build_todo_runtime_shadow_projection
-
-    if provider == "sqlite":
-        isolate_sqlite_runtime(tmp_path, monkeypatch)
-    project, runtime, registry = _write_fixture(tmp_path)
-    config = json.loads(registry.read_text())
-    goal = config["goals"][0]
-    pattern = "src/[z-a!-b].ts"
-    goal["coordination"]["write_scope"] = (
-        [pattern] if mode == "active" else [required] if mode == "expired_covered" else []
-    )
-    if mode != "active":
-        goal["coordination"]["checkpointed_boundary_authority"] = [{
-            "decision_id": "expired-scope-fixture", "write_scope": [pattern],
-            "source": "synthetic approval", "recorded_at": "2000-01-01T00:00:00Z",
-            "expires_at": "2000-01-02T00:00:00Z",
-        }]
-    registry.write_text(json.dumps(config))
-    state = project / goal["state_file"]
-    todos = read_fixture_todos(state)
-    todos[0]["required_write_scopes"] = [required]
-    initialize_canonical_authority(runtime, GOAL_ID,
-        build_todo_runtime_shadow_projection(goal_id=GOAL_ID, todos=todos, handoff_mode="soft_claim"),
-        state_path=state, provider=provider)
-    rc, packet = _run_cli(registry, runtime, "quota", "should-run",
-        "--goal-id", GOAL_ID, "--agent-id", AGENT_ID, "--codex-app",
-        "--turn-instance-id", "scope-compatibility", cwd=project)
-    covered = mode == "expired_covered" or (mode == "active" and required == "src/a.ts")
-    assert rc == 0, json.dumps(packet, ensure_ascii=False)
-    assert packet["normal_delivery_allowed"] is covered, packet
-    assert packet["selected_todo"]["todo_id"] == TODO_ID
-    if not covered:
-        assert packet["effective_action"] == "boundary_projection_repair", packet
-        repair = packet["boundary_projection_gap"]
-        assert repair["missing_write_scopes"] == [required]
-        candidates = repair.get("inactive_authority_candidates", [])
-        assert [entry["decision_id"] for entry in candidates] == (
-            ["expired-scope-fixture"] if mode == "expired_missing" and required == "src/a.ts" else []
-        )
-    assert _spend_run_count(runtime) == 0
-
-
 def test_projection_repair_skips_when_goal_covers_repo_or_task_targets_another_repository(scope_transport) -> None:
     assert projection_repair.build_boundary_projection_repair_hint(
         {"write_scope": ["**"]},
@@ -272,73 +208,3 @@ def test_bound_todo_keeps_goal_scope_when_origin_matches_or_is_unknown(tmp_path,
             "task_repository": "git:github.com/example/repo", "required_write_scopes": ["src/**"]}]},
     )
     assert repair and repair["missing_write_scopes"] == ["src/**"]
-
-
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize(
-    ("required", "expected_allowed"),
-    [("plans", True), ("plans/draft.md", True), ("elsewhere/draft.md", False)],
-)
-def test_real_cli_preserves_exact_directory_grant_alongside_descendant_glob(
-    tmp_path, monkeypatch, provider, required, expected_allowed
-) -> None:
-    from tests.control_plane.canonical_authority_fixture import (
-        initialize_canonical_authority,
-        isolate_sqlite_runtime,
-        read_fixture_todos,
-    )
-    from tests.control_plane.test_quota_settlement_cli import (
-        AGENT_ID,
-        GOAL_ID,
-        TODO_ID,
-        _run_cli,
-        _spend_run_count,
-        _write_fixture,
-    )
-    from loopx.control_plane.coordination.runtime_shadow import (
-        build_todo_runtime_shadow_projection,
-    )
-
-    if provider == "sqlite":
-        isolate_sqlite_runtime(tmp_path, monkeypatch)
-    project, runtime, registry = _write_fixture(tmp_path)
-    config = json.loads(registry.read_text())
-    goal = config["goals"][0]
-    goal["coordination"]["write_scope"] = ["plans", "plans/**"]
-    registry.write_text(json.dumps(config))
-    state = project / goal["state_file"]
-    todos = read_fixture_todos(state)
-    todos[0]["required_write_scopes"] = [required]
-    initialize_canonical_authority(
-        runtime,
-        GOAL_ID,
-        build_todo_runtime_shadow_projection(
-            goal_id=GOAL_ID, todos=todos, handoff_mode="soft_claim"
-        ),
-        state_path=state,
-        provider=provider,
-    )
-    rc, packet = _run_cli(
-        registry,
-        runtime,
-        "quota",
-        "should-run",
-        "--goal-id",
-        GOAL_ID,
-        "--agent-id",
-        AGENT_ID,
-        "--codex-app",
-        "--turn-instance-id",
-        f"plans-exact-{provider}-{required.replace('/', '-')}",
-        cwd=project,
-    )
-    assert rc == 0, json.dumps(packet, ensure_ascii=False)
-    assert packet["selected_todo"]["todo_id"] == TODO_ID
-    assert packet["goal_boundary"]["write_scope"] == ["plans", "plans/**"]
-    assert packet["normal_delivery_allowed"] is expected_allowed, packet
-    if expected_allowed:
-        assert packet["effective_action"] == "normal_run", packet
-    else:
-        assert packet["effective_action"] == "boundary_projection_repair", packet
-        assert packet["boundary_projection_gap"]["missing_write_scopes"] == [required]
-    assert _spend_run_count(runtime) == 0

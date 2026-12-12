@@ -48,6 +48,14 @@ if TYPE_CHECKING:
         release_benchmark_case as release_benchmark_case,
         render_benchmark_concurrency_markdown as render_benchmark_concurrency_markdown,
     )
+    from .resource_headroom import (
+        parse_darwin_memory_pressure_free_percent as parse_darwin_memory_pressure_free_percent,
+        parse_darwin_swapusage as parse_darwin_swapusage,
+        parse_darwin_vm_stat_reclaimable_bytes as parse_darwin_vm_stat_reclaimable_bytes,
+        parse_linux_meminfo as parse_linux_meminfo,
+        probe_benchmark_resource_headroom as probe_benchmark_resource_headroom,
+        render_benchmark_resource_headroom_markdown as render_benchmark_resource_headroom_markdown,
+    )
     from .container_binding import (
         BENCHMARK_EXACT_CONTAINER_BINDING_SCHEMA_VERSION as BENCHMARK_EXACT_CONTAINER_BINDING_SCHEMA_VERSION,
         DockerContainerBinding as DockerContainerBinding,
@@ -480,8 +488,13 @@ _EXPORTS = {
     "normalize_benchmark_upload_envelope": "study_projection",
     "observe_native_goal_event": "native_codex_goal",
     "observe_benchmark_token_usage": "token_capacity",
+    "parse_darwin_memory_pressure_free_percent": "resource_headroom",
+    "parse_darwin_swapusage": "resource_headroom",
+    "parse_darwin_vm_stat_reclaimable_bytes": "resource_headroom",
+    "parse_linux_meminfo": "resource_headroom",
     "preview_benchmark_experiment_board_reconcile": "experiment_board",
     "preview_benchmark_experiment_board_upsert": "experiment_board",
+    "probe_benchmark_resource_headroom": "resource_headroom",
     "probe_native_goal_process": "native_codex_goal",
     "read_benchmark_concurrency_envelope": "concurrency_envelope",
     "read_benchmark_experiment_board_rows": "experiment_board",
@@ -495,6 +508,7 @@ _EXPORTS = {
     "release_benchmark_token_capacity": "token_capacity",
     "render_benchmark_concurrency_markdown": "concurrency_envelope",
     "render_benchmark_rebalance_plan_markdown": "rebalance_plan",
+    "render_benchmark_resource_headroom_markdown": "resource_headroom",
     "render_benchmark_token_capacity_markdown": "token_capacity",
     "render_benchmark_experiment_board_markdown": "experiment_board",
     "render_native_codex_goal_prompt": "native_codex_profile",
@@ -515,6 +529,20 @@ _EXPORTS = {
     "verify_verifier_reward_file": "reward_contract",
     "verify_verifier_reward_json": "reward_contract",
     "wait_native_goal_turn": "native_codex_goal",
+    "ACCEPTANCE_METRIC_EFFICIENCY_RECEIPT_SCHEMA_VERSION": "frontier_qualification",
+    "BENCHMARK_FRONTIER_QUALIFICATION_SCHEMA_VERSION": "frontier_qualification",
+    "FrontierModelQualificationError": "frontier_qualification",
+    "STAGE2_CLEAN_SLATE_READINESS_SCHEMA_VERSION": "frontier_qualification",
+    "STAGE2_PRIMITIVE_FRICTION_TEMPLATE_SCHEMA_VERSION": "frontier_qualification",
+    "audit_stage2_clean_slate_workspace": "frontier_qualification",
+    "build_acceptance_metric_efficiency_receipt": "frontier_qualification",
+    "extract_codex_rollout_efficiency_metrics": "frontier_qualification",
+    "qualify_frontier_model_route": "frontier_qualification",
+    "render_acceptance_metric_efficiency_markdown": "frontier_qualification",
+    "render_frontier_model_qualification_markdown": "frontier_qualification",
+    "render_stage2_clean_slate_markdown": "frontier_qualification",
+    "require_qualified_frontier_model_route": "frontier_qualification",
+    "scan_workspace_for_prebaked_clean_slate_state": "frontier_qualification",
 }
 
 __all__ = list(_EXPORTS)

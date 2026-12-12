@@ -782,6 +782,11 @@ function finalizeReceipt(
   };
 }
 
+export function domainPackManifestRequiresZeroEgress(manifest: DomainPackManifest): boolean {
+  return manifest.byoc_policy.zero_egress_required ||
+    (manifest.external_event_ledger.enabled && manifest.external_event_ledger.zero_egress_required);
+}
+
 export function qualifyDomainPackExecution(
   input: DomainPackQualificationInput,
 ): DomainPackQualificationReceipt {
@@ -826,10 +831,7 @@ export function qualifyDomainPackExecution(
   }
 
   const manifest = validation.manifest;
-  const manifestRequiresZeroEgress =
-    manifest.byoc_policy.zero_egress_required ||
-    (manifest.external_event_ledger.enabled &&
-      manifest.external_event_ledger.zero_egress_required);
+  const manifestRequiresZeroEgress = domainPackManifestRequiresZeroEgress(manifest);
   const zeroEgressEnforced =
     zeroEgressEnvActive || zeroEgressEnvInvalid || manifestRequiresZeroEgress;
 

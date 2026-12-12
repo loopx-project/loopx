@@ -12,7 +12,7 @@ reader were challenged with transport interruptions on offsets 200 and 400.
 The base requested `0, 200, 0, 200, 400, 0, 200, 400`; the changed reader requested
 `0, 200, 200, 400, 400`. Both eventually read the same complete source; only
 the changed reader avoids the repeated prefix. The regression belongs to
-`npm run smoke:bound-conversation` in `apps/presentation/dashboard`.
+`npm run smoke:bound-conversation` in `deprecated/dashboard`.
 
 These captures use the built Chat bundle and the production HTTP/SQLite/Core
 binding owner in a disposable synthetic runtime. Its 464 original rows include

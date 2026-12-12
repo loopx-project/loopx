@@ -114,7 +114,17 @@ _REMEDIATION = {
 }
 
 
+def _configured_node_bin() -> str | None:
+    value = os.environ.get(NODE_BIN_ENV_VAR, "")
+    return value if value.strip(" \t") else None
+
+
 def node_probe_remediation(diagnostic_code: str) -> str | None:
+    if diagnostic_code == "node_unavailable" and _configured_node_bin() is not None:
+        return (
+            f"Set `{NODE_BIN_ENV_VAR}` to a Node.js {MINIMUM_NODE_VERSION_TEXT} or newer executable, "
+            "or unset it to use automatic discovery. Then run `loopx doctor --deep`."
+        )
     return _REMEDIATION.get(diagnostic_code)
 
 
@@ -178,8 +188,8 @@ def resolve_node_executable() -> str | None:
     authoritative and fails closed (returning ``None`` rather than falling back
     to PATH) if missing, non-executable, or malformed.
     """
-    configured = os.environ.get(NODE_BIN_ENV_VAR)
-    if configured is not None and configured.strip(" \t"):
+    configured = _configured_node_bin()
+    if configured is not None:
         return _resolve_explicit_node_executable(configured)
 
     executable = shutil.which("node")

@@ -20,7 +20,17 @@ from loopx.capabilities.manager_context.inspection import (
 from loopx.chat_agent import CodexChatAgentSession, CodexChatAgentError
 from loopx.chat.manager_history import read_manager_delivery_history
 import loopx.chat.manager_details as details
+from tests.control_plane.canonical_authority_fixture import (
+    managed_module_sqlite_runtime,
+    promoted_create_fixture,
+)
 from tests.control_plane.host_process_fixture import write_python_host_fixture
+
+
+@pytest.fixture(autouse=True, scope="module")
+def _module_sqlite_runtime(tmp_path_factory):
+    with managed_module_sqlite_runtime(tmp_path_factory, prefix="chat-manager-inspection-"):
+        yield
 
 
 def inspector(tmp_path, scope=lambda: True):
@@ -235,15 +245,11 @@ def test_exact_todo_retains_existing_encoded_row_budget(monkeypatch, tmp_path):
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
-def test_attention_reference_recovers_canonical_long_todo(tmp_path, monkeypatch, provider):
-    from tests.control_plane.canonical_authority_fixture import (
-        isolate_sqlite_runtime, promoted_create_fixture,
-    )
+def test_attention_reference_recovers_canonical_long_todo(tmp_path, provider):
     from loopx.chat.manager_context import manager_turn_context
     from loopx.control_plane.coordination.local_authority import read_canonical_todos_if_promoted
     from loopx.todos import add_goal_todo
 
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     registry, runtime, _ = promoted_create_fixture(tmp_path, provider=provider)
     full_text = "[P0] Compare the evidence. " + "背景😀。" * 180 + "Only publish after owner acceptance."
     full_note = "Original constraints. " * 50 + "Keep the original audience."
@@ -379,14 +385,10 @@ def test_revocation_during_oversized_portfolio_index_suppresses_result(tmp_path,
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 def test_oversized_portfolio_retains_recoverable_owner_decisions(tmp_path, monkeypatch, provider):
-    from tests.control_plane.canonical_authority_fixture import (
-        isolate_sqlite_runtime, promoted_create_fixture,
-    )
     from loopx.chat.manager_context import manager_turn_context
     from loopx.control_plane.coordination.local_authority import read_canonical_todos_if_promoted
     from loopx.todos import add_goal_todo
 
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     registry, runtime, _ = promoted_create_fixture(tmp_path, provider=provider)
     expected = {}
     for i in range(4):
@@ -443,14 +445,10 @@ def test_oversized_portfolio_retains_recoverable_owner_decisions(tmp_path, monke
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
-def test_oversized_exact_todo_is_unknown_without_exposing_private_detail(tmp_path, monkeypatch, provider):
-    from tests.control_plane.canonical_authority_fixture import (
-        isolate_sqlite_runtime, promoted_create_fixture,
-    )
+def test_oversized_exact_todo_is_unknown_without_exposing_private_detail(tmp_path, provider):
     from loopx.control_plane.coordination.local_authority import read_canonical_todos_if_promoted
     from loopx.todos import add_goal_todo
 
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     registry, runtime, _ = promoted_create_fixture(tmp_path, provider=provider)
     text = "[P0] Review the proposal before proceeding."
     note = 'Preserve "accepted" decisions. 中文🧭\n\\ Stop. ' * 900 + "Final stop condition."
@@ -868,9 +866,7 @@ def test_fixed_window_does_not_claim_complete_future_or_invalid_history(tmp_path
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 def test_fixed_window_joins_exact_canonical_task_beyond_overview(tmp_path, monkeypatch, provider):
-    from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime, promoted_create_fixture
     from loopx.todos import add_goal_todo
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     registry, runtime, _ = promoted_create_fixture(tmp_path, provider=provider)
     created = add_goal_todo(registry_path=registry, runtime_root_arg=str(runtime), goal_id="goal-a",
         role="agent", text="A concrete result outside the current overview", operation_id="report-task-fixture")

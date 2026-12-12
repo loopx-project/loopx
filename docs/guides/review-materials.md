@@ -39,14 +39,14 @@ Search, Clear and exact-edition reading remain available on narrow screens.
 
 ## 定时准备材料
 
-在 Goal 设置中打开定期报告配置，选择 `weekly-progress`、已有的报告接收会话和日历，
-开启 **材料就绪后请求验收**，预览并保存。该开关只适用于本 Goal 原 Agent 会话的报告，
-默认关闭。现有频道报告和已有日历不会被自动改写。
+在 Goal 设置中打开定期报告配置，选择 `weekly-progress` 和日历，开启
+**材料就绪后请求验收**。接收会话可选本 Goal 已有的受管原会话，或 **已授权的 LoopX 管家**。
+预览并保存前，可以在设置里查看管家私聊对本 Goal 的授权状态。定时审阅默认关闭。
 
 例如希望上午 9 点前审阅，可以把日历触发时间设为每天 08:30，时区设为 `Asia/Shanghai`，
-给生成和核验预留时间。这是准备工作的触发时间；原会话及现有唤醒
-仍须可用。生成、材料就绪、实际送达和用户处理分别核验。关闭开关只停止以后新材料的
-自动请求，已有待审阅版本仍可阅读和处理。
+给生成和核验预留时间。到期后由现有唤醒机制开始准备。送达使用届时有效的会话授权，
+以实际投递回执确认。暂时无法投递时保留该期材料，恢复授权后可继续处理该期。
+关闭订阅会停止后续自动处理，已有待审阅版本仍可阅读和处理。
 
 Agent 也可以为已经生成的配对报告显式请求审阅：
 
@@ -60,8 +60,9 @@ loopx periodic-report request-review \
 它不会调用模型、启动实验或授权后续工作。相同 Goal、生产者和生成包重试不会重复提醒，
 也不会重新打开已处理版本。
 
-原会话已知时可加 `--session-id <original-session-id>`。日历报告会自动绑定这个来源；
-未指定时，反馈先进入负责 Agent 的会话目录，选择现有会话后再填写草稿，不会自动换一个会话发送。
+原会话已知时可加 `--session-id <original-session-id>`。选择原会话的日历报告会自动绑定
+该会话。使用管家的材料可以向已授权的私聊提交对应版本的反馈；管家不可用时，可从
+负责 Agent 的会话目录选择会话并填写反馈草稿。
 
 ## English
 
@@ -88,21 +89,27 @@ preserves the search. Searching and reading do not accept materials, send
 feedback or start an Agent. If the source is unavailable, recover it as directed
 and refresh; an error is not an empty result.
 
-In Goal settings, configure the existing `weekly-progress` report, original
-Agent conversation and calendar, then enable **Request review when ready**.
-The switch defaults off and is unavailable as a machine default. For a 09:00
-review, an 08:30 `Asia/Shanghai` calendar can reserve preparation time; dispatch
-is not an on-time completion guarantee. Original Sessions and existing wakes
-must remain available. Disabling future requests preserves earlier editions.
+In Goal settings, configure the `weekly-progress` report and calendar, then
+enable **Request review when ready**. For the destination, choose an existing
+managed conversation in the Goal or **Authorized LoopX Steward**. Check the
+private Steward's authorization in settings before previewing and saving.
+Scheduled review defaults off.
+
+For a 09:00 review, an 08:30 `Asia/Shanghai` calendar can reserve preparation
+time. The existing wake mechanism starts the preparation when due. Delivery
+requires a current conversation grant and is confirmed by the delivery receipt.
+If delivery is temporarily unavailable, the edition remains available for retry
+after access is restored. Turning off the subscription preserves earlier editions.
 
 The explicit CLI above queues an existing built-in report bundle without a
 model call. Retry identity includes Goal, producer and exact bundle; retries do
 not duplicate requests or reopen handled editions.
 
 Use optional `--session-id <original-session-id>` to retain an exact feedback
-destination. Calendar reports bind it automatically. Without it, feedback
-opens the responsible Agent's directory and waits for an explicit Session
-selection; it does not silently send into another conversation.
+destination. Calendar reports set to use the original conversation bind it
+automatically. For Steward reviews, feedback can be sent to the authorized private
+conversation for that edition. If the Steward is unavailable, choose a conversation
+from the responsible Agent's directory and prepare a feedback draft.
 
 ## Rendering boundary
 

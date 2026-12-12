@@ -131,7 +131,7 @@ def register_serve_status_command(subparsers: argparse._SubParsersAction) -> Non
     serve_status_parser.add_argument(
         "--host",
         default=DEFAULT_STATUS_HOST,
-        help="Bind host. Defaults to localhost only.",
+        help="Loopback bind host only (defaults to 127.0.0.1).",
     )
     serve_status_parser.add_argument("--port", type=int, default=DEFAULT_STATUS_PORT)
     serve_status_parser.add_argument(

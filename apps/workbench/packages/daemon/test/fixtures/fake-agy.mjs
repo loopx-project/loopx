@@ -98,6 +98,20 @@ if (process.env.FAKE_AGY_ENV_FILE) {
 }
 let conversation = 'agy-conv-1', model = 'default', effort, mode = 'default';
 let fullAccess = false, pending, waiting = false;
+let parkedSchedulePrompt = null;
+const scheduleTimers = new Set();
+const clearScheduleTimers = () => {
+  for (const timer of scheduleTimers) clearTimeout(timer);
+  scheduleTimers.clear();
+};
+const addScheduleTimer = (fn, ms) => {
+  const timer = setTimeout(() => {
+    scheduleTimers.delete(timer);
+    fn();
+  }, ms);
+  scheduleTimers.add(timer);
+  return timer;
+};
 let stepIndex = 0;
 const out = obj => process.stdout.write(JSON.stringify(obj) + '\n');
 const update = u => out({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: conversation, update: u } });
@@ -338,9 +352,107 @@ createInterface({ input: process.stdin }).on('line', async line => {
       else { out({ jsonrpc: '2.0', id: msg.id, error: { code: -32602, message: 'unknown config' } }); break; }
       reply(msg.id, { configOptions: config() }); break;
     case 'session/prompt': {
+      // Mirrors agy acp 1.5.15+: sending a new prompt while a previous prompt is parked on a
+      // schedule timer resolves the parked prompt immediately with end_turn without killing timers.
+      if (parkedSchedulePrompt !== null) {
+        const previous = parkedSchedulePrompt;
+        parkedSchedulePrompt = null;
+        reply(previous, { stopReason: 'end_turn', usage: { inputTokens: 100, outputTokens: 20, totalTokens: 120 } });
+      }
       pending = msg.id;
       let text = p.prompt.filter(c => c.type === 'text').map(c => c.text).join('');
       if (p.prompt.some(c => c.type === 'image')) text += ';image:embedded';
+      if (text === 'schedule-wait' || text === 'schedule-chain') {
+        const chain = text === 'schedule-chain';
+        parkedSchedulePrompt = msg.id;
+        update({ sessionUpdate: 'usage_update', used: 1000, size: 1048576 });
+        update({ sessionUpdate: 'tool_call', toolCallId: 'sched-1', name: 'schedule', title: 'Run schedule', kind: 'other', status: 'in_progress', rawInput: { DurationSeconds: 300, Prompt: 'check status' } });
+        setTimeout(() => {
+          update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'scheduled ok' } });
+          update({ sessionUpdate: 'usage_update', used: 1100, size: 1048576 });
+        }, 15);
+        addScheduleTimer(() => {
+          update({ sessionUpdate: 'tool_call_update', toolCallId: 'sched-1', name: 'schedule', title: 'Run schedule', kind: 'other', status: 'completed' });
+          if (!chain) {
+            update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'timer woke up' } });
+            update({ sessionUpdate: 'usage_update', used: 1300, size: 1048576 });
+            const toResolve = parkedSchedulePrompt;
+            parkedSchedulePrompt = null;
+            if (toResolve !== null) reply(toResolve, { stopReason: 'end_turn', usage: { inputTokens: 120, outputTokens: 20, totalTokens: 140 } });
+            return;
+          }
+          // Chained schedule inside wakeup: runs a work tool, schedules sched-2, thinks past idle,
+          // then replies with usage_update and keeps the parked RPC open until sched-2 fires.
+          update({ sessionUpdate: 'tool_call', toolCallId: 'wake-work-1', name: 'run_command', title: 'check tasks', kind: 'execute', status: 'in_progress' });
+          addScheduleTimer(() => {
+            update({ sessionUpdate: 'tool_call_update', toolCallId: 'wake-work-1', status: 'completed', rawOutput: 'running' });
+            update({ sessionUpdate: 'usage_update', used: 1400, size: 1048576 });
+            update({ sessionUpdate: 'tool_call', toolCallId: 'sched-2', name: 'schedule', title: 'Run schedule', kind: 'other', status: 'in_progress', rawInput: { DurationSeconds: 420, Prompt: 'recheck' } });
+            // Pause longer than scheduleDetachIdleMs before post-schedule reply to prove no early split.
+            addScheduleTimer(() => {
+              update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 're-scheduled wave 2' } });
+              update({ sessionUpdate: 'usage_update', used: 1500, size: 1048576 });
+            }, 90);
+            addScheduleTimer(() => {
+              update({ sessionUpdate: 'tool_call_update', toolCallId: 'sched-2', name: 'schedule', title: 'Run schedule', kind: 'other', status: 'completed' });
+              update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'wave 2 done' } });
+              update({ sessionUpdate: 'usage_update', used: 1600, size: 1048576 });
+              const toResolve = parkedSchedulePrompt;
+              parkedSchedulePrompt = null;
+              if (toResolve !== null) reply(toResolve, { stopReason: 'end_turn', usage: { inputTokens: 160, outputTokens: 20, totalTokens: 180 } });
+            }, 260);
+          }, 40);
+        }, 280);
+        break;
+      }
+      if (text === 'steer-while-scheduled') {
+        parkedSchedulePrompt = msg.id;
+        setTimeout(() => {
+          update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'steered ok' } });
+          update({ sessionUpdate: 'usage_update', used: 1200, size: 1048576 });
+        }, 15);
+        break;
+      }
+      if (text === 'schedule-with-active-work') {
+        parkedSchedulePrompt = msg.id;
+        update({ sessionUpdate: 'usage_update', used: 2000, size: 1048576 });
+        update({ sessionUpdate: 'tool_call', toolCallId: 'sched-w', name: 'schedule', title: 'Run schedule', kind: 'other', status: 'in_progress' });
+        update({ sessionUpdate: 'tool_call', toolCallId: 'work-1', name: 'run_command', title: 'npm test', kind: 'execute', status: 'in_progress' });
+        update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'running tests' } });
+        update({ sessionUpdate: 'usage_update', used: 2100, size: 1048576 });
+        addScheduleTimer(() => {
+          update({ sessionUpdate: 'tool_call_update', toolCallId: 'work-1', status: 'completed', rawOutput: 'pass' });
+          // Think for 120ms (> detach idle) before replying to ensure we never detach mid-think.
+          addScheduleTimer(() => {
+            update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'tests finished' } });
+            update({ sessionUpdate: 'usage_update', used: 2200, size: 1048576 });
+          }, 120);
+        }, 140);
+        addScheduleTimer(() => {
+          update({ sessionUpdate: 'tool_call_update', toolCallId: 'sched-w', name: 'schedule', status: 'completed' });
+          const toResolve = parkedSchedulePrompt;
+          parkedSchedulePrompt = null;
+          if (toResolve !== null) reply(toResolve, { stopReason: 'end_turn' });
+        }, 650);
+        break;
+      }
+      if (text === 'schedule-daemon') {
+        update({ sessionUpdate: 'usage_update', used: 3000, size: 1048576 });
+        update({ sessionUpdate: 'tool_call', toolCallId: 'sched-daemon-1', name: 'schedule', title: 'Run schedule', kind: 'other', status: 'in_progress', rawInput: { CronExpression: '*/5 * * * *', IsDaemon: true } });
+        update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'daemon cron armed' } });
+        update({ sessionUpdate: 'usage_update', used: 3100, size: 1048576 });
+        reply(msg.id, { stopReason: 'end_turn' });
+        break;
+      }
+      if (text === 'delayed-normal-turn') {
+        update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'part 1' } });
+        update({ sessionUpdate: 'usage_update', used: 3200, size: 1048576 });
+        setTimeout(() => {
+          update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: ' part 2' } });
+          reply(msg.id, { stopReason: 'end_turn' });
+        }, 160);
+        break;
+      }
       if (/^\/compact(?:\s|$)/.test(text)) {
         if (text === '/compact fail') { result({ status: 'ERROR', error: 'compact failed' }); break; }
         if (text === '/compact slow') { waiting = true; break; }
@@ -405,7 +517,15 @@ createInterface({ input: process.stdin }).on('line', async line => {
       }
       runTurn(text); break;
     }
-    case 'session/cancel': if (waiting) result({ status: 'ERROR', error: 'interrupted' }); break;
+    case 'session/cancel':
+      clearScheduleTimers();
+      if (parkedSchedulePrompt !== null) {
+        const id = parkedSchedulePrompt;
+        parkedSchedulePrompt = null;
+        reply(id, { stopReason: 'cancelled' });
+      }
+      if (waiting) result({ status: 'ERROR', error: 'interrupted' });
+      break;
     default: out({ jsonrpc: '2.0', id: msg.id, error: { code: -32601, message: 'Unknown method' } });
   }
 });

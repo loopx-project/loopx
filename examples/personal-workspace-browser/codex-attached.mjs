@@ -32,19 +32,27 @@ async function expandActivity(record) {
 async function verifyReportFeedback(page) {
   const row = {todo_id: 'todo_review_example', title: 'Release review', status: 'open', bundle_sha256: 'a'.repeat(64),
     created_by: 'worker', bound_agent: 'worker', created_at: null, updated_at: null, completed_at: null, superseded_by: null};
-  const todo = {...row, role: 'user', task_class: 'user_action', action_kind: 'review_periodic_report',
-    capability_binding_ref: `periodic-report-review:r${row.bundle_sha256}`, done: false, text: row.title};
+  const unavailable = {...row, todo_id: 'todo_bound_review_example', title: 'Bound review', bundle_sha256: 'b'.repeat(64)};
+  const rows = [unavailable, row];
   await page.route('**/api/chat/report-reviews**', route => {
     assert.equal(route.request().method(), 'GET');
-    const detail = new URL(route.request().url()).pathname.endsWith('/' + row.todo_id);
-    return route.fulfill({json: detail ? {ok: true, goal_id: 'product-release', review: row, todo,
-      source_session_id: null, generation_id: 'review-edition', document: {title: row.title, generated_at: '2026-01-01T00:00:00Z'},
-      artifacts: [{renderer_id: 'markdown_v0', content: row.title, content_digest: row.bundle_sha256}]}
-      : {ok: true, available: true, items: [row], total: 1, next_cursor: null}});
+    const path = new URL(route.request().url()).pathname;
+    const detail = rows.find(edition => path.endsWith('/' + edition.todo_id));
+    if (!detail) return route.fulfill({json: {ok: true, available: true, items: rows, total: rows.length, next_cursor: null}});
+    const todo = {...detail, role: 'user', task_class: 'user_action', action_kind: 'review_periodic_report',
+      capability_binding_ref: `periodic-report-review:r${detail.bundle_sha256}`, done: false, text: detail.title};
+    return route.fulfill({json: {ok: true, goal_id: 'product-release', review: detail, todo,
+      ...(detail === unavailable ? {source_session_id: 'c'.repeat(32), feedback_route: null} : {source_session_id: null}),
+      generation_id: 'review-edition', document: {title: detail.title, generated_at: '2026-01-01T00:00:00Z'},
+      artifacts: [{renderer_id: 'markdown_v0', content: detail.title, content_digest: detail.bundle_sha256}]}});
   });
   const nav = page.getByRole('navigation', {name: 'Goal 视图'});
   await nav.getByRole('button', {name: '成果', exact: true}).click();
   const reader = page.getByRole('region', {name: '审阅材料'});
+  await reader.getByRole('button', {name: /Bound review/}).click();
+  await reader.getByText('反馈会话暂不可用。请检查连接后刷新。', {exact: true}).waitFor();
+  assert.equal(await reader.getByRole('button', {name: '提出反馈'}).count(), 0);
+  await reader.getByRole('button', {name: '返回成果目录'}).click();
   await reader.getByRole('button', {name: /Release review/}).click();
   await reader.getByRole('button', {name: '提出反馈'}).press('Enter');
   const owner = page.getByRole('region', {name: 'Agent 工作会话'});

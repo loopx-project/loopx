@@ -8,7 +8,8 @@ import {tmpdir} from "node:os";
 import {DatabaseSync} from "node:sqlite";
 import type {JsonObject} from "../../loopx/control_plane/effect_program.ts";
 import {readCollaborationInbox} from "../../loopx/control_plane/collaboration/inbox_read.ts";
-import {peerMessage, updatePeerReceiver, withPeerMailbox} from "../../loopx/control_plane/collaboration/inbox_sqlite_reader.ts";
+import {acquireFileMutationLock, mutationLockOwner, releaseFileMutationLock} from "../../loopx/control_plane/effect_runtime_io.ts";
+import {isPeerMailboxBusy, peerMessage, updatePeerReceiver, withPeerMailbox} from "../../loopx/control_plane/collaboration/inbox_sqlite_reader.ts";
 
 const ref = {goal_id: "research", goal_instance_id: "ginst_" + "a".repeat(32)};
 // Addresses captured from the shipped Python storage codec, including its spaces.
@@ -49,6 +50,80 @@ function deliveredMessage(requestId: string, key: string): JsonObject {
   return {status: "delivered",
     message_id: "handoff." + createHash("sha256").update(`["${requestId}", "${key}"]`).digest("hex")};
 }
+
+test("bound Turn-start observes a small scoped Inbox and defers before hydrating a larger one", async t => {
+  const f = fixture(t);
+  const unrelated = join(f.base, "entries", targets.legacy);
+  mkdirSync(unrelated);
+  for (let n = 1; n <= 21; n++) writeFileSync(join(unrelated, f.row(n).request_id + ".json"), "unrelated");
+  const bounded = {bounded_turn_start: true};
+  const empty = await f.call("turn_start", bounded);
+  assert.deepEqual((empty.result as JsonObject).items, []);
+
+  for (let n = 1; n <= 20; n++) f.publish(n);
+  assert.deepEqual(await f.call("turn_start", bounded), await f.call("turn_start"));
+
+  const late = f.publish(21);
+  const before = sourceBytes(f.folder);
+  assert.deepEqual(await f.call("turn_start", bounded), {observation_deferred: true});
+  assert.deepEqual(sourceBytes(f.folder), before);
+  assert.deepEqual(readdirSync(f.base), ["entries"]);
+  const opening = (await f.call("receiver_read", {attention_only: true, turn_instance_id: "recovery-turn"})).result as JsonObject;
+  assert.equal(opening.has_more, true);
+  const second = (await f.call("receiver_read", {attention_only: true, turn_instance_id: "recovery-turn",
+    cursor: opening.next_cursor})).result as JsonObject;
+  assert.deepEqual((second.items as JsonObject[]).map(item => item.request_id), [late.request_id]);
+});
+
+test("the native Inbox claims the guard for its effect without retiring the Python scope", async t => {
+  const f = fixture(t);
+  f.publish(1);
+  const registry_path = join(f.root, "registry.json");
+  const target = join(f.root, ".loopx", "lifecycle", "goal-instance", "guards",
+    createHash("sha256").update("research").digest("hex") + ".guard");
+  const current = await acquireFileMutationLock(target);
+  const handoff = {registry_path, target, pid: process.pid, token: current.token};
+  await f.call("receiver_read", {goal_lock_witness: handoff});
+  assert.equal((await mutationLockOwner(target))?.token, current.token);
+  await assert.rejects(acquireFileMutationLock(target, process.pid, 0), /lock/i);
+  // A deferral hint can still reach a native receipt-writing continuation.
+  // Validate its witness before routing the request.
+  await assert.rejects(f.call("receiver_read", {defer_recording: true,
+    goal_lock_witness: {...handoff, token: "changed"}}), /Inbox Goal lock changed/);
+  await releaseFileMutationLock(target, current.token);
+  const before = sourceBytes(join(f.base, "reads"));
+
+  const replacement = await acquireFileMutationLock(target);
+  try {
+    await assert.rejects(f.call("receiver_read", {goal_lock_witness: handoff}), /Inbox Goal lock changed/);
+    assert.equal((await mutationLockOwner(target))?.token, replacement.token);
+    assert.deepEqual(sourceBytes(join(f.base, "reads")), before);
+  } finally {
+    await releaseFileMutationLock(target, replacement.token);
+  }
+});
+
+test("the native acquirer recovers an abandoned guard only after its claimant exits", async t => {
+  const {root} = fixture(t);
+  const target = join(root, "goal.guard");
+  const current = await acquireFileMutationLock(target);
+  const digest = createHash("sha256").update(current.token).digest("hex");
+  const claim = `${current.lockPath}.claim.${digest}`;
+  const abandonment = `${current.lockPath}.abandoned.${digest}`;
+  writeFileSync(abandonment, "");
+  writeFileSync(claim, JSON.stringify({pid: process.pid, token: current.token}));
+  await assert.rejects(acquireFileMutationLock(target, process.pid, 0), /lock/i);
+
+  writeFileSync(claim, JSON.stringify({pid: 2_147_483_647, token: current.token}));
+  const replacement = await acquireFileMutationLock(target, process.pid, 0);
+  try {
+    assert.notEqual(replacement.token, current.token);
+    assert.equal(existsSync(claim), false);
+    assert.equal(existsSync(abandonment), false);
+  } finally {
+    await releaseFileMutationLock(target, replacement.token);
+  }
+});
 
 for (const profile of ["legacy", "exact"] as const) {
   test(`${profile}: Turn observation retains full counts without writing or exposing long source`, async t => {
@@ -694,4 +769,24 @@ test("reconciliation includes historical admissions with unknown dispatch and ag
   assert.equal(item.age_seconds, null);
   assert.equal(item.escalation_due, null);
   assert.deepEqual(paths.map(path => readFileSync(path)), before);
+});
+
+test("isPeerMailboxBusy detects base and extended SQLITE_BUSY errors", () => {
+  assert.equal(isPeerMailboxBusy(Object.assign(new Error("busy"), {code: "ERR_SQLITE_ERROR", errcode: 5})), true);
+  assert.equal(isPeerMailboxBusy(Object.assign(new Error("busy"), {code: "ERR_SQLITE_ERROR", errcode: 261})), true);
+  assert.equal(isPeerMailboxBusy(Object.assign(new Error("corrupt"), {code: "ERR_SQLITE_ERROR", errcode: 11})), false);
+  assert.equal(isPeerMailboxBusy(new Error("other")), false);
+});
+
+test("pending scan yields to the event loop when the 2ms slice elapses below 128 items", async t => {
+  const f = fixture(t);
+  for (let n = 1; n <= 3; n++) f.publish(n);
+  let clock = 0;
+  t.mock.method(performance, "now", () => (clock += 3));
+  let yielded = false;
+  const pending = f.call("pending");
+  setImmediate(() => { yielded = true; });
+  const page = (await pending).result as JsonObject;
+  assert.equal((page.items as JsonObject[]).length, 3);
+  assert.equal(yielded, true);
 });

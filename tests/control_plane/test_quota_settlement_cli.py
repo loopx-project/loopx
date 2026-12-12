@@ -592,11 +592,13 @@ def _add_newly_due_monitor(registry_path: Path, runtime: Path) -> str:
 def _append_due_monitors(
     project: Path,
     monitors: list[tuple[str, str]],
+    *,
+    priority: str = "P2-monitor",
 ) -> None:
     state_path = project / f".codex/goals/{GOAL_ID}/ACTIVE_GOAL_STATE.md"
     state_text = state_path.read_text(encoding="utf-8")
     rows = "".join(
-        "- [ ] [P2-monitor] Observe an independent due target.\n"
+        f"- [ ] [{priority}] Observe an independent due target.\n"
         f"  <!-- loopx:todo todo_id={todo_id} status=open "
         "task_class=continuous_monitor action_kind=observe "
         f"claimed_by={AGENT_ID} target_key={target_key} "
@@ -756,6 +758,83 @@ def _write_dead_monitor_replan_runs(runtime: Path) -> None:
         "".join(json.dumps(row) + "\n" for row in monitor_runs),
         encoding="utf-8",
     )
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_original_native_replan_summarizes_assessed_inbox_requests(tmp_path, monkeypatch, provider):
+    from loopx.control_plane.collaboration.inbox import acknowledge
+    from loopx.control_plane.collaboration.peers import request as peer_request
+    from loopx.thread_agent_binding import bind_thread_agent_in_registry
+
+    project, runtime, registry_path = _write_fixture(tmp_path)
+    _configure_autonomous_replan_fixture(project, runtime, registry_path)
+    _write_dead_monitor_replan_runs(runtime)
+    peer, session, turn = "settlement-peer", "native-replan-inbox", "turn-replan-inbox"
+    registry = json.loads(registry_path.read_text())
+    registry["goals"][0]["coordination"]["registered_agents"].append(peer)
+    registry_path.write_text(json.dumps(registry))
+    _initialize_fixture_authority(project, runtime, provider=provider)
+    assert bind_thread_agent_in_registry(
+        registry_path=registry_path, goal_id=GOAL_ID, host_surface="codex-app",
+        thread_id=session, agent_id=AGENT_ID, execute=True,
+    )["ok"]
+    monkeypatch.setenv("CODEX_THREAD_ID", session)
+    monkeypatch.delenv("LOOPX_CONTEXT_DELIVERY", raising=False)
+    brief = {"schema_version": "collaboration_brief_v0", "purpose": "Review the local evidence",
+             "context": ("Keep the original evidence available. " * 140).strip(),
+             "constraints": ["Use the local fixture"], "inputs": [],
+             "acceptance": ["Return one verified observation"], "return_requirement": "Return the observation"}
+    assessed = peer_request(runtime, registry_path, GOAL_ID, peer, AGENT_ID, "assessed-inbox", brief)["request_id"]
+    inbox_args = ("manager-inbox", "read", "--goal-id", GOAL_ID, "--agent-id", AGENT_ID)
+    rc, full = _run_cli(registry_path, runtime, *inbox_args, "--request-id", assessed, cwd=project)
+    assert rc == 0 and full["items"][0]["brief"] == brief
+    acknowledge(runtime, GOAL_ID, AGENT_ID, assessed, "adopt", "Review this evidence", registry=registry_path)
+
+    native_root = runtime / "context-delivery"
+    native_root.mkdir(mode=0o700, exist_ok=True)
+    hook = subprocess.run(
+        [sys.executable, "-m", "loopx.entrypoint", "--registry", str(registry_path),
+         "--runtime-root", str(runtime), "--format", "json", "quota", "context-hook",
+         "--context-delivery", "on", "--codex-app", "--codex-context-root", str(native_root)],
+        input=json.dumps({"session_id": session, "cwd": str(project), "hook_event_name": "SessionStart", "source": "startup"}),
+        cwd=project, capture_output=True, text=True, check=True, timeout=20,
+    )
+    assert json.loads(hook.stdout) == {}
+    capture_root = project / "guard-captures"
+    capture_root.mkdir(mode=0o700)
+    rc, guard_view = _run_cli(
+        registry_path, runtime, "quota", "should-run", "--codex-app", "--goal-id", GOAL_ID,
+        "--agent-id", AGENT_ID, "--turn-instance-id", turn, "--context-delivery", "on",
+        "--codex-context-root", str(native_root), "--decision-output-root", str(capture_root),
+        cwd=project,
+    )
+    assert rc == 0 and guard_view["ok"], guard_view
+    guard = json.loads(next(capture_root.glob("*/decision.json")).read_text())
+    assert guard["effective_action"] == "autonomous_replan_required"
+    assert guard["normal_delivery_allowed"] is False
+    receipt = guard["heartbeat_receipt"]
+    assert receipt["settlement_identity"]["binding_kind"] == "autonomous_replan"
+    read = next(row["command"] for row in guard["interaction_contract"]["agent_channel"]["required_reads"]
+                if row.get("hook_id") == "manager.context_inbox")
+
+    fresh = peer_request(runtime, registry_path, GOAL_ID, peer, AGENT_ID, "new-inbox",
+                         {**brief, "purpose": "Check new evidence"})["request_id"]
+    with monkeypatch.context() as generic:
+        generic.delenv("CODEX_THREAD_ID")
+        rc, fallback = _run_cli(registry_path, runtime, *inbox_args, "--attention-only",
+                                "--turn-instance-id", turn, cwd=project)
+    assert rc == 0 and {item["request_id"] for item in fallback["items"]} == {assessed, fresh}
+    read_args = shlex.split(read)[1:]
+    read_args[read_args.index("--format") + 1] = "json"
+    rc, stdout = _invoke_loopx_cli(read_args, cwd=project)
+    compact = json.loads(stdout)
+    assert rc == 0 and [item["request_id"] for item in compact["items"]] == [fresh]
+    assert [item["request_id"] for item in compact["open_request_summaries"]] == [assessed]
+    assert compact["items"][0]["brief"]["purpose"] == "Check new evidence"
+    assert _spend_run_count(runtime) == 0
+    rc, exact = _run_cli(registry_path, runtime, *inbox_args, "--request-id", assessed,
+                         "--turn-instance-id", turn, cwd=project)
+    assert rc == 0 and exact["items"][0]["brief"] == brief
 
 
 def _configure_selected_todo_replan_fixture(
@@ -2967,6 +3046,59 @@ def test_agent_selects_one_bounded_action_before_delivery_receipt_binding(
     assert _heartbeat_receipt_count(runtime, turn_instance_id) == 2
 
 
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_unbound_automatic_turn_backs_off_until_explicit_selection(
+    tmp_path: Path, monkeypatch, scheduler_host_home: Path, provider: str,
+) -> None:
+    from loopx.control_plane.quota.scheduler_ack import record_quota_scheduler_ack_for_decision
+    from loopx.control_plane.scheduler import scheduler_hint
+
+    project, runtime, registry_path = _write_fixture(tmp_path)
+    _configure_selectable_alternative(project)
+    _initialize_fixture_authority(project, runtime, provider=provider)
+    clock = datetime.now(timezone.utc).replace(microsecond=0)
+    monkeypatch.setattr(scheduler_hint, "now_utc", lambda: clock)
+    guard_args = ("quota", "should-run", "--codex-app", "--goal-id", GOAL_ID, "--agent-id", AGENT_ID)
+
+    def guard(turn: str, *selection: str) -> dict[str, Any]:
+        code, observed = _run_cli(registry_path, runtime, *guard_args, "--turn-instance-id", turn, *selection)
+        assert code == 0, observed
+        return observed
+
+    def observe_host(minutes: int) -> str:
+        rrule = f"FREQ=MINUTELY;INTERVAL={minutes}"
+        write_codex_heartbeat_fixture(scheduler_host_home, goal_id=GOAL_ID, agent_id=AGENT_ID, rrule=rrule)
+        return rrule
+
+    def ack(observed: dict[str, Any], minutes: int) -> None:
+        receipt = record_quota_scheduler_ack_for_decision(
+            observed, runtime_root=runtime, goal_id=GOAL_ID, agent_id=AGENT_ID,
+            execute=True, applied_rrule=observe_host(minutes), generated_at=clock.isoformat(),
+        )
+        assert receipt["ok"] is True, receipt
+        state = load_scheduler_state(runtime, goal_id=GOAL_ID, agent_id=AGENT_ID,
+            state_key=APP_AUTOMATION_STATEFUL_BACKOFF_STATE_KEY)
+        assert state["last_applied_rrule"] == f"FREQ=MINUTELY;INTERVAL={minutes}"
+
+    observe_host(3)
+    timeline = (("unbound-initial", 3, 3), ("unbound-repeat", 6, 6), ("unbound-capped", 10, 10))
+    for turn, expected_interval, elapsed in timeline:
+        observed = guard(turn)
+        agent = observed["interaction_contract"]["agent_channel"]
+        assert agent["selection_required"] is True and agent["must_attempt"] is True
+        assert agent["delivery_allowed"] is False
+        assert "settlement_identity" not in observed["heartbeat_receipt"]
+        assert observed["scheduler_hint"]["app_automation"]["recommended_interval_minutes"] == expected_interval
+        ack(observed, expected_interval)
+        clock += timedelta(minutes=elapsed)
+
+    selected = guard("unbound-capped", "--todo-id", ALTERNATIVE_TODO_ID)
+    assert selected["interaction_contract"]["agent_channel"]["delivery_allowed"] is True
+    assert selected["heartbeat_receipt"]["settlement_identity"]["todo_id"] == ALTERNATIVE_TODO_ID
+    assert selected["scheduler_hint"]["app_automation"]["recommended_rrule"] == "FREQ=MINUTELY;INTERVAL=3"
+    assert _spend_run_count(runtime) == 0
+
+
 @pytest.mark.parametrize("profile", ["codex_app_heartbeat"])
 def test_unclaimed_candidate_does_not_create_an_unsettled_work_obligation(
     tmp_path: Path, profile: str,
@@ -3645,6 +3777,209 @@ def test_same_turn_bound_p0_does_not_project_p1_after_p0_becomes_deferred(
     assert next_turn["selected_todo"]["todo_id"] == ALTERNATIVE_TODO_ID
 
 
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_ready_deferred_advancement_precedes_a_lower_priority_due_monitor(
+    tmp_path: Path, provider: str,
+) -> None:
+    project, runtime, registry_path = _write_fixture(tmp_path)
+    state = project / f".codex/goals/{GOAL_ID}/ACTIVE_GOAL_STATE.md"
+    state.write_text(state.read_text().replace(
+        "[P1] Validate and settle the selected delivery.",
+        "[P0] Validate and settle the selected delivery.",
+    ).replace(
+        f"todo_id={TODO_ID} status=open",
+        f"todo_id={TODO_ID} status=deferred resume_when=resume_at:2000-01-01T00:00:00Z",
+    ))
+    _append_newly_due_monitor(project, priority="P1")
+    _initialize_fixture_authority(project, runtime, provider=provider, handoff_mode="hard_lease")
+    guard = (
+        "quota", "should-run", "--codex-app", "--goal-id", GOAL_ID,
+        "--agent-id", AGENT_ID, "--turn-instance-id", "ready-deferred-before-monitor",
+        "--available-capability", "network", "--available-capability", "external_evidence_poll",
+    )
+    rc, decision = _run_cli(registry_path, runtime, *guard)
+    assert rc == 0, decision.get("reason")
+    assert (decision["effective_action"], decision["selected_todo"]["todo_id"]) == (
+        "successor_replan_required", TODO_ID,
+    )
+    assert decision["normal_delivery_allowed"] is False
+    assert decision["interaction_contract"]["mode"] == "successor_replan_required"
+    identity = decision["heartbeat_receipt"]["settlement_identity"]
+    assert identity["todo_id"] == TODO_ID
+    assert _spend_run_count(runtime) == 0
+    rc, replay = _run_cli(registry_path, runtime, *guard)
+    assert rc == 0 and replay["effective_action"] == "successor_replan_required"
+    assert replay["heartbeat_receipt"]["settlement_identity"] == identity
+
+    todo_args = ("--goal-id", GOAL_ID, "--agent-id", AGENT_ID, "--todo-id", TODO_ID)
+    rc, original = _run_cli(registry_path, runtime, "todo", "list", *todo_args)
+    assert rc == 0 and original["todo"]["status"] == "deferred"
+    rc, reopened = _run_cli(
+        registry_path, runtime, "todo", "update", *todo_args,
+        "--status", "open", "--clear-resume-when", "--reason", "Resume the original Todo.",
+        "--update-operation-id", "resume-before-monitor",
+        "--update-expected-provider-revision", original["authority_read"]["provider_revision"],
+    )
+    assert rc == 0 and reopened["ok"], reopened
+    rc, pending = _run_cli(registry_path, runtime, *guard, "--todo-id", TODO_ID)
+    assert rc == 0 and pending["execution_preparation"]["state"] == "claim_required"
+    assert pending["heartbeat_receipt"]["settlement_identity"] == identity
+    rc, claim = _run_cli(
+        registry_path, runtime, "todo", "claim", *todo_args, "--claimed-by", AGENT_ID,
+        "--task-lease-idempotency-key", "resume-before-monitor-claim",
+    )
+    assert rc == 0 and claim["ok"], claim
+    rc, ready = _run_cli(registry_path, runtime, *guard, "--todo-id", TODO_ID)
+    assert rc == 0 and ready["normal_delivery_allowed"] is True, ready.get("reason")
+    assert ready["heartbeat_receipt"]["settlement_identity"] == identity
+    artifact = project / "resumed-result.txt"
+    artifact.write_text(f"{17 * 23}\n", encoding="utf-8")
+    assert artifact.read_text(encoding="utf-8") == "391\n"
+    refresh = (
+        "refresh-state", *todo_args, "--turn-instance-id", identity["turn_instance_id"],
+        "--task-lease-idempotency-key", claim["lease"]["idempotency_key"],
+        "--task-lease-expected-version", str(claim["lease"]["version"]),
+        "--classification", "resumed_before_due_monitor",
+        "--delivery-batch-scale", "single_surface", "--delivery-outcome", "outcome_progress",
+        "--delivery-boundary", "in_flight_continuation", "--settle-turn", "--settlement-receipt",
+        "--delivery-workspace-path", str(project), "--progress-scope", "agent_lane",
+        "--progress-result-class", "advanced", "--progress-work-item-id", TODO_ID,
+        "--no-global-sync", "--suppress-external-sinks",
+        "--progress-evidence-id", "evidence:resumed-fixture-result",
+    )
+    for _ in range(2):
+        rc, settled = _run_cli(registry_path, runtime, *refresh, cwd=project)
+        assert rc == 0 and settled["settlement_result"]["ok"], settled
+        assert settled["settlement_identity"] == identity
+    assert _spend_run_count(runtime) == 1
+    rc, observed = _run_cli(
+        registry_path, runtime, "todo", "list", "--goal-id", GOAL_ID,
+        "--todo-id", DUE_MONITOR_TODO_ID,
+    )
+    assert rc == 0 and observed["todo"]["next_due_at"] == "2000-01-01T00:00:00Z"
+    assert not observed["todo"].get("last_checked_at")
+
+
+@pytest.mark.parametrize(
+    ("priority", "resume_at", "owner", "selected_monitor", "global_gate"),
+    [
+        ("P1", "2000-01-01T00:00:00Z", AGENT_ID, False, False),
+        ("P0", "2099-01-01T00:00:00Z", AGENT_ID, False, False),
+        ("P0", "2000-01-01T00:00:00Z", "codex-settlement-peer", False, False),
+        ("P0", "2000-01-01T00:00:00Z", AGENT_ID, True, False),
+        ("P0", "2000-01-01T00:00:00Z", AGENT_ID, False, True),
+    ],
+)
+def test_due_monitor_keeps_its_turn_without_an_in_scope_higher_priority_resume(
+    tmp_path: Path, priority: str, resume_at: str, owner: str,
+    selected_monitor: bool, global_gate: bool,
+) -> None:
+    project, runtime, registry_path = _write_fixture(tmp_path)
+    state = project / f".codex/goals/{GOAL_ID}/ACTIVE_GOAL_STATE.md"
+    state.write_text(state.read_text().replace(
+        "[P1] Validate and settle the selected delivery.",
+        f"[{priority}] Validate and settle the selected delivery.",
+    ).replace(
+        f"todo_id={TODO_ID} status=open",
+        f"todo_id={TODO_ID} status=deferred resume_when=resume_at:{resume_at}",
+    ).replace(f"claimed_by={AGENT_ID}", f"claimed_by={owner}"))
+    _append_newly_due_monitor(project, priority="P1")
+    if global_gate:
+        _append_blocking_user_gate(project, global_gate=True)
+    if owner != AGENT_ID:
+        registry = json.loads(registry_path.read_text())
+        registry["goals"][0]["coordination"]["registered_agents"].append(owner)
+        registry_path.write_text(json.dumps(registry))
+    _initialize_fixture_authority(project, runtime, provider="sqlite", handoff_mode="hard_lease")
+    rc, decision = _run_cli(
+        registry_path, runtime, "quota", "should-run", "--codex-app",
+        "--goal-id", GOAL_ID, "--agent-id", AGENT_ID,
+        "--turn-instance-id", "monitor-without-higher-priority-resume",
+        "--available-capability", "network", "--available-capability", "external_evidence_poll",
+        *(("--todo-id", DUE_MONITOR_TODO_ID) if selected_monitor else ()),
+    )
+    if global_gate:
+        assert rc == 1 and decision["should_run"] is False
+        assert decision["normal_delivery_allowed"] is False
+        assert decision["effective_action"] != "successor_replan_required"
+        assert _spend_run_count(runtime) == 0
+        return
+    assert rc == 0, decision.get("reason")
+    assert decision["selected_todo"]["todo_id"] == DUE_MONITOR_TODO_ID
+    assert decision["work_lane_contract"]["obligation"] == "attempt_due_monitor"
+    assert decision["heartbeat_receipt"]["settlement_identity"]["todo_id"] == DUE_MONITOR_TODO_ID
+    assert _spend_run_count(runtime) == 0
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+@pytest.mark.parametrize(("deferred_priority", "select_explicit"), [
+    ("P1", False), ("P2", False), ("P1", True),
+])
+def test_ready_deferred_competes_with_automatic_monitors_after_quiet_polls(
+    tmp_path: Path, provider: str, deferred_priority: str, select_explicit: bool,
+) -> None:
+    project, runtime, registry = _write_fixture(tmp_path)
+    state = project / f".codex/goals/{GOAL_ID}/ACTIVE_GOAL_STATE.md"
+    state.write_text(state.read_text().replace(
+        "[P1] Validate and settle the selected delivery.",
+        f"[{deferred_priority}] Validate and settle the selected delivery.",
+    ).replace(
+        f"todo_id={TODO_ID} status=open",
+        f"todo_id={TODO_ID} status=deferred resume_when=resume_at:2000-01-01T00:00:00Z",
+    ))
+    targets = {f"todo_fixture_monitor_{index}": f"fairness-monitor-{index}" for index in range(4)}
+    _append_due_monitors(project, list(targets.items()), priority="P1")
+    _initialize_fixture_authority(project, runtime, provider=provider, handoff_mode="hard_lease")
+    scope = (
+        "--codex-app", "--goal-id", GOAL_ID, "--agent-id", AGENT_ID,
+        "--available-capability", "network", "--available-capability", "external_evidence_poll",
+    )
+    observed = set()
+    for index in range(2):
+        turn = ("--turn-instance-id", f"quiet-monitor-{index}")
+        rc, guard = _run_cli(registry, runtime, "quota", "should-run", *scope, *turn)
+        assert rc == 0 and guard["work_lane_contract"]["obligation"] == "attempt_due_monitor"
+        selected = guard["selected_todo"]["todo_id"]
+        assert selected in targets and selected not in observed
+        observed.add(selected)
+        rc, claim = _run_cli(
+            registry, runtime, "todo", "claim", "--goal-id", GOAL_ID, "--agent-id", AGENT_ID,
+            "--todo-id", selected, "--claimed-by", AGENT_ID,
+            "--task-lease-idempotency-key", f"lease-quiet-monitor-{index}",
+        )
+        assert rc == 0, claim
+        lease = claim["lease"]
+        rc, poll = _run_cli(
+            registry, runtime, "quota", "monitor-poll", *scope, *turn,
+            "--todo-id", selected, "--target-key", targets[selected], "--result-hash", "unchanged",
+            "--task-lease-idempotency-key", lease["idempotency_key"],
+            "--task-lease-expected-version", str(lease["version"]), "--execute",
+        )
+        assert rc == 0 and poll["material_change"] is False and not poll["replayed"]
+
+    remaining = sorted(set(targets) - observed)
+    rc, after = _run_cli(
+        registry, runtime, "quota", "should-run", *scope,
+        "--turn-instance-id", "after-quiet-monitors",
+        *(("--todo-id", remaining[0]) if select_explicit else ()),
+    )
+    assert rc == 0, after.get("reason")
+    if select_explicit:
+        assert after["selected_todo"]["todo_id"] == remaining[0]
+    elif deferred_priority == "P1":
+        assert after["effective_action"] == "successor_replan_required"
+        assert after["heartbeat_receipt"]["settlement_identity"]["todo_id"] == TODO_ID
+        assert after["selected_todo"]["todo_id"] == TODO_ID
+        rc, due = _run_cli(registry, runtime, "todo", "list", "--goal-id", GOAL_ID,
+                            "--todo-id", remaining[0])
+        assert rc == 0 and due["todo"]["next_due_at"] == "2000-01-01T00:00:00Z"
+        assert not due["todo"].get("last_checked_at")
+    else:
+        assert after["work_lane_contract"]["obligation"] == "attempt_due_monitor"
+        assert after["selected_todo"]["todo_id"] in remaining
+    assert _spend_run_count(runtime) == 0
+
+
 @pytest.mark.parametrize(("handoff_mode", "provider"), [("hard_lease", "sqlite")])
 def test_due_successor_replan_replays_until_the_same_task_is_reopened(
     tmp_path: Path, provider: str, handoff_mode: str, monkeypatch: pytest.MonkeyPatch,
@@ -4088,6 +4423,11 @@ def test_receipt_bound_advancement_turn_records_multiple_due_monitors(
     assert first["heartbeat_receipt"]["settlement_identity"]["todo_id"] == (
         TODO_ID
     )
+    assert first["selected_todo"]["task_class"] == "advancement_task"
+    plan = first["interaction_contract"]["cli_channel"]["settlement_plan"]
+    assert plan["identity"] == first["heartbeat_receipt"]["settlement_identity"]
+    writeback = next(step for step in plan["ordered_steps"] if step["kind"] == "durable_writeback")
+    assert "For an admitted open continuous Monitor" not in writeback["precondition"]
     projected_due = [
         *(first["work_lane_contract"].get("monitor_due_items") or []),
         *(first["agent_todo_summary"].get("monitor_due_items") or []),
@@ -4178,6 +4518,268 @@ def test_receipt_bound_advancement_turn_records_multiple_due_monitors(
     assert settled["heartbeat_receipt"]["settlement_identity"]["todo_id"] == (
         TODO_ID
     )
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_admitted_replan_reviews_a_bounded_scope_of_unconditioned_blocked_work(
+    tmp_path: Path, provider: str,
+) -> None:
+    project, runtime, registry_path = _write_fixture(tmp_path)
+    _configure_autonomous_replan_fixture(project, runtime, registry_path)
+    _write_dead_monitor_replan_runs(runtime)
+    registry = json.loads(registry_path.read_text())
+    peer = "codex-settlement-peer"
+    registry["goals"][0]["coordination"]["registered_agents"].append(peer)
+    registry_path.write_text(json.dumps(registry))
+    state = project / f".codex/goals/{GOAL_ID}/ACTIVE_GOAL_STATE.md"
+    candidates = {f"todo_fixture_scope_{index}" for index in range(7)}
+    rows = [
+        f"- [ ] [P1] Review public fixture {todo}.\n"
+        f"  <!-- loopx:todo todo_id={todo} status=blocked task_class=advancement_task -->\n"
+        for todo in sorted(candidates)
+    ]
+    stale = "todo_fixture_stale_owned"
+    candidates.add(stale)
+    rows.extend((
+        "- [ ] [P1] Review an old block in this lane.\n"
+        f"  <!-- loopx:todo todo_id={stale} status=blocked task_class=advancement_task "
+        f"claimed_by={AGENT_ID} reason=previously_blocked updated_at=2000-01-01T00%3A00%3A00Z -->\n",
+        "- [ ] [P0] Respect another owner's work.\n"
+        f"  <!-- loopx:todo todo_id=todo_fixture_peer_blocked status=blocked "
+        f"task_class=advancement_task claimed_by={peer} -->\n",
+        "- [ ] [P0] Respect an explicit lane exclusion.\n"
+        "  <!-- loopx:todo todo_id=todo_fixture_excluded status=blocked "
+        f"task_class=advancement_task excluded_agents={AGENT_ID} -->\n",
+        "- [ ] [P1] Respect the deadline of an existing wait.\n"
+        "  <!-- loopx:todo todo_id=todo_fixture_valid_wait status=blocked "
+        "task_class=advancement_task resume_when=resume_at:2999-01-01T00%3A00%3A00Z -->\n",
+    ))
+    state.write_text(state.read_text() + "".join(rows))
+    _initialize_fixture_authority(project, runtime, provider=provider, handoff_mode="hard_lease")
+    guard_args = ("quota", "should-run", "--codex-app", "--goal-id", GOAL_ID, "--agent-id", AGENT_ID)
+    rc, guard = _run_cli(registry_path, runtime, *guard_args, "--write-projection-cache",
+                         "--turn-instance-id", "backlog-review-native-fixture")
+    assert rc == 0 and guard["decision"] == "autonomous_replan_required", guard.get("reason")
+    context = guard["autonomous_replan_obligation"]["replan_context"]
+    review = context["backlog_hygiene"]
+    found = {item["todo_id"] for item in review["findings"]}
+    assert len(found) == 5 and found <= candidates
+    assert review["findings"][0]["todo_id"] == stale
+    assert review["findings"][0]["finding_code"] == "stale_unconditioned_blocked"
+    assert review["truncated_finding_count"] == 3
+    capture = tmp_path / "backlog-replan.json"
+    capture.write_text(json.dumps(guard))
+    review_args = (
+        "quota", "replan-view", "--decision-file", str(capture),
+        "--source-hash", guard["contract_binding"]["content_hash"], "--replan-stage", "review",
+    )
+    rc, staged = _run_cli(registry_path, runtime, *review_args)
+    assert rc == 0 and staged["backlog_hygiene"] == review, staged.get("reason")
+    assert _spend_run_count(runtime) == 0
+    rc, unchanged = _run_cli(registry_path, runtime, "todo", "list",
+                             "--goal-id", GOAL_ID, "--todo-id", sorted(found)[0])
+    assert rc == 0 and unchanged["todo"]["status"] == "blocked"
+
+    # A changed canonical source can add a real user gate between observations.
+    rc, gate = _run_cli(
+        registry_path, runtime, "todo", "add", "--goal-id", GOAL_ID, "--role", "user",
+        "--agent-id", AGENT_ID, "--task-class", "user_gate", "--blocks-agent", AGENT_ID,
+        "--text", "Decide whether to continue this lane.",
+    )
+    assert rc == 0, gate.get("reason")
+    rc, gated = _run_cli(registry_path, runtime, *guard_args, "--use-projection-cache",
+                         "--turn-instance-id", "backlog-review-human-gate-fixture")
+    assert rc == 0 and gated["normal_delivery_allowed"] is False, gated.get("reason")
+    assert gated["decision"] == "autonomous_replan_required"
+    assert gated.get("selected_todo") is None
+    rc, current_gate = _run_cli(
+        registry_path, runtime, "todo", "list", "--goal-id", GOAL_ID, "--todo-id", gate["todo_id"],
+    )
+    assert rc == 0 and current_gate["todo"]["status"] == "open"
+    assert current_gate["todo"]["blocks_agent"] == AGENT_ID
+
+    # Revoke the fixture's writer fence after capturing an authoritative view.
+    # Active State still has plausible rows, and the optional status cache
+    # still contains the earlier snapshot. Neither may certify a new review.
+    from loopx.control_plane.coordination.legacy_writer_fence import legacy_coordination_writer_fence_path
+
+    legacy_coordination_writer_fence_path(runtime_root=runtime, goal_id=GOAL_ID).unlink()
+    rc, degraded = _run_cli(registry_path, runtime, *guard_args, "--use-projection-cache",
+                            "--turn-instance-id", "backlog-review-degraded-fixture")
+    degraded_context = (degraded.get("autonomous_replan_obligation") or {}).get("replan_context") or {}
+    assert rc != 0 or not degraded["normal_delivery_allowed"], degraded.get("reason")
+    assert "backlog_hygiene" not in degraded_context
+
+    # The original staged capture is immutable; a source outage does not
+    # rewrite the previously qualified observation or settle work.
+    rc, replay = _run_cli(registry_path, runtime, *review_args)
+    assert rc == 0 and replay["backlog_hygiene"] == review, replay.get("reason")
+    assert _spend_run_count(runtime) == 0
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+@pytest.mark.parametrize("candidate_count", [1, 8])
+def test_blocked_backlog_reviews_once_per_candidate_revision(
+    tmp_path: Path, provider: str, candidate_count: int, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    project, runtime, registry = _write_fixture(tmp_path)
+    state = project / f".codex/goals/{GOAL_ID}/ACTIVE_GOAL_STATE.md"
+    body = state.read_text().replace("status: active-read-only", "status: active").replace(
+        f"todo_id={TODO_ID} status=open",
+        f"todo_id={TODO_ID} status=blocked reason=awaiting_evidence updated_at=2000-01-01T00%3A00%3A00Z",
+    )
+    for index in range(1, candidate_count):
+        body += (
+            f"- [ ] [P1] Review fixture dependency {index}.\n"
+            f"  <!-- loopx:todo todo_id=todo_fixture_backlog_{index} status=blocked "
+            f"reason=awaiting_evidence updated_at={2000 + index}-01-01T00%3A00%3A00Z "
+            f"claimed_by={AGENT_ID} task_class=advancement_task action_kind=validate -->\n"
+        )
+    state.write_text(body)
+    source_rows = read_fixture_todos(state)
+    config = json.loads(registry.read_text())
+    config["goals"][0]["status"] = "active"
+    config["goals"][0]["quota"]["allowed_slots"] = 6
+    registry.write_text(json.dumps(config))
+    _initialize_fixture_authority(project, runtime, provider=provider, handoff_mode="hard_lease")
+    turn = "stale-blocked-review"
+    rc, guard = _check_codex_quota(registry, runtime, turn)
+    assert rc == 0 and guard["effective_action"] == "autonomous_replan_required", guard.get("reason")
+    obligation = guard["autonomous_replan_obligation"]
+    assert obligation["triggers"][0]["kind"] == "unconditioned_blocked_backlog"
+    first_batch = obligation["triggers"][0]["todo_ids"]
+    first_review = obligation["replan_context"]["backlog_hygiene"]
+    assert first_batch == [TODO_ID, *(f"todo_fixture_backlog_{index}" for index in range(1, min(candidate_count, 5)))]
+    assert [finding["todo_id"] for finding in first_review["findings"]] == first_batch
+    assert first_review["truncated_finding_count"] == max(0, candidate_count - 5)
+    identity = guard["heartbeat_receipt"]["settlement_identity"]
+    rc, replay = _check_codex_quota(registry, runtime, turn)
+    assert rc == 0 and replay["heartbeat_receipt"]["settlement_identity"] == identity
+    assert replay["autonomous_replan_obligation"]["obligation_id"] == obligation["obligation_id"]
+
+    def settle(review_guard: dict[str, Any], review_turn: str) -> None:
+        reviewed = review_guard["autonomous_replan_obligation"]
+        evidence = f"evidence:{review_turn}"
+        vision = tmp_path / "backlog-review-vision.json"
+        vision.write_text(json.dumps({
+            "schema_version": "goal_vision_replan_contract_v0",
+            "state": "vision_patch_proposed",
+            "vision_patch": {"acceptance_summary": "Review these blocked candidates against authoritative evidence."},
+            "stride_decision": review_guard["replan_action_packet"]["stride_control"]["minimal_example"],
+            "path_delta": {
+                "schema_version": "goal_path_delta_v0",
+                "outcome": "continue",
+                "prior_assumption": "The blocked candidates need current review.",
+                "observed_reality": "The canonical source still records missing upstream evidence.",
+                "retained": ["Keep the reviewed Todos blocked pending their source evidence."],
+                "evidence_refs": [evidence],
+            },
+        }))
+        refresh = (
+            "refresh-state", "--goal-id", GOAL_ID, "--agent-id", AGENT_ID,
+            "--replan-obligation-id", reviewed["obligation_id"], "--turn-instance-id", review_turn,
+            "--classification", "review_blocked_frontier", "--delivery-batch-scale", "single_surface",
+            "--delivery-outcome", "outcome_progress", "--delivery-boundary", "semantic_closeout",
+            "--agent-vision-json", str(vision), "--progress-evidence-id", evidence,
+            "--progress-scope", "agent_lane", "--progress-result-class", "advanced",
+            "--progress-work-item-id", reviewed["obligation_id"],
+            "--settle-turn", "--settlement-receipt", "--no-global-sync", "--suppress-external-sinks",
+        )
+        rc, settled = _run_cli(registry, runtime, *refresh)
+        assert rc == 0 and settled["settlement_result"]["ok"], settled.get("error") or settled.get("reason")
+        assert settled["settlement_identity"] == review_guard["heartbeat_receipt"]["settlement_identity"]
+        assert settled["autonomous_replan_ack"]["semantic_delta"]["trigger_checkpoints"] == [
+            {"kind": reviewed["triggers"][0]["kind"], "frontier_revision": reviewed["triggers"][0]["frontier_revision"]},
+        ]
+        rc, settled_again = _run_cli(registry, runtime, *refresh)
+        assert rc == 0 and settled_again["settlement_result"]["ok"], settled_again.get("error")
+
+    settle(guard, turn)
+    assert _spend_run_count(runtime) == 1
+
+    rc, current = _run_cli(registry, runtime, "todo", "list", "--goal-id", GOAL_ID, "--todo-id", TODO_ID)
+    assert rc == 0 and current["todo"]["status"] == "blocked"
+    from loopx.control_plane.coordination.runtime_shadow import build_todo_runtime_shadow_projection
+    from tests.control_plane.canonical_authority_fixture import advance_canonical_fixture_authority
+
+    def update_source(todo_id: str, stamp: str, operation: str) -> None:
+        source = next(item for item in source_rows if item["todo_id"] == todo_id)
+        source.update(updated_at=stamp, reason=f"Recheck the changed evidence for {todo_id}.")
+        advance_canonical_fixture_authority(
+            runtime, GOAL_ID, build_todo_runtime_shadow_projection(
+                goal_id=GOAL_ID, todos=source_rows, handoff_mode="hard_lease", leases=[],
+            ),
+            operation_id=operation,
+        )
+
+    settled_batches = 1
+    if candidate_count == 8:
+        late_todo = "todo_fixture_backlog_7"
+        update_source(late_todo, "2008-01-01T00:00:00Z", "backlog-omitted-source-changed")
+        second_turn = "backlog-review-after-display-limit"
+        rc, second = _check_codex_quota(registry, runtime, second_turn)
+        assert rc == 0 and second["effective_action"] == "autonomous_replan_required", second.get("reason")
+        second_review = second["autonomous_replan_obligation"]
+        second_batch = [f"todo_fixture_backlog_{index}" for index in range(5, 8)]
+        assert second_review["triggers"][0]["todo_ids"] == second_batch
+        assert [finding["todo_id"] for finding in second_review["replan_context"]["backlog_hygiene"]["findings"]] == second_batch
+
+        # The source changes again before writeback. Only the admitted
+        # revisions may be covered by the original durable ACK.
+        update_source(late_todo, "2009-01-01T00:00:00Z", "backlog-admitted-source-changed")
+        settle(second, second_turn)
+        third_turn = "backlog-review-after-admitted-revision-changed"
+        rc, third = _check_codex_quota(registry, runtime, third_turn)
+        assert rc == 0 and third["effective_action"] == "autonomous_replan_required", third.get("reason")
+        assert third["autonomous_replan_obligation"]["triggers"][0]["todo_ids"] == [late_todo]
+        settle(third, third_turn)
+        settled_batches = 3
+
+    rc, next_turn = _check_codex_quota(registry, runtime, "unchanged-blocked-frontier")
+    assert rc == 0 and next_turn["effective_action"] == "agent_scope_wait", next_turn.get("reason")
+    assert not next_turn.get("autonomous_replan_obligation")
+    assert _spend_run_count(runtime) == settled_batches
+    if candidate_count == 1:
+        from loopx.control_plane.work_items import replan_context_codec as codec
+        from loopx.history import append_run_index_record
+        from loopx.status import collect_status
+
+        status = collect_status(
+            registry_path=registry, runtime_root_override=str(runtime), limit=0,
+            goal_id=GOAL_ID, agent_lane_id=AGENT_ID, include_presentation_projections=False,
+        )
+        assert isinstance(status["run_history"], codec.ReplanRunHistory)
+        assert status["run_history"].blocked_review.rows
+        assert "blocked_review" not in json.loads(json.dumps(status["run_history"]))
+        reads: list[str] = []
+        original_history = codec.replan_history_from_status
+
+        def read_current_history(payload, goal_id):
+            reads.append(goal_id)
+            return original_history(payload, goal_id)
+
+        with monkeypatch.context() as scoped:
+            scoped.setattr(codec, "replan_history_from_status", read_current_history)
+            trigger_input = {
+                "goal_id": GOAL_ID, "agent_id": AGENT_ID,
+                "source_status": status, "todo_items": source_rows,
+            }
+            assert codec.project_blocked_backlog_trigger(**trigger_input) is None
+            assert reads == []
+            path = runtime / "goals" / GOAL_ID / "runs" / "index.jsonl"
+            append_run_index_record(path, {
+                "goal_id": GOAL_ID, "agent_id": AGENT_ID,
+                "generated_at": "2000-01-02T00:00:00Z", "classification": "quota_scheduler_ack",
+            })
+            assert codec.project_blocked_backlog_trigger(**trigger_input) is None
+            assert reads == [GOAL_ID]
+    update_source(TODO_ID, "2001-01-01T00:00:00Z", "backlog-review-fixture-source-changed")
+    rc, updated = _check_codex_quota(registry, runtime, "changed-blocked-frontier")
+    assert rc == 0 and updated["effective_action"] == "autonomous_replan_required", updated.get("reason")
+    revised = updated["autonomous_replan_obligation"]
+    assert revised["obligation_id"] != obligation["obligation_id"]
+    assert revised["triggers"][0]["todo_ids"] == [TODO_ID]
+    assert _spend_run_count(runtime) == settled_batches
 
 
 def test_todoless_blocked_replan_settles_read_only_external_evidence_without_worktree(

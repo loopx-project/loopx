@@ -1,0 +1,2545 @@
+[
+  {
+    "schema_version": "benchmark_experiment_board_row_v0",
+    "benchmark_id": "dsh-loopx-plugin",
+    "study_id": "dsh-dispatch-w1",
+    "case_id": "dispatch_routing_plateau_and_yardstick_5todo",
+    "run_id": "disp-base-1",
+    "arm_id": "keep_raw",
+    "arm_role": "baseline",
+    "attempt": 1,
+    "status": "completed",
+    "observed_at": "2026-12-07T08:00:00Z",
+    "model_id": "deepseek-flash-calibrated",
+    "protocol_id": "dsh-dispatch-w1-proto",
+    "comparison_protocol_id": "dsh-dispatch-w1-proto",
+    "claim_scope": "matched_study",
+    "primary_metric": "heldout_score",
+    "guardrail_metrics": [
+      "peak_context_tokens"
+    ],
+    "metrics": {
+      "heldout_score": {
+        "value": 71.18,
+        "unit": "pts",
+        "higher_is_better": true
+      },
+      "peak_context_tokens": {
+        "value": 284000,
+        "unit": "tokens",
+        "higher_is_better": false
+      }
+    },
+    "countability": {
+      "integrity_qualified": true,
+      "official_result_present": true,
+      "score_countable": true
+    },
+    "treatment_fidelity": "not_applicable",
+    "effort": {
+      "duration_ms": 890000,
+      "agent_steps": 210
+    },
+    "insight": {
+      "status": "complete",
+      "classification": "pre-board-calibration",
+      "artifact_ref": "dsh-multi-todo-observations-202612.md"
+    }
+  },
+  {
+    "schema_version": "benchmark_experiment_board_row_v0",
+    "benchmark_id": "dsh-loopx-plugin",
+    "study_id": "dsh-dispatch-w1",
+    "case_id": "dispatch_routing_plateau_and_yardstick_5todo",
+    "run_id": "disp-treat-1-1",
+    "arm_id": "hwm_fold",
+    "arm_role": "treatment",
+    "attempt": 1,
+    "status": "completed",
+    "observed_at": "2026-12-07T08:00:00Z",
+    "model_id": "deepseek-flash-calibrated",
+    "protocol_id": "dsh-dispatch-w1-proto",
+    "comparison_protocol_id": "dsh-dispatch-w1-proto",
+    "claim_scope": "matched_study",
+    "primary_metric": "heldout_score",
+    "guardrail_metrics": [
+      "peak_context_tokens"
+    ],
+    "metrics": {
+      "heldout_score": {
+        "value": 72.4,
+        "unit": "pts",
+        "higher_is_better": true
+      },
+      "peak_context_tokens": {
+        "value": 212000,
+        "unit": "tokens",
+        "higher_is_better": false
+      }
+    },
+    "countability": {
+      "integrity_qualified": true,
+      "official_result_present": true,
+      "score_countable": true
+    },
+    "treatment_fidelity": "qualified",
+    "effort": {
+      "duration_ms": 920000,
+      "agent_steps": 225
+    },
+    "insight": {
+      "status": "complete",
+      "classification": "pre-board-calibration",
+      "artifact_ref": "dsh-multi-todo-observations-202612.md"
+    },
+    "comparison_anchor_run_id": "disp-base-1"
+  },
+  {
+    "schema_version": "benchmark_experiment_board_row_v0",
+    "benchmark_id": "dsh-loopx-plugin",
+    "study_id": "dsh-dispatch-w1",
+    "case_id": "dispatch_routing_plateau_and_yardstick_5todo",
+    "run_id": "disp-treat-1-2",
+    "arm_id": "hwm_fold_h2",
+    "arm_role": "treatment",
+    "attempt": 1,
+    "status": "completed",
+    "observed_at": "2026-12-07T08:00:00Z",
+    "model_id": "deepseek-flash-calibrated",
+    "protocol_id": "dsh-dispatch-w1-proto",
+    "comparison_protocol_id": "dsh-dispatch-w1-proto",
+    "claim_scope": "matched_study",
+    "primary_metric": "heldout_score",
+    "guardrail_metrics": [
+      "peak_context_tokens"
+    ],
+    "metrics": {
+      "heldout_score": {
+        "value": 73.85,
+        "unit": "pts",
+        "higher_is_better": true
+      },
+      "peak_context_tokens": {
+        "value": 168000,
+        "unit": "tokens",
+        "higher_is_better": false
+      }
+    },
+    "countability": {
+      "integrity_qualified": true,
+      "official_result_present": true,
+      "score_countable": true
+    },
+    "treatment_fidelity": "qualified",
+    "effort": {
+      "duration_ms": 950000,
+      "agent_steps": 225
+    },
+    "insight": {
+      "status": "complete",
+      "classification": "pre-board-calibration",
+      "artifact_ref": "dsh-multi-todo-observations-202612.md"
+    },
+    "comparison_anchor_run_id": "disp-base-1"
+  },
+  {
+    "schema_version": "benchmark_experiment_board_row_v0",
+    "benchmark_id": "dsh-loopx-plugin",
+    "study_id": "dsh-dispatch-w2",
+    "case_id": "dispatch_routing_plateau_and_yardstick_5todo",
+    "run_id": "disp-base-2",
+    "arm_id": "keep_raw",
+    "arm_role": "baseline",
+    "attempt": 1,
+    "status": "completed",
+    "observed_at": "2026-12-07T14:00:00Z",
+    "model_id": "deepseek-flash-calibrated",
+    "protocol_id": "dsh-dispatch-w2-proto",
+    "comparison_protocol_id": "dsh-dispatch-w2-proto",
+    "claim_scope": "matched_study",
+    "primary_metric": "heldout_score",
+    "guardrail_metrics": [
+      "peak_context_tokens"
+    ],
+    "metrics": {
+      "heldout_score": {
+        "value": 71.42,
+        "unit": "pts",
+        "higher_is_better": true
+      },
+      "peak_context_tokens": {
+        "value": 296000,
+        "unit": "tokens",
+        "higher_is_better": false
+      }
+    },
+    "countability": {
+      "integrity_qualified": true,
+      "official_result_present": true,
+      "score_countable": true
+    },
+    "treatment_fidelity": "not_applicable",
+    "effort": {
+      "duration_ms": 890000,
+      "agent_steps": 210
+    },
+    "insight": {
+      "status": "complete",
+      "classification": "pre-board-calibration",
+      "artifact_ref": "dsh-multi-todo-observations-202612.md"
+    }
+  },
+  {
+    "schema_version": "benchmark_experiment_board_row_v0",
+    "benchmark_id": "dsh-loopx-plugin",
+    "study_id": "dsh-dispatch-w2",
+    "case_id": "dispatch_routing_plateau_and_yardstick_5todo",
+    "run_id": "disp-treat-2-1",
+    "arm_id": "hwm_fold",
+    "arm_role": "treatment",
+    "attempt": 1,
+    "status": "completed",
+    "observed_at": "2026-12-07T14:00:00Z",
+    "model_id": "deepseek-flash-calibrated",
+    "protocol_id": "dsh-dispatch-w2-proto",
+    "comparison_protocol_id": "dsh-dispatch-w2-proto",
+    "claim_scope": "matched_study",
+    "primary_metric": "heldout_score",
+    "guardrail_metrics": [
+      "peak_context_tokens"
+    ],
+    "metrics": {
+      "heldout_score": {
+        "value": 72.95,
+        "unit": "pts",
+        "higher_is_better": true
+      },
+      "peak_context_tokens": {
+        "value": 224000,
+        "unit": "tokens",
+        "higher_is_better": false
+      }
+    },
+    "countability": {
+      "integrity_qualified": true,
+      "official_result_present": true,
+      "score_countable": true
+    },
+    "treatment_fidelity": "qualified",
+    "effort": {
+      "duration_ms": 910000,
+      "agent_steps": 225
+    },
+    "insight": {
+      "status": "complete",
+      "classification": "pre-board-calibration",
+      "artifact_ref": "dsh-multi-todo-observations-202612.md"
+    },
+    "comparison_anchor_run_id": "disp-base-2"
+  },
+  {
+    "schema_version": "benchmark_experiment_board_row_v0",
+    "benchmark_id": "dsh-loopx-plugin",
+    "study_id": "dsh-dispatch-w2",
+    "case_id": "dispatch_routing_plateau_and_yardstick_5todo",
+    "run_id": "disp-treat-2-2",
+    "arm_id": "hwm_fold_h2",
+    "arm_role": "treatment",
+    "attempt": 1,
+    "status": "completed",
+    "observed_at": "2026-12-07T14:00:00Z",
+    "model_id": "deepseek-flash-calibrated",
+    "protocol_id": "dsh-dispatch-w2-proto",
+    "comparison_protocol_id": "dsh-dispatch-w2-proto",
+    "claim_scope": "matched_study",
+    "primary_metric": "heldout_score",
+    "guardrail_metrics": [
+      "peak_context_tokens"
+    ],
+    "metrics": {
+      "heldout_score": {
+        "value": 74.22,
+        "unit": "pts",
+        "higher_is_better": true
+      },
+      "peak_context_tokens": {
+        "value": 154000,
+        "unit": "tokens",
+        "higher_is_better": false
+      }
+    },
+    "countability": {
+      "integrity_qualified": true,
+      "official_result_present": true,
+      "score_countable": true
+    },
+    "treatment_fidelity": "qualified",
+    "effort": {
+      "duration_ms": 960000,
+      "agent_steps": 225
+    },
+    "insight": {
+      "status": "complete",
+      "classification": "pre-board-calibration",
+      "artifact_ref": "dsh-multi-todo-observations-202612.md"
+    },
+    "comparison_anchor_run_id": "disp-base-2"
+  },
+  {
+    "schema_version": "benchmark_experiment_board_row_v0",
+    "benchmark_id": "dsh-loopx-plugin",
+    "study_id": "dsh-dispatch-w3",
+    "case_id": "dispatch_routing_plateau_and_yardstick_5todo",
+    "run_id": "disp-base-3",
+    "arm_id": "keep_raw",
+    "arm_role": "baseline",
+    "attempt": 1,
+    "status": "completed",
+    "observed_at": "2026-12-07T20:00:00Z",
+    "model_id": "deepseek-flash-calibrated",
+    "protocol_id": "dsh-dispatch-w3-proto",
+    "comparison_protocol_id": "dsh-dispatch-w3-proto",
+    "claim_scope": "matched_study",
+    "primary_metric": "heldout_score",
+    "guardrail_metrics": [
+      "peak_context_tokens"
+    ],
+    "metrics": {
+      "heldout_score": {
+        "value": 71.55,
+        "unit": "pts",
+        "higher_is_better": true
+      },
+      "peak_context_tokens": {
+        "value": 310000,
+        "unit": "tokens",
+        "higher_is_better": false
+      }
+    },
+    "countability": {
+      "integrity_qualified": true,
+      "official_result_present": true,
+      "score_countable": true
+    },
+    "treatment_fidelity": "not_applicable",
+    "effort": {
+      "duration_ms": 890000,
+      "agent_steps": 210
+    },
+    "insight": {
+      "status": "complete",
+      "classification": "pre-board-calibration",
+      "artifact_ref": "dsh-multi-todo-observations-202612.md"
+    }
+  },
+  {
+    "schema_version": "benchmark_experiment_board_row_v0",
+    "benchmark_id": "dsh-loopx-plugin",
+    "study_id": "dsh-dispatch-w3",
+    "case_id": "dispatch_routing_plateau_and_yardstick_5todo",
+    "run_id": "disp-treat-3-1",
+    "arm_id": "hwm_fold",
+    "arm_role": "treatment",
+    "attempt": 1,
+    "status": "completed",
+    "observed_at": "2026-12-07T20:00:00Z",
+    "model_id": "deepseek-flash-calibrated",
+    "protocol_id": "dsh-dispatch-w3-proto",
+    "comparison_protocol_id": "dsh-dispatch-w3-proto",
+    "claim_scope": "matched_study",
+    "primary_metric": "heldout_score",
+    "guardrail_metrics": [
+      "peak_context_tokens"
+    ],
+    "metrics": {
+      "heldout_score": {
+        "value": 72.88,
+        "unit": "pts",
+        "higher_is_better": true
+      },
+      "peak_context_tokens": {
+        "value": 269000,
+        "unit": "tokens",
+        "higher_is_better": false
+      }
+    },
+    "countability": {
+      "integrity_qualified": true,
+      "official_result_present": true,
+      "score_countable": true
+    },
+    "treatment_fidelity": "qualified",
+    "effort": {
+      "duration_ms": 905000,
+      "agent_steps": 225
+    },
+    "insight": {
+      "status": "complete",
+      "classification": "pre-board-calibration",
+      "artifact_ref": "dsh-multi-todo-observations-202612.md"
+    },
+    "comparison_anchor_run_id": "disp-base-3"
+  },
+  {
+    "schema_version": "benchmark_experiment_board_row_v0",
+    "benchmark_id": "dsh-loopx-plugin",
+    "study_id": "dsh-dispatch-w3",
+    "case_id": "dispatch_routing_plateau_and_yardstick_5todo",
+    "run_id": "disp-treat-3-2",
+    "arm_id": "hwm_fold_h2",
+    "arm_role": "treatment",
+    "attempt": 1,
+    "status": "completed",
+    "observed_at": "2026-12-07T20:00:00Z",
+    "model_id": "deepseek-flash-calibrated",
+    "protocol_id": "dsh-dispatch-w3-proto",
+    "comparison_protocol_id": "dsh-dispatch-w3-proto",
+    "claim_scope": "matched_study",
+    "primary_metric": "heldout_score",
+    "guardrail_metrics": [
+      "peak_context_tokens"
+    ],
+    "metrics": {
+      "heldout_score": {
+        "value": 74.5,
+        "unit": "pts",
+        "higher_is_better": true
+      },
+      "peak_context_tokens": {
+        "value": 152000,
+        "unit": "tokens",
+        "higher_is_better": false
+      }
+    },
+    "countability": {
+      "integrity_qualified": true,
+      "official_result_present": true,
+      "score_countable": true
+    },
+    "treatment_fidelity": "qualified",
+    "effort": {
+      "duration_ms": 975000,
+      "agent_steps": 225
+    },
+    "insight": {
+      "status": "complete",
+      "classification": "pre-board-calibration",
+      "artifact_ref": "dsh-multi-todo-observations-202612.md"
+    },
+    "comparison_anchor_run_id": "disp-base-3"
+  },
+  {
+    "schema_version": "benchmark_experiment_board_row_v0",
+    "benchmark_id": "dsh-loopx-plugin",
+    "study_id": "dsh-dispatch-w4",
+    "case_id": "dispatch_routing_plateau_and_yardstick_5todo",
+    "run_id": "disp-base-4",
+    "arm_id": "keep_raw",
+    "arm_role": "baseline",
+    "attempt": 1,
+    "status": "completed",
+    "observed_at": "2026-12-08T02:00:00Z",
+    "model_id": "deepseek-flash-calibrated",
+    "protocol_id": "dsh-dispatch-w4-proto",
+    "comparison_protocol_id": "dsh-dispatch-w4-proto",
+    "claim_scope": "matched_study",
+    "primary_metric": "heldout_score",
+    "guardrail_metrics": [
+      "peak_context_tokens"
+    ],
+    "metrics": {
+      "heldout_score": {
+        "value": 71.6,
+        "unit": "pts",
+        "higher_is_better": true
+      },
+      "peak_context_tokens": {
+        "value": 302000,
+        "unit": "tokens",
+        "higher_is_better": false
+      }
+    },
+    "countability": {
+      "integrity_qualified": true,
+      "official_result_present": true,
+      "score_countable": true
+    },
+    "treatment_fidelity": "not_applicable",
+    "effort": {
+      "duration_ms": 890000,
+      "agent_steps": 210
+    },
+    "insight": {
+      "status": "complete",
+      "classification": "pre-board-calibration",
+      "artifact_ref": "dsh-multi-todo-observations-202612.md"
+    }
+  },
+  {
+    "schema_version": "benchmark_experiment_board_row_v0",
+    "benchmark_id": "dsh-loopx-plugin",
+    "study_id": "dsh-dispatch-w4",
+    "case_id": "dispatch_routing_plateau_and_yardstick_5todo",
+    "run_id": "disp-treat-4-1",
+    "arm_id": "hwm_fold_h2",
+    "arm_role": "treatment",
+    "attempt": 1,
+    "status": "completed",
+    "observed_at": "2026-12-08T02:00:00Z",
+    "model_id": "deepseek-flash-calibrated",
+    "protocol_id": "dsh-dispatch-w4-proto",
+    "comparison_protocol_id": "dsh-dispatch-w4-proto",
+    "claim_scope": "matched_study",
+    "primary_metric": "heldout_score",
+    "guardrail_metrics": [
+      "peak_context_tokens"
+    ],
+    "metrics": {
+      "heldout_score": {
+        "value": 74.36,
+        "unit": "pts",
+        "higher_is_better": true
+      },
+      "peak_context_tokens": {
+        "value": 163000,
+        "unit": "tokens",
+        "higher_is_better": false
+      }
+    },
+    "countability": {
+      "integrity_qualified": true,
+      "official_result_present": true,
+      "score_countable": true
+    },
+    "treatment_fidelity": "qualified",
+    "effort": {
+      "duration_ms": 940000,
+      "agent_steps": 225
+    },
+    "insight": {
+      "status": "complete",
+      "classification": "pre-board-calibration",
+      "artifact_ref": "dsh-multi-todo-observations-202612.md"
+    },
+    "comparison_anchor_run_id": "disp-base-4"
+  },
+  {
+    "schema_version": "benchmark_experiment_board_row_v0",
+    "benchmark_id": "dsh-loopx-plugin",
+    "study_id": "dsh-graph-w1",
+    "case_id": "graph_motif_and_cut_search_5todo",
+    "run_id": "graph-base-1",
+    "arm_id": "keep_raw",
+    "arm_role": "baseline",
+    "attempt": 1,
+    "status": "completed",
+    "observed_at": "2026-12-07T10:00:00Z",
+    "model_id": "deepseek-flash-calibrated",
+    "protocol_id": "dsh-graph-w1-proto",
+    "comparison_protocol_id": "dsh-graph-w1-proto",
+    "claim_scope": "matched_study",
+    "primary_metric": "heldout_score",
+    "guardrail_metrics": [],
+    "metrics": {
+      "heldout_score": {
+        "value": 72.1,
+        "unit": "pts",
+        "higher_is_better": true
+      }
+    },
+    "countability": {
+      "integrity_qualified": true,
+      "official_result_present": true,
+      "score_countable": true
+    },
+    "treatment_fidelity": "not_applicable",
+    "effort": {
+      "duration_ms": 1120000,
+      "agent_steps": 260
+    },
+    "insight": {
+      "status": "complete",
+      "classification": "pre-board-calibration",
+      "artifact_ref": "dsh-multi-todo-observations-202612.md"
+    }
+  },
+  {
+    "schema_version": "benchmark_experiment_board_row_v0",
+    "benchmark_id": "dsh-loopx-plugin",
+    "study_id": "dsh-graph-w1",
+    "case_id": "graph_motif_and_cut_search_5todo",
+    "run_id": "graph-treat-1-1",
+    "arm_id": "hwm_fold",
+    "arm_role": "treatment",
+    "attempt": 1,
+    "status": "completed",
+    "observed_at": "2026-12-07T10:00:00Z",
+    "model_id": "deepseek-flash-calibrated",
+    "protocol_id": "dsh-graph-w1-proto",
+    "comparison_protocol_id": "dsh-graph-w1-proto",
+    "claim_scope": "matched_study",
+    "primary_metric": "heldout_score",
+    "guardrail_metrics": [],
+    "metrics": {
+      "heldout_score": {
+        "value": 61.4,
+        "unit": "pts",
+        "higher_is_better": true
+      }
+    },
+    "countability": {
+      "integrity_qualified": true,
+      "official_result_present": true,
+      "score_countable": true
+    },
+    "treatment_fidelity": "qualified",
+    "effort": {
+      "duration_ms": 1080000,
+      "agent_steps": 245
+    },
+    "insight": {
+      "status": "complete",
+      "classification": "pre-board-calibration",
+      "artifact_ref": "dsh-multi-todo-observations-202612.md"
+    },
+    "comparison_anchor_run_id": "graph-base-1"
+  },
+  {
+    "schema_version": "benchmark_experiment_board_row_v0",
+    "benchmark_id": "dsh-loopx-plugin",
+    "study_id": "dsh-graph-w1",
+    "case_id": "graph_motif_and_cut_search_5todo",
+    "run_id": "graph-treat-1-2",
+    "arm_id": "keep_raw_h2",
+    "arm_role": "treatment",
+    "attempt": 1,
+    "status": "completed",
+    "observed_at": "2026-12-07T10:00:00Z",
+    "model_id": "deepseek-flash-calibrated",
+    "protocol_id": "dsh-graph-w1-proto",
+    "comparison_protocol_id": "dsh-graph-w1-proto",
+    "claim_scope": "matched_study",
+    "primary_metric": "heldout_score",
+    "guardrail_metrics": [],
+    "metrics": {
+      "heldout_score": {
+        "value": 48.55,
+        "unit": "pts",
+        "higher_is_better": true
+      }
+    },
+    "countability": {
+      "integrity_qualified": true,
+      "official_result_present": true,
+      "score_countable": true
+    },
+    "treatment_fidelity": "qualified",
+    "effort": {
+      "duration_ms": 1080000,
+      "agent_steps": 245
+    },
+    "insight": {
+      "status": "complete",
+      "classification": "pre-board-calibration",
+      "artifact_ref": "dsh-multi-todo-observations-202612.md"
+    },
+    "comparison_anchor_run_id": "graph-base-1"
+  },
+  {
+    "schema_version": "benchmark_experiment_board_row_v0",
+    "benchmark_id": "dsh-loopx-plugin",
+    "study_id": "dsh-graph-w1",
+    "case_id": "graph_motif_and_cut_search_5todo",
+    "run_id": "graph-treat-1-3",
+    "arm_id": "hwm_fold_h2",
+    "arm_role": "treatment",
+    "attempt": 1,
+    "status": "completed",
+    "observed_at": "2026-12-07T10:00:00Z",
+    "model_id": "deepseek-flash-calibrated",
+    "protocol_id": "dsh-graph-w1-proto",
+    "comparison_protocol_id": "dsh-graph-w1-proto",
+    "claim_scope": "matched_study",
+    "primary_metric": "heldout_score",
+    "guardrail_metrics": [],
+    "metrics": {
+      "heldout_score": {
+        "value": 76.8,
+        "unit": "pts",
+        "higher_is_better": true
+      }
+    },
+    "countability": {
+      "integrity_qualified": true,
+      "official_result_present": true,
+      "score_countable": true
+    },
+    "treatment_fidelity": "qualified",
+    "effort": {
+      "duration_ms": 1080000,
+      "agent_steps": 245
+    },
+    "insight": {
+      "status": "complete",
+      "classification": "pre-board-calibration",
+      "artifact_ref": "dsh-multi-todo-observations-202612.md"
+    },
+    "comparison_anchor_run_id": "graph-base-1"
+  },
+  {
+    "schema_version": "benchmark_experiment_board_row_v0",
+    "benchmark_id": "dsh-loopx-plugin",
+    "study_id": "dsh-graph-w2",
+    "case_id": "graph_motif_and_cut_search_5todo",
+    "run_id": "graph-base-2",
+    "arm_id": "keep_raw",
+    "arm_role": "baseline",
+    "attempt": 1,
+    "status": "completed",
+    "observed_at": "2026-12-08T01:00:00Z",
+    "model_id": "deepseek-flash-calibrated",
+    "protocol_id": "dsh-graph-w2-proto",
+    "comparison_protocol_id": "dsh-graph-w2-proto",
+    "claim_scope": "matched_study",
+    "primary_metric": "heldout_score",
+    "guardrail_metrics": [],
+    "metrics": {
+      "heldout_score": {
+        "value": 74.2,
+        "unit": "pts",
+        "higher_is_better": true
+      }
+    },
+    "countability": {
+      "integrity_qualified": true,
+      "official_result_present": true,
+      "score_countable": true
+    },
+    "treatment_fidelity": "not_applicable",
+    "effort": {
+      "duration_ms": 1120000,
+      "agent_steps": 260
+    },
+    "insight": {
+      "status": "complete",
+      "classification": "pre-board-calibration",
+      "artifact_ref": "dsh-multi-todo-observations-202612.md"
+    }
+  },
+  {
+    "schema_version": "benchmark_experiment_board_row_v0",
+    "benchmark_id": "dsh-loopx-plugin",
+    "study_id": "dsh-graph-w2",
+    "case_id": "graph_motif_and_cut_search_5todo",
+    "run_id": "graph-treat-2-1",
+    "arm_id": "hwm_fold",
+    "arm_role": "treatment",
+    "attempt": 1,
+    "status": "completed",
+    "observed_at": "2026-12-08T01:00:00Z",
+    "model_id": "deepseek-flash-calibrated",
+    "protocol_id": "dsh-graph-w2-proto",
+    "comparison_protocol_id": "dsh-graph-w2-proto",
+    "claim_scope": "matched_study",
+    "primary_metric": "heldout_score",
+    "guardrail_metrics": [],
+    "metrics": {
+      "heldout_score": {
+        "value": 68.15,
+        "unit": "pts",
+        "higher_is_better": true
+      }
+    },
+    "countability": {
+      "integrity_qualified": true,
+      "official_result_present": true,
+      "score_countable": true
+    },
+    "treatment_fidelity": "qualified",
+    "effort": {
+      "duration_ms": 1080000,
+      "agent_steps": 245
+    },
+    "insight": {
+      "status": "complete",
+      "classification": "pre-board-calibration",
+      "artifact_ref": "dsh-multi-todo-observations-202612.md"
+    },
+    "comparison_anchor_run_id": "graph-base-2"
+  },
+  {
+    "schema_version": "benchmark_experiment_board_row_v0",
+    "benchmark_id": "dsh-loopx-plugin",
+    "study_id": "dsh-graph-w2",
+    "case_id": "graph_motif_and_cut_search_5todo",
+    "run_id": "graph-treat-2-2",
+    "arm_id": "keep_raw_h2",
+    "arm_role": "treatment",
+    "attempt": 1,
+    "status": "completed",
+    "observed_at": "2026-12-08T01:00:00Z",
+    "model_id": "deepseek-flash-calibrated",
+    "protocol_id": "dsh-graph-w2-proto",
+    "comparison_protocol_id": "dsh-graph-w2-proto",
+    "claim_scope": "matched_study",
+    "primary_metric": "heldout_score",
+    "guardrail_metrics": [],
+    "metrics": {
+      "heldout_score": {
+        "value": 55.9,
+        "unit": "pts",
+        "higher_is_better": true
+      }
+    },
+    "countability": {
+      "integrity_qualified": true,
+      "official_result_present": true,
+      "score_countable": true
+    },
+    "treatment_fidelity": "qualified",
+    "effort": {
+      "duration_ms": 1080000,
+      "agent_steps": 245
+    },
+    "insight": {
+      "status": "complete",
+      "classification": "pre-board-calibration",
+      "artifact_ref": "dsh-multi-todo-observations-202612.md"
+    },
+    "comparison_anchor_run_id": "graph-base-2"
+  },
+  {
+    "schema_version": "benchmark_experiment_board_row_v0",
+    "benchmark_id": "dsh-loopx-plugin",
+    "study_id": "dsh-graph-w2",
+    "case_id": "graph_motif_and_cut_search_5todo",
+    "run_id": "graph-treat-2-3",
+    "arm_id": "hwm_fold_h2",
+    "arm_role": "treatment",
+    "attempt": 1,
+    "status": "completed",
+    "observed_at": "2026-12-08T01:00:00Z",
+    "model_id": "deepseek-flash-calibrated",
+    "protocol_id": "dsh-graph-w2-proto",
+    "comparison_protocol_id": "dsh-graph-w2-proto",
+    "claim_scope": "matched_study",
+    "primary_metric": "heldout_score",
+    "guardrail_metrics": [],
+    "metrics": {
+      "heldout_score": {
+        "value": 79.45,
+        "unit": "pts",
+        "higher_is_better": true
+      }
+    },
+    "countability": {
+      "integrity_qualified": true,
+      "official_result_present": true,
+      "score_countable": true
+    },
+    "treatment_fidelity": "qualified",
+    "effort": {
+      "duration_ms": 1080000,
+      "agent_steps": 245
+    },
+    "insight": {
+      "status": "complete",
+      "classification": "pre-board-calibration",
+      "artifact_ref": "dsh-multi-todo-observations-202612.md"
+    },
+    "comparison_anchor_run_id": "graph-base-2"
+  },
+  {
+    "schema_version": "benchmark_experiment_board_row_v0",
+    "benchmark_id": "dsh-loopx-plugin",
+    "study_id": "dsh-resamp-w1-fixed-thresh",
+    "case_id": "image_resampler_kernel_speedup_5todo",
+    "run_id": "resamp-base-1",
+    "arm_id": "keep_raw",
+    "arm_role": "baseline",
+    "attempt": 1,
+    "status": "completed",
+    "observed_at": "2026-12-07T06:00:00Z",
+    "model_id": "deepseek-flash-calibrated",
+    "protocol_id": "dsh-resamp-w1-fixed-thresh-proto",
+    "comparison_protocol_id": "dsh-resamp-w1-fixed-thresh-proto",
+    "claim_scope": "matched_study",
+    "primary_metric": "heldout_score",
+    "guardrail_metrics": [
+      "peak_context_tokens"
+    ],
+    "metrics": {
+      "heldout_score": {
+        "value": 4.38,
+        "unit": "speedup_x",
+        "higher_is_better": true
+      },
+      "peak_context_tokens": {
+        "value": 260000,
+        "unit": "tokens",
+        "higher_is_better": false
+      }
+    },
+    "countability": {
+      "integrity_qualified": true,
+      "official_result_present": true,
+      "score_countable": true
+    },
+    "treatment_fidelity": "not_applicable",
+    "effort": {
+      "duration_ms": 980000,
+      "agent_steps": 230
+    },
+    "insight": {
+      "status": "complete",
+      "classification": "pre-board-calibration",
+      "artifact_ref": "dsh-multi-todo-observations-202612.md"
+    }
+  },
+  {
+    "schema_version": "benchmark_experiment_board_row_v0",
+    "benchmark_id": "dsh-loopx-plugin",
+    "study_id": "dsh-resamp-w1-fixed-thresh",
+    "case_id": "image_resampler_kernel_speedup_5todo",
+    "run_id": "resamp-treat-1-1",
+    "arm_id": "fixed_h2_a",
+    "arm_role": "treatment",
+    "attempt": 1,
+    "status": "completed",
+    "observed_at": "2026-12-07T06:00:00Z",
+    "model_id": "deepseek-flash-calibrated",
+    "protocol_id": "dsh-resamp-w1-fixed-thresh-proto",
+    "comparison_protocol_id": "dsh-resamp-w1-fixed-thresh-proto",
+    "claim_scope": "matched_study",
+    "primary_metric": "heldout_score",
+    "guardrail_metrics": [
+      "peak_context_tokens"
+    ],
+    "metrics": {
+      "heldout_score": {
+        "value": 3.92,
+        "unit": "speedup_x",
+        "higher_is_better": true
+      },
+      "peak_context_tokens": {
+        "value": 175000,
+        "unit": "tokens",
+        "higher_is_better": false
+      }
+    },
+    "countability": {
+      "integrity_qualified": true,
+      "official_result_present": true,
+      "score_countable": true
+    },
+    "treatment_fidelity": "qualified",
+    "effort": {
+      "duration_ms": 960000,
+      "agent_steps": 235
+    },
+    "insight": {
+      "status": "complete",
+      "classification": "pre-board-calibration",
+      "artifact_ref": "dsh-multi-todo-observations-202612.md"
+    },
+    "comparison_anchor_run_id": "resamp-base-1"
+  },
+  {
+    "schema_version": "benchmark_experiment_board_row_v0",
+    "benchmark_id": "dsh-loopx-plugin",
+    "study_id": "dsh-resamp-w1-fixed-thresh",
+    "case_id": "image_resampler_kernel_speedup_5todo",
+    "run_id": "resamp-treat-1-2",
+    "arm_id": "fixed_h2_b",
+    "arm_role": "treatment",
+    "attempt": 1,
+    "status": "completed",
+    "observed_at": "2026-12-07T06:00:00Z",
+    "model_id": "deepseek-flash-calibrated",
+    "protocol_id": "dsh-resamp-w1-fixed-thresh-proto",
+    "comparison_protocol_id": "dsh-resamp-w1-fixed-thresh-proto",
+    "claim_scope": "matched_study",
+    "primary_metric": "heldout_score",
+    "guardrail_metrics": [
+      "peak_context_tokens"
+    ],
+    "metrics": {
+      "heldout_score": {
+        "value": 4.05,
+        "unit": "speedup_x",
+        "higher_is_better": true
+      },
+      "peak_context_tokens": {
+        "value": 182000,
+        "unit": "tokens",
+        "higher_is_better": false
+      }
+    },
+    "countability": {
+      "integrity_qualified": true,
+      "official_result_present": true,
+      "score_countable": true
+    },
+    "treatment_fidelity": "qualified",
+    "effort": {
+      "duration_ms": 960000,
+      "agent_steps": 235
+    },
+    "insight": {
+      "status": "complete",
+      "classification": "pre-board-calibration",
+      "artifact_ref": "dsh-multi-todo-observations-202612.md"
+    },
+    "comparison_anchor_run_id": "resamp-base-1"
+  },
+  {
+    "schema_version": "benchmark_experiment_board_row_v0",
+    "benchmark_id": "dsh-loopx-plugin",
+    "study_id": "dsh-resamp-w1-fixed-thresh",
+    "case_id": "image_resampler_kernel_speedup_5todo",
+    "run_id": "resamp-treat-1-3",
+    "arm_id": "fixed_h2_c",
+    "arm_role": "treatment",
+    "attempt": 1,
+    "status": "completed",
+    "observed_at": "2026-12-07T06:00:00Z",
+    "model_id": "deepseek-flash-calibrated",
+    "protocol_id": "dsh-resamp-w1-fixed-thresh-proto",
+    "comparison_protocol_id": "dsh-resamp-w1-fixed-thresh-proto",
+    "claim_scope": "matched_study",
+    "primary_metric": "heldout_score",
+    "guardrail_metrics": [
+      "peak_context_tokens"
+    ],
+    "metrics": {
+      "heldout_score": {
+        "value": 4.18,
+        "unit": "speedup_x",
+        "higher_is_better": true
+      },
+      "peak_context_tokens": {
+        "value": 179000,
+        "unit": "tokens",
+        "higher_is_better": false
+      }
+    },
+    "countability": {
+      "integrity_qualified": true,
+      "official_result_present": true,
+      "score_countable": true
+    },
+    "treatment_fidelity": "qualified",
+    "effort": {
+      "duration_ms": 960000,
+      "agent_steps": 235
+    },
+    "insight": {
+      "status": "complete",
+      "classification": "pre-board-calibration",
+      "artifact_ref": "dsh-multi-todo-observations-202612.md"
+    },
+    "comparison_anchor_run_id": "resamp-base-1"
+  },
+  {
+    "schema_version": "benchmark_experiment_board_row_v0",
+    "benchmark_id": "dsh-loopx-plugin",
+    "study_id": "dsh-resamp-w2-mad-h2",
+    "case_id": "image_resampler_kernel_speedup_5todo",
+    "run_id": "resamp-base-2",
+    "arm_id": "keep_raw",
+    "arm_role": "baseline",
+    "attempt": 1,
+    "status": "completed",
+    "observed_at": "2026-12-07T16:00:00Z",
+    "model_id": "deepseek-flash-calibrated",
+    "protocol_id": "dsh-resamp-w2-mad-h2-proto",
+    "comparison_protocol_id": "dsh-resamp-w2-mad-h2-proto",
+    "claim_scope": "matched_study",
+    "primary_metric": "heldout_score",
+    "guardrail_metrics": [
+      "peak_context_tokens"
+    ],
+    "metrics": {
+      "heldout_score": {
+        "value": 4.38,
+        "unit": "speedup_x",
+        "higher_is_better": true
+      },
+      "peak_context_tokens": {
+        "value": 258000,
+        "unit": "tokens",
+        "higher_is_better": false
+      }
+    },
+    "countability": {
+      "integrity_qualified": true,
+      "official_result_present": true,
+      "score_countable": true
+    },
+    "treatment_fidelity": "not_applicable",
+    "effort": {
+      "duration_ms": 980000,
+      "agent_steps": 230
+    },
+    "insight": {
+      "status": "complete",
+      "classification": "pre-board-calibration",
+      "artifact_ref": "dsh-multi-todo-observations-202612.md"
+    }
+  },
+  {
+    "schema_version": "benchmark_experiment_board_row_v0",
+    "benchmark_id": "dsh-loopx-plugin",
+    "study_id": "dsh-resamp-w2-mad-h2",
+    "case_id": "image_resampler_kernel_speedup_5todo",
+    "run_id": "resamp-treat-2-1",
+    "arm_id": "hwm_fold",
+    "arm_role": "treatment",
+    "attempt": 1,
+    "status": "completed",
+    "observed_at": "2026-12-07T16:00:00Z",
+    "model_id": "deepseek-flash-calibrated",
+    "protocol_id": "dsh-resamp-w2-mad-h2-proto",
+    "comparison_protocol_id": "dsh-resamp-w2-mad-h2-proto",
+    "claim_scope": "matched_study",
+    "primary_metric": "heldout_score",
+    "guardrail_metrics": [
+      "peak_context_tokens"
+    ],
+    "metrics": {
+      "heldout_score": {
+        "value": 5.84,
+        "unit": "speedup_x",
+        "higher_is_better": true
+      },
+      "peak_context_tokens": {
+        "value": 159000,
+        "unit": "tokens",
+        "higher_is_better": false
+      }
+    },
+    "countability": {
+      "integrity_qualified": true,
+      "official_result_present": true,
+      "score_countable": true
+    },
+    "treatment_fidelity": "qualified",
+    "effort": {
+      "duration_ms": 960000,
+      "agent_steps": 235
+    },
+    "insight": {
+      "status": "complete",
+      "classification": "pre-board-calibration",
+      "artifact_ref": "dsh-multi-todo-observations-202612.md"
+    },
+    "comparison_anchor_run_id": "resamp-base-2"
+  },
+  {
+    "schema_version": "benchmark_experiment_board_row_v0",
+    "benchmark_id": "dsh-loopx-plugin",
+    "study_id": "dsh-resamp-w2-mad-h2",
+    "case_id": "image_resampler_kernel_speedup_5todo",
+    "run_id": "resamp-treat-2-2",
+    "arm_id": "hwm_fold_h2",
+    "arm_role": "treatment",
+    "attempt": 1,
+    "status": "completed",
+    "observed_at": "2026-12-07T16:00:00Z",
+    "model_id": "deepseek-flash-calibrated",
+    "protocol_id": "dsh-resamp-w2-mad-h2-proto",
+    "comparison_protocol_id": "dsh-resamp-w2-mad-h2-proto",
+    "claim_scope": "matched_study",
+    "primary_metric": "heldout_score",
+    "guardrail_metrics": [
+      "peak_context_tokens"
+    ],
+    "metrics": {
+      "heldout_score": {
+        "value": 7.92,
+        "unit": "speedup_x",
+        "higher_is_better": true
+      },
+      "peak_context_tokens": {
+        "value": 145000,
+        "unit": "tokens",
+        "higher_is_better": false
+      }
+    },
+    "countability": {
+      "integrity_qualified": true,
+      "official_result_present": true,
+      "score_countable": true
+    },
+    "treatment_fidelity": "qualified",
+    "effort": {
+      "duration_ms": 960000,
+      "agent_steps": 235
+    },
+    "insight": {
+      "status": "complete",
+      "classification": "pre-board-calibration",
+      "artifact_ref": "dsh-multi-todo-observations-202612.md"
+    },
+    "comparison_anchor_run_id": "resamp-base-2"
+  },
+  {
+    "schema_version": "benchmark_experiment_board_row_v0",
+    "benchmark_id": "dsh-loopx-plugin",
+    "study_id": "dsh-resamp-w3-mad-h2",
+    "case_id": "image_resampler_kernel_speedup_5todo",
+    "run_id": "resamp-base-3",
+    "arm_id": "keep_raw",
+    "arm_role": "baseline",
+    "attempt": 1,
+    "status": "completed",
+    "observed_at": "2026-12-07T22:00:00Z",
+    "model_id": "deepseek-flash-calibrated",
+    "protocol_id": "dsh-resamp-w3-mad-h2-proto",
+    "comparison_protocol_id": "dsh-resamp-w3-mad-h2-proto",
+    "claim_scope": "matched_study",
+    "primary_metric": "heldout_score",
+    "guardrail_metrics": [
+      "peak_context_tokens"
+    ],
+    "metrics": {
+      "heldout_score": {
+        "value": 4.41,
+        "unit": "speedup_x",
+        "higher_is_better": true
+      },
+      "peak_context_tokens": {
+        "value": 264000,
+        "unit": "tokens",
+        "higher_is_better": false
+      }
+    },
+    "countability": {
+      "integrity_qualified": true,
+      "official_result_present": true,
+      "score_countable": true
+    },
+    "treatment_fidelity": "not_applicable",
+    "effort": {
+      "duration_ms": 980000,
+      "agent_steps": 230
+    },
+    "insight": {
+      "status": "complete",
+      "classification": "pre-board-calibration",
+      "artifact_ref": "dsh-multi-todo-observations-202612.md"
+    }
+  },
+  {
+    "schema_version": "benchmark_experiment_board_row_v0",
+    "benchmark_id": "dsh-loopx-plugin",
+    "study_id": "dsh-resamp-w3-mad-h2",
+    "case_id": "image_resampler_kernel_speedup_5todo",
+    "run_id": "resamp-treat-3-1",
+    "arm_id": "hwm_fold",
+    "arm_role": "treatment",
+    "attempt": 1,
+    "status": "completed",
+    "observed_at": "2026-12-07T22:00:00Z",
+    "model_id": "deepseek-flash-calibrated",
+    "protocol_id": "dsh-resamp-w3-mad-h2-proto",
+    "comparison_protocol_id": "dsh-resamp-w3-mad-h2-proto",
+    "claim_scope": "matched_study",
+    "primary_metric": "heldout_score",
+    "guardrail_metrics": [
+      "peak_context_tokens"
+    ],
+    "metrics": {
+      "heldout_score": {
+        "value": 6.12,
+        "unit": "speedup_x",
+        "higher_is_better": true
+      },
+      "peak_context_tokens": {
+        "value": 156000,
+        "unit": "tokens",
+        "higher_is_better": false
+      }
+    },
+    "countability": {
+      "integrity_qualified": true,
+      "official_result_present": true,
+      "score_countable": true
+    },
+    "treatment_fidelity": "qualified",
+    "effort": {
+      "duration_ms": 960000,
+      "agent_steps": 235
+    },
+    "insight": {
+      "status": "complete",
+      "classification": "pre-board-calibration",
+      "artifact_ref": "dsh-multi-todo-observations-202612.md"
+    },
+    "comparison_anchor_run_id": "resamp-base-3"
+  },
+  {
+    "schema_version": "benchmark_experiment_board_row_v0",
+    "benchmark_id": "dsh-loopx-plugin",
+    "study_id": "dsh-resamp-w3-mad-h2",
+    "case_id": "image_resampler_kernel_speedup_5todo",
+    "run_id": "resamp-treat-3-2",
+    "arm_id": "hwm_fold_h2",
+    "arm_role": "treatment",
+    "attempt": 1,
+    "status": "completed",
+    "observed_at": "2026-12-07T22:00:00Z",
+    "model_id": "deepseek-flash-calibrated",
+    "protocol_id": "dsh-resamp-w3-mad-h2-proto",
+    "comparison_protocol_id": "dsh-resamp-w3-mad-h2-proto",
+    "claim_scope": "matched_study",
+    "primary_metric": "heldout_score",
+    "guardrail_metrics": [
+      "peak_context_tokens"
+    ],
+    "metrics": {
+      "heldout_score": {
+        "value": 8.39,
+        "unit": "speedup_x",
+        "higher_is_better": true
+      },
+      "peak_context_tokens": {
+        "value": 144000,
+        "unit": "tokens",
+        "higher_is_better": false
+      }
+    },
+    "countability": {
+      "integrity_qualified": true,
+      "official_result_present": true,
+      "score_countable": true
+    },
+    "treatment_fidelity": "qualified",
+    "effort": {
+      "duration_ms": 960000,
+      "agent_steps": 235
+    },
+    "insight": {
+      "status": "complete",
+      "classification": "pre-board-calibration",
+      "artifact_ref": "dsh-multi-todo-observations-202612.md"
+    },
+    "comparison_anchor_run_id": "resamp-base-3"
+  },
+  {
+    "schema_version": "benchmark_experiment_board_row_v0",
+    "benchmark_id": "dsh-loopx-plugin",
+    "study_id": "dsh-resamp-w4-mad-h2",
+    "case_id": "image_resampler_kernel_speedup_5todo",
+    "run_id": "resamp-base-4",
+    "arm_id": "keep_raw",
+    "arm_role": "baseline",
+    "attempt": 1,
+    "status": "completed",
+    "observed_at": "2026-12-08T03:30:00Z",
+    "model_id": "deepseek-flash-calibrated",
+    "protocol_id": "dsh-resamp-w4-mad-h2-proto",
+    "comparison_protocol_id": "dsh-resamp-w4-mad-h2-proto",
+    "claim_scope": "matched_study",
+    "primary_metric": "heldout_score",
+    "guardrail_metrics": [
+      "peak_context_tokens"
+    ],
+    "metrics": {
+      "heldout_score": {
+        "value": 4.36,
+        "unit": "speedup_x",
+        "higher_is_better": true
+      },
+      "peak_context_tokens": {
+        "value": 261000,
+        "unit": "tokens",
+        "higher_is_better": false
+      }
+    },
+    "countability": {
+      "integrity_qualified": true,
+      "official_result_present": true,
+      "score_countable": true
+    },
+    "treatment_fidelity": "not_applicable",
+    "effort": {
+      "duration_ms": 980000,
+      "agent_steps": 230
+    },
+    "insight": {
+      "status": "complete",
+      "classification": "pre-board-calibration",
+      "artifact_ref": "dsh-multi-todo-observations-202612.md"
+    }
+  },
+  {
+    "schema_version": "benchmark_experiment_board_row_v0",
+    "benchmark_id": "dsh-loopx-plugin",
+    "study_id": "dsh-resamp-w4-mad-h2",
+    "case_id": "image_resampler_kernel_speedup_5todo",
+    "run_id": "resamp-treat-4-1",
+    "arm_id": "hwm_fold",
+    "arm_role": "treatment",
+    "attempt": 1,
+    "status": "completed",
+    "observed_at": "2026-12-08T03:30:00Z",
+    "model_id": "deepseek-flash-calibrated",
+    "protocol_id": "dsh-resamp-w4-mad-h2-proto",
+    "comparison_protocol_id": "dsh-resamp-w4-mad-h2-proto",
+    "claim_scope": "matched_study",
+    "primary_metric": "heldout_score",
+    "guardrail_metrics": [
+      "peak_context_tokens"
+    ],
+    "metrics": {
+      "heldout_score": {
+        "value": 5.96,
+        "unit": "speedup_x",
+        "higher_is_better": true
+      },
+      "peak_context_tokens": {
+        "value": 154000,
+        "unit": "tokens",
+        "higher_is_better": false
+      }
+    },
+    "countability": {
+      "integrity_qualified": true,
+      "official_result_present": true,
+      "score_countable": true
+    },
+    "treatment_fidelity": "qualified",
+    "effort": {
+      "duration_ms": 960000,
+      "agent_steps": 235
+    },
+    "insight": {
+      "status": "complete",
+      "classification": "pre-board-calibration",
+      "artifact_ref": "dsh-multi-todo-observations-202612.md"
+    },
+    "comparison_anchor_run_id": "resamp-base-4"
+  },
+  {
+    "schema_version": "benchmark_experiment_board_row_v0",
+    "benchmark_id": "dsh-loopx-plugin",
+    "study_id": "dsh-resamp-w4-mad-h2",
+    "case_id": "image_resampler_kernel_speedup_5todo",
+    "run_id": "resamp-treat-4-2",
+    "arm_id": "hwm_fold_h2",
+    "arm_role": "treatment",
+    "attempt": 1,
+    "status": "completed",
+    "observed_at": "2026-12-08T03:30:00Z",
+    "model_id": "deepseek-flash-calibrated",
+    "protocol_id": "dsh-resamp-w4-mad-h2-proto",
+    "comparison_protocol_id": "dsh-resamp-w4-mad-h2-proto",
+    "claim_scope": "matched_study",
+    "primary_metric": "heldout_score",
+    "guardrail_metrics": [
+      "peak_context_tokens"
+    ],
+    "metrics": {
+      "heldout_score": {
+        "value": 8.15,
+        "unit": "speedup_x",
+        "higher_is_better": true
+      },
+      "peak_context_tokens": {
+        "value": 146000,
+        "unit": "tokens",
+        "higher_is_better": false
+      }
+    },
+    "countability": {
+      "integrity_qualified": true,
+      "official_result_present": true,
+      "score_countable": true
+    },
+    "treatment_fidelity": "qualified",
+    "effort": {
+      "duration_ms": 960000,
+      "agent_steps": 235
+    },
+    "insight": {
+      "status": "complete",
+      "classification": "pre-board-calibration",
+      "artifact_ref": "dsh-multi-todo-observations-202612.md"
+    },
+    "comparison_anchor_run_id": "resamp-base-4"
+  },
+  {
+    "schema_version": "benchmark_experiment_board_row_v0",
+    "benchmark_id": "dsh-loopx-plugin",
+    "study_id": "dsh-tier3a-w1",
+    "case_id": "tier3a_4todo_python_fix_and_e2e",
+    "run_id": "tier3a-base-1",
+    "arm_id": "keep_raw",
+    "arm_role": "baseline",
+    "attempt": 1,
+    "status": "completed",
+    "observed_at": "2026-12-07T12:00:00Z",
+    "model_id": "deepseek-flash-calibrated",
+    "protocol_id": "dsh-tier3a-w1-proto",
+    "comparison_protocol_id": "dsh-tier3a-w1-proto",
+    "claim_scope": "matched_study",
+    "primary_metric": "todos_done",
+    "guardrail_metrics": [
+      "wall_clock_sec"
+    ],
+    "metrics": {
+      "todos_done": {
+        "value": 4.0,
+        "unit": "count",
+        "higher_is_better": true
+      },
+      "wall_clock_sec": {
+        "value": 140.0,
+        "unit": "sec",
+        "higher_is_better": false
+      }
+    },
+    "countability": {
+      "integrity_qualified": true,
+      "official_result_present": true,
+      "score_countable": true
+    },
+    "treatment_fidelity": "not_applicable",
+    "effort": {
+      "duration_ms": 140000,
+      "agent_steps": 48
+    },
+    "insight": {
+      "status": "complete",
+      "classification": "pre-board-calibration",
+      "artifact_ref": "dsh-multi-todo-observations-202612.md"
+    }
+  },
+  {
+    "schema_version": "benchmark_experiment_board_row_v0",
+    "benchmark_id": "dsh-loopx-plugin",
+    "study_id": "dsh-tier3a-w1",
+    "case_id": "tier3a_4todo_python_fix_and_e2e",
+    "run_id": "tier3a-treat-1-1",
+    "arm_id": "hwm_fold",
+    "arm_role": "treatment",
+    "attempt": 1,
+    "status": "completed",
+    "observed_at": "2026-12-07T12:00:00Z",
+    "model_id": "deepseek-flash-calibrated",
+    "protocol_id": "dsh-tier3a-w1-proto",
+    "comparison_protocol_id": "dsh-tier3a-w1-proto",
+    "claim_scope": "matched_study",
+    "primary_metric": "todos_done",
+    "guardrail_metrics": [
+      "wall_clock_sec"
+    ],
+    "metrics": {
+      "todos_done": {
+        "value": 4.0,
+        "unit": "count",
+        "higher_is_better": true
+      },
+      "wall_clock_sec": {
+        "value": 141.5,
+        "unit": "sec",
+        "higher_is_better": false
+      }
+    },
+    "countability": {
+      "integrity_qualified": true,
+      "official_result_present": true,
+      "score_countable": true
+    },
+    "treatment_fidelity": "qualified",
+    "effort": {
+      "duration_ms": 141500,
+      "agent_steps": 49
+    },
+    "insight": {
+      "status": "complete",
+      "classification": "pre-board-calibration",
+      "artifact_ref": "dsh-multi-todo-observations-202612.md"
+    },
+    "comparison_anchor_run_id": "tier3a-base-1"
+  },
+  {
+    "schema_version": "benchmark_experiment_board_row_v0",
+    "benchmark_id": "dsh-loopx-plugin",
+    "study_id": "dsh-tier3a-w1",
+    "case_id": "tier3a_4todo_python_fix_and_e2e",
+    "run_id": "tier3a-treat-1-2",
+    "arm_id": "hwm_fold_late_maint",
+    "arm_role": "treatment",
+    "attempt": 1,
+    "status": "completed",
+    "observed_at": "2026-12-07T12:00:00Z",
+    "model_id": "deepseek-flash-calibrated",
+    "protocol_id": "dsh-tier3a-w1-proto",
+    "comparison_protocol_id": "dsh-tier3a-w1-proto",
+    "claim_scope": "matched_study",
+    "primary_metric": "todos_done",
+    "guardrail_metrics": [
+      "wall_clock_sec"
+    ],
+    "metrics": {
+      "todos_done": {
+        "value": 4.0,
+        "unit": "count",
+        "higher_is_better": true
+      },
+      "wall_clock_sec": {
+        "value": 173.6,
+        "unit": "sec",
+        "higher_is_better": false
+      }
+    },
+    "countability": {
+      "integrity_qualified": true,
+      "official_result_present": true,
+      "score_countable": true
+    },
+    "treatment_fidelity": "qualified",
+    "effort": {
+      "duration_ms": 173600,
+      "agent_steps": 54
+    },
+    "insight": {
+      "status": "complete",
+      "classification": "pre-board-calibration",
+      "artifact_ref": "dsh-multi-todo-observations-202612.md"
+    },
+    "comparison_anchor_run_id": "tier3a-base-1"
+  },
+  {
+    "schema_version": "benchmark_experiment_board_row_v0",
+    "benchmark_id": "dsh-loopx-plugin",
+    "study_id": "dsh-tier3a-w2",
+    "case_id": "tier3a_4todo_python_fix_and_e2e",
+    "run_id": "tier3a-base-2",
+    "arm_id": "keep_raw",
+    "arm_role": "baseline",
+    "attempt": 1,
+    "status": "completed",
+    "observed_at": "2026-12-08T04:00:00Z",
+    "model_id": "deepseek-flash-calibrated",
+    "protocol_id": "dsh-tier3a-w2-proto",
+    "comparison_protocol_id": "dsh-tier3a-w2-proto",
+    "claim_scope": "matched_study",
+    "primary_metric": "todos_done",
+    "guardrail_metrics": [
+      "wall_clock_sec"
+    ],
+    "metrics": {
+      "todos_done": {
+        "value": 4.0,
+        "unit": "count",
+        "higher_is_better": true
+      },
+      "wall_clock_sec": {
+        "value": 142.0,
+        "unit": "sec",
+        "higher_is_better": false
+      }
+    },
+    "countability": {
+      "integrity_qualified": true,
+      "official_result_present": true,
+      "score_countable": true
+    },
+    "treatment_fidelity": "not_applicable",
+    "effort": {
+      "duration_ms": 142000,
+      "agent_steps": 48
+    },
+    "insight": {
+      "status": "complete",
+      "classification": "pre-board-calibration",
+      "artifact_ref": "dsh-multi-todo-observations-202612.md"
+    }
+  },
+  {
+    "schema_version": "benchmark_experiment_board_row_v0",
+    "benchmark_id": "dsh-loopx-plugin",
+    "study_id": "dsh-tier3a-w2",
+    "case_id": "tier3a_4todo_python_fix_and_e2e",
+    "run_id": "tier3a-treat-2-1",
+    "arm_id": "hwm_fold_h2",
+    "arm_role": "treatment",
+    "attempt": 1,
+    "status": "completed",
+    "observed_at": "2026-12-08T04:00:00Z",
+    "model_id": "deepseek-flash-calibrated",
+    "protocol_id": "dsh-tier3a-w2-proto",
+    "comparison_protocol_id": "dsh-tier3a-w2-proto",
+    "claim_scope": "matched_study",
+    "primary_metric": "todos_done",
+    "guardrail_metrics": [
+      "wall_clock_sec"
+    ],
+    "metrics": {
+      "todos_done": {
+        "value": 4.0,
+        "unit": "count",
+        "higher_is_better": true
+      },
+      "wall_clock_sec": {
+        "value": 144.2,
+        "unit": "sec",
+        "higher_is_better": false
+      }
+    },
+    "countability": {
+      "integrity_qualified": true,
+      "official_result_present": true,
+      "score_countable": true
+    },
+    "treatment_fidelity": "qualified",
+    "effort": {
+      "duration_ms": 144200,
+      "agent_steps": 49
+    },
+    "insight": {
+      "status": "complete",
+      "classification": "pre-board-calibration",
+      "artifact_ref": "dsh-multi-todo-observations-202612.md"
+    },
+    "comparison_anchor_run_id": "tier3a-base-2"
+  },
+  {
+    "schema_version": "benchmark_experiment_board_row_v0",
+    "benchmark_id": "dsh-loopx-plugin",
+    "study_id": "dsh-graph-w11a",
+    "case_id": "graph_motif_and_cut_search_5todo",
+    "run_id": "graph-w11a-a0",
+    "arm_id": "keep_raw",
+    "arm_role": "baseline",
+    "attempt": 1,
+    "status": "completed",
+    "observed_at": "2026-12-08T16:46:57.041308Z",
+    "model_id": "deepseek-flash",
+    "protocol_id": "dsh-graph-w11a-proto",
+    "comparison_protocol_id": "dsh-graph-w11a-proto",
+    "claim_scope": "matched_study",
+    "primary_metric": "heldout_score",
+    "guardrail_metrics": [
+      "peak_context_tokens"
+    ],
+    "metrics": {
+      "heldout_score": {
+        "value": 78.5635,
+        "unit": "pts",
+        "higher_is_better": true
+      },
+      "peak_context_tokens": {
+        "value": 305821.0,
+        "unit": "tokens",
+        "higher_is_better": false
+      }
+    },
+    "countability": {
+      "integrity_qualified": true,
+      "official_result_present": true,
+      "score_countable": true
+    },
+    "treatment_fidelity": "not_applicable",
+    "effort": {
+      "duration_ms": 636557,
+      "agent_steps": 177
+    },
+    "insight": {
+      "status": "complete",
+      "classification": "post-merge-main-2x2",
+      "artifact_ref": "dsh-multi-todo-observations-202612.md"
+    }
+  },
+  {
+    "schema_version": "benchmark_experiment_board_row_v0",
+    "benchmark_id": "dsh-loopx-plugin",
+    "study_id": "dsh-graph-w11a",
+    "case_id": "graph_motif_and_cut_search_5todo",
+    "run_id": "graph-w11a-a1",
+    "arm_id": "hwm_fold",
+    "arm_role": "treatment",
+    "attempt": 1,
+    "status": "completed",
+    "observed_at": "2026-12-08T17:13:45.150529Z",
+    "model_id": "deepseek-flash",
+    "protocol_id": "dsh-graph-w11a-proto",
+    "comparison_protocol_id": "dsh-graph-w11a-proto",
+    "claim_scope": "matched_study",
+    "primary_metric": "heldout_score",
+    "guardrail_metrics": [
+      "peak_context_tokens"
+    ],
+    "metrics": {
+      "heldout_score": {
+        "value": 79.5937,
+        "unit": "pts",
+        "higher_is_better": true
+      },
+      "peak_context_tokens": {
+        "value": 180578.0,
+        "unit": "tokens",
+        "higher_is_better": false
+      }
+    },
+    "countability": {
+      "integrity_qualified": true,
+      "official_result_present": true,
+      "score_countable": true
+    },
+    "treatment_fidelity": "qualified",
+    "effort": {
+      "duration_ms": 1603996,
+      "agent_steps": 295
+    },
+    "insight": {
+      "status": "complete",
+      "classification": "post-merge-main-2x2",
+      "artifact_ref": "dsh-multi-todo-observations-202612.md"
+    },
+    "comparison_anchor_run_id": "graph-w11a-a0"
+  },
+  {
+    "schema_version": "benchmark_experiment_board_row_v0",
+    "benchmark_id": "dsh-loopx-plugin",
+    "study_id": "dsh-graph-w11a",
+    "case_id": "graph_motif_and_cut_search_5todo",
+    "run_id": "graph-w11a-a2",
+    "arm_id": "keep_raw_h2",
+    "arm_role": "treatment",
+    "attempt": 1,
+    "status": "completed",
+    "observed_at": "2026-12-08T17:15:04.046945Z",
+    "model_id": "deepseek-flash",
+    "protocol_id": "dsh-graph-w11a-proto",
+    "comparison_protocol_id": "dsh-graph-w11a-proto",
+    "claim_scope": "matched_study",
+    "primary_metric": "heldout_score",
+    "guardrail_metrics": [
+      "peak_context_tokens"
+    ],
+    "metrics": {
+      "heldout_score": {
+        "value": 78.4354,
+        "unit": "pts",
+        "higher_is_better": true
+      },
+      "peak_context_tokens": {
+        "value": 284933.0,
+        "unit": "tokens",
+        "higher_is_better": false
+      }
+    },
+    "countability": {
+      "integrity_qualified": true,
+      "official_result_present": true,
+      "score_countable": true
+    },
+    "treatment_fidelity": "qualified",
+    "effort": {
+      "duration_ms": 774607,
+      "agent_steps": 170
+    },
+    "insight": {
+      "status": "complete",
+      "classification": "post-merge-main-2x2",
+      "artifact_ref": "dsh-multi-todo-observations-202612.md"
+    },
+    "comparison_anchor_run_id": "graph-w11a-a0"
+  },
+  {
+    "schema_version": "benchmark_experiment_board_row_v0",
+    "benchmark_id": "dsh-loopx-plugin",
+    "study_id": "dsh-tier3a-w11a",
+    "case_id": "tier3a_4todo_python_fix_and_e2e",
+    "run_id": "tier3a-w11a-a0",
+    "arm_id": "keep_raw",
+    "arm_role": "baseline",
+    "attempt": 1,
+    "status": "completed",
+    "observed_at": "2026-12-08T16:40:38.230682Z",
+    "model_id": "deepseek-flash",
+    "protocol_id": "dsh-tier3a-w11a-proto",
+    "comparison_protocol_id": "dsh-tier3a-w11a-proto",
+    "claim_scope": "matched_study",
+    "primary_metric": "todos_done",
+    "guardrail_metrics": [
+      "wall_clock_sec",
+      "peak_context_tokens"
+    ],
+    "metrics": {
+      "todos_done": {
+        "value": 4.0,
+        "unit": "count",
+        "higher_is_better": true
+      },
+      "wall_clock_sec": {
+        "value": 257.9,
+        "unit": "sec",
+        "higher_is_better": false
+      },
+      "peak_context_tokens": {
+        "value": 132156.0,
+        "unit": "tokens",
+        "higher_is_better": false
+      }
+    },
+    "countability": {
+      "integrity_qualified": true,
+      "official_result_present": true,
+      "score_countable": true
+    },
+    "treatment_fidelity": "not_applicable",
+    "effort": {
+      "duration_ms": 257905,
+      "agent_steps": 92
+    },
+    "insight": {
+      "status": "complete",
+      "classification": "post-merge-main-2x2",
+      "artifact_ref": "dsh-multi-todo-observations-202612.md"
+    }
+  },
+  {
+    "schema_version": "benchmark_experiment_board_row_v0",
+    "benchmark_id": "dsh-loopx-plugin",
+    "study_id": "dsh-tier3a-w11a",
+    "case_id": "tier3a_4todo_python_fix_and_e2e",
+    "run_id": "tier3a-w11a-a1",
+    "arm_id": "hwm_fold",
+    "arm_role": "treatment",
+    "attempt": 1,
+    "status": "completed",
+    "observed_at": "2026-12-08T16:55:55.435595Z",
+    "model_id": "deepseek-flash",
+    "protocol_id": "dsh-tier3a-w11a-proto",
+    "comparison_protocol_id": "dsh-tier3a-w11a-proto",
+    "claim_scope": "matched_study",
+    "primary_metric": "todos_done",
+    "guardrail_metrics": [
+      "wall_clock_sec",
+      "peak_context_tokens"
+    ],
+    "metrics": {
+      "todos_done": {
+        "value": 4.0,
+        "unit": "count",
+        "higher_is_better": true
+      },
+      "wall_clock_sec": {
+        "value": 534.5,
+        "unit": "sec",
+        "higher_is_better": false
+      },
+      "peak_context_tokens": {
+        "value": 99396.0,
+        "unit": "tokens",
+        "higher_is_better": false
+      }
+    },
+    "countability": {
+      "integrity_qualified": true,
+      "official_result_present": true,
+      "score_countable": true
+    },
+    "treatment_fidelity": "qualified",
+    "effort": {
+      "duration_ms": 534501,
+      "agent_steps": 167
+    },
+    "insight": {
+      "status": "complete",
+      "classification": "post-merge-main-2x2",
+      "artifact_ref": "dsh-multi-todo-observations-202612.md"
+    },
+    "comparison_anchor_run_id": "tier3a-w11a-a0"
+  },
+  {
+    "schema_version": "benchmark_experiment_board_row_v0",
+    "benchmark_id": "dsh-loopx-plugin",
+    "study_id": "dsh-tier3a-w11a",
+    "case_id": "tier3a_4todo_python_fix_and_e2e",
+    "run_id": "tier3a-w11a-a2",
+    "arm_id": "keep_raw_h2",
+    "arm_role": "treatment",
+    "attempt": 1,
+    "status": "completed",
+    "observed_at": "2026-12-08T17:02:04.813469Z",
+    "model_id": "deepseek-flash",
+    "protocol_id": "dsh-tier3a-w11a-proto",
+    "comparison_protocol_id": "dsh-tier3a-w11a-proto",
+    "claim_scope": "matched_study",
+    "primary_metric": "todos_done",
+    "guardrail_metrics": [
+      "wall_clock_sec",
+      "peak_context_tokens"
+    ],
+    "metrics": {
+      "todos_done": {
+        "value": 4.0,
+        "unit": "count",
+        "higher_is_better": true
+      },
+      "wall_clock_sec": {
+        "value": 365.44,
+        "unit": "sec",
+        "higher_is_better": false
+      },
+      "peak_context_tokens": {
+        "value": 163905.0,
+        "unit": "tokens",
+        "higher_is_better": false
+      }
+    },
+    "countability": {
+      "integrity_qualified": true,
+      "official_result_present": true,
+      "score_countable": true
+    },
+    "treatment_fidelity": "qualified",
+    "effort": {
+      "duration_ms": 365441,
+      "agent_steps": 132
+    },
+    "insight": {
+      "status": "complete",
+      "classification": "post-merge-main-2x2",
+      "artifact_ref": "dsh-multi-todo-observations-202612.md"
+    },
+    "comparison_anchor_run_id": "tier3a-w11a-a0"
+  },
+  {
+    "schema_version": "benchmark_experiment_board_row_v0",
+    "benchmark_id": "dsh-loopx-plugin",
+    "study_id": "dsh-tier3a-w11a",
+    "case_id": "tier3a_4todo_python_fix_and_e2e",
+    "run_id": "tier3a-w11a-a3",
+    "arm_id": "hwm_fold_h2",
+    "arm_role": "treatment",
+    "attempt": 1,
+    "status": "completed",
+    "observed_at": "2026-12-08T17:22:31.740854Z",
+    "model_id": "deepseek-flash",
+    "protocol_id": "dsh-tier3a-w11a-proto",
+    "comparison_protocol_id": "dsh-tier3a-w11a-proto",
+    "claim_scope": "matched_study",
+    "primary_metric": "todos_done",
+    "guardrail_metrics": [
+      "wall_clock_sec",
+      "peak_context_tokens"
+    ],
+    "metrics": {
+      "todos_done": {
+        "value": 4.0,
+        "unit": "count",
+        "higher_is_better": true
+      },
+      "wall_clock_sec": {
+        "value": 520.85,
+        "unit": "sec",
+        "higher_is_better": false
+      },
+      "peak_context_tokens": {
+        "value": 115011.0,
+        "unit": "tokens",
+        "higher_is_better": false
+      }
+    },
+    "countability": {
+      "integrity_qualified": true,
+      "official_result_present": true,
+      "score_countable": true
+    },
+    "treatment_fidelity": "qualified",
+    "effort": {
+      "duration_ms": 520849,
+      "agent_steps": 182
+    },
+    "insight": {
+      "status": "complete",
+      "classification": "post-merge-main-2x2",
+      "artifact_ref": "dsh-multi-todo-observations-202612.md"
+    },
+    "comparison_anchor_run_id": "tier3a-w11a-a0"
+  },
+  {
+    "schema_version": "benchmark_experiment_board_row_v0",
+    "benchmark_id": "dsh-loopx-plugin",
+    "study_id": "dsh-graph-w11afix",
+    "case_id": "graph_motif_and_cut_search_5todo",
+    "run_id": "graph-w11afix-a0",
+    "arm_id": "keep_raw",
+    "arm_role": "baseline",
+    "attempt": 1,
+    "status": "completed",
+    "observed_at": "2026-12-08T18:10:16.383777Z",
+    "model_id": "deepseek-flash",
+    "protocol_id": "dsh-graph-w11afix-proto",
+    "comparison_protocol_id": "dsh-graph-w11afix-proto",
+    "claim_scope": "matched_study",
+    "primary_metric": "heldout_score",
+    "guardrail_metrics": [
+      "peak_context_tokens"
+    ],
+    "metrics": {
+      "heldout_score": {
+        "value": 79.4709,
+        "unit": "pts",
+        "higher_is_better": true
+      },
+      "peak_context_tokens": {
+        "value": 219179.0,
+        "unit": "tokens",
+        "higher_is_better": false
+      }
+    },
+    "countability": {
+      "integrity_qualified": true,
+      "official_result_present": true,
+      "score_countable": true
+    },
+    "treatment_fidelity": "not_applicable",
+    "effort": {
+      "duration_ms": 590050,
+      "agent_steps": 159
+    },
+    "insight": {
+      "status": "complete",
+      "classification": "post-merge-main-2x2",
+      "artifact_ref": "dsh-multi-todo-observations-202612.md"
+    }
+  },
+  {
+    "schema_version": "benchmark_experiment_board_row_v0",
+    "benchmark_id": "dsh-loopx-plugin",
+    "study_id": "dsh-graph-w11afix",
+    "case_id": "graph_motif_and_cut_search_5todo",
+    "run_id": "graph-w11afix-a3",
+    "arm_id": "hwm_fold_h2",
+    "arm_role": "treatment",
+    "attempt": 1,
+    "status": "completed",
+    "observed_at": "2026-12-08T18:32:32.080031Z",
+    "model_id": "deepseek-flash",
+    "protocol_id": "dsh-graph-w11afix-proto",
+    "comparison_protocol_id": "dsh-graph-w11afix-proto",
+    "claim_scope": "matched_study",
+    "primary_metric": "heldout_score",
+    "guardrail_metrics": [
+      "peak_context_tokens"
+    ],
+    "metrics": {
+      "heldout_score": {
+        "value": 79.7897,
+        "unit": "pts",
+        "higher_is_better": true
+      },
+      "peak_context_tokens": {
+        "value": 161836.0,
+        "unit": "tokens",
+        "higher_is_better": false
+      }
+    },
+    "countability": {
+      "integrity_qualified": true,
+      "official_result_present": true,
+      "score_countable": true
+    },
+    "treatment_fidelity": "qualified",
+    "effort": {
+      "duration_ms": 1330739,
+      "agent_steps": 288
+    },
+    "insight": {
+      "status": "complete",
+      "classification": "post-merge-main-2x2",
+      "artifact_ref": "dsh-multi-todo-observations-202612.md"
+    },
+    "comparison_anchor_run_id": "graph-w11afix-a0"
+  },
+  {
+    "schema_version": "benchmark_experiment_board_row_v0",
+    "benchmark_id": "dsh-loopx-plugin",
+    "study_id": "dsh-dispatch-w11c",
+    "case_id": "dispatch_routing_plateau_and_yardstick_5todo",
+    "run_id": "dispatch-w11c-a0",
+    "arm_id": "keep_raw",
+    "arm_role": "baseline",
+    "attempt": 1,
+    "status": "completed",
+    "observed_at": "2026-12-08T18:45:22.886175Z",
+    "model_id": "deepseek-flash",
+    "protocol_id": "dsh-dispatch-w11c-proto",
+    "comparison_protocol_id": "dsh-dispatch-w11c-proto",
+    "claim_scope": "matched_study",
+    "primary_metric": "heldout_score",
+    "guardrail_metrics": [
+      "peak_context_tokens"
+    ],
+    "metrics": {
+      "heldout_score": {
+        "value": 72.4052,
+        "unit": "pts",
+        "higher_is_better": true
+      },
+      "peak_context_tokens": {
+        "value": 210431.0,
+        "unit": "tokens",
+        "higher_is_better": false
+      }
+    },
+    "countability": {
+      "integrity_qualified": true,
+      "official_result_present": true,
+      "score_countable": true
+    },
+    "treatment_fidelity": "not_applicable",
+    "effort": {
+      "duration_ms": 477001,
+      "agent_steps": 177
+    },
+    "insight": {
+      "status": "complete",
+      "classification": "post-merge-main-2x2",
+      "artifact_ref": "dsh-multi-todo-observations-202612.md"
+    }
+  },
+  {
+    "schema_version": "benchmark_experiment_board_row_v0",
+    "benchmark_id": "dsh-loopx-plugin",
+    "study_id": "dsh-dispatch-w11c",
+    "case_id": "dispatch_routing_plateau_and_yardstick_5todo",
+    "run_id": "dispatch-w11c-a1",
+    "arm_id": "hwm_fold",
+    "arm_role": "treatment",
+    "attempt": 1,
+    "status": "completed",
+    "observed_at": "2026-12-08T19:18:03.080577Z",
+    "model_id": "deepseek-flash",
+    "protocol_id": "dsh-dispatch-w11c-proto",
+    "comparison_protocol_id": "dsh-dispatch-w11c-proto",
+    "claim_scope": "matched_study",
+    "primary_metric": "heldout_score",
+    "guardrail_metrics": [
+      "peak_context_tokens"
+    ],
+    "metrics": {
+      "heldout_score": {
+        "value": 73.8505,
+        "unit": "pts",
+        "higher_is_better": true
+      },
+      "peak_context_tokens": {
+        "value": 212296.0,
+        "unit": "tokens",
+        "higher_is_better": false
+      }
+    },
+    "countability": {
+      "integrity_qualified": true,
+      "official_result_present": true,
+      "score_countable": true
+    },
+    "treatment_fidelity": "qualified",
+    "effort": {
+      "duration_ms": 1792389,
+      "agent_steps": 355
+    },
+    "insight": {
+      "status": "complete",
+      "classification": "post-merge-main-2x2",
+      "artifact_ref": "dsh-multi-todo-observations-202612.md"
+    },
+    "comparison_anchor_run_id": "dispatch-w11c-a0"
+  },
+  {
+    "schema_version": "benchmark_experiment_board_row_v0",
+    "benchmark_id": "dsh-loopx-plugin",
+    "study_id": "dsh-dispatch-w11c",
+    "case_id": "dispatch_routing_plateau_and_yardstick_5todo",
+    "run_id": "dispatch-w11c-a2",
+    "arm_id": "keep_raw_h2",
+    "arm_role": "treatment",
+    "attempt": 1,
+    "status": "completed",
+    "observed_at": "2026-12-08T19:16:00.820697Z",
+    "model_id": "deepseek-flash",
+    "protocol_id": "dsh-dispatch-w11c-proto",
+    "comparison_protocol_id": "dsh-dispatch-w11c-proto",
+    "claim_scope": "matched_study",
+    "primary_metric": "heldout_score",
+    "guardrail_metrics": [
+      "peak_context_tokens"
+    ],
+    "metrics": {
+      "heldout_score": {
+        "value": 72.6501,
+        "unit": "pts",
+        "higher_is_better": true
+      },
+      "peak_context_tokens": {
+        "value": 205114.0,
+        "unit": "tokens",
+        "higher_is_better": false
+      }
+    },
+    "countability": {
+      "integrity_qualified": true,
+      "official_result_present": true,
+      "score_countable": true
+    },
+    "treatment_fidelity": "qualified",
+    "effort": {
+      "duration_ms": 543303,
+      "agent_steps": 157
+    },
+    "insight": {
+      "status": "complete",
+      "classification": "post-merge-main-2x2",
+      "artifact_ref": "dsh-multi-todo-observations-202612.md"
+    },
+    "comparison_anchor_run_id": "dispatch-w11c-a0"
+  },
+  {
+    "schema_version": "benchmark_experiment_board_row_v0",
+    "benchmark_id": "dsh-loopx-plugin",
+    "study_id": "dsh-dispatch-w11c",
+    "case_id": "dispatch_routing_plateau_and_yardstick_5todo",
+    "run_id": "dispatch-w11c-a3",
+    "arm_id": "hwm_fold_h2",
+    "arm_role": "treatment",
+    "attempt": 1,
+    "status": "completed",
+    "observed_at": "2026-12-08T19:30:11.746200Z",
+    "model_id": "deepseek-flash",
+    "protocol_id": "dsh-dispatch-w11c-proto",
+    "comparison_protocol_id": "dsh-dispatch-w11c-proto",
+    "claim_scope": "matched_study",
+    "primary_metric": "heldout_score",
+    "guardrail_metrics": [
+      "peak_context_tokens"
+    ],
+    "metrics": {
+      "heldout_score": {
+        "value": 72.4514,
+        "unit": "pts",
+        "higher_is_better": true
+      },
+      "peak_context_tokens": {
+        "value": 127718.0,
+        "unit": "tokens",
+        "higher_is_better": false
+      }
+    },
+    "countability": {
+      "integrity_qualified": true,
+      "official_result_present": true,
+      "score_countable": true
+    },
+    "treatment_fidelity": "qualified",
+    "effort": {
+      "duration_ms": 719594,
+      "agent_steps": 208
+    },
+    "insight": {
+      "status": "complete",
+      "classification": "post-merge-main-2x2",
+      "artifact_ref": "dsh-multi-todo-observations-202612.md"
+    },
+    "comparison_anchor_run_id": "dispatch-w11c-a0"
+  },
+  {
+    "schema_version": "benchmark_experiment_board_row_v0",
+    "benchmark_id": "dsh-loopx-plugin",
+    "study_id": "dsh-image-w11c",
+    "case_id": "image_resampler_kernel_speedup_5todo",
+    "run_id": "image-w11c-a0",
+    "arm_id": "keep_raw",
+    "arm_role": "baseline",
+    "attempt": 1,
+    "status": "completed",
+    "observed_at": "2026-12-08T18:48:06.004529Z",
+    "model_id": "deepseek-flash",
+    "protocol_id": "dsh-image-w11c-proto",
+    "comparison_protocol_id": "dsh-image-w11c-proto",
+    "claim_scope": "matched_study",
+    "primary_metric": "heldout_score",
+    "guardrail_metrics": [
+      "peak_context_tokens"
+    ],
+    "metrics": {
+      "heldout_score": {
+        "value": 6.3967,
+        "unit": "speedup_x",
+        "higher_is_better": true
+      },
+      "peak_context_tokens": {
+        "value": 235785.0,
+        "unit": "tokens",
+        "higher_is_better": false
+      }
+    },
+    "countability": {
+      "integrity_qualified": true,
+      "official_result_present": true,
+      "score_countable": true
+    },
+    "treatment_fidelity": "not_applicable",
+    "effort": {
+      "duration_ms": 640414,
+      "agent_steps": 140
+    },
+    "insight": {
+      "status": "complete",
+      "classification": "post-merge-main-2x2",
+      "artifact_ref": "dsh-multi-todo-observations-202612.md"
+    }
+  },
+  {
+    "schema_version": "benchmark_experiment_board_row_v0",
+    "benchmark_id": "dsh-loopx-plugin",
+    "study_id": "dsh-image-w11c",
+    "case_id": "image_resampler_kernel_speedup_5todo",
+    "run_id": "image-w11c-a1",
+    "arm_id": "hwm_fold",
+    "arm_role": "treatment",
+    "attempt": 1,
+    "status": "completed",
+    "observed_at": "2026-12-08T19:06:52.991238Z",
+    "model_id": "deepseek-flash",
+    "protocol_id": "dsh-image-w11c-proto",
+    "comparison_protocol_id": "dsh-image-w11c-proto",
+    "claim_scope": "matched_study",
+    "primary_metric": "heldout_score",
+    "guardrail_metrics": [
+      "peak_context_tokens"
+    ],
+    "metrics": {
+      "heldout_score": {
+        "value": 8.8094,
+        "unit": "speedup_x",
+        "higher_is_better": true
+      },
+      "peak_context_tokens": {
+        "value": 121318.0,
+        "unit": "tokens",
+        "higher_is_better": false
+      }
+    },
+    "countability": {
+      "integrity_qualified": true,
+      "official_result_present": true,
+      "score_countable": true
+    },
+    "treatment_fidelity": "qualified",
+    "effort": {
+      "duration_ms": 1122188,
+      "agent_steps": 263
+    },
+    "insight": {
+      "status": "complete",
+      "classification": "post-merge-main-2x2",
+      "artifact_ref": "dsh-multi-todo-observations-202612.md"
+    },
+    "comparison_anchor_run_id": "image-w11c-a0"
+  },
+  {
+    "schema_version": "benchmark_experiment_board_row_v0",
+    "benchmark_id": "dsh-loopx-plugin",
+    "study_id": "dsh-image-w11c",
+    "case_id": "image_resampler_kernel_speedup_5todo",
+    "run_id": "image-w11c-a2",
+    "arm_id": "keep_raw_h2",
+    "arm_role": "treatment",
+    "attempt": 1,
+    "status": "completed",
+    "observed_at": "2026-12-08T19:25:19.227691Z",
+    "model_id": "deepseek-flash",
+    "protocol_id": "dsh-image-w11c-proto",
+    "comparison_protocol_id": "dsh-image-w11c-proto",
+    "claim_scope": "matched_study",
+    "primary_metric": "heldout_score",
+    "guardrail_metrics": [
+      "peak_context_tokens"
+    ],
+    "metrics": {
+      "heldout_score": {
+        "value": 8.4358,
+        "unit": "speedup_x",
+        "higher_is_better": true
+      },
+      "peak_context_tokens": {
+        "value": 200820.0,
+        "unit": "tokens",
+        "higher_is_better": false
+      }
+    },
+    "countability": {
+      "integrity_qualified": true,
+      "official_result_present": true,
+      "score_countable": true
+    },
+    "treatment_fidelity": "qualified",
+    "effort": {
+      "duration_ms": 553204,
+      "agent_steps": 128
+    },
+    "insight": {
+      "status": "complete",
+      "classification": "post-merge-main-2x2",
+      "artifact_ref": "dsh-multi-todo-observations-202612.md"
+    },
+    "comparison_anchor_run_id": "image-w11c-a0"
+  },
+  {
+    "schema_version": "benchmark_experiment_board_row_v0",
+    "benchmark_id": "dsh-loopx-plugin",
+    "study_id": "dsh-image-w11c",
+    "case_id": "image_resampler_kernel_speedup_5todo",
+    "run_id": "image-w11c-a3",
+    "arm_id": "hwm_fold_h2",
+    "arm_role": "treatment",
+    "attempt": 1,
+    "status": "completed",
+    "observed_at": "2026-12-08T19:49:13.172869Z",
+    "model_id": "deepseek-flash",
+    "protocol_id": "dsh-image-w11c-proto",
+    "comparison_protocol_id": "dsh-image-w11c-proto",
+    "claim_scope": "matched_study",
+    "primary_metric": "heldout_score",
+    "guardrail_metrics": [
+      "peak_context_tokens"
+    ],
+    "metrics": {
+      "heldout_score": {
+        "value": 7.4516,
+        "unit": "speedup_x",
+        "higher_is_better": true
+      },
+      "peak_context_tokens": {
+        "value": 175876.0,
+        "unit": "tokens",
+        "higher_is_better": false
+      }
+    },
+    "countability": {
+      "integrity_qualified": true,
+      "official_result_present": true,
+      "score_countable": true
+    },
+    "treatment_fidelity": "qualified",
+    "effort": {
+      "duration_ms": 1429494,
+      "agent_steps": 303
+    },
+    "insight": {
+      "status": "complete",
+      "classification": "post-merge-main-2x2",
+      "artifact_ref": "dsh-multi-todo-observations-202612.md"
+    },
+    "comparison_anchor_run_id": "image-w11c-a0"
+  }
+]

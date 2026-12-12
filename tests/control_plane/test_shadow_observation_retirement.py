@@ -123,9 +123,11 @@ def test_complete_shadow_observation_without_producers(
     source = w.state.read_bytes()
     _seed_historical_shadow_transactions(w.runtime, w.state, partitions)
     w.state.write_bytes(source)
+    assert not (
+        package / "control_plane/coordination/local_authority_shadow_outbox.py"
+    ).exists()
     if not bridges_present:
-        for name in ("runtime_shadow", "local_authority_shadow_adapter",
-                     "local_authority_shadow_outbox"):
+        for name in ("runtime_shadow", "local_authority_shadow_adapter"):
             (package / f"control_plane/coordination/{name}.py").unlink()
         check = subprocess.run([command[0], "-S", "-c",
             "import importlib.util; assert importlib.util.find_spec("

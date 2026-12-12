@@ -1,7 +1,7 @@
 /** Missing-checkpoint commit. Index/source claims survive the requesting CLI;
  * the real provider fence lasts through the synchronous durable append. */
 import {createHash} from "node:crypto";
-import {closeSync, constants, fstatSync, fsyncSync, lstatSync, openSync, readFileSync, realpathSync, writeFileSync} from "node:fs";
+import {closeSync, constants, fstatSync, fsyncSync, lstatSync, openSync, readFileSync, readSync, realpathSync, writeFileSync} from "node:fs";
 import {basename, dirname, extname, isAbsolute, join, relative, resolve, sep} from "node:path";
 import type {JsonObject} from "../effect_program.ts";
 import {settlementIdentity, settlementIdentityPayload} from "../effect_program.ts";
@@ -33,13 +33,15 @@ function unknown(message: string): never {
   throw new EffectRuntimeRequestError(`${message}; read back the original Turn before retrying`, "checkpoint_commit_unknown");
 }
 
+const CHECKPOINT_INDEX_STREAM_CHUNK_BYTES = 256 * 1024;
+
 function isExclusiveRegularFile(stats: { isFile(): boolean; nlink: number }): boolean {
   // lstat().isFile() is true for a hard link, and realpath stays on the
   // in-directory name. nlink === 1 is the exclusive runs-directory entry.
   return stats.isFile() && stats.nlink === 1;
 }
 
-function readExclusiveHistory(path: string, label: string): Buffer {
+function openExclusiveHistory(path: string, label: string): { descriptor: number; size: number } {
   let linked: ReturnType<typeof lstatSync> | null = null;
   try { linked = lstatSync(path); }
   catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
@@ -62,32 +64,145 @@ function readExclusiveHistory(path: string, label: string): Buffer {
       linked && (linked.dev !== 0 || linked.ino !== 0) &&
       (opened.dev !== linked.dev || opened.ino !== linked.ino)
     ) unknown(`${label} changed before it was read`);
-    return readFileSync(descriptor);
-  } finally { closeSync(descriptor); }
+    return {descriptor, size: opened.size};
+  } catch (error) {
+    closeSync(descriptor);
+    throw error;
+  }
 }
 
-function indexBytes(path: string): Buffer {
-  const bytes = readExclusiveHistory(path, "checkpoint index");
-  // The ordinary history reader tolerates damaged rows. A commit cannot infer
-  // absence from that reader or append behind a torn (even JSON-valid) tail.
-  if (bytes.length && bytes[bytes.length - 1] !== 10) unknown("checkpoint index has an incomplete tail");
+function hashExclusiveHistory(path: string, label: string): {
+  digestHex: string;
+  byteLength: number;
+  endsWithNewline: boolean;
+} {
+  const {descriptor} = openExclusiveHistory(path, label);
+  const hasher = createHash("sha256");
+  const chunkBuf = Buffer.allocUnsafe(CHECKPOINT_INDEX_STREAM_CHUNK_BYTES);
+  let byteLength = 0;
+  let lastByte = -1;
+  try {
+    while (true) {
+      const bytesRead = readSync(descriptor, chunkBuf, 0, chunkBuf.length, null);
+      if (bytesRead === 0) break;
+      const slice = chunkBuf.subarray(0, bytesRead);
+      hasher.update(slice);
+      byteLength += bytesRead;
+      lastByte = slice[bytesRead - 1] ?? lastByte;
+    }
+  } finally {
+    closeSync(descriptor);
+  }
+  return {
+    digestHex: hasher.digest("hex"),
+    byteLength,
+    endsWithNewline: lastByte === 0x0a,
+  };
+}
+
+interface CheckpointIndexScanResult {
+  digestHex: string;
+  byteLength: number;
+  matchedPrior: boolean;
+}
+
+function scanExclusiveCheckpointIndex(
+  path: string,
+  priorMatch?: { prior: JsonObject; priorDigest: string },
+): CheckpointIndexScanResult {
+  const {descriptor, size} = openExclusiveHistory(path, "checkpoint index");
+  const hasher = createHash("sha256");
+  const chunkBuf = Buffer.allocUnsafe(CHECKPOINT_INDEX_STREAM_CHUNK_BYTES);
   const checkpoints = new Map<string, string>();
-  for (const line of bytes.toString("utf8").split(/\r?\n/)) {
-    if (!line.trim()) continue;
+  let byteLength = 0;
+  let lastByte = -1;
+  let matchedPrior = false;
+  let pending: Buffer[] = [];
+
+  const processLine = (lineBuf: Buffer): void => {
+    const trimmedBuf =
+      lineBuf.length > 0 && lineBuf[lineBuf.length - 1] === 0x0d
+        ? lineBuf.subarray(0, lineBuf.length - 1)
+        : lineBuf;
+    if (trimmedBuf.length === 0) return;
+    const lineText = trimmedBuf.toString("utf8");
+    if (!lineText.trim()) return;
+    let row: JsonObject;
     try {
-      const row = requireJsonObject(JSON.parse(line), "run index row");
+      row = requireJsonObject(JSON.parse(lineText), "run index row");
       const checkpoint = jsonObject(row.vision_checkpoint);
       const effect = jsonObject(row.settlement_identity)?.effect_id;
       if (checkpoint?.satisfied === true && checkpoint.read_context && typeof effect === "string") {
         const version = canonicalAuthoritySha256({checkpoint, recovery: row.refresh_recovery,
           json_path: row.json_path, markdown_path: row.markdown_path});
-        if (checkpoints.has(effect) && checkpoints.get(effect) !== version) unknown("checkpoint index has conflicting decisions");
+        if (checkpoints.has(effect) && checkpoints.get(effect) !== version) {
+          unknown("checkpoint index has conflicting decisions");
+        }
         checkpoints.set(effect, version);
       }
+    } catch (error) {
+      if (error instanceof EffectRuntimeRequestError) throw error;
+      unknown("checkpoint index is malformed");
     }
-    catch { unknown("checkpoint index is malformed"); }
+    if (
+      priorMatch !== undefined &&
+      !matchedPrior &&
+      row.json_path === priorMatch.prior.json_path &&
+      row.markdown_path === priorMatch.prior.markdown_path &&
+      canonicalAuthoritySha256(row) === priorMatch.priorDigest
+    ) {
+      matchedPrior = true;
+    }
+  };
+
+  try {
+    // The ordinary history reader tolerates damaged rows. A commit cannot infer
+    // absence from that reader or append behind a torn (even JSON-valid) tail.
+    if (size > 0) {
+      const tailByte = Buffer.allocUnsafe(1);
+      const tailRead = readSync(descriptor, tailByte, 0, 1, size - 1);
+      if (tailRead === 1 && tailByte[0] !== 0x0a) {
+        unknown("checkpoint index has an incomplete tail");
+      }
+    }
+    let position = 0;
+    while (true) {
+      const bytesRead = readSync(descriptor, chunkBuf, 0, chunkBuf.length, position);
+      if (bytesRead === 0) break;
+      position += bytesRead;
+      const slice = chunkBuf.subarray(0, bytesRead);
+      hasher.update(slice);
+      byteLength += bytesRead;
+      lastByte = slice[bytesRead - 1] ?? lastByte;
+      let cursor = 0;
+      while (cursor < bytesRead) {
+        const nl = slice.indexOf(0x0a, cursor);
+        if (nl === -1) {
+          pending.push(Buffer.from(slice.subarray(cursor)));
+          break;
+        }
+        const segment = slice.subarray(cursor, nl);
+        if (pending.length === 0) {
+          processLine(segment);
+        } else {
+          if (segment.length > 0) pending.push(Buffer.from(segment));
+          processLine(Buffer.concat(pending));
+          pending = [];
+        }
+        cursor = nl + 1;
+      }
+    }
+    if (byteLength > 0 && lastByte !== 0x0a) {
+      unknown("checkpoint index has an incomplete tail");
+    }
+    if (pending.length > 0) {
+      processLine(pending.length === 1 ? pending[0]! : Buffer.concat(pending));
+      pending = [];
+    }
+  } finally {
+    closeSync(descriptor);
   }
-  return bytes;
+  return {digestHex: hasher.digest("hex"), byteLength, matchedPrior};
 }
 
 function committedArtifacts(prior: JsonObject, runsDir: string, goalId: string): JsonObject {
@@ -116,9 +231,9 @@ export function inspectCheckpointReplay(value: unknown): JsonObject {
   const prior = requireJsonObject(request.prior, "checkpoint prior");
   const goal = goalPathSegment(request.goal_id);
   const runsDir = join(root, "goals", goal, "runs");
-  const rows = indexBytes(join(runsDir, "index.jsonl")).toString("utf8").split(/\r?\n/).filter(line => line.trim());
   const priorDigest = canonicalAuthoritySha256(prior);
-  if (!rows.some(line => canonicalAuthoritySha256(JSON.parse(line)) === priorDigest)) {
+  const scan = scanExclusiveCheckpointIndex(join(runsDir, "index.jsonl"), {prior, priorDigest});
+  if (!scan.matchedPrior) {
     unknown("checkpoint replay is not an indexed record");
   }
   return committedArtifacts(prior, runsDir, goal);
@@ -203,8 +318,9 @@ export async function commitCheckpoint(value: unknown): Promise<JsonObject> {
   const receiptPath = join(root, "goals", identity.goal_id, "checkpoint-contexts",
     `${createHash("sha256").update(identity.effect_id).digest("hex")}.json`);
 
+  let validatedIndexDigest: string | null = null;
   async function admission(): Promise<JsonObject> {
-    indexBytes(indexPath);
+    validatedIndexDigest = scanExclusiveCheckpointIndex(indexPath).digestHex;
     const value = {schema_version: QUOTA_SETTLEMENT_READBACK_REQUEST_SCHEMA,
       runtime_root: root, goal_id: identity.goal_id, agent_id: identity.agent_id, todo_id: identity.todo_id,
       replan_obligation_id: identity.replan_obligation_id, turn_instance_id: identity.turn_instance_id,
@@ -324,8 +440,18 @@ export async function commitCheckpoint(value: unknown): Promise<JsonObject> {
     const expectedState = requireNonEmptyString(request.state_sha256, "state digest");
     return await withCheckpointAuthority(root, identity.goal_id, facts, current => {
       // No await from final head read through append, including for SQLite.
-      if (digest(indexBytes(indexPath)) !== expectedIndex || digest(readFileSync(statePath)) !== expectedState) {
+      const head = hashExclusiveHistory(indexPath, "checkpoint index");
+      if (head.byteLength > 0 && !head.endsWithNewline) {
+        unknown("checkpoint index has an incomplete tail");
+      }
+      if (head.digestHex !== expectedIndex || digest(readFileSync(statePath)) !== expectedState) {
         unknown("checkpoint sources changed during lock handoff");
+      }
+      if (head.digestHex !== validatedIndexDigest) {
+        const rescan = scanExclusiveCheckpointIndex(indexPath);
+        if (rescan.digestHex !== expectedIndex) {
+          unknown("checkpoint sources changed during lock handoff");
+        }
       }
       let receipt: unknown = null;
       try { receipt = JSON.parse(readFileSync(receiptPath, "utf8")); }

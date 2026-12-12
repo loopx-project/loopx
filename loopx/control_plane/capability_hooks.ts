@@ -221,6 +221,7 @@ const TURN_START_STATUSES = new Set([
   "not_applicable",
   "observed",
   "empty",
+  "deferred",
   "partial",
   "unavailable",
   "failed",
@@ -611,6 +612,16 @@ export function validateTurnStartHookInvocation(input: {
     result.agent_read_required
   )) {
     throw new Error("empty turn-start hook result is inconsistent");
+  }
+  if (status === "deferred" && (
+    observationCount !== 0 ||
+    errorCode !== null ||
+    !result.agent_read_required ||
+    result.external_reads_performed ||
+    result.external_writes_performed ||
+    result.local_private_state_mutated
+  )) {
+    throw new Error("deferred turn-start hook requires a read without prior observations or effects");
   }
   if (status === "not_applicable" && (
     observationCount !== 0 ||

@@ -427,6 +427,7 @@ def test_default_install_migrates_stale_managed_kiro_mcp_and_preserves_other_ent
     codex_home = str(tmp_path / "codex")
     claude_home = str(tmp_path / "claude")
     opencode_home = str(tmp_path / "opencode")
+    agy_home = str(tmp_path / "agy")
     kiro_home_arg = str(kiro_home)
 
     preview = install_slash_commands(
@@ -434,9 +435,15 @@ def test_default_install_migrates_stale_managed_kiro_mcp_and_preserves_other_ent
         codex_home=codex_home,
         claude_home=claude_home,
         opencode_home=opencode_home,
+        agy_home=agy_home,
         kiro_home=kiro_home_arg,
     )
-    assert preview["effective_surfaces"] == ["codex", "claude-code", "opencode"]
+    assert preview["effective_surfaces"] == [
+        "codex",
+        "claude-code",
+        "opencode",
+        "antigravity-app",
+    ]
     assert provision_calls == 0
     assert _mcp_row(preview)["status"] == "would_write"
     assert json.loads(config.read_text(encoding="utf-8"))["mcpServers"]["loopx"] == stale_entry
@@ -451,6 +458,7 @@ def test_default_install_migrates_stale_managed_kiro_mcp_and_preserves_other_ent
         codex_home=codex_home,
         claude_home=claude_home,
         opencode_home=opencode_home,
+        agy_home=agy_home,
         kiro_home=kiro_home_arg,
     )
     assert provision_calls == 1
@@ -491,6 +499,7 @@ def test_default_install_migrates_stale_managed_kiro_mcp_and_preserves_other_ent
         codex_home=codex_home,
         claude_home=claude_home,
         opencode_home=opencode_home,
+        agy_home=agy_home,
         kiro_home=kiro_home_arg,
     )
     assert provision_calls == 1
@@ -506,6 +515,7 @@ def test_default_install_migrates_stale_managed_kiro_mcp_and_preserves_other_ent
         codex_home=codex_home,
         claude_home=claude_home,
         opencode_home=opencode_home,
+        agy_home=agy_home,
         kiro_home=kiro_home_arg,
     )
     default_uninstall_rows = cast(list[dict[str, object]], default_uninstall["installed"])
@@ -574,6 +584,7 @@ def test_default_install_leaves_unverified_or_user_owned_kiro_mcp_untouched(
         codex_home=str(tmp_path / "codex"),
         claude_home=str(tmp_path / "claude"),
         opencode_home=str(tmp_path / "opencode"),
+        agy_home=str(tmp_path / "agy"),
         kiro_home=str(kiro_home),
     )
     assert payload["ok"] is True
@@ -688,7 +699,12 @@ def test_real_cli_handles_non_utf8_kiro_sidecar_and_selective_codex_cleanly(
     assert default_all.returncode == 0, default_all.stderr
     default_payload = json.loads(default_all.stdout)
     assert default_payload["ok"] is True
-    assert default_payload["effective_surfaces"] == ["codex", "claude-code", "opencode"]
+    assert default_payload["effective_surfaces"] == [
+        "codex",
+        "claude-code",
+        "opencode",
+        "antigravity-app",
+    ]
     assert default_payload["summary"]["kiro_cli_mcp_path"] is None
     assert all(row["surface"] != "kiro-cli" for row in default_payload["installed"])
     assert config.read_bytes() == config_bytes

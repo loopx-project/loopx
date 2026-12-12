@@ -175,6 +175,15 @@ test("canonical diagnostics keep metadata and non-terminal user rules without re
   assert.deepEqual(codes([agent({blocks_agent: "agent-a"})]), ["agent_todo_blocks_agent_invalid"]);
   assert.deepEqual(codes([agent({claimed_by: "agent-a", excluded_agents: ["agent-a"]})]), ["todo_claimed_by_excluded_agent"]);
   assert.deepEqual(codes([agent({excluded_agents: ["agent-other"]})]), ["todo_excludes_unregistered_agent"]);
+  const mixed = agent({claimed_by: "agent-a", excluded_agents: ["agent-a", "retired-agent"]});
+  const mixedBefore = structuredClone(mixed);
+  assert.deepEqual((evaluate([mixed]).diagnostics as JsonObject[]).map(row => [row.code, row.severity]), [
+    ["todo_claimed_by_excluded_agent", "error"],
+    ["todo_excludes_unregistered_agent", "warning"],
+  ]);
+  assert.deepEqual((evaluate([mixed], ["agent-a", "retired-agent"]).diagnostics as JsonObject[])
+    .map(row => row.code), ["todo_claimed_by_excluded_agent"]);
+  assert.deepEqual(mixed, mixedBefore);
   assert.deepEqual(codes([agent({removed_continuation_policy: "review_handoff"})]), ["agent_todo_removed_continuation_policy"]);
   assert.deepEqual(codes([agent({excluded_agents: ["!"]})]), ["todo_excluded_agents_invalid"]);
   assert.deepEqual(codes([agent({status: "bogus"})]), ["todo_status_invalid"]);

@@ -212,12 +212,38 @@ def _emit_scheduler_observation_result(
         heartbeat_turn_id=heartbeat_turn_id,
         started_at=usage_quota_started,
     )
-    succeeded = payload.get("ok") is True
-    print_payload(
-        project_scheduler_observation(payload),
-        args.format,
-        _quota_renderer(args, failure=not succeeded),
-    )
+    view = project_scheduler_observation(payload)
+    origin_turn_id = getattr(args, "settled_replan_turn_id", None)
+    if origin_turn_id is not None and context is not None and view.get("ok") is True:
+        from ..control_plane.quota.settlement import (
+            read_heartbeat_settlement,
+            settled_codex_replan_identity,
+        )
+
+        goal_ref = view.get("goal_ref")
+        readback = read_heartbeat_settlement(
+            context.runtime_root,
+            goal_id=args.goal_id,
+            agent_id=args.agent_id,
+            todo_id=None,
+            turn_instance_id=origin_turn_id,
+            resolve_original_binding=True,
+            registry_path=registry_path,
+            goal_ref=goal_ref if isinstance(goal_ref, Mapping) else None,
+        )
+        identity = settled_codex_replan_identity(readback)
+        if identity is None:
+            view = {
+                "ok": False,
+                "reason": "scheduler handoff requires the original blocked Codex App replan closeout",
+            }
+        else:
+            view["scheduler_handoff"] = {
+                "original_settlement_identity": identity.as_dict(),
+                "read_only": True,
+            }
+    succeeded = view.get("ok") is True
+    print_payload(view, args.format, _quota_renderer(args, failure=not succeeded))
     return 0 if succeeded else 1
 
 

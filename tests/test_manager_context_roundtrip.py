@@ -1325,13 +1325,16 @@ def test_return_commit_refreshes_session_hint_without_rewriting_original_message
     assert len(sent) == 1
 
 
-def test_result_update_does_not_overtake_unknown_external_delivery(flow):
+def test_result_update_does_not_overtake_unknown_external_delivery(flow, capsys):
+    from loopx.cli import main
+
     root, registry, store, create = flow
     session, _, receipt = create(True)
     rid = receipt["request_id"]
     acknowledge(root, "research", "worker", rid, "adopt", "Accepted")
     report(root, "research", "worker", rid, "conclusion", "Waiting for review.")
-    report(root, "research", "worker", rid, "conclusion", "Review complete.", update_id="reviewed")
+    first_update = report(root, "research", "worker", rid, "conclusion", "Review complete.", update_id="reviewed")
+    report(root, "research", "worker", rid, "conclusion", "Follow-up verified.", update_id="verified")
     calls = []
 
     def unknown(route, source_session, source_turn, text):
@@ -1342,12 +1345,32 @@ def test_result_update_does_not_overtake_unknown_external_delivery(flow):
     drain(root, registry, ChatSessionStore(root), unknown, now=datetime.now(timezone.utc) + timedelta(days=2))
     assert len(calls) == 1
     statuses = reply_status(root, receipt)
-    assert [r["status"] for r in statuses] == ["explicit_unverified", "queued"]
+    assert [r["status"] for r in statuses] == ["explicit_unverified", "queued", "queued"]
     assert statuses[0]["error"] == "provider_locator_unavailable"
     assert statuses[0]["delivered_at"] is None
     messages = [m for m in store.messages(session["session_id"]) if m.get("origin") == "manager_followup"]
     assert len(messages) == 1
     assert messages[0]["text"] == f"Waiting for review.\n\n协作回复 · worker · 委托 {rid[:8]}"
+
+    command = ["--registry", str(registry), "--runtime-root", str(root), "--format", "json",
+        "manager-inbox", "reconciliation", "--goal-id", "research", "--agent-id", "worker",
+        "--request-id", rid, "--limit", "1"]
+    assert main(command) == 0
+    reconciliation = json.loads(capsys.readouterr().out)
+    assert reconciliation["open_count"] == 1
+    [blocking_return] = reconciliation["rows"]
+    assert blocking_return["result_key"] == "conclusion"
+    assert blocking_return["mode"] == "manual"
+    assert blocking_return["reason"] == "provider_locator_unavailable"
+    assert blocking_return["blocked_update_count"] == 2
+    assert reply_status(root, receipt) == statuses and len(calls) == 1
+
+    # A later update cannot be attributed through a missing publication.
+    (_root(root) / "replies" / rid / f"{first_update['result_key']}.json").unlink()
+    assert main(command) == 0
+    [blocking_return] = json.loads(capsys.readouterr().out)["rows"]
+    assert blocking_return["result_key"] == "conclusion"
+    assert "blocked_update_count" not in blocking_return
 
 
 def test_external_failure_retries_same_reply_after_restart_without_duplicate_transcript(

@@ -373,6 +373,30 @@ def test_stateless_planning_cli_commands_end_to_end(tmp_path: Path) -> None:
     assert plan_out["ok"] is True
     assert plan_out["candidate_routes"][0]["recommended_disposition"] == "probe_then_decide"
     assert plan_out["candidate_routes"][0]["total_expected_tokens"] is None
+
+    probe_only = json.loads(plan_doc.read_text(encoding="utf-8"))
+    probe_only["baseline_route"].update(expected_tokens=85)
+    probe_only["confirmation"]["eval_tokens"] = 5
+    probe_only["candidate_routes"][0].update(
+        kind="bounded_probe",
+        implementation_minutes=0,
+        expected_tokens=20,
+        requires_authoritative_eval=False,
+    )
+    probe_path = tmp_path / "probe_fallback_budget.json"
+    for token_budget, reversible in ((100, False), (110, True)):
+        probe_only["remaining_budget"]["token_budget"] = token_budget
+        probe_path.write_text(json.dumps(probe_only), encoding="utf-8")
+        plan_probe = json.loads(
+            invoke("explore", "budgeted-plan", "--document", str(probe_path), "--format", "json").stdout
+        )
+        assert plan_probe["baseline_route"]["total_expected_tokens"] == 90
+        probe = plan_probe["candidate_routes"][0]
+        assert probe["feasibility_status"] == "feasible"
+        assert probe["total_expected_tokens"] == 20
+        assert probe["reversible_probe_window_feasible"] is reversible
+        assert (probe["recommended_disposition"] == "probe_then_decide") is reversible
+
     limited = json.loads(plan_doc.read_text(encoding="utf-8"))
     limited["remaining_budget"]["token_budget"] = 100
     limited["baseline_route"]["expected_tokens"] = 150

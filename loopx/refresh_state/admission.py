@@ -13,6 +13,7 @@ from ..control_plane.goals.state_resolution import resolve_goal_state
 from ..control_plane.quota.heartbeat_receipt import (
     find_heartbeat_receipt,
     heartbeat_receipt_request_subject,
+    heartbeat_receipt_work_lane_obligation_id,
 )
 from ..control_plane.quota.refresh_external_delivery import refresh_recovery_payload
 from ..control_plane.quota.settlement import QuotaSettlementReadback, SettlementIdentity
@@ -27,7 +28,7 @@ from ..control_plane.work_items.recommendation_source_io import (
     load_recommendation_source_goal,
 )
 from ..control_plane.todos.resume_condition import TodoResumeRolloutEvents
-from ..control_plane.work_items.refresh_recommendation import RefreshPlanningSource
+from ..control_plane.work_items.recommendation_source_io import RefreshPlanningSource
 from ..file_lock import exclusive_file_lock
 from ..paths import resolve_runtime_root
 
@@ -123,6 +124,7 @@ def resolve_registry_and_request_work_id(
         goal_ref=goal_ref,
     )
     request_subject = heartbeat_receipt_request_subject(request_receipt)
+    work_lane_obligation_id = heartbeat_receipt_work_lane_obligation_id(request_receipt)
     request_work_id: str | None = None
     if request_subject is not None:
         request_work_id = SettlementIdentity(
@@ -131,6 +133,14 @@ def resolve_registry_and_request_work_id(
             todo_id=None,
             turn_instance_id=turn_instance_id,
             request_subject=request_subject,
+        ).binding_id
+    elif work_lane_obligation_id is not None:
+        request_work_id = SettlementIdentity(
+            goal_id=goal_id,
+            agent_id=agent_id,
+            todo_id=None,
+            turn_instance_id=turn_instance_id,
+            work_lane_obligation_id=work_lane_obligation_id,
         ).binding_id
     return registry, runtime_root, request_work_id
 

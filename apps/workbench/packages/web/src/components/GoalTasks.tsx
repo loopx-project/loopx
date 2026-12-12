@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, type ReactNode } from 'react';
+import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { formatDateTime, t } from '../i18n';
 import {
   createGoalTodoOneClick,
@@ -29,7 +29,17 @@ import {
 import { failureLabel, loopxFailureOf, type LoopxStatusFailure } from '../loopx/status';
 import { Popover } from './Popover';
 import { IconCheck, IconChevron } from './icons';
-import { GoalTodoInspector, localizeTodoMutationError } from './GoalTodoInspector';
+import {
+  formatMonitorRunFailure,
+  formatMonitorRunReceipt,
+  GoalTodoInspector,
+  localizeTodoMutationError,
+  type SharedMonitorRunFailure,
+  type SharedMonitorRunOutcome,
+  type SharedMonitorRunProps,
+  type SharedMonitorRunReceipt,
+  type SharedMonitorRunSource,
+} from './GoalTodoInspector';
 import { GoalDeliveryWorkMap } from './GoalDeliveryWorkMap';
 
 const REFRESH_MS = 15000;
@@ -37,7 +47,16 @@ const PRIORITIES = ['', 'P0', 'P1', 'P2', 'P3', 'P4'] as const;
 
 type DisplayMode = 'list' | 'map';
 
+const cardActionKey = (goalId: string, todoId: string) => `${goalId}:${todoId}`;
+
+interface InFlightCardMutation {
+  token: number;
+  kind: TodoMutationKind;
+}
+
 interface CardMutationState {
+  goalId: string;
+  cardKey: string;
   taskKey: string;
   task: Task;
   kind: TodoMutationKind;
@@ -45,6 +64,7 @@ interface CardMutationState {
   agentId: string;
   note: string;
   resumeWhen: string;
+  requestToken?: number;
   busy: boolean;
   error: string | null;
   gate: TodoActionGate | null;
@@ -409,9 +429,13 @@ function TaskCard({
   task,
   expanded,
   readOnly,
+  allowMonitorRunNow,
   availableAgents,
   knownTaskIds,
   activeMutation,
+  inFlightMutation,
+  runReceipt,
+  runFailure,
   onToggle,
   onInspect,
   onStartMutation,
@@ -423,9 +447,13 @@ function TaskCard({
   task: Task;
   expanded: boolean;
   readOnly: boolean;
+  allowMonitorRunNow: boolean;
   availableAgents: string[];
   knownTaskIds: string[];
   activeMutation: CardMutationState | null;
+  inFlightMutation?: InFlightCardMutation | null;
+  runReceipt?: string | null;
+  runFailure?: string | null;
   onToggle: () => void;
   onInspect: () => void;
   onStartMutation: (task: Task, kind: TodoMutationKind, decision?: GateDecisionOutcome) => void;
@@ -437,6 +465,12 @@ function TaskCard({
   const reason = task.state === 'blocked' ? task.blockedReason : task.state === 'deferred' ? task.resumeWhen : null;
   const taskKey = `${task.role}:${task.id}`;
   const editingHere = activeMutation && activeMutation.taskKey === taskKey ? activeMutation : null;
+  const isOpenMonitor = task.role === 'agent' && task.taskClass === 'continuous_monitor' && task.state === 'open';
+  const canRunMonitorNow = (!readOnly || allowMonitorRunNow) && isOpenMonitor;
+  const isRunningNow = inFlightMutation?.kind === 'run_now';
+  const isCardBusy = Boolean(inFlightMutation);
+  const isEditorBusy = Boolean(editingHere?.busy || isCardBusy);
+  const showInlineEditor = Boolean(editingHere && !(editingHere.kind === 'run_now' && isRunningNow && Boolean(task.owner)));
 
   return <div className={`goal-task is-${task.state}${expanded ? ' is-expanded' : ''}`} data-task-id={task.id} data-role={task.role}>
     <button type="button" className="goal-task-main" aria-expanded={expanded} onClick={onToggle}>
@@ -455,6 +489,17 @@ function TaskCard({
     </button>
 
     <div className="goal-task-actions" data-slot="task-actions">
+      {canRunMonitorNow ? (
+        <button
+          type="button"
+          className="goal-task-btn is-primary"
+          data-monitor-run-now={task.id}
+          disabled={isCardBusy}
+          onClick={() => onStartMutation(task, 'run_now')}
+        >
+          {isRunningNow ? t('loopx.stewardMonitors.triggering') : t('loopx.monitors.runNow')}
+        </button>
+      ) : null}
       <button type="button" className="goal-task-btn" onClick={onInspect}>{t('loopx.tasks.action.inspect')}</button>
       {!readOnly && task.role === 'agent' && task.state !== 'done' ? (
         <>
@@ -490,16 +535,24 @@ function TaskCard({
         )
       ) : null}
       {!readOnly && task.state === 'done' && !task.archived ? (
-        <button type="button" className="goal-task-btn" onClick={() => onStartMutation(task, 'archive')}>{t('loopx.tasks.action.archive')}</button>
+        <button type="button" className="goal-task-btn" disabled={isCardBusy} onClick={() => onStartMutation(task, 'archive')}>{t('loopx.tasks.action.archive')}</button>
       ) : null}
       {renderActions ? renderActions(task) : null}
     </div>
 
-    {editingHere ? (
+    {runReceipt && !showInlineEditor ? (
+      <p className="goal-task-run-receipt" role="status" data-monitor-run-receipt={task.id}>{runReceipt}</p>
+    ) : null}
+
+    {runFailure && !showInlineEditor ? (
+      <p className="goal-failure" role="alert" data-monitor-run-error={task.id}>{runFailure}</p>
+    ) : null}
+
+    {showInlineEditor && editingHere ? (
       <div className="goal-task-inline-confirm" data-card-mutation={editingHere.kind} data-card-decision={editingHere.decision ?? undefined}>
-        {(editingHere.kind === 'claim' || (task.role === 'user' && editingHere.kind !== 'archive')) ? (
+        {(editingHere.kind === 'claim' || (editingHere.kind === 'run_now' && !task.owner) || (task.role === 'user' && editingHere.kind !== 'archive')) ? (
           <label className="goal-task-field">
-            <span>{editingHere.kind === 'claim' ? t('loopx.tasks.owner') : t('loopx.tasks.field.actorLabel')}</span>
+            <span>{editingHere.kind === 'claim' || editingHere.kind === 'run_now' ? t('loopx.tasks.owner') : t('loopx.tasks.field.actorLabel')}</span>
             <input
               type="text"
               value={editingHere.agentId}
@@ -543,16 +596,25 @@ function TaskCard({
 
         {editingHere.gate ? (
           <div role="alert" className="goal-task-gate" data-gate-kind={editingHere.gate.kind ?? 'protected_action'}>
-            {editingHere.gate.summary ? <p><strong>{editingHere.gate.summary}</strong></p> : null}
-            {editingHere.gate.nextAction ? <p className="goal-task-gate-next">{editingHere.gate.nextAction}</p> : null}
+            {editingHere.gate.kind === 'monitor_carrier_busy' ? (
+              <>
+                <p><strong>{t('loopx.stewardMonitors.carrierBusy')}</strong></p>
+                {editingHere.gate.summary ? <p className="goal-task-gate-next">{editingHere.gate.summary}</p> : null}
+              </>
+            ) : (
+              <>
+                {editingHere.gate.summary ? <p><strong>{editingHere.gate.summary}</strong></p> : null}
+                {editingHere.gate.nextAction ? <p className="goal-task-gate-next">{editingHere.gate.nextAction}</p> : null}
+              </>
+            )}
           </div>
         ) : editingHere.error ? <p role="alert" className="goal-failure">{editingHere.error}</p> : null}
 
         <div className="goal-task-action-row">
-          <button type="button" className="goal-task-btn is-primary" disabled={editingHere.busy} onClick={onSubmitMutation}>
-            {editingHere.busy ? t('common.loading') : t('loopx.tasks.preview.confirm')}
+          <button type="button" className="goal-task-btn is-primary" disabled={isEditorBusy} onClick={onSubmitMutation}>
+            {isEditorBusy ? t('common.loading') : (editingHere.kind === 'run_now' ? t('loopx.monitors.runNow') : t('loopx.tasks.preview.confirm'))}
           </button>
-          <button type="button" className="goal-task-btn" disabled={editingHere.busy} onClick={onCancelMutation}>
+          <button type="button" className="goal-task-btn" disabled={isEditorBusy} onClick={onCancelMutation}>
             {t('common.cancel')}
           </button>
         </div>
@@ -573,15 +635,20 @@ function TaskCard({
 }
 
 function Lane({
+  goalId,
   label,
   tone,
   tasks,
   hidden,
   expanded,
   readOnly,
+  allowMonitorRunNow,
   availableAgents,
   knownTaskIds,
   activeMutation,
+  inFlightByCard,
+  runReceipts,
+  runFailures,
   onToggle,
   onInspect,
   onStartMutation,
@@ -592,15 +659,20 @@ function Lane({
   empty,
   footer,
 }: {
+  goalId: string;
   label: string;
   tone: 'attention' | 'progress' | 'done';
   tasks: Task[];
   hidden: number;
   expanded: string | null;
   readOnly: boolean;
+  allowMonitorRunNow: boolean;
   availableAgents: string[];
   knownTaskIds: string[];
   activeMutation: CardMutationState | null;
+  inFlightByCard?: Record<string, InFlightCardMutation>;
+  runReceipts?: Record<string, SharedMonitorRunReceipt>;
+  runFailures?: Record<string, SharedMonitorRunFailure>;
   onToggle: (id: string) => void;
   onInspect: (task: Task) => void;
   onStartMutation: (task: Task, kind: TodoMutationKind, decision?: GateDecisionOutcome) => void;
@@ -612,24 +684,32 @@ function Lane({
   footer?: ReactNode;
 }) {
   const body = <>
-    {tasks.map(task => (
-      <TaskCard
-        key={`${task.role}:${task.id}`}
-        task={task}
-        expanded={expanded === task.id}
-        readOnly={readOnly}
-        availableAgents={availableAgents}
-        knownTaskIds={knownTaskIds}
-        activeMutation={activeMutation}
-        onToggle={() => onToggle(task.id)}
-        onInspect={() => onInspect(task)}
-        onStartMutation={onStartMutation}
-        onUpdateMutation={onUpdateMutation}
-        onSubmitMutation={onSubmitMutation}
-        onCancelMutation={onCancelMutation}
-        renderActions={renderActions}
-      />
-    ))}
+    {tasks.map(task => {
+      const cardKey = cardActionKey(goalId, task.id);
+      const failure = runFailures?.[cardKey];
+      return (
+        <TaskCard
+          key={`${task.role}:${task.id}`}
+          task={task}
+          expanded={expanded === task.id}
+          readOnly={readOnly}
+          allowMonitorRunNow={allowMonitorRunNow}
+          availableAgents={availableAgents}
+          knownTaskIds={knownTaskIds}
+          activeMutation={activeMutation}
+          inFlightMutation={inFlightByCard?.[cardKey]}
+          runReceipt={runReceipts?.[cardKey]?.message}
+          runFailure={failure ? formatMonitorRunFailure(failure) : null}
+          onToggle={() => onToggle(task.id)}
+          onInspect={() => onInspect(task)}
+          onStartMutation={onStartMutation}
+          onUpdateMutation={onUpdateMutation}
+          onSubmitMutation={onSubmitMutation}
+          onCancelMutation={onCancelMutation}
+          renderActions={renderActions}
+        />
+      );
+    })}
     {!tasks.length ? <p className="goal-task-empty">{empty}</p> : null}
     {hidden > 0 ? <p className="goal-task-more" role="status">{t('loopx.tasks.more', hidden)}</p> : null}
     {footer}
@@ -685,6 +765,26 @@ export function GoalTasks({ token, goalId, refreshKey = 0, readOnly = false, all
   const [createOpen, setCreateOpen] = useState(false);
   const [inspected, setInspected] = useState<{ todoId: string; role?: TaskRole } | null>(null);
   const [cardMutation, setCardMutation] = useState<CardMutationState | null>(null);
+  const [inFlightByCard, setInFlightByCard] = useState<Record<string, InFlightCardMutation>>({});
+  const [runReceipts, setRunReceipts] = useState<Record<string, SharedMonitorRunReceipt>>({});
+  const [runFailures, setRunFailures] = useState<Record<string, SharedMonitorRunFailure>>({});
+  const inFlightRef = useRef<Map<string, number>>(new Map());
+  const requestSeqRef = useRef(0);
+  const runOutcomeSeqRef = useRef(0);
+  const activeGoalIdRef = useRef(goalId);
+  const mountedRef = useRef(true);
+  const mountAbortRef = useRef<AbortController | null>(null);
+  activeGoalIdRef.current = goalId;
+
+  useEffect(() => {
+    mountedRef.current = true;
+    const controller = new AbortController();
+    mountAbortRef.current = controller;
+    return () => {
+      mountedRef.current = false;
+      controller.abort();
+    };
+  }, []);
 
   useEffect(() => {
     setBrowse(b => ({ ...b, query: '', filter: 'all', owner: 'all' }));
@@ -692,6 +792,8 @@ export function GoalTasks({ token, goalId, refreshKey = 0, readOnly = false, all
     setCreateOpen(false);
     setInspected(null);
     setCardMutation(null);
+    setRunReceipts({});
+    setRunFailures({});
     setMode('list');
   }, [goalId]);
 
@@ -699,13 +801,14 @@ export function GoalTasks({ token, goalId, refreshKey = 0, readOnly = false, all
     setBrowse(b => ({ ...b, ...patch }));
   };
   const lanes = useMemo(() => data ? laneTasks(data, browse) : null, [data, browse]);
+  const allMonitors = useMemo(() => (data ? monitorTasks(data) : []), [data]);
   const monitors = useMemo(
-    () => (data && (browse.filter === 'all' || browse.filter === 'open')
-      ? monitorTasks(data).filter(task =>
+    () => (data && (browse.filter === 'all' || browse.filter === 'open' || browse.filter === 'monitors')
+      ? allMonitors.filter(task =>
           (browse.owner === 'all' || (task.owner ?? '') === browse.owner) &&
           (!browse.query.trim() || task.title.toLocaleLowerCase().includes(browse.query.trim().toLocaleLowerCase()) || task.id.toLocaleLowerCase().includes(browse.query.trim().toLocaleLowerCase())))
       : []),
-    [data, browse],
+    [data, allMonitors, browse],
   );
   const who = useMemo(() => data ? owners(data) : { ids: [], unassigned: false }, [data]);
   const actorAgents = useMemo(() => data ? knownAgents(data) : [], [data]);
@@ -723,14 +826,132 @@ export function GoalTasks({ token, goalId, refreshKey = 0, readOnly = false, all
 
   const noRegisteredAgents = data?.registeredAgents !== undefined && data.registeredAgents.length === 0;
 
-  const submitCardMutation = async (target: CardMutationState | null = cardMutation) => {
+  const clearMonitorOutcomeForCard = (cardKey: string) => {
+    setRunReceipts(prev => {
+      if (!(cardKey in prev)) return prev;
+      const next = { ...prev };
+      delete next[cardKey];
+      return next;
+    });
+    setRunFailures(prev => {
+      if (!(cardKey in prev)) return prev;
+      const next = { ...prev };
+      delete next[cardKey];
+      return next;
+    });
+  };
+
+  const executeSharedMonitorRunNow = async (params: {
+    requestGoalId: string;
+    todoId: string;
+    role: TaskRole;
+    taskClass: string | null;
+    agentId: string;
+    boundAgent?: string | null;
+    owner?: string | null;
+    source: SharedMonitorRunSource;
+    cardTarget?: CardMutationState;
+    directCard?: boolean;
+  }): Promise<SharedMonitorRunOutcome> => {
+    const { requestGoalId, todoId, role, taskClass, agentId, boundAgent, owner, source, cardTarget, directCard } = params;
+    const cardKey = cardActionKey(requestGoalId, todoId);
+    if (inFlightRef.current.has(cardKey)) return { status: 'ignored' };
+    const requestToken = ++requestSeqRef.current;
+    inFlightRef.current.set(cardKey, requestToken);
+    setInFlightByCard(prev => ({ ...prev, [cardKey]: { token: requestToken, kind: 'run_now' } }));
+    clearMonitorOutcomeForCard(cardKey);
+    if (source === 'card' && cardTarget && !directCard) {
+      setCardMutation({ ...cardTarget, requestToken, busy: true, error: null, gate: null });
+    } else {
+      setCardMutation(prev => (prev && prev.cardKey === cardKey ? null : prev));
+    }
+    const errorCtx = { availableAgents: actorAgents, boundAgent: boundAgent ?? null, owner: owner ?? null };
+    try {
+      const result = await executeTodoMutationOneClick(token, {
+        goalId: requestGoalId,
+        todoId,
+        role,
+        taskClass,
+        kind: 'run_now',
+        summary: `Run monitor ${todoId} now`,
+        agentId: agentId.trim() || undefined,
+      }, mountAbortRef.current?.signal);
+      if (!mountedRef.current || inFlightRef.current.get(cardKey) !== requestToken) return { status: 'ignored' };
+      if (activeGoalIdRef.current !== requestGoalId) return { status: 'ignored' };
+      const outcomeSeq = ++runOutcomeSeqRef.current;
+      if (result.stale) {
+        const error = t('loopx.tasks.mutation.stale');
+        setRunFailures(prev => ({ ...prev, [cardKey]: { seq: outcomeSeq, error, gate: null, source } }));
+        if (source === 'card' && cardTarget) {
+          setCardMutation({ ...cardTarget, requestToken, busy: false, error, gate: null });
+        }
+        return { status: 'stale', seq: outcomeSeq, error };
+      }
+      if (result.error || result.status === 'failed') {
+        const error = localizeTodoMutationError(result.error, errorCtx) ?? result.status;
+        setRunFailures(prev => ({ ...prev, [cardKey]: { seq: outcomeSeq, error, gate: null, source } }));
+        if (source === 'card' && cardTarget) {
+          setCardMutation({ ...cardTarget, requestToken, busy: false, error, gate: null });
+        }
+        return { status: 'failed', seq: outcomeSeq, error };
+      }
+      const message = formatMonitorRunReceipt(result);
+      setRunReceipts(prev => ({ ...prev, [cardKey]: { seq: outcomeSeq, message, source } }));
+      setCardMutation(prev => (
+        prev && prev.cardKey === cardKey && (prev.requestToken === undefined || prev.requestToken === requestToken)
+          ? null
+          : prev
+      ));
+      triggerReload();
+      return { status: 'applied', seq: outcomeSeq, message };
+    } catch (cause) {
+      if (!mountedRef.current || inFlightRef.current.get(cardKey) !== requestToken) return { status: 'ignored' };
+      if (activeGoalIdRef.current !== requestGoalId) return { status: 'ignored' };
+      if (cause instanceof TodoApiError && cause.code === 'action_cancelled') return { status: 'ignored' };
+      const outcomeSeq = ++runOutcomeSeqRef.current;
+      if (cause instanceof TodoApiError && cause.code === 'action_stale') {
+        const error = t('loopx.tasks.mutation.stale');
+        setRunFailures(prev => ({ ...prev, [cardKey]: { seq: outcomeSeq, error, gate: null, source } }));
+        if (source === 'card' && cardTarget) {
+          setCardMutation({ ...cardTarget, requestToken, busy: false, error, gate: null });
+        }
+        return { status: 'stale', seq: outcomeSeq, error };
+      }
+      const gate = cause instanceof TodoApiError ? cause.gate : null;
+      const raw = cause instanceof Error ? cause.message : String(cause);
+      const error = gate ? null : localizeTodoMutationError(raw, errorCtx);
+      setRunFailures(prev => ({ ...prev, [cardKey]: { seq: outcomeSeq, error, gate, source } }));
+      if (source === 'card' && cardTarget) {
+        setCardMutation({ ...cardTarget, requestToken, busy: false, error, gate });
+      }
+      return { status: 'error', seq: outcomeSeq, error, gate };
+    } finally {
+      if (inFlightRef.current.get(cardKey) === requestToken) {
+        inFlightRef.current.delete(cardKey);
+      }
+      if (mountedRef.current) {
+        setInFlightByCard(prev => {
+          if (prev[cardKey]?.token !== requestToken) return prev;
+          const next = { ...prev };
+          delete next[cardKey];
+          return next;
+        });
+      }
+    }
+  };
+
+  const submitCardMutation = async (
+    target: CardMutationState | null = cardMutation,
+    options?: { direct?: boolean },
+  ) => {
     if (!target) return;
-    const { task, kind, decision, agentId, note, resumeWhen } = target;
-    if (kind === 'claim' && noRegisteredAgents && !agentId.trim()) {
+    const { goalId: requestGoalId, cardKey, task, kind, decision, agentId, note, resumeWhen } = target;
+    if (inFlightRef.current.has(cardKey)) return;
+    if ((kind === 'claim' || kind === 'run_now') && noRegisteredAgents && !agentId.trim()) {
       setCardMutation({ ...target, busy: false, error: t('loopx.tasks.validation.noRegisteredAgents'), gate: null });
       return;
     }
-    if (kind === 'claim' && !agentId.trim()) {
+    if ((kind === 'claim' || kind === 'run_now') && !agentId.trim()) {
       setCardMutation({ ...target, busy: false, error: t('loopx.tasks.validation.ownerRequired'), gate: null });
       return;
     }
@@ -746,44 +967,93 @@ export function GoalTasks({ token, goalId, refreshKey = 0, readOnly = false, all
       setCardMutation({ ...target, busy: false, error: t('loopx.tasks.validation.resumeWhenRequired'), gate: null });
       return;
     }
-    setCardMutation({ ...target, busy: true, error: null, gate: null });
+    if (kind === 'run_now') {
+      await executeSharedMonitorRunNow({
+        requestGoalId,
+        todoId: task.id,
+        role: task.role,
+        taskClass: task.taskClass,
+        agentId,
+        boundAgent: task.boundAgent,
+        owner: task.owner,
+        source: 'card',
+        cardTarget: target,
+        directCard: options?.direct,
+      });
+      return;
+    }
+    const requestToken = ++requestSeqRef.current;
+    inFlightRef.current.set(cardKey, requestToken);
+    setInFlightByCard(prev => ({ ...prev, [cardKey]: { token: requestToken, kind } }));
+    if (options?.direct) {
+      setCardMutation(prev => (prev && prev.cardKey === cardKey ? null : prev));
+    } else {
+      setCardMutation({ ...target, requestToken, busy: true, error: null, gate: null });
+    }
     const errorCtx = { availableAgents: actorAgents, boundAgent: task.boundAgent, owner: task.owner };
     try {
       const result = await executeTodoMutationOneClick(token, {
-        goalId,
+        goalId: requestGoalId,
         todoId: task.id,
         role: task.role,
         taskClass: task.taskClass,
         kind,
         decision,
-        summary: kind === 'resolve' && decision ? `Resolve user task ${task.id}: ${decision}` : `Update task ${task.id}: ${kind}`,
+        summary: kind === 'resolve' && decision
+          ? `Resolve user task ${task.id}: ${decision}`
+          : `Update task ${task.id}: ${kind}`,
         agentId: agentId.trim() || undefined,
         note: note.trim() || undefined,
         resumeWhen: resumeWhen.trim() || undefined,
-      });
+      }, mountAbortRef.current?.signal);
+      if (!mountedRef.current || inFlightRef.current.get(cardKey) !== requestToken) return;
+      if (activeGoalIdRef.current !== requestGoalId) return;
       if (result.stale) {
-        setCardMutation({ ...target, busy: false, error: t('loopx.tasks.mutation.stale'), gate: null });
+        setCardMutation({ ...target, requestToken, busy: false, error: t('loopx.tasks.mutation.stale'), gate: null });
         return;
       }
       if (result.error || result.status === 'failed') {
-        setCardMutation({ ...target, busy: false, error: localizeTodoMutationError(result.error, errorCtx) ?? result.status, gate: null });
+        setCardMutation({ ...target, requestToken, busy: false, error: localizeTodoMutationError(result.error, errorCtx) ?? result.status, gate: null });
         return;
       }
-      setCardMutation(null);
+      setCardMutation(prev => (
+        prev && prev.cardKey === cardKey && (prev.requestToken === undefined || prev.requestToken === requestToken)
+          ? null
+          : prev
+      ));
       triggerReload();
     } catch (cause) {
+      if (!mountedRef.current || inFlightRef.current.get(cardKey) !== requestToken) return;
+      if (activeGoalIdRef.current !== requestGoalId) return;
+      if (cause instanceof TodoApiError && cause.code === 'action_cancelled') return;
       if (cause instanceof TodoApiError && cause.code === 'action_stale') {
-        setCardMutation({ ...target, busy: false, error: t('loopx.tasks.mutation.stale'), gate: null });
+        setCardMutation({ ...target, requestToken, busy: false, error: t('loopx.tasks.mutation.stale'), gate: null });
         return;
       }
       const gate = cause instanceof TodoApiError ? cause.gate : null;
       const raw = cause instanceof Error ? cause.message : String(cause);
-      setCardMutation({ ...target, busy: false, error: gate ? null : localizeTodoMutationError(raw, errorCtx), gate });
+      setCardMutation({ ...target, requestToken, busy: false, error: gate ? null : localizeTodoMutationError(raw, errorCtx), gate });
+    } finally {
+      if (inFlightRef.current.get(cardKey) === requestToken) {
+        inFlightRef.current.delete(cardKey);
+      }
+      if (mountedRef.current) {
+        setInFlightByCard(prev => {
+          if (prev[cardKey]?.token !== requestToken) return prev;
+          const next = { ...prev };
+          delete next[cardKey];
+          return next;
+        });
+      }
     }
   };
 
   const startCardMutation = (task: Task, kind: TodoMutationKind, decision?: GateDecisionOutcome) => {
+    const cardKey = cardActionKey(goalId, task.id);
+    if (inFlightRef.current.has(cardKey)) return;
     const next: CardMutationState = {
+      goalId,
+      cardKey,
       taskKey: `${task.role}:${task.id}`,
       task,
       kind,
@@ -795,8 +1065,8 @@ export function GoalTasks({ token, goalId, refreshKey = 0, readOnly = false, all
       error: null,
       gate: null,
     };
-    if (kind === 'archive') {
-      void submitCardMutation(next);
+    if (kind === 'archive' || (kind === 'run_now' && Boolean(task.owner))) {
+      void submitCardMutation(next, { direct: true });
       return;
     }
     setCardMutation(next);
@@ -806,9 +1076,13 @@ export function GoalTasks({ token, goalId, refreshKey = 0, readOnly = false, all
   if (!data || !lanes) return <p role="alert" className="goal-failure">{failureLabel(failure)}</p>;
 
   const showUser = browse.filter === 'all' || browse.filter === 'needsYou';
-  const showTodo = browse.filter !== 'needsYou' && browse.filter !== 'done';
+  const showTodo = browse.filter !== 'needsYou' && browse.filter !== 'done' && browse.filter !== 'monitors';
+  const showMonitors = monitors.length > 0 || browse.filter === 'monitors';
   const showDone = browse.filter === 'all' || browse.filter === 'done';
-  const total = lanes.needsYou.length + lanes.todo.length + lanes.done.length;
+  const visibleFilters = allMonitors.length > 0 || browse.filter === 'monitors'
+    ? TASK_FILTERS
+    : TASK_FILTERS.filter(filter => filter !== 'monitors');
+  const total = lanes.needsYou.length + lanes.todo.length + monitors.length + lanes.done.length;
   const hiddenDone = more(data.agent, 'done') + more(data.user, 'done');
   const ownerOptions = [
     { id: 'all', label: t('loopx.tasks.allOwners', who.ids.length) },
@@ -867,7 +1141,7 @@ export function GoalTasks({ token, goalId, refreshKey = 0, readOnly = false, all
         <div className="goal-tasks-controls">
           <input type="search" maxLength={256} value={browse.query} aria-label={t('loopx.tasks.search')} placeholder={t('loopx.tasks.search')} onChange={e => change({ query: e.target.value })} />
           <div className="goal-tasks-filters" role="group" aria-label={t('loopx.tasks.filterLabel')}>
-            {TASK_FILTERS.map(filter => <button key={filter} type="button" aria-pressed={browse.filter === filter} onClick={() => change({ filter })}>{filterLabel(filter)}</button>)}
+            {visibleFilters.map(filter => <button key={filter} type="button" aria-pressed={browse.filter === filter} onClick={() => change({ filter })}>{filterLabel(filter)}</button>)}
             {filtered ? <button type="button" onClick={() => change({ query: '', filter: 'all', owner: 'all' })}>{t('loopx.tasks.clear')}</button> : null}
           </div>
           {who.ids.length + (who.unassigned ? 1 : 0) > 1 || browse.owner !== 'all' ? <Popover label={t('loopx.tasks.owner')} triggerClassName="goal-tasks-owner"
@@ -879,15 +1153,18 @@ export function GoalTasks({ token, goalId, refreshKey = 0, readOnly = false, all
         <div className="goal-tasks-grouped">
           {showUser ? (
             <Lane
+              goalId={goalId}
               label={t('loopx.tasks.lane.needsYou')}
               tone="attention"
               tasks={lanes.needsYou}
               hidden={more(data.user, 'open')}
               expanded={expanded}
               readOnly={readOnly}
+              allowMonitorRunNow={allowMonitorRunNow}
               availableAgents={actorAgents}
               knownTaskIds={knownTaskIds}
               activeMutation={cardMutation}
+              inFlightByCard={inFlightByCard}
               onToggle={toggle}
               onInspect={task => openInspectorById(task.id, task.role)}
               onStartMutation={startCardMutation}
@@ -900,15 +1177,18 @@ export function GoalTasks({ token, goalId, refreshKey = 0, readOnly = false, all
           ) : null}
           {showTodo ? (
             <Lane
+              goalId={goalId}
               label={t('loopx.tasks.lane.todo')}
               tone="progress"
               tasks={lanes.todo}
               hidden={more(data.agent, 'open')}
               expanded={expanded}
               readOnly={readOnly}
+              allowMonitorRunNow={allowMonitorRunNow}
               availableAgents={actorAgents}
               knownTaskIds={knownTaskIds}
               activeMutation={cardMutation}
+              inFlightByCard={inFlightByCard}
               onToggle={toggle}
               onInspect={task => openInspectorById(task.id, task.role)}
               onStartMutation={startCardMutation}
@@ -919,38 +1199,49 @@ export function GoalTasks({ token, goalId, refreshKey = 0, readOnly = false, all
               empty={t('loopx.tasks.empty.todo')}
             />
           ) : null}
-          {monitors.length > 0 ? (
+          {showMonitors ? (
             <Lane
+              goalId={goalId}
               label={t('loopx.monitors.lane')}
               tone="progress"
               tasks={monitors}
               hidden={0}
               expanded={expanded}
               readOnly={readOnly}
+              allowMonitorRunNow={allowMonitorRunNow}
               availableAgents={actorAgents}
               knownTaskIds={knownTaskIds}
               activeMutation={cardMutation}
+              inFlightByCard={inFlightByCard}
+              runReceipts={runReceipts}
+              runFailures={runFailures}
               onToggle={toggle}
               onInspect={task => openInspectorById(task.id, task.role)}
               onStartMutation={startCardMutation}
               onUpdateMutation={patch => setCardMutation(prev => (prev ? { ...prev, ...patch } : prev))}
               onSubmitMutation={() => void submitCardMutation()}
-              onCancelMutation={() => setCardMutation(null)}
+              onCancelMutation={() => {
+                if (cardMutation?.kind === 'run_now') clearMonitorOutcomeForCard(cardMutation.cardKey);
+                setCardMutation(null);
+              }}
               renderActions={renderActions}
               empty={t('loopx.monitors.empty')}
             />
           ) : null}
           {showDone ? (
             <Lane
+              goalId={goalId}
               label={t('loopx.tasks.lane.done')}
               tone="done"
               tasks={lanes.done}
               hidden={hiddenDone}
               expanded={expanded}
               readOnly={readOnly}
+              allowMonitorRunNow={allowMonitorRunNow}
               availableAgents={actorAgents}
               knownTaskIds={knownTaskIds}
               activeMutation={cardMutation}
+              inFlightByCard={inFlightByCard}
               onToggle={toggle}
               onInspect={task => openInspectorById(task.id, task.role)}
               onStartMutation={startCardMutation}
@@ -987,6 +1278,21 @@ export function GoalTasks({ token, goalId, refreshKey = 0, readOnly = false, all
         availableAgents={actorAgents}
         hasExplicitRegisteredAgents={data?.registeredAgents !== undefined}
         knownTaskIds={knownTaskIds}
+        sharedMonitorRun={{
+          busy: Boolean(inFlightByCard[cardActionKey(goalId, inspected.todoId)]),
+          receipt: runReceipts[cardActionKey(goalId, inspected.todoId)] ?? null,
+          failure: runFailures[cardActionKey(goalId, inspected.todoId)] ?? null,
+          runNow: params => executeSharedMonitorRunNow({
+            requestGoalId: params.goalId,
+            todoId: params.todoId,
+            role: params.role,
+            taskClass: params.taskClass,
+            agentId: params.agentId,
+            boundAgent: params.boundAgent,
+            owner: params.owner,
+            source: 'inspector',
+          }),
+        }}
         onClose={() => setInspected(null)}
         onMutated={triggerReload}
         onSelectTodo={(nextId, nextRole) => openInspectorById(nextId, nextRole)}

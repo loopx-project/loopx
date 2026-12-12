@@ -9,7 +9,7 @@ from ...agent_registry import registered_agent_ids_from_registry
 from ..agents.capability_gate import runtime_capabilities_for_cli_projection
 from ..effect_runtime import EffectRuntimeRejected, effect_runtime_result
 from ..runtime.time import now_local_iso
-from ..todos.authoring_scope import plan_todo_authoring_scope
+from ..todos.contract import plan_todo_authoring_scope
 from ..todos.contract import (
     TODO_TASK_CLASS_MONITOR,
     normalize_todo_claimed_by,

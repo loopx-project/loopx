@@ -36,18 +36,20 @@ import {
   PI_ACTIVATION_SCHEMA_VERSION,
   PI_SESSION_AUTHORITY_SCHEMA_VERSION,
   TASK_LEASE_CAPABILITY,
+  resolveQuotaDecisionEnvelope,
   runPiTaskLease,
   createBindingStore,
   createEphemeralSessionIdentity,
   createGoalLoop,
   hasAbortedAssistantMessage,
+  hasAuthExpiredAssistantMessage,
   piThreadId,
   sessionKey,
 } from "./pi-goal-loop-runtime.mjs";
 
 const execFile = promisify(execFileCallback);
 const LOOPX_CLI_TIMEOUT_MS = 30_000;
-const LOOPX_INSPECT_COMMANDS = new Set(["", "status", "history", "list", "resume"]);
+const LOOPX_INSPECT_COMMANDS = new Set(["", "status", "history", "list", "resume", "pause", "stop"]);
 
 function packetString(value: unknown): string {
   return typeof value === "string" ? value.trim() : "";
@@ -233,13 +235,10 @@ async function probeLoopxQuota(binding: Record<string, unknown>): Promise<Record
     const candidate = typeof failure?.stdout === "string" ? failure.stdout.trim() : "";
     const parsed = candidate ? parseJsonObject(candidate) : null;
     if (!parsed) throw error;
-    return parsed as Record<string, unknown>;
+    return await resolveQuotaDecisionEnvelope(parsed) as Record<string, unknown>;
   }
   const decision: unknown = JSON.parse(stdout || "{}");
-  if (!decision || typeof decision !== "object" || Array.isArray(decision)) {
-    throw new Error("loopx quota should-run returned a non-object payload");
-  }
-  return decision as Record<string, unknown>;
+  return await resolveQuotaDecisionEnvelope(decision) as Record<string, unknown>;
 }
 
 export default function (pi: ExtensionAPI) {
@@ -436,6 +435,10 @@ export default function (pi: ExtensionAPI) {
           await loop.resume(key);
           return;
         }
+        if ((trimmed === "pause" || trimmed === "stop") && binding) {
+          await loop.pause(key, "explicit_pause");
+          return;
+        }
         await inspectLoopx(ctx);
         return;
       }
@@ -618,13 +621,19 @@ export default function (pi: ExtensionAPI) {
   });
 
   // Escape aborts the active Pi run with an assistant stopReason of
-  // "aborted". Persist the pause during agent_end, before agent_settled can
-  // ask LoopX for another continuation. The owner must explicitly run
-  // `/loopx resume` (or activate a goal again) to re-arm the loop.
+  // "aborted", and OAuth/auth failures emit stopReason "error". Persist the
+  // pause during agent_end, before agent_settled can ask LoopX for another
+  // continuation. Ordinary in-band user guidance (stopReason === "stop")
+  // keeps autoResume armed and continues automatically on agent_settled.
   pi.on("agent_end", async (event, ctx) => {
-    if (!hasAbortedAssistantMessage(event.messages)) return;
     const { key } = bindContext(ctx);
-    await loop.interrupt(key);
+    if (hasAbortedAssistantMessage(event.messages)) {
+      await loop.interrupt(key);
+      return;
+    }
+    if (hasAuthExpiredAssistantMessage(event.messages)) {
+      await loop.pause(key, "auth_expired");
+    }
   });
 
   // Queued steer/followUp input does not start a new run. Observe its explicit

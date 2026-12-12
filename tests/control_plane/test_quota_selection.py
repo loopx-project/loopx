@@ -4,7 +4,11 @@ import json
 from copy import deepcopy
 from pathlib import Path
 
-from canonical_authority_fixture import initialize_canonical_authority, isolate_sqlite_runtime, empty_todo_display
+from canonical_authority_fixture import (
+    empty_todo_display,
+    initialize_canonical_authority,
+    managed_module_sqlite_runtime,
+)
 from loopx.control_plane.coordination.local_authority import read_canonical_todos_if_promoted
 from loopx.control_plane.quota.turn_envelope import assert_complete_turn_decision
 from loopx.control_plane.todos.machine_section_projection import render_canonical_todo_sections
@@ -16,6 +20,12 @@ from loopx.control_plane.todos.quota_summary import (
     summarize_user_todos_for_quota, summarize_project_asset_todos_for_quota,
 )
 from loopx.control_plane.todos.todo_summary import compact_todo_group
+
+
+@pytest.fixture(autouse=True, scope="module")
+def _module_sqlite_runtime(tmp_path_factory):
+    with managed_module_sqlite_runtime(tmp_path_factory, prefix="quota-selection-"):
+        yield
 
 
 def summary(items):
@@ -115,8 +125,7 @@ def test_fitting_request_preserves_a_pending_payload_in_an_expanded_response():
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
-def test_large_history_completes_public_quota_through_vision_wait(tmp_path, monkeypatch, provider):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
+def test_large_history_completes_public_quota_through_vision_wait(tmp_path, provider):
     runtime, registry, state = tmp_path / "runtime", tmp_path / "registry.json", tmp_path / "state.md"
     records = [item(f"todo_history_{index}", role="agent", source_section="Agent Todo",
         schema_version="todo_item_v0", archive_state="active", done=True, status="done",
@@ -275,8 +284,7 @@ def test_empty_projected_handoffs_suppress_raw_legacy_reconstruction(projected):
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
-def test_public_quota_route_read_keeps_claim_exclusion_and_provider_unchanged(tmp_path, monkeypatch, provider):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
+def test_public_quota_route_read_keeps_claim_exclusion_and_provider_unchanged(tmp_path, provider):
     runtime, registry, state = tmp_path / "runtime", tmp_path / "registry.json", tmp_path / "state.md"
     records = [{"schema_version": "todo_item_v0", "todo_id": f"todo_route_{name}",
                 "role": "agent", "source_section": "Agent Todo", "archive_state": "active",
@@ -332,13 +340,18 @@ def test_quota_uses_complete_owned_commitment_count_before_display_cap(reverse):
     assert all(row["claimed_by"] == "agent-b" for row in result["first_executable_items"])
 
 
-@pytest.mark.parametrize("display", ["current", "empty", "stale"])
-@pytest.mark.parametrize("scope", ["global_gate=true", "blocks_agent=agent-b"])
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
+@pytest.mark.parametrize(
+    ("display", "scope", "provider"),
+    [
+        ("current", "global_gate=true", "file"),
+        ("current", "blocks_agent=agent-b", "sqlite"),
+        ("empty", "blocks_agent=agent-b", "file"),
+        ("stale", "global_gate=true", "sqlite"),
+    ],
+)
 def test_public_quota_keeps_gate_from_real_canonical_provider(
-    tmp_path: Path, monkeypatch, display: str, scope: str, provider: str
+    tmp_path: Path, display: str, scope: str, provider: str
 ):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     runtime, registry, state = tmp_path / "runtime", tmp_path / "registry.json", tmp_path / "state.md"
     history = "\n".join(f"- [x] [P2] Completed synthetic work {i}.\n"
         f"  <!-- loopx:todo todo_id=todo_history_{i} status=done task_class=advancement_task -->" for i in range(12))

@@ -190,6 +190,14 @@ Malformed or foreign-source expansions fail before inbox/cursor writes. This
 covers supplied inline replies only: it does not independently paginate threads
 or discover later replies whose root is outside the requested group window.
 
+To recover later replies, use `--root-message-id om_...` in place of `--start`
+on the same route. The root must already be in the route inbox. Each call verifies
+the root with the configured bot and reads at most `--page-size` topic rows.
+With `--execute`, repeat until `history_complete` is true. Each topic has its
+own private cursor. Revisiting a completed topic reads it again to discover
+new replies, deduplicating previously captured messages by ID. An edit to a
+verified retained reply leaves its original capture intact and the scan continues.
+
 Retries resume the exact private page token. A completed window replays
 without another provider read only while its upper coverage bound is current;
 a later invocation opens one bounded forward window from the previous end, so

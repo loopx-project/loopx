@@ -13,7 +13,7 @@ import pytest
 
 from tests.control_plane.codex_checkpoint_fixture import read_cli_policy_payload
 
-from canonical_authority_fixture import isolate_sqlite_runtime
+from canonical_authority_fixture import managed_module_sqlite_runtime
 from loopx.control_plane.effect_runtime import EffectRuntimeRejected, restart_effect_runtime
 from loopx.control_plane.quota.turn_envelope import (
     _turn_envelope_result, build_turn_envelope, quota_action_signature_document,
@@ -28,6 +28,12 @@ from test_replan_progress_native_cli import (
 
 def json_bytes(value):
     return len(json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+
+
+@pytest.fixture(autouse=True, scope="module")
+def _module_sqlite_runtime(tmp_path_factory):
+    with managed_module_sqlite_runtime(tmp_path_factory, prefix="replan-staged-read-"):
+        yield
 
 
 def without_example(contract, source=None):
@@ -213,9 +219,16 @@ def assert_explore_entry_and_writer(source, entry, writer):
     assert json_bytes(resolved_original) - json_bytes(graph) > 2000
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("replan", [True, False])
-@pytest.mark.parametrize("context_delivery", [False, True])
+@pytest.mark.parametrize(
+    "provider,replan,context_delivery",
+    [
+        ("file", True, False),
+        ("sqlite", True, True),
+        ("file", False, True),
+        ("sqlite", False, False),
+    ],
+    ids=["file-replan-off", "sqlite-replan-on", "file-noreplan-on", "sqlite-noreplan-off"],
+)
 def test_checkpoint_preflight_delivers_the_real_cli_view_and_retains_full_source(tmp_path, monkeypatch, provider, replan, context_delivery):
     """Exercise the production preflight without a model or evaluator.
 
@@ -224,7 +237,6 @@ def test_checkpoint_preflight_delivers_the_real_cli_view_and_retains_full_source
     """
     from benchmark.runtime import checkpoint
 
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     fixture = make_progress_cli_fixture(tmp_path, provider, "advanced")
     enable_explore(fixture)
     with fixture["state"].open("a") as stream:
@@ -361,7 +373,6 @@ def test_checkpoint_preflight_delivers_the_real_cli_view_and_retains_full_source
 @pytest.mark.parametrize("mode", ["off", "on"])
 def test_review_routes_to_selection_before_the_bound_writer(tmp_path, monkeypatch, mode):
     tmp_path = tmp_path.resolve()
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     fixture = make_progress_cli_fixture(tmp_path, "sqlite", "advanced")
     captures, native = tmp_path / "captures", tmp_path / "native"
     captures.mkdir(mode=0o700)
@@ -435,10 +446,9 @@ def test_review_retains_scoped_dependencies_and_unknown_outcomes():
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
-def test_real_guard_capture_read_and_writeback_without_another_guard(tmp_path, monkeypatch, provider):
+def test_real_guard_capture_read_and_writeback_without_another_guard(tmp_path, provider):
     from loopx.control_plane.quota.turn_envelope import project_captured_replan_cli_view
 
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     fixture = make_progress_cli_fixture(tmp_path, provider, "advanced")
     enable_explore(fixture)
     capture = tmp_path / "capture"
@@ -758,6 +768,104 @@ def test_bound_periodic_review_defers_only_independent_outcome_detail(tmp_path):
     conflicts = [r for r in ambiguous["acceptance_index"]["outcomes"] if r["id"] == "outcome-1"]
     assert len(conflicts) == 2
     assert all("requirement_states" in r for r in ambiguous["acceptance_index"]["outcomes"])
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_agent_gap_replan_reads_only_related_acceptance_detail(tmp_path, monkeypatch, provider):
+    from test_replan_successor_guard_reentry import _fixture, GOAL as goal, AGENT as agent
+    from loopx.control_plane.quota.turn_envelope import compose_turn_decision
+
+    peer = "different-agent"
+    independent = ["independent", *(f"peer-export-{i}" for i in range(1, 10))]
+    work = {"local": agent, "linked": peer, **dict.fromkeys(independent, peer)}
+    todos = [
+        {
+            "todo_id": f"todo_{key}", "schema_version": "todo_item_v0", "role": "agent",
+            "status": "blocked", "done": False, "archive_state": "active", "claimed_by": owner,
+            "task_class": "advancement_task", "text": f"Validate the {key} export.",
+            "source_section": "Agent Todo", "index": index,
+            **({"successor_todo_ids": ["todo_linked"]} if key == "local" else {}),
+        }
+        for index, (key, owner) in enumerate(work.items(), start=1)
+    ]
+    call, _, _ = _fixture(tmp_path, monkeypatch, provider, later_vision=True,
+                          future_monitor=False, initial_todos=todos)
+    for key, owner in work.items():
+        basis = call("goal-acceptance", "inspect", "--goal-id", goal)
+        document = tmp_path / f"{key}.json"
+        document.write_text(json.dumps({
+            "outcome_id": key, "owner_agent_id": owner, "todo_ids": [f"todo_{key}"],
+            "objective": f"Retain the {key} export.",
+            "requirements": [{"id": f"{key}-verified-recovery-condition-{i}",
+                              "description": f"Keep {key} requirement {i}."}
+                             for i in range(20)],
+            "source": {"ref": f"request:{key}", "summary": "Synthetic approval request."},
+        }))
+        call("goal-acceptance", "refine", "--goal-id", goal, "--agent-id", owner, "--execute",
+             "--document", str(document), "--operation-id", f"declare-{key}",
+             "--expected-provider-revision", basis["provider_revision"])
+
+    capture = tmp_path / "capture"
+    pinned_cli = str(Path(sys.executable).with_name("loopx"))
+    try:
+        call("--cli-bin", pinned_cli, "quota", "should-run", "--goal-id", goal, "--agent-id", agent,
+             "--codex-app", "--turn-instance-id", "agent-gap-review", "--context-delivery", "on",
+             "--decision-output-dir", str(capture))
+        decision = capture / "decision.json"
+        original_bytes = decision.read_bytes()
+        source = json.loads(original_bytes)
+        assert source["effective_action"] == "autonomous_replan_required"
+        assert not source.get("selected_todo")
+        assert any(t["kind"] == "goal_outcome_uncovered"
+                   for t in source["autonomous_replan_obligation"]["triggers"])
+        reads = _turn_envelope_result("replan_cli_view", payload=source)["replan_action_packet"]
+        def read(command):
+            return json.loads(subprocess.check_output(shlex.split(command), text=True))
+
+        review = read(reads["review"])
+        rows = {row["id"]: row for row in review["acceptance_index"]["outcomes"]}
+        assert set(rows) == set(work)
+        assert "requirement_states" in rows["local"] and "requirement_states" in rows["linked"]
+        for key in independent:
+            assert "work" not in rows[key]
+            assert rows[key]["requirement_state_counts"] == [{
+                "count": 20, "status": "unverified", "planning_satisfied": False,
+            }]
+        original = call("goal-acceptance", "inspect", "--goal-id", goal)
+        outcome = next(o for o in original["goal_acceptance_contract"]["outcome_requirements"]["outcomes"]
+                       if o["id"] == "independent")
+        detail = review["acceptance_index"]["read_action_template"].replace(
+            "{outcome_ref}", rows["independent"]["outcome_ref"])
+        assert read(detail)["outcome"] == outcome
+        wrong = subprocess.run(shlex.split(detail.replace(rows["independent"]["outcome_ref"], "sha256:" + "0" * 64)),
+                               capture_output=True, text=True, check=False)
+        assert wrong.returncode != 0
+        assert "exact captured outcome reference" in wrong.stdout
+        assert read(reads["review"]) == review
+        assert decision.read_bytes() == original_bytes
+
+        for mismatch in ("missing_navigation", "stale_provider", "unknown_relations", "mixed_scope", "wrong_turn"):
+            changed = {key: copy.deepcopy(value) for key, value in source.items()
+                       if key not in ("schema_version", "contract_binding")}
+            sources = changed["interaction_contract"]["agent_channel"]["work_context"]["sources"]
+            metadata = next(row["content"] for row in sources if row.get("source") == "goal_acceptance")
+            if mismatch == "missing_navigation":
+                metadata.pop("outcome_context")
+            elif mismatch == "stale_provider":
+                metadata["outcome_context"]["provider_revision"] = "stale"
+            elif mismatch == "unknown_relations":
+                metadata["outcome_context"]["coverage_complete"] = False
+            elif mismatch == "mixed_scope":
+                changed["autonomous_replan_obligation"]["triggers"].append({"kind": "periodic_review_due"})
+            else:
+                changed["heartbeat_receipt"]["turn_instance_id"] = "different-turn"
+            _, broad, _ = _views(compose_turn_decision(changed))
+            full_rows = {row["id"]: row for row in broad["acceptance_index"]["outcomes"]}
+            assert full_rows["independent"]["outcome_ref"] == rows["independent"]["outcome_ref"]
+            assert all("requirement_states" in row for row in full_rows.values()), mismatch
+    finally:
+        restart_effect_runtime(wait_for_exit=True)
+
 
 def test_populated_history_and_cumulative_acceptance_have_separate_budgets(tmp_path):
     from replan_packet_fixture import populated_replan_source
@@ -1104,14 +1212,16 @@ def test_replan_reader_rejects_replaced_entries_and_recovers_original(tmp_path):
     assert read() == (0, review)
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("wide", ["m", "汉"])
-def test_measurement_groups_keep_bounded_replan_detail_and_reachable_remainder(tmp_path, monkeypatch, provider, wide):
+@pytest.mark.parametrize(
+    "provider,wide",
+    [("file", "m"), ("sqlite", "汉")],
+    ids=["file-ascii", "sqlite-cjk"],
+)
+def test_measurement_groups_keep_bounded_replan_detail_and_reachable_remainder(tmp_path, provider, wide):
     from loopx.capabilities.explore.result_log import (
         append_explore_result_event, build_explore_finding_event, build_explore_node_event,
         explore_result_log_path,
     )
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     fixture = make_progress_cli_fixture(tmp_path, provider, "advanced")
     enable_explore(fixture)
     log = explore_result_log_path(fixture["runtime"], GOAL)

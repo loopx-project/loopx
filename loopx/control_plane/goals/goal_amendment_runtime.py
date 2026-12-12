@@ -20,7 +20,10 @@ from ..effect_runtime import (
 )
 from ..runtime.time import now_utc_iso
 from .goal_ref_validation import exact_goal_ref
-from .goal_amendment_proposal import (_derive_open_replan_obligation_inventory, _open_replan_obligation_inventory)
+from ..status.autonomous_replan_projection import (
+    derive_open_replan_obligation_inventory as _derive_open_replan_obligation_inventory,
+    open_replan_obligation_inventory as _open_replan_obligation_inventory,
+)
 from .source_session_registry_state import current_goal_ref
 from .source_session_turn_effects import source_turn_effect_gate_path
 from .goal_frontier.ack_policy import replan_successor_transition_ack, autonomous_replan_ack_satisfies_obligation
@@ -92,9 +95,22 @@ def _execute_goal_amendment(
             gate_path = source_turn_effect_gate_path(registry_path, goal_id)
             gate = json.loads(gate_path.read_text(encoding="utf-8")) if gate_path.exists() else None
             agents = registered_agent_ids_for_goal(goal)
-            derived = _derive_open_replan_obligation_inventory(runtime_root=root, goal_id=goal_id,
-                goal=goal, state_text="", goal_ref=goal_ref)
-            obligations = _open_replan_obligation_inventory(goal_id=goal_id, registered_agents=agents, status_item=derived)
+            if operation in {"receipt", "request_basis"} or goal_ref != lock_goal_ref:
+                derived = {}
+                obligations = []
+            else:
+                derived = _derive_open_replan_obligation_inventory(
+                    runtime_root=root,
+                    goal_id=goal_id,
+                    goal=goal,
+                    state_text="",
+                    goal_ref=goal_ref,
+                    registry_path=registry_path,
+                    source_admission=admission,
+                )
+                obligations = _open_replan_obligation_inventory(
+                    goal_id=goal_id, registered_agents=agents, status_item=derived,
+                )
             births = [row for row in registry.get("lifetime_receipts", [])
                 if row.get("schema_version") == "loopx_goal_creation_receipt_v1" and row.get("goal_ref") == goal_ref]
             commitments = births[0].get("root_commitments") if len(births) == 1 else None
