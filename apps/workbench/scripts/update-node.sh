@@ -13,6 +13,21 @@ case "$repo" in
     ;;
   '~'*) repo="$HOME/${repo#\~/}" ;;
 esac
+if [ -z "$socket" ]; then
+  socket="$(node -p '(process.env.LOOPX_WORKBENCH_SOCKET || "").trim()')" || fail "cannot read the node socket setting"
+  case "$socket" in
+    '')
+      # Match the daemon's directory order on nodes installed before the rename.
+      state="$HOME/.local/state"
+      socket="$state/loopx-workbench/daemon.sock"
+      for name in loopx-workbench loochat calli remote-agent-hub; do
+        if [ -d "$state/$name" ]; then socket="$state/$name/daemon.sock"; break; fi
+      done
+      ;;
+    /*) ;;
+    *) fail "set an absolute LOOPX_WORKBENCH_SOCKET on the node before updating" ;;
+  esac
+fi
 case "$socket" in '~'*) socket="$HOME/${socket#\~/}" ;; esac
 
 unit="$(systemctl --user show -p FragmentPath --value "$service" 2>/dev/null || true)"
@@ -132,6 +147,7 @@ fi
 
 # Its own turns end first, the way restart.sh waits for this hub's.
 busy_seen=''
+unreadable=0
 while :; do
   busy="$(curl -sf -m 5 -w '%{http_code}' --unix-socket "$socket" http://localhost/api/threads 2>/dev/null \
     | node -e '
@@ -144,12 +160,25 @@ while :; do
         if (code !== "200") return console.log("?");
         try {
           const threads = JSON.parse(body.slice(0, -3));
+          if (!Array.isArray(threads) || threads.some(t => !["idle", "running", "error"].includes(t?.status)))
+            return console.log("?");
           console.log(threads.filter(t => t.status === "running" || t.loopx?.handoffInProgress === true).length);
         } catch { console.log("?"); }
       });' || echo '?')"
-  [ "$busy" != "denied" ] || fail "the node rejected the idle check; check the service socket and its settings"
-  [ "$busy" = "0" ] && break
-  [ "$busy" != "$busy_seen" ] && { say "waiting for $busy running thread(s) over there"; busy_seen="$busy"; }
+  case "$busy" in
+    denied) fail "the node rejected the idle check; check the service socket and its settings" ;;
+    '?')
+      unreadable=$((unreadable + 1))
+      [ "$unreadable" -lt 3 ] || fail "node idle check failed three times; check the service socket and retry"
+      say "cannot read node activity; retrying the idle check"
+      ;;
+    0) break ;;
+    *)
+      unreadable=0
+      [ "$busy" = "$busy_seen" ] || say "waiting for $busy running thread(s) over there"
+      busy_seen="$busy"
+      ;;
+  esac
   sleep "$poll"
 done
 

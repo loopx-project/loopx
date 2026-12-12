@@ -89,8 +89,19 @@ else
 fi
 `;
   const curlShim = `#!/usr/bin/env sh
+after=0
+for flag in "$@"; do
+  if [ "$after" = 1 ]; then printf '%s\\n' "$flag" >> "$LOOPX_WORKBENCH_TEST_STATE/sockets"; break; fi
+  [ "$flag" != "--unix-socket" ] || after=1
+done
 case "$*" in
   */api/threads*)
+    checks="$LOOPX_WORKBENCH_TEST_STATE/checks"
+    if [ -s "$checks" ]; then
+      head -n 1 "$checks" | tr -d '\\n'
+      sed '1d' "$checks" > "$checks.tmp" && mv "$checks.tmp" "$checks"
+      exit 0
+    fi
     if [ -f "$LOOPX_WORKBENCH_TEST_STATE/reject-check" ]; then
       rm "$LOOPX_WORKBENCH_TEST_STATE/reject-check"
       printf '403'
@@ -133,9 +144,9 @@ exec "${realNpm}" "$@"
     return git(upstream, 'rev-parse', '--short', 'HEAD');
   };
 
-  const runUpdater = (repoArg, dry = '0') =>
-    spawnSync('sh', [updateScript, 'loopx-workbench', join(home, 'daemon.sock'), repoArg, dry, '0'], {
-      env: { ...process.env, HOME: home, PATH: `${bin}:${process.env.PATH}`, LOOPX_WORKBENCH_TEST_STATE: state },
+  const runUpdater = (repoArg, dry = '0', socket = join(home, 'daemon.sock'), nodeSocket = '') =>
+    spawnSync('sh', [updateScript, 'loopx-workbench', socket, repoArg, dry, '0'], {
+      env: { ...process.env, HOME: home, PATH: `${bin}:${process.env.PATH}`, LOOPX_WORKBENCH_TEST_STATE: state, LOOPX_WORKBENCH_SOCKET: nodeSocket },
       encoding: 'utf8',
     });
 
@@ -417,4 +428,47 @@ test('an idle node with an active handoff is waited on before the switch', t => 
   const result = runUpdater(clone);
   assert.match(result.stdout, /waiting for 1 running thread/);
   assert.match(result.stdout, /^done:/m);
+});
+
+test('node update uses the configured socket for both idle and health and respects an explicit override', t => {
+  const { home, clone, state, advanceUpstream, runUpdater } = makeFixture(t);
+  const nodeSocket = join(home, 'custom node.sock');
+  const sockets = join(state, 'sockets');
+  advanceUpstream('custom-socket');
+  const updated = runUpdater(clone, '0', '', nodeSocket);
+  assert.match(updated.stdout, /^done:/m, updated.stdout);
+  assert.deepEqual([...new Set(readFileSync(sockets, 'utf8').trimEnd().split('\n'))], [nodeSocket]);
+  writeFileSync(sockets, '');
+  const explicit = join(home, 'explicit.sock');
+  assert.match(runUpdater(clone, '0', explicit, nodeSocket).stdout, /^current:/m);
+  assert.equal(readFileSync(sockets, 'utf8'), explicit + '\n');
+  mkdirSync(join(home, '.local/state/loochat'), { recursive: true });
+  writeFileSync(sockets, '');
+  assert.match(runUpdater(clone, '0', '').stdout, /^current:/m);
+  assert.equal(readFileSync(sockets, 'utf8'), join(home, '.local/state/loochat/daemon.sock') + '\n');
+  for (const ambiguous of ['off', 'relative.sock']) {
+    assert.match(runUpdater(clone, '0', '', ambiguous).stdout, /^fail .*absolute LOOPX_WORKBENCH_SOCKET/m);
+  }
+});
+
+test('three consecutive unreadable idle checks leave the running service untouched', t => {
+  const { home, clone, state, advanceUpstream, runUpdater } = makeFixture(t);
+  advanceUpstream('cannot-observe-idle');
+  writeFileSync(join(state, 'checks'), '000\nnot-json200\n[{}]200\n[]200\n');
+  const result = runUpdater(clone);
+  assert.match(result.stdout, /^fail .*idle check.*socket/m, result.stdout);
+  assert.equal(readFileSync(join(state, 'checks'), 'utf8'), '[]200\n');
+  assert.equal(existsSync(join(state, 'restart.log')), false);
+  assert.equal(existsSync(join(home, '.config/systemd/user/loopx-workbench.service.d')), false);
+});
+
+test('legitimate busy replies reset the idle check error limit and keep waiting', t => {
+  const { clone, state, advanceUpstream, runUpdater } = makeFixture(t);
+  advanceUpstream('brief-outage');
+  const busy = '[{"status":"running"}]200\n';
+  writeFileSync(join(state, 'checks'), '000\n503\n' + busy.repeat(4) + '000\n000\n[]200\n');
+  const result = runUpdater(clone);
+  assert.match(result.stdout, /waiting for 1 running thread/);
+  assert.match(result.stdout, /^done:/m, result.stdout);
+  assert.equal(readFileSync(join(state, 'checks'), 'utf8'), '');
 });
