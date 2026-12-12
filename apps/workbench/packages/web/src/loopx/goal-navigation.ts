@@ -8,13 +8,13 @@ import { goalOf } from './launch';
 export const GOALS_BOARD_HASH = '#/board';
 
 /** The disclosures of the in-place Goal reader. */
-export const GOAL_SECTIONS = ['overview', 'tasks', 'files', 'acceptance', 'conversations', 'research', 'reports', 'governance'] as const;
+export const GOAL_SECTIONS = ['overview', 'steward', 'tasks', 'files', 'acceptance', 'conversations', 'research', 'reports', 'governance'] as const;
 export type GoalSection = (typeof GOAL_SECTIONS)[number];
 const goalSection = (value: string | null | undefined): GoalSection | null =>
   (GOAL_SECTIONS as readonly string[]).includes(value ?? '') ? value as GoalSection : null;
 
 /** A Goal the overview should open, and the section a link named (the old page's tab, or `section=`). */
-export interface GoalRequest { goalId: string | null; section?: GoalSection | null; reportId?: string | null }
+export interface GoalRequest { goalId: string | null; stewardDraft?: string; section?: GoalSection | null; reportId?: string | null }
 
 /** Legacy list and detail addresses have one successor; `#/goals/<id>/<tab>` keeps its tab as the section. */
 export function legacyGoalRoute(hash: string): GoalRequest | null {

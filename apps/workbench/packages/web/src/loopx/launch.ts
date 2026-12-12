@@ -289,11 +289,10 @@ export function defaultGoalPermission(cap: GoalAgentCapability | undefined): Goa
  */
 export const permissionCopy = (p: GoalPermission, cap?: GoalAgentCapability): { label: string; hint: string } => {
   if (p === 'full_access') return { label: t('loopx.goal.perm.full_access'), hint: t('loopx.goal.perm.full_access.hint') };
-  const dispatchHint = cap?.permissions.find(row => row.id === p)?.dispatchUnavailable ? ' ' + t('loopx.goal.dispatchUnavailable') : '';
-  if (p === 'read_only') return { label: t('loopx.goal.perm.read_only'), hint: t('loopx.goal.perm.read_only.hint') + dispatchHint };
+  if (p === 'read_only') return { label: t('loopx.goal.perm.read_only'), hint: t('loopx.goal.perm.read_only.hint') };
   const sandboxed = cap?.permissions.find((row) => row.id === 'workspace_auto')?.sandboxed === true;
   return sandboxed
-    ? { label: t('loopx.goal.perm.workspace_auto'), hint: t('loopx.goal.perm.workspace_auto.hint') + dispatchHint }
+    ? { label: t('loopx.goal.perm.workspace_auto'), hint: t('loopx.goal.perm.workspace_auto.hint') }
     : { label: t('loopx.goal.perm.workspace_open'), hint: t('loopx.goal.perm.workspace_open.hint') };
 };
 

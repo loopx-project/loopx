@@ -27,14 +27,14 @@ import { formatScopeFolderTail } from '../loopx/supervision';
 import { StewardWorkSteps } from './StewardWorkSteps';
 import {
   applyManagerEvent, applyOlderManagerHistoryPage, buildManagerTurnEventsPath,
-  interruptManagerTurn, loadOlderManagerHistory, openManagerSession,
+  interruptManagerTurn, loadOlderManagerHistory, openGoalStewardSession, openManagerSession,
   readManagerCapabilities, readManagerSessionSnapshot, reconcileManagerSnapshot,
   restoreTrustedOwnerProfile, selectUnconfiguredStewardAutoRecovery, sendManagerTurn,
   streamManagerEvents, switchManagerAgent,
   ManagerError, TRUSTED_OWNER_ENDPOINTS,
   type ManagerActiveTurn, type ManagerCapabilities, type ManagerEvent,
   type ManagerHistoryGap, type ManagerHistoryPage,
-  type ManagerMessage, type ManagerTurn,
+  type ManagerDelegation, type ManagerMessage, type ManagerTurn,
 } from '../loopx/manager';
 import type { LoopxStatusFailure } from '../loopx/status';
 
@@ -60,6 +60,31 @@ const FOREGROUND_SYNC_THROTTLE_MS = 1000;
 const SUPPORTS_FIELD_SIZING =
   typeof CSS !== 'undefined' && typeof CSS.supports === 'function' && CSS.supports('field-sizing', 'content');
 
+function delegationState(row: ManagerDelegation): string {
+  if (row.returnStatus === 'delivered') return t('loopx.delegation.returned');
+  if (row.returnStatus === 'queued') return t('loopx.delegation.returning');
+  if (row.returnStatus || row.decision === 'unavailable') return t('loopx.delegation.unknown');
+  if (row.decision === 'adopt') return t('loopx.delegation.adopted');
+  if (row.decision === 'defer') return t('loopx.delegation.deferred');
+  if (row.decision === 'reject') return t('loopx.delegation.rejected');
+  if (row.decision !== 'pending' && row.decision !== 'not_recorded') return t('loopx.delegation.unknown');
+  if (row.readStatus === 'supplied') return t('loopx.delegation.read');
+  return row.readStatus === 'pending' ? t('loopx.delegation.delivered') : t('loopx.delegation.unknown');
+}
+
+function Delegations({ message, inGoal }: { message: ManagerMessage; inGoal: boolean }) {
+  if (!message.delegations?.length) return null;
+  return <ul className="steward-delegations" aria-label={t('loopx.delegation.title')}>
+    {message.delegations.map(item => (
+      <li key={item.requestId}>
+        <div><strong>{!inGoal && <span>{item.goalId} / </span>}{item.agentId}</strong>
+          {item.purpose && <span>{item.purpose}</span>}</div>
+        <span className="steward-delegation-status">{delegationState(item)}</span>
+      </li>
+    ))}
+  </ul>;
+}
+
 function sameManagerMessages(a: readonly ManagerMessage[] | null, b: readonly ManagerMessage[]): boolean {
   if (!a || a.length !== b.length) return false;
   for (let i = 0; i < a.length; i++) {
@@ -70,7 +95,8 @@ function sameManagerMessages(a: readonly ManagerMessage[] | null, b: readonly Ma
       left.role !== right.role ||
       left.text !== right.text ||
       left.turnId !== right.turnId ||
-      left.createdAt !== right.createdAt
+      left.createdAt !== right.createdAt ||
+      JSON.stringify(left.delegations) !== JSON.stringify(right.delegations)
     ) {
       return false;
     }
@@ -149,6 +175,8 @@ function StewardMessageActions({
  * its send and stop buttons. An empty history opens on a centered question with one-tap asks.
  */
 export function StewardConversation({
+  goalScope,
+  initialDraft,
   token,
   failure,
   deferSessionOpen = false,
@@ -170,6 +198,8 @@ export function StewardConversation({
 }: {
   token: string | undefined;
   failure: LoopxStatusFailure | null;
+  initialDraft?: string;
+  goalScope?: { goalId: string; registeredAgents?: readonly string[] };
   deferSessionOpen?: boolean;
   api?: Api;
   ledger?: StewardLedgerSnapshot | null;
@@ -201,7 +231,7 @@ export function StewardConversation({
   const [capabilities, setCapabilities] = useState<ManagerCapabilities | null>(null);
   const [switchingAgent, setSwitchingAgent] = useState<string | null>(null);
   const [turn, setTurn] = useState<ManagerTurn | null>(null);
-  const [draft, setDraft] = useState('');
+  const [draft, setDraft] = useState(initialDraft ?? '');
   const [notes, setNotes] = useState<DraftNote[]>([]);
   const notesRef = useRef<DraftNote[]>([]);
   notesRef.current = notes;
@@ -332,7 +362,7 @@ export function StewardConversation({
       clearInterval(timer);
     };
   }, [api, refreshSurface, surfaceControlled]);
-  const canLookupSessions = Boolean(api && ledgerCapture !== false);
+  const canLookupSessions = Boolean(!goalScope && api && ledgerCapture !== false);
   const mentionActive = canLookupSessions && (mentionRange !== null || pickerOpen);
   const hasComposerContent = draft.trim() !== '' || notes.length > 0;
   const collapsed = narrow && !hasComposerContent && !focused && !mentionActive;
@@ -348,6 +378,10 @@ export function StewardConversation({
   }, [draft, collapsed]);
   const sessionRef = useRef<string | null>(null);
   const selectedAgentRef = useRef<string | undefined>(undefined);
+  const goalId = goalScope?.goalId;
+  const openSession = (signal?: AbortSignal) => goalScope
+    ? openGoalStewardSession(token, goalScope.goalId, signal)
+    : openManagerSession(token, signal, selectedAgentRef.current);
   const messagesStateRef = useRef<ManagerMessage[] | null>(messages);
   messagesStateRef.current = messages;
   const turnRef = useRef<ManagerTurn | null>(null);
@@ -414,6 +448,11 @@ export function StewardConversation({
     signal?: AbortSignal,
     options?: { deferActiveTurnAttach?: boolean },
   ): Promise<Awaited<ReturnType<typeof openManagerSession>> | null> => {
+    // A Goal open failure never changes the portfolio steward's profile or endpoint.
+    if (goalScope) {
+      setError(t('loopx.goalSteward.unavailable'));
+      return null;
+    }
     setError(managerErrorText(cause, null));
     const failedAgent = (cause instanceof ManagerError && (cause.code === 'agent_endpoint_unavailable' || cause.code === 'manager_runtime_endpoint_unsupported'))
       ? parseUnavailableEndpoint(cause)?.agentId ?? null
@@ -501,7 +540,7 @@ export function StewardConversation({
     setError(null);
     setCapabilities(null);
     if (!sessionRef.current) setMessages(null);
-    openManagerSession(token, controller.signal, selectedAgentRef.current)
+    openSession(controller.signal)
       .then(({ sessionId: id, messages: history, activeTurn, historyPage: page }) => {
         if (!alive) return;
         sessionRef.current = id;
@@ -592,7 +631,7 @@ export function StewardConversation({
       lastForegroundSyncAt.current = now;
       const controller = new AbortController();
       foregroundSyncAbort.current = controller;
-      void readManagerSessionSnapshot(token, id, controller.signal)
+      void readManagerSessionSnapshot(token, id, controller.signal, { goalId })
         .then(snapshot => {
           if (controller.signal.aborted || sessionRef.current !== id) return;
           const currentTurn = turnRef.current;
@@ -745,7 +784,7 @@ export function StewardConversation({
     setLoadingOlder(true);
     setLoadOlderError(null);
     try {
-      const older = await loadOlderManagerHistory(token, id, cursor, controller.signal);
+      const older = await loadOlderManagerHistory(token, id, cursor, controller.signal, undefined, goalId);
       if (controller.signal.aborted || sessionRef.current !== id) return;
       if (messagesRef.current) {
         pendingScrollRestoreRef.current = {
@@ -777,7 +816,7 @@ export function StewardConversation({
     if (!ended || attemptRef.current !== attempt || sessionRef.current !== id) return;
     // The stored history is the truth; the live turn is only its preview. Read it back once.
     const stillCurrent = () => attemptRef.current === attempt && sessionRef.current === id && turnRef.current?.turnId === ended.turnId;
-    readManagerSessionSnapshot(token, id)
+    readManagerSessionSnapshot(token, id, undefined, { goalId })
       .then(snapshot => {
         if (stillCurrent()) {
           const reconciled = reconcileManagerSnapshot({
@@ -949,7 +988,7 @@ export function StewardConversation({
     try {
       let opened: Awaited<ReturnType<typeof openManagerSession>>;
       try {
-        opened = await openManagerSession(token, controller.signal, selectedAgentRef.current);
+        opened = await openSession(controller.signal);
       } catch (cause) {
         if (controller.signal.aborted) return;
         const recovered = await recordOpenFailure(cause, controller.signal, { deferActiveTurnAttach: true });
@@ -1025,7 +1064,7 @@ export function StewardConversation({
       <div className="steward-chat-failure-actions">
         <button type="button" disabled={switchingAgent !== null} onClick={() => {
           setError(null); setMessages(null); setCapabilities(null);
-          openManagerSession(token, undefined, selectedAgentRef.current)
+          openSession()
             .then(({ sessionId: id, messages: history, activeTurn, historyPage: page }) => {
               sessionRef.current = id;
               openedFor.current = token;
@@ -1130,12 +1169,12 @@ export function StewardConversation({
       <span className="steward-greeting-mark" aria-hidden="true">
         <LoopCycleIcon state="idle" size={44} />
       </span>
-      <h2>{t('loopx.stewardHelloTitle')}</h2>
-      <div className="steward-greeting-asks" aria-label={t('loopx.stewardAskLabel')}>
+      <h2>{goalScope ? t('loopx.goalSteward.greeting') : t('loopx.stewardHelloTitle')}</h2>
+      {!goalScope && <div className="steward-greeting-asks" aria-label={t('loopx.stewardAskLabel')}>
         {GREETING_ASKS().map(ask => (
           <button key={ask} type="button" className="steward-ask" disabled={busy} onClick={() => void send(ask)}>{ask}</button>
         ))}
-      </div>
+      </div>}
     </div> : null}
     <div className="steward-messages" ref={messagesRef} data-note-target={noteTargetKey} hidden={empty} {...gestures}>
       {groupedMessages !== null && historyPage?.prevCursor ? (
@@ -1168,6 +1207,7 @@ export function StewardConversation({
                       onOpenThread={onOpenThread}
                       className="markdown"
                     />
+                    <Delegations message={m} inGoal={Boolean(goalScope)} />
                   </div>
                 ))}
               </div>
@@ -1186,6 +1226,7 @@ export function StewardConversation({
                     {noted.notes.length > 0 ? <SentNotes notes={noted.notes} /> : null}
                     {quote !== null ? <div className="bubble-quote" title={quote}>{quote}</div> : null}
                     {body ? <div className="bubble">{body}</div> : null}
+                    <Delegations message={entry.message} inGoal={Boolean(goalScope)} />
                     {entry.message.text.trim() ? (
                       <div className="user-message-actions">
                         <MessageMore actions={messageActionsFor(entry.message.text)} />
@@ -1204,6 +1245,7 @@ export function StewardConversation({
                     className="markdown"
                   />
                 </div>
+                <Delegations message={entry.message} inGoal={Boolean(goalScope)} />
                 <StewardMessageActions
                   text={entry.message.text}
                   createdAt={entry.message.createdAt}
@@ -1271,6 +1313,28 @@ export function StewardConversation({
     {/* Unified composer shell matching regular chat (collapses to single-line pill on narrow screens). */}
     <div className="steward-composer-slot" ref={composerSlotRef}>
       <div className="steward-composer-inner">
+        {goalScope?.registeredAgents?.length ? (
+          <div className="goal-steward-members" role="group" aria-label={t('loopx.delegation.to')}>
+            <span>{t('loopx.delegation.to')}</span>
+            {goalScope.registeredAgents.map(agent => {
+              const mention = '@' + agent;
+              const included = draft.split(/\s+/).includes(mention);
+              return <button key={agent} type="button" disabled={busy || messages === null}
+                aria-pressed={included} onClick={() => {
+                  unconfirmedPost.current = null;
+                  const words = draft.split(/(\s+)/);
+                  if (included) {
+                    const index = words.indexOf(mention);
+                    words.splice(index, 2);
+                    setDraft(words.join(''));
+                  } else {
+                    setDraft((draft ? draft.trimEnd() + ' ' : '') + mention + ' ');
+                  }
+                  textareaRef.current?.focus();
+                }}>{agent}</button>;
+            })}
+          </div>
+        ) : null}
         <form className="composer steward-composer" onSubmit={event => { event.preventDefault(); void send(draft); }}>
           <div className="composer-anchor" ref={composerAnchorRef}>
             {mentionActive ? (
@@ -1405,7 +1469,7 @@ export function StewardConversation({
                 ref={textareaRef}
                 rows={1}
                 value={draft}
-                placeholder={t('loopx.stewardAskInput')}
+                placeholder={goalScope ? t('loopx.goalSteward.ask') : t('loopx.stewardAskInput')}
                 disabled={busy || messages === null}
                 aria-label={t('composer.message')}
                 aria-controls={mentionActive ? mentionId : undefined}

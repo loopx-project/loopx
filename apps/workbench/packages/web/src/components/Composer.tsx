@@ -287,12 +287,6 @@ interface Props {
   right: ReactNode;
   /** Host-owned extension actions stay reachable when the phone composer is collapsed. */
   composerActions?: ReactNode;
-  /** Manual dispatch entry housed inside the bottom-left '+' popover menu. */
-  onManualDispatch?: (draftText: string) => void;
-  /** Default dispatch preset settings entry housed inside the bottom-left '+' popover menu. */
-  onOpenDispatchPresets?: () => void;
-  /** Compact subtitle summarizing the active default dispatch preset inside the '+' menu. */
-  dispatchPresetHint?: string | null;
   voiceControls?: ReactNode;
   /** The agent's own slash commands. */
   commands: SlashCommand[];
@@ -386,9 +380,6 @@ export function Composer({
   left,
   right,
   composerActions,
-  onManualDispatch,
-  onOpenDispatchPresets,
-  dispatchPresetHint,
   voiceControls,
   commands,
   goal,
@@ -1687,9 +1678,6 @@ export function Composer({
                 collaboration={collaboration ? { active: !!collaborationActive, open: () => setCollaborationSignal(value => value + 1) } : undefined}
                 attachDisabled={Boolean(attachmentsBlocked)}
                 attachTitle={attachBlocked ? t('composer.attachBlocked', attachBlocked) : attachNote ?? t('composer.attachHint')}
-                onManualDispatch={onManualDispatch ? () => onManualDispatch(draftRef.current.text.trim()) : undefined}
-                onOpenDispatchPresets={onOpenDispatchPresets}
-                dispatchPresetHint={dispatchPresetHint}
                 onReference={referenceSource ? () => openReferences() : undefined}
                 onAttach={() => fileRef.current?.click()} onGoal={chooseGoal} onBrowse={browse} />}
             </Popover>}

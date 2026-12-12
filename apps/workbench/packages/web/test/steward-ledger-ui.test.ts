@@ -603,7 +603,7 @@ test('StewardOverview provides unified 4-way tier filters, Core source health no
     assert.equal(filterCount('observed'), 1);
     assert.equal(filterCount('all'), 2, 'totalCount must equal goalCount + supervisedCount + observedCount');
     assert.equal(
-      renderer!.root.findAllByProps({ 'aria-label': '受督办任务' }).length,
+      renderer!.root.findAllByProps({ 'aria-label': '已派发任务' }).length,
       0,
       'Supervised group must not render promoted tasks in "all" view when supervisedCount is 0',
     );

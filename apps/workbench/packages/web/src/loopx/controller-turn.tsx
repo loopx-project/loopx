@@ -21,7 +21,7 @@ export interface ControllerSuppressionState {
 /**
  * Ordinary Hub approvals/plans and main-conversation Steward supervision surfaces
  * cannot run against a C1 Controller turn or while its discovery/recovery is pending;
- * rendering ActionSheet hides ControllerTurnNotice/composer and rendering LoopSupervisionBar
+ * rendering ActionSheet hides ControllerTurnNotice/composer and rendering the task controls
  * exposes dead MainConversationDock controls.
  */
 export function suppressOrdinaryActionSheet(controller: ControllerSuppressionState): boolean {
@@ -31,7 +31,7 @@ export function suppressOrdinaryActionSheet(controller: ControllerSuppressionSta
 /**
  * Gate main-conversation Goal binding and Steward matter polling on the same C1 suppression
  * predicate so attached, discovering, or unavailable Controller sessions never poll
- * Steward state or render LoopSupervisionBar / MainConversationDock / LoopInlineTaskCards.
+ * Steward state or render MainConversationDock / LoopInlineTaskCards.
  */
 export function resolveMainConversationGoalId(
   controller: ControllerSuppressionState,

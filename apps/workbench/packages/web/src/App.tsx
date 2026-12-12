@@ -124,7 +124,7 @@ import { StewardOverview } from './components/StewardOverview';
 import { buildStewardBoardModel, useStewardSurface, type StewardBoardLaneId } from './loopx/steward-board';
 import { useConversationOpening, useLoopxStatus } from './loopx/use-status';
 import { getLoopxHostId, setLoopxHostId } from './loopx/host-url';
-import { failureLabel, needsYouGoalIds, resolveStewardMonitorGoal, sortGoalTree, type LoopxGoal } from './loopx/status';
+import { failureLabel, resolveStewardMonitorGoal, sortGoalTree, type LoopxGoal } from './loopx/status';
 import { fetchLarkBridgeSnapshot, resolveBoundStewardGoalId, type LarkBridgeSnapshot } from './loopx/lark-bridge';
 import { ActivityPage } from './components/ActivityPage';
 import { ContinuationSwitch, LaunchedConversation, ManagedConversation } from './components/OriginalConversations';
@@ -133,11 +133,9 @@ import { AgentHandoffDialog } from './components/AgentHandoffDialog';
 import { GoalDetails } from './components/GoalDetails';
 import { GoalsPage } from './components/GoalsPage';
 import {
-  countNeedsYouGoals,
+  directoryNeedsYouIds,
   goalReaderHash,
-  resolveGoalDirectoryDestination,
   syncGoalReaderSection,
-  type GoalsDirectoryItem,
   type GoalsPageFilter,
 } from './loopx/goals-page';
 import { LoopxGoalGroup } from './components/LoopxGoalGroup';
@@ -152,13 +150,12 @@ import { MainConversationDock, type MainDockTab } from './components/MainConvers
 import { EntityDetailDrawer } from './components/EntityDetailDrawer';
 import type { EntityTarget } from './components/EntityMarkdown';
 import { DispatchSettingsSection } from './components/DispatchSettingsSection';
-import type { TimelinePlanCardSubmit } from './components/TimelineLoopCards';
 import { EMPTY_DISPATCH_PRESET_SETTINGS, type DispatchPresetSettings } from '../../daemon/src/dispatch-presets';
 import type { EntityLinkItem } from './markdown-links';
 import { fetchGoalTasks, type Task as LoopxTodoTask } from './loopx/tasks';
 import { LoopCycleIcon } from './components/LoopCycleIcon';
 import { LoopRightRail } from './components/LoopRightRail';
-import { parseLoopSupervisionIntent, recordLoopTaskSeen, useLoopMatterState } from './loopx/supervision';
+import { recordLoopTaskSeen, useLoopMatterState } from './loopx/supervision';
 import { SendCancelled } from './drafts';
 import { canContinueLaunch, defaultGoalPermission, fetchGoalCapabilities, goalOf, hasLinkedReceiver, LoopxError, type AgentHandoff, type GoalAgentCapability, type GoalPermission, type LaunchImage } from './loopx/launch';
 import { ExtensionsPage } from './components/ExtensionsPage';
@@ -1046,7 +1043,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
   // The LoopX core status: the Goals group, the work pages and the steward brief all read this.
   const loopxRead = useLoopxStatus(token, 15000, hostId, opening.pending);
   const loopxStatus = loopxRead.status;
-  const loopxNeedsYou = useMemo(() => needsYouGoalIds(loopxStatus?.attention ?? []), [loopxStatus]);
+  const loopxNeedsYou = useMemo(() => directoryNeedsYouIds(loopxStatus?.goals ?? [], loopxStatus?.attention ?? []), [loopxStatus]);
   // A browser alert for each Goal that newly waits on the person. The first read is only the baseline.
   const alertSeen = useRef<Set<string> | null>(null);
   const openGoalRef = useRef<(goalId: string | null, section?: GoalSection | null, reportId?: string | null) => void>(() => undefined);
@@ -1099,11 +1096,12 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
   // The managed conversation directory is scoped by Core Goal and employee. A host thread
   // can share that Goal while retaining an entirely different transcript.
   const readerGoalId = !selectedId && goalReaderAvailable && goalRequest?.goalId
-    && (view === 'goals' || (view === 'steward' && goalRequest.section === 'conversations'))
+    && (view === 'goals' || (view === 'steward' && (goalRequest.section === 'conversations' || goalRequest.section === 'steward')))
     ? goalRequest.goalId
     : null;
   const onGoals = view === 'goals' && !selectedId && !readerGoalId && goalReaderAvailable;
   const readerGoal = readerGoalId ? loopxStatus?.goals.find(goal => goal.goalId === readerGoalId) : undefined;
+  const inGoalSteward = Boolean(readerGoalId && goalRequest?.section === 'steward');
   const readerGoalBoundThread = useMemo(
     () => (readerGoalId ? goalConversation(readerGoalId, threads) : null),
     [readerGoalId, threads],
@@ -1134,7 +1132,8 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
   const extOpen = onExt && extensions && extTarget ? resolveExtensionRoute(extTarget, extensions) : null;
   const extName = extOpen ? extensions?.find((e) => e.manifest.id === extOpen.extensionId)?.manifest.name[locale()] ?? extOpen.extensionId : '';
   /** The name of the page the main area shows instead of a thread, for the top bar; null on a thread. */
-  const viewTitle = readerGoalId ? readerGoal?.title || (loopxStatus ? readerGoalId : t('loopx.goalsPage.title')) : onGoals ? t('loopx.goalsPage.title') : onSettings ? t('sidebar.settings') : onSteward ? t('loopx.steward') : onObservability ? t('obs.title') : onMachines ? t('hosts.machines') : onAgents ? t('agents.title') : onTeams ? t('teams.title') : onSchedules
+  const viewTitle = inGoalSteward && readerGoal ? [readerGoal.title || readerGoal.goalId, t('loopx.goalSteward.title')].join(' / ')
+    : readerGoalId ? readerGoal?.title || (loopxStatus ? readerGoalId : t('loopx.goalsPage.title')) : onGoals ? t('loopx.goalsPage.title') : onSettings ? t('sidebar.settings') : onSteward ? t('loopx.steward') : onObservability ? t('obs.title') : onMachines ? t('hosts.machines') : onAgents ? t('agents.title') : onTeams ? t('teams.title') : onSchedules
       ? t('sidebar.schedules')
       : onActivity
         ? t('activity.title')
@@ -2698,23 +2697,6 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
   };
 
   const send = async (text: string, images: PreparedImage[], mentions?: AgentMention[], videos: PreparedVideo[] = [], onCreated?: (draftKey: string | null) => void, references: string[] = []) => {
-    // Explicit supervision commands in a Goal-backed loop share the exact same native supervision path
-    // (real task grants + GET /api/steward/supervision + tick) instead of letting a plain model reply fake activation.
-    if (
-      selectedId &&
-      selectedMainGoalIdRef.current &&
-      !api.demo &&
-      images.length === 0 &&
-      videos.length === 0 &&
-      (!mentions || mentions.length === 0) &&
-      references.length === 0
-    ) {
-      const supervisionIntent = parseLoopSupervisionIntent(text);
-      if (supervisionIntent) {
-        await loopMatterRef.current.runSupervision(supervisionIntent, 'chat_input');
-        return;
-      }
-    }
     // The terminal wrote to this session after the hub last did. Both sides writing the same session
     // interleaves turns, so ask before joining in again.
     // The composer keeps the draft and its pictures until this settles, so backing out loses nothing.
@@ -2889,47 +2871,17 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
     setView('goals');
     setDrawer(false);
   });
-  const openGoalDetailReader = (goalId: string, section: GoalSection | null = 'overview', cadenceThreadId?: string) => navigate(() => {
+  const openGoalDetailReader = (goalId: string, section: GoalSection | null = 'overview', { stewardDraft, cadenceThreadId }: { stewardDraft?: string; cadenceThreadId?: string } = {}) => navigate(() => {
     setBackStripDismissed(false);
-    setFiles(null); setFilesThreadId(null); setGoalPanel(null);
+    clearOverviewPanels();
+    setFilesThreadId(null);
+    setEntityDetail(null);
+    setEntityFromStewardBoard(false);
     setGoalOrigin(null);
-    setGoalRequest({ goalId, section, ...(cadenceThreadId ? { cadenceContext: { api, threadId: cadenceThreadId } } : {}) });
+    setGoalRequest({ goalId, section, stewardDraft, ...(cadenceThreadId ? { cadenceContext: { api, threadId: cadenceThreadId } } : {}) });
     setGoalDetailFocus(null); setThreadLink(null); setSelectedId(null);
     setView('goals'); setDrawer(false);
   });
-  const openGoalDestination = (
-    goal: Pick<LoopxGoal, 'goalId' | 'registeredAgents'>,
-    boundThread: Thread | null,
-    fromDirectory: boolean,
-  ) => navigate(() => {
-    setBackStripDismissed(false);
-    const dest = resolveGoalDirectoryDestination(goal, boundThread, goalReaderAvailable);
-    if (dest.kind === 'reader') {
-      setFiles(null); setFilesThreadId(null); setGoalPanel(null);
-      setGoalOrigin(null);
-      setGoalRequest({ goalId: goal.goalId, section: dest.section });
-      setGoalDetailFocus(null); setThreadLink(null); setSelectedId(null);
-      setView('goals'); setDrawer(false);
-      return;
-    }
-    if (dest.kind === 'thread') {
-      setGoalOrigin(fromDirectory ? { goalId: goal.goalId, threadId: dest.thread.id } : null);
-      setGoalRequest(null);
-      setThreadLink(null);
-      openThread(dest.thread);
-      return;
-    }
-    openGoal(goal.goalId);
-  });
-  const openGoalFromDirectory = (item: GoalsDirectoryItem) =>
-    openGoalDestination(item.goal, item.boundThread, true);
-  const openGoalDetailFromDirectory = (item: GoalsDirectoryItem) => {
-    if (goalReaderAvailable) {
-      openGoalDetailReader(item.goal.goalId, 'overview');
-      return;
-    }
-    openGoal(item.goal.goalId, 'overview');
-  };
   const openGoalBoundThread = (goalId: string, thread: Thread) => navigate(() => {
     setBackStripDismissed(false);
     setGoalOrigin({ goalId, threadId: thread.id });
@@ -2968,6 +2920,10 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
     setThreadLink(null); setSelectedId(null); setView('ext'); setDrawer(false);
   });
   const openGoal = (goalId: string | null, section: GoalSection | null = null, reportId: string | null = null) => {
+    if (goalId && goalReaderAvailable && !reportId && (!section || section === 'overview' || section === 'steward')) {
+      openGoalDetailReader(goalId, section ?? 'overview');
+      return;
+    }
     const target = goalDestination(goalId, threads);
     navigate(() => {
       if (goalId && section === 'conversations' && goalReaderAvailable) {
@@ -3743,8 +3699,8 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
       loopxRead.failure,
     ],
   );
-  const goalNeeds = selected?.loopxInfo && !selected.loopxInfo.missing && loopxNeedsYou.has(selected.loopxInfo.goalId) ? 1 : 0;
-  const overviewNeeds = onSteward ? (stewardBoardModel.topbarBadge?.count ?? 0) : teamNeeds + goalNeeds;
+  // A Goal decision is signalled on its heading, never as an action on every member.
+  const overviewNeeds = onSteward ? (stewardBoardModel.topbarBadge?.count ?? 0) : teamNeeds;
   const overviewBusy = onSteward ? (loopxRead.loading || stewardSurfaceState.loading) : overviewLoading;
   const goalsChanged = () => {
     loopxRead.reload();
@@ -3801,7 +3757,6 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
     !dispatchedParentByChild.has(thread.id) && isGoalMainConversationThread(thread, goalMainThreadIds);
   const [mainDockTab, setMainDockTab] = useState<MainDockTab | null>(null);
   const [dispatchPresets, setDispatchPresets] = useState<DispatchPresetSettings>(EMPTY_DISPATCH_PRESET_SETTINGS);
-  const [draftPlan, setDraftPlan] = useState<{ threadId: string; id: string; initialTitle: string; createdAt: string } | null>(null);
   const [activeGoalTodos, setActiveGoalTodos] = useState<LoopxTodoTask[]>([]);
 
   useEffect(() => {
@@ -3831,13 +3786,13 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
   }, [token, taskGoalId, todosKey, demo]);
 
   const loopMatter = useLoopMatterState({
+    hostId,
     api: api && !api.demo ? api : null,
     thread: selected && taskGoalId ? selected : null,
     goalId: taskGoalId,
     threads,
     refreshTick: todosKey,
     onChanged: goalsChanged,
-    onApprovalsNeeded: () => setMainDockTab('approvals'),
   });
   const loopMatterRef = useRef(loopMatter);
   loopMatterRef.current = loopMatter;
@@ -3880,126 +3835,6 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
     return pools.find((item) => item.taskId === entityDetail.id || item.id === entityDetail.id) ?? null;
   }, [entityDetail, stewardSurfaceState.surface, loopMatter.surface]);
 
-  const handlePlanCardConfirm = useCallback(async (payload: TimelinePlanCardSubmit) => {
-    if (!api || !selected || !selectedMainGoalId) return;
-    if (payload.mode === 'approval' && payload.planId) {
-      const approved = await api.stewardApprovePlan(payload.planId, payload.overrides, {
-        rememberScope: payload.rememberScope,
-        ...(payload.primaryPreset?.id ? { rememberPresetId: payload.primaryPreset.id } : {}),
-        ...(payload.primaryPreset?.name ? { rememberPresetName: payload.primaryPreset.name } : {}),
-      });
-      if (approved.dispatchPresets) {
-        setDispatchPresets(approved.dispatchPresets);
-      }
-    } else {
-      const binding = goalOf(selected);
-      const cwd = binding?.workspace ?? selected.cwd;
-      await api.stewardTaskPlan({
-        tasks: payload.tasks.map((row) => ({
-          title: row.title,
-          objective: row.objective || row.title,
-          ...(row.permissionMode === 'read_only' ? {} : { doneWhen: [row.objective || row.title] }),
-          cwd,
-          agent: row.agent,
-          model: row.model,
-          effort: row.effort,
-          readonly: row.permissionMode === 'read_only',
-          permissionMode: row.permissionMode,
-          workspace:
-            row.workspace === 'readonly' || row.permissionMode === 'read_only'
-              ? 'none'
-              : row.workspace === 'shared'
-                ? 'existing_queue'
-                : 'new',
-        })),
-        returnRoute: {
-          channel: 'main_conversation',
-          goalId: selectedMainGoalId,
-          parentThreadId: selected.id,
-          originId: selected.id,
-        },
-      });
-      if (payload.rememberScope !== 'none' && payload.primaryPreset) {
-        const preset = payload.primaryPreset;
-        const isCustom = dispatchPresets.customPresets.some((p) => p.id === preset.id);
-        const isBuiltin = Boolean(preset.builtin || preset.id.startsWith('builtin:'));
-        let effectiveId = preset.id;
-        let nextSettings = dispatchPresets;
-        if (!isCustom && !isBuiltin) {
-          nextSettings = await api.patchDispatchPresets({
-            upsertPreset: {
-              id: preset.id,
-              name: preset.name,
-              agent: preset.agent,
-              model: preset.model,
-              effort: preset.effort,
-              permissionMode: preset.permissionMode,
-            },
-          });
-          effectiveId = preset.id;
-        }
-        nextSettings = await api.patchDispatchPresets({
-          ...(payload.rememberScope === 'thread'
-            ? {
-                threadDefault: { threadId: selected.id, presetId: effectiveId },
-                threadAutoDispatch: { threadId: selected.id, enabled: true },
-              }
-            : {
-                globalDefaultPresetId: effectiveId,
-                autoDispatchWithPreset: true,
-              }),
-          ...(isBuiltin
-            ? {
-                builtinSnapshot: {
-                  id: effectiveId,
-                  agent: preset.agent,
-                  model: preset.model,
-                  effort: preset.effort,
-                  permissionMode: preset.permissionMode,
-                },
-              }
-            : {}),
-        });
-        setDispatchPresets(nextSettings);
-      }
-      setDraftPlan(null);
-    }
-    loopMatterRef.current.reloadNow();
-    void refreshThreads();
-  }, [api, dispatchPresets, refreshThreads, selected, selectedMainGoalId]);
-
-  const inlinePlanIds = useMemo(() => {
-    const ids = new Set<string>();
-    if (!selected || !selectedMainGoalId || controllerSuppressed) return ids;
-    for (const item of loopMatter.classifiedTasks) {
-      if (item.task.status === 'awaiting_approval') {
-        ids.add(item.task.planId || item.task.id);
-      }
-    }
-    return ids;
-  }, [selected, selectedMainGoalId, controllerSuppressed, loopMatter.classifiedTasks]);
-
-  const focusInlinePlanCard = useCallback((planId: string) => {
-    const root = scrollerRef.current ?? document;
-    const escaped = planId.replace(/"/g, '\\"');
-    const el =
-      root.querySelector(`[data-testid="timeline-plan-card"][data-plan-id="${escaped}"]`) ??
-      root.querySelector('[data-testid="timeline-plan-card"]');
-    el?.scrollIntoView({ behavior: 'smooth', block: 'center' });
-  }, []);
-
-  const handlePlanCardCancel = useCallback(async (planId: string | null) => {
-    if (planId && api) {
-      await api.stewardRejectPlan(planId);
-      loopMatterRef.current.reloadNow();
-      void refreshThreads();
-      return;
-    }
-    setDraftPlan(null);
-  }, [api, refreshThreads]);
-
-  const selectedMainGoalIdRef = useRef(selectedMainGoalId);
-  selectedMainGoalIdRef.current = selectedMainGoalId;
   const selectedAttention = useMemo(
     () => (selectedMainGoalId ? loopxStatus?.attention.find((a) => a.goalId === selectedMainGoalId) : undefined),
     [loopxStatus, selectedMainGoalId],
@@ -4276,17 +4111,14 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
           coreDirectory={goalReaderAvailable && !merging ? {
             active: onGoals || Boolean(readerGoalId),
             goals: loopxStatus?.goals ?? [],
-            needsCount: countNeedsYouGoals(loopxStatus?.goals ?? [], loopxStatus?.attention ?? []),
+            needsCount: loopxNeedsYou.size,
             pending: loopxRead.loading && !loopxStatus,
             failure: loopxRead.failure ? failureLabel(loopxRead.failure) : null,
             retry: loopxRead.reload,
             selectedGoalId: readerGoalId,
             openPage: openGoalsPage,
             leave: leaveGoals,
-            open: goalId => {
-              const found = loopxStatus?.goals.find(goal => goal.goalId === goalId) ?? { goalId, registeredAgents: undefined };
-              openGoalDestination(found, goalConversation(goalId, threads), false);
-            },
+            open: goalId => openGoalDetailReader(goalId),
           } : undefined}
           members={teamMembers}
           dispatchedChildren={dispatchedChildren}
@@ -4464,15 +4296,15 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
               )}
             </div>
           )}
-          {readerGoalId && readerGoalBoundThread && (
+          {readerGoalId && readerGoal && (
             <div className="topbar-actions">
               <button
                 type="button"
                 className="ghost goals-action-btn"
-                data-testid="managed-goal-open-main"
-                onClick={() => openGoalBoundThread(readerGoalId, readerGoalBoundThread)}
+                data-testid="managed-goal-steward-switch"
+                onClick={() => openGoalDetailReader(readerGoalId, inGoalSteward ? 'overview' : 'steward')}
               >
-                {t('loopx.goalsPage.openMainChat')}
+                {t(inGoalSteward ? 'loopx.tabOverview' : 'loopx.goalSteward.title')}
               </button>
             </div>
           )}
@@ -4527,7 +4359,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
                   className="ghost goals-action-btn topbar-goal-detail-btn"
                   data-testid="thread-open-goal-detail"
                   title={t('loopx.goalsPage.openDetail')}
-                  onClick={() => openGoalDetailReader(selectedBoundGoalId, 'overview', selected!.id)}
+                  onClick={() => openGoalDetailReader(selectedBoundGoalId, 'overview', { cadenceThreadId: selected!.id })}
                 >
                   <IconInfo size={14} />
                   <span>{t('loopx.goalsPage.openDetail')}</span>
@@ -4815,8 +4647,18 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
               onQueryChange={setGoalsQuery}
               onRetry={loopxRead.reload}
               onNewGoal={demo || hostId ? undefined : () => newMain()}
-              onOpenGoal={openGoalFromDirectory}
-              onOpenGoalDetail={openGoalDetailFromDirectory}
+              onOpenGoal={item => openGoalDetailReader(item.goal.goalId)}
+              onOpenGoalSteward={item => openGoalDetailReader(item.goal.goalId, 'steward')}
+            />
+          </div>
+        ) : inGoalSteward && readerGoal && !loopxRead.failure ? (
+          <div key={JSON.stringify([hostId, readerGoal.goalId])} className="scroller">
+            <StewardPage
+              token={token}
+              failure={null}
+              goalScope={readerGoal}
+              initialDraft={goalRequest?.stewardDraft}
+              onOpenGoal={id => { if (id === readerGoal.goalId) openGoalDetailReader(id); }}
             />
           </div>
         ) : readerGoalId ? (
@@ -4829,6 +4671,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
                     directReader onChanged={goalsChanged}
                     cadenceThreadId={goalRequest?.cadenceContext?.api === api ? goalRequest.cadenceContext.threadId : undefined}
                     onOpenCadenceThread={thread => openCadenceThread(readerGoalId, thread)}
+                    onAskSteward={draft => openGoalDetailReader(readerGoalId, 'steward', { stewardDraft: draft })}
                     surfaceApi={api} hostId={hostId}
                     onSectionChange={view === 'goals' ? (nextSection) => {
                       setGoalRequest(prev => syncGoalReaderSection(prev, readerGoalId, nextSection));
@@ -4931,17 +4774,9 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
                 selected && selectedMainGoalId && !controllerSuppressed
                   ? {
                       tasks: loopMatter.classifiedTasks,
-                      patrolEvents: loopMatter.loopTimelineEvents ?? loopMatter.loopRecentEvents,
                       agents,
-                      threadId: selected.id,
-                      modelsByAgent,
-                      dispatchPresets,
-                      draftPlan: draftPlan && draftPlan.threadId === selected.id ? draftPlan : null,
                       onOpenChildThread: openReference,
                       onOpenApprovals: () => setMainDockTab('approvals'),
-                      onNeedModels: (agentId) => needModels(agentId),
-                      onConfirmPlan: handlePlanCardConfirm,
-                      onCancelPlan: handlePlanCardCancel,
                     }
                   : null
               }
@@ -5039,19 +4874,10 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
             thread={selected}
             goalId={selectedMainGoalId}
             agents={agents}
-            threads={threads}
-            goal={loopxStatus?.goals.find((g) => g.goalId === selectedMainGoalId)}
-            attention={loopxStatus?.attention.find((a) => a.goalId === selectedMainGoalId)}
-            refreshTick={todosKey}
             sharedState={loopMatter}
             openTab={mainDockTab}
             onOpenTabChange={setMainDockTab}
-            inlineDecision
-            inlinePlanIds={inlinePlanIds}
-            onFocusInlinePlan={focusInlinePlanCard}
-            onOpenDispatchDialog={() => openSettings('dispatch')}
             onOpenOverview={() => { if (desktop === 'open' || sideOpen) { clearOverviewPanels(); setActiveOverviewOpen(true); } else { setActiveOverviewOpen(!activeOverviewOpen); } }}
-            onOpenGeneralSettings={() => openSettings('general')}
             onOpenThread={openReference}
             onFocusCurrentThread={focusCurrentThread}
             onOpenGoal={(gid) => openGoal(gid)}
@@ -5149,18 +4975,6 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
             </button>
           )}
           </>}
-          onManualDispatch={
-            selected && selectedMainGoalId && !controllerSuppressed && !voice.state.active && !handoffActive && !demo
-              ? (draftText) => {
-                  setDraftPlan({
-                    threadId: selected.id,
-                    id: `plan_draft_${Date.now().toString(36)}`,
-                    initialTitle: draftText,
-                    createdAt: new Date().toISOString(),
-                  });
-                }
-              : undefined
-          }
           commands={controller.turn ? [] : commandsByKey[commandsKey] ?? []}
           goal={controller.turn ? undefined : activeCaps?.goal}
           goalState={controller.turn ? undefined : goalView}
