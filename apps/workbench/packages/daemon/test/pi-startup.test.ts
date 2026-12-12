@@ -335,6 +335,54 @@ const waitUntil = async (condition: () => boolean, label = 'condition') => {
   }
 };
 
+for (const overlap of ['admission', 'context'] as const) {
+  test(`queued guidance survives Pi continuation during ${overlap} lookup`, { timeout: 12_000 }, async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'pi-queue-'));
+    const store = new Store(dir);
+    const adapter = new PiRpcAdapter([process.execPath, fixture], { FAKE_PI_STATS_DELAY_MS: '90' });
+    const manager = new ThreadManager(store, new Map([['pi', adapter]]), [dir], new AttachmentStore(dir));
+    try {
+      const { id } = await manager.createThread({ agent: 'pi', cwd: dir });
+      const events = () => manager.listEvents(id, 0);
+      const background = () => events().filter(e => e.type === 'turn.started' && e.data.source === 'background');
+      let preparing = false;
+      let overlapped = false;
+      const hold = async (stage: string) => {
+        if (!preparing || stage !== overlap || overlapped) return;
+        await waitUntil(() => background().length === 2, 'native continuation');
+        overlapped = true;
+      };
+      manager.loopx = {
+        binding: () => null, info: () => null, refuse: () => null,
+        requireOrdinaryTurn: () => hold('admission'),
+        context: async () => { await hold('context'); return ''; },
+      };
+      await manager.startTurn(id, { text: 'trigger-double-bg-turn' });
+      const queued = await manager.startTurn(id, { text: 'use sample B', queue: true, fromUser: true });
+      assert.ok('queued' in queued);
+      preparing = true;
+      await waitUntil(() => overlapped, 'guidance preparation overlapping a background turn');
+      const sid = store.getThread(id)?.agentSessionId;
+      assert.ok(sid);
+      writeFileSync(join(dir, 'bg-turn2-release'), 'done');
+      await waitUntil(() => events().some(e => e.type === 'turn.error') ||
+        (store.getThread(id)?.status === 'idle' && events().filter(e => e.type === 'turn.done').length === 4) ||
+        manager.threadView(id).queued.some(q => q.error), 'guidance completion');
+      assert.deepEqual(events().filter(e => e.type === 'turn.error'), []);
+      assert.equal(manager.threadView(id).queued.length, 0);
+      assert.equal(store.getThread(id)?.agentSessionId, sid);
+      assert.equal(events().filter(e => e.type === 'turn.done').length, 4);
+      const reply = events().filter(e => e.type === 'message.delta' && String(e.data.text).includes('use sample B'));
+      assert.equal(reply.length, 1);
+      assert.ok(!background().some(turn => turn.turnId === reply[0].turnId));
+    } finally {
+      await manager.shutdown();
+      store.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+}
+
 test('back-to-back Pi background turns with delayed stats keep thread running until last turn finishes', { timeout: 10_000 }, async () => {
   const dir = mkdtempSync(join(tmpdir(), 'pi-thread-double-bg-'));
   const projectDir = join(dir, 'work');

@@ -66,7 +66,10 @@ into a LoopX-governed visible goal loop.
 - **Workbench queue** — if the extension starts a run while a Workbench
   message is in flight, Pi accepts it as a native `followUp`. The same request
   starts normally when Pi is idle. A queued response means accepted. Workbench
-  keeps the turn open through `agent_settled`.
+  keeps the turn open through `agent_settled`. In RPC mode the extension
+  releases this event while it checks Quota. Incoming guidance invalidates
+  that check. If a native run starts during Goal lookup, Workbench waits
+  before reapplying the session mode and submitting the message.
 - **Origin limits** — `extension` does not identify which extension sent input.
   A user start without an observed input event compares its text to the last
   injected prompt. Other user starts and custom starts defer continuation only

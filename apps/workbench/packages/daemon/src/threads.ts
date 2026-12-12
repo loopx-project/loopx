@@ -184,6 +184,10 @@ export type ThreadView = Omit<ThreadRecord, 'worktree' | 'writing'> & {
 
 type SubscribedWorkerInput = WorkerSignal & { isCurrent: () => boolean };
 
+// A native turn can start while a previously queued message is being admitted.
+// Keep the original queue entry and retry from its existing finish hook.
+class NativeTurnPreemptedQueue extends Error {}
+
 interface QueuedTurn {
   [subscribedSignal]?: SubscribedWorkerInput;
   routerSignalKeys?: string[];
@@ -3339,6 +3343,7 @@ export class ThreadManager {
         });
         return { turnId };
       }
+      if (fromQueue && this.nativeTurns.get(threadId)?.size) throw new NativeTurnPreemptedQueue();
       if (input.queue !== true) throw new HttpError(409, 'a turn is already running in this thread');
       const queue = this.queues.get(threadId) ?? [];
       const tail = queue.at(-1);
@@ -3420,6 +3425,7 @@ export class ThreadManager {
     if (rawImages.length > 0) {
       await this.checkImages(thread.agent, thread.model, rawImages);
       // The model lookup above can take a moment, so check again before claiming the thread.
+      if (fromQueue && this.nativeTurns.get(threadId)?.size) throw new NativeTurnPreemptedQueue();
       if (this.running.has(threadId)) throw new HttpError(409, 'a turn is already running in this thread');
       if (this.changingModes.has(threadId) || input.workMode === undefined && this.getThread(threadId).workMode !== thread.workMode) throw new HttpError(409, '工作模式已变化，请重新发送');
     }
@@ -3726,6 +3732,10 @@ export class ThreadManager {
     const input = { [subscribedSignal]: next[subscribedSignal], [routerSignalKeys]: next.routerSignalKeys, workMode: next.workMode, text: next.text, displayText: next.displayText, channel: next.channel, ...(next.childTaskReport ? { childTaskReport: next.childTaskReport } : {}), voiceSummary: next.voiceSummary, images: next.images, videos: next.videos, mentions: next.mentions, collaboration: next.collaboration, fromUser: next.fromUser, ...(next.expectedLastTurnId !== undefined ? { expectedLastTurnId: next.expectedLastTurnId } : {}) };
     if (next.references !== undefined) this.queuedReferenceInputs.set(input, next.references);
     this.startTurn(threadId, input, undefined, true, undefined, next.beforeStart, next.assistantSay ? { assistantSay: next.assistantSay } : undefined).catch((err) => {
+      if (err instanceof NativeTurnPreemptedQueue) {
+        if (this.store.getThread(threadId)) this.setQueue(threadId, [next, ...(this.queues.get(threadId) ?? [])]);
+        return;
+      }
       // The source archive retries the unclaimed remainder of a channel-only batch.
       if (err instanceof RouterSignalConflict && next.coalesce?.parts.every(part => part.kind === 'lark')) return;
       // The thread was archived or deleted in the meantime, or the message is no longer acceptable.
@@ -3929,11 +3939,7 @@ export class ThreadManager {
       hooks.emit({ type: 'turn.phase', data: { phase: 'session_start', reused: this.sessions.has(thread.id) } });
       const session = await this.ensureSession(thread);
       hooks.emit({ type: 'turn.phase', data: { phase: 'session_ready' } });
-      if (this.nativeTurns.get(thread.id)?.size) await new Promise<void>(resolve => {
-        const waiters = this.nativeIdle.get(thread.id) ?? new Set<() => void>();
-        waiters.add(resolve);
-        this.nativeIdle.set(thread.id, waiters);
-      });
+      while (this.nativeTurns.get(thread.id)?.size) await this.nextNativeIdle(thread.id);
       if (this.running.get(thread.id)?.cancelRequested || this.closing) {
         // Cancelled while the agent was starting: never send the prompt.
         unread = false;
@@ -4222,6 +4228,14 @@ export class ThreadManager {
     };
   }
 
+  private nextNativeIdle(threadId: string): Promise<void> {
+    return new Promise(resolve => {
+      const waiters = this.nativeIdle.get(threadId) ?? new Set<() => void>();
+      waiters.add(resolve);
+      this.nativeIdle.set(threadId, waiters);
+    });
+  }
+
   private async ensureSession(thread: ThreadRecord): Promise<AgentSession> {
     const pending = this.sessionStarts.get(thread.id);
     if (pending) return pending;
@@ -4232,6 +4246,9 @@ export class ThreadManager {
   }
 
   private async createSession(thread: ThreadRecord): Promise<AgentSession> {
+    // Goal context lookup can overlap an automatic run. Reusing a session
+    // applies its work mode, which is already a mutation of the live agent.
+    while (this.nativeTurns.get(thread.id)?.size) await this.nextNativeIdle(thread.id);
     const personalScope = Boolean(this.personal.environment(thread.id));
     const adapter = this.adapters.get(thread.agent);
     if (!adapter) throw new Error(`unknown agent: ${thread.agent}`);

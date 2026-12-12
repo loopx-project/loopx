@@ -27,7 +27,7 @@ let cliReply;
 const childProcess = createRequire(import.meta.url)("node:child_process");
 childProcess.execFile = Object.assign(() => {}, {
   [Symbol.for("nodejs.util.promisify.custom")]: async (_binary, args) => ({
-    stdout: JSON.stringify(cliReply(args)),
+    stdout: JSON.stringify(await cliReply(args)),
   }),
 });
 syncBuiltinESMExports();
@@ -38,6 +38,7 @@ async function harness(t, { prime = true } = {}) {
   const file = path.join(directory, "session.jsonl");
   const commands = new Map(), tools = new Map(), events = new Map();
   const outgoing = [], notices = [];
+  const delivery = Promise.withResolvers();
   let idle = true, probes = 0;
   cliReply = args => {
     if (args.includes("should-run")) {
@@ -58,7 +59,7 @@ async function harness(t, { prime = true } = {}) {
     registerTool: tool => tools.set(tool.name, tool),
     registerEntryRenderer() {}, appendEntry() {},
     on: (name, handler) => events.set(name, handler),
-    sendUserMessage: text => outgoing.push(text),
+    sendUserMessage: text => { outgoing.push(text); if (text === "Synthetic task body") delivery.resolve(text); },
   };
   extension(pi);
   const ctx = {
@@ -90,10 +91,35 @@ async function harness(t, { prime = true } = {}) {
     assert.equal((await read()).autoResume, true);
   }
   notices.length = 0;
-  return {directory, emit, command, read, settle, outgoing, notices,
+  return {directory, ctx, delivery, emit, command, read, settle, outgoing, notices,
     restart: async () => { await emit("session_shutdown"); extension(pi); },
     busy: () => { idle = false; }, probes: () => probes};
 }
+
+test("RPC settlement releases the hub before a quota probe finishes and honors intervening input",
+  {timeout: 5000}, async t => {
+    const h = await harness(t, {prime: false});
+    h.ctx.mode = "rpc";
+    const admitted = Promise.withResolvers();
+    const checking = Promise.withResolvers();
+    const normal = cliReply;
+    cliReply = async args => {
+      checking.resolve();
+      await admitted.promise;
+      return normal(args);
+    };
+    const first = h.settle();
+    await checking.promise;
+    await first;
+    await h.emit("input", {source: "rpc", text: "Check sample B"});
+    cliReply = normal;
+    admitted.resolve();
+    await h.settle();
+    assert.equal(await h.delivery.promise, "Synthetic task body");
+    assert.equal(h.probes(), 2);
+    assert.equal(h.outgoing.length, 1);
+    assert.equal((await h.read()).autoResume, true);
+  });
 
 for (const source of ["interactive", "rpc"]) {
   for (const streamingBehavior of ["steer", "followUp"]) {
