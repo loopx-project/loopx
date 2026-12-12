@@ -268,7 +268,7 @@ def _resolve_managed_advancement_operation_id(
     *,
     quota_decision: Mapping[str, Any] | None = None,
     decision_builder: Callable[[str], Mapping[str, Any] | None] | None = None,
-    on_wait: Callable[[], None] | None = None,
+    on_wait: Callable[[bool], None] | None = None,
     recover: Recover | None = None,
     max_turns: int = DEFAULT_BOUNDED_PROGRESS_MAX_TURNS,
 ) -> str | None:
@@ -284,7 +284,7 @@ def _resolve_managed_advancement_operation_id(
 def _next_advancement(
     store: Any, actor: dict[str, Any], *, base: str, todo_ids: set[str],
     decision_for: Callable[[str, str], Mapping[str, Any] | None],
-    on_wait: Callable[[], None] | None = None,
+    on_wait: Callable[[bool], None] | None = None,
     recover: Recover | None = None,
     max_turns: int = DEFAULT_BOUNDED_PROGRESS_MAX_TURNS,
 ) -> str | None:
@@ -346,7 +346,7 @@ def _next_advancement(
                     and isinstance(effects, Mapping) and effects.get("state_written") is False
                     and isinstance(origin, Mapping) and origin.get("goal_id") == actor.get("goal_id")
                     and origin.get("agent_id") == actor.get("agent_id")):
-                on_wait()
+                on_wait(last.get("task_read_only") is True)
             return None
     return candidate_operation
 
@@ -533,8 +533,8 @@ def advance_idle_session(service: Any, monitor: Any, actor: dict[str, Any]) -> d
         )
     ]
 
-    def retained_wait() -> None:
-        record_check(service.controller, session, "retained_wait")
+    def retained_wait(read_only: bool) -> None:
+        record_check(service.controller, session, "retained_wait", **({"task_read_only": True} if read_only else {}))
 
     def decision_for(todo_id: str, turn_id: str) -> Mapping[str, Any] | None:
         return _bound_continuation_decision(

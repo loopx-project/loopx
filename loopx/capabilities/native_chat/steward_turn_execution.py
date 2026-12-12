@@ -283,7 +283,7 @@ def execute_steward_turn(
     governance_work = False
     report_launch_rejected = False
     managed_answer = ""
-    stop_answers: dict[tuple[object, object], str] = {}
+    stop_answers: dict[tuple[object, object], tuple[str, bool]] = {}
     managed_lease: dict[str, object] | None = None
     managed_lease_request: dict[str, object] | None = None
     host_usage: Mapping[str, object] | None = None
@@ -527,6 +527,8 @@ def execute_steward_turn(
                 "authority": authority,
                 "validation": validation_basis["plan"],
                 "task_lease": managed_lease,
+                "goal_workspace_path": admitted["goal_workspace_path"],
+                **({"creation_read_only": True} if admitted.get("creation_read_only") is True else {}),
                 **({"registered_watch": request["registered_watch"]} if "registered_watch" in request else {}),
             }
             if request["host"] == "oar":
@@ -732,14 +734,14 @@ def execute_steward_turn(
         if managed_turn or steward_advancement:
             managed_answer = str(built.get("summary") or "")
         kind = built.get("result_kind")
-        if managed_native and not dispatch_governance and (
-            kind == "user_action_required" or (observation_only and kind == "wait")
-        ):
-            stopped_answer = managed_answer
+        if managed_native and not dispatch_governance and kind in ("user_action_required", "wait"):
+            # An observation in the original Chat result, never a grant for a later task.
+            read_only = managed_policy is not None and managed_policy.get("type") == "readOnly"
+            stopped_answer = managed_answer if kind == "user_action_required" or observation_only else ""
             next_action = built.get("next_action")
             if kind == "user_action_required" and isinstance(next_action, str) and next_action != managed_answer:
                 stopped_answer = "\n\n".join(filter(None, (managed_answer, next_action)))
-            stop_answers[(built["turn_key"], kind)] = stopped_answer
+            stop_answers[(built["turn_key"], kind)] = (stopped_answer, read_only)
         return built
 
     argv = [
@@ -1021,7 +1023,10 @@ def execute_steward_turn(
             result.update(ok=True, result_kind="user_action_required")
     managed_stop_answer = ""
     if preparation_status is None and result.get("status") == "stopped":
-        managed_stop_answer = stop_answers.get((result.get("resume_turn_key"), result.get("result_kind")), "")
+        managed_stop_answer, read_only = stop_answers.get(
+            (result.get("resume_turn_key"), result.get("result_kind")), ("", False))
+        if read_only:
+            result["task_read_only"] = True
     _append_native_result_with_readback(host, session_id=session_id, turn_id=turn_id, result=result)
     return finalize_steward_execution_response(
         host,
