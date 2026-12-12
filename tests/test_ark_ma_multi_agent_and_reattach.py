@@ -1,0 +1,633 @@
+from __future__ import annotations
+
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+from pathlib import Path
+import threading
+import time
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+
+from loopx.capabilities.machine_configuration.builtins import (
+    build_builtin_machine_configuration_registry,
+)
+from loopx.capabilities.machine_configuration.store import machine_configuration_store_path
+from loopx.chat.ark_ma_chat_adapter import (
+    ARK_MA_CHAT_ADAPTER_KIND,
+    ARK_MA_CHAT_AGENT_ID,
+    ArkMaChatAdapter,
+    ArkMaShutdownDetachedError,
+    ark_ma_chat_readiness,
+    format_ark_ma_upstream_turn_id,
+    parse_ark_ma_upstream_turn_id,
+)
+from loopx.chat_runtime import ChatRuntimeController
+from loopx.chat_store import ChatSessionStore
+from loopx.control_plane.turn_driver.ark_ma_http_transport import ArkMaHttpClient
+from loopx.control_plane.turn_driver.ark_ma_machine_config import (
+    ARK_MANAGED_AGENT_NAMESPACE,
+    ARK_MANAGED_AGENT_SCHEMA,
+    normalize_ark_managed_agent_configuration,
+    resolve_ark_ma_agent_binding,
+)
+from loopx.control_plane.turn_driver.ark_ma_turn_host import build_ark_ma_turn_host_runner
+
+
+class _FakeMultiAgentMaState:
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.created_sessions: list[dict[str, Any]] = []
+        self.events_by_session: dict[str, list[dict[str, Any]]] = {}
+        self.session_status: dict[str, str] = {}
+        self.user_message_posts: int = 0
+        self.interrupt_posts: int = 0
+        self.tool_results_received: list[dict[str, Any]] = []
+        self.hold_turn_until_release: bool = False
+        self.turn_post_seen = threading.Event()
+        self.release_turn = threading.Event()
+        self.next_reply_text: str = "completed after restart"
+        self.require_tool_on_turn: dict[str, Any] | None = None
+
+
+def _start_fake_server(state: _FakeMultiAgentMaState) -> tuple[ThreadingHTTPServer, str]:
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+            return
+
+        def _send_json(self, code: int, payload: dict[str, Any]) -> None:
+            body = json.dumps(payload).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self) -> None:  # noqa: N802
+            path = self.path.split("?", 1)[0]
+            parts = [part for part in path.split("/") if part]
+            if len(parts) == 4 and parts[:3] == ["api", "v3", "sessions"]:
+                sid = parts[3]
+                with state.lock:
+                    status = state.session_status.get(sid, "idle")
+                self._send_json(200, {"id": sid, "status": status})
+                return
+            if len(parts) == 5 and parts[:3] == ["api", "v3", "sessions"] and parts[4] == "events":
+                sid = parts[3]
+                with state.lock:
+                    events = list(state.events_by_session.get(sid, []))
+                self._send_json(200, {"data": events, "has_more": False})
+                return
+            self._send_json(404, {"error": "not found"})
+
+        def do_POST(self) -> None:  # noqa: N802
+            length = int(self.headers.get("Content-Length") or "0")
+            body = json.loads(self.rfile.read(length).decode("utf-8")) if length else {}
+            path = self.path.split("?", 1)[0]
+            parts = [part for part in path.split("/") if part]
+            if parts == ["api", "v3", "sessions"]:
+                with state.lock:
+                    sid = f"sesn-test-{len(state.created_sessions) + 1}"
+                    state.created_sessions.append({"id": sid, **body})
+                    state.events_by_session[sid] = []
+                    state.session_status[sid] = "idle"
+                self._send_json(200, {"id": sid, "status": "idle"})
+                return
+            if len(parts) == 5 and parts[:3] == ["api", "v3", "sessions"] and parts[4] == "events":
+                sid = parts[3]
+                incoming = body.get("events") or []
+                first = incoming[0] if incoming else {}
+                ev_type = str(first.get("type") or "")
+                if ev_type == "user.interrupt":
+                    with state.lock:
+                        state.interrupt_posts += 1
+                    self._send_json(200, {"data": [{"id": "evt-int"}]})
+                    return
+                if ev_type == "user.tool_result":
+                    with state.lock:
+                        ev_list = state.events_by_session.setdefault(sid, [])
+                        tr_id = f"evt-tr-{len(ev_list) + 1}"
+                        stored_tr = {"id": tr_id, **first}
+                        state.tool_results_received.append(stored_tr)
+                        ev_list.append(stored_tr)
+                        tool_out = ""
+                        for block in first.get("content") or []:
+                            if isinstance(block, dict):
+                                tool_out += str(block.get("text") or "")
+                        is_err = bool(first.get("is_error"))
+                        reply = f"tool_result(is_error={is_err}): {tool_out}"
+                        ev_list.append({
+                            "id": f"evt-msg-{len(ev_list) + 1}",
+                            "type": "agent.message",
+                            "content": [{"type": "text", "text": reply}],
+                        })
+                        ev_list.append({
+                            "id": f"evt-idle-{len(ev_list) + 1}",
+                            "type": "session.status_idle",
+                            "stop_reason": {"type": "end_turn"},
+                        })
+                        state.session_status[sid] = "idle"
+                    self._send_json(200, {"data": [{"id": tr_id}]})
+                    return
+                if ev_type == "user.message":
+                    with state.lock:
+                        state.user_message_posts += 1
+                        ev_list = state.events_by_session.setdefault(sid, [])
+                        anchor_id = f"evt-user-{len(ev_list) + 1}"
+                        ev_list.append({"id": anchor_id, "type": "user.message", "content": first.get("content")})
+                        if state.hold_turn_until_release:
+                            state.session_status[sid] = "running"
+                            state.turn_post_seen.set()
+                        elif state.require_tool_on_turn is not None:
+                            tool_spec = dict(state.require_tool_on_turn)
+                            state.require_tool_on_turn = None
+                            tu_id = f"evt-tu-{len(ev_list) + 1}"
+                            ev_list.append({
+                                "id": tu_id,
+                                "type": "agent.tool_use",
+                                "name": tool_spec["name"],
+                                "input": tool_spec["input"],
+                            })
+                            ev_list.append({
+                                "id": f"evt-ra-{len(ev_list) + 1}",
+                                "type": "session.status_idle",
+                                "stop_reason": {"type": "requires_action", "event_ids": [tu_id]},
+                            })
+                            state.session_status[sid] = "idle"
+                        else:
+                            ev_list.append({
+                                "id": f"evt-msg-{len(ev_list) + 1}",
+                                "type": "agent.message",
+                                "content": [{"type": "text", "text": state.next_reply_text}],
+                            })
+                            ev_list.append({
+                                "id": f"evt-idle-{len(ev_list) + 1}",
+                                "type": "session.status_idle",
+                                "stop_reason": {"type": "end_turn"},
+                            })
+                            state.session_status[sid] = "idle"
+                    self._send_json(200, {"data": [{"id": anchor_id}]})
+                    return
+            self._send_json(404, {"error": "not found"})
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    return server, f"http://127.0.0.1:{port}/api/v3"
+
+
+def test_ark_ma_machine_config_normalization_and_precedence(tmp_path: Path) -> None:
+    registry = build_builtin_machine_configuration_registry()
+    assert ARK_MANAGED_AGENT_NAMESPACE in registry.namespace_ids
+
+    normalized = normalize_ark_managed_agent_configuration({
+        "schema_version": ARK_MANAGED_AGENT_SCHEMA,
+        "agent_bindings": {
+            "worker-alpha": {
+                "ark_agent_id": "agent-alpha-001",
+                "environment_id": "env-alpha-001",
+                "vault_ids": ["v1", "v1", "v2"],
+                "read_only_tools": False,
+            },
+            "worker-beta": {
+                "ark_agent_id": "agent-beta-002",
+                "read_only_tools": True,
+            },
+        },
+    })
+    assert normalized["agent_bindings"]["worker-alpha"]["vault_ids"] == ["v1", "v2"]
+    assert normalized["agent_bindings"]["worker-beta"]["read_only_tools"] is True
+
+    with pytest.raises(ValueError, match="unsupported fields"):
+        normalize_ark_managed_agent_configuration({
+            "schema_version": ARK_MANAGED_AGENT_SCHEMA,
+            "agent_bindings": {"worker-alpha": {"ark_agent_id": "agent-1", "extra": 1}},
+        })
+
+    runtime_root = tmp_path / "runtime"
+    cfg_path = machine_configuration_store_path(runtime_root)
+    cfg_path.parent.mkdir(parents=True, exist_ok=True)
+    cfg_path.write_text(
+        json.dumps({
+            "schema_version": "loopx_machine_configuration_v0",
+            "namespaces": {ARK_MANAGED_AGENT_NAMESPACE: normalized},
+        }),
+        encoding="utf-8",
+    )
+
+    env = {
+        "LOOPX_ARK_MA_AGENT_ID": "agent-global-999",
+        "LOOPX_ARK_MA_ENVIRONMENT_ID": "env-global-999",
+        "LOOPX_ARK_MA_BASE_URL": "http://127.0.0.1:1/api/v3",
+        "ARK_API_KEY": "test-key",
+    }
+    alpha = resolve_ark_ma_agent_binding(runtime_root, managed_agent_id="worker-alpha", environ=env)
+    assert alpha.ark_agent_id == "agent-alpha-001"
+    assert alpha.environment_id == "env-alpha-001"
+    assert alpha.vault_ids == ("v1", "v2")
+    assert alpha.read_only_tools is False
+    assert alpha.source == "machine_configuration"
+
+    beta = resolve_ark_ma_agent_binding(runtime_root, managed_agent_id="worker-beta", environ=env)
+    assert beta.ark_agent_id == "agent-beta-002"
+    assert beta.environment_id == "env-global-999"
+    assert beta.read_only_tools is True
+
+    fallback = resolve_ark_ma_agent_binding(runtime_root, managed_agent_id="worker-other", environ=env)
+    assert fallback.ark_agent_id == "agent-global-999"
+    assert fallback.source == "env_global"
+
+    # Readiness succeeds with only per-agent machine bindings (no global LOOPX_ARK_MA_AGENT_ID).
+    readiness = ark_ma_chat_readiness(
+        environ={"LOOPX_ARK_MA_BASE_URL": "http://127.0.0.1:1/api/v3", "ARK_API_KEY": "test-key"},
+        runtime_root=runtime_root,
+    )
+    assert readiness == {"available": True, "transport": "http"}
+
+    # build_ark_ma_turn_host_runner also resolves per-agent binding when --ark-ma-agent-id is omitted.
+    args = SimpleNamespace(
+        agent_id="worker-beta",
+        ark_ma_agent_id=None,
+        ark_ma_environment_id=None,
+        ark_ma_env=None,
+        ark_ma_profile=None,
+        ark_ma_base_url=None,
+        ark_ma_vault_id=None,
+        ark_ma_cli=None,
+        timeout_seconds=30.0,
+        goal_id=None,
+    )
+    runner = build_ark_ma_turn_host_runner(
+        args,
+        runtime_root=runtime_root,
+        registry_path=tmp_path / "registry.json",
+    )
+    assert callable(runner)
+
+
+def test_multi_agent_distinct_ark_ids_and_read_only_guardrail(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    state = _FakeMultiAgentMaState()
+    server, base_url = _start_fake_server(state)
+    try:
+        runtime_root = tmp_path / "runtime"
+        work_dir = tmp_path / "workspace"
+        work_dir.mkdir()
+        cfg_path = machine_configuration_store_path(runtime_root)
+        cfg_path.parent.mkdir(parents=True, exist_ok=True)
+        cfg_path.write_text(
+            json.dumps({
+                "schema_version": "loopx_machine_configuration_v0",
+                "namespaces": {
+                    ARK_MANAGED_AGENT_NAMESPACE: {
+                        "schema_version": ARK_MANAGED_AGENT_SCHEMA,
+                        "agent_bindings": {
+                            "agent-eng": {
+                                "ark_agent_id": "agent-eng-111",
+                                "environment_id": "env-eng-111",
+                                "read_only_tools": False,
+                            },
+                            "agent-ro": {
+                                "ark_agent_id": "agent-ro-222",
+                                "environment_id": "env-ro-222",
+                                "read_only_tools": True,
+                            },
+                        },
+                    }
+                },
+            }),
+            encoding="utf-8",
+        )
+        env = {
+            "LOOPX_ARK_MA_BASE_URL": base_url,
+            "ARK_API_KEY": "secret-test-key",
+            "LOOPX_ARK_MA_SELF_HOSTED_TOOLS": "1",
+        }
+        adapter_eng = ArkMaChatAdapter.start(
+            work_dir=work_dir,
+            managed_agent_id="agent-eng",
+            runtime_root=runtime_root,
+            environ=env,
+        )
+        adapter_ro = ArkMaChatAdapter.start(
+            work_dir=work_dir,
+            managed_agent_id="agent-ro",
+            runtime_root=runtime_root,
+            environ=env,
+        )
+        assert adapter_eng.ark_agent_id == "agent-eng-111"
+        assert adapter_ro.ark_agent_id == "agent-ro-222"
+        assert adapter_ro.default_read_only_tools is True
+        assert [row["agent"]["id"] for row in state.created_sessions] == ["agent-eng-111", "agent-ro-222"]
+
+        # Read-only agent must reject self-hosted write tool at runtime even on normal turn.
+        state.require_tool_on_turn = {
+            "name": "write",
+            "input": {"path": "blocked.txt", "content": "should not write"},
+        }
+        resp = adapter_ro.start_turn("try writing", event_sink=None)
+        assert "is_error=True" in resp["message"]
+        assert not (work_dir / "blocked.txt").exists()
+        assert state.tool_results_received[-1]["is_error"] is True
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_ark_ma_detach_and_restart_reattach_adopted_upstream_and_requires_action(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    state = _FakeMultiAgentMaState()
+    server, base_url = _start_fake_server(state)
+    try:
+        monkeypatch.setenv("LOOPX_ARK_MA_BASE_URL", base_url)
+        monkeypatch.setenv("LOOPX_ARK_MA_AGENT_ID", "agent-reattach-001")
+        monkeypatch.setenv("ARK_API_KEY", "secret-test-key")
+        monkeypatch.setenv("LOOPX_ARK_MA_SELF_HOSTED_TOOLS", "1")
+
+        work_dir = tmp_path / "workspace"
+        work_dir.mkdir()
+        (work_dir / "note.txt").write_text("hello from workspace\n", encoding="utf-8")
+
+        # 1. Verify upstream_turn_id format/parse roundtrip
+        encoded = format_ark_ma_upstream_turn_id("sesn-1", "evt-anchor-1")
+        assert parse_ark_ma_upstream_turn_id(encoded) == ("sesn-1", "evt-anchor-1")
+        assert parse_ark_ma_upstream_turn_id("sesn-1:deadbeef") is None
+
+        # 2. Verify detach_for_shutdown stops polling WITHOUT sending user.interrupt
+        state.hold_turn_until_release = True
+        adapter = ArkMaChatAdapter.start(
+            work_dir=work_dir,
+            client=ArkMaHttpClient(base_url=base_url, api_key_env="ARK_API_KEY", poll_interval_seconds=0.05),
+            self_hosted_tools=True,
+        )
+        captured_anchors: list[str] = []
+        outcome: dict[str, Any] = {}
+
+        def _worker() -> None:
+            try:
+                adapter.start_turn(
+                    "long running task",
+                    event_sink=lambda kind, payload: (
+                        captured_anchors.append(str(payload["upstream_turn_id"]))
+                        if kind == "turn.started" and payload.get("upstream_turn_id")
+                        else None
+                    ),
+                )
+            except BaseException as exc:  # noqa: BLE001
+                outcome["exc"] = exc
+
+        t = threading.Thread(target=_worker, daemon=True)
+        t.start()
+        assert state.turn_post_seen.wait(timeout=5.0)
+        # Wait briefly for anchor callback to fire
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline and not any(a.startswith("arkma:") for a in captured_anchors):
+            time.sleep(0.02)
+        adapter.detach_for_shutdown()
+        t.join(timeout=5.0)
+        assert isinstance(outcome.get("exc"), ArkMaShutdownDetachedError)
+        assert state.interrupt_posts == 0
+        assert state.user_message_posts == 1
+        persisted_upstream_turn_id = [a for a in captured_anchors if a.startswith("arkma:")][-1]
+        upstream_sid, anchor_id = parse_ark_ma_upstream_turn_id(persisted_upstream_turn_id) or ("", "")
+        assert upstream_sid == adapter.session_id
+        assert anchor_id.startswith("evt-user-")
+
+        # 3. Cloud completes while Core is restarted -> recover_exited_turn adopts with 0 duplicate POSTs!
+        with state.lock:
+            ev_list = state.events_by_session[upstream_sid]
+            ev_list.append({
+                "id": "evt-cloud-done-1",
+                "type": "agent.message",
+                "content": [{"type": "text", "text": "adopted answer without duplicate run"}],
+            })
+            ev_list.append({
+                "id": "evt-cloud-idle-1",
+                "type": "session.status_idle",
+                "stop_reason": {"type": "end_turn"},
+            })
+            state.session_status[upstream_sid] = "idle"
+
+        runtime_root = tmp_path / "loopx-runtime"
+        store = ChatSessionStore(runtime_root / "chat")
+        session = store.create_session(
+            goal_id="goal-reattach",
+            managed_agent_id="worker-1",
+            managed_workspace_path=str(work_dir),
+            agent_id=ARK_MA_CHAT_AGENT_ID,
+            executor_endpoint_id=ARK_MA_CHAT_AGENT_ID,
+            adapter_kind=ARK_MA_CHAT_ADAPTER_KIND,
+            upstream_thread_id=upstream_sid,
+            upstream_mode="default",
+            channel_id="agent.worker-1",
+        )
+        turn, _ = store.create_turn(
+            session["session_id"],
+            client_turn_id="client-turn-reattach-1",
+            message="long running task",
+            origin="web",
+        )
+        store.update_turn(
+            session["session_id"],
+            turn["turn_id"],
+            expected_statuses={"queued"},
+            status="running",
+            upstream_turn_id=persisted_upstream_turn_id,
+        )
+        # Simulate dead previous Core PID holding execution lock
+        lock_path = store.turn_execution_lock_path(session["session_id"], turn["turn_id"])
+        from loopx.file_lock import (
+            _lock_id,
+            lock_holder_host_label,
+            lock_holder_machine_id,
+            lock_holder_path,
+        )
+
+        holder_path = lock_holder_path(lock_path)
+        holder_path.parent.mkdir(parents=True, exist_ok=True)
+        holder_record: dict[str, Any] = {
+            "schema_version": "loopx_file_lock_holder_v1",
+            "pid": 99999999,
+            "host": lock_holder_host_label(),
+            "lock_id": _lock_id(lock_path),
+            "agent_id": "loopx-chat",
+            "operation": "execute_chat_turn",
+            "policy": "single_flight",
+            "acquired_at": "2026-12-12T00:00:00Z",
+        }
+        mid = lock_holder_machine_id()
+        if mid is not None:
+            holder_record["machine_id"] = mid
+        holder_path.write_text(json.dumps(holder_record), encoding="utf-8")
+
+        controller = ChatRuntimeController(store=store, codex_bin="codex")
+        try:
+            controller.recover_exited_turn(session["session_id"], turn["turn_id"])
+            wait_deadline = time.monotonic() + 8.0
+            final_turn = None
+            while time.monotonic() < wait_deadline:
+                final_turn = store.load_turn(session["session_id"], turn["turn_id"])
+                if final_turn and final_turn.get("status") in {"completed", "failed", "timed_out"}:
+                    break
+                time.sleep(0.05)
+            assert final_turn is not None
+            assert final_turn["status"] == "completed", final_turn
+            assert final_turn["response"]["message"] == "adopted answer without duplicate run"
+            assert state.user_message_posts == 1  # ZERO duplicate user.message POSTs!
+            final_session = store.load_session(session["session_id"])
+            assert final_session is not None and final_session["active_turn_id"] is None
+        finally:
+            controller.close()
+
+        # 4. Scenario B: Cloud paused on requires_action (read note.txt) across restart -> resumes tool & completes!
+        state.hold_turn_until_release = False
+        sid2 = "sesn-reattach-tool"
+        with state.lock:
+            state.events_by_session[sid2] = [
+                {"id": "evt-u-2", "type": "user.message", "content": [{"type": "text", "text": "read note"}]},
+                {"id": "evt-tu-2", "type": "agent.tool_use", "name": "read", "input": {"path": "note.txt"}},
+                {
+                    "id": "evt-ra-2",
+                    "type": "session.status_idle",
+                    "stop_reason": {"type": "requires_action", "event_ids": ["evt-tu-2"]},
+                },
+            ]
+            state.session_status[sid2] = "idle"
+
+        adapter2 = ArkMaChatAdapter.start(
+            work_dir=work_dir,
+            resume_thread_id=sid2,
+            client=ArkMaHttpClient(base_url=base_url, api_key_env="ARK_API_KEY", poll_interval_seconds=0.05),
+            self_hosted_tools=True,
+        )
+        reattached_resp = adapter2.reattach_turn(anchor_event_id="evt-u-2")
+        assert "is_error=False" in reattached_resp["message"]
+        assert "hello from workspace" in reattached_resp["message"]
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_ark_ma_reattach_fail_closed_without_anchor_and_skips_already_submitted_tool(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    state = _FakeMultiAgentMaState()
+    server, base_url = _start_fake_server(state)
+    try:
+        monkeypatch.setenv("LOOPX_ARK_MA_BASE_URL", base_url)
+        monkeypatch.setenv("LOOPX_ARK_MA_AGENT_ID", "agent-reattach-002")
+        monkeypatch.setenv("ARK_API_KEY", "secret-test-key")
+        monkeypatch.setenv("LOOPX_ARK_MA_SELF_HOSTED_TOOLS", "1")
+
+        work_dir = tmp_path / "workspace"
+        work_dir.mkdir()
+        runtime_root = tmp_path / "loopx-runtime"
+        store = ChatSessionStore(runtime_root / "chat")
+        session = store.create_session(
+            goal_id="goal-fail-closed",
+            managed_agent_id="worker-fc",
+            managed_workspace_path=str(work_dir),
+            agent_id=ARK_MA_CHAT_AGENT_ID,
+            executor_endpoint_id=ARK_MA_CHAT_AGENT_ID,
+            adapter_kind=ARK_MA_CHAT_ADAPTER_KIND,
+            upstream_thread_id="sesn-fc-1",
+            upstream_mode="default",
+            channel_id="agent.worker-fc",
+        )
+        turn, _ = store.create_turn(
+            session["session_id"],
+            client_turn_id="client-turn-no-anchor",
+            message="before post",
+            origin="web",
+        )
+        store.update_turn(
+            session["session_id"],
+            turn["turn_id"],
+            expected_statuses={"queued"},
+            status="running",
+            upstream_turn_id="sesn-fc-1:deadbeef",
+        )
+        lock_path = store.turn_execution_lock_path(session["session_id"], turn["turn_id"])
+        from loopx.file_lock import (
+            _lock_id,
+            lock_holder_host_label,
+            lock_holder_machine_id,
+            lock_holder_path,
+        )
+
+        holder_path = lock_holder_path(lock_path)
+        holder_path.parent.mkdir(parents=True, exist_ok=True)
+        rec: dict[str, Any] = {
+            "schema_version": "loopx_file_lock_holder_v1",
+            "pid": 99999998,
+            "host": lock_holder_host_label(),
+            "lock_id": _lock_id(lock_path),
+            "agent_id": "loopx-chat",
+            "operation": "execute_chat_turn",
+            "policy": "single_flight",
+            "acquired_at": "2026-12-12T00:00:00Z",
+        }
+        mid = lock_holder_machine_id()
+        if mid is not None:
+            rec["machine_id"] = mid
+        holder_path.write_text(json.dumps(rec), encoding="utf-8")
+
+        controller = ChatRuntimeController(store=store, codex_bin="codex")
+        try:
+            controller.recover_exited_turn(session["session_id"], turn["turn_id"])
+            failed = store.load_turn(session["session_id"], turn["turn_id"])
+            assert failed is not None
+            assert failed["status"] == "failed"
+            assert failed["error_code"] == "server_restarted"
+        finally:
+            controller.close()
+
+        # Reattach from earlier user.message when tool_use_1 already had user.tool_result submitted:
+        # must NOT re-execute tool_use_1 and must adopt the final assistant message!
+        sid = "sesn-dedup-tool"
+        with state.lock:
+            state.events_by_session[sid] = [
+                {"id": "evt-u-1", "type": "user.message", "content": [{"type": "text", "text": "check"}]},
+                {"id": "evt-tu-1", "type": "agent.tool_use", "name": "write", "input": {"path": "x.txt", "content": "dup"}},
+                {
+                    "id": "evt-ra-1",
+                    "type": "session.status_idle",
+                    "stop_reason": {"type": "requires_action", "event_ids": ["evt-tu-1"]},
+                },
+                {
+                    "id": "evt-tr-1",
+                    "type": "user.tool_result",
+                    "tool_use_id": "evt-tu-1",
+                    "content": [{"type": "text", "text": "already ran"}],
+                    "is_error": False,
+                },
+                {
+                    "id": "evt-msg-final",
+                    "type": "agent.message",
+                    "content": [{"type": "text", "text": "final after prior tool"}],
+                },
+                {
+                    "id": "evt-idle-final",
+                    "type": "session.status_idle",
+                    "stop_reason": {"type": "end_turn"},
+                },
+            ]
+            state.session_status[sid] = "idle"
+
+        adapter = ArkMaChatAdapter.start(
+            work_dir=work_dir,
+            resume_thread_id=sid,
+            client=ArkMaHttpClient(base_url=base_url, api_key_env="ARK_API_KEY", poll_interval_seconds=0.05),
+            self_hosted_tools=True,
+        )
+        resp = adapter.reattach_turn(anchor_event_id="evt-u-1")
+        assert resp["message"] == "final after prior tool"
+        assert not (work_dir / "x.txt").exists()
+        assert state.tool_results_received == []
+    finally:
+        server.shutdown()
+        server.server_close()

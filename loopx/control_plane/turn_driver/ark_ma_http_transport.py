@@ -819,10 +819,16 @@ class ArkMaHttpClient:
         on_event: Callable[[dict[str, Any]], None] | None,
         tool_use_by_id: dict[str, dict[str, Any]],
         submitted_tool_use_ids: set[str],
+        has_tool_executor: bool = False,
     ) -> tuple[bool, bool, list[str], bool]:
         requires_action_ids: list[str] = []
         saw_non_action_terminal = False
         terminal_seen = False
+        for item in recent_events:
+            if str(item.get("type") or "").strip() == "user.tool_result":
+                raw_tid = item.get("tool_use_id")
+                if isinstance(raw_tid, str) and raw_tid.strip():
+                    submitted_tool_use_ids.add(raw_tid.strip())
         for item in recent_events:
             ev_id = str(item.get("id") or "")
             if ev_id and ev_id in seen_ids:
@@ -844,13 +850,16 @@ class ArkMaHttpClient:
             if ev_type == "agent.tool_use" and ev_id:
                 tool_use_by_id[ev_id] = item
             if ev_type in _TERMINAL_TURN_EVENT_TYPES:
-                terminal_seen = True
+                before_len = len(requires_action_ids)
                 if not self._collect_requires_action_ids(
                     item,
                     submitted_ids=submitted_tool_use_ids,
                     target_ids=requires_action_ids,
                 ):
+                    terminal_seen = True
                     saw_non_action_terminal = True
+                elif (not has_tool_executor) or len(requires_action_ids) > before_len:
+                    terminal_seen = True
         return anchor_seen, terminal_seen, requires_action_ids, saw_non_action_terminal
 
     def send_turn_events(
@@ -862,7 +871,9 @@ class ArkMaHttpClient:
         timeout_seconds: float | None = None,
         idle_timeout_seconds: float | None = None,
         on_event: Callable[[dict[str, Any]], None] | None = None,
+        on_anchor: Callable[[str], None] | None = None,
         cancel_event: threading.Event | None = None,
+        detach_event: threading.Event | None = None,
         tool_executor: Callable[[Mapping[str, Any], float | None], tuple[str, bool]] | None = None,
         max_tool_rounds: int | None = None,
         launch_guard: Callable[[], AbstractContextManager[None]] | None = None,
@@ -878,8 +889,110 @@ class ArkMaHttpClient:
                 failure_kind="executor_timeout",
             )
         deadline = time.monotonic() + timeout_seconds if timeout_seconds is not None else None
-        last_activity = time.monotonic()
         quoted = urllib.parse.quote(session_id, safe="")
+        seen_ids, latest_prior_id = self._prepare_prior_events(
+            session_id,
+            session_thread_id=session_thread_id,
+            deadline=deadline,
+            clear_stale_requires_action=tool_executor is not None,
+            launch_guard=launch_guard,
+        )
+        with (launch_guard() if launch_guard is not None else nullcontext()):
+            anchor_event_id = self._post_user_message(
+                quoted=quoted,
+                text=text,
+                session_thread_id=session_thread_id,
+                deadline=deadline,
+            )
+        if anchor_event_id and on_anchor is not None:
+            on_anchor(anchor_event_id)
+        return self._poll_turn_events(
+            session_id=session_id,
+            quoted=quoted,
+            session_thread_id=session_thread_id,
+            anchor_event_id=anchor_event_id,
+            seen_ids=seen_ids,
+            latest_prior_id=latest_prior_id,
+            deadline=deadline,
+            idle_timeout_seconds=idle_timeout_seconds,
+            on_event=on_event,
+            on_anchor=on_anchor,
+            cancel_event=cancel_event,
+            detach_event=detach_event,
+            tool_executor=tool_executor,
+            max_tool_rounds=max_tool_rounds,
+        )
+
+    def resume_turn_events(
+        self,
+        *,
+        session_id: str,
+        anchor_event_id: str,
+        session_thread_id: str | None = None,
+        timeout_seconds: float | None = None,
+        idle_timeout_seconds: float | None = None,
+        on_event: Callable[[dict[str, Any]], None] | None = None,
+        on_anchor: Callable[[str], None] | None = None,
+        cancel_event: threading.Event | None = None,
+        detach_event: threading.Event | None = None,
+        tool_executor: Callable[[Mapping[str, Any], float | None], tuple[str, bool]] | None = None,
+        max_tool_rounds: int | None = None,
+    ) -> list[dict[str, Any]]:
+        """Reattach to an already-dispatched Ark MA turn from its persisted anchor event ID."""
+        clean_anchor = str(anchor_event_id or "").strip()
+        if not clean_anchor:
+            raise ArkMaClientError(
+                "Ark MA resume_turn_events requires a non-empty anchor_event_id",
+                failure_kind="contract_rejected",
+            )
+        if timeout_seconds is not None and timeout_seconds <= 0:
+            raise ArkMaClientError(
+                "Ark MA HTTP session events resume exceeded timeout_seconds",
+                failure_kind="executor_timeout",
+            )
+        if idle_timeout_seconds is not None and idle_timeout_seconds <= 0:
+            raise ArkMaClientError(
+                "Ark MA HTTP session events resume exceeded idle_timeout_seconds",
+                failure_kind="executor_timeout",
+            )
+        deadline = time.monotonic() + timeout_seconds if timeout_seconds is not None else None
+        quoted = urllib.parse.quote(session_id, safe="")
+        return self._poll_turn_events(
+            session_id=session_id,
+            quoted=quoted,
+            session_thread_id=session_thread_id,
+            anchor_event_id=clean_anchor,
+            seen_ids=set(),
+            latest_prior_id=None,
+            deadline=deadline,
+            idle_timeout_seconds=idle_timeout_seconds,
+            on_event=on_event,
+            on_anchor=on_anchor,
+            cancel_event=cancel_event,
+            detach_event=detach_event,
+            tool_executor=tool_executor,
+            max_tool_rounds=max_tool_rounds,
+        )
+
+    def _poll_turn_events(
+        self,
+        *,
+        session_id: str,
+        quoted: str,
+        session_thread_id: str | None,
+        anchor_event_id: str | None,
+        seen_ids: set[str],
+        latest_prior_id: str | None,
+        deadline: float | None,
+        idle_timeout_seconds: float | None,
+        on_event: Callable[[dict[str, Any]], None] | None,
+        on_anchor: Callable[[str], None] | None,
+        cancel_event: threading.Event | None,
+        detach_event: threading.Event | None,
+        tool_executor: Callable[[Mapping[str, Any], float | None], tuple[str, bool]] | None,
+        max_tool_rounds: int | None,
+    ) -> list[dict[str, Any]]:
+        last_activity = time.monotonic()
 
         def active_deadline() -> float | None:
             idle_dl = (last_activity + idle_timeout_seconds) if idle_timeout_seconds is not None else None
@@ -916,21 +1029,6 @@ class ArkMaHttpClient:
                 return None
             return max(0.0, step_dl - time.monotonic())
 
-        seen_ids, latest_prior_id = self._prepare_prior_events(
-            session_id,
-            session_thread_id=session_thread_id,
-            deadline=deadline,
-            clear_stale_requires_action=tool_executor is not None,
-            launch_guard=launch_guard,
-        )
-        with (launch_guard() if launch_guard is not None else nullcontext()):
-            anchor_event_id = self._post_user_message(
-                quoted=quoted,
-                text=text,
-                session_thread_id=session_thread_id,
-                deadline=deadline,
-            )
-
         collected: list[dict[str, Any]] = []
         emitted_ids: set[str] = set()
         tool_use_by_id: dict[str, dict[str, Any]] = {}
@@ -941,6 +1039,8 @@ class ArkMaHttpClient:
         poll_step = max(0.05, self.poll_interval_seconds)
 
         while True:
+            if detach_event is not None and detach_event.is_set():
+                return collected
             if cancel_event is not None and cancel_event.is_set():
                 if tool_executor is not None:
                     self._interrupt_within_deadline(
@@ -973,6 +1073,7 @@ class ArkMaHttpClient:
                     on_event=on_event,
                     tool_use_by_id=tool_use_by_id,
                     submitted_tool_use_ids=submitted_tool_use_ids,
+                    has_tool_executor=tool_executor is not None,
                 )
             )
             if len(collected) > prev_count:
@@ -1004,6 +1105,8 @@ class ArkMaHttpClient:
                 if new_anchor:
                     anchor_event_id = new_anchor
                     anchor_seen = False
+                    if on_anchor is not None:
+                        on_anchor(new_anchor)
                 tool_rounds += 1
                 terminal_seen = False
                 continue
@@ -1033,6 +1136,8 @@ class ArkMaHttpClient:
             wait_for = min(poll_step, rem) if rem is not None else poll_step
             if cancel_event is not None:
                 if cancel_event.wait(timeout=wait_for):
+                    if detach_event is not None and detach_event.is_set():
+                        return collected
                     if tool_executor is not None:
                         self._interrupt_within_deadline(
                             session_id, session_thread_id=session_thread_id, deadline=deadline

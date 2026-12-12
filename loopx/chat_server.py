@@ -7,6 +7,9 @@ from .control_plane.goals.acceptance_http import GoalAcceptanceRequestMixin
 
 import json
 import mimetypes
+import os
+import signal
+import threading
 import time
 import uuid
 from collections.abc import Callable, Mapping
@@ -1958,6 +1961,12 @@ def serve_chat(
         print("Goal sub-agent configuration: preview-locked opt-in enabled", flush=True)
     if open_browser:
         webbrowser.open(url)
+    prev_sigterm = None
+    if threading.current_thread() is threading.main_thread() and hasattr(signal, "SIGTERM"):
+        def _handle_sigterm(_signum: int, _frame: object) -> None:
+            threading.Thread(target=server.shutdown, name="loopx-chat-sigterm", daemon=True).start()
+
+        prev_sigterm = signal.signal(signal.SIGTERM, _handle_sigterm)
     try:
         bindings = server.runtime_controller.project_contexts.conversation_bindings
         if bindings is not None:
@@ -1971,4 +1980,21 @@ def serve_chat(
     except KeyboardInterrupt:
         print("Stopping LoopX Chat", flush=True)
     finally:
+        raw_drain = str(os.environ.get("LOOPX_CHAT_SHUTDOWN_DRAIN_SECONDS") or "").strip()
+        if raw_drain:
+            try:
+                drain_seconds = max(0.0, min(float(raw_drain), 300.0))
+            except ValueError:
+                drain_seconds = 0.0
+            if drain_seconds > 0:
+                deadline = time.monotonic() + drain_seconds
+                with server.runtime_controller.lock:
+                    pending = list(server.runtime_controller.turn_done_events.values())
+                for done in pending:
+                    rem = deadline - time.monotonic()
+                    if rem <= 0:
+                        break
+                    done.wait(timeout=rem)
+        if prev_sigterm is not None and threading.current_thread() is threading.main_thread():
+            signal.signal(signal.SIGTERM, prev_sigterm)
         server.server_close()

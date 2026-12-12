@@ -348,6 +348,7 @@ def test_builtin_catalog_lists_every_owner_in_namespace_order() -> None:
     registry = build_builtin_machine_configuration_registry()
 
     assert registry.namespace_ids == (
+        "ark_managed_agent",
         "change_quality_qualification",
         "codex_chat",
         "context_delivery",

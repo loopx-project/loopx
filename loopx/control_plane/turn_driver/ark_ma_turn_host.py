@@ -764,14 +764,24 @@ def build_ark_ma_turn_host_runner(
     on_event_summary: Callable[[ArkMaTurnEventSummary], None] | None = None,
 ) -> Callable[[Mapping[str, Any]], dict[str, Any]]:
     """Create a ``host_runner`` callable for ``loopx turn run-once --host ark-managed-agent``."""
-    ark_agent_id = str(getattr(args, "ark_ma_agent_id", None) or "").strip()
+    from .ark_ma_machine_config import resolve_ark_ma_agent_binding
+
+    explicit_vault_ids = getattr(args, "ark_ma_vault_id", None)
+    binding = resolve_ark_ma_agent_binding(
+        runtime_root,
+        managed_agent_id=getattr(args, "agent_id", None),
+        ark_agent_id=getattr(args, "ark_ma_agent_id", None),
+        environment_id=getattr(args, "ark_ma_environment_id", None),
+        vault_ids=tuple(explicit_vault_ids) if explicit_vault_ids else None,
+    )
+    ark_agent_id = str(binding.ark_agent_id or "").strip()
     if not ark_agent_id:
         raise ValueError("--ark-ma-agent-id is required when --host ark-managed-agent is selected")
-    environment_id = getattr(args, "ark_ma_environment_id", None)
+    environment_id = binding.environment_id
     env = getattr(args, "ark_ma_env", None)
     profile = getattr(args, "ark_ma_profile", None)
     base_url = getattr(args, "ark_ma_base_url", None)
-    vault_ids = tuple(getattr(args, "ark_ma_vault_id", None) or ())
+    vault_ids = binding.vault_ids
     cli_executable = getattr(args, "ark_ma_cli", None)
     timeout_seconds = getattr(args, "timeout_seconds", None)
 

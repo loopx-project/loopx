@@ -416,6 +416,221 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
         done = self.turn_done_events.get((session["session_id"], turn["turn_id"]))
         return done is not None and not done.is_set()
 
+    def _ark_ma_reattach_target(
+        self,
+        session: Mapping[str, Any] | None,
+        turn: Mapping[str, Any] | None,
+    ) -> tuple[str, Path] | None:
+        """Return ``(anchor_event_id, work_dir)`` when an Ark MA turn can reattach after restart."""
+        if not session or not turn:
+            return None
+        if session.get("adapter_kind") != "ark_managed_agent":
+            return None
+        if turn.get("status") not in {"starting", "running"}:
+            return None
+        if turn.get("loopx_request") is not None:
+            return None
+        from .chat.ark_ma_chat_adapter import (
+            ark_ma_chat_readiness,
+            parse_ark_ma_upstream_turn_id,
+        )
+
+        parsed = parse_ark_ma_upstream_turn_id(turn.get("upstream_turn_id"))
+        if parsed is None:
+            return None
+        upstream_session_id, anchor_event_id = parsed
+        bound_upstream = str(session.get("upstream_thread_id") or "").strip()
+        if not bound_upstream or upstream_session_id != bound_upstream:
+            return None
+        readiness = ark_ma_chat_readiness(runtime_root=self.coordination_runtime_root)
+        if not readiness.get("available") or readiness.get("transport") != "http":
+            return None
+        raw_workspace = str(session.get("managed_workspace_path") or "").strip()
+        work_dir = Path(raw_workspace) if raw_workspace else None
+        if work_dir is None or not work_dir.exists():
+            if self.registry_path is not None and session.get("goal_id"):
+                try:
+                    from .agent_registry import load_goal_from_registry
+
+                    goal = load_goal_from_registry(self.registry_path, str(session["goal_id"]))
+                    candidate = str((goal or {}).get("repo") or "").strip()
+                    if candidate and Path(candidate).exists():
+                        work_dir = Path(candidate)
+                except Exception:
+                    work_dir = None
+        if work_dir is None or not work_dir.exists():
+            return None
+        return anchor_event_id, work_dir
+
+    def _start_ark_ma_reattach_worker(
+        self,
+        *,
+        session_id: str,
+        turn_id: str,
+        anchor_event_id: str,
+        work_dir: Path,
+    ) -> bool:
+        key = (session_id, turn_id)
+        with self.lock:
+            existing = self.turn_done_events.get(key)
+            if existing is not None and not existing.is_set():
+                return False
+            done_event = threading.Event()
+            self.turn_done_events[key] = done_event
+        worker = threading.Thread(
+            target=self._run_ark_ma_reattach,
+            kwargs={
+                "session_id": session_id,
+                "turn_id": turn_id,
+                "anchor_event_id": anchor_event_id,
+                "work_dir": work_dir,
+                "done_event": done_event,
+            },
+            name=f"loopx-ark-ma-reattach-{turn_id[:8]}",
+            daemon=True,
+        )
+        worker.start()
+        return True
+
+    def _run_ark_ma_reattach(
+        self,
+        *,
+        session_id: str,
+        turn_id: str,
+        anchor_event_id: str,
+        work_dir: Path,
+        done_event: threading.Event,
+    ) -> None:
+        key = (session_id, turn_id)
+        event_buffer = _TurnEventBuffer(
+            store=self.store,
+            session_id=session_id,
+            turn_id=turn_id,
+        )
+        with self.lock:
+            self.turn_event_buffers[key] = event_buffer
+
+        def execution_ended() -> bool:
+            from .control_plane.chat_turn_acceptance import managed_turn_execution_allowed
+
+            with self.lock:
+                if key in self.cancelled_turns:
+                    self.cancelled_turns.discard(key)
+                    return True
+            return not managed_turn_execution_allowed(
+                self.store.load_session(session_id),
+                self.store.load_turn(session_id, turn_id),
+            )
+
+        def event_sink(kind: str, payload: dict[str, Any]) -> None:
+            if kind == "turn.started" and payload.get("upstream_turn_id"):
+                self.store.update_turn(
+                    session_id,
+                    turn_id,
+                    expected_statuses={"starting", "running", "interrupting"},
+                    upstream_turn_id=payload["upstream_turn_id"],
+                )
+            with self.lock:
+                if key in self.cancelled_turns:
+                    return
+            event_buffer.emit(kind, payload)
+
+        try:
+            with try_exclusive_file_lock(
+                self.store.turn_execution_lock_path(session_id, turn_id),
+                agent_id="loopx-chat",
+                operation="execute_chat_turn",
+            ) as ownership:
+                if ownership is None or execution_ended():
+                    return
+                session = self.store.load_session(session_id)
+                if session is None:
+                    return
+                from .chat.ark_ma_chat_adapter import ArkMaChatAdapter
+
+                with self._session_adapter_lock(session_id):
+                    with self.lock:
+                        existing_adapter = self.adapters.get(session_id)
+                    if isinstance(existing_adapter, ArkMaChatAdapter) and existing_adapter.healthcheck():
+                        adapter = existing_adapter
+                    else:
+                        raw_managed_agent = session.get("managed_agent_id")
+                        adapter = ArkMaChatAdapter.start(
+                            work_dir=work_dir,
+                            resume_thread_id=str(session.get("upstream_thread_id") or "").strip() or None,
+                            managed_agent_id=(
+                                str(raw_managed_agent)
+                                if isinstance(raw_managed_agent, str) and raw_managed_agent
+                                else None
+                            ),
+                            runtime_root=self.coordination_runtime_root,
+                            timeout_sec=self.hard_timeout_sec if self.hard_timeout_sec is not None else 600.0,
+                        )
+                        with self.lock:
+                            self.adapters[session_id] = adapter
+                response = adapter.reattach_turn(
+                    anchor_event_id=anchor_event_id,
+                    event_sink=event_sink,
+                )
+                if execution_ended():
+                    event_buffer.close()
+                    return
+                event_buffer.close()
+                completed = utc_now()
+                completed_turn = self.store.update_turn(
+                    session_id,
+                    turn_id,
+                    expected_statuses={"starting", "running"},
+                    status="completing",
+                    response=response,
+                    completed_at=completed,
+                    last_activity_at=completed,
+                )
+                if completed_turn is None:
+                    return
+                self.store.finalize_managed_turn_completion(
+                    session_id,
+                    turn_id,
+                    coordination_runtime_root=self.coordination_runtime_root,
+                )
+                current_session = self.store.load_session(session_id) or session
+                if current_session.get("continue_goal") is True:
+                    try:
+                        from .extensions.lark.managed_inbox_steering import (
+                            finalize_managed_inbox_mention_turn,
+                        )
+
+                        finalize_managed_inbox_mention_turn(
+                            self,
+                            session=current_session,
+                            turn=completed_turn,
+                            response=response,
+                        )
+                    except Exception:  # noqa: BLE001
+                        pass
+        except Exception as exc:  # noqa: BLE001
+            from .chat.ark_ma_chat_adapter import ArkMaShutdownDetachedError
+
+            if isinstance(exc, ArkMaShutdownDetachedError):
+                event_buffer.close()
+                return
+            if isinstance(exc, CodexChatTimeoutError):
+                event_buffer.close()
+                self._fail_turn(session_id, turn_id, exc.error_code, str(exc), status="timed_out")
+                return
+            if isinstance(exc, CodexChatAgentError):
+                event_buffer.close()
+                self._fail_turn(session_id, turn_id, exc.error_code, str(exc), status="failed", gate=exc.gate)
+                return
+            event_buffer.close()
+            error_code = exc.code if isinstance(exc, LockAcquireTimeoutError) else "runtime_error"
+            self._fail_turn(session_id, turn_id, error_code, str(exc), status="failed")
+        finally:
+            event_buffer.close()
+            with self.lock:
+                self.turn_event_buffers.pop(key, None)
+            self._release_done_event(key, done_event)
+
     def submit_turn(
         self,
         *,
@@ -741,6 +956,7 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
         # Take the execution fence without consuming its death evidence, so
         # dependency failures remain retryable. Recheck under the fence: a
         # replacement may have changed the holder since the first liveness read.
+        reattach_job: tuple[str, Path] | None = None
         with try_exclusive_file_lock(path, preserve_holder=True) as ownership:
             state, current = lock_holder_liveness(path)
             if (ownership is None or current != observed
@@ -767,14 +983,21 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
                     self.turn_release_wakeup.notify()
                 return
             if managed_turn_recovery_allowed(session, turn, managed=managed, owner_dead=True):
-                code, message = (("server_restarted", SERVER_RESTARTED_MESSAGE)
-                                 if state == LOCK_HOLDER_DEAD else (WORKER_EXITED_CODE, WORKER_EXITED_MESSAGE))
-                statuses = {"starting", "running", "interrupting"}
-                if (session and session.get("steward_context") and turn and turn.get("status") == "starting"
-                        and turn.get("execution_dispatch") == "pending"):
-                    code, message = BEFORE_DISPATCH_CODE, BEFORE_DISPATCH_MESSAGE
-                    statuses = {"starting"}  # A concurrent stop must win over replay.
-                self._fail_turn(session_id, turn_id, code, message, status="failed", expected_statuses=statuses)
+                if state == LOCK_HOLDER_DEAD or (
+                    state == LOCK_HOLDER_RELEASED and not process_is_alive(current["pid"])
+                ):
+                    reattach_target = self._ark_ma_reattach_target(session, turn)
+                    if reattach_target is not None:
+                        reattach_job = reattach_target
+                if reattach_job is None:
+                    code, message = (("server_restarted", SERVER_RESTARTED_MESSAGE)
+                                     if state == LOCK_HOLDER_DEAD else (WORKER_EXITED_CODE, WORKER_EXITED_MESSAGE))
+                    statuses = {"starting", "running", "interrupting"}
+                    if (session and session.get("steward_context") and turn and turn.get("status") == "starting"
+                            and turn.get("execution_dispatch") == "pending"):
+                        code, message = BEFORE_DISPATCH_CODE, BEFORE_DISPATCH_MESSAGE
+                        statuses = {"starting"}  # A concurrent stop must win over replay.
+                    self._fail_turn(session_id, turn_id, code, message, status="failed", expected_statuses=statuses)
             else:
                 # An earlier recovery may have persisted the exact failed result
                 # and then lost its event, message or claim write. The typed
@@ -787,6 +1010,14 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
                                        BEFORE_DISPATCH_CODE: BEFORE_DISPATCH_MESSAGE,
                                        "runtime_error": WORKER_EXITED_MESSAGE},  # Legacy exact record.
                 )
+        if reattach_job is not None:
+            anchor_event_id, work_dir = reattach_job
+            self._start_ark_ma_reattach_worker(
+                session_id=session_id,
+                turn_id=turn_id,
+                anchor_event_id=anchor_event_id,
+                work_dir=work_dir,
+            )
 
     def _run_turn(
         self,
@@ -1253,6 +1484,11 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
                             last_error_code="transport_disconnected",
                         )
         except Exception as exc:  # noqa: BLE001 - preserve compact runtime failure.
+            from .chat.ark_ma_chat_adapter import ArkMaShutdownDetachedError
+
+            if isinstance(exc, ArkMaShutdownDetachedError):
+                event_buffer.close()
+                return
             if isinstance(exc, OSError) and (self.store.load_turn(session_id, turn_id) or {}).get("execution_dispatch") == "pending":
                 # The exact execution-fence owner will reconcile this I/O loss
                 # with the durable dispatch marker instead of a generic failure.
@@ -1642,7 +1878,11 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
         for event_buffer in event_buffers:
             event_buffer.close()
         for adapter in adapters:
-            adapter.close_session()
+            detach_fn = getattr(adapter, "detach_for_shutdown", None)
+            if callable(detach_fn):
+                detach_fn()
+            else:
+                adapter.close_session()
         for done_event in done_events:
             done_event.wait(timeout=1.0)
         for queue_thread in queue_threads:
