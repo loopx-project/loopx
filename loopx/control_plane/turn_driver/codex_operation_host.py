@@ -13,6 +13,7 @@ import os
 import shutil
 import time
 from collections.abc import Mapping
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -104,10 +105,6 @@ def run_codex_operation_host(
     }
     if worker is not None:
         profile["worker_identity"] = {"uid": worker.uid, "gid": worker.gid}
-    else:
-        from ...workflow_skill_install import prepare_codex_workflow_skills
-
-        prepare_codex_workflow_skills(Path(profile["codex_home"]))
     if request_source is not None:
         profile["operation_request"] = request_source.profile(source_route)
     admission = goal_admission or FirstPartyHostGoalAdmission.for_plan(
@@ -156,6 +153,16 @@ def run_codex_operation_host(
     session = None
     binding_committed = False
     native_turn_id = ""
+
+    @contextmanager
+    def _guarded_operation_launch():
+        with admission.launch_lifetime(operation="codex_operation_process_launch"):
+            if worker is None:
+                from ...workflow_skill_install import prepare_codex_workflow_skills
+
+                prepare_codex_workflow_skills(Path(profile["codex_home"]))
+            yield
+
     try:
         session = CodexChatAgentSession.start(
             codex_bin=codex_bin,
@@ -172,7 +179,7 @@ def run_codex_operation_host(
             host_config=host_config,
             managed_context_reader=worker is None,
             **({"worker_identity": worker} if worker is not None else {}),
-            launch_guard=lambda: admission.launch_lifetime(operation="codex_operation_process_launch"),
+            launch_guard=_guarded_operation_launch,
             response_timeout_sec=30 if timeout_seconds is None else min(timeout_seconds, 30),
             hard_timeout_sec=timeout_seconds,
             idle_timeout_sec=180 if timeout_seconds is None else min(timeout_seconds, 180),

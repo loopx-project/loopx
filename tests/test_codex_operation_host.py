@@ -1012,6 +1012,34 @@ def test_operation_host_rejects_absent_goal_authority_before_native_start(
         )
 
 
+def test_operation_host_owner_stop_leaves_codex_profile_untouched(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An owner-stopped Goal must not write workflow skills into CODEX_HOME before launch admission."""
+    codex_home = tmp_path / "isolated-codex-home"
+    codex_home.mkdir()
+    monkeypatch.setenv("CODEX_HOME", str(codex_home))
+    registry = _registered_host_goal(tmp_path)
+    doc = json.loads(registry.read_text(encoding="utf-8"))
+    doc["goals"][0]["activation"] = {"status": "stopped", "reason": "owner_stopped"}
+    registry.write_text(json.dumps(doc), encoding="utf-8")
+
+    executable = tmp_path / "fake-codex-operation"
+    executable.write_text(FAKE_SERVER)
+    executable.chmod(0o700)
+    with pytest.raises(FirstPartyHostRuntimeRejected):
+        run_codex_operation_host(
+            _request(),
+            registry_path=registry,
+            runtime_root=tmp_path / "runtime",
+            project=tmp_path,
+            codex_bin=str(executable),
+            model="test-model",
+            reasoning_effort="xhigh",
+        )
+    assert list(codex_home.iterdir()) == []
+
+
 @pytest.mark.skipif(os.name != "posix", reason="POSIX process-group qualification")
 @pytest.mark.parametrize("hang", [False, True])
 def test_owned_operation_host_reaps_descendants_on_success_and_timeout(
