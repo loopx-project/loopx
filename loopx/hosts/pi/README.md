@@ -42,7 +42,11 @@ into a LoopX-governed visible goal loop.
   LoopX decides whether to continue (the heartbeat task_body is injected as a
   follow-up), wait with scheduler-hint backoff (unchanged-poll limits apply), or
   stop at a validated terminal no-follow-up. Probe failures fail closed with a
-  bounded retry; the extension never self-declares closure.
+  bounded retry. If Pi reports a final error and Quota would continue, the
+  extension rechecks Quota after three minutes. Consecutive failures in that
+  session double the delay up to one hour. Workbench restores the scheduled
+  check after restart. A successful run or explicit resume resets the delay.
+  User input can still proceed immediately.
 - **Abort boundary** — pressing Escape while Pi is running persists
   `autoResume: false` before `agent_settled`, cancels any pending backoff timer,
   and fences an in-flight quota probe. For persistent sessions, the loop stays
