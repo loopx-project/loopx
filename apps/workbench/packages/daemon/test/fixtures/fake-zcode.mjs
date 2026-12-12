@@ -84,6 +84,7 @@ async function handle(message) {
             emit('model.streaming', { kind: 'text_delta', delta: `decision:${answer.decision}` });
           }
           done('success', `目标第 ${round} 轮`);
+          if (round === 1) output({ method: 'state.updated', params: { sessionId, reason: 'prompt_completed' } });
           await new Promise((r) => setTimeout(r, 20));
         }
         if (!goalRun) return;

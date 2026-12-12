@@ -164,6 +164,6 @@ test('real zcode: images, memory isolation, goals and native plan approval', { s
     await session?.close();
     server.closeAllConnections();
     await new Promise<void>((resolve) => server.close(() => resolve()));
-    rmSync(dir, { recursive: true, force: true });
+    rmSync(dir, { recursive: true, force: true, maxRetries: 3 });
   }
 });
