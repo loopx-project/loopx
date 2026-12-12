@@ -154,8 +154,8 @@ export function selectUnconfiguredStewardAutoRecovery(
   return capabilities.availableAlternatives.find(a => a.available && a.agentId === 'antigravity') ?? null;
 }
 
-async function call<T>(token: string | undefined, path: string, init: RequestInit = {}): Promise<T> {
-  const res = await fetch(loopxApiPath(path), {
+async function call<T>(token: string | undefined, path: string, init: RequestInit = {}, hostId?: string | null): Promise<T> {
+  const res = await fetch(loopxApiPath(path, hostId), {
     ...init,
     headers: { Authorization: `Bearer ${token ?? ''}`, ...(init.body ? { 'Content-Type': 'application/json' } : {}), ...init.headers },
   });
@@ -239,19 +239,21 @@ export async function readManagerCapabilities(
   }
 }
 
-async function applyMachineNamespace(token: string | undefined, namespace: string, namespaceConfiguration: Record<string, unknown>, signal?: AbortSignal): Promise<string | null> {
-  const preview = await call<{ plan_revision?: unknown }>(token, '/api/loopx/api/chat/machine-configuration/preview', {
+export async function applyMachineNamespace(token: string | undefined, namespace: string, namespaceConfiguration: Record<string, unknown>, signal?: AbortSignal,
+  source?: { revision: string; hostId: string | null }): Promise<string | null> {
+  const preview = await call<{ plan_revision?: unknown; current_revision?: unknown }>(token, '/api/loopx/api/chat/machine-configuration/preview', {
     method: 'POST',
     body: JSON.stringify({ namespace, operation: 'upsert', namespace_configuration: namespaceConfiguration }),
     signal,
-  });
+  }, source?.hostId);
+  if (source && preview.current_revision !== source.revision) return null;
   const revision = typeof preview.plan_revision === 'string' ? preview.plan_revision : '';
   if (!revision) return null;
   const applied = await call<{ transaction_id?: unknown; rollback_id?: unknown }>(token, '/api/loopx/api/chat/machine-configuration/apply', {
     method: 'POST',
     body: JSON.stringify({ namespace, operation: 'upsert', namespace_configuration: namespaceConfiguration, expected_plan_revision: revision }),
     signal,
-  });
+  }, source?.hostId);
   if (typeof applied.transaction_id === 'string' && applied.transaction_id) return applied.transaction_id;
   if (typeof applied.rollback_id === 'string' && applied.rollback_id) return applied.rollback_id;
   return null;

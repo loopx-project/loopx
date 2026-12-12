@@ -5,6 +5,7 @@ import { GitPanel } from './components/GitPanel';
 import { SettingsPage, type SettingsGroup } from './components/SettingsPage';
 import { assistantTitle } from './components/AssistantSettingsPage';
 import { PageNavigation, SettingsSection, usePageNavigation } from './components/PageNavigation';
+import { StewardSettings } from './components/ExecutorModelEditor';
 import { NotificationsSettings } from './components/NotificationsSettings';
 import { FeishuIntegrationsSettings } from './components/FeishuIntegrationsSettings';
 import {
@@ -4013,6 +4014,12 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
       </div></SettingsSection> },
       ...(!demo ? [
         {
+          id: 'steward',
+          label: t('loopx.bridge.kind.steward'),
+          icon: IconSparkle,
+          render: () => <StewardSettings key={hostId} token={token} hostId={hostId} onNavigate={openSettings} />,
+        },
+        {
           id: 'notifications',
           label: t('notifications.title'),
           icon: IconBell,
@@ -4514,7 +4521,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
                   className="icon-btn topbar-steward-settings"
                   aria-label={t('desk.entrySettings')}
                   title={t('desk.entrySettings')}
-                  onClick={() => openSettings()}
+                  onClick={() => openSettings('steward')}
                 >
                   <IconSettings size={17} />
                 </button>
