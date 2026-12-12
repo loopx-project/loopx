@@ -10,6 +10,7 @@ import { goalStatusInfo } from '../loopx/goal-summary';
 import { readObjectiveRevision, type GoalObjectiveRevision } from '../loopx/governance';
 import type { LoopxGoal } from '../loopx/status';
 import { DialogSurface } from './Dialog';
+import { DiscussItem } from './GoalItemActions';
 import { GoalLandscape, IdeaArt } from './GoalHomeArt';
 import { GoalSurfaceCanvas, Sparkline } from './GoalSurfaceCatalog';
 import { IconArrowLeft, IconArrowRight, IconChevronRight, IconClose, IconCornerUpLeft, IconHand, IconList, IconSearch, IconRefresh, IconSliders, IconSparkle, IconTarget } from './icons';
@@ -283,10 +284,15 @@ export function GoalHome({ token, goalId, detail, goal, tree, observations, prev
               </> : <>— {t('a2ui.metric.noReading')}</>}
             </div>}
             {current?.trials && trialButtons(current, current, choose)}
-            <button type="button" ref={step} className="goal-home-primary" onClick={() => !current ? onOpen('tasks')
-              : current.destination === 'files' ? onOpen('files') : open(current)}>
-              {current?.destination === 'files' ? t('loopx.home.files') : current ? label(current) : t('loopx.home.tasks')}<IconArrowRight />
-            </button>
+            <div className="goal-home-actions">
+              <button type="button" ref={step} className="goal-home-primary" onClick={() => !current ? onOpen('tasks')
+                : current.destination === 'files' ? onOpen('files') : open(current)}>
+                {current?.destination === 'files' ? t('loopx.home.files') : current ? label(current) : t('loopx.home.tasks')}<IconArrowRight />
+              </button>
+              {current && (current.task
+                ? <DiscussItem task={{ title: current.title, role: current.task.role, state: 'open' }} />
+                : <DiscussItem next={current.title} />)}
+            </div>
           </div>
           {completed && current?.task?.role === 'agent' && <button type="button" className="goal-home-done"
             onClick={() => onOpen('tasks', { task: { todoId: completed.id, role: 'agent' } })}>

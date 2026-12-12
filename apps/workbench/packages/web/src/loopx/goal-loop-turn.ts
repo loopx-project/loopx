@@ -1,4 +1,5 @@
 import { ApiError, type Api, type StewardTaskRecord } from '../api';
+import type { GoalPermission } from './launch';
 import { t } from '../i18n';
 import { originalConversations, type OriginalConversation } from './original-conversations';
 
@@ -17,6 +18,9 @@ export interface GoalActiveTaskSummary {
 
 export interface GoalExecutionModeState {
   goalId: string;
+  permission?: GoalPermission;
+  availablePermissions?: GoalPermission[];
+  permissionEditable?: boolean;
   mode: GoalExecutionMode;
   leaseOwner: GoalLeaseOwner;
   drainingTargetMode: GoalExecutionMode | null;
@@ -47,7 +51,12 @@ export interface GoalInlineTurnArtifact {
   kind?: 'pr' | 'file' | 'test' | 'screenshot' | 'link';
 }
 
+export type GoalGateReasonCode = 'owner_step_money' | 'owner_step_outward' | 'owner_step_irreversible'
+  | 'permission_escalation' | 'workspace_boundary' | 'tool_approval' | 'plan_confirmation' | 'user_decision';
+
 export interface GoalInlineTurnGate {
+  reasonCode?: GoalGateReasonCode | null;
+  reasonSummary?: string | null;
   gateId: string;
   prompt: string;
   approveLabel?: string;
@@ -152,7 +161,8 @@ export function tokenPercent(budget: Partial<GoalQuotaBudgetSnapshot>) {
 interface TurnState {
   snapshot?: Snapshot;
   handoff?: GoalModeRequest;
-  pending?: 'mode' | 'run' | GateDecision;
+  pending?: 'mode' | 'run' | 'permission' | GateDecision;
+  permissionUnavailable?: boolean;
   gateId?: string;
   error?: string;
   readFailed?: boolean;
@@ -218,8 +228,17 @@ export function goalTurnFeed(api: Api, goalId: string, token?: string) {
     try {
       await action();
       if (listeners.size && !state.handoff) await refresh();
-    } catch {
-      update({ error: t('turns.actionFailed') });
+    } catch (cause) {
+      const status = cause instanceof ApiError ? cause.status : undefined;
+      if (pending === 'permission' && status === 404) {
+        update({ permissionUnavailable: true });
+      } else if (pending === 'permission') {
+        const code = cause instanceof ApiError && cause.details?.code;
+        const error = code === 'full_access_unavailable' ? t('loopx.goal.perm.full_access.unavailable')
+          : code === 'read_only_unavailable' ? t('loopx.goal.perm.read_only.unavailable')
+          : t(status === 400 || status === 409 ? 'turns.permissionDenied' : 'loopx.goal.permissionUnconfirmed');
+        update({ error });
+      } else update({ error: t('turns.actionFailed') });
     } finally {
       update({ pending: undefined, gateId: undefined });
     }
@@ -243,6 +262,17 @@ export function goalTurnFeed(api: Api, goalId: string, token?: string) {
     },
     clearReceipt: () => update({ receipt: undefined }),
     cancel: () => update({ handoff: undefined, error: undefined }),
+    setPermission: async (permission: GoalPermission) => {
+      const current = state.snapshot?.execution;
+      if (!current?.permissionEditable || state.permissionUnavailable || !current.permission
+        || current.permission === permission || !current.availablePermissions?.includes(permission)) return;
+      await write('permission', async () => {
+        const result = await api.setGoalPermission(goalId, permission);
+        if (!result.ok || result.goalId !== goalId || result.permission !== permission
+          || result.execution.permission !== permission) throw new Error();
+        applyExecution(result.execution);
+      });
+    },
     switchMode: (request: GoalModeRequest) => write('mode', async () => {
       try {
         const response = await api.setGoalExecutionMode(goalId, request);

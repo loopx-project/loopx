@@ -101,6 +101,9 @@
   min-height: 44px; padding: 10px 18px; width: 100%; gap: 10px; border-radius: var(--radius-sm);
   background: var(--text); color: var(--bg); font-weight: 550; font-size: 14px;
 }
+.goal-home-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 14px; }
+.goal-home-actions:has(.goal-discuss) .goal-home-primary { width: fit-content; }
+.goal-home-actions .goal-discuss { color: var(--goal-ink); font-size: 13px; }
 .goal-home .goal-home-primary:hover, .goal-home-dialog .goal-home-primary:hover { background: color-mix(in srgb, var(--text) 88%, var(--bg)); }
 .goal-home-dialog .goal-home-primary:disabled { opacity: .5; cursor: default; }
 .goal-home-reading {

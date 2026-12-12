@@ -1,8 +1,10 @@
-import { useEffect, useMemo, useState, useSyncExternalStore, type MutableRefObject } from 'react';
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore, type MutableRefObject } from 'react';
+import type { GoalPermission } from '../loopx/launch';
+import { Popover } from './Popover';
 import type { Api } from '../api';
 import { t } from '../i18n';
 import { goalTurnFeed, isDraining, tokenPercent, type GoalExecutionMode, type GoalTurnFeed } from '../loopx/goal-loop-turn';
-import { IconAgents, IconAlertTriangle, IconPlay, IconRefresh } from './icons';
+import { IconAgents, IconAlertTriangle, IconCheck, IconPlay, IconRefresh, IconShield, IconShieldAlert } from './icons';
 import { ManagedExecutorPicker, useManagedExecutors } from './ManagedExecutorPicker';
 
 export function useGoalTurns(api: Api, goalId: string | null, token: string | undefined,
@@ -53,7 +55,49 @@ export function GoalModeSwitch({ mode, onChange, disabled }: {
   </div>;
 }
 
-export function GoalLoopTurnStrip({ control, onOpenTurn }: {
+const permissionLevels: GoalPermission[] = ['read_only', 'workspace_auto', 'full_access'];
+const permissionLabel = (level: GoalPermission) => level === 'full_access'
+  ? t('turns.full_access') : t(`loopx.goal.perm.${level}`);
+
+function TurnPermission({ control, openSignal }: { control: GoalTurns; openSignal?: number }) {
+  const initialSignal = useRef(openSignal);
+  const [confirm, setConfirm] = useState(false);
+  const state = control.snapshot?.execution;
+  const level = state?.permission;
+  if (!level || !permissionLevels.includes(level)) return null;
+  const busy = control.pending === 'permission';
+  const disabled = control.blocked || control.draining || !!control.handoff || control.permissionUnavailable
+    || !state.permissionEditable || !state.availablePermissions?.some(p => p !== level && permissionLevels.includes(p));
+  const Icon = level === 'full_access' ? IconShieldAlert : IconShield;
+  const label = permissionLabel(level);
+  return <Popover placement="below" label={t('loopx.goal.permission')} triggerLabel={t('loopx.goal.permission') + ' · ' + label}
+    triggerClassName="turn-permission" panelClassName="turn-permission-panel" disabled={disabled}
+    openSignal={!disabled && initialSignal.current !== openSignal ? openSignal : undefined} triggerBusy={busy}
+    onOpen={() => { initialSignal.current = openSignal; setConfirm(false); }}
+    trigger={<>{busy ? <IconRefresh size={14} /> : <Icon size={15} />}{label}</>}>
+    {close => <>
+      {permissionLevels.map(p => <button type="button" key={p} className="pop-item" role="menuitemradio"
+        aria-checked={level === p} disabled={disabled || !state.availablePermissions?.includes(p)}
+        onClick={() => {
+          if (level !== p && p === 'full_access') { setConfirm(true); return; }
+          close();
+          if (level !== p) void control.feed.setPermission(p);
+        }}>
+        <span className="pop-item-text">
+          <span className="pop-item-label">{permissionLabel(p)}</span>
+          <span className="pop-item-hint">{t(`turns.limit.${p}`)}</span>
+        </span>
+        {level === p && <IconCheck size={15} />}
+      </button>)}
+      {confirm && level !== 'full_access' && <button type="button" className="primary"
+        disabled={disabled || !state.availablePermissions?.includes('full_access')}
+        onClick={() => { close(); void control.feed.setPermission('full_access'); }}>{t('turns.allowFull')}</button>}
+    </>}
+  </Popover>;
+}
+
+export function GoalLoopTurnStrip({ control, onOpenTurn, permissionSignal }: {
+  permissionSignal?: number;
   control: GoalTurns; onOpenTurn?: (id: string) => void;
 }) {
   const { feed, snapshot, pending, blocked, draining, running, auto, turns, error, handoff,
@@ -71,6 +115,7 @@ export function GoalLoopTurnStrip({ control, onOpenTurn }: {
       {state ? <>
         <GoalModeSwitch mode={state.mode} disabled={blocked || draining || !!handoff}
           onChange={mode => void feed.switchMode(mode === 'autonomous' ? { mode, strategy: 'check', executor } : { mode })} />
+        <TurnPermission key={state.permission} control={control} openSignal={permissionSignal} />
         {!auto && !draining && picker.options.length > 0 &&
           <ManagedExecutorPicker {...picker} selected={executor} disabled={blocked || !!handoff} />}
         {draining ? <><span className="turn-wait" role="status">{t('turns.draining')}</span>
@@ -111,6 +156,7 @@ export function GoalLoopTurnStrip({ control, onOpenTurn }: {
         {item.turnNumber > 0 && <b>#{item.turnNumber}</b>}<span>{item.title}</span>
       </button>)}</div>}
     {readFailed && <div role="alert">{t('turns.readFailed')} <button type="button" onClick={() => void feed.refresh()}>{t('common.retry')}</button></div>}
+    {control.permissionUnavailable && <div role="status">{t('turns.permissionLegacy')}</div>}
     {error && <div role="alert">{error}</div>}
     {receipt && <div role="status">{t(receipt.decision === 'approve' ? 'turns.approved' : 'turns.deferred')}</div>}
   </section>;

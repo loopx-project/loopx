@@ -2365,6 +2365,12 @@ export class Api {
     return this.request('GET', `/api/loopx/goals/${encodeURIComponent(goalId)}/inline-turns`, undefined, { signal });
   }
 
+  setGoalPermission(goalId: string, permission: GoalPermission): Promise<{
+    ok: true; goalId: string; permission: GoalPermission; execution: GoalExecutionModeState;
+  }> {
+    return this.request('POST', '/api/loopx/goals/' + encodeURIComponent(goalId) + '/permission', { permission });
+  }
+
   setGoalExecutionMode(goalId: string, input: GoalModeRequest): Promise<{ ok: true; execution: GoalExecutionModeState }> {
     return this.request('POST', `/api/loopx/goals/${encodeURIComponent(goalId)}/execution-mode`, input);
   }

@@ -1,13 +1,14 @@
 import { useEffect, useRef, useState, type RefObject } from 'react';
-import { safeSurfaceUrl } from '../a2ui/goal-surface';
+import { DiscussItem, GoalArtifact } from './GoalItemActions';
 import { localeTag, t } from '../i18n';
-import type { DisplayTurn, GoalInlineTurnArtifact } from '../loopx/goal-loop-turn';
+import type { DisplayTurn } from '../loopx/goal-loop-turn';
 import { recordLoopTaskSeen, type ClassifiedLoopTask } from '../loopx/supervision';
 import type { GoalTurns } from './GoalLoopTurnStrip';
 import { IconAgents, IconAlertTriangle, IconCheckCircle, IconChevron, IconClock, IconDatabase, IconExternal, IconRefresh } from './icons';
 
 export interface TurnActions {
   control: GoalTurns;
+  onExpand?: () => void;
   focus?: { id: string; consumed: () => void };
   onOpenChildThread?: (threadId: string) => void;
   onOpenFile?: (path: string) => Promise<void>;
@@ -30,18 +31,6 @@ function TurnProgress({ phase }: { phase?: string | null }) {
   </span>;
 }
 
-function Artifact({ item, onOpenFile }: { item: GoalInlineTurnArtifact; onOpenFile?: TurnActions['onOpenFile'] }) {
-  const [failed, setFailed] = useState(false);
-  const href = item.href?.trim();
-  if (onOpenFile && href && (item.kind === 'file' || item.kind === 'screenshot')
-    && !/^(?:[a-z][\w+.-]*:|\/\/|\/api\/)/i.test(href)) {
-    return <button type="button" onClick={() => { setFailed(false); void onOpenFile(href).catch(() => setFailed(true)); }}>
-      {item.label} {failed ? t('common.retry') : <IconExternal size={12} />}</button>;
-  }
-  const url = safeSurfaceUrl(href);
-  return url ? <a href={url} target="_blank" rel="noopener noreferrer">{item.label}<IconExternal size={12} /></a> : <span>{item.label}</span>;
-}
-
 function useTurnFocus(row: RefObject<HTMLElement>, id: string, focus?: TurnActions['focus'], expand?: (open: boolean) => void) {
   useEffect(() => {
     if (focus?.id !== id || !row.current) return;
@@ -58,6 +47,7 @@ function useTurnFocus(row: RefObject<HTMLElement>, id: string, focus?: TurnActio
 function TurnCard({ item, actions, task }: { item: DisplayTurn; actions: TurnActions; task?: ClassifiedLoopTask }) {
   const { control, focus, onOpenChildThread, onOpenTask, onOpenFile } = actions;
   const auto = item.source === 'auto_turn';
+  const finished = item.status === 'verified' || item.status === 'completed';
   const running = item.status === 'running';
   const [expanded, setExpanded] = useState(false);
   const row = useRef<HTMLButtonElement>(null);
@@ -68,9 +58,19 @@ function TurnCard({ item, actions, task }: { item: DisplayTurn; actions: TurnAct
   const active = execution?.activeAutoTurnId;
   const phase = item.phase ?? (active && (item.id === active || item.id === 'auto_turn:' + active) ? execution.activeAutoPhase : null);
   const step = phase && steps[phases[phase]];
+  const evidence = expanded && <>
+    {item.evidenceSummary && <div><dt>{t('turns.evidenceSummary')}</dt><dd>{item.evidenceSummary}</dd></div>}
+    {item.verifyNodeLabel && <div><dt>{t('turns.verifyNodeLabel')}</dt><dd>{item.verifyNodeLabel}</dd></div>}
+    {!!item.artifacts?.length && <div><dt>{t('turns.outputs')}</dt><dd className="goal-artifacts">
+      {item.artifacts.map((artifact, i) => <GoalArtifact key={i} item={artifact} onOpenFile={onOpenFile} />)}
+    </dd></div>}
+  </>;
   return <article className="inline-turn" data-source={item.source} data-status={item.status} data-turn-id={item.id}>
     <div className="turn-frame">
-      <button ref={row} type="button" className="turn-summary" aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>
+      <button ref={row} type="button" className="turn-summary" aria-expanded={expanded} onClick={() => {
+        if (!expanded) actions.onExpand?.();
+        setExpanded(!expanded);
+      }}>
         <span className="turn-mark">{auto ? <IconRefresh size={18} /> : <IconAgents size={18} />}</span>
         <span className="turn-copy">
           <span className="turn-title">
@@ -92,15 +92,16 @@ function TurnCard({ item, actions, task }: { item: DisplayTurn; actions: TurnAct
       </button>
       {expanded && <div className="turn-detail">
         <dl>
-          {(['objective', 'rationale', 'evidenceSummary', 'verifyNodeLabel', 'executorLabel'] as const).map(key => {
-            const value = key === 'objective' ? item.objective || item.title : item[key];
-            return value && <div key={key}><dt>{t(`turns.${key}`)}</dt><dd>{value}</dd></div>;
-          })}
+          {finished && evidence}
+          <div><dt>{t('turns.objective')}</dt><dd>{item.objective || item.title}</dd></div>
+          {item.rationale && <div><dt>{t('turns.rationale')}</dt><dd>{item.rationale}</dd></div>}
+          {!finished && evidence}
+          {item.executorLabel && <div><dt>{t('turns.executorLabel')}</dt><dd>{item.executorLabel}</dd></div>}
         </dl>
         {running && auto && <div className="turn-steps">{steps.map(s =>
           <span key={s} aria-current={step === s ? 'step' : undefined}>{t(`turns.${s}`)}</span>)}</div>}
         <div className="turn-links">
-          {item.artifacts?.map((artifact, i) => <Artifact key={i} item={artifact} onOpenFile={onOpenFile} />)}
+          <DiscussItem turn={item} />
           {thread && onOpenChildThread && <button type="button" onClick={() => {
             if (task) recordLoopTaskSeen({ taskId: task.task.id, threadId: thread, settledAt: task.task.settledAt || task.task.updatedAt });
             onOpenChildThread(thread);
@@ -119,9 +120,15 @@ export function TurnGate({ item, control, focus }: { item: DisplayTurn; control:
   useTurnFocus(row, item.id, focus);
   const gate = item.gate;
   if (!gate || control.receipt?.gateId === gate.gateId) return null;
+  const summary = gate.reasonSummary?.trim();
+  const reason = gate.reasonCode && t(`turns.reason.${gate.reasonCode}`);
   const pending = control.gateId === gate.gateId && control.pending;
   return <section ref={row} tabIndex={-1} className="turn-gate" aria-busy={!!pending}>
     <strong>{t('turns.confirm', item.turnNumber)}</strong>
+    <div className="turn-reason">
+      <span>{t('turns.trigger', reason || summary || t('turns.reason.user_decision'))}</span>
+      {reason && summary && summary !== reason && summary !== gate.prompt && <span>{summary}</span>}
+    </div>
     <p>{gate.prompt}</p>
     <div>
       <button type="button" className="turn-primary"

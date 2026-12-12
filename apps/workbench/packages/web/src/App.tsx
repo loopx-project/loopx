@@ -1,3 +1,4 @@
+import { GoalItemActions } from './components/GoalItemActions';
 import { GoalLoopTurnStrip, GoalModeSwitch, useGoalTurns } from './components/GoalLoopTurnStrip';
 import type { GoalTurnFeed, GoalExecutionMode } from './loopx/goal-loop-turn';
 import { AgentLoginRecovery, needsAgentLogin } from './components/AgentLoginRecovery';
@@ -957,6 +958,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
   const draftKeys = useDraftKeys();
   const composerScope = JSON.stringify([composerDraftKey, draftGeneration]);
   const composerScopeRef = useRef(composerScope); composerScopeRef.current = composerScope;
+  const [discussion, setDiscussion] = useState<{ api: Api; threadId: string; prefix: string; consumed: () => void }>();
   const [noteSignal, setNoteSignal] = useState<{ draftKey: string; note: DraftNote & { nonce: number } } | null>(null);
   const pendingNoteId = useRef<string | null>(null);
   pendingNoteId.current = noteSignal?.note.id ?? null;
@@ -2360,24 +2362,25 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
     [],
   );
   const openFileLink = useCallback(
-    async (raw: string, opts?: { source?: boolean }) => {
-      if (!api || !selectedId) throw new Error('no thread');
+    async (raw: string, opts?: { source?: boolean; threadId?: string }) => {
+      const threadId = opts?.threadId ?? selectedId;
+      if (!api || !threadId) throw new Error('no thread');
       const ref = fileRef(raw);
       if (!opts?.source && !ref.line && /\.html?$/i.test(ref.path)) {
-        openHtmlPreview(selectedId, ref.path);
+        openHtmlPreview(threadId, ref.path);
         return;
       }
       // Asked first, so a file the thread cannot show falls back to copying its path.
       let file;
       try {
-        file = await api.threadText(selectedId, ref.path);
+        file = await api.threadText(threadId, ref.path);
       } catch (error) {
         // The link may name a folder: stand the file browser's tree in it instead.
         if (error instanceof ApiError && error.status === 404) {
           try {
-            const listing = await api.threadTree(selectedId, ref.path);
+            const listing = await api.threadTree(threadId, ref.path);
             setPreview(null);
-            setFilesThreadId(selectedId);
+            setFilesThreadId(threadId);
             setAgentsOpen(false);
             setTraceOpen(false);
             setFiles({ path: null, folder: listing.path, seq: ++filesSeq.current });
@@ -2389,7 +2392,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
         throw error;
       }
       setPreview(null);
-      setFilesThreadId(selectedId);
+      setFilesThreadId(threadId);
       setAgentsOpen(false);
       setTraceOpen(false);
       setFiles({ path: file.path, line: ref.line, file, seq: ++filesSeq.current });
@@ -2913,7 +2916,16 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
     setGoalDetailFocus(null); setThreadLink(null); setSelectedId(null);
     setView('goals'); setDrawer(false);
   });
-  const openGoalBoundThread = (goalId: string, thread: Thread) => navigate(() => {
+  const openGoalBoundThread = (goalId: string, thread: Thread, prefix?: string) => navigate(() => {
+    if (prefix) {
+      setGoalPanel(null);
+      setOverviewDetail(null);
+      setMainDockTab(null);
+      setHandoffTarget(null);
+      setTurnFocus(undefined);
+      setDiscussion({ api, threadId: thread.id, prefix, consumed: () => setDiscussion(undefined) });
+      if (thread.id === selectedId && !onPage) return;
+    }
     setBackStripDismissed(false);
     setGoalOrigin({ goalId, threadId: thread.id });
     setGoalRequest(null);
@@ -2929,6 +2941,14 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
     openThread(thread);
     setGoalPanel({ api, cadenceThreadId: thread.id, threadId: thread.id, goalId, section: 'governance', reportId: null });
   });
+  const goalItemActions = (goalId: string | null, thread?: Thread | null) =>
+    goalId && thread && !thread.archivedAt && !thread.loopxInfo?.missing && hostUp ? {
+      discuss: (prefix: string) => openGoalBoundThread(goalId, thread, prefix),
+      openFile: async (path: string) => {
+        await openFileLink(path, { threadId: thread.id });
+        setGoalPanel(null);
+      },
+    } : null;
   const leaveGoals = () => navigate(() => {
     if (view !== 'goals' && !readerGoalId) return;
     setGoalOrigin(null);
@@ -3565,7 +3585,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
     </Popover>);
 
   const currentGoal = goalOf(selected);
-  const left = (text: string, hasMedia: boolean, sending: boolean) => (<>
+  const composerPermission = (text: string, hasMedia: boolean, sending: boolean) => (<>
     {currentGoal && selected ? (
       <GoalPermissionPicker capability={goalCaps.find(cap => cap.agent === selected.agent)} value={currentGoal.permission}
         openSignal={permissionSignal} disabled={running || changingGoalPermission} onChange={next => {
@@ -3839,6 +3859,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
   const turnGoal = loopxStatus?.goals.find(goal => goal.goalId === turnGoalId);
   const registered = turnGoal?.registeredAgents ?? (currentGoal?.managedAgentId && currentGoal.goalId === turnGoalId ? [currentGoal.managedAgentId] : []);
   const goalTurns = useGoalTurns(api, turnGoalId, token, registered, turnStream, todosKey);
+  const left = conversationGoalId && goalTurns.snapshot?.execution?.permission ? undefined : composerPermission;
   const writerHeld = !!conversationGoalId && (goalTurns.auto || goalTurns.draining || goalTurns.pending === 'mode');
   const [turnFocus, setTurnFocus] = useState<{ api: Api; goalId: string; id: string }>();
   const loopMatterRef = useRef(loopMatter);
@@ -4074,6 +4095,8 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
   );
 
   return (
+    <GoalItemActions.Provider value={readerGoalId ? goalItemActions(readerGoalId, readerGoalBoundThread)
+      : goalItemActions(conversationGoalId, selected)}>
     <QuotaNavigation.Provider value={() => openSettings('quota')}><div
       className={`app${listOpen ? ' drawer-open' : ''}${sidebarHidden && !compact ? ' sidebar-hidden' : ''}${sidebarDrag ? ' sidebar-resizing' : ''}`}
       style={{ '--sidebar-w': `${sidebarWidth}px` } as CSSProperties}
@@ -4574,7 +4597,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
           </div>
         )}
 
-        {conversationGoalId && turnGoalId && <GoalLoopTurnStrip key={conversationGoalId} control={goalTurns} />}
+        {conversationGoalId && turnGoalId && <GoalLoopTurnStrip key={conversationGoalId} control={goalTurns} permissionSignal={permissionSignal} />}
         {onSettings ? (
           <SettingsPage groups={settingsGroups} path={settingsPath} onNavigate={openSettings} onClose={closeSettings} closeOnRoot={settingsOrigin.current?.entry === 'quota' && settingsPath === 'quota'}
             detailTitle={settingsPath.startsWith('assistant') ? assistantTitle(settingsPath) : undefined} />
@@ -4846,6 +4869,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
                   ? {
                       goalTurns: conversationGoalId && turnGoalId ? {
                         control: goalTurns,
+                        onExpand: () => { stickToBottom.current = false; readingPosition.capture(); },
                         focus: turnFocus?.api === api && turnFocus.goalId === conversationGoalId
                           ? { id: turnFocus.id, consumed: () => setTurnFocus(undefined) } : undefined,
                       } : undefined,
@@ -4993,6 +5017,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
         /> : <Composer
           draftKey={composerDraftKey}
           draftGeneration={draftGeneration}
+          discussion={discussion?.api === api && discussion.threadId === selectedId ? discussion : undefined}
           surfaceClean={Boolean(selected || draftMain)}
           referenceOnMention={!loopComposer}
           voiceControls={voice.state.active ? <VoiceControls session={voice.state} onMute={voice.toggleMute} onStop={() => void voice.stop()} /> : undefined}
@@ -5347,6 +5372,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
           ?? activeGoalPanel.goalId;
         const panelMissing = Boolean(activeGoalPanel.threadId && selected?.loopxInfo?.goalId === activeGoalPanel.goalId && selected.loopxInfo.missing);
         return (
+          <GoalItemActions.Provider value={goalItemActions(activeGoalPanel.goalId, boundThread)}>
           <GoalDetailPanel
             key={`${hostId ?? ''}:${activeGoalPanel.threadId ?? 'steward'}:${activeGoalPanel.goalId}`}
             token={token}
@@ -5395,12 +5421,13 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
             }
             onChanged={goalsChanged}
           />
+          </GoalItemActions.Provider>
         );
       })()}
       {picture && api && !compact && picture.threadId === selected?.id && <PictureDock key={`${hostId ?? ''}:${picture.threadId}:${picture.path}`} path={picture.path} name={picture.name} load={loadFile}
         onClose={() => { setPicture(null); setOverviewDetail(null); }} onBack={activeOverviewDetail ? () => setPicture(null) : undefined} />}
       {preview && api && <PreviewPanel key={`${hostId ?? ''}:${preview.threadId}:${preview.path}`} api={api} threadId={preview.threadId} path={preview.path} readOnly={readOnlySession}
-        onViewSource={() => { const p = preview.path; setPreview(null); void openFileLink(p, { source: true }).catch(handleError); }}
+        onViewSource={() => { const p = preview.path; setPreview(null); void openFileLink(p, { source: true, threadId: preview.threadId }).catch(handleError); }}
         onClose={() => { setPreview(null); if (!compact) setOverviewDetail(null); }} onBack={!compact && activeOverviewDetail ? () => setPreview(null) : undefined} docked={!compact} />}
       {api && diffFile && diffFile.threadId === selected?.id && (
         <ChangeDiffDialog
@@ -5610,5 +5637,6 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
         }}
       />
     </div></QuotaNavigation.Provider>
+    </GoalItemActions.Provider>
   );
 }

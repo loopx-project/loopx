@@ -33,6 +33,7 @@ import {
   formatMonitorRunFailure,
   formatMonitorRunReceipt,
   GoalTodoInspector,
+  TaskResult,
   localizeTodoMutationError,
   type SharedMonitorRunFailure,
   type SharedMonitorRunOutcome,
@@ -40,6 +41,7 @@ import {
   type SharedMonitorRunReceipt,
   type SharedMonitorRunSource,
 } from './GoalTodoInspector';
+import { DiscussItem } from './GoalItemActions';
 import { GoalDeliveryWorkMap } from './GoalDeliveryWorkMap';
 
 const REFRESH_MS = 15000;
@@ -397,6 +399,7 @@ function CompletedHistoryPanel({
                       {item.completedAt ? <span>{item.completedAt}</span> : null}
                     </small>
                   </button>
+                  <DiscussItem task={item} />
                 </li>
               ))}
             </ul>
@@ -500,6 +503,7 @@ function TaskCard({
         </button>
       ) : null}
       <button type="button" className="goal-task-btn" onClick={onInspect}>{t('loopx.tasks.action.inspect')}</button>
+      <DiscussItem task={task} />
       {!readOnly && task.role === 'agent' && task.state !== 'done' ? (
         <>
           {!task.owner ? <button type="button" className="goal-task-btn" disabled={isCardBusy} onClick={() => onStartMutation(task, 'claim')}>{t('loopx.tasks.action.claim')}</button> : null}
@@ -620,6 +624,7 @@ function TaskCard({
       </div>
     ) : null}
 
+    {expanded && task.state === 'done' && <TaskResult task={task} />}
     {expanded ? <dl className="goal-task-details">
       <div><dt>{t('loopx.tasks.id')}</dt><dd><code>{task.id}</code></dd></div>
       {task.taskClass ? <div><dt>{t('loopx.tasks.class')}</dt><dd>{task.taskClass}</dd></div> : null}
@@ -801,13 +806,13 @@ export function GoalTasks({ token, goalId, focusTask, refreshKey = 0, readOnly =
   useEffect(() => {
     if (focusTask) setInspected(focusTask);
   }, [focusTask]);
-  const focusReady = Boolean(data && focusTask && inspected === focusTask);
+  const focusReady = Boolean(data && inspected);
   useEffect(() => {
     if (!focusReady) return;
     const inspector = section.current?.querySelector<HTMLElement>('.goal-todo-inspector');
     inspector?.querySelector<HTMLButtonElement>('.goal-todo-inspector-head button')?.focus({ preventScroll: true });
     inspector?.scrollIntoView({ block: 'start' });
-  }, [focusReady, focusTask]);
+  }, [inspected, focusReady]);
 
   const change = (patch: Partial<Browse>) => {
     setBrowse(b => ({ ...b, ...patch }));

@@ -2,6 +2,7 @@ import { test as nodeTest } from 'node:test';
 import assert from 'node:assert/strict';
 import React, { useRef } from 'react';
 import { act, create, type ReactTestInstance, type ReactTestRenderer } from 'react-test-renderer';
+import { setLocale } from '../src/i18n';
 import { Api } from '../src/api';
 import { GoalLoopTurnStrip, useGoalTurns, type GoalTurns } from '../src/components/GoalLoopTurnStrip';
 import { renderTimelineOverlayEntries } from '../src/components/TimelineLoopCards';
@@ -40,6 +41,7 @@ function conversation() {
   const data = { ok: true, goalId: 'g', execution, budget, turns: [] as GoalInlineTurnItem[] };
   const posts: { path: string; body: Record<string, string> }[] = [];
   let view: ReactTestRenderer, control: GoalTurns;
+  let permissionFailure = 0;
   let reads = 0, fail = false, delay: Promise<void> | undefined, child = '';
   globalThis.fetch = async (input, init) => {
     const path = String(input);
@@ -53,6 +55,14 @@ function conversation() {
     const body = JSON.parse(String(init?.body));
     posts.push({ path, body });
     if (fail) return Response.json({ error: 'unavailable' }, { status: 503 });
+    if (path.endsWith('/permission')) {
+      await delay;
+      if (permissionFailure) return Response.json({ ok: false,
+        code: permissionFailure === 409 ? 'read_only_unavailable' : 'invalid_goal_permission', error: 'unsupported' },
+      { status: permissionFailure });
+      Object.assign(execution, { permission: body.permission });
+      return Response.json({ ok: true, goalId: 'g', permission: body.permission, execution });
+    }
     if (path.endsWith('/execution-mode')) {
       if (body.strategy === 'check' && execution.handoffRequired) {
         return Response.json({ ok: false, code: 'handoff_required', error: 'handoff', execution }, { status: 409 });
@@ -87,6 +97,7 @@ function conversation() {
     data, execution, posts, button,
     get reads() { return reads; }, get control() { return control; }, get child() { return child; },
     get root() { return view.root; }, get text() { return text(view.root); },
+    rejectPermission(status: number) { permissionFailure = status; },
     failWrites(value: boolean) { fail = value; },
     hold() {
       let release!: () => void;
@@ -154,7 +165,7 @@ test('only contiguous verified batches fold; cards expand evidence, safe artifac
   assert.match(c.text, /Review 1/);
   await c.click('收起更早');
   await c.click('Review 7');
-  assert.match(c.text, /Priority.*Build passed/);
+  assert.match(c.text, /Build passed.*PR.*本轮目标.*Priority/);
   assert.deepEqual(c.root.findAllByType('a').map(a => a.props.href), ['https://example.org/42']);
   await c.click('查看子对话');
   assert.equal(c.child, 'child');
@@ -241,4 +252,86 @@ test('only the gate being submitted reports progress when multiple approvals are
   assert.equal(c.text.match(/提交中/g)?.length, 1);
   assert.ok(c.button('批准继续').props.disabled);
   await act(async () => { release(); await tick(); });
+}));
+
+test('permission grants require a separate full-access confirmation and use the Goal endpoint', () => withConversation(async c => {
+  assert.equal(c.root.findAllByProps({ className: 'turn-permission' }).length, 0);
+  Object.assign(c.execution, { permission: 'read_only', permissionEditable: true,
+    availablePermissions: ['read_only', 'workspace_auto', 'full_access'] });
+  await c.refresh();
+  await c.click('只读');
+  await c.click('工作区内自动');
+  assert.equal(text(c.button('工作区内自动')), '工作区内自动');
+  await c.click('工作区内自动');
+  await c.click('完全权限');
+  assert.equal(c.posts.length, 1);
+  const release = c.hold();
+  await c.click('确认授予完全权限');
+  assert.equal(c.button('工作区内自动').props['aria-busy'], true);
+  await act(async () => { release(); await tick(); });
+  assert.deepEqual(c.posts, ['workspace_auto', 'full_access'].map(permission => ({
+    path: '/api/loopx/goals/g/permission', body: { permission },
+  })));
+  assert.equal(text(c.button('完全权限')), '完全权限');
+  await act(async () => {
+    c.control.feed.event('goal_execution_mode.changed', { goalId: 'g', execution: {
+      ...c.execution, permission: 'read_only', permissionEditable: false, updatedAt: '2026-02-02',
+    } });
+    await tick();
+  });
+  assert.equal(c.button('只读').props.disabled, true);
+}));
+
+test('permission changes respect the advertised ceiling, preserve the confirmed tier and stop on 404', () => withConversation(async c => {
+  Object.assign(c.execution, { permission: 'workspace_auto', permissionEditable: true,
+    availablePermissions: ['read_only', 'workspace_auto'] });
+  await c.refresh();
+  for (const status of [409, 400, 404]) {
+    c.rejectPermission(status);
+    await c.click('工作区内自动');
+    assert.equal(c.button('完全权限').props.disabled, true);
+    await c.click('只读');
+    assert.match(c.text, status === 404 ? /服务版本不支持/ : status === 409 ? /不支持只读/ : /无法切换权限/);
+    assert.equal(text(c.button('工作区内自动')), '工作区内自动');
+  }
+  await c.refresh();
+  assert.equal(c.button('工作区内自动').props.disabled, true);
+  await c.control.feed.setPermission('read_only');
+  assert.equal(c.posts.length, 3);
+}));
+
+const reasons = {
+  owner_step_money: ['涉及费用操作', 'May incur charges', '費用が発生する操作'],
+  owner_step_outward: ['涉及对外发送', 'External communication', '外部への送信'],
+  owner_step_irreversible: ['涉及不可逆操作', 'Irreversible action', '元に戻せない操作'],
+  permission_escalation: ['需升级权限', 'Higher permissions required', '権限の引き上げが必要'],
+  workspace_boundary: ['超出目录边界', 'Outside the workspace', '作業ディレクトリの範囲外'],
+  tool_approval: ['工具调用需批准', 'Tool approval required', 'ツール実行の承認が必要'],
+  plan_confirmation: ['需确认执行计划', 'Plan confirmation required', '実行計画の確認が必要'],
+  user_decision: ['需你拍板确认', 'Your decision required', '判断が必要'],
+};
+
+for (const [i, locale] of (['zh', 'en', 'ja'] as const).entries()) {
+  test('gates explain each reason before the prompt in ' + locale, () => withConversation(async c => {
+    setLocale(locale);
+    try {
+      for (const reasonCode of Object.keys(reasons) as (keyof typeof reasons)[]) {
+        c.data.turns = [turn(1, { status: 'needs_user', gate: {
+          gateId: 'gate', prompt: 'Proceed?', reasonCode, reasonSummary: 'Review report',
+        } })];
+        await c.refresh();
+        const gate = text(c.root.findByProps({ className: 'turn-gate' }));
+        assert.ok(gate.includes(reasons[reasonCode][i]));
+        assert.match(gate, /Review report.*Proceed/);
+        assert.doesNotMatch(c.text, /Stitch\s+Loop/i);
+      }
+    } finally { setLocale('zh'); }
+  }));
+}
+
+test('a legacy gate uses the supplied summary or a neutral decision label', () => withConversation(async c => {
+  c.data.turns = [turn(1, { status: 'needs_user', gate: { gateId: 'g1', prompt: 'Continue?', reasonSummary: 'Review' } }),
+    turn(2, { status: 'needs_user', gate: { gateId: 'g2', prompt: 'Wait?' } })];
+  await c.refresh();
+  assert.match(c.text, /触发原因：Review.*Continue.*触发原因：需你拍板确认.*Wait/);
 }));

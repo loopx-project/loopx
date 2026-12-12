@@ -8,7 +8,7 @@ import type { LoopxGoalDetail, LoopxTodoItem } from './goal-detail';
 import type { GoalSection } from './goal-navigation';
 import { isPlaceholderGoalText, isRedundantGoalSummary, repeatsCompletion } from './goal-summary';
 import type { LoopxGoal } from './status';
-import type { TodoDetail } from './tasks';
+import { isTaskDone, type TodoDetail } from './tasks';
 
 export type HomeDestination = Extract<GoalSection, 'acceptance' | 'tasks' | 'files'>;
 
@@ -206,6 +206,6 @@ export function goalHome(detail: LoopxGoalDetail | null, goal: LoopxGoal | undef
       suggest('parallel', t('loopx.home.parallel'), t('loopx.home.parallelReason'));
     }
   }
-  const completed = detail.agentTodos.items.find(item => item.status === 'done' && distinct(item.text) && !initial(item));
+  const completed = detail.agentTodos.items.find(item => isTaskDone(item.status) && distinct(item.text) && !initial(item));
   return { title, heading, objective, directions, scene, reading, hasMetric: !!metric, completed };
 }
