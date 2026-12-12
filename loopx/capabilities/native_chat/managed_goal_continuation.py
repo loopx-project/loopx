@@ -284,11 +284,12 @@ def advance_idle_session(service: Any, monitor: Any, actor: dict[str, Any]) -> d
     session = actor["session_id"]
     session_row = service.store.load_session(session) or {}
     reply_routes = authorized_continuation_reply_routes(session_row if isinstance(session_row, dict) else None)
+    effective_reply_routes = reply_routes
     guard = _should_run_guard(
         service.controller,
         goal_id=actor["goal_id"],
         agent_id=agent,
-        allowed_reply_routes=reply_routes,
+        allowed_reply_routes=effective_reply_routes,
     )
     if guard.get("should_run") is not True:
         return None
@@ -308,11 +309,12 @@ def advance_idle_session(service: Any, monitor: Any, actor: dict[str, Any]) -> d
         # steering or idle enqueue). Re-evaluate without reply preemption so Goal
         # advancement is never deadlocked while the native Turn inbox hook still
         # surfaces any remaining unacknowledged inbox items.
+        effective_reply_routes = ()
         guard = _should_run_guard(
             service.controller,
             goal_id=actor["goal_id"],
             agent_id=agent,
-            allowed_reply_routes=(),
+            allowed_reply_routes=effective_reply_routes,
         )
         if guard.get("should_run") is not True:
             return None
@@ -382,7 +384,7 @@ def advance_idle_session(service: Any, monitor: Any, actor: dict[str, Any]) -> d
                     session=session_row,
                     todo_id=todo_id,
                     turn_instance_id=next_turn_id,
-                    allowed_reply_routes=reply_routes,
+                    allowed_reply_routes=effective_reply_routes,
                 )
             ),
         )

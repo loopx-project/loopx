@@ -509,6 +509,117 @@ def test_managed_continuation_delegates_validated_progress_chain_to_loop_control
     # Running turn in chain fails closed without launching a duplicate.
     turns[native_steward_client_id(actor, f"{base}.progress.2")] = {"status": "running"}
     assert continuation._resolve_managed_advancement_operation_id(store, actor, todo, max_turns=3) is None
+def test_advance_idle_session_passes_cleared_reply_routes_to_bound_continuation_after_inbox_fallthrough(
+    monkeypatch,
+):
+    """After lark_inbox_reply_due falls through, validated_progress continuation must not re-preempt on reply_routes."""
+    from loopx.capabilities.native_chat import managed_goal_continuation as mod
+    from loopx.extensions.lark import managed_inbox_steering
+
+    actor = {
+        "goal_id": "goal-1",
+        "agent_id": "worker",
+        "session_id": "sess-1",
+        "workspace_path": "/tmp/ws",
+    }
+    todo = {
+        "todo_id": "todo_prog_1",
+        "status": "open",
+        "priority": "P1",
+        "task_class": "advancement_task",
+        "claimed_by": "worker",
+        "updated_at": "2026-12-11T00:00:00Z",
+    }
+    base = mod.advancement_turn_id(todo)
+    base_client_id = mod.native_steward_client_id(actor, base)
+    prior_turn = {
+        "status": "completed",
+        "response": {
+            "native_loopx": {
+                "ok": True,
+                "status": "committed",
+                "result_kind": "validated_progress",
+                "receipt": {
+                    "ok": True,
+                    "schema_version": "loopx_turn_receipt_validation_v0",
+                    "turn_key": "sha256:" + "a" * 64,
+                    "lineage": {
+                        "goal_id": "goal-1",
+                        "agent_id": "worker",
+                        "todo_id": "todo_prog_1",
+                    },
+                },
+            }
+        },
+    }
+
+    class _Store:
+        def load_session(self, _sid):
+            return {
+                "session_id": "sess-1",
+                "continue_goal": True,
+                "continuation_reply_routes": ["route-a"],
+            }
+
+        def turn_for_client(self, _sid, client_id):
+            return prior_turn if client_id == base_client_id else None
+
+    submitted: list[dict] = []
+
+    class _Service:
+        controller = object()
+        store = _Store()
+
+        def submit(self, session, **kwargs):
+            submitted.append({"session": session, **kwargs})
+            return {"turn_id": "turn-progress-1"}, True
+
+    class _Monitor:
+        def todos(self, _actor):
+            return [todo]
+
+    guard_routes_seen: list[tuple[str, ...]] = []
+
+    def _fake_guard(_ctl, *, goal_id, agent_id, allowed_reply_routes, **_kw):
+        routes_tuple = tuple(allowed_reply_routes)
+        guard_routes_seen.append(routes_tuple)
+        if routes_tuple:
+            return {"should_run": True, "effective_action": "lark_inbox_reply_due"}
+        return {
+            "should_run": True,
+            "effective_action": "normal_run",
+            "selected_todo": todo,
+        }
+
+    bound_routes_seen: list[tuple[str, ...]] = []
+
+    def _fake_bound(_ctl, *, actor, todo_id, turn_instance_id, allowed_reply_routes, **_kw):
+        routes_tuple = tuple(allowed_reply_routes)
+        bound_routes_seen.append(routes_tuple)
+        return {
+            "should_run": True,
+            "effective_action": "lark_inbox_reply_due" if routes_tuple else "normal_run",
+            "selected_todo": todo,
+        }
+
+    monkeypatch.setattr(mod, "_should_run_guard", _fake_guard)
+    monkeypatch.setattr(mod, "_bound_continuation_decision", _fake_bound)
+    monkeypatch.setattr(managed_inbox_steering, "deliver_idle_mention", lambda *_a, **_kw: None)
+    monkeypatch.setattr(
+        mod,
+        "resolve_validated_progress_continuation_step",
+        lambda **kwargs: 1 if (kwargs.get("quota_decision") or {}).get("effective_action") == "normal_run" else None,
+    )
+
+    accepted = mod.advance_idle_session(_Service(), _Monitor(), actor)
+    assert accepted == {"turn_id": "turn-progress-1"}
+    assert guard_routes_seen == [("route-a",), ()]
+    assert bound_routes_seen == [()]
+    assert len(submitted) == 1
+    assert submitted[0]["todo_id"] == "todo_prog_1"
+    assert submitted[0]["operation_id"] == f"{base}.progress.1"
+
+
 def test_task_lease_proof_allows_exact_generation_self_release_only_for_settled_todo(monkeypatch):
     """Post-model lease check accepts exact-generation self-release when the Todo became blocked/done, and rejects drift or open drops."""
     import pytest
