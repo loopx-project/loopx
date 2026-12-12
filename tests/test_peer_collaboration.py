@@ -299,7 +299,7 @@ def test_bound_inbox_observation_defers_a_large_sqlite_mailbox(scenario):
     hook = turn_start_hook(root, registry, "delivery", "reviewer", model_read=True, turn_instance_id="inbox-recovery-turn")
     observed = dispatch_turn_start_hooks([hook])
     result, = observed["results"]
-    assert (result["status"], result["observation_count"]) == ("partial", 0)
+    assert (result["status"], result["observation_count"]) == ("deferred", 0)
     assert observed["failures"] == [] and len(observed["required_reads"]) == 1
     assert database.read_bytes() == before
 
