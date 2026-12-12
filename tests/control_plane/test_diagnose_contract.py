@@ -325,3 +325,44 @@ def test_diagnose_cli_keeps_active_goal_user_gate_over_health_finding(
         assert selected["status"] == "active_state_user_gate"
         assert selected["waiting_on"] == "controller"
         assert user_gate_text in str(selected["user_question"])
+
+
+def test_diagnose_cli_reports_failure_markdown_when_node_startup_unavailable(tmp_path: Path) -> None:
+    import os
+    import subprocess
+    import sys
+
+    reg = tmp_path / "project" / ".loopx" / "registry.json"
+    reg.parent.mkdir(parents=True, exist_ok=True)
+    reg.write_text('{"schema_version":1,"goals":[]}\n', encoding="utf-8")
+    rt = tmp_path / "runtime"
+    isolated_tmp = tmp_path / "isolated-tmp"
+    isolated_tmp.mkdir()
+    env = {
+        **os.environ,
+        "LOOPX_NODE_BIN": str(tmp_path / "missing-node"),
+        "LOOPX_RUNTIME_ROOT": str(rt),
+        "TMPDIR": str(isolated_tmp),
+    }
+
+    md_proc = subprocess.run(
+        [sys.executable, "-m", "loopx.cli", "--registry", str(reg), "--runtime-root", str(rt), "diagnose"],
+        env=env, capture_output=True, text=True, check=False,
+    )
+    assert md_proc.returncode == 1 and md_proc.stderr == ""
+    assert "diagnosis_collection_failed" in md_proc.stdout
+    assert "loopx doctor" in md_proc.stdout
+    assert "Node.js" in md_proc.stdout
+
+    json_proc = subprocess.run(
+        [sys.executable, "-m", "loopx.cli", "--registry", str(reg), "--runtime-root", str(rt), "--format", "json", "diagnose"],
+        env=env, capture_output=True, text=True, check=False,
+    )
+    assert json_proc.returncode == 1
+    assert json.loads(json_proc.stdout)["selected"]["machine_signal"] == "diagnosis_collection_failed"
+
+    ok_md = subprocess.run(
+        [sys.executable, "-m", "loopx.cli", "--registry", str(reg), "--runtime-root", str(rt), "diagnose"],
+        capture_output=True, text=True, check=False,
+    )
+    assert ok_md.returncode == 0 and "# LoopX Diagnosis Packet" in ok_md.stdout
