@@ -25,7 +25,7 @@ from .repository_profile import (
 from .visual_assessment import VISUAL_ASSESSMENT
 
 # Increment when review requirements change without changing the packet shape.
-REVIEW_POLICY_REVISION = 27
+REVIEW_POLICY_REVISION = 28
 
 PRIVATE_VERIFY_TREES_MOUNT_ENV = "LOOPX_PRIVATE_VERIFY_TREES_DIR"
 PRIVATE_VERIFY_TREE_MOUNT_SCHEMA = "private_verify_tree_mount_v0"
