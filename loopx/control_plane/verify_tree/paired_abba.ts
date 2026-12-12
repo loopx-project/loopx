@@ -7,10 +7,9 @@
  * `[A, B, B, A]` paired rounds whenever observed relative jitter exceeds the configured
  * threshold (default 1%) or swamps a single-shot improvement delta.
  *
- * Interleaving `[A, B, B, A]` cancels linear thermal / background-load drift identically
- * within every round by recording monotonic sample timestamps and interpolating the outer
- * baseline bracket `(A1, t_A1) -- (A2, t_A2)` onto each candidate sample timestamp `(t_B1, t_B2)`,
- * eliminating duration-asymmetry bias when A and B take different wall-clock durations.
+ * Interpolation at the candidate sample times cancels linear drift for known anchors.
+ * A child may measure before it exits. Bound this additional uncertainty by its
+ * execution window, independently of the configured stochastic noise threshold.
  * Emits truthful `requested_strategy` vs `executed_strategy` receipts, round-level paired deltas,
  * and a confidence verdict (`improved` | `regressed` | `inconclusive_noise`). Optionally enforces
  * pre- and post-execution `out_of_tree_seal` holdout integrity.
@@ -40,6 +39,10 @@ export type ExecutedLeafStrategy = (typeof EXECUTED_LEAF_STRATEGIES)[number];
 
 export const PAIRED_ABBA_VERDICTS = ["improved", "regressed", "inconclusive_noise"] as const;
 export type PairedAbbaVerdict = (typeof PAIRED_ABBA_VERDICTS)[number];
+
+// For an external process we can bound the sampling instant only by
+// its execution window. A callback with a known anchor stays point-valued.
+type MetricSampler = (() => Promise<number>) & { readonly sampledDuringExecution?: boolean };
 
 export type MonotonicClockMs = () => number;
 export type SampleTimestampAnchor = "completion" | "midpoint" | "start";
@@ -112,8 +115,8 @@ export interface PairedAbbaSummary {
 export interface AdaptivePairedLeafOptions {
   readonly strategy?: LeafExecutionStrategy;
   readonly higherIsBetter: boolean;
-  readonly measureCandidate: () => Promise<number>;
-  readonly measureBaseline?: () => Promise<number>;
+  readonly measureCandidate: MetricSampler;
+  readonly measureBaseline?: MetricSampler;
   readonly varianceThreshold?: number;
   readonly rounds?: number;
   /** Minimum signal-to-noise ratio required before declaring a confident verdict (default 1.5). */
@@ -287,7 +290,7 @@ export function extractNumericMetric(
 /**
  * Wraps a shell-free subprocess specification (`execFile`) into an async metric sampler.
  */
-export function createCommandMetricSampler(spec: CommandMeasurementSpec): () => Promise<number> {
+export function createCommandMetricSampler(spec: CommandMeasurementSpec): MetricSampler {
   if (!Array.isArray(spec.argv) || spec.argv.length === 0 || !spec.argv[0]?.trim()) {
     throw new Error("CommandMeasurementSpec.argv must contain a non-empty executable and arguments");
   }
@@ -300,7 +303,7 @@ export function createCommandMetricSampler(spec: CommandMeasurementSpec): () => 
     spec.metricExtractor !== undefined
       ? validateMetricExtractorSpec(spec.metricExtractor)
       : undefined;
-  return async () => {
+  const sample = async () => {
     const { stdout } = await execFileAsync(executable, args, {
       cwd: spec.cwd,
       env: spec.env ? { ...process.env, ...spec.env } : process.env,
@@ -309,6 +312,7 @@ export function createCommandMetricSampler(spec: CommandMeasurementSpec): () => 
     });
     return extractNumericMetric(String(stdout), metricExtractor);
   };
+  return Object.assign(sample, { sampledDuringExecution: true });
 }
 
 function assertFiniteSample(value: number, label: string): number {
@@ -365,10 +369,12 @@ interface TimedSample {
   readonly endMs: number;
   readonly sampleMs: number;
   readonly durationMs: number;
+  readonly earliestMs: number;
+  readonly latestMs: number;
 }
 
 async function measureTimedSample(
-  measure: () => Promise<number>,
+  measure: MetricSampler,
   label: string,
   nowMs: MonotonicClockMs,
   anchor: SampleTimestampAnchor,
@@ -383,7 +389,35 @@ async function measureTimedSample(
     endMs,
     sampleMs,
     durationMs: endMs - startMs,
+    earliestMs: measure.sampledDuringExecution ? startMs : sampleMs,
+    latestMs: measure.sampledDuringExecution ? endMs : sampleMs,
   };
+}
+
+// Under linear drift the aligned baseline depends only on the mean B
+// timestamp. The interpolation weight decreases as either A time increases.
+// These two endpoints therefore enclose every possible aligned baseline.
+function alignmentUncertainty(
+  a1: TimedSample, b1: TimedSample, b2: TimedSample, a2: TimedSample, weight: number,
+): number {
+  const lateSpan = a2.latestMs - a1.latestMs;
+  const earlySpan = a2.earliestMs - a1.earliestMs;
+  const low = lateSpan > 0
+    ? ((b1.earliestMs - a1.latestMs) + (b2.earliestMs - a1.latestMs)) / (2 * lateSpan) : 0;
+  const high = earlySpan > 0
+    ? ((b1.latestMs - a1.earliestMs) + (b2.latestMs - a1.earliestMs)) / (2 * earlySpan) : 1;
+  return Math.abs(a2.value - a1.value) * Math.max(0, weight - low, high - weight);
+}
+
+// Escalate a single observation when the three values can lie on one
+// straight line at some ordered times within the three sampling windows.
+function consistentWithLinearDrift(first: TimedSample, second: TimedSample, candidate: TimedSample): boolean {
+  const drift = second.value - first.value;
+  if (drift === 0) return false;
+  const ratio = (candidate.value - second.value) / drift;
+  return Number.isFinite(ratio) && ratio >= 0 &&
+    ratio * (second.earliestMs - first.latestMs) <= candidate.latestMs - second.earliestMs &&
+    ratio * (second.latestMs - first.earliestMs) >= candidate.earliestMs - second.latestMs;
 }
 
 function areSequentialSamplesMonotonic(samples: readonly TimedSample[]): boolean {
@@ -434,7 +468,7 @@ export function resolveMeasurementOptions({
 }
 
 async function probeBaselineVarianceTimed(
-  measureBaseline: () => Promise<number>,
+  measureBaseline: MetricSampler,
   varianceThreshold: number,
   nowMs: MonotonicClockMs,
   anchor: SampleTimestampAnchor,
@@ -463,7 +497,7 @@ async function probeBaselineVarianceTimed(
  * whenever relative spread `|s1 - s2| / max(|mean|, 1e-12)` exceeds `varianceThreshold`.
  */
 export async function probeBaselineVariance(
-  measureBaseline: () => Promise<number>,
+  measureBaseline: MetricSampler,
   varianceThreshold = DEFAULT_PAIRED_ABBA_VARIANCE_THRESHOLD,
   options?: {
     readonly nowMs?: MonotonicClockMs;
@@ -484,8 +518,8 @@ export async function probeBaselineVariance(
  * time-aligned, linear-drift-cancelled paired deltas and a conservative confidence verdict.
  */
 export async function runPairedAbbaRounds(options: {
-  readonly measureBaseline: () => Promise<number>;
-  readonly measureCandidate: () => Promise<number>;
+  readonly measureBaseline: MetricSampler;
+  readonly measureCandidate: MetricSampler;
   readonly higherIsBetter: boolean;
   readonly rounds?: number;
   readonly minSignalToNoise?: number;
@@ -503,6 +537,7 @@ export async function runPairedAbbaRounds(options: {
   const signedDeltas: number[] = [];
   const withinRoundNoises: number[] = [];
   let allTimestampsComparable = true;
+  let timingUncertainty = 0;
 
   for (let i = 0; i < roundCount; i++) {
     const sA1 = await measureTimedSample(options.measureBaseline, `ABBA round ${i + 1} A1`, nowMs, anchor);
@@ -533,6 +568,7 @@ export async function runPairedAbbaRounds(options: {
       const spanA = sA2.sampleMs - sA1.sampleMs;
       const w1 = (sB1.sampleMs - sA1.sampleMs) / spanA;
       const w2 = (sB2.sampleMs - sA1.sampleMs) / spanA;
+      timingUncertainty += alignmentUncertainty(sA1, sB1, sB2, sA2, (w1 + w2) / 2);
       const aHat1 = a1 + (a2 - a1) * w1;
       const aHat2 = a1 + (a2 - a1) * w2;
       alignedMeanA = (aHat1 + aHat2) / 2;
@@ -602,6 +638,9 @@ export async function runPairedAbbaRounds(options: {
   } else {
     confidenceMargin = withinPairNoise * minSnr;
   }
+
+  // Exit lag can recur in the same direction on every round.
+  confidenceMargin += timingUncertainty / roundCount;
 
   const positiveRounds = signedDeltas.filter((d) => d > 0).length;
   const negativeRounds = signedDeltas.filter((d) => d < 0).length;
@@ -784,14 +823,13 @@ export async function runAdaptivePairedLeaf(
           projectedRelativeDrift > 0 ? Math.max(1e-12, projectedRelativeDrift * 1e-12) : 0;
         const escalationFloor = driftFloor + stochasticNoiseFloor;
 
-        if (
-          !probeTimingValid ||
-          (escalationFloor > 0 && singleRelative <= escalationFloor + driftTolerance)
-        ) {
+        const withinNoise = escalationFloor > 0 && singleRelative <= escalationFloor + driftTolerance;
+        if (!probeTimingValid || withinNoise || consistentWithLinearDrift(p1, p2, singleCandidateSample)) {
           executedStrategy = "paired_abba";
           escalatedFromSingleShot = true;
           escalationReason = !probeTimingValid
             ? "non_monotonic_probe_timestamps"
+            : !withinNoise ? "linear_drift_within_sample_windows"
             : `single_shot_delta (${singleRelative.toFixed(4)}) within baseline drift/jitter floor (${escalationFloor.toFixed(4)}; drift=${driftFloor.toFixed(4)}, jitter=${stochasticNoiseFloor.toFixed(4)})`;
           abbaSummary = await runPairedAbbaRounds({
             measureBaseline: options.measureBaseline,

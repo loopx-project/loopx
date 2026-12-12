@@ -303,6 +303,27 @@ test("paired_abba uses the two-sided 95% cutoff for each near-limit round count"
   }
 });
 
+test("a subprocess sample can precede completion and the lag is not a candidate gain", async () => {
+  // Pure linear drift. Every other baseline command spends ten ticks exiting
+  // after measuring. Parent completion therefore lags the true sample time.
+  for (const gain of [0, 10]) {
+    let clock = 0;
+    let baselineCalls = 0;
+    const sampler = (baseline: boolean) => Object.assign(async () => {
+      const value = 10_000 + ++clock + (baseline ? 0 : gain);
+      if (baseline && ++baselineCalls % 2 === 0) clock += 10;
+      return value;
+    }, { sampledDuringExecution: true });
+    const receipt = await runAdaptivePairedLeaf({
+      strategy: "auto", measureBaseline: sampler(true), measureCandidate: sampler(false),
+      higherIsBetter: true, nowMs: () => clock, rounds: 2, minSignalToNoise: 0.5,
+    });
+    assert.equal(receipt.executed_strategy, "paired_abba");
+    assert.equal(receipt.verdict, gain ? "improved" : "inconclusive_noise");
+    assert.equal(receipt.ok, gain > 0);
+  }
+});
+
 test("paired_abba cancels pure linear time drift identically under both equal and asymmetric arm durations", async () => {
   const runLinearDriftCase = async (durA: number, durB: number, trueDelta: number) => {
     let clock = 0;
