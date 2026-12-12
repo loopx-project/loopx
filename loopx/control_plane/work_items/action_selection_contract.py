@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import shlex
 from collections.abc import Mapping
-from typing import Any
+from typing import Any, NamedTuple
 
 from ...command_invocation import loopx_cli_argv
 from ...install_contract import render_host_cli_command
@@ -219,6 +219,30 @@ def current_action_selection_admission(
     if (selected is not None and not isinstance(selected, str)) or type(admitted) is not bool:
         raise TypeError("typed action selection returned invalid admission facts")
     return selected, admitted
+
+
+class SelectionAdmission(NamedTuple):
+    selected_todo_id: str | None
+    admitted: bool
+    must_attempt: bool
+    delivery_allowed: bool | None
+
+
+def decision_selection_admission(
+    payload: Mapping[str, Any], *, requested_todo_id: str,
+) -> SelectionAdmission:
+    """Send the same current agent facts to Quota for every selected-work caller."""
+    interaction = payload.get("interaction_contract")
+    channel = interaction.get("agent_channel") if isinstance(interaction, Mapping) else None
+    agent = channel if isinstance(channel, Mapping) else {}
+    must_attempt = agent.get("must_attempt") is True
+    raw = agent.get("delivery_allowed")
+    delivery = raw if isinstance(raw, bool) else None
+    selected, admitted = current_action_selection_admission(
+        payload, requested_todo_id=requested_todo_id,
+        agent_must_attempt=must_attempt, agent_delivery_allowed=delivery,
+    )
+    return SelectionAdmission(selected, admitted, must_attempt, delivery)
 
 
 def action_selection_needs_recovery(
