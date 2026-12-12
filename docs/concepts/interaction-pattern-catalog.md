@@ -1214,7 +1214,7 @@ main blocker or keeps following a stale local-only benchmark staging todo.
   namespaces are `change_quality_qualification`, `codex_chat`, `context_delivery`,
   `explore_harness`, `goal_closeout`, `goal_storage`, `manager_runtime`,
   `periodic_report`, `pull_request_review`, `steward_executor`, `steward_memory`,
-  and `todo_replan_cadence`. The public catalog returned by
+  `todo_replan_cadence`, and `verify_tree_packs`. The public catalog returned by
   `loopx machine-config describe` is authoritative, so this inventory has to stay
   complete rather than approximate;
 - `goal_closeout` configures an optional command for terminal Goal transitions.
@@ -1256,6 +1256,14 @@ main blocker or keeps following a stale local-only benchmark staging todo.
   credentials (`OPENVIKING_*` stays in the Chat host environment and is scrubbed
   from worker environments) and never leaks into group chats, project
   conversations, or worker Agents;
+- `verify_tree_packs` registers optional local checkouts of external VerifyTree
+  packs (`pack_id`, `repository`, `local_path`, `access_mode`, and `tiers` in
+  `L2_private_deep` / `L3_held_out`) configured through the local machine-config
+  CLI. `packs` is a local-only field rejected by public Dashboard updates, and
+  `local_path` stays machine-private inside `configuration.json` (stripped from
+  public projections, Turn admissions, `doctor` summaries, and `canary premerge`
+  advisories); mounted packs never grant Goal or merge authority; see
+  `docs/architecture/rfcs/verify-tree-v0.md`;
 - `loopx machine-config preview` returns a `plan_revision` for the exact
   envelope, namespace patch, removal, or rollback that would be applied;
 - a Goal-level override and a live machine default may both be in scope.

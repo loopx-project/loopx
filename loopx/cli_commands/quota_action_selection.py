@@ -10,6 +10,7 @@ from ..control_plane.quota.error_codes import (
     HeartbeatReceiptIdentityConflictError,
     QuotaActionSelectionConflictError,
     QuotaActionSelectionConflictKind,
+    QuotaCommandValidationError,
 )
 from ..control_plane.quota.heartbeat_receipt import (
     find_heartbeat_receipt,
@@ -22,6 +23,7 @@ from ..control_plane.quota.heartbeat_receipt import (
 from ..control_plane.scheduler.execution_context import (
     GUIDED_START_TURN_RUNTIME_PROFILES,
     render_scheduler_execution_args,
+    resolve_scheduler_execution_context,
 )
 from ..control_plane.todos.contract import normalize_todo_id
 from ..control_plane.work_items.action_selection_contract import (
@@ -325,6 +327,14 @@ def reconcile_requested_quota_action_selection(
             receipt_appended=False,
         )
 
+    # A recovery command must be able to reproduce the caller's scheduler flags.
+    scheduler = context.scheduler_context
+    if scheduler is not None:
+        scheduler = resolve_scheduler_execution_context(scheduler)
+        if not scheduler.ok:
+            raise QuotaCommandValidationError(
+                "invalid scheduler_execution_context: " + "; ".join(scheduler.errors)
+            )
     payload.update(recovery)
     bind_action_selection_recovery_command(
         payload,
@@ -334,9 +344,7 @@ def reconcile_requested_quota_action_selection(
         agent_id=args.agent_id,
         turn_instance_id=context.heartbeat_turn_id,
         available_capabilities=args.available_capabilities,
-        scheduler_args=render_scheduler_execution_args(
-            scheduler_execution_context=context.scheduler_context
-        ),
+        scheduler_args=render_scheduler_execution_args(scheduler_execution_context=scheduler),
         goal_ref=goal_ref,
     )
     receipt, receipt_status, receipt_appended = _retain_deferred_action_selection(

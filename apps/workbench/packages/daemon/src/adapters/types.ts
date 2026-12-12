@@ -490,7 +490,7 @@ export interface AgentAdapter {
     /** Alternate host session ids this adapter registers in Core bindings (e.g. path-digested keys). */
     coreSessionIds?: string[];
     /** Durable host-bridge Goal clue discovered alongside the session file. */
-    loopxGoalHint?: { goalId: string; kind: 'bootstrap' | 'activation' } | null;
+    loopxGoalHint?: { goalId: string; kind: 'bootstrap' | 'activation'; agentId?: string } | null;
   }>;
   /** True when a companion desktop app is installed on this host even if the CLI binary is absent. */
   externalAppAvailable?(): Promise<boolean>;

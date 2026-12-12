@@ -546,3 +546,188 @@ def test_task_lease_proof_allows_exact_generation_self_release_only_for_settled_
         _patch_native(mutated, "blocked")
         with pytest.raises(ValueError, match="lease changed"):
             host._task_lease_proof(request, original_lease, allow_settled_self_release=True)
+
+
+def test_resolve_validated_progress_continuation_resumes_retained_todo_after_settled_replan():
+    from loopx.control_plane.quota.turn_envelope import compose_turn_decision
+    from loopx.control_plane.turn_driver.loop_controller import (
+        resolve_validated_progress_continuation_step,
+    )
+
+    lineage = {"goal_id": "g1", "agent_id": "worker", "todo_id": "todo_1"}
+    progress_exec = _qualified_progress_execution(
+        turn_key="sha256:" + "1" * 64, effect_id="eff_1", result_kind="validated_progress",
+    )
+    settled_replan = _qualified_progress_execution(
+        turn_key="sha256:" + "2" * 64, effect_id="eff_2", result_kind="replan_required",
+    )
+    uncommitted_replan = _qualified_progress_execution(
+        turn_key="sha256:" + "3" * 64, effect_id="eff_3", result_kind="replan_required",
+    )
+    uncommitted_replan["status"] = "stopped"
+    uncommitted_replan["receipt"]["status"] = "stopped"
+
+    def _raw_decision(
+        *,
+        effective_action: str = "normal_run",
+        todo_id: str = "todo_1",
+        claimed_by: str = "worker",
+        decision: str = "run",
+        delivery_allowed: bool = True,
+        turn_binding_required: bool = False,
+    ) -> dict[str, object]:
+        return {
+            "ok": True,
+            "goal_id": "g1",
+            "agent_id": "worker",
+            "agent_identity": {"agent_id": "worker"},
+            "decision": decision,
+            "should_run": decision == "run",
+            "effective_action": effective_action,
+            "state": "eligible",
+            "recommended_action": "Advance.",
+            "selected_todo": {
+                "todo_id": todo_id,
+                "claimed_by": claimed_by,
+                "status": "open",
+                "task_class": "advancement_task",
+                "text": "Advance.",
+            },
+            "interaction_contract": {
+                "schema_version": "loopx_interaction_contract_v0",
+                "mode": effective_action,
+                "user_channel": {"action_required": False, "notify": "DONT_NOTIFY"},
+                "agent_channel": {
+                    "must_attempt": True,
+                    "delivery_allowed": delivery_allowed,
+                    "quiet_noop_allowed": False,
+                },
+                "cli_channel": {
+                    "spend_after_validation": True,
+                    "turn_binding_required": turn_binding_required,
+                },
+            },
+            "open_count": 0,
+            "action_required": False,
+        }
+
+    def _envelope(**kw: object) -> dict[str, object]:
+        return compose_turn_decision(_raw_decision(**kw))
+
+    # Committed replan_required resumes once canonical quota confirms normal_run for the same retained Todo.
+    live_raw = _raw_decision()
+    live_raw.pop("agent_id")
+    assert (
+        resolve_validated_progress_continuation_step(
+            prior_executions=[progress_exec, settled_replan],
+            lineage=lineage,
+            max_turns=3,
+            quota_decision=live_raw,
+        )
+        == 2
+    )
+    assert (
+        resolve_validated_progress_continuation_step(
+            prior_executions=[settled_replan],
+            lineage=lineage,
+            max_turns=3,
+            quota_decision=_envelope(),
+        )
+        == 1
+    )
+    # Without canonical quota confirmation, still fails closed.
+    assert (
+        resolve_validated_progress_continuation_step(
+            prior_executions=[progress_exec, settled_replan],
+            lineage=lineage,
+            max_turns=3,
+            quota_decision=None,
+        )
+        is None
+    )
+    # If replan is still open, fails closed.
+    assert (
+        resolve_validated_progress_continuation_step(
+            prior_executions=[progress_exec, settled_replan],
+            lineage=lineage,
+            max_turns=3,
+            quota_decision=_envelope(effective_action="autonomous_replan_required"),
+        )
+        is None
+    )
+    # If quota selected another Todo or another claim owner, fails closed.
+    assert (
+        resolve_validated_progress_continuation_step(
+            prior_executions=[progress_exec, settled_replan],
+            lineage=lineage,
+            max_turns=3,
+            quota_decision=_envelope(todo_id="todo_other"),
+        )
+        is None
+    )
+    assert (
+        resolve_validated_progress_continuation_step(
+            prior_executions=[progress_exec, settled_replan],
+            lineage=lineage,
+            max_turns=3,
+            quota_decision=_envelope(claimed_by="other_agent"),
+        )
+        is None
+    )
+    # Uncommitted replan_required fails closed.
+    assert (
+        resolve_validated_progress_continuation_step(
+            prior_executions=[progress_exec, uncommitted_replan],
+            lineage=lineage,
+            max_turns=3,
+            quota_decision=_envelope(),
+        )
+        is None
+    )
+    # Committed replan_required without durable settlement receipts fails closed in TS qualifyExecution.
+    unsettled_committed_replan = _qualified_progress_execution(
+        turn_key="sha256:" + "4" * 64,
+        effect_id="eff_4",
+        result_kind="replan_required",
+        include_settlement=False,
+    )
+    assert (
+        resolve_validated_progress_continuation_step(
+            prior_executions=[progress_exec, unsettled_committed_replan],
+            lineage=lineage,
+            max_turns=3,
+            quota_decision=_raw_decision(),
+        )
+        is None
+    )
+    # Fresh normal_run with delivery_allowed=False or turn_binding_required=True without host prep fails closed.
+    assert (
+        resolve_validated_progress_continuation_step(
+            prior_executions=[progress_exec, settled_replan],
+            lineage=lineage,
+            max_turns=3,
+            quota_decision=_raw_decision(delivery_allowed=False),
+            allow_host_execution_preparation=True,
+        )
+        is None
+    )
+    assert (
+        resolve_validated_progress_continuation_step(
+            prior_executions=[progress_exec, settled_replan],
+            lineage=lineage,
+            max_turns=3,
+            quota_decision=_raw_decision(turn_binding_required=True),
+            allow_host_execution_preparation=False,
+        )
+        is None
+    )
+    # BoundedTurnBudget cap still applies strictly across progress + settled replan turns.
+    assert (
+        resolve_validated_progress_continuation_step(
+            prior_executions=[progress_exec, settled_replan],
+            lineage=lineage,
+            max_turns=2,
+            quota_decision=_envelope(),
+        )
+        is None
+    )

@@ -48,22 +48,21 @@ into a LoopX-governed visible goal loop.
   and fences an in-flight quota probe. For persistent sessions, the loop stays
   paused across Pi restarts until `/loopx resume` or a fresh goal activation
   explicitly re-arms it.
-- **Input boundary** — observed Pi `input` events with source `interactive` or
-  `rpc` pause automatic continuation, including queued `steer` / `followUp`,
-  image-only input and text identical to the last injected task. Pi still
-  processes the input and can compact/recover within that run; LoopX stops
-  submitting subsequent tasks. Already-submitted messages and running tools
-  are not cancelled. Input arriving during a pending resume or activation
-  revokes dispatch immediately, then waits for already-started re-arm writes
-  before saving the pause, so restarting Pi cannot restore that older re-arm.
-  Use `/loopx resume` to re-arm with fresh quota admission.
-- **Pause reasons** — a saved input pause records `pauseReason: "user_prompt"`,
-  Escape records `"aborted"`, and explicit resume clears the reason. Input and
-  run-start events for the same pause notify once and preserve an existing pause
-  reason. The reason is diagnostic; durable `autoResume` and LoopX quota still
-  authorize continuation. While saving an input pause, a session-local fence
-  also denies dispatch. If saving fails, that instance stays stopped and reports
-  that the pause may not survive restart; restore storage before explicit resume.
+- **Input boundary (in-band guidance)** — observed Pi `input` events with source
+  `interactive` or `rpc` defer scheduled and in-flight continuation probes for
+  the active user turn so LoopX never injects a competing heartbeat mid-turn.
+  When that guidance turn completes normally (`stopReason === "stop"`),
+  `autoResume` stays armed and continuation resumes automatically on
+  `agent_settled`.
+- **Pause reasons** — durable pauses are recorded only for explicit `/loopx pause`
+  or `/loopx stop` (`pauseReason: "explicit_pause"`), Escape/abort
+  (`pauseReason: "aborted"`), OAuth/auth expiry (`pauseReason: "auth_expired"`),
+  or Core `stop_until_explicit_resume`. Explicit `/loopx resume` clears the
+  reason and re-arms with fresh quota admission. The reason is diagnostic;
+  durable `autoResume` and LoopX quota still authorize continuation. While
+  saving an explicit pause, a session-local fence also denies dispatch. If
+  saving fails, that instance stays stopped and reports that the pause may not
+  survive restart; restore storage before explicit resume.
 - **Origin limits** — `extension` does not identify which extension sent input.
   Unknown-source user starts retain the injected-text fallback; custom starts
   pause because LoopX only injects user messages. The fallback compares the
