@@ -242,12 +242,13 @@ function gatedStore() {
 }
 
 
-function harness(initialDecision, workbenchThreadId) {
+function harness(initialDecision, workbenchThreadId, hasQueuedInput) {
   const store = memoryBindingStore()
   const calls = { send: 0, quota: 0, notify: 0, messages: [] }
   const scheduled = []
   let decision = initialDecision
   const loop = createGoalLoop({
+    hasQueuedInput,
     workbenchThreadId,
     quotaProbe: async () => {
       calls.quota += 1
@@ -310,6 +311,39 @@ test("run_now injects the heartbeat task body exactly once", async () => {
   const binding = await fixture.store.read("session-1")
   assert.equal(binding.lastInjectedPrompt, "LoopX task body")
   assert.equal(binding.autoResume, true)
+})
+
+test("Workbench queue takes precedence before and during admission without pausing the goal", async () => {
+  for (const duringProbe of [false, true]) {
+    let queued = !duringProbe
+    const f = harness(n => {
+      if (duringProbe && n === 1) queued = true
+      return { should_run: true }
+    }, "thread", () => queued)
+    const key = "session"
+    f.loop.bind(key, f.services)
+    await f.activate(key)
+    await f.loop.settle(key)
+    assert.equal(f.calls.send, 0)
+    assert.equal(f.calls.quota, Number(duringProbe))
+    const waiting = f.scheduled.at(-1)
+    await waiting.callback()
+    assert.equal(f.calls.quota, Number(duringProbe))
+    assert.equal((await f.store.read(key)).autoResume, true)
+
+    // A real delivery invalidates the pending check. A withdrawal has no
+    // input event and must still let the goal recheck admission.
+    const retry = f.scheduled.at(-1)
+    if (duringProbe) await f.loop.ownerInput(key)
+    queued = false
+    await retry.callback()
+    if (duringProbe) {
+      assert.equal(f.calls.send, 0)
+      await f.loop.settle(key)
+    }
+    assert.equal(f.calls.send, 1)
+    assert.equal(f.calls.quota, Number(duringProbe) + 1)
+  }
 })
 
 function taskLeaseBinding(overrides = {}) {

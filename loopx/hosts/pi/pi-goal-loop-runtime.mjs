@@ -867,6 +867,7 @@ function sameSchedulerContract(left, right) {
 //
 // options:
 //   quotaProbe(binding)      async LoopX quota should-run probe
+//   hasQueuedInput?()        Workbench still owns foreground delivery
 //   sendMessage(prompt)      inject the heartbeat task body as a follow-up
 //   setTimer(cb, delayMs)    schedule a timer, returns an opaque handle
 //   clearTimer(handle)       cancel a scheduled timer
@@ -939,7 +940,7 @@ export function createGoalLoop(options) {
 
   const wakeGuard = (wake) => wake && ((binding) => matchesWake(binding, wake))
 
-  const scheduleEvaluation = (key, minutes, canCheck) => {
+  const scheduleAfter = (key, delayMs, canCheck) => {
     if (disposed || inputFences.get(key)?.blocked || guidanceFences.get(key)) return
     cancelScheduled(key)
     const scheduledEpoch = epoch
@@ -953,12 +954,23 @@ export function createGoalLoop(options) {
         // Never drop an ownership check just because a store read failed.
         scheduleEvaluation(key, DEFAULT_RETRY_MINUTES, canCheck)
       }
-    }, Math.max(1, minutes) * 60_000)
+    }, delayMs)
     timers.set(key, timer)
+  }
+  const scheduleEvaluation = (key, minutes, canCheck) =>
+    scheduleAfter(key, Math.max(1, minutes) * 60_000, canCheck)
+
+  // Delivery triggers ownerInput and cancels this check. Withdrawal or
+  // rejection can leave Pi idle without another input or settlement event.
+  // Only recheck the local hint while waiting, never poll Quota.
+  const yieldToQueue = (key, canCheck) => {
+    if (!workbenchThreadId || !options.hasQueuedInput?.()) return false
+    scheduleAfter(key, 250, canCheck)
+    return true
   }
 
   const evaluateIdleOnce = async (key, canCheck) => {
-    if (disposed) return
+    if (disposed || yieldToQueue(key, canCheck)) return
     const instanceEpoch = epoch
     const inputFence = inputFences.get(key)
     const evalEpoch = evaluationEpochs.get(key) || 0
@@ -1062,6 +1074,7 @@ export function createGoalLoop(options) {
       }
 
       if (shouldRunNow(nextDecision)) {
+        if (yieldToQueue(key, canCheck)) return
         cancelScheduled(key)
         const schedulerCommit = await store.write(
           key,
@@ -1080,6 +1093,7 @@ export function createGoalLoop(options) {
           cancelScheduled(key)
           return
         }
+        if (yieldToQueue(key, canCheck)) return
         sendMessage(prompt)
         return
       }

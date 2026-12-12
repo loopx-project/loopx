@@ -119,6 +119,8 @@ export interface AgentSession {
   /** Returns true if the change applied to the live session; false means the session must restart. */
   setEffort?(effort: EffortLevel): Promise<boolean>;
   prompt(input: TurnInput, hooks: TurnHooks): Promise<TurnResult>;
+  /** Let native continuations yield to Workbench-owned delivery. Carries no message content. */
+  setQueuedInput?(pending: boolean): void;
   /** Submit text and/or validated images to the live turn. Undefined means nothing was sent. */
   steer?(input: TurnInput): Promise<void> | undefined;
   /** Native controls that can run without queueing behind the current goal. */
@@ -132,7 +134,8 @@ export interface AgentSession {
    * process is gone: the caller refuses instead of respawning it silently.
    */
   voiceTransport?(context?: VoiceContext): VoiceTransport | null;
-  cancel(): Promise<void>;
+  /** Explicit Stop also disarms native continuation, even after host settlement. */
+  cancel(options?: { stopContinuation?: boolean }): Promise<void>;
   close(): Promise<void>;
 }
 
