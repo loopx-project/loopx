@@ -6,6 +6,8 @@ import re
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Mapping, Protocol
 
+from ...control_plane.content_digest import BARE_SHA256_PATTERN
+
 if TYPE_CHECKING:
     from ...chat_agent import CodexChatAgentError, CodexChatAgentSession
 
@@ -27,7 +29,7 @@ def valid_slot(value: object) -> bool:
 def binding(value: object) -> dict[str, str]:
     if (not isinstance(value, dict) or set(value) != {"slot", "account_ref"}
             or not valid_slot(value["slot"]) or not isinstance(value["account_ref"], str)
-            or not re.fullmatch("[a-f0-9]{64}", value["account_ref"])):
+            or not BARE_SHA256_PATTERN.fullmatch(value["account_ref"])):
         raise ValueError("Invalid managed subscription binding.")
     return {"slot": value["slot"], "account_ref": value["account_ref"]}
 
