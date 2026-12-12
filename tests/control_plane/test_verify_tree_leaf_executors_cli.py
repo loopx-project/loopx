@@ -438,3 +438,25 @@ def test_leaf_executor_cli_rejects_unrecognized_or_malformed_metric_extractor(
     assert cand_only_out["ok"] is False
     assert cand_only_out["error_code"] == "invalid_paired_abba_input"
     assert cand_only_out.get("verdict") != "improved"
+
+
+@pytest.mark.parametrize(("field", "value"), [
+    ("minSignalToNoise", "12"), ("minSignalToNoise", None), ("minSignalToNoise", -1),
+    ("varianceThreshold", False), ("varianceThreshold", -0.1), ("varianceThreshold", "0"),
+    ("rounds", "3"), ("rounds", True), ("rounds", 0), ("rounds", 1.5), ("rounds", 21),
+])
+def test_invalid_measurement_options_rejected_before_sampling(
+    tmp_path: Path, field: str, value: object,
+) -> None:
+    marker = tmp_path / "sampled"
+    command = {"argv": [sys.executable, "-c",
+                         "import sys, pathlib; pathlib.Path(sys.argv[1]).touch(); print(10)", str(marker)]}
+    result = _run_leaf_cli("run-paired-abba", {
+        "higherIsBetter": True, "candidateCommand": command, "baselineCommand": command,
+        field: value,
+    })
+    assert not marker.exists()
+    assert result.returncode == 2
+    output = json.loads(result.stdout)
+    assert output["error_code"] == "invalid_paired_abba_input"
+    assert field in output["error"]

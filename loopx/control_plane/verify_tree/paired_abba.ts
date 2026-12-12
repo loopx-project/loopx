@@ -413,15 +413,36 @@ function areSequentialSamplesMonotonic(samples: readonly TimedSample[]): boolean
   return true;
 }
 
+function nonNegativeThreshold(value: unknown, field: string): number {
+  if (typeof value !== "number" || !Number.isFinite(value) || value < 0) {
+    throw new Error(`${field} must be a non-negative finite number`);
+  }
+  return value;
+}
+
+/** Missing values alone use defaults. Validate before strategy selection or sampling. */
+export function resolveMeasurementOptions({
+  rounds: roundCount = DEFAULT_PAIRED_ABBA_ROUNDS,
+  minSignalToNoise = 1.5,
+  varianceThreshold = DEFAULT_PAIRED_ABBA_VARIANCE_THRESHOLD,
+}: { rounds?: unknown; minSignalToNoise?: unknown; varianceThreshold?: unknown }) {
+  if (typeof roundCount !== "number" || !Number.isInteger(roundCount) || roundCount < 1 || roundCount > MAX_PAIRED_ABBA_ROUNDS) {
+    throw new Error(`rounds must be an integer between 1 and ${MAX_PAIRED_ABBA_ROUNDS}`);
+  }
+  return {
+    rounds: roundCount,
+    minSignalToNoise: nonNegativeThreshold(minSignalToNoise, "minSignalToNoise"),
+    varianceThreshold: nonNegativeThreshold(varianceThreshold, "varianceThreshold"),
+  };
+}
+
 async function probeBaselineVarianceTimed(
   measureBaseline: () => Promise<number>,
   varianceThreshold: number,
   nowMs: MonotonicClockMs,
   anchor: SampleTimestampAnchor,
 ): Promise<{ readonly probe: VarianceProbeResult; readonly samples: readonly [TimedSample, TimedSample] }> {
-  if (!Number.isFinite(varianceThreshold) || varianceThreshold < 0) {
-    throw new Error("varianceThreshold must be a non-negative finite number");
-  }
+  nonNegativeThreshold(varianceThreshold, "varianceThreshold");
   const t1 = await measureTimedSample(measureBaseline, "baseline variance probe #1", nowMs, anchor);
   const t2 = await measureTimedSample(measureBaseline, "baseline variance probe #2", nowMs, anchor);
   const mean = (t1.value + t2.value) / 2;
@@ -474,14 +495,7 @@ export async function runPairedAbbaRounds(options: {
   readonly nowMs?: MonotonicClockMs;
   readonly sampleTimestampAnchor?: SampleTimestampAnchor;
 }): Promise<PairedAbbaSummary> {
-  const roundCount = options.rounds ?? DEFAULT_PAIRED_ABBA_ROUNDS;
-  if (!Number.isInteger(roundCount) || roundCount < 1 || roundCount > MAX_PAIRED_ABBA_ROUNDS) {
-    throw new Error(`rounds must be an integer between 1 and ${MAX_PAIRED_ABBA_ROUNDS}`);
-  }
-  const minSnr = options.minSignalToNoise ?? 1.5;
-  if (!Number.isFinite(minSnr) || minSnr < 0) {
-    throw new Error("minSignalToNoise must be a non-negative finite number");
-  }
+  const { rounds: roundCount, minSignalToNoise: minSnr } = resolveMeasurementOptions(options);
   const nowMs = options.nowMs ?? defaultNowMs;
   const anchor = options.sampleTimestampAnchor ?? "completion";
 
@@ -648,11 +662,7 @@ export async function runAdaptivePairedLeaf(
   if (!LEAF_EXECUTION_STRATEGIES.includes(requestedStrategy)) {
     throw new Error(`Unsupported strategy '${String(requestedStrategy)}'`);
   }
-  const varianceThreshold = options.varianceThreshold ?? DEFAULT_PAIRED_ABBA_VARIANCE_THRESHOLD;
-  const minSnr = options.minSignalToNoise ?? 1.5;
-  if (!Number.isFinite(minSnr) || minSnr < 0) {
-    throw new Error("minSignalToNoise must be a non-negative finite number");
-  }
+  const { varianceThreshold, rounds, minSignalToNoise: minSnr } = resolveMeasurementOptions(options);
   const nowMs = options.nowMs ?? defaultNowMs;
   const anchor = options.sampleTimestampAnchor ?? "completion";
 
@@ -685,7 +695,7 @@ export async function runAdaptivePairedLeaf(
       measureBaseline: options.measureBaseline,
       measureCandidate: options.measureCandidate,
       higherIsBetter: options.higherIsBetter,
-      rounds: options.rounds,
+      rounds,
       minSignalToNoise: minSnr,
       nowMs,
       sampleTimestampAnchor: anchor,
@@ -734,7 +744,7 @@ export async function runAdaptivePairedLeaf(
           measureBaseline: options.measureBaseline,
           measureCandidate: options.measureCandidate,
           higherIsBetter: options.higherIsBetter,
-          rounds: options.rounds,
+          rounds,
           minSignalToNoise: minSnr,
           nowMs,
           sampleTimestampAnchor: anchor,
@@ -790,7 +800,7 @@ export async function runAdaptivePairedLeaf(
             measureBaseline: options.measureBaseline,
             measureCandidate: options.measureCandidate,
             higherIsBetter: options.higherIsBetter,
-            rounds: options.rounds,
+            rounds,
             minSignalToNoise: minSnr,
             nowMs,
             sampleTimestampAnchor: anchor,

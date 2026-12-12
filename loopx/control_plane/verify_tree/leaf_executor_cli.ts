@@ -22,6 +22,7 @@ import {
   type LeafExecutionStrategy,
   type SampleTimestampAnchor,
   createCommandMetricSampler,
+  resolveMeasurementOptions,
   runAdaptivePairedLeaf,
   validateMetricExtractorSpec,
 } from "./paired_abba.ts";
@@ -195,6 +196,15 @@ async function main(): Promise<void> {
       );
       return;
     }
+    let measurement;
+    try {
+      measurement = resolveMeasurementOptions(input);
+    } catch (err) {
+      throw new InvalidCliInputError(
+        "invalid_paired_abba_input",
+        err instanceof Error ? err.message : String(err),
+      );
+    }
     const candidateSpec = parseCommandSpec(input.candidateCommand, "candidateCommand");
     const baselineSpec = parseCommandSpec(input.baselineCommand, "baselineCommand");
 
@@ -212,13 +222,7 @@ async function main(): Promise<void> {
       higherIsBetter: input.higherIsBetter,
       measureCandidate: createCommandMetricSampler(candidateSpec),
       measureBaseline: createCommandMetricSampler(baselineSpec),
-      ...(typeof input.varianceThreshold === "number"
-        ? { varianceThreshold: input.varianceThreshold }
-        : {}),
-      ...(typeof input.rounds === "number" ? { rounds: input.rounds } : {}),
-      ...(typeof input.minSignalToNoise === "number"
-        ? { minSignalToNoise: input.minSignalToNoise }
-        : {}),
+      ...measurement,
       ...(input.sampleTimestampAnchor !== undefined
         ? { sampleTimestampAnchor: input.sampleTimestampAnchor as SampleTimestampAnchor }
         : {}),
