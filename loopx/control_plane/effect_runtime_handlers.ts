@@ -969,6 +969,8 @@ export function createEffectRuntimeHandlers(
     [
       "handoff.fragments.evaluate",
       lazyHandler(() => import("./handoff/handoff_fragments_policy.ts"), ({evaluateHandoffFragments}) => evaluateHandoffFragments),
+    ],
+    [
       "heartbeat.task_body.evaluate",
       lazyHandler(() => import("./heartbeat/task_body_policy.ts"), ({evaluateHeartbeatTaskBody}) => evaluateHeartbeatTaskBody),
     ],
