@@ -950,6 +950,8 @@ def test_managed_continuation_delegates_validated_progress_chain_to_loop_control
     # Running turn in chain fails closed without launching a duplicate.
     turns[native_steward_client_id(actor, f"{base}.progress.2")] = {"status": "running"}
     assert continuation._resolve_managed_advancement_operation_id(store, actor, todo, max_turns=3) is None
+
+
 def test_advance_idle_session_passes_cleared_reply_routes_to_bound_continuation_after_inbox_fallthrough(
     monkeypatch,
 ):
@@ -1015,9 +1017,7 @@ def test_advance_idle_session_passes_cleared_reply_routes_to_bound_continuation_
             submitted.append({"session": session, **kwargs})
             return {"turn_id": "turn-progress-1"}, True
 
-    class _Monitor:
-        def todos(self, _actor):
-            return [todo]
+    monkeypatch.setattr(mod, "native_agent_todos", lambda *_: [todo])
 
     guard_routes_seen: list[tuple[str, ...]] = []
 
@@ -1052,7 +1052,7 @@ def test_advance_idle_session_passes_cleared_reply_routes_to_bound_continuation_
         lambda **kwargs: 1 if (kwargs.get("quota_decision") or {}).get("effective_action") == "normal_run" else None,
     )
 
-    accepted = mod.advance_idle_session(_Service(), _Monitor(), actor)
+    accepted = mod.advance_idle_session(_Service(), actor)
     assert accepted == {"turn_id": "turn-progress-1"}
     assert guard_routes_seen == [("route-a",), ()]
     assert bound_routes_seen == [()]
