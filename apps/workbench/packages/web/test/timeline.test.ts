@@ -36,9 +36,12 @@ function ev(type: string, data: Record<string, any> = {}, turnId: string | null 
 
 test('guidance stays in the running turn and splits the answer on replay', () => {
   const stream = [ev('turn.started', { text: 'check' }), ev('message.delta', { text: 'A' }),
-    ev('turn.steered', { text: 'also compare B' }), ev('message.delta', { text: 'B' })];
+    ev('turn.steered', { text: 'also compare B', images: [{ id: 'sample' }] }), ev('message.delta', { text: 'B' })];
   assert.equal(buildTimeline(stream).running, true);
   const replay = buildTimeline([...stream, ev('turn.done')]);
+  for (const timeline of [buildTimeline(stream), replay]) {
+    assert.deepEqual(timeline.items.flatMap(i => i.kind === 'user' && i.steered ? i.images : []), [{ id: 'sample' }]);
+  }
   assert.equal(replay.running, false);
   assert.deepEqual(replay.items.flatMap(item => item.kind === 'user' || item.kind === 'assistant'
     ? [[item.kind, item.text, item.turnId, item.kind === 'user' ? !!item.steered : item.done]] : []), [

@@ -23,6 +23,24 @@ export type Policy = { enabled: boolean; slots: string[]; cooldown_seconds: numb
   restart_clients?: boolean; force_quit_clients?: boolean; api_fallback?: boolean;
   steward_api_role?: ApiRole };
 
+/** Only a live, authorized native subscription can serve an explicit conversation.
+ * The caller chooses a slot. Neither API fallback nor account switching applies. */
+export function conversationSubscriptions({native, now}: {native: Record<string, any>; now: number}) {
+  const slots: unknown = native?.policy?.slots;
+  if (native?.policy?.enabled !== true || native.observer?.state !== "healthy"
+      || native.login_matches !== true || native.recovery_required !== false || native.api_active !== false
+      || native.action !== "ready" || !Number.isFinite(now) || !Array.isArray(slots)
+      || !Array.isArray(native.slots) || !Array.isArray(native.accounts)) return {slots: []};
+  return {slots: [...new Set(slots)].filter((slot): slot is string => {
+    if (typeof slot !== "string" || !/^[a-z][a-z0-9-]{0,23}$/.test(slot) || slot === "openai-api"
+        || !native.slots.includes(slot)) return false;
+    const rows = native.accounts.filter((a: Account) => a?.slot === slot);
+    const row = rows[0];
+    return rows.length === 1 && row.availability === "available" && Number.isFinite(row.observed_at)
+      && row.observed_at <= now && now - row.observed_at <= 120;
+  })};
+}
+
 /** Billing priority belongs to the consumer, not the model or credential. */
 export function apiRole(policy: Policy | undefined, consumer: string): ApiRole {
   if (!policy) return "disabled";

@@ -527,6 +527,7 @@ def execute_steward_turn(
                 "authority": authority,
                 "validation": validation_basis["plan"],
                 "task_lease": managed_lease,
+                **({"registered_watch": request["registered_watch"]} if "registered_watch" in request else {}),
             }
             if request["host"] == "oar":
                 policy_params["oar_runtime_id"] = (

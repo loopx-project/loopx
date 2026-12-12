@@ -1,0 +1,108 @@
+"""Local Git IO for admitted managed Sessions. No caller-provided checkout paths."""
+from __future__ import annotations
+
+import hashlib
+import re
+import subprocess
+from pathlib import Path
+from typing import Any, Mapping
+
+from ...control_plane.agents.workspace_guard import (
+    _git_command_output, _git_common_dir, _git_dir, _git_worktree_root,
+    capture_delivery_workspace, delivery_workspace_repository,
+)
+from ...extensions.process_runtime import no_console_creationflags
+from ...repository_identity import workspace_git_environment
+
+
+def _location(store: Any, row: Mapping[str, Any]) -> tuple[Path, Path, str]:
+    session = row["session_id"]
+    if not re.fullmatch("[a-f0-9]{32}", session):
+        raise ValueError("invalid managed Session identity")
+    project = Path(row["managed_workspace_path"])
+    home = Path(row.get("codex_home") or store.root).resolve()
+    if not project.is_absolute() or not project.name or not home.is_absolute():
+        raise ValueError("the managed project is unavailable")
+    name = "loopx-" + session
+    return project, home / "worktrees" / name / project.name, "codex/" + name
+
+
+def _registration(project: Path, target: Path, branch: str) -> str:
+    if target.resolve() != target or project == target or _git_worktree_root(target) != target:
+        raise ValueError("the managed worktree is unavailable")
+    common = _git_common_dir(project)
+    git_dir = _git_dir(target)
+    if (not common or not git_dir or git_dir.parent != common / "worktrees"
+            or _git_common_dir(target) != common
+            or _git_command_output(target, "symbolic-ref", "--quiet", "HEAD") != "refs/heads/" + branch
+            or (git_dir / "gitdir").read_text(encoding="utf-8").strip() != str(target / ".git")):
+        raise ValueError("the managed worktree registration changed")
+    # Like the delivery lease, bind the actual directories. A path, a branch
+    # and even a Git worktree name can be reused while the session is idle.
+    identity = hashlib.sha256()
+    for directory in (common, git_dir, target):
+        stamp = directory.stat()
+        identity.update(f"{stamp.st_dev}:{stamp.st_ino};".encode())
+    return identity.hexdigest()
+
+
+def observed_worktree(store: Any, row: Mapping[str, Any]) -> Path | None:
+    if "managed_worktree" not in row:
+        return None
+    project, target, branch = _location(store, row)
+    if (row["managed_worktree"] != str(target)
+            or row.get("managed_worktree_registration") != _registration(project, target, branch)):
+        raise ValueError("the managed worktree binding changed")
+    return target
+
+
+def _checkout(project: Path, target: Path, branch: str) -> str:
+    if _git_worktree_root(project) != project or target.resolve() != target:
+        raise ValueError("the original managed repository root is unavailable")
+    # Recover only this Session's own interrupted publication. Never reset,
+    # clean, prune, borrow a checkout or modify a user's local branch.
+    if target.exists():
+        return _registration(project, target, branch)
+    upstream = _git_command_output(project, "symbolic-ref", "--quiet", "refs/remotes/origin/HEAD")
+    if not upstream:
+        upstream = "refs/remotes/origin/main" if _git_command_output(project, "remote", "get-url", "origin") else "HEAD"
+    revision = _git_command_output(project, "rev-parse", "--verify", upstream + "^{commit}")
+    if not revision or not re.fullmatch(r"[a-f0-9]{40,64}", revision):
+        raise ValueError("the managed project's default branch is unavailable")
+    target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if target.resolve() != target:
+        raise ValueError("the managed worktree directory changed")
+    try:
+        subprocess.run(
+            ["git", "-C", str(project), "worktree", "add", "--no-track", "-b", branch, str(target), revision],
+            env=workspace_git_environment(), check=True, timeout=90, creationflags=no_console_creationflags(),
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+    except (OSError, subprocess.SubprocessError):
+        raise ValueError("the managed worktree could not be prepared") from None
+    return _registration(project, target, branch)
+
+
+def prepare_worktree(service: Any, actor: dict[str, Any], guard: dict[str, Any], *, enrolling: bool = False) -> dict[str, Any]:
+    """A dry repair decision permits one checkout and a fresh admission, never a Turn."""
+    sid, agent = actor["session_id"], actor["agent_id"]
+    with service.controller._session_adapter_lock(sid):
+        row = service.store.load_session(sid)
+        if (not row or row.get("managed_agent_id") != agent or row.get("active_turn_id")
+                or not enrolling and row.get("continue_goal") is not True):
+            raise ValueError("the managed Session is no longer idle and enrolled")
+        request = service._request(sid, agent, "preview")
+        if request["actor"] != actor:
+            raise ValueError("the managed Session changed during workspace admission")
+        project, target, branch = _location(service.store, row)
+        evidence = {
+            "workspace_repair": {key: guard.get(key) for key in (
+                "should_run", "effective_action", "workspace_repair_allowed", "workspace_guard")},
+            "registered_repository": delivery_workspace_repository(capture_delivery_workspace(project)),
+        }
+        if service.admit(request, repair=evidence).get("prepare_worktree") is not True:
+            raise ValueError("the managed Session did not admit workspace repair")
+        registration = _checkout(project, target, branch)
+        service.admit(request, repair=evidence)
+        service.store.bind_managed_worktree(row, target, registration)
+        return dict(service._request(sid, agent, "preview")["actor"])

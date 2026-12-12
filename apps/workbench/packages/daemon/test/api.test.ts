@@ -2364,7 +2364,28 @@ test('queue: Pi priority text reaches the running turn and queued work follows i
   assert.deepEqual(ends, ['end_turn', 'end_turn']);
   const log = await events(thread.id);
   const owner = log.find(e => e.type === 'turn.started')!;
-  assert.deepEqual(log.filter(e => e.type === 'turn.steered').map(e => [e.turnId, e.data.text]), [[owner.turnId, 'finish sample']]);
+  assert.deepEqual(log.filter(e => e.type === 'turn.steered').map(e => [e.turnId, e.data]), [[owner.turnId, { text: 'finish sample' }]]);
+});
+
+test('queue: Pi priority images are retrievable only in the originating thread', async () => {
+  const { id } = await newThread({ agent: 'pi' });
+  const path = `/api/threads/${id}`;
+  await post(path + '/turns', { text: 'slow start' });
+  await waitFor(async () => (await events(id)).find(e => e.type === 'message.delta'));
+  const pending = await post(path + '/turns', { text: 'finish sample', images: [{ data: PNG }], queue: true });
+  const { id: queued } = await pending.json() as { id: string };
+  assert.equal((await post(`${path}/queue/${queued}/now`)).status, 204);
+  await untilIdle(id);
+  const log = await events(id);
+  const [guided] = log.filter(e => e.type === 'turn.steered');
+  assert.deepEqual(await turnTexts(id), ['slow start']);
+  assert.equal(guided.turnId, log.find(e => e.type === 'turn.started')!.turnId);
+  assert.equal(guided.data.text, 'finish sample');
+  assert.equal(guided.data.images.length, 1);
+  const suffix = '/attachments/' + guided.data.images[0].id;
+  assert.equal(Buffer.from(await (await api(path + suffix)).arrayBuffer()).toString('base64'), PNG);
+  const other = await newThread({ agent: 'pi' });
+  assert.equal((await api(`/api/threads/${other.id}` + suffix)).status, 404);
 });
 
 test('queue: Stop and a late Pi rejection leave one recoverable message and no automatic replay', async () => {

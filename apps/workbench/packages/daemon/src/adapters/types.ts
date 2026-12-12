@@ -119,8 +119,14 @@ export interface AgentSession {
   /** Returns true if the change applied to the live session; false means the session must restart. */
   setEffort?(effort: EffortLevel): Promise<boolean>;
   prompt(input: TurnInput, hooks: TurnHooks): Promise<TurnResult>;
-  /** Submit plain guidance to the live turn. Undefined means nothing was sent. */
-  steer?(text: string): Promise<void> | undefined;
+  /** Let native continuations yield to Workbench-owned delivery. Carries no message content. */
+  setQueuedInput?(pending: boolean): void;
+  /** Submit text and/or validated images to the live turn. Undefined means nothing was sent. */
+  steer?(input: TurnInput): Promise<void> | undefined;
+  /** A detached child still owns work, even after its foreground reply ended. */
+  readonly hasParkedChild?: boolean;
+  /** Only the exact, detached schedule wait. Cancellation must be acknowledged by its host. */
+  readonly parkedSchedule?: { cancel: () => Promise<boolean> };
   /** Native controls that can run without queueing behind the current goal. */
   controlGoal?(action: GoalControl): Promise<string>;
   /** The native goal right now, for the goal card. Null when there is none. */
@@ -132,7 +138,8 @@ export interface AgentSession {
    * process is gone: the caller refuses instead of respawning it silently.
    */
   voiceTransport?(context?: VoiceContext): VoiceTransport | null;
-  cancel(): Promise<void>;
+  /** Explicit Stop also disarms native continuation, even after host settlement. */
+  cancel(options?: { stopContinuation?: boolean }): Promise<void>;
   close(): Promise<void>;
 }
 
@@ -398,7 +405,7 @@ export interface AgentAdapter {
    *  any preparation inside prompt). Otherwise the manager emits it just before calling prompt. */
   readonly reportsPromptSent?: boolean;
   readonly capabilities: {
-    /** Priority text can be submitted directly to an active turn. */
+    /** Priority input can be submitted directly to an active turn. */
     steering?: boolean;
     oarSessionStatus?: boolean;
     /** The adapter can inspect existing generated memory; this does not imply generation is enabled. */
