@@ -4990,7 +4990,7 @@
   cursor: pointer;
 }
 .goals-row-steward { margin-inline: 6px; }
-.goals-row-steward:hover, .goal-steward-members button:hover { background: var(--hover); }
+.goals-row-steward:hover, .goal-steward-members button:hover, .goal-steward-members button[data-active] { background: var(--hover); }
 .goal-steward-members {
   pointer-events: auto;
   display: flex;

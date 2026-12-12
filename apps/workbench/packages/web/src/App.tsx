@@ -72,6 +72,7 @@ import { AppearancePanel } from './components/AppearancePanel';
 import { ActionSheet, type SheetTarget } from './components/ActionSheet';
 import { ArchivePanel } from './components/ArchivePanel';
 import { Composer, prefillComposerDraft, replaceAutomaticComposerReference, useDraftKeys, type DraftNote } from './components/Composer';
+import { quoteMarkdown } from './clipboard';
 import { HandToAssistant, type MessageSnapshot } from './components/MessageActions';
 import { pendingThreadReference, type ContextReference } from './context-references';
 import { CollaborationMenu } from './components/CollaborationMenu';
@@ -96,7 +97,7 @@ import { QuotaNavigation, quotaPushed } from './quota-reading';
 import { noteSource, SelectionMenu } from './components/SelectionMenu';
 import { AgentPanel } from './components/AgentPanel';
 import { memberProgress, ThreadOverview, type OverviewSection } from './components/ThreadOverview';
-import { goalConversation, goalDestination, goalOverviewHash, goalOverviewRequest, goalsBoardTarget, legacyGoalRoute, type GoalDetailFocusState, type GoalSection } from './loopx/goal-navigation';
+import { goalConversation, goalDestination, goalOverviewHash, goalOverviewRequest, goalsBoardTarget, legacyGoalRoute, type GoalDetailFocusState, type GoalRequest, type GoalSection } from './loopx/goal-navigation';
 import { extensionStorage } from './extensions/host';
 import { prepareOverview } from './overview-reading';
 import { ChangeDiffDialog } from './components/ChangeDiffDialog';
@@ -171,7 +172,7 @@ import { machineSummaries, threadMachine, parseThreadLink } from './extensions/p
 import { createThreadFeed } from './extensions/thread-feed';
 import { cachedAgentMarks, cachedThreads, rememberAgentMarks, rememberThreads } from './thread-cache';
 import { cachedAgents, cachedDraft, cachedModels, rememberAgents, rememberDraft, rememberModels } from './host-cache';
-import { clampSidebarWidth, defaultSidebarWidth, forkGroupsByRoot, initialDraftMain, ownRows, savedKindFilter, savedSidebarWidth, SIDEBAR_MAX_WIDTH, SIDEBAR_MIN_WIDTH, type HostSource } from './sidebar';
+import { clampSidebarWidth, defaultSidebarWidth, forkGroupsByRoot, initialDraftMain, isLoopxRow, ownRows, savedKindFilter, savedSidebarWidth, SIDEBAR_MAX_WIDTH, SIDEBAR_MIN_WIDTH, type HostSource } from './sidebar';
 import { enabledViews, extensionHash, looksLikeExtensionRoute, resolveExtensionRoute } from './extensions/routes';
 import { AgentPicker, type DiscoveredAccount, type DiscoveredAgent, effortsForModel, imagesBlocked, imagesNote, modelName, offeredAgent, fitDraftModelPreference, ModelPicker, PermissionPicker, UsageMeter, WorkspacePicker } from './components/Pickers';
 import { Sidebar, SIDEBAR_SHORTCUT } from './components/Sidebar';
@@ -1102,6 +1103,8 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
   const onGoals = view === 'goals' && !selectedId && !readerGoalId && goalReaderAvailable;
   const readerGoal = readerGoalId ? loopxStatus?.goals.find(goal => goal.goalId === readerGoalId) : undefined;
   const inGoalSteward = Boolean(readerGoalId && goalRequest?.section === 'steward');
+  const goalDraft = inGoalSteward && goalRequest?.stewardDraft?.hostId === hostId ? goalRequest.stewardDraft : undefined;
+  const sourceLoop = readerGoalId && goalDraft?.threadId ? goalConversation(readerGoalId, threads, goalDraft.threadId) : null;
   const readerGoalBoundThread = useMemo(
     () => (readerGoalId ? goalConversation(readerGoalId, threads) : null),
     [readerGoalId, threads],
@@ -2656,6 +2659,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
       throw e instanceof LoopxError && e.code === 'loopx_core_unavailable' ? new Error(t('loopx.goal.coreDown')) : e;
     }
   };
+  const loopComposer = selected ? isLoopxRow(selected) : draftMain && !draftTeam;
   const performSend = async (text: string, images: PreparedImage[], isNewThread: boolean, mentions?: AgentMention[], videos: PreparedVideo[] = [], onCreated?: (draftKey: string | null) => void, references: string[] = []) => {
     setError(null);
     const id = selectedId;
@@ -2666,6 +2670,8 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
       onCreated?.(hostId ? `host:${hostId}:${threadId}` : threadId);
     };
     try {
+      // Restored drafts can predate the binding. Keep their per-member text editable.
+      if (loopComposer && mentions?.length) throw new Error(t('loopx.goalSteward.moveMentions'));
       // A Goal main conversation always goes through Core review + confirmation, never down to ordinary chat. The settings chosen
       // in the composer are the submission: the Goal is created at once. An agent the core does not take is changed in the
       // dialog, so it opens for that.
@@ -2678,7 +2684,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
       await runOptimisticMainSend({
         api, selectedId, selected, running, events, draftTeam, draftAgent, draftCwd, draftScratch, draftPermission, draftWorkMode,
         draftModel, draftEffort, draftSpeed, draftSectionId, draftWorktree, draftWriting, hasWorktreeOffer: Boolean(offer),
-        draftCollaboration, collaborationDirectories, startingDefaults, memberPermission,
+        draftCollaboration: !loopComposer && draftCollaboration, collaborationDirectories, startingDefaults, memberPermission,
         text, images, isNewThread, mentions, videos, references, teamAttachmentsError: t('teams.attachments'),
         setThreads, setSelectedId, setView, setDraftWriting, setDraftSectionId, setDraftWorktree, setDraftTeam,
         pinnedThreadIds, shownThread, stickToBottom, optimistic, pendingCreations, refreshThreads: () => { void refreshThreads(); },
@@ -2790,6 +2796,8 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
     setDrawer(Boolean(origin?.list));
   });
 
+  const returnFromGoal = () => sourceLoop ? pick(sourceLoop.id) : openGoalsPage();
+
   // The hub's "back", for a back swipe or the browser's back button (see appHistory.ts): the same
   // steps as the top-left button, one at a time. Nothing left to undo hands the swipe to the browser.
   appBack.current = () => {
@@ -2809,7 +2817,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
       else closeSettings();
       return true;
     }
-    if (readerGoalId || (selectedId && goalOrigin?.threadId === selectedId)) { openGoalsPage(); return true; }
+    if (readerGoalId || (selectedId && goalOrigin?.threadId === selectedId)) { returnFromGoal(); return true; }
     if (onSchedules && schedulePath) { openSchedules(''); return true; }
     if (onMachines) {
       if (machinePath) { openMachines(''); return true; }
@@ -2871,7 +2879,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
     setView('goals');
     setDrawer(false);
   });
-  const openGoalDetailReader = (goalId: string, section: GoalSection | null = 'overview', { stewardDraft, cadenceThreadId }: { stewardDraft?: string; cadenceThreadId?: string } = {}) => navigate(() => {
+  const openGoalDetailReader = (goalId: string, section: GoalSection | null = 'overview', { stewardDraft, cadenceThreadId }: { stewardDraft?: GoalRequest['stewardDraft']; cadenceThreadId?: string } = {}) => navigate(() => {
     setBackStripDismissed(false);
     clearOverviewPanels();
     setFilesThreadId(null);
@@ -3490,7 +3498,9 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
     );
   };
 
-  const collaborationOptions: AgentMention[] = (!draftTeam && !selected?.coordination?.team && (selected?.coordination ? selected.coordination.rootId === selected.id : activeCaps?.coordination)) ? [
+  const showCollaboration = !loopComposer && !controller.turn && !draftTeam && !selected?.coordination?.team
+    && Boolean(activeCaps?.coordination || selected?.coordination);
+  const collaborationOptions: AgentMention[] = showCollaboration && (!selected?.coordination || leading) ? [
             ...(coordination?.members.map(m => ({ id: m.id, label: m.name, kind: 'member' as const })) ?? []),
             // An instance hidden on purpose stays out; the roster follows the hub's live list, so
             // instances that joined after the collaboration started are offered here too.
@@ -3753,6 +3763,13 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
     selected && !api?.demo && !dispatchedParentByChild.has(selected.id) &&
     (selectedMainGoalId || isGoalMainConversationThread(selected, goalMainThreadIds)),
   );
+  const messageGoalId = isSelectedGoalMain && !voice.state.active && !loopxRead.failure && !selected?.loopxInfo?.missing
+    ? selectedMainGoalId : null;
+  const messageGoal = messageGoalId ? loopxStatus?.goals.find(goal => goal.goalId === messageGoalId) : undefined;
+  // A newly joined loop can arrive ahead of the directory. Refresh once on entry, never guess a Goal.
+  useEffect(() => {
+    if (messageGoalId && loopxStatus && !messageGoal) loopxRead.reload();
+  }, [hostId, messageGoalId]);
   isGoalMainThreadRef.current = (thread) =>
     !dispatchedParentByChild.has(thread.id) && isGoalMainConversationThread(thread, goalMainThreadIds);
   const [mainDockTab, setMainDockTab] = useState<MainDockTab | null>(null);
@@ -3844,18 +3861,17 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
   const placeShown = Boolean(selected && !viewTitle && !(host && !hostUp) && !selected.coordination?.team && !atMember);
   const leadTitle = atMember ? threads.find((v) => v.id === selected!.coordination!.rootId)?.title ?? '' : '';
   const fromGoalsThread = Boolean(!onPage && selected && goalOrigin?.threadId === selected.id);
+  const goalReturn = sourceLoop
+    ? { label: t('loopx.goalSteward.back', sourceLoop.title), title: sourceLoop.title, onBack: returnFromGoal }
+    : { label: t('loopx.goalsPage.backToGoals'), title: t('loopx.goalsPage.title'), onBack: returnFromGoal };
   const backStrip = !(host && !hostUp) && !backStripDismissed
     ? !onPage && selected
       ? atMember
         ? { label: t('app.backStripLead', leadTitle), title: leadTitle, onBack: () => pick(selected.coordination!.rootId) }
         : dispatchedParent
           ? { label: t('mainConv.backStrip', dispatchedParent.title), title: dispatchedParent.title, onBack: () => pick(dispatchedParent.id) }
-          : fromGoalsThread
-            ? { label: t('loopx.goalsPage.backToGoals'), title: t('loopx.goalsPage.title'), onBack: openGoalsPage }
-            : null
-      : readerGoalId
-        ? { label: t('loopx.goalsPage.backToGoals'), title: t('loopx.goalsPage.title'), onBack: openGoalsPage }
-        : null
+          : fromGoalsThread && !compact ? goalReturn : null
+      : readerGoalId && !compact ? goalReturn : null
     : null;
 
   // Older daemons advertise /compact before they expose the dedicated capability.
@@ -4219,7 +4235,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
               <IconBack size={22} />
             </button>
           ) : compact && (readerGoalId || fromGoalsThread) ? (
-            <button className="icon-btn menu-btn" aria-label={t('loopx.goalsPage.backToGoals')} onClick={openGoalsPage}>
+            <button className="icon-btn menu-btn" aria-label={goalReturn.label} onClick={goalReturn.onBack}>
               <IconBack size={22} />
             </button>
           ) : (
@@ -4657,7 +4673,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
               token={token}
               failure={null}
               goalScope={readerGoal}
-              initialDraft={goalRequest?.stewardDraft}
+              initialDraft={goalDraft?.text}
               onOpenGoal={id => { if (id === readerGoal.goalId) openGoalDetailReader(id); }}
             />
           </div>
@@ -4669,9 +4685,9 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
                 : <GoalDetails machineAvailable={hostUp && (!hostId || hostsLoaded)} token={token} goalId={readerGoalId} goal={readerGoal} threads={threads}
                     section={goalRequest?.section ?? null}
                     directReader onChanged={goalsChanged}
+                    onAskSteward={draft => openGoalDetailReader(readerGoalId, 'steward', { stewardDraft: { hostId, text: draft } })}
                     cadenceThreadId={goalRequest?.cadenceContext?.api === api ? goalRequest.cadenceContext.threadId : undefined}
                     onOpenCadenceThread={thread => openCadenceThread(readerGoalId, thread)}
-                    onAskSteward={draft => openGoalDetailReader(readerGoalId, 'steward', { stewardDraft: draft })}
                     surfaceApi={api} hostId={hostId}
                     onSectionChange={view === 'goals' ? (nextSection) => {
                       setGoalRequest(prev => syncGoalReaderSection(prev, readerGoalId, nextSection));
@@ -4744,6 +4760,13 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
                 if (composerScopeRef.current !== scope) return;
                 const value = await api.createReference({ kind: 'message', ...source });
                 if (composerScopeRef.current === scope) setMessageReference({ scope, value, nonce: Date.now() });
+              } : undefined}
+              onAskGoalSteward={messageGoal ? text => {
+                // A quote in an unsent, in-memory draft. No history fetch, upload or cross-session reference.
+                const chars = Array.from(text.trim().slice(0, 2002));
+                const excerpt = chars.length > 1000 ? chars.slice(0, 1000).join('') + '…' : chars.join('');
+                const quote = quoteMarkdown(t('loopx.goalSteward.fromLoop', selected.title) + '\n' + excerpt);
+                openGoalDetailReader(messageGoal.goalId, 'steward', { stewardDraft: { hostId, threadId: selected.id, text: quote + '\n\n' } });
               } : undefined}
               onHandToAssistant={!controller.turn && !demo && !isSelectedGoalMain ? async (text, turnId, threadId) => setAssistantMessage(await messageSnapshot(text, turnId, threadId)) : undefined}
               historyThreadId={selected.id}
@@ -4915,6 +4938,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
           draftKey={composerDraftKey}
           draftGeneration={draftGeneration}
           surfaceClean={Boolean(selected || draftMain)}
+          referenceOnMention={!loopComposer}
           voiceControls={voice.state.active ? <VoiceControls session={voice.state} onMute={voice.toggleMute} onStop={() => void voice.stop()} /> : undefined}
           running={voice.state.active || controller.turn ? false : running}
           disabled={modeBusy || Boolean(controller.turn && !controller.canSend)}
@@ -4937,10 +4961,10 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
           referenceSource={!controller.turn && !demo && !voice.state.active ? { api, cwd: activeCwd, threadId: selected?.id, sourceId: selected?.forkedFrom ?? selected?.handover?.sourceId } : undefined}
           reference={messageReference?.scope === composerScope ? messageReference : null}
           onReferenceConsumed={id => setMessageReference(current => current?.value.id === id ? null : current)}
-          mentionOptions={controller.turn ? [] : collaborationOptions}
+          mentionOptions={collaborationOptions}
           mentionIcon={collaborationIcon}
-          collaboration={!controller.turn && !draftTeam && !selected?.coordination?.team && (activeCaps?.coordination || selected?.coordination) ? collaborationControl : undefined}
-          collaborationActive={Boolean(selected?.coordination || draftCollaboration)}
+          collaboration={showCollaboration ? collaborationControl : undefined}
+          collaborationActive={showCollaboration && Boolean(selected?.coordination || draftCollaboration)}
           mentionExtra={(m) => { const a = agents.find((v) => v.id === m.id) ?? remoteAgents.find((v) => v.id === m.id); return a ? memberModel(a) : null; }}
           onBrowseMentionDir={(m, choose) => {
             const a = remoteAgents.find((v) => v.id === m.id);

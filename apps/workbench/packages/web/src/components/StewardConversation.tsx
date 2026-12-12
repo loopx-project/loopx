@@ -10,7 +10,7 @@ import type { DraftNote } from './Composer';
 import { MessageMore, PointMessageMenu, SelectMessage, useMessageGestures, type MessageAction } from './MessageActions';
 import { SentNotes } from './NoteMarks';
 import type { Api, StewardLedgerItem, StewardLedgerPhase, StewardLedgerSnapshot, StewardSessionFindHit, StewardSessionsFindResult, StewardSurfaceSnapshot } from '../api';
-import { mentionAt } from '../mentions';
+import { editMemberMention, memberMentions, mentionAt } from '../mentions';
 import { IconCheck, IconClose, IconCopy, IconQuote, IconRead, IconSend, IconStop } from './icons';
 import {
   EscalationReceiptBar,
@@ -690,6 +690,19 @@ export function StewardConversation({
     };
   }, [token, coreDown, refreshSurface]);
 
+  // The Goal uses its registered members in place. Session search belongs to the global steward.
+  const members = goalScope?.registeredAgents ?? [];
+  const selectedMembers = goalScope ? memberMentions(draft) : null;
+  const matches = mentionRange ? members.filter(id => id.toLowerCase().startsWith(mentionRange.query.toLowerCase())) : [];
+  const chooseMember = (agent: string) => {
+    const next = editMemberMention(draft, agent, matches.length ? mentionRange : null);
+    unconfirmedPost.current = null;
+    setDraft(next.text);
+    setMentionRange(null);
+    textareaRef.current?.focus();
+    requestAnimationFrame(() => textareaRef.current?.setSelectionRange(next.caret, next.caret));
+  };
+
   const activeMentionQuery = mentionRange ? mentionRange.query : pickerQuery;
   const activeMentionId = mentionActive && mentionHits[mentionIndex] ? `${mentionId}-${mentionIndex}` : undefined;
   const closeMention = () => {
@@ -1313,26 +1326,14 @@ export function StewardConversation({
     {/* Unified composer shell matching regular chat (collapses to single-line pill on narrow screens). */}
     <div className="steward-composer-slot" ref={composerSlotRef}>
       <div className="steward-composer-inner">
-        {goalScope?.registeredAgents?.length ? (
+        {members.length ? (
           <div className="goal-steward-members" role="group" aria-label={t('loopx.delegation.to')}>
             <span>{t('loopx.delegation.to')}</span>
-            {goalScope.registeredAgents.map(agent => {
-              const mention = '@' + agent;
-              const included = draft.split(/\s+/).includes(mention);
-              return <button key={agent} type="button" disabled={busy || messages === null}
-                aria-pressed={included} onClick={() => {
-                  unconfirmedPost.current = null;
-                  const words = draft.split(/(\s+)/);
-                  if (included) {
-                    const index = words.indexOf(mention);
-                    words.splice(index, 2);
-                    setDraft(words.join(''));
-                  } else {
-                    setDraft((draft ? draft.trimEnd() + ' ' : '') + mention + ' ');
-                  }
-                  textareaRef.current?.focus();
-                }}>{agent}</button>;
-            })}
+            {(matches.length ? matches : members).map(agent => (
+              <button key={agent} type="button" disabled={busy || messages === null}
+                aria-pressed={selectedMembers?.has(agent)} data-active={agent === matches[mentionIndex] || undefined}
+                onClick={() => chooseMember(agent)}>{agent}</button>
+            ))}
           </div>
         ) : null}
         <form className="composer steward-composer" onSubmit={event => { event.preventDefault(); void send(draft); }}>
@@ -1478,34 +1479,33 @@ export function StewardConversation({
                   const nextValue = event.target.value;
                   unconfirmedPost.current = null;
                   setDraft(nextValue);
-                  if (canLookupSessions) {
+                  if (canLookupSessions || members.length) {
                     const start = typeof event.target.selectionStart === 'number' ? event.target.selectionStart : nextValue.length;
                     const end = typeof event.target.selectionEnd === 'number' ? event.target.selectionEnd : start;
-                    const found = mentionAt(nextValue, start, end);
+                    const quoting = goalScope && nextValue.slice(nextValue.lastIndexOf('\n', start - 1) + 1, start).trimStart().startsWith('>');
+                    const found = quoting ? null : mentionAt(nextValue, start, end);
+                    setMentionIndex(0);
                     setMentionRange(found);
                     if (found) setPickerOpen(false);
                   }
                 }}
+                onSelect={event => {
+                  if (goalScope && mentionRange && event.currentTarget.selectionStart !== mentionRange.end) setMentionRange(null);
+                }}
                 onKeyDown={event => {
-                  if (mentionActive) {
-                    if (event.key === 'Escape') {
+                  if ((mentionActive || matches.length) && !event.nativeEvent.isComposing) {
+                    const count = mentionActive ? mentionHits.length : matches.length;
+                    if (event.key === 'Escape') { event.preventDefault(); closeMention(); return; }
+                    if (count && (event.key === 'ArrowDown' || event.key === 'ArrowUp')) {
                       event.preventDefault();
-                      closeMention();
+                      const step = event.key === 'ArrowDown' ? 1 : -1;
+                      setMentionIndex(idx => (idx + step + count) % count);
                       return;
                     }
-                    if (event.key === 'ArrowDown' && mentionHits.length > 0) {
+                    if (event.key === 'Enter' && !event.shiftKey) {
                       event.preventDefault();
-                      setMentionIndex(idx => (idx + 1) % mentionHits.length);
-                      return;
-                    }
-                    if (event.key === 'ArrowUp' && mentionHits.length > 0) {
-                      event.preventDefault();
-                      setMentionIndex(idx => (idx - 1 + mentionHits.length) % mentionHits.length);
-                      return;
-                    }
-                    if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) {
-                      event.preventDefault();
-                      if (mentionHits[mentionIndex]) selectMentionHit(mentionHits[mentionIndex]);
+                      if (matches.length) chooseMember(matches[mentionIndex] ?? matches[0]!);
+                      else if (mentionHits[mentionIndex]) selectMentionHit(mentionHits[mentionIndex]);
                       return;
                     }
                   }
