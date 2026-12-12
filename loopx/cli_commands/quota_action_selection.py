@@ -332,6 +332,7 @@ def reconcile_requested_quota_action_selection(
         available_capabilities=args.available_capabilities,
         scheduler_args=render_scheduler_execution_args(scheduler_execution_context=scheduler),
         goal_ref=goal_ref,
+        caller_guidance=getattr(args, "caller_guidance", None),
     )
     receipt, receipt_status, receipt_appended = _retain_deferred_action_selection(
         payload,

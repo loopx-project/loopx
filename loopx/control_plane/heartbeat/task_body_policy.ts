@@ -37,6 +37,7 @@ export interface TaskBodyRenderParams {
   readonly antigravity_app?: boolean;
   readonly captured_context?: boolean;
   readonly resumed_codex_session?: boolean;
+  readonly rules_in_guard?: boolean;
   readonly turn_bootstrap?: string;
   readonly windows_host?: boolean;
 }
@@ -289,6 +290,16 @@ export function bindExactTurnSettlementTaskBody(
   return `${bound}${templates.exact_turn_settlement_footer}`;
 }
 
+function heartbeatPolicyTail(params: TaskBodyRenderParams): string {
+  if (params.rules_in_guard) {
+    const queue = params.material_queue_rule === rules.default_material_queue_rule
+      ? " No learning queue unless asked."
+      : "";
+    return "Apply --heartbeat-guidance from the start of this wake." + queue;
+  }
+  return renderCompactPolicyTail(params.material_queue_rule ?? "", params.permission_rule ?? "");
+}
+
 export function renderHeartbeatTaskBody(params: TaskBodyRenderParams): string {
   const agentScopeInstruction = params.agent_scope_instruction ?? "";
   const prReviewPreQuotaCommand = params.pr_review_pre_quota_command ?? "";
@@ -296,10 +307,7 @@ export function renderHeartbeatTaskBody(params: TaskBodyRenderParams): string {
   const prReviewPreQuotaBlock = prReviewPreQuotaCommand
     ? `${prReviewPreQuotaCommand}\n`
     : "";
-  const policyTail = renderCompactPolicyTail(
-    params.material_queue_rule ?? "",
-    params.permission_rule ?? "",
-  );
+  const policyTail = heartbeatPolicyTail(params);
   const schedulerRule = params.antigravity_app
     ? rules.antigravity_scheduler_hint_application_rule
     : rules.scheduler_hint_application_rule;
@@ -334,10 +342,7 @@ export function renderBriefHeartbeatTaskBody(params: TaskBodyRenderParams): stri
   const prReviewPreQuotaBlock = prReviewPreQuotaCommand
     ? `${prReviewPreQuotaCommand}\n`
     : "";
-  const policyTail = renderCompactPolicyTail(
-    params.material_queue_rule ?? "",
-    params.permission_rule ?? "",
-  );
+  const policyTail = heartbeatPolicyTail(params);
   const schedulerRule = params.antigravity_app
     ? rules.antigravity_scheduler_hint_thin_rule
     : rules.scheduler_hint_thin_rule;
@@ -372,10 +377,7 @@ export function renderCompactHeartbeatTaskBody(params: TaskBodyRenderParams): st
   const prReviewPreQuotaBlock = prReviewPreQuotaCommand
     ? `${prReviewPreQuotaCommand}\n`
     : "";
-  const policyTail = renderCompactPolicyTail(
-    params.material_queue_rule ?? "",
-    params.permission_rule ?? "",
-  );
+  const policyTail = heartbeatPolicyTail(params);
   const schedulerRule = params.antigravity_app
     ? rules.antigravity_scheduler_hint_compact_rule
     : rules.scheduler_hint_compact_rule;
@@ -496,10 +498,7 @@ export function renderArkManagedAgentGoalTaskBody(params: TaskBodyRenderParams):
 }
 
 export function renderThinHeartbeatTaskBody(params: TaskBodyRenderParams): string {
-  const policyTail = renderCompactPolicyTail(
-    params.material_queue_rule ?? "",
-    params.permission_rule ?? "",
-  );
+  const policyTail = heartbeatPolicyTail(params);
   const agentScopeInstruction = params.agent_scope_instruction ?? "";
   const scopeSentence = agentScopeInstruction ? `\n${agentScopeInstruction}` : "";
   const prReviewPreQuotaCommand = params.pr_review_pre_quota_command ?? "";
@@ -764,6 +763,7 @@ function decodeTaskBodyRenderParams(request: JsonObject): TaskBodyRenderParams {
     antigravity_app: request.antigravity_app === true,
     captured_context: request.captured_context === true,
     resumed_codex_session: request.resumed_codex_session === true,
+    rules_in_guard: request.rules_in_guard === true,
     turn_bootstrap: optionalStrParam(request.turn_bootstrap),
     windows_host: request.windows_host === true,
   };

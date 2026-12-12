@@ -109,6 +109,21 @@ def test_cold_heartbeat_avoids_unrelated_modules_and_external_io(tmp_path, mode)
     args = (["heartbeat-prompt", "--help"] if mode == "help" else
             ["--format=json", *heartbeat_args(registry, runtime), "--codex-app",
              "--context-delivery=off", "--" + mode])
+    # #10912 moved even thin task-body rendering to the local TS owner.
+    # Account for that exact cold transport and reject every other process,
+    # including retries, extra probes, shells and all network activity.
+    local_processes = []
+    if mode != "help":
+        from loopx.control_plane.effect_runtime import _runtime_fingerprint
+        from loopx.control_plane.runtime.node_probe import node_typescript_flags, resolve_node_executable
+
+        node = resolve_node_executable()
+        entry = Path(__file__).resolve().parents[2] / "loopx/control_plane/effect_runtime_stdio.ts"
+        local_processes = [
+            [node, "--version"],
+            [node, "--no-warnings", "--experimental-strip-types", *node_typescript_flags(), str(entry),
+             _runtime_fingerprint()],
+        ]
     script = f"""
 import contextlib
 import io
@@ -116,7 +131,11 @@ import json
 import sys
 
 events = []
+expected = {local_processes!r}
 def audit(event, args):
+    if event == "subprocess.Popen" and expected and args[0] == expected[0][0] and args[1] == expected[0]:
+        expected.pop(0)
+        return
     if event in {{"subprocess.Popen", "os.system", "os.posix_spawn"}} or event.startswith("socket."):
         events.append(event)
         raise AssertionError("unexpected external IO: " + event)
@@ -131,6 +150,7 @@ with contextlib.redirect_stdout(output):
         code = exc.code
 assert code == 0, output.getvalue()
 assert not events, events
+assert not expected, "the cold local renderer was not exercised"
 if {mode!r} != "help":
     assert json.loads(output.getvalue())["ok"] is True
 for module in ("loopx.cli", "loopx.cli_commands.support_control", "loopx.chat_server",
@@ -142,6 +162,6 @@ if {mode!r} == "help":
     # The no-evidence fixture must not inherit an authenticated host's
     # auto-detected poll path. Capability memory tests cover that real path.
     result = run_isolated_script(script, environment={
-        "LOOPX_USAGE_PING": "0", "LOOPX_AUTO_CAPABILITY_PROBE": "0",
+        "LOOPX_USAGE_PING": "0", "LOOPX_AUTO_CAPABILITY_PROBE": "0", "LOOPX_EFFECT_RUNTIME_TRANSPORT": "stdio",
     })
     assert result.returncode == 0, result.stderr
