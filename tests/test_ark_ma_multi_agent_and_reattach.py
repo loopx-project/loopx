@@ -929,3 +929,17 @@ def test_agent_onboard_surfaces_public_safe_ark_ma_binding_readback(
     serialized = json.dumps(readback)
     assert "agent-secret-id-999" not in serialized
     assert "env-secret-id-888" not in serialized
+
+
+def test_steward_turn_execution_prefers_adapter_ark_agent_id_over_global_env() -> None:
+    """Regression: native_loopx turns on a per-agent bound ArkMaChatAdapter must pass
+    adapter.ark_agent_id / adapter.environment_id rather than falling back to the global env."""
+    source = (
+        Path(__file__).resolve().parents[1]
+        / "loopx"
+        / "capabilities"
+        / "native_chat"
+        / "steward_turn_execution.py"
+    ).read_text(encoding="utf-8")
+    assert "isinstance(adapter, ArkMaChatAdapter) and adapter.ark_agent_id" in source
+    assert "isinstance(adapter, ArkMaChatAdapter) and adapter.environment_id" in source
