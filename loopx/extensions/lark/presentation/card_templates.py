@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
+import math
 import re
 from typing import Any
 
@@ -155,6 +156,20 @@ def _require_non_empty_str(payload: Mapping[str, Any], key: str, *, context: str
     return value
 
 
+def _require_non_empty_scalar(payload: Mapping[str, Any], key: str, *, context: str = "payload") -> str:
+    raw = payload.get(key)
+    if isinstance(raw, bool) or raw is None:
+        raise ValueError(f"{context}.{key} is required and must be a non-empty string or finite number")
+    if isinstance(raw, (int, float)):
+        if not math.isfinite(raw):
+            raise ValueError(f"{context}.{key} must be a finite number")
+        return str(raw)
+    value = str(raw).strip()
+    if not value:
+        raise ValueError(f"{context}.{key} is required and must be a non-empty string or finite number")
+    return value
+
+
 def _resolve_header_template(payload: Mapping[str, Any], default: str) -> str:
     raw = str(payload.get("header_template") or default).strip().lower()
     if raw not in _ALLOWED_HEADER_TEMPLATES:
@@ -248,13 +263,20 @@ def _format_closed_loop_item(item: Mapping[str, Any], *, index: int) -> str:
     if badges:
         heading += f"（{' · '.join(badges)}）"
 
+    section_budget = max(200, (DEFAULT_MAX_MARKDOWN_CHARS - 400) // 4)
+    bounded_heading = compact_markdown(heading, max_chars=240)
+    bounded_cause = compact_markdown(sanitize_lark_md_text(cause), max_chars=section_budget)
+    bounded_change = compact_markdown(sanitize_lark_md_text(change), max_chars=section_budget)
+    bounded_outcome = compact_markdown(sanitize_lark_md_text(outcome), max_chars=section_budget)
+    bounded_boundary = compact_markdown(sanitize_lark_md_text(boundary), max_chars=section_budget)
+
     return "\n".join(
         [
-            heading,
-            f"- **前因（问题与事件）**：{sanitize_lark_md_text(cause)}",
-            f"- **改动（根因修复）**：{sanitize_lark_md_text(change)}",
-            f"- **后果（已验证）**：{sanitize_lark_md_text(outcome)}",
-            f"- **边界与审阅重点**：{sanitize_lark_md_text(boundary)}",
+            bounded_heading,
+            f"- **前因（问题与事件）**：{bounded_cause}",
+            f"- **改动（根因修复）**：{bounded_change}",
+            f"- **后果（已验证）**：{bounded_outcome}",
+            f"- **边界与审阅重点**：{bounded_boundary}",
         ]
     )
 
@@ -399,7 +421,7 @@ def _render_milestone_progress_digest(payload: Mapping[str, Any]) -> dict[str, A
             if not isinstance(metric, Mapping):
                 raise ValueError(f"metrics[{idx}] must be a mapping")
             m_label = _require_non_empty_str(metric, "label", context=f"metrics[{idx}]")
-            m_value = _require_non_empty_str(metric, "value", context=f"metrics[{idx}]")
+            m_value = _require_non_empty_scalar(metric, "value", context=f"metrics[{idx}]")
             extras = [
                 _sanitize_badge(metric.get(k))
                 for k in ("delta", "status")

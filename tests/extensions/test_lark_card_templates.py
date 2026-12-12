@@ -175,3 +175,78 @@ def test_cli_card_templates_list_describe_and_render(tmp_path: Path, capsys: pyt
     written = json.loads(out_file.read_text(encoding="utf-8"))
     assert written == rendered["card"]
     assert written["header"]["template"] == "green"
+
+
+def test_human_review_card_preserves_all_four_closed_loop_sections_under_long_cause() -> None:
+    """Long cause text must be bounded per section so change, outcome, and boundary are never truncated away."""
+    short_card = render_preset_card_template(
+        "human_review_closed_loop",
+        {
+            "title": "审核卡片长度测试",
+            "items": [
+                {
+                    "id": "PR #1",
+                    "title": "短前因对照",
+                    "cause": "短前因说明。",
+                    "change": "精准根因改动。",
+                    "outcome": "离线回归全绿。",
+                    "boundary": "未连接线上生产环境。",
+                }
+            ],
+        },
+    )
+    long_card = render_preset_card_template(
+        "human_review_closed_loop",
+        {
+            "title": "审核卡片长度测试",
+            "items": [
+                {
+                    "id": "PR #1",
+                    "title": "长前因截断保护",
+                    "cause": "前因详情" * 1000,
+                    "change": "精准根因改动。",
+                    "outcome": "离线回归全绿。",
+                    "boundary": "未连接线上生产环境。",
+                }
+            ],
+        },
+    )
+    for card in (short_card, long_card):
+        rendered_text = json.dumps(card, ensure_ascii=False)
+        assert "前因（问题与事件）" in rendered_text
+        assert "改动（根因修复）" in rendered_text and "精准根因改动。" in rendered_text
+        assert "后果（已验证）" in rendered_text and "离线回归全绿。" in rendered_text
+        assert "边界与审阅重点" in rendered_text and "未连接线上生产环境。" in rendered_text
+
+
+def test_milestone_progress_digest_accepts_numeric_zero_and_rejects_empty_or_bool() -> None:
+    """Numeric 0 is a valid metric value (e.g. 0 blockers), while None/empty/bool remain rejected."""
+    card = render_preset_card_template(
+        "milestone_progress_digest",
+        {
+            "title": "里程碑进度",
+            "summary": "本周阻塞归零。",
+            "metrics": [
+                {"label": "当前阻塞数", "value": 0},
+                {"label": "已合入 PR", "value": 1},
+                {"label": "待修复红灯", "value": "0"},
+            ],
+            "completed": ["完成全量回归。"],
+        },
+    )
+    text = json.dumps(card, ensure_ascii=False)
+    assert "当前阻塞数**：`0`" in text
+    assert "已合入 PR**：`1`" in text
+    assert "待修复红灯**：`0`" in text
+
+    for invalid_value in (None, "", "   ", True, False, float("nan"), float("inf")):
+        with pytest.raises(ValueError):
+            render_preset_card_template(
+                "milestone_progress_digest",
+                {
+                    "title": "里程碑进度",
+                    "summary": "无效指标。",
+                    "metrics": [{"label": "阻塞", "value": invalid_value}],
+                    "completed": ["完成。"],
+                },
+            )
