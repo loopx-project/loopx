@@ -871,3 +871,61 @@ def test_startup_sweep_reattaches_only_active_ark_ma_sessions(tmp_path: Path) ->
     recovered = _recover_active_ark_ma_sessions_on_startup(store, _StubController())  # type: ignore[arg-type]
     assert recovered == [ark_active["session_id"]]
     assert called == [(ark_active["session_id"], turn["turn_id"])]
+
+
+def test_agent_onboard_surfaces_public_safe_ark_ma_binding_readback(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from loopx.agent_onboarding import build_agent_onboarding_packet
+
+    project = tmp_path / "proj"
+    project.mkdir()
+    runtime_root = tmp_path / "runtime"
+    cfg_path = machine_configuration_store_path(runtime_root)
+    cfg_path.parent.mkdir(parents=True, exist_ok=True)
+    cfg_path.write_text(
+        json.dumps({
+            "schema_version": "loopx_machine_configuration_v0",
+            "namespaces": {
+                ARK_MANAGED_AGENT_NAMESPACE: {
+                    "schema_version": ARK_MANAGED_AGENT_SCHEMA,
+                    "agent_bindings": {
+                        "peer-ro": {
+                            "ark_agent_id": "agent-secret-id-999",
+                            "environment_id": "env-secret-id-888",
+                            "vault_ids": ["v-1"],
+                            "read_only_tools": True,
+                            "use_model_auth": False,
+                        }
+                    },
+                }
+            },
+        }),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("LOOPX_ARK_MA_BASE_URL", "http://127.0.0.1:1/api/v3")
+    monkeypatch.setenv("ARK_API_KEY", "test-key")
+    monkeypatch.delenv("LOOPX_ARK_MA_AGENT_ID", raising=False)
+
+    packet = build_agent_onboarding_packet(
+        project=project,
+        agent_type="ark-managed-agent",
+        goal_id="sample-goal",
+        agent_id="peer-ro",
+        runtime_root_arg=str(runtime_root),
+    )
+    readback = packet["ark_managed_agent_binding"]
+    assert readback["schema_version"] == "loopx_ark_ma_onboarding_binding_v0"
+    assert readback["configured"] is True
+    assert readback["binding_source"] == "machine_configuration"
+    assert readback["has_environment_override"] is True
+    assert readback["vault_count"] == 1
+    assert readback["read_only_tools"] is True
+    assert readback["use_model_auth"] is False
+    assert readback["transport_available"] is True
+    assert readback["transport"] == "http"
+    # Raw private IDs must never leak into the onboarding readback packet
+    serialized = json.dumps(readback)
+    assert "agent-secret-id-999" not in serialized
+    assert "env-secret-id-888" not in serialized
