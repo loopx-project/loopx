@@ -867,6 +867,7 @@ function sameSchedulerContract(left, right) {
 //
 // options:
 //   quotaProbe(binding)      async LoopX quota should-run probe
+//   hasQueuedInput?()        Workbench still owns foreground delivery
 //   sendMessage(prompt)      inject the heartbeat task body as a follow-up
 //   setTimer(cb, delayMs)    schedule a timer, returns an opaque handle
 //   clearTimer(handle)       cancel a scheduled timer
@@ -881,6 +882,8 @@ function sameSchedulerContract(left, right) {
 export function createGoalLoop(options) {
   const { quotaProbe, sendMessage, setTimer, clearTimer, workbenchThreadId } = options
   const timers = new Map()
+  // Only the wait itself survives restart. A streak never grants another run.
+  const failureDelays = new Map()
   const evaluations = new Map()
   const contexts = new Map()
   const authorities = new Map()
@@ -939,7 +942,7 @@ export function createGoalLoop(options) {
 
   const wakeGuard = (wake) => wake && ((binding) => matchesWake(binding, wake))
 
-  const scheduleEvaluation = (key, minutes, canCheck) => {
+  const scheduleAfter = (key, delayMs, canCheck) => {
     if (disposed || inputFences.get(key)?.blocked || guidanceFences.get(key)) return
     cancelScheduled(key)
     const scheduledEpoch = epoch
@@ -953,12 +956,23 @@ export function createGoalLoop(options) {
         // Never drop an ownership check just because a store read failed.
         scheduleEvaluation(key, DEFAULT_RETRY_MINUTES, canCheck)
       }
-    }, Math.max(1, minutes) * 60_000)
+    }, delayMs)
     timers.set(key, timer)
+  }
+  const scheduleEvaluation = (key, minutes, canCheck) =>
+    scheduleAfter(key, Math.max(1, minutes) * 60_000, canCheck)
+
+  // Delivery triggers ownerInput and cancels this check. Withdrawal or
+  // rejection can leave Pi idle without another input or settlement event.
+  // Only recheck the local hint while waiting, never poll Quota.
+  const yieldToQueue = (key, canCheck) => {
+    if (!workbenchThreadId || !options.hasQueuedInput?.()) return false
+    scheduleAfter(key, 250, canCheck)
+    return true
   }
 
   const evaluateIdleOnce = async (key, canCheck) => {
-    if (disposed) return
+    if (disposed || yieldToQueue(key, canCheck)) return
     const instanceEpoch = epoch
     const inputFence = inputFences.get(key)
     const evalEpoch = evaluationEpochs.get(key) || 0
@@ -1009,14 +1023,18 @@ export function createGoalLoop(options) {
       canCheck = (row) => casMatches(row, expected)
     }
 
+    const failure = failureDelays.get(key)
+    const delay = failure?.pending && failure.generation === binding.generation ? failure.minutes : 0
+    if (delay) failure.pending = false
     const retryProbe = async () => {
       if (!isCurrent()) return
-      const retry = checkpoint(binding, DEFAULT_RETRY_MINUTES)
+      const minutes = delay || DEFAULT_RETRY_MINUTES
+      const retry = checkpoint(binding, minutes)
       if (workbenchThreadId) {
         const saved = await store.write(key, retry, expected)
         if (!saved || !isCurrent()) return
       }
-      scheduleEvaluation(key, DEFAULT_RETRY_MINUTES, wakeGuard(retry.pendingWake))
+      scheduleEvaluation(key, minutes, wakeGuard(retry.pendingWake))
     }
     if (workbenchThreadId) persistRetry = retryProbe
     let decision
@@ -1062,6 +1080,10 @@ export function createGoalLoop(options) {
       }
 
       if (shouldRunNow(nextDecision)) {
+        // A run permit does not imply that the host can currently execute.
+        // Discard it and obtain a fresh decision after the retry delay.
+        if (delay) return retryProbe()
+        if (yieldToQueue(key, canCheck)) return
         cancelScheduled(key)
         const schedulerCommit = await store.write(
           key,
@@ -1080,6 +1102,7 @@ export function createGoalLoop(options) {
           cancelScheduled(key)
           return
         }
+        if (yieldToQueue(key, canCheck)) return
         sendMessage(prompt)
         return
       }
@@ -1317,7 +1340,7 @@ export function createGoalLoop(options) {
           disposed || timers.has(key) || evaluations.has(key) || !services.isIdle()) return
       scheduleEvaluation(key, (wake.dueAt - Date.now()) / 60_000, wakeGuard(wake))
     },
-    async settle(key) {
+    async settle(key, { failed = false } = {}) {
       if (disposed) return
       const instanceEpoch = epoch
       const services = contexts.get(key)
@@ -1333,6 +1356,12 @@ export function createGoalLoop(options) {
       }
       if (disposed || epoch !== instanceEpoch) return
       if (!binding || binding.terminal || binding.autoResume === false) return
+      if (failed) {
+        const previous = failureDelays.get(key)
+        const minutes = previous && previous.generation === binding.generation
+          ? Math.min(60, previous.minutes * 2) : DEFAULT_RETRY_MINUTES
+        failureDelays.set(key, { generation: binding.generation, minutes, pending: true })
+      } else failureDelays.delete(key)
       await evaluateIdle(key)
     },
     // Host-observed interactive/RPC in-band guidance defers scheduled/in-flight
@@ -1429,6 +1458,7 @@ export function createGoalLoop(options) {
     dispose() {
       disposed = true
       epoch += 1
+      failureDelays.clear()
       cancelAll()
     },
   }

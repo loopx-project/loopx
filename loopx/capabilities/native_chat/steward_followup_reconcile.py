@@ -124,6 +124,7 @@ def _inspect_turn_native_journals(
     attempt_turn_instance_id: str,
     primary_resume_keys: Sequence[str],
     replan_resume_keys: Sequence[str],
+    exact_attempt: bool = False,
 ) -> str:
     """Reconcile prior native Turn journal(s) via the canonical TS journal owner."""
     if runtime_root is None:
@@ -169,6 +170,8 @@ def _inspect_turn_native_journals(
                 agent_id=agent_id,
                 turn_instance_id=inst_id + ".replan",
             )
+            if exact_attempt and (found_replan or (found_primary and found_primary not in primary_resume_keys)):
+                return "unknown"
             if found_replan and found_replan not in replan_keys:
                 replan_keys.append(found_replan)
     except (OSError, ValueError, RuntimeError):

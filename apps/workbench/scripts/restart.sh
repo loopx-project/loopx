@@ -113,7 +113,7 @@ running_threads() {
     process.stdin.on("end", () => {
       for (const doc of buf.split("\0")) {
         if (!doc.trim()) continue;
-        for (const t of JSON.parse(doc)) if (t.status === "running") console.log(`${t.title || t.id} (${t.agent})`);
+        for (const t of JSON.parse(doc)) if (t.status === "running" || t.loopx?.handoffInProgress === true) console.log(`${t.title || t.id} (${t.agent})`);
       }
     });
   '

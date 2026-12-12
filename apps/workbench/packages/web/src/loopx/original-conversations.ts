@@ -33,10 +33,18 @@ export function canLaunchManagedExecutor(item: ManagedExecutorOption): boolean {
   return item.available || item.managedUnrestrictedAvailable;
 }
 
+export function selectPreferredManagedExecutor(options: readonly ManagedExecutorOption[], selectedId?: string): ManagedExecutorOption | undefined {
+  return options.find(item => item.id === selectedId && canLaunchManagedExecutor(item))
+    ?? options.find(item => item.available)
+    ?? options.find(canLaunchManagedExecutor);
+}
+
 export interface ManagedTurnControlState {
   available: boolean;
   reason: string | null;
   continueGoal: boolean;
+  canPrepare?: boolean;
+  continuation?: { state: string; nextAt: number | null; checkedAt: number | null; worktree: boolean; action: string | null; loginPending?: boolean; taskReadOnly?: boolean };
   replyRoute: string | null;
   replyRoutes: string[];
 }
@@ -277,10 +285,24 @@ export async function inspectManagedTurn(
   const res = await get(path, token, signal);
   if (res.session_id !== target.sessionId || typeof res.available !== 'boolean') return null;
   const replyRoutes = normalizeRouteList(res.reply_route, res.reply_routes);
+  const observed = res.continuation;
+  const timestamp = (v: unknown) => typeof v === 'number' && Number.isSafeInteger(v) && v > 0 && v < 8.64e15 ? v : null;
+  const continuation = res.continue_goal === true && res.managed_agent_id === target.agentId
+    && object(observed) && typeof observed.state === 'string' ? {
+      state: observed.state,
+      nextAt: timestamp(observed.next_eligible_at_ms),
+      checkedAt: timestamp(observed.checked_at_ms),
+      worktree: observed.independent_worktree === true,
+      ...(observed.state === 'retained_wait' && observed.task_read_only === true ? { taskReadOnly: true } : {}),
+      ...(observed.state === 'waiting' && observed.reason === 'model_auth_unavailable' ? { loginPending: true } : {}),
+      action: typeof observed.action === 'string' ? observed.action : null,
+    } : null;
   return {
     available: res.available,
     reason: typeof res.reason === 'string' && res.reason.trim() ? res.reason.trim() : null,
     continueGoal: res.continue_goal === true,
+    ...(res.can_prepare_continuation === true && res.managed_agent_id === target.agentId ? { canPrepare: true } : {}),
+    ...(continuation ? { continuation } : {}),
     replyRoute: replyRoutes[0] ?? null,
     replyRoutes,
   };

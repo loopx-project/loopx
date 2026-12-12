@@ -151,7 +151,8 @@ class _GoalSessionCheckPreparation:
         session = controller.store.load_session(self.session_id) or {}
         turn = controller.store.load_turn(self.session_id, self.turn_id) or {}
         fields = ("session_id", "goal_id", "goal_instance_id", "managed_agent_id",
-            "managed_workspace_path", "agent_id", "executor_endpoint_id", "adapter_kind",
+            "managed_workspace_path", "managed_worktree", "managed_worktree_registration",
+            "agent_id", "executor_endpoint_id", "adapter_kind",
             "session_mode", "upstream_mode", "upstream_thread_id", "channel_id",
             "project_context", "steward_context", "codex_home", "loopx_tools", "loopx_mode")
         if (controller.closed.is_set() or controller.registry_path != self.registry_path
@@ -169,10 +170,16 @@ class _GoalSessionCheckPreparation:
                 or Path(self.adapter.session.work_dir) != self.workspace
                 or conversation_scope(session, origin="web")["kind"] != "owner_goal"):
             raise ValueError("the original local-owner managed Session and active read-only Turn are unavailable")
+        workspace = self.workspace
+        if "managed_worktree" in session:
+            from ..capabilities.native_chat.managed_worktree import observed_worktree
+            if observed_worktree(controller.store, session) != workspace:
+                raise ValueError("the original managed worktree changed")
+            workspace = Path(session["managed_workspace_path"])
         return registered_managed_session_identity(registry_path=self.registry_path,
             goal_id=cast(str, session.get("goal_id")),
             agent_id=cast(str, session.get("managed_agent_id")),
-            workspace=self.workspace, session=session)
+            workspace=workspace, session=session)
 
     def _current(self) -> None:
         if self._current_identity() != self.identity:

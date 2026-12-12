@@ -703,6 +703,8 @@ test('agy Goal: release only the current reply with a running native child', asy
         return;
       }
       assert.equal((await reply).stopReason, 'background');
+      assert.equal(s.hasParkedChild, true);
+      assert.equal(s.parkedSchedule, undefined, 'handoff must never cancel a native child as a timer');
       assert.equal((await s.prompt({ text: 'next', images: [] }, hooks)).stopReason, 'end_turn');
       const calls = readFileSync(log, 'utf8').trim().split('\n').map(line => JSON.parse(line));
       assert.deepEqual(calls.filter(c => c.method === 'session/prompt').map(c => c.params.sessionId), ['agy-conv-1', 'agy-conv-1']);

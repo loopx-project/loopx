@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -428,6 +428,126 @@ const waitUntil = async (condition: () => boolean, label = 'condition') => {
     await new Promise(resolve => setTimeout(resolve, 15));
   }
 };
+
+test('Pi sees pending input until the final queue item is withdrawn or delivered', { timeout: 10_000 }, async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'pi-waiting-'));
+  const store = new Store(dir);
+  const log = join(dir, 'queue-path');
+  const adapter = new PiRpcAdapter([process.execPath, fixture], { FAKE_PI_QUEUE_LOG: log });
+  const manager = new ThreadManager(store, new Map([['pi', adapter]]), [dir], new AttachmentStore(dir));
+  try {
+    const { id } = await manager.createThread({ agent: 'pi', cwd: dir });
+    await manager.startTurn(id, { text: 'first' });
+    await waitUntil(() => existsSync(log + '1'), 'first statistics request');
+    const marker = readFileSync(log + '1', 'utf8');
+    assert.ok(marker);
+    assert.equal(existsSync(marker), false);
+    const enqueue = async (text: string) => {
+      const result = await manager.startTurn(id, { text, queue: true, fromUser: true });
+      assert.ok('queued' in result);
+      assert.equal(existsSync(marker), true);
+      return result.id;
+    };
+    const first = await enqueue('edit me');
+    const last = await enqueue('take back');
+    manager.removeQueued(id, first);
+    assert.equal(existsSync(marker), true);
+    manager.removeQueued(id, last);
+    assert.equal(existsSync(marker), false);
+    await enqueue('delivered');
+    writeFileSync(log + '1.release', '');
+    await waitUntil(() => existsSync(log + '2'), 'queued statistics request');
+    const events = () => manager.listEvents(id, 0);
+    assert.ok(events().some(e => e.type === 'message.delta' && String(e.data.text).includes('delivered')));
+    assert.equal(existsSync(marker), true);
+    writeFileSync(log + '2.release', '');
+    await waitUntil(() => store.getThread(id)?.status === 'idle', 'delivery settled');
+    assert.equal(existsSync(marker), false);
+    assert.equal(events().filter(e => e.type === 'turn.done').length, 2);
+  } finally {
+    await manager.shutdown();
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+for (const { source, keepQueue, reject = '', bound = true } of [
+  { source: 'extension', keepQueue: false },
+  { source: 'prompt', keepQueue: false },
+  { source: 'extension', keepQueue: true },
+  { source: 'extension', keepQueue: false, reject: 'catalog' },
+  { source: 'extension', keepQueue: false, reject: 'pause' },
+  { source: 'extension', keepQueue: false, reject: 'binding' },
+  { source: 'extension', keepQueue: false, reject: 'readback' },
+  { source: 'extension', keepQueue: false, bound: false },
+]) {
+  test(`Pi settlement with ${bound ? source : 'no binding'} and ${keepQueue ? 'keepQueue' : 'Stop'}${reject && ' after rejected ' + reject}`, { timeout: 10_000 }, async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'pi-stop-'));
+    const log = join(dir, 'stats');
+    const sessionFile = join(dir, 'session.jsonl');
+    const key = piSessionKey(sessionFile);
+    const bridge = join(dir, key + '.json');
+    const binding = { schemaVersion: 'loopx_pi_goal_bridge_v0', sessionKey: key, goalId: 'docs', autoResume: true };
+    if (bound) writeFileSync(bridge, JSON.stringify(binding));
+    const store = new Store(dir);
+    const adapter = new PiRpcAdapter([process.execPath, fixture], {
+      LOOPX_PI_STATE_DIR: dir, FAKE_PI_SESSION_FILE: sessionFile, FAKE_PI_BRIDGE_FILE: bridge,
+      FAKE_PI_QUEUE_LOG: log, FAKE_PI_LOOPX_SOURCE: source, FAKE_PI_REJECT_STOP: reject,
+    });
+    const manager = new ThreadManager(store, new Map([['pi', adapter]]), [dir], new AttachmentStore(dir));
+    try {
+      const { id } = await manager.createThread({ agent: 'pi', cwd: dir });
+      await manager.startTurn(id, { text: 'first' });
+      await waitUntil(() => existsSync(log + '1'), 'waiting on stats after agent_settled');
+      const marker = readFileSync(log + '1', 'utf8');
+      const queued = await manager.startTurn(id, { text: 'queued', queue: true, fromUser: true });
+      assert.ok('queued' in queued);
+      if (reject) {
+        // Exercise an unreadable binding before discovery and a malformed
+        // readback after a successful command acknowledgement.
+        if (reject === 'binding') {
+          rmSync(bridge);
+          mkdirSync(bridge);
+        }
+        await assert.rejects(manager.cancelTurn(id), /unavailable/);
+        if (reject === 'binding' || reject === 'readback') {
+          rmSync(bridge, { recursive: true });
+          writeFileSync(bridge, JSON.stringify(binding));
+        }
+        const [restored] = manager.threadView(id).queued;
+        assert.equal(restored?.id, queued.id);
+        assert.ok(restored?.error);
+        assert.equal(existsSync(log + '.pause'), reject === 'pause' || reject === 'readback');
+        assert.equal(existsSync(marker), true);
+        writeFileSync(log + '1.release', '');
+        await waitUntil(() => store.getThread(id)?.status === 'idle', 'failed Stop returned');
+        assert.equal(existsSync(marker), true);
+      }
+      assert.deepEqual((await manager.cancelTurn(id, { keepQueue })).dropped, keepQueue ? [] : ['queued']);
+      const pause = bound && !keepQueue && source === 'extension';
+      if (reject) assert.deepEqual(manager.threadView(id).queued, []);
+      assert.equal(existsSync(log + '.pause'), pause);
+      if (pause) assert.equal(readFileSync(log + '.pause', 'utf8'), 'true');
+      assert.equal(existsSync(bridge), bound);
+      if (bound) assert.deepEqual(JSON.parse(readFileSync(bridge, 'utf8')), pause
+        ? { ...binding, autoResume: false, pauseReason: 'explicit_pause' } : binding);
+      writeFileSync(log + '1.release', '');
+      if (keepQueue) {
+        await waitUntil(() => existsSync(log + '2'), 'queued turn');
+        assert.equal(existsSync(marker), true);
+        writeFileSync(log + '2.release', '');
+      }
+      await waitUntil(() => store.getThread(id)?.status === 'idle', 'settlement');
+      assert.equal(existsSync(marker), false);
+      assert.equal(manager.listEvents(id, 0).filter(e => e.type === 'turn.started').length, keepQueue ? 2 : 1);
+    } finally {
+      writeFileSync(log + '1.release', '');
+      await manager.shutdown();
+      store.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+}
 
 for (const overlap of ['admission', 'context'] as const) {
   test(`queued guidance survives Pi continuation during ${overlap} lookup`, { timeout: 12_000 }, async () => {

@@ -784,6 +784,17 @@ def test_managed_turn_http_correlates_readback_without_accepting_commands(stewar
                     if json.loads(line)["method"] in {"thread/start", "turn/start"}]
         before = capture.read_bytes()
         assert request()[1]["available"]
+        preview = {"agent_id": actor["agent_id"], "prepare_continuation": True}
+        inspection = request(suffix="?agent_id=" + actor["agent_id"])[1]
+        assert inspection["can_prepare_continuation"] is True and inspection["continue_goal"] is False
+        assert request(preview, origin="https://foreign.example")[0] == 403
+        assert request({**preview, "workspace": "elsewhere"})[0] == 409
+        assert request({**preview, "agent_id": "another"})[0] == 409
+        status, prepared = request(preview)
+        assert status == 200 and prepared["session_id"] == session["session_id"]
+        assert not prepared["continuation"]["independent_worktree"]
+        assert not runtime.store.load_session(session["session_id"]).get("continue_goal")
+        assert capture.read_bytes() == before
         body = {"agent_id": actor["agent_id"], "operation_id": "http-original", "todo_id": todo_id}
         assert request(body, origin="https://foreign.example")[0] == 403
         assert request({**body, "validation_command": ["arbitrary-command"]})[0] == 409

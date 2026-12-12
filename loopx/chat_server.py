@@ -26,6 +26,7 @@ from .zcode_goal_mode.api import ZCodeGoalRequestMixin
 from .chat import TodoReviewPreviewConflict, redact_local_paths
 from .chat_agent import CodexChatAgentError
 from .capabilities.native_chat.project_context import ChatProjectContexts
+from .chat.action_normalization import WorkspaceNotGranted
 from .chat.attachments import (
     CHAT_JSON_MAX_BYTES,
     CHAT_TURN_MAX_BODY_BYTES,
@@ -482,7 +483,7 @@ class ChatRequestHandler(
     def _create_session(self) -> None:
         try:
             body = self._read_json()
-            unknown = set(body) - {"goal_id", "agent_id", "managed_agent_id", "agent_model_id", "agent_reasoning_effort", "mode", "context_kind", "project_ref"}
+            unknown = set(body) - {"goal_id", "agent_id", "managed_agent_id", "subscription_slot", "agent_model_id", "agent_reasoning_effort", "mode", "context_kind", "project_ref"}
             if unknown:
                 raise ValueError("unknown session field")
             goal_id: str | None = _compact_text(body.get("goal_id"), limit=160) or self.server.selected_goal_id or ""
@@ -490,6 +491,8 @@ class ChatRequestHandler(
             # when the caller does not make one. Each channel then resolves its
             # own default through its own owner instead of inheriting whatever
             # executor this client happens to ship with.
+            if "subscription_slot" in body and not isinstance(body["subscription_slot"], str):
+                raise ValueError("Select an approved native subscription.")
             requested_endpoint = _compact_text(body.get("agent_id"), limit=80)
             model_value = body.get("agent_model_id")
             requested_model = normalize_agent_model_id(model_value) if model_value not in (None, "") else None
@@ -537,6 +540,7 @@ class ChatRequestHandler(
                 requested_endpoint=requested_endpoint,
                 agent_model_id=requested_model,
                 **({"managed_agent_id": body["managed_agent_id"]} if "managed_agent_id" in body else {}),
+                **({"subscription_slot": body["subscription_slot"]} if "subscription_slot" in body else {}),
                 **({"agent_reasoning_effort": requested_effort} if requested_effort is not None else {}),
                 **({"project_ref": project_ref} if context_kind == "project" else {}),
                 **({"host_container": host_container} if context_kind == "manager" and host_container else {}),
@@ -835,26 +839,24 @@ class ChatRequestHandler(
         query = parse_qs(urlparse(self.path).query, keep_blank_values=True)
         if "managed_agent_id" in query:
             # Agent registration is distinct from the executor's agent_id. Reuse Core's exact identity admission.
-            from .capabilities.native_chat.steward_managed_mode import StewardManagedMode, managed_session_identity
+            from .capabilities.native_chat.steward_managed_mode import registered_managed_session_identity
             if (set(query) != {"goal_id", "managed_agent_id"}
                     or any(len(values) != 1 or not values[0] for values in query.values())):
                 return self._send_error("select one exact registered Goal and Agent", status=400)
             goal_id, managed_agent_id = query["goal_id"][0], query["managed_agent_id"][0]
             try:
-                goal = StewardManagedMode(self.server.runtime_controller, None)._goal(goal_id)
-                if not goal:
-                    raise ValueError("original Goal unavailable")
-                workspace = Path(goal["workspace_path"])
-                identity = managed_session_identity(self.server.runtime_controller,
-                    goal_id=goal_id, agent_id=managed_agent_id, workspace=workspace)
+                # Directory reads follow the registered Goal. The execution host
+                # separately admits its private checkout before starting work.
+                identity = registered_managed_session_identity(registry_path=self.server.registry_path,
+                    goal_id=goal_id, agent_id=managed_agent_id)
                 sessions = []
                 for row in self.server.chat_store.list_sessions(goal_id=goal_id, channel_id=identity["channel_id"]):
                     session = self.server.chat_store.load_session(row["session_id"])
                     if not session or session.get("managed_agent_id") != managed_agent_id:
                         continue
                     try:
-                        managed_session_identity(self.server.runtime_controller, goal_id=goal_id,
-                            agent_id=managed_agent_id, workspace=workspace, session=session)
+                        registered_managed_session_identity(registry_path=self.server.registry_path,
+                            goal_id=goal_id, agent_id=managed_agent_id, session=session)
                     except (ValueError, RuntimeError):
                         continue
                     sessions.append(row)
@@ -1242,6 +1244,9 @@ class ChatRequestHandler(
                 error_code=exc.code,
             )
             return
+        except WorkspaceNotGranted as exc:
+            self._send_error(str(exc), status=400, error_code="workspace_not_granted")
+            return
         except (KeyError, ValueError) as exc:
             self._send_error(str(exc), status=400, error_code="invalid_action_preview")
             return
@@ -1607,6 +1612,10 @@ class ChatRequestHandler(
             }
             add_goal_subagent_capability(capabilities, server=self.server)
             self._send_json(capabilities)
+            return
+        if path == "/api/chat/managed-subscriptions":
+            from .capabilities.native_chat.managed_subscription import available_slots
+            self._send_json({"ok": True, "slots": available_slots(self.server.runtime_controller)})
             return
         if path == CHAT_ENDPOINTS_PATH:
             return self._send_json(

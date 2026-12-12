@@ -141,6 +141,16 @@
 .goal-confirm-facts dd { margin: 0; word-break: break-all; }
 .goal-confirm-facts dt { align-self: center; }
 .goal-confirm-select { width: 100%; min-height: 30px; padding: 4px 8px; border: 1px solid var(--border); border-radius: var(--radius-sm, 8px); background: var(--surface); color: var(--text); font: inherit; }
+.goal-confirm-model-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; min-width: 0; }
+.goal-confirm-model-row > .popover-wrap { flex: 1 1 160px; min-width: 0; }
+.goal-confirm-model-row > .popover-wrap:has(.goal-confirm-effort) { flex: 0 1 auto; }
+.goal-confirm-effort { width: auto; min-width: 68px; }
+.goal-confirm-static { font-size: 13px; color: var(--text); overflow-wrap: anywhere; }
+.goal-confirm-workspace-row { display: grid; gap: 6px; min-width: 0; }
+.goal-confirm-advanced { border-top: 1px solid var(--border); padding-top: 8px; }
+.goal-confirm-advanced > summary { cursor: pointer; font-size: 12.5px; color: var(--muted); user-select: none; width: fit-content; }
+.goal-confirm-advanced > summary:hover { color: var(--text); }
+.goal-confirm-advanced-body { display: flex; flex-direction: column; gap: 10px; margin-top: 10px; }
 .goal-confirm-note { margin: 0; font-size: 12.5px; color: var(--muted); }
 .goal-confirm-note.ok { color: var(--loopx-blue); }
 .goal-controller-profile { margin: 0; }
@@ -1173,10 +1183,25 @@
   gap: 8px;
 }
 
-.original-continue-toggle.is-on {
+.original-agent-choices,
+.original-continue-toggle {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.original-agent-choices .ghost { gap: 5px; max-width: 100%; overflow-wrap: anywhere; }
+.original-agent-choices .ghost[aria-pressed='true'] {
+  background: var(--surface-2);
   border-color: var(--text);
-  color: var(--text);
-  font-weight: 550;
+}
+
+.original-continue-toggle {
+  min-height: 36px;
+  flex-wrap: nowrap;
+  font-size: 13px;
+  cursor: pointer;
 }
 
 .original-route-tags {
@@ -1206,8 +1231,8 @@
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 8px;
-  margin-top: 8px;
+  gap: 10px 14px;
+  margin-top: 16px;
 }
 
 .original-live-turn {
@@ -4504,6 +4529,7 @@ button.goal-distance-chip:hover {
   .steward-board-disclosure-chevron { transition: none; }
 }
 
+.goal-cadence button[aria-disabled='true'] { opacity: .55; cursor: default; }
 .report-schedule { margin: 12px 0; }
 .report-schedule summary { cursor: pointer; padding: 8px 0; }
 .goal-report-schedule-body { display: grid; gap: 10px; overflow-wrap: anywhere; }

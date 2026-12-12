@@ -7,6 +7,7 @@
  */
 import { createHash } from "node:crypto";
 import {posix, win32} from "node:path";
+import {isDeepStrictEqual} from "node:util";
 import type { JsonObject } from "../runtime_decode.ts";
 import { jsonObject, requireJsonObject, requireNonEmptyString } from "../runtime_decode.ts";
 import { floorEpochSecondsMicros, parseIsoTimestamp, parseTodoTimestampMicros } from "../runtime_timestamp.ts";
@@ -489,6 +490,63 @@ export function admitManagedSessionIdentity(params: JsonObject): JsonObject {
   return {...identity, goal_instance_id: goal.goal_instance_id ?? null};
 }
 
+/** A fresh automatic check can offer one bounded pre-commit retry. Only
+ * failures before a model turn started qualify. The normal worker still
+ * rechecks the complete current request, budget, lease and cadence. */
+function retryBeforeStart(session: JsonObject, request: JsonObject, basis: JsonObject): boolean {
+  const prior = jsonObject(basis.prior);
+  const response = jsonObject(prior?.response);
+  const result = jsonObject(response?.native_loopx);
+  const effects = jsonObject(result?.effects);
+  const actor = requireJsonObject(request.actor, "managed actor");
+  const instance = String(request.turn_instance_id);
+  const operation = instance.slice("managed-session.".length);
+  if (session.continue_goal !== true || request.work_kind !== "native_turn" || request.host !== "codex-app-server"
+      || request.creation_request !== undefined || !instance.startsWith("managed-session.")
+      || !prior || prior.session_id !== session.session_id || prior.client_turn_id !== "managed." + operation
+      || prior.origin !== "native_loopx" || prior.loopx_execution !== true
+      || prior.delta_count !== 0 || prior.upstream_turn_id != null
+      || !isDeepStrictEqual(prior.loopx_request, request) || basis.cooled !== true || basis.before_start !== true) return false;
+  if (basis.obligation != null) {
+    if (typeof basis.obligation !== "string" || !basis.obligation || request.todo_id != null) return false;
+    const replan = "replan." + createHash("sha256").update(basis.obligation).digest("hex").slice(0, 40);
+    if (operation !== replan && !(prior.status === "failed" && operation === replan + ".precommit-retry")) return false;
+  }
+  if (prior.status === "failed") {
+    return prior.error_code === "model_auth_unavailable" && prior.started_at === null && prior.first_event_at === null
+      && prior.response === null && prior.upstream_turn_id === null && basis.journal === "absent"
+      && !operation.endsWith(".admission-retry");
+  }
+  if (prior.status !== "completed" || prior.error_code != null || prior.has_error === true
+      || !result || result.schema_version !== "loopx_turn_execution_v0" || result.mode !== "run_once"
+      || result.ok !== false || result.replayed === true || !effects || effects.state_written !== false
+      || effects.quota_spent !== false || effects.scheduler_acknowledged !== false) return false;
+  if (result.error_code === "lock_acquire_timeout") {
+    const selection = jsonObject(result.agent_selection);
+    return result.effects_scope === "current_invocation" && effects.host_invoked === false
+      && (result.agent_selection == null || (selection?.host_invoked === false && selection.todo_id == null))
+      && result.status == null && result.result_kind == null && result.receipt == null && basis.journal === "absent";
+  }
+  const receipt = jsonObject(result.receipt), lineage = jsonObject(receipt?.lineage);
+  const eligibility = jsonObject(receipt?.commit_eligibility);
+  const inspection = jsonObject(basis.inspection), recovery = jsonObject(inspection?.recovery_decision);
+  return basis.obligation != null && basis.journal === "zero_write"
+    && typeof basis.idle_thread === "string" && !!basis.idle_thread && session.upstream_thread_id === basis.idle_thread
+    && effects.host_invoked === true && result.status === "failed" && result.result_kind === "host_failure"
+    && result.replayed === false && result.quota_slot_spend_count === 0 && result.agent_selection == null
+    && eligibility?.writeback === false && eligibility.quota_spend === false && eligibility.scheduler_ack === false
+    && typeof result.resume_turn_key === "string" && ENVELOPED_SHA256_PATTERN.test(result.resume_turn_key)
+    && receipt?.turn_key === result.resume_turn_key && receipt.status === "failed" && receipt.result_kind === "host_failure"
+    && receipt.failed_phase === "host_execute" && isDeepStrictEqual(receipt.completed_phases, [])
+    && lineage?.goal_id === actor.goal_id && lineage?.agent_id === actor.agent_id
+    && lineage?.replan_obligation_id === basis.obligation
+    && inspection?.schema_version === "loopx_turn_journal_inspection_v1" && inspection.ok === true
+    && inspection.journal_consistent === true && inspection.journal_status === "failed"
+    && inspection.goal_matches === true && inspection.owner_matches === true && inspection.turn_key_matches === true
+    && isDeepStrictEqual(inspection.completed_phases, []) && recovery?.action === "continue" && recovery.retry_failed === true
+    && recovery.can_continue === true && recovery.reinvoke_host === true && recovery.resume_from === "host_execute";
+}
+
 function requireAdvancementChoices(request: JsonObject, session: JsonObject, turn: JsonObject | null): void {
   const entries = Object.entries(requireJsonObject(request.advancement_choices, "automatic advancement revisions"));
   if (request.work_kind !== "native_turn" || (!turn && session.continue_goal !== true) || request.todo_id !== null ||
@@ -518,11 +576,19 @@ export function admitManagedSessionTurn(params: JsonObject): JsonObject {
   if (expectedHost === null) {
     throw new EffectRuntimeRequestError("the original managed Agent Session identity is unavailable");
   }
+  // A linked Git checkout changes the delivery directory only. Registration,
+  // lifetime and owner scope remain tied to the original Goal above.
+  const delivery = session.managed_worktree ?? goal.workspace_path;
+  if (params.observed_worktree !== session.managed_worktree || (session.managed_worktree !== undefined
+      && (typeof delivery !== "string" || delivery === goal.workspace_path
+        || !(posix.isAbsolute(delivery) || win32.isAbsolute(delivery))))) {
+    throw new EffectRuntimeRequestError("the original managed worktree is unavailable");
+  }
   const fields = ["schema_version", "goal_id", "goal_instance_id", "agent_id", "session_id", "workspace_path"];
   if (Object.keys(actor).some(key => !fields.includes(key))
       || actor.schema_version !== "loopx_managed_session_actor_v0"
       || actor.goal_id !== goal.goal_id || actor.goal_instance_id !== goal.goal_instance_id
-      || actor.workspace_path !== goal.workspace_path
+      || actor.workspace_path !== delivery
       || actor.session_id !== session.session_id
       || typeof actor.agent_id !== "string" || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,119}$/.test(actor.agent_id)
       || typeof actor.session_id !== "string" || !/^[a-f0-9]{32}$/.test(actor.session_id)) {
@@ -534,6 +600,7 @@ export function admitManagedSessionTurn(params: JsonObject): JsonObject {
   const requestFields = ["operation", "host", "actor", "turn_instance_id", "todo_id", "validation_command", "work_kind",
     ...(request.creation_request === undefined ? [] : ["creation_request"]),
     ...(request.advancement_choices === undefined ? [] : ["advancement_choices"]),
+    ...(request.registered_watch === undefined ? [] : ["registered_watch"]),
     ...(observationOnly ? ["monitor_deadline", "monitor_lease_version", "monitor_restart_recovery"] : []),
     ...(reportWork ? ["report_window_id", "report_subscription_revision", "report_quota_recovery", "report_timeout_recovery"] : []),
     ...(scheduledWork ? ["schedule_window_id", "schedule_subscription_revision"] : [])];
@@ -545,6 +612,17 @@ export function admitManagedSessionTurn(params: JsonObject): JsonObject {
     throw new EffectRuntimeRequestError("managed work uses the native task's existing validation, without caller commands");
   }
   if (request.advancement_choices !== undefined) requireAdvancementChoices(request, session, turn);
+  if (request.registered_watch !== undefined) {
+    const source = requireJsonObject(params.registered_watch, "current watch source");
+    const watch = requireJsonObject(request.registered_watch, "original watch source");
+    if (request.work_kind !== "native_turn" || expectedHost !== "codex-app-server" || actor.agent_id === AGENT_ID
+        || request.creation_request !== undefined || request.advancement_choices !== undefined
+        || !request.todo_id || source.todo_id !== request.todo_id || (!turn && session.continue_goal !== true)
+        || Object.keys(source).length !== Object.keys(watch).length
+        || Object.keys(source).some(key => watch[key] !== source[key])) {
+      throw new EffectRuntimeRequestError("the original managed watch or deadline changed");
+    }
+  }
   if (request.creation_request !== undefined) {
     const original = projectGoalCreationExecutionRequest({proposal: params.creation_proposal,
       session, goal, current_original_task: params.current_original_task});
@@ -639,7 +717,26 @@ export function admitManagedSessionTurn(params: JsonObject): JsonObject {
   admitReportSelectionRecovery(params, request, session.session_id);
   admitReportQuotaRecovery(params, request, session);
   admitReportTimeoutRecovery(params, request, session);
-  return {actor, workspace_path: goal.workspace_path, host: expectedHost, observation_only: observationOnly};
+  if (params.continuation_retry !== undefined) {
+    return {retry_allowed: !turn && params.workspace_repair === undefined
+      && retryBeforeStart(session, request, requireJsonObject(params.continuation_retry, "prior attempt"))};
+  }
+  if (params.workspace_repair !== undefined) {
+    const decision = requireJsonObject(params.workspace_repair, "managed workspace admission");
+    const guard = requireJsonObject(decision.workspace_guard, "independent worktree guard");
+    if (turn !== null || observationOnly || reportWork || scheduledWork || request.todo_id != null
+        || session.managed_worktree !== undefined || session.active_turn_id != null || params.queued_turn_count !== 0
+        || decision.should_run !== true || decision.effective_action !== EffectiveAction.AGENT_WORKSPACE_REPAIR
+        || decision.workspace_repair_allowed !== true || guard.agent_id !== actor.agent_id
+        || guard.action !== "move_to_independent_worktree" || guard.required_workspace !== "independent_git_worktree"
+        || guard.blocks_delivery !== true || guard.current_workspace !== "canonical_checkout"
+        || (guard.repository_source !== "goal.repo" && !(guard.repository_source === "selected_todo.task_repository"
+          && typeof guard.task_repository === "string" && guard.task_repository === params.registered_repository))) {
+      throw new EffectRuntimeRequestError("the managed Goal cannot prepare this delivery worktree");
+    }
+    return {actor, workspace_path: delivery, prepare_worktree: true};
+  }
+  return {actor, workspace_path: delivery, host: expectedHost, observation_only: observationOnly};
 }
 
 /** Both original conversation hosts use the native journal's no-model recovery. */
@@ -1973,6 +2070,12 @@ export function canonicalNativeTaskSandboxPolicy(params: JsonObject): JsonObject
     };
   }
   const readonly = {type: "readOnly", networkAccess: false};
+  if (params.registered_watch !== undefined) {
+    if (requireJsonObject(params.registered_watch, "original watch").todo_id !== identity.todo_id) {
+      throw new EffectRuntimeRequestError("the managed watch no longer owns this observation");
+    }
+    return readonly;
+  }
   if (!undeclaredTask && (approval?.schema_version !== "checkpointed_boundary_authority_v0"
       || !Array.isArray(approval.active_write_scope) || approval.active_write_scope.length === 0)) return readonly;
   const lease = requireJsonObject(params.task_lease, "current original Task write lease");
