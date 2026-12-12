@@ -156,17 +156,17 @@ def test_watch_uses_one_read_only_turn_and_preserves_the_owner_interval(
     {"action_kind": "local_runtime_observe"}, {"action_kind": "generate_periodic_report"},
 ])
 def test_stale_foreign_or_dedicated_watch_does_not_start_a_managed_model_turn(monkeypatch, change):
-    service, monitor = Mock(), Mock()
+    service = Mock()
     service.store.load_session.return_value = {}
     service.store.turn_for_client.return_value = None
     actor = {"session_id": "original", "goal_id": "goal", "agent_id": "worker"}
     selected = {"todo_id": "todo_watch", "claimed_by": "worker", "task_class": "continuous_monitor",
                 "target_key": "example", "status": "open", "next_due_at": "2024-01-01T00:00:00Z"}
-    monitor.todos.return_value = [{**selected, "cadence": "12h", "watch_only": True, **change}]
+    monkeypatch.setattr(continuation, "native_agent_todos", lambda *_: [{**selected, "cadence": "12h", "watch_only": True, **change}])
     guard = {"should_run": True, "effective_action": "normal_run", "selected_todo": selected,
              "automation_cadence_readback": {"eligibility": {"state": "eligible", "eligible_now": True}}}
     monkeypatch.setattr(continuation, "_should_run_guard", lambda *a, **kw: guard)
-    assert continuation.advance_idle_session(service, monitor, actor) is None
+    assert continuation.advance_idle_session(service, actor) is None
     service.submit.assert_not_called()
 
 
