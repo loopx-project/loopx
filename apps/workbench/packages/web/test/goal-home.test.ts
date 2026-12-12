@@ -3,6 +3,7 @@ import { test } from 'node:test';
 import * as React from 'react';
 import { act, create, type ReactTestInstance, type ReactTestRenderer } from 'react-test-renderer';
 import { GoalDetails } from '../src/components/GoalDetails';
+import { GoalDetailPanel } from '../src/components/GoalDetailPanel';
 import { t } from '../src/i18n';
 import { parseObservation } from '../src/loopx/acceptance';
 import { parseGoalDetail } from '../src/loopx/goal-detail';
@@ -16,6 +17,29 @@ const goal: LoopxGoal = {
 };
 const item = (todo_id: string, text: string, status = 'open') => ({ todo_id, text, status });
 const payload = (row: object = {}) => ({ goal_filter: goal.goalId, attention_queue: { items: [{ goal_id: goal.goalId, ...row }] } });
+
+test('The mobile Goal drawer keeps known intent and the source accessible through a failed detail read', async () => {
+  const saved = globalThis.fetch;
+  const title = 'A long project name '.repeat(24);
+  const objective = 'Review the route against the agreed requirements. '.repeat(22);
+  let renderer: ReactTestRenderer | undefined;
+  globalThis.fetch = async () => Response.json({}, { status: 502 });
+  try {
+    await act(async () => {
+      renderer = create(React.createElement(GoalDetailPanel, {
+        goalId: goal.goalId, goal: { ...goal, title, objective }, title, token: undefined,
+        threads: [], docked: false, onBrowseFiles() {}, onClose() {}, onChanged() {},
+      }));
+    });
+    const drawer = renderer!.root.findByProps({ 'data-testid': 'goal-detail-sidebar' });
+    const hero = drawer.findByProps({ className: 'goal-home-hero' });
+    assert.equal(hero.findByType('h2').children[0], title);
+    assert.equal(hero.findByType('p').children[0], objective);
+    assert.equal(hero.findByProps({ 'aria-label': t('loopx.home.read') }).type, 'button');
+    assert.equal(drawer.findAllByProps({ role: 'alert' }).length, 1);
+    assert.equal(drawer.findAllByProps({ className: 'goal-home-step' }).length, 0);
+  } finally { globalThis.fetch = saved; await act(async () => renderer?.unmount()); }
+});
 
 test('Leaving the overview during an acceptance read cancels both pending writes', async () => {
   const saved = globalThis.fetch;

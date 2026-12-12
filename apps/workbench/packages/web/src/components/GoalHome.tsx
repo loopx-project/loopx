@@ -41,9 +41,10 @@ function GoalSource({ token, goalId, summary }: { token?: string; goalId: string
   </>;
 }
 
-export function GoalHome({ token, detail, goal, tree, choices, onChoose, onOpen }: {
+export function GoalHome({ token, goalId, detail, goal, tree, choices, onChoose, onOpen }: {
   token?: string;
-  detail: LoopxGoalDetail;
+  goalId: string;
+  detail: LoopxGoalDetail | null;
   goal?: LoopxGoal;
   tree: AcceptanceTreeView | null;
   choices: string[];
@@ -75,7 +76,7 @@ export function GoalHome({ token, detail, goal, tree, choices, onChoose, onOpen 
     </div>
     {dialog === 'source' ? <>
       {title && title !== objective && <h3>{title}</h3>}
-      <GoalSource token={token} goalId={detail.goalId} summary={objective} />
+      <GoalSource token={token} goalId={goalId} summary={objective} />
     </> : dialog === 'adjust' ? ideas.map(row =>
       <button className="goal-home-option" type="button" key={row.id} onClick={() => setDialog(row.id)}>
         {row.title}<IconChevronRight size={16} />
@@ -103,7 +104,7 @@ export function GoalHome({ token, detail, goal, tree, choices, onChoose, onOpen 
       {heading && <h2>{heading}</h2>}
       {!objective ? <p>{t('loopx.home.missing')}</p> : heading !== objective && <p>{objective}</p>}
     </header>
-    <section>
+    {detail && <section>
       <div className="goal-home-row">
         <h2><IconArrowRight size={20} />{t('loopx.accept.next')}</h2>
         {chosen
@@ -120,7 +121,7 @@ export function GoalHome({ token, detail, goal, tree, choices, onChoose, onOpen 
           {openLabel(current)}<IconArrowRight />
         </button>
       </div>
-    </section>
+    </section>}
     {ideas.length > 0 && <section>
       <div className="goal-home-row">
         <h2><IconSparkle size={21} />{t('loopx.home.explore')}</h2>

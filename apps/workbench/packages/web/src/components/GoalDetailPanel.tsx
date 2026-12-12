@@ -216,7 +216,7 @@ export function GoalDetailPanel({
                 refreshKey={refreshKey + localRevision}
                 onBrowseFiles={onBrowseFiles}
                 onOpenConversation={onOpenConversation}
-                section={section}
+                section={section ?? (!missing && !reportId ? 'overview' : null)}
                 reportId={reportId}
                 onChanged={handleChanged}
                 compactOverview={{
