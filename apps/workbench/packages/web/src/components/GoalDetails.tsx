@@ -529,6 +529,7 @@ export function GoalDetails({ token, goalId, machineAvailable = true, surfaceApi
       <GoalSurfaceRenderer
         key={`${hostId ?? ''}:${goalId}`}
         api={surfaceApi}
+        hostId={hostId}
         token={token}
         goalId={goalId}
         goalTitle={goal?.title}

@@ -350,7 +350,7 @@
   display: flex; flex-direction: column; min-width: 0; overflow: hidden;
   border: 1px solid var(--gs-line); border-radius: var(--radius); background: var(--gs-panel); box-shadow: var(--shadow-card);
 }
-.gs-tabs { display: flex; gap: 2px; padding: 6px 8px 0; border-bottom: 1px solid var(--gs-line); overflow-x: auto; }
+.gs-tabs { display: flex; align-items: center; gap: 2px; padding: 6px 8px 0; border-bottom: 1px solid var(--gs-line); overflow-x: auto; }
 .gs-tab {
   display: inline-flex; align-items: center; gap: 6px; height: 34px; padding: 0 10px;
   border: 0; border-bottom: 2px solid transparent; background: transparent; color: var(--gs-ink-2);
@@ -359,6 +359,12 @@
 .gs-tab:hover { color: var(--gs-ink); }
 .gs-tab[aria-selected='true'] { border-bottom-color: var(--gs-ink); color: var(--gs-ink); font-weight: 600; }
 .gs-tab:focus-visible { outline: 2px solid color-mix(in srgb, var(--text) 30%, transparent); outline-offset: -2px; border-radius: var(--radius-xs); }
+.gs-inspector-stage {
+  margin-inline-start: auto; flex: none; padding: 2px 8px; margin-block-end: 4px;
+  border-radius: var(--radius-pill); background: var(--gs-well); color: var(--gs-ink-2);
+  font-size: 11.5px; font-weight: 500; white-space: nowrap;
+}
+.gs-inspector-stage[data-dirty] { color: var(--gs-ink); box-shadow: inset 0 0 0 1px var(--gs-line-2); }
 .gs-inspector-body { min-height: 132px; max-height: min(52vh, 460px); overflow: auto; padding: 12px; }
 .gs-editor { display: flex; flex-direction: column; gap: 8px; }
 .gs-json {

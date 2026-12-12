@@ -138,6 +138,32 @@ test('Goal surface HTTP roundtrip: synthesized, PUT/GET, actions, validation err
   assert.equal(fetched.source, 'agent_override');
   assert.equal(fetched.surface.components[1].title, 'Custom');
 
+  const decideSurface = {
+    ...surface,
+    surfaceId: 'decide-surface',
+    components: [surface.components[0], { ...surface.components[1], title: 'Decide Custom' }],
+  };
+  await api(`/api/loopx/goal-surfaces/${goal}`, {
+    method: 'PUT', body: { stage: 'decide', surface: decideSurface, authoredBy: 'http-test' },
+  });
+  const exploreAfterDecidePut = await api(`/api/loopx/goal-surfaces/${goal}?stage=explore`);
+  const decideAfterDecidePut = await api(`/api/loopx/goal-surfaces/${goal}?stage=decide`);
+  assert.equal(exploreAfterDecidePut.surface.components[1].title, 'Custom', 'PUT decide leaves explore override intact');
+  assert.equal(decideAfterDecidePut.surface.components[1].title, 'Decide Custom', 'PUT decide persists decide override');
+
+  const exploreV2 = {
+    ...surface,
+    surfaceId: 'explore-surface-v2',
+    components: [surface.components[0], { ...surface.components[1], title: 'Custom Explore v2' }],
+  };
+  await api(`/api/loopx/goal-surfaces/${goal}`, {
+    method: 'PUT', body: { stage: 'explore', surface: exploreV2, authoredBy: 'http-test' },
+  });
+  const exploreAfterV2 = await api(`/api/loopx/goal-surfaces/${goal}?stage=explore`);
+  const decideAfterV2 = await api(`/api/loopx/goal-surfaces/${goal}?stage=decide`);
+  assert.equal(exploreAfterV2.surface.components[1].title, 'Custom Explore v2');
+  assert.equal(decideAfterV2.surface.components[1].title, 'Decide Custom', 'PUT explore leaves decide override intact');
+
   await api(`/api/loopx/goal-surfaces/${goal}`, {
     method: 'PUT', status: 400,
     body: { stage: 'explore', surface: { ...surface, rootId: 'missing' } },
@@ -156,7 +182,7 @@ test('Goal surface HTTP roundtrip: synthesized, PUT/GET, actions, validation err
     },
   });
   const unchanged = await api(`/api/loopx/goal-surfaces/${goal}?stage=explore`);
-  assert.equal(unchanged.surface.components[1].title, 'Custom', 'invalid PUT never replaces the stored override');
+  assert.equal(unchanged.surface.components[1].title, 'Custom Explore v2', 'invalid PUT never replaces the stored override');
 
   const advanced = await api(`/api/loopx/goal-surfaces/${goal}/action`, {
     body: { actionId: 'advance_stage' },

@@ -14,6 +14,7 @@ import {
   type GoalSurfaceLoopState, type GoalSurfaceMetric, type GoalSurfaceStage, type StitchLoop,
 } from '../src/a2ui/goal-surface';
 import GoalSurfaceRenderer, { GoalSurfaceCanvas } from '../src/components/GoalSurfaceRenderer';
+import { GoalSurfaceInspector, type GoalSurfaceInspectorScope } from '../src/components/GoalSurfaceInspector';
 import { SurfaceNode, type SurfaceContext } from '../src/components/GoalSurfaceCatalog';
 import { GoalDetails } from '../src/components/GoalDetails';
 import { DemoApi, DemoError } from '../src/demo/DemoApi';
@@ -803,4 +804,301 @@ test('the page draws what the daemon sends, repeats its reason for a refused lay
     if (savedDocument === undefined) delete globals.document;
     else globals.document = savedDocument;
   }
+});
+
+const stageSpec = (surfaceId: string, bannerTitle: string): A2UISurfaceSpec => ({
+  version: A2UI_VERSION,
+  surfaceId,
+  catalogId: A2UI_CATALOG_ID,
+  rootId: 'root',
+  components: [
+    { id: 'root', type: 'Stack', children: ['banner'] },
+    { id: 'banner', type: 'StatusBanner', tone: 'info', title: bannerTitle },
+  ],
+});
+
+const stageEnvelope = (goalId: string, stage: GoalSurfaceStage, surface: A2UISurfaceSpec) => ({
+  ok: true,
+  goalId,
+  stage,
+  source: 'agent_override' as const,
+  updatedAt: '2026-12-12T01:00:00Z',
+  surface,
+  dataModel: {
+    goal: { id: goalId, title: `Goal ${goalId}`, sinceDelta: 'Up to date', stage, kind: 'goal' },
+    metric: { label: 'Outcome metric', current: 0.42, unit: '%', target: 0.2, direction: 'lower_is_better', reason: '', freshness: 'fresh' as const, history: [0.5, 0.42] },
+    evidence: [], selectedSolutionId: null, solutions: [], checklist: [], hypotheses: [], memory: [], loop: null,
+  },
+  loop: null,
+  activeCycle: null,
+});
+
+const stageDoc = (goalId: string, stage: GoalSurfaceStage, surface: A2UISurfaceSpec): GoalSurfaceDocument => ({
+  goalId,
+  stage,
+  source: 'agent_override',
+  updatedAt: '2026-12-12T01:00:00Z',
+  surface,
+  dataModel: stageEnvelope(goalId, stage, surface).dataModel,
+});
+
+const prettyJson = (value: unknown) => JSON.stringify(value, null, 2);
+
+test('inspector preserves per-stage drafts across preview switches and never saves an Explore draft over Decide', async context => {
+  const overrides: Record<GoalSurfaceStage, A2UISurfaceSpec> = {
+    explore: stageSpec('explore-orig', 'Explore Original'),
+    decide: stageSpec('decide-orig', 'Decide Original'),
+    review: stageSpec('review-orig', 'Review Original'),
+    watch: stageSpec('watch-orig', 'Watch Original'),
+  };
+  let storedStage: GoalSurfaceStage = 'explore';
+  const puts: Array<{ stage: GoalSurfaceStage; surfaceId: string; title: string }> = [];
+
+  context.mock.method(globalThis, 'fetch', async (input: unknown, init?: RequestInit) => {
+    const url = new URL(String(input));
+    const method = init?.method ?? 'GET';
+    if (method === 'GET' && url.pathname === '/api/loopx/status.json') {
+      return Response.json({ goal_filter: 'g', attention_queue: { items: [{ goal_id: 'g', status: 'active_state_agent_todo', activation_state: 'active' }] } });
+    }
+    if (method === 'GET' && url.pathname === '/api/loopx/stitch-loops') {
+      return Response.json({ ok: true, loops: [] });
+    }
+    if (method === 'GET' && url.pathname === '/api/loopx/goal-surfaces/g') {
+      const requested = (url.searchParams.get('stage') as GoalSurfaceStage | null) ?? storedStage;
+      return Response.json(stageEnvelope('g', requested, overrides[requested]));
+    }
+    if (method === 'PUT' && url.pathname === '/api/loopx/goal-surfaces/g') {
+      const body = JSON.parse(String(init?.body ?? '{}')) as { stage: GoalSurfaceStage; surface: A2UISurfaceSpec };
+      overrides[body.stage] = body.surface;
+      storedStage = body.stage;
+      const banner = body.surface.components.find(item => item.id === 'banner') as { title?: string } | undefined;
+      puts.push({ stage: body.stage, surfaceId: body.surface.surfaceId, title: String(banner?.title ?? '') });
+      return Response.json({ ...stageEnvelope('g', body.stage, body.surface), toast: 'Goal surface saved' });
+    }
+    return Response.json({ error: `unexpected ${method} ${url.pathname}` }, { status: 500 });
+  });
+
+  const api = new Api('token', 'http://hub.test');
+  const renderer = await render(React.createElement(GoalSurfaceRenderer, { api, hostId: 'local', goalId: 'g', onClassic: () => {} }));
+  await settle();
+
+  const stageBtn = (name: GoalSurfaceStage) => renderer.root.findAll(node => node.props['data-testid'] === `goal-surface-stage-${name}`)[0];
+  const inspectorToggle = () => renderer.root.findAll(node => node.props.className === 'gs-tool')[0];
+  const textarea = () => renderer.root.findAll(node => node.type === 'textarea' && node.props.className === 'gs-json')[0];
+  const saveButton = () => renderer.root.findAll(node => node.props['data-testid'] === 'gs-inspector-save')[0];
+  const stageBadge = () => renderer.root.findAll(node => node.props['data-testid'] === 'gs-inspector-stage')[0];
+
+  await act(async () => { inspectorToggle().props.onClick(); });
+  assert.equal(stageBadge().props['data-stage'], 'explore');
+  assert.equal(textarea().props.value, prettyJson(overrides.explore));
+  assert.equal(saveButton().props.disabled, true);
+
+  // Edit Explore to a valid unsaved draft.
+  const exploreDraft = stageSpec('explore-draft', 'Explore Draft Edited');
+  await act(async () => { textarea().props.onChange({ target: { value: prettyJson(exploreDraft) } }); });
+  assert.equal(saveButton().props.disabled, false);
+  assert.equal(saveButton().props['data-stage'], 'explore');
+
+  // Switch preview to Decide while Explore has an unsaved draft.
+  await act(async () => { stageBtn('decide').props.onClick(); });
+  await settle();
+  assert.equal(stageBadge().props['data-stage'], 'decide');
+  assert.equal(textarea().props.value, prettyJson(overrides.decide), 'Decide preview loads Decide document, not stale Explore draft');
+  assert.equal(saveButton().props.disabled, true, 'Save is disabled on clean Decide preview');
+  assert.ok(words(renderer.toJSON()).includes(t('a2ui.inspector.otherDrafts', t('a2ui.stage.explore'))), 'footer notes unsaved draft on Explore');
+
+  // Clicking disabled Save on Decide performs no write and never overwrites Decide.
+  await act(async () => { saveButton().props.onClick(); });
+  await settle();
+  assert.equal(puts.length, 0);
+  assert.equal((overrides.decide.components[1] as { title?: string }).title, 'Decide Original');
+
+  // Editing and saving on Decide writes strictly to Decide and leaves Explore's persisted override and draft intact.
+  const decideDraft = stageSpec('decide-v2', 'Decide Saved v2');
+  await act(async () => { textarea().props.onChange({ target: { value: prettyJson(decideDraft) } }); });
+  assert.equal(saveButton().props.disabled, false);
+  assert.equal(saveButton().props['data-stage'], 'decide');
+  await act(async () => { saveButton().props.onClick(); });
+  await settle();
+  assert.deepEqual(puts, [{ stage: 'decide', surfaceId: 'decide-v2', title: 'Decide Saved v2' }]);
+  assert.equal((overrides.explore.components[1] as { title?: string }).title, 'Explore Original');
+
+  // Switching back to Explore restores Explore's unsaved draft and saves strictly to Explore without touching Decide.
+  await act(async () => { stageBtn('explore').props.onClick(); });
+  await settle();
+  assert.equal(stageBadge().props['data-stage'], 'explore');
+  assert.equal(textarea().props.value, prettyJson(exploreDraft), 'unsaved Explore draft is preserved across preview switch');
+  assert.equal(saveButton().props.disabled, false);
+  await act(async () => { saveButton().props.onClick(); });
+  await settle();
+  assert.deepEqual(puts, [
+    { stage: 'decide', surfaceId: 'decide-v2', title: 'Decide Saved v2' },
+    { stage: 'explore', surfaceId: 'explore-draft', title: 'Explore Draft Edited' },
+  ]);
+  assert.equal((overrides.explore.components[1] as { title?: string }).title, 'Explore Draft Edited');
+  assert.equal((overrides.decide.components[1] as { title?: string }).title, 'Decide Saved v2');
+  await unmountAll();
+});
+
+test('in-flight inspector save completing after switching stage never clobbers target stage view or draft', async context => {
+  const overrides: Record<GoalSurfaceStage, A2UISurfaceSpec> = {
+    explore: stageSpec('explore-orig', 'Explore Original'),
+    decide: stageSpec('decide-orig', 'Decide Original'),
+    review: stageSpec('review-orig', 'Review Original'),
+    watch: stageSpec('watch-orig', 'Watch Original'),
+  };
+  let storedStage: GoalSurfaceStage = 'explore';
+  let resolveExplorePut!: () => void;
+  let rejectExploreSecondPut!: (error: Error) => void;
+  let putAttempt = 0;
+
+  context.mock.method(globalThis, 'fetch', async (input: unknown, init?: RequestInit) => {
+    const url = new URL(String(input));
+    const method = init?.method ?? 'GET';
+    if (method === 'GET' && url.pathname === '/api/loopx/status.json') {
+      return Response.json({ goal_filter: 'g', attention_queue: { items: [{ goal_id: 'g', status: 'active_state_agent_todo', activation_state: 'active' }] } });
+    }
+    if (method === 'GET' && url.pathname === '/api/loopx/stitch-loops') {
+      return Response.json({ ok: true, loops: [] });
+    }
+    if (method === 'GET' && url.pathname === '/api/loopx/goal-surfaces/g') {
+      const requested = (url.searchParams.get('stage') as GoalSurfaceStage | null) ?? storedStage;
+      return Response.json(stageEnvelope('g', requested, overrides[requested]));
+    }
+    if (method === 'PUT' && url.pathname === '/api/loopx/goal-surfaces/g') {
+      putAttempt += 1;
+      const body = JSON.parse(String(init?.body ?? '{}')) as { stage: GoalSurfaceStage; surface: A2UISurfaceSpec };
+      if (putAttempt === 1) {
+        await new Promise<void>(resolve => { resolveExplorePut = resolve; });
+        overrides[body.stage] = body.surface;
+        storedStage = body.stage;
+        return Response.json({ ...stageEnvelope('g', body.stage, body.surface), toast: 'Goal surface saved' });
+      }
+      await new Promise<void>((_resolve, reject) => { rejectExploreSecondPut = reject; });
+      return Response.json({ ok: false, error: 'unexpected' }, { status: 500 });
+    }
+    return Response.json({ error: `unexpected ${method} ${url.pathname}` }, { status: 500 });
+  });
+
+  const api = new Api('token', 'http://hub.test');
+  const renderer = await render(React.createElement(GoalSurfaceRenderer, { api, hostId: 'local', goalId: 'g', onClassic: () => {} }));
+  await settle();
+
+  const stageBtn = (name: GoalSurfaceStage) => renderer.root.findAll(node => node.props['data-testid'] === `goal-surface-stage-${name}`)[0];
+  const textarea = () => renderer.root.findAll(node => node.type === 'textarea' && node.props.className === 'gs-json')[0];
+  const saveButton = () => renderer.root.findAll(node => node.props['data-testid'] === 'gs-inspector-save')[0];
+  const stageBadge = () => renderer.root.findAll(node => node.props['data-testid'] === 'gs-inspector-stage')[0];
+  const footStatus = () => renderer.root.findAll(node => node.props.className === 'gs-inspector-foot')[0].findAll(node => node.props.role === 'status')[0];
+
+  await act(async () => { renderer.root.findAll(node => node.props.className === 'gs-tool')[0].props.onClick(); });
+
+  // Start a slow save on Explore.
+  const exploreSaved = stageSpec('explore-slow', 'Explore Slow Saved');
+  await act(async () => { textarea().props.onChange({ target: { value: prettyJson(exploreSaved) } }); });
+  await act(async () => { saveButton().props.onClick(); });
+  assert.equal(says(footStatus()), t('a2ui.inspector.saving'));
+
+  // While Explore's save is still in flight, switch preview to Decide and start editing Decide.
+  await act(async () => { stageBtn('decide').props.onClick(); });
+  await settle();
+  assert.equal(stageBadge().props['data-stage'], 'decide');
+  assert.equal(textarea().props.value, prettyJson(overrides.decide));
+  assert.notEqual(says(footStatus()), t('a2ui.inspector.saving'), 'Explore saving status does not bleed into Decide');
+
+  const decideWip = stageSpec('decide-wip', 'Decide Unsaved WIP');
+  await act(async () => { textarea().props.onChange({ target: { value: prettyJson(decideWip) } }); });
+  assert.equal(says(footStatus()), t('a2ui.inspector.unsaved'));
+
+  // Resolve Explore's slow save: Decide view, editor text, and dirty state must remain untouched.
+  await act(async () => { resolveExplorePut(); await tick(); await tick(); });
+  await settle();
+  assert.equal(stageBtn('decide').props['aria-pressed'], true, 'Decide preview is not yanked back to Explore');
+  assert.equal(stageBadge().props['data-stage'], 'decide');
+  assert.equal(textarea().props.value, prettyJson(decideWip), 'Decide WIP draft is not clobbered');
+  assert.equal(says(footStatus()), t('a2ui.inspector.unsaved'), 'Explore saved note does not overwrite Decide status');
+  assert.equal((overrides.explore.components[1] as { title?: string }).title, 'Explore Slow Saved');
+  assert.equal((overrides.decide.components[1] as { title?: string }).title, 'Decide Original');
+
+  // Switch back to Explore: Explore now reads back the newly saved surface cleanly, then test a slow failed save race.
+  await act(async () => { stageBtn('explore').props.onClick(); });
+  await settle();
+  assert.equal(textarea().props.value, prettyJson(exploreSaved));
+  assert.equal(saveButton().props.disabled, true);
+
+  const exploreFailDraft = stageSpec('explore-fail', 'Explore Will Fail');
+  await act(async () => { textarea().props.onChange({ target: { value: prettyJson(exploreFailDraft) } }); });
+  await act(async () => { saveButton().props.onClick(); });
+  await act(async () => { stageBtn('decide').props.onClick(); });
+  await settle();
+  await act(async () => { rejectExploreSecondPut(new Error('network blip')); await tick(); await tick(); });
+  assert.equal(stageBadge().props['data-stage'], 'decide');
+  assert.equal(textarea().props.value, prettyJson(decideWip));
+  assert.equal(says(footStatus()), t('a2ui.inspector.unsaved'), 'Explore save failure does not bleed into Decide');
+  await unmountAll();
+});
+
+test('inspector isolates drafts and in-flight saves across host and goal switches', async () => {
+  const hostAGoal1 = stageSpec('hA-g1', 'Host A Goal 1');
+  const hostBGoal1 = stageSpec('hB-g1', 'Host B Goal 1');
+  const hostAGoal2 = stageSpec('hA-g2', 'Host A Goal 2');
+  const savedCalls: Array<{ stage: GoalSurfaceStage; scope: GoalSurfaceInspectorScope }> = [];
+  const putCalls: Array<{ goalId: string; stage?: GoalSurfaceStage; surfaceId: string }> = [];
+  let resolveSlowPut!: () => void;
+
+  const fakeApi = {
+    putGoalSurface: async (goalId: string, surface: A2UISurfaceSpec, stage?: GoalSurfaceStage) => {
+      putCalls.push({ goalId, stage, surfaceId: surface.surfaceId });
+      await new Promise<void>(resolve => { resolveSlowPut = resolve; });
+      return stageEnvelope(goalId, stage ?? 'explore', surface);
+    },
+  } as unknown as Api;
+
+  const inspectorElement = (hostId: string | null, goalId: string, surface: A2UISurfaceSpec) =>
+    React.createElement(GoalSurfaceInspector, {
+      api: fakeApi,
+      hostId,
+      goalId,
+      stage: 'explore',
+      shown: stageDoc(goalId, 'explore', surface),
+      refused: null,
+      writable: true,
+      onSaved: (stage, scope) => { savedCalls.push({ stage, scope }); },
+    });
+
+  const renderer = await render(inspectorElement('host-a', 'g-1', hostAGoal1));
+  const textarea = () => renderer.root.findAll(node => node.type === 'textarea' && node.props.className === 'gs-json')[0];
+  const saveButton = () => renderer.root.findAll(node => node.props['data-testid'] === 'gs-inspector-save')[0];
+  const footStatus = () => renderer.root.findAll(node => node.props.className === 'gs-inspector-foot')[0].findAll(node => node.props.role === 'status')[0];
+
+  // Edit in (host-a, g-1, explore).
+  const editedHostAGoal1 = stageSpec('hA-g1-edited', 'Host A Goal 1 Edited');
+  await act(async () => { textarea().props.onChange({ target: { value: prettyJson(editedHostAGoal1) } }); });
+  assert.equal(saveButton().props.disabled, false);
+
+  // Switch host to host-b (same goalId g-1): draft must be completely isolated.
+  await act(async () => { renderer.update(inspectorElement('host-b', 'g-1', hostBGoal1)); });
+  assert.equal(textarea().props.value, prettyJson(hostBGoal1), 'switching host loads host-b document cleanly');
+  assert.equal(saveButton().props.disabled, true);
+  assert.equal(says(footStatus()), '', 'host-a draft is not announced under host-b');
+
+  // Switch goal to g-2 (back on host-a): draft must also be isolated across goals.
+  await act(async () => { renderer.update(inspectorElement('host-a', 'g-2', hostAGoal2)); });
+  assert.equal(textarea().props.value, prettyJson(hostAGoal2), 'switching goal loads g-2 document cleanly');
+  assert.equal(saveButton().props.disabled, true);
+  assert.equal(says(footStatus()), '', 'g-1 draft is not announced under g-2');
+
+  // Switch back to (host-a, g-1), trigger an in-flight save, then switch to (host-a, g-2) before it settles.
+  await act(async () => { renderer.update(inspectorElement('host-a', 'g-1', hostAGoal1)); });
+  assert.equal(textarea().props.value, prettyJson(editedHostAGoal1), 'original (host-a, g-1) draft is preserved');
+  await act(async () => { saveButton().props.onClick(); });
+  await act(async () => { renderer.update(inspectorElement('host-a', 'g-2', hostAGoal2)); });
+  assert.equal(textarea().props.value, prettyJson(hostAGoal2));
+  assert.equal(says(footStatus()), '');
+
+  await act(async () => { resolveSlowPut(); await tick(); await tick(); });
+  assert.deepEqual(putCalls, [{ goalId: 'g-1', stage: 'explore', surfaceId: 'hA-g1-edited' }]);
+  assert.deepEqual(savedCalls, [{ stage: 'explore', scope: { hostKey: 'host-a', goalId: 'g-1', stage: 'explore' } }]);
+  assert.equal(textarea().props.value, prettyJson(hostAGoal2), 'completing g-1 save does not clobber g-2 editor');
+  assert.equal(says(footStatus()), '', 'completing g-1 save does not overwrite g-2 status');
+  await unmountAll();
 });

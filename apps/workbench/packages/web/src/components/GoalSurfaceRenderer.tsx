@@ -10,7 +10,7 @@
  * Every button goes through one route and one gate. An action that spends quota or closes a cycle
  * asks first, and what the daemon says it did is repeated as is. Nothing here merges or publishes.
  */
-import { useEffect, useId, useMemo, useState, type ReactNode } from 'react';
+import { useEffect, useId, useMemo, useRef, useState, type ReactNode } from 'react';
 import { ApiError, type Api } from '../api';
 import {
   GOAL_SURFACE_STAGES, asA2UISurface, describeSurfaceIssue, loopStateOf, nextGoalSurfaceStage,
@@ -22,7 +22,7 @@ import { failureLabel, loopxFailureOf } from '../loopx/status';
 import { t, type MessageKey } from '../i18n';
 import { Dialog } from './Dialog';
 import { SurfaceNode, type SurfaceContext } from './GoalSurfaceCatalog';
-import { GoalSurfaceInspector } from './GoalSurfaceInspector';
+import { GoalSurfaceInspector, type GoalSurfaceInspectorScope } from './GoalSurfaceInspector';
 import { GoalSurfaceLoop } from './GoalSurfaceLoop';
 import { IconAlertTriangle, IconCheckCircle, IconClose, IconRefresh, IconSurface, IconXCircle } from './icons';
 
@@ -40,6 +40,8 @@ const LOOP_ACTIONS: ReadonlySet<AllowedSurfaceActionId> = new Set<AllowedSurface
 type Load =
   | {
     kind: 'ready';
+    hostKey: string;
+    goalId: string;
     document: GoalSurfaceDocument;
     loops: StitchLoop[];
     /** The hub knows Stitch Loops. */
@@ -54,7 +56,7 @@ type Load =
     /** False when the saved layout could not be read for a reason other than there being none. */
     live: boolean;
   }
-  | { kind: 'failed'; message: string; detail: string };
+  | { kind: 'failed'; hostKey: string; goalId: string; message: string; detail: string };
 
 const isRecord = (value: unknown): value is Record<string, unknown> => typeof value === 'object' && value !== null && !Array.isArray(value);
 const words = (value: unknown): string | null => (typeof value === 'string' ? value : null);
@@ -92,8 +94,10 @@ function SurfaceRefused({ issues, onReset, onClassic }: { issues: A2UIValidation
   </div>;
 }
 
-function GoalSurfaceRenderer({ api, token, goalId, goalTitle = '', refreshKey = 0, onClassic, onChanged }: {
+function GoalSurfaceRenderer({ api, hostId = null, token, goalId, goalTitle = '', refreshKey = 0, onClassic, onChanged }: {
   api: Api;
+  /** Host identity scoping drafts and live surface reads; null/empty for the local hub. */
+  hostId?: string | null;
   token?: string;
   goalId: string;
   /** What a new Stitch Loop is called when nothing is typed. */
@@ -104,6 +108,7 @@ function GoalSurfaceRenderer({ api, token, goalId, goalTitle = '', refreshKey = 
   onClassic: () => void;
   onChanged?: () => void;
 }) {
+  const hostKey = hostId ?? '';
   /** The stage on screen; null is the Goal's own current stage. */
   const [stage, setStage] = useState<GoalSurfaceStage | null>(null);
   const [current, setCurrent] = useState<GoalSurfaceStage>('explore');
@@ -116,6 +121,21 @@ function GoalSurfaceRenderer({ api, token, goalId, goalTitle = '', refreshKey = 
   const [outcome, setOutcome] = useState<{ actionId: AllowedSurfaceActionId; ok: boolean; message: string } | null>(null);
   const [confirming, setConfirming] = useState<{ actionId: AllowedSurfaceActionId; payload?: Record<string, unknown> } | null>(null);
   const panelId = useId();
+  const mountedRef = useRef(true);
+  const scopeRef = useRef({ hostKey, goalId });
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => { mountedRef.current = false; };
+  }, []);
+
+  useEffect(() => {
+    if (scopeRef.current.hostKey === hostKey && scopeRef.current.goalId === goalId) return;
+    scopeRef.current = { hostKey, goalId };
+    setStage(null);
+    setOutcome(null);
+    setConfirming(null);
+  }, [hostKey, goalId]);
 
   useEffect(() => {
     let active = true;
@@ -131,7 +151,7 @@ function GoalSurfaceRenderer({ api, token, goalId, goalTitle = '', refreshKey = 
       const rows = 'value' in loops ? loops.value : [];
       // Only a missing route qualifies as legacy support; a failed read does not establish absence.
       if ('cause' in loops && !(loops.cause instanceof ApiError && loops.cause.status === 404)) {
-        settle({ kind: 'failed', message: t('a2ui.state.loopsFailed'), detail: failureLabel(loopxFailureOf(loops.cause)) });
+        settle({ kind: 'failed', hostKey, goalId, message: t('a2ui.state.loopsFailed'), detail: failureLabel(loopxFailureOf(loops.cause)) });
         return;
       }
       const loopsSupported = 'value' in loops && !api.demo;
@@ -142,20 +162,22 @@ function GoalSurfaceRenderer({ api, token, goalId, goalTitle = '', refreshKey = 
       if (saved && 'document' in saved) {
         if (stage === null) setCurrent(saved.document.stage);
         settle({
-          kind: 'ready', document: saved.document, loops: rows, loopsSupported, writable: !api.demo, live: true,
+          kind: 'ready', hostKey, goalId, document: saved.document, loops: rows, loopsSupported, writable: !api.demo, live: true,
           // The daemon's reason, when it refused the saved layout and sent one it made instead.
           refused: saved.refused ? { surface: null, issues: [{ code: 'hub_refused', path: '/surface', detail: saved.refused }] } : null,
         });
         return;
       }
       // A valid daemon DataModel is sufficient; only a locally synthesized fallback needs Core status.
-      if ('cause' in detail) { settle({ kind: 'failed', message: t('a2ui.state.detailFailed'), detail: failureLabel(loopxFailureOf(detail.cause)) }); return; }
+      if ('cause' in detail) { settle({ kind: 'failed', hostKey, goalId, message: t('a2ui.state.detailFailed'), detail: failureLabel(loopxFailureOf(detail.cause)) }); return; }
       const fallback = synthesizeLocalGoalSurface(detail.value, stage ?? cycleStage, loopStateOf(loop));
       if (stage === null) setCurrent(cycleStage);
       const unreadable = 'cause' in stored ? stored.cause : null;
       const live = !saved && (!unreadable || (unreadable instanceof ApiError && unreadable.status === 404));
       settle({
         kind: 'ready',
+        hostKey,
+        goalId,
         document: fallback,
         loops: rows, loopsSupported,
         writable: loopsSupported && live,
@@ -165,13 +187,26 @@ function GoalSurfaceRenderer({ api, token, goalId, goalTitle = '', refreshKey = 
       });
     });
     return () => { active = false; controller.abort(); };
-  }, [api, token, goalId, stage, refreshKey, revision]);
+  }, [api, hostKey, token, goalId, stage, refreshKey, revision]);
 
-  const ready = load?.kind === 'ready' ? load : null;
+  const ready = load?.kind === 'ready' && load.goalId === goalId && load.hostKey === hostKey ? load : null;
+  const failedLoad = load?.kind === 'failed' && load.goalId === goalId && load.hostKey === hostKey ? load : null;
   const document = ready?.document ?? null;
+  const liveScopeRef = useRef({ hostKey, goalId, viewed: stage ?? document?.stage ?? current });
+  liveScopeRef.current = { hostKey, goalId, viewed: stage ?? document?.stage ?? current };
   const issues = useMemo(() => (document ? [...validateA2UISurface(document.surface), ...validateGoalSurfaceDataModel(document.dataModel, goalId)] : []), [document, goalId]);
   const reload = () => setRevision(value => value + 1);
   const changed = () => onChanged?.();
+  const handleInspectorSaved = (savedStage: GoalSurfaceStage, savedScope: GoalSurfaceInspectorScope) => {
+    if (!mountedRef.current) return;
+    const live = liveScopeRef.current;
+    if (savedScope.hostKey !== live.hostKey || savedScope.goalId !== live.goalId) return;
+    setCurrent(savedStage);
+    if (live.viewed === savedScope.stage) {
+      setStage(null);
+      reload();
+    }
+  };
 
   const perform = async (actionId: AllowedSurfaceActionId, payload: Record<string, unknown> = {}) => {
     const loop = ready?.loops[0] ?? null;
@@ -239,11 +274,11 @@ function GoalSurfaceRenderer({ api, token, goalId, goalTitle = '', refreshKey = 
     const ctx: SurfaceContext = { data: document.dataModel, writable: ready.writable, busy: working !== null || reading, busyAction: working, run };
     content = <GoalSurfaceCanvas surface={document.surface} ctx={ctx}
       fallback={<SurfaceRefused issues={issues.length ? issues : [{ code: 'document_invalid', path: '/surface' }]} onReset={() => run('reset_surface')} onClassic={onClassic} />} />;
-  } else if (load?.kind === 'failed') {
+  } else if (failedLoad) {
     content = <div className="gs-state" role="alert">
       <IconAlertTriangle size={16} />
-      <p>{load.message}</p>
-      {load.detail && <p className="gs-meta">{load.detail}</p>}
+      <p>{failedLoad.message}</p>
+      {failedLoad.detail && <p className="gs-meta">{failedLoad.detail}</p>}
       <button type="button" className="ghost" onClick={reload}>{t('common.retry')}</button>
     </div>;
   } else {
@@ -292,9 +327,10 @@ function GoalSurfaceRenderer({ api, token, goalId, goalTitle = '', refreshKey = 
     </p>}
     {document && ready?.refused && <SurfaceRefused issues={ready.refused.issues} onReset={() => run('reset_surface')} onClassic={onClassic} />}
     {document && ready && inspector && <div id={panelId}>
-      <GoalSurfaceInspector api={api} goalId={goalId} stage={document.stage} shown={document}
+      <GoalSurfaceInspector api={api} hostId={hostId} goalId={goalId} stage={document.stage} shown={document}
         refused={ready.refused} writable={ready.writable}
-        onSaved={savedStage => { setStage(null); setCurrent(savedStage); reload(); }} />
+        busy={reading && stage !== null && document.stage !== stage}
+        onSaved={handleInspectorSaved} />
     </div>}
     {content}
 
