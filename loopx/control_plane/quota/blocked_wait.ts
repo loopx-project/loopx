@@ -102,6 +102,22 @@ function currentCompletionCondition(todo: JsonObject, todos: JsonObject[]): Json
   return jsonObject((evaluated.conditions as JsonObject[])[0]?.condition);
 }
 
+/** Recheck the exact causal dependency before changing current lease state. */
+export function currentCausalWaitMatches(
+  wait: JsonObject, todoId: string, todos: ReadonlyMap<string, JsonObject>,
+): boolean {
+  if (!isCausalBlockedWait(wait, todoId)) return false;
+  const recorded = jsonObject(wait.waiting_todo)!;
+  const waiting = todos.get(todoId);
+  const target = todos.get(String(jsonObject(wait.target_todo)!.todo_id));
+  if (!waiting || !target || waiting.resume_when !== recorded.resume_when ||
+      waiting.resume_monitor_generation !== recorded.resume_monitor_generation) return false;
+  if (currentCompletionCondition(waiting, [...todos.values()])?.invalid_state === "dependency_cycle") return false;
+  // causalCondition evaluates the current prerequisite under the stored
+  // generation fence. The published resume_ready is derived, not stored.
+  return causalCondition({...waiting, resume_ready: false}, target) !== null;
+}
+
 const CYCLE_REPAIR = "The Todo bound to this Turn depends on a completion dependency cycle. Inspect the cycle and current owners; repair only an owner-reviewed obsolete dependency through the authorized Todo lifecycle with fresh owner/lease proof, then re-enter this same Turn. If the needed edit belongs to another owner, retain the binding and report that blocker. Do not qualify the cycle as an ordinary wait, clear valid dependencies, fabricate completion, or rebind the Turn to independent work.";
 
 /** An unavailable attempt is not an observation or a retry clock. The
