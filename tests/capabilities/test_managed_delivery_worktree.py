@@ -81,11 +81,34 @@ def test_preparation_rechecks_in_own_checkout_and_resumes_original_host(steward,
     calls = [json.loads(line) for line in capture.read_bytes()[len(before):].splitlines()]
     assert any(r.get("method") == "thread/resume" and r["params"]["cwd"] == str(checkout)
                and r["params"]["threadId"] == row["upstream_thread_id"] for r in calls)
-    # Moving or substituting the checkout must never silently resume in the primary tree.
-    checkout.rename(checkout.with_name("moved"))
-    checkout.symlink_to(repo, target_is_directory=True)
-    with pytest.raises(ValueError, match="worktree"):
-        service.admit(service._request(sid, agent, "preview"))
+    # A Workbench refresh first reads the directory by registered Goal, even for
+    # an agent whose delivery work now runs in its own linked checkout.
+    import http.client
+    import threading
+    from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
+
+    with ChatHTTPServer(("127.0.0.1", 0), ChatRequestHandler) as server:
+        server.runtime_controller, server.chat_store, server.verbose = runtime, store, False
+        server.registry_path, server.selected_goal_id = runtime.registry_path, row["goal_id"]
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        conn = http.client.HTTPConnection(*server.server_address, timeout=20)
+        try:
+            for owner in (agent, "peer"):
+                conn.request("GET", f"/api/chat/sessions?goal_id={row['goal_id']}&managed_agent_id={owner}")
+                reply = conn.getresponse()
+                assert reply.status == 200
+                sessions = json.loads(reply.read())["sessions"]
+                assert any(s["session_id"] == sid for s in sessions) == (owner == agent)
+            # Moving or substituting the checkout must never silently resume in the primary tree.
+            checkout.rename(checkout.with_name("moved"))
+            checkout.symlink_to(repo, target_is_directory=True)
+            with pytest.raises(ValueError, match="worktree"):
+                service.admit(service._request(sid, agent, "preview"))
+            conn.request("GET", f"/api/chat/sessions?goal_id={row['goal_id']}&managed_agent_id={agent}")
+            assert any(s["session_id"] == sid for s in json.loads(conn.getresponse().read())["sessions"])
+        finally:
+            conn.close()
+            server.shutdown()
 
 
 def test_minimum_interval_defers_even_authorized_repair(monkeypatch):
