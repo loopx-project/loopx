@@ -4,7 +4,7 @@
 - **Supersedes / closes:** none
 - **Delivery maturity:** Partial upon merge: ordinary-execution linkage in the existing source reader; method benefit and the remaining target architecture are unqualified.
 - **Authors / owners:** LoopX maintainers; source facts have code references, while the target architecture and trade-offs are AI-assisted proposals pending maintainer review and confirmation.
-- **Created / last normative revision:** 2026-11-14 / 2026-11-30
+- **Created / last normative revision:** 2026-11-14 / 2026-12-12
 - **Implementation baseline:** `8d7d234c6f55fa45fa5db0ad5a156dcaaf726d32`; references to `main` in section 4 mean this revision.
 - **Semantic mirror:** [中文版](mechanism-convergence-and-learning-loop-v0.zh-CN.md)
 - **Related:** [roadmap](loopx-overall-roadmap-v0.md), [small kernel](monorepo-distribution-split-v0.md), [Controller/unified contract](controller-executor-unified-contract-v0.md), [Target/Yardstick/Stride](target-yardstick-stride-decisions-v0.md), [research exploration](research-exploration-control-plane-v0.md), [memory utility](post-outcome-memory-utility-attribution-v0.md), [Goal contract evolution](goal-contract-evolution-v0.md).
@@ -23,6 +23,7 @@ Propose the following structure:
 2. **One current method chooser per admitted work item.** The Agent judges in a single session; the Controller judges in an explicitly selected dual-role profile. It compares feasible conditional continuations within the remaining budget. Stride defines work scale/review, Yardstick/Explore supply measurements and candidates, Decision Context qualifies relevant facts, and Core checks legality.
 3. **Connect feedback through decision episodes.** At meaningful judgment boundaries, relate the then-visible state, expectation, actual method, cost, observation and next choice. Feedback must revise expectations, candidates or continuation, or support justified continuation; artifacts, messages and receipts alone are not method benefit.
 4. **Improve policy through the same decision ownership.** First qualify feedback adoption by the current model, then calibrate forecasts, and use evidence to decide whether to learn value estimates or allocation. Reward Memory carries scoped experience, Skills carry qualified procedures, and application receipts verify adoption; they serve this decision path.
+5. **Make follow-up optional.** A global or Goal steward checks the work it delegated. Agents can advance autonomously and return results with follow-up disabled (see §5.7).
 
 This document delivers a target design without starting experiments, training models, publishing Skills, activating capabilities or changing production defaults. Consequential choices are AI-assisted proposals pending maintainer confirmation.
 
@@ -261,6 +262,52 @@ The following times are **synthetic design assumptions**, not measured costs. A 
 | Same state, different budget | With only 20 minutes initially, expected 25-minute confirmation cannot finish. Do not copy B or substitute an unconfirmed candidate as the outcome. Retain the accepted artifact and perform only feasible authorized work, or end under original stop conditions. |
 | Next task and calibration | Qualified experience carries the tail condition/counterexample; an applicable new task can validate earlier. Corresponding prior duration/result forecasts support scoped calibration, while choices still compare remaining budget and alternatives. Neither a Skill nor a Meta Model is a prerequisite. |
 | Whether policy improved | Use the original pilot for matched continuations from equivalent recoverable states, then frozen-policy new-task evaluation. Compare terminal outcomes and complete costs, retaining failures; this example only explains how feedback changes work. |
+
+### 5.7 Optional supervision of delegated work
+
+A steward checks whether the work it delegated meets the original request and
+whether the result reached the original conversation. **Enable supervision per
+Goal or globally.** One steward can check several requests together without
+assigning a supervision task to each LoopX Agent. An existing coordinating Agent
+can act as the Goal steward for delegations within that Goal. The global steward
+can follow its own requests across authorized Goals. Either scope works on its
+own and neither grants additional access.
+
+**The steward's operating mode determines when it checks.** Either trigger
+works at either scope.
+
+| Operating mode | When to check |
+| --- | --- |
+| A long-running Personal Agent acts as steward | During autonomous execution, the steward checks open requests as part of its existing planning or review. No extra timer is required. |
+| An ordinary steward | The user can enable a [Monitor Todo](../../reference/protocols/quota-monitor-observation-receipt-v0.md) (`continuous_monitor`). It checks requests in batches when due and involves the steward only for material changes that need judgment. |
+
+Both paths use the same helpers to read authorized receipts for the current
+request revision, linked progress, acceptance evidence and remaining work.
+A Monitor Todo can name the capabilities it needs. Listing them grants no
+authority. For example, if a partial reply identifies outstanding verification,
+keep that work open. Fresh evidence on the linked task can justify waiting even
+without a new message. Missing evidence leaves progress unknown. When a reminder
+is warranted, follow up on the original request and reuse reminder receipts by
+request revision and stall phase to avoid duplicate reminders across triggers.
+Recheck authority, stops and relevant owner decisions before acting.
+
+**Migration and acceptance**
+
+First let Goal continuation read work state directly, independently of monitor
+settings and failure backoff. Preserve the existing delegation follow-up preset
+and user settings. Exercise both triggers on the same requests before
+retiring duplicate decisions.
+[Workbench](steward-unified-entry-v0.md) retains session grants and Host
+operations. Only the original execution path drives Goal-bound sessions.
+This design adds no supervision scheduler or mandatory steward model call per Turn.
+
+With supervision off or monitor reads failing, Agents with autonomous execution
+enabled must still advance, validate, replan and settle under the original budget,
+authority and stop conditions. The delegation protocol still owns delivery,
+return to the original conversation and recovery from delivery failures.
+Disabling supervision must also suppress queued reminders. Compare actual
+deliveries, missed follow-ups, duplicate reminders, extra model calls and human
+intervention costs with supervision on and off.
 
 ## 6. Alternatives, references and principal costs
 
