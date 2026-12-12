@@ -4,7 +4,7 @@ import { homedir } from 'node:os';
 import { basename, isAbsolute, resolve } from 'node:path';
 import type { AgentAdapter, UserQuestion } from './adapters/types.js';
 import { mergeQuestionCompanions } from './adapters/questions.js';
-import type { LoopxPermission } from './adapters/loopx/binding.js';
+import { isLoopxPermission, type LoopxPermission } from './adapters/loopx/binding.js';
 import type {
   LoopxService,
   PendingGoalCreatePromotion,
@@ -464,7 +464,7 @@ function parsePendingPromotionJson(raw: string | null | undefined): PendingGoalC
       goalTitle: typeof parsed.goalTitle === 'string' ? parsed.goalTitle : parsed.goalId.trim(),
       goalAgentId: typeof parsed.goalAgentId === 'string' ? parsed.goalAgentId : '',
       workspace: typeof parsed.workspace === 'string' ? parsed.workspace : '',
-      permission: parsed.permission === 'read_only' ? 'read_only' : 'workspace_auto',
+      permission: isLoopxPermission(parsed.permission) ? parsed.permission : 'workspace_auto',
       startedAt: typeof parsed.startedAt === 'string' ? parsed.startedAt : new Date().toISOString(),
       ...(typeof parsed.coreOrigin === 'string' && parsed.coreOrigin.trim()
         ? { coreOrigin: parsed.coreOrigin.trim() }
@@ -1267,7 +1267,7 @@ export class StewardDispatchService {
       });
     }
 
-    if (existing.readonly && options.permission === 'workspace_auto') {
+    if (existing.readonly && options.permission && options.permission !== 'read_only') {
       throw new HttpError(409, 'readonly_task_cannot_escalate_permission', {
         code: 'permission_mismatch',
       });
@@ -2420,7 +2420,7 @@ export class StewardDispatchService {
    * - `mode: 'continue'`: validates workdir, imports external `local_session` without widening workdirs,
    *   enforces `expectedLastTurnId` optimistic concurrency fence (`409 user_intervened`), and sends message.
    */
-  async sessionHandoff(input: StewardSessionHandoffInput): Promise<StewardSessionHandoffResult> {
+  async sessionHandoff(input: StewardSessionHandoffInput, permissionCeiling?: LoopxPermission): Promise<StewardSessionHandoffResult> {
     if (input.mode !== 'spawn' && input.mode !== 'continue') {
       throw new HttpError(400, `invalid_handoff_mode:${String(input.mode)}`);
     }
@@ -2462,7 +2462,10 @@ export class StewardDispatchService {
         const resolvedAgent = resolved.agent;
         const resolvedPermissionMode = resolved.permissionMode;
         // Validate adapter permission compatibility up front before creating any row or checking retries.
-        this.permissionModeFor(resolvedAgent, readonly, resolvedPermissionMode);
+        const childMode = this.permissionModeFor(resolvedAgent, readonly, resolvedPermissionMode);
+        if (permissionCeiling && permissionCeiling !== 'full_access' && childMode === 'full_access') {
+          throw new HttpError(403, 'permission_escalation_denied');
+        }
 
         if (clientRequestId) {
           const existing = this.findTaskByClientRequest(parentThreadId, clientRequestId);

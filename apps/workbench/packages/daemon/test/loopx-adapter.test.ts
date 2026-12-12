@@ -53,6 +53,10 @@ test('every Goal agent may write; read only needs an agent that asks first', () 
   const agy = agent('agy', ['auto_edit', 'full_access']);
   const dsh = agent('dsh', []);
   for (const a of [codex, claude, agy, dsh]) assert.equal(permissionAvailable(a, 'workspace_auto').ok, true, a.id);
+  for (const a of [codex, claude, agy]) assert.equal(permissionAvailable(a, 'full_access').ok, true);
+  assert.equal(permissionAvailable(dsh, 'full_access').ok, false);
+  assert.equal(corePermission('full_access'), 'workspace_write_on_confirmation');
+  assert.equal(fromCorePermission(corePermission('full_access')), 'workspace_auto');
   assert.equal(permissionAvailable(claude, 'read_only').ok, true);
   assert.equal(permissionAvailable(agy, 'read_only').ok, false, 'it cannot ask, so read only would not hold');
   assert.equal(goalThreadMode(codex, 'workspace_auto'), 'ask', 'codex keeps its sandbox policy');
@@ -84,6 +88,16 @@ test('the Goal context names the boundary and says so when the state could not b
   const withState = goalContextBlock(binding, projectGoalState(payload(), 'g1'));
   assert.match(withState, /<loopx-context kind="loop">/);
   assert.match(withState, /工作区内自动/);
+  if (process.platform === 'linux') {
+    for (const permission of ['read_only', 'workspace_auto'] as const) {
+      const restricted = goalContextBlock({ ...binding, permission }, null);
+      assert.doesNotMatch(restricted, /main-dispatch|main-tasks/);
+      assert.match(restricted, /无法连接后台派工服务/);
+    }
+  }
+  const full = goalContextBlock({ ...binding, permission: 'full_access' }, null);
+  assert.match(full, /完全访问（无沙盒）/);
+  assert.match(full, /main-dispatch/);
   assert.match(withState, /- first/);
   const without = goalContextBlock(binding, null, 'loopx_unavailable');
   assert.match(without, /读不到（loopx_unavailable）/);

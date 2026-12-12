@@ -151,7 +151,7 @@ function AgentConversations({ goalId, agentId, token, binding, directReader, act
   }, []);
 
   const isWritableBinding = Boolean(
-    binding?.permission === 'workspace_auto'
+    binding && binding.permission !== 'read_only'
       && binding.goalId === (selected?.goalId ?? goalId)
       && binding.managedAgentId === (selected?.agentId ?? agentId)
       && (!selected || binding.goalInstanceId === selected.instance),

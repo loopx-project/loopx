@@ -34,6 +34,9 @@ from ..control_plane.quota.settlement import (
     SettlementStepKind,
     read_heartbeat_settlement,
 )
+from ..control_plane.quota.settlement_workspace_causality import (
+    build_delivery_workspace_causality,
+)
 from ..control_plane.quota.spend_sources import (
     quota_spend_source_for_execution_context as quota_spend_source_for_execution_context,
 )
@@ -317,11 +320,24 @@ def execute_turn_run_once(
             )
 
         writeback_contract = execution_context["writeback"]
+        selected_todo_workspace_causality = (
+            build_delivery_workspace_causality(
+                selected_todo,
+                source="selected_todo_contract",
+            )
+            if isinstance(selected_todo, Mapping) and selected_todo.get("todo_id")
+            else None
+        )
         delivery_workspace_path = (
             project
             if isinstance(
                 writeback_contract.get("delivery_workspace_causality"), dict
-            ) and not (settlement_identity.replan_obligation_id and not selected_todo)
+            )
+            and not (settlement_identity.replan_obligation_id and not selected_todo)
+            and (
+                selected_todo_workspace_causality is None
+                or selected_todo_workspace_causality.get("requirement") != "not_required"
+            )
             else None
         )
         completion_delivery_workspace = (
@@ -720,6 +736,13 @@ def execute_turn_run_once(
                     append_settlement_event({"ok": True, "appended": True}, event_kind="todo_complete",
                         status="terminal_no_followup" if prior["continuation"] == "no_followup" else "completed",
                         details={"command": "turn recovery probe", "no_followup": prior["continuation"] == "no_followup"})
+                if (
+                    args.execute
+                    and selected_todo_workspace_causality is not None
+                    and selected_todo_workspace_causality.get("requirement") == "not_required"
+                    and retained.workspace_causality is None
+                ):
+                    bind_heartbeat_settlement_receipt()
                 completion = {"ok": True, "appended": True, "completion": prior}
             if not completion.get("ok"):
                 return completion
@@ -788,6 +811,7 @@ def execute_turn_run_once(
             args=args,
             payload=payload,
             decision=decision,
+            selected_todo=selected_todo,
             execution_context=execution_context,
             registry_path=registry_path,
             runtime_root=runtime_root,
@@ -797,8 +821,8 @@ def execute_turn_run_once(
             settlement_identity=settlement_identity,
             replan_guard_scoped=replan_guard_scoped,
             replan_obligation_id=replan_obligation_id,
-            task_lease_proof=task_lease_proof,
-            task_lease_epoch=task_lease_epoch,
+            task_lease_proof=lambda: task_lease_proof,
+            task_lease_epoch=lambda: task_lease_epoch,
             operator_inbox_urgency_projector=operator_inbox_urgency_projector,
             require_effect_ref=require_effect_ref,
             append_settlement_event=append_settlement_event,

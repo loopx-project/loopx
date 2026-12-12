@@ -119,18 +119,22 @@ def _collect_turn_start_required_read(
     command = str(required_read.get("command") or "").strip()
     if not command or command in seen_commands:
         return
-    required_reads.append(
-        {
-            **{str(k): v for k, v in required_read.items()},
-            "source": "turn_start_capability_hook",
-            "hook_id": registration.hook_id,
-            "capability_id": registration.capability_id,
-        }
-    )
+    read = {
+        **{str(k): v for k, v in required_read.items()},
+        "source": "turn_start_capability_hook",
+        "hook_id": registration.hook_id,
+        "capability_id": registration.capability_id,
+    }
+    deferred = normalized.get("status") == "deferred"
+    if deferred:
+        # Preserve the registered command and obligation on the first page
+        # even when the bounded pre-read deliberately produced no snapshot.
+        read["reason"] = f"Observation deferred. Run this read before inferring what is pending. {read['reason']}"
+    required_reads.append(read)
     seen_commands.add(command)
     # The bounded hook intentionally left this read to the Agent. Keep the
     # command pending without invoking an adapter that has no snapshot.
-    if normalized.get("status") == "deferred" or registration.context_reader is None:
+    if deferred or registration.context_reader is None:
         return
     # Invoke the registered read adapter, never its displayed shell command.
     # Discovery receipts remain content-free.

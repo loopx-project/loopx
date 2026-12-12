@@ -595,6 +595,7 @@ def build_turn_settlement_callbacks(
     args: argparse.Namespace,
     payload: dict[str, Any],
     decision: Mapping[str, Any] | None,
+    selected_todo: Mapping[str, Any] | None,
     execution_context: Mapping[str, Any],
     registry_path: Path,
     runtime_root: Path,
@@ -604,8 +605,8 @@ def build_turn_settlement_callbacks(
     settlement_identity: SettlementIdentity,
     replan_guard_scoped: bool,
     replan_obligation_id: str | None,
-    task_lease_proof: Any,
-    task_lease_epoch: Any,
+    task_lease_proof: Callable[[], Any],
+    task_lease_epoch: Callable[[], Any],
     operator_inbox_urgency_projector: Any,
     require_effect_ref: Callable[[str, SettlementStepKind], None],
     append_settlement_event: Callable[..., None],
@@ -754,9 +755,12 @@ def build_turn_settlement_callbacks(
                 else None
             ),
             goal_ref=goal_ref,
-            task_lease_proof=task_lease_proof,
-            task_lease_epoch=task_lease_epoch,
-            selected_todo_at_admission=decision.get("selected_todo") if decision is not None else None,
+            task_lease_proof=task_lease_proof(),
+            task_lease_epoch=task_lease_epoch(),
+            selected_todo_at_admission=(
+                (decision.get("selected_todo") if decision is not None else None)
+                or (selected_todo if selected_todo else None)
+            ),
             agent_lane_at_admission=decision.get("agent_lane_next_action") if decision is not None else None,
             host_dispatch_turn_key=host_dispatch_turn_key,
         )
