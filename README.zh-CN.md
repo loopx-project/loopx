@@ -199,13 +199,16 @@ loopx dashboard
 ```
 
 [Workbench 工作台](apps/workbench/README.md#统一启动命令) 把 Agent 对话、审批和待办放在一起。
-本机有 Node.js 和 npm 时，从源码安装 CLI 会一并构建工作台。要打开 Goal，
-运行 `loopx workbench start --with-core`，打开命令输出的私密登录链接。
-工作台会复用已运行的 Core，也可以自行启动一个。用 `loopx workbench status` 检查连接。
-`loopx workbench stop` 会保留历史，只关闭由这个工作台启动的 Core。
+`loopx workbench` 命令需要 macOS 或 Linux 和 Node.js 24.21.0+。
+本机有 npm 时，`scripts/install-local.sh` 会在安装 CLI 时一并构建工作台。
+如果用 pip 安装了 LoopX，请先用 `--no-service` [单独安装工作台](apps/workbench/docs/install-agent.md#用-loopx-cli-管理-workbench)。
 
-只启动工作台用 `loopx workbench start`。macOS 和 Linux 用户可以用
-`loopx workbench start --autostart` 开启登录自启，用
+要打开 Goal，运行 `loopx workbench start --with-core`，打开命令输出的私密登录链接。
+工作台会复用已运行的 Core，也可以自行启动一个。只启动工作台用 `loopx workbench start`。
+用 `loopx workbench status` 检查连接。等 Agent 空闲后，运行 `loopx workbench stop`
+可以保留历史，并且只关闭由这个工作台启动的 Core。
+
+用 `loopx workbench start --autostart` 开启登录自启，用
 `loopx workbench stop --disable-autostart` 取消。
 
 `loopx dashboard` 是受支持的浏览器 / PWA 启动方式。也可从

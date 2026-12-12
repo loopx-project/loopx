@@ -236,15 +236,18 @@ loopx dashboard
 ```
 
 [Workbench](apps/workbench/README.md#统一启动命令) brings conversations, approvals,
-and Todos together. With Node.js and npm installed, the source installer
-builds Workbench alongside the CLI. To open a Goal, run
-`loopx workbench start --with-core` and open the private sign-in link it prints.
-This reuses a running Core or starts one for this instance. Use
-`loopx workbench status` to check the connection. `loopx workbench stop` keeps
+and Todos together. The `loopx workbench` commands require macOS or Linux and
+Node.js 24.21.0+. With npm available, `scripts/install-local.sh` builds Workbench
+alongside the CLI. If you installed LoopX with pip, [install Workbench separately](apps/workbench/docs/install-agent.md#用-loopx-cli-管理-workbench)
+with `--no-service` first.
+
+To open a Goal, run `loopx workbench start --with-core` and follow the private
+sign-in link. This reuses a running Core or starts one for this instance.
+For Workbench alone, run `loopx workbench start`. Check the connection with
+`loopx workbench status`. Once agents are idle, `loopx workbench stop` keeps
 your history and stops only the Core it started.
 
-For Workbench alone, run `loopx workbench start`. On macOS or Linux, use
-`loopx workbench start --autostart` to start at login and
+Use `loopx workbench start --autostart` to start at login and
 `loopx workbench stop --disable-autostart` to remove that registration.
 
 `loopx dashboard` is the supported browser/PWA launch path. You can also download
