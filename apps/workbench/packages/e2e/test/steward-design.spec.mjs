@@ -528,7 +528,7 @@ async function arrange(page, { empty = false, unavailable = false, historyRounds
   });
 
   await page.route('**/api/loopx/api/chat/sessions', (route) => json(route, { session_id: 'design-session' }));
-  await page.route('**/api/loopx/api/chat/sessions/design-session', (route) =>
+  await page.route(/\/api\/loopx\/api\/chat\/sessions\/design-session(?:\?.*)?$/, (route) =>
     json(route, {
       messages: empty
         ? []

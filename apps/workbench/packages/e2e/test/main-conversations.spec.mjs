@@ -661,6 +661,31 @@ test('only the original loop handles a local approval and asking a loop never sp
   await allow.click();
   await settle(first, child.id, 'idle');
   await page.getByTestId('wb-pill-approvals').waitFor({state: 'detached'});
+  const add = page.getByRole('button', {name: '添加与模式', exact: true});
+  await add.click();
+  await page.locator('.composer-add[aria-expanded="true"]').waitFor({timeout: 5000});
+  assert.equal(await page.getByText('协作', {exact: true}).count(), 0);
+  await page.getByRole('menuitem', {name: '引用会话或目录'}).click();
+  const refs = page.locator('.reference-picker');
+  await refs.getByRole('tab', {name: /会话/}).waitFor();
+  assert.equal(await refs.getByRole('tab', {name: /目录/}).count(), 1);
+  assert.equal(await refs.getByRole('tab', {name: /协作对象/}).count(), 0);
+  await page.keyboard.press('Escape');
+  await refs.waitFor({state: 'detached'});
+  const input = page.locator('.composer textarea');
+  await input.fill('@');
+  assert.equal(await input.inputValue(), '@');
+  assert.equal(await page.locator('.coord-mention-menu, .reference-picker').count(), 0);
+  await input.fill('');
+  for (const [path, body] of [
+    ['coordination', {}],
+    ['turns', {text: 'check', queue: true, mentions: [{kind: 'agent', id: 'claude', task: 'verify'}]}],
+  ]) {
+    const response = await api(daemon, '/api/threads/' + first.threadId + '/' + path,
+      {method: 'POST', body: JSON.stringify(body)});
+    assert.equal(response.status, 409);
+    assert.match((await response.json()).error, /目标管家/);
+  }
   await send(page, '请帮我派一个子 Agent 做接口时延巡检');
   await page.getByText('已收到：请帮我派一个子 Agent 做接口时延巡检').waitFor({timeout: 10_000});
   assert.deepEqual((await tasks(first)).map(t => t.id), [child.id]);
@@ -737,4 +762,61 @@ test('the Goal owns acceptance, an editable multi-recipient handoff and the resu
   assert.deepEqual(writes, []);
   assert.deepEqual(await tasks(first), []);
   assert.deepEqual(await tasks(other), []);
+});
+
+test('a single loop message becomes an unsent quote for the same Goal, with registered member completion and a return to its source', async () => {
+  const first = await launch('检查排版');
+  const goal = fakeCore.state.goals.get(first.goalId);
+  goal.members = ['layout', 'review'];
+  const prior = fakeCore.state.stewardTurns.length;
+  await openLoop(page, first);
+  const observation = '移动端按钮换行，请 @review 留意。';
+  await send(page, observation);
+  await page.getByText('已收到：' + observation).waitFor({timeout: 10_000});
+  const quoteMessage = async () => {
+    await page.locator('.row.message-actions').last().getByRole('button', {name: '更多消息操作'}).click();
+    await page.getByRole('menuitem', {name: '交给目标管家'}).click({timeout: 8_000});
+  };
+  await quoteMessage();
+  const draft = page.locator('.steward-composer textarea');
+  await draft.waitFor();
+  const quote = await draft.inputValue();
+  assert.ok(quote.includes('> 已收到：' + observation), quote);
+  assert.ok(quote.split('\n').filter(Boolean).every(line => line.startsWith('>')));
+  assert.equal(await page.locator('.goal-steward-members [aria-pressed=true]').count(), 0);
+  assert.deepEqual(fakeCore.state.stewardOpens.at(-1), {context_kind: 'goal', goal_id: first.goalId});
+  assert.ok(!page.url().includes(encodeURIComponent(observation)));
+  await draft.fill(quote + '请核对 @la');
+  await page.locator('.goal-steward-members button').filter({hasText: 'layout'}).waitFor();
+  assert.equal(await page.locator('.goal-steward-members button').count(), 1);
+  await draft.press('Enter');
+  assert.equal(await draft.inputValue(), quote + '请核对 @layout ');
+  await page.getByRole('button', {name: 'review', exact: true}).click();
+  assert.equal(await draft.inputValue(), quote + '请核对 @layout @review ');
+  assert.equal(fakeCore.state.stewardTurns.length, prior);
+  assert.deepEqual(await tasks(first), []);
+  // A newer sibling must not capture the return action.
+  const sibling = await request('/api/loopx/launch/join', {
+    goalId: first.goalId, agent: 'claude', cwd: daemon.workdir, permission: 'read_only', text: '另一条检查',
+  });
+  assert.notEqual(sibling.threadId, first.threadId);
+  const back = page.getByTestId('back-to-main-conversation');
+  await back.filter({hasText: '检查排版'}).click();
+  await page.getByText('已收到：' + observation).waitFor({timeout: 8_000});
+  await quoteMessage();
+  await draft.waitFor();
+  assert.equal(await draft.inputValue(), quote);
+  const desktop = page.viewportSize();
+  await page.setViewportSize({width: 390, height: 844});
+  const compactBack = page.locator('.topbar').getByRole('button', {name: /返回.*检查排版/});
+  await compactBack.waitFor();
+  assert.equal(await back.count(), 0);
+  await compactBack.click();
+  await page.getByText('已收到：' + observation).waitFor({timeout: 8_000});
+  await page.setViewportSize(desktop);
+  await quoteMessage();
+  await page.reload();
+  await draft.waitFor();
+  assert.equal(await draft.inputValue(), '');
+  assert.equal(fakeCore.state.stewardTurns.length, prior);
 });
