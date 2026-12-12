@@ -15,6 +15,7 @@ from .steward_followup_reconcile import (
     has_steward_delivery_output,
 )
 from .steward_monitor_turns import (
+    ADVANCEMENT_ADMISSION_RETRY_SUFFIX,
     ADVANCEMENT_PRECOMMIT_RETRY_COOLDOWN_SECONDS,
     ADVANCEMENT_PRECOMMIT_RETRY_SUFFIX,
 )
@@ -28,25 +29,41 @@ def retry_candidate(
 ) -> tuple[str | None, Mapping[str, Any]]:
     """Use the same stable suffix across polls and restarts, including after a successful retry."""
     native = (prior.get("response") or {}).get("native_loopx") or {}
-    if (prior.get("status") != "completed" or native.get("ok") is not False
+    preparing = prior.get("status") == "failed" and prior.get("error_code") == "model_auth_unavailable"
+    if not preparing and (prior.get("status") != "completed" or native.get("ok") is not False
             or not (native.get("error_code") == LOCK_ACQUIRE_TIMEOUT_ERROR_CODE
                     or native.get("result_kind") == "host_failure")):
         return None, prior
-    if operation.endswith(ADVANCEMENT_PRECOMMIT_RETRY_SUFFIX):
+    if operation.endswith((ADVANCEMENT_PRECOMMIT_RETRY_SUFFIX, ADVANCEMENT_ADMISSION_RETRY_SUFFIX)):
         return None, prior
-    retry = operation + ADVANCEMENT_PRECOMMIT_RETRY_SUFFIX
-    existing = store.turn_for_client(actor["session_id"], "managed." + retry)
-    if existing is not None:
+    # Preparing the adapter can fail before the worker starts. Keep this
+    # separate from the single native attempt, including across a restart.
+    suffixes = [ADVANCEMENT_ADMISSION_RETRY_SUFFIX]
+    if not preparing:
+        suffixes.insert(0, ADVANCEMENT_PRECOMMIT_RETRY_SUFFIX)
+    attempts = [(operation, prior)]
+    for suffix in suffixes:
+        operation, previous = attempts[-1]
+        retry = operation + suffix
+        existing = store.turn_for_client(actor["session_id"], "managed." + retry)
+        if existing is None:
+            if recover and len(retry) <= 100 and all(recover(key, turn) for key, turn in attempts):
+                return retry, previous
+            return None, previous
         expected = {**prior["loopx_request"], "turn_instance_id": "managed-session." + retry}
         if (existing.get("session_id") != actor["session_id"] or existing.get("origin") != "native_loopx"
                 or existing.get("client_turn_id") != "managed." + retry or existing.get("loopx_request") != expected):
             raise ValueError("the prior managed retry has a different original request")
+        if (suffix == ADVANCEMENT_PRECOMMIT_RETRY_SUFFIX and existing.get("status") == "failed"
+                and existing.get("error_code") == "model_auth_unavailable"):
+            attempts.append((retry, existing))
+            continue
         if existing.get("status") in {"failed", "interrupted"} or (
                 existing.get("status") == "completed"
                 and ((existing.get("response") or {}).get("native_loopx") or {}).get("ok") is not True):
             raise ValueError("the managed attempt exhausted its single pre-commit retry")
         return None, existing
-    return (retry if recover and len(retry) <= 100 and recover(operation, prior) else None), prior
+    return None, prior
 
 
 def recovery_probe(
@@ -72,9 +89,14 @@ def recovery_probe(
             return False
         events = service.store.events_after(sid, prior["turn_id"], None)
         kinds = [e.get("kind") for e in events]
-        native = prior["response"]["native_loopx"]
+        preparing = prior.get("status") == "failed"
+        native = (prior.get("response") or {}).get("native_loopx") or {}
         # A missing/extra event or any upstream start leaves the original attempt in place.
-        if (kinds != ["turn.queued", "agent.phase", "manager.context", "native_loopx.result", "turn.completed"]
+        if preparing:
+            if (prior.get("response") is not None or kinds != ["turn.queued", "turn.failed"]
+                    or events[-1]["payload"].get("error_code") != prior.get("error_code")):
+                return False
+        elif (kinds != ["turn.queued", "agent.phase", "manager.context", "native_loopx.result", "turn.completed"]
                 or events[1]["payload"].get("phase") != "manager_context" or events[-2]["payload"] != native):
             return False
         _, root = native_goal_source(service.controller, actor["goal_id"])
@@ -98,9 +120,10 @@ def recovery_probe(
         # Omit raw prompts, hook dispatches, message bodies and provider diagnostics.
         observed = {key: prior.get(key) for key in (
             "session_id", "client_turn_id", "origin", "loopx_execution", "status", "loopx_request",
-            "delta_count", "upstream_turn_id", "error_code", "error",
+            "delta_count", "upstream_turn_id", "started_at", "first_event_at", "error_code",
         )}
-        observed["response"] = {"native_loopx": {k: native[k] for k in (
+        observed["has_error"] = prior.get("error") is not None
+        observed["response"] = None if preparing else {"native_loopx": {k: native[k] for k in (
             "ok", "schema_version", "mode", "status", "result_kind", "replayed", "effects", "effects_scope",
             "error_code", "agent_selection", "receipt", "resume_turn_key", "quota_slot_spend_count",
         ) if k in native}}

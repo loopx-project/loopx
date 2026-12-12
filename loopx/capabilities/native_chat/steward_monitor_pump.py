@@ -673,6 +673,12 @@ def _process_managed_session(
             if continuation_status(controller, session)["state"] == "eligible":
                 record_check(controller, session_id, "no_new_work")
         except (OSError, ValueError, KeyError, TypeError, RuntimeError) as exc:
+            from ...hosts.errors import CodexChatAgentError
+
+            if isinstance(exc, CodexChatAgentError) and exc.error_code == "model_auth_unavailable":
+                # A restored account observer is rechecked on the normal idle interval.
+                record_check(controller, session_id, "waiting", reason=exc.error_code)
+                return
             if continuation_status(controller, session)["state"] != "workspace_required":
                 record_check(controller, session_id, "admission_failed")
             wctx.fail(goal_fail_key, "The original employee could not continue its Goal", exc, stage="managed_continuation")

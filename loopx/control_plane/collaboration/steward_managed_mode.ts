@@ -504,16 +504,23 @@ function retryBeforeStart(session: JsonObject, request: JsonObject, basis: JsonO
   if (session.continue_goal !== true || request.work_kind !== "native_turn" || request.host !== "codex-app-server"
       || request.creation_request !== undefined || !instance.startsWith("managed-session.")
       || !prior || prior.session_id !== session.session_id || prior.client_turn_id !== "managed." + operation
-      || prior.origin !== "native_loopx" || prior.loopx_execution !== true || prior.status !== "completed"
-      || prior.delta_count !== 0 || prior.upstream_turn_id != null || prior.error_code != null || prior.error != null
-      || !isDeepStrictEqual(prior.loopx_request, request) || basis.cooled !== true || basis.before_start !== true
+      || prior.origin !== "native_loopx" || prior.loopx_execution !== true
+      || prior.delta_count !== 0 || prior.upstream_turn_id != null
+      || !isDeepStrictEqual(prior.loopx_request, request) || basis.cooled !== true || basis.before_start !== true) return false;
+  if (basis.obligation != null) {
+    if (typeof basis.obligation !== "string" || !basis.obligation || request.todo_id != null) return false;
+    const replan = "replan." + createHash("sha256").update(basis.obligation).digest("hex").slice(0, 40);
+    if (operation !== replan && !(prior.status === "failed" && operation === replan + ".precommit-retry")) return false;
+  }
+  if (prior.status === "failed") {
+    return prior.error_code === "model_auth_unavailable" && prior.started_at === null && prior.first_event_at === null
+      && prior.response === null && prior.upstream_turn_id === null && basis.journal === "absent"
+      && !operation.endsWith(".admission-retry");
+  }
+  if (prior.status !== "completed" || prior.error_code != null || prior.has_error === true
       || !result || result.schema_version !== "loopx_turn_execution_v0" || result.mode !== "run_once"
       || result.ok !== false || result.replayed === true || !effects || effects.state_written !== false
       || effects.quota_spent !== false || effects.scheduler_acknowledged !== false) return false;
-  if (basis.obligation != null) {
-    if (typeof basis.obligation !== "string" || !basis.obligation || request.todo_id != null
-        || operation !== "replan." + createHash("sha256").update(basis.obligation).digest("hex").slice(0, 40)) return false;
-  }
   if (result.error_code === "lock_acquire_timeout") {
     const selection = jsonObject(result.agent_selection);
     return result.effects_scope === "current_invocation" && effects.host_invoked === false
