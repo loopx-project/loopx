@@ -159,8 +159,12 @@ def read_role_task_validation(
 def bind_role_task_validation(
     args: argparse.Namespace, *, registry_path: Path, runtime_root: Path, todo_id: str | None,
 ) -> None:
-    if args.host != "codex-cli" or args.codex_controller_worker_preview is None or not todo_id:
-        raise ValueError("--validation-from-task requires an exact Todo and scoped Codex role workspace")
+    is_codex_role = args.host == "codex-cli" and args.codex_controller_worker_preview is not None
+    is_oar_managed = args.host == "oar" and bool(getattr(args, "oar_runtime", None))
+    if (not is_codex_role and not is_oar_managed) or not todo_id:
+        raise ValueError(
+            "--validation-from-task requires an exact Todo and scoped Codex role workspace or OAR runtime"
+        )
     try:
         plan = read_role_task_validation(args, registry_path=registry_path, runtime_root=runtime_root, todo_id=todo_id)
     except CodexRoleValidationIncompatible as exc:
