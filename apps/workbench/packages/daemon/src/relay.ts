@@ -303,7 +303,13 @@ export class RelayLink {
       this.code = 'relay_lost';
       this.error = 'the machine closed its connection';
     }
-    for (const [id, task] of this.tasks) if (!task.claimed) this.drop(id, new HttpError(502, 'this machine is not connected', { code: 'host_offline' }));
+    // A pushed read may have been claimed just before the socket disappeared.
+    // Release the waiting dispatcher on disconnect, without retrying an uncertain write.
+    for (const [id, task] of this.tasks) {
+      if (!task.claimed || (task.spec.kind === 'http' && task.spec.method === 'GET')) {
+        this.drop(id, new HttpError(502, 'this machine is not connected', { code: 'host_offline' }));
+      }
+    }
   }
 
   private enqueue(task: Omit<Task, 'claimed' | 'timer'>): void {

@@ -155,7 +155,7 @@ test('adapters that can start a login expose a command in their own environment'
   assert.match(registry.adapters.get('codex')!.loginCommand!(), /login --device-auth/);
   assert.match(registry.adapters.get('traex')!.loginCommand!(), /login --sso-device/);
   assert.match(registry.adapters.get('zcode')!.loginCommand!(), /login --no-browser/);
-  assert.equal(registry.adapters.get('pi')!.loginCommand, undefined);
+  assert.match(registry.adapters.get('pi')!.loginCommand!(), /PI_CODING_AGENT_DIR=.*\.pi\/agent' 'pi'$/);
   assert.equal(registry.adapters.get('agy')!.loginCommand, undefined);
 });
 

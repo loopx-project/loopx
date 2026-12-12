@@ -519,7 +519,7 @@ test('S4 promoteTaskToGoal enforces fence-before-Core, fail-closed rollback, 30s
     const badPermRes = await fetch(`http://127.0.0.1:${httpPort}/api/steward/tasks/${encodeURIComponent(task2.id)}/promote-goal`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ mode: 'create', permission: 'full_access' }),
+      body: JSON.stringify({ mode: 'create', permission: 'unknown_permission' }),
     });
     assert.equal(badPermRes.status, 400);
 
