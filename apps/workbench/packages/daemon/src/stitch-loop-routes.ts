@@ -18,7 +18,7 @@ import {
 } from './product-loops.js';
 import { createStitchToolBridge } from './stitch-tool-bridge.js';
 
-export type GoalDetailLoader = (goalId: string) => Promise<unknown> | unknown;
+export type GoalDetailLoader = (goalId: string, stage?: GoalSurfaceStage) => Promise<unknown> | unknown;
 
 export interface StitchLoopRouterDeps {
   loops?: ProductLoopsService;
@@ -155,9 +155,10 @@ export function createStitchLoopRouter(deps: StitchLoopRouterDeps) {
     deps.loops?.setReactiveHook(goalId => generator.maybeGenerateReactive(goalId, deps.activeStreamClients, loadGoalDetail));
   }
 
-  async function loadGoalDetail(goalId: string): Promise<unknown> {
+  async function loadGoalDetail(goalId: string, stage?: GoalSurfaceStage): Promise<unknown> {
     if (!deps.goalDetailLoader) return undefined;
-    const cached = detailCache.get(goalId);
+    // Review must see the latest tree revision and owner gate, including loss of Core access.
+    const cached = stage === 'review' ? undefined : detailCache.get(goalId);
     if (cached && Date.now() - cached.at < 5_000) return cached.value;
     try {
       const timeout = deps.goalDetailTimeoutMs ?? 2_500;
@@ -165,7 +166,7 @@ export function createStitchLoopRouter(deps: StitchLoopRouterDeps) {
         Promise.resolve().then(() => deps.goalDetailLoader!(goalId)),
         new Promise<undefined>(resolve => setTimeout(() => resolve(undefined), timeout).unref?.()),
       ]);
-      if (detail !== undefined) {
+      if (stage !== 'review' && detail !== undefined) {
         if (detailCache.size >= 200) detailCache.delete(detailCache.keys().next().value ?? '');
         detailCache.set(goalId, { at: Date.now(), value: detail });
       }
@@ -182,7 +183,7 @@ export function createStitchLoopRouter(deps: StitchLoopRouterDeps) {
     requestedStage?: GoalSurfaceStage | null,
     toast?: string,
   ): Promise<GoalSurfaceEnvelope> {
-    const detail = await loadGoalDetail(goalId);
+    const detail = await loadGoalDetail(goalId, requestedStage ?? loops.currentSurfaceStage(goalId));
     const loop = loops.latestLoopForGoal(goalId);
     const stage = requestedStage ?? loops.currentSurfaceStage(goalId, loop);
     const dataModel = loops.buildGoalSurfaceDataModel(goalId, detail, stage);

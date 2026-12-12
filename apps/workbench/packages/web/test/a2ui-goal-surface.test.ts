@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import * as React from 'react';
 import { act, create, type ReactTestRenderer, type ReactTestRendererJSON, type ReactTestRendererNode } from 'react-test-renderer';
+import { projectSurfaceTrees } from '../../daemon/src/a2ui-verify-tree';
 import { Api, ApiError } from '../src/api';
 import type { ReactTestInstance } from 'react-test-renderer';
 import {
@@ -461,7 +462,7 @@ test('every refusal and every catalog entry has words in every language', () => 
         assert.ok(words.trim().length > 0, `${locale} ${code}`);
         if (detail) assert.ok(words.includes(detail), `${locale} ${code}: "${words}" names "${detail}"`);
       }
-      assert.equal(CATALOG_SPEC.length, 15);
+      assert.equal(CATALOG_SPEC.length, 17);
       for (const entry of CATALOG_SPEC) {
         assert.ok(catalogDescription(entry.type).trim().length > 0, `${locale} ${entry.type}`);
         assert.ok(catalogRoleLabel(entry.role).trim().length > 0, `${locale} ${entry.role}`);
@@ -1479,4 +1480,101 @@ test('a later reset supersedes an in-flight generation and a mismatched preview 
   await act(async () => renderer.root.findByProps({ 'data-testid': 'goal-surface-stage-watch' }).props.onClick());
   assert.ok(buttonSaying(renderer, t('common.retry')));
   assert.equal(renderer.root.findAllByProps({ 'data-testid': 'goal-surface-regenerate' }).length, 0);
+});
+
+const treeLayout = spec([
+  { id: 'root', type: 'Stack', children: ['tree', 'packs'] },
+  { id: 'tree', type: 'AcceptanceTreeCard', tree: { $bind: '/acceptanceTree' }, compact: true },
+  { id: 'packs', type: 'VerifyTreeExplorer', mounted: { $bind: '/mountedVerifyTree' } },
+]);
+
+function reviewTrees() {
+  const trees = projectSurfaceTrees('g', {
+    goal_acceptance_contract: { acceptance_tree: {
+      schema_version: 'loopx_goal_acceptance_tree_v0', revision: 7,
+      capability_profile: { paired_abba_active: true },
+      gates: [
+        ...Array.from({ length: 6 }, (_, i) => ({ id: 'check' + i, verdict: 'passed' })),
+        { id: 'recall', title: 'Recall below target', verdict: 'failed', check_argv: ['verify'] },
+      ],
+      metrics: [{ id: 'latency', title: 'Latency', unit: 'ms', ratchet: { baseline_value: 12, best_value: 8 },
+        history: [
+          { value: 12, status: 'promoted' }, { value: 8, status: 'promoted' },
+          { value: 3, status: 'diagnostic_only', failing_gate_ids: ['recall'] },
+        ] }],
+      pending_owner_gate: { gate_id: 'owner', reason: 'Review threshold' },
+    } },
+    mounted_verify_tree: { schema_version: 'mounted_verify_tree_explorer_v0',
+      public_pack: { pack_id: 'public-checks', suites: [{ id: 'baseline', domain: 'logic' }] },
+      external_packs: [{ pack_id: 'extra', tiers: ['L2'], bound_gate_id: 'recall', bound_gate_verdict: 'failed',
+        suites: [{ id: 'coverage', domain: 'retrieval', path: 'cases/coverage', sha256_verified: true }] },
+        { pack_id: 'other' }], unbound_external_pack_ids: ['other'] },
+  });
+  return JSON.parse(JSON.stringify({ ...stageEnvelope('g', 'review', treeLayout).dataModel, ...trees }));
+}
+
+test('tree components reject forged bindings, write controls and malformed readbacks', () => {
+  assert.deepEqual(validateA2UISurface(treeLayout), []);
+  for (const [index, fields] of [
+    [1, { tree: { $bind: '/mountedVerifyTree' } }], [1, { compact: 'false' }], [1, { props: { writable: true } }],
+    [1, { tree: { revision: 5 } }], [1, { onResolveOwnerGate: 'approve' }], [1, { props: { onRunTree: 'run-tree' } }],
+    [2, { mounted: { $bind: '/mountedVerifyTree/externalPacks' } }], [2, { compact: false }],
+    [2, { onBindMountedPacks: true }], [2, { actions: [{ actionId: 'advance_stage' }] }],
+  ] as const) {
+    const components = treeLayout.components.map((c, i) => index === i ? { ...c, ...fields } : c);
+    assert.ok(codes({ ...treeLayout, components }).includes('field_shape'));
+  }
+  for (const actionId of ['resolve-tree-gate', 'bind-mounted-packs', 'run-tree']) {
+    assert.ok(codes({ ...treeLayout, components: [{ id: 'root', type: 'ActionBar', actions: [{ actionId }] }] }).includes('action_not_allowed'));
+  }
+  const data = reviewTrees();
+  assert.deepEqual(validateGoalSurfaceDataModel(data), []);
+  const { acceptanceTree, mountedVerifyTree } = data;
+  for (const patch of [
+    { acceptanceTree: { ...acceptanceTree, gates: Array(65).fill(acceptanceTree.gates[0]) } },
+    { acceptanceTree: { ...acceptanceTree, metrics: [{ ...acceptanceTree.metrics[0], history: [null] }] } },
+    { mountedVerifyTree: { ...mountedVerifyTree, externalPacks: Array(17).fill(mountedVerifyTree.externalPacks[0]) } },
+    { mountedVerifyTree: { ...mountedVerifyTree, publicPack: { ...mountedVerifyTree.publicPack, repository: '/private/repo' } } },
+  ]) assert.ok(validateGoalSurfaceDataModel({ ...data, ...patch }).length);
+});
+
+test('a ready event replaces the review layout with native ratchet and pack widgets without write authority', async context => {
+  context.after(unmountAll);
+  const api = new Api('');
+  let next: unknown = stageEnvelope('g', 'review', stageSpec('old', 'Old layout'));
+  context.mock.method(api, 'listStitchLoops', async () => []);
+  context.mock.method(api, 'getGoalSurface', async () => next);
+  context.mock.method(api, 'getGoalDetail', async () => detail({ goalId: 'g' }));
+  const element = (revision?: number) => React.createElement(GoalSurfaceRenderer, {
+    api, goalId: 'g', onClassic() {},
+    surfaceEvent: revision ? { goalId: 'g', stage: 'review', revision, status: 'ready', source: 'agent_override' } : undefined,
+  });
+  const renderer = await render(element());
+  await settle();
+  assert.match(says(renderer.root), /Old layout/);
+  next = { ...stageEnvelope('g', 'review', treeLayout), revision: 2, stateHash: 'new', overrideStateHash: 'old', dataModel: reviewTrees() };
+  await act(async () => renderer.update(element(2)));
+  await settle();
+  const root = renderer.root;
+  const card = root.findByProps({ 'data-testid': 'acceptance-tree-card' });
+  assert.match(card.props.className, /is-compact/);
+  assert.match(card.findByProps({ className: 'curve-ratchet' }).props.d, /^M .* H .* V /);
+  assert.equal(card.findAllByType('circle').length, 3);
+  assert.equal(card.findByProps({ 'data-testid': 'acceptance-tree-gates' }).findAllByType('li').length, 4);
+  assert.ok(says(card).includes(t('loopx.accept.tree.badgeAbba')));
+  assert.ok(says(card).includes(t('loopx.accept.tree.m1Voided', 1)));
+  assert.match(says(card), /Review threshold/);
+  assert.match(says(card), /Recall below target/);
+  const explorer = root.findByProps({ 'data-testid': 'unified-verify-tree-explorer' });
+  assert.match(says(explorer), /public-checks.*logic.*baseline/);
+  assert.match(says(explorer), /extra.*retrieval.*coverage/);
+  assert.equal(root.findByProps({ className: 'gs-canvas' }).findAllByType('button').length, 0);
+  assert.ok(says(root).includes(t('a2ui.source.stale')));
+  assert.doesNotMatch(says(root), /Old layout/);
+  next = stageEnvelope('g', 'review', treeLayout);
+  await act(async () => renderer.update(element(3)));
+  await settle();
+  assert.ok(says(root).includes(t('a2ui.acceptance.unavailable')));
+  assert.ok(says(root).includes(t('a2ui.verify.unavailable')));
+  assert.doesNotMatch(says(root), /Review threshold|public-checks/);
 });

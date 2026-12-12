@@ -24,6 +24,7 @@ import {
   type ReflectionVerdictKind,
   type TelemetryFreshness,
 } from './a2ui-goal-surface.js';
+import { projectSurfaceTrees } from './a2ui-verify-tree.js';
 import { HttpError } from './errors.js';
 import type { GoalSurfaceGenerator } from './goal-surface-generator.js';
 import type { StoredEvent } from './events.js';
@@ -1985,6 +1986,7 @@ export class ProductLoopsService {
       hypotheses,
       ...(table ? { table } : {}),
       memory,
+      ...projectSurfaceTrees(goalId, detail),
       loop: loop ? {
         id: loop.id,
         template: loop.template,

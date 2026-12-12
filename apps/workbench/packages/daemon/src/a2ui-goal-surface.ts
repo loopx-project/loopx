@@ -1,6 +1,10 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import {
+  validTreeComponent, type GoalSurfaceAcceptanceTree, type GoalSurfaceMountedVerifyTree,
+} from './a2ui-verify-tree.js';
+export type { GoalSurfaceAcceptanceTree, GoalSurfaceMountedVerifyTree } from './a2ui-verify-tree.js';
 
 export const A2UI_VERSION = 'a2ui/0.9' as const;
 export const A2UI_CATALOG_ID = 'loopx-workbench-v0' as const;
@@ -23,6 +27,8 @@ export const A2UI_COMPONENT_TYPES = [
   'DataTable',
   'HypothesisTree',
   'MemoryList',
+  'AcceptanceTreeCard',
+  'VerifyTreeExplorer',
   'ActionBar',
 ] as const;
 
@@ -213,6 +219,8 @@ export interface GoalSurfaceDataModel {
   table?: GoalTable;
   memory: GoalMemory[];
   loop: GoalLoopRef | null;
+  readonly acceptanceTree?: GoalSurfaceAcceptanceTree | null;
+  readonly mountedVerifyTree?: GoalSurfaceMountedVerifyTree | null;
 }
 
 /** Bound readings and timestamps can change without requiring a different layout. */
@@ -221,6 +229,10 @@ export function computeSurfaceStateHash(stage: GoalSurfaceStage, data: GoalSurfa
   for (const item of data.evidence) severity[item.severity]++;
   return createHash('sha256').update(JSON.stringify({
     stage, kind: data.goal.kind, phase: data.loop?.cycleStage, state: data.loop?.state,
+    treeRevision: data.acceptanceTree?.revision,
+    ownerGate: data.acceptanceTree?.pendingOwnerGate?.gateId,
+    milestone: data.acceptanceTree?.milestoneStatus,
+    externalPacks: data.mountedVerifyTree?.totalExternalPacks,
     severity, solutions: data.solutions.length, selected: data.selectedSolutionId,
     secondary: !!data.secondaryMetric, watch: !!data.metric.watch,
     visual: !!data.visual, pr: !!data.pr, table: !!data.table,
@@ -418,6 +430,7 @@ export function validateA2UISurface(spec: unknown): A2UIValidationResult {
       }
     }
 
+    if (!validTreeComponent(component)) fail(`Component "${component.id}" requires a read-only tree binding`);
     const richField = component.type === 'VisualBeforeAfter' ? 'data'
       : component.type === 'DiffPreview' ? 'pr'
         : component.type === 'DataTable' ? 'table'
@@ -678,6 +691,13 @@ export function synthesizeGoalSurface(
     subtitle: bind('/goal/sinceDelta'),
   }));
   rootChildren.push('banner');
+
+  if (stage === 'review' && dataModel.acceptanceTree) {
+    rootChildren.push(add(component('acceptance', 'AcceptanceTreeCard', { tree: bind('/acceptanceTree') })));
+  }
+  if (stage === 'review' && dataModel.mountedVerifyTree) {
+    rootChildren.push(add(component('verify', 'VerifyTreeExplorer', { mounted: bind('/mountedVerifyTree') })));
+  }
 
   const metricValuePointer = stage === 'watch' && showAfter ? '/metric/after' : '/metric/current';
   const metricDeltaPointer = stage === 'watch' && showAfter ? '/metric/afterDelta' : '/metric/delta';
