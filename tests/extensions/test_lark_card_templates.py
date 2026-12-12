@@ -239,7 +239,7 @@ def test_milestone_progress_digest_accepts_numeric_zero_and_rejects_empty_or_boo
     assert "已合入 PR**：`1`" in text
     assert "待修复红灯**：`0`" in text
 
-    for invalid_value in (None, "", "   ", True, False, float("nan"), float("inf")):
+    for invalid_value in (None, "", "   ", True, False, float("nan"), float("inf"), [1, 2], {"remaining": 0}):
         with pytest.raises(ValueError):
             render_preset_card_template(
                 "milestone_progress_digest",
@@ -250,3 +250,48 @@ def test_milestone_progress_digest_accepts_numeric_zero_and_rejects_empty_or_boo
                     "completed": ["完成。"],
                 },
             )
+
+
+def test_milestone_progress_digest_cli_rejects_malformed_metrics_and_container_values() -> None:
+    """CLI must exit non-zero on dict metrics or container values, while accepting valid list with numeric 0."""
+    import subprocess
+    import sys
+
+    def _run_render(payload: dict) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "loopx.cli",
+                "--format",
+                "json",
+                "lark-inbox",
+                "card-templates",
+                "render",
+                "--template",
+                "milestone_progress_digest",
+                "--payload-json",
+                json.dumps(payload, ensure_ascii=False),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    valid = _run_render({
+        "title": "Gate",
+        "summary": "Progress",
+        "metrics": [{"label": "remaining", "value": 0}],
+    })
+    assert valid.returncode == 0, valid.stderr
+    assert "remaining**：`0`" in valid.stdout
+
+    for bad_payload in (
+        {"title": "Gate", "summary": "Progress", "metrics": {"remaining": 0}},
+        {"title": "Gate", "summary": "Progress", "metrics": "remaining=0"},
+        {"title": "Gate", "summary": "Progress", "metrics": [{"label": "remaining", "value": [0]}]},
+        {"title": "Gate", "summary": "Progress", "metrics": [{"label": "remaining", "value": {"n": 0}}]},
+        {"title": "Gate", "summary": "Progress", "completed": {"item": "done"}},
+    ):
+        rejected = _run_render(bad_payload)
+        assert rejected.returncode != 0, f"expected non-zero for {bad_payload}, got stdout={rejected.stdout}"

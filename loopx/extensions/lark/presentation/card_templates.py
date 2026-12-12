@@ -158,16 +158,15 @@ def _require_non_empty_str(payload: Mapping[str, Any], key: str, *, context: str
 
 def _require_non_empty_scalar(payload: Mapping[str, Any], key: str, *, context: str = "payload") -> str:
     raw = payload.get(key)
-    if isinstance(raw, bool) or raw is None:
-        raise ValueError(f"{context}.{key} is required and must be a non-empty string or finite number")
-    if isinstance(raw, (int, float)):
+    if isinstance(raw, (int, float)) and not isinstance(raw, bool):
         if not math.isfinite(raw):
             raise ValueError(f"{context}.{key} must be a finite number")
         return str(raw)
-    value = str(raw).strip()
-    if not value:
-        raise ValueError(f"{context}.{key} is required and must be a non-empty string or finite number")
-    return value
+    if isinstance(raw, str):
+        value = raw.strip()
+        if value:
+            return value
+    raise ValueError(f"{context}.{key} is required and must be a non-empty string or finite number")
 
 
 def _resolve_header_template(payload: Mapping[str, Any], default: str) -> str:
@@ -415,7 +414,10 @@ def _render_milestone_progress_digest(payload: Mapping[str, Any]) -> dict[str, A
     elements: list[dict[str, Any]] = [_md_div(lead)]
 
     metrics = payload.get("metrics")
-    if isinstance(metrics, Sequence) and not isinstance(metrics, (str, bytes)) and metrics:
+    if metrics is not None and (not isinstance(metrics, Sequence) or isinstance(metrics, (str, bytes))):
+        raise ValueError("payload.metrics must be a list of metric mappings")
+    has_rendered_metrics = False
+    if metrics:
         metric_lines = ["**核心指标快照**"]
         for idx, metric in enumerate(metrics):
             if not isinstance(metric, Mapping):
@@ -429,8 +431,10 @@ def _render_milestone_progress_digest(payload: Mapping[str, Any]) -> dict[str, A
             ]
             suffix = f"（{' · '.join(extras)}）" if extras else ""
             metric_lines.append(f"- **{sanitize_lark_md_text(m_label)}**：`{_sanitize_badge(m_value)}`{suffix}")
-        elements.append({"tag": "hr"})
-        elements.append(_md_div("\n".join(metric_lines)))
+        if len(metric_lines) > 1:
+            has_rendered_metrics = True
+            elements.append({"tag": "hr"})
+            elements.append(_md_div("\n".join(metric_lines)))
 
     sections = (
         ("completed", "已完成交付"),
@@ -440,7 +444,11 @@ def _render_milestone_progress_digest(payload: Mapping[str, Any]) -> dict[str, A
     has_any_section = False
     for key, heading in sections:
         entries = payload.get(key)
-        if not isinstance(entries, Sequence) or isinstance(entries, (str, bytes)) or not entries:
+        if entries is None:
+            continue
+        if not isinstance(entries, Sequence) or isinstance(entries, (str, bytes)):
+            raise ValueError(f"payload.{key} must be a list")
+        if not entries:
             continue
         lines = [f"**{heading}**"]
         for entry in entries:
@@ -461,7 +469,7 @@ def _render_milestone_progress_digest(payload: Mapping[str, Any]) -> dict[str, A
             elements.append({"tag": "hr"})
             elements.append(_md_div("\n".join(lines)))
 
-    if not has_any_section and not metrics:
+    if not has_any_section and not has_rendered_metrics:
         raise ValueError(
             "milestone_progress_digest requires at least one of 'metrics', 'completed', 'in_progress', or 'blockers'"
         )
