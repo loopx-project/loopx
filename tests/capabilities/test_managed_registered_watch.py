@@ -22,7 +22,10 @@ from tests.test_native_steward_turn_host import cli
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
-def test_watch_uses_one_read_only_turn_and_preserves_the_owner_interval(steward, tmp_path, monkeypatch, provider):
+@pytest.mark.parametrize("lock_timeout", [False, True])
+def test_watch_uses_one_read_only_turn_and_preserves_the_owner_interval(
+    steward, tmp_path, monkeypatch, provider, lock_timeout,
+):
     isolate_sqlite_runtime(tmp_path, monkeypatch)
     store, runtime, _, _, binding, capture, _ = steward
     initial, managed = original(steward)
@@ -55,11 +58,39 @@ def test_watch_uses_one_read_only_turn_and_preserves_the_owner_interval(steward,
     row = next(t for t in StewardMonitor(runtime).todos(actor) if t["todo_id"] == item["todo_id"])
     source = managed_watch.watch_source(row, agent)
     before = capture.read_bytes()
+    if lock_timeout:
+        from loopx.capabilities.native_chat import managed_retry
+        from loopx.capabilities.native_chat.steward_monitor_pump import clear_steward_monitor_check_hints
+        from loopx.cli_commands import turn as turn_cli
+
+        def locked(*args, print_payload, **kwargs):
+            print_payload({
+                "schema_version": "loopx_turn_execution_v0", "mode": "run_once", "ok": False,
+                "error_code": "lock_acquire_timeout", "effects_scope": "current_invocation",
+                "effects": {"host_invoked": False, "state_written": False, "quota_spent": False,
+                            "scheduler_acknowledged": False},
+            })
+            return 1
+
+        # Keep the actual Chat queue, worker, persisted events, decisions and lock recovery.
+        with monkeypatch.context() as patch:
+            patch.setattr(turn_cli, "handle_turn_command", locked)
+            first, = pump_steward_monitors(runtime)
+            failed = finish(runtime, first)
+            assert failed["response"]["native_loopx"]["error_code"] == "lock_acquire_timeout"
+            clear_steward_monitor_check_hints(runtime, sid)
+            assert not pump_steward_monitors(runtime)
+            assert continuation.continuation_status(runtime, store.load_session(sid))["state"] == "admission_failed"
+        clear_steward_monitor_check_hints(runtime, sid)
+        monkeypatch.setattr(managed_retry, "timestamp_age_at_least", lambda *a, **kw: True)
     earliest = datetime.now(timezone.utc) + timedelta(hours=12)
     turns = pump_steward_monitors(runtime)
     assert len(turns) == 1
     result = finish(runtime, turns[0])
     assert result["status"] == "completed", result
+    if lock_timeout:
+        assert result["client_turn_id"] == failed["client_turn_id"] + ".precommit-retry"
+        assert store.load_turn(sid, failed["turn_id"]) == failed
     native = result["response"]["native_loopx"]
     assert result["session_id"] == sid, result["loopx_request"]
     assert "result_kind" in native, (native.keys(), native.get("status"), native.get("reason"), result["response"].get("message"))
