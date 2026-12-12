@@ -3,8 +3,12 @@ import test from "node:test";
 
 import {
   MAX_SUPERVISED_PEER_ALERTS,
+  MAX_SUPERVISOR_OBSERVATION_PEERS,
+  MAX_SUPERVISOR_OBSERVATION_WARNINGS,
+  MAX_SUPERVISOR_PROMPT_LISTED_PEERS,
   PEER_SUPERVISOR_SCHEMA_VERSION,
   SUPERVISED_PEER_ALERTS_SCHEMA_VERSION,
+  SUPERVISOR_OBSERVATION_COMPACTION_SCHEMA_VERSION,
   SUPERVISOR_CONTRACT_SCHEMA_VERSION,
   SUPERVISOR_DECISION_SCHEMA_VERSION,
   SUPERVISOR_OBSERVATION_SCHEMA_VERSION,
@@ -228,4 +232,89 @@ test("projectSupervisedPeerAlerts detects peer failure signals and enforces O(1)
     JSON.stringify(bounded).length < 400,
     `expected O(1) compact payload < 400 bytes, got ${JSON.stringify(bounded).length}`,
   );
+});
+
+test("buildSupervisorObservationPacket and prompt markdown enforce O(1) bounds and prioritize distressed peers at 50 peers", () => {
+  const peers = Array.from({length: 50}, (_, index) => `peer-${String(index).padStart(2, "0")}`);
+  const supervisor = {agent_id: "supervisor-0", supervised_agents: peers};
+  const agents = peers.map((peerId, index) => {
+    if (index === 42) {
+      return {
+        agent_id: peerId,
+        state: "blocked",
+        current_todo: {todo_id: "todo-blocked-42", title: "Unblock critical gate"},
+        stale_claim_hint: "lease expired",
+      };
+    }
+    if (index === 47) {
+      return {
+        agent_id: peerId,
+        state: "failed",
+        current_todo: {todo_id: "todo-failed-47", title: "Recover crashed worker"},
+      };
+    }
+    if (index === 30) {
+      return {
+        agent_id: peerId,
+        state: "executing",
+        current_todo: {todo_id: "todo-active-30", title: "Active delivery"},
+      };
+    }
+    return {agent_id: peerId, state: "ready"};
+  });
+  const evidenceLogs: Record<string, {ok: boolean; ledger_count: number; matched_count: number; truncated: boolean; ledger: Array<Record<string, unknown>>}> = {};
+  for (const peerId of peers) {
+    evidenceLogs[peerId] = {
+      ok: true,
+      ledger_count: 1,
+      matched_count: 1,
+      truncated: false,
+      ledger: [{recorded_at: "2026-12-12T10:00:00Z", summary: `healthy-${peerId}`}],
+    };
+  }
+  evidenceLogs["peer-49"] = {ok: false, ledger_count: 0, matched_count: 0, truncated: false, ledger: []};
+
+  const packet = buildSupervisorObservationPacket(
+    "goal-large-fleet",
+    supervisor,
+    {
+      ok: true,
+      attention_queue: {items: [{goal_id: "goal-large-fleet", status: "active", waiting_on: "none"}]},
+      agent_management_projection: {generated_at: "2026-12-12T10:00:00Z", agents},
+    },
+    evidenceLogs,
+  );
+
+  const visiblePeers = packet.peers as Array<Record<string, unknown>>;
+  assert.equal(visiblePeers.length, MAX_SUPERVISOR_OBSERVATION_PEERS);
+  const visibleIds = visiblePeers.map((row) => row.agent_id);
+  assert.deepEqual(visibleIds.slice(0, 4), ["peer-42", "peer-47", "peer-49", "peer-30"]);
+  const fleet = packet.peer_fleet_summary as Record<string, unknown>;
+  assert.equal(fleet.total_supervised_count, 50);
+  assert.equal(fleet.visible_peer_count, MAX_SUPERVISOR_OBSERVATION_PEERS);
+  assert.equal(fleet.omitted_peer_count, 50 - MAX_SUPERVISOR_OBSERVATION_PEERS);
+  assert.equal(fleet.distressed_peer_count, 3);
+  assert.equal(fleet.truncated, true);
+  const compaction = packet.payload_compaction as Record<string, unknown>;
+  assert.equal(compaction.schema_version, SUPERVISOR_OBSERVATION_COMPACTION_SCHEMA_VERSION);
+  assert.equal(compaction.omitted_peer_count, 42);
+  assert.equal(packet.decision_input_complete, false);
+
+  const serializedBytes = JSON.stringify(packet).length;
+  assert.ok(serializedBytes < 12_000, `expected O(1) supervisor observation packet at 50 peers, got ${serializedBytes} bytes`);
+
+  const renderedObs = renderSupervisorObservationMarkdown(packet);
+  assert.match(renderedObs, /\+42` additional peer\(s\) omitted/);
+
+  const promptPayload = buildSupervisorPrompt("goal-large-fleet", "ACTIVE_GOAL_STATE.md", supervisor);
+  const renderedPrompt = renderSupervisorPromptMarkdown(promptPayload);
+  assert.match(
+    renderedPrompt,
+    new RegExp(`\\(\\+${50 - MAX_SUPERVISOR_PROMPT_LISTED_PEERS} more\\)`),
+  );
+
+  const missingAll = buildSupervisorObservationPacket("goal-large-fleet", supervisor, {ok: true}, {});
+  assert.equal((missingAll.warnings as unknown[]).length, MAX_SUPERVISOR_OBSERVATION_WARNINGS);
+  assert.equal(missingAll.decision_input_complete, false);
+  assert.ok(((missingAll.payload_compaction as Record<string, unknown>).omitted_warning_count as number) > 50);
 });

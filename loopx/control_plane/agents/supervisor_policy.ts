@@ -8,8 +8,29 @@ export const SUPERVISOR_CONTRACT_SCHEMA_VERSION = "peer_supervisor_contract_v0";
 export const SUPERVISOR_DECISION_SCHEMA_VERSION = "supervisor_decision_v0";
 export const SUPERVISOR_OBSERVATION_SCHEMA_VERSION = "supervisor_observation_v0";
 export const SUPERVISED_PEER_ALERTS_SCHEMA_VERSION = "supervised_peer_alerts_v0";
+export const SUPERVISOR_OBSERVATION_COMPACTION_SCHEMA_VERSION =
+  "supervisor_observation_payload_compaction_v0";
 export const MAX_SUPERVISED_PEER_ALERTS = 3;
+export const MAX_SUPERVISOR_OBSERVATION_PEERS = 8;
+export const MAX_SUPERVISOR_OBSERVATION_WARNINGS = 16;
+export const MAX_SUPERVISOR_PROMPT_LISTED_PEERS = 8;
 export const SUPERVISED_PEER_CONSECUTIVE_FAILURE_THRESHOLD = 2;
+
+const DISTRESSED_PEER_STATES = new Set<string>([
+  "blocked",
+  "failed",
+  "stale",
+  "error",
+  "degraded",
+  "unknown",
+]);
+const ACTIVE_PEER_STATES = new Set<string>([
+  "running",
+  "busy",
+  "working",
+  "executing",
+  "active",
+]);
 
 const NEUTRAL_PEER_RUN_CLASSIFICATIONS = new Set<string>([
   "quota_slot_spent",
@@ -332,30 +353,52 @@ export function buildSupervisorObservationPacket(
   if (Object.keys(attention).length === 0) {
     warnings.push(`missing_goal_status:${goalId}`);
   }
-  const peerRows: JsonObject[] = [];
+  interface RankedPeerRow {
+    row: JsonObject;
+    tier: number;
+    index: number;
+    stateKey: string;
+  }
+  const rankedPeers: RankedPeerRow[] = [];
+  const countsByState: Record<string, number> = {};
+  let distressedPeerCount = 0;
   const supervisedAgents = contract.supervised_agents as string[];
-  for (const agentId of supervisedAgents) {
+  for (let index = 0; index < supervisedAgents.length; index += 1) {
+    const agentId = supervisedAgents[index];
     const member = members.get(agentId) ?? {};
     const rawEvidence = evidenceLogs[agentId];
     const evidence = isPlainObject(rawEvidence) ? rawEvidence : {};
     const ledger = Array.isArray(evidence.ledger) ? evidence.ledger : [];
+    let hasPeerWarning = false;
     if (Object.keys(member).length === 0) {
       warnings.push(`missing_agent_status:${agentId}`);
+      hasPeerWarning = true;
     }
     if (evidence.ok !== true) {
       warnings.push(`missing_evidence_log:${agentId}`);
+      hasPeerWarning = true;
     }
     const currentTodo = member.current_todo;
     const firstRow = ledger.length > 0 && isPlainObject(ledger[0]) ? ledger[0] : null;
-    peerRows.push({
+    const stateValue = isPythonTruthy(member.state) ? member.state! : "unknown";
+    const stateKey = pythonStrOrEmpty(stateValue).trim().toLowerCase() || "unknown";
+    countsByState[stateKey] = (countsByState[stateKey] ?? 0) + 1;
+    const staleHint = member.stale_claim_hint ?? null;
+    const isDistressed = hasPeerWarning || staleHint !== null || DISTRESSED_PEER_STATES.has(stateKey);
+    if (isDistressed) {
+      distressedPeerCount += 1;
+    }
+    const isActive = isPlainObject(currentTodo) || ACTIVE_PEER_STATES.has(stateKey);
+    const tier = isDistressed ? 0 : isActive ? 1 : 2;
+    const row: JsonObject = {
       agent_id: agentId,
-      state: isPythonTruthy(member.state) ? member.state! : "unknown",
+      state: stateValue,
       current_todo: isPlainObject(currentTodo) ? {...currentTodo} : null,
       next_action: member.next_action ?? null,
       last_activity_at: member.last_activity_at ?? null,
       workspace_ref: member.workspace_ref ?? null,
       handoff_refs: Array.isArray(member.handoff_refs) ? member.handoff_refs.slice(0, 4) : [],
-      stale_claim_hint: member.stale_claim_hint ?? null,
+      stale_claim_hint: staleHint,
       evidence: {
         ledger_count: intOrZero(evidence.ledger_count),
         matched_count: intOrZero(evidence.matched_count),
@@ -364,8 +407,32 @@ export function buildSupervisorObservationPacket(
         latest_rows: ledger.slice(0, 3).filter(isPlainObject).map((row) => ({...row})),
         effect_refs: collectEvidenceRefs(member, evidence),
       },
-    });
+    };
+    rankedPeers.push({row, tier, index, stateKey});
   }
+
+  const peersTruncated = rankedPeers.length > MAX_SUPERVISOR_OBSERVATION_PEERS;
+  const selectedRanked = peersTruncated
+    ? [...rankedPeers].sort((left, right) => left.tier - right.tier || left.index - right.index)
+      .slice(0, MAX_SUPERVISOR_OBSERVATION_PEERS)
+    : rankedPeers;
+  const peerRows = selectedRanked.map((entry) => entry.row);
+  const omittedPeerCount = Math.max(0, rankedPeers.length - peerRows.length);
+  const totalWarningCount = warnings.length;
+  const visibleWarnings = warnings.slice(0, MAX_SUPERVISOR_OBSERVATION_WARNINGS);
+  const omittedWarningCount = Math.max(0, totalWarningCount - visibleWarnings.length);
+  const orderedStateCounts: JsonObject = {};
+  for (const key of Object.keys(countsByState).sort()) {
+    orderedStateCounts[key] = countsByState[key];
+  }
+  const peerFleetSummary: JsonObject = {
+    total_supervised_count: rankedPeers.length,
+    visible_peer_count: peerRows.length,
+    omitted_peer_count: omittedPeerCount,
+    distressed_peer_count: distressedPeerCount,
+    counts_by_state: orderedStateCounts,
+    truncated: omittedPeerCount > 0,
+  };
 
   const projectAsset = attention.project_asset;
   let rawUserTodos: unknown = isPlainObject(projectAsset) ? projectAsset.user_todos : null;
@@ -410,8 +477,22 @@ export function buildSupervisorObservationPacket(
       user_open_count: userOpenCount,
     },
     peers: peerRows,
-    warnings,
-    decision_input_complete: warnings.length === 0,
+    peer_fleet_summary: peerFleetSummary,
+    warnings: visibleWarnings,
+    decision_input_complete: totalWarningCount === 0,
+    ...(omittedPeerCount > 0 || omittedWarningCount > 0
+      ? {
+        payload_compaction: {
+          schema_version: SUPERVISOR_OBSERVATION_COMPACTION_SCHEMA_VERSION,
+          max_visible_peers: MAX_SUPERVISOR_OBSERVATION_PEERS,
+          omitted_peer_count: omittedPeerCount,
+          max_visible_warnings: MAX_SUPERVISOR_OBSERVATION_WARNINGS,
+          omitted_warning_count: omittedWarningCount,
+          selection_policy: "distressed_then_active_then_idle",
+          full_detail_cold_path: `status --goal-id ${goalId}`,
+        },
+      }
+      : {}),
     decision_contract: contract.decision_contract!,
     execution_policy: contract.execution_policy!,
     boundary: {
@@ -737,10 +818,20 @@ export function renderSupervisorObservationMarkdown(payload: JsonObject): string
       + `todo=\`${todoId}\` evidence=\`${ledgerCount}\``,
     );
   }
+  const fleet = isPlainObject(payload.peer_fleet_summary) ? payload.peer_fleet_summary : null;
+  const omittedPeers = fleet ? intOrZero(fleet.omitted_peer_count) : 0;
+  if (omittedPeers > 0) {
+    lines.push(`- ... \`+${omittedPeers}\` additional peer(s) omitted (distressed/active peers prioritized)`);
+  }
   if (warnings.length > 0) {
     lines.push("", "## Warnings", "");
     for (const warning of warnings) {
       lines.push(`- \`${pythonFormatScalar(warning)}\``);
+    }
+    const compaction = isPlainObject(payload.payload_compaction) ? payload.payload_compaction : null;
+    const omittedWarnings = compaction ? intOrZero(compaction.omitted_warning_count) : 0;
+    if (omittedWarnings > 0) {
+      lines.push(`- ... \`+${omittedWarnings}\` additional warning(s) omitted`);
     }
   }
   return lines.join("\n");
@@ -760,13 +851,18 @@ export function renderSupervisorPromptMarkdown(payload: JsonObject): string {
   const supervised = Array.isArray(contract.supervised_agents)
     ? contract.supervised_agents.map((item) => pythonFormatScalar(item))
     : [];
+  const listedPeers = supervised.slice(0, MAX_SUPERVISOR_PROMPT_LISTED_PEERS);
+  const omittedPromptPeers = Math.max(0, supervised.length - listedPeers.length);
+  const supervisedSummary = omittedPromptPeers > 0
+    ? `${listedPeers.join(", ")} (+${omittedPromptPeers} more)`
+    : listedPeers.join(", ");
   return [
     "# LoopX Supervisor Prompt",
     "",
     "- ok: `True`",
     `- goal_id: \`${pythonFormatScalar(payload.goal_id)}\``,
     `- agent_id: \`${pythonFormatScalar(payload.agent_id)}\``,
-    `- supervised_agents: \`${supervised.join(", ")}\``,
+    `- supervised_agents: \`${supervisedSummary}\``,
     "- execution_mode: `proposal_only`",
     "",
     "## Task Body",
