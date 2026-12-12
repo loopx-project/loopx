@@ -6,6 +6,7 @@
   "presentation.global_gates.project",
   "todo.read",
   "todo.quota_planning.project",
+  "todo.quota_summary_compaction.evaluate",
   "goal.vision_wait.project",
   "collaboration.inbox.read",
   "collaboration.delegation.inventory_page",

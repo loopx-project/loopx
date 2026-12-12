@@ -4,6 +4,7 @@ from collections.abc import Callable, Mapping, Sequence
 from copy import deepcopy
 from typing import cast
 
+from ..effect_runtime import effect_runtime_projection_result
 from ..goals.goal_vision_policy import COMPLETED_TODO_CHAIN_REPLAN_THRESHOLD
 from ..runtime.time import now_utc
 from .frontier_deadline import todo_summary_frontier_deadline
@@ -17,127 +18,7 @@ from .summary_item import todo_planning_source_items, todo_summary_source_items
 Payload = dict[str, object]
 PayloadView = Mapping[str, object]
 
-MONITOR_DUE_ITEM_LIMIT = 1
-QUOTA_PAYLOAD_ITEM_TEXT_LIMIT = 180
-QUOTA_PAYLOAD_VISIBILITY_LANE_LIMIT = 2
-QUOTA_PAYLOAD_USER_ACTION_ITEM_LIMIT = 3
-QUOTA_PAYLOAD_DIAGNOSTIC_LANE_LIMIT = 2
-QUOTA_PAYLOAD_COMPACTION_SCHEMA_VERSION = "quota_todo_summary_payload_compaction_v0"
-AGENT_LANE_STATUS_TODO_COMPACTION_SCHEMA_VERSION = "agent_lane_status_todo_summary_compaction_v1"
-AGENT_LANE_STATUS_TODO_REFERENCE_SCHEMA_VERSION = "agent_lane_status_todo_reference_v0"
-QUOTA_PAYLOAD_ITEM_FIELDS = (
-    "goal_acceptance_guard", "schema_version", "index", "text", "title",
-    "todo_id", "status", "priority", "task_class", "action_kind",
-    "task_domain", "decision_scope",
-    "required_decision_scopes",
-    "task_repository",
-    "continuation_policy",
-    "required_capabilities",
-    "missing_capabilities",
-    "claimed_by",
-    "bound_agent",
-    "goal_bound",
-    "blocks_agent",
-    "excluded_agents",
-    "global_gate",
-    "unblocks_todo_id",
-    "resume_when",
-    "resume_monitor_generation",
-    "resume_condition",
-    "resume_ready",
-    "blocked_retry",
-    "blocking_monitor_todo_id",
-    "no_followup",
-    "successor_todo_ids",
-    "completion_continuation",
-    "completion_recovery",
-    "replan_obligation_id",
-    "target_key",
-    "cadence",
-    "next_due_at",
-    "expires_at",
-    "watch_only",
-    "last_checked_at",
-    "result_hash",
-    "consecutive_no_change",
-    "material_change",
-    "material_change_generation",
-    "material_change_scope",
-    "material_change_scope_generations",
-    "max_no_change_before_replan",
-    "route_continuation_replan_required",
-    "route_continuation_reason",
-    "route_id",
-    "route_key",
-    "completed_at",
-    "updated_at",
-    "gate_state",
-    "reason",
-)
-QUOTA_PAYLOAD_LANE_LIMITS = {
-    "monitor_due_items": MONITOR_DUE_ITEM_LIMIT,
-    "watch_only_monitor_due_items": MONITOR_DUE_ITEM_LIMIT,
-    "non_watch_only_monitor_due_items": MONITOR_DUE_ITEM_LIMIT,
-    "monitor_capability_blocked_due_items": QUOTA_PAYLOAD_DIAGNOSTIC_LANE_LIMIT,
-    "monitor_schedule_gap_items": MONITOR_DUE_ITEM_LIMIT,
-    "first_open_items": 3,
-    "first_executable_items": 3,
-    "active_next_action_items": 3,
-    "active_next_action_executable_items": 3,
-    "monitor_open_items": QUOTA_PAYLOAD_VISIBILITY_LANE_LIMIT,
-    "backlog_items": QUOTA_PAYLOAD_VISIBILITY_LANE_LIMIT,
-    "executable_backlog_items": QUOTA_PAYLOAD_VISIBILITY_LANE_LIMIT,
-    "unclaimed_priority_open_items": QUOTA_PAYLOAD_VISIBILITY_LANE_LIMIT,
-    "claimed_open_items": QUOTA_PAYLOAD_VISIBILITY_LANE_LIMIT,
-    "claimed_advancement_open_items": QUOTA_PAYLOAD_VISIBILITY_LANE_LIMIT,
-    "claimed_monitor_open_items": QUOTA_PAYLOAD_VISIBILITY_LANE_LIMIT,
-    "current_agent_claimed_open_items": QUOTA_PAYLOAD_VISIBILITY_LANE_LIMIT,
-    "current_agent_claimed_advancement_items": QUOTA_PAYLOAD_VISIBILITY_LANE_LIMIT,
-    "current_agent_claimed_monitor_items": QUOTA_PAYLOAD_VISIBILITY_LANE_LIMIT,
-    "current_agent_blocker_items": QUOTA_PAYLOAD_DIAGNOSTIC_LANE_LIMIT,
-    "recent_completed_advancement_items": COMPLETED_TODO_CHAIN_REPLAN_THRESHOLD,
-    "claimed_by_others_items": QUOTA_PAYLOAD_DIAGNOSTIC_LANE_LIMIT,
-    "other_agent_scoped_items": QUOTA_PAYLOAD_DIAGNOSTIC_LANE_LIMIT,
-    "other_agent_bound_user_action_items": QUOTA_PAYLOAD_DIAGNOSTIC_LANE_LIMIT,
-    "user_action_items": QUOTA_PAYLOAD_USER_ACTION_ITEM_LIMIT,
-    "resume_blocked_items": QUOTA_PAYLOAD_DIAGNOSTIC_LANE_LIMIT,
-    "handoff_gates": QUOTA_PAYLOAD_DIAGNOSTIC_LANE_LIMIT,
-    "current_agent_handoff_gates": QUOTA_PAYLOAD_DIAGNOSTIC_LANE_LIMIT,
-    "current_agent_cleared_without_successor_handoff_gates": QUOTA_PAYLOAD_DIAGNOSTIC_LANE_LIMIT,
-}
-AGENT_LANE_STATUS_TODO_ITEM_FIELDS = (
-    "schema_version",
-    "index",
-    "todo_id",
-    "text",
-    "title",
-    "status",
-    "priority",
-    "task_class",
-    "action_kind",
-    "task_domain",
-    "claimed_by",
-    "bound_agent",
-    "blocks_agent",
-    "global_gate",
-    "unblocks_todo_id",
-    "required_capabilities",
-    "missing_capabilities",
-    "resume_ready",
-    "next_due_at",
-)
-AGENT_LANE_STATUS_TODO_LANES = {
-    "agent": ("items", "current_agent_blocker_items"),
-    "user": ("items", "gate_open_items", "user_action_items", "current_agent_blocker_items"),
-}
-AGENT_LANE_STATUS_TODO_LANE_LIMITS = {"gate_open_items": 3, "user_action_items": 3}
-_AGENT_LANE_STATUS_DICT_FIELDS = frozenset(
-    {"monitor_writeback", "work_counts", "deferred_work_counts"}
-)
-_AGENT_LANE_STATUS_REF_FIELDS = (
-    "schema_version", "source_section", "open", "done", "total", "deferred_count",
-    "claimed_open_count", "unclaimed_open_count", "projection_view", "detail_pointer",
-)
+_QUOTA_SUMMARY_COMPACTION_EFFECT = "todo.quota_summary_compaction.evaluate"
 
 
 def _as_dict(value: object) -> Payload | None:
@@ -185,176 +66,37 @@ def summarize_user_todos_for_quota(
     )
 
 
-def _truncate_quota_payload_text(value: object, *, limit: int) -> object:
-    if not isinstance(value, str):
-        return value
-    text = value.strip()
-    if len(text) <= limit:
-        return text
-    return text[: max(0, limit - 3)].rstrip() + "..."
-
-
-def _compact_payload_item_fields(item: object, *, fields: tuple[str, ...]) -> object:
-    mapping = _as_dict(item)
-    if mapping is None:
-        return item
-    compact: Payload = {}
-    for key in fields:
-        value = mapping.get(key)
-        if value is None:
-            continue
-        if key in {"text", "title"}:
-            value = _truncate_quota_payload_text(value, limit=QUOTA_PAYLOAD_ITEM_TEXT_LIMIT)
-        compact[key] = value
-    return compact
-
-
-def _compact_quota_payload_item(item: object) -> object:
-    compact = _compact_payload_item_fields(item, fields=QUOTA_PAYLOAD_ITEM_FIELDS)
-    mapping, compact_dict = _as_dict(item), _as_dict(compact)
-    if mapping is not None and compact_dict is not None and "text" not in compact_dict and mapping.get("text") is not None:
-        compact_dict["text"] = _truncate_quota_payload_text(
-            mapping.get("text"), limit=QUOTA_PAYLOAD_ITEM_TEXT_LIMIT
-        )
-    return compact
-
-
-def _compact_quota_payload_item_list(items: object, *, limit: int) -> list[object]:
-    if not isinstance(items, list):
-        return []
-    return [_compact_quota_payload_item(item) for item in items[:limit]]
-
-
-def _compact_nested_item_lists(value: object, *, items_suffix_only: bool = False) -> object:
-    mapping = _as_dict(value)
-    if mapping is None:
-        return value
-    return {
-        key: (
-            _compact_quota_payload_item_list(child, limit=QUOTA_PAYLOAD_DIAGNOSTIC_LANE_LIMIT)
-            if isinstance(child, list) and (not items_suffix_only or key.endswith("items"))
-            else child
-        )
-        for key, child in mapping.items()
-    }
-
-
-def _compact_quota_payload_claim_scope(value: object) -> object:
-    return _compact_nested_item_lists(value, items_suffix_only=False)
-
-
-def _compact_quota_payload_nested_warning(value: object) -> object:
-    return _compact_nested_item_lists(value, items_suffix_only=True)
-
-
-def _compact_lane_items(
-    key: str, value: Sequence[object], *, limit: int,
-    item_compactor: Callable[[object], object], compacted_lanes: dict[str, dict[str, int]],
-) -> list[object]:
-    if len(value) > limit:
-        compacted_lanes[key] = {"shown": limit, "total": len(value)}
-    return [item_compactor(item) for item in value[:limit]]
-
-
 def compact_quota_todo_summary_for_payload(summary: PayloadView) -> Payload:
     """Keep quota hot-path todo summaries bounded without changing decision input."""
     frontier_deadline = todo_summary_frontier_deadline(summary, current_time=now_utc())
-    compact: Payload = {}
-    compacted_lanes: dict[str, dict[str, int]] = {}
-    for key, value in summary.items():
-        if key == "advancement_frontier_revision_index":
-            # Decision input is complete by construction, but it is not an
-            # agent-facing diagnostic surface.
-            continue
-        if key in {"source_completeness", "closure_intent"}:
-            continue
-        if isinstance(value, list):
-            limit = QUOTA_PAYLOAD_LANE_LIMITS.get(key, QUOTA_PAYLOAD_VISIBILITY_LANE_LIMIT)
-            compact[key] = _compact_lane_items(
-                key, value, limit=limit,
-                item_compactor=_compact_quota_payload_item, compacted_lanes=compacted_lanes,
-            )
-        elif key == "claim_scope":
-            compact[key] = _compact_quota_payload_claim_scope(value)
-        elif isinstance(value, dict):
-            compact[key] = _compact_quota_payload_nested_warning(value)
-        else:
-            compact[key] = value
-    if frontier_deadline:
-        compact["frontier_deadline"] = frontier_deadline
-    compact["payload_compaction"] = {
-        "schema_version": QUOTA_PAYLOAD_COMPACTION_SCHEMA_VERSION,
-        "item_text_limit": QUOTA_PAYLOAD_ITEM_TEXT_LIMIT,
-        "visibility_lane_item_limit": QUOTA_PAYLOAD_VISIBILITY_LANE_LIMIT,
-        "diagnostic_lane_item_limit": QUOTA_PAYLOAD_DIAGNOSTIC_LANE_LIMIT,
-        "compacted_lanes": compacted_lanes,
-        "full_detail_cold_path": "status, todo list, or active state",
-    }
-    return compact
-
-
-def _compact_agent_lane_status_todo_item(item: object) -> object:
-    return _compact_payload_item_fields(item, fields=AGENT_LANE_STATUS_TODO_ITEM_FIELDS)
+    result = cast(
+        Payload,
+        effect_runtime_projection_result(
+            _QUOTA_SUMMARY_COMPACTION_EFFECT,
+            {
+                "action": "compact_quota_todo_summary",
+                "summary": dict(summary),
+                "frontier_deadline": frontier_deadline,
+                "completed_todo_chain_replan_threshold": COMPLETED_TODO_CHAIN_REPLAN_THRESHOLD,
+            },
+        ),
+    )
+    return cast(Payload, result["compact"])
 
 
 def _compact_agent_lane_status_todo_summary(summary: PayloadView, *, role: str) -> Payload:
-    retained_lanes = set(AGENT_LANE_STATUS_TODO_LANES[role])
-    compact: Payload = {}
-    omitted_lanes: list[str] = []
-    compacted_lanes: dict[str, dict[str, int]] = {}
-    for key, value in summary.items():
-        if key == "payload_compaction":
-            continue
-        if isinstance(value, list):
-            if key not in retained_lanes:
-                if value:
-                    omitted_lanes.append(key)
-                continue
-            compact[key] = _compact_lane_items(
-                key, value, limit=AGENT_LANE_STATUS_TODO_LANE_LIMITS.get(key, 1),
-                item_compactor=_compact_agent_lane_status_todo_item, compacted_lanes=compacted_lanes,
-            )
-            continue
-        if isinstance(value, dict):
-            if key in _AGENT_LANE_STATUS_DICT_FIELDS:
-                compact[key] = _compact_quota_payload_nested_warning(value)
-            continue
-        compact[key] = value
-    compact["payload_compaction"] = {
-        "schema_version": AGENT_LANE_STATUS_TODO_COMPACTION_SCHEMA_VERSION,
-        "item_text_limit": QUOTA_PAYLOAD_ITEM_TEXT_LIMIT,
-        "retained_lanes": sorted(retained_lanes),
-        "omitted_nonempty_lane_count": len(omitted_lanes),
-        "compacted_lanes": compacted_lanes,
-        "full_detail_cold_path": "status without --agent-id, todo list, or active state",
-    }
-    return compact
-
-
-def _agent_lane_status_project_asset_todo_reference(summary: PayloadView, *, role: str) -> Payload:
-    reference: Payload = {
-        key: value
-        for key in _AGENT_LANE_STATUS_REF_FIELDS
-        if (value := summary.get(key)) is not None
-    }
-    reference["payload_reference"] = {
-        "schema_version": AGENT_LANE_STATUS_TODO_REFERENCE_SCHEMA_VERSION,
-        "canonical_path": f"attention_queue.items[].{role}_todos",
-        "full_detail_cold_path": "status without --agent-id, todo list, or active state",
-    }
-    return reference
-
-
-def _compact_role_todos(
-    container: Payload, *, transform: Callable[[PayloadView, str], Payload]
-) -> int:
-    count = 0
-    for key, role in (("user_todos", "user"), ("agent_todos", "agent")):
-        summary = _as_dict(container.get(key))
-        if summary is not None:
-            container[key] = transform(summary, role)
-            count += 1
-    return count
+    result = cast(
+        Payload,
+        effect_runtime_projection_result(
+            _QUOTA_SUMMARY_COMPACTION_EFFECT,
+            {
+                "action": "compact_agent_lane_todo_summary",
+                "summary": dict(summary),
+                "role": role,
+            },
+        ),
+    )
+    return cast(Payload, result["compact"])
 
 
 def compact_agent_lane_todos_for_status_display(payload: Payload) -> None:
@@ -362,31 +104,52 @@ def compact_agent_lane_todos_for_status_display(payload: Payload) -> None:
     items = queue.get("items") if queue is not None else None
     if not isinstance(items, list):
         return
-    compacted = references = 0
-    for item in items:
+    batch: list[Payload] = []
+    for index, item in enumerate(items):
         item_dict = _as_dict(item)
         if item_dict is None:
             continue
-        compacted += _compact_role_todos(
-            item_dict,
-            transform=lambda summary, role: _compact_agent_lane_status_todo_summary(summary, role=role),
-        )
+        row: Payload = {"index": index}
         project_asset = _as_dict(item_dict.get("project_asset"))
-        if project_asset is not None:
-            references += _compact_role_todos(
-                project_asset,
-                transform=lambda summary, role: _agent_lane_status_project_asset_todo_reference(summary, role=role),
-            )
-    if compacted:
-        payload["agent_lane_todo_summary_compaction"] = {
-            "schema_version": AGENT_LANE_STATUS_TODO_COMPACTION_SCHEMA_VERSION,
-            "compacted_summary_count": compacted,
-            "project_asset_reference_count": references,
-            "reason": (
-                "status --agent-id keeps one compact todo summary per role and "
-                "replaces nested project-asset duplicates with references"
-            ),
-        }
+        has_any = False
+        for key in ("user_todos", "agent_todos"):
+            summary = _as_dict(item_dict.get(key))
+            if summary is not None:
+                row[key] = summary
+                has_any = True
+            if project_asset is not None:
+                asset_summary = _as_dict(project_asset.get(key))
+                if asset_summary is not None:
+                    row[f"project_asset_{key}"] = asset_summary
+                    has_any = True
+        if has_any:
+            batch.append(row)
+    if not batch:
+        return
+    result = cast(
+        Payload,
+        effect_runtime_projection_result(
+            _QUOTA_SUMMARY_COMPACTION_EFFECT,
+            {"action": "compact_agent_lane_status_items", "items": batch},
+        ),
+    )
+    for row in cast(list[Payload], result["items"]):
+        idx = row["index"]
+        if not isinstance(idx, int):
+            continue
+        item_dict = _as_dict(items[idx])
+        if item_dict is None:
+            continue
+        project_asset = _as_dict(item_dict.get("project_asset"))
+        for key in ("user_todos", "agent_todos"):
+            if key in row:
+                item_dict[key] = row[key]
+            asset_key = f"project_asset_{key}"
+            if project_asset is not None and asset_key in row:
+                project_asset[key] = row[asset_key]
+    compaction = result.get("agent_lane_todo_summary_compaction")
+    if isinstance(compaction, dict):
+        payload["agent_lane_todo_summary_compaction"] = compaction
 
 
 def summarize_project_asset_todos_for_quota(
