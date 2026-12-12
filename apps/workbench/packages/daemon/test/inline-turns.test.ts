@@ -1,0 +1,67 @@
+import assert from 'node:assert/strict';
+import { mkdtempSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { coreTurns, mergeTurns } from '../src/adapters/loopx/inline-turns.js';
+import { GoalExecution } from '../src/adapters/loopx/execution-mode.js';
+import { LoopxBindings } from '../src/adapters/loopx/binding.js';
+import type { StewardTaskRecord } from '../src/steward-dispatch.js';
+
+// The package's node:test sweep and Vitest exercise the same contract.
+const { test } = process.env.VITEST ? await import('vitest') : await import('node:test');
+
+test('slots are not tokens and unknown, partial and zero usage stay distinct', () => {
+  const project = (quota?: object) => mergeTurns({ quota }, {}, undefined, [], []).budget;
+  assert.equal(project().quotaAvailable, false);
+  assert.deepEqual(project({ allowed_slots: 12, spent_slots: 7 }), {
+    completedTodos: 0, totalTodos: 0, autoTurnCount: 0, coCreateRoundCount: 0, tokensUsed: null, tokenBudget: null,
+    budgetRatio: null, stopConditions: [], quotaAvailable: true,
+  });
+  assert.equal(project({ tokens_used: 0, token_budget: 4 }).budgetRatio, 0);
+  assert.equal(project({ tokens_used: 40 }).budgetRatio, null);
+  assert.equal(project({ tokens_used: -1, token_budget: '100' }).tokensUsed, null);
+});
+
+test('runs exclude foreign or ungoverned rows and merge matching receipts once, preserving chronology', () => {
+  const past = { turn_id: 'one', generated_at: '2026-03-02T04:00:00Z', goal_id: 'g', todo_id: 'todo',
+    lifecycle_phase: 'verify', result_status: 'committed', run_id: 'run', evidence_summary: 'Accepted', tokens_used: 30 };
+  const runs = [past, { ...past, run_id: 'earlier', turn_id: 'two', generated_at: '2026-03-02T10:00:00+08:00' },
+    { ...past, turn_id: 'foreign', goal_id: 'other' }, { ...past, turn_id: undefined }];
+  const auto = coreTurns({ id: 'g', latest_runs: runs }, {}, [
+    { session: { session_id: 's' }, messages: [{ origin: 'native_loopx', role: 'user', turn_id: 'one', created_at: past.generated_at }] },
+  ], []);
+  const { turns } = mergeTurns({}, {}, undefined, auto, []);
+  assert.deepEqual(turns.map(t => [t.turnNumber, t.runId]), [[1, 'earlier'], [2, 'run']]);
+  assert.equal(turns[1].evidenceSummary, 'Accepted');
+  assert.equal(turns[1].tokensUsed, 30);
+});
+
+test('a starting task owns the write slot across async preparation; draining survives restart and can be withdrawn', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'goal-lease-'));
+  const open = () => new GoalExecution(dir, new LoopxBindings(join(dir, 'threads.json')), {} as never);
+  const owner = open();
+  const release = owner.reserve({ id: 'w', readonly: false, returnRoute: { goalId: 'g' } } as StewardTaskRecord);
+  await assert.rejects(owner.switch('g', { mode: 'autonomous' }), (e: any) => e.details?.execution?.activeCoCreateTasks[0]?.taskId === 'w');
+  await owner.switch('g', { mode: 'autonomous', strategy: 'drain' });
+  release!();
+  const recovered = open();
+  assert.throws(() => recovered.assertWritable('g'), (e: any) => e.details.code === 'goal_owned_by_autonomous_turn');
+  recovered.assertWritable('other');
+  recovered.assertWritable('g', true);
+  await recovered.switch('g', { mode: 'co_create' });
+  open().assertWritable('g');
+  writeFileSync(join(dir, 'loopx-execution.json'), '{');
+  assert.throws(open);
+});
+
+test('a transition fences reentrant dispatch and serializes competing mode requests even on a failed Core open', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'goal-lease-'));
+  const owner = new GoalExecution(dir, new LoopxBindings(join(dir, 'threads.json')), {
+    resume: async () => { throw new Error('unavailable'); },
+  } as never);
+  const attempt = owner.switch('g', { mode: 'autonomous' }, false, 'registered');
+  assert.throws(() => owner.assertWritable('g'));
+  await assert.rejects(owner.switch('g', { mode: 'co_create' }), (e: any) => e.details.code === 'handoff_in_progress');
+  await assert.rejects(attempt, /unavailable/);
+  owner.assertWritable('g');
+});
