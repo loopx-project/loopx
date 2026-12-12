@@ -5,7 +5,7 @@ These are bounded visible provider values, not LoopX entity or file names.
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any, Mapping, TYPE_CHECKING
+from typing import Any, Mapping, Sequence, TYPE_CHECKING
 
 if TYPE_CHECKING:
     from ...chat_runtime import ChatRuntimeController, ChatRuntimeAdapter
@@ -53,7 +53,45 @@ def native_adapter_configuration(controller: ChatRuntimeController, *, agent_id:
     merged = {**model, **overrides}
     if overrides.get("model") or overrides.get("reasoning_effort"):
         merged.pop("model_source", None)
+        merged.pop("preferred_model", None)
+    elif (
+        agent_id == "antigravity"
+        and agent_config
+        and agent_config.get("preferred_model")
+        and (
+            merged.get("model_source") == MANAGER_MODEL_SOURCE_VENDOR_DEFAULT
+            or (not merged.get("model") and not merged.get("reasoning_effort"))
+        )
+    ):
+        merged["preferred_model"] = agent_config["preferred_model"]
     return profile, objective, merged
+
+
+def resolve_antigravity_configured_model(
+    model_config: Mapping[str, object] | None,
+    dynamic_configs: Sequence[object],
+) -> tuple[str, str]:
+    """Resolve one configured or vendor-default Antigravity model against live configs."""
+    from .antigravity_discovery import (
+        resolve_antigravity_default_model,
+        resolve_antigravity_model_placeholder,
+    )
+
+    requested = dict(model_config or {})
+    req_model = str(requested.get("model") or "").strip() or None
+    req_effort = str(requested.get("reasoning_effort") or "").strip() or None
+    preferred_model = str(requested.get("preferred_model") or "").strip() or None
+    if (req_model is None and req_effort is None) or requested.get("model_source") == "vendor_default":
+        return resolve_antigravity_default_model(
+            dynamic_configs,
+            preferred_model=preferred_model or req_model,
+            preferred_effort=None if preferred_model else req_effort,
+        )
+    return resolve_antigravity_model_placeholder(
+        req_model,
+        req_effort,
+        dynamic_configs=dynamic_configs,
+    )
 
 
 def session_model_settings_supported(session: dict[str, Any]) -> bool:
