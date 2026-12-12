@@ -1,10 +1,28 @@
 """Platform permissions for caller-owned private local IO; no authority decisions."""
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
 import stat
 import sys
+from typing import NamedTuple
+
+_ERROR_MORE_DATA = 234
+_ERROR_NO_MORE_FILES = 18
+_ERROR_FILE_NOT_FOUND = 2
+_ERROR_PATH_NOT_FOUND = 3
+_FILE_ATTRIBUTE_DIRECTORY = 0x10
+_FILE_ATTRIBUTE_REPARSE_POINT = 0x400
+
+
+class _WindowsLeafFacts(NamedTuple):
+    """Handle-read leaf facts shaped like the os.stat fields the admission reads."""
+
+    st_mode: int
+    st_file_attributes: int
+    st_dev: int
+    st_ino: int
 
 
 def prepare_private_snapshot_file(path: Path, data: bytes | None = None) -> None:
@@ -97,27 +115,236 @@ def _protect_windows_path(path: Path, *, directory: bool) -> None:
             kernel.CloseHandle(token)
 
 
+def _private_leaf_info(path: Path) -> "os.stat_result | _WindowsLeafFacts":
+    """Read leaf facts; on Windows a fresh leaf's by-name stat can lie.
+
+    Profile and filter drivers can answer the by-name stat query with a
+    spurious FileNotFoundError for a leaf that exists and opens normally
+    (python/cpython#133965). A real handle open is the existence truth.
+    """
+    try:
+        return path.lstat()
+    except FileNotFoundError:
+        if os.name != "nt":
+            raise
+        return _windows_handle_leaf_facts(path)
+
+
+def _windows_handle_leaf_facts(path: Path) -> _WindowsLeafFacts:
+    """Read leaf facts through a real handle when the by-name stat lied."""
+    import ctypes as ct
+    from ctypes import wintypes as w
+
+    class BY_HANDLE_FILE_INFORMATION(ct.Structure):
+        _fields_ = [
+            ("dwFileAttributes", w.DWORD),
+            ("ftCreationTime", w.FILETIME),
+            ("ftLastAccessTime", w.FILETIME),
+            ("ftLastWriteTime", w.FILETIME),
+            ("dwVolumeSerialNumber", w.DWORD),
+            ("nFileSizeHigh", w.DWORD),
+            ("nFileSizeLow", w.DWORD),
+            ("nNumberOfLinks", w.DWORD),
+            ("nFileIndexHigh", w.DWORD),
+            ("nFileIndexLow", w.DWORD),
+        ]
+
+    kernel = ct.WinDLL("kernel32", use_last_error=True)
+    kernel.CreateFileW.argtypes = [
+        w.LPCWSTR, w.DWORD, w.DWORD, ct.c_void_p, w.DWORD, w.DWORD, ct.c_void_p,
+    ]
+    kernel.CreateFileW.restype = ct.c_void_p
+    kernel.GetFileInformationByHandle.argtypes = [
+        ct.c_void_p, ct.POINTER(BY_HANDLE_FILE_INFORMATION),
+    ]
+    kernel.GetFileInformationByHandle.restype = w.BOOL
+    kernel.CloseHandle.argtypes = [ct.c_void_p]
+    invalid_handle = ct.c_void_p(-1).value
+    # GENERIC_READ with full sharing plus backup semantics reads directories
+    # and leaves without disturbing any concurrent writer.
+    handle = kernel.CreateFileW(
+        str(path), 0x80000000, 0x7, None, 3, 0x02000000, None,
+    )
+    if not handle or handle == invalid_handle:
+        error = ct.get_last_error()
+        if error in (_ERROR_FILE_NOT_FOUND, _ERROR_PATH_NOT_FOUND):
+            raise FileNotFoundError(
+                _ERROR_FILE_NOT_FOUND, "private IO leaf is absent", str(path),
+            )
+        raise OSError(f"private IO leaf facts are unavailable (winerror {error})")
+    try:
+        info = BY_HANDLE_FILE_INFORMATION()
+        if not kernel.GetFileInformationByHandle(handle, ct.byref(info)):
+            raise OSError(
+                f"private IO leaf facts are unavailable (winerror {ct.get_last_error()})"
+            )
+        attributes = info.dwFileAttributes
+        if attributes & _FILE_ATTRIBUTE_DIRECTORY:
+            mode = stat.S_IFDIR
+        elif attributes & _FILE_ATTRIBUTE_REPARSE_POINT:
+            mode = stat.S_IFLNK
+        else:
+            mode = stat.S_IFREG
+        return _WindowsLeafFacts(
+            st_mode=mode,
+            st_file_attributes=attributes,
+            st_dev=info.dwVolumeSerialNumber,
+            st_ino=(info.nFileIndexHigh << 32) | info.nFileIndexLow,
+        )
+    finally:
+        kernel.CloseHandle(handle)
+
+
+def windows_snapshot_identity_receipt(st_dev: int, st_ino: int) -> dict[str, str]:
+    """Format the verified inode identity as fixed-width hex strings.
+
+    JSON numbers cannot carry the full width: NTFS file references carry
+    sequence bits in their high orders, so a legal 64-bit ID exceeds the
+    2^53 exact-Number range, and CPython reports the full MS-FSCC
+    FILE_ID_INFO.FileId (FILE_ID_128) recombined into st_ino. The receipt
+    keeps every half lossless: ``volume_serial_number`` is the 32-bit
+    volume serial as 8 hex digits, ``file_index`` is the low 64 bits of
+    the file ID as 16 hex digits, and ``file_index_high`` is the high 64
+    bits as 16 hex digits.
+    """
+    mask_64 = (1 << 64) - 1
+    return {
+        "volume_serial_number": format(st_dev & 0xFFFFFFFF, "08x"),
+        "file_index": format(st_ino & mask_64, "016x"),
+        "file_index_high": format(st_ino >> 64, "016x"),
+    }
+
+
+def _windows_long_form(path_text: str) -> str | None:
+    """Resolve a Windows path to its long form, or None when unavailable."""
+    import ctypes as ct
+    from ctypes import wintypes as w
+
+    kernel = ct.WinDLL("kernel32", use_last_error=True)
+    kernel.GetLongPathNameW.argtypes = [w.LPCWSTR, w.LPWSTR, w.DWORD]
+    kernel.GetLongPathNameW.restype = w.DWORD
+    size = kernel.GetLongPathNameW(path_text, None, 0)
+    if not size:
+        return None
+    buffer = ct.create_unicode_buffer(size)
+    if kernel.GetLongPathNameW(path_text, buffer, size) >= size:
+        return None
+    return buffer.value or None
+
+
+def _windows_strip_device_prefix(path_text: str) -> str:
+    """Map a \\\\?\\-prefixed name back to the ordinary spelling."""
+    if path_text.startswith("\\\\?\\UNC\\"):
+        return "\\\\" + path_text[len("\\\\?\\UNC\\"):]
+    if path_text.startswith("\\\\?\\"):
+        return path_text[len("\\\\?\\"):]
+    return path_text
+
+
+def _windows_leaf_name_contained(name_long: str, parent_long: str) -> bool:
+    """Pure verdict: one enumerated inode name stays inside the private parent."""
+    name_parent, separator, leaf_name = _windows_strip_device_prefix(name_long).rpartition("\\")
+    if not separator or not leaf_name:
+        return False
+    return name_parent.casefold() == parent_long.casefold()
+
+
+def _require_windows_exclusive_leaf_names(path: Path) -> None:
+    """Require every name of this inode to live inside the leaf's private parent.
+
+    By-name link counts are unreliable on Windows (profile/filter drivers), and
+    an NTFS 8.3 alias is a second link, so exclusivity is the leaf's full name
+    set: a hard link to any name outside the private parent fails closed.
+    """
+    parent = _windows_long_form(str(path.parent))
+    if not parent:
+        raise OSError("private IO parent long name is unavailable")
+    import ctypes as ct
+    from ctypes import wintypes as w
+
+    kernel = ct.WinDLL("kernel32", use_last_error=True)
+    kernel.FindFirstFileNameW.argtypes = [w.LPCWSTR, w.DWORD, ct.POINTER(w.DWORD), w.LPWSTR]
+    kernel.FindFirstFileNameW.restype = ct.c_void_p
+    kernel.FindNextFileNameW.argtypes = [ct.c_void_p, ct.POINTER(w.DWORD), w.LPWSTR]
+    kernel.FindNextFileNameW.restype = w.BOOL
+    kernel.FindClose.argtypes = [ct.c_void_p]
+    invalid_handle = ct.c_void_p(-1).value
+    names: list[str] = []
+    # A NULL buffer only sizes the first link (ERROR_MORE_DATA); the sized
+    # second call returns the enumeration handle.
+    length = w.DWORD(0)
+    handle = kernel.FindFirstFileNameW(str(path), 0, ct.byref(length), None)
+    if not handle or handle == invalid_handle:
+        if ct.get_last_error() != _ERROR_MORE_DATA:
+            raise OSError(
+                "private IO leaf name enumeration is unavailable "
+                f"(winerror {ct.get_last_error()})"
+            )
+        buffer = ct.create_unicode_buffer(length.value)
+        length = w.DWORD(length.value)
+        handle = kernel.FindFirstFileNameW(str(path), 0, ct.byref(length), buffer)
+        if not handle or handle == invalid_handle:
+            raise OSError(
+                "private IO leaf name enumeration is unavailable "
+                f"(winerror {ct.get_last_error()})"
+            )
+        names.append(buffer.value)
+    try:
+        while True:
+            length = w.DWORD(length.value)
+            buffer = ct.create_unicode_buffer(length.value)
+            if kernel.FindNextFileNameW(handle, ct.byref(length), buffer):
+                names.append(buffer.value)
+                continue
+            error = ct.get_last_error()
+            if error == _ERROR_NO_MORE_FILES:
+                break
+            if error != _ERROR_MORE_DATA:
+                raise OSError(
+                    "private IO leaf name enumeration is unavailable "
+                    f"(winerror {error})"
+                )
+            buffer = ct.create_unicode_buffer(length.value)
+            if not kernel.FindNextFileNameW(handle, ct.byref(length), buffer):
+                raise OSError(
+                    "private IO leaf name enumeration is unavailable "
+                    f"(winerror {ct.get_last_error()})"
+                )
+            names.append(buffer.value)
+    finally:
+        kernel.FindClose(handle)
+    for name in names:
+        long_name = _windows_long_form(name)
+        if not long_name or not _windows_leaf_name_contained(long_name, parent):
+            raise OSError("private IO path is not a regular owned leaf")
+
+
 def require_private_path(path: Path, *, directory: bool = False, descriptor: int | None = None) -> None:
     """Read OS access facts without repairing an untrusted caller's file."""
-    info = path.lstat()
-    # A hard link is a regular file. Directories keep their ordinary link
-    # count; a leaf is private only when this entry is its only name.
+    info = _private_leaf_info(path)
+    # A symlink or reparse point is never a private leaf; directories keep
+    # their ordinary link count.
     if (stat.S_ISLNK(info.st_mode)
             or getattr(info, "st_file_attributes", 0) & 0x400
-            or (not stat.S_ISDIR(info.st_mode) if directory else not stat.S_ISREG(info.st_mode))
-            or (not directory and info.st_nlink != 1)):
+            or (not stat.S_ISDIR(info.st_mode) if directory else not stat.S_ISREG(info.st_mode))):
         raise OSError("private IO path is not a regular owned leaf")
     if descriptor is not None:
         opened = os.fstat(descriptor)
         if (opened.st_dev, opened.st_ino) != (info.st_dev, info.st_ino):
             raise OSError("private IO path changed after open")
-        if not directory and (not stat.S_ISREG(opened.st_mode) or opened.st_nlink != 1):
+        if not directory and not stat.S_ISREG(opened.st_mode):
             raise OSError("private IO path is not a regular owned leaf")
         info = opened
     if sys.platform != "win32":
+        # On POSIX a regular file's st_nlink is its complete name count, so
+        # nlink === 1 is this inode's only name.
+        if not directory and info.st_nlink != 1:
+            raise OSError("private IO path is not a regular owned leaf")
         if info.st_uid != os.getuid() or info.st_mode & 0o077:
             raise OSError("private IO permissions are invalid")
         return
+    if not directory:
+        _require_windows_exclusive_leaf_names(path)
     _require_windows_private_path(path, descriptor=descriptor)
 
 
@@ -219,5 +446,15 @@ if __name__ == "__main__":
             protect_private_path(leaf)
         with leaf.open("rb") as handle:
             require_private_path(leaf, descriptor=handle.fileno())
+            if sys.argv[1] == "--verify-snapshot" and os.name == "nt":
+                # The verified inode identity pins the caller's later open to
+                # the leaf whose name set and DACL were just admitted. Both
+                # sources are handle-based, so a path swap after admission is
+                # rejected by the identity match. Fixed-width hex keeps the
+                # full legal ID width lossless across the JSON boundary.
+                opened = os.fstat(handle.fileno())
+                sys.stdout.write(json.dumps(
+                    windows_snapshot_identity_receipt(opened.st_dev, opened.st_ino)
+                ))
     except OSError:
         raise SystemExit(1) from None
