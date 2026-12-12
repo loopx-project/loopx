@@ -4,7 +4,39 @@ import { loopxApiPath } from './host-url';
 
 export type GoalPermission = 'read_only' | 'workspace_auto' | 'full_access';
 
+export interface AgentHandoff {
+  phase: 'creating' | 'reading' | 'releasing' | 'activating' | 'completed';
+  autoContinue?: boolean;
+  subscriptionSlot?: string;
+  source: { goalId: string; agentId: string; goalInstanceId: string | null };
+  sessionId?: string;
+  turnId?: string;
+  model: string;
+  effort: string;
+}
+
+export interface HandoffCadence {
+  minIntervalMinutes: number;
+  eligibleNow: boolean | null;
+  nextEligibleAtMs: number | null;
+}
+
+export interface AgentHandoffPreview {
+  subscriptionSlots?: string[];
+  cadence: HandoffCadence;
+  agentId: string;
+  goalId: string;
+  updatedAt: string;
+  revision: string;
+  continuation: { hostWake: boolean; parked: boolean; schedules: number; resume: boolean; autoHandover: boolean };
+  models: Array<{ id: string; label: string; efforts: string[] }>;
+  handoff?: AgentHandoff;
+}
+
 export interface GoalBinding {
+  canHandoff?: boolean;
+  nativeHistory?: boolean;
+  handoff?: AgentHandoff;
   goalId: string;
   goalAgentId: string;
   goalTitle?: string;
@@ -98,6 +130,27 @@ async function call<T>(token: string | undefined, path: string, body?: unknown, 
   if (!res.ok) throw new LoopxError(formatLoopxErrorMessage(json.error ?? `HTTP ${res.status}`, json.code), res.status, json.code, json.candidates);
   return json as T;
 }
+
+export interface AttachedMessage {
+  role: 'agent' | 'user'; event: number; turn: number; at: string | null; preview: string; truncated: boolean;
+}
+export interface AttachedPage {
+  revision: string; updated_at: string; hits: AttachedMessage[]; nextBefore: number | null; latest_answer: number; events: number;
+}
+export function attachedMessages(token: string, threadId: string, text: string, signal: AbortSignal, before?: number, revision?: string) {
+  return call<AttachedPage>(token, `/api/loopx/session-reader/${encodeURIComponent(threadId)}`,
+    { operation: text ? 'search' : 'timeline', text, before, revision }, signal);
+}
+export function attachedSlice(token: string, threadId: string, event: number, offset: number, revision: string) {
+  return call<{ text: string; nextOffset: number | null }>(token, `/api/loopx/session-reader/${encodeURIComponent(threadId)}`,
+    { operation: 'read_slice', event, offset, revision });
+}
+
+const handoffPath = (threadId: string) => `/api/loopx/agent-handoff/${encodeURIComponent(threadId)}`;
+export const previewAgentHandoff = (token: string, threadId: string, signal: AbortSignal) =>
+  call<AgentHandoffPreview>(token, handoffPath(threadId), undefined, signal);
+export const applyAgentHandoff = (token: string, threadId: string, input: { revision: string; model: string; effort: string; subscriptionSlot?: string; autoContinue: boolean }) =>
+  call<{ handoff: AgentHandoff }>(token, handoffPath(threadId), input);
 
 export const fetchGoalCapabilities = (token: string | undefined, signal?: AbortSignal) =>
   call<{ agents: GoalAgentCapability[] }>(token, '/api/loopx/capabilities', undefined, signal).then((r) => r.agents);

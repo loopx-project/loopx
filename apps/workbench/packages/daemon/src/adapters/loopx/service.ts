@@ -11,6 +11,8 @@ import { corePermission, exceedsGoalPermission, goalDispatchUnavailable, isLoopx
 import { imagePathNote } from '../../attachments.js';
 import { goalContextBlock } from './context.js';
 import { applyProposal, boundedVisibleText, CoreError, coreJson, goalLocale, grantedWorkspaces, loadProposal, previewGoalCreate, registeredGoalRoot, workspaceRef, type GoalDraft } from './core.js';
+import { AttachedSessions, nativeHost } from './attached-sessions.js';
+import { AgentHandoff } from './agent-handoff.js';
 import { coreUrl } from './proxy.js';
 import { cliFromEnv, ControllerProfileContextConflict, GoalStateCache, GoalStatusUnavailable, previewControllerProfile, readControllerLaunch, readControllerTurn, readGoalState, startControllerRole, submitControllerInput, type ControllerProfileInput, type ControllerTurnSubject, type GoalState, type LoopxCli } from './status.js';
 import { isSessionLoopxCleared, type LoopxLookup, type SessionLoopx } from '../../session-enrich.js';
@@ -33,7 +35,8 @@ interface ReviewedControllerLaunch {
 
 /** What the thread manager asks of this adapter. It has no other knowledge of Goals. */
 export interface LoopxHooks {
-  binding(threadId: string): LoopxBinding | null;
+  binding(threadId: string, sessionId?: string | null): LoopxBinding | null;
+  handoffLocked?(id: string): boolean;
   /** The block that rides with a Goal conversation's message; empty for an ordinary one. */
   context(threadId: string): Promise<string>;
   /** A C1 Controller session accepts input through its original Turn entrypoint. */
@@ -117,6 +120,8 @@ export type PendingGoalCreateReconcileResult =
 export class LoopxService implements LoopxHooks {
   readonly bindings: LoopxBindings;
   private readonly states: GoalStateCache;
+  readonly handoffs: AgentHandoff;
+  readonly attached: AttachedSessions;
   private manager: ThreadManager | null = null;
   private readonly core: URL;
   private readonly cli: LoopxCli;
@@ -133,13 +138,25 @@ export class LoopxService implements LoopxHooks {
     const cli = this.cli = deps.cli ?? cliFromEnv();
     this.states = new GoalStateCache((goalId) => readGoalState(goalId, cli));
     this.core = deps.core ?? coreUrl();
+    this.attached = new AttachedSessions(deps, this.bindings);
+    this.handoffs = new AgentHandoff(deps, this.bindings, this.core, cli);
   }
 
   attach(manager: ThreadManager): void { this.manager = manager; }
 
   get coreEndpoint(): URL { return this.core; }
 
-  binding(threadId: string): LoopxBinding | null { return this.bindings.get(threadId); }
+  binding(threadId: string, sessionId?: string | null): LoopxBinding | null {
+    const binding = this.bindings.get(threadId);
+    if (!binding || !nativeHost(binding)) return binding;
+    const row = sessionId && this.attachments?.get(sessionId);
+    const listed = row && row.goalId === binding.goalId && row.hostSurface === binding.source && row.agentId;
+    return { ...binding, nativeHistory: true,
+      ...(this.handoffs.inProgress(threadId) ? { handoffInProgress: true } : {}),
+      canHandoff: Boolean(binding.handoff || (!binding.goalMissing && (!this.attachments || !sessionId || listed))) };
+  }
+
+  handoffLocked(id: string): boolean { return this.handoffs.locked(id); }
 
   info(threadId: string, scanned?: SessionLoopx): SessionLoopx | null {
     const b = this.bindings.get(threadId);
@@ -150,6 +167,7 @@ export class LoopxService implements LoopxHooks {
     };
   }
 
+  private attachments?: Awaited<ReturnType<LoopxLookup['bindings']>>;
   private managedUpstream = new Set<string>();
   private managedUpstreamComplete = false;
   private bindingsRead: ReturnType<LoopxLookup['bindings']> | null = null;
@@ -191,6 +209,7 @@ export class LoopxService implements LoopxHooks {
             this.managedUpstream = known;
           }
           this.managedUpstreamComplete = complete;
+          if (complete && Array.isArray(res.bindings)) this.attachments = out;
           return out;
         }).catch((error: unknown) => {
           this.managedUpstreamComplete = false;
@@ -225,13 +244,13 @@ export class LoopxService implements LoopxHooks {
   }
 
   /**
-   * Binds what a scan found. A session on a Goal the core has is imported once it is idle (history is
-   * read then, not before) and bound to that Goal under the Goal's registered root; one on a Goal the core
-   * no longer has stays as it is, marked in lists but bound to nothing. Safe to run again.
+   * A native history reader needs only a pointer. Other adapters keep the ordinary import path.
+   * A missing Goal stays listed without creating a binding.
    */
   async syncSessions(sessions: Array<{ agent: string; sessionId: string; cwd?: string; updatedAt: string | null; loopx?: SessionLoopx }>, idleMs = 60_000): Promise<void> {
     const manager = this.manager;
     if (!manager) return;
+    const activity = this.handoffs.refreshActivity(manager);
     const titles = new Map<string, string>();
     for (const s of sessions) if (s.loopx && !s.loopx.missing) titles.set(s.loopx.goalId, s.loopx.goalTitle);
     // A failed or partial scan says nothing about a previously bound session.
@@ -263,10 +282,15 @@ export class LoopxService implements LoopxHooks {
         // The list shows sessions from every directory, but this sync never widens the workdirs: one
         // outside them is left for the person to import, without asking its agent again every scan.
         if (session.cwd !== undefined && !isWithinWorkdirs(session.cwd, this.deps.dirs.all())) continue;
-        thread = await manager.importSession({ agent: session.agent, sessionId: session.sessionId }).catch((err) => { console.warn(`loopx: could not import session for Goal ${info.goalId}: ${err instanceof Error ? err.message : err}`); return null; });
+        thread = await manager.importSession({ agent: session.agent, sessionId: session.sessionId, linkOnly: !!nativeHost(info) }).catch((err) => { console.warn(`loopx: could not import session for Goal ${info.goalId}: ${err instanceof Error ? err.message : err}`); return null; });
         if (!thread) continue;
       }
-      if (this.bindings.get(thread.id)) continue;
+      const existing = this.bindings.get(thread.id);
+      if (existing) {
+        if (existing.goalId === info.goalId && nativeHost(existing) && nativeHost(existing) === nativeHost(info)
+          && existing.handoff?.phase !== 'completed') manager.observeActivity(thread.id, session.updatedAt);
+        continue;
+      }
       const adapter = this.deps.adapters.get(thread.agent);
       const goalAgentId = adapter ? goalAgentFor(adapter.id) : null;
       if (!adapter || !goalAgentId) continue;
@@ -278,12 +302,14 @@ export class LoopxService implements LoopxHooks {
       try { if (root) workspace = realpathSync(root); } catch { /* the root is gone; the thread's own directory stands */ }
       if (!isWithinWorkdirs(workspace, this.deps.dirs.all())) workspace = thread.cwd;
       this.bindings.set(thread.id, {
-        goalId: info.goalId, goalAgentId, managedAgentId: info.agentId ?? earlier?.managedAgentId ?? null, goalInstanceId: earlier?.goalInstanceId ?? null,
+        goalId: info.goalId, goalAgentId, managedAgentId: info.agentId ?? (nativeHost(info) ? null : earlier?.managedAgentId ?? null),
+        goalInstanceId: nativeHost(info) ? null : earlier?.goalInstanceId ?? null,
         workspace, permission, goalTitle: titles.get(info.goalId) ?? info.goalTitle, basis: info.basis, source: info.source,
       });
       manager.announceLoopx(thread.id);
       manager.autoHandover.setOverride(thread.id, false);
     }
+    await activity;
   }
 
   async context(threadId: string): Promise<string> {
@@ -1180,6 +1206,20 @@ export class LoopxService implements LoopxHooks {
   /** Handles `/api/loopx/...` routes of its own. Returns false for anything it does not own. */
   async handle(req: IncomingMessage, res: ServerResponse, path: string, url: URL): Promise<boolean> {
     const method = req.method ?? 'GET';
+    const reader = /^\/api\/loopx\/session-reader\/([^/]+)$/.exec(path);
+    if (reader && method === 'POST') {
+      if (!this.manager) throw new HttpError(503, 'loopx adapter is not attached');
+      send(res, 200, await this.attached.read(this.manager, decodeURIComponent(reader[1]), await body(req, 4096)));
+      return true;
+    }
+    const handoff = /^\/api\/loopx\/agent-handoff\/([^/]+)$/.exec(path);
+    if (handoff && (method === 'GET' || method === 'POST')) {
+      if (!this.manager) throw new HttpError(503, 'loopx adapter is not attached');
+      const id = decodeURIComponent(handoff[1]);
+      send(res, 200, method === 'GET' ? await this.handoffs.preview(this.manager, id)
+        : await this.handoffs.apply(this.manager, id, await body(req, 2048)));
+      return true;
+    }
     if (path === '/api/loopx/health' && method === 'GET') { send(res, 200, await this.health()); return true; }
     if (path === '/api/loopx/capabilities' && method === 'GET') { send(res, 200, { agents: this.capabilities() }); return true; }
     if (path === '/api/loopx/workspaces' && method === 'GET') {

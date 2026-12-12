@@ -109,7 +109,7 @@ echo "$new" >"$snap/.loopx-workbench-release"
 busy_seen=''
 while :; do
   busy="$(curl -sf -m 5 --unix-socket "$socket" http://localhost/api/threads 2>/dev/null \
-    | node -e 'let b="";process.stdin.setEncoding("utf8");process.stdin.on("data",c=>b+=c);process.stdin.on("end",()=>{try{console.log(JSON.parse(b).filter(t=>t.status==="running").length)}catch{console.log("?")}})' \
+    | node -e 'let b="";process.stdin.setEncoding("utf8");process.stdin.on("data",c=>b+=c);process.stdin.on("end",()=>{try{console.log(JSON.parse(b).filter(t=>t.status==="running"||t.loopx?.handoffInProgress===true).length)}catch{console.log("?")}})' \
     || echo '?')"
   [ "$busy" = "0" ] && break
   [ "$busy" != "$busy_seen" ] && { say "waiting for $busy running thread(s) over there"; busy_seen="$busy"; }
