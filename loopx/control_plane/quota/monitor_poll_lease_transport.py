@@ -90,10 +90,10 @@ def _monitor_poll_receipt_path(runtime_root: Path, goal_id: str, effect_id: str)
 
 def _index_digest(index_path: Path) -> str | None:
     try:
-        content = index_path.read_bytes()
+        with index_path.open("rb") as handle:
+            return f"sha256:{hashlib.file_digest(handle, 'sha256').hexdigest()}"
     except FileNotFoundError:
         return None
-    return f"sha256:{hashlib.sha256(content).hexdigest()}"
 
 
 def _find_monitor_poll_turn(
