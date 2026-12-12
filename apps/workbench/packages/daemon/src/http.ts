@@ -289,8 +289,9 @@ export function normalizePreviewOrigins(raw: readonly string[] | string | undefi
   return [...seen].sort();
 }
 
+// Desktop VS Code nests its webview inside the vscode-app window. CSP checks both ancestors.
 const PLUGIN_EMBED_FRAME_ANCESTORS =
-  "'self' http://localhost:* https://localhost:* http://127.0.0.1:* https://127.0.0.1:* vscode-webview: chrome-extension: moz-extension:";
+  "'self' http://localhost:* https://localhost:* http://127.0.0.1:* https://127.0.0.1:* vscode-webview: vscode-file://vscode-app chrome-extension: moz-extension:";
 
 function allowsPluginEmbedFrame(req: IncomingMessage, url: URL): boolean {
   const embed = url.searchParams.get('embed');

@@ -15,7 +15,7 @@ test('Workbench HTML and SPA fallback enforce the same bounded frame ancestors, 
   assert.ok(address && typeof address === 'object');
   const base = 'http://127.0.0.1:' + address.port;
   const policy = ["frame-ancestors", "'self'", 'http://localhost:*', 'https://localhost:*',
-    'http://127.0.0.1:*', 'https://127.0.0.1:*', 'vscode-webview:', 'chrome-extension:', 'moz-extension:'];
+    'http://127.0.0.1:*', 'https://127.0.0.1:*', 'vscode-webview:', 'vscode-file://vscode-app', 'chrome-extension:', 'moz-extension:'];
   for (const [path, headers, surface, framed] of [
     ['/', {}, null, false],
     ['/goals/one', { 'Sec-Fetch-Dest': 'iframe' }, 'iframe', true],
