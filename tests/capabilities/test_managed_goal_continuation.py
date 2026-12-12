@@ -725,8 +725,101 @@ def test_material_review_exhausted_notice_acks_only_verified_receipts_and_omits_
     )
     empty_text = str(appended[-1]["text"])
     assert "--expect-material-page page-empty-receipts-2" in empty_text
+    assert "--limit 20 --expect-material-page page-empty-receipts-2" in empty_text
     assert "om_verified_1, om_unreviewed_2" in empty_text
     assert "loopx lark-inbox ack" not in empty_text
+
+
+def test_material_review_exhausted_notice_drain_command_replays_non_default_limit_page_verbatim(
+    tmp_path,
+):
+    """Running the exact drain command emitted in the exhausted notice must reproduce a limit=1 page with 2 pending items."""
+    import io
+    import json
+    import re
+    import shlex
+    from contextlib import redirect_stdout
+    from types import SimpleNamespace
+
+    from loopx.cli import main as cli_main
+    from loopx.extensions.lark.event_inbox import ingest_lark_event_inbox
+    from loopx.extensions.lark.routed_inbox import material_review_page
+
+    proj = tmp_path / "proj"
+    proj.mkdir(parents=True)
+    reg = tmp_path / "registry.json"
+    rt = tmp_path / "runtime"
+    rt.mkdir(parents=True)
+    base = ["--format", "json", "--registry", str(reg), "--runtime-root", str(rt)]
+
+    def run_cli(*args: str):
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = cli_main([*base, *args])
+        return rc, json.loads(buf.getvalue())
+
+    assert run_cli("connect", "--goal-id", "g1", "--project", str(proj), "--objective", "Test")[0] == 0
+    assert run_cli("register-agent", "--goal-id", "g1", "--agent-id", "worker", "--execute")[0] == 0
+    assert run_cli("extension", "install", "--bundled", "loopx-lark", "--execute")[0] == 0
+
+    cfg_path = proj / ".loopx" / "config" / "lark" / "event-inbox.json"
+    cfg_path.parent.mkdir(parents=True, exist_ok=True)
+    cfg_path.write_text(
+        json.dumps({
+            "schema_version": "lark_event_inbox_config_v0",
+            "enabled": True,
+            "inbox_dir": ".loopx/inbox/lark/limit1",
+            "capture_scope": "configured_chat_all",
+            "reply": {"enabled": True, "sender_profile": "bot-a", "sender_identity": "bot", "bot_display_name": "Bot", "chat_id": "oc_limit1"},
+            "material_review": {"enabled": True, "drain_limit": 1},
+        }),
+        encoding="utf-8",
+    )
+    reg_doc = json.loads(reg.read_text(encoding="utf-8"))
+    reg_doc["goals"][0].setdefault("control_plane", {})["lark_event_inbox"] = {
+        "enabled": True,
+        "config_path": ".loopx/config/lark/event-inbox.json",
+    }
+    reg.write_text(json.dumps(reg_doc, indent=2), encoding="utf-8")
+
+    assert ingest_lark_event_inbox(
+        project=proj,
+        config_path=cfg_path,
+        events=[
+            {"schema_version": "lark_event_inbox_event_v0", "event_id": "evt_l1", "message_id": "om_l1", "chat_id": "oc_limit1", "create_time": "2026-08-26T00:00:00Z", "content": "First pending item."},
+            {"schema_version": "lark_event_inbox_event_v0", "event_id": "evt_l2", "message_id": "om_l2", "chat_id": "oc_limit1", "create_time": "2026-08-26T00:01:00Z", "content": "Second pending item."},
+        ],
+        execute=True,
+    )["ok"] is True
+
+    page = material_review_page(project=proj, config_path=cfg_path, limit=1)
+    page_ref = str(page["material_review_page_ref"])
+    assert len(page["items"]) == 1
+
+    appended: list[dict[str, object]] = []
+    service = SimpleNamespace(
+        store=SimpleNamespace(
+            load_messages=lambda _sid: [],
+            append_message=lambda _sid, **kw: appended.append(kw),
+        ),
+        controller=SimpleNamespace(registry_path=reg, coordination_runtime_root=rt),
+    )
+    continuation._record_material_review_recovery_exhausted_notice(
+        service,
+        {"goal_id": "g1", "agent_id": "worker", "session_id": "s1"},
+        session="s1",
+        page_ref=page_ref,
+        drain_limit=1,
+    )
+    notice_text = str(appended[-1]["text"])
+    match = re.search(r"`(loopx lark-inbox drain [^`]+)`", notice_text)
+    assert match is not None, notice_text
+    argv = shlex.split(match.group(1))[1:]
+    assert "--limit" in argv and argv[argv.index("--limit") + 1] == "1", argv
+
+    rc_drain, drained = run_cli(*argv)
+    assert rc_drain == 0 and drained.get("ok") is True, drained
+    assert [item["message_id"] for item in drained["items"]] == [page["items"][0]["message_id"]]
 
 
 def test_task_lease_proof_allows_exact_generation_self_release_only_for_settled_todo(monkeypatch):

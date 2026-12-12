@@ -1170,3 +1170,85 @@ def test_direct_reply_skips_material_review_receipt_ledger_when_disabled(
         assert ledger_path.read_text(encoding="utf-8") == "{invalid-json"
     else:
         assert not ledger_path.exists()
+
+
+@pytest.mark.parametrize("mr_setting", [None, {"enabled": False}, {"enabled": True}])
+def test_drain_instruction_gates_autonomous_group_reply_guidance_on_material_review_enabled(
+    tmp_path: Path, mr_setting: dict[str, object] | None,
+) -> None:
+    """Reply-only routes (disabled or omitted material_review) must not receive autonomous group-reply guidance."""
+    from loopx.extensions.lark.event_inbox import inspect_lark_event_inbox
+
+    config = _config(tmp_path)
+    cfg_doc = json.loads(config.read_text(encoding="utf-8"))
+    if mr_setting is None:
+        cfg_doc.pop("material_review", None)
+    else:
+        cfg_doc["material_review"] = mr_setting
+    config.write_text(json.dumps(cfg_doc), encoding="utf-8")
+    _ingest(tmp_path, config)
+
+    drained = inspect_lark_event_inbox(project=tmp_path, config_path=config, limit=10)
+    instruction = str(drained.get("instruction") or "")
+    if mr_setting and mr_setting.get("enabled") is True:
+        assert "Decide autonomously" in instruction
+    else:
+        assert "Decide autonomously" not in instruction
+        assert "ordinary unaddressed group messages" not in instruction
+        assert "Send and verify any required reply" in instruction
+
+
+def test_mixed_collector_drain_scopes_autonomous_guidance_to_material_review_routes_only(
+    tmp_path: Path,
+) -> None:
+    """In a mixed collector, ordinary drain scopes autonomous guidance strictly to enabled route_keys."""
+    from loopx.extensions.lark.routed_inbox import inspect_routed_lark_event_inbox
+
+    route_mr_cfg = tmp_path / ".loopx" / "config" / "lark" / "route-mr.json"
+    route_reply_cfg = tmp_path / ".loopx" / "config" / "lark" / "route-reply.json"
+    route_mr_cfg.parent.mkdir(parents=True, exist_ok=True)
+    route_mr_cfg.write_text(
+        json.dumps({
+            "schema_version": "lark_event_inbox_config_v0",
+            "enabled": True,
+            "inbox_dir": ".loopx/inbox/lark/route-mr",
+            "capture_scope": "configured_chat_all",
+            "reply": {"enabled": True, "sender_profile": "bot-a", "sender_identity": "bot", "bot_display_name": "Bot", "chat_id": "oc_mr"},
+            "material_review": {"enabled": True, "drain_limit": 3},
+        }),
+        encoding="utf-8",
+    )
+    route_reply_cfg.write_text(
+        json.dumps({
+            "schema_version": "lark_event_inbox_config_v0",
+            "enabled": True,
+            "inbox_dir": ".loopx/inbox/lark/route-reply",
+            "capture_scope": "configured_chat_all",
+            "reply": {"enabled": True, "sender_profile": "bot-a", "sender_identity": "bot", "bot_display_name": "Bot", "chat_id": "oc_reply"},
+            "material_review": {"enabled": False},
+        }),
+        encoding="utf-8",
+    )
+    collector_cfg = tmp_path / ".loopx" / "config" / "lark" / "collector.json"
+    collector_cfg.write_text(
+        json.dumps({
+            "schema_version": "lark_event_collector_config_v1",
+            "enabled": True,
+            "service_name": "loopx-shared-context",
+            "event_key": "im.message.receive_v1",
+            "identity": "bot",
+            "supervisor": "systemd",
+            "consume_timeout": "30m",
+            "lark_cli_bin": "lark-cli",
+            "routes": [
+                {"route_key": "route-mr", "chat_id": "oc_mr", "event_inbox_config": ".loopx/config/lark/route-mr.json"},
+                {"route_key": "route-reply", "chat_id": "oc_reply", "event_inbox_config": ".loopx/config/lark/route-reply.json"},
+            ],
+        }),
+        encoding="utf-8",
+    )
+    mixed = inspect_routed_lark_event_inbox(project=tmp_path, config_path=collector_cfg, limit=10)
+    inst = str(mixed.get("instruction") or "")
+    assert "route-mr" in inst
+    assert "route-reply" not in inst
+    assert "do not autonomously reply to ordinary unaddressed group messages" in inst

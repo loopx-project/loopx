@@ -72,6 +72,67 @@ def _collector_routes(
     return Path(config["project"]), list(config["routes"])
 
 
+def _routed_inbox_instruction(
+    *,
+    project: str | Path,
+    routes: Sequence[Mapping[str, Any]],
+    material_only: bool,
+) -> str:
+    from .inbox_reply import material_review_event_receipt_enabled
+
+    if material_only:
+        return (
+            "Use each item's route_key to bind it to the stable requirement "
+            "context, then process it through the same Agent lane. Decide "
+            "autonomously per message—including ordinary unaddressed messages on "
+            "reply-enabled routes—whether to reply in thread and ACK, update or "
+            "replan canonical work, or settle silently via "
+            "`loopx lark-inbox material-review`. Message-scoped reply, reaction, "
+            "and ACK commands resolve the unique routed inbox while preserving "
+            "the item's source-context guidance."
+        )
+    enabled_routes = sorted(
+        str(route["route_key"])
+        for route in routes
+        if material_review_event_receipt_enabled(
+            load_lark_event_inbox_config(
+                project=project,
+                config_path=route["event_inbox_config_ref"],
+            )
+        )
+    )
+    if routes and len(enabled_routes) == len(routes):
+        return (
+            "Use each item's route_key to bind it to the stable requirement "
+            "context, then process it through the same Agent lane. Decide "
+            "autonomously per message—including ordinary unaddressed messages on "
+            "reply-enabled routes—whether to reply in thread and ACK, update or "
+            "replan canonical work, or settle silently via "
+            "`loopx lark-inbox material-review`. Message-scoped reply, reaction, "
+            "and ACK commands resolve the unique routed inbox while preserving "
+            "the item's source-context guidance."
+        )
+    if enabled_routes:
+        scoped = ", ".join(enabled_routes)
+        return (
+            "Use each item's route_key to bind it to the stable requirement "
+            "context, then process it through the same Agent lane. Only for "
+            f"material-review-enabled route(s) ({scoped}), decide autonomously "
+            "whether to reply in thread and ACK, update or replan canonical "
+            "work, or settle silently via `loopx lark-inbox material-review`; "
+            "for reply-only routes, keep directed-only handling and do not "
+            "autonomously reply to ordinary unaddressed group messages. "
+            "Message-scoped reply, reaction, and ACK commands resolve the unique "
+            "routed inbox while preserving the item's source-context guidance."
+        )
+    return (
+        "Use each item's route_key to bind it to the stable requirement "
+        "context, then process it through the same Agent lane. Message-scoped "
+        "reply, reaction, and ACK commands resolve the unique routed inbox while "
+        "preserving the item's source-context guidance."
+    )
+
+
 def inspect_routed_lark_event_inbox(
     *, project: str | Path, config_path: str | Path, limit: int = 20, material_only: bool = False
 ) -> dict[str, Any]:
@@ -146,15 +207,10 @@ def inspect_routed_lark_event_inbox(
         "chat_ids_returned": False,
         "route_keys_returned": bool(bounded),
         "profiles_returned": False,
-        "instruction": (
-            "Use each item's route_key to bind it to the stable requirement "
-            "context, then process it through the same Agent lane. Decide "
-            "autonomously per message—including ordinary unaddressed messages on "
-            "reply-enabled routes—whether to reply in thread and ACK, update or "
-            "replan canonical work, or settle silently via "
-            "`loopx lark-inbox material-review`. Message-scoped reply, reaction, "
-            "and ACK commands resolve the unique routed inbox while preserving "
-            "the item's source-context guidance."
+        "instruction": _routed_inbox_instruction(
+            project=project,
+            routes=routes,
+            material_only=material_only,
         ),
     }
 

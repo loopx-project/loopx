@@ -196,6 +196,7 @@ def _record_material_review_recovery_exhausted_notice(
             pass
     goal_id = str(actor.get("goal_id") or "").strip()
     agent_id = str(actor.get("agent_id") or "").strip()
+    bounded_limit = max(1, min(int(drain_limit), 100))
     receipt_rows: list[str] = []
     verified_unacked_ids: list[str] = []
     pending_ids: list[str] = []
@@ -218,7 +219,7 @@ def _record_material_review_recovery_exhausted_notice(
                 page = material_review_page(
                     project=inbox_project,
                     config_path=inbox_config,
-                    limit=max(1, min(int(drain_limit), 100)),
+                    limit=bounded_limit,
                     expected=page_ref,
                 )
                 for item in page.get("items") or []:
@@ -258,7 +259,7 @@ def _record_material_review_recovery_exhausted_notice(
     if goal_id and agent_id:
         lines.append(
             f"- Authorized readback: `loopx lark-inbox drain --goal-id {goal_id} --agent-id {agent_id} "
-            f"--expect-material-page {page_ref}`"
+            f"--limit {bounded_limit} --expect-material-page {page_ref}`"
         )
         if verified_unacked_ids:
             ack_flags = " ".join(f"--message-id {mid}" for mid in verified_unacked_ids)
