@@ -383,6 +383,7 @@ export type Item =
       /** From the turn's start to its end; until it ends, to the last thing that happened. */
       startedAt: string;
       endedAt: string | null;
+      replyAt?: string;
       /** Precomputed local image paths observed in this work block (for collapsed history folds). */
       images?: string[];
       done: boolean;
@@ -642,6 +643,7 @@ export function buildTimeline(events: StoredEvent[], speech: readonly VoiceTrans
   let running = false;
   let usage: Usage | null = null;
   let lastSample: UsageSample | null = null;
+  let lastReplyAt: string | undefined;
   let waiting: Extract<Item, { kind: 'waiting' }> | null = null;
 
   type Work = Extract<Item, { kind: 'work' }>;
@@ -798,6 +800,7 @@ export function buildTimeline(events: StoredEvent[], speech: readonly VoiceTrans
           items.push(open.answer);
         }
         open.answer.text += String(ev.data.text ?? '');
+        lastReplyAt = ev.ts;
         break;
 
       case 'message.replace': {
@@ -808,7 +811,10 @@ export function buildTimeline(events: StoredEvent[], speech: readonly VoiceTrans
           target.text = target.text.slice(0, -previous.length) + text;
           return true;
         };
-        if (open.answer?.turnId === turn && replace(open.answer)) break;
+        if (open.answer?.turnId === turn && replace(open.answer)) {
+          lastReplyAt = ev.ts;
+          break;
+        }
         for (const item of [...items].reverse()) {
           if (item.turnId !== turn || item.kind !== 'work') continue;
           const note = [...item.entries].reverse().find(entry => entry.kind === 'note' && entry.text.endsWith(previous));
@@ -1121,6 +1127,9 @@ export function buildTimeline(events: StoredEvent[], speech: readonly VoiceTrans
   }
   const withSummaries = addTurnSummaries(visibleItems, finished, stopped);
   const awaitingApproval = running && visibleItems.some((it) => (it.kind === 'approval' && it.decision === null) || (it.kind === 'input' && it.answer === null));
+  if (open.work && open.answer?.turnId === open.work.turnId && open.answer.text.trim() && !awaitingApproval) {
+    open.work.replyAt = lastReplyAt;
+  }
   return {
     items: withVoiceItems(withSummaries, events, speech),
     lastSeq,
@@ -1302,6 +1311,13 @@ function wholeDurationLabel(seconds: number): string {
 export function durationLabel(startedAt: string, endedAt: string | null): string {
   if (!endedAt) return '';
   return wholeDurationLabel((Date.parse(endedAt) - Date.parse(startedAt)) / 1000);
+}
+
+// Allow short gaps between streamed chunks. Silence only changes the label, never turn ownership.
+export function workWaitDuration(work: Extract<Item, { kind: 'work' }>, now: string, busy: boolean): string {
+  if (!work.timed || busy || !work.replyAt) return '';
+  const seconds = (Date.parse(now) - Date.parse(work.replyAt)) / 1000;
+  return seconds >= 15 ? wholeDurationLabel(seconds) : '';
 }
 
 /** A tool call's own duration. Short calls keep one decimal, so instant calls do not all read "0s". */
