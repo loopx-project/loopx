@@ -209,6 +209,30 @@ def _compact_scheduler_hint(scheduler_hint: Mapping[str, object]) -> dict[str, o
     }
 
 
+AUTOMATION_PROMPT_UPGRADE_COMPACT_FIELDS = (
+    "required", "blocks_should_run", "upgrade_kind", "query_has_agent_id",
+    "registry_migration_required", "migration_id", "agent_model", "registered_agents",
+)
+DIAGNOSE_IDENTITY_RETRY_COMMAND_LIMIT = 2
+
+
+def _compact_automation_prompt_upgrade(upgrade: Mapping[str, object]) -> dict[str, object]:
+    """Keep the typed unscoped-query vs registry-migration distinction bounded."""
+    compact: dict[str, object] = {
+        key: upgrade.get(key)
+        for key in AUTOMATION_PROMPT_UPGRADE_COMPACT_FIELDS
+        if upgrade.get(key) is not None
+    }
+    bounded = [
+        {"agent_id": row.get("agent_id"), "command": row.get("command")}
+        for row in _as_items(upgrade.get("identity_retry_commands"))
+        if isinstance(row, Mapping) and row.get("command")
+    ][:DIAGNOSE_IDENTITY_RETRY_COMMAND_LIMIT]
+    if bounded:
+        compact["identity_retry_commands"] = bounded
+    return compact
+
+
 def _compact_quota_signals(quota: Mapping[str, object]) -> dict[str, object]:
     keys = (
         "ok", "decision", "should_run", "state", "effective_action", "actionable_by_codex",
@@ -221,6 +245,9 @@ def _compact_quota_signals(quota: Mapping[str, object]) -> dict[str, object]:
     signals: dict[str, object] = {key: quota.get(key) for key in keys if key in quota}
     signals["action_required"] = _quota_user_action_required(quota)
     signals["open_count"] = _quota_user_open_count(quota)
+    upgrade = _as_mapping(quota.get("automation_prompt_upgrade"))
+    if upgrade:
+        signals["automation_prompt_upgrade"] = _compact_automation_prompt_upgrade(upgrade)
     scheduler_hint = _compact_scheduler_hint(_as_mapping(quota.get("scheduler_hint")))
     if scheduler_hint:
         signals["scheduler_hint"] = scheduler_hint

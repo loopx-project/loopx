@@ -20,6 +20,7 @@ from .control_plane.status.contract_projection import (
     STATUS_CONTRACT_SIGNAL_LIMIT as STATUS_CONTRACT_SIGNAL_LIMIT,
 )
 from .control_plane.status.diagnose_projection import (
+    DIAGNOSE_IDENTITY_RETRY_COMMAND_LIMIT as DIAGNOSE_IDENTITY_RETRY_COMMAND_LIMIT,
     _as_items as _as_items,
     _as_mapping as _as_mapping,
     _attention_items as _attention_items,
@@ -111,12 +112,45 @@ def _quota_for_goal(
         }
 
 
+def _identity_retry_commands(
+    *,
+    quota: Mapping[str, object],
+    agent_id: str | None,
+    registry_arg: str,
+    quoted_goal: str,
+    caps_arg: str,
+    scheduler_args: str,
+) -> list[str]:
+    """Project the unscoped-query retry with explicitly registered identities.
+
+    Only an unscoped query (no caller identity, clean peer_v1 registry) gets
+    these; a genuine registry migration keeps its heartbeat-rebuild guidance.
+    Identities come from the typed guard payload, never inferred from the caller.
+    """
+    if agent_id:
+        return []
+    upgrade = _as_mapping(quota.get("automation_prompt_upgrade"))
+    if upgrade.get("upgrade_kind") != "unscoped_query":
+        return []
+    retries = [
+        str(row.get("agent_id"))
+        for row in _as_items(upgrade.get("identity_retry_commands"))
+        if isinstance(row, Mapping) and row.get("agent_id")
+    ]
+    return [
+        f"loopx --registry {registry_arg} --format json quota should-run "
+        f"--goal-id {quoted_goal} --agent-id {shlex.quote(retry_agent)}{caps_arg}{scheduler_args}"
+        for retry_agent in retries[:DIAGNOSE_IDENTITY_RETRY_COMMAND_LIMIT]
+    ]
+
+
 def _agent_commands(
     *,
     goal_id: str | None,
     registry_path: Path,
     limit: int,
     agent_id: str | None,
+    quota: Mapping[str, object] | None = None,
     available_capabilities: object = None,
     capability_args: str | None = None,
 ) -> list[str]:
@@ -141,6 +175,16 @@ def _agent_commands(
         commands.append(
             f"loopx --registry {registry_arg} --format json quota should-run "
             f"--goal-id {quoted_goal}{agent_arg}{caps_arg}{scheduler_args}"
+        )
+        commands.extend(
+            _identity_retry_commands(
+                quota=quota or {},
+                agent_id=agent_id,
+                registry_arg=registry_arg,
+                quoted_goal=quoted_goal,
+                caps_arg=caps_arg,
+                scheduler_args=scheduler_args,
+            )
         )
         commands.append(
             f"loopx --registry {registry_arg} history --goal-id {quoted_goal} --limit {bounded_limit}"
@@ -203,6 +247,7 @@ def _build_goal_packet(
             registry_path=registry_path,
             limit=limit,
             agent_id=agent_id,
+            quota=quota,
             available_capabilities=available_capabilities,
             capability_args=capability_args,
         ),

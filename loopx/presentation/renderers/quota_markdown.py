@@ -553,6 +553,12 @@ def render_quota_should_run_markdown(payload: dict[str, Any]) -> str:
             f"contract={automation_prompt_upgrade.get('contract')} "
             f"migration_id={automation_prompt_upgrade.get('migration_id')}"
         )
+        if automation_prompt_upgrade.get("upgrade_kind"):
+            lines.append(
+                "- automation_prompt_upgrade_kind: "
+                f"{automation_prompt_upgrade.get('upgrade_kind')} "
+                f"query_has_agent_id={automation_prompt_upgrade.get('query_has_agent_id')}"
+            )
         if automation_prompt_upgrade.get("recommended_action"):
             lines.append(f"- automation_prompt_upgrade_action: {automation_prompt_upgrade.get('recommended_action')}")
         for example in as_list(automation_prompt_upgrade.get("agent_example_commands")):
@@ -560,6 +566,12 @@ def render_quota_should_run_markdown(payload: dict[str, Any]) -> str:
                 lines.append(
                     f"- automation_prompt_upgrade_agent[{example.get('agent_id')}]: "
                     f"{example.get('command')}"
+                )
+        for retry in as_list(automation_prompt_upgrade.get("identity_retry_commands")):
+            if isinstance(retry, dict) and retry.get("command"):
+                lines.append(
+                    f"- automation_prompt_upgrade_retry[{retry.get('agent_id')}]: "
+                    f"{retry.get('command')}"
                 )
         if automation_prompt_upgrade.get("completion_command"):
             lines.append(

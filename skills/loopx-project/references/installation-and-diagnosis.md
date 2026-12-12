@@ -118,6 +118,22 @@ If the target goal is known:
 loopx diagnose --goal-id <STABLE_GOAL_ID>
 ```
 
+On a `peer_v1` goal with `coordination.registered_agents`, an unscoped query
+(no `--agent-id`) returns `automation_prompt_upgrade_required` with
+`should_run=false` because the query itself has no agent identity; this alone
+is not evidence that an installed automation is broken. Retry with an
+explicitly selected registered identity:
+
+```bash
+loopx diagnose --goal-id <STABLE_GOAL_ID> --agent-id <registered-agent>
+```
+
+Registered identities are listed in the packet
+(`quota_signals.automation_prompt_upgrade.registered_agents`). Only regenerate
+installed heartbeats when the packet reports the registry migration guard
+(`upgrade_kind=registry_migration`); do not rebuild heartbeats for
+`unscoped_query`.
+
 The `diagnose` command is not the final judge. It returns compact
 `status`, `quota should-run`, todo, interaction-contract, and boundary signals
 plus a reasoning checklist. Use those signals as evidence, then answer in your

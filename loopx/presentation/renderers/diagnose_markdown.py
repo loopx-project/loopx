@@ -106,6 +106,17 @@ def _append_machine_signals(
             f"- quota_reason: {markdown_scalar(quota.get('reason'))}",
         ]
     )
+    upgrade = _as_mapping(quota.get("automation_prompt_upgrade"))
+    if upgrade:
+        registered = ",".join(
+            str(agent) for agent in _as_items(upgrade.get("registered_agents"))
+        )
+        lines.append(
+            "- quota_automation_prompt_upgrade: "
+            f"upgrade_kind=`{upgrade.get('upgrade_kind')}` "
+            f"query_has_agent_id=`{upgrade.get('query_has_agent_id')}` "
+            f"registered_agents=`{registered}`"
+        )
     goal_frontier_line = _goal_frontier_projection_line(
         _as_mapping(quota.get("goal_frontier_projection"))
     )

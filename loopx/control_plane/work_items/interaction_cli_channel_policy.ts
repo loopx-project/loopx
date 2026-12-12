@@ -198,6 +198,22 @@ function automationPromptUpgradeCliActions(
   goalId: string,
 ): string[] {
   const actions: string[] = [];
+  // An unscoped query (no --agent-id on a clean peer_v1 registry) closes with
+  // an explicitly identified retry, not a heartbeat rebuild.
+  const retryCommands = Array.isArray(upgrade.identity_retry_commands)
+    ? upgrade.identity_retry_commands
+    : [];
+  if (upgrade.upgrade_kind === "unscoped_query" || retryCommands.length > 0) {
+    for (const item of retryCommands) {
+      if (item && typeof item === "object" && !Array.isArray(item)) {
+        const command = asString((item as JsonObject).command).trim();
+        if (command) actions.push(command);
+      }
+    }
+    return actions.length > 0
+      ? actions
+      : [`${commandPrefix} --format json quota should-run --goal-id ${goalId} --agent-id <registered-agent>`];
+  }
   if (Array.isArray(upgrade.agent_example_commands)) {
     for (const item of upgrade.agent_example_commands) {
       if (item && typeof item === "object" && !Array.isArray(item)) {

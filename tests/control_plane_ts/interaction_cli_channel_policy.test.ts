@@ -131,3 +131,49 @@ test("interaction CLI channel policy owns spend policy, auxiliary monitor availa
   assert.throws(() => projectInteractionNextCliActions("bad"), EffectRuntimeRequestError);
   assert.throws(() => projectInteractionCliChannel(null), EffectRuntimeRequestError);
 });
+
+test("unscoped automation prompt upgrade projects an identity retry, not a heartbeat rebuild", () => {
+  const retry = projectInteractionNextCliActions({
+    mode: "automation_prompt_upgrade",
+    goal_id: "g1",
+    command_prefix: "loopx",
+    automation_prompt_upgrade: {
+      upgrade_kind: "unscoped_query",
+      registered_agents: ["agent-a", "agent-b"],
+      identity_retry_commands: [
+        { agent_id: "agent-a", command: "loopx --format json quota should-run --goal-id g1 --agent-id agent-a" },
+        { agent_id: "agent-b", command: "loopx --format json quota should-run --goal-id g1 --agent-id agent-b" },
+      ],
+    },
+  });
+  assert.deepEqual(retry.next_cli_actions, [
+    "loopx --format json quota should-run --goal-id g1 --agent-id agent-a",
+    "loopx --format json quota should-run --goal-id g1 --agent-id agent-b",
+  ]);
+
+  // Without projected retry commands the fallback still closes the identity
+  // gap with an explicitly identified rerun instead of a rebuild.
+  const fallback = projectInteractionNextCliActions({
+    mode: "automation_prompt_upgrade",
+    goal_id: "g1",
+    command_prefix: "loopx",
+    automation_prompt_upgrade: { upgrade_kind: "unscoped_query", registered_agents: ["agent-a"] },
+  });
+  assert.deepEqual(fallback.next_cli_actions, [
+    "loopx --format json quota should-run --goal-id g1 --agent-id <registered-agent>",
+  ]);
+
+  // The registry-migration side keeps the installed-heartbeat rebuild actions.
+  const migration = projectInteractionNextCliActions({
+    mode: "automation_prompt_upgrade",
+    goal_id: "g1",
+    command_prefix: "loopx",
+    automation_prompt_upgrade: {
+      upgrade_kind: "registry_migration",
+      completion_command: "loopx configure-goal --goal-id g1 --ack-automation-prompt-migration m1 --execute",
+    },
+  });
+  assert.deepEqual(migration.next_cli_actions, [
+    "loopx configure-goal --goal-id g1 --ack-automation-prompt-migration m1 --execute",
+  ]);
+});
