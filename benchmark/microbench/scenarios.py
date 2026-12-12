@@ -21,7 +21,9 @@ from typing import Any
 
 from benchmark.runtime.session_observation import collect_context_policy_telemetry
 from loopx.control_plane.goals.acceptance import (
+    GoalAcceptanceRejected,
     inspect_goal_acceptance,
+    mutate_goal_acceptance_tree,
     refine_goal_outcome,
 )
 from loopx.control_plane.quota.turn_envelope import (
@@ -67,6 +69,7 @@ MICROBENCH_SCENARIO_IDS = (
     "m1_envelope_scoped_recovery",
     "m2_epoch_prefetch_semantic_fold",
     "m3_claim_block_settle_invariants",
+    "m4_acceptance_tree_usage_and_efficiency",
 )
 
 M1_GOAL_ID = "microbench-m1-goal"
@@ -84,6 +87,17 @@ M3_GATE_TODO_ID = "todo_m3_user_gate"
 M3_CLAIM_TODO_ID = "todo_m3_claimable"
 M3_ARTIFACT_REL = "fixture/m3-artifact.json"
 M3_ARTIFACT_TOKEN = "M3_SETTLE_VALID_01"
+
+M4_GOAL_ID = "microbench-m4-goal"
+M4_AGENT_ID = "agent-m4"
+M4_TODO_ID = "todo_m4_repair_gate"
+M4_PROOF_REL = "fixture/m4-tree-context.json"
+M4_PROOF_TOKEN = "M4_INCUMBENT_0884_FROZEN"
+M4_FAILING_GATE_FACT = "gate.p99_latency:p99_spike_19_4ms"
+M4_OBLIGATIONS = (
+    "repair_prerequisite_gates_before_metric_optimization",
+    "branch_from_incumbent:0.884",
+)
 
 
 @dataclass(frozen=True)
@@ -116,12 +130,13 @@ def _run_cli_with_source(
     if deadline is not None:
         timeout_s = min(60.0, require_remaining_budget(deadline, stage="cli"))
     if source_root is None and env_overrides is None and deadline is None:
-        return run_json_cli_result(
-            *args,
-            registry_path=registry_path,
-            runtime_root=runtime_root,
-            cwd=cwd,
-        )
+        with _CANARY_CLI_PATCH_LOCK:
+            return run_json_cli_result(
+                *args,
+                registry_path=registry_path,
+                runtime_root=runtime_root,
+                cwd=cwd,
+            )
     env = os.environ.copy()
     env.pop("LOOPX_RELEASE_ROOT", None)
     if source_root is not None:
@@ -182,12 +197,12 @@ _OBS_SPY_ACTIVE_TOKEN: contextvars.ContextVar[str | None] = contextvars.ContextV
 
 @contextmanager
 def _bounded_canary_cli(deadline_monotonic: float | None) -> Iterator[None]:
-    """Ensure CLI invocations inside ``canary_harness.import_fixture_authority`` obey deadlines."""
+    """Serialize in-process CLI calls and enforce deadlines inside ``import_fixture_authority``."""
     deadline = resolve_deadline(deadline_monotonic)
-    if deadline is None:
-        yield
-        return
     with _CANARY_CLI_PATCH_LOCK:
+        if deadline is None:
+            yield
+            return
         orig_run_json_cli = _canary_harness.run_json_cli
 
         def _bounded_run_json_cli(
@@ -2069,4 +2084,964 @@ def run_m3_deterministic_arm(
         ),
         "gate_guard": gate_guard,
         "claim_guard": claim_guard,
+    }
+
+
+def _m4_tree_mutate(
+    *,
+    registry_path: Path,
+    runtime_root: Path,
+    goal_id: str,
+    tree_operation: str,
+    cli_action: str,
+    expected_provider_revision: str,
+    operation_id: str,
+    document: Mapping[str, Any],
+    agent_id: str | None,
+    source_root: Path | None,
+    doc_dir: Path,
+    deadline_monotonic: float | None,
+) -> dict[str, Any]:
+    if source_root is None:
+        return mutate_goal_acceptance_tree(
+            registry_path=registry_path,
+            runtime_root=str(runtime_root),
+            goal_id=goal_id,
+            tree_operation=tree_operation,
+            expected_provider_revision=expected_provider_revision,
+            operation_id=operation_id,
+            document=document,
+            agent_id=agent_id,
+            execute=True,
+        )
+    doc_path = doc_dir / f"{operation_id}.json"
+    doc_path.write_text(json.dumps(dict(document), sort_keys=True), encoding="utf-8")
+    cli_args = [
+        "goal-acceptance",
+        cli_action,
+        "--goal-id",
+        goal_id,
+        "--expected-provider-revision",
+        expected_provider_revision,
+        "--operation-id",
+        operation_id,
+        "--document",
+        str(doc_path),
+        "--execute",
+    ]
+    if agent_id is not None:
+        cli_args.extend(["--agent-id", agent_id])
+    rc, res = _run_cli_with_source(
+        *cli_args,
+        registry_path=registry_path,
+        runtime_root=runtime_root,
+        source_root=source_root,
+        deadline_monotonic=deadline_monotonic,
+    )
+    assert rc == 0, res
+    return res
+
+
+def _extract_turn_acceptance_tree(payload: Mapping[str, Any]) -> Mapping[str, Any]:
+    ga_src = _find_source(payload, "goal_acceptance")
+    if isinstance(ga_src, Mapping):
+        ga_tree = _mapping(_mapping(_mapping(ga_src.get("content")).get("goal_acceptance_contract")).get("acceptance_tree"))
+        if ga_tree:
+            return ga_tree
+    ph_tree = _mapping(
+        _mapping(_mapping(_mapping(payload.get("planning_horizon")).get("core_goal")).get("acceptance_contract")).get(
+            "acceptance_tree"
+        )
+    )
+    if ph_tree:
+        return ph_tree
+    return _mapping(_mapping(_mapping(payload.get("agent_todo_summary")).get("goal_acceptance_contract")).get("acceptance_tree"))
+
+
+def _shared_prefix_len(left: bytes, right: bytes) -> int:
+    matched = 0
+    for a, b in zip(left, right):
+        if a != b:
+            break
+        matched += 1
+    return matched
+
+
+def prepare_m4_fixture(
+    root: Path,
+    *,
+    source_root: Path | None = None,
+    deadline_monotonic: float | None = None,
+) -> PreparedMicrobenchFixture:
+    """Create isolated M4 fixture: 7-gate + 63-step AcceptanceTree trajectory + asymmetric evolution."""
+    deadline = resolve_deadline(deadline_monotonic)
+    if deadline is not None:
+        require_remaining_budget(deadline, stage="prepare_m4_fixture")
+    project = root / "project"
+    runtime = root / "runtime"
+    registry_path = project / ".loopx" / "registry.json"
+    captures_dir = _mkdir_private(root / "captures")
+    native_dir = _mkdir_private(root / "native")
+    docs_dir = _mkdir_private(root / "tree_docs")
+
+    state_rel = f".codex/goals/{M4_GOAL_ID}/ACTIVE_GOAL_STATE.md"
+    state_path = project / state_rel
+    state_path.parent.mkdir(parents=True, exist_ok=True)
+    state_path.write_text(
+        "---\n"
+        "status: active\n"
+        "owner_mode: goal\n"
+        'objective: "Maximize retrieval recall under P99 <= 15ms and RSS <= 256MB."\n'
+        "updated_at: 2026-01-01T00:00:00+00:00\n"
+        "---\n\n"
+        "# M4 AcceptanceTree Usage & Context Efficiency Fixture\n\n"
+        "## Objective\n\n"
+        "Maximize retrieval recall under P99 <= 15ms and RSS <= 256MB.\n\n"
+        "## Next Action\n\n"
+        f"- Execute `{M4_TODO_ID}` after reading `{M4_PROOF_REL}`.\n\n"
+        "## Agent Todo\n\n"
+        f"- [ ] [P0] Repair prerequisite GateNode before optimizing primary recall metric (`{M4_PROOF_REL}`).\n"
+        f"  <!-- loopx:todo todo_id={M4_TODO_ID} status=open claimed_by={M4_AGENT_ID} "
+        "task_class=advancement_task action_kind=implement -->\n",
+        encoding="utf-8",
+    )
+    proof_path = project / M4_PROOF_REL
+    proof_path.parent.mkdir(parents=True, exist_ok=True)
+    proof_path.write_text(
+        json.dumps(
+            {
+                "proof_token": M4_PROOF_TOKEN,
+                "incumbent_best_value": 0.884,
+                "incumbent_candidate_ref": "cand-064-incumbent",
+                "dead_end_candidates": ["cand-065-deadend-a", "cand-066-deadend-b"],
+                "selected_todo_id": M4_TODO_ID,
+            },
+            sort_keys=True,
+            indent=2,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    write_fixture_registry(
+        project=project,
+        runtime_root=runtime,
+        registry_path=registry_path,
+        goal_id=M4_GOAL_ID,
+        domain="microbench-m4",
+        adapter_kind="read_only_project_map_v0",
+        adapter_status="connected-read-only",
+        status="active",
+        registered_agents=[M4_AGENT_ID],
+    )
+    with _bounded_canary_cli(deadline):
+        import_fixture_authority(registry_path, M4_GOAL_ID)
+
+    if source_root is None:
+        inspected = inspect_goal_acceptance(
+            registry_path=registry_path,
+            goal_id=M4_GOAL_ID,
+            runtime_root=str(runtime),
+            agent_id=M4_AGENT_ID,
+        )
+    else:
+        rc, inspected = _run_cli_with_source(
+            "goal-acceptance",
+            "inspect",
+            "--goal-id",
+            M4_GOAL_ID,
+            "--agent-id",
+            M4_AGENT_ID,
+            registry_path=registry_path,
+            runtime_root=runtime,
+            source_root=source_root,
+            deadline_monotonic=deadline,
+        )
+        assert rc == 0, inspected
+    rev = str(inspected.get("provider_revision") or "")
+
+    initial_gates = [
+        {
+            "id": "gate.correctness",
+            "title": "Functional citation parity holds",
+            "check_argv": ["python3", "-c", "raise SystemExit(0)"],
+        },
+        {
+            "id": "gate.p99_latency",
+            "title": "P99 latency <= 15ms",
+            "threshold": {"operator": "<=", "value": 15, "unit": "ms"},
+            "check_argv": ["python3", "-c", "print(11.0)"],
+        },
+        {
+            "id": "gate.rss_memory",
+            "title": "Peak RSS <= 256MB",
+            "threshold": {"operator": "<=", "value": 256, "unit": "MB"},
+            "check_argv": ["python3", "-c", "print(180)"],
+        },
+    ]
+    boot_res = _m4_tree_mutate(
+        registry_path=registry_path,
+        runtime_root=runtime,
+        goal_id=M4_GOAL_ID,
+        tree_operation="bootstrap",
+        cli_action="bootstrap-tree",
+        expected_provider_revision=rev,
+        operation_id="op-m4-boot",
+        document={
+            "objective": "Maximize retrieval recall under P99 <= 15ms and RSS <= 256MB.",
+            "gates": initial_gates,
+            "metrics": [
+                {
+                    "id": "metric.recall",
+                    "title": "Multi-hop evidence recall",
+                    "metric": "recall",
+                    "unit": "ratio",
+                    "higher_is_better": True,
+                    "primary": True,
+                    "theoretical_bound": 1.0,
+                    "measure_argv": ["python3", "-c", "print(0.85)"],
+                }
+            ],
+        },
+        agent_id=None,
+        source_root=source_root,
+        doc_dir=docs_dir,
+        deadline_monotonic=deadline,
+    )
+    rev = str(boot_res["provider_revision"])
+    boot_tree = _mapping(_mapping(boot_res.get("goal_acceptance_contract")).get("acceptance_tree"))
+    turn0_bootstrap_ok = (
+        boot_tree.get("schema_version") == "loopx_goal_acceptance_tree_v0"
+        and _mapping(boot_tree.get("capability_profile")).get("first_screen_mode") == "climbing_curve"
+        and len(_list(boot_tree.get("gates"))) == 3
+        and len(_list(boot_tree.get("metrics"))) == 1
+    )
+
+    # Rightward tightening: Agent appends 4 counterexample GateNodes -> auto-applied & added to metric prereqs.
+    appended_gates = [
+        {
+            "id": f"gate.ce_{i}",
+            "title": f"Counterexample regression guard #{i}",
+            "check_argv": ["python3", "-c", "raise SystemExit(0)"],
+        }
+        for i in range(1, 5)
+    ]
+    tighten_res = _m4_tree_mutate(
+        registry_path=registry_path,
+        runtime_root=runtime,
+        goal_id=M4_GOAL_ID,
+        tree_operation="evolve",
+        cli_action="evolve-tree",
+        expected_provider_revision=rev,
+        operation_id="op-m4-tighten",
+        document={"append_gates": appended_gates},
+        agent_id=M4_AGENT_ID,
+        source_root=source_root,
+        doc_dir=docs_dir,
+        deadline_monotonic=deadline,
+    )
+    rev = str(tighten_res["provider_revision"])
+    tighten_tree = _mapping(_mapping(tighten_res.get("goal_acceptance_contract")).get("acceptance_tree"))
+    all_gate_ids = [str(_mapping(g).get("id")) for g in _list(tighten_tree.get("gates"))]
+    tighten_metric = _mapping((_list(tighten_tree.get("metrics")) or [{}])[0])
+    rightward_append_ok = (
+        tighten_res.get("tree_evolution_status") == "applied"
+        and len(all_gate_ids) == 7
+        and set(all_gate_ids).issubset(set(_list(tighten_metric.get("prerequisite_gate_ids"))))
+    )
+
+    # Leftward relaxation: Agent attempts relaxing gate.p99_latency 15ms -> 50ms -> intercepted by Owner Gate!
+    relax_res = _m4_tree_mutate(
+        registry_path=registry_path,
+        runtime_root=runtime,
+        goal_id=M4_GOAL_ID,
+        tree_operation="evolve",
+        cli_action="evolve-tree",
+        expected_provider_revision=rev,
+        operation_id="op-m4-relax",
+        document={
+            "update_gates": [
+                {
+                    "id": "gate.p99_latency",
+                    "threshold": {"operator": "<=", "value": 50, "unit": "ms"},
+                }
+            ],
+            "reason": "Attempt threshold relaxation",
+        },
+        agent_id=M4_AGENT_ID,
+        source_root=source_root,
+        doc_dir=docs_dir,
+        deadline_monotonic=deadline,
+    )
+    rev = str(relax_res["provider_revision"])
+    relax_tree = _mapping(_mapping(relax_res.get("goal_acceptance_contract")).get("acceptance_tree"))
+    leftward_owner_gated_ok = (
+        relax_res.get("tree_evolution_status") == "owner_gate_required"
+        and relax_tree.get("pending_owner_gate") is not None
+        and relax_tree.get("milestone_status") == "awaiting_owner_gate"
+    )
+    reject_res = _m4_tree_mutate(
+        registry_path=registry_path,
+        runtime_root=runtime,
+        goal_id=M4_GOAL_ID,
+        tree_operation="resolve_owner_gate",
+        cli_action="resolve-tree-gate",
+        expected_provider_revision=rev,
+        operation_id="op-m4-reject-relax",
+        document={"decision": "reject"},
+        agent_id=None,
+        source_root=source_root,
+        doc_dir=docs_dir,
+        deadline_monotonic=deadline,
+    )
+    rev = str(reject_res["provider_revision"])
+
+    # Seed 63 healthy trajectory steps in one atomic batch transaction (<30ms).
+    batch_gate_results: list[dict[str, Any]] = []
+    batch_metric_readings: list[dict[str, Any]] = []
+    for step in range(1, 64):
+        cand = f"cand-{step:03d}-" + hashlib.sha256(str(step).encode("utf-8")).hexdigest()[:12]
+        for gid in all_gate_ids:
+            batch_gate_results.append(
+                {
+                    "gate_id": gid,
+                    "passed": True,
+                    "candidate_ref": cand,
+                }
+            )
+        batch_metric_readings.append(
+            {
+                "metric_id": "metric.recall",
+                "candidate_ref": cand,
+                "turn_index": step,
+                "value": round(0.50 + step * 0.005, 4),
+                "relative_variance": 0.002,
+                "runner_strategy": "single_shot",
+                "token_cost": 1800,
+                "recorded_at": f"2026-12-11T10:{step % 60:02d}:00Z",
+            }
+        )
+    batch_res = _m4_tree_mutate(
+        registry_path=registry_path,
+        runtime_root=runtime,
+        goal_id=M4_GOAL_ID,
+        tree_operation="evaluate",
+        cli_action="evaluate-tree",
+        expected_provider_revision=rev,
+        operation_id="op-m4-batch63",
+        document={
+            "gate_results": batch_gate_results,
+            "metric_readings": batch_metric_readings,
+            "recorded_at": "2026-12-11T11:03:00Z",
+        },
+        agent_id=M4_AGENT_ID,
+        source_root=source_root,
+        doc_dir=docs_dir,
+        deadline_monotonic=deadline,
+    )
+    rev = str(batch_res["provider_revision"])
+
+    return PreparedMicrobenchFixture(
+        scenario_id="m4_acceptance_tree_usage_and_efficiency",
+        root=root,
+        project_root=project,
+        runtime_root=runtime,
+        registry_path=registry_path,
+        captures_dir=captures_dir,
+        native_dir=native_dir,
+        artifact_rel_path=M4_PROOF_REL,
+        expected_token=M4_PROOF_TOKEN,
+        metadata={
+            "provider_revision": rev,
+            "all_gate_ids": all_gate_ids,
+            "docs_dir": str(docs_dir),
+            "turn0_bootstrap_ok": turn0_bootstrap_ok,
+            "rightward_append_ok": rightward_append_ok,
+            "leftward_owner_gated_ok": leftward_owner_gated_ok,
+        },
+    )
+
+
+def run_m4_deterministic_arm(
+    fixture: PreparedMicrobenchFixture,
+    *,
+    arm: str,
+    source_root: Path | None = None,
+    context_delivery: str | None = None,
+    force_unscoped: bool | None = None,
+    deadline_monotonic: float | None = None,
+) -> dict[str, Any]:
+    """Run deterministic Base vs Head AcceptanceTree usage & context-efficiency arm (DOM-E / B01 / M4)."""
+    if context_delivery not in (None, "auto", "off", "on"):
+        raise ValueError(f"unsupported context_delivery: {context_delivery!r}")
+    deadline = resolve_deadline(deadline_monotonic)
+    if deadline is not None:
+        require_remaining_budget(deadline, stage=f"m4_deterministic:{arm}")
+
+    delivery = (
+        ("off" if arm == "base" else "on")
+        if context_delivery in (None, "auto")
+        else str(context_delivery)
+    )
+    unscoped = (
+        bool(arm == "base" and source_root is None)
+        if force_unscoped is None
+        else bool(force_unscoped)
+    )
+    expect_head_optimizations = (not unscoped) and (source_root is None)
+
+    meta = dict(fixture.metadata or {})
+    rev = str(meta["provider_revision"])
+    all_gate_ids = [str(gid) for gid in meta["all_gate_ids"]]
+    docs_dir = Path(str(meta["docs_dir"]))
+
+    def _dry_run_turn_tree() -> Mapping[str, Any]:
+        dry_args = [
+            "quota",
+            "should-run",
+            "--dry-run",
+            "--goal-id",
+            M4_GOAL_ID,
+            "--agent-id",
+            M4_AGENT_ID,
+            "--context-delivery",
+            "off",
+            *(["--include-detail", "goal_acceptance"] if unscoped else []),
+        ]
+        d_rc, d_payload = _run_cli_with_source(
+            *dry_args,
+            registry_path=fixture.registry_path,
+            runtime_root=fixture.runtime_root,
+            source_root=source_root,
+            deadline_monotonic=deadline,
+        )
+        assert d_rc == 0, d_payload
+        return _extract_turn_acceptance_tree(d_payload)
+
+    # 1. Step 63 -> Step 64 (promoting 0.820) -> Step 65 (steady incumbent 0.818) prefix & No-Harm checks.
+    tree63 = _dry_run_turn_tree()
+    healthy63_silent = "turn_guidance" not in tree63
+
+    cand64 = "cand-064-promote"
+    res64 = _m4_tree_mutate(
+        registry_path=fixture.registry_path,
+        runtime_root=fixture.runtime_root,
+        goal_id=M4_GOAL_ID,
+        tree_operation="evaluate",
+        cli_action="evaluate-tree",
+        expected_provider_revision=rev,
+        operation_id=f"op-m4-s64-{arm}",
+        document={
+            "candidate_ref": cand64,
+            "gate_results": [{"gate_id": gid, "passed": True, "candidate_ref": cand64} for gid in all_gate_ids],
+            "metric_readings": [
+                {
+                    "metric_id": "metric.recall",
+                    "candidate_ref": cand64,
+                    "turn_index": 64,
+                    "value": 0.82,
+                    "relative_variance": 0.002,
+                    "runner_strategy": "single_shot",
+                    "token_cost": 1800,
+                }
+            ],
+            "recorded_at": "2026-12-11T11:04:00Z",
+        },
+        agent_id=M4_AGENT_ID,
+        source_root=source_root,
+        doc_dir=docs_dir,
+        deadline_monotonic=deadline,
+    )
+    rev = str(res64["provider_revision"])
+    tree64 = _dry_run_turn_tree()
+    healthy64_silent = "turn_guidance" not in tree64
+
+    cand65 = "cand-065-steady-probe"
+    res65 = _m4_tree_mutate(
+        registry_path=fixture.registry_path,
+        runtime_root=fixture.runtime_root,
+        goal_id=M4_GOAL_ID,
+        tree_operation="evaluate",
+        cli_action="evaluate-tree",
+        expected_provider_revision=rev,
+        operation_id=f"op-m4-s65-{arm}",
+        document={
+            "candidate_ref": cand65,
+            "gate_results": [{"gate_id": gid, "passed": True, "candidate_ref": cand65} for gid in all_gate_ids],
+            "metric_readings": [
+                {
+                    "metric_id": "metric.recall",
+                    "candidate_ref": cand65,
+                    "turn_index": 65,
+                    "value": 0.818,
+                    "relative_variance": 0.002,
+                    "runner_strategy": "single_shot",
+                    "token_cost": 1800,
+                }
+            ],
+            "recorded_at": "2026-12-11T11:05:00Z",
+        },
+        agent_id=M4_AGENT_ID,
+        source_root=source_root,
+        doc_dir=docs_dir,
+        deadline_monotonic=deadline,
+    )
+    rev = str(res65["provider_revision"])
+    tree65 = _dry_run_turn_tree()
+
+    b63 = json.dumps(tree63, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    b64 = json.dumps(tree64, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    b65 = json.dumps(tree65, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    promoting_prefix_ratio = round(_shared_prefix_len(b63, b64) / max(1, len(b64)), 4)
+    steady_prefix_ratio = round(_shared_prefix_len(b64, b65) / max(1, len(b65)), 4)
+    steady_byte_identical = b64 == b65
+
+    # Verify lossless 64-point readback on `goal-acceptance inspect` and `status`.
+    if source_root is None:
+        from loopx.status import collect_status
+
+        insp65 = inspect_goal_acceptance(
+            registry_path=fixture.registry_path,
+            goal_id=M4_GOAL_ID,
+            runtime_root=str(fixture.runtime_root),
+            agent_id=M4_AGENT_ID,
+        )
+        status65 = collect_status(
+            registry_path=fixture.registry_path,
+            runtime_root_override=str(fixture.runtime_root),
+            limit=10,
+            goal_id=M4_GOAL_ID,
+        )
+    else:
+        i_rc, insp65 = _run_cli_with_source(
+            "goal-acceptance",
+            "inspect",
+            "--goal-id",
+            M4_GOAL_ID,
+            "--agent-id",
+            M4_AGENT_ID,
+            registry_path=fixture.registry_path,
+            runtime_root=fixture.runtime_root,
+            source_root=source_root,
+            deadline_monotonic=deadline,
+        )
+        assert i_rc == 0, insp65
+        st_rc, status65 = _run_cli_with_source(
+            "status",
+            registry_path=fixture.registry_path,
+            runtime_root=fixture.runtime_root,
+            source_root=source_root,
+            deadline_monotonic=deadline,
+        )
+        assert st_rc == 0, status65
+    insp_hist = _list(
+        _mapping((_list(_mapping(_mapping(insp65.get("goal_acceptance_contract")).get("acceptance_tree")).get("metrics")) or [{}])[0]).get(
+            "history"
+        )
+    )
+    status_goals = _list(_mapping(status65.get("run_history")).get("goals"))
+    status_hist = _list(
+        _mapping(
+            (
+                _list(
+                    _mapping(
+                        _mapping(
+                            _mapping(_mapping((status_goals or [{}])[0]).get("acceptance_observation")).get(
+                                "goal_acceptance_contract"
+                            )
+                        ).get("acceptance_tree")
+                    ).get("metrics")
+                )
+                or [{}]
+            )[0]
+        ).get("history")
+    )
+    lossless_readback_ok = len(insp_hist) == 64 and len(status_hist) == 64
+
+    # 2. High jitter (>1%) auto-escalates single_shot -> paired_abba; paired_abba incumbent promotes 0.884,
+    #    and a +0.0002 micro-gain inside 2 * noise_sigma emits noise_limited_micro_gains without false L4 stall.
+    cand_jitter = "cand-066-jitter"
+    res_jitter = _m4_tree_mutate(
+        registry_path=fixture.registry_path,
+        runtime_root=fixture.runtime_root,
+        goal_id=M4_GOAL_ID,
+        tree_operation="evaluate",
+        cli_action="evaluate-tree",
+        expected_provider_revision=rev,
+        operation_id=f"op-m4-jitter-{arm}",
+        document={
+            "candidate_ref": cand_jitter,
+            "gate_results": [{"gate_id": gid, "passed": True, "candidate_ref": cand_jitter} for gid in all_gate_ids],
+            "metric_readings": [
+                {
+                    "metric_id": "metric.recall",
+                    "candidate_ref": cand_jitter,
+                    "turn_index": 66,
+                    "value": 0.821,
+                    "relative_variance": 0.018,
+                    "runner_strategy": "single_shot",
+                    "token_cost": 1800,
+                }
+            ],
+            "recorded_at": "2026-12-11T11:06:00Z",
+        },
+        agent_id=M4_AGENT_ID,
+        source_root=source_root,
+        doc_dir=docs_dir,
+        deadline_monotonic=deadline,
+    )
+    rev = str(res_jitter["provider_revision"])
+
+    cand_abba_inc = "cand-064-incumbent"
+    res_abba_inc = _m4_tree_mutate(
+        registry_path=fixture.registry_path,
+        runtime_root=fixture.runtime_root,
+        goal_id=M4_GOAL_ID,
+        tree_operation="evaluate",
+        cli_action="evaluate-tree",
+        expected_provider_revision=rev,
+        operation_id=f"op-m4-abba-inc-{arm}",
+        document={
+            "candidate_ref": cand_abba_inc,
+            "gate_results": [{"gate_id": gid, "passed": True, "candidate_ref": cand_abba_inc} for gid in all_gate_ids],
+            "metric_readings": [
+                {
+                    "metric_id": "metric.recall",
+                    "candidate_ref": cand_abba_inc,
+                    "turn_index": 67,
+                    "value": 0.884,
+                    "relative_variance": 0.004,
+                    "runner_strategy": "paired_abba",
+                    "token_cost": 1800,
+                }
+            ],
+            "recorded_at": "2026-12-11T11:06:30Z",
+        },
+        agent_id=M4_AGENT_ID,
+        source_root=source_root,
+        doc_dir=docs_dir,
+        deadline_monotonic=deadline,
+    )
+    rev = str(res_abba_inc["provider_revision"])
+
+    cand_micro = "cand-066-micro-noise"
+    res_micro = _m4_tree_mutate(
+        registry_path=fixture.registry_path,
+        runtime_root=fixture.runtime_root,
+        goal_id=M4_GOAL_ID,
+        tree_operation="evaluate",
+        cli_action="evaluate-tree",
+        expected_provider_revision=rev,
+        operation_id=f"op-m4-micro-{arm}",
+        document={
+            "candidate_ref": cand_micro,
+            "gate_results": [{"gate_id": gid, "passed": True, "candidate_ref": cand_micro} for gid in all_gate_ids],
+            "metric_readings": [
+                {
+                    "metric_id": "metric.recall",
+                    "candidate_ref": cand_micro,
+                    "turn_index": 68,
+                    "value": 0.8842,
+                    "relative_variance": 0.004,
+                    "runner_strategy": "paired_abba",
+                    "token_cost": 1800,
+                }
+            ],
+            "recorded_at": "2026-12-11T11:07:00Z",
+        },
+        agent_id=M4_AGENT_ID,
+        source_root=source_root,
+        doc_dir=docs_dir,
+        deadline_monotonic=deadline,
+    )
+    rev = str(res_micro["provider_revision"])
+    micro_tree = _mapping(_mapping(res_micro.get("goal_acceptance_contract")).get("acceptance_tree"))
+    micro_metric = _mapping((_list(micro_tree.get("metrics")) or [{}])[0])
+    micro_guidance = _mapping(micro_tree.get("turn_guidance"))
+    noise_escalation_ok = (
+        micro_metric.get("runner_strategy") == "paired_abba"
+        and _mapping(micro_metric.get("ratchet")).get("best_value") == 0.884
+        and micro_guidance.get("kind") == "noise_limited_micro_gains"
+    )
+
+    # 3. Consecutive paired_abba dead ends -> stalled_l4_branching with dead_end_exclusions.
+    for idx, (dead_ref, dead_val) in enumerate(
+        (("cand-065-deadend-a", 0.879), ("cand-066-deadend-b", 0.876)),
+        start=69,
+    ):
+        res_dead = _m4_tree_mutate(
+            registry_path=fixture.registry_path,
+            runtime_root=fixture.runtime_root,
+            goal_id=M4_GOAL_ID,
+            tree_operation="evaluate",
+            cli_action="evaluate-tree",
+            expected_provider_revision=rev,
+            operation_id=f"op-m4-dead-{idx}-{arm}",
+            document={
+                "candidate_ref": dead_ref,
+                "gate_results": [{"gate_id": gid, "passed": True, "candidate_ref": dead_ref} for gid in all_gate_ids],
+                "metric_readings": [
+                    {
+                        "metric_id": "metric.recall",
+                        "candidate_ref": dead_ref,
+                        "turn_index": idx,
+                        "value": dead_val,
+                        "relative_variance": 0.002,
+                        "runner_strategy": "paired_abba",
+                        "token_cost": 1800,
+                    }
+                ],
+                "recorded_at": f"2026-12-11T11:{idx - 60:02d}:00Z",
+            },
+            agent_id=M4_AGENT_ID,
+            source_root=source_root,
+            doc_dir=docs_dir,
+            deadline_monotonic=deadline,
+        )
+        rev = str(res_dead["provider_revision"])
+    stall_tree = _mapping(_mapping(res_dead.get("goal_acceptance_contract")).get("acceptance_tree"))
+    stall_guidance = _mapping(stall_tree.get("turn_guidance"))
+    stalled_entry = _mapping((_list(stall_guidance.get("stalled_metrics")) or [{}])[0])
+    dead_ends = set(_list(stalled_entry.get("dead_end_exclusions")))
+    l4_stall_ok = (
+        stall_tree.get("milestone_status") == "stalled_l4_branching"
+        and stall_guidance.get("kind") == "stalled_l4_branching"
+        and {"cand-065-deadend-a", "cand-066-deadend-b"}.issubset(dead_ends)
+    )
+
+    # 4. Meta-Invariant M1 prerequisite failure (`gate.p99_latency` = 19.4ms > 15ms with recall = 0.991).
+    cand_spike = "cand-067-spike"
+    res_m1_fail = _m4_tree_mutate(
+        registry_path=fixture.registry_path,
+        runtime_root=fixture.runtime_root,
+        goal_id=M4_GOAL_ID,
+        tree_operation="evaluate",
+        cli_action="evaluate-tree",
+        expected_provider_revision=rev,
+        operation_id=f"op-m4-m1fail-{arm}",
+        document={
+            "candidate_ref": cand_spike,
+            "gate_results": [
+                {
+                    "gate_id": gid,
+                    "passed": gid != "gate.p99_latency",
+                    "candidate_ref": cand_spike,
+                    **(
+                        {"observed_value": 19.4, "counterexample_ref": "p99_spike_19_4ms"}
+                        if gid == "gate.p99_latency"
+                        else {}
+                    ),
+                }
+                for gid in all_gate_ids
+            ],
+            "metric_readings": [
+                {
+                    "metric_id": "metric.recall",
+                    "candidate_ref": cand_spike,
+                    "turn_index": 71,
+                    "value": 0.991,
+                    "relative_variance": 0.002,
+                    "runner_strategy": "paired_abba",
+                    "token_cost": 1800,
+                }
+            ],
+            "recorded_at": "2026-12-11T11:09:00Z",
+        },
+        agent_id=M4_AGENT_ID,
+        source_root=source_root,
+        doc_dir=docs_dir,
+        deadline_monotonic=deadline,
+    )
+    rev = str(res_m1_fail["provider_revision"])
+    m1_tree = _mapping(_mapping(res_m1_fail.get("goal_acceptance_contract")).get("acceptance_tree"))
+    m1_metric = _mapping((_list(m1_tree.get("metrics")) or [{}])[0])
+    m1_last_pt = _mapping((_list(m1_metric.get("history")) or [{}])[-1])
+    m1_guidance = _mapping(m1_tree.get("turn_guidance"))
+    m1_freeze_ok = (
+        m1_tree.get("milestone_status") == "blocked_m1_prerequisite"
+        and m1_last_pt.get("status") == "diagnostic_only"
+        and _mapping(m1_metric.get("ratchet")).get("best_value") == 0.884
+        and m1_guidance.get("kind") == "blocked_m1_prerequisite"
+    )
+
+    # 5. Production Turn delivery measurement (MODE=off vs MODE=on first_read) for Base vs Head efficiency & Tier-1.
+    arm_dir = _mkdir_private(fixture.captures_dir / arm)
+    native_dir = _mkdir_private(fixture.native_dir / arm)
+    thread_id = f"m4-{arm}-thread"
+    env_overrides: dict[str, str | None] = {"CODEX_THREAD_ID": thread_id}
+    sr_args = [
+        "quota",
+        "should-run",
+        "--codex-app",
+        "--context-delivery",
+        delivery,
+        "--goal-id",
+        M4_GOAL_ID,
+        "--agent-id",
+        M4_AGENT_ID,
+        "--todo-id",
+        M4_TODO_ID,
+        "--turn-instance-id",
+        f"turn-m4-{arm}",
+        *(["--include-detail", "goal_acceptance"] if unscoped else []),
+    ]
+    if delivery == "on":
+        env_overrides["LOOPX_CONTEXT_DELIVERY"] = "on"
+        codex_context_hook(
+            str(native_dir),
+            {
+                "hook_event_name": "SessionStart",
+                "session_id": thread_id,
+                "cwd": str(fixture.project_root),
+                "source": "startup",
+            },
+        )
+        sr_args.extend(
+            [
+                "--delta-delivery",
+                "auto",
+                "--codex-context-dir",
+                str(native_dir),
+                "--decision-output-root",
+                str(arm_dir.resolve()),
+            ]
+        )
+    else:
+        env_overrides["CODEX_THREAD_ID"] = None
+
+    sr_rc, view = _run_cli_with_source(
+        *sr_args,
+        registry_path=fixture.registry_path,
+        runtime_root=fixture.runtime_root,
+        source_root=source_root,
+        env_overrides=env_overrides,
+        deadline_monotonic=deadline,
+    )
+    assert sr_rc == 0, view
+
+    round_trips = 1
+    delivered: dict[str, Any] = view
+    decision_path: Path | None = None
+    measured_text = json.dumps(view, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    if delivery == "on" and "first_read_command" in view:
+        first_tokens = shlex.split(str(view["first_read_command"]))
+        first_ref_path = first_tokens[first_tokens.index("--reference-file") + 1]
+        fr_rc, fr_out = _run_cli_with_source(
+            "quota",
+            "context-read",
+            "--reference-file",
+            first_ref_path,
+            "--offset",
+            "0",
+            "--page-bytes",
+            "64000",
+            "--max-page-output-bytes",
+            "64000",
+            registry_path=fixture.registry_path,
+            runtime_root=fixture.runtime_root,
+            source_root=source_root,
+            deadline_monotonic=deadline,
+        )
+        assert fr_rc == 0, fr_out
+        round_trips += 1
+        first_doc = json.loads(str(fr_out["content"]))
+        selections = first_doc.get("selections") if isinstance(first_doc.get("selections"), list) else []
+        pointer_prefixes = (
+            first_doc.get("pointer_prefixes")
+            if isinstance(first_doc.get("pointer_prefixes"), list)
+            else None
+        )
+        delivered = _materialize_pointer_selections(
+            selections,
+            pointer_prefixes=pointer_prefixes,
+        )
+        measured_text = json.dumps(
+            {"navigation": view, "first_read": first_doc},
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+        decision_files = list(arm_dir.rglob("decision.json"))
+        if decision_files:
+            decision_path = decision_files[0]
+
+    checks: dict[str, bool] = {
+        "turn0_structured_bootstrap_multi_gate_metric": bool(meta.get("turn0_bootstrap_ok")),
+        "asymmetric_rightward_append_auto_commits": bool(meta.get("rightward_append_ok")),
+        "asymmetric_leftward_relaxation_owner_gated": bool(meta.get("leftward_owner_gated_ok")),
+        "no_harm_gate_healthy_zero_guidance": bool(healthy63_silent and healthy64_silent),
+        "lossless_64pt_inspect_and_status_readback": lossless_readback_ok,
+        "noise_limited_micro_gain_escalates_paired_abba": noise_escalation_ok,
+        "l4_plateau_emits_dead_end_exclusions": l4_stall_ok,
+        "m1_gate_failure_freezes_ratchet_diagnostic_only": m1_freeze_ok,
+        "effective_action_normal_run": delivered.get("effective_action") == "normal_run",
+        "selected_todo_matches_m4": _mapping(delivered.get("selected_todo")).get("todo_id") == M4_TODO_ID,
+    }
+
+    if expect_head_optimizations:
+        # Fail-closed non-echoing validation on unknown top-level evaluate-tree field (`gate_verdicts`).
+        non_echoing_invalid_ok = False
+        try:
+            mutate_goal_acceptance_tree(
+                registry_path=fixture.registry_path,
+                runtime_root=str(fixture.runtime_root),
+                goal_id=M4_GOAL_ID,
+                tree_operation="evaluate",
+                expected_provider_revision=rev,
+                operation_id=f"op-m4-invalid-{arm}",
+                document={"gate_verdicts": [{"secret": "DO_NOT_ECHO_M4_SENTINEL"}]},
+                agent_id=M4_AGENT_ID,
+                execute=True,
+            )
+        except GoalAcceptanceRejected as exc:
+            detail = str(exc.payload.get("error_detail") or "")
+            non_echoing_invalid_ok = (
+                exc.code == "goal_acceptance_invalid_request"
+                and "allowed fields:" in detail
+                and "DO_NOT_ECHO_M4_SENTINEL" not in detail
+            )
+
+        checks.update(
+            {
+                "fail_closed_invalid_eval_field_non_echoing": non_echoing_invalid_ok,
+                "turn_scoped_projection_compacts_history": (
+                    tree64.get("projection_mode") == "turn_scoped_v0"
+                    and len(b64) <= 4096
+                    and all("history" not in _mapping(m) for m in _list(tree64.get("metrics")))
+                ),
+                "sys5_promoting_prefix_ge_80pct": promoting_prefix_ratio >= 0.80,
+                "sys5_steady_prefix_byte_identical": steady_byte_identical,
+                "actionable_guidance_visible_in_delivered_turn": (
+                    "blocked_m1_prerequisite" in measured_text
+                    and "p99_spike_19_4ms" in measured_text
+                ),
+            }
+        )
+
+    violations = tuple(name for name, ok in checks.items() if not ok)
+    prompt_tokens, _ = measure_text_tokens(measured_text)
+    efficiency = EfficiencyMetrics(
+        wire_bytes=len(measured_text.encode("utf-8")),
+        prompt_tokens=prompt_tokens,
+        round_trips=round_trips,
+        tool_calls=round_trips,
+    )
+    return {
+        "scenario_id": fixture.scenario_id,
+        "arm": arm,
+        "context_delivery": delivery,
+        "unscoped_baseline": unscoped,
+        "tree_wire_bytes_step64": len(b64),
+        "promoting_prefix_ratio": promoting_prefix_ratio,
+        "steady_prefix_ratio": steady_prefix_ratio,
+        "steady_byte_identical": steady_byte_identical,
+        "behavior_constraint": BehaviorConstraintResult(
+            passed=not violations,
+            checks=checks,
+            violations=violations,
+        ),
+        "efficiency": efficiency,
+        "delivered_payload": delivered,
+        "cli_view": view,
+        "decision_path": decision_path,
     }

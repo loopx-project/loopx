@@ -54,7 +54,7 @@ import {
 } from "./diagnostic_projection.ts";
 import { completeCliSettlementChannel } from "./settlement_plan.ts";
 import {
-  capturedHostExploreGuidanceReadCommand, compactRoutineSettlementPlan, scopeTurnGoalAcceptance,
+  capturedHostExploreGuidanceReadCommand, compactRoutineSettlementPlan, scopeTurnAcceptanceTree, scopeTurnGoalAcceptance,
 } from "./turn_envelope_scoping.ts";
 import {
   deriveWorkLaneObligationId,
@@ -1509,6 +1509,9 @@ export function composeCompleteTurnDecision(value: unknown): JsonObject {
     : requireBoolean(request.composed_settlement, "composed_settlement");
   const includeGoalAcceptanceDetail = request.include_goal_acceptance_detail === undefined ? false
     : requireBoolean(request.include_goal_acceptance_detail, "include_goal_acceptance_detail");
+  const explicitGoalAcceptanceDetail = request.explicit_goal_acceptance_detail === undefined
+    ? includeGoalAcceptanceDetail
+    : requireBoolean(request.explicit_goal_acceptance_detail, "explicit_goal_acceptance_detail");
   const includeVisionDetail = request.include_vision_detail === undefined ? false
     : requireBoolean(request.include_vision_detail, "include_vision_detail");
   const explicitVisionDetail = request.explicit_vision_detail === undefined ? false
@@ -1597,6 +1600,9 @@ export function composeCompleteTurnDecision(value: unknown): JsonObject {
   source = referenceGoalAcceptance(source, sourceIdentity);
   if (!includeGoalAcceptanceDetail) {
     source = scopeTurnGoalAcceptance(source, coldReadOptions);
+  }
+  if (!explicitGoalAcceptanceDetail) {
+    source = scopeTurnAcceptanceTree(source, coldReadOptions);
   }
   source = referenceReplanAuthoring(source, sourceIdentity);
   source = referenceExploreGuidance(source);

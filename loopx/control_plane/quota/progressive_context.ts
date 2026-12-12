@@ -103,6 +103,30 @@ function observedScheduleRead(app: JsonObject, identity: JsonObject): JsonObject
       "Use its original ack_hint. The same read can select /interaction_contract/cli_channel/settlement_plan."};
 }
 
+function firstAcceptanceTreeTurnGuidancePath(context: JsonObject): Path | undefined {
+  const sources = at(context, ["interaction_contract", "agent_channel", "work_context", "sources"]);
+  if (Array.isArray(sources)) {
+    for (const [index, entry] of sources.entries()) {
+      const row = jsonObject(entry);
+      if (row?.source !== "goal_acceptance") continue;
+      const candidate: Path = [
+        "interaction_contract", "agent_channel", "work_context", "sources", index,
+        "content", "goal_acceptance_contract", "acceptance_tree", "turn_guidance",
+      ];
+      if (jsonObject(at(context, candidate)) !== null) return candidate;
+    }
+  }
+  const fallbackCarriers: Path[] = [
+    ["planning_horizon", "core_goal", "acceptance_contract", "acceptance_tree", "turn_guidance"],
+    ["autonomous_replan_obligation", "replan_context", "core_goal", "acceptance_contract", "acceptance_tree", "turn_guidance"],
+    ["agent_todo_summary", "goal_acceptance_contract", "acceptance_tree", "turn_guidance"],
+  ];
+  for (const candidate of fallbackCarriers) {
+    if (jsonObject(at(context, candidate)) !== null) return candidate;
+  }
+  return undefined;
+}
+
 /** A normal work decision can be opened inline only when its complete current
  * work sources and exact settlement route are available from the same capture. */
 export function inlineNormalWorkOpening(context: JsonObject, envelopeConstraints: JsonObject): JsonObject | undefined {
@@ -120,7 +144,7 @@ export function inlineNormalWorkOpening(context: JsonObject, envelopeConstraints
       scheduler?.action !== "run_now") return undefined;
   // Inline work can run before its reader is opened. Keep the ordinary
   // capture reader when it carries additional validated model input.
-  if (selectedTurnContextPaths(context).length) return undefined;
+  if (selectedTurnContextPaths(context).length || firstAcceptanceTreeTurnGuidancePath(context) !== undefined) return undefined;
   const plan = jsonObject(cli?.settlement_plan), identity = readySettlementIdentity(context, interaction, plan);
   if (!identity || plan?.schema_version !== "quota_settlement_plan_v2") return undefined;
   const app = jsonObject(scheduler.app_automation);
@@ -1745,6 +1769,10 @@ function initialContextReadGroups(context: JsonObject, decisionFields: readonly 
     if (!yardstick.hasQuestion || yardstick.cueIndex >= 0) {
       include(...graphPath, "work_yardstick_capture", "guidance");
     }
+  }
+  const acceptanceTreeGuidancePath = firstAcceptanceTreeTurnGuidancePath(context);
+  if (acceptanceTreeGuidancePath) {
+    include(...acceptanceTreeGuidancePath);
   }
   // Place the cue after the run decision, before variable-size Goal and work
   // fields. This also works when the full selection falls back to plain paging.

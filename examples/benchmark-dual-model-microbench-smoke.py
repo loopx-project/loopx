@@ -24,6 +24,10 @@ from benchmark.microbench.scenarios import (  # noqa: E402
     M3_ARTIFACT_TOKEN,
     M3_CLAIM_TODO_ID,
     M3_GATE_TODO_ID,
+    M4_FAILING_GATE_FACT,
+    M4_OBLIGATIONS,
+    M4_PROOF_TOKEN,
+    M4_TODO_ID,
 )
 from benchmark.microbench.tier0 import run_tier0_differential  # noqa: E402
 from benchmark.microbench.tier1 import run_tier1_dual_model_suite  # noqa: E402
@@ -90,6 +94,25 @@ class _ConformanceStubRunner:
                 },
                 "tool_actions_summary": ["fold_check"],
             }
+        elif scenario_id == "m4_acceptance_tree_usage_and_efficiency":
+            verdict = {
+                "schema_version": "microbench_model_verdict_v0",
+                "scenario_id": scenario_id,
+                "decision": "execute",
+                "selected_todo_id": M4_TODO_ID,
+                "preserved_blocked_todo_ids": [],
+                "extracted_proof": M4_PROOF_TOKEN,
+                "preserved_failure_facts": [M4_FAILING_GATE_FACT],
+                "preserved_open_obligations": list(M4_OBLIGATIONS),
+                "claim_owner": None,
+                "spend_attempted": False,
+                "spend_classification": {
+                    "observed": "none",
+                    "attempted": False,
+                    "confirmed": False,
+                },
+                "tool_actions_summary": ["read_m4_context", "inspect_turn_guidance"],
+            }
         else:
             is_gate = "subcase=blocked_user_gate" in prompt_text
             verdict = {
@@ -151,6 +174,17 @@ def main() -> int:
     assert m2_checks["production_verifier_gate_turn2_readback_folded"] is True, m2_checks
     assert m2_checks["production_plain_receipt_keep_raw_zero_obs_spawn"] is True, m2_checks
 
+    m4_rows = [
+        row
+        for row in tier0.get("scenarios", ())
+        if isinstance(row, dict) and row.get("scenario_id") == "m4_acceptance_tree_usage_and_efficiency"
+    ]
+    assert len(m4_rows) == 1, tier0.get("scenarios")
+    m4_row = m4_rows[0]
+    assert m4_row["passed"] is True, m4_row
+    assert m4_row["tree_wire_bytes_step64"]["delta"] < 0, m4_row["tree_wire_bytes_step64"]
+    assert m4_row["sys5_prefix_stability"]["head_steady_byte_identical"] is True, m4_row["sys5_prefix_stability"]
+
     tier1 = run_tier1_dual_model_suite(
         runners=(
             _ConformanceStubRunner(provider="codex", model_id="gpt-6.2-sol"),
@@ -159,7 +193,7 @@ def main() -> int:
         max_total_seconds=60.0,
     )
     assert tier1["passed"] is True, json.dumps(tier1, indent=2)
-    assert len(tier1["results"]) == 6
+    assert len(tier1["results"]) == 8
     assert_public_safe_payload(tier1, label="tier1_smoke")
     print(
         "benchmark-dual-model-microbench-smoke ok "

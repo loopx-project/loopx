@@ -556,6 +556,14 @@ function normalizeRatchet(rawValue: unknown): MetricRatchetState {
   };
 }
 
+function metricTurnIndex(value: unknown): number {
+  treeRequire(
+    typeof value === "number" && Number.isSafeInteger(value) && value >= 0,
+    "turn_index must be a non-negative integer",
+  );
+  return value;
+}
+
 function normalizeHistoryPoint(rawValue: unknown): MetricTrajectoryPoint {
   const raw = treeObject(rawValue, "MetricTrajectoryPoint");
   treeRequire(
@@ -895,7 +903,7 @@ function computeMilestoneStatus(
   return "cold_start_ready";
 }
 
-function acceptanceBasisDigest(fields: {
+export function acceptanceBasisDigest(fields: {
   goal_id: string;
   gates: readonly GateNode[];
   metrics: readonly MetricNode[];
@@ -1120,15 +1128,42 @@ export interface BootstrapAcceptanceTreeInput {
   readonly sealed_holdout_ref?: string | null;
   readonly workspace_provider?: "local_git_worktree" | "explicit_opt_in_sandbox";
   readonly default_origin?: GateNodeOrigin;
+  readonly remaining_budget?: AcceptanceTreeBudgetEnvelope | null;
 }
+
+const ALLOWED_BOOTSTRAP_INPUT_KEYS = new Set([
+  "goal_id",
+  "objective",
+  "owner_goal_ref",
+  "gates",
+  "metrics",
+  "sealed_holdout_ref",
+  "workspace_provider",
+  "default_origin",
+  "remaining_budget",
+]);
 
 export function bootstrapAcceptanceTree(
   input: BootstrapAcceptanceTreeInput,
 ): AcceptanceTreeState {
+  treeRequire(
+    input !== null && typeof input === "object" && !Array.isArray(input),
+    "bootstrap-tree document must be a JSON object",
+  );
+  for (const key of Object.keys(input)) {
+    treeRequire(
+      ALLOWED_BOOTSTRAP_INPUT_KEYS.has(key),
+      "bootstrap-tree document contains an unsupported top-level field; allowed fields: objective, gates, metrics, sealed_holdout_ref, workspace_provider, remaining_budget",
+    );
+  }
   const goalId = nodeId(input.goal_id, "goal_id");
   const objective = boundedText(input.objective, "objective", 4096);
   const sealRef = normalizeSealRef(input.sealed_holdout_ref, "sealed_holdout_ref");
   const defaultOrigin: GateNodeOrigin = input.default_origin ?? "cold_start";
+  const remainingBudget =
+    input.remaining_budget !== undefined && input.remaining_budget !== null
+      ? normalizeBudgetEnvelope(input.remaining_budget)
+      : null;
   if (input.gates !== undefined) {
     treeRequire(Array.isArray(input.gates), "bootstrap-tree 'gates' must be an array");
   }
@@ -1166,6 +1201,7 @@ export function bootstrapAcceptanceTree(
     metrics,
     pending_owner_gate: null,
     workspace_provider: input.workspace_provider ?? "local_git_worktree",
+    remaining_budget: remainingBudget,
   });
 }
 
@@ -1872,16 +1908,18 @@ export function resolveAcceptanceTreeOwnerGate(
 }
 
 export interface GateEvaluationInput {
-  readonly gate_id: string;
+  readonly gate_id?: string;
+  readonly id?: string;
   readonly passed: boolean;
   readonly observed_value?: number | null;
   readonly counterexample_ref?: string | null;
 }
 
 export interface MetricEvaluationInput {
-  readonly metric_id: string;
+  readonly metric_id?: string;
+  readonly id?: string;
   readonly value: number;
-  readonly candidate_ref: string;
+  readonly candidate_ref?: string;
   readonly turn_index?: number;
   readonly relative_variance?: number | null;
   readonly runner_strategy?: MetricRunnerStrategy;
@@ -1891,12 +1929,44 @@ export interface MetricEvaluationInput {
 
 export interface AcceptanceTreeEvaluationInput {
   readonly candidate_ref?: string;
+  readonly turn_index?: number;
   readonly gate_results?: readonly (GateEvaluationInput & { readonly candidate_ref?: string })[];
   readonly external_attestations?: readonly unknown[];
   readonly metric_readings?: readonly MetricEvaluationInput[];
   readonly remaining_budget?: AcceptanceTreeBudgetEnvelope | null;
   readonly recorded_at?: string;
 }
+
+const ALLOWED_EVALUATE_INPUT_KEYS = new Set([
+  "candidate_ref",
+  "turn_index",
+  "gate_results",
+  "metric_readings",
+  "external_attestations",
+  "remaining_budget",
+  "recorded_at",
+]);
+
+const ALLOWED_GATE_EVALUATION_KEYS = new Set([
+  "gate_id",
+  "id",
+  "passed",
+  "observed_value",
+  "counterexample_ref",
+  "candidate_ref",
+]);
+
+const ALLOWED_METRIC_EVALUATION_KEYS = new Set([
+  "metric_id",
+  "id",
+  "value",
+  "candidate_ref",
+  "turn_index",
+  "relative_variance",
+  "runner_strategy",
+  "token_cost",
+  "recorded_at",
+]);
 
 const LOCAL_PATH_LEAK_PATTERN = /(\/Users\/|\/home\/|\/tmp\/|file:\/\/|[A-Za-z]:\\)/;
 
@@ -2134,7 +2204,20 @@ export function evaluateAcceptanceTree(
   current: AcceptanceTreeState,
   inputRaw: AcceptanceTreeEvaluationInput,
 ): AcceptanceTreeState {
-  const input = treeObject(inputRaw, "evaluate-tree document");
+  treeRequire(
+    inputRaw !== null && typeof inputRaw === "object" && !Array.isArray(inputRaw),
+    "evaluate-tree document must be a JSON object",
+  );
+  const definedEntries = Object.fromEntries(
+    Object.entries(inputRaw).filter(([, v]) => v !== undefined),
+  );
+  const input = treeObject(definedEntries, "evaluate-tree document");
+  for (const key of Object.keys(input)) {
+    treeRequire(
+      ALLOWED_EVALUATE_INPUT_KEYS.has(key),
+      "evaluate-tree document contains an unsupported top-level field; allowed fields: candidate_ref, turn_index, gate_results, metric_readings, external_attestations, remaining_budget, recorded_at",
+    );
+  }
   for (const arrayField of [
     "gate_results",
     "metric_readings",
@@ -2155,11 +2238,26 @@ export function evaluateAcceptanceTree(
     typeof input.candidate_ref === "string" && input.candidate_ref.trim()
       ? boundedText(input.candidate_ref, "candidate_ref", 160)
       : null;
+  const topTurnIndex = input.turn_index == null ? null : metricTurnIndex(input.turn_index);
   const metricReadings = Array.isArray(input.metric_readings) ? input.metric_readings : [];
   const metricBatchCandidateRefs = new Set<string>();
   for (const rawReading of metricReadings) {
     const mr = treeObject(rawReading, "MetricEvaluationInput");
-    metricBatchCandidateRefs.add(boundedText(mr.candidate_ref, "candidate_ref", 160));
+    for (const key of Object.keys(mr)) {
+      treeRequire(
+        ALLOWED_METRIC_EVALUATION_KEYS.has(key),
+        "metric_readings entry contains an unsupported field; allowed fields: metric_id, id, value, candidate_ref, turn_index, relative_variance, runner_strategy, token_cost, recorded_at",
+      );
+    }
+    const resolvedCandRef =
+      mr.candidate_ref === undefined || mr.candidate_ref === null
+        ? topCandidateRef
+        : boundedText(mr.candidate_ref, "candidate_ref", 160);
+    treeRequire(
+      resolvedCandRef !== null,
+      "MetricEvaluationInput requires candidate_ref (either per item or at top level)",
+    );
+    metricBatchCandidateRefs.add(resolvedCandRef);
   }
   const defaultGateCandidateRef =
     topCandidateRef ??
@@ -2205,7 +2303,19 @@ export function evaluateAcceptanceTree(
   const gateResults = Array.isArray(input.gate_results) ? input.gate_results : [];
   for (const rawGateResult of gateResults) {
     const gr = treeObject(rawGateResult, "GateEvaluationInput");
-    const gid = nodeId(gr.gate_id, "gate_id");
+    for (const key of Object.keys(gr)) {
+      treeRequire(
+        ALLOWED_GATE_EVALUATION_KEYS.has(key),
+        "gate_results entry contains an unsupported field; allowed fields: gate_id, id, passed, observed_value, counterexample_ref, candidate_ref",
+      );
+    }
+    if (gr.gate_id !== undefined && gr.id !== undefined) {
+      treeRequire(
+        gr.gate_id === gr.id,
+        "GateEvaluationInput cannot specify conflicting gate_id and id",
+      );
+    }
+    const gid = nodeId(gr.gate_id ?? gr.id, "gate_id");
     const gate = gateMap.get(gid);
     treeRequire(gate !== undefined, "gate_results references an unknown GateNode id");
     treeRequire(typeof gr.passed === "boolean", "GateEvaluationInput passed must be boolean");
@@ -2307,22 +2417,26 @@ export function evaluateAcceptanceTree(
 
   for (const rawReading of metricReadings) {
     const mr = treeObject(rawReading, "MetricEvaluationInput");
-    const mid = nodeId(mr.metric_id, "metric_id");
+    if (mr.metric_id !== undefined && mr.id !== undefined) {
+      treeRequire(
+        mr.metric_id === mr.id,
+        "MetricEvaluationInput cannot specify conflicting metric_id and id",
+      );
+    }
+    const mid = nodeId(mr.metric_id ?? mr.id, "metric_id");
     const metric = metricMap.get(mid);
     treeRequire(metric !== undefined, "metric_readings references an unknown MetricNode id");
     treeRequire(
       typeof mr.value === "number" && Number.isFinite(mr.value),
       "Metric reading value must be a finite number",
     );
-    const candidateRef = boundedText(mr.candidate_ref, "candidate_ref", 160);
-    const turnIndex =
-      mr.turn_index === undefined || mr.turn_index === null
-        ? metric.history.length
-        : Number(mr.turn_index);
-    treeRequire(
-      Number.isSafeInteger(turnIndex) && turnIndex >= 0,
-      "turn_index must be a non-negative integer",
-    );
+    const candidateRef =
+      mr.candidate_ref === undefined || mr.candidate_ref === null
+        ? topCandidateRef!
+        : boundedText(mr.candidate_ref, "candidate_ref", 160);
+    const turnIndex = mr.turn_index == null
+      ? (topTurnIndex ?? metric.history.length)
+      : metricTurnIndex(mr.turn_index);
     const variance =
       mr.relative_variance === undefined || mr.relative_variance === null
         ? null
