@@ -490,51 +490,72 @@ def test_a_cursor_that_cannot_be_published_is_rejected_not_echoed() -> None:
         )
 
 
-def test_cli_agent_directory_continues_with_cursor(tmp_path) -> None:
-    registered = [f"agent-{index:02d}" for index in range(MAX_DIRECTORY_ROWS + 4)]
-    registry = tmp_path / "registry.json"
-    registry.write_text(
-        json.dumps(
-            {
-                "schema_version": "0.1",
-                "goals": [
-                    {"id": GOAL_ID, "coordination": {"registered_agents": registered}}
-                ],
-            }
-        )
-        + "\n",
-        encoding="utf-8",
-    )
-
+def _directory_fixture(tmp_path, registered, state_text: str, provider: str = "sqlite"):
     from canonical_authority_fixture import initialize_canonical_source_fixture
-    state = tmp_path / "STATE.md"
-    state.write_text("# Goal\n\n## Agent Todo\n\n", encoding="utf-8")
-    runtime = tmp_path / "runtime"
-    config = json.loads(registry.read_text(encoding="utf-8"))
-    config["common_runtime_root"] = str(runtime)
-    config["goals"][0].update(repo=str(tmp_path), state_file=str(state))
-    registry.write_text(json.dumps(config), encoding="utf-8")
-    initialize_canonical_source_fixture(runtime, GOAL_ID, state_path=state, provider="sqlite")
+
+    runtime, registry, state = tmp_path / "runtime", tmp_path / "registry.json", tmp_path / "STATE.md"
+    state.write_text(state_text, encoding="utf-8")
+    registry.write_text(json.dumps({
+        "schema_version": "0.1",
+        "common_runtime_root": str(runtime),
+        "goals": [{
+            "id": GOAL_ID, "coordination": {"registered_agents": registered},
+            "repo": str(tmp_path), "state_file": str(state),
+        }],
+    }), encoding="utf-8")
+    initialize_canonical_source_fixture(runtime, GOAL_ID, state_path=state, provider=provider)
 
     def run(*extra: str) -> dict[str, object]:
         output = io.StringIO()
         with contextlib.redirect_stdout(output):
-            exit_code = cli_main(
-                [
-                    "--registry",
-                    str(registry),
-                    "--format",
-                    "json",
-                    "agent-directory",
-                    "--goal-id",
-                    GOAL_ID,
-                    "--agent-id",
-                    registered[0],
-                    *extra,
-                ]
-            )
-        assert exit_code == 0
+            exit_code = cli_main([
+                "--registry", str(registry), "--format", "json", "agent-directory",
+                "--goal-id", GOAL_ID, "--agent-id", registered[0], *extra,
+            ])
+        assert exit_code == 0, output.getvalue()
         return json.loads(output.getvalue())
+
+    return runtime, run
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_cli_directory_preserves_live_claim_evidence(tmp_path, provider) -> None:
+    from loopx.chat_store import ChatSessionStore
+
+    state = (
+        "# Goal\n\n## Agent Todo\n\n- [ ] [P0] Check delivery.\n"
+        "  <!-- loopx:todo todo_id=todo_old_claim status=open task_class=advancement_task "
+        f"claimed_by={WORKING_AGENT} updated_at=2020-01-01T00%3A00%3A00Z -->\n"
+    )
+    runtime, run = _directory_fixture(tmp_path, [WORKING_AGENT], state, provider)
+    store = ChatSessionStore(runtime)
+
+    def check(*, stale: bool) -> None:
+        packet = run()
+        work = _rows_by_agent(packet)[WORKING_AGENT]["work"]
+        assert work["claim_age_state"] == ("suspected_stale" if stale else "fresh")
+        assert packet["rollup"]["stale_claims"] == ([WORKING_AGENT] if stale else [])
+
+    check(stale=True)
+    session = store.create_session(
+        goal_id=GOAL_ID, agent_id="codex", managed_agent_id=WORKING_AGENT,
+        managed_workspace_path=str(tmp_path), channel_id=f"agent.{WORKING_AGENT}",
+        adapter_kind="codex_app_server", upstream_thread_id="worker-session",
+    )
+    check(stale=True)
+    sid = session["session_id"]
+    turn, created = store.create_turn(sid, client_turn_id="worker-turn", message="Check delivery.")
+    assert created
+    check(stale=False)
+    store.update_turn(sid, turn["turn_id"], status="running")
+    check(stale=False)
+    store.update_turn(sid, turn["turn_id"], status="completed")
+    check(stale=True)
+
+
+def test_cli_agent_directory_continues_with_cursor(tmp_path) -> None:
+    registered = [f"agent-{index:02d}" for index in range(MAX_DIRECTORY_ROWS + 4)]
+    _, run = _directory_fixture(tmp_path, registered, "# Goal\n\n## Agent Todo\n\n")
 
     first = run()
     assert first["row_count"] == MAX_DIRECTORY_ROWS
@@ -928,7 +949,12 @@ def test_only_work_in_the_claim_goal_clears_a_stale_hint(tmp_path, status) -> No
     def observe():
         facts = collect_agent_execution_facts(runtime_root=tmp_path, status_payload=payload)
         projection = build_agent_management_projection(payload, execution_facts=facts)
-        return next(row for row in projection["agents"] if row["agent_id"] == WORKING_AGENT)
+        row = next(row for row in projection["agents"] if row["agent_id"] == WORKING_AGENT)
+        packet = build_peer_agent_directory(
+            {**payload, "agent_management_projection": projection}, goal_id="claim-goal", caller_agent_id=WORKING_AGENT,
+        )
+        assert (WORKING_AGENT in packet["rollup"]["stale_claims"]) == ("stale_claim_hint" in row)
+        return row
 
     for goal in goals:
         session = store.create_session(

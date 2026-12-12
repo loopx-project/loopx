@@ -639,11 +639,11 @@ function staleClaimHint(
   todo: JsonObject | null,
   agentId: string,
   nowUtcMs: number,
-  activeManagedGoals: readonly string[],
+  currentGoalActive: boolean,
 ): JsonObject | null {
   if (!todo || isDone(todo) || todo.task_class === "continuous_monitor") return null;
   // Working on a different Goal is not evidence of progress on this claim.
-  if (typeof todo.goal_id === "string" && activeManagedGoals.includes(todo.goal_id)) return null;
+  if (currentGoalActive) return null;
   const claimedBy = todoAgentId(todo) ?? agentId;
   if (!claimedBy) return null;
   const activitySource = isPythonTruthy(todo.updated_at) ? todo.updated_at : todo.latest_event_at;
@@ -757,7 +757,7 @@ function deriveAgentState(
   return WORKER_LIFECYCLE_STATE_REGISTERED;
 }
 
-function buildExecutionRow(facts: unknown, activeManagedGoals: readonly string[]): JsonObject | null {
+function buildExecutionRow(facts: unknown, current: JsonObject | null): JsonObject | null {
   if (!isPlainObject(facts)) return null;
   const row: JsonObject = {};
   const lane = compact(facts.lane, 40);
@@ -776,8 +776,15 @@ function buildExecutionRow(facts: unknown, activeManagedGoals: readonly string[]
   if (facts.delegation_worker_active === true) {
     row.delegation_worker_active = true;
   }
-  if (activeManagedGoals.length > 0) {
+  const activeGoals = asList(facts.managed_session_active_goal_ids)
+    .filter((id): id is string => typeof id === "string" && id.trim().length > 0);
+  if (activeGoals.length > 0 || facts.managed_session_active === true) {
     row.managed_session_active = true;
+    // The directory reuses this row. Carry only the current Todo's visible
+    // Goal through that round trip. Aggregate activity alone cannot clear a claim.
+    if (typeof current?.goal_id === "string" && activeGoals.includes(current.goal_id)) {
+      row.managed_session_active_goal_ids = [current.goal_id];
+    }
   }
   const managedSessionId = compact(facts.managed_session_id, 80);
   if (managedSessionId) {
@@ -876,10 +883,7 @@ function buildAgentRow(
     for (const ref of todoHandoffs) appendUnique(handoffRefs, ref);
   }
 
-  const facts = factsByAgent[agentId];
-  const activeManagedGoals = asList(asDict(facts).managed_session_active_goal_ids)
-    .filter((id): id is string => typeof id === "string" && id.trim().length > 0);
-  const execution = buildExecutionRow(facts, activeManagedGoals);
+  const execution = buildExecutionRow(factsByAgent[agentId], current);
   const bindingCandidates = sessionBindingCandidates.get(agentId);
   const agentRow: Record<string, JsonValue | undefined> = {
     agent_id: agentId,
@@ -916,7 +920,9 @@ function buildAgentRow(
     agentRow.blocked_on = buildTodoRow(blocked);
   }
 
-  const staleHint = staleClaimHint(current, agentId, nowUtcMs, activeManagedGoals);
+  const staleHint = staleClaimHint(
+    current, agentId, nowUtcMs, asList(execution?.managed_session_active_goal_ids).length > 0,
+  );
   if (staleHint) agentRow.stale_claim_hint = staleHint;
 
   return nonemptyDict(agentRow);

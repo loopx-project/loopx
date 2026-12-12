@@ -209,7 +209,7 @@ test("active Core managed session promotes agent state to executing, freshens la
   assert.equal(agents[0].stale_claim_hint, undefined);
   const execution = agents[0].execution as Record<string, unknown>;
   assert.equal(execution.managed_session_active, true);
-  assert.equal(execution.managed_session_active_goal_ids, undefined);
+  assert.deepEqual(execution.managed_session_active_goal_ids, ["demo-goal"]);
   const other = projectAgentManagement({
     status_payload: statusPayload,
     execution_facts: {"worker-ma": {managed_session_active_goal_ids: ["other-goal"]}},
@@ -218,6 +218,7 @@ test("active Core managed session promotes agent state to executing, freshens la
   });
   const worker = (other.agents as Array<Record<string, unknown>>)[0]!;
   assert.equal(worker.state, "executing");
+  assert.equal((worker.execution as Record<string, unknown>).managed_session_active_goal_ids, undefined);
   assert.equal((worker.stale_claim_hint as Record<string, unknown>)?.state, "suspected_stale");
   assert.equal(execution.managed_session_id, "dd87074709ab40b5870c84c440c8c167");
 
