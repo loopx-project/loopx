@@ -182,7 +182,16 @@ function sendJson(res: ServerResponse, status: number, body: unknown): void {
 
 function sendError(res: ServerResponse, err: unknown): void {
   if (err instanceof HttpError) {
-    sendJson(res, err.status, { ...err.details, error: err.message });
+    let error = err.message;
+    const language = res.req.headers['accept-language']?.slice(0, 2).toLowerCase();
+    if (err.details?.code === 'handoff_required') {
+      if (language === 'en') error = 'Wait for active tasks to finish or pause them before switching to Automatic.';
+      if (language === 'ja') error = 'タスクの終了を待つか、一時停止してから自動に切り替えてください。';
+    } else if (err.details?.code === 'goal_owned_by_autonomous_turn') {
+      if (language === 'en') error = 'Switch back to Co-create before assigning a task with write access.';
+      if (language === 'ja') error = '書き込みを伴うタスクを依頼する前に、共創に戻してください。';
+    }
+    sendJson(res, err.status, { ...err.details, error });
     return;
   }
   const message = err instanceof Error ? err.message : 'internal error';
@@ -1822,12 +1831,15 @@ export function createHttpServer(deps: HttpDeps): Server {
       const offExtensions = extensions?.onChange(() =>
         writeEvent(res, { threadId: '', seq: 0, turnId: null, type: 'extensions.changed', ts: new Date().toISOString(), data: {} }),
       );
+      const offGoals = deps.loopx?.execution?.subscribe((type, data) =>
+        writeEvent(res, { threadId: '', seq: 0, turnId: null, type, ts: new Date().toISOString(), data }));
       const offSurfaces = deps.loops?.subscribeSurface(data =>
         writeEvent(res, { threadId: '', seq: 0, turnId: null, type: 'goal_surface.changed', ts: new Date().toISOString(), data }),
       deps.generator);
       if (deps.loops) streamClients.set(deps.loops, activeStreamClients() + 1);
       return finishStream(req, res, () => {
         if (deps.loops) streamClients.set(deps.loops, activeStreamClients() - 1);
+        offGoals?.();
         offSurfaces?.();
         offThreads();
         offSchedules?.();

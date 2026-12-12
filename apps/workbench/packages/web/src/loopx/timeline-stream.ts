@@ -1,3 +1,4 @@
+import type { DisplayTurn } from './goal-loop-turn';
 import type { StewardSupervisionEventRecord } from '../api';
 import { t } from '../i18n';
 import type { TurnGroup } from '../timeline';
@@ -185,9 +186,17 @@ export function formatPatrolEventDisplay(
 
 export type TimelineOverlayEntry =
   | {
+      kind: 'goal_turns';
+      key: string;
+      at: string;
+      atMs: number;
+      items: { turn: DisplayTurn; task?: ClassifiedLoopTask }[];
+    }
+  | {
       kind: 'plan';
       key: string;
       planId: string;
+      gates?: DisplayTurn[];
       at: string;
       atMs: number;
       tasks: ClassifiedLoopTask[];
@@ -249,21 +258,32 @@ export function turnGroupStartMs(group: TurnGroup): number | null {
 }
 
 interface RawOverlayItem {
-  kind: 'plan' | 'dispatch' | 'patrol_substantive' | 'patrol_routine';
+  kind: 'goal_turn' | 'plan' | 'dispatch' | 'patrol_substantive' | 'patrol_routine';
   key: string;
   at: string;
   atMs: number;
   orderRank: number;
   planId?: string;
   planTasks?: ClassifiedLoopTask[];
+  gates?: DisplayTurn[];
   dispatch?: ClassifiedLoopTask;
+  turn?: DisplayTurn;
   event?: StewardSupervisionEventRecord;
 }
 
 function coalesceSlot(raw: RawOverlayItem[]): TimelineOverlayEntry[] {
   const out: TimelineOverlayEntry[] = [];
   for (const item of raw) {
-    if (item.kind === 'plan' && item.planId && item.planTasks) {
+    if (item.kind === 'goal_turn' && item.turn) {
+      const previous = out.at(-1);
+      const completed = (turn: DisplayTurn) => turn.source === 'auto_turn' && turn.status === 'verified';
+      const row = { turn: item.turn, task: item.dispatch };
+      if (previous?.kind === 'goal_turns' && completed(item.turn) && completed(previous.items[0].turn)) {
+        previous.items.push(row);
+      } else {
+        out.push({ kind: 'goal_turns', key: item.key, at: item.at, atMs: item.atMs, items: [row] });
+      }
+    } else if (item.kind === 'plan' && item.planId && item.planTasks) {
       out.push({
         kind: 'plan',
         key: item.key,
@@ -271,6 +291,7 @@ function coalesceSlot(raw: RawOverlayItem[]): TimelineOverlayEntry[] {
         at: item.at,
         atMs: item.atMs,
         tasks: item.planTasks,
+        ...(item.gates && { gates: item.gates }),
       });
     } else if (item.kind === 'dispatch' && item.dispatch) {
       out.push({
@@ -317,11 +338,34 @@ export function interleaveTimelineOverlays(
   groups: readonly TurnGroup[],
   tasks: readonly ClassifiedLoopTask[],
   patrolEvents: readonly StewardSupervisionEventRecord[],
+  turns: readonly DisplayTurn[] = [],
 ): TimelineOverlayPlan {
   const rawItems: RawOverlayItem[] = [];
   const pendingPlans = new Map<string, { at: string; atMs: number; tasks: ClassifiedLoopTask[] }>();
 
+  const represented = new Set<string>();
+  const planGates = new Map<string, DisplayTurn[]>();
+  for (const turn of turns) {
+    const task = turn.source === 'co_create' ? tasks.find(({ task }) =>
+      turn.id === task.id || turn.id === `co_create:${task.id}` || turn.runId === task.id
+      || (turn.threadId && turn.threadId === task.threadId)) : undefined;
+    // Approval plans keep their original per-task overrides and cancellation actions.
+    if (task?.task.status === 'awaiting_approval') {
+      if (turn.status === 'needs_user' && turn.gate) {
+        const planId = task.task.planId || task.task.id;
+        const gates = planGates.get(planId) ?? [];
+        gates.push(turn);
+        planGates.set(planId, gates);
+      }
+      continue;
+    }
+    if (task) represented.add(task.task.id);
+    const at = turn.startedAt || turn.updatedAt;
+    rawItems.push({ kind: 'goal_turn', key: `goal-turn:${turn.id}`, turn, dispatch: task,
+      at, atMs: parseIsoMs(at) ?? Number.MAX_SAFE_INTEGER, orderRank: 0 });
+  }
   for (const classified of tasks) {
+    if (represented.has(classified.task.id)) continue;
     const at = classified.task.createdAt || classified.task.updatedAt || '';
     const parsed = parseIsoMs(at);
     const atMs = parsed ?? Number.MAX_SAFE_INTEGER;
@@ -358,6 +402,7 @@ export function interleaveTimelineOverlays(
       atMs: group.atMs,
       orderRank: 0,
       planTasks: group.tasks,
+      gates: planGates.get(planId),
     });
   }
 
@@ -381,7 +426,8 @@ export function interleaveTimelineOverlays(
     return { beforeFirst: [], afterGroup: new Map() };
   }
 
-  rawItems.sort((a, b) => a.atMs - b.atMs || a.orderRank - b.orderRank || a.key.localeCompare(b.key));
+  rawItems.sort((a, b) => a.atMs - b.atMs || a.orderRank - b.orderRank
+    || (a.turn && b.turn ? a.turn.turnNumber - b.turn.turnNumber : a.key.localeCompare(b.key)));
 
   if (groups.length === 0) {
     return {

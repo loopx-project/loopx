@@ -2154,7 +2154,8 @@ export function stewardServer(service: StewardLedgerService): Server {
     } catch (err) {
       const status = err instanceof HttpError ? err.status : 400;
       const error = err instanceof Error ? err.message : 'bad_request';
-      res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' }).end(JSON.stringify({ ok: false, error }));
+      const code = err instanceof HttpError ? err.details?.code : undefined;
+      res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' }).end(JSON.stringify({ ok: false, error, code }));
     }
   });
 }

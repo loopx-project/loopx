@@ -16,6 +16,7 @@ function cleanEvidenceTooltip(text: string): string {
 }
 
 interface Props {
+  managed?: boolean;
   api: Api;
   cwd: string;
   token: string | undefined;
@@ -34,7 +35,7 @@ interface Props {
  * Minimal 2x2 single-line starter pills (icon + short label only; zero verbose descriptions).
  * Clicking the 4th pill reveals a feather-light single-line discovery list directly underneath.
  */
-export function LoopStarters({ api, cwd, token, agent, model, effort, permissionFor, onCreated, onCustomize }: Props) {
+export function LoopStarters({ managed, api, cwd, token, agent, model, effort, permissionFor, onCreated, onCustomize }: Props) {
   const session = useRef<LoopDiscoverySession | null>(null);
   const [view, setView] = useState<DiscoveryView>({ status: null, expanded: false, busy: false, error: null, dismissed: new Set() });
   const [demoNotice, setDemoNotice] = useState(false);
@@ -94,7 +95,7 @@ export function LoopStarters({ api, cwd, token, agent, model, effort, permission
             disabled={busy !== null}
             aria-busy={busy?.key === template.id || undefined}
             title={template.summary}
-            onClick={() => api.demo ? setDemoNotice(true) : void create(template.id, { template: template.id, row: template, cwd }, permissionFor(prefill))}
+            onClick={() => api.demo ? setDemoNotice(true) : managed ? onCustomize(prefill) : void create(template.id, { template: template.id, row: template, cwd }, permissionFor(prefill))}
           >
             <span className="loop-starter-ico" aria-hidden="true">
               <Icon size={14} />
@@ -161,7 +162,7 @@ export function LoopStarters({ api, cwd, token, agent, model, effort, permission
               className="loop-discovery-create"
               disabled={busy !== null}
               aria-busy={busy?.key === candidate.id || undefined}
-              onClick={() => void create(candidate.id, { row: candidate, cwd }, permissionFor(prefill))}
+              onClick={() => managed ? onCustomize(prefill) : void create(candidate.id, { row: candidate, cwd }, permissionFor(prefill))}
             >
               {phaseLabel(candidate.id) ?? t('loopDiscovery.createShort')}
             </button>

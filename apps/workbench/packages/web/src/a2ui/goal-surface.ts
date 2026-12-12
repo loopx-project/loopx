@@ -257,7 +257,7 @@ export interface GoalSurfaceTableRow { cells: string[]; hl?: boolean }
 export interface GoalSurfaceTable { headers: string[]; rows: GoalSurfaceTableRow[] }
 export type GoalSurfaceMemoryVerdict = 'improved' | 'neutral' | 'regressed' | 'inconclusive';
 export interface GoalSurfaceMemoryEntry { id?: string; verdict: GoalSurfaceMemoryVerdict; text: string; createdAt?: string | null }
-/** `/loop`: the Stitch Loop attached to the Goal, or null when there is none. */
+/** `/loop`: the monitoring loop attached to the Goal, or null when there is none. */
 export interface GoalSurfaceLoop {
   id: string;
   template: StitchLoopTemplate;
@@ -375,7 +375,7 @@ export interface GoalSurfaceActionResult {
   message: string | null;
 }
 
-/** A Stitch Loop as `/api/loopx/stitch-loops` sends it, reduced to what the page shows and configures. */
+/** A monitoring loop as `/api/loopx/stitch-loops` sends it, reduced to what the page shows and configures. */
 export interface StitchLoop extends GoalSurfaceLoop {
   goalId: string;
   name: string;

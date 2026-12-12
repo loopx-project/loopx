@@ -33,6 +33,7 @@ export interface GoalBarRead {
 }
 
 export interface GoalPreview {
+  managed?: boolean;
   proposalId: string; goalId: string; title: string; workspace: string; agent: string; goalAgent: string;
   permission: GoalPermission; objective: string; completion: string; boundary: string;
 }
@@ -100,7 +101,7 @@ export interface GoalWorkspace { ref: string; title: string; path: string | null
 export const fetchGoalWorkspaces = (token: string | undefined, signal?: AbortSignal) =>
   call<{ workspaces: GoalWorkspace[] }>(token, '/api/loopx/workspaces', undefined, signal).then((r) => r.workspaces);
 
-export interface LaunchInput { agent: string; cwd: string; permission: GoalPermission; objective: string; title?: string; completion?: string; boundary?: string }
+export interface LaunchInput { managed?: boolean; continueGoal?: boolean; agent: string; cwd: string; permission: GoalPermission; objective: string; title?: string; completion?: string; boundary?: string }
 export const previewGoal = (token: string | undefined, input: LaunchInput, signal?: AbortSignal) =>
   call<GoalPreview>(token, '/api/loopx/launch/preview', input, signal);
 
@@ -118,6 +119,11 @@ export interface ApplyInput {
 export interface LaunchImage { data: string; mimeType: string }
 export const applyGoal = (token: string | undefined, input: ApplyInput) =>
   call<{ threadId: string; goalId: string; turnId?: string | null; reused?: boolean; delivery?: 'uncertain' }>(token, '/api/loopx/launch/apply', { ...input, model: input.model ?? undefined, effort: input.effort ?? undefined });
+
+export const applyManagedGoal = (token: string | undefined, preview: GoalPreview) =>
+  call<{ managed: true; goalId: string; managedAgentId: string }>(
+    token, '/api/loopx/launch/apply', { proposalId: preview.proposalId, agent: preview.agent,
+      permission: preview.permission, managed: true, continueGoal: true });
 
 export const fetchGoalBar = (token: string | undefined, threadId: string, refresh = false, signal?: AbortSignal) =>
   call<GoalBarRead>(token, `/api/loopx/goal/${encodeURIComponent(threadId)}${refresh ? '?refresh=1' : ''}`, undefined, signal);

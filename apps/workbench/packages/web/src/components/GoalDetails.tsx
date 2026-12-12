@@ -1,3 +1,5 @@
+import { GoalInlineTurns } from './GoalInlineTurns';
+import { GoalLoopTurnStrip, type GoalTurns } from './GoalLoopTurnStrip';
 import { Fragment, lazy, Suspense, useEffect, useRef, useState, type ReactNode } from 'react';
 import type { Api, Thread } from '../api';
 import { type GoalSurfaceChangedEvent, readGoalSurfaceMode, surfaceModeStorage, writeGoalSurfaceMode } from '../a2ui/goal-surface';
@@ -323,14 +325,15 @@ function GoalOverviewRead({
 }
 
 /** Shared in-place Goal details; an unbound Core Goal is a read-only reader. */
-export function GoalDetails({ token, goalId, machineAvailable = true, surfaceApi, surfaceEvent, hostId = null, goal, attention, threads, refreshKey = 0, onBrowseFiles, onOpenConversation, directReader, section = null, reportId = null, onSectionChange, onSelectReport, onChanged, compactOverview }: {
+export function GoalDetails({ token, goalId, goalTurns, machineAvailable = true, surfaceApi, surfaceEvent, hostId = null, goal, attention, threads, refreshKey = 0, onBrowseFiles, onOpenConversation, directReader, section = null, reportId = null, onSectionChange, onSelectReport, onChanged, compactOverview }: {
   surfaceApi?: Api;
+  goalTurns?: GoalTurns;
   surfaceEvent?: GoalSurfaceChangedEvent;
   hostId?: string | null;
   machineAvailable?: boolean;
   token?: string; goalId: string; goal?: LoopxGoal; threads: Thread[]; refreshKey?: number;
   attention?: LoopxAttention;
-  onBrowseFiles: (threadId: string) => void; onOpenConversation?: () => void;
+  onBrowseFiles: (threadId: string) => void; onOpenConversation?: (turnId?: string) => void;
   directReader?: boolean;
   /** The section a link named, open from the start. */
   section?: GoalSection | null;
@@ -343,6 +346,11 @@ export function GoalDetails({ token, goalId, machineAvailable = true, surfaceApi
   compactOverview?: { hideStatus?: boolean; hideObjective?: boolean; hideTodoProgress?: boolean };
 }) {
   const bound = goalConversation(goalId, threads);
+  const turnControl = machineAvailable && goalTurns?.feed.goalId === goalId
+    && (bound || directReader && goal?.registeredAgents?.length) ? goalTurns : undefined;
+  const [localTurn, selectLocalTurn] = useState<{ api: Api; goalId: string; id: string }>();
+  const localItem = !bound && localTurn?.goalId === goalId && localTurn.api === turnControl?.feed.api
+    ? turnControl?.turns.find(item => item.id === localTurn.id) : undefined;
   const boundRef = useRef(bound);
   boundRef.current = bound;
   const sectionRef = useRef(section);
@@ -452,9 +460,10 @@ export function GoalDetails({ token, goalId, machineAvailable = true, surfaceApi
 
   // An empty External runs still carries a real action when Core can start a managed turn for this Goal.
   const [managedLaunchAvailable, setManagedLaunchAvailable] = useState(false);
+  const unifiedExecution = !!turnControl?.snapshot?.execution;
   const goalStopped = goal?.activationState === 'stopped';
   useEffect(() => {
-    if (!directReader || externalSessionsProbe !== 'empty' || !registeredAgentsKey || goalStopped) {
+    if (!directReader || externalSessionsProbe !== 'empty' || !registeredAgentsKey || goalStopped || unifiedExecution) {
       setManagedLaunchAvailable(false);
       return;
     }
@@ -463,7 +472,7 @@ export function GoalDetails({ token, goalId, machineAvailable = true, surfaceApi
       .then(list => { if (!controller.signal.aborted) setManagedLaunchAvailable(list.some(canLaunchManagedExecutor)); })
       .catch(() => { if (!controller.signal.aborted) setManagedLaunchAvailable(false); });
     return () => controller.abort();
-  }, [directReader, externalSessionsProbe, registeredAgentsKey, goalStopped, token]);
+  }, [directReader, externalSessionsProbe, registeredAgentsKey, goalStopped, token, unifiedExecution]);
 
   const handleMutated = () => {
     setLocalRefresh(v => v + 1);
@@ -517,10 +526,10 @@ export function GoalDetails({ token, goalId, machineAvailable = true, surfaceApi
       <GoalTasks key={JSON.stringify([hostId, goalId])} token={token} goalId={goalId} focusTask={focus?.task} refreshKey={snapshot.version} readOnly={!bound} allowMonitorRunNow={Boolean(token) && goal?.activationState !== 'stopped'} onOpenReport={todoId => { setSelectedReportId(todoId); setReportsFocused(true); selectDirectSection('reports'); setReportOpenNonce(n => n + 1); onSelectReport?.(todoId); }} onChanged={handleMutated} />
     ) },
     { id: 'conversations', label: t('loopx.original.title'), open: section === 'conversations', body: (
-      <OriginalConversations directReader={directReader} binding={bound?.loopx} key={goalId} token={token} goalId={goalId} agents={goal?.registeredAgents} hostTurns={goal?.hostTurns} />
+      <OriginalConversations execution={turnControl?.snapshot?.execution} directReader={directReader} binding={bound?.loopx} key={goalId} token={token} goalId={goalId} agents={goal?.registeredAgents} hostTurns={goal?.hostTurns} />
     ) },
     { id: 'files', label: t('loopx.tabFiles'), open: section === 'files', body: (
-      <GoalFiles token={token} goalId={goalId} threads={threads} onBrowse={onBrowseFiles} onOpenConversations={bound ? onOpenConversation : undefined} />
+      <GoalFiles token={token} goalId={goalId} threads={threads} onBrowse={onBrowseFiles} onOpenConversations={bound && onOpenConversation ? () => onOpenConversation() : undefined} />
     ) },
     { id: 'acceptance', label: t('loopx.accept.title'), open: section === 'acceptance', body: (
       goal?.goalId === goalId ? <GoalAcceptance key={goalId} token={token} goal={goal} focus={focus?.acceptance} readOnly={!bound} /> : <p className="goal-empty" role="status">{t('loopx.goal.stateUnavailable')}</p>
@@ -604,6 +613,11 @@ export function GoalDetails({ token, goalId, machineAvailable = true, surfaceApi
     </Suspense>;
 
   return <div className="goal-details" data-goal-detail={goalId}>
+    {turnControl && <GoalLoopTurnStrip key={goalId} control={turnControl}
+      onOpenTurn={bound ? onOpenConversation : id => selectLocalTurn(current =>
+        current?.api === turnControl.feed.api && current.goalId === goalId && current.id === id ? undefined : { api: turnControl.feed.api, goalId, id })} />}
+    {turnControl && localItem && <GoalInlineTurns key={localItem.id} items={[{ turn: localItem }]}
+      actions={{ control: turnControl }} />}
     {draft && <ExplorationDraft direction={draft} objective={goal?.objective} initialEdit={draftEdits[draft.id]}
       onClose={edit => {
         if (edit !== draftEdits[draft.id]) setDraftEdits(previous => {
@@ -670,6 +684,7 @@ export function GoalDetails({ token, goalId, machineAvailable = true, surfaceApi
       {(conversationsMounted || conversationsActive) && (
         <div hidden={!conversationsActive}>
           <OriginalConversations
+            execution={turnControl?.snapshot?.execution}
             directReader={directReader}
             active={conversationsActive}
             binding={bound?.loopx}

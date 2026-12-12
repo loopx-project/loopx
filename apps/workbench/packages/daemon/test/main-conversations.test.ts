@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
+import { managedFixture } from './fixtures/managed-core.js';
 
 const execFileAsync = promisify(execFile);
 const LOOPX_CONTEXT_BIN = resolve(dirname(fileURLToPath(import.meta.url)), '../bin/loopx-context');
@@ -175,7 +176,7 @@ async function waitFor(predicate: () => boolean, timeoutMs = 4000): Promise<void
   throw new Error('timed out waiting for condition');
 }
 
-async function createHarness(opts: { coreProposals?: unknown[] } = {}) {
+async function createHarness(opts: { coreProposals?: unknown[]; managed?: ReturnType<typeof managedFixture> } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'main-'));
   const wsA = join(dir, 'project-a');
   const wsB = join(dir, 'project-b');
@@ -186,8 +187,9 @@ async function createHarness(opts: { coreProposals?: unknown[] } = {}) {
 
   let coreServer: Server | null = null;
   let coreUrl: URL | null = null;
-  if (opts.coreProposals) {
+  if (opts.coreProposals || opts.managed) {
     coreServer = createServer((req, res) => {
+      if (opts.managed) return void opts.managed.handle(req, res);
       if (req.url?.startsWith('/api/actions')) {
         res.writeHead(200, { 'Content-Type': 'application/json' }).end(
           JSON.stringify({ proposals: opts.coreProposals }),
@@ -217,7 +219,8 @@ async function createHarness(opts: { coreProposals?: unknown[] } = {}) {
   const attachments = new AttachmentStore(dataDir);
   const dirs = new Workdirs([wsA, wsB]);
   const manager = new ThreadManager(store, adapters, dirs, attachments);
-  const loopx = new LoopxService({ dataDir, adapters, dirs, ...(coreUrl ? { core: coreUrl } : {}) });
+  const loopx = new LoopxService({ dataDir, adapters, dirs, ...(coreUrl ? { core: coreUrl } : {}),
+    cli: { command: [process.execPath, join(import.meta.dirname, 'fixtures/fake-loopx.mjs')] } });
   loopx.attach(manager);
   manager.loopx = loopx;
 
@@ -303,6 +306,207 @@ async function createHarness(opts: { coreProposals?: unknown[] } = {}) {
     },
   };
 }
+
+
+async function inlineHarness() {
+  const core = managedFixture();
+  const h = await createHarness({ managed: core });
+  const parent = await h.bindGoalThread('g', h.wsA, 'workspace_auto', 'Review');
+  const headers = { Authorization: 'Bearer ' + h.token, 'Content-Type': 'application/json' };
+  const call = async (route: string, body?: unknown, status = 200) => {
+    const response = await fetch(h.httpBase + '/api/loopx/goals/g/' + route,
+      { headers, method: body ? 'POST' : 'GET', body: JSON.stringify(body) });
+    const reply = await response.json();
+    assert.equal(response.status, status, JSON.stringify(reply));
+    return reply;
+  };
+  const spawn = (prompt = 'need-approve', readonly = false) => callUnixSocket(h.ledger.socketPath,
+    { method: 'steward_session_handoff', params: { mode: 'spawn', agent: 'claude', title: 'Task', objective: prompt,
+      readonly, workspace: readonly ? 'none' : 'existing_queue', permissionMode: 'ask' } },
+    h.ledger.mainConversationEnvironment(parent.id)!.LOOPX_WORKBENCH_MAIN_TOKEN);
+  return { ...h, call, spawn, core, headers };
+}
+
+test('inline mode HTTP and stream: idle switch, read-only exception, restart, stop acknowledgement and one governed turn', async () => {
+  const h = await inlineHarness();
+  const controller = new AbortController();
+  try {
+    const stream = await fetch(h.httpBase + '/api/stream', { headers: h.headers, signal: AbortSignal.any([controller.signal, AbortSignal.timeout(10000)]) });
+    const reader = stream.body!.pipeThrough(new TextDecoderStream()).getReader();
+    await h.call('execution-mode', { mode: 'unknown' }, 400);
+    const auto = await h.call('execution-mode', { mode: 'autonomous', executor: 'codex' });
+    assert.equal(auto.execution.leaseOwner, 'core_turn');
+    assert.equal(auto.execution.activeAutoTurnId, 'turn-1');
+    assert.equal(h.core.session.continue_goal, true);
+    const readback = new LoopxService({ dataDir: join(h.dir, 'data'), adapters: new Map(), dirs: h.manager.dirs });
+    assert.equal(readback.execution.state('g').leaseOwner, 'core_turn');
+    assert.equal((await h.spawn()).json.code, 'goal_owned_by_autonomous_turn');
+    assert.equal((await h.spawn('inspect', true)).status, 200);
+    await h.call('turns/run-once', {}, 409);
+    h.core.flags.stopPending = true;
+    await h.call('execution-mode', { mode: 'co_create' }, 409);
+    assert.equal((await h.spawn()).status, 409);
+    h.core.flags.stopPending = false;
+    const back = await h.call('execution-mode', { mode: 'co_create' });
+    assert.equal(back.execution.leaseOwner, 'workbench');
+    assert.equal(h.core.session.continue_goal, false);
+    assert.equal(h.core.session.active_turn_id, null);
+    assert.equal((await h.spawn('New work')).status, 200);
+    await waitFor(() => !h.loopx.execution.state('g').handoffRequired);
+    const single = await h.call('turns/run-once', { executor: 'codex' });
+    assert.equal(single.runId, 'turn-2');
+    assert.equal(h.core.session.continue_goal, false);
+    assert.equal((await h.spawn()).status, 409);
+    h.core.session.active_turn_id = null;
+    assert.equal((await h.call('inline-turns')).execution.activeAutoTurnId, null);
+    await waitFor(() => h.loopx.execution.state('g').leaseOwner === 'workbench');
+    let raw = '';
+    while (!raw.includes('"activeAutoTurnId":"turn-1"') || !raw.includes('event: goal_inline_turns.updated')) {
+      const part = await reader.read();
+      assert.equal(part.done, false);
+      raw += part.value;
+    }
+    assert.match(raw, /event: goal_execution_mode.changed/);
+    assert.match(raw, /"data":\{"goalId":"g","updatedAt":/);
+  } finally { controller.abort(); await h.close(); }
+});
+
+test('inline drain excludes new writes and transfers only after the actual child approval and terminal event', async () => {
+  const h = await inlineHarness();
+  try {
+    const first = await h.spawn();
+    assert.equal(first.status, 200, JSON.stringify(first.json));
+    const task = first.json.result.task;
+    await waitFor(() => h.manager.listPendingApprovals().length === 1);
+    const check = await h.call('execution-mode', { mode: 'autonomous' }, 409);
+    assert.equal(check.ok, false);
+    assert.equal(check.code, 'handoff_required');
+    assert.equal(check.execution.activeCoCreateTasks[0].taskId, task.id);
+    assert.equal((await h.call('turns/run-once', {}, 409)).code, 'handoff_required');
+    const drain = await h.call('execution-mode', { mode: 'autonomous', strategy: 'drain' });
+    assert.equal(drain.execution.leaseOwner, 'draining');
+    assert.equal(drain.execution.drainingTargetMode, 'autonomous');
+    assert.equal((await h.spawn()).json.code, 'goal_owned_by_autonomous_turn');
+    assert.equal(h.core.history.filter(row => row.body).length, 0);
+    const view = await h.call('inline-turns');
+    assert.deepEqual(view.turns.map((r: any) => [r.turnNumber, r.source, r.status]), [[1, 'auto_turn', 'needs_user'], [2, 'co_create', 'needs_user']]);
+    const [past, work] = view.turns;
+    assert.equal(past.elapsedMs, 4000);
+    assert.equal(past.evidenceSummary, '3 checks passed');
+    assert.equal(past.tokensUsed, 30);
+    assert.equal(past.objective, 'Verify selection');
+    assert.equal(past.phase, 'verify');
+    assert.equal(work.threadId, task.threadId);
+    assert.deepEqual(view.budget, { completedTodos: 3, totalTodos: 5, autoTurnCount: 1, coCreateRoundCount: 1,
+      tokensUsed: 80, tokenBudget: 320, budgetRatio: 0.25, stopConditions: ['goal_complete'], quotaAvailable: true });
+    const resolve = 'gates/' + encodeURIComponent(work.gate.gateId) + '/resolve';
+    await h.call(resolve, { decision: 'invalid' }, 400);
+    await h.call(resolve, { decision: 'approve' });
+    await h.call(resolve, { decision: 'approve' }, 409);
+    await waitFor(() => h.loopx.execution.state('g').leaseOwner === 'core_turn');
+    assert.equal(h.core.history.filter(row => row.body?.operation_id).length, 1);
+    assert.notEqual(h.ledger.dispatch.getTask(task.id)?.status, 'running');
+    assert.equal((await h.call('inline-turns')).turns.find((t: any) => t.threadId === task.threadId).gate, null);
+  } finally { await h.close(); }
+});
+
+test('pause_and_switch cancels queued writers before interrupting their holder and preserves unrelated Goals', async () => {
+  const h = await inlineHarness();
+  try {
+    const a = await h.spawn();
+    await waitFor(() => h.manager.listPendingApprovals().length === 1);
+    const b = await h.spawn('Queued work');
+    assert.equal(b.json.result.task.status, 'queued_workspace');
+    const switched = await h.call('execution-mode', { mode: 'autonomous', strategy: 'pause_and_switch' });
+    assert.equal(switched.execution.leaseOwner, 'core_turn');
+    for (const child of [a, b]) assert.equal(h.ledger.dispatch.getTask(child.json.result.task.id)?.status, 'cancelled');
+    assert.equal(h.manager.listPendingApprovals().length, 0);
+    assert.equal(h.core.session.continue_goal, true);
+    const plan = { tasks: [{ cwd: h.wsB, objective: 'work', title: 'other', agent: 'claude', doneWhen: ['done'] }], requireApproval: true };
+    await assert.rejects(h.ledger.dispatch.taskPlan({ ...plan, returnRoute: { goalId: 'g' } }), (e: any) => e.details?.code === 'goal_owned_by_autonomous_turn');
+    assert.equal((await h.ledger.dispatch.taskPlan({ ...plan, returnRoute: { goalId: 'other' } })).status, 'awaiting_approval');
+  } finally { await h.close(); }
+});
+
+test('inline task deferral leaves the original approval pending and writable approval is fenced during automatic execution', async () => {
+  const h = await inlineHarness();
+  try {
+    const plan = await h.ledger.dispatch.taskPlan({ tasks: [{ title: 'Review', objective: 'Make change',
+      agent: 'claude', doneWhen: ['verified'], cwd: h.wsA }], returnRoute: { goalId: 'g' }, requireApproval: true });
+    const id = plan.tasks[0].id;
+    const route = 'gates/task%3A' + id + '/resolve';
+    await h.call(route, { decision: 'defer', note: 'Later' });
+    assert.equal(h.ledger.dispatch.getTask(id)?.approvalDeferred, true);
+    assert.equal(h.ledger.dispatch.getTask(id)?.status, 'awaiting_approval');
+    assert.equal((await h.call('inline-turns')).turns.at(-1).status, 'paused');
+    await h.call('execution-mode', { mode: 'autonomous' });
+    assert.equal((await h.call(route, { decision: 'approve' }, 409)).code, 'goal_owned_by_autonomous_turn');
+    assert.equal(h.ledger.dispatch.getTask(id)?.threadId, null);
+    await h.call('execution-mode', { mode: 'co_create' });
+    await h.call(route, { decision: 'approve' });
+    assert.ok(h.ledger.dispatch.getTask(id)?.threadId);
+  } finally { await h.close(); }
+});
+
+test('another registered channel holding continuation prevents a second writer', async () => {
+  const h = await inlineHarness();
+  try {
+    h.core.flags.otherWriter = true;
+    const failed = await h.call('execution-mode', { mode: 'autonomous' }, 409);
+    assert.equal(failed.code, 'managed_session_changed');
+    assert.equal(h.core.history.filter(r => r.path.endsWith('/native-turn')).length, 0);
+    assert.equal((await h.spawn()).status, 409);
+    h.core.flags.otherWriter = false;
+    await h.call('execution-mode', { mode: 'co_create' });
+  } finally { await h.close(); }
+});
+
+test('an unconfirmed Core handoff blocks writes until the original session confirms release', async () => {
+  const h = await inlineHarness();
+  try {
+    h.core.flags.rejectContinuation = true;
+    await h.call('execution-mode', { mode: 'autonomous' }, 409);
+    assert.equal((await h.spawn()).status, 409);
+    assert.equal(h.core.history.filter(r => r.body?.operation_id).length, 0);
+    h.core.flags.rejectContinuation = false;
+    assert.equal((await h.call('execution-mode', { mode: 'co_create' })).execution.leaseOwner, 'workbench');
+    assert.equal((await h.spawn('resume')).status, 200);
+  } finally { await h.close(); }
+});
+
+test('a deferred child approval uses only the one-time option and sends the inline SSE after persistence', async () => {
+  const h = await inlineHarness();
+  const controller = new AbortController();
+  try {
+    const child = await h.spawn();
+    await waitFor(() => h.manager.listPendingApprovals().length === 1);
+    const { gate } = (await h.call('inline-turns')).turns.find((t: any) => t.source === 'co_create');
+    const stream = await fetch(h.httpBase + '/api/stream', { headers: h.headers,
+      signal: AbortSignal.any([controller.signal, AbortSignal.timeout(8000)]) });
+    const reader = stream.body!.pipeThrough(new TextDecoderStream()).getReader();
+    await h.call('gates/' + encodeURIComponent(gate.gateId) + '/resolve', { decision: 'defer' });
+    let data = '';
+    while (!data.includes('event: goal_inline_turns.updated')) data += (await reader.read()).value;
+    assert.match(data, /"goalId":"g"/);
+    const events = h.store.listEvents(child.json.result.threadId);
+    assert.equal((events.find(e => e.type === 'approval.resolved')?.data.decision as any)?.optionId, 'reject');
+  } finally { controller.abort(); await h.close(); }
+});
+
+for (const decision of ['approve', 'defer']) test('Core inline gate ' + decision + ' is bound to its original Goal and read back', async () => {
+  const h = await inlineHarness();
+  try {
+    const gate = (await h.call('inline-turns')).turns[0].gate.gateId;
+    const path = 'gates/' + encodeURIComponent(gate) + '/resolve';
+    h.core.proposal.context.goal_id = 'other';
+    await h.call(path, { decision }, 409);
+    h.core.proposal.context.goal_id = 'g';
+    assert.deepEqual(await h.call(path, { decision }), { ok: true, decision, gateId: gate });
+    assert.equal(h.core.proposal.status, decision === 'approve' ? 'applied' : 'deferred');
+    await h.call(path, { decision }, 409);
+    assert.equal((await h.call('inline-turns')).turns[0].gate, undefined);
+  } finally { await h.close(); }
+});
 
 test('Hardening 1: model-side dispatch derives authority from server binding, enforces read_only ceiling, blocks cwd/repo escape, and fails closed on unsupported adapter modes', async () => {
   const h = await createHarness();

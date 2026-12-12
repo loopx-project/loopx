@@ -1,3 +1,4 @@
+import type { TurnActions } from './GoalInlineTurns';
 import { referencePreview, splitReferences, withReferences } from '../context-references';
 import { parseReferenceDraft } from '../reference-drafts';
 import { ReferenceChips } from './ContextReferences';
@@ -168,6 +169,7 @@ interface Props {
   onOpenEntity?: (target: EntityTarget) => void;
   /** Loop dispatched tasks, pending plan cards, and supervision patrol events interleaved chronologically into the conversation. */
   loopOverlays?: {
+    goalTurns?: Pick<TurnActions, 'control' | 'focus'>;
     tasks: readonly ClassifiedLoopTask[];
     patrolEvents: readonly StewardSupervisionEventRecord[];
     agents: readonly AgentInfo[];
@@ -281,7 +283,7 @@ export function ThreadView({ onOpenFinds, observeOlder = true, beforeItems, olde
   const hiddenCount = folded ? groups.length - shown.length : 0;
   const hiddenMessages = folded ? groups.slice(0, -RECENT_TURNS).reduce((n, g) => n + g.items.length, 0) : 0;
   const overlayPlan = useMemo(
-    () => (loopOverlays ? interleaveTimelineOverlays(shown, loopOverlays.tasks, loopOverlays.patrolEvents) : null),
+    () => (loopOverlays ? interleaveTimelineOverlays(shown, loopOverlays.tasks, loopOverlays.patrolEvents, loopOverlays.goalTurns?.control.turns) : null),
     [loopOverlays, shown],
   );
 
@@ -561,6 +563,10 @@ export function ThreadView({ onOpenFinds, observeOlder = true, beforeItems, olde
 
   const overlayRenderOpts = loopOverlays
     ? {
+        goalTurns: loopOverlays.goalTurns && {
+          ...loopOverlays.goalTurns, onOpenFile, onOpenChildThread: loopOverlays.onOpenChildThread,
+          onOpenTask: onOpenEntity ? (id: string) => onOpenEntity({ kind: 'task', id }) : undefined,
+        },
         agents: loopOverlays.agents,
         threadId: loopOverlays.threadId ?? historyThreadId,
         modelsByAgent: loopOverlays.modelsByAgent,
@@ -614,6 +620,7 @@ export function ThreadView({ onOpenFinds, observeOlder = true, beforeItems, olde
           <TimelinePlanCard
             key={loopOverlays.draftPlan.id}
             mode="draft"
+            dispatchBlocked={loopOverlays.goalTurns?.control.dispatchBlocked}
             initialDraftTitle={loopOverlays.draftPlan.initialTitle}
             threadId={loopOverlays.threadId ?? historyThreadId}
             agents={loopOverlays.agents}

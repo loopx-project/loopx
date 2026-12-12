@@ -1,3 +1,4 @@
+import type { GoalExecutionModeState } from '../loopx/goal-loop-turn';
 import { useEffect, useRef, useState } from 'react';
 import { formatDateTime, t } from '../i18n';
 import {
@@ -115,7 +116,7 @@ function formatExternalThreadTime(row: HostTurnThread): string | null {
   return row.lastEventAt && Number.isFinite(Date.parse(row.lastEventAt)) ? formatDateTime(row.lastEventAt) : null;
 }
 
-function AgentConversations({ goalId, agentId, token, binding, directReader, active = true, externalThreads = [] }: { directReader?: boolean; active?: boolean; binding?: GoalBinding | null; goalId: string; agentId: string; token?: string; externalThreads?: HostTurnThread[] }) {
+function AgentConversations({ execution, goalId, agentId, token, binding, directReader, active = true, externalThreads = [] }: { execution?: GoalExecutionModeState | null; directReader?: boolean; active?: boolean; binding?: GoalBinding | null; goalId: string; agentId: string; token?: string; externalThreads?: HostTurnThread[] }) {
   const [selected, select] = useState<OriginalConversation | null>(null);
   const [view, setView] = useState<View>({ kind: 'loading' });
   const [refreshError, setRefreshError] = useState(false);
@@ -159,7 +160,10 @@ function AgentConversations({ goalId, agentId, token, binding, directReader, act
       && binding.managedAgentId === (selected?.agentId ?? agentId)
       && (!selected || binding.goalInstanceId === selected.instance),
   );
-  const canManage = Boolean(directReader || isWritableBinding);
+  // The unified strip owns new runs. Keep steering available for the active writer
+  // and retain the original controls when connected to an older daemon.
+  const canManage = Boolean(directReader || isWritableBinding) && (!execution
+    || !!activeTurn && execution.activeAutoTurnId === activeTurn.turnId);
 
   // Main directory & idle-history polling effect (pauses automatically while SSE streams an active turn).
   useEffect(() => {
@@ -677,7 +681,7 @@ function AgentConversations({ goalId, agentId, token, binding, directReader, act
   </div>;
 }
 
-export function OriginalConversations({ goalId, agents, token, binding, directReader, active = true, hostTurns }: { directReader?: boolean; active?: boolean; binding?: GoalBinding | null; goalId: string; agents?: string[]; token?: string; hostTurns?: HostTurnObservation | null }) {
+export function OriginalConversations({ execution, goalId, agents, token, binding, directReader, active = true, hostTurns }: { execution?: GoalExecutionModeState | null; directReader?: boolean; active?: boolean; binding?: GoalBinding | null; goalId: string; agents?: string[]; token?: string; hostTurns?: HostTurnObservation | null }) {
   const [chosen, choose] = useState<string | null>(null);
   if (!agents) return <p role="alert" className="goal-failure">{t('loopx.goal.stateUnavailable')}</p>;
   if (!agents.length) return <p className="goal-empty">{t('loopx.original.noAgents')}</p>;
@@ -687,6 +691,6 @@ export function OriginalConversations({ goalId, agents, token, binding, directRe
     {directReader && (agents.length === 1 || !agent) && <p className="managed-goal-agent">{agent ?? t('loopx.original.choose')}</p>}
     {agents.length > 1 && <div role="group" aria-label={t('loopx.original.choose')}>{agents.map(id =>
       <button type="button" key={id} className="ghost" aria-pressed={id === agent} onClick={() => choose(id)}>{id}</button>)}</div>}
-    {agent && <AgentConversations directReader={directReader} active={active} key={JSON.stringify([agent, token])} binding={binding} goalId={goalId} agentId={agent} token={token} externalThreads={externalThreads} />}
+    {agent && <AgentConversations execution={execution} directReader={directReader} active={active} key={JSON.stringify([agent, token])} binding={binding} goalId={goalId} agentId={agent} token={token} externalThreads={externalThreads} />}
   </>;
 }

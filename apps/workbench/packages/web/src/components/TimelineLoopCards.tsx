@@ -1,3 +1,4 @@
+import { GoalInlineTurns, TurnGate, type TurnActions } from './GoalInlineTurns';
 import { useEffect, useId, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import {
@@ -678,6 +679,7 @@ export function PlanEditSheet({
  * with a clean Start / Edit / Cancel footer and a standalone `PlanEditSheet` overlay for adjustments.
  */
 export function TimelinePlanCard({
+  dispatchBlocked,
   mode,
   planId = null,
   initialTasks,
@@ -691,6 +693,7 @@ export function TimelinePlanCard({
   onConfirm,
   onCancel,
 }: {
+  dispatchBlocked?: boolean;
   mode: 'approval' | 'draft';
   planId?: string | null;
   initialTasks?: readonly ClassifiedLoopTask[];
@@ -821,7 +824,7 @@ export function TimelinePlanCard({
   const hasWritableTask = rows.some((row) => row.permissionMode !== 'read_only' && row.workspace !== 'readonly');
 
   const handleConfirm = async () => {
-    if (busy) return;
+    if (busy || dispatchBlocked) return;
     const validRows = rows
       .map((row) => {
         const normalizedPerm = normalizePerm(row.permissionMode, row.agent);
@@ -1112,7 +1115,8 @@ export function TimelinePlanCard({
             type="button"
             className="timeline-plan-btn is-primary"
             data-testid="plan-card-start"
-            disabled={busy}
+            disabled={busy || dispatchBlocked}
+            title={dispatchBlocked ? t('turns.locked') : undefined}
             onClick={() => void handleConfirm()}
           >
             {busy ? t('planCard.starting') : t('planCard.startDispatch', activeCount)}
@@ -1512,6 +1516,7 @@ export function TimelinePatrolRoutineRow({
 export function renderTimelineOverlayEntries(
   entries: readonly TimelineOverlayEntry[] | undefined,
   opts: {
+    goalTurns?: TurnActions;
     agents: readonly AgentInfo[];
     threadId?: string;
     modelsByAgent?: Record<string, ModelOption[]>;
@@ -1528,11 +1533,15 @@ export function renderTimelineOverlayEntries(
 ) {
   if (!entries || entries.length === 0) return null;
   return entries.map((entry) => {
+    if (entry.kind === 'goal_turns') {
+      return opts.goalTurns && <GoalInlineTurns key={entry.key} items={entry.items} actions={opts.goalTurns} />;
+    }
     if (entry.kind === 'plan') {
-      return (
+      const plan = (
         <TimelinePlanCard
           key={entry.key}
           mode="approval"
+          dispatchBlocked={opts.goalTurns?.control.dispatchBlocked}
           planId={entry.planId}
           initialTasks={entry.tasks}
           threadId={opts.threadId}
@@ -1545,6 +1554,12 @@ export function renderTimelineOverlayEntries(
           onCancel={(pid) => opts.onCancelPlan?.(pid)}
         />
       );
+      const actions = opts.goalTurns;
+      if (!actions || !entry.gates?.length) return plan;
+      return <div className="turn-stack" key={entry.key}>
+        {plan}
+        {entry.gates.map(item => <TurnGate key={item.id} item={item} control={actions.control} focus={actions.focus} />)}
+      </div>;
     }
     if (entry.kind === 'dispatch') {
       return (

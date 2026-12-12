@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, before, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { managedFixture } from './fixtures/managed-core.js';
 import { imagePathNote } from '../src/attachments.js';
 import { LoopxBindings } from '../src/adapters/loopx/binding.js';
 import { workspaceRef } from '../src/adapters/loopx/core.js';
@@ -19,11 +20,13 @@ const granted = join(root, 'a'), other = join(root, 'b');
 mkdirSync(granted); mkdirSync(other);
 const proposals = new Map<string, any>();
 let applies = 0;
+const managed = managedFixture();
 let server: Server;
 let core: URL;
 
 before(async () => {
   server = createServer(async (req, res) => {
+    if (req.url?.startsWith('/api/chat/sessions')) return void managed.handle(req, res);
     const chunks: Buffer[] = [];
     for await (const c of req) chunks.push(c as Buffer);
     const body = chunks.length ? JSON.parse(Buffer.concat(chunks).toString()) : null;
@@ -142,6 +145,36 @@ test('a confirmation cannot raise the permission it was previewed with', async (
   assert.equal(threads.length, 0);
   const done = await service.apply({ proposalId: preview.proposalId, agent: 'codex' });
   assert.equal(service.binding(done.threadId)!.permission, 'read_only');
+});
+
+test('a managed preview pins the execution owner, applies once and never starts a local writer', async () => {
+  const { service, threads, turns } = harness();
+  const input = { ...launch, cwd: granted, executionOwner: 'core_turn', managedRuntime: true, continueGoal: true, permission: 'workspace_auto' };
+  await rejects(service.preview({ ...input, permission: 'read_only' }), 400);
+  const preview = await service.preview(input);
+  const proposalId = preview.proposalId;
+  assert.equal(preview.managed, true);
+  assert.equal(proposals.get(proposalId).normalized_parameters.open_session, false);
+  const before = applies;
+  await rejects(service.apply({ proposalId }), 409, 'launch_mode_mismatch');
+  await rejects(service.apply({ proposalId, managed: true, continueGoal: false }), 409, 'launch_mode_mismatch');
+  assert.equal(applies, before);
+  const [first, second] = await Promise.all([service.apply({ proposalId, managed: true }), service.apply({ proposalId, ...input })]);
+  assert.equal(first.goalId, preview.goalId);
+  assert.equal(first.execution.leaseOwner, 'core_turn');
+  assert.deepEqual(second, first);
+  assert.equal(applies, before + 1);
+  assert.equal(managed.history.filter(r => r.body?.operation_id).length, 1);
+  assert.equal(managed.session.continue_goal, true);
+  await rejects(service.apply({ proposalId, managed: false }), 409, 'launch_mode_mismatch');
+  assert.deepEqual(threads, []);
+  assert.deepEqual(turns, []);
+  const local = await service.preview({ ...launch, cwd: granted, permission: 'workspace_auto' });
+  await rejects(service.apply({ proposalId: local.proposalId, managed: true }), 409, 'launch_mode_mismatch');
+  await service.apply({ proposalId: local.proposalId });
+  await rejects(service.apply({ proposalId: local.proposalId, managed: true }), 409, 'launch_mode_mismatch');
+  assert.equal(threads.length, 1);
+  assert.equal(turns.length, 1);
 });
 
 test('full access is a Workbench choice confirmed against the reviewed Core write grant', async () => {

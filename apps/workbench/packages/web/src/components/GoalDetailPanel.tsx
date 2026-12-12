@@ -1,3 +1,4 @@
+import type { GoalTurns } from './GoalLoopTurnStrip';
 import { useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import type { GoalSurfaceChangedEvent } from '../a2ui/goal-surface';
@@ -17,6 +18,7 @@ export const GOAL_PANEL_DEFAULT_WIDTH = 448;
 export interface GoalDetailPanelProps {
   token: string | undefined;
   surfaceApi?: Api;
+  goalTurns?: GoalTurns;
   surfaceEvent?: GoalSurfaceChangedEvent;
   hostId?: string | null;
   goalId: string;
@@ -35,7 +37,7 @@ export interface GoalDetailPanelProps {
   onClose: () => void;
   onBack?: () => void;
   onBrowseFiles: (threadId: string) => void;
-  onOpenConversation?: () => void;
+  onOpenConversation?: (turnId?: string) => void;
   onOpenManagedSession?: () => void;
   onChanged: () => void;
 }
@@ -48,6 +50,7 @@ export interface GoalDetailPanelProps {
 export function GoalDetailPanel({
   token,
   surfaceApi,
+  goalTurns,
   surfaceEvent,
   hostId = null,
   goalId,
@@ -221,6 +224,7 @@ export function GoalDetailPanel({
                 refreshKey={refreshKey + localRevision}
                 onBrowseFiles={onBrowseFiles}
                 onOpenConversation={onOpenConversation}
+                goalTurns={goalTurns}
                 section={section ?? (!missing && !reportId ? 'overview' : null)}
                 reportId={reportId}
                 onChanged={handleChanged}

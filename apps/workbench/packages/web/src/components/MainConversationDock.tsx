@@ -41,6 +41,7 @@ export type MainDockTab = 'approvals' | 'dispatch' | 'done' | 'todos';
 export type MainDockInlinePanel = 'approvals' | 'in_progress' | 'unseen_done' | 'done' | null;
 
 export interface MainConversationDockProps {
+  dispatchBlocked?: boolean;
   api: Api;
   token: string | undefined;
   thread: Thread;
@@ -58,6 +59,7 @@ export interface MainConversationDockProps {
   /** Called whenever the active inline panel changes so the conversation stream can avoid duplicating visible task cards. */
   onActivePanelChange?: (panel: MainDockInlinePanel) => void;
   /** Plan IDs already rendered inline in the timeline via `TimelinePlanCard`, excluded from bottom approval rows to prevent duplicate cards. */
+  inlineGateIds?: readonly string[];
   inlinePlanIds?: ReadonlySet<string> | readonly string[];
   /** Focuses/scrolls to an inline `TimelinePlanCard` when the user clicks the bottom "Needs you" summary capsule and all pending items are inline plans. */
   onFocusInlinePlan?: (planId: string) => void;
@@ -159,6 +161,7 @@ function taskStatusLabel(item: ClassifiedLoopTask): string {
 }
 
 export function MainConversationDock({
+  dispatchBlocked,
   api,
   token,
   thread,
@@ -172,6 +175,7 @@ export function MainConversationDock({
   onOpenTabChange,
   inlineDecision = false,
   onActivePanelChange,
+  inlineGateIds,
   inlinePlanIds,
   onFocusInlinePlan,
   onOpenDispatchDialog,
@@ -386,7 +390,7 @@ export function MainConversationDock({
     const originThreadId = thread.id;
     const originGoalId = goalId;
     const objective = currentDispatch.text.trim();
-    if (!objective || currentDispatch.busy) return;
+    if (dispatchBlocked || !objective || currentDispatch.busy) return;
 
     const intentKey = `${originThreadId}|${originGoalId}|${dispatchAgent}|${dispatchPerm}|${objective}`;
     const existingPending = pendingRequestByScopeRef.current.get(originScope);
@@ -538,8 +542,15 @@ export function MainConversationDock({
   const hasNewUndismissedApproval = useMemo(() => {
     if (dockApprovalCards.length === 0) return false;
     const dismissed = new Set(dismissedIdsByScope[scopeKey] ?? []);
-    return dockApprovalCards.some((c) => !dismissed.has(c.id));
-  }, [dockApprovalCards, dismissedIdsByScope, scopeKey]);
+    // A gate already visible in the timeline should not also pop the dock open.
+    // The full approval options remain accessible from the dock on demand.
+    return dockApprovalCards.some(card => {
+      const gate = card.kind === 'thread_approval' ? 'approval:' + card.approvalId
+        : card.kind === 'thread_input' ? 'input:' + card.inputId
+        : card.kind === 'core_action_proposal' ? 'action:' + card.proposalId : null;
+      return !dismissed.has(card.id) && !(gate && inlineGateIds?.includes(gate));
+    });
+  }, [dockApprovalCards, dismissedIdsByScope, scopeKey, inlineGateIds]);
 
   const panelChoice = panelChoiceByScope[scopeKey];
   const activeSupPanel: MainDockInlinePanel = useMemo(() => {
@@ -967,7 +978,7 @@ export function MainConversationDock({
             keyNum: 1,
             label: t('mainConv.dock.approve'),
             primary: true,
-            disabled: busy,
+            disabled: busy || !!dispatchBlocked,
             onSelect: () => void runDetailApprovalAction(busyKey, () => api.stewardApprovePlan(card.planId)),
           },
           {
@@ -1116,7 +1127,7 @@ export function MainConversationDock({
       };
     }
     return null;
-  }, [inlineDecision, activeDecisionCard, approvalBusySet, api, thread.id, handleOpenCardThread, runDetailApprovalAction, runAllowAndSuperviseAction]);
+  }, [inlineDecision, activeDecisionCard, dispatchBlocked, approvalBusySet, api, thread.id, handleOpenCardThread, runDetailApprovalAction, runAllowAndSuperviseAction]);
 
   const showDetailCard = Boolean(inlineDecision && activeSupPanel === 'approvals' && inlineDecisionMeta);
   const decisionOptsRef = useRef<InlineDecisionOption[]>([]);
@@ -1336,7 +1347,8 @@ export function MainConversationDock({
         <button
           type="submit"
           className="main-dock-submit"
-          disabled={currentDispatch.busy || !currentDispatch.text.trim()}
+          disabled={dispatchBlocked || currentDispatch.busy || !currentDispatch.text.trim()}
+          title={dispatchBlocked ? t('turns.locked') : undefined}
         >
           {currentDispatch.busy ? t('mainConv.dock.dispatching') : t('mainConv.dock.dispatchSubmit')}
         </button>
@@ -2132,7 +2144,7 @@ export function MainConversationDock({
                               <button
                                 type="button"
                                 className="main-dock-action-btn is-primary"
-                                disabled={busy}
+                                disabled={busy || dispatchBlocked}
                                 onClick={() =>
                                   void runScopedApprovalAction(busyKey, () => api.stewardApprovePlan(card.planId))
                                 }
