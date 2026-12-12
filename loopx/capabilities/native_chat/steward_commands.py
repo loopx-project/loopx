@@ -233,6 +233,34 @@ def _is_adoptable_same_agent_claim_lease(
     ) is not None
 
 
+def _has_active_unsettled_turn_for_claim(
+    controller: Any,
+    request: Mapping[str, Any],
+    *,
+    owner: str,
+) -> bool:
+    """Fail closed when another unsettled Turn already owns this agent's claimed Todo."""
+    from ...control_plane.quota.unsettled_host_turn import owed_host_turn_recovery
+
+    goal_id = str(request["actor"]["goal_id"])
+    todo_id = str(request["todo_id"])
+    target_turn = str(request["turn_instance_id"])
+    registry_path, runtime_root = native_goal_source(controller, goal_id)
+    owed = owed_host_turn_recovery(
+        registry_path=registry_path,
+        runtime_root=runtime_root,
+        goal_id=goal_id,
+        agent_id=owner,
+    )
+    if not isinstance(owed, Mapping):
+        return False
+    prior_turn = str(owed.get("prior_turn_instance_id") or owed.get("turn_instance_id") or "").strip()
+    if prior_turn and prior_turn == target_turn:
+        return False
+    prior_todo = str(owed.get("todo_id") or "").strip()
+    return not prior_todo or prior_todo == todo_id
+
+
 def _bind_native_claim_lease(
     controller: Any,
     request: Mapping[str, Any],
@@ -330,6 +358,11 @@ def acquire_steward_task_lease(
             request,
             observed,
             retained,
+            owner=str(actor["agent_id"]),
+        )
+        and not _has_active_unsettled_turn_for_claim(
+            controller,
+            request,
             owner=str(actor["agent_id"]),
         )
     ):

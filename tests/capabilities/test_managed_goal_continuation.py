@@ -383,6 +383,7 @@ def test_acquire_steward_task_lease_renews_same_agent_active_lease_and_rejects_p
         return {"ok": True, "lease": dict(live_lease)}
 
     monkeypatch.setattr(steward_commands, "native_command", fake_same_owner)
+    monkeypatch.setattr(steward_commands, "_has_active_unsettled_turn_for_claim", lambda *_a, **_kw: False)
     request = {
         "actor": {"goal_id": "g1", "agent_id": "worker"},
         "todo_id": "todo_1",
@@ -614,6 +615,67 @@ def test_adopt_claim_lease_transfer_blocks_second_live_turn_and_preserves_first_
         assert rc == 0 and inspected2["active"] is True
         assert inspected2["lease"]["idempotency_key"] == "turn-native-1"
         assert inspected2["lease"]["version"] == 2 and inspected2["lease"]["lease_epoch"] == 2
+
+        # Variant 3: External CLI admits Turn 1 on a `todo claim` lease (`closeout_required=True`).
+        # A subsequent managed Turn 2 (claim_args=None) must NOT transfer Turn 1's lease, and Turn 1
+        # must still commit its original `refresh-state` writeback cleanly on both file and sqlite.
+        rc, added3 = run_cli(
+            "todo", "add", "--goal-id", "g1", "--role", "agent", "--priority", "P1",
+            "--task-class", "advancement_task", "--text", "CLI admitted work", "--execute",
+        )
+        assert rc == 0, added3
+        todo3 = added3["todo_id"]
+        rc, claimed3 = run_cli(
+            "todo", "claim", "--goal-id", "g1", "--todo-id", todo3,
+            "--agent-id", "worker", "--claimed-by", "worker",
+        )
+        assert rc == 0, claimed3
+        rc, insp3_init = run_cli("task-lease", "inspect", "--goal-id", "g1", "--todo-id", todo3)
+        assert rc == 0 and insp3_init["active"] is True, insp3_init
+        lease3 = insp3_init["lease"]
+        orig_key3 = lease3["idempotency_key"]
+        rc, admitted3 = run_cli(
+            "quota", "should-run", "--goal-id", "g1", "--agent-id", "worker",
+            "--codex-app", "--turn-instance-id", "cli-turn-1", "--todo-id", todo3,
+            "--context-delivery", "off",
+        )
+        assert rc == 0 and admitted3["effective_action"] == "normal_run", admitted3
+        hb = admitted3.get("heartbeat_receipt") or {}
+        assert hb.get("status") == "committed" and hb.get("closeout_required") is True, hb
+
+        # Managed Turn 2 tries to take over with a different turn_instance_id -> must be rejected!
+        req_cli_conflict = {
+            "actor": {"goal_id": "g1", "agent_id": "worker"},
+            "todo_id": todo3,
+            "turn_instance_id": "managed-turn-2",
+        }
+        with pytest.raises(steward_commands.NativeStewardCommandError):
+            steward_commands.acquire_steward_task_lease(
+                ctrl, req_cli_conflict, "m2", recovery=False, admission_retry=False, claim_args=None,
+            )
+        rc, inspected3 = run_cli("task-lease", "inspect", "--goal-id", "g1", "--todo-id", todo3)
+        assert rc == 0 and inspected3["active"] is True
+        assert inspected3["lease"]["idempotency_key"] == orig_key3
+        assert inspected3["lease"]["version"] == 1 and inspected3["lease"]["lease_epoch"] == 1
+
+        # CLI Turn 1 still executes its real `refresh-state` writeback cleanly using its original proof.
+        rc, wb = run_cli(
+            "refresh-state", "--goal-id", "g1", "--agent-id", "worker",
+            "--turn-instance-id", "cli-turn-1",
+            "--todo-id", todo3,
+            "--task-lease-expected-version", str(lease3["version"]),
+            "--task-lease-idempotency-key", str(orig_key3),
+            "--classification", "bounded_progress",
+            "--delivery-batch-scale", "single_surface",
+            "--delivery-outcome", "outcome_progress",
+            "--delivery-boundary", "in_flight_continuation",
+            "--next-action", "Continue next task.",
+            "--progress-result-class", "advanced",
+            "--progress-evidence-id", "evidence:cli-turn-1-preserved",
+            "--no-global-sync",
+            "--suppress-external-sinks",
+        )
+        assert rc == 0, wb
 
 
 def _qualified_progress_execution(
