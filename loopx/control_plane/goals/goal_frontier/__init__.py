@@ -33,6 +33,7 @@ from ...work_items.autonomous_replan_obligation import (
     MONITOR_NO_CHANGE_STREAK_THRESHOLD,
     build_autonomous_replan_obligation_payload,
     ensure_replan_novelty_policy,
+    todo_lifecycle_settlement_obligation,
     with_replan_novelty_guidance,
 )
 from ...work_items.lifecycle_recovery import attach_receipt_replan_context
@@ -503,7 +504,9 @@ def derive_goal_frontier_replan_obligation_from_summaries(
         )
     gap_kinds = {gap.get("kind") for gap in compact_acceptance_gaps}
     successor_vision_required = bool(gap_kinds & {VISION_SUCCESSOR_GAP_TRIGGER, VISION_PROFILE_MISSING_TRIGGER})
-    succession_gap_items = todo_succession_gap_items(agent_todo_summary, agent_id=agent_id)
+    succession_gap_items = (
+        [] if vision_settlement_query else todo_succession_gap_items(agent_todo_summary, agent_id=agent_id)
+    )
     long_chain_observation, long_chain_ack_decision = _evaluate_long_chain_with_rearm(
         agent_todo_summary=agent_todo_summary, agent_counts=agent_counts, frontier_counts=frontier_counts,
         agent_id=agent_id, agent_todo_source_items=agent_todo_source_items,
@@ -660,15 +663,18 @@ def _reconstruct_receipt_bound_candidates(
     *, goal_id: str, agent_id: str | None, status_payload: Payload, user_todo_summary: Payload | None,
     agent_todo_summary: Payload | None, work_lane_contract: PayloadView | None,
     agent_todo_source_items: list[Payload] | None, acceptance_gaps: list[Payload],
-    frontier_counts: dict[str, int], frontier_replan_obligation: Payload | None,
-    frontier_transition_candidate: Payload, receipt_bound_replan_obligation_id: str | None,
-    receipt_bound_guard_recorded_at: str | None,
-    unbound_vision_observed_at: str | None,
-) -> tuple[Payload, Payload | None]:
-    if frontier_replan_obligation is None and receipt_bound_replan_obligation_id:
-        # Timestamp order cannot identify a predecessor within one writer second.
-        # Reuse the original builder and exact receipt digest to choose a source;
-        # the live successor and shared settlement qualifier still govern effects.
+    frontier_counts: dict[str, int], live: Payload | None, receipt_bound_replan_obligation_id: str | None,
+    receipt_bound_guard_recorded_at: str | None, unbound_vision_observed_at: str | None,
+) -> tuple[Payload | None, Payload | None]:
+    # Completing the last Todo can put lifecycle work ahead of an admitted Vision review.
+    # Rebuild its exact digest for the guarded Turn only. Live scheduling keeps the lifecycle rule.
+    vision_candidate: Payload | None = None
+    if receipt_bound_replan_obligation_id and (
+        live is None or (
+            live.get("obligation_id") != receipt_bound_replan_obligation_id
+            and acceptance_gaps and todo_lifecycle_settlement_obligation(live) is not None
+        )
+    ):
         for source_ack_candidate in receipt_bound_replan_source_acks(
             status_payload, goal_id=goal_id, agent_id=agent_id, recorded_before=receipt_bound_guard_recorded_at,
         ):
@@ -687,7 +693,7 @@ def _reconstruct_receipt_bound_candidates(
                     agent_todo_summary, agent_id=agent_id, replan_obligation=source,
                     agent_todo_items=agent_todo_source_items,
                 )
-                frontier_transition_candidate = {
+                vision_candidate = {
                     "obligation": source, "ack": source_ack, "reconstructed_vision_review": True,
                 }
                 break
@@ -710,7 +716,7 @@ def _reconstruct_receipt_bound_candidates(
                 # obligation digest; live gates retain authority over new work.
             ),
         )
-    return frontier_transition_candidate, lifecycle_candidate
+    return vision_candidate, lifecycle_candidate
 
 
 def _resolve_frontier_obligation_ack(
@@ -911,24 +917,18 @@ def build_goal_frontier_projection_context_from_status(
         agent_todo_summary=agent_todo_summary, agent_id=agent_id,
         agent_todo_source_items=agent_todo_source_items,
     )
-    frontier_transition_candidate: Payload = {
-        "obligation": frontier_replan_obligation, "ack": frontier_transition_ack,
-    }
-    # A later durable Turn can have already acknowledged the exact review that
-    # an older receipt still owes. Keep that run-derived ACK distinct from a
-    # current-frontier transition: the settlement owner validates its exact
-    # Goal, Agent, obligation, chronology, and Turn before it can close the old
-    # writeback. Projected asset ACKs never enter this candidate.
+    live_candidate = {"obligation": frontier_replan_obligation, "ack": frontier_transition_ack}
+    # Keep run-derived ACKs separate from live frontier transitions. Settlement
+    # validates their Goal, Agent, obligation, chronology and Turn independently.
     historical_ack_candidates = _collect_historical_ack_candidates(
         scoped_ack_history, latest_agent_replan_ack, receipt_bound_replan_obligation_id,
     )
-    frontier_transition_candidate, lifecycle_candidate = _reconstruct_receipt_bound_candidates(
+    vision_candidate, lifecycle_candidate = _reconstruct_receipt_bound_candidates(
         goal_id=goal_id, agent_id=agent_id, status_payload=status_payload,
         user_todo_summary=user_todo_summary, agent_todo_summary=agent_todo_summary,
         work_lane_contract=work_lane_contract, agent_todo_source_items=agent_todo_source_items,
         acceptance_gaps=acceptance_gaps, frontier_counts=frontier_counts,
-        frontier_replan_obligation=frontier_replan_obligation,
-        frontier_transition_candidate=frontier_transition_candidate,
+        live=frontier_replan_obligation,
         receipt_bound_replan_obligation_id=receipt_bound_replan_obligation_id,
         receipt_bound_guard_recorded_at=receipt_bound_guard_recorded_at,
         unbound_vision_observed_at=unbound_vision_observed_at,
@@ -988,7 +988,8 @@ def build_goal_frontier_projection_context_from_status(
         "run_replan_transition_ack": run_replan_transition_ack,
         "replan_transition_candidates": [
             run_transition_candidate,
-            frontier_transition_candidate,
+            live_candidate,
+            *([vision_candidate] if vision_candidate else []),
             *historical_ack_candidates,
             *capability_transitions,
             *([lifecycle_candidate] if lifecycle_candidate else []),
