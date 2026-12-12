@@ -493,7 +493,12 @@ test("single-authority HostCapabilities registry routes every host tier and reco
     prefix_digest: "c".repeat(64),
     context_epoch: "epoch-tier-1",
   });
-  const appServerSwap = buildSemanticUnitFoldSwap({
+  const native = {
+    before_turn_id: "native-task",
+    native_session_sha256: "1".repeat(64),
+    native_input_sha256: "2".repeat(64),
+  };
+  const appServerRequest = {
     enabled: true,
     anchor,
     todo_id: "todo_tier_1",
@@ -514,7 +519,20 @@ test("single-authority HostCapabilities registry routes every host tier and reco
       sha256: "d".repeat(64),
       source_ref: sourceRef,
     },
+  };
+  for (const bad of [null, {...native, native_input_sha256: "bad"}, {...native, before_turn_id: " "}]) {
+    const rejected = buildSemanticUnitFoldSwap({
+      ...appServerRequest, anchor: {...anchor, native_revert: bad},
+      before_turn_id: "from-config", reclaim_bounds: native,
+    });
+    assert.equal(rejected.operator, "KeepRaw");
+    assert.equal(rejected.fallback_reason, "missing_revert_anchor");
+    assert.equal(rejected.history_erasure_mode, "retain_native_keep_raw");
+  }
+  const appServerSwap = buildSemanticUnitFoldSwap({
+    ...appServerRequest, anchor: {...anchor, native_revert: native},
   });
+  assert.equal((appServerSwap.reclaim_bounds as Record<string, unknown>).before_turn_id, "native-task");
   assert.equal(appServerSwap.operator, "FoldToReceipt");
   assert.equal(appServerSwap.history_erasure_mode, "in_session_surface_replace");
   assert.equal(appServerSwap.fallback_reason, null);

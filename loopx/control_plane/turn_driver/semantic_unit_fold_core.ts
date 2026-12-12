@@ -49,6 +49,8 @@ export const HOST_WIRE_EXCLUDED_SEMANTIC_UNIT_AUDIT_FIELDS: ReadonlySet<string> 
   "persistence",
   "anchor_recorded",
   "covered_exploratory_digests",
+  "reclaim_bounds",
+  "reverted_before_turn_id",
   ...HOST_WIRE_EXCLUDED_PREFETCH_FIELDS,
 ]);
 
@@ -307,6 +309,24 @@ function asPlainRecord(value: unknown): Record<string, unknown> | null {
     : null;
 }
 
+/** Only a native task launch can attest these fields. Never derive them from a LoopX Turn ID. */
+export function codexRevertBounds(value: unknown) {
+  const row = asPlainRecord(value);
+  const id = row?.before_turn_id;
+  const session = row?.native_session_sha256;
+  const input = row?.native_input_sha256;
+  if (typeof id !== "string" || !id || id !== id.trim() || id.length > 256
+    || typeof session !== "string" || !BARE_SHA256_PATTERN.test(session)
+    || typeof input !== "string" || !BARE_SHA256_PATTERN.test(input)) return null;
+  const occupied = row?.context_tokens;
+  const limit = row?.context_window;
+  return {
+    before_turn_id: id, native_session_sha256: session, native_input_sha256: input,
+    ...(typeof occupied === "number" && Number.isSafeInteger(occupied) && occupied > 0 ? {context_tokens: occupied} : {}),
+    ...(typeof limit === "number" && Number.isSafeInteger(limit) && limit > 0 ? {context_window: limit} : {}),
+  };
+}
+
 export function formatSemanticUnitReceiptText(params: {
   readonly todoId: string;
   readonly completionReceiptId: string;
@@ -427,6 +447,14 @@ export function evaluateHostHistoryErasureSafety(
       erasesNativeHistory: false,
       executionMode: "retain_native_keep_raw",
       fallbackReason: "native_resume_retains_history",
+      hostCapabilities,
+    };
+  }
+  if (input.hostId === "codex-app-server" && isFreshSessionDispatch) {
+    return {
+      erasesNativeHistory: true,
+      executionMode: "fresh_session_boundary",
+      fallbackReason: null,
       hostCapabilities,
     };
   }

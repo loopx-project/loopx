@@ -534,31 +534,6 @@ def _compacted_history_headroom(usage: object) -> int | None:
     return max(0, window * 4 // 5 - occupied)
 
 
-def revert_native_thread_before_turn(
-    session: CodexChatAgentSession,
-    before_turn_id: str,
-) -> dict[str, object]:
-    """Replace a Codex app-server thread's persisted history with the prefix before ``before_turn_id``."""
-    target_turn_id = str(before_turn_id or "").strip()
-    if not target_turn_id:
-        raise ValueError("before_turn_id must be a non-empty string")
-    if not session.thread_id:
-        raise session._runtime_error("Codex thread is not bound for thread/revert.")
-    deadline = time.monotonic() + session.response_timeout_sec
-    result = session._request(
-        "thread/revert",
-        {"threadId": session.thread_id, "beforeTurnId": target_turn_id},
-        deadline=deadline,
-    )
-    thread = result.get("thread")
-    if not isinstance(thread, dict):
-        raise session._runtime_error("Codex thread/revert returned an invalid thread payload.")
-    reverted_thread_id = thread.get("id")
-    if isinstance(reverted_thread_id, str) and reverted_thread_id and reverted_thread_id != session.thread_id:
-        raise session._runtime_error("Codex thread/revert returned a mismatched thread id.")
-    return dict(result)
-
-
 def compact_native_history(session: CodexChatAgentSession, *, check: Callable[[], None] | None = None) -> int | None:
     """Finish native history compaction and return observed import headroom."""
     if check is not None:
@@ -1231,13 +1206,15 @@ class CodexAppServerAdapter:
         )
 
     def start_native_task_turn(
-        self, message: str, event_sink: EventSink, policy: JsonDict, *,
+        self, message: str, event_sink: EventSink | None, policy: JsonDict, *,
         on_usage_observed: Callable[[JsonMap], None] | None = None,
+        on_task_completed: Callable[[str, JsonMap | None], None] | None = None,
     ) -> JsonDict:
         """Transport one Core-admitted Task through its existing launch fence."""
         return self.session.send(message, on_event=event_sink, _native_task=True,
                                  sandbox_policy=deepcopy(policy), turn_start_guard=self.session._launch_guard,
-                                 on_usage_observed=on_usage_observed)
+                                 on_usage_observed=on_usage_observed,
+                                 **({"on_task_completed": on_task_completed} if on_task_completed else {}))
 
     def steer_turn(self, message: str, expected_turn_id: str, client_message_id: str | None = None) -> str:
         if client_message_id is not None:

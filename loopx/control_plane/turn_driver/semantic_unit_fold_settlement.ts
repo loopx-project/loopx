@@ -11,6 +11,7 @@ import {
 } from "../runtime_decode.ts";
 import {
   SEMANTIC_UNIT_FOLD_SWAP_SCHEMA_VERSION,
+  codexRevertBounds,
   compactSemanticUnitFoldWireFields,
   computeCoveredExploratoryDigests,
   computeTurnParentPrefixDigest,
@@ -323,6 +324,24 @@ export function planNextTurnSemanticUnitFoldProjection(rawInput: JsonObject): Js
     sessionAction,
     forcedSessionMode,
   });
+  // This RPC drops the suffix, including the anchor itself. Never promote an old
+  // receipt, config-supplied ID or internal Turn instance to a native boundary.
+  const nativeReplace = hostId === "codex-app-server" && erasureSafety.executionMode === "in_session_surface_replace";
+  const nativeBounds = nativeReplace ? codexRevertBounds(latestFold.reclaim_bounds) : null;
+  if (nativeReplace && (latestFold.status !== "committed" || latestFold.trust_level !== "tool"
+    || !nativeBounds || latestFold.reverted_before_turn_id !== undefined
+    || (sessionAction !== "resume" && sessionAction !== "reuse"))) {
+    return failKeepRaw("missing_revert_anchor", "retain_native_keep_raw");
+  }
+  if (nativeBounds) {
+    const {context_tokens: occupied, context_window: limit} = nativeBounds;
+    const tokens = foldCfg.high_watermark_tokens;
+    const ratio = foldCfg.high_watermark_ratio;
+    if ((tokens != null && (!occupied || typeof tokens !== "number" || tokens <= 0 || occupied < tokens))
+      || (ratio != null && (!occupied || !limit || typeof ratio !== "number" || ratio <= 0 || occupied / limit < ratio))) {
+      return failKeepRaw("context_below_high_watermark", "retain_native_keep_raw");
+    }
+  }
   // Separate digest-verified inline replacement in this new request (`partition.hasFoldedInline`)
   // from external/native host-retained history (`!partition.hasFoldedInline`):
   // - External-observation-only on a bound resume without verified span erasure MUST stay KeepRaw.
@@ -373,6 +392,7 @@ export function planNextTurnSemanticUnitFoldProjection(rawInput: JsonObject): Js
     context_epoch: contextEpoch,
     prefix_digest: livePrefix,
     reclaim_range: latestFold.reclaim_range ?? null,
+    ...(nativeBounds ? {reclaim_bounds: nativeBounds} : {}),
     receipt_mu: receiptMu,
     obs_next_cmd: latestFold.obs_next_cmd ?? null,
     replacement_text: latestFold.replacement_text ?? null,

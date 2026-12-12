@@ -285,6 +285,7 @@ def test_flagship_hosts_register_exact_shipped_capabilities() -> None:
     assert [entry.host_id for entry in list_host_capabilities()] == [
         "agy",
         "antigravity-app",
+        "ark-managed-agent",
         "claude",
         "codex-app",
         "codex-app-server",
@@ -296,7 +297,7 @@ def test_flagship_hosts_register_exact_shipped_capabilities() -> None:
     ]
     assert [
         entry.host_id for entry in list_host_capabilities(tier="boundary_cli")
-    ] == ["claude", "codex-cli", "codex-cli-hooks", "oar"]
+    ] == ["ark-managed-agent", "claude", "codex-cli", "codex-cli-hooks", "oar"]
     assert [
         entry.host_id for entry in list_host_capabilities(tier="orchestrated_app")
     ] == ["agy", "antigravity-app", "codex-app", "codex-app-server", "trae-app"]
@@ -312,6 +313,7 @@ def test_flagship_hosts_register_exact_shipped_capabilities() -> None:
     assert [entry.host_id for entry in isolated.list()] == [
         "agy",
         "antigravity-app",
+        "ark-managed-agent",
         "claude",
         "codex-app",
         "codex-app-server",
@@ -1166,6 +1168,7 @@ entries = isolated.list()
 assert [entry.host_id for entry in entries] == [
     'agy',
     'antigravity-app',
+    'ark-managed-agent',
     'claude',
     'codex-app',
     'codex-app-server',
@@ -1188,6 +1191,7 @@ import loopx.claude_goal_mode as claude_mod
 import loopx.hosts.codex_capabilities as codex_mod
 import loopx.hosts.dsh.turn_host_adapter as dsh_mod
 import loopx.hosts.oar_capabilities as oar_mod
+import loopx.hosts.ark_ma_capabilities as ark_mod
 import loopx.hosts.trae_capabilities as trae_mod
 from loopx.hosts.capabilities import (
     BUILTIN_HOST_ADAPTER_MODULES,
@@ -1223,6 +1227,7 @@ assert isolated.get('oar') == oar_mod.OAR_HOST_CAPABILITIES
 assert [entry.host_id for entry in isolated.list()] == [
     'agy',
     'antigravity-app',
+    'ark-managed-agent',
     'claude',
     'codex-app',
     'codex-app-server',
@@ -1235,6 +1240,7 @@ assert [entry.host_id for entry in isolated.list()] == [
 assert isolated.list() == (
     agy_mod.AGY_HOST_CAPABILITIES,
     agy_mod.ANTIGRAVITY_APP_HOST_CAPABILITIES,
+    ark_mod.ARK_MANAGED_AGENT_HOST_CAPABILITIES,
     claude_mod.CLAUDE_HOST_CAPABILITIES,
     codex_mod.CODEX_APP_HOST_CAPABILITIES,
     codex_mod.CODEX_APP_SERVER_HOST_CAPABILITIES,
@@ -1260,6 +1266,7 @@ assert isolated.list() == (
     assert [entry.host_id for entry in warm_isolated.list()] == [
         "agy",
         "antigravity-app",
+        "ark-managed-agent",
         "claude",
         "codex-app",
         "codex-app-server",

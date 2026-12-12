@@ -3590,7 +3590,8 @@ def test_turn_journal_persists_host_capabilities_erasure_mode_and_fallback_reaso
 
     cases = [
         ("dsh", "resume", "FoldToReceipt", "in_session_surface_replace", None, "in_tree_span_fold"),
-        ("codex-app-server", "resume", "FoldToReceipt", "in_session_surface_replace", None, "in_tree_span_fold"),
+        # A plain callback cannot attest a native app-server launch.
+        ("codex-app-server", "resume", "KeepRaw", "retain_native_keep_raw", "missing_revert_anchor", "in_tree_span_fold"),
         ("codex-cli-hooks", "resume", "FoldToReceipt", "hook_span_fold", None, "fold_and_prefetch"),
         ("codex-cli", "resume", "KeepRaw", "retain_native_keep_raw", "native_resume_retains_history", None),
         ("codex-cli", "start_new", "FoldToReceipt", "fresh_session_boundary", None, None),
@@ -3682,76 +3683,148 @@ def test_turn_journal_persists_host_capabilities_erasure_mode_and_fallback_reaso
             assert required_flag in recorded["host_capabilities"]
         if expected_op == "KeepRaw":
             assert recorded["fallback_reason"] == expected_fallback
-            assert "in_tree_span_fold" not in recorded["host_capabilities"]
+            if host_kind == "codex-cli":
+                assert "in_tree_span_fold" not in recorded["host_capabilities"]
 
 
-def test_codex_app_server_thread_revert_executes_and_fails_open_to_keep_raw() -> None:
-    """codex-app-server invokes real thread/revert(beforeTurnId) and fails open to KeepRaw on error."""
-    from loopx.capabilities.native_chat.codex_adapter import revert_native_thread_before_turn
-    from loopx.chat_agent import CodexChatAgentError
-    from loopx.control_plane.turn_driver.codex_operation_host import (
-        _apply_in_session_semantic_unit_fold_revert,
-    )
+@pytest.mark.parametrize("effect", [
+    "ack", "lost_ack", "stale", "steered", "other_thread", "rpc_rejected", "below", "unknown",
+    "missing_receipt", "substituted_receipt", "receipt_link", "foreign_source", "stale_proof",
+])
+def test_native_fold_from_validated_task_through_resume(tmp_path: Path, effect: str) -> None:
+    """The ordinary journal and projection must deliver an attested, single-turn native suffix."""
+    from contextlib import contextmanager
+    from loopx.capabilities.native_chat.codex_task_fold import prepare_codex_task_fold
+    from loopx.control_plane.turn_driver.decision_capture import LocalChatHostRunner
+    from loopx.control_plane.turn_driver.journal_store import turn_journal_path
 
-    rpc_calls: list[tuple[str, dict[str, object]]] = []
+    project, runtime, registry = _write_live_fixture(tmp_path, provider="file")
+    route = ["--registry", str(registry), "--runtime-root", str(runtime)]
+    goal_id = "loopx-turn-fixture"
+    tip = "native-task-A"
+    marker = "Keep the confirmed defect and the next test."
+    reverts: list[dict] = []
+    prompts: list[str] = []
 
-    class _FakeSession:
-        thread_id = "thr_fold_1"
-        response_timeout_sec = 5.0
-        oar_backend = None
-        _oar_session_key = None
-        _primed_turn_prompt_mode = "full"
+    class Native:
+        thread_id = "native-bound-thread"
+        response_timeout_sec = 2
+        current_turn_id = ""
+        history = [tip, "retained"]
+        guarded = False
 
-        def _runtime_error(self, message: str) -> CodexChatAgentError:
-            return CodexChatAgentError(message, gate=None, error_code="runtime_error")
+        @contextmanager
+        def _launch_guard(self):
+            self.guarded = True
+            try:
+                yield
+            finally:
+                self.guarded = False
 
-        def _request(self, method: str, params: dict[str, object], *, deadline: float | None = None) -> dict[str, object]:
-            rpc_calls.append((method, dict(params)))
-            if params.get("beforeTurnId") == "turn_fail":
-                raise self._runtime_error("Codex app-server rejected thread/revert.")
+        def _background_terminals(self, _deadline):
+            return []
+
+        def _control_items(self, method, params, _deadline):
+            assert method == "thread/items/list" and params == {"turnId": tip}
+            messages = [prompts[0]] + (["user steering"] if effect == "steered" else [])
+            for text in messages:
+                yield {"turnId": tip, "item": {"type": "userMessage", "content": [{"type": "text", "text": text}]}}
+
+        def _request(self, method, params, *, deadline, write_guard=None):
+            assert params["threadId"] == self.thread_id
+            if method == "thread/turns/list":
+                assert params["sortDirection"] == "desc" and params["limit"] == 2
+                return {"data": [{"id": uid, "status": "completed"} for uid in self.history[:2]]}
+            assert method == "thread/revert"
+            with write_guard():
+                assert self.guarded
+                reverts.append(params)
+            if effect == "rpc_rejected":
+                raise OSError("rejected")
+            self.history = self.history[1:]
+            if effect == "lost_ack":
+                raise OSError("acknowledgement lost")
             return {"thread": {"id": self.thread_id}}
 
-        def revert_before_turn(self, before_turn_id: str) -> dict[str, object]:
-            return revert_native_thread_before_turn(self, before_turn_id)  # type: ignore[arg-type]
+    native = Native()
 
-    session = _FakeSession()
-    fold_ok = {
-        "operator": "FoldToReceipt",
-        "history_erasure_mode": "in_session_surface_replace",
-        "before_turn_id": "turn_anchor_42",
-        "replacement_text": "compact receipt mu",
-        "preserved_failure_facts": ["f1"],
-        "preserved_open_obligations": ["o1"],
-    }
-    updated_ok = _apply_in_session_semantic_unit_fold_revert(
-        session,  # type: ignore[arg-type]
-        {"turn_key": "tk-1", "semantic_unit_fold": fold_ok},
-        binding_resumed=True,
-    )
-    assert rpc_calls == [("thread/revert", {"threadId": "thr_fold_1", "beforeTurnId": "turn_anchor_42"})]
-    assert updated_ok["semantic_unit_fold"]["operator"] == "FoldToReceipt"
-    assert updated_ok["semantic_unit_fold"]["reverted_before_turn_id"] == "turn_anchor_42"
+    def run(index: int) -> dict:
+        todo = f"todo_fixture000{index}"
+        plan = _plan_turn(route, f"loopx-task-{index}")
+        plan["host"] = {"kind": "codex-app-server"}
+        plan["session"] = {**plan["session"], "action": "resume", "context_policy": {"mode": "resume"}}
+        callbacks = _completion_callbacks(todo, [], result_kind="validated_completion" if index == 1 else "validated_progress")
+        result = callbacks["host_runner"]
 
-    # Error from thread/revert fails open to KeepRaw without raising or dropping obligations.
-    updated_err = _apply_in_session_semantic_unit_fold_revert(
-        session,  # type: ignore[arg-type]
-        {"turn_key": "tk-2", "semantic_unit_fold": {**fold_ok, "before_turn_id": "turn_fail"}},
-        binding_resumed=True,
-    )
-    assert updated_err["semantic_unit_fold"]["operator"] == "KeepRaw"
-    assert updated_err["semantic_unit_fold"]["fallback_reason"] == "host_revert_failed"
-    assert updated_err["semantic_unit_fold"]["history_erasure_mode"] == "retain_native_keep_raw"
-    assert "in_tree_span_fold" in updated_err["semantic_unit_fold"]["host_capabilities"]
-    assert updated_err["semantic_unit_fold"]["preserved_failure_facts"] == ["f1"]
-    assert updated_err["semantic_unit_fold"]["preserved_open_obligations"] == ["o1"]
+        def managed(request):
+            prompt, observe = prepare_codex_task_fold(native, request, f"input {index}")
+            prompts.append(prompt)
+            native.current_turn_id = tip if index == 1 else "native-task-B"
+            observe(native.current_turn_id, None if effect == "unknown" else {
+                "last": {"totalTokens": 750}, "total": {"totalTokens": 20000}, "modelContextWindow": 1000,
+            })
+            native.current_turn_id = ""
+            return result(request)
 
-    # Missing before_turn_id anchor fails open to KeepRaw without invoking RPC.
-    calls_before = len(rpc_calls)
-    updated_missing = _apply_in_session_semantic_unit_fold_revert(
-        session,  # type: ignore[arg-type]
-        {"turn_key": "tk-3", "semantic_unit_fold": {k: v for k, v in fold_ok.items() if k != "before_turn_id"}},
-        binding_resumed=True,
-    )
-    assert len(rpc_calls) == calls_before
-    assert updated_missing["semantic_unit_fold"]["operator"] == "KeepRaw"
-    assert updated_missing["semantic_unit_fold"]["fallback_reason"] == "missing_revert_anchor"
+        callbacks["host_runner"] = LocalChatHostRunner(managed)
+        completed = run_loopx_turn_once(
+            plan, project=project, runtime_root=runtime, goal_id=goal_id, timeout_seconds=10.0,
+            execute=True, semantic_unit_fold={
+                "enabled": True, "todo_id": todo, "context_epoch": "stable",
+                "parent_prefix": {"policy": "preserve"}, "baseline_text": "exploration " * 1400,
+                "failure_facts": ["test failed"], "open_obligations": [marker],
+                "before_turn_id": "invented", "reclaim_bounds": {"before_turn_id": "invented"},
+                **({"source_ref": {"path": "other.json", "sha256": "d" * 64}} if effect == "foreign_source" else {}),
+                "high_watermark_ratio": 0.8 if effect == "below" else 0.75, "high_watermark_tokens": 750,
+            }, **callbacks,
+        )
+        assert completed["ok"] is True, completed
+        key = plan["transaction"]["turn_key"]
+        journal = json.loads(turn_journal_path(runtime, goal_id=goal_id, turn_key=key).read_text())
+        if index == 1:
+            assert journal["native_revert_anchor"]["before_turn_id"] == tip
+            return completed["semantic_unit_fold"]
+        return journal["semantic_unit_fold"]
+
+    source = run(1)
+    if effect == "foreign_source":
+        assert source["operator"] == "KeepRaw"
+        assert not reverts
+        return
+    assert source["operator"] == "FoldToReceipt", source
+    assert source["reclaim_bounds"]["before_turn_id"] == tip
+    path = Path(source["receipt_mu"]["source_ref"]["path"])
+    if effect == "missing_receipt":
+        path.unlink()
+    if effect == "substituted_receipt":
+        path.write_text("{}")
+    if effect == "receipt_link":
+        path.symlink_to(path.rename(tmp_path / "indirect.json"))
+    if effect == "stale_proof":
+        old_key = json.loads(path.read_text())["turn_key"]
+        old = turn_journal_path(runtime, goal_id=goal_id, turn_key=old_key)
+        old_journal = json.loads(old.read_text())
+        old_journal.pop("native_revert_anchor")
+        old.write_text(json.dumps(old_journal))
+    if effect == "stale":
+        native.history.insert(0, "later-user-work")
+    if effect == "other_thread":
+        native.thread_id = "another"
+    applied = run(2)
+    assert applied["preserved_failure_facts"] == ["test failed"]
+    assert applied["preserved_open_obligations"] == [marker]
+    if effect in {"ack", "lost_ack", "rpc_rejected"}:
+        assert reverts == [{"threadId": "native-bound-thread", "beforeTurnId": tip}]
+    else:
+        assert not reverts
+    if effect in {"ack", "lost_ack"}:
+        assert native.history == ["retained"]
+        assert applied["reverted_before_turn_id"] == tip
+        assert marker in prompts[-1] and "test failed" in prompts[-1]
+    else:
+        assert tip in native.history
+        assert applied["operator"] == "KeepRaw"
+        assert applied["history_erasure_mode"] == "retain_native_keep_raw"
+        assert prompts[-1] == "input 2"
+        if effect in {"below", "unknown"}:
+            assert applied["fallback_reason"] == "context_below_high_watermark"

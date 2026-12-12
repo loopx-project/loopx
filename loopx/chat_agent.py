@@ -1379,13 +1379,6 @@ class CodexChatAgentSession:
         from .capabilities.native_chat.codex_adapter import compact_native_history
         return compact_native_history(self, check=check)
 
-    def revert_before_turn(self, before_turn_id: str) -> dict[str, Any]:
-        self._primed_turn_prompt_mode = None
-        if self.oar_backend is not None and self._oar_session_key is not None:
-            raise self._runtime_error("Codex OAR backend does not support thread/revert.")
-        from .capabilities.native_chat.codex_adapter import revert_native_thread_before_turn
-        return revert_native_thread_before_turn(self, before_turn_id)
-
     def steer(self, user_message: str, *, expected_turn_id: str,
               client_message_id: str | None = None) -> str:
         """Inject one user message into the exact active Codex Turn."""
@@ -1652,6 +1645,7 @@ class CodexChatAgentSession:
         reply_documents: bool = False,
         envelope_intents: dict[str, bool] | None = None,
         _native_task: bool = False,
+        on_task_completed: Callable[[str, Mapping[str, object] | None], None] | None = None,
         sandbox_policy: dict[str, object] | None = None,
     ) -> dict[str, Any]:
         if not _native_task and (self._native_task_policy_used or self._managed_goal_read_default) and sandbox_policy is None:
@@ -1756,6 +1750,7 @@ class CodexChatAgentSession:
             **({"write_guard": turn_start_guard} if turn_start_guard is not None else {}),
         )
         turn_id = _extract_id(turn_result, "turn", "turnId")
+        task_usage: Mapping[str, object] | None = None
         self.current_turn_id = turn_id
         with self._command_items_lock:
             self._command_items = {turn_id: self._command_items.get(turn_id, set())}
@@ -1805,8 +1800,13 @@ class CodexChatAgentSession:
                 self.current_turn_id = turn_id
             method = str(message.get("method") or "")
             params = message.get("params")
-            if usage is not None and method == "thread/tokenUsage/updated":
-                usage.update(params, same_turn=event_thread_id == self.thread_id and event_turn_id == turn_id)
+            if method == "thread/tokenUsage/updated":
+                same_turn = event_thread_id == self.thread_id and event_turn_id == turn_id
+                if usage is not None:
+                    usage.update(params, same_turn=same_turn)
+                if on_task_completed is not None and same_turn:
+                    sample = params.get("tokenUsage") if isinstance(params, dict) else None
+                    task_usage = sample if isinstance(sample, dict) else None
             item = params.get("item") if isinstance(params, dict) else None
             if (method in {"item/started", "item/completed"} and isinstance(item, dict)
                     and item.get("type") == "contextCompaction" and not saw_context_compaction):
@@ -1940,6 +1940,8 @@ class CodexChatAgentSession:
             on_event("answer.final", {"response": response})
         if not saw_context_compaction and output_schema is None and not _native_task and not self.read_only_review:
             self._primed_turn_prompt_mode = prompt_mode
+        if _native_task and on_task_completed is not None and not saw_context_compaction:
+            on_task_completed(turn_id, task_usage)
         self.current_turn_id = ""
         return response
 
