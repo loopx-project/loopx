@@ -5,7 +5,7 @@ import { ReferenceChips } from './ContextReferences';
 import { captureReadingAnchor, restoreReadingAnchor, type ReadingAnchor } from '../scroll-anchor';
 import { MessageActionButton, MessageMore, PointMessageMenu, SelectMessage, useMessageGestures, type MessageAction } from './MessageActions';
 import { SentNotes } from './NoteMarks';
-import { HistoryMore, ResourceStatus, RUN_FOLD_MIN, WorkRun, useWorkDuration } from './WorkTimeline';
+import { HistoryMore, ResourceStatus, RUN_FOLD_MIN, WorkRun } from './WorkTimeline';
 import { channelRows, hydrateHistoryFiles } from '../timeline';
 import { normalizeUserQuestions } from '../user-questions';
 import { ApiError, type AgentInfo, type Api } from '../api';
@@ -64,6 +64,7 @@ import {
   stepStatusLabel,
   noteImageKey,
   workHasFollowingOutput,
+  workWaitDuration,
   workSections,
   mergeWorkEntries,
   type ApprovalOption,
@@ -1638,8 +1639,24 @@ function TurnWaiting({ item }: { item: Extract<Item, { kind: 'waiting' }> }) {
 }
 
 /** Only this small label ticks; the Markdown and tool output do not rerender every second. */
-function WorkLabel({ item }: { item: Extract<Item, { kind: 'work' }> }) {
-  const time = useWorkDuration(!item.done, item.timed ? item.startedAt : undefined, item.endedAt);
+function WorkLabel({ item, busy }: { item: Extract<Item, { kind: 'work' }>; busy: boolean }) {
+  const [now, setNow] = useState(() => new Date(Date.now()).toISOString());
+  useEffect(() => {
+    if (item.done || !item.timed) return;
+    const tick = () => setNow(new Date(Date.now()).toISOString());
+    tick();
+    const timer = setInterval(tick, 1000);
+    const hasDoc = typeof document !== 'undefined' && typeof document.addEventListener === 'function';
+    if (hasDoc) document.addEventListener('visibilitychange', tick);
+    return () => {
+      clearInterval(timer);
+      if (hasDoc) document.removeEventListener('visibilitychange', tick);
+    };
+  }, [item.done, item.timed, item.startedAt]);
+  const waiting = !item.done ? workWaitDuration(item, now, busy) : '';
+  if (waiting) return <span className="work-label">{t('view.waitingUpdate')} · {waiting}</span>;
+  const hasDuration = item.timed && (!item.done || (item.endedAt && Date.parse(item.endedAt) > Date.parse(item.startedAt)));
+  const time = hasDuration ? durationLabel(item.startedAt, item.done ? item.endedAt : now) : '';
   const label = !item.done ? time ? `${t('view.working')} · ${time}` : t('view.working') : item.stopped ? stoppedLabel(time) : time ? t('view.workedFor', time) : t('view.processed');
   return <span className="work-label">{label}</span>;
 }
@@ -1701,11 +1718,12 @@ function WorkGroup({
     [entries, roots, item.files, item.images],
   );
   const activeSteps = running ? entries.flatMap((e) => (e.kind === 'step' && stepActive(e.step) ? [e.step] : [])) : [];
+  const incomplete = !!item.deferred && (!loaded || resource.value?.nextCursor != null);
   const activeTitle = activeSteps.length ? (stepCommand(activeSteps[0]) || activeSteps[0].title || t('step.running')) : '';
   return (
     <div className="row work">
       <button className="work-toggle" onClick={() => setOpen((v) => !v)} aria-expanded={open}>
-        <WorkLabel item={item} />
+        <WorkLabel item={item} busy={activeSteps.length > 0 || incomplete} />
         {count > 0 && <span className="muted">· {t('view.steps', count)}</span>}
         {!open && activeSteps.length > 0 && <span className="work-active" title={activeTitle}>· {t('view.runningSteps', activeSteps.length, activeTitle)}</span>}
         <IconChevron size={14} open={open} />
