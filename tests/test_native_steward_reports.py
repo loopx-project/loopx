@@ -1924,3 +1924,83 @@ def test_clearing_subscription_after_pre_dispatch_report_crash_retires_window_an
         goal_id=goal_id, role="agent", todo_id=failed_todo_id,
     )["todo"]
     assert todo_after["status"] == "blocked", todo_after
+
+
+def test_clearing_subscription_after_partial_preparation_write_failure_retires_window_and_rejects_corrupt_request(
+    steward, tmp_path, monkeypatch
+):
+    """If prepare() wrote source.json then failed on editorial-request.json, clear must retire the failed window."""
+    from datetime import timezone
+    from loopx.capabilities.native_chat.steward_reports import (
+        PendingStewardReportError,
+        session_report_configuration_guard,
+    )
+    from loopx.capabilities.periodic_report import cadence_runtime, private_generation
+    from loopx.capabilities.periodic_report.cadence_journal import read_cadence_journal
+    from loopx.configure_goal import configure_goal
+    from loopx.control_plane.todos.list_readback import list_goal_todos
+    import loopx.capabilities.native_chat.steward_reports as report_host
+
+    point = datetime.now(timezone.utc).replace(hour=9, minute=1, second=0, microsecond=0) - timedelta(days=2)
+
+    class CalendarClock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return point.astimezone(tz) if tz else point.replace(tzinfo=None)
+
+    monkeypatch.setattr(report_host, "datetime", CalendarClock)
+    monkeypatch.setattr(cadence_runtime, "datetime", CalendarClock)
+    store, runtime, _, _, _, _, _ = steward
+    session, reports, _, _ = configured_local_report(steward, tmp_path, monkeypatch, "sqlite")
+    sid = session["session_id"]
+    actor = reports.selected(sid)["actor"]
+    goal_id = str(actor["goal_id"])
+    reg_path = runtime.registry_path
+    install_model(steward, tmp_path, sid)
+
+    orig_atomic_write = private_generation.atomic_write_json
+
+    def _fail_on_editorial_request(path, payload):
+        if Path(path).name == "editorial-request.json":
+            raise OSError("simulated disk error writing editorial-request.json")
+        return orig_atomic_write(path, payload)
+
+    monkeypatch.setattr(private_generation, "atomic_write_json", _fail_on_editorial_request)
+    crashed = finish(runtime, pump_steward_monitors(runtime)[0])
+    assert crashed["status"] == "failed" and crashed["upstream_turn_id"] is None
+    _, failed_window = reports.current_window(sid)
+    assert failed_window is not None
+    folder = attempt_directory(reports.root, failed_window)
+    assert (folder / "source.json").is_file()
+    assert not (folder / "editorial-request.json").exists()
+    failed_todo_id = str(crashed["loopx_request"]["todo_id"])
+
+    # Negative guard: an existing corrupt editorial-request.json must STILL be rejected fail-closed.
+    (folder / "editorial-request.json").write_text("{corrupt-json", encoding="utf-8")
+    with pytest.raises((PendingStewardReportError, ValueError)):
+        with session_report_configuration_guard(runtime, goal_id, None):
+            pass
+    (folder / "editorial-request.json").unlink()
+
+    # Interrupted clear followed by retry clear retires the window and marks the failed Todo blocked.
+    with session_report_configuration_guard(runtime, goal_id, None) as after_first:
+        assert after_first is not None
+        assert configure_goal(
+            registry_path=reg_path,
+            goal_id=goal_id,
+            clear_periodic_report_configuration=True,
+            execute=True,
+        )["ok"] is True
+
+    with session_report_configuration_guard(runtime, goal_id, None) as after_retry:
+        assert after_retry is not None
+        after_retry()
+
+    retired_journal = read_cadence_journal(runtime_root=reports.root, goal_id=goal_id)
+    assert retired_journal is not None
+    assert (retired_journal.get("retirement") or {}).get("source_receipt_id") == crashed["turn_id"]
+    todo_after = list_goal_todos(
+        registry_path=reg_path, runtime_root_arg=str(reports.root),
+        goal_id=goal_id, role="agent", todo_id=failed_todo_id,
+    )["todo"]
+    assert todo_after["status"] == "blocked", todo_after

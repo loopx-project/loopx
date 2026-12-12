@@ -821,6 +821,18 @@ def session_report_configuration_guard(
                 after = {k: v for k, v in (proposed or {}).items() if k != "enabled"}
                 if before != after or not current and proposed is None:
                     frozen_actor = report_target._frozen_actor(window)
+                    editorial_req = folder / "editorial-request.json"
+                    editorial_missing = not editorial_req.exists() and not editorial_req.is_symlink()
+                    if (
+                        frozen_actor is None
+                        and editorial_missing
+                        and proposed is None
+                        and profile_ref.get("profile_id") != "session_task"
+                    ):
+                        pre_actor = managed_reports._pre_dispatch_failed_actor(window)
+                        if pre_actor is not None:
+                            frozen_actor = pre_actor
+                            pre_dispatch_cancel = True
                     failure = cancellable_reader(frozen_actor, window) if frozen_actor else None
                     if (proposed is not None or not failure) and (current or proposed is not None):
                         if profile_ref.get("profile_id") == "session_task":
@@ -845,8 +857,13 @@ def session_report_configuration_guard(
             target_actor, target_window, target_failure = cancellation
             if configuration_summary(load_goal_from_registry(reg_path, goal_id) or {}) is not None:
                 raise ValueError("the original report configuration was not cleared")
+            target_editorial = attempt_directory(root, target_window) / "editorial-request.json"
             verified_actor = (
-                managed_reports._pre_dispatch_failed_actor(target_window)
+                (
+                    managed_reports._pre_dispatch_failed_actor(target_window)
+                    if (not target_editorial.exists() and not target_editorial.is_symlink())
+                    else None
+                )
                 if pre_dispatch_cancel
                 else report_target._frozen_actor(target_window)
             )
