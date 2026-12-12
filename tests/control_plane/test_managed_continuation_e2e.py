@@ -38,6 +38,9 @@ def test_real_idle_advance_chains_validated_progress_across_file_and_sqlite(
         if p["action_kind"] == "goal.acceptance.check"
     ]
     assert request(f"/api/actions/{check['proposal_id']}/apply", {})[0] == 200
+    # An idle tick between session creation and enable must not cost the first minute.
+    assert not pump_managed_session_monitors(controller)
+    assert f"session.{sid}" in controller._steward_monitor_next_check
     assert request(f"/api/chat/sessions/{sid}/native-turn", {"agent_id": "codex", "continue_goal": True})[0] == 200
     import subprocess
     import sys

@@ -6,7 +6,7 @@ import { fetchGoalDetail, type LoopxGoalDetail } from '../loopx/goal-detail';
 import { goalConversation, type GoalSection } from '../loopx/goal-navigation';
 import { isPlaceholderGoalText } from '../loopx/goal-summary';
 import { statusWord } from '../loopx/launch';
-import { canLaunchManagedExecutor, fetchManagedExecutors, hasRegisteredExternalThreads, probeOriginalConversations, type OriginalConversationsProbe } from '../loopx/original-conversations';
+import { hasRegisteredExternalThreads, probeOriginalConversations, type OriginalConversationsProbe } from '../loopx/original-conversations';
 import { formatDateTime, t } from '../i18n';
 import { GoalTasks } from './GoalTasks';
 import { GoalControllerProfile } from './GoalControllerProfile';
@@ -401,20 +401,9 @@ export function GoalDetails({ cadenceThreadId, onOpenCadenceThread, token, goalI
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [directReader, goalId, token, registeredAgentsKey, refreshKey, localRefresh, probeRefresh]);
 
-  // An empty External runs still carries a real action when Core can start a managed turn for this Goal.
-  const [managedLaunchAvailable, setManagedLaunchAvailable] = useState(false);
   const goalStopped = goal?.activationState === 'stopped';
-  useEffect(() => {
-    if (!directReader || externalSessionsProbe !== 'empty' || !registeredAgentsKey || goalStopped) {
-      setManagedLaunchAvailable(false);
-      return;
-    }
-    const controller = new AbortController();
-    void fetchManagedExecutors(token, controller.signal)
-      .then(list => { if (!controller.signal.aborted) setManagedLaunchAvailable(list.some(canLaunchManagedExecutor)); })
-      .catch(() => { if (!controller.signal.aborted) setManagedLaunchAvailable(false); });
-    return () => controller.abort();
-  }, [directReader, externalSessionsProbe, registeredAgentsKey, goalStopped, token]);
+  // A known roster supports registration even when no executor can launch.
+  const canRegister = directReader && !goalStopped && goal?.registeredAgents != null;
 
   const handleMutated = () => {
     setLocalRefresh(v => v + 1);
@@ -465,7 +454,7 @@ export function GoalDetails({ cadenceThreadId, onOpenCadenceThread, token, goalI
       <GoalTasks token={token} goalId={goalId} refreshKey={refreshKey + localRefresh} readOnly={!bound} allowMonitorRunNow={Boolean(token) && goal?.activationState !== 'stopped'} onOpenReport={todoId => { setSelectedReportId(todoId); setReportsFocused(true); selectDirectSection('reports'); setReportOpenNonce(n => n + 1); onSelectReport?.(todoId); }} onChanged={handleMutated} />
     ) },
     { id: 'conversations', label: t('loopx.original.title'), open: section === 'conversations', body: (
-      <OriginalConversations handoffs={handoffs} directReader={directReader} binding={bound?.loopx} key={goalId} token={token} goalId={goalId} agents={goal?.registeredAgents} hostTurns={goal?.hostTurns} />
+      <OriginalConversations handoffs={handoffs} directReader={directReader} binding={bound?.loopx} key={goalId} token={token} goalId={goalId} agents={goal?.registeredAgents} hostTurns={goal?.hostTurns} goalStopped={goalStopped} onAgentsChanged={handleMutated} />
     ) },
     { id: 'files', label: t('loopx.tabFiles'), open: section === 'files', body: (
       <GoalFiles token={token} goalId={goalId} threads={threads} onBrowse={onBrowseFiles} onOpenConversations={bound ? onOpenConversation : undefined} />
@@ -504,7 +493,7 @@ export function GoalDetails({ cadenceThreadId, onOpenCadenceThread, token, goalI
     externalSessionsProbe === 'available'
     || externalSessionsProbe === 'error'
     || hasRegisteredExternalThreads(goal?.registeredAgents, goal?.hostTurns)
-    || managedLaunchAvailable
+    || canRegister
     || section === 'conversations'
     || activeSection === 'conversations'
     || conversationsMounted;
@@ -611,6 +600,8 @@ export function GoalDetails({ cadenceThreadId, onOpenCadenceThread, token, goalI
             goalId={goalId}
             agents={goal?.registeredAgents}
             hostTurns={goal?.hostTurns}
+            goalStopped={goalStopped}
+            onAgentsChanged={handleMutated}
           />
         </div>
       )}

@@ -137,7 +137,8 @@ def resolve_goal_source_runtime_route(
     An explicit runtime override remains authoritative for diagnostics and
     recovery commands. It also supplies the invoked runtime for an unbound
     registry. Read models that already selected a runtime can supply it as a
-    fallback for an undeclared invoked registry while following linked sources.
+    fallback for an undeclared invoked or linked registry. A declared source
+    runtime always wins over this fallback.
     """
 
     invoked_registry = registry_path.expanduser().resolve()
@@ -246,6 +247,7 @@ def resolve_goal_source_runtime_route(
     source_runtime = _registry_runtime_root(
         source_payload,
         registry_path=source_registry,
+        undeclared_runtime_root=undeclared_runtime_root,
     )
     return _goal_source_route_packet(
         status="source_registry",
