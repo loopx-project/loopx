@@ -124,7 +124,7 @@ test('unsolicited Pi background auto-continuation turns stream through SessionHo
   } finally { await session.close(); }
 });
 
-test('Pi goalState surfaces user_prompt pause and /goal resume re-arms via /loopx resume', async () => {
+test('legacy Pi pauses omit the input warning and still need explicit resume', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'pi-goal-bridge-'));
   const piConfigDir = join(dir, 'pi-agent');
   const sessionDir = join(piConfigDir, 'sessions', '--proj--');
@@ -156,7 +156,7 @@ test('Pi goalState surfaces user_prompt pause and /goal resume re-arms via /loop
   // Read-only adapter goalState works without starting a live Pi process.
   const offline = await adapter.goalState(sessionId, projectDir);
   assert.equal(offline?.status, 'paused');
-  assert.match(offline?.objective ?? '', /sample-project-maintenance.*用户输入/);
+  assert.equal(offline?.objective, 'sample-project-maintenance');
 
   const goalSnapshots: Array<{ status: string; objective: string } | null> = [];
   const session = await adapter.start({
@@ -177,10 +177,14 @@ test('Pi goalState surfaces user_prompt pause and /goal resume re-arms via /loop
     assert.equal(liveActive?.status, 'active');
     assert.equal(liveActive?.objective, 'sample-project-maintenance');
     assert.ok(goalSnapshots.some(g => g?.status === 'active'));
-  } finally { await session.close(); }
+    await session.controlGoal!('pause');
+    const manual = await session.goalState?.();
+    assert.equal(manual?.status, 'paused');
+    assert.match(manual?.objective ?? '', /手动暂停/);
+  } finally { await session.close(); rmSync(dir, { recursive: true, force: true }); }
 });
 
-test('ThreadManager surfaces offline Pi pause state and persists unsolicited Pi background turns', { timeout: 10_000 }, async () => {
+test('Pi messages keep the active goal and deliver once when native continuation wins the prompt race', { timeout: 10_000 }, async () => {
   const dir = mkdtempSync(join(tmpdir(), 'pi-thread-bg-'));
   const piConfigDir = join(dir, 'pi-agent');
   const sessionDir = join(piConfigDir, 'sessions', '--work--');
@@ -199,9 +203,9 @@ test('ThreadManager surfaces offline Pi pause state and persists unsolicited Pi 
     directory: projectDir,
     goalId: 'sample-project-maintenance',
     agentId: 'sample-validation-agent',
-    autoResume: false,
+    autoResume: true,
     terminal: false,
-    pauseReason: 'user_prompt',
+    pauseReason: '',
     sessionKey: key,
   }, null, 2));
 
@@ -222,10 +226,9 @@ test('ThreadManager surfaces offline Pi pause state and persists unsolicited Pi 
     const thread = await manager.createThread({ agent: 'pi', cwd: projectDir });
     store.updateThread(thread.id, { agentSessionId: sessionId });
 
-    // Offline read-only goalView shows the persisted pause state before Pi is spawned.
-    const pausedView = await manager.goalView(thread.id);
-    assert.equal(pausedView?.status, 'paused');
-    assert.match(pausedView?.objective ?? '', /sample-project-maintenance.*用户输入/);
+    const goal = await manager.goalView(thread.id);
+    assert.equal(goal?.status, 'active');
+    assert.equal(goal?.objective, 'sample-project-maintenance');
 
     // Prompt triggers an initial turn followed by an unsolicited background auto-continuation turn.
     await manager.startTurn(thread.id, { text: 'trigger-bg-turn' });
@@ -243,6 +246,14 @@ test('ThreadManager surfaces offline Pi pause state and persists unsolicited Pi 
       .map(e => String(e.data.text ?? ''))
       .join('');
     assert.equal(bgText, 'background auto-continuation update');
+    // Pi may already be streaming before the daemon observes its next agent_start.
+    await manager.startTurn(thread.id, { text: 'race-with-continuation' });
+    await waitUntil(() => store.getThread(thread.id)?.status !== 'running');
+    const latest = manager.listEvents(thread.id, 0).slice(events.length);
+    assert.deepEqual(latest.filter(e => e.type === 'turn.error'), []);
+    assert.equal(latest.filter(e => e.type === 'turn.done').length, 1);
+    assert.equal(latest.filter(e => e.type === 'message.delta').map(e => e.data.text).join(''), 'followUp delivered');
+    assert.equal((await manager.goalView(thread.id))?.status, 'active');
     assert.equal(store.getThread(thread.id)?.status, 'idle');
   } finally {
     await manager.shutdown();
@@ -323,6 +334,54 @@ const waitUntil = async (condition: () => boolean, label = 'condition') => {
     await new Promise(resolve => setTimeout(resolve, 15));
   }
 };
+
+for (const overlap of ['admission', 'context'] as const) {
+  test(`queued guidance survives Pi continuation during ${overlap} lookup`, { timeout: 12_000 }, async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'pi-queue-'));
+    const store = new Store(dir);
+    const adapter = new PiRpcAdapter([process.execPath, fixture], { FAKE_PI_STATS_DELAY_MS: '90' });
+    const manager = new ThreadManager(store, new Map([['pi', adapter]]), [dir], new AttachmentStore(dir));
+    try {
+      const { id } = await manager.createThread({ agent: 'pi', cwd: dir });
+      const events = () => manager.listEvents(id, 0);
+      const background = () => events().filter(e => e.type === 'turn.started' && e.data.source === 'background');
+      let preparing = false;
+      let overlapped = false;
+      const hold = async (stage: string) => {
+        if (!preparing || stage !== overlap || overlapped) return;
+        await waitUntil(() => background().length === 2, 'native continuation');
+        overlapped = true;
+      };
+      manager.loopx = {
+        binding: () => null, info: () => null, refuse: () => null,
+        requireOrdinaryTurn: () => hold('admission'),
+        context: async () => { await hold('context'); return ''; },
+      };
+      await manager.startTurn(id, { text: 'trigger-double-bg-turn' });
+      const queued = await manager.startTurn(id, { text: 'use sample B', queue: true, fromUser: true });
+      assert.ok('queued' in queued);
+      preparing = true;
+      await waitUntil(() => overlapped, 'guidance preparation overlapping a background turn');
+      const sid = store.getThread(id)?.agentSessionId;
+      assert.ok(sid);
+      writeFileSync(join(dir, 'bg-turn2-release'), 'done');
+      await waitUntil(() => events().some(e => e.type === 'turn.error') ||
+        (store.getThread(id)?.status === 'idle' && events().filter(e => e.type === 'turn.done').length === 4) ||
+        manager.threadView(id).queued.some(q => q.error), 'guidance completion');
+      assert.deepEqual(events().filter(e => e.type === 'turn.error'), []);
+      assert.equal(manager.threadView(id).queued.length, 0);
+      assert.equal(store.getThread(id)?.agentSessionId, sid);
+      assert.equal(events().filter(e => e.type === 'turn.done').length, 4);
+      const reply = events().filter(e => e.type === 'message.delta' && String(e.data.text).includes('use sample B'));
+      assert.equal(reply.length, 1);
+      assert.ok(!background().some(turn => turn.turnId === reply[0].turnId));
+    } finally {
+      await manager.shutdown();
+      store.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+}
 
 test('back-to-back Pi background turns with delayed stats keep thread running until last turn finishes', { timeout: 10_000 }, async () => {
   const dir = mkdtempSync(join(tmpdir(), 'pi-thread-double-bg-'));

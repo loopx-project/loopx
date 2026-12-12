@@ -20,7 +20,7 @@ into a LoopX-governed visible goal loop.
   creates or changes session authority. Only explicit guided startup issues the
   activation token and locks its Goal, Agent, registry and capabilities, so
   inspecting a project first cannot constrain a later startup.
-  `/loopx resume` re-arms auto-continuation after a user-driven pause or an
+  `/loopx resume` re-arms auto-continuation after an explicit pause or an
   aborted run and immediately checks fresh quota admission when Pi is idle.
   A busy Pi session waits for its next `agent_settled` event.
 - **`loopx_goal_activate`** — agent-callable tool. Binds the current session to
@@ -63,15 +63,18 @@ into a LoopX-governed visible goal loop.
   saving an explicit pause, a session-local fence also denies dispatch. If
   saving fails, that instance stays stopped and reports that the pause may not
   survive restart; restore storage before explicit resume.
+- **Workbench queue** — if the extension starts a run while a Workbench
+  message is in flight, Pi accepts it as a native `followUp`. The same request
+  starts normally when Pi is idle. A queued response means accepted. Workbench
+  keeps the turn open through `agent_settled`. In RPC mode the extension
+  releases this event while it checks Quota. Incoming guidance invalidates
+  that check. If a native run starts during Goal lookup, Workbench waits
+  before reapplying the session mode and submitting the message.
 - **Origin limits** — `extension` does not identify which extension sent input.
-  Unknown-source user starts retain the injected-text fallback; custom starts
-  pause because LoopX only injects user messages. The fallback compares the
-  injected text before waiting for a pending re-arm and persists a non-own
-  start's pause after older writes; a later explicit resume still takes priority.
-  Earlier Pi input handlers can consume an event before this extension sees it.
-  This is not complete prompt
-  provenance: compaction never exempts a prompt or re-arms a pause, and its
-  occurrence does not establish the next prompt's producer.
+  A user start without an observed input event compares its text to the last
+  injected prompt. Other user starts and custom starts defer continuation only
+  for this run. Compaction alone identifies no sender and grants no resume.
+  Older saved pauses still require an explicit resume.
 
 ## Install / uninstall
 
@@ -214,10 +217,10 @@ works; the binding just does not survive a fresh launch.
 ## Boundary
 
 The extension reads only LoopX public-safe state and never copies raw
-transcripts, credentials, or local session paths. Continuation is governed by
-LoopX quota; user prompts and aborted runs pause auto-resume; `/loopx resume`
-or re-activation re-arms it. No external writes happen without the active
-LoopX state or owner authorization.
+transcripts, credentials, or local session paths. LoopX quota controls continuation.
+Ordinary input keeps automatic continuation armed. After an explicit pause or
+abort, use `/loopx resume` or re-activate the goal. External writes require
+active LoopX state or owner authorization.
 
 On `session_shutdown` (session switch, fork, or reload) the extension instance
 is atomically disposed: every timer is cancelled and an in-flight quota probe

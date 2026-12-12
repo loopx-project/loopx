@@ -294,6 +294,18 @@ rl.on('line', (line) => {
           return reply({});
         }
       }
+      if (cmd.message.trim().endsWith('race-with-continuation')) {
+        // The extension starts a new run while the hub prompt is in flight.
+        running = true;
+        out({ type: 'agent_start' });
+        if (!cmd.streamingBehavior) return reply(null, false, 'already streaming');
+        reply({ disposition: 'queued' });
+        out({ type: 'message_update', assistantMessageEvent: {
+          type: 'text_delta', contentIndex: 0, delta: cmd.streamingBehavior + ' delivered',
+        } });
+        running = false;
+        return out({ type: 'agent_settled', aborted: false });
+      }
       if (running) return reply(null, false, 'already streaming');
       // Fixture commands belong to the current ask, not the interrupted request or fork context envelopes.
       if (cmd.message.includes('[LoopX interrupted-turn context]\n') || cmd.message.includes('[Loochat interrupted-turn context]\n')) cmd.message = cmd.message.split('\nCurrent user message:\n').at(-1);
@@ -330,7 +342,7 @@ rl.on('line', (line) => {
       if (cmd.message === '/loopx pause') {
         if (process.env.FAKE_PI_BRIDGE_FILE && existsSync(process.env.FAKE_PI_BRIDGE_FILE)) {
           const bridge = JSON.parse(readFileSync(process.env.FAKE_PI_BRIDGE_FILE, 'utf8'));
-          writeFileSync(process.env.FAKE_PI_BRIDGE_FILE, JSON.stringify({ ...bridge, autoResume: false, pauseReason: 'user_prompt' }, null, 2));
+          writeFileSync(process.env.FAKE_PI_BRIDGE_FILE, JSON.stringify({ ...bridge, autoResume: false, pauseReason: 'explicit_pause' }, null, 2));
         }
         return reply({ disposition: 'handled' });
       }
