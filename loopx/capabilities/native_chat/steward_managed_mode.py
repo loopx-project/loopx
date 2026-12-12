@@ -781,7 +781,8 @@ class ManagedSessionTurn:
                todo_id: str | None = None, monitor_deadline: str | None = None,
                report_window: dict[str, Any] | None = None,
                scheduled_window: dict[str, Any] | None = None,
-               _automatic: bool = False, _creation_request: dict[str, Any] | None = None) -> tuple[dict[str, Any], bool]:
+               _automatic: bool = False, _creation_request: dict[str, Any] | None = None,
+               _advancement_choices: dict[str, str] | None = None) -> tuple[dict[str, Any], bool]:
         from ...attached_session import managed_session_goal_commit
         from .steward_commands import native_goal_source
         controller = self.controller
@@ -791,6 +792,8 @@ class ManagedSessionTurn:
                 row = self.store.load_session(session_id)
                 if not row or row.get("continue_goal") is not True or row.get("active_turn_id") or self.store.queued_turns(session_id):
                     raise ValueError("the original managed Session is unavailable for automatic continuation")
+                if _advancement_choices is not None:
+                    request["advancement_choices"] = _advancement_choices
             if _creation_request is not None:
                 request["creation_request"] = _creation_request
             if scheduled_window is not None:

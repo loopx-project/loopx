@@ -7,7 +7,7 @@ import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
-import { mkdir, open, readdir, readFile, stat, writeFile } from 'node:fs/promises';
+import { mkdir, open, readdir, readFile, writeFile } from 'node:fs/promises';
 import { createHash, randomUUID } from 'node:crypto';
 import type { EmittedEvent } from '../events.js';
 import { imagePathNote } from '../attachments.js';
@@ -26,6 +26,8 @@ import type {
   HistoryTurn,
   McpServerInfo,
   ModelOption,
+  NativeGoalOwner,
+  NativeGoalWake,
   SessionHooks,
   SkillDir,
   SlashCommand,
@@ -104,6 +106,17 @@ function piDiffs(name: string, args: any): Array<{ type: 'diff'; path: string; o
 
 /** How much of a session file is read to find its title. The first user message is near the top. */
 const SESSION_HEAD_BYTES = 512 * 1024;
+
+async function readPiSummary(path: string, buf: Buffer = Buffer.alloc(SESSION_HEAD_BYTES)) {
+  const handle = await open(path, 'r');
+  try {
+    const { bytesRead } = await handle.read(buf, 0, SESSION_HEAD_BYTES, 0);
+    const st = await handle.stat();
+    return summarisePiSession(buf.subarray(0, bytesRead).toString('utf8'), st.mtime.toISOString());
+  } finally {
+    await handle.close();
+  }
+}
 
 /**
  * Reads what the session list needs from the start of a pi session file: the header line, and a
@@ -420,6 +433,9 @@ export interface PiGoalBridgeState {
   terminal?: boolean;
   pauseReason?: string;
   sessionKey?: string;
+  directory?: string;
+  generation?: number;
+  pendingWake?: Omit<NativeGoalWake, 'sessionKey'> | null;
 }
 
 function sanitizedPiKey(value: string): string {
@@ -560,11 +576,18 @@ class PiSession implements AgentSession {
     /** Instead of resuming `opts.resumeId`: the arguments that say which session this pi is on. */
     sessionArgs: string[] = opts.resumeId ? ['--session', opts.resumeId] : [],
   ): Promise<PiSession> {
-    const session = PiSession.spawn(command, sessionArgs, opts.cwd, label, sessionEnvironment(env, opts.coordinationEnv) as Record<string, string>);
+    const spawnEnv = sessionEnvironment(env, opts.coordinationEnv);
+    // Catalog probes, forks and ordinary opens must not inherit a recovery request.
+    spawnEnv.LOOPX_WORKBENCH_PI_THREAD = opts.workbenchThreadId;
+    spawnEnv.LOOPX_WORKBENCH_PI_WAKE = opts.goalWake && opts.resumeId
+      ? JSON.stringify({ ...opts.goalWake, sessionId: opts.resumeId }) : undefined;
+    const session = PiSession.spawn(command, sessionArgs, opts.cwd, label, spawnEnv as Record<string, string>);
     try {
       const state = await session.request('get_state', {});
       const sessionId = String(state?.sessionId ?? '');
       if (!sessionId) throw new Error('pi did not report a session id');
+      if (opts.goalWake && (sessionId !== opts.resumeId || !state?.sessionFile ||
+        piSessionKey(state.sessionFile) !== opts.goalWake.sessionKey)) throw new Error('Pi wake session changed');
       session.agentSessionId = sessionId;
       session.cwd = opts.cwd;
       session.env = env;
@@ -1165,16 +1188,33 @@ export class PiRpcAdapter implements AgentAdapter {
   }
 
   async goalState(agentSessionId: string, cwd: string): Promise<GoalSnapshot | null> {
-    const { sessionPath } = await this.sessionLocation(agentSessionId, cwd);
-    const bridge = await readPiGoalBridgeState(sessionPath, cwd, this.env);
+    const { bridge } = await this.nativeLocation(agentSessionId, cwd);
     return piGoalSnapshot(bridge);
   }
 
-  async sessionLocation(agentSessionId: string | null, cwd: string) {
+  private async nativeLocation(agentSessionId: string | null, cwd: string) {
     const configDir = configDirectory(this.env, 'PI_CODING_AGENT_DIR', ['.pi', 'agent'], cwd);
     const sessionPath = await findSessionFile(join(configDir, 'sessions'), agentSessionId, 1, (name, id) => name.endsWith(`_${id}.jsonl`));
-    const coreSessionIds = piCoreSessionIds(sessionPath, this.env);
     const bridge = sessionPath && cwd ? await readPiGoalBridgeState(sessionPath, cwd, this.env) : null;
+    return { configDir, sessionPath, bridge };
+  }
+
+  async pendingGoalWake({ threadId, sessionId, cwd, goalId }: NativeGoalOwner): Promise<NativeGoalWake | null> {
+    const { sessionPath, bridge } = await this.nativeLocation(sessionId, cwd);
+    const wake = bridge?.pendingWake;
+    if (!sessionPath || !wake || !bridge || bridge.directory !== cwd || bridge.sessionKey !== piSessionKey(sessionPath)
+      || bridge.goalId !== goalId || !bridge.agentId || bridge.autoResume !== true || bridge.terminal !== false || bridge.pauseReason
+      || wake.threadId !== threadId || wake.goalId !== goalId || wake.agentId !== bridge.agentId
+      || !Number.isSafeInteger(wake.generation) || wake.generation <= 0 || wake.generation !== bridge.generation
+      || !Number.isSafeInteger(wake.dueAt) || wake.dueAt <= 0) return null;
+    const summary = await readPiSummary(sessionPath);
+    if (!summary || summary.id !== sessionId || summary.cwd !== cwd) return null;
+    return { threadId, sessionKey: bridge.sessionKey, goalId, agentId: bridge.agentId, generation: wake.generation, dueAt: wake.dueAt };
+  }
+
+  async sessionLocation(agentSessionId: string | null, cwd: string) {
+    const { configDir, sessionPath, bridge } = await this.nativeLocation(agentSessionId, cwd);
+    const coreSessionIds = piCoreSessionIds(sessionPath, this.env);
     const bridgeAgentId = typeof bridge?.agentId === 'string' && bridge.agentId.trim() ? bridge.agentId.trim() : undefined;
     const loopxGoalHint = bridge && bridge.terminal !== true
       ? { goalId: bridge.goalId, kind: 'activation' as const, ...(bridgeAgentId ? { agentId: bridgeAgentId } : {}) }
@@ -1273,15 +1313,7 @@ export class PiRpcAdapter implements AgentAdapter {
         if (!file.endsWith('.jsonl')) continue;
         const path = join(root, dir.name, file);
         try {
-          const handle = await open(path, 'r');
-          let bytesRead = 0;
-          try {
-            ({ bytesRead } = await handle.read(buf, 0, SESSION_HEAD_BYTES, 0));
-          } finally {
-            await handle.close();
-          }
-          const st = await stat(path);
-          const summary = summarisePiSession(buf.subarray(0, bytesRead).toString('utf8'), st.mtime.toISOString());
+          const summary = await readPiSummary(path, buf);
           if (summary) out.push(summary);
         } catch {
           // An unreadable or half-written file is skipped rather than failing the whole list.

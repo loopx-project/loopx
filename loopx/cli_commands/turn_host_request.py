@@ -423,7 +423,7 @@ def build_codex_cli_host_runner(
         if (directory := getattr(args, "codex_write_dir", None)) is not None:
             options["write_directory"] = directory
         optional_options = {
-            "agent_choice": choice.answer if (choice := getattr(args, "_agent_choice", None)) else None,
+            "agent_choice": getattr(args, "_codex_agent_choice", None),
             "on_session_stored": on_session_stored,
             "on_usage_observed": on_usage_observed,
             "finalize_request": finalize_request,

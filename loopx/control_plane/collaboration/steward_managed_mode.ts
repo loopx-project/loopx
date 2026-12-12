@@ -489,6 +489,20 @@ export function admitManagedSessionIdentity(params: JsonObject): JsonObject {
   return {...identity, goal_instance_id: goal.goal_instance_id ?? null};
 }
 
+function requireAdvancementChoices(request: JsonObject, session: JsonObject, turn: JsonObject | null): void {
+  const entries = Object.entries(requireJsonObject(request.advancement_choices, "automatic advancement revisions"));
+  if (request.work_kind !== "native_turn" || (!turn && session.continue_goal !== true) || request.todo_id !== null ||
+      request.creation_request !== undefined || entries.length < 2 ||
+      entries.some(([id, rev]) => !/^todo_[A-Za-z0-9_-]{1,100}$/.test(id) || typeof rev !== "string" || !/^advancement\.[a-f0-9]{40}$/.test(rev))) {
+    throw new EffectRuntimeRequestError("automatic choice requires original Todo revisions on an opted-in conversation");
+  }
+  const digest = createHash("sha256").update(entries.map(([, value]) => value).sort().join("|")).digest("hex").slice(0, 40);
+  const base = `managed-session.advancement.choice.${digest}`;
+  if (request.turn_instance_id !== base && !String(request.turn_instance_id).startsWith(base + ".")) {
+    throw new EffectRuntimeRequestError("automatic choice belongs to a different set of Todo revisions");
+  }
+}
+
 /** Local owner Sessions reuse the same governed Turn host. Registration is a
  * selection, not a grant: the native Turn owner still admits the actual work.
  * A bound steward keeps its stricter provider/source admission below.
@@ -519,6 +533,7 @@ export function admitManagedSessionTurn(params: JsonObject): JsonObject {
   const scheduledWork = request.work_kind === "scheduled_task";
   const requestFields = ["operation", "host", "actor", "turn_instance_id", "todo_id", "validation_command", "work_kind",
     ...(request.creation_request === undefined ? [] : ["creation_request"]),
+    ...(request.advancement_choices === undefined ? [] : ["advancement_choices"]),
     ...(observationOnly ? ["monitor_deadline", "monitor_lease_version", "monitor_restart_recovery"] : []),
     ...(reportWork ? ["report_window_id", "report_subscription_revision", "report_quota_recovery", "report_timeout_recovery"] : []),
     ...(scheduledWork ? ["schedule_window_id", "schedule_subscription_revision"] : [])];
@@ -529,6 +544,7 @@ export function admitManagedSessionTurn(params: JsonObject): JsonObject {
       || request.todo_id !== null && (typeof request.todo_id !== "string" || !/^todo_[A-Za-z0-9_-]{1,100}$/.test(request.todo_id))) {
     throw new EffectRuntimeRequestError("managed work uses the native task's existing validation, without caller commands");
   }
+  if (request.advancement_choices !== undefined) requireAdvancementChoices(request, session, turn);
   if (request.creation_request !== undefined) {
     const original = projectGoalCreationExecutionRequest({proposal: params.creation_proposal,
       session, goal, current_original_task: params.current_original_task});

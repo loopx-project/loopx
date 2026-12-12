@@ -525,6 +525,14 @@ def _is_precommit_retryable_advancement_turn(
     if nl is None:
         return False
     effects = nl.get("effects")
+    if nl.get("error_code") == "action_selection_required":
+        choice = nl.get("agent_selection")
+        return (
+            nl.get("selection_required") is True and nl.get("resume_turn_key") is None
+            and isinstance(choice, Mapping) and choice.get("host_invoked") is True and choice.get("todo_id") is None
+            and isinstance(effects, Mapping) and effects.get("host_invoked") is True
+            and _has_no_turn_delivery_effects(effects)
+        )
     if nl.get("error_code") == "turn_todo_selection_deferred":
         refusal = nl.get("selection_rejection")
         return (
@@ -576,17 +584,16 @@ def _cached_turn_lookup(
     return cache[token]
 
 
-def _resolve_advancement_turn_id_with_cache(
+def resolve_advancement_attempt_id(
     store: StewardSessionStoreProtocol,
     actor: Mapping[str, object],
-    todo: Mapping[str, object],
+    base: str,
     *,
     now: float | None = None,
     cache: dict[str, Mapping[str, object] | None],
 ) -> str | None:
     from .steward_turn import native_steward_client_id
 
-    base = advancement_turn_id(todo)
     existing = _cached_turn_lookup(
         store, actor, base, cache, native_steward_client_id
     )
@@ -628,12 +635,12 @@ def resolve_advancement_turn_id(
     now: float | None = None,
 ) -> str | None:
     """Resolve the active attempt id or bounded post-cooldown deferral/pre-commit retries."""
-    return _resolve_advancement_turn_id_with_cache(
-        store, actor, todo, now=now, cache={}
+    return resolve_advancement_attempt_id(
+        store, actor, advancement_turn_id(todo), now=now, cache={}
     )
 
 
-_FOLLOWUP_ATTEMPT_SUFFIXES = (
+ADVANCEMENT_ATTEMPT_SUFFIXES = (
     "",
     ADVANCEMENT_ADMISSION_RETRY_SUFFIX,
     ADVANCEMENT_PRECOMMIT_RETRY_SUFFIX,
@@ -650,10 +657,10 @@ def _open_monitor_followup_attempts(
     if todo.get("status") != "open" or todo.get("task_class") != "advancement_task" or not str(todo.get("target_key") or "").startswith(FOLLOWUP_TARGET_PREFIX):
         return None
     cache: dict[str, Mapping[str, object] | None] = {}
-    if _resolve_advancement_turn_id_with_cache(store, actor, todo, now=now, cache=cache) is not None:
-        return None
     base = advancement_turn_id(todo)
-    attempts = [(base + s, t) for s in _FOLLOWUP_ATTEMPT_SUFFIXES if (t := _cached_turn_lookup(store, actor, base + s, cache, native_steward_client_id)) is not None]
+    if resolve_advancement_attempt_id(store, actor, base, now=now, cache=cache) is not None:
+        return None
+    attempts = [(base + s, t) for s in ADVANCEMENT_ATTEMPT_SUFFIXES if (t := _cached_turn_lookup(store, actor, base + s, cache, native_steward_client_id)) is not None]
     return attempts or None
 
 
