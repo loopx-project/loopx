@@ -286,13 +286,13 @@ AUTONOMOUS_REPLAN_SUCCESSOR_RULE = (
 )
 
 PROGRESS_OBSERVATION_RULE = (
-    "When replan_action_packet requires a semantic delta, return "
-    f"progress_observation_json as a JSON-encoded {PROGRESS_OBSERVATION_SCHEMA_VERSION} with "
-    f"result_class ({_PROGRESS_RESULT_CLASS_CHOICES}), the observed surface_id/hypothesis_id/"
-    "probe_kind or blocker_id/coverage_scope_id fields. When supplied, use 1-12 evidence_ids "
-    "(1-128 chars, alphanumeric first, then alphanumerics or ._:/-). Report only independently "
-    "checked evidence; a plan summary or a vision change alone cannot substitute for the "
-    "required observation. Otherwise leave this field empty."
+    f"Encode {PROGRESS_OBSERVATION_SCHEMA_VERSION} in progress_observation_json for "
+    "delivery_outcome=outcome_gap or a required replan_action_packet semantic delta. "
+    "Else leave empty. Gaps need result_class=blocked, work_item_id matching the Todo or "
+    "replan obligation, blocker_id and 1-12 independently checked evidence_ids. No completion. "
+    f"Other deltas use result_class ({_PROGRESS_RESULT_CLASS_CHOICES}) and observed "
+    "surface_id/hypothesis_id/probe_kind or blocker_id/coverage_scope_id. "
+    "IDs match [A-Za-z0-9][A-Za-z0-9._:/-]{0,127}. Summaries do not qualify."
 )
 
 EXECUTION_PROFILE_EVIDENCE_RULE = (
@@ -346,11 +346,11 @@ def build_structured_result_schema_rules(
 ) -> str:
     """Assemble structured-host JSON output-schema rules from shared canonical rules."""
     replan_fields = (
-        f"- progress_observation_json (material results, optional): {PROGRESS_OBSERVATION_RULE}\n"
+        f"- progress_observation_json (material results): {PROGRESS_OBSERVATION_RULE}\n"
         f"- replan_successor_json (Todo-less autonomous_replan, optional): {AUTONOMOUS_REPLAN_SUCCESSOR_RULE}\n"
         if include_replan_rules
         else (
-            f"- progress_observation_json (material results, optional): {PROGRESS_OBSERVATION_RULE}\n"
+            f"- progress_observation_json (material results): {PROGRESS_OBSERVATION_RULE}\n"
             "- replan_successor_json (optional): omit or empty on ordinary work Turns.\n"
         )
     )

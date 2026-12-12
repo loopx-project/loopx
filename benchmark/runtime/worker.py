@@ -46,39 +46,41 @@ def _turn_phase_work_budget_exhausted(
     return remaining_seconds - reserve_seconds < TURN_NATIVE_HOST_MIN_TIMEOUT_SECONDS
 
 
-def _is_predispatch_superseded_turn_rejection(result: Mapping[str, object]) -> bool:
-    """Return True only when a pre-dispatch rejection proves zero effects."""
+def _predispatch_retirement(result: Mapping[str, object]) -> bool | None:
+    """For a verified pre-dispatch rejection, retire only with proof of zero effects."""
     if result.get("error_code") not in {
         "current_turn_work_changed",
         "current_turn_selection_changed",
         "goal_launch_not_allowed",
     }:
-        return False
+        return None
     effects = result.get("effects")
     if not isinstance(effects, Mapping) or "host_invoked" not in effects:
-        return False
+        return None
     # `build_turn_error_payload(..., execution_started=True)` emits `effects["host_invoked"] = None`
     # for `current_invocation` exceptions unless explicit `execution_effects` are attached,
     # while `journal_observation.recorded_effects` carries the authoritative original-turn proof.
     invoked = effects.get("host_invoked")
     if invoked is not False and invoked is not None:
-        return False
-    if effects.get("durable_writeback") or effects.get("quota_spent"):
-        return False
+        return None
+    # This invocation may write an audit. Only the original journal can
+    # prove the absence of a prior delivery.
+    if any(effects.get(field) for field in ("durable_writeback", "quota_spent", "scheduler_acknowledged")):
+        return None
     journal_obs = result.get("journal_observation")
     if not isinstance(journal_obs, Mapping):
-        return False
+        return None
     if journal_obs.get("available") is False:
-        return False
+        return None
     if journal_obs.get("status") != "observed" or journal_obs.get("scope") != "original_turn":
-        return False
+        return None
     if journal_obs.get("error") is not None or journal_obs.get("readback_error") is not None:
-        return False
+        return None
     if journal_obs.get("journal_consistent") is not True:
-        return False
+        return None
     recorded = journal_obs.get("recorded_effects")
     if not isinstance(recorded, Mapping):
-        return False
+        return None
     state_written = (
         recorded.get("state_written")
         if "state_written" in recorded
@@ -87,7 +89,7 @@ def _is_predispatch_superseded_turn_rejection(result: Mapping[str, object]) -> b
     if any(value is not False for value in (
         state_written, recorded.get("quota_spent"), recorded.get("scheduler_acknowledged"),
     )):
-        return False
+        return None
     host_recorded = recorded.get("host_invoked")
     if host_recorded is False:
         return True
@@ -1213,11 +1215,17 @@ def run_once(env: dict[str, str], *, codex_controller_worker_preview: str | None
                             and recovery_decision.get("reinvoke_host") is False
                         )
                     )
+                    retire = _predispatch_retirement(result)
                     if receipt["ok"]:
                         pending_path.unlink()
-                    elif _is_predispatch_superseded_turn_rejection(result):
+                    elif retire is True:
                         pending_path.unlink(missing_ok=True)
                         receipt["pending_turn_retired_reason"] = str(result["error_code"])
+                    elif retire is False and had_resume_key:
+                        # The original attempt may have run. A fresh Turn risks
+                        # duplication and this rejected resume cannot repair it.
+                        # Retain the original key verbatim for recovery.
+                        receipt["frozen_predispatch_paused"] = True
                     elif frozen_postcondition_failed:
                         if recovery_decision.get("can_continue") is False:
                             pending_path.unlink(missing_ok=True)
@@ -1370,11 +1378,12 @@ def main(argv: list[str] | None = None) -> int:
     print(json.dumps(receipt))
     if receipt.get("native_goal_outcome") == "cancelled":
         return 130
-    if ((receipt.get("budget_exhausted") or receipt.get("frozen_postcondition_paused"))
-            and receipt["mode"] in {"heartbeat", "turn"}):
-        from benchmark.runtime.scheduler import BUDGET_EXHAUSTED_EXIT_CODE
+    if receipt["mode"] in {"heartbeat", "turn"} and any(receipt.get(field) for field in (
+        "budget_exhausted", "frozen_postcondition_paused", "frozen_predispatch_paused",
+    )):
+        from benchmark.runtime.scheduler import WAKE_STOP_EXIT_CODE
 
-        return BUDGET_EXHAUSTED_EXIT_CODE
+        return WAKE_STOP_EXIT_CODE
     return 124 if receipt["timed_out"] else (0 if receipt["ok"] else 1)
 
 

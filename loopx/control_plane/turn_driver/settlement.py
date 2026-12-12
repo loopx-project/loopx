@@ -318,6 +318,8 @@ class TurnSettlementJournalAdapter:
     def _completion_payload(self, payload: Mapping[str, Any]) -> dict[str, Any]:
         return {
             **dict(self.compact_payload(payload)),
+            **({"quota_closeout": dict(payload["quota_closeout"])}
+               if isinstance(payload.get("quota_closeout"), Mapping) else {}),
             **(
                 {"completion": dict(payload["completion"])}
                 if isinstance(payload.get("completion"), Mapping)
@@ -457,6 +459,7 @@ def execute_turn_driver_settlement(
     effect_attempts: Mapping[str, Mapping[str, Any]] | None = None,
     effect_resolvers: Mapping[SettlementStepKind, TurnEffectResolver] | None = None,
     turn_result_kind: str | None = None,
+    blocked_result: Mapping[str, Any] | None = None,
 ) -> SettlementResult[TurnSettlementState]:
     """Run external effect providers and reduce one complete Turn settlement.
 
@@ -516,6 +519,7 @@ def execute_turn_driver_settlement(
                 "effect_attempts": attempts,
                 "provider_observations": observations,
                 "turn_result_kind": turn_result_kind,
+                **({"blocked_result": dict(blocked_result)} if blocked_result is not None else {}),
             },
         )
         if (

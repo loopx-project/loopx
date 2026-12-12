@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import contextlib
+import functools
 import hashlib
 import json
 import os
@@ -31,11 +33,12 @@ from ...hosts.oar_client import (
 from ..capability_hooks import capability_result_fields
 from ..goals.first_party_host_admission import FirstPartyHostGoalAdmission
 from .codex_input_trace import capture_codex_input_source
-from .codex_resume_usage import codex_usage_counts
+from .codex_resume_usage import codex_usage_counts, observe_codex_attempt
 from .codex_sessions import (
     CODEX_CLI_SESSION_SCHEMA_VERSION as CODEX_CLI_SESSION_SCHEMA_VERSION,
     _discard_codex_cli_session,
     _lineage,
+    _read_codex_cli_session_document,
     _select_codex_cli_session_snapshot,
     _store_codex_cli_session,
     _valid_session_id,
@@ -1269,12 +1272,33 @@ def run_codex_cli_host(
                 "session_profile_digest": launch.profile_digest,
                 "previous_binding": selected_document,
             })
+        if (native_id and oar_runtime_id == "codex" and not mcp_server and child_observer is None
+                and not request.get("retry_remediation") and normalized.get("delivery_outcome") == "outcome_gap"):
+            from .recovery import supplement_missing_gap
+
+            return supplement_missing_gap(
+                normalized, turn_key=request["turn_key"], todo_id=lineage.get("todo_id", ""),
+                native_id=native_id, invoke=invoke,
+                guard=observation_guard,
+            )
         return normalized
+
+    written_doc: dict[str, Any] | None = None
+
+    @contextlib.contextmanager
+    def observation_guard():
+        scope = (admission.running_lifetime(operation="codex_observation_continue")
+                 if admission is not None else contextlib.nullcontext())
+        with scope:
+            if written_doc is None or written_doc != _read_codex_cli_session_document(
+                runtime_root, lineage=lineage, session_scope=session_scope,
+            ):
+                raise BuiltInHostError("codex_cli_session_binding_changed", failure_kind="contract_rejected")
+            yield
 
     def store_session(observed_session_id: str) -> str | None:
         if defer_binding:
             return None
-        written_doc: dict[str, Any] | None = None
 
         def commit() -> None:
             nonlocal written_doc
@@ -1339,35 +1363,47 @@ def run_codex_cli_host(
     else:
         initial_prompt = None
         oar_result_schema = _prepare_codex_cli_schema(request, **write_context)
-    return _run_codex_via_oar(
-        request,
+    observed: list[dict[str, Any]] = []
+    dispatch = functools.partial(
+        _run_codex_via_oar,
         project=project,
         resolved=launch.executable,
         sandbox=launch.sandbox if write_directory is None else "workspace-write",
         model=model,
         reasoning_effort=reasoning_effort,
-        session_id=session_id,
         session_scope=session_scope,
-        mcp_server=mcp_server,
-        write_directory=write_directory,
-        write_context=write_context,
         lineage=lineage,
-        result_schema=oar_result_schema,
         deadline=deadline,
         launch_guard=launch_guard_cb,
         check_running=check_running_cb,
-        store_session=store_session,
-        finish_result=finish_result,
-        discard_session=discard_session,
         oar_client=oar_client or default_oar_client(),
         runtime_id=oar_runtime_id,
-        scripted_turns=oar_scripted_turns,
-        child_observer=child_observer,
-        invocation_id=invocation_id,
         goal_admission=goal_admission,
-        on_usage_observed=on_usage_observed,
-        finalize_request=finalize_for_dispatch if finalize_request is not None else None,
-        input_text=initial_prompt if finalize_request is None else None,
         verify_oar_binary=oar_client is None,
         verify_opened_profile=launch.verify_opened if oar_runtime_id == "codex" else None,
     )
+
+    def invoke(source: Mapping[str, Any], **options: Any) -> dict[str, Any]:
+        # No counter from one reply means no measured total for the attempt.
+        observed.append({})
+        return dispatch(source, on_usage_observed=observed[-1].update if on_usage_observed else None, **options)
+
+    try:
+        return invoke(
+            request,
+            session_id=session_id,
+            mcp_server=mcp_server,
+            write_directory=write_directory,
+            write_context=write_context,
+            result_schema=oar_result_schema,
+            store_session=store_session,
+            finish_result=finish_result,
+            discard_session=discard_session,
+            scripted_turns=oar_scripted_turns,
+            child_observer=child_observer,
+            invocation_id=invocation_id,
+            finalize_request=finalize_for_dispatch if finalize_request is not None else None,
+            input_text=initial_prompt if finalize_request is None else None,
+        )
+    finally:
+        observe_codex_attempt(observed, on_usage_observed)

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Callable, Mapping
+from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
@@ -26,7 +27,7 @@ from .session_recovery import (
     SessionBindingResolver,
     assess_failed_turn_retry_request,
 )
-from .transaction import TRANSACTION_PHASES
+from .transaction import HOST_PROGRESS_OBSERVATION_JSON_MAX_CHARS, LOOPX_TURN_RESULT_SCHEMA_VERSION, TRANSACTION_PHASES
 from .turn_journal_runtime import interpret_turn_journal_projection
 
 
@@ -359,6 +360,47 @@ def _redact_remediation_detail(raw: object, *, limit: int = 240) -> str:
     if classify_private_text(text, categories=TEXT_OWNER_CATEGORIES, include_path_gaps=True):
         return "private diagnostic omitted"
     return compact_text(text, limit=limit)
+
+
+def supplement_missing_gap(
+    result: dict[str, Any], *, turn_key: str, todo_id: str, native_id: str,
+    invoke: Callable[..., dict[str, Any]], guard: Callable[[], AbstractContextManager[None]],
+) -> dict[str, Any]:
+    """One observation-only readback in the original thread before outer validation."""
+    if (not todo_id or result.get("turn_key") != turn_key
+            or result.get("schema_version") != LOOPX_TURN_RESULT_SCHEMA_VERSION
+            or result.get("result_kind") != "validated_progress"
+            or result.get("completed_phases") != list(TRANSACTION_PHASES[:2])
+            or result.get("delivery_outcome") != "outcome_gap"
+            or result.get("progress_observation_json", "") != ""
+            or not result.get("validation_evidence")):
+        return result
+
+    from ..quota.execution_prompt_rules import PROGRESS_OBSERVATION_RULE
+
+    fields = {
+        "turn_key": {"type": "string", "enum": [turn_key]},
+        "progress_observation_json": {"type": "string", "maxLength": HOST_PROGRESS_OBSERVATION_JSON_MAX_CHARS},
+    }
+    prompt = (
+        "Your last outcome_gap lacks its blocked observation. Return only turn_key and "
+        "progress_observation_json from evidence already verified in this thread. No tools, further work "
+        "or changes. Leave the field empty if the blocker or its evidence is unknown. "
+        + PROGRESS_OBSERVATION_RULE + "\n"
+        + json.dumps({"turn_key": turn_key, "work_item_id": todo_id}, separators=(",", ":"))
+    )
+    answer = invoke(
+        {"turn_key": turn_key}, input_text=prompt, session_id=native_id, sandbox="read-only", launch_guard=guard,
+        mcp_server=None, write_directory=None, write_context={},
+        result_schema={"type": "object", "additionalProperties": False, "required": list(fields), "properties": fields},
+        store_session=lambda observed: observed, discard_session=lambda: None,
+        finish_result=lambda value, _: value,
+    )
+    # Never accept a revised outcome, work claim, task, or settlement from this reply.
+    with guard():
+        if set(answer) != set(fields) or answer.get("turn_key") != turn_key:
+            return result
+        return {**result, "progress_observation_json": answer["progress_observation_json"]}
 
 
 def host_result_contract_retry_remediation(
