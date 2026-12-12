@@ -126,7 +126,7 @@ def heartbeat_host_failure(wake: Path, receipt: dict) -> dict:
     A missing/truncated exchange or a harness/session error stays unknown; the
     shell supervisor must not replay it as a transient provider failure.
     """
-    from loopx.control_plane.turn_driver.codex_cli import CodexFailureObservation
+    from loopx.hosts.codex_exec import CodexFailureObservation
     from loopx.control_plane.turn_driver.host_failure import build_host_failure_record
     from loopx.control_plane.turn_driver.host_process_transport import HostOutputLines
 
@@ -661,48 +661,33 @@ def _plan_sandbox_args(env: dict[str, str], execution: Execution, stage: str) ->
 
 
 def native_command(env, execution, stage, wake, session_wake, *, native_hook_args=()):
-    if session_wake is None:
-        # Preserve the baseline/Goal-planning entrypoint and its transport inputs.
-        checklist_sandbox_args: list[str] = []
+    from loopx.hosts.codex_exec import codex_exec_command
+
+    # A native baseline uses its staged Codex home. A managed wake carries
+    # explicit model and context settings even on its first, unbound call.
+    managed = session_wake is not None
+    extra: list[str] = []
+    if managed and execution.context_delivery != "off":
+        extra.extend(json.loads(env.get("LOOPX_CODEX_CONTEXT_TRUST_ARGS", "[]")))
+        if env.get("LOOPX_CONTEXT_DELIVERY") == "off":
+            extra.extend(["-c", 'shell_environment_policy.set.LOOPX_CONTEXT_DELIVERY="off"'])
+    if stage == "plan":
+        extra.extend(["-c", "features.goals=false", *_plan_sandbox_args(env, execution, stage)])
+    if not managed:
         if execution.official_stop_hook_mode == "todo_checklist" and execution.sandbox == "workspace-write":
             from benchmark.runtime.native_hooks import baseline_todo_path
 
             checklist_dir = str(baseline_todo_path(Path(env["LOOPX_CODEX_HOME"])).parent.resolve())
-            checklist_sandbox_args = [
-                "-c",
-                f"sandbox_workspace_write.writable_roots={json.dumps([checklist_dir])}",
-            ]
-        return [
-            env["CODEX_BIN"], "exec", "--json", "--skip-git-repo-check",
-            "--sandbox", execution.sandbox, "--cd", env["LOOPX_PROJECT"],
-            *(["-c", "features.goals=false", *_plan_sandbox_args(env, execution, stage),
-               "--output-schema", str(wake / "planning-schema.json"),
-               "--output-last-message", str(wake / "planning-result.json")] if stage == "plan" else []),
-            *checklist_sandbox_args,
-            *native_hook_args,
-            "-",
-        ]
-    from loopx.control_plane.turn_driver.codex_cli import _codex_command
-
-    command = _codex_command(
+            extra.extend(["-c", f"sandbox_workspace_write.writable_roots={json.dumps([checklist_dir])}"])
+        extra.extend(native_hook_args)
+    return codex_exec_command(
         codex_bin=env["CODEX_BIN"], project=Path(env["LOOPX_PROJECT"]),
         schema_path=wake / "planning-schema.json" if stage == "plan" else None,
         output_path=wake / "planning-result.json" if stage == "plan" else None,
-        sandbox=execution.sandbox, model=env["MODEL_NAME"],
-        reasoning_effort=env["REASONING_EFFORT"],
-        session_id=session_wake.session_id if session_wake else None,
-        mcp_server=None,
-        mcp_turn_environment={},
+        sandbox=execution.sandbox, model=env["MODEL_NAME"] if managed else None,
+        reasoning_effort=env["REASONING_EFFORT"] if managed else None,
+        session_id=session_wake.session_id if managed else None, extra_arguments=extra,
     )
-    if execution.context_delivery != "off":
-        command[-1:-1] = json.loads(env.get("LOOPX_CODEX_CONTEXT_TRUST_ARGS", "[]"))
-        if env.get("LOOPX_CONTEXT_DELIVERY") == "off":
-            # Setup failure narrows this wake to full delivery, including the
-            # native shell whose frozen settings still record the requested on.
-            command[-1:-1] = ["-c", 'shell_environment_policy.set.LOOPX_CONTEXT_DELIVERY="off"']
-    if stage == "plan":
-        command[-1:-1] = ["-c", "features.goals=false", *_plan_sandbox_args(env, execution, stage)]
-    return command
 
 
 class _InertCheckpointWake:

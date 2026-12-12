@@ -250,7 +250,7 @@ def native_failed_turn(env: dict[str, str], session_id: str, *, failure_kind: st
     the exact returned error digest and a precise provider rollout cursor.
     This observation starts no Turn and supplies no checkpoint.
     """
-    from loopx.control_plane.turn_driver.codex_cli import _codex_error_info_category
+    from .codex_exec import codex_error_info_category
     from loopx.control_plane.turn_driver.host_failure import require_host_failure_kind
     from .codex_rollout_file import read_failed_turn_cursor
 
@@ -293,7 +293,7 @@ def native_failed_turn(env: dict[str, str], session_id: str, *, failure_kind: st
         error_digest = native_failure_error_digest(error) if returned_error_sha256 is not None else None
         error_projection = (native_failure_error_digest(error, cli_projection=True)
                             if returned_error_sha256 is not None else None)
-        category, structured = _codex_error_info_category(error.get('codexErrorInfo') if isinstance(error, dict) else None)
+        category, structured = codex_error_info_category(error.get('codexErrorInfo') if isinstance(error, dict) else None)
         start, end = tail.get("startedAt"), tail.get("completedAt")
         end_bound = process_stopped_at if cursor is not None else math.ceil(process_stopped_at)
         if (tail.get("status") != "failed"

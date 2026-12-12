@@ -722,15 +722,6 @@ function extractAcpHandshakeMetadata(records: readonly RawEvent[]): {
   return { configOptions, models, agentCapabilities };
 }
 
-/**
- * Upstream-pending shim: verify native sandbox readback on Codex resume/fork.
- *
- * Removal trigger: for ordinary `read_only` / `workspace_write` sessions, once
- * `@botiverse/oar` publishes `#1337` (per-session `options.env.OAR_CODEX_SANDBOX`)
- * to npm and `session_policy.ts` stops using `nativePermissions: "inherit"`,
- * OAR forwards `sandbox` directly on `thread/resume` and `thread/fork`; retain
- * readback confirmation only for `writeDirectory` custom profiles.
- */
 function canonicalizeBoundaryPath(baseDir: string, target: string): string {
   let cursor = path.resolve(baseDir, target);
   const tail: string[] = [];
@@ -759,8 +750,7 @@ function assertCodexResumePermissions(params: OpenOarSessionParams, session: Ses
   if (params.resume === undefined
     || params.permissionMode === "inherit"
     || params.permissionMode === "unrestricted_explicit") return;
-  // OAR preserves native rollout permissions on resume/fork ahead of CLI -c
-  // overrides. Admit only a native readback within the requested boundary.
+  // Check the effective sandbox before sending input, including after a read-only choice.
   const frames = session.records();
   let sandbox: Record<string, unknown> | null = null;
   for (const record of frames) {
@@ -774,7 +764,7 @@ function assertCodexResumePermissions(params: OpenOarSessionParams, session: Ses
       "oar_unsupported_session_option",
     );
   }
-  if (sandbox?.type === "readOnly") return;
+  if (sandbox?.type === "readOnly" && (params.permissionMode === "read_only" || params.writeDirectory)) return;
   if (params.permissionMode !== "read_only" && !params.writeDirectory && sandbox?.type === "workspaceWrite") {
     const allowed = [params.cwd, ...(params.additionalDirectories ?? [])].map((dir) =>
       canonicalizeBoundaryPath(params.cwd, dir),

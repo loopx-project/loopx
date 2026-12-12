@@ -28,7 +28,7 @@ from ..control_plane.turn_driver.decision_capture import LocalChatHostRunner
 from ..control_plane.turn_driver.quiet_turn_store import build_cli_quiet_turn_option
 from ..hosts.capabilities import builtin_native_session_file
 from ..usage_ping import capture_failure
-from .turn_cadence import uses_effect_bound_start_identity
+from .turn_cadence import managed_start_request_id, uses_effect_bound_start_identity
 from .turn_host_request import (
     build_codex_cli_host_runner,
     build_codex_role_host_runner,
@@ -416,7 +416,7 @@ def resolve_turn_execution_wiring(
         automation_id=args.automation_id,
         manual_reason=args.manual_interval_bypass_reason,
         on_admitted=on_managed_start_admitted,
-        request_id=settlement_identity.effect_id if uses_effect_bound_start_identity(
+        request_id=managed_start_request_id(args, settlement_identity.effect_id) if uses_effect_bound_start_identity(
             args.host,
             getattr(args, "host_adapter_request_schema", None),
             getattr(args, "validation_command_json", None),

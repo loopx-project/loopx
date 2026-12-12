@@ -1,9 +1,8 @@
 """One shared fresh Turn decision for every Turn subcommand that needs one.
 
 ``run-once`` and ``managed-step`` must agree on what "the current governing
-decision" means: read the same live status, apply the same controller advisory
-primary, and compose the same complete ``loopx_turn_envelope_v1`` source. Duplicating that chain
-would let the two drift, so both owners build through this module.
+decision" means. Both read the same live status, preserve Quota selection
+requirements and compose the same complete ``loopx_turn_envelope_v1`` source.
 
 The owner carries the inputs the decision was derived from as well, because a
 Turn that later spends quota or re-checks the scheduler must use the same live
@@ -52,13 +51,14 @@ from ..control_plane.scheduler.execution_context import (
 )
 from ..status import AUTONOMOUS_REPLAN_PERIODIC_LOOKBACK, collect_status
 from ..control_plane.effect_runtime import effect_runtime_request_scope, effect_runtime_result
-from ..control_plane.work_items.action_selection_contract import decision_selection_admission
+from ..control_plane.work_items.action_selection_contract import (
+    action_portfolio_requires_explicit_selection, decision_selection_admission,
+)
 from ..control_plane.work_items.autonomous_replan_obligation import replan_obligation_id_from_packet
 from ..control_plane.work_items.replan_settlement import project_replan_settlement_contract
 from ..turn_identity import normalize_turn_instance_id
 from .lark_inbox import build_lark_operator_inbox_urgency_projector
 from .quota_action_selection import read_quota_action_selection, require_matching_receipt_todo
-from .turn_selection import turn_controller_advisory_primary
 
 #: The route source every Turn owner attributes its decision to.
 TURN_DECISION_ROUTE_SOURCE = "loopx_turn_plan"
@@ -150,18 +150,23 @@ def _attach_work_lane_settlement(
 
 
 class TurnChoiceRequired(ValueError):
-    """The original quota guard is awaiting the agent's explicit choice."""
+    """Expose an open choice without binding the suggestion or spending."""
 
     code = "action_selection_required"
 
-    def __init__(self, decision: Mapping[str, Any]) -> None:
+    def __init__(self, decision: Mapping[str, Any], turn_instance_id: str | None) -> None:
+        self.decision = decision
         self.payload: dict[str, Any] = {"selection_required": True}
+        if turn_instance_id:
+            self.payload["turn_instance_id"] = turn_instance_id
         portfolio = decision.get("action_portfolio")
         if isinstance(portfolio, Mapping):
+            if (portfolio.get("schema_version") != "quota_action_portfolio_v2"
+                    or not action_portfolio_requires_explicit_selection(decision)):
+                raise ValueError("Turn selection requires a current explicit-choice portfolio")
             self.payload["action_portfolio"] = dict(portfolio)
         super().__init__(
-            "The quota guard left this Turn open for agent selection. "
-            "Retry with the same --turn-instance-id and an eligible --todo-id."
+            "Choose any currently eligible Todo. Retry with --todo-id and keep the same Turn identity."
         )
 
 
@@ -325,43 +330,6 @@ def _attach_request_settlement(decision: dict[str, Any], *, registry_path: Path,
     return decision
 
 
-def _select_turn_todo(
-    build_turn_decision: Callable[..., dict[str, Any]], todo_id: str, *,
-    status_payload: Mapping[str, Any], advisory: dict[str, Any] | None = None,
-) -> dict[str, Any]:
-    """Bind only work admitted by the same decision as quota should-run --todo-id."""
-    decision = build_turn_decision(requested_action_todo_id=todo_id)
-    selected = decision.get("selected_todo")
-    if (not isinstance(selected, dict) or selected.get("todo_id") != todo_id
-            or not decision_selection_admission(decision, requested_todo_id=todo_id).admitted):
-        summary = status_payload.get("contract_summary")
-        raise TurnTodoSelectionError(effect_runtime_result("turn.selection.rejection", {
-            "requested_todo_id": todo_id, "decision": decision,
-            "contract_error_count": summary.get("errors") if isinstance(summary, Mapping) else None,
-        }))
-    if advisory is not None:
-        decision["action_portfolio"] = advisory
-    selected["selected_by"] = "turn_controller_advisory_primary" if advisory is not None else "turn_explicit_todo"
-    return decision
-
-
-def apply_controller_advisory_primary(
-    build_turn_decision: Callable[..., dict[str, Any]], *,
-    status_payload: Mapping[str, Any] | None = None, agent_selection_required: bool = False,
-) -> dict[str, Any]:
-    """Keep a caller's pending selection open. Only an unscoped controller may default."""
-    with effect_runtime_request_scope():
-        decision = build_turn_decision()
-        controller_default = turn_controller_advisory_primary(decision)
-        if agent_selection_required and (controller_default or decision.get("normal_delivery_allowed") is True):
-            raise TurnChoiceRequired(decision)
-        if controller_default is None:
-            return decision
-        primary_todo_id, advisory_portfolio = controller_default
-        return _select_turn_todo(build_turn_decision, primary_todo_id,
-                                 status_payload=status_payload or {}, advisory=advisory_portfolio)
-
-
 @dataclass(frozen=True)
 class FreshTurnDecisionOwner:
     """The one owner of a fresh Turn decision and the inputs behind it.
@@ -380,22 +348,36 @@ class FreshTurnDecisionOwner:
     requested_todo_id: str | None = None
     request_subject: Mapping[str, Any] | None = None
     receipt_bound_todo_id: str | None = None
-    agent_selection_required: bool = False
+    turn_instance_id: str | None = None
+    pending_selection: bool = False
     retained_choice: bool = False
 
     def resolve(self) -> dict[str, Any]:
-        """Honor the original binding, explicit selection or controller choice."""
-
+        """Only the current Quota admission can turn a choice into work."""
         with effect_runtime_request_scope():
             if self.request_subject is not None or self.receipt_bound_todo_id is not None or self.retained_choice:
                 return self.build_turn_decision()
-            if self.requested_todo_id is not None:
-                return _select_turn_todo(self.build_turn_decision, self.requested_todo_id,
-                                         status_payload=self.status_payload)
-            return apply_controller_advisory_primary(
-                self.build_turn_decision, status_payload=self.status_payload,
-                agent_selection_required=self.agent_selection_required,
-            )
+            if self.requested_todo_id is None:
+                decision = self.build_turn_decision()
+                interaction = decision.get("interaction_contract") or {}
+                channel = interaction.get("cli_channel") or {}
+                if (channel.get("selection_required") is True
+                        or action_portfolio_requires_explicit_selection(decision)
+                        or (self.pending_selection and decision.get("normal_delivery_allowed") is True)):
+                    raise TurnChoiceRequired(decision, self.turn_instance_id)
+                return decision
+            todo_id = self.requested_todo_id
+            decision = self.build_turn_decision(requested_action_todo_id=todo_id)
+            selected = decision.get("selected_todo")
+            if (not isinstance(selected, dict) or selected.get("todo_id") != todo_id
+                    or not decision_selection_admission(decision, requested_todo_id=todo_id).admitted):
+                summary = self.status_payload.get("contract_summary")
+                raise TurnTodoSelectionError(effect_runtime_result("turn.selection.rejection", {
+                    "requested_todo_id": todo_id, "decision": decision,
+                    "contract_error_count": summary.get("errors") if isinstance(summary, Mapping) else None,
+                }))
+            selected["selected_by"] = "turn_explicit_todo"
+            return decision
 
 
 def build_fresh_turn_decision_owner(
@@ -472,7 +454,7 @@ def build_fresh_turn_decision_owner(
                 receipt_bound_replan_obligation_id=selection.receipt_bound_replan_obligation_id,
                 retained_action_selection_todo_id=selection.retained_todo_id_for_decision,
             ),
-            agent_selection_required=guard.get("selection_required") is True,
+            turn_instance_id=turn_instance_id, pending_selection=guard.get("selection_required") is True,
             retained_choice=selection.retained_todo_id_for_decision is not None,
             requested_todo_id=selection.requested_todo_id, request_subject=request_subject,
             receipt_bound_todo_id=selection.receipt_bound_todo_id,
@@ -711,7 +693,6 @@ def build_fresh_envelope_for_managed_step(
 __all__ = [
     "FreshTurnDecisionOwner",
     "TURN_DECISION_ROUTE_SOURCE",
-    "apply_controller_advisory_primary",
     "build_fresh_envelope_for_managed_step",
     "build_fresh_turn_decision_owner",
     "collect_turn_status_payload",

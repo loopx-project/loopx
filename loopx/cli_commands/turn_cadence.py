@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import argparse
 import time
 from collections.abc import Callable, Mapping
 from pathlib import Path
@@ -20,6 +21,12 @@ class ManagedCadenceStart(NamedTuple):
 
     admit: Callable[[Mapping[str, Any]], dict[str, Any]]
     confirm: Callable[[], None]
+
+
+def managed_start_request_id(args: argparse.Namespace, effect_id: str) -> str:
+    """A selection and its admitted delivery share one interval reservation."""
+    choice = getattr(args, "_agent_choice", None)
+    return choice.start_id if choice else effect_id
 
 
 def uses_effect_bound_start_identity(

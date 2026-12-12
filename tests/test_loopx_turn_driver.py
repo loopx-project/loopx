@@ -1218,7 +1218,8 @@ def test_default_agent_session_reuses_planning_across_completed_todos(tmp_path, 
             "--execute"]
     results = []
     for number in range(2):
-        instance = ["--turn-instance-id", f"completion-{number}"]
+        # A session follows the agent even when it starts with the non-primary Todo.
+        instance = ["--turn-instance-id", f"completion-{number}", "--todo-id", f"todo_fixture000{2-number}"]
         output = io.StringIO()
         with contextlib.redirect_stdout(output):
             code = cli_main([*cli_route, "turn", "plan", *host_selection, *instance,
@@ -1737,7 +1738,110 @@ def test_turn_cli_projects_explicit_fresh_iteration_context(
     }
 
 
-def test_turn_cli_binds_advisory_primary_without_hiding_portfolio(
+@pytest.mark.parametrize("case", ["direct", "prior_quota", "stale", "invalid", "cadence", "claim", "read-only", "danger-full-access"])
+def test_unattended_turn_rechecks_agent_choice_before_executing_in_the_same_session(tmp_path, monkeypatch, case):
+    import shlex
+
+    from loopx.control_plane.turn_driver import codex_cli
+    from loopx.todos import complete_goal_todo
+    from tests.test_loopx_turn_codex_cli import _fake_codex
+
+    chosen = "todo_missing" if case == "invalid" else "todo_fixture0002"
+    claim = "" if case == "claim" else "claimed_by=codex-fixture"
+    project, runtime, registry = _write_live_fixture(tmp_path, extra_agent_todo_lines=(
+        "- [ ] [P1] Compare the second public fixture.",
+        "  <!-- loopx:todo todo_id=todo_fixture0002 status=open task_class=advancement_task "
+        f"action_kind=fixture {claim} priority=P1 -->",
+    ))
+    binary, log = _fake_codex(tmp_path)
+    home = tmp_path / "codex-home"
+    home.mkdir()
+    choice_log = tmp_path / "choice.json"
+    monkeypatch.setenv("CODEX_HOME", str(home))
+    monkeypatch.setenv("FAKE_CODEX_LOG", str(log))
+    monkeypatch.setenv("FAKE_CODEX_SELECTION_LOG", str(choice_log))
+    monkeypatch.setenv("FAKE_CODEX_SELECTION", json.dumps({"todo_id": chosen}))
+    args = ["--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
+            "turn", "run-once", "--goal-id", "loopx-turn-fixture", "--agent-id", "codex-fixture",
+            "--host", "codex-cli", "--project", str(project), "--turn-instance-id", "agent-selects",
+            "--codex-model", "fixture-model", "--codex-reasoning-effort", "high", "--codex-bin", str(binary),
+            "--no-global-sync", "--validation-command-json", json.dumps([sys.executable, "-c", "pass"]), "--execute"]
+
+    permission = case if case in {"read-only", "danger-full-access"} else "workspace-write"
+    if permission != "workspace-write":
+        args.extend(["--codex-sandbox", permission])
+
+    def invoke(command=None):
+        with contextlib.redirect_stdout(io.StringIO()) as output:
+            code = cli_main(args if command is None else [*args[:6], *command])
+        return code, json.loads(output.getvalue())
+
+    lineage = ["--goal-id", "loopx-turn-fixture", "--agent-id", "codex-fixture"]
+    if case == "prior_quota":
+        code, guard = invoke(["quota", "should-run", *lineage, "--runtime-profile", "generic_cli",
+                              "--context-delivery", "off", "--turn-instance-id", "agent-selects"])
+        assert code == 0 and guard["heartbeat_receipt"]["selection_required"], guard
+    if case == "cadence":
+        code, setup = invoke(["automation-cadence", *lineage, "--min-interval-minutes", "1440",
+                              "--expected-revision", "0", "--owner-reference", "fixture-owner", "--execute"])
+        assert code == 0, setup
+    if case == "stale":
+        choose = codex_cli.choose_codex_cli_todo
+
+        def finish_elsewhere(**kwargs):
+            answer = choose(**kwargs)
+            complete_goal_todo(
+                registry_path=registry, runtime_root_arg=str(runtime), goal_id=lineage[1],
+                todo_id=answer.todo_id, agent_id=lineage[3], evidence="Concurrent fixture completion.",
+            )
+            return answer
+
+        monkeypatch.setattr(codex_cli, "choose_codex_cli_todo", finish_elsewhere)
+
+    code, result = invoke()
+    assert choice_log.is_file(), result
+    observation = json.loads(choice_log.read_text())
+    scope = observation["scope"]
+    assert scope["turn_instance_id"] == "agent-selects"
+    assert scope["action_portfolio"]["primary"]["todo_id"] != chosen
+    assert scope["planning_horizon"]["agent_id"] == "codex-fixture"
+    queue = shlex.split(scope["candidate_discovery_command"])
+    for flag, value in [("--registry", str(registry.resolve())), ("--runtime-root", str(runtime.resolve())),
+                        ("--goal-id", lineage[1]), ("--agent-id", lineage[3])]:
+        assert queue[queue.index(flag) + 1] == value
+    assert "list" in queue and "should-run" not in queue
+    assert observation["sandbox"] == {
+        "read-only": "readOnly", "workspace-write": "workspaceWrite", "danger-full-access": "dangerFullAccess",
+    }[permission]
+    assert result["agent_selection"]["todo_id"] == chosen
+    calls = [json.loads(row) for row in log.read_text().splitlines()]
+    if case in {"invalid", "stale"}:
+        assert code and result["error_code"] == "turn_todo_selection_rejected", result
+        assert len(calls) == 1 and result["effects"]["quota_spent"] is False
+        assert not list((runtime / "goals/loopx-turn-fixture/turns").glob("*.json"))
+        return
+    assert code == 0 and result["status"] == "committed", result
+    assert len(calls) == 2 and "resume" in calls[-1] and observation["thread"] in calls[-1]
+    assert all(f'sandbox_mode="{permission}"' in argv for argv in calls)
+    journal = _turn_journal(runtime)
+    assert journal["receipt"]["lineage"]["todo_id"] == chosen
+    assert result["effects"]["quota_spent"] is True
+    _, duplicate = invoke()
+    assert duplicate.get("resume_turn_key") == result["resume_turn_key"], duplicate
+    index = args.index("--turn-instance-id")
+    args[index:index + 2] = ["--resume-turn-key", result["resume_turn_key"]]
+    code, replay = invoke()
+    assert code == 0 and replay["replayed"], replay
+    if case == "cadence":
+        args[index:index + 2] = ["--turn-instance-id", "too-soon"]
+        code, wait = invoke()
+        assert code and wait["status"] == "interval_wait", wait
+        assert wait["admission"]["next_eligible_at_ms"] > 0
+        assert not wait["effects"]["host_invoked"] and not wait["effects"]["quota_spent"]
+    assert len(log.read_text().splitlines()) == 2
+
+
+def test_turn_cli_keeps_quota_agent_choice_open_without_hiding_portfolio(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1763,22 +1867,19 @@ def test_turn_cli_binds_advisory_primary_without_hiding_portfolio(
         exit_code = _run_fixture_turn_plan(registry, runtime)
 
     payload = json.loads(output.getvalue())
-    assert exit_code == 0, payload
-    assert payload["route"]["kind"] == LoopXTurnRoute.READY_FOR_HOST.value
-    source = payload["work_contract"]
-    assert source["interaction_contract"]["agent_channel"]["delivery_allowed"] is True
-    assert source["selected_todo"]["selected_by"] == (
-        "turn_controller_advisory_primary"
-    )
-    portfolio = source["action_portfolio"]
+    assert exit_code == 1, payload
+    assert payload["error_code"] == "action_selection_required"
+    assert payload["selection_required"] is True
+    assert not any(payload["effects"].values())
+    assert "selected_todo" not in payload
+    portfolio = payload["action_portfolio"]
     assert portfolio["schema_version"] == "quota_action_portfolio_v2"
     assert portfolio["primary"]["todo_id"] == "todo_fixture0001"
     assert portfolio["selection_policy"]["requires_explicit_turn_binding"] is True
-    assert source["interaction_contract"]["cli_channel"].get("selection_required") is None
 
 
 @pytest.mark.parametrize("selection", ["todo_fixture0002", "todo_missing"])
-def test_turn_cli_explicit_todo_keeps_default_and_never_falls_back(tmp_path, selection):
+def test_turn_cli_explicit_todo_never_falls_back(tmp_path, selection):
     project, runtime, registry = _write_live_fixture(tmp_path, extra_agent_todo_lines=(
         "- [ ] [P2] Check the second public fixture.",
         "  <!-- loopx:todo todo_id=todo_fixture0002 status=open task_class=advancement_task "
@@ -1788,7 +1889,7 @@ def test_turn_cli_explicit_todo_keeps_default_and_never_falls_back(tmp_path, sel
     with contextlib.redirect_stdout(output):
         code = cli_main(["--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
                          "turn", "plan", "--goal-id", "loopx-turn-fixture", "--agent-id", "codex-fixture",
-                          *(["--todo-id", selection] if selection else [])])
+                          "--todo-id", selection])
     result = json.loads(output.getvalue())
     if selection == "todo_missing":
         assert code == 1
@@ -1796,8 +1897,8 @@ def test_turn_cli_explicit_todo_keeps_default_and_never_falls_back(tmp_path, sel
     else:
         assert code == 0, result
         selected = result["work_contract"]["selected_todo"]
-        assert selected["todo_id"] == (selection or "todo_fixture0001")
-        assert selected["selected_by"] == ("turn_explicit_todo" if selection else "turn_controller_advisory_primary")
+        assert selected["todo_id"] == selection
+        assert selected["selected_by"] == "turn_explicit_todo"
 
 
 @pytest.mark.parametrize("extra", [["--resume-turn-key", "sha256:fixture"]])
