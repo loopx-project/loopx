@@ -1220,7 +1220,9 @@ After a lock timeout before dispatch, the original window allows one retry
 after a minute if the same request still qualifies. A replan that reached
 the executor also needs a consistent, recoverable journal and independent
 evidence from the original Codex thread that no model turn started.
-Ambiguous or exhausted attempts stay visible as admission failures.
+A model login refused during queue preparation can be retried once after
+a fresh check only if the queue recorded no worker start, output or execution
+journal. Ambiguous or exhausted attempts stay visible as admission failures.
 
 交接前可在原生接口使用 `prepare_continuation` 预检接手会话。需要隔离写入且获得工作区
 修复许可时，LoopX 自动创建并复用该会话的独立工作树，随后重新检查。预检不启动任务，
@@ -1233,7 +1235,9 @@ Ambiguous or exhausted attempts stay visible as admission failures.
 
 同一 Goal 下的自动启动会错开。执行前抢锁超时，至少一分钟后重查原请求，仍符合
 条件才在原窗口补跑一次。已进入执行器的重规划，还须由原始日志确认可以恢复，并由
-Codex 原会话轨迹独立确认没有启动模型任务。证据不足或补跑失败时保留阻塞状态。
+Codex 原会话轨迹独立确认没有启动模型任务。排队准备阶段模型登录失败，只有在确认
+没有启动执行、产生输出或写入执行日志后，才能重新检查并补试一次。证据不足或补跑
+失败时保留阻塞状态。
 
 To allow an employee to respond to direct `@` mentions in one configured group,
 include its exact route key as `reply_route` when enabling continuation. The
