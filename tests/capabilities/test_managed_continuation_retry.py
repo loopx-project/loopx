@@ -65,9 +65,7 @@ def test_stagger_same_goal_until_start_and_leave_other_goals_alone(monkeypatch):
     service._request.side_effect = lambda sid, *_: {"actor": {"session_id": sid}}
     monkeypatch.setattr(steward_managed_mode, "ManagedSessionTurn", lambda _: service)
     monkeypatch.setattr(pump, "native_goal_periodic_report_config", lambda *_: {})
-    from loopx.capabilities.native_chat import steward_monitor
-    monkeypatch.setattr(steward_monitor, "StewardMonitor", lambda *_: Mock(todos=lambda _: []))
-    monkeypatch.setattr(continuation, "advance_idle_session", lambda _s, _m, actor: actor)
+    monkeypatch.setattr(continuation, "advance_idle_session", lambda _s, actor: actor)
     assert [t["session_id"] for t in pump.pump_managed_session_monitors(runtime)] == ["a", "c"]
     assert continuation.continuation_status(runtime, rows[1])["state"] == "checking"
     rows[0]["active_turn_id"] = "accepted"

@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import pytest
 
-from loopx.capabilities.native_chat.steward_monitor_pump import pump_managed_session_monitors
+from loopx.capabilities.native_chat.steward_monitor_pump import pump_managed_session_monitors, pump_steward_monitors
 from test_original_task_entry import (
     cart_host as cart_host,
     create_cart,
@@ -116,13 +118,13 @@ def test_real_idle_advance_chains_validated_progress_across_file_and_sqlite(
     choices = [ids["todo_ids"][-1], todo_id]
     dispatches = []
     if mode in ("retained", "independent", "new-wait", "manual"):
-        from loopx.capabilities.native_chat.steward_monitor import StewardMonitor
+        from loopx.capabilities.native_chat.steward_commands import native_agent_todos
         from loopx.capabilities.native_chat.steward_monitor_turns import advancement_turn_id
 
         actor = {"schema_version": "loopx_managed_session_actor_v0", "agent_id": "codex",
                  "goal_id": "cart-repair", "session_id": sid}
         retained_id = ids["todo_ids"][2]
-        row = next(t for t in StewardMonitor(controller).todos(actor) if t["todo_id"] == retained_id)
+        row = next(t for t in native_agent_todos(controller, actor) if t["todo_id"] == retained_id)
         prior = controller.store.accept_managed_turn(
             sid, client_turn_id="managed." + advancement_turn_id(row), message="Wait for inventory.",
             display_message="Wait for inventory.", origin="native_loopx", loopx_execution=True,
@@ -234,7 +236,12 @@ def test_real_idle_advance_chains_validated_progress_across_file_and_sqlite(
     assert first_native["effects"]["quota_spent"] is True
 
     # Turn 2: real advance_idle_session chains .progress.1 via loop_controller + bound native admission.
-    second, = pump_managed_session_monitors(controller)
+    # A failed optional binding read cannot prevent the host from advancing the employee.
+    def unavailable():
+        raise OSError("unavailable monitor bindings")
+
+    monkeypatch.setattr(controller.project_contexts, "conversation_bindings", SimpleNamespace(read=unavailable))
+    second, = pump_steward_monitors(controller)
     assert second["loopx_request"]["todo_id"] == expected_bound
     assert second["client_turn_id"] == f"{first['client_turn_id']}.progress.1"
     second_done = controller.wait_for_turn(session_id=sid, turn_id=second["turn_id"], timeout_sec=20)

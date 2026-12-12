@@ -18,9 +18,10 @@ from ...control_plane.turn_driver.loop_controller import (
 )
 from ...control_plane.work_items.action_selection_contract import action_portfolio_requires_explicit_selection
 from .managed_retry import Recover, recovery_probe, retry_candidate
-from .steward_commands import native_command, native_goal_source
+from .steward_commands import native_agent_todos, native_command, native_goal_source
 from .steward_monitor_turns import (
     ADVANCEMENT_ATTEMPT_SUFFIXES,
+    FOLLOWUP_TARGET_PREFIX,
     advancement_turn_id,
     resolve_advancement_attempt_id,
 )
@@ -174,7 +175,7 @@ def _is_runnable_advancement_row(
         and row.get("claimed_by") == agent
         and row.get("resume_ready") is not False
         and row.get("action_kind") != "generate_periodic_report"
-        and not str(row.get("target_key") or "").startswith("cadence_")
+        and not str(row.get("target_key") or "").startswith(("cadence_", FOLLOWUP_TARGET_PREFIX))
         and not _has_unsatisfied_dependency(row, todos_by_id)
     )
 
@@ -352,13 +353,13 @@ def _next_advancement(
 
 
 def current_advancement_choice(
-    store: Any, monitor: Any, actor: dict[str, Any], revisions: Mapping[str, object],
+    store: Any, controller: Any, actor: dict[str, Any], revisions: Mapping[str, object],
     todo_id: str, decision: Mapping[str, Any],
 ) -> bool:
     """A fresh Quota grant cannot revive an attempt retained by this conversation."""
     if todo_id not in revisions:
         return False
-    current = {row["todo_id"]: row for row in monitor.todos(actor)}
+    current = {row["todo_id"]: row for row in native_agent_todos(controller, actor)}
     row = current.get(todo_id)
     return bool(
         row and advancement_turn_id(row) == revisions[todo_id]
@@ -421,7 +422,7 @@ def check_continuation(service: Any, actor: dict[str, Any], routes: Sequence[str
     raise ValueError("workspace admission did not converge")
 
 
-def advance_idle_session(service: Any, monitor: Any, actor: dict[str, Any]) -> dict[str, Any] | None:
+def advance_idle_session(service: Any, actor: dict[str, Any]) -> dict[str, Any] | None:
     from ...extensions.lark.conversation_interaction import (
         authorized_continuation_reply_routes,
     )
@@ -488,7 +489,7 @@ def advance_idle_session(service: Any, monitor: Any, actor: dict[str, Any]) -> d
     # Filter out non-executable/blocked rows surfaced by quota's summary or
     # unsatisfied dependencies; explicit submission then verifies full quota
     # admission with turn identity before any model runs.
-    all_todos = list(monitor.todos(actor))
+    all_todos = native_agent_todos(service.controller, actor)
     todos_by_id = {
         str(row["todo_id"]): row
         for row in all_todos

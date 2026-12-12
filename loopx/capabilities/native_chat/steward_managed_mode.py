@@ -583,10 +583,10 @@ class ManagedSessionTurn:
             report["registered_watch"] = watch_source(matches[0], actor["agent_id"]) if len(matches) == 1 else None
         if request.get("work_kind") == "report":
             from .steward_reports import ManagedSessionReports
-            from .steward_monitor import StewardMonitor
+            from .steward_commands import native_agent_todos
             subscription, window = ManagedSessionReports(self.controller).current_window(actor["session_id"])
             report = {"report_subscription": subscription, "report_window": window,
-                "report_todo": next((row for row in StewardMonitor(self.controller).todos(actor)
+                "report_todo": next((row for row in native_agent_todos(self.controller, actor)
                     if row["todo_id"] == request.get("todo_id")), None)}
         if request.get("work_kind") == "scheduled_task":
             from .session_calendar_tasks import SessionCalendarTasks

@@ -42,18 +42,18 @@ def test_idle_employee_advances_independent_admitted_todo_when_selected_retained
         return default_guard
 
     monkeypatch.setattr(continuation, "native_command", fake_native_command)
-    service, monitor = Mock(), Mock()
+    service = Mock()
     service.controller.registry_path = None
     service.store.load_session.return_value = {"continue_goal": True, "continuation_reply_route": None}
-    monitor.todos.return_value = [primary, {**primary, "claimed_by": "peer", "todo_id": "foreign"},
-                                 {**primary, "task_class": "continuous_monitor"}, independent]
+    monkeypatch.setattr(continuation, "native_agent_todos", lambda *_: [primary, {**primary, "claimed_by": "peer", "todo_id": "foreign"},
+                                 {**primary, "task_class": "continuous_monitor"}, independent])
     recorded = {"managed." + advancement_turn_id(primary)}
     service.store.turn_for_client.side_effect = lambda sid, key: {} if key in recorded else None
     service.submit.return_value = ({"turn_id": "result"}, True)
     # Default guard still selects `first` (already attempted at its current revision),
     # so continuation advances independent `second` once without ever re-submitting `first`
     # or issuing an invalid `--dry-run --todo-id` guard call.
-    assert continuation.advance_idle_session(service, monitor, actor) == {"turn_id": "result"}
+    assert continuation.advance_idle_session(service, actor) == {"turn_id": "result"}
     assert callable(seen_projectors[0])
     assert len(seen_argvs) == 1
     key = advancement_turn_id(independent)
@@ -61,12 +61,12 @@ def test_idle_employee_advances_independent_admitted_todo_when_selected_retained
                                           todo_id="second", _automatic=True)
     # Once `second` also has a retained attempt at its current revision, neither Todo re-runs.
     recorded.add("managed." + key)
-    assert continuation.advance_idle_session(service, monitor, actor) is None
+    assert continuation.advance_idle_session(service, actor) is None
     assert service.submit.call_count == 1
     # Non-normal default guard action still blocks advancement.
     default_guard.update(effective_action="unsettled_host_turn_recovery")
     recorded.clear()
-    assert continuation.advance_idle_session(service, monitor, actor) is None
+    assert continuation.advance_idle_session(service, actor) is None
     assert service.submit.call_count == 1
 
 
@@ -89,14 +89,14 @@ def test_idle_employee_skips_blocked_or_dependent_fallback_todos(monkeypatch):
         }
 
     monkeypatch.setattr(continuation, "native_command", fake_native_command)
-    service, monitor = Mock(), Mock()
+    service = Mock()
     service.controller.registry_path = None
     service.store.load_session.return_value = {"continue_goal": True, "continuation_reply_route": None}
-    monitor.todos.return_value = [primary, summary_blocked, dep_blocked]
+    monkeypatch.setattr(continuation, "native_agent_todos", lambda *_: [primary, summary_blocked, dep_blocked])
     recorded = {"managed." + advancement_turn_id(primary)}
     service.store.turn_for_client.side_effect = lambda sid, key: {} if key in recorded else None
 
-    assert continuation.advance_idle_session(service, monitor, actor) is None
+    assert continuation.advance_idle_session(service, actor) is None
     service.submit.assert_not_called()
 
 
@@ -110,10 +110,10 @@ def test_replan_is_bound_to_its_original_obligation(monkeypatch):
     service.store.turn_for_client.return_value = None
     service.submit.return_value = ({"turn_id": "governance"}, True)
     actor = {"schema_version": "loopx_managed_session_actor_v0", "goal_id": "example", "agent_id": "employee", "session_id": "original"}
-    assert continuation.advance_idle_session(service, Mock(), actor) == {"turn_id": "governance"}
+    assert continuation.advance_idle_session(service, actor) == {"turn_id": "governance"}
     assert "todo_id" not in service.submit.call_args.kwargs
     service.store.turn_for_client.return_value = {"status": "completed"}
-    assert continuation.advance_idle_session(service, Mock(), actor) is None
+    assert continuation.advance_idle_session(service, actor) is None
     assert service.submit.call_count == 1
 
 
@@ -132,18 +132,18 @@ def test_reply_due_delivers_idle_mention_or_falls_back_when_already_delivered(mo
     deliveries = iter([{"turn_id": "mention-turn", "origin": "lark"}, None])
     monkeypatch.setattr(managed_inbox_steering, "deliver_idle_mention", lambda service, act, route: next(deliveries))
 
-    service, monitor = Mock(), Mock()
+    service = Mock()
     service.controller.registry_path = None
     service.store.load_session.return_value = {"continue_goal": True, "continuation_reply_route": "group_a"}
     service.store.turn_for_client.return_value = None
-    monitor.todos.return_value = [todo]
+    monkeypatch.setattr(continuation, "native_agent_todos", lambda *_: [todo])
     service.submit.return_value = ({"turn_id": "goal-turn"}, True)
 
-    assert continuation.advance_idle_session(service, monitor, actor) == {"turn_id": "mention-turn", "origin": "lark"}
+    assert continuation.advance_idle_session(service, actor) == {"turn_id": "mention-turn", "origin": "lark"}
     service.submit.assert_not_called()
 
     # When every enrolled-route mention was already delivered once, fall back to Goal work.
-    assert continuation.advance_idle_session(service, monitor, actor) == {"turn_id": "goal-turn"}
+    assert continuation.advance_idle_session(service, actor) == {"turn_id": "goal-turn"}
     service.submit.assert_called_once_with(
         "original",
         agent_id="worker",
@@ -287,14 +287,14 @@ def test_real_quota_advances_independent_todo_when_selected_todo_retained(
 
     # Real unmocked `quota should-run --dry-run` selects Todo #1 (retained), skips
     # blocked Todo #3 and future-deferred Todo #4, and submits independent Todo #2 exactly once!
-    first_result = continuation.advance_idle_session(service, monitor, employee_actor)
+    first_result = continuation.advance_idle_session(service, employee_actor)
     assert first_result is not None
     assert [row["todo_id"] for row in submitted] == [todo2_id]
     assert submitted[0]["operation_id"] == advancement_turn_id(todos_by_id[todo2_id])
 
     # Next idle tick: both Todo #1 and Todo #2 have retained attempts and Todo #3/#4 remain
     # blocked/deferred -> returns None with zero extra submits.
-    second_result = continuation.advance_idle_session(service, monitor, employee_actor)
+    second_result = continuation.advance_idle_session(service, employee_actor)
     assert second_result is None
     assert len(submitted) == 1
 
@@ -950,6 +950,8 @@ def test_managed_continuation_delegates_validated_progress_chain_to_loop_control
     # Running turn in chain fails closed without launching a duplicate.
     turns[native_steward_client_id(actor, f"{base}.progress.2")] = {"status": "running"}
     assert continuation._resolve_managed_advancement_operation_id(store, actor, todo, max_turns=3) is None
+
+
 def test_advance_idle_session_passes_cleared_reply_routes_to_bound_continuation_after_inbox_fallthrough(
     monkeypatch,
 ):
@@ -1017,10 +1019,7 @@ def test_advance_idle_session_passes_cleared_reply_routes_to_bound_continuation_
             return {"turn_id": "turn-progress-1"}, True
 
     rows = [todo]
-
-    class _Monitor:
-        def todos(self, _actor):
-            return rows
+    monkeypatch.setattr(mod, "native_agent_todos", lambda *_: rows)
 
     guard_routes_seen: list[tuple[str, ...]] = []
 
@@ -1056,7 +1055,7 @@ def test_advance_idle_session_passes_cleared_reply_routes_to_bound_continuation_
         lambda **kwargs: 1 if (kwargs.get("quota_decision") or {}).get("effective_action") == "normal_run" else None,
     )
 
-    accepted = mod.advance_idle_session(_Service(), _Monitor(), actor)
+    accepted = mod.advance_idle_session(_Service(), actor)
     assert accepted == {"turn_id": "turn-progress-1"}
     assert guard_routes_seen == [("route-a",), ()]
     assert bound_routes_seen == [()]
@@ -1070,7 +1069,7 @@ def test_advance_idle_session_passes_cleared_reply_routes_to_bound_continuation_
     guard_routes_seen.clear()
     bound_routes_seen.clear()
     submitted.clear()
-    accepted = mod.advance_idle_session(_Service(), _Monitor(), actor)
+    accepted = mod.advance_idle_session(_Service(), actor)
     assert accepted == {"turn_id": "turn-progress-1"}
     assert guard_routes_seen == [("route-a",), ()]
     assert bound_routes_seen == [()]

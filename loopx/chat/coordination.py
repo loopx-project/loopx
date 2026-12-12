@@ -29,7 +29,9 @@ PROJECT_COORDINATION_GUIDANCE = (
     "Find responsible members with loopx_context_read view=agents; registration does not prove execution readiness. "
     "Use the supplied context_delegation catalog for an explicitly requested handoff "
     "to an exact registered member, preserving the objective, corrections, constraints "
-    "and required return. The member independently assesses, investigates and plans. "
+    "and required return. For multiple recipients use one context_handoff array "
+    "with a separate brief for each selected member of this Goal. Track each receipt "
+    "and return independently. Each member assesses, investigates and plans. "
     "A project coordinator remains responsible for substantive work, dependent "
     "artifacts and synthesis, and may coordinate peers through the same scoped tools. "
     "Do not route routine project collaboration through the global steward. "
@@ -554,7 +556,7 @@ def prepare_turn_context(controller: Any, adapter: ChatRuntimeAdapter,
             context=context, registry_path=controller.registry_path,
             runtime_root=runtime_root,
             owner_scope=scope["private_conversation"],
-            channel_id=session.get("channel_id"),
+            channel_id=session.get("channel_id"), session_id=session_id, source_store=controller.store,
             scope_valid=scope_valid,
             discovery_scope=(
                 (lambda: None) if scope["kind"] == "owner_portfolio" else

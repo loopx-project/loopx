@@ -7,12 +7,13 @@ from __future__ import annotations
 
 import argparse
 import re
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from datetime import timedelta, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol
 
 from ...agent_registry import load_goal_from_registry
+from ...control_plane.todos.list_readback import list_goal_todos
 from .steward_triage import (
     StewardFastPathError,
     build_portfolio_triage_projection,
@@ -97,6 +98,29 @@ def native_goal_source(controller: _GoalSourceController, goal_id: str) -> tuple
         runtime_root_override=goal_runtime_root_override(registry, controller.coordination_runtime_root),
     )
     return Path(route["source_registry"]), Path(route["source_runtime_root"])
+
+
+def native_agent_todos(
+    controller: _GoalSourceController, actor: Mapping[str, object],
+) -> list[dict[str, object]]:
+    """Read the agent's existing Todo view from its declared Goal source."""
+    goal_id = str(actor["goal_id"])
+    registry_path, root = native_goal_source(controller, goal_id)
+    result = list_goal_todos(
+        registry_path=registry_path,
+        runtime_root_arg=str(root),
+        goal_id=goal_id,
+        agent_id=str(actor["agent_id"]),
+        role="agent",
+    )
+    raw_todos = result["todos"]
+    if not isinstance(raw_todos, Sequence) or isinstance(raw_todos, (str, bytes)):
+        raise TypeError("todos payload must be a sequence")
+    return [
+        {str(k): v for k, v in row.items()}
+        for row in raw_todos
+        if isinstance(row, Mapping)
+    ]
 
 
 def native_goal_periodic_report_config(controller: _GoalSourceController, goal_id: str) -> Mapping[str, object]:

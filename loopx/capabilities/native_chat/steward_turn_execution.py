@@ -600,6 +600,7 @@ def execute_steward_turn(
             managed_turn_active=managed_turn is not None and not undeclared_task,
             steward_advancement=steward_advancement,
             report_context=report_context,
+            steward_actions_state=steward_actions_state,
             deliver_model_input=deliver_model_input,
             remote_only_sandbox=remote_only_ma,
         )
@@ -917,7 +918,7 @@ def execute_steward_turn(
             task_selector = NativeTaskSelector(
                 select_task, tuple(sorted(revisions or {})),
                 (lambda tid, fresh: current_advancement_choice(
-                    host.store, steward_monitor_for(host.controller), dict(actor), revisions, tid, fresh,
+                    host.store, host.controller, dict(actor), revisions, tid, fresh,
                 )) if revisions is not None else None,
             )
 

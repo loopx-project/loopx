@@ -687,17 +687,28 @@ def test_handoff_scope_is_independent_of_page_size_and_stale_projection_annotati
     assert small[rid]["remaining_work"] == remaining
     report(root, "research", "worker", rid, "conclusion", "Final result.", update_id="verified")
     assert drain(root, registry, store, None) == 1
-    query = tracking.query
+    # Inject stale fields at the audience-checked input to the single receipt
+    # join. query() now returns the finished projection, not an intermediate one.
+    verify = tracking._verify_goal_group
+    read = tracking.read_inbox_transaction
+    annotated, snapshots = [], []
 
     def stale_annotation(*args, **kwargs):
-        packet = query(*args, **kwargs)
-        for row in packet["rows"]:
+        checked, unreadable = verify(*args, **kwargs)
+        for _, row in checked:
             if row["request_id"] == rid:
                 row.update({key: small[rid][key] for key in ("inbox_state", "agenda", "remaining_work")})
-        return packet
+                annotated.append(rid)
+        return checked, unreadable
 
-    monkeypatch.setattr(tracking, "query", stale_annotation)
+    def observe_snapshot(root, request):
+        snapshots.append([row["request_id"] for row in request["rows"]])
+        return read(root, request)
+
+    monkeypatch.setattr(tracking, "_verify_goal_group", stale_annotation)
+    monkeypatch.setattr(tracking, "read_inbox_transaction", observe_snapshot)
     final = tool.read(TOOL_NAME, {"view": "handoffs", "request_id": rid})["rows"][0]
+    assert annotated == [rid] and snapshots == [[rid]]
     assert final["inbox_state"] == "settled" and final["agenda"] is None
     assert "remaining_work" not in final
 
