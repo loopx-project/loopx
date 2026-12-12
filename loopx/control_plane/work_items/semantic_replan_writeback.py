@@ -27,6 +27,7 @@ from ..todos.quota_summary import (
     select_quota_todo_summaries_with_terminal,
 )
 from ..todos.succession_warning import todo_succession_gap_items
+from ..todos.todo_semantics import todo_scoped_runnable_advancement_count
 from .autonomous_replan_ack import (
     drop_unowned_recorded_replan_acks,
     historical_ack_candidates_with_writeback_order,
@@ -183,25 +184,6 @@ def _obligation_has_periodic_trigger(obligation: Mapping[str, Any] | None) -> bo
         isinstance(trigger, Mapping)
         and str(trigger.get("kind") or "").strip() in {"periodic_review_due", "periodic_review"}
         for trigger in triggers
-    )
-
-
-def _open_runnable_advancement_count(
-    agent_todos: Mapping[str, Any] | None, agent_todo_source_items: list[dict[str, Any]],
-    *, agent_id: str, authoritative_empty_known: bool = False,
-) -> int | None:
-    if int((agent_todos or {}).get("total_count") or 0) == 0 and not agent_todo_source_items:
-        return 0 if authoritative_empty_known else None
-    return sum(
-        1 for item in agent_todo_source_items
-        if isinstance(item, Mapping) and item.get("done") is not True
-        and str(item.get("status") or "open").strip().lower() == "open"
-        and str(item.get("archive_state") or "active").strip().lower() != "archived"
-        and agent_scope_item_matches_agent_or_unclaimed(item, agent_id=agent_id)
-        and str(item.get("task_class") or "").strip().lower() != "continuous_monitor"
-        and str(item.get("action_kind") or "").strip().lower() != "monitor"
-        and item.get("watch_only") not in (True, "true", "True")
-        and not (item.get("resume_when") and item.get("resume_ready") is not True)
     )
 
 
@@ -599,13 +581,8 @@ def qualify_replan_writeback(
         agent_vision=agent_vision,
         history_runs=newest_first_runs,
         recovering_writeback_path=recovering_writeback_path,
-        open_runnable_advancement_count=_open_runnable_advancement_count(
-            agent_todos,
-            agent_todo_source_items,
-            agent_id=safe_agent_id,
-            authoritative_empty_known=(
-                todo_fields is not None or "## Agent Todo" in str(state_text or "")
-            ),
+        open_runnable_advancement_count=todo_scoped_runnable_advancement_count(
+            agent_todos, agent_id=safe_agent_id,
         ),
     )
     qualify_todo_stride_meta_goal_writeback(

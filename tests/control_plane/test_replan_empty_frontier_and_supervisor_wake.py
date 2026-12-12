@@ -80,6 +80,15 @@ def test_watch_only_empty_advancement_frontier_rejects_prose_only_replan() -> No
     assert rejected["accepted"] is False
     assert rejected["reason_code"] == "replan_empty_frontier_requires_actionable_transition"
 
+    for delta in ("retain:todo_watch_only", "resume:todo_watch_only", "create:todo_missing"):
+        _, claimed = qualify_replan_writeback(
+            newest_first_runs=runs, state_text=watch_only_state,
+            agent_id=SUPERVISOR_ID, goal_id=GOAL_ID,
+            agent_vision={**vision_prose_only, "todo_delta": [delta]},
+        )
+        assert claimed is not None and not claimed["accepted"], (delta, claimed)
+        assert claimed["reason_code"] == "replan_empty_frontier_requires_actionable_transition"
+
     with_runnable_state = watch_only_state + f"""\
 - [ ] [P1] Deliver next bounded engineering slice.
   <!-- loopx:todo todo_id=todo_adv_1 status=open task_class=advancement_task action_kind=implement claimed_by={SUPERVISOR_ID} -->

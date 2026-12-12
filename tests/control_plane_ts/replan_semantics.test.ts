@@ -1439,8 +1439,13 @@ test("empty runnable advancement frontier rejects prose-only fresh_vision_path_o
     },
     open_runnable_advancement_count: 0,
   });
-  assert.equal(withTodoDelta.accepted, true);
-  assert.deepEqual(withTodoDelta.satisfying_outcomes, ["fresh_vision_path_outcome"]);
+  // Declaring a creation cannot override a verified empty frontier.
+  assert.equal(withTodoDelta.accepted, false);
+  assert.deepEqual(withTodoDelta.satisfying_outcomes, []);
+  const unknown = projectReplanSemantics({
+    operation: "qualify", obligation: periodicObligation, agent_vision: proseOnlyVision,
+  });
+  assert.deepEqual(unknown.satisfying_outcomes, ["fresh_vision_path_outcome"]);
 
   const withBlocker = projectReplanSemantics({
     operation: "qualify",

@@ -871,23 +871,13 @@ export function projectReplanSemantics(value: unknown): JsonObject {
   // can finish its original review, but cannot by itself establish its successor.
   const repeatsClosedStage = vision.state === "vision_closed" && triggerKinds(obligation).includes("vision_successor_required");
   const freshPath = !repeatsClosedStage && evidenceLinkedPath && FRESH_PATH_DISPOSITIONS.has(pathOutcome);
-  const openRunnableAdvancementCount = typeof request.open_runnable_advancement_count === "number"
-    && Number.isFinite(request.open_runnable_advancement_count)
-    ? Math.trunc(request.open_runnable_advancement_count)
-    : null;
-  const rawTodoDelta = Array.isArray(vision.todo_delta) ? vision.todo_delta : [];
-  const hasActionableTodoDelta = rawTodoDelta.some(item => {
-    const row = object(item);
-    const text = typeof item === "string"
-      ? item.trim()
-      : String(row.action ?? row.op ?? row.kind ?? row.text ?? "").trim();
-    return Boolean(text) && !/^retain(?::|\s|$)/i.test(text);
-  });
+  // Quota reports a complete lane count after canonical Todo transitions.
+  // A proposed delta cannot substitute for a runnable successor. Absent
+  // observations leave the frontier unknown and retain prior qualification.
   const obligationKinds = triggerKinds(obligation);
   const isVisionOnlyTrigger = obligationKinds.length > 0 && obligationKinds.every(kind => VISION_TRIGGERS.has(kind));
-  const emptyFrontierProseOnly = openRunnableAdvancementCount === 0
+  const emptyAdvancementFrontier = request.open_runnable_advancement_count === 0
     && freshPath
-    && !hasActionableTodoDelta
     && (!isVisionOnlyTrigger || pathOutcome !== "replan");
   const independentStride = strideDecision?.schema_version === STRIDE_DECISION_SCHEMA;
   const missingStride = (freshPath || requiredStrideReview) &&
@@ -929,13 +919,13 @@ export function projectReplanSemantics(value: unknown): JsonObject {
   if (freshPath && !missingStride && !staleStride && !reviewMismatch && !outcomes.includes("fresh_vision_path_outcome")) {
     outcomes.push("fresh_vision_path_outcome");
   }
-  if (repeatsClosedStage || emptyFrontierProseOnly || staleStride || missingStride || reviewMismatch) {
+  if (repeatsClosedStage || emptyAdvancementFrontier || staleStride || missingStride || reviewMismatch) {
     outcomes = outcomes.filter(outcome => outcome !== "fresh_vision_path_outcome");
   }
   const satisfying = inconsistentTerminal || ((requiredStrideReview || hasMetaGoal) && (missingStride || missingStridePath || staleStride || reviewMismatch))
     || (selectedComparison && (staleStride || reviewMismatch))
     ? [] : outcomes.filter(outcome => required.includes(outcome as SemanticOutcome));
-  const emptyFrontierRefused = emptyFrontierProseOnly && !satisfying.length && !inconsistentTerminal;
+  const emptyFrontierRefused = emptyAdvancementFrontier && !satisfying.length && !inconsistentTerminal;
   const replayRefused = (replayed || knownBlocker) && !satisfying.length && !inconsistentTerminal;
   const identityRefused = identityWithoutEvidence && !satisfying.length && !inconsistentTerminal;
   return {
@@ -964,7 +954,7 @@ export function projectReplanSemantics(value: unknown): JsonObject {
       : staleStride ? "stride decision must reference the admitted replan obligation; reassess against its evidence"
       : reviewMismatch ? reviewMismatch
       : repeatsClosedStage ? "The previous stage is already closed. Establish the next bounded vision or record an evidenced lane disposition."
-      : emptyFrontierRefused ? "fresh_vision_path_outcome without an actionable Todo transition (empty or retain-only todo_delta) cannot close a replan on an empty runnable advancement frontier; create a concrete runnable successor Todo, record a new concrete blocker, or submit coverage-backed terminal stop."
+      : emptyFrontierRefused ? "The current agent has no runnable advancement Todo. Create a runnable successor, record a new concrete blocker, or verify terminal coverage before closing this replan."
       : inconsistentTerminal ? "coverage-backed no-follow-up requires agent_vision.state=no_followup and path_delta.outcome=stop"
       : replayRefused ? (knownBlocker
         ? "replan does not accept a blocker already recorded in its baseline, window or coverage ledger"
