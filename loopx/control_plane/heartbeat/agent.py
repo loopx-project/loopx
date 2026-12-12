@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import json
 import shlex
+from collections.abc import Mapping
 from typing import Any
 
 from ..agents.profile import AGENT_PROFILE_SCOPE_SUMMARY_MAX_CHARS
@@ -72,6 +74,37 @@ def agent_profile_prompt_projection(profile: dict[str, Any] | None) -> dict[str,
     return projection or None
 
 
+def heartbeat_caller_guidance(scopes: list[str], permission: str | None, material: str | None) -> dict[str, Any]:
+    return {key: value for key, value in (
+        ("agent_scopes", scopes), ("permission_rule", permission), ("material_queue_rule", material),
+    ) if value}
+
+
+def heartbeat_guidance_argument(guidance: dict[str, Any]) -> str:
+    # Values are strings or arrays of strings. Escape template delimiters in
+    # those values before a host binds its Turn or fills a selection placeholder.
+    escape = str.maketrans({"<": r"\u003c", ">": r"\u003e", "{": r"\u007b", "}": r"\u007d"})
+    fields = [json.dumps(key) + ":" + json.dumps(value, ensure_ascii=False, separators=(",", ":")).translate(escape)
+              for key, value in guidance.items()]
+    return "--heartbeat-guidance={" + ",".join(fields) + "}"
+
+
+def parse_heartbeat_guidance(raw: str) -> dict[str, Any]:
+    return normalize_heartbeat_guidance(json.loads(raw))
+
+
+def normalize_heartbeat_guidance(value: object) -> dict[str, Any]:
+    if not isinstance(value, Mapping) or value.keys() - {"agent_scopes", "permission_rule", "material_queue_rule"}:
+        raise ValueError("Expected a heartbeat guidance object containing only caller scopes and rules")
+    scopes = value.get("agent_scopes", [])
+    if not isinstance(scopes, list) or not all(isinstance(scope, str) for scope in scopes):
+        raise ValueError("agent_scopes must be an array of strings")
+    for field in ("permission_rule", "material_queue_rule"):
+        if field in value and not isinstance(value[field], str):
+            raise ValueError(f"{field} must be a string")
+    return heartbeat_caller_guidance(normalize_agent_scopes(scopes), value.get("permission_rule"), value.get("material_queue_rule"))
+
+
 def agent_prompt_command_args(*, agent_id: str | None, agent_scopes: list[str]) -> str:
     parts: list[str] = []
     if agent_id:
@@ -128,12 +161,13 @@ def render_peer_agent_scope_instruction(
     cli_bin: str,
     compact: bool = False,
     thin: bool = False,
+    scope_in_guard: bool = False,
 ) -> str:
     if not agent_id and not agent_scopes:
         return ""
     identity = agent_id or "<registered-agent-id>"
     scope_text = "; ".join(agent_scopes) if agent_scopes else "registered peer lane"
-    scope_text = scope_text.rstrip(".!?")
+    scope_text = "see --heartbeat-guidance below" if scope_in_guard and agent_scopes else scope_text.rstrip(".!?")
     claim_command = (
         f"{cli_bin} todo claim --goal-id {goal_id} --todo-id <todo_id> "
         f"--claimed-by {agent_id} --agent-id {agent_id}"

@@ -12,6 +12,7 @@ import { existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import type { EmittedEvent } from '../events.js';
 import { textOf, commandExists } from '../util.js';
+import { sanitizeSessionTitle } from '../session-title.js';
 import { JsonRpcPeer, RpcError } from './jsonrpc.js';
 import type {
   AgentAdapter,
@@ -1152,7 +1153,7 @@ export abstract class AcpAdapter implements AgentAdapter {
       for (let page = 0; page < 50; page++) {
         const res = await peer.request('session/list', cursor ? { cursor } : {});
         for (const s of res?.sessions ?? []) {
-          out.push({ id: String(s.sessionId), cwd: String(s.cwd ?? ''), title: String(s.title ?? ''), updatedAt: s.updatedAt ?? null });
+          out.push({ id: String(s.sessionId), cwd: String(s.cwd ?? ''), title: sanitizeSessionTitle(String(s.title ?? '')), updatedAt: s.updatedAt ?? null });
         }
         cursor = res?.nextCursor ?? undefined;
         if (!cursor) break;

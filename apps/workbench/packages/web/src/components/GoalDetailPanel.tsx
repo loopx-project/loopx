@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import type { Thread } from '../api';
+import type { Api, Thread } from '../api';
 import { t } from '../i18n';
 import type { GoalSection } from '../loopx/goal-navigation';
 import { goalStatusInfo, goalTodoProgress, isPlaceholderGoalText } from '../loopx/goal-summary';
@@ -15,6 +15,8 @@ export const GOAL_PANEL_DEFAULT_WIDTH = 448;
 
 export interface GoalDetailPanelProps {
   token: string | undefined;
+  surfaceApi?: Api;
+  hostId?: string | null;
   goalId: string;
   machineAvailable?: boolean;
   title: string;
@@ -43,6 +45,8 @@ export interface GoalDetailPanelProps {
  */
 export function GoalDetailPanel({
   token,
+  surfaceApi,
+  hostId = null,
   goalId,
   machineAvailable = true,
   title,
@@ -203,6 +207,8 @@ export function GoalDetailPanel({
               <GoalDetails
                 key={goalId}
                 token={token}
+                surfaceApi={surfaceApi}
+                hostId={hostId}
                 goalId={goalId}
                 machineAvailable={machineAvailable}
                 goal={goal}

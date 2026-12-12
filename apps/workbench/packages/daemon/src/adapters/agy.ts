@@ -20,6 +20,8 @@ import {
   findAgyConversationDbStore,
   findAgyTranscript,
   getAgySession,
+  hasAgyAppStore,
+  isAgyAppStoreDir,
   listAgySessions,
   readAgyHistory,
   stageAgySessionToCli,
@@ -401,6 +403,11 @@ export class AgyAdapter extends AcpAdapter {
     return commandExists(bin, this.env.PATH) || (windows && bin === 'agy' && commandExists('agy.exe', this.env.PATH));
   }
 
+  async externalAppAvailable(): Promise<boolean> {
+    if (this.cliCommand[0] !== 'agy') return false;
+    return hasAgyAppStore(this.env);
+  }
+
   protected readonly modeIds = { ask: ['default'], auto_edit: ['accept-edits'], full_access: ['auto'] };
   protected override resumeVia = 'session/resume' as const;
   protected override syncThinking = true;
@@ -605,7 +612,8 @@ export class AgyAdapter extends AcpAdapter {
     const safeId = agentSessionId && /^[a-z0-9_-]+$/i.test(agentSessionId) ? agentSessionId : null;
     if (!safeId) return { configDir: cliDir, sessionPath: null };
     const found = await findAgyTranscript(agyStoreDirs(this.env, cwd), safeId, false);
-    return { configDir: found?.storeDir ?? cliDir, sessionPath: found?.transcriptPath ?? null };
+    const origin = found ? (isAgyAppStoreDir(found.storeDir, this.env, cwd) ? 'app' as const : 'cli' as const) : null;
+    return { configDir: found?.storeDir ?? cliDir, sessionPath: found?.transcriptPath ?? null, origin };
   }
 
   /**

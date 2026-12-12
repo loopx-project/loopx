@@ -1,4 +1,6 @@
-import type { GoalBinding } from './loopx/launch';
+import type { GoalBinding, GoalPermission } from './loopx/launch';
+import { parseGoalDetail, type LoopxGoalDetail } from './loopx/goal-detail';
+import { LoopxStatusError } from './loopx/status';
 import type { PreviewNote, PreviewPick } from './preview-notes';
 import type { ContextReference } from './context-references';
 import type { LoopDiscoveryStatus } from './loopx/discovery';
@@ -22,6 +24,11 @@ export interface GeneralSettings {
 }
 
 import type { CoreActionKind, CoreActionRiskLevel } from './loopx/actions';
+import {
+  parseStitchLoop, parseStitchLoops, readGoalSurfaceAction,
+  type AllowedSurfaceActionId, type A2UISurfaceSpec, type GoalSurfaceActionResult, type GoalSurfaceEnvelope,
+  type GoalSurfaceProbeSnapshot, type GoalSurfaceStage, type StitchLoop, type StitchLoopCreateInput, type StitchLoopPatch,
+} from './a2ui/goal-surface';
 
 export type StewardLedgerPhase = 'running' | 'needs_user' | 'blocked' | 'idle_open' | 'done_recent';
 export type StewardGovernanceTier = 'goal' | 'supervised' | 'observed';
@@ -117,7 +124,7 @@ export interface StewardPromoteTaskInput {
   objective?: string;
   completion?: string;
   boundary?: string;
-  permission?: 'read_only' | 'workspace_auto';
+  permission?: GoalPermission;
   cwd?: string;
   agent?: string;
 }
@@ -347,7 +354,7 @@ export type StewardInlineCard =
   | {
       id: string;
       kind: 'supervision_alert';
-      alertKind: 'no_progress' | 'transient_exhausted' | 'permanent_error' | 'usage_limit';
+      alertKind: 'no_progress' | 'transient_exhausted' | 'permanent_error' | 'usage_limit' | 'auth_expired';
       threadId: string;
       threadTitle: string;
       turnId: string | null;
@@ -355,6 +362,9 @@ export type StewardInlineCard =
       detail: string | null;
       retryCount: number;
       detectedAt: string;
+      agentId?: string | null;
+      agentLabel?: string | null;
+      reloginMode?: 'wizard' | 'terminal' | null;
     }
   | {
       id: string;
@@ -426,7 +436,7 @@ export interface StewardSupervisionStatus {
   activeGrants: StewardSupervisionGrant[];
   activeAlerts: Array<{
     id: string;
-    alertKind: 'no_progress' | 'transient_exhausted' | 'permanent_error' | 'usage_limit';
+    alertKind: 'no_progress' | 'transient_exhausted' | 'permanent_error' | 'usage_limit' | 'auth_expired';
     threadId: string;
     threadTitle: string;
     turnId: string | null;
@@ -434,6 +444,9 @@ export interface StewardSupervisionStatus {
     detail: string | null;
     retryCount: number;
     detectedAt: string;
+    agentId?: string | null;
+    agentLabel?: string | null;
+    reloginMode?: 'wizard' | 'terminal' | null;
   }>;
   pendingQuestions: Array<{
     id: string;
@@ -687,6 +700,11 @@ export interface StewardSurfaceSnapshot {
   generatedAt: string;
   supervisionEnabled?: boolean;
   loopSupervisionPaused?: boolean;
+  loopSupervisionPausedReason?: string | null;
+  loopStandingSupervision?: {
+    armedAt: string;
+    source: 'top_bar' | 'chat_input';
+  } | null;
   counts: {
     needsYou: number;
     coreActions?: number;
@@ -1558,6 +1576,8 @@ export interface AgentInfo {
   /** The login this instance runs as, when it is a linked account (an email). */
   account?: string | null;
   available: boolean;
+  /** True when a companion desktop app is installed on this host even though the CLI binary is absent. */
+  externalApp?: boolean;
   unavailableReason?: string;
   /** How it can be signed in from the hub, when its adapter can start the CLI's login. */
   login?: 'terminal' | 'wizard';
@@ -1946,6 +1966,41 @@ export function getTabVoiceOwner(): string {
   return TAB_VOICE_OWNER;
 }
 
+const isRecord = (value: unknown): value is Record<string, unknown> => typeof value === 'object' && value !== null && !Array.isArray(value);
+
+/**
+ * The loop record a Stitch Loop answer carries under `loop`. Anything else is a failed read, not
+ * an empty loop.
+ */
+function answeredLoop(raw: unknown): StitchLoop {
+  if (isRecord(raw) && raw.ok === false) throw new ApiError('the hub refused the Stitch Loop request', raw, 502);
+  const loop = parseStitchLoop(isRecord(raw) ? raw.loop : raw);
+  if (!loop) throw new ApiError('the hub did not send a Stitch Loop', {}, 502);
+  return loop;
+}
+
+/** What one probe measured, from the `snapshot` a probe answer carries. */
+function answeredProbe(raw: unknown): GoalSurfaceProbeSnapshot {
+  if (isRecord(raw) && raw.ok === false) throw new ApiError('the hub refused the probe request', raw, 502);
+  const snapshot = isRecord(raw) && isRecord(raw.snapshot) ? raw.snapshot : null;
+  if (!snapshot) throw new ApiError('the hub did not say what the probe measured', {}, 502);
+  const value = snapshot.value;
+  const freshness = snapshot.freshness;
+  if ((value !== null && (typeof value !== 'number' || !Number.isFinite(value)))
+    || (freshness !== 'fresh' && freshness !== 'stale' && freshness !== 'unavailable')
+    || (value === null && freshness !== 'unavailable')) {
+    throw new ApiError('the hub sent an invalid probe reading', {}, 502);
+  }
+  return {
+    observedAt: typeof snapshot.observedAt === 'string' ? snapshot.observedAt : '',
+    value: freshness === 'unavailable' ? null : value,
+    freshness,
+    label: typeof snapshot.label === 'string' ? snapshot.label : '',
+    unit: typeof snapshot.unit === 'string' ? snapshot.unit : '',
+    ...(typeof snapshot.error === 'string' ? { error: snapshot.error } : {}),
+  };
+}
+
 /** The server pings every 15 seconds; a stream silent for this long is dead, not quiet. */
 const STREAM_IDLE_MS = 40_000;
 /** Back in the foreground, a stream that has said nothing for this long is reconnected at once. */
@@ -2186,8 +2241,15 @@ export class Api {
   stewardDismissFreeTextQuestion(threadId: string): Promise<{ threadId: string; dismissed: boolean }> {
     return this.request('POST', `/api/steward/supervision/questions/${encodeURIComponent(threadId)}/dismiss`, {});
   }
-  stewardDismissAlert(threadId: string): Promise<{ threadId: string; dismissed: boolean }> {
-    return this.request('POST', `/api/steward/supervision/alerts/${encodeURIComponent(threadId)}/dismiss`, {});
+  stewardDismissAlert(
+    threadId: string,
+    opts?: { resumeAuthFence?: boolean },
+  ): Promise<{ threadId: string; dismissed: boolean; resumedLoopScopeKey?: string | null }> {
+    return this.request(
+      'POST',
+      `/api/steward/supervision/alerts/${encodeURIComponent(threadId)}/dismiss`,
+      opts?.resumeAuthFence ? { resumeAuthFence: true } : {},
+    );
   }
   stewardDismissCoreAction(proposalId: string): Promise<{ proposalId: string; dismissed: boolean; dismissedAt: string }> {
     return this.request('POST', `/api/steward/core-actions/${encodeURIComponent(proposalId)}/dismiss`, {});
@@ -2247,7 +2309,14 @@ export class Api {
     parentThreadId?: string;
     enabled: boolean;
     reason?: string;
-  }): Promise<{ scopeKey: string; enabled: boolean; pausedReason: string | null; updatedAt: string }> {
+    source?: 'top_bar' | 'chat_input';
+  }): Promise<{
+    scopeKey: string;
+    enabled: boolean;
+    pausedReason: string | null;
+    standingIntent?: { armedAt: string; source: 'top_bar' | 'chat_input' } | null;
+    updatedAt: string;
+  }> {
     return this.request('POST', '/api/steward/supervision/loop', body);
   }
   exploreSources(): Promise<ExploreSource[]> { return this.request('GET', '/api/personal/explore/sources'); }
@@ -2386,6 +2455,87 @@ export class Api {
   /** Read-only: the static draft of a starter or candidate made concrete by the configured model, or unchanged. */
   goalDraft(input: GoalDraftInput, signal?: AbortSignal): Promise<GoalDraftResult> {
     return this.request('POST', '/api/loopx/goal-draft', input, { signal });
+  }
+
+  // A2UI Goal Surfaces and Stitch Loops. The daemon owns the data; a surface is layout that binds to it.
+  // Every read comes back unchecked: the page runs the layout through the catalog validator
+  // (`readGoalSurfaceDocument`) before anything is drawn.
+
+  /** Scoped Core state uses the same host, base and identity as the Goal's surface. */
+  async getGoalDetail(goalId: string, signal?: AbortSignal): Promise<LoopxGoalDetail> {
+    let answer: unknown;
+    try {
+      answer = await this.request('GET', `/api/loopx/status.json?goal_id=${encodeURIComponent(goalId)}`, undefined, { signal });
+    } catch (cause) {
+      if (cause instanceof ApiError) throw new LoopxStatusError(cause.status === 404 ? 'not-connected' : 'unavailable', cause.message);
+      throw cause;
+    }
+    try { return parseGoalDetail(answer, goalId); }
+    catch (cause) { throw new LoopxStatusError('bad-data', cause instanceof Error ? cause.message : String(cause)); }
+  }
+
+  /** The surface of a Goal: the one saved for its stage, or the one the daemon made. */
+  getGoalSurface(goalId: string, stage?: GoalSurfaceStage, signal?: AbortSignal): Promise<GoalSurfaceEnvelope> {
+    return this.request('GET', `/api/loopx/goal-surfaces/${encodeURIComponent(goalId)}${stage ? `?stage=${encodeURIComponent(stage)}` : ''}`, undefined, { signal });
+  }
+
+  /** Saves the layout of a Goal's stage (its current stage when `stage` is left out) as this person's edit. */
+  putGoalSurface(goalId: string, surface: A2UISurfaceSpec, stage?: GoalSurfaceStage): Promise<GoalSurfaceEnvelope> {
+    return this.request('PUT', `/api/loopx/goal-surfaces/${encodeURIComponent(goalId)}`, { surface, authoredBy: 'user', ...(stage ? { stage } : {}) });
+  }
+
+  /** Forgets the saved surfaces of a Goal, which then shows the daemon's own. */
+  resetGoalSurface(goalId: string): Promise<GoalSurfaceEnvelope> {
+    return this.request('DELETE', `/api/loopx/goal-surfaces/${encodeURIComponent(goalId)}`);
+  }
+
+  /** Runs one of the allowlisted surface actions for the Goal, from the stage on screen when it is named. */
+  dispatchGoalSurfaceAction(goalId: string, actionId: AllowedSurfaceActionId, payload?: Record<string, unknown>, stage?: GoalSurfaceStage | null): Promise<GoalSurfaceActionResult> {
+    return this.request('POST', `/api/loopx/goal-surfaces/${encodeURIComponent(goalId)}/action${stage ? `?stage=${encodeURIComponent(stage)}` : ''}`,
+      payload && Object.keys(payload).length ? { actionId, payload } : { actionId }).then(readGoalSurfaceAction);
+  }
+
+  /** The Stitch Loops of one Goal, or of the whole workspace. */
+  listStitchLoops(goalId?: string, signal?: AbortSignal): Promise<StitchLoop[]> {
+    return this.request('GET', `/api/loopx/stitch-loops${goalId ? `?goalId=${encodeURIComponent(goalId)}` : ''}`, undefined, { signal })
+      .then((answer: unknown) => parseStitchLoops(answer, goalId));
+  }
+
+  /** Attaches a loop to a Goal. The daemon runs its first probe unless told not to. */
+  createStitchLoop(input: StitchLoopCreateInput): Promise<StitchLoop> {
+    return this.request('POST', '/api/loopx/stitch-loops', input).then(answeredLoop);
+  }
+
+  getStitchLoop(loopId: string): Promise<StitchLoop> {
+    return this.request('GET', `/api/loopx/stitch-loops/${encodeURIComponent(loopId)}`).then(answeredLoop);
+  }
+
+  updateStitchLoop(loopId: string, patch: StitchLoopPatch): Promise<StitchLoop> {
+    return this.request('PATCH', `/api/loopx/stitch-loops/${encodeURIComponent(loopId)}`, patch).then(answeredLoop);
+  }
+
+  /** Runs a loop's probe once, now, and returns what it measured. A probe that could not read its source says so. */
+  runStitchLoopProbe(loopId: string): Promise<GoalSurfaceProbeSnapshot> {
+    return this.request('POST', `/api/loopx/stitch-loops/${encodeURIComponent(loopId)}/probe`).then(answeredProbe);
+  }
+
+  /** Chooses a solution for a cycle; with `build`, the build starts right after. */
+  selectStitchLoopSolution(loopId: string, cycleId: string, solutionId: string, build?: boolean): Promise<StitchLoop> {
+    return this.request('POST', `/api/loopx/stitch-loops/${encodeURIComponent(loopId)}/cycles/${encodeURIComponent(cycleId)}/select`, { solutionId, ...(build ? { build: true } : {}) }).then(answeredLoop);
+  }
+
+  /** Closes a cycle without building. The reason is kept for the next cycle. */
+  dismissStitchLoopCycle(loopId: string, cycleId: string, reason: string): Promise<StitchLoop> {
+    return this.request('POST', `/api/loopx/stitch-loops/${encodeURIComponent(loopId)}/cycles/${encodeURIComponent(cycleId)}/dismiss`, { reason }).then(answeredLoop);
+  }
+
+  buildStitchLoopCycle(loopId: string, cycleId: string): Promise<StitchLoop> {
+    return this.request('POST', `/api/loopx/stitch-loops/${encodeURIComponent(loopId)}/cycles/${encodeURIComponent(cycleId)}/build`).then(answeredLoop);
+  }
+
+  /** Reads the metric again after a merge and records what changed. */
+  reflectStitchLoopCycle(loopId: string, cycleId: string): Promise<StitchLoop> {
+    return this.request('POST', `/api/loopx/stitch-loops/${encodeURIComponent(loopId)}/cycles/${encodeURIComponent(cycleId)}/reflect`).then(answeredLoop);
   }
 
   createSchedule(input: {
@@ -2759,6 +2909,19 @@ export class Api {
 
   answerInput(id: string, answer: UserInputAnswer): Promise<void> {
     return this.request('POST', `/api/inputs/${id}`, answer);
+  }
+
+  async changeGoalPermission(id: string, expectedPermission: GoalPermission, permission: GoalPermission): Promise<Thread> {
+    try {
+      await this.request('POST', `/api/loopx/goal/${encodeURIComponent(id)}/permission`, { expectedPermission, permission });
+    } catch (error) {
+      if (error instanceof ApiError && error.message === 'goal_permission_changed') throw new Error(t('loopx.goal.permissionUnconfirmed'));
+      if (error instanceof ApiError && error.message === 'goal_permission_busy') throw new Error(t('loopx.goal.permissionBusy'));
+      throw error;
+    }
+    const thread = await this.thread(id);
+    if (thread.loopx?.permission !== permission) throw new Error(t('loopx.goal.permissionUnconfirmed'));
+    return thread;
   }
 
   updateThread(

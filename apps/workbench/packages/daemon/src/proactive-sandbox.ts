@@ -129,6 +129,138 @@ export interface SandboxChanges {
   files: { path: string; additions: number; deletions: number }[];
 }
 
+/** Bounded unified diff of a sandbox branch against its merge-base with the default branch. */
+export interface SandboxDiff extends SandboxChanges {
+  patch: string;
+  truncated: boolean;
+}
+
+/** Command executor hook used by PR publishing so tests can verify exact git/gh arguments offline. */
+export type SandboxCommandRunner = (cmd: string, args: string[], cwd: string) => Promise<{ stdout: string; stderr: string }>;
+
+/** Evidence attached to a sandbox pull request body. */
+export interface SandboxPullRequestInput {
+  title: string;
+  summary: string;
+  metricSummary?: string;
+  evidence?: string[];
+  testReport?: string;
+  screenshots?: Array<{ label: string; path: string }>;
+  remote?: string;
+  draft?: boolean;
+  runner?: SandboxCommandRunner;
+}
+
+export interface SandboxPullRequestResult {
+  /** Null when the branch is ready locally but no PR could be created. */
+  url: string | null;
+  number: number | null;
+  branch: string;
+  base: string;
+  title: string;
+  body: string;
+  pushed: boolean;
+  localBranch: boolean;
+  error?: string;
+}
+
+const MAX_PATCH_BYTES = 256 * 1024;
+
+const SENSITIVE_PR_PATTERNS: Array<{ label: string; pattern: RegExp }> = [
+  { label: 'private absolute path', pattern: /(?:^|[\s(`"'])\/(?:home|Users|root|data00|data|private|tmp|var\/tmp|mnt|workdir)\/[^\s`'")]+/m },
+  { label: 'private absolute path', pattern: /\b[A-Za-z]:\\(?:Users|Documents and Settings|ProgramData)\\[^\s`'")]+/i },
+  { label: 'local file URL', pattern: /\bfile:\/\//i },
+  { label: 'private key', pattern: /-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----/ },
+  { label: 'credential', pattern: /\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9_-]{16,}|AKIA[0-9A-Z]{16})\b/ },
+  { label: 'authorization header', pattern: /\b(?:authorization|proxy-authorization)\s*:\s*\S+/i },
+  { label: 'authorization token', pattern: /\b(?:bearer|basic)\s+[A-Za-z0-9._~+/=-]{8,}/i },
+  { label: 'credential assignment', pattern: /\b(?:password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key)\s*[:=]\s*["']?[^\s"'`]+/i },
+  { label: 'credentialed URL', pattern: /\b[a-z][a-z0-9+.-]*:\/\/[^/\s:@]+:[^/\s@]+@/i },
+  { label: 'database connection string', pattern: /\b(?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|redis|amqp):\/\/[^\s]+/i },
+];
+
+function publicPrText(raw: unknown, label: string, maxLength: number): string {
+  if (typeof raw !== 'string') throw new HttpError(422, `PR ${label} must be text; remote publication blocked`);
+  const text = raw.replace(/<!--[\s\S]*?-->/g, '').trim().slice(0, maxLength);
+  for (const { label: kind, pattern } of SENSITIVE_PR_PATTERNS) {
+    if (pattern.test(text)) {
+      throw new HttpError(422, `PR ${label} appears to contain a ${kind}; remote publication blocked and the local branch was preserved`);
+    }
+  }
+  return text;
+}
+
+/** Keep exact commands and aggregate results, not raw stdout/stderr with local stack paths. */
+function publicTestReport(raw: string): string {
+  const lines = raw.replace(/<!--[\s\S]*?-->/g, '').split('\n');
+  const summary = /(?:^\s*(?:\$|>)\s+\S|^\s*(?:not ok|ok)\b|\b\d+\s+(?:pass(?:ed|ing)?|fail(?:ed|ing)?|tests?|suites?|skipped|todo)\b|\b(?:tests?|suites?|pass|fail)\s*[:=]\s*\d+|^\s*(?:Test Files|Tests|Snapshots|Time)\b|\bPASS\b|\bFAIL\b)/i;
+  return lines.filter(line => summary.test(line)).slice(-80).join('\n').slice(0, 6_000);
+}
+
+function runCommand(cmd: string, args: string[], cwd: string): Promise<{ stdout: string; stderr: string }> {
+  return new Promise((resolvePromise, reject) => {
+    execFile(
+      cmd,
+      args,
+      { cwd, maxBuffer: 16 * 1024 * 1024, timeout: 60_000, env: { ...process.env, GIT_TERMINAL_PROMPT: '0', GIT_EDITOR: 'true', LC_ALL: 'C' } },
+      (err, stdout, stderr) => {
+        if (err) {
+          const output = (stderr || err.message).trim();
+          const failure = new Error(output.split('\n').filter(Boolean).slice(-1)[0] || `${cmd} ${args[0] ?? ''} failed`) as GitError;
+          failure.stderr = output;
+          reject(failure);
+        } else {
+          resolvePromise({ stdout, stderr });
+        }
+      },
+    );
+  });
+}
+
+/** Formats a public-safe PR body with metric context, evidence, tests, and visual artifacts. */
+export function formatPullRequestBody(input: SandboxPullRequestInput, changes: SandboxChanges): string {
+  const sections: string[] = [];
+  const summary = publicPrText(input.summary, 'summary', 4_000);
+  if (summary) sections.push(`## Summary\n\n${summary}`);
+  const metricSummary = publicPrText(input.metricSummary ?? '', 'metric context', 1_000);
+  if (metricSummary) sections.push(`## Metric Context\n\n${metricSummary}`);
+  if (input.evidence?.length) {
+    const evidence = input.evidence.slice(0, 20).map(item => `- ${publicPrText(item, 'evidence', 1_000)}`);
+    sections.push(`## Grounded Evidence\n\n${evidence.join('\n')}`);
+  }
+  if (changes.files.length) {
+    const totalAdd = changes.files.reduce((sum, file) => sum + file.additions, 0);
+    const totalDel = changes.files.reduce((sum, file) => sum + file.deletions, 0);
+    const lines = changes.files.slice(0, 30).map(file => `- \`${file.path.replace(/`/g, '\\`')}\` (+${file.additions} / -${file.deletions})`);
+    if (changes.files.length > 30) lines.push(`- ...and ${changes.files.length - 30} more file(s)`);
+    sections.push(`## Changed Files (${changes.files.length} files, +${totalAdd} / -${totalDel})\n\n${lines.join('\n')}`);
+  }
+  const testReport = input.testReport ? publicTestReport(input.testReport) : '';
+  sections.push(`## Test & Verification\n\n${testReport
+    ? publicPrText(testReport, 'test report', 6_000)
+    : 'No shareable test command or aggregate result was produced. Review the local verification state before merging.'}`);
+  if (input.screenshots?.length) {
+    const items = input.screenshots.map(shot => {
+      const label = publicPrText(shot.label, 'screenshot label', 120);
+      const rawPath = typeof shot.path === 'string' ? shot.path : '';
+      const basename = rawPath.split(/[\\/]/).filter(Boolean).at(-1) ?? rawPath;
+      const name = publicPrText(basename, 'screenshot name', 200);
+      return `- ${label}: \`${name}\``;
+    });
+    sections.push(`## Visual Evidence\n\n${items.join('\n')}`);
+  }
+  sections.push('---\n*Opened by LoopX Workbench Sandbox · Human review and merge required. LoopX never merges automatically.*');
+  return sections.join('\n\n');
+}
+
+function parsePullRequestUrl(output: string): { url: string; number: number | null } {
+  const match = output.match(/https?:\/\/[^\s)]+\/pull\/(\d+)/)
+    ?? output.match(/https?:\/\/[^\s)]+\/merge_requests\/(\d+)/)
+    ?? output.match(/https?:\/\/[^\s)]+/);
+  if (!match) return { url: '', number: null };
+  return { url: match[0], number: match[1] ? Number(match[1]) : null };
+}
+
 /** The default branch of a repository: `origin/HEAD` when it names one, else main, else master. */
 async function defaultBranch(cwd: string): Promise<string> {
   const head = await git(cwd, ['symbolic-ref', '--short', 'refs/remotes/origin/HEAD']).then(s => s.trim(), () => '');
@@ -216,6 +348,108 @@ export class ProactiveSandbox {
       });
     }
     return { files };
+  }
+
+  /** Returns per-file stats plus a bounded unified diff patch for UI inspection. */
+  async diffText(repoPath: string, matterId: string): Promise<SandboxDiff> {
+    const { files } = await this.changes(repoPath, matterId);
+    const repo = resolve(repoPath);
+    const branch = ProactiveSandbox.branchFor(matterId);
+    const base = await defaultBranch(repo);
+    const mergeBase = (await git(repo, ['merge-base', base, branch])).trim();
+    const raw = await git(repo, ['diff', '--no-color', mergeBase, branch]);
+    const truncated = Buffer.byteLength(raw, 'utf8') > MAX_PATCH_BYTES;
+    return { files, patch: truncated ? raw.slice(0, MAX_PATCH_BYTES) : raw, truncated };
+  }
+
+  /**
+   * Commits all remaining edits inside the isolated worktree. The worktree belongs exclusively
+   * to this matter, so staging its complete contents cannot touch the user's main checkout.
+   */
+  async commitAll(repoPath: string, matterId: string, message: string): Promise<{ committed: boolean; sha?: string }> {
+    assertMatterId(matterId);
+    const root = ProactiveSandbox.worktreeFor(repoPath, matterId);
+    if (!existsSync(root)) throw new HttpError(404, `沙盒 worktree 不存在：${root}`);
+    const status = await git(root, ['status', '--porcelain']);
+    if (!status.trim()) {
+      return { committed: false, sha: (await git(root, ['rev-parse', 'HEAD'])).trim() };
+    }
+    await git(root, ['add', '-A']);
+    const trailer = `LoopX-Proactive: ${matterId}`;
+    const subject = message.trim().slice(0, 160) || `Implement loop solution ${matterId}`;
+    await committing(root, ['commit', '-m', `${subject}\n\n${trailer}`]);
+    return { committed: true, sha: (await git(root, ['rev-parse', 'HEAD'])).trim() };
+  }
+
+  /**
+   * Pushes only the matter's sandbox branch and opens a PR with metric evidence, tests, and
+   * visual references. Missing/failed `gh` or a failed push never destroys the verified local
+   * branch: callers receive `localBranch: true` plus the manual-review reason. Never merges.
+   */
+  async createPullRequest(repoPath: string, matterId: string, input: SandboxPullRequestInput): Promise<SandboxPullRequestResult> {
+    assertMatterId(matterId);
+    const repo = resolve(repoPath);
+    await assertRepository(repo);
+    const branch = ProactiveSandbox.branchFor(matterId);
+    if (!(await branchExists(repo, branch))) throw new HttpError(404, `沙盒分支 ${branch} 不存在：该事项还没有准备过沙盒`);
+    const base = await defaultBranch(repo);
+    if ((await git(repo, ['rev-list', '--count', `${base}..${branch}`])).trim() === '0') {
+      throw new HttpError(409, `沙盒分支 ${branch} 在 ${base} 之上没有任何提交，无法创建 PR`);
+    }
+    const changes = await this.changes(repo, matterId);
+    let body = '';
+    let title = input.title.trim().slice(0, 180) || `Sandbox update (${matterId})`;
+    const fallback = (error: unknown, pushed: boolean): SandboxPullRequestResult => ({
+      url: null,
+      number: null,
+      branch,
+      base,
+      title,
+      body,
+      pushed,
+      localBranch: true,
+      error: error instanceof Error ? error.message : String(error),
+    });
+
+    try {
+      title = publicPrText(title, 'title', 180) || `Sandbox update (${matterId})`;
+      body = formatPullRequestBody(input, changes);
+    } catch (error) {
+      // Nothing has been pushed: unsafe raw logs, local paths, or credentials stay local.
+      return fallback(error, false);
+    }
+
+    const remote = input.remote?.trim() || 'origin';
+    const run = input.runner ?? runCommand;
+
+    try {
+      await run('git', ['push', '-u', remote, branch], repo);
+    } catch (error) {
+      return fallback(new Error(`推送 ${branch} 到 ${remote} 失败；本地分支已保留，可手动推送或建 PR：${error instanceof Error ? error.message : String(error)}`), false);
+    }
+
+    const ghArgs = ['pr', 'create', '--base', base, '--head', branch, '--title', title, '--body', body];
+    if (input.draft) ghArgs.push('--draft');
+    let stdout = '';
+    try {
+      ({ stdout } = await run('gh', ghArgs, repo));
+    } catch (error) {
+      return fallback(new Error(`gh pr create 失败；分支 ${branch} 已推送，可手动建 PR：${error instanceof Error ? error.message : String(error)}`), true);
+    }
+    const parsed = parsePullRequestUrl(stdout);
+    if (!parsed.url) {
+      return fallback(new Error(`gh pr create 未返回 PR 链接：${stdout.trim().slice(0, 200) || '(empty)'}；请核对远端 PR`), true);
+    }
+    return {
+      url: parsed.url,
+      number: parsed.number,
+      branch,
+      base,
+      title,
+      body,
+      pushed: true,
+      localBranch: false,
+    };
   }
 
   /**

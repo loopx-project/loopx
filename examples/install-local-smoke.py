@@ -414,12 +414,12 @@ def main() -> int:
         runtime_package = release_root / "loopx" / "control_plane" / "runtime"
         assert (runtime_package / "run_compaction.py").is_file(), release_root
         assert (runtime_package / "session_runtime.py").is_file(), release_root
-        dashboard_page = release_root / "apps" / "presentation" / "dashboard" / "src" / "views" / "dashboard-page.tsx"
-        action_packet = release_root / "apps" / "presentation" / "dashboard" / "src" / "data" / "action-packet.ts"
-        dashboard_node_modules = release_root / "apps" / "presentation" / "dashboard" / "node_modules"
-        assert dashboard_page.is_file(), dashboard_page
-        assert action_packet.is_file(), action_packet
-        assert not dashboard_node_modules.exists(), dashboard_node_modules
+        site_app = release_root / "apps" / "presentation" / "site" / "src" / "App.tsx"
+        site_node_modules = release_root / "apps" / "presentation" / "site" / "node_modules"
+        chat_bundle_index = release_root / "loopx" / "web" / "chat" / "index.html"
+        assert site_app.is_file(), site_app
+        assert chat_bundle_index.is_file(), chat_bundle_index
+        assert not site_node_modules.exists(), site_node_modules
         assert (release_root / ".github" / "workflows" / "update-notes.yml").is_file(), release_root
         assert (release_root / "docs/development/contributor-tasks.md").is_file(), release_root
         assert (release_root / "LICENSE").is_file(), release_root

@@ -59,6 +59,7 @@ export function LoopSupervisionBar({
     activeGrantsByTaskId,
     hasAnyLoopGrant,
     standingIntent,
+    loopSupervisionPausedReason,
     eligibleTaskCount,
     loopRecentEvents,
     supervisionUi,
@@ -68,15 +69,17 @@ export function LoopSupervisionBar({
 
   const activeGrantCount = activeGrantsByTaskId.size;
   const pendingCount = approvalCards.length;
-  const isArmedWaitingTasks = Boolean(standingIntent) && eligibleTaskCount === 0 && pendingCount === 0;
+  const isFencePaused = loopSupervisionPausedReason === 'auth_expired' || loopSupervisionPausedReason === 'usage_limit';
+  const isArmedWaitingTasks = Boolean(standingIntent) && eligibleTaskCount === 0 && pendingCount === 0 && !isFencePaused;
   const isFullySupervised =
     globalSupervisionEnabled &&
+    !isFencePaused &&
     eligibleTaskCount > 0 &&
     activeGrantCount === eligibleTaskCount &&
     pendingCount === 0;
   const showActiveButton = isFullySupervised || (isArmedWaitingTasks && globalSupervisionEnabled);
 
-  const summaryTone = pendingCount > 0
+  const summaryTone = pendingCount > 0 || isFencePaused
     ? 'is-waiting'
     : isFullySupervised || (globalSupervisionEnabled && (activeGrantCount > 0 || isArmedWaitingTasks))
       ? 'is-active'
@@ -86,17 +89,21 @@ export function LoopSupervisionBar({
 
   const summaryText = pendingCount > 0
     ? t('mainConv.supervise.statusWaiting', pendingCount)
-    : isArmedWaitingTasks
-      ? globalSupervisionEnabled
-        ? t('mainConv.supervise.statusArmedWaitingTasks')
-        : t('mainConv.supervise.statusArmedGlobalOff')
-      : globalSupervisionEnabled && activeGrantCount > 0
-        ? t('mainConv.supervise.statusActive', activeGrantCount, eligibleTaskCount)
-        : !globalSupervisionEnabled && activeGrantCount > 0
-          ? t('mainConv.supervise.statusGrantedGlobalOff', activeGrantCount, eligibleTaskCount)
-          : globalSupervisionEnabled
-            ? t('mainConv.supervise.statusGlobalOnIdle')
-            : t('mainConv.supervise.statusGlobalOff');
+    : loopSupervisionPausedReason === 'auth_expired'
+      ? t('mainConv.supervise.statusPausedAuth')
+      : loopSupervisionPausedReason === 'usage_limit'
+        ? t('mainConv.supervise.statusPausedQuota')
+        : isArmedWaitingTasks
+          ? globalSupervisionEnabled
+            ? t('mainConv.supervise.statusArmedWaitingTasks')
+            : t('mainConv.supervise.statusArmedGlobalOff')
+          : globalSupervisionEnabled && activeGrantCount > 0
+            ? t('mainConv.supervise.statusActive', activeGrantCount, eligibleTaskCount)
+            : !globalSupervisionEnabled && activeGrantCount > 0
+              ? t('mainConv.supervise.statusGrantedGlobalOff', activeGrantCount, eligibleTaskCount)
+              : globalSupervisionEnabled
+                ? t('mainConv.supervise.statusGlobalOnIdle')
+                : t('mainConv.supervise.statusGlobalOff');
 
   return (
     <section

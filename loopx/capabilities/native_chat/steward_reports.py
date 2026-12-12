@@ -898,11 +898,17 @@ class ManagedSessionReports(_StewardReportsBase):
 
         Core's explicit message identity reconciles an unknown append; a lost
         publication-cursor response is recovered from that same full body.
-        There is no external send and no second Chat/model Turn.
+        When the session explicitly enrolled a Lark ``continuation_reply_route``
+        bound to an enabled Goal inbox, mirrors the validated Markdown report to
+        that route outside ``controller.lock`` before committing the cursor.
         """
         import hashlib
 
         from ...control_plane.goals.first_party_host_admission import FirstPartyHostGoalAdmission, capture_first_party_host_goal_ref
+        from ...extensions.lark.managed_session_reports import (
+            deliver_managed_session_report_to_lark,
+            resolve_managed_session_report_lark_target,
+        )
         from ..periodic_report.cadence_journal import cadence_journal_path
         from ..periodic_report.incremental import commit_periodic_report_publication_cursor
         from ..periodic_report.private_generation import validate_private_generation
@@ -932,44 +938,67 @@ class ManagedSessionReports(_StewardReportsBase):
                 registry_path=reg_path, goal_id=actor_goal_id,
                 planned_goal_ref=capture_first_party_host_goal_ref(registry_path=reg_path, goal_id=actor_goal_id),
             )
-            with self.controller.lock, admission.launch_lifetime(operation="return_session_report"), exclusive_file_lock(
+            with admission.launch_lifetime(operation="return_session_report"), exclusive_file_lock(
                 folder / "delivery.lock", operation="return_session_report"
             ):
-                generation = as_mapping(validate_private_generation(folder))
-                if not self.delivery_current(session_id, typed_window):
-                    return False
-                body = (folder / "report.md").read_text(encoding="utf-8")
-                config = as_optional_dict(configuration_summary(load_goal_from_registry(reg_path, actor_goal_id) or {}))
-                if config and config.get("review_required") is True:
-                    from ..periodic_report.review import request_report_review
+                with self.controller.lock:
+                    generation = as_mapping(validate_private_generation(folder))
+                    if not self.delivery_current(session_id, typed_window):
+                        return False
+                    body = (folder / "report.md").read_text(encoding="utf-8")
+                    config = as_optional_dict(configuration_summary(load_goal_from_registry(reg_path, actor_goal_id) or {}))
+                    if config and config.get("review_required") is True:
+                        from ..periodic_report.review import request_report_review
 
-                    request_report_review(
-                        registry_path=reg_path, runtime_root=root, goal_id=actor_goal_id,
-                        agent_id=str(actor["agent_id"]), session_id=session_id,
-                        session_store=cast("ChatSessionStore", self.controller.store), execute=True,
-                        bundle=json.loads((folder / "generation-bundle.json").read_text(encoding="utf-8")),
+                        request_report_review(
+                            registry_path=reg_path, runtime_root=root, goal_id=actor_goal_id,
+                            agent_id=str(actor["agent_id"]), session_id=session_id,
+                            session_store=cast("ChatSessionStore", self.controller.store), execute=True,
+                            bundle=json.loads((folder / "generation-bundle.json").read_text(encoding="utf-8")),
+                        )
+                    message_id = "managed." + turn_id + ".completed"
+                    existing = next((row for row in store.messages(session_id) if row.get("message_id") == message_id), None)
+                    # A retained earlier partial/failed outer answer stays immutable.
+                    # Only the newly recovered native commit permits the full report.
+                    if existing and existing.get("text") != body:
+                        message_id = "report." + window_id
+                    store.append_message(session_id, role="agent", text=body, turn_id=turn_id, message_id=message_id)
+                    readback = [row for row in store.messages(session_id) if row.get("message_id") == message_id]
+                    if (
+                        len(readback) != 1 or readback[0].get("text") != body or readback[0].get("role") != "agent"
+                        or readback[0].get("turn_id") != turn_id or not self.delivery_current(session_id, typed_window)
+                    ):
+                        raise ValueError("the complete original report message did not verify")
+                    delivered_at = str(readback[0]["created_at"])
+                    session_row = store.load_session(session_id)
+                    lark_target = resolve_managed_session_report_lark_target(
+                        registry_path=reg_path,
+                        runtime_root=root,
+                        goal_id=actor_goal_id,
+                        agent_id=str(actor["agent_id"]),
+                        session=session_row,
                     )
-                message_id = "managed." + turn_id + ".completed"
-                existing = next((row for row in store.messages(session_id) if row.get("message_id") == message_id), None)
-                # A retained earlier partial/failed outer answer stays immutable.
-                # Only the newly recovered native commit permits the full report.
-                if existing and existing.get("text") != body:
-                    message_id = "report." + window_id
-                store.append_message(session_id, role="agent", text=body, turn_id=turn_id, message_id=message_id)
-                readback = [row for row in store.messages(session_id) if row.get("message_id") == message_id]
-                if (
-                    len(readback) != 1 or readback[0].get("text") != body or readback[0].get("role") != "agent"
-                    or readback[0].get("turn_id") != turn_id or not self.delivery_current(session_id, typed_window)
-                ):
-                    raise ValueError("the complete original report message did not verify")
-                candidate = json.loads((folder / "publication-candidate.json").read_text(encoding="utf-8"))
-                identity = [session_id, window_id, generation["generation_id"], message_id, generation["body_sha256"]]
-                commit_periodic_report_publication_cursor(
-                    runtime_root=root, candidate=candidate,
-                    publication_id="session-report-" + hashlib.sha256(json.dumps(identity).encode()).hexdigest(),
-                    delivered_at=str(readback[0]["created_at"]), covered_until=str(typed_window["due_at"]),
-                )
-                return True
+                if lark_target is not None:
+                    lark_delivery = deliver_managed_session_report_to_lark(
+                        folder=folder,
+                        target=lark_target,
+                        window_id=window_id,
+                        generation_id=str(generation["generation_id"]),
+                        body=body,
+                    )
+                    if lark_delivery.get("ok") is not True:
+                        return False
+                with self.controller.lock:
+                    if not self.delivery_current(session_id, typed_window):
+                        return False
+                    candidate = json.loads((folder / "publication-candidate.json").read_text(encoding="utf-8"))
+                    identity = [session_id, window_id, generation["generation_id"], message_id, generation["body_sha256"]]
+                    commit_periodic_report_publication_cursor(
+                        runtime_root=root, candidate=candidate,
+                        publication_id="session-report-" + hashlib.sha256(json.dumps(identity).encode()).hexdigest(),
+                        delivered_at=delivered_at, covered_until=str(typed_window["due_at"]),
+                    )
+                    return True
 
     def health(self, session_id: str) -> dict[str, object]:
         try:
@@ -998,12 +1027,16 @@ class ManagedSessionReports(_StewardReportsBase):
                 ]
             verified = published and len(returned) == 1
             schedule_cfg, next_due = self._build_health_schedule(config)
+            from ...extensions.lark.managed_session_reports import read_managed_session_report_lark_receipt
+
+            lark_receipt = read_managed_session_report_lark_receipt(folder) if folder else None
             return {
                 "available": True, "configured": True, "enabled": bool(self.subscription(session_id)),
                 "scheduled": bool(schedule_cfg), "schedule": schedule_cfg, "next_due_at": next_due,
                 "retained_window_due_at": window["due_at"] if window else None,
                 "generation_complete": bool(folder and (folder / "private-generation.json").exists()),
                 "execution_failed": failed, "publication_verified": verified,
+                "lark_delivery_verified": bool(lark_receipt and lark_receipt.get("status") == "sent_verified"),
                 "report_message_id": returned[0]["message_id"] if verified else None,
             }
         except (OSError, ValueError, KeyError, TypeError):

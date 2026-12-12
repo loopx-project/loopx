@@ -603,7 +603,7 @@ export function StewardConversation({
             gap: historyGapRef.current,
             expandedOlder: expandedOlderRef.current,
             snapshotMessages: snapshot.messages,
-            snapshotHistoryPage: snapshot.historyPage,
+            snapshotHistoryPage: snapshot.historyPage ?? null,
           });
           const messagesChanged = !sameManagerMessages(messagesStateRef.current, reconciled.messages);
           const pageChanged = historyPageRef.current?.prevCursor !== reconciled.historyPage?.prevCursor
@@ -786,7 +786,7 @@ export function StewardConversation({
             gap: historyGapRef.current,
             expandedOlder: expandedOlderRef.current,
             snapshotMessages: snapshot.messages,
-            snapshotHistoryPage: snapshot.historyPage,
+            snapshotHistoryPage: snapshot.historyPage ?? null,
           });
           expandedOlderRef.current = reconciled.expandedOlder;
           historyGapRef.current = reconciled.gap;

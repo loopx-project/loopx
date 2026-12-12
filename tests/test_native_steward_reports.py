@@ -13,7 +13,7 @@ import pytest
 
 from test_native_steward_managed_mode import original, storage
 from test_native_steward_private import steward as steward_fixture, finish
-from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime
+from tests.control_plane.canonical_authority_fixture import managed_module_sqlite_runtime
 from loopx.capabilities.native_chat.steward_monitor import pump_steward_monitors
 from loopx.capabilities.native_chat.steward_reports import StewardReports
 from loopx.capabilities.periodic_report.cadence_journal import read_cadence_journal
@@ -23,13 +23,19 @@ from loopx.capabilities.periodic_report.incremental import read_periodic_report_
 steward = steward_fixture
 
 
+@pytest.fixture(scope="module", autouse=True)
+def _module_sqlite_runtime(tmp_path_factory):
+    """Share one disposable SQLite-enabled Effect runtime across this module."""
+    with managed_module_sqlite_runtime(tmp_path_factory, "native-steward-reports-runtime"):
+        yield
+
+
 def configured_local_report(steward, tmp_path, monkeypatch, provider="sqlite", start_date="2001-01-01", *, review_required=False):
     """An ordinary local Goal/Agent Session, with no report-enabled private binding."""
     from loopx.agent_registry import load_goal_from_registry
     from loopx.configure_goal import configure_goal
     from loopx.capabilities.native_chat.steward_reports import ManagedSessionReports
     from test_native_steward_turn_host import cli
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     store, runtime, _, _, binding, capture, _ = steward
     sid, managed = original(steward)
     storage(runtime, provider)
@@ -403,7 +409,6 @@ def test_settings_retirement_runs_after_verified_apply_before_the_http_receipt(m
 
 
 def configured(steward, tmp_path, monkeypatch, provider="sqlite", start_date="2001-01-01"):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     store, runtime, _, transport, binding, capture, _ = steward
     sid, managed = original(steward)
     storage(runtime, provider)

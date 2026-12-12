@@ -97,80 +97,89 @@ async function harness(t, { prime = true } = {}) {
 
 for (const source of ["interactive", "rpc"]) {
   for (const streamingBehavior of ["steer", "followUp"]) {
-    test(source + " " + streamingBehavior + " pauses subsequent dispatch across compaction", async t => {
+    test(source + " " + streamingBehavior + " keeps autoResume armed after normal stopReason=stop", async t => {
       const h = await harness(t);
       h.busy();
       const before = await h.read();
       const input = {source, streamingBehavior, text: "Inspect the synthetic result"};
       assert.deepEqual(await h.emit("input", input), {action: "continue"});
-      const paused = await h.read();
-      assert.equal(paused.autoResume, false);
-      assert.equal(paused.generation, before.generation + 1);
-      assert.equal(paused.pauseReason, "user_prompt");
-      assert.equal(h.notices.length, 1);
-      // Recovery inside the current run does not re-arm automatic dispatch.
+      const afterInput = await h.read();
+      assert.equal(afterInput.autoResume, true);
+      assert.equal(afterInput.generation, before.generation);
+      assert.equal(afterInput.pauseReason, "");
+      // Normal turn completion after compaction/in-band guidance keeps autoResume armed.
       await h.emit("session_compact", {reason: "overflow", willRetry: true});
       await h.emit("agent_end", {messages: [{role: "assistant", stopReason: "stop"}]});
       const probes = h.probes();
       await h.settle();
-      await h.settle();
-      assert.equal(h.probes(), probes);
-      assert.equal(h.outgoing.length, 0);
-      await h.command("resume");
       assert.equal(h.probes(), probes + 1);
       assert.equal(h.outgoing.length, 1);
     });
   }
 
-  test(source + " input identical to the injected body pauses exactly once", async t => {
+  test(source + " input identical to the injected body preserves autoResume without pause spam", async t => {
     const h = await harness(t);
     const before = await h.read();
     await h.emit("input", {source, text: before.lastInjectedPrompt});
-    assert.equal((await h.read()).autoResume, false);
     await h.emit("session_compact", {reason: "threshold", willRetry: false});
     await h.emit("before_agent_start", {messageType: "user", prompt: before.lastInjectedPrompt});
-    assert.equal((await h.read()).autoResume, false);
     await h.emit("before_agent_start", {messageType: "user", prompt: "Expanded input"});
-    const paused = await h.read();
-    assert.equal(paused.autoResume, false);
-    assert.equal(paused.generation, before.generation + 1);
-    assert.equal(h.notices.length, 1);
+    const state = await h.read();
+    assert.equal(state.autoResume, true);
+    assert.equal(state.pauseReason, "");
+    assert.equal(h.notices.length, 0);
     await h.settle();
-    assert.equal(h.outgoing.length, 0);
+    assert.equal(h.outgoing.length, 1);
   });
 }
 
-test("image-only input before the first injection pauses", async t => {
+test("image-only in-band guidance keeps autoResume armed after normal settle", async t => {
   const h = await harness(t, {prime: false});
   const images = [{type: "image", mimeType: "image/png", data: "synthetic"}];
   await h.emit("input", {source: "interactive", text: "", images});
   await h.emit("before_agent_start", {messageType: "user", prompt: "", images});
-  assert.equal((await h.read()).autoResume, false);
-  assert.equal(h.notices.length, 1);
-  await h.settle();
-  assert.equal(h.outgoing.length, 0);
-});
-
-test("own extension input continues; foreign extension starts retain the fallback", async t => {
-  const h = await harness(t);
-  await h.emit("session_compact", {reason: "manual", willRetry: false});
+  assert.equal((await h.read()).autoResume, true);
   await h.settle();
   assert.equal(h.outgoing.length, 1);
-  assert.equal((await h.read()).autoResume, true);
-  await h.emit("input", {source: "extension", text: "Foreign extension task"});
-  await h.emit("before_agent_start", {messageType: "user", prompt: "Foreign extension task"});
-  assert.equal((await h.read()).autoResume, false);
 });
 
-test("custom starts cannot match an empty lastInjectedPrompt", async t => {
-  const h = await harness(t, {prime: false});
-  await h.emit("before_agent_start", {
-    messageType: "custom",
-    message: {role: "custom", customType: "synthetic", content: "", display: false, timestamp: 0},
+test("explicit /loopx pause and /loopx stop persist explicit_pause until /loopx resume", async t => {
+  for (const cmd of ["pause", "stop"]) {
+    const h = await harness(t);
+    const before = await h.read();
+    await h.command(cmd);
+    const paused = await h.read();
+    assert.equal(paused.autoResume, false);
+    assert.equal(paused.pauseReason, "explicit_pause");
+    assert.equal(paused.generation, before.generation + 1);
+    const probes = h.probes();
+    await h.settle();
+    assert.equal(h.probes(), probes);
+    assert.equal(h.outgoing.length, 0);
+    await h.restart();
+    await h.settle();
+    assert.equal(h.probes(), probes);
+    await h.command("resume");
+    assert.equal(h.probes(), probes + 1);
+    assert.equal(h.outgoing.length, 1);
+  }
+});
+
+test("OAuth auth_expired assistant error pauses durably with auth_expired until /loopx resume", async t => {
+  const h = await harness(t);
+  await h.emit("agent_end", {
+    messages: [{role: "assistant", stopReason: "error", errorMessage: "OAuth token expired (invalid_grant); please re-login"}],
   });
-  assert.equal((await h.read()).autoResume, false);
+  const paused = await h.read();
+  assert.equal(paused.autoResume, false);
+  assert.equal(paused.pauseReason, "auth_expired");
+  const probes = h.probes();
   await h.settle();
+  assert.equal(h.probes(), probes);
   assert.equal(h.outgoing.length, 0);
+  await h.command("resume");
+  assert.equal(h.probes(), probes + 1);
+  assert.equal(h.outgoing.length, 1);
 });
 
 test("an input observed after abort preserves the existing pause reason", async t => {
@@ -208,56 +217,43 @@ test("busy resume waits for agent_settled before dispatching", async t => {
   assert.deepEqual(h.outgoing, ["Synthetic task body"]);
 });
 
-for (const kind of ["foreign extension", "own extension", "interactive", "rpc"]) {
-  test(kind + " start during a pending resume survives adapter restart", async t => {
-    const h = await harness(t);
-    h.busy();
-    await h.emit("agent_end", {messages: [{role: "assistant", stopReason: "aborted"}]});
-    const before = await h.read();
-    assert.equal(before.autoResume, false);
-    const entered = Promise.withResolvers(), release = Promise.withResolvers();
-    const rename = fs.rename;
-    let blocked = false;
-    // Delay the real atomic file commit, without replacing the store or CAS.
-    t.mock.method(fs, "rename", async (from, to) => {
-      if (!blocked && String(to).startsWith(h.directory + path.sep)) {
-        const value = JSON.parse(await fs.readFile(from, "utf8"));
-        if (value.autoResume) {
-          blocked = true;
-          entered.resolve();
-          await release.promise;
-        }
+test("explicit /loopx pause during a pending resume survives adapter restart", async t => {
+  const h = await harness(t);
+  h.busy();
+  await h.emit("agent_end", {messages: [{role: "assistant", stopReason: "aborted"}]});
+  const before = await h.read();
+  assert.equal(before.autoResume, false);
+  const entered = Promise.withResolvers(), release = Promise.withResolvers();
+  const rename = fs.rename;
+  let blocked = false;
+  t.mock.method(fs, "rename", async (from, to) => {
+    if (!blocked && String(to).startsWith(h.directory + path.sep)) {
+      const value = JSON.parse(await fs.readFile(from, "utf8"));
+      if (value.autoResume) {
+        blocked = true;
+        entered.resolve();
+        await release.promise;
       }
-      return rename(from, to);
-    });
-    t.after(() => release.resolve());
-    const resume = h.command("resume");
-    await entered.promise;
-    const own = kind === "own extension";
-    const source = kind.endsWith("extension") ? "extension" : kind;
-    const text = own ? before.lastInjectedPrompt : "Inspect the new result before continuing";
-    const input = h.emit("input", {source, text});
-    // Explicit input finishes before Pi starts its run; the extension input
-    // handler continues immediately and only its start supplies the fallback.
-    const start = source === "extension"
-      ? h.emit("before_agent_start", {messageType: "user", prompt: text})
-      : input.then(() => h.emit("before_agent_start", {messageType: "user", prompt: text}));
-    release.resolve();
-    await Promise.all([resume, input, start]);
-    assert.equal((await h.read()).autoResume, own);
-    assert.equal((await h.read()).pauseReason, own ? "" : "user_prompt");
-    for (const restart of [false, true]) {
-      if (restart) await h.restart();
-      const probes = h.probes(), messages = h.outgoing.length;
-      await h.settle();
-      assert.equal(h.probes() - probes, Number(own));
-      assert.equal(h.outgoing.length - messages, Number(own));
     }
-    if (!own) {
-      const probes = h.probes(), messages = h.outgoing.length;
-      await h.command("resume");
-      assert.equal(h.probes() - probes, 1, "later explicit resume obtains fresh admission");
-      assert.equal(h.outgoing.length - messages, 1);
-    }
+    return rename(from, to);
   });
-}
+  t.after(() => release.resolve());
+  const resume = h.command("resume");
+  await entered.promise;
+  const pause = h.command("pause");
+  release.resolve();
+  await Promise.all([resume, pause]);
+  assert.equal((await h.read()).autoResume, false);
+  assert.equal((await h.read()).pauseReason, "explicit_pause");
+  for (const restart of [false, true]) {
+    if (restart) await h.restart();
+    const probes = h.probes(), messages = h.outgoing.length;
+    await h.settle();
+    assert.equal(h.probes() - probes, 0);
+    assert.equal(h.outgoing.length - messages, 0);
+  }
+  const probes = h.probes(), messages = h.outgoing.length;
+  await h.command("resume");
+  assert.equal(h.probes() - probes, 1, "later explicit resume obtains fresh admission");
+  assert.equal(h.outgoing.length - messages, 1);
+});

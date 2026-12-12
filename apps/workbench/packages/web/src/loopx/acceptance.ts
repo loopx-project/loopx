@@ -73,6 +73,7 @@ export interface MetricNodeView {
   metric: string;
   unit: string;
   higherIsBetter: boolean;
+  theoreticalBound?: number | null;
   primary: boolean;
   runnerStrategy: 'single_shot' | 'paired_abba';
   sealedHoldout: boolean;
@@ -90,10 +91,24 @@ export interface MetricNodeView {
 }
 
 export interface TurnGuidanceView {
-  kind: 'blocked_m1_prerequisite' | 'stalled_l4_branching' | 'awaiting_owner_gate';
+  kind:
+    | 'blocked_m1_prerequisite'
+    | 'noise_limited_micro_gains'
+    | 'stalled_l4_branching'
+    | 'awaiting_owner_gate';
   recommendedAction: string;
+  selectedMetricId?: string | null;
   failingGateIds: string[];
   bestCandidateRef: string | null;
+  probeCandidateRef?: string | null;
+  deadEndExclusions?: string[];
+  budgetFeasibilityStatus?: string | null;
+  remainingWorkWindowMinutes?: number | null;
+  switchMechanismDisposition?: string | null;
+  boundedProbeStatus?: string | null;
+  boundedProbeDisposition?: string | null;
+  reversibleProbeFeasible?: boolean | null;
+  plateauReason?: 'step_decay_or_non_advancing' | 'token_roi_collapsed' | null;
 }
 
 export interface OwnerGateView {
@@ -258,6 +273,10 @@ function parseAcceptanceTree(raw: unknown): AcceptanceTreeView | null {
       metric: text(m.metric) ?? String(m.id ?? ''),
       unit: typeof m.unit === 'string' ? m.unit : '',
       higherIsBetter: m.higher_is_better === true,
+      theoreticalBound:
+        typeof m.theoretical_bound === 'number' && Number.isFinite(m.theoretical_bound)
+          ? m.theoretical_bound
+          : null,
       primary: m.primary !== false,
       runnerStrategy: (m.runner_strategy === 'paired_abba' ? 'paired_abba' : 'single_shot') as MetricNodeView['runnerStrategy'],
       sealedHoldout: Boolean(text(m.sealed_holdout_ref)),
@@ -308,17 +327,148 @@ function parseAcceptanceTree(raw: unknown): AcceptanceTreeView | null {
     const kind = tg.kind;
     if (
       kind === 'blocked_m1_prerequisite' ||
+      kind === 'noise_limited_micro_gains' ||
       kind === 'stalled_l4_branching' ||
       kind === 'awaiting_owner_gate'
     ) {
       const stalled = list(tg.stalled_metrics).map(record);
+      const noiseLimited = list(tg.noise_limited_metrics).map(record);
+      const rawRecommendedAction = text(tg.recommended_action) ?? '';
+      const resolveRowBudgetAction = (
+        bfObj: Record<string, unknown>,
+        fallbackAction: string | null,
+      ): string => {
+        const bfRec = text(bfObj.recommended_action);
+        if (
+          bfRec === 'branch_counterfactual_architecture_from_best_checkpoint' ||
+          bfRec === 'probe_counterfactual_mechanism_before_switching' ||
+          bfRec === 'retain_verified_checkpoint_budget_exhausted'
+        ) {
+          return bfRec;
+        }
+        const st = text(bfObj.status);
+        const swDisp = text(bfObj.switch_mechanism_disposition);
+        const pbDisp = text(bfObj.bounded_probe_disposition);
+        const revProbe = typeof bfObj.reversible_probe_feasible === 'boolean' ? bfObj.reversible_probe_feasible : null;
+        if (swDisp === 'probe_then_decide') {
+          return 'probe_counterfactual_mechanism_before_switching';
+        }
+        const infeasible =
+          st === 'deadline_infeasible' || st === 'token_infeasible' || st === 'eval_slot_infeasible';
+        const probeViable =
+          pbDisp === 'probe_then_decide' ||
+          pbDisp === 'viable_direct_continuation' ||
+          pbDisp === 'upside_tail_only' ||
+          revProbe === true;
+        if (swDisp === 'reject_infeasible' || swDisp === 'dominated_by_baseline' || infeasible) {
+          return probeViable
+            ? 'probe_counterfactual_mechanism_before_switching'
+            : 'retain_verified_checkpoint_budget_exhausted';
+        }
+        if (
+          fallbackAction === 'probe_counterfactual_mechanism_before_switching' ||
+          fallbackAction === 'retain_verified_checkpoint_budget_exhausted'
+        ) {
+          return fallbackAction;
+        }
+        return 'branch_counterfactual_architecture_from_best_checkpoint';
+      };
+      const actionRank = (act: string): number =>
+        act === 'branch_counterfactual_architecture_from_best_checkpoint'
+          ? 0
+          : act === 'probe_counterfactual_mechanism_before_switching'
+            ? 1
+            : 2;
+      const feasRank = (bfObj: Record<string, unknown>): number => {
+        const st = text(bfObj.status);
+        const pst = text(bfObj.bounded_probe_status);
+        if (st === 'feasible') return 0;
+        if (st === 'feasible_with_unknown_bounds') return 1;
+        if (st === 'unknown_budget_bounds') return 2;
+        if (pst === 'feasible') return 3;
+        if (pst === 'feasible_with_unknown_bounds') return 4;
+        return 5;
+      };
+      let selectedStalled: Record<string, unknown> | undefined = stalled[0];
+      let recommendedAction = rawRecommendedAction;
+      if (kind === 'stalled_l4_branching') {
+        if (stalled.length > 0) {
+          const scored = stalled.map((row, idx) => {
+            const rowBf = record(row.budget_feasibility);
+            const act = resolveRowBudgetAction(rowBf, stalled.length === 1 ? rawRecommendedAction : null);
+            return {
+              row,
+              act,
+              aRank: actionRank(act),
+              pRank: row.primary === true ? 0 : 1,
+              fRank: feasRank(rowBf),
+              idKey: text(row.id) ?? `~${String(idx).padStart(4, '0')}`,
+            };
+          });
+          scored.sort((a, b) =>
+            a.aRank !== b.aRank
+              ? a.aRank - b.aRank
+              : a.pRank !== b.pRank
+                ? a.pRank - b.pRank
+                : a.fRank !== b.fRank
+                  ? a.fRank - b.fRank
+                  : a.idKey < b.idKey
+                    ? -1
+                    : a.idKey > b.idKey
+                      ? 1
+                      : 0,
+          );
+          const bestAction = scored[0]!.act;
+          const explicitSelectedId = text(tg.selected_metric_id);
+          const matchedExplicit = explicitSelectedId
+            ? scored.find(item => text(item.row.id) === explicitSelectedId && item.act === bestAction)
+            : undefined;
+          const winner = matchedExplicit ?? scored[0]!;
+          selectedStalled = winner.row;
+          recommendedAction = winner.act;
+        } else {
+          recommendedAction =
+            rawRecommendedAction || 'branch_counterfactual_architecture_from_best_checkpoint';
+        }
+      }
+      const deadEndExclusions = selectedStalled
+        ? list(selectedStalled.dead_end_exclusions)
+            .map(item => text(item))
+            .filter((item): item is string => Boolean(item))
+        : [];
+      const bf = selectedStalled ? record(selectedStalled.budget_feasibility) : {};
+      const bfStatus = text(bf.status);
+      const remainingWorkWindowMinutes =
+        typeof bf.remaining_work_window_minutes === 'number' && Number.isFinite(bf.remaining_work_window_minutes)
+          ? bf.remaining_work_window_minutes
+          : null;
+      const switchMechanismDisposition = text(bf.switch_mechanism_disposition);
+      const boundedProbeStatus = text(bf.bounded_probe_status);
+      const boundedProbeDisposition = text(bf.bounded_probe_disposition);
+      const reversibleProbeFeasible =
+        typeof bf.reversible_probe_feasible === 'boolean' ? bf.reversible_probe_feasible : null;
+      const prRaw = selectedStalled?.plateau_reason;
+      const plateauReason =
+        prRaw === 'step_decay_or_non_advancing' || prRaw === 'token_roi_collapsed'
+          ? prRaw
+          : null;
       turnGuidance = {
         kind,
-        recommendedAction: text(tg.recommended_action) ?? '',
+        recommendedAction,
+        selectedMetricId: selectedStalled ? text(selectedStalled.id) : text(tg.selected_metric_id),
         failingGateIds: list(tg.failing_gates)
           .map(item => text(record(item).id))
           .filter((id): id is string => Boolean(id)),
-        bestCandidateRef: stalled.length > 0 ? text(stalled[0]!.best_candidate_ref) : null,
+        bestCandidateRef: selectedStalled ? text(selectedStalled.best_candidate_ref) : null,
+        probeCandidateRef: noiseLimited.length > 0 ? text(noiseLimited[0]!.probe_candidate_ref) : null,
+        deadEndExclusions,
+        budgetFeasibilityStatus: bfStatus,
+        remainingWorkWindowMinutes,
+        switchMechanismDisposition,
+        boundedProbeStatus,
+        boundedProbeDisposition,
+        reversibleProbeFeasible,
+        plateauReason,
       };
     }
   }

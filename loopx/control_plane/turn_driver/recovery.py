@@ -403,11 +403,20 @@ def host_result_contract_retry_remediation(
         )
         safe_summary = _redact_remediation_detail(raw_summary, limit=240)
         if autonomous_replan:
+            stride_hint = (
+                " For stride_review_basis_mismatch, cite only delivered evidence_ref IDs from "
+                "review.recent_evidence or decision_followthrough (never previous_decision.evidence_ref), "
+                "and set previous_review.adoption='unknown' and goal_gain='unknown' (plus "
+                "information_gain='unknown' when decision_followthrough.observations is empty) when "
+                "no subsequent observation links to planned_work."
+                if "stride_review_basis_mismatch" in str(raw_summary)
+                else ""
+            )
             return (
                 f"Prior autonomous_replan validation failed: {safe_summary}. "
                 "Fix the rejected fields (keep replan_successor_json.text <= 600 chars, and when "
                 "changing durable vision fields include path_delta with "
-                "schema_version='goal_path_delta_v0' and outcome='replan' or omit agent_vision_json)."
+                f"schema_version='goal_path_delta_v0' and outcome='replan' or omit agent_vision_json).{stride_hint}"
             )
         return (
             f"Prior task validation failed: {safe_summary}. "

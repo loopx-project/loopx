@@ -107,6 +107,7 @@ function memoryBindingStore() {
         taskBody: "",
         autoResume: true,
         terminal: false,
+        pauseReason: "",
         generation: 0,
         schedulerToken: "",
         unchangedPolls: 0,
@@ -380,25 +381,23 @@ test("fails closed with a bounded retry after a quota probe failure", async () =
 })
 
 
-test("a user-driven prompt pauses auto-resume and cancels the scheduled timer", async () => {
+test("a user-driven in-band guidance prompt cancels the scheduled timer without disabling auto-resume", async () => {
   const fixture = harness(backoffDecision())
   fixture.loop.bind("session-pause", fixture.services)
   await fixture.activate("session-pause")
   await fixture.loop.settle("session-pause")
   assert.equal(fixture.scheduled.length, 1)
-  const notifyBefore = fixture.calls.notify
 
   await fixture.loop.userPrompt("session-pause", "change direction")
 
   const binding = await fixture.store.read("session-pause")
-  assert.equal(binding.autoResume, false)
-  assert.equal(binding.pauseReason, "user_prompt")
+  assert.equal(binding.autoResume, true)
+  assert.equal(binding.pauseReason, "")
   assert.equal(fixture.scheduled[0].cleared, true)
-  assert.equal(fixture.calls.notify, notifyBefore + 1)
 
   const probesBefore = fixture.calls.quota
   await fixture.loop.settle("session-pause")
-  assert.equal(fixture.calls.quota, probesBefore)
+  assert.equal(fixture.calls.quota, probesBefore + 1)
 })
 
 
@@ -476,27 +475,21 @@ test("an injected follow-up prompt keeps auto-resume armed", async () => {
 })
 
 
-test("no caller flag exempts a foreign prompt from pausing auto-resume", async () => {
+test("no caller flag alters in-band deferral of a foreign prompt", async () => {
   const fixture = harness(backoffDecision())
   fixture.loop.bind("session-foreign-prompt", fixture.services)
   await fixture.activate("session-foreign-prompt")
   await fixture.loop.settle("session-foreign-prompt")
   assert.equal(fixture.scheduled.length, 1)
-  const notifyBefore = fixture.calls.notify
 
-  // Pi compacts before it emits before_agent_start for a submitted prompt, so a
-  // prompt that follows a compaction is owner input, not host housekeeping. An
-  // option claiming a host origin must not turn it back into an armed
-  // continuation, and the pause must stay visible.
   await fixture.loop.userPrompt("session-foreign-prompt", "## Goal\n- continue after compaction", {
     hostGenerated: true,
   })
 
   const binding = await fixture.store.read("session-foreign-prompt")
-  assert.equal(binding.autoResume, false)
-  assert.equal(binding.pauseReason, "user_prompt")
+  assert.equal(binding.autoResume, true)
+  assert.equal(binding.pauseReason, "")
   assert.equal(fixture.scheduled[0].cleared, true)
-  assert.equal(fixture.calls.notify, notifyBefore + 1)
 })
 
 
@@ -543,7 +536,7 @@ test("session_shutdown clears every scheduled timer", async () => {
 })
 
 
-test("user intervention during an in-flight probe stops continuation", async () => {
+test("user guidance during an in-flight probe defers mid-turn injection while keeping auto-resume armed", async () => {
   let releaseDecision
   const pendingDecision = new Promise((resolve) => {
     releaseDecision = resolve
@@ -562,7 +555,75 @@ test("user intervention during an in-flight probe stops continuation", async () 
   await settled
 
   assert.equal(fixture.calls.send, 0)
-  assert.equal((await fixture.store.read("session-intervention")).autoResume, false)
+  assert.equal((await fixture.store.read("session-intervention")).autoResume, true)
+})
+
+
+test("owner guidance invalidates a pre-guidance in-flight probe so settle obtains fresh admission", async () => {
+  let releaseOldProbe
+  const oldProbe = new Promise((resolve) => {
+    releaseOldProbe = resolve
+  })
+  const probeCalls = []
+  let resolveFreshCalled
+  const freshCalled = new Promise((resolve) => {
+    resolveFreshCalled = resolve
+  })
+  const fixture = harness(null)
+  const store = fixture.store
+  const calls = fixture.calls
+  let freshProbeResolver
+  const loop = createGoalLoop({
+    quotaProbe: async (binding) => {
+      calls.quota += 1
+      probeCalls.push(calls.quota)
+      if (calls.quota === 1) return oldProbe
+      resolveFreshCalled()
+      return new Promise((resolve) => {
+        freshProbeResolver = resolve
+      })
+    },
+    sendPrompt: async (prompt) => {
+      calls.send += 1
+      calls.prompts.push(prompt)
+    },
+    setTimer: fixture.setTimer,
+    clearTimer: fixture.clearTimer,
+  })
+  loop.bind("session-stale-guidance-probe", fixture.services)
+  await activateWithAuthority(loop, "session-stale-guidance-probe", {
+    goalId: "goal-stale-guidance",
+    taskBody: "LoopX task body",
+  })
+
+  // Start pre-guidance evaluation whose quota probe remains pending.
+  const preGuidanceSettle = loop.settle("session-stale-guidance-probe")
+  for (let index = 0; index < 5 && calls.quota === 0; index += 1) {
+    await Promise.resolve()
+  }
+  assert.equal(calls.quota, 1)
+
+  // Owner sends in-band guidance and the guidance turn settles BEFORE the old probe resolves.
+  await loop.ownerInput("session-stale-guidance-probe")
+  const postGuidanceSettle = loop.settle("session-stale-guidance-probe")
+  await freshCalled
+  assert.equal(calls.quota, 2, "settle after owner guidance must obtain fresh admission instead of coalescing")
+
+  // Stale pre-guidance probe returns run_now AFTER settle lifted guidanceFence: must be ignored!
+  releaseOldProbe({ should_run: true, scheduler_hint: { action: "run_now" } })
+  await preGuidanceSettle
+  assert.equal(calls.send, 0, "stale pre-guidance run_now must never dispatch after guidance settles")
+
+  // Fresh post-guidance probe returns Core pause: must be honored.
+  freshProbeResolver({
+    should_run: false,
+    scheduler_hint: { action: "stop_until_explicit_resume", reason: "core_paused" },
+  })
+  await postGuidanceSettle
+
+  assert.equal(calls.quota, 2)
+  assert.equal(calls.send, 0)
+  assert.equal((await store.read("session-stale-guidance-probe")).autoResume, false)
 })
 
 
@@ -1329,9 +1390,9 @@ test("stale userPrompt write after re-activate cannot pause new goal", async () 
   })
   assert.equal(calls.notify, 1)
 
-  // userPrompt enters; after reading the old binding, its CAS write is
+  // explicit pause enters; after reading the old binding, its CAS write is
   // blocked before committing autoResume=false.
-  const promptPromise = loop.userPrompt("session-user-prompt-race", "intervention")
+  const promptPromise = loop.pause("session-user-prompt-race", "explicit_pause")
   await writeBlockedPromise
 
   // Re-activate the same session with a new goal while the old userPrompt
@@ -1745,27 +1806,27 @@ test("file-backed Core pause survives a new loop instance and resume rechecks ad
 })
 
 
-test("explicit owner input ignores text equality and duplicate starts do not re-pause", async () => {
+test("explicit pause deduplicates concurrent calls and preserves pause reason", async () => {
   const f = harness({ should_run: true })
   f.loop.bind("owner", f.services)
   await f.activate("owner")
   await f.loop.settle("owner")
   const before = await f.store.read("owner")
-  await Promise.all([f.loop.ownerInput("owner"), f.loop.ownerInput("owner")])
-  await f.loop.ownerInput("owner")
+  await Promise.all([f.loop.pause("owner", "explicit_pause"), f.loop.pause("owner", "explicit_pause")])
+  await f.loop.pause("owner", "explicit_pause")
   await f.loop.userPrompt("owner", before.lastInjectedPrompt)
   await f.loop.userPrompt("owner", "expanded input")
   const paused = await f.store.read("owner")
   assert.equal(paused.autoResume, false)
   assert.equal(paused.generation, before.generation + 1)
-  assert.equal(paused.pauseReason, "user_prompt")
+  assert.equal(paused.pauseReason, "explicit_pause")
   assert.equal(f.calls.notify, 2) // activation + one pause
   await f.loop.settle("owner")
   assert.equal(f.calls.send, 1)
 })
 
 for (const failure of ["read", "write", "cas"]) {
-  test("input pause " + failure + " failure keeps dispatch revoked until successful resume", async () => {
+  test("explicit pause " + failure + " failure keeps dispatch revoked until successful resume", async () => {
     const f = harness(backoffDecision())
     const notices = []
     const inner = f.store
@@ -1789,7 +1850,7 @@ for (const failure of ["read", "write", "cas"]) {
     await f.loop.settle("fault")
     const timer = f.scheduled.at(-1)
     fail = true
-    await f.loop.ownerInput("fault")
+    await f.loop.pause("fault", "explicit_pause")
     fail = false
     assert.equal((await inner.read("fault")).autoResume, true, "persistence did not succeed")
     assert.equal(notices.at(-1).kind, "error")
@@ -1811,7 +1872,7 @@ for (const failure of ["read", "write", "cas"]) {
   })
 }
 
-test("owner input fences a committed dispatch while its pause cannot be persisted", async () => {
+test("explicit pause fences a committed dispatch while its pause cannot be persisted", async () => {
   const f = harness({ should_run: true })
   const entered = Promise.withResolvers(), release = Promise.withResolvers()
   let failPause = false
@@ -1832,14 +1893,14 @@ test("owner input fences a committed dispatch while its pause cannot be persiste
   const pending = f.loop.settle("dispatch")
   await entered.promise
   failPause = true
-  await f.loop.ownerInput("dispatch")
+  await f.loop.pause("dispatch", "explicit_pause")
   release.resolve()
   await pending
   assert.equal(f.calls.send, 0)
   assert.equal(f.scheduled.length, 0)
 })
 
-test("input revokes synchronously while its state read is pending", async () => {
+test("explicit pause revokes synchronously while its state read is pending", async () => {
   const probe = Promise.withResolvers(), probeStarted = Promise.withResolvers()
   const readStarted = Promise.withResolvers(), releaseRead = Promise.withResolvers()
   const f = harness(() => { probeStarted.resolve(); return probe.promise })
@@ -1860,7 +1921,7 @@ test("input revokes synchronously while its state read is pending", async () => 
   const evaluation = f.loop.settle("pending")
   await probeStarted.promise
   blockRead = true
-  const pause = f.loop.ownerInput("pending")
+  const pause = f.loop.pause("pending", "explicit_pause")
   await readStarted.promise
   probe.resolve({ should_run: true })
   await evaluation
@@ -1870,7 +1931,7 @@ test("input revokes synchronously while its state read is pending", async () => 
   assert.equal((await f.store.read("pending")).autoResume, false)
 })
 
-test("a newer activation fences a delayed owner-input read", async () => {
+test("a newer activation fences a delayed explicit-pause read", async () => {
   const entered = Promise.withResolvers(), release = Promise.withResolvers()
   const f = harness({ should_run: true })
   let blockRead = false
@@ -1888,7 +1949,7 @@ test("a newer activation fences a delayed owner-input read", async () => {
   f.loop.bind("replacement", {...f.services, store})
   await f.activate("replacement")
   blockRead = true
-  const pause = f.loop.ownerInput("replacement")
+  const pause = f.loop.pause("replacement", "explicit_pause")
   await entered.promise
   await f.activate("replacement", {taskBody: "new task"})
   release.resolve()
@@ -1898,7 +1959,7 @@ test("a newer activation fences a delayed owner-input read", async () => {
   assert.deepEqual(f.calls.messages, ["new task"])
 })
 
-test("input revocation is scoped to its session and survives a runtime restart on disk", async t => {
+test("explicit pause revocation is scoped to its session and survives a runtime restart on disk", async t => {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "pi-input-pause-"))
   t.after(() => fs.rm(root, {recursive: true, force: true}))
   const store = createBindingStore(root)
@@ -1907,7 +1968,7 @@ test("input revocation is scoped to its session and survives a runtime restart o
     f.loop.bind(key, {...f.services, store})
     await f.activate(key)
   }
-  await f.loop.ownerInput("a")
+  await f.loop.pause("a", "explicit_pause")
   await f.loop.settle("a")
   await f.loop.settle("b")
   assert.equal(f.calls.send, 1)
@@ -1923,7 +1984,7 @@ test("input revocation is scoped to its session and survives a runtime restart o
   restarted.loop.dispose()
 })
 
-test("new input during resume does not coalesce into the pre-resume pause", async () => {
+test("new explicit pause during resume does not coalesce into the pre-resume pause", async () => {
   const f = harness({ should_run: true })
   const firstPause = Promise.withResolvers(), releasePause = Promise.withResolvers()
   const resuming = Promise.withResolvers(), releaseResume = Promise.withResolvers()
@@ -1945,12 +2006,12 @@ test("new input during resume does not coalesce into the pre-resume pause", asyn
   }
   f.loop.bind("overlap", {...f.services, store})
   await f.activate("overlap")
-  const oldPause = f.loop.ownerInput("overlap")
+  const oldPause = f.loop.pause("overlap", "explicit_pause")
   await firstPause.promise
   gateResume = true
   const resume = f.loop.resume("overlap")
   await resuming.promise
-  const newPause = f.loop.ownerInput("overlap")
+  const newPause = f.loop.pause("overlap", "explicit_pause")
   releaseResume.resolve()
   await resume
   releasePause.resolve()
@@ -1960,13 +2021,10 @@ test("new input during resume does not coalesce into the pre-resume pause", asyn
   assert.equal(f.calls.send, 0)
 })
 
-for (const [operation, inputKind] of [
-  ["resume", "explicit"], ["activation", "explicit"],
-  ["resume", "fallback"], ["activation", "fallback"],
-]) {
+for (const operation of ["resume", "activation"]) {
   for (const phase of ["read", "write"]) {
-    test(`${inputKind} input during a pending ${operation} ${phase} stays paused after restart`, async t => {
-      const root = await fs.mkdtemp(path.join(os.tmpdir(), "pi-rearm-input-"))
+    test(`explicit pause during a pending ${operation} ${phase} stays paused after restart`, async t => {
+      const root = await fs.mkdtemp(path.join(os.tmpdir(), "pi-rearm-pause-"))
       t.after(() => fs.rm(root, { recursive: true, force: true }))
       const disk = createBindingStore(root)
       const f = harness({ should_run: true })
@@ -1987,8 +2045,6 @@ for (const [operation, inputKind] of [
             pendingRead = false
             return paused
           }
-          // The blocked re-arm has not changed the file. Return its actual
-          // paused snapshot synchronously to fix this ordering without timers.
           if (pendingRead || pendingWrite) return paused
           return disk.read(key)
         },
@@ -2007,20 +2063,17 @@ for (const [operation, inputKind] of [
       const rearm = operation === "resume"
         ? f.loop.resume("durable-race") : f.activate("durable-race")
       await entered.promise
-      const pause = () => inputKind === "explicit"
-        ? f.loop.ownerInput("durable-race")
-        : f.loop.userPrompt("durable-race", "Inspect the new result")
-      const input = pause()
-      const duplicate = pause()
+      const first = f.loop.pause("durable-race", "explicit_pause")
+      const duplicate = f.loop.pause("durable-race", "explicit_pause")
       await f.loop.settle("durable-race")
-      assert.equal(f.calls.send, 0, "input revokes dispatch before the older operation finishes")
+      assert.equal(f.calls.send, 0, "explicit pause revokes dispatch before the older operation finishes")
       release.resolve()
       assert.equal(await rearm, null, "the older operation cannot report a successful re-arm")
-      await Promise.all([input, duplicate])
+      await Promise.all([first, duplicate])
       const saved = await disk.read("durable-race")
-      assert.equal(saved.autoResume, false, "newer input must be persisted after the older re-arm")
-      assert.equal(saved.pauseReason, phase === "read" ? "aborted" : "user_prompt")
-      await f.loop.ownerInput("durable-race")
+      assert.equal(saved.autoResume, false, "newer pause must be persisted after the older re-arm")
+      assert.equal(saved.pauseReason, phase === "read" ? "aborted" : "explicit_pause")
+      await f.loop.pause("durable-race", "explicit_pause")
       assert.equal((await disk.read("durable-race")).generation, saved.generation)
       f.loop.dispose()
 
@@ -2037,7 +2090,7 @@ for (const [operation, inputKind] of [
   }
 }
 
-test("input waits for an older activation even after a newer re-arm finishes", async () => {
+test("explicit pause waits for an older activation even after a newer re-arm finishes", async () => {
   const f = harness({ should_run: true })
   f.loop.bind("multiple", f.services)
   await f.activate("multiple", { autoResume: false })
@@ -2058,7 +2111,7 @@ test("input waits for an older activation even after a newer re-arm finishes", a
   const older = f.activate("multiple")
   await entered.promise
   await f.activate("multiple")
-  const pause = f.loop.ownerInput("multiple")
+  const pause = f.loop.pause("multiple", "explicit_pause")
   await f.loop.settle("multiple")
   assert.equal(f.calls.send, 0)
   release.resolve()
@@ -2069,7 +2122,7 @@ test("input waits for an older activation even after a newer re-arm finishes", a
   f.loop.dispose()
 })
 
-test("a later explicit resume supersedes input waiting for an older resume", async () => {
+test("a later explicit resume supersedes explicit pause waiting for an older resume", async () => {
   const f = harness({ should_run: true })
   f.loop.bind("later", f.services)
   await f.activate("later", { autoResume: false })
@@ -2089,7 +2142,7 @@ test("a later explicit resume supersedes input waiting for an older resume", asy
   f.loop.bind("later", { ...f.services, store })
   const older = f.loop.resume("later")
   await entered.promise
-  const pause = f.loop.ownerInput("later")
+  const pause = f.loop.pause("later", "explicit_pause")
   assert.ok(await f.loop.resume("later"))
   release.resolve()
   await Promise.all([older, pause])
@@ -2099,7 +2152,7 @@ test("a later explicit resume supersedes input waiting for an older resume", asy
   f.loop.dispose()
 })
 
-test("a failed pending resume does not prevent input from retaining a saved pause", async () => {
+test("a failed pending resume does not prevent explicit pause from retaining a saved pause", async () => {
   const f = harness({ should_run: true })
   f.loop.bind("failed-rearm", f.services)
   await f.activate("failed-rearm", { autoResume: false, pauseReason: "aborted" })
@@ -2118,7 +2171,7 @@ test("a failed pending resume does not prevent input from retaining a saved paus
   f.loop.bind("failed-rearm", { ...f.services, store })
   const failed = assert.rejects(f.loop.resume("failed-rearm"), /synthetic resume failure/)
   await entered.promise
-  const pause = f.loop.ownerInput("failed-rearm")
+  const pause = f.loop.pause("failed-rearm", "explicit_pause")
   release.resolve()
   await Promise.all([failed, pause])
   assert.equal((await f.store.read("failed-rearm")).autoResume, false)
@@ -2130,58 +2183,7 @@ test("a failed pending resume does not prevent input from retaining a saved paus
   f.loop.dispose()
 })
 
-for (const laterResume of [false, true]) {
-  test(`fallback classification spanning a completed resume honors later resume=${laterResume}`, async t => {
-    const f = harness({ should_run: true })
-    let idle = false // The foreign run is starting while its source is classified.
-    t.after(() => f.loop.dispose())
-    f.loop.bind("classify", f.services)
-    await f.activate("classify", { autoResume: false })
-    const writing = Promise.withResolvers(), releaseWrite = Promise.withResolvers()
-    const reading = Promise.withResolvers(), releaseRead = Promise.withResolvers()
-    let blockWrite = true, blockRead = false
-    const store = {
-      async read(key) {
-        const value = await f.store.read(key)
-        if (blockRead) {
-          blockRead = false
-          reading.resolve()
-          await releaseRead.promise
-        }
-        return value
-      },
-      async write(key, changes, expected) {
-        if (blockWrite && changes.autoResume === true) {
-          blockWrite = false
-          writing.resolve()
-          await releaseWrite.promise
-        }
-        return f.store.write(key, changes, expected)
-      },
-    }
-    f.loop.bind("classify", { ...f.services, store, isIdle: () => idle })
-    const resume = f.loop.resume("classify")
-    await writing.promise
-    blockRead = true
-    const input = f.loop.userPrompt("classify", "Inspect the new result")
-    // Let the older resume finish while classification can still be pending.
-    releaseWrite.resolve()
-    await resume
-    // A dropped input may finish without ever attempting classification.
-    await Promise.race([reading.promise, input])
-    blockRead = false
-    if (laterResume) await f.loop.resume("classify")
-    releaseRead.resolve()
-    await input
-    assert.equal((await f.store.read("classify")).autoResume, laterResume)
-    idle = true
-    await f.loop.settle("classify")
-    assert.equal(f.calls.quota, Number(laterResume))
-    assert.equal(f.calls.send, Number(laterResume))
-  })
-}
-
-test("failed fallback classification keeps a pending resume locally revoked", async t => {
+test("failed explicit pause read keeps a pending resume locally revoked", async t => {
   const f = harness({ should_run: true })
   t.after(() => f.loop.dispose())
   f.loop.bind("read-failure", f.services)
@@ -2191,7 +2193,7 @@ test("failed fallback classification keeps a pending resume locally revoked", as
   const notices = []
   const store = {
     read(key) {
-      if (failRead) throw new Error("synthetic classification failure")
+      if (failRead) throw new Error("synthetic pause read failure")
       return f.store.read(key)
     },
     async write(key, changes, expected) {
@@ -2207,9 +2209,9 @@ test("failed fallback classification keeps a pending resume locally revoked", as
   const resume = f.loop.resume("read-failure")
   await entered.promise
   failRead = true
-  const input = f.loop.userPrompt("read-failure", "Inspect the new result")
+  const pause = f.loop.pause("read-failure", "explicit_pause")
   release.resolve()
-  await Promise.all([resume, input])
+  await Promise.all([resume, pause])
   failRead = false
   assert.ok(notices.some(([text, kind]) => kind === "error" && /could not be saved/.test(text)))
   await f.loop.settle("read-failure")

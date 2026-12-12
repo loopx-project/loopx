@@ -873,6 +873,7 @@ def test_collect_signal_monitor_key_presence_and_quiet_zero_todo_reads(
         seen_rearm_cmds.append(list(cmd_args))
         return {"ok": True}
 
+    controller.write_goal_registry(str(actor["goal_id"]))
     monkeypatch.setattr(
         steward_monitor_signals, "is_exhausted_zero_write_followup_todo", lambda *_a, **_kw: True
     )
@@ -1105,6 +1106,33 @@ def test_idle_pumps_use_scheduler_deadlines_without_dispatch(
         "fixture": 1000.0 + expected_wait,
         f"session.{managed['session_id']}": 1000.0 + expected_wait,
     }
+
+
+@pytest.mark.parametrize("status,kind,replayed,capped,wake", [
+    ("committed", "validated_progress", False, False, True),
+    ("committed", "replan_required", False, False, True),
+    ("committed", "wait", False, False, False),
+    ("failed", "validated_progress", False, False, False),
+    ("committed", "validated_progress", True, False, False),
+    ("committed", "validated_progress", False, True, False),
+])
+def test_managed_wake_retains_other_sessions_and_failure_deadlines(
+    tmp_path: Path, status: str, kind: str, replayed: bool, capped: bool, wake: bool,
+) -> None:
+    from loopx.control_plane.turn_driver.loop_controller import DEFAULT_BOUNDED_PROGRESS_MAX_TURNS
+
+    ctrl = _StubController(tmp_path)
+    cache = {"session.original": 1060.0, "session.other": 1050.0, "failure.continuation.session.original": 1120.0}
+    setattr(ctrl, "_steward_monitor_next_check", cache)
+    client = "managed.advancement.example"
+    if capped:
+        client += f".progress.{DEFAULT_BOUNDED_PROGRESS_MAX_TURNS - 1}"
+    steward_monitor_pump.wake_managed_continuation(_as_controller(ctrl), "original", {
+        "status": "completed", "client_turn_id": client,
+        "response": {"native_loopx": {"status": status, "result_kind": kind, "replayed": replayed}},
+    })
+    assert cache.get("session.original") == (None if wake else 1060.0)
+    assert cache["session.other"] == 1050.0 and cache["failure.continuation.session.original"] == 1120.0
 
 
 def test_steward_pump_failure_backoff_dedup_and_clear(

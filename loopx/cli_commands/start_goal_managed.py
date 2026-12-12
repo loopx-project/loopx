@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from collections.abc import Mapping
 import json
 import math
 import os
@@ -14,7 +15,12 @@ from ..bootstrap import DEFAULT_DOMAIN, bootstrap_project, initialize_first_goal
 from ..cli_runtime import add_subcommand_format
 from ..control_plane.effect_runtime import _node_executable
 from ..control_plane.goals.source_session_registry_state import canonical_digest
-from ..control_plane.projects.identity import GoalCreationConflictError, default_goal_id, derive_goal_display_name
+from ..control_plane.projects.identity import (
+    GoalCreationConflictError,
+    default_goal_id,
+    derive_goal_display_name,
+    legacy_derive_goal_display_name,
+)
 from ..control_plane.quota.turn_envelope import COMPLETE_TURN_HOST_REQUEST_SCHEMA
 from ..control_plane.todos.mutation_api import add_goal_todo, update_goal_todo
 from ..control_plane.turn_driver.command_validation import build_loopx_turn_command_validator, normalize_host_argv
@@ -143,6 +149,39 @@ def _register_first_goal(
     return resume
 
 
+def _start_operation_id(identity_fields: Mapping[str, object], title: str | None) -> str:
+    digest = canonical_digest({**identity_fields, "title": title})
+    return "start-" + digest.removeprefix("sha256:")[:32]
+
+
+def _resolve_first_turn_identity(
+    *,
+    explicit_display_name: str | None,
+    objective: str,
+    registered_goal: Mapping[str, Any] | None,
+    identity_fields: Mapping[str, object],
+) -> tuple[str | None, str]:
+    display_name = explicit_display_name or derive_goal_display_name(objective)
+    operation_id = _start_operation_id(identity_fields, display_name)
+    if (
+        explicit_display_name
+        or registered_goal is None
+        or registered_goal.get("creation_operation_id") == operation_id
+    ):
+        return display_name, operation_id
+    # Upgrade compatibility (refs #10702): recognize Goals created under the
+    # pre-#10702 auto-derived default title while rejecting explicitly named
+    # Goals when --display-name is omitted on replay or retry.
+    legacy_title = legacy_derive_goal_display_name(objective)
+    legacy_operation_id = _start_operation_id(identity_fields, legacy_title)
+    if (
+        registered_goal.get("display_name") == legacy_title
+        and registered_goal.get("creation_operation_id") == legacy_operation_id
+    ):
+        return legacy_title, legacy_operation_id
+    return display_name, operation_id
+
+
 def execute_managed_start(
     args: argparse.Namespace, *, runtime_root_arg: str | None, explicit_registry: Path | None,
 ) -> dict[str, Any]:
@@ -179,7 +218,7 @@ def execute_managed_start(
         registry or {"common_runtime_root": str(project / ".loopx/runtime")},
         runtime_root_arg, registry_path=registry_path,
     ).resolve()
-    display_name = args.display_name or derive_goal_display_name(objective)
+    registered_goal = find_registry_goal(registry, goal_id)
     launch_identity: dict[str, object] = (
         {"adapter": host_argv} if host_argv is not None
         else {"host": turn_args.host, "binary": turn_args.codex_bin, "sandbox": turn_args.codex_sandbox}
@@ -208,12 +247,16 @@ def execute_managed_start(
             turn_args.codex_sandbox = "workspace-write"
             launch_identity["write_dir"] = str(directory)
         write_scope = [scope]
-    digest = canonical_digest({
-        "project": str(project), "runtime_root": str(runtime_root),
-        "goal_id": goal_id, "agent_id": agent_id, "goal": objective, "title": display_name,
-        **launch_identity, "validator": validator_argv,
-    })
-    operation_id = "start-" + digest.removeprefix("sha256:")[:32]
+    display_name, operation_id = _resolve_first_turn_identity(
+        explicit_display_name=args.display_name,
+        objective=objective,
+        registered_goal=registered_goal,
+        identity_fields={
+            "project": str(project), "runtime_root": str(runtime_root),
+            "goal_id": goal_id, "agent_id": agent_id, "goal": objective,
+            **launch_identity, "validator": validator_argv,
+        },
+    )
     if getattr(args, "retry_failed_turn", False):
         goal = find_registry_goal(registry, goal_id)
         if goal is None or goal.get("creation_operation_id") != operation_id or goal.get("repo") != str(project):

@@ -61,7 +61,7 @@ Verify that the returned `loopx_stage2_clean_slate_readiness_v0` receipt reports
 - **Cold-Start Input:** A clean target workspace with an eager PyTorch reference operator or deterministic offline token-block hash trace JSONL, plus a single-paragraph throughput/hit-rate optimization objective.
 - **Expected Autonomous `AcceptanceTree` Evolution:**
   - **Turn 1 (`Default-On`):** Agent extracts a `100%` deterministic Reference-Oracle `GateNode` (e.g., numerical equivalence across unaligned/edge shapes or exact block-hit parity with zero memory leak) as a hard prerequisite to the speedup/throughput `MetricNode`.
-  - **Deep-Water Escalation (`Auto-Escalated`):** Out-of-tree read-only sealing freezes skewed long-context holdout distributions; `paired_abba` interleaves baseline and candidate runs on the same parent state to cancel thermal/load drift; consecutive `<1.5%` marginal gains trigger `L4` counterfactual structural branching.
+  - **Deep-Water Escalation (`Auto-Escalated`):** Out-of-tree read-only sealing freezes skewed long-context holdout distributions; `paired_abba` interleaves baseline and candidate runs on the same parent state to cancel thermal/load drift (and re-verifies micro-gains falling inside the empirical noise floor); noise-cleared self-calibrated step decay or marginal Token-ROI collapse (`evaluateTrajectoryPlateau`) triggers `L4` counterfactual structural branching.
   - **Efficiency Receipt Capture:** After both the Reference-Oracle `GateNode` and `MetricNode` complete on the same candidate and acceptance basis, project CLI step and token efficiency from the session rollout:
 
 ```bash
@@ -93,4 +93,4 @@ When a clean-slate Stage-2 session encounters harness friction, **do not patch b
 1. **`turn_1_bootstrap` friction:** Cold-start `GateNode` / `MetricNode` extraction missed an implicit invariant or required manual configuration -> improve general Turn-1 `AcceptanceTree` extraction prompts/schemas.
 2. **`gate_tightening` friction:** Appending a regression counterexample or freezing an out-of-tree holdout required boilerplate commands -> improve `AcceptanceTree` append helpers or `out_of_tree_seal` ergonomics.
 3. **`metric_measurement` friction:** Measurement noise, profiler output bloat, or missing `cli_steps` / `total_tokens` attribution distorted ratchet decisions -> improve `paired_abba`, bounded profiler summary leaves, or `metric-efficiency-receipt` projection.
-4. **`stall_replan` friction:** Agent repeated local micro-tweaks past `<1.5%` marginal slope or hit context bloat -> improve `L2` high-watermark folding or `L4` counterfactual branching triggers.
+4. **`stall_replan` friction:** Agent repeated local micro-tweaks past a self-calibrated plateau / Token-ROI collapse or hit context bloat -> improve `L2` high-watermark folding or `L4` counterfactual branching triggers.
