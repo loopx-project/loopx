@@ -466,11 +466,21 @@ def test_leaf_executor_cli_rejects_unrecognized_or_malformed_metric_extractor(
     ("minSignalToNoise", "12"), ("minSignalToNoise", None), ("minSignalToNoise", -1),
     ("varianceThreshold", False), ("varianceThreshold", -0.1), ("varianceThreshold", "0"),
     ("rounds", "3"), ("rounds", True), ("rounds", 0), ("rounds", 1.5), ("rounds", 21),
+    ("sealedHoldout", None), ("sealedHoldout", False), ("sealedHoldout", {}),
+    ("sealedHoldout", {"ok": False, "manifest": {}}), ("sealedHoldout", {"manifest": []}),
+    ("sealedHoldout", {"manifest": {}, "solverWritableRoot": " "}),
+    ("sealedHoldout", {"manifest": {}, "solverWritableRoot": False}),
 ])
 def test_invalid_measurement_options_rejected_before_sampling(
     tmp_path: Path, field: str, value: object,
 ) -> None:
     marker = tmp_path / "sampled"
+    if field == "sealedHoldout" and value == {}:
+        # Forward an actual failed seal receipt, as a caller chaining commands might.
+        failure = _run_leaf_cli("seal", {"sealId": "fixture", "sourceRoot": str(tmp_path)})
+        assert failure.returncode != 0
+        value = json.loads(failure.stdout)
+        assert value["ok"] is False and "manifest" not in value
     command = {"argv": [sys.executable, "-c",
                          "import sys, pathlib; pathlib.Path(sys.argv[1]).touch(); print(10)", str(marker)]}
     result = _run_leaf_cli("run-paired-abba", {

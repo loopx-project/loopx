@@ -114,6 +114,21 @@ function parseCommandSpec(raw: unknown, field: string): CommandMeasurementSpec {
   return spec;
 }
 
+function parseSeal(value: unknown, field: "sealedHoldout" | "verify-seal") {
+  const code = field === "sealedHoldout" ? "invalid_paired_abba_input" : "invalid_verify_seal_input";
+  if (!isRecord(value) || (value.ok !== undefined && value.ok !== true) || !isRecord(value.manifest)) {
+    throw new InvalidCliInputError(code, `Expected a successful ${field} binding with a manifest object`);
+  }
+  const { solverWritableRoot } = value;
+  if (solverWritableRoot !== undefined && (typeof solverWritableRoot !== "string" || !solverWritableRoot.trim())) {
+    throw new InvalidCliInputError(code, `Invalid ${field}.solverWritableRoot: expected a nonempty path`);
+  }
+  return {
+    manifest: value.manifest as unknown as OutOfTreeSealManifest,
+    ...(solverWritableRoot === undefined ? {} : { solverWritableRoot }),
+  };
+}
+
 async function main(): Promise<void> {
   const [subcommand, ...rest] = process.argv.slice(2);
   if (!subcommand || !["seal", "verify-seal", "run-paired-abba"].includes(subcommand)) {
@@ -156,15 +171,8 @@ async function main(): Promise<void> {
     }
 
     if (subcommand === "verify-seal") {
-      if (!isRecord(input.manifest)) {
-        writeError("invalid_verify_seal_input", "Expected 'manifest' object", 2);
-        return;
-      }
-      const result = verifyOutOfTreeSeal(input.manifest as unknown as OutOfTreeSealManifest, {
-        ...(typeof input.solverWritableRoot === "string"
-          ? { solverWritableRoot: input.solverWritableRoot }
-          : {}),
-      });
+      const binding = parseSeal(input, "verify-seal");
+      const result = verifyOutOfTreeSeal(binding.manifest, binding);
       process.stdout.write(`${JSON.stringify(result)}\n`);
       process.exitCode = result.ok ? 0 : 1;
       return;
@@ -208,14 +216,7 @@ async function main(): Promise<void> {
     const candidateSpec = parseCommandSpec(input.candidateCommand, "candidateCommand");
     const baselineSpec = parseCommandSpec(input.baselineCommand, "baselineCommand");
 
-    const sealedHoldout = isRecord(input.sealedHoldout) && isRecord(input.sealedHoldout.manifest)
-      ? {
-          manifest: input.sealedHoldout.manifest as unknown as OutOfTreeSealManifest,
-          ...(typeof input.sealedHoldout.solverWritableRoot === "string"
-            ? { solverWritableRoot: input.sealedHoldout.solverWritableRoot }
-            : {}),
-        }
-      : undefined;
+    const sealedHoldout = input.sealedHoldout === undefined ? undefined : parseSeal(input.sealedHoldout, "sealedHoldout");
 
     const receipt = await runAdaptivePairedLeaf({
       strategy: input.strategy as LeafExecutionStrategy | undefined,
