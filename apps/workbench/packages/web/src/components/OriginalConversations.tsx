@@ -214,10 +214,11 @@ async function launchEmployee(
 }
 
 function AgentConversations({
-  handoffs, initial, goalId, agentId, token, binding, directReader, active = true, externalThreads = [], initialLaunch = null,
+  handoffs, initial, source, goalId, agentId, token, binding, directReader, active = true, externalThreads = [], initialLaunch = null,
 }: {
   handoffs?: AgentHandoff[];
-  initial?: { target: OriginalConversation; cadence: HandoffCadence | null; onSource: () => void };
+  initial?: OriginalConversation;
+  source?: { cadence: HandoffCadence | null; onSource: () => void };
   directReader?: boolean;
   active?: boolean;
   binding?: GoalBinding | null;
@@ -228,7 +229,7 @@ function AgentConversations({
   initialLaunch?: InitialAgentLaunch | null;
 }) {
   const matchedLaunch = initialLaunch && initialLaunch.agentId === agentId ? initialLaunch : null;
-  const [selected, select] = useState<OriginalConversation | null>(() => initial?.target ?? matchedLaunch?.session ?? null);
+  const [selected, select] = useState<OriginalConversation | null>(() => initial ?? matchedLaunch?.session ?? null);
   const [view, setView] = useState<View>({ kind: 'loading' });
   const [refreshError, setRefreshError] = useState(false);
   const [showList, setShowList] = useState(false);
@@ -712,11 +713,22 @@ function AgentConversations({
     {notice.retry && <button type="button" className="ghost" disabled={controlBusy}
       onClick={() => void handleToggleContinue(true)}>{t('loopx.handoff.recheck')}</button>}
   </div>;
+  const sourceTools = handoff && source && (
+    <>
+      <span className="managed-route">
+        <span>{handoff.model} · {handoff.effort}</span>
+        {handoff.subscriptionSlot && <span>{t('loopx.handoff.subscription')} {handoff.subscriptionSlot}</span>}
+        {source.cadence && source.cadence.minIntervalMinutes > 0 &&
+          <span className="agent-handoff-cadence">{cadenceLabel(source.cadence, { showNext: showCadenceTime })}</span>}
+      </span>
+      <button className="ghost" type="button" onClick={source.onSource}>{t('loopx.attached.source')}</button>
+    </>
+  );
   const controls = view.kind === 'history' && selected && canManage && control && (
     <div className="original-managed-bar" data-managed-controls="true">
       <div className="original-managed-actions">
         {initial && continuationSwitch}
-        {handoff && activeTurn && <span role="status">{t('status.running')}</span>}
+        {(initial || handoff) && activeTurn && <span role="status">{t('status.running')}</span>}
         {initial && statusNote}
         {runAction}
         {!initial && continuationSwitch}
@@ -751,15 +763,9 @@ function AgentConversations({
         </li>;
       })}
     </ul>}
-    {initial && handoff && (
+    {initial && (sourceTools || controls) && (
       <div className="attached-tools managed-session-tools" role="group" aria-label={t('loopx.handoff.managed')}>
-        <span className="managed-route">
-          <span>{handoff.model} · {handoff.effort}</span>
-          {handoff.subscriptionSlot && <span>{t('loopx.handoff.subscription')} {handoff.subscriptionSlot}</span>}
-          {initial.cadence && initial.cadence.minIntervalMinutes > 0 &&
-            <span className="agent-handoff-cadence">{cadenceLabel(initial.cadence, { showNext: showCadenceTime })}</span>}
-        </span>
-        <button className="ghost" type="button" onClick={initial.onSource}>{t('loopx.attached.source')}</button>
+        {sourceTools}
         {controls}
       </div>
     )}
@@ -876,9 +882,9 @@ export function ManagedConversation({ handoff, threadId, token, active, onSource
     return () => { controller.abort(); clearTimeout(timer); };
   }, [token, threadId, active, handoff.sessionId]);
   if (!handoff.sessionId || handoff.phase !== 'completed') return null;
-  const target = { goalId, agentId, instance: goalInstanceId, sessionId: handoff.sessionId, updatedAt: null };
+  const initial = { goalId, agentId, instance: goalInstanceId, sessionId: handoff.sessionId, updatedAt: null };
   return <section className="thread attached-history" aria-label={t('loopx.handoff.managed')}>
-    <AgentConversations key={handoff.sessionId} initial={{ target, cadence, onSource }} handoffs={[handoff]} directReader active={active}
+    <AgentConversations key={handoff.sessionId} initial={initial} source={{ cadence, onSource }} handoffs={[handoff]} directReader active={active}
       goalId={goalId} agentId={agentId} token={token} />
   </section>;
 }
