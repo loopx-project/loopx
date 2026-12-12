@@ -393,6 +393,7 @@ export function createEffectRuntimeHandlers(
     ["goal.shared_goal_alignment.project", lazyHandler(() => import("./goals/shared_goal_alignment.ts"), ({projectSharedGoalAlignment}) => projectSharedGoalAlignment)],
     ["goal.shared_goal_alignment.read", lazyHandler(() => import("./goals/shared_goal_governance_runtime.ts"), ({readSharedGoalAlignmentRuntime}) => readSharedGoalAlignmentRuntime)],
     ["goal.shared_goal_work_source.read", lazyHandler(() => import("./goals/shared_goal_governance_runtime.ts"), ({readSharedGoalWorkSourceRuntime}) => readSharedGoalWorkSourceRuntime)],
+    ["goal.shared_goal_sibling_peer_work.project", lazyHandler(() => import("./goals/shared_goal_governance_runtime.ts"), ({projectSharedGoalSiblingPeerWorkRuntime}) => projectSharedGoalSiblingPeerWorkRuntime)],
     ["goal.peer_coordination_digest.project", lazyHandler(() => import("./goals/peer_coordination_digest.ts"), ({projectPeerCoordinationDigest}) => projectPeerCoordinationDigest)],
     ["goal.operator_actions.project", lazyHandler(() => import("./goals/operator_actions.ts"), ({projectGoalOperatorActions}) => projectGoalOperatorActions)],
     ["goal.activation.migrate", lazyHandler(() => import("./goals/activation_migration.ts"), ({migrateGoalActivationMetadata}) => migrateGoalActivationMetadata)],

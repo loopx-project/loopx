@@ -284,6 +284,7 @@ def format_mention_steering_message(
     goal_id: str,
     agent_id: str,
     agent_scoped: bool,
+    sibling_peer_work_guidance: str | None = None,
 ) -> str:
     """Convert one authorized-route Lark @mention into a native steering message."""
     message_id = str(item["message_id"])
@@ -329,9 +330,59 @@ def format_mention_steering_message(
     ]
     if attachments > 0:
         lines.append(f"- Attachments: {attachments}")
+    if isinstance(sibling_peer_work_guidance, str) and sibling_peer_work_guidance.strip():
+        lines.append(sibling_peer_work_guidance.strip())
     if content:
         lines.append(content)
     return "\n".join(lines)
+
+
+def _resolve_mention_sibling_peer_guidance(
+    *,
+    registry_path: Path,
+    runtime_root: Path,
+    goal_id: str,
+    agent_id: str,
+    dedup_scope_key: str | None = None,
+    ingress_id: str | None = None,
+) -> tuple[str | None, str | None]:
+    from ...control_plane.goals.peer_coordination_digest_source import (
+        resolve_steering_sibling_peer_work_guidance,
+    )
+
+    return resolve_steering_sibling_peer_work_guidance(
+        registry_path=registry_path,
+        runtime_root=runtime_root,
+        goal_id=goal_id,
+        agent_id=agent_id,
+        dedup_scope_key=dedup_scope_key,
+        ingress_id=ingress_id,
+    )
+
+
+def _commit_mention_sibling_peer_basis(
+    *,
+    runtime_root: Path,
+    goal_id: str,
+    agent_id: str,
+    dedup_scope_key: str | None,
+    basis_digest: str | None,
+    ingress_id: str | None,
+) -> None:
+    if not dedup_scope_key or not basis_digest:
+        return
+    from ...control_plane.goals.peer_coordination_digest_source import (
+        commit_sibling_peer_work_dedup_basis,
+    )
+
+    commit_sibling_peer_work_dedup_basis(
+        runtime_root=runtime_root,
+        goal_id=goal_id,
+        agent_id=agent_id,
+        dedup_scope_key=dedup_scope_key,
+        basis_digest=basis_digest,
+        ingress_id=ingress_id,
+    )
 
 
 def _resolve_route_inbox(
@@ -549,6 +600,15 @@ def steer_running_inbox(
                 runner=runner,
                 fail_open=True,
             )
+            live_dedup_scope = f"lark-mention-live:{sid}:{tid}"
+            peer_guidance, peer_basis = _resolve_mention_sibling_peer_guidance(
+                registry_path=registry,
+                runtime_root=runtime,
+                goal_id=str(actor["goal_id"]),
+                agent_id=str(actor["agent_id"]),
+                dedup_scope_key=live_dedup_scope,
+                ingress_id=ingress,
+            )
             message = format_mention_steering_message(
                 item,
                 route=route,
@@ -557,6 +617,7 @@ def steer_running_inbox(
                 goal_id=str(actor["goal_id"]),
                 agent_id=str(actor["agent_id"]),
                 agent_scoped=agent_scoped,
+                sibling_peer_work_guidance=peer_guidance,
             )
             adapter_map = getattr(service.controller, "adapters", None)
             live_adapter = adapter_map.get(sid) if isinstance(adapter_map, Mapping) else None
@@ -611,6 +672,14 @@ def steer_running_inbox(
                         runner=runner,
                         fail_open=True,
                     )
+                _commit_mention_sibling_peer_basis(
+                    runtime_root=runtime,
+                    goal_id=str(actor["goal_id"]),
+                    agent_id=str(actor["agent_id"]),
+                    dedup_scope_key=live_dedup_scope,
+                    basis_digest=peer_basis,
+                    ingress_id=ingress,
+                )
                 if target_turn_id:
                     _reconcile_turn_binding_if_terminal(
                         service.controller,
@@ -673,6 +742,14 @@ def steer_running_inbox(
                     runner=runner,
                     fail_open=True,
                 )
+            _commit_mention_sibling_peer_basis(
+                runtime_root=runtime,
+                goal_id=str(actor["goal_id"]),
+                agent_id=str(actor["agent_id"]),
+                dedup_scope_key=live_dedup_scope,
+                basis_digest=peer_basis,
+                ingress_id=ingress,
+            )
             # Reconcile immediately if the Turn finished before binding write or
             # while the immediate `post` was in flight (idempotent under lock).
             _reconcile_turn_binding_if_terminal(
@@ -754,6 +831,12 @@ def deliver_idle_mention(
             runner=runner,
             fail_open=True,
         )
+        peer_guidance, _peer_basis = _resolve_mention_sibling_peer_guidance(
+            registry_path=registry,
+            runtime_root=runtime,
+            goal_id=str(actor["goal_id"]),
+            agent_id=str(actor["agent_id"]),
+        )
         message = format_mention_steering_message(
             item,
             route=route,
@@ -762,6 +845,7 @@ def deliver_idle_mention(
             goal_id=str(actor["goal_id"]),
             agent_id=str(actor["agent_id"]),
             agent_scoped=agent_scoped,
+            sibling_peer_work_guidance=peer_guidance,
         )
         try:
             turn, created = service.controller.enqueue_turn(

@@ -3,9 +3,14 @@ import { createHash } from "node:crypto";
 import test from "node:test";
 
 import {
+  compactPublicWorkTitle,
   MAX_COLLABORATION_OPPORTUNITIES,
   MAX_PEER_FRONTIER_ITEMS,
   projectPeerCoordination,
+  projectSiblingPeerWorkSnapshot,
+  SHARED_GOAL_SIBLING_PEER_SIGNAL_MAX_BYTES,
+  SHARED_GOAL_SIBLING_PEER_WORK_MAX_BYTES,
+  SHARED_GOAL_SIBLING_PEER_WORK_SCHEMA_VERSION,
   type CallerLaneSummary,
   type CollaborationOpportunity,
   type PeerFrontierItem,
@@ -1243,4 +1248,213 @@ test("bounded indexed projectPeerCoordination matches exhaustive reference parit
   const elapsedMs = performance.now() - t0;
   assert.deepEqual(actualLarge, expectedLarge);
   assert.ok(elapsedMs < 25, `expected <25ms for 160x160 projection, got ${elapsedMs.toFixed(2)}ms`);
+});
+
+test("compactPublicWorkTitle redacts Unix/home/Windows local paths without mangling public HTTPS URLs", () => {
+  const redacted = compactPublicWorkTitle(
+    "Fix /Users/alice/Developer/loopx/foo.py & ~/secret/key.pem & C:\\Users\\bob\\repo\\bar.ts for https://github.com/loopx-project/loopx/pull/10879",
+    200,
+  );
+  assert.equal(
+    redacted,
+    "Fix <path> & <path> & <path> for https://github.com/loopx-project/loopx/pull/10879",
+  );
+  assert.equal(compactPublicWorkTitle("   \n\t  "), null);
+});
+
+test("shared_goal_alignment include_titles is opt-in (0-byte default parity) and redacts paths when requested", () => {
+  const baseWorkItems = [
+    {
+      todo_id: "todo_peer_alpha",
+      status: "open",
+      done: false,
+      task_class: "advancement_task",
+      claimed_by: "supervisor-b",
+      priority: "P0",
+      action_kind: "refactor",
+      task_domain: "control_plane",
+      task_repository: "git:github.com/loopx-project/loopx",
+      target_key: "steering",
+      required_write_scopes: ["loopx/control_plane/goals/"],
+      completion_validation_required: true,
+      title: "Refactor /Users/secret/worktree/peer_coordination.ts steering projection",
+      lease: {
+        schema_version: "task_lease_v0",
+        status: "active",
+        owner: "supervisor-b",
+        epoch: 1,
+        version: 1,
+        expires_at: "2026-09-10T00:00:00Z",
+      },
+    },
+  ];
+  const reqBase = {
+    schema_version: "shared_goal_alignment_request_v0",
+    goal_id: "shared-demo",
+    agent_id: "worker-a",
+    source_basis: {
+      revision_basis: "canonical_todo_snapshot",
+      state_event_basis_sequence: 0,
+      source_basis_digest: DIGEST,
+      state_updated_at: null,
+      todo_basis: {
+        source_authority: "sqlite_v0",
+        provider_revision: "rev-1",
+        records_sha256: "a".repeat(64),
+      },
+    },
+    frontier_basis: {
+      basis_source: "unbound",
+      based_on_state_event_sequence: null,
+      last_agent_event_id: null,
+    },
+    open_lane_replan_obligation_required: false,
+    observed_at: "2026-09-09T00:00:00Z",
+    work_items: baseWorkItems,
+  };
+
+  const defaultResult = projectSharedGoalAlignment(reqBase);
+  assert.equal("compact_title" in defaultResult.peer_frontiers[0], false);
+
+  const titledResult = projectSharedGoalAlignment({ ...reqBase, include_titles: true });
+  assert.equal(
+    titledResult.peer_frontiers[0].compact_title,
+    "Refactor <path> steering projection",
+  );
+});
+
+test("projectSiblingPeerWorkSnapshot enforces 0 B single-agent parity, lease/priority ranking, basis dedup, and <=600B/<=240B caps", () => {
+  const activeLease = {
+    schema_version: "task_lease_v0",
+    status: "active",
+    owner: "supervisor-b",
+    epoch: 2,
+    version: 1,
+    expires_at: "2026-12-12T00:00:00Z",
+  };
+  const items = [
+    {
+      todo_id: "todo_self_1",
+      status: "open",
+      claimed_by: "worker-a",
+      priority: "P0",
+      title: "My own task",
+    },
+    {
+      todo_id: "todo_monitor_1",
+      status: "open",
+      task_class: "continuous_monitor",
+      claimed_by: "supervisor-b",
+      priority: "P0",
+      title: "Standing background cron monitor",
+      lease: activeLease,
+    },
+    {
+      todo_id: "todo_unleased_p0",
+      status: "open",
+      claimed_by: "reviewer-c",
+      priority: "P0",
+      title: "Audit /Users/private/repo/module.py boundaries",
+    },
+    {
+      todo_id: "todo_leased_p1",
+      status: "open",
+      claimed_by: "supervisor-b",
+      priority: "P1",
+      title: "Editing steering ingress in /tmp/wt/managed_inbox_steering.py",
+      lease: activeLease,
+    },
+  ];
+
+  // 1. Single-agent Goal => null projection (0 B).
+  const single = projectSiblingPeerWorkSnapshot({
+    goalId: "solo-goal",
+    agentId: "worker-a",
+    registeredAgents: ["worker-a"],
+    workItems: items,
+    observedAt: "2026-12-11T09:00:00Z",
+  });
+  assert.equal(single.projection, null);
+  assert.equal(single.suppressed_unchanged, false);
+
+  // 2. Multi-agent Goal => leased P1 ranks ahead of unleased P0; continuous_monitor & self excluded.
+  const multi = projectSiblingPeerWorkSnapshot({
+    goalId: "shared-demo",
+    agentId: "worker-a",
+    registeredAgents: ["worker-a", "supervisor-b", "reviewer-c"],
+    workItems: items,
+    observedAt: "2026-12-11T09:00:00Z",
+  });
+  assert.ok(multi.projection !== null);
+  assert.equal(multi.projection.schema_version, SHARED_GOAL_SIBLING_PEER_WORK_SCHEMA_VERSION);
+  assert.equal(multi.projection.read_only, true);
+  assert.equal(multi.projection.grants_authority, false);
+  assert.deepEqual(
+    multi.projection.items.map((i) => i.todo_id),
+    ["todo_leased_p1", "todo_unleased_p0"],
+  );
+  assert.equal(multi.projection.leased_sibling_todo_count, 1);
+  assert.ok(!multi.projection.rendered_guidance.includes("/Users/private"));
+  assert.ok(!multi.projection.rendered_guidance.includes("/tmp/wt"));
+  assert.ok(multi.projection.rendered_guidance.includes("<path>"));
+  assert.ok(
+    Buffer.byteLength(multi.projection.rendered_guidance, "utf8") <= SHARED_GOAL_SIBLING_PEER_WORK_MAX_BYTES,
+  );
+  assert.ok(
+    Buffer.byteLength(multi.projection.rendered_signal, "utf8") <= SHARED_GOAL_SIBLING_PEER_SIGNAL_MAX_BYTES,
+  );
+  assert.ok(multi.projection.rendered_signal.includes("--include-titles"));
+
+  // 3. Same seenBasisDigest suppresses unchanged follow-up turns to 0 B.
+  const deduped = projectSiblingPeerWorkSnapshot({
+    goalId: "shared-demo",
+    agentId: "worker-a",
+    registeredAgents: ["worker-a", "supervisor-b", "reviewer-c"],
+    workItems: items,
+    observedAt: "2026-12-11T09:05:00Z",
+    seenBasisDigest: multi.basis_digest,
+  });
+  assert.equal(deduped.projection, null);
+  assert.equal(deduped.suppressed_unchanged, true);
+  assert.equal(deduped.basis_digest, multi.basis_digest);
+
+  // 4. 50 peers / 200 long CJK+emoji Todos => strictly <= 600 UTF-8 bytes & <= 240 signal bytes.
+  const stressPeers = ["worker-a", ...Array.from({ length: 50 }, (_, i) => `peer-agent-${i}`)];
+  const stressTodos = Array.from({ length: 200 }, (_, i) => ({
+    todo_id: `todo_stress_${String(i).padStart(4, "0")}`,
+    status: "open",
+    claimed_by: `peer-agent-${i % 50}`,
+    priority: i % 3 === 0 ? "P0" : "P1",
+    title: `多 Agent 协同高压测试长标题 🚀 /Users/dev/secret/path_${i}/module.ts `.repeat(4),
+    ...(i === 7
+      ? {
+          lease: {
+            schema_version: "task_lease_v0",
+            status: "active",
+            owner: `peer-agent-${7 % 50}`,
+            epoch: 1,
+            version: 1,
+            expires_at: "2026-12-12T00:00:00Z",
+          },
+        }
+      : {}),
+  }));
+  const stress = projectSiblingPeerWorkSnapshot({
+    goalId: "shared-stress-goal",
+    agentId: "worker-a",
+    registeredAgents: stressPeers,
+    workItems: stressTodos,
+    observedAt: "2026-12-11T09:00:00Z",
+  });
+  assert.ok(stress.projection !== null);
+  assert.equal(stress.projection.items[0].todo_id, "todo_stress_0007");
+  assert.equal(stress.projection.items[0].lease_active, true);
+  assert.ok(
+    Buffer.byteLength(stress.projection.rendered_guidance, "utf8") <= SHARED_GOAL_SIBLING_PEER_WORK_MAX_BYTES,
+    `guidance exceeded 600B: ${Buffer.byteLength(stress.projection.rendered_guidance, "utf8")}`,
+  );
+  assert.ok(
+    Buffer.byteLength(stress.projection.rendered_signal, "utf8") <= SHARED_GOAL_SIBLING_PEER_SIGNAL_MAX_BYTES,
+    `signal exceeded 240B: ${Buffer.byteLength(stress.projection.rendered_signal, "utf8")}`,
+  );
 });

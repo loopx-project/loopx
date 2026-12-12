@@ -22,6 +22,12 @@ import {
   GOAL_AMENDMENT_PROPOSAL_REQUEST_SCHEMA_VERSION,
 } from "./goal_amendment_proposal.ts";
 import {
+  MAX_COMPACT_WORK_TITLE_CHARS,
+  projectSiblingPeerWorkSnapshot,
+  SHARED_GOAL_SIBLING_PEER_WORK_MAX_BYTES,
+  SHARED_GOAL_SIBLING_PEER_WORK_MAX_ITEMS,
+} from "./peer_coordination.ts";
+import {
   projectSharedGoalAlignment,
   SHARED_GOAL_ALIGNMENT_REQUEST_SCHEMA_VERSION,
 } from "./shared_goal_alignment.ts";
@@ -46,6 +52,8 @@ const WORK_ITEM_COPY_FIELDS = [
   "target_key",
   "required_write_scopes",
   "completion_validation_required",
+  "title",
+  "text",
 ] as const;
 
 interface SharedGoalSnapshot {
@@ -427,6 +435,7 @@ export async function readSharedGoalAlignmentRuntime(value: unknown): Promise<Js
     work_items: snapshot.workItems,
     observed_at: snapshot.observedAt,
     open_lane_replan_obligation_required: Boolean(input.open_lane_replan_obligation_required),
+    include_titles: Boolean(input.include_titles),
   });
   return { ok: true, projection: result };
 }
@@ -547,6 +556,97 @@ export async function readSharedGoalWorkSourceRuntime(value: unknown): Promise<J
     items: workResult.workItems,
     canonical_basis: workResult.todoBasis,
     observed_at: workResult.observedAt,
+  };
+}
+
+const DISABLED_COORDINATION_TOKENS = new Set(["0", "false", "off", "disabled", "no"]);
+
+function goalPeerCoordinationDisabled(goal: JsonObject): boolean {
+  if (typeof goal.coordination !== "object" || goal.coordination === null || Array.isArray(goal.coordination)) {
+    return false;
+  }
+  const setting = (goal.coordination as JsonObject).peer_coordination_digest;
+  if (setting === false) return true;
+  if (typeof setting === "string" && DISABLED_COORDINATION_TOKENS.has(setting.trim().toLowerCase())) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Single-authority TypeScript projection of bounded sibling-claimed open work
+ * (`shared_goal_sibling_peer_work_v0`) for multi-agent steering ingress and
+ * collaboration inbox signals. Short-circuits with zero Todo authority I/O on
+ * single-agent Goals.
+ */
+export async function projectSharedGoalSiblingPeerWorkRuntime(value: unknown): Promise<JsonObject> {
+  const input = requireJsonObject(value, "shared goal sibling peer work request");
+  const safeGoalId = validateGoalIdPathSegment(input.goal_id);
+  const callerAgent = tryNormalizeTodoAgent(input.agent_id);
+  if (!callerAgent) {
+    return { ok: true, projection: null, suppressed_unchanged: false, basis_digest: null };
+  }
+  const registryRaw = typeof input.registry_path === "string" ? input.registry_path.trim() : "";
+  if (!registryRaw) {
+    throw new EffectRuntimeRequestError("registry_path is required");
+  }
+  const registryPayload = await readRegistryObject(expandHome(registryRaw));
+  let goal: JsonObject;
+  try {
+    goal = findRegisteredGoal(registryPayload, safeGoalId);
+  } catch {
+    return { ok: true, projection: null, suppressed_unchanged: false, basis_digest: null };
+  }
+  const registeredAgents = normalizeRegisteredAgentsFromGoal(goal);
+  if (registeredAgents.length < 2 || !registeredAgents.includes(callerAgent)) {
+    return { ok: true, projection: null, suppressed_unchanged: false, basis_digest: null };
+  }
+  if (input.respect_digest_disable !== false && goalPeerCoordinationDisabled(goal)) {
+    return { ok: true, projection: null, suppressed_unchanged: false, basis_digest: null };
+  }
+  const runtimeRootOverride = typeof input.runtime_root === "string" && input.runtime_root.trim()
+    ? input.runtime_root.trim()
+    : null;
+  const effectiveRuntimeRoot = resolveRuntimeRoot(runtimeRootOverride, registryPayload);
+  if (!effectiveRuntimeRoot) {
+    return { ok: true, projection: null, suppressed_unchanged: false, basis_digest: null };
+  }
+  const maxItems = typeof input.max_items === "number" && Number.isFinite(input.max_items)
+    ? Math.trunc(input.max_items)
+    : SHARED_GOAL_SIBLING_PEER_WORK_MAX_ITEMS;
+  if (maxItems <= 0) {
+    return { ok: true, projection: null, suppressed_unchanged: false, basis_digest: null };
+  }
+  const maxTitleChars = typeof input.max_title_chars === "number" && Number.isFinite(input.max_title_chars)
+    ? Math.max(16, Math.trunc(input.max_title_chars))
+    : MAX_COMPACT_WORK_TITLE_CHARS;
+  const maxGuidanceBytes = typeof input.max_bytes === "number" && Number.isFinite(input.max_bytes)
+    ? Math.max(160, Math.trunc(input.max_bytes))
+    : SHARED_GOAL_SIBLING_PEER_WORK_MAX_BYTES;
+  const seenBasisDigest = typeof input.seen_basis_digest === "string" && input.seen_basis_digest.trim()
+    ? input.seen_basis_digest.trim()
+    : null;
+
+  const workResult = await loadCanonicalWorkItems(effectiveRuntimeRoot, safeGoalId);
+  if (isCanonicalWorkItemsFailure(workResult)) {
+    return workResult;
+  }
+  const snapshot = projectSiblingPeerWorkSnapshot({
+    goalId: safeGoalId,
+    agentId: callerAgent,
+    registeredAgents,
+    workItems: workResult.workItems,
+    observedAt: workResult.observedAt,
+    maxItems,
+    maxTitleChars,
+    maxGuidanceBytes,
+    seenBasisDigest,
+  });
+  return {
+    ok: true,
+    projection: snapshot.projection,
+    suppressed_unchanged: snapshot.suppressed_unchanged,
+    basis_digest: snapshot.basis_digest,
   };
 }
 

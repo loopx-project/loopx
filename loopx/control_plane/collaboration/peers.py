@@ -922,6 +922,32 @@ def read_inbox(
             "A historical read does not reopen concluded work or deliver other peer results. "
             "For unfinished work, follow its existing receiver_followthrough and current authority."
         )
+    elif include_context and not snapshot.get("completed") and result.get("items"):
+        from ..goals.peer_coordination_digest_source import (
+            format_shared_goal_sibling_peer_work_signal,
+            project_shared_goal_sibling_peer_work,
+        )
+
+        sibling_projection = project_shared_goal_sibling_peer_work(
+            registry_path=registry,
+            runtime_root=root,
+            goal_id=goal_id,
+            agent_id=agent_id,
+        )
+        if sibling_projection is not None:
+            sibling_signal = format_shared_goal_sibling_peer_work_signal(sibling_projection)
+            if sibling_signal:
+                result["sibling_peer_signal"] = {
+                    "schema_version": sibling_projection["schema_version"],
+                    "read_only": True,
+                    "grants_authority": False,
+                    "basis_digest": sibling_projection["basis_digest"],
+                    "sibling_peer_count": sibling_projection["sibling_peer_count"],
+                    "total_sibling_open_todos": sibling_projection["total_sibling_open_todos"],
+                    "leased_sibling_todo_count": sibling_projection["leased_sibling_todo_count"],
+                    "pull_command": sibling_projection["pull_command"],
+                }
+                result["followthrough"] += " " + sibling_signal
     return result
 
 

@@ -9,6 +9,7 @@ drift, and conflict facts using typed source data only.
 from __future__ import annotations
 
 import argparse
+import json
 from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
@@ -68,6 +69,7 @@ def project_shared_goal_alignment(
     runtime_root: Path | None = None,
     status_item: Mapping[str, Any] | None = None,
     project_asset: Mapping[str, Any] | None = None,
+    include_titles: bool = False,
 ) -> dict[str, Any]:
     """Read-only Stage 1 alignment executed in-process in TypeScript."""
     normalized_goal_id = str(goal_id or "").strip()
@@ -89,6 +91,8 @@ def project_shared_goal_alignment(
             replan_obligation
         ),
     }
+    if include_titles:
+        payload["include_titles"] = True
     if registry_path is not None:
         payload["registry_path"] = str(registry_path)
     if runtime_root is not None:
@@ -181,11 +185,16 @@ def render_shared_goal_alignment_markdown(payload: dict[str, object]) -> str:
         lines.append("- peer_frontiers:")
         for peer in peer_frontiers:
             if isinstance(peer, dict):
+                title_suffix = (
+                    f" title={json.dumps(peer['compact_title'], ensure_ascii=False)}"
+                    if isinstance(peer.get("compact_title"), str) and peer["compact_title"]
+                    else ""
+                )
                 lines.append(
                     f"  - `{peer.get('agent_id')}` `{peer.get('todo_id')}` "
                     f"priority=`{peer.get('priority')}` domain=`{peer.get('task_domain')}` "
                     f"target=`{peer.get('target_key')}` validation_required=`{peer.get('completion_validation_required')}` "
-                    f"lease_active=`{peer.get('lease_active')}`"
+                    f"lease_active=`{peer.get('lease_active')}`{title_suffix}"
                 )
     opportunities = payload.get("collaboration_opportunities")
     if isinstance(opportunities, list) and opportunities:
@@ -229,6 +238,15 @@ def register_shared_goal_alignment_command(
         "--project",
         help="Project directory containing the goal or active state. Defaults to the registry goal repository.",
     )
+    parser.add_argument(
+        "--include-titles",
+        action="store_true",
+        default=False,
+        help=(
+            "Opt-in pull of path-redacted compact Todo titles on peer_frontiers "
+            "for pre-Todo semantic deconfliction (default omits titles for 0 B overhead)."
+        ),
+    )
 
 
 def handle_shared_goal_alignment_command(
@@ -266,6 +284,7 @@ def handle_shared_goal_alignment_command(
             project=project_path,
             registry_path=registry_path,
             runtime_root=runtime_root,
+            include_titles=bool(getattr(args, "include_titles", False)),
         )
         payload = {"ok": True, **projection}
         exit_code = 0

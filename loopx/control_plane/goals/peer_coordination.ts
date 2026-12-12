@@ -11,9 +11,20 @@ import {
 } from "../work_items/task_lease_acquire_decision.ts";
 import { leaseWriteRepository } from "../work_items/task_lease_repository.ts";
 import { normalizeWriteScopes } from "../work_items/write_scope_codec.ts";
+import {
+  compactPublicWorkTitle,
+  evaluatePeerItemLeaseActive,
+  MAX_COMPACT_WORK_TITLE_CHARS,
+} from "./shared_goal_work.ts";
+
+export { compactPublicWorkTitle, MAX_COMPACT_WORK_TITLE_CHARS };
 
 export const MAX_PEER_FRONTIER_ITEMS = 12;
 export const MAX_COLLABORATION_OPPORTUNITIES = 8;
+export const SHARED_GOAL_SIBLING_PEER_WORK_SCHEMA_VERSION = "shared_goal_sibling_peer_work_v0";
+export const SHARED_GOAL_SIBLING_PEER_WORK_MAX_ITEMS = 4;
+export const SHARED_GOAL_SIBLING_PEER_WORK_MAX_BYTES = 600;
+export const SHARED_GOAL_SIBLING_PEER_SIGNAL_MAX_BYTES = 240;
 
 export const COLLABORATION_OPPORTUNITY_KINDS = [
   "shared_target_collision_risk",
@@ -56,6 +67,7 @@ export interface CallerLaneSummary extends JsonObject {
 
 export interface PeerFrontierItem extends CallerLaneSummary {
   agent_id: string;
+  compact_title?: string | null;
 }
 
 export interface CollaborationOpportunity extends JsonObject {
@@ -134,7 +146,15 @@ export function decodePeerFrontiers(value: unknown): PeerFrontierItem[] {
     } catch {
       throw new EffectRuntimeRequestError(`${label}.agent_id must be a public-safe agent id`);
     }
-    return { ...base, agent_id: agentId };
+    const decoded: PeerFrontierItem = { ...base, agent_id: agentId };
+    if ("compact_title" in raw && raw.compact_title !== undefined) {
+      decoded.compact_title = raw.compact_title === null
+        ? null
+        : compactPublicWorkTitle(
+          optionalNonEmptyString(raw.compact_title, `${label}.compact_title`),
+        );
+    }
+    return decoded;
   });
 }
 
@@ -553,4 +573,333 @@ export function projectPeerCoordination(
     peer_frontiers: sortedPeers.slice(0, MAX_PEER_FRONTIER_ITEMS),
     collaboration_opportunities: built.slice(0, MAX_COLLABORATION_OPPORTUNITIES),
   };
+}
+
+export interface SiblingPeerWorkItem extends JsonObject {
+  todo_id: string;
+  priority: string;
+  claimed_by: string;
+  lease_active: boolean | null;
+  target_key: string | null;
+  title: string;
+}
+
+export interface SharedGoalSiblingPeerWorkProjection extends JsonObject {
+  schema_version: typeof SHARED_GOAL_SIBLING_PEER_WORK_SCHEMA_VERSION;
+  goal_id: string;
+  agent_id: string;
+  read_only: true;
+  grants_authority: false;
+  basis_digest: string;
+  registered_peer_count: number;
+  sibling_peer_count: number;
+  total_sibling_open_todos: number;
+  leased_sibling_todo_count: number;
+  items: SiblingPeerWorkItem[];
+  omitted_count: number;
+  pull_command: string;
+  rendered_guidance: string;
+  rendered_signal: string;
+}
+
+export interface SiblingPeerWorkSnapshotResult extends JsonObject {
+  projection: SharedGoalSiblingPeerWorkProjection | null;
+  suppressed_unchanged: boolean;
+  basis_digest: string | null;
+}
+
+function truncateUtf8Safe(text: string, maxBytes: number): string {
+  if (Buffer.byteLength(text, "utf8") <= maxBytes) return text;
+  const suffix = "...";
+  const suffixBytes = Buffer.byteLength(suffix, "utf8");
+  const budget = Math.max(0, maxBytes - suffixBytes);
+  const out: string[] = [];
+  let used = 0;
+  for (const ch of Array.from(text)) {
+    const chBytes = Buffer.byteLength(ch, "utf8");
+    if (used + chBytes > budget) break;
+    out.push(ch);
+    used += chBytes;
+  }
+  return out.join("").trimEnd() + (maxBytes >= suffixBytes ? suffix : "");
+}
+
+export function renderSiblingPeerWorkGuidance(
+  projection: {
+    goal_id?: unknown;
+    agent_id?: unknown;
+    sibling_peer_count?: unknown;
+    total_sibling_open_todos?: unknown;
+    items?: unknown;
+    pull_command?: unknown;
+  } | null,
+  options?: { maxBytes?: number },
+): string {
+  const maxBytes = options?.maxBytes === undefined
+    ? SHARED_GOAL_SIBLING_PEER_WORK_MAX_BYTES
+    : Math.trunc(options.maxBytes);
+  if (!projection || typeof projection !== "object" || maxBytes < 160) {
+    return "";
+  }
+  const items = Array.isArray(projection.items) ? projection.items : [];
+  if (items.length === 0) return "";
+  const goalId = typeof projection.goal_id === "string" ? projection.goal_id.trim() : "";
+  const agentId = typeof projection.agent_id === "string" ? projection.agent_id.trim() : "";
+  const totalOpen = typeof projection.total_sibling_open_todos === "number" && projection.total_sibling_open_todos > 0
+    ? Math.trunc(projection.total_sibling_open_todos)
+    : items.length;
+  const peerCount = typeof projection.sibling_peer_count === "number" && projection.sibling_peer_count > 0
+    ? Math.trunc(projection.sibling_peer_count)
+    : 1;
+  const pullCommand = typeof projection.pull_command === "string" && projection.pull_command.trim()
+    ? projection.pull_command.trim()
+    : (goalId && agentId
+      ? `loopx shared-goal-alignment --goal-id ${goalId} --agent-id ${agentId} --include-titles`
+      : (goalId ? `loopx todo list --goal-id ${goalId} --role agent --status open` : ""));
+
+  const header =
+    "Shared-Goal sibling peers own open Todos (read-only; avoid duplicating sibling-claimed work—coordinate via Todo notes/handoff):";
+
+  const makeFooter = (omitted: number, compact: boolean = false): string => {
+    if (omitted <= 0) return "";
+    if (!compact && pullCommand) {
+      return `- (+${omitted} more across ${peerCount} peers; inspect via \`${pullCommand}\`)`;
+    }
+    return `- (+${omitted} more across ${peerCount} peers)`;
+  };
+
+  const lines: string[] = [header];
+  let included = 0;
+  for (const rawRow of items) {
+    if (!rawRow || typeof rawRow !== "object") continue;
+    const row = rawRow as Record<string, unknown>;
+    const todoId = typeof row.todo_id === "string" ? row.todo_id.trim() : "";
+    const owner = typeof row.claimed_by === "string" ? row.claimed_by.trim() : "";
+    const priority = typeof row.priority === "string" && row.priority.trim() ? row.priority.trim() : "P2";
+    const title = typeof row.title === "string" ? row.title.trim() : "";
+    if (!todoId || !owner) continue;
+    const leaseTag = row.lease_active === true ? " leased" : "";
+    const bullet = title
+      ? `- \`${todoId}\` [${priority}] ${owner}${leaseTag}: ${title}`
+      : `- \`${todoId}\` [${priority}] ${owner}${leaseTag}`;
+    const remaining = Math.max(0, totalOpen - (included + 1));
+    const candidateLines = [...lines, bullet];
+    const foot = makeFooter(remaining, true);
+    if (foot) candidateLines.push(foot);
+    if (Buffer.byteLength(candidateLines.join("\n"), "utf8") > maxBytes) {
+      if (included === 0) {
+        // Ensure at least one truncated item fits when titles are long.
+        const reserveFooter = makeFooter(remaining, true);
+        const reserveBytes = Buffer.byteLength(header + "\n", "utf8")
+          + (reserveFooter ? Buffer.byteLength("\n" + reserveFooter, "utf8") : 0);
+        if (maxBytes - reserveBytes >= 32) {
+          lines.push(truncateUtf8Safe(bullet, maxBytes - reserveBytes));
+          included += 1;
+        }
+      }
+      break;
+    }
+    lines.push(bullet);
+    included += 1;
+  }
+
+  if (included === 0) return "";
+
+  const finalOmitted = Math.max(0, totalOpen - included);
+  const fullFoot = makeFooter(finalOmitted, false);
+  if (fullFoot) {
+    if (Buffer.byteLength([...lines, fullFoot].join("\n"), "utf8") <= maxBytes) {
+      lines.push(fullFoot);
+    } else {
+      const shortFoot = makeFooter(finalOmitted, true);
+      if (shortFoot && Buffer.byteLength([...lines, shortFoot].join("\n"), "utf8") <= maxBytes) {
+        lines.push(shortFoot);
+      }
+    }
+  }
+  return truncateUtf8Safe(lines.join("\n"), maxBytes);
+}
+
+export function renderSiblingPeerWorkSignal(
+  projection: {
+    goal_id?: unknown;
+    agent_id?: unknown;
+    sibling_peer_count?: unknown;
+    total_sibling_open_todos?: unknown;
+    leased_sibling_todo_count?: unknown;
+    pull_command?: unknown;
+  } | null,
+  options?: { maxBytes?: number },
+): string {
+  const maxBytes = options?.maxBytes === undefined
+    ? SHARED_GOAL_SIBLING_PEER_SIGNAL_MAX_BYTES
+    : Math.trunc(options.maxBytes);
+  if (!projection || typeof projection !== "object" || maxBytes < 80) {
+    return "";
+  }
+  const totalOpen = typeof projection.total_sibling_open_todos === "number"
+    ? Math.trunc(projection.total_sibling_open_todos)
+    : 0;
+  if (totalOpen <= 0) return "";
+  const peerCount = typeof projection.sibling_peer_count === "number" && projection.sibling_peer_count > 0
+    ? Math.trunc(projection.sibling_peer_count)
+    : 1;
+  const leasedCount = typeof projection.leased_sibling_todo_count === "number" && projection.leased_sibling_todo_count >= 0
+    ? Math.trunc(projection.leased_sibling_todo_count)
+    : 0;
+  const goalId = typeof projection.goal_id === "string" ? projection.goal_id.trim() : "";
+  const agentId = typeof projection.agent_id === "string" ? projection.agent_id.trim() : "";
+  const pullCommand = typeof projection.pull_command === "string" && projection.pull_command.trim()
+    ? projection.pull_command.trim()
+    : (goalId && agentId
+      ? `loopx shared-goal-alignment --goal-id ${goalId} --agent-id ${agentId} --include-titles`
+      : "loopx shared-goal-alignment --include-titles");
+  const full =
+    `Shared-Goal peer activity: ${totalOpen} open Todo(s) across ${peerCount} peer(s) `
+    + `(${leasedCount} leased); pull \`${pullCommand}\` before duplicating.`;
+  if (Buffer.byteLength(full, "utf8") <= maxBytes) {
+    return full;
+  }
+  const compact =
+    `Shared-Goal peer activity: ${totalOpen} open Todo(s) (${leasedCount} leased); pull \`loopx shared-goal-alignment --include-titles\` before duplicating.`;
+  return truncateUtf8Safe(compact, maxBytes);
+}
+
+export function projectSiblingPeerWorkSnapshot(params: {
+  goalId: string;
+  agentId: string;
+  registeredAgents: readonly string[];
+  workItems: readonly JsonObject[];
+  observedAt: string;
+  maxItems?: number;
+  maxTitleChars?: number;
+  maxGuidanceBytes?: number;
+  seenBasisDigest?: string | null;
+}): SiblingPeerWorkSnapshotResult {
+  const goalId = params.goalId.trim();
+  let callerAgent: string;
+  try {
+    callerAgent = normalizeTodoAgent(params.agentId, "sibling_peer_work.agent_id");
+  } catch {
+    return { projection: null, suppressed_unchanged: false, basis_digest: null };
+  }
+  const uniqueRegistered: string[] = [];
+  const seenAgents = new Set<string>();
+  for (const rawAgent of params.registeredAgents) {
+    try {
+      const norm = normalizeTodoAgent(rawAgent, "registered_agent");
+      if (!seenAgents.has(norm)) {
+        seenAgents.add(norm);
+        uniqueRegistered.push(norm);
+      }
+    } catch {
+      // Ignore malformed non-canonical entries.
+    }
+  }
+  const maxItems = params.maxItems === undefined
+    ? SHARED_GOAL_SIBLING_PEER_WORK_MAX_ITEMS
+    : Math.trunc(params.maxItems);
+  if (!goalId || maxItems <= 0 || uniqueRegistered.length < 2 || !seenAgents.has(callerAgent)) {
+    return { projection: null, suppressed_unchanged: false, basis_digest: null };
+  }
+  const parsedTime = Date.parse(params.observedAt);
+  const now = Number.isFinite(parsedTime) ? new Date(parsedTime) : new Date();
+  const maxTitleChars = params.maxTitleChars === undefined
+    ? MAX_COMPACT_WORK_TITLE_CHARS
+    : Math.max(16, Math.trunc(params.maxTitleChars));
+  const maxGuidanceBytes = params.maxGuidanceBytes === undefined
+    ? SHARED_GOAL_SIBLING_PEER_WORK_MAX_BYTES
+    : Math.max(160, Math.trunc(params.maxGuidanceBytes));
+
+  const candidates: SiblingPeerWorkItem[] = [];
+  const siblingPeersWithWork = new Set<string>();
+  const seenTodoIds = new Set<string>();
+  for (const item of params.workItems) {
+    if (!item || typeof item !== "object") continue;
+    const rawId = typeof item.todo_id === "string" ? item.todo_id.trim().toLowerCase() : "";
+    if (!rawId || !TODO_ID_PATTERN.test(rawId) || seenTodoIds.has(rawId)) continue;
+    seenTodoIds.add(rawId);
+    const status = typeof item.status === "string" && item.status.trim() ? item.status.trim() : "open";
+    if (
+      status !== "open"
+      || item.done === true
+      || item.archive_state === "archive"
+      || (item.resume_when && item.resume_ready !== true)
+    ) {
+      continue;
+    }
+    const taskClass = typeof item.task_class === "string" ? item.task_class.trim().toLowerCase() : "";
+    if (taskClass === "continuous_monitor") continue;
+    let owner: string;
+    try {
+      owner = normalizeTodoAgent(item.claimed_by, "claimed_by");
+    } catch {
+      continue;
+    }
+    if (!owner || owner === callerAgent) continue;
+    siblingPeersWithWork.add(owner);
+    const rawPriority = typeof item.priority === "string" ? item.priority.trim().toUpperCase() : "";
+    const priority = rawPriority in PRIORITY_RANK ? rawPriority : "P2";
+    const leaseActive = evaluatePeerItemLeaseActive(item, now);
+    const targetKey = typeof item.target_key === "string" && item.target_key.trim()
+      ? item.target_key.trim()
+      : null;
+    const compactTitle = compactPublicWorkTitle(item.title ?? item.text ?? "", maxTitleChars) ?? "";
+    candidates.push({
+      todo_id: rawId,
+      priority,
+      claimed_by: owner,
+      lease_active: leaseActive,
+      target_key: targetKey,
+      title: compactTitle,
+    });
+  }
+
+  if (candidates.length === 0) {
+    return { projection: null, suppressed_unchanged: false, basis_digest: null };
+  }
+
+  candidates.sort(
+    (a, b) =>
+      (a.lease_active === true ? 0 : 1) - (b.lease_active === true ? 0 : 1)
+      || (PRIORITY_RANK[a.priority] ?? 99) - (PRIORITY_RANK[b.priority] ?? 99)
+      || a.todo_id.localeCompare(b.todo_id),
+  );
+
+  const basisPayload = JSON.stringify(
+    candidates.map((c) => [c.todo_id, c.claimed_by, c.priority, c.lease_active, c.title]),
+  );
+  const basisDigest = `sha256:${createHash("sha256").update(basisPayload, "utf8").digest("hex")}`;
+
+  const seenBasis = typeof params.seenBasisDigest === "string" ? params.seenBasisDigest.trim() : "";
+  if (seenBasis && seenBasis === basisDigest) {
+    return { projection: null, suppressed_unchanged: true, basis_digest: basisDigest };
+  }
+
+  const leasedCount = candidates.filter((c) => c.lease_active === true).length;
+  const selected = candidates.slice(0, maxItems);
+  const pullCommand =
+    `loopx shared-goal-alignment --goal-id ${goalId} --agent-id ${callerAgent} --include-titles`;
+
+  const draft = {
+    schema_version: SHARED_GOAL_SIBLING_PEER_WORK_SCHEMA_VERSION,
+    goal_id: goalId,
+    agent_id: callerAgent,
+    read_only: true as const,
+    grants_authority: false as const,
+    basis_digest: basisDigest,
+    registered_peer_count: Math.max(0, uniqueRegistered.length - 1),
+    sibling_peer_count: siblingPeersWithWork.size,
+    total_sibling_open_todos: candidates.length,
+    leased_sibling_todo_count: leasedCount,
+    items: selected,
+    omitted_count: Math.max(0, candidates.length - selected.length),
+    pull_command: pullCommand,
+  };
+  const projection: SharedGoalSiblingPeerWorkProjection = {
+    ...draft,
+    rendered_guidance: renderSiblingPeerWorkGuidance(draft, { maxBytes: maxGuidanceBytes }),
+    rendered_signal: renderSiblingPeerWorkSignal(draft),
+  };
+  return { projection, suppressed_unchanged: false, basis_digest: basisDigest };
 }
