@@ -6,7 +6,7 @@ import { t } from '../i18n';
 import type { AcceptanceTreeView } from './acceptance';
 import type { LoopxGoalDetail, LoopxTodoItem } from './goal-detail';
 import type { GoalSection } from './goal-navigation';
-import { isPlaceholderGoalText, isRedundantGoalSummary } from './goal-summary';
+import { isPlaceholderGoalText, isRedundantGoalSummary, repeatsCompletion } from './goal-summary';
 import type { LoopxGoal } from './status';
 import type { TodoDetail } from './tasks';
 
@@ -80,6 +80,12 @@ export function goalHome(detail: LoopxGoalDetail | null, goal: LoopxGoal | undef
     text && distinct(text) && !isRedundantGoalSummary(user?.text, text)
     && !monitorText.has(text.trim()));
   const agent = workItems.find(row => row.text.trim() === next?.trim()) ?? workItems[0];
+  // Shorten only the exact Workbench creation template. Keep the task ID and original checklist.
+  const completion = acceptance?.contract?.outcomes.find(row => row.id === 'goal-creation')
+    ?.requirements.find(row => row.id === 'completion')?.description;
+  const initial = (item: LoopxTodoItem) => repeatsCompletion(item.text, completion);
+  const taskTitle = (item: LoopxTodoItem) => item !== user && initial(item) ? t('loopx.home.slice') : item.text;
+  const repeated = completion && unverified?.title === completion;
   const check = t('loopx.accept.title');
   const tasks = t('loopx.tabTasks');
 
@@ -100,9 +106,11 @@ export function goalHome(detail: LoopxGoalDetail | null, goal: LoopxGoal | undef
     t('loopx.home.userReason'), 'tasks', tasks, t('loopx.distance.blocker.userTodos', detail.userTodos.open));
   if (gap?.reason) add('gap', gap.resolutionHint || t('loopx.home.gap'), gap.reason, 'acceptance', check, gap.reason, { table });
   if (next && !isRedundantGoalSummary(agent?.text, next)) add('core', next, t('loopx.home.coreReason'), 'draft', t('loopx.home.core'), next);
-  if (agent) add('agent', agent.text, t('loopx.home.agentReason'), 'tasks', t('loopx.agentTodos'), agent.text,
+  if (agent) add('agent', taskTitle(agent), initial(agent) ? t('loopx.home.trialReason') : t('loopx.home.agentReason'),
+    'tasks', t('loopx.agentTodos'), agent.text,
     { checklist: [taskBasis(agent, 'agent')] }, { todoId: agent.id, role: 'agent' });
-  if (unverified) add(`verify:${unverified.id}`, t('loopx.home.verify'), unverified.title, 'acceptance', check, unverified.title, { table });
+  if (unverified) add(`verify:${unverified.id}`, t('loopx.home.verify'), repeated && objective?.includes(completion) ? t('loopx.home.finishReason') : unverified.title,
+    'acceptance', check, unverified.title, { table });
 
   // Only the validated Explore document can supply observations. Surface marks never set task state.
   const data = observations?.goal.id === detail.goalId ? observations : undefined;
@@ -113,8 +121,13 @@ export function goalHome(detail: LoopxGoalDetail | null, goal: LoopxGoal | undef
   if (hypothesis) add('hypothesis', t('loopx.home.test', hypothesis.title), t('loopx.home.testReason'),
     'draft', t('a2ui.hypothesis.title'), hypothesis.note, { hypotheses: [hypothesis] });
   const solutions = data?.solutions?.slice(0, 2);
-  if (solutions?.length === 2) add('solutions', t('loopx.home.compare'), t('loopx.home.pair', solutions[0].title, solutions[1].title),
-    'draft', t('a2ui.solution.title'), solutions.map(s => s.summary).join('\n'), { solutions, selectedSolutionId: data?.selectedSolutionId ?? null });
+  if (solutions?.length === 2) {
+    const context = solutions.map(s => s.summary);
+    if (finding) context.push(finding.source, finding.title, finding.detail);
+    add('solutions', t('loopx.home.compare'), t('loopx.home.pair', solutions[0].title, solutions[1].title),
+      'draft', t('a2ui.solution.title'), context.join('\n'),
+      { solutions, selectedSolutionId: data?.selectedSolutionId ?? null, evidence: finding && [finding] });
+  }
   const metric = data?.metric;
   if (metric && metricReadingState(metric) !== 'unavailable') {
     const stale = metricReadingState(metric) === 'stale';
@@ -130,15 +143,16 @@ export function goalHome(detail: LoopxGoalDetail | null, goal: LoopxGoal | undef
   const focus = user ?? agent;
   const other = workItems.find(row => row !== agent);
   if (requirement) {
-    add('proof', t('loopx.home.proof', requirement), focus ? t('loopx.home.cover', focus.text) : t('loopx.home.testReason'),
+    const proof = repeated && requirement === completion && focus ? t('loopx.home.finish') : t('loopx.home.proof', requirement);
+    add('proof', proof, focus ? t('loopx.home.cover', taskTitle(focus)) : t('loopx.home.testReason'),
       'draft', check, requirement, { table, checklist: focus ? [taskBasis(focus, user ? 'user' : 'agent')] : [] });
   } else if (focus && !other) {
-    add('trial', t('loopx.home.trial', focus.text), t('loopx.home.trialReason'), 'draft', tasks, focus.text,
+    add('trial', t('loopx.home.trial', taskTitle(focus)), t('loopx.home.trialReason'), 'draft', tasks, focus.text,
       { checklist: [taskBasis(focus, user ? 'user' : 'agent')] });
   }
-  if (agent && other) add('order', t('loopx.home.parallel'), t('loopx.home.order', agent.text, other.text),
+  if (agent && other) add('order', t('loopx.home.parallel'), t('loopx.home.order', taskTitle(agent), taskTitle(other)),
     'draft', tasks, other.text, { checklist: [agent, other].map(row => taskBasis(row, 'agent')) });
-  if (other) add('other', other.text, t('loopx.home.agentReason'), 'tasks', t('loopx.agentTodos'), other.text,
+  if (other) add('other', taskTitle(other), t('loopx.home.agentReason'), 'tasks', t('loopx.agentTodos'), other.text,
     { checklist: [taskBasis(other, 'agent')] }, { todoId: other.id, role: 'agent' });
 
   // An objective alone supports questions to try, never a claim that files, results or checks exist.

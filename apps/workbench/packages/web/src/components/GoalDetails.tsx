@@ -343,12 +343,14 @@ export function GoalDetails({ token, goalId, machineAvailable = true, surfaceApi
   const [surface, setSurface] = useState(() => ({ goalId, hostId, on: readSurfaceMode() }));
   const [choices, setChoices] = useState<string[]>([]);
   const [draft, setDraft] = useState<Direction>();
+  const [draftEdits, setDraftEdits] = useState<Record<string, string>>({});
   const [focusTask, setFocusTask] = useState<Direction['task']>();
   const [sectionOpens, setSectionOpens] = useState<Partial<Record<GoalDetailTabId, number>>>({});
   if (surface.goalId !== goalId || surface.hostId !== hostId) {
     setSurface({ goalId, hostId, on: readSurfaceMode() });
     setChoices([]);
     setDraft(undefined);
+    setDraftEdits({});
     setFocusTask(undefined);
     setSectionOpens({});
   }
@@ -584,7 +586,11 @@ export function GoalDetails({ token, goalId, machineAvailable = true, surfaceApi
     </Suspense>;
 
   return <div className="goal-details" data-goal-detail={goalId}>
-    {draft && <ExplorationDraft direction={draft} objective={goal?.objective} onClose={() => setDraft(undefined)} />}
+    {draft && <ExplorationDraft direction={draft} objective={goal?.objective} initialEdit={draftEdits[draft.id]}
+      onClose={edit => {
+        if (edit !== undefined) setDraftEdits(previous => ({ ...previous, [draft.id]: edit }));
+        setDraft(undefined);
+      }} />}
     {directReader ? <>
       <nav className="managed-goal-sections" aria-label={t('loopx.tabs')}>
         {primarySections.map(item => <button type="button" key={item.id}

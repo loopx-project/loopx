@@ -883,6 +883,7 @@ test('inspector preserves per-stage drafts across preview switches and never sav
   };
   let storedStage: GoalSurfaceStage = 'explore';
   const puts: Array<{ stage: GoalSurfaceStage; surfaceId: string; title: string }> = [];
+  let nextLoops: Promise<Response> | undefined;
 
   context.mock.method(globalThis, 'fetch', async (input: unknown, init?: RequestInit) => {
     const url = new URL(String(input));
@@ -891,7 +892,7 @@ test('inspector preserves per-stage drafts across preview switches and never sav
       return Response.json({ goal_filter: 'g', attention_queue: { items: [{ goal_id: 'g', status: 'active_state_agent_todo', activation_state: 'active' }] } });
     }
     if (method === 'GET' && url.pathname === '/api/loopx/stitch-loops') {
-      return Response.json({ ok: true, loops: [] });
+      return nextLoops ?? Response.json({ ok: true, loops: [] });
     }
     if (method === 'GET' && url.pathname === '/api/loopx/goal-surfaces/g') {
       const requested = (url.searchParams.get('stage') as GoalSurfaceStage | null) ?? storedStage;
@@ -928,6 +929,27 @@ test('inspector preserves per-stage drafts across preview switches and never sav
   await act(async () => { textarea().props.onChange({ target: { value: prettyJson(exploreDraft) } }); });
   assert.equal(saveButton().props.disabled, false);
   assert.equal(saveButton().props['data-stage'], 'explore');
+
+  // A manual reload blocks writes. A superseding Goal update also hides stale data.
+  let finish!: (response: Response) => void;
+  nextLoops = new Promise(resolve => { finish = resolve; });
+  await act(async () => renderer.root.findByProps({ 'aria-label': t('a2ui.refresh') }).props.onClick());
+  assert.equal(saveButton().props.disabled, true);
+  await act(async () => saveButton().props.onClick());
+  await act(async () => renderer.update(React.createElement(GoalSurfaceRenderer, {
+    api, hostId: 'local', goalId: 'g', refreshKey: 1, onClassic: () => {},
+  })));
+  assert.equal(textarea(), undefined);
+  assert.equal(saveButton(), undefined);
+  assert.equal(renderer.root.findAllByProps({ className: 'gs-canvas' }).length, 0);
+  await act(async () => finish(Response.json({}, { status: 503 })));
+  await settle();
+  assert.equal(saveButton(), undefined);
+  nextLoops = undefined;
+  await act(async () => buttonSaying(renderer, t('common.retry')).props.onClick());
+  await settle();
+  assert.equal(textarea().props.value, prettyJson(exploreDraft), 'draft survives refresh and retry');
+  assert.equal(puts.length, 0);
 
   // Switch preview to Decide while Explore has an unsaved draft.
   await act(async () => { stageBtn('decide').props.onClick(); });
