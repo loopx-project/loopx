@@ -496,6 +496,7 @@ export function createEffectRuntimeHandlers(
     ["coordination.local_authority.todo_read", lazyHandler(() => import("./coordination/local_authority_read.ts"), ({readLocalCoordinationTodo}) => readLocalCoordinationTodo)],
     ["coordination.local_authority.todo_commit_current", lazyHandler(() => import("./coordination/local_authority_read.ts"), ({readLocalCoordinationTodoCommitCurrent}) => readLocalCoordinationTodoCommitCurrent)],
     ["agent.directory.policy", lazyHandler(() => import("./agents/directory_policy.ts"), ({evaluateAgentDirectoryPolicy}) => evaluateAgentDirectoryPolicy)],
+    ["agents.scope.evaluate", lazyHandler(() => import("./agents/agent_scope_policy.ts"), ({evaluateAgentScopePolicy}) => evaluateAgentScopePolicy)],
     ["coordination.local_authority.operation_receipt", lazyHandler(() => import("./coordination/local_authority_read.ts"), ({readLocalCoordinationOperationReceipt}) => readLocalCoordinationOperationReceipt)],
     ["coordination.local_authority.todo_source", lazyHandler(() => import("./coordination/local_authority_read.ts"), ({readLocalCoordinationTodoSource}) => readLocalCoordinationTodoSource)],
     ["coordination.local_authority.ownership_observation", lazyHandler(() => import("./coordination/local_authority_runtime.ts"), ({observeLocalCoordinationOwnership}) => observeLocalCoordinationOwnership)],
