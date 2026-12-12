@@ -14,12 +14,16 @@ import argparse
 import builtins
 import errno
 import hashlib
+import importlib
 import json
 import os
+import re
+import shlex
 import shutil
 import subprocess
 import sys
 import tomllib
+import types
 from copy import deepcopy
 from pathlib import Path
 
@@ -169,6 +173,271 @@ updated_at: 2026-08-28T00:00:00+00:00
         encoding="utf-8",
     )
     return registry, runtime_root
+
+
+@pytest.mark.parametrize("module", ["loopx.entrypoint", "loopx.cli"])
+@pytest.mark.parametrize(
+    ("argv", "suggestion"),
+    [
+        (["stauts"], "did you mean 'status'?"),
+        (["todo", "lst", "--goal-id", "example-goal"], "did you mean 'list'?"),
+        (["quota", "--goal-id", "example-goal", "--include-detail", "vison"], "did you mean 'vision'?"),
+    ],
+)
+def test_mistyped_choice_names_the_closest_match_without_listing_every_command(
+    tmp_path: Path, module: str, argv: list[str], suggestion: str,
+) -> None:
+    registry, runtime = write_command_fixture(tmp_path)
+    result = run_cli_main(module, [
+        "--registry", str(registry), "--runtime-root", str(runtime), *argv,
+    ], environment={"LOOPX_USAGE_PING": "0"})
+    assert result.returncode == 2, result.stderr
+    assert not result.stdout
+    assert "invalid choice" in result.stderr and suggestion in result.stderr
+    # Neither the top-level command list nor a multi-kilobyte option list
+    # is repeated for one mistyped word.
+    assert "bootstrap-command-pack" not in result.stderr
+    assert len(result.stderr) < 1000, result.stderr
+
+
+_MODULE_HINT_CASES = [
+    (["stauts"], "commands --registered"),
+    (["todo", "lst", "--goal-id", "example-goal"], "todo --help"),
+    (["quota", "--goal-id", "example-goal", "--runtime-profile", "codex"], "quota --help"),
+]
+_POWERSHELL = shutil.which("pwsh") or (shutil.which("powershell") if os.name == "nt" else None)
+
+
+def _extract_see_hint(stderr: str) -> str:
+    match = re.search(r"see: ([^\n]+?)\)(?:;|\n|$)", stderr)
+    assert match is not None, stderr
+    return match.group(1)
+
+
+def _run_host_hint(
+    command: str, *, cwd: Path, env: dict[str, str], timeout: int = 180,
+) -> subprocess.CompletedProcess[str]:
+    if os.name == "nt":
+        assert _POWERSHELL is not None, "Windows host requires PowerShell to run printed CLI hints"
+        return subprocess.run(
+            [_POWERSHELL, "-NoLogo", "-NoProfile", "-Command", f"{command}; exit $LASTEXITCODE"],
+            cwd=cwd, env=env, capture_output=True, text=True, timeout=timeout,
+        )
+    return subprocess.run(
+        ["/bin/sh", "-c", command],
+        cwd=cwd, env=env, capture_output=True, text=True, timeout=timeout,
+    )
+
+
+@pytest.mark.parametrize("module", ["loopx.entrypoint", "loopx.cli"])
+@pytest.mark.parametrize(("argv", "suffix"), _MODULE_HINT_CASES)
+def test_module_launch_help_hint_runs(
+    tmp_path: Path, module: str, argv: list[str], suffix: str,
+) -> None:
+    # Before Python 3.14 argparse names a module launch after its file
+    # (`cli.py`). The hint printed in the error must be a command that runs.
+    # This is the Python 3.11 regression for both public module entries,
+    # across a root command, a subcommand, and an enum value.
+    environment = {**os.environ, "LOOPX_USAGE_PING": "0", "PYTHONPATH": str(REPO_ROOT)}
+    rejected = subprocess.run([sys.executable, "-m", module, *argv], cwd=tmp_path,
+                              env=environment, capture_output=True, text=True, timeout=120)
+    assert rejected.returncode == 2, rejected.stderr
+    hint = _extract_see_hint(rejected.stderr)
+    assert hint.endswith(suffix), rejected.stderr
+    assert not re.search(r"\b(cli|entrypoint)\.py\b", rejected.stderr), rejected.stderr
+    if os.name == "nt":
+        assert hint.startswith("& "), rejected.stderr
+    shown = _run_host_hint(hint, cwd=tmp_path, env=environment, timeout=180)
+    assert shown.returncode == 0, (hint, shown.stderr)
+    assert shown.stdout.strip()
+
+
+@pytest.mark.parametrize(
+    ("windows_host", "executable"),
+    [
+        (True, r"C:\Program Files\Python311\python.exe"),
+        (True, r"C:\O'Brien\Python 311\python.exe"),
+        (False, "/opt/Python 3.11/bin/python3"),
+    ],
+)
+@pytest.mark.parametrize("module", ["loopx.entrypoint", "loopx.cli"])
+@pytest.mark.parametrize(("argv", "suffix"), _MODULE_HINT_CASES)
+def test_module_launch_help_hint_renders_host_shell_for_spaced_paths(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    windows_host: bool,
+    executable: str,
+    module: str,
+    argv: list[str],
+    suffix: str,
+) -> None:
+    from loopx import install_contract
+
+    monkeypatch.setenv("LOOPX_USAGE_PING", "0")
+    monkeypatch.setattr(install_contract, "_is_windows_host", lambda: windows_host)
+    monkeypatch.setattr(sys, "executable", executable)
+    monkeypatch.setitem(
+        sys.modules,
+        "__main__",
+        types.SimpleNamespace(__spec__=types.SimpleNamespace(name=module)),
+    )
+    entry_main = importlib.import_module(module).main
+    with pytest.raises(SystemExit) as exc_info:
+        entry_main(argv)
+    assert exc_info.value.code == 2
+    captured = capsys.readouterr()
+    assert not captured.out
+    hint = _extract_see_hint(captured.err)
+    expected_prog = install_contract.render_host_cli_command([executable, "-m", module])
+    assert hint == f"{expected_prog} {suffix}", captured.err
+    if windows_host:
+        assert hint.startswith("& '"), hint
+        assert f"'{module}'" in hint
+    else:
+        assert not hint.startswith("& "), hint
+        assert shlex.split(hint)[:3] == [executable, "-m", module]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX shell quoting execution check")
+@pytest.mark.parametrize("module", ["loopx.entrypoint", "loopx.cli"])
+@pytest.mark.parametrize(("argv", "suffix"), _MODULE_HINT_CASES)
+def test_posix_spaced_interpreter_help_hint_runs_in_shell(
+    tmp_path: Path, module: str, argv: list[str], suffix: str,
+) -> None:
+    spaced_dir = tmp_path / "python with spaces"
+    spaced_dir.mkdir()
+    spaced_python = spaced_dir / "python3"
+    spaced_python.symlink_to(sys.executable)
+    pythonpath_entries = [str(REPO_ROOT), *(entry for entry in sys.path if entry)]
+    environment = {
+        **os.environ,
+        "LOOPX_USAGE_PING": "0",
+        "PYTHONPATH": os.pathsep.join(dict.fromkeys(pythonpath_entries)),
+    }
+    rejected = subprocess.run(
+        [str(spaced_python), "-m", module, *argv],
+        cwd=tmp_path, env=environment, capture_output=True, text=True, timeout=120,
+    )
+    assert rejected.returncode == 2, rejected.stderr
+    assert not rejected.stdout
+    hint = _extract_see_hint(rejected.stderr)
+    assert hint == f"{shlex.quote(str(spaced_python))} -m {module} {suffix}", rejected.stderr
+    assert not hint.startswith("& "), hint
+    shown = subprocess.run(
+        ["/bin/sh", "-c", hint],
+        cwd=tmp_path, env=environment, capture_output=True, text=True, timeout=180,
+    )
+    assert shown.returncode == 0, (hint, shown.stderr)
+    assert shown.stdout.strip()
+
+
+@pytest.mark.skipif(_POWERSHELL is None, reason="requires PowerShell to execute stderr hints")
+@pytest.mark.parametrize("module", ["loopx.entrypoint", "loopx.cli"])
+@pytest.mark.parametrize(("argv", "suffix"), _MODULE_HINT_CASES)
+def test_powershell_module_launch_help_hint_executes_stderr_hint(
+    tmp_path: Path, module: str, argv: list[str], suffix: str,
+) -> None:
+    assert _POWERSHELL is not None
+    pythonpath_entries = [str(REPO_ROOT), *(entry for entry in sys.path if entry)]
+    environment = {
+        **os.environ,
+        "LOOPX_USAGE_PING": "0",
+        "PYTHONPATH": os.pathsep.join(dict.fromkeys(pythonpath_entries)),
+    }
+    if os.name == "nt":
+        rejected = subprocess.run(
+            [sys.executable, "-m", module, *argv],
+            cwd=tmp_path, env=environment, capture_output=True, text=True, timeout=120,
+        )
+    else:
+        spaced_dir = tmp_path / "python with spaces"
+        spaced_dir.mkdir()
+        spaced_python = spaced_dir / "python3"
+        spaced_python.symlink_to(sys.executable)
+        probe = (
+            "import importlib, sys, types; "
+            "from loopx import install_contract; "
+            "install_contract._is_windows_host = lambda: True; "
+            f"sys.modules['__main__'] = types.SimpleNamespace(__spec__=types.SimpleNamespace(name={module!r})); "
+            f"raise SystemExit(importlib.import_module({module!r}).main({argv!r}))"
+        )
+        rejected = subprocess.run(
+            [str(spaced_python), "-c", probe],
+            cwd=tmp_path, env=environment, capture_output=True, text=True, timeout=120,
+        )
+    assert rejected.returncode == 2, rejected.stderr
+    hint = _extract_see_hint(rejected.stderr)
+    assert hint.startswith("& "), rejected.stderr
+    assert hint.endswith(suffix), rejected.stderr
+    shown = subprocess.run(
+        [_POWERSHELL, "-NoLogo", "-NoProfile", "-Command", f"{hint}; exit $LASTEXITCODE"],
+        cwd=tmp_path, env=environment, capture_output=True, text=True, timeout=180,
+    )
+    assert shown.returncode == 0, (hint, shown.stderr)
+    assert shown.stdout.strip()
+
+
+@pytest.mark.parametrize("module", ["loopx.entrypoint", "loopx.cli"])
+def test_registered_command_list_includes_command_absent_from_home_page(
+    tmp_path: Path, module: str,
+) -> None:
+    environment = {**os.environ, "LOOPX_USAGE_PING": "0", "PYTHONPATH": str(REPO_ROOT)}
+    rejected = subprocess.run(
+        [sys.executable, "-m", module, "zzzzzzzzzz"], cwd=tmp_path,
+        env=environment, capture_output=True, text=True, timeout=120,
+    )
+    assert rejected.returncode == 2, rejected.stderr
+    hint = _extract_see_hint(rejected.stderr)
+    assert hint.endswith("commands --registered"), rejected.stderr
+    listed = _run_host_hint(hint, cwd=tmp_path, env=environment, timeout=180)
+    assert listed.returncode == 0, listed.stderr
+    home = subprocess.run(
+        [sys.executable, "-m", module, "--help"], cwd=tmp_path,
+        env=environment, capture_output=True, text=True, timeout=120,
+    )
+    assert home.returncode == 0, home.stderr
+    assert "pr-review" not in home.stdout
+    assert re.search(r"(?m)^- pr-review$", listed.stdout), listed.stdout
+    direct = subprocess.run(
+        [sys.executable, "-m", module, "pr-review", "--help"], cwd=tmp_path,
+        env=environment, capture_output=True, text=True, timeout=120,
+    )
+    assert direct.returncode == 0, direct.stderr
+    assert direct.stdout.strip()
+
+
+def test_console_script_help_hint_stays_runnable(tmp_path: Path) -> None:
+    script = tmp_path / "loopx"
+    script.write_text(
+        f"#!{sys.executable}\n"
+        "import sys\n"
+        "from loopx.entrypoint import main\n"
+        "if __name__ == '__main__':\n"
+        "    raise SystemExit(main())\n",
+        encoding="utf-8",
+    )
+    script.chmod(0o755)
+    environment = {
+        **os.environ,
+        "LOOPX_USAGE_PING": "0",
+        "PYTHONPATH": str(REPO_ROOT),
+        "PATH": f"{tmp_path}{os.pathsep}{os.environ.get('PATH', '')}",
+    }
+    rejected = subprocess.run(
+        ["loopx", "todo", "lst", "--goal-id", "example-goal"], cwd=tmp_path,
+        env=environment, capture_output=True, text=True, timeout=120,
+    )
+    assert rejected.returncode == 2, rejected.stderr
+    assert not re.search(r"\b(cli|entrypoint)\.py\b", rejected.stderr), rejected.stderr
+    hint = re.search(r"see: (.+ --help)\)", rejected.stderr)
+    assert hint is not None, rejected.stderr
+    assert shlex.split(hint.group(1))[0] == "loopx"
+    shown = subprocess.run(
+        shlex.split(hint.group(1)), cwd=tmp_path,
+        env=environment, capture_output=True, text=True, timeout=120,
+    )
+    assert shown.returncode == 0, (hint.group(1), shown.stderr)
+    assert shown.stdout.strip()
 
 
 # ---------------------------------------------------------------------------
