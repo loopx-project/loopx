@@ -1093,12 +1093,14 @@ def _resolve_quota_should_run_route(
                         "no quota spend while explicit peer coordination is blocked"
                     ),
                 }
-    reason, selected_recommended_action, heartbeat_recommendation, routed_work_lane_contract = _apply_supervised_peer_alert_lane(
-        alerts, should_run=should_run, effective_action=effective_action,
-        quiet_lane=quiet_lane or alert_cleared_frontier, lane=lane,
-        reason=reason, selected_recommended_action=selected_recommended_action,
-        heartbeat_recommendation=heartbeat_recommendation, routed_work_lane_contract=routed_work_lane_contract,
-    )
+        # Only a newly evaluated frontier can route a peer intervention.
+        # Replans and immutable receipt replays keep their own next action.
+        reason, selected_recommended_action, heartbeat_recommendation, routed_work_lane_contract = _apply_supervised_peer_alert_lane(
+            alerts, should_run=should_run, effective_action=effective_action,
+            quiet_lane=quiet_lane or alert_cleared_frontier, lane=lane,
+            reason=reason, selected_recommended_action=selected_recommended_action,
+            heartbeat_recommendation=heartbeat_recommendation, routed_work_lane_contract=routed_work_lane_contract,
+        )
     if vision_wait := _vision_recheck_wait(
         prepared, effective_action, due_monitor_attempt, agent_lane_next_action, heartbeat_recommendation,
         has_peer_alerts=bool(alerts),

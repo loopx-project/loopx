@@ -504,6 +504,20 @@ def test_supervisor_peer_alert_wake_projects_intervention_primary_action_and_pre
     assert own_todo["todo_id"] in own_primary
     assert "supervised peer health alert" not in own_primary
 
+    bound = (
+        "quota", "should-run", "--codex-app", "--goal-id", GOAL_ID,
+        "--agent-id", "codex-supervisor-a", "--context-delivery", "off",
+        "--turn-instance-id", "bound-supervisor", "--todo-id", own_todo["todo_id"],
+    )
+    rc, first = run_cli(*bound)
+    assert rc == 0, first
+    # A second read follows the immutable receipt, bypassing fresh frontier selection.
+    rc, replay = run_cli(*bound)
+    assert rc == 0 and replay["heartbeat_receipt"]["status"] == "replayed", replay
+    assert replay["heartbeat_receipt"]["settlement_identity"] == first["heartbeat_receipt"]["settlement_identity"]
+    assert replay["selected_todo"]["todo_id"] == own_todo["todo_id"]
+    assert "supervised_peer_health_alert" not in replay["work_lane_contract"]["reason_codes"]
+
 
 def test_supervisor_without_monitor_todo_receives_peer_alert_primary_action_and_disabling_supervisor_restores_reassignment(
     tmp_path: Path,
