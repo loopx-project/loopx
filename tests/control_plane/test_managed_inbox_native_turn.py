@@ -22,7 +22,6 @@ from loopx.capabilities.native_chat.steward_managed_mode import ManagedSessionTu
 from loopx.capabilities.native_chat.steward_monitor_pump import (
     pump_managed_session_monitors,
 )
-from loopx.capabilities.native_chat.steward_monitor import StewardMonitor
 from loopx.extensions.lark.event_inbox import (
     acknowledge_lark_event_inbox,
     ingest_lark_event_inbox,
@@ -201,7 +200,7 @@ def test_dual_group_collector_does_not_preempt_enrolled_employee_goal_work(
     # Enrolled employee advances its original Goal Todo via managed loopx turn.
     (project / "execute-native").write_text("goal-work")
     offset = capture.stat().st_size
-    turn = advance_idle_session(employee, StewardMonitor(controller), actor)
+    turn = advance_idle_session(employee, actor)
     assert turn is not None
     assert turn["origin"] == "native_loopx" and turn["loopx_execution"] is True
     assert turn["loopx_request"]["todo_id"] == ids["todo_ids"][0]
@@ -270,7 +269,7 @@ def test_idle_enrolled_mention_runs_same_steering_message_on_original_session(
     assert ingest_lark_event_inbox(project=project, config_path=inbox_b, events=[event_b], execute=True)["accepted_count"] == 1
 
     offset = capture.stat().st_size
-    turn = advance_idle_session(employee, StewardMonitor(controller), actor)
+    turn = advance_idle_session(employee, actor)
     assert turn is not None
     assert turn["origin"] == "lark" and not turn.get("loopx_execution")
     finished = controller.wait_for_turn(session_id=sid, turn_id=turn["turn_id"], timeout_sec=20)
@@ -293,7 +292,7 @@ def test_idle_enrolled_mention_runs_same_steering_message_on_original_session(
     assert replay["duplicate_count"] == 1 and replay["accepted_count"] == 0
     assert deliver_idle_mention(employee, actor, "group_a") is None
     (project / "execute-native").write_text("after-mention")
-    next_turn = advance_idle_session(employee, StewardMonitor(controller), actor)
+    next_turn = advance_idle_session(employee, actor)
     assert next_turn is not None
     assert next_turn["origin"] == "native_loopx" and next_turn["loopx_execution"] is True
     finished_next = controller.wait_for_turn(session_id=sid, turn_id=next_turn["turn_id"], timeout_sec=20)
@@ -372,7 +371,7 @@ def test_ordinary_non_at_group_message_flows_through_native_turn_inbox_hook(
     # Managed continuation runs normal_run natively and surfaces pending messages via turn_start hook.
     (project / "execute-native").write_text("with-inbox-hook")
     offset = capture.stat().st_size
-    turn = advance_idle_session(employee, StewardMonitor(controller), actor)
+    turn = advance_idle_session(employee, actor)
     assert turn is not None
     assert turn["origin"] == "native_loopx" and turn["loopx_execution"] is True
     assert turn["loopx_request"]["todo_id"] == ids["todo_ids"][0]

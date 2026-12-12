@@ -1790,19 +1790,16 @@ export function observeStewardSignalMonitor(params: JsonObject): JsonObject {
     ? buildApprovalSourceBuckets(scopedRepoItems, multiRepo)
     : null;
   const resultHash = "sha256:" + createHash("sha256").update(JSON.stringify(canonical(facts))).digest("hex");
-  const pureDelegationBaseline =
+  const pureDelegation =
     delegationEval !== null
-    && previousHash === null
     && !includePortfolio
     && !includeInbox
     && hashedRepoItems === null;
-  const materialChange = pureDelegationBaseline
-    ? (
-      delegationEval.buckets.newly_concluded.length
-      + delegationEval.buckets.stalled_unacknowledged.length
-      + delegationEval.buckets.stalled_in_flight.length
-    ) > 0
-    : previousHash !== resultHash;
+  // Healthy work and exhausted or owner-gated stalls update the cursor quietly.
+  const materialChange = previousHash !== resultHash && (!pureDelegation
+    || delegationEval.buckets.newly_concluded.length > 0
+    || delegationEval.buckets.stalled_unacknowledged.some(row => row.auto_nudge_eligible)
+    || delegationEval.buckets.stalled_in_flight.some(row => row.auto_nudge_eligible));
   return {
     result_hash: resultHash,
     material_change: materialChange,

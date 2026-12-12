@@ -18,7 +18,7 @@ from ...chat_store import scheduled_task_completion_request
 from ...control_plane.projects.registry_codec import load_registry
 from ...control_plane.scheduler.monitor_todo import monitor_todo_is_due, monitor_todo_next_due_at
 from ...registry import registry_goals
-from .steward_commands import native_goal_periodic_report_config
+from .steward_commands import native_agent_todos, native_goal_periodic_report_config
 from .steward_managed_mode import StewardManagedMode
 from .steward_monitor_turns import (
     FOLLOWUP_TARGET_PREFIX,
@@ -542,7 +542,6 @@ def _process_steward_binding(
 
 def _process_managed_session(
     controller: StewardControllerProtocol,
-    monitor: StewardMonitorProtocol,
     session: Mapping[str, object],
     *,
     cache: dict[str, float],
@@ -630,7 +629,7 @@ def _process_managed_session(
         from .managed_goal_continuation import advance_idle_session
 
         try:
-            accepted = advance_idle_session(service, monitor, request["actor"])
+            accepted = advance_idle_session(service, request["actor"])
             wctx.clear(goal_fail_key)
             if accepted is not None:
                 changed.append(_coerce_dict(accepted))
@@ -641,7 +640,7 @@ def _process_managed_session(
     if wctx.active(watch_fail_key, target_key=watch_target_key):
         return
     try:
-        rows = [row for row in monitor.todos(request["actor"]) if row.get("target_key") == watch_target_key]
+        rows = [StewardTodoRecord(row) for row in native_agent_todos(controller, request["actor"]) if row.get("target_key") == watch_target_key]
         if len(rows) != 1:
             if rows:
                 raise ValueError("the original managed Session watch is ambiguous")
@@ -650,7 +649,7 @@ def _process_managed_session(
         todo = rows[0]
         if not monitor_todo_is_due(todo):
             wctx.clear(watch_fail_key)
-            if todo.get("status") == "open" and todo.get("next_due_at") and not _any_session_failure_active(cache, session_id, now_mono):
+            if session.get("continue_goal") is not True and todo.get("status") == "open" and todo.get("next_due_at") and not _any_session_failure_active(cache, session_id, now_mono):
                 remaining = (_monitor_deadline(todo) - datetime.now(timezone.utc)).total_seconds()
                 cache[key] = time.monotonic() + min(60, max(0, remaining))
             return
@@ -671,21 +670,25 @@ def pump_steward_monitors(
     cancelled: _CancelCheck = lambda: False,
 ) -> list[dict[str, object]]:
     """One cheap frontier check in the existing host; never consume messages."""
-    from .steward_monitor import StewardMonitor
-
-    bindings: _BindingsReaderProtocol | None = getattr(
-        getattr(controller, "project_contexts", None), "conversation_bindings", None
-    )
-    if controller.closed.is_set():
+    if controller.closed.is_set() or cancelled():
         return []
-    service = StewardMonitor(controller)
-    changed: list[dict[str, object]] = []
+    changed = pump_managed_session_monitors(controller, cancelled=cancelled)
+    try:
+        bindings: _BindingsReaderProtocol | None = getattr(
+            getattr(controller, "project_contexts", None), "conversation_bindings", None
+        )
+        binding_rows = bindings.read().get("bindings") if bindings is not None else []
+        if not binding_rows or not isinstance(binding_rows, Sequence) or isinstance(binding_rows, (str, bytes)):
+            return changed
+        from .steward_monitor import StewardMonitor
+        service = StewardMonitor(controller)
+    except (OSError, ValueError, KeyError, TypeError, RuntimeError) as exc:
+        _LOG.warning("Steward bindings unavailable (%s); retaining watches", type(exc).__name__)
+        return changed
     cache: dict[str, float] = _ensure_dict_cache(controller, "_steward_monitor_next_check")
     failures: dict[str, tuple[int, str]] = _ensure_dict_cache(controller, "_steward_monitor_failure_state")
     witnesses: dict[str, _WitnessRecord] = _ensure_dict_cache(controller, "_steward_monitor_failure_witnesses")
     fg_checked: dict[str, bool] = _ensure_dict_cache(controller, "_steward_monitor_fg_idle_checked")
-    raw_bindings = bindings.read().get("bindings") if bindings is not None else []
-    binding_rows = raw_bindings if isinstance(raw_bindings, Sequence) and not isinstance(raw_bindings, (str, bytes)) else []
     for binding in binding_rows:
         if cancelled():
             break
@@ -706,17 +709,14 @@ def pump_steward_monitors(
         except (OSError, ValueError, KeyError, TypeError, RuntimeError) as exc:
             # One unreadable conversation or unavailable provider must not starve other monitors.
             wctx.fail(binding_fail_key, "A native steward monitor is unavailable; original work retained", exc, stage="steward_binding", throttle_key=throttle_key)
-    return changed + pump_managed_session_monitors(controller, cancelled=cancelled)
+    return changed
 
 
 def pump_managed_session_monitors(
     controller: StewardControllerProtocol, *, cancelled: _CancelCheck = lambda: False,
 ) -> list[dict[str, object]]:
-    """Continue explicitly authored native watches through the same idle pump."""
-    from .steward_monitor import StewardMonitor
-
+    """Advance enrolled Goals and explicit session watches on the existing host."""
     changed: list[dict[str, object]] = []
-    monitor = StewardMonitor(controller)
     cache: dict[str, float] = _ensure_dict_cache(controller, "_steward_monitor_next_check")
     failures: dict[str, tuple[int, str]] = _ensure_dict_cache(controller, "_steward_monitor_failure_state")
     witnesses: dict[str, _WitnessRecord] = _ensure_dict_cache(controller, "_steward_monitor_failure_witnesses")
@@ -733,7 +733,7 @@ def pump_managed_session_monitors(
         if wctx.active(admit_fail_key, throttle_key=session_throttle_key):
             continue
         try:
-            _process_managed_session(controller, monitor, session, cache=cache, failures=failures, witnesses=witnesses, changed=changed)
+            _process_managed_session(controller, session, cache=cache, failures=failures, witnesses=witnesses, changed=changed)
             wctx.clear(admit_fail_key)
         except (OSError, ValueError, KeyError, TypeError, RuntimeError) as exc:
             wctx.fail(admit_fail_key, "A managed Session watch is unavailable; its original task and deadline are retained", exc, stage="managed_session_admit", throttle_key=session_throttle_key)

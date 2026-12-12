@@ -541,6 +541,7 @@ def execute_steward_turn(
             managed_turn_active=managed_turn is not None and not undeclared_task,
             steward_advancement=steward_advancement,
             report_context=report_context,
+            steward_actions_state=steward_actions_state,
             deliver_model_input=deliver_model_input,
             remote_only_sandbox=remote_only_ma,
         )

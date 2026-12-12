@@ -11,10 +11,11 @@ from ...control_plane.turn_driver.loop_controller import (
     DEFAULT_BOUNDED_PROGRESS_MAX_TURNS,
     resolve_validated_progress_continuation_step,
 )
-from .steward_commands import native_command, native_goal_source
+from .steward_commands import native_agent_todos, native_command, native_goal_source
 from .steward_monitor_turns import (
     ADVANCEMENT_ADMISSION_RETRY_SUFFIX,
     ADVANCEMENT_PRECOMMIT_RETRY_SUFFIX,
+    FOLLOWUP_TARGET_PREFIX,
     advancement_turn_id,
     resolve_advancement_turn_id,
 )
@@ -128,7 +129,7 @@ def _is_runnable_advancement_row(
         and row.get("claimed_by") == agent
         and row.get("resume_ready") is not False
         and row.get("action_kind") != "generate_periodic_report"
-        and not str(row.get("target_key") or "").startswith("cadence_")
+        and not str(row.get("target_key") or "").startswith(("cadence_", FOLLOWUP_TARGET_PREFIX))
         and not _has_unsatisfied_dependency(row, todos_by_id)
     )
 
@@ -275,7 +276,7 @@ def _resolve_managed_advancement_operation_id(
     return f"{base}{ADVANCEMENT_PROGRESS_STEP_PREFIX}{next_step}"
 
 
-def advance_idle_session(service: Any, monitor: Any, actor: dict[str, Any]) -> dict[str, Any] | None:
+def advance_idle_session(service: Any, actor: dict[str, Any]) -> dict[str, Any] | None:
     from ...extensions.lark.conversation_interaction import (
         authorized_continuation_reply_routes,
     )
@@ -347,7 +348,7 @@ def advance_idle_session(service: Any, monitor: Any, actor: dict[str, Any]) -> d
     # Filter out non-executable/blocked rows surfaced by quota's summary or
     # unsatisfied dependencies; explicit submission then verifies full quota
     # admission with turn identity before any model runs.
-    all_todos = list(monitor.todos(actor))
+    all_todos = native_agent_todos(service.controller, actor)
     todos_by_id = {
         str(row["todo_id"]): row
         for row in all_todos
