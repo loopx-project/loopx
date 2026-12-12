@@ -3,7 +3,7 @@ import {
   type A2UIComponent, type A2UISurfaceSpec, type GoalSurfaceDataModel,
 } from '../a2ui/goal-surface';
 import { t } from '../i18n';
-import type { AcceptanceTreeView } from './acceptance';
+import type { AcceptanceTreeView, Gap } from './acceptance';
 import type { LoopxGoalDetail, LoopxTodoItem } from './goal-detail';
 import type { GoalSection } from './goal-navigation';
 import { isPlaceholderGoalText, isRedundantGoalSummary, repeatsCompletion } from './goal-summary';
@@ -12,7 +12,15 @@ import type { TodoDetail } from './tasks';
 
 export type HomeDestination = Extract<GoalSection, 'acceptance' | 'tasks' | 'files'>;
 
-export interface Direction {
+// Presentation only. This describes the illustration, never lifecycle or worker activity.
+export type HomeScene = 'start' | 'decision' | 'work' | 'observation' | 'review' | 'unavailable';
+
+export interface HomeTarget {
+  task?: Pick<TodoDetail, 'todoId' | 'role'>;
+  acceptance?: { gateId: string } | { ownerId: string } | { gap: Gap };
+}
+
+export interface Direction extends HomeTarget {
   id: string;
   title: string;
   reason: string;
@@ -22,7 +30,7 @@ export interface Direction {
   destination: HomeDestination | 'draft';
   basis?: GoalSurfaceDataModel;
   outdated?: boolean;
-  task?: Pick<TodoDetail, 'todoId' | 'role'>;
+  trials?: Direction[];
 }
 
 /** The same bound sources, compact on the page and expanded when previewing an idea. */
@@ -58,15 +66,17 @@ export function goalHome(detail: LoopxGoalDetail | null, goal: LoopxGoal | undef
   const gate = tree?.pendingOwnerGate;
   // Changing the underlying task, decision or supporting text invalidates a preview or pick.
   const add = (key: string, title: string, reason: string, destination: Direction['destination'], source: string, evidence: string,
-    basis?: Omit<GoalSurfaceDataModel, 'goal'>, task?: Direction['task']) => {
-    const id = JSON.stringify([key, task, gate?.gateId, gate?.reason, objective, title, reason, evidence, destination, basis]);
-    directions.push({ id, title, reason, source, evidence, destination, task, objective,
-      basis: basis && { goal: { id: detail.goalId, title: detail.title }, ...basis } });
+    basis?: Omit<GoalSurfaceDataModel, 'goal'>, link?: HomeTarget) => {
+    const id = JSON.stringify([key, link, gate?.gateId, gate?.reason, objective, title, reason, evidence, destination, basis]);
+    const direction: Direction = { id, title, reason, source, evidence, destination, ...link, objective,
+      basis: basis && { goal: { id: detail.goalId, title: detail.title }, ...basis } };
+    directions.push(direction);
+    return direction;
   };
   const distinct = (text: string) => !isRedundantGoalSummary(title, text) && !isRedundantGoalSummary(objective, text);
   const acceptance = goal?.acceptance?.goalId === detail.goalId ? goal.acceptance : null;
   const failed = tree?.gates.find(row => row.verdict === 'failed');
-  const gap = acceptance?.gaps.find(row => row.reason);
+  const gap = acceptance?.coverage === 'unavailable' ? undefined : acceptance?.gaps.find(row => row.reason);
   const unverified = tree?.gates.find(row => row.verdict === 'unverified');
   const user = detail.userTodos.items.find(row => row.status === 'open' && distinct(row.text));
   const monitorIds = new Set(detail.monitors.map(row => row.todoId));
@@ -85,7 +95,7 @@ export function goalHome(detail: LoopxGoalDetail | null, goal: LoopxGoal | undef
     ?.requirements.find(row => row.id === 'completion')?.description;
   const initial = (item: LoopxTodoItem) => repeatsCompletion(item.text, completion);
   const taskTitle = (item: LoopxTodoItem) => item !== user && initial(item) ? t('loopx.home.slice') : item.text;
-  const repeated = completion && unverified?.title === completion;
+  const repeated = completion && unverified?.id === 'completion' && unverified.title === completion;
   const check = t('loopx.accept.title');
   const tasks = t('loopx.tabTasks');
 
@@ -98,52 +108,65 @@ export function goalHome(detail: LoopxGoalDetail | null, goal: LoopxGoal | undef
   const taskBasis = (item: LoopxTodoItem, role: 'user' | 'agent') => ({
     id: role + ':' + item.id, text: item.text, owner: t(role === 'user' ? 'a2ui.synth.you' : 'a2ui.synth.agent'), done: false,
   });
-  if (gate) add(`owner:${gate.gateId}`, t('loopx.home.owner'), gate.reason, 'acceptance', check, gate.reason);
-  if (failed) add(`failed:${failed.id}`, t('loopx.home.failed'), failed.title, 'acceptance', check, failed.title, { table });
+  if (gate) add(`owner:${gate.gateId}`, t('loopx.home.owner'), gate.reason, 'acceptance', check, gate.reason, undefined, { acceptance: { ownerId: gate.gateId } });
+  if (failed) add(`failed:${failed.id}`, t('loopx.home.failed'), failed.title, 'acceptance', check, failed.title, { table }, { acceptance: { gateId: failed.id } });
   if (user) add('user', user.text, t('loopx.home.userReason'), 'tasks', t('loopx.tasks.needsYou'), user.text,
-    { checklist: [taskBasis(user, 'user')] }, { todoId: user.id, role: 'user' });
+    { checklist: [taskBasis(user, 'user')] }, { task: { todoId: user.id, role: 'user' } });
   else if (detail.userTodos.open > 0) add('user', t('loopx.distance.blocker.userTodos', detail.userTodos.open),
     t('loopx.home.userReason'), 'tasks', tasks, t('loopx.distance.blocker.userTodos', detail.userTodos.open));
-  if (gap?.reason) add('gap', gap.resolutionHint || t('loopx.home.gap'), gap.reason, 'acceptance', check, gap.reason, { table });
+  if (gap?.reason) add('gap', gap.resolutionHint || t('loopx.home.gap'), gap.reason, 'acceptance', check, gap.reason, { table }, { acceptance: { gap } });
   if (next && !isRedundantGoalSummary(agent?.text, next)) add('core', next, t('loopx.home.coreReason'), 'draft', t('loopx.home.core'), next);
   if (agent) add('agent', taskTitle(agent), initial(agent) ? t('loopx.home.trialReason') : t('loopx.home.agentReason'),
     'tasks', t('loopx.agentTodos'), agent.text,
-    { checklist: [taskBasis(agent, 'agent')] }, { todoId: agent.id, role: 'agent' });
+    { checklist: [taskBasis(agent, 'agent')] }, { task: { todoId: agent.id, role: 'agent' } });
   if (unverified) add(`verify:${unverified.id}`, t('loopx.home.verify'), repeated && objective?.includes(completion) ? t('loopx.home.finishReason') : unverified.title,
-    'acceptance', check, unverified.title, { table });
+    'acceptance', check, unverified.title, { table }, { acceptance: { gateId: unverified.id } });
 
   // Only the validated Explore document can supply observations. Surface marks never set task state.
   const data = observations?.goal.id === detail.goalId ? observations : undefined;
   const finding = data?.evidence?.find(row => row.severity === 'high') ?? data?.evidence?.[0];
-  if (finding) add('finding', t('loopx.home.reproduce', finding.title), t('loopx.home.reproduceReason'),
-    'draft', finding.source, finding.detail, { evidence: [finding] });
-  const hypothesis = data?.hypotheses?.find(row => row.status === 'testing');
-  if (hypothesis) add('hypothesis', t('loopx.home.test', hypothesis.title), t('loopx.home.testReason'),
-    'draft', t('a2ui.hypothesis.title'), hypothesis.note, { hypotheses: [hypothesis] });
-  const solutions = data?.solutions?.slice(0, 2);
-  if (solutions?.length === 2) {
-    const context = solutions.map(s => s.summary);
-    if (finding) context.push(finding.source, finding.title, finding.detail);
-    add('solutions', t('loopx.home.compare'), t('loopx.home.pair', solutions[0].title, solutions[1].title),
-      'draft', t('a2ui.solution.title'), context.join('\n'),
-      { solutions, selectedSolutionId: data?.selectedSolutionId ?? null, evidence: finding && [finding] });
-  }
   const metric = data?.metric;
-  if (metric && metricReadingState(metric) !== 'unavailable') {
-    const stale = metricReadingState(metric) === 'stale';
-    add('metric', t(stale ? 'loopx.home.recheck' : 'loopx.home.measure', metric.label),
-      t(stale ? 'loopx.home.staleReason' : 'loopx.home.measureReason'), 'draft', t('a2ui.catalog.role.metric'),
-      [metric.current, metric.unit, metric.observedAt].filter(v => v != null).join(' '), { metric, loop: data?.loop ?? null });
-  }
+  const state = metricReadingState(metric);
+  const reading = metric && state !== 'unavailable' ? metric : undefined;
+  const measurement = { metric: reading ?? null, loop: data?.loop ?? null };
+  const context = { ...measurement, evidence: finding ? [finding] : [] };
+  const hypothesis = data?.hypotheses?.find(row => row.status === 'testing');
+  const solutions = data?.solutions?.slice(0, 2);
   const lesson = data?.memory?.find(row => row.verdict === 'regressed');
-  if (lesson) add('regression', t('loopx.home.counter'), lesson.text, 'draft', t('a2ui.memory.title'), lesson.text, { memory: [lesson] });
+  const observed = !!(reading || finding || hypothesis || solutions?.length || lesson);
+  if (finding) add('finding', t('loopx.home.reproduce', finding.title), finding.detail || t('loopx.home.reproduceReason'),
+    'draft', finding.source, finding.detail, context);
+  if (hypothesis) add('hypothesis', t('loopx.home.test', hypothesis.title), hypothesis.note || t('loopx.home.testReason'),
+    'draft', t('a2ui.hypothesis.title'), hypothesis.note, { ...context, hypotheses: [hypothesis] });
+  if (solutions?.length === 2) {
+    const evidence = solutions.map(s => s.summary);
+    if (finding) evidence.push(finding.source, finding.title, finding.detail);
+    const pair = add('solutions', t('loopx.home.compare'), t('loopx.home.pair', solutions[0].title, solutions[1].title),
+      'draft', t('a2ui.solution.title'), evidence.join('\n'),
+      { ...context, solutions, selectedSolutionId: data?.selectedSolutionId ?? null });
+    // Trying a question locally must never move the daemon's selectedSolutionId.
+    pair.trials = solutions.map(solution => ({
+      ...pair, id: JSON.stringify([pair.id, solution.id]), title: t('loopx.home.tryFirst', solution.title),
+      reason: solution.summary, evidence: [pair.reason, ...evidence.filter(line => line !== solution.summary)].join('\n'),
+    }));
+  }
+  if (reading) {
+    const stale = state === 'stale';
+    add('metric', t(stale ? 'loopx.home.recheck' : 'loopx.home.measure', reading.label),
+      t(stale ? 'loopx.home.staleReason' : 'loopx.home.measureReason'), 'draft', t('a2ui.catalog.role.metric'),
+      reading.reason || '', measurement);
+  }
+  if (lesson) add('regression', t('loopx.home.counter'), lesson.text, 'draft', t('a2ui.memory.title'), lesson.text,
+    { ...measurement, memory: [lesson] });
 
+  const scene: HomeScene = gate || user || detail.userTodos.open ? 'decision'
+    : failed || gap || unverified ? 'review' : observed ? 'observation' : agent || next ? 'work' : 'start';
   const pending = failed ?? unverified;
   const requirement = gap?.evidenceRequired || [pending?.title, pending?.thresholdLabel].filter(Boolean).join(' ');
   const focus = user ?? agent;
   const other = workItems.find(row => row !== agent);
   if (requirement) {
-    const proof = repeated && requirement === completion && focus ? t('loopx.home.finish') : t('loopx.home.proof', requirement);
+    const proof = repeated && requirement === completion ? t('loopx.home.finish') : t('loopx.home.proof', requirement);
     add('proof', proof, focus ? t('loopx.home.cover', taskTitle(focus)) : t('loopx.home.testReason'),
       'draft', check, requirement, { table, checklist: focus ? [taskBasis(focus, user ? 'user' : 'agent')] : [] });
   } else if (focus && !other) {
@@ -153,7 +176,7 @@ export function goalHome(detail: LoopxGoalDetail | null, goal: LoopxGoal | undef
   if (agent && other) add('order', t('loopx.home.parallel'), t('loopx.home.order', taskTitle(agent), taskTitle(other)),
     'draft', tasks, other.text, { checklist: [agent, other].map(row => taskBasis(row, 'agent')) });
   if (other) add('other', taskTitle(other), t('loopx.home.agentReason'), 'tasks', t('loopx.agentTodos'), other.text,
-    { checklist: [taskBasis(other, 'agent')] }, { todoId: other.id, role: 'agent' });
+    { checklist: [taskBasis(other, 'agent')] }, { task: { todoId: other.id, role: 'agent' } });
 
   // An objective alone supports questions to try, never a claim that files, results or checks exist.
   if (objective) {
@@ -161,7 +184,7 @@ export function goalHome(detail: LoopxGoalDetail | null, goal: LoopxGoal | undef
       add(id, label, reason, section, t('loopx.home.summary'), objective);
     const bare = !directions.length;
     const criteria = tree?.gates.length || acceptance?.contract?.checks?.criteria.length ? 'acceptance' : 'draft';
-    if (bare) suggest('slice', t('loopx.home.slice'), t('loopx.home.sliceReason', title || objective));
+    if (bare) suggest('slice', t('loopx.home.slice'), t('loopx.home.sliceReason'));
     suggest('output', t('loopx.home.output'), t('loopx.home.outputReason'), 'files');
     if (bare || directions.length < 4) suggest('finish', t('loopx.home.finish'), t('loopx.home.finishReason'), criteria);
     if (bare || directions.length < 4) suggest('risk', t('loopx.home.risk'), t('loopx.home.riskReason'));
@@ -171,5 +194,6 @@ export function goalHome(detail: LoopxGoalDetail | null, goal: LoopxGoal | undef
       suggest('parallel', t('loopx.home.parallel'), t('loopx.home.parallelReason'));
     }
   }
-  return { title, heading, objective, directions };
+  const completed = detail.agentTodos.items.find(item => item.status === 'done' && distinct(item.text) && !initial(item));
+  return { title, heading, objective, directions, scene, reading, hasMetric: !!metric, completed };
 }

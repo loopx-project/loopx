@@ -278,6 +278,7 @@ test('Overview retries reads, reveals the full revision only on demand and keeps
   try {
     await act(async () => { renderer = create(page('local')); });
     assert.equal(root().findAllByProps({ role: 'alert' }).length, 1);
+    assert.equal(root().findByProps({ className: 'goal-home' }).props['data-scene'], 'unavailable');
     detailFail = false;
     await click(button(t('common.retry')));
     assert.equal(calls.length, 2);
@@ -306,9 +307,17 @@ test('Overview retries reads, reveals the full revision only on demand and keeps
     const first = titles();
     await click(button(t('loopx.home.more')));
     assert.ok(titles().every(title => !first.includes(title)));
+    assert.equal(next(), initial);
+    await click(button(t('loopx.home.resetBatch')));
+    assert.deepEqual(titles(), first);
+    await click(button(t('loopx.home.more')));
     await click(button(t('loopx.home.more')));
     await click(ideas()[0]);
     assert.equal(next(), initial);
+    await click(button(t('loopx.home.nextIdea')));
+    assert.equal(root().findByProps({ role: 'dialog' }).findByType('h3').children[0], first[1]);
+    await click(button(t('loopx.home.previousIdea')));
+    assert.equal(root().findByProps({ role: 'dialog' }).findByType('h3').children[0], first[0]);
     assert.ok(root().findByType('blockquote').children.includes(goal.objective!));
     await click(button(t('loopx.home.adopt')));
     assert.equal(next(), first[0]);
@@ -465,6 +474,37 @@ test('Explore binds observations without enabling solution writes and retires a 
     assert.ok(next().includes(finding.title));
     await click(idea(t('loopx.home.compare')));
     await click(button(t('loopx.home.adopt')));
+    await click(idea('Ordering matters'));
+    await click(button(t('loopx.home.adopt')));
+    await click(button(t('loopx.home.undo')));
+    assert.ok(next().includes(finding.title), 'reset the original recommendation even after multiple choices');
+    await click(idea(t('loopx.home.compare')));
+    await click(button(t('loopx.home.tryFirst', 'Inline')));
+    await click(button(t('loopx.home.tryFirst', 'Sidebar')));
+    assert.equal(button(t('loopx.home.tryFirst', 'Sidebar')).props['aria-pressed'], true);
+    assert.equal(root.findAllByProps({ 'data-action': 'select_solution' }).length, 0);
+    await click(button(t('loopx.home.adopt')));
+    assert.equal(next(), t('loopx.home.tryFirst', 'Sidebar'));
+    await click(button(t('loopx.home.draft')));
+    const trial = root.findByType('textarea').props.value;
+    for (const text of ['Sidebar', 'Try Inline', 'Try Sidebar', finding.detail, 'Errors 0', t('a2ui.metric.stale')]) assert.ok(trial.includes(text));
+    await click(root.findByProps({ 'aria-label': t('common.close') }));
+    const fresh = { ...data, metric: { ...data.metric, freshness: 'fresh', history: [2, 0, 0] } };
+    await refresh({ dataModel: fresh });
+    assert.ok(next().includes(finding.title), 'a change to the metric alone retires the pick');
+    const reading = () => root.findByProps({ className: 'goal-home-reading' });
+    assert.equal(reading().props['data-state'], 'fresh');
+    assert.equal(reading().findByType('strong').children[0], '0');
+    await refresh({ dataModel: fresh });
+    const readCount = calls.length;
+    await click(button(t('loopx.home.previous')));
+    assert.ok(root.findAll(node => node.children.includes(t('a2ui.metric.stale'))).length);
+    assert.equal(root.findAllByProps({ className: 'goal-home-primary' }).length, 0, 'history has no active recommendation');
+    await click(button(t('loopx.home.latest')));
+    assert.equal(reading().props['data-state'], 'fresh');
+    assert.equal(calls.length, readCount);
+    await click(idea(t('loopx.home.compare')));
+    await click(button(t('loopx.home.adopt')));
     const latest = { ...finding, title: 'Lost position', detail: '2 of 3 returns led to the top' };
     await refresh({ dataModel: { ...data, evidence: [latest] } });
     assert.ok(next().includes(latest.title));
@@ -498,6 +538,8 @@ test('Explore binds observations without enabling solution writes and retires a 
     await click(root.findByProps({ 'aria-label': t('common.close') }));
     await refresh({ dataModel: { ...data, evidence: [], hypotheses: [], solutions: [], metric: { ...data.metric, freshness: 'unavailable' } } });
     assert.equal(next(), t('loopx.home.counter'));
+    assert.equal(reading().props['data-state'], 'unavailable');
+    assert.equal(reading().findAllByType('strong').length, 0);
     await click(root.findByProps({ className: 'gs-section-toggle' }));
     assert.ok(root.findAll(node => node.children.includes(data.memory[0].text)).length);
     assert.ok(!JSON.stringify(renderer!.toJSON()).includes('Errors'));
@@ -527,4 +569,50 @@ test('Real task alternatives retire on an owner gate and use a different task wh
   assert.equal(changed[0].reason, 'Change the threshold');
   assert.ok(changed.some(row => row.title.includes('Verify coverage') && row.title.includes('98 %')));
   assert.ok(!changed.some(row => row.id === pair.id));
+});
+
+test('Home uses the scoped source for its scene and never promotes a foreign observation', () => {
+  const read = (row = {}) => parseGoalDetail(payload(row), goal.goalId);
+  const data = { goal: { id: goal.goalId, title: goal.title },
+    metric: { label: 'Errors', current: 0, freshness: 'fresh' as const, history: [null, 0] } };
+  assert.equal(goalHome(read(), goal, null).scene, 'start');
+  assert.equal(goalHome(read({ agent_todos: { items: [item('a', 'Gather links')] } }), goal, null).scene, 'work');
+  assert.equal(goalHome(read(), goal, null, data).scene, 'observation');
+  assert.equal(goalHome(read({ user_todos: { items: [item('a', 'Review links')] } }), goal, null, data).scene, 'decision');
+  const foreign = goalHome(read(), goal, null, { ...data, goal: { ...data.goal, id: 'other' } });
+  assert.equal(foreign.scene, 'start');
+  assert.equal(foreign.reading, undefined);
+  assert.ok(foreign.directions.every(row => !row.basis?.metric));
+});
+
+test('A review opens the exact missing evidence or failed criterion in the acceptance reader', async () => {
+  const saved = globalThis.fetch;
+  let renderer: ReactTestRenderer | undefined;
+  const calls: string[] = [];
+  globalThis.fetch = async (input, init) => {
+    calls.push(init?.method ?? 'GET');
+    return String(input).includes('status.json') ? Response.json(payload()) : Response.json({}, { status: 404 });
+  };
+  try {
+    for (const directReader of [false, true]) for (const gate of [false, true]) {
+      const acceptance = parseObservation({ schema_version: 'goal_acceptance_observation_projection_v0',
+        goal_id: goal.goalId, coverage: 'partial', acceptance_gaps: [
+          { evidence_required: 'Unrelated' }, { reason: 'Missing reference', evidence_required: 'Signed check' },
+        ], goal_acceptance_contract: gate ? { acceptance_tree: { schema_version: 'loopx_goal_acceptance_tree_v0',
+          revision: 1, gates: [{ id: 'one', title: 'Check anchors', verdict: 'passed' },
+            { id: 'two', title: 'Trace references', verdict: 'failed' }] } } : undefined });
+      await act(async () => { renderer = create(React.createElement(GoalDetails, {
+        goalId: goal.goalId, goal: { ...goal, acceptance }, threads: [], directReader, section: 'overview', onBrowseFiles() {},
+      })); });
+      const root = renderer!.root;
+      assert.equal(root.findByProps({ className: 'goal-home' }).props['data-scene'], 'review');
+      await act(async () => root.findByProps({ className: 'goal-home-primary' }).props.onClick());
+      const section = root.findByProps({ className: 'goal-acceptance' });
+      const target = section.find(node => node !== section && node.props.tabIndex === -1);
+      assert.equal(target.type, gate ? 'li' : 'div');
+      assert.ok(target.findAll(node => node.children.includes(gate ? 'Trace references' : 'Signed check')).length);
+      await act(async () => renderer!.unmount());
+    }
+    assert.ok(calls.every(method => method === 'GET'));
+  } finally { globalThis.fetch = saved; await act(async () => renderer?.unmount()); }
 });

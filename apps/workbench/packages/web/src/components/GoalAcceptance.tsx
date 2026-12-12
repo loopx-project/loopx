@@ -23,6 +23,7 @@ import {
   type PreparedPlan,
   type Readback,
 } from '../loopx/acceptance';
+import type { HomeTarget } from '../loopx/goal-home';
 import type { LoopxGoal } from '../loopx/status';
 import { Dialog } from './Dialog';
 
@@ -208,6 +209,8 @@ export function AcceptanceTreeAdaptiveCard({
   writable = false,
   busy = false,
   compact = false,
+  focus,
+  summarized,
   onResolveOwnerGate,
   onOpenAcceptance,
   onRunTree,
@@ -216,6 +219,8 @@ export function AcceptanceTreeAdaptiveCard({
   writable?: boolean;
   busy?: boolean;
   compact?: boolean;
+  focus?: HomeTarget['acceptance'];
+  summarized?: string | null;
   onResolveOwnerGate?: (decision: 'approve' | 'reject') => void;
   onOpenAcceptance?: () => void;
   onRunTree?: () => void;
@@ -300,7 +305,8 @@ export function AcceptanceTreeAdaptiveCard({
       )}
 
       {tree.pendingOwnerGate && (
-        <div className="acceptance-tree-owner-gate" role="region" aria-label={t('loopx.accept.tree.ownerGateTitle')} data-testid="acceptance-owner-gate">
+        <div className="acceptance-tree-owner-gate" tabIndex={focus && 'ownerId' in focus && focus.ownerId === tree.pendingOwnerGate.gateId ? -1 : undefined}
+          role="region" aria-label={t('loopx.accept.tree.ownerGateTitle')} data-testid="acceptance-owner-gate">
           <strong>{t('loopx.accept.tree.ownerGateTitle')}</strong>
           <p className="goal-acceptance-note">
             {tree.pendingOwnerGate.requestedBy}: {tree.pendingOwnerGate.reason}
@@ -360,11 +366,11 @@ export function AcceptanceTreeAdaptiveCard({
           const chipState: AcceptanceStatus =
             gate.verdict === 'passed' ? 'accepted' : gate.verdict === 'failed' ? 'failed' : 'unverified';
           return (
-            <li key={gate.id}>
+            <li key={gate.id} tabIndex={focus && 'gateId' in focus && focus.gateId === gate.id ? -1 : undefined}>
               <span className={`goal-accept-chip is-${chipState}`}>
                 {t(`loopx.accept.status.${chipState}`)}
               </span>
-              <span>{gate.title}</span>
+              <span>{compact && gate.id === 'completion' && summarized?.includes(gate.title) ? t('loopx.home.completion') : gate.title}</span>
               {gate.thresholdLabel && <code>{gate.thresholdLabel}</code>}
               {gate.addedBy === 'agent_tightening' && (
                 <span className="goal-accept-chip">{t('loopx.accept.tree.tightenedTag')}</span>
@@ -583,7 +589,9 @@ const statusWord = (status: AcceptanceStatus) => t(`loopx.accept.status.${status
 type Pending = { kind: 'verify' | 'clear-checks' } | { kind: 'adopt' };
 
 /** The Goal's unified AcceptanceTree & owner check surface. */
-export function GoalAcceptance({ token, goal, readOnly = false }: { token: string | undefined; goal: LoopxGoal; readOnly?: boolean }) {
+export function GoalAcceptance({ token, goal, readOnly = false, focus }: {
+  token: string | undefined; goal: LoopxGoal; readOnly?: boolean; focus?: HomeTarget['acceptance'];
+}) {
   const { readback, plan, failed, reload } = useAcceptance(token, goal.goalId);
   const observation: Observation | null = goal.acceptance?.goalId === goal.goalId ? goal.acceptance : null;
   const contract: Contract | null = readback?.contract ?? observation?.contract ?? null;
@@ -655,8 +663,17 @@ export function GoalAcceptance({ token, goal, readOnly = false }: { token: strin
   };
 
   const gaps = observation?.gaps ?? [], guards = observation?.guards ?? [];
+  const region = useRef<HTMLElement>(null);
+  const gateId = !contract?.acceptanceTree && focus && 'gateId' in focus ? focus.gateId : null;
+  const gapIndex = focus && 'gap' in focus ? gaps.findIndex(gap => JSON.stringify(gap) === JSON.stringify(focus.gap)) : -1;
+  useEffect(() => {
+    if (!focus) return;
+    const target = region.current?.querySelector<HTMLElement>('[tabindex="-1"]') ?? region.current;
+    target?.focus({ preventScroll: true });
+    target?.scrollIntoView({ block: 'nearest' });
+  }, [focus]);
   const confirmText = pending?.kind === 'clear-checks' ? t('loopx.accept.clearConfirm') : t('loopx.accept.runConfirm');
-  return <section className="goal-acceptance" aria-label={t('loopx.accept.title')} aria-busy={busy}>
+  return <section ref={region} tabIndex={focus ? -1 : undefined} className="goal-acceptance" aria-label={t('loopx.accept.title')} aria-busy={busy}>
     <div className="goal-acceptance-head">
       <h2>{t('loopx.accept.title')}</h2>
       {checks ? <span className={`goal-accept-chip is-${displayStatus(checks)}`}>{statusWord(displayStatus(checks))}</span> : null}
@@ -666,7 +683,7 @@ export function GoalAcceptance({ token, goal, readOnly = false }: { token: strin
 
     {contract?.acceptanceTree ? (
       <AcceptanceTreeAdaptiveCard
-        tree={contract.acceptanceTree}
+        tree={contract.acceptanceTree} focus={focus}
         writable={writable}
         busy={busy}
         onResolveOwnerGate={decision => void handleResolveOwnerGate(decision)}
@@ -686,7 +703,7 @@ export function GoalAcceptance({ token, goal, readOnly = false }: { token: strin
 
     {contract?.outcomes.map(outcome => <div className="goal-accept-outcome" key={outcome.id}>
       <p className="goal-accept-objective">{outcome.objective}</p>
-      <ul>{outcome.requirements.map(req => <li key={req.id}>
+      <ul>{outcome.requirements.map(req => <li key={req.id} tabIndex={req.id === gateId ? -1 : undefined}>
         <span className={`goal-accept-chip is-${checks ? (outcomeStates.get(req.id) ?? req.status) : req.status}`}>{statusWord(checks ? (outcomeStates.get(req.id) ?? req.status) : req.status)}</span>
         <span>{req.description}</span>
         {req.review ? <small>{t(`loopx.accept.review.${req.review.conclusion}`)}{req.review.note ? ` · ${req.review.note}` : ''}</small> : null}
@@ -708,7 +725,7 @@ export function GoalAcceptance({ token, goal, readOnly = false }: { token: strin
     {checks ? <div className="goal-accept-checks">
       <h3>{t('loopx.accept.checks')}</h3>
       {ownCriteria.length ? <><p>{checks.objective}</p>
-      <ul>{ownCriteria.map(c => <li key={c.id}>
+      <ul>{ownCriteria.map(c => <li key={c.id} tabIndex={c.id === gateId ? -1 : undefined}>
         <span className={`goal-accept-chip is-${c.state}`}>{statusWord(c.state)}</span><span>{c.description}</span>
       </li>)}</ul></> : null}
       <details><summary>{t('loopx.accept.receipt')}</summary>
@@ -734,7 +751,7 @@ export function GoalAcceptance({ token, goal, readOnly = false }: { token: strin
     {observation && observation.coverage !== 'unavailable' ? <div className="goal-accept-observation">
       {observation.nextAction ? <div><h3>{t('loopx.accept.next')}</h3><p>{observation.nextAction}</p></div> : null}
       <h3>{t('loopx.accept.gaps', gaps.length)}</h3>
-      {gaps.map((gap, i) => <div className="goal-accept-gap" key={i}>
+      {gaps.map((gap, i) => <div className="goal-accept-gap" key={i} tabIndex={i === gapIndex ? -1 : undefined}>
         <p>{gap.reason ?? t('loopx.accept.unknown')}</p>
         {gap.resolutionHint ? <p>{gap.resolutionHint}</p> : null}
         {gap.evidenceRequired ? <p className="goal-acceptance-note">{t('loopx.accept.required')}: {gap.evidenceRequired}</p> : null}
