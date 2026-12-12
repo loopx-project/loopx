@@ -476,6 +476,7 @@ export async function readPiGoalBridgeState(
   sessionPath: string | null,
   cwd: string,
   env: Record<string, string> = {},
+  { requireReadable = false } = {},
 ): Promise<PiGoalBridgeState | null> {
   if (!cwd) return null;
   const keys = piCoreSessionIds(sessionPath, env);
@@ -485,12 +486,14 @@ export async function readPiGoalBridgeState(
     const file = join(dir, `${sanitizedPiKey(key)}.json`);
     try {
       const parsed = JSON.parse(await readFile(file, 'utf8')) as Partial<PiGoalBridgeState>;
-      if (parsed?.schemaVersion !== PI_BRIDGE_SCHEMA_VERSION) continue;
-      if (typeof parsed.goalId !== 'string' || !parsed.goalId.trim()) continue;
-      return parsed as PiGoalBridgeState;
-    } catch {
-      // Missing or unreadable bridge state means no active Pi goal loop for this key.
+      if (parsed?.schemaVersion === PI_BRIDGE_SCHEMA_VERSION && typeof parsed.goalId === 'string' && parsed.goalId.trim()
+        && (!requireReadable || !parsed.sessionKey || parsed.sessionKey === key)) return parsed as PiGoalBridgeState;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === 'ENOENT') continue;
     }
+    // Goal cards are best effort. A control cannot infer an unbound session
+    // from a failed read or an invalid record, nor leak its local path.
+    if (requireReadable) throw new Error('Pi goal binding unavailable');
   }
   return null;
 }
@@ -1050,12 +1053,19 @@ class PiSession implements AgentSession {
     // An abort normally disarms the loop in agent_end. After agent_settled
     // there is nothing to abort. Keep the queue fence until the extension
     // has acknowledged pause. Never send a slash prompt to an unbound Pi.
-    if (this.exited || (await this.goalState())?.status !== 'active') return;
+    if (this.exited) return;
+    const file = await this.resolveSessionFile();
+    const read = () => readPiGoalBridgeState(file, this.cwd, this.env, { requireReadable: true });
+    const before = await read();
+    if (!before || before.terminal || before.autoResume === false) return;
     const data = await this.request('get_commands', {});
     if (!Array.isArray(data?.commands)) throw new Error('Pi did not report its commands');
     if (!data.commands.some((c: { name: string; source: string }) => c?.name === 'loopx' && c.source === 'extension')) return;
-    await this.controlGoal('pause');
-    if ((await this.goalState())?.status === 'active') throw new Error('Pi did not confirm the pause');
+    await this.request('prompt', { message: '/loopx pause' });
+    const after = await read();
+    if (!after || after.goalId !== before.goalId || after.sessionKey !== before.sessionKey
+      || (!after.terminal && after.autoResume !== false)) throw new Error('Pi did not confirm the pause');
+    this.onGoal?.(piGoalSnapshot(after));
   }
 
   private async abortTurn(): Promise<void> {

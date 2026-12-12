@@ -380,6 +380,11 @@ rl.on('line', (line) => {
       if (cmd.message === '/loopx pause') {
         const log = process.env.FAKE_PI_QUEUE_LOG;
         if (log) writeFileSync(log + '.pause', String(existsSync(process.env.LOOPX_WORKBENCH_PI_PENDING_INPUT)));
+        if (rejectOnce === 'readback') {
+          rejectOnce = '';
+          writeFileSync(process.env.FAKE_PI_BRIDGE_FILE, '{');
+          return reply({ disposition: 'handled' });
+        }
         if (rejectOnce === 'pause') {
           rejectOnce = '';
           return reply(null, false, 'pause unavailable');

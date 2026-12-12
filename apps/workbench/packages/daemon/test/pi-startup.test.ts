@@ -471,21 +471,24 @@ test('Pi sees pending input until the final queue item is withdrawn or delivered
   }
 });
 
-for (const { source, keepQueue, reject = '' } of [
+for (const { source, keepQueue, reject = '', bound = true } of [
   { source: 'extension', keepQueue: false },
   { source: 'prompt', keepQueue: false },
   { source: 'extension', keepQueue: true },
   { source: 'extension', keepQueue: false, reject: 'catalog' },
   { source: 'extension', keepQueue: false, reject: 'pause' },
+  { source: 'extension', keepQueue: false, reject: 'binding' },
+  { source: 'extension', keepQueue: false, reject: 'readback' },
+  { source: 'extension', keepQueue: false, bound: false },
 ]) {
-  test(`Pi settlement with ${source} and ${keepQueue ? 'keepQueue' : 'Stop'}${reject && ' after rejected ' + reject}`, { timeout: 10_000 }, async () => {
+  test(`Pi settlement with ${bound ? source : 'no binding'} and ${keepQueue ? 'keepQueue' : 'Stop'}${reject && ' after rejected ' + reject}`, { timeout: 10_000 }, async () => {
     const dir = mkdtempSync(join(tmpdir(), 'pi-stop-'));
     const log = join(dir, 'stats');
     const sessionFile = join(dir, 'session.jsonl');
     const key = piSessionKey(sessionFile);
     const bridge = join(dir, key + '.json');
     const binding = { schemaVersion: 'loopx_pi_goal_bridge_v0', sessionKey: key, goalId: 'docs', autoResume: true };
-    writeFileSync(bridge, JSON.stringify(binding));
+    if (bound) writeFileSync(bridge, JSON.stringify(binding));
     const store = new Store(dir);
     const adapter = new PiRpcAdapter([process.execPath, fixture], {
       LOOPX_PI_STATE_DIR: dir, FAKE_PI_SESSION_FILE: sessionFile, FAKE_PI_BRIDGE_FILE: bridge,
@@ -500,22 +503,33 @@ for (const { source, keepQueue, reject = '' } of [
       const queued = await manager.startTurn(id, { text: 'queued', queue: true, fromUser: true });
       assert.ok('queued' in queued);
       if (reject) {
-        await assert.rejects(manager.cancelTurn(id), new RegExp(reject + ' unavailable'));
+        // Exercise an unreadable binding before discovery and a malformed
+        // readback after a successful command acknowledgement.
+        if (reject === 'binding') {
+          rmSync(bridge);
+          mkdirSync(bridge);
+        }
+        await assert.rejects(manager.cancelTurn(id), /unavailable/);
+        if (reject === 'binding' || reject === 'readback') {
+          rmSync(bridge, { recursive: true });
+          writeFileSync(bridge, JSON.stringify(binding));
+        }
         const [restored] = manager.threadView(id).queued;
         assert.equal(restored?.id, queued.id);
         assert.ok(restored?.error);
-        assert.equal(existsSync(log + '.pause'), reject === 'pause');
+        assert.equal(existsSync(log + '.pause'), reject === 'pause' || reject === 'readback');
         assert.equal(existsSync(marker), true);
         writeFileSync(log + '1.release', '');
         await waitUntil(() => store.getThread(id)?.status === 'idle', 'failed Stop returned');
         assert.equal(existsSync(marker), true);
       }
       assert.deepEqual((await manager.cancelTurn(id, { keepQueue })).dropped, keepQueue ? [] : ['queued']);
-      const pause = !keepQueue && source === 'extension';
+      const pause = bound && !keepQueue && source === 'extension';
       if (reject) assert.deepEqual(manager.threadView(id).queued, []);
       assert.equal(existsSync(log + '.pause'), pause);
       if (pause) assert.equal(readFileSync(log + '.pause', 'utf8'), 'true');
-      assert.deepEqual(JSON.parse(readFileSync(bridge, 'utf8')), pause
+      assert.equal(existsSync(bridge), bound);
+      if (bound) assert.deepEqual(JSON.parse(readFileSync(bridge, 'utf8')), pause
         ? { ...binding, autoResume: false, pauseReason: 'explicit_pause' } : binding);
       writeFileSync(log + '1.release', '');
       if (keepQueue) {
