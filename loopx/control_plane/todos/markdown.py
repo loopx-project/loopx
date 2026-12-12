@@ -9,6 +9,22 @@ from ..quota.settlement import render_settlement_progress_markdown
 from .contract import TODO_STATUS_OPEN, todo_marker_for_status
 
 
+def _render_conflict_diagnostics(payload: dict[str, Any]) -> list[str]:
+    """Render authoritative Todo/lease conflict state and copy-pasteable retry command."""
+    return [
+        f"- {field}: `{payload.get(field)}`"
+        for field in (
+            "current_status",
+            "lease_owner",
+            "lease_version",
+            "lease_expires_at",
+            "provider_revision",
+            "next_action_command",
+        )
+        if payload.get(field) is not None
+    ]
+
+
 def _render_lease_recovery(payload: dict[str, Any]) -> list[str]:
     """Render the typed rejection's guidance without deciding lease eligibility."""
     recovery = payload.get("recovery")
@@ -360,6 +376,7 @@ def render_todo_markdown(payload: dict[str, Any]) -> str:
                 "```json", json.dumps(recovery["cli_args"]), "```",
             ])
         lines.extend(_render_lease_recovery(payload))
+        lines.extend(_render_conflict_diagnostics(payload))
         lines.extend(_render_settlement_plan(payload.get("settlement_plan")))
         if payload.get("operator_action"):
             action = payload["operator_action"]

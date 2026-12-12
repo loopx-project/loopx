@@ -41,6 +41,17 @@ def render_task_lease_markdown(payload: dict[str, object]) -> str:
         lines.append(f"- error: {payload.get('error')}")
     if payload.get("error_code"):
         lines.append(f"- error_code: `{payload.get('error_code')}`")
+    if payload.get("ok") is not True:
+        for field in (
+            "current_status",
+            "lease_owner",
+            "lease_version",
+            "lease_expires_at",
+            "provider_revision",
+            "next_action_command",
+        ):
+            if payload.get(field) is not None:
+                lines.append(f"- {field}: `{payload.get(field)}`")
     inspection = payload.get("inspection")
     if isinstance(inspection, dict):
         lines.append(f"- inspect current state: `{shlex.join([loopx_cli_argv()[0], *inspection['cli_args']])}`")
@@ -245,6 +256,7 @@ def handle_task_lease_command(
             "schema_version": "task_lease_v0",
             "action": getattr(args, "task_lease_command", None),
             "error": str(exc),
+            "reason": str(exc),
             "error_code": exc.code,
         }
     except LockAcquireTimeoutError as exc:
@@ -253,6 +265,7 @@ def handle_task_lease_command(
             "schema_version": "task_lease_v0",
             "action": getattr(args, "task_lease_command", None),
             "error": str(exc),
+            "reason": str(exc),
             **exc.to_payload(),
         }
     except Exception as exc:
@@ -268,6 +281,7 @@ def handle_task_lease_command(
             "schema_version": "task_lease_v0",
             "action": getattr(args, "task_lease_command", None),
             "error": str(exc),
+            "reason": str(exc),
             "error_code": getattr(exc, "code", exc.__class__.__name__),
         }
     if payload.get("ok") is not True:
@@ -277,6 +291,16 @@ def handle_task_lease_command(
         route_args = [*loopx_cli_argv()[1:], f"--registry={registry_path}", "--format", "json"]
         if runtime_root_arg is not None:
             route_args.append(f"--runtime-root={runtime_root_arg}")
+        next_action = payload.get("next_action_command")
+        if isinstance(next_action, str) and next_action.strip():
+            try:
+                tokens = shlex.split(next_action)
+            except ValueError:
+                tokens = []
+            if tokens and tokens[0] == "loopx":
+                payload["next_action_command"] = shlex.join(
+                    [loopx_cli_argv()[0], *route_args, *tokens[1:]]
+                )
         recovery = payload.get("recovery")
         if isinstance(recovery, dict) and recovery.get("action") == "inspect_own_conflicting_lease":
             for name in ("inspect", "release"):
