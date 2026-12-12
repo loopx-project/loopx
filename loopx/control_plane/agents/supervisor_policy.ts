@@ -340,7 +340,10 @@ function collectEvidenceRefs(member: JsonObject, evidenceLog: JsonObject): strin
 function summarizePeerExecution(rawExecution: unknown): JsonObject {
   const exec = isPlainObject(rawExecution) ? rawExecution : {};
   const lane = pythonStrOrEmpty(exec.lane).trim().toLowerCase() || "absent";
-  const managedSessionActive = exec.managed_session_active === true;
+  const activeGoalIds = Array.isArray(exec.managed_session_active_goal_ids)
+    ? exec.managed_session_active_goal_ids.filter((item) => typeof item === "string" && item.trim().length > 0)
+    : [];
+  const managedSessionActive = exec.managed_session_active === true || activeGoalIds.length > 0;
   const lease = isPlainObject(exec.lease) ? exec.lease : null;
   const leaseActive = lease !== null
     && pythonStrOrEmpty(lease.status).trim().toLowerCase() === "active"

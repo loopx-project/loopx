@@ -260,7 +260,7 @@ test("buildSupervisorObservationPacket and prompt markdown enforce O(1) bounds a
         current_todo: {todo_id: "todo-active-30", title: "Active delivery"},
         execution: {
           lane: "released",
-          managed_session_active: true,
+          managed_session_active_goal_ids: ["goal-large-fleet"],
           managed_session_id: "secret-session-id-30",
           lane_holder: {host: "private-host-01", pid: 99991},
         },
