@@ -599,7 +599,7 @@ def execute_steward_turn(
                     {
                         "type": "unrestricted_explicit",
                         "permissionMode": "unrestricted_explicit",
-                        "oarRuntimeId": "antigravity",
+                        "oarRuntimeId": adapter.runtime_id,
                         "sandboxEnforced": False,
                         "readOnlyEnforced": False,
                         "workspacePath": str(admitted["workspace_path"]),
@@ -699,8 +699,8 @@ def execute_steward_turn(
         argv += ["--validation-command-json", json.dumps(request["validation_command"])]
     args = _build_selected_parser("turn").parse_args(argv)
     args.host, args.session_scope = str(request["host"]), "agent"
-    if args.host == "oar":
-        args.oar_runtime = "antigravity"
+    if isinstance(adapter, OarChatAdapter):
+        args.oar_runtime = adapter.runtime_id
     elif args.host == "ark-managed-agent":
         import os
         from ...control_plane.turn_driver.ark_ma_turn_host import (

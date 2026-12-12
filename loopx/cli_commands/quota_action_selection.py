@@ -29,7 +29,7 @@ from ..control_plane.todos.contract import normalize_todo_id
 from ..control_plane.work_items.action_selection_contract import (
     bind_action_selection_recovery_command,
     build_action_selection_recovery_fields,
-    current_action_selection_admission,
+    decision_selection_admission,
 )
 from .quota_context import QuotaCommandContext
 
@@ -203,23 +203,8 @@ def _requested_quota_action_selection_preflight(
         # Recovery preempts the choice. Keep the exact recovery actions in the
         # response; the rollout owner leaves this Turn unbound until reentry.
         return None
-    interaction = payload.get("interaction_contract")
-    agent_channel = (
-        interaction.get("agent_channel") if isinstance(interaction, Mapping) else None
-    )
-    agent_channel = agent_channel if isinstance(agent_channel, Mapping) else {}
-    # These two facts are what decide admission, so read them once and keep them
-    # for the refusal: a caller that is told "not admitted" has to be able to see
-    # which side of the delivery boundary refused it without re-deriving it from
-    # prose.
-    agent_must_attempt = agent_channel.get("must_attempt") is True
-    delivery = agent_channel.get("delivery_allowed")
-    agent_delivery_allowed = delivery if isinstance(delivery, bool) else None
-    selected_todo_id, admitted = current_action_selection_admission(
-        payload,
-        requested_todo_id=requested_todo_id,
-        agent_must_attempt=agent_must_attempt,
-        agent_delivery_allowed=agent_delivery_allowed,
+    selected_todo_id, admitted, agent_must_attempt, agent_delivery_allowed = decision_selection_admission(
+        payload, requested_todo_id=requested_todo_id,
     )
     if receipt_bound_replan_obligation_id:
         if not receipt_identity_upgraded and not receipt_pending_action_todo_id:
@@ -266,6 +251,7 @@ def _requested_quota_action_selection_preflight(
             )
             prior_turn_id = str(recovery.get("prior_turn_instance_id") or "") or None
             repair = str(recovery.get("repair") or "") or None
+            interaction = payload.get("interaction_contract")
             cli_channel = interaction.get("cli_channel") if isinstance(interaction, Mapping) else None
             preparation = cli_channel.get("execution_preparation") if isinstance(cli_channel, Mapping) else None
             blocked_preparation = None
@@ -346,6 +332,7 @@ def reconcile_requested_quota_action_selection(
         available_capabilities=args.available_capabilities,
         scheduler_args=render_scheduler_execution_args(scheduler_execution_context=scheduler),
         goal_ref=goal_ref,
+        caller_guidance=getattr(args, "caller_guidance", None),
     )
     receipt, receipt_status, receipt_appended = _retain_deferred_action_selection(
         payload,

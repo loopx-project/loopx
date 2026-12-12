@@ -73,6 +73,7 @@ def render_heartbeat_task_body(
     agent_scope_instruction: str, expanded_prompt_command: str, compact_prompt_command: str,
     brief_prompt_command: str, thin_prompt_command: str,
     reward_memory_rule: str = REWARD_MEMORY_OUTCOME_RULE, antigravity_app: bool = False,
+    rules_in_guard: bool = False,
 ) -> str:
     return _evaluate_str(
         "render_heartbeat_task_body",
@@ -86,7 +87,7 @@ def render_heartbeat_task_body(
         expanded_prompt_command=expanded_prompt_command,
         compact_prompt_command=compact_prompt_command, brief_prompt_command=brief_prompt_command,
         thin_prompt_command=thin_prompt_command, reward_memory_rule=reward_memory_rule,
-        antigravity_app=antigravity_app, turn_bootstrap=render_turn_bootstrap(),
+        antigravity_app=antigravity_app, rules_in_guard=rules_in_guard, turn_bootstrap=render_turn_bootstrap(),
     )
 
 
@@ -98,6 +99,7 @@ def render_brief_heartbeat_task_body(
     agent_scope_instruction: str, expanded_prompt_command: str, compact_prompt_command: str,
     brief_prompt_command: str, thin_prompt_command: str,
     reward_memory_rule: str = REWARD_MEMORY_OUTCOME_COMPACT_RULE, antigravity_app: bool = False,
+    rules_in_guard: bool = False,
 ) -> str:
     return _evaluate_str(
         "render_brief_heartbeat_task_body",
@@ -111,7 +113,7 @@ def render_brief_heartbeat_task_body(
         expanded_prompt_command=expanded_prompt_command,
         compact_prompt_command=compact_prompt_command, brief_prompt_command=brief_prompt_command,
         thin_prompt_command=thin_prompt_command, reward_memory_rule=reward_memory_rule,
-        antigravity_app=antigravity_app, turn_bootstrap=render_turn_bootstrap(),
+        antigravity_app=antigravity_app, rules_in_guard=rules_in_guard, turn_bootstrap=render_turn_bootstrap(),
     )
 
 
@@ -123,6 +125,7 @@ def render_compact_heartbeat_task_body(
     agent_scope_instruction: str, expanded_prompt_command: str, compact_prompt_command: str,
     brief_prompt_command: str, thin_prompt_command: str,
     reward_memory_rule: str = REWARD_MEMORY_OUTCOME_COMPACT_RULE, antigravity_app: bool = False,
+    rules_in_guard: bool = False,
 ) -> str:
     return _evaluate_str(
         "render_compact_heartbeat_task_body",
@@ -136,7 +139,7 @@ def render_compact_heartbeat_task_body(
         expanded_prompt_command=expanded_prompt_command,
         compact_prompt_command=compact_prompt_command, brief_prompt_command=brief_prompt_command,
         thin_prompt_command=thin_prompt_command, reward_memory_rule=reward_memory_rule,
-        antigravity_app=antigravity_app, turn_bootstrap=render_turn_bootstrap(),
+        antigravity_app=antigravity_app, rules_in_guard=rules_in_guard, turn_bootstrap=render_turn_bootstrap(),
     )
 
 
@@ -233,6 +236,7 @@ def render_thin_heartbeat_task_body(
     brief_prompt_command: str, thin_prompt_command: str,
     reward_memory_rule: str = REWARD_MEMORY_OUTCOME_COMPACT_RULE,
     antigravity_app: bool = False, resumed_codex_session: bool = False,
+    rules_in_guard: bool = False,
 ) -> str:
     del (
         cli_preflight, quota_spend_command, refresh_state_command, progress_refresh_state_command,
@@ -246,7 +250,7 @@ def render_thin_heartbeat_task_body(
         quota_guard_command=quota_guard_command, material_queue_rule=material_queue_rule,
         permission_rule=permission_rule, agent_scope_instruction=agent_scope_instruction,
         reward_memory_rule=reward_memory_rule, antigravity_app=antigravity_app,
-        resumed_codex_session=resumed_codex_session, turn_bootstrap=render_turn_bootstrap(),
+        resumed_codex_session=resumed_codex_session, rules_in_guard=rules_in_guard, turn_bootstrap=render_turn_bootstrap(),
     )
 
 

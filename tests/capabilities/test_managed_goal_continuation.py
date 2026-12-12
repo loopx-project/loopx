@@ -4,6 +4,28 @@ from loopx.capabilities.native_chat import managed_goal_continuation as continua
 from loopx.capabilities.native_chat.steward_monitor_turns import advancement_turn_id
 
 
+def test_progress_admission_uses_the_session_executor_not_the_goal_agent(monkeypatch, tmp_path):
+    # Pre-import modules that bind collect_status / build_live_quota_should_run_decision at import time.
+    import loopx.cli_commands.turn_decision  # noqa: F401
+    from loopx.control_plane.quota import live_decision
+    from loopx.control_plane.scheduler import execution_context
+
+    monkeypatch.setattr(continuation, "native_goal_source", lambda *_: (tmp_path / "registry.json", tmp_path))
+    monkeypatch.setattr("loopx.status.collect_status", lambda **_: {})
+    monkeypatch.setattr(live_decision, "build_live_quota_should_run_decision", lambda _, **facts: facts)
+    actor = {"goal_id": "goal", "agent_id": "writer", "session_id": "original"}
+    for endpoint, adapter, host in [
+        ("codex", "codex_app_server", "codex-app-server"),
+        ("pi", "oar_runtime", "oar"), ("opencode", "oar_runtime", "oar"),
+        ("agy-cli", "oar_runtime", "oar"), ("ark-managed-agent", "ark_managed_agent", "ark-managed-agent"),
+    ]:
+        session = {"agent_id": endpoint, "executor_endpoint_id": endpoint, "adapter_kind": adapter}
+        facts = continuation._bound_continuation_decision(Mock(), actor=actor, session=session,
+            todo_id="original", turn_instance_id="next", allowed_reply_routes=())
+        assert facts["scheduler_execution_context"] == execution_context.scheduler_execution_context_for_turn(
+            host=host, execution_mode="isolated-headless")
+
+
 def test_idle_employee_advances_independent_admitted_todo_when_selected_retained(monkeypatch):
     actor = {"schema_version": "loopx_managed_session_actor_v0", "goal_id": "example", "agent_id": "worker", "session_id": "original"}
     primary = {"todo_id": "first", "claimed_by": "worker", "task_class": "advancement_task",
