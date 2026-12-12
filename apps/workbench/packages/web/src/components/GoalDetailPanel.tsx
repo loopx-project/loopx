@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
+import type { GoalSurfaceChangedEvent } from '../a2ui/goal-surface';
 import type { Api, Thread } from '../api';
 import { t } from '../i18n';
 import type { GoalSection } from '../loopx/goal-navigation';
@@ -18,6 +19,7 @@ export interface GoalDetailPanelProps {
   cadenceThreadId?: string | null;
   onOpenCadenceThread?: (thread: Thread) => void;
   surfaceApi?: Api;
+  surfaceEvent?: GoalSurfaceChangedEvent;
   hostId?: string | null;
   goalId: string;
   machineAvailable?: boolean;
@@ -50,6 +52,7 @@ export function GoalDetailPanel({
   cadenceThreadId,
   onOpenCadenceThread,
   surfaceApi,
+  surfaceEvent,
   hostId = null,
   goalId,
   machineAvailable = true,
@@ -214,6 +217,7 @@ export function GoalDetailPanel({
                 cadenceThreadId={cadenceThreadId}
                 onOpenCadenceThread={onOpenCadenceThread}
                 surfaceApi={surfaceApi}
+                surfaceEvent={surfaceEvent}
                 hostId={hostId}
                 goalId={goalId}
                 machineAvailable={machineAvailable}

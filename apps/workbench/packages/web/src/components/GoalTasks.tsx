@@ -270,19 +270,15 @@ function CompletedHistoryPanel({
   const [error, setError] = useState<string | null>(null);
   const [expired, setExpired] = useState(false);
   const [epoch, setEpoch] = useState(0);
-
-  useEffect(() => {
-    setItems([]);
-    setTotal(null);
-    setNextCursor(null);
-    setError(null);
-    setExpired(false);
-  }, [goalId, agentFilter, refreshKey]);
+  const historyRead = useRef<AbortController | null>(null);
 
   useEffect(() => {
     if (!open) return;
-    let alive = true;
     const controller = new AbortController();
+    historyRead.current = controller;
+    setItems([]);
+    setTotal(null);
+    setNextCursor(null);
     setLoading(true);
     setError(null);
     setExpired(false);
@@ -292,27 +288,28 @@ function CompletedHistoryPanel({
       signal: controller.signal,
     }).then(
       page => {
-        if (!alive) return;
+        if (controller.signal.aborted) return;
         setItems(page.items);
         setTotal(page.total);
         setNextCursor(page.nextCursor);
         setLoading(false);
       },
       cause => {
-        if (!alive || controller.signal.aborted) return;
+        if (controller.signal.aborted) return;
         setExpired(cause instanceof TodoApiError && cause.status === 409);
         setError(cause instanceof Error ? cause.message : String(cause));
         setLoading(false);
       },
     );
     return () => {
-      alive = false;
+      historyRead.current = null;
       controller.abort();
     };
   }, [open, token, goalId, agentFilter, activeQuery, refreshKey, epoch]);
 
   const loadMore = async () => {
-    if (!nextCursor || loading) return;
+    const signal = historyRead.current?.signal;
+    if (!nextCursor || loading || !signal) return;
     setLoading(true);
     setError(null);
     setExpired(false);
@@ -320,16 +317,18 @@ function CompletedHistoryPanel({
       const page = await fetchCompletedGoalTodos(token, goalId, {
         query: activeQuery,
         agentId: agentFilter && agentFilter !== 'all' ? agentFilter : undefined,
-        cursor: nextCursor,
+        cursor: nextCursor, signal,
       });
+      if (signal.aborted) return;
       setItems(prev => [...prev, ...page.items.filter(next => !prev.some(existing => existing.id === next.id))]);
       setTotal(page.total);
       setNextCursor(page.nextCursor);
     } catch (cause) {
+      if (signal.aborted) return;
       setExpired(cause instanceof TodoApiError && cause.status === 409);
       setError(cause instanceof Error ? cause.message : String(cause));
     } finally {
-      setLoading(false);
+      if (!signal.aborted) setLoading(false);
     }
   };
 
@@ -407,7 +406,7 @@ function CompletedHistoryPanel({
 
           <div className="goal-task-history-foot">
             {loading ? <span role="status">{t('common.loading')}</span> : null}
-            {!loading && nextCursor ? (
+            {!loading && !error && nextCursor ? (
               <button type="button" className="goal-task-btn" onClick={() => void loadMore()}>
                 {t('loopx.tasks.history.loadMore')}
               </button>
@@ -503,34 +502,34 @@ function TaskCard({
       <button type="button" className="goal-task-btn" onClick={onInspect}>{t('loopx.tasks.action.inspect')}</button>
       {!readOnly && task.role === 'agent' && task.state !== 'done' ? (
         <>
-          {!task.owner ? <button type="button" className="goal-task-btn" onClick={() => onStartMutation(task, 'claim')}>{t('loopx.tasks.action.claim')}</button> : null}
-          <button type="button" className="goal-task-btn" onClick={() => onStartMutation(task, 'complete')}>{t('loopx.tasks.action.complete')}</button>
+          {!task.owner ? <button type="button" className="goal-task-btn" disabled={isCardBusy} onClick={() => onStartMutation(task, 'claim')}>{t('loopx.tasks.action.claim')}</button> : null}
+          <button type="button" className="goal-task-btn" disabled={isCardBusy} onClick={() => onStartMutation(task, 'complete')}>{t('loopx.tasks.action.complete')}</button>
           {task.state === 'open' ? (
             <>
-              <button type="button" className="goal-task-btn" onClick={() => onStartMutation(task, 'block')}>{t('loopx.tasks.action.block')}</button>
-              <button type="button" className="goal-task-btn" onClick={() => onStartMutation(task, 'defer')}>{t('loopx.tasks.action.defer')}</button>
+              <button type="button" className="goal-task-btn" disabled={isCardBusy} onClick={() => onStartMutation(task, 'block')}>{t('loopx.tasks.action.block')}</button>
+              <button type="button" className="goal-task-btn" disabled={isCardBusy} onClick={() => onStartMutation(task, 'defer')}>{t('loopx.tasks.action.defer')}</button>
             </>
           ) : (
-            <button type="button" className="goal-task-btn" onClick={() => onStartMutation(task, 'resume')}>{t('loopx.tasks.action.resume')}</button>
+            <button type="button" className="goal-task-btn" disabled={isCardBusy} onClick={() => onStartMutation(task, 'resume')}>{t('loopx.tasks.action.resume')}</button>
           )}
         </>
       ) : null}
       {!readOnly && task.role === 'user' && task.state !== 'done' ? (
         isUserGateTask(task.taskClass) ? (
           <>
-            <button type="button" className="goal-task-btn" onClick={() => onStartMutation(task, 'resolve', 'approve')}>{t('loopx.tasks.action.approve')}</button>
-            <button type="button" className="goal-task-btn" onClick={() => onStartMutation(task, 'resolve', 'reject')}>{t('loopx.tasks.action.reject')}</button>
-            <button type="button" className="goal-task-btn" onClick={() => onStartMutation(task, 'resolve', 'cancel')}>{t('loopx.tasks.action.cancel')}</button>
+            <button type="button" className="goal-task-btn" disabled={isCardBusy} onClick={() => onStartMutation(task, 'resolve', 'approve')}>{t('loopx.tasks.action.approve')}</button>
+            <button type="button" className="goal-task-btn" disabled={isCardBusy} onClick={() => onStartMutation(task, 'resolve', 'reject')}>{t('loopx.tasks.action.reject')}</button>
+            <button type="button" className="goal-task-btn" disabled={isCardBusy} onClick={() => onStartMutation(task, 'resolve', 'cancel')}>{t('loopx.tasks.action.cancel')}</button>
           </>
         ) : (
           <>
-            <button type="button" className="goal-task-btn" onClick={() => onStartMutation(task, 'complete')}>{t('loopx.tasks.action.complete')}</button>
+            <button type="button" className="goal-task-btn" disabled={isCardBusy} onClick={() => onStartMutation(task, 'complete')}>{t('loopx.tasks.action.complete')}</button>
             {task.state === 'deferred' ? (
-              <button type="button" className="goal-task-btn" onClick={() => onStartMutation(task, 'resume')}>{t('loopx.tasks.action.resume')}</button>
+              <button type="button" className="goal-task-btn" disabled={isCardBusy} onClick={() => onStartMutation(task, 'resume')}>{t('loopx.tasks.action.resume')}</button>
             ) : (
-              <button type="button" className="goal-task-btn" onClick={() => onStartMutation(task, 'defer')}>{t('loopx.tasks.action.defer')}</button>
+              <button type="button" className="goal-task-btn" disabled={isCardBusy} onClick={() => onStartMutation(task, 'defer')}>{t('loopx.tasks.action.defer')}</button>
             )}
-            <button type="button" className="goal-task-btn" onClick={() => onStartMutation(task, 'resolve', 'cancel')}>{t('loopx.tasks.action.cancel')}</button>
+            <button type="button" className="goal-task-btn" disabled={isCardBusy} onClick={() => onStartMutation(task, 'resolve', 'cancel')}>{t('loopx.tasks.action.cancel')}</button>
           </>
         )
       ) : null}
@@ -1086,7 +1085,10 @@ export function GoalTasks({ token, goalId, focusTask, refreshKey = 0, readOnly =
   };
 
   if (loading && !data) return <div className="loading-note">{t('common.loading')}</div>;
-  if (!data || !lanes) return <p role="alert" className="goal-failure">{failureLabel(failure)}</p>;
+  const readFailure = <p role="alert" className="goal-failure">{failureLabel(failure)}{' '}
+    <button type="button" className="goal-task-btn" onClick={() => setLocalRefresh(n => n + 1)}>{t('common.retry')}</button>
+  </p>;
+  if (!data || !lanes) return readFailure;
 
   const showUser = browse.filter === 'all' || browse.filter === 'needsYou';
   const showTodo = browse.filter !== 'needsYou' && browse.filter !== 'done' && browse.filter !== 'monitors';
@@ -1109,7 +1111,7 @@ export function GoalTasks({ token, goalId, focusTask, refreshKey = 0, readOnly =
   };
 
   return <section ref={section} className={`goal-tasks is-${mode}`} aria-label={t('loopx.tasks.title')}>
-    {failure ? <p role="alert" className="goal-failure">{failureLabel(failure)}</p> : null}
+    {failure && readFailure}
 
     <header className="goal-tasks-toolbar">
       <div className="goal-tasks-view-toggle" role="group" aria-label={t('loopx.tasks.view')}>

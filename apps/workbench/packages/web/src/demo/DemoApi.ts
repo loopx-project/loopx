@@ -35,6 +35,10 @@ export class DemoApi extends Api {
     super('');
   }
 
+  override async generateGoalSurface(..._args: Parameters<Api['generateGoalSurface']>): Promise<never> {
+    throw new DemoError(true);
+  }
+
   private workspace(): Promise<DemoData> {
     return (this.data ??= this.load());
   }

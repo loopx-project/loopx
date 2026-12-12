@@ -1,5 +1,5 @@
 import {
-  A2UI_CATALOG_ID, A2UI_VERSION, bind, metricReadingState,
+  A2UI_CATALOG_ID, A2UI_VERSION, bind, metricChange, metricReadingState,
   type A2UIComponent, type A2UISurfaceSpec, type GoalSurfaceDataModel,
 } from '../a2ui/goal-surface';
 import { t } from '../i18n';
@@ -46,7 +46,7 @@ export function homeBasis(data: GoalSurfaceDataModel, expanded: boolean): A2UISu
   if (data.metric) nodes.push({
     id: 'reading', type: 'MetricCard', label: bind('/metric/label'), value: bind('/metric/current'), unit: bind('/metric/unit'),
     target: bind('/metric/target'), direction: bind('/metric/direction'), freshness: bind('/metric/freshness'),
-    sparkline: bind('/metric/history'), observedAt: bind('/metric/observedAt'), delta: bind('/metric/delta'),
+    sparkline: bind('/metric/history'), observedAt: bind('/metric/observedAt'), delta: metricChange(data.metric) ? bind('/metric/delta') : null,
     note: data.loop && !data.metric.delta && (data.metric.watch?.cycleId !== data.loop.cycleId || data.metric.watch?.beforeValue == null)
       ? t('loopx.home.noBaseline') : bind('/metric/reason'),
   });

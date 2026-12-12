@@ -1,6 +1,6 @@
 import { Fragment, lazy, Suspense, useEffect, useRef, useState, type ReactNode } from 'react';
 import type { Api, Thread } from '../api';
-import { readGoalSurfaceMode, surfaceModeStorage, writeGoalSurfaceMode } from '../a2ui/goal-surface';
+import { type GoalSurfaceChangedEvent, readGoalSurfaceMode, surfaceModeStorage, writeGoalSurfaceMode } from '../a2ui/goal-surface';
 import { failureLabel, loopxFailureOf, type LoopxAttention, type LoopxGoal } from '../loopx/status';
 import { fetchGoalDetail, type LoopxGoalDetail } from '../loopx/goal-detail';
 import { isGoalPaused } from '../loopx/goals-page';
@@ -187,7 +187,8 @@ function GoalOverviewRead({
         ? `${t('loopx.monitors.dueNow')} · ${formatDateTime(soonestMonitor.nextDueAt)}`
         : formatDateTime(soonestMonitor.nextDueAt))
     : t('loopx.monitors.unscheduled');
-  const onOpenAcceptance = () => onOpen('acceptance');
+  const onOpenAcceptance = () => onOpen('acceptance', overviewTree?.pendingOwnerGate
+    ? { acceptance: { ownerId: overviewTree.pendingOwnerGate.gateId } } : undefined);
   const handleOverviewOwnerGate = async (decision: 'approve' | 'reject') => {
     if (gateFlight.current || !writable || !overviewTree?.pendingOwnerGate) return;
     const targetGoalId = goalId;
@@ -254,6 +255,7 @@ function GoalOverviewRead({
     onRefresh?.();
     if ((liveTree && liveTree.goalId === goalId) || overviewTree) {
       const targetGoalId = goalId;
+      setGateError('');
       void readAcceptance(token, targetGoalId)
         .then(readback => {
           if (goalIdRef.current !== targetGoalId) return;
@@ -265,7 +267,9 @@ function GoalOverviewRead({
             }),
           );
         })
-        .catch(() => {});
+        .catch(() => {
+          if (goalIdRef.current === targetGoalId) setGateError(t('loopx.accept.unavailable'));
+        });
     }
   };
   const statusText = !compactOverview?.hideStatus ? statusWord(detail.status ?? goal?.status ?? 'unknown') : null;
@@ -323,10 +327,11 @@ function GoalOverviewRead({
 }
 
 /** Shared in-place Goal details; an unbound Core Goal is a read-only reader. */
-export function GoalDetails({ cadenceThreadId, onOpenCadenceThread, token, goalId, machineAvailable = true, surfaceApi, hostId = null, goal, attention, threads, refreshKey = 0, onBrowseFiles, onOpenConversation, directReader, section = null, reportId = null, onAskSteward, onSectionChange, onSelectReport, onChanged, compactOverview }: {
+export function GoalDetails({ cadenceThreadId, onOpenCadenceThread, token, goalId, machineAvailable = true, surfaceApi, surfaceEvent, hostId = null, goal, attention, threads, refreshKey = 0, onBrowseFiles, onOpenConversation, directReader, section = null, reportId = null, onAskSteward, onSectionChange, onSelectReport, onChanged, compactOverview }: {
   cadenceThreadId?: string | null;
   onOpenCadenceThread?: (thread: Thread) => void;
   surfaceApi?: Api;
+  surfaceEvent?: GoalSurfaceChangedEvent;
   hostId?: string | null;
   machineAvailable?: boolean;
   token?: string; goalId: string; goal?: LoopxGoal; threads: Thread[]; refreshKey?: number;
@@ -373,12 +378,16 @@ export function GoalDetails({ cadenceThreadId, onOpenCadenceThread, token, goalI
     setSectionOpens({});
   }
   const surfaceOn = Boolean(surfaceApi) && surface.on;
-  const showSurface = surfaceOn && (section === null || section === 'overview') && !reportId;
+  // A deep link wins on arrival. Drawers have no route callback, so an explicit switch is local.
+  const [openedHere, setOpenedHere] = useState(false);
+  useEffect(() => setOpenedHere(false), [hostId, goalId, section, reportId]);
+  const showSurface = surfaceOn && (openedHere || ((section === null || section === 'overview') && !reportId));
   const showSurfaceRef = useRef(showSurface);
   showSurfaceRef.current = showSurface;
   const switchSurface = (on: boolean) => {
     writeGoalSurfaceMode(surfaceModeStorage(), hostId, goalId, on);
     setSurface({ goalId, hostId, on });
+    setOpenedHere(on);
     if (on) onSectionChangeRef.current?.('overview');
   };
   const [localRefresh, setLocalRefresh] = useState(0);
@@ -506,7 +515,7 @@ export function GoalDetails({ cadenceThreadId, onOpenCadenceThread, token, goalI
       body: <GoalControllerProfile key={bound.id} token={token} goalId={goalId} threadId={bound.id} writable={bound.loopx.permission !== 'read_only'} />,
     }] : []),
     { id: 'tasks', label: t('loopx.tabTasks'), open: section === 'tasks', body: (
-      <GoalTasks token={token} goalId={goalId} focusTask={focus?.task} refreshKey={snapshot.version} readOnly={!bound} allowMonitorRunNow={Boolean(token) && !goalStopped} onOpenReport={todoId => { setSelectedReportId(todoId); setReportsFocused(true); selectDirectSection('reports'); setReportOpenNonce(n => n + 1); onSelectReport?.(todoId); }} onChanged={handleMutated} />
+      <GoalTasks key={JSON.stringify([hostId, goalId])} token={token} goalId={goalId} focusTask={focus?.task} refreshKey={snapshot.version} readOnly={!bound} allowMonitorRunNow={Boolean(token) && !goalStopped} onOpenReport={todoId => { setSelectedReportId(todoId); setReportsFocused(true); selectDirectSection('reports'); setReportOpenNonce(n => n + 1); onSelectReport?.(todoId); }} onChanged={handleMutated} />
     ) },
     { id: 'conversations', label: t('loopx.original.title'), open: section === 'conversations', body: (
       <OriginalConversations handoffs={handoffs} directReader={directReader} binding={bound?.loopx} key={goalId} token={token} goalId={goalId} agents={goal?.registeredAgents} hostTurns={goal?.hostTurns} goalStopped={goalStopped} onAgentsChanged={handleMutated} />
@@ -569,6 +578,7 @@ export function GoalDetails({ cadenceThreadId, onOpenCadenceThread, token, goalI
     className="goal-surface-switch"
     data-testid="managed-goal-surface"
     aria-pressed={showSurface}
+    data-has-override={!showSurface && surfaceEvent?.goalId === goalId && surfaceEvent.source === 'agent_override' ? 'true' : undefined}
     title={t(showSurface ? 'a2ui.mode.hide' : 'a2ui.mode.show')}
     onClick={() => switchSurface(!showSurface)}
   >
@@ -579,6 +589,7 @@ export function GoalDetails({ cadenceThreadId, onOpenCadenceThread, token, goalI
       <GoalSurfaceRenderer
         key={`${hostId ?? ''}:${goalId}`}
         api={surfaceApi}
+        surfaceEvent={surfaceEvent}
         hostId={hostId}
         token={token}
         goalId={goalId}

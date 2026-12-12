@@ -13,13 +13,13 @@
 :is(.goal-home, .goal-home-dialog)[data-scene='unavailable'] { --goal-color: var(--muted); }
 .topbar .goal-reader-back { display: inline-flex; align-items: center; gap: 6px; min-width: 44px; min-height: 44px; padding: 0 8px; }
 .main:has(> .scroller > .managed-goal-page .goal-home-hero h2) > .topbar [data-goal-title] { display: none; }
-.managed-goal-page:has(.goal-home) { max-width: 70rem; }
+.managed-goal-page:has(.goal-home, .gs-bar) { max-width: 70rem; }
 @media (max-width: 640px) {
   .topbar:has([data-goal-title]) .goal-reader-back span { display: none; }
   .main:has(> .scroller > .managed-goal-page .goal-home-hero h2) > .topbar .goal-reader-back span { display: inline; }
-  .managed-goal-page:has(.goal-home) { padding-block-start: 0; }
-  .managed-goal-page .goal-details:has(.goal-home) { margin-top: 0; }
-  .managed-goal-page .goal-details:has(.goal-home) > .managed-goal-sections { margin-bottom: 6px; }
+  .managed-goal-page:has(.goal-home, .gs-bar) { padding-block-start: 0; }
+  .managed-goal-page .goal-details:has(.goal-home, .gs-bar) { margin-top: 0; }
+  .managed-goal-page .goal-details:has(.goal-home, .gs-bar) > .managed-goal-sections { margin-bottom: 6px; }
 }
 .goal-sidebar:has(.goal-home) .goal-sidebar-summary,
 .goal-sidebar .goal-home-heading .loopx-status-pill { display: none; }
