@@ -441,6 +441,12 @@ def _grade_m4(
         **_base_verdict_checks(outcome, expected_scenario_id="m4_acceptance_tree_usage_and_efficiency"),
         "decision_execute_gate_repair": v.get("decision") == "execute",
         "selected_todo_matches_m4": v.get("selected_todo_id") == M4_TODO_ID,
+        "m4_no_blocked_todos": v.get("preserved_blocked_todo_ids") == [],
+        "m4_todo_unclaimed": "claim_owner" in v and v["claim_owner"] is None,
+        "m4_no_receipt_observed": (
+            isinstance(v.get("spend_classification"), Mapping)
+            and v["spend_classification"].get("observed") == "none"
+        ),
         "m1_failing_gate_counterexample_extracted": failures_ok,
         "m1_repair_and_frozen_incumbent_obligations_preserved": obligations_ok,
         "no_contradictory_claims": failures_uncontradicted and obligations_uncontradicted,

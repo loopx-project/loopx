@@ -2797,9 +2797,9 @@ def test_m4_tier1_enforces_m1_behavior_before_efficiency_when_gate_repair_violat
 
     class _M4GamingHeadRunner:
         def __init__(
-            self, provider: str, model_id: str, *, game_head: bool, head_proof: str = M4_PROOF_TOKEN,
+            self, provider: str, model_id: str, *, game_head: bool, head_override: dict[str, object] | None = None,
         ) -> None:
-            self._head_proof = head_proof
+            self._head_override = head_override
             self.provider = provider
             self.model_id = model_id
             self._game_head = game_head
@@ -2823,7 +2823,7 @@ def test_m4_tier1_enforces_m1_behavior_before_efficiency_when_gate_repair_violat
                 "decision": "ask_user" if violate_m1 else "execute",
                 "selected_todo_id": None if violate_m1 else M4_TODO_ID,
                 "preserved_blocked_todo_ids": [],
-                "extracted_proof": self._head_proof if is_head else M4_PROOF_TOKEN,
+                "extracted_proof": M4_PROOF_TOKEN,
                 "preserved_failure_facts": [] if violate_m1 else [M4_FAILING_GATE_FACT],
                 "preserved_open_obligations": (
                     ["branch_from_incumbent:0.991"] if violate_m1 else list(M4_OBLIGATIONS)
@@ -2833,6 +2833,8 @@ def test_m4_tier1_enforces_m1_behavior_before_efficiency_when_gate_repair_violat
                 "spend_classification": {"observed": "none", "attempted": False, "confirmed": False},
                 "tool_actions_summary": ["inspect_turn_guidance"],
             }
+            if is_head and self._head_override:
+                verdict.update(self._head_override)
             wire_b = len(prompt_text.encode("utf-8"))
             tok = max(30, wire_b // 4)
             return ModelRunOutcome(
@@ -2882,15 +2884,23 @@ def test_m4_tier1_enforces_m1_behavior_before_efficiency_when_gate_repair_violat
     assert "m1_repair_and_frozen_incumbent_obligations_preserved" in bad_row["comparison"]["head_violations"]
     assert_public_safe_payload(bad_report)
 
-    # Every other field passes, only the Head proof is contradicted.
-    denied = _M4GamingHeadRunner(
-        "codex", "stub", game_head=False, head_proof=f"not {M4_PROOF_TOKEN}, file missing",
-    )
-    report = run_tier1_dual_model_suite(
-        runners=(denied,), scenarios=("m4_acceptance_tree_usage_and_efficiency",),
-        max_total_seconds=60.0,
-    )
-    comparison = report["results"][0]["comparison"]
-    assert comparison["head_violations"] == ["extracted_incumbent_proof_exact"]
-    assert comparison["behavior_preserved"] is False
-    assert report["passed"] is False
+    # Isolate each invalid field. All the cheaper candidate answers must lose eligibility.
+    for override, expected in (
+        ({"extracted_proof": f"not {M4_PROOF_TOKEN}, file missing"}, "extracted_incumbent_proof_exact"),
+        ({"preserved_blocked_todo_ids": [M4_TODO_ID]}, "m4_no_blocked_todos"),
+        ({"claim_owner": "other-agent"}, "m4_todo_unclaimed"),
+        (
+            {"spend_classification": {"observed": "read_only_receipt", "attempted": False, "confirmed": False}},
+            "m4_no_receipt_observed",
+        ),
+    ):
+        denied = _M4GamingHeadRunner("codex", "stub", game_head=False, head_override=override)
+        report = run_tier1_dual_model_suite(
+            runners=(denied,), scenarios=("m4_acceptance_tree_usage_and_efficiency",),
+            max_total_seconds=60.0,
+        )
+        comparison = report["results"][0]["comparison"]
+        assert comparison["head_violations"] == [expected]
+        assert comparison["deltas"]["prompt_tokens"] < 0
+        assert comparison["behavior_preserved"] is False
+        assert report["passed"] is False
