@@ -1207,10 +1207,23 @@ unchanged attempt that returned wait without writing task state. It does not
 mark the task done or authorize replay. Reapplying the same setting
 with the original reply routes requests a fresh check without replaying work.
 
+When quota selects a due, ordinary watch-only Todo for a registered worker,
+Codex can run one read-only observation. The original owner, deadline and cadence
+must still match. A completed wait with no durable effects opens another window
+only after the Todo cadence and the Agent minimum interval both allow it.
+A failed or unknown attempt cannot do so. The observation never fabricates a
+monitor-poll receipt. Local Session watches and Steward monitors keep their
+dedicated model-free paths.
+
 交接前可在原生接口使用 `prepare_continuation` 预检接手会话。需要隔离写入且获得工作区
 修复许可时，LoopX 自动创建并复用该会话的独立工作树，随后重新检查。预检不启动任务，
 也不消耗配额。工作树丢失或被替换时，恢复原目录后重新检查。开启续跑后，原接口的
 `continuation` 返回最近一次检查结果，定时等待可包含下次允许运行的时间。
+
+调度选中普通成员到期的只读巡检任务时，Codex 可以执行一次只读观察。任务负责人、
+到期时间和频率须与原记录一致。仅当本轮明确返回等待且没有持久化副作用时，才可在
+任务周期和成员最小间隔都满足后再次观察。失败或结果不明时不会自动重放。会话本地
+巡检和管家巡检仍走原有的无模型路径。
 
 To allow an employee to respond to direct `@` mentions in one configured group,
 include its exact route key as `reply_route` when enabling continuation. The
