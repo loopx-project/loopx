@@ -826,7 +826,7 @@ const stageEnvelope = (goalId: string, stage: GoalSurfaceStage, surface: A2UISur
   surface,
   dataModel: {
     goal: { id: goalId, title: `Goal ${goalId}`, sinceDelta: 'Up to date', stage, kind: 'goal' },
-    metric: { label: 'Outcome metric', current: 0.42, unit: '%', target: 0.2, direction: 'lower_is_better', reason: '', freshness: 'fresh' as const, history: [0.5, 0.42] },
+    metric: { label: 'Outcome metric', current: 0.42, unit: '%', target: 0.2, direction: 'lower_is_better' as const, reason: '', freshness: 'fresh' as const, history: [0.5, 0.42] },
     evidence: [], selectedSolutionId: null, solutions: [], checklist: [], hypotheses: [], memory: [], loop: null,
   },
   loop: null,
