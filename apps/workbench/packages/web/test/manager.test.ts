@@ -246,6 +246,7 @@ test('readManagerSessionSnapshot, openManagerSession and switchManagerAgent surf
   });
   const snap = await readManagerSessionSnapshot('tok', 'mgr-1');
   assert.equal(snap.messages.length, 1);
+  assert.equal(snap.historyPage, null, 'an unpaged snapshot always exposes a null page');
   assert.equal(snap.activeTurn?.turnId, 't-active');
   assert.equal(snap.activeTurn?.startedAt, '2026-12-08T01:10:00.000Z');
 
