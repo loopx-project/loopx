@@ -964,6 +964,22 @@ export class LoopxService implements LoopxHooks {
     catch (err) { return { binding, state: null, freshness: 'unavailable', observedAt, error: err instanceof Error ? err.message : String(err) }; }
   }
 
+  /** Best-effort native Goal fields for the local A2UI surface; Core failure is not a UI error. */
+  async goalSurfaceDetail(goalId: string): Promise<Record<string, unknown> | undefined> {
+    try {
+      const state = await this.states.get(goalId);
+      return {
+        title: state.title,
+        ...(state.updatedAt ? { sinceDelta: `Core state updated ${state.updatedAt}` } : {}),
+        ...(state.summary ? { summary: state.summary } : {}),
+        userTodos: state.userTodos,
+        agentTodos: state.agentTodos,
+      };
+    } catch {
+      return undefined;
+    }
+  }
+
   async requireOrdinaryTurn(thread: Pick<ThreadView, 'agent' | 'agentSessionId' | 'cwd'>): Promise<void> {
     const adapter = this.deps.adapters.get(thread.agent);
     if (adapter?.id !== 'codex' || !thread.agentSessionId) return;

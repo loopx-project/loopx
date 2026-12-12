@@ -1,5 +1,6 @@
-import { Fragment, useEffect, useRef, useState, type ReactNode } from 'react';
-import type { Thread } from '../api';
+import { Fragment, lazy, Suspense, useEffect, useRef, useState, type ReactNode } from 'react';
+import type { Api, Thread } from '../api';
+import { readGoalSurfaceMode, surfaceModeStorage, writeGoalSurfaceMode } from '../a2ui/goal-surface';
 import { failureLabel, loopxFailureOf, type LoopxGoal } from '../loopx/status';
 import { fetchGoalDetail, type LoopxGoalDetail } from '../loopx/goal-detail';
 import { goalConversation, type GoalSection } from '../loopx/goal-navigation';
@@ -18,7 +19,9 @@ import { GoalResearch } from './GoalResearch';
 import { GoalReports } from './GoalReports';
 import { GoalGovernance } from './GoalGovernance';
 import { Popover } from './Popover';
-import { IconCheck, IconChevron } from './icons';
+import { IconCheck, IconChevron, IconSurface } from './icons';
+
+const GoalSurfaceRenderer = lazy(() => import('./GoalSurfaceRenderer'));
 
 type GoalDetailTabId = GoalSection | 'controller-profile';
 
@@ -286,7 +289,9 @@ function GoalOverviewRead({
 }
 
 /** Shared in-place Goal details; an unbound Core Goal is a read-only reader. */
-export function GoalDetails({ token, goalId, machineAvailable = true, goal, threads, refreshKey = 0, onBrowseFiles, onOpenConversation, directReader, section = null, reportId = null, onSectionChange, onSelectReport, onChanged, compactOverview }: {
+export function GoalDetails({ token, goalId, machineAvailable = true, surfaceApi, hostId = null, goal, threads, refreshKey = 0, onBrowseFiles, onOpenConversation, directReader, section = null, reportId = null, onSectionChange, onSelectReport, onChanged, compactOverview }: {
+  surfaceApi?: Api;
+  hostId?: string | null;
   machineAvailable?: boolean;
   token?: string; goalId: string; goal?: LoopxGoal; threads: Thread[]; refreshKey?: number;
   onBrowseFiles: (threadId: string) => void; onOpenConversation?: () => void;
@@ -310,6 +315,20 @@ export function GoalDetails({ token, goalId, machineAvailable = true, goal, thre
   reportIdRef.current = reportId;
   const onSectionChangeRef = useRef(onSectionChange);
   onSectionChangeRef.current = onSectionChange;
+  const readSurfaceMode = () => Boolean(surfaceApi) && readGoalSurfaceMode(surfaceModeStorage(), hostId, goalId);
+  const [surface, setSurface] = useState(() => ({ goalId, hostId, on: readSurfaceMode() }));
+  if (surface.goalId !== goalId || surface.hostId !== hostId) {
+    setSurface({ goalId, hostId, on: readSurfaceMode() });
+  }
+  const surfaceOn = Boolean(surfaceApi) && surface.on;
+  const showSurface = surfaceOn && (section === null || section === 'overview') && !reportId;
+  const showSurfaceRef = useRef(showSurface);
+  showSurfaceRef.current = showSurface;
+  const switchSurface = (on: boolean) => {
+    writeGoalSurfaceMode(surfaceModeStorage(), hostId, goalId, on);
+    setSurface({ goalId, hostId, on });
+    if (on) onSectionChangeRef.current?.('overview');
+  };
   const [localRefresh, setLocalRefresh] = useState(0);
   const [probeRefresh, setProbeRefresh] = useState(0);
   const [selectedReportId, setSelectedReportId] = useState<string | null>(reportId ?? null);
@@ -365,7 +384,7 @@ export function GoalDetails({ token, goalId, machineAvailable = true, goal, thre
       if (controller.signal.aborted) return;
       setExternalSessionsProbe(status);
       // Only auto-focus external runs on initial open when no local main thread exists and no explicit section was requested.
-      if (status === 'available' && autoFocusAllowedRef.current && !boundRef.current && !sectionRef.current && !reportIdRef.current && !userSelectedRef.current) {
+      if (status === 'available' && autoFocusAllowedRef.current && !showSurfaceRef.current && !boundRef.current && !sectionRef.current && !reportIdRef.current && !userSelectedRef.current) {
         autoFocusAllowedRef.current = false;
         setConversationsMounted(true);
         setActiveSection('conversations');
@@ -396,6 +415,7 @@ export function GoalDetails({ token, goalId, machineAvailable = true, goal, thre
     onChanged?.();
   };
   const selectDirectSection = (id: GoalDetailTabId) => {
+    switchSurface(false);
     userSelectedRef.current = true;
     if (id === 'conversations') setConversationsMounted(true);
     setActiveSection(id);
@@ -492,15 +512,39 @@ export function GoalDetails({ token, goalId, machineAvailable = true, goal, thre
     ...overflowSections.filter(item => item.id === 'conversations'),
   ];
   const activePanel = sections.find(item => item.id === activeSection) ?? sections[0];
-  const activeOverflow = orderedOverflow.find(item => item.id === activePanel?.id) ?? null;
-  const conversationsActive = activePanel?.id === 'conversations';
+  const activeOverflow = showSurface ? null : orderedOverflow.find(item => item.id === activePanel?.id) ?? null;
+  const conversationsActive = !showSurface && activePanel?.id === 'conversations';
+  const surfaceSwitch = surfaceApi && <button
+    type="button"
+    className="goal-surface-switch"
+    data-testid="managed-goal-surface"
+    aria-pressed={showSurface}
+    title={t(showSurface ? 'a2ui.mode.hide' : 'a2ui.mode.show')}
+    onClick={() => switchSurface(!showSurface)}
+  >
+    <IconSurface size={14} /><span>{t('a2ui.mode.surface')}</span>
+  </button>;
+
+  const surfacePanel = showSurface && surfaceApi && <Suspense fallback={<div className="gs gs-skeleton" role="status" aria-busy="true">{t('a2ui.state.loading')}</div>}>
+      <GoalSurfaceRenderer
+        key={`${hostId ?? ''}:${goalId}`}
+        api={surfaceApi}
+        hostId={hostId}
+        token={token}
+        goalId={goalId}
+        goalTitle={goal?.title}
+        refreshKey={refreshKey + localRefresh}
+        onClassic={() => switchSurface(false)}
+        onChanged={handleMutated}
+      />
+    </Suspense>;
 
   return <div className="goal-details" data-goal-detail={goalId}>
     {directReader ? <>
       <nav className="managed-goal-sections" aria-label={t('loopx.tabs')}>
         {primarySections.map(item => <button type="button" key={item.id}
           data-testid={`managed-goal-tab-${item.id}`}
-          aria-current={activePanel?.id === item.id ? 'page' : undefined}
+          aria-current={!showSurface && activePanel?.id === item.id ? 'page' : undefined}
           onClick={() => selectDirectSection(item.id)}>{item.label}</button>)}
         {orderedOverflow.length > 0 && (
           <Popover
@@ -520,7 +564,7 @@ export function GoalDetails({ token, goalId, machineAvailable = true, goal, thre
             }
           >
             {(close) => orderedOverflow.map((item, idx) => {
-              const selected = activePanel?.id === item.id;
+              const selected = !showSurface && activePanel?.id === item.id;
               return (
                 <Fragment key={item.id}>
                   {item.id === 'conversations' && idx > 0 && (
@@ -546,7 +590,9 @@ export function GoalDetails({ token, goalId, machineAvailable = true, goal, thre
             })}
           </Popover>
         )}
+        {surfaceSwitch}
       </nav>
+      {surfacePanel}
       {(conversationsMounted || conversationsActive) && (
         <div hidden={!conversationsActive}>
           <OriginalConversations
@@ -561,8 +607,12 @@ export function GoalDetails({ token, goalId, machineAvailable = true, goal, thre
           />
         </div>
       )}
-      {!conversationsActive && activePanel?.body}
-    </> : sections.map(item => <GoalDetailSection key={item.id} label={item.label} initiallyOpen={item.open}
-      forceOpenSignal={item.id === 'reports' ? reportOpenNonce : item.id === 'acceptance' ? acceptanceOpenNonce : item.id === 'tasks' ? tasksOpenNonce : 0}>{item.body}</GoalDetailSection>)}
+      {!showSurface && !conversationsActive && activePanel?.body}
+    </> : <>
+      {surfaceSwitch && <nav className="managed-goal-sections" aria-label={t('loopx.tabs')}>{surfaceSwitch}</nav>}
+      {surfacePanel}
+      {!showSurface && sections.map(item => <GoalDetailSection key={item.id} label={item.label} initiallyOpen={item.open}
+        forceOpenSignal={item.id === 'reports' ? reportOpenNonce : item.id === 'acceptance' ? acceptanceOpenNonce : item.id === 'tasks' ? tasksOpenNonce : 0}>{item.body}</GoalDetailSection>)}
+    </>}
   </div>;
 }
