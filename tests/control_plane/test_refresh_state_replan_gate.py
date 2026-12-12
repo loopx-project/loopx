@@ -573,6 +573,90 @@ def test_refresh_state_run_atomic_blocker_delta_persists_repair_and_semantic_evi
     assert semantic_delta.get("satisfying_outcomes") == ["new_concrete_blocker"]
 
 
+def test_refresh_state_run_succeeds_with_oversized_raw_run_history_on_sqlite(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from datetime import datetime, timedelta, timezone
+    from loopx.control_plane import effect_runtime
+
+    baseline_dir = tmp_path / "baseline"
+    b_reg, b_proj, b_rt, _ = _replan_gate_tmp_fixture(baseline_dir)
+    baseline_obs = {
+        "schema_version": "typed_progress_observation_v0",
+        "result_class": "blocked",
+        "blocker_id": "blocker-new-external-review",
+        "evidence_ids": ["evidence-new-external-review"],
+    }
+    baseline_result = _call_refresh_state_run(
+        registry_path=b_reg,
+        runtime_root=b_rt,
+        project=b_proj,
+        agent_vision_packet=_replan_gate_stop_vision(b_reg, b_rt),
+        progress_observation=baseline_obs,
+    )
+    baseline_persisted = json.loads(
+        Path(baseline_result["json_path"]).read_text(encoding="utf-8")
+    )
+
+    large_dir = tmp_path / "large"
+    registry_path, project, runtime_root, runs_index = _replan_gate_tmp_fixture(
+        large_dir
+    )
+    base_ts = datetime(2026, 8, 12, 0, 0, 0, tzinfo=timezone.utc)
+    bulky_blob = "p" * 1900
+    older_runs = [
+        {
+            "classification": "state_refreshed",
+            "generated_at": (base_ts + timedelta(seconds=index)).isoformat(),
+            "agent_id": AGENT_ID,
+            "delivery_outcome": "surface_only",
+            "uninspected_raw_blob": bulky_blob,
+        }
+        for index in range(4998)
+    ]
+    all_runs = _typed_repeat_runs() + list(reversed(older_runs))
+    assert len(all_runs) == 5000
+    raw_bytes = sum(len((json.dumps(run) + "\n").encode("utf-8")) for run in all_runs)
+    assert raw_bytes > effect_runtime.MAX_REQUEST_BYTES
+
+    with runs_index.open("w", encoding="utf-8") as handle:
+        for run in all_runs:
+            handle.write(json.dumps(run) + "\n")
+
+    seen_errors: list[str | None] = []
+    real_request = effect_runtime.effect_runtime_request
+
+    def spy_request(method: str, params, **kwargs):
+        try:
+            return real_request(method, params, **kwargs)
+        except EffectRuntimeRejected as exc:
+            seen_errors.append(exc.diagnostic_code)
+            raise
+
+    monkeypatch.setattr(effect_runtime, "effect_runtime_request", spy_request)
+
+    result = _call_refresh_state_run(
+        registry_path=registry_path,
+        runtime_root=runtime_root,
+        project=project,
+        agent_vision_packet=_replan_gate_stop_vision(registry_path, runtime_root),
+        progress_observation=baseline_obs,
+    )
+    assert result.get("ok") is True
+    assert "request_too_large" not in seen_errors
+
+    persisted = json.loads(Path(result["json_path"]).read_text(encoding="utf-8"))
+    ack = persisted.get("autonomous_replan_ack") or {}
+    baseline_ack = baseline_persisted.get("autonomous_replan_ack") or {}
+    assert ack.get("recorded") is True
+    assert ack.get("delta_contract") == baseline_ack.get("delta_contract")
+    assert ack["delta_contract"]["delta_kinds"] == ["blocker", "goal_vision_patch"]
+    semantic_delta = ack.get("semantic_delta") or {}
+    assert semantic_delta.get("accepted") is True
+    assert semantic_delta.get("satisfying_outcomes") == ["new_concrete_blocker"]
+
+
 def test_legacy_material_run_cadence_rejects_maintenance_writeback(tmp_path: Path) -> None:
     project = tmp_path / "project"
     state = (
