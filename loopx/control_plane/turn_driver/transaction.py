@@ -9,12 +9,18 @@ from hashlib import sha256
 from typing import Any
 
 from ...turn_identity import normalize_turn_instance_id
+from ..work_items.delivery_batch_scale import require_delivery_batch_scale
+from ..work_items.delivery_outcome import (
+    explain_turn_scoped_settlement_gap,
+    require_delivery_outcome,
+)
 from ..effect_program import (
     SettlementIdentity,
     SettlementPlan,
     SettlementStep,
     SettlementStepKind,
     TURN_TRANSACTION_PHASES,
+    TURN_BLOCKED_CLOSEOUT,
 )
 
 LOOPX_TURN_TRANSACTION_PLAN_SCHEMA_VERSION = "loopx_turn_transaction_plan_v0"
@@ -22,9 +28,11 @@ LOOPX_TURN_RESULT_SCHEMA_VERSION = "loopx_turn_result_v0"
 LOOPX_TURN_RECEIPT_SCHEMA_VERSION = "loopx_turn_receipt_v0"
 LOOPX_TURN_RECEIPT_VALIDATION_SCHEMA_VERSION = "loopx_turn_receipt_validation_v0"
 LOOPX_TURN_EXECUTION_SCHEMA_VERSION = "loopx_turn_execution_v0"
+HOST_PROGRESS_OBSERVATION_JSON_MAX_CHARS = 4_096
 TRANSACTION_PHASES = TURN_TRANSACTION_PHASES
-
-
+BLOCKED_TRANSACTION_PHASES = tuple(
+    TURN_BLOCKED_CLOSEOUT if phase == "quota_spend" else phase for phase in TRANSACTION_PHASES
+)
 
 MATERIAL_RESULT_KINDS = {
     LoopXTurnResultKind.VALIDATED_PROGRESS,
@@ -216,6 +224,56 @@ def build_loopx_turn_transaction_plan(
     return plan
 
 
+def normalize_material_delivery(
+    transaction: Mapping[str, Any], result: Mapping[str, Any], *,
+    kind: LoopXTurnResultKind | None, from_journal: bool, errors: list[str],
+) -> tuple[dict[str, str], dict[str, Any] | None]:
+    """Validate new observations against the exact subject. Persisted effects require readback."""
+    normalized: dict[str, str] = {}
+    progress_observation = None
+    raw_progress = result.get("progress_observation_json", "")
+    try:
+        from ..work_items.progress_observation import normalize_progress_observation
+
+        if from_journal and "progress_observation" in result:
+            if "progress_observation_json" in result:
+                raise ValueError("cached progress observation cannot also supply JSON")
+            progress_observation = normalize_progress_observation(result["progress_observation"])
+        elif not isinstance(raw_progress, str):
+            raise ValueError("progress_observation_json must be a JSON string")
+        elif raw_progress.strip():
+            if len(raw_progress) > HOST_PROGRESS_OBSERVATION_JSON_MAX_CHARS:
+                raise ValueError("progress_observation_json exceeds the Host result limit")
+            progress_observation = normalize_progress_observation(json.loads(raw_progress))
+    except (TypeError, ValueError) as exc:
+        errors.append(f"invalid progress observation: {exc}")
+    try:
+        normalized["delivery_batch_scale"] = require_delivery_batch_scale(
+            result.get("delivery_batch_scale")
+        ).value
+    except ValueError as exc:
+        errors.append(str(exc))
+    try:
+        normalized["delivery_outcome"] = require_delivery_outcome(
+            result.get("delivery_outcome")
+        ).value
+        if not from_journal:
+            identity = _mapping(_mapping(transaction.get("settlement_plan")).get("identity"))
+            if (normalized["delivery_outcome"] == "outcome_gap"
+                    and kind is LoopXTurnResultKind.VALIDATED_COMPLETION):
+                errors.append("outcome_gap cannot complete a Todo")
+            settlement_gap = explain_turn_scoped_settlement_gap(
+                normalized["delivery_outcome"], progress_observation,
+                work_item_id=identity.get("todo_id"),
+                replan_obligation_id=identity.get("replan_obligation_id"),
+            )
+            if settlement_gap:
+                errors.append(settlement_gap)
+    except ValueError as exc:
+        errors.append(str(exc))
+    return normalized, progress_observation
+
+
 def _result_kind(value: Any, errors: list[str]) -> LoopXTurnResultKind | None:
     try:
         return LoopXTurnResultKind(str(value or ""))
@@ -224,12 +282,12 @@ def _result_kind(value: Any, errors: list[str]) -> LoopXTurnResultKind | None:
         return None
 
 
-def _completed_phases(value: Any, errors: list[str]) -> list[str]:
+def _completed_phases(value: Any, errors: list[str], order: tuple[str, ...]) -> list[str]:
     if not isinstance(value, list):
         errors.append("completed_phases must be a list")
         return []
     phases = [str(item) for item in value]
-    expected = list(TRANSACTION_PHASES[: len(phases)])
+    expected = list(order[: len(phases)])
     if phases != expected:
         errors.append("completed_phases must be an ordered transaction prefix")
     return phases
@@ -321,12 +379,22 @@ def validate_loopx_turn_receipt(
     settlement_identity = _settlement_identity(plan, errors)
 
     kind = _result_kind(result.get("result_kind"), errors)
-    completed = _completed_phases(result.get("completed_phases"), errors)
+    blocked = result.get("closeout_kind") == TURN_BLOCKED_CLOSEOUT
+    order = BLOCKED_TRANSACTION_PHASES if blocked else TRANSACTION_PHASES
+    completed = _completed_phases(result.get("completed_phases"), errors, order)
+    if blocked:
+        from ..work_items.delivery_outcome import qualifies_turn_scoped_blocker_settlement
+
+        if (kind not in MATERIAL_RESULT_KINDS or kind is LoopXTurnResultKind.VALIDATED_COMPLETION
+                or TURN_BLOCKED_CLOSEOUT not in completed
+                or not qualifies_turn_scoped_blocker_settlement(
+                    result.get("delivery_outcome"), result.get("progress_observation"),
+                    work_item_id=settlement_identity.get("todo_id") or None,
+                    replan_obligation_id=settlement_identity.get("replan_obligation_id"),
+                )):
+            errors.append("blocked closeout requires its bound observation and cannot complete a Todo")
     failed_phase = str(result.get("failed_phase") or "") or None
-    next_index = min(len(completed), len(TRANSACTION_PHASES))
-    expected_next = (
-        TRANSACTION_PHASES[next_index] if next_index < len(TRANSACTION_PHASES) else None
-    )
+    expected_next = order[len(completed)] if len(completed) < len(order) else None
 
     terminal_closeout_failure = bool(
         failed_phase == "terminal_closeout"
@@ -345,7 +413,7 @@ def validate_loopx_turn_receipt(
         errors.append(f"{kind.value} cannot spend quota")
 
     ok = not errors
-    fully_committed = completed == list(TRANSACTION_PHASES)
+    fully_committed = completed == list(order)
     failed = kind in FAILURE_PHASES if kind is not None else False
     stopped = kind in STOP_RESULT_KINDS if kind is not None else False
     status = (
@@ -377,6 +445,7 @@ def validate_loopx_turn_receipt(
                if settlement_identity.get("work_lane_obligation_id") else {}),
         },
         "settlement_effect_id": settlement_identity["effect_id"] or None,
+        **({"closeout_kind": TURN_BLOCKED_CLOSEOUT} if blocked and ok else {}),
         "result_kind": kind.value if kind is not None else None,
         "completed_phases": completed,
         "failed_phase": failed_phase,
@@ -393,6 +462,7 @@ def validate_loopx_turn_receipt(
             "quota_spend": (
                 ok
                 and kind in MATERIAL_RESULT_KINDS
+                and not blocked
                 and "durable_writeback" in completed
             ),
             "scheduler_ack": ok and "scheduler_apply" in completed,

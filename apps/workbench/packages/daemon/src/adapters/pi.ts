@@ -486,9 +486,7 @@ export function piGoalSnapshot(bridge: PiGoalBridgeState | null): GoalSnapshot |
   if (paused) {
     if (bridge.pauseReason === 'explicit_pause') objective = `${bridge.goalId}（已手动暂停自动续跑）`;
     else if (bridge.pauseReason === 'auth_expired') objective = `${bridge.goalId}（因认证失效已暂停自动续跑）`;
-    else if (bridge.pauseReason === 'user_prompt') objective = `${bridge.goalId}（因用户输入已暂停自动续跑）`;
     else if (bridge.pauseReason === 'aborted') objective = `${bridge.goalId}（已中断并暂停自动续跑）`;
-    else objective = `${bridge.goalId}（自动续跑已暂停）`;
   }
   return {
     objective,
@@ -910,6 +908,9 @@ class PiSession implements AgentSession {
       hooks.emit({ type: 'turn.phase', data: { phase: 'prompt_sent' } });
       await this.request('prompt', {
         message,
+        // Pi can start an extension-driven run between the hub's idle check
+        // and this RPC. Let Pi enqueue the message atomically in that case.
+        streamingBehavior: 'followUp',
         ...(native && input.images.length
           ? { images: input.images.map((img) => ({ type: 'image', data: img.data, mimeType: img.mimeType })) }
           : {}),
@@ -942,6 +943,13 @@ class PiSession implements AgentSession {
     if (this.turn || this.compacting) throw new Error('a turn is already running');
     if (this.workMode === 'plan' && mode === 'execute') this.clearPlanInstruction = true;
     this.workMode = mode;
+  }
+
+  steer(text: string): Promise<void> | undefined {
+    if (!this.turn?.started || this.turn.cancelRequested || this.compacting || this.activeCompaction) return;
+    // Pi checks streaming atomically with admission. Keep RPC input hooks and
+    // the same session even if the previous agent loop just settled.
+    return this.request('prompt', { message: text, streamingBehavior: 'steer' });
   }
 
   async cancel(): Promise<void> {
@@ -988,6 +996,7 @@ export class PiRpcAdapter implements AgentAdapter {
   readonly reportsPromptSent = true;
   // pi has no approval flow, so there is nothing to choose.
   readonly capabilities = {
+    steering: true,
     workModes: ['execute', 'plan'] as const,
     goal: { controls: ['show', 'pause', 'clear'] as const, actions: ['show', 'pause', 'resume', 'clear'] as const, live: true },
     coordination: true,

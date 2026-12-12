@@ -1258,19 +1258,24 @@ unknown nested portfolio version must fail closed. Ignoring an absent
 `continuation_hint` remains valid when reading stored v1 evidence, but it does
 not make a v1-only live decoder compatible with the v2 producer.
 
-`loopx turn plan` and `loopx turn run-once` honor a pending choice from
-`quota should-run` for the same Turn. While that guard awaits an Agent's
-choice, a Turn that would bind ordinary work returns `action_selection_required`
-with the current portfolio when available. The caller can choose any eligible
-Todo using `--todo-id` with the same `--turn-instance-id`. Suggestions are
-non-binding. An existing binding or retained choice keeps its original identity
-through re-entry, including when a replan takes precedence.
+`loopx turn` uses the same selection rule on direct entry and after
+`quota should-run`. When ordinary work needs a choice, portfolio order and
+the primary suggestion are advisory. Any eligible Todo may win. An existing
+binding or retained choice keeps its identity through re-entry, including
+when a replan takes precedence.
 
-A standalone controller without a pending choice or explicit Todo can still
-use the v2 advisory primary. It retains the portfolio for audit and marks the
-choice with `selected_by=turn_controller_advisory_primary`. Both explicit and
-controller selections must pass the same current admission as Quota. A matching
-Todo id alone cannot authorize delivery or settlement.
+In an ordinary agent-scoped `loopx turn run-once --host codex-cli --execute`,
+the agent can select a Todo in its own conversation before delivery. It sees
+the current portfolio, available planning context and a way to inspect the
+queue. Selection reports its own host use and cadence reservation. It grants
+no claim, work receipt or spend. LoopX reads Quota again with the returned
+Todo ID before preparing work. The same ID on its own cannot authorize
+delivery. The agent continues in the same session after admission.
+
+Plans, dry runs and hosts without this selection phase return
+`action_selection_required` when a choice remains open. Supply `--todo-id`
+and preserve the `--turn-instance-id` from the guard. A caller can also
+supply an eligible Todo up front to skip the selection call.
 
 The compact envelope does not truncate those executable commands into unusable
 strings. It carries non-exhaustive `writeback.suggested_todo_ids` plus

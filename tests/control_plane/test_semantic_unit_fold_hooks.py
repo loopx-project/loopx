@@ -367,7 +367,9 @@ def _invoke_cli_json(route: list[str], args: list[str]) -> tuple[int, dict]:
     return code, json.loads(buf.getvalue())
 
 
-def _plan_turn(route: list[str], turn_instance_id: str, *, host: str = "codex-cli") -> dict:
+def _plan_turn(
+    route: list[str], turn_instance_id: str, *, host: str = "codex-cli", todo_id: str | None = None,
+) -> dict:
     code, payload = _invoke_cli_json(
         route,
         [
@@ -385,6 +387,7 @@ def _plan_turn(route: list[str], turn_instance_id: str, *, host: str = "codex-cl
             "isolated-headless",
             "--scheduler-owner",
             "outer_controller",
+            *(["--todo-id", todo_id] if todo_id else []),
             "--include-transaction-detail",
         ],
     )
@@ -522,7 +525,7 @@ def test_run_loopx_turn_once_todo_fold_fails_closed_keep_raw(
         evidence="Todo 1 closed before Turn 2.",
     )
 
-    plan2 = _plan_turn(route, "turn-fail-2")
+    plan2 = _plan_turn(route, "turn-fail-2", todo_id=todo2_id)
     if receipt_only:
         assert plan2["session"]["action"] == "start_new"
     else:
@@ -663,7 +666,7 @@ def test_run_loopx_turn_once_next_turn_enforces_effective_min_net_savings_tokens
     def _run_turn2(turn_id: str, **extra_fold: object) -> tuple[dict, dict]:
         seen: list[dict] = []
         cb = _completion_callbacks(todo2_id, seen, result_kind="validated_progress")
-        plan = _plan_turn(route, turn_id)
+        plan = _plan_turn(route, turn_id, todo_id=todo2_id)
         fold_opt: dict[str, object] = {
             "enabled": True,
             "todo_id": todo2_id,
@@ -801,7 +804,7 @@ def test_run_loopx_turn_once_dsh_host_strips_internal_fold_telemetry_and_preserv
         seen: list[dict] = []
         cb = _completion_callbacks(todo2_id, seen, result_kind="validated_progress")
         res = run_loopx_turn_once(
-            _plan_turn(route, turn_id, host="dsh"),
+            _plan_turn(route, turn_id, host="dsh", todo_id=todo2_id),
             project=project,
             runtime_root=runtime,
             goal_id="loopx-turn-fixture",
@@ -946,7 +949,7 @@ def test_run_loopx_turn_once_preserves_unbound_exploratory_items_across_todo_fol
     seen2: list[dict] = []
     cb2 = _completion_callbacks(todo2_id, seen2, result_kind="validated_progress")
     res2 = run_loopx_turn_once(
-        _plan_turn(route, "turn-unbound-2"),
+        _plan_turn(route, "turn-unbound-2", todo_id=todo2_id),
         project=project,
         runtime_root=runtime,
         goal_id="loopx-turn-fixture",
@@ -987,7 +990,7 @@ def test_run_loopx_turn_once_preserves_unbound_exploratory_items_across_todo_fol
     cb3 = _completion_callbacks(todo2_id, seen3, result_kind="validated_progress")
     preceding_exp = [unbound_dict, {"todo_id": "todo_fixture0001", "step": 1, "output": bloat_suffix}, todo2_item]
     res3 = run_loopx_turn_once(
-        _plan_turn(route, "turn-unbound-3"),
+        _plan_turn(route, "turn-unbound-3", todo_id=todo2_id),
         project=project,
         runtime_root=runtime,
         goal_id="loopx-turn-fixture",
@@ -1012,7 +1015,7 @@ def test_run_loopx_turn_once_preserves_unbound_exploratory_items_across_todo_fol
     seen4: list[dict] = []
     cb4 = _completion_callbacks(todo2_id, seen4, result_kind="validated_progress")
     res4 = run_loopx_turn_once(
-        _plan_turn(route, "turn-unbound-4"),
+        _plan_turn(route, "turn-unbound-4", todo_id=todo2_id),
         project=project,
         runtime_root=runtime,
         goal_id="loopx-turn-fixture",
@@ -1098,7 +1101,7 @@ def test_run_loopx_turn_once_constrains_fold_to_covered_turn1_records_across_pro
         seen: list[dict] = []
         cb = _completion_callbacks(todo2_id, seen, result_kind="validated_progress")
         res = run_loopx_turn_once(
-            _plan_turn(route, turn_id),
+            _plan_turn(route, turn_id, todo_id=todo2_id),
             project=project,
             runtime_root=runtime,
             goal_id="loopx-turn-fixture",
@@ -1332,7 +1335,7 @@ def test_legacy_python_float_receipt_digest_parity_across_file_and_sqlite(
     todo2_item = {"todo_id": todo2_id, "step": 0, "ratio": 1.0, "output": "keep todo2 float"}
     seen_ok: list[dict] = []
     res_ok = run_loopx_turn_once(
-        _plan_turn(route, "turn-legacy-upgrade-ok"),
+        _plan_turn(route, "turn-legacy-upgrade-ok", todo_id=todo2_id),
         project=project,
         runtime_root=runtime,
         goal_id=goal_id,
@@ -1366,7 +1369,7 @@ def test_legacy_python_float_receipt_digest_parity_across_file_and_sqlite(
     ):
         seen_tamper: list[dict] = []
         res_tamper = run_loopx_turn_once(
-            _plan_turn(route, f"turn-legacy-tamper-{label}"),
+            _plan_turn(route, f"turn-legacy-tamper-{label}", todo_id=todo2_id),
             project=project,
             runtime_root=runtime,
             goal_id=goal_id,
@@ -1394,7 +1397,7 @@ def test_bound_codex_cli_resume_cannot_spoof_surface_replace_or_phantom_savings(
     tmp_path: Path, provider: str,
 ) -> None:
     """Bound codex-cli resume dispatch must stay KeepRaw with 0 savings even if surface_op=replace is configured."""
-    from loopx.control_plane.turn_driver.codex_cli import _codex_command
+    from loopx.control_plane.turn_driver.codex_cli import build_oar_codex_session_params
 
     project, runtime, registry = _write_live_fixture(tmp_path, provider=provider)
     route = ["--registry", str(registry), "--runtime-root", str(runtime)]
@@ -1496,19 +1499,12 @@ def test_bound_codex_cli_resume_cannot_spoof_surface_replace_or_phantom_savings(
     #    - external-observation-only (no inline covered copy): stays KeepRaw (native_resume_retains_history, 0 savings)
     #    - digest-verified inline covered copy: enters render-cost gate, folds inline copy on positive net savings,
     #      and stays honest (`history_erasure_mode == "retain_native_keep_raw"`, never `in_session_surface_replace`).
-    codex_argv = _codex_command(
-        codex_bin="codex",
-        project=project,
-        schema_path=None,
-        output_path=None,
-        sandbox="read-only",
-        model=None,
-        reasoning_effort=None,
-        session_id="sess-bound-resume-1",
-        mcp_server=None,
-        mcp_turn_environment={},
+    params = build_oar_codex_session_params(
+        project=project, sandbox="read-only", model=None, reasoning_effort=None,
+        session_id="sess-bound-resume-1", result_schema={}, mcp_server=None,
+        mcp_turn_environment={}, write_directory=None, executable_path="codex",
     )
-    assert "resume" in codex_argv and "sess-bound-resume-1" in codex_argv
+    assert params["resume"] == "sess-bound-resume-1" and params["permissionMode"] == "read_only"
 
     def _run_bound_resume_turn2(
         label: str,
@@ -1516,7 +1512,7 @@ def test_bound_codex_cli_resume_cannot_spoof_surface_replace_or_phantom_savings(
         *,
         min_net_savings_tokens: int = 64,
     ) -> dict[str, object]:
-        plan_resume_2 = _plan_turn(route, f"turn-bound-resume-2-{label}")
+        plan_resume_2 = _plan_turn(route, f"turn-bound-resume-2-{label}", todo_id=todo2_id)
         plan_resume_2["session"] = {
             **dict(plan_resume_2.get("session") or {}),
             "action": "resume",
@@ -2086,7 +2082,7 @@ def test_verifier_gate_blocks_ordinary_receipt_and_accepts_real_byoc_domain_oper
     )
     seen_ok2: list[dict] = []
     res_ok2 = run_loopx_turn_once(
-        _plan_turn(route_ok, "turn-vt-ok-2"),
+        _plan_turn(route_ok, "turn-vt-ok-2", todo_id=todo2_ok),
         project=proj_ok,
         runtime_root=rt_ok,
         goal_id="loopx-turn-fixture",
@@ -3403,7 +3399,7 @@ def test_verifier_gate_successor_todo_acceptance_digest_folds_cleanly_file_and_s
     # Turn 2a: successor Todo supplies its own identity (distinct acceptance_digest) -> FoldToReceipt cleanly folds todo1!
     seen_t2_id: list[dict] = []
     res_t2_id = run_loopx_turn_once(
-        _plan_turn(route, "turn-succ-2a"),
+        _plan_turn(route, "turn-succ-2a", todo_id=todo2_id),
         project=proj,
         runtime_root=rt,
         goal_id=goal_id,
@@ -3436,7 +3432,7 @@ def test_verifier_gate_successor_todo_acceptance_digest_folds_cleanly_file_and_s
     # Turn 2b: successor Todo supplies a full verifier_gate payload for todo2 with its own acceptance_digest -> still FoldToReceipt!
     seen_t2_full: list[dict] = []
     res_t2_full = run_loopx_turn_once(
-        _plan_turn(route, "turn-succ-2b"),
+        _plan_turn(route, "turn-succ-2b", todo_id=todo2_id),
         project=proj,
         runtime_root=rt,
         goal_id=goal_id,
@@ -3480,7 +3476,7 @@ def test_verifier_gate_successor_todo_acceptance_digest_folds_cleanly_file_and_s
     # Turn 2c: unscoped acceptance_digest change (reqTodoId is None) STILL fails closed with KeepRaw / verifier_scope_mismatch.
     seen_t2_unscoped: list[dict] = []
     res_t2_unscoped = run_loopx_turn_once(
-        _plan_turn(route, "turn-succ-2c"),
+        _plan_turn(route, "turn-succ-2c", todo_id=todo2_id),
         project=proj,
         runtime_root=rt,
         goal_id=goal_id,
@@ -3509,7 +3505,7 @@ def test_verifier_gate_successor_todo_acceptance_digest_folds_cleanly_file_and_s
     identity_todo1_drifted = {**identity_todo1, "acceptance_digest": digest_todo2}
     seen_t2_same_drift: list[dict] = []
     res_t2_same_drift = run_loopx_turn_once(
-        _plan_turn(route, "turn-succ-2d"),
+        _plan_turn(route, "turn-succ-2d", todo_id=todo2_id),
         project=proj,
         runtime_root=rt,
         goal_id=goal_id,
@@ -3554,7 +3550,7 @@ def test_verifier_gate_successor_todo_acceptance_digest_folds_cleanly_file_and_s
     summary1.unlink()
     seen_t2_missing: list[dict] = []
     res_t2_missing = run_loopx_turn_once(
-        _plan_turn(route, "turn-succ-2e"),
+        _plan_turn(route, "turn-succ-2e", todo_id=todo2_id),
         project=proj,
         runtime_root=rt,
         goal_id=goal_id,

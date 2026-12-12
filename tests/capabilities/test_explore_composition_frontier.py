@@ -14,6 +14,9 @@ from loopx.capabilities.explore.result_log import (
     build_explore_result_projection,
     explore_result_log_path,
 )
+from loopx.control_plane.turn_driver.decision_capture import (
+    write_decision_capture,
+)
 from loopx.control_plane.work_items.progress_observation import (
     build_replan_action_packet,
     build_replan_context,
@@ -213,3 +216,61 @@ def test_replan_successor_binds_obligation_and_joint_experiment() -> None:
     assert packet["bounded_frontier"]["required_outcome"] == (
         "joint_experiment_result"
     )
+
+
+def test_replan_successor_preserves_supplementary_emoji_across_utf16_boundary(
+    tmp_path: Path,
+) -> None:
+    # Prefix in composition_frontier is 34 ASCII chars; 1 ASCII + 199 emojis
+    # puts UTF-16 unit 240 mid-surrogate at emoji index 103.
+    emoji_title = "x" + ("🧪" * 199)
+    events = _events()
+    events[2] = build_explore_node_event(
+        goal_id=GOAL_ID,
+        node_id=EXPERIMENT_ID,
+        title=emoji_title,
+        node_kind="experiment",
+        status="open",
+    )
+    frontier = build_explore_composition_frontier(
+        build_explore_result_projection(events, goal_id=GOAL_ID),
+        agent_id=AGENT_ID,
+        enabled=True,
+    )
+    obligation = {
+        "obligation_id": "replan-emoji-boundary",
+        "agent_id": AGENT_ID,
+        "todo_actions": [
+            {
+                "action": "add",
+                "role": "agent",
+                "priority": "P1",
+                "text": "Select a bounded successor.",
+            }
+        ],
+    }
+    context = build_replan_context(
+        obligation,
+        goal_id=GOAL_ID,
+        agent_id=AGENT_ID,
+        newest_first_runs=[],
+    )
+    packet = build_replan_action_packet(
+        {**obligation, "replan_context": context},
+        goal_id=GOAL_ID,
+        agent_id=AGENT_ID,
+        bounded_research_frontier=frontier,
+    )
+
+    writeback_contract = packet["writeback_contract"]
+    assert isinstance(writeback_contract, dict)
+    command_str = str(writeback_contract["successor_command"])
+    command_str.encode("utf-8", errors="strict")
+    command = shlex.split(command_str)
+    expected_text = f"[P1] Run the bounded joint experiment: {emoji_title}"
+    assert command[command.index("--text") + 1] == expected_text
+
+    capture_path = tmp_path / "decision-capture.json"
+    digest = write_decision_capture(capture_path, packet)
+    assert len(digest) == 64
+    assert capture_path.read_text(encoding="utf-8").find(emoji_title) != -1

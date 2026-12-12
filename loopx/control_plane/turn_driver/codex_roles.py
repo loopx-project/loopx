@@ -18,11 +18,10 @@ from contextvars import copy_context
 from pathlib import Path
 from typing import Any
 
+from ...hosts.codex_exec import codex_exec_command
 from ..effect_runtime import effect_runtime_result
 from ..goals.first_party_host_admission import FirstPartyHostGoalAdmission
 from .codex_cli import (
-    _codex_command,
-    _run_codex_exec,
     codex_cli_event_session_id,
     normalize_codex_result,
     prepare_codex_controller_input,
@@ -32,7 +31,7 @@ from .codex_sessions import codex_session_profile_digest
 from .codex_resume_usage import CodexResumeUsageCapture, codex_usage_counts
 from .executor import MATERIAL_HOST_RESULT_KINDS, STOP_HOST_RESULT_KINDS, RoleReceiptRemediation
 from .host_failure import BuiltInHostError
-from .host_process_transport import HostOutputLines
+from .host_process_transport import HostOutputLines, HostProcessInterruptionUnconfirmed, run_host_process
 from .journal_store import remember_controller_turn, turn_journal_path, turn_runtime_artifact_mutation
 
 
@@ -305,19 +304,26 @@ def run_codex_roles(
             config_arguments = (
                 _role_options(workspace, binary, remaining(), read_only=True) if foreground or read_only else options
             )
-            command = _codex_command(codex_bin=binary, project=workspace, schema_path=schema_path,
-                output_path=output, sandbox=None, model=model, reasoning_effort=reasoning_effort,
-                session_id=previous, mcp_server=None, mcp_turn_environment={},
-                config_arguments=config_arguments)
+            command = codex_exec_command(
+                codex_bin=binary, project=workspace, schema_path=schema_path, output_path=output,
+                sandbox=None, model=model, reasoning_effort=reasoning_effort,
+                session_id=previous, permission_profile=config_arguments,
+            )
             if foreground:
                 running_check()
             else:
                 native_calls[role] = call
                 record_observation({"native_calls": dict(native_calls)})
-            status = _run_codex_exec(command, project=workspace, input_text=message,
-                timeout_seconds=remaining(), on_stdout=events.feed, on_stderr=lambda _text: None,
-                launch_guard=lambda: admission.launch_lifetime(operation="codex_role_launch"),
-                check_running=running_check)
+            try:
+                status = run_host_process(
+                    command, project=workspace, input_text=message, timeout_seconds=remaining(),
+                    drain_timeout_seconds=2.0, on_stdout=events.feed, on_stderr=lambda _text: None,
+                    launch_guard=lambda: admission.launch_lifetime(operation="codex_role_launch"),
+                    check_running=running_check, interrupt_before_terminate=True,
+                )
+            except HostProcessInterruptionUnconfirmed as exc:
+                raise BuiltInHostError("codex_cli_stop_unconfirmed") from exc
+            running_check()
             events.finish()
             if native_error is not None:
                 raise BuiltInHostError(native_error)

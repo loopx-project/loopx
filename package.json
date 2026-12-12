@@ -31,6 +31,6 @@
     "v8-to-istanbul": "^9.3.0"
   },
   "dependencies": {
-    "@botiverse/oar": "0.144.0"
+    "@botiverse/oar": "0.145.0"
   }
 }

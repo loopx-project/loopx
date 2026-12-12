@@ -2349,19 +2349,42 @@ test('queue: a waiting message can be taken back, the queue has a limit, and sto
   assert.deepEqual(await turnTexts(thread.id), ['slow'], 'stopping sends nothing');
 });
 
-test('queue: "send now" interrupts the running turn and puts that message first', async () => {
+test('queue: Pi priority text reaches the running turn and queued work follows its normal finish', async () => {
   const thread = await newThread({ agent: 'pi' });
   await post(`/api/threads/${thread.id}/turns`, { text: 'slow start' });
   await waitFor(async () => (await events(thread.id)).find((e) => e.type === 'message.delta'));
   await post(`/api/threads/${thread.id}/turns`, { text: 'later', queue: true });
-  const urgent = (await (await post(`/api/threads/${thread.id}/turns`, { text: 'urgent', queue: true })).json()) as { id: string };
+  const urgent = (await (await post(`/api/threads/${thread.id}/turns`, { text: 'finish sample', queue: true })).json()) as { id: string };
 
   assert.equal((await post(`/api/threads/${thread.id}/queue/nope/now`)).status, 404);
   assert.equal((await post(`/api/threads/${thread.id}/queue/${urgent.id}/now`)).status, 204);
   await untilIdle(thread.id);
-  assert.deepEqual(await turnTexts(thread.id), ['slow start', 'urgent', 'later']);
+  assert.deepEqual(await turnTexts(thread.id), ['slow start', 'later']);
   const ends = (await events(thread.id)).filter((e) => e.type === 'turn.done').map((e) => e.data.stopReason);
-  assert.deepEqual(ends, ['cancelled', 'end_turn', 'end_turn']);
+  assert.deepEqual(ends, ['end_turn', 'end_turn']);
+  const log = await events(thread.id);
+  const owner = log.find(e => e.type === 'turn.started')!;
+  assert.deepEqual(log.filter(e => e.type === 'turn.steered').map(e => [e.turnId, e.data.text]), [[owner.turnId, 'finish sample']]);
+});
+
+test('queue: Stop and a late Pi rejection leave one recoverable message and no automatic replay', async () => {
+  const { id } = await newThread({ agent: 'pi' });
+  const path = `/api/threads/${id}`;
+  await post(path + '/turns', { text: 'slow start' });
+  await waitFor(async () => (await events(id)).find(e => e.type === 'message.delta'));
+  await post(path + '/turns', { text: 'later', queue: true });
+  const pending = await post(path + '/turns', { text: 'reject after stop', queue: true });
+  const { id: queued } = await pending.json() as { id: string };
+  const sending = post(`${path}/queue/${queued}/now`);
+  await waitFor(async () => (await viewOf(id)).queued.length === 1 ? true : null);
+  assert.deepEqual(await (await post(path + '/cancel')).json(), { dropped: ['later'] });
+  assert.equal((await sending).status, 204);
+  await waitFor(async () => (await viewOf(id)).status === 'idle' ? true : null);
+  assert.deepEqual((await viewOf(id)).queued.map(q => [q.id, q.text]), [[queued, 'reject after stop']]);
+  assert.equal((await events(id)).some(e => e.type === 'turn.steered'), false);
+  assert.deepEqual(await turnTexts(id), ['slow start']);
+  assert.deepEqual(await (await post(path + '/cancel')).json(), { dropped: ['reject after stop'] });
+  assert.deepEqual((await viewOf(id)).queued, []);
 });
 
 test('claude: work the agent starts between prompts is a turn of its own, and messages wait behind it', async () => {

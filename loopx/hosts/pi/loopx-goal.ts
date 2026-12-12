@@ -617,7 +617,14 @@ export default function (pi: ExtensionAPI) {
   // When the agent settles and a goal is bound, let LoopX decide the next move.
   pi.on("agent_settled", async (_event, ctx) => {
     const { key } = bindContext(ctx);
-    await loop.settle(key);
+    const continuation = loop.settle(key);
+    // Pi emits the RPC settlement only after extension handlers return. Let
+    // the hub drain its queue while Quota runs. Owner input, Stop and shutdown
+    // invalidate the outstanding evaluation in the same loop as timer probes.
+    if (ctx.mode !== "rpc") return continuation;
+    void continuation.catch(() => {
+      ctx.ui.notify("LoopX could not check automatic continuation.", "warning");
+    });
   });
 
   // Escape aborts the active Pi run with an assistant stopReason of
