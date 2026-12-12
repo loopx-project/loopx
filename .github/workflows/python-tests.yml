@@ -48,7 +48,11 @@ jobs:
     if: github.event_name != 'pull_request_target' && (github.event_name != 'pull_request' || github.event.action != 'closed')
     runs-on: ubuntu-latest
     timeout-minutes: 3
+    permissions:
+      contents: read
+      pull-requests: read
     outputs:
+      pr_active: ${{ steps.pr_freshness.outputs.active }}
       core_tests: ${{ steps.classify.outputs.core_tests }}
       backend_tests: ${{ steps.classify.outputs.backend_tests }}
       workbench_oar_tests: ${{ steps.classify.outputs.workbench_oar_tests }}
@@ -59,23 +63,58 @@ jobs:
       stage2c_tests: ${{ steps.classify.outputs.stage2c_tests }}
       presentation_tests: ${{ steps.classify.outputs.presentation_tests }}
     steps:
+      - name: Verify pull request is still open and current
+        id: pr_freshness
+        uses: actions/github-script@v8
+        with:
+          script: |
+            if (context.eventName !== 'pull_request') {
+              return core.setOutput('active', 'true');
+            }
+            const pull_number = context.payload.number;
+            const expected = context.payload.pull_request;
+            if (!pull_number || !expected?.head?.sha) {
+              throw new Error('PR event payload has no verifiable pull_number or expected head sha.');
+            }
+            const {data: pr} = await github.rest.pulls.get({...context.repo, pull_number});
+            if (pr.state !== 'open') {
+              core.info(`PR #${pull_number} is ${pr.state}; skip obsolete qualification.`);
+              return core.setOutput('active', 'false');
+            }
+            const sameHead = pr.head?.sha === expected.head.sha &&
+              (!expected.head.ref || pr.head?.ref === expected.head.ref) &&
+              (!expected.head.repo?.id || pr.head?.repo?.id === expected.head.repo.id);
+            if (!sameHead) {
+              core.info(
+                `PR #${pull_number} moved past expected head ${expected.head.sha} ` +
+                `(current=${pr.head?.sha}); skip obsolete qualification.`
+              );
+              return core.setOutput('active', 'false');
+            }
+            core.setOutput('active', 'true');
       - uses: actions/checkout@v7
+        if: steps.pr_freshness.outputs.active == 'true'
         with:
           fetch-depth: 0
       - uses: actions/setup-python@v6
+        if: steps.pr_freshness.outputs.active == 'true'
         with:
           python-version: "3.11"
       - uses: actions/setup-node@v6
+        if: steps.pr_freshness.outputs.active == 'true'
         with:
           node-version: "24"
       - name: Install workflow contract parser
+        if: steps.pr_freshness.outputs.active == 'true'
         run: python -m pip install --disable-pip-version-check 'pyyaml>=6,<7'
       - name: Validate merge gate semantics
+        if: steps.pr_freshness.outputs.active == 'true'
         run: |
           python -m unittest discover -s scripts/ci -p 'test_*.py'
           node --test scripts/ci/qualification_summary.test.ts
       - name: Classify the exact pull-request change
         id: classify
+        if: steps.pr_freshness.outputs.active == 'true'
         env:
           EVENT_NAME: ${{ github.event_name }}
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
@@ -122,6 +161,7 @@ jobs:
               )
           PY
       - uses: actions/upload-artifact@v7
+        if: steps.pr_freshness.outputs.active == 'true'
         with:
           name: ci-impact-plan
           path: impact-plan.json
@@ -1463,8 +1503,9 @@ jobs:
     permissions:
       contents: read
       actions: read
-    # Open PRs always receive an outcome; closed PRs only cancel their old lane.
-    if: always() && github.event_name != 'pull_request_target' && (github.event_name != 'pull_request' || github.event.action != 'closed') && (github.event_name != 'push' || !cancelled())
+    # Open current PRs always receive an outcome; closed or superseded PRs skip
+    # qualification rather than running against obsolete heads.
+    if: always() && github.event_name != 'pull_request_target' && (github.event_name != 'pull_request' || (github.event.action != 'closed' && needs.changes.outputs.pr_active != 'false')) && (github.event_name != 'push' || !cancelled())
     needs: [changes, checks, pytest, node-minimum-compatibility, stage2c-correctness-e2e, windows-powershell, presentation]
     runs-on: ubuntu-latest
     timeout-minutes: 3

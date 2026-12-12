@@ -241,8 +241,13 @@ number keeps the same concurrency lane when the merged close event changes
 `github.ref` to the base branch. Closed events skip classification and the final
 gate; open PRs retain the same required jobs and cancellation failures.
 
-A trusted `pull_request_target` cleanup in **CI Maintenance** handles closed and
-synchronize events. Closed events cancel remaining runs of Python Tests, using
+Same-repository `pull_request` cleanup in **CI Maintenance** handles closed and
+synchronize events without `pull_request_target`, while read-only diff-base
+inspection runs for both same-repository and external fork PRs (external fork PR
+qualification lanes still retire via `Python Tests` per-PR concurrency plus a
+read-only PR state/head freshness guard at the start of `changes` that skips
+closed or superseded delayed runs before checkout and qualification because
+fork `pull_request` tokens are read-only). Closed events cancel remaining runs of Python Tests, using
 job-local `actions: write` without checking out PR code.
 It verifies the current closed PR, source repository/branch and close time;
 it preserves reopened PRs, another open PR on that branch, newer runs at a
@@ -257,8 +262,8 @@ it releases obsolete capacity rather than reserving release capacity or
 providing a GitHub shared-pool priority guarantee.
 
 PR 关闭或合并后，以 PR 编号维持原并发 lane，关闭事件跳过分类与最终门；开放
-PR 的必需检查及取消失败规则不变。来自目标分支的可信 `pull_request_target`
-CI Maintenance 清理任务处理 closed 与 synchronize 事件（更新规则见下方共享分片说明），
+PR 的必需检查及取消失败规则不变。基于 `pull_request` 的
+CI Maintenance 为本仓与外部 Fork PR 执行只读基线检查，并在本仓 PR 的 closed 与 synchronize 事件上执行旧运行清理（外部 Fork PR 因只读令牌限制交由 `Python Tests` 并发组与 `changes` 首步只读 PR 状态/head 新鲜度校验共同跳过已关闭或过时的迟到运行；更新规则见下方共享分片说明），
 仅自身持有 `actions: write`，不检出 PR 代码。它核验当前关闭
 状态、源仓库/分支与关闭时间，保留重开的 PR、同源分支上的其他开放 PR、不同 head 的更新
 运行及其他仓库；确切关闭 head 的延迟运行即使在关闭后创建也可清理，缺少 PR 关联时

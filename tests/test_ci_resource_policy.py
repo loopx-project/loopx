@@ -22,29 +22,51 @@ def workflow(name: str) -> dict:
     return yaml.safe_load((ROOT / f".github/workflows/{name}.yml").read_text())
 
 
-def event(name: str, *, pr: int = 101, tag: str = "", backend: bool = True) -> dict:
+def event(
+    name: str,
+    *,
+    pr: int = 101,
+    tag: str = "",
+    backend: bool = True,
+    head_repo: str | None = "owner/fixture",
+    pr_active: str = "true",
+) -> dict:
     return {
         "github": SimpleNamespace(
             event_name=name,
+            repository="owner/fixture",
             ref=f"refs/pull/{pr}/merge" if name == "pull_request" else "refs/heads/main",
             # Pull-request webhooks expose number at the payload root as well
             # as inside pull_request; the shared concurrency owner uses both.
-            event=SimpleNamespace(action="opened", number=pr, pull_request=SimpleNamespace(number=pr), release=SimpleNamespace(tag_name=tag)),
+            event=SimpleNamespace(
+                action="opened",
+                number=pr,
+                pull_request=SimpleNamespace(
+                    number=pr,
+                    head=SimpleNamespace(
+                        repo=SimpleNamespace(full_name=head_repo) if head_repo is not None else None,
+                    ),
+                ),
+                release=SimpleNamespace(tag_name=tag),
+            ),
         ),
         "inputs": SimpleNamespace(tag=tag),
         "cancelled": lambda: False,
-        "needs": SimpleNamespace(chat_bundle=SimpleNamespace(result="success"), changes=SimpleNamespace(outputs=SimpleNamespace(**{
-            key: str(backend).lower()
-            for key in (
-                "backend_tests",
-                "core_tests",
-                "frontend_tests",
-                "compat_tests",
-                "python_tests",
-                "stage2c_tests",
-                "presentation_tests",
-            )
-        }))),
+        "needs": SimpleNamespace(chat_bundle=SimpleNamespace(result="success"), changes=SimpleNamespace(outputs=SimpleNamespace(
+            pr_active=pr_active,
+            **{
+                key: str(backend).lower()
+                for key in (
+                    "backend_tests",
+                    "core_tests",
+                    "frontend_tests",
+                    "compat_tests",
+                    "python_tests",
+                    "stage2c_tests",
+                    "presentation_tests",
+                )
+            },
+        ))),
     }
 
 
@@ -124,12 +146,12 @@ def test_cancelled_main_aggregates_stop_while_other_event_gates_remain_required(
 
 @pytest.mark.parametrize("owner,name,prefix", [
     ("python-tests", "pull_request", "python-tests-pull_request"),
-    ("ci-maintenance", "pull_request_target", "ci-maintenance"),
+    ("ci-maintenance", "pull_request", "ci-maintenance"),
 ])
 def test_python_pr_supersession_uses_the_payload_number(owner: str, name: str, prefix: str) -> None:
     concurrency = workflow(owner)["concurrency"]
     first, second = event(name, pr=101), event(name, pr=102)
-    # pull_request_target uses the base ref, so the payload number must keep
+    # Closed PR events use the base ref, so the payload number must keep
     # distinct PRs apart even when their refs match.
     first["github"].ref = second["github"].ref = "refs/heads/main"
     assert expression(concurrency["group"], first) == f"{prefix}-pr-101"
@@ -139,22 +161,180 @@ def test_python_pr_supersession_uses_the_payload_number(owner: str, name: str, p
 
 def test_cleanup_concurrency_cannot_replace_current_qualification() -> None:
     qualification = expression(workflow("python-tests")["concurrency"]["group"], event("pull_request"))
-    cleanup = expression(workflow("ci-maintenance")["concurrency"]["group"], event("pull_request_target"))
+    cleanup = expression(workflow("ci-maintenance")["concurrency"]["group"], event("pull_request"))
     assert qualification != cleanup
 
 
+@pytest.mark.parametrize("head_repo", ["owner/fixture", "fork-contributor/fixture", None])
 @pytest.mark.parametrize("action", ["opened", "reopened", "edited", "synchronize", "closed"])
-def test_diff_inspection_uses_trusted_code_and_read_only_scope(action: str) -> None:
+def test_diff_inspection_and_cleanup_support_external_fork_prs_safely(
+    action: str, head_repo: str | None,
+) -> None:
     policy = workflow("ci-maintenance")
-    job = policy["jobs"]["inspect-pr-diff"]
-    context = event("pull_request_target")
+    inspect_job = policy["jobs"]["inspect-pr-diff"]
+    cleanup_job = policy["jobs"]["cancel-obsolete-pr"]
+    context = event("pull_request", head_repo=head_repo)
     context["github"].event.action = action
-    assert action in policy[True]["pull_request_target"]["types"]
-    assert expression(job["if"], context) is (action != "closed")
+    assert "pull_request_target" not in policy[True]
+    assert action in policy[True]["pull_request"]["types"]
+    assert bool(expression(inspect_job["if"], context)) is (action != "closed")
+    assert bool(expression(cleanup_job["if"], context)) is (
+        action in {"closed", "synchronize"} and head_repo == "owner/fixture"
+    )
     assert policy["permissions"] == {"contents": "read"}
-    assert job["permissions"] == {"contents": "read", "pull-requests": "read"}
-    assert job["timeout-minutes"] <= 2
-    assert all(step["uses"].startswith("actions/github-script@") for step in job["steps"])
+    assert inspect_job["permissions"] == {"contents": "read", "pull-requests": "read"}
+    assert inspect_job["timeout-minutes"] <= 2
+    assert all(step["uses"].startswith("actions/github-script@") for step in inspect_job["steps"])
+
+
+def _run_pr_freshness(
+    *,
+    event_name: str = "pull_request",
+    pr_state: str = "open",
+    pr_head_sha: str = "a" * 40,
+    expected_head_sha: str = "a" * 40,
+    pr_head_ref: str = "fork-branch",
+    expected_head_ref: str = "fork-branch",
+    pr_head_repo_id: int | None = 202,
+    expected_head_repo_id: int | None = 202,
+    api_error: bool = False,
+) -> dict:
+    changes = workflow("python-tests")["jobs"]["changes"]
+    freshness = next(step for step in changes["steps"] if step.get("id") == "pr_freshness")
+    script = freshness["with"]["script"]
+    harness = r'''
+let input = ''; for await (const chunk of process.stdin) input += chunk;
+const cfg = JSON.parse(input);
+const outputs = {}, notes = [];
+let getCalls = 0;
+const context = {
+  eventName: cfg.event_name,
+  repo: {owner: 'owner', repo: 'fixture'},
+  payload: cfg.event_name === 'pull_request' ? {
+    number: 101,
+    pull_request: {
+      head: {
+        sha: cfg.expected_head_sha,
+        ref: cfg.expected_head_ref,
+        repo: cfg.expected_head_repo_id === null ? null : {id: cfg.expected_head_repo_id},
+      },
+    },
+  } : {},
+};
+const github = {
+  rest: {
+    pulls: {
+      get: async () => {
+        getCalls++;
+        if (cfg.api_error) throw new Error('github api unavailable');
+        return {
+          data: {
+            state: cfg.pr_state,
+            head: {
+              sha: cfg.pr_head_sha,
+              ref: cfg.pr_head_ref,
+              repo: cfg.pr_head_repo_id === null ? null : {id: cfg.pr_head_repo_id},
+            },
+          },
+        };
+      },
+    },
+  },
+};
+let error = null;
+try {
+  await new (Object.getPrototypeOf(async function(){}).constructor)('github', 'context', 'core', cfg.script)(
+    github,
+    context,
+    {setOutput: (k, v) => { outputs[k] = v; }, info: m => notes.push(m)},
+  );
+} catch (e) {
+  error = e.message;
+}
+process.stdout.write(JSON.stringify({outputs, notes, getCalls, error}));
+'''
+    result = subprocess.run(
+        ["node", "--input-type=module", "-e", harness],
+        input=json.dumps({
+            "script": script,
+            "event_name": event_name,
+            "pr_state": pr_state,
+            "pr_head_sha": pr_head_sha,
+            "expected_head_sha": expected_head_sha,
+            "pr_head_ref": pr_head_ref,
+            "expected_head_ref": expected_head_ref,
+            "pr_head_repo_id": pr_head_repo_id,
+            "expected_head_repo_id": expected_head_repo_id,
+            "api_error": api_error,
+        }),
+        text=True, capture_output=True, check=True, timeout=10,
+    )
+    return json.loads(result.stdout)
+
+
+def test_fork_late_synchronize_after_close_skips_qualification_and_merge_gate() -> None:
+    pt = workflow("python-tests")
+    maint = workflow("ci-maintenance")
+    changes = pt["jobs"]["changes"]
+    assert changes["permissions"] == {"contents": "read", "pull-requests": "read"}
+    assert changes["steps"][0]["id"] == "pr_freshness"
+    assert changes["steps"][0]["uses"].startswith("actions/github-script@")
+    for later_step in changes["steps"][1:]:
+        assert later_step.get("if") == "steps.pr_freshness.outputs.active == 'true'"
+
+    # 1. Fork close event enters concurrency first: skips both changes/merge-gate
+    #    and ci-maintenance's write-privileged cancel-obsolete-pr job.
+    close_ctx = event("pull_request", head_repo="fork-contributor/fixture")
+    close_ctx["github"].event.action = "closed"
+    close_ctx["always"] = lambda: True
+    assert bool(expression(maint["jobs"]["cancel-obsolete-pr"]["if"], close_ctx)) is False
+    assert bool(expression(changes["if"], close_ctx)) is False
+    assert bool(expression(pt["jobs"]["merge-gate"]["if"], close_ctx)) is False
+
+    # 2. Delayed older synchronize for the closed fork PR enters the same concurrency
+    #    lane afterward: changes job starts, runs read-only pr_freshness, sees closed,
+    #    sets active=false, skips checkout/classify, and skips expensive jobs + merge-gate.
+    late_sync_ctx = event("pull_request", head_repo="fork-contributor/fixture", backend=False, pr_active="false")
+    late_sync_ctx["github"].event.action = "synchronize"
+    late_sync_ctx["always"] = lambda: True
+    assert expression(pt["concurrency"]["group"], close_ctx) == expression(pt["concurrency"]["group"], late_sync_ctx)
+    assert bool(expression(changes["if"], late_sync_ctx)) is True
+    closed_result = _run_pr_freshness(pr_state="closed", pr_head_repo_id=None)
+    assert closed_result["error"] is None
+    assert closed_result["outputs"] == {"active": "false"}
+    assert closed_result["getCalls"] == 1
+    assert bool(expression(pt["jobs"]["kernel-static-checks"]["if"], late_sync_ctx)) is False
+    assert bool(expression(pt["jobs"]["merge-gate"]["if"], late_sync_ctx)) is False
+
+    # 3. Superseded head on an open fork PR also sets active=false and skips downstream.
+    stale_result = _run_pr_freshness(pr_state="open", pr_head_sha="b" * 40, expected_head_sha="a" * 40)
+    assert stale_result["error"] is None
+    assert stale_result["outputs"] == {"active": "false"}
+
+    # 4. Active open fork PR at exact head sets active=true and admits qualification + merge-gate.
+    active_result = _run_pr_freshness(pr_state="open", pr_head_sha="a" * 40, expected_head_sha="a" * 40)
+    assert active_result["error"] is None
+    assert active_result["outputs"] == {"active": "true"}
+    active_ctx = event("pull_request", head_repo="fork-contributor/fixture", backend=True, pr_active="true")
+    active_ctx["github"].event.action = "synchronize"
+    active_ctx["always"] = lambda: True
+    assert bool(expression(pt["jobs"]["kernel-static-checks"]["if"], active_ctx)) is True
+    assert bool(expression(pt["jobs"]["merge-gate"]["if"], active_ctx)) is True
+
+    # 5. Non-PR events bypass API lookup and remain active.
+    push_result = _run_pr_freshness(event_name="push")
+    assert push_result["error"] is None
+    assert push_result["outputs"] == {"active": "true"}
+    assert push_result["getCalls"] == 0
+
+    # 6. API error fails closed: pr_active stays empty (!= 'false') so merge-gate still runs and fails.
+    error_result = _run_pr_freshness(api_error=True)
+    assert error_result["error"] == "github api unavailable"
+    assert error_result["outputs"] == {}
+    failed_ctx = event("pull_request", head_repo="fork-contributor/fixture", backend=False, pr_active="")
+    failed_ctx["github"].event.action = "synchronize"
+    failed_ctx["always"] = lambda: True
+    assert bool(expression(pt["jobs"]["merge-gate"]["if"], failed_ctx)) is True
 
 
 def _run_diff_inspection(mode: str, branch: str = "main") -> dict:
