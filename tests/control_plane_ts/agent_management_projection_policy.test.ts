@@ -211,4 +211,38 @@ test("active Core managed session promotes agent state to executing, freshens la
   const execution = agents[0].execution as Record<string, unknown>;
   assert.equal(execution.managed_session_active, true);
   assert.equal(execution.managed_session_id, "dd87074709ab40b5870c84c440c8c167");
+
+  // Three-state parity: no session and empty idle session both preserve suspected_stale
+  // on an untouched old claim, while the idle session still reports its card activity timestamp.
+  const noSession = projectAgentManagement({
+    status_payload: statusPayload,
+    execution_facts: {
+      "worker-ma": {lane: "absent", delegation_worker_active: false},
+    },
+    execution_facts_collected: true,
+    now_utc_iso: "2026-12-11T07:30:00Z",
+    generated_at: "2026-12-11T07:30:00Z",
+  });
+  const noSessionAgent = (noSession.agents as Array<Record<string, unknown>>)[0];
+  assert.equal((noSessionAgent.stale_claim_hint as Record<string, unknown>)?.state, "suspected_stale");
+
+  const idleSession = projectAgentManagement({
+    status_payload: statusPayload,
+    execution_facts: {
+      "worker-ma": {
+        lane: "absent",
+        delegation_worker_active: false,
+        managed_session_active: false,
+        managed_session_id: "dd87074709ab40b5870c84c440c8c167",
+        managed_session_activity_at: "2026-12-11T07:29:00Z",
+      },
+    },
+    execution_facts_collected: true,
+    now_utc_iso: "2026-12-11T07:30:00Z",
+    generated_at: "2026-12-11T07:30:00Z",
+  });
+  const idleAgent = (idleSession.agents as Array<Record<string, unknown>>)[0];
+  assert.notEqual(idleAgent.state, "executing");
+  assert.equal(idleAgent.last_activity_at, "2026-12-11T07:29:00Z");
+  assert.equal((idleAgent.stale_claim_hint as Record<string, unknown>)?.state, "suspected_stale");
 });

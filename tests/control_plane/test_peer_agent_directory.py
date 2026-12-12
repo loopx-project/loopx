@@ -737,6 +737,95 @@ def test_collect_agent_execution_facts_reads_live_core_managed_session_and_ignor
     assert stale_facts[WORKING_AGENT].get("managed_session_active") is not True
 
 
+def test_idle_managed_session_preserves_stale_claim_hint_and_status_reads_sessions_once_across_goals(
+    tmp_path, monkeypatch
+) -> None:
+    from datetime import UTC, datetime, timedelta
+    import json
+    from loopx.control_plane.agents import execution_facts as ef_mod
+    from loopx.control_plane.agents.management_projection import build_agent_management_projection
+
+    old_iso = (datetime.now(UTC) - timedelta(hours=72)).isoformat().replace("+00:00", "Z")
+    now_iso = datetime.now(UTC).isoformat().replace("+00:00", "Z")
+
+    def _multi_goal_payload(goal_count: int) -> dict:
+        goals = []
+        todos = []
+        for idx in range(goal_count):
+            gid = GOAL_ID if idx == 0 else f"other-goal-{idx}"
+            aid = WORKING_AGENT if idx == 0 else f"worker-{idx}"
+            goals.append({"goal_id": gid, "registered_agents": [aid], "agent_model": "peer_v1"})
+            todos.append({
+                "todo_id": f"todo_old_{idx}",
+                "goal_id": gid,
+                "role": "agent",
+                "status": "open",
+                "priority": "P0",
+                "text": "Untouched claim",
+                "task_class": "advancement_task",
+                "claimed_by": aid,
+                "updated_at": old_iso,
+            })
+        return {"run_history": {"goals": goals}, "todo_index": {"items": todos}}
+
+    # Populate 260 closed unrelated sessions + 1 freshly created idle session (no turns).
+    sessions_root = tmp_path / "chat" / "sessions"
+    for idx in range(260):
+        sdir = sessions_root / f"closed_{idx:03d}"
+        sdir.mkdir(parents=True)
+        (sdir / "session.json").write_text(
+            json.dumps({
+                "session_id": f"closed_{idx:03d}",
+                "goal_id": "archived-goal",
+                "managed_agent_id": "archived-agent",
+                "status": "closed",
+                "last_activity_at": now_iso,
+            }),
+            encoding="utf-8",
+        )
+    idle_dir = sessions_root / "sess_idle_empty"
+    idle_dir.mkdir(parents=True)
+    (idle_dir / "session.json").write_text(
+        json.dumps({
+            "session_id": "sess_idle_empty",
+            "goal_id": GOAL_ID,
+            "managed_agent_id": WORKING_AGENT,
+            "status": "ready",
+            "active_turn_id": None,
+            "last_activity_at": now_iso,
+        }),
+        encoding="utf-8",
+    )
+
+    # Empty idle session preserves card activity timestamp but MUST NOT clear suspected_stale.
+    one_goal_payload = _multi_goal_payload(1)
+    orig_read = ef_mod._read_managed_session_json
+    read_counts: list[int] = []
+
+    def _counting_read(path):
+        if path.name == "session.json":
+            read_counts[-1] += 1
+        return orig_read(path)
+
+    monkeypatch.setattr(ef_mod, "_read_managed_session_json", _counting_read)
+
+    read_counts.append(0)
+    facts_1 = ef_mod.collect_agent_execution_facts(runtime_root=tmp_path, status_payload=one_goal_payload)
+    assert facts_1 is not None
+    assert facts_1[WORKING_AGENT].get("managed_session_active") is not True
+    proj_idle = build_agent_management_projection(one_goal_payload, execution_facts=facts_1)
+    row_idle = next(item for item in proj_idle["agents"] if item["agent_id"] == WORKING_AGENT)
+    assert row_idle["last_activity_at"] == now_iso
+    assert (row_idle.get("stale_claim_hint") or {}).get("state") == "suspected_stale"
+
+    # Adding 7 more Goals must NOT re-read session.json files (261 reads, not 261 * 8).
+    read_counts.append(0)
+    facts_8 = ef_mod.collect_agent_execution_facts(runtime_root=tmp_path, status_payload=_multi_goal_payload(8))
+    assert facts_8 is not None
+    assert read_counts[0] == 261
+    assert read_counts[1] == 261
+
+
 def test_collect_agent_execution_facts_filters_by_goal_before_capping_unrelated_sessions(tmp_path) -> None:
     from datetime import UTC, datetime
     import json

@@ -215,13 +215,15 @@ def _read_managed_session_json(path: Path) -> dict[str, Any] | None:
     return raw if isinstance(raw, dict) else None
 
 
-def _managed_chat_session_facts(
+def _managed_chat_session_facts_by_goal(
     runtime_root: Path,
     *,
-    goal_id: str,
+    goal_ids: set[str],
     at: datetime,
-) -> dict[str, dict[str, Any]]:
-    """Read bounded Core managed-session liveness and activity timestamps without locking."""
+) -> dict[str, dict[str, dict[str, Any]]]:
+    """Read Core managed-session metadata in one pass and group liveness facts by goal_id."""
+    if not goal_ids:
+        return {}
     sessions_dir = runtime_root / "chat" / "sessions"
     try:
         if sessions_dir.is_symlink() or not sessions_dir.is_dir():
@@ -230,14 +232,18 @@ def _managed_chat_session_facts(
     except OSError:
         return {}
 
-    matched: list[tuple[bool, float, str, Path, dict[str, Any], str, datetime | None, str | None]] = []
+    matched_by_goal: dict[
+        str,
+        list[tuple[bool, float, str, Path, dict[str, Any], str, datetime | None, str | None]],
+    ] = {}
     for session_dir in entries:
         if session_dir.is_symlink() or not session_dir.is_dir():
             continue
         session = _read_managed_session_json(session_dir / "session.json")
         if session is None or session.get("status") == "closed":
             continue
-        if str(session.get("goal_id") or "").strip() != goal_id:
+        goal_id = str(session.get("goal_id") or "").strip()
+        if goal_id not in goal_ids:
             continue
         agent_id = normalize_todo_claimed_by(session.get("managed_agent_id"))
         if not agent_id:
@@ -250,7 +256,7 @@ def _managed_chat_session_facts(
         activity_dt = parse_timestamp(raw_activity) if raw_activity else None
         activity_iso = raw_activity if activity_dt is not None else None
         is_busy = session.get("status") == "busy" and isinstance(session.get("active_turn_id"), str)
-        matched.append((
+        matched_by_goal.setdefault(goal_id, []).append((
             is_busy,
             activity_dt.timestamp() if activity_dt is not None else 0.0,
             session_id,
@@ -261,41 +267,82 @@ def _managed_chat_session_facts(
             activity_iso,
         ))
 
-    matched.sort(key=lambda item: (item[0], item[1], item[2]), reverse=True)
-    observed: dict[str, dict[str, Any]] = {}
-    for _is_busy, _ts, session_id, session_dir, session, agent_id, activity_dt, activity_iso in matched[:256]:
-        active = False
-        active_turn_id = session.get("active_turn_id")
-        if (
-            session.get("status") == "busy"
-            and isinstance(active_turn_id, str)
-            and _SAFE_SESSION_TOKEN_RE.fullmatch(active_turn_id)
-        ):
-            turn = _read_managed_session_json(session_dir / "turns" / f"{active_turn_id}.json")
-            turn_running = (
-                isinstance(turn, dict)
-                and str(turn.get("status") or "") in _MANAGED_SESSION_ACTIVE_TURN_STATUSES
+    observed_by_goal: dict[str, dict[str, dict[str, Any]]] = {}
+    for goal_id, matched in matched_by_goal.items():
+        matched.sort(key=lambda item: (item[0], item[1], item[2]), reverse=True)
+        observed: dict[str, dict[str, Any]] = {}
+        for _is_busy, _ts, session_id, session_dir, session, agent_id, activity_dt, activity_iso in matched[:256]:
+            active = _is_managed_session_turn_running(session_dir, session, activity_dt=activity_dt, at=at)
+            _record_managed_session_fact(
+                observed,
+                agent_id=agent_id,
+                session_id=session_id,
+                active=active,
+                activity_iso=activity_iso,
             )
-            if turn_running and activity_dt is not None and (at - activity_dt) <= _MANAGED_SESSION_MAX_ACTIVE_AGE:
-                active = True
+        observed_by_goal[goal_id] = observed
+    return observed_by_goal
 
-        prev = observed.get(agent_id)
-        if prev is None:
-            observed[agent_id] = {
-                "managed_session_active": active,
-                "managed_session_activity_at": activity_iso,
-                "managed_session_id": session_id,
-            }
-            continue
-        if active and not prev.get("managed_session_active"):
-            prev["managed_session_active"] = True
+
+def _is_managed_session_turn_running(
+    session_dir: Path,
+    session: Mapping[str, Any],
+    *,
+    activity_dt: datetime | None,
+    at: datetime,
+) -> bool:
+    active_turn_id = session.get("active_turn_id")
+    if (
+        session.get("status") != "busy"
+        or not isinstance(active_turn_id, str)
+        or not _SAFE_SESSION_TOKEN_RE.fullmatch(active_turn_id)
+    ):
+        return False
+    turn = _read_managed_session_json(session_dir / "turns" / f"{active_turn_id}.json")
+    turn_running = (
+        isinstance(turn, dict)
+        and str(turn.get("status") or "") in _MANAGED_SESSION_ACTIVE_TURN_STATUSES
+    )
+    return bool(turn_running and activity_dt is not None and (at - activity_dt) <= _MANAGED_SESSION_MAX_ACTIVE_AGE)
+
+
+def _record_managed_session_fact(
+    observed: dict[str, dict[str, Any]],
+    *,
+    agent_id: str,
+    session_id: str,
+    active: bool,
+    activity_iso: str | None,
+) -> None:
+    prev = observed.get(agent_id)
+    if prev is None:
+        observed[agent_id] = {
+            "managed_session_active": active,
+            "managed_session_activity_at": activity_iso,
+            "managed_session_id": session_id,
+        }
+        return
+    if active and not prev.get("managed_session_active"):
+        prev["managed_session_active"] = True
+        prev["managed_session_id"] = session_id
+    prev_iso = prev.get("managed_session_activity_at")
+    if activity_iso and (not isinstance(prev_iso, str) or activity_iso > prev_iso):
+        prev["managed_session_activity_at"] = activity_iso
+        if not prev.get("managed_session_active"):
             prev["managed_session_id"] = session_id
-        prev_iso = prev.get("managed_session_activity_at")
-        if activity_iso and (not isinstance(prev_iso, str) or activity_iso > prev_iso):
-            prev["managed_session_activity_at"] = activity_iso
-            if not prev.get("managed_session_active"):
-                prev["managed_session_id"] = session_id
-    return observed
+
+
+def _merge_managed_session_row(row: dict[str, Any], ms: Mapping[str, Any]) -> None:
+    if ms.get("managed_session_active"):
+        row["managed_session_active"] = True
+    if ms.get("managed_session_activity_at"):
+        prev_ts = row.get("managed_session_activity_at")
+        if not isinstance(prev_ts, str) or str(ms["managed_session_activity_at"]) > prev_ts:
+            row["managed_session_activity_at"] = ms["managed_session_activity_at"]
+    if ms.get("managed_session_id") and (
+        ms.get("managed_session_active") or "managed_session_id" not in row
+    ):
+        row["managed_session_id"] = ms["managed_session_id"]
 
 
 def collect_agent_execution_facts(
@@ -316,11 +363,17 @@ def collect_agent_execution_facts(
         return None
     facts: dict[str, dict[str, Any]] = {}
     at = now_utc()
+    normalized_goals: list[tuple[str, Mapping[str, Any]]] = []
     for raw_goal_id, agents in projected_agent_goals(dict(status_payload)).items():
         try:
             goal_id = normalize_goal_id(raw_goal_id)
         except TaskLeaseError:
             continue
+        normalized_goals.append((goal_id, agents))
+    managed_sessions_by_goal = _managed_chat_session_facts_by_goal(
+        root, goal_ids={goal_id for goal_id, _ in normalized_goals}, at=at
+    )
+    for goal_id, agents in normalized_goals:
         workers = _delegation_worker_agents(
             root,
             goal_id=goal_id,
@@ -328,7 +381,7 @@ def collect_agent_execution_facts(
         )
         todo_ids = {todo_id for work in agents.values() for todo_id in work["open_todo_ids"]}
         leases = _open_todo_leases(root, goal_id=goal_id, todo_ids=todo_ids) if todo_ids else []
-        managed_sessions = _managed_chat_session_facts(root, goal_id=goal_id, at=at)
+        managed_sessions = managed_sessions_by_goal.get(goal_id, {})
         for agent_id, work in agents.items():
             row = facts.setdefault(
                 agent_id, {"lane": TURN_LANE_ABSENT, "delegation_worker_active": False}
@@ -339,16 +392,7 @@ def collect_agent_execution_facts(
                 row["delegation_worker_active"] = True
             ms = managed_sessions.get(agent_id)
             if ms:
-                if ms.get("managed_session_active"):
-                    row["managed_session_active"] = True
-                if ms.get("managed_session_activity_at"):
-                    prev_ts = row.get("managed_session_activity_at")
-                    if not isinstance(prev_ts, str) or str(ms["managed_session_activity_at"]) > prev_ts:
-                        row["managed_session_activity_at"] = ms["managed_session_activity_at"]
-                if ms.get("managed_session_id") and (
-                    ms.get("managed_session_active") or "managed_session_id" not in row
-                ):
-                    row["managed_session_id"] = ms["managed_session_id"]
+                _merge_managed_session_row(row, ms)
             if leases is None and work["open_todo_ids"]:
                 _merge_lease(row, {"status": LEASE_STATUS_UNAVAILABLE})
         for lease in leases or []:

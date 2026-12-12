@@ -648,11 +648,7 @@ function staleClaimHint(
   const claimedBy = todoAgentId(todo) ?? agentId;
   if (!claimedBy) return null;
   const activitySource = isPythonTruthy(todo.updated_at) ? todo.updated_at : todo.latest_event_at;
-  let lastActivity = compact(activitySource, 80);
-  const sessionActivity = execution ? compact(execution.managed_session_activity_at, 80) : null;
-  if (sessionActivity && (!lastActivity || sessionActivity > lastActivity)) {
-    lastActivity = sessionActivity;
-  }
+  const lastActivity = compact(activitySource, 80);
   if (!lastActivity) {
     return {
       state: "activity_missing",
