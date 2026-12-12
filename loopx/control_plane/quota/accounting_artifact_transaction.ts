@@ -1,5 +1,5 @@
-import { createHash } from "node:crypto";
-import { access, lstat, readFile, realpath } from "node:fs/promises";
+import { createHash, type Hash } from "node:crypto";
+import { access, lstat, open, readFile, realpath } from "node:fs/promises";
 import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
 
 import type { JsonObject } from "../effect_program.ts";
@@ -284,11 +284,30 @@ async function readOptionalBytes(path: string): Promise<Buffer | null> {
   }
 }
 
+const INDEX_STREAM_CHUNK_BYTES = 256 * 1024;
+
 export async function quotaAccountingIndexDigest(
   indexPath: string,
 ): Promise<string | null> {
-  const content = await readOptionalBytes(indexPath);
-  return content === null ? null : sha256Bytes(content);
+  let handle;
+  try {
+    handle = await open(indexPath, "r");
+  } catch (error) {
+    if (isNodeErrorCode(error, "ENOENT")) return null;
+    throw error;
+  }
+  const hasher = createHash("sha256");
+  const buffer = Buffer.allocUnsafe(INDEX_STREAM_CHUNK_BYTES);
+  try {
+    while (true) {
+      const { bytesRead } = await handle.read(buffer, 0, buffer.length, null);
+      if (bytesRead === 0) break;
+      hasher.update(buffer.subarray(0, bytesRead));
+    }
+  } finally {
+    await handle.close();
+  }
+  return `sha256:${hasher.digest("hex")}`;
 }
 
 export function parseQuotaAccountingIndex(content: string | null): JsonObject[] {
@@ -310,14 +329,189 @@ export function parseQuotaAccountingIndex(content: string | null): JsonObject[] 
   return records;
 }
 
+interface QuotaIndexScanOptions {
+  kind?: QuotaAccountingArtifactKind;
+  effectId?: string;
+  goalRef?: JsonObject | null;
+  retainRecords: boolean;
+  prefixCheckBytes?: number;
+  deferParseError?: boolean;
+}
+
+interface QuotaIndexScanResult {
+  exists: boolean;
+  byteLength: number;
+  endsWithNewline: boolean;
+  indexDigest: string | null;
+  prefixDigestAtCheckBytes: string | null;
+  hasher: Hash | null;
+  records: JsonObject[];
+  resolution: QuotaAccountingEffectResolution;
+  parseError: unknown;
+}
+
+async function scanQuotaAccountingIndex(
+  indexPath: string,
+  options: QuotaIndexScanOptions,
+): Promise<QuotaIndexScanResult> {
+  let handle;
+  try {
+    handle = await open(indexPath, "r");
+  } catch (error) {
+    if (isNodeErrorCode(error, "ENOENT")) {
+      return {
+        exists: false,
+        byteLength: 0,
+        endsWithNewline: false,
+        indexDigest: null,
+        prefixDigestAtCheckBytes: null,
+        hasher: null,
+        records: [],
+        resolution: { kind: "absent" },
+        parseError: null,
+      };
+    }
+    throw error;
+  }
+  const contract = options.kind ? contractFor(options.kind) : null;
+  const checkBytes = options.prefixCheckBytes;
+  const hasher = createHash("sha256");
+  const chunkBuf = Buffer.allocUnsafe(INDEX_STREAM_CHUNK_BYTES);
+  const records: JsonObject[] = [];
+  let resolution: QuotaAccountingEffectResolution = { kind: "absent" };
+  let byteLength = 0;
+  let lastByte = -1;
+  let lineNumber = 0;
+  let prefixDigestAtCheckBytes: string | null =
+    checkBytes === 0 ? `sha256:${hasher.copy().digest("hex")}` : null;
+  let pending: Buffer[] = [];
+  let parseError: unknown = null;
+
+  const processLine = (lineBuf: Buffer): void => {
+    if (parseError !== null) return;
+    lineNumber += 1;
+    const trimmedBuf =
+      lineBuf.length > 0 && lineBuf[lineBuf.length - 1] === 0x0d
+        ? lineBuf.subarray(0, lineBuf.length - 1)
+        : lineBuf;
+    if (trimmedBuf.length === 0) return;
+    const lineText = trimmedBuf.toString("utf8");
+    if (!lineText.trim()) return;
+    let value: unknown;
+    try {
+      value = JSON.parse(lineText);
+    } catch {
+      const error = new EffectRuntimeRequestError(
+        `quota run index line ${lineNumber} is malformed`,
+        "malformed_run_index",
+      );
+      if (options.deferParseError) {
+        parseError = error;
+        return;
+      }
+      throw error;
+    }
+    let record: JsonObject;
+    try {
+      record = requiredObject(value, `quota run index line ${lineNumber}`);
+    } catch (error) {
+      if (options.deferParseError) {
+        parseError = error;
+        return;
+      }
+      throw error;
+    }
+    if (options.retainRecords) records.push(record);
+    if (
+      contract !== null &&
+      options.effectId !== undefined &&
+      record.classification === contract.classification
+    ) {
+      const candidate = resolveEffectIdentity(
+        contract,
+        record,
+        options.effectId,
+        options.goalRef ?? null,
+      );
+      if (candidate.kind !== "absent") resolution = candidate;
+    }
+  };
+
+  try {
+    while (true) {
+      const { bytesRead } = await handle.read(chunkBuf, 0, chunkBuf.length, null);
+      if (bytesRead === 0) break;
+      const slice = chunkBuf.subarray(0, bytesRead);
+      const chunkStart = byteLength;
+      byteLength += bytesRead;
+      lastByte = slice[bytesRead - 1] ?? lastByte;
+      if (
+        checkBytes !== undefined &&
+        checkBytes > 0 &&
+        chunkStart < checkBytes &&
+        byteLength >= checkBytes
+      ) {
+        const split = checkBytes - chunkStart;
+        hasher.update(slice.subarray(0, split));
+        prefixDigestAtCheckBytes = `sha256:${hasher.copy().digest("hex")}`;
+        if (split < bytesRead) hasher.update(slice.subarray(split));
+      } else {
+        hasher.update(slice);
+      }
+      if (parseError !== null) {
+        pending = [];
+        continue;
+      }
+      let cursor = 0;
+      while (cursor < bytesRead) {
+        const nl = slice.indexOf(0x0a, cursor);
+        if (nl === -1) {
+          pending.push(Buffer.from(slice.subarray(cursor)));
+          break;
+        }
+        const segment = slice.subarray(cursor, nl);
+        if (pending.length === 0) {
+          processLine(segment);
+        } else {
+          if (segment.length > 0) pending.push(Buffer.from(segment));
+          processLine(Buffer.concat(pending));
+          pending = [];
+        }
+        if (parseError !== null) {
+          pending = [];
+          break;
+        }
+        cursor = nl + 1;
+      }
+    }
+    if (parseError === null && pending.length > 0) {
+      processLine(pending.length === 1 ? pending[0]! : Buffer.concat(pending));
+      pending = [];
+    }
+  } finally {
+    await handle.close();
+  }
+  return {
+    exists: true,
+    byteLength,
+    endsWithNewline: lastByte === 0x0a,
+    indexDigest: `sha256:${hasher.copy().digest("hex")}`,
+    prefixDigestAtCheckBytes,
+    hasher,
+    records,
+    resolution,
+    parseError,
+  };
+}
+
 export async function readQuotaAccountingIndex(indexPath: string): Promise<{
   records: JsonObject[];
   indexDigest: string | null;
 }> {
-  const bytes = await readOptionalBytes(indexPath);
+  const scan = await scanQuotaAccountingIndex(indexPath, { retainRecords: true });
   return {
-    records: parseQuotaAccountingIndex(bytes?.toString("utf8") ?? null),
-    indexDigest: bytes === null ? null : sha256Bytes(bytes),
+    records: scan.records,
+    indexDigest: scan.indexDigest,
   };
 }
 
@@ -802,10 +996,15 @@ export async function lookupQuotaAccountingReplay(
   indexDigest: string | null;
 }> {
   const lookup = async () => {
-    const { records, indexDigest } = await readQuotaAccountingIndex(indexPath);
+    const scan = await scanQuotaAccountingIndex(indexPath, {
+      kind,
+      effectId,
+      goalRef,
+      retainRecords: false,
+    });
     return {
-      resolution: resolveQuotaAccountingEffect(kind, records, effectId, goalRef),
-      indexDigest,
+      resolution: scan.resolution,
+      indexDigest: scan.indexDigest,
     };
   };
   return readOnly || indexLockHeld
@@ -1064,18 +1263,42 @@ async function ensureMarkdownArtifact(
   return false;
 }
 
-async function readReceiptIndex(
+interface FreshAppendIndexState {
+  byteLength: number;
+  endsWithNewline: boolean;
+  hasher: Hash | null;
+}
+
+function appendedIndexDigest(
+  state: FreshAppendIndexState,
+  indexRecord: JsonObject,
+): string {
+  const hasher = state.hasher ? state.hasher.copy() : createHash("sha256");
+  if (state.byteLength > 0 && !state.endsWithNewline) {
+    hasher.update("\n", "utf8");
+  }
+  hasher.update(`${JSON.stringify(indexRecord)}\n`, "utf8");
+  return `sha256:${hasher.digest("hex")}`;
+}
+
+async function scanReceiptIndex(
+  kind: QuotaAccountingArtifactKind,
   receipt: QuotaAccountingArtifactReceipt,
-): Promise<{ content: string | null; records: JsonObject[]; repaired: boolean }> {
-  const indexBytes = await readOptionalBytes(receipt.index_path);
-  let content = indexBytes === null ? null : indexBytes.toString("utf8");
+): Promise<{ scan: QuotaIndexScanResult; repaired: boolean }> {
+  const scanOptions: QuotaIndexScanOptions = {
+    kind,
+    effectId: receipt.effect_id,
+    goalRef: receipt.goal_ref ?? null,
+    retainRecords: false,
+    prefixCheckBytes: receipt.expected_index_bytes,
+  };
   try {
     return {
-      content,
-      records: parseQuotaAccountingIndex(content),
+      scan: await scanQuotaAccountingIndex(receipt.index_path, scanOptions),
       repaired: false,
     };
   } catch (error) {
+    const indexBytes = await readOptionalBytes(receipt.index_path);
     const recovered = indexBytes === null
       ? null
       : repairedTruncatedTail(
@@ -1086,10 +1309,8 @@ async function readReceiptIndex(
       );
     if (recovered === null) throw error;
     await atomicWriteText(receipt.index_path, recovered);
-    content = recovered;
     return {
-      content,
-      records: parseQuotaAccountingIndex(content),
+      scan: await scanQuotaAccountingIndex(receipt.index_path, scanOptions),
       repaired: true,
     };
   }
@@ -1098,15 +1319,14 @@ async function readReceiptIndex(
 function assertReceiptIndexPrefix(
   contract: QuotaAccountingArtifactContract,
   receipt: QuotaAccountingArtifactReceipt,
-  content: string | null,
+  scan: QuotaIndexScanResult,
 ): void {
-  const current = Buffer.from(content ?? "", "utf8");
   const expectedBytes = receipt.expected_index_bytes;
   const expectedDigest = receipt.expected_index_digest;
-  const prefixMatches = current.length >= expectedBytes && (
+  const prefixMatches = scan.byteLength >= expectedBytes && (
     expectedDigest === null
       ? expectedBytes === 0
-      : sha256Bytes(current.subarray(0, expectedBytes)) === expectedDigest
+      : scan.exists && scan.prefixDigestAtCheckBytes === expectedDigest
   );
   if (!prefixMatches) {
     throw new EffectRuntimeRequestError(
@@ -1121,15 +1341,24 @@ async function ensureReceiptArtifacts(
   contract: QuotaAccountingArtifactContract,
   receipt: QuotaAccountingArtifactReceipt,
   runsDir: string,
-): Promise<boolean> {
-  const index = await readReceiptIndex(receipt);
-  let repaired = index.repaired;
-  const matchResolution = resolveQuotaAccountingEffect(
-    kind,
-    index.records,
-    receipt.effect_id,
-    receipt.goal_ref ?? null,
-  );
+  freshAppend?: FreshAppendIndexState,
+): Promise<{ repaired: boolean; indexDigest: string | null }> {
+  if (freshAppend !== undefined) {
+    await ensureJsonArtifact(contract, receipt.json_path, receipt.record);
+    await ensureMarkdownArtifact(
+      contract,
+      receipt.markdown_path,
+      receipt.markdown,
+    );
+    await appendJsonLine(receipt.index_path, receipt.index_record);
+    return {
+      repaired: true,
+      indexDigest: appendedIndexDigest(freshAppend, receipt.index_record),
+    };
+  }
+  const { scan, repaired: indexRepaired } = await scanReceiptIndex(kind, receipt);
+  let repaired = indexRepaired;
+  const matchResolution = scan.resolution;
   if (matchResolution.kind === "conflict") {
     throw new EffectRuntimeRequestError(
       matchResolution.reason,
@@ -1155,7 +1384,7 @@ async function ensureReceiptArtifacts(
       );
     }
   } else {
-    assertReceiptIndexPrefix(contract, receipt, index.content);
+    assertReceiptIndexPrefix(contract, receipt, scan);
   }
   repaired = await ensureJsonArtifact(contract, receipt.json_path, receipt.record) ||
     repaired;
@@ -1164,19 +1393,177 @@ async function ensureReceiptArtifacts(
     receipt.markdown_path,
     receipt.markdown,
   ) || repaired;
+  let indexDigest = scan.indexDigest;
   if (!match) {
-    const prefix = index.content ?? "";
-    if (prefix && !prefix.endsWith("\n")) {
-      await atomicWriteText(
-        receipt.index_path,
-        `${prefix}\n${JSON.stringify(receipt.index_record)}\n`,
-      );
-    } else {
-      await appendJsonLine(receipt.index_path, receipt.index_record);
-    }
+    await appendJsonLine(receipt.index_path, receipt.index_record);
+    indexDigest = appendedIndexDigest(scan, receipt.index_record);
     repaired = true;
   }
-  return repaired;
+  return { repaired, indexDigest };
+}
+
+export interface QuotaAccountingArtifactVerifyRequest {
+  kind: QuotaAccountingArtifactKind;
+  runsDir: string;
+  effectId: string;
+  requestDigest: string;
+  goalRef?: JsonObject;
+  indexLockHeld?: boolean;
+  matchesRetainedRequest?: (record: JsonObject) => boolean;
+  digestAtRuntimeRoot?: (runtimeRoot: string) => string;
+}
+
+export type QuotaAccountingArtifactVerifyOutcome =
+  | {
+    status: "committed";
+    receipt: QuotaAccountingArtifactReceipt;
+    indexDigest: string | null;
+  }
+  | {
+    status: "not_found";
+    reason: string;
+    indexDigest: string | null;
+  }
+  | {
+    status: "conflict";
+    reason: string;
+    reasonCode: string;
+    indexDigest: string | null;
+  };
+
+export async function verifyCommittedQuotaAccountingArtifactTransaction(
+  request: QuotaAccountingArtifactVerifyRequest,
+): Promise<QuotaAccountingArtifactVerifyOutcome> {
+  const contract = contractFor(request.kind);
+  const indexPath = join(request.runsDir, "index.jsonl");
+  const requestedGoalRef = exactGoalRef(
+    request.goalRef,
+    `${contract.label} request goal_ref`,
+  );
+  const verify = async (): Promise<QuotaAccountingArtifactVerifyOutcome> => {
+    await rejectSymlinkPath(indexPath, `${contract.label} run index`);
+    const receiptPath = transactionPath(contract, request.runsDir, request.effectId);
+    const existingReceipt = await readReceipt(contract, receiptPath, request.runsDir);
+    if (!existingReceipt || existingReceipt.status !== "committed") {
+      return {
+        status: "not_found",
+        reason: `${contract.label} committed transaction receipt not found`,
+        indexDigest: null,
+      };
+    }
+    const conflict = ownerConflict(
+      existingReceipt.goal_ref ?? null,
+      requestedGoalRef,
+      `${contract.label} transaction`,
+    );
+    if (conflict) {
+      return {
+        status: "conflict",
+        reason: conflict,
+        reasonCode: "goal_instance_conflict",
+        indexDigest: null,
+      };
+    }
+    const sourceRoot = relocatedReceiptRuntimeRoot(existingReceipt);
+    const relocatedDigestMatches = sourceRoot !== null &&
+      request.digestAtRuntimeRoot?.(sourceRoot) === existingReceipt.request_digest;
+    if (
+      existingReceipt.effect_id !== request.effectId ||
+      (existingReceipt.request_digest !== request.requestDigest &&
+        request.matchesRetainedRequest?.(existingReceipt.record) !== true &&
+        !relocatedDigestMatches)
+    ) {
+      return {
+        status: "conflict",
+        reason: `${contract.label} effect identity is already bound to a different request`,
+        reasonCode: "effect_id_conflict",
+        indexDigest: null,
+      };
+    }
+    const scan = await scanQuotaAccountingIndex(existingReceipt.index_path, {
+      kind: request.kind,
+      effectId: existingReceipt.effect_id,
+      goalRef: existingReceipt.goal_ref ?? null,
+      retainRecords: false,
+    });
+    if (scan.resolution.kind === "conflict") {
+      return {
+        status: "conflict",
+        reason: scan.resolution.reason,
+        reasonCode: scan.resolution.reasonCode,
+        indexDigest: scan.indexDigest,
+      };
+    }
+    if (scan.resolution.kind !== "matched") {
+      return {
+        status: "not_found",
+        reason: `${contract.label} committed index record not found`,
+        indexDigest: scan.indexDigest,
+      };
+    }
+    const metadata = jsonObject(scan.resolution.record[contract.metadataField]);
+    if (metadata?.request_digest !== existingReceipt.request_digest) {
+      return {
+        status: "conflict",
+        reason: `${contract.label} effect identity is already bound to a different request`,
+        reasonCode: "effect_id_conflict",
+        indexDigest: scan.indexDigest,
+      };
+    }
+    const alignedMatch = await withRelocatedRunArtifactPaths(
+      request.runsDir,
+      scan.resolution.record,
+    );
+    if (canonicalJson(alignedMatch) !== canonicalJson(existingReceipt.index_record)) {
+      return {
+        status: "conflict",
+        reason: `${contract.label} index record conflicts with its transaction receipt`,
+        reasonCode: "artifact_conflict",
+        indexDigest: scan.indexDigest,
+      };
+    }
+    const [jsonText, markdownText] = await Promise.all([
+      readOptionalText(existingReceipt.json_path),
+      readOptionalText(existingReceipt.markdown_path),
+    ]);
+    if (jsonText === null || markdownText === null) {
+      return {
+        status: "not_found",
+        reason: `${contract.label} committed artifacts are incomplete`,
+        indexDigest: scan.indexDigest,
+      };
+    }
+    let parsedJson: unknown;
+    try {
+      parsedJson = JSON.parse(jsonText);
+    } catch {
+      return {
+        status: "conflict",
+        reason: `${contract.label} JSON artifact is malformed`,
+        reasonCode: "artifact_conflict",
+        indexDigest: scan.indexDigest,
+      };
+    }
+    if (
+      canonicalJson(parsedJson) !== canonicalJson(existingReceipt.record) ||
+      markdownText !== existingReceipt.markdown
+    ) {
+      return {
+        status: "conflict",
+        reason: `${contract.label} artifacts conflict with transaction receipt`,
+        reasonCode: "artifact_conflict",
+        indexDigest: scan.indexDigest,
+      };
+    }
+    return {
+      status: "committed",
+      receipt: existingReceipt,
+      indexDigest: scan.indexDigest,
+    };
+  };
+  return request.indexLockHeld
+    ? await verify()
+    : await withFileMutationLock(indexPath, verify);
 }
 
 export async function commitQuotaAccountingArtifactTransaction(
@@ -1225,7 +1612,7 @@ export async function commitQuotaAccountingArtifactTransaction(
           indexDigest: await quotaAccountingIndexDigest(indexPath),
         };
       }
-      const repaired = await ensureReceiptArtifacts(
+      const ensured = await ensureReceiptArtifacts(
         request.kind,
         contract,
         existingReceipt,
@@ -1241,20 +1628,24 @@ export async function commitQuotaAccountingArtifactTransaction(
         ...existingReceipt,
         status: "committed",
       } satisfies QuotaAccountingArtifactReceipt;
-      if (existingReceipt.status !== "committed" || repaired) {
+      if (existingReceipt.status !== "committed" || ensured.repaired) {
         await atomicWriteJson(receiptPath, persistedReceipt);
       }
       return {
-        status: repaired ? "repaired" : "replayed",
+        status: ensured.repaired ? "repaired" : "replayed",
         receipt: returnedReceipt,
-        indexDigest: await quotaAccountingIndexDigest(indexPath),
+        indexDigest: ensured.indexDigest,
       };
     }
 
-    const currentIndexBytes = await readOptionalBytes(indexPath);
-    const currentDigest = currentIndexBytes === null
-      ? null
-      : sha256Bytes(currentIndexBytes);
+    const scan = await scanQuotaAccountingIndex(indexPath, {
+      kind: request.kind,
+      effectId: request.effectId,
+      goalRef: requestedGoalRef,
+      retainRecords: request.kind === "void",
+      deferParseError: true,
+    });
+    const currentDigest = scan.indexDigest;
     if (request.expectedIndexDigest !== currentDigest) {
       return {
         status: "conflict",
@@ -1263,15 +1654,10 @@ export async function commitQuotaAccountingArtifactTransaction(
         indexDigest: currentDigest,
       };
     }
-    const currentRecords = parseQuotaAccountingIndex(
-      currentIndexBytes?.toString("utf8") ?? null,
-    );
-    const duplicateResolution = resolveQuotaAccountingEffect(
-      request.kind,
-      currentRecords,
-      request.effectId,
-      requestedGoalRef,
-    );
+    if (scan.parseError !== null) {
+      throw scan.parseError;
+    }
+    const duplicateResolution = scan.resolution;
     if (duplicateResolution.kind === "conflict") {
       return {
         status: "conflict",
@@ -1300,7 +1686,7 @@ export async function commitQuotaAccountingArtifactTransaction(
       markdownPath,
       indexPath,
       indexDigest: currentDigest,
-      indexRecords: currentRecords,
+      indexRecords: scan.records,
     });
     if (preparation.kind === "not_found") {
       return {
@@ -1319,7 +1705,7 @@ export async function commitQuotaAccountingArtifactTransaction(
       markdown_path: markdownPath,
       index_path: indexPath,
       expected_index_digest: currentDigest,
-      expected_index_bytes: currentIndexBytes?.length ?? 0,
+      expected_index_bytes: scan.byteLength,
       record: preparation.record,
       index_record: preparation.indexRecord,
       markdown: preparation.markdown,
@@ -1328,7 +1714,13 @@ export async function commitQuotaAccountingArtifactTransaction(
     } satisfies QuotaAccountingArtifactReceipt;
     validateReceiptPaths(contract, request.runsDir, prepared);
     await atomicWriteJson(receiptPath, prepared);
-    await ensureReceiptArtifacts(request.kind, contract, prepared, request.runsDir);
+    const ensured = await ensureReceiptArtifacts(
+      request.kind,
+      contract,
+      prepared,
+      request.runsDir,
+      scan,
+    );
     const committedReceipt = {
       ...prepared,
       status: "committed",
@@ -1337,7 +1729,7 @@ export async function commitQuotaAccountingArtifactTransaction(
     return {
       status: "written",
       receipt: committedReceipt,
-      indexDigest: await quotaAccountingIndexDigest(indexPath),
+      indexDigest: ensured.indexDigest,
     };
   };
   return request.indexLockHeld
