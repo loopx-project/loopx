@@ -672,6 +672,7 @@ export function createEffectRuntimeHandlers(
     ["collaboration.conversation.bot_loop_guard", lazyHandler(() => import("./collaboration/conversation_trigger.ts"), ({evaluateConversationBotLoopGuard}) => evaluateConversationBotLoopGuard)],
     ["collaboration.conversation.scope", lazyHandler(() => import("./collaboration/conversation_scope.ts"), ({resolveConversationScope}) => resolveConversationScope)],
     ["collaboration.project.context", lazyHandler(() => import("./collaboration/project_conversation.ts"), ({resolveProjectConversation}) => resolveProjectConversation)],
+    ["status.agent_lane_projection.compact", lazyHandler(() => import("./status/agent_lane_projection_policy.ts"), ({compactAgentLaneStatusPayload}) => compactAgentLaneStatusPayload)],
     ["collaboration.project.recipient", lazyHandler(() => import("./collaboration/project_conversation.ts"), ({resolveOriginalConversationRecipient}) => resolveOriginalConversationRecipient)],
     ["collaboration.project.response_schema", lazyHandler(() => import("./collaboration/project_conversation.ts"), ({originalConversationResponseSchema}) => originalConversationResponseSchema)],
     ["collaboration.project.return_route", lazyHandler(() => import("./collaboration/semantic_request.ts"), ({verifyOriginalConversationReturnRoute}) => verifyOriginalConversationReturnRoute)],
