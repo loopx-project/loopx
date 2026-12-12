@@ -57,6 +57,8 @@ run? [Choose a task below](#try-loopx).
      not news. Keep both languages aligned, newest first, using verified publication
      dates (UTC). -->
 
+- **2026-12-06 · 🖥️ [LoopX Workbench in 2.4.2](https://github.com/loopx-project/loopx/releases/tag/v2.4.2)** — Open a Goal’s main conversation, review an agent’s proposed actions, and follow the same Todo through to its report. [Start Workbench](apps/workbench/README.md#统一启动命令).
+- **2026-11-21 · 💬 [From Chat to a Goal in 2.4.0](https://github.com/loopx-project/loopx/releases/tag/v2.4.0)** — Review and confirm a Goal draft in Chat. Search loaded conversations to jump back to the message where you made a decision.
 - **2026-11-01 · 📘 [Progressive context delivery for 24/7 agents](https://loopx-project.github.io/loopx/blog/context-delivery/)** — Compaction-cycle structured deltas and progressive views cut control-plane bytes across 213 model-facing wakes (`32.5%` single-layer progressive view; `3.0%` body / `5.0%` CLI stacked first-read entry across 112 in-cycle continuations) while preserving lossless baseline recovery.
 - **2026-10-25 · 🤝 [Long-horizon agent research: collaborators welcome](https://loopx-project.github.io/loopx/blog/edgebench-feedback-and-memory/)** — Exploring **breakthroughs in long-horizon outcomes under equal budgets**, through feedback, replanning and reproducible evaluation on EdgeBench and real-world tasks. Academic labs and industry teams are welcome to collaborate, comparing outcomes and total cost. [Discuss collaboration](https://github.com/loopx-project/loopx/discussions).
 - **2026-10-20 · 🚀 [LoopX 2.0](https://github.com/loopx-project/loopx/releases/tag/v2.0.0)** — A shared TypeScript state layer and long-horizon research workbench. [Migration guide](docs/product/releases/v2.0.0.md) · [Engineering story](https://loopx-project.github.io/loopx/blog/typescript-control-plane-refactor/).
@@ -233,12 +235,13 @@ contract](docs/reference/protocols/lark-manager-context-authority-v0.md).
 loopx dashboard
 ```
 
-For the optional [Workbench](apps/workbench/README.md#统一启动命令), use
-`loopx workbench start`, `loopx workbench status`, and `loopx workbench stop`
-after installing its separate application. These commands preserve its data and
-leave independently managed Core services running. Opt in to current-user login
-startup and crash recovery with `loopx workbench start --autostart` (macOS launchd
-or Linux systemd); `stop --disable-autostart` removes that registration and keeps data.
+The [Workbench](apps/workbench/README.md#统一启动命令) brings agent conversations,
+approvals, and Todos together. The default source installer builds it alongside
+the CLI. Run `loopx workbench start` and open the private sign-in link it prints.
+Use `loopx workbench status` to check the service and its connection to Core.
+`loopx workbench stop` keeps your history and leaves Core running. To start at
+login on macOS or Linux, use `loopx workbench start --autostart`. Remove that
+registration with `loopx workbench stop --disable-autostart`.
 
 `loopx dashboard` is the supported browser/PWA launch path. You can also download
 native desktop previews from the [current release](https://github.com/loopx-project/loopx/releases/latest);

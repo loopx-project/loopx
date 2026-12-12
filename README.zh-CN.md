@@ -54,6 +54,8 @@ LoopX 会按需把它变成可见的任务、决策门和证据。Claude Code �
      not news. Keep both languages aligned, newest first, using verified publication
      dates (UTC). -->
 
+- **2026-12-06 · 🖥️ [LoopX 2.4.2 发布，Workbench 接入目标主对话](https://github.com/loopx-project/loopx/releases/tag/v2.4.2)** — 在目标主对话里审阅 Agent 提交的操作，跟进同一条待办，查看交付报告。[启动 Workbench](apps/workbench/README.md#统一启动命令)。
+- **2026-11-21 · 💬 [LoopX 2.4.0 支持从对话创建目标](https://github.com/loopx-project/loopx/releases/tag/v2.4.0)** — 在对话里审阅目标草稿，确认后即可创建。搜索已加载的对话，还能直接跳回当初做决定的那条消息。
 - **2026-11-01 · 📘 [面向 7×24 Agent 的渐进式上下文交付](https://loopx-project.github.io/loopx/blog/zh/context-delivery/)** — 受 Compaction 周期约束的结构化差分与按需视图在 213 次模型唤醒中将单层渐进载荷降至原文 `32.5%`，112 次同周期续跑的叠加首读入口降至 `3.0%` 正文 / `5.0%` 含封装，同时保留压缩失配时原子回切完整基线的能力。
 - **2026-10-25 · 🤝 [长程 Agent 研究：欢迎学术与企业合作者](https://loopx-project.github.io/loopx/blog/zh/edgebench-feedback-and-memory/)** — 探索**等预算下的长期效果突破**：围绕 EdgeBench 和真实长程任务，研究反馈、重规划与可复现评测，同时核对效果与完整成本。欢迎学术与企业团队合作。[交流合作](https://github.com/loopx-project/loopx/discussions)。
 - **2026-10-20 · 🚀 [LoopX 2.0](https://github.com/loopx-project/loopx/releases/tag/v2.0.0)** — 共享 TypeScript 控制面与长程研究工作台。[迁移指南](docs/product/releases/v2.0.0.md#中文指南) · [重构历程](https://loopx-project.github.io/loopx/blog/zh/typescript-control-plane-refactor/)。
@@ -195,6 +197,12 @@ LoopX 将这些长程控制状态汇入 Personal Workspace。你可以在一个�
 ```bash
 loopx dashboard
 ```
+
+[Workbench 工作台](apps/workbench/README.md#统一启动命令) 把 Agent 对话、审批和待办放在一起。
+从源码默认安装 CLI 时会一并构建工作台。运行 `loopx workbench start`，打开命令输出的私密登录链接。
+用 `loopx workbench status` 检查服务和 Core 连接。运行 `loopx workbench stop` 会保留历史，
+Core 继续运行。macOS 和 Linux 用户可以用 `loopx workbench start --autostart` 开启登录自启，
+用 `loopx workbench stop --disable-autostart` 取消。
 
 `loopx dashboard` 是受支持的浏览器 / PWA 启动方式。也可从
 [最新 Release](https://github.com/loopx-project/loopx/releases/latest) 下载桌面预览版，
