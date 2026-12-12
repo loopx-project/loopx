@@ -1976,6 +1976,7 @@ def serve_chat(
         background_api.register_chat_background_services(server)
         server.background_services.start()
         server.chat_store.start_background_compaction()
+        _recover_active_ark_ma_sessions_on_startup(server.chat_store, server.runtime_controller)
         server.serve_forever()
     except KeyboardInterrupt:
         print("Stopping LoopX Chat", flush=True)
@@ -1998,3 +1999,24 @@ def serve_chat(
         if prev_sigterm is not None and threading.current_thread() is threading.main_thread():
             signal.signal(signal.SIGTERM, prev_sigterm)
         server.server_close()
+
+
+def _recover_active_ark_ma_sessions_on_startup(
+    store: ChatSessionStore,
+    controller: ChatRuntimeController,
+) -> list[str]:
+    """Reattach in-flight Ark Managed Agent turns immediately after Core restart."""
+    recovered: list[str] = []
+    for _, session in store.iter_session_metadata():
+        if session.get("adapter_kind") != "ark_managed_agent":
+            continue
+        active_turn_id = session.get("active_turn_id")
+        session_id = str(session.get("session_id") or "").strip()
+        if not session_id or not isinstance(active_turn_id, str) or not active_turn_id.strip():
+            continue
+        try:
+            controller.recover_exited_turn(session_id, active_turn_id)
+            recovered.append(session_id)
+        except Exception:  # noqa: BLE001 - startup sweep must stay fail-open per session.
+            continue
+    return recovered

@@ -829,3 +829,45 @@ def test_ark_ma_idle_catchup_executes_requires_action_after_round0_preamble(
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_startup_sweep_reattaches_only_active_ark_ma_sessions(tmp_path: Path) -> None:
+    from loopx.chat_server import _recover_active_ark_ma_sessions_on_startup
+
+    store = ChatSessionStore(tmp_path / "chat")
+    ark_active = store.create_session(
+        goal_id="g1",
+        managed_agent_id="worker-1",
+        managed_workspace_path=str(tmp_path),
+        agent_id=ARK_MA_CHAT_AGENT_ID,
+        executor_endpoint_id=ARK_MA_CHAT_AGENT_ID,
+        adapter_kind=ARK_MA_CHAT_ADAPTER_KIND,
+        upstream_thread_id="sesn-sweep-1",
+        upstream_mode="default",
+        channel_id="agent.worker-1",
+    )
+    turn, _ = store.create_turn(ark_active["session_id"], client_turn_id="c-sweep", message="hi", origin="web")
+    store.update_session(ark_active["session_id"], status="busy", active_turn_id=turn["turn_id"])
+
+    # Idle Ark MA session should not be touched
+    store.create_session(
+        goal_id="g1",
+        managed_agent_id="worker-2",
+        managed_workspace_path=str(tmp_path),
+        agent_id=ARK_MA_CHAT_AGENT_ID,
+        executor_endpoint_id=ARK_MA_CHAT_AGENT_ID,
+        adapter_kind=ARK_MA_CHAT_ADAPTER_KIND,
+        upstream_thread_id="sesn-sweep-2",
+        upstream_mode="default",
+        channel_id="agent.worker-2",
+    )
+
+    called: list[tuple[str, str]] = []
+
+    class _StubController:
+        def recover_exited_turn(self, session_id: str, turn_id: str | None = None) -> None:
+            called.append((session_id, str(turn_id or "")))
+
+    recovered = _recover_active_ark_ma_sessions_on_startup(store, _StubController())  # type: ignore[arg-type]
+    assert recovered == [ark_active["session_id"]]
+    assert called == [(ark_active["session_id"], turn["turn_id"])]
