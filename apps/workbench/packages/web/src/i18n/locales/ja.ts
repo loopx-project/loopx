@@ -4096,6 +4096,7 @@ export const ja: Messages = {
   'loopx.handoff.preparing': '専用の作業ツリーを準備中',
   'loopx.handoff.workspaceError': '作業ツリーを利用できません。リポジトリとブランチを確認してください。',
   'loopx.handoff.admissionError': '継続条件を確認できません',
+  'loopx.handoff.readOnlyWait': '前回のタスクは読み取り専用でした。目標とタスクの書き込み範囲を確認してください。',
   'loopx.handoff.retainedWait': '前回の実行は待機で終了しました。進捗の記録はありません。',
   'loopx.handoff.noWork': '新たに実行できるタスクはありません',
   'loopx.handoff.outdated': '前回の確認結果が古くなっています',

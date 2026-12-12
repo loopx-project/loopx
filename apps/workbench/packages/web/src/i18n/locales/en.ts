@@ -4100,6 +4100,7 @@ export const en: Messages = {
   'loopx.handoff.preparing': 'Preparing a worktree',
   'loopx.handoff.workspaceError': 'Worktree unavailable. Check the repository and local branch.',
   'loopx.handoff.admissionError': 'Continuation check failed',
+  'loopx.handoff.readOnlyWait': 'The last task ran in read-only mode. Check the Goal and task write scopes.',
   'loopx.handoff.retainedWait': 'Last run returned wait. No task progress was recorded.',
   'loopx.handoff.noWork': 'No new eligible Todos',
   'loopx.handoff.outdated': 'Last check is out of date',

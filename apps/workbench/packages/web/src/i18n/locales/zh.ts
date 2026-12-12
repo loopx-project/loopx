@@ -4098,6 +4098,7 @@ export const zh = {
   'loopx.handoff.preparing': '正在准备独立工作树',
   'loopx.handoff.workspaceError': '独立工作树不可用。请检查仓库和本地分支。',
   'loopx.handoff.admissionError': '续跑检查未通过',
+  'loopx.handoff.readOnlyWait': '上次任务以只读模式运行。可检查目标和任务的写入范围。',
   'loopx.handoff.retainedWait': '上轮返回等待，未写回任务进度。',
   'loopx.handoff.noWork': '没有新的可执行待办',
   'loopx.handoff.outdated': '上次检查已过期',
