@@ -42,6 +42,7 @@ from .host_candidate import (
 )
 from .codex_sessions import (
     _select_codex_cli_session_snapshot,
+    _session_path,
     _store_codex_cli_session,
     codex_cli_session_binding,
 )
@@ -388,15 +389,22 @@ def _fail_unconfirmed_oar_compaction(
     resolved_runtime: str,
     rotation_session_id: str,
     session_file: Any,
+    lineage: Mapping[str, str] | None = None,
+    session_scope: str = "todo",
 ) -> None:
     if rotation_session_id:
         _mark_oar_compaction_unconfirmed(runtime_root, resolved_runtime, rotation_session_id)
     if session_file is not None:
         try:
-            target = getattr(session_file, "path", session_file)
-            if isinstance(target, Path):
-                target.unlink(missing_ok=True)
-        except OSError:
+            if isinstance(session_file, NativeSessionFile) and isinstance(lineage, Mapping):
+                _session_path(
+                    runtime_root, lineage, session_scope, session_file=session_file,
+                ).unlink(missing_ok=True)
+            else:
+                target = getattr(session_file, "path", session_file)
+                if isinstance(target, Path):
+                    target.unlink(missing_ok=True)
+        except (OSError, ValueError):
             pass
     raise BuiltInHostError(
         "OAR compaction observed but context epoch could not be persisted or invalidated",
@@ -596,6 +604,8 @@ def run_oar_turn_host(
             resolved_runtime=resolved_runtime,
             rotation_session_id=rotation_session_id,
             session_file=session_file,
+            lineage=lineage,
+            session_scope=session_scope,
         )
 
     if goal_admission is not None:

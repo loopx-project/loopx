@@ -595,12 +595,130 @@ def test_oar_double_invalidation_failure_with_readable_epoch_forces_full_baselin
         with oar_host_mod._UNCONFIRMED_COMPACTION_LOCK:
             oar_host_mod._UNCONFIRMED_COMPACTION_EPOCHS.clear()
 
-    # Turn 4: reopening the exact same OAR session_id MUST deliver a full baseline (never a stale delta).
+    # Turn 4: because unconfirmed compaction revoked the persisted binding, resume MUST fail closed
+    # with session_missing, and a fresh iteration (start_new) delivers a full baseline (never stale delta).
     monkeypatch.setattr(Path, "write_text", orig_write_text)
     req4 = _build_sanitized_request(tmp_path, fixture, project, runtime, registry, tid="oar-df-t4", action="resume")
-    generic_prompt_4 = render_prompt(extract_turn_authority(req4))
+    with pytest.raises(BuiltInHostError, match="session binding is missing") as resume_exc:
+        run_oar_turn_host(
+            req4, runtime_id="codex", runtime_root=runtime, project=project, permission_mode="read_only", oar_client=client
+        )
+    assert resume_exc.value.failure_kind == "session_missing"
+
+    req5 = _build_sanitized_request(tmp_path, fixture, project, runtime, registry, tid="oar-df-t5", action="start_new")
+    generic_prompt_5 = render_prompt(extract_turn_authority(req5))
     run_oar_turn_host(
-        req4, runtime_id="codex", runtime_root=runtime, project=project, permission_mode="read_only", oar_client=client
+        req5, runtime_id="codex", runtime_root=runtime, project=project, permission_mode="read_only", oar_client=client
     )
     assert '"mode":"delta"' not in client.sent_prompts[3]
-    assert len(client.sent_prompts[3].encode("utf-8")) == len(generic_prompt_4.encode("utf-8"))
+    assert len(client.sent_prompts[3].encode("utf-8")) == len(generic_prompt_5.encode("utf-8"))
+
+
+def test_oar_unconfirmed_compaction_revokes_native_session_binding_when_context_store_readonly(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When context-delivery is temporarily read-only (blocking epoch, taint, and cursor writes),
+    revoking the real turn-sessions binding prevents a fresh process from resuming a stale delta."""
+    if os.name != "posix" or not hasattr(os, "getuid"):
+        pytest.skip("private capture context-read requires POSIX")
+    from loopx.control_plane.turn_driver import oar_turn_host as oar_host_mod
+    from loopx.control_plane.turn_driver.codex_sessions import _session_path
+    from loopx.control_plane.turn_driver.host_candidate import extract_turn_authority, render_prompt
+    from loopx.control_plane.turn_driver.host_failure import BuiltInHostError
+    from loopx.control_plane.turn_driver.oar_turn_host import (
+        oar_turn_session_file,
+        run_oar_turn_host,
+    )
+    from loopx.control_plane.quota.turn_envelope import turn_host_lineage
+
+    isolate_sqlite_runtime(tmp_path, monkeypatch)
+    fixture = _fixture_module()
+    project, runtime, _workspace, registry = fixture._write_fixture(tmp_path, turn_count=6)
+    state = project / ".codex/goals" / fixture.GOAL_ID / "ACTIVE_GOAL_STATE.md"
+    summary = parse_active_state_todos(state.read_text(encoding="utf-8"), state_path=state, item_limit=None)
+    initialize_canonical_authority(
+        runtime,
+        fixture.GOAL_ID,
+        build_todo_runtime_shadow_projection(
+            goal_id=fixture.GOAL_ID,
+            handoff_mode="soft_claim",
+            todos=summary["agent_todos"]["items"],
+        ),
+        state_path=state,
+        provider="sqlite",
+    )
+    candidate = {
+        "result_kind": "validated_progress",
+        "classification": "offline_oar_readonly_context_store",
+        "summary": "OAR progress under read-only context-delivery recovery.",
+        "recommended_action": "Continue next work item.",
+        "next_action": "Proceed to next bounded step.",
+        "delivery_batch_scale": "single_surface",
+        "delivery_outcome": "outcome_progress",
+        "path_delta_mode": "unchanged",
+        "vision_unchanged_reason": "Read-only context-delivery recovery verification.",
+        "work_evidence": ["verified"],
+        "validation_evidence": ["checked"],
+    }
+    monkeypatch.setattr(
+        "loopx.control_plane.turn_driver.native_context_profile.private_capture_supported",
+        lambda: True,
+    )
+    session_id = "oar-readonly-ctx-store"
+    client = _OfflineOarClient(native_session_id=session_id, candidate=candidate)
+
+    req1 = _build_sanitized_request(tmp_path, fixture, project, runtime, registry, tid="oar-ro-t1", action="start_new")
+    run_oar_turn_host(
+        req1, runtime_id="codex", runtime_root=runtime, project=project, permission_mode="read_only", oar_client=client
+    )
+    lineage = turn_host_lineage(req1)
+    binding_path = _session_path(runtime, lineage, "todo", session_file=oar_turn_session_file("codex"))
+    assert binding_path.is_file()
+
+    # Turn 2 observes compaction while the entire context-delivery tree rejects writes/unlinks.
+    client.emit_compaction_on_turns.add(2)
+    context_root = (runtime / "context-delivery").resolve()
+    orig_write_text = Path.write_text
+    orig_unlink = Path.unlink
+
+    def _ro_write(self: Path, data: str, *args: Any, **kwargs: Any) -> int:
+        if context_root in self.resolve(strict=False).parents or self.resolve(strict=False) == context_root:
+            raise PermissionError("simulated read-only context-delivery store")
+        return orig_write_text(self, data, *args, **kwargs)
+
+    def _ro_unlink(self: Path, *args: Any, **kwargs: Any) -> None:
+        if context_root in self.resolve(strict=False).parents:
+            raise PermissionError("simulated read-only context-delivery store")
+        return orig_unlink(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "write_text", _ro_write)
+    monkeypatch.setattr(Path, "unlink", _ro_unlink)
+    req2 = _build_sanitized_request(tmp_path, fixture, project, runtime, registry, tid="oar-ro-t2", action="resume")
+    with pytest.raises(BuiltInHostError, match="compaction observed"):
+        run_oar_turn_host(
+            req2, runtime_id="codex", runtime_root=runtime, project=project, permission_mode="read_only", oar_client=client
+        )
+    # The real persisted session binding in turn-sessions/ MUST have been revoked.
+    assert not binding_path.exists()
+
+    # Simulate a brand-new host process (no in-memory taint, context-delivery writable again).
+    monkeypatch.setattr(Path, "write_text", orig_write_text)
+    monkeypatch.setattr(Path, "unlink", orig_unlink)
+    with oar_host_mod._UNCONFIRMED_COMPACTION_LOCK:
+        oar_host_mod._UNCONFIRMED_COMPACTION_EPOCHS.clear()
+
+    # Turn 3 cannot resume the revoked pre-compaction binding and delivers a fresh full baseline.
+    fresh_client = _OfflineOarClient(native_session_id="oar-fresh-after-revoke", candidate=candidate)
+    req3 = _build_sanitized_request(tmp_path, fixture, project, runtime, registry, tid="oar-ro-t3", action="resume")
+    with pytest.raises(BuiltInHostError, match="session binding is missing") as resume_err:
+        run_oar_turn_host(
+            req3, runtime_id="codex", runtime_root=runtime, project=project, permission_mode="read_only", oar_client=fresh_client
+        )
+    assert resume_err.value.failure_kind == "session_missing"
+    req4 = _build_sanitized_request(tmp_path, fixture, project, runtime, registry, tid="oar-ro-t4", action="start_new")
+    generic_prompt_4 = render_prompt(extract_turn_authority(req4))
+    run_oar_turn_host(
+        req4, runtime_id="codex", runtime_root=runtime, project=project, permission_mode="read_only", oar_client=fresh_client
+    )
+    assert '"mode":"delta"' not in fresh_client.sent_prompts[0]
+    assert len(fresh_client.sent_prompts[0].encode("utf-8")) == len(generic_prompt_4.encode("utf-8"))
