@@ -952,6 +952,10 @@ export function createEffectRuntimeHandlers(
       lazyHandler(() => import("./work_items/replan_settlement.ts"), ({projectTodoLifecycleSettlementReentry}) => projectTodoLifecycleSettlementReentry),
     ],
     [
+      "work_item.autonomous_replan_policy.evaluate",
+      lazyHandler(() => import("./work_items/autonomous_replan_policy_rules.ts"), ({evaluateAutonomousReplanPolicy}) => evaluateAutonomousReplanPolicy),
+    ],
+    [
       "work_item.progress_observation.evaluate",
       lazyHandler(() => import("./work_items/progress_observation_policy.ts"), ({evaluateProgressObservationPolicy}) => evaluateProgressObservationPolicy),
     ],

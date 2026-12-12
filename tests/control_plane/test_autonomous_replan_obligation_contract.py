@@ -6,6 +6,8 @@ import ast
 from collections.abc import Iterator, Mapping, Sequence
 import copy
 from functools import lru_cache
+import json
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -15,7 +17,14 @@ from types import MappingProxyType
 
 import pytest
 
+from loopx.control_plane.coordination.authority_source_capture import (
+    build_todo_runtime_shadow_projection,
+)
+from loopx.control_plane.goals.goal_frontier.ack_policy import (
+    autonomous_replan_ack_satisfies_obligation,
+)
 from loopx.control_plane.runtime.public_safety import public_safe_compact_text
+from loopx.control_plane.testing.quota_fixtures import quota_todo_item
 from loopx.control_plane.work_items import (
     autonomous_replan_obligation as head_obligation,
     autonomous_replan_policy as head_policy,
@@ -23,6 +32,10 @@ from loopx.control_plane.work_items import (
 from loopx.control_plane.work_items.autonomous_replan_obligation import Payload, PayloadView
 from loopx.control_plane.work_items.external_progress_review import (
     EXTERNAL_PROGRESS_REVIEW_TRIGGER_KIND,
+)
+from tests.control_plane.canonical_authority_fixture import (
+    advance_canonical_fixture_authority,
+    initialize_canonical_authority,
 )
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -34,16 +47,9 @@ _POLICY_PATH = (
 )
 
 
-@lru_cache(maxsize=1)
-def _baseline_obligation() -> types.ModuleType:
+def _git_show_origin_main(rel_path: str) -> str:
     completed = subprocess.run(
-        [
-            "git",
-            "-C",
-            str(_REPO_ROOT),
-            "show",
-            "origin/main:loopx/control_plane/work_items/autonomous_replan_obligation.py",
-        ],
+        ["git", "-C", str(_REPO_ROOT), "show", f"origin/main:{rel_path}"],
         capture_output=True,
         text=True,
         encoding="utf-8",
@@ -51,18 +57,61 @@ def _baseline_obligation() -> types.ModuleType:
     )
     if completed.returncode != 0:
         pytest.skip(f"origin/main unavailable for paired check: {completed.stderr.strip()}")
-    module = types.ModuleType("_baseline_origin_main_autonomous_replan_obligation")
+    return completed.stdout
+
+
+@lru_cache(maxsize=1)
+def _baseline_policy() -> types.ModuleType:
+    source = _git_show_origin_main("loopx/control_plane/work_items/autonomous_replan_policy.py")
+    module = types.ModuleType("_baseline_origin_main_autonomous_replan_policy")
     module.__package__ = "loopx.control_plane.work_items"
-    module.__file__ = str(_OBLIGATION_PATH)
+    module.__file__ = str(_POLICY_PATH)
     sys.modules[module.__name__] = module
     exec(
         compile(
-            completed.stdout,
-            "origin/main:loopx/control_plane/work_items/autonomous_replan_obligation.py",
+            source,
+            "origin/main:loopx/control_plane/work_items/autonomous_replan_policy.py",
             "exec",
         ),
         module.__dict__,
     )
+    return module
+
+
+@lru_cache(maxsize=1)
+def _baseline_obligation() -> types.ModuleType:
+    import loopx.control_plane.work_items as work_items_pkg
+
+    source = _git_show_origin_main("loopx/control_plane/work_items/autonomous_replan_obligation.py")
+    baseline_policy = _baseline_policy()
+    policy_module_name = "loopx.control_plane.work_items.autonomous_replan_policy"
+    prev_sys_module = sys.modules.get(policy_module_name)
+    prev_pkg_attr = getattr(work_items_pkg, "autonomous_replan_policy", None)
+
+    module = types.ModuleType("_baseline_origin_main_autonomous_replan_obligation")
+    module.__package__ = "loopx.control_plane.work_items"
+    module.__file__ = str(_OBLIGATION_PATH)
+    sys.modules[module.__name__] = module
+    # Bind the baseline policy during baseline obligation exec so relative imports
+    # do not resolve against the candidate HEAD policy module in the worktree.
+    sys.modules[policy_module_name] = baseline_policy
+    setattr(work_items_pkg, "autonomous_replan_policy", baseline_policy)
+    try:
+        exec(
+            compile(
+                source,
+                "origin/main:loopx/control_plane/work_items/autonomous_replan_obligation.py",
+                "exec",
+            ),
+            module.__dict__,
+        )
+    finally:
+        if prev_sys_module is None:
+            sys.modules.pop(policy_module_name, None)
+        else:
+            sys.modules[policy_module_name] = prev_sys_module
+        if prev_pkg_attr is not None:
+            setattr(work_items_pkg, "autonomous_replan_policy", prev_pkg_attr)
     return module
 
 
@@ -232,7 +281,11 @@ def test_immutable_mappings_and_single_pass_scans(monkeypatch: pytest.MonkeyPatc
 
 
 def test_paired_origin_main_vs_head_equivalence(monkeypatch: pytest.MonkeyPatch) -> None:
+    base_policy = _baseline_policy()
     base = _baseline_obligation()
+    assert base.ensure_replan_novelty_policy is base_policy.ensure_replan_novelty_policy
+    assert base_policy.ensure_replan_novelty_policy is not head_policy.ensure_replan_novelty_policy
+    assert base.ensure_replan_novelty_policy is not head_obligation.ensure_replan_novelty_policy
     assert base.build_replan_novelty_policy() == head_obligation.build_replan_novelty_policy()
 
     for action in ("", "Inspect slice", "Use host-projected coverage ledger now"):
@@ -279,9 +332,26 @@ def test_paired_origin_main_vs_head_equivalence(monkeypatch: pytest.MonkeyPatch)
             ],
         },
     ]
+    for target in ("monitor-ascii-target", "监控目标-中文", "target-\x7f-del", "\x7f"):
+        obligations.append(
+            {
+                "schema_version": "autonomous_replan_obligation_v0",
+                "agent_id": "agent-1",
+                "frontier_identity": target,
+                "triggers": [
+                    {
+                        "kind": "monitor_no_change_streak",
+                        "monitor_target_id": target,
+                    }
+                ],
+            }
+        )
     for raw in obligations:
         raw_copy = copy.deepcopy(raw)
-        assert base.ensure_replan_novelty_policy(copy.deepcopy(raw)) == head_obligation.ensure_replan_novelty_policy(raw)
+        base_res = base_policy.ensure_replan_novelty_policy(copy.deepcopy(raw))
+        head_res = head_obligation.ensure_replan_novelty_policy(raw)
+        assert base_res == head_res
+        assert base.ensure_replan_novelty_policy(copy.deepcopy(raw)) == head_res
         assert raw == raw_copy
 
     # Paired run_history helpers.
@@ -502,3 +572,184 @@ def test_paired_from_runs_and_malformed_inputs(monkeypatch: pytest.MonkeyPatch) 
             {"resolution_mode": "todo_lifecycle_settlement", "triggers": []},
             goal_id="g1", lifecycle_actor_args="", scoped_cli_args="",
         )
+
+
+@pytest.mark.parametrize(
+    "target_key",
+    ["monitor-ascii-target", "监控目标-中文", "target-\x7f-del"],
+)
+def test_file_store_cli_target_key_and_ack_acceptance_parity(
+    tmp_path: Path, target_key: str
+) -> None:
+    base_policy = _baseline_policy()
+    project = tmp_path / "project"
+    runtime = tmp_path / "runtime"
+    project.mkdir()
+    state = project / "ACTIVE_GOAL_STATE.md"
+    state.write_text(
+        "---\nstatus: active\n---\n\n# Synthetic Goal\n\n"
+        "## Objective\nVerify monitor target obligation parity.\n\n"
+        "## Agent Todo\n\n## User Todo / Owner Review Reading Queue\n",
+        encoding="utf-8",
+    )
+    (runtime / "goals" / "goal-parity" / "runs").mkdir(parents=True)
+    (runtime / "goals" / "goal-parity" / "runs" / "index.jsonl").write_text("", encoding="utf-8")
+    registry = tmp_path / "registry.json"
+    registry.write_text(
+        json.dumps(
+            {
+                "common_runtime_root": str(runtime),
+                "goals": [
+                    {
+                        "id": "goal-parity",
+                        "status": "active",
+                        "repo": str(project),
+                        "state_file": state.name,
+                        "domain": "synthetic-replan",
+                        "adapter": {
+                            "kind": "fixture_connected_delivery_v0",
+                            "status": "connected-delivery",
+                        },
+                        "quota": {"compute": 1.0, "window_hours": 24},
+                        "coordination": {
+                            "agent_model": "peer_v1",
+                            "registered_agents": ["agent-a"],
+                        },
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    initialize_canonical_authority(
+        runtime,
+        "goal-parity",
+        build_todo_runtime_shadow_projection(
+            goal_id="goal-parity", todos=[], handoff_mode="soft_claim", leases=[]
+        ),
+        state_path=state,
+        provider="file",
+    )
+
+    def run_cli(*args: str) -> dict[str, object]:
+        env = dict(os.environ)
+        existing = [entry for entry in env.get("PYTHONPATH", "").split(os.pathsep) if entry]
+        root_str = str(_REPO_ROOT)
+        env["PYTHONPATH"] = os.pathsep.join(
+            [root_str, *(entry for entry in existing if entry != root_str)]
+        )
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "loopx.cli",
+                "--registry",
+                str(registry),
+                "--runtime-root",
+                str(runtime),
+                "--format",
+                "json",
+                *args,
+            ],
+            cwd=_REPO_ROOT,
+            env=env,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=60,
+            check=False,
+        )
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+        payload = json.loads(proc.stdout)
+        assert isinstance(payload, dict)
+        return payload
+
+    added = run_cli(
+        "todo",
+        "add",
+        "--goal-id",
+        "goal-parity",
+        "--role",
+        "agent",
+        "--claimed-by",
+        "agent-a",
+        "--text",
+        "Watch monitor target",
+        "--task-class",
+        "continuous_monitor",
+        "--action-kind",
+        "monitor",
+        "--target-key",
+        target_key,
+        "--cadence",
+        "30m",
+        "--next-due-at",
+        "2099-01-01T00:00:00Z",
+        "--expires-at",
+        "2099-01-02T00:00:00Z",
+    )
+    todo_id = str(added["todo_id"])
+    listed = run_cli("todo", "list", "--goal-id", "goal-parity", "--todo-id", todo_id)
+    listed_todo = listed["todo"]
+    assert isinstance(listed_todo, dict)
+    assert listed_todo["target_key"] == target_key
+
+    # Advance the same FileAuthorityStore via CAS to streak=5 and verify quota should-run + ACK acceptance.
+    streak_todo = quota_todo_item(
+        todo_id=todo_id,
+        title="Watch monitor target",
+        archive_state="active",
+        task_class="continuous_monitor",
+        claimed_by="agent-a",
+        action_kind="monitor",
+        target_key=str(listed_todo["target_key"]),
+        cadence="30m",
+        consecutive_no_change="5",
+        next_due_at="2099-01-01T00:00:00Z",
+        expires_at="2099-01-02T00:00:00Z",
+    )
+    advance_canonical_fixture_authority(
+        runtime,
+        "goal-parity",
+        build_todo_runtime_shadow_projection(
+            goal_id="goal-parity", todos=[streak_todo], handoff_mode="soft_claim", leases=[]
+        ),
+        operation_id="advance-monitor-streak",
+    )
+    guard = run_cli(
+        "quota",
+        "should-run",
+        "--goal-id",
+        "goal-parity",
+        "--agent-id",
+        "agent-a",
+        "--runtime-profile",
+        "generic_cli",
+        "--turn-instance-id",
+        "turn-parity",
+        "--context-delivery",
+        "off",
+    )
+    head_obl = guard["autonomous_replan_obligation"]
+    assert isinstance(head_obl, dict)
+    base_obl = base_policy.ensure_replan_novelty_policy(copy.deepcopy(head_obl))
+    assert head_obl["obligation_id"] == base_obl["obligation_id"]
+
+    prior_baseline_ack = {
+        "recorded": True,
+        "generated_at": "2026-12-11T00:00:00Z",
+        "semantic_delta": {
+            "schema_version": "replan_semantic_delta_v0",
+            "accepted": True,
+            "obligation_id": base_obl["obligation_id"],
+            "outcomes": ["new_concrete_blocker"],
+        },
+    }
+    assert (
+        autonomous_replan_ack_satisfies_obligation(
+            prior_baseline_ack,
+            replan_obligation=head_obl,
+            acceptance_gaps=[],
+        )
+        is True
+    )
