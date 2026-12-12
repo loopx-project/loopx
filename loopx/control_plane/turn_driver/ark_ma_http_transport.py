@@ -1034,6 +1034,7 @@ class ArkMaHttpClient:
         tool_use_by_id: dict[str, dict[str, Any]] = {}
         submitted_tool_use_ids: set[str] = set()
         tool_rounds = 0
+        round_start_idx = 0
         anchor_seen = False
         terminal_seen = False
         poll_step = max(0.05, self.poll_interval_seconds)
@@ -1107,6 +1108,7 @@ class ArkMaHttpClient:
                     anchor_seen = False
                     if on_anchor is not None:
                         on_anchor(new_anchor)
+                round_start_idx = len(collected)
                 tool_rounds += 1
                 terminal_seen = False
                 continue
@@ -1124,9 +1126,9 @@ class ArkMaHttpClient:
                     raise_if_idle_stalled(exc)
                 raise
             status = str(session_state.get("status") or "").strip().lower()
-            if status == "idle" and any(
+            if status == "idle" and anchor_seen and any(
                 str(ev.get("type") or "").strip() in {"agent.message", "assistant.message", "session.error"}
-                for ev in collected
+                for ev in collected[round_start_idx:]
             ):
                 remaining()
                 return collected

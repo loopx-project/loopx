@@ -639,3 +639,97 @@ def test_ark_ma_reattach_fail_closed_without_anchor_and_skips_already_submitted_
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_ark_ma_preamble_before_tool_round_does_not_cause_premature_idle_exit(
+    tmp_path: Path,
+) -> None:
+    """Regression: a preamble agent.message in round 1 must not trigger early exit when
+    GET /sessions reports idle before round 2's final agent.message arrives."""
+    work_dir = tmp_path / "workspace"
+    work_dir.mkdir()
+    (work_dir / "data.txt").write_text("ok-value\n", encoding="utf-8")
+
+    post_tr_polls = {"count": 0}
+    events_store: list[dict[str, Any]] = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+            return
+
+        def _send(self, code: int, payload: dict[str, Any]) -> None:
+            body = json.dumps(payload).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self) -> None:  # noqa: N802
+            path = self.path.split("?", 1)[0]
+            if path.endswith("/events"):
+                if any(ev.get("type") == "user.tool_result" for ev in events_store):
+                    post_tr_polls["count"] += 1
+                    # Delay final answer until the 3rd poll after user.tool_result while session reports idle!
+                    if post_tr_polls["count"] == 3:
+                        events_store.append({
+                            "id": "evt-final-msg",
+                            "type": "agent.message",
+                            "content": [{"type": "text", "text": "FINAL_VERIFIED_ANSWER"}],
+                        })
+                        events_store.append({
+                            "id": "evt-final-idle",
+                            "type": "session.status_idle",
+                            "stop_reason": {"type": "end_turn"},
+                        })
+                self._send(200, {"data": list(events_store), "has_more": False})
+                return
+            self._send(200, {"id": "sesn-preamble", "status": "idle"})
+
+        def do_POST(self) -> None:  # noqa: N802
+            length = int(self.headers.get("Content-Length") or "0")
+            body = json.loads(self.rfile.read(length).decode("utf-8")) if length else {}
+            ev = (body.get("events") or [{}])[0]
+            if ev.get("type") == "user.message":
+                events_store.extend([
+                    {"id": "evt-u-1", "type": "user.message", "content": ev.get("content")},
+                    {"id": "evt-preamble-1", "type": "agent.message", "content": [{"type": "text", "text": "Reading file..."}]},
+                    {"id": "evt-tu-1", "type": "agent.tool_use", "name": "read", "input": {"path": "data.txt"}},
+                    {
+                        "id": "evt-ra-1",
+                        "type": "session.status_idle",
+                        "stop_reason": {"type": "requires_action", "event_ids": ["evt-tu-1"]},
+                    },
+                ])
+                self._send(200, {"data": [{"id": "evt-u-1"}]})
+                return
+            if ev.get("type") == "user.tool_result":
+                events_store.append({"id": "evt-tr-1", **ev})
+                self._send(200, {"data": [{"id": "evt-tr-1"}]})
+                return
+            self._send(200, {"data": []})
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    port = server.server_address[1]
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        client = ArkMaHttpClient(
+            base_url=f"http://127.0.0.1:{port}/api/v3",
+            api_key_env="ARK_API_KEY",
+            poll_interval_seconds=0.05,
+            environ={"ARK_API_KEY": "test-key"},
+        )
+        adapter = ArkMaChatAdapter.start(
+            work_dir=work_dir,
+            resume_thread_id="sesn-preamble",
+            ark_agent_id="agent-preamble-test",
+            client=client,
+            self_hosted_tools=True,
+            environ={"ARK_API_KEY": "test-key"},
+        )
+        resp = adapter.start_turn("inspect data", event_sink=None)
+        assert "FINAL_VERIFIED_ANSWER" in resp["message"]
+        assert post_tr_polls["count"] >= 3
+    finally:
+        server.shutdown()
+        server.server_close()
