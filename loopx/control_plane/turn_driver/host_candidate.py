@@ -112,11 +112,61 @@ def _assemble_loopx_turn_host_request(plan: Mapping[str, Any]) -> dict[str, Any]
         request["goal_ref"] = dict(goal_ref)
     request.update(project_turn_context(plan))
     request.update(subagent.subagent_host_request_projection(plan))
+    launch_bound = plan.get("spend_launch_bound")
+    if launch_bound is not None:
+        request["spend_launch_bound"] = _checked_spend_launch_bound(launch_bound)
     from ...extensions.codex_native_child import configured_native_child_limit
 
     if configured_native_child_limit(request) is not None:
         request["turn_instance_id"] = transaction.get("turn_instance_id") or turn_key
     return request
+
+
+SPEND_LAUNCH_BOUND_UNITS = {"tokens", "usd"}
+
+
+def spend_launch_bound_readback_errors(
+    plan: Mapping[str, Any], result: Mapping[str, Any],
+) -> list[str]:
+    """Reject a Host result that does not echo the bound this launch applied."""
+    launch_bound = plan.get("spend_launch_bound")
+    if not isinstance(launch_bound, Mapping):
+        return []
+    expected = launch_bound.get("readback_id")
+    echo = result.get("spend_launch_bound_readback")
+    if isinstance(echo, str) and isinstance(expected, str) and expected and echo == expected:
+        return []
+    return ["host result does not read back the applied spend_launch_bound"]
+
+
+def _checked_spend_launch_bound(value: Any) -> dict[str, Any]:
+    """Copy the launcher's executable bound onto the exact Host request.
+
+    Only a mapping with a known unit, a positive amount and non-empty
+    provenance/readback ids travels; a malformed plan fails closed instead of
+    sending the Host a budget it cannot honour.
+    """
+    if not isinstance(value, Mapping):
+        raise ValueError("LoopX Turn plan has an invalid spend_launch_bound")
+    unit = value.get("unit")
+    amount = value.get("amount")
+    source = value.get("source")
+    readback_id = value.get("readback_id")
+    if unit not in SPEND_LAUNCH_BOUND_UNITS:
+        raise ValueError("LoopX Turn spend_launch_bound has an unknown unit")
+    if isinstance(amount, bool) or not isinstance(amount, (int, float)) or amount <= 0:
+        raise ValueError("LoopX Turn spend_launch_bound amount must be positive")
+    if unit == "tokens" and float(amount) != int(amount):
+        raise ValueError("LoopX Turn spend_launch_bound tokens must be whole")
+    for name, item in (("source", source), ("readback_id", readback_id)):
+        if not isinstance(item, str) or not item.strip():
+            raise ValueError(f"LoopX Turn spend_launch_bound {name} is missing")
+    return {
+        "unit": unit,
+        "amount": int(amount) if unit == "tokens" else float(amount),
+        "source": source,
+        "readback_id": readback_id,
+    }
 
 
 def _complete_loopx_turn_host_request(request: dict[str, Any]) -> dict[str, Any]:

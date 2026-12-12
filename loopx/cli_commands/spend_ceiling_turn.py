@@ -44,27 +44,63 @@ def host_started_from_payload(payload: Mapping[str, Any]) -> bool:
     return effects.get("host_invoked") is not False
 
 
-def launch_bound_from_args(args: Any) -> dict[str, Any] | None:
-    """Decode an operator-declared, provider-enforced launch bound, if any."""
-    amount = getattr(args, "spend_launch_bound_amount", None)
+HOST_LAUNCH_BOUND_SOURCE = "host-adapter:generic-cli"
+
+
+def estimate_from_args(args: Any) -> dict[str, Any] | None:
+    """Decode an operator spend estimate, which is advisory only.
+
+    A configured number is not an executable bound (RFC section 1, decision 2).
+    It therefore never satisfies a hard rule; soft mode may keep using it as
+    the advisory figure it always was.
+    """
+    amount = getattr(args, "spend_estimate_amount", None)
     if amount is None:
         return None
-    unit = getattr(args, "spend_launch_bound_unit", None)
-    source = getattr(args, "spend_launch_bound_source", None)
-    readback_id = getattr(args, "spend_launch_bound_readback_id", None)
-    if not unit or not source or not readback_id:
-        raise ValueError(
-            "--spend-launch-bound-amount requires -unit, -source and -readback-id"
-        )
+    unit = getattr(args, "spend_estimate_unit", None)
+    if not unit:
+        raise ValueError("--spend-estimate-amount requires --spend-estimate-unit")
     if amount <= 0:
-        raise ValueError("--spend-launch-bound-amount must be positive")
+        raise ValueError("--spend-estimate-amount must be positive")
     if unit == "tokens" and float(amount) != int(amount):
-        raise ValueError("a token launch bound must be a whole number of tokens")
+        raise ValueError("a token spend estimate must be a whole number of tokens")
     return {
         "unit": unit,
         "amount": int(amount) if unit == "tokens" else float(amount),
-        "source": source,
-        "readback_id": readback_id,
+        "source": "operator_estimate",
+        # Typed fact the quota owner uses to keep an estimate out of hard
+        # admission and out of the bounded hold on soft admission.
+        "advisory": True,
+    }
+
+
+def host_launch_bound_from_args(args: Any, turn_instance_id: str) -> dict[str, Any] | None:
+    """Derive the executable bound the selected host launcher will apply.
+
+    The bound belongs to the launch, not to the quota gate: the generic CLI
+    launcher writes it into this Turn's host request and requires the adapter
+    to read it back before the result is accepted. Hosts that cannot apply a
+    per-Turn cap provide nothing, so a hard rule keeps refusing them until one
+    exists. A readback id is derived from the Turn instance id here, never
+    supplied by the operator.
+    """
+    amount = getattr(args, "host_hard_token_budget", None)
+    if amount is None:
+        return None
+    host = str(getattr(args, "host", "") or "")
+    if host != "generic-cli":
+        raise ValueError(
+            "--host-hard-token-budget is only executable through --host generic-cli"
+        )
+    if amount <= 0 or float(amount) != int(amount):
+        raise ValueError("--host-hard-token-budget must be a positive whole number of tokens")
+    if not str(turn_instance_id or "").strip():
+        raise ValueError("a host launch bound requires a Turn instance id")
+    return {
+        "unit": "tokens",
+        "amount": int(amount),
+        "source": HOST_LAUNCH_BOUND_SOURCE,
+        "readback_id": f"host-spend-bound:{turn_instance_id}",
     }
 
 
@@ -75,6 +111,7 @@ def admit_turn_spend(
     agent_id: str | None,
     turn_instance_id: str,
     launch_bound: Mapping[str, Any] | None = None,
+    advisory_estimate: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Hold one managed Turn against every applicable ceiling rule.
 
@@ -94,6 +131,18 @@ def admit_turn_spend(
         if isinstance(rule, Mapping)
     ]
     tracked = _pending_settlement_runs(readback)
+    # The launcher's executable bound wins. With none, the request still
+    # carries the operator estimate as a typed advisory fact so the quota
+    # owner, not this caller, decides that hard admission needs a real bound.
+    if launch_bound is not None:
+        effective_bound = dict(launch_bound)
+    elif advisory_estimate is not None:
+        # This path only accepts an advisory estimate, so mark it as one even
+        # when the caller passed the figure without the typed fact.
+        effective_bound = dict(advisory_estimate)
+        effective_bound["advisory"] = True
+    else:
+        effective_bound = None
     if rules:
         observations, visible = _observe_admission(
             runtime_root, goal_id, rules, tracked
@@ -117,8 +166,8 @@ def admit_turn_spend(
         )
     if visible:
         payload["visible_run_usage"] = visible
-    if launch_bound is not None:
-        payload["launch_bound"] = dict(launch_bound)
+    if effective_bound is not None:
+        payload["launch_bound"] = effective_bound
     result = effect_runtime_result(
         "quota.spend_ceiling.manage", payload, retry_safe=True
     )

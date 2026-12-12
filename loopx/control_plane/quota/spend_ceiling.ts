@@ -465,6 +465,8 @@ export type SpendLaunchBound = {
   amount: number;
   source: string;
   readback_id: string;
+  /** An operator-declared estimate, not an applied executable bound. */
+  advisory: boolean;
 };
 
 export type SpendDecision = {
@@ -538,8 +540,13 @@ function evaluateRule(rule: Rule, observation: SpendObservation | null,
     return {...base, decision: "deny", reason_code: "spend_ceiling_exceeded",
       headroom_before: 0};
   }
-  if (rule.mode === "soft") return base;
-  if (!launchBound || launchBound.unit !== rule.unit) {
+  if (rule.mode === "soft") {
+    // The estimate stays advisory: soft ceilings stop the next launch but
+    // cannot stop the current one, so the estimate is reported without
+    // becoming a bounded hold.
+    return {...base, launch_bound: launchBound?.advisory ? launchBound.amount : null};
+  }
+  if (!launchBound || launchBound.advisory || launchBound.unit !== rule.unit) {
     return {...base, decision: "deny", reason_code: "spend_launch_bound_unavailable"};
   }
   if (observation.observed + held + launchBound.amount > rule.amount) {
@@ -639,11 +646,26 @@ function launchBound(value: unknown): SpendLaunchBound | null {
   const p = requireJsonObject(value, "launch bound");
   const u = unit(p.unit);
   const amount = positiveAmount(p.amount, u);
+  if (p.advisory != null && typeof p.advisory !== "boolean") {
+    fail("launch bound advisory must be a boolean");
+  }
+  const advisory = p.advisory === true;
+  // An executable bound must name the readback that proves the Host applied
+  // it. An advisory estimate was never applied, so it carries no readback.
+  let readbackId: string;
+  if (p.readback_id == null || (advisory && p.readback_id === "")) {
+    // `text` intentionally rejects an empty id; only an advisory estimate is
+    // allowed to carry no readback, while an executable bound must fail closed.
+    readbackId = advisory ? "" : text(p.readback_id, "launch bound readback_id");
+  } else {
+    readbackId = text(p.readback_id, "launch bound readback_id");
+  }
   return {
     unit: u,
     amount,
     source: text(p.source, "launch bound source"),
-    readback_id: text(p.readback_id, "launch bound readback_id"),
+    readback_id: readbackId,
+    advisory,
   };
 }
 
@@ -770,10 +792,11 @@ export async function manageSpendCeiling(p: JsonObject): Promise<JsonObject> {
       // Hold the bound against the unit it was measured in; a soft admission
       // reserves a placeholder with nothing to breach.
       const heldUnit = bound ? bound.unit : rules[0].unit;
+      const bounded = bound !== null && !bound.advisory;
       const reservation: Reservation = {
         request_id: requestId as string, goal_id: goal, agent_id: s.agent_id,
-        unit: heldUnit, amount: bound ? bound.amount : 0,
-        bounded: bound !== null, state: "reserved",
+        unit: heldUnit, amount: bounded ? bound.amount : 0,
+        bounded, state: "reserved",
         created_at: new Date().toISOString(), terminal_evidence: null, actual: null,
         run_id: null, usage_visible: false,
         decision,

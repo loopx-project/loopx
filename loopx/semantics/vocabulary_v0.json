@@ -1297,7 +1297,7 @@
     "meaning": "Same-basename .py/.ts module pairs under the control plane plus a net non-generated Python line-growth ceiling across loopx/control_plane/**/*.py (including __init__.py, excluding verified generated outputs). This ceiling caps additive Python growth; reducing the same-basename twin count still requires independent retirement evidence because equal-size basename renames preserve the total line count.",
     "root": "loopx/control_plane",
     "module_budget": 35,
-    "non_generated_python_line_budget": 187543
+    "non_generated_python_line_budget": 187847
   },
   "inventory_ratchets": {
     "meaning": "Counts read from the generated inventory. A same-runtime fork is one constant name with one value defined in two or more modules of the same runtime; a conflicting value is one name with different values. Both the number of affected names and the number of definitions are budgets, so a third spelling of an already-conflicting name is still a regression.",

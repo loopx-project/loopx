@@ -24,9 +24,10 @@
 1. 一个策略 owner（quota）保存上限；一个测量 owner（run history 上的 usage 读模型）
    提供已观测花费。准入在它本来就会持有的锁内同时读取两者与 slot 账。
 2. 只有当本次启动携带**同一计量单位、可执行的本次启动上界**时，上限才能被称作"硬上限"：
-   例如 provider 强制的 token 预算，或启动方实际施加并可读回的等价宿主约束。一个配置数字
-   不是上界。硬上限下缺少可执行上界的启动以 `spend_launch_bound_unavailable` 拒绝；该
-   scope 也可以显式声明为软模式——软模式只叫停下一次启动，不能叫停正在进行的那次。
+   例如 provider 强制的 token 预算，或启动方实际施加并可读回的等价宿主约束。上界属于本次
+   Turn 的 Host 启动者：启动方把它写进该 Turn 的 Host 请求，Host 结果必须回显 LoopX 为该
+   Turn 派生的 readback id，否则结果被拒绝。操作员估算不是上界：软模式仅把它当作提示数字；
+   硬上限下没有启动方的可执行上界就不准入，以 `spend_launch_bound_unavailable` 拒绝。
 3. 未测量或损坏的花费不等于零。配置上限后，若已观测花费无法证明，准入以
    `spend_measurement_unreadable` 拒绝（token 历史仅部分覆盖时为
    `spend_measurement_incomplete`）。只有软模式 scope 可以记录
@@ -219,7 +220,7 @@ usage 读模型位置不变。准入是"一个纯函数加一次持久写"，因
 | CONCURRENCY | 预留阻止并发超用 | 对同一剩余边界并发两次准入 | 恰有一次准入，另一次拒绝或重放 | 单宿主 |
 | UNREADABLE | 未知测量失败关闭 | 窗口内存在损坏的 `run_usage_v0` 行 | `deny`，原因 `spend_measurement_unreadable`；除决策记录外不写状态 | 不覆盖 provider 侧丢失 |
 | HARD-WARNING | 硬模式忽略告警放行 | 硬模式 scope 配置 `admit_with_warning`，历史不可读且启动上界有效 | `deny`，原因为 `spend_measurement_unreadable`；token 历史仅部分覆盖时为 `spend_measurement_incomplete` | 使用合成 usage 行 |
-| HARD-BOUND | 硬模式要求可执行上界 | 硬模式 scope，启动方只给出配置估算 | `deny`，原因 `spend_launch_bound_unavailable`；同一数字在软模式只作提示 | 使用桩启动方 |
+| HARD-BOUND | 硬模式要求可执行上界 | 先：硬模式 scope 下启动方只给出操作员估算；再：硬模式 scope 下 Host 启动者施加每 Turn 上界但不回显 readback id | 只有估算时 `deny`，原因 `spend_launch_bound_unavailable`，Host 不启动；已施加的上界只有在确切 Host 请求携带它、且 Host 结果回显时才被准入，缺失或不同则结果校验失败、预留保留；同一估算在软模式只作提示 | 在 File 与 SQLite 上使用合成启动方与 Host |
 | BREACH | 超界可被发现 | 以 60 token 上界准入，结算 75 token 用量 | 记录 `spend_reservation_breach`；按 75 重算余量；宿主 profile 的硬 token 资格失效 | 合成 usage 行 |
 | IN-FLIGHT | 在途预留跨越窗口滚动 | 100 中预留 60，滚动窗口后再请求一次启动 | 第二次启动被拒绝；预留仍占用余量 | 时钟可信 |
 | ROLLBACK | 回滚保留在途余量 | 100 中预留 60，窗口滚动后停用并再次启用，再请求 60 | 第二次启动仍被拒绝，直到终态证据释放第一笔预留 | 信任时钟与策略 revision |

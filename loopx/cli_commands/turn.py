@@ -874,16 +874,26 @@ def _handle_turn_command_scoped(
                     or transaction.get("turn_key")
                     or ""
                 )
-                from .spend_ceiling_turn import admit_turn_spend, launch_bound_from_args
+                from .spend_ceiling_turn import (
+                    admit_turn_spend,
+                    estimate_from_args,
+                    host_launch_bound_from_args,
+                )
 
                 try:
+                    launch_bound = host_launch_bound_from_args(args, spend_turn_instance_id)
                     spend_admission = admit_turn_spend(
                         runtime_root=runtime_root,
                         goal_id=args.goal_id,
                         agent_id=args.agent_id,
                         turn_instance_id=spend_turn_instance_id,
-                        launch_bound=launch_bound_from_args(args),
+                        launch_bound=launch_bound,
+                        advisory_estimate=estimate_from_args(args),
                     )
+                    if launch_bound is not None:
+                        # The Host launcher reads this exact bound back from the
+                        # request it sends; admission holds against the same one.
+                        payload["spend_launch_bound"] = dict(launch_bound)
                 except (OSError, ValueError, RuntimeError) as exc:
                     payload.update(
                         mode="run_once", status="spend_ceiling_unavailable",

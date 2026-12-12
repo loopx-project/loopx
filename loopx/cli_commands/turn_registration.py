@@ -235,26 +235,31 @@ def register_turn_commands(
         ),
     )
     run_once.add_argument(
-        "--spend-launch-bound-amount",
+        "--spend-estimate-amount",
         type=float,
         default=None,
-        help="Provider-enforced upper bound for this launch, in the rule's unit.",
+        help=(
+            "Operator spend estimate, in the rule's unit. Advisory only: soft "
+            "mode keeps using it as a hint, and it never satisfies a hard "
+            "ceiling, which needs the Host launcher's executable bound."
+        ),
     )
     run_once.add_argument(
-        "--spend-launch-bound-unit",
+        "--spend-estimate-unit",
         choices=["tokens", "usd"],
         default=None,
-        help="Unit of --spend-launch-bound-amount.",
+        help="Unit of --spend-estimate-amount.",
     )
-    run_once.add_argument(
-        "--spend-launch-bound-source",
+    adapters.add_argument(
+        "--host-hard-token-budget",
+        type=int,
         default=None,
-        help="Who enforces the bound, for example a host profile or provider.",
-    )
-    run_once.add_argument(
-        "--spend-launch-bound-readback-id",
-        default=None,
-        help="Stable id of the readback that proves the bound.",
+        help=(
+            "Per-Turn token cap the chosen generic-cli adapter must enforce. "
+            "LoopX writes it into this Turn's host request and requires the "
+            "adapter to read it back before the result is accepted. Only "
+            "--host generic-cli exposes this bound today."
+        ),
     )
     adapters.add_argument(
         "--host-command-json",
