@@ -11,7 +11,7 @@ import { corePermission, exceedsGoalPermission, goalDispatchUnavailable, isLoopx
 import { imagePathNote } from '../../attachments.js';
 import { goalContextBlock } from './context.js';
 import { applyProposal, boundedVisibleText, CoreError, coreJson, goalLocale, grantedWorkspaces, loadProposal, previewGoalCreate, registeredGoalRoot, workspaceRef, type GoalDraft } from './core.js';
-import { AttachedSessions, nativeHost } from './attached-sessions.js';
+import { AttachedSessions, handoffHost, nativeHost } from './attached-sessions.js';
 import { AgentHandoff } from './agent-handoff.js';
 import { coreUrl } from './proxy.js';
 import { cliFromEnv, ControllerProfileContextConflict, GoalStateCache, GoalStatusUnavailable, previewControllerProfile, readControllerLaunch, readControllerTurn, readGoalState, startControllerRole, submitControllerInput, type ControllerProfileInput, type ControllerTurnSubject, type GoalState, type LoopxCli } from './status.js';
@@ -148,12 +148,16 @@ export class LoopxService implements LoopxHooks {
 
   binding(threadId: string, sessionId?: string | null): LoopxBinding | null {
     const binding = this.bindings.get(threadId);
-    if (!binding || !nativeHost(binding)) return binding;
+    const host = binding && handoffHost(binding);
+    if (!binding || !host) return binding;
     const row = sessionId && this.attachments?.get(sessionId);
     const listed = row && row.goalId === binding.goalId && row.hostSurface === binding.source && row.agentId;
-    return { ...binding, nativeHistory: true,
+    // Pi's Core key is derived from the session file, not the UUID shown here.
+    // Preview resolves that key through the adapter and checks the live Core binding.
+    const candidate = host === 'pi' ? !!sessionId : !this.attachments || !sessionId || listed;
+    return { ...binding, ...(host === 'pi' ? {} : { nativeHistory: true }),
       ...(this.handoffs.inProgress(threadId) ? { handoffInProgress: true } : {}),
-      canHandoff: Boolean(binding.handoff || (!binding.goalMissing && (!this.attachments || !sessionId || listed))) };
+      canHandoff: Boolean(binding.handoff || (!binding.goalMissing && candidate)) };
   }
 
   handoffLocked(id: string): boolean { return this.handoffs.locked(id); }

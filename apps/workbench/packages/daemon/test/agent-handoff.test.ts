@@ -10,6 +10,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { test, type TestContext } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { codexWakeStopped } from '../src/adapters/loopx/attached-sessions.js';
+import { PiRpcAdapter, piSessionKey } from '../src/adapters/pi.js';
 import { AgyAdapter } from '../src/adapters/agy.js';
 import { LoopxService } from '../src/adapters/loopx/service.js';
 import { sessionCommand } from '../src/adapters/loopx/session-reader.js';
@@ -24,7 +25,6 @@ import { Workdirs } from '../src/workdirs.js';
 
 const sessionId = 'source-chapter';
 const receiver = 'd'.repeat(32);
-const row = { session_id: sessionId, host_surface: 'agy', agent_id: 'writer', goal_id: 'book' };
 const model = 'example';
 const effort = 'high';
 const listen = async (s: Server) => {
@@ -32,19 +32,40 @@ const listen = async (s: Server) => {
   return new URL(`http://127.0.0.1:${(s.address() as AddressInfo).port}`);
 };
 
-async function setup(t: TestContext) {
+async function setup(t: TestContext, host: 'agy' | 'pi' = 'agy') {
   const dir = realpathSync(mkdtempSync(join(tmpdir(), 'agent-handoff-')));
-  const logs = join(dir, 'brain', sessionId, '.system_generated', 'logs');
+  const pi = host === 'pi';
+  const logs = pi ? join(dir, 'sessions', 'book') : join(dir, 'brain', sessionId, '.system_generated', 'logs');
   mkdirSync(logs, { recursive: true });
-  const source = join(logs, 'transcript.jsonl');
-  const append = (content: string) => appendFileSync(source, JSON.stringify({ type: 'PLANNER_RESPONSE', content }) + '\n');
-  writeFileSync(source, JSON.stringify({ type: 'USER_INPUT', content: 'Review chapter' }) + '\n');
-  append('Found typos');
+  const source = join(logs, pi ? 'book_' + sessionId + '.jsonl' : 'transcript.jsonl');
+  const row = { session_id: pi ? piSessionKey(source) : sessionId, host_surface: host, agent_id: 'writer', goal_id: 'book' };
+  const pause = (patch: object = {}) => writeFileSync(join(dir, row.session_id + '.json'), JSON.stringify({
+    schemaVersion: 'loopx_pi_goal_bridge_v0', goalId: 'book', agentId: 'writer', directory: dir, sessionKey: row.session_id,
+    autoResume: false, terminal: false, pauseReason: 'explicit_pause', generation: 7, pendingWake: null, ...patch,
+  }));
+  const record = (value: object) => appendFileSync(source, JSON.stringify(value) + '\n');
+  const append = (content: string) => record(pi
+    ? { type: 'message', id: randomUUID(), parentId: 'final', message: { role: 'assistant', stopReason: 'stop', content } }
+    : { type: 'PLANNER_RESPONSE', content });
+  if (pi) {
+    pause();
+    record({ type: 'session', id: sessionId, version: 3, cwd: dir });
+    record({ type: 'message', id: 'request', parentId: null, message: { role: 'user', content: 'Review chapter' } });
+    record({ type: 'message', id: 'abandoned', parentId: 'request', message: { role: 'assistant', stopReason: 'stop', content: 'Unrelated' } });
+    record({ type: 'message', id: 'tool', parentId: 'request', message: { role: 'toolResult', content: 'Output' } });
+    record({ type: 'message', id: 'final', parentId: 'tool', message: { role: 'assistant', stopReason: 'stop',
+      content: [{ type: 'thinking', text: 'Hidden' }, { type: 'text', text: 'Found typos' }, { type: 'image', text: 'Image' }] } });
+    record({ type: 'message', id: 'failure', parentId: 'final', message: { role: 'assistant', stopReason: 'error', content: 'Transient' } });
+    record({ type: 'model_change', id: 'change', parentId: 'failure' });
+  } else {
+    record({ type: 'USER_INPUT', content: 'Review chapter' });
+    append('Found typos');
+  }
   const registry = join(dir, 'registry.global.json');
   writeFileSync(registry, JSON.stringify({ goals: [{ id: 'book', repo: dir, attachment: row }] }));
   const registryGoal = () => JSON.parse(readFileSync(registry, 'utf8')).goals[0];
   const patchGoal = (patch: object) => writeFileSync(registry, JSON.stringify({ goals: [{ ...registryGoal(), ...patch }] }));
-  const facts = { state: 'idle', clash: false, peerState: '', peerAfter: '', peerDrift: false, incomplete: false, read: true, late: false, changedModel: false,
+  const facts = { state: pi ? 'unknown' : 'idle', reason: pi ? 'unsupported_host' : '', repause: false, clash: false, peerState: '', peerAfter: '', peerDrift: false, incomplete: false, read: true, late: false, changedModel: false,
     reread: false, subscription: '', denySlot: false, driftSlot: false, native: true, preflight: 'eligible', prepares: 0, failReadback: false, lostAck: false, enables: 0, opens: 0, turns: 0, instance: 'edition', actor: 'writer' };
   const target = { last_activity_at: new Date(Date.now() - 5_000).toISOString(), goal_id: 'book', managed_agent_id: 'writer', channel_id: 'agent.writer', session_id: receiver,
     goal_instance_id: 'edition', session_mode: 'managed_runtime', agent_id: 'codex', executor_endpoint_id: 'codex',
@@ -66,9 +87,9 @@ async function setup(t: TestContext) {
           bindings: released && !facts.failReadback ? peers : facts.clash ? [row, { ...row, session_id: 'sibling' }] : [row, ...peers] });
       case '/status.json':
         return ok({ run_history: { goals: [{ id: 'book', status: 'active', activation_state: 'active', registry_member: true,
-          coordination: { registered_agents: ['writer'], thread_agent_bindings: released ? peerBindings : [{ ...row, thread_id: sessionId }, ...peerBindings] },
+          coordination: { registered_agents: ['writer'], thread_agent_bindings: released ? peerBindings : [{ ...row, thread_id: row.session_id }, ...peerBindings] },
           host_thread_activity: { schema_version: 'loopx_host_thread_activity_v0', completeness: 'complete',
-            observed_at: new Date().toISOString(), threads: released ? peerActivity : [{ ...row, state: facts.state }, ...peerActivity] } }] } });
+            observed_at: new Date().toISOString(), threads: released ? peerActivity : [{ ...row, state: facts.state, reason: facts.reason }, ...peerActivity] } }] } });
       case '/api/chat/capabilities':
         return ok({ adapters: [{ agent_id: 'codex', adapter_kind: 'codex_app_server', available: true, tool_calls: true, trust_scope: 'read_only' }] });
       case '/api/chat/managed-subscriptions':
@@ -113,6 +134,12 @@ async function setup(t: TestContext) {
         assert.equal(page.operation, 'read_slice');
         assert.equal(page.receiver, receiver);
         assert.equal(page.session_id, sessionId);
+        if (pi) {
+          assert.equal(page.text, 'Found typos');
+          assert.equal(page.events, 2);
+          assert.equal(page.turn, 1);
+          if (facts.repause) pause({ generation: 9 });
+        }
         const text = facts.read ? 'Read it\nHANDOFF_READ ' + page.read_ref : 'I promise I read it';
         messages = [{ turn_id, role: 'user', text: body.message }, { turn_id, role: 'agent', text }];
         if (facts.late) append('Final copy');
@@ -122,13 +149,15 @@ async function setup(t: TestContext) {
     }
   });
   const rpc = join(dir, 'agy-rpc.jsonl');
-  const adapter = new AgyAdapter([process.execPath, fileURLToPath(new URL('./fixtures/fake-agy.mjs', import.meta.url))], {
+  const adapter = pi ? new PiRpcAdapter([process.execPath], { PI_CODING_AGENT_DIR: dir, LOOPX_PI_STATE_DIR: dir })
+    : new AgyAdapter([process.execPath, fileURLToPath(new URL('./fixtures/fake-agy.mjs', import.meta.url))], {
     LOOPX_WORKBENCH_AGY_HOME: dir, LOOPX_WORKBENCH_ACP_SCHEDULE_IDLE_MS: '40',
     FAKE_AGY_RPC_LOG: rpc, FAKE_AGY_SCHEDULE_WAIT_MS: '60000',
   });
   adapter.getSession = async id => ({ id, cwd: dir, title: 'Chapter', updatedAt: new Date(Date.now() - 7 * 86400_000).toISOString() });
-  adapter.loadHistory = async () => { throw new Error('must not materialize the transcript'); };
-  const adapters = new Map([['agy', adapter]]);
+  if (pi) adapter.loadHistory = async () => [];
+  else adapter.loadHistory = async () => { throw new Error('must not materialize the transcript'); };
+  const adapters = new Map([[host, adapter]]);
   const dirs = new Workdirs([dir], null);
   const store = new Store(dir);
   const manager = new ThreadManager(store, adapters, dirs, new AttachmentStore(dir));
@@ -150,9 +179,9 @@ async function setup(t: TestContext) {
     rmSync(dir, { recursive: true, force: true });
   });
   await service.lookup().bindings();
-  await service.syncSessions([{ agent: 'agy', sessionId, cwd: dir, updatedAt: null,
-    loopx: { basis: 'core', goalId: 'book', source: 'agy', goalTitle: 'Book', agentId: 'writer' } }]);
-  const thread = manager.threadOfSession('agy', sessionId)!;
+  await service.syncSessions([{ agent: host, sessionId, cwd: dir, updatedAt: null,
+    loopx: { basis: 'core', goalId: 'book', source: host, goalTitle: 'Book', agentId: 'writer' } }]);
+  const thread = manager.threadOfSession(host, sessionId)!;
   const call = async (body?: object, kind = 'agent-handoff', auth = token) => {
     const res = await fetch(new URL(`/api/loopx/${kind}/${thread.id}`, url), {
       headers: { Authorization: 'Bearer ' + auth, 'Content-Type': 'application/json' },
@@ -166,7 +195,7 @@ async function setup(t: TestContext) {
     assert.equal(preview.agentId, 'writer');
     return { revision: preview.revision, model, effort };
   };
-  return { call, selection, append, source, facts, registryGoal, patchGoal, link, manager, service, thread, store, deps, target, rpc };
+  return { call, selection, append, source, pause, facts, registryGoal, patchGoal, link, manager, service, thread, store, deps, target, rpc };
 }
 
 test('a Core attachment is a pointer, including after viewing, searching, syncing and reading a newer host message', async t => {
@@ -596,4 +625,52 @@ test('an explicit native subscription survives retries and must match before any
   assert.equal((await call(stale)).handoff.subscriptionSlot, 'worker');
   assert.equal(facts.opens, 1);
   assert.equal(facts.enables, 1);
+});
+
+test('a manually paused Pi conversation retains local history and transfers its exact Core key to one subscription', async t => {
+  const { call, selection, thread, service, facts, registryGoal, target, manager } = await setup(t, 'pi');
+  const binding = service.binding(thread.id, sessionId);
+  assert.equal(binding?.nativeHistory, undefined);
+  assert.equal(binding?.canHandoff, true);
+  facts.subscription = 'worker';
+  const choice = { ...await selection(), subscriptionSlot: 'worker' };
+  const result = await call(choice);
+  assert.equal(result.status, 200, result.error);
+  assert.equal(result.handoff.phase, 'completed');
+  assert.equal(result.handoff.source.sessionId, sessionId);
+  assert.equal(result.handoff.source.agentId, 'writer');
+  assert.equal(result.handoff.subscriptionSlot, 'worker');
+  assert.equal((await call(choice)).handoff.sessionId, receiver);
+  assert.equal(registryGoal().calls, 1);
+  assert.equal(facts.opens, 1);
+  assert.equal(facts.enables, 1);
+  assert.equal(target.continue_goal, true);
+  assert.throws(() => manager.requireSourceAvailable(thread.id));
+  const original = await call({ operation: 'timeline' }, 'session-reader');
+  assert.deepEqual(original.hits.map((hit: any) => hit.preview), ['Found typos', 'Review chapter']);
+});
+
+test('Pi handoff requires a matching explicit pause, no pending wake, and unambiguous Core evidence', async t => {
+  const { call, pause, facts, selection, registryGoal } = await setup(t, 'pi');
+  for (const patch of [{ autoResume: true }, { pauseReason: 'aborted' }, { pendingWake: {} }, { terminal: true },
+    { directory: 'wrong' }, { sessionKey: 'wrong' }, { generation: 0 }, { goalId: 'another' }, { agentId: 'another' }]) {
+    pause(patch);
+    assert.equal((await call()).code, 'handoff_host_wake', JSON.stringify(patch));
+  }
+  pause();
+  facts.reason = 'unavailable';
+  assert.equal((await call()).code, 'handoff_busy');
+  facts.reason = 'unsupported_host';
+  facts.state = 'active';
+  assert.equal((await call()).code, 'handoff_busy');
+  facts.state = 'unknown';
+  facts.clash = true;
+  assert.equal((await call()).code, 'handoff_binding');
+  facts.clash = false;
+  assert.equal(facts.opens, 0);
+  facts.repause = true;
+  assert.equal((await call(await selection())).code, 'handoff_changed');
+  assert.equal(facts.opens, 1);
+  assert.equal(facts.enables, 0);
+  assert.equal(registryGoal().released, undefined);
 });

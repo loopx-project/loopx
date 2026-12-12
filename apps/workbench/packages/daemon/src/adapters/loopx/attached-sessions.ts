@@ -12,6 +12,11 @@ export function nativeHost(binding: Pick<LoopxBinding, 'basis' | 'source'>) {
   return binding.basis === 'core' && (binding.source === 'agy' || binding.source === 'codex-app') ? binding.source : null;
 }
 
+/** Pi keeps its ordinary local history and queue until ownership actually changes. */
+export function handoffHost(binding: Pick<LoopxBinding, 'basis' | 'source'>) {
+  return binding.basis === 'core' && binding.source === 'pi' ? 'pi' : nativeHost(binding);
+}
+
 /** Codex Desktop owns its live automation cache. Never patch a mirror behind its back.
  * Follow the same current/legacy store order as Core's codex_automation_database. */
 export function codexWakeStopped(home: string, threadId: string): boolean {
@@ -34,12 +39,17 @@ export async function locateSession(deps: LoopxDeps, manager: ThreadManager, bin
   const thread = manager.getThread(id);
   const adapter = deps.adapters.get(thread.agent);
   const sessionId = thread.agentSessionId;
-  const host = binding && nativeHost(binding);
+  const host = binding && handoffHost(binding);
   requireHandoff(binding && sessionId && adapter?.sessionLocation && isWithinWorkdirs(thread.cwd, deps.dirs.all()), 'binding');
-  requireHandoff(host === 'agy' && adapter.id === 'agy' || host === 'codex-app' && adapter.id === 'codex', 'binding');
+  requireHandoff(host === 'agy' && adapter.id === 'agy' || host === 'codex-app' && adapter.id === 'codex'
+    || host === 'pi' && adapter.id === 'pi', 'binding');
   const location = await adapter.sessionLocation(sessionId, thread.cwd);
   requireHandoff(location.sessionPath, 'original');
-  return { thread, binding, host, sessionId, path: location.sessionPath, home: location.configDir } as const;
+  const pi = host === 'pi' ? location.pausedGoal : undefined;
+  if (host === 'pi' && binding.handoff?.phase !== 'completed') {
+    requireHandoff(pi && pi.goalId === binding.goalId && (!binding.managedAgentId || pi.agentId === binding.managedAgentId), 'host_wake');
+  }
+  return { thread, binding, host, sessionId, pi, path: location.sessionPath, home: location.configDir } as const;
 }
 
 export class AttachedSessions {
@@ -53,6 +63,7 @@ export class AttachedSessions {
       requireHandoff(input && ['locate', 'timeline', 'search', 'read_slice'].includes(input.operation)
         && Object.keys(input).every(k => ['operation', 'revision', 'before', 'text', 'event', 'offset'].includes(k)), 'selection');
       const { binding, sessionId, host, path } = await locateSession(this.deps, manager, this.bindings.get(id), id);
+      requireHandoff(host !== 'pi' || binding.handoff?.phase === 'completed', 'binding');
       const source = await nativeSource({
         goalId: binding.goalId, goalInstanceId: binding.goalInstanceId,
         agentId: binding.handoff?.source.agentId ?? binding.managedAgentId ?? '', host, sessionId,
