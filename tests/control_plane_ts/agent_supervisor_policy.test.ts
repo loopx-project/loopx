@@ -258,6 +258,12 @@ test("buildSupervisorObservationPacket and prompt markdown enforce O(1) bounds a
         agent_id: peerId,
         state: "executing",
         current_todo: {todo_id: "todo-active-30", title: "Active delivery"},
+        execution: {
+          lane: "released",
+          managed_session_active: true,
+          managed_session_id: "secret-session-id-30",
+          lane_holder: {host: "private-host-01", pid: 99991},
+        },
       };
     }
     return {agent_id: peerId, state: "ready"};
@@ -294,7 +300,15 @@ test("buildSupervisorObservationPacket and prompt markdown enforce O(1) bounds a
   assert.equal(fleet.visible_peer_count, MAX_SUPERVISOR_OBSERVATION_PEERS);
   assert.equal(fleet.omitted_peer_count, 50 - MAX_SUPERVISOR_OBSERVATION_PEERS);
   assert.equal(fleet.distressed_peer_count, 3);
+  assert.equal(fleet.active_execution_peer_count, 1);
+  assert.equal(fleet.managed_session_active_count, 1);
+  assert.equal(fleet.safe_for_host_restart, false);
   assert.equal(fleet.truncated, true);
+  const peer30 = visiblePeers.find((row) => row.agent_id === "peer-30");
+  assert.deepEqual(peer30?.execution, {lane: "released", active: true, managed_session_active: true});
+  const serializedPacket = JSON.stringify(packet);
+  assert.ok(!serializedPacket.includes("private-host-01"), "host metadata must not leak into observation packet");
+  assert.ok(!serializedPacket.includes("secret-session-id-30"), "session id must not leak into observation packet");
   const compaction = packet.payload_compaction as Record<string, unknown>;
   assert.equal(compaction.schema_version, SUPERVISOR_OBSERVATION_COMPACTION_SCHEMA_VERSION);
   assert.equal(compaction.omitted_peer_count, 42);

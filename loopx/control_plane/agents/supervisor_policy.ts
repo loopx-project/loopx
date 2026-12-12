@@ -337,6 +337,22 @@ function collectEvidenceRefs(member: JsonObject, evidenceLog: JsonObject): strin
   return refs.slice(0, 8);
 }
 
+function summarizePeerExecution(rawExecution: unknown): JsonObject {
+  const exec = isPlainObject(rawExecution) ? rawExecution : {};
+  const lane = pythonStrOrEmpty(exec.lane).trim().toLowerCase() || "absent";
+  const managedSessionActive = exec.managed_session_active === true;
+  const lease = isPlainObject(exec.lease) ? exec.lease : null;
+  const leaseActive = lease !== null
+    && pythonStrOrEmpty(lease.status).trim().toLowerCase() === "active"
+    && lease.expired !== true;
+  const active = lane === "active" || managedSessionActive || leaseActive;
+  return {
+    lane,
+    active,
+    managed_session_active: managedSessionActive,
+  };
+}
+
 export function buildSupervisorObservationPacket(
   goalId: string,
   supervisor: JsonObject,
@@ -362,6 +378,8 @@ export function buildSupervisorObservationPacket(
   const rankedPeers: RankedPeerRow[] = [];
   const countsByState: Record<string, number> = {};
   let distressedPeerCount = 0;
+  let activeExecutionPeerCount = 0;
+  let managedSessionActiveCount = 0;
   const supervisedAgents = contract.supervised_agents as string[];
   for (let index = 0; index < supervisedAgents.length; index += 1) {
     const agentId = supervisedAgents[index];
@@ -383,16 +401,24 @@ export function buildSupervisorObservationPacket(
     const stateValue = isPythonTruthy(member.state) ? member.state! : "unknown";
     const stateKey = pythonStrOrEmpty(stateValue).trim().toLowerCase() || "unknown";
     countsByState[stateKey] = (countsByState[stateKey] ?? 0) + 1;
+    const executionSummary = summarizePeerExecution(member.execution);
+    if (executionSummary.active === true) {
+      activeExecutionPeerCount += 1;
+    }
+    if (executionSummary.managed_session_active === true) {
+      managedSessionActiveCount += 1;
+    }
     const staleHint = member.stale_claim_hint ?? null;
     const isDistressed = hasPeerWarning || staleHint !== null || DISTRESSED_PEER_STATES.has(stateKey);
     if (isDistressed) {
       distressedPeerCount += 1;
     }
-    const isActive = isPlainObject(currentTodo) || ACTIVE_PEER_STATES.has(stateKey);
+    const isActive = isPlainObject(currentTodo) || ACTIVE_PEER_STATES.has(stateKey) || executionSummary.active === true;
     const tier = isDistressed ? 0 : isActive ? 1 : 2;
     const row: JsonObject = {
       agent_id: agentId,
       state: stateValue,
+      execution: executionSummary,
       current_todo: isPlainObject(currentTodo) ? {...currentTodo} : null,
       next_action: member.next_action ?? null,
       last_activity_at: member.last_activity_at ?? null,
@@ -430,6 +456,9 @@ export function buildSupervisorObservationPacket(
     visible_peer_count: peerRows.length,
     omitted_peer_count: omittedPeerCount,
     distressed_peer_count: distressedPeerCount,
+    active_execution_peer_count: activeExecutionPeerCount,
+    managed_session_active_count: managedSessionActiveCount,
+    safe_for_host_restart: activeExecutionPeerCount === 0,
     counts_by_state: orderedStateCounts,
     truncated: omittedPeerCount > 0,
   };
@@ -811,11 +840,13 @@ export function renderSupervisorObservationMarkdown(payload: JsonObject): string
     if (!isPlainObject(peer)) continue;
     const currentTodo = isPlainObject(peer.current_todo) ? peer.current_todo : {};
     const evidence = isPlainObject(peer.evidence) ? peer.evidence : {};
+    const exec = isPlainObject(peer.execution) ? peer.execution : {};
+    const execSuffix = exec.active === true ? " exec=`active`" : "";
     const todoId = isPythonTruthy(currentTodo.todo_id) ? pythonFormatScalar(currentTodo.todo_id) : "";
     const ledgerCount = isPythonTruthy(evidence.ledger_count) ? pythonFormatScalar(evidence.ledger_count) : "0";
     lines.push(
       `- \`${pythonFormatScalar(peer.agent_id)}\` state=\`${pythonFormatScalar(peer.state)}\` `
-      + `todo=\`${todoId}\` evidence=\`${ledgerCount}\``,
+      + `todo=\`${todoId}\` evidence=\`${ledgerCount}\`${execSuffix}`,
     );
   }
   const fleet = isPlainObject(payload.peer_fleet_summary) ? payload.peer_fleet_summary : null;
