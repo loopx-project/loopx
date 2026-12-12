@@ -100,6 +100,7 @@ def test_staged_packet_budget_and_lossless_authority():
     assert "decision_followthrough" not in control and "decision_value_review" not in control
     assert "explore_basis" not in control
     assert control["minimal_example"] == source["replan_action_packet"]["stride_control"]["minimal_example"]
+    assert control["compact_authoring"] == source["replan_action_packet"]["stride_control"]["compact_authoring"]
     assert control["basis_options"] == ["supported_progress", "unexplained_gap", "uncertain_evidence", "useful_new_route", "decision_failure"]
     assert {"basis", "action", "axes", "next_probe"} <= set(control["required_fields"])
     assert source == original
@@ -1277,5 +1278,90 @@ def test_measurement_groups_keep_bounded_replan_detail_and_reachable_remainder(t
             summary="Restart the source-bound read.", evidence_refs=["result:changed"], tags=["writeback-result"]))
         stale = call_progress_cli(fixture, *command[command.index("explore"):], expected_code=1)
         assert "Explore evidence changed" in json.dumps(stale)
+    finally:
+        restart_effect_runtime()
+
+
+@pytest.mark.parametrize("stride_format", ["v3", "v2"])
+def test_native_first_read_discovers_and_settles_compact_stride_v3_and_v2(
+    tmp_path: Path, stride_format: str,
+) -> None:
+    fixture = make_progress_cli_fixture(tmp_path, "sqlite", "advanced")
+    captured = tmp_path / "captured"
+    try:
+        nav = call_progress_cli(
+            fixture, "quota", "should-run", "--codex-app", "--goal-id", GOAL,
+            "--agent-id", AGENT, "--todo-id", TODO, "--turn-instance-id", TURN,
+            "--include-detail", "vision", "--decision-output-dir", str(captured),
+            "--context-delivery", "on", "--delta-delivery", "off",
+        )
+        assert nav.get("schema_version") == "context_capture_navigation_v1", nav
+        pages = bytearray()
+        page_count = 0
+        cmd = shlex.split(nav["first_read_command"])
+        while True:
+            page = call_progress_cli(fixture, *cmd[cmd.index("quota"):])
+            assert page["offset"] == len(pages)
+            pages.extend(page["content"].encode("utf-8"))
+            page_count += 1
+            if page["eof"]:
+                break
+            cmd = shlex.split(page["next_command"])
+        selected = {row["pointer"]: row["value"] for row in json.loads(pages)["selections"]}
+        compact_authoring = selected["/replan_action_packet/stride_control/compact_authoring"]
+        assert "/replan_action_packet/stride_control/minimal_example" not in selected
+        assert "/replan_action_packet/stride_control/required_fields" not in selected
+        assert compact_authoring["schema_version"] == "stride_decision_v3"
+        assert "strategy_version" not in compact_authoring["required_fields"]
+        assert compact_authoring["axis_limit"] == 160
+        assert compact_authoring["required_probe_fields"] == ["scope", "minimum_evidence"]
+
+        if stride_format == "v3":
+            stride_decision = copy.deepcopy(compact_authoring["minimal_example"])
+        else:
+            detail_cmd = shlex.split(
+                nav["recovery"]["command"] + " --select /replan_action_packet/stride_control/minimal_example"
+            )
+            detail_page = call_progress_cli(fixture, *detail_cmd[detail_cmd.index("quota"):])
+            v2_example = json.loads(detail_page["content"])["selections"][0]["value"]
+            assert v2_example["schema_version"] == "stride_decision_v2"
+            stride_decision = copy.deepcopy(v2_example)
+        vision_file = tmp_path / "vision.json"
+        vision_file.write_text(
+            json.dumps({
+                "schema_version": "goal_vision_replan_contract_v0",
+                "state": "vision_patch_proposed",
+                "vision_patch": {
+                    "acceptance_summary": f"Native first-read settlement using {stride_format}.",
+                },
+                "path_delta": {
+                    "outcome": "continue",
+                    "prior_assumption": "Initial bounded path stays valid.",
+                    "observed_reality": "Observed progress confirms continuation.",
+                    "retained": ["Keep bounded active path."],
+                    "evidence_refs": ["evidence:first-read-stride"],
+                },
+                "todo_delta": [f"retain:{TODO}"],
+                "stride_decision": stride_decision,
+            }),
+            encoding="utf-8",
+        )
+        actions = selected["/interaction_contract/cli_channel/next_cli_actions"]
+        refresh_cmd = shlex.split(
+            actions[0].replace(
+                "<path-to-evidence-linked-goal-vision-replan-contract-v0.json>",
+                str(vision_file),
+            )
+        )
+        refreshed = call_progress_cli(fixture, *refresh_cmd[refresh_cmd.index("refresh-state"):])
+        assert refreshed["ok"] is True, refreshed
+        persisted_stride = refreshed["agent_vision"]["stride_decision"]
+        assert persisted_stride["schema_version"] == (
+            "stride_decision_v3" if stride_format == "v3" else "stride_decision_v2"
+        )
+        assert persisted_stride["strategy_version"] == "evidence_conditioned_v1"
+        spend_cmd = shlex.split(actions[1])
+        spent = call_progress_cli(fixture, *spend_cmd[spend_cmd.index("quota"):])
+        assert spent["ok"] is True, spent
     finally:
         restart_effect_runtime()

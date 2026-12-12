@@ -1803,3 +1803,43 @@ def test_writeback_uses_configured_completion_cadence(threshold: int) -> None:
     )
     with pytest.raises(ReplanWritebackRejected):
         enforce_open_replan_writeback(**arguments, registry_goal=goal)
+
+
+def test_periodic_replan_accepts_compact_stride_decision_v3_from_action_packet() -> None:
+    from loopx.control_plane.work_items.progress_observation import (
+        build_replan_action_packet,
+    )
+
+    runs = _durable_runs(AUTONOMOUS_REPLAN_PERIODIC_RUN_THRESHOLD)
+    obligation, _ = qualify_replan_writeback(
+        newest_first_runs=runs,
+        state_text=STATE_TEXT,
+        agent_id=AGENT_ID,
+        goal_id=GOAL_ID,
+    )
+    assert obligation is not None
+    packet = build_replan_action_packet(obligation, goal_id=GOAL_ID, agent_id=AGENT_ID)
+    control = packet["stride_control"]
+    assert control["compact_schema"] == "stride_decision_v3"
+    compact_authoring = control["compact_authoring"]
+    assert compact_authoring["schema_version"] == "stride_decision_v3"
+    assert "strategy_version" not in compact_authoring["required_fields"]
+    assert compact_authoring["axis_limit"] == 160
+    assert compact_authoring["required_probe_fields"] == ["scope", "minimum_evidence"]
+    compact = dict(compact_authoring["minimal_example"])
+    assert compact["schema_version"] == "stride_decision_v3"
+    assert "strategy_version" not in compact
+
+    delta = enforce_open_replan_writeback(
+        newest_first_runs=runs,
+        state_text=STATE_TEXT,
+        agent_id=AGENT_ID,
+        goal_id=GOAL_ID,
+        agent_vision={
+            "vision_patch": {"acceptance_summary": "Compact default stride verifies continuation."},
+            "path_delta": {"outcome": "continue", "evidence_refs": ["evidence:compact-stride"]},
+            "stride_decision": compact,
+        },
+    )
+    assert delta is not None
+    assert delta["satisfying_outcomes"] == ["fresh_vision_path_outcome"]
