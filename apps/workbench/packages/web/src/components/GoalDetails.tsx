@@ -12,6 +12,7 @@ import { GoalControllerProfile } from './GoalControllerProfile';
 import { OriginalConversations } from './OriginalConversations';
 import { GoalFiles } from './GoalFiles';
 import { AcceptanceTreeAdaptiveCard, GoalAcceptance } from './GoalAcceptance';
+import { GoalProgressHero } from './GoalProgressHero';
 import { readAcceptance, resolveAcceptanceTreeView, resolveTreeOwnerGate, runGoalAcceptanceTree, type AcceptanceTreeView } from '../loopx/acceptance';
 import { GoalResearch } from './GoalResearch';
 import { GoalReports } from './GoalReports';
@@ -92,6 +93,7 @@ function GoalOverviewRead({
   writable = false,
   compactOverview,
   onOpenAcceptance,
+  onOpenTasks,
   onMutated,
   onRefresh,
 }: {
@@ -101,6 +103,7 @@ function GoalOverviewRead({
   writable?: boolean;
   compactOverview?: { hideStatus?: boolean; hideObjective?: boolean; hideTodoProgress?: boolean };
   onOpenAcceptance?: () => void;
+  onOpenTasks?: () => void;
   onMutated?: () => void;
   onRefresh?: () => void;
 }) {
@@ -149,7 +152,6 @@ function GoalOverviewRead({
         ? `${t('loopx.monitors.dueNow')} · ${formatDateTime(soonestMonitor.nextDueAt)}`
         : formatDateTime(soonestMonitor.nextDueAt))
     : t('loopx.monitors.unscheduled');
-  const objective = goal?.objective && !isPlaceholderGoalText(goal.objective) ? goal.objective : null;
   const recommendation = detail.recommendedAction && !isPlaceholderGoalText(detail.recommendedAction) ? detail.recommendedAction : null;
   const overviewTree = reconcileOverviewAcceptanceTree(goalId, parentTree, parentNativeRevision, liveTree);
   const handleOverviewOwnerGate = async (decision: 'approve' | 'reject') => {
@@ -230,9 +232,18 @@ function GoalOverviewRead({
         .catch(() => {});
     }
   };
+  const statusText = !compactOverview?.hideStatus ? statusWord(detail.status ?? goal?.status ?? 'unknown') : null;
   return <div className="goal-detail-overview">
-    {!compactOverview?.hideStatus && <p>{statusWord(detail.status ?? goal?.status ?? 'unknown')}</p>}
-    {!compactOverview?.hideObjective && objective && <p className="goal-detail-objective">{objective}</p>}
+    <GoalProgressHero
+      detail={detail}
+      goal={goal}
+      tree={overviewTree}
+      observation={goal?.acceptance ?? null}
+      hideObjective={Boolean(compactOverview?.hideObjective)}
+      statusLabel={statusText}
+      onOpenAcceptance={onOpenAcceptance}
+      onOpenTasks={onOpenTasks}
+    />
     {overviewTree && (
       <AcceptanceTreeAdaptiveCard
         tree={overviewTree}
@@ -245,7 +256,6 @@ function GoalOverviewRead({
       />
     )}
     {gateError ? <p role="alert" className="goal-failure">{gateError}</p> : null}
-    {!compactOverview?.hideTodoProgress && <p>{t('loopx.overview.todoProgress', detail.userTodos.done + detail.agentTodos.done, detail.userTodos.total + detail.agentTodos.total)}</p>}
     {detail.monitors.length > 0 && (
       <p className="goal-detail-monitors">
         {t('loopx.monitors.summaryLine', detail.monitors.length, nextWakeText)}
@@ -311,6 +321,7 @@ export function GoalDetails({ token, goalId, machineAvailable = true, goal, thre
   const [externalSessionsProbe, setExternalSessionsProbe] = useState<OriginalConversationsProbe | null>(null);
   const [reportOpenNonce, setReportOpenNonce] = useState(0);
   const [acceptanceOpenNonce, setAcceptanceOpenNonce] = useState(0);
+  const [tasksOpenNonce, setTasksOpenNonce] = useState(0);
   const userSelectedRef = useRef(false);
   const autoFocusAllowedRef = useRef(true);
   const prevGoalIdRef = useRef(goalId);
@@ -405,6 +416,10 @@ export function GoalDetails({ token, goalId, machineAvailable = true, goal, thre
         onOpenAcceptance={() => {
           setAcceptanceOpenNonce(n => n + 1);
           selectDirectSection('acceptance');
+        }}
+        onOpenTasks={() => {
+          setTasksOpenNonce(n => n + 1);
+          selectDirectSection('tasks');
         }}
         onMutated={handleMutated}
         onRefresh={() => {
@@ -548,6 +563,6 @@ export function GoalDetails({ token, goalId, machineAvailable = true, goal, thre
       )}
       {!conversationsActive && activePanel?.body}
     </> : sections.map(item => <GoalDetailSection key={item.id} label={item.label} initiallyOpen={item.open}
-      forceOpenSignal={item.id === 'reports' ? reportOpenNonce : item.id === 'acceptance' ? acceptanceOpenNonce : 0}>{item.body}</GoalDetailSection>)}
+      forceOpenSignal={item.id === 'reports' ? reportOpenNonce : item.id === 'acceptance' ? acceptanceOpenNonce : item.id === 'tasks' ? tasksOpenNonce : 0}>{item.body}</GoalDetailSection>)}
   </div>;
 }
