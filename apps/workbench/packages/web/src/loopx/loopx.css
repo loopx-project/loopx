@@ -4551,3 +4551,18 @@ button.goal-distance-chip:hover {
 
 @media (max-width: 600px) { .research-turn-costs button { min-height: 44px; } }
 .original-external-row { cursor: default; }
+
+.bridge-model-editor { display: grid; gap: 12px; padding: 14px; margin-block: 6px; background: var(--surface-2); border-radius: var(--radius); }
+.bridge-model-fields { border: 0; padding: 0; margin: 0; min-width: 0; display: grid; grid-template-columns: minmax(0, 1.4fr) minmax(0, 1.5fr) minmax(0, .75fr); gap: 10px; }
+.bridge-model-field { min-width: 0; display: grid; gap: 5px; color: var(--muted); font-size: 12px; }
+.bridge-model-field > * { min-width: 0; }
+.bridge-model-choice { display: flex; width: 100%; align-items: center; justify-content: space-between; gap: 6px; padding: 8px 10px; min-height: 38px; font-size: 14px; color: var(--text); background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius-sm); }
+.bridge-model-choice span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.bridge-model-choice svg { flex: none; color: var(--muted); }
+.bridge-model-saved { color: var(--positive); font-size: 13px; margin: 8px 0; overflow-wrap: anywhere; }
+.bridge-model-editor .settings-actions-inline { justify-content: flex-end; }
+.loopx-bridge-meta span { overflow-wrap: anywhere; }
+@media (max-width: 720px) {
+  .bridge-model-fields { grid-template-columns: 1fr; }
+  .bridge-model-choice { min-height: 44px; }
+}
