@@ -238,3 +238,50 @@ def test_agent_registration_never_writes_an_unowned_projection(
     finally:
         close()
     assert (source.read_bytes(), projection.read_bytes()) == before
+
+
+@pytest.mark.parametrize("projection", [False, True])
+@pytest.mark.parametrize("stop_at_lock", [False, True])
+def test_registration_requires_live_source_activation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, projection: bool, stop_at_lock: bool,
+) -> None:
+    from loopx.cli_commands import registry_admin
+    from loopx.control_plane.goals.activation import build_goal_activation
+
+    runtime = tmp_path / "runtime"
+    source = _write_project_registry(tmp_path / "project", "demo", ["writer"])
+    original = source.read_bytes()
+    registry = source
+    if projection:
+        assert sync_project_registry_to_global(
+            registry_path=source, runtime_root_override=str(runtime), goal_id="demo",
+        )["ok"]
+        registry = runtime / "registry.global.json"
+    view = registry.read_bytes()
+    document = json.loads(original)
+    document["goals"][0]["activation"] = build_goal_activation(
+        state="stopped", updated_at="2026-01-01T00:00:00Z", reason="Owner stopped the Goal",
+    )
+    stopped = json.dumps(document).encode()
+    post, close = _start_server(registry, runtime)
+    try:
+        if stop_at_lock:
+            # The source stopped after the open-form read, while registration was waiting for its writer lock.
+            transaction = registry_admin.project_registry_transaction
+
+            def stop_before_lock(*args, **kwargs):
+                source.write_bytes(stopped)
+                return transaction(*args, **kwargs)
+
+            monkeypatch.setattr(registry_admin, "project_registry_transaction", stop_before_lock)
+        else:
+            source.write_bytes(stopped)
+        status, payload = post({"goal_id": "demo", "agent_id": "editor", "require_new": not projection})
+        assert status == 409, payload
+        assert payload["error_kind"] == "goal_stopped"
+        assert payload["registered_agents"] == ["writer"]
+        assert source.read_bytes() == stopped
+        if projection:
+            assert registry.read_bytes() == view
+    finally:
+        close()

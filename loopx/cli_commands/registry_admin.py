@@ -11,6 +11,7 @@ from ..capabilities.multi_subagent import (
     plan_codex_subagent_capacity,
 )
 from ..configure_goal import configure_goal, render_configure_goal_markdown
+from ..control_plane.goals.activation import goal_is_stopped
 from ..control_plane.goals.configure_goal_service import (
     configure_goal_with_global_sync,
 )
@@ -239,6 +240,7 @@ def register_agent_via_source_registry(
     agent_ids: list[str],
     execute: bool,
     require_new: bool = False,
+    require_active: bool = False,
     registry_path_arg: Path | None = None,
 ) -> dict[str, object]:
     global_path = explicit_global_registry(runtime_root_arg, registry_path=registry_path_arg)
@@ -353,6 +355,18 @@ def register_agent_via_source_registry(
                     f"{source_registry_path}"
                 )
             existing_agents = _goal_registered_agents(source_goal)
+            # Interactive enrollment must still be allowed at the source write,
+            # even when a global projection or an open form predates a stop.
+            if require_active and goal_is_stopped(source_goal):
+                return {
+                    "ok": False,
+                    "error_kind": "goal_stopped",
+                    "error": "Resume this Goal before adding a member.",
+                    "goal_id": goal_id,
+                    "registered_agents": existing_agents,
+                    "changed": False,
+                    "written": False,
+                }
             collisions = [
                 agent_id for agent_id in requested_agents if agent_id in existing_agents
             ]

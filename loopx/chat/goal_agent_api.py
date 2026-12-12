@@ -44,6 +44,7 @@ def handle_register_goal_agent(handler: Any) -> None:
             agent_ids=[raw_agent.strip()],
             execute=True,
             require_new=require_new,
+            require_active=True,
         )
     except Exception as exc:  # noqa: BLE001 - return typed local validation error to UI.
         handler._send_error(str(exc), status=400)
@@ -57,7 +58,7 @@ def handle_register_goal_agent(handler: Any) -> None:
                 error_kind = str(sync_obj.get("error_kind") or "")
         status_code = (
             409
-            if error_kind == "agent_identity_already_registered"
+            if error_kind in {"agent_identity_already_registered", "goal_stopped"}
             else 403
             if error_kind == "global_registry_write_denied"
             else 400
