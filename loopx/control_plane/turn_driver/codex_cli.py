@@ -1045,6 +1045,18 @@ class CodexAgentChoice:
     previous_binding: Mapping[str, Any] | None
     profile_digest: str
 
+    def retain_initial_session(
+        self, runtime_root: Path, *, lineage: Mapping[str, str],
+        admission: FirstPartyHostGoalAdmission, goal_ref: Mapping[str, Any] | None,
+    ) -> CodexAgentChoice:
+        """A revalidated choice can be the agent's first resumable conversation."""
+        written = admission.accept_result(lambda: _store_codex_cli_session(
+            runtime_root, lineage=lineage, session_scope="agent", session_id=self.session_id,
+            session_profile_digest=self.profile_digest, goal_ref=goal_ref,
+            require_absent=True, expected_document=None,
+        ))
+        return CodexAgentChoice(self.todo_id, self.session_id, written, self.profile_digest)
+
 
 @dataclass
 class _CodexLaunch:

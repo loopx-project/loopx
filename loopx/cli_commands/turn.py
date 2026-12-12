@@ -164,7 +164,7 @@ def _handle_turn_command_scoped(
             registry_path=registry_path,
             runtime_root_override=runtime_root_arg,
         )
-        from .turn_cadence import managed_cadence_start, managed_start_request_id, uses_effect_bound_start_identity
+        from .turn_cadence import managed_cadence_start, managed_start_requests, uses_effect_bound_start_identity
 
         preparation_admission: dict[str, Any] | None = None
         execution_preparer = native_execution_preparer
@@ -203,7 +203,7 @@ def _handle_turn_command_scoped(
                 cadence = managed_cadence_start(
                     runtime_root=runtime_root, goal_id=args.goal_id, agent_id=args.agent_id,
                     automation_id=args.automation_id, manual_reason=args.manual_interval_bypass_reason,
-                    request_id=managed_start_request_id(args, identity.effect_id),
+                    **managed_start_requests(args, identity),
                 )
                 preparation_admission = cadence.admit({"attempt": 1})
                 return preparation_admission.get("admitted") is True

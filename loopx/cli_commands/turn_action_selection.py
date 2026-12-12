@@ -15,7 +15,7 @@ from ..command_invocation import managed_todo_read
 from ..control_plane.turn_driver import codex_cli
 from ..control_plane.turn_driver.lane_fence import agent_lane_lock
 from ..turn_identity import mint_turn_instance_id, normalize_turn_instance_id
-from .turn_cadence import managed_cadence_start
+from .turn_cadence import choice_start_id, managed_cadence_start
 from .turn_decision import FreshTurnDecisionOwner, TurnChoiceRequired
 
 
@@ -27,6 +27,7 @@ class AgentChoice:
     answer: codex_cli.CodexAgentChoice | None = None
     invoked: bool = False
     reserved: bool = False
+    session_stored: bool = False
     usage: dict[str, Any] = field(default_factory=dict)
 
     def project(self, payload: dict[str, Any]) -> None:
@@ -36,7 +37,7 @@ class AgentChoice:
         }
         if self.invoked:
             payload.setdefault("effects", {})["host_invoked"] = True
-        if self.reserved:
+        if self.reserved or self.session_stored:
             payload.setdefault("effects", {})["state_written"] = True
 
 
@@ -55,7 +56,11 @@ def resolve_fresh_turn(
     """Every entry reads the same Quota guard. Only an executing host may answer it."""
     owner = read_owner()
     try:
-        return owner, owner.resolve()
+        resolved = owner.resolve()
+        if (args.host == "codex-cli" and args.session_scope == "agent"
+                and owner.receipt_bound_todo_id and owner.turn_instance_id):
+            args._bound_selection = (owner.turn_instance_id, owner.receipt_bound_todo_id)
+        return owner, resolved
     except TurnChoiceRequired as required:
         decision = required.decision
         if (args.turn_command != "run-once" or not args.execute or args.host != "codex-cli"
@@ -76,7 +81,7 @@ def resolve_fresh_turn(
     if not validator:
         raise TurnChoiceRequired(decision, args.turn_instance_id)
     args.turn_instance_id = normalize_turn_instance_id(args.turn_instance_id) or mint_turn_instance_id(prefix="turn")
-    choice = args._agent_choice = AgentChoice(f"choice:{args.turn_instance_id}")
+    choice = args._agent_choice = AgentChoice(choice_start_id(args.turn_instance_id))
     with agent_lane_lock(runtime_root=runtime_root, goal_id=args.goal_id, agent_id=args.agent_id) as (_, held):
         if held is None:
             raise ValueError("Turn lane already in flight during selection")
@@ -116,6 +121,14 @@ def resolve_fresh_turn(
             selected = owner.resolve()
             if (selected.get("selected_todo") or {}).get("todo_id") != args.todo_id:
                 raise ValueError("The agent's choice no longer matches the current Turn")
+            # Retain a new agent thread before the claim can commit without
+            # an acknowledgement. Never replace a prior or explicit fresh session.
+            if args.iteration_context == "resume" and choice.answer.previous_binding is None:
+                choice.answer = choice.answer.retain_initial_session(
+                    runtime_root, lineage={"goal_id": args.goal_id, "agent_id": args.agent_id, "todo_id": args.todo_id},
+                    admission=admission, goal_ref=goal_ref,
+                )
+                choice.session_stored = True
             return owner, selected
         except Exception:
             if choice.invoked:

@@ -4068,10 +4068,10 @@ def test_builtin_claim_preflight_refusal_preserves_lease_receipts_and_journal(
     assert {p.name: p.read_bytes() for p in journal_root.glob("*.json")} == before_journals
 
 
-@pytest.mark.parametrize("provider", ["sqlite"])
+@pytest.mark.parametrize("provider, auto", [("sqlite", False), ("sqlite", True), ("file", True)])
 @pytest.mark.parametrize("resume_when", ["resume_at:2000-01-01T00:00:00Z"], ids=["due-timer"])
 def test_claim_ack_loss_before_journal_resumes_the_original_cadence_reservation(
-    tmp_path, monkeypatch, provider, resume_when,
+    tmp_path, monkeypatch, provider, auto, resume_when,
 ):
     from tests.test_loopx_turn_codex_cli import _fake_codex
     from loopx.control_plane.turn_driver import codex_execution_preparation
@@ -4081,10 +4081,19 @@ def test_claim_ack_loss_before_journal_resumes_the_original_cadence_reservation(
         isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry = _write_live_fixture(
         tmp_path, provider=provider, handoff_mode="hard_lease",
+        extra_agent_todo_lines=(
+            "- [ ] [P1] Verify an alternative result.",
+            "  <!-- loopx:todo todo_id=todo_fixture0002 status=open task_class=advancement_task "
+            "action_kind=fixture priority=P1 -->",
+        ) if auto else (),
         todo_metadata_extra=f"resume_when={resume_when}" if resume_when else "",
     )
     binary, log = _fake_codex(tmp_path)
     monkeypatch.setenv("FAKE_CODEX_LOG", str(log))
+    selected = "todo_fixture0002" if auto else "todo_fixture0001"
+    choice_log = tmp_path / "choice.json"
+    monkeypatch.setenv("FAKE_CODEX_SELECTION_LOG", str(choice_log))
+    monkeypatch.setenv("FAKE_CODEX_SELECTION", json.dumps({"todo_id": selected}))
     home = tmp_path / "codex-home"
     home.mkdir()
     monkeypatch.setenv("CODEX_HOME", str(home))
@@ -4118,17 +4127,29 @@ def test_claim_ack_loss_before_journal_resumes_the_original_cadence_reservation(
     code, interrupted = invoke(command)
     assert code == 1 and interrupted["error_code"] == "turn_execution_preparation_claim_failed", interrupted
     assert interrupted["effects"] == {
-        "host_invoked": False, "state_written": None, "quota_spent": False, "scheduler_acknowledged": False,
+        "host_invoked": auto, "state_written": True if auto else None, "quota_spent": False, "scheduler_acknowledged": False,
     }
-    assert not log.exists()
+    if auto:
+        assert interrupted["agent_selection"]["todo_id"] == selected
+        assert len(log.read_text().splitlines()) == 1
+        assert json.loads(choice_log.read_text())["scope"]["action_portfolio"]["primary"]["todo_id"] != selected
+    else:
+        assert not log.exists()
     assert not list((runtime / "goals/loopx-turn-fixture/turns").glob("*.json"))
-    lease_command = ["task-lease", "inspect", "--goal-id", "loopx-turn-fixture", "--todo-id", "todo_fixture0001"]
+    lease_command = ["task-lease", "inspect", "--goal-id", "loopx-turn-fixture", "--todo-id", selected]
     _, lease = invoke(lease_command)
     assert lease["active"] is True
     monkeypatch.setattr(codex_execution_preparation, "_run_json", claim)
+    if auto:
+        code, conflict = invoke([*command, "--todo-id", "todo_fixture0001"])
+        assert code and not conflict["effects"]["host_invoked"], conflict
     code, recovered = invoke(command)
     assert code == 0 and recovered["status"] == "committed", recovered
-    assert claims == 1 and len(log.read_text().splitlines()) == 1
+    calls = [json.loads(row) for row in log.read_text().splitlines()]
+    assert claims == 1 and len(calls) == 1 + auto
+    if auto:
+        assert "resume" in calls[-1] and json.loads(choice_log.read_text())["thread"] in calls[-1]
+    assert _turn_journal(runtime)["receipt"]["lineage"]["todo_id"] == selected
     _, recovered_lease = invoke(lease_command)
     assert recovered_lease["lease"] == lease["lease"]
     rows = [json.loads(line) for line in rollout_event_log_path(runtime, "loopx-turn-fixture").read_text().splitlines()]
@@ -4136,13 +4157,18 @@ def test_claim_ack_loss_before_journal_resumes_the_original_cadence_reservation(
     # Fresh planning is not journal recovery. It may refuse the settled Turn,
     # but cannot repeat its confirmed Host; resume uses the recorded key.
     invoke(command)
-    assert len(log.read_text().splitlines()) == 1
+    assert len(log.read_text().splitlines()) == 1 + auto
     resume_command = [item for index, item in enumerate(command)
                       if item != "--turn-instance-id" and (index == 0 or command[index - 1] != "--turn-instance-id")]
     code, replay = invoke([*resume_command, "--resume-turn-key", recovered["resume_turn_key"]])
     assert code == 0 and replay["replayed"] is True, replay
     assert all(value is False for value in replay["effects"].values()), replay
-    assert len(log.read_text().splitlines()) == 1
+    assert len(log.read_text().splitlines()) == 1 + auto
+    if auto:
+        code, waiting = invoke([*resume_command, "--turn-instance-id", "subsequent-turn"])
+        assert code and waiting["status"] == "interval_wait", waiting
+        assert not waiting["effects"]["host_invoked"] and not waiting["effects"]["quota_spent"]
+        assert len(log.read_text().splitlines()) == 2
 
 
 def test_uses_effect_bound_start_identity_requires_validator_for_generic_cli() -> None:
