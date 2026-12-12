@@ -20,6 +20,13 @@ export interface GoalTodoProgress {
 /** Matches boilerplate Goal-advancement prefixes emitted by Core todos when repeating the Goal title. */
 const GOAL_SUMMARY_PREFIX = /^(?:(?:推进|执行|完成|处理|继续|跟进)?(?:当前)?(?:目标|任务|goal)|(?:advance|continue|work\s+on|complete|execute|pursue)\s+(?:(?:this|the)\s+)?goal|goal)\s*[:：\-–—]\s*/i;
 
+/** The daemon's goalCreateRequest persists the first task in the creation language. */
+const GOAL_COMPLETION_PREFIXES = ['[P1] 推进目标直到满足：', '[P1] Advance the goal until it is met: '];
+
+export function repeatsCompletion(text: string, completion: string | undefined): boolean {
+  return !!completion && GOAL_COMPLETION_PREFIXES.some(prefix => text === prefix + completion);
+}
+
 /** System-generated bootstrap / domain-adapter boilerplate that adds zero real Goal context. */
 const PLACEHOLDER_GOAL_TEXT = [
   /^initial\s+routing\s+is\s+owned\s+by\s+the\s+connected\s+domain\s+adapter\.?$/i,
