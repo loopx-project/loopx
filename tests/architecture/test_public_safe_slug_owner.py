@@ -41,7 +41,6 @@ from loopx.capabilities.periodic_report import (
     bindings,
     core,
 )
-from loopx.control_plane.handoff import review_batch
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 OWNER_PATH = "loopx/public_safe_text.py"
@@ -74,10 +73,6 @@ CONSUMERS: dict[str, tuple[ModuleType, str]] = {
     "loopx/capabilities/periodic_report/core.py": (core, "PUBLIC_SAFE_SLUG_PATTERN"),
     "loopx/capabilities/issue_fix/periodic_report.py": (
         issue_fix_report,
-        "PUBLIC_SAFE_SLUG_PATTERN",
-    ),
-    "loopx/control_plane/handoff/review_batch.py": (
-        review_batch,
         "PUBLIC_SAFE_SLUG_PATTERN",
     ),
 }
