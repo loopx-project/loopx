@@ -11,7 +11,9 @@ import os
 from pathlib import Path
 import plistlib
 import re
+import signal
 import subprocess
+import time
 
 from . import native_account_store as accounts
 
@@ -138,13 +140,147 @@ def owners(exe, frontend, ps_text):
 FOCUS = '''ObjC.import("AppKit");
 function run(argv) {
   var app = $.NSRunningApplication.runningApplicationWithProcessIdentifier(Number(argv[0]));
-  if (!app || app.isTerminated) throw Error("App terminated");
+  if (!app || (typeof app.isNil === "function" && app.isNil()) || app.isTerminated) return "detached";
   var target = $.NSAppleEventDescriptor.descriptorWithProcessIdentifier(Number(argv[0]));
   var event = $.NSAppleEventDescriptor.appleEventWithEventClassEventIDTargetDescriptorReturnIDTransactionID(
     0x61657674, 0x72617070, target, -1, 0);
   var error = Ref(); event.sendEventWithOptionsTimeoutError(1, 5, error);
   if (ObjC.unwrap(error[0]) || !app.activateWithOptions(3)) throw Error("Could not focus App");
+  return "focused";
 }'''
+
+DETACHED_GRACE_SECONDS = 10.0
+DETACHED_SHUTDOWN_SECONDS = 5.0
+SINGLETON_LOCKS = ('SingletonLock', 'SingletonSocket', 'SingletonCookie')
+
+
+def _parse_etime(raw):
+    text = raw.strip()
+    if not text:
+        return None
+    days = 0
+    if '-' in text:
+        day_part, text = text.split('-', 1)
+        if not day_part.isdigit():
+            return None
+        days = int(day_part)
+    parts = text.split(':')
+    if len(parts) not in (2, 3) or not all(part.isdigit() for part in parts):
+        return None
+    if len(parts) == 2:
+        hours, minutes, seconds = 0, int(parts[0]), int(parts[1])
+    else:
+        hours, minutes, seconds = int(parts[0]), int(parts[1]), int(parts[2])
+    return float(days * 86400 + hours * 3600 + minutes * 60 + seconds)
+
+
+def _inspect_owner_process(pid, exe):
+    """Verify current-user ownership, executable match, and elapsed age via ps."""
+    result = subprocess.run(['/bin/ps', '-o', 'uid=,etime=,command=', '-p', str(pid)],
+                            capture_output=True, text=True)
+    if result.returncode != 0:
+        return False, None
+    lines = [line.strip() for line in result.stdout.splitlines() if line.strip()]
+    if not lines:
+        return False, None
+    fields = lines[0].split(maxsplit=2)
+    if len(fields) != 3 or not fields[0].isdigit():
+        raise ValueError('App ownership could not be verified before detached recovery; inspect before retrying')
+    uid = int(fields[0])
+    command = fields[2]
+    if uid != os.getuid() or not (command == str(exe) or command.startswith(str(exe) + ' ')):
+        raise ValueError('App ownership changed before detached recovery; inspect before retrying')
+    return True, _parse_etime(fields[1])
+
+
+def _focus_running(pid):
+    try:
+        completed = subprocess.run(['/usr/bin/osascript', '-l', 'JavaScript', '-', str(pid)],
+                                   input=FOCUS, text=True, check=True, capture_output=True)
+    except subprocess.CalledProcessError:
+        raise ValueError('Could not focus the running App; inspect or quit it locally and retry') from None
+    stdout = getattr(completed, 'stdout', None)
+    if isinstance(stdout, str) and stdout.strip() == 'detached':
+        return 'detached'
+    return 'focused'
+
+
+def _clear_stale_singleton_locks(frontend):
+    """Remove Chromium Singleton* symlinks only after confirming no process owns frontend."""
+    if not frontend.is_dir() or frontend.is_symlink():
+        return
+    for name in SINGLETON_LOCKS:
+        entry = frontend / name
+        try:
+            if entry.is_symlink():
+                entry.unlink()
+        except FileNotFoundError:
+            pass
+
+
+def _recover_detached(exe, spec, pid):
+    """Recover a Codex process detached from the active GUI session (e.g. after WindowServer restart)."""
+    present, age = _inspect_owner_process(pid, exe)
+    if not present:
+        if running(exe, spec) is None:
+            return 'recovered', pid
+        raise ValueError('App ownership changed during detached recovery; inspect before retrying')
+    if age is None:
+        raise ValueError(f'Running App process {pid} is not registered in the GUI session; inspect or quit it locally and retry')
+    if age < DETACHED_GRACE_SECONDS:
+        # Freshly started processes may still be checking into Launch Services.
+        grace_steps = max(1, int((DETACHED_GRACE_SECONDS - age) / 0.25))
+        for _ in range(grace_steps):
+            time.sleep(0.25)
+            current = running(exe, spec)
+            if current is None:
+                return 'recovered', pid
+            if current != pid:
+                raise ValueError('App ownership changed during startup; inspect before retrying')
+            if _focus_running(pid) == 'focused':
+                return 'focused', pid
+        present, _ = _inspect_owner_process(pid, exe)
+        if not present:
+            if running(exe, spec) is None:
+                return 'recovered', pid
+            raise ValueError('App ownership changed during detached recovery; inspect before retrying')
+    current = running(exe, spec)
+    if current is None:
+        return 'recovered', pid
+    if current != pid:
+        raise ValueError('App ownership changed before detached recovery; inspect before retrying')
+    present, _ = _inspect_owner_process(pid, exe)
+    if not present:
+        if running(exe, spec) is None:
+            return 'recovered', pid
+        raise ValueError('App ownership changed before detached recovery; inspect before retrying')
+    if _focus_running(pid) == 'focused':
+        return 'focused', pid
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except ProcessLookupError:
+        pass
+    except PermissionError:
+        raise ValueError(f'Cannot stop detached App process {pid}; quit it locally and retry') from None
+    last_error = None
+    shutdown_steps = max(1, int(DETACHED_SHUTDOWN_SECONDS / 0.1))
+    for _ in range(shutdown_steps):
+        try:
+            if running(exe, spec) is None:
+                return 'recovered', pid
+            last_error = None
+        except ValueError as exc:
+            # Dying helper children can briefly outlive the terminated root.
+            last_error = exc
+        time.sleep(0.1)
+    try:
+        if running(exe, spec) is None:
+            return 'recovered', pid
+    except ValueError as exc:
+        last_error = exc
+    if last_error is not None:
+        raise last_error
+    raise ValueError(f'Detached App process {pid} did not exit after SIGTERM; stop it locally and retry')
 
 
 def check_provider(spec, role="gpt"):
@@ -246,24 +382,30 @@ def open_codex(home, spec, *, preflight, role="gpt", dry_run=False):
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         preflight()
         pid = running(exe, spec)
+        recovered_pid = None
         if pid:
-            subprocess.run(['/usr/bin/osascript', '-l', 'JavaScript', '-', str(pid)],
-                           input=FOCUS, text=True, check=True, capture_output=True)
-            return dict(result, action='focused', pid=pid)
+            if _focus_running(pid) == 'focused':
+                return dict(result, action='focused', pid=pid)
+            state, recovered_pid = _recover_detached(exe, spec, pid)
+            if state == 'focused':
+                return dict(result, action='focused', pid=pid)
         subprocess.run(['/usr/bin/codesign', '--verify', '--deep', '--strict', str(bundle)],
                        check=True, capture_output=True)
         spec['frontend'].mkdir(mode=0o700, parents=True, exist_ok=True)
+        _clear_stale_singleton_locks(spec['frontend'])
         env = clean_env(spec, home)
         env['CODEX_ELECTRON_USER_DATA_PATH'] = str(spec['frontend'])
         child = subprocess.Popen([str(exe), '--user-data-dir=' + str(spec['frontend'])],
                                  env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                                  start_new_session=True)
         # Hold the lock until the child owns its frontend, preventing a double-click race.
-        import time
         for _ in range(50):
             if child.poll() is not None:
                 raise ValueError('App exited during startup; inspect the App locally')
             if running(exe, spec) == child.pid:
-                return dict(result, action='launch-requested', pid=child.pid)
+                launched = dict(result, action='launch-requested', pid=child.pid)
+                if recovered_pid is not None:
+                    launched['recovered_detached_pid'] = recovered_pid
+                return launched
             time.sleep(0.1)
         raise ValueError('App ownership was not confirmed within five seconds; inspect before retrying')
