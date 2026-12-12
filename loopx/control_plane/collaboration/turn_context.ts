@@ -93,6 +93,63 @@ function visibleRows(rows: JsonObject[], prioritizeAssessments: boolean): JsonOb
 }
 
 const RETURN_ATTENTION_LIMIT = 4;
+const INCOMING_ATTENTION_LIMIT = 4;
+const INCOMING_ATTENTION_STEP_RANK: Readonly<Record<string, number>> = {
+  assess_request: 0,
+  recover_evidence: 1,
+  reconcile_reservation: 2,
+  return_answer: 3,
+  review_request_work: 4,
+};
+const INCOMING_ATTENTION_DECISIONS = new Set(["adopt", "defer", "reject", "no_change"]);
+
+function incomingStepRank(step: unknown): number {
+  return typeof step === "string" && Object.prototype.hasOwnProperty.call(INCOMING_ATTENTION_STEP_RANK, step)
+    ? INCOMING_ATTENTION_STEP_RANK[step]! : -1;
+}
+
+function incomingRequestAttention(rows: JsonObject[]): JsonObject {
+  const incoming = rows
+    .filter(row => row.direction === "incoming" && incomingStepRank(row.step) >= 0)
+    .sort((left, right) => incomingStepRank(left.step) - incomingStepRank(right.step));
+  const items = incoming.slice(0, INCOMING_ATTENTION_LIMIT).map(row => {
+    const item: JsonObject = {
+      request_id: row.request_id,
+      request_revision: row.request_revision,
+      step: row.step,
+      decision: row.decision ?? null,
+    };
+    for (const field of ["source_agent_id", "agent_id", "goal_ref", "todo_ids"] as const) {
+      if (row[field] !== undefined) item[field] = row[field];
+    }
+    return item;
+  });
+  return {count: incoming.length, items, omitted_count: incoming.length - items.length};
+}
+
+function requireIncomingAttention(value: unknown): {count: number; items: JsonObject[]} {
+  if (value === undefined) return {count: 0, items: []};
+  const attention = requireJsonObject(value, "delegation incoming attention");
+  const count = attention.count, omitted = attention.omitted_count;
+  if (typeof count !== "number" || !Number.isSafeInteger(count) || count < 0
+      || typeof omitted !== "number" || !Number.isSafeInteger(omitted) || omitted < 0
+      || !Array.isArray(attention.items) || attention.items.length > INCOMING_ATTENTION_LIMIT
+      || count !== attention.items.length + omitted) {
+    throw new EffectRuntimeRequestError("invalid delegation incoming attention");
+  }
+  const items = attention.items.map(raw => {
+    const item = requireJsonObject(raw, "delegation incoming attention item");
+    const decision = item.decision;
+    if (typeof item.request_id !== "string" || !BARE_SHA256_PATTERN.test(item.request_id)
+        || typeof item.request_revision !== "number" || !Number.isSafeInteger(item.request_revision)
+        || item.request_revision < 1 || incomingStepRank(item.step) < 0
+        || (decision !== null && (typeof decision !== "string" || !INCOMING_ATTENTION_DECISIONS.has(decision)))) {
+      throw new EffectRuntimeRequestError("invalid delegation incoming attention item");
+    }
+    return item;
+  });
+  return {count, items};
+}
 
 function peerReturnNeedsAttention(row: JsonObject): boolean {
   return canSurfacePeerReturns(row.direction, row.step)
@@ -166,6 +223,7 @@ export function projectDelegationTurnItems(params: JsonObject): JsonObject {
   return {...(planning ? {planning_request: planning} : {}), items: visibleRows(rows, params.prioritize_assessments === true),
     incoming_count: rows.filter(row => row.direction === "incoming").length,
     outgoing_count: rows.filter(row => row.direction === "outgoing").length,
+    incoming_attention: incomingRequestAttention(rows),
     return_attention: peerReturnAttention(rows)};
 }
 
@@ -203,6 +261,12 @@ export function projectDelegationTurnContext(params: JsonObject): JsonObject {
   }
   const incoming = total("incoming_count"), outgoing = total("outgoing_count");
   const visible = visibleRows(rows, params.prioritize_assessments === true);
+  const incomingAttention = batches.map(batch => requireIncomingAttention(batch.incoming_attention));
+  const incomingAttentionCount = incomingAttention.reduce((sum, batch) => sum + batch.count, 0);
+  const incomingAttentionItems = incomingAttention
+    .flatMap(batch => batch.items)
+    .sort((left, right) => incomingStepRank(left.step) - incomingStepRank(right.step))
+    .slice(0, INCOMING_ATTENTION_LIMIT);
   const attention = batches.map(batch => requirePeerReturnAttention(batch.return_attention));
   const attentionCount = attention.reduce((sum, batch) => sum + batch.count, 0);
   const attentionItems = attention.flatMap(batch => batch.items).slice(0, RETURN_ATTENTION_LIMIT);
@@ -211,6 +275,8 @@ export function projectDelegationTurnContext(params: JsonObject): JsonObject {
       request_id: planning.request_id, request_revision: planning.request_revision}} : {}),
     count_unit: "request", items: visible, incoming_count: incoming, outgoing_count: outgoing,
     omitted_count: incoming + outgoing - visible.length,
+    incoming_attention: {count: incomingAttentionCount, items: incomingAttentionItems,
+      omitted_count: incomingAttentionCount - incomingAttentionItems.length},
     return_attention: {count: attentionCount, items: attentionItems,
       omitted_count: attentionCount - attentionItems.length},
     scan_complete: params.scan_complete === true && params.unavailable_count === 0,

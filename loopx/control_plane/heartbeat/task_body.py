@@ -80,10 +80,8 @@ def bind_exact_turn_settlement_task_body(
         # only reusable wake templates need the substitution instruction.
         bound = bound.replace(f"{HEARTBEAT_TURN_BOOTSTRAP_RULE}\n", "", 1)
     return (
-        f"{bound}\n\nFor accountable delivery, execute "
-        "`interaction_contract.cli_channel.settlement_plan.ordered_steps` "
-        "in order using its exact identity and effect id. Do not fall back "
-        "to static unbound refresh or spend commands."
+        f"{bound}\n\nUse `interaction_contract.cli_channel.settlement_plan.ordered_steps` "
+        "in order with exact identity and effect id. Never use static unbound refresh/spend."
     )
 
 
@@ -159,7 +157,6 @@ If the result says `should_run=false`:
   do exactly one bounded safe-bypass step from the Priority Stack that does not
   depend on that gate; validate and follow the current settlement plan.
   Under `NOTIFY`, report the result and open user todos, or the gate if none.
-  Under `DONT_NOTIFY`, stay quiet after the work.
 - If `effective_action=monitor_quiet_skip`, receipt/stall is written; quiet
   unless replan. On receipt write failure, retry same id. No edits/spend;
   receipts do not self-stop.
@@ -174,8 +171,7 @@ If the result says `should_run=false`:
   Report new evidence only under `NOTIFY`.
   Still do not launch/stop/restart/sync/design code or mutate production unless
   `should_run=true` or the user explicitly authorizes it.
-- Otherwise, do not do implementation work, adapter work, file edits, research,
-  or project exploration in this turn. Follow the user-channel rule above.
+- Otherwise, follow the user-channel rule without doing project work.
 
 If the result says `should_run=true`:
 
@@ -296,8 +292,7 @@ def render_brief_heartbeat_task_body(
     )
     return f"""Advance `{goal_id}` from `{active_state}`.
 
-Brief detail:
-`{compact_prompt_command}`.
+Detail: `{compact_prompt_command}`.
 {scope_block}
 
 {HEARTBEAT_TURN_BOOTSTRAP_RULE}
@@ -315,22 +310,19 @@ Fail:quiet.
 {HEARTBEAT_VISION_WRITEBACK_RULE_SHORT}
 {scheduler_rule}
 
-`should_run=false`: follow user channel; `monitor_quiet_skip` records
-receipt/stall. Wait: one allowed read-only poll; use current monitor/auxiliary
-contract for new evidence. Retry a failed receipt with its same id.
+`should_run=false`: follow user channel. `monitor_quiet_skip`: receipt/stall;
+retry with the same id on failure. Wait: one allowed read-only poll;
+new evidence uses the monitor/auxiliary contract.
 `agent_read_required`: drain/read/triage before work; settle/ACK.
 
-`should_run=true`: read compact, `status --limit 3`, and
-`review-packet --handoff-only`; obey quota authority/outcome/handoff.
-Outcome-floor recovery: evidence or blocker.
+`should_run=true`: read compact, `status --limit 3`, `review-packet --handoff-only`.
+Follow quota/outcome/handoff. Outcome-floor recovery: evidence or blocker.
 {HOST_LOOP_QUOTA_DISPATCH_RULE}
 {reward_memory_rule}
 {HOST_LOOP_TODO_CLOSEOUT_COMPACT_RULE}
 Finish Goal only on terminal no-follow-up.
 
-Do not spend for quiet skips, preflight failures, blocker-only turns,
-dry runs, or duplicate accounting. Output only under
-`user_channel.notify=NOTIFY`; otherwise stay quiet.
+No spend: quiet skip, failed preflight, blocker-only turn, dry run, duplicate accounting.
 
 {HOST_LOOP_SAFETY_RULE}
 {RUNTIME_REPAIR_ROUTING_RULE}
@@ -391,8 +383,8 @@ Preflight fail: quiet; no work/spend.
 
 `agent_read_required`: drain/read/triage before work; settle/ACK.
 
-Output policy: authority=`interaction_contract.user_channel.notify`;
-external=`NOTIFY`; quiet_missing_action=`internal_repair`.
+`interaction_contract.user_channel.notify` controls output. Report on `NOTIFY`;
+when quiet, repair missing action projections internally.
 {HEARTBEAT_QUIET_COMPLETION_RULE}
 
 If `should_run=false`: `monitor_quiet_skip` -> receipt/stall; quiet unless
@@ -412,7 +404,7 @@ If `should_run=true`:
 {reward_memory_rule}
 2. Goal-owned blocker: stop its path. Under `NOTIFY`, send a concrete
    blocker-push in the user's language;
-   under `DONT_NOTIFY`, repair internally and stay quiet.
+   under `DONT_NOTIFY`, repair internally.
    Dependency/sibling todos: record; continue audit.
 3. If `effective_action=outcome_floor_recovery` or
    `recovery_delivery_allowed=true` or
@@ -423,7 +415,6 @@ If `should_run=true`:
    `notify=DONT_NOTIFY`; quiet no-op needs false and `user_channel.notify=DONT_NOTIFY`.
    Then follow `heartbeat_recommendation`:
    `run_first_read_only_map`: exact real-map, validate/save/projected settlement;
-   notify only under `NOTIFY`;
    `mapped_noop_if_unchanged` plus
    `stop_if_unchanged=true` means quiet no-op if no new instruction/evidence/
    todo/stale source/safe handoff.
@@ -443,12 +434,11 @@ If `should_run=true`:
    use `{cli_bin} todo add --goal-id {goal_id} --role user --task-class user_gate|user_action`
    for owner todos and `--role agent` for agent todos, not prose.
    {HOST_LOOP_TODO_CLOSEOUT_COMPACT_RULE}
-9. Settle through the current plan; actual class/scale/outcome, no defaults.
-   Accountable progress precedes its spend; preserve complete output. Optional
-   post-spend refresh is state-only, never another accountable progress record.
+9. Settle actual class/scale/outcome without defaults. Write progress before
+   spend; keep complete output. Optional post-spend refresh is state-only.
 
-No spend for quiet skips, preflight failures, blocker-only turns, dry runs,
-self-cancel turns or duplicate accounting. Follow the output policy above.
+No spend for quiet skips, failed preflight, blocker-only turns, dry runs,
+self-cancel or duplicate accounting.
 
 {policy_tail}"""
 def render_visible_goal_task_body(
