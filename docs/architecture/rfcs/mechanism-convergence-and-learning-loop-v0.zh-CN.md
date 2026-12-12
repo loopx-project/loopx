@@ -276,6 +276,38 @@ Complete Turn 来源。已保存的执行尝试和受支持的回滚继续使用
 关闭后，已排队的督办动作也不得继续催办。对照开启和关闭两组，核对实际交付、
 漏跟进、重复提醒、额外模型调用和人工介入成本。
 
+#### 5.7.1 Workbench 的职责迁移与代码退役
+
+以 [Workbench 的督办服务](../../../apps/workbench/packages/daemon/src/steward-supervision.ts)
+为例，先收敛授权和通知判断，再迁移巡检。**管家决定是否跟进委派，Workbench 负责
+读取会话事实、校验授权和执行宿主操作。** 下面按调用方列出拟议改动。
+
+| 现有路径 | 收敛后的职责与删除条件 |
+| --- | --- |
+| [Web 端](../../../apps/workbench/packages/web/src/loopx/supervision.ts)的 `executeLoopSupervision` 和 `useLoopMatterState` 都能逐项授权。后台在派发时调用 `autoGrantLoopTaskIfEligible`，还会定期调用 `reconcileStandingLoopSupervision` 补授权。 | 先让后台用同一条规则处理范围启停、新任务派发和重启补查。保留逐任务授权作为操作边界，显式撤销优先。范围接口能回读已授权、已撤销和跳过原因后，删除 Web 端的批量授权与撤销循环、`selectTasksForStandingSupervision` 自动补授及本地补授尝试记录。前端只提交用户选择并呈现回执。 |
+| [派发](../../../apps/workbench/packages/daemon/src/steward-dispatch.ts)和[主会话唤醒](../../../apps/workbench/packages/daemon/src/steward-main-wake.ts)用 `willAutoRetryFailedTask`、`willAutoReviewIdleTask` 预测是否暂缓通知，`tick` 再判断是否执行。 | 让普通会话的重试和评审路径在安排动作时记录对应任务和 Turn 的处理状态。派发与唤醒共读该状态，移除对未来动作的预测。保留发送前的新旧 Turn 核对和执行前的授权复核。若动作被撤销、耗尽或中断，重新检查是否仍欠原对话一次通知。 |
+| `tick` 扫描线程，`emitPeriodicLoopPatrolSummaries` 按父会话重算阻塞、待验收和摘要指纹。 | 将 `inspectTurn`、`detectNoProgressLoop`、`parseWorkerCloseout` 的结果按授权投影为会话事实。两种管家触发方式共用这些事实和[委派观察](../../../loopx/control_plane/collaboration/steward_monitor_presets.ts)的 `evaluateDelegationObservation`。仅对能核实原委派关联的工作，由管家统一判断停滞、合并提醒。覆盖原有提醒及去重后，移除该范围的定时汇总和为它重复进行的扫描。 |
+| `reviewTask` 既收集证据，也能触发返工。[收件箱](../../../apps/workbench/packages/daemon/src/steward-inbox.ts)展示问题、告警与验收结果。 | 保留普通会话的错误分类、限次重试、授权检查和人工验收入口。把证据读取与返工发送分开。自报完成仍待核验，管家读取已有评审结论，避免再次发起同一轮评审。已由 Goal 接管时，停用 Workbench 对该工作的自动重试和返工，收件箱只展示原执行链返回的状态。 |
+
+**切换边界。** 管家的观察范围与宿主的操作授权分开保存。开启 Monitor 不得自动授予重试或返工权限。
+沿原派发记录核对委派 ID、版本、任务、Turn 和回传目标。向管家提供所需的状态和证据引用，
+不复制会话全文。若两个入口同时要求返工，执行方按同一任务、Turn 和评审轮次只受理一次。
+结果未知时先查原回执。Workbench 的临时错误恢复仍遵守认证失效和额度耗尽时的暂停条件。
+
+**验收示例。** 在没有子任务时开启督办并明确授权后续任务，关闭页面后派发任务，再重启后台并重开页面。
+任务只能获得一次有效授权。随后撤销该授权，重开页面或后台补查均不得恢复它。
+另用一项已获重试授权的任务模拟临时失败、重试成功、交付待核验。主会话只收到一次待核验提醒。
+在重试前关闭督办时，旧重试不得执行，原失败仍应可见。
+
+先对同一批授权记录只读比较新旧判断，核对遗漏、误报和额外调用。
+每次只切换一个范围内的一种动作，切换前核清在途操作，回退时沿用原回执。
+独立运行的 Workbench 和无法关联委派的普通会话保留本地路径。
+只有最后一个消费者迁出后，才删除对应的定时器、存储读写和兼容分支。
+用 [Web 主会话](../../../apps/workbench/packages/web/test/main-conversations.test.ts)、
+[后台督办](../../../apps/workbench/packages/daemon/test/steward-supervision.test.ts)和
+[唤醒](../../../apps/workbench/packages/daemon/test/steward-main-wake.test.ts)测试验证上述场景，
+包括越权读取、只读任务返工和跨范围通知均被拒绝。
+
 ## 6. 备选方案、参照与主要代价
 
 | 方案 | 取舍与选择 |

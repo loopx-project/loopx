@@ -309,6 +309,52 @@ Disabling supervision must also suppress queued reminders. Compare actual
 deliveries, missed follow-ups, duplicate reminders, extra model calls and human
 intervention costs with supervision on and off.
 
+#### 5.7.1 Workbench responsibilities and code retirement
+
+For the [Workbench supervision service](../../../apps/workbench/packages/daemon/src/steward-supervision.ts),
+consolidate grant and notification decisions before moving patrols. **The steward
+decides whether a delegation needs follow-up. Workbench reads session facts,
+checks grants and performs Host operations.** The proposed changes below identify
+the callers that must migrate.
+
+| Current path | Target responsibility and removal condition |
+| --- | --- |
+| In the [web client](../../../apps/workbench/packages/web/src/loopx/supervision.ts), both `executeLoopSupervision` and `useLoopMatterState` can issue individual grants. The daemon calls `autoGrantLoopTaskIfEligible` at dispatch and periodically runs `reconcileStandingLoopSupervision`. | Have the daemon apply one rule on scope changes, new dispatch and restart reconciliation. Keep per-task grants as the action boundary and respect explicit revocation. Once the scope endpoint reports grants, revocations and reasons for skips, remove the client's bulk grant and revoke loops, automatic grants via `selectTasksForStandingSupervision` and local tracking of grant attempts. The client submits the user's choice and displays receipts. |
+| [Dispatch](../../../apps/workbench/packages/daemon/src/steward-dispatch.ts) and [main conversation wake](../../../apps/workbench/packages/daemon/src/steward-main-wake.ts) use `willAutoRetryFailedTask` and `willAutoReviewIdleTask` to predict whether to defer notification. The `tick` loop evaluates eligibility again. | Record the task and Turn's handling state when the ordinary session schedules a retry or review. Dispatch and wake read that state and retire the predictions. Keep the stale Turn check before sending and recheck authority before acting. On revocation, exhaustion or interruption, check whether the original conversation is still owed a notification. |
+| The `tick` loop scans threads. `emitPeriodicLoopPatrolSummaries` recomputes blockers, pending reviews and digest fingerprints per parent conversation. | Expose authorized session facts from `inspectTurn`, `detectNoProgressLoop` and `parseWorkerCloseout`. Both steward triggers consume these facts and [delegation observation](../../../loopx/control_plane/collaboration/steward_monitor_presets.ts) through `evaluateDelegationObservation`. Only for work with a verified link to the original delegation, let the steward assess stalls and group reminders. Retire that scope's periodic digest and redundant scans once coverage and deduplication match. |
+| `reviewTask` collects evidence and can dispatch rework. The [inbox](../../../apps/workbench/packages/daemon/src/steward-inbox.ts) presents questions, alerts and review outcomes. | Keep ordinary session error classification, bounded retries, grant checks and manual acceptance controls. Separate evidence reads from rework dispatch. Worker claims remain pending verification. The steward consumes the existing verdict without launching the same review twice. Once a Goal takes over, disable automatic Workbench retries and rework for that task. The inbox displays the original execution path's status. |
+
+**Cutover boundary.** Keep the steward's observation scope separate from Host
+grants. Enabling a monitor cannot authorize retry or rework. Check the request ID,
+revision, task, Turn and return destination against the original dispatch record.
+Expose only the necessary status and evidence references to the steward. Keep
+the full transcript local. If both triggers request rework for the same task,
+Turn and review round, admit it once. Resolve unknown outcomes from the original
+receipt. Preserve Workbench retry pauses for expired authentication and exhausted
+quota.
+
+**Acceptance examples.** Enable supervision with no child tasks, explicitly
+authorize future tasks, close the page, dispatch a task, restart the daemon
+and reopen the page.
+Expect one effective grant. Revoke it and verify that neither reopening the page
+nor daemon reconciliation restores it. On a separate task with a retry grant,
+simulate a transient failure, a successful retry and a result awaiting
+verification. The main conversation
+should receive one pending-verification notice. If supervision is disabled
+before retry, suppress the old retry and keep the original failure visible.
+
+Compare both decisions read-only on the same authorized records, checking
+omissions, false alarms and extra calls. Switch one action in one scope at a
+time, reconcile in-flight operations before switching and retain receipts on
+rollback. Keep the local path for standalone Workbench and ordinary sessions
+without a verified delegation link. Remove a timer, storage access or
+compatibility branch only after its last consumer migrates. Extend the
+[web conversation](../../../apps/workbench/packages/web/test/main-conversations.test.ts),
+[daemon supervision](../../../apps/workbench/packages/daemon/test/steward-supervision.test.ts)
+and [wake](../../../apps/workbench/packages/daemon/test/steward-main-wake.test.ts)
+tests to cover these cases and reject unauthorized reads, rework on read-only
+tasks and notifications outside the authorized scope.
+
 ## 6. Alternatives, references and principal costs
 
 | Option | Trade-off and selection |
