@@ -39,6 +39,8 @@ export type EventType =
   /** The thread's native goal changed or was cleared; the card reads it. */
   | 'goal.updated'
   | 'goal_surface.changed'
+  | 'goal_execution_mode.changed'
+  | 'goal_inline_turns.updated'
   | 'approval.request'
   | 'approval.resolved'
   /** Deferred model capabilities changed. Broadcast only, never stored in an event log. */

@@ -3,6 +3,12 @@ import { readFileSync } from 'node:fs';
 const args = process.argv.slice(2);
 if (args.includes('--version')) console.log('loopx ' + (process.env.FAKE_LOOPX_VERSION || '1.4.2'));
 else if (args.at(-1) === 'registry') console.log(JSON.stringify({ ok: true, goals: JSON.parse(readFileSync(args[args.indexOf('--registry') + 1], 'utf8')).goals }));
+else if (args.includes('quota') && args.includes('status')) {
+  console.log(JSON.stringify({ ok: true, groups: { eligible: [
+    { goal_id: 'foreign', quota: { token_budget: 7 } },
+    { goal_id: 'g', quota: { tokens_used: 80, token_budget: 320 }, project_asset: { stop_condition: 'goal_complete' } },
+  ] } }));
+}
 else if (args.includes('run-once')) {
   if (args.includes('--execute') || args[args.indexOf('--goal-id') + 1] !== 'g-a'
       || args[args.indexOf('--agent-id') + 1] !== 'registered-agent') process.exit(1);
