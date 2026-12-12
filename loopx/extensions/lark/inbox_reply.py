@@ -715,6 +715,7 @@ def _deliver_lark_inbox_outbound(
     publisher_attempt_recorder: PublisherAttemptRecorder | None = None,
     short_message_limit: int | None = DEFAULT_LARK_TEXT_LIMIT,
     finalize_reactions: bool = True,
+    record_event_receipt: bool = True,
     attachment_keys: tuple[str, ...] = (),
     attachment_names: tuple[str, ...] = (),
     image_keys: tuple[str, ...] = (),
@@ -1175,6 +1176,7 @@ def _deliver_lark_inbox_outbound(
     receipt_persist_error: str | None = None
     if (
         verified
+        and record_event_receipt
         and source_message_id
         and isinstance(source_event, Mapping)
         and isinstance(source_event.get("event_id"), str)
@@ -1282,6 +1284,7 @@ def reply_lark_event_inbox(
     publisher_attempt_recorder: PublisherAttemptRecorder | None = None,
     short_message_limit: int | None = DEFAULT_LARK_TEXT_LIMIT,
     finalize_reactions: bool = True,
+    record_event_receipt: bool = True,
     attachment_keys: tuple[str, ...] = (),
     attachment_names: tuple[str, ...] = (),
     image_keys: tuple[str, ...] = (),
@@ -1334,6 +1337,7 @@ def reply_lark_event_inbox(
         publisher_attempt_recorder=publisher_attempt_recorder,
         short_message_limit=short_message_limit,
         finalize_reactions=finalize_reactions,
+        record_event_receipt=record_event_receipt,
         attachment_keys=attachment_keys,
         attachment_names=attachment_names,
         image_keys=image_keys,
@@ -1358,6 +1362,7 @@ def verify_lark_inbox_reply(
     source_membership_verifier: Callable[[], bool] | None = None,
     source_authority_verifier: SourceAuthorityVerifier | None = None,
     finalize_reactions: bool = True,
+    record_event_receipt: bool = True,
     attachment_keys: tuple[str, ...] = (),
     attachment_names: tuple[str, ...] = (),
     image_keys: tuple[str, ...] = (),
@@ -1554,16 +1559,29 @@ def verify_lark_inbox_reply(
         message_id=source_message_id, source_event=source_event,
         provider_receipt=str(attempt.get("idempotency_key") or preview.get("idempotency_key") or provider_message_id),
         reply_message_id=provider_message_id, runner=runner, finalize_reactions=finalize_reactions,
+        record_event_receipt=record_event_receipt,
     )
 
 
-def _verified_reply_result(*, project: str | Path, config_path: str | Path, config: Mapping[str, Any],
-                           message_id: str, source_event: Mapping[str, Any] | None,
-                           provider_receipt: str, reply_message_id: str,
-                           runner: CommandRunner, finalize_reactions: bool) -> dict[str, Any]:
+def _verified_reply_result(*, project: str | Path, config_path: str | Path,
+                           message_id: str | None, runner: CommandRunner, finalize_reactions: bool,
+                           config: Mapping[str, Any] | None = None,
+                           source_event: Mapping[str, Any] | None = None,
+                           provider_receipt: str | None = None,
+                           reply_message_id: str | None = None,
+                           record_event_receipt: bool = False) -> dict[str, Any]:
     """Completion still waits for the existing reaction-cleanup owner."""
     receipt_persisted: bool | None = None
-    if message_id and isinstance(source_event, Mapping) and isinstance(source_event.get("event_id"), str) and source_event["event_id"]:
+    if (
+        record_event_receipt
+        and config is not None
+        and message_id
+        and isinstance(source_event, Mapping)
+        and isinstance(source_event.get("event_id"), str)
+        and source_event["event_id"]
+        and provider_receipt
+        and reply_message_id
+    ):
         try:
             record_verified_reply_receipt(
                 config, message_id, event_id=source_event["event_id"],
@@ -1584,7 +1602,7 @@ def _verified_reply_result(*, project: str | Path, config_path: str | Path, conf
         "ok": ok,
         "verification_performed": True,
         "reply_verified": True,
-        "receipt_persisted": receipt_persisted,
+        **({"receipt_persisted": receipt_persisted} if receipt_persisted is not None else {}),
         **({"blocker": "reply_receipt_persistence_failed"} if receipt_persisted is False else {}),
         "reaction_cleanup_verified": finalize_reactions and cleanup.get("ok") is True,
         "reaction_cleanup_deferred": not finalize_reactions,

@@ -1036,3 +1036,88 @@ def test_reply_receipt_persistence_failure_surfaces_unrecorded_status_and_recove
         if ("+messages-reply" in args or "+messages-send" in args) and "--dry-run" not in args
     ]
     assert len(send_calls_after) == 1
+
+
+def test_multipart_partial_readback_failure_withholds_event_receipt_until_full_batch_verified(
+    tmp_path: Path,
+) -> None:
+    """If part 2 fails readback, event-level reply receipt must NOT be recorded until full batch recovery."""
+    from test_lark_inbox_reactions import _fixture
+    from test_lark_rich_parts import RichProvider
+
+    from loopx.extensions.lark.event_inbox import acknowledge_lark_event_inbox, ingest_lark_event_inbox
+    from loopx.extensions.lark.inbox_reply import reply_lark_event_inbox, verify_lark_inbox_reply
+    from loopx.extensions.lark.routed_inbox import (
+        material_review_page,
+        material_review_page_existing_receipts,
+        verify_material_review_page,
+    )
+
+    config, _inbox, project = _fixture(tmp_path)
+    cfg_doc = json.loads(config.read_text(encoding="utf-8"))
+    cfg_doc["capture_scope"] = "configured_chat_all"
+    cfg_doc["material_review"] = {"enabled": True, "drain_limit": 3}
+    config.write_text(json.dumps(cfg_doc), encoding="utf-8")
+    assert ingest_lark_event_inbox(
+        project=project,
+        config_path=config,
+        events=[{
+            "schema_version": "lark_event_inbox_event_v0",
+            "event_id": "evt_multipart_mat_1",
+            "message_id": "om_multipart_mat_1",
+            "chat_id": cfg_doc["reply"]["chat_id"],
+            "create_time": "2026-08-26T00:00:00Z",
+            "content": "Ordinary group material needing a long multipart reply.",
+        }],
+        execute=True,
+    )["ok"] is True
+
+    scope = {"project": project, "config_path": config}
+    page = material_review_page(**scope, limit=2)
+    reference = page["material_review_page_ref"]
+    item = next(row for row in page["items"] if row["message_id"] == "om_multipart_mat_1")
+    message_id = item["message_id"]
+
+    long_markdown = "\n\n".join(f"段落 {idx}：" + ("甲" * 600) for idx in range(30))
+    provider = RichProvider()
+    provider.unreadable.add("om_part_1")
+    attempts: list[dict[str, object]] = []
+
+    partial = reply_lark_event_inbox(
+        project=project,
+        config_path=config,
+        message_id=message_id,
+        text=long_markdown,
+        content_format="markdown",
+        short_message_limit=None,
+        execute=True,
+        runner=provider,
+        delivery_attempt_recorder=attempts.append,
+    )
+    assert partial["reply_verified"] is False
+    assert attempts, "multipart batch attempt must be recorded for recovery"
+
+    # Part 0 succeeded, part 1 failed readback -> NO event-level reply receipt may exist yet.
+    existing_before = material_review_page_existing_receipts(**scope, page=page)
+    assert not any(row.get("message_id") == message_id for row in existing_before), existing_before
+
+    # Once part 1 readback recovers, verify_lark_inbox_reply commits the event receipt without resending.
+    sends_before_recovery = len(provider.sent)
+    provider.unreadable.discard("om_part_1")
+    recovered = verify_lark_inbox_reply(
+        project=project,
+        config_path=config,
+        message_id=message_id,
+        text=long_markdown,
+        attempt=attempts[-1],
+        runner=provider,
+    )
+    assert recovered["ok"] is True and recovered["reply_verified"] is True
+    assert recovered.get("receipt_persisted") is True
+    assert len(provider.sent) == sends_before_recovery
+
+    existing_after = material_review_page_existing_receipts(**scope, page=page)
+    assert any(row.get("message_id") == message_id for row in existing_after), existing_after
+    assert acknowledge_lark_event_inbox(**scope, message_ids=[message_id], execute=True)["ok"] is True
+    verified_page = verify_material_review_page(**scope, page=page, expected=reference)
+    assert verified_page["ok"] is True and verified_page["settled_count"] == 1
