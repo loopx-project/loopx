@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -428,6 +428,48 @@ const waitUntil = async (condition: () => boolean, label = 'condition') => {
     await new Promise(resolve => setTimeout(resolve, 15));
   }
 };
+
+test('Pi sees pending input until the final queue item is withdrawn or delivered', { timeout: 10_000 }, async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'pi-waiting-'));
+  const store = new Store(dir);
+  const log = join(dir, 'queue-path');
+  const adapter = new PiRpcAdapter([process.execPath, fixture], { FAKE_PI_QUEUE_LOG: log });
+  const manager = new ThreadManager(store, new Map([['pi', adapter]]), [dir], new AttachmentStore(dir));
+  try {
+    const { id } = await manager.createThread({ agent: 'pi', cwd: dir });
+    await manager.startTurn(id, { text: 'first' });
+    await waitUntil(() => existsSync(log + '1'), 'first statistics request');
+    const marker = readFileSync(log + '1', 'utf8');
+    assert.ok(marker);
+    assert.equal(existsSync(marker), false);
+    const enqueue = async (text: string) => {
+      const result = await manager.startTurn(id, { text, queue: true, fromUser: true });
+      assert.ok('queued' in result);
+      assert.equal(existsSync(marker), true);
+      return result.id;
+    };
+    const first = await enqueue('edit me');
+    const last = await enqueue('take back');
+    manager.removeQueued(id, first);
+    assert.equal(existsSync(marker), true);
+    manager.removeQueued(id, last);
+    assert.equal(existsSync(marker), false);
+    await enqueue('delivered');
+    writeFileSync(log + '1.release', '');
+    await waitUntil(() => existsSync(log + '2'), 'queued statistics request');
+    const events = () => manager.listEvents(id, 0);
+    assert.ok(events().some(e => e.type === 'message.delta' && String(e.data.text).includes('delivered')));
+    assert.equal(existsSync(marker), true);
+    writeFileSync(log + '2.release', '');
+    await waitUntil(() => store.getThread(id)?.status === 'idle', 'delivery settled');
+    assert.equal(existsSync(marker), false);
+    assert.equal(events().filter(e => e.type === 'turn.done').length, 2);
+  } finally {
+    await manager.shutdown();
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
 
 for (const overlap of ['admission', 'context'] as const) {
   test(`queued guidance survives Pi continuation during ${overlap} lookup`, { timeout: 12_000 }, async () => {

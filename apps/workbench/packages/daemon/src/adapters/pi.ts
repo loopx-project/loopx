@@ -4,8 +4,8 @@ import { isCompaction, trackCompaction } from './compaction.js';
 import { PlanReply } from './plan-reply.js';
 import { sessionEnvironment } from './types.js';
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
-import { existsSync, readdirSync, readFileSync } from 'node:fs';
-import { homedir } from 'node:os';
+import { existsSync, readdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
+import { homedir, tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { mkdir, open, readdir, readFile, writeFile } from 'node:fs/promises';
 import { createHash, randomUUID } from 'node:crypto';
@@ -537,6 +537,7 @@ class PiSession implements AgentSession {
     private readonly child: ChildProcessWithoutNullStreams,
     private readonly label: string,
     private readonly owner: string,
+    private readonly queueMarker?: string,
   ) {
     child.stdout.setEncoding('utf8');
     child.stdout.on('data', (chunk: string) => this.onData(chunk));
@@ -558,13 +559,30 @@ class PiSession implements AgentSession {
   ): PiSession {
     const [bin, ...base] = command;
     const owner = randomUUID();
+    const queueMarker = env.LOOPX_WORKBENCH_PI_THREAD ? join(tmpdir(), `loopx-pi-input-${owner}`) : undefined;
     const child = spawn(bin, [...base, '--mode', 'rpc', ...extraArgs], {
       cwd,
       stdio: ['pipe', 'pipe', 'pipe'],
       detached: process.platform !== 'win32',
-      env: { ...process.env, ...env, LOOPX_WORKBENCH_PI_PROCESS_OWNER: owner },
+      env: { ...process.env, ...env, LOOPX_WORKBENCH_PI_PROCESS_OWNER: owner, LOOPX_WORKBENCH_PI_PENDING_INPUT: queueMarker },
     });
-    return new PiSession(child, label, owner);
+    return new PiSession(child, label, owner, queueMarker);
+  }
+
+  // The extension decides whether to continue before Pi sends agent_settled
+  // over RPC. Publish only a process-local hint, never the queue or its data.
+  private queuedInput = false;
+
+  setQueuedInput(pending: boolean): void {
+    if (!this.queueMarker || this.queuedInput === pending || (pending && this.exited)) return;
+    try {
+      if (pending) writeFileSync(this.queueMarker, '', { flag: 'wx', mode: 0o600 });
+      else unlinkSync(this.queueMarker);
+      this.queuedInput = pending;
+    } catch (err) {
+      if (!pending && (err as NodeJS.ErrnoException).code === 'ENOENT') this.queuedInput = false;
+      else console.warn('[pi] could not signal pending input');
+    }
   }
 
   /** A session for a thread. pi saves it, so it can be resumed later and from the terminal. */
@@ -805,6 +823,7 @@ class PiSession implements AgentSession {
   private onExit(code: number | null, signal: string | null | NodeJS.Signals): void {
     if (this.exited) return;
     this.exited = true;
+    this.setQueuedInput(false);
     void this.close().catch(error => console.error('[pi] process cleanup failed:', error));
     const err = new Error(`${this.label} exited (code=${code}, signal=${signal})`);
     for (const [, p] of this.pending) p.reject(err);

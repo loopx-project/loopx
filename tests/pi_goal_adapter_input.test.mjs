@@ -96,8 +96,9 @@ async function harness(t, { prime = true } = {}) {
     busy: () => { idle = false; }, probes: () => probes};
 }
 
-test("Workbench restart restores only the original RPC session timer and calls Quota before the next message", async t => {
-  const keys = ["LOOPX_WORKBENCH_PI_PROCESS_OWNER", "LOOPX_WORKBENCH_PI_THREAD", "LOOPX_WORKBENCH_PI_WAKE"];
+function workbenchEnvironment(t) {
+  const keys = ["LOOPX_WORKBENCH_PI_PROCESS_OWNER", "LOOPX_WORKBENCH_PI_THREAD",
+    "LOOPX_WORKBENCH_PI_WAKE", "LOOPX_WORKBENCH_PI_PENDING_INPUT"];
   const previous = keys.map(k => process.env[k]);
   t.after(() => keys.forEach((k, i) => {
     if (previous[i] == null) delete process.env[k];
@@ -105,6 +106,36 @@ test("Workbench restart restores only the original RPC session timer and calls Q
   }));
   process.env.LOOPX_WORKBENCH_PI_PROCESS_OWNER = "hub";
   process.env.LOOPX_WORKBENCH_PI_THREAD = "thread";
+  delete process.env.LOOPX_WORKBENCH_PI_WAKE;
+  delete process.env.LOOPX_WORKBENCH_PI_PENDING_INPUT;
+}
+
+test("Workbench shutdown cancels a queue wait even if the pending check fires after withdrawal", async t => {
+  workbenchEnvironment(t);
+  const h = await harness(t, {prime: false});
+  const marker = path.join(h.directory, "queued");
+  process.env.LOOPX_WORKBENCH_PI_PENDING_INPUT = marker;
+  await fs.writeFile(marker, "");
+  await h.restart();
+  h.ctx.mode = "rpc";
+  const check = Promise.withResolvers();
+  t.mock.method(globalThis, "setTimeout", callback => {
+    check.resolve(callback);
+    return {unref() {}};
+  });
+  await h.settle();
+  const retry = await check.promise;
+  assert.equal(h.probes(), 0);
+  await h.emit("session_shutdown");
+  await fs.unlink(marker);
+  await retry();
+  assert.equal(h.probes(), 0);
+  assert.deepEqual(h.outgoing, []);
+  assert.equal((await h.read()).autoResume, true);
+});
+
+test("Workbench restart restores only the original RPC session timer and calls Quota before the next message", async t => {
+  workbenchEnvironment(t);
   const h = await harness(t, {prime: false});
   const normal = cliReply;
   cliReply = () => ({ should_run: false, scheduler_hint: {

@@ -23,6 +23,7 @@ if (process.env.FAKE_PI_CHILDREN && !args.includes('--no-mcp')) {
   await once(child.stdout, 'data');
   appendFileSync(process.env.FAKE_PI_CHILDREN, JSON.stringify({ pid: child.pid, kind: args[0] === 'mcp' ? 'mcp' : 'session' }) + '\n');
 }
+let statsRead = 0;
 const catalogState = () => process.env.FAKE_PI_CATALOG_FILE ? JSON.parse(readFileSync(process.env.FAKE_PI_CATALOG_FILE, 'utf8')) : {};
 if (process.env.FAKE_PI_PROBE_LOG) appendFileSync(process.env.FAKE_PI_PROBE_LOG, JSON.stringify({ kind: args[0] === 'mcp' ? 'mcp' : args.includes('--no-session') ? 'catalog' : 'session', noMcp: args.includes('--no-mcp') }) + '\n');
 // `pi mcp list --json` is a shell command, not an RPC session: FAKE_PI_MCP=1 reports the zai vision
@@ -250,6 +251,16 @@ rl.on('line', (line) => {
         cost: 0.02,
         contextUsage: { tokens: contextUnknown ? null : 1200, contextWindow: 200000, percent: contextUnknown ? null : 0.6 },
       });
+      if (process.env.FAKE_PI_QUEUE_LOG && process.env.LOOPX_WORKBENCH_PI_THREAD) {
+        const signal = process.env.FAKE_PI_QUEUE_LOG + ++statsRead;
+        const release = signal + '.release';
+        writeFileSync(signal, process.env.LOOPX_WORKBENCH_PI_PENDING_INPUT ?? '');
+        return watchFile(release, { interval: 10 }, () => {
+          if (!existsSync(release)) return;
+          unwatchFile(release);
+          answer();
+        });
+      }
       const delay = Number(process.env.FAKE_PI_STATS_DELAY_MS);
       return delay ? setTimeout(answer, delay) : answer();
     }

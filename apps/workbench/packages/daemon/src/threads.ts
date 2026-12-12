@@ -425,7 +425,7 @@ export class ThreadManager {
   );
 
   /** Turns in flight. `cancelRequested` covers cancels that arrive before the agent session exists. */
-  private readonly running = new Map<string, { turnId: string; cancelRequested: boolean; since: string }>();
+  private readonly running = new Map<string, { turnId: string; cancelRequested: boolean; since: string; fromQueue?: boolean }>();
   readonly inputs = new UserInputs(
     (thread, turn, type, data) => this.emitThreadEvent(thread, turn, type, data),
     submission => this.acceptInput(submission),
@@ -3381,8 +3381,7 @@ export class ThreadManager {
         this.store.transaction(() => this.store.routerSignals.record(signalKeys, threadId, queued.id, 'queued', thread.cwd));
         queued.routerSignalKeys = signalKeys;
       }
-      this.queues.set(threadId, [...queue, queued]);
-      this.emitThreadEvent(threadId, null, 'thread.updated', {});
+      this.setQueue(threadId, [...queue, queued]);
       return { queued: true, id: queued.id };
     }
 
@@ -3474,7 +3473,7 @@ export class ThreadManager {
           const now = this.store.getThread(threadId)?.writing;
           if (now) this.store.setThreadWriting(threadId, { stage: now.stage, file: now.file });
         }
-        this.running.set(threadId, { turnId, cancelRequested: false, since: new Date().toISOString() });
+        this.running.set(threadId, { turnId, fromQueue, cancelRequested: false, since: new Date().toISOString() });
         this.modelQueues.delete(threadId);
         this.store.updateThread(threadId, { status: 'running', workMode: thread.workMode ?? 'execute', hubTurnAt: new Date().toISOString() }, { touch: !input.childTaskReport });
         if (thread.title === 'New thread' && !input.voiceSummary && !input.childTaskReport) {
@@ -3805,6 +3804,7 @@ export class ThreadManager {
   private finishQueueDispatch(threadId: string): void {
     this.dispatchingQueues.delete(threadId);
     this.startNextQueued(threadId);
+    this.syncQueuedInput(threadId);
     if (!this.dispatchingQueues.has(threadId) && this.store.getThread(threadId)?.status === 'idle') {
       this.emitThreadEvent(threadId, null, 'thread.updated', {});
     }
@@ -3822,9 +3822,17 @@ export class ThreadManager {
     this.setQueue(threadId, [{ ...q, error: message || 'Message delivery failed' }, ...(this.queues.get(threadId) ?? [])]);
   }
 
+  private syncQueuedInput(threadId: string): void {
+    // Dequeue transfers ownership through async admission to the foreground
+    // turn. Do not signal an empty queue in either handoff window.
+    this.sessions.get(threadId)?.setQueuedInput?.(this.dispatchingQueues.has(threadId)
+      || !!this.running.get(threadId)?.fromQueue || !!this.queues.get(threadId)?.some(q => !q.error));
+  }
+
   private setQueue(threadId: string, queue: QueuedTurn[]): void {
     if (queue.length) this.queues.set(threadId, queue);
     else this.queues.delete(threadId);
+    this.syncQueuedInput(threadId);
     this.emitThreadEvent(threadId, null, 'thread.updated', {});
   }
 
@@ -4106,6 +4114,7 @@ export class ThreadManager {
       this.reportTurns.delete(turnId);
       if (!this.nativeTurns.get(thread.id)?.size) this.inputs.cancel(thread.id, undefined, true);
       if (this.running.get(thread.id)?.turnId === turnId) this.running.delete(thread.id);
+      this.syncQueuedInput(thread.id);
       this.clearModelQueue(thread.id, turnId);
       const nativeTurn = this.nativeTurns.get(thread.id)?.values().next().value;
       if (nativeTurn && !this.running.has(thread.id)) {
@@ -4494,6 +4503,7 @@ export class ThreadManager {
     });
     this.personalScopes.set(thread.id, personalScope);
     this.sessions.set(thread.id, session);
+    this.syncQueuedInput(thread.id);
     this.sessionAdapters.set(thread.id, adapter);
     const onClosed = (session as { onClosed?: (listener: () => void) => unknown }).onClosed;
     if (typeof onClosed === 'function' && onClosed.length >= 1) {
