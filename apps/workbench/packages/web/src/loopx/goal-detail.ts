@@ -46,6 +46,7 @@ export interface LoopxGoalDetail {
   activationState: string;
   status: string | null;
   waitingOn: string | null;
+  nextAction?: string | null;
   recommendedAction: string | null;
   userTodos: LoopxTodoGroup;
   agentTodos: LoopxTodoGroup;
@@ -132,6 +133,7 @@ export function parseGoalDetail(payload: unknown, goalId: string): LoopxGoalDeta
     activationState: typeof row.activation_state === 'string' ? row.activation_state : 'unknown',
     status: typeof row.status === 'string' ? row.status : null,
     waitingOn: typeof row.waiting_on === 'string' ? row.waiting_on : null,
+    nextAction: typeof row.active_state_next_action === 'string' ? row.active_state_next_action : null,
     recommendedAction: typeof row.recommended_action === 'string' ? row.recommended_action : null,
     userTodos: group(row.user_todos),
     agentTodos: group(row.agent_todos),

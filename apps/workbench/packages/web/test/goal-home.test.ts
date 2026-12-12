@@ -1,0 +1,174 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import * as React from 'react';
+import { act, create, type ReactTestInstance, type ReactTestRenderer } from 'react-test-renderer';
+import { GoalDetails } from '../src/components/GoalDetails';
+import { t } from '../src/i18n';
+import { parseObservation } from '../src/loopx/acceptance';
+import { parseGoalDetail } from '../src/loopx/goal-detail';
+import { goalHome } from '../src/loopx/goal-home';
+import type { LoopxGoal } from '../src/loopx/status';
+
+Object.assign(globalThis, { React });
+const goal: LoopxGoal = {
+  goalId: 'launch', title: 'Launch review', objective: 'Make every decision traceable to a source.',
+  status: 'active', activationState: 'active', parentId: null, agents: [], lifecyclePhase: null, updatedAt: null,
+};
+const item = (todo_id: string, text: string, status = 'open') => ({ todo_id, text, status });
+const payload = (row: object = {}) => ({ goal_filter: goal.goalId, attention_queue: { items: [{ goal_id: goal.goalId, ...row }] } });
+
+test('Leaving the overview during an acceptance read cancels both pending writes', async () => {
+  const saved = globalThis.fetch;
+  const contract = { acceptance_tree: {
+    schema_version: 'loopx_goal_acceptance_tree_v0', revision: 1,
+    gates: [{ id: 'source', title: 'Check sources', check_argv: ['verify'] }],
+    pending_owner_gate: { gate_id: 'proposal', reason: 'Change a criterion' },
+  } };
+  const acceptance = parseObservation({ schema_version: 'goal_acceptance_observation_projection_v0',
+    goal_id: goal.goalId, coverage: 'partial', goal_acceptance_contract: contract });
+  let writes = 0;
+  let renderer: ReactTestRenderer | undefined;
+  try {
+    for (const label of [t('loopx.accept.tree.runTree'), t('loopx.accept.tree.ownerGateReject')]) {
+      let resolveRead: ((value: Response) => void) | undefined;
+      globalThis.fetch = async (input, init) => {
+        if (init?.method === 'POST') { writes++; return Response.json({}); }
+        if (String(input).includes('goal-acceptance')) return new Promise(resolve => { resolveRead = resolve; });
+        return Response.json(payload());
+      };
+      await act(async () => {
+        renderer = create(React.createElement(GoalDetails, {
+          goalId: goal.goalId, goal: { ...goal, acceptance }, section: 'overview', onBrowseFiles() {},
+          threads: [{ id: 'bound', loopxInfo: { goalId: goal.goalId } } as never],
+        }));
+      });
+      await act(async () => { renderer!.root.find(n => n.type === 'button' && n.children.includes(label)).props.onClick(); });
+      assert.ok(resolveRead);
+      await act(async () => renderer!.unmount());
+      await act(async () => resolveRead!(Response.json({
+        ok: true, goal_id: goal.goalId, provider_revision: 'revision', goal_acceptance_contract: contract,
+      })));
+    }
+    assert.equal(writes, 0);
+  } finally {
+    await act(async () => renderer?.unmount());
+    globalThis.fetch = saved;
+  }
+});
+
+test('Only current intent supports exploration. A check objective is never the Goal, nor is a repeated bootstrap task a next step', () => {
+  const detail = parseGoalDetail(payload({
+    agent_todos: { items: [item('a', '[P1] Advance goal: ' + goal.objective)] },
+    active_state_next_action: 'Initial routing is owned by the connected domain adapter.',
+  }), goal.goalId);
+  const home = goalHome(detail, goal, null);
+  assert.equal(home.directions.length >= 4, true);
+  assert.ok(home.directions.every(s => s.evidence === goal.objective && !s.title.includes('Advance goal')));
+  const empty = goalHome(parseGoalDetail(payload(), goal.goalId), { ...goal, objective: null }, {
+    objective: 'Only the first deliverable', gates: [], metrics: [], pendingOwnerGate: null, revision: 1,
+    firstScreenMode: 'compact_gates', activeTier: 'default_on', pairedAbbaActive: false,
+    outOfTreeSealActive: false, l4BranchingActive: false, milestoneStatus: 'active',
+  });
+  assert.equal(empty.heading, goal.title);
+  assert.equal(empty.objective, null);
+  assert.deepEqual(empty.directions, []);
+});
+
+test('Actionable work uses the selected Goal, prioritizes owner input and never inherits another item’s pick', () => {
+  const state = (id: string, text: string) => goalHome(parseGoalDetail(payload({
+    active_state_next_action: 'Review the two proposals',
+    user_todos: { items: [item('closed', 'Old request', 'done'), item('decision', 'Choose a reviewer')] },
+    agent_todos: { items: [item(id, text)] },
+  }), goal.goalId), goal, null);
+  const initial = state('a', 'Compare proposals');
+  assert.equal(initial.directions[0].title, 'Choose a reviewer');
+  assert.ok(initial.directions.some(row => row.title === 'Review the two proposals'));
+  const picked = initial.directions.find(row => row.title === 'Compare proposals')!;
+  assert.equal(picked.destination, 'tasks');
+  assert.ok(!state('b', picked.title).directions.some(row => row.id === picked.id));
+  assert.ok(!state('a', 'Updated task').directions.some(row => row.id === picked.id));
+});
+
+test('Overview retries reads, reveals the full revision only on demand and keeps previews, choices and undo separate from execution', async () => {
+  const saved = globalThis.fetch;
+  const calls: string[] = [];
+  const original = '原始目标。'.repeat(250) + 'Original end';
+  let detailFail = true, foreign = true;
+  let rows: object = {};
+  let renderer: ReactTestRenderer | undefined;
+  Object.assign(globalThis, { document: { addEventListener() {}, removeEventListener() {} } });
+  globalThis.fetch = async (input, init) => {
+    const path = String(input);
+    calls.push((init?.method ?? 'GET') + ' ' + path);
+    if (path.includes('todo/detail')) return Response.json({ ...item('approval', 'Review a proposal'), role: 'user', goal_id: goal.goalId });
+    if (path.includes('goal-acceptance')) return Response.json({
+      ok: true, goal_id: foreign ? 'other' : goal.goalId,
+      goal_acceptance_contract: { goal_objective: { revision: 1, original_objective: original, objective: 'Current revision' } },
+    });
+    if (path.includes('goal-results')) return Response.json({ items: [], next_cursor: null, unavailable_count: 0, unavailable_todo_ids: [] });
+    return detailFail ? Response.json({}, { status: 502 }) : Response.json(payload(rows));
+  };
+  const page = (hostId: string) => React.createElement(GoalDetails, {
+    goalId: goal.goalId, goal, hostId, threads: [], directReader: true, section: 'overview', onBrowseFiles() {},
+  });
+  const root = () => renderer!.root;
+  const button = (label: string) => root().find(node => node.type === 'button' &&
+    (node.children.includes(label) || node.props['aria-label'] === label));
+  const click = async (node: ReactTestInstance) => act(async () => { node.props.onClick(); });
+  const ideas = () => root().findByProps({ className: 'goal-home-ideas' }).findAllByType('button');
+  const next = () => root().findByProps({ className: 'goal-home-step' }).findByType('h3').children.join('');
+  try {
+    await act(async () => { renderer = create(page('local')); });
+    assert.equal(root().findAllByProps({ role: 'alert' }).length, 1);
+    detailFail = false;
+    await click(button(t('common.retry')));
+    assert.equal(calls.length, 2);
+    assert.equal(ideas().length, 3);
+    await click(button(t('loopx.home.read')));
+    assert.equal(root().findAllByProps({ role: 'alert' }).length, 1);
+    assert.ok(!JSON.stringify(renderer!.toJSON()).includes('Original end'));
+    foreign = false;
+    await click(button(t('common.retry')));
+    assert.ok(JSON.stringify(renderer!.toJSON()).includes(original));
+    await click(button(t('common.close')));
+    const initial = next();
+    const titles = () => ideas().map(row => row.findByType('b').children.join(''));
+    const first = titles();
+    await click(button(t('loopx.home.more')));
+    assert.ok(titles().every(title => !first.includes(title)));
+    await click(button(t('loopx.home.more')));
+    await click(ideas()[0]);
+    assert.equal(next(), initial);
+    assert.ok(root().findByType('blockquote').children.includes(goal.objective!));
+    await click(button(t('loopx.home.adopt')));
+    assert.equal(next(), first[0]);
+    assert.equal(calls.length, 4, 'preview and adopt perform no reads or writes');
+    await click(button(t('loopx.home.files')));
+    assert.equal(root().findByProps({ 'data-testid': 'managed-goal-tab-files' }).props['aria-current'], 'page');
+    await click(root().findByProps({ 'data-testid': 'managed-goal-tab-overview' }));
+    assert.equal(next(), first[0]);
+    await click(button(t('loopx.home.undo')));
+    assert.equal(next(), initial);
+    await click(button(t('loopx.home.adjust')));
+    await click(root().findAllByProps({ className: 'goal-home-option' })[0]);
+    await click(button(t('loopx.home.adopt')));
+    await act(async () => { renderer!.update(page('remote')); });
+    assert.equal(next(), initial, 'a same-named Goal from a different host starts with its own suggestions');
+    rows = { user_todos: { items: [item('approval', 'Review a proposal')] }, agent_todos: { items: [item('a', 'Gather sources')] } };
+    await click(button(t('loopx.goal.refresh')));
+    await click(ideas()[0]);
+    await click(button(t('loopx.home.adopt')));
+    assert.equal(next(), 'Gather sources');
+    rows = { user_todos: { items: [item('approval', 'Review a proposal')] }, agent_todos: { items: [item('b', 'Gather sources')] } };
+    await click(button(t('loopx.goal.refresh')));
+    assert.equal(next(), 'Review a proposal', 'a different task with the same text does not inherit a pick');
+    await click(button(t('entity.openTask')));
+    assert.ok(calls.some(call => call.endsWith('todo/detail?goal_id=launch&todo_id=approval&role=user')));
+    assert.equal(root().findByProps({ 'data-inspector-todo': 'approval' }).type, 'aside');
+    assert.ok(calls.every(call => call.startsWith('GET ') && !call.includes('surface')));
+  } finally {
+    await act(async () => renderer?.unmount());
+    globalThis.fetch = saved;
+    Reflect.deleteProperty(globalThis, 'document');
+  }
+});
