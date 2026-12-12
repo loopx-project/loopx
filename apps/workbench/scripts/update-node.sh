@@ -68,10 +68,18 @@ fi
 revision="$(git rev-parse --verify "$candidate^{commit}")" || fail "cannot resolve update revision"
 new="$(git rev-parse --short "$revision")"
 
+# Keep the same layout as install.sh. Vite resolves shared sources relative to
+# apps/workbench, so both directories must come from one immutable revision.
+app_path=''
 if git cat-file -e "$revision:apps/workbench/package.json" 2>/dev/null; then
-  app_tree="$revision:apps/workbench"
+  if git cat-file -e "$revision:loopx/control_plane" 2>/dev/null; then
+    set -- "$revision" -- apps/workbench loopx/control_plane
+    app_path=/apps/workbench
+  else
+    set -- "$revision:apps/workbench"
+  fi
 elif git cat-file -e "$revision:package.json" 2>/dev/null; then
-  app_tree="$revision"
+  set -- "$revision"
 else
   fail "no workbench package in $git_root"
 fi
@@ -85,25 +93,27 @@ if [ "$dry" = 1 ]; then
   exit 0
 fi
 
-# A snapshot per version, so the previous one stays to fall back on. It lives next to the ones
-# agents have been making by hand; the state home passed in is where the daemon keeps its data.
-snap="$HOME/.local/share/loopx-workbench-$new"
-if [ ! -d "$snap" ]; then
-  say "extracting the committed tree into ${snap##*/}"
-  mkdir -p "$snap" || fail "cannot create release snapshot"
-  archive="$(mktemp "$snap.archive.XXXXXX")" || fail "cannot create snapshot archive"
-  if ! git archive --format=tar --output="$archive" "$app_tree" || ! tar -C "$snap" -xf "$archive"; then
-    rm -rf "$snap" "$archive"
-    fail "cannot extract release snapshot"
-  fi
-  rm -f "$archive"
+# Never install over an earlier build or remove somebody else's snapshot on failure.
+releases="$HOME/.local/share"
+mkdir -p "$releases" || fail "cannot create release directory"
+bundle="$releases/loopx-workbench-$new"
+if ! mkdir "$bundle" 2>/dev/null; then
+  bundle="$(mktemp -d "$bundle.XXXXXXXX")" || fail "cannot create release snapshot"
 fi
-say "building ${snap##*/}"
-if ! ( cd "$snap" && npm install --no-audit --no-fund >/dev/null 2>&1 && npm run build >/dev/null 2>&1 ); then
-  rm -rf "$snap"
+snap="$bundle$app_path"
+say "extracting the committed tree into ${bundle##*/}"
+archive="$bundle/source.tar"
+if ! git archive --format=tar --output="$archive" "$@" || ! tar -C "$bundle" -xf "$archive"; then
+  rm -rf "$bundle"
+  fail "cannot extract release snapshot"
+fi
+rm -f "$archive"
+say "building ${bundle##*/}"
+if ! ( cd "$snap" && npm install --no-audit --no-fund >/dev/null 2>&1 && npm run build >/dev/null 2>&1 \
+    && echo "$new" >.loopx-workbench-release ); then
+  rm -rf "$bundle"
   fail "build failed; the running daemon was left alone"
 fi
-echo "$new" >"$snap/.loopx-workbench-release"
 
 # Its own turns end first, the way restart.sh waits for this hub's.
 busy_seen=''
@@ -123,27 +133,60 @@ done
 pin_dir="$HOME/.config/systemd/user/${service}.service.d"
 pin="$(ls "$pin_dir"/*.conf 2>/dev/null | sort | while IFS= read -r f; do grep -q '^WorkingDirectory=' "$f" && printf '%s\n' "$f"; done | tail -n 1)"
 [ -n "$pin" ] || pin="$pin_dir/90-loopx-workbench-release.conf"
-pin_write() { mkdir -p "$pin_dir"; printf '[Service]\nWorkingDirectory=%s\n' "$1" >"$pin"; }
+# Keep unrelated local Service directives. Rollback restores the original bytes.
+prior_pin=''
+pin_contents() {
+  if [ -z "$prior_pin" ]; then
+    printf '[Service]\nWorkingDirectory=%s\n' "$1"
+  elif [ "$1" = "$workdir" ]; then
+    cat "$prior_pin"
+  else
+    WORKBENCH_NEXT_DIR="$1" awk '
+      /^[[:space:]]*\[/ { service = ($0 ~ /^[[:space:]]*\[Service\][[:space:]]*$/) }
+      service && /^[[:space:]]*WorkingDirectory[[:space:]]*=/ {
+        print "WorkingDirectory=" ENVIRON["WORKBENCH_NEXT_DIR"]
+        changed = 1
+        next
+      }
+      { print }
+      END { if (!changed) print "[Service]\nWorkingDirectory=" ENVIRON["WORKBENCH_NEXT_DIR"] }
+    ' "$prior_pin"
+  fi
+}
+pin_write() {
+  temp="$(mktemp "$pin.tmp.XXXXXXXX")" || return 1
+  if ! pin_contents "$1" >"$temp" || ! mv -f "$temp" "$pin"; then
+    rm -f "$temp"
+    return 1
+  fi
+}
+healthy() {
+  [ "$(systemctl --user show -p WorkingDirectory --value "$service")" = "$1" ] || return 1
+  for _ in $(seq 1 30); do
+    curl -sf -m 2 --unix-socket "$socket" http://localhost/api/health >/dev/null 2>&1 && return 0
+    sleep 1
+  done
+  return 1
+}
 put_back() {
-  [ -n "$workdir" ] && pin_write "$workdir"
-  systemctl --user daemon-reload
-  "$workdir/scripts/restart.sh" --no-build 2>/dev/null || true
+  [ -n "$workdir" ] && pin_write "$workdir" && systemctl --user daemon-reload \
+    && "$workdir/scripts/restart.sh" --no-build && healthy "$workdir" \
+    || fail "rollback failed; check the $service service before retrying"
 }
 
 say "switching the service onto loopx-workbench-$new"
-mkdir -p "$pin_dir"
-[ -f "$pin" ] && cp "$pin" "$pin.bak-$(date -u +%Y%m%dT%H%M%SZ)"
-pin_write "$snap"
+mkdir -p "$pin_dir" || fail "cannot create service pin directory"
+[ ! -L "$pin" ] || fail "the service pin is a symbolic link; it needs a person"
+if [ -f "$pin" ]; then
+  prior_pin="$(mktemp "$pin.bak.XXXXXXXX")" || fail "cannot create service pin backup"
+  cp "$pin" "$prior_pin" || fail "cannot save the previous service pin"
+fi
+pin_write "$snap" || fail "cannot pin the new release"
 if ! systemctl --user daemon-reload || ! "$snap/scripts/restart.sh" --no-build; then
   put_back
   fail "the switch failed; back on ${workdir##*/}"
 fi
-up=0
-for _ in $(seq 1 30); do
-  curl -sf -m 2 --unix-socket "$socket" http://localhost/api/health >/dev/null 2>&1 && { up=1; break; }
-  sleep 1
-done
-if [ "$up" != 1 ]; then
+if ! healthy "$snap"; then
   put_back
   fail "no answer after the switch; rolled back onto ${workdir##*/}"
 fi
