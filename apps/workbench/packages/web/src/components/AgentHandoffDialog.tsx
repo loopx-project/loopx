@@ -9,6 +9,7 @@ import { IconCheck, IconChevron } from './icons';
 function failure(err: unknown) {
   switch (err instanceof LoopxError ? err.code : '') {
     case 'handoff_owner': case 'handoff_local_only': return t('loopx.handoff.owner');
+    case 'handoff_subscription': return t('loopx.handoff.subscriptionError');
     case 'handoff_busy': return t('loopx.handoff.busy');
     case 'handoff_changed': return t('loopx.handoff.changed');
     case 'handoff_conflict': return t('loopx.handoff.conflict');
@@ -17,6 +18,7 @@ function failure(err: unknown) {
     case 'handoff_unread': return t('loopx.handoff.unread');
     case 'handoff_binding': case 'handoff_incomplete': return t('loopx.handoff.binding');
     case 'handoff_cadence': return t('loopx.handoff.cadenceError');
+    case 'handoff_prepare': return t('loopx.handoff.preparationError');
     case 'handoff_activation': return t('loopx.handoff.activationError');
     case 'handoff_continuation': return t('loopx.handoff.continuation');
     case 'handoff_host_wake': return t('loopx.handoff.hostWakeBlocked');
@@ -59,6 +61,7 @@ export function AgentHandoffDialog({ thread, token, onClose, onOpen }: {
   const [preview, setPreview] = useState<AgentHandoffPreview>();
   const [model, setModel] = useState('');
   const [effort, setEffort] = useState('');
+  const [subscription, setSubscription] = useState('');
   const [autoContinue, setAutoContinue] = useState(true);
   const [error, setError] = useState('');
   const [attempt, setAttempt] = useState(0);
@@ -77,6 +80,7 @@ export function AgentHandoffDialog({ thread, token, onClose, onOpen }: {
       if (value.handoff?.phase === 'completed') return current.current(value.handoff);
       const first = value.models[0];
       setModel(value.handoff?.model ?? first.id);
+      setSubscription(value.handoff?.subscriptionSlot ?? '');
       setEffort(value.handoff?.effort ?? (first.efforts.includes('high') ? 'high' : first.efforts[0]));
       if (value.handoff?.autoContinue !== undefined) setAutoContinue(value.handoff.autoContinue);
       setPreview(value);
@@ -94,7 +98,9 @@ export function AgentHandoffDialog({ thread, token, onClose, onOpen }: {
     if (!preview || running) return;
     setRunning(true);
     try {
-      const result = await applyAgentHandoff(token, thread.id, { model, effort, revision: preview.revision, autoContinue });
+      const result = await applyAgentHandoff(token, thread.id, {
+        model, effort, revision: preview.revision, autoContinue, ...(subscription ? { subscriptionSlot: subscription } : {}),
+      });
       if (visible.current) current.current(result.handoff);
     } catch (err) {
       if (!visible.current) return;
@@ -114,6 +120,10 @@ export function AgentHandoffDialog({ thread, token, onClose, onOpen }: {
         {preview.updatedAt && <div className="agent-handoff-row"><span>{t('loopx.handoff.updated')}</span>
           <time dateTime={preview.updatedAt}>{new Date(preview.updatedAt).toLocaleString(localeTag(), { dateStyle: 'medium', timeStyle: 'short' })}</time></div>}
         {stopping && <div className="agent-handoff-row"><span>{t('loopx.handoff.stopping')}</span><strong>{stopping}</strong></div>}
+        {(subscription || !!preview.subscriptionSlots?.length) && <Choice label={t('loopx.handoff.subscription')}
+          items={[{ id: '', label: t('loopx.handoff.accountDefault') },
+            ...(preview.subscriptionSlots ?? []).map(id => ({ id, label: id }))]}
+          value={subscription} locked={locked} onChange={setSubscription} />}
         <Choice label={t('statusPanel.model')} items={preview.models} value={model} locked={locked}
           onChange={id => {
             const levels = preview.models.find(item => item.id === id)!.efforts;

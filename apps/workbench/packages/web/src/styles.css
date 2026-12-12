@@ -4023,6 +4023,8 @@ a.pop-item {
 .handoff-details summary { cursor: pointer; font-size: 13px; }
 .handoff-details pre { white-space: pre-wrap; overflow-wrap: anywhere; font-size: 12px; }
 .agent-handoff { max-height: 92dvh; overflow: auto; }
+.original-continuation-note { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; font-size: 13px; color: var(--muted); }
+.original-continuation-note button { text-decoration: underline; }
 .original-managed-actions .original-continue-toggle:has(.switch) { display: inline-flex; align-items: center; gap: 8px; }
 .agent-handoff-content { min-height: 164px; }
 .agent-handoff-content[aria-busy='true'] { display: grid; place-items: center; color: var(--muted); font-size: 14px; }

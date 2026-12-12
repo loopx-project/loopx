@@ -23,10 +23,18 @@ test('the same loop row opens its exact managed conversation and keeps the verif
   assert.equal(isLoopxRow({ loopx: { goalId: source.goalId, handoff } } as Thread), true);
   const reads: string[] = [];
   let current = true;
+  const rechecks: object[] = [];
+  let enabled = false;
   t.mock.method(globalThis, 'fetch', async (path: string, init: RequestInit) => {
+    if (path.endsWith('/native-turn') && init.method === 'POST') {
+      rechecks.push(JSON.parse(String(init.body)));
+      return Response.json({ ok: true, continue_goal: true, reply_routes: ['group_a', 'group_b'] });
+    }
     assert.equal(init.method ?? 'GET', 'GET');
     reads.push(path);
-    if (path.includes('native-turn?')) return Response.json({ ok: true, available: true, session_id: 'received' });
+    if (path.includes('native-turn?')) return Response.json({ ok: true, available: true, session_id: 'received',
+      continue_goal: enabled, managed_agent_id: 'editor', reply_routes: ['group_a', 'group_b'],
+      continuation: { state: 'workspace_required', checked_at_ms: Date.now() - 150_000 } });
     if (path.endsWith('?goal_id=book&managed_agent_id=editor')) {
       const sibling = { ...session, session_id: 'sibling' };
       return Response.json({ ok: true, schema_version: 'loopx_chat_session_list_v1', goal_id: 'book',
@@ -57,10 +65,15 @@ test('the same loop row opens its exact managed conversation and keeps the verif
   assert.equal(ui.root.findAllByType('textarea').length, 1);
   ui.root.findAllByType('button').find(b => b.children.includes(tr('loopx.attached.source')))!.props.onClick();
   assert.ok(opened);
+  enabled = true;
   await act(async () => ui.update(element(false)));
   await act(async () => ui.update(element(true)));
   assert.match(text(), /Finished proofing/);
   assert.equal(reads.filter(url => url.endsWith('/received')).length, 1);
+  const retry = ui.root.findByProps({ className: 'original-continuation-note' });
+  assert.ok(retry.findByType('span').children.includes(tr('loopx.handoff.workspaceError')));
+  await act(async () => retry.findByType('button').props.onClick());
+  assert.deepEqual(rechecks, [{ agent_id: 'editor', continue_goal: true, reply_routes: ['group_a', 'group_b'] }]);
   current = false;
   await act(async () => ui.update(element(false)));
   await act(async () => ui.update(element(true)));
@@ -90,7 +103,7 @@ test('handoff starts with continuation on and shows the registered minimum witho
   const sent: object[] = [];
   t.mock.method(globalThis, 'fetch', async (path: string, init: RequestInit) => {
     assert.equal(path, '/api/loopx/agent-handoff/external');
-    if (init.method === 'GET') return Response.json({ agentId: 'editor', goalId: 'book', revision: 'revision', cadence,
+    if (init.method === 'GET') return Response.json({ agentId: 'editor', goalId: 'book', revision: 'revision', cadence, subscriptionSlots: ['secondary'],
       models: [{ id: 'example', label: 'Example', efforts: ['low', 'high'] }], continuation: { hostWake: true } });
     assert.equal(init.method, 'POST');
     sent.push(JSON.parse(String(init.body)));
@@ -108,15 +121,36 @@ test('handoff starts with continuation on and shows the registered minimum witho
     const label = ui.root.findByProps({ className: 'agent-handoff-cadence' }).children.join('');
     assert.ok(label.includes(hourLabel.format(12)));
     assert.ok(label.includes(time));
-    if (!autoContinue) {
+    const account = ui.root.find(node => node.props.label === tr('loopx.handoff.subscription')
+      && typeof node.props.onChange === 'function');
+    assert.equal(account.props.value, '');
+    if (autoContinue) {
+      await act(async () => account.props.onChange('secondary'));
+    } else {
       await act(async () => toggle().props.onClick());
       assert.equal(toggle().props['aria-checked'], false);
       assert.equal(ui.root.findAllByProps({ className: 'agent-handoff-cadence' }).length, 0);
     }
     await act(async () => ui.root.findByProps({ className: 'primary' }).props.onClick());
     assert.equal(opened, true);
-    assert.deepEqual(sent.at(-1), { model: 'example', effort: 'high', autoContinue, revision: 'revision' });
+    assert.deepEqual(sent.at(-1), { model: 'example', effort: 'high', autoContinue, revision: 'revision',
+      ...(autoContinue ? { subscriptionSlot: 'secondary' } : {}) });
     await act(async () => ui.unmount());
   }
   assert.equal(sent.length, 2);
+});
+
+test('a long cadence is never labeled stalled while an unavailable checkout gets an explicit recovery', async () => {
+  const { continuationNotice } = await import('../src/components/OriginalConversations');
+  const { t: tr, formatDateTime } = await import('../src/i18n');
+  const now = Date.UTC(2031, 0, 2, 2);
+  const nextAt = now + 720 * 60_000;
+  const snapshot = { state: 'scheduled', checkedAt: now - 200_000, nextAt, worktree: false, action: null };
+  assert.deepEqual(continuationNotice(snapshot, now), { text: tr('loopx.handoff.earliest', formatDateTime(nextAt)), retry: false });
+  assert.deepEqual(continuationNotice(snapshot, nextAt + 1), { text: tr('loopx.handoff.outdated'), retry: true });
+  assert.equal(continuationNotice({ ...snapshot, state: 'workspace_required', checkedAt: now }, now)?.retry, false);
+  assert.equal(continuationNotice({ ...snapshot, state: 'workspace_required' }, now)?.retry, true);
+  assert.deepEqual(continuationNotice({ ...snapshot, state: 'retained_wait', checkedAt: now }, now),
+    { text: tr('loopx.handoff.retainedWait'), retry: false });
+  assert.equal(continuationNotice(undefined, now), null);
 });

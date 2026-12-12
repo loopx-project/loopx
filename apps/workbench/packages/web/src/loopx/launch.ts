@@ -7,6 +7,7 @@ export type GoalPermission = 'read_only' | 'workspace_auto' | 'full_access';
 export interface AgentHandoff {
   phase: 'creating' | 'reading' | 'releasing' | 'activating' | 'completed';
   autoContinue?: boolean;
+  subscriptionSlot?: string;
   source: { goalId: string; agentId: string; goalInstanceId: string | null };
   sessionId?: string;
   turnId?: string;
@@ -21,6 +22,7 @@ export interface HandoffCadence {
 }
 
 export interface AgentHandoffPreview {
+  subscriptionSlots?: string[];
   cadence: HandoffCadence;
   agentId: string;
   goalId: string;
@@ -147,7 +149,7 @@ export function attachedSlice(token: string, threadId: string, event: number, of
 const handoffPath = (threadId: string) => `/api/loopx/agent-handoff/${encodeURIComponent(threadId)}`;
 export const previewAgentHandoff = (token: string, threadId: string, signal: AbortSignal) =>
   call<AgentHandoffPreview>(token, handoffPath(threadId), undefined, signal);
-export const applyAgentHandoff = (token: string, threadId: string, input: { revision: string; model: string; effort: string; autoContinue: boolean }) =>
+export const applyAgentHandoff = (token: string, threadId: string, input: { revision: string; model: string; effort: string; subscriptionSlot?: string; autoContinue: boolean }) =>
   call<{ handoff: AgentHandoff }>(token, handoffPath(threadId), input);
 
 export const fetchGoalCapabilities = (token: string | undefined, signal?: AbortSignal) =>

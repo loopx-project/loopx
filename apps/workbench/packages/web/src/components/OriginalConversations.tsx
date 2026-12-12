@@ -116,6 +116,32 @@ function formatExternalThreadTime(row: HostTurnThread): string | null {
   return row.lastEventAt && Number.isFinite(Date.parse(row.lastEventAt)) ? formatDateTime(row.lastEventAt) : null;
 }
 
+export function continuationNotice(check: ManagedTurnControlState['continuation'], now = Date.now()) {
+  if (!check) return null;
+  const note = (text: string, retry = false) => ({ text, retry });
+  if (check.state === 'scheduled' && check.nextAt && check.nextAt > now) {
+    return note(t('loopx.handoff.earliest', formatDateTime(new Date(check.nextAt).toISOString())));
+  }
+  const age = check.checkedAt ? now - check.checkedAt : 0;
+  if (check.state === 'workspace_required') return age < 120_000
+    ? note(t('loopx.handoff.preparing')) : note(t('loopx.handoff.workspaceError'), true);
+  if (age > 180_000) return note(t('loopx.handoff.outdated'), true);
+  if (check.state === 'admission_failed') return note(t('loopx.handoff.admissionError'), true);
+  if (check.state === 'retained_wait') return note(t('loopx.handoff.retainedWait'));
+  if (check.state === 'no_new_work') return note(t('loopx.handoff.noWork'));
+  if (check.state === 'checking' || check.state === 'eligible' || check.state === 'submitted') {
+    return note(t('loopx.handoff.checkContinuation'));
+  }
+  switch (check.action) {
+    case 'unsettled_host_turn_recovery': return note(t('loopx.handoff.unsettled'), true);
+    case 'peer_coordination_blocked': return note(t('loopx.handoff.peerWait'));
+    case 'quota_skip': return note(t('loopx.handoff.quotaWait'));
+    case 'operator_gate_notify': return note(t('loopx.handoff.approvalNeeded'), true);
+  }
+  if (check.state === 'blocked') return note(t('loopx.handoff.admissionError'), true);
+  return note(t('loopx.handoff.waiting'));
+}
+
 function AgentConversations({ handoffs, initial, goalId, agentId, token, binding, directReader, active = true, externalThreads = [] }: { handoffs?: AgentHandoff[]; initial?: OriginalConversation; directReader?: boolean; active?: boolean; binding?: GoalBinding | null; goalId: string; agentId: string; token?: string; externalThreads?: HostTurnThread[] }) {
   const [selected, select] = useState<OriginalConversation | null>(initial ?? null);
   const [view, setView] = useState<View>({ kind: 'loading' });
@@ -140,6 +166,8 @@ function AgentConversations({ handoffs, initial, goalId, agentId, token, binding
   const actionControllerRef = useRef<AbortController | null>(null);
   const actionGenRef = useRef(0);
   const controlBusy = Boolean(selected && controlBusyOp && controlBusyOp.sessionId === selected.sessionId);
+  // Older hosts only acknowledge configuration writes. Do not replace their receipt with a stale read.
+  const suspendObservation = controlBusy && !!(control?.canPrepare || control?.continuation);
   const activeRef = useRef(active);
   activeRef.current = active;
   const activeTurnRef = useRef<ManagerActiveTurn | null>(activeTurn);
@@ -353,19 +381,26 @@ function AgentConversations({ handoffs, initial, goalId, agentId, token, binding
       setControlError(null);
       return;
     }
+    if (suspendObservation) return;
     const ctrl = new AbortController();
-    setControlError(null);
-    void inspectManagedTurn(selected, token, ctrl.signal)
-      .then(next => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const inspect = async () => {
+      try {
+        const next = await inspectManagedTurn(selected, token, ctrl.signal);
         if (ctrl.signal.aborted) return;
         setControl(next);
         if (next && next.replyRoutes.length > 0) preservedRoutesRef.current = next.replyRoutes;
-      })
-      .catch(() => {
-        if (!ctrl.signal.aborted) setControl(null);
-      });
-    return () => ctrl.abort();
-  }, [selected, canManage, active, token, activeTurn?.turnId]);
+        if (next?.continuation && !activeTurn) timer = setTimeout(inspect, 30_000);
+      } catch {
+        if (!ctrl.signal.aborted) {
+          setControl(null);
+          timer = setTimeout(inspect, 30_000);
+        }
+      }
+    };
+    void inspect();
+    return () => { ctrl.abort(); clearTimeout(timer); };
+  }, [selected, canManage, active, token, activeTurn?.turnId, suspendObservation]);
 
   // Discover Core executors lazily ONLY when launching a new managed session from an empty list.
   useEffect(() => {
@@ -486,13 +521,13 @@ function AgentConversations({ handoffs, initial, goalId, agentId, token, binding
     }
   }
 
-  async function handleToggleContinue() {
+  async function handleToggleContinue(recheck = false) {
     if (!selected || !control || controlBusy) return;
     const sessionId = selected.sessionId;
     const { signal, gen } = nextActionSignal();
     setControlBusyOp({ sessionId, gen });
     setControlError(null);
-    const nextContinue = !control.continueGoal;
+    const nextContinue = recheck || !control.continueGoal;
     const routesToPreserve = control.replyRoutes.length > 0 ? control.replyRoutes : preservedRoutesRef.current;
     try {
       const updated = await configureManagedContinuation(selected, token, signal, {
@@ -502,6 +537,7 @@ function AgentConversations({ handoffs, initial, goalId, agentId, token, binding
       if (signal.aborted || actionGenRef.current !== gen) return;
       if (updated.replyRoutes.length > 0) preservedRoutesRef.current = updated.replyRoutes;
       setControl(prev => ({
+        canPrepare: prev?.canPrepare,
         available: prev?.available ?? updated.available,
         reason: prev?.reason ?? updated.reason,
         continueGoal: updated.continueGoal,
@@ -549,6 +585,7 @@ function AgentConversations({ handoffs, initial, goalId, agentId, token, binding
     </div>
   ) : null;
 
+  const notice = !activeTurn && control?.continueGoal ? continuationNotice(control.continuation) : null;
   const lastMessageAt = view.kind === 'history' ? view.messages.at(-1)?.createdAt : null;
   return <div className="goal-files-reader">
     {externalThreads.length > 0 && <ul className="goal-files-list" data-external-conversations="true">
@@ -610,7 +647,12 @@ function AgentConversations({ handoffs, initial, goalId, agentId, token, binding
             </span>
           )}
         </div>
-        {!control.available && control.reason && <p className="original-control-reason">{control.reason}</p>}
+        {notice && <div className="original-continuation-note" role="status">
+          <span>{notice.text}</span>
+          {notice.retry && <button type="button" className="ghost" disabled={controlBusy}
+            onClick={() => void handleToggleContinue(true)}>{t('loopx.handoff.recheck')}</button>}
+        </div>}
+        {!activeTurn && !control.available && control.reason && <p className="original-control-reason">{control.reason}</p>}
         {controlError && <p role="alert" className="goal-failure">{controlError}</p>}
       </div>
     )}
@@ -713,7 +755,8 @@ export function ManagedConversation({ handoff, threadId, token, active, onSource
   const initial = { goalId, agentId, instance: goalInstanceId, sessionId: handoff.sessionId, updatedAt: null };
   return <section className="thread attached-history" aria-label={t('loopx.handoff.managed')}>
     <div className="attached-tools">
-      <span>{handoff.model} · {handoff.effort}</span>
+      <span>{handoff.model} · {handoff.effort}
+        {handoff.subscriptionSlot && <> · {t('loopx.handoff.subscription')} {handoff.subscriptionSlot}</>}</span>
       {cadence && cadence.minIntervalMinutes > 0 && <span className="agent-handoff-cadence">{cadenceLabel(cadence)}</span>}
       <button className="ghost" type="button" onClick={onSource}>{t('loopx.attached.source')}</button>
     </div>
