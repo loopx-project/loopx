@@ -103,6 +103,17 @@ export interface ManagerSessionSnapshot {
 /** Number of recent messages loaded on initial Steward open and refresh. */
 export const DEFAULT_MANAGER_HISTORY_LIMIT = 30;
 
+/** Only receipts the next tail read could update justify a refresh. */
+export function hasPendingGoalReturns(messages: readonly ManagerMessage[] | null, goalId: string): boolean {
+  if (!messages) return false;
+  return messages.slice(-DEFAULT_MANAGER_HISTORY_LIMIT).some(message => message.delegations?.some(item => {
+    if (item.goalId !== goalId) return false;
+    if (item.returnStatus !== null) return item.returnStatus === 'queued';
+    return item.decision === 'pending' || item.decision === 'not_recorded'
+      || item.decision === 'adopt' || item.decision === 'defer';
+  }));
+}
+
 export interface ManagerTurn {
   turnId: string;
   eventsPath: string;

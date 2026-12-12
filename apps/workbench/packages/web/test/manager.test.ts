@@ -3,7 +3,7 @@ import test from 'node:test';
 
 import {
   applyManagerEvent, applyOlderManagerHistoryPage, buildManagerTurnEventsPath,
-  DEFAULT_MANAGER_HISTORY_LIMIT, loadOlderManagerHistory, mergeManagerMessages,
+  DEFAULT_MANAGER_HISTORY_LIMIT, hasPendingGoalReturns, loadOlderManagerHistory, mergeManagerMessages,
   openGoalStewardSession, openManagerSession, parseManagerActiveTurn, parseManagerHistory, parseManagerHistoryPage,
   parseSseFrame, prependOlderManagerMessages, proxyPathOfCorePath, readManagerSessionSnapshot,
   reconcileManagerSnapshot, streamManagerEvents, switchManagerAgent,
@@ -440,4 +440,22 @@ test('each delegation is scoped to a Goal, recipient, original request and curre
   ]);
   assert.equal(parseManagerHistory(packet)[0]!.delegations?.length, 3);
   assert.equal(parseManagerHistory([{ role: 'agent', collaboration: b }], 'preview')[0]!.delegations?.length, 1);
+});
+
+test('only outstanding receipts in the same Goal and current history page need refreshing', () => {
+  const receipt = { schema_version: 'collaboration_request_readback_v0', request_id: 'r1',
+    agent_id: 'layout', goal_id: 'preview', read_status: 'supplied', decision: 'adopt' };
+  const messages = (patch: Record<string, unknown> = {}) => parseManagerHistory([
+    { role: 'agent', text: 'Preview', collaboration: {...receipt, ...patch} },
+  ]);
+  assert.equal(hasPendingGoalReturns(null, 'preview'), false);
+  assert.equal(hasPendingGoalReturns(messages(), 'other'), false);
+  assert.equal(hasPendingGoalReturns(messages(), 'preview'), true);
+  assert.equal(hasPendingGoalReturns(messages({decision: 'reject'}), 'preview'), false);
+  assert.equal(hasPendingGoalReturns(messages({decision: 'unavailable'}), 'preview'), false);
+  const done = messages({returns: [{phase: 'conclusion', status: 'delivered'}]});
+  const queued = messages({returns: [{phase: 'conclusion', status: 'queued'}]});
+  assert.equal(hasPendingGoalReturns(done, 'preview'), false);
+  assert.equal(hasPendingGoalReturns([...queued, ...done], 'preview'), true);
+  assert.equal(hasPendingGoalReturns([...queued, ...Array(DEFAULT_MANAGER_HISTORY_LIMIT).fill(done[0])], 'preview'), false);
 });

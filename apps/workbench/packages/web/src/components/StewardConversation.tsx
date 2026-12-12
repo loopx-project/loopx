@@ -27,7 +27,7 @@ import { formatScopeFolderTail } from '../loopx/supervision';
 import { StewardWorkSteps } from './StewardWorkSteps';
 import {
   applyManagerEvent, applyOlderManagerHistoryPage, buildManagerTurnEventsPath,
-  interruptManagerTurn, loadOlderManagerHistory, openGoalStewardSession, openManagerSession,
+  hasPendingGoalReturns, interruptManagerTurn, loadOlderManagerHistory, openGoalStewardSession, openManagerSession,
   readManagerCapabilities, readManagerSessionSnapshot, reconcileManagerSnapshot,
   restoreTrustedOwnerProfile, selectUnconfiguredStewardAutoRecovery, sendManagerTurn,
   streamManagerEvents, switchManagerAgent,
@@ -438,7 +438,7 @@ export function StewardConversation({
 
   turnRef.current = turn;
   /** Sets the live turn and its ref together, so code that runs before the next render sees it. */
-  const showTurn = (next: ManagerTurn | null) => { turnRef.current = next; setTurn(next); };
+  const showTurn = React.useCallback((next: ManagerTurn | null) => { turnRef.current = next; setTurn(next); }, []);
   const busy = sessionOpening || turn?.state === 'sending' || turn?.state === 'streaming' || turn?.state === 'stopping';
   const stoppable = turn?.state === 'streaming' || turn?.state === 'stopping';
 
@@ -616,57 +616,64 @@ export function StewardConversation({
     olderAbortRef.current?.abort();
   }, []);
 
+  const syncOnForeground = React.useCallback(() => {
+    if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+    if (coreDown || openingSession.current) return;
+    const id = sessionRef.current;
+    if (!id) return;
+    const active = turnRef.current;
+    if (active && active.state !== 'idle') return;
+    if (foregroundSyncAbort.current) return;
+    const now = Date.now();
+    if (now - lastForegroundSyncAt.current < FOREGROUND_SYNC_THROTTLE_MS) return;
+    lastForegroundSyncAt.current = now;
+    const controller = new AbortController();
+    foregroundSyncAbort.current = controller;
+    void readManagerSessionSnapshot(token, id, controller.signal, { goalId })
+      .then(snapshot => {
+        if (controller.signal.aborted || sessionRef.current !== id) return;
+        const currentTurn = turnRef.current;
+        if (currentTurn && currentTurn.state !== 'idle') return;
+        const reconciled = reconcileManagerSnapshot({
+          existing: messagesStateRef.current,
+          currentHistoryPage: historyPageRef.current,
+          gap: historyGapRef.current,
+          expandedOlder: expandedOlderRef.current,
+          snapshotMessages: snapshot.messages,
+          snapshotHistoryPage: snapshot.historyPage ?? null,
+        });
+        const messagesChanged = !sameManagerMessages(messagesStateRef.current, reconciled.messages);
+        const pageChanged = historyPageRef.current?.prevCursor !== reconciled.historyPage?.prevCursor
+          || historyPageRef.current?.offset !== reconciled.historyPage?.offset
+          || historyPageRef.current?.total !== reconciled.historyPage?.total;
+        expandedOlderRef.current = reconciled.expandedOlder;
+        historyGapRef.current = reconciled.gap;
+        if (messagesChanged || pageChanged) {
+          if (messagesChanged) setMessages(reconciled.messages);
+          if (pageChanged) updateHistoryPage(reconciled.historyPage);
+          if (!snapshot.activeTurn && currentTurn?.state === 'idle') {
+            showTurn(null);
+          }
+          if (messagesChanged) refreshSurface();
+        }
+        if (snapshot.activeTurn) {
+          attachActiveTurnRef.current(id, snapshot.activeTurn);
+        }
+      })
+      .catch(() => undefined)
+      .finally(() => {
+        if (foregroundSyncAbort.current === controller) foregroundSyncAbort.current = null;
+      });
+  }, [token, goalId, coreDown, refreshSurface, showTurn, updateHistoryPage]);
+
+  // The shared Goal directory supplies a fresh snapshot on its existing cadence.
+  // Reuse the visible-session read and its in-flight guards, never open a turn.
+  useEffect(() => {
+    if (goalScope && hasPendingGoalReturns(messagesStateRef.current, goalScope.goalId)) syncOnForeground();
+  }, [goalScope, syncOnForeground]);
+
   useEffect(() => {
     if (typeof document === 'undefined' && typeof window === 'undefined') return;
-    const syncOnForeground = () => {
-      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
-      if (coreDown || openingSession.current) return;
-      const id = sessionRef.current;
-      if (!id) return;
-      const active = turnRef.current;
-      if (active && active.state !== 'idle') return;
-      if (foregroundSyncAbort.current) return;
-      const now = Date.now();
-      if (now - lastForegroundSyncAt.current < FOREGROUND_SYNC_THROTTLE_MS) return;
-      lastForegroundSyncAt.current = now;
-      const controller = new AbortController();
-      foregroundSyncAbort.current = controller;
-      void readManagerSessionSnapshot(token, id, controller.signal, { goalId })
-        .then(snapshot => {
-          if (controller.signal.aborted || sessionRef.current !== id) return;
-          const currentTurn = turnRef.current;
-          if (currentTurn && currentTurn.state !== 'idle') return;
-          const reconciled = reconcileManagerSnapshot({
-            existing: messagesStateRef.current,
-            currentHistoryPage: historyPageRef.current,
-            gap: historyGapRef.current,
-            expandedOlder: expandedOlderRef.current,
-            snapshotMessages: snapshot.messages,
-            snapshotHistoryPage: snapshot.historyPage ?? null,
-          });
-          const messagesChanged = !sameManagerMessages(messagesStateRef.current, reconciled.messages);
-          const pageChanged = historyPageRef.current?.prevCursor !== reconciled.historyPage?.prevCursor
-            || historyPageRef.current?.offset !== reconciled.historyPage?.offset
-            || historyPageRef.current?.total !== reconciled.historyPage?.total;
-          expandedOlderRef.current = reconciled.expandedOlder;
-          historyGapRef.current = reconciled.gap;
-          if (messagesChanged || pageChanged) {
-            if (messagesChanged) setMessages(reconciled.messages);
-            if (pageChanged) updateHistoryPage(reconciled.historyPage);
-            if (!snapshot.activeTurn && currentTurn?.state === 'idle') {
-              showTurn(null);
-            }
-            if (messagesChanged) refreshSurface();
-          }
-          if (snapshot.activeTurn) {
-            attachActiveTurnRef.current(id, snapshot.activeTurn);
-          }
-        })
-        .catch(() => undefined)
-        .finally(() => {
-          if (foregroundSyncAbort.current === controller) foregroundSyncAbort.current = null;
-        });
-    };
     const onVisibility = () => {
       if (typeof document !== 'undefined' && document.visibilityState === 'visible') {
         syncOnForeground();
@@ -688,7 +695,7 @@ export function StewardConversation({
         window.removeEventListener('focus', syncOnForeground);
       }
     };
-  }, [token, coreDown, refreshSurface]);
+  }, [syncOnForeground]);
 
   // The Goal uses its registered members in place. Session search belongs to the global steward.
   const members = goalScope?.registeredAgents ?? [];

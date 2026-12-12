@@ -743,7 +743,18 @@ test('the Goal owns acceptance, an editable multi-recipient handoff and the resu
   assert.equal(fakeCore.state.stewardTurns[0].goalId, first.goalId);
   assert.match(fakeCore.state.stewardTurns[0].message, /@layout.*@review.*附上截图/);
   const receipts = page.locator('.steward-delegations');
-  assert.match(await receipts.innerText(), /layout[\s\S]*已回传[\s\S]*review/);
+  assert.match(await receipts.innerText(), /layout[\s\S]*已回传[\s\S]*review[\s\S]*已送达/);
+  // A reply arriving after the turn completes must be visible without reopening,
+  // stealing the draft, opening another session, or marking the gate passed.
+  const opens = fakeCore.state.stewardOpens.length;
+  await draft.fill('保留这段草稿');
+  goal.messages.at(-1).collaborations[1].returns = [{phase: 'conclusion', status: 'delivered'}];
+  goal.messages.push({role: 'agent', text: '手机预览仍需检查。', message_id: 'r'});
+  await page.getByText('手机预览仍需检查。', {exact: true}).waitFor({timeout: 23_000});
+  assert.equal(await receipts.getByText('已回传', {exact: true}).count(), 2);
+  assert.equal(await draft.inputValue(), '保留这段草稿');
+  assert.equal(fakeCore.state.stewardOpens.length, opens);
+  assert.equal(goal.contract.acceptance_tree.gates[1].verdict, 'unverified');
   await page.reload();
   await page.locator('.steward-delegations li').nth(1).waitFor({timeout: 12_000});
   assert.equal(fakeCore.state.stewardTurns.length, 1);
