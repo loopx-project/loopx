@@ -607,7 +607,7 @@ export function formatEscalationPermissionMode(mode: string | null | undefined):
     case 'danger_full_access':
     case 'bypass_permissions':
     case 'yolo':
-      return t('permission.full_access');
+      return t('loopx.goal.perm.full_access');
     default:
       return cleanCardDisplayText(normalized.replace(/_/g, ' ')) || normalized;
   }

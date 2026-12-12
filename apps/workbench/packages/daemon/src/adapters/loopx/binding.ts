@@ -2,15 +2,23 @@ import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from '
 import { dirname } from 'node:path';
 import type { PermissionMode } from '../types.js';
 
-/** What a Goal conversation may do. Fixed when the thread is created; changing it means a new thread. */
-export const LOOPX_PERMISSIONS = ['read_only', 'workspace_auto'] as const;
+/** What a Goal conversation may do. Only an explicit user selection grants full access. */
+export const LOOPX_PERMISSIONS = ['read_only', 'workspace_auto', 'full_access'] as const;
 export type LoopxPermission = (typeof LOOPX_PERMISSIONS)[number];
 
-/** The words the core's goal.create review uses for the same two choices. */
-const CORE_PERMISSION: Record<LoopxPermission, string> = { read_only: 'read_only', workspace_auto: 'workspace_write_on_confirmation' };
+export function isLoopxPermission(value: unknown): value is LoopxPermission {
+  return LOOPX_PERMISSIONS.some(permission => permission === value);
+}
+
+export function exceedsGoalPermission(requested: LoopxPermission, ceiling: LoopxPermission): boolean {
+  return LOOPX_PERMISSIONS.indexOf(requested) > LOOPX_PERMISSIONS.indexOf(ceiling);
+}
+
+/** Core reviews the Goal workspace. The Workbench binding owns the conversation sandbox. */
+const CORE_PERMISSION: Record<LoopxPermission, string> = { read_only: 'read_only', workspace_auto: 'workspace_write_on_confirmation', full_access: 'workspace_write_on_confirmation' };
 export const corePermission = (p: LoopxPermission): string => CORE_PERMISSION[p];
 export const fromCorePermission = (p: unknown): LoopxPermission | null =>
-  (Object.keys(CORE_PERMISSION) as LoopxPermission[]).find((k) => CORE_PERMISSION[k] === p) ?? null;
+  p === CORE_PERMISSION.workspace_auto ? 'workspace_auto' : p === CORE_PERMISSION.read_only ? 'read_only' : null;
 
 /**
  * The part of a thread that makes it a LoopX Goal conversation. A thread without a binding is an
@@ -27,6 +35,8 @@ export interface LoopxBinding {
   /** The Goal's registered project root, which is also the thread's working directory. */
   workspace: string;
   permission: LoopxPermission;
+  /** Older imported sessions keep their native mode until the user changes this binding. */
+  permissionChangedAt?: string;
   /** The creation proposal that made this Goal; a retried launch finds its thread again by it. */
   proposalId?: string;
   /** Kept until the first message has gone out; a retried launch sends it then instead of reporting success. */
@@ -80,26 +90,28 @@ export class LoopxBindings {
   }
 
   set(threadId: string, binding: LoopxBinding): void {
-    this.map.set(threadId, binding);
-    this.save();
+    const next = new Map(this.map).set(threadId, binding);
+    this.save(next);
   }
 
   delete(threadId: string): void {
-    if (this.map.delete(threadId)) this.save();
+    const next = new Map(this.map);
+    if (next.delete(threadId)) this.save(next);
   }
 
-  private save(): void {
+  private save(next: Map<string, LoopxBinding>): void {
     mkdirSync(dirname(this.file), { recursive: true });
     const tmp = `${this.file}.tmp`;
-    writeFileSync(tmp, JSON.stringify(Object.fromEntries(this.map), null, 1));
+    writeFileSync(tmp, JSON.stringify(Object.fromEntries(next), null, 1));
     renameSync(tmp, this.file);
+    this.map = next;
   }
 }
 
 export function isBinding(value: unknown): value is LoopxBinding {
   const b = value as Partial<LoopxBinding> | null;
   return !!b && typeof b.goalId === 'string' && typeof b.goalAgentId === 'string' && typeof b.workspace === 'string'
-    && (LOOPX_PERMISSIONS as readonly string[]).includes(b.permission as string);
+    && isLoopxPermission(b.permission);
 }
 
 /**
@@ -129,10 +141,15 @@ export interface GoalAdapter { id: string; capabilities: { permissionModes: read
  * offered writing alone rather than a read-only it would not keep.
  */
 export function permissionAvailable(adapter: GoalAdapter, permission: LoopxPermission): { ok: boolean; reason?: string } {
+  if (permission === 'full_access') return adapter.capabilities.permissionModes.includes('full_access')
+    ? { ok: true } : { ok: false, reason: 'full_access_unavailable' };
   if (permission === 'workspace_auto') return { ok: true };
   if (adapter.id === 'codex' || adapter.capabilities.permissionModes.includes('ask')) return { ok: true };
-  return { ok: false, reason: '该 agent 不会先问再做，只读拦不住它，只能选工作区写入' };
+  return { ok: false, reason: 'read_only_unavailable' };
 }
+
+export const goalDispatchUnavailable = (adapterId: string, permission: LoopxPermission): boolean =>
+  process.platform === 'linux' && adapterId === 'codex' && permission !== 'full_access';
 
 /** Whether this agent's writing is held to the workspace by a sandbox (Codex), or only by what it is told. */
 export const workspaceSandboxed = (adapterId: string): boolean => adapterId === 'codex';
@@ -140,6 +157,7 @@ export const workspaceSandboxed = (adapterId: string): boolean => adapterId === 
 /** The permission a Goal conversation's thread is created with; Codex's own sandbox policy takes over in the session. */
 export function goalThreadMode(adapter: GoalAdapter, permission: LoopxPermission): PermissionMode | undefined {
   const modes = adapter.capabilities.permissionModes;
+  if (permission === 'full_access') return 'full_access';
   if (adapter.id === 'codex' || permission === 'read_only') return 'ask';
   // Its asks would be refused, so a writing Goal agent runs without asking.
   return modes.includes('full_access') ? 'full_access' : modes.includes('auto_edit') ? 'auto_edit' : undefined;

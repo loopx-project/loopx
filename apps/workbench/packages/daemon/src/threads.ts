@@ -21,6 +21,7 @@ import { RpcError } from './adapters/jsonrpc.js';
 import { diagnosticFailure, modelLoginFailure } from './adapters/diagnostics.js';
 import { turnAnswer, type CoordinationManager, type CoordinationSetup } from './coordination.js';
 import { Injections, type InjectionGate } from './injections.js';
+import { goalThreadMode, permissionAvailable, type GoalAdapter, type LoopxPermission } from './adapters/loopx/binding.js';
 import type { LoopxHooks } from './adapters/loopx/service.js';
 import { parseProgress, progressInstructions, PROGRESS_STAGES, type ProgressStage } from './progress-report.js';
 import { habitsPath, isEditableArticle, isWritingStage, newestArticle, noteFile, saveArticle, writingInstructions, type WritingState } from './writing.js';
@@ -1810,6 +1811,33 @@ export class ThreadManager {
     return { loopxInfo: this.loopx?.info(thread.id, scanned?.loopx) ?? scanned?.loopx ?? null, origin: scanned?.origin ?? null };
   }
 
+  private goalSessionMode(adapter: GoalAdapter, permission: LoopxPermission): PermissionMode | undefined {
+    if (permission === 'full_access' && !permissionAvailable(adapter, permission).ok) throw new HttpError(409, 'full_access_unavailable');
+    return adapter.id === 'codex' ? `loopx_${permission}` as PermissionMode : goalThreadMode(adapter, permission);
+  }
+
+  async changeGoalPermission(id: string, permission: LoopxPermission, persist: () => void): Promise<void> {
+    if (this.running.has(id) || this.startingTurns.has(id) || this.sessionStarts.has(id) || this.changingModes.has(id)) {
+      throw new HttpError(409, 'goal_permission_busy');
+    }
+    this.changingModes.add(id);
+    try {
+      const adapter = this.adapters.get(this.getThread(id).agent)!;
+      const mode = this.goalSessionMode(adapter, permission);
+      const session = this.sessions.get(id);
+      if (session?.setPermissionMode && mode) await session.setPermissionMode(mode);
+      else if (session) await this.dropSession(id);
+      persist();
+    } catch (error) {
+      // Discard partially applied provider settings. The next turn starts from the durable binding.
+      await this.dropSession(id);
+      throw error;
+    } finally {
+      this.changingModes.delete(id);
+    }
+    this.announceLoopx(id);
+  }
+
   announceLoopx(id: string): void {
     if (this.store.getThread(id)) this.emitThreadEvent(id, null, 'thread.updated', {});
   }
@@ -2437,7 +2465,7 @@ export class ThreadManager {
       patch.workMode = mode;
     }
     if (updates.permissionMode !== undefined) {
-      if (this.loopx?.binding(id)) throw new HttpError(400, 'LoopX Goal 会话的权限在创建时确定；要换档位请新建会话');
+      if (this.loopx?.binding(id)) throw new HttpError(400, '请使用 Loop 权限选择器切换会话权限');
       const mode = this.validatePermissionMode(thread.agent, updates.permissionMode);
       patch.permissionMode = mode;
       // A live session switches now; otherwise the next session starts with the new level.
@@ -4214,7 +4242,7 @@ export class ThreadManager {
       return existing;
     }
     if (this.sessionsClosed) throw new Error('Hub is shutting down');
-    const goal = adapter.id === 'codex' ? this.loopx?.binding(thread.id) : undefined;
+    const goal = this.loopx?.binding(thread.id);
     const session = await adapter.start({
       borrowedTool: this.borrowing?.toolForThread(thread.id),
       coordinationEnv: this.backgroundThreads.has(thread.id) ? {} : { ...this.coordination?.environment(thread.id), ...this.borrowing?.environment(thread.id), ...this.personal.environment(thread.id), ...this.mainConversationEnv?.(thread.id) },
@@ -4225,8 +4253,9 @@ export class ThreadManager {
         this.store.updateThread(thread.id, { agentSessionId: id });
         this.emitThreadEvent(thread.id, null, 'thread.updated', {});
       },
-      permissionMode: (goal ? `loopx_${goal.permission}` : thread.permissionMode) as PermissionMode,
-      ...(goal ? { newSessionTitle: thread.title } : {}),
+      permissionMode: goal && (adapter.id === 'codex' || goal.permissionChangedAt || goal.permission === 'full_access')
+        ? this.goalSessionMode(adapter, goal.permission) : thread.permissionMode as PermissionMode,
+      ...(goal && adapter.id === 'codex' ? { newSessionTitle: thread.title } : {}),
       speed: thread.speed,
       workMode: thread.workMode ?? 'execute',
       onGoal: (goal) => this.applyGoal(thread.id, goal),

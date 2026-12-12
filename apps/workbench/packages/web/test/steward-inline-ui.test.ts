@@ -1332,7 +1332,7 @@ test('EscalationApprovalCard renders cross-dir/permission metadata, full-path & 
   const expiresAt = '2026-12-08T09:30:00Z';
 
   // Pure helper checks
-  assert.equal(formatEscalationPermissionMode('full_access'), '完全访问权限');
+  assert.equal(formatEscalationPermissionMode('full_access'), '完全访问（无沙盒）');
   assert.equal(formatEscalationPermissionMode('auto_edit'), '帮我批准');
   assert.equal(formatEscalationPermissionMode('read_only'), '只读');
   assert.deepEqual(formatEscalationExpiry(expiresAt, nowMs), { text: '30 分钟内有效', expired: false });
@@ -1446,7 +1446,7 @@ test('EscalationApprovalCard renders cross-dir/permission metadata, full-path & 
     assert.match(defaultText, /30 分钟内有效/);
     assert.match(defaultText, /ops\/service/);
     assert.match(defaultText, /workspaces\/goal-alpha/);
-    assert.match(defaultText, /完全访问权限/);
+    assert.match(defaultText, /完全访问（无沙盒）/);
     assert.doesNotMatch(defaultText, /\bfull_access\b/, 'never expose raw permission enum');
     assert.match(defaultText, /将重启 :18980 并暂断活跃会话/);
     assert.equal(cardNode.findAllByProps({ 'data-escalation-full-path': 'true' }).length, 0, 'full path collapsed by default');
