@@ -1030,10 +1030,12 @@ def _resolve_quota_should_run_route(
                 monitor_debt_active=prepared.monitor_debt_arbitration.get("active") is True,
             )
         )
+        had_frontier_before_alert = agent_scope_frontier is not None
         agent_scope_frontier, should_run = _clear_alert_suppressed_frontier(
             prepared, alerts=alerts, state=state, normal_delivery_allowed=normal_delivery_allowed,
             effective_action=effective_action, agent_scope_frontier=agent_scope_frontier, should_run=should_run,
         )
+        alert_cleared_frontier = had_frontier_before_alert and agent_scope_frontier is None
         agent_lane_next_action, routed_work_lane_contract = _frontier_delivery_projection(
             agent_scope_frontier, agent_lane_next_action, routed_work_lane_contract,
             due_monitor_attempt=due_monitor_attempt,
@@ -1092,7 +1094,8 @@ def _resolve_quota_should_run_route(
                     ),
                 }
     reason, selected_recommended_action, heartbeat_recommendation, routed_work_lane_contract = _apply_supervised_peer_alert_lane(
-        alerts, should_run=should_run, effective_action=effective_action, quiet_lane=quiet_lane, lane=lane,
+        alerts, should_run=should_run, effective_action=effective_action,
+        quiet_lane=quiet_lane or alert_cleared_frontier, lane=lane,
         reason=reason, selected_recommended_action=selected_recommended_action,
         heartbeat_recommendation=heartbeat_recommendation, routed_work_lane_contract=routed_work_lane_contract,
     )
