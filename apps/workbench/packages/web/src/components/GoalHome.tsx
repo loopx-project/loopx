@@ -37,16 +37,20 @@ function Basis({ data, expanded = false }: { data: NonNullable<Direction['basis'
   </div>;
 }
 
-export function ExplorationDraft({ direction, objective, onClose }: { direction: Direction; objective?: string | null; onClose: () => void }) {
-  const [text, setText] = useState(() => {
-    const { objective, title, reason, source, evidence } = direction;
-    const question = t('loopx.home.question', objective || '', title, reason);
-    return evidence && !question.includes(evidence) ? question + '\n\n' + source + '\n' + evidence : question;
-  });
+function draftQuestion({ objective, title, reason, source, evidence }: Direction) {
+  const question = t('loopx.home.question', objective || '', title, reason);
+  return evidence && !question.includes(evidence) ? question + '\n\n' + source + '\n' + evidence : question;
+}
+
+export function ExplorationDraft({ direction, objective, initialEdit, onClose }: {
+  direction: Direction; objective?: string | null; initialEdit?: string; onClose: (edit?: string) => void;
+}) {
+  const [edit, setEdit] = useState(initialEdit);
+  const text = edit ?? draftQuestion(direction);
   const [copied, setCopied] = useState<boolean>();
-  return <HomeDialog title={t('loopx.home.draft')} onClose={onClose}>
+  return <HomeDialog title={t('loopx.home.draft')} onClose={() => onClose(edit)}>
     <textarea rows={7} aria-label={t('loopx.home.draft')} value={text} onChange={event => {
-      setText(event.target.value);
+      setEdit(event.target.value);
       setCopied(undefined);
     }} />
     <p className="goal-home-note">{t('loopx.home.draftHint')}</p>

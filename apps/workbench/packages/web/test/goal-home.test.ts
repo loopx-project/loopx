@@ -7,7 +7,7 @@ import { GoalDetailPanel } from '../src/components/GoalDetailPanel';
 import GoalSurfaceRenderer from '../src/components/GoalSurfaceRenderer';
 import { Api } from '../src/api';
 import { t } from '../src/i18n';
-import { parseObservation } from '../src/loopx/acceptance';
+import { parseObservation, resolveAcceptanceTreeView } from '../src/loopx/acceptance';
 import { parseGoalDetail } from '../src/loopx/goal-detail';
 import { goalHome } from '../src/loopx/goal-home';
 import type { LoopxGoal } from '../src/loopx/status';
@@ -190,6 +190,46 @@ test('Only current intent supports exploration. A check objective is never the G
   assert.equal(empty.heading, goal.title);
   assert.equal(empty.objective, null);
   assert.deepEqual(empty.directions, []);
+});
+
+test('A Workbench creation criterion appears once while the original task and acceptance evidence remain reachable', () => {
+  const criterion = 'Every control has an accessible name';
+  const acceptance = parseObservation({ schema_version: 'goal_acceptance_observation_projection_v0', goal_id: goal.goalId,
+    goal_acceptance_contract: { outcome_requirements: { outcomes: [{ id: 'goal-creation',
+      requirements: [{ id: 'completion', description: criterion, status: 'unverified' }] }] } } });
+  const tree = resolveAcceptanceTreeView(acceptance?.contract);
+  for (const [label, prefix] of [['完成条件：', '推进目标直到满足：'], ['Completion: ', 'Advance the goal until it is met: ']]) {
+    const objective = 'Audit the settings page. ' + label + criterion;
+    const initial = '[P1] ' + prefix + criterion;
+    const read = (text: string) => goalHome(parseGoalDetail(payload({ recommended_action: text,
+      agent_todos: { items: [item('audit', text)] } }), goal.goalId), { ...goal, objective, acceptance }, tree).directions;
+    const rows = read(initial);
+    const visible = [objective, ...rows.flatMap(row => [row.title, row.reason])].join('\n');
+    assert.equal(visible.split(criterion).length - 1, 1);
+    assert.deepEqual(rows[0].task, { todoId: 'audit', role: 'agent' });
+    assert.equal(rows[0].basis?.checklist?.[0].text, initial);
+    assert.ok(rows.some(row => row.destination === 'acceptance' && row.evidence === criterion));
+    assert.ok(rows.some(row => row.destination === 'draft' && row.basis?.table && row.evidence === criterion));
+    const custom = initial + ' on every settings screen';
+    assert.equal(read(custom)[0].title, custom);
+    for (const explicit of [initial.slice(5), initial.replace('P1', 'P0'), initial.replace('Advance', 'advance')]) {
+      if (explicit !== initial) assert.equal(read(explicit)[0].title, explicit);
+    }
+    const mixed = parseGoalDetail(payload({ user_todos: { items: [item('decision', initial)] },
+      agent_todos: { items: [item('original', initial), item('sample', 'Check keyboard navigation')] },
+      recommended_action: 'Check keyboard navigation' }), goal.goalId);
+    const choices = goalHome(mixed, { ...goal, objective, acceptance }, tree).directions;
+    assert.equal(choices[0].title, initial, 'preserve requests from the user even with identical wording');
+    assert.ok(choices.some(row => row.basis?.table && row.reason.includes(initial)), 'proof refers to the original user request');
+    assert.ok(choices.some(row => row.task?.todoId === 'sample' && row.title === 'Check keyboard navigation'));
+    assert.ok(choices.some(row => row.task?.todoId === 'original' && row.title !== initial));
+    const order = choices.find(row => row.basis?.checklist?.length === 2);
+    assert.ok(order && !order.reason.includes(initial));
+  }
+  const work = parseGoalDetail(payload({ agent_todos: { items: [item('sample', 'Check screen reader navigation')] } }), goal.goalId);
+  const custom = goalHome(work, { ...goal, acceptance }, tree).directions;
+  assert.equal(custom.flatMap(row => [row.title, row.reason]).join('\n').split(criterion).length - 1, 1);
+  assert.ok(custom.some(row => row.destination === 'draft' && row.evidence === criterion));
 });
 
 test('Actionable work uses the selected Goal, prioritizes owner input and never inherits another item’s pick', () => {
@@ -422,6 +462,21 @@ test('Explore binds observations without enabling solution writes and retires a 
     await click(button(t('loopx.home.adopt')));
     assert.equal(next(), t('loopx.home.compare'));
     await click(button(t('loopx.home.undo')));
+    assert.ok(next().includes(finding.title));
+    await click(idea(t('loopx.home.compare')));
+    await click(button(t('loopx.home.adopt')));
+    const latest = { ...finding, title: 'Lost position', detail: '2 of 3 returns led to the top' };
+    await refresh({ dataModel: { ...data, evidence: [latest] } });
+    assert.ok(next().includes(latest.title));
+    await click(idea(t('loopx.home.compare')));
+    const preview = root.findByProps({ role: 'dialog' });
+    assert.ok(preview.findAll(n => n.children.includes(latest.detail)).length);
+    await click(preview.find(n => n.type === 'button' && n.children.includes(t('loopx.home.draft'))));
+    const comparison = root.findByType('textarea').props.value;
+    for (const text of [latest.title, latest.detail, latest.source, 'Try Inline', 'Try Sidebar']) assert.ok(comparison.includes(text));
+    assert.ok(!comparison.includes(finding.detail));
+    await click(root.findByProps({ 'aria-label': t('common.close') }));
+    await refresh({});
     await click(idea(t('loopx.home.recheck', 'Errors')));
     assert.ok(root.findAll(node => node.children.includes(t('a2ui.metric.stale'))).length);
     assert.ok(root.findAll(node => node.children.includes(t('loopx.home.noBaseline'))).length);

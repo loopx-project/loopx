@@ -341,10 +341,9 @@ function GoalSurfaceRenderer({ api, hostId = null, token, goalId, goalTitle = ''
       <button type="button" className="ghost" onClick={reload}>{t('common.retry')}</button>
     </p>}
     {document && ready?.refused && <SurfaceRefused issues={ready.refused.issues} onReset={() => run('reset_surface')} onClassic={onClassic} />}
-    {document && ready && inspector && <div id={panelId}>
-      <GoalSurfaceInspector api={api} hostId={hostId} goalId={goalId} stage={document.stage} shown={document}
-        refused={ready.refused} writable={ready.writable}
-        busy={reading && stage !== null && document.stage !== stage}
+    {inspector && <div id={panelId} hidden={!document}>
+      <GoalSurfaceInspector api={api} hostId={hostId} goalId={goalId} stage={viewed} shown={document}
+        refused={ready?.refused ?? null} writable={!!ready?.writable} busy={reading}
         onSaved={handleInspectorSaved} />
     </div>}
     {ready?.exploration && renderExploration && !reading && !issues.length ? <>
