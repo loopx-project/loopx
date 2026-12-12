@@ -86,16 +86,46 @@ Chat opens a completed return taller than its viewport at the beginning of the
 answer. Live output and explicit scrolling to the latest message keep their
 existing behavior; opening the complete answer remains a separate reading choice.
 
+### Optional delegation follow-through
+
+A manager can review outgoing requests during normal planning with
+`loopx_manager_read` or `loopx_context_read` using `view=handoffs`. Supply
+`goal_id` for one authorized Goal or omit it for the permitted portfolio.
+`manager-inbox status` also projects the current receipt, linked work,
+remaining work and follow-through for a receiver. Reads run no model and
+create no reminders. A linked reference alone never verifies acceptance.
+
+For scheduled observation, opt in to the existing
+`steward-delegation-followthrough` monitor on the original Steward conversation.
+Its single Todo checks that conversation's authorized requests together.
+The standard pack leaves this watch off on first setup and preserves existing
+choices. Pause the Todo to stop scheduled follow-up. Goal continuation,
+delivery and original-conversation returns run independently.
+
+Both routes use the current request revision and stall phase. When warranted,
+a manager can supply just `goal_id`, `agent_id` and the observed `followup_key`
+in `context_handoff`. This rechecks delivery permission, the original route,
+current activity and owner gates. The first accepted reminder marks the
+existing request in the receiver's Inbox. A repeated key reuses its receipt.
+It cannot send an amended brief, start a worker or change priorities.
+The receiver still owns assessment, evidence and the original return.
+
 ### Several recipients in one conversation Turn
 
 `context_handoff` retains the single-request object and also accepts an array
 of up to 32 `{goal_id, agent_id, brief, execution_binding_id?}` objects. Each
-array entry needs its own complete `collaboration_brief_v0`; the exact Goal/Agent
-pair must be unique. An empty array means no handoff. Invalid syntax rejects the
-whole envelope before effects. This is targeted delivery, not a broadcast list
-or a team assignment. The model resolves every recipient from current authorized
-responsibilities and work; it must not make one recipient relay a multi-party
-question just because the transport formerly admitted one object.
+new brief needs its own complete `collaboration_brief_v0` and a unique Goal/Agent
+pair. Follow-up entries require distinct original request IDs. An empty array
+means no handoff. Invalid syntax rejects the whole envelope before effects.
+Resolve each recipient from the authorized responsibilities and current work.
+
+The Goal page uses the original `goal.<goal_id>` conversation for coordination.
+Open it with `context_kind=goal` and the selected `goal_id`, omitting
+`managed_agent_id`. Only that Goal's registered members can receive its requests.
+A worker loop remains a separate execution conversation. The portfolio manager
+can address several authorized Goals. In Lark, message routing and audience
+policy apply before the same per-recipient delivery. Local Workbench sessions
+keep their own host permissions and never stand in for a registered member.
 
 The host uses the same per-recipient source policy, Goal lifetime fence, inbox,
 request identity and original-conversation return. Live authorization is checked

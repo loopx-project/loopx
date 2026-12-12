@@ -583,10 +583,10 @@ class ManagedSessionTurn:
             report["registered_watch"] = watch_source(matches[0], actor["agent_id"]) if len(matches) == 1 else None
         if request.get("work_kind") == "report":
             from .steward_reports import ManagedSessionReports
-            from .steward_monitor import StewardMonitor
+            from .steward_commands import native_agent_todos
             subscription, window = ManagedSessionReports(self.controller).current_window(actor["session_id"])
             report = {"report_subscription": subscription, "report_window": window,
-                "report_todo": next((row for row in StewardMonitor(self.controller).todos(actor)
+                "report_todo": next((row for row in native_agent_todos(self.controller, actor)
                     if row["todo_id"] == request.get("todo_id")), None)}
         if request.get("work_kind") == "scheduled_task":
             from .session_calendar_tasks import SessionCalendarTasks
@@ -903,6 +903,14 @@ class ManagedSessionTurn:
                     resumed = self.store.turn_for_client(session_id, client_id)
                     if resumed is not None:
                         return resumed, False
+            if _automatic and "managed_subscription" in row:
+                # A cold account observer can lag Chat on startup. Avoid reserving
+                # the one automatic operation while its owner cannot confirm it.
+                # Adapter launch still checks the binding again under its own guard.
+                from . import codex_context, managed_subscription
+
+                home = codex_context.checked_session_home(controller.codex_home, row)
+                managed_subscription.resolve_saved(controller.coordination_runtime_root, home, row)
             registry_path, _ = native_goal_source(controller, request["actor"]["goal_id"])
             commit = managed_session_goal_commit(store=self.store,
                 registry_path=registry_path, session_id=session_id)

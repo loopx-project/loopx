@@ -29,6 +29,7 @@ import { StringEnum } from "@earendil-works/pi-ai";
 import { Text } from "@earendil-works/pi-tui";
 import { execFile as execFileCallback } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import { existsSync } from "node:fs";
 import { promisify } from "node:util";
 import { Type } from "typebox";
 import {
@@ -272,8 +273,10 @@ export default function (pi: ExtensionAPI) {
   // the whole instance so no old session can keep continuing.
   const workbenchThreadId = process.env.LOOPX_WORKBENCH_PI_PROCESS_OWNER
     ? process.env.LOOPX_WORKBENCH_PI_THREAD : undefined;
+  const queueMarker = workbenchThreadId && process.env.LOOPX_WORKBENCH_PI_PENDING_INPUT;
   const loop = createGoalLoop({
     workbenchThreadId,
+    hasQueuedInput: () => !!queueMarker && existsSync(queueMarker),
     quotaProbe: probeLoopxQuota,
     sendMessage: (prompt: string) => {
       pi.sendUserMessage(prompt, { deliverAs: "followUp", triggerTurn: true });
@@ -631,10 +634,20 @@ export default function (pi: ExtensionAPI) {
     });
   }
 
+  // Pi can retry before final settlement. Only the last boundary counts.
+  // agent_settled itself carries no failure outcome.
+  const failedRuns = new Set<string>();
+  pi.on("agent_before_settle", (event, ctx) => {
+    const key = keyFor(ctx);
+    if (event.outcome === "error") failedRuns.add(key);
+    else failedRuns.delete(key);
+  });
+
   // When the agent settles and a goal is bound, let LoopX decide the next move.
-  pi.on("agent_settled", async (_event, ctx) => {
+  pi.on("agent_settled", async (event, ctx) => {
     const { key } = bindContext(ctx);
-    const continuation = loop.settle(key);
+    const failed = failedRuns.delete(key);
+    const continuation = loop.settle(key, { failed: failed && !event.aborted });
     // Pi emits the RPC settlement only after extension handlers return. Let
     // the hub drain its queue while Quota runs. Owner input, Stop and shutdown
     // invalidate the outstanding evaluation in the same loop as timer probes.
@@ -692,6 +705,7 @@ export default function (pi: ExtensionAPI) {
   // follow-up or reschedule past this boundary.
   pi.on("session_shutdown", async (_event, ctx) => {
     ctx.ui.setWidget("loopx", undefined);
+    failedRuns.clear();
     loop.dispose();
   });
 }

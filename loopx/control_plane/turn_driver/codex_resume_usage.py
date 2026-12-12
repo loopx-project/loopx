@@ -19,7 +19,8 @@ from .decision_capture import open_regular_capture
 
 _COUNTER_FIELDS = ("input_tokens", "cache_tokens", "output_tokens")
 _ANCHOR_BYTES = 256
-_TURN_MARKERS = ("task_started", "task_complete", "turn_aborted")
+_TURN_COMPLETIONS = ("task_complete", "task_completed")
+_TURN_MARKERS = ("task_started", *_TURN_COMPLETIONS, "turn_aborted")
 
 
 def observe_codex_attempt(
@@ -422,7 +423,7 @@ def _one_completed_turn(
         return None
     start, end = marks
     turn_id, root_id = start.get("turn_id"), start.get("root_turn_id")
-    if (start.get("type") != "task_started" or end.get("type") != "task_complete"
+    if (start.get("type") != "task_started" or end.get("type") not in _TURN_COMPLETIONS
             or not all(isinstance(value, str) and value for value in (turn_id, root_id))
             or end.get("turn_id") != turn_id or end.get("root_turn_id") != root_id
             or end.get("error")):
