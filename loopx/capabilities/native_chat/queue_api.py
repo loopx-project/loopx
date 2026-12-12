@@ -23,6 +23,8 @@ class ChatQueueRequestMixin:
         try:
             if execute:
                 body = self._read_json()
+                if set(body) == {"agent_id", "prepare_continuation"} and body["prepare_continuation"] is True:
+                    return self._send_json(service.prepare_continuation(session_id, agent_id=body["agent_id"]))
                 if set(body) in (
                     {"agent_id", "continue_goal"},
                     {"agent_id", "continue_goal", "reply_route"},

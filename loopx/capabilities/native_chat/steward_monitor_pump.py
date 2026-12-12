@@ -627,15 +627,20 @@ def _process_managed_session(
             wctx.fail(report_fail_key, "A managed Session report is unavailable; its original window and other work are retained", exc, stage="managed_report")
     goal_fail_key = _failure_key("continuation.session", session_id)
     if session.get("continue_goal") is True and not wctx.active(goal_fail_key):
-        from .managed_goal_continuation import advance_idle_session
+        from .managed_goal_continuation import advance_idle_session, continuation_status, record_check
 
         try:
             accepted = advance_idle_session(service, monitor, request["actor"])
             wctx.clear(goal_fail_key)
             if accepted is not None:
+                record_check(controller, session_id, "submitted")
                 changed.append(_coerce_dict(accepted))
                 return
+            if continuation_status(controller, session)["state"] == "eligible":
+                record_check(controller, session_id, "no_new_work")
         except (OSError, ValueError, KeyError, TypeError, RuntimeError) as exc:
+            if continuation_status(controller, session)["state"] != "workspace_required":
+                record_check(controller, session_id, "admission_failed")
             wctx.fail(goal_fail_key, "The original employee could not continue its Goal", exc, stage="managed_continuation")
     watch_fail_key, watch_target_key = _failure_key("watch.session", session_id), "managed-session-watch." + session_id
     if wctx.active(watch_fail_key, target_key=watch_target_key):
@@ -736,5 +741,8 @@ def pump_managed_session_monitors(
             _process_managed_session(controller, monitor, session, cache=cache, failures=failures, witnesses=witnesses, changed=changed)
             wctx.clear(admit_fail_key)
         except (OSError, ValueError, KeyError, TypeError, RuntimeError) as exc:
+            if session_id and session.get("continue_goal") is True:
+                from .managed_goal_continuation import record_check
+                record_check(controller, session_id, "admission_failed")
             wctx.fail(admit_fail_key, "A managed Session watch is unavailable; its original task and deadline are retained", exc, stage="managed_session_admit", throttle_key=session_throttle_key)
     return changed

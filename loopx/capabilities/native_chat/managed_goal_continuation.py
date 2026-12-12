@@ -2,11 +2,13 @@
 from __future__ import annotations
 
 import hashlib
+import time
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
 from ...cli_commands.lark_inbox import build_lark_operator_inbox_urgency_projector
+from ...control_plane.quota.effective_action import EffectiveAction
 from ...control_plane.turn_driver.loop_controller import (
     DEFAULT_BOUNDED_PROGRESS_MAX_TURNS,
     resolve_validated_progress_continuation_step,
@@ -57,6 +59,7 @@ def _should_run_guard(
     goal_id: str,
     agent_id: str,
     allowed_reply_routes: Sequence[str],
+    workspace: Path | None = None,
 ) -> dict[str, Any]:
     return native_command(
         controller,
@@ -64,6 +67,7 @@ def _should_run_guard(
             "quota", "should-run", "--goal-id", goal_id, "--agent-id", agent_id,
             "--dry-run", "--context-delivery", "off",
         ],
+        guard_workspace=workspace,
         operator_inbox_urgency_projector=_scoped_inbox_projector(
             controller,
             goal_id,
@@ -294,6 +298,58 @@ def current_advancement_choice(
     )
 
 
+def _observations(controller: Any) -> dict[str, dict[str, Any]]:
+    cache = getattr(controller, "_managed_continuation_checks", None)
+    return cache if isinstance(cache, dict) else {}
+
+
+def record_check(controller: Any, session_id: str, state: str, **facts: Any) -> None:
+    # Disposable readback only. Neither quota nor the worker consumes this cache.
+    cache = _observations(controller)
+    if len(cache) >= 512 and session_id not in cache:
+        cache.pop(next(iter(cache)), None)
+    cache[session_id] = {"state": state, "checked_at_ms": time.time_ns() // 1_000_000, **facts}
+
+
+def continuation_status(controller: Any, row: Mapping[str, Any]) -> dict[str, Any]:
+    result = _observations(controller).get(row["session_id"], {"state": "checking"})
+    if row.get("active_turn_id"):
+        result = {"state": "running"}
+    return {**result, "independent_worktree": bool(row.get("managed_worktree"))}
+
+
+def check_continuation(service: Any, actor: dict[str, Any], routes: Sequence[str], *,
+                       enrolling: bool = False) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Use the same admitted directory in the idle preview, binding and execution."""
+    controller, sid = service.controller, actor["session_id"]
+    for attempt in range(2):
+        path = actor.get("workspace_path")
+        guard = _should_run_guard(
+            controller, goal_id=actor["goal_id"], agent_id=actor["agent_id"], allowed_reply_routes=routes,
+            workspace=Path(path) if path else None,
+        )
+        action = guard.get("effective_action")
+        eligibility = (guard.get("automation_cadence_readback") or {}).get("eligibility") or {}
+        if eligibility.get("eligible_now") is False:
+            record_check(controller, sid, "scheduled", next_eligible_at_ms=eligibility.get("next_eligible_at_ms"))
+        elif guard.get("should_run") is True and action == EffectiveAction.AGENT_WORKSPACE_REPAIR.value:
+            from .managed_worktree import prepare_worktree
+
+            record_check(controller, sid, "workspace_required")
+            if attempt or guard.get("workspace_repair_allowed") is not True:
+                raise ValueError("the registered project still requires an independent worktree")
+            actor = prepare_worktree(service, actor, guard, enrolling=enrolling)
+            continue
+        else:
+            known = action if isinstance(action, str) and action in EffectiveAction._value2member_map_ else None
+            supported = action in (EffectiveAction.NORMAL_RUN.value, EffectiveAction.AUTONOMOUS_REPLAN_REQUIRED.value,
+                                   EffectiveAction.LARK_INBOX_REPLY_DUE.value)
+            record_check(controller, sid, "eligible" if guard.get("should_run") is True and supported
+                         else "blocked" if guard.get("should_run") is True else "waiting", action=known)
+        return actor, guard
+    raise ValueError("workspace admission did not converge")
+
+
 def advance_idle_session(service: Any, monitor: Any, actor: dict[str, Any]) -> dict[str, Any] | None:
     from ...extensions.lark.conversation_interaction import (
         authorized_continuation_reply_routes,
@@ -304,12 +360,7 @@ def advance_idle_session(service: Any, monitor: Any, actor: dict[str, Any]) -> d
     session_row = service.store.load_session(session) or {}
     reply_routes = authorized_continuation_reply_routes(session_row if isinstance(session_row, dict) else None)
     effective_reply_routes = reply_routes
-    guard = _should_run_guard(
-        service.controller,
-        goal_id=actor["goal_id"],
-        agent_id=agent,
-        allowed_reply_routes=effective_reply_routes,
-    )
+    actor, guard = check_continuation(service, actor, effective_reply_routes)
     if guard.get("should_run") is not True:
         return None
     cadence = guard.get("automation_cadence_readback") or {}
@@ -329,12 +380,7 @@ def advance_idle_session(service: Any, monitor: Any, actor: dict[str, Any]) -> d
         # advancement is never deadlocked while the native Turn inbox hook still
         # surfaces any remaining unacknowledged inbox items.
         effective_reply_routes = ()
-        guard = _should_run_guard(
-            service.controller,
-            goal_id=actor["goal_id"],
-            agent_id=agent,
-            allowed_reply_routes=effective_reply_routes,
-        )
+        actor, guard = check_continuation(service, actor, effective_reply_routes)
         if guard.get("should_run") is not True:
             return None
         cadence = guard.get("automation_cadence_readback") or {}

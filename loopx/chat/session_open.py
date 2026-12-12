@@ -870,6 +870,8 @@ class ChatSessionLifecycleMixin:
         session_id = str(session["session_id"])
         session = self._load_open_session(session_id)
         require_managed_agent_session(self, session, work_dir)
+        if session.get("managed_agent_id") and session.get("managed_worktree"):
+            work_dir = Path(session["managed_worktree"])
         if session.get("project_context") is not None:
             work_dir, objective = self._validate_project_session(session)
         elif session.get("steward_context") is not None:
@@ -1037,6 +1039,8 @@ class ChatSessionLifecycleMixin:
                 current is not None
                 and current.healthcheck()
                 and not manager_profile_changed
+                and (not session.get("managed_worktree")
+                     or getattr(getattr(current, "session", current), "work_dir", None) == work_dir)
                 and not recovery.get("history_review")
                 and not recovery.get("quota_attempt")
                 and not (answer_fallback and session.get("parked_native_working"))

@@ -518,11 +518,19 @@ export function admitManagedSessionTurn(params: JsonObject): JsonObject {
   if (expectedHost === null) {
     throw new EffectRuntimeRequestError("the original managed Agent Session identity is unavailable");
   }
+  // A linked Git checkout changes the delivery directory only. Registration,
+  // lifetime and owner scope remain tied to the original Goal above.
+  const delivery = session.managed_worktree ?? goal.workspace_path;
+  if (params.observed_worktree !== session.managed_worktree || (session.managed_worktree !== undefined
+      && (typeof delivery !== "string" || delivery === goal.workspace_path
+        || !(posix.isAbsolute(delivery) || win32.isAbsolute(delivery))))) {
+    throw new EffectRuntimeRequestError("the original managed worktree is unavailable");
+  }
   const fields = ["schema_version", "goal_id", "goal_instance_id", "agent_id", "session_id", "workspace_path"];
   if (Object.keys(actor).some(key => !fields.includes(key))
       || actor.schema_version !== "loopx_managed_session_actor_v0"
       || actor.goal_id !== goal.goal_id || actor.goal_instance_id !== goal.goal_instance_id
-      || actor.workspace_path !== goal.workspace_path
+      || actor.workspace_path !== delivery
       || actor.session_id !== session.session_id
       || typeof actor.agent_id !== "string" || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,119}$/.test(actor.agent_id)
       || typeof actor.session_id !== "string" || !/^[a-f0-9]{32}$/.test(actor.session_id)) {
@@ -639,7 +647,22 @@ export function admitManagedSessionTurn(params: JsonObject): JsonObject {
   admitReportSelectionRecovery(params, request, session.session_id);
   admitReportQuotaRecovery(params, request, session);
   admitReportTimeoutRecovery(params, request, session);
-  return {actor, workspace_path: goal.workspace_path, host: expectedHost, observation_only: observationOnly};
+  if (params.workspace_repair !== undefined) {
+    const decision = requireJsonObject(params.workspace_repair, "managed workspace admission");
+    const guard = requireJsonObject(decision.workspace_guard, "independent worktree guard");
+    if (turn !== null || observationOnly || reportWork || scheduledWork || request.todo_id != null
+        || session.managed_worktree !== undefined || session.active_turn_id != null || params.queued_turn_count !== 0
+        || decision.should_run !== true || decision.effective_action !== EffectiveAction.AGENT_WORKSPACE_REPAIR
+        || decision.workspace_repair_allowed !== true || guard.agent_id !== actor.agent_id
+        || guard.action !== "move_to_independent_worktree" || guard.required_workspace !== "independent_git_worktree"
+        || guard.blocks_delivery !== true || guard.current_workspace !== "canonical_checkout"
+        || (guard.repository_source !== "goal.repo" && !(guard.repository_source === "selected_todo.task_repository"
+          && typeof guard.task_repository === "string" && guard.task_repository === params.registered_repository))) {
+      throw new EffectRuntimeRequestError("the managed Goal cannot prepare this delivery worktree");
+    }
+    return {actor, workspace_path: delivery, prepare_worktree: true};
+  }
+  return {actor, workspace_path: delivery, host: expectedHost, observation_only: observationOnly};
 }
 
 /** Both original conversation hosts use the native journal's no-model recovery. */
