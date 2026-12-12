@@ -453,6 +453,7 @@ export function createEffectRuntimeHandlers(
     ],
     ["turn.measure_ordinary_tokens", lazyHandler(() => import("./measure-adapter.ts"), ({measure}) => measure)],
     ["quota.turn_envelope.evaluate", lazyHandler(() => import("./quota/turn_envelope.ts"), ({evaluateTurnEnvelope}) => evaluateTurnEnvelope)],
+    ["quota.cli_projection.evaluate", lazyHandler(() => import("./quota/cli_projection_policy.ts"), ({evaluateQuotaCliProjectionPolicy}) => evaluateQuotaCliProjectionPolicy)],
     ["quota.run_decision", lazyHandler(() => import("./quota/run_decision.ts"), ({admitQuotaRunDecision}) => admitQuotaRunDecision)],
     ["quota.workspace_guard_stall.evaluate", lazyHandler(() => import("./quota/workspace_guard_stall.ts"), ({evaluateWorkspaceGuardStall}) => evaluateWorkspaceGuardStall)],
     ["quota.scoped_override.project", lazyHandler(() => import("./quota/scoped_override.ts"), ({projectScopedOverride}) => projectScopedOverride)],
