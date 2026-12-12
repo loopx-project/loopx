@@ -190,3 +190,207 @@ test("hard-linked response sink is rejected without clobbering the external file
     await removeFixture(outside);
   }
 });
+
+/** Stand-in for the package-owned Windows snapshot helper.
+ * Its oracle contract: the helper owns existence, leaf type and the
+ * exclusive-name verdict through real handles, then reports the verified
+ * inode identity on stdout. It never mirrors the TS admission under test. */
+const FAKE_WINDOWS_HELPER_SOURCE = `#!/usr/bin/env python3
+import json
+import os
+import sys
+from pathlib import Path
+
+
+def main() -> int:
+    # The interpreter receives [helper_script, "--verify-snapshot", path]; this
+    # stand-in ignores the helper script argument and answers the request.
+    if len(sys.argv) != 4 or sys.argv[2] != "--verify-snapshot":
+        return 2
+    leaf = Path(sys.argv[3])
+    verdict = os.environ.get("LOOPX_TEST_SNAPSHOT_HELPER_VERDICT", "")
+    if verdict == "reject":
+        return 1
+    if verdict == "garbage":
+        sys.stdout.write("<not-json>")
+        return 0
+    if leaf.is_symlink() or not leaf.is_file():
+        return 1
+    with leaf.open("rb") as handle:
+        info = os.fstat(handle.fileno())
+    file_index = info.st_ino
+    if verdict == "wrong-identity":
+        file_index = file_index + 1
+    sys.stdout.write(json.dumps(
+        {"volume_serial_number": info.st_dev, "file_index": file_index}))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+`;
+
+/** The faked platform reaches the Windows admission branches on a POSIX host. */
+function setProcessPlatformForTest(value: NodeJS.Platform): void {
+  Object.defineProperty(process, "platform", {value, configurable: true});
+}
+
+/** Run one admission against the Windows branches with a faked helper. */
+async function withFakeWindowsAdmission(run: () => Promise<void>): Promise<void> {
+  const local = join(process.cwd(), ".local");
+  await mkdir(local, {recursive: true});
+  const fake = join(await mkdtemp(join(local, "loopx-fake-win-")), "fake-python.py");
+  await writeFile(fake, FAKE_WINDOWS_HELPER_SOURCE, {mode: 0o700});
+  const originalPlatform = process.platform;
+  const originalPython = process.env.LOOPX_EFFECT_RUNTIME_PYTHON_BIN;
+  setProcessPlatformForTest("win32");
+  process.env.LOOPX_EFFECT_RUNTIME_PYTHON_BIN = fake;
+  try {
+    await run();
+  } finally {
+    setProcessPlatformForTest(originalPlatform);
+    if (originalPython === undefined) delete process.env.LOOPX_EFFECT_RUNTIME_PYTHON_BIN;
+    else process.env.LOOPX_EFFECT_RUNTIME_PYTHON_BIN = originalPython;
+    await rm(join(fake, ".."), {recursive: true, force: true});
+  }
+}
+
+async function rejectedSinkAdmission(path: string): Promise<Error & {
+  details?: readonly string[]; code?: string;
+}> {
+  const caught = await openPrivateResponseSink(path).then(() => null, (error) => error);
+  assert.ok(caught instanceof Error, "the sink admission must reject with an Error");
+  assert.match(caught.message, /private response sink unavailable or invalid/);
+  return caught as Error & {details?: readonly string[]; code?: string};
+}
+
+test("windows sink admission accepts the helper verdict for a leaf the by-name stat miscounts", async (t) => {
+  if (process.platform === "win32") {
+    t.skip("the fake helper executable needs a POSIX host");
+    return;
+  }
+  // Root cause: a Windows by-name stat can misreport nlink (8.3 alias, filter
+  // fast path), so the admission must not add its own nlink gate on top of
+  // the helper's exclusive-name verdict.
+  const fixture = await hardLinkedPrivateLeaf("response.json");
+  if (fixture === null) {
+    t.skip("this host cannot create a hard link");
+    return;
+  }
+  const {directory, outside, path, sentinel, bytes} = fixture;
+  try {
+    await withFakeWindowsAdmission(async () => {
+      const file = await openPrivateResponseSink(path);
+      try {
+        const stat = await file.stat();
+        assert.equal(stat.isFile(), true);
+        assert.equal(stat.nlink, 2);
+        const external = await lstat(sentinel);
+        assert.equal(stat.dev, external.dev);
+        assert.equal(stat.ino, external.ino);
+        assert.deepEqual(await readFile(sentinel), bytes);
+      } finally {
+        await file.close();
+      }
+    });
+  } finally {
+    await removeFixture(directory);
+    await removeFixture(outside);
+  }
+});
+
+test("windows sink admission stays fail-closed when the helper rejects", async (t) => {
+  if (process.platform === "win32") {
+    t.skip("the fake helper executable needs a POSIX host");
+    return;
+  }
+  const directory = await createFixtureDirectory();
+  try {
+    const path = join(directory, "response.json");
+    await writeFile(path, "", {mode: 0o600});
+    await withFakeWindowsAdmission(async () => {
+      process.env.LOOPX_TEST_SNAPSHOT_HELPER_VERDICT = "reject";
+      try {
+        const error = await rejectedSinkAdmission(path);
+        assert.deepEqual(error.details, ["private snapshot admission stage: helper; helper exit: 1"]);
+      } finally {
+        delete process.env.LOOPX_TEST_SNAPSHOT_HELPER_VERDICT;
+      }
+    });
+  } finally {
+    await removeFixture(directory);
+  }
+});
+
+test("windows sink admission pins the opened leaf to the helper-verified identity", async (t) => {
+  if (process.platform === "win32") {
+    t.skip("the fake helper executable needs a POSIX host");
+    return;
+  }
+  const directory = await createFixtureDirectory();
+  try {
+    const path = join(directory, "response.json");
+    await writeFile(path, "", {mode: 0o600});
+    await withFakeWindowsAdmission(async () => {
+      process.env.LOOPX_TEST_SNAPSHOT_HELPER_VERDICT = "wrong-identity";
+      try {
+        const error = await rejectedSinkAdmission(path);
+        assert.deepEqual(error.details, ["private snapshot admission stage: leaf-admission"]);
+      } finally {
+        delete process.env.LOOPX_TEST_SNAPSHOT_HELPER_VERDICT;
+      }
+    });
+  } finally {
+    await removeFixture(directory);
+  }
+});
+
+test("windows sink admission rejects unparseable helper facts", async (t) => {
+  if (process.platform === "win32") {
+    t.skip("the fake helper executable needs a POSIX host");
+    return;
+  }
+  const directory = await createFixtureDirectory();
+  try {
+    const path = join(directory, "response.json");
+    await writeFile(path, "", {mode: 0o600});
+    await withFakeWindowsAdmission(async () => {
+      process.env.LOOPX_TEST_SNAPSHOT_HELPER_VERDICT = "garbage";
+      try {
+        const error = await rejectedSinkAdmission(path);
+        assert.deepEqual(error.details, ["private snapshot admission stage: helper-facts"]);
+      } finally {
+        delete process.env.LOOPX_TEST_SNAPSHOT_HELPER_VERDICT;
+      }
+    });
+  } finally {
+    await removeFixture(directory);
+  }
+});
+
+test("windows sink admission reports a missing helper with a typed recovery hint", async (t) => {
+  if (process.platform === "win32") {
+    t.skip("the fake helper executable needs a POSIX host");
+    return;
+  }
+  const directory = await createFixtureDirectory();
+  try {
+    const path = join(directory, "response.json");
+    await writeFile(path, "", {mode: 0o600});
+    const originalPlatform = process.platform;
+    const originalPython = process.env.LOOPX_EFFECT_RUNTIME_PYTHON_BIN;
+    delete process.env.LOOPX_EFFECT_RUNTIME_PYTHON_BIN;
+    try {
+      setProcessPlatformForTest("win32");
+      const error = await rejectedSinkAdmission(path);
+      assert.deepEqual(error.details, ["private snapshot admission stage: helper-availability"]);
+      assert.equal(error.code, "invalid_request");
+    } finally {
+      setProcessPlatformForTest(originalPlatform);
+      if (originalPython === undefined) delete process.env.LOOPX_EFFECT_RUNTIME_PYTHON_BIN;
+      else process.env.LOOPX_EFFECT_RUNTIME_PYTHON_BIN = originalPython;
+    }
+  } finally {
+    await removeFixture(directory);
+  }
+});
