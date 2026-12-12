@@ -142,20 +142,22 @@ test('the built-in command survives deleting the instance that supplied it', asy
   rmSync(dataDir, { recursive: true, force: true });
 });
 
-test('adapters that can start a login expose a command in their own environment', () => {
+test('adapters that can start a login expose a command in their own environment', t => {
+  const piDir = mkdtempSync(join(tmpdir(), 'pi adapter '));
+  t.after(() => rmSync(piDir, { recursive: true, force: true }));
   const registry = new AgentRegistry([
     { id: 'claude', adapter: 'claude', command: ['claude'], env: { CLAUDE_CONFIG_DIR: '/tmp/claude-login' } },
     { id: 'codex', adapter: 'codex', command: ['codex', 'app-server'] },
     { id: 'traex', adapter: 'traex', command: ['traex', 'acp', 'serve'] },
     { id: 'zcode', adapter: 'zcode', command: ['zcode'] },
-    { id: 'pi', adapter: 'pi', command: ['pi'] },
+    { id: 'pi', adapter: 'pi', command: ['pi'], env: { PI_CODING_AGENT_DIR: piDir } },
     { id: 'agy', adapter: 'agy', command: ['agy'] },
   ], null);
   assert.match(registry.adapters.get('claude')!.loginCommand!(), /CLAUDE_CONFIG_DIR='\/tmp\/claude-login'.*auth login/);
   assert.match(registry.adapters.get('codex')!.loginCommand!(), /login --device-auth/);
   assert.match(registry.adapters.get('traex')!.loginCommand!(), /login --sso-device/);
   assert.match(registry.adapters.get('zcode')!.loginCommand!(), /login --no-browser/);
-  assert.equal(registry.adapters.get('pi')!.loginCommand, undefined);
+  assert.equal(registry.adapters.get('pi')!.loginCommand!(), `env PI_CODING_AGENT_DIR='${piDir}' 'pi'`);
   assert.equal(registry.adapters.get('agy')!.loginCommand, undefined);
 });
 

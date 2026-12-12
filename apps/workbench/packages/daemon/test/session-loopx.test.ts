@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import assert from 'node:assert/strict';
 import { mkdirSync, mkdtempSync, realpathSync, writeFileSync } from 'node:fs';
 import { createServer, type Server } from 'node:http';
@@ -635,7 +636,7 @@ function createPiEnrichWorld(sessions: Array<{ uuid: string; lines: string[]; ti
 
 test('Pi loopx_goal_activate with paired structured ok: true toolResult classifies as Loop (basis: content, source: activation)', async () => {
   coreBindings.length = 0;
-  const uuid = '01a2608e-dc8e-7067-b37e-222222222221';
+  const uuid = randomUUID();
   const { local } = createPiEnrichWorld([
     {
       uuid,
@@ -663,8 +664,8 @@ test('Pi loopx_goal_activate with paired structured ok: true toolResult classifi
 
 test('Pi loopx_goal_activate with paired structured ok: false toolResult stays an ordinary session even for a registered Goal', async () => {
   coreBindings.length = 0;
-  const uuidRejected = '01a2608e-dc8e-7067-b37e-222222222222';
-  const uuidError = '01a2608e-dc8e-7067-b37e-222222222223';
+  const uuidRejected = randomUUID();
+  const uuidError = randomUUID();
   const { local } = createPiEnrichWorld([
     {
       uuid: uuidRejected,
@@ -702,9 +703,9 @@ test('Pi loopx_goal_activate with paired structured ok: false toolResult stays a
 
 test('Pi loopx_goal_activate with missing or truncated toolResult stays ordinary unless an authoritative Core binding is present', async () => {
   coreBindings.length = 0;
-  const uuidMissing = '01a2608e-dc8e-7067-b37e-222222222224';
-  const uuidTruncated = '01a2608e-dc8e-7067-b37e-222222222225';
-  const uuidCoreWins = '01a2608e-dc8e-7067-b37e-222222222226';
+  const uuidMissing = randomUUID();
+  const uuidTruncated = randomUUID();
+  const uuidCoreWins = randomUUID();
   const { local, keys } = createPiEnrichWorld([
     {
       uuid: uuidMissing,
@@ -763,12 +764,12 @@ test('Pi sessions match Core path-digested bindings and .loopx/pi bridge state t
   mkdirSync(piSessionDir, { recursive: true });
   mkdirSync(join(goalRoot, '.loopx', 'pi'), { recursive: true });
 
-  const uuidCore = '01a2608e-dc8e-7067-b37e-84727cbb0e6a';
-  const fileCore = join(piSessionDir, `2026-12-10T15-25-05-038Z_${uuidCore}.jsonl`);
+  const uuidCore = randomUUID();
+  const fileCore = join(piSessionDir, `2026-12-10T15-00-00-000Z_${uuidCore}.jsonl`);
   writeFileSync(fileCore, `${JSON.stringify({ type: 'session', version: 3, id: uuidCore, cwd: goalRoot })}\n${JSON.stringify({ type: 'message', message: { role: 'user', content: [{ type: 'text', text: 'continue' }] } })}\n`);
   const keyCore = piSessionKey(fileCore);
 
-  const uuidBridge = '01a2608e-dc8e-7067-b37e-111111111111';
+  const uuidBridge = randomUUID();
   const fileBridge = join(piSessionDir, `2026-12-10T16-00-00-000Z_${uuidBridge}.jsonl`);
   writeFileSync(fileBridge, `${JSON.stringify({ type: 'session', version: 3, id: uuidBridge, cwd: goalRoot })}\n${JSON.stringify({ type: 'message', message: { role: 'user', content: [{ type: 'text', text: 'check bridge' }] } })}\n`);
   const keyBridge = piSessionKey(fileBridge);
@@ -789,7 +790,7 @@ test('Pi sessions match Core path-digested bindings and .loopx/pi bridge state t
     session_id: keyCore,
     goal_id: 'g-core',
     goal_title: 'LoopX Core Goal',
-    agent_id: 'edgebench-analysis-20261004',
+    agent_id: 'sample-validation-agent',
   });
 
   const piAdapter = new PiRpcAdapter(['pi'], { PI_CODING_AGENT_DIR: piConfigDir });
@@ -836,7 +837,7 @@ test('Pi sessions match Core path-digested bindings and .loopx/pi bridge state t
   assert.equal(coreRow.loopx?.basis, 'core');
   assert.equal(coreRow.loopx?.source, 'pi');
   assert.equal(coreRow.loopx?.goalId, 'g-core');
-  assert.equal(coreRow.loopx?.agentId, 'edgebench-analysis-20261004');
+  assert.equal(coreRow.loopx?.agentId, 'sample-validation-agent');
 
   const bridgeRow = local.find(uuidBridge)!;
   assert.equal(bridgeRow.loopx?.basis, 'content');
@@ -847,7 +848,7 @@ test('Pi sessions match Core path-digested bindings and .loopx/pi bridge state t
   const bound = service.binding('thread-bench-pi');
   assert.equal(bound?.goalId, 'g-core');
   assert.equal(bound?.goalAgentId, 'pi');
-  assert.equal(bound?.managedAgentId, 'edgebench-analysis-20261004');
+  assert.equal(bound?.managedAgentId, 'sample-validation-agent');
   assert.ok(announced.includes('thread-bench-pi'));
 
   const importedBridgeThread = threads.get(`pi/${uuidBridge}`);

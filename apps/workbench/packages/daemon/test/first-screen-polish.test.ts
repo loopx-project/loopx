@@ -22,16 +22,16 @@ test('sanitizeSessionTitle strips bare braces and extracts readable titles from 
   assert.equal(isDirtyProtocolTitle('Fix {foo} rendering in sidebar'), false);
 
   assert.equal(sanitizeSessionTitle('{'), '');
-  assert.equal(sanitizeSessionTitle('{', { goalTitle: 'LoopX 公开产品与维护' }), 'LoopX 公开产品与维护');
+  assert.equal(sanitizeSessionTitle('{', { goalTitle: '示例项目质量与维护' }), '示例项目质量与维护');
 
   const guidedJson = JSON.stringify({
     ok: true,
     schema_version: 'loopx_start_goal_guided_v0',
-    goal_id: 'personal-loopx-maintenance',
-    goal: { id: 'personal-loopx-maintenance', title: 'LoopX 公开产品与维护' },
+    goal_id: 'sample-project-maintenance',
+    goal: { id: 'sample-project-maintenance', title: '示例项目质量与维护' },
   });
-  assert.equal(extractProtocolTitle(guidedJson), 'LoopX 公开产品与维护');
-  assert.equal(sanitizeSessionTitle(guidedJson), 'LoopX 公开产品与维护');
+  assert.equal(extractProtocolTitle(guidedJson), '示例项目质量与维护');
+  assert.equal(sanitizeSessionTitle(guidedJson), '示例项目质量与维护');
 
   // 80-char truncated guided JSON preview still extracts readable goal_id or uses enriched goalTitle.
   const truncated = '{"ok":true,"schema_version":"loopx_start_goal_guided_v0","goal_id":"demo-goal-1"';

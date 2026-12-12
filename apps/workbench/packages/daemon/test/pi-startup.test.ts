@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
@@ -130,16 +131,16 @@ test('Pi goalState surfaces user_prompt pause and /goal resume re-arms via /loop
   const projectDir = join(dir, 'proj');
   mkdirSync(sessionDir, { recursive: true });
   mkdirSync(join(projectDir, '.loopx', 'pi'), { recursive: true });
-  const sessionId = '01a2608e-dc8e-7067-b37e-84727cbb0e6a';
-  const sessionFile = join(sessionDir, `2026-12-10T15-25-05-038Z_${sessionId}.jsonl`);
+  const sessionId = randomUUID();
+  const sessionFile = join(sessionDir, `2026-12-10T15-00-00-000Z_${sessionId}.jsonl`);
   writeFileSync(sessionFile, `${JSON.stringify({ type: 'session', version: 3, id: sessionId, cwd: projectDir })}\n`);
   const key = piSessionKey(sessionFile);
   const bridgeFile = join(projectDir, '.loopx', 'pi', `${key}.json`);
   writeFileSync(bridgeFile, JSON.stringify({
     schemaVersion: 'loopx_pi_goal_bridge_v0',
     directory: projectDir,
-    goalId: 'personal-loopx-maintenance',
-    agentId: 'edgebench-analysis-20261004',
+    goalId: 'sample-project-maintenance',
+    agentId: 'sample-validation-agent',
     autoResume: false,
     terminal: false,
     pauseReason: 'user_prompt',
@@ -155,7 +156,7 @@ test('Pi goalState surfaces user_prompt pause and /goal resume re-arms via /loop
   // Read-only adapter goalState works without starting a live Pi process.
   const offline = await adapter.goalState(sessionId, projectDir);
   assert.equal(offline?.status, 'paused');
-  assert.match(offline?.objective ?? '', /personal-loopx-maintenance.*用户输入/);
+  assert.match(offline?.objective ?? '', /sample-project-maintenance.*用户输入/);
 
   const goalSnapshots: Array<{ status: string; objective: string } | null> = [];
   const session = await adapter.start({
@@ -174,7 +175,7 @@ test('Pi goalState surfaces user_prompt pause and /goal resume re-arms via /loop
 
     const liveActive = await session.goalState?.();
     assert.equal(liveActive?.status, 'active');
-    assert.equal(liveActive?.objective, 'personal-loopx-maintenance');
+    assert.equal(liveActive?.objective, 'sample-project-maintenance');
     assert.ok(goalSnapshots.some(g => g?.status === 'active'));
   } finally { await session.close(); }
 });
@@ -189,15 +190,15 @@ test('ThreadManager surfaces offline Pi pause state and persists unsolicited Pi 
   mkdirSync(join(projectDir, '.loopx', 'pi'), { recursive: true });
   mkdirSync(dataDir, { recursive: true });
 
-  const sessionId = '01a2608e-dc8e-7067-b37e-999999999999';
-  const sessionFile = join(sessionDir, `2026-12-10T15-25-05-038Z_${sessionId}.jsonl`);
+  const sessionId = randomUUID();
+  const sessionFile = join(sessionDir, `2026-12-10T15-00-00-000Z_${sessionId}.jsonl`);
   writeFileSync(sessionFile, `${JSON.stringify({ type: 'session', version: 3, id: sessionId, cwd: projectDir })}\n`);
   const key = piSessionKey(sessionFile);
   writeFileSync(join(projectDir, '.loopx', 'pi', `${key}.json`), JSON.stringify({
     schemaVersion: 'loopx_pi_goal_bridge_v0',
     directory: projectDir,
-    goalId: 'personal-loopx-maintenance',
-    agentId: 'edgebench-analysis-20261004',
+    goalId: 'sample-project-maintenance',
+    agentId: 'sample-validation-agent',
     autoResume: false,
     terminal: false,
     pauseReason: 'user_prompt',
@@ -224,7 +225,7 @@ test('ThreadManager surfaces offline Pi pause state and persists unsolicited Pi 
     // Offline read-only goalView shows the persisted pause state before Pi is spawned.
     const pausedView = await manager.goalView(thread.id);
     assert.equal(pausedView?.status, 'paused');
-    assert.match(pausedView?.objective ?? '', /personal-loopx-maintenance.*用户输入/);
+    assert.match(pausedView?.objective ?? '', /sample-project-maintenance.*用户输入/);
 
     // Prompt triggers an initial turn followed by an unsolicited background auto-continuation turn.
     await manager.startTurn(thread.id, { text: 'trigger-bg-turn' });
