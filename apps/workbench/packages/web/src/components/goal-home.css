@@ -131,7 +131,7 @@
   display: grid; place-items: center; flex: none; width: 34px; height: 34px;
   background: var(--goal-sky); color: var(--goal-ink); border-radius: var(--radius);
 }
-.goal-home-ideas button > svg { margin-inline-start: auto; color: var(--muted); }
+.goal-home-ideas button > svg { margin-inline: auto 2px; color: var(--muted); }
 .goal-home-ideas span { min-width: 0; }
 .goal-home-ideas b { font-size: 15px; font-weight: 600; line-height: 1.45; -webkit-line-clamp: 2; }
 .goal-home-ideas small { margin-top: 3px; color: var(--goal-copy); font-size: 13px; line-height: 1.5; -webkit-line-clamp: 2; }
