@@ -12,6 +12,7 @@ from ...control_plane.scheduler.monitor_todo import (
     parse_monitor_timestamp,
 )
 from ...control_plane.todos.contract import normalize_todo_watch_only
+from .managed_retry import Recover, retry_candidate
 from .steward_monitor_turns import FOLLOWUP_TARGET_PREFIX, TARGET, monitor_turn_id
 
 
@@ -29,9 +30,9 @@ def watch_source(row: dict[str, Any], agent: str) -> dict[str, Any] | None:
 
 
 def observation_window(
-    store: Any, actor: Mapping[str, Any], source: dict[str, Any],
+    store: Any, actor: Mapping[str, Any], source: dict[str, Any], *, recover: Recover | None = None,
 ) -> tuple[str | None, datetime | None]:
-    """Follow only completed, no-effect waits. A crash or failed request never opens another window."""
+    """A verified retry stays in its window. Only a completed, no-effect wait opens another."""
     session = actor["session_id"]
     deadline = source["next_due_at"]
     while True:
@@ -39,6 +40,9 @@ def observation_window(
         turn = store.turn_for_client(session, "managed." + operation)
         if turn is None:
             return operation, None
+        retry, turn = retry_candidate(store, actor, operation, turn, recover)
+        if retry is not None:
+            return retry, None
         request = turn.get("loopx_request") or {}
         result = (turn.get("response") or {}).get("native_loopx") or {}
         lineage = (result.get("receipt") or {}).get("lineage") or {}

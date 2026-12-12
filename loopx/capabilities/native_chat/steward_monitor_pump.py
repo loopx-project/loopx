@@ -16,6 +16,7 @@ from typing import Protocol, TypeVar
 
 from ...chat_store import scheduled_task_completion_request
 from ...control_plane.projects.registry_codec import load_registry
+from ...control_plane.runtime.time import parse_timestamp
 from ...control_plane.scheduler.monitor_todo import monitor_todo_is_due, monitor_todo_next_due_at
 from ...registry import registry_goals
 from .steward_commands import native_goal_periodic_report_config
@@ -540,11 +541,39 @@ def _process_steward_binding(
         _schedule_soonest_monitor_backoff(cache, binding_id, todos)
 
 
+def _launching_goals(
+    controller: StewardControllerProtocol, sessions: Sequence[Mapping[str, object]],
+) -> set[str]:
+    """Stagger automatic starts during admission, without serializing actual model work."""
+    launching = set()
+    now = datetime.now(timezone.utc)
+    for session in sessions:
+        if not isinstance(session, Mapping):
+            continue
+        active, goal = session.get("active_turn_id"), session.get("goal_id")
+        if (session.get("continue_goal") is not True or not isinstance(goal, str)
+                or not isinstance(active, str) or not active):
+            continue
+        try:
+            turn = controller.store.load_turn(str(session["session_id"]), active)
+            if (not turn or turn.get("origin") != "native_loopx" or turn.get("upstream_turn_id")
+                    or turn.get("status") not in {"starting", "running"}):
+                continue
+            created = parse_timestamp(turn.get("created_at"))
+            if created and 0 <= (now - created).total_seconds() < 2 * _DEFAULT_POLL_INTERVAL_SECONDS:
+                launching.add(goal)
+        except (OSError, KeyError, ValueError, RuntimeError, TypeError):
+            # The individual session retains its own failure handling below.
+            continue
+    return launching
+
+
 def _process_managed_session(
     controller: StewardControllerProtocol,
     monitor: StewardMonitorProtocol,
     session: Mapping[str, object],
     *,
+    launching: set[str],
     cache: dict[str, float],
     failures: dict[str, tuple[int, str]],
     witnesses: dict[str, _WitnessRecord],
@@ -626,13 +655,18 @@ def _process_managed_session(
         except (OSError, ValueError, KeyError, TypeError, RuntimeError) as exc:
             wctx.fail(report_fail_key, "A managed Session report is unavailable; its original window and other work are retained", exc, stage="managed_report")
     goal_fail_key = _failure_key("continuation.session", session_id)
-    if session.get("continue_goal") is True and not wctx.active(goal_fail_key):
+    if session.get("continue_goal") is True and session_goal_id in launching:
+        # Leave time-bound calendars, explicit watches and user interactions independent.
+        from .managed_goal_continuation import record_check
+        record_check(controller, session_id, "checking")
+    elif session.get("continue_goal") is True and not wctx.active(goal_fail_key):
         from .managed_goal_continuation import advance_idle_session, continuation_status, record_check
 
         try:
             accepted = advance_idle_session(service, monitor, request["actor"])
             wctx.clear(goal_fail_key)
             if accepted is not None:
+                launching.add(session_goal_id)
                 record_check(controller, session_id, "submitted")
                 changed.append(_coerce_dict(accepted))
                 return
@@ -725,7 +759,9 @@ def pump_managed_session_monitors(
     cache: dict[str, float] = _ensure_dict_cache(controller, "_steward_monitor_next_check")
     failures: dict[str, tuple[int, str]] = _ensure_dict_cache(controller, "_steward_monitor_failure_state")
     witnesses: dict[str, _WitnessRecord] = _ensure_dict_cache(controller, "_steward_monitor_failure_witnesses")
-    for session in controller.store.list_sessions():
+    sessions = list(controller.store.list_sessions())
+    launching = _launching_goals(controller, sessions)
+    for session in sessions:
         if cancelled():
             break
         raw_session_id = session.get("session_id") if isinstance(session, Mapping) else None
@@ -738,7 +774,8 @@ def pump_managed_session_monitors(
         if wctx.active(admit_fail_key, throttle_key=session_throttle_key):
             continue
         try:
-            _process_managed_session(controller, monitor, session, cache=cache, failures=failures, witnesses=witnesses, changed=changed)
+            _process_managed_session(controller, monitor, session, launching=launching,
+                                     cache=cache, failures=failures, witnesses=witnesses, changed=changed)
             wctx.clear(admit_fail_key)
         except (OSError, ValueError, KeyError, TypeError, RuntimeError) as exc:
             if session_id and session.get("continue_goal") is True:

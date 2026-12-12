@@ -557,7 +557,8 @@ class ManagedSessionTurn:
               settlement_recovery: dict[str, Any] | None = None,
               selection_recovery: dict[str, Any] | None = None,
               frozen_contract_recovery: dict[str, Any] | None = None,
-              repair: dict[str, Any] | None = None) -> dict[str, Any]:
+              repair: dict[str, Any] | None = None,
+              continuation_retry: dict[str, Any] | None = None) -> dict[str, Any]:
         from .conversation_bindings import ChatConversationBindings
         from .steward_commands import native_goal_source
         from .steward_turn import StewardTurnHost
@@ -607,6 +608,7 @@ class ManagedSessionTurn:
             "session": session, "request": request, "turn": turn,
             **({"observed_worktree": str(checkout)} if checkout else {}),
             **(repair or {}),
+            **({"continuation_retry": continuation_retry} if continuation_retry is not None else {}),
             "goal": _registered_goal_identity(goal),
             "goal_active": bool(goal and goal.get("status") == "active" and not goal_is_stopped(goal)),
             "monitor_todo": monitor, **report, **creation,

@@ -14,6 +14,7 @@ from ...control_plane.turn_driver.loop_controller import (
     resolve_validated_progress_continuation_step,
 )
 from ...control_plane.work_items.action_selection_contract import action_portfolio_requires_explicit_selection
+from .managed_retry import Recover, recovery_probe, retry_candidate
 from .steward_commands import native_command, native_goal_source
 from .steward_monitor_turns import (
     ADVANCEMENT_ATTEMPT_SUFFIXES,
@@ -219,6 +220,7 @@ def _resolve_managed_advancement_operation_id(
     quota_decision: Mapping[str, Any] | None = None,
     decision_builder: Callable[[str], Mapping[str, Any] | None] | None = None,
     on_wait: Callable[[], None] | None = None,
+    recover: Recover | None = None,
     max_turns: int = DEFAULT_BOUNDED_PROGRESS_MAX_TURNS,
 ) -> str | None:
     """Delegate bounded validated_progress continuation to control_plane.turn_driver.loop_controller."""
@@ -226,7 +228,7 @@ def _resolve_managed_advancement_operation_id(
         store, actor, base=advancement_turn_id(todo), todo_ids={str(todo.get("todo_id") or "")},
         decision_for=lambda _, turn: quota_decision if quota_decision is not None else (
             decision_builder(turn) if decision_builder is not None else None
-        ), max_turns=max_turns, on_wait=on_wait,
+        ), max_turns=max_turns, on_wait=on_wait, recover=recover,
     )
 
 
@@ -234,6 +236,7 @@ def _next_advancement(
     store: Any, actor: dict[str, Any], *, base: str, todo_ids: set[str],
     decision_for: Callable[[str, str], Mapping[str, Any] | None],
     on_wait: Callable[[], None] | None = None,
+    recover: Recover | None = None,
     max_turns: int = DEFAULT_BOUNDED_PROGRESS_MAX_TURNS,
 ) -> str | None:
     """One bounded attempt chain per revision. A suggestion is never an execution receipt."""
@@ -249,6 +252,13 @@ def _next_advancement(
         # Include the same bounded retries on later steps as on the first.
         latest = next((cache[operation + suffix] for suffix in reversed(ADVANCEMENT_ATTEMPT_SUFFIXES)
                        if cache.get(operation + suffix) is not None), None)
+        if latest is not None and latest is cache.get(operation) and recover is not None:
+            retry, latest = retry_candidate(store, actor, operation, latest, recover)
+            if retry is not None:
+                candidate_operation = retry
+                if not prior_executions:
+                    return retry
+                break
         execution = _completed_native_execution(latest)
         if execution is None:
             return None
@@ -404,8 +414,13 @@ def advance_idle_session(service: Any, monitor: Any, actor: dict[str, Any]) -> d
         if not isinstance(obligation, str) or not obligation:
             return None
         operation = "replan." + hashlib.sha256(obligation.encode()).hexdigest()[:40]
-        if service.store.turn_for_client(session, "managed." + operation) is not None:
-            return None
+        prior = service.store.turn_for_client(session, "managed." + operation)
+        if prior is not None:
+            retry, _ = retry_candidate(service.store, actor, operation, prior,
+                recovery_probe(service, actor, obligation=obligation))
+            if not retry:
+                return None
+            operation = retry
         turn, created = service.submit(session, agent_id=agent, operation_id=operation, _automatic=True)
         return turn if created else None
     if action != "normal_run":
@@ -447,7 +462,8 @@ def advance_idle_session(service: Any, monitor: Any, actor: dict[str, Any]) -> d
         if (source is None or _has_unsatisfied_dependency(current, todos_by_id)
                 or any(source[k] != selected.get(k) for k in ("target_key", "next_due_at"))):
             return None
-        operation, due = observation_window(service.store, actor, source)
+        operation, due = observation_window(service.store, actor, source,
+            recover=recovery_probe(service, actor, todo_id=selected_todo_id, watch=source))
         if due:
             record_check(service.controller, session, "scheduled", next_eligible_at_ms=int(due.timestamp() * 1000))
         if not operation:
@@ -493,6 +509,7 @@ def advance_idle_session(service: Any, monitor: Any, actor: dict[str, Any]) -> d
             operation = _next_advancement(
                 service.store, actor, base=base, todo_ids={row["todo_id"] for row in rows},
                 decision_for=decision_for, on_wait=retained_wait,
+                recover=recovery_probe(service, actor, choices=revisions),
             )
             if operation is None:
                 return None
@@ -511,6 +528,7 @@ def advance_idle_session(service: Any, monitor: Any, actor: dict[str, Any]) -> d
     for todo in rows:
         operation = _resolve_managed_advancement_operation_id(
             service.store, actor, todo,
+            recover=recovery_probe(service, actor, todo_id=todo["todo_id"]),
             on_wait=retained_wait, decision_builder=lambda turn_id, tid=todo["todo_id"]: decision_for(tid, turn_id),
         )
         if operation is None:
