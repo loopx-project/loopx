@@ -22,9 +22,9 @@ from tests.test_native_steward_turn_host import cli
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("lock_timeout", [False, True])
+@pytest.mark.parametrize("failure", ["", "lock", "lock_then_auth", "auth"])
 def test_watch_uses_one_read_only_turn_and_preserves_the_owner_interval(
-    steward, tmp_path, monkeypatch, provider, lock_timeout,
+    steward, tmp_path, monkeypatch, provider, failure,
 ):
     isolate_sqlite_runtime(tmp_path, monkeypatch)
     store, runtime, _, _, binding, capture, _ = steward
@@ -58,7 +58,8 @@ def test_watch_uses_one_read_only_turn_and_preserves_the_owner_interval(
     row = next(t for t in StewardMonitor(runtime).todos(actor) if t["todo_id"] == item["todo_id"])
     source = managed_watch.watch_source(row, agent)
     before = capture.read_bytes()
-    if lock_timeout:
+    expected_suffix = ""
+    if failure:
         from loopx.capabilities.native_chat import managed_retry
         from loopx.capabilities.native_chat.steward_monitor_pump import clear_steward_monitor_check_hints
         from loopx.cli_commands import turn as turn_cli
@@ -72,6 +73,7 @@ def test_watch_uses_one_read_only_turn_and_preserves_the_owner_interval(
             })
             return 1
 
+    if failure in ("lock", "lock_then_auth"):
         # Keep the actual Chat queue, worker, persisted events, decisions and lock recovery.
         with monkeypatch.context() as patch:
             patch.setattr(turn_cli, "handle_turn_command", locked)
@@ -83,13 +85,33 @@ def test_watch_uses_one_read_only_turn_and_preserves_the_owner_interval(
             assert continuation.continuation_status(runtime, store.load_session(sid))["state"] == "admission_failed"
         clear_steward_monitor_check_hints(runtime, sid)
         monkeypatch.setattr(managed_retry, "timestamp_age_at_least", lambda *a, **kw: True)
+        expected_suffix = ".precommit-retry"
+    if failure in ("auth", "lock_then_auth"):
+        from loopx.hosts.errors import CodexChatAgentError
+
+        with monkeypatch.context() as patch:
+            patch.setattr(runtime, "_ensure_adapter_locked", Mock(side_effect=CodexChatAgentError(
+                "Account owner starting", error_code="model_auth_unavailable", gate=None)))
+            assert not pump_steward_monitors(runtime)
+            status = continuation.continuation_status(runtime, store.load_session(sid))
+            assert status["state"] == "waiting" and status["reason"] == "model_auth_unavailable"
+        from loopx.capabilities.native_chat.steward_monitor_turns import monitor_turn_id
+        key = "managed." + monitor_turn_id(source) + expected_suffix
+        refused = store.turn_for_client(sid, key)
+        assert refused["status"] == "failed" and refused["started_at"] is None
+        clear_steward_monitor_check_hints(runtime, sid)
+        monkeypatch.setattr(managed_retry, "timestamp_age_at_least", lambda *a, **kw: True)
+        expected_suffix += ".admission-retry"
     earliest = datetime.now(timezone.utc) + timedelta(hours=12)
     turns = pump_steward_monitors(runtime)
     assert len(turns) == 1
     result = finish(runtime, turns[0])
     assert result["status"] == "completed", result
-    if lock_timeout:
-        assert result["client_turn_id"] == failed["client_turn_id"] + ".precommit-retry"
+    if failure:
+        assert result["client_turn_id"].endswith(expected_suffix)
+    if failure in ("auth", "lock_then_auth"):
+        assert store.load_turn(sid, refused["turn_id"]) == refused
+    if failure in ("lock", "lock_then_auth"):
         assert store.load_turn(sid, failed["turn_id"]) == failed
     native = result["response"]["native_loopx"]
     assert result["session_id"] == sid, result["loopx_request"]

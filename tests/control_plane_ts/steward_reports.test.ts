@@ -934,6 +934,14 @@ test("managed recovery requires the exact zero-delivery pre-host attempt and cur
   const check = (change = {}) => admitManagedSessionTurn({goal, session, request, goal_active: true,
     queued_turn_count: 0, continuation_retry: {...basis, ...change}}).retry_allowed;
   assert.equal(check(), true);
+  const interrupted = {...prior, status: "failed", error_code: "model_auth_unavailable",
+    started_at: null, first_event_at: null, response: null};
+  assert.equal(check({prior: interrupted}), true);
+  for (const patch of [{started_at: "started"}, {first_event_at: "event"}, {upstream_turn_id: "started"},
+    {error_code: "other"}, {response: {}}, {delta_count: 1}]) {
+    assert.equal(check({prior: {...interrupted, ...patch}}), false);
+  }
+  assert.equal(check({prior: interrupted, journal: "zero_write"}), false);
   for (const change of [{journal: "committed"}, {journal: "unknown"}, {cooled: false}, {before_start: false},
     ...[{session_id: "d".repeat(32)}, {loopx_request: {...request, todo_id: "todo_other"}},
       {client_turn_id: prior.client_turn_id + ".precommit-retry"}, {upstream_turn_id: "started"},
