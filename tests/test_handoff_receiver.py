@@ -348,3 +348,128 @@ def test_ownership_actions_still_require_identity_before_opening_registry(
     assert payload["reason_code"] == "invalid_continuation_request"
     assert "require --goal-id" in payload["reason"]
     assert not list(tmp_path.iterdir())
+
+
+def test_review_packet_handoff_only_preserves_supplementary_unicode_in_markdown_and_json(
+    tmp_path,
+):
+    from tests.control_plane.canonical_authority_fixture import (
+        initialize_canonical_authority,
+    )
+    from loopx.control_plane.coordination.authority_source_capture import (
+        build_todo_runtime_shadow_projection,
+    )
+
+    project = tmp_path / "project"
+    runtime = tmp_path / "runtime"
+    state = project / ".loopx" / "ACTIVE_GOAL_STATE.md"
+    state.parent.mkdir(parents=True, exist_ok=True)
+    state.write_text("# Unicode Handoff Goal\n", encoding="utf-8")
+    goal_id = "handoff-unicode-goal"
+    agent_id = "codex-a"
+    todo_text = ("a" * 173) + "😀" + ("b" * 20)  # with "[P1] " prefix, 😀 sits at code point 179
+    registry = project / ".loopx" / "registry.json"
+    registry.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "common_runtime_root": str(runtime),
+                "goals": [
+                    {
+                        "id": goal_id,
+                        "project": str(project),
+                        "repo": "example/unicode-handoff",
+                        "domain": "ops",
+                        "state_file": str(state),
+                        "adapter": {"kind": "read_only_project_map_v0"},
+                        "coordination": {"registered_agents": [agent_id]},
+                    }
+                ],
+            },
+            indent=2,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    projection = build_todo_runtime_shadow_projection(goal_id=goal_id, todos=[])
+    initialize_canonical_authority(
+        runtime, goal_id, projection, state_path=state, provider="sqlite"
+    )
+    add_proc = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "loopx.cli",
+            "--registry",
+            str(registry),
+            "--runtime-root",
+            str(runtime),
+            "todo",
+            "add",
+            "--goal-id",
+            goal_id,
+            "--role",
+            "agent",
+            "--claimed-by",
+            agent_id,
+            "--text",
+            todo_text,
+        ],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=False,
+    )
+    assert add_proc.returncode == 0, add_proc.stderr
+
+    md_proc = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "loopx.cli",
+            "--registry",
+            str(registry),
+            "--runtime-root",
+            str(runtime),
+            "review-packet",
+            "--goal-id",
+            goal_id,
+            "--handoff-only",
+        ],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=False,
+    )
+    assert md_proc.returncode == 0, md_proc.stderr
+    assert md_proc.stdout
+    md_proc.stdout.encode("utf-8", errors="strict")
+    expected_fragment = "[P1] " + ("a" * 173) + "😀…"
+    assert expected_fragment in md_proc.stdout
+
+    json_proc = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "loopx.cli",
+            "--format",
+            "json",
+            "--registry",
+            str(registry),
+            "--runtime-root",
+            str(runtime),
+            "review-packet",
+            "--goal-id",
+            goal_id,
+            "--handoff-only",
+        ],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=False,
+    )
+    assert json_proc.returncode == 0, json_proc.stderr
+    decoded = json.loads(json_proc.stdout)
+    handoff_text = decoded["handoff_text"]
+    handoff_text.encode("utf-8", errors="strict")
+    assert expected_fragment in handoff_text
