@@ -149,6 +149,50 @@ try {
       assert.equal(await panel.getByText('间隔已保存并从同一机器核对。', {exact:true}).count(), 0);
       await reload.click(); await input.waitFor(); assert.equal(await input.inputValue(), pendingValue);
       assert.equal(await writes(), beforePendingWrite + 1, 'recovery only reads the committed result');
+      // Pause the confirmed POST before Core, then unmount the editor through its parent.
+      const outerValue = width === 1280 ? '83' : '84';
+      await input.fill(outerValue); await preview.click(); await confirm.waitFor();
+      let releaseOuter, outerReached;
+      const outerHeld = new Promise(resolve => { releaseOuter = resolve; });
+      const outerArrived = new Promise(resolve => { outerReached = resolve; });
+      await page.route('**/automation-cadence/apply', async route => {
+        outerReached(); await outerHeld;
+        const res = await route.fetch(); assert.equal(res.status(), 200);
+        if (width === 390) await route.abort('failed'); else await route.fulfill({ response: res });
+      }, { times: 1 });
+      const beforeOuter = await writes();
+      const beforeOuterPreviews = (await inspect()).calls.filter(c => c.path.endsWith('/preview')).length;
+      await confirm.click(); await outerArrived;
+      assert.equal(await writes(), beforeOuter, 'POST has not reached Core');
+      const governance = page.getByRole('button', { name: '目标治理', exact: true });
+      await governance.click(); await panel.waitFor({state:'detached'});
+      await governance.click(); await summary.click();
+      await panel.getByRole('button', {name:'重新读取',exact:true}).waitFor();
+      assert.equal(await reload.isDisabled(), true, 'new editor observes the outstanding confirmed operation');
+      assert.equal(await input.count(), 0); assert.equal(await confirm.count(), 0);
+      if (remote && width === 390) {
+        // A real selector round trip recreates Api/view instances, not the pending owner.
+        editing = false;
+        await page.goto(`${hub.base}/#/steward`); await choose('本机');
+        assert.equal(await confirm.count(), 0);
+        await choose('fixture-node');
+        await page.goto(`${hub.base}/#/steward?goal=${encodeURIComponent(goalId)}&section=governance`);
+        await summary.click();
+        await panel.getByRole('button', {name:'在「Synthetic cadence work」中编辑间隔',exact:true}).click();
+        await page.locator(`.goal-cadence[data-context-thread="${bound.id}"]`).waitFor();
+        await summary.click(); editing = true;
+        await reload.waitFor();
+        assert.equal(await reload.isDisabled(), true, 'returning to the same actual machine cannot bypass the pending owner');
+        assert.equal(await input.count(), 0); assert.equal(await confirm.count(), 0);
+      }
+      const outerFinished = page.waitForEvent(width === 390 ? 'requestfailed' : 'requestfinished', request => request.url().endsWith('/automation-cadence/apply'));
+      releaseOuter(); await outerFinished;
+      await panel.getByText('先重新读取当前机器状态，再编辑。', {exact:true}).waitFor();
+      assert.equal(await input.count(), 0); assert.equal(await confirm.count(), 0);
+      assert.equal(await panel.getByText('间隔已保存并从同一机器核对。', {exact:true}).count(), 0);
+      await reload.click(); await input.waitFor(); assert.equal(await input.inputValue(), outerValue);
+      assert.equal(await writes(), beforeOuter + 1, 'parent reopen and recovery never replay POST');
+      assert.equal((await inspect()).calls.filter(c => c.path.endsWith('/preview')).length, beforeOuterPreviews, 'reopen and recovery never replay preview');
       assert.ok(editorPosts.every(path => /\/automation-cadence\/(preview|apply)$/.test(path)), JSON.stringify(editorPosts));
       permission = 'read_only'; editing = false;
       await page.reload(); await page.locator('.sidebar-inner').waitFor({state:'attached'});

@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import type { Api, Thread } from '../api';
 import { t } from '../i18n';
 import { getLoopxHostId } from '../loopx/host-url';
-import { isWritableCadenceThread, applyGoalCadence, previewGoalCadence, readGoalCadence, type CadencePreview, type GoalCadence } from '../loopx/automation-cadence';
+import { cadenceWriteScope, cadenceWritePending, observeCadenceWrite, runCadenceWrite, isWritableCadenceThread, applyGoalCadence, previewGoalCadence, readGoalCadence, type CadencePreview, type GoalCadence } from '../loopx/automation-cadence';
 
 export type CadenceContext = {
   api?: Api; threadId?: string | null; threads?: Thread[]; onOpenThread?: (thread: Thread) => void;
@@ -20,7 +20,11 @@ function Editor({ token, goalId, api, threadId, threads = [], onOpenThread, host
   const [value, setValue] = useState('');
   const [reduction, setReduction] = useState(false);
   const [plan, setPlan] = useState<CadencePreview | null>(null);
-  const [busy, setBusy] = useState(false);
+  const [localBusy, setBusy] = useState(false);
+  const scope = cadenceWriteScope(token, hostId, goalId, threadId);
+  const [writePending, setWritePending] = useState(() => cadenceWritePending(scope));
+  const busy = localBusy || writePending;
+  const ownWrite = useRef<symbol | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [saved, setSaved] = useState(false);
   const [uncertain, setUncertain] = useState(false);
@@ -28,6 +32,21 @@ function Editor({ token, goalId, api, threadId, threads = [], onOpenThread, host
   const running = useRef<number | null>(null);
   const field = useRef<HTMLInputElement>(null);
   useEffect(() => () => { generation.current++; }, []);
+  useEffect(() => {
+    let observed = false;
+    return observeCadenceWrite(scope, owner => {
+      setWritePending(owner !== null);
+      // The submitting instance handles its own verified result/errors. A remount
+      // only sees occupancy and must read again, never adopt the old result.
+      if (ownWrite.current && (owner === ownWrite.current || owner === null)) return;
+      if (owner !== null || observed) {
+        generation.current++;
+        setRead(null); setPlan(null); setWritable(false); setSaved(false);
+        setError(null); setUncertain(false);
+      }
+      observed = owner !== null;
+    });
+  }, [scope]);
   const active = (id: number) => generation.current === id && getLoopxHostId() === hostId;
   // Visibility generations reject stale results; only the request owner releases its slot.
   // Reopening must wait for that owner, including an already submitted write.
@@ -44,7 +63,7 @@ function Editor({ token, goalId, api, threadId, threads = [], onOpenThread, host
     return thread;
   };
   const openContext = async (thread: Thread) => {
-    if (running.current || !onOpenThread) return;
+    if (running.current || cadenceWritePending(scope) || !onOpenThread) return;
     const id = ++generation.current;
     running.current = id; setBusy(true); setError(null);
     try { const fresh = await verifyContext(thread.id); if (active(id)) onOpenThread(fresh); }
@@ -52,6 +71,7 @@ function Editor({ token, goalId, api, threadId, threads = [], onOpenThread, host
     finally { release(id); }
   };
   const load = async () => {
+    if (cadenceWritePending(scope)) return;
     if (running.current) { setBusy(true); return; }
     const id = ++generation.current;
     running.current = id; setBusy(true); setError(null); setUncertain(false); setWritable(false); setRead(null); setPlan(null); setSaved(false);
@@ -70,7 +90,7 @@ function Editor({ token, goalId, api, threadId, threads = [], onOpenThread, host
   const reducing = read !== null && minutes < (read.minutes ?? 0);
   const valid = Number.isSafeInteger(minutes) && minutes >= 0 && minutes <= 525600 && (!reducing || reduction);
   const act = async (apply: boolean) => {
-    if (running.current || !writable || !read || !valid || (apply ? !plan : !!plan)) return;
+    if (running.current || cadenceWritePending(scope) || !writable || !read || !valid || (apply ? !plan : !!plan)) return;
     const id = ++generation.current;
     running.current = id; setBusy(true); setError(null); setSaved(false);
     let submitted = false;
@@ -79,9 +99,15 @@ function Editor({ token, goalId, api, threadId, threads = [], onOpenThread, host
       await verifyContext(threadId);
       if (!active(id)) return;
       if (apply && plan) {
-        submitted = true;
-        const current = await applyGoalCadence(token, plan);
-        if (active(id)) { accept(current); setSaved(true); }
+        const owner = Symbol('confirmed cadence write');
+        ownWrite.current = owner;
+        try {
+          const current = await runCadenceWrite(scope, owner, () => {
+            submitted = true;
+            return applyGoalCadence(token, plan);
+          });
+          if (active(id)) { accept(current); setSaved(true); }
+        } finally { ownWrite.current = null; }
       } else {
         const next = await previewGoalCadence(token, read, minutes, reduction);
         if (active(id)) setPlan(next);

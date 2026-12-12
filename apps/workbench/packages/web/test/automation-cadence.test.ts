@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { isWritableCadenceThread, applyGoalCadence, parseGoalCadence, previewGoalCadence, readGoalCadence } from '../src/loopx/automation-cadence';
+import { cadenceWriteScope, cadenceWritePending, observeCadenceWrite, runCadenceWrite, isWritableCadenceThread, applyGoalCadence, parseGoalCadence, previewGoalCadence, readGoalCadence } from '../src/loopx/automation-cadence';
 import { setLoopxHostId } from '../src/loopx/host-url';
 const result = (minutes: number | null = null, revision = 0) => ({ ok: true, schema_version: 'chat_automation_cadence_v0', goal_id: 'g', agent_id: null, automation_id: null,
   configuration_revision: revision, min_interval_minutes: minutes ?? 0, enabled: (minutes ?? 0) > 0,
@@ -77,4 +77,69 @@ test('cadence uses only an active existing same-Goal binding, independent of lis
     { ...rw, loopx: { ...rw.loopx, permission: 'unknown' } }]) {
     assert.equal(isWritableCadenceThread(row as typeof rw, 'g'), false);
   }
+});
+
+test('confirmed operation survives all observers unmounting; remount only gets occupancy and invalidation', async () => {
+  const scope = cadenceWriteScope('synthetic-auth', 'host', 'goal', 'thread');
+  const owner = Symbol('first');
+  const events: (symbol | null)[] = [];
+  const stop = observeCadenceWrite(scope, value => events.push(value));
+  let release!: () => void;
+  const barrier = new Promise<void>(resolve => { release = resolve; });
+  let writes = 0;
+  const pending = runCadenceWrite(scope, owner, async () => { writes++; await barrier; return { minutes: 60 }; });
+  assert.deepEqual(events, [null, owner]);
+  stop();
+  assert.equal(cadenceWritePending(scope), true);
+  const remountEvents: (symbol | null)[] = [];
+  const detach = observeCadenceWrite(scope, value => remountEvents.push(value));
+  assert.deepEqual(remountEvents, [owner]);
+  await assert.rejects(runCadenceWrite(scope, Symbol('duplicate'), async () => { writes++; }), /pending/);
+  assert.equal(cadenceWritePending(scope), true, 'duplicate cannot release the original owner');
+  release();
+  assert.deepEqual(await pending, { minutes: 60 });
+  assert.deepEqual(remountEvents, [owner, null], 'no readback or error content is shared');
+  assert.deepEqual(events, [null, owner], 'unmounted observer is removed');
+  assert.equal(writes, 1);
+  assert.equal(cadenceWritePending(scope), false);
+  detach();
+  const fresh: (symbol | null)[] = [];
+  observeCadenceWrite(scope, value => fresh.push(value))();
+  assert.deepEqual(fresh, [null], 'completed owners retain no cached state');
+});
+
+test('pending operations isolate authorization identity, machine, Goal and explicit thread', async () => {
+  const original = ['auth', 'host', 'goal', 'thread'] as const;
+  const scope = cadenceWriteScope(...original);
+  let release!: () => void;
+  const barrier = new Promise<void>(resolve => { release = resolve; });
+  const pending = runCadenceWrite(scope, Symbol(), () => barrier);
+  try {
+    for (let i = 0; i < original.length; i++) {
+      const other: [string, string, string, string] = [...original]; other[i] = `other-${i}`;
+      const otherScope = cadenceWriteScope(other[0], other[1], other[2], other[3]);
+      assert.equal(cadenceWritePending(otherScope), false);
+      const events: (symbol | null)[] = [];
+      const stop = observeCadenceWrite(otherScope, value => events.push(value));
+      await runCadenceWrite(otherScope, Symbol(), async () => undefined);
+      assert.equal(events.length, 3);
+      assert.equal(cadenceWritePending(scope), true);
+      stop();
+    }
+  } finally { release(); await pending; }
+});
+
+test('ambiguous transport rejection invalidates observers without retry or a success value', async () => {
+  const scope = cadenceWriteScope('auth', null, 'goal', 'thread');
+  let reject!: (error: Error) => void;
+  const response = new Promise<never>((_, fail) => { reject = fail; });
+  let calls = 0;
+  const pending = runCadenceWrite(scope, Symbol(), () => { calls++; return response; });
+  const events: (symbol | null)[] = [];
+  const stop = observeCadenceWrite(scope, value => events.push(value));
+  reject(new Error('response lost; server outcome unknown'));
+  await assert.rejects(pending, /outcome unknown/);
+  assert.equal(calls, 1); assert.equal(events.length, 2); assert.equal(events[1], null);
+  assert.equal(cadenceWritePending(scope), false);
+  stop();
 });
