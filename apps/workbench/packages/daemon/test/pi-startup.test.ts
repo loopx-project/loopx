@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -315,6 +315,14 @@ test('delayed get_session_stats does not bleed a native continuation into the se
   }
 });
 
+const waitUntil = async (condition: () => boolean, label = 'condition') => {
+  const deadline = Date.now() + 8000;
+  while (!condition()) {
+    if (Date.now() > deadline) throw new Error(`timed out waiting for ${label}`);
+    await new Promise(resolve => setTimeout(resolve, 15));
+  }
+};
+
 test('back-to-back Pi background turns with delayed stats keep thread running until last turn finishes', { timeout: 10_000 }, async () => {
   const dir = mkdtempSync(join(tmpdir(), 'pi-thread-double-bg-'));
   const projectDir = join(dir, 'work');
@@ -327,13 +335,6 @@ test('back-to-back Pi background turns with delayed stats keep thread running un
     FAKE_PI_STATS_DELAY_MS: '180',
   });
   const manager = new ThreadManager(store, new Map([['pi', adapter]]), [projectDir], new AttachmentStore(dataDir));
-  const waitUntil = async (condition: () => boolean, label = 'condition') => {
-    const deadline = Date.now() + 8000;
-    while (!condition()) {
-      if (Date.now() > deadline) throw new Error(`timed out waiting for ${label}`);
-      await new Promise(resolve => setTimeout(resolve, 15));
-    }
-  };
   try {
     const thread = await manager.createThread({ agent: 'pi', cwd: projectDir });
 
@@ -398,13 +399,6 @@ test('cancelTurn clears an idle handled slash command awaiting get_state without
     FAKE_PI_GET_STATE_DELAY_MS: '350',
   });
   const manager = new ThreadManager(store, new Map([['pi', adapter]]), [projectDir], new AttachmentStore(dataDir));
-  const waitUntil = async (condition: () => boolean, label = 'condition') => {
-    const deadline = Date.now() + 8000;
-    while (!condition()) {
-      if (Date.now() > deadline) throw new Error(`timed out waiting for ${label}`);
-      await new Promise(resolve => setTimeout(resolve, 15));
-    }
-  };
   try {
     const thread = await manager.createThread({ agent: 'pi', cwd: projectDir });
 
@@ -443,3 +437,32 @@ test('cancelTurn clears an idle handled slash command awaiting get_state without
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+for (const command of ['/handled-streaming', '/handled-queued', '/handled-early-ack']) {
+  test(`stopping ${command} keeps a busy probe and its native follow-up in one turn`, { timeout: 10_000 }, async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'pi-busy-stop-'));
+    const store = new Store(dir);
+    const adapter = new PiRpcAdapter([process.execPath, fixture]);
+    const manager = new ThreadManager(store, new Map([['pi', adapter]]), [dir], new AttachmentStore(dir));
+    try {
+      const thread = await manager.createThread({ agent: 'pi', cwd: dir });
+      const events = () => manager.listEvents(thread.id, 0);
+      await manager.startTurn(thread.id, { text: command });
+      await waitUntil(() => existsSync(join(dir, 'probe-ready')), 'pending state probe');
+      const stopped = manager.cancelTurn(thread.id);
+      await waitUntil(() => events().some(e => e.type === 'turn.done' || (e.type === 'turn.phase' && e.data.phase === 'model_request')), 'busy reply');
+      writeFileSync(join(dir, 'release-native-start'), '');
+      await stopped;
+      await waitUntil(() => store.getThread(thread.id)?.status === 'idle', 'native cancellation');
+      const starts = events().filter(e => e.type === 'turn.started');
+      assert.equal(starts.length, 1);
+      const done = events().filter(e => e.type === 'turn.done');
+      assert.deepEqual(done.map(e => [e.turnId, e.data.stopReason]), [[starts[0].turnId, 'cancelled']]);
+      assert.ok(events().some(e => e.turnId === starts[0].turnId && e.type === 'message.delta' && e.data.text === 'in flight'));
+    } finally {
+      await manager.shutdown();
+      store.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+}

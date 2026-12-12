@@ -80,6 +80,9 @@ if (process.env.FAKE_PI_MANY_MODELS === '1') MODELS.push(...Array.from({ length:
 let currentModel = MODELS[0];
 let stateReads = 0;
 let pendingFirstOutput = null;
+let handledBusyState;
+let releaseBusyProbe;
+let acknowledgeBeforeState = false;
 
 const HIST_MESSAGES = [
   { role: 'system', content: '' },
@@ -260,6 +263,12 @@ rl.on('line', (line) => {
       }
     case 'get_state': {
       stateReads += 1;
+      if (handledBusyState) {
+        if (releaseBusyProbe) return reply({ sessionId, ...handledBusyState });
+        releaseBusyProbe = () => reply({ sessionId, ...handledBusyState });
+        writeFileSync('probe-ready', '');
+        return;
+      }
       const extra = process.env.FAKE_PI_SESSION_FILE ? { sessionFile: process.env.FAKE_PI_SESSION_FILE } : {};
       const delayHandled = globalThis.__fakePiDelayHandledGetState ? Number(process.env.FAKE_PI_GET_STATE_DELAY_MS || 0) : 0;
       if (delayHandled) globalThis.__fakePiDelayHandledGetState = false;
@@ -293,6 +302,11 @@ rl.on('line', (line) => {
       const askBody = cmd.message
         .replace(/<loopx-context kind="(?:fork-anchor|forks)">[\s\S]*?<\/loopx-context>/g, '')
         .replace(/<loochat-(?:fork-anchor|forks)>[\s\S]*?<\/loochat-(?:fork-anchor|forks)>/g, '');
+      if (['/handled-streaming', '/handled-queued', '/handled-early-ack'].includes(cmd.message)) {
+        acknowledgeBeforeState = cmd.message === '/handled-early-ack';
+        handledBusyState = cmd.message === '/handled-streaming' ? { isStreaming: true } : { pendingMessageCount: 1 };
+        return reply({ disposition: 'handled' });
+      }
       if (cmd.message === '/handled-noop') {
         if (process.env.FAKE_PI_GET_STATE_DELAY_MS) globalThis.__fakePiDelayHandledGetState = true;
         return reply({ disposition: 'handled' });
@@ -666,6 +680,23 @@ rl.on('line', (line) => {
       return out({ type: 'agent_settled', aborted: false });
     }
     case 'abort':
+      if (releaseBusyProbe) {
+        if (acknowledgeBeforeState) reply({});
+        releaseBusyProbe();
+        // Deliver native events only after the client has processed the probe.
+        const poll = setInterval(() => {
+          if (!existsSync('release-native-start')) return;
+          clearInterval(poll);
+          out({ type: 'agent_start' });
+          out({ type: 'message_update', assistantMessageEvent: { type: 'text_delta', contentIndex: 0, delta: 'in flight' } });
+          releaseBusyProbe = handledBusyState = undefined;
+          out({ type: 'agent_settled', aborted: true });
+          if (!acknowledgeBeforeState) reply({});
+        }, 10);
+        poll.unref();
+        out({ type: 'message_start', message: { role: 'assistant', timestamp: Date.now() } });
+        return;
+      }
       if (pendingFirstOutput) { clearTimeout(pendingFirstOutput); pendingFirstOutput = null; }
       if (pendingTeamReview) { pendingTeamReview(); pendingTeamReview = null; }
       if (pendingCompact) { const cancelCompact = pendingCompact; pendingCompact = null; cancelCompact(); }
