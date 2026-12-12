@@ -78,6 +78,9 @@ function run(command, args, options = {}) {
     env: {
       ...process.env,
       PATH: ["/opt/homebrew/bin", "/usr/local/bin", process.env.PATH].filter(Boolean).join(":"),
+      // The Homebrew prepend can shadow the job-selected Node with an older
+      // image default, so pin the LoopX node probe to this exporter's Node.
+      LOOPX_NODE_BIN: process.execPath,
     },
     input: options.input,
     stdio: options.capture ? [options.input === undefined ? "ignore" : "pipe", "pipe", "pipe"] : "inherit",

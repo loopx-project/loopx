@@ -25,6 +25,9 @@ function run(command, args, cwd = repoRoot) {
     env: {
       ...process.env,
       PATH: ["/opt/homebrew/bin", "/usr/local/bin", process.env.PATH].filter(Boolean).join(":"),
+      // The Homebrew prepend can shadow the job-selected Node with an older
+      // image default, so pin the LoopX node probe to this smoke's Node.
+      LOOPX_NODE_BIN: process.execPath,
     },
     stdio: ["ignore", "pipe", "pipe"],
   });
