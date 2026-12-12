@@ -79,7 +79,9 @@ exit 0
   const curlShim = `#!/usr/bin/env sh
 case "$*" in
   */api/threads*) printf '[]' ;;
-  */api/health*) exit 0 ;;
+  */api/health*)
+    echo check >> "$LOOPX_WORKBENCH_TEST_STATE/health.log"
+    [ ! -e "$LOOPX_WORKBENCH_TEST_STATE/unhealthy" ] ;;
   *) exit 1 ;;
 esac
 `;
@@ -88,7 +90,7 @@ echo "$*" >> "$LOOPX_WORKBENCH_TEST_STATE/npm.log"
 if [ "$1" = "install" ]; then exit 0; fi
 exec "${realNpm}" "$@"
 `;
-  for (const [name, body] of [['systemctl', systemctlShim], ['curl', curlShim], ['npm', npmShim]]) {
+  for (const [name, body] of [['systemctl', systemctlShim], ['curl', curlShim], ['npm', npmShim], ['sleep', '#!/usr/bin/env sh\nexit 0\n']]) {
     const file = join(bin, name);
     writeFileSync(file, body);
     chmodSync(file, 0o755);
@@ -205,6 +207,78 @@ test('update-node builds apps/workbench when given either monorepo root or apps/
   assert.match(bad.stdout, /^fail no clone at /m);
 });
 
+test('build and restart use the shared control plane from the same fetched commit', t => {
+  const { home, upstream, clone, state, advanceUpstream, runUpdater } = makeFixture(t);
+  const source = join(upstream, 'loopx/control_plane');
+  mkdirSync(source, { recursive: true });
+  writeFileSync(join(source, 'contract.mjs'), "export const value = 'matching release';\n");
+  const app = join(upstream, 'apps/workbench');
+  writeFileSync(join(app, 'build.mjs'), [
+    "import { value } from '../../loopx/control_plane/contract.mjs';",
+    "import { writeFileSync } from 'node:fs';",
+    "writeFileSync('built.txt', value);",
+  ].join('\n'));
+  writeFileSync(join(app, 'package.json'), JSON.stringify({
+    private: true, scripts: { build: 'node build.mjs', start: 'node start.mjs' },
+  }));
+  const revision = advanceUpstream('requires-shared-source');
+  const bundle = join(home, `.local/share/loopx-workbench-${revision}`);
+  const result = runUpdater(clone);
+  assert.match(result.stdout, /^done:/m, result.stdout + result.stderr);
+  assert.equal(readFileSync(join(bundle, 'apps/workbench/built.txt'), 'utf8'), 'matching release');
+  assert.equal(existsSync(join(bundle, 'unrelated')), false);
+  assert.equal(existsSync(join(clone, 'loopx')), false);
+  assert.match(runUpdater(clone).stdout, /^current:/m);
+  assert.equal(readFileSync(join(state, 'restart.log'), 'utf8').trim(), 'restart --no-build');
+});
+
+test('a failed rollback reports the outage without claiming the old service is healthy', t => {
+  const { clone, state, runUpdater, advanceUpstream } = makeFixture(t);
+  advanceUpstream('cannot-start');
+  writeFileSync(join(state, 'restart-fails'), '');
+  const result = runUpdater(clone);
+  assert.match(result.stdout, /^fail .*rollback failed/m);
+  assert.doesNotMatch(result.stdout, /back on |rolled back/);
+});
+
+test('switches preserve other service settings and an existing snapshot', t => {
+  const { home, clone, runUpdater, advanceUpstream } = makeFixture(t);
+  const directory = join(home, '.config/systemd/user/loopx-workbench.service.d');
+  mkdirSync(directory);
+  const pin = join(directory, '95-local.conf');
+  const oldPath = join(clone, 'apps/workbench');
+  const original = `[Service]\nEnvironment=LANG=C\nWorkingDirectory=${oldPath}\nRestart=always\n`;
+  writeFileSync(pin, original);
+  const revision = advanceUpstream('another-snapshot-exists');
+  const occupied = join(home, '.local/share/loopx-workbench-' + revision);
+  mkdirSync(occupied, { recursive: true });
+  writeFileSync(join(occupied, 'previous.txt'), 'keep this snapshot');
+  const result = runUpdater(clone);
+  assert.match(result.stdout, /^done:/m, result.stdout + result.stderr);
+  const content = readFileSync(pin, 'utf8');
+  const target = /^WorkingDirectory=(.+)$/m.exec(content)[1];
+  assert.ok(target.startsWith(occupied + '.'));
+  assert.equal(content, original.replace(oldPath, target));
+  assert.deepEqual(readdirSync(occupied), ['previous.txt']);
+  assert.match(runUpdater(clone).stdout, /^current:/m);
+});
+
+test('health failure on both versions cannot report a successful rollback', t => {
+  const { state, home, clone, runUpdater, advanceUpstream } = makeFixture(t);
+  const directory = join(home, '.config/systemd/user/loopx-workbench.service.d');
+  mkdirSync(directory);
+  const pin = join(directory, '95-local.conf');
+  const original = `[Service]\nWorkingDirectory=${join(clone, 'apps/workbench')}\nRestart=always\n`;
+  writeFileSync(pin, original);
+  writeFileSync(join(state, 'unhealthy'), '');
+  advanceUpstream('unhealthy');
+  const result = runUpdater(clone);
+  assert.match(result.stdout, /^fail .*rollback failed/m);
+  assert.doesNotMatch(result.stdout, /back on |rolled back/);
+  assert.equal(readFileSync(pin, 'utf8'), original);
+  assert.equal(readFileSync(join(state, 'health.log'), 'utf8').trim().split('\n').length, 60);
+});
+
 test('update-node leaves the active service untouched when build fails and supports detached install.sh clones', (t) => {
   const { home, upstream, advanceUpstream, runUpdater } = makeFixture(t);
 
@@ -253,6 +327,7 @@ test('a failed first service switch can restart the untouched original checkout'
   assert.equal(failed.status, 0, failed.stderr);
   assert.match(failed.stdout, /^fail the switch failed; back on workbench$/m);
   assert.match(failed.stdout, /fixture service started/, 'rollback executed the original npm start');
+  assert.equal(readFileSync(join(state, 'health.log'), 'utf8').trim(), 'check');
   assert.equal(git(clone, 'rev-parse', 'HEAD'), head);
   assert.deepEqual(checkoutBytes(clone), bytes);
   assert.match(readFileSync(join(home, '.config/systemd/user/loopx-workbench.service.d/90-loopx-workbench-release.conf'), 'utf8'),
