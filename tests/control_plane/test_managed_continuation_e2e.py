@@ -13,7 +13,9 @@ from test_original_task_entry import (
 
 
 @pytest.mark.parametrize("storage_provider", ["file", "sqlite"])
-@pytest.mark.parametrize("mode", ["single", "alternate", "ambiguous", "stale"])
+@pytest.mark.parametrize("mode", [
+    "single", "alternate", "ambiguous", "stale", "retained", "independent", "new-wait", "manual",
+])
 def test_real_idle_advance_chains_validated_progress_across_file_and_sqlite(
     environment, cart_host, storage_provider, monkeypatch, mode
 ):
@@ -24,6 +26,8 @@ def test_real_idle_advance_chains_validated_progress_across_file_and_sqlite(
     configure(storage_provider)
     actions, request, controller, _capture, project, runtime = cart_host
     extra = () if mode == "single" else ("Verify the free shipping threshold.",)
+    if mode in ("retained", "independent", "new-wait", "manual"):
+        extra += ("Verify discounts with two line items.",)
     _, ids, _ = create_cart(cart_host, extra_todos=extra)
     sid = ids["session_id"]
     (check,) = [
@@ -111,6 +115,33 @@ def test_real_idle_advance_chains_validated_progress_across_file_and_sqlite(
 
     choices = [ids["todo_ids"][-1], todo_id]
     dispatches = []
+    if mode in ("retained", "independent", "new-wait", "manual"):
+        from loopx.capabilities.native_chat.steward_monitor import StewardMonitor
+        from loopx.capabilities.native_chat.steward_monitor_turns import advancement_turn_id
+
+        actor = {"schema_version": "loopx_managed_session_actor_v0", "agent_id": "codex",
+                 "goal_id": "cart-repair", "session_id": sid}
+        retained_id = ids["todo_ids"][2]
+        row = next(t for t in StewardMonitor(controller).todos(actor) if t["todo_id"] == retained_id)
+        prior = controller.store.accept_managed_turn(
+            sid, client_turn_id="managed." + advancement_turn_id(row), message="Wait for inventory.",
+            display_message="Wait for inventory.", origin="native_loopx", loopx_execution=True,
+            loopx_request={"actor": actor, "todo_id": retained_id},
+        )
+        controller.store.update_turn(sid, prior.turn["turn_id"], status="completed")
+        controller.store.update_session(sid, active_turn_id=None)
+        if mode == "independent":
+            choices[0] = ids["todo_ids"][1]
+        if mode == "new-wait":
+            # Simulate the retained attempt first becoming visible during observation.
+            lookup = controller.store.turn_for_client
+
+            def visible_after_choice(session_id, client_turn_id):
+                if not dispatches and client_turn_id == prior.turn["client_turn_id"]:
+                    return None
+                return lookup(session_id, client_turn_id)
+
+            monkeypatch.setattr(controller.store, "turn_for_client", visible_after_choice)
 
     def answer(adapter, prompt, sink, policy, **kwargs):
         with adapter.session._launch_guard():
@@ -118,6 +149,13 @@ def test_real_idle_advance_chains_validated_progress_across_file_and_sqlite(
         if policy["type"] == "workspaceWrite":
             return {"message": progress}
         assert "action_portfolio" in prompt and "planning_horizon" in prompt
+        if mode in ("retained", "independent"):
+            assert "automatic_todo_ids" in prompt
+            data = json.loads(prompt.split("\n", 1)[1])
+            assert set(data["automatic_todo_ids"]) == set(ids["todo_ids"][:2])
+            assert retained_id not in {item["todo_id"] for item in data["action_portfolio"]["suggested_actions"]}
+        if mode == "manual":
+            assert "automatic_todo_ids" not in prompt
         chosen = choices[len(dispatches) // 2]
         if mode == "ambiguous":
             return {"message": '{"todo_id":"%s","todo_id":"%s"}' % tuple(choices)}
@@ -138,12 +176,21 @@ def test_real_idle_advance_chains_validated_progress_across_file_and_sqlite(
 
     monkeypatch.setattr(CodexAppServerAdapter, "start_native_task_turn", answer)
 
+    if mode == "manual":
+        status, accepted = request(f"/api/chat/sessions/{sid}/native-turn", {"agent_id": "codex", "operation_id": "manual"})
+        assert status == 202
+        done = controller.wait_for_turn(session_id=sid, turn_id=accepted["turn"]["turn_id"], timeout_sec=20)
+        result = done["response"]["native_loopx"]
+        assert result["receipt"]["lineage"]["todo_id"] == retained_id
+        assert result["effects"]["quota_spent"] is True
+        return
+
     # Turn 1: real advance_idle_session launches initial advancement Turn and commits validated_progress.
     first, = pump_managed_session_monitors(controller)
     expected_bound = todo_id if mode == "single" else None
     assert first["loopx_request"]["todo_id"] == expected_bound
     first_done = controller.wait_for_turn(session_id=sid, turn_id=first["turn_id"], timeout_sec=20)
-    if mode in ("ambiguous", "stale"):
+    if mode in ("ambiguous", "stale", "retained", "new-wait"):
         assert len(dispatches) == 1 and dispatches[0][1] == "readOnly"
         outcome = first_done["response"]["native_loopx"]
         assert not outcome["ok"]
@@ -156,6 +203,14 @@ def test_real_idle_advance_chains_validated_progress_across_file_and_sqlite(
         else:
             assert outcome["error_code"] == "action_selection_required"
             assert outcome["agent_selection"]["todo_id"] is None
+            if mode in ("retained", "new-wait"):
+                assert not list((runtime / "goals/cart-repair/turns").glob("*.json"))
+                from loopx.capabilities.native_chat.steward_commands import native_command
+
+                snapshot = native_command(controller, ["task-lease", "inspect", "--goal-id", "cart-repair",
+                                                       "--todo-id", retained_id])
+                assert not snapshot.get("lease")
+                return
             from loopx.capabilities.native_chat import steward_monitor_turns
 
             # Exercise the real retry classification independently of the outer poll clock.

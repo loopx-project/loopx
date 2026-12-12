@@ -21,9 +21,15 @@ from .turn_cadence import choice_start_id, managed_cadence_start
 from .turn_decision import FreshTurnDecisionOwner, TurnChoiceRequired
 
 
-NativeTaskSelector = Callable[
-    [str, Callable[[], AbstractContextManager[None]], Callable[[Mapping[str, Any]], None]], str,
-]
+@dataclass(frozen=True)
+class NativeTaskSelector:
+    observe: Callable[[str, Callable[[], AbstractContextManager[None]], Callable[[Mapping[str, Any]], None]], str]
+    automatic_ids: tuple[str, ...] = ()
+    still_eligible: Callable[[str, Mapping[str, Any]], bool] | None = None
+
+    def allows(self, decision: Mapping[str, Any]) -> bool:
+        todo_id = (decision.get("selected_todo") or {}).get("todo_id")
+        return self.still_eligible is None or bool(todo_id and self.still_eligible(todo_id, decision))
 
 
 @dataclass
@@ -66,6 +72,10 @@ def resolve_fresh_turn(
     owner = read_owner()
     try:
         resolved = owner.resolve()
+        # A portfolio may collapse to a single executable task before observation.
+        if (native_selector and resolved.get("effective_action") == "normal_run"
+                and not native_selector.allows(resolved)):
+            raise ValueError("This conversation retained the current automatic task attempt")
         if (selectable and args.session_scope == "agent"
                 and owner.receipt_bound_todo_id and owner.turn_instance_id):
             args._bound_selection = (owner.turn_instance_id, owner.receipt_bound_todo_id)
@@ -113,7 +123,10 @@ def resolve_fresh_turn(
         started = time.monotonic()
         try:
             admission = _selection_admission(args, decision, registry_path, goal_ref, read_owner)
-            prompt = _choice_prompt(args, decision, registry_path, runtime_root, goal_ref)
+            prompt = _choice_prompt(
+                args, decision, registry_path, runtime_root, goal_ref,
+                automatic_ids=native_selector.automatic_ids if native_selector else (),
+            )
             codex_choice = None
             if native_selector is not None:
                 reserve()
@@ -140,6 +153,9 @@ def resolve_fresh_turn(
             selected = owner.resolve()
             if (selected.get("selected_todo") or {}).get("todo_id") != args.todo_id:
                 raise ValueError("The agent's choice no longer matches the current Turn")
+            if native_selector and not native_selector.allows(selected):
+                choice.todo_id = None
+                raise TurnChoiceRequired(decision, args.turn_instance_id)
             # Retain a new agent thread before the claim can commit without
             # an acknowledgement. Never replace a prior or explicit fresh session.
             if codex_choice is not None and args.iteration_context == "resume" and codex_choice.previous_binding is None:
@@ -168,7 +184,7 @@ def _native_choice(
             choice.invoked = True
             yield
 
-    raw = selector(prompt, launch, choice.usage.update)
+    raw = selector.observe(prompt, launch, choice.usage.update)
     if not choice.invoked:
         raise ValueError("The native task selector did not use its launch guard")
     try:
@@ -202,7 +218,7 @@ def _selection_admission(
 
 def _choice_prompt(
     args: argparse.Namespace, decision: Mapping[str, Any], registry_path: Path, runtime_root: Path,
-    goal_ref: Mapping[str, Any] | None,
+    goal_ref: Mapping[str, Any] | None, *, automatic_ids: tuple[str, ...] = (),
 ) -> str:
     facts = {key: decision[key] for key in (
         "goal_id", "planning_horizon", "action_portfolio", "latest_run_recommended_action", "active_state_next_action",
@@ -226,6 +242,16 @@ def _choice_prompt(
         if queue:
             facts["candidate_discovery_command"] = queue
             discovery = "Use candidate_discovery_command if the suggestions miss better work. "
+    if automatic_ids:
+        facts["automatic_todo_ids"] = automatic_ids
+        portfolio = decision.get("action_portfolio")
+        if isinstance(portfolio, Mapping):
+            suggestions = [
+                row for row in portfolio.get("suggested_actions", ())
+                if isinstance(row, Mapping) and row.get("todo_id") in automatic_ids
+            ]
+            facts["action_portfolio"] = {"suggested_actions": suggestions}
+        discovery = "Choose only from automatic_todo_ids for this continuation. "
     return (
         "Choose work for this LoopX Turn. Read the Goal, current evidence and your previous plan. "
         "Choose any eligible Todo for this agent. The ordering and selected labels are non-binding suggestions. "

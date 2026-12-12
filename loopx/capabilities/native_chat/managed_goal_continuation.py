@@ -276,6 +276,24 @@ def _next_advancement(
     return candidate_operation
 
 
+def current_advancement_choice(
+    store: Any, monitor: Any, actor: dict[str, Any], revisions: Mapping[str, object],
+    todo_id: str, decision: Mapping[str, Any],
+) -> bool:
+    """A fresh Quota grant cannot revive an attempt retained by this conversation."""
+    if todo_id not in revisions:
+        return False
+    current = {row["todo_id"]: row for row in monitor.todos(actor)}
+    row = current.get(todo_id)
+    return bool(
+        row and advancement_turn_id(row) == revisions[todo_id]
+        and _is_runnable_advancement_row(
+            row, agent=actor["agent_id"], excluded_ids=_excluded_summary_todo_ids(dict(decision)), todos_by_id=current,
+        )
+        and _resolve_managed_advancement_operation_id(store, actor, row, quota_decision=decision) is not None
+    )
+
+
 def advance_idle_session(service: Any, monitor: Any, actor: dict[str, Any]) -> dict[str, Any] | None:
     from ...extensions.lark.conversation_interaction import (
         authorized_continuation_reply_routes,
@@ -383,15 +401,17 @@ def advance_idle_session(service: Any, monitor: Any, actor: dict[str, Any]) -> d
             ) is not None
         ]
         if len(rows) > 1:
-            revisions = sorted(advancement_turn_id(row) for row in rows)
-            base = "advancement.choice." + hashlib.sha256("|".join(revisions).encode()).hexdigest()[:40]
+            revisions = {row["todo_id"]: advancement_turn_id(row) for row in rows}
+            base = "advancement.choice." + hashlib.sha256("|".join(sorted(revisions.values())).encode()).hexdigest()[:40]
             operation = _next_advancement(
                 service.store, actor, base=base, todo_ids={row["todo_id"] for row in rows},
                 decision_for=decision_for,
             )
             if operation is None:
                 return None
-            turn, created = service.submit(session, agent_id=agent, operation_id=operation, _automatic=True)
+            turn, created = service.submit(
+                session, agent_id=agent, operation_id=operation, _automatic=True, _advancement_choices=revisions,
+            )
             return turn if created else None
     rows.sort(
         key=lambda row: (

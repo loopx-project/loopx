@@ -229,6 +229,8 @@ def execute_steward_turn(
     from ...chat.ark_ma_chat_adapter import ArkMaChatAdapter
     from ...cli_runtime import _build_selected_parser
     from ...cli_commands.turn import handle_turn_command
+    from ...cli_commands.turn_action_selection import NativeTaskSelector
+    from .managed_goal_continuation import current_advancement_choice
     from ...control_plane.turn_driver.host_candidate import build_result, extract_turn_authority
     from .antigravity_adapter import ANTIGRAVITY_IDLE_TIMEOUT_SEC, AntigravityAdapter
     from .codex_adapter import CodexAppServerAdapter
@@ -908,6 +910,16 @@ def execute_steward_turn(
             task_validator = steward_validator
             completion_lease_resolver = managed_completion_lease_proof
 
+        task_selector = None
+        if managed_native and not request.get("todo_id") and not request.get("resume_turn_key") and not request.get("creation_request"):
+            revisions = as_optional_dict(request.get("advancement_choices"))
+            task_selector = NativeTaskSelector(
+                select_task, tuple(sorted(revisions or {})),
+                (lambda tid, fresh: current_advancement_choice(
+                    host.store, steward_monitor_for(host.controller), dict(actor), revisions, tid, fresh,
+                )) if revisions is not None else None,
+            )
+
         def run_primary_turn() -> None:
             result.clear()
             handle_turn_command(
@@ -919,11 +931,7 @@ def execute_steward_turn(
                 native_host_runner=run,
                 native_session_binding_resolver=session_binding,
                 native_host_usage_readback=usage_readback,
-                native_task_selector=(
-                    select_task if managed_native and not request.get("todo_id")
-                    and not request.get("resume_turn_key") and not request.get("creation_request")
-                    else None
-                ),
+                native_task_selector=task_selector,
                 native_execution_preparer=prepare_native_task if not report_work else None,
                 native_completion_lease_resolver=completion_lease_resolver,
                 native_task_validator=task_validator,
