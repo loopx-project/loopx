@@ -542,6 +542,7 @@ export function admitManagedSessionTurn(params: JsonObject): JsonObject {
   const requestFields = ["operation", "host", "actor", "turn_instance_id", "todo_id", "validation_command", "work_kind",
     ...(request.creation_request === undefined ? [] : ["creation_request"]),
     ...(request.advancement_choices === undefined ? [] : ["advancement_choices"]),
+    ...(request.registered_watch === undefined ? [] : ["registered_watch"]),
     ...(observationOnly ? ["monitor_deadline", "monitor_lease_version", "monitor_restart_recovery"] : []),
     ...(reportWork ? ["report_window_id", "report_subscription_revision", "report_quota_recovery", "report_timeout_recovery"] : []),
     ...(scheduledWork ? ["schedule_window_id", "schedule_subscription_revision"] : [])];
@@ -553,6 +554,17 @@ export function admitManagedSessionTurn(params: JsonObject): JsonObject {
     throw new EffectRuntimeRequestError("managed work uses the native task's existing validation, without caller commands");
   }
   if (request.advancement_choices !== undefined) requireAdvancementChoices(request, session, turn);
+  if (request.registered_watch !== undefined) {
+    const source = requireJsonObject(params.registered_watch, "current watch source");
+    const watch = requireJsonObject(request.registered_watch, "original watch source");
+    if (request.work_kind !== "native_turn" || expectedHost !== "codex-app-server" || actor.agent_id === AGENT_ID
+        || request.creation_request !== undefined || request.advancement_choices !== undefined
+        || !request.todo_id || source.todo_id !== request.todo_id || (!turn && session.continue_goal !== true)
+        || Object.keys(source).length !== Object.keys(watch).length
+        || Object.keys(source).some(key => watch[key] !== source[key])) {
+      throw new EffectRuntimeRequestError("the original managed watch or deadline changed");
+    }
+  }
   if (request.creation_request !== undefined) {
     const original = projectGoalCreationExecutionRequest({proposal: params.creation_proposal,
       session, goal, current_original_task: params.current_original_task});
@@ -1996,6 +2008,12 @@ export function canonicalNativeTaskSandboxPolicy(params: JsonObject): JsonObject
     };
   }
   const readonly = {type: "readOnly", networkAccess: false};
+  if (params.registered_watch !== undefined) {
+    if (requireJsonObject(params.registered_watch, "original watch").todo_id !== identity.todo_id) {
+      throw new EffectRuntimeRequestError("the managed watch no longer owns this observation");
+    }
+    return readonly;
+  }
   if (!undeclaredTask && (approval?.schema_version !== "checkpointed_boundary_authority_v0"
       || !Array.isArray(approval.active_write_scope) || approval.active_write_scope.length === 0)) return readonly;
   const lease = requireJsonObject(params.task_lease, "current original Task write lease");

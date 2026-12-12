@@ -574,6 +574,12 @@ class ManagedSessionTurn:
                 runtime_root_arg=str(runtime_root),
                 goal_id=actor["goal_id"], todo_id=request.get("todo_id"), role="agent")
             monitor = readback.get("todo")
+        if "registered_watch" in request:
+            from .managed_watch import watch_source
+            from .steward_monitor import StewardMonitor
+            matches = [item for item in StewardMonitor(self.controller).todos(actor)
+                       if item.get("todo_id") == request.get("todo_id")]
+            report["registered_watch"] = watch_source(matches[0], actor["agent_id"]) if len(matches) == 1 else None
         if request.get("work_kind") == "report":
             from .steward_reports import ManagedSessionReports
             from .steward_monitor import StewardMonitor
@@ -813,6 +819,7 @@ class ManagedSessionTurn:
                report_window: dict[str, Any] | None = None,
                scheduled_window: dict[str, Any] | None = None,
                _automatic: bool = False, _creation_request: dict[str, Any] | None = None,
+               _registered_watch: dict[str, Any] | None = None,
                _advancement_choices: dict[str, str] | None = None) -> tuple[dict[str, Any], bool]:
         from ...attached_session import managed_session_goal_commit
         from .steward_commands import native_goal_source
@@ -823,6 +830,8 @@ class ManagedSessionTurn:
                 row = self.store.load_session(session_id)
                 if not row or row.get("continue_goal") is not True or row.get("active_turn_id") or self.store.queued_turns(session_id):
                     raise ValueError("the original managed Session is unavailable for automatic continuation")
+                if _registered_watch is not None:
+                    request["registered_watch"] = _registered_watch
                 if _advancement_choices is not None:
                     request["advancement_choices"] = _advancement_choices
             if _creation_request is not None:

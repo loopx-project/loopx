@@ -415,7 +415,7 @@ def advance_idle_session(service: Any, monitor: Any, actor: dict[str, Any]) -> d
     if (
         not isinstance(selected_todo_id, str)
         or not selected_todo_id
-        or selected.get("task_class") != "advancement_task"
+        or selected.get("task_class") not in ("advancement_task", "continuous_monitor")
         or selected.get("claimed_by") != agent
     ):
         return None
@@ -431,6 +431,32 @@ def advance_idle_session(service: Any, monitor: Any, actor: dict[str, Any]) -> d
         if isinstance(row, dict) and isinstance(row.get("todo_id"), str) and row.get("todo_id")
     }
     excluded_ids = _excluded_summary_todo_ids(guard)
+    if selected.get("task_class") == "continuous_monitor":
+        from .managed_watch import observation_window, watch_source
+
+        # Only the ordinary, bound watch may enter the read-only model lane.
+        # Dedicated session observations and calendar tasks have separate owners.
+        eligibility = cadence.get("eligibility") or {}
+        if (eligibility.get("state") not in ("eligible", "unconfigured")
+                or action_portfolio_requires_explicit_selection(guard)
+                or selected_todo_id in excluded_ids or selected.get("status") != "open"
+                or len([r for r in all_todos if r.get("todo_id") == selected_todo_id]) != 1):
+            return None
+        current = todos_by_id.get(selected_todo_id, {})
+        source = watch_source(current, agent)
+        if (source is None or _has_unsatisfied_dependency(current, todos_by_id)
+                or any(source[k] != selected.get(k) for k in ("target_key", "next_due_at"))):
+            return None
+        operation, due = observation_window(service.store, actor, source)
+        if due:
+            record_check(service.controller, session, "scheduled", next_eligible_at_ms=int(due.timestamp() * 1000))
+        if not operation:
+            return None
+        accepted, created = service.submit(
+            session, agent_id=agent, operation_id=operation, todo_id=selected_todo_id,
+            _automatic=True, _registered_watch=source,
+        )
+        return accepted if created else None
     rows = [
         row
         for row in all_todos
