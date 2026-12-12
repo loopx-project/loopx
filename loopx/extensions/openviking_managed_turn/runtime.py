@@ -22,6 +22,7 @@ from .transport import (
     OV_MANAGED_TURN_MEMORY_TYPES,
     OpenVikingManagedTurnClient,
     OpenVikingTransportError,
+    filter_tenant_recall_entries,
 )
 
 _EPOCH_STATE_SCHEMA = "openviking_managed_turn_epoch_state_v0"
@@ -288,13 +289,17 @@ def recall_managed_turn_memory(
         clean_query = " ".join(str(query or "").split())[:600]
         rem = deadline - time.monotonic()
         if len(clean_query) >= _TURN_MEMORY_MIN_QUERY_CHARS and rem > 0.15:
-            entries = ov_client.search_context(
+            raw_entries = ov_client.search_context(
                 clean_query,
                 session_id=ov_session_id,
                 score_threshold=score_threshold,
                 max_tokens=int(setting["recall_max_tokens"]),
                 dedup_turns=int(setting["dedup_turns"]),
                 timeout_seconds=rem,
+            )
+            entries = filter_tenant_recall_entries(
+                raw_entries,
+                user_id=getattr(ov_client, "user_id", None),
             )
         prompt_block = _format_recall_block(owner_preferences=owner_prefs, entries=entries)
         effective_user = str(getattr(ov_client, "user_id", None) or "").strip() or "default"

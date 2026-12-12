@@ -34,6 +34,30 @@ def _redact_secret(text: str, secret: str | None) -> str:
     return text
 
 
+def filter_tenant_recall_entries(
+    entries: list[dict[str, Any]],
+    *,
+    user_id: str | None,
+) -> list[dict[str, Any]]:
+    """Fail-closed client-side tenant URI isolation and dot-file filter for OpenViking recall."""
+    expected_user = str(user_id or "").strip()
+    prefix = "viking://user/"
+    filtered: list[dict[str, Any]] = []
+    for item in entries:
+        uri = str(item.get("uri") or "").strip()
+        if uri:
+            leaf = uri.rstrip("/").rsplit("/", 1)[-1]
+            if leaf.startswith("."):
+                continue
+            if expected_user and uri.startswith(prefix):
+                rest = uri[len(prefix) :]
+                tenant = rest.split("/", 1)[0]
+                if tenant != expected_user:
+                    continue
+        filtered.append(item)
+    return filtered
+
+
 class OpenVikingManagedTurnClient:
     """Minimal OpenViking HTTP client for host-owned turn-memory recall and sync."""
 
@@ -243,7 +267,10 @@ class OpenVikingManagedTurnClient:
         entries = result.get("entries") if isinstance(result, Mapping) else None
         if not isinstance(entries, list):
             return []
-        return [dict(item) for item in entries if isinstance(item, Mapping)]
+        return filter_tenant_recall_entries(
+            [dict(item) for item in entries if isinstance(item, Mapping)],
+            user_id=self.user_id,
+        )
 
     def list_uris(
         self,

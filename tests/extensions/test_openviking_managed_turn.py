@@ -1001,3 +1001,30 @@ def test_openviking_per_agent_user_id_isolation(tmp_path: Path) -> None:
     assert c1 is not None and c1.user_id == "tenant-one"
     assert c2 is not None and c2.user_id == "tenant-two"
     assert c_fallback is not None and c_fallback.user_id == "default-shared-user"
+
+
+def test_openviking_search_context_filters_cross_tenant_uris_and_dotfiles() -> None:
+    from loopx.extensions.openviking_managed_turn.transport import (
+        OpenVikingManagedTurnClient,
+        filter_tenant_recall_entries,
+    )
+
+    mixed = [
+        {"uri": "viking://user/tenant-one/memories/events/2026/12/12/own.md", "summary": "own"},
+        {"uri": "viking://user/tenant-two/memories/events/2026/12/12/bleed.md", "summary": "bleed"},
+        {"uri": "viking://user/tenant-one/memories/events/2026/12/12/.overview.md", "summary": "index"},
+        {"uri": "viking://resources/shared/guide.md", "summary": "shared"},
+    ]
+    kept = filter_tenant_recall_entries(mixed, user_id="tenant-one")
+    assert [item["uri"] for item in kept] == [
+        "viking://user/tenant-one/memories/events/2026/12/12/own.md",
+        "viking://resources/shared/guide.md",
+    ]
+
+    client = OpenVikingManagedTurnClient(service_url="http://127.0.0.1:1933", user_id="tenant-one")
+    client._request_json = lambda *args, **kwargs: {"result": {"entries": mixed}}  # type: ignore[method-assign]
+    recalled = client.search_context("status summary")
+    assert [item["uri"] for item in recalled] == [
+        "viking://user/tenant-one/memories/events/2026/12/12/own.md",
+        "viking://resources/shared/guide.md",
+    ]
