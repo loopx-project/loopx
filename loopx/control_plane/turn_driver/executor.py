@@ -82,6 +82,7 @@ from .host_candidate import (
     _assemble_loopx_turn_host_request,
     _complete_loopx_turn_host_request,
     build_loopx_turn_host_request as build_loopx_turn_host_request,
+    spend_launch_bound_readback_errors,
     validate_turn_preview_request,
 )
 from .host_binding import (
@@ -196,6 +197,7 @@ HOST_RESULT_FIELDS = {
     "replan_successor_json",
     "summary",
     "reward_memory_reflection_json",
+    "spend_launch_bound_readback",
     *HOST_RESULT_EVIDENCE_LIMITS,
 }
 
@@ -323,6 +325,7 @@ def validate_loopx_turn_host_result(
         errors.append("unsupported host result fields: " + ", ".join(unknown))
     if result.get("schema_version") != LOOPX_TURN_RESULT_SCHEMA_VERSION:
         errors.append("unsupported host result schema_version")
+    errors.extend(spend_launch_bound_readback_errors(plan, result))
 
     transaction = (
         plan.get("transaction") if isinstance(plan.get("transaction"), dict) else {}

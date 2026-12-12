@@ -89,6 +89,49 @@ test("hard mode denies without a same-unit executable bound", () => {
   assert.equal(decision.reason_code, "spend_launch_bound_unavailable");
 });
 
+test("an advisory estimate never satisfies hard mode", () => withRoot(async root => {
+  await manageSpendCeiling({
+    runtime_root: root, goal_id: goal, operation: "configure", execute: true,
+    unit: "tokens", mode: "hard", window: "24h", amount: 1000,
+    owner_reference: "owner", expected_revision: 0,
+  });
+  const denied = await manageSpendCeiling({
+    runtime_root: root, goal_id: goal, operation: "admit", request_id: "req-advisory-hard",
+    observations: {"": { unit: "tokens", observed: 100, coverage: "complete" }},
+    launch_bound: {
+      unit: "tokens", amount: 200, source: "operator_estimate", readback_id: "", advisory: true,
+    },
+  });
+  assert.equal((denied.decision as Record<string, unknown>).decision, "deny");
+  assert.equal((denied.decision as Record<string, unknown>).reason_code,
+    "spend_launch_bound_unavailable");
+  assert.equal((denied.decision as Record<string, unknown>).launch_bound, null);
+  assert.equal(denied.reservation, undefined);
+  const read = await manageSpendCeiling({
+    runtime_root: root, goal_id: goal, operation: "read", agent_id: null,
+  });
+  assert.deepEqual(read.outstanding_reserved, []);
+}));
+
+test("soft mode reports an advisory estimate without reserving a bound", () => withRoot(async root => {
+  await manageSpendCeiling({
+    runtime_root: root, goal_id: goal, operation: "configure", execute: true,
+    unit: "tokens", mode: "soft", window: "24h", amount: 1000,
+    owner_reference: "owner", expected_revision: 0,
+  });
+  const admitted = await manageSpendCeiling({
+    runtime_root: root, goal_id: goal, operation: "admit", request_id: "req-advisory-soft",
+    observations: {"": { unit: "tokens", observed: 100, coverage: "complete" }},
+    launch_bound: {
+      unit: "tokens", amount: 200, source: "operator_estimate", readback_id: "", advisory: true,
+    },
+  });
+  assert.equal((admitted.decision as Record<string, unknown>).decision, "admit");
+  assert.equal((admitted.decision as Record<string, unknown>).launch_bound, 200);
+  assert.equal(admitted.reservation?.bounded, false);
+  assert.equal(admitted.reservation?.amount, 0);
+}));
+
 test("hard mode denies when observed plus bound exceeds the ceiling", () => {
   const over = evaluateSpendDecision({
     goalId: goal, agentId: null, rules: [rule()],

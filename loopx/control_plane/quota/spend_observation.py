@@ -7,6 +7,7 @@ which runs are in the window.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 

@@ -10,8 +10,9 @@ import pytest
 
 from loopx.cli_commands.spend_ceiling_turn import (
     admit_turn_spend,
+    estimate_from_args,
+    host_launch_bound_from_args,
     host_started_from_payload,
-    launch_bound_from_args,
     settle_or_release_turn_spend,
 )
 from loopx.control_plane.effect_runtime import effect_runtime_result
@@ -73,30 +74,58 @@ def _bound(unit: str, amount: float = 1) -> dict:
     }
 
 
-def test_launch_bound_requires_unit_source_and_readback() -> None:
+def test_estimate_requires_a_unit() -> None:
     class Args:
-        spend_launch_bound_amount = 100
-        spend_launch_bound_unit = None
-        spend_launch_bound_source = None
-        spend_launch_bound_readback_id = None
+        spend_estimate_amount = 100
+        spend_estimate_unit = None
 
     with pytest.raises(ValueError):
-        launch_bound_from_args(Args())
+        estimate_from_args(Args())
 
 
-def test_launch_bound_rejects_non_positive_and_fractional_tokens() -> None:
+def test_estimate_rejects_non_positive_and_fractional_tokens() -> None:
     class Args:
-        spend_launch_bound_amount = 0
-        spend_launch_bound_unit = "tokens"
-        spend_launch_bound_source = "host"
-        spend_launch_bound_readback_id = "readback-1"
+        spend_estimate_amount = 0
+        spend_estimate_unit = "tokens"
 
     with pytest.raises(ValueError):
-        launch_bound_from_args(Args())
+        estimate_from_args(Args())
 
-    Args.spend_launch_bound_amount = 1.5
+    Args.spend_estimate_amount = 1.5
     with pytest.raises(ValueError):
-        launch_bound_from_args(Args())
+        estimate_from_args(Args())
+
+
+def test_host_launch_bound_is_derived_from_the_turn_not_the_operator() -> None:
+    class Args:
+        host = "generic-cli"
+        host_hard_token_budget = 100
+
+    bound = host_launch_bound_from_args(Args(), "turn-fixture")
+    assert bound == {
+        "unit": "tokens",
+        "amount": 100,
+        "source": "host-adapter:generic-cli",
+        "readback_id": "host-spend-bound:turn-fixture",
+    }
+
+    Args.host = "codex-cli"
+    with pytest.raises(ValueError):
+        host_launch_bound_from_args(Args(), "turn-fixture")
+
+    Args.host = "generic-cli"
+    Args.host_hard_token_budget = 0
+    with pytest.raises(ValueError):
+        host_launch_bound_from_args(Args(), "turn-fixture")
+
+
+def test_host_launch_bound_requires_a_turn_instance() -> None:
+    class Args:
+        host = "generic-cli"
+        host_hard_token_budget = 100
+
+    with pytest.raises(ValueError):
+        host_launch_bound_from_args(Args(), "")
 
 
 def test_a_token_bound_against_a_usd_rule_is_a_typed_denial(
@@ -137,6 +166,29 @@ def test_a_soft_rule_still_rejects_a_cross_unit_bound(
     assert result["admitted"] is False
     assert result["decision"]["reason_code"] == "spend_launch_bound_unit_mismatch"
     assert result["reservation"] is None
+
+
+def test_hard_rule_refuses_an_operator_estimate_alone(tmp_path: Path) -> None:
+    root = _store(tmp_path, [_rule("tokens", amount=1000)])
+    result = admit_turn_spend(
+        runtime_root=root, goal_id=GOAL_ID, agent_id=None,
+        turn_instance_id=TURN_ID,
+        advisory_estimate={"unit": "tokens", "amount": 100, "source": "operator_estimate"},
+    )
+    assert result["admitted"] is False
+    assert result["decision"]["reason_code"] == "spend_launch_bound_unavailable"
+    assert result["reservation"] is None
+
+
+def test_soft_rule_keeps_the_operator_estimate_advisory(tmp_path: Path) -> None:
+    root = _store(tmp_path, [_rule("tokens", mode="soft", amount=1000)])
+    result = admit_turn_spend(
+        runtime_root=root, goal_id=GOAL_ID, agent_id=None,
+        turn_instance_id=TURN_ID,
+        advisory_estimate={"unit": "tokens", "amount": 100, "source": "operator_estimate"},
+    )
+    assert result["admitted"] is True
+    assert result["reservation"]["state"] == "reserved"
 
 
 def test_a_matching_bound_admits_and_replays_idempotently(
