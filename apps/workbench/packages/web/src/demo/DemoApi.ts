@@ -98,7 +98,7 @@ export class DemoApi extends Api {
   }
 
   /**
-   * The made-up workspace's Goal surfaces and Stitch Loops. Reads come from the fixtures; a write
+   * The made-up workspace's Goal surfaces and monitoring loops. Reads come from the fixtures; a write
    * is left for `send` to refuse, like every other change, because a real loop would run probes
    * and spend quota. A Goal the fixtures have no surface for answers 404, as a hub without one does.
    */
@@ -391,7 +391,7 @@ function search(data: DemoData, query: string): SearchHit[] {
 }
 
 // ---------------------------------------------------------------------------------------
-// Goal surfaces and Stitch Loops of the made-up workspace.
+// Goal surfaces and monitoring loops of the made-up workspace.
 //
 // Four Goals, each showing a different state the surface can be in: one with a saved surface for
 // every stage, a research Goal built from hypotheses and a comparison table, one whose telemetry

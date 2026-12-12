@@ -409,7 +409,7 @@ pre.gs-json { min-height: 0; max-height: none; border: 0; padding: 4px 0 8px 24p
 .gs-inspector-foot .gs-meta { flex: 1 1 140px; margin: 0; color: var(--gs-ink-2); }
 .gs-inspector-foot button { width: auto; min-height: 32px; padding: 0 14px; font-size: 13px; }
 
-/* ---------- The Stitch Loop dialog ---------- */
+/* ---------- The monitoring loop dialog ---------- */
 .gs-loop-dialog .dialog-field > span { display: block; margin-block-end: 8px; color: var(--gs-ink-2); font-size: 13px; }
 .gs-picker { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-block-end: 14px; font-size: 13px; }
 .gs-picker-label { color: var(--gs-ink-2); }

@@ -1,3 +1,4 @@
+import type { GoalExecutionModeState } from '../loopx/goal-loop-turn';
 import { useEffect, useRef, useState } from 'react';
 import { formatDateTime, t } from '../i18n';
 import {
@@ -248,9 +249,10 @@ async function launchEmployee(
 }
 
 function AgentConversations({
-  handoffs, initial, onOpened, source, goalId, agentId, token, binding, directReader, readOnly = false, active = true, externalThreads = [], initialLaunch = null,
+  handoffs, execution, initial, onOpened, source, goalId, agentId, token, binding, directReader, readOnly = false, active = true, externalThreads = [], initialLaunch = null,
 }: {
   handoffs?: AgentHandoff[];
+  execution?: GoalExecutionModeState | null;
   initial?: OriginalConversation;
   onOpened?: () => void;
   source?: { cadence: HandoffCadence | null; onSource?: () => void };
@@ -325,7 +327,10 @@ function AgentConversations({
       && binding.managedAgentId === (selected?.agentId ?? agentId)
       && (!selected || binding.goalInstanceId === selected.instance),
   );
-  const canManage = !readOnly && Boolean(directReader || isWritableBinding);
+  // The unified strip owns new runs. Keep steering available for the active writer
+  // and retain the original controls when connected to an older daemon.
+  const canManage = !readOnly && Boolean(directReader || isWritableBinding) && (!execution
+    || !!activeTurn && execution.activeAutoTurnId === activeTurn.turnId);
   const canInspect = canManage || Boolean(readOnly && initial && view.kind === 'history');
   const handoff = selected && handoffs?.find(h => h.sessionId === selected.sessionId && h.source.goalId === goalId
     && h.source.agentId === agentId && h.source.goalInstanceId === selected.instance);
@@ -985,7 +990,7 @@ export function ManagedConversation({ handoff, threadId, token, active, onOpened
   </section>;
 }
 
-export function OriginalConversations({ handoffs, goalId, agents, token, binding, directReader, active = true, hostTurns, goalStopped = false, onAgentsChanged }: { handoffs?: AgentHandoff[]; directReader?: boolean; active?: boolean; binding?: GoalBinding | null; goalId: string; agents?: string[]; token?: string; hostTurns?: HostTurnObservation | null; goalStopped?: boolean; onAgentsChanged?: () => void }) {
+export function OriginalConversations({ handoffs, execution, goalId, agents, token, binding, directReader, active = true, hostTurns, goalStopped = false, onAgentsChanged }: { handoffs?: AgentHandoff[]; execution?: GoalExecutionModeState | null; directReader?: boolean; active?: boolean; binding?: GoalBinding | null; goalId: string; agents?: string[]; token?: string; hostTurns?: HostTurnObservation | null; goalStopped?: boolean; onAgentsChanged?: () => void }) {
   const [chosen, choose] = useState<string | null>(null);
   const [localAgents, setLocalAgents] = useState<string[]>([]);
   const [registerOpen, setRegisterOpen] = useState(false);
@@ -1230,6 +1235,6 @@ export function OriginalConversations({ handoffs, goalId, agents, token, binding
       )}
     </div>
     {registerPanel}
-    {agent && <AgentConversations handoffs={handoffs} directReader={directReader} active={active} key={JSON.stringify([agent, token])} binding={binding} goalId={goalId} agentId={agent} token={token} externalThreads={externalThreads} initialLaunch={initialLaunch} />}
+    {agent && <AgentConversations handoffs={handoffs} execution={execution} directReader={directReader} active={active} key={JSON.stringify([agent, token])} binding={binding} goalId={goalId} agentId={agent} token={token} externalThreads={externalThreads} initialLaunch={initialLaunch} />}
   </>;
 }

@@ -52,7 +52,7 @@ type Load =
     unobserved?: boolean;
     emptyLocal?: boolean;
     loops: StitchLoop[];
-    /** The hub knows Stitch Loops. */
+    /** The hub knows monitoring loops. */
     loopsSupported: boolean;
     /** The hub takes surface actions; without that, the surface is a view. */
     writable: boolean;
@@ -120,7 +120,7 @@ function GoalSurfaceRenderer({ api, surfaceEvent, hostId = null, token, goalId, 
   hostId?: string | null;
   token?: string;
   goalId: string;
-  /** What a new Stitch Loop is called when nothing is typed. */
+  /** What a new monitoring loop is called when nothing is typed. */
   goalTitle?: string;
   /** Bumped by the reader whenever anything about the Goal changed. */
   refreshKey?: number;

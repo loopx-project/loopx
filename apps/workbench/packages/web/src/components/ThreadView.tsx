@@ -1,3 +1,4 @@
+import type { TurnActions } from './GoalInlineTurns';
 import { referencePreview, splitReferences, withReferences } from '../context-references';
 import { parseReferenceDraft } from '../reference-drafts';
 import { ReferenceChips } from './ContextReferences';
@@ -168,6 +169,7 @@ interface Props {
   onOpenEntity?: (target: EntityTarget) => void;
   /** Existing local task receipts interleaved chronologically into the conversation. */
   loopOverlays?: {
+    goalTurns?: Pick<TurnActions, 'control' | 'focus'>;
     tasks: readonly ClassifiedLoopTask[];
     agents: readonly AgentInfo[];
     onOpenChildThread: (threadId: string) => void;
@@ -274,7 +276,7 @@ export function ThreadView({ onOpenFinds, observeOlder = true, beforeItems, olde
   const hiddenCount = folded ? groups.length - shown.length : 0;
   const hiddenMessages = folded ? groups.slice(0, -RECENT_TURNS).reduce((n, g) => n + g.items.length, 0) : 0;
   const overlayPlan = useMemo(
-    () => (loopOverlays ? interleaveTimelineOverlays(shown, loopOverlays.tasks) : null),
+    () => (loopOverlays ? interleaveTimelineOverlays(shown, loopOverlays.tasks, loopOverlays.goalTurns?.control.turns) : null),
     [loopOverlays, shown],
   );
 
@@ -546,6 +548,10 @@ export function ThreadView({ onOpenFinds, observeOlder = true, beforeItems, olde
 
   const overlayRenderOpts = loopOverlays
     ? {
+        goalTurns: loopOverlays.goalTurns && {
+          ...loopOverlays.goalTurns, onOpenFile, onOpenChildThread: loopOverlays.onOpenChildThread,
+          onOpenTask: onOpenEntity ? (id: string) => onOpenEntity({ kind: 'task', id }) : undefined,
+        },
         agents: loopOverlays.agents,
         onOpenChildThread: loopOverlays.onOpenChildThread,
         onOpenEntity,

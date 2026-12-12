@@ -34,6 +34,7 @@ export type MainDockTab = 'approvals' | 'done';
 export type MainDockInlinePanel = 'approvals' | 'in_progress' | 'unseen_done' | 'done' | null;
 
 export interface MainConversationDockProps {
+  dispatchBlocked?: boolean;
   api: Api;
   token: string | undefined;
   thread: Thread;
@@ -44,6 +45,7 @@ export interface MainConversationDockProps {
   onOpenTabChange?: (tab: MainDockTab | null) => void;
   /** Called whenever the active inline panel changes so the conversation stream can avoid duplicating visible task cards. */
   onActivePanelChange?: (panel: MainDockInlinePanel) => void;
+  inlineGateIds?: readonly string[];
   onOpenOverview?: () => void;
   onOpenThread: (threadId: string) => void;
   onFocusCurrentThread?: (turnId?: string | null) => void;
@@ -107,6 +109,7 @@ export function MainConversationDock({
   openTab,
   onOpenTabChange: setOpenTab,
   onActivePanelChange,
+  inlineGateIds,
   onOpenOverview,
   onOpenThread,
   onFocusCurrentThread,
@@ -188,8 +191,15 @@ export function MainConversationDock({
   const hasNewUndismissedApproval = useMemo(() => {
     if (approvalCards.length === 0) return false;
     const dismissed = new Set(dismissedIdsByScope[scopeKey] ?? []);
-    return approvalCards.some((c) => !dismissed.has(c.id));
-  }, [approvalCards, dismissedIdsByScope, scopeKey]);
+    // A gate already visible in the timeline should not also pop the dock open.
+    // The full approval options remain accessible from the dock on demand.
+    return approvalCards.some(card => {
+      const gate = card.kind === 'thread_approval' ? 'approval:' + card.approvalId
+        : card.kind === 'thread_input' ? 'input:' + card.inputId
+        : card.kind === 'core_action_proposal' ? 'action:' + card.proposalId : null;
+      return !dismissed.has(card.id) && !(gate && inlineGateIds?.includes(gate));
+    });
+  }, [approvalCards, dismissedIdsByScope, scopeKey, inlineGateIds]);
 
   const panelChoice = panelChoiceByScope[scopeKey];
   const activeSupPanel: MainDockInlinePanel = useMemo(() => {

@@ -77,6 +77,7 @@ export interface GoalBarRead {
 
 export interface GoalPreview {
   executionOwner?: LaunchInput['executionOwner'];
+  managed?: boolean;
   proposalId: string; goalId: string; title: string; workspace: string; agent: string; goalAgent: string;
   permission: GoalPermission; objective: string; completion: string; boundary: string;
 }
@@ -182,7 +183,7 @@ export function canContinueLaunch(limits: GoalAgentCapability['managedLaunch'], 
     objective.trim().length) <= limits.maxLength;
 }
 
-export interface LaunchInput { executionOwner?: 'core_turn'; agent: string; cwd: string; permission: GoalPermission; objective: string; title?: string; completion?: string; boundary?: string }
+export interface LaunchInput { executionOwner?: 'core_turn'; managed?: boolean; continueGoal?: boolean; agent: string; cwd: string; permission: GoalPermission; objective: string; title?: string; completion?: string; boundary?: string }
 export async function previewGoal(token: string | undefined, input: LaunchInput, signal?: AbortSignal) {
   const preview = await call<GoalPreview>(token, '/api/loopx/launch/preview', input, signal);
   if (input.executionOwner && preview.executionOwner !== input.executionOwner) {
@@ -206,6 +207,11 @@ export interface ApplyInput {
 export interface LaunchImage { data: string; mimeType: string }
 export const applyGoal = (token: string | undefined, input: ApplyInput) =>
   call<{ threadId: string; goalId: string; turnId?: string | null; reused?: boolean; delivery?: 'uncertain' }>(token, '/api/loopx/launch/apply', { ...input, model: input.model ?? undefined, effort: input.effort ?? undefined });
+
+export const applyManagedGoal = (token: string | undefined, preview: GoalPreview) =>
+  call<{ managed: true; goalId: string; managedAgentId: string }>(
+    token, '/api/loopx/launch/apply', { proposalId: preview.proposalId, agent: preview.agent,
+      permission: preview.permission, managed: true, continueGoal: true });
 
 export const fetchGoalBar = (token: string | undefined, threadId: string, refresh = false, signal?: AbortSignal) =>
   call<GoalBarRead>(token, `/api/loopx/goal/${encodeURIComponent(threadId)}${refresh ? '?refresh=1' : ''}`, undefined, signal);
