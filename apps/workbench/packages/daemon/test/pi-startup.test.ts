@@ -189,6 +189,95 @@ test('legacy Pi pauses omit the input warning and still need explicit resume', a
   } finally { await session.close(); rmSync(dir, { recursive: true, force: true }); }
 });
 
+test('a restart reopens only a scheduled Workbench goal on its original idle Pi session, without sending input', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'pi-wake-'));
+  const cwd = join(dir, 'project');
+  const sessions = join(dir, 'sessions', '--project--');
+  const folder = join(cwd, '.loopx', 'pi');
+  for (const path of [sessions, folder]) mkdirSync(path, { recursive: true });
+  const sessionId = randomUUID();
+  const sessionFile = join(sessions, 'session_' + sessionId + '.jsonl');
+  const header = { type: 'session', version: 3, id: sessionId, cwd };
+  const key = piSessionKey(sessionFile);
+  const file = join(folder, key + '.json');
+  const store = new Store(dir);
+  const adapter = new PiRpcAdapter([process.execPath, fixture], {
+    PI_CODING_AGENT_DIR: dir, FAKE_PI_SESSION_FILE: sessionFile,
+  });
+  const started: Array<Parameters<typeof adapter.start>[0]> = [];
+  const start = adapter.start.bind(adapter);
+  adapter.start = opts => { started.push(opts); return start(opts); };
+  const manager = new ThreadManager(store, new Map([['pi', adapter]]), [cwd], new AttachmentStore(dir));
+  try {
+    const { id } = await manager.createThread({ agent: 'pi', cwd });
+    const hubTurnAt = '2026-01-01T01:00:00.000Z';
+    store.updateThread(id, { agentSessionId: sessionId, hubTurnAt });
+    const goal = { goalId: 'one', goalAgentId: 'pi', workspace: cwd, goalInstanceId: null, managedAgentId: null,
+      permission: 'workspace_auto' as const, basis: 'core' as const, goalMissing: false };
+    const hooks = { binding: () => goal, info: () => null, context: async () => '', refuse: () => null, requireOrdinaryTurn: async () => {} };
+    const core = { schemaVersion: 'loopx_pi_goal_bridge_v0', sessionKey: key, directory: cwd,
+      goalId: goal.goalId, agentId: 'agent', terminal: false, pauseReason: '', generation: 3, autoResume: true };
+    const pendingWake = { goalId: 'one', agentId: 'agent', generation: 3, dueAt: Date.now() + 120_000, threadId: id };
+    const bridge = { ...core, pendingWake };
+    writeFileSync(sessionFile, JSON.stringify(header) + '\n');
+    writeFileSync(file, JSON.stringify(bridge));
+    await manager.restoreGoalWakes(); // no daemon binding
+    assert.equal(started.length, 0, "missing binding");
+    manager.loopx = hooks;
+    for (const changes of [{ pendingWake: null }, { generation: 4 }, { agentId: 'other' }, { autoResume: false },
+      { terminal: true }, { pauseReason: 'aborted' }, { goalId: 'other' }, { sessionKey: 'other' },
+      { pendingWake: { ...pendingWake, threadId: 'foreign' } }, { pendingWake: { ...pendingWake, dueAt: 'bad' } }]) {
+      writeFileSync(file, JSON.stringify({ ...bridge, ...changes }));
+      await manager.restoreGoalWakes();
+      assert.equal(started.length, 0, JSON.stringify(changes));
+    }
+    writeFileSync(file, JSON.stringify(bridge));
+    writeFileSync(sessionFile, JSON.stringify({ ...header, id: 'wrong' }) + '\n');
+    await manager.restoreGoalWakes();
+    writeFileSync(sessionFile, JSON.stringify(header) + '\n');
+    assert.equal(started.length, 0, 'header');
+    goal.goalMissing = true;
+    await manager.restoreGoalWakes();
+    assert.equal(started.length, 0, 'orphan');
+    goal.goalMissing = false;
+    store.setThreadProgress(id, { doneAt: hubTurnAt });
+    await manager.restoreGoalWakes();
+    assert.equal(started.length, 0, 'done');
+    store.setThreadProgress(id, { doneAt: null });
+    for (const patch of [{ externalAt: '2026-01-02' }, { archivedAt: hubTurnAt },
+      { workMode: 'plan' as const }, { status: 'running' as const }, { status: 'error' as const }]) {
+      store.updateThread(id, patch);
+      await manager.restoreGoalWakes();
+      assert.equal(started.length, 0, JSON.stringify(patch));
+      store.updateThread(id, { externalAt: null, archivedAt: null, workMode: 'execute', status: 'idle' });
+    }
+    const inspect = adapter.pendingGoalWake.bind(adapter);
+    adapter.pendingGoalWake = async opts => {
+      const wake = await inspect(opts);
+      store.setThreadProgress(id, { doneAt: hubTurnAt });
+      return wake;
+    };
+    await manager.restoreGoalWakes();
+    adapter.pendingGoalWake = inspect;
+    store.setThreadProgress(id, { doneAt: null });
+    assert.equal(started.length, 0);
+    const before = manager.listEvents(id, 0).length;
+    await Promise.all([manager.restoreGoalWakes(), manager.restoreGoalWakes()]);
+    await manager.restoreGoalWakes();
+    assert.equal(started.length, 1);
+    assert.equal(started[0].resumeId, sessionId);
+    assert.equal(started[0].workbenchThreadId, id);
+    assert.deepEqual(started[0].goalWake, { ...pendingWake, sessionKey: key });
+    assert.equal(store.getThread(id)?.agentSessionId, sessionId);
+    assert.equal(store.getThread(id)?.status, 'idle');
+    assert.ok(manager.listEvents(id, 0).slice(before).every(e => e.type !== 'turn.started'));
+  } finally {
+    await manager.shutdown();
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('Pi messages keep the active goal and deliver once when native continuation wins the prompt race', { timeout: 10_000 }, async () => {
   const dir = mkdtempSync(join(tmpdir(), 'pi-thread-bg-'));
   const piConfigDir = join(dir, 'pi-agent');
