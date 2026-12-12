@@ -1472,7 +1472,7 @@ def manager_model_config(
         effort = env_text(MANAGER_REASONING_EFFORT_ENV_VAR, environ)
     if not effort and endpoint == "antigravity":
         tier = model.rsplit("-", 1)[-1]
-        effort = tier if tier in {"low", "medium", "high"} else "high"
+        effort = tier if tier in {"low", "medium", "high", "xhigh"} else "high"
     if not effort and MANAGER_ENDPOINT_KINDS.get(endpoint) == MANAGER_EXECUTOR_KIND_MANAGED:
         effort = str(managed_execution_profile(environ)["reasoning_effort"])
     effort = effort or MANAGER_REASONING_EFFORT_DEFAULT

@@ -984,10 +984,12 @@ class ChatSessionLifecycleMixin:
             else alloc.restored_executor_model(session)
         )
         last_model = session.get("agent_model_id")
-        requested_model = last_model or (
-            session.get("requested_agent_model_id") if session["agent_id"] == "antigravity" else None
-        )
-        if session["agent_id"] == "codex":
+        requested_model = last_model
+        preferred_model = None
+        if session["agent_id"] == "antigravity":
+            requested_model = session.get("requested_agent_model_id")
+            preferred_model = last_model
+        elif session["agent_id"] == "codex":
             # Codex resolves trusted project defaults on resume. Older private
             # project Sessions recorded an observed model without a model choice.
             bound_project_defaults = (session.get("project_context") or {}).get("audience") == "bound_owner"
@@ -996,12 +998,20 @@ class ChatSessionLifecycleMixin:
                 "requested_agent_model_id",
                 None if bound_project_defaults or steward_defaults else last_model,
             )
-        agent_config = executor_model if quota_route else {
-            **(session.get("codex_chat_configuration") or {}),
-            **({"model": requested_model} if requested_model else {}),
-            **({"reasoning_effort": session["requested_agent_reasoning_effort"]}
-               if session.get("requested_agent_reasoning_effort") else {}),
-        }
+        agent_config = (
+            None
+            if quota_route and selected_agent == "antigravity"
+            else executor_model
+            if quota_route
+            else {
+                **(session.get("codex_chat_configuration") or {}),
+                **({"model": requested_model} if requested_model else {}),
+                **({"reasoning_effort": session["requested_agent_reasoning_effort"]}
+                   if session.get("requested_agent_reasoning_effort") else {}),
+                **({"preferred_model": preferred_model}
+                   if selected_agent == "antigravity" and preferred_model else {}),
+            }
+        )
         native_account_epoch = None
         if selected_agent == "codex" and (
             active

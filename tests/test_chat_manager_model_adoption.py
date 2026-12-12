@@ -129,7 +129,11 @@ def test_idle_conversation_adopts_model_preserving_context_and_authority(convers
     runtime._ensure_adapter(session, work_dir=root, objective="manager")
     updated = store.load_session(session["session_id"])
     assert starts[0][1].closed
-    assert starts[1][0]["executor_model"] == {"model": "gpt-6.1-sol", "reasoning_effort": "high"}
+    assert starts[1][0]["executor_model"] == {
+        "model": "gpt-6.1-sol",
+        "reasoning_effort": "high",
+        "model_source": "machine_configuration",
+    }
     assert starts[1][0]["resume_thread_id"] is None
     assert starts[1][0]["history"] == [
         {"role": "user", "content": "Keep using public sources."},
@@ -156,7 +160,11 @@ def test_legacy_bound_steward_adopts_explicit_machine_model_once(conversation):
     configure(root, model="gpt-6.1-sol", effort="high")
     runtime._ensure_adapter(legacy, work_dir=root, objective="manager")
     current = store.load_session(sid)
-    assert starts[-1][0]["executor_model"] == {"model": "gpt-6.1-sol", "reasoning_effort": "high"}
+    assert starts[-1][0]["executor_model"] == {
+        "model": "gpt-6.1-sol",
+        "reasoning_effort": "high",
+        "model_source": "machine_configuration",
+    }
     assert starts[-1][0]["history"] == [{"role": "user", "content": "Preserve the source of the requirement."}]
     assert current["channel_id"] == session["channel_id"]
     assert current["manager_executor_allocation"]["configured_model"] == "gpt-6.1-sol"
