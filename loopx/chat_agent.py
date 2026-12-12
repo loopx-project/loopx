@@ -657,25 +657,14 @@ class CodexChatAgentSession:
         # Select an operator-defined native provider for ordinary Chat only.
         # Codex owns its configuration/authentication; never copy credentials
         # or replace a resumed thread to change its upstream transport.
-        provider_override = (
-            runtime_env.get("LOOPX_CHAT_CODEX_MODEL_PROVIDER", "").strip()
-            if not execution_mode else ""
-        )
+        provider_override = "" if execution_mode else runtime_env.get("LOOPX_CHAT_CODEX_MODEL_PROVIDER", "").strip()
         account_base_config = host_config
         from .capabilities.native_chat import codex_auth
-        if subscription is not None:
-            host_config = managed_subscription.prepare(runtime_env, host_config or {}, eligible=bool(
-                account_consumer == "worker" and requires_native_turn_options and not execution_mode
-                and not provider_override and not (permissions_profile or worker_identity or read_only_review)
-                and base_home == runtime_home and project_context is None
-                and (not existing_thread_id or codex_auth.recorded_provider(runtime_home, existing_thread_id) == "openai")
-            ))
-            provider_override, api_transport, retain_transport = "openai", None, True
-        else:
-            host_config, provider_override, api_transport, retain_transport = codex_auth.prepare_conversation_transport(
-                account_runtime_root, base_home, runtime_home, existing_thread_id, current=host_config or {},
-                provider=provider_override, eligible=not execution_mode, consumer=account_consumer,
-                model=model, environment=runtime_env)
+        host_config, provider_override, api_transport, retain_transport = codex_auth.prepare_conversation_transport(
+            account_runtime_root, base_home, runtime_home, existing_thread_id, current=host_config or {},
+            provider=provider_override, eligible=not execution_mode, consumer=account_consumer,
+            model=model, environment=runtime_env, subscription=subscription,
+            managed=requires_native_turn_options and not (permissions_profile or worker_identity or read_only_review or project_context))
         from .chat.oar_codex_chat import (
             CodexChatSecurityShellRequirements,
             OarCodexChatBackend,
@@ -745,14 +734,8 @@ class CodexChatAgentSession:
         if requires_native_turn_options and private_capture_supported():
             # Managed shell tools read LoopX state inside a read-only sandbox.
             command.extend(["-c", f'{NATIVE_CONTEXT_STDIO_CONFIG_KEY}="stdio"'])
-        if permissions_profile or worker_identity is not None:
-            # Keep this native store independent even when the account's
-            # default credential backend is a shared OS keychain.
-            command.extend(["-c", 'cli_auth_credentials_store="file"'])
-        if subscription is not None:
-            command.extend(["-c", 'cli_auth_credentials_store="ephemeral"'])
-        if api_transport is not None or retain_transport:
-            command.extend(codex_auth.transport_arguments(host_config))
+        command.extend(codex_auth.process_auth_arguments(host_config or {}, subscription=subscription,
+            isolated=bool(permissions_profile or worker_identity is not None), transport=bool(api_transport or retain_transport)))
         if _compatibility_catalog_path is not None:
             command.extend(
                 [

@@ -37,7 +37,7 @@ def test_subscription_reaches_first_message_and_cold_managed_turn(steward, tmp_p
         'result = {"thread": {"id": "durable-thread"}, "model": "example", "modelProvider": "openai", "reasoningEffort": "high"}')
     fake.write_text(source)
     monkeypatch.setattr(codex_auth, "recorded_provider", lambda *_: "openai")
-    monkeypatch.setattr(codex_auth, "prepare_conversation_transport", lambda *_a, **_kw: pytest.fail("default transport"))
+    monkeypatch.setattr(codex_auth, "prepare_api_transport", lambda *_a, **_kw: pytest.fail("default transport"))
     reference = "a" * 64
     active = [reference]
     calls = []
