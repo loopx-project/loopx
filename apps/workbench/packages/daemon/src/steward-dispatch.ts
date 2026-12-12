@@ -17,7 +17,6 @@ import type { Store } from './store.js';
 import type { ThreadManager, ThreadView } from './threads.js';
 import { isWithinWorkdirs } from './workdirs.js';
 import { findCheckout } from './worktrees.js';
-import { STEWARD_CLOSEOUT_INSTRUCTION } from './steward-supervision.js';
 import {
   applyDispatchPresetPatch,
   builtinPresetId,
@@ -337,6 +336,8 @@ interface StewardTaskRow {
 }
 
 const MAX_PLAN_TASKS = 8;
+// Reviewing an old receipt can change updated_at. Only a new handoff transfers a thread.
+const THREAD_HANDOFF_ORDER = 'created_at DESC, rowid DESC';
 const MAX_DONE_WHEN = 6;
 
 function canonicalPath(input: string): string {
@@ -436,8 +437,7 @@ function buildWorkerPrompt(task: {
     });
   }
   if (!task.readonly) {
-    lines.push('');
-    lines.push(STEWARD_CLOSEOUT_INSTRUCTION);
+    lines.push('Report what was verified and any remaining work or blocker.');
   }
   return lines.join('\n');
 }
@@ -547,7 +547,6 @@ export class StewardDispatchService {
   /** In-flight idempotent sessionHandoff requests keyed by `<parentThreadId>::<clientRequestId>`. */
   private readonly inflightClientRequests = new Map<string, { fingerprint: string; promise: Promise<StewardSessionHandoffResult> }>();
   private projectMemoryProvider: ((projectRoot: string) => string | null) | null = null;
-  private taskDispatchedHook: ((task: StewardTaskRecord) => void) | null = null;
   private supervisionWakePolicy: SupervisionWakePolicy | null = null;
   readonly mainWake: MainConversationWakeRelay;
   private readonly unsubscribe: () => void;
@@ -576,11 +575,6 @@ export class StewardDispatchService {
 
   setProjectMemoryProvider(provider: ((projectRoot: string) => string | null) | null): void {
     this.projectMemoryProvider = provider;
-  }
-
-  /** Hook invoked immediately after a persisted task is dispatched (running or queued_workspace). */
-  setTaskDispatchedHook(hook: ((task: StewardTaskRecord) => void) | null): void {
-    this.taskDispatchedHook = hook;
   }
 
   /** Wire automatic supervision deferral/recheck policy for Main Conversation child-task wakes. */
@@ -1458,9 +1452,27 @@ export class StewardDispatchService {
 
   latestTaskForThread(threadId: string): StewardTaskRecord | null {
     const row = this.deps.store.db
-      .prepare(`SELECT * FROM steward_tasks WHERE thread_id = ? ORDER BY updated_at DESC, rowid DESC LIMIT 1`)
+      .prepare(`SELECT * FROM steward_tasks WHERE thread_id = ? ORDER BY ${THREAD_HANDOFF_ORDER} LIMIT 1`)
       .get(threadId) as unknown as StewardTaskRow | undefined;
     return row ? this.hydrateTask(rowToTask(row)) : null;
+  }
+
+  // Multiple conversations can share one Goal. A parent query only owns its
+  // own children, including older rows carrying a parent but no Goal. Only an
+  // explicit Goal-only query can aggregate across conversations.
+  private taskScopeFilter(input: { goalId?: string | null; parentThreadId?: string | null }) {
+    const { goalId, parentThreadId } = this.resolveMainScope(input);
+    const where: string[] = [];
+    const args: string[] = [];
+    if (parentThreadId) {
+      where.push('parent_thread_id = ?');
+      args.push(parentThreadId);
+    }
+    if (goalId) {
+      where.push(parentThreadId ? '(parent_goal_id = ? OR parent_goal_id IS NULL)' : 'parent_goal_id = ?');
+      args.push(goalId);
+    }
+    return { where, args };
   }
 
   listTasks(opts: {
@@ -1471,9 +1483,7 @@ export class StewardDispatchService {
     limit?: number;
   } = {}): StewardTaskRecord[] {
     const limit = Math.max(1, Math.min(opts.limit ?? 50, 200));
-    const scope = this.resolveMainScope({ goalId: opts.goalId, parentThreadId: opts.parentThreadId });
-    const where: string[] = [];
-    const args: Array<string | number> = [];
+    const { where, args } = this.taskScopeFilter(opts);
     if (opts.status) {
       where.push('status = ?');
       args.push(opts.status);
@@ -1482,16 +1492,6 @@ export class StewardDispatchService {
       where.push('plan_id = ?');
       args.push(opts.planId);
     }
-    if (scope.goalId && scope.parentThreadId) {
-      where.push('(parent_goal_id = ? OR (parent_goal_id IS NULL AND parent_thread_id = ?))');
-      args.push(scope.goalId, scope.parentThreadId);
-    } else if (scope.goalId) {
-      where.push('parent_goal_id = ?');
-      args.push(scope.goalId);
-    } else if (scope.parentThreadId) {
-      where.push('parent_thread_id = ?');
-      args.push(scope.parentThreadId);
-    }
     const clause = where.length > 0 ? `WHERE ${where.join(' AND ')}` : '';
     const rows = this.deps.store.db
       .prepare(`SELECT * FROM steward_tasks ${clause} ORDER BY created_at DESC, rowid DESC LIMIT ?`)
@@ -1499,59 +1499,25 @@ export class StewardDispatchService {
     return rows.map((row) => this.hydrateTask(rowToTask(row)));
   }
 
-  /**
-   * Return ALL dispatched child thread IDs owned by the given Goal and/or Main Conversation thread.
-   * Queries SQL without `LIMIT` so ownership filtering never drops older active/waiting child threads.
-   */
-  scopeThreadIds(scopeInput: { goalId?: string | null; parentThreadId?: string | null }): Set<string> {
-    const scope = this.resolveMainScope(scopeInput);
-    const out = new Set<string>();
-    if (!scope.scoped) return out;
-    const where: string[] = ['thread_id IS NOT NULL'];
-    const args: string[] = [];
-    if (scope.goalId && scope.parentThreadId) {
-      where.push('(parent_goal_id = ? OR (parent_goal_id IS NULL AND parent_thread_id = ?))');
-      args.push(scope.goalId, scope.parentThreadId);
-    } else if (scope.goalId) {
-      where.push('parent_goal_id = ?');
-      args.push(scope.goalId);
-    } else if (scope.parentThreadId) {
-      where.push('parent_thread_id = ?');
-      args.push(scope.parentThreadId);
+  // Read the live ownership set once, without the history page limit. A continued
+  // thread can have many receipts, but only its current handoff can act on it.
+  scopeChildren(scope: { goalId?: string | null; parentThreadId?: string | null }) {
+    const { where, args } = this.taskScopeFilter(scope);
+    const taskIds = new Set<string>();
+    const threadIds = new Set<string>();
+    if (where.length) {
+      const rows = this.deps.store.db.prepare(`
+        SELECT id, thread_id FROM steward_tasks AS task
+        WHERE ${where.join(' AND ')} AND (thread_id IS NULL OR id = (
+          SELECT id FROM steward_tasks WHERE thread_id = task.thread_id ORDER BY ${THREAD_HANDOFF_ORDER} LIMIT 1
+        ))
+      `).all(...args) as Array<{ id: string; thread_id: string | null }>;
+      for (const row of rows) {
+        taskIds.add(row.id);
+        if (row.thread_id) threadIds.add(row.thread_id);
+      }
     }
-    const rows = this.deps.store.db
-      .prepare(`SELECT DISTINCT thread_id FROM steward_tasks WHERE ${where.join(' AND ')}`)
-      .all(...args) as Array<{ thread_id: string }>;
-    for (const row of rows) {
-      if (row.thread_id) out.add(row.thread_id);
-    }
-    return out;
-  }
-
-  /** Return ALL task IDs owned by the given Goal and/or Main Conversation thread (untruncated). */
-  scopeTaskIds(scopeInput: { goalId?: string | null; parentThreadId?: string | null }): Set<string> {
-    const scope = this.resolveMainScope(scopeInput);
-    const out = new Set<string>();
-    if (!scope.scoped) return out;
-    const where: string[] = [];
-    const args: string[] = [];
-    if (scope.goalId && scope.parentThreadId) {
-      where.push('(parent_goal_id = ? OR (parent_goal_id IS NULL AND parent_thread_id = ?))');
-      args.push(scope.goalId, scope.parentThreadId);
-    } else if (scope.goalId) {
-      where.push('parent_goal_id = ?');
-      args.push(scope.goalId);
-    } else if (scope.parentThreadId) {
-      where.push('parent_thread_id = ?');
-      args.push(scope.parentThreadId);
-    }
-    const rows = this.deps.store.db
-      .prepare(`SELECT id FROM steward_tasks WHERE ${where.join(' AND ')}`)
-      .all(...args) as Array<{ id: string }>;
-    for (const row of rows) {
-      if (row.id) out.add(row.id);
-    }
-    return out;
+    return { taskIds, threadIds };
   }
 
   /** A closed parent retires its review projection without accepting or rewriting child evidence. */
@@ -1985,9 +1951,8 @@ export class StewardDispatchService {
     };
     this.updateTask(task);
     if (task.status === 'failed' && (task.threadId !== null || opts.wasQueued === true)) {
-      if (!this.supervisionWakePolicy?.willAutoRetryFailedTask(task, task.errorMessage)) {
-        this.mainWake.schedule(task, { reason: 'failed', turnId: task.lastTurnId });
-      }
+      // A failed launch has no settled child turn to recover.
+      this.mainWake.schedule(task, { reason: 'failed', turnId: task.lastTurnId });
     } else {
       this.mainWake.cancelPendingTask(task.id);
     }
@@ -2058,6 +2023,9 @@ export class StewardDispatchService {
       // Persist running ownership before startTurn so concurrent dispatches observe the lock atomically.
       this.updateTask(task);
       this.mainWake.clearStartupReconciled(task.id);
+      // A fast worker may settle before startTurn resolves. Bind the actual thread and
+      // workspace to any existing consent before its first event becomes visible.
+      this.supervisionWakePolicy?.onTaskDispatched(task);
 
       const started = await this.deps.manager.startTurn(thread.id, {
         text: promptText,
@@ -2066,6 +2034,8 @@ export class StewardDispatchService {
       });
       const turnId = 'turnId' in started ? started.turnId : null;
       const queuedId = 'queued' in started ? started.id : null;
+      const live = this.getTask(task.id);
+      if (live && live.status !== 'running') return { task: live, turnId, queuedId };
       task.lastTurnId = turnId ?? task.lastTurnId;
       task.updatedAt = new Date().toISOString();
       this.updateTask(task);
@@ -2129,6 +2099,7 @@ export class StewardDispatchService {
             queuePosition: this.queuePositionFor(ws.lockDir, task.id),
           };
           this.updateTask(task);
+          this.supervisionWakePolicy?.onTaskDispatched(task);
           return { task, turnId: null, queuedId: null };
         }
       }
@@ -2253,7 +2224,6 @@ export class StewardDispatchService {
     const dispatched: StewardTaskRecord[] = [];
     for (const task of prepared) {
       const res = await this.dispatchPersistedTask(task);
-      this.taskDispatchedHook?.(res.task);
       dispatched.push(res.task);
     }
     const allQueued = dispatched.every((t) => t.status === 'queued_workspace');
@@ -2371,7 +2341,6 @@ export class StewardDispatchService {
         existingThreadId: task.threadId,
         promptOverride: task.threadId ? task.objective : undefined,
       });
-      this.taskDispatchedHook?.(res.task);
       started.push(res.task);
       const parentId = res.task.returnRoute?.parentThreadId?.trim();
       if (parentId && parentId !== res.task.threadId) {
@@ -2713,7 +2682,6 @@ export class StewardDispatchService {
         promptOverride: message,
         queueIfThreadBusy: input.queue === true,
       });
-      this.taskDispatchedHook?.(dispatched.task);
       if (parentThreadId && parentThreadId !== thread.id) {
         this.deps.manager.notifyCoordination(parentThreadId);
       }
@@ -2992,31 +2960,24 @@ export class StewardDispatchService {
       }
       const updated = this.getTask(settled.id);
       if (!updated) continue;
+      if (isError && ev.data?.code === 'interrupted') {
+        this.mainWake.cancelPendingTask(settled.id);
+        continue;
+      }
+      this.supervisionWakePolicy?.queueRecovery(updated);
+      if (this.supervisionWakePolicy?.hasPendingRecovery(updated)) continue;
+      const turnId = ev.turnId ?? updated.lastTurnId;
       if (settled.nextStatus === 'idle') {
-        if (!this.supervisionWakePolicy?.willAutoReviewIdleTask(updated)) {
-          this.mainWake.schedule(updated, {
-            reason: 'idle',
-            turnId: ev.turnId ?? updated.lastTurnId,
-          });
-        }
+        this.mainWake.schedule(updated, { reason: 'idle', turnId });
       } else if (settled.nextStatus === 'failed') {
-        if (isError && ev.data?.code === 'interrupted') {
-          this.mainWake.cancelPendingTask(settled.id);
-          continue;
-        }
-        const willRetry = this.supervisionWakePolicy?.willAutoRetryFailedTask(updated, updated.errorMessage) ?? false;
-        if (!willRetry) {
-          const haltedSiblings = updated.planId
-            ? this.tripPlanStopLoss(updated.planId, updated.id, updated.errorMessage ?? 'task_failed')
-            : [];
-          this.mainWake.schedule(updated, {
-            reason: 'failed',
-            turnId: ev.turnId ?? updated.lastTurnId,
-            replanNeeded: true,
-            replanTrigger: haltedSiblings.length > 0 ? 'cascading_plan_failures' : 'permanent_error',
-            ...(haltedSiblings.length > 0 ? { haltedSiblingTaskIds: haltedSiblings } : {}),
-          });
-        }
+        const haltedSiblings = updated.planId
+          ? this.tripPlanStopLoss(updated.planId, updated.id, updated.errorMessage ?? 'task_failed')
+          : [];
+        this.mainWake.schedule(updated, {
+          reason: 'failed', turnId, replanNeeded: true,
+          replanTrigger: haltedSiblings.length > 0 ? 'cascading_plan_failures' : 'permanent_error',
+          ...(haltedSiblings.length > 0 ? { haltedSiblingTaskIds: haltedSiblings } : {}),
+        });
       }
     }
 
