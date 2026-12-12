@@ -16,7 +16,9 @@ import hashlib
 import json
 import math
 from pathlib import Path
+import threading
 from typing import Any
+import uuid
 
 from ...hosts.capabilities import NativeSessionFile
 from ...hosts.oar_deadline import OarTurnDeadline
@@ -40,6 +42,7 @@ from .host_candidate import (
 )
 from .codex_sessions import (
     _select_codex_cli_session_snapshot,
+    _session_path,
     _store_codex_cli_session,
     codex_cli_session_binding,
 )
@@ -137,6 +140,277 @@ def _require_oar_turn_completed(
             f"OAR runtime '{runtime_id}' turn did not complete",
             failure_kind="contract_rejected",
         )
+
+
+_OAR_COMPACTION_EVENT_KINDS = frozenset(
+    {
+        "context_compaction",
+        "contextCompaction",
+        "compacted",
+        "session.context_compaction",
+        "thread/compacted",
+    }
+)
+
+
+def _oar_event_indicates_compaction(event: Mapping[str, Any] | object) -> bool:
+    if not isinstance(event, Mapping):
+        return False
+    for key in ("kind", "type", "event", "method"):
+        val = str(event.get(key) or "").strip()
+        if val in _OAR_COMPACTION_EVENT_KINDS:
+            return True
+    if event.get("compacted") is True or event.get("compaction_observed") is True:
+        return True
+    payload = event.get("payload")
+    if isinstance(payload, Mapping):
+        return _oar_event_indicates_compaction(payload)
+    return False
+
+
+def _observe_oar_terminal_compaction(
+    prompt_result: Any,
+    current_session_id: str,
+    compaction_observed: bool,
+) -> tuple[str, bool]:
+    if not isinstance(prompt_result, Mapping):
+        return current_session_id, compaction_observed
+    observed_final_id = prompt_result.get("native_session_id")
+    next_session_id = (
+        observed_final_id
+        if isinstance(observed_final_id, str) and observed_final_id and not current_session_id
+        else current_session_id
+    )
+    terminal_compacted = (
+        prompt_result.get("compacted") is True or prompt_result.get("compaction_observed") is True
+    )
+    return next_session_id, (compaction_observed or terminal_compacted)
+
+
+_UNCONFIRMED_COMPACTION_LOCK = threading.Lock()
+_UNCONFIRMED_COMPACTION_EPOCHS: set[tuple[str, str, str]] = set()
+
+
+def _oar_epoch_state_path(runtime_root: Path, runtime: str, session_id: str) -> Path:
+    digest = hashlib.sha256(f"{runtime}:{session_id}".encode("utf-8")).hexdigest()[:24]
+    return runtime_root / "context-delivery" / "oar-epochs" / f"{digest}.json"
+
+
+def _oar_compaction_taint_path(runtime_root: Path, runtime: str, session_id: str) -> Path:
+    digest = hashlib.sha256(f"{runtime}:{session_id}".encode("utf-8")).hexdigest()[:24]
+    return runtime_root / "context-delivery" / "oar-compaction-taints" / f"{digest}.taint"
+
+
+def _oar_compaction_taint_key(runtime_root: Path, runtime: str, session_id: str) -> tuple[str, str, str]:
+    return (str(runtime_root.expanduser().resolve(strict=False)), runtime, session_id)
+
+
+def _mark_oar_compaction_unconfirmed(runtime_root: Path, runtime: str, session_id: str) -> None:
+    key = _oar_compaction_taint_key(runtime_root, runtime, session_id)
+    with _UNCONFIRMED_COMPACTION_LOCK:
+        _UNCONFIRMED_COMPACTION_EPOCHS.add(key)
+    taint_path = _oar_compaction_taint_path(runtime_root, runtime, session_id)
+    try:
+        taint_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        taint_path.write_text(
+            json.dumps({"runtime": runtime, "session_id": session_id, "unconfirmed": True}),
+            encoding="utf-8",
+        )
+        taint_path.chmod(0o600)
+    except OSError:
+        pass
+
+
+def _clear_oar_compaction_unconfirmed(runtime_root: Path, runtime: str, session_id: str) -> None:
+    key = _oar_compaction_taint_key(runtime_root, runtime, session_id)
+    with _UNCONFIRMED_COMPACTION_LOCK:
+        _UNCONFIRMED_COMPACTION_EPOCHS.discard(key)
+    taint_path = _oar_compaction_taint_path(runtime_root, runtime, session_id)
+    try:
+        taint_path.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def _is_oar_compaction_unconfirmed(runtime_root: Path, runtime: str, session_id: str) -> bool:
+    key = _oar_compaction_taint_key(runtime_root, runtime, session_id)
+    with _UNCONFIRMED_COMPACTION_LOCK:
+        if key in _UNCONFIRMED_COMPACTION_EPOCHS:
+            return True
+    taint_path = _oar_compaction_taint_path(runtime_root, runtime, session_id)
+    try:
+        return taint_path.exists()
+    except OSError:
+        return True
+
+
+def _read_oar_session_epoch(runtime_root: Path, runtime: str, session_id: str) -> str:
+    if _is_oar_compaction_unconfirmed(runtime_root, runtime, session_id):
+        # Previous compaction invalidation was unconfirmed; ignore any stale
+        # readable epoch marker on disk and force a full baseline rebuild.
+        return f"unconfirmed-compaction:{uuid.uuid4().hex}"
+    path = _oar_epoch_state_path(runtime_root, runtime, session_id)
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return session_id
+    except (OSError, ValueError):
+        # Fail closed when an existing epoch marker cannot be read: force a fresh baseline.
+        return f"unreadable:{uuid.uuid4().hex}"
+    if isinstance(data, dict) and isinstance(data.get("epoch"), str) and data["epoch"]:
+        return str(data["epoch"])
+    return f"invalid:{uuid.uuid4().hex}"
+
+
+def _invalidate_oar_context_baseline(
+    runtime_root: Path,
+    runtime: str,
+    session_id: str,
+    *,
+    session_scope: str | None,
+    identity: Mapping[str, Any] | None,
+) -> bool:
+    if not session_scope or not isinstance(identity, Mapping):
+        return False
+    goal_id = identity.get("goal_id")
+    agent_id = identity.get("agent_id")
+    if not isinstance(goal_id, str) or not isinstance(agent_id, str):
+        return False
+    from .codex_context import captured_file_context_directory
+
+    scope = json.dumps([session_scope, session_id])
+    cursor = captured_file_context_directory(
+        runtime_root / "context-delivery",
+        host=f"oar:{runtime}",
+        session=scope,
+        goal_id=goal_id,
+        agent_id=agent_id,
+    )
+    session_file = Path(cursor) / "session.json"
+    try:
+        session_file.unlink()
+        return True
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return not session_file.exists()
+
+
+def _rotate_oar_session_epoch(
+    runtime_root: Path,
+    runtime: str,
+    session_id: str,
+    *,
+    session_scope: str | None = None,
+    identity: Mapping[str, Any] | None = None,
+) -> bool:
+    path = _oar_epoch_state_path(runtime_root, runtime, session_id)
+    next_epoch = uuid.uuid4().hex
+    try:
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        path.write_text(
+            json.dumps({"runtime": runtime, "session_id": session_id, "epoch": next_epoch}),
+            encoding="utf-8",
+        )
+        path.chmod(0o600)
+        _clear_oar_compaction_unconfirmed(runtime_root, runtime, session_id)
+        return True
+    except OSError:
+        invalidated = _invalidate_oar_context_baseline(
+            runtime_root,
+            runtime,
+            session_id,
+            session_scope=session_scope,
+            identity=identity,
+        )
+        if invalidated:
+            _clear_oar_compaction_unconfirmed(runtime_root, runtime, session_id)
+            return True
+        _mark_oar_compaction_unconfirmed(runtime_root, runtime, session_id)
+        return False
+
+
+def _build_oar_model_delivery(
+    *,
+    runtime_root: Path,
+    resolved_runtime: str,
+    native_session_id: str,
+    session_scope: str,
+    authority: Mapping[str, Any],
+    permission_mode: str,
+    profile_digest: str,
+    turn_key: str,
+) -> Any:
+    if not native_session_id or not isinstance(authority.get("_work_identity"), Mapping):
+        return None
+    from .session_context import managed_session_model_delivery
+
+    epoch = _read_oar_session_epoch(runtime_root, resolved_runtime, native_session_id)
+    return managed_session_model_delivery(
+        root=runtime_root / "context-delivery",
+        host=f"oar:{resolved_runtime}",
+        native_session=native_session_id,
+        session_id=session_scope,
+        identity=authority["_work_identity"],
+        policy={"permission_mode": permission_mode, "profile_digest": profile_digest},
+        capture_id=turn_key,
+        epoch=epoch,
+    )
+
+
+def _execute_oar_guarded_prompt(
+    client: Any,
+    *,
+    session_key: str,
+    prompt: dict[str, object],
+    deadline: Any,
+    on_event: Callable[[Any], None],
+    launch_guard: Callable[[], Any] | None,
+    check_running: Callable[[], None] | None,
+    resolved_runtime: str,
+) -> dict[str, Any]:
+    watcher_name = f"loopx-oar-turn-{resolved_runtime}-watch"
+    if isinstance(client, OarSessionClient):
+        return client.run_guarded_turn(
+            session_key, prompt, deadline=deadline, on_event=on_event,
+            launch_guard=launch_guard, check_running=check_running,
+            check_interval=_RUNNING_GOAL_CHECK_SECONDS, watcher_name=watcher_name,
+        )
+    return run_guarded_oar_turn(
+        client, session_key, prompt, deadline=deadline, on_event=on_event,
+        launch_guard=launch_guard, check_running=check_running,
+        check_interval=_RUNNING_GOAL_CHECK_SECONDS, watcher_name=watcher_name,
+    )
+
+
+def _fail_unconfirmed_oar_compaction(
+    *,
+    runtime_root: Path,
+    resolved_runtime: str,
+    rotation_session_id: str,
+    session_file: Any,
+    lineage: Mapping[str, str] | None = None,
+    session_scope: str = "todo",
+) -> None:
+    if rotation_session_id:
+        _mark_oar_compaction_unconfirmed(runtime_root, resolved_runtime, rotation_session_id)
+    if session_file is not None:
+        try:
+            if isinstance(session_file, NativeSessionFile) and isinstance(lineage, Mapping):
+                _session_path(
+                    runtime_root, lineage, session_scope, session_file=session_file,
+                ).unlink(missing_ok=True)
+            else:
+                target = getattr(session_file, "path", session_file)
+                if isinstance(target, Path):
+                    target.unlink(missing_ok=True)
+        except (OSError, ValueError):
+            pass
+    raise BuiltInHostError(
+        "OAR compaction observed but context epoch could not be persisted or invalidated",
+        failure_kind="unknown",
+        native_session_id=None,
+    )
 
 
 def run_oar_turn_host(
@@ -268,47 +542,40 @@ def run_oar_turn_host(
         else None
     )
 
+    compaction_observed = False
+    epoch_invalidated = True
+    rotation_session_id = native_session_id
     try:
         if resume_id and native_session_id != resume_id:
             raise BuiltInHostError("OAR did not resume the selected native session", failure_kind="contract_rejected")
         store_session(native_session_id)
-        deliver_model_input = None
-        if native_session_id and isinstance(authority.get("_work_identity"), Mapping):
-            from .session_context import managed_session_model_delivery
 
-            deliver_model_input = managed_session_model_delivery(
-                root=runtime_root / "context-delivery",
-                host=f"oar:{resolved_runtime}",
-                native_session=native_session_id,
-                session_id=session_scope,
-                identity=authority["_work_identity"],
-                policy={"permission_mode": permission_mode, "profile_digest": profile_digest},
-                capture_id=str(request["turn_key"]),
-                epoch=native_session_id,
-            )
+        def _observe_oar_event(event: Any) -> None:
+            nonlocal compaction_observed
+            if _oar_event_indicates_compaction(event):
+                compaction_observed = True
+
+        deliver_model_input = _build_oar_model_delivery(
+            runtime_root=runtime_root,
+            resolved_runtime=resolved_runtime,
+            native_session_id=native_session_id,
+            session_scope=session_scope,
+            authority=authority,
+            permission_mode=permission_mode,
+            profile_digest=profile_digest,
+            turn_key=str(request["turn_key"]),
+        )
         prompt_text = render_prompt(authority, deliver_model_input=deliver_model_input)
         prompt: dict[str, object] = {"sessionKey": session_key, "input": prompt_text}
-        if isinstance(client, OarSessionClient):
-            prompt_result = client.run_guarded_turn(
-                session_key,
-                prompt,
-                deadline=deadline,
-                launch_guard=launch_ctx if goal_admission is not None else None,
-                check_running=check_running_cb,
-                check_interval=_RUNNING_GOAL_CHECK_SECONDS,
-                watcher_name=f"loopx-oar-turn-{resolved_runtime}-watch",
-            )
-        else:
-            prompt_result = run_guarded_oar_turn(
-                client,
-                session_key,
-                prompt,
-                deadline=deadline,
-                launch_guard=launch_ctx if goal_admission is not None else None,
-                check_running=check_running_cb,
-                check_interval=_RUNNING_GOAL_CHECK_SECONDS,
-                watcher_name=f"loopx-oar-turn-{resolved_runtime}-watch",
-            )
+        prompt_result = _execute_oar_guarded_prompt(
+            client, session_key=session_key, prompt=prompt, deadline=deadline,
+            on_event=_observe_oar_event,
+            launch_guard=launch_ctx if goal_admission is not None else None,
+            check_running=check_running_cb, resolved_runtime=resolved_runtime,
+        )
+        rotation_session_id, compaction_observed = _observe_oar_terminal_compaction(
+            prompt_result, rotation_session_id, compaction_observed
+        )
     except FirstPartyHostRuntimeRejected:
         raise
     except OarHostError as exc:
@@ -318,10 +585,28 @@ def run_oar_turn_host(
             native_session_id=(native_session_id or None) if exc.failure_kind == "executor_timeout" else None,
         ) from exc
     finally:
+        if compaction_observed and rotation_session_id:
+            epoch_invalidated = _rotate_oar_session_epoch(
+                runtime_root,
+                resolved_runtime,
+                rotation_session_id,
+                session_scope=session_scope,
+                identity=authority.get("_work_identity") if isinstance(authority.get("_work_identity"), Mapping) else None,
+            )
         try:
             deadline.close(client, session_key)
         except Exception:
             pass
+
+    if not epoch_invalidated:
+        _fail_unconfirmed_oar_compaction(
+            runtime_root=runtime_root,
+            resolved_runtime=resolved_runtime,
+            rotation_session_id=rotation_session_id,
+            session_file=session_file,
+            lineage=lineage,
+            session_scope=session_scope,
+        )
 
     if goal_admission is not None:
         goal_admission.require_running(operation=f"oar_{resolved_runtime}_turn_complete")
