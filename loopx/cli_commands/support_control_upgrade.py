@@ -518,21 +518,32 @@ def finish_upgrade(
     payload["changes_applied"] = bool(
         payload.get("changes_applied") or workbench.get("changes_applied") or desktop.get("changes_applied")
     )
-    payload["upgrade_complete"] = (
-        payload.get("upgrade_complete", payload.get("ok")) and desktop["ok"]
-    )
+    previous_complete = payload.get("upgrade_complete", payload.get("ok")) is True
+    workbench_ready = workbench.get("ok") is True
+    payload["upgrade_complete"] = previous_complete and workbench_ready and desktop["ok"] is True
     payload["ok"] = bool(payload.get("ok") and payload["upgrade_complete"])
     if not desktop["ok"]:
         payload["recommended_action"] = (
-            "CLI installation completed; App upgrade is incomplete. Inspect Recovery & updates, then retry `loopx upgrade`."
+            "CLI installation completed. App upgrade is incomplete. Inspect Recovery & updates, then retry `loopx upgrade`."
         )
-        payload["next_action"] = {
-            "kind": "review_or_rollback",
-            "command": "loopx upgrade",
-            "mutating": True,
-            "requires_explicit_approval": True,
-            "reason": payload["recommended_action"],
-        }
+    elif previous_complete and not workbench_ready:
+        # Keep an earlier prompt or runtime recovery action when more than one stage failed.
+        if workbench.get("status") in {"explicit_unbuilt", "preserved_local_edits"}:
+            action = "Build the selected Workbench checkout without discarding local edits."
+        elif workbench.get("status") == "prerequisites_missing":
+            action = "Install Git, Node.js and npm for Workbench."
+        else:
+            action = "Check the Workbench installation and build requirements."
+        payload["recommended_action"] = f"{action} Then retry the same `loopx upgrade` command."
+    else:
+        return payload
+    payload["next_action"] = {
+        "kind": "review_or_rollback",
+        "command": "loopx upgrade",
+        "mutating": True,
+        "requires_explicit_approval": True,
+        "reason": payload["recommended_action"],
+    }
     return payload
 
 
@@ -560,6 +571,8 @@ def render_upgrade_markdown(payload: dict[str, Any]) -> str:
             else ""
         ),
     ]
+    if workbench := payload.get("workbench_upgrade"):
+        lines.append(f"- Workbench: {workbench.get('status', 'not checked')}")
     if not payload.get("ok"):
         lines.append(
             f"- Next: {payload.get('recommended_action') or payload.get('error')}"
