@@ -1,0 +1,102 @@
+"""Managed host integration over real linked Git directories and the original Session."""
+from __future__ import annotations
+
+import json
+from pathlib import Path
+import subprocess
+import sys
+
+import pytest
+
+from loopx.capabilities.native_chat import managed_goal_continuation as continuation
+from loopx.capabilities.native_chat.managed_worktree import observed_worktree
+from loopx.repository_identity import workspace_git_environment
+from tests.test_native_steward_private import finish, steward  # noqa: F401
+from tests.test_native_steward_turn_host import cli, managed_fixture
+
+
+def git(root, *args):
+    return subprocess.run(["git", "-C", str(root), *args], check=True,
+        env=workspace_git_environment(), capture_output=True, text=True).stdout.strip()
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_preparation_rechecks_in_own_checkout_and_resumes_original_host(steward, tmp_path, monkeypatch, provider):
+    store, runtime, *_ = steward
+    runtime.codex_home = tmp_path / "profile"
+    runtime.codex_home.mkdir()
+    service, session, _, todo, original, capture = managed_fixture(steward, tmp_path, monkeypatch, provider)
+    sid = session["session_id"]
+    row = store.load_session(sid)
+    agent, repo = row["managed_agent_id"], original.parent
+    assert Path(row["codex_home"]).is_relative_to(tmp_path)
+    git(repo, "init", "-b", "main")
+    git(repo, "add", original.name)
+    git(repo, "-c", "user.name=Fixture", "-c", "user.email=test@example.invalid",
+        "-c", "commit.gpgSign=false", "commit", "-m", "fixture")
+    git(repo, "remote", "add", "origin", "https://example.invalid/team/project.git")
+    git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+    original.write_text("local edit")
+    registry = json.loads(runtime.registry_path.read_text())
+    goal = next(g for g in registry["goals"] if g["id"] == row["goal_id"])
+    goal["coordination"]["registered_agents"].append("peer")
+    runtime.registry_path.write_text(json.dumps(registry))
+    command = [sys.executable, "-c", "from pathlib import Path; assert Path('managed-source.txt').read_text() == 'ready'"]
+    todo = cli(runtime, "todo", "add", "--goal-id", row["goal_id"], "--role", "agent", "--claimed-by", agent,
+        "--priority", "P0", "--task-class", "advancement_task", "--text", "Ship a tested independent change.",
+        "--action-kind", "implement", "--task-domain", "code", "--task-repository", "git:example.invalid/team/project",
+        "--validation-command-json", json.dumps(command), "--execute")["todo_id"]
+    paths = []
+    native = continuation.native_command
+
+    def admission(*args, **kwargs):
+        paths.append(kwargs["guard_workspace"])
+        return native(*args, **kwargs)
+
+    monkeypatch.setattr(continuation, "native_command", admission)
+    monkeypatch.chdir(tmp_path)
+    before = capture.read_bytes()
+    result = service.prepare_continuation(sid, agent_id=agent)
+    assert result["continuation"]["independent_worktree"] is True
+    current = store.load_session(sid)
+    checkout = observed_worktree(store, current)
+    assert paths == [repo, checkout]
+    assert checkout != repo and checkout.is_relative_to(runtime.codex_home / "worktrees")
+    assert (checkout / original.name).read_text() == "ready"
+    assert current["managed_workspace_path"] == str(repo)
+    assert current["upstream_thread_id"] == row["upstream_thread_id"]
+    assert not current.get("continue_goal") and current.get("active_turn_id") is None
+    assert "managed_worktree" not in store.public_session(current)
+    assert str(checkout) not in json.dumps(result) and before == capture.read_bytes()
+    service.prepare_continuation(sid, agent_id=agent)
+    assert paths == [repo, checkout, checkout]
+    assert git(repo, "worktree", "list", "--porcelain").count("worktree ") == 2
+    service.configure_continuation(sid, agent_id=agent, continue_goal=True)
+    accepted, created = service.submit(sid, agent_id=agent, operation_id="verify-directory", todo_id=todo, _automatic=True)
+    assert created
+    finished = finish(runtime, accepted)
+    assert finished["status"] == "completed"
+    assert finished["response"]["native_loopx"]["ok"] is True, finished["response"]["native_loopx"].get("reason")
+    assert original.read_text() == "local edit"
+    calls = [json.loads(line) for line in capture.read_bytes()[len(before):].splitlines()]
+    assert any(r.get("method") == "thread/resume" and r["params"]["cwd"] == str(checkout)
+               and r["params"]["threadId"] == row["upstream_thread_id"] for r in calls)
+    # Moving or substituting the checkout must never silently resume in the primary tree.
+    checkout.rename(checkout.with_name("moved"))
+    checkout.symlink_to(repo, target_is_directory=True)
+    with pytest.raises(ValueError, match="worktree"):
+        service.admit(service._request(sid, agent, "preview"))
+
+
+def test_minimum_interval_defers_even_authorized_repair(monkeypatch):
+    from types import SimpleNamespace
+    controller = SimpleNamespace(_managed_continuation_checks={})
+    actor = {"session_id": "session", "agent_id": "peer", "goal_id": "demo", "workspace_path": "/repo"}
+    guard = {"should_run": True, "effective_action": "agent_workspace_repair", "workspace_repair_allowed": True,
+             "automation_cadence_readback": {"min_interval_minutes": 720,
+                 "eligibility": {"eligible_now": False, "next_eligible_at_ms": 4070908800000}}}
+    monkeypatch.setattr(continuation, "native_command", lambda *a, **k: guard)
+    assert continuation.check_continuation(SimpleNamespace(controller=controller), actor, ()) == (actor, guard)
+    status = continuation.continuation_status(controller, actor)
+    assert status["state"] == "scheduled" and status["next_eligible_at_ms"] == 4070908800000
+    assert not status["independent_worktree"]

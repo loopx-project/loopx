@@ -26,6 +26,28 @@ test("a managed work identity is registration-bound and never chosen from the ex
       agent_id: "writer", session_id: session.session_id, workspace_path: "/workspace"}};
   const params = {goal, goal_active: true, session, request, queued_turn_count: 0};
   assert.deepEqual(admitManagedSessionTurn(params).actor, request.actor);
+  // The registered Goal never moves. Only an observed checkout of that
+  // repository can host delivery for this exact managed Session.
+  const path = "/worktrees/one/project";
+  const scoped = {...params, session: {...session, managed_worktree: path},
+    observed_worktree: path, request: {...request, actor: {...request.actor, workspace_path: path}}};
+  assert.equal(admitManagedSessionTurn(scoped).workspace_path, path);
+  const repair = {...params, registered_repository: "git:example.test/org/project",
+    workspace_repair: {should_run: true, effective_action: "agent_workspace_repair", workspace_repair_allowed: true,
+      workspace_guard: {agent_id: request.actor.agent_id, action: "move_to_independent_worktree",
+        current_workspace: "canonical_checkout", required_workspace: "independent_git_worktree",
+        blocks_delivery: true, repository_source: "selected_todo.task_repository",
+        task_repository: "git:example.test/org/project"}}};
+  assert.equal(admitManagedSessionTurn(repair).prepare_worktree, true);
+  for (const changed of [{registered_repository: "other"}, {queued_turn_count: 1}, {goal_active: false},
+    {workspace_repair: {...repair.workspace_repair, workspace_repair_allowed: false}},
+    {workspace_repair: {...repair.workspace_repair, should_run: false}}]) {
+    assert.throws(() => admitManagedSessionTurn({...repair, ...changed}));
+  }
+  for (const mismatch of [{session}, {request}, {observed_worktree: undefined}, {observed_worktree: "/elsewhere"},
+    {session: {...scoped.session, managed_workspace_path: path}}]) {
+    assert.throws(() => admitManagedSessionTurn({...scoped, ...mismatch}));
+  }
   const revisions = {todo_b: "advancement." + "b".repeat(40), todo_a: "advancement." + "a".repeat(40)};
   const digest = createHash("sha256").update(revisions.todo_a + "|" + revisions.todo_b).digest("hex").slice(0, 40);
   const selection = {...request, advancement_choices: revisions, turn_instance_id: "managed-session.advancement.choice." + digest};
