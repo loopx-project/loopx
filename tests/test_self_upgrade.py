@@ -543,6 +543,83 @@ def test_unchanged_verified_package_keeps_prompt_recovery_available(tmp_path, mo
     assert result["upgrade_complete"] is False
 
 
+def test_upgrade_reports_unbuilt_selected_workbench_and_recovers(monkeypatch, tmp_path):
+    """Exercise command exit, machine result and human readback against an explicit directory."""
+    monkeypatch.setenv("LOOPX_UPDATE_WORKER", "1")
+    app = tmp_path / "chosen-app"
+    monkeypatch.setenv("LOOPX_WORKBENCH_DIR", str(app))
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "home"))
+    monkeypatch.setattr(
+        "loopx.cli_commands.support_control_upgrade.build_upgrade_plan",
+        lambda **_kwargs: {
+            "ok": True, "execute_requested": True, "plan": {"apply_supported": True},
+            "desktop_upgrade": {"status": "planned"},
+        },
+    )
+    monkeypatch.setattr(
+        "loopx.cli_commands.support_control_update.execute_update_plan",
+        lambda payload, **_kwargs: {
+            **payload, "ok": True, "changes_applied": True,
+            "execution": {"installed_runtime_identity": {"package_version": "2.0.0"}},
+        },
+    )
+    monkeypatch.setattr(
+        "loopx.cli_commands.support_control_upgrade._upgrade_desktop",
+        lambda *_: {"ok": True, "status": "ready", "readback": {"app_version": "2.0.0"}},
+    )
+    parser = argparse.ArgumentParser()
+    register_update_command(parser.add_subparsers(dest="command"), lambda _parser: None)
+    args = parser.parse_args(["upgrade"])
+    args.runtime_root = str(tmp_path / "runtime")
+    outputs = []
+
+    def run():
+        return handle_update_command(
+            args, registry_path=tmp_path / "registry.json", registry_was_supplied=True,
+            print_payload=lambda payload, _format, render: outputs.append((payload, render(payload))),
+            output_format=lambda _: "json",
+        )
+
+    assert run() == 1
+    failed, text = outputs[-1]
+    assert failed["ok"] is failed["upgrade_complete"] is False
+    assert failed["desktop_upgrade"]["ok"] is failed["changes_applied"] is True
+    assert failed["workbench_upgrade"]["status"] == "explicit_unbuilt"
+    assert failed["next_action"]["requires_explicit_approval"] is True
+    assert "Workbench" in failed["recommended_action"] and failed["recommended_action"] in text
+    assert text.startswith("LoopX upgrade incomplete.") and "explicit_unbuilt" in text
+    assert not app.exists()
+    _make_built_workbench(app)
+    assert run() == 0
+    success, text = outputs[-1]
+    assert success["ok"] is success["upgrade_complete"] is True
+    assert text.startswith("LoopX upgrade completed.") and "explicit_ready" in text
+
+
+@pytest.mark.parametrize("pending_prompt", [True, False])
+def test_workbench_sync_error_preserves_other_recovery_and_redacts_details(pending_prompt):
+    pending = {"kind": "apply_host_prompt_updates", "requires_explicit_approval": True}
+    with mock.patch("loopx.cli_commands.support_control_upgrade._sync_workbench_for_upgrade",
+                    side_effect=OSError("private fixture detail")), mock.patch(
+        "loopx.cli_commands.support_control_upgrade._upgrade_desktop",
+        return_value={"ok": True, "status": "ready", "readback": {"app_version": "2.0.0"}},
+    ):
+        result = finish_upgrade({
+            "ok": True, "execute_requested": True, "upgrade_complete": not pending_prompt,
+            "execution": {"installed_runtime_identity": {"package_version": "2.0.0"}},
+            "desktop_upgrade": {"status": "planned"},
+            **({"next_action": pending, "recommended_action": "Review pending prompts."} if pending_prompt else {}),
+        }, timeout_seconds=5)
+    assert result["ok"] is result["upgrade_complete"] is False
+    assert result["workbench_upgrade"]["reason"] == "OSError"
+    text = render_upgrade_markdown(result)
+    assert "Workbench" in text and "private fixture detail" not in text
+    if pending_prompt:
+        assert result["next_action"] == pending and "Review pending prompts." in text
+    else:
+        assert result["next_action"]["kind"] == "review_or_rollback"
+
+
 def test_failed_cli_does_not_restart_the_app(monkeypatch):
     with mock.patch("loopx.cli_commands.support_control_upgrade._upgrade_desktop") as restart:
         result = finish_upgrade(
