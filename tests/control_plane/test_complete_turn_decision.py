@@ -987,7 +987,9 @@ def test_real_structured_host_reads_same_complete_replan_source(tmp_path, monkey
         assert material["ok"] is True
         assert material["source_hash"] == request["source_decision_hash"]
     assert "before reading detail_ref.replan_action_packet.writeback" in prompt
-    assert "outer Turn executor owns those effects" in prompt
+    assert "Do not write LoopX state" not in prompt
+    assert "aligned with loopx quota mode" in prompt
+    assert "outer Turn executor" in prompt
     assert _spend_run_count(runtime) == 0
 
 

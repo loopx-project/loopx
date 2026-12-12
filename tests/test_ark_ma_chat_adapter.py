@@ -1094,6 +1094,13 @@ def test_native_chat_remote_ark_ma_cold_warm_and_compaction_prompts_vs_local_hos
     if os.name != "posix" or not hasattr(os, "getuid"):
         pytest.skip("private captures require POSIX")
     isolate_sqlite_runtime(tmp_path, monkeypatch)
+    local = tmp_path / "skills"
+    local.mkdir()
+    monkeypatch.setenv("LOOPX_SKILLS_DIR", str(local))
+    (local / "loopx-project").mkdir()
+    (local / "loopx-project" / "SKILL.md").write_text(
+        "---\nname: loopx-project\ndescription: local-only guidance\n---\n", encoding="utf-8",
+    )
     fixture = _fixture_module()
     project, runtime, _workspace, registry = fixture._write_fixture(tmp_path, turn_count=3)
     state = project / ".codex/goals" / fixture.GOAL_ID / "ACTIVE_GOAL_STATE.md"
@@ -1160,6 +1167,9 @@ def test_native_chat_remote_ark_ma_cold_warm_and_compaction_prompts_vs_local_hos
     assert '"sources":[' in ma_t1
     assert '"sources_offloaded":true' not in ma_t1
     assert '"captured_decision":{' in ma_t1 and '"sha256":' in ma_t1
+    assert "`loopx-project`" in ma_t1
+    assert "Loaded LoopX workflow skills" not in ma_t1
+    assert "local-only guidance" not in ma_t1
     assert "remote managed sandbox cannot access control-plane host files" in ma_t1
 
     ma_t2 = render_native("chat-ma-2", host=ARK_MA_CHAT_AGENT_ID, epoch="ep-1", session_key="sesn-chat-1")

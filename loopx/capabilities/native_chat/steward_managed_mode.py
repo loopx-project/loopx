@@ -1050,7 +1050,26 @@ class ManagedSessionTurn:
 
     def recheck_observation(self, request: dict[str, Any]) -> None:
         basis = self.validation_basis
-        if basis is None or self._validation_source(request, basis["todo_id"], allow_observation=True) != basis:
+        if basis is None:
+            raise ValueError("the observed original task or its acceptance changed")
+        fresh = self._validation_source(request, basis["todo_id"], allow_observation=True)
+        if not self.allow_undeclared_progress:
+            if fresh != basis:
+                raise ValueError("the observed original task or its acceptance changed")
+            return
+        # Write-authorized undeclared turns may update Todo lifecycle state directly
+        # via LoopX CLI (aligned with `loopx quota`); still guard immutable task
+        # identity and acceptance declaration fields against drift or tampering.
+        immutable_keys = (
+            "todo_id",
+            "role",
+            "text",
+            "plan",
+            "completion_validation_required",
+            "completion_validation_sha256",
+            "task_repository",
+        )
+        if any(fresh.get(key) != basis.get(key) for key in immutable_keys):
             raise ValueError("the observed original task or its acceptance changed")
 
     def validator(self, request: dict[str, Any], *, turn_id: str):

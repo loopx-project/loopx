@@ -759,6 +759,51 @@ def test_registered_source_tokens_survive_owned_native_prepare_and_store_readbac
         assert refused["ok"] is False
 
 
+@pytest.mark.parametrize("operations", [False, True])
+@pytest.mark.parametrize("interrupted", [False, True])
+def test_workflow_repair_visible_on_start_and_resume(tmp_path, monkeypatch, capsys, operations, interrupted):
+    from test_loopx_turn_codex_cli import _fake_codex
+
+    home = tmp_path / "profile"
+    incomplete = home / "skills" / "loopx-project" / "SKILL.md"
+    backup = home / "skills" / ".loopx-project.previous.interrupted" / "SKILL.md"
+    if interrupted:
+        backup.parent.mkdir(parents=True)
+        backup.write_text("user recovery copy")
+    else:
+        incomplete.mkdir(parents=True)
+    monkeypatch.setenv("CODEX_HOME", str(home))
+    if operations:
+        executable = tmp_path / "fake-codex-operation"
+        executable.write_text(FAKE_SERVER)
+        executable.chmod(0o700)
+        launch = run_codex_operation_host
+        options = {"registry_path": _registered_host_goal(tmp_path)}
+    else:
+        executable, log = _fake_codex(tmp_path)
+        monkeypatch.setenv("FAKE_CODEX_LOG", str(log))
+        launch = run_codex_cli_host
+        options = {}
+    runtime = tmp_path / "runtime"
+    sessions = []
+    for action, key in (("start_new", "a"), ("resume", "b")):
+        request = _request(session_action=action, turn_key="sha256:" + key * 64)
+        result = launch(request, runtime_root=runtime, project=tmp_path, codex_bin=str(executable),
+                        model="test-model", reasoning_effort="xhigh", timeout_seconds=10, **options)
+        assert result["turn_key"] == request["turn_key"]
+        sessions.append(load_codex_cli_session(runtime, lineage=_lineage(request))["session_id"])
+        captured = capsys.readouterr()
+        assert "repair_required" in captured.err and "loopx-project" in captured.err
+        assert str(home) not in captured.err and "repair_required" not in captured.out
+        assert (home / "skills" / "loopx" / "SKILL.md").is_file()
+        if interrupted:
+            assert backup.read_text() == "user recovery copy"
+            assert not incomplete.exists()
+        else:
+            assert incomplete.is_dir()
+    assert sessions[0] == sessions[1]
+
+
 @pytest.mark.parametrize("deadline", [None, 5])
 def test_owned_app_server_process_authenticates_native_metadata_and_resumes_same_profile(
     tmp_path: Path, deadline, monkeypatch: pytest.MonkeyPatch,
@@ -965,6 +1010,34 @@ def test_operation_host_rejects_absent_goal_authority_before_native_start(
             project=tmp_path, codex_bin=str(executable), model="test-model",
             reasoning_effort="xhigh",
         )
+
+
+def test_operation_host_owner_stop_leaves_codex_profile_untouched(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An owner-stopped Goal must not write workflow skills into CODEX_HOME before launch admission."""
+    codex_home = tmp_path / "isolated-codex-home"
+    codex_home.mkdir()
+    monkeypatch.setenv("CODEX_HOME", str(codex_home))
+    registry = _registered_host_goal(tmp_path)
+    doc = json.loads(registry.read_text(encoding="utf-8"))
+    doc["goals"][0]["activation"] = {"status": "stopped", "reason": "owner_stopped"}
+    registry.write_text(json.dumps(doc), encoding="utf-8")
+
+    executable = tmp_path / "fake-codex-operation"
+    executable.write_text(FAKE_SERVER)
+    executable.chmod(0o700)
+    with pytest.raises(FirstPartyHostRuntimeRejected):
+        run_codex_operation_host(
+            _request(),
+            registry_path=registry,
+            runtime_root=tmp_path / "runtime",
+            project=tmp_path,
+            codex_bin=str(executable),
+            model="test-model",
+            reasoning_effort="xhigh",
+        )
+    assert list(codex_home.iterdir()) == []
 
 
 @pytest.mark.skipif(os.name != "posix", reason="POSIX process-group qualification")

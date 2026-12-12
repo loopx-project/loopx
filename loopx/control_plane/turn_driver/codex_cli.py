@@ -60,6 +60,7 @@ from ..quota.execution_prompt_rules import (
     CHECKPOINTED_WRITE_APPROVAL_RULE,
     HOST_RESULT_VISION_DELTA_GUIDANCE,
     TURN_EXECUTION_BOUNDARY_RULE,
+    WORKFLOW_SKILLS_ROUTING_RULE as WORKFLOW_SKILLS_ROUTING_RULE,
     build_codex_material_result_instructions,
     detail_read_boundary_instruction,
     goal_acceptance_prompt_instruction,
@@ -689,7 +690,7 @@ _CODEX_MATERIAL_RESULT_INSTRUCTIONS = build_codex_material_result_instructions()
 
 
 def prepare_codex_cli_input(
-    request: Mapping[str, Any], *, required_write_scope: str | None = None,
+    request: Mapping[str, Any], *, required_write_scope: str | None = None, local_kernel: bool = True,
 ) -> tuple[str, dict[str, Any]]:
     """Prepare one launch's prompt and schema from one complete-source check.
 
@@ -699,7 +700,7 @@ def prepare_codex_cli_input(
     the original Host and outer executor.
     """
     checked = _checked_prompt_context(request, required_write_scope=required_write_scope)
-    return _render_prompt(request, checked=checked), _result_schema(request, checked=checked)
+    return _render_prompt(request, checked=checked, local_kernel=local_kernel), _result_schema(request, checked=checked)
 
 
 def prepare_codex_controller_input(
@@ -736,6 +737,7 @@ def _prepare_codex_cli_prompt(
 
 def _render_prompt(
     request: Mapping[str, Any], *, checked: Mapping[str, Any] | None, controller_dispatch: bool = False,
+    local_kernel: bool = True,
 ) -> str:
     from ..quota.turn_envelope import assert_turn_envelope_consumer_version
     from ..quota.turn_envelope import projected_host_model_input
@@ -790,7 +792,14 @@ def _render_prompt(
         ("Use task_context for the admitted work. Its interaction_contract.agent_channel carries work_context, required_reads and primary_action; the outer adapter retains the complete original source and Core effect instructions. " if complete else ("Use turn_authority as the verified authority for this Turn. " if staged else "Use the TurnEnvelope as the source of truth. "))
         + "Read work_context and remaining required_reads before primary_action; do not repeat fulfilled reads; perform work only when its contract allows it. The selected Todo summary is not its full requirements, and completing that work does not prove Goal completion.",
         outer_executor_effect_boundary_rule("the adapter"),
+        WORKFLOW_SKILLS_ROUTING_RULE,
     ]
+    if complete and local_kernel and not controller_dispatch:
+        from ...command_invocation import managed_todo_read
+
+        queue = managed_todo_read(_mapping(model_request.get("task_context")), request.get("goal_ref"))
+        if queue:
+            instructions.append("Optional open Todo read. Reuse this CLI and scope for authorized work.\n" + queue)
     if not controller_dispatch:
         instructions.extend(_CODEX_MATERIAL_RESULT_INSTRUCTIONS)
     instructions.extend([
@@ -1092,7 +1101,6 @@ def build_oar_codex_session_params(
     write_directory: Path | None,
     executable_path: str | None,
     runtime_id: str = "codex",
-    captured_decision: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Construct ``oar.open_session`` params enforcing LoopX's Codex Turn sandbox."""
     permission_mode = (
@@ -1118,13 +1126,9 @@ def build_oar_codex_session_params(
         params["writeDirectory"] = str(write_directory)
     if executable_path:
         params["executablePath"] = executable_path
-    if (
-        runtime_id == "codex"
-        and captured_decision is not None
-        and isinstance(captured_decision.get("sha256"), str)
-        and private_capture_supported()
-        and (sandbox != "danger-full-access" or write_directory is not None)
-    ):
+    # Even an inline Turn without a captured reader needs the local kernel
+    # transport. Restricted shells cannot reach the loopback daemon.
+    if runtime_id == "codex" and private_capture_supported() and permission_mode != "unrestricted_explicit":
         params["launchArgs"] = ["-c", f'{NATIVE_CONTEXT_STDIO_CONFIG_KEY}="stdio"']
     if mcp_server is not None:
         command = list(mcp_server["command"])
@@ -1189,6 +1193,21 @@ def _close_oar_session_quietly(
         pass
 
 
+def _prepare_local_codex_launch(
+    resolved: str, runtime_id: str, deadline: OarTurnDeadline, oar_client: OarSessionClient,
+) -> None:
+    try:
+        _require_codex_oar_binary(resolved, deadline=deadline, oar_client=oar_client)
+    except TimeoutError as exc:
+        raise BuiltInHostError("codex_cli_timeout", failure_kind="executor_timeout") from exc
+    except (OSError, ValueError) as exc:
+        raise BuiltInHostError("codex_cli_oar_probe_failed", failure_kind="transport_lost") from exc
+    if runtime_id == "codex":
+        from ...workflow_skill_install import prepare_codex_workflow_skills
+
+        prepare_codex_workflow_skills(Path(os.environ.get("CODEX_HOME") or "~/.codex"))
+
+
 def _run_codex_via_oar(
     request: Mapping[str, Any],
     *,
@@ -1247,7 +1266,6 @@ def _run_codex_via_oar(
         write_directory=write_directory,
         executable_path=resolved if runtime_id == "codex" else None,
         runtime_id=runtime_id,
-        captured_decision=capture,
     )
     if scripted_turns is not None:
         open_params["scriptedTurns"] = scripted_turns
@@ -1263,12 +1281,7 @@ def _run_codex_via_oar(
         try:
             with launch_guard():
                 if verify_oar_binary:
-                    try:
-                        _require_codex_oar_binary(resolved, deadline=deadline, oar_client=oar_client)
-                    except TimeoutError as exc:
-                        raise BuiltInHostError("codex_cli_timeout", failure_kind="executor_timeout") from exc
-                    except (OSError, ValueError) as exc:
-                        raise BuiltInHostError("codex_cli_oar_probe_failed", failure_kind="transport_lost") from exc
+                    _prepare_local_codex_launch(resolved, runtime_id, deadline, oar_client)
                 opened = deadline.open(oar_client, open_params, startup_timeout=65.0)
         except OarHostError as exc:
             if exc.failure_kind == "executor_timeout" or exc.code in {

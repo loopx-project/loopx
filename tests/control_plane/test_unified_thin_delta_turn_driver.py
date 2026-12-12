@@ -395,6 +395,8 @@ def test_shared_execution_prompt_rules_single_owner_across_turn_driver_and_heart
     from loopx.control_plane.turn_driver import codex_cli, host_candidate
 
     assert host_candidate.TURN_EXECUTION_BOUNDARY_RULE is canonical_rules.TURN_EXECUTION_BOUNDARY_RULE
+    assert host_candidate.WORKFLOW_SKILLS_ROUTING_RULE is canonical_rules.WORKFLOW_SKILLS_ROUTING_RULE
+    assert codex_cli.WORKFLOW_SKILLS_ROUTING_RULE is canonical_rules.WORKFLOW_SKILLS_ROUTING_RULE
     assert host_candidate.GOAL_ACCEPTANCE_READ_RULE is canonical_rules.GOAL_ACCEPTANCE_READ_RULE
     assert host_candidate.HOST_RESULT_VISION_DELTA_GUIDANCE is canonical_rules.HOST_RESULT_VISION_DELTA_GUIDANCE
     assert (
@@ -415,3 +417,270 @@ def test_shared_execution_prompt_rules_single_owner_across_turn_driver_and_heart
     assert canonical_rules.PROGRESS_OBSERVATION_RULE in structured
     assert canonical_rules.SHARED_PUBLIC_SAFE_EVIDENCE_SHORT_RULE in heartbeat_rules.HOST_LOOP_SAFETY_RULE
     assert canonical_rules.SHARED_GATE_INDEPENDENT_WORK_RULE in heartbeat_rules.HOST_LOOP_SAFETY_RULE
+
+
+def test_turn_mode_allows_loopx_cli_state_autonomy_aligned_with_quota_mode():
+    from loopx.control_plane.quota.execution_prompt_rules import (
+        OUTER_EXECUTOR_EFFECT_BOUNDARY_RULE,
+        outer_executor_effect_boundary_rule,
+    )
+
+    assert "Do not write LoopX state" not in OUTER_EXECUTOR_EFFECT_BOUNDARY_RULE
+    assert "aligned with loopx quota mode" in OUTER_EXECUTOR_EFFECT_BOUNDARY_RULE
+    assert "todo add/update/claim/complete" in OUTER_EXECUTOR_EFFECT_BOUNDARY_RULE
+    assert "the outer Turn executor" in OUTER_EXECUTOR_EFFECT_BOUNDARY_RULE
+    adapter_rule = outer_executor_effect_boundary_rule("the adapter")
+    assert "Do not write LoopX state" not in adapter_rule
+    assert "the adapter" in adapter_rule
+
+
+def test_recheck_observation_allows_model_todo_lifecycle_updates_when_write_authorized():
+    from loopx.capabilities.native_chat.steward_managed_mode import ManagedSessionTurn
+
+    base_source = {
+        "todo_id": "todo_alpha",
+        "role": "agent",
+        "text": "Complete authorized deliverable",
+        "status": "open",
+        "done": False,
+        "updated_at": "2026-12-11T00:00:00Z",
+        "completion_validation_required": False,
+        "completion_validation_sha256": None,
+        "task_repository": None,
+        "plan": {
+            "todo_id": "todo_alpha",
+            "state": "unbound",
+            "source": None,
+            "reason": "no_declaration",
+            "effects": [],
+            "canonical_done": False,
+        },
+    }
+
+    # 1) Write-authorized undeclared turn: model-driven Todo lifecycle transition is permitted.
+    turn = ManagedSessionTurn.__new__(ManagedSessionTurn)
+    turn.validation_basis = dict(base_source)
+    turn.allow_undeclared_progress = True
+    mutated_lifecycle = {
+        **base_source,
+        "status": "done",
+        "done": True,
+        "done_at": "2026-12-11T00:05:00Z",
+        "updated_at": "2026-12-11T00:05:00Z",
+        "notes": "Completed via loopx todo done",
+    }
+    turn._validation_source = lambda request, todo_id, allow_observation=False: dict(mutated_lifecycle)  # type: ignore[method-assign]
+    turn.recheck_observation({"actor": {"goal_id": "g1", "agent_id": "a1", "workspace_path": "."}})
+
+    # 2) Write-authorized undeclared turn: tampering with task text or acceptance plan still fails closed.
+    tampered_text = {**base_source, "text": "Rewritten objective"}
+    turn._validation_source = lambda request, todo_id, allow_observation=False: dict(tampered_text)  # type: ignore[method-assign]
+    with pytest.raises(ValueError, match="the observed original task or its acceptance changed"):
+        turn.recheck_observation({"actor": {"goal_id": "g1", "agent_id": "a1", "workspace_path": "."}})
+
+    tampered_plan = {**base_source, "plan": {**base_source["plan"], "state": "ready"}}
+    turn._validation_source = lambda request, todo_id, allow_observation=False: dict(tampered_plan)  # type: ignore[method-assign]
+    with pytest.raises(ValueError, match="the observed original task or its acceptance changed"):
+        turn.recheck_observation({"actor": {"goal_id": "g1", "agent_id": "a1", "workspace_path": "."}})
+
+    # 3) Read-only observation turn (allow_undeclared_progress=False): any lifecycle change still fails closed.
+    readonly_turn = ManagedSessionTurn.__new__(ManagedSessionTurn)
+    readonly_turn.validation_basis = dict(base_source)
+    readonly_turn.allow_undeclared_progress = False
+    readonly_turn._validation_source = lambda request, todo_id, allow_observation=False: dict(mutated_lifecycle)  # type: ignore[method-assign]
+    with pytest.raises(ValueError, match="the observed original task or its acceptance changed"):
+        readonly_turn.recheck_observation({"actor": {"goal_id": "g1", "agent_id": "a1", "workspace_path": "."}})
+
+
+def test_ensure_turn_codex_workflow_skills_materializes_and_guards_symlinks(tmp_path):
+    from loopx.workflow_skill_install import ensure_turn_codex_workflow_skills
+    from loopx.skill_install_readback import PACKAGED_HOST_SKILL_IDS
+
+    # 1) Missing CODEX_HOME is not created unexpectedly.
+    missing_home = tmp_path / "nonexistent-codex-home"
+    skipped = ensure_turn_codex_workflow_skills(missing_home)
+    assert skipped["status"] == "skipped_missing_home"
+    assert not missing_home.exists()
+
+    # 2) Writable CODEX_HOME gets loopx-project and packaged workflow skills installed, then is idempotent.
+    codex_home = tmp_path / ".codex"
+    codex_home.mkdir()
+    first = ensure_turn_codex_workflow_skills(codex_home)
+    assert first["ok"] is True
+    assert first["status"] == "installed"
+    for skill_id in PACKAGED_HOST_SKILL_IDS:
+        assert (codex_home / "skills" / skill_id / "SKILL.md").is_file()
+
+    second = ensure_turn_codex_workflow_skills(codex_home)
+    assert second["ok"] is True
+    assert second["status"] == "already_loaded"
+
+    # The generated entry routes a managed session to the Kernel. It can go
+    # missing independently of all the packaged workflow directories.
+    entry = codex_home / "skills" / "loopx" / "SKILL.md"
+    original = entry.read_bytes()
+    entry.unlink()
+    (entry.parent / "notes.md").write_text("custom")
+    recovered = ensure_turn_codex_workflow_skills(codex_home)
+    assert recovered["status"] == "installed"
+    assert recovered["missing_skill_ids"] == ["loopx"]
+    assert "loopx" in recovered["installed_skill_ids"]
+    assert entry.read_bytes() == original
+    assert (entry.parent / "notes.md").read_text() == "custom"
+    entry.unlink()
+    entry.mkdir()
+    refused = ensure_turn_codex_workflow_skills(codex_home)
+    assert refused["status"] == "repair_required" and refused["incomplete_skill_ids"] == ["loopx"]
+    assert entry.is_dir()
+
+    # 3) Symlinked skills/ directory is refused without following symlinks.
+    symlink_home = tmp_path / ".codex-symlink"
+    symlink_home.mkdir()
+    external_target = tmp_path / "external-skills"
+    external_target.mkdir()
+    (symlink_home / "skills").symlink_to(external_target)
+    refused = ensure_turn_codex_workflow_skills(symlink_home)
+    assert refused["ok"] is False
+    assert refused["status"] == "skipped_symlink_skills_dir"
+    assert not (external_target / "loopx-project").exists()
+
+
+def test_workflow_repair_is_independent_of_custom_or_blocked_entry(tmp_path):
+    from loopx.workflow_skill_install import ensure_turn_codex_workflow_skills
+
+    entry = tmp_path / "skills" / "loopx" / "SKILL.md"
+    entry.parent.mkdir(parents=True)
+    entry.write_bytes(b"---\nname: loopx\ndescription: custom\n---\n# Custom\n")
+    custom = entry.read_bytes()
+    sibling = tmp_path / "skills" / "loopx-project" / "SKILL.md"
+    assert ensure_turn_codex_workflow_skills(tmp_path)["ok"]
+    assert entry.read_bytes() == custom and sibling.is_file()
+    entry.unlink()
+    entry.mkdir()
+    sibling.unlink()
+    partial = ensure_turn_codex_workflow_skills(tmp_path)
+    assert partial["incomplete_skill_ids"] == ["loopx"]
+    assert entry.is_dir() and sibling.is_file()
+    entry.rmdir()
+    outside = tmp_path / "other"
+    outside.mkdir()
+    (entry.parent / "agents").symlink_to(outside, target_is_directory=True)
+    assert ensure_turn_codex_workflow_skills(tmp_path)["ok"]
+    assert entry.is_file() and not list(outside.iterdir())
+
+
+def test_ensure_turn_codex_workflow_skills_preserves_customized_directories_on_backfill_and_resume(
+    tmp_path,
+):
+    """Backfilling one missing packaged skill must preserve existing customized skills byte-for-byte."""
+    import shutil
+
+    from loopx.workflow_skill_install import ensure_turn_codex_workflow_skills
+    from loopx.skill_install_readback import PACKAGED_HOST_SKILL_IDS
+    from loopx.workflow_skill_install import workflow_skill_install
+
+    codex_home = tmp_path / ".codex-mixed"
+    codex_home.mkdir()
+    assert ensure_turn_codex_workflow_skills(codex_home)["ok"] is True
+
+    # Customize an existing packaged skill and add a companion file, plus a custom user skill.
+    custom_skill_dir = codex_home / "skills" / "loopx-project"
+    custom_skill_bytes = b"---\nname: loopx-project\ndescription: custom override\n---\n# Custom\n"
+    companion_bytes = b"owner companion notes\n"
+    (custom_skill_dir / "SKILL.md").write_bytes(custom_skill_bytes)
+    (custom_skill_dir / "companion.md").write_bytes(companion_bytes)
+    extra_user_skill = codex_home / "skills" / "my-private-skill" / "SKILL.md"
+    extra_user_skill.parent.mkdir(parents=True)
+    extra_user_skill.write_bytes(b"# My skill\n")
+
+    # Remove one packaged skill to trigger automatic backfill on Turn start.
+    missing_id = next(sid for sid in PACKAGED_HOST_SKILL_IDS if sid != "loopx-project")
+    shutil.rmtree(codex_home / "skills" / missing_id)
+    assert not (codex_home / "skills" / missing_id).exists()
+
+    # Automatic backfill (start) and subsequent idempotent call (resume) add only the missing skill.
+    start_res = ensure_turn_codex_workflow_skills(codex_home)
+    assert start_res["ok"] is True
+    assert start_res["status"] == "installed"
+    assert (codex_home / "skills" / missing_id / "SKILL.md").is_file()
+    assert (custom_skill_dir / "SKILL.md").read_bytes() == custom_skill_bytes
+    assert (custom_skill_dir / "companion.md").read_bytes() == companion_bytes
+    assert extra_user_skill.read_bytes() == b"# My skill\n"
+
+    resume_res = ensure_turn_codex_workflow_skills(codex_home)
+    assert resume_res["ok"] is True
+    assert resume_res["status"] == "already_loaded"
+    assert (custom_skill_dir / "SKILL.md").read_bytes() == custom_skill_bytes
+    assert (custom_skill_dir / "companion.md").read_bytes() == companion_bytes
+
+    # Explicit installer upgrade (preserve_existing=False) retains full replacement semantics.
+    explicit = workflow_skill_install(skills_dir=codex_home / "skills", execute=True)
+    assert explicit["ok"] is True
+    assert (custom_skill_dir / "SKILL.md").read_bytes() != custom_skill_bytes
+    assert not (custom_skill_dir / "companion.md").exists()
+
+
+def test_ensure_turn_codex_workflow_skills_repairs_half_installed_dir_and_surfaces_unsafe_incomplete(
+    tmp_path,
+):
+    """An existing regular skill dir missing SKILL.md is safely backfilled while companion files survive."""
+    from loopx.workflow_skill_install import ensure_turn_codex_workflow_skills
+    from loopx.skill_install_readback import PACKAGED_HOST_SKILL_IDS
+
+    codex_home = tmp_path / ".codex-partial"
+    codex_home.mkdir()
+    assert ensure_turn_codex_workflow_skills(codex_home)["ok"] is True
+
+    # Simulate a half-installed directory: directory + companion file exist, SKILL.md is missing.
+    partial_id = next(sid for sid in PACKAGED_HOST_SKILL_IDS if sid != "loopx-project")
+    partial_dir = codex_home / "skills" / partial_id
+    (partial_dir / "SKILL.md").unlink()
+    companion_bytes = b"keep this local companion file\n"
+    (partial_dir / "companion.md").write_bytes(companion_bytes)
+    assert partial_dir.is_dir() and not (partial_dir / "SKILL.md").exists()
+
+    repaired = ensure_turn_codex_workflow_skills(codex_home)
+    assert repaired["ok"] is True, repaired
+    assert repaired["status"] == "installed"
+    assert (partial_dir / "SKILL.md").is_file()
+    assert (partial_dir / "companion.md").read_bytes() == companion_bytes
+
+    resumed = ensure_turn_codex_workflow_skills(codex_home)
+    assert resumed["ok"] is True
+    assert resumed["status"] == "already_loaded"
+    assert (partial_dir / "companion.md").read_bytes() == companion_bytes
+
+    # Unsafe half-installed directory (SKILL.md is a directory) must fail visibly without overwriting it.
+    (partial_dir / "SKILL.md").unlink()
+    (partial_dir / "SKILL.md").mkdir()
+    unsafe = ensure_turn_codex_workflow_skills(codex_home)
+    assert unsafe["ok"] is False
+    assert unsafe["status"] == "repair_required"
+    assert partial_id in unsafe["incomplete_skill_ids"]
+    assert (partial_dir / "SKILL.md").is_dir()
+
+
+def test_turn_render_prompt_includes_workflow_skills_and_inline_autonomy():
+    from loopx.control_plane.quota.execution_prompt_rules import (
+        OUTER_EXECUTOR_EFFECT_BOUNDARY_RULE,
+        WORKFLOW_SKILLS_ROUTING_RULE,
+    )
+    from loopx.control_plane.turn_driver.host_candidate import render_prompt
+
+    authority = {
+        "primary_action": "Execute admitted work",
+        "_model_input": {
+            "task_context": {"primary_action": "Execute admitted work"},
+            "detail_ref": {},
+        },
+    }
+    rendered = render_prompt(
+        authority,
+        inline_provenance_note=True,
+    )
+    assert WORKFLOW_SKILLS_ROUTING_RULE in rendered
+    assert OUTER_EXECUTOR_EFFECT_BOUNDARY_RULE in rendered
+    assert "Do not write LoopX state" not in rendered
+    assert "Loaded LoopX workflow skills" not in rendered
+    assert "`loopx-project`" in rendered
+    assert rendered.count(OUTER_EXECUTOR_EFFECT_BOUNDARY_RULE) == 1
