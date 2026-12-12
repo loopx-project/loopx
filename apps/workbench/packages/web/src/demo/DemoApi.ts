@@ -1,5 +1,6 @@
 import type { ExtensionManifest, ExtensionState, Permission } from '@calli/extension-api';
 import { Api, ApiError, type FolderListing, type MachineUsageReport, type SearchHit, type TextFile, type Thread, type ThreadOutputs, type UsagePoint, type UsageTokens, type VideoRef } from '../api';
+import { bind, type A2UIComponent, type A2UISurfaceSpec, type GoalSurfaceDataModel, type GoalSurfaceDocument, type GoalSurfaceEnvelope, type GoalSurfaceStage } from '../a2ui/goal-surface';
 import { BUILTIN_MANIFESTS } from '../extensions/catalog';
 import type { DemoData } from './data';
 import { t } from '../i18n';
@@ -41,6 +42,8 @@ export class DemoApi extends Api {
   protected override async send<T>(method: string, url: string, body?: unknown, _opts: { keepalive?: boolean } = {}): Promise<T> {
     const extensions = this.extensionAnswer(method, url, body);
     if (extensions !== undefined) return structuredClone(extensions) as T;
+    const surfaces = this.goalSurfaceAnswer(method, url);
+    if (surfaces !== undefined) return structuredClone(surfaces) as T;
     const data = await this.workspace();
     const answer = route(data, method, url, body);
     if (answer === undefined) throw new DemoError(method !== 'GET');
@@ -86,6 +89,33 @@ export class DemoApi extends Api {
     if (method === 'DELETE' && !parts[2]) {
       this.installed.delete(m.id);
       return null;
+    }
+    return undefined;
+  }
+
+  /**
+   * The made-up workspace's Goal surfaces and Stitch Loops. Reads come from the fixtures; a write
+   * is left for `send` to refuse, like every other change, because a real loop would run probes
+   * and spend quota. A Goal the fixtures have no surface for answers 404, as a hub without one does.
+   */
+  private goalSurfaceAnswer(method: string, url: string): unknown {
+    if (method !== 'GET') return undefined;
+    const { pathname, searchParams: q } = new URL(url, 'http://demo');
+    const parts = pathname.split('/').filter(Boolean).slice(1); // without the leading "api"
+    if (parts[0] !== 'loopx') return undefined;
+    if (parts[1] === 'goal-surfaces' && parts.length === 3) {
+      const document = demoGoalSurface(decodeURIComponent(parts[2]), q.get('stage'));
+      if (!document) throw new ApiError(t('demo.notInDemo'), {}, 404);
+      return document;
+    }
+    if (parts[1] === 'stitch-loops' && parts.length <= 3) {
+      const loops = demoStitchLoops();
+      if (parts.length === 3) {
+        const loop = loops.find((item) => item.id === decodeURIComponent(parts[2]));
+        if (!loop) throw new ApiError(t('demo.notInDemo'), {}, 404);
+        return { ok: true, loop, activeCycle: loop.cycle, history: [loop.cycle], memory: loop.memory };
+      }
+      return { ok: true, loops: loops.filter((loop) => !q.get('goalId') || loop.goalId === q.get('goalId')) };
     }
     return undefined;
   }
@@ -354,4 +384,324 @@ function search(data: DemoData, query: string): SearchHit[] {
     }
   }
   return hits;
+}
+
+// ---------------------------------------------------------------------------------------
+// Goal surfaces and Stitch Loops of the made-up workspace.
+//
+// Four Goals, each showing a different state the surface can be in: one with a saved surface for
+// every stage, a research Goal built from hypotheses and a comparison table, one whose telemetry
+// is down, and one whose saved surface the catalog refuses. Every number and name is invented.
+// ---------------------------------------------------------------------------------------
+
+const OBSERVED_AT = '2026-12-09T10:40:00Z';
+
+/**
+ * A saved layout: the given components as a tree under one root. A component another one already
+ * places is left where it is, so every component sits in the tree exactly once.
+ */
+function surface(goalId: string, stage: GoalSurfaceStage, components: A2UIComponent[]): A2UISurfaceSpec {
+  const placed = new Set(components.flatMap((component) => ('children' in component ? component.children ?? [] : [])));
+  return {
+    version: 'a2ui/0.9', surfaceId: `demo-${goalId}-${stage}`, catalogId: 'loopx-workbench-v0', rootId: 'root',
+    components: [{ id: 'root', type: 'Stack', children: components.filter((component) => !placed.has(component.id)).map((component) => component.id) }, ...components],
+  };
+}
+
+const metricCard = (id: string, pointer: '/metric' | '/secondaryMetric', reading: 'current' | 'after'): A2UIComponent => ({
+  id, type: 'MetricCard',
+  label: bind(`${pointer}/label`), value: bind(`${pointer}/${reading}`), unit: bind(`${pointer}/unit`), target: bind(`${pointer}/target`),
+  direction: bind(`${pointer}/direction`),
+  delta: bind(`${pointer}/${reading === 'current' ? 'delta' : 'afterDelta'}`), freshness: bind(`${pointer}/freshness`),
+  sparkline: bind(`${pointer}/${reading === 'current' ? 'history' : 'watchHistory'}`), observedAt: bind(`${pointer}/observedAt`),
+  note: bind(`${pointer}/reason`),
+});
+const trendChart = (id: string, history: 'history' | 'watchHistory'): A2UIComponent => ({
+  id, type: 'TrendChart', points: bind(`/metric/${history}`), target: bind('/metric/target'), unit: bind('/metric/unit'),
+  direction: bind('/metric/direction'), freshness: bind('/metric/freshness'), note: bind('/metric/reason'),
+});
+
+const checkoutModel = (stage: GoalSurfaceStage): GoalSurfaceDataModel => ({
+  goal: {
+    id: 'demo-checkout', title: 'Recover mobile checkout conversion', stage, kind: 'Product Loop',
+    sinceDelta: 'Two high-confidence findings in the last 24 hours. One direction is waiting for a decision.',
+  },
+  metric: {
+    label: 'Checkout conversion', current: 3.42, after: 4.16, unit: '%', target: 4.2, direction: 'higher_is_better',
+    delta: '-0.38pp in 7 days', afterDelta: '+0.74pp since start', freshness: 'fresh',
+    history: [3.85, 3.79, 3.71, 3.62, 3.55, 3.48, 3.42], watchHistory: [3.85, 3.62, 3.42, 3.91, 4.08, 4.16], observedAt: OBSERVED_AT,
+  },
+  secondaryMetric: {
+    label: 'Address step bounce rate', current: 18.4, unit: '%', target: 10, direction: 'lower_is_better',
+    delta: '+4.9pp in 7 days', freshness: 'fresh', history: [13.5, 13.8, 14.2, 15.6, 16.9, 18.4], observedAt: OBSERVED_AT,
+  },
+  evidence: [
+    {
+      id: 'ev-1', source: 'probe:funnel', severity: 'high', observedAt: OBSERVED_AT,
+      title: 'Mobile checkout step 2 bounces 18.4% of sessions',
+      detail: '12,480 sessions. The pay button stays disabled while address lookup takes longer than 800ms.',
+    },
+    {
+      id: 'ev-2', source: 'probe:errors', severity: 'medium', observedAt: OBSERVED_AT,
+      title: 'PlacesAutocompleteTimeout 412 times in 24 hours',
+      detail: 'Concentrated on throttled mobile networks, where the timeout blocks the form submit state.',
+    },
+  ],
+  selectedSolutionId: 'sol-a',
+  solutions: [
+    {
+      id: 'sol-a', title: 'Non-blocking address lookup with an 800ms fallback to manual entry',
+      summary: 'Keeps the pay button enabled and fills the postcode in the background.',
+      risk: 'low', scope: '3 files, about 85 lines', recommended: true,
+      tradeoffs: ['Low rollback risk: the change is contained', 'Leaves the payment gateway alone, so the effect is attributable within a day'],
+    },
+    {
+      id: 'sol-b', title: 'Express wallet checkout on a single page',
+      summary: 'Returning customers skip the address form and pay in one step.',
+      risk: 'medium', scope: '9 files, about 340 lines',
+      tradeoffs: ['Higher ceiling, about +1.1pp', 'Needs a full payment regression pass'],
+    },
+    {
+      id: 'sol-c', title: 'Split slow-request telemetry by region only',
+      summary: 'Narrows down where the timeouts come from before changing the flow.',
+      risk: 'low', scope: '2 files, about 30 lines',
+      tradeoffs: ['No product risk', 'Does not move conversion this cycle'],
+    },
+  ],
+  visual: {
+    beforeTitle: 'Current', beforeTag: 'Blocked for 2.4s', beforeTone: 'danger',
+    beforeRows: [['Shipping address', 'Looking up'], ['Postcode', 'Waiting'], ['Pay button', 'Disabled']],
+    beforeCta: 'Pay now (waiting for validation)',
+    afterTitle: 'With the fallback', afterTag: 'Ready at once', afterTone: 'positive',
+    afterRows: [['Shipping address', 'Manual entry ready'], ['Postcode', '100080'], ['Pay button', 'Enabled']],
+    afterCta: 'Pay now',
+  },
+  pr: {
+    number: 419, url: 'https://example.com/storefront/pull/419', branch: 'loop/checkout/nonblocking-address',
+    stats: '3 files, +74 / -19', testReport: '22 of 22 passed; the mobile checkout regression ran with 0 timeouts', testStatus: 'passed',
+    lines: [
+      { t: 'hunk', s: '@@ -68,7 +68,9 @@ export function CheckoutAddressStep() {' },
+      { t: 'ctx', s: '  const autocomplete = useAddressAutocomplete(query);' },
+      { t: 'del', s: '- const blocked = autocomplete.loading || !autocomplete.verified;' },
+      { t: 'add', s: '+ const { timedOut } = useAddressAutocomplete(query, { timeoutMs: 800 });' },
+      { t: 'add', s: '+ const canSubmit = hasRequiredAddressFields(form);' },
+      { t: 'del', s: '- return <PayButton disabled={blocked} />;' },
+      { t: 'add', s: '+ return <PayButton disabled={!canSubmit} fallback={timedOut} />;' },
+    ],
+  },
+  checklist: [
+    { id: 'c1', text: 'The weak-network regression covers the 800ms fallback', owner: 'Sandbox', done: true },
+    { id: 'c2', text: 'The pull request description carries no local paths', owner: 'Publish check', done: true },
+    { id: 'c3', text: 'Review the diff and merge', owner: 'You', done: false },
+  ],
+  memory: [
+    { id: 'mem-1', verdict: 'improved', createdAt: '2026-12-08T09:00:00Z', text: 'Non-blocking address lookup (pull request 419): mobile checkout conversion 3.42% to 4.16%, bounce rate down 7.8pp.' },
+    { id: 'mem-2', verdict: 'neutral', createdAt: '2026-11-28T09:00:00Z', text: 'Larger coupon contrast (pull request 389): conversion moved 0.04pp, inside the noise.' },
+    { id: 'mem-3', verdict: 'inconclusive', createdAt: null, text: 'Express wallet on the first screen: the probe window ended before enough sessions had arrived.' },
+  ],
+  loop: { id: 'loop-checkout', template: 'custom', autonomyMode: 'propose', state: 'watching', cycleId: 'cycle-7', cycleStage: 'settled' },
+});
+
+const checkoutSurfaces: Record<GoalSurfaceStage, A2UISurfaceSpec> = {
+  explore: surface('demo-checkout', 'explore', [
+    { id: 'banner', type: 'StatusBanner', tone: 'warn', title: 'Locating what pulled checkout conversion down', subtitle: bind('/goal/sinceDelta') },
+    { id: 'kpis', type: 'Grid', columns: 2, children: ['metric', 'secondary'] },
+    metricCard('metric', '/metric', 'current'),
+    metricCard('secondary', '/secondaryMetric', 'current'),
+    trendChart('trend', 'history'),
+    { id: 'evidence', type: 'EvidenceList', items: bind('/evidence') },
+    { id: 'actions', type: 'ActionBar', actions: [{ actionId: 'advance_stage', style: 'primary' }, { actionId: 'run_probe' }] },
+  ]),
+  decide: surface('demo-checkout', 'decide', [
+    { id: 'banner', type: 'StatusBanner', tone: 'warn', title: 'Pick the direction; the build starts in a sandbox afterwards' },
+    { id: 'kpis', type: 'Grid', columns: 2, children: ['metric', 'secondary'] },
+    metricCard('metric', '/metric', 'current'),
+    metricCard('secondary', '/secondaryMetric', 'current'),
+    { id: 'visual', type: 'VisualBeforeAfter', data: bind('/visual') },
+    { id: 'solutions', type: 'SolutionCompare', items: bind('/solutions'), selectedId: bind('/selectedSolutionId') },
+    { id: 'earlier', type: 'Section', title: 'Lessons from earlier cycles', open: false, children: ['memory'] },
+    { id: 'memory', type: 'MemoryList', items: bind('/memory') },
+  ]),
+  review: surface('demo-checkout', 'review', [
+    { id: 'banner', type: 'StatusBanner', tone: 'info', title: 'Pull request 419 passed the sandbox checks and waits for your review', subtitle: 'Unit tests and the mobile checkout regression are green. Nothing merges without you.' },
+    { id: 'diff', type: 'DiffPreview', pr: bind('/pr') },
+    { id: 'checklist', type: 'Checklist', items: bind('/checklist') },
+    { id: 'actions', type: 'ActionBar', actions: [{ actionId: 'advance_stage', style: 'primary' }] },
+  ]),
+  watch: surface('demo-checkout', 'watch', [
+    { id: 'banner', type: 'StatusBanner', tone: 'positive', title: 'Near the target: the page has settled into a quiet watch', subtitle: 'The last cycle measured +0.74pp. A drop below 3.90% wakes a new cycle.' },
+    metricCard('metric', '/metric', 'after'),
+    trendChart('trend', 'watchHistory'),
+    { id: 'memory', type: 'MemoryList', items: bind('/memory') },
+    { id: 'actions', type: 'ActionBar', actions: [{ actionId: 'refresh_reflect' }, { actionId: 'pause_loop' }] },
+  ]),
+};
+
+const researchModel: GoalSurfaceDataModel = {
+  goal: { id: 'demo-research', title: 'Replanning on evidence stalls versus a fixed cadence', stage: 'explore', kind: 'Research', sinceDelta: 'The 48-case run finished; 32 A/B pairs are complete.' },
+  metric: {
+    label: 'Long-horizon pass rate', current: 64.2, after: 75.6, unit: '%', target: 75, direction: 'higher_is_better',
+    delta: 'Baseline 64.2%', afterDelta: '+11.4pp at 28% fewer control-plane tokens', freshness: 'fresh',
+    history: [61, 62.5, 64.2, 69.8, 75.6], watchHistory: [61, 64.2, 69.8, 75.6], observedAt: OBSERVED_AT,
+  },
+  hypotheses: [
+    { id: 'H1', status: 'supported', title: 'H1: Replan only when evidence stalls, not every turn', note: 'Replanning on a fixed cadence cost 34% more control-plane tokens and abandoned workable paths early.' },
+    { id: 'H2', status: 'testing', title: 'H2: Compressed counter-examples from memory halve repeated mistakes', note: 'A/B run in progress on the 48-case set; 32 of 48 pairs are complete.' },
+    { id: 'H3', status: 'refuted', title: 'H3: A 12-field status form each turn improves consistency', note: 'Refuted: the form added context weight and the pass rate fell 3.1pp.' },
+  ],
+  table: {
+    headers: ['Arm', 'Pass rate', 'Control-plane tokens', 'Mean turns', 'Outcome'],
+    rows: [
+      { cells: ['Baseline, no replanning', '64.2%', '12.4k', '14.2', 'Baseline'] },
+      { cells: ['Fixed cadence, every 3 turns', '66.8%', '19.1k (+54%)', '16.8', 'Too costly'] },
+      { cells: ['Evidence stall + memory', '75.6% (+11.4pp)', '8.9k (-28%)', '11.4', 'Clear winner'], hl: true },
+      { cells: ['Verbose 12-field form', '61.1% (-3.1pp)', '24.6k (+98%)', '17.5', 'Dropped'] },
+    ],
+  },
+  selectedSolutionId: 'res-a',
+  solutions: [
+    { id: 'res-a', title: 'Converge on the evidence-stall arm and run the final check on the holdout set', summary: 'Freeze the hyper-parameters and verify on cases that were never tuned on.', risk: 'low', scope: '48 holdout cases', recommended: true, tradeoffs: ['The shortest path to a credible result', 'Stays inside the remaining budget'] },
+    { id: 'res-b', title: 'Add an ablation over how many memory examples are injected (K = 2, 5, 10)', summary: 'Finds the smallest number of counter-examples that still helps.', risk: 'low', scope: 'One more evaluation round', tradeoffs: ['A firmer conclusion', 'About two more hours of evaluation'] },
+  ],
+  checklist: [
+    { id: 'r1', text: 'Every arm ran on the same base commit and budget window', owner: 'Benchmark runner', done: true },
+    { id: 'r2', text: 'Negative results (H3) and unknown costs are kept as recorded', owner: 'Audit', done: true },
+    { id: 'r3', text: 'The holdout set never entered the tuning prompts', owner: 'You', done: true },
+  ],
+  memory: [
+    { id: 'rm-1', verdict: 'improved', createdAt: '2026-12-07T09:00:00Z', text: 'Replanning on evidence stalls with memory counter-examples: +11.4pp pass rate at 28% fewer control-plane tokens.' },
+    { id: 'rm-2', verdict: 'regressed', createdAt: '2026-12-02T09:00:00Z', text: 'H3: a mandatory long status form each turn adds context weight and lowers the pass rate. Keep state compact.' },
+  ],
+  loop: null,
+};
+
+const researchSurfaces: Record<GoalSurfaceStage, A2UISurfaceSpec> = {
+  explore: surface('demo-research', 'explore', [
+    { id: 'banner', type: 'StatusBanner', tone: 'info', title: 'A research Goal: the page follows the hypotheses', subtitle: bind('/goal/sinceDelta') },
+    { id: 'hypotheses', type: 'HypothesisTree', items: bind('/hypotheses') },
+    { id: 'actions', type: 'ActionBar', actions: [{ actionId: 'advance_stage', style: 'primary' }] },
+  ]),
+  decide: surface('demo-research', 'decide', [
+    { id: 'table', type: 'DataTable', title: 'Four arms, one base commit', table: bind('/table') },
+    { id: 'solutions', type: 'SolutionCompare', items: bind('/solutions'), selectedId: bind('/selectedSolutionId') },
+    { id: 'appendix', type: 'Section', title: 'Hypotheses as written', open: false, children: ['hypotheses'] },
+    { id: 'hypotheses', type: 'HypothesisTree', items: bind('/hypotheses') },
+  ]),
+  review: surface('demo-research', 'review', [
+    { id: 'metric', type: 'MetricCard', label: bind('/metric/label'), value: bind('/metric/after'), unit: bind('/metric/unit'), target: bind('/metric/target'), delta: bind('/metric/afterDelta'), freshness: bind('/metric/freshness') },
+    { id: 'table', type: 'DataTable', title: 'Final comparison', table: bind('/table') },
+    { id: 'checklist', type: 'Checklist', items: bind('/checklist') },
+    { id: 'actions', type: 'ActionBar', actions: [{ actionId: 'advance_stage', style: 'primary' }] },
+  ]),
+  watch: surface('demo-research', 'watch', [
+    { id: 'banner', type: 'StatusBanner', tone: 'positive', title: 'Conclusions accepted and archived, including what did not work' },
+    { id: 'memory', type: 'MemoryList', items: bind('/memory') },
+    { id: 'archive', type: 'Section', title: 'Full experiment matrix', open: false, children: ['table'] },
+    { id: 'table', type: 'DataTable', title: 'Baseline', table: bind('/table') },
+  ]),
+};
+
+/** Telemetry is down: the last two windows produced nothing, and the secondary source is stale. */
+const outageDocument: GoalSurfaceDocument = {
+  goalId: 'demo-outage',
+  stage: 'watch',
+  source: 'agent_override',
+  updatedAt: OBSERVED_AT,
+  surface: surface('demo-outage', 'watch', [
+    { id: 'banner', type: 'StatusBanner', tone: 'danger', title: 'Telemetry is down: the readings below are the last ones measured', subtitle: bind('/metric/reason') },
+    { id: 'kpis', type: 'Grid', columns: 2, children: ['metric', 'secondary'] },
+    metricCard('metric', '/metric', 'current'),
+    metricCard('secondary', '/secondaryMetric', 'current'),
+    trendChart('trend', 'history'),
+  ]),
+  dataModel: {
+    goal: { id: 'demo-outage', title: 'Keep the image CDN error rate under 0.2%', stage: 'watch', kind: 'Product Loop' },
+    metric: {
+      label: 'Image error rate', current: null, unit: '%', target: 0.2, direction: 'lower_is_better', delta: null,
+      freshness: 'unavailable', history: [0.31, 0.27, 0.24, 0.21, null, null], observedAt: null,
+      reason: 'The metrics probe could not reach its source for the last two windows.',
+    },
+    secondaryMetric: {
+      label: 'Cache hit ratio', current: 94.1, unit: '%', target: 95, direction: 'higher_is_better', delta: '-0.6pp',
+      freshness: 'stale', history: [95.2, 95, 94.7, 94.4, 94.1], observedAt: '2026-12-08T03:40:00Z',
+      reason: 'The last reading is 31 hours old.',
+    },
+    loop: { id: 'loop-cdn', template: 'latency', autonomyMode: 'observe', state: 'degraded', cycleId: null, cycleStage: 'observing' },
+  },
+};
+
+/** A saved surface the catalog must refuse: it asks for a component that is not in it. */
+const brokenDocument = {
+  goalId: 'demo-broken',
+  stage: 'explore',
+  source: 'agent_override',
+  updatedAt: OBSERVED_AT,
+  surface: {
+    ...surface('demo-broken', 'explore', [{ id: 'banner', type: 'StatusBanner', tone: 'info', title: 'A saved surface that cannot be drawn' }]),
+    components: [
+      { id: 'root', type: 'Stack', children: ['banner', 'frame'] },
+      { id: 'banner', type: 'StatusBanner', tone: 'info', title: 'A saved surface that cannot be drawn' },
+      { id: 'frame', type: 'Iframe', src: 'https://example.com/x' },
+    ],
+  },
+  dataModel: { goal: { id: 'demo-broken', title: 'A Goal whose saved surface is refused', stage: 'explore' } },
+} as unknown as GoalSurfaceDocument;
+
+/**
+ * The daemon refused the layout saved for this Goal and sent one it made, with its reason. What it
+ * sends for a Goal that has no loop is the sparsest there is: one metric, and no reading for it.
+ */
+const refusedDocument = {
+  goalId: 'demo-refused',
+  stage: 'explore',
+  source: 'synthesized',
+  validationError: 'Stored surface override was rejected: Component "frame" uses a disallowed type: Iframe',
+  dataModel: {
+    goal: { id: 'demo-refused', title: 'A Goal whose saved layout the daemon refused', sinceDelta: 'No observations yet', stage: 'explore', kind: 'goal' },
+    metric: { label: 'Outcome metric', current: null, unit: '', target: null, direction: 'higher_is_better', delta: 'No telemetry connected', freshness: 'unavailable', history: [] },
+    evidence: [], selectedSolutionId: null, solutions: [], checklist: [], hypotheses: [], memory: [], loop: null,
+  },
+  surface: surface('demo-refused', 'explore', [
+    { id: 'banner', type: 'StatusBanner', tone: 'warn', title: 'Grounded observations and open hypotheses', subtitle: bind('/goal/sinceDelta') },
+    { id: 'kpis', type: 'Grid', columns: 1, children: ['m1'] },
+    {
+      id: 'm1', type: 'MetricCard', label: bind('/metric/label'), value: bind('/metric/current'), unit: bind('/metric/unit'),
+      target: bind('/metric/target'), delta: bind('/metric/delta'), freshness: bind('/metric/freshness'), sparkline: bind('/metric/history'),
+    },
+  ]),
+} as unknown as GoalSurfaceDocument;
+
+/** The daemon's answer for a Goal: the layout, the data it binds to, and what it says about the layout. */
+const envelope = (document: GoalSurfaceDocument): GoalSurfaceEnvelope => ({ ok: true, ...document, loop: null, activeCycle: null });
+
+/** What the daemon answers for a Goal: the surface saved for `stage`, or for the stage the Goal is in. */
+function demoGoalSurface(goalId: string, stage: string | null): GoalSurfaceEnvelope | undefined {
+  const stored = (surfaces: Record<GoalSurfaceStage, A2UISurfaceSpec>, model: (at: GoalSurfaceStage) => GoalSurfaceDataModel, current: GoalSurfaceStage): GoalSurfaceEnvelope => {
+    const asked = stage as GoalSurfaceStage | null;
+    const at = asked && Object.hasOwn(surfaces, asked) ? asked : current;
+    return envelope({ goalId, stage: at, surface: surfaces[at], dataModel: model(at), source: 'agent_override', updatedAt: OBSERVED_AT });
+  };
+  if (goalId === 'demo-checkout') return stored(checkoutSurfaces, checkoutModel, 'decide');
+  if (goalId === 'demo-research') return stored(researchSurfaces, () => researchModel, 'explore');
+  if (goalId === 'demo-outage') return envelope(structuredClone(outageDocument));
+  if (goalId === 'demo-broken') return envelope(structuredClone(brokenDocument));
+  if (goalId === 'demo-refused') return envelope(structuredClone(refusedDocument));
+  return undefined;
+}
+
+/** The loops of the made-up workspace, as the daemon keeps them: one, watching the checkout Goal. */
+function demoStitchLoops() {
+  const model = checkoutModel('watch');
+  const cycle = {
+    id: 'cycle-7', goalId: 'demo-checkout', stage: 'settled', createdAt: '2026-12-01T09:00:00Z', updatedAt: OBSERVED_AT,
+    suggestion: { title: '', hypothesis: '', expectedImpact: '', findings: [], sources: [] },
+    evidence: model.evidence ?? [], solutions: model.solutions ?? [], selectedSolutionId: model.selectedSolutionId ?? null,
+    visual: model.visual ?? null, table: model.table ?? null,
+  };
+  const loop = {
+    id: 'loop-checkout', goalId: 'demo-checkout', goalTitle: 'Recover mobile checkout conversion', name: 'Checkout conversion guard',
+    template: 'custom', repoPath: '', autonomyMode: 'propose', cadenceMinutes: 360, paused: false, state: 'watching', health: 'watching',
+    cycle, cycleHistory: [], memory: [], createdAt: '2026-11-20T09:00:00Z', updatedAt: OBSERVED_AT, lastProbedAt: OBSERVED_AT,
+  };
+  return [loop];
 }

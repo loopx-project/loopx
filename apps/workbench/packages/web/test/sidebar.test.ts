@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import type { ExternalSession, Section, Thread } from '../src/api.js';
-import { boardStage, buildActivity, buildMerged, buildSidebar, buildWorkspaceChips, clampSidebarWidth, compareBranches, externalThreadRow, forkGroupsByRoot, isHotFork, isLoopxRow, isSecondaryWorkspace, layoutWorkspaceStrip, locateThreadInSidebar, markTerms, ownRows, navOverflow, defaultSidebarWidth, partitionSidebarStatusGroups, resolveSidebarTabKind, savedKindFilter, savedSidebarWidth, searchTerms, SIDEBAR_MAX_WIDTH, SIDEBAR_MIN_WIDTH, sidebarAttentionCount, sliceParallelBranches, snoozeTimeLabel, taggedAgents, teamMembersByRoot, threadAttention, threadSidebarKind, visibleWorkspaceChips, withExternalSessions, type HostSource, type WorkspaceChip } from '../src/sidebar.js';
+import { boardStage, buildActivity, buildMerged, buildSidebar, buildWorkspaceChips, clampSidebarWidth, compareBranches, externalThreadRow, forkGroupsByRoot, initialDraftMain, isHotFork, isLoopxRow, isSecondaryWorkspace, layoutWorkspaceStrip, locateThreadInSidebar, markTerms, ownRows, navOverflow, defaultSidebarWidth, partitionSidebarStatusGroups, resolveSidebarTabKind, savedKindFilter, savedSidebarWidth, searchTerms, SIDEBAR_MAX_WIDTH, SIDEBAR_MIN_WIDTH, sidebarAttentionCount, sliceParallelBranches, snoozeTimeLabel, taggedAgents, teamMembersByRoot, threadAttention, threadSidebarKind, visibleWorkspaceChips, withExternalSessions, type HostSource, type WorkspaceChip } from '../src/sidebar.js';
 import { folderName } from '../src/paths.js';
 import { threadMark } from '../src/notices.js';
 
@@ -361,12 +361,22 @@ test('the LoopX filter keeps threads and not-yet-imported sessions that belong t
   assert.equal(threadSidebarKind('t2-member', [goalThread, plainThread], { members: new Map([['t2', [plainMember]]]) }), 'ordinary');
   assert.equal(threadSidebarKind('t1-child', [goalThread, plainThread], { dispatchedChildren: new Map([['t1', [goalChild]]]) }), 'main');
   assert.equal(threadSidebarKind('missing', [goalThread, plainThread]), null);
-  assert.equal(resolveSidebarTabKind({ stored: null, selectedKind: null, rows: [goalThread, plainThread] }), 'ordinary');
+  assert.equal(resolveSidebarTabKind({ stored: null, selectedKind: null, rows: [goalThread, plainThread] }), 'main');
+  assert.equal(resolveSidebarTabKind({ stored: null, selectedKind: null, rows: [plainThread] }), 'main');
   assert.equal(resolveSidebarTabKind({ stored: null, selectedKind: null, rows: [goalThread] }), 'main');
   assert.equal(resolveSidebarTabKind({ stored: null, selectedKind: 'main', rows: [goalThread, plainThread] }), 'main');
+  assert.equal(resolveSidebarTabKind({ stored: null, selectedKind: 'ordinary', rows: [goalThread, plainThread] }), 'ordinary');
   assert.equal(resolveSidebarTabKind({ stored: null, mainDraftActive: true, selectedKind: null, rows: [plainThread] }), 'main');
   assert.equal(resolveSidebarTabKind({ stored: 'ordinary', selectedKind: 'main', rows: [goalThread] }), 'ordinary');
-  assert.equal(resolveSidebarTabKind({ stored: null, selectedKind: null, rows: [] }), 'ordinary');
+  assert.equal(resolveSidebarTabKind({ stored: 'main', selectedKind: 'ordinary', rows: [plainThread] }), 'main');
+  assert.equal(resolveSidebarTabKind({ stored: null, selectedKind: null, rows: [] }), 'main');
+  assert.equal(initialDraftMain({ demo: false, showcase: false, hasStartThreadOrDraft: false, hash: '', storedKind: null }), true);
+  assert.equal(initialDraftMain({ demo: false, showcase: false, hasStartThreadOrDraft: false, hash: '', storedKind: 'main' }), true);
+  assert.equal(initialDraftMain({ demo: false, showcase: false, hasStartThreadOrDraft: false, hash: '', storedKind: 'ordinary' }), false);
+  assert.equal(initialDraftMain({ demo: false, showcase: false, hasStartThreadOrDraft: false, hash: '#/thread/t2', storedKind: null }), false);
+  assert.equal(initialDraftMain({ demo: false, showcase: false, hasStartThreadOrDraft: true, hash: '', storedKind: null }), false);
+  assert.equal(initialDraftMain({ demo: true, showcase: false, hasStartThreadOrDraft: false, hash: '', storedKind: null }), false);
+  assert.equal(initialDraftMain({ demo: false, showcase: true, hasStartThreadOrDraft: false, hash: '', storedKind: null }), false);
 });
 
 test('a collaboration keeps only its active lead as a top-level row; retired leads and members stay out', () => {
