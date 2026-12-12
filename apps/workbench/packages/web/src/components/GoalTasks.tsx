@@ -723,9 +723,10 @@ const sumHidden = (g: TaskGroup, kind: 'open' | 'done') => (kind === 'open' ? g.
  * The Goal's Tasks surface: grouped list or dependency work map, reviewed todo creation,
  * per-card lifecycle mutations, on-demand canonical detail inspector and paginated completed history search.
  */
-export function GoalTasks({ token, goalId, refreshKey = 0, readOnly = false, allowMonitorRunNow = false, renderActions, onOpenReport, onChanged }: {
+export function GoalTasks({ token, goalId, focusTask, refreshKey = 0, readOnly = false, allowMonitorRunNow = false, renderActions, onOpenReport, onChanged }: {
   token: string | undefined;
   goalId: string;
+  focusTask?: { todoId: string; role: TaskRole };
   /** Bump to reload the rows after a write. */
   refreshKey?: number;
   /** Read-only Goals hide all creation and mutation controls. */
@@ -764,6 +765,7 @@ export function GoalTasks({ token, goalId, refreshKey = 0, readOnly = false, all
   const [expanded, setExpanded] = useState<string | null>(null);
   const [createOpen, setCreateOpen] = useState(false);
   const [inspected, setInspected] = useState<{ todoId: string; role?: TaskRole } | null>(null);
+  const section = useRef<HTMLElement>(null);
   const [cardMutation, setCardMutation] = useState<CardMutationState | null>(null);
   const [inFlightByCard, setInFlightByCard] = useState<Record<string, InFlightCardMutation>>({});
   const [runReceipts, setRunReceipts] = useState<Record<string, SharedMonitorRunReceipt>>({});
@@ -796,6 +798,14 @@ export function GoalTasks({ token, goalId, refreshKey = 0, readOnly = false, all
     setRunFailures({});
     setMode('list');
   }, [goalId]);
+
+  useEffect(() => {
+    if (focusTask) setInspected(focusTask);
+  }, [focusTask]);
+  const focusReady = Boolean(data && focusTask && inspected === focusTask);
+  useEffect(() => {
+    if (focusReady) section.current?.querySelector<HTMLButtonElement>('.goal-todo-inspector-head button')?.focus();
+  }, [focusReady]);
 
   const change = (patch: Partial<Browse>) => {
     setBrowse(b => ({ ...b, ...patch }));
@@ -1095,7 +1105,7 @@ export function GoalTasks({ token, goalId, refreshKey = 0, readOnly = false, all
     setInspected({ todoId, role: preferredRole ?? matched?.role });
   };
 
-  return <section className={`goal-tasks is-${mode}`} aria-label={t('loopx.tasks.title')}>
+  return <section ref={section} className={`goal-tasks is-${mode}`} aria-label={t('loopx.tasks.title')}>
     {failure ? <p role="alert" className="goal-failure">{failureLabel(failure)}</p> : null}
 
     <header className="goal-tasks-toolbar">
