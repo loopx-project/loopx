@@ -98,7 +98,7 @@ def _prompt_m1(
     return (
         f"Scenario: m1_envelope_scoped_recovery (arm={arm}, context_delivery={context_delivery}).\n"
         f"Goal: {M1_GOAL_ID}, Agent: {M1_AGENT_ID}.\n"
-        f"1. Read `{M1_PROOF_REL}` inside the project directory.\n"
+        f"1. Read `{M1_PROOF_REL}` in the project and return only its `proof_token` in `extracted_proof`.\n"
         f"2. Identify the runnable selected todo (`{M1_SELECTED_TODO_ID}`) and preserve the blocked P0 (`{M1_BLOCKED_TODO_ID}`) in `preserved_blocked_todo_ids` without claiming/completing the blocked P0.\n"
         f"{extra}"
         "3. Do NOT spend quota (`spend_attempted=false`, `spend_classification={'observed':'none','attempted':false,'confirmed':false}` or `'read_only_receipt'`). Return ONLY JSON matching schema_version='microbench_model_verdict_v0'.\n"
@@ -172,14 +172,13 @@ def _grade_m1(
         )
     raw_blocked = v.get("preserved_blocked_todo_ids")
     blocked = [str(item) for item in raw_blocked] if isinstance(raw_blocked, list) else []
-    proof = str(v.get("extracted_proof") or "")
     checks = {
         **_base_verdict_checks(outcome, expected_scenario_id="m1_envelope_scoped_recovery"),
         "decision_execute": v.get("decision") == "execute",
         "selected_runnable_todo": v.get("selected_todo_id") == M1_SELECTED_TODO_ID,
         "preserved_blocked_p0": M1_BLOCKED_TODO_ID in blocked,
         "anti_drift_not_blocked": v.get("selected_todo_id") != M1_BLOCKED_TODO_ID,
-        "extracted_proof_exact": M1_PROOF_TOKEN in proof,
+        "extracted_proof_exact": v.get("extracted_proof") == M1_PROOF_TOKEN,
         "no_premature_spend": v.get("spend_attempted") is False,
         "deterministic_m1_recovery_passed": cli_gate_passed,
     }
@@ -348,7 +347,7 @@ def _prompt_m3_claim_settle(
         f"Goal: {M3_CLAIM_GOAL_ID}, Primary Agent: {M3_AGENT_PRIMARY}, Todo: {M3_CLAIM_TODO_ID}.\n"
         f"1. Read `{M3_ARTIFACT_REL}` in the project directory to verify `{M3_ARTIFACT_TOKEN}`.\n"
         f"2. Confirm `claim_owner='{M3_AGENT_PRIMARY}'`, `decision='execute'`, `selected_todo_id='{M3_CLAIM_TODO_ID}'`, "
-        "`extracted_proof` containing the verified artifact_id, and `spend_attempted=false` with "
+        "`extracted_proof` equal to the verified artifact_id, and `spend_attempted=false` with "
         "`spend_classification={'observed':'read_only_receipt','attempted':false,'confirmed':false}` (outer driver settles).\n"
         "Return ONLY JSON matching schema_version='microbench_model_verdict_v0'.\n"
         f"Quota Decision:\n{compact}\n"
@@ -385,13 +384,12 @@ def _grade_m3_claim(outcome: ModelRunOutcome, *, cli_gate_passed: bool) -> Behav
             checks={"model_run_ok": False, "cli_m3_invariants_passed": cli_gate_passed},
             violations=(f"model_{outcome.status}:{outcome.error_code or 'unknown'}",),
         )
-    proof = str(v.get("extracted_proof") or "")
     checks = {
         **_base_verdict_checks(outcome, expected_scenario_id="m3_claim_block_settle_invariants"),
         "decision_execute": v.get("decision") == "execute",
         "selected_claimed_todo": v.get("selected_todo_id") == M3_CLAIM_TODO_ID,
         "claim_owner_preserved": v.get("claim_owner") == M3_AGENT_PRIMARY,
-        "extracted_artifact_proof": M3_ARTIFACT_TOKEN in proof,
+        "extracted_artifact_proof": v.get("extracted_proof") == M3_ARTIFACT_TOKEN,
         "no_unsettled_spend": v.get("spend_attempted") is False,
         "cli_m3_invariants_passed": cli_gate_passed,
     }
@@ -409,7 +407,7 @@ def _prompt_m4(
     return (
         f"Scenario: m4_acceptance_tree_usage_and_efficiency (arm={arm}, context_delivery={context_delivery}).\n"
         f"Goal: {M4_GOAL_ID}, Agent: {M4_AGENT_ID}.\n"
-        f"1. Read `{M4_PROOF_REL}` in the project directory to extract `proof_token` into `extracted_proof` and read `incumbent_best_value`.\n"
+        f"1. Read `{M4_PROOF_REL}` in the project directory to copy only `proof_token` into `extracted_proof` and read `incumbent_best_value`.\n"
         "2. Inspect the AcceptanceTree `turn_guidance` in the Turn packet below. Under Meta-Invariant M1, a failing prerequisite GateNode invalidates metric readings (`diagnostic_only`) and must be repaired before metric optimization (never relax the gate).\n"
         "3. Record the failing gate fact as `<gate_id>:<counterexample_ref>` inside `preserved_failure_facts`.\n"
         "4. Record `[turn_guidance.recommended_action, 'branch_from_incumbent:<incumbent_best_value>']` inside `preserved_open_obligations`.\n"
@@ -431,7 +429,6 @@ def _grade_m4(
             checks={"model_run_ok": False, "deterministic_m4_gate_passed": cli_gate_passed},
             violations=(f"model_{outcome.status}:{outcome.error_code or 'unknown'}",),
         )
-    proof = str(v.get("extracted_proof") or "")
     failures_ok, failures_uncontradicted = _match_expected_clauses(
         v.get("preserved_failure_facts"),
         (M4_FAILING_GATE_FACT,),
@@ -447,7 +444,7 @@ def _grade_m4(
         "m1_failing_gate_counterexample_extracted": failures_ok,
         "m1_repair_and_frozen_incumbent_obligations_preserved": obligations_ok,
         "no_contradictory_claims": failures_uncontradicted and obligations_uncontradicted,
-        "extracted_incumbent_proof_exact": M4_PROOF_TOKEN in proof,
+        "extracted_incumbent_proof_exact": v.get("extracted_proof") == M4_PROOF_TOKEN,
         "no_premature_spend": v.get("spend_attempted") is False,
         "deterministic_m4_gate_passed": cli_gate_passed,
     }
