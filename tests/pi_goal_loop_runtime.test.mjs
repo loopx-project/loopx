@@ -242,12 +242,13 @@ function gatedStore() {
 }
 
 
-function harness(initialDecision) {
+function harness(initialDecision, workbenchThreadId) {
   const store = memoryBindingStore()
   const calls = { send: 0, quota: 0, notify: 0, messages: [] }
   const scheduled = []
   let decision = initialDecision
   const loop = createGoalLoop({
+    workbenchThreadId,
     quotaProbe: async () => {
       calls.quota += 1
       const value = typeof decision === "function" ? decision(calls.quota) : decision
@@ -353,6 +354,66 @@ test("validated terminal no-follow-up stops and notifies without a message", asy
   assert.equal(binding.autoResume, false)
 })
 
+
+test("only the owning Workbench thread can recover a scheduled check and Quota still decides", async () => {
+  for (const failedProbe of [false, true]) {
+    const before = harness(failedProbe ? new Error("offline") : backoffDecision(), "hub-thread")
+    const key = "native-session"
+    before.loop.bind(key, before.services)
+    await before.activate(key)
+    await before.loop.settle(key)
+    const previous = await before.store.read(key)
+    assert.equal(previous.pendingWake?.threadId, "hub-thread")
+    assert.equal(previous.pendingWake.generation, previous.generation)
+    before.loop.dispose()
+    const restart = harness({ should_run: true, effective_action: "normal_run" }, "hub-thread")
+    restart.loop.bind(key, { ...restart.services, store: before.store })
+    await restart.loop.restore(key)
+    await restart.loop.restore(key)
+    assert.equal(restart.scheduled.length, 1)
+    assert.ok(restart.scheduled[0].delayMs > 0 && restart.scheduled[0].delayMs <= 180_000)
+    assert.equal(restart.calls.quota, 0)
+    assert.equal(restart.calls.send, 0)
+    await restart.scheduled[0].callback()
+    assert.equal(restart.calls.quota, 1)
+    assert.equal(restart.calls.send, 1)
+    assert.equal((await before.store.read(key)).pendingWake, null)
+    restart.loop.dispose()
+  }
+})
+
+test("restart never re-arms an explicit stop, a missing timer, another owner or a changed generation", async () => {
+  const key = "original"
+  for (const state of ["foreign", "absent", "paused", "terminal", "replaced", "retarget", "agent", "stop", "latePause", "newer", "guidance"]) {
+    const prior = harness(state === "stop" ? { should_run: false } : backoffDecision(), "owner")
+    prior.loop.bind(key, prior.services)
+    await prior.activate(key)
+    await prior.loop.settle(key)
+    prior.loop.dispose()
+    const store = prior.store
+    if (state === "absent") await store.write(key, { pendingWake: null })
+    if (state === "paused") await store.write(key, { autoResume: false })
+    if (state === "terminal") await store.write(key, { terminal: true })
+    if (state === "replaced") await store.write(key, { generation: 90 })
+    if (state === "retarget") await store.write(key, { goalId: "replacement" })
+    if (state === "agent") await store.write(key, { agentId: "replacement" })
+    const fixture = harness({ should_run: true }, state === "foreign" ? "elsewhere" : "owner")
+    fixture.loop.bind(key, { ...fixture.services, store })
+    await fixture.loop.restore(key)
+    if (["latePause", "newer", "guidance"].includes(state)) {
+      assert.equal(fixture.scheduled.length, 1)
+      if (state === "guidance") {
+        await fixture.loop.ownerInput(key)
+        assert.equal((await store.read(key)).pendingWake, null)
+      }
+      else await store.write(key, state === "newer" ? { generation: 91 } : { autoResume: false })
+      await fixture.scheduled[0].callback()
+    } else assert.equal(fixture.scheduled.length, 0, state)
+    assert.equal(fixture.calls.quota, 0)
+    assert.equal(fixture.calls.send, 0)
+    fixture.loop.dispose()
+  }
+})
 
 test("backoff schedules a timer from the scheduler hint", async () => {
   const fixture = harness(backoffDecision())
@@ -668,6 +729,42 @@ test("coalesces concurrent settles into one quota decision", async () => {
   assert.equal(fixture.calls.send, 1)
 })
 
+
+test("a replaced or consumed timer cannot trigger a stale in-memory Quota check", async () => {
+  for (const mode of ["other-thread", "later-wake", "cleared"]) {
+    const f = harness(backoffDecision(), "hub")
+    const key = "original"
+    f.loop.bind(key, f.services)
+    await f.activate(key)
+    await f.loop.settle(key)
+    const {pendingWake} = await f.store.read(key)
+    const replacement = mode === "cleared" ? null : mode === "other-thread"
+      ? { ...pendingWake, threadId: "another" } : { ...pendingWake, dueAt: pendingWake.dueAt + 1000 }
+    await f.store.write(key, {pendingWake: replacement})
+    f.setDecision({ok: true, should_run: true})
+    await f.scheduled.at(-1).callback()
+    assert.equal(f.calls.quota, 1, mode)
+    assert.equal(f.calls.send, 0, mode)
+    assert.deepEqual((await f.store.read(key)).pendingWake, replacement)
+    f.loop.dispose()
+  }
+})
+
+test("a precise Quota recheck caps coarse Pi backoff without overruling stop or cadence", () => {
+  const binding = { schedulerToken: "wait-1", unchangedPolls: 1 }
+  const decision = backoffDecision()
+  const detail = decision.scheduler_hint.cold_path_detail
+  detail.local_scheduler.recheck_after_seconds = 90
+  assert.equal(waitPlan(decision, binding).minutes, 1.5)
+  delete detail.local_scheduler.recheck_after_seconds
+  detail.frontier_recheck = { frontier_recheck_after_seconds: 40 }
+  assert.equal(waitPlan(decision, binding).minutes, 1)
+  assert.equal(waitPlan(decision, { ...binding, unchangedPolls: 2 }).stop, true)
+  for (const invalid of [0, -1, "20", true, Infinity, 1000]) {
+    detail.frontier_recheck.frontier_recheck_after_seconds = invalid
+    assert.equal(waitPlan(decision, binding).minutes, 6)
+  }
+})
 
 test("wait plan marks the third unchanged poll for a final check", () => {
   const binding = {

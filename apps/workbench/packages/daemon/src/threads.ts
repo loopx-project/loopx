@@ -35,6 +35,7 @@ import {
   type AgentAdapter,
   type AgentSession,
   type AgentSessionSummary,
+  type NativeGoalWake,
   type OarSessionObservation,
   type ApprovalDecision,
   type ApprovalRequest,
@@ -4304,16 +4305,52 @@ export class ThreadManager {
     });
   }
 
-  private async ensureSession(thread: ThreadRecord): Promise<AgentSession> {
+  /** Reconnect only a native timer the hub had already armed. A goal card is not a timer. */
+  async restoreGoalWakes(): Promise<void> {
+    if (!this.loopx || this.closing) return;
+    for (const thread of this.store.listThreads()) {
+      if (this.closing) return;
+      const { id, cwd, agentSessionId: sessionId } = thread;
+      const adapter = this.adapters.get(thread.agent);
+      if (!sessionId || !adapter?.pendingGoalWake) continue;
+      const goalId = this.eligibleGoalWake(thread, adapter);
+      if (!goalId) continue;
+      try {
+        const wake = await adapter.pendingGoalWake({ threadId: id, cwd, sessionId, goalId });
+        if (!wake || wake.threadId !== id || wake.goalId !== goalId || this.eligibleGoalWake(thread, adapter) !== goalId) continue;
+        await this.ensureSession(thread, wake);
+      } catch {
+        // A missing session, unavailable provider or unreadable timer cannot justify a fresh session.
+        if (!this.closing) console.warn('Skipped native goal wake for thread', id);
+      }
+    }
+  }
+
+  private eligibleGoalWake(thread: ThreadRecord, adapter: AgentAdapter): string | null {
+    const { id } = thread;
+    const current = this.store.getThread(id);
+    const goal = this.loopx?.binding(id);
+    if (!goal || goal.goalMissing || goal.firstMessage || (goal.basis !== 'core' && goal.basis !== 'workbench')) return null;
+    if (!current || current.status !== 'idle' || current.archivedAt || current.doneAt || current.workMode === 'plan') return null;
+    if (!current.hubTurnAt || current.hubTurnAt !== thread.hubTurnAt || (current.externalAt && current.externalAt > current.hubTurnAt)) return null;
+    if (current.agent !== thread.agent || this.adapters.get(thread.agent) !== adapter || current.agentSessionId !== thread.agentSessionId) return null;
+    if (goal.workspace !== thread.cwd || current.cwd !== thread.cwd || !isWithinWorkdirs(thread.cwd, this.workdirs)) return null;
+    if (this.closing || this.running.has(id) || this.startingTurns.has(id) || this.sessions.has(id) || this.sessionStarts.has(id)) return null;
+    if (this.queues.get(id)?.length || this.modelQueues.has(id) || this.dispatchingQueues.has(id) ||
+      this.autoHandover.held(id) || this.coordination?.metadata(id)) return null;
+    return goal.goalId;
+  }
+
+  private async ensureSession(thread: ThreadRecord, wake?: NativeGoalWake): Promise<AgentSession> {
     const pending = this.sessionStarts.get(thread.id);
     if (pending) return pending;
-    const task = this.createSession(thread);
+    const task = this.createSession(thread, wake);
     this.sessionStarts.set(thread.id, task);
     try { return await task; }
     finally { if (this.sessionStarts.get(thread.id) === task) this.sessionStarts.delete(thread.id); }
   }
 
-  private async createSession(thread: ThreadRecord): Promise<AgentSession> {
+  private async createSession(thread: ThreadRecord, wake?: NativeGoalWake): Promise<AgentSession> {
     // Goal context lookup can overlap an automatic run. Reusing a session
     // applies its work mode, which is already a mutation of the live agent.
     while (this.nativeTurns.get(thread.id)?.size) await this.nextNativeIdle(thread.id);
@@ -4329,6 +4366,7 @@ export class ThreadManager {
     if (this.sessionsClosed) throw new Error('Hub is shutting down');
     const goal = this.loopx?.binding(thread.id);
     const session = await adapter.start({
+      ...(adapter.pendingGoalWake ? { workbenchThreadId: thread.id, goalWake: wake } : {}),
       borrowedTool: this.borrowing?.toolForThread(thread.id),
       coordinationEnv: this.backgroundThreads.has(thread.id) ? {} : { ...this.coordination?.environment(thread.id), ...this.borrowing?.environment(thread.id), ...this.personal.environment(thread.id), ...this.mainConversationEnv?.(thread.id) },
       cwd: thread.cwd,

@@ -234,6 +234,11 @@ function assertActivationAuthority(authority, fields) {
   return normalized
 }
 
+function sameWake(left, right) {
+  return left?.threadId === right.threadId && left?.generation === right.generation &&
+    left?.dueAt === right.dueAt && left?.goalId === right.goalId && left?.agentId === right.agentId
+}
+
 function casMatches(current, expected) {
   if (!expected) return true
   if (expected.generation !== undefined && (current?.generation || 0) !== expected.generation) {
@@ -242,6 +247,7 @@ function casMatches(current, expected) {
   if (expected.goalId !== undefined && (current?.goalId || "") !== expected.goalId) {
     return false
   }
+  if (expected.wake && (!sameWake(current?.pendingWake, expected.wake) || current?.agentId !== expected.wake.agentId)) return false
   if (expected.autoResume !== undefined && current?.autoResume !== expected.autoResume) {
     return false
   }
@@ -820,12 +826,18 @@ export function waitPlan(decision, binding) {
     ? local.example_progression_minutes.filter((value) => Number(value) > 0)
     : []
   const fallback = Number(local.recommended_interval_minutes || DEFAULT_RETRY_MINUTES)
-  const minutes = progression.length
+  const interval = progression.length
     ? Number(progression[Math.min(unchangedPolls, progression.length - 1)])
     : fallback
+  // Quota can know a material transition earlier than the example backoff.
+  // Keep the host floor and the explicit stop/final check above.
+  let minutes = Number.isFinite(interval) && interval > 0 ? interval : DEFAULT_RETRY_MINUTES
+  for (const seconds of [local.recheck_after_seconds, hint.cold_path_detail.frontier_recheck?.frontier_recheck_after_seconds]) {
+    if (Number.isSafeInteger(seconds) && seconds > 0) minutes = Math.min(minutes, Math.max(1, seconds / 60))
+  }
   return {
     stop: false,
-    minutes: Number.isFinite(minutes) && minutes > 0 ? minutes : DEFAULT_RETRY_MINUTES,
+    minutes,
     schedulerToken: token,
     unchangedPolls: unchangedPolls + 1,
   }
@@ -865,7 +877,7 @@ function sameSchedulerContract(left, right) {
 // goalId, so a stale evaluation cannot commit past a re-activation even when
 // its write was already in-flight.
 export function createGoalLoop(options) {
-  const { quotaProbe, sendMessage, setTimer, clearTimer } = options
+  const { quotaProbe, sendMessage, setTimer, clearTimer, workbenchThreadId } = options
   const timers = new Map()
   const evaluations = new Map()
   const contexts = new Map()
@@ -910,7 +922,20 @@ export function createGoalLoop(options) {
     evaluations.clear()
   }
 
-  const scheduleEvaluation = (key, minutes) => {
+  // Only persist a timer that the original Workbench session actually armed.
+  // autoResume alone does not imply another poll (e.g. stop_tick_loop).
+  const checkpoint = ({ goalId, agentId, generation }, minutes) => workbenchThreadId ? {
+    pendingWake: { threadId: workbenchThreadId, goalId, agentId, generation, dueAt: Date.now() + Math.round(Math.max(1, minutes) * 60_000) },
+  } : {}
+
+  const matchesWake = (binding, wake) => Boolean(
+    workbenchThreadId && binding?.autoResume === true && binding.terminal === false && !binding.pauseReason &&
+    wake?.threadId === workbenchThreadId && wake.goalId === binding.goalId && wake.agentId === binding.agentId &&
+    Number.isSafeInteger(wake.generation) && wake.generation > 0 && wake.generation === binding.generation &&
+    Number.isSafeInteger(wake.dueAt) && wake.dueAt > 0 && sameWake(binding.pendingWake, wake)
+  )
+
+  const scheduleEvaluation = (key, minutes, restored) => {
     if (disposed || inputFences.get(key)?.blocked || guidanceFences.get(key)) return
     cancelScheduled(key)
     const scheduledEpoch = epoch
@@ -919,16 +944,16 @@ export function createGoalLoop(options) {
       timers.delete(key)
       if (disposed || epoch !== scheduledEpoch) return
       try {
-        await evaluateIdle(key)
+        await evaluateIdle(key, restored)
       } catch {
-        // Evaluation must never crash the host; fail closed with a retry.
-        scheduleEvaluation(key, DEFAULT_RETRY_MINUTES)
+        // Never drop an ownership check just because a store read failed.
+        scheduleEvaluation(key, DEFAULT_RETRY_MINUTES, restored)
       }
     }, Math.max(1, minutes) * 60_000)
     timers.set(key, timer)
   }
 
-  const evaluateIdleOnce = async (key) => {
+  const evaluateIdleOnce = async (key, restored) => {
     if (disposed) return
     const instanceEpoch = epoch
     const inputFence = inputFences.get(key)
@@ -972,14 +997,29 @@ export function createGoalLoop(options) {
     const capturedGen = binding.generation || 0
     const capturedGoalId = binding.goalId
     const expected = { generation: capturedGen, goalId: capturedGoalId, autoResume: true }
+    const wake = binding.pendingWake
+    if (restored && !matchesWake(binding, restored)) return
+    // Consume the old timer before probing. A denied or final check must
+    // never leave a recoverable timer for a later daemon to replay.
+    if (wake) {
+      const consumed = await store.write(key, { pendingWake: null }, { ...expected, wake })
+      if (!consumed || !isCurrent()) return
+    }
 
+    const retryProbe = async () => {
+      if (!isCurrent()) return
+      const retry = checkpoint(binding, DEFAULT_RETRY_MINUTES)
+      if (workbenchThreadId) {
+        const saved = await store.write(key, retry, expected)
+        if (!saved || !isCurrent()) return
+      }
+      scheduleEvaluation(key, DEFAULT_RETRY_MINUTES, retry.pendingWake)
+    }
     let decision
     try {
       decision = await quotaProbe(binding)
     } catch {
-      if (!isCurrent()) return
-      // Fail closed: never continue without LoopX authority. Bounded retry.
-      scheduleEvaluation(key, DEFAULT_RETRY_MINUTES)
+      await retryProbe()
       return
     }
     if (!isCurrent()) return
@@ -1054,8 +1094,7 @@ export function createGoalLoop(options) {
         try {
           finalDecision = await quotaProbe(current)
         } catch {
-          if (!isCurrent()) return
-          scheduleEvaluation(key, DEFAULT_RETRY_MINUTES)
+          await retryProbe()
           return
         }
         if (!isCurrent()) return
@@ -1081,6 +1120,7 @@ export function createGoalLoop(options) {
         {
           schedulerToken: wait.schedulerToken,
           unchangedPolls: wait.unchangedPolls,
+          ...checkpoint(current, wait.minutes),
         },
         expected,
       )
@@ -1089,7 +1129,7 @@ export function createGoalLoop(options) {
         cancelScheduled(key)
         return
       }
-      scheduleEvaluation(key, wait.minutes)
+      scheduleEvaluation(key, wait.minutes, waitCommit.pendingWake)
     }
 
     await applyDecision(decision)
@@ -1098,15 +1138,15 @@ export function createGoalLoop(options) {
       // failure, etc.) must not break the evaluation chain permanently.
       if (!isCurrent()) return
       cancelScheduled(key)
-      scheduleEvaluation(key, DEFAULT_RETRY_MINUTES)
+      scheduleEvaluation(key, DEFAULT_RETRY_MINUTES, restored)
     }
   }
 
-  const evaluateIdle = (key) => {
+  const evaluateIdle = (key, restored) => {
     if (disposed || inputFences.get(key)?.blocked || guidanceFences.get(key)) return Promise.resolve()
     const existing = evaluations.get(key)
     if (existing) return existing
-    const evaluation = evaluateIdleOnce(key).finally(() => {
+    const evaluation = evaluateIdleOnce(key, restored).finally(() => {
       if (evaluations.get(key) === evaluation) evaluations.delete(key)
     })
     evaluations.set(key, evaluation)
@@ -1133,6 +1173,19 @@ export function createGoalLoop(options) {
     evaluationEpochs.set(key, (evaluationEpochs.get(key) || 0) + 1)
     evaluations.delete(key)
     cancelScheduled(key)
+    if (workbenchThreadId) {
+      // A restart during guidance must not bring back the old idle timer.
+      try {
+        const current = await services.store.read(key)
+        if (!disposed && guidanceFences.get(key) && matchesWake(current, current?.pendingWake)) {
+          await services.store.write(key, { pendingWake: null }, {
+            generation: current.generation, goalId: current.goalId, wake: current.pendingWake,
+          })
+        }
+      } catch {
+        // Input still takes precedence. A running/interrupted thread cannot restore.
+      }
+    }
   }
 
   // Durable pause for explicit /loopx pause|/loopx stop or auth_expired.
@@ -1156,6 +1209,7 @@ export function createGoalLoop(options) {
         autoResume: false,
         generation: (binding.generation || 0) + 1,
         pauseReason: reason,
+        pendingWake: null,
       }, { generation: binding.generation || 0, goalId: binding.goalId, autoResume: true })
       if (!isCurrent()) return committed
       if (!committed) throw new Error("binding changed while saving the pause")
@@ -1229,6 +1283,7 @@ export function createGoalLoop(options) {
       const generation = (current?.generation || 0) + 1
       const binding = await writeRearm(key, services.store, {
         ...fields,
+        pendingWake: null,
         activationToken: verified.token,
         goalId: verified.goalId,
         agentId: verified.agentId,
@@ -1250,6 +1305,15 @@ export function createGoalLoop(options) {
         "info",
       )
       return binding
+    },
+    async restore(key, expectedWake) {
+      if (!workbenchThreadId || disposed) return
+      const services = contexts.get(key)
+      const binding = await services?.store.read(key)
+      const wake = binding?.pendingWake
+      if (!matchesWake(binding, wake) || (expectedWake && !matchesWake(binding, expectedWake)) ||
+          disposed || timers.has(key) || evaluations.has(key) || !services.isIdle()) return
+      scheduleEvaluation(key, (wake.dueAt - Date.now()) / 60_000, wake)
     },
     async settle(key) {
       if (disposed) return
@@ -1311,7 +1375,7 @@ export function createGoalLoop(options) {
       const expected = { generation: binding.generation || 0, goalId: binding.goalId }
       const committed = await services.store.write(
         key,
-        { autoResume: false, generation: (binding.generation || 0) + 1, pauseReason: "aborted" },
+        { autoResume: false, generation: (binding.generation || 0) + 1, pauseReason: "aborted", pendingWake: null },
         expected,
       )
       if (!committed || disposed || epoch !== instanceEpoch) return committed
@@ -1338,6 +1402,7 @@ export function createGoalLoop(options) {
           autoResume: true,
           terminal: false,
           generation: (current.generation || 0) + 1,
+          pendingWake: null,
           pauseReason: "",
         },
         { generation: current.generation || 0, goalId: current.goalId })

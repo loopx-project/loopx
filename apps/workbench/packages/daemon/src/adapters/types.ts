@@ -324,7 +324,21 @@ export interface DiscoveredAccount {
   isDefault?: boolean;
 }
 
+/** An existing native timer. It can only trigger a new admission check on its owner. */
+export type NativeGoalOwner = { threadId: string; sessionId: string; cwd: string; goalId: string };
+
+export interface NativeGoalWake {
+  threadId: string;
+  sessionKey: string;
+  goalId: string;
+  agentId: string;
+  generation: number;
+  dueAt: number;
+}
+
 export interface StartOptions {
+  workbenchThreadId?: string;
+  goalWake?: NativeGoalWake;
   /** Internal metadata probes must not take the shortcuts used to create a real conversation. */
   probe?: boolean;
   /** Native capability requested for an isolated LoopX tool job, absent on ordinary threads. */
@@ -481,6 +495,8 @@ export interface AgentAdapter {
    * so the hub can offer another agent to take over. Agents word this differently; each says its own.
    */
   planExhausted?(message: string): boolean;
+  /** Read an armed timer without opening a conversation or opting a user into auto-resume. */
+  pendingGoalWake?(owner: NativeGoalOwner): Promise<NativeGoalWake | null>;
   /** Read-only native goal state without starting an agent process. */
   goalState?(agentSessionId: string, cwd: string): Promise<GoalSnapshot | null>;
   /** Read-only location of this instance's native session, without starting an agent. */
