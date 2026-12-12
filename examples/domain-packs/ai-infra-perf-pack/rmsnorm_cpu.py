@@ -121,8 +121,8 @@ def main() -> None:
     if device == "mps":
         if not torch.backends.mps.is_available():
             parser.error("this PyTorch installation or Mac does not provide an MPS device")
-        if os.environ.get("PYTORCH_ENABLE_MPS_FALLBACK") == "1":
-            parser.error("unset PYTORCH_ENABLE_MPS_FALLBACK to verify MPS execution")
+        if os.environ.get("PYTORCH_ENABLE_MPS_FALLBACK") not in (None, "0"):
+            parser.error("unset PYTORCH_ENABLE_MPS_FALLBACK or set it to 0 to verify MPS execution")
 
     torch.set_num_threads(1)
     generator = torch.Generator(device="cpu").manual_seed(SEED)

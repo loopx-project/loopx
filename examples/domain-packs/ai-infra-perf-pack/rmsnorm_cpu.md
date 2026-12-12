@@ -14,8 +14,9 @@ python examples/domain-packs/ai-infra-perf-pack/rmsnorm_cpu.py
 
 On a Mac with [PyTorch MPS support](https://docs.pytorch.org/docs/2.9/notes/mps.html),
 add `--device mps` to run the candidate on the Apple GPU. Leave
-`PYTORCH_ENABLE_MPS_FALLBACK` unset for this check. The command exits with an
-error when MPS is unavailable or CPU fallback is enabled.
+`PYTORCH_ENABLE_MPS_FALLBACK` unset or set it to `0`. The command exits before
+verification when MPS is unavailable or any other value is set. This follows
+[PyTorch 2.9.1's fallback check](https://github.com/pytorch/pytorch/blob/v2.9.1/aten/src/ATen/mps/MPSFallback.mm#L72-L81).
 
 The checker uses a seeded CPU generator and streams the independent batch
 dimension to limit memory. It compares every element with
