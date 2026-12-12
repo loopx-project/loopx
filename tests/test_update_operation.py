@@ -104,11 +104,64 @@ def test_active_worker_is_reattached_and_status_never_starts_an_install(tmp_path
 
     monkeypatch.setattr(subprocess, "Popen", no_spawn)
     args = argparse.Namespace(command="update", runtime_root=None, timeout_seconds=30)
-    result = operations.start_or_observe(args, tmp_path / "registry.json")
+    registry = tmp_path / "registry.json"
+    with pytest.raises(ValueError, match="update status"):
+        operations.start_or_observe(args, registry)
+    real = operations._worker_request(args, registry, False, operations.installation_key())
+    operations.atomic_json(folder / "request.json", real)
+    result = operations.start_or_observe(args, registry)
     assert result["operation_id"] == operation_id and result["reattached"] is True
+    assert operations.read_operation()["status"] == "running"
+    for edits in ({"command": "upgrade"}, {"source": True}, {"ref": "v2"},
+                  {"runtime_root": "another-runtime"}, {"allow_downgrade": True}):
+        other = argparse.Namespace(**{**vars(args), **edits})
+        with pytest.raises(ValueError, match="update status"):
+            operations.start_or_observe(other, registry)
+    with monkeypatch.context() as private:
+        private.setenv("LOOPX_REF", "different-channel")
+        with pytest.raises(ValueError, match="update status"):
+            operations.start_or_observe(args, registry)
     assert operations.read_operation()["status"] == "running"
     operations.atomic_json(folder / "result.json", {"ok": False, "error": "activation failed"})
     assert operations.read_operation()["status"] == "failed"
+
+
+def test_detached_command_reconnects_only_to_its_own_installation_request(tmp_path, monkeypatch):
+    from loopx.cli_commands import support_control_update as command
+
+    monkeypatch.setenv("LOOPX_UPDATE_STATE_DIR", str(tmp_path / "updates"))
+    monkeypatch.delenv("LOOPX_UPDATE_WORKER", raising=False)
+    monkeypatch.setattr(file_lock, "lock_holder_machine_id", lambda: "a" * 24)
+    launched = []
+
+    def launch(argv, **_kwargs):
+        launched.append(argv)
+        return argparse.Namespace(pid=os.getpid())
+
+    monkeypatch.setattr(subprocess, "Popen", launch)
+    parser = argparse.ArgumentParser()
+    command.register_update_command(parser.add_subparsers(dest="command"), lambda _parser: None)
+
+    def run(*argv):
+        args = parser.parse_args([*argv, "--background"])
+        args.runtime_root = None
+        values = []
+        code = command.handle_update_command(
+            args, registry_path=tmp_path / "registry.json", registry_was_supplied=True,
+            print_payload=lambda value, _, renderer: values.append((value, renderer(value))),
+            output_format=lambda _: "markdown",
+        )
+        return code, *values[0]
+
+    code, original, _ = run("update", "apply")
+    assert code == 0 and original["reattached"] is False
+    code, same, _ = run("update", "apply")
+    assert code == 0 and same["reattached"] and same["operation_id"] == original["operation_id"]
+    for argv in (("upgrade",), ("update", "apply", "--ref", "another-ref")):
+        code, refused, message = run(*argv)
+        assert code == 1 and not refused["ok"] and not refused["changes_applied"]
+        assert "loopx update status" in refused["error"] and "loopx update status" in message
+    assert len(launched) == 1 and operations.read_operation()["operation_id"] == original["operation_id"]
 
 
 @pytest.fixture(params=[True, False], ids=["success", "failure"])
