@@ -593,7 +593,7 @@ def test_advance_idle_session_passes_cleared_reply_routes_to_bound_continuation_
 
     bound_routes_seen: list[tuple[str, ...]] = []
 
-    def _fake_bound(_ctl, *, actor, todo_id, turn_instance_id, allowed_reply_routes):
+    def _fake_bound(_ctl, *, actor, todo_id, turn_instance_id, allowed_reply_routes, **_kw):
         routes_tuple = tuple(allowed_reply_routes)
         bound_routes_seen.append(routes_tuple)
         return {
