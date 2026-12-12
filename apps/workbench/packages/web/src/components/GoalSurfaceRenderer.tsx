@@ -13,7 +13,7 @@
 import { useEffect, useId, useMemo, useRef, useState, type ReactNode } from 'react';
 import { ApiError, type Api } from '../api';
 import {
-  GOAL_SURFACE_STAGES, asA2UISurface, describeSurfaceIssue, loopStateOf, measuredSamples, nextGoalSurfaceStage,
+  GOAL_SURFACE_STAGES, describeSurfaceIssue, loopStateOf, measuredSamples, nextGoalSurfaceStage,
   readGoalSurfaceDocument, stageFromCycleStage, synthesizeLocalGoalSurface, validateA2UISurface, validateGoalSurfaceDataModel,
   type A2UIValidationIssue, type AllowedSurfaceActionId, type GoalSurfaceActionResult, type GoalSurfaceDocument,
   type GoalSurfaceStage, type StitchLoop,
@@ -22,10 +22,12 @@ import type { LoopxGoalDetail } from '../loopx/goal-detail';
 import { failureLabel, loopxFailureOf } from '../loopx/status';
 import { t, type MessageKey } from '../i18n';
 import { Dialog } from './Dialog';
-import { SurfaceNode, type SurfaceContext } from './GoalSurfaceCatalog';
+import { GoalSurfaceCanvas, type SurfaceContext } from './GoalSurfaceCatalog';
 import { GoalSurfaceInspector, type GoalSurfaceInspectorScope } from './GoalSurfaceInspector';
 import { GoalSurfaceLoop } from './GoalSurfaceLoop';
 import { IconAlertTriangle, IconCheckCircle, IconClose, IconRefresh, IconSurface, IconXCircle } from './icons';
+
+export { GoalSurfaceCanvas };
 
 const STAGE_KEYS: Record<GoalSurfaceStage, MessageKey> = { explore: 'a2ui.stage.explore', decide: 'a2ui.stage.decide', review: 'a2ui.stage.review', watch: 'a2ui.stage.watch' };
 const MODE_WORDS: Record<'observe' | 'propose' | 'pr', MessageKey> = { observe: 'a2ui.loop.mode.observe', propose: 'a2ui.loop.mode.propose', pr: 'a2ui.loop.mode.pr' };
@@ -45,6 +47,7 @@ type Load =
     goalId: string;
     document: GoalSurfaceDocument;
     exploration?: LoopxGoalDetail;
+    foldMonitoring?: boolean;
     emptyLocal?: boolean;
     loops: StitchLoop[];
     /** The hub knows Stitch Loops. */
@@ -74,18 +77,6 @@ function unobservedExplore({ stage, dataModel: data, surface }: GoalSurfaceDocum
     !data.goal.recommendedAction && !data.goal.todoProgress && !surface.components.some(node => node.type === 'Checklist') &&
     metric?.freshness === 'unavailable' && metric.current == null && metric.after == null && metric.target == null &&
     !metric.watch && !metric.observedAt && !measuredSamples(metric.history).length && !measuredSamples(metric.watchHistory).length;
-}
-
-/** Draws a layout, or what `fallback` says when the layout fails the catalog. */
-export function GoalSurfaceCanvas({ surface, ctx, fallback }: { surface: unknown; ctx: SurfaceContext; fallback: ReactNode }) {
-  // Checked here, at the last moment before anything is drawn: a layout that reaches this point
-  // from the hub, from a draft, or from a later edit gets the same answer.
-  const issues = useMemo(() => [...validateA2UISurface(surface), ...validateGoalSurfaceDataModel(ctx.data)], [surface, ctx.data]);
-  if (issues.length) return <>{fallback}</>;
-  const spec = asA2UISurface(surface);
-  return <div className="gs-canvas" data-surface-id={spec.surfaceId}>
-    <SurfaceNode id={spec.rootId} components={new Map(spec.components.map(component => [component.id, component]))} ctx={ctx} />
-  </div>;
 }
 
 /**
@@ -121,7 +112,7 @@ function GoalSurfaceRenderer({ api, hostId = null, token, goalId, goalTitle = ''
   refreshKey?: number;
   /** Returns to the classic tabs. */
   onClassic: () => void;
-  renderExploration?: (detail: LoopxGoalDetail) => ReactNode;
+  renderExploration?: (detail: LoopxGoalDetail, data: GoalSurfaceDocument['dataModel']) => ReactNode;
   onChanged?: () => void;
 }) {
   const hostKey = hostId ?? '';
@@ -181,8 +172,10 @@ function GoalSurfaceRenderer({ api, hostId = null, token, goalId, goalTitle = ''
         if (stage === null) setCurrent(saved.document.stage);
         settle({
           kind: 'ready', hostKey, goalId, document: saved.document, loops: rows, loopsSupported, writable: !api.demo, live: true,
-          exploration: envelope?.source === 'synthesized' && !saved.refused && !loop && !envelope.loop && !envelope.activeCycle &&
-            'value' in detail && detail.value.goalId === goalId && unobservedExplore(saved.document) ? detail.value : undefined,
+          exploration: envelope?.source === 'synthesized' && !saved.refused && saved.document.stage === 'explore' &&
+            (!stage || stage === 'explore') &&
+            'value' in detail && detail.value.goalId === goalId ? detail.value : undefined,
+          foldMonitoring: !loop && !envelope?.loop && !envelope?.activeCycle && unobservedExplore(saved.document),
           // The daemon's reason, when it refused the saved layout and sent one it made instead.
           refused: saved.refused ? { surface: null, issues: [{ code: 'hub_refused', path: '/surface', detail: saved.refused }] } : null,
         });
@@ -199,6 +192,7 @@ function GoalSurfaceRenderer({ api, hostId = null, token, goalId, goalTitle = ''
         hostKey,
         goalId,
         document: fallback,
+        exploration: live && fallback.stage === 'explore' && detail.value.goalId === goalId ? detail.value : undefined,
         emptyLocal: !loop && !fallback.dataModel.goal.recommendedAction && !fallback.dataModel.goal.todoProgress && !fallback.dataModel.table,
         loops: rows, loopsSupported,
         writable: loopsSupported && live,
@@ -353,14 +347,14 @@ function GoalSurfaceRenderer({ api, hostId = null, token, goalId, goalTitle = ''
         busy={reading && stage !== null && document.stage !== stage}
         onSaved={handleInspectorSaved} />
     </div>}
-    {ready?.exploration && renderExploration && !issues.length ? <>
-      {renderExploration(ready.exploration)}
-      <details className="goal-home-monitoring">
+    {ready?.exploration && renderExploration && !reading && !issues.length ? <>
+      {renderExploration(ready.exploration, ready.document.dataModel)}
+      {ready.foldMonitoring ? <details className="goal-home-monitoring">
         <summary>{t('loopx.home.monitoring')}</summary>
         {content}
-      </details>
+      </details> : content}
     </> : content}
-    {ready?.emptyLocal && <button type="button" className="ghost" onClick={onClassic}>
+    {ready?.emptyLocal && !(ready.exploration && renderExploration) && <button type="button" className="ghost" onClick={onClassic}>
       {t('loopx.tabOverview')} · {t('loopx.home.explore')}
     </button>}
 

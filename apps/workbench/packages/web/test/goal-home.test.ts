@@ -331,3 +331,145 @@ test('Overview retries reads, reveals the full revision only on demand and keeps
     Reflect.deleteProperty(globalThis, 'document');
   }
 });
+
+test('Overview builds a read-only proof plan from the scoped task and the required evidence', async () => {
+  Object.assign(globalThis, { document: { addEventListener() {}, removeEventListener() {} } });
+  const saved = globalThis.fetch;
+  const calls: string[] = [];
+  const row = { agent_todos: { items: [item('trial', 'Produce a sample'), {
+    ...item('watch', 'Watch the queue'), task_class: 'continuous_monitor', title: 'Queue monitor',
+  }] }, active_state_next_action: 'Watch the queue' };
+  const acceptance = parseObservation({
+    schema_version: 'goal_acceptance_observation_projection_v0', goal_id: goal.goalId, coverage: 'partial',
+    acceptance_gaps: [{ reason: 'No independent record', evidence_required: 'Signed review' }],
+  });
+  let renderer: ReactTestRenderer | undefined;
+  globalThis.fetch = async (input, init) => { calls.push((init?.method ?? 'GET') + ' ' + input); return Response.json(payload(row)); };
+  try {
+    await act(async () => { renderer = create(React.createElement(GoalDetails, {
+      goalId: goal.goalId, goal: { ...goal, acceptance }, threads: [], directReader: true, section: 'overview', onBrowseFiles() {},
+    })); });
+    const root = renderer!.root;
+    const button = (text: string) => root.find(node => node.type === 'button' && node.children.includes(text));
+    const click = async (node: ReactTestInstance) => act(async () => { node.props.onClick(); });
+    const ideas = root.findByProps({ className: 'goal-home-ideas' });
+    assert.ok(!JSON.stringify(renderer!.toJSON()).includes('Watch the queue'));
+    await click(ideas.findAllByType('button').find(row => row.findByType('b').children.join('').includes('Signed review'))!);
+    const dialog = root.findByProps({ role: 'dialog' });
+    assert.ok(dialog.findByType('table').findAll(node => node.children.includes('No independent record')).length);
+    assert.ok(dialog.findAll(node => node.children.includes('Produce a sample')).length);
+    assert.equal(dialog.findByType('input').props.disabled, true);
+    await click(button(t('loopx.home.draft')));
+    const question = root.findByType('textarea').props.value;
+    assert.ok(question.includes('Signed review') && question.includes('Produce a sample'));
+    assert.equal(calls.length, 1);
+    assert.match(calls[0], /^GET .*status\.json/);
+  } finally { globalThis.fetch = saved; await act(async () => renderer?.unmount()); Reflect.deleteProperty(globalThis, 'document'); }
+});
+
+test('Explore binds observations without enabling solution writes and retires a pick when the evidence changes', async () => {
+  Object.assign(globalThis, { document: { addEventListener() {}, removeEventListener() {} } });
+  const saved = globalThis.fetch;
+  const calls: string[] = [];
+  const observed = '2026-01-03T01:00:00Z';
+  const finding = { source: 'walkthrough', severity: 'high', title: 'Missing link', detail: 'No trail', observedAt: observed };
+  const surface = { version: 'a2ui/0.9', catalogId: 'loopx-workbench-v0', surfaceId: 'monitor', rootId: 'm',
+    components: [{ id: 'm', type: 'StatusBanner', title: 'Live monitoring' }] };
+  const data = {
+    goal: { id: goal.goalId, title: goal.title, stage: 'explore' },
+    hypotheses: [{ id: 'h', status: 'testing', title: 'Ordering matters', note: 'Reverse two items' }],
+    solutions: ['Inline', 'Sidebar'].map(id => ({ id, title: id, summary: 'Try ' + id, risk: 'low', scope: 'reader', tradeoffs: [] })),
+    metric: { label: 'Errors', current: 0, freshness: 'stale', history: [2, 0] },
+    loop: { id: 'current', state: 'watching', cycleId: 'review', cycleStage: 'suggested', template: 'custom', autonomyMode: 'observe' },
+    memory: [{ verdict: 'regressed', text: 'The extra step hurt completion' }],
+    evidence: [finding],
+  };
+  const response = { goalId: goal.goalId, stage: 'explore', source: 'synthesized', surface, dataModel: data };
+  let change: object = {};
+  let renderer: ReactTestRenderer | undefined;
+  globalThis.fetch = async (input, init) => {
+    calls.push(init?.method ?? 'GET');
+    return Response.json(String(input).includes('goal-surfaces') ? { ...response, ...change }
+      : String(input).includes('stitch-loops') ? { ok: true, loops: [] } : payload());
+  };
+  try {
+    await act(async () => { renderer = create(React.createElement(GoalDetails, {
+      goalId: goal.goalId, goal, threads: [], directReader: true, section: 'overview', surfaceApi: new Api('test'), onBrowseFiles() {},
+    })); });
+    const root = renderer!.root;
+    const click = async (node: ReactTestInstance) => act(async () => { node.props.onClick(); });
+    const button = (text: string) => root.find(node => node.type === 'button' && node.children.includes(text));
+    const next = () => root.findByProps({ className: 'goal-home-step' }).findByType('h3').children.join('');
+    const idea = (title: string) => root.findByProps({ className: 'goal-home-ideas' })
+      .findAllByType('button').find(row => row.findByType('b').children.join('').includes(title))!;
+    const refresh = async (override: object) => {
+      change = override;
+      await click(root.findByProps({ 'aria-label': t('a2ui.refresh') }));
+    };
+    await act(async () => {
+      root.findByProps({ 'data-testid': 'managed-goal-surface' }).props.onClick();
+      await import('../src/components/GoalSurfaceRenderer');
+    });
+    assert.ok(next().includes('Missing link'));
+    assert.equal(root.findAllByProps({ className: 'goal-home-monitoring' }).length, 0);
+    assert.ok(button(t('loopx.home.more')));
+    assert.ok(root.findAll(node => node.children.includes('Live monitoring')).length);
+    await click(root.findByProps({ className: 'gs-section-toggle' }));
+    assert.ok(root.findByProps({ className: 'gs-evidence' }).findAll(node => node.children.includes(finding.detail)).length);
+    await click(idea(t('loopx.home.compare')));
+    assert.equal(root.findAllByType('article').length, 2);
+    assert.equal(root.findAllByProps({ 'data-action': 'select_solution' }).length, 0);
+    await click(button(t('loopx.home.adopt')));
+    assert.equal(next(), t('loopx.home.compare'));
+    await click(button(t('loopx.home.undo')));
+    await click(idea(t('loopx.home.recheck', 'Errors')));
+    assert.ok(root.findAll(node => node.children.includes(t('a2ui.metric.stale'))).length);
+    assert.ok(root.findAll(node => node.children.includes(t('loopx.home.noBaseline'))).length);
+    await click(root.findByProps({ 'aria-label': t('common.close') }));
+    await click(idea('Ordering matters'));
+    assert.ok(root.findAll(node => node.children.includes('Reverse two items')).length);
+    await click(button(t('loopx.home.adopt')));
+    assert.ok(next().includes('Ordering matters'));
+    await click(button(t('loopx.home.draft')));
+    const draft = () => root.findByType('textarea');
+    assert.ok(draft().props.value.includes('Reverse two items'));
+    await act(async () => draft().props.onChange({ target: { value: 'Keep these edits' } }));
+    await refresh({});
+    assert.ok(!JSON.stringify(renderer!.toJSON()).includes(t('loopx.home.basisChanged')));
+    await refresh({ dataModel: { ...data, hypotheses: [{ ...data.hypotheses[0], id: 'new-trial' }] } });
+    assert.ok(next().includes('Missing link'));
+    assert.equal(draft().props.value, 'Keep these edits');
+    assert.ok(JSON.stringify(renderer!.toJSON()).includes(t('loopx.home.basisChanged')));
+    await click(root.findByProps({ 'aria-label': t('common.close') }));
+    await refresh({ dataModel: { ...data, evidence: [], hypotheses: [], solutions: [], metric: { ...data.metric, freshness: 'unavailable' } } });
+    assert.equal(next(), t('loopx.home.counter'));
+    await click(root.findByProps({ className: 'gs-section-toggle' }));
+    assert.ok(root.findAll(node => node.children.includes(data.memory[0].text)).length);
+    assert.ok(!JSON.stringify(renderer!.toJSON()).includes('Errors'));
+    for (const override of [{ source: 'agent_override' }, { validationError: 'Refused' }, { goalId: 'other' }]) {
+      await refresh(override);
+      assert.equal(root.findAllByProps({ className: 'goal-home' }).length, 0);
+    }
+    assert.ok(calls.every(method => method === 'GET'));
+  } finally { globalThis.fetch = saved; await act(async () => renderer?.unmount()); Reflect.deleteProperty(globalThis, 'document'); }
+});
+
+test('Real task alternatives retire on an owner gate and use a different task when one closes', () => {
+  const rows = [item('a', 'Prepare the index'), item('b', 'Test the search')];
+  const work = (items: typeof rows) => parseGoalDetail(payload({ agent_todos: { items } }), goal.goalId);
+  const before = goalHome(work(rows), goal, null).directions;
+  const pair = before.find(row => row.reason.includes('Prepare the index') && row.reason.includes('Test the search'));
+  assert.ok(pair && pair.destination === 'draft');
+  assert.ok(before.some(row => row.task?.todoId === 'b'));
+  const one = goalHome(work(rows.slice(0, 1)), goal, null).directions;
+  assert.ok(one.some(row => row.destination === 'draft' && row.title.includes('Prepare the index')));
+  assert.ok(!one.some(row => row.id === pair.id));
+  const acceptance = parseObservation({ schema_version: 'goal_acceptance_observation_projection_v0', goal_id: goal.goalId,
+    goal_acceptance_contract: { acceptance_tree: { schema_version: 'loopx_goal_acceptance_tree_v0', revision: 2,
+      gates: [{ id: 'index', title: 'Verify coverage', verdict: 'failed', threshold: { operator: '>=', value: 98, unit: '%' } }],
+      pending_owner_gate: { gate_id: 'proposal', reason: 'Change the threshold' } } } });
+  const changed = goalHome(work(rows), { ...goal, acceptance }, acceptance!.contract!.acceptanceTree!).directions;
+  assert.equal(changed[0].reason, 'Change the threshold');
+  assert.ok(changed.some(row => row.title.includes('Verify coverage') && row.title.includes('98 %')));
+  assert.ok(!changed.some(row => row.id === pair.id));
+});
