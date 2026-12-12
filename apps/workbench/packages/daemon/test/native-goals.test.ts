@@ -4,6 +4,7 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
+import { PiRpcAdapter } from '../src/adapters/pi.js';
 import { CodexAppServerAdapter } from '../src/adapters/codex.js';
 import { ClaudeAcpAdapter } from '../src/adapters/claude.js';
 import { ZcodeAdapter } from '../src/adapters/zcode.js';
@@ -125,6 +126,79 @@ test('zcode waits for native failure cleanup before releasing the goal turn', { 
     assert.equal((await s.prompt(input('hello'), hooks([]))).stopReason, 'end_turn');
   } finally { await s.close(); }
 });
+
+for (const [agent, Adapter] of [['pi', PiRpcAdapter], ['codex', CodexAppServerAdapter]] as const) {
+  test(agent + ' accepts priority guidance once without interrupting the active turn', { timeout: 10_000 }, async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'goal-queue-'));
+    const store = new Store(dir);
+    const adapter = new Adapter([process.execPath, join(here, 'fixtures', 'fake-' + agent + '.mjs')]);
+    const manager = new ThreadManager(store, new Map([[agent, adapter]]), [dir], new AttachmentStore(dir));
+    try {
+      const { id } = await manager.createThread({ agent, cwd: dir });
+      const events = () => manager.listEvents(id, 0);
+      const waitFor = async (type: string) => {
+        const deadline = Date.now() + 4000;
+        while (!events().some(e => e.type === type)) {
+          assert.ok(Date.now() < deadline, type);
+          await new Promise(resolve => setTimeout(resolve, 10));
+        }
+      };
+      const queue = async (text: string) => {
+        const result = await manager.startTurn(id, { text, fromUser: true, queue: true });
+        assert.ok('queued' in result);
+        return result.id;
+      };
+      const first = await manager.startTurn(id, { text: 'slow reason', fromUser: true });
+      assert.ok('turnId' in first);
+      await waitFor(agent === 'codex' ? 'reasoning.delta' : 'tool.start');
+      const later = await queue('next turn');
+      const guided = await queue('check the sample');
+      assert.equal(manager.threadView(id).queued[1].prioritize, true);
+      const sent = manager.sendQueuedNow(id, guided);
+      await assert.rejects(manager.sendQueuedNow(id, guided), /no such waiting message/);
+      await sent;
+      assert.deepEqual(events().filter(e => e.type === 'turn.steered').map(e => [e.turnId, e.data.text]), [[first.turnId, 'check the sample']]);
+      assert.equal(manager.activeTurnId(id), first.turnId);
+      assert.deepEqual(manager.threadView(id).queued.map(q => q.id), [later]);
+      // Slash controls need their normal command parser.
+      const command = await queue('/compact');
+      await manager.sendQueuedNow(id, command);
+      assert.deepEqual(manager.threadView(id).queued.map(q => q.id), [command, later]);
+      if (agent === 'pi') {
+        const rejected = await queue('reject guidance');
+        await manager.sendQueuedNow(id, rejected);
+        assert.match(manager.threadView(id).queued[0].error!, /guidance declined/);
+        assert.equal(events().filter(e => e.type === 'turn.steered').length, 1);
+      }
+      assert.equal(events().filter(e => e.type === 'turn.started').length, 1);
+      assert.equal(events().some(e => e.type === 'turn.done' || e.type === 'turn.error'), false);
+      // Stop is permitted while the priority request is awaiting its reply.
+      const pending = agent === 'pi' ? manager.threadView(id).queued[0].id : await queue('last detail');
+      const sending = manager.sendQueuedNow(id, pending);
+      const { dropped } = await manager.cancelTurn(id);
+      await sending;
+      await waitFor('turn.done');
+      assert.equal(events().find(e => e.type === 'turn.done')?.data.stopReason, 'cancelled');
+      const errors = manager.threadView(id).queued;
+      const accepted = events().filter(e => e.type === 'turn.steered').map(e => e.data.text);
+      assert.deepEqual(dropped, ['/compact', 'next turn']);
+      if (agent === 'pi') {
+        assert.deepEqual(accepted, ['check the sample']);
+        assert.deepEqual(errors.map(q => q.id), [pending]);
+        assert.match(errors[0].error!, /guidance declined/);
+        assert.deepEqual((await manager.cancelTurn(id)).dropped, ['reject guidance']);
+      } else {
+        assert.deepEqual(accepted, ['check the sample', 'last detail']);
+      }
+      assert.deepEqual(manager.threadView(id).queued, []);
+      assert.equal(events().filter(e => e.type === 'turn.started').length, 1);
+    } finally {
+      await manager.shutdown();
+      store.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+}
 
 test('goal controls reject during startup and bypass a full queue without releasing the running turn', { timeout: 10_000 }, async () => {
   const dir = mkdtempSync(join(tmpdir(), 'loochat-goal-test-'));

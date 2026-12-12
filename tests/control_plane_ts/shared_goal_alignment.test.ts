@@ -628,7 +628,7 @@ test("a non-boolean open lane replan flag is rejected", () => {
 test("work_items project deterministic peer_frontiers, all four opportunity kinds, and idle discovery", () => {
   const workRequest = (agentId: string, workItems: unknown[]) => ({
     schema_version: "shared_goal_alignment_request_v0",
-    goal_id: "personal-loopx-maintenance",
+    goal_id: "sample-project-maintenance",
     agent_id: agentId,
     source_basis: {
       revision_basis: "canonical_todo_snapshot",

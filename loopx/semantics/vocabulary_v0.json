@@ -471,7 +471,7 @@
         "unsettled_host_turn_recovery": "A host Turn is unsettled and must be recovered before anything else: the selected Todo and action portfolio are dropped, and normal, recovery and self-repair delivery are refused. Three unchanged admissions for the same owed identity exhaust the allowance; the typed recovery owner then projects blocked_wait until receipt progress or explicit owner resume, without erasing the original debt."
       },
       "producers": [
-        "loopx/control_plane/work_items/action_selection_contract.py::build_action_selection_recovery_fields",
+        "loopx/control_plane/work_items/action_selection_admission.ts::actionSelectionRecoveryFields",
         "loopx/control_plane/quota/run_decision.ts::taskOrchestrationEffectiveAction",
         "loopx/control_plane/quota/run_decision.ts::quotaEffectiveAction",
         "loopx/control_plane/quota/run_decision.ts::resolveQuotaRunDecision",

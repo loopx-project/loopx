@@ -119,6 +119,8 @@ export interface AgentSession {
   /** Returns true if the change applied to the live session; false means the session must restart. */
   setEffort?(effort: EffortLevel): Promise<boolean>;
   prompt(input: TurnInput, hooks: TurnHooks): Promise<TurnResult>;
+  /** Submit plain guidance to the live turn. Undefined means nothing was sent. */
+  steer?(text: string): Promise<void> | undefined;
   /** Native controls that can run without queueing behind the current goal. */
   controlGoal?(action: GoalControl): Promise<string>;
   /** The native goal right now, for the goal card. Null when there is none. */
@@ -382,6 +384,8 @@ export interface AgentAdapter {
    *  any preparation inside prompt). Otherwise the manager emits it just before calling prompt. */
   readonly reportsPromptSent?: boolean;
   readonly capabilities: {
+    /** Priority text can be submitted directly to an active turn. */
+    steering?: boolean;
     oarSessionStatus?: boolean;
     /** The adapter can inspect existing generated memory; this does not imply generation is enabled. */
     memory?: boolean;

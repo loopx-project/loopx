@@ -27,6 +27,7 @@ from ..todos.quota_summary import (
     select_quota_todo_summaries_with_terminal,
 )
 from ..todos.succession_warning import todo_succession_gap_items
+from ..todos.todo_semantics import todo_scoped_runnable_advancement_count
 from .autonomous_replan_ack import (
     drop_unowned_recorded_replan_acks,
     historical_ack_candidates_with_writeback_order,
@@ -580,6 +581,9 @@ def qualify_replan_writeback(
         agent_vision=agent_vision,
         history_runs=newest_first_runs,
         recovering_writeback_path=recovering_writeback_path,
+        open_runnable_advancement_count=todo_scoped_runnable_advancement_count(
+            agent_todos, agent_id=safe_agent_id,
+        ),
     )
     qualify_todo_stride_meta_goal_writeback(
         agent_vision=agent_vision, semantic_delta=semantic_delta, status_payload=status_payload,

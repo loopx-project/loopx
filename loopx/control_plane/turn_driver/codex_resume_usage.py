@@ -22,6 +22,21 @@ _ANCHOR_BYTES = 256
 _TURN_MARKERS = ("task_started", "task_complete", "turn_aborted")
 
 
+def observe_codex_attempt(
+    observed: list[Mapping[str, Any]], observer: Callable[[Mapping[str, Any]], None] | None,
+) -> None:
+    """Emit one measured attempt even when the same thread supplied a second reply."""
+    if not observed or observer is None or not all(observed):
+        return
+    if len(observed) == 1:
+        observer(observed[0])
+    elif len(observed) == 2 and observed[0]["model"] == observed[1]["model"]:
+        observer({"model": observed[0]["model"], **{
+            key: observed[0][key] + observed[1][key]
+            for key in _COUNTER_FIELDS if all(key in part for part in observed)
+        }})
+
+
 def codex_usage_counts(value: object) -> dict[str, int] | None:
     if not isinstance(value, Mapping):
         return None

@@ -389,7 +389,7 @@ def build_codex_cli_host_runner(
             "runtime_root": runtime_root,
             "project": project,
             "codex_bin": args.codex_bin,
-            "sandbox": args.codex_sandbox,
+            "sandbox": "read-only" if operation_tools and args.codex_sandbox is None else args.codex_sandbox,
             "model": args.codex_model,
             "reasoning_effort": args.codex_reasoning_effort,
             "mcp_server": args.codex_mcp_server_json,
@@ -423,6 +423,7 @@ def build_codex_cli_host_runner(
         if (directory := getattr(args, "codex_write_dir", None)) is not None:
             options["write_directory"] = directory
         optional_options = {
+            "agent_choice": choice.answer if (choice := getattr(args, "_agent_choice", None)) else None,
             "on_session_stored": on_session_stored,
             "on_usage_observed": on_usage_observed,
             "finalize_request": finalize_request,

@@ -4,11 +4,10 @@ import shlex
 from collections.abc import Mapping
 from typing import Any, NamedTuple
 
-from ...command_invocation import loopx_cli_argv
+from ...command_invocation import candidate_discovery_argv, loopx_cli_argv
 from ...install_contract import render_host_cli_command
 from ..agents.capability_gate import runtime_capabilities_for_cli_projection
 from ..todos.contract import normalize_todo_id
-from ..quota.effective_action import EffectiveAction
 
 
 def render_cli_command_prefix(
@@ -101,60 +100,33 @@ def apply_action_selection_cli_gate(
     if not action_portfolio_requires_explicit_selection(payload):
         return
     actions = channel.get("next_cli_actions")
-    command_template = (
-        actions[0]
-        if isinstance(actions, list)
-        and len(actions) == 1
-        and isinstance(actions[0], str)
-        else None
-    )
     channel["next_cli_actions"] = []
+    error = "explicit action selection requires one typed quota command template"
+    if not isinstance(actions, list) or len(actions) != 1 or not isinstance(actions[0], str):
+        raise RuntimeError(error)
+    try:
+        tokens = shlex.split(actions[0])
+        split = tokens.index("--format") + 2
+    except ValueError as exc:
+        raise RuntimeError(error) from exc
+    if (tokens[0] != loopx_cli_argv()[0] or split < 3
+            or tokens[split - 1:split + 2] != ["json", "quota", "should-run"]):
+        raise RuntimeError(error)
     goal_id = str(payload.get("goal_id") or "").strip()
-    command_args_template: str | None = None
-    route_prefix = "loopx --format json"
-    if command_template:
-        try:
-            command_tokens = shlex.split(command_template)
-        except ValueError:
-            command_tokens = []
-        try:
-            format_index = command_tokens.index("--format")
-        except ValueError:
-            format_index = -1
-        if (
-            format_index >= 1
-            and command_tokens[format_index : format_index + 2]
-            == ["--format", "json"]
-            and command_tokens[0] == loopx_cli_argv()[0]
-        ):
-            command_args_template = shlex.join(command_tokens[format_index + 2 :])
-            route_prefix = shlex.join(command_tokens[: format_index + 2])
-        else:
-            route_prefix = "loopx --format json"
-    if command_args_template is None:
-        raise RuntimeError(
-            "explicit action selection requires one typed quota command template"
-        )
-    channel.update(
-        {
-            "selection_required": True,
-            "selection_policy_ref": "$.action_portfolio.selection_policy",
-            "spend_policy": (
-                "no delivery or quota spend until one eligible action is "
-                "explicitly bound by rerunning quota in this turn"
-            ),
-            "selection_command": {
-                "schema_version": "action_selection_cli_command_v1",
-                "route_prefix": route_prefix,
-                "command_args_template": command_args_template,
-                "candidate_discovery_args": (
-                    "todo list"
-                    f" --goal-id {shlex.quote(goal_id)}"
-                    " --role agent --status open --limit 50"
-                ),
-            },
-        }
-    )
+    channel.update({
+        "selection_required": True,
+        "selection_policy_ref": "$.action_portfolio.selection_policy",
+        "spend_policy": (
+            "no delivery or quota spend until one eligible action is "
+            "explicitly bound by rerunning quota in this turn"
+        ),
+        "selection_command": {
+            "schema_version": "action_selection_cli_command_v1",
+            "route_prefix": shlex.join(tokens[:split]),
+            "command_args_template": shlex.join(tokens[split:]),
+            "candidate_discovery_args": shlex.join(candidate_discovery_argv(goal_id)),
+        },
+    })
 
 
 def delivery_spend_allowed(
@@ -175,7 +147,7 @@ def action_selection_context(payload: Mapping[str, Any]) -> dict[str, Any]:
     for field, keys in (
         ("selected_todo", ("todo_id", "selection_binding")),
         ("autonomous_replan_obligation", ("selection_binding",)),
-        ("action_selection_qualification", ("state", "requested_todo_id", "recovery_action")),
+        ("action_selection_qualification", ("state", "requested_todo_id", "recovery_action", "reason")),
         ("execution_preparation", ("schema_version", "state", "todo_id", "delivery_allowed")),
     ):
         raw = payload.get(field)
@@ -208,19 +180,6 @@ def _selection_projection(method: str, payload: Mapping[str, Any], *,
     return result
 
 
-def current_action_selection_admission(
-    payload: Mapping[str, Any], *, requested_todo_id: str,
-    agent_must_attempt: bool, agent_delivery_allowed: bool | None,
-) -> tuple[str | None, bool]:
-    result = _selection_projection("work_item.action_selection.admission.project", payload,
-        requested_todo_id=requested_todo_id, agent_must_attempt=agent_must_attempt,
-        agent_delivery_allowed=agent_delivery_allowed)
-    selected, admitted = result.get("selected_todo_id"), result.get("admitted")
-    if (selected is not None and not isinstance(selected, str)) or type(admitted) is not bool:
-        raise TypeError("typed action selection returned invalid admission facts")
-    return selected, admitted
-
-
 class SelectionAdmission(NamedTuple):
     selected_todo_id: str | None
     admitted: bool
@@ -238,10 +197,13 @@ def decision_selection_admission(
     must_attempt = agent.get("must_attempt") is True
     raw = agent.get("delivery_allowed")
     delivery = raw if isinstance(raw, bool) else None
-    selected, admitted = current_action_selection_admission(
-        payload, requested_todo_id=requested_todo_id,
-        agent_must_attempt=must_attempt, agent_delivery_allowed=delivery,
+    result = _selection_projection(
+        "work_item.action_selection.admission.project", payload,
+        requested_todo_id=requested_todo_id, agent_must_attempt=must_attempt, agent_delivery_allowed=delivery,
     )
+    selected, admitted = result.get("selected_todo_id"), result.get("admitted")
+    if (selected is not None and not isinstance(selected, str)) or type(admitted) is not bool:
+        raise TypeError("typed action selection returned invalid admission facts")
     return SelectionAdmission(selected, admitted, must_attempt, delivery)
 
 
@@ -260,90 +222,22 @@ def action_selection_needs_recovery(
     return required
 
 
-def action_selection_recovery_fields(
-    recovery: dict[str, Any],
-) -> dict[str, Any]:
-    """Complete the one preflight result in the owning projection module."""
+def build_action_selection_recovery_fields(payload: Mapping[str, Any]) -> dict[str, Any]:
+    """Project only a closed refusal. The caller already resolved the current binding."""
+    result = _selection_projection(
+        "work_item.action_selection.recovery.project",
+        {"action_selection_qualification": payload.get("action_selection_qualification")},
+        agent_must_attempt=False, agent_delivery_allowed=False,
+    )
+    recovery = result.get("fields")
+    if result.get("required") is not True or not isinstance(recovery, dict):
+        raise RuntimeError("selection recovery requires a deferred or rejected state")
     recovery["execution_obligation"] = {
-        "must_attempt_work": False,
-        "kind": EffectiveAction.QUOTA_SKIP.value,
-        "delivery_allowed": False,
-        "notify_is_execution_gate": False,
-        "reason": recovery["recommended_action"],
+        "must_attempt_work": False, "kind": recovery["effective_action"], "delivery_allowed": False,
+        "notify_is_execution_gate": False, "reason": recovery["recommended_action"],
         "spend_policy": "no quota spend until an eligible Todo is selected",
     }
     return recovery
-
-
-def build_action_selection_recovery_fields(
-    payload: Mapping[str, Any],
-) -> dict[str, Any]:
-    """Construct the closed root facts for one typed selection refusal."""
-
-    qualification = payload.get("action_selection_qualification")
-    if not isinstance(qualification, Mapping):
-        raise RuntimeError("selection recovery requires a typed qualification")
-    qualification_state = str(qualification.get("state") or "")
-    if qualification_state not in {"deferred", "rejected"}:
-        raise RuntimeError("selection recovery requires a deferred or rejected state")
-    qualification_reason = str(
-        qualification.get("reason") or "candidate_not_currently_eligible"
-    )
-    deferred = qualification_state == "deferred"
-    auxiliary_monitor = (
-        qualification_reason
-        == "auxiliary_monitor_not_selectable_in_advancement_lane"
-    )
-    error_code = (
-        "quota_action_selection_deferred"
-        if deferred
-        else "quota_action_selection_rejected"
-    )
-    recovery = {
-        "ok": False,
-        "spend_allowed_now": False,
-        "spend_after_validation": False,
-        "decision": "skip",
-        "should_run": False,
-        "normal_delivery_allowed": False,
-        "recovery_delivery_allowed": False,
-        "self_repair_allowed": False,
-        "capability_repair_allowed": False,
-        "workspace_repair_allowed": False,
-        "actionable_by_codex": False,
-        # An unadmitted selection grants no safe bypass either: the heartbeat
-        # task body reads safe_bypass_allowed as permission to run one bounded
-        # step and spend, so the refusal must close that authority too.
-        "safe_bypass_allowed": False,
-        "safe_bypass_kind": None,
-        "safe_bypass_policy": None,
-        "effective_action": EffectiveAction.QUOTA_SKIP.value,
-        "state": error_code,
-        "waiting_on": "codex",
-        "status": error_code,
-        "error_code": error_code,
-        "reason": (
-            "explicit action selection was deferred by the current "
-            f"delivery frontier: {qualification_reason}"
-            if deferred
-            else "explicit action selection is not currently eligible: "
-            f"{qualification_reason}"
-        ),
-        "recommended_action": (
-            "handle the current delivery preemption, then rerun quota "
-            "should-run with the same --turn-instance-id; omit --todo-id "
-            "first when a refreshed action portfolio is needed"
-            if deferred
-            else "the due monitor is visible as auxiliary context, not an "
-            "independently selectable action in the current advancement lane; "
-            "choose a current advancement Todo, or rerun after the monitor "
-            "becomes the hard lane"
-            if auxiliary_monitor
-            else "rerun quota should-run with the same --turn-instance-id "
-            "without --todo-id, then choose a currently eligible Todo"
-        ),
-    }
-    return action_selection_recovery_fields(recovery)
 
 
 def apply_action_selection_recovery_projection(payload: dict[str, Any]) -> bool:

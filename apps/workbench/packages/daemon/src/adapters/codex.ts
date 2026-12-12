@@ -970,6 +970,14 @@ class CodexSession implements AgentSession {
       approvalsReviewer: codex.approvalsReviewer, sandboxPolicy: this.overrides.sandboxPolicy });
   }
 
+  steer(text: string): Promise<void> | undefined {
+    const turn = this.turn;
+    if (!turn?.id || turn.awaitingId || turn.compact || turn.cancelRequested) return;
+    return this.peer.request('turn/steer', {
+      threadId: this.agentSessionId, expectedTurnId: turn.id, input: [{ type: 'text', text }],
+    });
+  }
+
   async cancel(): Promise<void> {
     const turn = this.turn;
     if (!turn) return;
@@ -1096,6 +1104,7 @@ export class CodexAppServerAdapter implements AgentAdapter {
   readonly icon = CODEX_METADATA.icon;
   readonly installGuide = CODEX_METADATA.installGuide;
   readonly capabilities = {
+    steering: true,
     memory: true,
     realtimeVoice: true,
     workModes: ['execute', 'plan'] as const,

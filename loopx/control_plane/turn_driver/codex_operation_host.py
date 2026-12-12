@@ -13,6 +13,7 @@ import os
 import shutil
 import time
 from collections.abc import Mapping
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -42,61 +43,6 @@ from .operation_requests import (
 
 TRANSPORT = "app-server-operation-tools-v0"
 _RUNNING_GOAL_CHECK_SECONDS = 1.0
-
-
-def _downgrade_fold_to_keep_raw(
-    request: Mapping[str, Any],
-    fold: Mapping[str, Any],
-    *,
-    reason: str,
-) -> dict[str, Any]:
-    downgraded = {
-        **dict(fold),
-        "operator": "KeepRaw",
-        "status": "fallback_keep_raw",
-        "fallback_reason": reason,
-        "preserves_raw_state": True,
-        "preserves_prefix_kv": True,
-        "history_erasure_mode": "retain_native_keep_raw",
-        "host_capabilities": list(CODEX_APP_SERVER_HOST_CAPABILITIES.supported_capabilities),
-        "replacement_text": None,
-        "bytes_saved": 0,
-        "net_savings_tokens": None,
-        "error_observation": f"Codex app-server semantic-unit fold kept raw history ({reason}).",
-    }
-    return {**dict(request), "semantic_unit_fold": downgraded}
-
-
-def _apply_in_session_semantic_unit_fold_revert(
-    session: CodexChatAgentSession,
-    request: Mapping[str, Any],
-    *,
-    binding_resumed: bool,
-) -> Mapping[str, Any]:
-    """Execute real ``thread/revert(beforeTurnId)`` for committed in-session folds, failing open to KeepRaw."""
-    raw_fold = request.get("semantic_unit_fold")
-    if not (
-        binding_resumed
-        and isinstance(raw_fold, Mapping)
-        and raw_fold.get("operator") == "FoldToReceipt"
-        and raw_fold.get("history_erasure_mode") == "in_session_surface_replace"
-    ):
-        return request
-    reclaim_bounds = raw_fold.get("reclaim_bounds")
-    raw_before_turn = (
-        raw_fold.get("before_turn_id")
-        or raw_fold.get("anchor_turn_id")
-        or (reclaim_bounds.get("before_turn_id") if isinstance(reclaim_bounds, Mapping) else None)
-    )
-    before_turn_id = raw_before_turn.strip() if isinstance(raw_before_turn, str) else ""
-    if not before_turn_id:
-        return _downgrade_fold_to_keep_raw(request, raw_fold, reason="missing_revert_anchor")
-    try:
-        session.revert_before_turn(before_turn_id)
-    except (CodexChatAgentError, ValueError):
-        return _downgrade_fold_to_keep_raw(request, raw_fold, reason="host_revert_failed")
-    updated_fold = {**dict(raw_fold), "reverted_before_turn_id": before_turn_id}
-    return {**dict(request), "semantic_unit_fold": updated_fold}
 
 
 def run_codex_operation_host(
@@ -207,6 +153,16 @@ def run_codex_operation_host(
     session = None
     binding_committed = False
     native_turn_id = ""
+
+    @contextmanager
+    def _guarded_operation_launch():
+        with admission.launch_lifetime(operation="codex_operation_process_launch"):
+            if worker is None:
+                from ...workflow_skill_install import prepare_codex_workflow_skills
+
+                prepare_codex_workflow_skills(Path(profile["codex_home"]))
+            yield
+
     try:
         session = CodexChatAgentSession.start(
             codex_bin=codex_bin,
@@ -221,8 +177,9 @@ def run_codex_operation_host(
             resume_thread_id=binding["session_id"] if binding else None,
             dynamic_tools=[operations.OPERATION_TOOL],
             host_config=host_config,
+            managed_context_reader=worker is None,
             **({"worker_identity": worker} if worker is not None else {}),
-            launch_guard=lambda: admission.launch_lifetime(operation="codex_operation_process_launch"),
+            launch_guard=_guarded_operation_launch,
             response_timeout_sec=30 if timeout_seconds is None else min(timeout_seconds, 30),
             hard_timeout_sec=timeout_seconds,
             idle_timeout_sec=180 if timeout_seconds is None else min(timeout_seconds, 180),
@@ -305,12 +262,7 @@ def run_codex_operation_host(
             admission.require_running(operation="codex_operation_turn_continue")
             next_goal_check = time.monotonic() + _RUNNING_GOAL_CHECK_SECONDS
 
-        request = _apply_in_session_semantic_unit_fold_revert(
-            session,
-            request,
-            binding_resumed=binding is not None,
-        )
-        input_text, result_schema = prepare_codex_cli_input(request)
+        input_text, result_schema = prepare_codex_cli_input(request, local_kernel=worker is None)
         result = session.send(
             input_text
             + "\nUse loopx_operation for context/pending/prepare/inspect/consume/report. "

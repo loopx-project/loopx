@@ -196,7 +196,9 @@ def test_authored_requirements_survive_capture_projection_and_host(tmp_path, pro
     assert transported['action'] == authority['action']
     for field in ('user', 'execution_policy', 'scheduler'):
         assert transported[field] == envelope[field]
-    assert 'the outer Turn executor owns those effects' in prompt
+    assert 'Do not write LoopX state' not in prompt
+    assert 'aligned with loopx quota mode' in prompt
+    assert 'the outer Turn executor' in prompt
     # A compromised carrier cannot silently remove either the instruction or a
     # separate obligation while retaining the signed action's original digest.
     for carrier, changed_field in (('work_context', 'instruction'),

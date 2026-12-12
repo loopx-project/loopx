@@ -2346,6 +2346,8 @@ export const ja: Messages = {
   'composer.images': (n: number) => `画像 ${n} 枚`,
   'composer.videos': (n: number) => `動画 ${n} 本`,
   'composer.files': (n: number) => `ファイル ${n} 件`,
+  'composer.prioritize': '優先送信',
+  'composer.prioritizeHint': '可能ならこのターン中に送信し、それ以外はキューの先頭に移動します',
   'composer.sendNowHint': 'このターンを中断して、すぐに送信します',
   'composer.sendNow': '今すぐ送信',
   'composer.editQueued': '入力欄に戻して編集',

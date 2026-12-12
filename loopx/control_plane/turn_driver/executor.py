@@ -24,11 +24,6 @@ from ..goals.first_party_host_admission import (
     FirstPartyHostRuntimeRejected,
 )
 from ..goals.goal_vision import normalize_goal_vision_packet
-from ..work_items.delivery_batch_scale import require_delivery_batch_scale
-from ..work_items.delivery_outcome import (
-    explain_turn_scoped_settlement_gap,
-    require_delivery_outcome,
-)
 from . import subagent_execution_topology as subagent
 from .command_validation import (
     TaskValidator,
@@ -135,6 +130,10 @@ from .settlement import (
     turn_effect_resolvers,
 )
 from .transaction import (
+    BLOCKED_TRANSACTION_PHASES,
+    HOST_PROGRESS_OBSERVATION_JSON_MAX_CHARS as HOST_PROGRESS_OBSERVATION_JSON_MAX_CHARS,
+    normalize_material_delivery,
+    TURN_BLOCKED_CLOSEOUT,
     LOOPX_TURN_RESULT_SCHEMA_VERSION,
     STOP_RESULT_KINDS as STOP_HOST_RESULT_KINDS,
     TRANSACTION_PHASES,
@@ -151,7 +150,6 @@ __all__ = [
 LOOPX_TURN_JOURNAL_INSPECTION_SCHEMA_VERSION = "loopx_turn_journal_inspection_v1"
 LOOPX_TURN_TASK_VALIDATION_SCHEMA_VERSION = "loopx_turn_task_validation_v0"
 HOST_AGENT_VISION_JSON_MAX_CHARS = 3_200
-HOST_PROGRESS_OBSERVATION_JSON_MAX_CHARS = 4_096
 HOST_REWARD_MEMORY_REFLECTION_JSON_MAX_CHARS = 2_400
 HOST_PATH_DELTA_MODES = {"", "unchanged", "material_replan"}
 HOST_RESULT_TEXT_LIMITS = (
@@ -529,45 +527,10 @@ def validate_loopx_turn_host_result(
                 errors.append("non-material host results cannot declare optional capability results")
     progress_observation = None
     if material:
-        raw_progress = result.get("progress_observation_json", "")
-        try:
-            from ..work_items.progress_observation import normalize_progress_observation
-
-            if from_journal and "progress_observation" in result:
-                if "progress_observation_json" in result:
-                    raise ValueError("cached progress observation cannot also supply JSON")
-                progress_observation = normalize_progress_observation(result["progress_observation"])
-            elif not isinstance(raw_progress, str):
-                raise ValueError("progress_observation_json must be a JSON string")
-            elif raw_progress.strip():
-                if len(raw_progress) > HOST_PROGRESS_OBSERVATION_JSON_MAX_CHARS:
-                    raise ValueError("progress_observation_json exceeds the Host result limit")
-                progress_observation = normalize_progress_observation(json.loads(raw_progress))
-        except (TypeError, ValueError) as exc:
-            errors.append(f"invalid progress observation: {exc}")
-        try:
-            normalized["delivery_batch_scale"] = require_delivery_batch_scale(
-                result.get("delivery_batch_scale")
-            ).value
-        except ValueError as exc:
-            errors.append(str(exc))
-        try:
-            normalized["delivery_outcome"] = require_delivery_outcome(
-                result.get("delivery_outcome")
-            ).value
-            if not from_journal:
-                # Observation transport does not add a no-spend Host closeout.
-                # Refuse new candidates before preparing an impossible write.
-                # Saved results retain provider readback/recovery: an effect
-                # may already have committed under an older producer.
-                settlement_gap = explain_turn_scoped_settlement_gap(
-                    normalized["delivery_outcome"], None,
-                )
-                if settlement_gap:
-                    errors.append(settlement_gap)
-        except ValueError as exc:
-            errors.append(str(exc))
-
+        delivery, progress_observation = normalize_material_delivery(
+            transaction, result, kind=kind, from_journal=from_journal, errors=errors,
+        )
+        normalized.update(delivery)
         for field in HOST_RESULT_EVIDENCE_LIMITS:
             evidence = _bounded_public_evidence(
                 result,
@@ -810,6 +773,11 @@ def _receipt(
         "completed_phases": list(completed_phases),
         "failed_phase": failed_phase,
     }
+    if TURN_BLOCKED_CLOSEOUT in completed_phases:
+        payload.update(
+            closeout_kind=TURN_BLOCKED_CLOSEOUT, delivery_outcome=result.get("delivery_outcome"),
+            progress_observation=result.get("progress_observation"),
+        )
     return validate_loopx_turn_receipt(
         plan.get("transaction") if isinstance(plan.get("transaction"), dict) else {},
         payload,
@@ -1332,6 +1300,11 @@ def _typed_settlement_stage(
                 "reason_code": exc.reason_code,
             }
 
+    blocked = result.get("delivery_outcome") == "outcome_gap" and "quota_spend" not in completed_phases
+    tail_step = (
+        SettlementStepKind.TERMINAL_CLOSEOUT if terminal_closeout_required
+        else SettlementStepKind.DURABLE_WRITEBACK if blocked else SettlementStepKind.QUOTA_SPEND
+    )
     journal_adapter = TurnSettlementJournalAdapter(
         journal=journal,
         effects=effects,
@@ -1339,13 +1312,7 @@ def _typed_settlement_stage(
         compact_payload=_compact_callback,
         source_effects=source_effects,
         persist_source=persist_source_journal,
-        deferred_release_step=(
-            SettlementStepKind.TERMINAL_CLOSEOUT
-            if source_effects is not None and terminal_closeout_required
-            else (
-                SettlementStepKind.QUOTA_SPEND if source_effects is not None else None
-            )
-        ),
+        deferred_release_step=tail_step if source_effects is not None else None,
     )
 
     terminal_effect = None
@@ -1357,7 +1324,10 @@ def _typed_settlement_stage(
 
     settlement_result = execute_turn_driver_settlement(
         transaction_plan,
-        transaction_phases=TRANSACTION_PHASES,
+        transaction_phases=BLOCKED_TRANSACTION_PHASES if blocked else TRANSACTION_PHASES,
+        blocked_result=({key: result.get(key) for key in (
+            "result_kind", "delivery_outcome", "progress_observation",
+        )} if blocked else None),
         completed_phases=completed_phases,
         writeback_payload=(
             journal.get("writeback")
@@ -1418,16 +1388,22 @@ def _typed_settlement_stage(
         )
 
     settlement_state = settlement_result.value
-    if settlement_state is None or settlement_state.quota_spend is None:
-        raise ValueError(
-            "typed Turn settlement completed without a quota spend receipt"
-        )
+    if settlement_state is None:
+        raise ValueError("typed Turn settlement completed without a receipt")
     outcome = turn_settlement_outcome(settlement_result)
     if outcome is None:
         raise RuntimeError("TypeScript Turn settlement omitted its canonical outcome")
     result = {**result, "result_kind": outcome["result_kind"]}
     completed_phases = [str(phase) for phase in outcome["completed_phases"]]
-    spend_payload = dict(settlement_state.quota_spend)
+    if blocked:
+        if outcome.get("closeout_kind") != TURN_BLOCKED_CLOSEOUT or settlement_state.quota_spend is not None:
+            raise RuntimeError("Blocked Turn requires a Quota no-spend closeout")
+        scheduler_input = dict((settlement_state.writeback or {})["quota_closeout"])
+        journal["completed_phases"] = completed_phases
+    elif settlement_state.quota_spend is not None:
+        scheduler_input = dict(settlement_state.quota_spend)
+    else:
+        raise ValueError("typed Turn settlement completed without a quota spend receipt")
     tail_effect: tuple[SettlementStepKind, str] | None = None
     if source_effects is None:
         persist_journal(journal)
@@ -1435,11 +1411,6 @@ def _typed_settlement_stage(
         effect_id = _journal_committed_effect_id(journal)
         if effect_id is None or persist_source_journal is None:
             raise RuntimeError("source Turn tail admission identity is unavailable")
-        tail_step = (
-            SettlementStepKind.TERMINAL_CLOSEOUT
-            if terminal_closeout_required
-            else SettlementStepKind.QUOTA_SPEND
-        )
         tail_effect = (tail_step, f"{effect_id}#{tail_step.value}")
         journal_adapter.hold_tail(tail_effect[0], tail_effect[1])
 
@@ -1453,7 +1424,7 @@ def _typed_settlement_stage(
             journal_adapter.hold_tail(tail_effect[0], tail_effect[1])
 
     settle_validated_session_candidate(journal, outcome["result_kind"], adopt_session_candidate)
-    scheduler_payload = scheduler(spend_payload)
+    scheduler_payload = scheduler(scheduler_input)
     journal["scheduler"] = scheduler_payload
     run_post_settlement_callback(
         plan=plan,
@@ -1476,7 +1447,7 @@ def _typed_settlement_stage(
             effects=effects,
         )
 
-    completed_phases = list(TRANSACTION_PHASES)
+    completed_phases = list(BLOCKED_TRANSACTION_PHASES if blocked else TRANSACTION_PHASES)
     effects["scheduler_acknowledged"] = bool(scheduler_payload.get("acknowledged"))
     journal.update(
         status="committed",

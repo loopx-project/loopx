@@ -115,6 +115,35 @@ def finish_turn_explore_delivery(
     return refresh
 
 
+def read_original_settlement(
+    *, runtime_root: Path, registry_path: Path, goal_ref: Mapping[str, object] | None,
+    settlement_identity: SettlementIdentity,
+) -> QuotaSettlementReadback:
+    readback = read_heartbeat_settlement(
+        runtime_root, goal_id=settlement_identity.goal_id, agent_id=settlement_identity.agent_id,
+        todo_id=settlement_identity.todo_id, turn_instance_id=settlement_identity.turn_instance_id,
+        replan_obligation_id=settlement_identity.replan_obligation_id,
+        registry_path=registry_path, goal_ref=goal_ref,
+    )
+    if readback is None:
+        raise RuntimeError(EXACT_SETTLEMENT_READBACK_NOT_FOUND)
+    if readback.identity.failure is not None:
+        raise ValueError("original settlement identity unavailable")
+    return readback
+
+
+def quota_closeout_projection(readback: QuotaSettlementReadback) -> dict[str, object]:
+    """Transport the exact Quota owner's answer separately from the model result."""
+    identity = readback.identity.value
+    observation = (readback.writeback_run or {}).get("progress_observation")
+    return {
+        "effect_id": identity.effect_id if identity else None,
+        "replay_phase": readback.replay_phase,
+        "observation_fingerprint": observation.get("fingerprint") if isinstance(observation, Mapping) else None,
+        "progress": readback.progress,
+    }
+
+
 def build_turn_settlement_resolvers(
     *,
     goal_id: str,
@@ -184,21 +213,10 @@ def build_turn_settlement_resolvers(
         return completion
 
     def original_settlement() -> QuotaSettlementReadback:
-        readback = read_heartbeat_settlement(
-            runtime_root,
-            goal_id=settlement_identity.goal_id,
-            agent_id=settlement_identity.agent_id,
-            todo_id=settlement_identity.todo_id,
-            turn_instance_id=settlement_identity.turn_instance_id,
-            replan_obligation_id=settlement_identity.replan_obligation_id,
-            registry_path=registry_path,
-            goal_ref=goal_ref,
+        return read_original_settlement(
+            runtime_root=runtime_root, registry_path=registry_path, goal_ref=goal_ref,
+            settlement_identity=settlement_identity,
         )
-        if readback is None:
-            raise RuntimeError(EXACT_SETTLEMENT_READBACK_NOT_FOUND)
-        if readback.identity.failure is not None:
-            raise ValueError("original settlement identity unavailable")
-        return readback
 
     def writeback_resolver(effect_ref: str) -> dict[str, object]:
         try:
@@ -246,6 +264,10 @@ def build_turn_settlement_resolvers(
                 "effect_ref": effect_ref,
                 "classification": run.get("classification"),
             }
+            if run.get("delivery_outcome") == "outcome_gap":
+                committed["quota_closeout"] = quota_closeout_projection(
+                    original_settlement() if event is None else readback,
+                )
             completion = completion_readback()
             if completion is not None:
                 committed["completion"] = completion
