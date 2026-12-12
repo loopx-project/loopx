@@ -4093,6 +4093,7 @@ export const zh = {
   'loopx.handoff.activationError': '原会话已停用。继续交接以核实托管会话的续跑状态。',
   'loopx.handoff.preparationError': '无法准备托管工作区或通过续跑检查。请核对目标仓库和运行条件后重试。',
   'loopx.handoff.checkContinuation': '正在检查续跑条件',
+  'loopx.handoff.loginWait': '等待模型账号就绪，将自动重试',
   'loopx.handoff.waiting': '等待下一次调度',
   'loopx.handoff.preparing': '正在准备独立工作树',
   'loopx.handoff.workspaceError': '独立工作树不可用。请检查仓库和本地分支。',

@@ -38,7 +38,7 @@ export interface ManagedTurnControlState {
   reason: string | null;
   continueGoal: boolean;
   canPrepare?: boolean;
-  continuation?: { state: string; nextAt: number | null; checkedAt: number | null; worktree: boolean; action: string | null };
+  continuation?: { state: string; nextAt: number | null; checkedAt: number | null; worktree: boolean; action: string | null; loginPending?: boolean };
   replyRoute: string | null;
   replyRoutes: string[];
 }
@@ -287,6 +287,7 @@ export async function inspectManagedTurn(
       nextAt: timestamp(observed.next_eligible_at_ms),
       checkedAt: timestamp(observed.checked_at_ms),
       worktree: observed.independent_worktree === true,
+      ...(observed.state === 'waiting' && observed.reason === 'model_auth_unavailable' ? { loginPending: true } : {}),
       action: typeof observed.action === 'string' ? observed.action : null,
     } : null;
   return {

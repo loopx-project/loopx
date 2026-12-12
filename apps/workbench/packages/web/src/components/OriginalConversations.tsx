@@ -126,6 +126,7 @@ export function continuationNotice(check: ManagedTurnControlState['continuation'
   if (check.state === 'workspace_required') return age < 120_000
     ? note(t('loopx.handoff.preparing')) : note(t('loopx.handoff.workspaceError'), true);
   if (age > 180_000) return note(t('loopx.handoff.outdated'), true);
+  if (check.state === 'waiting' && check.loginPending) return note(t('loopx.handoff.loginWait'), true);
   if (check.state === 'admission_failed') return note(t('loopx.handoff.admissionError'), true);
   if (check.state === 'retained_wait') return note(t('loopx.handoff.retainedWait'));
   if (check.state === 'no_new_work') return note(t('loopx.handoff.noWork'));

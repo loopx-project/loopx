@@ -4091,6 +4091,7 @@ export const ja: Messages = {
   'loopx.handoff.activationError': '元のセッションは停止しました。引き継ぎを続けて自動再開の状態を確認してください。',
   'loopx.handoff.preparationError': '作業場所または継続条件を確認できません。目標のリポジトリを確認し、再試行してください。',
   'loopx.handoff.checkContinuation': '継続条件を確認中',
+  'loopx.handoff.loginWait': 'モデルアカウントの準備が整い次第、自動で再試行します',
   'loopx.handoff.waiting': '次の確認を待機中',
   'loopx.handoff.preparing': '専用の作業ツリーを準備中',
   'loopx.handoff.workspaceError': '作業ツリーを利用できません。リポジトリとブランチを確認してください。',
