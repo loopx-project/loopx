@@ -214,6 +214,7 @@ def report_prompt(request: dict[str, Any], folder: Path) -> str:
         "covering " + coverage + " and material gaps. The " + narrative + " belongs only in editorial_response; "
         "keep normal result summary/evidence public-safe. A validated report generation is distinct from " + delivery + ".\n"
         "Use validated_completion only for this finite generation task after providing the complete editorial response; "
+        "set delivery_outcome to outcome_progress (never surface_only) when returning validated_completion or validated_progress. "
         "future windows and the ongoing monitoring Goal remain open. Use wait or iteration_failed when generation is incomplete.\n"
         + json.dumps({"contract": contract, "editorial_request_path": str(folder / "editorial-request.json"),
             "source_path": str(folder / "source.json"), "REPORTING": request["reporting"]}, ensure_ascii=False))

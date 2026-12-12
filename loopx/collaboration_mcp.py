@@ -1356,12 +1356,12 @@ class Delegations:
 
     def _record_turn_result(
         self, path: Path, row: dict, result: dict, *, publish: bool = True,
-        already_locked: bool = False, unstarted_turn: bool = False,
+        already_locked: bool = False, unstarted_turn: bool = False, resuming_turn_key: str | None = None,
     ) -> None:
         # Keep the bound service seam used by existing recovery/fault-injection callers.
         delegation_validation.record_turn_result(
             self, path, row, result, publish=publish,
-            already_locked=already_locked, unstarted_turn=unstarted_turn,
+            already_locked=already_locked, unstarted_turn=unstarted_turn, resuming_turn_key=resuming_turn_key,
         )
 
     def _receiver_adopted(self, row: dict, binding: dict) -> bool:
@@ -1546,6 +1546,7 @@ class Delegations:
     def _execute(self, path: Path, row: dict, binding: dict) -> None:
         request_id = row["identity"]["request_id"]
         execution = self._execution_arguments(binding, row["identity"]["operation_id"])
+        resuming = row.get("turn_key") is not None
         try:
             self._raise_if_stop_requested(path)
             if row["status"] == "prepared":
@@ -1568,26 +1569,23 @@ class Delegations:
                 # A prelaunch source refusal clears this private Host input in
                 # finally. Recreate the same original-operation input before a
                 # later authorized resume, without creating a new operation.
+                turn_key, selector, context = delegation_validation.execution_turn_arguments(self, row, binding)
+                resuming = turn_key is not None
                 self._write_delegation_bootstrap(row, binding)
-                turn_key = delegation_validation.matching_turn_key(self, row, binding)
-                selector = (
-                    ["--resume-turn-key", turn_key] if turn_key
-                    else [*((["--todo-id", binding["todo_id"]]) if binding["todo_id"] is not None else []),
-                          "--turn-instance-id", self._turn_instance_id(row)]
-                )
-                from .control_plane.collaboration.delegation_context import delegated_turn_context_arguments
-                context = delegated_turn_context_arguments(self, row) if turn_key is None else []
                 result = self._run_turn_once(
-                    path, row, binding, *selector, post_args=tuple(context), execution=execution, with_lease=True,
+                    path, row, binding, *selector, post_args=context, execution=execution, with_lease=True,
                 )
-                self._record_turn_result(path, row, result, unstarted_turn=turn_key is None and "turn_key" not in row)
+                self._record_turn_result(path, row, result, unstarted_turn=turn_key is None and "turn_key" not in row,
+                                         resuming_turn_key=turn_key)
+                if row["status"] == "running":
+                    return
                 if row["status"] == "prepared":
                     return  # Native lane refused before this operation launched a Host.
         finally:
-            # The compatibility bootstrap is private host input.  Keeping it
-            # after the host returns (including an exception or timeout) makes
-            # an otherwise clean Git worktree fail canonical validation.
-            self._clear_delegation_bootstrap(row, binding)
+            # The original Host may still need its input even if the fenced
+            # observation write failed. A returned Turn or Stop owns cleanup.
+            if not (resuming and row["status"] == "running"):
+                self._clear_delegation_bootstrap(row, binding)
         try:
             result = row["turn_result"]
             needs_settlement = result.get("status") != "committed" or result.get("result_kind") != "validated_progress"

@@ -4,7 +4,7 @@ import { defaultGoalPermission, fetchGoalBar, fetchGoalCapabilities, fetchGoalWo
   type GoalAgentCapability, type GoalBarRead, type GoalBinding, type GoalPermission, type GoalPreview, type GoalWorkspace } from '../loopx/launch';
 import { t } from '../i18n';
 import { Dialog } from './Dialog';
-import { IconCheck, IconHand, IconShield, LooMark } from './icons';
+import { IconCheck, IconHand, IconShield, IconShieldAlert, LooMark } from './icons';
 import { Popover } from './Popover';
 import type { Api } from '../api';
 import type { LoopSuggestedSchedule } from '../loopx/discovery';
@@ -24,23 +24,26 @@ export function LoopxToggle({ active, onToggle, disabledReason }: { active: bool
   );
 }
 
-/** The two levels of a Goal conversation, in the place the ordinary conversation has its three. */
-export function GoalPermissionPicker({ capability, value, onChange, disabled = false }: { capability: GoalAgentCapability | undefined; value: GoalPermission; onChange: (p: GoalPermission) => void; disabled?: boolean }) {
-  const Icon = value === 'workspace_auto' ? IconShield : IconHand;
+const permissionIcon = (p: GoalPermission) => p === 'full_access' ? IconShieldAlert : p === 'workspace_auto' ? IconShield : IconHand;
+
+export function GoalPermissionPicker({ capability, value, onChange, disabled = false, openSignal }: { capability: GoalAgentCapability | undefined; value: GoalPermission; onChange: (p: GoalPermission) => void; disabled?: boolean; openSignal?: number }) {
+  const Icon = permissionIcon(value);
   return (
-    <Popover disabled={disabled} label={t('loopx.goal.permission')} triggerClassName="tool-btn icon-only composer-permission composer-goal-permission" triggerLabel={`${t('loopx.goal.permission')}：${permissionCopy(value, capability).label}`} triggerTitle={permissionCopy(value, capability).hint}
+    <Popover openSignal={openSignal} disabled={disabled || !capability} label={t('loopx.goal.permission')} triggerClassName="tool-btn icon-only composer-permission composer-goal-permission" triggerLabel={`${t('loopx.goal.permission')}：${permissionCopy(value, capability).label}`} triggerTitle={permissionCopy(value, capability).hint}
       trigger={<><Icon size={16} /><span className="composer-goal-permission-name">{permissionCopy(value, capability).label}</span></>}>
       {(close) => <>
         <div className="pop-title">{t('loopx.goal.permissionTitle')}</div>
         {(capability?.permissions ?? []).map((p) => {
-          const ItemIcon = p.id === 'workspace_auto' ? IconShield : IconHand;
+          const ItemIcon = permissionIcon(p.id);
+          const reason = p.reason === 'full_access_unavailable' ? t('loopx.goal.perm.full_access.unavailable')
+            : p.reason === 'read_only_unavailable' ? t('loopx.goal.perm.read_only.unavailable') : p.reason;
           return (
             <button key={p.id} type="button" role="menuitemradio" aria-checked={p.id === value} aria-disabled={disabled || !p.available} disabled={disabled || !p.available}
-              className="pop-item" title={p.reason} onClick={() => { onChange(p.id); close(); }}>
+              className="pop-item" title={reason} onClick={() => { onChange(p.id); close(); }}>
               <span className="pop-item-icon"><ItemIcon size={18} /></span>
               <span className="pop-item-text">
                 <span className="pop-item-label">{permissionCopy(p.id, capability).label}</span>
-                <span className="pop-item-hint">{p.available ? permissionCopy(p.id, capability).hint : p.reason}</span>
+                <span className="pop-item-hint">{p.available ? permissionCopy(p.id, capability).hint : reason}</span>
               </span>
               {p.id === value && <span className="pop-item-check"><IconCheck size={16} /></span>}
             </button>

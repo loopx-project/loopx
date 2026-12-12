@@ -423,7 +423,7 @@ def test_status_server_data_and_post_routes_reject_foreign_and_blank_origins(
         server.server_close()
 
 
-@pytest.mark.parametrize("bad_host", ["0.0.0.0", "::", "192.168.1.20", "example.com"])
+@pytest.mark.parametrize("bad_host", ["0.0.0.0", "::", "192.0.2.20", "example.com"])
 def test_serve_status_rejects_non_loopback_bind_even_in_read_only_mode(
     bad_host: str, tmp_path
 ) -> None:
