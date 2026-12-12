@@ -289,6 +289,19 @@ export function normalizePreviewOrigins(raw: readonly string[] | string | undefi
   return [...seen].sort();
 }
 
+const PLUGIN_EMBED_FRAME_ANCESTORS =
+  "'self' http://localhost:* https://localhost:* http://127.0.0.1:* https://127.0.0.1:* vscode-webview: chrome-extension: moz-extension:";
+
+function allowsPluginEmbedFrame(req: IncomingMessage, url: URL): boolean {
+  const embed = url.searchParams.get('embed');
+  if (embed === '0' || embed === 'full') return false;
+  return req.headers['x-loopx-surface'] === 'plugin'
+    || req.headers['sec-fetch-dest'] === 'iframe'
+    || embed === 'plugin'
+    || embed === '1'
+    || url.searchParams.get('surface') === 'plugin';
+}
+
 /**
  * Strict Content-Security-Policy for the Workbench SPA HTML shell: blocks inline/eval script
  * execution and cross-origin embedding while permitting same-origin assets, blobs, WebSockets,
@@ -299,6 +312,7 @@ export function workbenchSpaCsp(
   hostHeader?: string,
   previewPort?: number | null,
   allowedOrigins?: readonly string[],
+  allowPluginEmbed = false,
 ): string {
   const frameSources = new Set<string>(["'self'", 'blob:', ...LOOPBACK_PREVIEW_FRAME_SOURCES]);
   if (typeof previewPort === 'number' && Number.isInteger(previewPort) && previewPort > 0 && previewPort <= 65535) {
@@ -324,7 +338,7 @@ export function workbenchSpaCsp(
     "object-src 'none'",
     "base-uri 'self'",
     "form-action 'self'",
-    "frame-ancestors 'none'",
+    `frame-ancestors ${allowPluginEmbed ? PLUGIN_EMBED_FRAME_ANCESTORS : "'none'"}`,
   ].join('; ');
 }
 
@@ -332,10 +346,11 @@ function serveStatic(
   req: IncomingMessage,
   res: ServerResponse,
   webDir: string,
-  urlPath: string,
+  url: URL,
   previewPort?: number | null,
   previewAllowedOrigins?: readonly string[],
 ): void {
+  const urlPath = url.pathname;
   let rel: string;
   try {
     rel = urlPath === '/' ? 'index.html' : decodeURIComponent(urlPath.slice(1));
@@ -364,8 +379,9 @@ function serveStatic(
     'X-Content-Type-Options': 'nosniff',
   };
   if (ext === '.html') {
-    headers['Content-Security-Policy'] = workbenchSpaCsp(req.headers.host, previewPort, previewAllowedOrigins);
-    headers['X-Frame-Options'] = 'DENY';
+    const embedFrame = allowsPluginEmbedFrame(req, url);
+    headers['Content-Security-Policy'] = workbenchSpaCsp(req.headers.host, previewPort, previewAllowedOrigins, embedFrame);
+    if (!embedFrame) headers['X-Frame-Options'] = 'DENY';
     headers['Referrer-Policy'] = 'no-referrer';
   }
   res.writeHead(200, headers);
@@ -473,11 +489,14 @@ export function createHttpServer(deps: HttpDeps): Server {
     const url = new URL(req.url ?? '/', 'http://localhost');
     const path = url.pathname;
     const method = req.method ?? 'GET';
+    // Surface is diagnostic only. Never echo an arbitrary header, URL or project path.
+    if (req.headers['x-loopx-surface'] === 'plugin') res.setHeader('X-LoopX-Surface', 'plugin');
+    else if (req.headers['sec-fetch-dest'] === 'iframe') res.setHeader('X-LoopX-Surface', 'iframe');
 
     if (path.startsWith('/pets/') && (method === 'GET' || method === 'HEAD') && pets.serve(path, res)) return;
     if (!path.startsWith('/api/')) {
       if (webDir && (method === 'GET' || method === 'HEAD')) {
-        return serveStatic(req, res, webDir, path, deps.previewPort, previewAllowedOrigins);
+        return serveStatic(req, res, webDir, url, deps.previewPort, previewAllowedOrigins);
       }
       res.writeHead(404).end();
       return;

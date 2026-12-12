@@ -5354,6 +5354,21 @@ export const zh = {
   'loopx.usageCompare.controlShare': "控制文本占输入",
   'loopx.usageCompare.commandShare': "命令请求占输入",
 
+  'pluginEmbed.all': '全部项目',
+  'pluginEmbed.current': '当前项目',
+  'pluginEmbed.new': '新建',
+  'pluginEmbed.empty': '新建当前项目 Loop',
+  'pluginEmbed.create': '新建 Loop',
+  'pluginEmbed.full': '完整工作台',
+  'pluginEmbed.pending': '待处理',
+  'pluginEmbed.running': '进行中',
+  'pluginEmbed.done': '已完成',
+  'pluginEmbed.needs': '要你处理',
+  'pluginEmbed.history': '刚完成 / 历史',
+  'pluginEmbed.handle': '去处理',
+  'pluginEmbed.back': '全部进度',
+  'pluginEmbed.overview': '总览',
+  'pluginEmbed.discuss': '讨论',
 };
 
 export type Messages = typeof zh;

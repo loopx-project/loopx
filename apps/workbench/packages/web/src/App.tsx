@@ -137,6 +137,8 @@ import { ActivityPage } from './components/ActivityPage';
 import { ContinuationSwitch, LaunchedConversation, ManagedConversation } from './components/OriginalConversations';
 import { AttachedHistory } from './components/AttachedHistory';
 import { AgentHandoffDialog } from './components/AgentHandoffDialog';
+import { usePluginEmbed } from './plugin-embed';
+import { PluginGoalCockpit } from './components/PluginGoalCockpit';
 import { GoalDetails } from './components/GoalDetails';
 import { GoalsPage } from './components/GoalsPage';
 import {
@@ -391,6 +393,7 @@ export function App(props: AppProps) { return <PageNavigation><Hub {...props} />
 
 function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }: AppProps) {
   const navigate = usePageNavigation();
+  const embed = usePluginEmbed();
   // Asking for the token, and why: what was being done, or why the old one stopped working.
   const [connectAsk, setConnectAsk] = useState<{ reason?: string } | null>(connect ?? null);
   // Looking at another machine, every call is answered by its daemon, through the hub.
@@ -491,7 +494,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
   const appBack = useRef<() => boolean>(() => false);
   const appHref = useRef(window.location.pathname + window.location.search + window.location.hash);
   useAppHistory(appBack, appHref);
-  const [view, setView] = useState<MainView>(() => start === 'machines' ? 'settings' : (typeof start === 'object' ? 'thread' : viewForHash(window.location.hash, Boolean(token)) ?? 'thread'));
+  const [view, setView] = useState<MainView>(() => embed.active && token ? 'goals' : start === 'machines' ? 'settings' : (typeof start === 'object' ? 'thread' : viewForHash(window.location.hash, Boolean(token)) ?? 'thread'));
   /** The address of the extension view asked for. Which view that is waits for the list of extensions. */
   const [extTarget, setExtTarget] = useState<string | null>(() => viewForHash(window.location.hash, Boolean(token)) === 'ext' ? window.location.hash : null);
   /** The extension catalog and what is installed on the machine on screen; null until read. */
@@ -677,7 +680,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
   /** The same, for the open scheduled-task page. */
   const [schedulesKey, setSchedulesKey] = useState(0);
   // Explicit navigation wins even when the startup preference or thread list arrives late.
-  const startupPending = useRef(!demo && !showcase && start === undefined && !window.location.hash);
+  const startupPending = useRef(!embed.active && !demo && !showcase && start === undefined && !window.location.hash);
   const [startupSettings, setStartupSettings] = useState<GeneralSettings | null>(null);
   const [selectedId, setSelectedIdState] = useState<string | null>(typeof start === 'object' && 'thread' in start ? start.thread : showcase?.initialThreadId ?? null);
   const setSelectedId = useCallback((id: string | null) => {
@@ -874,8 +877,8 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
   }, [compact, toggleSidebar]);
-  const listOpen = drawer && compact;
-  useListSwipe(compact, listOpen, setDrawer);
+  const listOpen = !embed.active && drawer && compact;
+  useListSwipe(!embed.active && compact, listOpen, setDrawer);
   const [confirmSignOut, setConfirmSignOut] = useState(false);
   const [appearance, setAppearance, theme] = useAppearance(showcase ? 'calli.showcase.appearance' : undefined, showcase ? { mode: showcase.theme, palette: DEFAULT_APPEARANCE.palette } : undefined);
   // An error belongs to the thread (or new-thread page) it happened in, so other threads stay clean.
@@ -2365,6 +2368,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
     async (raw: string, opts?: { source?: boolean; threadId?: string }) => {
       const threadId = opts?.threadId ?? selectedId;
       if (!api || !threadId) throw new Error('no thread');
+      if (!opts?.source && embed.bridge.current?.openFile(raw)) return;
       const ref = fileRef(raw);
       if (!opts?.source && !ref.line && /\.html?$/i.test(ref.path)) {
         openHtmlPreview(threadId, ref.path);
@@ -2397,7 +2401,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
       setTraceOpen(false);
       setFiles({ path: file.path, line: ref.line, file, seq: ++filesSeq.current });
     },
-    [api, selectedId, openHtmlPreview],
+    [api, selectedId, openHtmlPreview, embed.bridge],
   );
 
   useEffect(() => {
@@ -2943,8 +2947,13 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
   });
   const goalItemActions = (goalId: string | null, thread?: Thread | null) =>
     goalId && thread && !thread.archivedAt && !thread.loopxInfo?.missing && hostUp ? {
-      discuss: (prefix: string) => openGoalBoundThread(goalId, thread, prefix),
+      discuss: (prefix: string) => {
+        const taskId = /#([\w.-]+)/.exec(prefix)?.[1];
+        if (embed.bridge.current) embed.bridge.current.discuss(goalId, taskId, () => openGoalBoundThread(goalId, thread, prefix));
+        else openGoalBoundThread(goalId, thread, prefix);
+      },
       openFile: async (path: string) => {
+        if (embed.bridge.current?.openFile(path, goalId)) return;
         await openFileLink(path, { threadId: thread.id });
         setGoalPanel(null);
       },
@@ -3907,7 +3916,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
     () => (selectedMainGoalId ? loopxStatus?.attention.find((a) => a.goalId === selectedMainGoalId) : undefined),
     [loopxStatus, selectedMainGoalId],
   );
-  const showRightRail = Boolean(!compact && overviewDock && !onPage && hostUp && !showcase && selected && !isOptimisticThreadId(selected.id));
+  const showRightRail = Boolean(!compact && overviewDock && !onPage && hostUp && !showcase && !embed.active && selected && !isOptimisticThreadId(selected.id));
   // Where the thread runs, beside its title; a page or a team task names itself instead.
   const placeShown = Boolean(selected && !viewTitle && !(host && !hostUp) && !selected.coordination?.team && !atMember);
   const leadTitle = atMember ? threads.find((v) => v.id === selected!.coordination!.rootId)?.title ?? '' : '';
@@ -4098,7 +4107,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
     <GoalItemActions.Provider value={readerGoalId ? goalItemActions(readerGoalId, readerGoalBoundThread)
       : goalItemActions(conversationGoalId, selected)}>
     <QuotaNavigation.Provider value={() => openSettings('quota')}><div
-      className={`app${listOpen ? ' drawer-open' : ''}${sidebarHidden && !compact ? ' sidebar-hidden' : ''}${sidebarDrag ? ' sidebar-resizing' : ''}`}
+      className={`app${embed.active ? ' plugin-embedded' : ''}${listOpen ? ' drawer-open' : ''}${sidebarHidden && !compact ? ' sidebar-hidden' : ''}${sidebarDrag ? ' sidebar-resizing' : ''}`}
       style={{ '--sidebar-w': `${sidebarWidth}px` } as CSSProperties}
       onPointerDownCapture={() => { startupPending.current = false; }}
       onKeyDownCapture={() => { startupPending.current = false; }}
@@ -4175,7 +4184,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
       {/* The sidebar, the conversation and the panels beside it are one sheet of paper on a
           desktop; the window's band shows around it. Overlays stay outside, over the window. */}
       <div className="shell">
-      <aside className="sidebar">
+      {!embed.active && <aside className="sidebar">
         {/* footerNotice: while the login came through a link, its running-out is standing
             business — pinned at the sidebar's foot above the buttons, a tap from the fix. */}
         <Sidebar
@@ -4257,8 +4266,8 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
             {authKind?.kind === 'link' && <LinkLoginNotice auth={authKind} onOpenAccess={() => openSettings('access')} />}
           </> : undefined}
         />
-      </aside>
-      {!compact && !sidebarHidden && (
+      </aside>}
+      {!embed.active && !compact && !sidebarHidden && (
         <div
           className="sidebar-resize-handle"
           role="separator"
@@ -4280,10 +4289,17 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
       {/* A conversation under way leans toward the middle of the screen, as in Codex; a new
           thread, and the pages, stay centred where they are. */}
       <main className={`main${(selected || threadPending) && !onPage && hostUp && !compact ? ' lean' : ''}${overviewRoom || (activeOverviewDetail && overviewDock && overviewOpen && !dockOpen) ? ' overview-room' : ''}`} ref={mainRef}>
-        {compact && selected && !listOpen && !onPage && hostUp && (
+        {!embed.active && compact && selected && !listOpen && !onPage && hostUp && (
           <ThreadQuickSwitch threads={topLevelThreads} selectedId={selected.id} agents={agents} onSelect={pick} hostId={hostId} draftKeys={draftKeys} />
         )}
-        {!onSettings && <header className="topbar">
+        {embed.active ? <PluginGoalCockpit
+          embed={embed} api={api} read={loopxRead} threads={threads} control={goalTurns}
+          directory={onGoals || demo} goalId={readerGoalId ?? selectedMainGoalId}
+          section={readerGoalId ? goalRequest?.section ?? 'overview' : 'conversations'}
+          onBack={openGoalsPage} onGoal={openGoalDetailReader} onChat={openGoalBoundThread}
+          onNew={demo ? askToConnect : cwd => newMain({ cwd })}
+          onFile={(thread, path) => { setFilesThreadId(thread.id); setFiles({ path, seq: ++filesSeq.current }); }}
+        /> : !onSettings && <header className="topbar">
           {/* In a member's thread the way back is to the thread that sent it, not to the list. */}
           {compact && atMember ? (
             <button className="icon-btn menu-btn" aria-label={t('app.backToLead')} onClick={() => pick(selected!.coordination!.rootId)}>
@@ -4520,7 +4536,8 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
           })()}
         </header>}
 
-        {backStrip && (
+        {!(embed.active && (onGoals || demo)) && <>
+        {!embed.active && backStrip && (
           <BackStrip
             label={backStrip.label}
             title={backStrip.title}
@@ -5133,6 +5150,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
         </div>
         )}
         {activeOverviewDetail && compact && overviewBody(closeOverviewDetail, true, activeOverviewDetail.section)}
+        </>}
       </main>
 
       {stewardBoardShown && (

@@ -1,0 +1,146 @@
+.app.plugin-embedded { padding: 0; }
+.plugin-embedded > .shell { border: 0; border-radius: 0; }
+.plugin-embedded .main { --content-w: 56rem; }
+.plugin-bar, .plugin-tabs, .plugin-counts, .plugin-title, .plugin-progress,
+.plugin-bar > strong:first-child, .plugin-card > :not(.plugin-read), .plugin-empty {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.plugin-bar, .plugin-tabs {
+  flex: none;
+  min-width: 0;
+  padding: 6px clamp(8px, 2.5vw, 22px);
+  border-bottom: 1px solid var(--border);
+  font-size: 13px;
+}
+.plugin-bar > strong { flex: 1; font-size: 14px; }
+.plugin-bar > strong:first-child { flex: none; gap: 2px; letter-spacing: -.025em; }
+.plugin-bar > strong, .plugin-scope span, .plugin-line {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.plugin-bar button, .plugin-tabs button, .plugin-card button, .plugin-card a, button.plugin-empty {
+  border: 0;
+  font: inherit;
+  color: inherit;
+  background: transparent;
+  cursor: pointer;
+}
+.plugin-bar button, .plugin-tabs button {
+  display: inline-flex;
+  justify-content: center;
+  align-items: center;
+  gap: 4px;
+  padding: 0 7px;
+  min-height: 32px;
+  border-radius: var(--radius-sm);
+  color: var(--muted);
+  white-space: nowrap;
+}
+.plugin-bar svg, .plugin-card svg { flex: none; }
+.plugin-bar .plugin-scope {
+  min-width: 0;
+  border-radius: var(--radius-pill);
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  margin-right: auto;
+  padding-inline: 9px;
+  color: var(--text);
+}
+.plugin-scope:disabled { cursor: default; }
+.plugin-bar .plugin-new, button.plugin-empty { background: var(--accent); color: var(--accent-fg); font-weight: 550; }
+.plugin-bar button:enabled:hover, .plugin-tabs button:hover { background: var(--hover); color: var(--text); }
+.plugin-tabs { gap: 2px; padding-block: 4px; }
+.plugin-tabs button[aria-pressed='true'] { color: var(--text); background: var(--active); font-weight: 600; }
+.plugin-tabs button:has(svg) { margin-left: auto; }
+.plugin-empty { margin: auto; padding: 12px; flex-wrap: wrap; justify-content: center; overflow-wrap: anywhere; }
+button.plugin-empty { border-radius: var(--radius); font-size: 14px; }
+.plugin-cockpit {
+  flex: 1;
+  width: min(100%, 76rem);
+  margin-inline: auto;
+  overflow: auto;
+  padding: 0 clamp(12px, 3.5vw, 36px) 28px;
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+}
+.plugin-counts {
+  flex-wrap: wrap;
+  padding: 14px 0;
+  gap: 4px clamp(10px, 3vw, 26px);
+  color: var(--muted);
+  border-bottom: 1px solid var(--border);
+}
+.plugin-counts b { color: var(--text); font-size: 16px; margin-left: 2px; }
+.plugin-cockpit h2 { margin: 18px 0 8px; font-size: 13px; font-weight: 600; }
+.plugin-cockpit [data-group='needs'] h2, .plugin-card .plugin-handle { color: var(--warn); }
+.plugin-grid { display: grid; gap: 10px; grid-template-columns: repeat(auto-fill, minmax(min(100%, 21rem), 1fr)); }
+.plugin-card {
+  min-width: 0;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius);
+  background: var(--surface);
+  overflow-wrap: anywhere;
+}
+.plugin-card:hover { border-color: var(--faint); }
+.plugin-card .plugin-read { display: grid; text-align: start; gap: 7px; width: 100%; padding: 13px 14px; }
+.plugin-title { justify-content: space-between; align-items: baseline; font-size: 15px; }
+.plugin-result, .plugin-title strong, .plugin-cockpit [data-group='needs'] .plugin-line {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+  white-space: normal;
+}
+.plugin-result { flex: none; font-size: 13px; line-height: 1.5; color: var(--muted); margin: 8px 14px; overflow-wrap: anywhere; }
+.plugin-title strong { line-height: 1.4; font-weight: 600; }
+.plugin-title small {
+  flex: none;
+  color: var(--muted);
+  font-size: 11px;
+  line-height: 1.7;
+  background: var(--hover);
+  padding-inline: 6px;
+  border-radius: var(--radius-xs);
+}
+.plugin-line, .plugin-progress { color: var(--muted); line-height: 1.5; }
+.plugin-progress { gap: 10px; font-size: 12px; }
+.plugin-progress progress { flex: 1; width: 0; height: 5px; border: 0; border-radius: var(--radius-pill); overflow: hidden; color: var(--accent); }
+.plugin-progress progress::-webkit-progress-bar { background: var(--border); }
+.plugin-progress progress::-webkit-progress-value { background: var(--accent); border-radius: var(--radius-pill); }
+.plugin-progress progress::-moz-progress-bar { background: var(--accent); }
+.plugin-card > :not(.plugin-read) {
+  display: inline-flex;
+  max-width: 100%;
+  padding: 5px 14px 11px;
+  font-size: 12px;
+  font-weight: 550;
+  text-decoration: none;
+}
+.plugin-card > :not(.plugin-read):hover { text-decoration: underline; }
+.plugin-card .plugin-retry { color: var(--muted); }
+.plugin-embedded .main > .turn-stack { overflow: auto; max-height: 32dvh; padding-inline: 12px; }
+.plugin-embedded .main > .scroller:has(.managed-goal-page) { padding: 0; }
+.plugin-embedded .managed-goal-page { overflow-wrap: anywhere; padding-top: 4px; }
+.plugin-embedded .managed-goal-sections > [data-testid='managed-goal-tab-overview'],
+.plugin-embedded .managed-goal-sections > [data-testid='managed-goal-tab-tasks'] { display: none; }
+.plugin-embedded .managed-goal-sections { flex-wrap: wrap; margin-bottom: 6px; }
+@media (max-width: 520px) {
+  .plugin-embedded .managed-goal-page { padding-inline: 10px; }
+  .plugin-embedded .managed-goal-sections > button, .plugin-embedded .managed-goal-more-btn { padding-inline: 6px; }
+  .plugin-bar { gap: 4px; }
+  .plugin-tabs button { padding-inline: 6px; font-size: 12px; }
+  .plugin-counts { justify-content: space-between; font-size: 12px; }
+}
+
+@media (min-width: 960px) {
+  .plugin-cockpit { display: grid; grid-auto-columns: minmax(0, 1fr); grid-auto-flow: column; align-content: start; gap: 0 18px; }
+  .plugin-counts { grid-area: 1 / 1 / 2 / 4; }
+  .plugin-cockpit section:only-of-type { grid-column: 1 / 4; }
+  .plugin-cockpit section:only-of-type .plugin-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .plugin-cockpit section { grid-row: 2; min-width: 0; }
+  .plugin-grid { grid-template-columns: minmax(0, 1fr); }
+}
