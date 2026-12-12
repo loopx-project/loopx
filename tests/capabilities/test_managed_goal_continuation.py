@@ -612,6 +612,13 @@ def test_adopt_claim_lease_transfer_blocks_second_live_turn_and_preserves_first_
             steward_commands.acquire_steward_task_lease(
                 ctrl, req_native_2, "tn2", recovery=False, admission_retry=False, claim_args=None,
             )
+        # Variant 2b (Dual automatic claim): Concurrent Turn 2 ALSO passes claim_args while Turn 1 is live.
+        # Must be rejected BEFORE mutating Turn 1's lease version/epoch or releasing it, and Turn 1's
+        # _task_lease_proof check must remain valid!
+        with pytest.raises(steward_commands.NativeStewardCommandError):
+            steward_commands.acquire_steward_task_lease(
+                ctrl, req_native_2, "tn2-auto", recovery=False, admission_retry=False, claim_args=claim_args,
+            )
         rc, inspected2 = run_cli("task-lease", "inspect", "--goal-id", "g1", "--todo-id", todo2)
         assert rc == 0 and inspected2["active"] is True
         assert inspected2["lease"]["idempotency_key"] == "turn-native-1"
