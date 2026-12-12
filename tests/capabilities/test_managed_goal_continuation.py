@@ -1,3 +1,4 @@
+import hashlib
 from unittest.mock import Mock
 
 from loopx.capabilities.native_chat import managed_goal_continuation as continuation
@@ -373,6 +374,178 @@ def test_acquire_steward_task_lease_recovers_from_historical_identity_mismatch(m
     assert active_keys == ["managed-session.advancement.abc"]
 
 
+def test_idle_employee_submits_native_material_review_and_deduplicates_page(monkeypatch):
+    calls: list[dict[str, object]] = []
+    page_ref = "sha256:" + "a" * 64
+    expected_op = "material-review." + hashlib.sha256(page_ref.encode()).hexdigest()[:40]
+
+    def fake_guard(_controller, *, goal_id, agent_id, allowed_reply_routes, defer_material_review_preemption=True):
+        calls.append(
+            {
+                "goal_id": goal_id,
+                "agent_id": agent_id,
+                "allowed_reply_routes": tuple(allowed_reply_routes),
+                "defer_material_review_preemption": defer_material_review_preemption,
+            }
+        )
+        if defer_material_review_preemption:
+            return {
+                "should_run": False,
+                "effective_action": "terminal_no_followup",
+                "automation_cadence_readback": {"eligibility": {"eligible_now": True}},
+            }
+        return {
+            "should_run": True,
+            "effective_action": "operator_inbox_material_review_due",
+            "automation_cadence_readback": {"eligibility": {"eligible_now": True}},
+            "work_lane_contract": {
+                "lane": "operator_inbox_material_review",
+                "material_review_page_ref": page_ref,
+            },
+        }
+
+    monkeypatch.setattr(continuation, "_should_run_guard", fake_guard)
+    submitted: list[dict[str, object]] = []
+    existing_turns: dict[str, dict[str, object]] = {}
+
+    class _Store:
+        def load_session(self, _sid):
+            return {"continue_goal": True, "continuation_reply_route": "updates"}
+
+        def turn_for_client(self, _sid, client_id):
+            return existing_turns.get(client_id)
+
+    class _Service:
+        controller = object()
+        store = _Store()
+
+        def submit(self, session_id, **kwargs):
+            submitted.append({"session_id": session_id, **kwargs})
+            turn = {"turn_id": "t_mat", "operation_id": kwargs["operation_id"]}
+            existing_turns["managed." + kwargs["operation_id"]] = turn
+            return turn, True
+
+    actor = {"goal_id": "g1", "agent_id": "worker", "session_id": "s1"}
+    first = continuation.advance_idle_session(_Service(), Mock(), actor)
+    assert first == {"turn_id": "t_mat", "operation_id": expected_op}
+    assert submitted == [
+        {"session_id": "s1", "agent_id": "worker", "operation_id": expected_op, "_automatic": True}
+    ]
+    assert calls == [
+        {
+            "goal_id": "g1",
+            "agent_id": "worker",
+            "allowed_reply_routes": ("updates",),
+            "defer_material_review_preemption": True,
+        },
+        {
+            "goal_id": "g1",
+            "agent_id": "worker",
+            "allowed_reply_routes": (),
+            "defer_material_review_preemption": False,
+        },
+    ]
+
+    # Unchanged material_review_page_ref is deduplicated via ChatSessionStore.
+    second = continuation.advance_idle_session(_Service(), Mock(), actor)
+    assert second is None
+
+
+def test_idle_material_review_runs_when_replan_retained_and_skips_when_ineligible(monkeypatch):
+    page_ref = "sha256:" + "b" * 64
+    expected_op = "material-review." + hashlib.sha256(page_ref.encode()).hexdigest()[:40]
+    obligation_op = "replan." + hashlib.sha256(b"ob_1").hexdigest()[:40]
+
+    def fake_guard(_controller, *, goal_id, agent_id, allowed_reply_routes, defer_material_review_preemption=True):
+        if defer_material_review_preemption:
+            return {
+                "should_run": True,
+                "effective_action": "autonomous_replan_required",
+                "replan_action_packet": {"obligation_id": "ob_1"},
+                "automation_cadence_readback": {"eligibility": {"eligible_now": True}},
+            }
+        return {
+            "should_run": True,
+            "effective_action": "operator_inbox_material_review_due",
+            "automation_cadence_readback": {"eligibility": {"eligible_now": True}},
+            "work_lane_contract": {"material_review_page_ref": page_ref},
+        }
+
+    monkeypatch.setattr(continuation, "_should_run_guard", fake_guard)
+    submitted: list[str] = []
+
+    class _Store:
+        def load_session(self, _sid):
+            return {"continue_goal": True}
+
+        def turn_for_client(self, _sid, client_id):
+            return {"turn_id": "retained_replan"} if client_id == "managed." + obligation_op else None
+
+    class _Service:
+        controller = object()
+        store = _Store()
+
+        def submit(self, _sid, **kwargs):
+            submitted.append(kwargs["operation_id"])
+            return {"turn_id": "t_mat"}, True
+
+    actor = {"goal_id": "g1", "agent_id": "worker", "session_id": "s1"}
+    assert continuation.advance_idle_session(_Service(), Mock(), actor) == {"turn_id": "t_mat"}
+    assert submitted == [expected_op]
+
+    # Quota-stopped actions (e.g. quota_exhausted) must not fall back to material review.
+    guard_calls: list[bool] = []
+
+    def fake_stopped(_controller, *, defer_material_review_preemption=True, **_kwargs):
+        guard_calls.append(defer_material_review_preemption)
+        return {
+            "should_run": False,
+            "effective_action": "quota_exhausted",
+            "automation_cadence_readback": {"eligibility": {"eligible_now": True}},
+        }
+
+    monkeypatch.setattr(continuation, "_should_run_guard", fake_stopped)
+    assert continuation.advance_idle_session(_Service(), Mock(), actor) is None
+    assert guard_calls == [True]
+
+
+def test_material_review_bounded_recovery_escalates_after_exhaustion():
+    import pytest
+
+    page_ref = "sha256:" + "c" * 64
+    base_op = "material-review." + hashlib.sha256(page_ref.encode()).hexdigest()[:40]
+    failed_turn = {
+        "status": "completed",
+        "completed_at": "2020-01-01T00:00:00Z",
+        "response": {
+            "native_loopx": {
+                "status": "failed",
+                "effects": {"state_written": False, "quota_spent": False},
+            }
+        },
+    }
+    turns: dict[str, dict[str, object]] = {"managed." + base_op: failed_turn}
+
+    class _Store:
+        def turn_for_client(self, _sid, cid):
+            return turns.get(cid)
+
+    store = _Store()
+    assert continuation._resolve_material_review_operation_id(store, "s1", page_ref) == f"{base_op}.recovery"
+    turns[f"managed.{base_op}.recovery"] = failed_turn
+    assert continuation._resolve_material_review_operation_id(store, "s1", page_ref) == f"{base_op}.recovery.2"
+    turns[f"managed.{base_op}.recovery.2"] = failed_turn
+    assert continuation._resolve_material_review_operation_id(store, "s1", page_ref) == f"{base_op}.recovery.3"
+    turns[f"managed.{base_op}.recovery.3"] = failed_turn
+    with pytest.raises(
+        continuation.MaterialReviewRecoveryExhaustedError,
+        match="exhausted bounded recovery attempts",
+    ) as exc_info:
+        continuation._resolve_material_review_operation_id(store, "s1", page_ref)
+    assert exc_info.value.error_code == continuation.MATERIAL_REVIEW_RECOVERY_EXHAUSTED_ERROR_CODE
+    assert exc_info.value.page_ref == page_ref
+
+
 def _qualified_progress_execution(
     *,
     goal_id: str = "g1",
@@ -509,6 +682,168 @@ def test_managed_continuation_delegates_validated_progress_chain_to_loop_control
     # Running turn in chain fails closed without launching a duplicate.
     turns[native_steward_client_id(actor, f"{base}.progress.2")] = {"status": "running"}
     assert continuation._resolve_managed_advancement_operation_id(store, actor, todo, max_turns=3) is None
+
+
+def test_material_review_exhausted_notice_acks_only_verified_receipts_and_omits_ack_when_none(
+    monkeypatch, tmp_path
+):
+    """Mixed pages ACK only verified unacked receipts; zero-receipt pages emit readback only."""
+    from loopx.cli_commands import lark_inbox as lark_inbox_mod
+
+    appended: list[dict[str, object]] = []
+
+    class _Store:
+        def messages(self, _sid):
+            return list(appended)
+
+        def append_message(self, _sid, *, role, text, origin, message_id):
+            appended.append({"role": role, "text": text, "origin": origin, "message_id": message_id})
+
+    class _Service:
+        store = _Store()
+        controller = type("_Ctrl", (), {"registry_path": tmp_path / "registry.json"})()
+
+    monkeypatch.setattr(
+        continuation,
+        "native_goal_source",
+        lambda _ctrl, _gid: (tmp_path / "registry.json", tmp_path / "runtime"),
+    )
+    monkeypatch.setattr(
+        lark_inbox_mod,
+        "resolve_goal_lark_inbox_scope",
+        lambda **_kw: (tmp_path, tmp_path / "inbox.json"),
+    )
+    monkeypatch.setattr(
+        lark_inbox_mod,
+        "material_review_page",
+        lambda **_kw: {"items": [{"message_id": "om_verified_1"}, {"message_id": "om_unreviewed_2"}]},
+    )
+
+    # Case 1: Mixed page (1 verified receipt + 1 unreviewed message).
+    monkeypatch.setattr(
+        lark_inbox_mod,
+        "material_review_page_existing_receipts",
+        lambda **_kw: [{"message_id": "om_verified_1", "receipt_kind": "reply", "acknowledged": False}],
+    )
+    actor = {"goal_id": "g1", "agent_id": "worker", "session_id": "s1"}
+    continuation._record_material_review_recovery_exhausted_notice(
+        _Service(), actor, session="s1", page_ref="page-mixed-1"
+    )
+    mixed_text = str(appended[-1]["text"])
+    assert "om_verified_1 (reply)" in mixed_text
+    assert "Remaining unreviewed message IDs on original page (review before ACK): om_unreviewed_2" in mixed_text
+    assert "--expect-material-page page-mixed-1" in mixed_text
+    assert "loopx lark-inbox ack --goal-id g1 --agent-id worker --message-id om_verified_1 --execute" in mixed_text
+    assert "--message-id om_unreviewed_2" not in mixed_text
+
+    # Case 2: Zero verified receipts on page -> readback only, no ACK command.
+    monkeypatch.setattr(
+        lark_inbox_mod,
+        "material_review_page_existing_receipts",
+        lambda **_kw: [],
+    )
+    continuation._record_material_review_recovery_exhausted_notice(
+        _Service(), actor, session="s1", page_ref="page-empty-receipts-2"
+    )
+    empty_text = str(appended[-1]["text"])
+    assert "--expect-material-page page-empty-receipts-2" in empty_text
+    assert "--limit 20 --expect-material-page page-empty-receipts-2" in empty_text
+    assert "om_verified_1, om_unreviewed_2" in empty_text
+    assert "loopx lark-inbox ack" not in empty_text
+
+
+def test_material_review_exhausted_notice_drain_command_replays_non_default_limit_page_verbatim(
+    tmp_path,
+):
+    """Running the exact drain command emitted in the exhausted notice must reproduce a limit=1 page with 2 pending items."""
+    import io
+    import json
+    import re
+    import shlex
+    from contextlib import redirect_stdout
+    from types import SimpleNamespace
+
+    from loopx.cli import main as cli_main
+    from loopx.extensions.lark.event_inbox import ingest_lark_event_inbox
+    from loopx.extensions.lark.routed_inbox import material_review_page
+
+    proj = tmp_path / "proj"
+    proj.mkdir(parents=True)
+    reg = tmp_path / "registry.json"
+    rt = tmp_path / "runtime"
+    rt.mkdir(parents=True)
+    base = ["--format", "json", "--registry", str(reg), "--runtime-root", str(rt)]
+
+    def run_cli(*args: str):
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = cli_main([*base, *args])
+        return rc, json.loads(buf.getvalue())
+
+    assert run_cli("connect", "--goal-id", "g1", "--project", str(proj), "--objective", "Test")[0] == 0
+    assert run_cli("register-agent", "--goal-id", "g1", "--agent-id", "worker", "--execute")[0] == 0
+    assert run_cli("extension", "install", "--bundled", "loopx-lark", "--execute")[0] == 0
+
+    cfg_path = proj / ".loopx" / "config" / "lark" / "event-inbox.json"
+    cfg_path.parent.mkdir(parents=True, exist_ok=True)
+    cfg_path.write_text(
+        json.dumps({
+            "schema_version": "lark_event_inbox_config_v0",
+            "enabled": True,
+            "inbox_dir": ".loopx/inbox/lark/limit1",
+            "capture_scope": "configured_chat_all",
+            "reply": {"enabled": True, "sender_profile": "bot-a", "sender_identity": "bot", "bot_display_name": "Bot", "chat_id": "oc_limit1"},
+            "material_review": {"enabled": True, "drain_limit": 1},
+        }),
+        encoding="utf-8",
+    )
+    reg_doc = json.loads(reg.read_text(encoding="utf-8"))
+    reg_doc["goals"][0].setdefault("control_plane", {})["lark_event_inbox"] = {
+        "enabled": True,
+        "config_path": ".loopx/config/lark/event-inbox.json",
+    }
+    reg.write_text(json.dumps(reg_doc, indent=2), encoding="utf-8")
+
+    assert ingest_lark_event_inbox(
+        project=proj,
+        config_path=cfg_path,
+        events=[
+            {"schema_version": "lark_event_inbox_event_v0", "event_id": "evt_l1", "message_id": "om_l1", "chat_id": "oc_limit1", "create_time": "2026-08-26T00:00:00Z", "content": "First pending item."},
+            {"schema_version": "lark_event_inbox_event_v0", "event_id": "evt_l2", "message_id": "om_l2", "chat_id": "oc_limit1", "create_time": "2026-08-26T00:01:00Z", "content": "Second pending item."},
+        ],
+        execute=True,
+    )["ok"] is True
+
+    page = material_review_page(project=proj, config_path=cfg_path, limit=1)
+    page_ref = str(page["material_review_page_ref"])
+    assert len(page["items"]) == 1
+
+    appended: list[dict[str, object]] = []
+    service = SimpleNamespace(
+        store=SimpleNamespace(
+            load_messages=lambda _sid: [],
+            append_message=lambda _sid, **kw: appended.append(kw),
+        ),
+        controller=SimpleNamespace(registry_path=reg, coordination_runtime_root=rt),
+    )
+    continuation._record_material_review_recovery_exhausted_notice(
+        service,
+        {"goal_id": "g1", "agent_id": "worker", "session_id": "s1"},
+        session="s1",
+        page_ref=page_ref,
+        drain_limit=1,
+    )
+    notice_text = str(appended[-1]["text"])
+    match = re.search(r"`(loopx lark-inbox drain [^`]+)`", notice_text)
+    assert match is not None, notice_text
+    argv = shlex.split(match.group(1))[1:]
+    assert "--limit" in argv and argv[argv.index("--limit") + 1] == "1", argv
+
+    rc_drain, drained = run_cli(*argv)
+    assert rc_drain == 0 and drained.get("ok") is True, drained
+    assert [item["message_id"] for item in drained["items"]] == [page["items"][0]["message_id"]]
+
+
 def test_task_lease_proof_allows_exact_generation_self_release_only_for_settled_todo(monkeypatch):
     """Post-model lease check accepts exact-generation self-release when the Todo became blocked/done, and rejects drift or open drops."""
     import pytest

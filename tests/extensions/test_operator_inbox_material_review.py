@@ -131,6 +131,10 @@ def test_material_review_projection_is_separate_from_reply_due(tmp_path: Path) -
         "no_follow_up",
     ]
     assert "before ordinary work" in str(material["action"])
+    assert "decide autonomously" in str(material["action"])
+    assert "do not send a reply" not in str(material["action"])
+    drained = inspect_lark_event_inbox(project=tmp_path, config_path=config, limit=10)
+    assert "Decide autonomously" in drained["instruction"]
 
     reply = lark_inbox_reply_due_work_lane_contract(
         _boundary(urgency),
@@ -927,3 +931,324 @@ def test_verify_original_material_page_requires_matching_captures_receipts_and_a
     item_path.write_text(json.dumps({**captured, "content": "Edited after review."}))
     assert verify()["settled_count"] == 1
     assert not verify()["ok"]
+
+
+def test_verify_original_material_page_accepts_verified_reply_receipt_and_ack(tmp_path: Path) -> None:
+    from loopx.extensions.lark.event_inbox import acknowledge_lark_event_inbox, load_lark_event_inbox_config
+    from loopx.extensions.lark.inbox_reply import record_verified_reply_receipt
+    from loopx.extensions.lark.routed_inbox import (
+        material_review_page,
+        material_review_page_existing_receipts,
+        verify_material_review_page,
+    )
+
+    config = _config(tmp_path)
+    _ingest(tmp_path, config)
+    scope = {"project": tmp_path, "config_path": config}
+    page = material_review_page(**scope, limit=2)
+    reference = page["material_review_page_ref"]
+    inbox_cfg = load_lark_event_inbox_config(**scope)
+
+    # Verified reply without ACK is reported for recovery, not yet settled.
+    first = page["items"][0]
+    assert record_verified_reply_receipt(
+        inbox_cfg,
+        first["message_id"],
+        event_id=first["event_id"],
+        provider_receipt="sha256:" + "1" * 64,
+        reply_message_id="om_reply_verified_1",
+    )
+    assert not verify_material_review_page(**scope, page=page, expected=reference)["ok"]
+    assert material_review_page_existing_receipts(**scope, page=page) == [
+        {"message_id": first["message_id"], "receipt_kind": "reply", "acknowledged": False}
+    ]
+
+    # ACK completes reply-branch settlement; second item settles silently via material-review.
+    assert acknowledge_lark_event_inbox(**scope, message_ids=[first["message_id"]], execute=True)["ok"]
+    partial = verify_material_review_page(**scope, page=page, expected=reference)
+    assert partial["settled_count"] == 1 and not partial["ok"]
+
+    second = page["items"][1]
+    assert settle_lark_event_inbox_material_review(
+        **scope, message_id=second["message_id"], no_follow_up_reason="Noted silently.", execute=True
+    )["ok"]
+    final = verify_material_review_page(**scope, page=page, expected=reference)
+    assert final["settled_count"] == 2 and final["ok"] is True
+
+
+def test_reply_receipt_persistence_failure_surfaces_unrecorded_status_and_recovers_without_resend(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Provider delivery verified + local receipt OSError must not return ok=True/sent_verified."""
+    from test_lark_inbox_reactions import ReplyRunner, _fixture
+
+    from loopx.extensions.lark import inbox_reply as inbox_reply_mod
+    from loopx.extensions.lark.event_inbox import acknowledge_lark_event_inbox
+
+    config, _inbox, project = _fixture(tmp_path)
+    cfg_doc = json.loads(config.read_text(encoding="utf-8"))
+    cfg_doc["material_review"] = {"enabled": True, "drain_limit": 3}
+    config.write_text(json.dumps(cfg_doc), encoding="utf-8")
+    message_id = "om_reaction_fixture"
+    runner = ReplyRunner(readback_text="Verified reply text.")
+    attempts: list[dict[str, object]] = []
+    orig_record = inbox_reply_mod.record_verified_reply_receipt
+    monkeypatch.setattr(
+        inbox_reply_mod,
+        "record_verified_reply_receipt",
+        lambda *_a, **_kw: (_ for _ in ()).throw(OSError("simulated disk full")),
+    )
+
+    failed = inbox_reply_mod.reply_lark_event_inbox(
+        project=project,
+        config_path=config,
+        message_id=message_id,
+        text="Verified reply text.",
+        execute=True,
+        runner=runner,
+        delivery_attempt_recorder=attempts.append,
+    )
+    send_calls = [
+        args for args in runner.calls
+        if ("+messages-reply" in args or "+messages-send" in args) and "--dry-run" not in args
+    ]
+    assert len(send_calls) == 1
+    assert failed["ok"] is False
+    assert failed["status"] == "sent_verified_receipt_unrecorded"
+    assert failed["reply_verified"] is True
+    assert failed["receipt_persisted"] is False
+    assert failed["error_code"] == "reply_receipt_persistence_failed"
+    assert "do NOT resend" in str(failed.get("error") or "")
+
+    # Recovery via verify_lark_inbox_reply records the missing receipt without re-sending, then ACK settles cleanly.
+    monkeypatch.setattr(inbox_reply_mod, "record_verified_reply_receipt", orig_record)
+    recovered = inbox_reply_mod.verify_lark_inbox_reply(
+        project=project,
+        config_path=config,
+        message_id=message_id,
+        text="Verified reply text.",
+        attempt=attempts[0],
+        runner=runner,
+    )
+    assert recovered["ok"] is True
+    assert recovered["reply_verified"] is True
+    assert recovered["receipt_persisted"] is True
+    assert acknowledge_lark_event_inbox(project=project, config_path=config, message_ids=[message_id], execute=True)["ok"]
+    send_calls_after = [
+        args for args in runner.calls
+        if ("+messages-reply" in args or "+messages-send" in args) and "--dry-run" not in args
+    ]
+    assert len(send_calls_after) == 1
+
+
+def test_multipart_partial_readback_failure_withholds_event_receipt_until_full_batch_verified(
+    tmp_path: Path,
+) -> None:
+    """If part 2 fails readback, event-level reply receipt must NOT be recorded until full batch recovery."""
+    from test_lark_inbox_reactions import _fixture
+    from test_lark_rich_parts import RichProvider
+
+    from loopx.extensions.lark.event_inbox import acknowledge_lark_event_inbox, ingest_lark_event_inbox
+    from loopx.extensions.lark.inbox_reply import reply_lark_event_inbox, verify_lark_inbox_reply
+    from loopx.extensions.lark.routed_inbox import (
+        material_review_page,
+        material_review_page_existing_receipts,
+        verify_material_review_page,
+    )
+
+    config, _inbox, project = _fixture(tmp_path)
+    cfg_doc = json.loads(config.read_text(encoding="utf-8"))
+    cfg_doc["capture_scope"] = "configured_chat_all"
+    cfg_doc["material_review"] = {"enabled": True, "drain_limit": 3}
+    config.write_text(json.dumps(cfg_doc), encoding="utf-8")
+    assert ingest_lark_event_inbox(
+        project=project,
+        config_path=config,
+        events=[{
+            "schema_version": "lark_event_inbox_event_v0",
+            "event_id": "evt_multipart_mat_1",
+            "message_id": "om_multipart_mat_1",
+            "chat_id": cfg_doc["reply"]["chat_id"],
+            "create_time": "2026-08-26T00:00:00Z",
+            "content": "Ordinary group material needing a long multipart reply.",
+        }],
+        execute=True,
+    )["ok"] is True
+
+    scope = {"project": project, "config_path": config}
+    page = material_review_page(**scope, limit=2)
+    reference = page["material_review_page_ref"]
+    item = next(row for row in page["items"] if row["message_id"] == "om_multipart_mat_1")
+    message_id = item["message_id"]
+
+    long_markdown = "\n\n".join(f"段落 {idx}：" + ("甲" * 600) for idx in range(30))
+    provider = RichProvider()
+    provider.unreadable.add("om_part_1")
+    attempts: list[dict[str, object]] = []
+
+    partial = reply_lark_event_inbox(
+        project=project,
+        config_path=config,
+        message_id=message_id,
+        text=long_markdown,
+        content_format="markdown",
+        short_message_limit=None,
+        execute=True,
+        runner=provider,
+        delivery_attempt_recorder=attempts.append,
+    )
+    assert partial["reply_verified"] is False
+    assert attempts, "multipart batch attempt must be recorded for recovery"
+
+    # Part 0 succeeded, part 1 failed readback -> NO event-level reply receipt may exist yet.
+    existing_before = material_review_page_existing_receipts(**scope, page=page)
+    assert not any(row.get("message_id") == message_id for row in existing_before), existing_before
+
+    # Once part 1 readback recovers, verify_lark_inbox_reply commits the event receipt without resending.
+    sends_before_recovery = len(provider.sent)
+    provider.unreadable.discard("om_part_1")
+    recovered = verify_lark_inbox_reply(
+        project=project,
+        config_path=config,
+        message_id=message_id,
+        text=long_markdown,
+        attempt=attempts[-1],
+        runner=provider,
+    )
+    assert recovered["ok"] is True and recovered["reply_verified"] is True
+    assert recovered.get("receipt_persisted") is True
+    assert len(provider.sent) == sends_before_recovery
+
+    existing_after = material_review_page_existing_receipts(**scope, page=page)
+    assert any(row.get("message_id") == message_id for row in existing_after), existing_after
+    assert acknowledge_lark_event_inbox(**scope, message_ids=[message_id], execute=True)["ok"] is True
+    verified_page = verify_material_review_page(**scope, page=page, expected=reference)
+    assert verified_page["ok"] is True and verified_page["settled_count"] == 1
+
+
+@pytest.mark.parametrize("corrupt_ledger", [False, True])
+@pytest.mark.parametrize("long_reply", [False, True])
+def test_direct_reply_skips_material_review_receipt_ledger_when_disabled(
+    tmp_path: Path, corrupt_ledger: bool, long_reply: bool,
+) -> None:
+    """When material_review.enabled=False, direct replies neither create nor fail on replies/receipts.json."""
+    from test_lark_inbox_reactions import _fixture
+    from test_lark_rich_parts import RichProvider
+
+    from loopx.extensions.lark.inbox_reply import reply_lark_event_inbox
+
+    config, inbox, project = _fixture(tmp_path, lifecycle=False)
+    cfg_doc = json.loads(config.read_text(encoding="utf-8"))
+    cfg_doc["material_review"] = {"enabled": False}
+    config.write_text(json.dumps(cfg_doc), encoding="utf-8")
+
+    ledger_path = inbox / "replies" / "receipts.json"
+    if corrupt_ledger:
+        ledger_path.parent.mkdir(parents=True, exist_ok=True)
+        ledger_path.write_text("{invalid-json", encoding="utf-8")
+
+    text = (
+        "\n\n".join(f"段落 {idx}：" + ("甲" * 600) for idx in range(55))
+        if long_reply
+        else "简短直接回复内容。"
+    )
+    provider = RichProvider()
+    result = reply_lark_event_inbox(
+        project=project,
+        config_path=config,
+        message_id="om_reaction_fixture",
+        text=text,
+        content_format="markdown",
+        short_message_limit=None,
+        execute=True,
+        runner=provider,
+    )
+    assert result["ok"] is True, result
+    assert result["status"] == "sent_verified", result
+    assert result["reply_verified"] is True, result
+    if corrupt_ledger:
+        assert ledger_path.read_text(encoding="utf-8") == "{invalid-json"
+    else:
+        assert not ledger_path.exists()
+
+
+@pytest.mark.parametrize("mr_setting", [None, {"enabled": False}, {"enabled": True}])
+def test_drain_instruction_gates_autonomous_group_reply_guidance_on_material_review_enabled(
+    tmp_path: Path, mr_setting: dict[str, object] | None,
+) -> None:
+    """Reply-only routes (disabled or omitted material_review) must not receive autonomous group-reply guidance."""
+    from loopx.extensions.lark.event_inbox import inspect_lark_event_inbox
+
+    config = _config(tmp_path)
+    cfg_doc = json.loads(config.read_text(encoding="utf-8"))
+    if mr_setting is None:
+        cfg_doc.pop("material_review", None)
+    else:
+        cfg_doc["material_review"] = mr_setting
+    config.write_text(json.dumps(cfg_doc), encoding="utf-8")
+    _ingest(tmp_path, config)
+
+    drained = inspect_lark_event_inbox(project=tmp_path, config_path=config, limit=10)
+    instruction = str(drained.get("instruction") or "")
+    if mr_setting and mr_setting.get("enabled") is True:
+        assert "Decide autonomously" in instruction
+    else:
+        assert "Decide autonomously" not in instruction
+        assert "ordinary unaddressed group messages" not in instruction
+        assert "Send and verify any required reply" in instruction
+
+
+def test_mixed_collector_drain_scopes_autonomous_guidance_to_material_review_routes_only(
+    tmp_path: Path,
+) -> None:
+    """In a mixed collector, ordinary drain scopes autonomous guidance strictly to enabled route_keys."""
+    from loopx.extensions.lark.routed_inbox import inspect_routed_lark_event_inbox
+
+    route_mr_cfg = tmp_path / ".loopx" / "config" / "lark" / "route-mr.json"
+    route_reply_cfg = tmp_path / ".loopx" / "config" / "lark" / "route-reply.json"
+    route_mr_cfg.parent.mkdir(parents=True, exist_ok=True)
+    route_mr_cfg.write_text(
+        json.dumps({
+            "schema_version": "lark_event_inbox_config_v0",
+            "enabled": True,
+            "inbox_dir": ".loopx/inbox/lark/route-mr",
+            "capture_scope": "configured_chat_all",
+            "reply": {"enabled": True, "sender_profile": "bot-a", "sender_identity": "bot", "bot_display_name": "Bot", "chat_id": "oc_mr"},
+            "material_review": {"enabled": True, "drain_limit": 3},
+        }),
+        encoding="utf-8",
+    )
+    route_reply_cfg.write_text(
+        json.dumps({
+            "schema_version": "lark_event_inbox_config_v0",
+            "enabled": True,
+            "inbox_dir": ".loopx/inbox/lark/route-reply",
+            "capture_scope": "configured_chat_all",
+            "reply": {"enabled": True, "sender_profile": "bot-a", "sender_identity": "bot", "bot_display_name": "Bot", "chat_id": "oc_reply"},
+            "material_review": {"enabled": False},
+        }),
+        encoding="utf-8",
+    )
+    collector_cfg = tmp_path / ".loopx" / "config" / "lark" / "collector.json"
+    collector_cfg.write_text(
+        json.dumps({
+            "schema_version": "lark_event_collector_config_v1",
+            "enabled": True,
+            "service_name": "loopx-shared-context",
+            "event_key": "im.message.receive_v1",
+            "identity": "bot",
+            "supervisor": "systemd",
+            "consume_timeout": "30m",
+            "lark_cli_bin": "lark-cli",
+            "routes": [
+                {"route_key": "route-mr", "chat_id": "oc_mr", "event_inbox_config": ".loopx/config/lark/route-mr.json"},
+                {"route_key": "route-reply", "chat_id": "oc_reply", "event_inbox_config": ".loopx/config/lark/route-reply.json"},
+            ],
+        }),
+        encoding="utf-8",
+    )
+    mixed = inspect_routed_lark_event_inbox(project=tmp_path, config_path=collector_cfg, limit=10)
+    inst = str(mixed.get("instruction") or "")
+    assert "route-mr" in inst
+    assert "route-reply" not in inst
+    assert "do not autonomously reply to ordinary unaddressed group messages" in inst

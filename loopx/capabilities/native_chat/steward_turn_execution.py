@@ -4,9 +4,11 @@ from __future__ import annotations
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext
 import json
+from pathlib import Path
 from typing import Protocol, cast
 
 from ...control_plane.goals.first_party_host_admission import FirstPartyHostRuntimeRejected
+from ...control_plane.quota.effective_action import EffectiveAction
 from ...file_lock import exclusive_file_lock
 from .steward_turn_common import (
     StewardTurnHostProtocol,
@@ -193,6 +195,182 @@ def _append_native_result_with_readback(
             raise
 
 
+_MATERIAL_REVIEW_WORK_LANE_REMINDER = (
+    "\nOperator inbox material review work lane: Your final JSON response in this turn "
+    "is NOT auto-posted to any group—staying silent is the default unless you explicitly "
+    "run `loopx lark-inbox reply` followed by `loopx lark-inbox ack`. Drain pending items using the inbox drain command in "
+    "the inbox work lane / `required_reads`, decide autonomously per message whether to "
+    "reply and ACK, create/update/replan canonical work, or settle silently "
+    "via `loopx lark-inbox material-review` (every item on the drained page must have a verified "
+    "disposition/reply receipt and ACK before committing), then return `result_kind='validated_progress'` "
+    "(or `'replan_required'`/`'wait'`; never `'validated_completion'`)."
+)
+
+
+def _capture_managed_material_review_page(
+    *,
+    registry_path: Path,
+    goal_id: str,
+    agent_id: str,
+    authority: Mapping[str, object],
+) -> dict[str, object]:
+    from ...cli_commands.lark_inbox import (
+        material_review_page,
+        material_review_page_existing_receipts,
+        resolve_goal_lark_inbox_scope,
+    )
+    from ...control_plane.work_items.interaction_contract import operator_inbox_material_review_lane_fields
+
+    page_ref, limit = operator_inbox_material_review_lane_fields(authority)
+    if not page_ref:
+        return {"error": "operator inbox material review turn is missing material_review_page_ref"}
+    try:
+        inbox_project, inbox_config = resolve_goal_lark_inbox_scope(
+            registry_path=registry_path,
+            goal_id=goal_id,
+            agent_id=agent_id,
+        )
+        if not inbox_config:
+            return {"error": "goal does not configure a Lark event inbox for material review verification"}
+        page = material_review_page(
+            project=inbox_project,
+            config_path=inbox_config,
+            limit=limit,
+            expected=page_ref,
+        )
+        existing = material_review_page_existing_receipts(
+            project=inbox_project,
+            config_path=inbox_config,
+            page=page,
+        )
+    except (OSError, ValueError) as exc:
+        return {"error": f"could not capture original material review page: {exc}"}
+    unacked = [row for row in existing if not row.get("acknowledged")]
+    recovery_note = ""
+    if unacked:
+        summary = ", ".join(f"{row['message_id']} ({row['receipt_kind']})" for row in unacked)
+        recovery_note = (
+            f"\nRecovery check: prior verified event receipts already exist without ACK for [{summary}]. "
+            "Verify and run `loopx lark-inbox ack` for those message_ids without re-sending duplicate replies."
+        )
+    return {
+        "project": inbox_project,
+        "config_path": inbox_config,
+        "expected": page_ref,
+        "page": page,
+        "recovery_note": recovery_note,
+    }
+
+
+def _verify_captured_material_review_page(
+    captured_page_state: Mapping[str, object],
+    *,
+    expected_page_ref: str,
+) -> dict[str, object]:
+    from ...cli_commands.lark_inbox import verify_material_review_page
+
+    if not expected_page_ref:
+        return {
+            "status": "failed",
+            "validator_kind": "work_lane",
+            "recovery_kind": "repair_required",
+            "summary": "operator inbox material review plan is missing material_review_page_ref",
+        }
+    if captured_page_state.get("error"):
+        return {
+            "status": "failed",
+            "validator_kind": "work_lane",
+            "recovery_kind": "repair_required",
+            "summary": str(captured_page_state["error"]),
+        }
+    if captured_page_state.get("expected") != expected_page_ref or not isinstance(captured_page_state.get("page"), dict):
+        return {
+            "status": "failed",
+            "validator_kind": "work_lane",
+            "recovery_kind": "repair_required",
+            "summary": "original material review page capture is missing or does not match the planned page",
+        }
+    try:
+        verification = verify_material_review_page(
+            project=cast(Path, captured_page_state["project"]),
+            config_path=cast(str | Path, captured_page_state["config_path"]),
+            page=captured_page_state["page"],
+            expected=expected_page_ref,
+        )
+    except (OSError, ValueError) as exc:
+        return {
+            "status": "failed",
+            "validator_kind": "work_lane",
+            "recovery_kind": "repair_required",
+            "summary": f"operator inbox material review page verification failed: {exc}",
+        }
+    settled = int(verification.get("settled_count") or 0)
+    total = int(verification.get("item_count") or 0)
+    if verification.get("ok") is True:
+        return {
+            "status": "passed",
+            "validator_kind": "work_lane",
+            "summary": f"operator inbox material review page verified ({settled}/{total} settled)",
+        }
+    return {
+        "status": "failed",
+        "validator_kind": "work_lane",
+        "recovery_kind": "repair_required",
+        "summary": (
+            f"operator inbox material review page unsettled ({settled}/{total} items have "
+            "verified disposition/reply receipts and ACK)"
+        ),
+    }
+
+
+def _managed_work_lane_validator(
+    host: StewardTurnHostProtocol,
+    managed_turn: object,
+    request: Mapping[str, object],
+    *,
+    session_id: str,
+    turn_id: str,
+    captured_page_state: Mapping[str, object],
+) -> Callable[[Mapping[str, object], Mapping[str, object]], Mapping[str, object]]:
+    todo_validator = cast(
+        Callable[[Mapping[str, object], Mapping[str, object]], Mapping[str, object]],
+        getattr(managed_turn, "validator")(dict(request), turn_id=turn_id),
+    )
+
+    def validate(plan: Mapping[str, object], result: Mapping[str, object]) -> Mapping[str, object]:
+        route = as_mapping(plan.get("route"))
+        identity = as_mapping(as_mapping(as_mapping(plan.get("transaction")).get("settlement_plan")).get("identity"))
+        if (
+            route.get("effective_action") == EffectiveAction.OPERATOR_INBOX_MATERIAL_REVIEW_DUE.value
+            and not identity.get("todo_id")
+            and identity.get("work_lane_obligation_id")
+        ):
+            getattr(managed_turn, "admit")(dict(request), turn=host.store.load_turn(session_id, turn_id))
+            result_kind = str(result.get("result_kind") or "")
+            if result_kind not in {"validated_progress", "replan_required", "repair_required"}:
+                return {
+                    "status": "failed",
+                    "validator_kind": "work_lane",
+                    "recovery_kind": "repair_required",
+                    "summary": f"unsupported result_kind for operator inbox material review work lane: {result_kind}",
+                }
+            from ...control_plane.work_items.interaction_contract import operator_inbox_material_review_lane_fields
+
+            plan_page_ref, _ = operator_inbox_material_review_lane_fields(plan)
+            expected_page_ref = str(
+                as_mapping(route.get("material_review_source")).get("material_review_page_ref")
+                or plan_page_ref
+                or ""
+            ).strip()
+            return _verify_captured_material_review_page(
+                captured_page_state,
+                expected_page_ref=expected_page_ref,
+            )
+        return todo_validator(plan, result)
+
+    return validate
+
+
 def _is_remote_only_ma_adapter(
     adapter: object,
     *,
@@ -285,6 +463,7 @@ def execute_steward_turn(
     managed_lease: dict[str, object] | None = None
     managed_lease_request: dict[str, object] | None = None
     host_usage: Mapping[str, object] | None = None
+    captured_material_page_state: dict[str, object] = {}
 
     def record_host_usage(usage: Mapping[str, object]) -> None:
         nonlocal host_usage
@@ -390,11 +569,20 @@ def execute_steward_turn(
         )
         # The checked envelope can select governance even on an ordinary managed
         # submission. Only the core replan validator owns this Todo-less result.
+        dispatch_work_lane = bool(
+            managed_native
+            and request.get("todo_id") is None
+            and authority.get("effective_action") == EffectiveAction.OPERATOR_INBOX_MATERIAL_REVIEW_DUE.value
+            and as_mapping(authority.get("_work_identity")).get("todo_id") == ""
+        )
         dispatch_governance = governance_work or bool(
-            managed_native and request.get("todo_id") is None
+            managed_native
+            and not dispatch_work_lane
+            and request.get("todo_id") is None
             and authority.get("replan_action_packet")
             and as_mapping(authority.get("_work_identity")).get("todo_id") == ""
         )
+        managed_todo_execution = bool(managed_turn and not dispatch_governance and not dispatch_work_lane)
         if dispatch_governance and not authority.get("replan_action_packet"):
             return as_dict(
                 build_result(
@@ -406,7 +594,7 @@ def execute_steward_turn(
                     },
                 )
             )
-        if managed_turn and not dispatch_governance:
+        if managed_todo_execution:
             raw_work_identity = authority.get("_work_identity")
             checked_identity = (
                 {str(k): str(v) for k, v in as_mapping(raw_work_identity).items()}
@@ -449,7 +637,7 @@ def execute_steward_turn(
             host._task_lease_proof(selected_request, managed_lease)
 
         managed_policy: dict[str, object] | None = None
-        if managed_turn and not dispatch_governance:
+        if managed_todo_execution:
             from ...control_plane.effect_runtime import effect_runtime_result
 
             validation_basis = as_mapping(managed_turn.validation_basis)
@@ -471,7 +659,7 @@ def execute_steward_turn(
                 )
             )
         undeclared_task = bool(
-            managed_turn and not dispatch_governance and managed_turn.observing_undeclared_task
+            managed_todo_execution and managed_turn is not None and managed_turn.observing_undeclared_task
         )
         write_authorized_undeclared = bool(
             undeclared_task
@@ -528,12 +716,25 @@ def execute_steward_turn(
             context=context,
             report_work=report_work,
             governance_work=dispatch_governance,
-            managed_turn_active=managed_turn is not None and not undeclared_task,
+            managed_turn_active=managed_todo_execution and not undeclared_task,
             steward_advancement=steward_advancement,
             report_context=report_context,
             deliver_model_input=deliver_model_input,
             remote_only_sandbox=remote_only_ma,
         )
+        if dispatch_work_lane:
+            captured_material_page_state.clear()
+            captured_material_page_state.update(
+                _capture_managed_material_review_page(
+                    registry_path=registry_path,
+                    goal_id=str(actor["goal_id"]),
+                    agent_id=str(actor["agent_id"]),
+                    authority=authority,
+                )
+            )
+            prompt += _MATERIAL_REVIEW_WORK_LANE_REMINDER
+            if captured_material_page_state.get("recovery_note"):
+                prompt += str(captured_material_page_state["recovery_note"])
         if observation_only:
             prompt += ("\nInspect available task evidence in this read-only turn. Return result_kind=wait "
                        "with your concrete observations in summary and the actionable next step in next_action. "
@@ -619,7 +820,7 @@ def execute_steward_turn(
                 response = as_mapping(typed_adapter.start_native_task_turn(
                     prompt, invocation_sink, governance_policy,
                 ))
-            elif managed_turn and not dispatch_governance:
+            elif managed_todo_execution:
                 assert managed_policy is not None
                 response = as_mapping(
                     typed_adapter.start_native_task_turn(
@@ -659,7 +860,7 @@ def execute_steward_turn(
             reports=reports,
             governance_work=dispatch_governance,
             report_work=report_work,
-            managed_turn_active=managed_turn is not None and not undeclared_task,
+            managed_turn_active=managed_todo_execution and not undeclared_task,
             steward_advancement=steward_advancement,
             steward_actions_state=steward_actions_state,
             current_fn=current,
@@ -748,6 +949,11 @@ def execute_steward_turn(
                 managed_lease_request = dict(request)
                 managed_lease = managed_leases.enter_context(host._task_execution_lease(request, turn_id))
 
+        dispatch_material_review = bool(
+            managed_native
+            and request.get("todo_id") is None
+            and str(request.get("turn_instance_id") or "").startswith("managed-session.material-review.")
+        )
         managed_inbox_urgency_projector: Callable[..., dict[str, object]] | None = None
         scheduled_work = request.get("work_kind") == "scheduled_task"
         if managed_native or report_work or scheduled_work:
@@ -763,7 +969,7 @@ def execute_steward_turn(
                 managed_inbox_urgency_projector = build_lark_operator_inbox_urgency_projector(
                     runtime_root_arg=runtime_root,
                     allowed_reply_routes=(),
-                    defer_material_review_preemption=True,
+                    defer_material_review_preemption=not dispatch_material_review,
                 )
 
         if selection_recovery and "probe" not in selection_recovery:
@@ -848,7 +1054,18 @@ def execute_steward_turn(
             task_validator = host._report_validator(request)
             completion_lease_resolver = report_lease_proof
         elif managed_turn is not None:
-            task_validator = managed_turn.validator(dict(request), turn_id=turn_id)
+            task_validator = (
+                _managed_work_lane_validator(
+                    host,
+                    managed_turn,
+                    request,
+                    session_id=session_id,
+                    turn_id=turn_id,
+                    captured_page_state=captured_material_page_state,
+                )
+                if dispatch_material_review
+                else managed_turn.validator(dict(request), turn_id=turn_id)
+            )
             completion_lease_resolver = managed_completion_lease_proof
         elif steward_advancement:
             task_validator = steward_validator

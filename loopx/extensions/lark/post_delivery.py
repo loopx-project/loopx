@@ -137,6 +137,7 @@ def deliver_post_parts(*, receipt, intent_digest, template, reply_text, argument
                 if outer_hook
                 else None,
                 "finalize_reactions": False,
+                "record_event_receipt": False,
                 "attachment_keys": arguments.get("attachment_keys", ())
                 if final
                 else (),
@@ -178,15 +179,17 @@ def deliver_post_parts(*, receipt, intent_digest, template, reply_text, argument
                 state["delivery_part_stall_notice"] = True
             record(path, state)
             return _result(state, receipt, blocker="lark_inbox_reply_not_verified")
-        complete = _verified_reply_result(
+        complete = _complete_verified_post_batch(
             project=arguments["project"],
             config_path=arguments["config_path"],
             message_id=arguments.get("message_id"),
             runner=arguments["runner"],
             finalize_reactions=bool(arguments.get("message_id"))
             and arguments.get("finalize_reactions", True),
+            receipt=receipt,
+            state=state,
         )
-        return {**_result(state, receipt, True), **complete}
+        return _merge_post_batch_completion(state, receipt, complete)
 
 
 def verify_post_parts(*, receipt, intent_digest, attempt, arguments, resume=False):
@@ -261,6 +264,7 @@ def verify_post_parts(*, receipt, intent_digest, attempt, arguments, resume=Fals
                if arguments.get("reply_placement") is not None else {}),
             **_part_identity(arguments, index),
             finalize_reactions=False,
+            record_event_receipt=False,
             attachment_keys=arguments.get("attachment_keys", ()) if final else (),
             attachment_names=arguments.get("attachment_names", ()) if final else (),
             image_keys=arguments.get("image_keys", ()) if final else (),
@@ -275,17 +279,64 @@ def verify_post_parts(*, receipt, intent_digest, attempt, arguments, resume=Fals
             reply_text="",
             arguments=arguments,
         )
-    return {
-        **_result(state, receipt, True),
-        **_verified_reply_result(
-            project=arguments["project"],
-            config_path=arguments["config_path"],
-            message_id=arguments.get("message_id"),
-            runner=arguments["runner"],
-            finalize_reactions=bool(arguments.get("message_id"))
-            and arguments.get("finalize_reactions", True),
-        ),
-    }
+    complete = _complete_verified_post_batch(
+        project=arguments["project"],
+        config_path=arguments["config_path"],
+        message_id=arguments.get("message_id"),
+        runner=arguments["runner"],
+        finalize_reactions=bool(arguments.get("message_id"))
+        and arguments.get("finalize_reactions", True),
+        receipt=receipt,
+        state=state,
+    )
+    return _merge_post_batch_completion(state, receipt, complete)
+
+
+def _complete_verified_post_batch(
+    *, project, config_path, message_id, runner, finalize_reactions, receipt, state,
+):
+    from .inbox_reply import (
+        _captured_source_event,
+        _verified_reply_result,
+        material_review_event_receipt_enabled,
+    )
+
+    source_message_id = str(message_id or "").strip()
+    config = None
+    source_event = None
+    reply_message_id = None
+    should_record_receipt = False
+    if source_message_id:
+        config = load_lark_event_inbox_config(project=project, config_path=config_path)
+        if material_review_event_receipt_enabled(config):
+            source_event = _captured_source_event(config, source_message_id)
+            attempts = state.get("delivery_part_attempts")
+            parts = state.get("delivery_parts") or []
+            if isinstance(attempts, Mapping) and parts:
+                last_attempt = attempts.get(str(len(parts) - 1))
+                if isinstance(last_attempt, Mapping):
+                    reply_message_id = str(last_attempt.get("message_ref") or "").strip() or None
+            should_record_receipt = bool(source_event and reply_message_id)
+    return _verified_reply_result(
+        project=project,
+        config_path=config_path,
+        message_id=source_message_id or None,
+        runner=runner,
+        finalize_reactions=finalize_reactions,
+        config=config,
+        source_event=source_event,
+        provider_receipt=str(receipt or "").strip() or None,
+        reply_message_id=reply_message_id,
+        record_event_receipt=should_record_receipt,
+    )
+
+
+def _merge_post_batch_completion(state, receipt, complete):
+    merged = {**_result(state, receipt, True), **complete}
+    if complete.get("receipt_persisted") is False:
+        merged["status"] = "sent_verified_receipt_unrecorded"
+        merged["error_code"] = "reply_receipt_persistence_failed"
+    return merged
 
 
 def attachment_reply(*, project, config_path, attempt, text):
