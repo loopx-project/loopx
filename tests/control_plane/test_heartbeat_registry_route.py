@@ -18,6 +18,16 @@ from loopx.control_plane.quota.settlement import read_heartbeat_settlement
 from loopx import project_prompt
 
 
+@pytest.mark.parametrize("raw", [
+    '{"delivery_allowed":true}', '{"agent_scopes":"scope"}', '{"permission_rule":false}',
+])
+def test_caller_guidance_rejects_authority_fields_and_malformed_values(raw):
+    from loopx.control_plane.heartbeat.agent import parse_heartbeat_guidance
+
+    with pytest.raises(ValueError):
+        parse_heartbeat_guidance(raw)
+
+
 def _route(command: str, registry: Path, runtime: Path) -> None:
     argv = shlex.split(command)
     assert argv.count("--registry") == 1
@@ -192,10 +202,12 @@ def test_cli_generated_guard_selection_and_settlement_ignore_conflicting_cwd_reg
         "--expected-revision", "none", "--operation-id", "remember-1", "--execute",
     ], project)
     assert code == 0 and remembered["status"] == "applied", remembered
+    policy = "Keep {todo_id} and the owner's sample."
+    guidance = {"agent_scopes": ["Only sample files."], "permission_rule": policy}
     code, prompt = _execute([
         "--registry", str(registry), "--runtime-root", str(runtime), "heartbeat-prompt",
         "--goal-id", cli.GOAL_ID, "--agent-id", cli.AGENT_ID, "--codex-app", "--full",
-        "--turn-instance-id", cli.TURN_ID,
+        "--turn-instance-id", cli.TURN_ID, "--agent-scope", "Only sample files.", "--permission-rule", policy,
     ], project)
     assert code == 0, prompt
     _route(prompt["quota_guard_command"], registry, runtime)
@@ -215,11 +227,15 @@ def test_cli_generated_guard_selection_and_settlement_ignore_conflicting_cwd_reg
     recovery = rejected["interaction_contract"]["agent_channel"]["primary_action"]
     _route(recovery, registry, runtime)
     assert cli.TURN_ID in recovery
+    recovery_words = shlex.split(recovery)
+    encoded, = (word.split("=", 1)[1] for word in recovery_words if word.startswith("--heartbeat-guidance="))
+    assert json.loads(encoded) == guidance
 
     code, guard = _execute(shlex.split(selection.replace("{todo_id}", cli.TODO_ID))[1:], project)
     assert code == 0, guard
     assert guard["selected_todo"]["todo_id"] == cli.TODO_ID
     work_context = guard["interaction_contract"]["agent_channel"]["work_context"]
+    assert work_context["caller_guidance"] == guidance
     preference = next(source for source in work_context["sources"]
                       if source.get("kind") == "agent_preferences")
     assert preference["content"]["current"]["items"][0]["statement"] == "Use the designated reviewer."

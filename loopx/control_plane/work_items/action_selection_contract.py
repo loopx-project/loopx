@@ -407,6 +407,7 @@ def bind_action_selection_recovery_command(
     goal_id: str, agent_id: str | None, turn_instance_id: str | None,
     scheduler_args: str, available_capabilities: Any = None,
     goal_ref: Mapping[str, object] | None = None,
+    caller_guidance: dict[str, Any] | None = None,
 ) -> None:
     """Bind the existing recovery projection to the invoking CLI's exact argv."""
     if not action_selection_needs_recovery(payload):
@@ -417,6 +418,10 @@ def bind_action_selection_recovery_command(
         scheduler_args=scheduler_args, available_capabilities=available_capabilities,
         goal_ref=goal_ref,
     )
+    if caller_guidance:
+        from ..heartbeat.agent import heartbeat_guidance_argument
+
+        command += " " + shlex.quote(heartbeat_guidance_argument(caller_guidance))
     interaction = payload["interaction_contract"]
     interaction["agent_channel"]["primary_action"] = command
     interaction["cli_channel"]["next_cli_actions"] = [command]
