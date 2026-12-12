@@ -220,15 +220,18 @@ Only one counting unit applies to a Goal. The explicit legacy unit preserves
 its completion/checkpoint semantics; it does not simultaneously trigger the
 effective-Turn cadence. Other review causes remain independent: small-delivery
 streaks (two small deliveries in standard mode and five in fine mode),
-long-open-Todo chains and Monitor-specific thresholds. The former
-20-material-run periodic fallback remains on the explicit completed-Todo path;
-the effective-Turn path uses verified settlements instead.
+long-open-Todo chains and Monitor-specific thresholds. The explicit
+completed-Todo path also triggers periodic review after six distinct material
+run records for the same Agent. The effective-Turn path requires verified
+settlements. Retries of a single Turn count at most once in either path.
 
 产品与 benchmark 默认统一为 6 个已结算有效工作 Turn，此前分别为 5 个与 3 个。
 长 Todo 未结束也能触发方向复核，不依赖 TurnEnvelope，不按工具调用或空轮询计数。
 Goal 显式设置优先，其次是设备设置；清除两层覆盖才恢复产品默认。显式 Turn 与
 旧 Todo 配置保留原单位和次数，升级不改写；显式设置 5 个 Turn 可保留旧产品周期。
-没有覆盖的 Goal 则采用新默认。复核仍可有证据地
+没有覆盖的 Goal 则采用新默认。显式按已完成 Todo 计数时，同一个 Agent 的
+6 条不同工作轮次的实质运行记录也能触发周期复核。按有效 Turn 计数时需要核验
+结算凭据。两种方式下，同一轮的重试最多计一次。复核仍可有证据地
 保留当前路线，不要求机械换方向，也不增加执行、配额或目标验收权限。
 
 ### Governed Turn Execution
