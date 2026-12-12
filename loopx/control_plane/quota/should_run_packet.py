@@ -176,115 +176,52 @@ def _apply_agent_monitor_only_precedence(
 
     if not monitor_only or inbox_priority_due:
         return
-    work_lane = (
-        cast(dict[str, Any], payload.get("work_lane_contract"))
-        if isinstance(payload.get("work_lane_contract"), dict)
-        else {}
-    )
+    work_lane = _dict_field(payload, "work_lane_contract") or {}
     monitor_lane = work_lane.get("lane") == "continuous_monitor"
     monitor_due = monitor_lane and work_lane.get("must_attempt_work") is True
     if monitor_lane:
         reason = (
-            "agent work mode is monitor_only; run the due monitor without "
-            "opening an advancement or autonomous replan lane"
-            if monitor_due
-            else "agent work mode is monitor_only; wait quietly for the next "
-            "material monitor transition or direct operator reply"
+            "agent work mode is monitor_only; run the due monitor without opening an advancement or autonomous replan lane"
+            if monitor_due else
+            "agent work mode is monitor_only; wait quietly for the next material monitor transition or direct operator reply"
         )
-        payload.update(
-            {
-                "decision": "run" if monitor_due else "skip",
-                "should_run": monitor_due,
-                "normal_delivery_allowed": monitor_due,
-                "recovery_delivery_allowed": False,
-                "self_repair_allowed": False,
-                "capability_repair_allowed": False,
-                "workspace_repair_allowed": False,
-                "effective_action": EffectiveAction.MONITOR_DUE.value if monitor_due else EffectiveAction.MONITOR_QUIET_SKIP.value,
-                "actionable_by_codex": monitor_due,
-                "reason": reason,
-                "blocked_action_scope": "advancement_work",
-                "safe_bypass_allowed": False,
-                "safe_bypass_kind": None,
-                "safe_bypass_policy": None,
-                "requires_user_action": False,
-                "agent_work_mode": "monitor_only",
-                "recommended_action": work_lane.get("action"),
-                "heartbeat_recommendation": {
-                    "recommended_mode": (
-                        "monitor_due"
-                        if monitor_due
-                        else "monitor_quiet_until_material_transition"
-                    ),
-                    "notify": "DONT_NOTIFY",
-                    "reason": reason,
-                    "spend_policy": (
-                        "spend only after a validated material monitor transition; "
-                        "unchanged monitor polls are no-spend"
-                    ),
-                },
-                "execution_obligation": {
-                    "must_attempt_work": monitor_due,
-                    "kind": "work_lane_contract" if monitor_due else "monitor_quiet_skip",
-                    "contract": "work_lane_contract",
-                    "contract_obligation": work_lane.get("obligation"),
-                    "delivery_allowed": monitor_due,
-                    "notify_is_execution_gate": False,
-                    "reason": reason,
-                },
-            }
-        )
+        action = EffectiveAction.MONITOR_DUE if monitor_due else EffectiveAction.MONITOR_QUIET_SKIP
+        recommendation = work_lane.get("action")
+        mode = "monitor_due" if monitor_due else "monitor_quiet_until_material_transition"
+        spend = "spend only after a validated material monitor transition; unchanged monitor polls are no-spend"
+        obligation = {
+            "kind": "work_lane_contract" if monitor_due else "monitor_quiet_skip",
+            "contract": "work_lane_contract", "contract_obligation": work_lane.get("obligation"),
+        }
     else:
         reason = (
             "agent work mode is monitor_only; advancement, autonomous replan, "
             "repair, and fallback remain paused until an explicit mode change"
         )
-        payload.update(
-            {
-                "decision": "skip",
-                "should_run": False,
-                "normal_delivery_allowed": False,
-                "recovery_delivery_allowed": False,
-                "self_repair_allowed": False,
-                "capability_repair_allowed": False,
-                "workspace_repair_allowed": False,
-                "effective_action": EffectiveAction.AGENT_MONITOR_ONLY.value,
-                "actionable_by_codex": False,
-                "reason": reason,
-                "blocked_action_scope": "advancement_work",
-                "safe_bypass_allowed": False,
-                "safe_bypass_kind": None,
-                "safe_bypass_policy": None,
-                "requires_user_action": False,
-                "agent_work_mode": "monitor_only",
-                "recommended_action": (
-                    "Wait for a due monitor, verified direct operator reply, or "
-                    "explicit work-mode change."
-                ),
-                "heartbeat_recommendation": {
-                    "recommended_mode": "agent_monitor_only",
-                    "notify": "DONT_NOTIFY",
-                    "reason": reason,
-                    "spend_policy": "do not append quota spend while advancement is paused",
-                },
-                "execution_obligation": {
-                    "must_attempt_work": False,
-                    "kind": "agent_monitor_only",
-                    "delivery_allowed": False,
-                    "notify_is_execution_gate": False,
-                    "reason": reason,
-                    "spend_policy": "do not append quota spend while advancement is paused",
-                },
-            }
-        )
-    monitor_selected_todo = (
-        _selected_todo_projection(
-            agent_lane_next_action=None,
-            work_lane_contract=work_lane,
-        )
-        if monitor_due
-        else None
-    )
+        action = EffectiveAction.AGENT_MONITOR_ONLY
+        recommendation = "Wait for a due monitor, verified direct operator reply, or explicit work-mode change."
+        mode = action.value
+        spend = "do not append quota spend while advancement is paused"
+        obligation = {"kind": mode, "spend_policy": spend}
+    payload.update({
+        "decision": "run" if monitor_due else "skip", "should_run": monitor_due,
+        "normal_delivery_allowed": monitor_due, "actionable_by_codex": monitor_due,
+        "recovery_delivery_allowed": False, "self_repair_allowed": False,
+        "capability_repair_allowed": False, "workspace_repair_allowed": False,
+        "effective_action": action.value, "reason": reason, "blocked_action_scope": "advancement_work",
+        "safe_bypass_allowed": False, "safe_bypass_kind": None, "safe_bypass_policy": None,
+        "requires_user_action": False, "agent_work_mode": "monitor_only", "recommended_action": recommendation,
+        "heartbeat_recommendation": {
+            "recommended_mode": mode, "notify": "DONT_NOTIFY", "reason": reason, "spend_policy": spend,
+        },
+        "execution_obligation": {
+            **obligation, "must_attempt_work": monitor_due, "delivery_allowed": monitor_due,
+            "notify_is_execution_gate": False, "reason": reason,
+        },
+    })
+    monitor_selected_todo = _selected_todo_projection(
+        agent_lane_next_action=None, work_lane_contract=work_lane,
+    ) if monitor_due else None
     if monitor_selected_todo:
         payload["selected_todo"] = monitor_selected_todo
     else:
@@ -750,54 +687,6 @@ def _vision_recheck_wait(
     }
 
 
-def _supervisor_wake_reason(alerts_payload: Mapping[str, Any]) -> str:
-    alerts = alerts_payload.get("alerts")
-    top = alerts[0] if isinstance(alerts, list) and alerts and isinstance(alerts[0], Mapping) else {}
-    return f"supervised peer health alert requires supervisor intervention ({int(alerts_payload.get('alert_count') or 1)} peer(s), top={top.get('agent_id') or 'peer'}:{top.get('reason_code') or 'peer_alert'})"
-
-
-def _supervisor_alert_overrides_scope_frontier(
-    agent_scope_frontier: Mapping[str, Any] | None, *, supervised_peer_alerts: Mapping[str, Any] | None,
-    prepared: _QuotaDecisionPreparation, state: str, receipt_bound_deferred: bool, receipt_bound_monitor_settled: bool,
-    normal_delivery_allowed: bool, should_run: bool, effective_action: str, reason: str,
-    selected_recommended_action: Any, heartbeat_recommendation: dict[str, Any],
-) -> tuple[dict[str, Any] | None, bool, bool, str, str, Any, dict[str, Any]]:
-    overridable = {AgentScopeFrontierAction.AGENT_SCOPE_EXHAUSTED.value, AgentScopeFrontierAction.AGENT_SCOPE_WAIT.value, AgentScopeFrontierAction.REASSIGNMENT_REQUIRED.value, EffectiveAction.MONITOR_QUIET_SKIP.value}
-    if not (agent_scope_frontier and supervised_peer_alerts and prepared.goal_health_ok and state == "eligible" and not receipt_bound_deferred and not receipt_bound_monitor_settled and read_frontier_action(agent_scope_frontier) in overridable):
-        return (dict(agent_scope_frontier) if isinstance(agent_scope_frontier, Mapping) else None, normal_delivery_allowed, should_run, effective_action, reason, selected_recommended_action, heartbeat_recommendation)
-    wake_reason, wake_action = _supervisor_wake_reason(supervised_peer_alerts), EffectiveAction.NORMAL_RUN.value
-    return (None, True, True, wake_action, wake_reason, wake_reason, {**heartbeat_recommendation, "recommended_mode": wake_action, "reason": wake_reason})
-
-
-def _resolve_monitor_quiet_skip(
-    prepared: _QuotaDecisionPreparation, *, replan_decision_allowed: bool, normal_delivery_allowed: bool,
-    recovery_allowed: bool, self_repair_allowed: bool, should_run: bool, effective_action: str, reason: str,
-    heartbeat_recommendation: dict[str, Any], ready_deferred_resume_candidates: Any,
-    supervised_peer_alerts: dict[str, Any] | None,
-) -> tuple[bool, bool, bool, str, str, dict[str, Any]]:
-    would_skip = (
-        not replan_decision_allowed and normal_delivery_allowed and not recovery_allowed and not self_repair_allowed
-        and isinstance(prepared.work_lane_contract, dict) and prepared.work_lane_contract.get("obligation") == "quiet_until_material_monitor_transition"
-        and prepared.work_lane_contract.get("must_attempt_work") is False
-        and heartbeat_recommendation.get("recommended_mode") == "monitor_quiet_until_material_transition"
-        and heartbeat_recommendation.get("notify") == "DONT_NOTIFY" and not ready_deferred_resume_candidates
-    )
-    if would_skip and not supervised_peer_alerts:
-        return (True, False, False, EffectiveAction.MONITOR_QUIET_SKIP.value, str(heartbeat_recommendation.get("reason") or "monitor-only polling has no material transition; skip delivery compute"), heartbeat_recommendation)
-    if would_skip and supervised_peer_alerts:
-        wake_reason = _supervisor_wake_reason(supervised_peer_alerts)
-        return (False, normal_delivery_allowed, should_run, effective_action, wake_reason, {**heartbeat_recommendation, "recommended_mode": EffectiveAction.NORMAL_RUN.value, "reason": wake_reason})
-    return (False, normal_delivery_allowed, should_run, effective_action, reason, heartbeat_recommendation)
-
-
-def _wake_work_lane_for_supervisor_alerts(
-    contract: dict[str, Any] | None, *, alerts: Mapping[str, Any] | None, should_run: bool, effective_action: str,
-) -> dict[str, Any] | None:
-    if alerts and should_run and effective_action == EffectiveAction.NORMAL_RUN.value and isinstance(contract, dict) and contract.get("obligation") == "quiet_until_material_monitor_transition" and contract.get("must_attempt_work") is False:
-        return {**contract, "obligation": "attempt_due_monitor", "must_attempt_work": True, "action": _supervisor_wake_reason(alerts), "reason_codes": [*list(contract.get("reason_codes") or []), "supervised_peer_health_alert"]}
-    return contract
-
-
 def _resolve_quota_should_run_route(
     prepared: _QuotaDecisionPreparation,
 ) -> _QuotaDecisionRoute:
@@ -985,18 +874,20 @@ def _resolve_quota_should_run_route(
             heartbeat_recommendation,
         )
         effective_action = EffectiveAction.QUOTA_SKIP.value
-    supervised_peer_alerts = prepared.supervised_peer_alerts
-    monitor_quiet_skip, normal_delivery_allowed, should_run, effective_action, reason, heartbeat_recommendation = (
-        _resolve_monitor_quiet_skip(
-            prepared, replan_decision_allowed=replan_decision_allowed,
-            normal_delivery_allowed=normal_delivery_allowed, recovery_allowed=recovery_allowed,
-            self_repair_allowed=self_repair_allowed, should_run=should_run,
-            effective_action=effective_action, reason=reason,
-            heartbeat_recommendation=heartbeat_recommendation,
-            ready_deferred_resume_candidates=ready_deferred_resume_candidates,
-            supervised_peer_alerts=supervised_peer_alerts,
-        )
+    alerts = prepared.supervised_peer_alerts
+    lane = prepared.work_lane_contract or {}
+    quiet_lane = (lane.get("obligation") == "quiet_until_material_monitor_transition"
+                  and lane.get("must_attempt_work") is False)
+    monitor_quiet_skip = (
+        not alerts and quiet_lane and normal_delivery_allowed and not replan_decision_allowed
+        and not recovery_allowed and not self_repair_allowed and not ready_deferred_resume_candidates
+        and heartbeat_recommendation.get("recommended_mode") == "monitor_quiet_until_material_transition"
+        and heartbeat_recommendation.get("notify") == "DONT_NOTIFY"
     )
+    if monitor_quiet_skip:
+        normal_delivery_allowed = should_run = False
+        effective_action = EffectiveAction.MONITOR_QUIET_SKIP.value
+        reason = str(heartbeat_recommendation.get("reason") or "monitor-only polling has no material transition; skip delivery compute")
     selected_recommended_action = selected_recommended_action_from_work_lane(
         item,
         agent_todo_summary=prepared.agent_todo_summary,
@@ -1087,6 +978,16 @@ def _resolve_quota_should_run_route(
                 monitor_debt_active=prepared.monitor_debt_arbitration.get("active") is True,
             )
         )
+        # An alert is a material monitor transition only within an eligible
+        # delivery. Never reopen a frozen receipt or a closed execution gate.
+        if (alerts and prepared.goal_health_ok and state == "eligible" and normal_delivery_allowed
+                and effective_action == EffectiveAction.NORMAL_RUN.value and not prepared.receipt_bound_todo_id
+                and agent_scope_frontier and read_frontier_action(agent_scope_frontier) in {
+                    AgentScopeFrontierAction.AGENT_SCOPE_EXHAUSTED.value, AgentScopeFrontierAction.AGENT_SCOPE_WAIT.value,
+                    AgentScopeFrontierAction.REASSIGNMENT_REQUIRED.value, EffectiveAction.MONITOR_QUIET_SKIP.value,
+                }):
+            agent_scope_frontier = None
+            should_run = True
         agent_lane_next_action, routed_work_lane_contract = _frontier_delivery_projection(
             agent_scope_frontier, agent_lane_next_action, routed_work_lane_contract,
             due_monitor_attempt=due_monitor_attempt,
@@ -1101,17 +1002,6 @@ def _resolve_quota_should_run_route(
         )
         if agent_scope_frontier and agent_lane_frontier_hint:
             agent_scope_frontier["frontier_hint"] = agent_lane_frontier_hint
-        agent_scope_frontier, normal_delivery_allowed, should_run, effective_action, reason, selected_recommended_action, heartbeat_recommendation = (
-            _supervisor_alert_overrides_scope_frontier(
-                agent_scope_frontier, supervised_peer_alerts=supervised_peer_alerts, prepared=prepared,
-                state=state, receipt_bound_deferred=receipt_bound_deferred,
-                receipt_bound_monitor_settled=receipt_bound_monitor_settled,
-                normal_delivery_allowed=normal_delivery_allowed, should_run=should_run,
-                effective_action=effective_action, reason=reason,
-                selected_recommended_action=selected_recommended_action,
-                heartbeat_recommendation=heartbeat_recommendation,
-            )
-        )
         if agent_scope_frontier:
             frontier_action = read_frontier_action(agent_scope_frontier)
             successor_replan_required = (
@@ -1155,7 +1045,18 @@ def _resolve_quota_should_run_route(
                         "no quota spend while explicit peer coordination is blocked"
                     ),
                 }
-    if not supervised_peer_alerts and (vision_wait := _vision_recheck_wait(
+    if alerts and should_run and effective_action == EffectiveAction.NORMAL_RUN.value and quiet_lane:
+        top = alerts["alerts"][0]
+        reason = selected_recommended_action = (
+            f"supervised peer health alert requires supervisor intervention "
+            f"({alerts['alert_count']} peer(s), top={top['agent_id']}:{top['reason_code']})"
+        )
+        heartbeat_recommendation = {**heartbeat_recommendation, "recommended_mode": effective_action, "reason": reason}
+        routed_work_lane_contract = {
+            **lane, "obligation": "attempt_due_monitor", "must_attempt_work": True, "action": reason,
+            "reason_codes": [*(lane.get("reason_codes") or []), "supervised_peer_health_alert"],
+        }
+    if not alerts and (vision_wait := _vision_recheck_wait(
         prepared, effective_action, due_monitor_attempt, agent_lane_next_action, heartbeat_recommendation,
     )):
         normal_delivery_allowed = should_run = False
@@ -1197,12 +1098,9 @@ def _resolve_quota_should_run_route(
         selected_recommended_action=selected_recommended_action,
     )
     goal_route_hint = apply_task_route_hint_override(goal_route_hint, route_hint_override)
-    payload_work_lane_contract = _wake_work_lane_for_supervisor_alerts(
-        _payload_work_lane_contract(
-            routed_work_lane_contract, effective_action=effective_action,
-            recovery_allowed=recovery_allowed, agent_scope_frontier=agent_scope_frontier,
-        ),
-        alerts=supervised_peer_alerts, should_run=should_run, effective_action=effective_action,
+    payload_work_lane_contract = _payload_work_lane_contract(
+        routed_work_lane_contract, effective_action=effective_action,
+        recovery_allowed=recovery_allowed, agent_scope_frontier=agent_scope_frontier,
     )
     return _QuotaDecisionRoute(
         normal_delivery_allowed=normal_delivery_allowed,
@@ -1233,7 +1131,7 @@ def _resolve_quota_should_run_route(
         vision_baseline_initialization=(
             run_decision.vision_baseline_initialization and replan_decision_allowed and should_run
         ),
-        supervised_peer_alerts=supervised_peer_alerts,
+        supervised_peer_alerts=alerts,
     )
 
 

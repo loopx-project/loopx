@@ -342,6 +342,30 @@ def test_supervisor_peer_alerts_truncate_stale_turn_journal_after_newer_recovery
     }
     status_payload = {"runtime_root": str(tmp_path)}
 
+    # A busy unrelated agent and a busy supervised sibling must not evict
+    # this peer's failure before its own later recovery.
+    sibling = "peer-sibling"
+    goal["coordination"]["registered_agents"].extend([sibling, "unrelated"])
+    goal["coordination"]["supervisor"]["supervised_agents"].append(sibling)
+    for agent_id in (sibling, "unrelated"):
+        for idx in range(13):
+            other = turns_dir / f"{agent_id}-{idx}.json"
+            other.write_text(json.dumps({
+                "status": "committed",
+                "receipt": {"lineage": {"goal_id": GOAL_ID, "agent_id": agent_id}},
+            }), encoding="utf-8")
+            at = t_fail_1.timestamp() + 1 + idx
+            os.utime(other, (at, at))
+
+    for status, goal_id in (("in_progress", GOAL_ID), ("stopped", GOAL_ID), ("committed", "other-goal")):
+        other = turns_dir / f"ignored-{status}.json"
+        other.write_text(json.dumps({
+            "status": status, "receipt": {"lineage": {"goal_id": goal_id, "agent_id": PEER_ID}},
+        }), encoding="utf-8")
+    assert project_supervised_peer_alerts(
+        goal=goal, current_agent_id=sibling, status_payload=status_payload, latest_runs=[],
+    ) is None
+
     # Before recovery, writeback_failed Turn journal wakes supervisor.
     woken = project_supervised_peer_alerts(
         goal=goal, current_agent_id=SUPERVISOR_ID, status_payload=status_payload, latest_runs=[],

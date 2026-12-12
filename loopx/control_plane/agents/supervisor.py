@@ -8,7 +8,9 @@ import json
 from pathlib import Path
 from typing import Any
 
+from ...paths import validate_goal_id_path_segment
 from ..effect_runtime import EffectRuntimeRejected, effect_runtime_result
+from ..todos.text import normalize_todo_claimed_by
 
 PEER_SUPERVISOR_SCHEMA_VERSION = "peer_supervisor_v0"
 SUPERVISOR_CONTRACT_SCHEMA_VERSION = "peer_supervisor_contract_v0"
@@ -16,7 +18,7 @@ SUPERVISOR_DECISION_SCHEMA_VERSION = "supervisor_decision_v0"
 SUPERVISOR_OBSERVATION_SCHEMA_VERSION = "supervisor_observation_v0"
 SUPERVISED_PEER_ALERTS_SCHEMA_VERSION = "supervised_peer_alerts_v0"
 MAX_SUPERVISED_PEER_ALERTS = 3
-SUPERVISED_PEER_CONSECUTIVE_FAILURE_THRESHOLD = 2
+_JOURNALS_PER_PEER = 12
 
 
 class SupervisorDecisionKind(str, Enum):
@@ -117,22 +119,43 @@ def build_supervisor_observation_packet(
     )
 
 
-def _recent_peer_turn_journal_runs(status_payload: Mapping[str, Any], goal_id: str) -> list[dict[str, Any]]:
-    turns_dir = (Path(raw).expanduser() / "goals" / goal_id / "turns") if (raw := str(status_payload.get("runtime_root") or "").strip()) and goal_id else None
-    if turns_dir is None or not turns_dir.is_dir():
-        return []
-    rows: list[dict[str, Any]] = []
-    for path in sorted(turns_dir.glob("*.json"), key=lambda item: item.stat().st_mtime, reverse=True)[:12]:
+def _recent_peer_turn_journal_runs(root: Path, goal_id: str, peers: list[str]) -> list[dict[str, Any]]:
+    """Read each supervised identity's own window before the policy merges durable outcomes."""
+    turns = root / "goals" / validate_goal_id_path_segment(goal_id) / "turns"
+    snapshots = []
+    for path in turns.glob("*.json"):
         try:
-            mtime_ms = int(path.stat().st_mtime * 1000)
-            doc = json.loads(path.read_text(encoding="utf-8"))
+            if not path.is_symlink():
+                snapshots.append((path.stat().st_mtime_ns, path))
+        except OSError:
+            continue
+    remaining = dict.fromkeys(peers, _JOURNALS_PER_PEER)
+    rows = []
+    for stamp, path in sorted(snapshots, reverse=True):
+        if not remaining:
+            break
+        try:
+            doc = json.loads(path.read_bytes())
         except (OSError, ValueError):
             continue
-        receipt = doc.get("receipt") if isinstance(doc, Mapping) and isinstance(doc.get("receipt"), Mapping) else {}
-        lineage = receipt.get("lineage") if isinstance(receipt.get("lineage"), Mapping) else None
-        agent_id = lineage.get("agent_id") if isinstance(lineage, Mapping) else None
-        if isinstance(doc, Mapping) and doc.get("status") != "in_progress" and isinstance(agent_id, str) and agent_id.strip():
-            rows.append({"agent_id": agent_id.strip(), "status": doc.get("status"), "result_kind": doc.get("result_kind"), "turn_key": doc.get("turn_key") or receipt.get("turn_key"), "settlement_effect_id": receipt.get("settlement_effect_id"), "_source": "turn_journal", "_recorded_at_ms": mtime_ms})
+        if not isinstance(doc, dict) or doc.get("status") not in ("failed", "committed", "scheduler_action_required"):
+            continue
+        receipt = doc.get("receipt")
+        lineage = receipt.get("lineage") if isinstance(receipt, dict) else None
+        if not isinstance(lineage, dict) or lineage.get("goal_id") != goal_id:
+            continue
+        peer = normalize_todo_claimed_by(lineage.get("agent_id"))
+        if not peer or peer not in remaining:
+            continue
+        rows.append({
+            "agent_id": peer, "status": doc.get("status"), "result_kind": doc.get("result_kind"),
+            "turn_key": doc.get("turn_key") or receipt.get("turn_key"),
+            "settlement_effect_id": receipt.get("settlement_effect_id"),
+            "_source": "turn_journal", "_recorded_at_ms": stamp // 1_000_000,
+        })
+        remaining[peer] -= 1
+        if not remaining[peer]:
+            del remaining[peer]
     return rows
 
 
@@ -140,18 +163,19 @@ def project_supervised_peer_alerts(
     *, goal: Mapping[str, Any] | None, current_agent_id: str | None,
     status_payload: Mapping[str, Any], latest_runs: list[dict[str, Any]] | tuple[dict[str, Any], ...],
 ) -> dict[str, Any] | None:
-    """Project O(1)-bounded health alerts for supervised peers of the current supervisor."""
+    """Only the configured supervisor needs peer I/O."""
     supervisor = peer_supervisor_for_goal(goal) if current_agent_id else None
-    if not isinstance(supervisor, Mapping):
+    if not supervisor or normalize_todo_claimed_by(current_agent_id) != supervisor["agent_id"]:
         return None
-    goal_id = str((goal or {}).get("id") or "").strip() if isinstance(goal, Mapping) else ""
-    durable = [dict(r) for r in latest_runs if isinstance(r, Mapping)]
-    raw_rt = str(status_payload.get("runtime_root") or "").strip()
-    db_mtimes = [int(p.stat().st_mtime * 1000) for p in (Path(raw_rt).expanduser() / "authority" / "sqlite-v0").glob("*.sqlite")] if raw_rt and (Path(raw_rt).expanduser() / "authority" / "sqlite-v0").is_dir() else []
-    if durable and db_mtimes:
-        durable[0].setdefault("_authority_mtime_ms", max(db_mtimes))
-    combined = [*_recent_peer_turn_journal_runs(status_payload, goal_id), *durable]
-    result = _call_policy("project_supervised_peer_alerts", supervisor=dict(supervisor), current_agent_id=str(current_agent_id), status_payload=_status_slice(status_payload), latest_runs=combined).get("result")
+    goal_id = str((goal or {}).get("id") or "").strip()
+    raw_root = str(status_payload.get("runtime_root") or "").strip()
+    recent = _recent_peer_turn_journal_runs(
+        Path(raw_root).expanduser(), goal_id, supervisor["supervised_agents"],
+    ) if raw_root and goal_id else []
+    result = _call_policy(
+        "project_supervised_peer_alerts", supervisor=supervisor, current_agent_id=current_agent_id,
+        status_payload=_status_slice(status_payload), latest_runs=[*recent, *latest_runs],
+    ).get("result")
     return dict(result) if isinstance(result, Mapping) else None
 
 

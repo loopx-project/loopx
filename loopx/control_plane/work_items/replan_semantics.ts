@@ -871,14 +871,11 @@ export function projectReplanSemantics(value: unknown): JsonObject {
   // can finish its original review, but cannot by itself establish its successor.
   const repeatsClosedStage = vision.state === "vision_closed" && triggerKinds(obligation).includes("vision_successor_required");
   const freshPath = !repeatsClosedStage && evidenceLinkedPath && FRESH_PATH_DISPOSITIONS.has(pathOutcome);
-  // Quota reports a complete lane count after canonical Todo transitions.
-  // A proposed delta cannot substitute for a runnable successor. Absent
-  // observations leave the frontier unknown and retain prior qualification.
-  const obligationKinds = triggerKinds(obligation);
-  const isVisionOnlyTrigger = obligationKinds.length > 0 && obligationKinds.every(kind => VISION_TRIGGERS.has(kind));
-  const emptyAdvancementFrontier = request.open_runnable_advancement_count === 0
-    && freshPath
-    && (!isVisionOnlyTrigger || pathOutcome !== "replan");
+  // Only cadence and long-chain reviews rely on retaining useful work.
+  // A proposed delta cannot override a known empty lane. Blocked-backlog
+  // reviews and evidence-driven replans keep their own settlement rules.
+  const emptyAdvancementFrontier = freshPath && request.open_runnable_advancement_count === 0 &&
+    triggerKinds(obligation).some(kind => kind === "periodic_review_due" || kind === "long_todo_chain");
   const independentStride = strideDecision?.schema_version === STRIDE_DECISION_SCHEMA;
   const missingStride = (freshPath || requiredStrideReview) &&
     (!strideDecision || !independentStride);
