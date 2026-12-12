@@ -1,0 +1,60 @@
+# 设置 Goal 的自动执行最小间隔
+
+在 Workbench 选择机器和 Goal，打开「详情 → 目标治理 → 自动执行间隔」。
+例如，希望某个 Goal 的各个 Agent 最多每小时自动启动一次时，输入 `60`，
+先预览，再选择「确认保存间隔」。打开、预览和继续编辑都不会写入规则；
+只有明确确认才提交，成功后会从同一机器重新读取配置。
+
+这个入口对应 Workbench 路线图 F5 的 automation cadence。它只编辑已有 Core
+`quota.automation_cadence.manage` 所拥有的 Goal 级规则，不创建新的调度器、权限或记账来源。
+只有已有可写 Goal 会话的用户可以在此编辑；只读会话仍可查看。
+
+## 如何理解间隔
+
+- Goal 规则分别约束每个 Agent，不是所有 Agent 共用一个运行名额。
+- 受管 Turn 在启动前进行间隔准入检查；其他宿主只得到排程建议，不保证阻止模型唤醒。
+- `0` 明确取消此级别的间隔限制；「尚未设置」表示没有该规则，两者分别显示。
+- 更严格的 Agent 或自动化规则保持有效。这里不编辑它们，也不改变报告、巡检和线程 cron。
+- 这不是下次执行时间，不会启动运行，也不限制手动执行。
+
+缩短或设为 `0` 时，需要勾选允许更频繁自动执行，再预览与确认。
+键盘可在预览后向前 Tab 到确认；「继续编辑」返回输入框并保留数值。
+
+<!-- Current user guide images show the location and the explicit confirmation journey, not a capture index. -->
+![桌面：在所选 Goal 的治理页预览间隔，再明确确认](assets/goal-interval-desktop.png)
+
+![窄屏：同一确认流程无需横向滚动](assets/goal-interval-mobile.png)
+
+## 冲突或结果未核验
+
+预览绑定所选机器、Goal 和当前配置版本。其他操作改变版本时，旧确认会被 Core 拒绝。
+切换机器、关闭详情或更换 Goal 后，旧预览和迟到结果不能重新建立确认。
+
+如果保存后连接中断或读回不匹配，页面不会报成功，也不会自动重放写入。
+先选择「重新读取」核对同一机器的实际状态，再决定是否重新编辑。
+中断浏览器请求不代表 Core 已经取消写入。
+
+## 可复现验证
+
+只用合成 Goal、真实隔离 Core、现有 TypeScript quota owner 和本地隔离 relay；
+不连接实际远程节点、飞书或模型服务。
+
+```bash
+uv sync --extra test
+npm ci --ignore-scripts
+cd apps/workbench
+scripts/init.sh --check
+npm run typecheck
+npm run test -w @loopx/workbench-web
+npm run build
+cd ../..
+LOOPX_USAGE_PING=0 uv run --extra test python -m pytest -q \
+  tests/test_chat_automation_cadence_api.py tests/test_automation_cadence.py \
+  tests/control_plane/test_automation_cadence_readback.py \
+  apps/workbench/packages/e2e/test/automation-cadence.py
+```
+
+打包场景在 1280 和 390 px 验证惰性读取、键盘预览与确认、缩短授权、明确零值、
+版本冲突、已落盘但响应丢失后的 GET 恢复、关闭后的迟到预览，以及所选 relay 的正常读写。
+报告配置、其他 Goal 和更严格的 Agent 规则在测试后独立读回保持不变。
+`LOOPX_CADENCE_SHOTS` 可将本次截图存到忽略的目录；图片使用合成数据，不能作为真实宿主启动或费用保证。
