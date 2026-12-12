@@ -68,6 +68,10 @@ def test_cross_goal_batch_independent_returns_replay_and_partial_revocation(tmp_
             source_store=store, source_authorized=authorized, execution_allowed=lambda: True)
     saved = send()
     assert saved["message"].count("Checking both sources.") == 1
+    assert saved["message"].count("处理结论会回到本次对话") == 1
+    assert saved["message"].count("材料尚未转交") == 1
+    for goal in ("analysis", "implementation", "unregistered"):
+        assert saved["message"].count(f"{goal} / worker") == 1
     receipts = saved["context_handoff_receipts"]
     assert len(receipts) == (1 if partial else 2)
     assert saved["context_handoff_failures"] == [{"goal_id": "unregistered", "agent_id": "worker"}] + ([{"goal_id": "implementation", "agent_id": "worker"}] if partial else [])
