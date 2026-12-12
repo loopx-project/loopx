@@ -450,7 +450,7 @@ This diagnosis never migrates a Goal, changes its grant, or resends a notice.
 页面不显示原始异常或私有路径，也不会据此迁移项目、扩权或重发通知。
 
 The packaged fixture
-`apps/presentation/dashboard/smoke/owner-attention-source-fixture.py` uses real
+`deprecated/dashboard/smoke/owner-attention-source-fixture.py` uses real
 HTTP, native File authority and the existing outbound worker, with synthetic
 provider/model transport and no paid call. Its unmigrated Goal reproduces the
 outage; initializing that disposable source verifies recovery. File/SQLite

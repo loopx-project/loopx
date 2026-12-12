@@ -283,6 +283,13 @@ for raw_line in sys.stdin:
     elif method == "thread/name/set":
         _send({"id": req_id, "result": {}})
     elif method == "turn/start":
+        supplement = os.environ.get("FAKE_CODEX_SUPPLEMENT") if open_method == "thread/resume" else None
+        if open_method == "thread/resume" and os.environ.get("FAKE_CODEX_SUPPLEMENT_BASELINE"):
+            _send({"method": "thread/tokenUsage/updated", "params": {
+                "threadId": thread_id, "turnId": "previous", "tokenUsage": {
+                    "total": {"inputTokens": 90, "outputTokens": 7, "cachedInputTokens": 41},
+                },
+            }})
         prompt = "".join(
             part.get("text", "")
             for part in (params.get("input") or [])
@@ -325,10 +332,18 @@ threading.Thread(target=_control_reader, daemon=True).start()
 if os.environ.get("FAKE_CODEX_PROMPT_CAPTURE"):
     pathlib.Path(os.environ["FAKE_CODEX_PROMPT_CAPTURE"]).write_text(prompt, encoding="utf-8")
 _log_invocation(open_method, open_params, effort)
-turn_key = re.search(r'"turn_key":"([^"]+)"', prompt).group(1)
+selecting = (params.get("outputSchema") or {}).get("required") == ["todo_id"]
+if selecting:
+    scope = json.loads(prompt.splitlines()[-1])
+    pathlib.Path(os.environ["FAKE_CODEX_SELECTION_LOG"]).write_text(json.dumps({
+        "scope": scope, "method": open_method, "thread": thread_id, "sandbox": _sandbox_readback(cwd_val)["type"],
+    }))
+turn_key = "selection" if selecting else re.search(r'"turn_key":"([^"]+)"', prompt).group(1)
 for event in json.loads(os.environ.get("FAKE_CODEX_TURN_EVENTS", "[]")):
     if isinstance(event, dict) and event.get("type") == "turn.completed" and isinstance(event.get("usage"), dict):
         u = event["usage"]
+        if open_method == "thread/resume" and os.environ.get("FAKE_CODEX_SUPPLEMENT_BASELINE"):
+            u = {"input_tokens": 211, "output_tokens": 12, "cached_input_tokens": 134}
         _send({
             "method": "thread/tokenUsage/updated",
             "params": {
@@ -397,12 +412,15 @@ result = {
     "validation_evidence": ["check:fixture-validation"]
 }
 result.update(json.loads(os.environ.get("FAKE_CODEX_RESULT_FIELDS", "{}")))
+if selecting:
+    result = json.loads(os.environ["FAKE_CODEX_SELECTION"])
+
 _send({
     "method": "item/completed",
     "params": {
         "threadId": thread_id,
         "turnId": "turn-1",
-        "item": {"id": "msg-1", "type": "agentMessage", "phase": "final_answer", "text": json.dumps(result)},
+        "item": {"id": "msg-1", "type": "agentMessage", "phase": "final_answer", "text": supplement or json.dumps(result)},
     },
 })
 _send({
@@ -604,6 +622,102 @@ def test_codex_cli_observes_failed_usage_with_the_native_default_model(tmp_path,
     assert measurements == [{
         "input_tokens": 91, "cache_tokens": 44, "output_tokens": 7, "model": "fixture-model",
     }]
+
+
+@pytest.mark.parametrize("case", ["supplied", "missing", "again", "drift", "extra", "no_baseline", "completed", "wrong_key"])
+def test_codex_gap_supplement_is_read_only_bound_and_not_repeated(tmp_path, monkeypatch, case):
+    executable, log_path = _fake_codex(tmp_path)
+    project = tmp_path / "project"
+    project.mkdir()
+    observed = []
+    capture = tmp_path / "prompt"
+    req = _request()
+    observation = json.dumps({
+        "schema_version": "typed_progress_observation_v0", "result_class": "blocked",
+        "work_item_id": "todo_fixture0001", "blocker_id": "queue-ready", "evidence_ids": ["check:fixture-validation"],
+    })
+    original = {"delivery_outcome": "outcome_gap", "progress_observation_json": observation if case == "supplied" else ""}
+    if case == "completed":
+        original["result_kind"] = "validated_completion"
+    if case == "wrong_key":
+        original["turn_key"] = "other"
+    supplement = {"turn_key": req["turn_key"], "progress_observation_json": observation}
+    if case == "again":
+        supplement["progress_observation_json"] = ""
+    elif case == "drift":
+        supplement["turn_key"] = "different"
+    elif case == "extra":
+        supplement["delivery_outcome"] = "outcome_progress"
+    for name, value in {
+        "LOG": str(log_path), "PROMPT_CAPTURE": str(capture), "RESULT_FIELDS": json.dumps(original),
+        "SUPPLEMENT": json.dumps(supplement), "TURN_EVENTS": json.dumps([{
+            "type": "turn.completed", "usage": {"input_tokens": 90, "cached_input_tokens": 41, "output_tokens": 7},
+        }]),
+    }.items():
+        monkeypatch.setenv("FAKE_CODEX_" + name, value)
+    if case != "no_baseline":
+        monkeypatch.setenv("FAKE_CODEX_SUPPLEMENT_BASELINE", "1")
+    result = run_codex_cli_host(
+        req, runtime_root=tmp_path / "runtime", project=project, codex_bin=str(executable),
+        sandbox="workspace-write", model="fixture-model", timeout_seconds=30, on_usage_observed=observed.append,
+    )
+    commands = [json.loads(row) for row in log_path.read_text().splitlines()]
+    count = 2 if case in {"missing", "again", "drift", "extra", "no_baseline"} else 1
+    assert len(commands) == count
+    assert result["delivery_outcome"] == "outcome_gap"
+    assert result["progress_observation_json"] == (observation if case in {"supplied", "missing", "no_baseline"} else "")
+    assert result["classification"] == "fixture_progress"
+    counts = (211, 134, 12) if count == 2 else (90, 41, 7)
+    expected = {"model": "fixture-model", "input_tokens": counts[0], "cache_tokens": counts[1], "output_tokens": counts[2]}
+    assert observed == ([] if case == "no_baseline" else [expected])
+    if count == 2:
+        assert "resume" in commands[-1] and "session-fixture-0001" in commands[-1]
+        assert "read-only" in " ".join(commands[-1])
+        prompt = capture.read_text()
+        assert "blocked" in prompt and "todo_fixture0001" in prompt and req["turn_key"] in prompt
+        assert "Turn request:" not in prompt
+
+
+@pytest.mark.parametrize("change", ["stop", "new_authority", "new_session"])
+def test_codex_gap_supplement_rechecks_original_authority(tmp_path, monkeypatch, change):
+    from loopx.control_plane.projects.registry_codec import project_registry_transaction
+
+    executable, log = _fake_codex(tmp_path)
+    registry_path = tmp_path / "registry.json"
+    runtime = tmp_path / "runtime"
+    _write_resume_registry(registry_path, tmp_path, scopes=["**"])
+    monkeypatch.setenv("FAKE_CODEX_LOG", str(log))
+    monkeypatch.setenv("FAKE_CODEX_RESULT_FIELDS", json.dumps({
+        "delivery_outcome": "outcome_gap", "progress_observation_json": "",
+    }))
+
+    def after_work(stored):
+        if change == "new_session":
+            _session_files(runtime)[0].write_text(json.dumps({**stored, "session_id": "replacement"}))
+            return
+        with project_registry_transaction(registry_path, operation="fixture_update") as tx:
+            registry = tx.payload_copy()
+            goal = registry["goals"][0]
+            if change == "stop":
+                goal["activation"] = {
+                    "schema_version": "loopx_goal_activation_v1", "state": "stopped",
+                    "updated_at": "2026-10-10T12:00:00Z", "reason": "Owner stopped the Goal",
+                }
+            else:
+                goal["project_root"] = str(tmp_path / "replacement")
+            tx.commit(registry)
+
+    expected = {
+        "stop": "goal_stopped", "new_authority": "stale_goal_authority", "new_session": "session_binding_changed",
+    }
+    with pytest.raises((FirstPartyHostRuntimeRejected, BuiltInHostError), match=expected[change]):
+        run_codex_cli_host(
+            _request(), runtime_root=runtime, project=tmp_path, registry_path=registry_path,
+            codex_bin=str(executable), on_session_stored=after_work, sandbox="workspace-write",
+        )
+    assert len(log.read_text().splitlines()) == 1
+    if change == "new_session":
+        assert json.loads(_session_files(runtime)[0].read_text())["session_id"] == "replacement"
 
 
 @pytest.mark.parametrize("sandbox", ["read-only", "workspace-write", "danger-full-access"])
@@ -823,12 +937,16 @@ def test_approved_agent_write_resume_preserves_native_session(tmp_path, monkeypa
                    registry_path=registry)
     run_codex_cli_host(request, sandbox="read-only", **options)
     request["session"]["action"] = "resume"
+    # Omitting a policy on a later wake preserves an existing restriction,
+    # even when the registry would allow an explicit workspace upgrade.
+    run_codex_cli_host(request, **options)
     run_codex_cli_host(request, sandbox="workspace-write", **options)
     run_codex_cli_host(request, sandbox="workspace-write", **options)
     calls = [json.loads(line) for line in log.read_text().splitlines()]
-    assert len(calls) == 3
+    assert len(calls) == 4
     assert all("resume" in call and "session-fixture-0001" in call for call in calls[1:])
-    assert all('sandbox_mode="workspace-write"' in call for call in calls[1:])
+    assert all('sandbox_mode="read-only"' in call for call in calls[:2])
+    assert all('sandbox_mode="workspace-write"' in call for call in calls[2:])
     assert len(_session_files(tmp_path / "runtime")) == 1
 
 
@@ -2142,7 +2260,6 @@ def test_codex_cli_reaps_descendants_after_result_or_timeout(
     marker = tmp_path / "child-work"
     monkeypatch.setenv("FAKE_CODEX_LOG", str(log_path))
     monkeypatch.setenv("FAKE_CODEX_CHILD_MARKER", str(marker))
-    monkeypatch.setattr("loopx.control_plane.turn_driver.codex_cli.OUTPUT_DRAIN_TIMEOUT_SECONDS", .05)
     if timeout:
         monkeypatch.setenv("FAKE_CODEX_SLEEP", "30")
     try:

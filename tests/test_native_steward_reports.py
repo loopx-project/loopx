@@ -13,7 +13,7 @@ import pytest
 
 from test_native_steward_managed_mode import original, storage
 from test_native_steward_private import steward as steward_fixture, finish
-from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime
+from tests.control_plane.canonical_authority_fixture import managed_module_sqlite_runtime
 from loopx.capabilities.native_chat.steward_monitor import pump_steward_monitors
 from loopx.capabilities.native_chat.steward_reports import StewardReports
 from loopx.capabilities.periodic_report.cadence_journal import read_cadence_journal
@@ -23,13 +23,19 @@ from loopx.capabilities.periodic_report.incremental import read_periodic_report_
 steward = steward_fixture
 
 
+@pytest.fixture(scope="module", autouse=True)
+def _module_sqlite_runtime(tmp_path_factory):
+    """Share one disposable SQLite-enabled Effect runtime across this module."""
+    with managed_module_sqlite_runtime(tmp_path_factory, "native-steward-reports-runtime"):
+        yield
+
+
 def configured_local_report(steward, tmp_path, monkeypatch, provider="sqlite", start_date="2001-01-01", *, review_required=False):
     """An ordinary local Goal/Agent Session, with no report-enabled private binding."""
     from loopx.agent_registry import load_goal_from_registry
     from loopx.configure_goal import configure_goal
     from loopx.capabilities.native_chat.steward_reports import ManagedSessionReports
     from test_native_steward_turn_host import cli
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     store, runtime, _, _, binding, capture, _ = steward
     sid, managed = original(steward)
     storage(runtime, provider)
@@ -403,7 +409,6 @@ def test_settings_retirement_runs_after_verified_apply_before_the_http_receipt(m
 
 
 def configured(steward, tmp_path, monkeypatch, provider="sqlite", start_date="2001-01-01"):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     store, runtime, _, transport, binding, capture, _ = steward
     sid, managed = original(steward)
     storage(runtime, provider)
@@ -1780,3 +1785,222 @@ def test_periodic_report_uses_shipped_reporting_templates_and_respects_workspace
     else:
         assert frozen["reporting"] == expected_default
         assert "360" in frozen["reporting"] and "https://github.com/example-org/example-repo/pull/123" in frozen["reporting"]
+
+
+def test_pre_dispatch_runtime_crash_report_window_is_cancellable_and_replaced_on_next_cadence(
+    steward, tmp_path, monkeypatch
+):
+    """A pre-dispatch runtime_error before model execution must not permanently brick periodic reporting."""
+    from datetime import timezone
+    from loopx.capabilities.periodic_report import cadence_runtime
+    import loopx.capabilities.native_chat.steward_reports as report_host
+
+    point = datetime.now(timezone.utc).replace(hour=9, minute=1, second=0, microsecond=0) - timedelta(days=2)
+
+    class CalendarClock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return point.astimezone(tz) if tz else point.replace(tzinfo=None)
+
+    monkeypatch.setattr(report_host, "datetime", CalendarClock)
+    monkeypatch.setattr(cadence_runtime, "datetime", CalendarClock)
+    store, runtime, _, _, _, _, _ = steward
+    session, reports, _, _ = configured_local_report(steward, tmp_path, monkeypatch, "sqlite")
+    sid = session["session_id"]
+    actor = reports.selected(sid)["actor"]
+
+    # Inject a local pre-dispatch runtime crash before prepare()/model execution.
+    from loopx.capabilities.native_chat import steward_turn as steward_turn_mod
+
+    def _crash_before_dispatch(*_args, **_kwargs):
+        raise RuntimeError("simulated pre-dispatch runtime_error")
+
+    orig_execute = steward_turn_mod.execute_steward_turn
+    monkeypatch.setattr(steward_turn_mod, "execute_steward_turn", _crash_before_dispatch)
+    crashed = finish(runtime, pump_steward_monitors(runtime)[0])
+    assert crashed["status"] == "failed"
+    assert crashed["upstream_turn_id"] is None
+    assert crashed["response"] is None
+
+    _, failed_window = reports.current_window(sid)
+    assert failed_window is not None
+    assert not attempt_directory(reports.root, failed_window).exists()
+
+    # Failure is honestly surfaced and owner-cancellable without retrying the same failed window.
+    assert reports._execution_failed(actor, failed_window) is True
+    cancellable = reports._cancellable_failed_window(actor, failed_window)
+    assert cancellable == {"turn_id": crashed["turn_id"], "todo_id": crashed["loopx_request"]["todo_id"]}
+    assert reports._failed_without_generation(actor, failed_window, require_recovery_exhausted=True) is True
+    runtime._steward_monitor_next_check.clear()
+    assert pump_steward_monitors(runtime) == []
+
+    # Fail-closed guard: if an output artifact exists, never classify as pre-dispatch failure.
+    folder = attempt_directory(reports.root, failed_window)
+    folder.mkdir(parents=True)
+    (folder / "editorial-response.json").write_text("{}", encoding="utf-8")
+    assert reports._pre_dispatch_failed_report(actor, failed_window, crashed) is None
+    (folder / "editorial-response.json").unlink()
+    folder.rmdir()
+
+    # Advance to the next scheduled cadence boundary; the failed window must be archived & replaced.
+    monkeypatch.setattr(steward_turn_mod, "execute_steward_turn", orig_execute)
+    point = point + timedelta(days=7)
+    install_model(steward, tmp_path, sid)
+    runtime._steward_monitor_next_check.clear()
+    queued = pump_steward_monitors(runtime)
+    assert len(queued) == 1
+    recovered = finish(runtime, queued[0])
+    assert recovered["response"]["native_loopx"]["status"] == "committed"
+    _, next_window = reports.current_window(sid)
+    assert next_window is not None and next_window["window_id"] != failed_window["window_id"]
+
+
+def test_clearing_subscription_after_pre_dispatch_report_crash_retires_window_and_blocks_todo(
+    steward, tmp_path, monkeypatch
+):
+    """Clearing the managed-session report subscription after a pre-dispatch crash must block the Todo and retire cadence."""
+    from datetime import timezone
+    from loopx.capabilities.native_chat import steward_turn as steward_turn_mod
+    from loopx.capabilities.native_chat.steward_reports import session_report_configuration_guard
+    from loopx.capabilities.periodic_report import cadence_runtime
+    from loopx.capabilities.periodic_report.cadence_journal import read_cadence_journal
+    from loopx.control_plane.todos.list_readback import list_goal_todos
+    from loopx.configure_goal import configure_goal
+    import loopx.capabilities.native_chat.steward_reports as report_host
+
+    point = datetime.now(timezone.utc).replace(hour=9, minute=1, second=0, microsecond=0) - timedelta(days=2)
+
+    class CalendarClock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return point.astimezone(tz) if tz else point.replace(tzinfo=None)
+
+    monkeypatch.setattr(report_host, "datetime", CalendarClock)
+    monkeypatch.setattr(cadence_runtime, "datetime", CalendarClock)
+    store, runtime, _, _, _, _, _ = steward
+    session, reports, _, _ = configured_local_report(steward, tmp_path, monkeypatch, "sqlite")
+    sid = session["session_id"]
+    actor = reports.selected(sid)["actor"]
+    goal_id = str(actor["goal_id"])
+    reg_path = runtime.registry_path
+
+    monkeypatch.setattr(
+        steward_turn_mod,
+        "execute_steward_turn",
+        lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("simulated pre-dispatch runtime_error")),
+    )
+    crashed = finish(runtime, pump_steward_monitors(runtime)[0])
+    assert crashed["status"] == "failed" and crashed["upstream_turn_id"] is None
+    _, failed_window = reports.current_window(sid)
+    assert failed_window is not None and not attempt_directory(reports.root, failed_window).exists()
+    failed_todo_id = str(crashed["loopx_request"]["todo_id"])
+
+    # 1. Simulate interrupted clear: configure_goal clears subscription, but after_verified_apply did NOT run yet.
+    with session_report_configuration_guard(runtime, goal_id, None) as after_first:
+        assert after_first is not None
+        cleared = configure_goal(
+            registry_path=reg_path,
+            goal_id=goal_id,
+            clear_periodic_report_configuration=True,
+            execute=True,
+        )
+        assert cleared["ok"] is True
+        # Deliberately omit calling after_first() to simulate crash between config clear and window retirement.
+
+    mid_journal = read_cadence_journal(runtime_root=reports.root, goal_id=goal_id)
+    assert mid_journal is not None and not mid_journal.get("retirement")
+
+    # 2. Retrying clear via session_report_configuration_guard completes retirement and blocks the Todo.
+    with session_report_configuration_guard(runtime, goal_id, None) as after_retry:
+        assert after_retry is not None
+        after_retry()
+
+    retired_journal = read_cadence_journal(runtime_root=reports.root, goal_id=goal_id)
+    assert retired_journal is not None
+    retirement = retired_journal.get("retirement") or {}
+    assert retirement.get("source_receipt_id") == crashed["turn_id"], retired_journal
+    todo_after = list_goal_todos(
+        registry_path=reg_path, runtime_root_arg=str(reports.root),
+        goal_id=goal_id, role="agent", todo_id=failed_todo_id,
+    )["todo"]
+    assert todo_after["status"] == "blocked", todo_after
+
+
+def test_clearing_subscription_after_partial_preparation_write_failure_retires_window_and_rejects_corrupt_request(
+    steward, tmp_path, monkeypatch
+):
+    """If prepare() wrote source.json then failed on editorial-request.json, clear must retire the failed window."""
+    from datetime import timezone
+    from loopx.capabilities.native_chat.steward_reports import (
+        PendingStewardReportError,
+        session_report_configuration_guard,
+    )
+    from loopx.capabilities.periodic_report import cadence_runtime, private_generation
+    from loopx.capabilities.periodic_report.cadence_journal import read_cadence_journal
+    from loopx.configure_goal import configure_goal
+    from loopx.control_plane.todos.list_readback import list_goal_todos
+    import loopx.capabilities.native_chat.steward_reports as report_host
+
+    point = datetime.now(timezone.utc).replace(hour=9, minute=1, second=0, microsecond=0) - timedelta(days=2)
+
+    class CalendarClock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return point.astimezone(tz) if tz else point.replace(tzinfo=None)
+
+    monkeypatch.setattr(report_host, "datetime", CalendarClock)
+    monkeypatch.setattr(cadence_runtime, "datetime", CalendarClock)
+    store, runtime, _, _, _, _, _ = steward
+    session, reports, _, _ = configured_local_report(steward, tmp_path, monkeypatch, "sqlite")
+    sid = session["session_id"]
+    actor = reports.selected(sid)["actor"]
+    goal_id = str(actor["goal_id"])
+    reg_path = runtime.registry_path
+    install_model(steward, tmp_path, sid)
+
+    orig_atomic_write = private_generation.atomic_write_json
+
+    def _fail_on_editorial_request(path, payload):
+        if Path(path).name == "editorial-request.json":
+            raise OSError("simulated disk error writing editorial-request.json")
+        return orig_atomic_write(path, payload)
+
+    monkeypatch.setattr(private_generation, "atomic_write_json", _fail_on_editorial_request)
+    crashed = finish(runtime, pump_steward_monitors(runtime)[0])
+    assert crashed["status"] == "failed" and crashed["upstream_turn_id"] is None
+    _, failed_window = reports.current_window(sid)
+    assert failed_window is not None
+    folder = attempt_directory(reports.root, failed_window)
+    assert (folder / "source.json").is_file()
+    assert not (folder / "editorial-request.json").exists()
+    failed_todo_id = str(crashed["loopx_request"]["todo_id"])
+
+    # Negative guard: an existing corrupt editorial-request.json must STILL be rejected fail-closed.
+    (folder / "editorial-request.json").write_text("{corrupt-json", encoding="utf-8")
+    with pytest.raises((PendingStewardReportError, ValueError)):
+        with session_report_configuration_guard(runtime, goal_id, None):
+            pass
+    (folder / "editorial-request.json").unlink()
+
+    # Interrupted clear followed by retry clear retires the window and marks the failed Todo blocked.
+    with session_report_configuration_guard(runtime, goal_id, None) as after_first:
+        assert after_first is not None
+        assert configure_goal(
+            registry_path=reg_path,
+            goal_id=goal_id,
+            clear_periodic_report_configuration=True,
+            execute=True,
+        )["ok"] is True
+
+    with session_report_configuration_guard(runtime, goal_id, None) as after_retry:
+        assert after_retry is not None
+        after_retry()
+
+    retired_journal = read_cadence_journal(runtime_root=reports.root, goal_id=goal_id)
+    assert retired_journal is not None
+    assert (retired_journal.get("retirement") or {}).get("source_receipt_id") == crashed["turn_id"]
+    todo_after = list_goal_todos(
+        registry_path=reg_path, runtime_root_arg=str(reports.root),
+        goal_id=goal_id, role="agent", todo_id=failed_todo_id,
+    )["todo"]
+    assert todo_after["status"] == "blocked", todo_after

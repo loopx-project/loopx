@@ -413,5 +413,8 @@ def test_shared_execution_prompt_rules_single_owner_across_turn_driver_and_heart
     )
     assert canonical_rules.AUTONOMOUS_REPLAN_SUCCESSOR_RULE in structured
     assert canonical_rules.PROGRESS_OBSERVATION_RULE in structured
+    assert "delivery_outcome=outcome_gap" in canonical_rules.PROGRESS_OBSERVATION_RULE
+    for field in ("result_class=blocked", "work_item_id", "blocker_id", "evidence_ids"):
+        assert field in canonical_rules.PROGRESS_OBSERVATION_RULE
     assert canonical_rules.SHARED_PUBLIC_SAFE_EVIDENCE_SHORT_RULE in heartbeat_rules.HOST_LOOP_SAFETY_RULE
     assert canonical_rules.SHARED_GATE_INDEPENDENT_WORK_RULE in heartbeat_rules.HOST_LOOP_SAFETY_RULE

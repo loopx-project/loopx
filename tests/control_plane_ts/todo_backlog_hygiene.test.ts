@@ -590,3 +590,53 @@ test("summary_digest hashes all high-severity findings beyond the 16-item displa
   assert.equal(afterItem17Mutation.replan_triage_hint.suppressed_by_digest, false);
   assert.equal(afterItem17Mutation.replan_triage_hint.triage_recommended, true);
 });
+
+test("triageTodoBacklogHygiene exposes complete untruncated current_agent_overdue_ready_deferred_todo_ids beyond max_findings=512", () => {
+  const otherAgentTodos = Array.from({ length: 512 }, (_, idx) => ({
+    todo_id: `todo_other_overdue_${String(idx + 1).padStart(3, "0")}`,
+    status: "deferred",
+    claimed_by: "agent-other",
+    priority: "P2",
+    resume_when: "resume_at:2019-01-01T00:00:00Z",
+    resume_ready: true,
+    resume_condition: {
+      kind: "resume_at",
+      scheduled_for: "2019-01-01T00:00:00Z",
+    },
+    updated_at: "2019-01-01T00:00:00Z",
+  }));
+  const currentAgentOverdue = {
+    todo_id: "todo_self_overdue_513",
+    status: "deferred",
+    claimed_by: "agent-self",
+    priority: "P2",
+    resume_when: "resume_at:2026-12-06T00:00:00Z",
+    resume_ready: true,
+    resume_condition: {
+      kind: "resume_at",
+      scheduled_for: "2026-12-06T00:00:00Z",
+    },
+    updated_at: "2026-12-06T00:00:00Z",
+  };
+
+  const report = triageTodoBacklogHygiene({
+    todos: [...otherAgentTodos, currentAgentOverdue],
+    options: {
+      observed_at: OBSERVED_AT,
+      agent_id: "agent-self",
+      max_findings: 512,
+    },
+  });
+
+  assert.equal(report.findings.length, 512);
+  assert.equal(report.truncated_finding_count, 1);
+  assert.equal(
+    report.findings.some((finding) => finding.todo_id === "todo_self_overdue_513"),
+    false,
+  );
+  assert.equal(report.counts_by_finding.orphaned_other_agent_ready_deferred, 512);
+  assert.equal(report.counts_by_finding.current_agent_overdue_ready_deferred, 1);
+  assert.deepEqual(report.current_agent_overdue_ready_deferred_todo_ids, [
+    "todo_self_overdue_513",
+  ]);
+});

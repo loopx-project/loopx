@@ -106,7 +106,7 @@ def test_quota_shared_evidence_command_reads_exact_history_and_preserves_scope(t
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
-def test_explicit_completed_todo_fallback_retains_twenty_record_threshold(
+def test_completed_todo_fallback_counts_six_distinct_same_agent_material_runs(
     tmp_path, provider,
 ):
     paths = _write_fixture(tmp_path, runs=[], initialize=False)
@@ -147,24 +147,24 @@ def test_explicit_completed_todo_fallback_retains_twenty_record_threshold(
             "classification": classification, "delivery_outcome": "outcome_progress",
         }) + "\n" for n in range(count)))
 
-    history(20)
+    history(6)
     assert obligation() is None, "unsettled history is not effective-Turn evidence"
     call("configure-goal", "--goal-id", GOAL_ID,
          "--execution-replan-after-todos", "5", "--execute")
     for classification in ("replan_noop", "repair_noop"):
-        history(20, classification=classification)
+        history(6, classification=classification)
         assert obligation() is None, "unsuccessful reviews cannot create another periodic review"
-    history(19)
+    history(5)
     assert obligation() is None
-    history(20, retry=True)
-    assert obligation() is None, "retries cannot meet the twenty-Turn fallback"
-    history(20, peer=True)
+    history(6, retry=True)
+    assert obligation() is None, "retries cannot meet the six-record fallback"
+    history(6, peer=True)
     assert obligation() is None, "a peer cannot trigger the current Agent's review"
-    history(20)
+    history(6)
     original = obligation()
     trigger = original["triggers"][0]
     assert trigger["kind"] == "periodic_review_due"
-    assert trigger["run_count"] == trigger["threshold"] == 20
+    assert trigger["run_count"] == trigger["threshold"] == 6
     assert trigger["agent_id"] == "agent-a"
     with index.open("a") as stream:
         for n in range(200):

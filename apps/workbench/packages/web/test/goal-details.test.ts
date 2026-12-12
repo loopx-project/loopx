@@ -900,6 +900,7 @@ test('directReader keeps an empty External runs in More only when Core can start
   const saved = globalThis.fetch;
   let renderer: ReactTestRenderer | undefined;
   let executorAvailable = true;
+  let managedAvailable = false;
   const capabilityReads: string[] = [];
   globalThis.fetch = async input => {
     const path = String(input);
@@ -909,7 +910,8 @@ test('directReader keeps an empty External runs in More only when Core can start
     }
     if (path.includes('/api/chat/capabilities')) {
       capabilityReads.push(path);
-      return Response.json({ ok: true, adapters: [{ agent_id: 'agy-cli', display_name: 'AGY CLI', available: executorAvailable }] });
+      return Response.json({ ok: true, adapters: [{ agent_id: 'agy-cli', display_name: 'AGY CLI',
+        available: executorAvailable, managed_unrestricted_available: managedAvailable }] });
     }
     if (path.includes('/api/actions')) return Response.json({ proposals: [] });
     return Response.json({ ok: true, items: [], total: 0, next_cursor: null });
@@ -941,6 +943,12 @@ test('directReader keeps an empty External runs in More only when Core can start
     await act(async () => renderer?.unmount());
 
     executorAvailable = false;
+    managedAvailable = true;
+    await render('active');
+    assert.ok((await openMore()).includes(t('loopx.original.title')), 'managed-only OAR still offers External runs');
+    await act(async () => renderer?.unmount());
+
+    managedAvailable = false;
     await render('active');
     assert.ok(!(await openMore()).includes(t('loopx.original.title')), 'no available executor keeps the empty External runs hidden');
     await act(async () => renderer?.unmount());
@@ -950,6 +958,77 @@ test('directReader keeps an empty External runs in More only when Core can start
     await render('stopped');
     assert.ok(!(await openMore()).includes(t('loopx.original.title')), 'a stopped Goal does not offer a launch entry');
     assert.equal(capabilityReads.length, readsBeforeStopped, 'a stopped Goal skips the executor read');
+  } finally {
+    globalThis.fetch = saved;
+    await act(async () => renderer?.unmount());
+  }
+});
+
+test('GoalDetails restricts Codex dual-role controller-profile entry to Codex while hiding OAR and unsupported adapters', async () => {
+  const saved = globalThis.fetch;
+  let renderer: ReactTestRenderer | undefined;
+  globalThis.fetch = async input => {
+    const path = String(input);
+    if (path.includes('status.json')) return Response.json(tasks);
+    if (path.includes('/api/actions')) return Response.json({ proposals: [] });
+    return Response.json({ ok: true, items: [], total: 0, next_cursor: null });
+  };
+  const makeBound = (agent: string): Thread => ({
+    ...thread,
+    id: `t-${agent}`,
+    agent,
+    loopx: {
+      goalId: 'g-oar',
+      goalTitle: 'OAR Goal',
+      permission: 'workspace_auto' as const,
+      goalAgentId: agent,
+      managedAgentId: `named-${agent}`,
+      goalInstanceId: 'inst-oar',
+      workspace: '/workspace',
+    },
+  } as Thread);
+  try {
+    await act(async () => {
+      renderer = create(React.createElement(GoalDetails, {
+        goalId: 'g-oar',
+        goal: { ...goal, goalId: 'g-oar', registeredAgents: ['named-codex'] },
+        threads: [makeBound('codex')],
+        section: 'overview',
+        directReader: true,
+        onBrowseFiles() {},
+      }));
+      await tick();
+      await tick();
+    });
+    await act(async () => { renderer!.root.findByProps({ 'data-testid': 'managed-goal-more' }).props.onClick(); });
+    assert.equal(
+      renderer!.root.findAllByProps({ 'data-testid': 'managed-goal-more-controller-profile' }).length,
+      1,
+      'codex bound Goal exposes Codex dual-role controller-profile entry',
+    );
+    await act(async () => renderer?.unmount());
+
+    for (const nonDualRole of ['pi', 'opencode', 'agy', 'claude']) {
+      await act(async () => {
+        renderer = create(React.createElement(GoalDetails, {
+          goalId: 'g-oar',
+          goal: { ...goal, goalId: 'g-oar', registeredAgents: [`named-${nonDualRole}`] },
+          threads: [makeBound(nonDualRole)],
+          section: 'overview',
+          directReader: true,
+          onBrowseFiles() {},
+        }));
+        await tick();
+        await tick();
+      });
+      await act(async () => { renderer!.root.findByProps({ 'data-testid': 'managed-goal-more' }).props.onClick(); });
+      assert.equal(
+        renderer!.root.findAllByProps({ 'data-testid': 'managed-goal-more-controller-profile' }).length,
+        0,
+        `${nonDualRole} bound Goal must keep Codex dual-role controller-profile hidden`,
+      );
+      await act(async () => renderer?.unmount());
+    }
   } finally {
     globalThis.fetch = saved;
     await act(async () => renderer?.unmount());

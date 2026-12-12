@@ -215,6 +215,11 @@ def test_native_goal_staged_source_is_importable_without_loopx_control_plane(tmp
          "import loopx.capabilities.benchmark_toolkit.native_codex_process as process; "
          "from loopx.extensions.process_runtime import _darwin_owned_group_has_exited; "
          "import benchmark.runtime.codex_readiness; "
+         "from benchmark.runtime.worker import native_command; "
+         "from benchmark.runtime.codex import Execution; "
+         "from pathlib import Path; "
+         "assert native_command({'CODEX_BIN':'codex','LOOPX_PROJECT':'.'}, Execution(mode='plain'), "
+         "'execute', Path('.'), None)[-1] == '-'; "
          "print(goal.__name__, process.__name__)"],
         cwd=tmp_path, env={"PATH": os.environ["PATH"]}, capture_output=True, text=True,
     )

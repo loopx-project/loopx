@@ -151,10 +151,7 @@ function maskAmbientEnvKeyCaseInsensitive(
  * Isolate LoopX's single-directory, network-disabled Codex write profile from
  * ordinary `read-only` / `workspace-write` sandbox modes.
  *
- * Even after upstream `botiverse/oar#1337` ships per-session `OAR_CODEX_SANDBOX`
- * support to npm, `OAR_CODEX_SANDBOX` only models built-in Codex sandbox modes,
- * so single-directory scoping remains a dedicated LoopX profile that clears any
- * inherited `OAR_CODEX_SANDBOX` value.
+ * OAR_CODEX_SANDBOX only models built-in modes. Clear it for custom profiles.
  */
 function applyCodexWriteDirectoryProfile(
   writeDirectory: string,
@@ -182,43 +179,21 @@ function applyCodexWriteDirectoryProfile(
   };
 }
 
-/**
- * Upstream-pending compatibility shim for `@botiverse/oar <= 0.144.0`.
- *
- * Upstream `botiverse/oar#1337` honors per-session `options.env.OAR_CODEX_SANDBOX`
- * across `thread/start`, `thread/resume`, and `thread/fork`, but is not yet
- * published in npm `0.144.0`. Until npm ships `#1337`, LoopX pairs
- * `nativePermissions: "inherit"` with explicit `-c sandbox_mode` and
- * `-c approval_policy` launch args so OAR `0.144.0` never defaults to
- * `danger-full-access`.
- *
- * Removal trigger: once `@botiverse/oar` publishes `#1337` to npm, delete this
- * helper and omit `nativePermissions: "inherit"` for ordinary Codex
- * `read_only`/`workspace_write` sessions (`writeDirectory` keeps its own
- * isolated profile in `applyCodexWriteDirectoryProfile`).
- */
-function applyPre1337CodexSandboxCompat(
-  sandboxValue: "read-only" | "workspace-write",
-  launchArgs: string[],
-): void {
-  launchArgs.unshift("-c", `sandbox_mode="${sandboxValue}"`, "-c", 'approval_policy="never"');
-}
-
 function applyCodexOrdinarySandbox(
   permissionMode: "read_only" | "workspace_write",
   env: Record<string, string | null>,
   launchArgs: string[],
 ): { readonly codexSandboxMode: string; readonly enforcementMechanism: string } {
   const sandboxValue = permissionMode === "read_only" ? "read-only" : "workspace-write";
-  // Pin per-session OAR_CODEX_SANDBOX unconditionally so caller env cannot
-  // widen authority and the policy is forward-compatible with botiverse/oar#1337.
+  // OAR forwards the per-session sandbox to start, resume and fork.
+  // A launch-only sandbox override would restore stale rollout permissions.
   deleteEnvKeyCaseInsensitive(env, "OAR_CODEX_SANDBOX");
   maskAmbientEnvKeyCaseInsensitive(env, "OAR_CODEX_SANDBOX", true);
   env.OAR_CODEX_SANDBOX = sandboxValue;
-  applyPre1337CodexSandboxCompat(sandboxValue, launchArgs);
+  launchArgs.unshift("-c", 'approval_policy="never"');
   return {
     codexSandboxMode: sandboxValue,
-    enforcementMechanism: "codex_sandbox_launch_args",
+    enforcementMechanism: "codex_sandbox_env",
   };
 }
 
@@ -581,6 +556,7 @@ export function buildLoopxSessionOptions(
         const applied = writeDirectory
           ? applyCodexWriteDirectoryProfile(writeDirectory, env, launchArgs)
           : applyCodexOrdinarySandbox(request.permissionMode, env, launchArgs);
+        if (!writeDirectory) nativePermissionsInherited = false;
         codexSandboxMode = applied.codexSandboxMode;
         enforcementMechanism = applied.enforcementMechanism;
       }

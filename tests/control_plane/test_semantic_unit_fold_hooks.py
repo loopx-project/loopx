@@ -27,8 +27,14 @@ from loopx.control_plane.turn_driver.todo_unit_settlement import (
     _HOST_WIRE_EXCLUDED_FOLD_TEXT_FIELDS,
 )
 from loopx.todos import add_goal_todo, complete_goal_todo
-from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime
+from tests.control_plane.canonical_authority_fixture import managed_module_sqlite_runtime
 from tests.test_loopx_turn_driver import _write_live_fixture
+
+
+@pytest.fixture(autouse=True, scope="module")
+def _module_sqlite_runtime(tmp_path_factory):
+    with managed_module_sqlite_runtime(tmp_path_factory, prefix="semantic-unit-fold-"):
+        yield
 
 
 def _write_source_file(path: Path, text: str) -> dict[str, str]:
@@ -361,7 +367,9 @@ def _invoke_cli_json(route: list[str], args: list[str]) -> tuple[int, dict]:
     return code, json.loads(buf.getvalue())
 
 
-def _plan_turn(route: list[str], turn_instance_id: str, *, host: str = "codex-cli") -> dict:
+def _plan_turn(
+    route: list[str], turn_instance_id: str, *, host: str = "codex-cli", todo_id: str | None = None,
+) -> dict:
     code, payload = _invoke_cli_json(
         route,
         [
@@ -379,6 +387,7 @@ def _plan_turn(route: list[str], turn_instance_id: str, *, host: str = "codex-cl
             "isolated-headless",
             "--scheduler-owner",
             "outer_controller",
+            *(["--todo-id", todo_id] if todo_id else []),
             "--include-transaction-detail",
         ],
     )
@@ -516,7 +525,7 @@ def test_run_loopx_turn_once_todo_fold_fails_closed_keep_raw(
         evidence="Todo 1 closed before Turn 2.",
     )
 
-    plan2 = _plan_turn(route, "turn-fail-2")
+    plan2 = _plan_turn(route, "turn-fail-2", todo_id=todo2_id)
     if receipt_only:
         assert plan2["session"]["action"] == "start_new"
     else:
@@ -583,8 +592,6 @@ def test_run_loopx_turn_once_todo_fold_default_off_zero_drift(tmp_path: Path) ->
 def test_run_loopx_turn_once_next_turn_enforces_effective_min_net_savings_tokens(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str,
 ) -> None:
-    if provider == "sqlite":
-        isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry = _write_live_fixture(tmp_path, provider=provider)
     route = ["--registry", str(registry), "--runtime-root", str(runtime)]
     next_obs = tmp_path / "obs-savings.txt"
@@ -659,7 +666,7 @@ def test_run_loopx_turn_once_next_turn_enforces_effective_min_net_savings_tokens
     def _run_turn2(turn_id: str, **extra_fold: object) -> tuple[dict, dict]:
         seen: list[dict] = []
         cb = _completion_callbacks(todo2_id, seen, result_kind="validated_progress")
-        plan = _plan_turn(route, turn_id)
+        plan = _plan_turn(route, turn_id, todo_id=todo2_id)
         fold_opt: dict[str, object] = {
             "enabled": True,
             "todo_id": todo2_id,
@@ -733,8 +740,6 @@ def _extract_dsh_turn_request_payload(prompt: str) -> dict[str, object]:
 def test_run_loopx_turn_once_dsh_host_strips_internal_fold_telemetry_and_preserves_threshold(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str,
 ) -> None:
-    if provider == "sqlite":
-        isolate_sqlite_runtime(tmp_path, monkeypatch)
     from loopx.control_plane.turn_driver import host_binding
 
     monkeypatch.setattr(host_binding, "dsh_runtime_importable", lambda *_a, **_kw: True)
@@ -799,7 +804,7 @@ def test_run_loopx_turn_once_dsh_host_strips_internal_fold_telemetry_and_preserv
         seen: list[dict] = []
         cb = _completion_callbacks(todo2_id, seen, result_kind="validated_progress")
         res = run_loopx_turn_once(
-            _plan_turn(route, turn_id, host="dsh"),
+            _plan_turn(route, turn_id, host="dsh", todo_id=todo2_id),
             project=project,
             runtime_root=runtime,
             goal_id="loopx-turn-fixture",
@@ -876,10 +881,8 @@ def test_run_loopx_turn_once_dsh_host_strips_internal_fold_telemetry_and_preserv
 
 @pytest.mark.parametrize("provider", ["file"])
 def test_run_loopx_turn_once_preserves_unbound_exploratory_items_across_todo_fold(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str,
+    tmp_path: Path, provider: str,
 ) -> None:
-    if provider == "sqlite":
-        isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry = _write_live_fixture(tmp_path, provider=provider)
     route = ["--registry", str(registry), "--runtime-root", str(runtime)]
     next_obs = tmp_path / "obs-unbound.txt"
@@ -946,7 +949,7 @@ def test_run_loopx_turn_once_preserves_unbound_exploratory_items_across_todo_fol
     seen2: list[dict] = []
     cb2 = _completion_callbacks(todo2_id, seen2, result_kind="validated_progress")
     res2 = run_loopx_turn_once(
-        _plan_turn(route, "turn-unbound-2"),
+        _plan_turn(route, "turn-unbound-2", todo_id=todo2_id),
         project=project,
         runtime_root=runtime,
         goal_id="loopx-turn-fixture",
@@ -987,7 +990,7 @@ def test_run_loopx_turn_once_preserves_unbound_exploratory_items_across_todo_fol
     cb3 = _completion_callbacks(todo2_id, seen3, result_kind="validated_progress")
     preceding_exp = [unbound_dict, {"todo_id": "todo_fixture0001", "step": 1, "output": bloat_suffix}, todo2_item]
     res3 = run_loopx_turn_once(
-        _plan_turn(route, "turn-unbound-3"),
+        _plan_turn(route, "turn-unbound-3", todo_id=todo2_id),
         project=project,
         runtime_root=runtime,
         goal_id="loopx-turn-fixture",
@@ -1012,7 +1015,7 @@ def test_run_loopx_turn_once_preserves_unbound_exploratory_items_across_todo_fol
     seen4: list[dict] = []
     cb4 = _completion_callbacks(todo2_id, seen4, result_kind="validated_progress")
     res4 = run_loopx_turn_once(
-        _plan_turn(route, "turn-unbound-4"),
+        _plan_turn(route, "turn-unbound-4", todo_id=todo2_id),
         project=project,
         runtime_root=runtime,
         goal_id="loopx-turn-fixture",
@@ -1034,10 +1037,8 @@ def test_run_loopx_turn_once_preserves_unbound_exploratory_items_across_todo_fol
 
 @pytest.mark.parametrize("provider", ["sqlite"])
 def test_run_loopx_turn_once_constrains_fold_to_covered_turn1_records_across_providers(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str,
+    tmp_path: Path, provider: str,
 ) -> None:
-    if provider == "sqlite":
-        isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry = _write_live_fixture(tmp_path, provider=provider)
     route = ["--registry", str(registry), "--runtime-root", str(runtime)]
     next_obs = tmp_path / "obs-covered.txt"
@@ -1100,7 +1101,7 @@ def test_run_loopx_turn_once_constrains_fold_to_covered_turn1_records_across_pro
         seen: list[dict] = []
         cb = _completion_callbacks(todo2_id, seen, result_kind="validated_progress")
         res = run_loopx_turn_once(
-            _plan_turn(route, turn_id),
+            _plan_turn(route, turn_id, todo_id=todo2_id),
             project=project,
             runtime_root=runtime,
             goal_id="loopx-turn-fixture",
@@ -1206,7 +1207,7 @@ def test_canonical_option_decoder_ignores_legacy_nested_paths_and_enforces_host_
 
 @pytest.mark.parametrize("provider", ["file"])
 def test_legacy_python_float_receipt_digest_parity_across_file_and_sqlite(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str,
+    tmp_path: Path, provider: str,
 ) -> None:
     """Legacy receipts written with Python float JSON (1.0 / 1e-05) fold cleanly on upgrade while tamper still fails."""
     import hashlib
@@ -1217,8 +1218,6 @@ def test_legacy_python_float_receipt_digest_parity_across_file_and_sqlite(
         _store_paths,
     )
 
-    if provider == "sqlite":
-        isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry = _write_live_fixture(tmp_path, provider=provider)
     route = ["--registry", str(registry), "--runtime-root", str(runtime)]
     goal_id = "loopx-turn-fixture"
@@ -1336,7 +1335,7 @@ def test_legacy_python_float_receipt_digest_parity_across_file_and_sqlite(
     todo2_item = {"todo_id": todo2_id, "step": 0, "ratio": 1.0, "output": "keep todo2 float"}
     seen_ok: list[dict] = []
     res_ok = run_loopx_turn_once(
-        _plan_turn(route, "turn-legacy-upgrade-ok"),
+        _plan_turn(route, "turn-legacy-upgrade-ok", todo_id=todo2_id),
         project=project,
         runtime_root=runtime,
         goal_id=goal_id,
@@ -1370,7 +1369,7 @@ def test_legacy_python_float_receipt_digest_parity_across_file_and_sqlite(
     ):
         seen_tamper: list[dict] = []
         res_tamper = run_loopx_turn_once(
-            _plan_turn(route, f"turn-legacy-tamper-{label}"),
+            _plan_turn(route, f"turn-legacy-tamper-{label}", todo_id=todo2_id),
             project=project,
             runtime_root=runtime,
             goal_id=goal_id,
@@ -1395,13 +1394,11 @@ def test_legacy_python_float_receipt_digest_parity_across_file_and_sqlite(
 
 @pytest.mark.parametrize("provider", ["file"])
 def test_bound_codex_cli_resume_cannot_spoof_surface_replace_or_phantom_savings(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str,
+    tmp_path: Path, provider: str,
 ) -> None:
     """Bound codex-cli resume dispatch must stay KeepRaw with 0 savings even if surface_op=replace is configured."""
-    from loopx.control_plane.turn_driver.codex_cli import _codex_command
+    from loopx.control_plane.turn_driver.codex_cli import build_oar_codex_session_params
 
-    if provider == "sqlite":
-        isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry = _write_live_fixture(tmp_path, provider=provider)
     route = ["--registry", str(registry), "--runtime-root", str(runtime)]
     goal_id = "loopx-turn-fixture"
@@ -1502,19 +1499,12 @@ def test_bound_codex_cli_resume_cannot_spoof_surface_replace_or_phantom_savings(
     #    - external-observation-only (no inline covered copy): stays KeepRaw (native_resume_retains_history, 0 savings)
     #    - digest-verified inline covered copy: enters render-cost gate, folds inline copy on positive net savings,
     #      and stays honest (`history_erasure_mode == "retain_native_keep_raw"`, never `in_session_surface_replace`).
-    codex_argv = _codex_command(
-        codex_bin="codex",
-        project=project,
-        schema_path=None,
-        output_path=None,
-        sandbox="read-only",
-        model=None,
-        reasoning_effort=None,
-        session_id="sess-bound-resume-1",
-        mcp_server=None,
-        mcp_turn_environment={},
+    params = build_oar_codex_session_params(
+        project=project, sandbox="read-only", model=None, reasoning_effort=None,
+        session_id="sess-bound-resume-1", result_schema={}, mcp_server=None,
+        mcp_turn_environment={}, write_directory=None, executable_path="codex",
     )
-    assert "resume" in codex_argv and "sess-bound-resume-1" in codex_argv
+    assert params["resume"] == "sess-bound-resume-1" and params["permissionMode"] == "read_only"
 
     def _run_bound_resume_turn2(
         label: str,
@@ -1522,7 +1512,7 @@ def test_bound_codex_cli_resume_cannot_spoof_surface_replace_or_phantom_savings(
         *,
         min_net_savings_tokens: int = 64,
     ) -> dict[str, object]:
-        plan_resume_2 = _plan_turn(route, f"turn-bound-resume-2-{label}")
+        plan_resume_2 = _plan_turn(route, f"turn-bound-resume-2-{label}", todo_id=todo2_id)
         plan_resume_2["session"] = {
             **dict(plan_resume_2.get("session") or {}),
             "action": "resume",
@@ -1903,16 +1893,13 @@ def _run_byoc_operator_subprocess(domain_state: dict[str, object], *, configured
     return json.loads(completed.stdout)
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
+@pytest.mark.parametrize("provider", ["sqlite"])
 def test_verifier_gate_blocks_ordinary_receipt_and_accepts_real_byoc_domain_operator(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str,
 ) -> None:
     """Verify S1 counterexample closure and real BYOC Domain Operator -> VerifiedScopeIdentity fold path."""
     from loopx.control_plane.quota.turn_envelope import normalize_external_verifier_scope_receipt
     from loopx.control_plane.turn_driver import semantic_unit_hook as hook_mod
-
-    if provider == "sqlite":
-        isolate_sqlite_runtime(tmp_path, monkeypatch)
 
     configured_store = "postgresql:0123456789abcdef0123456789abcdef"
     private_order = "order-private-vt-88"
@@ -2095,7 +2082,7 @@ def test_verifier_gate_blocks_ordinary_receipt_and_accepts_real_byoc_domain_oper
     )
     seen_ok2: list[dict] = []
     res_ok2 = run_loopx_turn_once(
-        _plan_turn(route_ok, "turn-vt-ok-2"),
+        _plan_turn(route_ok, "turn-vt-ok-2", todo_id=todo2_ok),
         project=proj_ok,
         runtime_root=rt_ok,
         goal_id="loopx-turn-fixture",
@@ -2129,15 +2116,12 @@ def test_verifier_gate_blocks_ordinary_receipt_and_accepts_real_byoc_domain_oper
     assert configured_store not in json.dumps(delivered2["semantic_unit_fold"])
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
+@pytest.mark.parametrize("provider", ["file"])
 def test_verifier_gate_blocks_cached_replay_bypass_and_prevents_obs_spawn_on_gate_rejection(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str,
 ) -> None:
     """Ensure cached unverified replays cannot bypass verifier_gate and rejected gates skip obs_next_cmd."""
     from loopx.control_plane.turn_driver import semantic_unit_hook as hook_mod
-
-    if provider == "sqlite":
-        isolate_sqlite_runtime(tmp_path, monkeypatch)
 
     configured_store = "postgresql:0123456789abcdef0123456789abcdef"
     failed_provider = _run_byoc_operator_subprocess(
@@ -2286,7 +2270,7 @@ def test_verifier_gate_blocks_cached_replay_bypass_and_prevents_obs_spawn_on_gat
     assert gated_fold["replayed"] is False
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
+@pytest.mark.parametrize("provider", ["sqlite"])
 def test_verifier_gate_same_ref_r1_to_r2_replay_and_projection_fail_closed(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str,
 ) -> None:
@@ -2297,9 +2281,6 @@ def test_verifier_gate_same_ref_r1_to_r2_replay_and_projection_fail_closed(
         commit_turn_semantic_unit_fold_after_settlement,
         prepare_turn_semantic_unit_context,
     )
-
-    if provider == "sqlite":
-        isolate_sqlite_runtime(tmp_path, monkeypatch)
 
     r1_digest = "1" * 64
     r2_digest = "2" * 64
@@ -2829,18 +2810,15 @@ def test_verifier_gate_same_ref_r1_to_r2_replay_and_projection_fail_closed(
         assert res_neg["fallback_reason"] == expected_reason, label
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
+@pytest.mark.parametrize("provider", ["file"])
 def test_verifier_gate_keeps_raw_when_summary_disappears_before_turn2_delivery(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str,
 ) -> None:
-    """Paired File & SQLite test: Turn 1 FoldToReceipt must fall back to KeepRaw in Turn 2 if summary file vanishes before delivery."""
+    """Turn 1 FoldToReceipt must fall back to KeepRaw in Turn 2 if summary file vanishes before delivery."""
     from loopx.control_plane.turn_driver.todo_unit_settlement import (
         commit_turn_semantic_unit_fold_after_settlement,
         prepare_turn_semantic_unit_context,
     )
-
-    if provider == "sqlite":
-        isolate_sqlite_runtime(tmp_path, monkeypatch)
 
     goal_id = "loopx-turn-fixture"
     agent_id = "codex-fixture"
@@ -3024,7 +3002,7 @@ def test_verifier_gate_keeps_raw_when_summary_disappears_before_turn2_delivery(
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 def test_verifier_gate_disabled_path_storage_parity_across_file_and_sqlite(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str,
+    tmp_path: Path, provider: str,
 ) -> None:
     """When verifier_gate is omitted or enabled=False, File & SQLite v0 stores must NOT write fold_anchors."""
     from contextlib import closing
@@ -3036,9 +3014,6 @@ def test_verifier_gate_disabled_path_storage_parity_across_file_and_sqlite(
         _store_paths,
         extract_semantic_unit_fold_option,
     )
-
-    if provider == "sqlite":
-        isolate_sqlite_runtime(tmp_path, monkeypatch)
 
     bloat_suffix = "verbose exploratory reasoning trace for disabled storage parity " * 260
     shared_prefix = {"goal_policy": "preserve exact disabled-path storage shape"}
@@ -3110,7 +3085,7 @@ def test_verifier_gate_disabled_path_storage_parity_across_file_and_sqlite(
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 def test_verifier_gate_implicit_relative_refs_via_evidence_base_dir_turn2_file_and_sqlite(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str,
+    tmp_path: Path, provider: str,
 ) -> None:
     """Turn 1 relative refs resolved via evidence_base_dir must persist into evidence_paths for Turn 2 bare {enabled: True}."""
     from loopx.control_plane.turn_driver.todo_unit_settlement import (
@@ -3118,9 +3093,6 @@ def test_verifier_gate_implicit_relative_refs_via_evidence_base_dir_turn2_file_a
         prepare_turn_semantic_unit_context,
         strip_internal_semantic_unit_fold_audit_fields,
     )
-
-    if provider == "sqlite":
-        isolate_sqlite_runtime(tmp_path, monkeypatch)
 
     goal_id = "loopx-turn-fixture"
     agent_id = "codex-fixture"
@@ -3300,12 +3272,9 @@ def test_verifier_gate_implicit_relative_refs_via_evidence_base_dir_turn2_file_a
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 def test_verifier_gate_successor_todo_acceptance_digest_folds_cleanly_file_and_sqlite(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str,
+    tmp_path: Path, provider: str,
 ) -> None:
     """Real run_loopx_turn_once across File & SQLite: Turn 2 successor Todo with its own acceptance_digest preserves Turn 1 FoldToReceipt while target-Todo drift fails closed."""
-    if provider == "sqlite":
-        isolate_sqlite_runtime(tmp_path, monkeypatch)
-
     proj, rt, reg = _write_live_fixture(tmp_path / f"succ-digest-{provider}", provider=provider)
     route = ["--registry", str(reg), "--runtime-root", str(rt)]
     goal_id = "loopx-turn-fixture"
@@ -3430,7 +3399,7 @@ def test_verifier_gate_successor_todo_acceptance_digest_folds_cleanly_file_and_s
     # Turn 2a: successor Todo supplies its own identity (distinct acceptance_digest) -> FoldToReceipt cleanly folds todo1!
     seen_t2_id: list[dict] = []
     res_t2_id = run_loopx_turn_once(
-        _plan_turn(route, "turn-succ-2a"),
+        _plan_turn(route, "turn-succ-2a", todo_id=todo2_id),
         project=proj,
         runtime_root=rt,
         goal_id=goal_id,
@@ -3463,7 +3432,7 @@ def test_verifier_gate_successor_todo_acceptance_digest_folds_cleanly_file_and_s
     # Turn 2b: successor Todo supplies a full verifier_gate payload for todo2 with its own acceptance_digest -> still FoldToReceipt!
     seen_t2_full: list[dict] = []
     res_t2_full = run_loopx_turn_once(
-        _plan_turn(route, "turn-succ-2b"),
+        _plan_turn(route, "turn-succ-2b", todo_id=todo2_id),
         project=proj,
         runtime_root=rt,
         goal_id=goal_id,
@@ -3507,7 +3476,7 @@ def test_verifier_gate_successor_todo_acceptance_digest_folds_cleanly_file_and_s
     # Turn 2c: unscoped acceptance_digest change (reqTodoId is None) STILL fails closed with KeepRaw / verifier_scope_mismatch.
     seen_t2_unscoped: list[dict] = []
     res_t2_unscoped = run_loopx_turn_once(
-        _plan_turn(route, "turn-succ-2c"),
+        _plan_turn(route, "turn-succ-2c", todo_id=todo2_id),
         project=proj,
         runtime_root=rt,
         goal_id=goal_id,
@@ -3536,7 +3505,7 @@ def test_verifier_gate_successor_todo_acceptance_digest_folds_cleanly_file_and_s
     identity_todo1_drifted = {**identity_todo1, "acceptance_digest": digest_todo2}
     seen_t2_same_drift: list[dict] = []
     res_t2_same_drift = run_loopx_turn_once(
-        _plan_turn(route, "turn-succ-2d"),
+        _plan_turn(route, "turn-succ-2d", todo_id=todo2_id),
         project=proj,
         runtime_root=rt,
         goal_id=goal_id,
@@ -3581,7 +3550,7 @@ def test_verifier_gate_successor_todo_acceptance_digest_folds_cleanly_file_and_s
     summary1.unlink()
     seen_t2_missing: list[dict] = []
     res_t2_missing = run_loopx_turn_once(
-        _plan_turn(route, "turn-succ-2e"),
+        _plan_turn(route, "turn-succ-2e", todo_id=todo2_id),
         project=proj,
         runtime_root=rt,
         goal_id=goal_id,

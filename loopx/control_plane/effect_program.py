@@ -168,6 +168,7 @@ _TURN_TRANSACTION_CONTRACT = json.loads(
     _TURN_TRANSACTION_CONTRACT_PATH.read_text(encoding="utf-8")
 )
 TURN_TRANSACTION_PHASES = tuple(_TURN_TRANSACTION_CONTRACT["phases"])
+TURN_BLOCKED_CLOSEOUT = _TURN_TRANSACTION_CONTRACT["blocked_closeout"]
 
 
 class SettlementStepKind(StrEnum):

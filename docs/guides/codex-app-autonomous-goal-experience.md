@@ -248,5 +248,5 @@ loopx quota should-run \
 - [Newcomer command path](newcomer-command-path.md)：最短的宿主选择与 `$loopx` 路径。
 - [Heartbeat automation prompt](../heartbeat-automation-prompt.md)：Codex App
   Heartbeat 的 bootstrap、调度回读和停止契约。
-- [Dashboard guide](../../apps/presentation/dashboard/README.md)：个人工作区、
+- [Dashboard guide](../../deprecated/dashboard/README.md)：个人工作区、
   状态服务和 Goal 生命周期操作。

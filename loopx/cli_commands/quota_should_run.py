@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import inspect
 from collections.abc import Callable, Mapping
+from contextlib import ExitStack
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -15,6 +16,10 @@ from ..control_plane.effect_runtime import EffectRuntimeRejected
 from ..control_plane.quota.effective_action import EffectiveAction
 from ..control_plane.quota.effect_program import SettlementIdentity
 from ..control_plane.quota.error_codes import HeartbeatReceiptIdentityConflictError
+from ..control_plane.quota.execution_preparation import (
+    RefreshTaskLeaseUnavailable,
+    guard_prepared_heartbeat_lease,
+)
 from ..control_plane.quota.heartbeat_receipt import (
     attach_uncommitted_heartbeat_receipt,
     fail_heartbeat_receipt,
@@ -306,16 +311,34 @@ def _append_quota_heartbeat_receipt(
         )
 
     try:
-        with recovery_admission_append_precondition(
-            payload,
-            registry_path=registry_path,
-            runtime_root=runtime_root,
-            goal_id=args.goal_id,
-            agent_id=args.agent_id,
-            turn_instance_id=turn_instance_id,
-            goal_ref=goal_ref,
-        ) as recovery_precondition:
-            precondition = check_baseline_commit if baseline_admission else recovery_precondition
+        with ExitStack() as guards:
+            lease_precondition = guards.enter_context(guard_prepared_heartbeat_lease(
+                runtime_root=runtime_root, goal_id=args.goal_id, todo_id=rollout_todo_id,
+                agent_id=args.agent_id, receipt_details=rollout_details,
+            ))
+            recovery_precondition = guards.enter_context(recovery_admission_append_precondition(
+                payload,
+                registry_path=registry_path,
+                runtime_root=runtime_root,
+                goal_id=args.goal_id,
+                agent_id=args.agent_id,
+                turn_instance_id=turn_instance_id,
+                goal_ref=goal_ref,
+            ))
+            base_precondition = check_baseline_commit if baseline_admission else recovery_precondition
+            precondition: Callable[[], None] | None
+            if lease_precondition is not None:
+                def check_prepared_lease_commit() -> None:
+                    try:
+                        lease_precondition()
+                    except RefreshTaskLeaseUnavailable as exc:
+                        raise RolloutAppendPreconditionChanged(str(exc)) from exc
+                    if base_precondition is not None:
+                        base_precondition()
+
+                precondition = check_prepared_lease_commit
+            else:
+                precondition = base_precondition
             append_cli_rollout_event(
                 payload,
                 registry_path=registry_path,
@@ -352,6 +375,8 @@ def _append_quota_heartbeat_receipt(
             turn_instance_id=turn_instance_id,
             goal_ref=goal_ref,
         )
+    except RefreshTaskLeaseUnavailable as exc:
+        raise RolloutAppendPreconditionChanged(str(exc)) from exc
     except LockAcquireTimeoutError as exc:
         failure = quota_module._export("quota_failure_payload")(
             args,
@@ -363,7 +388,7 @@ def _append_quota_heartbeat_receipt(
             failure,
             turn_instance_id=turn_instance_id,
             stall_observation=stall_observation,
-            reason="recovery receipt append could not acquire the quota authority lock",
+            reason="heartbeat receipt append could not acquire the authority lock",
         )
         return failure
     if receipt is None:
