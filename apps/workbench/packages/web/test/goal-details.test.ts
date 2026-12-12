@@ -1039,3 +1039,33 @@ test('GoalDetails restricts Codex dual-role controller-profile entry to Codex wh
     await act(async () => renderer?.unmount());
   }
 });
+
+test('The completed work link and the next action retain distinct task identities', async context => {
+  const open = { todo_id: 'pending', text: 'Check current links', status: 'open' };
+  const done = { todo_id: 'past', text: 'Create the guide', status: 'done' };
+  const requests: string[] = [];
+  context.mock.method(globalThis, 'fetch', async (input: unknown, init?: RequestInit) => {
+    assert.equal(init?.method ?? 'GET', 'GET');
+    if (String(input).includes('todo/detail')) {
+      const query = new URL(String(input), 'https://example.org').searchParams;
+      requests.push([query.get('goal_id'), query.get('role'), query.get('todo_id')].join('/'));
+      return Response.json({ ...(query.get('todo_id') === 'past' ? done : open), goal_id: 'g', role: 'agent' });
+    }
+    return Response.json({ goal_filter: 'g', attention_queue: { items: [{ goal_id: 'g', agent_todos: { items: [open, done] } }] } });
+  });
+  let renderer!: ReactTestRenderer;
+  await act(async () => { renderer = create(React.createElement(GoalDetails, {
+    goalId: 'g', goal, directReader: true, section: 'overview', threads: [], onBrowseFiles() {},
+  })); });
+  try {
+    const root = renderer.root;
+    const past = root.findByProps({ className: 'goal-home-done' });
+    assert.equal(past.findByType('b').children[0], done.text);
+    assert.deepEqual(requests, []);
+    await act(async () => past.props.onClick());
+    assert.equal(root.findByProps({ 'data-inspector-todo': 'past' }).findByType('h4').children[0], done.text);
+    await act(async () => root.findByProps({ 'data-testid': 'managed-goal-tab-overview' }).props.onClick());
+    await act(async () => root.findByProps({ className: 'goal-home-primary' }).props.onClick());
+    assert.deepEqual(requests, ['g/agent/past', 'g/agent/pending']);
+  } finally { await act(async () => renderer.unmount()); }
+});

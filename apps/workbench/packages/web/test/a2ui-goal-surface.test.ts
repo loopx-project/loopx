@@ -777,6 +777,19 @@ test('the page draws what the daemon sends, repeats its reason for a refused lay
       await act(async () => { renderer.root.findByProps({ 'aria-label': t('a2ui.refresh') }).props.onClick(); });
       await settle();
     };
+    const detailPath = 'GET /api/loopx/status.json?goal_id=g';
+    const readDetail = answers[detailPath];
+    answers[detailPath] = () => Response.json({}, { status: 502 });
+    await refresh({});
+    assert.ok(shown().includes(t('loopx.home.readFailed')));
+    assert.ok(!shown().includes('Explore g'));
+    assert.equal(byAction(renderer, 'run_probe').length, 1, 'the independent, valid surface remains available');
+    answers[detailPath] = readDetail;
+    await act(async () => buttonSaying(renderer, t('common.retry')).props.onClick());
+    await settle();
+    assert.ok(shown().includes('Explore g'));
+    assert.ok(!shown().includes(t('loopx.home.readFailed')));
+    assert.equal(posts().length, 0);
     for (const change of [
       { source: 'agent_override' }, { loop: { id: 'loop' } }, { activeCycle: { id: 'active' } },
       { dataModel: { ...fixture.dataModel, evidence: [{ source: 'review', severity: 'low', title: 'Checked', detail: 'Notes' }] } },

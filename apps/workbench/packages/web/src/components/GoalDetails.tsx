@@ -5,7 +5,7 @@ import { failureLabel, loopxFailureOf, type LoopxAttention, type LoopxGoal } fro
 import { fetchGoalDetail, type LoopxGoalDetail } from '../loopx/goal-detail';
 import { getLoopxHostId } from '../loopx/host-url';
 import { goalConversation, type GoalSection } from '../loopx/goal-navigation';
-import type { Direction, HomeDestination } from '../loopx/goal-home';
+import type { Direction, HomeDestination, HomeTarget } from '../loopx/goal-home';
 import { statusWord } from '../loopx/launch';
 import { canLaunchManagedExecutor, fetchManagedExecutors, hasRegisteredExternalThreads, probeOriginalConversations, type OriginalConversationsProbe } from '../loopx/original-conversations';
 import { formatDateTime, t } from '../i18n';
@@ -21,7 +21,7 @@ import { GoalResearch } from './GoalResearch';
 import { GoalReports } from './GoalReports';
 import { GoalGovernance } from './GoalGovernance';
 import { Popover } from './Popover';
-import { IconCheck, IconChevron, IconSurface } from './icons';
+import { IconAlertTriangle, IconCheck, IconChevron, IconSurface } from './icons';
 
 const GoalSurfaceRenderer = lazy(() => import('./GoalSurfaceRenderer'));
 
@@ -38,7 +38,7 @@ function GoalDetailSection({ label, children, initiallyOpen = false, forceOpenSi
   useEffect(() => {
     if (!forceOpenSignal) return;
     setOpen(true);
-    trigger.current?.focus();
+    if (!trigger.current?.parentElement?.contains(document.activeElement)) trigger.current?.focus();
   }, [forceOpenSignal]);
   return <section className="goal-detail-section">
     <button ref={trigger} type="button" className="goal-detail-toggle" aria-expanded={open} onClick={() => setOpen(!open)}>
@@ -103,7 +103,8 @@ function GoalOverviewRead({
   goal,
   writable = false,
   compactOverview,
-  choices,
+  choice,
+  draftEdits,
   onChoose,
   onDraft,
   onOpen,
@@ -116,10 +117,11 @@ function GoalOverviewRead({
   goal?: LoopxGoal;
   writable?: boolean;
   compactOverview?: { hideStatus?: boolean; hideObjective?: boolean; hideTodoProgress?: boolean };
-  choices: string[];
-  onChoose: (choices: string[]) => void;
+  choice?: string;
+  draftEdits: Record<string, string>;
+  onChoose: (choice?: string) => void;
   onDraft: React.Dispatch<React.SetStateAction<Direction | undefined>>;
-  onOpen: (section: HomeDestination, task?: Direction['task']) => void;
+  onOpen: (section: HomeDestination, target?: HomeTarget) => void;
   onMutated?: () => void;
   onRefresh?: () => void;
 }) {
@@ -164,10 +166,14 @@ function GoalOverviewRead({
   const overviewTree = reconcileOverviewAcceptanceTree(goalId, parentTree, parentNativeRevision, liveTree);
   const { detail = null, error } = read?.refreshKey === refreshKey ? read : {};
   const home = (detail || goal?.goalId === goalId) && <GoalHome token={token} goalId={goalId} detail={detail} refreshKey={refreshKey}
-    goal={goal?.goalId === goalId ? goal : undefined} tree={overviewTree}
-    choices={choices} onChoose={onChoose} onOpen={onOpen} onDraft={onDraft} />;
+    goal={goal?.goalId === goalId ? goal : undefined} tree={overviewTree} failed={!!error}
+    choice={choice} draftEdits={draftEdits} onChoose={onChoose} onOpen={onOpen} onDraft={onDraft} />;
   if (!detail) return <div className="goal-detail-overview">{home}
-    {error ? <p className="goal-failure" role="alert">{error} <button type="button" className="ghost" onClick={() => { setRevision(value => value + 1); onRefresh?.(); }}>{t('common.retry')}</button></p>
+    {error ? <div className="goal-failure goal-home-failure" role="alert">
+      <IconAlertTriangle size={19} />
+      <div><strong>{t('loopx.home.readFailed')}</strong><p>{error}</p></div>
+      <button type="button" className="ghost" onClick={() => { setRevision(value => value + 1); onRefresh?.(); }}>{t('common.retry')}</button>
+    </div>
       : <p className="goal-home-loading" role="status" aria-busy="true">{t('common.loading')}</p>}
   </div>;
   const observation = detail.hostTurns;
@@ -265,6 +271,7 @@ function GoalOverviewRead({
     {overviewTree && (
       <AcceptanceTreeAdaptiveCard
         tree={overviewTree}
+        summarized={goal?.objective}
         compact
         writable={writable}
         busy={gateBusy || treeRunning}
@@ -341,17 +348,17 @@ export function GoalDetails({ token, goalId, machineAvailable = true, surfaceApi
   onSectionChangeRef.current = onSectionChange;
   const readSurfaceMode = () => Boolean(surfaceApi) && readGoalSurfaceMode(surfaceModeStorage(), hostId, goalId);
   const [surface, setSurface] = useState(() => ({ goalId, hostId, on: readSurfaceMode() }));
-  const [choices, setChoices] = useState<string[]>([]);
+  const [choice, setChoice] = useState<string>();
   const [draft, setDraft] = useState<Direction>();
   const [draftEdits, setDraftEdits] = useState<Record<string, string>>({});
-  const [focusTask, setFocusTask] = useState<Direction['task']>();
+  const [focus, setFocus] = useState<HomeTarget>();
   const [sectionOpens, setSectionOpens] = useState<Partial<Record<GoalDetailTabId, number>>>({});
   if (surface.goalId !== goalId || surface.hostId !== hostId) {
     setSurface({ goalId, hostId, on: readSurfaceMode() });
-    setChoices([]);
+    setChoice(undefined);
     setDraft(undefined);
     setDraftEdits({});
-    setFocusTask(undefined);
+    setFocus(undefined);
     setSectionOpens({});
   }
   const surfaceOn = Boolean(surfaceApi) && surface.on;
@@ -453,8 +460,8 @@ export function GoalDetails({ token, goalId, machineAvailable = true, surfaceApi
     setLocalRefresh(v => v + 1);
     onChanged?.();
   };
-  const selectDirectSection = (id: GoalDetailTabId, task?: Direction['task']) => {
-    setFocusTask(task);
+  const selectDirectSection = (id: GoalDetailTabId, target?: HomeTarget) => {
+    setFocus(target);
     switchSurface(false);
     userSelectedRef.current = true;
     if (id === 'conversations') setConversationsMounted(true);
@@ -464,9 +471,9 @@ export function GoalDetails({ token, goalId, machineAvailable = true, surfaceApi
     }
   };
 
-  const openFromHome = (id: HomeDestination, task?: Direction['task']) => {
+  const openFromHome = (id: HomeDestination, target?: HomeTarget) => {
     setSectionOpens(prev => ({ ...prev, [id]: (prev[id] ?? 0) + 1 }));
-    selectDirectSection(id, task);
+    selectDirectSection(id, target);
   };
   const showControllerProfile = Boolean(bound?.loopx && (bound.agent === 'codex' || bound.loopx.goalAgentId === 'codex'));
   const sections: { id: GoalDetailTabId; label: string; open: boolean; body: ReactNode }[] = [
@@ -479,8 +486,8 @@ export function GoalDetails({ token, goalId, machineAvailable = true, surfaceApi
         goal={goal}
         writable={Boolean(bound) && goal?.activationState === 'active'}
         compactOverview={compactOverview}
-        choices={choices}
-        onChoose={setChoices}
+        choice={choice} draftEdits={draftEdits}
+        onChoose={setChoice}
         onDraft={setDraft}
         onOpen={openFromHome}
         onMutated={handleMutated}
@@ -498,7 +505,7 @@ export function GoalDetails({ token, goalId, machineAvailable = true, surfaceApi
       body: <GoalControllerProfile key={bound.id} token={token} goalId={goalId} threadId={bound.id} writable={bound.loopx.permission !== 'read_only'} />,
     }] : []),
     { id: 'tasks', label: t('loopx.tabTasks'), open: section === 'tasks', body: (
-      <GoalTasks token={token} goalId={goalId} focusTask={focusTask} refreshKey={snapshot.version} readOnly={!bound} allowMonitorRunNow={Boolean(token) && goal?.activationState !== 'stopped'} onOpenReport={todoId => { setSelectedReportId(todoId); setReportsFocused(true); selectDirectSection('reports'); setReportOpenNonce(n => n + 1); onSelectReport?.(todoId); }} onChanged={handleMutated} />
+      <GoalTasks token={token} goalId={goalId} focusTask={focus?.task} refreshKey={snapshot.version} readOnly={!bound} allowMonitorRunNow={Boolean(token) && goal?.activationState !== 'stopped'} onOpenReport={todoId => { setSelectedReportId(todoId); setReportsFocused(true); selectDirectSection('reports'); setReportOpenNonce(n => n + 1); onSelectReport?.(todoId); }} onChanged={handleMutated} />
     ) },
     { id: 'conversations', label: t('loopx.original.title'), open: section === 'conversations', body: (
       <OriginalConversations directReader={directReader} binding={bound?.loopx} key={goalId} token={token} goalId={goalId} agents={goal?.registeredAgents} hostTurns={goal?.hostTurns} />
@@ -507,7 +514,7 @@ export function GoalDetails({ token, goalId, machineAvailable = true, surfaceApi
       <GoalFiles token={token} goalId={goalId} threads={threads} onBrowse={onBrowseFiles} onOpenConversations={bound ? onOpenConversation : undefined} />
     ) },
     { id: 'acceptance', label: t('loopx.accept.title'), open: section === 'acceptance', body: (
-      goal ? <GoalAcceptance token={token} goal={goal} readOnly={!bound} /> : <p className="goal-empty" role="status">{t('loopx.goal.stateUnavailable')}</p>
+      goal?.goalId === goalId ? <GoalAcceptance key={goalId} token={token} goal={goal} focus={focus?.acceptance} readOnly={!bound} /> : <p className="goal-empty" role="status">{t('loopx.goal.stateUnavailable')}</p>
     ) },
     { id: 'research', label: t('loopx.tabResearch'), open: section === 'research', body: (
       <GoalResearch machineAvailable={machineAvailable} token={token} goalId={goalId} goal={goal} />
@@ -577,10 +584,10 @@ export function GoalDetails({ token, goalId, machineAvailable = true, surfaceApi
         goalTitle={goal?.title}
         refreshKey={snapshot.version}
         onClassic={() => switchSurface(false)}
-        renderExploration={(detail, observations) => <GoalHome observations={observations} token={token} goalId={goalId} detail={detail} refreshKey={snapshot.version}
+        renderExploration={(detail, observations, previous) => <GoalHome observations={observations} previous={previous} token={token} goalId={goalId} detail={detail} refreshKey={snapshot.version}
           goal={goal?.goalId === goalId ? goal : undefined}
           tree={goal?.acceptance?.goalId === goalId ? resolveAcceptanceTreeView(goal.acceptance.contract) : null}
-          choices={choices} onChoose={setChoices} onOpen={openFromHome} onDraft={setDraft} />}
+          choice={choice} draftEdits={draftEdits} onChoose={setChoice} onOpen={openFromHome} onDraft={setDraft} />}
         onChanged={handleMutated}
       />
     </Suspense>;
