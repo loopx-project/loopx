@@ -28,6 +28,8 @@ import {
 /** What a component needs beyond its own fields: the data it binds to, and how it asks for an action. */
 export interface SurfaceContext {
   data: GoalSurfaceDataModel;
+  /** Local preview only. The selected solution still comes from the document. */
+  trialId?: string;
   /** False when the hub takes no surface actions: nothing is then drawn as a control. */
   writable: boolean;
   /** An action is running: every control waits for it. */
@@ -154,7 +156,7 @@ function StatusBanner({ component, resolve }: NodeProps<A2UIStatusBanner>) {
 }
 
 /** A line without axes: the shape of a series, gaps included. */
-function Sparkline({ points }: { points: MetricHistory }) {
+export function Sparkline({ points }: { points: MetricHistory }) {
   const samples = measuredSamples(points);
   if (samples.length < 2) return null;
   const width = 96, height = 28, inset = 3;
@@ -372,7 +374,7 @@ function SolutionCompare({ component, resolve, ctx }: NodeProps<A2UISolutionComp
       const risk = oneOf(item.risk, ['low', 'medium', 'high'] as const);
       const selected = id !== null && id === selectedId;
       const tradeoffs = strings(item.tradeoffs);
-      return <article className="gs-solution" key={id ?? index} data-selected={selected || undefined}>
+      return <article className="gs-solution" key={id ?? index} data-selected={selected || undefined} data-trial={id === ctx.trialId || undefined}>
         <div className="gs-row-head">
           <p className="gs-row-title">{item.title}</p>
           {item.recommended && <Chip tone="positive">{t('a2ui.solution.recommended')}</Chip>}
@@ -482,9 +484,10 @@ function Checklist({ component, resolve, ctx }: NodeProps<A2UIChecklist>) {
       const done = item.done === true;
       const label = item.text ?? '';
       return <li className="gs-check" key={id ?? index} data-done={done || undefined}>
-        {/* Where the hub takes no action, the box only reports: it cannot be changed from here. */}
-        <input type="checkbox" checked={done} aria-label={t('a2ui.checklist.toggle', label)} disabled={ctx.busy || !ctx.writable || id === null}
-          onChange={() => { if (id !== null) ctx.run('toggle_checklist', { itemId: id, done: !done }); }} />
+        {ctx.writable && id !== null
+          ? <input type="checkbox" checked={done} aria-label={t('a2ui.checklist.toggle', label)} disabled={ctx.busy}
+              onChange={() => ctx.run('toggle_checklist', { itemId: id, done: !done })} />
+          : <span className="gs-check-state">{t(done ? 'loopx.tasks.state.done' : 'loopx.tasks.state.open')}</span>}
         <span className="gs-check-text">{label}</span>
         {text(item.owner) && <span className="gs-owner">{item.owner}</span>}
       </li>;

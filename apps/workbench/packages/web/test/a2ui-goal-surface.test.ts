@@ -350,11 +350,13 @@ test('every stage of the default layout draws, with live controls where the hub 
     const box = renderer.root.findAll(child => child.type === 'input' && child.props.type === 'checkbox')[0];
     await act(async () => { box.props.onChange(); });
     assert.equal(runs.at(-1), `toggle_checklist:${JSON.stringify({ itemId: 'u1', done: true })}`);
-    // Where the hub takes no action the same layout is a view: every control is disabled.
+    // Where the hub takes no action, task state is readable without a dead control.
     const view = await render(canvas({ surface: document.surface, ctx: { ...context(document.dataModel), writable: false }, fallback: null }));
     const controls = view.root.findAll(child => child.type === 'button' && typeof child.props['data-action'] === 'string');
     assert.equal(controls.length, 0, `${stage}: ${controls.map(button => `${button.props['data-action']} ${button.props.className}`).join(', ')}`);
-    assert.ok(view.root.findAll(child => child.type === 'input' && child.props.type === 'checkbox').every(child => child.props.disabled));
+    assert.equal(view.root.findAllByProps({ type: 'checkbox' }).length, 0);
+    assert.deepEqual(view.root.findAllByProps({ className: 'gs-check-state' }).map(says),
+      [t('loopx.tasks.state.open'), t('loopx.tasks.state.open'), t('loopx.tasks.state.done')]);
   }
   // A layout that fails the catalog is never drawn, wherever it came from.
   const refused = await render(canvas({ surface: spec([{ id: 'root', type: 'Stack', children: ['frame'] }, { id: 'frame', type: 'Script' } as unknown as A2UIComponent]), ctx: context({ goal: { id: 'g', title: '' } }), fallback: React.createElement('p', { className: 'refused' }, 'refused') }));
@@ -790,14 +792,21 @@ test('the page draws what the daemon sends, repeats its reason for a refused lay
     assert.ok(shown().includes('Explore g'));
     assert.ok(!shown().includes(t('loopx.home.readFailed')));
     assert.equal(posts().length, 0);
+    await refresh({ source: 'agent_override' });
+    assert.equal(monitoring().length, 0);
+    assert.equal(byAction(renderer, 'run_probe').length, 1);
+    assert.equal(renderer.root.findAllByProps({ className: 'gs-refused' }).length, 0);
     for (const change of [
-      { source: 'agent_override' }, { loop: { id: 'loop' } }, { activeCycle: { id: 'active' } },
+      { loop: { id: 'loop' } }, { activeCycle: { id: 'active' } },
       { dataModel: { ...fixture.dataModel, evidence: [{ source: 'review', severity: 'low', title: 'Checked', detail: 'Notes' }] } },
       { dataModel: { ...fixture.dataModel, metric: { ...fixture.dataModel.metric, current: 0 } } },
       { dataModel: { ...fixture.dataModel, metric: { ...fixture.dataModel.metric, history: [null, 0] } } },
     ]) {
       await refresh(change);
-      assert.equal(monitoring().length, 0);
+      assert.equal(monitoring().length, 1);
+      assert.equal(monitoring()[0].props.open, undefined);
+      assert.equal(monitoring()[0].findAllByProps({ 'data-action': 'run_probe' }).length, 1);
+      assert.equal(monitoring()[0].findAllByProps({ 'data-action': 'advance_stage' }).length, 1);
       assert.equal(renderer.root.findAllByProps({ className: 'gs-refused' }).length, 0);
     }
     await refresh({ dataModel: { ...fixture.dataModel, checklist: [{ id: 'item', text: 'Read the draft', owner: 'user', done: false }] } });

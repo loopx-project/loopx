@@ -3738,7 +3738,6 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
   const dispatchedParent = selected && !atMember ? dispatchedParentByChild.get(selected.id) ?? null : null;
   const [backStripDismissed, setBackStripDismissed] = useState(false);
   useEffect(() => { setBackStripDismissed(false); }, [selectedId]);
-  useEffect(() => { setBackStripDismissed(false); }, [readerGoalId]);
   const controllerSuppressed = suppressOrdinaryActionSheet(controller);
   const selectedMainGoalId = useMemo(() => {
     if (!selected || isOptimisticThreadId(selected.id) || api?.demo) return null;
@@ -3874,7 +3873,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
         : dispatchedParent
           ? { label: t('mainConv.backStrip', dispatchedParent.title), title: dispatchedParent.title, onBack: () => pick(dispatchedParent.id) }
           : fromGoalsThread && !compact ? goalReturn : null
-      : readerGoalId && !compact ? goalReturn : null
+      : null
     : null;
 
   // Older daemons advertise /compact before they expose the dedicated capability.
@@ -4243,7 +4242,11 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
             <button className="icon-btn menu-btn" aria-label={t('mainConv.backToMain')} onClick={() => pick(dispatchedParent.id)}>
               <IconBack size={22} />
             </button>
-          ) : compact && (readerGoalId || fromGoalsThread) ? (
+          ) : readerGoalId ? (
+            <button type="button" className="ghost goal-reader-back" aria-label={goalReturn.label} onClick={goalReturn.onBack}>
+              <IconBack size={18} /><span>{goalReturn.label}</span>
+            </button>
+          ) : compact && fromGoalsThread ? (
             <button className="icon-btn menu-btn" aria-label={goalReturn.label} onClick={goalReturn.onBack}>
               <IconBack size={22} />
             </button>
@@ -4271,7 +4274,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
           <div className="topbar-heading">
             {/* Every page names itself here, the way a thread does: the bar is never left blank. */}
             {/* On a phone there is no room for the tag: the title itself opens where the thread runs. */}
-            <div className="topbar-title-pill">
+            <div className="topbar-title-pill" data-goal-title={Boolean(readerGoalId && hostUp) || undefined}>
               {placeShown && !compact && selected?.cwd && (
                 <span className="topbar-breadcrumb-wrap">
                   <ThreadPlace thread={selected!} agent={agentLabel(selected!.agent)} host={host?.label} title={<span className="topbar-breadcrumb-ws">{threadProjectName(selected)}</span>} />

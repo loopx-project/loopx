@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import * as React from 'react';
 import { act, create, type ReactTestInstance, type ReactTestRenderer } from 'react-test-renderer';
@@ -19,6 +20,56 @@ const goal: LoopxGoal = {
 };
 const item = (todo_id: string, text: string, status = 'open') => ({ todo_id, text, status });
 const payload = (row: object = {}) => ({ goal_filter: goal.goalId, attention_queue: { items: [{ goal_id: goal.goalId, ...row }] } });
+
+test('The dialog scrolls its body only, and the narrow hero reserves the entire illustration plus clearance', () => {
+  const css = readFileSync(new URL('../src/components/goal-home.css', import.meta.url), 'utf8');
+  const rule = (selector: string) => css.split('\n' + selector + ' {')[1]?.split('}')[0] ?? '';
+  const dialog = rule('.dialog.goal-home-dialog');
+  for (const declaration of ['display: flex', 'flex-direction: column', 'overflow: hidden', 'max-height: min(88dvh, 760px)']) {
+    assert.ok(dialog.includes(declaration), declaration);
+  }
+  const body = rule('.goal-home-dialog-body');
+  assert.match(body, /min-height: 0/);
+  assert.match(body, /overflow-y: auto/);
+  assert.match(rule('.goal-home-dialog-footer'), /flex-shrink: 0/);
+  assert.match(rule('.goal-home-dialog .goal-home-row'), /flex-shrink: 0/);
+  assert.match(rule('.goal-home-hero'), /calc\(var\(--hill-height\) \+ 16px\)/);
+  assert.match(rule('.goal-home-hills'), /height: var\(--hill-height\)/);
+});
+
+test('An empty overview leads to the scoped task list without inventing work', async () => {
+  const saved = globalThis.fetch;
+  let renderer: ReactTestRenderer | undefined;
+  const methods: string[] = [];
+  globalThis.fetch = async (_, init) => { methods.push(init?.method ?? 'GET'); return Response.json(payload()); };
+  try {
+    await act(async () => { renderer = create(React.createElement(GoalDetails, {
+      goalId: goal.goalId, goal: { ...goal, objective: null }, threads: [], directReader: true, section: 'overview', onBrowseFiles() {},
+    })); });
+    const root = renderer!.root;
+    const start = root.findByProps({ className: 'goal-home-primary' });
+    assert.ok(start.children.includes(t('loopx.home.tasks')));
+    await act(async () => start.props.onClick());
+    assert.equal(root.findByProps({ 'data-testid': 'managed-goal-tab-tasks' }).props['aria-current'], 'page');
+    assert.ok(methods.every(method => method === 'GET'));
+  } finally { globalThis.fetch = saved; await act(async () => renderer?.unmount()); }
+});
+
+test('Task cards use their own notes and evidence, keeping only meaningful supporting detail', () => {
+  const detail = parseGoalDetail(payload({ agent_todos: { items: [
+    { ...item('a', 'Trace the claim'), note: 'Begin with the appendix' },
+    { ...item('b', 'Check the link'), evidence: 'Page number missing' },
+  ] } }), goal.goalId);
+  const tasks = goalHome(detail, goal, null).directions.filter(row => row.task);
+  assert.deepEqual(tasks.map(row => row.reason), ['Begin with the appendix', 'Page number missing']);
+  assert.ok(tasks.every(row => !row.basis));
+  const acceptance = parseObservation({ schema_version: 'goal_acceptance_observation_projection_v0', goal_id: goal.goalId,
+    guards: [{ todo_id: 'other', reason: 'Unrelated' }, { todo_id: 'a', reason: 'Check the source', evidence_required: 'Direct link' }] });
+  const guarded = goalHome(detail, { ...goal, acceptance }, null).directions[0];
+  assert.deepEqual(guarded.basis?.table?.rows, [{ cells: ['Check the source', 'Direct link'] }]);
+  const foreign = goalHome(detail, { ...goal, acceptance: { ...acceptance!, goalId: 'other' } }, null);
+  assert.equal(foreign.directions[0].basis, undefined);
+});
 
 test('An open inspector follows the same Goal revision and does not apply notes to replacement work', async () => {
   const saved = globalThis.fetch;
@@ -305,13 +356,15 @@ test('Overview retries reads, reveals the full revision only on demand and keeps
     await click(button(t('common.close')));
     const titles = () => ideas().map(row => row.findByType('b').children.join(''));
     const first = titles();
-    await click(button(t('loopx.home.more')));
+    await click(button(t('loopx.home.more', 1, 2)));
+    assert.ok(button(t('loopx.home.more', 2, 2)));
     assert.ok(titles().every(title => !first.includes(title)));
     assert.equal(next(), initial);
     await click(button(t('loopx.home.resetBatch')));
     assert.deepEqual(titles(), first);
-    await click(button(t('loopx.home.more')));
-    await click(button(t('loopx.home.more')));
+    await click(button(t('loopx.home.more', 1, 2)));
+    await click(button(t('loopx.home.more', 2, 2)));
+    assert.deepEqual(titles(), first);
     await click(ideas()[0]);
     assert.equal(next(), initial);
     await click(button(t('loopx.home.nextIdea')));
@@ -370,6 +423,7 @@ test('Overview retries reads, reveals the full revision only on demand and keeps
     rows = { user_todos: { items: [item('approval', 'Review a proposal')] }, agent_todos: { items: [item('a', 'Gather sources')] } };
     await click(button(t('loopx.goal.refresh')));
     assert.equal(next(), 'Review a proposal', 'a previously stale choice must not return on a later read');
+    assert.equal(root().findAllByProps({ className: 'gs-section-toggle' }).length, 0);
     await click(button(t('entity.openTask')));
     assert.ok(calls.some(call => call.endsWith('todo/detail?goal_id=launch&todo_id=approval&role=user')));
     assert.equal(root().findByProps({ 'data-inspector-todo': 'approval' }).type, 'aside');
@@ -407,7 +461,8 @@ test('Overview builds a read-only proof plan from the scoped task and the requir
     const dialog = root.findByProps({ role: 'dialog' });
     assert.ok(dialog.findByType('table').findAll(node => node.children.includes('No independent record')).length);
     assert.ok(dialog.findAll(node => node.children.includes('Produce a sample')).length);
-    assert.equal(dialog.findByType('input').props.disabled, true);
+    assert.equal(dialog.findAllByType('input').length, 0);
+    assert.ok(dialog.findByProps({ className: 'gs-check-state' }).children.includes(t('loopx.tasks.state.open')));
     await click(button(t('loopx.home.draft')));
     const question = root.findByType('textarea').props.value;
     assert.ok(question.includes('Signed review') && question.includes('Produce a sample'));
@@ -428,7 +483,7 @@ test('Explore binds observations without enabling solution writes and retires a 
     goal: { id: goal.goalId, title: goal.title, stage: 'explore' },
     hypotheses: [{ id: 'h', status: 'testing', title: 'Ordering matters', note: 'Reverse two items' }],
     solutions: ['Inline', 'Sidebar'].map(id => ({ id, title: id, summary: 'Try ' + id, risk: 'low', scope: 'reader', tradeoffs: [] })),
-    metric: { label: 'Errors', current: 0, freshness: 'stale', history: [2, 0] },
+    metric: { label: 'Errors', current: 0, unit: '%', target: 0, freshness: 'stale', history: [2, null, 1, 0] },
     loop: { id: 'current', state: 'watching', cycleId: 'review', cycleStage: 'suggested', template: 'custom', autonomyMode: 'observe' },
     memory: [{ verdict: 'regressed', text: 'The extra step hurt completion' }],
     evidence: [finding],
@@ -460,16 +515,35 @@ test('Explore binds observations without enabling solution writes and retires a 
       await import('../src/components/GoalSurfaceRenderer');
     });
     assert.ok(next().includes('Missing link'));
-    assert.equal(root.findAllByProps({ className: 'goal-home-monitoring' }).length, 0);
-    assert.ok(button(t('loopx.home.more')));
-    assert.ok(root.findAll(node => node.children.includes('Live monitoring')).length);
+    const monitoring = root.findByProps({ className: 'goal-home-monitoring' });
+    assert.equal(monitoring.type, 'details');
+    assert.equal(monitoring.props.open, undefined);
+    assert.equal(monitoring.findAll(node => node.children.includes('Live monitoring')).length, 1);
+    assert.equal(root.findAll(node => node.children.includes('Live monitoring')).length, 1);
+    assert.ok(button(t('loopx.home.more', 1, 2)));
+    const reading = () => root.findByProps({ className: 'goal-home-reading' });
+    const line = () => reading().findByProps({ className: 'gs-spark' }).findByType('path').props.d;
+    const staleLine = line();
+    assert.equal(staleLine.match(/M/g).length, 2);
+    assert.ok(reading().findAll(node => node.children.includes(t('a2ui.metric.target', '0 %'))).length);
+    assert.ok(reading().findAll(node => node.children.includes(t('a2ui.metric.stale'))).length);
+    for (const option of data.solutions) assert.ok(idea(t('loopx.home.compare')).findAll(n => n.children.includes(option.summary)).length);
     await click(root.findByProps({ className: 'gs-section-toggle' }));
     assert.ok(root.findByProps({ className: 'gs-evidence' }).findAll(node => node.children.includes(finding.detail)).length);
     await click(idea(t('loopx.home.compare')));
-    assert.equal(root.findAllByType('article').length, 2);
+    const modal = root.findByProps({ role: 'dialog' });
+    assert.equal(modal.props['data-scene'], 'observation');
+    const body = modal.findByProps({ className: 'goal-home-dialog-body' });
+    const footer = modal.findByType('footer');
+    assert.deepEqual(modal.children, [modal.findByType('header'), body, footer]);
+    assert.equal(body.findAllByType('article').length, 2);
+    assert.deepEqual(footer.findAllByType('button').map(node => node.children[0]), [t('loopx.home.adopt'), t('loopx.home.draft')]);
     assert.equal(root.findAllByProps({ 'data-action': 'select_solution' }).length, 0);
     await click(button(t('loopx.home.adopt')));
     assert.equal(next(), t('loopx.home.compare'));
+    const comparison = root.findByProps({ className: 'goal-home-step' }).findByProps({ className: 'goal-home-solutions' });
+    assert.ok(comparison.findAll(node => node.children.includes('Try Inline')).length);
+    assert.ok(comparison.findAll(node => node.children.includes('Try Sidebar')).length);
     await click(button(t('loopx.home.undo')));
     assert.ok(next().includes(finding.title));
     await click(idea(t('loopx.home.compare')));
@@ -482,18 +556,27 @@ test('Explore binds observations without enabling solution writes and retires a 
     await click(button(t('loopx.home.tryFirst', 'Inline')));
     await click(button(t('loopx.home.tryFirst', 'Sidebar')));
     assert.equal(button(t('loopx.home.tryFirst', 'Sidebar')).props['aria-pressed'], true);
+    assert.ok(root.findByProps({ 'data-trial': true }).findAll(node => node.children.includes('Try Sidebar')).length);
+    assert.equal(root.findAllByProps({ 'data-selected': true }).length, 0);
     assert.equal(root.findAllByProps({ 'data-action': 'select_solution' }).length, 0);
     await click(button(t('loopx.home.adopt')));
     assert.equal(next(), t('loopx.home.tryFirst', 'Sidebar'));
+    const compareCard = idea(t('loopx.home.compare'));
+    assert.ok(compareCard.findByProps({ 'data-trying': true }).children.includes('Try Sidebar'));
+    await click(compareCard);
+    assert.equal(button(t('loopx.home.tryFirst', 'Sidebar')).props['aria-pressed'], true);
+    await click(root.findByProps({ 'aria-label': t('common.close') }));
     await click(button(t('loopx.home.draft')));
+    assert.equal(root.findByProps({ role: 'dialog' }).props['data-scene'], 'observation');
     const trial = root.findByType('textarea').props.value;
     for (const text of ['Sidebar', 'Try Inline', 'Try Sidebar', finding.detail, 'Errors 0', t('a2ui.metric.stale')]) assert.ok(trial.includes(text));
     await click(root.findByProps({ 'aria-label': t('common.close') }));
-    const fresh = { ...data, metric: { ...data.metric, freshness: 'fresh', history: [2, 0, 0] } };
+    const fresh = { ...data, metric: { ...data.metric, freshness: 'fresh', history: [2, 0, 0], delta: '-2%' } };
     await refresh({ dataModel: fresh });
     assert.ok(next().includes(finding.title), 'a change to the metric alone retires the pick');
-    const reading = () => root.findByProps({ className: 'goal-home-reading' });
+    assert.notEqual(line(), staleLine);
     assert.equal(reading().props['data-state'], 'fresh');
+    assert.ok(reading().findAll(node => node.children.includes('-2%')).length);
     assert.equal(reading().findByType('strong').children[0], '0');
     await refresh({ dataModel: fresh });
     const readCount = calls.length;
@@ -503,6 +586,11 @@ test('Explore binds observations without enabling solution writes and retires a 
     await click(button(t('loopx.home.latest')));
     assert.equal(reading().props['data-state'], 'fresh');
     assert.equal(calls.length, readCount);
+    await refresh({ dataModel: { ...data, metric: { ...data.metric, current: 3, history: [3], target: null } } });
+    assert.equal(reading().findByType('strong').children[0], '3');
+    assert.equal(reading().findAllByProps({ className: 'gs-spark' }).length, 0);
+    assert.equal(reading().findAll(node => node.children.includes(t('a2ui.metric.target', '0 %'))).length, 0);
+    await refresh({ dataModel: fresh });
     await click(idea(t('loopx.home.compare')));
     await click(button(t('loopx.home.adopt')));
     const latest = { ...finding, title: 'Lost position', detail: '2 of 3 returns led to the top' };
@@ -512,9 +600,9 @@ test('Explore binds observations without enabling solution writes and retires a 
     const preview = root.findByProps({ role: 'dialog' });
     assert.ok(preview.findAll(n => n.children.includes(latest.detail)).length);
     await click(preview.find(n => n.type === 'button' && n.children.includes(t('loopx.home.draft'))));
-    const comparison = root.findByType('textarea').props.value;
-    for (const text of [latest.title, latest.detail, latest.source, 'Try Inline', 'Try Sidebar']) assert.ok(comparison.includes(text));
-    assert.ok(!comparison.includes(finding.detail));
+    const question = root.findByType('textarea').props.value;
+    for (const text of [latest.title, latest.detail, latest.source, 'Try Inline', 'Try Sidebar']) assert.ok(question.includes(text));
+    assert.ok(!question.includes(finding.detail));
     await click(root.findByProps({ 'aria-label': t('common.close') }));
     await refresh({});
     await click(idea(t('loopx.home.recheck', 'Errors')));
@@ -540,6 +628,7 @@ test('Explore binds observations without enabling solution writes and retires a 
     assert.equal(next(), t('loopx.home.counter'));
     assert.equal(reading().props['data-state'], 'unavailable');
     assert.equal(reading().findAllByType('strong').length, 0);
+    assert.equal(reading().findAllByProps({ className: 'gs-spark' }).length, 0);
     await click(root.findByProps({ className: 'gs-section-toggle' }));
     assert.ok(root.findAll(node => node.children.includes(data.memory[0].text)).length);
     assert.ok(!JSON.stringify(renderer!.toJSON()).includes('Errors'));

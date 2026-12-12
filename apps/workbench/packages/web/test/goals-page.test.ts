@@ -199,6 +199,12 @@ test('needs-you parity and reader hashes survive reloads including the Goal stew
 
   // App.tsx wires GoalDetails directReader onSectionChange back into goalRequest strictly on the goals view.
   const appSource = readFileSync(new URL('../src/App.tsx', import.meta.url), 'utf8');
+  const backStrip = appSource.slice(appSource.indexOf('const backStrip ='), appSource.indexOf('const canCompact ='));
+  assert.match(backStrip, /fromGoalsThread/);
+  assert.doesNotMatch(backStrip, /readerGoalId/);
+  assert.match(appSource, /readerGoalId \? \(\s*<button[^>]+goal-reader-back[^>]+onClick=\{openGoalsPage\}/);
+  const homeStyles = readFileSync(new URL('../src/components/goal-home.css', import.meta.url), 'utf8');
+  assert.match(homeStyles, /\.managed-goal-page \.goal-home-hero h2\) > \.topbar \[data-goal-title\] \{ display: none/);
   assert.match(appSource, /onSectionChange=\{view === 'goals' \? \(nextSection\) => \{[\s\S]*?syncGoalReaderSection\(prev, readerGoalId, nextSection\)/);
 
   assert.deepEqual(legacyGoalRoute(goalReaderHash('g-1', 'steward')), { goalId: 'g-1', section: 'steward' });

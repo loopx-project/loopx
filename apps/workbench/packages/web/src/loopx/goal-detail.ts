@@ -11,6 +11,8 @@ export interface LoopxTodoItem {
   id: string;
   text: string;
   status: string;
+  note?: string;
+  evidence?: string;
 }
 
 export interface GoalMonitorItem {
@@ -57,6 +59,8 @@ interface RawItem {
   text?: string;
   title?: string;
   status?: string;
+  note?: string;
+  evidence?: string;
   done?: boolean;
   task_class?: string;
   claimed_by?: string;
@@ -144,7 +148,9 @@ function group(raw: unknown): LoopxTodoGroup {
   const value = (typeof raw === 'object' && raw !== null ? raw : {}) as RawGroup;
   const items = (Array.isArray(value.items) ? value.items : []).flatMap(item =>
     typeof item?.todo_id === 'string' && item.todo_id && typeof item.text === 'string'
-      ? [{ id: item.todo_id, text: item.text, status: typeof item.status === 'string' ? item.status : 'unknown' }]
+      ? [{ id: item.todo_id, text: item.text, status: typeof item.status === 'string' ? item.status : 'unknown',
+        note: typeof item.note === 'string' ? item.note.trim() : undefined,
+        evidence: typeof item.evidence === 'string' ? item.evidence.trim() : undefined }]
       : []);
   const counted = (n: unknown, fallback: number) => (typeof n === 'number' && Number.isInteger(n) ? n : fallback);
   const total = counted(value.total_count, items.length);
