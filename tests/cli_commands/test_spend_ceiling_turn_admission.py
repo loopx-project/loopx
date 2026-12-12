@@ -16,6 +16,7 @@ from loopx.cli_commands.spend_ceiling_turn import (
     settle_or_release_turn_spend,
 )
 from loopx.control_plane.effect_runtime import effect_runtime_result
+from loopx.cli_commands.host_bound_capability import argv_digest
 
 GOAL_ID = "turn-spend-goal"
 TURN_ID = "turn-fixture"
@@ -96,12 +97,39 @@ def test_estimate_rejects_non_positive_and_fractional_tokens() -> None:
         estimate_from_args(Args())
 
 
-def test_host_launch_bound_is_derived_from_the_turn_not_the_operator() -> None:
+def _declared_launcher(root: Path, *, argv: list[str], maximum: int = 100) -> Path:
+    script = root / "host-launcher"
+    script.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    script.chmod(0o755)
+    (root / "host-launcher.loopx-host-bound.json").write_text(
+        json.dumps({
+            "schema_version": "loopx_host_bound_capability_v0",
+            "launcher": str(script.resolve()),
+            "argv_digest": argv_digest(argv),
+            "hard_bound": [{"unit": "tokens", "max_amount": maximum}],
+            "readback_field": "spend_launch_bound_readback",
+        }),
+        encoding="utf-8",
+    )
+    return script
+
+
+def test_host_launch_bound_is_derived_from_the_turn_not_the_operator(
+    tmp_path: Path,
+) -> None:
+    script = tmp_path / "host-launcher"
+    argv = [str(script)]
+    _declared_launcher(tmp_path, argv=argv)
+
     class Args:
         host = "generic-cli"
         host_hard_token_budget = 100
 
-    bound = host_launch_bound_from_args(Args(), "turn-fixture")
+    bound = host_launch_bound_from_args(
+        Args(), "turn-fixture", host_argv=argv, project_root=tmp_path,
+    )
+    # The capability is confirmed against this exact declared command before
+    # any admission write; the returned bound carries only the Host readback.
     assert bound == {
         "unit": "tokens",
         "amount": 100,
@@ -111,21 +139,67 @@ def test_host_launch_bound_is_derived_from_the_turn_not_the_operator() -> None:
 
     Args.host = "codex-cli"
     with pytest.raises(ValueError):
-        host_launch_bound_from_args(Args(), "turn-fixture")
+        host_launch_bound_from_args(
+            Args(), "turn-fixture", host_argv=argv, project_root=tmp_path,
+        )
 
     Args.host = "generic-cli"
     Args.host_hard_token_budget = 0
     with pytest.raises(ValueError):
-        host_launch_bound_from_args(Args(), "turn-fixture")
+        host_launch_bound_from_args(
+            Args(), "turn-fixture", host_argv=argv, project_root=tmp_path,
+        )
+
+    Args.host_hard_token_budget = 100
+    with pytest.raises(ValueError):
+        host_launch_bound_from_args(
+            Args(), "turn-fixture", host_argv=None, project_root=tmp_path,
+        )
+
+    with pytest.raises(ValueError):
+        host_launch_bound_from_args(
+            Args(), "turn-fixture",
+            host_argv=["python3", "-c", "print('no declaration')"],
+            project_root=tmp_path,
+        )
 
 
-def test_host_launch_bound_requires_a_turn_instance() -> None:
+def test_host_launch_bound_is_bound_to_the_exact_declared_command(
+    tmp_path: Path,
+) -> None:
+    script = tmp_path / "host-launcher"
+    argv = [str(script)]
+    _declared_launcher(tmp_path, argv=["host-launcher", "--other"], maximum=100)
+
     class Args:
         host = "generic-cli"
         host_hard_token_budget = 100
 
     with pytest.raises(ValueError):
-        host_launch_bound_from_args(Args(), "")
+        host_launch_bound_from_args(
+            Args(), "turn-fixture", host_argv=argv, project_root=tmp_path,
+        )
+
+    _declared_launcher(tmp_path, argv=argv, maximum=99)
+    with pytest.raises(ValueError):
+        host_launch_bound_from_args(
+            Args(), "turn-fixture", host_argv=argv, project_root=tmp_path,
+        )
+
+
+def test_host_launch_bound_requires_a_turn_instance(tmp_path: Path) -> None:
+    script = tmp_path / "host-launcher"
+    argv = [str(script)]
+    _declared_launcher(tmp_path, argv=argv)
+
+    class Args:
+        host = "generic-cli"
+        host_hard_token_budget = 100
+
+    with pytest.raises(ValueError):
+        host_launch_bound_from_args(
+            Args(), "", host_argv=argv, project_root=tmp_path,
+        )
 
 
 def test_a_token_bound_against_a_usd_rule_is_a_typed_denial(

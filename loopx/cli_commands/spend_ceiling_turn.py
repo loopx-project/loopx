@@ -12,6 +12,10 @@ from pathlib import Path
 from typing import Any, Mapping
 
 from ..control_plane.effect_runtime import effect_runtime_result
+from .host_bound_capability import (
+    HostBoundCapabilityUnavailable,
+    host_bound_capability,
+)
 from ..control_plane.quota.spend_observation import (
     _observe_admission,
     _pending_settlement_runs,
@@ -74,15 +78,22 @@ def estimate_from_args(args: Any) -> dict[str, Any] | None:
     }
 
 
-def host_launch_bound_from_args(args: Any, turn_instance_id: str) -> dict[str, Any] | None:
+def host_launch_bound_from_args(
+    args: Any,
+    turn_instance_id: str,
+    *,
+    host_argv: list[str] | None = None,
+    project_root: Path | None = None,
+) -> dict[str, Any] | None:
     """Derive the executable bound the selected host launcher will apply.
 
-    The bound belongs to the launch, not to the quota gate: the generic CLI
-    launcher writes it into this Turn's host request and requires the adapter
-    to read it back before the result is accepted. Hosts that cannot apply a
-    per-Turn cap provide nothing, so a hard rule keeps refusing them until one
-    exists. A readback id is derived from the Turn instance id here, never
-    supplied by the operator.
+    The bound belongs to the launch, not to the quota gate: the adapter must
+    ship a capability declaration beside its launcher that names this exact
+    command and the unit ceiling it enforces. The operator's ``--host-hard-``
+    request stays a request; a host without the declaration is refused before
+    any reservation or launch. The readback id is derived from the Turn
+    instance id here, never supplied by the operator, and the adapter must
+    echo it back or the result is rejected after the launch.
     """
     amount = getattr(args, "host_hard_token_budget", None)
     if amount is None:
@@ -96,6 +107,22 @@ def host_launch_bound_from_args(args: Any, turn_instance_id: str) -> dict[str, A
         raise ValueError("--host-hard-token-budget must be a positive whole number of tokens")
     if not str(turn_instance_id or "").strip():
         raise ValueError("a host launch bound requires a Turn instance id")
+    if host_argv is None:
+        raise HostBoundCapabilityUnavailable(
+            "a hard spend bound requires the exact Host launch command"
+        )
+    capability = host_bound_capability(
+        host_argv, project_root=project_root or Path.cwd(),
+    )
+    maximum = capability["hard_bound"].get("tokens")
+    if maximum is None:
+        raise HostBoundCapabilityUnavailable(
+            "selected Host launcher declares no token hard-bound capability"
+        )
+    if int(amount) > maximum:
+        raise HostBoundCapabilityUnavailable(
+            "--host-hard-token-budget exceeds the declared Host hard-bound ceiling"
+        )
     return {
         "unit": "tokens",
         "amount": int(amount),
