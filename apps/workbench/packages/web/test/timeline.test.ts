@@ -34,6 +34,19 @@ function ev(type: string, data: Record<string, any> = {}, turnId: string | null 
   return { threadId: 'th', seq, turnId, type, ts, data };
 }
 
+test('guidance stays in the running turn and splits the answer on replay', () => {
+  const stream = [ev('turn.started', { text: 'check' }), ev('message.delta', { text: 'A' }),
+    ev('turn.steered', { text: 'also compare B' }), ev('message.delta', { text: 'B' })];
+  assert.equal(buildTimeline(stream).running, true);
+  const replay = buildTimeline([...stream, ev('turn.done')]);
+  assert.equal(replay.running, false);
+  assert.deepEqual(replay.items.flatMap(item => item.kind === 'user' || item.kind === 'assistant'
+    ? [[item.kind, item.text, item.turnId, item.kind === 'user' ? !!item.steered : item.done]] : []), [
+    ['user', 'check', 't1', false], ['assistant', 'A', 't1', true],
+    ['user', 'also compare B', 't1', true], ['assistant', 'B', 't1', true],
+  ]);
+});
+
 test('cancelled tools are ended-unconfirmed after replay and a later completed turn', () => {
   for (const status of ['in_progress', 'pending']) {
     const events = [ev('turn.started'), ev('tool.start', { id: 'live-command', kind: 'execute', status }),

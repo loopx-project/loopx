@@ -42,13 +42,14 @@ import {
   createEphemeralSessionIdentity,
   createGoalLoop,
   hasAbortedAssistantMessage,
+  hasAuthExpiredAssistantMessage,
   piThreadId,
   sessionKey,
 } from "./pi-goal-loop-runtime.mjs";
 
 const execFile = promisify(execFileCallback);
 const LOOPX_CLI_TIMEOUT_MS = 30_000;
-const LOOPX_INSPECT_COMMANDS = new Set(["", "status", "history", "list", "resume"]);
+const LOOPX_INSPECT_COMMANDS = new Set(["", "status", "history", "list", "resume", "pause", "stop"]);
 
 function packetString(value: unknown): string {
   return typeof value === "string" ? value.trim() : "";
@@ -434,6 +435,10 @@ export default function (pi: ExtensionAPI) {
           await loop.resume(key);
           return;
         }
+        if ((trimmed === "pause" || trimmed === "stop") && binding) {
+          await loop.pause(key, "explicit_pause");
+          return;
+        }
         await inspectLoopx(ctx);
         return;
       }
@@ -612,17 +617,30 @@ export default function (pi: ExtensionAPI) {
   // When the agent settles and a goal is bound, let LoopX decide the next move.
   pi.on("agent_settled", async (_event, ctx) => {
     const { key } = bindContext(ctx);
-    await loop.settle(key);
+    const continuation = loop.settle(key);
+    // Pi emits the RPC settlement only after extension handlers return. Let
+    // the hub drain its queue while Quota runs. Owner input, Stop and shutdown
+    // invalidate the outstanding evaluation in the same loop as timer probes.
+    if (ctx.mode !== "rpc") return continuation;
+    void continuation.catch(() => {
+      ctx.ui.notify("LoopX could not check automatic continuation.", "warning");
+    });
   });
 
   // Escape aborts the active Pi run with an assistant stopReason of
-  // "aborted". Persist the pause during agent_end, before agent_settled can
-  // ask LoopX for another continuation. The owner must explicitly run
-  // `/loopx resume` (or activate a goal again) to re-arm the loop.
+  // "aborted", and OAuth/auth failures emit stopReason "error". Persist the
+  // pause during agent_end, before agent_settled can ask LoopX for another
+  // continuation. Ordinary in-band user guidance (stopReason === "stop")
+  // keeps autoResume armed and continues automatically on agent_settled.
   pi.on("agent_end", async (event, ctx) => {
-    if (!hasAbortedAssistantMessage(event.messages)) return;
     const { key } = bindContext(ctx);
-    await loop.interrupt(key);
+    if (hasAbortedAssistantMessage(event.messages)) {
+      await loop.interrupt(key);
+      return;
+    }
+    if (hasAuthExpiredAssistantMessage(event.messages)) {
+      await loop.pause(key, "auth_expired");
+    }
   });
 
   // Queued steer/followUp input does not start a new run. Observe its explicit

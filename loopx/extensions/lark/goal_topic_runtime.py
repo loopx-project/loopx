@@ -1002,7 +1002,7 @@ def _inbox_config(
             "chat_id": chat_id,
             "placement_policy": "source_context",
             "editorial_style": "bullet_points_preferred",
-            "received_reaction_policy": "retain" if route.get("conversation_kind") == "manager" else "transient",
+            "received_reaction_policy": "retain",
         },
     }
     config_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)

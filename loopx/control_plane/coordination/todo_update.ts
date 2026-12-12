@@ -12,6 +12,7 @@ import {acceptanceWorkGuard} from "../goals/acceptance_contract.ts";
 import type { AuthorityStore, AuthorityStoreCommit } from "./authority_store.ts";
 import {
   AuthorityStoreProtocolError,
+  authorityUnicodeCompare,
   canonicalAuthorityObject,
   canonicalAuthoritySha256,
   requireAuthorityStoreId,
@@ -328,7 +329,7 @@ export async function executeCoordinationTodoUpdate(
       ? error.code
       : "invalid_coordination_todo_update",
     error instanceof Error ? error.message : "invalid updated Todo"); }
-  let {next, changed, clearFields} = prepared;
+  let {next, changed, clearFields, writtenFields} = prepared;
   let completionValidationRevisionReceipt: JsonObject | null = null;
   if (input.completion_validation_revision !== undefined) {
     try {
@@ -349,6 +350,9 @@ export async function executeCoordinationTodoUpdate(
       changed = true;
       clearFields = clearFields.filter(
         (field) => !Object.hasOwn(planned.updates, field),
+      );
+      writtenFields = [...new Set([...writtenFields, ...Object.keys(planned.updates)])].sort(
+        authorityUnicodeCompare,
       );
       canonicalTodoRecord(next, "updated Todo");
     } catch (error) {
@@ -449,6 +453,7 @@ export async function executeCoordinationTodoUpdate(
   commit.receipts = [{schema_version: COORDINATION_TODO_UPDATE_RECEIPT_SCHEMA,
     operation_id: input.operation_id, goal_id: input.goal_id,
     todo_id: input.todo_id, request_sha256: requestSha, changed,
+    written_fields: writtenFields,
     ...(prepared.monitorTransition ? {monitor_poll_transition: prepared.monitorTransition} : {}),
     ...(completionValidationRevisionReceipt === null ? {} :
       {completion_validation_revision: completionValidationRevisionReceipt}),

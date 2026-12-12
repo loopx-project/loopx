@@ -77,6 +77,7 @@ export interface TrajectoryPlateauEvaluation {
     authoritative_unknowns: number;
     productive_steps: number;
     consecutive_non_advancing_steps: number;
+    effective_stall_steps: number;
     min_stall_steps: number;
   };
   calibration: {
@@ -119,6 +120,20 @@ function median(values: readonly number[]): number {
   const sorted = [...values].sort((a, b) => a - b);
   const mid = Math.floor(sorted.length / 2);
   return sorted.length % 2 === 1 ? sorted[mid]! : (sorted[mid - 1]! + sorted[mid]!) / 2;
+}
+
+/** Log-domain median over strictly positive magnitudes (geometric tie-breaking for even length):
+ * preserves exact positive unit-scaling homogeneity while preventing a single huge Turn-1
+ * cold-start jump (e.g. 100 -> 1000 -> 1050 -> 1100, gains [900, 50, 50]) from linearly
+ * skewing a 2-sample arithmetic mean (900 + 50) / 2 = 475 into a false plateau trigger. */
+function positiveLogMedian(values: readonly number[]): number {
+  const sorted = [...values].sort((a, b) => a - b);
+  const mid = Math.floor(sorted.length / 2);
+  if (sorted.length % 2 === 1) return sorted[mid]!;
+  const lo = sorted[mid - 1]!;
+  const hi = sorted[mid]!;
+  if (lo <= 0 || hi <= 0) return (lo + hi) / 2;
+  return Math.exp((Math.log(lo) + Math.log(hi)) / 2);
 }
 
 function interquartileRange(values: readonly number[]): number {
@@ -291,13 +306,24 @@ export function evaluateTrajectoryPlateau(
       )
     : null;
 
+  let allPositiveValues = candidateOrder.length > 0;
+  for (const cand of byCand.values()) {
+    if (!(cand.latest_value > 0 && cand.samples.every(sample => sample > 0))) {
+      allPositiveValues = false;
+      break;
+    }
+  }
+
   type InternalStepRecord = {
     rawUtilityDelta: number | null;
+    rawLogUtilityDelta: number | null;
     rawGapReduction: number | null;
+    rawGainPerMtok: number | null;
     step: TrajectoryCandidateStep;
   };
   const internalSteps: InternalStepRecord[] = [];
   const productiveGains: number[] = [];
+  const productiveLogGains: number[] = [];
   const productiveGapReductions: number[] = [];
   const productiveGainsPerMtok: number[] = [];
 
@@ -315,7 +341,9 @@ export function evaluateTrajectoryPlateau(
       incumbent = rec;
       internalSteps.push({
         rawUtilityDelta: null,
+        rawLogUtilityDelta: null,
         rawGapReduction: null,
+        rawGainPerMtok: null,
         step: {
           step_index: i,
           candidate_ref: rec.candidate_ref,
@@ -333,6 +361,12 @@ export function evaluateTrajectoryPlateau(
     }
 
     const deltaU = util(rec.latest_value) - util(incumbent.latest_value);
+    const rawLogUtilityDelta =
+      allPositiveValues && rec.latest_value > 0 && incumbent.latest_value > 0
+        ? authoritative.higher_is_better
+          ? Math.log(rec.latest_value / incumbent.latest_value)
+          : Math.log(incumbent.latest_value / rec.latest_value)
+        : null;
     let rawGapReduction: number | null = null;
     if (theoreticalBound !== null) {
       const prevGap = Math.abs(theoreticalBound - incumbent.latest_value);
@@ -341,13 +375,20 @@ export function evaluateTrajectoryPlateau(
     }
 
     const clearsNoise = noiseClearance > 0 ? deltaU > noiseClearance : deltaU > 0;
+    const stepGainPerMtok =
+      tok !== null && tok > 0
+        ? ((clearsNoise ? deltaU : Math.max(0, deltaU)) * 1_000_000) / tok
+        : null;
     if (clearsNoise) {
       productiveGains.push(deltaU);
+      if (rawLogUtilityDelta !== null && rawLogUtilityDelta > 0) {
+        productiveLogGains.push(rawLogUtilityDelta);
+      }
       if (rawGapReduction !== null && rawGapReduction > 0) {
         productiveGapReductions.push(rawGapReduction);
       }
-      if (tok !== null && tok > 0) {
-        productiveGainsPerMtok.push((deltaU * 1_000_000) / tok);
+      if (stepGainPerMtok !== null) {
+        productiveGainsPerMtok.push(stepGainPerMtok);
       }
       incumbent = rec;
       consecutiveNonAdvancing = 0;
@@ -367,7 +408,9 @@ export function evaluateTrajectoryPlateau(
 
     internalSteps.push({
       rawUtilityDelta: deltaU,
+      rawLogUtilityDelta,
       rawGapReduction,
+      rawGainPerMtok: stepGainPerMtok,
       step: {
         step_index: i,
         candidate_ref: rec.candidate_ref,
@@ -385,7 +428,8 @@ export function evaluateTrajectoryPlateau(
 
   const allSteps = internalSteps.map(item => item.step);
 
-  const medianProductiveGain = productiveGains.length > 0 ? median(productiveGains) : null;
+  const medianProductiveGain =
+    productiveGains.length > 0 ? positiveLogMedian(productiveGains) : null;
   const iqrProductiveGain = productiveGains.length >= 2 ? interquartileRange(productiveGains) : null;
   const effectiveStepFloor =
     medianProductiveGain !== null
@@ -394,14 +438,44 @@ export function evaluateTrajectoryPlateau(
         ? noiseClearance
         : null;
   const medianGapReduction =
-    productiveGapReductions.length > 0 ? median(productiveGapReductions) : null;
+    productiveGapReductions.length > 0 ? positiveLogMedian(productiveGapReductions) : null;
   const medianGainPerMtok =
-    productiveGainsPerMtok.length > 0 ? median(productiveGainsPerMtok) : null;
+    productiveGainsPerMtok.length > 0 ? positiveLogMedian(productiveGainsPerMtok) : null;
+  let trailingTokenRoiStallCount = 0;
+  let latestStepGainPerMtok: number | null = null;
+  if (productiveGainsPerMtok.length >= 2) {
+    const priorRoiMedian = positiveLogMedian(productiveGainsPerMtok.slice(0, -1));
+    const roiThreshold = HISTORICAL_TAIL_FRACTION * priorRoiMedian;
+    for (let idx = internalSteps.length - 1; idx >= 1; idx--) {
+      const recStep = internalSteps[idx]!;
+      if (recStep.rawGainPerMtok === null) break;
+      if (latestStepGainPerMtok === null) latestStepGainPerMtok = recStep.rawGainPerMtok;
+      const gapRelief =
+        theoreticalBound !== null &&
+        recStep.rawGapReduction !== null &&
+        (medianGapReduction === null ||
+          recStep.rawGapReduction > HISTORICAL_TAIL_FRACTION * medianGapReduction ||
+          recStep.rawGapReduction >= 0.25);
+      if (recStep.rawGainPerMtok <= roiThreshold && !gapRelief) {
+        trailingTokenRoiStallCount += 1;
+      } else {
+        break;
+      }
+    }
+  }
   const trailingGainPerMtok =
-    trailingTokens > 0 ? (trailingPositiveGain * 1_000_000) / trailingTokens : null;
+    trailingTokens > 0
+      ? (trailingPositiveGain * 1_000_000) / trailingTokens
+      : latestStepGainPerMtok;
+  const roiReferenceMedian =
+    trailingTokens > 0
+      ? medianGainPerMtok
+      : productiveGainsPerMtok.length >= 2
+        ? positiveLogMedian(productiveGainsPerMtok.slice(0, -1))
+        : null;
   const tokenRoiCollapsed =
-    medianGainPerMtok !== null && trailingGainPerMtok !== null
-      ? trailingGainPerMtok <= HISTORICAL_TAIL_FRACTION * medianGainPerMtok
+    roiReferenceMedian !== null && trailingGainPerMtok !== null
+      ? trailingGainPerMtok <= HISTORICAL_TAIL_FRACTION * roiReferenceMedian
       : null;
 
   const latestRec = candidateOrder.length > 0 ? byCand.get(candidateOrder[candidateOrder.length - 1]!)! : null;
@@ -453,27 +527,44 @@ export function evaluateTrajectoryPlateau(
     trailingStepDeltas[trailingStepDeltas.length - 1]! <= noiseClearance;
 
   // Also detect trailing productive step tail decay when steps technically advanced incumbent
-  // by tiny positive amounts (< 15% of prior productive median) without bound gap relief.
+  // by tiny positive amounts (< 15% of prior productive log-domain median) without bound gap relief
+  // or strictly-positive multiplicative log-step relief (Delta ln|U|).
   // Always compare raw unrounded deltas so positive unit scaling preserves decisions.
   let trailingAdvanceTailStallCount = 0;
   if (productiveGains.length >= 2) {
-    const priorMedian = median(productiveGains.slice(0, -1));
+    const priorMedian = positiveLogMedian(productiveGains.slice(0, -1));
     const tailThreshold = Math.max(noiseClearance, HISTORICAL_TAIL_FRACTION * priorMedian);
+    const priorLogMedian =
+      allPositiveValues && productiveLogGains.length >= 2
+        ? positiveLogMedian(productiveLogGains.slice(0, -1))
+        : null;
+    const logTailThreshold =
+      priorLogMedian !== null ? HISTORICAL_TAIL_FRACTION * priorLogMedian : null;
     for (let idx = internalSteps.length - 1; idx >= 1; idx--) {
       const recStep = internalSteps[idx]!;
       const d = recStep.rawUtilityDelta ?? 0;
+      const dLog = recStep.rawLogUtilityDelta ?? 0;
       const gapRelief =
         theoreticalBound !== null &&
         recStep.rawGapReduction !== null &&
-        (medianGapReduction === null || recStep.rawGapReduction > HISTORICAL_TAIL_FRACTION * medianGapReduction || recStep.rawGapReduction >= 0.25);
-      if (d <= tailThreshold && !gapRelief) {
+        (medianGapReduction === null ||
+          recStep.rawGapReduction > HISTORICAL_TAIL_FRACTION * medianGapReduction ||
+          recStep.rawGapReduction >= 0.25);
+      const stepClearsNoise = noiseClearance > 0 ? d > noiseClearance : d > 0;
+      const logScaleRelief =
+        logTailThreshold !== null && stepClearsNoise && dLog > logTailThreshold;
+      if (d <= tailThreshold && !gapRelief && !logScaleRelief) {
         trailingAdvanceTailStallCount += 1;
       } else {
         break;
       }
     }
   }
-  const effectiveStallCount = Math.max(consecutiveNonAdvancing, trailingAdvanceTailStallCount);
+  const effectiveStallCount = Math.max(
+    consecutiveNonAdvancing,
+    trailingAdvanceTailStallCount,
+    trailingTokenRoiStallCount,
+  );
 
   let status: TrajectoryPlateauStatus;
   let action: TrajectoryMetaAction;
@@ -519,6 +610,7 @@ export function evaluateTrajectoryPlateau(
       authoritative_unknowns: authUnknowns,
       productive_steps: productiveGains.length,
       consecutive_non_advancing_steps: consecutiveNonAdvancing,
+      effective_stall_steps: effectiveStallCount,
       min_stall_steps: minStallSteps,
     },
     calibration: {

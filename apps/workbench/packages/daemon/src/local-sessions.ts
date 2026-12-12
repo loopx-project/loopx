@@ -1,7 +1,14 @@
 import { stat } from 'node:fs/promises';
 import type { AgentAdapter, AgentSessionSummary } from './adapters/types.js';
 import { isWithinWorkdirs, tooWide } from './workdirs.js';
-import type { SessionEnricher, SessionLoopx } from './session-enrich.js';
+import {
+  isInternalManagerSession,
+  isManagedManagerWorkspace,
+  setInternalManagerSession,
+  type SessionEnricher,
+  type SessionLoopx,
+} from './session-enrich.js';
+import { sanitizeSessionTitle } from './session-title.js';
 
 /** A conversation an agent on this machine already has, that is not a thread here yet. */
 export interface ExternalSession {
@@ -150,6 +157,7 @@ export class LocalSessions {
     const workdirs = this.deps.workdirs();
     const hidden = this.deps.hidden?.() ?? [];
     const listable = new Map<string, boolean>();
+    const managerWorkspaces = new Map<string, boolean>();
     const ok = async (cwd: string): Promise<boolean> => {
       let listed = listable.get(cwd);
       if (listed === undefined) {
@@ -159,6 +167,14 @@ export class LocalSessions {
         listable.set(cwd, listed);
       }
       return listed;
+    };
+    const isManagerDir = async (cwd: string): Promise<boolean> => {
+      let matched = managerWorkspaces.get(cwd);
+      if (matched === undefined) {
+        matched = await isManagedManagerWorkspace(cwd);
+        managerWorkspaces.set(cwd, matched);
+      }
+      return matched;
     };
 
     // One representative per store: instances of one adapter that share the store's env list the
@@ -184,12 +200,28 @@ export class LocalSessions {
         try {
           sessions = [];
           for (const s of await list()) {
-            if (!isProbeSession(s.title) && (await ok(s.cwd))) sessions.push({ agent: id, sessionId: s.id, cwd: s.cwd, title: s.title, updatedAt: s.updatedAt });
+            if (!isProbeSession(s.title) && (await ok(s.cwd))) {
+              const entry: ExternalSession = {
+                agent: id,
+                sessionId: s.id,
+                cwd: s.cwd,
+                title: sanitizeSessionTitle(s.title),
+                updatedAt: s.updatedAt,
+              };
+              if (await isManagerDir(s.cwd)) setInternalManagerSession(entry, true);
+              sessions.push(entry);
+            }
           }
           sessions.sort((a, b) => (b.updatedAt ?? '').localeCompare(a.updatedAt ?? ''));
           sessions.length = Math.min(sessions.length, MAX_PER_AGENT);
           const adapter = this.deps.adapters.get(id);
           if (this.deps.enricher && adapter) await this.deps.enricher.enrich(id, adapter, sessions).catch(() => undefined);
+          for (const session of sessions) {
+            session.title = sanitizeSessionTitle(session.title, {
+              goalTitle: session.loopx?.goalTitle,
+              goalId: session.loopx?.goalId,
+            });
+          }
         } catch {
           continue; // this agent cannot answer right now; its last list stands
         }
@@ -237,7 +269,7 @@ export class LocalSessions {
     for (const { at, sessions } of this.cache.values()) {
       if (scannedAt === null || at > Date.parse(scannedAt)) scannedAt = new Date(at).toISOString();
       for (const session of sessions) {
-        if (owners.has(session.sessionId) || coreManaged?.has(session.sessionId)) continue;
+        if (owners.has(session.sessionId) || coreManaged?.has(session.sessionId) || isInternalManagerSession(session)) continue;
         if (listAll || session.loopx) all.push(session);
       }
     }

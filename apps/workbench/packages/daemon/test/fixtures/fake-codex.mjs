@@ -709,6 +709,13 @@ rl.on('line', (line) => {
       }), Number(process.env.FAKE_CODEX_TURN_DELAY ?? 15));
       return;
     }
+    case 'turn/steer': {
+      if (!activeTurn || msg.params.expectedTurnId !== activeTurn || msg.params.input?.[0]?.type !== 'text') {
+        return out({ jsonrpc: '2.0', id: msg.id, error: { code: -32602, message: 'wrong active turn' } });
+      }
+      out({ jsonrpc: '2.0', id: msg.id, result: { turnId: activeTurn } });
+      return notify('item/agentMessage/delta', { turnId: activeTurn, itemId: 'guided', delta: msg.params.input[0].text });
+    }
     case 'turn/interrupt':
       if (activeTurn) {
         const turnId = activeTurn;

@@ -12,11 +12,6 @@ from itertools import accumulate
 from pathlib import Path
 from typing import Any
 
-from loopx.control_plane.domain_pack_manifest import (
-    qualify_domain_pack_execution,
-    validate_domain_pack_manifest,
-)
-
 SCRIPT = Path(__file__).resolve()
 ROOT = SCRIPT.parents[2]
 
@@ -94,6 +89,11 @@ def run_json(command: list[str], data: Any) -> Any:
 
 
 def evaluate(pack: Pack) -> dict[str, Any]:
+    from loopx.control_plane.domain_pack_manifest import (
+        qualify_domain_pack_execution,
+        validate_domain_pack_manifest,
+    )
+
     manifest = pack.manifest()
     assert validate_domain_pack_manifest(manifest)["ok"]
     tree = run_json(
@@ -104,7 +104,7 @@ def evaluate(pack: Pack) -> dict[str, Any]:
     assert tree["brokenReference"], tree
     counterexamples = []
     for inputs, expected in pack.cases:
-        command = [sys.executable, str(SCRIPT), "--operator", pack.name]
+        command = [sys.executable, "-I", "-S", str(SCRIPT), "--operator", pack.name]
         assert run_json(command, inputs) == expected
         defective = run_json([*command, "--defect"], inputs)
         assert defective != expected

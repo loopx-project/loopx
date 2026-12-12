@@ -84,6 +84,8 @@ def _run_bash(
             cwd=str(work_dir),
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=cmd_timeout,
             check=False,
         )
@@ -154,7 +156,7 @@ def _run_edit(work_dir: Path, tool_input: Mapping[str, Any], *, read_only: bool)
         return "non-empty old_string and string new_string are required", True
     try:
         current = target.read_text(encoding="utf-8")
-    except OSError as exc:
+    except (OSError, UnicodeDecodeError) as exc:
         return f"failed to read file for edit: {exc}", True
     count = current.count(old_str)
     if count == 0:
@@ -207,7 +209,15 @@ def _run_grep(work_dir: Path, tool_input: Mapping[str, Any]) -> tuple[str, bool]
         if isinstance(glob_filter, str) and glob_filter.strip():
             argv.extend(["--glob", glob_filter.strip()])
         try:
-            proc = subprocess.run(argv, capture_output=True, text=True, timeout=30, check=False)
+            proc = subprocess.run(
+                argv,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=30,
+                check=False,
+            )
         except (OSError, subprocess.TimeoutExpired) as exc:
             return f"grep failed: {exc}", True
         if proc.returncode in (0, 1):

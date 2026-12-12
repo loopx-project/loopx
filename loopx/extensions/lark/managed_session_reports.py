@@ -48,7 +48,10 @@ def resolve_managed_session_report_lark_target(
             state_file=default_extension_state_file(str(runtime_root)),
             required_permissions=(LARK_INBOX_READ_PERMISSION, LARK_REPLY_PERMISSION),
         )
-        if activation.get("active") is not True:
+        if not (
+            activation.get("enabled") is True
+            and activation.get("doctor_verified") is True
+        ):
             return None
         route_config = resolve_routed_lark_inbox_route(
             project=project,

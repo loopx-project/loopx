@@ -119,6 +119,8 @@ export interface AgentSession {
   /** Returns true if the change applied to the live session; false means the session must restart. */
   setEffort?(effort: EffortLevel): Promise<boolean>;
   prompt(input: TurnInput, hooks: TurnHooks): Promise<TurnResult>;
+  /** Submit plain guidance to the live turn. Undefined means nothing was sent. */
+  steer?(text: string): Promise<void> | undefined;
   /** Native controls that can run without queueing behind the current goal. */
   controlGoal?(action: GoalControl): Promise<string>;
   /** The native goal right now, for the goal card. Null when there is none. */
@@ -382,6 +384,8 @@ export interface AgentAdapter {
    *  any preparation inside prompt). Otherwise the manager emits it just before calling prompt. */
   readonly reportsPromptSent?: boolean;
   readonly capabilities: {
+    /** Priority text can be submitted directly to an active turn. */
+    steering?: boolean;
     oarSessionStatus?: boolean;
     /** The adapter can inspect existing generated memory; this does not imply generation is enabled. */
     memory?: boolean;
@@ -483,13 +487,17 @@ export interface AgentAdapter {
   sessionLocation?(agentSessionId: string | null, cwd: string): Promise<{
     configDir: string;
     sessionPath: string | null;
+    /** Which front end owns the store where this session lives (`app` vs `cli`), when known. */
+    origin?: 'app' | 'cli' | null;
     /** Account-scoped command, to run in the thread's working directory. */
     resumeCommand?: string;
     /** Alternate host session ids this adapter registers in Core bindings (e.g. path-digested keys). */
     coreSessionIds?: string[];
     /** Durable host-bridge Goal clue discovered alongside the session file. */
-    loopxGoalHint?: { goalId: string; kind: 'bootstrap' | 'activation' } | null;
+    loopxGoalHint?: { goalId: string; kind: 'bootstrap' | 'activation'; agentId?: string } | null;
   }>;
+  /** True when a companion desktop app is installed on this host even if the CLI binary is absent. */
+  externalAppAvailable?(): Promise<boolean>;
   /**
    * Copies a session file of another instance of the same agent (another account) into this
    * instance's own store, under a new id, and returns that id. The copy resumes here with the whole

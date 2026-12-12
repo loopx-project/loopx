@@ -914,3 +914,44 @@ def test_preflight_interrupt_honors_sub_100ms_remaining_budget_after_slow_histor
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_self_hosted_tools_handle_non_utf8_bytes_without_crashing_turn(tmp_path: Path) -> None:
+    """Truncated multi-byte UTF-8 in bash/grep and non-UTF-8 files in edit must never raise UnicodeDecodeError."""
+    executor = build_workspace_self_hosted_tool_executor(work_dir=tmp_path, read_only=False)
+
+    # 1. bash emitting raw invalid UTF-8 bytes (e.g. head -c splitting a 3-byte CJK char)
+    bash_out, bash_err = executor(
+        {
+            "name": "bash",
+            "input": {"command": r"printf 'prefix-\xe4\xb8-suffix'"},
+        },
+        10.0,
+    )
+    assert bash_err is False
+    assert "prefix-" in bash_out
+    assert "\ufffd" in bash_out
+    assert "-suffix" in bash_out
+
+    # 2. edit on a binary / non-UTF-8 file returns a typed tool error instead of raising
+    bad_file = tmp_path / "binary.dat"
+    bad_file.write_bytes(b"hello\xff\xfe\x80world")
+    edit_out, edit_err = executor(
+        {
+            "name": "edit",
+            "input": {"file_path": "binary.dat", "old_string": "hello", "new_string": "hi"},
+        },
+        10.0,
+    )
+    assert edit_err is True
+    assert "failed to read file for edit" in edit_out
+
+    # 3. grep over a directory containing a file with invalid UTF-8 bytes does not raise
+    mixed_file = tmp_path / "mixed.txt"
+    mixed_file.write_bytes(b"needle-\xe4\xb8-end\n")
+    grep_out, grep_err = executor(
+        {"name": "grep", "input": {"pattern": "needle", "path": str(mixed_file)}},
+        10.0,
+    )
+    assert grep_err is False
+    assert "needle-" in grep_out

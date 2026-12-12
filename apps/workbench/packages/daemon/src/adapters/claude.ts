@@ -5,8 +5,8 @@ import { claudeLiveUsage } from './session-usage.js';
 import { readTraexModelStatus } from './traex.js';
 import { ferryModelKey, readFerryQueueObservations } from './ferry.js';
 import type { UsageSample } from '../telemetry.js';
-import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
-import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { existsSync, readFileSync } from 'node:fs';
+import { mkdir, readdir, readFile, stat, writeFile } from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
 import { homedir, tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
@@ -448,22 +448,22 @@ export class ClaudeAcpAdapter extends AcpAdapter {
   async discoverAccounts(home = process.env.HOME ?? homedir()): Promise<DiscoveredAccount[]> {
     let names: string[];
     try {
-      names = readdirSync(home);
+      names = await readdir(home);
     } catch {
       return []; // no home to look at: nothing to offer
     }
     // Same shape the PATH scan uses for CLIs, so `.claude.json` (a file, not a config directory)
     // or other clutter is left alone; only directories can hold a login.
-    const candidates = names
-      .filter((name) => /^\.claude(?=$|[0-9]|[-_.])/.test(name))
-      .map((name) => join(home, name))
-      .filter((dir) => {
-        try {
-          return statSync(dir).isDirectory();
-        } catch {
-          return false;
-        }
-      });
+    const candidates: string[] = [];
+    for (const name of names) {
+      if (!/^\.claude(?=$|[0-9]|[-_.])/.test(name)) continue;
+      const dir = join(home, name);
+      try {
+        if ((await stat(dir)).isDirectory()) candidates.push(dir);
+      } catch {
+        // Unreadable or removed between listing and stat.
+      }
+    }
     const found = await Promise.all(
       candidates.map(async (dir): Promise<DiscoveredAccount | null> => {
         const status = await claudeAuthStatus(dir, this.env);

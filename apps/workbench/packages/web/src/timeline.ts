@@ -362,7 +362,7 @@ export type Item =
    */
   | { kind: 'input'; key: string; turnId: string; inputId: string; title: string; inputKind?: string; plan?: string; questions: import('./api').UserQuestion[]; answer: import('./api').UserInputAnswer | { cancelled: true; ended: true } | null; auto?: boolean }
   | { kind: 'voice-recap'; key: string; turnId: null; sessionId: string; seconds: number; count: number }
-  | { kind: 'user'; voice?: boolean; background?: boolean; streaming?: boolean; optimistic?: boolean; handoverCollapsed?: boolean; workMode?: string; key: string; turnId: string; text: string; images: ImageRef[]; videos?: VideoRef[]; fromTerminal?: boolean; scheduled?: boolean; coordination?: CoordinationNote; channel?: TurnChannel; childTaskReport?: ChildTaskReport; at?: string }
+  | { kind: 'user'; steered?: boolean; voice?: boolean; background?: boolean; streaming?: boolean; optimistic?: boolean; handoverCollapsed?: boolean; workMode?: string; key: string; turnId: string; text: string; images: ImageRef[]; videos?: VideoRef[]; fromTerminal?: boolean; scheduled?: boolean; coordination?: CoordinationNote; channel?: TurnChannel; childTaskReport?: ChildTaskReport; at?: string }
   /** The turn's answer: the text after everything the agent did. */
   | { kind: 'assistant'; key: string; turnId: string; text: string; done: boolean }
   /**
@@ -753,6 +753,15 @@ export function buildTimeline(events: StoredEvent[], speech: readonly VoiceTrans
     }
 
     switch (ev.type) {
+      case 'turn.steered': {
+        if (open.turn === turn) {
+          if (open.answer) open.answer.done = true;
+          open.answer = null;
+          open.work = null;
+        }
+        items.push({ kind: 'user', key, turnId: turn, text: String(ev.data.text ?? ''), images: [], at: ev.ts, steered: true });
+        break;
+      }
       case 'turn.started': {
         // A turn the agent started itself begins with its own output, so there is nothing to wait for.
         waiting = ev.data.imported || ev.data.fromTerminal || ev.data.source === 'background' ? null : {

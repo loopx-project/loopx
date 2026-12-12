@@ -65,7 +65,7 @@ def source_goal(request, tmp_path, monkeypatch, capsys):
     rows = [{**row, "goal_ref": ref} for row in _stall_runs(goal_id=goal["id"])]
     runs.write_text("".join(json.dumps(row) + "\n" for row in rows))
     obligations = _open_replan_obligation_inventory(goal_id=goal["id"], registered_agents=["agent-a", "agent-b"],
-        status_item=_derive_open_replan_obligation_inventory(runtime_root=runtime, goal_id=goal["id"], goal=goal, state_text="", goal_ref=ref))
+        status_item=_derive_open_replan_obligation_inventory(runtime_root=runtime, goal_id=goal["id"], goal=goal, state_text="", goal_ref=ref, registry_path=registry))
     assert obligations
     return {"registry": registry, "runtime": runtime, "state": state, "ref": ref, "obligation": obligations[0]["obligation_id"], "runs": runs}
 
@@ -212,7 +212,7 @@ def test_claimed_successor_is_consumed_by_existing_replan_owner(source_goal, tmp
     goal = load_project_registry(f["registry"])["goals"][0]
     derived = _derive_open_replan_obligation_inventory(
         runtime_root=f["runtime"], goal_id=f["ref"]["goal_id"],
-        goal=goal, state_text="", goal_ref=f["ref"],
+        goal=goal, state_text="", goal_ref=f["ref"], registry_path=f["registry"],
     )
     inventory = _open_replan_obligation_inventory(
         goal_id=f["ref"]["goal_id"], registered_agents=["agent-a", "agent-b"], status_item=derived,
@@ -271,12 +271,25 @@ def test_periodic_successor_readback_enforces_unconditional_stride(source_goal, 
         row["progress_observation"].update(result_class="advanced",
             surface_id=f"coverage-{index}", hypothesis_id=f"hypothesis-{index}")
     f["runs"].write_text("".join(json.dumps(row) + "\n" for row in rows))
+    # Configure completed-Todo cadence on the source Goal so this retained
+    # run-ledger fixture exercises legacy durable run-count periodic derivation
+    # without synthetic Turn settlement receipts.
+    from loopx.control_plane.projects.registry_codec import source_session_registry_transaction
+
+    with source_session_registry_transaction(
+        f["registry"], operation="test-completed-todo-cadence"
+    ) as tx:
+        registry_payload = tx.payload_copy()
+        registry_payload["goals"][0].setdefault("execution_profile", {})[
+            "replan_after_completed_todos"
+        ] = 5
+        tx.commit(registry_payload)
     goal = load_project_registry(f["registry"])["goals"][0]
     assert "stride_strategy" not in goal.get("execution_profile", {})
     effective = resolve_todo_replan_cadence_goal(goal, f["runtime"])
     assert "stride_strategy" not in effective.get("execution_profile", {})
     derived = _derive_open_replan_obligation_inventory(runtime_root=f["runtime"], goal_id=f["ref"]["goal_id"],
-        goal=goal, state_text="", goal_ref=f["ref"])
+        goal=goal, state_text="", goal_ref=f["ref"], registry_path=f["registry"])
     candidates = list(derived.get("autonomous_replan_obligations_by_agent", {}).values())
     assert candidates and all(any(trigger["kind"] == "periodic_review_due" for trigger in item["triggers"])
         for item in candidates)

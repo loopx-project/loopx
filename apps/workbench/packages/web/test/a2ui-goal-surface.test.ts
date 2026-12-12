@@ -1,0 +1,1104 @@
+import { test, type TestContext } from 'node:test';
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import * as React from 'react';
+import { act, create, type ReactTestRenderer, type ReactTestRendererJSON, type ReactTestRendererNode } from 'react-test-renderer';
+import { Api, ApiError } from '../src/api';
+import type { ReactTestInstance } from 'react-test-renderer';
+import {
+  A2UI_CATALOG_ID, A2UI_VERSION, CATALOG_SPEC, GOAL_SURFACE_MODE_KEY, GOAL_SURFACE_STAGES, MAX_SURFACE_COMPONENTS,
+  bind, catalogDescription, catalogRoleLabel, describeSurfaceIssue, historyTailState, measuredSamples, metricReadingState,
+  nextGoalSurfaceStage, parseStitchLoop, parseStitchLoops, readGoalSurfaceAction, readGoalSurfaceDocument, readGoalSurfaceMode, resolveBinding,
+  resolveJsonPointer, stageFromCycleStage, synthesizeLocalGoalSurface, validateA2UISurface, validateGoalSurfaceDataModel, writeGoalSurfaceMode,
+  type A2UIComponent, type A2UIIssueCode, type A2UISurfaceSpec, type A2UIValidationIssue, type GoalSurfaceDocument,
+  type GoalSurfaceLoopState, type GoalSurfaceMetric, type GoalSurfaceStage, type StitchLoop,
+} from '../src/a2ui/goal-surface';
+import GoalSurfaceRenderer, { GoalSurfaceCanvas } from '../src/components/GoalSurfaceRenderer';
+import { GoalSurfaceInspector, type GoalSurfaceInspectorScope } from '../src/components/GoalSurfaceInspector';
+import { SurfaceNode, type SurfaceContext } from '../src/components/GoalSurfaceCatalog';
+import { GoalDetails } from '../src/components/GoalDetails';
+import { DemoApi, DemoError } from '../src/demo/DemoApi';
+import { demoData } from '../src/demo/data';
+import { setLocale, t } from '../src/i18n';
+import type { LoopxGoalDetail } from '../src/loopx/goal-detail';
+import type { LoopxGoal } from '../src/loopx/status';
+
+(globalThis as unknown as { React: typeof React }).React = React;
+const tick = () => new Promise<void>(resolve => setImmediate(resolve));
+
+const spec = (components: A2UIComponent[], rootId = 'root'): A2UISurfaceSpec => ({
+  version: A2UI_VERSION, surfaceId: 'test-surface', catalogId: A2UI_CATALOG_ID, rootId, components,
+});
+const codes = (surface: unknown) => validateA2UISurface(surface).map(issue => issue.code);
+const valid = (): A2UISurfaceSpec => spec([
+  { id: 'root', type: 'Stack', children: ['banner', 'grid', 'actions'] },
+  { id: 'banner', type: 'StatusBanner', tone: 'info', title: bind('/goal/title') },
+  { id: 'grid', type: 'Grid', columns: 2, children: ['metric'] },
+  { id: 'metric', type: 'MetricCard', label: 'Conversion', value: bind('/metric/current') },
+  { id: 'actions', type: 'ActionBar', actions: [{ actionId: 'advance_stage', style: 'primary' }] },
+]);
+const issue = (code: A2UIIssueCode, detail?: string): A2UIValidationIssue => ({ code, path: `/components/0/${code}`, detail });
+
+test('the validator accepts a well-formed tree and refuses everything outside the catalog', () => {
+  assert.deepEqual(validateA2UISurface(valid()), []);
+  const refuses = (surface: unknown, code: A2UIIssueCode) =>
+    assert.ok(codes(surface).includes(code), `${code} should be refused, got ${codes(surface).join(', ') || 'nothing'}`);
+  // A component type the catalog does not have is refused before anything can be drawn.
+  refuses(spec([{ id: 'root', type: 'Stack', children: ['frame'] }, { id: 'frame', type: 'Iframe', src: 'https://example.com' } as unknown as A2UIComponent]), 'unknown_type');
+  refuses(spec([{ id: 'root', type: 'Stack', children: ['root'] }]), 'cycle');
+  refuses(spec([{ id: 'a', type: 'Stack', children: ['b'] }, { id: 'b', type: 'Section', children: ['a'] }], 'a'), 'cycle');
+  // The cycle is named even when nothing reaches it from the root.
+  refuses(spec([{ id: 'root', type: 'Stack' }, { id: 'a', type: 'Stack', children: ['b'] }, { id: 'b', type: 'Stack', children: ['a'] }]), 'cycle');
+  const { rootId: _rootId, ...withoutRoot } = valid();
+  refuses(withoutRoot, 'root_missing');
+  refuses({ ...valid(), rootId: '' }, 'root_missing');
+  refuses({ ...valid(), rootId: 'nowhere' }, 'root_unknown');
+  refuses(spec([{ id: 'root', type: 'ActionBar', actions: [{ actionId: 'merge_pr' as never }] }]), 'action_not_allowed');
+  // The action is read from a literal: data cannot choose it either.
+  refuses(spec([{ id: 'root', type: 'ActionBar', actions: [{ actionId: bind('/goal/action') as never }] }]), 'action_not_allowed');
+  assert.deepEqual(validateA2UISurface(spec([{ id: 'root', type: 'Stack', children: ['a', 'b'] }, { id: 'a', type: 'Stack', children: ['b'] }, { id: 'b', type: 'MetricCard' }])), [], 'a shared child is a legal DAG');
+  refuses(spec([{ id: 'root', type: 'Stack' }, { id: 'root', type: 'MetricCard' }]), 'duplicate_id');
+  refuses(spec([{ id: 'root', type: 'Stack', children: ['ghost'] }]), 'child_dangling');
+  refuses({ ...valid(), version: 'a2ui/0.8' }, 'version_unsupported');
+  refuses({ ...valid(), catalogId: 'someone-elses-catalog' }, 'catalog_unsupported');
+  refuses(spec([{ id: 'root', type: 'Stack', children: [3 as unknown as string] }]), 'field_shape');
+  refuses(spec([{ id: 'root', type: 'Grid', columns: 0 as unknown as 2 }]), 'field_shape');
+  refuses(spec([{ id: 'root', type: 'Grid', columns: 4 as unknown as 2 }]), 'field_shape');
+  // What the daemon's own layouts write: a grid of one, and its two button styles.
+  assert.deepEqual(validateA2UISurface(spec([{ id: 'root', type: 'Grid', columns: 1, children: ['a'] }, { id: 'a', type: 'ActionBar', actions: [{ label: 'Run probe', actionId: 'run_probe', style: 'secondary' }, { label: 'On', actionId: 'advance_stage', style: 'positive' }] }])), []);
+  refuses(spec([{ id: '', type: 'Stack' }]), 'component_shape');
+  refuses(spec(['Stack' as unknown as A2UIComponent]), 'component_shape');
+  refuses(spec(Array.from({ length: MAX_SURFACE_COMPONENTS + 1 }, (_, index) => ({ id: `c${index}`, type: 'Stack' }) as A2UIComponent)), 'too_many_components');
+  for (const shape of [null, 'a string', 7, [], undefined]) refuses(shape, 'not_object');
+  refuses({}, 'components_missing');
+  refuses({ components: 'none' }, 'components_missing');
+});
+
+test('a pointer never reaches a prototype, and reads only what the document itself owns', () => {
+  const data = { metric: { current: 4.16, label: 'Conversion' }, list: [1, 2], 'a/b': { '~': 'escaped' } };
+  assert.equal(resolveJsonPointer(data, '/metric/current'), 4.16);
+  assert.equal(resolveJsonPointer(data, '/list/1'), 2);
+  assert.equal(resolveJsonPointer(data, '/a~1b/~0'), 'escaped');
+  for (const pointer of ['/__proto__', '/__proto__/polluted', '/constructor', '/constructor/prototype/polluted', '/metric/constructor', 'metric', 'metric/current', '/list/-', '/missing']) {
+    assert.equal(resolveJsonPointer(data, pointer), undefined, pointer);
+  }
+  assert.equal(resolveJsonPointer(data, ''), data, 'the empty pointer addresses the document root');
+  for (const pointer of ['/a~2b', '/a~', '/list/length', '/list/01', '/list/+1', '/list/1.0']) {
+    assert.equal(resolveJsonPointer(data, pointer), undefined, pointer);
+  }
+  const longKey = 'a'.repeat(600);
+  assert.equal(resolveJsonPointer({ [longKey]: 0 }, `/${longKey}`), 0, 'RFC6901 has no separate pointer length limit');
+  assert.ok(codes(spec([{ id: 'root', type: 'MetricCard', value: { $bind: '/metric/current', extra: true } as never }])).includes('binding_unsafe'));
+  for (const pointer of ['/a~2b', '/a~']) assert.ok(codes(spec([{ id: 'root', type: 'StatusBanner', title: bind(pointer) }])).includes('binding_unsafe'));
+  assert.deepEqual(validateA2UISurface(spec([{ id: 'root', type: 'StatusBanner', title: bind('') }])), []);
+  assert.equal(({} as { polluted?: unknown }).polluted, undefined);
+  assert.equal(resolveBinding(3, data), 3);
+  assert.equal(resolveBinding('words', data), 'words');
+  assert.equal(resolveBinding(bind('/metric/current'), data), 4.16);
+  assert.equal(resolveBinding(bind('/__proto__/polluted'), data), undefined);
+  assert.equal(resolveBinding(undefined, data), undefined);
+  // A stored layout that binds an unsafe pointer is refused outright, and says which one.
+  const unsafe = spec([{ id: 'root', type: 'MetricCard', value: { $bind: '/constructor/prototype/polluted' } }]);
+  assert.deepEqual(validateA2UISurface(unsafe), [{ code: 'binding_unsafe', path: '/components/0/value', detail: '/constructor/prototype/polluted' }]);
+  for (const pointer of ['/__proto__', '/a/__proto__/b', '/a/b/constructor']) {
+    assert.ok(codes(spec([{ id: 'root', type: 'StatusBanner', title: { $bind: pointer } }])).includes('binding_unsafe'), pointer);
+  }
+});
+
+const canvas = ({ fallback = null, ...props }: Omit<Parameters<typeof GoalSurfaceCanvas>[0], 'fallback'> & { fallback?: React.ReactNode }) => React.createElement(GoalSurfaceCanvas, { ...props, fallback });
+const details = (props: React.ComponentProps<typeof GoalDetails>) => React.createElement(GoalDetails, props);
+/** Renders inside `act`, and unmounts everything rendered once the test is over. */
+const renderers: ReactTestRenderer[] = [];
+const render = async (element: React.ReactElement): Promise<ReactTestRenderer> => {
+  let renderer!: ReactTestRenderer;
+  await act(async () => { renderer = create(element); });
+  renderers.push(renderer);
+  return renderer;
+};
+const unmountAll = async () => { for (const renderer of renderers.splice(0)) await act(async () => renderer.unmount()); };
+type Rendered = ReactTestRendererJSON | ReactTestRendererNode | readonly ReactTestRendererNode[] | null;
+/** Everything a rendered tree says, as one string. */
+const words = (node: Rendered): string => {
+  if (typeof node === 'string') return node;
+  if (Array.isArray(node)) return node.map((item: Rendered) => words(item)).join('');
+  return node && 'children' in node ? (node.children ?? []).map((item: Rendered) => words(item)).join('') : '';
+};
+const context = (data: unknown, run: SurfaceContext['run'] = () => {}): SurfaceContext =>
+  ({ data: data as SurfaceContext['data'], writable: true, busy: false, busyAction: null, run });
+const metric = (fields: Partial<GoalSurfaceMetric> = {}): GoalSurfaceMetric => ({
+  label: 'Image error rate', current: 0.21, unit: '%', target: 0.2, direction: 'lower_is_better', delta: '-0.03pp',
+  freshness: 'fresh', history: [0.31, 0.27, 0.24, 0.21], ...fields,
+});
+const dataModel = (reading: Partial<GoalSurfaceMetric>) => ({ goal: { id: 'g', title: 'Keep the error rate low' }, metric: metric(reading) });
+/** Bypass the product gate only to exercise the catalog's last-resort numeric defenses. */
+const directMetric = (data: unknown) => {
+  const surface = metricSurface();
+  return React.createElement(SurfaceNode, { id: surface.rootId, components: new Map(surface.components.map(component => [component.id, component])), ctx: context(data) });
+};
+const metricSurface = () => spec([{
+  id: 'm', type: 'MetricCard', label: bind('/metric/label'), value: bind('/metric/current'), unit: bind('/metric/unit'), target: bind('/metric/target'),
+  direction: bind('/metric/direction'), freshness: bind('/metric/freshness'), sparkline: bind('/metric/history'), note: bind('/metric/reason'),
+}], 'm');
+
+test('a metric with no reading says so, and is never drawn as a zero', async () => {
+  const outages: Array<Partial<GoalSurfaceMetric>> = [
+    { current: null, freshness: 'unavailable' },
+    // A zero from a source that is down is not a reading either.
+    { current: 0, freshness: 'unavailable' },
+    { current: undefined, freshness: 'fresh' },
+    { current: Number.NaN, freshness: 'fresh' },
+    { current: Infinity, freshness: 'fresh' },
+    { current: -Infinity, freshness: 'fresh' },
+  ];
+  for (const outage of outages) {
+    const data = dataModel({ ...outage, history: [0.31, 0.27, null, null], reason: 'The probe could not reach its source.' });
+    const validJson = outage.current === null || (typeof outage.current === 'number' && Number.isFinite(outage.current));
+    if (!validJson) {
+      assert.ok(validateGoalSurfaceDataModel(data).length > 0);
+      const rejected = await render(canvas({ surface: metricSurface(), ctx: context(data), fallback: React.createElement('p', { className: 'bad-data' }, 'rejected') }));
+      assert.equal(rejected.root.findAll(child => child.props.className === 'bad-data').length, 1);
+      assert.equal(rejected.root.findAll(child => child.props.className === 'gs-canvas').length, 0);
+    }
+    const renderer = await render(validJson ? canvas({ surface: metricSurface(), ctx: context(data) }) : directMetric(data));
+    const json = JSON.stringify(renderer.toJSON());
+    const text = words(renderer.toJSON());
+    assert.match(json, /"data-state":"unavailable"/, JSON.stringify(outage));
+    assert.equal(renderer.root.findAll(child => child.props.className === 'gs-metric-num').length, 0, `a value is drawn for ${JSON.stringify(outage)}`);
+    assert.equal(renderer.root.findAll(child => typeof child.props.className === 'string' && child.props.className.includes('gs-metric-none')).length, 1);
+    assert.match(text, /—/);
+    assert.match(text, new RegExp(t('a2ui.metric.unavailable')));
+    assert.match(text, new RegExp(t('a2ui.metric.lastReading')));
+    assert.match(text, /0\.27 %/, 'what was measured before is kept, and named as the last valid reading');
+    assert.match(text, /could not reach its source/);
+    assert.doesNotMatch(text, /-0\.03pp/, 'a change is not claimed against a reading that does not exist');
+    assert.doesNotMatch(text, /targetMet|targetMissed|达标/, 'a target is not judged against a reading that does not exist');
+    const withDelta = spec([{ id: 'm', type: 'MetricCard', label: bind('/metric/label'), value: bind('/metric/current'), delta: bind('/metric/delta'), note: bind('/metric/reason') }], 'm');
+    const explained = await render(canvas({ surface: withDelta, ctx: context(dataModel({ current: null, freshness: 'unavailable', delta: '-99%', reason: 'No telemetry connected', history: [] })), fallback: null }));
+    assert.match(words(explained.toJSON()), /No telemetry connected/, 'a reason is displayed through its own field');
+    assert.doesNotMatch(words(explained.toJSON()), /-99%/, 'an old gain cannot survive a missing reading');
+  }
+  // A real zero is a reading, and is drawn.
+  const zero = await render(canvas({ surface: metricSurface(), ctx: context(dataModel({ current: 0 })) }));
+  assert.equal(zero.root.findAll(child => child.props.className === 'gs-metric-num').length, 1);
+  assert.equal(zero.root.findAll(child => child.props.className === 'gs-metric-num')[0].children.join(''), '0');
+  assert.doesNotMatch(JSON.stringify(zero.toJSON()), /unavailable|stale/);
+  assert.match(words(zero.toJSON()), new RegExp(t('a2ui.metric.targetMet')));
+  // A stale zero is a reading too, marked as stale.
+  const stale = await render(canvas({ surface: metricSurface(), ctx: context(dataModel({ current: 0, freshness: 'stale' })) }));
+  assert.match(JSON.stringify(stale.toJSON()), /"data-state":"stale"/);
+  assert.equal(stale.root.findAll(child => child.props.className === 'gs-metric-num')[0].children.join(''), '0');
+  assert.match(words(stale.toJSON()), new RegExp(t('a2ui.metric.stale')));
+  // Without a direction a target is shown but not judged.
+  const { direction: _direction, ...withoutDirection } = metric({ current: 3 });
+  const unjudged = await render(canvas({ surface: metricSurface(), ctx: context({ goal: { id: 'g', title: '' }, metric: withoutDirection }) }));
+  assert.match(words(unjudged.toJSON()), new RegExp(t('a2ui.metric.target', '0.2 %')));
+  assert.doesNotMatch(words(unjudged.toJSON()), /targetMet|targetMissed|达标/);
+  const missed = await render(canvas({ surface: metricSurface(), ctx: context(dataModel({ current: 0.31 })) }));
+  assert.match(words(missed.toJSON()), new RegExp(t('a2ui.metric.targetMissed')));
+  // Nothing measured at all, and nothing before it either.
+  const blank = await render(canvas({ surface: metricSurface(), ctx: context(dataModel({ current: null, freshness: 'unavailable', history: [] })) }));
+  assert.match(words(blank.toJSON()), new RegExp(`${t('a2ui.metric.lastReading')}: ${t('a2ui.metric.noReading')}`));
+  await unmountAll();
+});
+
+test('a trend keeps its gaps: a missing sample is neither a point nor a zero', async () => {
+  const surface = spec([{
+    id: 't', type: 'TrendChart', title: 'Error rate', points: bind('/metric/history'), target: bind('/metric/target'), unit: bind('/metric/unit'),
+    direction: bind('/metric/direction'), freshness: bind('/metric/freshness'), note: bind('/metric/reason'),
+  }], 't');
+  const line = (renderer: ReactTestRenderer) => renderer.root.findAll(child => child.type === 'path' && child.props.className === 'gs-chart-line')[0].props.d as string;
+  const points = (path: string) => [...path.matchAll(/[ML]/g)].length;
+
+  // An outage at the end: the line stops at the last measured sample.
+  const outage = await render(canvas({ surface: surface, ctx: context(dataModel({ current: null, freshness: 'unavailable', history: [0.31, 0.27, 0.24, 0.21, null, null], reason: 'Two windows missing.' })), fallback: null }));
+  const outagePath = line(outage);
+  assert.equal(points(outagePath), 4);
+  assert.equal(outage.root.findAll(child => child.type === 'circle' && child.props.className === 'gs-chart-dot').length, 1);
+  assert.equal(outage.root.findAll(child => child.type === 'tr').length, 5, 'the table twin has a header and only the measured samples');
+  assert.match(words(outage.toJSON()), new RegExp(t('a2ui.trend.outage')));
+  assert.match(words(outage.toJSON()), /Two windows missing\./);
+  assert.doesNotMatch(outagePath, /NaN/);
+  // A gap in the middle is a break in the line, not a bridge.
+  const gapped = await render(canvas({ surface: surface, ctx: context(dataModel({ history: [0.31, null, 0.24, 0.21] })), fallback: null }));
+  const gappedPath = line(gapped);
+  assert.equal(points(gappedPath), 3);
+  assert.equal((gappedPath.match(/M/g) ?? []).length, 2);
+  assert.match(words(gapped.toJSON()), new RegExp(t('a2ui.trend.outage')), 'the chart says the series has a gap');
+  // Fewer than two samples: the chart says it cannot draw one.
+  const empty = await render(canvas({ surface: surface, ctx: context(dataModel({ history: [null, 0.21] })), fallback: null }));
+  assert.match(words(empty.toJSON()), new RegExp(t('a2ui.trend.empty')));
+  assert.equal(empty.root.findAll(child => child.props.className === 'gs-chart-line').length, 0);
+  // The daemon's own layouts bind no freshness and keep no gap: the chart still says the source is down,
+  // because a series read from a metric is only as fresh as that metric.
+  const unbound = spec([{ id: 't', type: 'TrendChart', points: bind('/metric/history') }], 't');
+  const daemonShaped = await render(canvas({
+    surface: unbound, ctx: context(dataModel({ current: null, freshness: 'unavailable', history: [0.31, 0.27, 0.24] })), fallback: null,
+  }));
+  assert.equal(points(line(daemonShaped)), 3, 'the readings there are stay');
+  assert.match(words(daemonShaped.toJSON()), new RegExp(t('a2ui.trend.outage')));
+  const fresh = await render(canvas({ surface: unbound, ctx: context(dataModel({})), fallback: null }));
+  assert.doesNotMatch(words(fresh.toJSON()), new RegExp(t('a2ui.trend.outage')));
+  const literal = await render(canvas({ surface: spec([{ id: 't', type: 'TrendChart', points: [1, 2, 3] }], 't'), ctx: context(dataModel({ current: null, freshness: 'unavailable' })), fallback: null }));
+  assert.doesNotMatch(words(literal.toJSON()), new RegExp(t('a2ui.trend.outage')), 'a series written in the layout belongs to no metric');
+  // The helpers say the same thing.
+  assert.deepEqual(measuredSamples([1, null, 3, Number.NaN]), [{ value: 1, index: 0 }, { value: 3, index: 2 }]);
+  assert.equal(historyTailState([0.31, null], 'fresh'), 'unavailable');
+  assert.equal(historyTailState([0.31, 0.27], 'fresh'), 'fresh');
+  assert.equal(historyTailState([0.31, 0.27], 'stale'), 'stale');
+  assert.equal(historyTailState([], 'fresh'), 'unavailable');
+  assert.equal(metricReadingState(null), 'unavailable');
+  assert.equal(metricReadingState({ current: 0, freshness: 'fresh' }), 'fresh');
+  assert.equal(metricReadingState({ current: 0.2, freshness: 'unavailable' }), 'unavailable');
+  await unmountAll();
+});
+
+const detail = (overrides: Partial<LoopxGoalDetail> = {}): LoopxGoalDetail => ({
+  goalId: 'g1', title: 'Recover checkout conversion', activationState: 'active', status: 'active_state_user_gate', waitingOn: 'user',
+  recommendedAction: 'Pick a direction.', hostTurns: null, channel: null,
+  monitors: [{ todoId: 'm1', title: 'Watch conversion', status: 'open', owner: null, cadence: '0 */6 * * *', nextDueAt: null, lastCheckedAt: null, watchOnly: true }],
+  userTodos: { items: [{ id: 'u1', text: 'Approve the split', status: 'open' }], total: 1, done: 0, open: 1, complete: true },
+  agentTodos: { items: [{ id: 'a1', text: 'Reproduce the bug', status: 'open' }, { id: 'a2', text: 'Collect evidence', status: 'done' }], total: 2, done: 1, open: 1, complete: true },
+  ...overrides,
+});
+const loop: GoalSurfaceLoopState = {
+  id: 'loop-1', template: 'custom', autonomyMode: 'propose', state: 'watching', cycleId: 'cycle-1', cycleStage: 'suggested',
+  metric: metric(), secondaryMetric: metric({ label: 'Bounce rate' }),
+  evidence: [{ source: 'probe:funnel', severity: 'high', title: 'Finding', detail: 'Detail' }],
+  solutions: [{ id: 's1', title: 'Fix it', summary: 'A fix', risk: 'low', scope: '1 file', tradeoffs: ['Slower to ship'] }],
+  pr: { branch: 'loop/fix', stats: '1 file, +10 / -2', testReport: 'All passed', lines: [{ t: 'add', s: '+ fix()' }] },
+  memory: [{ verdict: 'improved', text: 'Worked last time' }],
+};
+/** The component types a layout draws, in order. */
+const typesOf = (surface: A2UISurfaceSpec): string[] => {
+  const byId = new Map(surface.components.map(component => [component.id, component]));
+  const walk = (id: string): string[] => {
+    const component = byId.get(id);
+    if (!component) return [];
+    return [component.type, ...('children' in component ? component.children ?? [] : []).flatMap(walk)];
+  };
+  return walk(surface.rootId).filter(type => type !== 'Stack');
+};
+
+test('the default layout is a valid surface for every stage, built only from what the Goal says', () => {
+  const expected: Record<GoalSurfaceStage, string[]> = {
+    explore: ['StatusBanner', 'Grid', 'MetricCard', 'MetricCard', 'EvidenceList', 'Checklist', 'DataTable', 'ActionBar'],
+    decide: ['StatusBanner', 'SolutionCompare', 'Checklist', 'DataTable', 'ActionBar'],
+    review: ['StatusBanner', 'DiffPreview', 'Checklist', 'DataTable', 'ActionBar'],
+    watch: ['StatusBanner', 'Grid', 'MetricCard', 'MetricCard', 'TrendChart', 'MemoryList', 'Checklist', 'DataTable', 'ActionBar'],
+  };
+  for (const stage of GOAL_SURFACE_STAGES) {
+    const document = synthesizeLocalGoalSurface(detail(), stage, loop);
+    assert.deepEqual(validateA2UISurface(document.surface), [], stage);
+    assert.equal(document.stage, stage);
+    assert.equal(document.source, 'synthesized');
+    assert.equal(document.goalId, 'g1');
+    assert.deepEqual(typesOf(document.surface), expected[stage], stage);
+    assert.deepEqual(document.surface, synthesizeLocalGoalSurface(detail(), stage, loop).surface, `${stage}: the same status gives the same surface`);
+    assert.equal(new Set(document.surface.components.map(component => component.id)).size, document.surface.components.length);
+  }
+  // The actions each stage offers are the ones that make sense there, and all allowlisted.
+  const barOf = (surface: A2UISurfaceSpec) => (surface.components.find(component => component.type === 'ActionBar') as { actions: Array<{ actionId: string; payload?: Record<string, unknown> }> } | undefined)?.actions ?? [];
+  const actionsOf = (stage: GoalSurfaceStage) => barOf(synthesizeLocalGoalSurface(detail(), stage, loop).surface);
+  assert.deepEqual(actionsOf('explore').map(action => action.actionId), ['run_probe', 'advance_stage']);
+  assert.deepEqual(actionsOf('decide').map(action => action.actionId), ['dismiss_cycle', 'advance_stage']);
+  assert.deepEqual(actionsOf('review').map(action => action.actionId), ['start_build', 'advance_stage']);
+  assert.deepEqual(actionsOf('watch').map(action => action.actionId), ['refresh_reflect', 'pause_loop']);
+  assert.equal(actionsOf('decide')[0].payload?.cycleId, 'cycle-1');
+  const paused = synthesizeLocalGoalSurface(detail(), 'watch', { ...loop, state: 'paused' }).surface;
+  assert.deepEqual(barOf(paused).map(action => action.actionId), ['refresh_reflect', 'resume_loop'], 'a paused loop offers the way back');
+  // Viewing Watch cannot authorize or manufacture another cycle.
+  assert.equal(nextGoalSurfaceStage('watch'), 'watch');
+  assert.equal(nextGoalSurfaceStage('explore'), 'decide');
+  // Without a loop there is nothing measured and nothing to run: the layout shows only the Goal's own status.
+  for (const stage of GOAL_SURFACE_STAGES) {
+    const { surface, dataModel } = synthesizeLocalGoalSurface(detail(), stage);
+    assert.deepEqual(validateA2UISurface(surface), [], stage);
+    assert.ok(!typesOf(surface).some(type => ['MetricCard', 'TrendChart', 'ActionBar', 'EvidenceList', 'SolutionCompare', 'DiffPreview', 'MemoryList'].includes(type)), `${stage}: ${typesOf(surface).join(', ')}`);
+    assert.equal(dataModel.metric, null);
+    assert.equal(dataModel.checklist?.length, 3);
+  }
+  // A loop that produced no reading shows that it has none, never a zero.
+  const silent = synthesizeLocalGoalSurface(detail(), 'explore', { ...loop, metric: metric({ current: null, freshness: 'unavailable' }), secondaryMetric: null }).dataModel;
+  assert.equal(silent.metric?.current, null);
+  assert.equal(silent.metric?.freshness, 'unavailable');
+  // Open work comes first, done work last, each row with who owns it.
+  const checklist = synthesizeLocalGoalSurface(detail(), 'explore', loop).dataModel.checklist ?? [];
+  assert.deepEqual(checklist.map(row => [row.id, row.done]), [['u1', false], ['a1', false], ['a2', true]]);
+  assert.deepEqual([...new Set(checklist.map(row => row.owner))], [t('a2ui.synth.you'), t('a2ui.synth.agent')]);
+  assert.deepEqual(stageFromCycleStage('awaiting_direction'), 'decide');
+  assert.deepEqual(stageFromCycleStage('pr_open'), 'review');
+  assert.deepEqual(stageFromCycleStage('settled'), 'watch');
+  assert.deepEqual(stageFromCycleStage('dismissed'), 'watch');
+  assert.deepEqual(stageFromCycleStage('failed'), 'review');
+  assert.equal(stageFromCycleStage(null), 'explore');
+  assert.equal(stageFromCycleStage('settled', 'watching'), 'watch');
+  assert.equal(stageFromCycleStage(null, 'watching'), 'watch', 'a loop set to watching shows the watch surface');
+});
+
+test('every stage of the default layout draws, with live controls where the hub takes actions', async () => {
+  for (const stage of GOAL_SURFACE_STAGES) {
+    const { document } = readGoalSurfaceDocument(synthesizeLocalGoalSurface(detail(), stage, loop), 'g1', 'explore') as { document: GoalSurfaceDocument };
+    const runs: string[] = [];
+    const renderer = await render(canvas({ surface: document.surface, ctx: context(document.dataModel, (actionId, payload) => runs.push(`${actionId}:${JSON.stringify(payload)}`)), fallback: null }));
+    assert.equal(renderer.root.findAll(child => child.props.className === 'gs-canvas').length, 1, stage);
+    const buttons = renderer.root.findAll(child => child.type === 'button' && typeof child.props['data-action'] === 'string');
+    assert.ok(buttons.length > 0, `${stage}: something can be run`);
+    await act(async () => { buttons[0].props.onClick(); });
+    assert.equal(runs.length, 1);
+    assert.ok(runs[0].startsWith(buttons[0].props['data-action']), runs[0]);
+    // A checklist row is the allowlisted action, carrying the row's id.
+    const box = renderer.root.findAll(child => child.type === 'input' && child.props.type === 'checkbox')[0];
+    await act(async () => { box.props.onChange(); });
+    assert.equal(runs.at(-1), `toggle_checklist:${JSON.stringify({ itemId: 'u1', done: true })}`);
+    // Where the hub takes no action the same layout is a view: every control is disabled.
+    const view = await render(canvas({ surface: document.surface, ctx: { ...context(document.dataModel), writable: false }, fallback: null }));
+    const controls = view.root.findAll(child => child.type === 'button' && typeof child.props['data-action'] === 'string');
+    assert.equal(controls.length, 0, `${stage}: ${controls.map(button => `${button.props['data-action']} ${button.props.className}`).join(', ')}`);
+    assert.ok(view.root.findAll(child => child.type === 'input' && child.props.type === 'checkbox').every(child => child.props.disabled));
+  }
+  // A layout that fails the catalog is never drawn, wherever it came from.
+  const refused = await render(canvas({ surface: spec([{ id: 'root', type: 'Stack', children: ['frame'] }, { id: 'frame', type: 'Script' } as unknown as A2UIComponent]), ctx: context({ goal: { id: 'g', title: '' } }), fallback: React.createElement('p', { className: 'refused' }, 'refused') }));
+  assert.equal(refused.root.findAll(child => child.props.className === 'refused').length, 1);
+  assert.equal(refused.root.findAll(child => child.props.className === 'gs-canvas').length, 0);
+  await unmountAll();
+});
+
+test('the hub envelope is read whole or not at all', () => {
+  const surface = valid();
+  const dataModel = { goal: { id: 'g', title: 'T' } };
+  const read = readGoalSurfaceDocument({ ok: true, goalId: 'g', stage: 'review', surface, dataModel, source: 'agent_override', updatedAt: '2026-12-09T10:40:00Z' }, 'g', 'explore');
+  assert.ok('document' in read);
+  assert.equal(read.document.stage, 'review');
+  assert.equal(read.document.source, 'agent_override');
+  assert.equal(read.document.updatedAt, '2026-12-09T10:40:00Z');
+  assert.equal(read.refused, null);
+  // The daemon refuses a saved layout itself, says why, and sends one it made instead.
+  const refusedByHub = readGoalSurfaceDocument({ goalId: 'g', stage: 'explore', surface, dataModel, source: 'synthesized', validationError: 'Stored surface override was rejected: Iframe' }, 'g', 'explore');
+  assert.ok('document' in refusedByHub);
+  assert.equal(refusedByHub.document.source, 'synthesized');
+  assert.equal(refusedByHub.refused, 'Stored surface override was rejected: Iframe');
+  // Contradictory success, identity, stage, source or message fields reject the whole answer.
+  for (const [extra, path] of [
+    [{ ok: false }, '/ok'], [{ goalId: 'foreign' }, '/goalId'],
+    [{ dataModel: { goal: { id: 'foreign', title: 'T' } } }, '/dataModel/goal/id'],
+    [{ stage: 'unknown' }, '/stage'], [{ source: 'something-else' }, '/source'],
+    [{ stage: 'review', dataModel: { goal: { id: 'g', title: 'T', stage: 'watch' } } }, '/dataModel/goal/stage'],
+    [{ toast: { text: 'success' } }, '/toast'], [{ updatedAt: 7 }, '/updatedAt'],
+  ] as const) {
+    const result = readGoalSurfaceDocument({ surface, dataModel, ...extra }, 'g', 'explore');
+    assert.ok('issues' in result, JSON.stringify(extra));
+    assert.ok(result.issues.some(issue => issue.path === path), `${path}: ${JSON.stringify(result.issues)}`);
+  }
+  const unnamed = readGoalSurfaceDocument({ surface, dataModel }, 'g', 'explore');
+  assert.ok('document' in unnamed && unnamed.document.source === 'synthesized');
+  // An action answers with the Goal's stage and the daemon's words for what it did.
+  assert.deepEqual(readGoalSurfaceAction({ ok: true, stage: 'decide', toast: 'Switched to decide' }), { stage: 'decide', message: 'Switched to decide' });
+  assert.deepEqual(readGoalSurfaceAction({ ok: true, loop: {} }), { stage: null, message: null });
+  for (const payload of [null, { ok: false, stage: 'decide', toast: 'Done' }, { ok: true, stage: 'unknown' }, { ok: true, toast: {} }]) {
+    assert.throws(() => readGoalSurfaceAction(payload), /hub/);
+  }
+  // The stage comes from the envelope, else the data, else the page.
+  const fromData = readGoalSurfaceDocument({ surface, dataModel: { goal: { id: 'g', title: 'T', stage: 'watch' } } }, 'g', 'explore');
+  assert.equal('document' in fromData && fromData.document.stage, 'watch');
+  const fromPage = readGoalSurfaceDocument({ surface, dataModel }, 'g', 'decide');
+  assert.equal('document' in fromPage && fromPage.document.stage, 'decide');
+  for (const payload of [null, 'text', {}, { surface }, { dataModel }, { surface: null, dataModel }, { surface: [], dataModel }]) {
+    const result = readGoalSurfaceDocument(payload, 'g', 'explore');
+    assert.ok('issues' in result, JSON.stringify(payload));
+    assert.equal(result.issues[0].code, 'document_invalid');
+  }
+  const refused = readGoalSurfaceDocument({ surface: { ...surface, rootId: 'missing' }, dataModel }, 'g', 'explore');
+  assert.ok('issues' in refused && refused.issues[0].code === 'root_unknown');
+});
+
+test('the Surface / classic choice is kept per Goal and per host, and never trusts what it reads', () => {
+  const store = new Map<string, string>();
+  const storage = { getItem: (key: string) => store.get(key) ?? null, setItem: (key: string, value: string) => { store.set(key, value); } };
+  assert.equal(readGoalSurfaceMode(storage, 'host-a', 'g1'), false, 'off until asked for');
+  writeGoalSurfaceMode(storage, 'host-a', 'g1', true);
+  assert.equal(readGoalSurfaceMode(storage, 'host-a', 'g1'), true);
+  assert.equal(readGoalSurfaceMode(storage, 'host-b', 'g1'), false, 'another host is untouched');
+  assert.equal(readGoalSurfaceMode(storage, 'host-a', 'g2'), false, 'another Goal is untouched');
+  writeGoalSurfaceMode(storage, 'host-a', 'g2', true);
+  writeGoalSurfaceMode(storage, 'host-a', 'g1', false);
+  assert.deepEqual(JSON.parse(store.get(GOAL_SURFACE_MODE_KEY) ?? '{}'), { on: { 'host-a:g2': true } });
+  for (const corrupt of ['{not json', 'null', '[]', '{"on":[]}', '{"on":"yes"}', '{"on":{"host-a:g2":"true"}}']) {
+    storage.setItem(GOAL_SURFACE_MODE_KEY, corrupt);
+    assert.equal(readGoalSurfaceMode(storage, 'host-a', 'g2'), false, corrupt);
+  }
+  // A Goal id is whatever the core says: it stays one own key and never a prototype.
+  writeGoalSurfaceMode(null, 'h', 'g', true);
+  assert.equal(readGoalSurfaceMode(null, 'h', 'g'), false);
+  storage.setItem(GOAL_SURFACE_MODE_KEY, '{"on":{"__proto__":{"polluted":true}}}');
+  assert.equal(readGoalSurfaceMode(storage, 'h', 'g'), false);
+  assert.equal(readGoalSurfaceMode(storage, 'h', '__proto__'), false, 'an inherited shape is not a choice');
+  writeGoalSurfaceMode(storage, 'h', '__proto__', true);
+  writeGoalSurfaceMode(storage, 'h', 'constructor', true);
+  assert.equal(readGoalSurfaceMode(storage, 'h', '__proto__'), true);
+  assert.equal(readGoalSurfaceMode(storage, 'h', 'constructor'), true);
+  assert.equal(readGoalSurfaceMode(storage, 'h', 'g'), false);
+  assert.equal(({} as { polluted?: unknown }).polluted, undefined);
+});
+
+test('every refusal and every catalog entry has words in every language', () => {
+  const issues: A2UIValidationIssue[] = [
+    issue('not_object'), issue('components_missing'), issue('root_missing'), issue('root_unknown', 'missing-root'), issue('component_shape'),
+    issue('unknown_type', 'Iframe'), issue('duplicate_id', 'twice'), issue('child_dangling', 'ghost'), issue('reused_component', 'twice'),
+    issue('cycle', 'loop'), issue('action_not_allowed', 'merge_pr'), issue('binding_unsafe', '/__proto__/x'), issue('field_shape'),
+    issue('version_unsupported', 'a2ui/0.8'), issue('catalog_unsupported', 'other'), issue('too_many_components', '128'), issue('document_invalid'),
+    issue('hub_refused', 'Iframe'),
+  ];
+  try {
+    for (const locale of ['zh', 'en', 'ja'] as const) {
+      setLocale(locale);
+      for (const { code, detail } of issues) {
+        const words = describeSurfaceIssue({ code, path: '', detail });
+        assert.ok(words.trim().length > 0, `${locale} ${code}`);
+        if (detail) assert.ok(words.includes(detail), `${locale} ${code}: "${words}" names "${detail}"`);
+      }
+      assert.equal(CATALOG_SPEC.length, 15);
+      for (const entry of CATALOG_SPEC) {
+        assert.ok(catalogDescription(entry.type).trim().length > 0, `${locale} ${entry.type}`);
+        assert.ok(catalogRoleLabel(entry.role).trim().length > 0, `${locale} ${entry.role}`);
+        // What the catalog offers to insert is itself a valid component.
+        assert.deepEqual(validateA2UISurface(spec([{ id: 'root', type: 'Stack', children: ['insert'] }, { ...entry.sample, id: 'insert' }])), [], entry.type);
+      }
+    }
+  } finally { setLocale('zh'); }
+});
+
+test('the surface stylesheet draws from the design tokens and nothing else', () => {
+  const css = readFileSync(new URL('../src/components/goal-surface.css', import.meta.url), 'utf8');
+  assert.doesNotMatch(css, /#[0-9a-f]{3,8}\b/i, 'no colour literal');
+  assert.doesNotMatch(css, /\b(rgba?|hsla?)\(/, 'no colour function of its own');
+  const tokens = new Set([...readFileSync(new URL('../src/styles.css', import.meta.url), 'utf8').matchAll(/^\s*(--[a-z0-9-]+)\s*:/gm)].map(match => match[1]));
+  const defined = new Set([...css.matchAll(/^\s*(--gs-[a-z0-9-]+)\s*:/gm)].map(match => match[1]));
+  const used = new Set([...css.matchAll(/var\((--[a-z0-9-]+)/g)].map(match => match[1]));
+  assert.ok(used.size > 10);
+  for (const name of used) assert.ok(tokens.has(name) || defined.has(name), `${name} is not a design token`);
+  // Nothing is drawn outside a palette or a theme: the surface has no theme rule of its own.
+  assert.doesNotMatch(css, /data-palette|data-theme/);
+  assert.match(css, /@container/);
+});
+
+test('the demo answers from its fixtures, which are valid surfaces, and refuses every write', async () => {
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = () => Promise.reject(new Error('the demo must not fetch'));
+  const api = new DemoApi(async () => demoData(Date.parse('2026-12-10T01:00:00Z')));
+  try {
+    for (const stage of GOAL_SURFACE_STAGES) {
+      const envelope = await api.getGoalSurface('demo-checkout', stage);
+      assert.deepEqual(validateA2UISurface(envelope.surface), [], `demo-checkout ${stage}`);
+      assert.equal(envelope.stage, stage);
+      assert.equal(envelope.source, 'agent_override');
+      const read = readGoalSurfaceDocument(envelope, 'demo-checkout', 'explore') as { document: GoalSurfaceDocument; refused: string | null };
+      assert.equal(read.document.surface.surfaceId, envelope.surface?.surfaceId);
+      assert.equal(read.refused, null);
+    }
+    assert.equal((await api.getGoalSurface('demo-checkout')).stage, 'decide', 'the stage the Goal is in');
+    for (const stage of GOAL_SURFACE_STAGES) assert.deepEqual(validateA2UISurface((await api.getGoalSurface('demo-research', stage)).surface), [], `demo-research ${stage}`);
+    const outage = await api.getGoalSurface('demo-outage');
+    assert.equal(outage.dataModel.metric?.current, null);
+    assert.equal(outage.dataModel.metric?.freshness, 'unavailable');
+    assert.deepEqual(outage.dataModel.metric?.history, [0.31, 0.27, 0.24, 0.21, null, null]);
+    assert.deepEqual(validateA2UISurface(outage.surface), []);
+    assert.ok(codes((await api.getGoalSurface('demo-broken')).surface).includes('unknown_type'), 'a hub that stores anything: the page refuses it');
+    const refused = await api.getGoalSurface('demo-refused');
+    assert.equal(refused.source, 'synthesized');
+    assert.match(String(refused.validationError), /Iframe/);
+    assert.deepEqual(validateA2UISurface(refused.surface), [], 'the layout the daemon sent instead can be drawn');
+    const read = readGoalSurfaceDocument(refused, 'demo-refused', 'explore') as { document: GoalSurfaceDocument; refused: string | null };
+    assert.equal(read.document.source, 'synthesized');
+    assert.equal(read.refused, refused.validationError);
+    await assert.rejects(api.getGoalSurface('a-goal-without-a-surface'), (error: unknown) => error instanceof ApiError && error.status === 404);
+    const loops = await api.listStitchLoops('demo-checkout');
+    assert.equal(loops.length, 1);
+    assert.equal(loops[0].goalId, 'demo-checkout');
+    assert.deepEqual([loops[0].name, loops[0].state, loops[0].paused, loops[0].cycleId, loops[0].cycleStage], ['Checkout conversion guard', 'watching', false, 'cycle-7', 'settled']);
+    assert.deepEqual((await api.getStitchLoop('loop-checkout')).id, 'loop-checkout');
+    assert.deepEqual(await api.listStitchLoops('another-goal'), []);
+    const writes: Array<[string, () => Promise<unknown>]> = [
+      ['putGoalSurface', () => api.putGoalSurface('demo-checkout', valid())],
+      ['resetGoalSurface', () => api.resetGoalSurface('demo-checkout')],
+      ['dispatchGoalSurfaceAction', () => api.dispatchGoalSurfaceAction('demo-checkout', 'start_build', { solutionId: 'sol-a' })],
+      ['createStitchLoop', () => api.createStitchLoop({ goalId: 'demo-checkout', template: 'security', autonomyMode: 'observe' })],
+      ['updateStitchLoop', () => api.updateStitchLoop('loop-checkout', { autonomyMode: 'pr' })],
+      ['runStitchLoopProbe', () => api.runStitchLoopProbe('loop-checkout')],
+      ['selectStitchLoopSolution', () => api.selectStitchLoopSolution('loop-checkout', 'cycle-7', 'sol-a', true)],
+      ['dismissStitchLoopCycle', () => api.dismissStitchLoopCycle('loop-checkout', 'cycle-7', 'Not this cycle')],
+      ['buildStitchLoopCycle', () => api.buildStitchLoopCycle('loop-checkout', 'cycle-7')],
+      ['reflectStitchLoopCycle', () => api.reflectStitchLoopCycle('loop-checkout', 'cycle-7')],
+    ];
+    for (const [name, write] of writes) await assert.rejects(write, (error: unknown) => error instanceof DemoError && error.write, `${name} is a change the demo cannot make`);
+  } finally { globalThis.fetch = realFetch; }
+});
+
+test('the client speaks the thirteen surface and loop routes as the daemon reads and answers them', async (context: TestContext) => {
+  // A loop record as the daemon keeps it: the cycle is nested, and `paused` is its own field.
+  const record = {
+    id: 'loop-1', goalId: 'g', name: 'Guard', template: 'custom', repoPath: '/srv/app', autonomyMode: 'propose', cadenceMinutes: 360,
+    paused: false, state: 'watching', health: 'watching',
+    cycle: { id: 'cycle-1', stage: 'suggested', solutions: [], evidence: [], signals: [] }, cycleHistory: [], memory: [],
+    createdAt: '2026-12-01T09:00:00Z', updatedAt: '2026-12-09T10:40:00Z', lastProbedAt: '2026-12-09T10:40:00Z',
+  };
+  const seen = (loop: StitchLoop) => ({ id: loop.id, name: loop.name, state: loop.state, paused: loop.paused, cycleId: loop.cycleId, cycleStage: loop.cycleStage, repoPath: loop.repoPath, autonomyMode: loop.autonomyMode });
+  const guard = seen(parseStitchLoops({ loops: [record] })[0]);
+  const envelope = (stage: string, extra: Record<string, unknown> = {}) => ({
+    ok: true, goalId: 'g', stage, source: 'synthesized', surface: valid(), dataModel: { goal: { id: 'g', title: 'T', stage } }, updatedAt: '2026-12-09T10:40:00Z', ...extra,
+  });
+  const snapshot = { observedAt: '2026-12-09T10:40:00Z', value: null, freshness: 'unavailable', label: 'Error rate', unit: '%', error: 'Probe failed: exporter unreachable' };
+  const answers: Record<string, unknown> = {
+    'GET /api/loopx/goal-surfaces/g': envelope('decide'),
+    'GET /api/loopx/goal-surfaces/g?stage=watch': envelope('watch'),
+    'PUT /api/loopx/goal-surfaces/g': envelope('decide', { source: 'agent_override', toast: 'Goal surface saved' }),
+    'DELETE /api/loopx/goal-surfaces/g': envelope('decide', { toast: 'Agent surface override cleared' }),
+    'POST /api/loopx/goal-surfaces/g/action': envelope('review', { toast: 'Switched to review' }),
+    'POST /api/loopx/goal-surfaces/g/action?stage=decide': envelope('review', { toast: 'Switched to review' }),
+    'GET /api/loopx/stitch-loops?goalId=g': { ok: true, loops: [{ ...record, id: 'other', goalId: 'elsewhere' }, { ...record, id: 'loop-0', name: 'Earlier', updatedAt: '2026-12-08T10:40:00Z' }, record] },
+    'POST /api/loopx/stitch-loops': { ok: true, loop: record, activeCycle: record.cycle },
+    'GET /api/loopx/stitch-loops/loop-1': { ok: true, loop: record, activeCycle: record.cycle, history: [], memory: [] },
+    'PATCH /api/loopx/stitch-loops/loop-1': { ok: true, loop: { ...record, autonomyMode: 'pr' } },
+    'POST /api/loopx/stitch-loops/loop-1/probe': { ok: true, loop: record, activeCycle: record.cycle, snapshot },
+    'POST /api/loopx/stitch-loops/loop-1/cycles/cycle-1/select': { ok: true, loop: record, activeCycle: record.cycle },
+    'POST /api/loopx/stitch-loops/loop-1/cycles/cycle-1/dismiss': { ok: true, loop: record, activeCycle: null, memory: { verdict: 'inconclusive' } },
+    'POST /api/loopx/stitch-loops/loop-1/cycles/cycle-1/build': { ok: true, loop: record, activeCycle: record.cycle },
+    'POST /api/loopx/stitch-loops/loop-1/cycles/cycle-1/reflect': { ok: true, loop: record, activeCycle: record.cycle, memory: { verdict: 'neutral' } },
+  };
+  const calls: string[] = [];
+  context.mock.method(globalThis, 'fetch', async (input: unknown, init?: RequestInit) => {
+    const key = `${init?.method} ${String(input).replace('http://hub.test', '')}`;
+    calls.push(`${key}${init?.body ? ` ${String(init.body)}` : ''}`);
+    return Response.json(answers[key] ?? { error: `unexpected request: ${key}` }, { status: answers[key] === undefined ? 500 : 200 });
+  });
+  const api = new Api('token', 'http://hub.test');
+  assert.deepEqual(await api.getGoalSurface('g'), envelope('decide'));
+  assert.deepEqual(await api.getGoalSurface('g', 'watch'), envelope('watch'));
+  assert.deepEqual(await api.putGoalSurface('g', valid(), 'decide'), envelope('decide', { source: 'agent_override', toast: 'Goal surface saved' }));
+  assert.equal((await api.resetGoalSurface('g')).toast, 'Agent surface override cleared');
+  assert.deepEqual(await api.dispatchGoalSurfaceAction('g', 'advance_stage'), { stage: 'review', message: 'Switched to review' });
+  await api.dispatchGoalSurfaceAction('g', 'dismiss_cycle', { cycleId: 'cycle-1', reason: 'Not now' });
+  assert.deepEqual(await api.dispatchGoalSurfaceAction('g', 'advance_stage', undefined, 'decide'), { stage: 'review', message: 'Switched to review' });
+  const loops = await api.listStitchLoops('g');
+  assert.deepEqual(loops.map(item => item.id), ['loop-1', 'loop-0'], 'only the Goal\'s own loops, the one changed last first');
+  assert.deepEqual(seen(loops[0]), guard);
+  assert.equal((await api.createStitchLoop({ goalId: 'g', goalTitle: 'T', name: 'Guard', template: 'custom', autonomyMode: 'propose', repoPath: '/srv/app' })).id, 'loop-1');
+  assert.equal((await api.getStitchLoop('loop-1')).id, 'loop-1');
+  assert.equal((await api.updateStitchLoop('loop-1', { autonomyMode: 'pr' })).autonomyMode, 'pr');
+  assert.deepEqual(await api.runStitchLoopProbe('loop-1'), snapshot, 'a probe that could not read its source says so');
+  assert.equal((await api.selectStitchLoopSolution('loop-1', 'cycle-1', 'sol-a', true)).id, 'loop-1');
+  await api.selectStitchLoopSolution('loop-1', 'cycle-1', 'sol-b');
+  await api.dismissStitchLoopCycle('loop-1', 'cycle-1', 'Not now');
+  await api.buildStitchLoopCycle('loop-1', 'cycle-1');
+  await api.reflectStitchLoopCycle('loop-1', 'cycle-1');
+  assert.deepEqual(calls, [
+    'GET /api/loopx/goal-surfaces/g',
+    'GET /api/loopx/goal-surfaces/g?stage=watch',
+    `PUT /api/loopx/goal-surfaces/g ${JSON.stringify({ surface: valid(), authoredBy: 'user', stage: 'decide' })}`,
+    'DELETE /api/loopx/goal-surfaces/g',
+    'POST /api/loopx/goal-surfaces/g/action {"actionId":"advance_stage"}',
+    'POST /api/loopx/goal-surfaces/g/action {"actionId":"dismiss_cycle","payload":{"cycleId":"cycle-1","reason":"Not now"}}',
+    'POST /api/loopx/goal-surfaces/g/action?stage=decide {"actionId":"advance_stage"}',
+    'GET /api/loopx/stitch-loops?goalId=g',
+    `POST /api/loopx/stitch-loops ${JSON.stringify({ goalId: 'g', goalTitle: 'T', name: 'Guard', template: 'custom', autonomyMode: 'propose', repoPath: '/srv/app' })}`,
+    'GET /api/loopx/stitch-loops/loop-1',
+    'PATCH /api/loopx/stitch-loops/loop-1 {"autonomyMode":"pr"}',
+    'POST /api/loopx/stitch-loops/loop-1/probe',
+    'POST /api/loopx/stitch-loops/loop-1/cycles/cycle-1/select {"solutionId":"sol-a","build":true}',
+    'POST /api/loopx/stitch-loops/loop-1/cycles/cycle-1/select {"solutionId":"sol-b"}',
+    'POST /api/loopx/stitch-loops/loop-1/cycles/cycle-1/dismiss {"reason":"Not now"}',
+    'POST /api/loopx/stitch-loops/loop-1/cycles/cycle-1/build',
+    'POST /api/loopx/stitch-loops/loop-1/cycles/cycle-1/reflect',
+  ]);
+  // A loop is never shown as running while it is paused, and a zero from a source that is down is no reading.
+  assert.deepEqual(seen(parseStitchLoop({ ...record, paused: true, state: 'optimizing' }) as StitchLoop), { ...guard, paused: true, state: 'paused' });
+  context.mock.method(globalThis, 'fetch', async () => Response.json({ ok: true, loop: record, snapshot: { ...snapshot, value: 0, freshness: 'unavailable' } }));
+  assert.equal((await api.runStitchLoopProbe('loop-1')).value, null);
+  // A loop the hub did not send is an error, not a loop that is silently missing.
+  context.mock.method(globalThis, 'fetch', async () => Response.json({ ok: true }));
+  const notSent = (error: unknown) => error instanceof ApiError && error.status === 502;
+  await assert.rejects(api.getStitchLoop('loop-1'), notSent);
+  await assert.rejects(api.createStitchLoop({ goalId: 'g', template: 'custom' }), notSent);
+  await assert.rejects(api.runStitchLoopProbe('loop-1'), notSent);
+});
+
+const goal = { goalId: 'g', title: 'Proposal', status: 'connected_without_run', activationState: 'active', objective: 'A verifiable result', parentId: null, agents: [], lifecyclePhase: null, updatedAt: null } satisfies LoopxGoal;
+const switchButtons = (renderer: ReactTestRenderer) => renderer.root.findAll(node => node.props['data-testid'] === 'managed-goal-surface');
+const toggles = (renderer: ReactTestRenderer) => renderer.root.findAll(node => node.props.className === 'goal-detail-toggle');
+
+test('the classic tabs are the default, and the surface is read only for a Goal that was switched to it', async context => {
+  context.mock.method(globalThis, 'fetch', async () => Response.json({ error: 'not found' }, { status: 404 }));
+  const store = new Map<string, string>();
+  const savedWindow = (globalThis as { window?: unknown }).window;
+  const withStorage = async (run: () => Promise<void>) => {
+    (globalThis as { window?: unknown }).window = { localStorage: { getItem: (key: string) => store.get(key) ?? null, setItem: (key: string, value: string) => { store.set(key, value); } } };
+    try { await run(); } finally { (globalThis as { window?: unknown }).window = savedWindow; }
+  };
+  // Without a hub that stores surfaces nothing changes at all.
+  let renderer = await render(details({ goalId: "g", goal: goal, threads: [], onBrowseFiles: () => {} }));
+  assert.equal(switchButtons(renderer).length, 0);
+  assert.equal(toggles(renderer).length, 8);
+  assert.equal(renderer.root.findAll(node => typeof node.props.className === 'string' && node.props.className.includes('gs-')).length, 0);
+  await act(async () => renderer.unmount());
+
+  // With one, the only addition is the switch, off.
+  renderer = await render(details({ goalId: "g", goal: goal, threads: [], onBrowseFiles: () => {}, surfaceApi: new Api('token') }));
+  assert.equal(switchButtons(renderer).length, 1);
+  assert.equal(switchButtons(renderer)[0].props['aria-pressed'], false);
+  assert.equal(toggles(renderer).length, 8, 'every classic section is still there');
+  assert.deepEqual(toggles(renderer).map(button => button.props['aria-expanded']), [false, false, false, false, false, false, false, false]);
+  assert.equal(renderer.root.findAll(node => typeof node.props.className === 'string' && node.props.className.includes('gs-')).length, 0);
+  await act(async () => renderer.unmount());
+
+  // A Goal switched to the surface on this device shows it instead of the sections.
+  store.set(GOAL_SURFACE_MODE_KEY, JSON.stringify({ on: { g: true } }));
+  await withStorage(async () => {
+    let surfaced = await render(details({ goalId: "g", goal: goal, threads: [], onBrowseFiles: () => {}, surfaceApi: new Api('token') }));
+    await act(async () => { await tick(); await tick(); });
+    assert.equal(switchButtons(surfaced)[0].props['aria-pressed'], true);
+    assert.equal(toggles(surfaced).length, 0, 'the classic sections are not mounted');
+    assert.equal(surfaced.root.findAll(node => node.props.className === 'gs').length, 1, 'the surface is');
+    // The switch goes back in one click and forgets the choice.
+    await act(async () => { switchButtons(surfaced)[0].props.onClick(); });
+    assert.equal(switchButtons(surfaced)[0].props['aria-pressed'], false);
+    assert.equal(toggles(surfaced).length, 8);
+    assert.equal(surfaced.root.findAll(node => node.props.className === 'gs').length, 0);
+    assert.deepEqual(JSON.parse(store.get(GOAL_SURFACE_MODE_KEY) ?? '{}'), { on: {} });
+    await act(async () => surfaced.unmount());
+    // Another Goal on the same device is untouched.
+    store.set(GOAL_SURFACE_MODE_KEY, JSON.stringify({ on: { g: true } }));
+    surfaced = await render(details({ goalId: "other", goal: { ...goal, goalId: 'other' }, threads: [], onBrowseFiles: () => {}, surfaceApi: new Api('token') }));
+    assert.equal(switchButtons(surfaced)[0].props['aria-pressed'], false);
+    assert.equal(toggles(surfaced).length, 8);
+    await act(async () => surfaced.unmount());
+    // A link that names a section opens that section, even for a Goal switched to the surface.
+    surfaced = await render(details({ goalId: "g", goal: goal, threads: [], onBrowseFiles: () => {}, surfaceApi: new Api('token'), section: "tasks" }));
+    assert.equal(switchButtons(surfaced)[0].props['aria-pressed'], false);
+    assert.deepEqual(toggles(surfaced).map(button => button.props['aria-expanded']), [false, true, false, false, false, false, false, false]);
+    await unmountAll();
+  });
+});
+
+/** Lets every pending read and state change land. */
+const settle = async () => { for (let round = 0; round < 8; round++) await act(async () => { await tick(); }); };
+const byAction = (renderer: ReactTestRenderer, actionId: string) => renderer.root.findAll(node => node.type === 'button' && node.props['data-action'] === actionId);
+/** What a rendered element says, through its nested elements. */
+const says = (node: ReactTestInstance | ReactTestRendererJSON): string => typeof node === 'object' && node && 'children' in node
+  ? (node.children as unknown[]).map(child => (typeof child === 'string' || typeof child === 'number' ? String(child) : child && typeof child === 'object' ? says(child as ReactTestInstance) : '')).join('')
+  : '';
+const buttonSaying = (renderer: ReactTestRenderer, label: string) => renderer.root.findAll(node => node.type === 'button' && says(node) === label)[0];
+
+test('the page draws what the daemon sends, repeats its reason for a refused layout, and follows the Goal after an action', async context => {
+  const globals = globalThis as Record<string, unknown>;
+  const savedDocument = globals.document;
+  globals.document = { addEventListener() {}, removeEventListener() {}, body: { style: {} }, activeElement: null };
+  // What the daemon makes for a Goal that has no loop: one metric with no reading, and a way to probe.
+  const made = (stage: GoalSurfaceStage) => ({
+    ok: true, goalId: 'g', stage, source: 'synthesized', updatedAt: '2026-12-09T10:40:00Z',
+    surface: spec([
+      { id: 'root', type: 'Stack', children: ['kpis', 'act'] },
+      { id: 'kpis', type: 'Grid', columns: 1, children: ['m1'] },
+      {
+        id: 'm1', type: 'MetricCard', label: bind('/metric/label'), value: bind('/metric/current'), unit: bind('/metric/unit'), delta: bind('/metric/delta'),
+        freshness: bind('/metric/freshness'), sparkline: bind('/metric/history'), note: bind('/metric/reason'),
+      },
+      {
+        id: 'act', type: 'ActionBar', hint: 'Telemetry is unavailable; retry the probe before deciding.',
+        actions: [{ label: 'Run probe', actionId: 'run_probe', style: 'secondary' }, { label: 'Continue to options', actionId: 'advance_stage', style: 'positive' }],
+      },
+    ]),
+    dataModel: {
+      goal: { id: 'g', title: 'T', sinceDelta: 'No observations yet', stage, kind: 'goal' },
+      metric: { label: 'Outcome metric', current: null, unit: '', target: null, direction: 'higher_is_better', reason: 'No telemetry connected', freshness: 'unavailable', history: [] },
+      evidence: [], selectedSolutionId: null, solutions: [], checklist: [], hypotheses: [], memory: [], loop: null,
+    },
+    loop: null, activeCycle: null,
+  });
+  const REFUSED = 'Stored surface override was rejected: Component "frame" uses a disallowed type: Iframe';
+  let stage: GoalSurfaceStage = 'explore';
+  let refused = true;
+  const answers: Record<string, () => unknown> = {
+    'GET /api/loopx/status.json?goal_id=g': () => ({ goal_filter: 'g', attention_queue: { items: [{ goal_id: 'g', status: 'active_state_agent_todo', activation_state: 'active' }] } }),
+    'GET /api/loopx/goal-surfaces/g': () => ({ ...made(stage), ...(stage === 'explore' && refused ? { validationError: REFUSED } : {}) }),
+    'GET /api/loopx/goal-surfaces/g?stage=watch': () => made('watch'),
+    'GET /api/loopx/stitch-loops?goalId=g': () => ({ ok: true, loops: [] }),
+  };
+  const calls: string[] = [];
+  context.mock.method(globalThis, 'fetch', async (input: unknown, init?: RequestInit) => {
+    assert.ok(String(input).startsWith('http://hub.test/api/'), `all reads and writes use the API base: ${String(input)}`);
+    const key = `${init?.method ?? 'GET'} ${String(input).slice('http://hub.test'.length)}`;
+    calls.push(`${key}${init?.body ? ` ${String(init.body)}` : ''}`);
+    const answer = answers[key]?.();
+    return answer instanceof Response ? answer : Response.json(answer ?? { error: `unexpected request: ${key}` }, { status: answer === undefined ? 500 : 200 });
+  });
+  try {
+    const api = new Api('token', 'http://hub.test');
+    let changed = 0;
+    const renderer = await render(React.createElement(GoalSurfaceRenderer, { api, goalId: 'g', onClassic: () => {}, onChanged: () => { changed += 1; } }));
+    await settle();
+    const shown = () => words(renderer.toJSON());
+    const stageButton = (name: GoalSurfaceStage) => renderer.root.findAll(node => node.props['data-testid'] === `goal-surface-stage-${name}`)[0];
+    const refuse = () => { stage = 'decide'; return { ...made('decide'), toast: 'Switched to decide' }; };
+    const surfaceReads = () => calls.filter(call => call.startsWith('GET /api/loopx/goal-surfaces/g'));
+
+    // The daemon's layout is drawn as sent, under its reason for refusing the saved one.
+    assert.equal(renderer.root.findAll(node => node.props.className === 'gs-refused').length, 1);
+    assert.ok(shown().includes(t('a2ui.issue.hub_refused', REFUSED)), shown().slice(0, 400));
+    assert.equal(renderer.root.findAll(node => node.props.className === 'gs-canvas').length, 1);
+    assert.equal(renderer.root.findAll(node => node.props.className === 'gs-source')[0].props['data-source'], 'synthesized');
+    assert.equal(renderer.root.findAll(node => node.props.className === 'gs-metric-num').length, 0, 'a metric with no reading is not a number');
+    assert.equal(renderer.root.findAll(node => node.props.className === 'gs-grid')[0].props['data-columns'], 1);
+    assert.equal(byAction(renderer, 'run_probe')[0].props.className, 'ghost', 'the daemon\'s plain button');
+    assert.equal(byAction(renderer, 'advance_stage')[0].props.className, 'primary', 'the daemon\'s filled button');
+
+    // The way out is to forget the saved layout. It asks first, and the refusal is gone for good afterwards.
+    await act(async () => { buttonSaying(renderer, t('a2ui.action.reset_surface')).props.onClick(); });
+    assert.ok(says(renderer.root).includes(t('a2ui.confirm.reset.title')));
+    answers['POST /api/loopx/goal-surfaces/g/action'] = () => { refused = false; return { ...made(stage), toast: 'Synthesized surface restored' }; };
+    await act(async () => { buttonSaying(renderer, t('a2ui.confirm.reset.ok')).props.onClick(); });
+    await settle();
+    assert.deepEqual(calls.filter(call => call.startsWith('POST')), ['POST /api/loopx/goal-surfaces/g/action {"actionId":"reset_surface"}']);
+    assert.equal(renderer.root.findAll(node => node.props.className === 'gs-refused').length, 0);
+    assert.ok(shown().includes('Synthesized surface restored'));
+    const posts = () => calls.filter(call => call.startsWith('POST')).slice(1);
+
+    // A probe needs a loop: on a Goal that has none, the way to attach one opens instead of a failed request.
+    await act(async () => { byAction(renderer, 'run_probe')[0].props.onClick(); });
+    assert.ok(says(renderer.root).includes(t('a2ui.loop.attach')), 'the attach dialog is up');
+    assert.ok(renderer.root.findAll(node => node.type === 'input').length >= 2, 'a repository and an address can be named');
+    assert.equal(posts().length, 0);
+    await act(async () => { buttonSaying(renderer, t('common.cancel')).props.onClick(); });
+
+    // Moving on asks first, in the words of the stage it moves to.
+    await act(async () => { byAction(renderer, 'advance_stage')[0].props.onClick(); });
+    assert.ok(says(renderer.root).includes(t('a2ui.confirm.advance.title', t('a2ui.stage.decide'))));
+    assert.equal(posts().length, 0, 'nothing is sent before it is confirmed');
+    answers['POST /api/loopx/goal-surfaces/g/action'] = refuse;
+    await act(async () => { buttonSaying(renderer, t('a2ui.confirm.advance.ok')).props.onClick(); });
+    await settle();
+    assert.deepEqual(posts(), ['POST /api/loopx/goal-surfaces/g/action {"actionId":"advance_stage"}']);
+    assert.ok(shown().includes('Switched to decide'), 'the daemon\'s words for what it did are said');
+    assert.equal(stageButton('decide').props['data-current'], true, 'the Goal is followed to its new stage');
+    assert.equal(renderer.root.findAll(node => node.props.className === 'gs-refused').length, 0, 'the refusal belonged to the stage left behind');
+    assert.equal(surfaceReads().at(-1), 'GET /api/loopx/goal-surfaces/g', 'read back as the Goal stands, not as the page was looking at it');
+    assert.ok(changed >= 1, 'the reader is told the Goal changed');
+
+    // A saved layout may still contain an advance button. It cannot make Watch loop back to Explore.
+    await act(async () => { stageButton('watch').props.onClick(); });
+    await settle();
+    assert.equal(surfaceReads().at(-1), 'GET /api/loopx/goal-surfaces/g?stage=watch');
+    const before = calls.length;
+    answers['POST /api/loopx/goal-surfaces/g/action?stage=watch'] = () => Response.json({ ok: false, error: 'Watch is terminal; probe to open a new cycle' }, { status: 409 });
+    await act(async () => { byAction(renderer, 'advance_stage')[0].props.onClick(); });
+    assert.ok(says(renderer.root).includes(t('a2ui.confirm.advance.title', t('a2ui.stage.watch'))));
+    await act(async () => { buttonSaying(renderer, t('a2ui.confirm.advance.ok')).props.onClick(); });
+    await settle();
+    assert.ok(calls.includes('POST /api/loopx/goal-surfaces/g/action?stage=watch {"actionId":"advance_stage"}'));
+    assert.equal(stage, 'decide', 'a refused action does not mutate the Goal');
+    assert.equal(stageButton('watch').props['aria-pressed'], true, 'the selected view stays on Watch');
+    assert.equal(stageButton('decide').props['data-current'], true, 'the actual Goal stage is not guessed');
+    assert.ok(shown().includes(t('a2ui.action.failed', 'Watch is terminal; probe to open a new cycle')), shown().slice(0, 600));
+    assert.ok(calls.slice(before).includes('GET /api/loopx/goal-surfaces/g?stage=watch'), 'failure reads back the selected stage');
+    assert.equal(renderer.root.findAll(node => node.props.className === 'gs-canvas').length, 1, 'the surface stays on screen');
+    await unmountAll();
+  } finally {
+    if (savedDocument === undefined) delete globals.document;
+    else globals.document = savedDocument;
+  }
+});
+
+const stageSpec = (surfaceId: string, bannerTitle: string): A2UISurfaceSpec => ({
+  version: A2UI_VERSION,
+  surfaceId,
+  catalogId: A2UI_CATALOG_ID,
+  rootId: 'root',
+  components: [
+    { id: 'root', type: 'Stack', children: ['banner'] },
+    { id: 'banner', type: 'StatusBanner', tone: 'info', title: bannerTitle },
+  ],
+});
+
+const stageEnvelope = (goalId: string, stage: GoalSurfaceStage, surface: A2UISurfaceSpec) => ({
+  ok: true,
+  goalId,
+  stage,
+  source: 'agent_override' as const,
+  updatedAt: '2026-12-12T01:00:00Z',
+  surface,
+  dataModel: {
+    goal: { id: goalId, title: `Goal ${goalId}`, sinceDelta: 'Up to date', stage, kind: 'goal' },
+    metric: { label: 'Outcome metric', current: 0.42, unit: '%', target: 0.2, direction: 'lower_is_better' as const, reason: '', freshness: 'fresh' as const, history: [0.5, 0.42] },
+    evidence: [], selectedSolutionId: null, solutions: [], checklist: [], hypotheses: [], memory: [], loop: null,
+  },
+  loop: null,
+  activeCycle: null,
+});
+
+const stageDoc = (goalId: string, stage: GoalSurfaceStage, surface: A2UISurfaceSpec): GoalSurfaceDocument => ({
+  goalId,
+  stage,
+  source: 'agent_override',
+  updatedAt: '2026-12-12T01:00:00Z',
+  surface,
+  dataModel: stageEnvelope(goalId, stage, surface).dataModel,
+});
+
+const prettyJson = (value: unknown) => JSON.stringify(value, null, 2);
+
+test('inspector preserves per-stage drafts across preview switches and never saves an Explore draft over Decide', async context => {
+  const overrides: Record<GoalSurfaceStage, A2UISurfaceSpec> = {
+    explore: stageSpec('explore-orig', 'Explore Original'),
+    decide: stageSpec('decide-orig', 'Decide Original'),
+    review: stageSpec('review-orig', 'Review Original'),
+    watch: stageSpec('watch-orig', 'Watch Original'),
+  };
+  let storedStage: GoalSurfaceStage = 'explore';
+  const puts: Array<{ stage: GoalSurfaceStage; surfaceId: string; title: string }> = [];
+
+  context.mock.method(globalThis, 'fetch', async (input: unknown, init?: RequestInit) => {
+    const url = new URL(String(input));
+    const method = init?.method ?? 'GET';
+    if (method === 'GET' && url.pathname === '/api/loopx/status.json') {
+      return Response.json({ goal_filter: 'g', attention_queue: { items: [{ goal_id: 'g', status: 'active_state_agent_todo', activation_state: 'active' }] } });
+    }
+    if (method === 'GET' && url.pathname === '/api/loopx/stitch-loops') {
+      return Response.json({ ok: true, loops: [] });
+    }
+    if (method === 'GET' && url.pathname === '/api/loopx/goal-surfaces/g') {
+      const requested = (url.searchParams.get('stage') as GoalSurfaceStage | null) ?? storedStage;
+      return Response.json(stageEnvelope('g', requested, overrides[requested]));
+    }
+    if (method === 'PUT' && url.pathname === '/api/loopx/goal-surfaces/g') {
+      const body = JSON.parse(String(init?.body ?? '{}')) as { stage: GoalSurfaceStage; surface: A2UISurfaceSpec };
+      overrides[body.stage] = body.surface;
+      storedStage = body.stage;
+      const banner = body.surface.components.find(item => item.id === 'banner') as { title?: string } | undefined;
+      puts.push({ stage: body.stage, surfaceId: body.surface.surfaceId, title: String(banner?.title ?? '') });
+      return Response.json({ ...stageEnvelope('g', body.stage, body.surface), toast: 'Goal surface saved' });
+    }
+    return Response.json({ error: `unexpected ${method} ${url.pathname}` }, { status: 500 });
+  });
+
+  const api = new Api('token', 'http://hub.test');
+  const renderer = await render(React.createElement(GoalSurfaceRenderer, { api, hostId: 'local', goalId: 'g', onClassic: () => {} }));
+  await settle();
+
+  const stageBtn = (name: GoalSurfaceStage) => renderer.root.findAll(node => node.props['data-testid'] === `goal-surface-stage-${name}`)[0];
+  const inspectorToggle = () => renderer.root.findAll(node => node.props.className === 'gs-tool')[0];
+  const textarea = () => renderer.root.findAll(node => node.type === 'textarea' && node.props.className === 'gs-json')[0];
+  const saveButton = () => renderer.root.findAll(node => node.props['data-testid'] === 'gs-inspector-save')[0];
+  const stageBadge = () => renderer.root.findAll(node => node.props['data-testid'] === 'gs-inspector-stage')[0];
+
+  await act(async () => { inspectorToggle().props.onClick(); });
+  assert.equal(stageBadge().props['data-stage'], 'explore');
+  assert.equal(textarea().props.value, prettyJson(overrides.explore));
+  assert.equal(saveButton().props.disabled, true);
+
+  // Edit Explore to a valid unsaved draft.
+  const exploreDraft = stageSpec('explore-draft', 'Explore Draft Edited');
+  await act(async () => { textarea().props.onChange({ target: { value: prettyJson(exploreDraft) } }); });
+  assert.equal(saveButton().props.disabled, false);
+  assert.equal(saveButton().props['data-stage'], 'explore');
+
+  // Switch preview to Decide while Explore has an unsaved draft.
+  await act(async () => { stageBtn('decide').props.onClick(); });
+  await settle();
+  assert.equal(stageBadge().props['data-stage'], 'decide');
+  assert.equal(textarea().props.value, prettyJson(overrides.decide), 'Decide preview loads Decide document, not stale Explore draft');
+  assert.equal(saveButton().props.disabled, true, 'Save is disabled on clean Decide preview');
+  assert.ok(words(renderer.toJSON()).includes(t('a2ui.inspector.otherDrafts', t('a2ui.stage.explore'))), 'footer notes unsaved draft on Explore');
+
+  // Clicking disabled Save on Decide performs no write and never overwrites Decide.
+  await act(async () => { saveButton().props.onClick(); });
+  await settle();
+  assert.equal(puts.length, 0);
+  assert.equal((overrides.decide.components[1] as { title?: string }).title, 'Decide Original');
+
+  // Editing and saving on Decide writes strictly to Decide and leaves Explore's persisted override and draft intact.
+  const decideDraft = stageSpec('decide-v2', 'Decide Saved v2');
+  await act(async () => { textarea().props.onChange({ target: { value: prettyJson(decideDraft) } }); });
+  assert.equal(saveButton().props.disabled, false);
+  assert.equal(saveButton().props['data-stage'], 'decide');
+  await act(async () => { saveButton().props.onClick(); });
+  await settle();
+  assert.deepEqual(puts, [{ stage: 'decide', surfaceId: 'decide-v2', title: 'Decide Saved v2' }]);
+  assert.equal((overrides.explore.components[1] as { title?: string }).title, 'Explore Original');
+
+  // Switching back to Explore restores Explore's unsaved draft and saves strictly to Explore without touching Decide.
+  await act(async () => { stageBtn('explore').props.onClick(); });
+  await settle();
+  assert.equal(stageBadge().props['data-stage'], 'explore');
+  assert.equal(textarea().props.value, prettyJson(exploreDraft), 'unsaved Explore draft is preserved across preview switch');
+  assert.equal(saveButton().props.disabled, false);
+  await act(async () => { saveButton().props.onClick(); });
+  await settle();
+  assert.deepEqual(puts, [
+    { stage: 'decide', surfaceId: 'decide-v2', title: 'Decide Saved v2' },
+    { stage: 'explore', surfaceId: 'explore-draft', title: 'Explore Draft Edited' },
+  ]);
+  assert.equal((overrides.explore.components[1] as { title?: string }).title, 'Explore Draft Edited');
+  assert.equal((overrides.decide.components[1] as { title?: string }).title, 'Decide Saved v2');
+  await unmountAll();
+});
+
+test('in-flight inspector save completing after switching stage never clobbers target stage view or draft', async context => {
+  const overrides: Record<GoalSurfaceStage, A2UISurfaceSpec> = {
+    explore: stageSpec('explore-orig', 'Explore Original'),
+    decide: stageSpec('decide-orig', 'Decide Original'),
+    review: stageSpec('review-orig', 'Review Original'),
+    watch: stageSpec('watch-orig', 'Watch Original'),
+  };
+  let storedStage: GoalSurfaceStage = 'explore';
+  let resolveExplorePut!: () => void;
+  let rejectExploreSecondPut!: (error: Error) => void;
+  let putAttempt = 0;
+
+  context.mock.method(globalThis, 'fetch', async (input: unknown, init?: RequestInit) => {
+    const url = new URL(String(input));
+    const method = init?.method ?? 'GET';
+    if (method === 'GET' && url.pathname === '/api/loopx/status.json') {
+      return Response.json({ goal_filter: 'g', attention_queue: { items: [{ goal_id: 'g', status: 'active_state_agent_todo', activation_state: 'active' }] } });
+    }
+    if (method === 'GET' && url.pathname === '/api/loopx/stitch-loops') {
+      return Response.json({ ok: true, loops: [] });
+    }
+    if (method === 'GET' && url.pathname === '/api/loopx/goal-surfaces/g') {
+      const requested = (url.searchParams.get('stage') as GoalSurfaceStage | null) ?? storedStage;
+      return Response.json(stageEnvelope('g', requested, overrides[requested]));
+    }
+    if (method === 'PUT' && url.pathname === '/api/loopx/goal-surfaces/g') {
+      putAttempt += 1;
+      const body = JSON.parse(String(init?.body ?? '{}')) as { stage: GoalSurfaceStage; surface: A2UISurfaceSpec };
+      if (putAttempt === 1) {
+        await new Promise<void>(resolve => { resolveExplorePut = resolve; });
+        overrides[body.stage] = body.surface;
+        storedStage = body.stage;
+        return Response.json({ ...stageEnvelope('g', body.stage, body.surface), toast: 'Goal surface saved' });
+      }
+      await new Promise<void>((_resolve, reject) => { rejectExploreSecondPut = reject; });
+      return Response.json({ ok: false, error: 'unexpected' }, { status: 500 });
+    }
+    return Response.json({ error: `unexpected ${method} ${url.pathname}` }, { status: 500 });
+  });
+
+  const api = new Api('token', 'http://hub.test');
+  const renderer = await render(React.createElement(GoalSurfaceRenderer, { api, hostId: 'local', goalId: 'g', onClassic: () => {} }));
+  await settle();
+
+  const stageBtn = (name: GoalSurfaceStage) => renderer.root.findAll(node => node.props['data-testid'] === `goal-surface-stage-${name}`)[0];
+  const textarea = () => renderer.root.findAll(node => node.type === 'textarea' && node.props.className === 'gs-json')[0];
+  const saveButton = () => renderer.root.findAll(node => node.props['data-testid'] === 'gs-inspector-save')[0];
+  const stageBadge = () => renderer.root.findAll(node => node.props['data-testid'] === 'gs-inspector-stage')[0];
+  const footStatus = () => renderer.root.findAll(node => node.props.className === 'gs-inspector-foot')[0].findAll(node => node.props.role === 'status')[0];
+
+  await act(async () => { renderer.root.findAll(node => node.props.className === 'gs-tool')[0].props.onClick(); });
+
+  // Start a slow save on Explore.
+  const exploreSaved = stageSpec('explore-slow', 'Explore Slow Saved');
+  await act(async () => { textarea().props.onChange({ target: { value: prettyJson(exploreSaved) } }); });
+  await act(async () => { saveButton().props.onClick(); });
+  assert.equal(says(footStatus()), t('a2ui.inspector.saving'));
+
+  // While Explore's save is still in flight, switch preview to Decide and start editing Decide.
+  await act(async () => { stageBtn('decide').props.onClick(); });
+  await settle();
+  assert.equal(stageBadge().props['data-stage'], 'decide');
+  assert.equal(textarea().props.value, prettyJson(overrides.decide));
+  assert.notEqual(says(footStatus()), t('a2ui.inspector.saving'), 'Explore saving status does not bleed into Decide');
+
+  const decideWip = stageSpec('decide-wip', 'Decide Unsaved WIP');
+  await act(async () => { textarea().props.onChange({ target: { value: prettyJson(decideWip) } }); });
+  assert.equal(says(footStatus()), t('a2ui.inspector.unsaved'));
+
+  // Resolve Explore's slow save: Decide view, editor text, and dirty state must remain untouched.
+  await act(async () => { resolveExplorePut(); await tick(); await tick(); });
+  await settle();
+  assert.equal(stageBtn('decide').props['aria-pressed'], true, 'Decide preview is not yanked back to Explore');
+  assert.equal(stageBadge().props['data-stage'], 'decide');
+  assert.equal(textarea().props.value, prettyJson(decideWip), 'Decide WIP draft is not clobbered');
+  assert.equal(says(footStatus()), t('a2ui.inspector.unsaved'), 'Explore saved note does not overwrite Decide status');
+  assert.equal((overrides.explore.components[1] as { title?: string }).title, 'Explore Slow Saved');
+  assert.equal((overrides.decide.components[1] as { title?: string }).title, 'Decide Original');
+
+  // Switch back to Explore: Explore now reads back the newly saved surface cleanly, then test a slow failed save race.
+  await act(async () => { stageBtn('explore').props.onClick(); });
+  await settle();
+  assert.equal(textarea().props.value, prettyJson(exploreSaved));
+  assert.equal(saveButton().props.disabled, true);
+
+  const exploreFailDraft = stageSpec('explore-fail', 'Explore Will Fail');
+  await act(async () => { textarea().props.onChange({ target: { value: prettyJson(exploreFailDraft) } }); });
+  await act(async () => { saveButton().props.onClick(); });
+  await act(async () => { stageBtn('decide').props.onClick(); });
+  await settle();
+  await act(async () => { rejectExploreSecondPut(new Error('network blip')); await tick(); await tick(); });
+  assert.equal(stageBadge().props['data-stage'], 'decide');
+  assert.equal(textarea().props.value, prettyJson(decideWip));
+  assert.equal(says(footStatus()), t('a2ui.inspector.unsaved'), 'Explore save failure does not bleed into Decide');
+  await unmountAll();
+});
+
+test('inspector isolates drafts and in-flight saves across host and goal switches', async () => {
+  const hostAGoal1 = stageSpec('hA-g1', 'Host A Goal 1');
+  const hostBGoal1 = stageSpec('hB-g1', 'Host B Goal 1');
+  const hostAGoal2 = stageSpec('hA-g2', 'Host A Goal 2');
+  const savedCalls: Array<{ stage: GoalSurfaceStage; scope: GoalSurfaceInspectorScope }> = [];
+  const putCalls: Array<{ goalId: string; stage?: GoalSurfaceStage; surfaceId: string }> = [];
+  let resolveSlowPut!: () => void;
+
+  const fakeApi = {
+    putGoalSurface: async (goalId: string, surface: A2UISurfaceSpec, stage?: GoalSurfaceStage) => {
+      putCalls.push({ goalId, stage, surfaceId: surface.surfaceId });
+      await new Promise<void>(resolve => { resolveSlowPut = resolve; });
+      return stageEnvelope(goalId, stage ?? 'explore', surface);
+    },
+  } as unknown as Api;
+
+  const inspectorElement = (hostId: string | null, goalId: string, surface: A2UISurfaceSpec) =>
+    React.createElement(GoalSurfaceInspector, {
+      api: fakeApi,
+      hostId,
+      goalId,
+      stage: 'explore',
+      shown: stageDoc(goalId, 'explore', surface),
+      refused: null,
+      writable: true,
+      onSaved: (stage, scope) => { savedCalls.push({ stage, scope }); },
+    });
+
+  const renderer = await render(inspectorElement('host-a', 'g-1', hostAGoal1));
+  const textarea = () => renderer.root.findAll(node => node.type === 'textarea' && node.props.className === 'gs-json')[0];
+  const saveButton = () => renderer.root.findAll(node => node.props['data-testid'] === 'gs-inspector-save')[0];
+  const footStatus = () => renderer.root.findAll(node => node.props.className === 'gs-inspector-foot')[0].findAll(node => node.props.role === 'status')[0];
+
+  // Edit in (host-a, g-1, explore).
+  const editedHostAGoal1 = stageSpec('hA-g1-edited', 'Host A Goal 1 Edited');
+  await act(async () => { textarea().props.onChange({ target: { value: prettyJson(editedHostAGoal1) } }); });
+  assert.equal(saveButton().props.disabled, false);
+
+  // Switch host to host-b (same goalId g-1): draft must be completely isolated.
+  await act(async () => { renderer.update(inspectorElement('host-b', 'g-1', hostBGoal1)); });
+  assert.equal(textarea().props.value, prettyJson(hostBGoal1), 'switching host loads host-b document cleanly');
+  assert.equal(saveButton().props.disabled, true);
+  assert.equal(says(footStatus()), '', 'host-a draft is not announced under host-b');
+
+  // Switch goal to g-2 (back on host-a): draft must also be isolated across goals.
+  await act(async () => { renderer.update(inspectorElement('host-a', 'g-2', hostAGoal2)); });
+  assert.equal(textarea().props.value, prettyJson(hostAGoal2), 'switching goal loads g-2 document cleanly');
+  assert.equal(saveButton().props.disabled, true);
+  assert.equal(says(footStatus()), '', 'g-1 draft is not announced under g-2');
+
+  // Switch back to (host-a, g-1), trigger an in-flight save, then switch to (host-a, g-2) before it settles.
+  await act(async () => { renderer.update(inspectorElement('host-a', 'g-1', hostAGoal1)); });
+  assert.equal(textarea().props.value, prettyJson(editedHostAGoal1), 'original (host-a, g-1) draft is preserved');
+  await act(async () => { saveButton().props.onClick(); });
+  await act(async () => { renderer.update(inspectorElement('host-a', 'g-2', hostAGoal2)); });
+  assert.equal(textarea().props.value, prettyJson(hostAGoal2));
+  assert.equal(says(footStatus()), '');
+
+  await act(async () => { resolveSlowPut(); await tick(); await tick(); });
+  assert.deepEqual(putCalls, [{ goalId: 'g-1', stage: 'explore', surfaceId: 'hA-g1-edited' }]);
+  assert.deepEqual(savedCalls, [{ stage: 'explore', scope: { hostKey: 'host-a', goalId: 'g-1', stage: 'explore' } }]);
+  assert.equal(textarea().props.value, prettyJson(hostAGoal2), 'completing g-1 save does not clobber g-2 editor');
+  assert.equal(says(footStatus()), '', 'completing g-1 save does not overwrite g-2 status');
+  await unmountAll();
+});

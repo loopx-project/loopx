@@ -950,7 +950,7 @@ class ManagedSessionTurn:
         from ...status import collect_status, AUTONOMOUS_REPLAN_PERIODIC_LOOKBACK
         from ...control_plane.quota.live_decision import build_live_quota_should_run_decision
         from ...control_plane.scheduler.execution_context import scheduler_execution_context_for_turn
-        from ...control_plane.work_items.action_selection_contract import current_action_selection_admission
+        from ...control_plane.work_items.action_selection_contract import decision_selection_admission
         from ...control_plane.goals.first_party_host_admission import capture_first_party_host_goal_ref
         from .steward_commands import native_goal_source
         actor = request["actor"]
@@ -969,13 +969,7 @@ class ManagedSessionTurn:
                 goal_id=actor["goal_id"]),
             scheduler_execution_context=scheduler_execution_context_for_turn(
                 host=str(request.get("host") or "codex-app-server"), execution_mode="isolated-headless"))
-        interaction = decision.get("interaction_contract")
-        raw_agent = interaction.get("agent_channel") if isinstance(interaction, dict) else None
-        agent = raw_agent if isinstance(raw_agent, dict) else {}
-        _, admitted = current_action_selection_admission(decision,
-            requested_todo_id=request["todo_id"], agent_must_attempt=agent.get("must_attempt") is True,
-            agent_delivery_allowed=agent.get("delivery_allowed"))
-        return admitted
+        return decision_selection_admission(decision, requested_todo_id=request["todo_id"]).admitted
 
     def _validation_source(
         self, request: dict[str, Any], todo_id: str, *, allow_observation: bool = False,
@@ -1056,7 +1050,26 @@ class ManagedSessionTurn:
 
     def recheck_observation(self, request: dict[str, Any]) -> None:
         basis = self.validation_basis
-        if basis is None or self._validation_source(request, basis["todo_id"], allow_observation=True) != basis:
+        if basis is None:
+            raise ValueError("the observed original task or its acceptance changed")
+        fresh = self._validation_source(request, basis["todo_id"], allow_observation=True)
+        if not self.allow_undeclared_progress:
+            if fresh != basis:
+                raise ValueError("the observed original task or its acceptance changed")
+            return
+        # Write-authorized undeclared turns may update Todo lifecycle state directly
+        # via LoopX CLI (aligned with `loopx quota`); still guard immutable task
+        # identity and acceptance declaration fields against drift or tampering.
+        immutable_keys = (
+            "todo_id",
+            "role",
+            "text",
+            "plan",
+            "completion_validation_required",
+            "completion_validation_sha256",
+            "task_repository",
+        )
+        if any(fresh.get(key) != basis.get(key) for key in immutable_keys):
             raise ValueError("the observed original task or its acceptance changed")
 
     def validator(self, request: dict[str, Any], *, turn_id: str):

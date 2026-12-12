@@ -3,6 +3,7 @@ import contextlib
 from datetime import datetime, timedelta, timezone
 import json
 import logging
+from pathlib import Path
 
 import pytest
 
@@ -1650,9 +1651,9 @@ def test_advancement_followup_recovers_after_failed_inline_replan_and_pre_dispat
 
     actor = {
         "schema_version": "loopx_steward_managed_actor_v0",
-        "goal_id": "steward-agent-e0e2226022a24adf9209cbe7",
+        "goal_id": "steward-agent-fixture00000000000000000000",
         "agent_id": "steward",
-        "session_id": "19fc2a50410c4ee387d14d40053cae0d",
+        "session_id": "session-fixture-0001",
     }
     todo = {
         "todo_id": "todo_followup_1",
@@ -1836,3 +1837,1010 @@ def test_acquire_steward_task_lease_rotates_idempotency_key_when_expired_lease_c
     assert lease["idempotency_key"] == "advancement.same-instance.admission-retry.turn-retry-42"
     acquire_argv = calls[1]
     assert acquire_argv[acquire_argv.index("--expected-version") + 1] == "1"
+
+
+def test_followup_rearm_reconciles_persisted_native_effects_before_terminal_rearm(
+    tmp_path: Path,
+) -> None:
+    from types import SimpleNamespace
+
+    from loopx.capabilities.native_chat.steward_monitor_signals import rearm_exhausted_followup_if_needed
+    from loopx.capabilities.native_chat.steward_monitor_turns import (
+        ADVANCEMENT_PRECOMMIT_RETRY_COOLDOWN_SECONDS,
+        advancement_turn_id,
+        is_exhausted_zero_write_followup_todo,
+        is_terminal_rearmable_followup_todo,
+        resolve_advancement_turn_id,
+    )
+    from loopx.capabilities.native_chat.steward_turn import native_steward_client_id
+    from loopx.control_plane.effect_program import SettlementIdentity
+
+    actor = {
+        "schema_version": "loopx_steward_managed_actor_v0",
+        "goal_id": "steward-agent-fixture00000000000000000000",
+        "agent_id": "steward",
+        "session_id": "session-fixture-0001",
+    }
+    monitor_todo = {"todo_id": "todo_mon_1"}
+    todo = {
+        "todo_id": "todo_followup_1",
+        "status": "open",
+        "task_class": "advancement_task",
+        "target_key": "steward-monitor-followup:todo_mon_1",
+        "updated_at": "2026-12-08T10:45:43Z",
+        "note": "",
+    }
+    base = advancement_turn_id(todo)
+    base_client = native_steward_client_id(actor, base)
+    completed_iso = "2026-12-08T10:46:00Z"
+    completed_epoch = datetime.fromisoformat(completed_iso.replace("Z", "+00:00")).timestamp()
+    after_cooldown = completed_epoch + ADVANCEMENT_PRECOMMIT_RETRY_COOLDOWN_SECONDS + 10
+
+    class FakeStore:
+        def __init__(
+            self,
+            turn: dict[str, object],
+            *,
+            events: list[dict[str, object]] | None = None,
+        ) -> None:
+            self._turn = turn
+            self._events = events
+
+        def turn_for_client(self, session_id: str, client_turn_id: str):
+            assert session_id == actor["session_id"]
+            return self._turn if client_turn_id == base_client else None
+
+        def events_after(self, session_id: str, turn_id: str, after: object):
+            assert session_id == actor["session_id"]
+            assert after is None
+            return list(self._events or []) if turn_id == self._turn.get("turn_id") else []
+
+    def _run_rearm(
+        store: FakeStore,
+        *,
+        allow_terminal_rearm: bool,
+        poll_turn_instance_id: str = "manual-run-now.prop1",
+        runtime_root: Path | None = None,
+        lease_acquires: list[str] | None = None,
+    ) -> tuple[bool, list[list[str]]]:
+        updates: list[list[str]] = []
+        controller = (
+            SimpleNamespace(store=store, coordination_runtime_root=runtime_root)
+            if runtime_root is not None
+            else SimpleNamespace(store=store)
+        )
+
+        def _acquire(_a, _t, key):
+            if lease_acquires is not None:
+                lease_acquires.append(str(key))
+            return {"lease": {"version": 3}}
+
+        rearmed = rearm_exhausted_followup_if_needed(
+            controller,
+            actor=actor,
+            monitor_todo=monitor_todo,
+            poll_turn_instance_id=poll_turn_instance_id,
+            read_todos=lambda _a: [todo],
+            acquire_lease=_acquire,
+            release_lease=lambda _a, _t, _l: {},
+            run_command=lambda _c, argv: updates.append(list(argv)) or {"ok": True},
+            allow_terminal_rearm=allow_terminal_rearm,
+        )
+        return rearmed, updates
+
+    # 1. Exact reviewer counterexample: completed native Turn with recorded state writes and quota spend
+    #    (and absent optional outer Chat delivery fields) MUST NOT qualify for terminal re-arm.
+    committed_without_chat_delivery = {
+        "turn_id": "turn-committed-1",
+        "session_id": actor["session_id"],
+        "status": "completed",
+        "completed_at": completed_iso,
+        "response": {
+            "schema_version": "loopx_chat_agent_response_v0",
+            "message": "done",
+            "native_loopx": {
+                "ok": True,
+                "status": "committed",
+                "result_kind": "validated_progress",
+                "effects": {
+                    "host_invoked": True,
+                    "state_written": True,
+                    "quota_spent": True,
+                    "scheduler_acknowledged": True,
+                },
+                "schema_version": "loopx_turn_execution_v0",
+            },
+        },
+    }
+    partial_state_written = {
+        "status": "completed",
+        "completed_at": completed_iso,
+        "response": {
+            "schema_version": "loopx_chat_agent_response_v0",
+            "native_loopx": {
+                "ok": False,
+                "status": "failed",
+                "effects": {
+                    "host_invoked": True,
+                    "state_written": True,
+                    "quota_spent": False,
+                    "scheduler_acknowledged": False,
+                },
+                "schema_version": "loopx_turn_execution_v0",
+            },
+        },
+    }
+    partial_quota_spent = {
+        "status": "completed",
+        "completed_at": completed_iso,
+        "response": {
+            "schema_version": "loopx_chat_agent_response_v0",
+            "native_loopx": {
+                "ok": False,
+                "status": "failed",
+                "effects": {
+                    "host_invoked": True,
+                    "state_written": False,
+                    "quota_spent": True,
+                    "scheduler_acknowledged": False,
+                },
+                "schema_version": "loopx_turn_execution_v0",
+            },
+        },
+    }
+    partial_scheduler_acked = {
+        "status": "completed",
+        "completed_at": completed_iso,
+        "response": {
+            "schema_version": "loopx_chat_agent_response_v0",
+            "native_loopx": {
+                "ok": False,
+                "status": "stopped",
+                "effects": {
+                    "host_invoked": True,
+                    "state_written": False,
+                    "quota_spent": False,
+                    "scheduler_acknowledged": True,
+                },
+                "schema_version": "loopx_turn_execution_v0",
+            },
+        },
+    }
+    for committed_turn in (
+        committed_without_chat_delivery,
+        partial_state_written,
+        partial_quota_spent,
+        partial_scheduler_acked,
+    ):
+        committed_store = FakeStore(committed_turn)
+        assert resolve_advancement_turn_id(committed_store, actor, todo, now=after_cooldown) is None
+        assert is_exhausted_zero_write_followup_todo(committed_store, actor, todo, now=after_cooldown) is False
+        assert is_terminal_rearmable_followup_todo(committed_store, actor, todo, now=after_cooldown) is False
+        rearmed, updates = _run_rearm(committed_store, allow_terminal_rearm=True)
+        assert rearmed is False
+        assert updates == []
+
+    # 2. Missing / unknown native effects MUST fail closed (NOT eligible for silent re-arm).
+    interrupted_turn = {
+        "turn_id": "turn-interrupted-1",
+        "session_id": actor["session_id"],
+        "status": "interrupted",
+        "completed_at": None,
+        "response": None,
+    }
+    uncertain_timeout_turn = {
+        "turn_id": "turn-timeout-1",
+        "session_id": actor["session_id"],
+        "status": "completed",
+        "completed_at": completed_iso,
+        "response": {
+            "schema_version": "loopx_chat_agent_response_v0",
+            "message": "timeout",
+            "native_loopx": {
+                "ok": False,
+                "error": "TypeScript Effect runtime returned no verifiable response for turn_journal.write",
+                "effects": {
+                    "host_invoked": None,
+                    "state_written": None,
+                    "scheduler_acknowledged": None,
+                    "quota_spent": None,
+                },
+                "schema_version": "loopx_turn_execution_v0",
+            },
+        },
+    }
+    missing_effects_turn = {
+        "status": "completed",
+        "completed_at": completed_iso,
+        "response": {
+            "schema_version": "loopx_chat_agent_response_v0",
+            "native_loopx": {
+                "ok": True,
+                "status": "stopped",
+                "result_kind": "wait",
+                "schema_version": "loopx_turn_execution_v0",
+            },
+        },
+    }
+    missing_native_payload_turn = {
+        "status": "completed",
+        "completed_at": completed_iso,
+        "response": {"schema_version": "loopx_chat_agent_response_v0", "message": "opaque"},
+    }
+    for unknown_turn in (
+        interrupted_turn,
+        uncertain_timeout_turn,
+        missing_effects_turn,
+        missing_native_payload_turn,
+    ):
+        unknown_store = FakeStore(unknown_turn)
+        assert resolve_advancement_turn_id(unknown_store, actor, todo, now=after_cooldown) is None
+        assert is_exhausted_zero_write_followup_todo(unknown_store, actor, todo, now=after_cooldown) is False
+        assert is_terminal_rearmable_followup_todo(unknown_store, actor, todo, now=after_cooldown) is False
+        rearmed, updates = _run_rearm(unknown_store, allow_terminal_rearm=True)
+        assert rearmed is False
+        assert updates == []
+
+    # 3. Persisted native_loopx.result / native_loopx.replan_result events reconcile crashed turns
+    #    where outer response is absent and block contradictions.
+    committed_event_store = FakeStore(
+        interrupted_turn,
+        events=[
+            {
+                "kind": "native_loopx.result",
+                "payload": committed_without_chat_delivery["response"]["native_loopx"],
+            }
+        ],
+    )
+    assert is_terminal_rearmable_followup_todo(committed_event_store, actor, todo, now=after_cooldown) is False
+    assert _run_rearm(committed_event_store, allow_terminal_rearm=True) == (False, [])
+
+    committed_replan_event_store = FakeStore(
+        interrupted_turn,
+        events=[
+            {
+                "kind": "native_loopx.replan_result",
+                "payload": committed_without_chat_delivery["response"]["native_loopx"],
+            }
+        ],
+    )
+    assert is_terminal_rearmable_followup_todo(committed_replan_event_store, actor, todo, now=after_cooldown) is False
+
+    zero_write_failed_payload = {
+        "ok": False,
+        "status": "failed",
+        "result_kind": "validation_failed",
+        "effects": {
+            "host_invoked": True,
+            "state_written": False,
+            "quota_spent": False,
+            "scheduler_acknowledged": False,
+        },
+        "schema_version": "loopx_turn_execution_v0",
+    }
+    zero_write_event_store = FakeStore(
+        interrupted_turn,
+        events=[{"kind": "native_loopx.result", "payload": zero_write_failed_payload}],
+    )
+    assert is_exhausted_zero_write_followup_todo(zero_write_event_store, actor, todo, now=after_cooldown) is False
+    assert is_terminal_rearmable_followup_todo(zero_write_event_store, actor, todo, now=after_cooldown) is True
+    assert _run_rearm(zero_write_event_store, allow_terminal_rearm=False, poll_turn_instance_id="monitor.poll1") == (False, [])
+    rearmed, updates = _run_rearm(zero_write_event_store, allow_terminal_rearm=True)
+    assert rearmed is True
+    assert len(updates) == 1
+    assert "rearm-followup:manual-run-now.prop1" in updates[0]
+
+    # 4. Confirmed zero-write wait/failed Turns still qualify on material_change / manual-run-now.*.
+    wait_turn = {
+        "turn_id": "turn-wait-1",
+        "session_id": actor["session_id"],
+        "status": "completed",
+        "completed_at": completed_iso,
+        "response": {
+            "schema_version": "loopx_chat_agent_response_v0",
+            "message": "waiting",
+            "native_loopx": {
+                "ok": True,
+                "status": "stopped",
+                "result_kind": "wait",
+                "effects": {
+                    "host_invoked": True,
+                    "state_written": False,
+                    "quota_spent": False,
+                    "scheduler_acknowledged": False,
+                },
+                "schema_version": "loopx_turn_execution_v0",
+            },
+        },
+    }
+    wait_store = FakeStore(wait_turn)
+    assert resolve_advancement_turn_id(wait_store, actor, todo, now=after_cooldown) is None
+    assert is_exhausted_zero_write_followup_todo(wait_store, actor, todo, now=after_cooldown) is True
+    assert is_terminal_rearmable_followup_todo(wait_store, actor, todo, now=after_cooldown) is True
+
+    # A wait response contradicted by a committed replan event MUST be rejected in BOTH
+    # exhausted-zero-write and terminal-fallback re-arm paths with zero lease acquires or updates.
+    wait_with_committed_replan = FakeStore(
+        wait_turn,
+        events=[
+            {
+                "kind": "native_loopx.replan_result",
+                "payload": committed_without_chat_delivery["response"]["native_loopx"],
+            }
+        ],
+    )
+    assert is_exhausted_zero_write_followup_todo(wait_with_committed_replan, actor, todo, now=after_cooldown) is False
+    assert is_terminal_rearmable_followup_todo(wait_with_committed_replan, actor, todo, now=after_cooldown) is False
+    for allow_fallback, poll_id in ((False, "monitor.poll1"), (True, "manual-run-now.prop1")):
+        leases: list[str] = []
+        assert _run_rearm(
+            wait_with_committed_replan,
+            allow_terminal_rearm=allow_fallback,
+            poll_turn_instance_id=poll_id,
+            lease_acquires=leases,
+        ) == (False, [])
+        assert leases == []
+
+    # A zero-write validation failure still within cooldown (so precommit retry is not yet open)
+    # can be re-armed immediately on fresh signal / manual run.
+    within_cooldown = completed_epoch + 10
+    zero_write_failed_turn = {
+        "turn_id": "turn-failed-zero-1",
+        "session_id": actor["session_id"],
+        "status": "completed",
+        "completed_at": completed_iso,
+        "response": {
+            "schema_version": "loopx_chat_agent_response_v0",
+            "message": "validation failed",
+            "native_loopx": zero_write_failed_payload,
+        },
+    }
+    failed_zero_store = FakeStore(zero_write_failed_turn)
+    assert resolve_advancement_turn_id(failed_zero_store, actor, todo, now=within_cooldown) is None
+    assert is_exhausted_zero_write_followup_todo(failed_zero_store, actor, todo, now=within_cooldown) is False
+    assert is_terminal_rearmable_followup_todo(failed_zero_store, actor, todo, now=within_cooldown) is True
+
+    # 5. Canonical Turn journal reconciliation through the real TS journal owner:
+    #    - committed journal blocks re-arm even when outer response is None;
+    #    - failed zero-write journal reconciles interrupted / uncertain-timeout Turns as eligible.
+    def _write_followup_journal(
+        root: Path,
+        *,
+        digest_char: str,
+        status: str,
+        completed_phases: list[str],
+        extra: dict[str, object] | None = None,
+    ) -> str:
+        turn_key = f"sha256:{digest_char * 64}"
+        identity = SettlementIdentity(
+            goal_id=str(actor["goal_id"]),
+            agent_id=str(actor["agent_id"]),
+            todo_id=str(todo["todo_id"]),
+            turn_instance_id=base,
+        )
+        journal: dict[str, object] = {
+            "schema_version": "loopx_turn_journal_v0",
+            "goal_id": str(actor["goal_id"]),
+            "turn_key": turn_key,
+            "status": status,
+            "completed_phases": completed_phases,
+            "plan": {
+                "turn_envelope": {
+                    "goal_id": str(actor["goal_id"]),
+                    "agent_id": str(actor["agent_id"]),
+                    "action": {"selected_todo": {"todo_id": str(todo["todo_id"])}},
+                },
+                "transaction": {
+                    "turn_key": turn_key,
+                    "turn_instance_id": base,
+                    "settlement_plan": {
+                        "schema_version": "quota_settlement_plan_v1",
+                        "identity": identity.as_dict(),
+                    },
+                },
+            },
+        }
+        if extra:
+            journal.update(extra)
+        path = root / "goals" / str(actor["goal_id"]) / "turns" / f"{digest_char * 64}.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(journal, indent=2) + "\n", encoding="utf-8")
+        return turn_key
+
+    committed_root = tmp_path / "committed_journal"
+    _write_followup_journal(
+        committed_root,
+        digest_char="b",
+        status="committed",
+        completed_phases=[
+            "host_execute",
+            "typed_result",
+            "validation",
+            "durable_writeback",
+            "quota_spend",
+            "scheduler_apply",
+            "scheduler_ack",
+        ],
+        extra={
+            "result_kind": "validated_progress",
+            "settlement_result": {"ok": True},
+            "scheduler": {"acknowledged": True},
+        },
+    )
+    assert is_exhausted_zero_write_followup_todo(
+        FakeStore(wait_turn), actor, todo, now=after_cooldown, runtime_root=committed_root
+    ) is False
+    assert is_terminal_rearmable_followup_todo(
+        FakeStore(interrupted_turn), actor, todo, now=after_cooldown, runtime_root=committed_root
+    ) is False
+    assert is_terminal_rearmable_followup_todo(
+        FakeStore(wait_turn), actor, todo, now=after_cooldown, runtime_root=committed_root
+    ) is False
+    for allow_fallback, poll_id in ((False, "monitor.poll1"), (True, "manual-run-now.prop1")):
+        leases = []
+        assert _run_rearm(
+            FakeStore(wait_turn),
+            allow_terminal_rearm=allow_fallback,
+            poll_turn_instance_id=poll_id,
+            runtime_root=committed_root,
+            lease_acquires=leases,
+        ) == (False, [])
+        assert leases == []
+    assert _run_rearm(
+        FakeStore(interrupted_turn), allow_terminal_rearm=True, runtime_root=committed_root
+    ) == (False, [])
+
+    zero_write_root = tmp_path / "zero_write_journal"
+    zero_write_key = f"sha256:{'c' * 64}"
+    _write_followup_journal(
+        zero_write_root,
+        digest_char="c",
+        status="failed",
+        completed_phases=["host_execute", "typed_result"],
+        extra={
+            "result_kind": "validation_failed",
+            "receipt": {"turn_key": zero_write_key, "failed_phase": "validation"},
+        },
+    )
+    for allow_fallback, poll_id in ((False, "monitor.poll1"), (True, "manual-run-now.prop1")):
+        leases = []
+        rearmed, updates = _run_rearm(
+            FakeStore(wait_turn),
+            allow_terminal_rearm=allow_fallback,
+            poll_turn_instance_id=poll_id,
+            runtime_root=zero_write_root,
+            lease_acquires=leases,
+        )
+        assert rearmed is True
+        assert len(leases) == 1
+        assert len(updates) == 1
+        assert f"rearm-followup:{poll_id}" in updates[0]
+    for reconciled_turn in (interrupted_turn, uncertain_timeout_turn):
+        reconciled_store = FakeStore(reconciled_turn)
+        assert is_terminal_rearmable_followup_todo(
+            reconciled_store, actor, todo, now=after_cooldown, runtime_root=zero_write_root
+        ) is True
+        rearmed, updates = _run_rearm(
+            reconciled_store, allow_terminal_rearm=True, runtime_root=zero_write_root
+        )
+        assert rearmed is True
+        assert len(updates) == 1
+        assert "rearm-followup:manual-run-now.prop1" in updates[0]
+
+    # An inconsistent or in-progress Turn journal MUST fail closed even when outer response is absent.
+    inconsistent_root = tmp_path / "inconsistent_journal"
+    _write_followup_journal(
+        inconsistent_root,
+        digest_char="d",
+        status="failed",
+        completed_phases=["host_execute", "typed_result"],
+        extra={"result_kind": "validation_failed"},
+    )
+    assert is_terminal_rearmable_followup_todo(
+        FakeStore(interrupted_turn), actor, todo, now=after_cooldown, runtime_root=inconsistent_root
+    ) is False
+
+    # 6. Running/queued turns and turns with outer Steward delivery outputs remain blocked.
+    for blocked_turn in (
+        {"status": "running", "response": None},
+        {"status": "queued", "response": None},
+        {
+            "status": "completed",
+            "completed_at": completed_iso,
+            "response": {"steward_owner_report_queued": True, "native_loopx": wait_turn["response"]["native_loopx"]},
+        },
+        {
+            "status": "completed",
+            "completed_at": completed_iso,
+            "response": {"context_handoff": {"id": "h1"}, "native_loopx": wait_turn["response"]["native_loopx"]},
+        },
+        {
+            "status": "completed",
+            "completed_at": completed_iso,
+            "response": {"steward_user_action_receipts": [{"id": "a1"}], "native_loopx": wait_turn["response"]["native_loopx"]},
+        },
+    ):
+        assert is_terminal_rearmable_followup_todo(FakeStore(blocked_turn), actor, todo, now=after_cooldown) is False
+
+
+def test_render_prompt_preserves_retry_remediation_with_model_input_and_stride_hint() -> None:
+    from loopx.capabilities.native_chat.steward_turn_context import _GOVERNANCE_CONTRACT_REMINDER
+    from loopx.control_plane.turn_driver.host_candidate import render_prompt
+    from loopx.control_plane.turn_driver.recovery import host_result_contract_retry_remediation
+
+    assert "previous_decision.evidence_ref" in _GOVERNANCE_CONTRACT_REMINDER
+    assert "adoption='unknown'" in _GOVERNANCE_CONTRACT_REMINDER
+
+    remediation = host_result_contract_retry_remediation({
+        "plan": {
+            "transaction": {
+                "settlement_plan": {"identity": {"binding_kind": "autonomous_replan", "todo_id": None}}
+            }
+        },
+        "validation_stage": "task_postcondition",
+        "receipt": {"failed_phase": "validation"},
+        "task_validation": {
+            "ok": False,
+            "summary": "independent native semantic replan preview rejected (stride_review_basis_mismatch): Execution and goal-gain claims require subsequent evidence",
+        },
+    })
+    assert remediation is not None
+    assert "stride_review_basis_mismatch" in remediation
+    assert "previous_review.adoption='unknown'" in remediation
+
+    rendered = render_prompt(
+        {
+            "primary_action": "Settle periodic autonomous replan.",
+            "retry_remediation": remediation,
+            "_model_input": {
+                "task_context": {"goal_id": "steward-agent-test", "mode": "autonomous_replan"},
+                "detail_ref": {},
+            },
+        },
+        allow_completion=False,
+    )
+    assert remediation in rendered
+
+
+def test_steward_advancement_retries_governance_replan_validation_failure_once(monkeypatch, tmp_path) -> None:
+    from types import SimpleNamespace
+
+    import loopx.cli_commands.turn as turn_cmd
+    from loopx.capabilities.native_chat.codex_adapter import CodexAppServerAdapter
+    from loopx.capabilities.native_chat.steward_turn_execution import execute_steward_turn
+
+    reg_path = tmp_path / "reg.json"
+    rt_path = tmp_path / "rt"
+    calls: list[dict[str, object]] = []
+
+    def fake_handle_turn_command(args, **kwargs) -> None:
+        calls.append({
+            "todo_id": args.todo_id,
+            "turn_instance_id": args.turn_instance_id,
+            "resume_turn_key": getattr(args, "resume_turn_key", None),
+            "retry_failed_turn": getattr(args, "retry_failed_turn", False),
+        })
+        idx = len(calls)
+        print_payload = kwargs["print_payload"]
+        if idx == 1:
+            print_payload({
+                "ok": False,
+                "error_code": "turn_todo_selection_deferred",
+                "selection_rejection": {
+                    "state": "deferred",
+                    "reason_code": "autonomous_replan",
+                    "recovery_action": "reenter_guard_without_selection",
+                },
+                "effects": {"host_invoked": False, "state_written": False, "quota_spent": False, "scheduler_acknowledged": False},
+            })
+        elif idx == 2:
+            print_payload({
+                "ok": False,
+                "status": "failed",
+                "result_kind": "validation_failed",
+                "resume_turn_key": "sha256:gov-retry-key-1",
+                "receipt": {"failed_phase": "validation"},
+                "validation": {"status": "failed", "summary": "rejected (stride_review_basis_mismatch)"},
+                "effects": {"host_invoked": True, "state_written": False, "quota_spent": False, "scheduler_acknowledged": False},
+            })
+        elif idx == 3:
+            print_payload({
+                "ok": True,
+                "status": "committed",
+                "result_kind": "replan_required",
+                "effects": {"host_invoked": True, "state_written": True, "quota_spent": True, "scheduler_acknowledged": True},
+            })
+        else:
+            print_payload({
+                "ok": True,
+                "status": "committed",
+                "result_kind": "validated_completion",
+                "effects": {"host_invoked": True, "state_written": True, "quota_spent": True, "scheduler_acknowledged": True},
+            })
+
+    monkeypatch.setattr(turn_cmd, "handle_turn_command", fake_handle_turn_command)
+    import loopx.capabilities.native_chat.steward_commands as sc
+
+    monkeypatch.setattr(sc, "native_goal_source", lambda _c, _g: (reg_path, rt_path))
+    monkeypatch.setattr(sc, "native_command", lambda _c, _argv: {"matched": False})
+
+    events: list[tuple[str, dict[str, object]]] = []
+
+    class DummyAdapter(CodexAppServerAdapter):
+        def __init__(self) -> None:
+            self.session = SimpleNamespace(_launch_guard=None, thread_id="thread-1")
+
+        @property
+        def upstream_thread_id(self) -> str:
+            return "thread-1"
+
+    actor = {
+        "schema_version": "loopx_steward_managed_actor_v0",
+        "goal_id": "steward-agent-test",
+        "agent_id": "steward",
+        "session_id": "s1",
+    }
+
+    class DummyStore:
+        def load_turn(self, _sid: str, _tid: str):
+            return {
+                "turn_id": "t1",
+                "session_id": "s1",
+                "loopx_request": {
+                    "actor": actor,
+                    "host": "codex-app-server",
+                    "todo_id": "todo_followup_1",
+                    "turn_instance_id": "advancement.abc",
+                    "work_kind": "native_turn",
+                },
+            }
+
+        def append_event(self, _sid: str, _tid: str, *, kind: str, payload: dict[str, object]) -> None:
+            events.append((kind, dict(payload)))
+
+        def events_after(self, _sid: str, _tid: str, _after):
+            return [{"kind": k, "payload": p} for k, p in events]
+
+    host = SimpleNamespace(
+        store=DummyStore(),
+        controller=SimpleNamespace(registry_path=reg_path, coordination_runtime_root=rt_path),
+        bindings=None,
+        _admit=lambda _req, **_kw: {
+            "actor": actor,
+            "observation_only": False,
+            "workspace_path": str(tmp_path),
+        },
+        _task_lease_proof=lambda _req, _lease: {},
+        _cleared_replan_guard=lambda _actor: None,
+    )
+    out = execute_steward_turn(
+        host,
+        session_id="s1",
+        turn_id="t1",
+        adapter=DummyAdapter(),
+        event_sink=None,
+        context={},
+        normalize_advancement=lambda x: dict(x),
+        normalize_report=lambda x: dict(x),
+        is_replan_deferral=lambda res: res.get("error_code") == "turn_todo_selection_deferred",
+    )
+    assert len(calls) == 4
+    assert calls[1]["turn_instance_id"] == "advancement.abc.replan"
+    assert calls[2] == {
+        "todo_id": None,
+        "turn_instance_id": None,
+        "resume_turn_key": "sha256:gov-retry-key-1",
+        "retry_failed_turn": True,
+    }
+    assert calls[3]["todo_id"] == "todo_followup_1"
+    assert out["native_loopx"]["status"] == "committed"
+    assert out["native_loopx"]["result_kind"] == "validated_completion"
+
+
+def test_followup_rearm_fails_closed_on_transient_goal_route_failure_with_separate_runtimes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+
+    from loopx.capabilities.native_chat import steward_commands
+    from loopx.capabilities.native_chat.steward_monitor_signals import (
+        rearm_exhausted_followup_if_needed,
+    )
+    from loopx.capabilities.native_chat.steward_monitor_turns import advancement_turn_id
+    from loopx.capabilities.native_chat.steward_turn import native_steward_client_id
+    from loopx.chat_store import ChatSessionStore
+    from loopx.control_plane.effect_program import SettlementIdentity
+
+    goal_id = "steward-agent-splitroute0000000000000000"
+    chat_runtime_root = tmp_path / "chat_runtime"
+    goal_runtime_root = tmp_path / "goal_runtime"
+    chat_runtime_root.mkdir(parents=True, exist_ok=True)
+    goal_runtime_root.mkdir(parents=True, exist_ok=True)
+
+    project_registry = tmp_path / "project" / "registry.json"
+    project_registry.parent.mkdir(parents=True, exist_ok=True)
+    project_registry_payload = json.dumps(
+        {
+            "common_runtime_root": str(goal_runtime_root),
+            "goals": [{"id": goal_id, "repo": str(project_registry.parent)}],
+        },
+        indent=2,
+    )
+    project_registry.write_text(project_registry_payload, encoding="utf-8")
+
+    global_registry = tmp_path / "global" / "registry.json"
+    global_registry.parent.mkdir(parents=True, exist_ok=True)
+    global_registry.write_text(
+        json.dumps(
+            {
+                "registry_role": "global-local",
+                "common_runtime_root": str(chat_runtime_root),
+                "goals": [
+                    {
+                        "id": goal_id,
+                        "repo": str(project_registry.parent),
+                        "source_registry": str(project_registry),
+                    }
+                ],
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+
+    store = ChatSessionStore(chat_runtime_root / "chat")
+    session = store.create_session(
+        session_id="session-split-route-1",
+        goal_id=goal_id,
+        agent_id="steward",
+        adapter_kind="codex",
+        upstream_thread_id="thread-split-route-1",
+    )
+    actor = {
+        "schema_version": "loopx_steward_managed_actor_v0",
+        "goal_id": goal_id,
+        "agent_id": "steward",
+        "session_id": session["session_id"],
+    }
+    monitor_todo = {"todo_id": "todo_mon_split_1"}
+    todo = {
+        "todo_id": "todo_followup_split_1",
+        "status": "open",
+        "task_class": "advancement_task",
+        "target_key": "steward-monitor-followup:todo_mon_split_1",
+        "updated_at": "2026-12-08T10:45:43Z",
+        "note": "",
+    }
+    base = advancement_turn_id(todo)
+    base_client = native_steward_client_id(actor, base)
+
+    chat_turn, _ = store.create_turn(
+        session["session_id"],
+        client_turn_id=base_client,
+        message="Follow up on monitor signal",
+    )
+    store.update_turn(
+        session["session_id"],
+        chat_turn["turn_id"],
+        status="completed",
+        completed_at="2026-12-08T10:46:00Z",
+        response={
+            "schema_version": "loopx_chat_agent_response_v0",
+            "message": "waiting",
+            "native_loopx": {
+                "ok": True,
+                "status": "stopped",
+                "result_kind": "wait",
+                "effects": {
+                    "host_invoked": True,
+                    "state_written": False,
+                    "quota_spent": False,
+                    "scheduler_acknowledged": False,
+                },
+                "schema_version": "loopx_turn_execution_v0",
+            },
+        },
+    )
+
+    def _write_journal(
+        *,
+        digest_char: str,
+        status: str,
+        completed_phases: list[str],
+        extra: dict[str, object],
+    ) -> Path:
+        turns_dir = goal_runtime_root / "goals" / goal_id / "turns"
+        if turns_dir.exists():
+            for existing in turns_dir.glob("*.json"):
+                existing.unlink()
+        turn_key = f"sha256:{digest_char * 64}"
+        identity = SettlementIdentity(
+            goal_id=goal_id,
+            agent_id="steward",
+            todo_id=str(todo["todo_id"]),
+            turn_instance_id=base,
+        )
+        journal: dict[str, object] = {
+            "schema_version": "loopx_turn_journal_v0",
+            "goal_id": goal_id,
+            "turn_key": turn_key,
+            "status": status,
+            "completed_phases": completed_phases,
+            "plan": {
+                "turn_envelope": {
+                    "goal_id": goal_id,
+                    "agent_id": "steward",
+                    "action": {"selected_todo": {"todo_id": str(todo["todo_id"])}},
+                },
+                "transaction": {
+                    "turn_key": turn_key,
+                    "turn_instance_id": base,
+                    "settlement_plan": {
+                        "schema_version": "quota_settlement_plan_v1",
+                        "identity": identity.as_dict(),
+                    },
+                },
+            },
+            **extra,
+        }
+        path = turns_dir / f"{digest_char * 64}.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(journal, indent=2) + "\n", encoding="utf-8")
+        return path
+
+    _write_journal(
+        digest_char="e",
+        status="committed",
+        completed_phases=[
+            "host_execute",
+            "typed_result",
+            "validation",
+            "durable_writeback",
+            "quota_spend",
+            "scheduler_apply",
+            "scheduler_ack",
+        ],
+        extra={
+            "result_kind": "validated_progress",
+            "settlement_result": {"ok": True},
+            "scheduler": {"acknowledged": True},
+        },
+    )
+
+    controller = SimpleNamespace(
+        store=store,
+        registry_path=global_registry,
+        coordination_runtime_root=chat_runtime_root,
+    )
+    resolved_registry, resolved_goal_root = steward_commands.native_goal_source(controller, goal_id)
+    assert resolved_registry == project_registry.resolve()
+    assert resolved_goal_root == goal_runtime_root.resolve()
+    assert resolved_goal_root != chat_runtime_root.resolve()
+
+    def _run_rearm(
+        ctrl: object,
+        *,
+        allow_terminal_rearm: bool,
+        poll_turn_instance_id: str,
+    ) -> tuple[bool, list[str], list[list[str]]]:
+        leases: list[str] = []
+        updates: list[list[str]] = []
+
+        def _acquire(_a: object, _t: object, key: str) -> dict[str, object]:
+            leases.append(str(key))
+            return {"lease": {"version": 3}}
+
+        rearmed = rearm_exhausted_followup_if_needed(
+            ctrl,  # type: ignore[arg-type]
+            actor=actor,
+            monitor_todo=monitor_todo,
+            poll_turn_instance_id=poll_turn_instance_id,
+            read_todos=lambda _a: [todo],
+            acquire_lease=_acquire,
+            release_lease=lambda _a, _t, _l: {},
+            run_command=lambda _c, argv: updates.append(list(argv)) or {"ok": True},
+            allow_terminal_rearm=allow_terminal_rearm,
+        )
+        return rearmed, leases, updates
+
+    # 1. Transient native_goal_source failure on the first read (even though it would recover
+    #    before acquire_lease runs) MUST fail closed in both normal poll and Run now paths.
+    real_native_goal_source = steward_commands.native_goal_source
+    for allow_fallback, poll_id in (
+        (False, "monitor.poll-transient-oserror"),
+        (True, "manual-run-now.transient-oserror"),
+    ):
+        route_attempts = 0
+
+        def _transient_fail_once(ctrl: object, gid: str) -> tuple[Path, Path]:
+            nonlocal route_attempts
+            route_attempts += 1
+            if route_attempts == 1:
+                raise OSError("transient goal registry read failure")
+            return real_native_goal_source(ctrl, gid)  # type: ignore[arg-type]
+
+        with monkeypatch.context() as patch:
+            patch.setattr(steward_commands, "native_goal_source", _transient_fail_once)
+            rearmed, leases, updates = _run_rearm(
+                controller,
+                allow_terminal_rearm=allow_fallback,
+                poll_turn_instance_id=poll_id,
+            )
+        assert rearmed is False
+        assert leases == []
+        assert updates == []
+        assert route_attempts == 1
+
+    # 2. Missing source_registry on disk (real native_goal_source ValueError) MUST also fail closed.
+    project_registry.unlink()
+    try:
+        for allow_fallback, poll_id in (
+            (False, "monitor.poll-missing-source"),
+            (True, "manual-run-now.missing-source"),
+        ):
+            rearmed, leases, updates = _run_rearm(
+                controller,
+                allow_terminal_rearm=allow_fallback,
+                poll_turn_instance_id=poll_id,
+            )
+            assert rearmed is False
+            assert leases == []
+            assert updates == []
+    finally:
+        project_registry.write_text(project_registry_payload, encoding="utf-8")
+
+    # 3. Once the canonical Goal route recovers, both paths reconcile against goal_runtime_root
+    #    and STILL block the committed Turn with 0 lease acquires and 0 Todo updates.
+    for allow_fallback, poll_id in (
+        (False, "monitor.poll-recovered-committed"),
+        (True, "manual-run-now.recovered-committed"),
+    ):
+        rearmed, leases, updates = _run_rearm(
+            controller,
+            allow_terminal_rearm=allow_fallback,
+            poll_turn_instance_id=poll_id,
+        )
+        assert rearmed is False
+        assert leases == []
+        assert updates == []
+
+    # 4. A genuinely zero-write Turn journal in goal_runtime_root still re-arms cleanly once healthy.
+    zero_key = f"sha256:{'f' * 64}"
+    _write_journal(
+        digest_char="f",
+        status="failed",
+        completed_phases=["host_execute", "typed_result"],
+        extra={
+            "result_kind": "validation_failed",
+            "receipt": {"turn_key": zero_key, "failed_phase": "validation"},
+        },
+    )
+    for allow_fallback, poll_id in (
+        (False, "monitor.poll-recovered-zero-write"),
+        (True, "manual-run-now.recovered-zero-write"),
+    ):
+        rearmed, leases, updates = _run_rearm(
+            controller,
+            allow_terminal_rearm=allow_fallback,
+            poll_turn_instance_id=poll_id,
+        )
+        assert rearmed is True
+        assert len(leases) == 1
+        assert len(updates) == 1
+        assert f"rearm-followup:{poll_id}" in updates[0]
+
+    # 5. Without a declared registry_path, the legal default coordination_runtime_root is preserved.
+    default_root_controller = SimpleNamespace(
+        store=store,
+        coordination_runtime_root=goal_runtime_root,
+    )
+    rearmed, leases, updates = _run_rearm(
+        default_root_controller,
+        allow_terminal_rearm=False,
+        poll_turn_instance_id="monitor.poll-default-runtime",
+    )
+    assert rearmed is True
+    assert len(leases) == 1
+    assert len(updates) == 1
+    assert "rearm-followup:monitor.poll-default-runtime" in updates[0]

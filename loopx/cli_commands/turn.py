@@ -125,6 +125,8 @@ def _handle_turn_command_scoped(
     preparation_state_written: bool | None = False
 
     def project_preparation_effects(value: dict[str, Any]) -> None:
+        if choice := getattr(args, "_agent_choice", None):
+            choice.project(value)
         effects = value.setdefault("effects", {})
         if preparation_state_written is not False and effects.get("state_written") is not True:
             effects["state_written"] = preparation_state_written
@@ -162,7 +164,7 @@ def _handle_turn_command_scoped(
             registry_path=registry_path,
             runtime_root_override=runtime_root_arg,
         )
-        from .turn_cadence import managed_cadence_start, uses_effect_bound_start_identity
+        from .turn_cadence import managed_cadence_start, managed_start_requests, uses_effect_bound_start_identity
 
         preparation_admission: dict[str, Any] | None = None
         execution_preparer = native_execution_preparer
@@ -201,7 +203,7 @@ def _handle_turn_command_scoped(
                 cadence = managed_cadence_start(
                     runtime_root=runtime_root, goal_id=args.goal_id, agent_id=args.agent_id,
                     automation_id=args.automation_id, manual_reason=args.manual_interval_bypass_reason,
-                    request_id=identity.effect_id,
+                    **managed_start_requests(args, identity),
                 )
                 preparation_admission = cadence.admit({"attempt": 1})
                 return preparation_admission.get("admitted") is True
@@ -512,10 +514,14 @@ def _handle_turn_command_scoped(
                     operator_inbox_urgency_projector=native_operator_inbox_urgency_projector,
                 )
 
-            decision_owner = read_decision_owner()
+            from .turn_action_selection import resolve_fresh_turn
+            decision_owner, fresh = resolve_fresh_turn(
+                args, read_owner=read_decision_owner, registry_path=registry_path,
+                runtime_root=runtime_root, goal_ref=goal_ref,
+            )
             operator_inbox_urgency_projector = decision_owner.operator_inbox_urgency_projector
             scheduler_context = decision_owner.scheduler_execution_context
-            decision = compose_turn_decision(decision_owner.resolve(), scheduler_execution_context=scheduler_context)
+            decision = compose_turn_decision(fresh, scheduler_execution_context=scheduler_context)
             resume_requested, session_binding = resolve_turn_resume_session_binding(args)
             if execution_preparer is not None and args.turn_command == "run-once" and args.execute:
                 prepared_todo = execution_preparer(decision)

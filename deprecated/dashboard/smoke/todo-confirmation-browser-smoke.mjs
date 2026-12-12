@@ -8,8 +8,9 @@ import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { launchBrowser } from "../../../examples/dashboard-browser-smoke-support.mjs";
 import { resolveTestPython } from "../../../scripts/test-python.mjs";
+import { findLoopxRepoRoot } from "../repo-root-anchor.mjs";
 
-const root = fileURLToPath(new URL("../../../../", import.meta.url));
+const root = findLoopxRepoRoot(fileURLToPath(new URL(".", import.meta.url)));
 const assetDir = resolve(process.env.LOOPX_CHAT_CONFIRMATION_ASSETS ?? resolve(root, "loopx/web/chat"));
 const output = resolve(process.env.LOOPX_CHAT_CONFIRMATION_OUTPUT ?? resolve(root, "output/playwright/todo-confirmation"));
 const browser = await launchBrowser(createRequire(import.meta.url)("playwright").chromium);

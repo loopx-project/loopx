@@ -144,6 +144,18 @@ test('a confirmation cannot raise the permission it was previewed with', async (
   assert.equal(service.binding(done.threadId)!.permission, 'read_only');
 });
 
+test('full access is a Workbench choice confirmed against the reviewed Core write grant', async () => {
+  const { service, dataDir } = harness();
+  const preview = await service.preview({ ...launch, cwd: granted, permission: 'full_access' });
+  const proposal = proposals.get(preview.proposalId);
+  assert.equal(proposal.normalized_parameters.permission, 'workspace_write_on_confirmation');
+  proposal.normalized_parameters.permission = 'read_only';
+  await rejects(service.apply({ proposalId: preview.proposalId, permission: 'full_access' }), 409);
+  proposal.normalized_parameters.permission = 'workspace_write_on_confirmation';
+  const result = await service.apply({ proposalId: preview.proposalId, permission: 'full_access' });
+  assert.equal(new LoopxBindings(join(dataDir, 'loopx-threads.json')).get(result.threadId)?.permission, 'full_access');
+});
+
 test('a launch whose first message failed sends it on retry instead of reporting success', async () => {
   const { service, threads, turns } = harness('before');
   const preview = await service.preview({ ...launch, cwd: granted, permission: 'workspace_auto' });
@@ -197,6 +209,12 @@ test('joining a Goal works in its registered root, read-only unless the Goal was
   assert.equal(joined.workspace, granted);
   assert.equal(joined.permission, 'read_only');
   assert.equal(threads.at(-1)!.cwd, granted);
+  await rejects(service.join({ goalId: 'g-a', agent: 'codex', permission: 'full_access' }), 409, 'permission_mismatch');
+  service.bindings.update(joined.threadId, { permission: 'workspace_auto' });
+  await rejects(service.join({ goalId: 'g-a', agent: 'codex', permission: 'full_access' }), 409, 'permission_mismatch');
+  service.bindings.update(joined.threadId, { permission: 'full_access' });
+  assert.equal((await service.join({ goalId: 'g-a', agent: 'codex', permission: 'full_access' })).permission, 'full_access');
+  assert.equal((await service.join({ goalId: 'g-a', agent: 'codex' })).permission, 'workspace_auto');
   await rejects(service.join({ goalId: 'g-unknown', agent: 'codex' }), 409, 'goal_root_unknown');
 });
 
