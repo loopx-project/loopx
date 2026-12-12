@@ -441,7 +441,13 @@ export function createEffectRuntimeHandlers(
     ["quota.execution_loss_closeout.commit", lazyHandler(() => import("./quota/execution_loss_closeout.ts"), ({commitExecutionLossCloseout}) => commitExecutionLossCloseout)],
     ["quota.side_effect_free_turn_archival.commit", lazyHandler(() => import("./quota/side_effect_free_turn_archival.ts"), ({commitSideEffectFreeTurnArchival}) => commitSideEffectFreeTurnArchival)],
     ["quota.heartbeat_receipt.select", lazyHandler(() => import("./quota/heartbeat_receipt_identity.ts"), ({projectHeartbeatReceiptSelection}) => projectHeartbeatReceiptSelection)],
+    ["quota.heartbeat_receipt.view", lazyHandler(() => import("./quota/heartbeat_receipt_policy.ts"), ({projectHeartbeatReceiptView}) => projectHeartbeatReceiptView)],
+    ["quota.heartbeat_receipt.plan_bind", lazyHandler(() => import("./quota/heartbeat_receipt_policy.ts"), ({planTurnHeartbeatSettlementBind}) => planTurnHeartbeatSettlementBind)],
+    ["quota.heartbeat_receipt.plan_retain", lazyHandler(() => import("./quota/heartbeat_receipt_policy.ts"), ({planPendingActionSelectionRetention}) => planPendingActionSelectionRetention)],
+    ["quota.heartbeat_receipt.plan_upgrade", lazyHandler(() => import("./quota/heartbeat_receipt_policy.ts"), ({planIdentitylessReceiptUpgrade}) => planIdentitylessReceiptUpgrade)],
     ["quota.semantic_replan_guard.validate", lazyHandler(() => import("./quota/semantic_replan_guard.ts"), ({validateSemanticReplanGuard}) => validateSemanticReplanGuard)],
+    ["quota.semantic_replan_guard.merge", lazyHandler(() => import("./quota/semantic_replan_guard.ts"), ({mergeSemanticReplanGuardDetails}) => mergeSemanticReplanGuardDetails)],
+    ["quota.semantic_replan_guard.repair_details", lazyHandler(() => import("./quota/semantic_replan_guard.ts"), ({repairOrphanedIdentityUpgradeReplanGuard}) => repairOrphanedIdentityUpgradeReplanGuard)],
     [
       "quota.prior_host_turn_closeout.preflight",
       lazyHandler(() => import("./quota/unsettled_host_turn_recovery.ts"), ({preflightPriorHostTurnCloseout}) => preflightPriorHostTurnCloseout),
