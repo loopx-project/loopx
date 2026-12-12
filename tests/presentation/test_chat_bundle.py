@@ -511,7 +511,7 @@ def test_packaged_oar_dependencies_are_not_chat_source_inputs(tmp_path):
 @pytest.mark.parametrize("name", ["contract.ts", "contract.json"])
 def test_provider_contract_update_invalidates_packaged_frontend(source, tmp_path, name):
     # A changed caller contract must not ship with previously built controls.
-    contract = tmp_path / "loopx/zcode_goal_mode" / name
+    contract = tmp_path / "loopx/hosts/zcode_goal_mode" / name
     contract.parent.mkdir(parents=True)
     contract.write_text("original contract", encoding="utf-8")
     builder.build(None)

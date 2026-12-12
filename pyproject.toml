@@ -71,7 +71,7 @@ test = [
 
 [project.scripts]
 loopx = "loopx.entrypoint:main"
-loopx-kunluncode = "loopx.kunluncode_goal_mode.cli:main"
+loopx-kunluncode = "loopx.hosts.kunluncode_goal_mode.cli:main"
 loopx-lark-provider = "loopx.extensions.lark.provider:main"
 loopx-openviking-history-export = "loopx.extensions.openviking_semantic_preference.history_export:main"
 loopx-openviking-semantic-preference = "loopx.extensions.openviking_semantic_preference.provider:main"
@@ -118,8 +118,15 @@ exclude = ["loopx.control_plane.oar.node_modules*"]
 "loopx.hosts.opencode" = ["*.js", "*.mjs", "README.md"]
 "loopx.hosts.opencode2" = ["*.mjs", "README.md"]
 "loopx.hosts.pi" = ["*.ts", "*.mjs", "README.md"]
-"loopx.kunluncode_goal_mode" = ["README.md"]
-"loopx.zcode_goal_mode" = ["README.md", "*.ts", "contract.json", "images/*.png"]
+"loopx.hosts.claude_goal_mode" = [
+  "README.md",
+  "settings.example.json",
+  ".claude-plugin/plugin.json",
+  "commands/*.md",
+  "hooks/*.json",
+]
+"loopx.hosts.kunluncode_goal_mode" = ["README.md"]
+"loopx.hosts.zcode_goal_mode" = ["README.md", "*.ts", "contract.json", "images/*.png"]
 
 [tool.setuptools.data-files]
 "share/loopx/skills/loopx-material" = [

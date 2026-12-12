@@ -29,8 +29,8 @@ _DASHBOARD_FILES = (
     "tsconfig.json",
 )
 _SHARED_CONTRACT_FILES = (
-    "loopx/zcode_goal_mode/contract.ts",
-    "loopx/zcode_goal_mode/contract.json",
+    "loopx/hosts/zcode_goal_mode/contract.ts",
+    "loopx/hosts/zcode_goal_mode/contract.json",
 )
 SOURCE_ROOTS = tuple(f"apps/presentation/dashboard/{sub}" for sub in _DASHBOARD_SUBROOTS)
 SOURCE_FILES = (
