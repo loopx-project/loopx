@@ -471,6 +471,55 @@ test('Pi sees pending input until the final queue item is withdrawn or delivered
   }
 });
 
+for (const { source, keepQueue } of [
+  { source: 'extension', keepQueue: false },
+  { source: 'prompt', keepQueue: false },
+  { source: 'extension', keepQueue: true },
+]) {
+  test(`Pi settlement with ${source} and ${keepQueue ? 'keepQueue' : 'Stop'}`, { timeout: 10_000 }, async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'pi-stop-'));
+    const log = join(dir, 'stats');
+    const sessionFile = join(dir, 'session.jsonl');
+    const key = piSessionKey(sessionFile);
+    const bridge = join(dir, key + '.json');
+    const binding = { schemaVersion: 'loopx_pi_goal_bridge_v0', sessionKey: key, goalId: 'docs', autoResume: true };
+    writeFileSync(bridge, JSON.stringify(binding));
+    const store = new Store(dir);
+    const adapter = new PiRpcAdapter([process.execPath, fixture], {
+      LOOPX_PI_STATE_DIR: dir, FAKE_PI_SESSION_FILE: sessionFile, FAKE_PI_BRIDGE_FILE: bridge,
+      FAKE_PI_QUEUE_LOG: log, FAKE_PI_LOOPX_SOURCE: source,
+    });
+    const manager = new ThreadManager(store, new Map([['pi', adapter]]), [dir], new AttachmentStore(dir));
+    try {
+      const { id } = await manager.createThread({ agent: 'pi', cwd: dir });
+      await manager.startTurn(id, { text: 'first' });
+      await waitUntil(() => existsSync(log + '1'), 'waiting on stats after agent_settled');
+      const marker = readFileSync(log + '1', 'utf8');
+      await manager.startTurn(id, { text: 'queued', queue: true, fromUser: true });
+      assert.deepEqual((await manager.cancelTurn(id, { keepQueue })).dropped, keepQueue ? [] : ['queued']);
+      const pause = !keepQueue && source === 'extension';
+      assert.equal(existsSync(log + '.pause'), pause);
+      if (pause) assert.equal(readFileSync(log + '.pause', 'utf8'), 'true');
+      assert.deepEqual(JSON.parse(readFileSync(bridge, 'utf8')), pause
+        ? { ...binding, autoResume: false, pauseReason: 'explicit_pause' } : binding);
+      writeFileSync(log + '1.release', '');
+      if (keepQueue) {
+        await waitUntil(() => existsSync(log + '2'), 'queued turn');
+        assert.equal(existsSync(marker), true);
+        writeFileSync(log + '2.release', '');
+      }
+      await waitUntil(() => store.getThread(id)?.status === 'idle', 'settlement');
+      assert.equal(existsSync(marker), false);
+      assert.equal(manager.listEvents(id, 0).filter(e => e.type === 'turn.started').length, keepQueue ? 2 : 1);
+    } finally {
+      writeFileSync(log + '1.release', '');
+      await manager.shutdown();
+      store.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+}
+
 for (const overlap of ['admission', 'context'] as const) {
   test(`queued guidance survives Pi continuation during ${overlap} lookup`, { timeout: 12_000 }, async () => {
     const dir = mkdtempSync(join(tmpdir(), 'pi-queue-'));

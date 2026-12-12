@@ -3885,19 +3885,22 @@ export class ThreadManager {
       for (const item of this.queues.get(threadId) ?? []) {
         if (item[subscribedSignal]) this.store.stopQueuedWorkerSignal(item[subscribedSignal], 'withdrawn');
       }
-      if (this.queues.has(threadId)) this.setQueue(threadId, []);
     }
-    await this.stopTurn(threadId);
+    // Transfer ownership to Stop before publishing an empty queue. A native
+    // host may have settled while Workbench is still collecting usage.
+    const stopped = this.stopTurn(threadId, !opts.keepQueue);
+    if (!opts.keepQueue && this.queues.has(threadId)) this.setQueue(threadId, []);
+    await stopped;
     return { dropped, ...(mentions.length ? { mentions } : {}) };
   }
 
-  private async stopTurn(threadId: string): Promise<void> {
+  private async stopTurn(threadId: string, explicit = false): Promise<void> {
     const run = this.running.get(threadId);
     if (run) run.cancelRequested = true;
     this.inputs.cancel(threadId, undefined, true);
     this.cancelApprovals(threadId);
     const session = this.sessions.get(threadId);
-    if (session) await session.cancel();
+    if (session) await session.cancel({ stopContinuation: explicit && !!run });
   }
 
   private approvalTurnIsCurrent(threadId: string, turnId: string): boolean {

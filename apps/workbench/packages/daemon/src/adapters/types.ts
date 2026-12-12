@@ -134,7 +134,8 @@ export interface AgentSession {
    * process is gone: the caller refuses instead of respawning it silently.
    */
   voiceTransport?(context?: VoiceContext): VoiceTransport | null;
-  cancel(): Promise<void>;
+  /** Explicit Stop also disarms native continuation, even after host settlement. */
+  cancel(options?: { stopContinuation?: boolean }): Promise<void>;
   close(): Promise<void>;
 }
 

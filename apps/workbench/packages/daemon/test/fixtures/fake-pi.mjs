@@ -185,6 +185,9 @@ rl.on('line', (line) => {
       }
       return reply({ models: MODELS });
     case 'get_commands':
+      if (!ephemeral && process.env.FAKE_PI_LOOPX_SOURCE) {
+        return reply({ commands: [{ name: 'loopx', source: process.env.FAKE_PI_LOOPX_SOURCE }] });
+      }
       if (!ephemeral) return reply(null, false, 'probe ran without --no-session');
       return reply({
         commands: [
@@ -370,6 +373,8 @@ rl.on('line', (line) => {
         return;
       }
       if (cmd.message === '/loopx pause') {
+        const log = process.env.FAKE_PI_QUEUE_LOG;
+        if (log) writeFileSync(log + '.pause', String(existsSync(process.env.LOOPX_WORKBENCH_PI_PENDING_INPUT)));
         if (process.env.FAKE_PI_BRIDGE_FILE && existsSync(process.env.FAKE_PI_BRIDGE_FILE)) {
           const bridge = JSON.parse(readFileSync(process.env.FAKE_PI_BRIDGE_FILE, 'utf8'));
           writeFileSync(process.env.FAKE_PI_BRIDGE_FILE, JSON.stringify({ ...bridge, autoResume: false, pauseReason: 'explicit_pause' }, null, 2));

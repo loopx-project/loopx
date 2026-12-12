@@ -572,15 +572,23 @@ class PiSession implements AgentSession {
   // The extension decides whether to continue before Pi sends agent_settled
   // over RPC. Publish only a process-local hint, never the queue or its data.
   private queuedInput = false;
+  private markerPresent = false;
+  private stopping?: Promise<void>;
 
   setQueuedInput(pending: boolean): void {
-    if (!this.queueMarker || this.queuedInput === pending || (pending && this.exited)) return;
+    this.queuedInput = pending;
+    this.syncQueueMarker();
+  }
+
+  private syncQueueMarker(): void {
+    const pending = !this.exited && (this.queuedInput || !!this.stopping);
+    if (!this.queueMarker || this.markerPresent === pending) return;
     try {
       if (pending) writeFileSync(this.queueMarker, '', { flag: 'wx', mode: 0o600 });
       else unlinkSync(this.queueMarker);
-      this.queuedInput = pending;
+      this.markerPresent = pending;
     } catch (err) {
-      if (!pending && (err as NodeJS.ErrnoException).code === 'ENOENT') this.queuedInput = false;
+      if (!pending && (err as NodeJS.ErrnoException).code === 'ENOENT') this.markerPresent = false;
       else console.warn('[pi] could not signal pending input');
     }
   }
@@ -763,7 +771,8 @@ class PiSession implements AgentSession {
       // The turn is over for pi; detach active ownership synchronously so an immediate
       // native continuation (`agent_start`) gets its own turn and hooks, while late stats
       // stay scoped to the settled turn before reporting it done.
-      void this.reportUsage(settled.hooks).finally(() => {
+      void this.reportUsage(settled.hooks).finally(async () => {
+        if (this.stopping) await this.stopping.catch(() => undefined);
         settled.resolve();
         void this.refreshAndPushGoal();
       });
@@ -1007,7 +1016,32 @@ class PiSession implements AgentSession {
     return input.images.length ? this.nativeImages().then(submit) : submit(true);
   }
 
-  async cancel(): Promise<void> {
+  async cancel(options?: { stopContinuation?: boolean }): Promise<void> {
+    if (this.stopping) return this.stopping;
+    if (!options?.stopContinuation || !this.queueMarker) return this.abortTurn();
+    this.stopping = this.stopContinuation();
+    this.syncQueueMarker();
+    try { await this.stopping; }
+    finally {
+      this.stopping = undefined;
+      this.syncQueueMarker();
+    }
+  }
+
+  private async stopContinuation(): Promise<void> {
+    await this.abortTurn();
+    // An abort normally disarms the loop in agent_end. After agent_settled
+    // there is nothing to abort. Keep the queue fence until the extension
+    // has acknowledged pause. Never send a slash prompt to an unbound Pi.
+    if (this.exited || (await this.goalState())?.status !== 'active') return;
+    const data = await this.request('get_commands', {}).catch(() => null);
+    if (Array.isArray(data?.commands)
+      && data.commands.some((c: { name: string; source: string }) => c?.name === 'loopx' && c.source === 'extension')) {
+      await this.controlGoal('pause');
+    }
+  }
+
+  private async abortTurn(): Promise<void> {
     if (!this.turn && !this.compacting) return;
     if (this.turn) this.turn.cancelRequested = true;
     if (this.turn && !this.turn.submitted) { this.finishTurn('cancelled'); return; }
