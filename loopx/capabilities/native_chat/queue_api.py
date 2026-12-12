@@ -24,19 +24,23 @@ class ChatQueueRequestMixin:
             if execute:
                 body = self._read_json()
                 if set(body) == {"agent_id", "prepare_continuation"} and body["prepare_continuation"] is True:
-                    return self._send_json(service.prepare_continuation(session_id, agent_id=body["agent_id"]))
-                if set(body) in (
+                    result = service.prepare_continuation(session_id, agent_id=body["agent_id"])
+                elif set(body) in (
                     {"agent_id", "continue_goal"},
                     {"agent_id", "continue_goal", "reply_route"},
                     {"agent_id", "continue_goal", "reply_routes"},
                     {"agent_id", "continue_goal", "reply_route", "reply_routes"},
                 ):
-                    return self._send_json(service.configure_continuation(session_id, **body))
-                if set(body) - {"agent_id", "operation_id", "todo_id"}:
-                    raise ValueError("unsupported managed Turn arguments")
-                turn, created = service.submit(session_id, **body)
-                return self._send_json({"ok": True, "session_id": session_id,
-                    "turn": public_chat_turn(turn), "created": created}, status=202)
+                    result = service.configure_continuation(session_id, **body)
+                else:
+                    if set(body) - {"agent_id", "operation_id", "todo_id"}:
+                        raise ValueError("unsupported managed Turn arguments")
+                    turn, created = service.submit(session_id, **body)
+                    self._send_json({"ok": True, "session_id": session_id,
+                        "turn": public_chat_turn(turn), "created": created}, status=202)
+                    return
+                self._send_json(result)
+                return
             query = parse_qs(urlparse(self.path).query, keep_blank_values=True)
             sources = query.get("calendar_task_sources", ["false"])
             if sources not in (["true"], ["false"]):
