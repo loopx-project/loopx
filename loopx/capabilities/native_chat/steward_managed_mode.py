@@ -822,6 +822,7 @@ class ManagedSessionTurn:
                scheduled_window: dict[str, Any] | None = None,
                _automatic: bool = False, _creation_request: dict[str, Any] | None = None,
                _registered_watch: dict[str, Any] | None = None,
+               _observed_activity_at: str | None = None,
                _advancement_choices: dict[str, str] | None = None) -> tuple[dict[str, Any], bool]:
         from ...attached_session import managed_session_goal_commit
         from .steward_commands import native_goal_source
@@ -832,6 +833,8 @@ class ManagedSessionTurn:
                 row = self.store.load_session(session_id)
                 if not row or row.get("continue_goal") is not True or row.get("active_turn_id") or self.store.queued_turns(session_id):
                     raise ValueError("the original managed Session is unavailable for automatic continuation")
+                if _observed_activity_at is not None and _observed_activity_at != row.get("last_activity_at"):
+                    raise ValueError("the managed conversation advanced during admission")
                 if _registered_watch is not None:
                     request["registered_watch"] = _registered_watch
                 if _advancement_choices is not None:
