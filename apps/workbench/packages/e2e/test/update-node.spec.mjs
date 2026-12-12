@@ -63,6 +63,10 @@ if [[ " $* " == *" show -p FragmentPath "* ]]; then
   [[ -f "$UNIT" ]] && echo "$UNIT"
   exit 0
 fi
+if [[ " $* " == *" show -p MainPID "* ]]; then
+  if [[ -e "$LOOPX_WORKBENCH_TEST_STATE/no-pid" ]]; then echo 0; else echo 4242; fi
+  exit 0
+fi
 if [[ " $* " == *" show -p WorkingDirectory "* ]]; then
   pin=""
   if [[ -d "$DROP_DIR" ]]; then
@@ -75,6 +79,14 @@ if [[ " $* " == *" show -p WorkingDirectory "* ]]; then
   exit 0
 fi
 exit 0
+`;
+  const readlinkShim = `#!/usr/bin/env sh
+if [ "$1" != "/proc/4242/cwd" ]; then exec /usr/bin/readlink "$@"; fi
+if [ -f "$LOOPX_WORKBENCH_TEST_STATE/running-cwd" ]; then
+  cat "$LOOPX_WORKBENCH_TEST_STATE/running-cwd"
+else
+  systemctl --user show -p WorkingDirectory --value loopx-workbench
+fi
 `;
   const curlShim = `#!/usr/bin/env sh
 case "$*" in
@@ -90,7 +102,7 @@ echo "$*" >> "$LOOPX_WORKBENCH_TEST_STATE/npm.log"
 if [ "$1" = "install" ]; then exit 0; fi
 exec "${realNpm}" "$@"
 `;
-  for (const [name, body] of [['systemctl', systemctlShim], ['curl', curlShim], ['npm', npmShim], ['sleep', '#!/usr/bin/env sh\nexit 0\n']]) {
+  for (const [name, body] of [['systemctl', systemctlShim], ['readlink', readlinkShim], ['curl', curlShim], ['npm', npmShim], ['sleep', '#!/usr/bin/env sh\nexit 0\n']]) {
     const file = join(bin, name);
     writeFileSync(file, body);
     chmodSync(file, 0o755);
@@ -349,4 +361,29 @@ test('branch selection preserves local-ahead releases and refuses divergent upst
   assert.match(refused.stdout, /^fail the clone has moved away from origin\/main; it needs a person$/m);
   assert.equal(git(clone, 'rev-parse', 'HEAD'), head);
   assert.equal(existsSync(join(home, `.local/share/loopx-workbench-${divergent}`)), false);
+});
+
+test('an unchanged live process cannot acknowledge a switch even when the socket stays healthy', t => {
+  const { clone, state, advanceUpstream, runUpdater } = makeFixture(t);
+  advanceUpstream('candidate');
+  writeFileSync(join(state, 'running-cwd'), join(clone, 'apps/workbench') + '\n');
+  const result = runUpdater(clone);
+  assert.match(result.stdout, /^fail .*rolled back/m, result.stdout);
+  assert.doesNotMatch(result.stdout, /^done:|^current:/m);
+  assert.equal(readFileSync(join(state, 'restart.log'), 'utf8').trim().split('\n').length, 2);
+});
+
+test('a release marker alone cannot serve as a current or healthy process readback', t => {
+  const { clone, state, advanceUpstream, runUpdater } = makeFixture(t);
+  advanceUpstream('new-build');
+  assert.match(runUpdater(clone).stdout, /^done:/m);
+  writeFileSync(join(state, 'running-cwd'), join(clone, 'apps/workbench') + '\n');
+  assert.match(runUpdater(clone).stdout, /^fail .*running/m);
+  rmSync(join(state, 'running-cwd'));
+  writeFileSync(join(state, 'no-pid'), '');
+  assert.match(runUpdater(clone).stdout, /^fail /m);
+  rmSync(join(state, 'no-pid'));
+  writeFileSync(join(state, 'unhealthy'), '');
+  assert.match(runUpdater(clone).stdout, /^fail /m);
+  assert.equal(readFileSync(join(state, 'restart.log'), 'utf8').trim(), 'restart --no-build');
 });

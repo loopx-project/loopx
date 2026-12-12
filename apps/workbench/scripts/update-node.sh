@@ -84,7 +84,22 @@ else
   fail "no workbench package in $git_root"
 fi
 
+# A daemon-reload changes the unit's WorkingDirectory before the old process exits.
+# The installed service runs npm from the application root. Verify that live process too.
+running_from() {
+  pid="$(systemctl --user show -p MainPID --value "$service")" || return 1
+  case "$pid" in ''|0|*[!0-9]*) return 1 ;; esac
+  actual="$(readlink "/proc/$pid/cwd" 2>/dev/null)" || return 1
+  [ "$actual" -ef "$1" ]
+}
+serving() {
+  [ "$(systemctl --user show -p WorkingDirectory --value "$service")" = "$1" ] \
+    && curl -sf -m 2 --unix-socket "$socket" http://localhost/api/health >/dev/null 2>&1 \
+    && running_from "$1"
+}
+
 if [ "$(basename "$workdir")" = "loopx-workbench-$new" ] || [ "$(basename "$workdir")" = "loochat-$new" ] || [ "$running_rev" = "$new" ]; then
+  serving "$workdir" || fail "cannot verify the running $service release; check the user service and socket"
   echo "current: the service already runs loopx-workbench-$new"
   exit 0
 fi
@@ -161,9 +176,8 @@ pin_write() {
   fi
 }
 healthy() {
-  [ "$(systemctl --user show -p WorkingDirectory --value "$service")" = "$1" ] || return 1
   for _ in $(seq 1 30); do
-    curl -sf -m 2 --unix-socket "$socket" http://localhost/api/health >/dev/null 2>&1 && return 0
+    serving "$1" && return 0
     sleep 1
   done
   return 1
@@ -174,6 +188,7 @@ put_back() {
     || fail "rollback failed; check the $service service before retrying"
 }
 
+running_from "$workdir" || fail "the running $service changed or could not be verified before the switch"
 say "switching the service onto loopx-workbench-$new"
 mkdir -p "$pin_dir" || fail "cannot create service pin directory"
 [ ! -L "$pin" ] || fail "the service pin is a symbolic link; it needs a person"
@@ -188,6 +203,6 @@ if ! systemctl --user daemon-reload || ! "$snap/scripts/restart.sh" --no-build; 
 fi
 if ! healthy "$snap"; then
   put_back
-  fail "no answer after the switch; rolled back onto ${workdir##*/}"
+  fail "new release could not be verified; rolled back onto ${workdir##*/}"
 fi
 echo "done: the service runs loopx-workbench-$new (was ${workdir##*/})"
