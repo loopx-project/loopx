@@ -217,9 +217,9 @@ interface QueuedTurn {
   videos: string[];
 }
 
-function isPlainGuidance(q: QueuedTurn): boolean {
-  return !!q.text.trim() && !q.text.trimStart().startsWith('/') && q.text === q.displayText
-    && !q.images.length && !q.videos.length && !q.references?.length && !q.mentions?.length && !q.collaboration
+function isDirectGuidance(q: QueuedTurn): boolean {
+  return (!!q.text.trim() || q.images.length > 0) && !q.text.trimStart().startsWith('/') && q.text === q.displayText
+    && !q.videos.length && !q.references?.length && !q.mentions?.length && !q.collaboration
     && !q.beforeStart && q.expectedLastTurnId === undefined && !q.assistantSay && !q.voiceSummary && !q.channel
     && !q.childTaskReport && !q.coalesce && !q[subscribedSignal] && !q.routerSignalKeys?.length;
 }
@@ -3246,8 +3246,9 @@ export class ThreadManager {
       await adapter.available();
     }
     if (!adapter?.capabilities.images) throw new HttpError(400, `${agent} does not accept images`);
-    let option = await this.modelOption(adapter, model);
-    if (adapter.modelForImages) option = await adapter.modelForImages(model);
+    const option = adapter.modelForImages
+      ? await adapter.modelForImages(model)
+      : await this.modelOption(adapter, model);
     if (option?.images === false && !option.imagesVia) throw new HttpError(400, `${option.label} cannot read images; pick another model`);
     this.attachments.check(images);
   }
@@ -3706,18 +3707,42 @@ export class ThreadManager {
       || this.adapters.get(thread.agent)?.capabilities.steering === true && !this.coordination?.isMember(thread.id));
   }
 
-  /** Only plain text can bypass the next turn's attachment grants, routing and admission. */
-  private steerQueued(thread: ThreadRecord, q: QueuedTurn): Promise<void> | undefined {
+  /** Files requiring grants, commands and routed messages still need their own turn. */
+  private steeringSession(thread: ThreadRecord, q: QueuedTurn): AgentSession | undefined {
     const id = thread.id;
-    if (!isPlainGuidance(q) || q.workMode !== (thread.workMode ?? 'execute')) return;
-    if (this.closing || this.dispatchingQueues.has(id) || this.autoHandover.held(id) || this.voiceThreads.has(id)
+    if (!isDirectGuidance(q) || q.workMode !== (thread.workMode ?? 'execute')) return;
+    if (this.closing || this.autoHandover.held(id) || this.voiceThreads.has(id)
       || thread.archivedAt || thread.writing || this.coordination?.isMember(id)) return;
     const turnId = this.activeTurnId(id);
     if (!turnId) return;
     // Usage for a just-settled turn can still be draining when the next native turn starts.
     const native = this.nativeTurns.get(id);
     if (native?.size && (native.size !== 1 || native.values().next().value !== turnId)) return;
-    return this.sessions.get(id)?.steer?.(q.text);
+    return this.sessions.get(id);
+  }
+
+  /** Undefined means the host did not attempt delivery. A rejection needs an explicit retry. */
+  private async steerQueued(
+    thread: ThreadRecord, q: QueuedTurn, turnId: string, session: AgentSession,
+  ): Promise<StoredAttachment[] | undefined> {
+    const { id, agent, model } = thread;
+    if (q.images.length) {
+      await this.checkImages(agent, model, q.images);
+      const current = this.getThread(id);
+      if (this.activeTurnId(id) !== turnId || session !== this.steeringSession(current, q)
+          || current.model !== model || current.agent !== agent) return;
+    }
+    const batch = q.images.length ? this.attachments.save(id, q.images) : undefined;
+    let accepted = false;
+    try {
+      const sent = session.steer?.({ text: q.text, images: batch?.images ?? [] });
+      if (!sent) return;
+      await sent;
+      accepted = true;
+      return batch?.stored ?? [];
+    } finally {
+      if (!accepted) batch?.discard();
+    }
   }
 
   /** Prioritize owner guidance without turning it into an explicit Stop. */
@@ -3730,16 +3755,24 @@ export class ThreadManager {
     const rest = queue.filter(q => q !== chosen);
     const priority = this.nonInterruptingQueue(thread, chosen);
     const run = this.running.get(threadId);
-    const sent = priority && this.steerQueued(thread, chosen);
-    if (sent && run) {
+    const session = priority && !this.dispatchingQueues.has(threadId) ? this.steeringSession(thread, chosen) : undefined;
+    if (session?.steer && run) {
       // Claim before awaiting the RPC. A turn finish, repeated click or queue
       // drain must not send the same guidance as a second prompt.
       this.dispatchingQueues.add(threadId);
       this.setQueue(threadId, rest);
       try {
-        // A local event error after acceptance must not make the text retryable.
-        await sent.then(() => {
-          if (this.store.getThread(threadId)) this.emitThreadEvent(threadId, run.turnId, 'turn.steered', { text: chosen.text });
+        // A local event error after acceptance must not make the message retryable.
+        await this.steerQueued(thread, chosen, run.turnId, session).then(images => {
+          if (!this.store.getThread(threadId)) return;
+          if (!images) {
+            if (run.cancelRequested) this.restoreQueueError(threadId, chosen, new Error('Turn stopped before delivery'));
+            else this.prioritizeQueued(threadId, chosen, this.queues.get(threadId) ?? []);
+            return;
+          }
+          this.emitThreadEvent(threadId, run.turnId, 'turn.steered', {
+            text: chosen.text, ...(images.length ? { images } : {}),
+          });
         }, error => {
           // Stop may have already returned the remaining queue. This item
           // was claimed separately, so keep one manual retry even then.
@@ -3750,8 +3783,7 @@ export class ThreadManager {
       }
       return;
     }
-    delete chosen.error;
-    this.setQueue(threadId, [chosen, ...rest]);
+    this.prioritizeQueued(threadId, chosen, rest);
     const handover = this.autoHandover.view(threadId);
     // Send now lets the user continue after a stopped or failed automatic handover notice.
     if (handover.state === 'stopped' || handover.state === 'failed') this.autoHandover.clearNotice(threadId);
@@ -3776,6 +3808,11 @@ export class ThreadManager {
     if (!this.dispatchingQueues.has(threadId) && this.store.getThread(threadId)?.status === 'idle') {
       this.emitThreadEvent(threadId, null, 'thread.updated', {});
     }
+  }
+
+  private prioritizeQueued(threadId: string, chosen: QueuedTurn, rest: QueuedTurn[]): void {
+    delete chosen.error;
+    this.setQueue(threadId, [chosen, ...rest]);
   }
 
   private restoreQueueError(threadId: string, q: QueuedTurn, error: unknown): void {

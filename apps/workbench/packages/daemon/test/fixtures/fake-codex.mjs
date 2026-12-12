@@ -710,11 +710,17 @@ rl.on('line', (line) => {
       return;
     }
     case 'turn/steer': {
-      if (!activeTurn || msg.params.expectedTurnId !== activeTurn || msg.params.input?.[0]?.type !== 'text') {
+      if (!activeTurn || msg.params.expectedTurnId !== activeTurn || !msg.params.input?.length) {
         return out({ jsonrpc: '2.0', id: msg.id, error: { code: -32602, message: 'wrong active turn' } });
       }
       out({ jsonrpc: '2.0', id: msg.id, result: { turnId: activeTurn } });
-      return notify('item/agentMessage/delta', { turnId: activeTurn, itemId: 'guided', delta: msg.params.input[0].text });
+      const delta = msg.params.input.map(item => {
+        if (item.type === 'text') return item.text;
+        const bytes = item.type === 'localImage' ? readFileSync(item.path)
+          : Buffer.from(item.url.split(',')[1], 'base64');
+        return '[image:' + bytes.length + ']';
+      }).join('');
+      return notify('item/agentMessage/delta', { turnId: activeTurn, itemId: 'guided', delta });
     }
     case 'turn/interrupt':
       if (activeTurn) {
