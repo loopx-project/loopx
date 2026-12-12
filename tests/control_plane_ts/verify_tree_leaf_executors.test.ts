@@ -280,6 +280,29 @@ test("paired_abba stays fast single_shot for deterministic metrics and auto-esca
   assert.equal(noisySummary.verdict, "inconclusive_noise");
 });
 
+test("paired_abba uses the two-sided 95% cutoff for each near-limit round count", async () => {
+  // NIST table, 0.975 column, rounded to three decimals. In each sample
+  // one outlier adds n, giving a unit standard error and a known t statistic.
+  for (const [rounds, cutoff] of [[17, 2.120], [18, 2.110], [19, 2.101], [20, 2.093]] as [number, number][]) {
+    for (const sign of [-1, 1]) {
+      for (const offset of [-0.0006, 0.0006]) {
+        let samples = 0;
+        let clock = 0;
+        const result = await runPairedAbbaRounds({
+          rounds, higherIsBetter: true, nowMs: () => clock,
+          measureBaseline: async () => { clock++; return 100; },
+          measureCandidate: async () => {
+            clock++;
+            return 100 + sign * (cutoff + offset - 1 + (samples++ < 2 ? rounds : 0));
+          },
+        });
+        assert.ok(Math.abs(result.confidence_margin - cutoff) <= 0.0005);
+        assert.equal(result.verdict, offset < 0 ? "inconclusive_noise" : sign > 0 ? "improved" : "regressed");
+      }
+    }
+  }
+});
+
 test("paired_abba cancels pure linear time drift identically under both equal and asymmetric arm durations", async () => {
   const runLinearDriftCase = async (durA: number, durB: number, trueDelta: number) => {
     let clock = 0;

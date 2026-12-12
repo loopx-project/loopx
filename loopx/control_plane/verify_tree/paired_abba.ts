@@ -326,26 +326,19 @@ function relativeDenominator(reference: number): number {
   return abs > 1e-12 ? abs : 1;
 }
 
-// Conservative two-sided 95% Student-t critical values by degrees of freedom (df = rounds - 1).
+// Student-t 0.975 quantiles, rounded up to nine decimals. Index by df - 1.
+// Keep the entire supported range so a missing row cannot relax the gate.
+const T_CRITICAL_95 = [
+  12.706204737, 4.302652730, 3.182446306, 2.776445106, 2.570581836,
+  2.446911852, 2.364624252, 2.306004136, 2.262157163, 2.228138852,
+  2.200985161, 2.178812830, 2.160368657, 2.144786688, 2.131449546,
+  2.119905300, 2.109815578, 2.100922041, 2.093024055,
+];
+
 function tCritical95(df: number): number {
-  const table: Record<number, number> = {
-    1: 12.706,
-    2: 4.303,
-    3: 3.182,
-    4: 2.776,
-    5: 2.571,
-    6: 2.447,
-    7: 2.365,
-    8: 2.306,
-    9: 2.262,
-    10: 2.228,
-    15: 2.131,
-    19: 2.093,
-  };
-  if (df <= 1) return table[1];
-  if (table[df] !== undefined) return table[df];
-  if (df < 15) return 2.228;
-  return 2.093;
+  const critical = T_CRITICAL_95[df - 1];
+  if (critical === undefined) throw new Error("unsupported paired degrees of freedom");
+  return critical;
 }
 
 function defaultNowMs(): number {
