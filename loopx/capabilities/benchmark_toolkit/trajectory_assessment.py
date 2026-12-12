@@ -5,17 +5,184 @@ No solver state, score authority, scheduler or Explore writer is used here.
 
 from __future__ import annotations
 
+from contextlib import contextmanager
+from dataclasses import dataclass
 import hashlib
 import json
 import os
 from pathlib import Path
 import shutil
 import subprocess
+import tempfile
 import time
-from typing import Any
+from typing import Any, Iterator
 
 from ...control_plane.effect_runtime import effect_runtime_result
+from ...control_plane.runtime.file_paths import (
+    open_binary_read_sharing_delete,
+    windows_extended_path,
+)
+from ...control_plane.runtime.private_permissions import protect_private_path
 from ..native_chat.codex_context import shared_chatgpt_transport
+
+# Windows CreateProcessW rejects \\?\ extended-length prefixes in lpCurrentDirectory
+# and fails with WinError 267 when cwd exceeds Win32 directory limits without OS
+# long-path opt-in. Keep conservative margins below 248 (dir) and 260 (file).
+_WINDOWS_MAX_CWD_CHARS = 240
+_WINDOWS_MAX_FILE_PATH_CHARS = 250
+
+
+def _windows_plain_path(path: Path) -> str:
+    text = str(path)
+    if text[:8].upper() == "\\\\?\\UNC\\":
+        return "\\\\" + text[8:]
+    if text.startswith("\\\\?\\"):
+        return text[4:]
+    return text
+
+
+def _terminate_process(process: subprocess.Popen[str]) -> None:
+    if os.name == "nt":
+        try:
+            subprocess.run(
+                ["taskkill", "/PID", str(process.pid), "/T", "/F"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
+                timeout=10,
+            )
+        except (OSError, subprocess.SubprocessError):
+            pass
+    if process.poll() is None:
+        process.terminate()
+    try:
+        process.wait(timeout=10)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        process.wait()
+
+
+def _replace_with_windows_retry(temporary: Path, target: Path) -> None:
+    deadline = time.monotonic() + 0.5
+    while True:
+        try:
+            temporary.replace(target)
+            return
+        except OSError as error:
+            remaining = deadline - time.monotonic()
+            if (
+                os.name != "nt"
+                or getattr(error, "winerror", None) != 5
+                or remaining <= 0
+            ):
+                raise
+            time.sleep(min(0.05, remaining))
+
+
+def _write_bytes(path: Path, data: bytes) -> None:
+    target = windows_extended_path(path)
+    temporary = windows_extended_path(path.with_suffix(".tmp"))
+    temporary.write_bytes(data)
+    _replace_with_windows_retry(temporary, target)
+
+
+@dataclass(frozen=True)
+class _ProviderProcessPaths:
+    cwd: Path
+    schema_path: Path
+    output_path: Path
+    staged: bool = False
+
+
+@contextmanager
+def _provider_process_paths(
+    directory: Path,
+    *,
+    platform_name: str | None = None,
+    max_cwd_chars: int = _WINDOWS_MAX_CWD_CHARS,
+    max_file_chars: int = _WINDOWS_MAX_FILE_PATH_CHARS,
+) -> Iterator[_ProviderProcessPaths]:
+    r"""Provide process-safe cwd/schema/output paths without shortening stored hashes.
+
+    On POSIX, the child runs directly in the job directory. On Windows,
+    CreateProcessW cannot use \\?\-prefixed or over-limit working directories,
+    so short directories strip the extended prefix while long source-scoped job
+    directories stage only the schema/output exchange in a short private temp
+    directory and sync raw output bytes back into the canonical directory.
+    """
+    active_os = os.name if platform_name is None else platform_name
+    extended_dir = windows_extended_path(directory)
+    if active_os != "nt":
+        yield _ProviderProcessPaths(
+            cwd=directory,
+            schema_path=directory / "output-schema.json",
+            output_path=directory / "model-output.json",
+            staged=False,
+        )
+        return
+
+    plain_dir = _windows_plain_path(extended_dir)
+    plain_schema = _windows_plain_path(extended_dir / "output-schema.json")
+    plain_output = _windows_plain_path(extended_dir / "model-output.json")
+    if (
+        len(plain_dir) <= max_cwd_chars
+        and max(len(plain_schema), len(plain_output)) <= max_file_chars
+    ):
+        yield _ProviderProcessPaths(
+            cwd=Path(plain_dir),
+            schema_path=Path(plain_schema),
+            output_path=Path(plain_output),
+            staged=False,
+        )
+        return
+
+    temp_root_plain = _windows_plain_path(Path(tempfile.gettempdir()))
+    probe_staged = Path(temp_root_plain) / "lxta-00000000"
+    if (
+        len(str(probe_staged)) > max_cwd_chars
+        or max(
+            len(str(probe_staged / "output-schema.json")),
+            len(str(probe_staged / "model-output.json")),
+        )
+        > max_file_chars
+    ):
+        raise OSError(
+            f"Provider staging directory exceeds Windows process path limit ({len(str(probe_staged))} chars); "
+            "configure a shorter TEMP/TMP directory."
+        )
+
+    with tempfile.TemporaryDirectory(prefix="lxta-") as staged_root:
+        staged_dir = Path(staged_root)
+        plain_staged = _windows_plain_path(staged_dir)
+        staged_schema = Path(plain_staged) / "output-schema.json"
+        staged_output = Path(plain_staged) / "model-output.json"
+        if (
+            len(plain_staged) > max_cwd_chars
+            or max(len(str(staged_schema)), len(str(staged_output))) > max_file_chars
+        ):
+            raise OSError(
+                f"Provider staging directory exceeds Windows process path limit ({len(plain_staged)} chars); "
+                "configure a shorter TEMP/TMP directory."
+            )
+        protect_private_path(staged_dir, directory=True)
+        staged_schema.write_bytes(
+            (extended_dir / "output-schema.json").read_bytes()
+        )
+        protect_private_path(staged_schema)
+        try:
+            yield _ProviderProcessPaths(
+                cwd=Path(plain_staged),
+                schema_path=staged_schema,
+                output_path=staged_output,
+                staged=True,
+            )
+        finally:
+            staged_output_io = windows_extended_path(staged_output)
+            if staged_output_io.exists():
+                _write_bytes(
+                    extended_dir / "model-output.json",
+                    staged_output_io.read_bytes(),
+                )
 
 
 def _digest(value: Any) -> str:
@@ -25,20 +192,22 @@ def _digest(value: Any) -> str:
 
 
 def _result_proof(directory: Path, prepared: dict[str, Any]) -> dict[str, str]:
+    extended = windows_extended_path(directory)
     return {
         "input_sha256": _digest(prepared["input"]),
         "assessment_sha256": hashlib.sha256(
-            (directory / "assessment.json").read_bytes()
+            (extended / "assessment.json").read_bytes()
         ).hexdigest(),
     }
 
 
 def _write(path: Path, value: Any) -> None:
-    temporary = path.with_suffix(".tmp")
+    target = windows_extended_path(path)
+    temporary = windows_extended_path(path.with_suffix(".tmp"))
     temporary.write_text(
         json.dumps(value, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
     )
-    temporary.replace(path)
+    _replace_with_windows_retry(temporary, target)
 
 
 def prepare(
@@ -49,7 +218,7 @@ def prepare(
     return effect_runtime_result(
         "benchmark.trajectory.prepare",
         {
-            "input": json.loads(input_path.read_text(encoding="utf-8")),
+            "input": json.loads(windows_extended_path(input_path).read_text(encoding="utf-8")),
             "generation_defaults": output_schema_revision == 2,
             "config": {"model": model, "effort": effort, "service_tier": service_tier,
                        **({"output_schema_revision": output_schema_revision} if output_schema_revision is not None else {}),
@@ -59,23 +228,27 @@ def prepare(
 
 
 def read_job(directory: Path) -> dict[str, Any]:
-    receipt = json.loads((directory / "receipt.json").read_text(encoding="utf-8"))
+    with open_binary_read_sharing_delete(
+        windows_extended_path(directory) / "receipt.json"
+    ) as stream:
+        receipt = json.loads(stream.read().decode("utf-8"))
     if receipt.get("schema_version") != "trajectory_assessment_job_v1":
         raise ValueError("Unsupported trajectory assessment receipt")
     return receipt
 
 
 def request_cancel(directory: Path) -> dict[str, Any]:
-    receipt = read_job(directory)
+    extended = windows_extended_path(directory)
+    receipt = read_job(extended)
     if receipt["status"] == "running":
         # The process owner handles its own child. Never signal a PID from a file.
-        (directory / "cancel.request").touch(exist_ok=True)
+        (extended / "cancel.request").touch(exist_ok=True)
     return {**receipt, "cancel_requested": receipt["status"] == "running"}
 
 
 def _observed_usage(directory: Path) -> dict | None:
     """Provider observation survives output/qualification failure."""
-    events = directory / "events.jsonl"
+    events = windows_extended_path(directory) / "events.jsonl"
     if not events.exists():
         return None
     usage = None
@@ -113,7 +286,9 @@ def execute(
         )
         if not comparison["can_reuse"]:
             raise ValueError("Changed evidence requires full reassessment")
-    directory = output_root.resolve() / prepared["analysis_key"]
+    directory = windows_extended_path(
+        windows_extended_path(output_root).resolve() / prepared["analysis_key"]
+    )
     directory.mkdir(parents=True, exist_ok=True, mode=0o700)
     lock = directory / "execution.lock"
     try:
@@ -199,7 +374,7 @@ def execute(
         transport_args = ["-c", f"model_provider={json.dumps(provider)}"]
         for key, value in transport["model_providers"][provider].items():
             transport_args.extend(["-c", f"model_providers.{provider}.{key}={json.dumps(value)}"])
-        command = [
+        base_command = [
             codex,
             "exec",
             "--ephemeral",
@@ -222,11 +397,6 @@ def execute(
             f"model_reasoning_effort={json.dumps(config['effort'])}",
             "-c",
             f"service_tier={json.dumps(config['service_tier'])}",
-            "--output-schema",
-            str(directory / "output-schema.json"),
-            "-o",
-            str(directory / "model-output.json"),
-            "-",
         ]
         receipt: dict[str, Any] = {
             "schema_version": "trajectory_assessment_job_v1",
@@ -266,38 +436,48 @@ def execute(
             )
             _write(directory / "receipt.json", receipt)
             return receipt
-        with (
-            (directory / "prompt.txt").open(encoding="utf-8") as prompt,
-            (directory / "events.jsonl").open("w", encoding="utf-8") as events,
-            (directory / "stderr.txt").open("w", encoding="utf-8") as errors,
-        ):
-            process = subprocess.Popen(
-                command,
-                cwd=directory,
-                stdin=prompt,
-                stdout=events,
-                stderr=errors,
-                env=environment,
-                text=True,
-                encoding="utf-8",
-            )
-            receipt["process_id"] = process.pid
-            _write(directory / "receipt.json", receipt)
-            while process.poll() is None:
-                cancelled = (directory / "cancel.request").exists()
-                if cancelled or time.monotonic() - started >= timeout_seconds:
-                    process.terminate()
-                    try:
-                        process.wait(timeout=10)
-                    except subprocess.TimeoutExpired:
-                        process.kill()
-                        process.wait()
-                    receipt["status"] = "cancelled" if cancelled else "failed"
-                    receipt["error"] = (
-                        "cancelled by caller" if cancelled else "analysis timeout"
+        with _provider_process_paths(directory) as process_paths:
+            command = [
+                *base_command,
+                "--output-schema",
+                str(process_paths.schema_path),
+                "-o",
+                str(process_paths.output_path),
+                "-",
+            ]
+            with (
+                (directory / "prompt.txt").open(encoding="utf-8") as prompt,
+                (directory / "events.jsonl").open("w", encoding="utf-8") as events,
+                (directory / "stderr.txt").open("w", encoding="utf-8") as errors,
+            ):
+                try:
+                    process = subprocess.Popen(
+                        command,
+                        cwd=process_paths.cwd,
+                        stdin=prompt,
+                        stdout=events,
+                        stderr=errors,
+                        env=environment,
+                        text=True,
+                        encoding="utf-8",
                     )
-                    break
-                time.sleep(0.2)
+                    receipt["process_id"] = process.pid
+                    _write(directory / "receipt.json", receipt)
+                    while process.poll() is None:
+                        cancelled = (directory / "cancel.request").exists()
+                        if cancelled or time.monotonic() - started >= timeout_seconds:
+                            _terminate_process(process)
+                            receipt["status"] = "cancelled" if cancelled else "failed"
+                            receipt["error"] = (
+                                "cancelled by caller" if cancelled else "analysis timeout"
+                            )
+                            break
+                        time.sleep(0.2)
+                finally:
+                    # Reap child before closing handles or removing a staged cwd
+                    # (Windows refuses to remove a directory held by a live process).
+                    if process is not None and process.poll() is None:
+                        _terminate_process(process)
         if receipt["status"] == "running":
             if process.returncode:
                 raise ValueError(
@@ -320,12 +500,7 @@ def execute(
     except (Exception, KeyboardInterrupt) as exc:
         # One process-lifecycle boundary: persist failure without promoting partial output.
         if process is not None and process.poll() is None:
-            process.terminate()
-            try:
-                process.wait(timeout=10)
-            except subprocess.TimeoutExpired:
-                process.kill()
-                process.wait()
+            _terminate_process(process)
         # Reuse validation and retry preparation still belong to the old
         # attempt. Their errors must not rewrite its status, cost or clock.
         if attempt_started:

@@ -20,6 +20,7 @@ from ...chat_action_store import (
     ChatActionStore,
 )
 from ...control_plane.runtime.document_io import atomic_write_state_text
+from ...control_plane.runtime.file_paths import windows_extended_path
 
 
 _CHANNELS = (
@@ -260,16 +261,17 @@ def _decision(
 
 
 def _publish(path: Path, text: str) -> None:
-    if path.is_symlink():
+    target = windows_extended_path(path)
+    if target.is_symlink():
         raise ValueError("LoopX attention artifact path cannot be a symlink")
-    if path.exists():
-        if not path.is_file() or path.read_text(encoding="utf-8") != text:
+    if target.exists():
+        if not target.is_file() or target.read_text(encoding="utf-8") != text:
             raise ValueError("LoopX attention artifact conflicts with existing bytes")
         return
     try:
-        atomic_write_state_text(path, text, create_only=True)
+        atomic_write_state_text(target, text, create_only=True)
     except FileExistsError:
-        if path.is_symlink() or path.read_text(encoding="utf-8") != text:
+        if target.is_symlink() or target.read_text(encoding="utf-8") != text:
             raise ValueError("LoopX attention artifact conflicts with existing bytes")
 
 
@@ -297,7 +299,9 @@ def prepare_verified_loopx_human_attention(
     end_at, canonical_end = _capture_instant(end, field="LoopX attention end")
     if end_at < start_at:
         raise ValueError("LoopX attention end must not precede start")
-    action_root = runtime_root.resolve() / "chat" / "actions"
+    action_root = windows_extended_path(
+        windows_extended_path(runtime_root).resolve() / "chat" / "actions"
+    )
     if not (action_root / "actions.json").is_file():
         raise ValueError("LoopX Chat action receipts are unavailable")
 
@@ -422,7 +426,7 @@ def publish_verified_loopx_human_attention(
 ) -> None:
     """Publish already-composed artifacts with digest-idempotent create-only IO."""
 
-    root = source_root.resolve(strict=True)
+    root = windows_extended_path(source_root).resolve(strict=True)
     for artifact, text in artifacts.items():
         relative = PurePosixPath(artifact)
         if (

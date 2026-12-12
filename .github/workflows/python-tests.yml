@@ -1354,6 +1354,19 @@ jobs:
           tests/test_peer_collaboration.py::test_peer_binary_artifact_preserves_crlf_and_ctrl_z_digest
           tests/test_peer_collaboration.py::test_peer_read_qualifies_long_workspace_input
 
+      - name: Qualify source-scoped research long paths on native Windows
+        # Default Windows (LongPathsEnabled=0) fails above MAX_PATH without \\?\
+        # and rejects extended/over-limit cwd in CreateProcessW (#7363).
+        run: >-
+          python -m pytest -q
+          tests/capabilities/test_trajectory_assessment.py::test_windows_plain_path_unwraps_drive_and_unc_extended_prefixes
+          tests/capabilities/test_trajectory_assessment.py::test_windows_provider_process_paths_strips_extended_prefix_when_short
+          tests/capabilities/test_trajectory_assessment.py::test_windows_provider_process_paths_stages_long_directory_and_syncs_raw_bytes
+          tests/capabilities/test_trajectory_assessment.py::test_windows_provider_process_paths_rejects_overlong_temp_root
+          tests/capabilities/test_trajectory_assessment.py::test_execute_with_staged_provider_process_paths_runs_real_child_and_cleans_up
+          tests/capabilities/test_trajectory_assessment_store.py::test_source_scoped_deep_namespace_uses_windows_extended_path_without_shortening_hashes
+          tests/capabilities/test_trajectory_assessment_store.py::test_source_scoped_deep_namespace_register_execute_and_readback_end_to_end
+
       - name: Validate local-state routing and interruption recovery on Windows
         run: >-
           python -m pytest -q

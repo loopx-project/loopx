@@ -112,11 +112,25 @@ def test_generation_schema_enforces_episode_evidence_before_provider_output(prep
     assert effect_runtime_result("benchmark.trajectory.prepare", dict(input=evidence, config=config)) == legacy
 
 
+def _write_synthetic_codex(directory: Path, stem: str, script_body: str) -> str:
+    """Create a directly spawnable synthetic codex executable on POSIX and Windows."""
+    from tests.control_plane.host_process_fixture import write_python_host_fixture
+
+    shebang = "#!python" if os.name == "nt" else f"#!{sys.executable}"
+    return str(write_python_host_fixture(directory / stem, f"{shebang}\n{script_body}"))
+
+
+def _rmtree_extended(path: Path) -> None:
+    import shutil
+    from loopx.control_plane.runtime.file_paths import windows_extended_path
+
+    shutil.rmtree(windows_extended_path(path), ignore_errors=True)
+
+
 def provider(
     tmp_path: Path, *, delay=0, code=0, invalid=False, invalid_utf8=False,
-    expected_home=None,
+    expected_home=None, stem: str = "codex-fixture",
 ) -> str:
-    script = tmp_path / "codex-fixture"
     output = {
         "assessments": [
             dict(
@@ -139,9 +153,7 @@ def provider(
         if invalid_utf8
         else json.dumps(output, ensure_ascii=False).encode("utf-8")
     )
-    script.write_text(
-        f"""#!{sys.executable}
-import json,os,sys,time
+    body = f"""import json,os,sys,time
 from pathlib import Path
 assert "\\u539f\\u59cb\\u76ee\\u6807" in sys.stdin.buffer.read().decode("utf-8")
 options = dict(arg.split('=', 1) for index, arg in enumerate(sys.argv) if index > 0 and sys.argv[index-1] == '-c')
@@ -160,11 +172,8 @@ if {code}: sys.exit({code})
 Path(sys.argv[sys.argv.index('-o')+1]).write_bytes({payload!r})
 sys.stderr.buffer.write("\\u5408\\u6210\\u8bca\\u65ad".encode("utf-8"))
 sys.stdout.buffer.write((json.dumps({{'type':'turn.completed','message':'\\u5206\\u6790\\u5b8c\\u6210','usage':{{'input_tokens':12,'output_tokens':3}}}},ensure_ascii=False)+'\\n').encode("utf-8"))
-""",
-        encoding="utf-8",
-    )
-    script.chmod(0o700)
-    return str(script)
+"""
+    return _write_synthetic_codex(tmp_path, stem, body)
 
 
 @pytest.mark.parametrize("chat_home", [None, "", "selected-chat-home"])
@@ -433,3 +442,251 @@ def test_execute_rejects_forged_key_before_creating_files(prepared, tmp_path):
     with pytest.raises(ValueError, match="key mismatch"):
         execute(prepared, tmp_path / "must-not-exist", codex="must-not-run")
     assert not (tmp_path / "must-not-exist").exists()
+
+
+def test_windows_plain_path_unwraps_drive_and_unc_extended_prefixes():
+    from loopx.capabilities.benchmark_toolkit.trajectory_assessment import (
+        _windows_plain_path,
+    )
+
+    assert _windows_plain_path(Path("\\\\?\\C:\\loopx\\job")) == "C:\\loopx\\job"
+    assert (
+        _windows_plain_path(Path("\\\\?\\UNC\\server\\share\\job"))
+        == "\\\\server\\share\\job"
+    )
+    assert (
+        _windows_plain_path(Path("\\\\?\\unc\\server\\share\\job"))
+        == "\\\\server\\share\\job"
+    )
+    assert _windows_plain_path(Path("C:\\loopx\\job")) == "C:\\loopx\\job"
+
+
+def test_windows_provider_process_paths_strips_extended_prefix_when_short():
+    from loopx.capabilities.benchmark_toolkit.trajectory_assessment import (
+        _provider_process_paths,
+    )
+
+    with _provider_process_paths(
+        Path("\\\\?\\C:\\short\\job"),
+        platform_name="nt",
+    ) as paths:
+        assert paths.staged is False
+        assert str(paths.cwd) == "C:\\short\\job"
+        assert not str(paths.cwd).startswith("\\\\?\\")
+        assert not str(paths.schema_path).startswith("\\\\?\\")
+        assert not str(paths.output_path).startswith("\\\\?\\")
+
+
+def test_windows_provider_process_paths_stages_long_directory_and_syncs_raw_bytes(
+    tmp_path, monkeypatch
+):
+    import tempfile
+    from loopx.capabilities.benchmark_toolkit.trajectory_assessment import (
+        _provider_process_paths,
+    )
+    from loopx.control_plane.runtime.file_paths import windows_extended_path
+
+    short_temp = Path(tempfile.mkdtemp(prefix="lx-"))
+    deep_root = tmp_path / "goal-sources"
+    try:
+        monkeypatch.setattr(tempfile, "tempdir", str(short_temp))
+        deep_dir = (
+            deep_root
+            / ("a" * 64)
+            / "benchmark"
+            / "trajectory-assessments"
+            / ("b" * 64)
+            / "jobs"
+            / ("c" * 64)
+        )
+        # Fixture setup and readback use the Windows extended-path boundary so
+        # this test runs on default Windows (LongPathsEnabled=0), while passing
+        # the plain long path to the adapter under test.
+        windows_extended_path(deep_dir).mkdir(parents=True)
+        assert len(str(deep_dir)) > 240
+        schema_bytes = b'{"type":"object","properties":{"ok":{"type":"boolean"}}}\n'
+        windows_extended_path(deep_dir / "output-schema.json").write_bytes(schema_bytes)
+
+        staged_cwd: Path | None = None
+        with _provider_process_paths(deep_dir, platform_name="nt") as paths:
+            assert paths.staged is True
+            staged_cwd = paths.cwd
+            assert len(str(paths.cwd)) <= 240
+            assert not str(paths.cwd).startswith("\\\\?\\")
+            assert paths.schema_path.read_bytes() == schema_bytes
+            # Sync must preserve arbitrary raw bytes, including invalid UTF-8.
+            paths.output_path.write_bytes(b"\xff{invalid")
+
+        assert staged_cwd is not None and not staged_cwd.exists()
+        assert (
+            windows_extended_path(deep_dir / "model-output.json").read_bytes()
+            == b"\xff{invalid"
+        )
+    finally:
+        _rmtree_extended(deep_root)
+        _rmtree_extended(short_temp)
+
+
+def test_windows_provider_process_paths_rejects_overlong_temp_root(
+    tmp_path, monkeypatch
+):
+    import tempfile
+    from loopx.capabilities.benchmark_toolkit.trajectory_assessment import (
+        _provider_process_paths,
+    )
+    from loopx.control_plane.runtime.file_paths import windows_extended_path
+
+    temp_anchor = tmp_path / ("t" * 80)
+    dir_anchor = tmp_path / ("a" * 80)
+    try:
+        overlong_temp = temp_anchor / ("u" * 80) / ("v" * 85)
+        windows_extended_path(overlong_temp).mkdir(parents=True)
+        monkeypatch.setattr(tempfile, "tempdir", str(overlong_temp))
+        deep_dir = dir_anchor / ("b" * 80) / ("c" * 85)
+        windows_extended_path(deep_dir).mkdir(parents=True)
+        windows_extended_path(deep_dir / "output-schema.json").write_text(
+            "{}", encoding="utf-8"
+        )
+
+        with pytest.raises(OSError, match="Windows process path limit"):
+            with _provider_process_paths(deep_dir, platform_name="nt"):
+                pass
+    finally:
+        _rmtree_extended(temp_anchor)
+        _rmtree_extended(dir_anchor)
+
+
+def test_execute_with_staged_provider_process_paths_runs_real_child_and_cleans_up(
+    prepared, tmp_path, monkeypatch
+):
+    import tempfile
+    from loopx.capabilities.benchmark_toolkit import trajectory_assessment as ta
+    from loopx.control_plane.runtime.file_paths import windows_extended_path
+
+    short_temp = Path(tempfile.mkdtemp(prefix="lx-"))
+    recorded_cwds: list[Path] = []
+    original_provider_paths = ta._provider_process_paths
+
+    def forced_windows_paths(directory: Path):
+        return original_provider_paths(directory, platform_name="nt")
+
+    monkeypatch.setattr(tempfile, "tempdir", str(short_temp))
+    if os.name != "nt":
+        monkeypatch.setattr(ta, "_provider_process_paths", forced_windows_paths)
+
+    deep_root = tmp_path / "goal-sources"
+    try:
+        deep_jobs_root = (
+            deep_root
+            / ("1" * 64)
+            / "benchmark"
+            / "trajectory-assessments"
+            / ("2" * 64)
+            / "jobs"
+        )
+        deep_job_dir = deep_jobs_root / prepared["analysis_key"]
+        assert len(str(deep_job_dir)) > 260
+
+        cwd_log = short_temp / "child-cwd.txt"
+        valid_payload = json.dumps(
+            {
+                "assessments": [
+                    dict(
+                        episode_id="episode",
+                        metric="benefit_test",
+                        verdict="unknown",
+                        reason="Staged Windows long-path check · 未测量",
+                        citations=[],
+                    )
+                ],
+                "limitations": ["Synthetic staged child"],
+                "synthesis": {
+                    "summary": {
+                        "text": "Staged child completed under short cwd.",
+                        "episode_ids": ["episode"],
+                        "citations": [dict(source_id="source", first_line=1, last_line=1)],
+                    },
+                    "findings": [],
+                    "next_experiments": [],
+                },
+            },
+            ensure_ascii=False,
+        )
+        script = _write_synthetic_codex(
+            short_temp,
+            "codex-staged",
+            f"""import json, os, sys
+from pathlib import Path
+cwd = os.getcwd()
+assert len(cwd) <= 240, f"cwd too long: {{len(cwd)}}"
+Path({str(cwd_log)!r}).write_text(cwd, encoding="utf-8")
+schema_arg = Path(sys.argv[sys.argv.index("--output-schema") + 1])
+assert schema_arg.is_file() and len(str(schema_arg)) <= 250
+out_arg = Path(sys.argv[sys.argv.index("-o") + 1])
+assert len(str(out_arg)) <= 250
+out_arg.write_bytes({valid_payload.encode("utf-8")!r})
+sys.stdout.buffer.write((json.dumps({{"type": "turn.completed", "usage": {{"input_tokens": 5, "output_tokens": 2}}}}) + "\\n").encode("utf-8"))
+""",
+        )
+
+        # 1. Invalid UTF-8 failure preserves exact bytes in canonical directory and cleans up staging dir.
+        with pytest.raises(UnicodeDecodeError):
+            execute(
+                prepared,
+                deep_jobs_root,
+                codex=provider(short_temp, invalid_utf8=True, stem="codex-invalid"),
+            )
+        assert (
+            windows_extended_path(deep_job_dir / "model-output.json").read_bytes()
+            == b"\xff"
+        )
+        assert read_job(deep_job_dir)["status"] == "failed"
+        assert [p for p in short_temp.iterdir() if p.name.startswith("lxta-")] == []
+
+        # 2. Cancellation terminates child before removing staged cwd.
+        cancel_results: list[dict] = []
+        cancel_codex = provider(short_temp, delay=30, stem="codex-cancel")
+        worker = threading.Thread(
+            target=lambda: cancel_results.append(
+                execute(
+                    prepared,
+                    deep_jobs_root,
+                    retry=True,
+                    codex=cancel_codex,
+                )
+            )
+        )
+        worker.start()
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline:
+            if read_job(deep_job_dir)["status"] == "running":
+                break
+            time.sleep(0.02)
+        try:
+            assert request_cancel(deep_job_dir)["cancel_requested"] is True
+        finally:
+            windows_extended_path(deep_job_dir / "cancel.request").touch()
+            worker.join(15)
+        assert not worker.is_alive()
+        assert cancel_results[0]["status"] == "cancelled"
+        assert [p for p in short_temp.iterdir() if p.name.startswith("lxta-")] == []
+
+        # 3. Retry succeeds under deep >260-char job directory using short staged cwd.
+        result = execute(prepared, deep_jobs_root, retry=True, codex=script)
+        assert result["status"] == "succeeded" and result["attempt"] == 3
+        child_cwd = Path(cwd_log.read_text(encoding="utf-8"))
+        recorded_cwds.append(child_cwd)
+        assert child_cwd != deep_job_dir
+        assert not child_cwd.exists(), "staged provider cwd must be cleaned up"
+        assert windows_extended_path(deep_job_dir / "model-output.json").is_file()
+        assert windows_extended_path(deep_job_dir / "assessment.json").is_file()
+        assert (
+            windows_extended_path(
+                deep_job_dir / "attempt-1" / "model-output.json"
+            ).read_bytes()
+            == b"\xff"
+        )
+        assert read_job(deep_job_dir)["status"] == "succeeded"
+    finally:
+        _rmtree_extended(deep_root)
+        _rmtree_extended(short_temp)

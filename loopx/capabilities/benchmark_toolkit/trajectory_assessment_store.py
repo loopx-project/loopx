@@ -20,8 +20,16 @@ from ...control_plane.effect_runtime import (
     effect_runtime_request_scope,
     effect_runtime_result,
 )
+from ...control_plane.runtime.file_paths import windows_extended_path
 from ...file_lock import exclusive_file_lock
-from .trajectory_assessment import _digest, _write, execute, read_job, request_cancel
+from .trajectory_assessment import (
+    _digest,
+    _windows_plain_path,
+    _write,
+    execute,
+    read_job,
+    request_cancel,
+)
 
 _P = ParamSpec("_P")
 _R = TypeVar("_R")
@@ -56,8 +64,8 @@ def _opaque(value: str) -> str:
 def _owner(runtime_root: Path, owner_goal_id: str) -> Path:
     if not isinstance(owner_goal_id, str) or not owner_goal_id.strip():
         raise PackUnavailable("missing_goal_scope")
-    return (
-        runtime_root.resolve()
+    return windows_extended_path(
+        windows_extended_path(runtime_root).resolve()
         / "benchmark"
         / "trajectory-assessments"
         / _digest(owner_goal_id)
@@ -107,7 +115,7 @@ def _verify_sources(
             relative = PurePosixPath(artifact)
             if relative.is_absolute() or ".." in relative.parts or "\\" in artifact:
                 raise PackUnavailable("invalid_source_path")
-            Path(record["source_root"]).resolve(strict=True)
+            windows_extended_path(Path(record["source_root"])).resolve(strict=True)
             data = staged_sources[artifact]
         else:
             path = _source_path(Path(record["source_root"]), artifact)
@@ -129,8 +137,8 @@ def _source_path(source_root: Path, artifact: str) -> Path:
     relative = PurePosixPath(artifact)
     if relative.is_absolute() or ".." in relative.parts or "\\" in artifact:
         raise PackUnavailable("invalid_source_path")
-    root = source_root.resolve(strict=True)
-    path = (root / str(relative)).resolve(strict=True)
+    root = windows_extended_path(source_root).resolve(strict=True)
+    path = windows_extended_path(root / str(relative)).resolve(strict=True)
     if not path.is_relative_to(root) or not path.is_file():
         raise PackUnavailable("invalid_source_path")
     return path
@@ -451,7 +459,7 @@ def register_pack(
     """Trusted operator only; no HTTP/renderer path-registration endpoint."""
     if not title.strip():
         raise ValueError("A case/window title is required")
-    input_value = json.loads(input_path.read_text(encoding="utf-8"))
+    input_value = json.loads(windows_extended_path(input_path).read_text(encoding="utf-8"))
     if (loopx_human_attention_start is None) != (loopx_human_attention_end is None):
         raise ValueError(
             "LoopX human attention start and end must be supplied together"
@@ -476,14 +484,16 @@ def register_pack(
             "input": input_value,
             "config": config or DEFAULT_CONFIG,
             "generation_defaults": not config,
-            **({"case_study": json.loads(case_study_json.read_text(encoding="utf-8"))}
+            **({"case_study": json.loads(windows_extended_path(case_study_json).read_text(encoding="utf-8"))}
                if case_study_json is not None else {}),
         },
     )
     record = {
         "owner_goal_id": owner_goal_id,
         "title": title,
-        "source_root": str(source_root.resolve(strict=True)),
+        "source_root": _windows_plain_path(
+            windows_extended_path(source_root).resolve(strict=True)
+        ),
         **{
             k: prepared[k]
             for k in ("input", "config", "analysis_key", "method_version")
