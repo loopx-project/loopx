@@ -1344,6 +1344,7 @@ test('StewardMonitorGroup shows in-flight triggering label and formats monitor_c
   try {
     const stewardGoal = {
       goalId: 'steward-agent-busy',
+      parentId: null, objective: null, lifecyclePhase: null, agents: [],
       title: 'Steward monitoring',
       status: 'active',
       activationState: 'active',

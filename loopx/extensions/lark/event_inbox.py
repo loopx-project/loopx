@@ -168,7 +168,7 @@ def load_lark_event_inbox_config(
         ).strip()
     else:
         received_reaction_emoji = "Get" if reply_enabled else ""
-    received_reaction_policy = reply_payload.get("received_reaction_policy", "transient")
+    received_reaction_policy = reply_payload.get("received_reaction_policy", "retain")
     if received_reaction_policy not in ("transient", "retain"):
         raise ValueError("lark inbox received_reaction_policy must be transient or retain")
     processing_reaction_emoji = str(

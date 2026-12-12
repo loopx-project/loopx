@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "loopx"
-version = "2.4.2"
+version = "2.4.3"
 description = "A Loop Engineering control plane for long-running agent goals (requires Node.js 24.21.0+)."
 readme = "README.md"
 requires-python = ">=3.11"

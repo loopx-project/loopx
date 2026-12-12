@@ -62,7 +62,7 @@ test("renders all heartbeat and visible-goal modes cleanly", () => {
   assert.ok(compact.includes("Detail: `loopx heartbeat-prompt --full --goal-id loopx-stage1b-fixture`."));
 
   const brief = renderBriefHeartbeatTaskBody(baseRenderParams);
-  assert.ok(brief.includes("Brief detail:\n`loopx heartbeat-prompt --compact --goal-id loopx-stage1b-fixture`."));
+  assert.ok(brief.includes("Detail: `loopx heartbeat-prompt --compact --goal-id loopx-stage1b-fixture`."));
 
   const thin = renderThinHeartbeatTaskBody(baseRenderParams);
   assert.ok(thin.includes("P0 blocked: admitted P1/P2; no wait spend."));

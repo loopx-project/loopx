@@ -19,6 +19,9 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT))
 
 from loopx import cli as loopx_cli  # noqa: E402
+from loopx.control_plane.status.autonomous_replan_projection import (  # noqa: E402
+    AUTONOMOUS_REPLAN_PERIODIC_RUN_THRESHOLD,
+)
 from loopx.control_plane.testing.canary_harness import import_fixture_authority  # noqa: E402
 from tests.control_plane.cli_output_fixture import read_cli_context_for_oracle  # noqa: E402
 
@@ -434,11 +437,17 @@ def assert_typed_monitor_threshold_remains_explicit() -> None:
 
 
 def assert_explicit_completed_todo_periodic_fallback() -> None:
+    expected_threshold = AUTONOMOUS_REPLAN_PERIODIC_RUN_THRESHOLD
+    assert expected_threshold == 6, expected_threshold
     with tempfile.TemporaryDirectory(prefix="loopx-periodic-replan-") as tmp:
-        registry_path, runtime = write_fixture(Path(tmp), periodic_run_count=20)
-        # Twenty durable records have no settlement evidence. They cannot
-        # satisfy the default effective-Turn cadence. The retained 20-record
-        # fallback belongs only to the explicit completed-Todo unit.
+        registry_path, runtime = write_fixture(
+            Path(tmp),
+            periodic_run_count=expected_threshold,
+        )
+        # Durable run records without settlement evidence cannot satisfy the
+        # default effective-Turn cadence. The periodic run-record fallback
+        # (unified at threshold 6) belongs only to the explicit completed-Todo
+        # unit.
         item = attention_item(
             run_cli("status", "--limit", "30", registry_path=registry_path, runtime=runtime)
         )
@@ -453,8 +462,8 @@ def assert_explicit_completed_todo_periodic_fallback() -> None:
         )
         obligation = item["project_asset"]["autonomous_replan_obligation"]
         assert obligation["triggers"][0]["kind"] == "periodic_review_due", obligation
-        assert obligation["triggers"][0]["run_count"] == 20, obligation
-        assert obligation["triggers"][0]["threshold"] == 20, obligation
+        assert obligation["triggers"][0]["run_count"] == expected_threshold, obligation
+        assert obligation["triggers"][0]["threshold"] == expected_threshold, obligation
         run_cli(
             "configure-goal", "--goal-id", GOAL_ID,
             "--clear-execution-replan-after-todos", "--execute",
