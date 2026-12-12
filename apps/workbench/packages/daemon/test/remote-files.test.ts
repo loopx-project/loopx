@@ -115,3 +115,208 @@ test('the handoff and the result are files in a hub-owned exchange folder', asyn
     assert.throws(() => exchangeDirectory(join(w.dir, 'exchange'), '../thread', 'message'), (err: any) => err.status === 400);
   } finally { w.done(); }
 });
+
+test('BSD/POSIX listing preserves dotfiles, spaces/tabs, symlinks (incl. broken), hides .git, and truncates past 500 entries', async () => {
+  const w = workspace();
+  try {
+    mkdirSync(join(w.root, '.git'));
+    mkdirSync(join(w.root, '.hidden-dir'));
+    writeFileSync(join(w.root, '.env'), 'KEY=1\n');
+    writeFileSync(join(w.root, '..double-dot'), 'dd\n');
+    writeFileSync(join(w.root, 'file with spaces\tand\ttabs.txt'), 'hello\n');
+    symlinkSync(join(w.root, '.env'), join(w.root, 'good-link'));
+    symlinkSync(join(w.root, 'does-not-exist'), join(w.root, 'broken-link'));
+
+    const listed = await listRemoteDir(local, w.root, '.');
+    assert.equal(listed.truncated, false);
+    const byName = new Map(listed.entries.map((e) => [e.name, e]));
+    assert.equal(byName.has('.git'), false, '.git must stay hidden');
+    assert.equal(byName.get('.hidden-dir')?.type, 'dir');
+    assert.equal(byName.get('.env')?.type, 'file');
+    assert.equal(byName.get('.env')?.size, 6);
+    assert.equal(byName.get('..double-dot')?.type, 'file');
+    assert.equal(byName.get('file with spaces\tand\ttabs.txt')?.type, 'file');
+    assert.equal(byName.get('good-link')?.type, 'link');
+    assert.equal(byName.get('broken-link')?.type, 'link');
+
+    // Truncation past 500 entries
+    const manyDir = join(w.root, 'many');
+    mkdirSync(manyDir);
+    for (let i = 0; i < 505; i++) {
+      writeFileSync(join(manyDir, `f-${String(i).padStart(3, '0')}.txt`), '');
+    }
+    const many = await listRemoteDir(local, w.root, 'many');
+    assert.equal(many.entries.length, 500);
+    assert.equal(many.truncated, true);
+  } finally { w.done(); }
+});
+
+test('matching expectHash succeeds on BSD/GNU, dangling symlink escape and symlink loop are refused with 403', async () => {
+  const w = workspace();
+  try {
+    const initial = await writeRemoteText(local, w.root, 'tracked.txt', 'v1\n');
+    chmodSync(join(w.root, 'tracked.txt'), 0o640);
+    const updated = await writeRemoteText(local, w.root, 'tracked.txt', 'v2\n', { expectHash: initial.hash });
+    assert.equal(updated.size, 3);
+    assert.equal(readFileSync(join(w.root, 'tracked.txt'), 'utf8'), 'v2\n');
+    assert.equal(statSync(join(w.root, 'tracked.txt')).mode & 0o777, 0o640);
+
+    // Dangling symlink pointing outside workspace must be refused for write
+    symlinkSync(join(w.dir, 'escaped-new.txt'), join(w.root, 'dangling-escape.txt'));
+    await assert.rejects(
+      writeRemoteText(local, w.root, 'dangling-escape.txt', 'should-fail\n'),
+      (err: any) => err.status === 403,
+    );
+
+    // Symlink loop must fail closed with 403 instead of hanging
+    symlinkSync(join(w.root, 'loop-b'), join(w.root, 'loop-a'));
+    symlinkSync(join(w.root, 'loop-a'), join(w.root, 'loop-b'));
+    await assert.rejects(
+      readRemoteText(local, w.root, 'loop-a'),
+      (err: any) => err.status === 403,
+    );
+  } finally { w.done(); }
+});
+
+test('GNU fast-path tooling remains compatible alongside BSD fallback', async () => {
+  const w = workspace();
+  const fakeBin = join(w.dir, 'gnu-bin');
+  mkdirSync(fakeBin);
+  try {
+    // Provide minimal GNU-compatible shims for `find -printf`, `head -z`, `realpath -m`, `stat -c`, `sha256sum`
+    // using Node so both macOS/BSD and Linux CI verify the GNU branch explicitly.
+    const nodeBin = process.execPath;
+    const writeShim = (name: string, body: string) => {
+      const p = join(fakeBin, name);
+      writeFileSync(p, `#!/bin/sh\n${body}\n`, { mode: 0o755 });
+    };
+    writeShim(
+      'realpath',
+      `if [ "$1" = "-m" ] && [ "$2" = "--" ]; then
+        exec "${nodeBin}" -e 'const fs=require("fs"),path=require("path");let p=path.resolve(process.argv[1]);const segs=[];while(!fs.existsSync(p)){const b=path.basename(p),d=path.dirname(p);if(d===p)break;segs.unshift(b);p=d;}try{p=fs.realpathSync(p);}catch{}console.log(path.join(p,...segs));' "$3"
+      fi
+      PATH="\${PATH#*:}" exec realpath "$@"`,
+    );
+    writeShim(
+      'sha256sum',
+      `exec "${nodeBin}" -e 'const fs=require("fs"),c=require("crypto");const f=process.argv[1]==="--"?process.argv[2]:process.argv[1];console.log(c.createHash("sha256").update(fs.readFileSync(f)).digest("hex")+"  "+f);' "$@"`,
+    );
+    writeShim(
+      'stat',
+      `if [ "$1" = "-c" ] && [ "$2" = "%a" ]; then
+        exec "${nodeBin}" -e 'const fs=require("fs");console.log((fs.statSync(process.argv[1]).mode & 0o777).toString(8));' "$3"
+      fi
+      PATH="\${PATH#*:}" exec stat "$@"`,
+    );
+    writeShim(
+      'find',
+      `exec "${nodeBin}" -e '
+        const fs=require("fs"),path=require("path");
+        const args=process.argv.slice(1);
+        const dir=args[0];
+        if (args.includes("-maxdepth") && args[args.indexOf("-maxdepth")+1]==="0" && args.includes("-printf")) process.exit(0);
+        if (args.includes("-printf")) {
+          for (const name of fs.readdirSync(dir)) {
+            if (name === ".git") continue;
+            const st = fs.lstatSync(path.join(dir, name));
+            const k = st.isSymbolicLink() ? "l" : st.isDirectory() ? "d" : st.isFile() ? "f" : "o";
+            process.stdout.write(k + "\\t" + st.size + "\\t" + name + "\\0");
+          }
+          process.exit(0);
+        }
+        process.exit(1);
+      ' "$@"`,
+    );
+    writeShim(
+      'head',
+      `if [ "$1" = "-z" ] && [ "$2" = "-n" ]; then
+        exec "${nodeBin}" -e 'const n=Number(process.argv[1]);const buf=require("fs").readFileSync(0);const parts=buf.toString("binary").split("\\0");const out=parts.slice(0,n).join("\\0")+(parts.length>n?"\\0":"");process.stdout.write(Buffer.from(out,"binary"));' "$3"
+      fi
+      PATH="\${PATH#*:}" exec head "$@"`,
+    );
+
+    const gnuExec: RemoteExec = (command, opts = {}) =>
+      new Promise((resolve, reject) => {
+        const child = spawn('sh', ['-c', command], {
+          stdio: ['pipe', 'pipe', 'pipe'],
+          env: { ...process.env, PATH: `${fakeBin}:${process.env.PATH ?? '/usr/bin:/bin'}` },
+        });
+        const out: Buffer[] = [];
+        let stderr = '';
+        child.stdout.on('data', (chunk: Buffer) => out.push(chunk));
+        child.stderr.on('data', (chunk: Buffer) => { stderr += chunk.toString('utf8'); });
+        child.on('error', reject);
+        child.on('exit', (code) => resolve({ stdout: Buffer.concat(out), stderr, code: code ?? 255 }));
+        child.stdin.end(opts.input ?? '');
+      });
+
+    mkdirSync(join(w.root, 'sub'));
+    mkdirSync(join(w.root, '.git'));
+    const written = await writeRemoteText(gnuExec, w.root, 'gnu.txt', 'gnu ok\n');
+    const read = await readRemoteText(gnuExec, w.root, 'gnu.txt');
+    assert.equal(read.text, 'gnu ok\n');
+    assert.equal(read.hash, written.hash);
+    await writeRemoteText(gnuExec, w.root, 'gnu.txt', 'gnu v2\n', { expectHash: written.hash });
+    const listed = await listRemoteDir(gnuExec, w.root, '.');
+    assert.deepEqual(listed.entries.map((e) => e.name), ['sub', 'gnu.txt']);
+    assert.equal(listed.truncated, false);
+  } finally { w.done(); }
+});
+
+test('forced BSD fallback exercises POSIX canon_path, stat -f, and glob listing even on GNU hosts', async () => {
+  const w = workspace();
+  const bsdBin = join(w.dir, 'bsd-bin');
+  mkdirSync(bsdBin);
+  try {
+    const nodeBin = process.execPath;
+    const writeShim = (name: string, body: string) => {
+      const p = join(bsdBin, name);
+      writeFileSync(p, `#!/bin/sh\n${body}\n`, { mode: 0o755 });
+    };
+    writeShim('realpath', 'exit 1');
+    writeShim('find', 'exit 1');
+    writeShim(
+      'head',
+      `if [ "$1" = "-z" ]; then exit 1; fi
+      PATH="\${PATH#*:}" exec head "$@"`,
+    );
+    writeShim(
+      'stat',
+      `if [ "$1" = "-c" ]; then exit 1; fi
+      if [ "$1" = "-f" ] && [ "$2" = "%Lp" ]; then
+        exec "${nodeBin}" -e 'const fs=require("fs");console.log((fs.statSync(process.argv[1]).mode & 0o777).toString(8));' "$3"
+      fi
+      if [ "$1" = "-f" ] && [ "$2" = "%z" ]; then
+        exec "${nodeBin}" -e 'const fs=require("fs");console.log(fs.lstatSync(process.argv[1]).size);' "$3"
+      fi
+      PATH="\${PATH#*:}" exec stat "$@"`,
+    );
+
+    const bsdExec: RemoteExec = (command, opts = {}) =>
+      new Promise((resolve, reject) => {
+        const child = spawn('sh', ['-c', command], {
+          stdio: ['pipe', 'pipe', 'pipe'],
+          env: { ...process.env, PATH: `${bsdBin}:${process.env.PATH ?? '/usr/bin:/bin'}` },
+        });
+        const out: Buffer[] = [];
+        let stderr = '';
+        child.stdout.on('data', (chunk: Buffer) => out.push(chunk));
+        child.stderr.on('data', (chunk: Buffer) => { stderr += chunk.toString('utf8'); });
+        child.on('error', reject);
+        child.on('exit', (code) => resolve({ stdout: Buffer.concat(out), stderr, code: code ?? 255 }));
+        child.stdin.end(opts.input ?? '');
+      });
+
+    mkdirSync(join(w.root, '.git'));
+    mkdirSync(join(w.root, 'dir-a'));
+    const written = await writeRemoteText(bsdExec, w.root, '.bsd-note.txt', 'bsd v1\n');
+    chmodSync(join(w.root, '.bsd-note.txt'), 0o640);
+    await writeRemoteText(bsdExec, w.root, '.bsd-note.txt', 'bsd v2\n', { expectHash: written.hash });
+    assert.equal(statSync(join(w.root, '.bsd-note.txt')).mode & 0o777, 0o640);
+    const read = await readRemoteText(bsdExec, w.root, '.bsd-note.txt');
+    assert.equal(read.text, 'bsd v2\n');
+    const listed = await listRemoteDir(bsdExec, w.root, '.');
+    assert.deepEqual(listed.entries.map((e) => e.name), ['dir-a', '.bsd-note.txt']);
+    await assert.rejects(readRemoteText(bsdExec, w.root, '../outside.txt'), (err: any) => err.status === 403);
+  } finally { w.done(); }
+});

@@ -30,21 +30,88 @@ const MAX_LIST_ENTRIES = 500;
 const SAFE_ID = /^[A-Za-z0-9_-]{1,80}$/;
 
 /**
- * Reads part of a text file under `root`. The script resolves both paths with `realpath -m` on
- * the machine and refuses anything outside the member's own directory, so `..` and symlinks that
- * leave it do not get through. Paths travel on stdin so user-supplied values never become shell syntax.
+ * Portable canonical path resolver matching GNU `realpath -m` on both GNU and BSD/macOS hosts:
+ * - Resolves symlinks (including dangling symlinks and relative targets, capped at 40 hops).
+ * - Collapses `.` and `..` segments physically so escapes outside `root` are always caught.
+ * - Falls back cleanly when GNU `realpath -m` is unavailable (e.g. macOS/FreeBSD).
+ */
+const CANON_PATH_HELPER = `canon_path() {
+  if realpath -m -- "$1" 2>/dev/null; then
+    return 0
+  fi
+  _p=$1
+  case "$_p" in
+    /*) ;;
+    *) _p="$PWD/$_p" ;;
+  esac
+  _hops=0
+  while :; do
+    _res=""
+    _rem="\${_p#/}"
+    _restarted=0
+    while [ -n "$_rem" ]; do
+      case "$_rem" in
+        */*) _seg="\${_rem%%/*}"; _rem="\${_rem#*/}" ;;
+        *) _seg="$_rem"; _rem="" ;;
+      esac
+      case "$_seg" in
+        ""|".") continue ;;
+        "..")
+          _res="\${_res%/*}"
+          continue
+          ;;
+      esac
+      _cand="$_res/$_seg"
+      if [ -L "$_cand" ]; then
+        _hops=$((_hops + 1))
+        if [ "$_hops" -gt 40 ]; then
+          return 3
+        fi
+        _target=$(readlink "$_cand")
+        case "$_target" in
+          /*) _p="$_target" ;;
+          *) _p="\${_res:-/}/$_target" ;;
+        esac
+        if [ -n "$_rem" ]; then
+          _p="$_p/$_rem"
+        fi
+        _restarted=1
+        break
+      fi
+      _res="$_cand"
+    done
+    if [ "$_restarted" -eq 0 ]; then
+      if [ -z "$_res" ]; then
+        printf '/\\n'
+      elif [ -d "$_res" ]; then
+        (cd -P "$_res" 2>/dev/null && pwd -P) || printf '%s\\n' "$_res"
+      else
+        printf '%s\\n' "$_res"
+      fi
+      return 0
+    fi
+  done
+}
+`;
+
+/**
+ * Reads part of a text file under `root`. The script resolves both paths canonically (GNU `realpath -m`
+ * or portable BSD/POSIX fallback) on the machine and refuses anything outside the member's own directory,
+ * so `..` and symlinks that leave it do not get through. Paths travel on stdin so user-supplied values
+ * never become shell syntax.
  */
 const READ_SCRIPT = `set -eu
+${CANON_PATH_HELPER}
 IFS= read -r root
 IFS= read -r rel
 IFS= read -r offset
 IFS= read -r limit
-root=$(realpath -m -- "$root")
+root=$(canon_path "$root") || { printf 'CALLI outside\\n'; exit 3; }
 case "$rel" in
   /*) target=$rel ;;
   *) target=$root/$rel ;;
 esac
-target=$(realpath -m -- "$target")
+target=$(canon_path "$target") || { printf 'CALLI outside\\n'; exit 3; }
 case "$target" in
   "$root"|"$root"/*) ;;
   *) printf 'CALLI outside\\n'; exit 3 ;;
@@ -53,7 +120,7 @@ if [ ! -e "$target" ]; then printf 'CALLI not_found\\n'; exit 4; fi
 if [ ! -f "$target" ]; then printf 'CALLI not_file\\n'; exit 8; fi
 size=$(wc -c < "$target" | tr -d ' ')
 printf 'CALLI ok %s\\n' "$size"
-tail -c "+$((offset + 1))" -- "$target" | head -c "$limit"
+tail -c "+$((offset + 1))" "$target" | head -c "$limit"
 `;
 
 /**
@@ -63,36 +130,51 @@ tail -c "+$((offset + 1))" -- "$target" | head -c "$limit"
  */
 const WRITE_SCRIPT = `set -eu
 umask 077
+${CANON_PATH_HELPER}
+sha256_file() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$1" | awk '{print $1}'
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 "$1" | awk '{print $1}'
+  elif command -v sha256 >/dev/null 2>&1; then
+    sha256 -q "$1"
+  else
+    openssl dgst -sha256 "$1" | awk '{print $NF}'
+  fi
+}
+file_mode() {
+  stat -c %a "$1" 2>/dev/null || stat -f %Lp "$1"
+}
 IFS= read -r root
 IFS= read -r rel
 IFS= read -r expect
-root=$(realpath -m -- "$root")
+root=$(canon_path "$root") || { printf 'CALLI outside\\n'; exit 3; }
 case "$rel" in
   /*) target=$rel ;;
   *) target=$root/$rel ;;
 esac
-target=$(realpath -m -- "$target")
+target=$(canon_path "$target") || { printf 'CALLI outside\\n'; exit 3; }
 case "$target" in
   "$root"|"$root"/*) ;;
   *) printf 'CALLI outside\\n'; exit 3 ;;
 esac
 if [ -d "$target" ]; then printf 'CALLI not_file\\n'; exit 8; fi
-parent=$(dirname -- "$target")
+parent=$(dirname "$target")
 if [ ! -d "$parent" ]; then printf 'CALLI no_parent\\n'; exit 7; fi
 if [ -f "$target" ]; then
   if [ -n "$expect" ]; then
-    actual=$(sha256sum -- "$target" | cut -d' ' -f1)
+    actual=$(sha256_file "$target")
     if [ "$actual" != "$expect" ]; then printf 'CALLI hash_mismatch %s\\n' "$actual"; exit 6; fi
   fi
-  mode=$(stat -c %a -- "$target")
+  mode=$(file_mode "$target")
 else
   mode=644
 fi
 tmp="$target.loopx-workbench-$$"
-trap 'rm -f -- "$tmp"' EXIT
+trap 'rm -f "$tmp"' EXIT
 cat > "$tmp"
-chmod "$mode" -- "$tmp"
-mv -f -- "$tmp" "$target"
+chmod "$mode" "$tmp"
+mv -f "$tmp" "$target"
 trap - EXIT
 size=$(wc -c < "$target" | tr -d ' ')
 printf 'CALLI ok %s\\n' "$size"
@@ -100,14 +182,15 @@ printf 'CALLI ok %s\\n' "$size"
 
 /** One directory, without `.git`; entries are NUL-separated so names with spaces or tabs survive. */
 const LIST_SCRIPT = `set -eu
+${CANON_PATH_HELPER}
 IFS= read -r root
 IFS= read -r rel
-root=$(realpath -m -- "$root")
+root=$(canon_path "$root") || { printf 'CALLI outside\\n'; exit 3; }
 case "$rel" in
   /*) target=$rel ;;
   *) target=$root/$rel ;;
 esac
-target=$(realpath -m -- "$target")
+target=$(canon_path "$target") || { printf 'CALLI outside\\n'; exit 3; }
 case "$target" in
   "$root"|"$root"/*) ;;
   *) printf 'CALLI outside\\n'; exit 3 ;;
@@ -115,20 +198,38 @@ esac
 if [ ! -e "$target" ]; then printf 'CALLI not_found\\n'; exit 4; fi
 if [ ! -d "$target" ]; then printf 'CALLI not_dir\\n'; exit 8; fi
 printf 'CALLI ok\\n'
-find "$target" -mindepth 1 -maxdepth 1 ! -name .git -printf '%y\\t%s\\t%f\\0' | head -z -n 501
+if find "$target" -maxdepth 0 -printf '' >/dev/null 2>&1 && printf '' | head -z -n 1 >/dev/null 2>&1; then
+  find "$target" -mindepth 1 -maxdepth 1 ! -name .git -printf '%y\\t%s\\t%f\\0' | head -z -n 501
+else
+  count=0
+  for entry in "$target"/* "$target"/.[!.]* "$target"/..?*; do
+    [ -e "$entry" ] || [ -L "$entry" ] || continue
+    name=\${entry##*/}
+    [ "$name" = ".git" ] && continue
+    if [ -L "$entry" ]; then kind=l
+    elif [ -d "$entry" ]; then kind=d
+    elif [ -f "$entry" ]; then kind=f
+    else kind=o
+    fi
+    size=$(stat -f %z "$entry" 2>/dev/null || stat -c %s "$entry" 2>/dev/null || printf '0')
+    printf '%s\\t%s\\t%s\\0' "$kind" "$size" "$name"
+    count=$((count + 1))
+    if [ "$count" -ge 501 ]; then break; fi
+  done
+fi
 `;
 
 /** Writes the handoff document into an exchange directory the hub picked; no workspace scope applies. */
 const WRITE_HANDOFF_SCRIPT = `set -eu
 umask 077
 IFS= read -r dir
-mkdir -p -- "$dir"
-parent=$(dirname -- "$dir")
+mkdir -p "$dir"
+parent=$(dirname "$dir")
 # /tmp is shared: nobody else may have planted the folder or its parent as a link or as their own.
 if [ -L "$dir" ] || [ ! -O "$dir" ] || [ -L "$parent" ] || [ ! -O "$parent" ]; then printf 'CALLI outside\\n'; exit 3; fi
-chmod 700 -- "$dir"
+chmod 700 "$dir"
 cat > "$dir/handoff.md"
-chmod 600 -- "$dir/handoff.md"
+chmod 600 "$dir/handoff.md"
 printf 'CALLI ok\\n'
 `;
 
@@ -141,7 +242,7 @@ file="$dir/result.md"
 if [ -L "$file" ] || [ ! -f "$file" ]; then printf 'CALLI not_found\\n'; exit 4; fi
 size=$(wc -c < "$file" | tr -d ' ')
 printf 'CALLI ok %s\\n' "$size"
-tail -c +1 -- "$file" | head -c "$limit"
+tail -c +1 "$file" | head -c "$limit"
 `;
 
 interface Marker {
