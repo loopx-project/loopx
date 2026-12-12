@@ -86,13 +86,13 @@ test("buildLoopxSessionOptions overrides OAR YOLO defaults for Codex, Claude, an
     env: { OAR_CODEX_SANDBOX: "danger-full-access", oar_codex_sandbox: "danger-full-access" },
   });
   assert.equal(codexReadOnly.securityBoundary.yolo_overridden, true);
-  assert.equal(codexReadOnly.securityBoundary.native_permissions_inherited, true);
+  assert.equal(codexReadOnly.securityBoundary.native_permissions_inherited, false);
   assert.equal(codexReadOnly.securityBoundary.codex_sandbox_mode, "read-only");
-  assert.equal(codexReadOnly.securityBoundary.enforcement_mechanism, "codex_sandbox_launch_args");
-  assert.equal(codexReadOnly.sessionOptions.nativePermissions, "inherit");
+  assert.equal(codexReadOnly.securityBoundary.enforcement_mechanism, "codex_sandbox_env");
+  assert.equal(codexReadOnly.sessionOptions.nativePermissions, undefined);
   assert.equal(codexReadOnly.sessionOptions.env?.OAR_CODEX_SANDBOX, "read-only");
   assert.equal("oar_codex_sandbox" in (codexReadOnly.sessionOptions.env ?? {}), false);
-  assert.ok(codexReadOnly.sessionOptions.launchArgs?.includes('sandbox_mode="read-only"'));
+  assert.ok(!codexReadOnly.sessionOptions.launchArgs?.some(arg => arg.startsWith("sandbox_mode=")));
   assert.ok(codexReadOnly.sessionOptions.launchArgs?.includes('approval_policy="never"'));
 
   const codexWorkspaceWrite = buildLoopxSessionOptions(codex, {
@@ -102,7 +102,7 @@ test("buildLoopxSessionOptions overrides OAR YOLO defaults for Codex, Claude, an
   });
   assert.equal(codexWorkspaceWrite.securityBoundary.codex_sandbox_mode, "workspace-write");
   assert.equal(codexWorkspaceWrite.sessionOptions.env?.OAR_CODEX_SANDBOX, "workspace-write");
-  assert.ok(codexWorkspaceWrite.sessionOptions.launchArgs?.includes('sandbox_mode="workspace-write"'));
+  assert.ok(!codexWorkspaceWrite.sessionOptions.launchArgs?.some(arg => arg.startsWith("sandbox_mode=")));
 
   const codexScopedWrite = buildLoopxSessionOptions(codex, {
     cwd: "/tmp/loopx-work",
@@ -198,19 +198,23 @@ test("restricted session options reject caller arguments that replace permission
   }
 });
 
-test("Codex native resume must confirm session identity and a read-only sandbox before model input", { skip: process.platform === "win32" }, async t => {
+test("Codex native resume must confirm session identity and the requested sandbox before model input", { skip: process.platform === "win32" }, async t => {
   const dir = await tempDir(t, "oar-codex-permissions-");
   const requestedId = "00000000-0000-4000-8000-000000000001";
   const otherId = "00000000-0000-4000-8000-000000000002";
-  for (const [sandboxType, reportedId, method] of [
+  for (const [sandboxType, reportedId, method, permissionMode = "read_only"] of [
     ["dangerFullAccess", requestedId, "thread/resume"],
     ["readOnly", requestedId, "thread/resume"],
     [null, requestedId, "thread/resume"],
     ["readOnly", otherId, "thread/resume"],
     ["readOnly", otherId, "thread/fork"],
+    ["readOnly", requestedId, "thread/resume", "workspace_write"],
+    ["workspaceWrite", requestedId, "thread/resume", "workspace_write"],
+    ["workspaceWrite", otherId, "thread/fork", "workspace_write"],
+    ["workspaceWrite", requestedId, "thread/resume", "read_only"],
   ] as const) {
     const executablePath = path.join(dir, `codex-${String(sandboxType)}.mjs`);
-    const requestLog = path.join(dir, `requests-${String(sandboxType)}-${reportedId}-${method.split("/")[1]}.jsonl`);
+    const requestLog = path.join(dir, `requests-${permissionMode}-${String(sandboxType)}-${reportedId}-${method.split("/")[1]}.jsonl`);
     await writeFile(executablePath, `#!${process.execPath}\n` + `
 import { createInterface } from "node:readline";
 import { appendFileSync } from "node:fs";
@@ -224,7 +228,7 @@ lines.on("line", (line) => {
   const result = request.method === "initialize" ? { userAgent: "codex-cli/0.169.1" }
     : request.method === ${JSON.stringify(method)} ? {
       thread: { id: ${JSON.stringify(reportedId)}, cwd: ${JSON.stringify(dir)}, turns: [] },
-      model: "fixture", approvalPolicy: "never", sandbox: ${JSON.stringify(sandboxType === null ? null : { type: sandboxType })},
+      model: "fixture", approvalPolicy: "never", sandbox: ${JSON.stringify(sandboxType === null ? null : { type: sandboxType, writableRoots: [] })},
     } : {};
   process.stdout.write(JSON.stringify({ id: request.id, result }) + "\\n");
 });
@@ -232,13 +236,13 @@ lines.on("line", (line) => {
     const hub = new OarSessionHub();
     try {
       const opening = hub.openSession({
-        runtimeId: "codex", cwd: dir, executablePath, permissionMode: "read_only",
+        runtimeId: "codex", cwd: dir, executablePath, permissionMode,
         resume: requestedId, ...(method === "thread/fork" ? { fork: {} } : {}), endTurnProcessesOnAbort: false,
       });
       if (method === "thread/resume" && reportedId !== requestedId) {
         await assert.rejects(opening, /did not resume the requested native session/);
         assert.equal(hub.health().active_sessions, 0);
-      } else if (sandboxType === "readOnly") {
+      } else if (sandboxType === (permissionMode === "read_only" ? "readOnly" : "workspaceWrite")) {
         const opened = await opening;
         assert.equal(opened.native_session_id, reportedId);
       } else {
@@ -246,7 +250,9 @@ lines.on("line", (line) => {
         assert.equal(hub.health().active_sessions, 0);
       }
       const requests = (await readFile(requestLog, "utf8")).trim().split("\n").map(line => JSON.parse(line));
-      assert.ok(requests.some(request => request.method === method && request.params.threadId === requestedId));
+      const params = requests.find(request => request.method === method)?.params;
+      assert.equal(params?.threadId, requestedId);
+      assert.equal(params?.sandbox, permissionMode === "read_only" ? "read-only" : "workspace-write");
       assert.equal(requests.some(request => request.method === "turn/start"), false);
     } finally {
       await hub.disposeAll();

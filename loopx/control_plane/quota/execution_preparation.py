@@ -4,7 +4,7 @@ import hashlib
 import json
 import shlex
 import stat
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import ExitStack, nullcontext, contextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -466,6 +466,45 @@ def prepared_task_lease_proof(
     if allow_same_generation_lease_renewal:
         _clamp_admitted_lease_version(observed, prepared_lease=prepared_lease)
     return dict(proof) if observed == prepared_lease else None
+
+
+@contextmanager
+def guard_prepared_heartbeat_lease(
+    *, runtime_root: Path, goal_id: str, todo_id: str | None, agent_id: str | None,
+    receipt_details: Mapping[str, Any],
+) -> Iterator[Callable[[], None] | None]:
+    """Keep the prepared lease current through publication of its guard."""
+    if not todo_id or not agent_id or not receipt_details.get("prepared_lease_key_sha256"):
+        yield None
+        return
+
+    prepared = {
+        key: receipt_details[key]
+        for key in ("prepared_lease_key_sha256", "prepared_lease_version", "prepared_lease_epoch")
+        if key in receipt_details
+    }
+
+    def _verify_prepared_lease() -> None:
+        try:
+            require_shadow_primary_write_allowed(runtime_root, goal_id)
+            current = active_task_lease_matches_prepared_receipt(
+                runtime_root=runtime_root, goal_id=goal_id, todo_id=todo_id, agent_id=agent_id,
+                prepared_lease=prepared, allow_same_generation_lease_renewal=False,
+            )
+        except (OSError, RuntimeError, TypeError, ValueError) as exc:
+            raise RefreshTaskLeaseUnavailable("Prepared execution authority could not be rechecked.") from exc
+        if not current:
+            raise RefreshTaskLeaseUnavailable("Prepared execution lease changed before guard publication.")
+
+    # Use the canonical lease writer's lock before taking the rollout append lock,
+    # and yield the same check so rollout append re-verifies expiry inside its lock.
+    with exclusive_mutation_file_lock(
+        shadow_maintenance_lock_target(runtime_root, goal_id),
+        timeout_seconds=0,
+        operation="heartbeat-prepared-lease-commit",
+    ), effect_runtime_request_scope():
+        _verify_prepared_lease()
+        yield _verify_prepared_lease
 
 
 def _recovery_lease_bound(

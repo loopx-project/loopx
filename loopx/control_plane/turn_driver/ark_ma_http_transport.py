@@ -8,6 +8,7 @@ and redacted from any surfaced upstream error detail.
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
+from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass
 import http.client
 import json
@@ -430,6 +431,7 @@ class ArkMaHttpClient:
         title: str,
         vault_ids: Sequence[str] = (),
         timeout_seconds: float | None = None,
+        launch_guard: Callable[[], AbstractContextManager[None]] | None = None,
     ) -> dict[str, Any]:
         deadline = time.monotonic() + timeout_seconds if timeout_seconds is not None else None
         payload: dict[str, Any] = {
@@ -441,12 +443,13 @@ class ArkMaHttpClient:
         clean_vaults = [v.strip() for v in vault_ids if isinstance(v, str) and v.strip()]
         if clean_vaults:
             payload["vault_ids"] = clean_vaults
-        created = self._request_json(
-            "POST",
-            "/sessions",
-            body=payload,
-            timeout_seconds=deadline - time.monotonic() if deadline is not None else None,
-        )
+        with (launch_guard() if launch_guard is not None else nullcontext()):
+            created = self._request_json(
+                "POST",
+                "/sessions",
+                body=payload,
+                timeout_seconds=deadline - time.monotonic() if deadline is not None else None,
+            )
         session_id = extract_created_session_id(created)
         status = str(created.get("status") or "").strip().lower()
         while status not in {"idle", "running"}:
@@ -614,6 +617,7 @@ class ArkMaHttpClient:
         session_thread_id: str | None,
         deadline: float | None,
         clear_stale_requires_action: bool,
+        launch_guard: Callable[[], AbstractContextManager[None]] | None = None,
     ) -> tuple[set[str], str | None]:
         prior_events = self._list_session_events(session_id, limit=5, max_pages=1, deadline=deadline)
         if clear_stale_requires_action and self._latest_event_needs_pre_interrupt(prior_events):
@@ -623,12 +627,14 @@ class ArkMaHttpClient:
                     "Ark MA turn exceeded timeout_seconds before preflight interrupt",
                     failure_kind="executor_timeout",
                 )
-            if self.interrupt_session(
-                session_id,
-                session_thread_id=session_thread_id,
-                timeout_seconds=min(5.0, max(0.005, rem)),
-                deadline=deadline,
-            ):
+            with (launch_guard() if launch_guard is not None else nullcontext()):
+                interrupted = self.interrupt_session(
+                    session_id,
+                    session_thread_id=session_thread_id,
+                    timeout_seconds=min(5.0, max(0.005, rem)),
+                    deadline=deadline,
+                )
+            if interrupted:
                 rem_wait = (deadline - time.monotonic()) if deadline is not None else None
                 if rem_wait is not None and rem_wait <= 0:
                     raise ArkMaClientError(
@@ -859,6 +865,7 @@ class ArkMaHttpClient:
         cancel_event: threading.Event | None = None,
         tool_executor: Callable[[Mapping[str, Any], float | None], tuple[str, bool]] | None = None,
         max_tool_rounds: int | None = None,
+        launch_guard: Callable[[], AbstractContextManager[None]] | None = None,
     ) -> list[dict[str, Any]]:
         if timeout_seconds is not None and timeout_seconds <= 0:
             raise ArkMaClientError(
@@ -914,13 +921,15 @@ class ArkMaHttpClient:
             session_thread_id=session_thread_id,
             deadline=deadline,
             clear_stale_requires_action=tool_executor is not None,
+            launch_guard=launch_guard,
         )
-        anchor_event_id = self._post_user_message(
-            quoted=quoted,
-            text=text,
-            session_thread_id=session_thread_id,
-            deadline=deadline,
-        )
+        with (launch_guard() if launch_guard is not None else nullcontext()):
+            anchor_event_id = self._post_user_message(
+                quoted=quoted,
+                text=text,
+                session_thread_id=session_thread_id,
+                deadline=deadline,
+            )
 
         collected: list[dict[str, Any]] = []
         emitted_ids: set[str] = set()

@@ -1647,6 +1647,317 @@
 .goal-detail-lark-channels { list-style: none; margin: 6px 0; padding: 0; display: grid; gap: 4px; font-size: 12.5px; color: var(--muted); }
 .goal-detail-lark-channels li { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
 
+/* Goal Overview: Spatial Trajectory & Distance Hero ("where progress is, where the target is, how far remains"). */
+.goal-distance-hero {
+  --gd-accent: var(--accent);
+  --gd-accent-soft: color-mix(in srgb, var(--accent) 10%, transparent);
+  --gd-accent-border: color-mix(in srgb, var(--accent) 26%, transparent);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 15px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 13px;
+  min-width: 0;
+}
+.goal-distance-hero.is-reached {
+  --gd-accent: var(--positive);
+  --gd-accent-soft: var(--positive-bg);
+  --gd-accent-border: color-mix(in srgb, var(--positive) 32%, transparent);
+}
+.goal-distance-hero.is-attention {
+  --gd-accent: var(--warn);
+  --gd-accent-soft: color-mix(in srgb, var(--warn) 12%, transparent);
+  --gd-accent-border: color-mix(in srgb, var(--warn) 32%, transparent);
+}
+.goal-distance-hero.is-danger {
+  --gd-accent: var(--danger);
+  --gd-accent-soft: var(--danger-bg);
+  --gd-accent-border: color-mix(in srgb, var(--danger) 32%, transparent);
+}
+.goal-distance-hero.is-unmeasured {
+  --gd-accent: var(--muted);
+  --gd-accent-soft: var(--surface-2);
+  --gd-accent-border: var(--border);
+}
+.goal-distance-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.goal-distance-title-col {
+  min-width: 0;
+  flex: 1 1 200px;
+}
+.goal-distance-kicker {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  font-size: 11.5px;
+  font-weight: 560;
+  color: var(--gd-accent);
+}
+.goal-distance-basis,
+.goal-distance-status {
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--muted);
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  padding: 1px 7px;
+  border-radius: 999px;
+}
+.goal-distance-live {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11px;
+  font-weight: 560;
+  color: var(--positive);
+  background: var(--positive-bg);
+  padding: 1px 7px;
+  border-radius: 999px;
+}
+.goal-distance-live-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--positive);
+}
+.goal-distance-headline {
+  margin: 5px 0 0;
+  font-size: 15px;
+  font-weight: 620;
+  line-height: 1.38;
+  letter-spacing: -0.015em;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+.goal-distance-stat {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  flex-shrink: 0;
+  font-variant-numeric: tabular-nums;
+}
+.goal-distance-pct {
+  font-size: 21px;
+  font-weight: 660;
+  line-height: 1.05;
+  letter-spacing: -0.025em;
+  color: var(--text);
+}
+.goal-distance-frac {
+  font-size: 11.5px;
+  color: var(--muted);
+  margin-top: 2px;
+}
+.goal-distance-unmeasured {
+  font-size: 12px;
+  font-weight: 550;
+  color: var(--muted);
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  padding: 2px 8px;
+  border-radius: 7px;
+}
+.goal-distance-ruler {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.goal-distance-pin-row {
+  position: relative;
+  height: 20px;
+  width: 100%;
+}
+.goal-distance-pin-callout {
+  position: absolute;
+  bottom: 0;
+  transform: translateX(-50%);
+  font-size: 11px;
+  font-weight: 580;
+  color: var(--gd-accent);
+  background: var(--gd-accent-soft);
+  border: 1px solid var(--gd-accent-border);
+  padding: 0 7px;
+  line-height: 18px;
+  border-radius: 999px;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+  transition: left 0.28s cubic-bezier(0.22, 1, 0.36, 1);
+}
+.goal-distance-track-wrap {
+  position: relative;
+  height: 18px;
+  display: flex;
+  align-items: center;
+}
+.goal-distance-rail {
+  position: relative;
+  width: 100%;
+  height: 7px;
+  border-radius: 999px;
+  background: repeating-linear-gradient(
+    90deg,
+    var(--border-strong) 0,
+    var(--border-strong) 4px,
+    transparent 4px,
+    transparent 9px
+  );
+  border: 1px solid var(--border);
+}
+.goal-distance-fill {
+  position: absolute;
+  left: -1px;
+  top: -1px;
+  bottom: -1px;
+  border-radius: 999px;
+  background: var(--gd-accent);
+  transition: width 0.28s cubic-bezier(0.22, 1, 0.36, 1);
+}
+.goal-distance-pin {
+  position: absolute;
+  top: 50%;
+  transform: translate(-50%, -50%);
+  width: 15px;
+  height: 15px;
+  border-radius: 50%;
+  background: var(--surface);
+  border: 3px solid var(--gd-accent);
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.16);
+  z-index: 3;
+  transition: left 0.28s cubic-bezier(0.22, 1, 0.36, 1);
+}
+.goal-distance-target-flag {
+  position: absolute;
+  right: 0;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 15px;
+  height: 15px;
+  border-radius: 50%;
+  background: var(--surface);
+  border: 2px solid var(--border-strong);
+  display: grid;
+  place-items: center;
+  z-index: 2;
+}
+.goal-distance-target-flag::after {
+  content: '';
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: var(--text);
+}
+.goal-distance-target-flag.is-reached {
+  border-color: var(--positive);
+  background: var(--positive);
+}
+.goal-distance-target-flag.is-reached::after {
+  background: var(--on-color, #ffffff);
+}
+.goal-distance-captions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11.5px;
+  color: var(--muted);
+}
+.goal-distance-cap-target {
+  color: var(--text);
+  font-weight: 540;
+}
+.goal-distance-facts {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border);
+}
+.goal-distance-fact-row {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 12.5px;
+}
+.goal-distance-fact-key {
+  font-size: 11.5px;
+  font-weight: 560;
+  color: var(--muted);
+  flex-shrink: 0;
+}
+.goal-distance-fact-key.is-gap {
+  color: var(--gd-accent);
+}
+.goal-distance-chips {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  flex: 1;
+  min-width: 0;
+}
+.goal-distance-chip {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  font-weight: 520;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  color: var(--text);
+  line-height: 1.4;
+}
+.goal-distance-chip.is-hot {
+  background: var(--gd-accent-soft);
+  border-color: var(--gd-accent-border);
+  color: var(--gd-accent);
+}
+button.goal-distance-chip {
+  cursor: pointer;
+  transition: background 0.12s, border-color 0.12s;
+}
+button.goal-distance-chip:hover {
+  border-color: var(--gd-accent);
+  background: var(--gd-accent-soft);
+  color: var(--gd-accent);
+}
+.goal-distance-target-text {
+  margin: 0;
+  flex: 1;
+  min-width: 0;
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--text);
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+}
+@media (max-width: 520px) {
+  .goal-distance-hero {
+    padding: 13px 14px;
+    gap: 11px;
+  }
+  .goal-distance-stat {
+    flex-direction: row;
+    align-items: baseline;
+    gap: 8px;
+  }
+  .goal-distance-pct {
+    font-size: 19px;
+  }
+}
+
 /* Read-only Explore research & multi-arm comparison workspace. */
 .goal-research { display: grid; gap: 12px; min-width: 0; }
 .goal-research-toolbar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 12px; }

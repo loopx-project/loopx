@@ -270,8 +270,9 @@ def test_open_goal_acceptance_judgment_keeps_its_read_audit(
         assert "evidence requirements" in instructions and "vision_gap_judge" in instructions
     else:
         assert "vision_continuation_audit" not in instructions
-    assert "Do not write LoopX state" in instructions
-    assert "owns those effects" in instructions
+    assert "Do not write LoopX state" not in instructions
+    assert "aligned with loopx quota mode" in instructions
+    assert "reconciles Turn settlement" in instructions
     model_input = json.JSONDecoder().raw_decode(encoded)[0]
     assert_host_task_context(model_input, wire["work_contract"])
     assert_host_capture_readback(model_input["detail_ref"], wire["detail_ref"])
@@ -295,8 +296,9 @@ def test_complete_host_keeps_notification_and_execution_boundaries(
                   "execution_policy", "task_orchestration_contract"):
         assert field in instructions
     assert "alternatives and capability intents do not override admission or scope" in instructions
-    assert "Do not write LoopX state" in instructions
-    assert "owns those effects" in instructions
+    assert "Do not write LoopX state" not in instructions
+    assert "aligned with loopx quota mode" in instructions
+    assert "reconciles Turn settlement" in instructions
     model_input = json.JSONDecoder().raw_decode(encoded)[0]
     assert_host_task_context(model_input, wire["work_contract"])
     assert_host_capture_readback(model_input["detail_ref"], wire["detail_ref"])

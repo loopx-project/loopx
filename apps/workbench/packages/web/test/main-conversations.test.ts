@@ -43,6 +43,50 @@ import type {
   Thread,
 } from '../src/api.js';
 
+test('Goal picker offers the localized permission boundary and only enables supported choices', async () => {
+  const { GoalPermissionPicker } = await import('../src/components/LoopxGoal.js');
+  const { setLocale } = await import('../src/i18n/index.js');
+  const { defaultGoalPermission, permissionCopy } = await import('../src/loopx/launch.js');
+  const ids = ['read_only', 'workspace_auto', 'full_access'] as const;
+  const capability = { agent: 'example', available: true, permissions: ids.map(id => ({
+    id, available: id !== 'full_access', sandboxed: id === 'workspace_auto', isDefault: id === 'workspace_auto',
+  })) };
+  try {
+    for (const [locale, fullLabel] of [['zh', '完全访问（无沙盒）'], ['en', 'Full access (no sandbox)'], ['ja', '完全アクセス（サンドボックスなし）']] as const) {
+      setLocale(locale);
+      assert.equal(defaultGoalPermission(capability), 'workspace_auto');
+      assert.equal(permissionCopy('full_access', capability).label, fullLabel);
+      const picker = GoalPermissionPicker({ capability, value: 'workspace_auto', onChange() {} });
+      const choices = picker.props.children(() => {}).props.children[1];
+      assert.deepEqual(choices.map((item: React.ReactElement) => [item.key, item.props.disabled, item.props['aria-checked']]),
+        [['read_only', false, false], ['workspace_auto', false, true], ['full_access', true, false]]);
+    }
+  } finally { setLocale('zh'); }
+});
+
+test('Goal permission change requires an independent matching thread readback', async context => {
+  const { Api } = await import('../src/api.js');
+  const api = new Api('test-token');
+  let stored = 'read_only', reject = false, reads = 0;
+  context.mock.method(globalThis, 'fetch', async (_url: unknown, options: RequestInit) => {
+    if (options.method === 'POST') {
+      assert.deepEqual(JSON.parse(String(options.body)), { expectedPermission: 'read_only', permission: 'full_access' });
+      return Response.json(reject ? { error: 'provider refused' } : {}, { status: reject ? 409 : 200 });
+    }
+    reads++;
+    return Response.json({ id: 'review', loopx: { permission: stored } });
+  });
+  const change = () => api.changeGoalPermission('review', 'read_only', 'full_access');
+  await assert.rejects(change());
+  reject = true;
+  await assert.rejects(change(), /provider refused/);
+  assert.equal(reads, 1);
+  reject = false;
+  stored = 'full_access';
+  assert.equal((await change()).loopx?.permission, 'full_access');
+  assert.equal(reads, 2);
+});
+
 const tick = () => new Promise<void>((resolve) => setImmediate(resolve));
 
 function makeThread(overrides: Partial<Thread> & { id: string; title: string }): Thread {

@@ -1386,6 +1386,12 @@ path, and canary route rather than as a user-facing release baseline.
   patch release inheriting the `v2.4.0` series evaluation baseline
   ([Published release](https://github.com/loopx-project/loopx/releases/tag/v2.4.1)).
 
+- `v2.4.2` release at commit
+  `8a407dfbdd59a057cf8bc21458fbba98646c6b34` (2026-12-06):
+  patch release inheriting the `v2.4.0` series evaluation baseline
+  ([Published release](https://github.com/loopx-project/loopx/releases/tag/v2.4.2),
+  [Versioned upgrade guide](https://github.com/loopx-project/loopx/blob/v2.4.2/docs/product/releases/v2.4.2.md#upgrade)).
+
 When a new public release is promoted, add it here only after the matching tag,
 release note, stable ref, update path, and focused release canary agree.
 

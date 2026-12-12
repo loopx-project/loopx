@@ -173,12 +173,13 @@ def test_pi_extension_never_infers_prompt_origin_from_compaction() -> None:
     assert "session_compact" not in adapter
     assert "hostGenerated" not in adapter
     assert "hostGenerated" not in runtime
-    # Every pause keeps a durable reason, and both pause paths report it: the
-    # previous silent user-prompt pause is what made a stalled loop look healthy.
-    assert 'pauseReason: "user_prompt"' in runtime
+    # Durable pauses keep an explicit reason (explicit_pause, aborted,
+    # auth_expired), while ordinary in-band user guidance keeps autoResume armed.
+    assert 'reason = "explicit_pause"' in runtime
     assert 'pauseReason: "aborted"' in runtime
+    assert '"auth_expired"' in runtime
     assert 'pauseReason: ""' in runtime
-    assert "auto-continuation paused by user input" in runtime
+    assert "auto-continuation paused" in runtime
 
 
 def test_pi_extension_declares_the_packet_fields_it_reads() -> None:
@@ -219,3 +220,96 @@ def test_pi_goal_adapter_contract(suite: str) -> None:
     assert node, "Node.js >=24.21.0 is required for the shipped Pi adapter"
     test_file = Path(__file__).with_name(suite)
     subprocess.run([node, "--test", str(test_file)], check=True)
+
+
+def test_oar_validation_from_task_preview_accepts_pi_opencode_and_antigravity(tmp_path: Path) -> None:
+    import json
+    import runpy
+    import sys
+    from loopx.control_plane.todos.mutation_api import add_goal_todo
+
+    smoke = runpy.run_path(str(Path(__file__).resolve().parents[1] / "examples/loopx-turn-codex-cli-e2e-smoke.py"))
+    project, runtime, workspace, registry = smoke["_write_fixture"](tmp_path, turn_count=1)
+    (workspace / "work").mkdir(parents=True, exist_ok=True)
+    goal_id = smoke["GOAL_ID"]
+    agent_id = smoke["AGENT_ID"]
+    goal_state = project / ".codex/goals" / goal_id / "ACTIVE_GOAL_STATE.md"
+    registry.write_text(registry.read_text().replace('"docs/**"', '"work/**"'))
+    smoke["initialize_canonical_source_fixture"](runtime, goal_id, state_path=goal_state, provider="sqlite")
+
+    evidence = tmp_path / "validator-ran.txt"
+    checker = tmp_path / "independent-checker"
+    checker.write_text(
+        f"#!{sys.executable}\nfrom pathlib import Path\nPath({str(evidence)!r}).write_text('ran')\n",
+        encoding="utf-8",
+    )
+    checker.chmod(0o755)
+
+    verified_todo = add_goal_todo(
+        registry_path=registry,
+        runtime_root_arg=str(runtime),
+        goal_id=goal_id,
+        role="agent",
+        text="Run independently validated OAR task.",
+        agent_id=agent_id,
+        claimed_by=agent_id,
+        task_class="advancement_task",
+        action_kind="advance",
+        required_write_scopes=["work/**"],
+        validation_command_json=json.dumps([str(checker)]),
+        operation_id="oar-verified-todo",
+    )
+    assert verified_todo["ok"] is True, verified_todo
+
+    def run_turn_preview(*extra: str) -> tuple[int, dict]:
+        return smoke["_run_cli"]([
+            "--registry", str(registry),
+            "--runtime-root", str(runtime),
+            "--format", "json",
+            "turn", "run-once",
+            "--goal-id", goal_id,
+            "--agent-id", agent_id,
+            "--project", str(workspace),
+            "--timeout-seconds", "30",
+            *extra,
+        ])
+
+    for oar_runtime in ("pi", "opencode", "antigravity"):
+        code, preview = run_turn_preview(
+            "--host", "oar",
+            "--oar-runtime", oar_runtime,
+            "--todo-id", verified_todo["todo_id"],
+            "--turn-instance-id", f"oar-preview-{oar_runtime}",
+            "--validation-from-task",
+        )
+        assert code == 0, (oar_runtime, preview)
+        assert preview["ok"] is True
+        assert preview["dry_run"] is True
+        assert preview["status"] == "preview"
+        assert preview["host"]["kind"] == "oar"
+        assert preview["route"]["selected_todo_id"] == verified_todo["todo_id"]
+        assert preview["route"]["would_invoke_host"] is True
+        assert all(value is False for value in preview["effects"].values())
+
+    # Negative: --host oar without --oar-runtime is rejected with zero effects.
+    code, missing_runtime = run_turn_preview(
+        "--host", "oar",
+        "--todo-id", verified_todo["todo_id"],
+        "--turn-instance-id", "oar-missing-runtime",
+        "--validation-from-task",
+    )
+    assert code == 1 and "--oar-runtime" in missing_runtime["error"], missing_runtime
+    assert all(value is False for value in missing_runtime["effects"].values())
+
+    # Negative: OAR preview on a Todo without an independent validation declaration fails closed.
+    code, no_decl = run_turn_preview(
+        "--host", "oar",
+        "--oar-runtime", "pi",
+        "--todo-id", smoke["TODO_ID"],
+        "--turn-instance-id", "oar-no-decl",
+        "--validation-from-task",
+    )
+    assert code == 1 and "existing independent argv validation declaration" in no_decl["error"], no_decl
+    assert all(value is False for value in no_decl["effects"].values())
+    assert not evidence.exists()
+    assert smoke["_quota_spend_count"](runtime) == 0

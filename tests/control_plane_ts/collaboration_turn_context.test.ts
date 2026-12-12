@@ -224,3 +224,53 @@ test("waiting requests remain visible while fresh intake takes precedence across
   assert.deepEqual(context([batch([waiting, adopted]), batch([fresh])]).planning_request, expected);
   assert.deepEqual(context([batch([fresh]), batch([adopted, waiting])]).planning_request, expected);
 });
+
+test("incoming_attention prioritizes assess_request across batches, stays bounded without prose, and rejects inconsistent counts", () => {
+  const mkId = (hex: string) => hex.padStart(64, "0");
+  const adoptedRows = Array.from({length: 4}, (_, i) => observation({
+    request: {...request, request_id: mkId(`a${i + 1}`), purpose: "Long private request body ".repeat(10)},
+    receipt: {kind: "awaiting_conclusion", recorded_decision: "adopt"},
+  }));
+  const freshRow = observation({
+    request: {...request, request_id: mkId("f1"), source_agent_id: "steward", purpose: "Fresh steward request"},
+    receipt: {kind: "pending", recorded_decision: null},
+    todo_ids: ["todo_1"],
+  });
+  const returnRow = observation({
+    request: {...request, request_id: mkId("e1")},
+    receipt: {kind: "awaiting_conclusion", recorded_decision: "defer"},
+  });
+  const batch1 = projectDelegationTurnItems({observations: adoptedRows}) as Record<string, any>;
+  const batch2 = projectDelegationTurnItems({observations: [returnRow, freshRow]}) as Record<string, any>;
+
+  assert.equal(batch1.incoming_attention.count, 4);
+  assert.equal(batch1.incoming_attention.omitted_count, 0);
+  assert.equal(batch1.incoming_attention.items[0].purpose, undefined, "incoming_attention must omit prose");
+
+  const merged = projectDelegationTurnContext({
+    batches: [batch1, batch2],
+    scan_complete: true,
+    unavailable_count: 0,
+  }).unfinished_delegations as Record<string, any>;
+
+  assert.equal(merged.incoming_attention.count, 6);
+  assert.equal(merged.incoming_attention.items.length, 4);
+  assert.equal(merged.incoming_attention.omitted_count, 2);
+  assert.equal(merged.incoming_attention.items[0].request_id, mkId("f1"));
+  assert.equal(merged.incoming_attention.items[0].step, "assess_request");
+  assert.equal(merged.incoming_attention.items[0].decision, null);
+  assert.equal(merged.incoming_attention.items[0].source_agent_id, "steward");
+  assert.deepEqual(merged.incoming_attention.items[0].todo_ids, ["todo_1"]);
+  assert.equal(merged.incoming_attention.items[1].request_id, mkId("e1"));
+  assert.equal(merged.incoming_attention.items[1].step, "return_answer");
+
+  assert.throws(() => projectDelegationTurnContext({
+    batches: [{
+      items: [], incoming_count: 2, outgoing_count: 0,
+      incoming_attention: {count: 2, items: [batch2.incoming_attention.items[0]], omitted_count: 0},
+      return_attention: {count: 0, items: [], omitted_count: 0},
+    }],
+    scan_complete: true,
+    unavailable_count: 0,
+  }), /invalid delegation incoming attention/);
+});

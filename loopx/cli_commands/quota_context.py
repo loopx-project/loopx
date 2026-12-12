@@ -139,6 +139,18 @@ def validate_quota_command_context_request(
     """Validate the request before any provider read or local projection write."""
 
     command = args.quota_command
+    if getattr(args, "heartbeat_guidance", None) is not None:
+        from ..control_plane.heartbeat.agent import parse_heartbeat_guidance
+
+        if command != "should-run":
+            raise QuotaCommandValidationError("--heartbeat-guidance requires quota should-run")
+        try:
+            guidance = parse_heartbeat_guidance(args.heartbeat_guidance)
+        except ValueError as exc:
+            raise QuotaCommandValidationError(str(exc)) from exc
+        if guidance.get("agent_scopes") and not args.agent_id:
+            raise QuotaCommandValidationError("Heartbeat agent scopes require --agent-id")
+        args.caller_guidance = guidance
     requested_details = set(getattr(args, "include_details", None) or ())
     if requested_details and command not in QUOTA_COMMAND_DETAIL_SECTIONS:
         raise QuotaCommandValidationError(

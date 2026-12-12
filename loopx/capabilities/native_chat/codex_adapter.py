@@ -1206,13 +1206,15 @@ class CodexAppServerAdapter:
         )
 
     def start_native_task_turn(
-        self, message: str, event_sink: EventSink, policy: JsonDict, *,
+        self, message: str, event_sink: EventSink | None, policy: JsonDict, *,
         on_usage_observed: Callable[[JsonMap], None] | None = None,
+        on_task_completed: Callable[[str, JsonMap | None], None] | None = None,
     ) -> JsonDict:
         """Transport one Core-admitted Task through its existing launch fence."""
         return self.session.send(message, on_event=event_sink, _native_task=True,
                                  sandbox_policy=deepcopy(policy), turn_start_guard=self.session._launch_guard,
-                                 on_usage_observed=on_usage_observed)
+                                 on_usage_observed=on_usage_observed,
+                                 **({"on_task_completed": on_task_completed} if on_task_completed else {}))
 
     def steer_turn(self, message: str, expected_turn_id: str, client_message_id: str | None = None) -> str:
         if client_message_id is not None:

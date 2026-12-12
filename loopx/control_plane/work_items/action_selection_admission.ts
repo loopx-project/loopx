@@ -91,12 +91,37 @@ export function projectCurrentActionSelectionAdmission(request: JsonObject): Jso
 
 export function projectActionSelectionRecovery(request: JsonObject): JsonObject {
   const {packet, agent} = admissionRequest(request);
-  return {required: actionSelectionNeedsRecovery(packet, agent)};
+  if (!actionSelectionNeedsRecovery(packet, agent)) return {required: false};
+  return {required: true, fields: actionSelectionRecoveryFields(
+    requireJsonObject(packet.action_selection_qualification, "refused selection"),
+  )};
 }
 
 const ROOT_EXECUTION_FLAGS = ["should_run", "normal_delivery_allowed", "recovery_delivery_allowed",
   "self_repair_allowed", "capability_repair_allowed", "workspace_repair_allowed", "safe_bypass_allowed",
   "actionable_by_codex", "spend_allowed_now", "spend_after_validation"] as const;
+
+/** Generate the refusal and audit its closed grants against the very same fields. */
+function actionSelectionRecoveryFields(qualification: JsonObject): JsonObject {
+  const deferred = qualification.state === "deferred";
+  const code = deferred ? "quota_action_selection_deferred" : "quota_action_selection_rejected";
+  const reason = typeof qualification.reason === "string" && qualification.reason
+    ? qualification.reason : "candidate_not_currently_eligible";
+  const advice = deferred
+    ? "handle the current delivery preemption, then rerun quota should-run with the same --turn-instance-id; omit --todo-id first when a refreshed action portfolio is needed"
+    : reason === "auxiliary_monitor_not_selectable_in_advancement_lane"
+      ? "the due monitor is visible as auxiliary context, not an independently selectable action in the current advancement lane; choose a current advancement Todo, or rerun after the monitor becomes the hard lane"
+      : "rerun quota should-run with the same --turn-instance-id without --todo-id, then choose a currently eligible Todo";
+  return {
+    ...Object.fromEntries(ROOT_EXECUTION_FLAGS.map(field => [field, false])),
+    ok: false, decision: "skip", effective_action: EffectiveAction.QUOTA_SKIP,
+    safe_bypass_kind: null, safe_bypass_policy: null, waiting_on: "codex",
+    state: code, status: code, error_code: code,
+    reason: (deferred ? "explicit action selection was deferred by the current delivery frontier: "
+      : "explicit action selection is not currently eligible: ") + reason,
+    recommended_action: advice,
+  };
+}
 
 /** Reject stale grants without inspecting command prose or consuming receipts. */
 export function assertActionSelectionConsistency(packet: JsonObject, interaction: JsonObject): void {

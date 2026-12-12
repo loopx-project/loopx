@@ -21,8 +21,8 @@ test('isExternalAppDrivenSession distinguishes active macOS Antigravity App thre
   const agyCoreThread = {
     agent: 'agy',
     origin: null as 'app' | 'cli' | null,
-    loopx: { goalId: 'personal-loopx-maintenance', basis: 'core' as const } as any,
-    loopxInfo: { goalId: 'personal-loopx-maintenance', goalTitle: 'LoopX 公开产品与维护', basis: 'core' as const, source: 'agy' },
+    loopx: { goalId: 'sample-project-maintenance', basis: 'core' as const } as any,
+    loopxInfo: { goalId: 'sample-project-maintenance', goalTitle: '示例项目质量与维护', basis: 'core' as const, source: 'agy' },
   };
 
   // Active Antigravity App session suppresses the false "missing agy" error banner.
@@ -63,8 +63,8 @@ test('isExternalAppDrivenSession distinguishes active macOS Antigravity App thre
 
 test('sanitizeSidebarTitle and externalThreadRow replace bare braces and guided JSON envelopes with human titles', () => {
   assert.equal(
-    sanitizeSidebarTitle('{', { goalTitle: 'LoopX 公开产品与维护', fallback: 'loopx' }),
-    'LoopX 公开产品与维护',
+    sanitizeSidebarTitle('{', { goalTitle: '示例项目质量与维护', fallback: 'loopx' }),
+    '示例项目质量与维护',
   );
   assert.equal(sanitizeSidebarTitle('{', { fallback: 'loopx' }), 'loopx');
   assert.equal(
@@ -81,10 +81,10 @@ test('sanitizeSidebarTitle and externalThreadRow replace bare braces and guided 
     updatedAt: '2026-12-11T16:00:00Z',
     loopx: {
       goalId: 'g-1',
-      goalTitle: 'LoopX 公开产品与维护',
+      goalTitle: '示例项目质量与维护',
       basis: 'content',
       source: 'activation',
     },
   });
-  assert.equal(row.title, 'LoopX 公开产品与维护');
+  assert.equal(row.title, '示例项目质量与维护');
 });
