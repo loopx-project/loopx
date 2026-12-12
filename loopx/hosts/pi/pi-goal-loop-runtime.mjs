@@ -247,6 +247,8 @@ function casMatches(current, expected) {
   if (expected.goalId !== undefined && (current?.goalId || "") !== expected.goalId) {
     return false
   }
+  if (expected.agentId !== undefined && current?.agentId !== expected.agentId) return false
+  if (expected.wake === null && (current?.pendingWake != null || current?.terminal || current?.pauseReason)) return false
   if (expected.wake && (!sameWake(current?.pendingWake, expected.wake) || current?.agentId !== expected.wake.agentId)) return false
   if (expected.autoResume !== undefined && current?.autoResume !== expected.autoResume) {
     return false
@@ -935,7 +937,9 @@ export function createGoalLoop(options) {
     Number.isSafeInteger(wake.dueAt) && wake.dueAt > 0 && sameWake(binding.pendingWake, wake)
   )
 
-  const scheduleEvaluation = (key, minutes, restored) => {
+  const wakeGuard = (wake) => wake && ((binding) => matchesWake(binding, wake))
+
+  const scheduleEvaluation = (key, minutes, canCheck) => {
     if (disposed || inputFences.get(key)?.blocked || guidanceFences.get(key)) return
     cancelScheduled(key)
     const scheduledEpoch = epoch
@@ -944,16 +948,16 @@ export function createGoalLoop(options) {
       timers.delete(key)
       if (disposed || epoch !== scheduledEpoch) return
       try {
-        await evaluateIdle(key, restored)
+        await evaluateIdle(key, canCheck)
       } catch {
         // Never drop an ownership check just because a store read failed.
-        scheduleEvaluation(key, DEFAULT_RETRY_MINUTES, restored)
+        scheduleEvaluation(key, DEFAULT_RETRY_MINUTES, canCheck)
       }
     }, Math.max(1, minutes) * 60_000)
     timers.set(key, timer)
   }
 
-  const evaluateIdleOnce = async (key, restored) => {
+  const evaluateIdleOnce = async (key, canCheck) => {
     if (disposed) return
     const instanceEpoch = epoch
     const inputFence = inputFences.get(key)
@@ -968,19 +972,13 @@ export function createGoalLoop(options) {
       return
     }
     const { store, isIdle } = services
+    let persistRetry
     // Every store write inside this evaluation can throw (disk error,
     // permission denied). The timer callback already reschedules on error;
     // this top-level catch gives the direct evaluation path the same
     // fail-closed-with-retry contract.
     try {
-    let binding = null
-    try {
-      binding = await store.read(key)
-    } catch {
-      if (!isCurrent()) return
-      cancelScheduled(key)
-      return
-    }
+    const binding = await store.read(key)
     if (!isCurrent()) return
     if (!binding || binding.terminal) {
       cancelScheduled(key)
@@ -994,16 +992,21 @@ export function createGoalLoop(options) {
     // Capture the binding identity so every commit below can CAS against it:
     // a re-activation that happens while this evaluation is in-flight bumps
     // the persisted generation and rejects the stale commit.
-    const capturedGen = binding.generation || 0
-    const capturedGoalId = binding.goalId
-    const expected = { generation: capturedGen, goalId: capturedGoalId, autoResume: true }
+    const expected = { generation: binding.generation || 0, goalId: binding.goalId, autoResume: true }
     const wake = binding.pendingWake
-    if (restored && !matchesWake(binding, restored)) return
+    if ((canCheck && !canCheck(binding)) || (wake && !matchesWake(binding, wake))) return
     // Consume the old timer before probing. A denied or final check must
     // never leave a recoverable timer for a later daemon to replay.
     if (wake) {
       const consumed = await store.write(key, { pendingWake: null }, { ...expected, wake })
       if (!consumed || !isCurrent()) return
+    }
+    if (workbenchThreadId) {
+      // A transient failure may retry in this process on the original
+      // binding, only while no newer timer has replaced the consumed check.
+      expected.wake = null
+      expected.agentId = binding.agentId
+      canCheck = (row) => casMatches(row, expected)
     }
 
     const retryProbe = async () => {
@@ -1013,8 +1016,9 @@ export function createGoalLoop(options) {
         const saved = await store.write(key, retry, expected)
         if (!saved || !isCurrent()) return
       }
-      scheduleEvaluation(key, DEFAULT_RETRY_MINUTES, retry.pendingWake)
+      scheduleEvaluation(key, DEFAULT_RETRY_MINUTES, wakeGuard(retry.pendingWake))
     }
+    if (workbenchThreadId) persistRetry = retryProbe
     let decision
     try {
       decision = await quotaProbe(binding)
@@ -1026,13 +1030,7 @@ export function createGoalLoop(options) {
 
     const current = await store.read(key)
     if (!isCurrent()) return
-    if (
-      !current ||
-      current.terminal ||
-      current.autoResume === false ||
-      current.generation !== capturedGen ||
-      current.goalId !== capturedGoalId
-    ) {
+    if (!current || current.terminal || !casMatches(current, expected)) {
       cancelScheduled(key)
       return
     }
@@ -1100,13 +1098,7 @@ export function createGoalLoop(options) {
         if (!isCurrent()) return
         const latest = await store.read(key)
         if (!isCurrent()) return
-        if (
-          !latest ||
-          latest.terminal ||
-          latest.autoResume === false ||
-          latest.generation !== capturedGen ||
-          latest.goalId !== capturedGoalId
-        ) {
+        if (!latest || latest.terminal || !casMatches(latest, expected)) {
           cancelScheduled(key)
           return
         }
@@ -1129,7 +1121,7 @@ export function createGoalLoop(options) {
         cancelScheduled(key)
         return
       }
-      scheduleEvaluation(key, wait.minutes, waitCommit.pendingWake)
+      scheduleEvaluation(key, wait.minutes, wakeGuard(waitCommit.pendingWake))
     }
 
     await applyDecision(decision)
@@ -1138,15 +1130,25 @@ export function createGoalLoop(options) {
       // failure, etc.) must not break the evaluation chain permanently.
       if (!isCurrent()) return
       cancelScheduled(key)
-      scheduleEvaluation(key, DEFAULT_RETRY_MINUTES, restored)
+      if (persistRetry) {
+        try {
+          await persistRetry()
+          return
+        } catch {
+          // The store is still unavailable. Keep a local check with the
+          // original ownership guard until we can persist the next wait.
+          if (!isCurrent()) return
+        }
+      }
+      scheduleEvaluation(key, DEFAULT_RETRY_MINUTES, canCheck)
     }
   }
 
-  const evaluateIdle = (key, restored) => {
+  const evaluateIdle = (key, canCheck) => {
     if (disposed || inputFences.get(key)?.blocked || guidanceFences.get(key)) return Promise.resolve()
     const existing = evaluations.get(key)
     if (existing) return existing
-    const evaluation = evaluateIdleOnce(key, restored).finally(() => {
+    const evaluation = evaluateIdleOnce(key, canCheck).finally(() => {
       if (evaluations.get(key) === evaluation) evaluations.delete(key)
     })
     evaluations.set(key, evaluation)
@@ -1313,7 +1315,7 @@ export function createGoalLoop(options) {
       const wake = binding?.pendingWake
       if (!matchesWake(binding, wake) || (expectedWake && !matchesWake(binding, expectedWake)) ||
           disposed || timers.has(key) || evaluations.has(key) || !services.isIdle()) return
-      scheduleEvaluation(key, (wake.dueAt - Date.now()) / 60_000, wake)
+      scheduleEvaluation(key, (wake.dueAt - Date.now()) / 60_000, wakeGuard(wake))
     },
     async settle(key) {
       if (disposed) return

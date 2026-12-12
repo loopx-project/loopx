@@ -1308,6 +1308,133 @@ test("file-backed store keeps two long-prefix session keys isolated", async () =
 })
 
 
+test("a fresh timer installed during a probe cannot be consumed by the previous evaluation", async () => {
+  const key = "thread-1"
+  const f = harness(backoffDecision(), "hub")
+  const store = createMemoryBindingStore()
+  f.loop.bind(key, { ...f.services, store })
+  await f.activate(key)
+  await f.loop.settle(key)
+  const { pendingWake } = await store.read(key)
+  const replacement = { ...pendingWake, dueAt: pendingWake.dueAt + 5000 }
+  f.setDecision(async () => {
+    await store.write(key, { pendingWake: replacement })
+    return { should_run: true, effective_action: "normal_run" }
+  })
+  await f.scheduled[0].callback()
+  assert.equal(f.calls.send, 0)
+  assert.deepEqual((await store.read(key)).pendingWake, replacement)
+  await store.write(key, { pendingWake: { ...replacement, threadId: "other" } })
+  await f.loop.settle(key)
+  assert.equal(f.calls.quota, 2)
+  assert.equal((await store.read(key)).pendingWake?.threadId, "other")
+  f.loop.dispose()
+})
+
+
+for (const restart of [false, true]) {
+  test(`after consuming a ${restart ? "restored" : "live"} timer, retry a failed wait checkpoint once`, async () => {
+    for (const action of ["retry", "pause", "replaced", "generation", "restart"]) {
+      const key = "session"
+      const store = createMemoryBindingStore()
+      const first = harness(backoffDecision(), "hub")
+      first.loop.bind(key, { ...first.services, store })
+      await first.activate(key)
+      await first.loop.settle(key)
+      const current = restart ? harness(backoffDecision(), "hub") : first
+      if (restart) first.loop.dispose()
+      let failed = false
+      current.loop.bind(key, {
+        ...current.services,
+        store: {
+          read: (k) => store.read(k),
+          write(k, changes, expected) {
+            if (!failed && changes.pendingWake && "schedulerToken" in changes) {
+              failed = true
+              throw new Error("transient wait error")
+            }
+            return store.write(k, changes, expected)
+          },
+        },
+      })
+      if (restart) await current.loop.restore(key)
+      await current.scheduled[0].callback()
+      assert.ok(failed)
+      const retry = await store.read(key)
+      assert.ok(retry.pendingWake, action)
+      assert.equal(current.scheduled.length, 2)
+      const wake = current.scheduled[1]
+      if (action === "pause") await current.loop.pause(key)
+      if (action === "replaced") {
+        await store.write(key, { pendingWake: { ...retry.pendingWake, dueAt: retry.pendingWake.dueAt + 1 } })
+      }
+      if (action === "generation") await store.write(key, { generation: retry.generation + 1 })
+      const resume = action === "restart" ? harness(null, "hub") : current
+      if (resume !== current) {
+        current.loop.dispose()
+        resume.loop.bind(key, { ...resume.services, store })
+        await resume.loop.restore(key)
+      }
+      resume.setDecision({ should_run: true, effective_action: "normal_run" })
+      const timer = resume !== current ? resume.scheduled[0] : wake
+      await timer.callback()
+      await timer.callback()
+      const calls = [...new Set([first, current, resume])].map(f => f.calls)
+      const allowed = ["retry", "restart"].includes(action)
+      assert.equal(calls.reduce((n, c) => n + c.quota, 0), allowed ? 3 : 2, action)
+      assert.equal(calls.reduce((n, c) => n + c.send, 0), allowed ? 1 : 0, action)
+      resume.loop.dispose()
+    }
+  })
+}
+
+
+for (const failure of ["read", "after-consume", "replacement"]) {
+  test(`a scheduled check retries a transient store failure without admitting a replacement (${failure})`, async () => {
+    const key = "session"
+    const f = harness(backoffDecision(), "hub-thread")
+    const store = createMemoryBindingStore()
+    let fault
+    f.loop.bind(key, {
+      ...f.services,
+      store: {
+        read(k) {
+          if (fault === "read") {
+            fault = null
+            throw new Error("unavailable binding")
+          }
+          return store.read(k)
+        },
+        write(k, changes, expected) {
+          if (fault && (changes.lastInjectedPrompt || changes.pendingWake)) {
+            throw new Error("unavailable write")
+          }
+          return store.write(k, changes, expected)
+        },
+      },
+    })
+    await f.activate(key)
+    await f.loop.settle(key)
+    const wake = (await store.read(key)).pendingWake
+    fault = failure
+    f.setDecision({should_run: true, effective_action: "normal_run"})
+    await f.scheduled[0].callback()
+    assert.equal(f.calls.send, 0)
+    assert.equal(f.scheduled.length, 2)
+    if (failure !== "read") assert.equal((await store.read(key)).pendingWake, null)
+    fault = null
+    if (failure === "replacement") {
+      await store.write(key, {pendingWake: {...wake, dueAt: wake.dueAt + 3000}})
+    }
+    const probes = f.calls.quota
+    await f.scheduled[1].callback()
+    assert.equal(f.calls.quota - probes, failure === "replacement" ? 0 : 1)
+    assert.equal(f.calls.send, failure === "replacement" ? 0 : 1)
+    f.loop.dispose()
+  })
+}
+
+
 test("store write failure fails closed with a bounded retry", async () => {
   const inner = createMemoryBindingStore()
   let writeCalls = 0
