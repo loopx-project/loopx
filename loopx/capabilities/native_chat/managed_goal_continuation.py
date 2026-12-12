@@ -2,13 +2,16 @@
 from __future__ import annotations
 
 import hashlib
+import logging
 import time
 from collections.abc import Callable, Mapping, Sequence
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 from ...cli_commands.lark_inbox import build_lark_operator_inbox_urgency_projector
 from ...control_plane.quota.effective_action import EffectiveAction
+from ...control_plane.runtime.time import parse_timestamp
 from ...control_plane.turn_driver.loop_controller import (
     DEFAULT_BOUNDED_PROGRESS_MAX_TURNS,
     resolve_validated_progress_continuation_step,
@@ -23,6 +26,52 @@ from .steward_monitor_turns import (
 )
 
 ADVANCEMENT_PROGRESS_STEP_PREFIX = ".progress."
+
+
+def launching_goals(
+    store: Any, sessions: Sequence[Mapping[str, object]], *, hold_seconds: float,
+) -> set[str]:
+    """Stagger automatic starts during admission, without serializing actual model work."""
+    launching = set()
+    now = datetime.now(timezone.utc)
+    for session in sessions:
+        if not isinstance(session, Mapping):
+            continue
+        active, goal = session.get("active_turn_id"), session.get("goal_id")
+        if (session.get("continue_goal") is not True or not isinstance(goal, str)
+                or not isinstance(active, str) or not active):
+            continue
+        try:
+            turn = store.load_turn(str(session["session_id"]), active)
+            if (not turn or turn.get("origin") != "native_loopx" or turn.get("upstream_turn_id")
+                    or turn.get("status") not in {"starting", "running"}):
+                continue
+            created = parse_timestamp(turn.get("created_at"))
+            if created and 0 <= (now - created).total_seconds() < hold_seconds:
+                launching.add(goal)
+        except (OSError, KeyError, ValueError, RuntimeError, TypeError):
+            # The individual session retains its own failure handling in the pump.
+            continue
+    return launching
+
+
+def reconcile_inbox(
+    controller: Any, session_id: str, *, running: tuple[Mapping[str, Any], dict[str, Any]] | None = None,
+) -> None:
+    """Reconcile the original private reply routes for both idle and live Turns."""
+    from ...extensions.lark.managed_inbox_steering import reconcile_pending_managed_inbox_deliveries, steer_running_inbox
+
+    try:
+        # list_sessions deliberately omits the private reply route.
+        enrolled = controller.store.load_session(session_id) or {}
+        reconcile_pending_managed_inbox_deliveries(controller, session=enrolled)
+        if running is not None:
+            from .steward_managed_mode import ManagedSessionTurn
+
+            turn, observations = running
+            steer_running_inbox(ManagedSessionTurn(controller), enrolled, turn, observations)
+    except (OSError, RuntimeError, ValueError) as exc:
+        logging.getLogger(__name__).debug("Managed Inbox delivery deferred (%s)", type(exc).__name__)
 
 
 def _scoped_inbox_projector(

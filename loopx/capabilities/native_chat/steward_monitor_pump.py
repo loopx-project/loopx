@@ -16,7 +16,6 @@ from typing import Protocol, TypeVar
 
 from ...chat_store import scheduled_task_completion_request
 from ...control_plane.projects.registry_codec import load_registry
-from ...control_plane.runtime.time import parse_timestamp
 from ...control_plane.scheduler.monitor_todo import monitor_todo_is_due, monitor_todo_next_due_at
 from ...registry import registry_goals
 from .steward_commands import native_goal_periodic_report_config
@@ -541,33 +540,6 @@ def _process_steward_binding(
         _schedule_soonest_monitor_backoff(cache, binding_id, todos)
 
 
-def _launching_goals(
-    controller: StewardControllerProtocol, sessions: Sequence[Mapping[str, object]],
-) -> set[str]:
-    """Stagger automatic starts during admission, without serializing actual model work."""
-    launching = set()
-    now = datetime.now(timezone.utc)
-    for session in sessions:
-        if not isinstance(session, Mapping):
-            continue
-        active, goal = session.get("active_turn_id"), session.get("goal_id")
-        if (session.get("continue_goal") is not True or not isinstance(goal, str)
-                or not isinstance(active, str) or not active):
-            continue
-        try:
-            turn = controller.store.load_turn(str(session["session_id"]), active)
-            if (not turn or turn.get("origin") != "native_loopx" or turn.get("upstream_turn_id")
-                    or turn.get("status") not in {"starting", "running"}):
-                continue
-            created = parse_timestamp(turn.get("created_at"))
-            if created and 0 <= (now - created).total_seconds() < 2 * _DEFAULT_POLL_INTERVAL_SECONDS:
-                launching.add(goal)
-        except (OSError, KeyError, ValueError, RuntimeError, TypeError):
-            # The individual session retains its own failure handling below.
-            continue
-    return launching
-
-
 def _process_managed_session(
     controller: StewardControllerProtocol,
     monitor: StewardMonitorProtocol,
@@ -579,6 +551,7 @@ def _process_managed_session(
     witnesses: dict[str, _WitnessRecord],
     changed: list[dict[str, object]],
 ) -> None:
+    from .managed_goal_continuation import reconcile_inbox
     from .steward_managed_mode import ManagedSessionTurn
 
     session_id = str(session["session_id"])
@@ -591,31 +564,11 @@ def _process_managed_session(
         if turn is not None and scheduled_task_completion_request(turn) is not None:
             controller.recover_exited_turn(session_id, active_turn_id)
         elif turn and session.get("continue_goal") is True:
-            from ...extensions.lark.managed_inbox_steering import (
-                reconcile_pending_managed_inbox_deliveries,
-                steer_running_inbox,
-            )
-
             observations = _ensure_dict_cache(controller, "_managed_inbox_live_observations")
-            try:
-                # list_sessions deliberately omits the private reply route.
-                enrolled = controller.store.load_session(session_id) or {}
-                reconcile_pending_managed_inbox_deliveries(controller, session=enrolled)
-                steer_running_inbox(ManagedSessionTurn(controller), enrolled, turn, observations)
-            except (OSError, RuntimeError, ValueError) as exc:
-                # The original receipt and the idle Inbox path remain authoritative.
-                _LOG.debug("Managed Inbox steer deferred (%s)", type(exc).__name__)
+            reconcile_inbox(controller, session_id, running=(turn, observations))
         return
     if session.get("continue_goal") is True:
-        from ...extensions.lark.managed_inbox_steering import (
-            reconcile_pending_managed_inbox_deliveries,
-        )
-
-        try:
-            enrolled = controller.store.load_session(session_id) or {}
-            reconcile_pending_managed_inbox_deliveries(controller, session=enrolled)
-        except (OSError, RuntimeError, ValueError) as exc:
-            _LOG.debug("Managed Inbox delivery reconcile deferred (%s)", type(exc).__name__)
+        reconcile_inbox(controller, session_id)
     if controller.store.queued_turns(session_id):
         return
     now_mono = time.monotonic()
@@ -766,7 +719,8 @@ def pump_managed_session_monitors(
     failures: dict[str, tuple[int, str]] = _ensure_dict_cache(controller, "_steward_monitor_failure_state")
     witnesses: dict[str, _WitnessRecord] = _ensure_dict_cache(controller, "_steward_monitor_failure_witnesses")
     sessions = list(controller.store.list_sessions())
-    launching = _launching_goals(controller, sessions)
+    from .managed_goal_continuation import launching_goals
+    launching = launching_goals(controller.store, sessions, hold_seconds=2 * _DEFAULT_POLL_INTERVAL_SECONDS)
     for session in sessions:
         if cancelled():
             break

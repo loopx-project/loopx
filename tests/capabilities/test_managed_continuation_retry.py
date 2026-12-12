@@ -73,11 +73,11 @@ def test_stagger_same_goal_until_start_and_leave_other_goals_alone(monkeypatch):
     rows[0]["active_turn_id"] = "accepted"
     starting = {"status": "running", "origin": "native_loopx", "created_at": now.isoformat()}
     store.load_turn.return_value = starting
-    assert pump._launching_goals(runtime, rows) == {"first"}
+    assert continuation.launching_goals(store, rows, hold_seconds=120) == {"first"}
     for fields in ({"upstream_turn_id": "launched"}, {"status": "completed"}, {"origin": "web"},
                    {"created_at": (now - timedelta(minutes=3)).isoformat()}):
         store.load_turn.return_value = {**starting, **fields}
-        assert not pump._launching_goals(runtime, rows)
+        assert not continuation.launching_goals(store, rows, hold_seconds=120)
 
 
 @pytest.mark.parametrize("operation", ["advancement.choice.digest", "replan.digest"])
