@@ -922,6 +922,7 @@ def test_agent_onboard_surfaces_public_safe_ark_ma_binding_readback(
     assert readback["has_environment_override"] is True
     assert readback["vault_count"] == 1
     assert readback["read_only_tools"] is True
+    assert readback["read_only_bash_prefix_count"] == 0
     assert readback["use_model_auth"] is False
     assert readback["transport_available"] is True
     assert readback["transport"] == "http"
@@ -943,3 +944,77 @@ def test_steward_turn_execution_prefers_adapter_ark_agent_id_over_global_env() -
     ).read_text(encoding="utf-8")
     assert "isinstance(adapter, ArkMaChatAdapter) and adapter.ark_agent_id" in source
     assert "isinstance(adapter, ArkMaChatAdapter) and adapter.environment_id" in source
+
+
+def test_ark_ma_machine_config_read_only_bash_prefixes_validation_and_adapter_wiring(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from loopx.control_plane.turn_driver.ark_ma_machine_config import (
+        ARK_MANAGED_AGENT_NAMESPACE,
+        ARK_MANAGED_AGENT_SCHEMA,
+        normalize_ark_managed_agent_configuration,
+        resolve_ark_ma_agent_binding,
+    )
+
+    normalized = normalize_ark_managed_agent_configuration(
+        {
+            "schema_version": ARK_MANAGED_AGENT_SCHEMA,
+            "agent_bindings": {
+                "peer-ro": {
+                    "ark_agent_id": "agent-ro-1",
+                    "read_only_tools": True,
+                    "read_only_bash_prefixes": [
+                        "  cli-tool   status  ",
+                        "cli-tool status",
+                        "cli-tool list",
+                    ],
+                }
+            },
+        }
+    )
+    assert normalized["agent_bindings"]["peer-ro"]["read_only_bash_prefixes"] == [
+        "cli-tool status",
+        "cli-tool list",
+    ]
+
+    with pytest.raises(ValueError, match="shell operators"):
+        normalize_ark_managed_agent_configuration(
+            {
+                "schema_version": ARK_MANAGED_AGENT_SCHEMA,
+                "agent_bindings": {
+                    "peer-ro": {
+                        "ark_agent_id": "agent-ro-1",
+                        "read_only_tools": True,
+                        "read_only_bash_prefixes": ["cli-tool status && rm -rf /"],
+                    }
+                },
+            }
+        )
+
+    runtime_root = tmp_path / "runtime"
+    cfg_path = runtime_root / "machine" / "configuration.json"
+    cfg_path.parent.mkdir(parents=True, exist_ok=True)
+    cfg_path.write_text(
+        json.dumps(
+            {
+                "schema_version": "loopx_machine_configuration_v0",
+                "namespaces": {ARK_MANAGED_AGENT_NAMESPACE: normalized},
+            }
+        ),
+        encoding="utf-8",
+    )
+    binding = resolve_ark_ma_agent_binding(runtime_root, managed_agent_id="peer-ro", environ={})
+    assert binding.read_only_tools is True
+    assert binding.read_only_bash_prefixes == ("cli-tool status", "cli-tool list")
+
+    monkeypatch.setenv("LOOPX_ARK_MA_BASE_URL", "http://127.0.0.1:1/api/v3")
+    monkeypatch.setenv("ARK_API_KEY", "test-key")
+    adapter = ArkMaChatAdapter.start(
+        work_dir=tmp_path,
+        resume_thread_id="sesn-ro-existing",
+        managed_agent_id="peer-ro",
+        runtime_root=runtime_root,
+    )
+    assert adapter.default_read_only_tools is True
+    assert adapter.default_read_only_bash_prefixes == ("cli-tool status", "cli-tool list")

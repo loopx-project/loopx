@@ -203,6 +203,7 @@ class ArkMaChatAdapter:
     client: ArkMaClient | None = None
     self_hosted_tools: bool = False
     default_read_only_tools: bool = False
+    default_read_only_bash_prefixes: tuple[str, ...] = ()
     adapter_kind: str = ARK_MA_CHAT_ADAPTER_KIND
     context_generation: str = field(default_factory=lambda: uuid.uuid4().hex, init=False, repr=False)
     resolved_model: str | None = field(default=None, init=False)
@@ -249,6 +250,7 @@ class ArkMaChatAdapter:
         client: ArkMaClient | None = None,
         self_hosted_tools: bool | None = None,
         default_read_only_tools: bool | None = None,
+        default_read_only_bash_prefixes: Sequence[str] | None = None,
         environ: Mapping[str, str] | None = None,
     ) -> "ArkMaChatAdapter":
         source = environ if environ is not None else os.environ
@@ -300,6 +302,11 @@ class ArkMaChatAdapter:
                 bool(default_read_only_tools)
                 if default_read_only_tools is not None
                 else binding.read_only_tools
+            ),
+            default_read_only_bash_prefixes=(
+                tuple(str(item).strip() for item in default_read_only_bash_prefixes if str(item).strip())
+                if default_read_only_bash_prefixes is not None
+                else binding.read_only_bash_prefixes
             ),
         )
         if resume_thread_id and resume_thread_id.strip():
@@ -428,14 +435,17 @@ class ArkMaChatAdapter:
             )
 
         effective_read_only = bool(read_only_tools or self.default_read_only_tools)
+        executor_kwargs: dict[str, Any] = {
+            "work_dir": self.work_dir,
+            "read_only": effective_read_only,
+        }
+        if self.default_read_only_bash_prefixes:
+            executor_kwargs["read_only_bash_prefixes"] = self.default_read_only_bash_prefixes
         try:
             assert self.client is not None
             if isinstance(self.client, ArkMaHttpClient):
                 executor = (
-                    build_workspace_self_hosted_tool_executor(
-                        work_dir=self.work_dir,
-                        read_only=effective_read_only,
-                    )
+                    build_workspace_self_hosted_tool_executor(**executor_kwargs)
                     if self.self_hosted_tools
                     else None
                 )
@@ -540,12 +550,15 @@ class ArkMaChatAdapter:
             )
 
         effective_read_only = bool(read_only_tools or self.default_read_only_tools)
+        executor_kwargs: dict[str, Any] = {
+            "work_dir": self.work_dir,
+            "read_only": effective_read_only,
+        }
+        if self.default_read_only_bash_prefixes:
+            executor_kwargs["read_only_bash_prefixes"] = self.default_read_only_bash_prefixes
         try:
             executor = (
-                build_workspace_self_hosted_tool_executor(
-                    work_dir=self.work_dir,
-                    read_only=effective_read_only,
-                )
+                build_workspace_self_hosted_tool_executor(**executor_kwargs)
                 if self.self_hosted_tools
                 else None
             )

@@ -459,6 +459,7 @@ def _ark_managed_agent_binding_readback(
         "has_environment_override": bool(binding.environment_id),
         "vault_count": len(binding.vault_ids),
         "read_only_tools": binding.read_only_tools,
+        "read_only_bash_prefix_count": len(binding.read_only_bash_prefixes),
         "use_model_auth": binding.use_model_auth,
         "transport_available": bool(readiness.get("available")),
         "transport": readiness.get("transport"),

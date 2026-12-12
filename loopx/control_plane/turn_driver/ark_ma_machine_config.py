@@ -14,6 +14,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 from typing import Any
 
 from ...capabilities.machine_configuration.contract import MachineConfigurationNamespace
@@ -29,6 +30,23 @@ _DEFAULT_VAULT_IDS_ENV = "LOOPX_ARK_MA_VAULT_IDS"
 _SAFE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
 _MAX_BINDINGS = 64
 _MAX_VAULTS = 32
+_MAX_READ_ONLY_BASH_PREFIXES = 32
+_MAX_READ_ONLY_BASH_PREFIX_CHARS = 256
+_FORBIDDEN_PREFIX_SUBSTRINGS = (
+    "\n",
+    "\r",
+    "\x00",
+    ";",
+    "&&",
+    "||",
+    "|",
+    "`",
+    "$(",
+    "${",
+    ">",
+    "<",
+    "&",
+)
 
 
 @dataclass(frozen=True)
@@ -39,6 +57,7 @@ class ArkMaAgentBinding:
     environment_id: str | None = None
     vault_ids: tuple[str, ...] = ()
     read_only_tools: bool = False
+    read_only_bash_prefixes: tuple[str, ...] = ()
     use_model_auth: bool | None = None
     source: str = "unset"
 
@@ -54,7 +73,14 @@ def default_ark_managed_agent_configuration() -> dict[str, Any]:
 def _normalize_single_binding(agent_key: str, raw: Any) -> dict[str, Any]:
     if not isinstance(raw, Mapping):
         raise ValueError(f"ark_managed_agent.agent_bindings.{agent_key} must be an object")
-    allowed = {"ark_agent_id", "environment_id", "vault_ids", "read_only_tools", "use_model_auth"}
+    allowed = {
+        "ark_agent_id",
+        "environment_id",
+        "vault_ids",
+        "read_only_tools",
+        "read_only_bash_prefixes",
+        "use_model_auth",
+    }
     unknown = sorted(set(raw) - allowed)
     if unknown:
         raise ValueError(
@@ -100,6 +126,46 @@ def _normalize_single_binding(agent_key: str, raw: Any) -> dict[str, Any]:
         raise ValueError(
             f"ark_managed_agent.agent_bindings.{agent_key}.read_only_tools must be a boolean"
         )
+    prefixes_raw = raw.get("read_only_bash_prefixes")
+    read_only_bash_prefixes: list[str] = []
+    if prefixes_raw is not None:
+        if not isinstance(prefixes_raw, Sequence) or isinstance(prefixes_raw, (str, bytes)):
+            raise ValueError(
+                f"ark_managed_agent.agent_bindings.{agent_key}.read_only_bash_prefixes must be a list of command prefixes"
+            )
+        seen_prefixes: set[str] = set()
+        for item in prefixes_raw:
+            if not isinstance(item, str):
+                raise ValueError(
+                    f"ark_managed_agent.agent_bindings.{agent_key}.read_only_bash_prefixes entries must be strings"
+                )
+            prefix_text = item.strip()
+            if not prefix_text or len(prefix_text) > _MAX_READ_ONLY_BASH_PREFIX_CHARS:
+                raise ValueError(
+                    f"ark_managed_agent.agent_bindings.{agent_key}.read_only_bash_prefixes entries must be non-empty strings up to {_MAX_READ_ONLY_BASH_PREFIX_CHARS} chars"
+                )
+            if any(bad in prefix_text for bad in _FORBIDDEN_PREFIX_SUBSTRINGS):
+                raise ValueError(
+                    f"ark_managed_agent.agent_bindings.{agent_key}.read_only_bash_prefixes entries must not contain shell operators"
+                )
+            try:
+                prefix_tokens = shlex.split(prefix_text)
+            except ValueError as exc:
+                raise ValueError(
+                    f"ark_managed_agent.agent_bindings.{agent_key}.read_only_bash_prefixes entry has invalid syntax: {exc}"
+                ) from exc
+            if not prefix_tokens:
+                raise ValueError(
+                    f"ark_managed_agent.agent_bindings.{agent_key}.read_only_bash_prefixes entries must contain at least one token"
+                )
+            canonical = " ".join(prefix_tokens)
+            if canonical not in seen_prefixes:
+                seen_prefixes.add(canonical)
+                read_only_bash_prefixes.append(canonical)
+        if len(read_only_bash_prefixes) > _MAX_READ_ONLY_BASH_PREFIXES:
+            raise ValueError(
+                f"ark_managed_agent.agent_bindings.{agent_key}.read_only_bash_prefixes exceeds max {_MAX_READ_ONLY_BASH_PREFIXES}"
+            )
     use_model_auth_raw = raw.get("use_model_auth", None)
     if use_model_auth_raw is not None and type(use_model_auth_raw) is not bool:
         raise ValueError(
@@ -109,6 +175,8 @@ def _normalize_single_binding(agent_key: str, raw: Any) -> dict[str, Any]:
         "ark_agent_id": ark_agent_id,
         "read_only_tools": read_only_raw,
     }
+    if read_only_bash_prefixes:
+        normalized["read_only_bash_prefixes"] = read_only_bash_prefixes
     if use_model_auth_raw is not None:
         normalized["use_model_auth"] = use_model_auth_raw
     if environment_id is not None:
@@ -288,6 +356,11 @@ def resolve_ark_ma_agent_binding(
         environment_id=resolved_env,
         vault_ids=resolved_vaults,
         read_only_tools=bool(entry.get("read_only_tools", False)) if entry else False,
+        read_only_bash_prefixes=(
+            tuple(str(item).strip() for item in entry.get("read_only_bash_prefixes", ()) if str(item).strip())
+            if entry
+            else ()
+        ),
         use_model_auth=entry.get("use_model_auth") if entry and "use_model_auth" in entry else None,
         source=resolved_source,
     )
