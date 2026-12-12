@@ -955,6 +955,7 @@ def test_advance_idle_session_passes_cleared_reply_routes_to_bound_continuation_
 ):
     """After lark_inbox_reply_due falls through, validated_progress continuation must not re-preempt on reply_routes."""
     from loopx.capabilities.native_chat import managed_goal_continuation as mod
+    from loopx.capabilities.native_chat.steward_turn_common import native_steward_client_id
     from loopx.extensions.lark import managed_inbox_steering
 
     actor = {
@@ -972,7 +973,7 @@ def test_advance_idle_session_passes_cleared_reply_routes_to_bound_continuation_
         "updated_at": "2026-12-11T00:00:00Z",
     }
     base = mod.advancement_turn_id(todo)
-    base_client_id = mod.native_steward_client_id(actor, base)
+    base_client_id = native_steward_client_id(actor, base)
     prior_turn = {
         "status": "completed",
         "response": {
@@ -1015,9 +1016,11 @@ def test_advance_idle_session_passes_cleared_reply_routes_to_bound_continuation_
             submitted.append({"session": session, **kwargs})
             return {"turn_id": "turn-progress-1"}, True
 
+    rows = [todo]
+
     class _Monitor:
         def todos(self, _actor):
-            return [todo]
+            return rows
 
     guard_routes_seen: list[tuple[str, ...]] = []
 
@@ -1030,6 +1033,7 @@ def test_advance_idle_session_passes_cleared_reply_routes_to_bound_continuation_
             "should_run": True,
             "effective_action": "normal_run",
             "selected_todo": todo,
+            "action_portfolio": {"selection_policy": {"requires_explicit_turn_binding": True}},
         }
 
     bound_routes_seen: list[tuple[str, ...]] = []
@@ -1059,6 +1063,20 @@ def test_advance_idle_session_passes_cleared_reply_routes_to_bound_continuation_
     assert len(submitted) == 1
     assert submitted[0]["todo_id"] == "todo_prog_1"
     assert submitted[0]["operation_id"] == f"{base}.progress.1"
+
+    # The same fallthrough must qualify a prior execution before a choice
+    # between independent tasks, without pinning the observation to either.
+    rows.append({**todo, "todo_id": "todo_prog_2"})
+    guard_routes_seen.clear()
+    bound_routes_seen.clear()
+    submitted.clear()
+    accepted = mod.advance_idle_session(_Service(), _Monitor(), actor)
+    assert accepted == {"turn_id": "turn-progress-1"}
+    assert guard_routes_seen == [("route-a",), ()]
+    assert bound_routes_seen == [()]
+    assert len(submitted) == 1
+    assert "todo_id" not in submitted[0]
+    assert set(submitted[0]["_advancement_choices"]) == {"todo_prog_1", "todo_prog_2"}
 
 
 def test_task_lease_proof_allows_exact_generation_self_release_only_for_settled_todo(monkeypatch):
