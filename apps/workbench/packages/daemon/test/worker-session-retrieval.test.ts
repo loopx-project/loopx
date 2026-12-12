@@ -1,0 +1,1850 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { tmpdir } from 'node:os';
+import { fileURLToPath } from 'node:url';
+import { AttachmentStore } from '../src/attachments.js';
+import { BorrowingService } from '../src/borrowing.js';
+import { borrowingServer } from '../src/borrowing-server.js';
+import { listenPrivate } from '../src/http.js';
+import { Store } from '../src/store.js';
+import { ThreadManager } from '../src/threads.js';
+import { Workdirs } from '../src/workdirs.js';
+import { mapCodexItemEnd, mapCodexItemStart } from '../src/adapters/codex.js';
+import { goalContextBlock } from '../src/adapters/loopx/context.js';
+import { LoopxService } from '../src/adapters/loopx/service.js';
+import { PiRpcAdapter } from '../src/adapters/pi.js';
+import type { AgentAdapter } from '../src/adapters/types.js';
+import { StewardLedgerService, stewardServer } from '../src/steward-ledger.js';
+import {
+  opaqueSessionRef,
+  WorkbenchSessionRetrievalProvider,
+  WorkerSessionRetrieval,
+  WORKER_SESSION_CONTEXT_SCHEMA,
+  WORKER_SESSION_RECEIPT_SCHEMA,
+  WORKER_SESSION_RETRIEVAL_SETTING_KEY,
+  WORKER_SESSION_SCOPE_SCHEMA,
+  type WorkerSessionRetrievalResponse,
+} from '../src/worker-session-retrieval.js';
+
+const here = dirname(fileURLToPath(import.meta.url));
+const fixtures = join(here, 'fixtures');
+const cliBin = join(here, '../bin/loopx-context');
+const execFileAsync = promisify(execFile);
+
+async function makeControllerHarness() {
+  const dir = mkdtempSync(join(tmpdir(), 'wsr-ctrl-'));
+  const cwd = join(dir, 'project');
+  const dataDir = join(dir, 'data');
+  mkdirSync(cwd, { recursive: true });
+  mkdirSync(dataDir, { recursive: true });
+
+  const store = new Store(dataDir);
+  const adapters = new Map<string, AgentAdapter>([
+    ['pi', new PiRpcAdapter([process.execPath, join(fixtures, 'fake-pi.mjs')])],
+  ]);
+  const manager = new ThreadManager(store, adapters, [cwd], new AttachmentStore(dir), () => []);
+  const dirs = new Workdirs(dataDir, [cwd]);
+  const loopx = new LoopxService({ dataDir, adapters, dirs });
+  loopx.attach(manager);
+  manager.loopx = loopx;
+
+  const ledger = new StewardLedgerService({ store, manager, adapters, loopx, dataDir });
+  manager.mainConversationEnv = (tid) => ledger.mainConversationEnvironment(tid);
+  const mainServer = stewardServer(ledger);
+  await listenPrivate(mainServer, ledger.socketPath);
+
+  const toolsSocket = join(dir, 'ipc', 'tools.sock');
+  const tools = new BorrowingService(store, manager, adapters, dataDir, toolsSocket);
+  const toolsServer = borrowingServer(tools);
+  await listenPrivate(toolsServer, toolsSocket);
+
+  const bindGoalMain = (threadId: string, goalId: string, title: string) => {
+    createThreadRow(store, threadId, cwd, title);
+    loopx.bindings.set(threadId, {
+      goalId,
+      goalAgentId: 'codex',
+      managedAgentId: null,
+      goalInstanceId: null,
+      workspace: cwd,
+      permission: 'workspace_auto',
+      goalTitle: title,
+      basis: 'workbench',
+      source: 'launch',
+    });
+  };
+
+  const registerWorkerTask = (opts: {
+    taskId: string;
+    goalId: string;
+    parentThreadId: string;
+    workerThreadId: string;
+    title: string;
+    status?: string;
+    clientRequestId?: string;
+  }) => {
+    const now = new Date().toISOString();
+    store.db
+      .prepare(
+        `INSERT INTO steward_tasks (
+          id, plan_id, title, objective, done_when_json, readonly, owner_step, agent, model, effort, permission_mode,
+          source_cwd, resolved_cwd, lock_dir, workspace_policy, workspace_resolved_json, thread_id, status,
+          last_turn_id, has_expected_last_turn_id, expected_last_turn_id, return_route_json,
+          parent_goal_id, parent_thread_id, client_request_id, result_summary, queue_seq, error_message,
+          created_at, updated_at, started_at, settled_at, promoted_goal_id, promoted_at, supervision_fenced
+        ) VALUES (?, NULL, ?, ?, '[]', 0, NULL, 'pi', NULL, NULL, 'auto_edit', ?, ?, ?, 'shared', ?, ?, ?, NULL, 0, NULL, ?, ?, ?, ?, NULL, NULL, NULL, ?, ?, ?, NULL, NULL, NULL, 0)`,
+      )
+      .run(
+        opts.taskId,
+        opts.title,
+        opts.title,
+        cwd,
+        cwd,
+        cwd,
+        JSON.stringify({ mode: 'shared', path: cwd, worktree: null, queued: false, queuedBehindTaskId: null, queuePosition: null }),
+        opts.workerThreadId,
+        opts.status ?? 'running',
+        JSON.stringify({ goalId: opts.goalId, parentThreadId: opts.parentThreadId }),
+        opts.goalId,
+        opts.parentThreadId,
+        opts.clientRequestId ?? opts.taskId,
+        now,
+        now,
+        now,
+      );
+  };
+
+  const runMainCli = async (mainThreadId: string, args: string[], extraEnv: Record<string, string> = {}) => {
+    const mainEnv = ledger.mainConversationEnvironment(mainThreadId);
+    assert.ok(mainEnv, `expected main conversation env for ${mainThreadId}`);
+    const env = {
+      ...process.env,
+      ...mainEnv,
+      ...extraEnv,
+      LOOPX_NODE_BIN: process.execPath,
+    };
+    const { stdout } = await execFileAsync(cliBin, args, { env, encoding: 'utf8' });
+    return JSON.parse(stdout) as WorkerSessionRetrievalResponse;
+  };
+
+  const runHandoverCli = async (ownerThreadId: string, args: string[], extraEnv: Record<string, string> = {}) => {
+    const toolEnv = tools.environment(ownerThreadId);
+    assert.ok(toolEnv, `expected read-only tools/handover env for ${ownerThreadId}`);
+    const env = {
+      ...process.env,
+      ...toolEnv,
+      ...extraEnv,
+      LOOPX_NODE_BIN: process.execPath,
+    };
+    delete env.LOOPX_WORKBENCH_MAIN_SOCKET;
+    delete env.LOOPX_WORKBENCH_MAIN_TOKEN;
+    const { stdout } = await execFileAsync(cliBin, args, { env, encoding: 'utf8' });
+    return JSON.parse(stdout) as WorkerSessionRetrievalResponse;
+  };
+
+  return {
+    dir,
+    cwd,
+    dataDir,
+    store,
+    adapters,
+    manager,
+    loopx,
+    ledger,
+    tools,
+    bindGoalMain,
+    registerWorkerTask,
+    runMainCli,
+    runHandoverCli,
+    async close() {
+      await tools.dispose();
+      ledger.dispose();
+      await new Promise<void>((r) => mainServer.close(() => r()));
+      await new Promise<void>((r) => toolsServer.close(() => r()));
+      await manager.shutdown();
+      store.close();
+      rmSync(dir, { recursive: true, force: true });
+    },
+  };
+}
+
+function appendTurnEvents(
+  store: Store,
+  threadId: string,
+  turnId: string,
+  opts: {
+    ask: string;
+    reasoning?: string;
+    tools?: Array<{
+      id?: string;
+      name: string;
+      command?: string;
+      file?: string;
+      exitCode?: number;
+      output?: string;
+      isTier3Dump?: boolean;
+    }>;
+    answer?: string;
+    closed?: boolean;
+    turnError?: string;
+  },
+) {
+  store.appendEvent(threadId, turnId, 'turn.started', { text: opts.ask, userOrigin: 'person' });
+  if (opts.reasoning) {
+    store.appendEvent(threadId, turnId, 'reasoning.delta', { text: opts.reasoning });
+  }
+  for (const [idx, tool] of (opts.tools ?? []).entries()) {
+    const id = tool.id ?? `${turnId}_tool_${idx}`;
+    store.appendEvent(threadId, turnId, 'tool.end', {
+      id,
+      name: tool.name,
+      ...(tool.command ? { command: tool.command } : {}),
+      ...(tool.file ? { file: tool.file } : {}),
+      exit_code: tool.exitCode ?? 0,
+      status: (tool.exitCode ?? 0) !== 0 ? 'failed' : 'completed',
+      output: tool.output ?? '',
+      ...(tool.isTier3Dump ? { is_tier3_dump: true } : {}),
+    });
+  }
+  if (opts.answer !== undefined) {
+    store.appendEvent(threadId, turnId, 'message.delta', { text: opts.answer });
+  }
+  if (opts.turnError) {
+    store.appendEvent(threadId, turnId, 'turn.error', { message: opts.turnError });
+  } else if (opts.closed !== false) {
+    store.appendEvent(threadId, turnId, 'turn.done', { stopReason: 'end_turn' });
+  }
+}
+
+function createThreadRow(
+  store: Store,
+  id: string,
+  cwd: string,
+  title: string,
+  extra: { forkedFrom?: string | null; forkKind?: 'fork' | 'handoff' | null } = {},
+) {
+  return store.createThread({
+    id,
+    agent: 'pi',
+    cwd,
+    title,
+    permissionMode: 'auto_edit',
+    model: null,
+    effort: null,
+    ...(extra.forkedFrom !== undefined ? { forkedFrom: extra.forkedFrom } : {}),
+    ...(extra.forkKind !== undefined ? { forkKind: extra.forkKind } : {}),
+  });
+}
+
+test('Controller -> Worker retrieval enforces preview-first, Goal scope isolation, worker credential denial, and CLI round-trip without chat collaboration', async () => {
+  const h = await makeControllerHarness();
+  try {
+    h.bindGoalMain('goal-a-main', 'goal-a', 'Goal A Main');
+    h.bindGoalMain('goal-b-main', 'goal-b', 'Goal B Main');
+    createThreadRow(h.store, 'worker-a1', h.cwd, 'alpha');
+    createThreadRow(h.store, 'worker-a2', h.cwd, 'beta');
+    createThreadRow(h.store, 'worker-b1', h.cwd, 'other-goal-worker');
+    createThreadRow(h.store, 'outsider-1', h.cwd, 'Outsider');
+
+    h.registerWorkerTask({
+      taskId: 'task-a1',
+      goalId: 'goal-a',
+      parentThreadId: 'goal-a-main',
+      workerThreadId: 'worker-a1',
+      title: 'alpha',
+      clientRequestId: 'req-alpha-1',
+    });
+    h.registerWorkerTask({
+      taskId: 'task-a2',
+      goalId: 'goal-a',
+      parentThreadId: 'goal-a-main',
+      workerThreadId: 'worker-a2',
+      title: 'beta',
+    });
+    h.registerWorkerTask({
+      taskId: 'task-b1',
+      goalId: 'goal-b',
+      parentThreadId: 'goal-b-main',
+      workerThreadId: 'worker-b1',
+      title: 'other-goal-worker',
+    });
+
+    appendTurnEvents(h.store, 'worker-a1', 'turn-a1', {
+      ask: 'Check lease fence',
+      tools: [{ id: 'tool-diag-1', name: 'run_command', command: 'pytest -q', file: 'lease.py', exitCode: 1, output: 'AssertionError: lease_epoch mismatch' }],
+      answer: 'Found lease_epoch mismatch.',
+    });
+    appendTurnEvents(h.store, 'worker-b1', 'turn-b1', {
+      ask: 'Other goal work',
+      answer: 'GOAL_B_PRIVATE_TOKEN_991',
+    });
+
+    h.store.saveHubSetting(WORKER_SESSION_RETRIEVAL_SETTING_KEY, { enabled: true });
+
+    // 1. Dispatched worker threads never receive Goal main credentials (fail-closed)
+    assert.equal(h.ledger.mainConversationEnvironment('worker-a1'), undefined);
+    assert.equal(h.ledger.mainConversationEnvironment('outsider-1'), undefined);
+
+    // 2. Default preview without --execute returns provider_call_count=0
+    const preview = await h.runMainCli('goal-a-main', ['session', 'search', 'alpha', '--query', 'lease_epoch']);
+    assert.equal(preview.receipt.schema_version, WORKER_SESSION_RECEIPT_SCHEMA);
+    assert.equal(preview.receipt.status, 'preview');
+    assert.equal(preview.receipt.reason_code, 'preview_only');
+    assert.equal(preview.receipt.provider_call_count, 0);
+    assert.equal(preview.context.advisory_only, true);
+    assert.equal(preview.context.grants_new_action_authority, false);
+    assert.equal(preview.context.replaces_independent_validator, false);
+
+    // 3. Goal A controller cannot inspect Goal B's worker or an unrelated thread
+    for (const crossTarget of [opaqueSessionRef('worker-b1'), opaqueSessionRef('outsider-1')]) {
+      const rejected = await h.runMainCli('goal-a-main', ['session', 'locate', '--session-ref', crossTarget, '--execute']);
+      assert.equal(rejected.receipt.status, 'scope_rejected');
+      assert.equal(rejected.receipt.reason_code, 'cross_scope_mismatch');
+      assert.equal(rejected.receipt.provider_call_count, 0);
+    }
+    const crossById = await h.runMainCli('goal-a-main', ['session', 'locate', 'worker-b1', '--execute']);
+    assert.equal(crossById.receipt.status, 'scope_rejected');
+    assert.equal(crossById.receipt.reason_code, 'cross_scope_mismatch');
+
+    // 4. Path-shaped or secret-shaped session_ref fails closed
+    const syntheticBadSecretRef = ['sk', 'secretvalue123456789'].join('-');
+    for (const badRef of ['../etc/passwd', '/Users/alice/.codex/sess.jsonl', syntheticBadSecretRef]) {
+      const bad = await h.runMainCli('goal-a-main', ['session', 'locate', '--session-ref', badRef, '--execute']);
+      assert.equal(bad.receipt.status, 'scope_rejected');
+      assert.equal(bad.receipt.reason_code, 'invalid_session_ref');
+      assert.equal(bad.receipt.provider_call_count, 0);
+    }
+
+    // 5. locate across both Goal A workers returns multiple_bindings
+    const multi = await h.runMainCli('goal-a-main', ['session', 'locate', '--execute']);
+    assert.equal(multi.receipt.status, 'completed');
+    assert.equal(multi.receipt.reason_code, 'multiple_bindings');
+    assert.equal(multi.context.bindings?.length, 2);
+    assert.equal(multi.context.bindings?.[0]?.uncertainty_reason, 'multiple_bindings');
+
+    // 6. Unknown target returns target_not_found
+    const missing = await h.runMainCli('goal-a-main', ['session', 'locate', 'does-not-exist', '--execute']);
+    assert.equal(missing.receipt.status, 'empty');
+    assert.equal(missing.receipt.reason_code, 'target_not_found');
+
+    // 7. Full CLI round-trip (locate -> search by --request-id / --session-ref -> timeline -> read-slice)
+    const locateAlpha = await h.runMainCli('goal-a-main', ['session', 'locate', '--request-id', 'req-alpha-1', '--execute']);
+    assert.equal(locateAlpha.receipt.status, 'completed');
+    const sessRef = locateAlpha.context.bindings?.[0]?.session_ref;
+    assert.ok(sessRef?.startsWith('sess_'));
+
+    const searched = await h.runMainCli('goal-a-main', [
+      'session',
+      'search',
+      '--session-ref',
+      sessRef!,
+      '--query',
+      'lease_epoch',
+      '--exit-code',
+      '1',
+      '--execute',
+    ]);
+    assert.equal(searched.receipt.status, 'completed');
+    assert.equal(searched.context.hits?.[0]?.turn_id, 'turn-a1');
+
+    const timeline = await h.runMainCli('goal-a-main', ['session', 'timeline', '--session-ref', sessRef!, '--limit', '5', '--execute']);
+    assert.equal(timeline.context.timeline?.length, 1);
+    const workBinding = { session_ref: sessRef, target_agent_id: 'worker-a1' };
+    for (const partialRead of [locateAlpha, timeline]) {
+      assert.equal(partialRead.context.coverage_state, 'partial');
+      assert.equal(partialRead.receipt.coverage_state, 'partial');
+      assert.equal(partialRead.receipt.reason_code, 'target_unreadable');
+      assert.deepEqual(partialRead.context.work_binding, workBinding);
+      assert.deepEqual(partialRead.receipt.work_binding, workBinding);
+    }
+    assert.equal(locateAlpha.context.bindings?.[0]?.coverage_state, 'partial');
+    assert.equal(locateAlpha.context.bindings?.[0]?.uncertainty_reason, 'target_unreadable');
+
+    const caller = { role: 'main_conversation', threadId: 'goal-a-main', goalId: 'goal-a' } as const;
+    for (const selector of [{ session_generation: 2 }, { bindingRef: 'bind_older_attempt' }, { request_revision: 1 }]) {
+      const rejected = h.ledger.retrieveSession(caller, {
+        operation: 'timeline', sessionRef: sessRef, execute: true, ...selector,
+      });
+      assert.equal(rejected.receipt.status, 'scope_rejected');
+      assert.equal(rejected.receipt.reason_code, 'cross_scope_mismatch');
+      assert.equal(rejected.receipt.provider_call_count, 0);
+      assert.equal(rejected.context.work_binding, undefined);
+    }
+
+    const sliced = await h.runMainCli('goal-a-main', [
+      'session',
+      'read-slice',
+      'alpha',
+      '--event-ref',
+      searched.context.hits![0]!.event_ref,
+      '--max-chars',
+      '500',
+      '--execute',
+    ]);
+    assert.equal(sliced.receipt.status, 'completed');
+    assert.match(sliced.context.slice!.entries.map((e) => e.text).join('\n'), /lease_epoch/);
+  } finally {
+    await h.close();
+  }
+});
+
+test('Agent Handoff retrieval searches handover ancestors and granted thread references while enforcing upperSeq boundaries and scope isolation', async () => {
+  const h = await makeControllerHarness();
+  try {
+    createThreadRow(h.store, 'detached-0', h.cwd, 'Detached Ancestor');
+    createThreadRow(h.store, 'prev-1', h.cwd, 'Predecessor Session');
+    createThreadRow(h.store, 'ref-source', h.cwd, 'Referenced Snapshot');
+    createThreadRow(h.store, 'outsider-h', h.cwd, 'Unrelated Thread');
+
+    appendTurnEvents(h.store, 'detached-0', 'turn-det-1', {
+      ask: 'Old detached work',
+      answer: 'DETACHED_SECRET_500',
+    });
+
+    // Predecessor runs Turn 1 (error) and Turn 2 (fix)
+    appendTurnEvents(h.store, 'prev-1', 'turn-pre-1', {
+      ask: 'Investigate lock contention',
+      tools: [{ id: 'tool-lock-1', name: 'run_command', command: 'pytest lock.py', file: 'src/lock.py', exitCode: 1, output: 'AssertionError: PreHandoffLockBug_501' }],
+      answer: 'Hit PreHandoffLockBug_501 in src/lock.py.',
+    });
+    appendTurnEvents(h.store, 'prev-1', 'turn-pre-2', {
+      ask: 'Apply lock fix',
+      tools: [{ id: 'tool-lock-2', name: 'edit_file', file: 'src/lock.py', exitCode: 0, output: 'Patched lock guard' }],
+      answer: 'Resolved PreHandoffLockBug_501; ready for handoff.',
+    });
+
+    // Referenced thread has Turn 1 BEFORE snapshot, then Turn 2 AFTER snapshot
+    appendTurnEvents(h.store, 'ref-source', 'turn-ref-before', {
+      ask: 'Document baseline',
+      answer: 'BeforeSnapshotBaseline_503 verified.',
+    });
+    const fixedRef = h.manager.references.create({ kind: 'thread', sourceId: 'ref-source' });
+    appendTurnEvents(h.store, 'ref-source', 'turn-ref-after', {
+      ask: 'Later unrelated work after snapshot',
+      answer: 'AfterSnapshotLeakGuard_504 must stay hidden.',
+    });
+
+    // Create handoff recipient inheriting from `prev-1` (while `prev-1` has detached `detached-0`)
+    h.store.updateThread('prev-1', {
+      handover: { sourceId: 'detached-0', from: 'pi', detached: true, at: new Date().toISOString() },
+    });
+    createThreadRow(h.store, 'recipient-2', h.cwd, 'Handoff Recipient', {
+      forkedFrom: 'prev-1',
+      forkKind: 'handoff',
+    });
+    h.manager.references.grant('recipient-2', [fixedRef]);
+
+    h.store.saveHubSetting(WORKER_SESSION_RETRIEVAL_SETTING_KEY, { enabled: true });
+
+    // 1. Handover recipient locates its predecessor + referenced thread (NOT itself, NOT detached-0, NOT outsider-h)
+    const located = await h.runHandoverCli('recipient-2', ['session', 'locate', '--execute']);
+    assert.equal(located.receipt.status, 'completed');
+    const locatedIds = (located.context.bindings ?? []).map((b) => b.target_agent_id).sort();
+    assert.deepEqual(locatedIds, ['prev-1', 'ref-source']);
+
+    // 2. Search predecessor error across handoff boundary via read-only CLI
+    const bugHit = await h.runHandoverCli('recipient-2', ['session', 'search', '--query', 'PreHandoffLockBug_501', '--execute']);
+    assert.equal(bugHit.receipt.status, 'completed');
+    const preErrHit = bugHit.context.hits?.find((hit) => hit.turn_id === 'turn-pre-1');
+    assert.ok(preErrHit, 'expected predecessor failure turn-pre-1 in hits');
+    assert.equal(preErrHit.superseded_by_turn, 'turn-pre-2');
+    assert.ok(bugHit.context.hits?.some((hit) => hit.turn_id === 'turn-pre-2'), 'expected resolution turn-pre-2 in hits');
+
+    // 3. Fixed reference strictly respects `upperSeq` (`maxSeq`): sees before-snapshot turn, NEVER sees after-snapshot turn!
+    const beforeHit = await h.runHandoverCli('recipient-2', ['session', 'search', 'ref-source', '--query', 'BeforeSnapshotBaseline_503', '--execute']);
+    assert.equal(beforeHit.receipt.status, 'completed');
+    assert.equal(beforeHit.context.hits?.[0]?.turn_id, 'turn-ref-before');
+
+    const afterMiss = await h.runHandoverCli('recipient-2', ['session', 'search', 'ref-source', '--query', 'AfterSnapshotLeakGuard_504', '--execute']);
+    assert.equal(afterMiss.receipt.status, 'empty');
+    assert.equal(afterMiss.receipt.result_count, 0);
+
+    const afterTimeline = await h.runHandoverCli('recipient-2', ['session', 'timeline', 'ref-source', '--limit', '10', '--execute']);
+    assert.deepEqual(
+      (afterTimeline.context.timeline ?? []).map((t) => t.turn_id),
+      ['turn-ref-before'],
+    );
+
+    const afterSlice = await h.runHandoverCli('recipient-2', [
+      'session',
+      'read-slice',
+      'ref-source',
+      '--event-ref',
+      'turn-ref-after:turn',
+      '--execute',
+    ]);
+    assert.equal(afterSlice.receipt.status, 'empty');
+    assert.equal(afterSlice.receipt.reason_code, 'target_not_found');
+
+    // 4. Detached ancestor and unrelated thread fail closed as cross_scope_mismatch
+    for (const forbidden of ['detached-0', 'outsider-h']) {
+      const rej = await h.runHandoverCli('recipient-2', ['session', 'locate', forbidden, '--execute']);
+      assert.equal(rej.receipt.status, 'scope_rejected');
+      assert.equal(rej.receipt.reason_code, 'cross_scope_mismatch');
+      assert.equal(rej.receipt.provider_call_count, 0);
+    }
+
+    // 5. Dual-scope thread (Goal main conversation that ALSO has a handover ancestor) routes via `--scope workers` vs `--scope handover`
+    createThreadRow(h.store, 'dual-main', h.cwd, 'Dual Scope Main', {
+      forkedFrom: 'prev-1',
+      forkKind: 'handoff',
+    });
+    h.loopx.bindings.set('dual-main', {
+      goalId: 'goal-dual',
+      goalAgentId: 'codex',
+      managedAgentId: null,
+      goalInstanceId: null,
+      workspace: h.cwd,
+      permission: 'workspace_auto',
+      goalTitle: 'Dual Scope Main',
+      basis: 'workbench',
+      source: 'launch',
+    });
+    createThreadRow(h.store, 'dual-worker', h.cwd, 'dual-worker');
+    h.registerWorkerTask({
+      taskId: 'task-dual-1',
+      goalId: 'goal-dual',
+      parentThreadId: 'dual-main',
+      workerThreadId: 'dual-worker',
+      title: 'dual-worker',
+    });
+    appendTurnEvents(h.store, 'dual-worker', 'turn-dual-w1', {
+      ask: 'Worker task',
+      answer: 'DualScopeWorkerEvidence_505 ready.',
+    });
+
+    const dualToolEnv = h.tools.environment('dual-main')!;
+    const workersHit = await h.runMainCli(
+      'dual-main',
+      ['session', 'search', '--scope', 'workers', '--query', 'DualScopeWorkerEvidence_505', '--execute'],
+      dualToolEnv,
+    );
+    assert.equal(workersHit.context.hits?.[0]?.turn_id, 'turn-dual-w1');
+
+    const handoverHit = await h.runMainCli(
+      'dual-main',
+      ['session', 'search', '--scope', 'handover', '--query', 'PreHandoffLockBug_501', '--execute'],
+      dualToolEnv,
+    );
+    assert.ok(handoverHit.context.hits?.some((hit) => hit.turn_id === 'turn-pre-1'));
+  } finally {
+    await h.close();
+  }
+});
+
+test('default-off preserves baseline Workbench SQLite schema and Goal main prompt across Controller and Handoff until explicitly enabled', async () => {
+  const h = await makeControllerHarness();
+  try {
+    const retrievalTables = () =>
+      (
+        h.store.db
+          .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE 'worker_session_retrieval_%' ORDER BY name")
+          .all() as Array<{ name: string }>
+      ).map((r) => r.name);
+
+    assert.deepEqual(retrievalTables(), []);
+
+    h.bindGoalMain('goal-off-main', 'goal-off', 'Goal Default Off');
+    createThreadRow(h.store, 'worker-off', h.cwd, 'alpha');
+    createThreadRow(h.store, 'handoff-off', h.cwd, 'Handoff Off', {
+      forkedFrom: 'worker-off',
+      forkKind: 'handoff',
+    });
+    h.registerWorkerTask({
+      taskId: 'task-off-1',
+      goalId: 'goal-off',
+      parentThreadId: 'goal-off-main',
+      workerThreadId: 'worker-off',
+      title: 'alpha',
+    });
+    appendTurnEvents(h.store, 'worker-off', 'turn-1', {
+      ask: 'Check default-off gate',
+      tools: [{ name: 'run_command', command: 'npm test', file: 'gate.ts', exitCode: 1, output: 'ERR_DEFAULT_OFF_PROBE' }],
+      answer: 'Hit ERR_DEFAULT_OFF_PROBE.',
+    });
+
+    assert.equal(h.ledger.isSessionRetrievalEnabled(), false);
+    assert.equal(h.manager.references.isSessionRetrievalEnabled(), false);
+    assert.deepEqual(retrievalTables(), []);
+
+    // Baseline Goal main prompt omits `loopx-context session` while default-off.
+    const binding = { ...h.loopx.binding('goal-off-main')!, permission: 'full_access' as const };
+    const baselinePrompt = goalContextBlock(binding, null, undefined, {
+      sessionRetrievalEnabled: h.manager.references.isSessionRetrievalEnabled(),
+    });
+    assert.ok(!baselinePrompt.includes('loopx-context session'));
+
+    // Both Controller->Worker and Agent Handoff fail open as provider_not_configured with 0 new SQLite tables.
+    const disabledMainPreview = await h.runMainCli('goal-off-main', ['session', 'search', 'alpha', '--query', 'ERR_DEFAULT_OFF_PROBE']);
+    assert.equal(disabledMainPreview.receipt.status, 'preview');
+    assert.equal(disabledMainPreview.receipt.reason_code, 'provider_not_configured');
+    assert.equal(disabledMainPreview.receipt.provider_call_count, 0);
+    assert.deepEqual(retrievalTables(), []);
+
+    const disabledMainExec = await h.runMainCli('goal-off-main', ['session', 'search', 'alpha', '--query', 'ERR_DEFAULT_OFF_PROBE', '--execute']);
+    assert.equal(disabledMainExec.receipt.status, 'provider_unavailable');
+    assert.equal(disabledMainExec.receipt.reason_code, 'provider_not_configured');
+    assert.equal(disabledMainExec.receipt.provider_call_count, 0);
+    assert.deepEqual(retrievalTables(), []);
+
+    const disabledHandoverExec = await h.runHandoverCli('handoff-off', ['session', 'search', '--query', 'ERR_DEFAULT_OFF_PROBE', '--execute']);
+    assert.equal(disabledHandoverExec.receipt.status, 'provider_unavailable');
+    assert.equal(disabledHandoverExec.receipt.reason_code, 'provider_not_configured');
+    assert.equal(disabledHandoverExec.receipt.provider_call_count, 0);
+    assert.deepEqual(retrievalTables(), []);
+
+    // Independently opt in via canonical Workbench hubSetting: Goal prompt, lazy schema, and both routes activate cleanly.
+    h.store.saveHubSetting(WORKER_SESSION_RETRIEVAL_SETTING_KEY, { enabled: true });
+    assert.equal(h.ledger.isSessionRetrievalEnabled(), true);
+    assert.equal(h.manager.references.isSessionRetrievalEnabled(), true);
+    const enabledPrompt = goalContextBlock(binding, null, undefined, {
+      sessionRetrievalEnabled: h.manager.references.isSessionRetrievalEnabled(),
+    });
+    assert.match(enabledPrompt, /loopx-context"?\s+session/);
+
+    // Preview alone still creates 0 derived tables.
+    const enabledPreview = await h.runMainCli('goal-off-main', ['session', 'search', 'alpha', '--query', 'ERR_DEFAULT_OFF_PROBE']);
+    assert.equal(enabledPreview.receipt.status, 'preview');
+    assert.equal(enabledPreview.receipt.reason_code, 'preview_only');
+    assert.deepEqual(retrievalTables(), []);
+
+    const enabledExec = await h.runMainCli('goal-off-main', ['session', 'search', 'alpha', '--query', 'ERR_DEFAULT_OFF_PROBE', '--execute']);
+    assert.equal(enabledExec.receipt.status, 'completed');
+    assert.equal(enabledExec.context.hits?.[0]?.turn_id, 'turn-1');
+    assert.deepEqual(retrievalTables(), [
+      'worker_session_retrieval_grams',
+      'worker_session_retrieval_turns',
+      'worker_session_retrieval_watermarks',
+    ]);
+  } finally {
+    await h.close();
+  }
+});
+
+test('worker-session-retrieval handles hot-tail live turns, Tier-3 exclusion, CJK/cross-field search, retry collapse, and redaction', async () => {
+  const h = await makeControllerHarness();
+  try {
+    createThreadRow(h.store, 'worker-1', h.cwd, 'Worker 1');
+
+    // Turn 0: Giant 35KB Tier-3 dump containing decoy keywords + private reasoning (must NOT be indexed/exposed)
+    const giantDump =
+      'HeaderSignatureMismatch decoy header\n' +
+      'const decoy = "脱敏 secret_internal_reasoning_marker";\n'.repeat(800);
+    appendTurnEvents(h.store, 'worker-1', 'turn-dump', {
+      ask: 'Inspect large vendor bundle',
+      reasoning: 'SECRET_THOUGHT_NEVER_RETURNED_998877',
+      tools: [
+        {
+          name: 'read_file',
+          file: 'vendor/huge.ts',
+          exitCode: 0,
+          output: giantDump,
+          isTier3Dump: true,
+        },
+      ],
+      answer: 'Finished reading vendor file cleanly.',
+    });
+
+    // Turns 1..5: Retry storm (5 identical failures) followed by Turn 6 fixing turn
+    const syntheticBearer = ['Bearer', 'supersecret_token_987654321'].join(' ');
+    const syntheticApiKey = ['sk', 'proj', 'secret1234567890abcdef'].join('-');
+    for (let i = 1; i <= 5; i++) {
+      appendTurnEvents(h.store, 'worker-1', `turn-retry-${i}`, {
+        ask: `Retry collector attempt ${i}`,
+        tools: [
+          {
+            name: 'run_command',
+            command: 'verify --tag collector_retry',
+            file: 'collector.ts',
+            exitCode: 1,
+            output: `FATAL: ECONNREFUSED collector_retry attempt ${i}\nAuthorization: ${syntheticBearer}\nPath: /Users/alice/private/key.pem`,
+          },
+        ],
+        answer: `Attempt ${i} hit ECONNREFUSED.`,
+      });
+    }
+    appendTurnEvents(h.store, 'worker-1', 'turn-fix', {
+      ask: 'Restart collector service',
+      tools: [
+        {
+          name: 'run_command',
+          command: 'verify --tag collector_retry',
+          file: 'collector.ts',
+          exitCode: 0,
+          output: 'OK: collector check passed',
+        },
+      ],
+      answer: 'Restarted collector; collector_retry check passed.',
+    });
+
+    // Turn 7: CJK + cross-field turn (completed)
+    appendTurnEvents(h.store, 'worker-1', 'turn-cjk', {
+      ask: '检查脱敏逻辑',
+      tools: [
+        {
+          name: 'edit_file',
+          file: 'src/redaction.ts',
+          exitCode: 0,
+          output: `Updated redaction guard for API_KEY=${syntheticApiKey}`,
+        },
+      ],
+      answer: '已完成环境变量脱敏与信箱超时处理。',
+    });
+
+    const provider = new WorkbenchSessionRetrievalProvider(h.store);
+    const retrieval = new WorkerSessionRetrieval(provider);
+    const target = {
+      targetAgentId: 'worker-1',
+      targetName: 'worker-1',
+      threadId: 'worker-1',
+      sessionRef: opaqueSessionRef('worker-1'),
+      role: 'worker',
+      hostObservedState: 'running',
+      requestIds: [],
+      todoIds: [],
+    };
+    const scope = {
+      schema_version: WORKER_SESSION_SCOPE_SCHEMA,
+      unit_scope_id: 'goal:g1',
+      caller_agent_id: 'controller-1',
+      target_agent_id: 'worker-1',
+    } as const;
+
+    // Warm index sync
+    retrieval.execute({ operation: 'timeline', scope, execute: true }, { authorizedTargets: [target] });
+
+    // Turn 8: Live unclosed hot-tail turn (running, NO turn.done)
+    h.store.updateThread('worker-1', { status: 'running' });
+    appendTurnEvents(h.store, 'worker-1', 'turn-hot', {
+      ask: 'Run live verification',
+      reasoning: 'SECRET_THOUGHT_NEVER_RETURNED_998877',
+      tools: [
+        {
+          name: 'run_command',
+          command: 'pytest tests/test_live_tail.py',
+          file: 'tests/test_live_tail.py',
+          exitCode: 2,
+          output: 'HeaderSignatureMismatch in turn_envelope.py at /Users/bob/repo/turn_envelope.py',
+        },
+      ],
+      answer: 'Live run hit HeaderSignatureMismatch.',
+      closed: false,
+    });
+
+    const hotRes = retrieval.execute(
+      { operation: 'search', scope, query: 'HeaderSignatureMismatch', execute: true },
+      { authorizedTargets: [target] },
+    );
+    assert.equal(hotRes.receipt.status, 'completed');
+    assert.equal(hotRes.context.hits?.length, 1);
+    assert.equal(hotRes.context.hits?.[0]?.turn_id, 'turn-hot');
+    assert.equal(hotRes.context.hits?.[0]?.source_class, 'live_host_observation');
+    assert.ok(!JSON.stringify(hotRes).includes('SECRET_THOUGHT_NEVER_RETURNED_998877'));
+    assert.ok(!JSON.stringify(hotRes).includes('/Users/bob/'));
+    assert.ok(hotRes.receipt.redaction_categories.includes('absolute_path'));
+
+    const cjkRes = retrieval.execute(
+      { operation: 'search', scope, query: '脱敏', execute: true },
+      { authorizedTargets: [target] },
+    );
+    assert.equal(cjkRes.context.hits?.[0]?.turn_id, 'turn-cjk');
+    assert.ok(!JSON.stringify(cjkRes).includes(syntheticApiKey));
+
+    const stormRes = retrieval.execute(
+      { operation: 'search', scope, query: 'collector_retry ECONNREFUSED', execute: true },
+      { authorizedTargets: [target] },
+    );
+    assert.equal(stormRes.receipt.status, 'completed');
+    const turnIds = stormRes.context.hits?.map((x) => x.turn_id) ?? [];
+    assert.ok(turnIds.includes('turn-fix'), 'linked resolution turn should surface');
+    const collapsedErr = stormRes.context.hits?.find((x) => x.turn_id.startsWith('turn-retry-'));
+    assert.equal(collapsedErr?.repeat_count, 5);
+    assert.equal(collapsedErr?.superseded_by_turn, 'turn-fix');
+    assert.ok(!JSON.stringify(stormRes).includes('supersecret_token_987654321'));
+    assert.ok(!JSON.stringify(stormRes).includes('/Users/alice/'));
+
+    const facetRes = retrieval.execute(
+      {
+        operation: 'search',
+        scope,
+        query: '',
+        facets: { exitCode: 2, file: 'test_live_tail.py' },
+        execute: true,
+      },
+      { authorizedTargets: [target] },
+    );
+    assert.equal(facetRes.context.hits?.[0]?.turn_id, 'turn-hot');
+
+    const slice1 = retrieval.execute(
+      {
+        operation: 'read_slice',
+        scope,
+        eventRef: `${'turn-retry-1'}:turn`,
+        offset: 0,
+        maxChars: 200,
+        execute: true,
+      },
+      { authorizedTargets: [target] },
+    );
+    assert.equal(slice1.context.schema_version, WORKER_SESSION_CONTEXT_SCHEMA);
+    assert.equal(slice1.receipt.truncated, true);
+    assert.ok(slice1.context.slice?.next_offset !== null);
+    assert.ok(!JSON.stringify(slice1.receipt).includes('ECONNREFUSED'));
+    assert.equal(slice1.receipt.boundary.raw_transcript_persisted, false);
+    assert.equal(slice1.receipt.boundary.writes_loopx_state, false);
+    assert.equal(slice1.receipt.boundary.spends_quota, false);
+  } finally {
+    await h.close();
+  }
+});
+
+test('WorkerSessionRetrieval fails open with provider_unavailable on unreadable/remote targets', async () => {
+  const h = await makeControllerHarness();
+  try {
+    const provider = new WorkbenchSessionRetrievalProvider(h.store);
+    const retrieval = new WorkerSessionRetrieval(provider);
+    const located = retrieval.execute(
+      {
+        operation: 'locate',
+        scope: {
+          schema_version: WORKER_SESSION_SCOPE_SCHEMA,
+          unit_scope_id: 'goal:remote-1',
+          caller_agent_id: 'controller-1',
+          target_agent_id: 'remote-worker',
+        },
+        execute: true,
+      },
+      {
+        authorizedTargets: [
+          {
+            targetAgentId: 'remote-1',
+            targetName: 'remote-worker',
+            threadId: 'remote-1',
+            sessionRef: opaqueSessionRef('remote-1'),
+            role: 'worker',
+            host: 'devbox-2',
+            hostObservedState: 'remote',
+            requestIds: [],
+            todoIds: [],
+          },
+        ],
+      },
+    );
+    assert.equal(located.receipt.status, 'provider_unavailable');
+    assert.equal(located.receipt.reason_code, 'target_unreadable');
+    assert.equal(located.context.bindings?.[0]?.coverage_state, 'provider_unavailable');
+    assert.equal(located.context.bindings?.[0]?.uncertainty_reason, 'target_unreadable');
+  } finally {
+    await h.close();
+  }
+});
+
+test('warm limit=1 CLI queries read 0 historical raw events and input event budgets surface partial coverage', async () => {
+  const h = await makeControllerHarness();
+  try {
+    h.bindGoalMain('goal-warm-main', 'goal-warm', 'Goal Warm');
+    createThreadRow(h.store, 'worker-alpha', h.cwd, 'alpha');
+    h.registerWorkerTask({
+      taskId: 'task-warm-1',
+      goalId: 'goal-warm',
+      parentThreadId: 'goal-warm-main',
+      workerThreadId: 'worker-alpha',
+      title: 'alpha',
+    });
+
+    for (let i = 1; i <= 240; i++) {
+      const padded = String(i).padStart(3, '0');
+      appendTurnEvents(h.store, 'worker-alpha', `turn-${padded}`, {
+        ask: `Routine step ${padded}`,
+        tools: [
+          {
+            name: 'run_command',
+            command: `check --step ${padded}`,
+            file: i === 187 ? 'src/needle_target.ts' : `src/mod_${i % 12}.ts`,
+            exitCode: i === 187 ? 2 : 0,
+            output: i === 187 ? 'UniqueWarmWatermarkNeedle_187 failed check' : `step ${padded} ok`,
+          },
+        ],
+        answer: i === 187 ? 'Turn 187 hit UniqueWarmWatermarkNeedle_187.' : `Completed routine step ${padded}.`,
+      });
+    }
+
+    h.store.saveHubSetting(WORKER_SESSION_RETRIEVAL_SETTING_KEY, { enabled: true });
+
+    const origListEvents = h.store.listEvents.bind(h.store);
+    const listEventsCalls: Array<{ afterSeq: number; limit: number; returned: number }> = [];
+    h.store.listEvents = ((threadId: string, afterSeq = 0, limit = 5000) => {
+      const out = origListEvents(threadId, afterSeq, limit);
+      if (threadId === 'worker-alpha') {
+        listEventsCalls.push({ afterSeq, limit, returned: out.length });
+      }
+      return out;
+    }) as typeof h.store.listEvents;
+
+    try {
+      const firstCatchup = await h.runMainCli('goal-warm-main', ['session', 'locate', 'alpha', '--execute']);
+      assert.equal(firstCatchup.receipt.coverage_state, 'partial');
+      assert.equal(firstCatchup.receipt.status, 'degraded');
+      const secondCatchup = await h.runMainCli('goal-warm-main', ['session', 'locate', 'alpha', '--execute']);
+      assert.equal(secondCatchup.receipt.coverage_state, 'partial');
+      assert.equal(secondCatchup.receipt.status, 'completed');
+
+      listEventsCalls.length = 0;
+      const warmCliSearch = await h.runMainCli('goal-warm-main', [
+        'session',
+        'search',
+        'alpha',
+        '--query',
+        'UniqueWarmWatermarkNeedle_187',
+        '--limit',
+        '1',
+        '--execute',
+      ]);
+      assert.equal(warmCliSearch.receipt.status, 'completed');
+      assert.equal(warmCliSearch.context.hits?.length, 1);
+      assert.equal(warmCliSearch.context.hits?.[0]?.turn_id, 'turn-187');
+      assert.equal(listEventsCalls.length, 1);
+      assert.ok(listEventsCalls[0]!.afterSeq >= 720, `expected pushed-down watermark >= 720, got ${listEventsCalls[0]!.afterSeq}`);
+      assert.equal(listEventsCalls[0]!.returned, 0, 'warm query must materialize 0 raw events from Store');
+
+      listEventsCalls.length = 0;
+      const warmCliTimeline = await h.runMainCli('goal-warm-main', ['session', 'timeline', 'alpha', '--limit', '1', '--execute']);
+      assert.equal(warmCliTimeline.context.timeline?.length, 1);
+      assert.equal(warmCliTimeline.context.timeline?.[0]?.turn_id, 'turn-240');
+      assert.equal(listEventsCalls[0]!.returned, 0);
+
+      for (let i = 241; i <= 255; i++) {
+        appendTurnEvents(h.store, 'worker-alpha', `turn-${i}`, {
+          ask: `Backlog turn ${i}`,
+          tools: [{ name: 'run_command', command: 'echo backlog', file: 'backlog.ts', exitCode: 0, output: `backlog_${i}` }],
+          answer: `Done ${i}`,
+        });
+      }
+      const budgetedProvider = new WorkbenchSessionRetrievalProvider(h.store, { maxEventsPerSync: 15 });
+      const budgetedRetrieval = new WorkerSessionRetrieval(budgetedProvider);
+      listEventsCalls.length = 0;
+      const partialRes = budgetedRetrieval.execute(
+        {
+          operation: 'timeline',
+          scope: {
+            schema_version: WORKER_SESSION_SCOPE_SCHEMA,
+            unit_scope_id: 'goal:goal-warm',
+            caller_agent_id: 'goal-warm-main',
+            target_agent_id: 'alpha',
+          },
+          limit: 2,
+          execute: true,
+        },
+        {
+          authorizedTargets: [
+            {
+              targetAgentId: 'worker-alpha',
+              targetName: 'alpha',
+              threadId: 'worker-alpha',
+              sessionRef: opaqueSessionRef('worker-alpha'),
+              role: 'worker',
+              hostObservedState: 'idle',
+              requestIds: [],
+              todoIds: [],
+            },
+          ],
+        },
+      );
+      assert.equal(listEventsCalls[0]!.limit, 16);
+      assert.equal(listEventsCalls[0]!.returned, 16);
+      assert.equal(partialRes.receipt.status, 'degraded');
+      assert.equal(partialRes.receipt.coverage_state, 'partial');
+      assert.equal(partialRes.receipt.truncated, true);
+    } finally {
+      h.store.listEvents = origListEvents;
+    }
+  } finally {
+    await h.close();
+  }
+});
+
+test('high-frequency gram search orders candidates by turn_index DESC even when newest UUID turn_id sorts lexicographically first', async () => {
+  const h = await makeControllerHarness();
+  try {
+    createThreadRow(h.store, 'worker-uuid', h.cwd, 'uuid-worker');
+
+    for (let i = 1; i <= 160; i++) {
+      const hex = i.toString(16).padStart(12, '0');
+      const oldTurnId = i % 2 === 0 ? `ffff0000-0000-4000-8000-${hex}` : `f${randomUUID().slice(1)}`;
+      appendTurnEvents(h.store, 'worker-uuid', oldTurnId, {
+        ask: `Check subsystem round ${i}`,
+        tools: [
+          {
+            name: 'run_command',
+            command: 'check --subsystem shared_high_freq_token',
+            file: 'src/subsystem.ts',
+            exitCode: 0,
+            output: `shared_high_freq_token round ${i} ok`,
+          },
+        ],
+        answer: `Round ${i} shared_high_freq_token healthy.`,
+      });
+    }
+
+    const newestUuidTurnId = '00000000-0000-4000-8000-000000000001';
+    appendTurnEvents(h.store, 'worker-uuid', newestUuidTurnId, {
+      ask: 'Final subsystem check',
+      tools: [
+        {
+          name: 'run_command',
+          command: 'check --subsystem shared_high_freq_token',
+          file: 'src/subsystem.ts',
+          exitCode: 1,
+          output: 'shared_high_freq_token LatestZeroPrefixUuidFailure',
+        },
+      ],
+      answer: 'Latest turn failed with LatestZeroPrefixUuidFailure.',
+    });
+
+    const provider = new WorkbenchSessionRetrievalProvider(h.store, { maxEventsPerSync: 800, maxCandidateTurns: 16 });
+    const retrieval = new WorkerSessionRetrieval(provider);
+    const res = retrieval.execute(
+      {
+        operation: 'search',
+        scope: {
+          schema_version: WORKER_SESSION_SCOPE_SCHEMA,
+          unit_scope_id: 'goal:uuid',
+          caller_agent_id: 'controller-1',
+          target_agent_id: 'uuid-worker',
+        },
+        query: 'shared_high_freq_token',
+        limit: 3,
+        execute: true,
+      },
+      {
+        authorizedTargets: [
+          {
+            targetAgentId: 'worker-uuid',
+            targetName: 'uuid-worker',
+            threadId: 'worker-uuid',
+            sessionRef: opaqueSessionRef('worker-uuid'),
+            role: 'worker',
+            hostObservedState: 'idle',
+            requestIds: [],
+            todoIds: [],
+          },
+        ],
+      },
+    );
+
+    assert.equal(res.context.hits?.[0]?.turn_id, newestUuidTurnId);
+    assert.match(res.context.hits?.[0]?.snippet ?? '', /LatestZeroPrefixUuidFailure/);
+    assert.equal(res.receipt.coverage_state, 'partial');
+    assert.equal(res.receipt.truncated, true);
+  } finally {
+    await h.close();
+  }
+});
+
+test('a single completed turn spanning >600 events advances scan_seq across pages and reveals subsequent short turns via CLI', async () => {
+  const h = await makeControllerHarness();
+  try {
+    h.bindGoalMain('goal-span-main', 'goal-span', 'Goal Span');
+    createThreadRow(h.store, 'worker-alpha', h.cwd, 'alpha');
+    h.registerWorkerTask({
+      taskId: 'task-span-1',
+      goalId: 'goal-span',
+      parentThreadId: 'goal-span-main',
+      workerThreadId: 'worker-alpha',
+      title: 'alpha',
+    });
+
+    h.store.appendEvent('worker-alpha', 'turn-long-606', 'turn.started', { text: 'Run verbose build', userOrigin: 'person' });
+    for (let i = 1; i <= 603; i++) {
+      h.store.appendEvent('worker-alpha', 'turn-long-606', 'message.delta', { text: `step_${i} ` });
+    }
+    h.store.appendEvent('worker-alpha', 'turn-long-606', 'tool.end', {
+      id: 'tool-verbose-1',
+      name: 'run_command',
+      command: 'npm run verbose-build',
+      file: 'src/verbose.ts',
+      exit_code: 0,
+      status: 'completed',
+      output: 'LongSpanningTurnCompletedMarker ok',
+    });
+    h.store.appendEvent('worker-alpha', 'turn-long-606', 'turn.done', { stopReason: 'end_turn' });
+
+    h.store.appendEvent('worker-alpha', 'turn-short-2', 'turn.started', { text: 'Return concise verdict', userOrigin: 'person' });
+    h.store.appendEvent('worker-alpha', 'turn-short-2', 'message.delta', {
+      text: 'ShortFollowupConclusion_609 delivered cleanly.',
+    });
+    h.store.appendEvent('worker-alpha', 'turn-short-2', 'turn.done', { stopReason: 'end_turn' });
+
+    h.store.saveHubSetting(WORKER_SESSION_RETRIEVAL_SETTING_KEY, { enabled: true });
+
+    const origListEvents = h.store.listEvents.bind(h.store);
+    const listEventsCalls: Array<{ afterSeq: number; limit: number; returned: number }> = [];
+    h.store.listEvents = ((threadId: string, afterSeq = 0, limit = 5000) => {
+      const out = origListEvents(threadId, afterSeq, limit);
+      if (threadId === 'worker-alpha') {
+        listEventsCalls.push({ afterSeq, limit, returned: out.length });
+      }
+      return out;
+    }) as typeof h.store.listEvents;
+
+    try {
+      const page1 = await h.runMainCli('goal-span-main', ['session', 'timeline', 'alpha', '--limit', '5', '--execute']);
+      assert.equal(page1.receipt.coverage_state, 'partial');
+      assert.equal(page1.receipt.status, 'degraded');
+      assert.equal(listEventsCalls[0]?.afterSeq, 0);
+
+      const page2 = await h.runMainCli('goal-span-main', ['session', 'search', 'alpha', '--query', 'ShortFollowupConclusion_609', '--execute']);
+      assert.equal(listEventsCalls[1]?.afterSeq, 600);
+      assert.equal(listEventsCalls[1]?.returned, 9);
+      assert.equal(page2.receipt.coverage_state, 'partial');
+      assert.equal(page2.receipt.status, 'completed');
+      assert.equal(page2.context.hits?.[0]?.turn_id, 'turn-short-2');
+
+      const timeline = await h.runMainCli('goal-span-main', ['session', 'timeline', 'alpha', '--limit', '5', '--execute']);
+      assert.equal(listEventsCalls[2]?.afterSeq, 609);
+      assert.equal(listEventsCalls[2]?.returned, 0);
+      assert.deepEqual(
+        timeline.context.timeline?.map((item) => item.turn_id),
+        ['turn-short-2', 'turn-long-606'],
+      );
+    } finally {
+      h.store.listEvents = origListEvents;
+    }
+  } finally {
+    await h.close();
+  }
+});
+
+test('long streamed message.delta + message.replace indexes authoritative text across 15999/16001/40000-char and mid-block boundaries including SQLite reopen', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'wsr-replace-'));
+  const cwd = join(dir, 'project');
+  const dataDir = join(dir, 'data');
+  mkdirSync(cwd, { recursive: true });
+  mkdirSync(dataDir, { recursive: true });
+
+  const adapters = new Map<string, AgentAdapter>([
+    ['pi', new PiRpcAdapter([process.execPath, join(fixtures, 'fake-pi.mjs')])],
+  ]);
+
+  const openStack = async () => {
+    const store = new Store(dataDir);
+    const manager = new ThreadManager(store, adapters, [cwd], new AttachmentStore(dir), () => []);
+    const dirs = new Workdirs(dataDir, [cwd]);
+    const loopx = new LoopxService({ dataDir, adapters, dirs });
+    loopx.attach(manager);
+    manager.loopx = loopx;
+    loopx.bindings.set('goal-rep-main', {
+      goalId: 'goal-rep',
+      goalAgentId: 'codex',
+      managedAgentId: null,
+      goalInstanceId: null,
+      workspace: cwd,
+      permission: 'workspace_auto',
+      goalTitle: 'Goal Replace',
+      basis: 'workbench',
+      source: 'launch',
+    });
+    const ledger = new StewardLedgerService({ store, manager, adapters, loopx, dataDir });
+    const mainServer = stewardServer(ledger);
+    await listenPrivate(mainServer, ledger.socketPath);
+    const runCli = async (args: string[]) => {
+      const env = {
+        ...process.env,
+        ...ledger.mainConversationEnvironment('goal-rep-main')!,
+        LOOPX_NODE_BIN: process.execPath,
+      };
+      const { stdout } = await execFileAsync(cliBin, args, { env, encoding: 'utf8' });
+      return JSON.parse(stdout) as WorkerSessionRetrievalResponse;
+    };
+    const close = async () => {
+      ledger.dispose();
+      await new Promise<void>((r) => mainServer.close(() => r()));
+      await manager.shutdown();
+      store.close();
+    };
+    return { store, runCli, close };
+  };
+
+  let stack = await openStack();
+  try {
+    createThreadRow(stack.store, 'goal-rep-main', cwd, 'Goal Replace');
+    createThreadRow(stack.store, 'worker-alpha', cwd, 'alpha');
+    const now = new Date().toISOString();
+    stack.store.db
+      .prepare(
+        `INSERT INTO steward_tasks (
+          id, plan_id, title, objective, done_when_json, readonly, owner_step, agent, model, effort, permission_mode,
+          source_cwd, resolved_cwd, lock_dir, workspace_policy, workspace_resolved_json, thread_id, status,
+          last_turn_id, has_expected_last_turn_id, expected_last_turn_id, return_route_json,
+          parent_goal_id, parent_thread_id, client_request_id, result_summary, queue_seq, error_message,
+          created_at, updated_at, started_at, settled_at, promoted_goal_id, promoted_at, supervision_fenced
+        ) VALUES ('task-rep-1', NULL, 'alpha', 'alpha', '[]', 0, NULL, 'pi', NULL, NULL, 'auto_edit', ?, ?, ?, 'shared', ?, 'worker-alpha', 'running', NULL, 0, NULL, ?, 'goal-rep', 'goal-rep-main', 'task-rep-1', NULL, NULL, NULL, ?, ?, ?, NULL, NULL, NULL, 0)`,
+      )
+      .run(
+        cwd,
+        cwd,
+        cwd,
+        JSON.stringify({ mode: 'shared', path: cwd, worktree: null, queued: false, queuedBehindTaskId: null, queuePosition: null }),
+        JSON.stringify({ goalId: 'goal-rep', parentThreadId: 'goal-rep-main' }),
+        now,
+        now,
+        now,
+      );
+    stack.store.saveHubSetting(WORKER_SESSION_RETRIEVAL_SETTING_KEY, { enabled: true });
+
+    const draft15999 = ('OLD_SUPERSEDED_DRAFT_15999 ' + 'a'.repeat(64)).repeat(250).slice(0, 15999);
+    stack.store.appendEvent('worker-alpha', 'turn-15999', 'turn.started', { text: 'Draft 15999', userOrigin: 'person' });
+    stack.store.appendEvent('worker-alpha', 'turn-15999', 'message.delta', { text: draft15999.slice(0, 7000) });
+    stack.store.appendEvent('worker-alpha', 'turn-15999', 'message.delta', { text: draft15999.slice(7000) });
+    stack.store.appendEvent('worker-alpha', 'turn-15999', 'message.replace', {
+      id: 'msg-15999',
+      previous: draft15999,
+      text: 'AUTHORITATIVE_COMPLETION_15999 verified.',
+    });
+    stack.store.appendEvent('worker-alpha', 'turn-15999', 'turn.done', { stopReason: 'end_turn' });
+
+    const draft16001 = ('OLD_SUPERSEDED_DRAFT_16001 ' + 'b'.repeat(64)).repeat(250).slice(0, 16001);
+    stack.store.appendEvent('worker-alpha', 'turn-16001', 'turn.started', { text: 'Draft 16001', userOrigin: 'person' });
+    stack.store.appendEvent('worker-alpha', 'turn-16001', 'message.delta', { text: draft16001.slice(0, 9000) });
+    stack.store.appendEvent('worker-alpha', 'turn-16001', 'message.delta', { text: draft16001.slice(9000) });
+    stack.store.appendEvent('worker-alpha', 'turn-16001', 'message.replace', {
+      id: 'msg-16001',
+      previous: draft16001,
+      text: 'AUTHORITATIVE_COMPLETION_16001 verified.',
+    });
+    stack.store.appendEvent('worker-alpha', 'turn-16001', 'turn.done', { stopReason: 'end_turn' });
+
+    const prefix6000 = ('KEPT_MIDBLOCK_PREFIX_6000 ' + 'p'.repeat(50)).repeat(100).slice(0, 6000);
+    const tail18000 = ('OLD_MIDBLOCK_TAIL_18000 ' + 'q'.repeat(50)).repeat(300).slice(0, 18000);
+    stack.store.appendEvent('worker-alpha', 'turn-midblock', 'turn.started', { text: 'Midblock replace', userOrigin: 'person' });
+    stack.store.appendEvent('worker-alpha', 'turn-midblock', 'message.delta', { text: prefix6000 });
+    stack.store.appendEvent('worker-alpha', 'turn-midblock', 'message.delta', { text: tail18000 });
+    stack.store.appendEvent('worker-alpha', 'turn-midblock', 'message.replace', {
+      id: 'msg-midblock',
+      previous: tail18000,
+      text: 'AUTHORITATIVE_MIDBLOCK_TAIL_18000',
+    });
+    stack.store.appendEvent('worker-alpha', 'turn-midblock', 'turn.done', { stopReason: 'end_turn' });
+
+    const prefix120 = 'KEPT_SHORT_PREFIX_120 ' + 'x'.repeat(98);
+    const tail18000b = ('OLD_SHORTPREFIX_TAIL_18000 ' + 'y'.repeat(50)).repeat(300).slice(0, 18000);
+    stack.store.appendEvent('worker-alpha', 'turn-shortprefix', 'turn.started', { text: 'Short prefix replace', userOrigin: 'person' });
+    stack.store.appendEvent('worker-alpha', 'turn-shortprefix', 'message.delta', { text: prefix120 });
+    stack.store.appendEvent('worker-alpha', 'turn-shortprefix', 'message.delta', { text: tail18000b });
+    stack.store.appendEvent('worker-alpha', 'turn-shortprefix', 'message.replace', {
+      id: 'msg-shortprefix',
+      previous: tail18000b,
+      text: ' AUTHORITATIVE_SHORTPREFIX_TAIL_18000',
+    });
+    stack.store.appendEvent('worker-alpha', 'turn-shortprefix', 'turn.done', { stopReason: 'end_turn' });
+
+    stack.store.appendEvent('worker-alpha', 'turn-40000', 'turn.started', { text: 'Page-spanning 40k replace', userOrigin: 'person' });
+    let streamed40k = '';
+    for (let i = 1; i <= 610; i++) {
+      const chunk = i === 1 ? 'OLD_SUPERSEDED_DRAFT_40000 ' + 'z'.repeat(39) : 'z'.repeat(65);
+      streamed40k += chunk;
+      stack.store.appendEvent('worker-alpha', 'turn-40000', 'message.delta', { text: chunk });
+    }
+    assert.ok(streamed40k.length > 39000);
+
+    const midSync = await stack.runCli(['session', 'timeline', 'alpha', '--limit', '5', '--execute']);
+    assert.equal(midSync.receipt.coverage_state, 'partial');
+
+    // Simulate daemon restart: close SQLite + ledger, reopen from disk, finish turn-40000.
+    await stack.close();
+    stack = await openStack();
+
+    stack.store.appendEvent('worker-alpha', 'turn-40000', 'message.replace', {
+      id: 'msg-40000',
+      previous: streamed40k,
+      text: 'AUTHORITATIVE_COMPLETION_40000 after reopen.',
+    });
+    stack.store.appendEvent('worker-alpha', 'turn-40000', 'turn.done', { stopReason: 'end_turn' });
+
+    const catchup = await stack.runCli(['session', 'timeline', 'alpha', '--limit', '10', '--execute']);
+    assert.equal(catchup.receipt.coverage_state, 'partial');
+    assert.equal(catchup.receipt.status, 'completed');
+
+    for (const [expectedToken, turnId] of [
+      ['AUTHORITATIVE_COMPLETION_15999', 'turn-15999'],
+      ['AUTHORITATIVE_COMPLETION_16001', 'turn-16001'],
+      ['KEPT_MIDBLOCK_PREFIX_6000', 'turn-midblock'],
+      ['AUTHORITATIVE_SHORTPREFIX_TAIL_18000', 'turn-shortprefix'],
+      ['AUTHORITATIVE_COMPLETION_40000', 'turn-40000'],
+    ] as const) {
+      const hit = await stack.runCli(['session', 'search', 'alpha', '--query', expectedToken, '--execute']);
+      assert.equal(hit.receipt.coverage_state, 'partial');
+      assert.equal(hit.receipt.status, 'completed');
+      assert.equal(hit.context.hits?.[0]?.turn_id, turnId);
+    }
+
+    for (const supersededToken of [
+      'OLD_SUPERSEDED_DRAFT_15999',
+      'OLD_SUPERSEDED_DRAFT_16001',
+      'OLD_MIDBLOCK_TAIL_18000',
+      'OLD_SHORTPREFIX_TAIL_18000',
+      'OLD_SUPERSEDED_DRAFT_40000',
+    ]) {
+      const miss = await stack.runCli(['session', 'search', 'alpha', '--query', supersededToken, '--execute']);
+      assert.equal(miss.receipt.coverage_state, 'partial');
+      assert.equal(miss.receipt.status, 'empty');
+      assert.equal(miss.receipt.result_count, 0);
+    }
+  } finally {
+    await stack.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('long tool outputs preserve tail-only failure status and diagnostics in CLI timeline and search while excluding clean Tier-3 logs', async () => {
+  const h = await makeControllerHarness();
+  try {
+    h.bindGoalMain('goal-tail-main', 'goal-tail', 'Goal Tail');
+    createThreadRow(h.store, 'worker-alpha', h.cwd, 'alpha');
+    h.registerWorkerTask({
+      taskId: 'task-tail-1',
+      goalId: 'goal-tail',
+      parentThreadId: 'goal-tail-main',
+      workerThreadId: 'worker-alpha',
+      title: 'alpha',
+    });
+
+    h.store.appendEvent('worker-alpha', 'turn-short-fail', 'turn.started', { text: 'Run short check', userOrigin: 'person' });
+    h.store.appendEvent('worker-alpha', 'turn-short-fail', 'tool.end', {
+      id: 'tool-short-fail',
+      name: 'run_command',
+      command: 'check --short',
+      file: 'src/short.ts',
+      output: 'step 1 ok\nERROR: ShortFailureDiagnostic_770',
+    });
+    h.store.appendEvent('worker-alpha', 'turn-short-fail', 'turn.done', { stopReason: 'end_turn' });
+
+    const longProgressPrefix = Array.from({ length: 300 }, (_, i) => `[${i + 1}/300] compiling module_${i + 1}.ts ... ok`).join('\n');
+    assert.ok(longProgressPrefix.length > 12000);
+    h.store.appendEvent('worker-alpha', 'turn-long-tail-fail', 'turn.started', { text: 'Run full build', userOrigin: 'person' });
+    h.store.appendEvent('worker-alpha', 'turn-long-tail-fail', 'tool.end', {
+      id: 'tool-long-tail-fail',
+      name: 'run_command',
+      command: 'npm run build',
+      file: 'src/tail_target.ts',
+      output: `${longProgressPrefix}\nERROR: TailOnlyFailureDiagnostic_771 in src/tail_target.ts`,
+    });
+    h.store.appendEvent('worker-alpha', 'turn-long-tail-fail', 'turn.done', { stopReason: 'end_turn' });
+
+    h.store.appendEvent('worker-alpha', 'turn-long-structured-fail', 'turn.started', { text: 'Run structured build', userOrigin: 'person' });
+    h.store.appendEvent('worker-alpha', 'turn-long-structured-fail', 'tool.end', {
+      id: 'tool-long-structured-fail',
+      name: 'run_command',
+      command: 'npm run build:strict',
+      file: 'src/strict_target.ts',
+      exit_code: 1,
+      status: 'failed',
+      output: `${longProgressPrefix}\nAssertionError: TailOnlyStructuredDiagnostic_774`,
+    });
+    h.store.appendEvent('worker-alpha', 'turn-long-structured-fail', 'turn.done', { stopReason: 'end_turn' });
+
+    h.store.appendEvent('worker-alpha', 'turn-streamed-tool-fail', 'turn.started', { text: 'Run streamed tool', userOrigin: 'person' });
+    h.store.appendEvent('worker-alpha', 'turn-streamed-tool-fail', 'tool.start', {
+      id: 'tool-stream-1',
+      kind: 'execute',
+      status: 'in_progress',
+      input: { command: 'node verify.mjs', path: 'src/stream_verify.ts' },
+    });
+    h.store.appendEvent('worker-alpha', 'turn-streamed-tool-fail', 'tool.update', {
+      id: 'tool-stream-1',
+      status: 'in_progress',
+      output: `${longProgressPrefix}\nTypeError: StreamedUpdateTailFailure_772`,
+    });
+    h.store.appendEvent('worker-alpha', 'turn-streamed-tool-fail', 'tool.end', {
+      id: 'tool-stream-1',
+      status: 'failed',
+    });
+    h.store.appendEvent('worker-alpha', 'turn-streamed-tool-fail', 'turn.done', { stopReason: 'end_turn' });
+
+    h.store.appendEvent('worker-alpha', 'turn-long-clean', 'turn.started', { text: 'Run clean suite', userOrigin: 'person' });
+    h.store.appendEvent('worker-alpha', 'turn-long-clean', 'tool.end', {
+      id: 'tool-long-clean',
+      name: 'run_command',
+      command: 'npm run test:clean',
+      file: 'src/clean.ts',
+      exit_code: 0,
+      status: 'completed',
+      output: `CleanTier3InteriorDecoy_773\n${longProgressPrefix}\n0 errors, 0 warnings — All steps done`,
+    });
+    h.store.appendEvent('worker-alpha', 'turn-long-clean', 'message.delta', { text: 'Clean suite finished.' });
+    h.store.appendEvent('worker-alpha', 'turn-long-clean', 'turn.done', { stopReason: 'end_turn' });
+
+    h.store.saveHubSetting(WORKER_SESSION_RETRIEVAL_SETTING_KEY, { enabled: true });
+
+    const timeline = await h.runMainCli('goal-tail-main', ['session', 'timeline', 'alpha', '--limit', '10', '--execute']);
+    assert.equal(timeline.receipt.coverage_state, 'partial');
+    assert.equal(timeline.receipt.status, 'completed');
+
+    const byTurn = new Map((timeline.context.timeline ?? []).map((item) => [item.turn_id, item]));
+    assert.equal(byTurn.get('turn-short-fail')?.status, 'error');
+    assert.equal(byTurn.get('turn-short-fail')?.has_error, true);
+    assert.equal(byTurn.get('turn-short-fail')?.event_kind, 'tool_error');
+
+    assert.equal(byTurn.get('turn-long-tail-fail')?.status, 'error');
+    assert.equal(byTurn.get('turn-long-tail-fail')?.has_error, true);
+    assert.equal(byTurn.get('turn-long-tail-fail')?.event_kind, 'tool_error');
+
+    assert.equal(byTurn.get('turn-long-structured-fail')?.status, 'error');
+    assert.equal(byTurn.get('turn-long-structured-fail')?.has_error, true);
+    assert.equal(byTurn.get('turn-long-structured-fail')?.event_kind, 'tool_error');
+
+    assert.equal(byTurn.get('turn-streamed-tool-fail')?.status, 'error');
+    assert.equal(byTurn.get('turn-streamed-tool-fail')?.has_error, true);
+    assert.equal(byTurn.get('turn-streamed-tool-fail')?.event_kind, 'tool_error');
+    assert.deepEqual(byTurn.get('turn-streamed-tool-fail')?.touched_files, ['src/stream_verify.ts']);
+
+    assert.equal(byTurn.get('turn-long-clean')?.status, 'completed');
+    assert.equal(byTurn.get('turn-long-clean')?.has_error, false);
+    assert.equal(byTurn.get('turn-long-clean')?.event_kind, 'tool_call');
+
+    const structuredTailHit = await h.runMainCli('goal-tail-main', ['session', 'search', 'alpha', '--query', 'TailOnlyStructuredDiagnostic_774', '--execute']);
+    assert.equal(structuredTailHit.receipt.status, 'completed');
+    assert.equal(structuredTailHit.context.hits?.[0]?.turn_id, 'turn-long-structured-fail');
+
+    const tailHit = await h.runMainCli('goal-tail-main', ['session', 'search', 'alpha', '--query', 'TailOnlyFailureDiagnostic_771', '--execute']);
+    assert.equal(tailHit.receipt.status, 'completed');
+    assert.equal(tailHit.context.hits?.[0]?.turn_id, 'turn-long-tail-fail');
+
+    const streamHit = await h.runMainCli('goal-tail-main', ['session', 'search', 'alpha', '--query', 'StreamedUpdateTailFailure_772', '--execute']);
+    assert.equal(streamHit.receipt.status, 'completed');
+    assert.equal(streamHit.context.hits?.[0]?.turn_id, 'turn-streamed-tool-fail');
+
+    const cleanDumpMiss = await h.runMainCli('goal-tail-main', ['session', 'search', 'alpha', '--query', 'CleanTier3InteriorDecoy_773', '--execute']);
+    assert.equal(cleanDumpMiss.receipt.status, 'empty');
+    assert.equal(cleanDumpMiss.receipt.result_count, 0);
+  } finally {
+    await h.close();
+  }
+});
+
+test('Codex commandExecution mapping keeps successful *Error source-code searches and cat historical-error logs completed while indexing real failures as error', async () => {
+  const h = await makeControllerHarness();
+  try {
+    h.bindGoalMain('goal-codex-main', 'goal-codex', 'Goal Codex');
+    createThreadRow(h.store, 'worker-codex', h.cwd, 'codex-worker');
+    h.registerWorkerTask({
+      taskId: 'task-codex-1',
+      goalId: 'goal-codex',
+      parentThreadId: 'goal-codex-main',
+      workerThreadId: 'worker-codex',
+      title: 'codex-worker',
+    });
+
+    const emitCodexCommandTurn = (
+      turnId: string,
+      ask: string,
+      item: { id: string; command: string; cwd: string; status: string; exitCode: number; aggregatedOutput: string },
+      answer: string,
+    ) => {
+      h.store.appendEvent('worker-codex', turnId, 'turn.started', { text: ask, userOrigin: 'person' });
+      const startEv = mapCodexItemStart({ type: 'commandExecution', ...item });
+      const endEv = mapCodexItemEnd({ type: 'commandExecution', ...item });
+      assert.ok(startEv && endEv);
+      h.store.appendEvent('worker-codex', turnId, startEv.type, startEv.data);
+      h.store.appendEvent('worker-codex', turnId, endEv.type, endEv.data);
+      h.store.appendEvent('worker-codex', turnId, 'message.delta', { text: answer });
+      h.store.appendEvent('worker-codex', turnId, 'turn.done', { stopReason: 'end_turn' });
+    };
+
+    emitCodexCommandTurn(
+      'turn-codex-src-search',
+      'Search WorkerServiceError definition',
+      {
+        id: 'cmd-src-1',
+        command: 'rg -n WorkerServiceError src/',
+        cwd: h.cwd,
+        status: 'completed',
+        exitCode: 0,
+        aggregatedOutput: [
+          'export class WorkerServiceError extends Error {',
+          '  // ERROR: preserve structured code on retry',
+          '  error?: string;',
+          "  throw new WorkerServiceError('transient');",
+          '}',
+          'type ErrorRegistry = {',
+          '  WorkerServiceError: typeof WorkerServiceError;',
+          '};',
+        ].join('\n'),
+      },
+      'Located WorkerServiceError class definition in src/service.ts.',
+    );
+
+    const longSourceMatches = Array.from(
+      { length: 220 },
+      (_, idx) => `src/errors/mod_${idx}.ts:14:export class DomainModule${idx}Error extends WorkerServiceError {}`,
+    ).join('\n');
+    assert.ok(longSourceMatches.length > 12000);
+    emitCodexCommandTurn(
+      'turn-codex-long-src-search',
+      'List all *Error subclasses',
+      {
+        id: 'cmd-src-2',
+        command: 'rg -n "extends WorkerServiceError" src/',
+        cwd: h.cwd,
+        status: 'completed',
+        exitCode: 0,
+        aggregatedOutput: longSourceMatches,
+      },
+      'Found 220 subclasses.',
+    );
+
+    emitCodexCommandTurn(
+      'turn-codex-ordinary-ok',
+      'Run sanity check',
+      {
+        id: 'cmd-ok-1',
+        command: 'npm run check:quick',
+        cwd: h.cwd,
+        status: 'completed',
+        exitCode: 0,
+        aggregatedOutput: 'Quick check passed (0 issues).\n',
+      },
+      'Sanity check passed.',
+    );
+
+    const histLogPath = join(h.cwd, 'prev-build.log');
+    writeFileSync(
+      histLogPath,
+      [
+        '[1/4] compiling worker.ts ... ok',
+        'ERROR: HistoricalBuildFailure_882 in previous run',
+        'Process exited with code 2',
+        '(exit 2)',
+      ].join('\n') + '\n',
+      'utf8',
+    );
+    const { stdout: catStdout } = await execFileAsync('cat', [histLogPath], { encoding: 'utf8' });
+    emitCodexCommandTurn(
+      'turn-codex-cat-hist-err',
+      'Inspect saved build log',
+      {
+        id: 'cmd-cat-hist-1',
+        command: 'cat prev-build.log',
+        cwd: h.cwd,
+        status: 'completed',
+        exitCode: 0,
+        aggregatedOutput: catStdout,
+      },
+      'Inspected previous build log; historical run exited 2 due to HistoricalBuildFailure_882.',
+    );
+
+    h.store.appendEvent('worker-codex', 'turn-status-only-cat-hist', 'turn.started', {
+      text: 'Inspect saved log without numeric exitCode',
+      userOrigin: 'person',
+    });
+    h.store.appendEvent('worker-codex', 'turn-status-only-cat-hist', 'tool.start', {
+      id: 'cmd-cat-hist-2',
+      title: 'cat prev-build.log',
+      kind: 'execute',
+      status: 'in_progress',
+      input: { command: 'cat prev-build.log', path: 'prev-build.log' },
+    });
+    h.store.appendEvent('worker-codex', 'turn-status-only-cat-hist', 'tool.end', {
+      id: 'cmd-cat-hist-2',
+      status: 'completed',
+      output: catStdout,
+    });
+    h.store.appendEvent('worker-codex', 'turn-status-only-cat-hist', 'message.delta', { text: 'Read historical log cleanly.' });
+    h.store.appendEvent('worker-codex', 'turn-status-only-cat-hist', 'turn.done', { stopReason: 'end_turn' });
+
+    emitCodexCommandTurn(
+      'turn-codex-real-fail',
+      'Run service integration test',
+      {
+        id: 'cmd-fail-1',
+        command: 'npm run test:service',
+        cwd: h.cwd,
+        status: 'failed',
+        exitCode: 2,
+        aggregatedOutput: 'Running service suite...\nWorkerServiceError: upstream socket closed_881',
+      },
+      'Service test failed with WorkerServiceError.',
+    );
+
+    h.store.saveHubSetting(WORKER_SESSION_RETRIEVAL_SETTING_KEY, { enabled: true });
+
+    const timeline = await h.runMainCli('goal-codex-main', ['session', 'timeline', 'codex-worker', '--limit', '10', '--execute']);
+    assert.equal(timeline.receipt.coverage_state, 'partial');
+    assert.equal(timeline.receipt.status, 'completed');
+
+    const byTurn = new Map((timeline.context.timeline ?? []).map((item) => [item.turn_id, item]));
+    for (const okTurn of [
+      'turn-codex-src-search',
+      'turn-codex-long-src-search',
+      'turn-codex-ordinary-ok',
+      'turn-codex-cat-hist-err',
+      'turn-status-only-cat-hist',
+    ]) {
+      assert.equal(byTurn.get(okTurn)?.status, 'completed');
+      assert.equal(byTurn.get(okTurn)?.has_error, false);
+      assert.equal(byTurn.get(okTurn)?.event_kind, 'tool_call');
+    }
+
+    assert.equal(byTurn.get('turn-codex-real-fail')?.status, 'error');
+    assert.equal(byTurn.get('turn-codex-real-fail')?.has_error, true);
+    assert.equal(byTurn.get('turn-codex-real-fail')?.event_kind, 'tool_error');
+
+    const catHistSlice = await h.runMainCli('goal-codex-main', [
+      'session',
+      'read-slice',
+      'codex-worker',
+      '--event-ref',
+      'turn-codex-cat-hist-err:tool:cmd-cat-hist-1',
+      '--execute',
+    ]);
+    const catToolEntry = catHistSlice.context.slice?.entries.find((e) => e.text.includes('HistoricalBuildFailure_882'));
+    assert.ok(catToolEntry);
+    assert.equal(catToolEntry.event_kind, 'tool_call');
+    assert.match(catToolEntry.text, /exit=0\]/);
+
+    const statusOnlyCatSlice = await h.runMainCli('goal-codex-main', [
+      'session',
+      'read-slice',
+      'codex-worker',
+      '--event-ref',
+      'turn-status-only-cat-hist:tool:cmd-cat-hist-2',
+      '--execute',
+    ]);
+    const statusOnlyEntry = statusOnlyCatSlice.context.slice?.entries.find((e) => e.text.includes('HistoricalBuildFailure_882'));
+    assert.ok(statusOnlyEntry);
+    assert.equal(statusOnlyEntry.event_kind, 'tool_call');
+    assert.match(statusOnlyEntry.text, /exit=0\]/);
+
+    const failSlice = await h.runMainCli('goal-codex-main', [
+      'session',
+      'read-slice',
+      'codex-worker',
+      '--event-ref',
+      'turn-codex-real-fail:tool:cmd-fail-1',
+      '--execute',
+    ]);
+    const failToolEntry = failSlice.context.slice?.entries.find((e) => e.event_kind === 'tool_error');
+    assert.ok(failToolEntry);
+    assert.match(failToolEntry.text, /exit=2\]/);
+
+    const histHits = await h.runMainCli('goal-codex-main', ['session', 'search', 'codex-worker', '--query', 'HistoricalBuildFailure_882', '--execute']);
+    assert.equal(histHits.receipt.status, 'completed');
+    assert.ok((histHits.context.hits ?? []).some((item) => item.turn_id === 'turn-codex-cat-hist-err' && item.event_kind === 'tool_call'));
+
+    const textHits = await h.runMainCli('goal-codex-main', ['session', 'search', 'codex-worker', '--query', 'WorkerServiceError', '--execute']);
+    const hitByTurn = new Map((textHits.context.hits ?? []).map((item) => [item.turn_id, item]));
+    assert.equal(hitByTurn.get('turn-codex-src-search')?.event_kind, 'tool_call');
+    assert.equal(hitByTurn.get('turn-codex-real-fail')?.event_kind, 'tool_error');
+
+    const exit2Only = await h.runMainCli('goal-codex-main', ['session', 'search', 'codex-worker', '--exit-code', '2', '--execute']);
+    assert.deepEqual(
+      (exit2Only.context.hits ?? []).map((item) => item.turn_id),
+      ['turn-codex-real-fail'],
+    );
+  } finally {
+    await h.close();
+  }
+});
+
+test('live timeline queries during interleaved Codex tool lifecycles match cold rebuild after terminal tool.end events', async () => {
+  const h = await makeControllerHarness();
+  try {
+    h.bindGoalMain('goal-int-main', 'goal-int', 'Goal Interleaved');
+    createThreadRow(h.store, 'worker-interleaved', h.cwd, 'interleaved-worker');
+    h.registerWorkerTask({
+      taskId: 'task-int-1',
+      goalId: 'goal-int',
+      parentThreadId: 'goal-int-main',
+      workerThreadId: 'worker-interleaved',
+      title: 'interleaved-worker',
+    });
+
+    const histLogPath = join(h.cwd, 'interleaved-prev.log');
+    writeFileSync(
+      histLogPath,
+      [
+        '[1/3] checking artifacts ... ok',
+        'ERROR: InterleavedHistoricalError_901 from prior run',
+        'Process exited with code 2',
+        '(exit 2)',
+      ].join('\n') + '\n',
+      'utf8',
+    );
+    const { stdout: catStdout } = await execFileAsync('cat', [histLogPath], { encoding: 'utf8' });
+    const { stdout: echoStdout } = await execFileAsync('echo', ['ready_901'], { encoding: 'utf8' });
+
+    h.store.saveHubSetting(WORKER_SESSION_RETRIEVAL_SETTING_KEY, { enabled: true });
+
+    h.store.appendEvent('worker-interleaved', 'turn-interleaved-ok', 'turn.started', {
+      text: 'Read saved log and run echo in parallel',
+      userOrigin: 'person',
+    });
+    const catStart = mapCodexItemStart({ type: 'commandExecution', id: 'cmd-cat-1', command: 'cat interleaved-prev.log', cwd: h.cwd })!;
+    const echoStart = mapCodexItemStart({ type: 'commandExecution', id: 'cmd-echo-1', command: 'echo ready_901', cwd: h.cwd })!;
+    h.store.appendEvent('worker-interleaved', 'turn-interleaved-ok', catStart.type, catStart.data);
+    h.store.appendEvent('worker-interleaved', 'turn-interleaved-ok', 'tool.update', {
+      id: 'cmd-cat-1',
+      status: 'in_progress',
+      output: catStdout,
+    });
+    h.store.appendEvent('worker-interleaved', 'turn-interleaved-ok', echoStart.type, echoStart.data);
+
+    const liveTimeline = await h.runMainCli('goal-int-main', ['session', 'timeline', 'interleaved-worker', '--limit', '10', '--execute']);
+    assert.equal(liveTimeline.context.timeline?.[0]?.turn_id, 'turn-interleaved-ok');
+    assert.equal(liveTimeline.context.timeline?.[0]?.status, 'running');
+    assert.equal(liveTimeline.context.timeline?.[0]?.has_error, false);
+    assert.equal(liveTimeline.context.timeline?.[0]?.event_kind, 'tool_call');
+
+    const liveTextHit = await h.runMainCli('goal-int-main', ['session', 'search', 'interleaved-worker', '--query', 'InterleavedHistoricalError_901', '--execute']);
+    assert.equal(liveTextHit.context.hits?.[0]?.turn_id, 'turn-interleaved-ok');
+    assert.equal(liveTextHit.context.hits?.[0]?.event_kind, 'tool_call');
+
+    const liveExit2 = await h.runMainCli('goal-int-main', ['session', 'search', 'interleaved-worker', '--exit-code', '2', '--execute']);
+    assert.equal(liveExit2.receipt.status, 'empty');
+    assert.equal(liveExit2.receipt.result_count, 0);
+
+    const echoEnd = mapCodexItemEnd({
+      type: 'commandExecution',
+      id: 'cmd-echo-1',
+      status: 'completed',
+      exitCode: 0,
+      aggregatedOutput: echoStdout,
+    })!;
+    const catEnd = mapCodexItemEnd({
+      type: 'commandExecution',
+      id: 'cmd-cat-1',
+      status: 'completed',
+      exitCode: 0,
+      aggregatedOutput: catStdout,
+    })!;
+    h.store.appendEvent('worker-interleaved', 'turn-interleaved-ok', echoEnd.type, echoEnd.data);
+    h.store.appendEvent('worker-interleaved', 'turn-interleaved-ok', catEnd.type, catEnd.data);
+    h.store.appendEvent('worker-interleaved', 'turn-interleaved-ok', 'message.delta', {
+      text: 'Read saved build log and confirmed echo ready_901.',
+    });
+    h.store.appendEvent('worker-interleaved', 'turn-interleaved-ok', 'turn.done', { stopReason: 'end_turn' });
+
+    h.store.appendEvent('worker-interleaved', 'turn-interleaved-mixed', 'turn.started', {
+      text: 'Inspect log while running integration check',
+      userOrigin: 'person',
+    });
+    const catStart2 = mapCodexItemStart({ type: 'commandExecution', id: 'cmd-cat-2', command: 'cat interleaved-prev.log', cwd: h.cwd })!;
+    const failStart2 = mapCodexItemStart({ type: 'commandExecution', id: 'cmd-fail-2', command: 'npm test', cwd: h.cwd })!;
+    h.store.appendEvent('worker-interleaved', 'turn-interleaved-mixed', catStart2.type, catStart2.data);
+    h.store.appendEvent('worker-interleaved', 'turn-interleaved-mixed', 'tool.update', {
+      id: 'cmd-cat-2',
+      status: 'in_progress',
+      output: catStdout,
+    });
+    h.store.appendEvent('worker-interleaved', 'turn-interleaved-mixed', failStart2.type, failStart2.data);
+
+    const liveTimeline2 = await h.runMainCli('goal-int-main', ['session', 'timeline', 'interleaved-worker', '--limit', '10', '--execute']);
+    const liveByTurn2 = new Map((liveTimeline2.context.timeline ?? []).map((item) => [item.turn_id, item]));
+    assert.equal(liveByTurn2.get('turn-interleaved-ok')?.status, 'completed');
+    assert.equal(liveByTurn2.get('turn-interleaved-ok')?.has_error, false);
+    assert.equal(liveByTurn2.get('turn-interleaved-mixed')?.status, 'running');
+    assert.equal(liveByTurn2.get('turn-interleaved-mixed')?.has_error, false);
+
+    const catEnd2 = mapCodexItemEnd({
+      type: 'commandExecution',
+      id: 'cmd-cat-2',
+      status: 'completed',
+      exitCode: 0,
+      aggregatedOutput: catStdout,
+    })!;
+    const failEnd2 = mapCodexItemEnd({
+      type: 'commandExecution',
+      id: 'cmd-fail-2',
+      status: 'failed',
+      exitCode: 2,
+      aggregatedOutput: 'AssertionError: InterleavedRealFailure_902',
+    })!;
+    h.store.appendEvent('worker-interleaved', 'turn-interleaved-mixed', catEnd2.type, catEnd2.data);
+    h.store.appendEvent('worker-interleaved', 'turn-interleaved-mixed', failEnd2.type, failEnd2.data);
+    h.store.appendEvent('worker-interleaved', 'turn-interleaved-mixed', 'message.delta', {
+      text: 'Integration check failed with InterleavedRealFailure_902.',
+    });
+    h.store.appendEvent('worker-interleaved', 'turn-interleaved-mixed', 'turn.done', { stopReason: 'end_turn' });
+
+    const captureSnapshot = async () => {
+      const timeline = await h.runMainCli('goal-int-main', ['session', 'timeline', 'interleaved-worker', '--limit', '10', '--execute']);
+      const exit2 = await h.runMainCli('goal-int-main', ['session', 'search', 'interleaved-worker', '--exit-code', '2', '--execute']);
+      const histText = await h.runMainCli('goal-int-main', ['session', 'search', 'interleaved-worker', '--query', 'InterleavedHistoricalError_901', '--execute']);
+      const catSlice = await h.runMainCli('goal-int-main', [
+        'session',
+        'read-slice',
+        'interleaved-worker',
+        '--event-ref',
+        'turn-interleaved-ok:tool:cmd-cat-1',
+        '--execute',
+      ]);
+      const failSlice = await h.runMainCli('goal-int-main', [
+        'session',
+        'read-slice',
+        'interleaved-worker',
+        '--event-ref',
+        'turn-interleaved-mixed:tool:cmd-fail-2',
+        '--execute',
+      ]);
+      const dbRows = h.store.db
+        .prepare(
+          `SELECT turn_id, has_error, max_exit_code, tool_names, assistant_conclusion, error_signature
+           FROM worker_session_retrieval_turns
+           WHERE thread_id = ?
+           ORDER BY turn_index ASC`,
+        )
+        .all('worker-interleaved');
+      return {
+        timeline: timeline.context.timeline,
+        exit2: exit2.context.hits,
+        histText: histText.context.hits,
+        catSlice: catSlice.context.slice,
+        failSlice: failSlice.context.slice,
+        dbRows,
+      };
+    };
+
+    const incremental = await captureSnapshot();
+    const incByTurn = new Map((incremental.timeline ?? []).map((item) => [item.turn_id, item]));
+    assert.equal(incByTurn.get('turn-interleaved-ok')?.status, 'completed');
+    assert.equal(incByTurn.get('turn-interleaved-ok')?.has_error, false);
+    assert.equal(incByTurn.get('turn-interleaved-ok')?.event_kind, 'tool_call');
+    assert.equal(incByTurn.get('turn-interleaved-mixed')?.status, 'error');
+    assert.equal(incByTurn.get('turn-interleaved-mixed')?.has_error, true);
+    assert.equal(incByTurn.get('turn-interleaved-mixed')?.event_kind, 'tool_error');
+
+    assert.deepEqual(
+      (incremental.exit2 ?? []).map((item) => item.turn_id),
+      ['turn-interleaved-mixed'],
+    );
+    assert.ok((incremental.histText ?? []).some((item) => item.turn_id === 'turn-interleaved-ok' && item.event_kind === 'tool_call'));
+
+    const incCatEntry = incremental.catSlice?.entries.find((e) => e.text.includes('InterleavedHistoricalError_901'));
+    assert.ok(incCatEntry);
+    assert.equal(incCatEntry.event_kind, 'tool_call');
+    assert.match(incCatEntry.text, /exit=0\]/);
+
+    const incFailEntry = incremental.failSlice?.entries.find((e) => e.event_kind === 'tool_error');
+    assert.ok(incFailEntry);
+    assert.match(incFailEntry.text, /exit=2\]/);
+
+    h.store.db.exec(`
+      DELETE FROM worker_session_retrieval_grams;
+      DELETE FROM worker_session_retrieval_turns;
+      DELETE FROM worker_session_retrieval_watermarks;
+    `);
+
+    const coldRebuild = await captureSnapshot();
+    assert.deepEqual(incremental.dbRows, coldRebuild.dbRows);
+    assert.deepEqual(incremental.timeline, coldRebuild.timeline);
+    assert.deepEqual(incremental.exit2, coldRebuild.exit2);
+    assert.deepEqual(incremental.catSlice, coldRebuild.catSlice);
+    assert.deepEqual(incremental.failSlice, coldRebuild.failSlice);
+  } finally {
+    await h.close();
+  }
+});
