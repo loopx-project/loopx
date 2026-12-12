@@ -500,6 +500,7 @@ def _uncommitted_replan_resumable_turn(
             or payload.get("budget_exhausted") is True
             or payload.get("pending_turn_retired_reason")
             or payload.get("frozen_postcondition_paused")
+            or payload.get("frozen_predispatch_paused")
             or not isinstance(payload.get("turn_execution"), dict)):
         return None
     turn_exec = payload["turn_execution"]
