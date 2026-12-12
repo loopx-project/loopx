@@ -416,10 +416,12 @@ def resolve_turn_execution_wiring(
         automation_id=args.automation_id,
         manual_reason=args.manual_interval_bypass_reason,
         on_admitted=on_managed_start_admitted,
-        **(managed_start_requests(args, settlement_identity) if uses_effect_bound_start_identity(
-            args.host,
-            getattr(args, "host_adapter_request_schema", None),
-            getattr(args, "validation_command_json", None),
+        **(managed_start_requests(args, settlement_identity) if (
+            getattr(args, "_agent_choice", None) or getattr(args, "_bound_selection", None)
+            or uses_effect_bound_start_identity(
+                args.host, getattr(args, "host_adapter_request_schema", None),
+                getattr(args, "validation_command_json", None),
+            )
         ) else {}),
     )
 

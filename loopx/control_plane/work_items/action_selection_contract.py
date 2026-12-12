@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import shlex
 from collections.abc import Mapping
 from typing import Any, NamedTuple
@@ -20,6 +21,21 @@ def render_cli_command_prefix(
         argv.extend(("--runtime-root", str(runtime_root)))
     # Parsed command templates retain their shell-neutral shlex grammar.
     return render_host_cli_command(argv) if host_shell else shlex.join(argv)
+
+
+def parse_todo_choice(raw: str) -> dict[str, str]:
+    """Decode one proposed identity. Only a subsequent Quota read admits the work."""
+    def single_field(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        # Reject duplicate keys before the decoder can silently select the last one.
+        if len(pairs) != 1:
+            raise ValueError("Expected exactly one Todo choice")
+        return dict(pairs)
+
+    answer = json.loads(raw, object_pairs_hook=single_field)
+    todo_id = answer.get("todo_id") if isinstance(answer, dict) else None
+    if not isinstance(todo_id, str) or not todo_id or normalize_todo_id(todo_id) != todo_id:
+        raise ValueError("Expected one typed Todo choice from the agent")
+    return {"todo_id": todo_id}
 
 
 def action_portfolio_requires_explicit_selection(
