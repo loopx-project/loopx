@@ -1202,7 +1202,9 @@ original checkout and recheck the same Session. No branch is reset or deleted.
 With continuation enabled, `GET ?agent_id=worker` includes the most recent
 `continuation` observation. `checked_at_ms` timestamps the check. A scheduled
 wait can include `next_eligible_at_ms`. The observation is local to the serving
-process and may return to `checking` on restart. Reapplying the same setting
+process and may return to `checking` on restart. A `retained_wait` denotes an
+unchanged attempt that returned wait without writing task state. It does not
+mark the task done or authorize replay. Reapplying the same setting
 with the original reply routes requests a fresh check without replaying work.
 
 交接前可在原生接口使用 `prepare_continuation` 预检接手会话。需要隔离写入且获得工作区

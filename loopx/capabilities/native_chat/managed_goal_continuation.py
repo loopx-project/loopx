@@ -218,6 +218,7 @@ def _resolve_managed_advancement_operation_id(
     *,
     quota_decision: Mapping[str, Any] | None = None,
     decision_builder: Callable[[str], Mapping[str, Any] | None] | None = None,
+    on_wait: Callable[[], None] | None = None,
     max_turns: int = DEFAULT_BOUNDED_PROGRESS_MAX_TURNS,
 ) -> str | None:
     """Delegate bounded validated_progress continuation to control_plane.turn_driver.loop_controller."""
@@ -225,13 +226,14 @@ def _resolve_managed_advancement_operation_id(
         store, actor, base=advancement_turn_id(todo), todo_ids={str(todo.get("todo_id") or "")},
         decision_for=lambda _, turn: quota_decision if quota_decision is not None else (
             decision_builder(turn) if decision_builder is not None else None
-        ), max_turns=max_turns,
+        ), max_turns=max_turns, on_wait=on_wait,
     )
 
 
 def _next_advancement(
     store: Any, actor: dict[str, Any], *, base: str, todo_ids: set[str],
     decision_for: Callable[[str, str], Mapping[str, Any] | None],
+    on_wait: Callable[[], None] | None = None,
     max_turns: int = DEFAULT_BOUNDED_PROGRESS_MAX_TURNS,
 ) -> str | None:
     """One bounded attempt chain per revision. A suggestion is never an execution receipt."""
@@ -276,6 +278,16 @@ def _next_advancement(
             quota_decision=decision,
             allow_host_execution_preparation=True,
         ) is None:
+            # A retained wait is distinct from an empty queue. Only surface a
+            # matching receipt. This observation never decides whether to run.
+            last = executions[-1]
+            latest_receipt, effects = last.get("receipt"), last.get("effects")
+            origin = latest_receipt.get("lineage") if isinstance(latest_receipt, Mapping) else None
+            if (on_wait and last.get("status") == "stopped" and last.get("result_kind") == "wait"
+                    and isinstance(effects, Mapping) and effects.get("state_written") is False
+                    and isinstance(origin, Mapping) and origin.get("goal_id") == actor.get("goal_id")
+                    and origin.get("agent_id") == actor.get("agent_id")):
+                on_wait()
             return None
     return candidate_operation
 
@@ -430,6 +442,9 @@ def advance_idle_session(service: Any, monitor: Any, actor: dict[str, Any]) -> d
         )
     ]
 
+    def retained_wait() -> None:
+        record_check(service.controller, session, "retained_wait")
+
     def decision_for(todo_id: str, turn_id: str) -> Mapping[str, Any] | None:
         return _bound_continuation_decision(
             service.controller, actor=actor, session=session_row,
@@ -443,7 +458,7 @@ def advance_idle_session(service: Any, monitor: Any, actor: dict[str, Any]) -> d
             row for row in rows
             if _resolve_managed_advancement_operation_id(
                 service.store, actor, row,
-                decision_builder=lambda turn_id, tid=row["todo_id"]: decision_for(tid, turn_id),
+                on_wait=retained_wait, decision_builder=lambda turn_id, tid=row["todo_id"]: decision_for(tid, turn_id),
             ) is not None
         ]
         if len(rows) > 1:
@@ -451,7 +466,7 @@ def advance_idle_session(service: Any, monitor: Any, actor: dict[str, Any]) -> d
             base = "advancement.choice." + hashlib.sha256("|".join(sorted(revisions.values())).encode()).hexdigest()[:40]
             operation = _next_advancement(
                 service.store, actor, base=base, todo_ids={row["todo_id"] for row in rows},
-                decision_for=decision_for,
+                decision_for=decision_for, on_wait=retained_wait,
             )
             if operation is None:
                 return None
@@ -470,7 +485,7 @@ def advance_idle_session(service: Any, monitor: Any, actor: dict[str, Any]) -> d
     for todo in rows:
         operation = _resolve_managed_advancement_operation_id(
             service.store, actor, todo,
-            decision_builder=lambda turn_id, tid=todo["todo_id"]: decision_for(tid, turn_id),
+            on_wait=retained_wait, decision_builder=lambda turn_id, tid=todo["todo_id"]: decision_for(tid, turn_id),
         )
         if operation is None:
             continue

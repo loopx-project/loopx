@@ -100,3 +100,29 @@ def test_minimum_interval_defers_even_authorized_repair(monkeypatch):
     status = continuation.continuation_status(controller, actor)
     assert status["state"] == "scheduled" and status["next_eligible_at_ms"] == 4070908800000
     assert not status["independent_worktree"]
+
+def test_wait_receipt_is_distinct_from_an_empty_queue_and_never_requests_replay(monkeypatch):
+    from unittest.mock import Mock
+
+    service, monitor = Mock(), Mock()
+    service.controller._managed_continuation_checks = {}
+    service.controller.registry_path = None
+    service.store.load_session.return_value = {"continue_goal": True}
+    actor = {"schema_version": "loopx_managed_session_actor_v0", "agent_id": "worker",
+             "goal_id": "example", "session_id": "original"}
+    task = {"todo_id": "todo_a", "claimed_by": "worker", "task_class": "advancement_task", "status": "open"}
+    monitor.todos.return_value = [task, {**task, "todo_id": "todo_b"}]
+    guard = {"should_run": True, "effective_action": "normal_run", "selected_todo": task,
+             "action_portfolio": {"selection_policy": {"requires_explicit_turn_binding": True}}}
+    monkeypatch.setattr(continuation, "_should_run_guard", lambda *_a, **_kw: guard)
+    prior = {"status": "stopped", "result_kind": "wait", "effects": {"state_written": False},
+             "receipt": {"lineage": {"goal_id": "example", "agent_id": "worker", "todo_id": "todo_b"}}}
+    service.store.turn_for_client.side_effect = lambda _, token: (
+        {"status": "completed", "response": {"native_loopx": prior}}
+        if token.startswith("managed.advancement.choice.") and not token.endswith(".progress.1") else None)
+    assert continuation.advance_idle_session(service, monitor, actor) is None
+    assert continuation.continuation_status(service.controller, actor)["state"] == "retained_wait"
+    prior["receipt"]["lineage"]["agent_id"] = "other"
+    assert continuation.advance_idle_session(service, monitor, actor) is None
+    assert continuation.continuation_status(service.controller, actor)["state"] != "retained_wait"
+    service.submit.assert_not_called()
