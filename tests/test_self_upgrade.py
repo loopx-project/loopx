@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import plistlib
+import subprocess
 from unittest import mock
 
 import pytest
@@ -597,12 +598,14 @@ def test_upgrade_reports_unbuilt_selected_workbench_and_recovers(monkeypatch, tm
 
 
 @pytest.mark.parametrize("pending_prompt", [True, False])
-def test_workbench_sync_error_preserves_other_recovery_and_redacts_details(pending_prompt):
+@pytest.mark.parametrize("app_ready", [True, False])
+def test_workbench_sync_error_preserves_other_recovery_and_redacts_details(pending_prompt, app_ready):
     pending = {"kind": "apply_host_prompt_updates", "requires_explicit_approval": True}
     with mock.patch("loopx.cli_commands.support_control_upgrade._sync_workbench_for_upgrade",
                     side_effect=OSError("private fixture detail")), mock.patch(
         "loopx.cli_commands.support_control_upgrade._upgrade_desktop",
-        return_value={"ok": True, "status": "ready", "readback": {"app_version": "2.0.0"}},
+        return_value={"ok": app_ready, "status": "ready" if app_ready else "failed",
+                      "readback": {"app_version": "2.0.0"}},
     ):
         result = finish_upgrade({
             "ok": True, "execute_requested": True, "upgrade_complete": not pending_prompt,
@@ -713,9 +716,15 @@ def test_upgrade_syncs_workbench_using_pinned_sha_and_respects_bundled_and_local
         return b"#!/usr/bin/env bash\nexit 0\n"
 
     def fake_run(cmd, **kwargs):
+        if cmd[0] == "git":
+            return subprocess.CompletedProcess(cmd, 0, revision, "")
         seen["cmd"] = cmd
         seen["env_ref"] = kwargs["env"]["LOOPX_WORKBENCH_REF"]
-        _make_built_workbench(tmp_path / "wb-home/apps/workbench")
+        assert kwargs["env"]["LOOPX_WORKBENCH_RELEASE_BUILD"] == "1"
+        workbench = tmp_path / "wb-home/apps/workbench"
+        _make_built_workbench(workbench)
+        (tmp_path / "wb-home/.git").mkdir()
+        (workbench / "node_modules/.loopx-web-inputs.json").write_text("[]")
         return upgrade_mod.subprocess.CompletedProcess(cmd, 0, "", "")
 
     monkeypatch.setattr(upgrade_mod, "read_update_bytes", fake_read_update_bytes)
@@ -734,3 +743,70 @@ def test_upgrade_syncs_workbench_using_pinned_sha_and_respects_bundled_and_local
     monkeypatch.setenv("LOOPX_WORKBENCH_DIR", str(explicit_dir))
     res_explicit = upgrade_mod._sync_workbench_for_upgrade(payload, timeout_seconds=30)
     assert res_explicit["ok"] is True and res_explicit["status"] == "explicit_ready"
+
+
+def test_a_failed_standalone_build_cannot_become_current_by_advancing_git(tmp_path, monkeypatch):
+    from loopx.cli_commands import support_control_upgrade as upgrade
+
+    home = tmp_path / "checkout"
+    app_dir = home / "apps/workbench"
+    _make_built_workbench(app_dir)
+    monkeypatch.delenv("LOOPX_WORKBENCH_DIR", raising=False)
+    monkeypatch.setenv("LOOPX_WORKBENCH_HOME", str(home))
+    monkeypatch.setenv("LOOPX_RELEASES_DIR", str(tmp_path / "releases"))
+    monkeypatch.setattr(upgrade.shutil, "which", lambda tool: tool)
+    (home / ".gitignore").write_text("node_modules/\ndist/\n")
+    shared = home / "shared.ts"
+    shared.write_text("old")
+    web = app_dir / "packages/web/dist/index.html"
+    web.write_text("old web")
+
+    def git(*args):
+        return subprocess.check_output(["git", "-C", str(home), *args], text=True).strip()
+
+    git("init", "-q")
+    git("config", "user.name", "Build Test")
+    git("config", "user.email", "test@example.invalid")
+    git("config", "commit.gpgSign", "false")
+    git("add", "--", ".gitignore", "shared.ts", "apps/workbench/packages/daemon/package.json")
+    git("commit", "-qm", "original")
+    old = git("rev-parse", "HEAD")
+    shared.write_text("new")
+    git("commit", "-qam", "next")
+    revision = git("rev-parse", "HEAD")
+    git("checkout", "--detach", "-q", old)
+    attempts = []
+    def installer(url, **kwargs):
+        attempts.append(url)
+        script = """set -eu
+cd "$LOOPX_WORKBENCH_HOME"
+git checkout --detach -q "$LOOPX_WORKBENCH_REF"
+echo "$LOOPX_WORKBENCH_REF" > .git/loopx-workbench-installed-revision
+"""
+        if len(attempts) == 1:
+            return (script + "exit 1\n").encode()
+        return (script + """cd apps/workbench
+echo '["shared.ts"]' > node_modules/.loopx-web-inputs.json
+echo module > node_modules/runtime.js
+echo web > packages/web/dist/index.html
+echo daemon > packages/daemon/dist/index.js
+""").encode()
+    monkeypatch.setattr(upgrade, "read_update_bytes", installer)
+    payload = {"execution": {"installed_runtime_identity": {"source_revision": revision}}}
+
+    def sync():
+        return upgrade._sync_workbench_for_upgrade(payload, timeout_seconds=15)
+
+    assert not sync()["ok"]
+    assert git("rev-parse", "HEAD") == revision and web.read_text() == "old web"
+    assert sync()["status"] == "updated"
+    assert web.read_text().strip() == "web"
+    assert sync()["status"] == "current" and len(attempts) == 2
+    for output in (web, app_dir / "node_modules/runtime.js", app_dir / "packages/daemon/dist/index.js"):
+        output.write_text("stale")
+        assert sync()["status"] == "updated"
+        assert sync()["status"] == "current"
+    assert len(attempts) == 5
+    shared.write_text("local edits")
+    assert sync()["status"] == "preserved_local_edits"
+    assert len(attempts) == 5 and shared.read_text() == "local edits"

@@ -24,7 +24,8 @@ from http.client import HTTPException
 
 from ..desktop_installation import desktop_installation_status
 from ..self_update import UpdateAction, build_update_plan, collect_doctor
-from .update_artifact import read_update_bytes
+from .update_artifact import atomic_json, read_update_bytes
+from .workbench_build import RECEIPT, standalone_evidence, standalone_matches
 
 APP_IDENTIFIER = "io.loopx.control-plane"
 
@@ -324,6 +325,13 @@ def _workbench_ready(app_dir: Path) -> bool:
     )
 
 
+def _checkout_revision(home: Path) -> str:
+    return subprocess.run(
+        ["git", "-C", str(home), "rev-parse", "HEAD"], check=True,
+        capture_output=True, text=True, encoding="utf-8", timeout=15,
+    ).stdout.strip()
+
+
 def _workbench_home() -> Path:
     configured = os.environ.get("LOOPX_WORKBENCH_HOME", "").strip()
     if configured:
@@ -385,22 +393,20 @@ def _sync_workbench_for_upgrade(
     home = _workbench_home()
     app_dir = home / "apps/workbench"
     if app_dir.is_dir() and (home / ".git").exists():
-        head = subprocess.run(
-            ["git", "-C", str(home), "rev-parse", "HEAD"],
-            capture_output=True, text=True, encoding="utf-8", timeout=15,
-        )
         dirty = subprocess.run(
             ["git", "-C", str(home), "status", "--porcelain"],
             capture_output=True, text=True, encoding="utf-8", timeout=15,
         )
-        if dirty.returncode == 0 and dirty.stdout.strip():
+        dirty.check_returncode()
+        if dirty.stdout.strip():
             return {
                 "ok": _workbench_ready(app_dir),
                 "status": "preserved_local_edits",
                 "workbench_dir": str(app_dir),
                 "changes_applied": False,
             }
-        if head.returncode == 0 and head.stdout.strip() == revision and _workbench_ready(app_dir):
+        if (_checkout_revision(home) == revision and _workbench_ready(app_dir)
+                and standalone_matches(app_dir, revision)):
             return {
                 "ok": True,
                 "status": "current",
@@ -428,13 +434,15 @@ def _sync_workbench_for_upgrade(
             "LOOPX_WORKBENCH_HOME": str(home),
             "LOOPX_WORKBENCH_REPO": f"https://github.com/{repo}.git",
             "LOOPX_WORKBENCH_REF": revision,
+            "LOOPX_WORKBENCH_RELEASE_BUILD": "1",
         }
         result = subprocess.run(
             ["bash", str(installer_path), "--no-service"],
             env=env, capture_output=True, text=True, encoding="utf-8",
             timeout=timeout_seconds,
         )
-    if result.returncode != 0 or not _workbench_ready(app_dir):
+    if (result.returncode != 0 or not _workbench_ready(app_dir)
+            or not (home / ".git").is_dir() or _checkout_revision(home) != revision):
         return {
             "ok": False,
             "status": "failed",
@@ -443,6 +451,12 @@ def _sync_workbench_for_upgrade(
             "changes_applied": False,
             "returncode": result.returncode,
         }
+    # The installer records the checkout revision before npm runs to protect
+    # local commits. Only a completed build can supply a reusable receipt.
+    evidence = standalone_evidence(app_dir, revision)
+    if _checkout_revision(home) != revision:
+        raise ValueError("Workbench checkout changed during build verification")
+    atomic_json(home / ".git" / RECEIPT, evidence)
     return {
         "ok": True,
         "status": "updated",
@@ -522,6 +536,10 @@ def finish_upgrade(
     workbench_ready = workbench.get("ok") is True
     payload["upgrade_complete"] = previous_complete and workbench_ready and desktop["ok"] is True
     payload["ok"] = bool(payload.get("ok") and payload["upgrade_complete"])
+    if not previous_complete and payload.get("next_action"):
+        # A pending host prompt or runtime decision still owns recovery even
+        # when both downstream surfaces fail. Keep their individual readbacks.
+        return payload
     if not desktop["ok"]:
         payload["recommended_action"] = (
             "CLI installation completed. App upgrade is incomplete. Inspect Recovery & updates, then retry `loopx upgrade`."
