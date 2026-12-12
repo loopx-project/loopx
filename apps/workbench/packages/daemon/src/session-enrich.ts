@@ -17,6 +17,8 @@ export interface SessionLoopx {
   source: string;
   /** Every Goal the text named, oldest first, when more than one. */
   goals?: string[];
+  /** Registered named Goal agent id when established by Core bindings or host bridge state. */
+  agentId?: string;
 }
 
 const LOOPX_CLEARED = Symbol('sessionLoopxCleared');
@@ -77,7 +79,7 @@ export async function isManagedManagerWorkspace(cwd: string): Promise<boolean> {
 /** The things this needs from the LoopX adapter, so the scan never depends on how it asks the core. */
 export interface LoopxLookup {
   /** The core's bindings by host session id. Throws when the core cannot be asked. */
-  bindings(): Promise<Map<string, { goalId: string; goalTitle: string | null; hostSurface: string }>>;
+  bindings(): Promise<Map<string, { goalId: string; goalTitle: string | null; hostSurface: string; agentId?: string | null }>>;
   /** Upstream host session ids already owned by Core managed_runtime sessions (never auto-imported). */
   managedUpstreamIds?(): Promise<ReadonlySet<string>> | ReadonlySet<string>;
   /** The Goal's name, `'missing'` when the core has no such Goal, null when it could not be asked. */
@@ -87,7 +89,7 @@ export interface LoopxLookup {
 interface Read {
   updatedAt: string | null;
   origin: 'app' | 'cli' | null;
-  clue: { goalId: string; kind: 'bootstrap' | 'activation'; all: string[] } | null;
+  clue: { goalId: string; kind: 'bootstrap' | 'activation'; all: string[]; agentId?: string } | null;
   coreSessionIds: string[];
   cleared: boolean;
   managerWorkspace: boolean;
@@ -137,7 +139,7 @@ export class SessionEnricher {
       // never tag them for Workbench auto-import (would create a dual writer).
       const lookupIds = [session.sessionId, ...(read?.coreSessionIds ?? [])];
       if (lookupIds.some((id) => managedUpstream.has(id))) continue;
-      let bound: { goalId: string; goalTitle: string | null; hostSurface: string } | undefined;
+      let bound: { goalId: string; goalTitle: string | null; hostSurface: string; agentId?: string | null } | undefined;
       for (const id of lookupIds) {
         bound = core?.get(id);
         if (bound) break;
@@ -156,6 +158,9 @@ export class SessionEnricher {
         continue;
       }
       const missing = found === 'missing';
+      const namedAgentId = (typeof bound?.agentId === 'string' && bound.agentId.trim())
+        ? bound.agentId.trim()
+        : (typeof clue?.agentId === 'string' && clue.agentId.trim() ? clue.agentId.trim() : undefined);
       session.loopx = {
         goalId,
         goalTitle: (found && found !== 'missing' ? found.title : bound?.goalTitle) || goalId,
@@ -163,6 +168,7 @@ export class SessionEnricher {
         basis: bound ? 'core' : 'content',
         source: bound ? bound.hostSurface : clue!.kind,
         ...(!bound && clue!.all.length > 1 ? { goals: clue!.all } : {}),
+        ...(namedAgentId ? { agentId: namedAgentId } : {}),
       };
       if (typeof session.title === 'string') {
         session.title = sanitizeSessionTitle(session.title, {
@@ -186,7 +192,12 @@ export class SessionEnricher {
         : [];
       const locationOrigin = location?.origin ?? null;
       const bridgeHint = location?.loopxGoalHint && !managerWorkspace
-        ? { goalId: location.loopxGoalHint.goalId, kind: location.loopxGoalHint.kind, all: [location.loopxGoalHint.goalId] }
+        ? {
+            goalId: location.loopxGoalHint.goalId,
+            kind: location.loopxGoalHint.kind,
+            all: [location.loopxGoalHint.goalId],
+            ...(location.loopxGoalHint.agentId ? { agentId: location.loopxGoalHint.agentId } : {}),
+          }
         : null;
       if (!location?.sessionPath) {
         return { ...none, origin: locationOrigin, coreSessionIds, clue: bridgeHint, cleared: managerWorkspace && !bridgeHint };

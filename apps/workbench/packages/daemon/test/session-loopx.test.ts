@@ -776,10 +776,10 @@ test('Pi sessions match Core path-digested bindings and .loopx/pi bridge state t
     schemaVersion: 'loopx_pi_goal_bridge_v0',
     directory: goalRoot,
     goalId: 'g-text',
-    agentId: 'pi',
+    agentId: 'bench-seat-bridge',
     autoResume: false,
     terminal: false,
-    pauseReason: 'user_prompt',
+    pauseReason: 'explicit_pause',
     sessionKey: keyBridge,
   }));
 
@@ -836,14 +836,24 @@ test('Pi sessions match Core path-digested bindings and .loopx/pi bridge state t
   assert.equal(coreRow.loopx?.basis, 'core');
   assert.equal(coreRow.loopx?.source, 'pi');
   assert.equal(coreRow.loopx?.goalId, 'g-core');
+  assert.equal(coreRow.loopx?.agentId, 'edgebench-analysis-20261004');
 
   const bridgeRow = local.find(uuidBridge)!;
   assert.equal(bridgeRow.loopx?.basis, 'content');
   assert.equal(bridgeRow.loopx?.goalId, 'g-text');
+  assert.equal(bridgeRow.loopx?.agentId, 'bench-seat-bridge');
 
-  // Existing Workbench Pi thread now receives LoopxBinding -> moves from "对话" into "Loop".
+  // Existing Workbench Pi thread preserves its named managedAgentId instead of collapsing to generic "pi".
   const bound = service.binding('thread-bench-pi');
   assert.equal(bound?.goalId, 'g-core');
   assert.equal(bound?.goalAgentId, 'pi');
+  assert.equal(bound?.managedAgentId, 'edgebench-analysis-20261004');
   assert.ok(announced.includes('thread-bench-pi'));
+
+  const importedBridgeThread = threads.get(`pi/${uuidBridge}`);
+  assert.ok(importedBridgeThread);
+  const bridgeBound = service.binding(importedBridgeThread.id);
+  assert.equal(bridgeBound?.goalId, 'g-text');
+  assert.equal(bridgeBound?.goalAgentId, 'pi');
+  assert.equal(bridgeBound?.managedAgentId, 'bench-seat-bridge');
 });
