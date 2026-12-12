@@ -4307,12 +4307,23 @@ export class ThreadManager {
         this.cancelApprovals(thread.id, turnId);
         this.emitThreadEvent(thread.id, turnId, result.stopReason === 'error' ? 'turn.error' : 'turn.done',
           result.stopReason === 'error' ? { message: result.error ?? 'agent error' } : { stopReason: result.stopReason });
+        const wasQuiet = this.quietTurns.delete(turnId);
         if (this.running.get(thread.id)?.turnId === turnId) {
-          this.running.delete(thread.id);
           this.clearModelQueue(thread.id, turnId);
+          const nextNativeTurn = this.nativeTurns.get(thread.id)?.values().next().value;
+          const unreadPatch = result.stopReason !== 'cancelled' && (result.stopReason === 'error' || !wasQuiet)
+            ? { unread: true }
+            : {};
+          if (nextNativeTurn) {
+            this.running.set(thread.id, { turnId: nextNativeTurn, cancelRequested: false, since: new Date().toISOString() });
+            this.store.updateThread(thread.id, { status: 'running', ...unreadPatch }, { touch: true });
+            this.emitThreadEvent(thread.id, null, 'thread.updated', {});
+            void this.refreshGoal(thread.id);
+            return;
+          }
+          this.running.delete(thread.id);
           this.inputs.cancel(thread.id, undefined, true);
-          this.store.updateThread(thread.id, { status: result.stopReason === 'error' ? 'error' : 'idle', ...(result.stopReason !== 'cancelled' && (result.stopReason === 'error' || !this.quietTurns.has(turnId)) ? { unread: true } : {}) }, { touch: true });
-          this.quietTurns.delete(turnId);
+          this.store.updateThread(thread.id, { status: result.stopReason === 'error' ? 'error' : 'idle', ...unreadPatch }, { touch: true });
           this.emitThreadEvent(thread.id, null, 'thread.updated', {});
           // Same end-of-turn refresh as a hub turn: a setting changed mid-turn waits for this moment.
           if (this.refreshAfterTurn.delete(thread.id)) await this.dropSession(thread.id).catch(() => undefined);
