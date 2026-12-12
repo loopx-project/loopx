@@ -66,7 +66,7 @@ async function setup(t: TestContext, host: 'agy' | 'pi' = 'agy') {
   const registryGoal = () => JSON.parse(readFileSync(registry, 'utf8')).goals[0];
   const patchGoal = (patch: object) => writeFileSync(registry, JSON.stringify({ goals: [{ ...registryGoal(), ...patch }] }));
   const facts = { state: pi ? 'unknown' : 'idle', reason: pi ? 'unsupported_host' : '', repause: false, clash: false, peerState: '', peerAfter: '', peerDrift: false, incomplete: false, read: true, late: false, changedModel: false,
-    afterReleaseRead: undefined as (() => void) | undefined, reread: false, subscription: '', denySlot: false, driftSlot: false, native: true, preflight: 'eligible', prepares: 0, failReadback: false, lostAck: false, enables: 0, opens: 0, turns: 0, instance: 'edition', actor: 'writer' };
+    enableFailure: 0, noReadback: false, afterReleaseRead: undefined as (() => void) | undefined, reread: false, subscription: '', denySlot: false, driftSlot: false, native: true, preflight: 'eligible', prepares: 0, failReadback: false, lostAck: false, enables: 0, opens: 0, turns: 0, instance: 'edition', actor: 'writer' };
   const target = { last_activity_at: new Date(Date.now() - 5_000).toISOString(), goal_id: 'book', managed_agent_id: 'writer', channel_id: 'agent.writer', session_id: receiver,
     goal_instance_id: 'edition', session_mode: 'managed_runtime', agent_id: 'codex', executor_endpoint_id: 'codex',
     agent_model_id: model, agent_reasoning_effort: effort, active_turn_id: null, status: 'ready', continue_goal: false };
@@ -110,6 +110,7 @@ async function setup(t: TestContext, host: 'agy' | 'pi' = 'agy') {
         return ok({ schema_version: 'loopx_chat_store_v1', active_turn: null, messages,
           session: { ...target, ...(facts.driftSlot ? { subscription_slot: 'foreign' } : {}), managed_agent_id: facts.actor, agent_model_id: facts.changedModel ? 'substitution' : model } });
       case '/api/chat/sessions/' + receiver + '/native-turn':
+        if (released && !body && facts.noReadback) return res.writeHead(503).end();
         if (released && !body) facts.afterReleaseRead?.();
         if (body?.prepare_continuation) {
           assert.deepEqual(body, { agent_id: 'writer', prepare_continuation: true });
@@ -120,6 +121,7 @@ async function setup(t: TestContext, host: 'agy' | 'pi' = 'agy') {
         if (body) {
           assert.deepEqual(body, { agent_id: 'writer', continue_goal: true });
           assert.equal(released, true);
+          if (facts.enableFailure) return res.writeHead(facts.enableFailure).end();
           facts.enables++;
           target.continue_goal = true;
           if (facts.lostAck) return res.writeHead(503).end();
@@ -713,4 +715,43 @@ test('a lost Pi enable acknowledgement recovers without another enable or proof 
   assert.equal(facts.opens, 1);
   assert.equal(facts.turns, 1);
   assert.equal(facts.enables, 1);
+});
+
+for (const failure of [409, 503]) {
+  test('refresh after an unsuccessful enable re-reads new Pi content on the same receiver: ' + failure, async t => {
+    const { call, selection, facts, append, service, thread, target, manager, deps } = await setup(t, 'pi');
+    const input = await selection();
+    facts.enableFailure = failure;
+    assert.ok((await call(input)).status >= 400);
+    assert.equal(service.binding(thread.id)?.handoff?.phase, 'activating');
+    assert.equal(target.continue_goal, false);
+    facts.enableFailure = 0;
+    append('Latest revision');
+    const restarted = new LoopxService(deps);
+    manager.loopx = restarted;
+    facts.noReadback = true;
+    await assert.rejects(restarted.handoffs.apply(manager, thread.id, input));
+    assert.equal(restarted.binding(thread.id)?.handoff?.phase, 'activating');
+    assert.deepEqual([facts.opens, facts.turns, facts.enables], [1, 1, 0]);
+    facts.noReadback = false;
+    const fresh = await restarted.handoffs.preview(manager, thread.id);
+    assert.notEqual(fresh.revision, input.revision);
+    await assert.rejects(restarted.handoffs.apply(manager, thread.id, input), /changed/);
+    assert.throws(() => manager.requireSourceAvailable(thread.id));
+    facts.reread = true;
+    const result = await restarted.handoffs.apply(manager, thread.id, { ...input, revision: fresh.revision! });
+    assert.equal(result.handoff.sessionId, receiver);
+    assert.equal(result.handoff.phase, 'completed');
+    assert.deepEqual([facts.opens, facts.turns, facts.enables], [1, 2, 1]);
+  });
+}
+
+test('a declined enable with unchanged Pi history reuses the same proof', async t => {
+  const { call, selection, facts } = await setup(t, 'pi');
+  const input = await selection();
+  facts.enableFailure = 409;
+  assert.ok((await call(input)).status >= 400);
+  facts.enableFailure = 0;
+  assert.equal((await call(await selection())).handoff.phase, 'completed');
+  assert.deepEqual([facts.opens, facts.turns, facts.enables], [1, 1, 1]);
 });

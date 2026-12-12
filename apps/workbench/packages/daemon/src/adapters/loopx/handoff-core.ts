@@ -282,6 +282,22 @@ export class HandoffCore {
     }
   }
 
+  /** Only a confirmed idle, disabled receiver may go back to reading on the release fence.
+   * Preview is read-only. Apply repeats this check even when the caller refreshed moments ago. */
+  async recoverActivation(checkpoint: HandoffCheckpoint): Promise<HandoffCheckpoint> {
+    requireHandoff(checkpoint.phase === 'activating' && checkpoint.sessionId && checkpoint.turnId, 'receiver');
+    const native = await this.continuation(checkpoint);
+    if (native.continue_goal === true) return checkpoint;
+    requireHandoff(native.continue_goal === false, 'receiver');
+    const released: HandoffCheckpoint = { ...checkpoint, phase: 'releasing' };
+    const view = await this.receiver(released);
+    const last = view.messages.at(-1);
+    requireHandoff(view.session.status === 'ready' && !view.session.active_turn_id && !view.active_turn
+      && last?.role === 'agent' && last.turn_id === checkpoint.turnId, 'receiver');
+    await this.confirmDetached(released);
+    return released;
+  }
+
   /** No manual model kick. Native admission honors the existing clock, lease and budget. */
   async activate(checkpoint: HandoffCheckpoint, beforeEnable: () => Promise<void>) {
     const { sessionId, source } = checkpoint;
@@ -292,7 +308,7 @@ export class HandoffCore {
       requireHandoff(checkpoint.phase === 'activating', 'receiver');
       return session; // interrupted after a successful enable
     }
-    requireHandoff(session.status === 'ready' && !session.active_turn_id && !active_turn, 'receiver');
+    requireHandoff(checkpoint.phase === 'releasing' && session.status === 'ready' && !session.active_turn_id && !active_turn, 'receiver');
     await beforeEnable();
     await this.request(`/api/chat/sessions/${sessionId}/native-turn`, { agent_id: source.agentId, continue_goal: true });
     requireHandoff((await this.continuation(checkpoint)).continue_goal, 'activation');

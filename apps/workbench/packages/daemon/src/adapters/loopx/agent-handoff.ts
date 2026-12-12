@@ -80,7 +80,8 @@ export class AgentHandoff {
 
   async preview(manager: ThreadManager, id: string) {
     try {
-      const previous = this.bindings.get(id)?.handoff;
+      let previous = this.bindings.get(id)?.handoff;
+      if (previous?.phase === 'activating') previous = await this.core.recoverActivation(previous);
       if (previous?.phase === 'completed') return { handoff: previous, cadence: await this.core.cadence(previous.source) };
       if (previous?.phase === 'activating') {
         return { handoff: previous, agentId: previous.source.agentId, goalId: previous.source.goalId,
@@ -134,6 +135,7 @@ export class AgentHandoff {
         }
         return { handoff: save({ ...ready, phase: 'completed', autoContinue }) };
       };
+      if (checkpoint?.phase === 'activating') checkpoint = await this.core.recoverActivation(checkpoint);
       if (checkpoint?.phase === 'activating') {
         requireHandoff(checkpoint.revision === revision && checkpoint.sessionId && manager.handoffIdle(id), 'changed');
         const { source } = checkpoint;
