@@ -89,18 +89,27 @@ def test_bound_turn_keeps_the_inbox_reader_after_a_lost_observation(flow, monkey
 
 def test_bounded_inbox_deferral_preserves_required_read_without_blocking_turn(flow):
     root, registry, _, create = flow
-    for _ in range(21):
+    for _ in range(20):
         create()
 
     registration = turn_start_hook(
         root, registry, "research", "worker",
         model_read=True, turn_instance_id="large-inbox-turn",
     )
+    before = dispatch_turn_start_hooks([registration])
+    assert before["results"][0]["status"] == "observed"
+    cue = before["contexts"][0]["content"]["unfinished_delegations"]["incoming_attention"]
+    assert cue["count"] == 20 and len(cue["items"]) == 4
+    create()
     dispatch = dispatch_turn_start_hooks([registration])
     result, = dispatch["results"]
     assert result["status"] == "deferred" and result["observation_count"] == 0
     required_read, = dispatch["required_reads"]
     assert required_read["ordering"] == "before_work"
+    assert "deferred" in required_read["reason"].lower()
+    assert "deferred" not in before["required_reads"][0]["reason"].lower()
+    assert required_read["command"] == before["required_reads"][0]["command"]
+    assert not dispatch.get("contexts")
     assert shlex.split(required_read["command"])[-2:] == ["--turn-instance-id", "large-inbox-turn"]
 
     projected = effect_runtime_result("work_item.context.project", {

@@ -132,6 +132,16 @@ class _StewardReportsBase:
     def _has_attempt_source_only(folder: Path) -> bool:
         if any(path.is_symlink() or not path.is_file() for path in (folder / "source.json", folder / "editorial-request.json")):
             return False
+        return _StewardReportsBase._has_no_attempt_outputs(folder)
+
+    @staticmethod
+    def _has_no_attempt_outputs(folder: Path) -> bool:
+        if folder.is_symlink():
+            return False
+        if not folder.exists():
+            return True
+        if not folder.is_dir():
+            return False
         for name in (
             "editorial-response.json", "generation-bundle.json", "report.md",
             "publication-candidate.json", "private-generation.json", "private-delivery.json",
@@ -142,6 +152,56 @@ class _StewardReportsBase:
                 continue
             return False
         return True
+
+    def _pre_dispatch_failed_report(
+        self, actor: dict[str, object], window: dict[str, object], turn: dict[str, object] | None,
+    ) -> dict[str, str] | None:
+        """Verify a failed report Turn that crashed locally before reaching any upstream model."""
+        from ...chat_store import _read_jsonl
+
+        if not turn:
+            return None
+        parts = self._matched_report_parts(actor, window, turn)
+        if not parts:
+            return None
+        request, native = parts
+        sid = str(actor["session_id"])
+        todo_id = request.get("todo_id")
+        operation = "report." + str(window["window_id"])
+        if actor.get("schema_version") == "loopx_managed_session_actor_v0":
+            managed_req = as_mapping(ManagedSessionTurn(self.controller)._request(sid, str(actor["agent_id"]), operation))
+            operation = str(managed_req["turn_instance_id"])
+        allowed = {operation, operation + ".quota-recovery", operation + ".timeout-recovery"}
+        if (
+            native
+            or turn.get("origin") != "native_loopx"
+            or turn.get("loopx_execution") is not True
+            or turn.get("session_id") != sid
+            or turn.get("status") != "failed"
+            or turn.get("upstream_turn_id") is not None
+            or turn.get("response") is not None
+            or int(turn.get("delta_count") or 0) != 0
+            or request.get("turn_instance_id") not in allowed
+            or not isinstance(todo_id, str)
+            or not todo_id
+        ):
+            return None
+        folder = attempt_directory(self.goal_runtime_root(str(actor["goal_id"])), window)
+        if not self._has_no_attempt_outputs(folder):
+            return None
+        turn_id = str(turn.get("turn_id") or "")
+        if not turn_id:
+            return None
+        store = cast(_ReportsStoreProtocol, self.controller.store)
+        events = _read_jsonl(store._event_path(sid, turn_id), raise_on_error=True, strict=True)
+        for event in events:
+            kind = str(event.get("kind") or "")
+            if kind in {"native_loopx.result", "answer.delta", "answer.final", "turn.completed"}:
+                return None
+            payload = as_mapping(event.get("payload"))
+            if kind == "turn.started" and payload.get("upstream_turn_id"):
+                return None
+        return {"turn_id": turn_id, "todo_id": todo_id}
 
     def _matched_report_parts(
         self, actor: Mapping[str, object], window: Mapping[str, object], turn: dict[str, object] | None,
@@ -189,9 +249,12 @@ class _StewardReportsBase:
             return known
         from .steward_turn import report_turn
 
+        turn = report_turn(self.controller.store, actor, window)
+        pre_dispatch = self._pre_dispatch_failed_report(actor, window, turn)
+        if pre_dispatch is not None:
+            return pre_dispatch
         if not self._has_attempt_source_only(attempt_directory(self.goal_runtime_root(str(actor["goal_id"])), window)):
             return None
-        turn = report_turn(self.controller.store, actor, window)
         parts = self._matched_report_parts(actor, window, turn)
         if not turn or not parts:
             return None
@@ -212,6 +275,8 @@ class _StewardReportsBase:
         from .steward_turn import report_turn
 
         turn = report_turn(self.controller.store, actor, window)
+        if self._pre_dispatch_failed_report(actor, window, turn) is not None:
+            return True
         parts = self._matched_report_parts(actor, window, turn)
         return bool(
             turn and parts and (turn.get("status") in {"failed", "interrupted", "timed_out"} or parts[1].get("status") == "failed")
@@ -235,10 +300,25 @@ class _StewardReportsBase:
         store = cast(_ReportsStoreProtocol, self.controller.store)
         goal_id, agent_id = str(actor["goal_id"]), str(actor["agent_id"])
         root = self.goal_runtime_root(goal_id)
-        if not self._has_attempt_source_only(attempt_directory(root, window)):
-            return False
         sid = str(actor["session_id"])
         turn = report_turn(store, actor, window)
+        if turn and turn.get("status") == "failed" and turn.get("upstream_turn_id") is None:
+            turn_id = str(turn.get("turn_id") or "")
+            if not turn_id:
+                return False
+            with try_exclusive_file_lock(
+                store.turn_execution_lock_path(sid, turn_id), operation="observe_failed_report_window", preserve_holder=True,
+            ) as ownership:
+                session = store.load_session(sid)
+                if (
+                    ownership is None or not session or session.get("active_turn_id")
+                    or store.queued_turns(sid, strict=True, include_reserved=True)
+                    or report_turn(store, actor, window) != turn
+                ):
+                    return False
+                return self._pre_dispatch_failed_report(actor, window, turn) is not None
+        if not self._has_attempt_source_only(attempt_directory(root, window)):
+            return False
         if not turn or turn.get("status") != "completed" or not turn.get("upstream_turn_id"):
             return False
         turn_id = str(turn["turn_id"])
@@ -725,6 +805,7 @@ def session_report_configuration_guard(
             window = as_dict(journal["window"])
             profile_ref = as_mapping(window.get("profile_ref"))
             folder = attempt_directory(root, window)
+            pre_dispatch_cancel = False
             if profile_ref.get("profile_id") == "session_task":
                 from .session_calendar_tasks import SessionCalendarTasks
 
@@ -740,6 +821,18 @@ def session_report_configuration_guard(
                 after = {k: v for k, v in (proposed or {}).items() if k != "enabled"}
                 if before != after or not current and proposed is None:
                     frozen_actor = report_target._frozen_actor(window)
+                    editorial_req = folder / "editorial-request.json"
+                    editorial_missing = not editorial_req.exists() and not editorial_req.is_symlink()
+                    if (
+                        frozen_actor is None
+                        and editorial_missing
+                        and proposed is None
+                        and profile_ref.get("profile_id") != "session_task"
+                    ):
+                        pre_actor = managed_reports._pre_dispatch_failed_actor(window)
+                        if pre_actor is not None:
+                            frozen_actor = pre_actor
+                            pre_dispatch_cancel = True
                     failure = cancellable_reader(frozen_actor, window) if frozen_actor else None
                     if (proposed is not None or not failure) and (current or proposed is not None):
                         if profile_ref.get("profile_id") == "session_task":
@@ -747,13 +840,34 @@ def session_report_configuration_guard(
                         raise PendingStewardReportError("The original frozen report still requires verified delivery. Pause or restore the same plan; clear a known failed generation before changing its schedule or conversation.")
                     if frozen_actor is not None and failure:
                         cancellation = frozen_actor, window, failure
+            elif (
+                not folder.exists()
+                and proposed is None
+                and profile_ref.get("profile_id") != "session_task"
+                and not report_target._published_window(window)
+            ):
+                pre_actor = managed_reports._pre_dispatch_failed_actor(window)
+                failure = cancellable_reader(pre_actor, window) if pre_actor else None
+                if pre_actor is not None and failure:
+                    cancellation = pre_actor, window, failure
+                    pre_dispatch_cancel = True
 
         def after_verified_apply() -> None:
             assert cancellation is not None
             target_actor, target_window, target_failure = cancellation
             if configuration_summary(load_goal_from_registry(reg_path, goal_id) or {}) is not None:
                 raise ValueError("the original report configuration was not cleared")
-            if report_target._frozen_actor(target_window) != target_actor:
+            target_editorial = attempt_directory(root, target_window) / "editorial-request.json"
+            verified_actor = (
+                (
+                    managed_reports._pre_dispatch_failed_actor(target_window)
+                    if (not target_editorial.exists() and not target_editorial.is_symlink())
+                    else None
+                )
+                if pre_dispatch_cancel
+                else report_target._frozen_actor(target_window)
+            )
+            if verified_actor != target_actor:
                 raise ValueError("the original failed report actor changed before cancellation")
             report_target._cancel_failed_window(target_actor, target_window, target_failure, cadence_locked=True)
 
@@ -886,6 +1000,30 @@ class ManagedSessionReports(_StewardReportsBase):
             else None
         )
 
+    def _pre_dispatch_failed_actor(self, window: dict[str, object]) -> dict[str, object] | None:
+        """Resolve the sole managed Session owning a verified pre-dispatch failed report window."""
+        from .steward_turn import report_turn
+
+        matches: list[dict[str, object]] = []
+        for row in self.controller.store.list_sessions():
+            if (
+                row.get("goal_id") != window.get("goal_id")
+                or row.get("managed_agent_id") != window.get("agent_id")
+                or row.get("status") == "closed"
+            ):
+                continue
+            sid = str(row.get("session_id") or "")
+            if not sid:
+                continue
+            try:
+                actor = as_dict(self.selected(sid)["actor"])
+            except (OSError, ValueError, KeyError, TypeError):
+                continue
+            turn = report_turn(self.controller.store, actor, window)
+            if self._pre_dispatch_failed_report(actor, window, turn) is not None:
+                matches.append(actor)
+        return matches[0] if len(matches) == 1 else None
+
     def delivery_current(self, session_id: str, window: dict[str, object]) -> bool:
         subscription, current = self.current_window(session_id)
         return (
@@ -898,11 +1036,17 @@ class ManagedSessionReports(_StewardReportsBase):
 
         Core's explicit message identity reconciles an unknown append; a lost
         publication-cursor response is recovered from that same full body.
-        There is no external send and no second Chat/model Turn.
+        When the session explicitly enrolled a Lark ``continuation_reply_route``
+        bound to an enabled Goal inbox, mirrors the validated Markdown report to
+        that route outside ``controller.lock`` before committing the cursor.
         """
         import hashlib
 
         from ...control_plane.goals.first_party_host_admission import FirstPartyHostGoalAdmission, capture_first_party_host_goal_ref
+        from ...extensions.lark.managed_session_reports import (
+            deliver_managed_session_report_to_lark,
+            resolve_managed_session_report_lark_target,
+        )
         from ..periodic_report.cadence_journal import cadence_journal_path
         from ..periodic_report.incremental import commit_periodic_report_publication_cursor
         from ..periodic_report.private_generation import validate_private_generation
@@ -932,44 +1076,67 @@ class ManagedSessionReports(_StewardReportsBase):
                 registry_path=reg_path, goal_id=actor_goal_id,
                 planned_goal_ref=capture_first_party_host_goal_ref(registry_path=reg_path, goal_id=actor_goal_id),
             )
-            with self.controller.lock, admission.launch_lifetime(operation="return_session_report"), exclusive_file_lock(
+            with admission.launch_lifetime(operation="return_session_report"), exclusive_file_lock(
                 folder / "delivery.lock", operation="return_session_report"
             ):
-                generation = as_mapping(validate_private_generation(folder))
-                if not self.delivery_current(session_id, typed_window):
-                    return False
-                body = (folder / "report.md").read_text(encoding="utf-8")
-                config = as_optional_dict(configuration_summary(load_goal_from_registry(reg_path, actor_goal_id) or {}))
-                if config and config.get("review_required") is True:
-                    from ..periodic_report.review import request_report_review
+                with self.controller.lock:
+                    generation = as_mapping(validate_private_generation(folder))
+                    if not self.delivery_current(session_id, typed_window):
+                        return False
+                    body = (folder / "report.md").read_text(encoding="utf-8")
+                    config = as_optional_dict(configuration_summary(load_goal_from_registry(reg_path, actor_goal_id) or {}))
+                    if config and config.get("review_required") is True:
+                        from ..periodic_report.review import request_report_review
 
-                    request_report_review(
-                        registry_path=reg_path, runtime_root=root, goal_id=actor_goal_id,
-                        agent_id=str(actor["agent_id"]), session_id=session_id,
-                        session_store=cast("ChatSessionStore", self.controller.store), execute=True,
-                        bundle=json.loads((folder / "generation-bundle.json").read_text(encoding="utf-8")),
+                        request_report_review(
+                            registry_path=reg_path, runtime_root=root, goal_id=actor_goal_id,
+                            agent_id=str(actor["agent_id"]), session_id=session_id,
+                            session_store=cast("ChatSessionStore", self.controller.store), execute=True,
+                            bundle=json.loads((folder / "generation-bundle.json").read_text(encoding="utf-8")),
+                        )
+                    message_id = "managed." + turn_id + ".completed"
+                    existing = next((row for row in store.messages(session_id) if row.get("message_id") == message_id), None)
+                    # A retained earlier partial/failed outer answer stays immutable.
+                    # Only the newly recovered native commit permits the full report.
+                    if existing and existing.get("text") != body:
+                        message_id = "report." + window_id
+                    store.append_message(session_id, role="agent", text=body, turn_id=turn_id, message_id=message_id)
+                    readback = [row for row in store.messages(session_id) if row.get("message_id") == message_id]
+                    if (
+                        len(readback) != 1 or readback[0].get("text") != body or readback[0].get("role") != "agent"
+                        or readback[0].get("turn_id") != turn_id or not self.delivery_current(session_id, typed_window)
+                    ):
+                        raise ValueError("the complete original report message did not verify")
+                    delivered_at = str(readback[0]["created_at"])
+                    session_row = store.load_session(session_id)
+                    lark_target = resolve_managed_session_report_lark_target(
+                        registry_path=reg_path,
+                        runtime_root=root,
+                        goal_id=actor_goal_id,
+                        agent_id=str(actor["agent_id"]),
+                        session=session_row,
                     )
-                message_id = "managed." + turn_id + ".completed"
-                existing = next((row for row in store.messages(session_id) if row.get("message_id") == message_id), None)
-                # A retained earlier partial/failed outer answer stays immutable.
-                # Only the newly recovered native commit permits the full report.
-                if existing and existing.get("text") != body:
-                    message_id = "report." + window_id
-                store.append_message(session_id, role="agent", text=body, turn_id=turn_id, message_id=message_id)
-                readback = [row for row in store.messages(session_id) if row.get("message_id") == message_id]
-                if (
-                    len(readback) != 1 or readback[0].get("text") != body or readback[0].get("role") != "agent"
-                    or readback[0].get("turn_id") != turn_id or not self.delivery_current(session_id, typed_window)
-                ):
-                    raise ValueError("the complete original report message did not verify")
-                candidate = json.loads((folder / "publication-candidate.json").read_text(encoding="utf-8"))
-                identity = [session_id, window_id, generation["generation_id"], message_id, generation["body_sha256"]]
-                commit_periodic_report_publication_cursor(
-                    runtime_root=root, candidate=candidate,
-                    publication_id="session-report-" + hashlib.sha256(json.dumps(identity).encode()).hexdigest(),
-                    delivered_at=str(readback[0]["created_at"]), covered_until=str(typed_window["due_at"]),
-                )
-                return True
+                if lark_target is not None:
+                    lark_delivery = deliver_managed_session_report_to_lark(
+                        folder=folder,
+                        target=lark_target,
+                        window_id=window_id,
+                        generation_id=str(generation["generation_id"]),
+                        body=body,
+                    )
+                    if lark_delivery.get("ok") is not True:
+                        return False
+                with self.controller.lock:
+                    if not self.delivery_current(session_id, typed_window):
+                        return False
+                    candidate = json.loads((folder / "publication-candidate.json").read_text(encoding="utf-8"))
+                    identity = [session_id, window_id, generation["generation_id"], message_id, generation["body_sha256"]]
+                    commit_periodic_report_publication_cursor(
+                        runtime_root=root, candidate=candidate,
+                        publication_id="session-report-" + hashlib.sha256(json.dumps(identity).encode()).hexdigest(),
+                        delivered_at=delivered_at, covered_until=str(typed_window["due_at"]),
+                    )
+                    return True
 
     def health(self, session_id: str) -> dict[str, object]:
         try:
@@ -998,12 +1165,16 @@ class ManagedSessionReports(_StewardReportsBase):
                 ]
             verified = published and len(returned) == 1
             schedule_cfg, next_due = self._build_health_schedule(config)
+            from ...extensions.lark.managed_session_reports import read_managed_session_report_lark_receipt
+
+            lark_receipt = read_managed_session_report_lark_receipt(folder) if folder else None
             return {
                 "available": True, "configured": True, "enabled": bool(self.subscription(session_id)),
                 "scheduled": bool(schedule_cfg), "schedule": schedule_cfg, "next_due_at": next_due,
                 "retained_window_due_at": window["due_at"] if window else None,
                 "generation_complete": bool(folder and (folder / "private-generation.json").exists()),
                 "execution_failed": failed, "publication_verified": verified,
+                "lark_delivery_verified": bool(lark_receipt and lark_receipt.get("status") == "sent_verified"),
                 "report_message_id": returned[0]["message_id"] if verified else None,
             }
         except (OSError, ValueError, KeyError, TypeError):

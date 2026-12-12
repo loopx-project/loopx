@@ -159,15 +159,13 @@ Paired diffs do not certify translation accuracy.
 
 - [Monorepo Distribution and Small-Kernel Runtime Composition v0](monorepo-distribution-split-v0.md)
   ([中文版](monorepo-distribution-split-v0.zh-CN.md))
-  - **Delivery on `main`:** Proposal only; tracking [#5072](https://github.com/loopx-project/loopx/issues/5072) (paired with `#9852` P2-1 physical split & slim CLI proposal).
-  - **Current boundary:** One design for directory ownership, `loopx-core` /
-    `loopx-workspace` / optional distributions, and minimal/standard runtime
-    composition over one governance implementation. Current `prepare.py` copy
-    still leaves ~85% in `loopx-core`; `#9852` P2-1 targets physical
-    `importlib.metadata.entry_points` extraction (`<150K LOC` core) and
-    converging the CLI onto ~15 core verbs after P0-2/P0-3 twin deletion.
-    Original packaging milestones and decisions remain; no runtime, default,
-    licence or schema change.
+  - **Delivery on `main`:** Source-built Core runs and recovers checked tasks.
+    Workspace and optional capability wheels install alongside the same Core.
+    The Standard CLI extra pins Recall, Issue Fix and Pull Request Review.
+  - **Current boundary:** See §9 for Core acceptance and §11 for the remaining
+    R1 and M3 gates. [#5072](https://github.com/loopx-project/loopx/issues/5072)
+    tracks distribution qualification. [#9852](https://github.com/loopx-project/loopx/issues/9852)
+    P2-1 proposes further package and CLI reductions.
 
 - [Measured Spend Admission v0](measured-spend-admission-v0.md)
   ([中文版](measured-spend-admission-v0.zh-CN.md))
@@ -615,6 +613,15 @@ Paired diffs do not certify translation accuracy.
     with rollback journaling and FULL synchronization remain proposed; live
     admission fencing, production-scale migration, WAL concurrency
     qualification, and default promotion remain open.
+- [Provider-Neutral Worker Session Retrieval v0](worker-session-retrieval-v0.md)
+  ([中文版](worker-session-retrieval-v0.zh-CN.md))
+  - **Delivery on `main`:** Proposal only.
+  - **Current boundary:** Defines the caller-agnostic, provider-neutral,
+    read-only, default-off `worker-session-retrieval` capability contract and
+    SPI (`locate` / `timeline` / `search` / `read-slice`) aligned with
+    `controller-executor-unified-contract-v0.md#worker-session-discovery`; no
+    runtime CLI, provider implementation, or default behavior change has
+    shipped.
 
 ## Operator Experience And Observability
 
@@ -648,6 +655,17 @@ Paired diffs do not certify translation accuracy.
     coverage-labeled figures, work grouped by owner, all-work rail, shared
     selection and since-last-look delta. M1 requires first-screen preview
     approval. No new authority, Todo field, lifetime usage or Lark parity.
+- [Open Stitch Loop × A2UI Goal Surfaces v0](open-stitch-loop-a2ui-goal-surfaces-v0.md)
+  ([中文版](open-stitch-loop-a2ui-goal-surfaces-v0.zh-CN.md))
+  - **Delivery on `main`:** Proposal only; no surface mode, Stitch Loop
+    route or tool is shipped.
+  - **Current boundary:** Adds an opt-in declarative A2UI Goal Surface inside
+    the existing Workbench `GoalDetails` panel and a Goal-bound Stitch Loop
+    (`suggest → solution → build → reflect`) owned by TypeScript in
+    `apps/workbench`. A fifteen-component catalog fails closed to the classic
+    tabs, layout binds by JSON Pointer to a daemon-owned DataModel, and opening
+    a page calls no model. A pull request is the highest autonomous outcome.
+    Core keeps Goal, Todo and Reward Memory authority. No default change.
 - [Live Team Workspace v0](live-team-workspace-v0.md)
   ([中文版](live-team-workspace-v0.zh-CN.md))
   - **Delivery on `main`:** Partial: bounded team inspection and readable Goal Chat

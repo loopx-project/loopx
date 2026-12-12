@@ -13,6 +13,7 @@ export type EventType =
   /** Current conversation changed; clients reload history without rewinding the SSE cursor. */
   | 'thread.historyChanged'
   | 'turn.started'
+  | 'turn.steered'
   /** Request milestones, with elapsedMs and sincePreviousPhaseMs assigned by the hub. */
   | 'turn.phase'
   | 'turn.done'

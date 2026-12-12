@@ -65,7 +65,8 @@ automation contract.
 Antigravity App (`--runtime-profile antigravity_app` or `--antigravity_app`)
 keeps a fixed resident session patrolling in place rather than relying on
 Codex's `automation_update`: bind the conversation's `Conversation ID` /
-`ANTIGRAVITY_CONVERSATION_ID` with `bind-agent-thread --with-agy-hooks --execute`
+`ANTIGRAVITY_CONVERSATION_ID` with `bind-agent-thread --with-agy-hooks --with-agy-watchdog --execute`
+on macOS (`--with-agy-hooks --execute` elsewhere)
 and `sync-global`, perform repository work and `quota should-run` in an isolated
 `.worktrees/` git worktree (leaving the primary checkout clean for
 `workspace_guard`), and suspend between wakes via in-session
@@ -741,7 +742,9 @@ retain its identity, and read back its prompt/status. Otherwise call it only whe
 RRULE update, run `loopx` with
 `scheduler_hint.app_automation.ack_hint.cli_args`; current payloads use
 `quota scheduler-ack-current` so LoopX re-reads the latest hint and owns the
-progression/reset state. The ACK settles that RRULE. Its
+progression/reset state. Pass `cli_args` as an argument array; a host that only
+accepts a command string must shell-quote every element, because the RRULE
+contains `;`. The ACK settles that RRULE. Its
 `post_ack_contract.owner=host` scopes the wait to the next scheduling decision.
 Follow the original Turn contract for work and settlement still due. An immediate
 final guard may verify the same target without advancing the poll clock.

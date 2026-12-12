@@ -2,10 +2,10 @@ import { useEffect, useRef, useState } from 'react';
 import { formatDateTime, t } from '../i18n';
 import {
   OriginalSessionUnavailableError,
+  canLaunchManagedExecutor,
   configureManagedContinuation,
   fetchManagedExecutors,
   inspectManagedTurn,
-  isManagedExecutorAvailable,
   originalConversations,
   readOriginalHistory,
   runManagedTurn,
@@ -136,6 +136,7 @@ function AgentConversations({ goalId, agentId, token, binding, directReader, act
   const [executors, setExecutors] = useState<ManagedExecutorOption[]>([]);
   const [selectedExecutor, setSelectedExecutor] = useState('');
   const [autoContinueOnStart, setAutoContinueOnStart] = useState(true);
+  const executor = selectPreferredManagedExecutor(executors, selectedExecutor);
   const [launching, setLaunching] = useState(false);
   const [launchError, setLaunchError] = useState<string | null>(null);
 
@@ -166,7 +167,7 @@ function AgentConversations({ goalId, agentId, token, binding, directReader, act
   }, []);
 
   const isWritableBinding = Boolean(
-    binding?.permission === 'workspace_auto'
+    binding && binding.permission !== 'read_only'
       && binding.goalId === (selected?.goalId ?? goalId)
       && binding.managedAgentId === (selected?.agentId ?? agentId)
       && (!selected || binding.goalInstanceId === selected.instance),
@@ -393,16 +394,11 @@ function AgentConversations({ goalId, agentId, token, binding, directReader, act
       .then(list => {
         if (ctrl.signal.aborted) return;
         setExecutors(list);
-        const preferred = selectPreferredManagedExecutor(list);
-        if (preferred) {
-          setSelectedExecutor(current => {
-            if (current && list.some(item => item.id === current && isManagedExecutorAvailable(item))) return current;
-            return preferred.id;
-          });
-        }
       })
       .catch(() => {
-        if (!ctrl.signal.aborted) setExecutors([]);
+        if (ctrl.signal.aborted) return;
+        setExecutors([]);
+        setLaunchError(t('loopx.original.error'));
       });
     return () => ctrl.abort();
   }, [view.kind, view.kind === 'list' ? view.rows.length : -1, canManage, active, token]);
@@ -441,7 +437,7 @@ function AgentConversations({ goalId, agentId, token, binding, directReader, act
   }
 
   async function handleStartManaged() {
-    if (launching) return;
+    if (launching || !executor) return;
     const { signal, gen } = nextActionSignal();
     setLaunching(true);
     setLaunchError(null);
@@ -451,7 +447,7 @@ function AgentConversations({ goalId, agentId, token, binding, directReader, act
       const opened = await startManagedSession({
         goalId,
         managedAgentId: agentId,
-        executorId: selectedExecutor || undefined,
+        executorId: executor.id,
         token,
         signal,
       });
@@ -688,25 +684,19 @@ function AgentConversations({ goalId, agentId, token, binding, directReader, act
         {canManage && <div className="original-launch-bar" data-managed-launch="true">
           {executors.length > 0 && (
             <Popover label={t('loopx.original.executor')} triggerClassName="ghost" placement="below"
-              disabled={launching} trigger={<>{executors.find(item => item.id === selectedExecutor)?.label || t('loopx.original.executor')} <IconChevron size={12} /></>}>
-              {close => executors.map(item => {
-                const selectable = isManagedExecutorAvailable(item);
-                const managedOnly = item.managedUnrestrictedAvailable && !item.available;
-                return (
-                  <button key={item.id} type="button" role="menuitemradio" className="pop-item"
-                    aria-checked={selectedExecutor === item.id} disabled={!selectable}
-                    title={selectable ? undefined : (item.reason ?? undefined)}
-                    onClick={() => { setSelectedExecutor(item.id); close(); }}>
-                    <span className="pop-item-text">
-                      <span className="pop-item-label">{item.label}</span>
-                      {managedOnly && <span className="pop-item-hint">{t('loopx.original.managedWriteBadge')}</span>}
-                    </span>
-                    {selectedExecutor === item.id && <IconCheck size={14} />}
-                  </button>
-                );
-              })}
+              disabled={launching} trigger={<>{executor?.label || t('loopx.original.executor')} <IconChevron size={12} /></>}>
+              {close => executors.map(item => (
+                <button key={item.id} type="button" role="menuitemradio" className="pop-item"
+                  aria-checked={executor?.id === item.id} disabled={!canLaunchManagedExecutor(item)}
+                  title={item.managedUnrestrictedAvailable ? t('loopx.original.noSandbox') : item.reason ?? undefined}
+                  onClick={() => { setSelectedExecutor(item.id); close(); }}>
+                  <span className="pop-item-text">{item.label}</span>
+                  {executor?.id === item.id && <IconCheck size={14} />}
+                </button>
+              ))}
             </Popover>
           )}
+          {executor?.managedUnrestrictedAvailable && <span className="original-control-reason">{t('loopx.original.noSandbox')}</span>}
           <button
             type="button"
             role="switch"
@@ -722,7 +712,7 @@ function AgentConversations({ goalId, agentId, token, binding, directReader, act
             type="button"
             className="ghost"
             data-managed-start="true"
-            disabled={launching || (executors.length > 0 && !executors.some(item => item.id === selectedExecutor && isManagedExecutorAvailable(item)))}
+            disabled={launching || !executor}
             onClick={() => void handleStartManaged()}
           >
             {launching ? t('loopx.original.startingManaged') : t('loopx.original.startManaged')}

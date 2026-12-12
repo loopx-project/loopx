@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+from .capabilities.machine_configuration.verify_tree_packs import (
+    VerifyTreePacksAcceptanceHttpMixin,
+)
 from .control_plane.goals.acceptance_http import GoalAcceptanceRequestMixin
 
 import json
@@ -41,6 +44,7 @@ from .chat.ingress_common import ChatTurnAcceptanceReadError
 from .chat.result_files_api import ChatResultFilesRequestMixin
 from .capabilities.native_chat.model_settings_api import ChatModelSettingsRequestMixin
 from .capabilities.native_chat.queue_api import ChatQueueRequestMixin
+from .capabilities.machine_configuration.verify_tree_packs import VerifyTreePacksAcceptanceHttpMixin
 from .chat.status_api import ChatStatusRequestMixin
 from .chat.todo_source import review_todo_create
 from .chat_runtime import (
@@ -324,6 +328,7 @@ class ChatRequestHandler(
     ChatModelSettingsRequestMixin,
     ChatQueueRequestMixin,
     GoalSourceRequestMixin,
+    VerifyTreePacksAcceptanceHttpMixin,
     GoalAcceptanceRequestMixin,
     ZCodeGoalRequestMixin,
     PrivateConversationRequestMixin,
@@ -521,6 +526,7 @@ class ChatRequestHandler(
                         "next_action": "Reconnect the Goal from its project root, then retry.",
                     },
                 )
+            host_container = _compact_text(self.headers.get("X-LoopX-Host-Container"), limit=40) or None
             session, resumed = open_chat_session(
                 controller=self.server.runtime_controller,
                 context_kind=context_kind,
@@ -533,6 +539,7 @@ class ChatRequestHandler(
                 **({"managed_agent_id": body["managed_agent_id"]} if "managed_agent_id" in body else {}),
                 **({"agent_reasoning_effort": requested_effort} if requested_effort is not None else {}),
                 **({"project_ref": project_ref} if context_kind == "project" else {}),
+                **({"host_container": host_container} if context_kind == "manager" and host_container else {}),
             )
         except CodexChatAgentError as exc:
             self._send_error(str(exc), status=424, gate=exc.gate, error_code=exc.error_code)
@@ -1573,11 +1580,15 @@ class ChatRequestHandler(
             # The channel and adapter rows share one fresh endpoint observation;
             # separate requests and execution retain their own discovery.
             adapters = self.server.runtime_controller.capabilities()
+            host_container = _compact_text(self.headers.get("X-LoopX-Host-Container"), limit=40) or None
             capabilities = {
                 "ok": True,
                 "schema_version": "loopx_chat_capabilities_v1",
                 "manager": manager_capabilities_projection(
-                    self.server.runtime_controller, self.server.chat_store, endpoint_capabilities=adapters,
+                    self.server.runtime_controller,
+                    self.server.chat_store,
+                    endpoint_capabilities=adapters,
+                    host_container=host_container,
                 ),
                 "runtime_identity": self.server.runtime_identity,
                 "agent_backend": "multi_adapter",

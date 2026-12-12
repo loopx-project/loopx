@@ -225,6 +225,7 @@ def open_chat_session(
     agent_reasoning_effort: str | None = None,
     project_ref: str | None = None,
     managed_agent_id: str | None = None,
+    host_container: str | None = None,
 ) -> tuple[dict[str, Any], bool]:
     """Return ``(session, resumed)`` for one entry-point request."""
 
@@ -256,6 +257,7 @@ def open_chat_session(
             executor_endpoint_id=requested_endpoint or None,
             mode=mode,
             agent_model_id=agent_model_id or None,
+            host_container=host_container,
             **({"agent_reasoning_effort": agent_reasoning_effort} if agent_reasoning_effort is not None else {}),
         )
     if context_kind == "project":

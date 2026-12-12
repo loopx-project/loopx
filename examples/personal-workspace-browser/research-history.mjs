@@ -1978,9 +1978,9 @@ print(json.dumps([
       await history.getByRole("status").filter({hasText: "0 / 0"}).waitFor();
       const emptyHistory = history.locator('.research-history-empty');
       await emptyHistory.screenshot({path: resolve(outputDir, 'research-history-empty.png'), animations: 'disabled'});
-      await emptyHistory.getByRole('button', {name: '查看研究模式', exact: true}).click();
-      assert(await page.locator("[data-testid='goal-research-mode']").evaluate(element => element.contains(document.activeElement)),
-        'The empty-state action focuses the existing research-mode control');
+      assert.equal(await page.locator("[data-testid='goal-research-mode']").count(), 0,
+        'Manual research-mode switch is retired under adaptive AcceptanceTree');
+      await emptyHistory.getByTestId('open-goal-research-settings').waitFor();
 
       analysisFixture = true;
       await page.reload({waitUntil: "networkidle"});

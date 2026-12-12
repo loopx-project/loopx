@@ -1,4 +1,4 @@
-import {assertFiniteJsonNumbers, peerMessage, peerMessageNames, peerReturnRoute, updatePeerReceiver, withPeerMailbox} from "./inbox_sqlite_reader.ts";
+import {assertFiniteJsonNumbers, isPeerMailboxBusy, peerMessage, peerMessageNames, peerReturnRoute, updatePeerReceiver, withPeerMailbox} from "./inbox_sqlite_reader.ts";
 import deliveryContract from "./return_delivery_contract.json" with {type: "json"};
 /** Local Inbox read transactions; provider observations remain explicit Host IO. */
 import {createHash, randomBytes} from "node:crypto";
@@ -32,6 +32,7 @@ const DELIVERY_ERRORS: ReadonlySet<string> = new Set(deliveryContract.delivery_e
 const RESULT_KEY = /^(?:decision|conclusion)(?:-[0-9]{8})?$/;
 const TURN_INSTANCE_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/u;
 const INBOX_PAGE_SIZE = 20;
+const INBOX_SCAN_SLICE_MS = 2;
 const PEER_RETURN_RECOVERY =
   "Recover the unavailable peer result histories from their original receipts. Reopen the result list without a cursor after recovery.";
 const ATTENTION_GUIDANCE = " Reconcile open_request_summaries together with items on every page, including pages with no full briefs. " +
@@ -60,6 +61,7 @@ function present(path: string): boolean {
   catch (error) { if (missing(error)) return false; throw error; }
 }
 function recordFailure(error: unknown): boolean {
+  if (isPeerMailboxBusy(error)) return false;
   return error instanceof EffectRuntimeRequestError || typeof (error as NodeJS.ErrnoException)?.code === "string";
 }
 function equal(left: unknown, right: unknown): boolean { return storageJson(left) === storageJson(right); }
@@ -420,8 +422,12 @@ async function pendingPage(source: InboxSource, params: JsonObject, boundReader:
   const summarizeAssessed = boundReader || params.operation === "receiver_read"
     && params.summarize_assessed_requests === true;
   const entries: {item: JsonObject; summary: boolean}[] = [];
+  let nextYield = performance.now() + INBOX_SCAN_SLICE_MS;
   for (const [index, name] of (source.turnStartCandidates?.incoming ?? names(folder)).entries()) {
-    if (index > 0 && index % 128 === 0) await yieldToRuntime();
+    if (index > 0 && (index % 128 === 0 || performance.now() >= nextYield)) {
+      await yieldToRuntime();
+      nextYield = performance.now() + INBOX_SCAN_SLICE_MS;
+    }
     if (!name.endsWith(".json") || !BARE_SHA256_PATTERN.test(name.slice(0, -5)) || name.slice(0, -5) <= after) continue;
     const row = pendingEntry(source, join(folder, name));
     // Share immutable result records within this synchronous projection. The
@@ -525,8 +531,12 @@ async function collectReturns(source: InboxSource, page: PeerReturnPage | null =
   let unavailable = 0;
   const folder = join(source.root, "peer-operations", digest(target(source)));
   const paths = source.turnStartCandidates?.returning ?? names(folder, page?.afterOperation ?? "");
+  let nextYield = performance.now() + INBOX_SCAN_SLICE_MS;
   for (const [index, name] of paths.entries()) {
-    if (index > 0 && index % 16 === 0) await yieldToRuntime();
+    if (index > 0 && (index % 16 === 0 || performance.now() >= nextYield)) {
+      await yieldToRuntime();
+      nextYield = performance.now() + INBOX_SCAN_SLICE_MS;
+    }
     const operationId = name.slice(0, -5);
     if (!name.endsWith(".json") || !BARE_SHA256_PATTERN.test(operationId) || operationId < (page?.afterOperation ?? "")) continue;
     const path = join(folder, name);
@@ -856,8 +866,12 @@ function observeDelegation(source: InboxSource, direction: "incoming" | "outgoin
 async function outgoingSummaryPage(source: InboxSource, scope: string, after: string, limit: number) {
   const folder = join(source.root, "peer-operations", digest(target(source))), items: JsonObject[] = [];
   let unavailableCount = 0, cursorAfter = after;
+  let nextYield = performance.now() + INBOX_SCAN_SLICE_MS;
   for (const [index, name] of names(folder).entries()) {
-    if (index > 0 && index % 16 === 0) await yieldToRuntime();
+    if (index > 0 && (index % 16 === 0 || performance.now() >= nextYield)) {
+      await yieldToRuntime();
+      nextYield = performance.now() + INBOX_SCAN_SLICE_MS;
+    }
     const key = name.slice(0, -5);
     if (!name.endsWith(".json") || !BARE_SHA256_PATTERN.test(key) || key <= after) continue;
     let row: JsonObject | null;
@@ -884,12 +898,16 @@ async function turnContext(source: InboxSource, params: JsonObject): Promise<Jso
       observations: observations.splice(0), prioritize_assessments: prioritizeAssessments,
     }));
   };
+  let nextYield = performance.now() + INBOX_SCAN_SLICE_MS;
   for (const direction of ["incoming", "outgoing"] as const) {
     const folder = join(source.root, direction === "incoming" ? "entries" : "peer-operations", digest(target(source)));
     const paths = source.turnStartCandidates?.[direction] ?? candidateNames(folder);
     complete &&= paths.length <= 2000;
     for (const [index, name] of paths.slice(0, 2000).entries()) {
-      if (index > 0 && index % 16 === 0) await yieldToRuntime();
+      if (index > 0 && (index % 16 === 0 || performance.now() >= nextYield)) {
+        await yieldToRuntime();
+        nextYield = performance.now() + INBOX_SCAN_SLICE_MS;
+      }
       let row: JsonObject | null;
       try { row = agendaEntry(source, direction, join(folder, name)); }
       catch (error) { if (!recordFailure(error)) throw error; unavailable++; continue; }
@@ -1119,19 +1137,28 @@ async function readInbox(runtime: string, root: string, params: JsonObject, file
     source = {...source, turnStartCandidates: {incoming, outgoing, returning}};
   }
   if (operation === "record_read") return recordReads(source, params);
-  const peerContinuation = operation === "receiver_read"
+  const readOnlyPeerContinuation = operation === "turn_start" && params.attention_only === true
+    && typeof params.cursor === "string" && PEER_RETURN_CURSOR.test(params.cursor);
+  const peerContinuation = (operation === "receiver_read" || readOnlyPeerContinuation)
     && typeof params.cursor === "string" && PEER_RETURN_CURSOR.test(params.cursor);
   if (peerContinuation && (conversation || params.request_id != null || params.operation_cursor != null)) {
     fail("peer result continuation requires the same Goal inbox without other selectors");
   }
   if (operation === "returns" || peerContinuation) {
-    const query = peerContinuation ? {...params, operation: "returns", mark_read: true} : params;
+    const query = peerContinuation
+      ? {...params, operation: "returns", mark_read: !readOnlyPeerContinuation}
+      : params;
     const scoped = peerContinuation || query.turn_instance_id != null || query.cursor != null;
     if (!peerContinuation && scoped && (query.turn_instance_id == null || query.mark_read !== true)) {
       fail("a bound peer result read is required");
     }
     const page = scoped ? peerReturnPage(source, query.cursor, query.turn_instance_id) : null;
-    const offered = await collectReturns(source, page, query.mark_read === true);
+    const offered = await collectReturns(source, page, query.mark_read === true || readOnlyPeerContinuation);
+    if (readOnlyPeerContinuation) {
+      return {result: {ok: true, items: [], next_cursor: null,
+        has_more: false, peer_returns: offered.view, instruction: TRIAGE},
+        completed: true, peer_return_continuation: true};
+    }
     if (query.mark_read === true) {
       const recorded = await recordReads(source, {...query, items: [], deliveries: offered.deliveries});
       omitUnavailablePeerReads(offered.view, recorded);
@@ -1169,8 +1196,10 @@ async function readInbox(runtime: string, root: string, params: JsonObject, file
   // are offered on the opening page and continued by their own cursor above.
   const includeReturns = params.request_id == null && !nativeCursor
     && (params.attention_only !== true || params.cursor == null);
+  const paginateReturns = !conversation && (operation === "receiver_read"
+    || (operation === "turn_start" && params.attention_only === true));
   const returns = includeReturns ? await collectReturns(source,
-    operation === "receiver_read" && !conversation ? peerReturnPage(source, null, params.turn_instance_id) : null,
+    paginateReturns ? peerReturnPage(source, null, params.turn_instance_id) : null,
     allowPartialReturns) : {view: {items: []}, deliveries: []};
   if ((returns.view.items as unknown[]).length || returns.view.unavailable_count) page.peer_returns = returns.view;
   const nativeResults = params.request_id == null && !conversation

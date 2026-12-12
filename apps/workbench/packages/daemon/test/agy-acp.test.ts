@@ -659,3 +659,54 @@ test('ThreadManager + AgyAdapter: thread returns to idle after Run schedule so f
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('agy Goal: release only the current reply with a running native child', async t => {
+  const hooks: TurnHooks = { emit() {}, requestApproval: () => new Promise(() => {}) };
+  for (const [name, change] of [
+    ['goal'], ['profile'], ['ordinary'], ['disabled'], ['tool'], ['thought'], ['approval'],
+    ['running', "UPDATE conversation_summaries SET status = 'CASCADE_RUN_STATUS_RUNNING'"],
+    ['stale', 'UPDATE conversation_summaries SET step_count = 5'],
+    ['settled', 'UPDATE conversation_summaries SET not_fully_idle = 0'],
+    ['unrelated', "UPDATE conversation_summaries SET parent_conversation_id = 'other'"],
+    ['idle child', "UPDATE conversation_summaries SET status = 'CASCADE_RUN_STATUS_IDLE'"],
+    ['killed', "UPDATE conversation_summaries SET killed = 1 WHERE conversation_id = 'child'"],
+    ['missing', 'DROP TABLE conversation_summaries'],
+  ]) {
+    await t.test(name, { timeout: 3000, skip: name === 'profile' && process.platform !== 'linux' }, async t => {
+      const cwd = mkdtempSync(join(tmpdir(), 'agy-child-'));
+      const log = join(cwd, 'rpc.jsonl');
+      const db = new DatabaseSync(join(cwd, 'conversation_summaries.db'));
+      db.exec(`
+        CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, parent_conversation_id TEXT,
+          status TEXT, step_count INTEGER, not_fully_idle INTEGER, killed INTEGER);
+        INSERT INTO conversation_summaries VALUES ('agy-conv-1', '', 'CASCADE_RUN_STATUS_IDLE', 6, 1, 0),
+          ('child', 'agy-conv-1', 'CASCADE_RUN_STATUS_RUNNING', 0, 1, 0);
+      `);
+      if (change) db.exec(change);
+      db.close();
+      const adapter = new AgyAdapter([process.execPath, fixture], {
+        [name === 'profile' ? 'FAKE_AGY_PROFILE' : 'LOOPX_WORKBENCH_AGY_HOME']: cwd,
+        FAKE_AGY_RPC_LOG: log, LOOPX_WORKBENCH_ACP_SCHEDULE_IDLE_MS: name === 'disabled' ? '0' : '50',
+      });
+      const coordinationEnv = name === 'ordinary' ? undefined : { LOOPX_WORKBENCH_MAIN_SOCKET: join(cwd, 'main.sock') };
+      const s = await adapter.start({ cwd, coordinationEnv });
+      t.after(async () => { await s.close(); rmSync(cwd, { recursive: true, force: true }); });
+      const seen = Promise.withResolvers<void>();
+      const reply = s.prompt({ text: 'child-wait-' + name, images: [] }, {
+        ...hooks, emit(e) { if (e.type === 'message.delta') seen.resolve(); },
+      });
+      await seen.promise;
+      if (name !== 'goal' && name !== 'profile') {
+        await new Promise(resolve => setTimeout(resolve, 120));
+        await s.cancel();
+        assert.equal((await reply).stopReason, 'cancelled');
+        return;
+      }
+      assert.equal((await reply).stopReason, 'background');
+      assert.equal((await s.prompt({ text: 'next', images: [] }, hooks)).stopReason, 'end_turn');
+      const calls = readFileSync(log, 'utf8').trim().split('\n').map(line => JSON.parse(line));
+      assert.deepEqual(calls.filter(c => c.method === 'session/prompt').map(c => c.params.sessionId), ['agy-conv-1', 'agy-conv-1']);
+      assert.ok(!calls.some(c => c.method === 'session/cancel'));
+    });
+  }
+});

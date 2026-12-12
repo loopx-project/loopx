@@ -1725,6 +1725,18 @@ def test_domain_pack_tree_checks_manifest_binding_without_running_leaves(
         if error_code is not None:
             assert response["violations"][0]["code"] == error_code
 
+    for new_runner in ("paired_abba", "out_of_tree_seal"):
+        swapped_benchmarks = [
+            {
+                **bench,
+                "leafBindings": [
+                    {**leaf, "runner": new_runner} for leaf in bench["leafBindings"]
+                ],
+            }
+            for bench in request["tree"]["benchmarks"]
+        ]
+        validate({**request, "tree": {**request["tree"], "benchmarks": swapped_benchmarks}}, 0)
+
     tree = request["tree"]
     primary, other = tree["domains"]
     broken_membership = [

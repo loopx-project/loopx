@@ -89,6 +89,7 @@ import {
 import { refreshExternalDelivery } from "./refresh_external_delivery.ts";
 import { BLOCKED_WAIT_REQUEST_SCHEMA, prepareBlockedWait, RECEIPT_BOUND_WAIT_REQUEST_SCHEMA, projectReceiptBoundWait, isMonitorUnavailableWait } from "./blocked_wait.ts";
 import {nativeChildReportAdmission} from "../capabilities/native_child_admission.ts";
+import {EffectiveAction} from "./effective_action.generated.ts";
 import {
   projectSemanticReplanGuard,
   SEMANTIC_REPLAN_GUARD_SCHEMA,
@@ -818,6 +819,36 @@ function admissionHeartbeatReceipt(
   return entries.length === 0
     ? null
     : selectAdmissionHeartbeatReceipt(identity.goal_id, identity.agent_id, entries);
+}
+
+type AdmittedClaimLeaseEpoch = {
+  claimLeaseEpoch: number | null;
+  legacyClaimOnlyAdmission: boolean;
+};
+
+function admittedClaimLeaseEpoch(receipt: JsonObject | null, todoId: string | null): AdmittedClaimLeaseEpoch {
+  const facts = details(receipt);
+  if (todoId === null || normalizeTodoId(facts.selected_todo_id) !== todoId ||
+      facts.prepared_lease_required !== true || facts.ok !== true || facts.should_run !== true ||
+      facts.must_attempt_work !== true || facts.quiet_noop_allowed !== false ||
+      facts.delivery_allowed !== false || facts.closeout_required !== false) {
+    return {claimLeaseEpoch: null, legacyClaimOnlyAdmission: false};
+  }
+
+  const epoch = facts.claim_lease_epoch;
+  if (epoch === undefined) {
+    // Older claim-only receipts did not record claim_lease_epoch; surface a
+    // dedicated legacy flag instead of assuming generation 1.
+    return {
+      claimLeaseEpoch: null,
+      legacyClaimOnlyAdmission: receipt?.status === EffectiveAction.NORMAL_RUN &&
+        facts.quota_command === "should-run" && facts.interaction_mode === "skip",
+    };
+  }
+  if (typeof epoch !== "number" || !Number.isSafeInteger(epoch) || epoch < 1) {
+    throw new EffectRuntimeRequestError("Task claim admission has a malformed lease epoch", "malformed_settlement_state");
+  }
+  return {claimLeaseEpoch: epoch, legacyClaimOnlyAdmission: false};
 }
 
 function heartbeatValidationEvent(
@@ -1593,6 +1624,11 @@ function readQuotaSettlementFromRequest(
     throw new EffectRuntimeRequestError("lease takeover original admission is unavailable", "malformed_settlement_state");
   }
   const preparedLease = heartbeatPreparedLease(receiptDetails);
+  const claimAdmission = preparedLease === null
+    ? admittedClaimLeaseEpoch(admissionReceipt, identity.todo_id)
+    : {claimLeaseEpoch: null, legacyClaimOnlyAdmission: false};
+  const claimLeaseEpoch = claimAdmission.claimLeaseEpoch;
+  const legacyClaimOnlyAdmission = claimAdmission.legacyClaimOnlyAdmission;
   if (Object.hasOwn(receiptDetails, "prepared_lease_required") && receiptDetails.prepared_lease_required !== true) {
     throw new EffectRuntimeRequestError("Turn readiness requirement is malformed", "malformed_settlement_state");
   }
@@ -1879,6 +1915,8 @@ function readQuotaSettlementFromRequest(
     ...(nextActionBasis === undefined ? {} : {admission_next_action_basis: nextActionBasis}),
     ...(preparedLease === null ? {} : {prepared_lease: preparedLease}),
     ...(receiptDetails.prepared_lease_required === true ? {prepared_lease_required: true} : {}),
+    ...(claimLeaseEpoch === null ? {} : {claim_lease_epoch: claimLeaseEpoch}),
+    ...(legacyClaimOnlyAdmission ? {legacy_claim_only_admission: true} : {}),
     ...(request.inbox_observed_directory_sha256 && admittedDirectory !== undefined
       ? {native_inbox_directory_matches: admittedDirectory === request.inbox_observed_directory_sha256} : {}),
     admission_recorded_at: typeof admissionReceipt?.recorded_at === "string"

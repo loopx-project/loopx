@@ -9,7 +9,7 @@ import {DatabaseSync} from "node:sqlite";
 import type {JsonObject} from "../../loopx/control_plane/effect_program.ts";
 import {readCollaborationInbox} from "../../loopx/control_plane/collaboration/inbox_read.ts";
 import {acquireFileMutationLock, mutationLockOwner, releaseFileMutationLock} from "../../loopx/control_plane/effect_runtime_io.ts";
-import {peerMessage, updatePeerReceiver, withPeerMailbox} from "../../loopx/control_plane/collaboration/inbox_sqlite_reader.ts";
+import {isPeerMailboxBusy, peerMessage, updatePeerReceiver, withPeerMailbox} from "../../loopx/control_plane/collaboration/inbox_sqlite_reader.ts";
 
 const ref = {goal_id: "research", goal_instance_id: "ginst_" + "a".repeat(32)};
 // Addresses captured from the shipped Python storage codec, including its spaces.
@@ -769,4 +769,24 @@ test("reconciliation includes historical admissions with unknown dispatch and ag
   assert.equal(item.age_seconds, null);
   assert.equal(item.escalation_due, null);
   assert.deepEqual(paths.map(path => readFileSync(path)), before);
+});
+
+test("isPeerMailboxBusy detects base and extended SQLITE_BUSY errors", () => {
+  assert.equal(isPeerMailboxBusy(Object.assign(new Error("busy"), {code: "ERR_SQLITE_ERROR", errcode: 5})), true);
+  assert.equal(isPeerMailboxBusy(Object.assign(new Error("busy"), {code: "ERR_SQLITE_ERROR", errcode: 261})), true);
+  assert.equal(isPeerMailboxBusy(Object.assign(new Error("corrupt"), {code: "ERR_SQLITE_ERROR", errcode: 11})), false);
+  assert.equal(isPeerMailboxBusy(new Error("other")), false);
+});
+
+test("pending scan yields to the event loop when the 2ms slice elapses below 128 items", async t => {
+  const f = fixture(t);
+  for (let n = 1; n <= 3; n++) f.publish(n);
+  let clock = 0;
+  t.mock.method(performance, "now", () => (clock += 3));
+  let yielded = false;
+  const pending = f.call("pending");
+  setImmediate(() => { yielded = true; });
+  const page = (await pending).result as JsonObject;
+  assert.equal((page.items as JsonObject[]).length, 3);
+  assert.equal(yielded, true);
 });

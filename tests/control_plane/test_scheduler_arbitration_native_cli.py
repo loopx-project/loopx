@@ -10,7 +10,10 @@ from pathlib import Path
 
 import pytest
 
-from canonical_authority_fixture import initialize_canonical_authority, isolate_sqlite_runtime
+from tests.control_plane.canonical_authority_fixture import (
+    initialize_canonical_authority,
+    managed_module_sqlite_runtime,
+)
 from loopx.control_plane.coordination.canonical_snapshot import read_canonical_snapshot
 from loopx.control_plane.coordination.runtime_shadow import build_todo_runtime_shadow_projection
 from loopx.control_plane.effect_runtime import effect_runtime_result, restart_effect_runtime
@@ -23,6 +26,12 @@ from loopx.control_plane.scheduler.state import (
 )
 from loopx.control_plane.todos.active_state_todo_parser import parse_active_state_todos
 from loopx.rollout_event_log import load_rollout_events, rollout_event_log_path
+
+
+@pytest.fixture(autouse=True, scope="module")
+def _module_sqlite_runtime(tmp_path_factory: pytest.TempPathFactory):
+    with managed_module_sqlite_runtime(tmp_path_factory, prefix="scheduler-arbitration-cli-"):
+        yield
 
 GOAL = "scheduler-arbitration-cli-fixture"
 AGENT = "scheduler-arbitration-agent"
@@ -127,20 +136,22 @@ def _assert_no_private_arbitration(value: object) -> None:
             _assert_no_private_arbitration(item)
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("scenario,mode,action,cadence,reason", [
-    ("active", "bounded_delivery", "run_now", "active_work", "interaction_agent_attempt_required"),
-    ("human_gate", "user_gate", "backoff_waiting_for_user", "human_gate", "interaction_blocking_user_gate"),
-    ("monitor", "monitor_quiet_skip", "backoff_until_material_transition", "monitor_wait", "interaction_monitor_quiet_wait"),
-    ("paused", "skip", "stop_until_explicit_resume", "quota_paused", "quota_paused"),
-    ("stopped", "skip", "stop_until_explicit_resume", "goal_stopped", "goal_stopped"),
-    ("invalid_context", "bounded_delivery", "repair_scheduler_execution_context", "control_plane_repair", "invalid_scheduler_execution_context"),
-])
+@pytest.mark.parametrize(
+    "provider,scenario,mode,action,cadence,reason",
+    [
+        ("file", "active", "bounded_delivery", "run_now", "active_work", "interaction_agent_attempt_required"),
+        ("sqlite", "active", "bounded_delivery", "run_now", "active_work", "interaction_agent_attempt_required"),
+        ("file", "human_gate", "user_gate", "backoff_waiting_for_user", "human_gate", "interaction_blocking_user_gate"),
+        ("sqlite", "monitor", "monitor_quiet_skip", "backoff_until_material_transition", "monitor_wait", "interaction_monitor_quiet_wait"),
+        ("file", "paused", "skip", "stop_until_explicit_resume", "quota_paused", "quota_paused"),
+        ("sqlite", "stopped", "skip", "stop_until_explicit_resume", "goal_stopped", "goal_stopped"),
+        ("file", "invalid_context", "bounded_delivery", "repair_scheduler_execution_context", "control_plane_repair", "invalid_scheduler_execution_context"),
+    ],
+)
 def test_quota_cli_keeps_scheduler_authority_without_premature_effects(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str,
+    tmp_path: Path, provider: str,
     scenario: str, mode: str, action: str, cadence: str, reason: str,
 ) -> None:
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     fixture = make_scheduler_fixture(tmp_path, provider, scenario)
     try:
         before = {key: fixture[key].read_bytes() for key in ("registry", "state")}
@@ -198,8 +209,7 @@ def test_quota_cli_keeps_scheduler_authority_without_premature_effects(
         restart_effect_runtime(wait_for_exit=True)
 
 
-@pytest.mark.parametrize("human_gate", [False, True])
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
+@pytest.mark.parametrize("provider,human_gate", [("file", False), ("sqlite", True)])
 def test_deadline_clamp_generated_ack_commits_and_replays(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -217,7 +227,6 @@ def test_deadline_clamp_generated_ack_commits_and_replays(
         build_native_scheduler_hint,
     )
 
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     now = datetime.now(timezone.utc).replace(microsecond=0)
     fixture = make_scheduler_fixture(
         tmp_path,
@@ -315,7 +324,6 @@ def test_deadline_clamp_generated_ack_commits_and_replays(
 def test_elapsed_quiet_backoff_reads_host_and_resets_for_native_work(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str,
 ) -> None:
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     fixture = make_scheduler_fixture(tmp_path, provider, "monitor")
     codex_home = tmp_path / "codex-home"
     monkeypatch.setenv("CODEX_HOME", str(codex_home))

@@ -494,7 +494,7 @@ Capability 仍须应用自己的 policy 和 authority check，再提出 typed tr
 | Goal state 与 status | 跟踪 active state、todo、claim、gate、evidence、run history 和首屏关注点。 | `loopx status`、`loopx diagnose`、`loopx review-packet` |
 | Quota 与 interaction contract | 决定一轮应该执行、提问、等待、自修复还是静默。 | `loopx quota should-run`、[Quota Allocation](docs/quota-allocation.md) |
 | Agent runtime bridge | 让 Codex App、Codex CLI、Claude Code 和 generic worker 服从同一 guard。 | `loopx heartbeat-prompt`、`loopx codex-cli-bootstrap-message`、`loopx worker-bridge` |
-| Operator surface | 呈现紧凑状态，但不让浏览器成为状态事实源。 | `loopx serve-status`、[Dashboard](apps/presentation/dashboard/README.md) |
+| Operator surface | 呈现紧凑状态，但不让浏览器成为状态事实源。 | `loopx serve-status`、[Dashboard](deprecated/dashboard/README.md) |
 | External projection | 把 todo / gate 投影到协作表面，同时保持 LoopX 权威。 | `loopx lark-kanban`、[Lark Kanban adapter](docs/integrations/lark-kanban-control-plane-adapter.md) |
 | Domain capability | 打包 Issue Fix、内容运营、value connector、ML 实验、benchmark 与 Explore 等可重复泳道。 | `loopx issue-fix`、`loopx content-ops`、`loopx value-connectors`、`loopx ml-experiment`、`loopx benchmark`、[Explore](loopx/capabilities/explore/README.md) |
 | 实验性上下文学习 | 通过 ignored、默认关闭的项目配置，为明确注册的 agent 试用 provider-neutral Reward Memory；OpenViking 是 provider 之一。 | `loopx reward-memory experiment-status`、[Reward Memory 中文架构](loopx/capabilities/reward_memory/README.zh-CN.md) |
@@ -619,7 +619,7 @@ builder 使用 analyst 的产物实现方案，交给 reviewer 独立审阅，�
 
 ### App 与 Projection
 
-- 本地 read-first UI：[Dashboard Guide](apps/presentation/dashboard/README.md)
+- 本地 read-first UI：[Dashboard Guide](deprecated/dashboard/README.md)
 - 公开产品概览：[产品首页](https://loopx-project.github.io/loopx/)
 - 文档门户：[线上文档](https://loopx-project.github.io/loopx/docs/)
 - 飞书投影：[Lark Kanban Adapter](docs/integrations/lark-kanban-control-plane-adapter.md)
@@ -707,7 +707,7 @@ LoopX 当前有三个活跃战略计划和一个架构与研究孵化器。这�
 - [Quota Allocation](docs/quota-allocation.md)与
   [Heartbeat Automation Prompt](docs/heartbeat-automation-prompt.md)：scheduler
   eligibility、spend 和定时续跑。
-- [Dashboard](apps/presentation/dashboard/README.md)与
+- [Dashboard](deprecated/dashboard/README.md)与
   [Status Data Contract](docs/status-data-contract.md)：面向操作者的状态与投影契约。
 - [Release Readiness](docs/product/release-readiness.md)：安装升级、兼容性 gate、
   release note 和稳定表面。

@@ -88,6 +88,8 @@ export interface ManagerCapabilities {
   selectedAgentId: string | null;
   runtimeProfile: 'trusted_owner' | 'restricted' | null;
   selectionPolicy: 'preferred' | 'pinned' | 'flexible' | null;
+  endpointSource?: string | null;
+  configuredEndpoint?: string | null;
   eligibleEndpoints: string[];
   adapters: ManagerAdapter[];
   /** Available adapters the person can switch the steward to under the current policy. */
@@ -95,6 +97,62 @@ export interface ManagerCapabilities {
 }
 
 export const TRUSTED_OWNER_ENDPOINTS = new Set(['codex', 'antigravity']);
+
+export interface StewardHostContainerEnv {
+  search?: string;
+  hash?: string;
+  userAgent?: string;
+  hostContainer?: string | null;
+  hasAntigravityGlobal?: boolean;
+}
+
+/** Detect whether Workbench is mounted inside an Antigravity plugin/webview container. */
+export function detectStewardHostContainer(env?: StewardHostContainerEnv): 'antigravity' | null {
+  const hostAttr = env?.hostContainer ?? (typeof document !== 'undefined' ? document.documentElement?.dataset?.hostContainer : null);
+  if (typeof hostAttr === 'string' && hostAttr.trim().toLowerCase() === 'antigravity') return 'antigravity';
+
+  const hasGlobal = env?.hasAntigravityGlobal ?? (
+    typeof window !== 'undefined'
+    && Boolean((window as unknown as Record<string, unknown>).__ANTIGRAVITY__)
+  );
+  if (hasGlobal) return 'antigravity';
+
+  const search = env?.search ?? (typeof window !== 'undefined' ? window.location?.search ?? '' : '');
+  const hash = env?.hash ?? (typeof window !== 'undefined' ? window.location?.hash ?? '' : '');
+  for (const raw of [search, hash.includes('?') ? hash.slice(hash.indexOf('?')) : '']) {
+    if (!raw) continue;
+    try {
+      const params = new URLSearchParams(raw.startsWith('?') ? raw : `?${raw}`);
+      for (const key of ['host', 'container', 'host_container']) {
+        if (params.get(key)?.trim().toLowerCase() === 'antigravity') return 'antigravity';
+      }
+    } catch {
+      // Ignore malformed query/hash fragments.
+    }
+  }
+
+  const ua = env?.userAgent ?? (typeof navigator !== 'undefined' ? navigator.userAgent ?? '' : '');
+  if (/\bAntigravity\b/i.test(ua)) return 'antigravity';
+  return null;
+}
+
+/**
+ * When opening the steward fails because the unconfigured shipped default (codex) is not installed,
+ * return the ready Antigravity adapter for one automatic recovery attempt. Never overrides an
+ * explicit machine configuration, pinned policy, or explicit user agent selection.
+ */
+export function selectUnconfiguredStewardAutoRecovery(
+  cause: unknown,
+  capabilities: ManagerCapabilities | null,
+  explicitlySelectedAgent?: string,
+): ManagerAdapter | null {
+  if (explicitlySelectedAgent || !capabilities) return null;
+  if (!(cause instanceof ManagerError) || cause.code !== 'agent_endpoint_unavailable') return null;
+  if (capabilities.selectionPolicy === 'pinned') return null;
+  if (capabilities.endpointSource !== 'product_default') return null;
+  if (capabilities.configuredEndpoint) return null;
+  return capabilities.availableAlternatives.find(a => a.available && a.agentId === 'antigravity') ?? null;
+}
 
 async function call<T>(token: string | undefined, path: string, init: RequestInit = {}): Promise<T> {
   const res = await fetch(loopxApiPath(path), {
@@ -114,9 +172,13 @@ export async function openManagerSession(
   token: string | undefined,
   signal?: AbortSignal,
   agentId?: string,
+  hostContainer: 'antigravity' | null = detectStewardHostContainer(),
 ): Promise<{ sessionId: string; messages: ManagerMessage[]; activeTurn: ManagerActiveTurn | null; historyPage: ManagerHistoryPage | null }> {
   const created = await call<{ session_id: string }>(token, '/api/loopx/api/chat/sessions', {
-    method: 'POST', body: JSON.stringify({ context_kind: 'manager', ...(agentId ? { agent_id: agentId } : {}) }), signal,
+    method: 'POST',
+    headers: !agentId && hostContainer ? { 'X-LoopX-Host-Container': hostContainer } : undefined,
+    body: JSON.stringify({ context_kind: 'manager', ...(agentId ? { agent_id: agentId } : {}) }),
+    signal,
   });
   if (!created.session_id) throw new ManagerError(502, 'bad_session_answer', 'the core did not name the manager session');
   const snapshot = await readManagerSessionSnapshot(token, created.session_id, signal);
@@ -129,15 +191,27 @@ export async function openManagerSession(
 }
 
 /** Read the core's adapter readiness and steward channel policy when opening the steward fails. */
-export async function readManagerCapabilities(token: string | undefined, failedAgentId?: string | null, signal?: AbortSignal): Promise<ManagerCapabilities | null> {
+export async function readManagerCapabilities(
+  token: string | undefined,
+  failedAgentId?: string | null,
+  signal?: AbortSignal,
+  hostContainer: 'antigravity' | null = detectStewardHostContainer(),
+): Promise<ManagerCapabilities | null> {
   try {
-    const raw = await call<Record<string, unknown>>(token, '/api/loopx/api/chat/capabilities', { signal });
+    const raw = await call<Record<string, unknown>>(token, '/api/loopx/api/chat/capabilities', {
+      headers: hostContainer ? { 'X-LoopX-Host-Container': hostContainer } : undefined,
+      signal,
+    });
     const manager = typeof raw.manager === 'object' && raw.manager !== null ? raw.manager as Record<string, unknown> : {};
     const runtime = typeof manager.runtime === 'object' && manager.runtime !== null ? manager.runtime as Record<string, unknown> : {};
     const binding = typeof manager.channel_binding === 'object' && manager.channel_binding !== null ? manager.channel_binding as Record<string, unknown> : {};
     const runtimeProfile = runtime.runtime_profile === 'trusted_owner' || runtime.runtime_profile === 'restricted' ? runtime.runtime_profile : null;
     const selectionPolicy = binding.selection_policy === 'preferred' || binding.selection_policy === 'pinned' || binding.selection_policy === 'flexible'
       ? binding.selection_policy : null;
+    const endpointSource = typeof binding.executor_endpoint_source === 'string' && binding.executor_endpoint_source
+      ? binding.executor_endpoint_source : null;
+    const configuredEndpoint = typeof binding.configured_endpoint === 'string' && binding.configured_endpoint
+      ? binding.configured_endpoint : null;
     const selectedAgentId = typeof binding.executor_endpoint === 'string' && binding.executor_endpoint ? binding.executor_endpoint : (failedAgentId ?? null);
     const eligibleEndpoints = Array.isArray(binding.eligible_endpoints)
       ? binding.eligible_endpoints.filter((x): x is string => typeof x === 'string' && x.length > 0) : [];
@@ -159,7 +233,7 @@ export async function readManagerCapabilities(token: string | undefined, failedA
     const availableAlternatives = selectionPolicy === 'pinned'
       ? []
       : adapters.filter(a => a.available && a.agentId !== excluded && (selectionPolicy !== 'flexible' || eligibleEndpoints.includes(a.agentId)));
-    return { selectedAgentId, runtimeProfile, selectionPolicy, eligibleEndpoints, adapters, availableAlternatives };
+    return { selectedAgentId, runtimeProfile, selectionPolicy, endpointSource, configuredEndpoint, eligibleEndpoints, adapters, availableAlternatives };
   } catch {
     return null;
   }

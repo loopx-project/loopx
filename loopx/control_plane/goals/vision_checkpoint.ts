@@ -1,3 +1,4 @@
+import {compactPythonWhitespace} from "../coordination/python_whitespace.ts";
 import {settlementIdentityPayload, type JsonObject, type SettlementIdentity} from "../effect_program.ts";
 import { EffectRuntimeRequestError } from "../effect_runtime_errors.ts";
 import {jsonObject} from "../runtime_decode.ts";
@@ -12,7 +13,7 @@ import {
   type DeliveryOutcome,
 } from "../work_items/delivery_outcome.ts";
 
-import {normalizeStrideDecision, STRIDE_DECISION_SCHEMA, RECORDED_STRIDE_SCHEMA, STRIDE_PROBE_LIMITS, STRIDE_META_GOAL_LIMITS, STRIDE_AXIS_NAMES, STRIDE_PLAN_LIMIT, STRIDE_REASON_LIMIT, STRIDE_REVIEW_LIMIT} from "../work_items/stride_policy.ts";
+import {normalizeStrideDecision, STRIDE_DECISION_SCHEMA, COMPACT_STRIDE_DECISION_SCHEMA, RECORDED_STRIDE_SCHEMA, STRIDE_PROBE_LIMITS, STRIDE_META_GOAL_LIMITS, STRIDE_AXIS_NAMES, STRIDE_PLAN_LIMIT, STRIDE_COMPACT_AXIS_LIMIT, STRIDE_REASON_LIMIT, STRIDE_REVIEW_LIMIT} from "../work_items/stride_policy.ts";
 import lifecycle from "../goal_vision_lifecycle.json" with {type: "json"};
 
 export const VISION_REFRESH_REQUEST_SCHEMA = "loopx_vision_refresh_request_v0";
@@ -192,7 +193,7 @@ const BASIC_CREDENTIAL_VALUE =
 // value shape. The tie between the quantifier and OPAQUE_VALUE_MIN_LENGTH is
 // asserted in the corpus test instead of built into the pattern here.
 export const CONNECTED_CREDENTIAL_VALUE_SHAPE =
-  /\b(?:Bearer|token|password|secret)(?:\s*[,;-]|\s+(?:set\s+to|is|are|was|were|set|to|of|with)\b|\s)\s*(?:(?=[A-Za-z0-9._~+\/=-]*[0-9+\/=])[A-Za-z0-9._~+\/=-]+|[A-Za-z]{16,})/i;
+  /\b(?!(?:Bearer|token)\s+[1-5][0-9]{2}(?![A-Za-z0-9._~+\/=-]))(?:Bearer|token|password|secret)(?:\s*[,;-]|\s+(?:set\s+to|is|are|was|were|set|to|of|with)\b|\s)\s*(?:(?=[A-Za-z0-9._~+\/=-]*[0-9+\/=])[A-Za-z0-9._~+\/=-]+|[A-Za-z]{16,})/i;
 export const QUOTED_CREDENTIAL_VALUE_SHAPE =
   /\b(?:Bearer|token|password|secret)(?:\s*[,;-]|\s+(?:set\s+to|is|are|was|were|set|to|of|with)\b|\s)\s*["'][^"'\n]+["']/i;
 const LABELED_CREDENTIAL_ASSIGNMENT = /\b(?:Bearer|token|password|secret)["']?\s*[:=]/i;
@@ -201,11 +202,26 @@ const LABELED_CREDENTIAL_ASSIGNMENT = /\b(?:Bearer|token|password|secret)["']?\s
 // Python detector -- a raw remote location -- is deliberately not ported: it is
 // outside the internal-state policy, and the per-face URL decision is the
 // caller-migration work still open in #5136.
-const SECRET_LIKE_SHAPE = new RegExp("(?:\\bbearer\\s+[a-z0-9._~+/=-]{16,}|\\b[a-z][a-z0-9+.-]*://[^/\\s:@`'\\\"<>]+:[^/\\s@`'\\\"<>]+@[^\\s`'\\\"<>]*|\\b(?:(?:aws[_-]?)?secret[_-]?access[_-]?key|(?:access|api|secret)[_-]?key)[\\\"']?\\s*[=:]\\s*[\\\"']?[^\\s`'\\\"<>]+|\\b(?:ak|sk)[\\\"']?\\s*[=:]\\s*[\\\"']?[^\\s`'\\\"<>]+|(?<![a-z0-9_])(?:ak|sk)[-_=:][a-z0-9_=-]{10,}|\\bgh[pousr]_[a-z0-9]{16,}\\b|\\bgithub_pat_[a-z0-9_]{20,}|\\b(?:akia|asia)[a-z0-9]{16}\\b|\\bxox[baprs]-[a-z0-9-]{10,}|\\baiza[a-z0-9_-]{20,}|\\b(?:sk|rk)_(?:live|test)_[a-z0-9]{12,}|\\bsk-(?:proj|svcacct|admin)-[a-z0-9_-]{20,}|\\bsk-ant-[a-z0-9_-]{20,}|\\bnpm_[a-z0-9]{20,}|\\bpypi-[a-z0-9_-]{20,}|\\beyj[a-z0-9_-]{10,}\\.[a-z0-9_-]{10,}\\.[a-z0-9_-]{10,}\\b|\\b(?:access|refresh)[_-]?token[\\\"']?\\s*[=:]\\s*[\\\"']?[^\\s`'\\\"<>]{12,}|\\b(?:password|secret)[\\\"']?\\s*[=:]\\s*[\\\"']?[^\\s`'\\\"<>]{12,}|-{3,}\\s*BEGIN (?:[A-Z]+ )?PRIVATE KEY[\\s\\S]*?(?:-{3,}\\s*END (?:[A-Z]+ )?PRIVATE KEY-{3,}|$)|\\btoken[\\\"']?\\s*[=:]\\s*[\\\"']?[^\\s`'\\\"<>]{12,})", "i");
+const SECRET_LIKE_SHAPE = new RegExp("(?:\\bbearer\\s+[a-z0-9._~+/=-]{16,}|(?<![a-z0-9+.-])(?:(?:(?<=\\w)[a-z][a-z0-9]*|[0-9][a-z0-9]*)?[+.-]+(?:[0-9][a-z0-9]*[+.-]+)*)?\\b[a-z][a-z0-9+.-]*://[^/\\s:@`'\\\"<>]+:[^/\\s@`'\\\"<>]+@[^\\s`'\\\"<>]*|\\b(?:(?:aws[_-]?)?secret[_-]?access[_-]?key|(?:access|api|secret)[_-]?key)[\\\"']?\\s*[=:]\\s*[\\\"']?[^\\s`'\\\"<>]+|\\b(?:ak|sk)[\\\"']?\\s*[=:]\\s*[\\\"']?[^\\s`'\\\"<>]+|(?<![a-z0-9_])(?:ak|sk)[-_=:][a-z0-9_=-]{10,}|\\bgh[pousr]_[a-z0-9]{16,}\\b|\\bgithub_pat_[a-z0-9_]{20,}|\\b(?:akia|asia)[a-z0-9]{16}\\b|\\bxox[baprs]-[a-z0-9-]{10,}|\\baiza[a-z0-9_-]{20,}|\\b(?:sk|rk)_(?:live|test)_[a-z0-9]{12,}|\\bsk-(?:proj|svcacct|admin)-[a-z0-9_-]{20,}|\\bsk-ant-[a-z0-9_-]{20,}|\\bnpm_[a-z0-9]{20,}|\\bpypi-[a-z0-9_-]{20,}|\\beyj[a-z0-9_-]{10,}\\.[a-z0-9_-]{10,}\\.[a-z0-9_-]{10,}\\b|\\b(?:access|refresh)[_-]?token[\\\"']?\\s*[=:]\\s*[\\\"']?[^\\s`'\\\"<>]{12,}|\\b(?:password|secret)[\\\"']?\\s*[=:]\\s*[\\\"']?[^\\s`'\\\"<>]{12,}|-{3,}\\s*BEGIN (?:[A-Z]+ )?PRIVATE KEY[\\s\\S]*?(?:-{3,}\\s*END (?:[A-Z]+ )?PRIVATE KEY-{3,}|$)|\\btoken[\\\"']?\\s*[=:]\\s*[\\\"']?[^\\s`'\\\"<>]{12,})", "i");
 const LOCAL_PATH_SHAPE = new RegExp("(?<![:/A-Za-z0-9])(?:/{1,}(?:Users|home|Volumes|private|tmp|var|etc|opt|srv|mnt|root|data|workspace|workspaces)/(?:[^\\s`'\\\"<>]+)?|[A-Za-z]:[\\\\/](?:[^\\s`'\\\"<>]+)?|\\\\\\\\[A-Za-z0-9_.-]+\\\\[^\\s`'\\\"<>]+)", "i");
 const HTTP_URL_SURFACE = /\bhttps?:\/\/[^\s`'"<>]+/giu;
 const maskHttpUrlPaths = (value: string): string =>
   value.replace(HTTP_URL_SURFACE, match => " ".repeat(match.length));
+export function publicSafeCompactText(value: unknown, limit = 220): string | null {
+  if (!pythonTruthyJsonValue(value)) return null;
+  const raw = typeof value === "string" ? value : pythonJsonRepr(value);
+  const compact = compactPythonWhitespace(raw);
+  if (!compact) return null;
+  const chars = Array.from(compact);
+  const text = chars.length <= limit
+    ? compact
+    : `${chars.slice(0, Math.max(0, limit - 1)).join("").replace(/[\s\u0085\u001c-\u001f]+$/u, "")}…`;
+  if (!text) return null;
+  if (LOCAL_PATH_SHAPE.test(maskHttpUrlPaths(text)) || SECRET_LIKE_SHAPE.test(text)) {
+    return null;
+  }
+  return text;
+}
 export const CREDENTIAL_WORD_PATTERNS: RegExp[] = [/\bBearer\b/i, /\bpassword\b/i, /\bsecret\b/i];
 const HOME_DIRECTORY_TEXT_PATTERN = /\/Users\//;
 export const PRIVATE_TEXT_PATTERNS: RegExp[] = [
@@ -693,10 +709,10 @@ function prepareVisionRefresh(request: VisionRefreshPrepareRequest): JsonObject 
     for (const [field, value] of Object.entries(container)) {
       if (prefix === "agent_vision" && field === "path_delta") continue;
       if (prefix === "agent_vision" && field === "stride_decision") continue;
-      if (field === STRIDE_DECISION_SCHEMA || field === RECORDED_STRIDE_SCHEMA ||
+      if (field === STRIDE_DECISION_SCHEMA || field === COMPACT_STRIDE_DECISION_SCHEMA || field === RECORDED_STRIDE_SCHEMA ||
           (prefix === "agent_vision.vision_patch" && field === "stride_decision") ||
           (typeof value === "object" && value !== null && !Array.isArray(value) &&
-           [STRIDE_DECISION_SCHEMA, RECORDED_STRIDE_SCHEMA].includes(String((value as JsonObject).schema_version)))) {
+           [STRIDE_DECISION_SCHEMA, COMPACT_STRIDE_DECISION_SCHEMA, RECORDED_STRIDE_SCHEMA].includes(String((value as JsonObject).schema_version)))) {
         throw new EffectRuntimeRequestError(`${prefix}.${field} must be supplied as agent_vision.stride_decision`);
       }
       if (field === GOAL_PATH_DELTA_SCHEMA_VERSION ||
@@ -833,6 +849,17 @@ function prepareVisionRefresh(request: VisionRefreshPrepareRequest): JsonObject 
     if (strideDecision.schema_version === STRIDE_DECISION_SCHEMA) for (const axis of STRIDE_AXIS_NAMES) {
       fieldLimits[`stride_decision.axes.${axis}.plan`] = STRIDE_PLAN_LIMIT;
       fieldLimits[`stride_decision.axes.${axis}.reason`] = STRIDE_REASON_LIMIT;
+    }
+    if (strideDecision.schema_version === COMPACT_STRIDE_DECISION_SCHEMA) {
+      const axesObj = (strideDecision.axes ?? {}) as JsonObject;
+      for (const axis of STRIDE_AXIS_NAMES) {
+        if (typeof axesObj[axis] === "string") {
+          fieldLimits[`stride_decision.axes.${axis}`] = STRIDE_COMPACT_AXIS_LIMIT;
+        } else {
+          fieldLimits[`stride_decision.axes.${axis}.plan`] = STRIDE_PLAN_LIMIT;
+          fieldLimits[`stride_decision.axes.${axis}.reason`] = STRIDE_REASON_LIMIT;
+        }
+      }
     }
     if (strideDecision.previous_review) fieldLimits["stride_decision.previous_review.lesson"] = STRIDE_REVIEW_LIMIT;
     if (strideDecision.meta_goal) for (const [field, limit] of Object.entries(STRIDE_META_GOAL_LIMITS)) {

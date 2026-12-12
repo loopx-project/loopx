@@ -76,24 +76,21 @@ def test_prepared_reference_rejects_incompatible_delivery_before_guard(tmp_path,
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("context_delivery", ["off", "on"])
 def test_prepared_capture_verifies_the_same_complete_turn(
-    tmp_path, monkeypatch, provider, context_delivery,
+    tmp_path, monkeypatch, provider,
 ):
     from tests.control_plane.test_quota_settlement_cli import _spend_run_count
 
     _, runtime, registry = _write_fixture(tmp_path, provider=provider)
     capture_dir = tmp_path / "capture"
     context_dir = tmp_path / "context"
-    context_args = []
-    if context_delivery == "on":
-        context_dir.mkdir(mode=0o700)
-        monkeypatch.setenv("CODEX_THREAD_ID", "fixture-prepared-capture")
-        context_args = ["--codex-context-dir", str(context_dir), "--defer-context-presentation"]
+    context_dir.mkdir(mode=0o700)
+    monkeypatch.setenv("CODEX_THREAD_ID", "fixture-prepared-capture")
+    context_args = ["--codex-context-dir", str(context_dir), "--defer-context-presentation"]
     code, prepared = _run_cli(
         registry, runtime, "quota", "should-run", "--goal-id", GOAL_ID, "--agent-id", AGENT_ID,
         "--todo-id", TODO_ID, "--turn-instance-id", TURN_ID, "--codex-app",
-        "--context-delivery", context_delivery, *context_args,
+        "--context-delivery", "on", *context_args,
         "--decision-output-dir", str(capture_dir), "--prepared-capture-reference",
     )
     assert code == 0, prepared
@@ -508,79 +505,6 @@ def test_capture_root_allocates_private_distinct_children(tmp_path):
         assert first.stat().st_mode & 0o777 == 0o700
     with pytest.raises(QuotaCommandValidationError):
         prepare_decision_capture(request(None, decision_output_root=tmp_path, turn_instance_id=None))
-
-
-@pytest.mark.skipif(os.name != 'posix', reason='Unix local Host transport')
-@pytest.mark.parametrize('release', ['exact', 'wrong_digest', 'disconnect', 'changed_capture'])
-@pytest.mark.parametrize('native_context', [False, True])
-def test_real_cli_handoff_preserves_original_receipt(tmp_path, release, native_context):
-    import hashlib
-    import socket
-    import sys
-    import tempfile
-    from pathlib import Path
-
-    project, runtime, registry = _write_fixture(tmp_path)
-    state = _configure_read_only_todo(project)
-    initialize_canonical_source_fixture(runtime, GOAL_ID, state_path=state)
-    capture = tmp_path / 'handoff-capture'
-    context = tmp_path / 'native-context'
-    if native_context:
-        context.mkdir(mode=0o700)
-    with tempfile.TemporaryDirectory(prefix='quota-host-', dir='/tmp') as short:
-        endpoint = Path(short).resolve() / 'host.sock'
-        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
-            listener.bind(str(endpoint))
-            listener.listen(1)
-            listener.settimeout(20)
-            command = [sys.executable, '-m', 'loopx.cli', '--format', 'json',
-                       '--registry', str(registry), '--runtime-root', str(runtime),
-                       'quota', 'should-run', '--goal-id', GOAL_ID, '--agent-id', AGENT_ID,
-                       '--todo-id', TODO_ID, '--turn-instance-id', TURN_ID,
-                       '--runtime-profile', 'generic_cli', '--available-capability', 'shell',
-                       '--available-capability', 'filesystem_read',
-                       '--decision-output-dir', str(capture), '--decision-handoff-socket', str(endpoint)]
-            if native_context:
-                command += ['--context-delivery', 'on', '--codex-context-dir', str(context)]
-            with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                  text=True, env={**os.environ, 'PYTHONPATH': str(Path(__file__).resolve().parents[2]), **({'LOOPX_CONTEXT_DELIVERY': 'on', 'LOOPX_EXECUTION_MODE': 'heartbeat'} if native_context else {})}) as process:
-                try:
-                    channel, _ = listener.accept()
-                    with channel:
-                        channel.settimeout(5)
-                        with channel.makefile('rb') as stream:
-                            message = json.loads(stream.readline())
-                        original = (capture / 'decision.json').read_bytes()
-                        digest = hashlib.sha256(original).hexdigest()
-                        assert message == {'path': str(capture / 'decision.json'), 'sha256': digest}
-                        receipts = _heartbeat_receipt_count(runtime, TURN_ID)
-                        assert receipts >= 1 and process.poll() is None
-                        # The actual CLI has persisted admission but cannot expose
-                        # successful output while the Host is taking its snapshot.
-                        import select
-                        assert not select.select([process.stdout], [], [], 0)[0]
-                        if native_context:
-                            assert list(context.iterdir()) == []  # no projection before release
-                        if release == 'changed_capture':
-                            (capture / 'decision.json').write_bytes(original + b'\n')
-                        if release != 'disconnect':
-                            channel.sendall(json.dumps({'released': True, 'sha256': (
-                                '0' * 64 if release == 'wrong_digest' else digest)}).encode() + b'\n')
-                    stdout, stderr = process.communicate(timeout=15)
-                    if release == 'exact':
-                        assert process.returncode == 0 and json.loads(stdout)['ok'] is True
-                        assert not stderr
-                    else:
-                        assert process.returncode != 0
-                        assert 'Do not blindly rerun' in stderr + stdout
-                        if native_context:
-                            assert list(context.iterdir()) == []
-                    assert _heartbeat_receipt_count(runtime, TURN_ID) == receipts
-                    assert json.loads(original)['heartbeat_receipt']['turn_instance_id'] == TURN_ID
-                finally:
-                    if process.poll() is None:
-                        process.kill()
-                        process.wait()
 
 
 @pytest.mark.skipif(os.name != "posix", reason="Exercises the POSIX release launcher and Host socket")

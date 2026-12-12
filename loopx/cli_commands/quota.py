@@ -695,6 +695,10 @@ def _execute_quota_command(
         )
     except QuotaCommandValidationError as exc:
         # Only typed CLI validation diagnostics are public-safe by contract.
+        # Invalid recovery arguments can surface after reading an existing receipt.
+        # Preserve that receipt or report an uncommitted preflight, without a write.
+        if should_run_state is not None:
+            action_selection_preflight_failed = True
         payload = _export("quota_validation_failure_payload")(
             args,
             exc,

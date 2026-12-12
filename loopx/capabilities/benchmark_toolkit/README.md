@@ -1,9 +1,14 @@
 # Benchmark Toolkit
 
 `benchmark-toolkit` is LoopX's built-in, provider-neutral surface for concurrency
-admission, permission, artifact, integrity, and reusable agent-runtime boundaries
-around benchmark experiments. It does not own benchmark-family runners, result
-ledgers, or scoring adapters.
+admission, permission, artifact, integrity, frontier-model routing qualification,
+`AcceptanceTree` `MetricNode` step/token/duration efficiency receipts, and
+reusable agent-runtime boundaries around benchmark experiments. It does not own
+benchmark-family runners, result ledgers, or scoring adapters.
+
+For **Stage-2** zero-state cold-start validation (`qualify-model-route`,
+`metric-efficiency-receipt`, `audit-clean-slate`, and primitive friction return),
+see [Stage-2 Clean-Slate Qualification](../../../docs/development/stage2-clean-slate-qualification.md).
 
 ## Runner-owned capacity drain planning
 

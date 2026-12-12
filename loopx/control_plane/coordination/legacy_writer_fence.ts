@@ -18,6 +18,7 @@ import {
   requireAuthorityStoreId,
 } from "./authority_store_codec.ts";
 import {
+  COORDINATION_STATE_CONTRACT,
   LEGACY_COORDINATION_WRITER_FENCE_ENGAGE_REQUEST_SCHEMA,
   LEGACY_COORDINATION_WRITER_FENCE_RESULT_SCHEMA,
   LEGACY_COORDINATION_WRITER_FENCE_SCHEMA,
@@ -38,13 +39,15 @@ export {
 /** A cold import pins its own source and operation; it has no shadow revision. */
 export const COLD_SOURCE_IMPORT_WRITER_FENCE_SCHEMA = "loopx_cold_source_import_writer_fence_v0";
 
+const FENCE_STORAGE = COORDINATION_STATE_CONTRACT.legacy_writer_fence_storage;
+
 // Caller adapter: remediation is rendered here, never inside
 // checkLegacyCoordinationWriteAllowed, which owns only the stable typed reason
 // and the fence binding facts.  Tokens are substituted in one pass, so a data
-// value is never re-scanned for tokens.  Keep byte-identical with the Python
-// LEGACY_WRITER_FENCED_REMEDIATION.
+// value is never re-scanned for tokens.  Single-sourced from
+// coordination_state_contract_v0.json.
 export const LEGACY_WRITER_FENCED_REMEDIATION =
-  "legacy coordination writer is fenced; use the promoted canonical authority ({authority_mode}) for goal {goal_id}; fence {fence_id}; the primary record was not changed";
+  FENCE_STORAGE.fenced_remediation_template;
 
 function guardText(value: unknown, fallback: string): string {
   return typeof value === "string" && value !== "" ? value : fallback;
@@ -104,8 +107,16 @@ function runtimeRoot(value: unknown): string {
 }
 
 export function legacyCoordinationWriterFencePath(root: string, goalId: string): string {
-  const digest = createHash("sha256").update(goalId, "utf8").digest("hex").slice(0, 16);
-  return join(root, "authority-transition", "file-v0", `legacy-writer-fence-${digest}.json`);
+  const digest = createHash("sha256")
+    .update(goalId, "utf8")
+    .digest("hex")
+    .slice(0, FENCE_STORAGE.goal_digest_hex_length);
+  return join(
+    root,
+    FENCE_STORAGE.authority_transition_dir,
+    FENCE_STORAGE.file_store_dir,
+    `${FENCE_STORAGE.fence_file_prefix}-${digest}.json`,
+  );
 }
 
 export function decodeLegacyCoordinationWriterFence(value: unknown): JsonObject {

@@ -29,16 +29,14 @@ export interface ManagedExecutorOption {
   reason: string | null;
 }
 
-/** True when a Core executor can run managed turns directly or via managed-unrestricted OAR mode. */
-export function isManagedExecutorAvailable(option: ManagedExecutorOption): boolean {
-  return option.available || option.managedUnrestrictedAvailable;
+export function canLaunchManagedExecutor(item: ManagedExecutorOption): boolean {
+  return item.available || item.managedUnrestrictedAvailable;
 }
 
-/** Prefer a standard available runtime first, then managed-unrestricted runtimes (`pi`, `opencode`, `agy-cli`). */
-export function selectPreferredManagedExecutor(options: readonly ManagedExecutorOption[]): ManagedExecutorOption | undefined {
-  return options.find(item => item.available)
-    ?? options.find(item => item.managedUnrestrictedAvailable)
-    ?? options[0];
+export function selectPreferredManagedExecutor(options: readonly ManagedExecutorOption[], selectedId?: string): ManagedExecutorOption | undefined {
+  return options.find(item => item.id === selectedId && canLaunchManagedExecutor(item))
+    ?? options.find(item => item.available)
+    ?? options.find(canLaunchManagedExecutor);
 }
 
 export interface ManagedTurnControlState {

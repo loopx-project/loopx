@@ -150,10 +150,10 @@ Explore 依据。它验证声明的来源与结构，不认证 Agent 解释为�
 ### LoopX：纠正投递、恢复与可见证据
 
 工作区 steering 已在发送前保留精确 Session/Turn/文本/请求身份。
-[`retainSteeringRequest`](../../apps/presentation/dashboard/src/features/personal-workspace/steering-recovery.ts)
-检查持久回读；[输入框](../../apps/presentation/dashboard/src/features/personal-workspace/personal-workspace-page.tsx)
+[`retainSteeringRequest`](../../deprecated/dashboard/src/features/personal-workspace/steering-recovery.ts)
+检查持久回读；[输入框](../../deprecated/dashboard/src/features/personal-workspace/personal-workspace-page.tsx)
 在保存失败时不发送，响应未知的重试即使原 Turn 已结束也保留原身份；已确认未投递则
-走不同恢复路径。[存储测试](../../apps/presentation/dashboard/src/features/personal-workspace/steering-recovery.test.mjs)
+走不同恢复路径。[存储测试](../../deprecated/dashboard/src/features/personal-workspace/steering-recovery.test.mjs)
 覆盖重载、静默丢写和另一会话未保存草稿。这关闭了投递身份缺口，不证明模型改变了计划。
 
 [`recoveryDecision`](../../loopx/control_plane/turn_driver/turn_journal.ts)检查 journal 一致性，
@@ -161,7 +161,7 @@ Explore 依据。它验证声明的来源与结构，不认证 Agent 解释为�
 未知 prepared effect 沿原回读路径处理。[`continuation_adoption.ts`](../../loopx/control_plane/coordination/continuation_adoption.ts)
 把上下文采用与 lease 转移、依赖执行资格分开；恢复上下文不授权重复未知外部效果。
 
-[团队纠偏视图](../../apps/presentation/dashboard/src/features/personal-workspace/goal-team-episode.tsx)
+[团队纠偏视图](../../deprecated/dashboard/src/features/personal-workspace/goal-team-episode.tsx)
 沿显式 `revises`、`responds_to` 和下游 `uses` 关系，按需核验产物版本并展示缺失采用。
 它是实际配套入口，但没有把每个 `stride_decision` 都变成通用因果时间线。
 源码接线、投递资格、真实模型采用、独立验收和可读的产品返回仍是不同层次。
@@ -599,7 +599,7 @@ Grok 的[第三方声明](https://github.com/xai-org/grok-build/blob/2bdd1d6a636
 5. 独立验收后返回原会话。打包前端与 CLI 分开显示 queued、delivered、adopted、validated
    事实，缺失或陈旧证据不能保留成功标记。
 
-现有[纠偏证据视图](../../apps/presentation/dashboard/src/features/personal-workspace/goal-team-episode.tsx)
+现有[纠偏证据视图](../../deprecated/dashboard/src/features/personal-workspace/goal-team-episode.tsx)
 可以核验显式产物/复核/修订/采用关系，不是所有 stride decision 的通用可视历史。
 缺少前端附件提交/重试或决定到产物的连接时，仍是所属交付片段的配套工作；只有 CLI
 的前置实现应说明为部分交付。

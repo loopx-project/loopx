@@ -10,7 +10,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from copy import deepcopy
 from pathlib import Path
-from typing import Any, TypedDict, cast
+from typing import TypedDict, cast
 from uuid import uuid4
 
 from ...agent_registry import load_goal_from_registry, registered_agent_ids_for_goal
@@ -43,28 +43,21 @@ _VALID_RESULT_STATUSES = frozenset(
     {"loaded", "applied", "recovered", "replayed", "planned", "no_change"}
 )
 _PUBLIC_ACCEPTANCE_KEYS: tuple[str, ...] = (
-    "status",
-    "goal_id",
-    "provider_revision",
-    "source_authority",
-    "changed",
-    "dry_run",
-    "operation_id",
-    "goal_acceptance_contract",
-    "objective_work_digest",
-    "handoff",
-    "goal_objective_guard",
-    "reason_code",
+    "status", "goal_id", "provider_revision", "source_authority", "changed", "dry_run",
+    "operation_id", "goal_acceptance_contract", "objective_work_digest", "handoff",
+    "goal_objective_guard", "reason_code", "tree_evolution_status", "violations",
+    "tree_execution_receipt",
 )
 
 
 class GoalAcceptanceRejected(ValueError):
     """Carry owner-qualified detail through the existing CLI error boundary."""
 
-    def __init__(self, code: str, detail: str) -> None:
+    def __init__(self, code: str, detail: str | None = None, *, status: str | None = None) -> None:
         super().__init__(code)
         self.code = code
-        self.payload = {"error_detail": detail}
+        self.status = status
+        self.payload = {"error_detail": detail} if detail else {}
 
 
 class TaskValidationUnavailable(ValueError):
@@ -138,26 +131,27 @@ def _result(method: str, request: PayloadView, *, timeout: float | None = None) 
     if not isinstance(value, dict):
         raise TypeError("Goal acceptance authority returned an invalid result")
     if value.get("status") not in _VALID_RESULT_STATUSES:
+        reason_code = value.get("reason_code")
         reason = str(
-            value.get("reason_code")
+            reason_code
             or value.get("reason")
             or "Goal acceptance authority is unavailable"
         )
         detail = value.get("error_detail")
-        if isinstance(value.get("reason_code"), str) and isinstance(detail, str) and detail:
-            # This field is emitted only for typed, fixed-rule validation.
-            # Never promote the generic reason, which can contain private IO.
-            raise GoalAcceptanceRejected(reason, detail)
+        if isinstance(reason_code, str) and reason_code:
+            # Promote only typed reason_code + optional fixed-rule error_detail;
+            # never promote generic reason prose, which can contain private IO.
+            raise GoalAcceptanceRejected(
+                reason_code,
+                detail if isinstance(detail, str) and detail else None,
+                status=str(value.get("status")) if isinstance(value.get("status"), str) else None,
+            )
         raise ValueError(reason)
     return value
 
 
 def transition_goal_acceptance_lifecycle(
-    *,
-    runtime_root: Path,
-    goal_id: str,
-    transition: PayloadView,
-    operation_id: str,
+    *, runtime_root: Path, goal_id: str, transition: PayloadView, operation_id: str,
 ) -> Payload | None:
     """Commit one source-owned acceptance lifecycle transition if promoted."""
     root = runtime_root.resolve()
@@ -165,46 +159,26 @@ def transition_goal_acceptance_lifecycle(
         return None
     return _result(
         "goal.acceptance.lifecycle.transition",
-        {
-            "runtime_root": str(root),
-            "goal_id": goal_id,
-            "actor_agent_id": None,
-            "operation_id": operation_id,
-            "transition": dict(transition),
-        },
+        {"runtime_root": str(root), "goal_id": goal_id, "actor_agent_id": None,
+         "operation_id": operation_id, "transition": dict(transition)},
         timeout=CANONICAL_AUTHORITY_WRITE_TIMEOUT_SECONDS,
     )
 
 
 def refine_goal_outcome(
-    *,
-    registry_path: Path,
-    goal_id: str,
-    refinement: PayloadView,
-    expected_provider_revision: str,
-    operation_id: str,
-    agent_id: str | None = None,
-    runtime_root: str | None = None,
-    execute: bool = False,
-    reviewed_work_update: PayloadView | None = None,
+    *, registry_path: Path, goal_id: str, refinement: PayloadView, expected_provider_revision: str,
+    operation_id: str, agent_id: str | None = None, runtime_root: str | None = None,
+    execute: bool = False, reviewed_work_update: PayloadView | None = None,
 ) -> Payload:
     """Record scoped planning intent, never configure validators or attest success."""
     _, goal, route = _routing(registry_path, goal_id, runtime_root, agent_id)
-    if (
-        "owner_agent_id" in refinement
-        and refinement["owner_agent_id"] not in registered_agent_ids_for_goal(goal)
-    ):
+    if "owner_agent_id" in refinement and refinement["owner_agent_id"] not in registered_agent_ids_for_goal(goal):
         raise ValueError("Outcome owner must be a registered Agent")
-    # Registration eligibility is independent of the typed activation gate.
     if not _goal_is_active(goal):
         raise ValueError("Outcome refinement requires an active Goal")
     request: Payload = {
-        **route,
-        "actor_agent_id": agent_id,
-        "expected_provider_revision": expected_provider_revision,
-        "operation_id": operation_id,
-        "refinement": dict(refinement),
-        "dry_run": not execute,
+        **route, "actor_agent_id": agent_id, "expected_provider_revision": expected_provider_revision,
+        "operation_id": operation_id, "refinement": dict(refinement), "dry_run": not execute,
     }
     if reviewed_work_update is not None:
         request["reviewed_work_update"] = dict(reviewed_work_update)
@@ -219,29 +193,16 @@ def require_active_goal_for_objective_update(goal: PayloadView | None) -> None:
 
 
 def handoff_goal_outcomes(
-    *,
-    registry_path: Path,
-    goal_id: str,
-    document: PayloadView,
-    expected_provider_revision: str,
-    operation_id: str,
-    agent_id: str | None = None,
-    runtime_root: str | None = None,
-    execute: bool = False,
+    *, registry_path: Path, goal_id: str, document: PayloadView, expected_provider_revision: str,
+    operation_id: str, agent_id: str | None = None, runtime_root: str | None = None, execute: bool = False,
 ) -> Payload:
     """Delegate only explicitly selected orphaned outcomes through the local owner route."""
     if agent_id is not None:
         raise ValueError("Outcome handoff requires the local Goal owner")
     from ..collaboration.goal_instance_scope import collaboration_goal_scope
 
-    source = resolve_goal_source_runtime_route(
-        registry_path=registry_path,
-        goal_id=goal_id,
-        runtime_root_override=runtime_root,
-    )
+    source = resolve_goal_source_runtime_route(registry_path=registry_path, goal_id=goal_id, runtime_root_override=runtime_root)
     source_registry = Path(str(source["source_registry"])).resolve()
-    # Roster changes do not advance the outcome store's CAS. Hold the same
-    # Goal -> registry -> work-store order as other scoped handoffs through commit.
     with collaboration_goal_scope(source_registry, goal_id=goal_id, agents=(), lock_registry=True) as scope:
         resolved_registry, goal, route = _routing(registry_path, goal_id, runtime_root, agent_id)
         if resolved_registry.resolve() != scope.registry_path:
@@ -249,31 +210,17 @@ def handoff_goal_outcomes(
         require_active_goal_for_objective_update(goal)
         return _result(
             "goal.acceptance.handoff",
-            {
-                **route,
-                "actor_agent_id": agent_id,
-                "operation_id": operation_id,
-                "document": dict(document),
-                "expected_provider_revision": expected_provider_revision,
-                "dry_run": not execute,
-                "registered_agents": registered_agent_ids_for_goal(goal),
-            },
+            {**route, "actor_agent_id": agent_id, "operation_id": operation_id, "document": dict(document),
+             "expected_provider_revision": expected_provider_revision, "dry_run": not execute,
+             "registered_agents": registered_agent_ids_for_goal(goal)},
             timeout=CANONICAL_AUTHORITY_WRITE_TIMEOUT_SECONDS,
         )
 
 
 def update_goal_objective(
-    *,
-    registry_path: Path,
-    goal_id: str,
-    document: PayloadView,
-    operation: str,
-    expected_provider_revision: str,
-    operation_id: str,
-    agent_id: str | None = None,
-    runtime_root: str | None = None,
-    execute: bool = False,
-    review_objective_digest: str | None = None,
+    *, registry_path: Path, goal_id: str, document: PayloadView, operation: str, expected_provider_revision: str,
+    operation_id: str, agent_id: str | None = None, runtime_root: str | None = None,
+    execute: bool = False, review_objective_digest: str | None = None,
 ) -> Payload:
     """Adapt explicit owner revisions or a registered Agent's own adoption."""
     from ..work_items.replan_context_codec import goal_context_facts
@@ -281,13 +228,8 @@ def update_goal_objective(
     resolved_registry, goal, route = _routing(registry_path, goal_id, runtime_root, agent_id)
     require_active_goal_for_objective_update(goal)
     request: Payload = {
-        **route,
-        "actor_agent_id": agent_id,
-        "expected_provider_revision": expected_provider_revision,
-        "operation_id": operation_id,
-        "operation": operation,
-        "document": dict(document),
-        "dry_run": not execute,
+        **route, "actor_agent_id": agent_id, "expected_provider_revision": expected_provider_revision,
+        "operation_id": operation_id, "operation": operation, "document": dict(document), "dry_run": not execute,
         "source_objective": goal_context_facts({"registry": str(resolved_registry)}, goal_id, None),
         "registered_agents": registered_agent_ids_for_goal(goal),
     }
@@ -297,16 +239,9 @@ def update_goal_objective(
 
 
 def inspect_goal_acceptance(
-    *,
-    registry_path: Path,
-    goal_id: str,
-    runtime_root: str | None = None,
-    agent_id: str | None = None,
-    todo_id: str | None = None,
-    include_work_details: bool = True,
-    context_agent_id: str | None = None,
-    delivery_workspace: PayloadView | None = None,
-    validation_workspace_path: Path | None = None,
+    *, registry_path: Path, goal_id: str, runtime_root: str | None = None, agent_id: str | None = None,
+    todo_id: str | None = None, include_work_details: bool = True, context_agent_id: str | None = None,
+    delivery_workspace: PayloadView | None = None, validation_workspace_path: Path | None = None,
 ) -> Payload:
     """Read one canonical basis; command declarations stay inside the host."""
     resolved_registry, goal, route = _routing(registry_path, goal_id, runtime_root, agent_id)
@@ -355,7 +290,7 @@ def inspect_goal_acceptance(
 def read_task_validation_source(
     *, registry_path: Path, runtime_root: Path, goal_id: str, agent_id: str,
     todo_id: str, workspace: Path, allow_observation: bool = False,
-) -> dict[str, Any]:
+) -> Payload:
     """Bind the private verifier or read an explicitly permitted undeclared task."""
     from ...materials import goal_state_path
     from ..effect_runtime import effect_runtime_request_scope
@@ -382,6 +317,28 @@ def read_task_validation_source(
                 goal_id=goal_id, validation_workspace_path=workspace):
             raise TaskValidationUnavailable("the selected task's declared verifier files changed or are unavailable")
         return {**todo, "plan": plan}
+
+
+def mutate_goal_acceptance_tree(
+    *, registry_path: Path, goal_id: str, tree_operation: str, expected_provider_revision: str,
+    document: PayloadView | None = None, runtime_root: str | None = None,
+    agent_id: str | None = None, operation_id: str | None = None, execute: bool = False,
+) -> Payload:
+    """Delegate Goal AcceptanceTree mutations to the TypeScript authority."""
+    _, goal, route = _routing(registry_path, goal_id, runtime_root, agent_id)
+    if not _goal_is_active(goal):
+        raise ValueError("AcceptanceTree mutations require an active Goal")
+    if tree_operation == "resolve_owner_gate" and agent_id is not None:
+        raise ValueError("Resolving an AcceptanceTree Owner Gate requires the local Goal owner")
+    request: Payload = {
+        **route, "actor_agent_id": agent_id, "expected_provider_revision": expected_provider_revision,
+        "tree_operation": tree_operation, "document": dict(document) if document is not None else {},
+        "dry_run": not execute, "operation_id": operation_id or f"goal-acceptance-tree:{tree_operation}:{uuid4().hex}",
+    }
+    raw_objective = goal.get("objective") or goal.get("goal_objective") or goal.get("display_name")
+    if isinstance(raw_objective, str) and raw_objective.strip():
+        request["source_objective"] = raw_objective.strip()
+    return _result("goal.acceptance.tree", request, timeout=CANONICAL_AUTHORITY_WRITE_TIMEOUT_SECONDS)
 
 
 def configure_goal_acceptance(

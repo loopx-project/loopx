@@ -114,7 +114,7 @@ wait_until_idle() {
     elif [ -n "$list" ]; then
       clean=0
       if [ "$list" != "$last" ]; then
-        say "Waiting for $(echo "$list" | wc -l) running thread(s):"
+        say "Waiting for $(printf '%s\n' "$list" | awk 'END {print NR}') running thread(s):"
         echo "$list" | sed 's/^/  - /'
         last="$list"
       fi

@@ -2,12 +2,24 @@
 from __future__ import annotations
 
 import hashlib
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
+from pathlib import Path
 from typing import Any
 
 from ...cli_commands.lark_inbox import build_lark_operator_inbox_urgency_projector
+from ...control_plane.turn_driver.loop_controller import (
+    DEFAULT_BOUNDED_PROGRESS_MAX_TURNS,
+    resolve_validated_progress_continuation_step,
+)
+from ...control_plane.work_items.action_selection_contract import action_portfolio_requires_explicit_selection
 from .steward_commands import native_command, native_goal_source
-from .steward_monitor_turns import resolve_advancement_turn_id
+from .steward_monitor_turns import (
+    ADVANCEMENT_ATTEMPT_SUFFIXES,
+    advancement_turn_id,
+    resolve_advancement_attempt_id,
+)
+
+ADVANCEMENT_PROGRESS_STEP_PREFIX = ".progress."
 
 
 def _scoped_inbox_projector(
@@ -113,6 +125,175 @@ def _is_runnable_advancement_row(
     )
 
 
+def _completed_native_execution(turn: Any) -> Mapping[str, Any] | None:
+    if not isinstance(turn, Mapping) or turn.get("status") != "completed":
+        return None
+    response = turn.get("response")
+    if not isinstance(response, Mapping):
+        return None
+    native = response.get("native_loopx")
+    return native if isinstance(native, Mapping) else None
+
+
+def should_wake_managed_continuation(turn: Mapping[str, Any]) -> bool:
+    """A fresh settlement can request one earlier admission check, never another budget."""
+    result = _completed_native_execution(turn)
+    if (not result or result.get("status") != "committed" or result.get("replayed")
+            or result.get("result_kind") not in ("validated_progress", "replan_required")):
+        return False
+    client_id = str(turn.get("client_turn_id") or "")
+    last_step = f"{ADVANCEMENT_PROGRESS_STEP_PREFIX}{DEFAULT_BOUNDED_PROGRESS_MAX_TURNS - 1}"
+    return not (client_id.startswith("managed.advancement.") and client_id.endswith(last_step))
+
+
+def _bound_continuation_decision(
+    controller: Any,
+    *,
+    actor: Mapping[str, Any],
+    session: Mapping[str, Any],
+    todo_id: str,
+    turn_instance_id: str,
+    allowed_reply_routes: Sequence[str],
+) -> Mapping[str, Any] | None:
+    """Build a read-only Turn-scoped native admission decision for the candidate next step."""
+    if getattr(controller, "registry_path", None) is None:
+        return None
+    from ...cli_commands.turn_decision import TURN_DECISION_ROUTE_SOURCE
+    from ...control_plane.quota.live_decision import build_live_quota_should_run_decision
+    from ...control_plane.scheduler.execution_context import scheduler_execution_context_for_turn
+    from ...status import AUTONOMOUS_REPLAN_PERIODIC_LOOKBACK, collect_status
+    from .steward_managed_mode import managed_session_host_for_session
+
+    goal_id = str(actor.get("goal_id") or "")
+    agent_id = str(actor.get("agent_id") or "")
+    if not (goal_id and agent_id and todo_id and turn_instance_id):
+        return None
+    registry_path, runtime_root = native_goal_source(controller, goal_id)
+    raw_workspace = actor.get("workspace_path")
+    workspace_path = (
+        Path(str(raw_workspace)).expanduser().resolve()
+        if isinstance(raw_workspace, (str, Path)) and str(raw_workspace).strip()
+        else None
+    )
+    status = collect_status(
+        registry_path=registry_path,
+        runtime_root_override=str(runtime_root),
+        limit=AUTONOMOUS_REPLAN_PERIODIC_LOOKBACK,
+        goal_id=goal_id,
+        agent_lane_id=agent_id,
+        available_capabilities=None,
+        include_presentation_projections=False,
+    )
+    return build_live_quota_should_run_decision(
+        status,
+        inline_goal_source=True,
+        goal_id=goal_id,
+        agent_id=agent_id,
+        available_capabilities=None,
+        include_scheduler_detail=False,
+        codex_app_current_rrule=None,
+        registry_path=registry_path,
+        runtime_root=runtime_root,
+        route_source=TURN_DECISION_ROUTE_SOURCE,
+        operator_inbox_urgency_projector=_scoped_inbox_projector(
+            controller, goal_id, allowed_reply_routes=allowed_reply_routes
+        ),
+        requested_action_todo_id=todo_id,
+        turn_instance_id=turn_instance_id,
+        workspace_path=workspace_path,
+        scheduler_execution_context=scheduler_execution_context_for_turn(
+            host=managed_session_host_for_session(session), execution_mode="isolated-headless"
+        ),
+    )
+
+
+def _resolve_managed_advancement_operation_id(
+    store: Any,
+    actor: dict[str, Any],
+    todo: dict[str, Any],
+    *,
+    quota_decision: Mapping[str, Any] | None = None,
+    decision_builder: Callable[[str], Mapping[str, Any] | None] | None = None,
+    max_turns: int = DEFAULT_BOUNDED_PROGRESS_MAX_TURNS,
+) -> str | None:
+    """Delegate bounded validated_progress continuation to control_plane.turn_driver.loop_controller."""
+    return _next_advancement(
+        store, actor, base=advancement_turn_id(todo), todo_ids={str(todo.get("todo_id") or "")},
+        decision_for=lambda _, turn: quota_decision if quota_decision is not None else (
+            decision_builder(turn) if decision_builder is not None else None
+        ), max_turns=max_turns,
+    )
+
+
+def _next_advancement(
+    store: Any, actor: dict[str, Any], *, base: str, todo_ids: set[str],
+    decision_for: Callable[[str, str], Mapping[str, Any] | None],
+    max_turns: int = DEFAULT_BOUNDED_PROGRESS_MAX_TURNS,
+) -> str | None:
+    """One bounded attempt chain per revision. A suggestion is never an execution receipt."""
+    prior_executions: list[Mapping[str, Any]] = []
+    for step in range(max_turns):
+        operation = f"{base}{ADVANCEMENT_PROGRESS_STEP_PREFIX}{step}" if step else base
+        cache: dict[str, Mapping[str, object] | None] = {}
+        candidate_operation = resolve_advancement_attempt_id(store, actor, operation, cache=cache)
+        if candidate_operation is not None:
+            if not prior_executions:
+                return candidate_operation
+            break
+        # Include the same bounded retries on later steps as on the first.
+        latest = next((cache[operation + suffix] for suffix in reversed(ADVANCEMENT_ATTEMPT_SUFFIXES)
+                       if cache.get(operation + suffix) is not None), None)
+        execution = _completed_native_execution(latest)
+        if execution is None:
+            return None
+        prior_executions.append(execution)
+    else:
+        return None
+    # Neutral operations can alternate tasks. Qualify actual receipts separately
+    # so no task ever supplies another task's progress, admission or lineage.
+    histories: dict[str, list[Mapping[str, Any]]] = {}
+    for result in prior_executions:
+        receipt = result.get("receipt")
+        lineage = receipt.get("lineage") if isinstance(receipt, Mapping) else None
+        tid = lineage.get("todo_id") if isinstance(lineage, Mapping) else None
+        if not isinstance(tid, str) or tid not in todo_ids:
+            return None
+        histories.setdefault(tid, []).append(result)
+    for todo_id, executions in histories.items():
+        decision = decision_for(todo_id, f"managed-session.{candidate_operation}")
+        if resolve_validated_progress_continuation_step(
+            prior_executions=executions,
+            lineage={
+                "goal_id": str(actor.get("goal_id") or ""),
+                "agent_id": str(actor.get("agent_id") or ""),
+                "todo_id": todo_id,
+            },
+            max_turns=max_turns,
+            quota_decision=decision,
+            allow_host_execution_preparation=True,
+        ) is None:
+            return None
+    return candidate_operation
+
+
+def current_advancement_choice(
+    store: Any, monitor: Any, actor: dict[str, Any], revisions: Mapping[str, object],
+    todo_id: str, decision: Mapping[str, Any],
+) -> bool:
+    """A fresh Quota grant cannot revive an attempt retained by this conversation."""
+    if todo_id not in revisions:
+        return False
+    current = {row["todo_id"]: row for row in monitor.todos(actor)}
+    row = current.get(todo_id)
+    return bool(
+        row and advancement_turn_id(row) == revisions[todo_id]
+        and _is_runnable_advancement_row(
+            row, agent=actor["agent_id"], excluded_ids=_excluded_summary_todo_ids(dict(decision)), todos_by_id=current,
+        )
+        and _resolve_managed_advancement_operation_id(store, actor, row, quota_decision=decision) is not None
+    )
+
+
 def advance_idle_session(service: Any, monitor: Any, actor: dict[str, Any]) -> dict[str, Any] | None:
     from ...extensions.lark.conversation_interaction import (
         authorized_continuation_reply_routes,
@@ -120,13 +301,14 @@ def advance_idle_session(service: Any, monitor: Any, actor: dict[str, Any]) -> d
 
     agent = actor["agent_id"]
     session = actor["session_id"]
-    row = service.store.load_session(session) or {}
-    reply_routes = authorized_continuation_reply_routes(row if isinstance(row, dict) else None)
+    session_row = service.store.load_session(session) or {}
+    reply_routes = authorized_continuation_reply_routes(session_row if isinstance(session_row, dict) else None)
+    effective_reply_routes = reply_routes
     guard = _should_run_guard(
         service.controller,
         goal_id=actor["goal_id"],
         agent_id=agent,
-        allowed_reply_routes=reply_routes,
+        allowed_reply_routes=effective_reply_routes,
     )
     if guard.get("should_run") is not True:
         return None
@@ -146,11 +328,12 @@ def advance_idle_session(service: Any, monitor: Any, actor: dict[str, Any]) -> d
         # steering or idle enqueue). Re-evaluate without reply preemption so Goal
         # advancement is never deadlocked while the native Turn inbox hook still
         # surfaces any remaining unacknowledged inbox items.
+        effective_reply_routes = ()
         guard = _should_run_guard(
             service.controller,
             goal_id=actor["goal_id"],
             agent_id=agent,
-            allowed_reply_routes=(),
+            allowed_reply_routes=effective_reply_routes,
         )
         if guard.get("should_run") is not True:
             return None
@@ -200,6 +383,36 @@ def advance_idle_session(service: Any, monitor: Any, actor: dict[str, Any]) -> d
             todos_by_id=todos_by_id,
         )
     ]
+
+    def decision_for(todo_id: str, turn_id: str) -> Mapping[str, Any] | None:
+        return _bound_continuation_decision(
+            service.controller, actor=actor, session=session_row,
+            todo_id=todo_id, turn_instance_id=turn_id, allowed_reply_routes=effective_reply_routes,
+        )
+
+    if len(rows) > 1 and action_portfolio_requires_explicit_selection(guard):
+        # Existing retained attempts stay retained. With a single remaining
+        # candidate preserve the original bound continuation and retry identity.
+        rows = [
+            row for row in rows
+            if _resolve_managed_advancement_operation_id(
+                service.store, actor, row,
+                decision_builder=lambda turn_id, tid=row["todo_id"]: decision_for(tid, turn_id),
+            ) is not None
+        ]
+        if len(rows) > 1:
+            revisions = {row["todo_id"]: advancement_turn_id(row) for row in rows}
+            base = "advancement.choice." + hashlib.sha256("|".join(sorted(revisions.values())).encode()).hexdigest()[:40]
+            operation = _next_advancement(
+                service.store, actor, base=base, todo_ids={row["todo_id"] for row in rows},
+                decision_for=decision_for,
+            )
+            if operation is None:
+                return None
+            turn, created = service.submit(
+                session, agent_id=agent, operation_id=operation, _automatic=True, _advancement_choices=revisions,
+            )
+            return turn if created else None
     rows.sort(
         key=lambda row: (
             row["todo_id"] != selected_todo_id,
@@ -209,7 +422,10 @@ def advance_idle_session(service: Any, monitor: Any, actor: dict[str, Any]) -> d
         )
     )
     for todo in rows:
-        operation = resolve_advancement_turn_id(service.store, actor, todo)
+        operation = _resolve_managed_advancement_operation_id(
+            service.store, actor, todo,
+            decision_builder=lambda turn_id, tid=todo["todo_id"]: decision_for(tid, turn_id),
+        )
         if operation is None:
             continue
         accepted, created = service.submit(

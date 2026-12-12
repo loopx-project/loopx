@@ -21,6 +21,7 @@ import { RpcError } from './adapters/jsonrpc.js';
 import { diagnosticFailure, modelLoginFailure } from './adapters/diagnostics.js';
 import { turnAnswer, type CoordinationManager, type CoordinationSetup } from './coordination.js';
 import { Injections, type InjectionGate } from './injections.js';
+import { goalThreadMode, permissionAvailable, type GoalAdapter, type LoopxPermission } from './adapters/loopx/binding.js';
 import type { LoopxHooks } from './adapters/loopx/service.js';
 import { parseProgress, progressInstructions, PROGRESS_STAGES, type ProgressStage } from './progress-report.js';
 import { habitsPath, isEditableArticle, isWritingStage, newestArticle, noteFile, saveArticle, writingInstructions, type WritingState } from './writing.js';
@@ -34,6 +35,7 @@ import {
   type AgentAdapter,
   type AgentSession,
   type AgentSessionSummary,
+  type NativeGoalWake,
   type OarSessionObservation,
   type ApprovalDecision,
   type ApprovalRequest,
@@ -170,7 +172,7 @@ export type ThreadView = Omit<ThreadRecord, 'worktree' | 'writing'> & {
   waiting: boolean;
   waitingReason: 'approval' | 'question' | 'plan' | null;
   /** Messages sent while a turn was running. They go out, in order, as turns finish. */
-  queued: Array<{ id: string; text: string; images: number; videos: number; files?: number; targets?: string[]; error?: string; channel?: TurnChannel; childTaskReport?: ChildTaskReport }>;
+  queued: Array<{ id: string; text: string; prioritize?: boolean; images: number; videos: number; files?: number; targets?: string[]; error?: string; channel?: TurnChannel; childTaskReport?: ChildTaskReport }>;
   /** The upstream model-provider queue reported by the native runtime, if this turn is waiting there. */
   modelQueue?: ModelQueueView | null;
   /** Turns the terminal added to this session since the hub last wrote to it. */
@@ -182,6 +184,10 @@ export type ThreadView = Omit<ThreadRecord, 'worktree' | 'writing'> & {
 };
 
 type SubscribedWorkerInput = WorkerSignal & { isCurrent: () => boolean };
+
+// A native turn can start while a previously queued message is being admitted.
+// Keep the original queue entry and retry from its existing finish hook.
+class NativeTurnPreemptedQueue extends Error {}
 
 interface QueuedTurn {
   [subscribedSignal]?: SubscribedWorkerInput;
@@ -209,6 +215,13 @@ interface QueuedTurn {
   text: string;
   images: unknown[];
   videos: string[];
+}
+
+function isDirectGuidance(q: QueuedTurn): boolean {
+  return (!!q.text.trim() || q.images.length > 0) && !q.text.trimStart().startsWith('/') && q.text === q.displayText
+    && !q.videos.length && !q.references?.length && !q.mentions?.length && !q.collaboration
+    && !q.beforeStart && q.expectedLastTurnId === undefined && !q.assistantSay && !q.voiceSummary && !q.channel
+    && !q.childTaskReport && !q.coalesce && !q[subscribedSignal] && !q.routerSignalKeys?.length;
 }
 
 /** A thread's native goal as the API serves it to the goal card. */
@@ -321,6 +334,8 @@ export interface AgentInfo {
   /** The account this instance runs as, when it is a linked second login (an email). */
   account?: string | null;
   available: boolean;
+  /** True when a companion desktop app is installed on this host even though the CLI binary is absent. */
+  externalApp?: boolean;
   unavailableReason?: string;
   streamBridgeEnabled?: boolean;
   /** How it can be signed in from the hub, when its adapter can start the CLI's login. */
@@ -570,6 +585,9 @@ export class ThreadManager {
         // adapter's own name, or the picker could not tell the two apart.
         const m = meta.get(id);
         const available = await a.available();
+        const externalApp = !available && typeof a.externalAppAvailable === 'function'
+          ? await a.externalAppAvailable().catch(() => false)
+          : false;
         return {
           id,
           label: a.label,
@@ -578,6 +596,7 @@ export class ThreadManager {
           ...(m?.account !== undefined ? { account: m.account } : {}),
           ...(m?.hidden !== undefined ? { hidden: m.hidden } : {}),
           available,
+          ...(externalApp ? { externalApp: true } : {}),
           ...(a.unavailableReason ? { unavailableReason: a.unavailableReason } : {}),
           ...(a.startLogin ? { login: 'wizard' as const } : a.loginCommand ? { login: 'terminal' as const } : {}),
           ...(m?.activeLogin ? { activeLogin: m.activeLogin } : {}),
@@ -591,6 +610,17 @@ export class ThreadManager {
   /** Invalidate only metadata; running turns keep their existing adapter until they finish. */
   agentSettingsChanged(agent: string): void {
     this.diagnosticCache.delete(agent);
+  }
+
+  /** Lightweight synchronous lookup of an agent instance's label and interactive login capability. */
+  agentLoginInfo(agent: string): { id: string; label: string; login: 'wizard' | 'terminal' | null } | null {
+    const adapter = this.adapters.get(agent);
+    if (!adapter) return null;
+    return {
+      id: agent,
+      label: adapter.label,
+      login: adapter.startLogin ? 'wizard' : adapter.loginCommand ? 'terminal' : null,
+    };
   }
 
   /** Commands for an agent. `cwd` selects project-level commands and must be an allowed workdir. */
@@ -1748,6 +1778,7 @@ export class ThreadManager {
         return typeof value.label === 'string' ? value.label : String(value.id ?? '');
       });
       return { id: q.id, text: q.voiceSummary ? '[语音结束总结]' : q.displayText ?? q.text, images: q.images.length, ...this.queuedUploads(thread.id, q.videos),
+        ...(this.nonInterruptingQueue(thread, q) ? { prioritize: true } : {}),
         ...(q.channel ? { channel: q.channel } : {}),
         ...(q.childTaskReport ? { childTaskReport: q.childTaskReport } : {}),
         ...(targets.length ? { targets } : {}), ...(q.error ? { error: q.error } : {}) };
@@ -1779,7 +1810,11 @@ export class ThreadManager {
     } : null;
     const failed = thread.status === 'error' ? this.store.lastTurnFailure(thread.id) : null;
     const failure = failed ? { code: failed.code, message: failed.message.slice(0, 500), at: failed.at } : null;
-    return { ...thread, failure, writing: thread.writing ? { ...thread.writing, habits: habitsPath() } : null, autoHandover: { ...this.autoHandover.view(thread.id), resume: this.quotaResume.view(thread.id) }, worktree, resumeCommand, cwdReal, waiting, waitingReason, queued, modelQueue, terminalActivity, scratch, projectGone, runningSince, coordination: this.coordination?.metadata(thread.id), loopx: this.loopx?.binding(thread.id) ?? null, ...this.sessionInfo(thread) };
+    // The last queued item is removed before async admission. Pollers (including
+    // the idle restart guard) must not see an empty, idle thread in that gap.
+    const status = thread.status === 'idle' && this.dispatchingQueues.has(thread.id)
+      && this.startingTurns.has(thread.id) ? 'running' : thread.status;
+    return { ...thread, status, failure, writing: thread.writing ? { ...thread.writing, habits: habitsPath() } : null, autoHandover: { ...this.autoHandover.view(thread.id), resume: this.quotaResume.view(thread.id) }, worktree, resumeCommand, cwdReal, waiting, waitingReason, queued, modelQueue, terminalActivity, scratch, projectGone, runningSince, coordination: this.coordination?.metadata(thread.id), loopx: this.loopx?.binding(thread.id) ?? null, ...this.sessionInfo(thread) };
   }
 
   /** A thread was just bound to a Goal: tell the pages. */
@@ -1791,6 +1826,33 @@ export class ThreadManager {
   private sessionInfo(thread: ThreadRecord): Pick<ThreadView, 'loopxInfo' | 'origin'> {
     const scanned = thread.agentSessionId ? this.sessionIndex?.(thread.agentSessionId) : undefined;
     return { loopxInfo: this.loopx?.info(thread.id, scanned?.loopx) ?? scanned?.loopx ?? null, origin: scanned?.origin ?? null };
+  }
+
+  private goalSessionMode(adapter: GoalAdapter, permission: LoopxPermission): PermissionMode | undefined {
+    if (permission === 'full_access' && !permissionAvailable(adapter, permission).ok) throw new HttpError(409, 'full_access_unavailable');
+    return adapter.id === 'codex' ? `loopx_${permission}` as PermissionMode : goalThreadMode(adapter, permission);
+  }
+
+  async changeGoalPermission(id: string, permission: LoopxPermission, persist: () => void): Promise<void> {
+    if (this.running.has(id) || this.startingTurns.has(id) || this.sessionStarts.has(id) || this.changingModes.has(id)) {
+      throw new HttpError(409, 'goal_permission_busy');
+    }
+    this.changingModes.add(id);
+    try {
+      const adapter = this.adapters.get(this.getThread(id).agent)!;
+      const mode = this.goalSessionMode(adapter, permission);
+      const session = this.sessions.get(id);
+      if (session?.setPermissionMode && mode) await session.setPermissionMode(mode);
+      else if (session) await this.dropSession(id);
+      persist();
+    } catch (error) {
+      // Discard partially applied provider settings. The next turn starts from the durable binding.
+      await this.dropSession(id);
+      throw error;
+    } finally {
+      this.changingModes.delete(id);
+    }
+    this.announceLoopx(id);
   }
 
   announceLoopx(id: string): void {
@@ -2420,7 +2482,7 @@ export class ThreadManager {
       patch.workMode = mode;
     }
     if (updates.permissionMode !== undefined) {
-      if (this.loopx?.binding(id)) throw new HttpError(400, 'LoopX Goal 会话的权限在创建时确定；要换档位请新建会话');
+      if (this.loopx?.binding(id)) throw new HttpError(400, '请使用 Loop 权限选择器切换会话权限');
       const mode = this.validatePermissionMode(thread.agent, updates.permissionMode);
       patch.permissionMode = mode;
       // A live session switches now; otherwise the next session starts with the new level.
@@ -3184,8 +3246,9 @@ export class ThreadManager {
       await adapter.available();
     }
     if (!adapter?.capabilities.images) throw new HttpError(400, `${agent} does not accept images`);
-    let option = await this.modelOption(adapter, model);
-    if (adapter.modelForImages) option = await adapter.modelForImages(model);
+    const option = adapter.modelForImages
+      ? await adapter.modelForImages(model)
+      : await this.modelOption(adapter, model);
     if (option?.images === false && !option.imagesVia) throw new HttpError(400, `${option.label} cannot read images; pick another model`);
     this.attachments.check(images);
   }
@@ -3294,6 +3357,7 @@ export class ThreadManager {
         });
         return { turnId };
       }
+      if (fromQueue && this.nativeTurns.get(threadId)?.size) throw new NativeTurnPreemptedQueue();
       if (input.queue !== true) throw new HttpError(409, 'a turn is already running in this thread');
       const queue = this.queues.get(threadId) ?? [];
       const tail = queue.at(-1);
@@ -3375,6 +3439,7 @@ export class ThreadManager {
     if (rawImages.length > 0) {
       await this.checkImages(thread.agent, thread.model, rawImages);
       // The model lookup above can take a moment, so check again before claiming the thread.
+      if (fromQueue && this.nativeTurns.get(threadId)?.size) throw new NativeTurnPreemptedQueue();
       if (this.running.has(threadId)) throw new HttpError(409, 'a turn is already running in this thread');
       if (this.changingModes.has(threadId) || input.workMode === undefined && this.getThread(threadId).workMode !== thread.workMode) throw new HttpError(409, '工作模式已变化，请重新发送');
     }
@@ -3635,19 +3700,94 @@ export class ThreadManager {
     return { text: taken.displayText ?? taken.text, images: taken.images, ...(videos.length ? { videos } : {}), ...(taken.mentions ? { mentions: taken.mentions } : {}) };
   }
 
-  /** Interrupts the running turn so that this waiting message goes out next, ahead of the others. */
+  private nonInterruptingQueue(thread: ThreadRecord, q: QueuedTurn): boolean {
+    // A direct message to a team member owns a new delivery back to the
+    // person. Preserve that routing, but never abort an attached goal.
+    return q.fromUser === true && (this.goals.has(thread.id)
+      || this.adapters.get(thread.agent)?.capabilities.steering === true && !this.coordination?.isMember(thread.id));
+  }
+
+  /** Files requiring grants, commands and routed messages still need their own turn. */
+  private steeringSession(thread: ThreadRecord, q: QueuedTurn): AgentSession | undefined {
+    const id = thread.id;
+    if (!isDirectGuidance(q) || q.workMode !== (thread.workMode ?? 'execute')) return;
+    if (this.closing || this.autoHandover.held(id) || this.voiceThreads.has(id)
+      || thread.archivedAt || thread.writing || this.coordination?.isMember(id)) return;
+    const turnId = this.activeTurnId(id);
+    if (!turnId) return;
+    // Usage for a just-settled turn can still be draining when the next native turn starts.
+    const native = this.nativeTurns.get(id);
+    if (native?.size && (native.size !== 1 || native.values().next().value !== turnId)) return;
+    return this.sessions.get(id);
+  }
+
+  /** Undefined means the host did not attempt delivery. A rejection needs an explicit retry. */
+  private async steerQueued(
+    thread: ThreadRecord, q: QueuedTurn, turnId: string, session: AgentSession,
+  ): Promise<StoredAttachment[] | undefined> {
+    const { id, agent, model } = thread;
+    if (q.images.length) {
+      await this.checkImages(agent, model, q.images);
+      const current = this.getThread(id);
+      if (this.activeTurnId(id) !== turnId || session !== this.steeringSession(current, q)
+          || current.model !== model || current.agent !== agent) return;
+    }
+    const batch = q.images.length ? this.attachments.save(id, q.images) : undefined;
+    let accepted = false;
+    try {
+      const sent = session.steer?.({ text: q.text, images: batch?.images ?? [] });
+      if (!sent) return;
+      await sent;
+      accepted = true;
+      return batch?.stored ?? [];
+    } finally {
+      if (!accepted) batch?.discard();
+    }
+  }
+
+  /** Prioritize owner guidance without turning it into an explicit Stop. */
   async sendQueuedNow(threadId: string, queuedId: string): Promise<void> {
-    this.getThread(threadId);
+    const thread = this.getThread(threadId);
     const queue = this.queues.get(threadId) ?? [];
     const chosen = queue.find((q) => q.id === queuedId);
     if (!chosen) throw new HttpError(404, 'no such waiting message');
     this.assertExpectedLastTurn(threadId, chosen.expectedLastTurnId);
-    delete chosen.error;
-    this.setQueue(threadId, [chosen, ...queue.filter((q) => q !== chosen)]);
+    const rest = queue.filter(q => q !== chosen);
+    const priority = this.nonInterruptingQueue(thread, chosen);
+    const run = this.running.get(threadId);
+    const session = priority && !this.dispatchingQueues.has(threadId) ? this.steeringSession(thread, chosen) : undefined;
+    if (session?.steer && run) {
+      // Claim before awaiting the RPC. A turn finish, repeated click or queue
+      // drain must not send the same guidance as a second prompt.
+      this.dispatchingQueues.add(threadId);
+      this.setQueue(threadId, rest);
+      try {
+        // A local event error after acceptance must not make the message retryable.
+        await this.steerQueued(thread, chosen, run.turnId, session).then(images => {
+          if (!this.store.getThread(threadId)) return;
+          if (!images) {
+            if (run.cancelRequested) this.restoreQueueError(threadId, chosen, new Error('Turn stopped before delivery'));
+            else this.prioritizeQueued(threadId, chosen, this.queues.get(threadId) ?? []);
+            return;
+          }
+          this.emitThreadEvent(threadId, run.turnId, 'turn.steered', {
+            text: chosen.text, ...(images.length ? { images } : {}),
+          });
+        }, error => {
+          // Stop may have already returned the remaining queue. This item
+          // was claimed separately, so keep one manual retry even then.
+          this.restoreQueueError(threadId, chosen, error);
+        });
+      } finally {
+        this.finishQueueDispatch(threadId);
+      }
+      return;
+    }
+    this.prioritizeQueued(threadId, chosen, rest);
     const handover = this.autoHandover.view(threadId);
     // Send now lets the user continue after a stopped or failed automatic handover notice.
     if (handover.state === 'stopped' || handover.state === 'failed') this.autoHandover.clearNotice(threadId);
-    if (this.running.has(threadId)) await this.cancelTurn(threadId, { keepQueue: true });
+    if (run && !priority) await this.cancelTurn(threadId, { keepQueue: true });
     else this.startNextQueued(threadId);
   }
 
@@ -3660,6 +3800,26 @@ export class ThreadManager {
       const keys = item.routerSignalKeys;
       if (keys?.length) this.store.transaction(() => this.store.routerSignals.withdraw(keys, threadId, this.getThread(threadId).cwd, item.id));
     }
+  }
+
+  private finishQueueDispatch(threadId: string): void {
+    this.dispatchingQueues.delete(threadId);
+    this.startNextQueued(threadId);
+    if (!this.dispatchingQueues.has(threadId) && this.store.getThread(threadId)?.status === 'idle') {
+      this.emitThreadEvent(threadId, null, 'thread.updated', {});
+    }
+  }
+
+  private prioritizeQueued(threadId: string, chosen: QueuedTurn, rest: QueuedTurn[]): void {
+    delete chosen.error;
+    this.setQueue(threadId, [chosen, ...rest]);
+  }
+
+  private restoreQueueError(threadId: string, q: QueuedTurn, error: unknown): void {
+    if (!this.store.getThread(threadId)) return;
+    const message = error instanceof Error ? error.message : String(error);
+    // An empty host error must not turn a rejection into an automatic retry.
+    this.setQueue(threadId, [{ ...q, error: message || 'Message delivery failed' }, ...(this.queues.get(threadId) ?? [])]);
   }
 
   private setQueue(threadId: string, queue: QueuedTurn[]): void {
@@ -3681,16 +3841,17 @@ export class ThreadManager {
     const input = { [subscribedSignal]: next[subscribedSignal], [routerSignalKeys]: next.routerSignalKeys, workMode: next.workMode, text: next.text, displayText: next.displayText, channel: next.channel, ...(next.childTaskReport ? { childTaskReport: next.childTaskReport } : {}), voiceSummary: next.voiceSummary, images: next.images, videos: next.videos, mentions: next.mentions, collaboration: next.collaboration, fromUser: next.fromUser, ...(next.expectedLastTurnId !== undefined ? { expectedLastTurnId: next.expectedLastTurnId } : {}) };
     if (next.references !== undefined) this.queuedReferenceInputs.set(input, next.references);
     this.startTurn(threadId, input, undefined, true, undefined, next.beforeStart, next.assistantSay ? { assistantSay: next.assistantSay } : undefined).catch((err) => {
+      if (err instanceof NativeTurnPreemptedQueue) {
+        if (this.store.getThread(threadId)) this.setQueue(threadId, [next, ...(this.queues.get(threadId) ?? [])]);
+        return;
+      }
       // The source archive retries the unclaimed remainder of a channel-only batch.
       if (err instanceof RouterSignalConflict && next.coalesce?.parts.every(part => part.kind === 'lark')) return;
       // The thread was archived or deleted in the meantime, or the message is no longer acceptable.
       console.error(`could not send a queued message: ${err instanceof Error ? err.message : err}`);
-      if (this.store.getThread(threadId)) this.setQueue(threadId, [
-        { ...next, error: err instanceof Error ? err.message : String(err) }, ...(this.queues.get(threadId) ?? []),
-      ]);
+      this.restoreQueueError(threadId, next, err);
     }).finally(() => {
-      this.dispatchingQueues.delete(threadId);
-      this.startNextQueued(threadId);
+      this.finishQueueDispatch(threadId);
     });
   }
 
@@ -3884,11 +4045,7 @@ export class ThreadManager {
       hooks.emit({ type: 'turn.phase', data: { phase: 'session_start', reused: this.sessions.has(thread.id) } });
       const session = await this.ensureSession(thread);
       hooks.emit({ type: 'turn.phase', data: { phase: 'session_ready' } });
-      if (this.nativeTurns.get(thread.id)?.size) await new Promise<void>(resolve => {
-        const waiters = this.nativeIdle.get(thread.id) ?? new Set<() => void>();
-        waiters.add(resolve);
-        this.nativeIdle.set(thread.id, waiters);
-      });
+      while (this.nativeTurns.get(thread.id)?.size) await this.nextNativeIdle(thread.id);
       if (this.running.get(thread.id)?.cancelRequested || this.closing) {
         // Cancelled while the agent was starting: never send the prompt.
         unread = false;
@@ -4177,16 +4334,63 @@ export class ThreadManager {
     };
   }
 
-  private async ensureSession(thread: ThreadRecord): Promise<AgentSession> {
+  private nextNativeIdle(threadId: string): Promise<void> {
+    return new Promise(resolve => {
+      const waiters = this.nativeIdle.get(threadId) ?? new Set<() => void>();
+      waiters.add(resolve);
+      this.nativeIdle.set(threadId, waiters);
+    });
+  }
+
+  /** Reconnect only a native timer the hub had already armed. A goal card is not a timer. */
+  async restoreGoalWakes(): Promise<void> {
+    if (!this.loopx || this.closing) return;
+    for (const thread of this.store.listThreads()) {
+      if (this.closing) return;
+      const { id, cwd, agentSessionId: sessionId } = thread;
+      const adapter = this.adapters.get(thread.agent);
+      if (!sessionId || !adapter?.pendingGoalWake) continue;
+      const goalId = this.eligibleGoalWake(thread, adapter);
+      if (!goalId) continue;
+      try {
+        const wake = await adapter.pendingGoalWake({ threadId: id, cwd, sessionId, goalId });
+        if (!wake || wake.threadId !== id || wake.goalId !== goalId || this.eligibleGoalWake(thread, adapter) !== goalId) continue;
+        await this.ensureSession(thread, wake);
+      } catch {
+        // A missing session, unavailable provider or unreadable timer cannot justify a fresh session.
+        if (!this.closing) console.warn('Skipped native goal wake for thread', id);
+      }
+    }
+  }
+
+  private eligibleGoalWake(thread: ThreadRecord, adapter: AgentAdapter): string | null {
+    const { id } = thread;
+    const current = this.store.getThread(id);
+    const goal = this.loopx?.binding(id);
+    if (!goal || goal.goalMissing || goal.firstMessage || (goal.basis !== 'core' && goal.basis !== 'workbench')) return null;
+    if (!current || current.status !== 'idle' || current.archivedAt || current.doneAt || current.workMode === 'plan') return null;
+    if (!current.hubTurnAt || current.hubTurnAt !== thread.hubTurnAt || (current.externalAt && current.externalAt > current.hubTurnAt)) return null;
+    if (current.agent !== thread.agent || this.adapters.get(thread.agent) !== adapter || current.agentSessionId !== thread.agentSessionId) return null;
+    if (goal.workspace !== thread.cwd || current.cwd !== thread.cwd || !isWithinWorkdirs(thread.cwd, this.workdirs)) return null;
+    if (this.closing || this.running.has(id) || this.startingTurns.has(id) || this.sessions.has(id) || this.sessionStarts.has(id)) return null;
+    if (this.queues.get(id)?.length || this.modelQueues.has(id) || this.dispatchingQueues.has(id) ||
+      this.autoHandover.held(id) || this.coordination?.metadata(id)) return null;
+    return goal.goalId;
+  }
+
+  private async ensureSession(thread: ThreadRecord, wake?: NativeGoalWake): Promise<AgentSession> {
     const pending = this.sessionStarts.get(thread.id);
     if (pending) return pending;
-    const task = this.createSession(thread);
+    const task = this.createSession(thread, wake);
     this.sessionStarts.set(thread.id, task);
     try { return await task; }
     finally { if (this.sessionStarts.get(thread.id) === task) this.sessionStarts.delete(thread.id); }
   }
 
-  private async createSession(thread: ThreadRecord): Promise<AgentSession> {
+  private async createSession(thread: ThreadRecord, wake?: NativeGoalWake): Promise<AgentSession> {
+    // Goal context lookup can overlap an automatic run. Reusing a session
+    // applies its work mode, which is already a mutation of the live agent.
+    while (this.nativeTurns.get(thread.id)?.size) await this.nextNativeIdle(thread.id);
     const personalScope = Boolean(this.personal.environment(thread.id));
     const adapter = this.adapters.get(thread.agent);
     if (!adapter) throw new Error(`unknown agent: ${thread.agent}`);
@@ -4197,8 +4401,9 @@ export class ThreadManager {
       return existing;
     }
     if (this.sessionsClosed) throw new Error('Hub is shutting down');
-    const goal = adapter.id === 'codex' ? this.loopx?.binding(thread.id) : undefined;
+    const goal = this.loopx?.binding(thread.id);
     const session = await adapter.start({
+      ...(adapter.pendingGoalWake ? { workbenchThreadId: thread.id, goalWake: wake } : {}),
       borrowedTool: this.borrowing?.toolForThread(thread.id),
       coordinationEnv: this.backgroundThreads.has(thread.id) ? {} : { ...this.coordination?.environment(thread.id), ...this.borrowing?.environment(thread.id), ...this.personal.environment(thread.id), ...this.mainConversationEnv?.(thread.id) },
       cwd: thread.cwd,
@@ -4208,8 +4413,9 @@ export class ThreadManager {
         this.store.updateThread(thread.id, { agentSessionId: id });
         this.emitThreadEvent(thread.id, null, 'thread.updated', {});
       },
-      permissionMode: (goal ? `loopx_${goal.permission}` : thread.permissionMode) as PermissionMode,
-      ...(goal ? { newSessionTitle: thread.title } : {}),
+      permissionMode: goal && (adapter.id === 'codex' || goal.permissionChangedAt || goal.permission === 'full_access')
+        ? this.goalSessionMode(adapter, goal.permission) : thread.permissionMode as PermissionMode,
+      ...(goal && adapter.id === 'codex' ? { newSessionTitle: thread.title } : {}),
       speed: thread.speed,
       workMode: thread.workMode ?? 'execute',
       onGoal: (goal) => this.applyGoal(thread.id, goal),
@@ -4261,15 +4467,27 @@ export class ThreadManager {
         this.cancelApprovals(thread.id, turnId);
         this.emitThreadEvent(thread.id, turnId, result.stopReason === 'error' ? 'turn.error' : 'turn.done',
           result.stopReason === 'error' ? { message: result.error ?? 'agent error' } : { stopReason: result.stopReason });
+        const wasQuiet = this.quietTurns.delete(turnId);
         if (this.running.get(thread.id)?.turnId === turnId) {
-          this.running.delete(thread.id);
           this.clearModelQueue(thread.id, turnId);
+          const nextNativeTurn = this.nativeTurns.get(thread.id)?.values().next().value;
+          const unreadPatch = result.stopReason !== 'cancelled' && (result.stopReason === 'error' || !wasQuiet)
+            ? { unread: true }
+            : {};
+          if (nextNativeTurn) {
+            this.running.set(thread.id, { turnId: nextNativeTurn, cancelRequested: false, since: new Date().toISOString() });
+            this.store.updateThread(thread.id, { status: 'running', ...unreadPatch }, { touch: true });
+            this.emitThreadEvent(thread.id, null, 'thread.updated', {});
+            void this.refreshGoal(thread.id);
+            return;
+          }
+          this.running.delete(thread.id);
           this.inputs.cancel(thread.id, undefined, true);
-          this.store.updateThread(thread.id, { status: result.stopReason === 'error' ? 'error' : 'idle', ...(result.stopReason !== 'cancelled' && (result.stopReason === 'error' || !this.quietTurns.has(turnId)) ? { unread: true } : {}) }, { touch: true });
-          this.quietTurns.delete(turnId);
+          this.store.updateThread(thread.id, { status: result.stopReason === 'error' ? 'error' : 'idle', ...unreadPatch }, { touch: true });
           this.emitThreadEvent(thread.id, null, 'thread.updated', {});
           // Same end-of-turn refresh as a hub turn: a setting changed mid-turn waits for this moment.
           if (this.refreshAfterTurn.delete(thread.id)) await this.dropSession(thread.id).catch(() => undefined);
+          void this.refreshGoal(thread.id);
           this.startNextQueued(thread.id);
         }
       },
@@ -4369,15 +4587,27 @@ export class ThreadManager {
     return this.goals.get(threadId) ?? null;
   }
 
-  /** Asks the live session what its goal is; the last known state stands when it cannot say. */
+  /** Asks the live session (or read-only adapter fallback) what its goal is; the last known state stands when it cannot say. */
   private async refreshGoal(threadId: string): Promise<void> {
     const session = this.sessions.get(threadId);
-    if (!session?.goalState) return;
+    let readGoal: (() => Promise<GoalSnapshot | null>) | null = null;
+    if (session?.goalState) {
+      readGoal = () => session.goalState!();
+    } else {
+      const thread = this.store.getThread(threadId);
+      const adapter = thread ? this.adapters.get(thread.agent) : undefined;
+      if (thread?.agentSessionId && adapter?.goalState) {
+        const agentSessionId = thread.agentSessionId;
+        const cwd = thread.cwd;
+        readGoal = () => adapter.goalState!(agentSessionId, cwd);
+      }
+    }
+    if (!readGoal) return;
     const timeout = Symbol('goal timeout');
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
       const goal = await Promise.race([
-        session.goalState().catch(() => timeout),
+        readGoal().catch(() => timeout),
         new Promise<typeof timeout>(resolve => { timer = setTimeout(() => resolve(timeout), 5000); timer.unref?.(); }),
       ]);
       if (goal !== timeout) this.applyGoal(threadId, goal as GoalSnapshot | null);

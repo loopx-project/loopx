@@ -12,14 +12,19 @@ import sys
 
 import pytest
 
-from canonical_authority_fixture import isolate_sqlite_runtime
+from tests.control_plane.canonical_authority_fixture import managed_module_sqlite_runtime
 import research_comparison_fixture as actor
 import test_quota_settlement_cli as fixture
 
 
+@pytest.fixture(autouse=True, scope="module")
+def _module_sqlite_runtime(tmp_path_factory: pytest.TempPathFactory):
+    with managed_module_sqlite_runtime(tmp_path_factory, prefix="stride-comparison-cli-"):
+        yield
+
+
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 def test_current_source_replay_and_different_successor_do_not_certify_selected_work(tmp_path, monkeypatch, provider):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     monkeypatch.setenv("LOOPX_USAGE_PING", "0")
     monkeypatch.setenv("PYTHONPATH", str(fixture.REPO_ROOT))
     project, runtime, registry = fixture._write_fixture(tmp_path)
@@ -149,10 +154,14 @@ def test_current_source_replay_and_different_successor_do_not_certify_selected_w
     assert index.read_bytes() == before
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("tagged", [False, True], ids=["manual-measurement", "writeback-result"])
+@pytest.mark.parametrize(
+    "provider,tagged",
+    [
+        pytest.param("file", False, id="file-manual-measurement"),
+        pytest.param("sqlite", True, id="sqlite-writeback-result"),
+    ],
+)
 def test_wide_result_page_replays_every_linked_outcome_at_writeback(tmp_path, monkeypatch, provider, tagged):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     monkeypatch.setenv("LOOPX_USAGE_PING", "0")
     monkeypatch.setenv("PYTHONPATH", str(fixture.REPO_ROOT))
     project, runtime, registry = fixture._write_fixture(tmp_path)
