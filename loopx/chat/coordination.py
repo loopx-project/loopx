@@ -151,7 +151,8 @@ class _GoalSessionCheckPreparation:
         session = controller.store.load_session(self.session_id) or {}
         turn = controller.store.load_turn(self.session_id, self.turn_id) or {}
         fields = ("session_id", "goal_id", "goal_instance_id", "managed_agent_id",
-            "managed_workspace_path", "managed_worktree", "agent_id", "executor_endpoint_id", "adapter_kind",
+            "managed_workspace_path", "managed_worktree", "managed_worktree_registration",
+            "agent_id", "executor_endpoint_id", "adapter_kind",
             "session_mode", "upstream_mode", "upstream_thread_id", "channel_id",
             "project_context", "steward_context", "codex_home", "loopx_tools", "loopx_mode")
         if (controller.closed.is_set() or controller.registry_path != self.registry_path

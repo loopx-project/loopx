@@ -1,6 +1,7 @@
 """Local Git IO for admitted managed Sessions. No caller-provided checkout paths."""
 from __future__ import annotations
 
+import hashlib
 import re
 import subprocess
 from pathlib import Path
@@ -26,37 +27,42 @@ def _location(store: Any, row: Mapping[str, Any]) -> tuple[Path, Path, str]:
     return project, home / "worktrees" / name / project.name, "codex/" + name
 
 
-def _verify(project: Path, target: Path) -> None:
+def _registration(project: Path, target: Path, branch: str) -> str:
     if target.resolve() != target or project == target or _git_worktree_root(target) != target:
         raise ValueError("the managed worktree is unavailable")
     common = _git_common_dir(project)
     git_dir = _git_dir(target)
     if (not common or not git_dir or git_dir.parent != common / "worktrees"
             or _git_common_dir(target) != common
+            or _git_command_output(target, "symbolic-ref", "--quiet", "HEAD") != "refs/heads/" + branch
             or (git_dir / "gitdir").read_text(encoding="utf-8").strip() != str(target / ".git")):
         raise ValueError("the managed worktree registration changed")
+    # Like the delivery lease, bind the actual directories. A path, a branch
+    # and even a Git worktree name can be reused while the session is idle.
+    identity = hashlib.sha256()
+    for directory in (common, git_dir, target):
+        stamp = directory.stat()
+        identity.update(f"{stamp.st_dev}:{stamp.st_ino};".encode())
+    return identity.hexdigest()
 
 
 def observed_worktree(store: Any, row: Mapping[str, Any]) -> Path | None:
     if "managed_worktree" not in row:
         return None
-    project, target, _ = _location(store, row)
-    if row["managed_worktree"] != str(target):
+    project, target, branch = _location(store, row)
+    if (row["managed_worktree"] != str(target)
+            or row.get("managed_worktree_registration") != _registration(project, target, branch)):
         raise ValueError("the managed worktree binding changed")
-    _verify(project, target)
     return target
 
 
-def _checkout(project: Path, target: Path, branch: str) -> None:
+def _checkout(project: Path, target: Path, branch: str) -> str:
     if _git_worktree_root(project) != project or target.resolve() != target:
         raise ValueError("the original managed repository root is unavailable")
     # Recover only this Session's own interrupted publication. Never reset,
     # clean, prune, borrow a checkout or modify a user's local branch.
     if target.exists():
-        _verify(project, target)
-        if _git_command_output(target, "symbolic-ref", "--short", "HEAD") != branch:
-            raise ValueError("the managed worktree is already in use")
-        return
+        return _registration(project, target, branch)
     upstream = _git_command_output(project, "symbolic-ref", "--quiet", "refs/remotes/origin/HEAD")
     if not upstream:
         upstream = "refs/remotes/origin/main" if _git_command_output(project, "remote", "get-url", "origin") else "HEAD"
@@ -74,7 +80,7 @@ def _checkout(project: Path, target: Path, branch: str) -> None:
         )
     except (OSError, subprocess.SubprocessError):
         raise ValueError("the managed worktree could not be prepared") from None
-    _verify(project, target)
+    return _registration(project, target, branch)
 
 
 def prepare_worktree(service: Any, actor: dict[str, Any], guard: dict[str, Any], *, enrolling: bool = False) -> dict[str, Any]:
@@ -96,7 +102,7 @@ def prepare_worktree(service: Any, actor: dict[str, Any], guard: dict[str, Any],
         }
         if service.admit(request, repair=evidence).get("prepare_worktree") is not True:
             raise ValueError("the managed Session did not admit workspace repair")
-        _checkout(project, target, branch)
+        registration = _checkout(project, target, branch)
         service.admit(request, repair=evidence)
-        service.store.bind_managed_worktree(row, target)
+        service.store.bind_managed_worktree(row, target, registration)
         return dict(service._request(sid, agent, "preview")["actor"])

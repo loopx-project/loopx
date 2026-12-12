@@ -67,11 +67,40 @@ def test_preparation_rechecks_in_own_checkout_and_resumes_original_host(steward,
     assert current["upstream_thread_id"] == row["upstream_thread_id"]
     assert not current.get("continue_goal") and current.get("active_turn_id") is None
     assert "managed_worktree" not in store.public_session(current)
+    assert "managed_worktree_registration" not in store.public_session(current)
+    with pytest.raises(ValueError, match="worktree"):
+        observed_worktree(store, {**current, "managed_worktree_registration": None})
     assert str(checkout) not in json.dumps(result) and before == capture.read_bytes()
     service.prepare_continuation(sid, agent_id=agent)
     assert paths == [repo, checkout, checkout]
     assert git(repo, "worktree", "list", "--porcelain").count("worktree ") == 2
     service.configure_continuation(sid, agent_id=agent, continue_goal=True)
+    # A valid linked checkout at the same path is not this Session's checkout.
+    branch = git(checkout, "symbolic-ref", "--short", "HEAD")
+    moved = checkout.with_name("original")
+    git(repo, "worktree", "move", str(checkout), str(moved))
+    git(repo, "worktree", "add", "-b", "other", str(checkout), "HEAD")
+    for ref in ("other", branch):
+        if ref == branch:
+            # Even the expected branch can be attached to a different registration.
+            git(moved, "switch", "--detach")
+            git(checkout, "switch", branch)
+        with pytest.raises(ValueError, match="worktree"):
+            service.prepare_continuation(sid, agent_id=agent)
+        with pytest.raises(ValueError, match="worktree"):
+            service.submit(sid, agent_id=agent, operation_id="substitution", todo_id=todo, _automatic=True)
+        assert git(checkout, "symbolic-ref", "--short", "HEAD") == ref
+        assert store.load_session(sid).get("active_turn_id") is None
+        assert before == capture.read_bytes()
+    git(repo, "worktree", "move", str(checkout), str(checkout.with_name("replacement")))
+    git(repo, "worktree", "move", str(moved), str(checkout))
+    with pytest.raises(ValueError, match="worktree"):
+        observed_worktree(store, current)
+    git(checkout.with_name("replacement"), "switch", "other")
+    git(checkout, "switch", branch)
+    git(checkout, "-c", "user.name=Fixture", "-c", "user.email=test@example.invalid",
+        "-c", "commit.gpgSign=false", "commit", "--allow-empty", "-m", "progress")
+    assert observed_worktree(store, store.load_session(sid)) == checkout
     accepted, created = service.submit(sid, agent_id=agent, operation_id="verify-directory", todo_id=todo, _automatic=True)
     assert created
     finished = finish(runtime, accepted)
