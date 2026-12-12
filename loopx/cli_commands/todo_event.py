@@ -5,7 +5,7 @@ import shlex
 from collections.abc import Callable, Mapping
 from pathlib import Path
 
-from ..command_invocation import cli_option_args, loopx_cli_argv
+from ..command_invocation import cli_option_args, loopx_cli_argv, route_next_action_command
 from ..control_plane.todos.contract import decision_scope_metadata_value
 from ..file_lock import lock_timeout_error_fields
 from .todo_argument_validation import TODO_OPTION_FIELDS
@@ -39,74 +39,6 @@ def _original_todo_arguments(args: argparse.Namespace) -> list[str]:
         elif value is not None:
             arguments.extend(cli_option_args(flag, value))
     return arguments
-
-
-def _replace_cli_flag_value(arguments: list[str], flag: str, value: str) -> list[str]:
-    updated = list(arguments)
-    for index, argument in enumerate(updated):
-        if argument == flag and index + 1 < len(updated):
-            updated[index + 1] = value
-            return updated
-        if argument.startswith(flag + "="):
-            updated[index] = flag + "=" + value
-            return updated
-    updated.extend(cli_option_args(flag, value))
-    return updated
-
-
-def _route_next_action_command(
-    payload: dict[str, object],
-    args: argparse.Namespace,
-    *,
-    registry_path: Path,
-    runtime_root_arg: str | None,
-) -> None:
-    raw = payload.get("next_action_command")
-    if not isinstance(raw, str) or not raw.strip():
-        return
-    try:
-        tokens = shlex.split(raw)
-    except ValueError:
-        return
-    if not tokens or tokens[0] != "loopx":
-        return
-    route = loopx_cli_argv()
-    selectors: list[str] = [
-        *cli_option_args("--registry", registry_path),
-        *(cli_option_args("--runtime-root", runtime_root_arg) if runtime_root_arg is not None else ()),
-        "--format",
-        "json",
-    ]
-    error_code = payload.get("error_code")
-    if (
-        error_code == "provider_revision_mismatch"
-        and args.todo_command == "update"
-        and tokens[:3] == ["loopx", "todo", "update"]
-        and isinstance(payload.get("provider_revision"), str)
-    ):
-        arguments = _replace_cli_flag_value(
-            _original_todo_arguments(args),
-            "--update-expected-provider-revision",
-            str(payload["provider_revision"]),
-        )
-        payload["next_action_command"] = shlex.join([*route, *selectors, *arguments])
-        return
-    if (
-        error_code in {"version_mismatch", "version_required"}
-        and args.todo_command == "update"
-        and getattr(args, "task_lease_idempotency_key", None)
-        and payload.get("lease_owner") == getattr(args, "agent_id", None)
-        and isinstance(payload.get("lease_version"), int)
-        and not isinstance(payload.get("lease_version"), bool)
-    ):
-        arguments = _replace_cli_flag_value(
-            _original_todo_arguments(args),
-            "--task-lease-expected-version",
-            str(payload["lease_version"]),
-        )
-        payload["next_action_command"] = shlex.join([*route, *selectors, *arguments])
-        return
-    payload["next_action_command"] = shlex.join([*route, *selectors, *tokens[1:]])
 
 
 def _route_native_recovery(
@@ -234,9 +166,14 @@ def todo_error_payload(
 
         if isinstance(exc, PlanningBatchCommandError) and exc.payload:
             payload.update(exc.payload)
-    payload.setdefault("reason", payload["error"])
+    if payload.get("next_action_command"):
+        payload.setdefault("reason", payload["error"])
     _route_native_recovery(payload, args, registry_path=registry_path, runtime_root_arg=runtime_root_arg)
-    _route_next_action_command(payload, args, registry_path=registry_path, runtime_root_arg=runtime_root_arg)
+    route_next_action_command(payload, [
+        *loopx_cli_argv(), *cli_option_args("--registry", registry_path),
+        *(cli_option_args("--runtime-root", runtime_root_arg) if runtime_root_arg is not None else ()),
+        "--format", "json",
+    ])
     return payload
 
 

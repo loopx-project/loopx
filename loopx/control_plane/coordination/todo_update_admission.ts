@@ -15,7 +15,7 @@ import {TODO_WORK_REQUIREMENT_FIELDS} from "../todos/work_requirements.ts";
 import {TODO_OWNERSHIP_INTENT_FIELDS} from "../todos/authoring_scope.ts";
 import {evaluateCoordinationTodoMutationDecision,
   COORDINATION_TODO_MUTATION_DECISION_REQUEST_SCHEMA} from "./todo_lifecycle_decision.ts";
-import {isLeaseActiveSafe} from "./lease_conflict_diagnostics.ts";
+import {foreignLeaseHint} from "./lease_conflict_diagnostics.ts";
 import {decodeTaskLeaseProof, evaluateCanonicalTaskLeaseProof, todoUpdateLeaseRecovery, leasedTodoEditRejection, isBoundUserActionMetadataUpdate, isSoftClaimReleasedCopyUpdate, isOwnerAdministrativeCopyUpdate} from "./task_lease_proof.ts";
 import {deferredReopenRejection, isDeferredReopen, isOwnerDeferral} from "./todo_deferred_lifecycle.ts";
 import {blockedLifecycleRejection, isBlockedLifecycleTransition} from "./todo_blocked_lifecycle.ts";
@@ -126,10 +126,7 @@ export function todoUpdateAdmissionRejection(
       ? "update_owner_mismatch" : decisionCode;
     // Keep the public owner-mismatch diagnostic stable while other shared
     // admission failures use a provider-neutral explanation.
-    const foreignLeaseSuffix = isLeaseActiveSafe(lease, input.now) &&
-        typeof lease?.owner === "string" && lease.owner !== input.actor_agent_id
-      ? ` (active lease held by '${lease.owner}' v${lease.version}, expires_at=${lease.expires_at}; wait until expiry or have '${lease.owner}' release/transfer it)`
-      : "";
+    const foreignLeaseSuffix = foreignLeaseHint(lease, input.actor_agent_id, input.now);
     const reason = code === "update_owner_mismatch"
       ? `Todo update cannot edit another claim owner's work${foreignLeaseSuffix}`
       : code === "handoff_mode_requires_lease"
@@ -340,13 +337,9 @@ export function todoUpdateAdmissionRejection(
         if (restoration?.kind === "unavailable") {
           return reject("goal_acceptance_restoration_unavailable", restoration.reason);
         }
-        const foreignLease = isLeaseActiveSafe(lease, input.now) &&
-          typeof lease?.owner === "string" && lease.owner !== input.actor_agent_id;
         return {...reject(String(fence.code), fence.code === "todo_not_executable"
           ? "User actions cannot consume execution proof; release retained execution before a bound administrative copy edit"
-          : foreignLease
-            ? `Todo update cannot bypass active execution lease held by '${lease!.owner}' (v${lease!.version}, expires_at=${lease!.expires_at}); wait until expiry or have '${lease!.owner}' release/transfer it`
-            : "Todo update requires the current active lease execution proof"),
+          : `Todo update requires the current active lease execution proof${foreignLeaseHint(lease, input.actor_agent_id, input.now)}`),
           handoff_mode: mode, recovery: todoUpdateLeaseRecovery(head, input, mode)};
       }
       if (lease !== undefined && todo.claimed_by !== input.actor_agent_id && !boundUserActionMetadata) {

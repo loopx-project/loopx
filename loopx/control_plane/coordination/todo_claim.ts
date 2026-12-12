@@ -596,9 +596,6 @@ async function executeClaimAttempt(
         lease,
         provider_revision: head.provider_revision,
         now: input.now,
-        actor_agent_id: input.actor_agent_id,
-        claimed_by: input.claimed_by,
-        lease_idempotency_key: leaseRequest?.idempotency_key ?? null,
       }),
     );
   }
@@ -627,9 +624,6 @@ async function executeClaimAttempt(
       lease: targetLease,
       provider_revision: head.provider_revision,
       now: input.now,
-      actor_agent_id: input.actor_agent_id,
-      claimed_by: input.claimed_by,
-      lease_idempotency_key: leaseRequest?.idempotency_key ?? null,
     });
     const claim = input.manage_execution && !input.dry_run ? {
       claim_decision: decisionFailure(decisionCode, reason, {goal_id: input.goal_id,
@@ -776,9 +770,6 @@ async function executeClaimAttempt(
               lease: currentLease,
               provider_revision: head.provider_revision,
               now: input.now,
-              actor_agent_id: input.actor_agent_id,
-              claimed_by: authority.owner,
-              lease_idempotency_key: leaseRequest.idempotency_key,
             }),
             actor_agent_id: authority.owner,
             lease_decision: decision,
@@ -808,8 +799,6 @@ async function executeClaimAttempt(
             lease: currentLease,
             provider_revision: head.provider_revision,
             now: input.now,
-            actor_agent_id: input.actor_agent_id,
-            claimed_by: authority.owner,
           }),
           actor_agent_id: authority.owner,
           handoff_mode: handoffMode,

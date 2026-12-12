@@ -84,8 +84,7 @@ export async function executeCanonicalTaskLeaseAcquire(store: AuthorityStore, ra
     const {head, facts, mode} = acquisitionFacts(observation.authority, input);
     if (head.status !== "loaded" || facts === null) return failed("canonical_lease_authority_unavailable",
       "canonical lease authority is unavailable; restore the selected provider before retrying", {...head});
-    const rawCurrentLease = indexCoordinationProjection(head.head, input.goal_id).leases.get(input.todo_id) ?? null;
-    const rawTodo = indexCoordinationProjection(head.head, input.goal_id).todos.get(input.todo_id) ?? null;
+    const index = indexCoordinationProjection(head.head, input.goal_id);
     const writeWorktree = typeof input.write_worktree === "string" && input.write_worktree.trim().length > 0
       ? input.write_worktree
       : null;
@@ -95,8 +94,8 @@ export async function executeCanonicalTaskLeaseAcquire(store: AuthorityStore, ra
         goal_id: input.goal_id,
         todo_id: input.todo_id,
         reason_code: code,
-        todo: rawTodo,
-        lease: rawCurrentLease,
+        todo: index.todos.get(input.todo_id),
+        lease: index.leases.get(input.todo_id),
         provider_revision: head.provider_revision,
         now: input.now,
         owner: input.owner,
@@ -118,7 +117,7 @@ export async function executeCanonicalTaskLeaseAcquire(store: AuthorityStore, ra
       const foreignConflictCount = conflictLeases.length - ownConflicts.length;
       const ownConflict = ownConflicts.length === 1 ? ownConflicts[0] : null;
       const ownConflictLease = ownConflict === null ? null : canonicalTaskLease(
-        indexCoordinationProjection(head.head, input.goal_id).leases.get(String(ownConflict.todo_id))!,
+        index.leases.get(String(ownConflict.todo_id))!,
         input.goal_id, String(ownConflict.todo_id));
       const ownConflictRecovery = ownConflict === null || ownConflictLease === null ? {} : {
         own_conflicting_lease: {
@@ -168,7 +167,7 @@ export async function executeCanonicalTaskLeaseAcquire(store: AuthorityStore, ra
         {goal_acceptance_guard: acceptance, ...diagnostics(String(acceptance.reason_code))});
     }
     const dependency = todoExecutionDependencyRejection(
-      indexCoordinationProjection(head.head, input.goal_id).todos, input.todo_id, input.now);
+      index.todos, input.todo_id, input.now);
     if (dependency !== null) return failed(dependency.code, dependency.reason,
       {resume_condition: dependency.condition, ...diagnostics(dependency.code)});
     const changed = decision.outcome === "apply";

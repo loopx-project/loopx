@@ -195,7 +195,25 @@ for (const provider of ["file", "sqlite"] as const) {
     assert.equal(JSON.stringify(acquireRefused).includes("secret-holder-key"), false);
   });
 
-  providerTest(`${provider}: stale provider_revision and stale lease expected_version return authoritative CAS retry commands`, async t => {
+  providerTest(`${provider}: an outdated claim must not retry with a different lease duration`, async t => {
+    const {store} = await seedFixture(t, provider, {leaseStatus: "released"});
+    const rejected = await executeCoordinationTodoClaim(store, {
+      goal_id: GOAL,
+      todo_id: TODO,
+      expected_role: "agent",
+      claimed_by: "agent-a",
+      actor_agent_id: "agent-a",
+      registered_agents: ["agent-a"],
+      operation_id: "old-lease",
+      lease_request: {idempotency_key: "caller-request", expected_version: 2, ttl_seconds: 300},
+      dry_run: false,
+      now: NOW,
+    });
+    assert.equal(rejected.reason_code, "version_mismatch", JSON.stringify(rejected));
+    assert.equal(rejected.next_action_command, `loopx task-lease inspect --goal-id ${GOAL} --todo-id ${TODO}`);
+  });
+
+  providerTest(`${provider}: stale Todo writes need a fresh read while exact lease renewals can be retried`, async t => {
     const {store, head} = await seedFixture(t, provider, {owner: "agent-a", leaseStatus: "active"});
     const staleRev = await executeCoordinationTodoUpdate(store, baseUpdate({
       expected_provider_revision: "stale-rev-0",
@@ -209,7 +227,23 @@ for (const provider of ["file", "sqlite"] as const) {
     assert.equal(staleRev.lease_version, 4);
     assert.equal(staleRev.lease_expires_at, EXPIRES);
     assert.equal(staleRev.provider_revision, head.provider_revision);
-    assert.ok(String(staleRev.next_action_command).includes(`--update-expected-provider-revision ${head.provider_revision}`));
+    const inspect = `loopx todo list --goal-id ${GOAL} --todo-id ${TODO}`;
+    assert.equal(staleRev.next_action_command, inspect);
+    const staleClaim = await executeCoordinationTodoClaim(store, {
+      goal_id: GOAL,
+      todo_id: TODO,
+      expected_role: "agent",
+      claimed_by: "agent-a",
+      actor_agent_id: "agent-a",
+      registered_agents: ["agent-a", "agent-b"],
+      operation_id: "stale-claim",
+      expected_provider_revision: "stale-rev-0",
+      manage_execution: true,
+      dry_run: false,
+      now: NOW,
+    });
+    assert.equal(staleClaim.reason_code, "provider_revision_mismatch");
+    assert.equal(staleClaim.next_action_command, inspect);
     assert.equal(JSON.stringify(staleRev).includes("secret-holder-key"), false);
 
     const staleRenew = await executeCanonicalTaskLeaseLifecycle(store, {
@@ -325,6 +359,14 @@ test("authoritativeLeaseConflictDiagnostics falls back to read-only inspect when
     idempotency_key: "new-key",
     ttl_seconds: 900,
   };
+
+  // A bad calendar date must not be treated as an expired grant.
+  const invalid = authoritativeLeaseConflictDiagnostics({
+    ...baseInput,
+    lease: {...baseInput.lease, status: "active", expires_at: "2026-02-30T10:00:00Z"},
+    acquire_request_context: {write_scopes: []},
+  });
+  assert.equal(invalid.next_action_command, `loopx task-lease inspect --goal-id ${GOAL} --todo-id ${TODO}`);
 
   // Omitted acquire_request_context must never synthesize an unscoped acquire.
   const omitted = authoritativeLeaseConflictDiagnostics(baseInput);

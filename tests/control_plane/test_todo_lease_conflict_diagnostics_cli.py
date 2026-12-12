@@ -1,11 +1,13 @@
 """CLI tests for same-owner lease UX and actionable conflict/CAS diagnostics."""
 from __future__ import annotations
 
+from functools import partial
 import json
 import shlex
 import subprocess
 import sys
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -19,6 +21,24 @@ from loopx.control_plane.coordination.local_authority import (
 from loopx.todos import add_goal_todo
 
 ROOT = Path(__file__).resolve().parents[2]
+
+
+def _run_cli(*args: str, ok: bool = True) -> dict[str, Any]:
+    completed = subprocess.run(
+        [sys.executable, "-m", "loopx.cli", *args], cwd=ROOT,
+        capture_output=True, text=True, timeout=45,
+    )
+    payload = json.loads(completed.stdout)
+    assert isinstance(payload, dict)
+    assert (completed.returncode == 0) is ok, (payload, completed.stderr)
+    return payload
+
+
+def run_next_action(command: str) -> dict[str, Any]:
+    # Exercise the routed action verbatim through the checkout's CLI.
+    program, *args = shlex.split(command)
+    assert program == "loopx"
+    return _run_cli(*args)
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
@@ -45,40 +65,9 @@ def test_cli_positive_same_owner_and_negative_foreign_and_stale_cas_diagnostics(
     todo_id = created["todo_id"]
     state.unlink()
 
-    def cli(*args: str, ok: bool = True) -> dict:
-        completed = subprocess.run(
-            [
-                sys.executable,
-                "-m",
-                "loopx.cli",
-                "--format",
-                "json",
-                "--registry",
-                str(registry),
-                "--runtime-root",
-                str(runtime),
-                *args,
-            ],
-            cwd=ROOT,
-            capture_output=True,
-            text=True,
-            timeout=45,
-        )
-        payload = json.loads(completed.stdout)
-        assert (completed.returncode == 0) is ok, (payload, completed.stderr)
-        return payload
-
-    def run_next_action(command: str) -> dict:
-        tokens = shlex.split(command)
-        assert tokens, command
-        # Replace the generic `loopx` console entry with the checkout module CLI
-        # so the test executes the exact routed flags end-to-end.
-        argv = [sys.executable, "-m", "loopx.cli", *tokens[1:]]
-        completed = subprocess.run(
-            argv, cwd=ROOT, capture_output=True, text=True, timeout=45,
-        )
-        assert completed.returncode == 0, completed.stdout + completed.stderr
-        return json.loads(completed.stdout)
+    cli = partial(
+        _run_cli, "--format", "json", "--registry", str(registry), "--runtime-root", str(runtime),
+    )
 
     # 1. Positive: same-owner leased Todo status update, defer/resume, and planning metadata
     acquired = cli(
@@ -142,11 +131,20 @@ def test_cli_positive_same_owner_and_negative_foreign_and_stale_cas_diagnostics(
     inspected = run_next_action(foreign["next_action_command"])
     assert inspected["ok"] is True and inspected["lease"]["owner"] == "agent-a"
 
-    # 3a. Negative (stale provider_revision CAS): returns authoritative revision + one-step retry command
+    # A second user of the same lease changes the priority after the first read.
+    # Executing recovery verbatim must leave that newer decision intact.
+    prior_rev = current_rev
+    newer = cli(
+        "todo", "update", "--goal-id", "goal-a", "--todo-id", todo_id,
+        "--agent-id", "agent-a", "--priority", "P0",
+        "--update-expected-provider-revision", prior_rev,
+    )
+    current_rev = newer["provider_revision"]
+    assert current_rev != prior_rev
     stale_rev = cli(
         "todo", "update", "--goal-id", "goal-a", "--todo-id", todo_id,
-        "--agent-id", "agent-a", "--note", "Reviewed note",
-        "--update-expected-provider-revision", "stale:revision",
+        "--agent-id", "agent-a", "--priority", "P2",
+        "--update-expected-provider-revision", prior_rev,
         ok=False,
     )
     assert stale_rev["error_code"] == "provider_revision_mismatch"
@@ -156,9 +154,12 @@ def test_cli_positive_same_owner_and_negative_foreign_and_stale_cas_diagnostics(
     assert stale_rev["lease_version"] == 2
     assert stale_rev["lease_expires_at"] == lease2["expires_at"]
     assert stale_rev["provider_revision"] == current_rev
-    assert f"--update-expected-provider-revision {current_rev}" in stale_rev["next_action_command"]
-    retried = run_next_action(stale_rev["next_action_command"])
-    assert retried["ok"] is True
+    inspected_todo = run_next_action(stale_rev["next_action_command"])
+    assert inspected_todo["ok"] is True
+    fresh = cli("todo", "list", "--goal-id", "goal-a", "--todo-id", todo_id)
+    assert fresh["todo"]["priority"] == "P0"
+    assert inspected_todo["todo"] == fresh["todo"]
+    assert fresh["authority_read"]["provider_revision"] == current_rev
 
     # 3b. Negative (stale expected_version on task-lease renew): returns authoritative version + one-step retry
     stale_renew = cli(
@@ -173,12 +174,12 @@ def test_cli_positive_same_owner_and_negative_foreign_and_stale_cas_diagnostics(
     assert stale_renew["lease_owner"] == "agent-a"
     assert stale_renew["lease_version"] == 2
     assert stale_renew["lease_expires_at"] == lease2["expires_at"]
-    assert stale_renew["provider_revision"] == retried["provider_revision"]
+    assert stale_renew["provider_revision"] == current_rev
     assert "--expected-version 2" in stale_renew["next_action_command"]
     renewed = run_next_action(stale_renew["next_action_command"])
     assert renewed["ok"] is True and renewed["lease"]["version"] == 3
 
-    # 3c. Negative (stale --task-lease-expected-version on todo update): returns authoritative lease_version + retry
+    # 3c. The CLI cannot upgrade a lease inspection to a second Todo mutation.
     stale_todo_cas = cli(
         "todo", "update", "--goal-id", "goal-a", "--todo-id", todo_id,
         "--agent-id", "agent-a", "--note", "With stale lease version",
@@ -188,9 +189,13 @@ def test_cli_positive_same_owner_and_negative_foreign_and_stale_cas_diagnostics(
     assert stale_todo_cas["error_code"] == "version_mismatch"
     assert stale_todo_cas["lease_version"] == 3
     assert stale_todo_cas["lease_owner"] == "agent-a"
-    assert "--task-lease-expected-version 3" in stale_todo_cas["next_action_command"]
-    retried_todo_cas = run_next_action(stale_todo_cas["next_action_command"])
-    assert retried_todo_cas["ok"] is True
+    lease_check = run_next_action(stale_todo_cas["next_action_command"])
+    assert lease_check["ok"] is True and lease_check["lease"]["version"] == 3
+    readback = read_canonical_todos_if_promoted(
+        runtime_root=runtime, goal_id="goal-a", include_leases=True,
+    )
+    assert readback is not None
+    assert stale_todo_cas["provider_revision"] == readback["provider_revision"]
 
     # 4. Negative (leased status transition missing --reason): returns actionable one-step next_action_command
     missing_reason = cli(
@@ -252,7 +257,7 @@ def test_cli_scoped_acquire_version_mismatch_preserves_write_scopes_worktree_and
         encoding="utf-8",
     )
     from canonical_authority_fixture import initialize_canonical_authority
-    from loopx.control_plane.coordination.runtime_shadow import build_todo_runtime_shadow_projection
+    from loopx.control_plane.coordination.authority_source_capture import build_todo_runtime_shadow_projection
 
     todo_id = "todo_scoped_retry"
     projection = build_todo_runtime_shadow_projection(
@@ -280,41 +285,9 @@ def test_cli_scoped_acquire_version_mismatch_preserves_write_scopes_worktree_and
     initialize_canonical_authority(runtime, "goal-scoped", projection, state_path=state, provider=provider)
     state.unlink()
 
-    def cli(*args: str, ok: bool = True) -> dict:
-        completed = subprocess.run(
-            [
-                sys.executable,
-                "-m",
-                "loopx.cli",
-                "--format",
-                "json",
-                "--registry",
-                str(registry),
-                "--runtime-root",
-                str(runtime),
-                *args,
-            ],
-            cwd=ROOT,
-            capture_output=True,
-            text=True,
-            timeout=45,
-        )
-        payload = json.loads(completed.stdout)
-        assert (completed.returncode == 0) is ok, (payload, completed.stderr)
-        return payload
-
-    def run_next_action(command: str) -> dict:
-        tokens = shlex.split(command)
-        assert tokens, command
-        completed = subprocess.run(
-            [sys.executable, "-m", "loopx.cli", *tokens[1:]],
-            cwd=ROOT,
-            capture_output=True,
-            text=True,
-            timeout=45,
-        )
-        assert completed.returncode == 0, completed.stdout + completed.stderr
-        return json.loads(completed.stdout)
+    cli = partial(
+        _run_cli, "--format", "json", "--registry", str(registry), "--runtime-root", str(runtime),
+    )
 
     # 1. Acquire a scoped + worktree-bound lease, then release it at version 1.
     first = cli(

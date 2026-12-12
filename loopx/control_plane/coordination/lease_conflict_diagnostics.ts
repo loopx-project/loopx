@@ -1,6 +1,7 @@
 /** Authoritative state and copy-pasteable next-step guidance for Todo/lease conflicts.
  * Never exposes a stored lease idempotency_key that the caller did not already supply. */
 import type {JsonObject} from "../effect_program.ts";
+import {leaseIsActive, TASK_LEASE_SCHEMA_VERSION} from "../work_items/task_lease_record.ts";
 
 export interface AuthoritativeLeaseConflictDiagnostics extends JsonObject {
   todo_id: string;
@@ -29,8 +30,6 @@ export interface LeaseConflictDiagnosticsInput {
   provider_revision?: string | null;
   now: Date;
   actor_agent_id?: string | null;
-  claimed_by?: string | null;
-  lease_idempotency_key?: string | null;
   planning_intent?: JsonObject;
   recovery?: JsonObject;
   lifecycle_operation?: "renew" | "transfer" | "release";
@@ -72,22 +71,38 @@ function safeVersion(lease: JsonObject | null | undefined): number | null {
     : null;
 }
 
-export function isLeaseActiveSafe(lease: JsonObject | null | undefined, now: Date): boolean {
-  if (!lease || lease.status !== "active" || typeof lease.expires_at !== "string") return false;
-  const parsed = Date.parse(lease.expires_at);
-  return Number.isFinite(parsed) && parsed > now.valueOf();
+// Incomplete records can be inspected, but cannot authorize retry advice.
+function activeLease(lease: JsonObject | null | undefined, now: Date): boolean | undefined {
+  if (!lease || lease.status === "released") return false;
+  if (lease.status !== "active" || (lease.schema_version !== undefined && lease.schema_version !== TASK_LEASE_SCHEMA_VERSION)) return undefined;
+  try {
+    return leaseIsActive({...lease, schema_version: TASK_LEASE_SCHEMA_VERSION}, now);
+  } catch {
+    return undefined;
+  }
+}
+
+export function foreignLeaseHint(lease: JsonObject | undefined, actor: string | null, now: Date): string {
+  if (typeof lease?.owner !== "string" || lease.owner === actor || !activeLease(lease, now)) return "";
+  return `. Active lease v${lease.version} belongs to '${lease.owner}' until ${lease.expires_at}. Wait for expiry or ask the holder to release or transfer it.`;
 }
 
 function buildNextActionCommand(
   input: LeaseConflictDiagnosticsInput,
   leaseOwner: string | null,
   leaseVersion: number | null,
-  providerRevision: string | null,
 ): string {
   const {goal_id, todo_id, reason_code, todo, lease, now} = input;
   const inspectLease = () => shellJoin(["loopx", "task-lease", "inspect", "--goal-id", goal_id, "--todo-id", todo_id]);
   const listTodo = () => shellJoin(["loopx", "todo", "list", "--goal-id", goal_id, "--todo-id", todo_id]);
-  const active = isLeaseActiveSafe(lease, now);
+  // A new revision can include a conflicting edit by the same owner.
+  if (input.command === "todo_claim" || input.command === "todo_update") {
+    if (reason_code === "provider_revision_mismatch") return listTodo();
+    // Retrying a stale claim could drop its duration or original grant.
+    if (input.command === "todo_claim") return lease ? inspectLease() : listTodo();
+  }
+  const active = activeLease(lease, now);
+  if (active === undefined) return inspectLease();
 
   if (input.command === "task_lease_lifecycle") {
     const op = input.lifecycle_operation ?? "renew";
@@ -156,35 +171,9 @@ function buildNextActionCommand(
     return inspectLease();
   }
 
-  if (input.command === "todo_claim") {
-    if (reason_code === "provider_revision_mismatch" && providerRevision && todo?.status === "open") {
-      const args = ["loopx", "todo", "claim", "--goal-id", goal_id, "--todo-id", todo_id];
-      if (input.actor_agent_id) args.push("--agent-id", input.actor_agent_id);
-      if (input.claimed_by) args.push("--claimed-by", input.claimed_by);
-      return shellJoin(args);
-    }
-    if (reason_code === "version_mismatch" && leaseVersion !== null && !active &&
-        input.actor_agent_id && input.lease_idempotency_key) {
-      return shellJoin(["loopx", "todo", "claim", "--goal-id", goal_id, "--todo-id", todo_id,
-        "--agent-id", input.actor_agent_id, "--claimed-by", input.claimed_by ?? input.actor_agent_id,
-        "--task-lease-idempotency-key", input.lease_idempotency_key,
-        "--task-lease-expected-version", String(leaseVersion)]);
-    }
-    return lease ? inspectLease() : listTodo();
-  }
-
   const foreignActiveHolder = active && leaseOwner !== null && leaseOwner !== input.actor_agent_id;
   if (foreignActiveHolder) {
     return inspectLease();
-  }
-  if (reason_code === "provider_revision_mismatch") {
-    if (providerRevision && todo?.status !== "done" && (!active || leaseOwner === input.actor_agent_id)) {
-      const args = ["loopx", "todo", "update", "--goal-id", goal_id, "--todo-id", todo_id];
-      if (input.actor_agent_id) args.push("--agent-id", input.actor_agent_id);
-      args.push("--update-expected-provider-revision", providerRevision);
-      return shellJoin(args);
-    }
-    return listTodo();
   }
   if (reason_code === "version_mismatch" ||
       reason_code === "version_required" ||
@@ -237,6 +226,6 @@ export function authoritativeLeaseConflictDiagnostics(
     lease_version: leaseVersion,
     lease_expires_at: leaseExpiresAt,
     provider_revision: providerRevision,
-    next_action_command: buildNextActionCommand(input, leaseOwner, leaseVersion, providerRevision),
+    next_action_command: buildNextActionCommand(input, leaseOwner, leaseVersion),
   };
 }

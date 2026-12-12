@@ -232,7 +232,7 @@ export async function executeCoordinationTodoUpdate(
     return {
       ...rejection(
         "provider_revision_mismatch",
-        `Current revision changed (expected ${input.expected_provider_revision}, current ${head.provider_revision}); inspect or retry with current provider_revision`,
+        `Current revision changed (expected ${input.expected_provider_revision}, current ${head.provider_revision}). Inspect the current Todo before choosing a new change.`,
       ),
       ...authoritativeLeaseConflictDiagnostics({
         command: "todo_update",
@@ -244,7 +244,6 @@ export async function executeCoordinationTodoUpdate(
         provider_revision: head.provider_revision,
         now: input.now,
         actor_agent_id: input.actor_agent_id,
-        lease_idempotency_key: input.lease_idempotency_key,
         planning_intent: input.planning_intent,
       }),
     };
@@ -312,7 +311,6 @@ export async function executeCoordinationTodoUpdate(
         provider_revision: head.provider_revision,
         now: input.now,
         actor_agent_id: input.actor_agent_id,
-        lease_idempotency_key: input.lease_idempotency_key,
         planning_intent: input.planning_intent,
         recovery: rejected.recovery,
       }),
@@ -490,7 +488,6 @@ export async function executeCoordinationTodoUpdate(
         provider_revision: latestRevision,
         now: input.now,
         actor_agent_id: input.actor_agent_id,
-        lease_idempotency_key: input.lease_idempotency_key,
         planning_intent: input.planning_intent,
       }),
     };
