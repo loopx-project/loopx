@@ -127,7 +127,7 @@ import { getLoopxHostId, setLoopxHostId } from './loopx/host-url';
 import { failureLabel, needsYouGoalIds, resolveStewardMonitorGoal, sortGoalTree, type LoopxGoal } from './loopx/status';
 import { fetchLarkBridgeSnapshot, resolveBoundStewardGoalId, type LarkBridgeSnapshot } from './loopx/lark-bridge';
 import { ActivityPage } from './components/ActivityPage';
-import { ManagedConversation } from './components/OriginalConversations';
+import { ContinuationSwitch, LaunchedConversation, ManagedConversation } from './components/OriginalConversations';
 import { AttachedHistory } from './components/AttachedHistory';
 import { AgentHandoffDialog } from './components/AgentHandoffDialog';
 import { GoalDetails } from './components/GoalDetails';
@@ -160,7 +160,7 @@ import { LoopCycleIcon } from './components/LoopCycleIcon';
 import { LoopRightRail } from './components/LoopRightRail';
 import { parseLoopSupervisionIntent, recordLoopTaskSeen, useLoopMatterState } from './loopx/supervision';
 import { SendCancelled } from './drafts';
-import { defaultGoalPermission, fetchGoalCapabilities, goalOf, LoopxError, type AgentHandoff, type GoalAgentCapability, type GoalPermission, type LaunchImage } from './loopx/launch';
+import { canContinueLaunch, defaultGoalPermission, fetchGoalCapabilities, goalOf, LoopxError, type AgentHandoff, type GoalAgentCapability, type GoalPermission, type LaunchImage } from './loopx/launch';
 import { ExtensionsPage } from './components/ExtensionsPage';
 import { VoiceOrb, VoiceControls } from './components/VoiceOrb';
 import { useVoiceSession } from './voice-session';
@@ -745,6 +745,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
     });
   });
   const [goalCaps, setGoalCaps] = useState<GoalAgentCapability[]>([]);
+  const [draftContinue, setDraftContinue] = useState(true);
   const [draftGoalPermission, setDraftGoalPermission] = useState<GoalPermission | null>(null);
   // The dialog a Goal is created from when the composer's settings cannot be used as they stand; the words, the pictures and the files travel with it.
   const [pendingGoal, setPendingGoal] = useState<(GoalPrefill & { images?: LaunchImage[]; videos?: PreparedVideo[]; onCreated?: (threadId: string) => void; resolve: () => void; reject: (e: unknown) => void }) | null>(null);
@@ -1436,15 +1437,18 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
   const [jump, setJump] = useState<{ threadId: string; turnId: string } | null>(null);
   const [originalRecord, setOriginalRecord] = useState<string | null>(null);
   const [localRecord, setLocalRecord] = useState<string | null>(null);
+  const ownerView = Boolean(token && !hostId && !demo && authKind?.kind === 'permanent');
+  const launchLimits = ownerView ? goalCap?.managedLaunch : undefined;
+  const launched = ownerView && selected?.loopx?.managedLaunch ? selected.loopx : null;
   const managed = selected?.loopx?.handoff?.phase === 'completed' ? selected.loopx.handoff : null;
   // A retired source cannot own another controller turn. Its previous discovery
   // state must not route a fresh owner visit back to the old journal.
-  const nativeSession = Boolean(token && !hostId && !demo && authKind?.kind === 'permanent'
+  const nativeSession = Boolean(ownerView
     && (managed || selected?.loopx?.nativeHistory && !controller.turn && !controller.discovering
       && !controller.unavailable && !selected.coordination));
   const showNative = nativeSession && selectedId !== localRecord && jump?.threadId !== selectedId
     && (Boolean(managed) || selected?.status !== 'running' && !optimistic.hasForThread(selectedId));
-  const showReceiver = Boolean(managed && showNative && selectedId !== originalRecord);
+  const showReceiver = Boolean(launched || managed && showNative && selectedId !== originalRecord);
   useEffect(() => { setOriginalRecord(null); }, [selectedId, api]);
   useEffect(() => { if (jump?.threadId === selectedId) setLocalRecord(selectedId); }, [selectedId, jump]);
   useEffect(() => { setLocalRecord(id => id === selectedId ? id : null); }, [selectedId, api]);
@@ -2619,11 +2623,14 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
   const createGoalNow = async (text: string, pictures: PreparedImage[], videos: PreparedVideo[], created: (threadId: string) => void) => {
     const images: LaunchImage[] = pictures.map(image => ({ data: image.data, mimeType: image.mimeType }));
     try {
-      const { done } = await createGoalFromComposer({ api, token, launch: { agent: draftAgent, cwd: draftCwd, permission: draftGoalLevel, objective: text },
+      const automatic = draftContinue && canContinueLaunch(launchLimits, draftGoalLevel, !!(images.length || videos.length), text);
+      const { done } = await createGoalFromComposer({ api, token, launch: { agent: draftAgent, cwd: draftCwd, permission: draftGoalLevel,
+        objective: text, executionOwner: automatic ? 'core_turn' : undefined },
         model: draftModel, effort: draftEffort, images,
         retry: goalAttempt.current ?? undefined, onAttempt: attempt => { goalAttempt.current = attempt; } });
       goalAttempt.current = null;
       created(done.threadId); setDraftMain(false); setSelectedId(done.threadId); setView('thread'); goalsChanged();
+      if (automatic && done.delivery === 'uncertain') setErrorState({ text: t('loopx.goal.checkManagedLaunch'), thread: done.threadId });
       if (videos.length) await sendLaunchFiles(done.threadId, videos);
     } catch (e) {
       if (e instanceof OneClickError) goalAttempt.current = e.attempt ?? null;
@@ -3183,6 +3190,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
     setGoalOrigin(null);
     setGoalRequest(null);
     setDraftGoalPermission(null);
+    setDraftContinue(true);
     setDraftMain(true);
     const preferredCwd = opts.cwd ?? (draftCwd || roots[0]?.path || '');
     if (preferredCwd) setDraftCwd(preferredCwd);
@@ -3550,7 +3558,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
     </Popover>);
 
   const currentGoal = goalOf(selected);
-  const left = (<>
+  const left = (text: string, hasMedia: boolean, sending: boolean) => (<>
     {currentGoal && selected ? (
       <GoalPermissionPicker capability={goalCaps.find(cap => cap.agent === selected.agent)} value={currentGoal.permission}
         openSignal={permissionSignal} disabled={running || changingGoalPermission} onChange={next => {
@@ -3562,7 +3570,11 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
             .finally(() => setChangingGoalPermission(false));
         }} />
     ) : !selected && draftMain ? (
-      <GoalPermissionPicker capability={goalCap} value={draftGoalLevel} onChange={setDraftGoalPermission} />
+      <>
+        <GoalPermissionPicker capability={goalCap} value={draftGoalLevel} onChange={setDraftGoalPermission} />
+        {canContinueLaunch(launchLimits, draftGoalLevel, hasMedia, text) &&
+          <ContinuationSwitch launching checked={draftContinue} disabled={sending} onChange={() => setDraftContinue(v => !v)} />}
+      </>
     ) : (
       <PermissionPicker
         modes={permissionModes}
@@ -4840,6 +4852,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
             <button className="ghost" type="button" onClick={() => { setOriginalRecord(selectedId); setLocalRecord(null); }}>
               {t('loopx.attached.source')}
             </button></div>}
+          {launched && token && <LaunchedConversation key={selectedId} binding={launched} token={token} active={showReceiver} />}
           {showNative && managed && token && <div hidden={!showReceiver}>
             <ManagedConversation key={managed.sessionId} handoff={managed} threadId={selectedId ?? undefined} token={token} active={showReceiver} onSource={() => setOriginalRecord(selectedId)} />
           </div>}
@@ -4960,10 +4973,11 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
                 <>
                   <span className="empty-main-mark" aria-hidden="true"><LoopCycleIcon state="running" size={40} /></span>
                   <h2>{t('mainConv.emptyHeadingShort')}</h2>
-                  <LoopStarters api={api} cwd={draftCwd} token={token} agent={draftAgent} model={draftModel} effort={draftEffort}
+                  <LoopStarters launchLimits={draftContinue ? launchLimits : undefined} api={api} cwd={draftCwd} token={token} agent={draftAgent} model={draftModel} effort={draftEffort}
                     permissionFor={prefill => prefill.initialPermission && goalCap?.permissions.find(p => p.id === prefill.initialPermission)?.available ? prefill.initialPermission : draftGoalLevel}
                     onCreated={created => {
-                      setCreatedLoop({ ...created, nonce: Date.now() });
+                      if (created.unconfirmed) setErrorState({ text: t('loopx.goal.checkManagedLaunch'), thread: created.threadId });
+                      else setCreatedLoop({ ...created, nonce: Date.now() });
                       setDraftMain(false);
                       setSelectedId(created.threadId);
                       setView('thread');
@@ -5540,13 +5554,14 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
         />
       )}
       {pendingGoal && (
-        <GoalConfirm api={api} token={token} agent={draftAgent} agentLabel={agentLabel} cwd={draftCwd} permission={draftGoalLevel} prefill={pendingGoal} text={pendingGoal.text}
+        <GoalConfirm continueGoal={ownerView && !pendingGoal.videos?.length ? draftContinue : undefined} api={api} token={token} agent={draftAgent} agentLabel={agentLabel} cwd={draftCwd} permission={draftGoalLevel} prefill={pendingGoal} text={pendingGoal.text}
           model={draftModel} effort={draftEffort} images={pendingGoal.images}
           agentEfforts={id => agents.find(a => a.id === id)?.capabilities.effortLevels ?? []}
           onCancel={() => { pendingGoal.reject(new SendCancelled()); setPendingGoal(null); }}
-          onCreated={(threadId, scheduleError) => {
+          onCreated={(threadId, scheduleError, unconfirmed) => {
             pendingGoal.onCreated?.(threadId); pendingGoal.resolve(); setPendingGoal(null); setDraftMain(false); setSelectedId(threadId); setView('thread'); goalsChanged();
             if (pendingGoal.videos?.length) void sendLaunchFiles(threadId, pendingGoal.videos);
+            if (unconfirmed) setErrorState({ text: t('loopx.goal.checkManagedLaunch'), thread: threadId });
             if (scheduleError) setErrorState({ text: t('loopx.goal.scheduleFailed', scheduleError), thread: threadId });
           }} />
       )}

@@ -102,7 +102,7 @@ type LiveTurnView = {
   error: string | null;
 };
 
-function ContinuationSwitch({ checked, disabled, onChange, launching, handoff }: {
+export function ContinuationSwitch({ checked, disabled, onChange, launching, handoff }: {
   checked: boolean; disabled: boolean; onChange: () => void; launching?: boolean; handoff?: boolean;
 }) {
   const label = t(handoff ? 'loopx.handoff.managedContinue' : 'loopx.original.autoContinue');
@@ -816,6 +816,19 @@ function AgentConversations({ handoffs, initial, goalId, agentId, token, binding
       <OriginalConversationTask target={selected} token={token} />
     </>}
   </div>;
+}
+
+// If Core lost the first reply, expose its session chooser without automatically resubmitting.
+export function LaunchedConversation({ binding, token, active }: {
+  binding: GoalBinding; token: string; active: boolean;
+}) {
+  const { goalId, goalInstanceId: instance, managedAgentId: agentId, managedLaunch } = binding;
+  const sessionId = managedLaunch?.sessionId;
+  if (!agentId) return null;
+  return <section className="thread attached-history" aria-label={t('loopx.handoff.managed')}>
+    <AgentConversations key={sessionId ?? goalId} directReader active={active} goalId={goalId} agentId={agentId} token={token}
+      initial={sessionId ? { goalId, agentId, instance, sessionId, updatedAt: null } : undefined} />
+  </section>;
 }
 
 /** A completed handoff opens the exact Core session in its existing thread slot. */

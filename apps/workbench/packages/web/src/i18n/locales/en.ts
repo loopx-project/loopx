@@ -3601,6 +3601,8 @@ export const en: Messages = {
   'loopx.original.startingManaged': 'Starting…',
   'loopx.original.advanceTurn': 'Advance turn',
   'loopx.original.advancingTurn': 'Advancing…',
+  'loopx.goal.noManagedLaunch': 'Auto-continue is unavailable here. Check the executor or turn auto-continue off.',
+  'loopx.goal.checkManagedLaunch': 'Goal created. Check the switch in the conversation to confirm auto-continue.',
   'loopx.original.autoContinue': 'Auto-continue',
   'loopx.original.steer': 'Steer turn',
   'loopx.original.steerSent': 'Delivered to active turn',

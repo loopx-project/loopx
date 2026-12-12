@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { Api } from '../src/api';
+import { canContinueLaunch } from '../src/loopx/launch';
 import { setLocale, t } from '../src/i18n';
 import type { LoopDiscoveryCandidate, LoopSuggestedSchedule } from '../src/loopx/discovery';
 import { goalDraftInput, type GoalDraftInput, type GoalDraftResult } from '../src/loopx/goal-draft';
@@ -108,7 +109,7 @@ function core(draft: (input: unknown) => Promise<GoalDraftResult> | GoalDraftRes
     const url = String(input), body = init?.body ? JSON.parse(String(init.body)) as Record<string, unknown> : undefined;
     calls.push({ url, body });
     if (url.endsWith('/api/loopx/goal-draft')) return Response.json(await draft(body));
-    if (url.endsWith('/launch/preview')) return Response.json({ proposalId: `proposal-${String(body?.objective).length}`, title: `Title: ${String(body?.title)}` });
+    if (url.endsWith('/launch/preview')) return Response.json({ executionOwner: body?.executionOwner, proposalId: `proposal-${String(body?.objective).length}`, title: `Title: ${String(body?.title)}` });
     if (url.endsWith('/launch/apply')) return options.apply === 'denied' ? Response.json({ error: 'Apply denied' }, { status: 403 }) : Response.json({ threadId: 'thread-test', goalId: 'goal-test' });
     if (url.endsWith('/api/threads/thread-test')) return Response.json({ agent: 'actual-agent', cwd: '/actual-workspace', permissionMode: 'default' });
     if (url.endsWith('/api/schedules')) {
@@ -389,4 +390,43 @@ test('a refused send ends the attempt: nothing is kept for the next send, and th
   assert.ok(refused instanceof OneClickError && refused.message === 'Apply denied');
   assert.equal(refused.attempt, undefined, 'a refusal ends the attempt: the next send reviews anew');
   assert.deepEqual(h.calls.map(call => call.url), ['/api/loopx/launch/preview', '/api/loopx/launch/apply']);
+});
+
+const launchLimits = { maxLength: 1000, detailOverhead: 22 };
+
+test('the managed choice survives review and confirmation, but not an edited destination', async context => {
+  const h = core(() => modelReply());
+  context.mock.method(globalThis, 'fetch', h.fetch_);
+  const launch = { ...composer, permission: 'workspace_auto' as const, executionOwner: 'core_turn' as const };
+  const result = await createGoalFromComposer({ api: h.api, token: 'test-token', launch });
+  assert.deepEqual(h.calls.map(call => call.body?.executionOwner), ['core_turn', 'core_turn']);
+  await createGoalFromComposer({ api: h.api, token: 'test-token', launch: { ...launch, executionOwner: undefined }, retry: result.attempt });
+  assert.equal(h.calls.length, 4);
+  assert.equal(h.calls.at(-1)?.body?.executionOwner, undefined);
+  assert.equal(canContinueLaunch(launchLimits, 'workspace_auto', false, 'a'.repeat(1000)), true);
+  assert.equal(canContinueLaunch(launchLimits, 'workspace_auto', false, 'a'.repeat(1001)), false);
+  assert.equal(canContinueLaunch(launchLimits, 'workspace_auto', true, 'photo'), false);
+  assert.equal(canContinueLaunch(launchLimits, 'full_access', false, 'task'), false);
+  assert.equal(canContinueLaunch(undefined, 'workspace_auto', false, 'task'), false);
+});
+
+test('an old daemon that ignores the managed destination cannot confirm a local Turn', async context => {
+  let calls = 0;
+  context.mock.method(globalThis, 'fetch', async () => { calls++; return Response.json({ proposalId: 'old' }); });
+  await assert.rejects(createGoalFromComposer({ api: new Api('test-token'), token: 'test-token',
+    launch: { ...composer, permission: 'workspace_auto', executionOwner: 'core_turn' } }), { code: 'launch_owner_mismatch' });
+  assert.equal(calls, 1);
+});
+
+test('a bounded schedule keeps one dispatcher when the launcher defaults to continuous work', async context => {
+  const h = core(() => modelReply());
+  context.mock.method(globalThis, 'fetch', h.fetch_);
+  for (const scheduled of [true, false]) {
+    h.calls.length = 0;
+    const row = scheduled ? candidate : { ...candidate, schedule: null };
+    await createLoopOneClick({ ...input, source: { ...input.source, row }, permission: 'workspace_auto', launchLimits, api: h.api, token: 'test-token' });
+    const route = h.calls.filter(c => c.url.includes('/launch/')).map(c => c.body?.executionOwner);
+    assert.deepEqual(route, scheduled ? [undefined, undefined] : ['core_turn', 'core_turn']);
+    assert.equal(h.calls.some(c => c.url.endsWith('/schedules')), scheduled);
+  }
 });

@@ -37,12 +37,8 @@ export class AgentHandoff {
     this.core = new HandoffCore(core, cli);
   }
 
-  async refreshActivity(manager: ThreadManager) {
-    for (const [id, { handoff }] of this.bindings.entries()) {
-      if (handoff?.phase !== 'completed' || !handoff.sessionId) continue;
-      const at = await this.core.activity(handoff).catch(() => null);
-      if (at && this.bindings.get(id)?.handoff === handoff) manager.observeActivity(id, at);
-    }
+  activity(handoff: HandoffCheckpoint) {
+    return this.core.activity(handoff);
   }
 
   inProgress(id: string): boolean { return this.running.has(id); }

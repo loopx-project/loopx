@@ -51,6 +51,8 @@ export interface LoopxBinding {
   source?: string;
   /** A handoff is a pointer to one managed receiver. The original thread remains readable. */
   handoff?: HandoffCheckpoint;
+  /** A newly created Goal has no retired source. Its only writer is Core, even after a lost reply. */
+  managedLaunch?: { sessionId?: string; confirmed?: boolean };
   canHandoff?: boolean;
   /** Only on live views. Retained checkpoints never hold a service restart. */
   handoffInProgress?: boolean;
