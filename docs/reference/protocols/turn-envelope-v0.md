@@ -1247,14 +1247,19 @@ unknown nested portfolio version must fail closed. Ignoring an absent
 `continuation_hint` remains valid when reading stored v1 evidence, but it does
 not make a v1-only live decoder compatible with the v2 producer.
 
-`loopx turn plan` and `loopx turn run-once` have no agent selection phase before
-they build the host transaction. When such a Turn sees a v2 portfolio, its
-outer controller binds the advisory primary by rerunning the same current
-eligibility qualification, retains the portfolio in the envelope for audit,
-and marks the selected Todo with
-`selected_by=turn_controller_advisory_primary`. This deterministic compatibility
-path does not apply to heartbeat/model turns: their first response remains
-identity-less and delivery-blocked until the agent explicitly chooses.
+`loopx turn plan` and `loopx turn run-once` honor a pending choice from
+`quota should-run` for the same Turn. While that guard awaits an Agent's
+choice, a Turn that would bind ordinary work returns `action_selection_required`
+with the current portfolio when available. The caller can choose any eligible
+Todo using `--todo-id` with the same `--turn-instance-id`. Suggestions are
+non-binding. An existing binding or retained choice keeps its original identity
+through re-entry, including when a replan takes precedence.
+
+A standalone controller without a pending choice or explicit Todo can still
+use the v2 advisory primary. It retains the portfolio for audit and marks the
+choice with `selected_by=turn_controller_advisory_primary`. Both explicit and
+controller selections must pass the same current admission as Quota. A matching
+Todo id alone cannot authorize delivery or settlement.
 
 The compact envelope does not truncate those executable commands into unusable
 strings. It carries non-exhaustive `writeback.suggested_todo_ids` plus

@@ -137,8 +137,8 @@ function bindingDefaults(directory) {
     taskBody: "",
     autoResume: true,
     terminal: false,
-    // Why the loop stopped auto-resuming: "" (armed), "user_prompt", or
-    // "aborted". A later /loopx resume clears it again.
+    // Why the loop stopped auto-resuming: "" (armed), "explicit_pause",
+    // "aborted", "auth_expired", or legacy "user_prompt". A later /loopx resume clears it again.
     pauseReason: "",
     generation: 0,
     schedulerToken: "",
@@ -255,6 +255,19 @@ function casMatches(current, expected) {
 export function hasAbortedAssistantMessage(messages) {
   return Array.isArray(messages) &&
     messages.some((message) => message?.role === "assistant" && message?.stopReason === "aborted")
+}
+
+const AUTH_EXPIRED_ERROR_RE =
+  /oauth.*expired|invalid_grant|token.*expired|re-?authenticate|re-?login|auth_expired|authentication.*failed/i
+
+export function hasAuthExpiredAssistantMessage(messages) {
+  return Array.isArray(messages) &&
+    messages.some((message) =>
+      message?.role === "assistant" &&
+      message?.stopReason === "error" &&
+      typeof message?.errorMessage === "string" &&
+      AUTH_EXPIRED_ERROR_RE.test(message.errorMessage),
+    )
 }
 
 // File-backed binding store scoped to one project. Bindings live under the
@@ -857,9 +870,17 @@ export function createGoalLoop(options) {
   const evaluations = new Map()
   const contexts = new Map()
   const authorities = new Map()
-  // A local revocation fence also covers a pending/failed pause write. It can
-  // only deny continuation; durable binding + fresh quota still grant it.
+  // A local revocation fence also covers a pending/failed explicit pause write.
+  // It can only deny continuation; durable binding + fresh quota still grant it.
   const inputFences = new Map()
+  // Transient in-turn fence while the owner sends ordinary in-band guidance:
+  // prevents an already in-flight quota probe from injecting mid-turn without
+  // permanently pausing autoResume once the guidance turn finishes normally.
+  const guidanceFences = new Map()
+  // Monotonic per-session evaluation generation bumped whenever owner guidance
+  // starts, so an evaluation that began before guidance is invalidated forever
+  // and settle() always takes fresh quota admission once guidance finishes.
+  const evaluationEpochs = new Map()
   const pendingRearms = new Map()
   let disposed = false
   let epoch = 0
@@ -890,7 +911,7 @@ export function createGoalLoop(options) {
   }
 
   const scheduleEvaluation = (key, minutes) => {
-    if (disposed || inputFences.get(key)?.blocked) return
+    if (disposed || inputFences.get(key)?.blocked || guidanceFences.get(key)) return
     cancelScheduled(key)
     const scheduledEpoch = epoch
     const timer = setTimer(async () => {
@@ -911,8 +932,10 @@ export function createGoalLoop(options) {
     if (disposed) return
     const instanceEpoch = epoch
     const inputFence = inputFences.get(key)
+    const evalEpoch = evaluationEpochs.get(key) || 0
     const isCurrent = () => !disposed && epoch === instanceEpoch &&
-      inputFences.get(key) === inputFence && !inputFence?.blocked
+      inputFences.get(key) === inputFence && !inputFence?.blocked &&
+      !guidanceFences.get(key) && (evaluationEpochs.get(key) || 0) === evalEpoch
     if (!isCurrent()) return
     const services = contexts.get(key)
     if (!services) {
@@ -1080,7 +1103,7 @@ export function createGoalLoop(options) {
   }
 
   const evaluateIdle = (key) => {
-    if (disposed || inputFences.get(key)?.blocked) return Promise.resolve()
+    if (disposed || inputFences.get(key)?.blocked || guidanceFences.get(key)) return Promise.resolve()
     const existing = evaluations.get(key)
     if (existing) return existing
     const evaluation = evaluateIdleOnce(key).finally(() => {
@@ -1090,59 +1113,66 @@ export function createGoalLoop(options) {
     return evaluation
   }
 
-  // Undefined prompt means the adapter observed external input, independently
-  // of its text. A string retains the legacy before_agent_start fallback.
-  const pauseForInput = async (key, prompt) => {
+  // In-band owner guidance defers any in-flight or scheduled loop tick until
+  // the user's turn finishes normally, without permanently locking autoResume.
+  const deferForGuidance = async (key, prompt) => {
     if (disposed) return
     const instanceEpoch = epoch
     const services = contexts.get(key)
     if (!services) return
-    let fence = inputFences.get(key)
-    const isCurrent = () => !disposed && epoch === instanceEpoch && inputFences.get(key) === fence
-    const revoke = () => {
-      fence = { blocked: true }
-      inputFences.set(key, fence)
-      cancelScheduled(key)
-    }
-    // Revoke synchronously, before storage can yield to an in-flight quota
-    // evaluation. Pi catches input-handler errors, so throwing is not a gate.
-    if (prompt === undefined) revoke()
-    try {
-      if (prompt !== undefined) {
-        // Classify before waiting for a re-arm: its old paused binding can
-        // still identify our own injection. Every other start must revoke the
-        // older operation, even when its write has not reached disk yet.
+    if (prompt !== undefined) {
+      try {
         const binding = await services.store.read(key)
-        if (!isCurrent()) return
+        if (disposed || epoch !== instanceEpoch) return
         if (binding && prompt === binding.lastInjectedPrompt) return
-        revoke()
+      } catch {
+        // Unreadable binding conservatively defers this turn until settle.
       }
-      // A paused snapshot is not final while an older resume/activation can
-      // still save autoResume=true. Revoke dispatch now, then read after those
-      // writes finish so this pause also survives a new runtime instance.
+    }
+    guidanceFences.set(key, true)
+    evaluationEpochs.set(key, (evaluationEpochs.get(key) || 0) + 1)
+    evaluations.delete(key)
+    cancelScheduled(key)
+  }
+
+  // Durable pause for explicit /loopx pause|/loopx stop or auth_expired.
+  const pauseDurable = async (key, reason = "explicit_pause") => {
+    if (disposed) return null
+    const instanceEpoch = epoch
+    const services = contexts.get(key)
+    if (!services) return null
+    const fence = { blocked: true }
+    inputFences.set(key, fence)
+    guidanceFences.delete(key)
+    cancelScheduled(key)
+    const isCurrent = () => !disposed && epoch === instanceEpoch && inputFences.get(key) === fence
+    try {
       await pendingRearms.get(key)
-      if (!isCurrent()) return
+      if (!isCurrent()) return null
       const binding = await services.store.read(key)
-      if (!isCurrent()) return
-      if (!binding || binding.terminal || binding.autoResume === false) return
+      if (!isCurrent()) return null
+      if (!binding || binding.terminal || binding.autoResume === false) return binding
       const committed = await services.store.write(key, {
         autoResume: false,
         generation: (binding.generation || 0) + 1,
-        pauseReason: "user_prompt",
+        pauseReason: reason,
       }, { generation: binding.generation || 0, goalId: binding.goalId, autoResume: true })
-      if (!isCurrent()) return
+      if (!isCurrent()) return committed
       if (!committed) throw new Error("binding changed while saving the pause")
-      services.notify(
-        `LoopX goal ${committed.goalId} auto-continuation paused by user input; run /loopx resume to continue.`,
-        "info",
-      )
+      const label = reason === "auth_expired"
+        ? `LoopX goal ${committed.goalId} paused due to auth_expired; re-authenticate and run /loopx resume to continue.`
+        : `LoopX goal ${committed.goalId} auto-continuation paused; run /loopx resume to continue.`
+      services.notify(label, "info")
+      return committed
     } catch {
-      if (!isCurrent()) return
-      revoke()
+      if (!isCurrent()) return null
+      inputFences.set(key, { blocked: true })
+      cancelScheduled(key)
       services.notify(
-        "LoopX auto-continuation stopped for this session, but the input pause could not be saved. Restore state storage, then run /loopx resume; the pause may not survive a restart.",
+        "LoopX auto-continuation stopped for this session, but the pause could not be saved. Restore state storage, then run /loopx resume; the pause may not survive a restart.",
         "error",
       )
+      return null
     }
   }
 
@@ -1190,6 +1220,7 @@ export function createGoalLoop(options) {
       const verified = assertActivationAuthority(authority, fields)
       const inputFence = { blocked: true }
       inputFences.set(key, inputFence)
+      guidanceFences.delete(key)
       cancelScheduled(key)
       // Increment the persisted generation so every in-flight evaluation for
       // this key is rejected at its next compare-and-swap commit.
@@ -1225,6 +1256,9 @@ export function createGoalLoop(options) {
       const instanceEpoch = epoch
       const services = contexts.get(key)
       if (!services) return
+      // A normally settled turn lifts any transient in-band guidance deferral.
+      // Explicit pause/abort/auth_expired already persisted autoResume=false.
+      guidanceFences.delete(key)
       let binding = null
       try {
         binding = await services.store.read(key)
@@ -1235,32 +1269,37 @@ export function createGoalLoop(options) {
       if (!binding || binding.terminal || binding.autoResume === false) return
       await evaluateIdle(key)
     },
-    // Host-observed interactive/RPC input always revokes automatic dispatch,
-    // including queued, image-only and text-identical input. This does not
-    // abort Pi, consume its input or remove messages already handed to Pi.
+    // Host-observed interactive/RPC in-band guidance defers scheduled/in-flight
+    // loop ticks for the active user turn while preserving autoResume after
+    // normal turn completion (stopReason === "stop").
     ownerInput(key) {
+      return deferForGuidance(key)
+    },
+    // Unknown-source starts retain the text check so our own injected prompt
+    // does not defer itself, while ordinary user guidance defers in-turn only.
+    userPrompt(key, prompt) {
+      return deferForGuidance(key, String(prompt || ""))
+    },
+    pause(key, reason = "explicit_pause") {
       const pending = inputFences.get(key)?.pending
       if (pending) return pending
-      const pause = pauseForInput(key)
+      const paused = pauseDurable(key, reason)
       const fence = inputFences.get(key)
       if (fence?.blocked) {
-        // Concurrent RPC input shares the same pause commit and notification.
-        fence.pending = pause
+        fence.pending = paused
         const clearPending = () => { delete fence.pending }
-        pause.then(clearPending, clearPending)
+        paused.then(clearPending, clearPending)
       }
-      return pause
-    },
-    // Unknown-source starts retain the text fallback; compaction is never
-    // evidence of origin. Neither this fallback nor input can re-arm a pause.
-    userPrompt(key, prompt) {
-      return pauseForInput(key, String(prompt || ""))
+      return paused
     },
     async interrupt(key) {
       if (disposed) return null
       const instanceEpoch = epoch
       const services = contexts.get(key)
       if (!services) return null
+      inputFences.set(key, { blocked: true })
+      guidanceFences.delete(key)
+      cancelScheduled(key)
       let binding = null
       try {
         binding = await services.store.read(key)
@@ -1287,10 +1326,10 @@ export function createGoalLoop(options) {
       if (disposed) return null
       const services = contexts.get(key)
       if (!services) return null
-      // Separate this explicit re-arm from an older pending input pause. A new
-      // input must revoke this attempt, not coalesce into that older pause.
+      // Separate this explicit re-arm from an older pending pause.
       const inputFence = { blocked: true }
       inputFences.set(key, inputFence)
+      guidanceFences.delete(key)
       cancelScheduled(key)
       const current = await services.store.read(key)
       if (!current || disposed || inputFences.get(key) !== inputFence) return null

@@ -1466,7 +1466,7 @@ def test_turn_start_sync_mixed_routes_acknowledges_addressed_only_and_skips_read
     assert third["received_reaction_count"] == 0
     assert not any("reactions" in call for call in third_runner.calls)
 
-    # Processing lifecycle transitions Get -> OnIt cleanly on the WS-captured reply.
+    # Processing lifecycle adds OnIt while retaining Get by default on the WS-captured reply.
     processing_calls: list[list[str]] = []
 
     def processing_runner(argv: Sequence[str]) -> dict[str, object]:
@@ -1488,8 +1488,8 @@ def test_turn_start_sync_mixed_routes_acknowledges_addressed_only_and_skips_read
     assert proc["ok"] is True
     assert proc["status"] == "processing"
     assert proc["created_count"] == 1
-    assert proc["deleted_count"] == 1
-    assert set(lark_inbox_reaction_receipts(inbox=inbox, message_id="om_ws_topic_reply")) == {"processing"}
+    assert proc["deleted_count"] == 0
+    assert set(lark_inbox_reaction_receipts(inbox=inbox, message_id="om_ws_topic_reply")) == {"received", "processing"}
 
 
 def test_turn_start_sync_bounds_ws_backlog_per_turn_and_resumes_with_get_recovery(

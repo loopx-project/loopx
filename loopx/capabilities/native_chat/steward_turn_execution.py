@@ -491,7 +491,11 @@ def execute_steward_turn(
     def report_lease_proof() -> dict[str, object]:
         return host._task_lease_proof(request, report_lease)
 
-    def current(observed: dict[str, object] | None = None) -> None:
+    def current(
+        observed: dict[str, object] | None = None,
+        *,
+        allow_settled_self_release: bool = False,
+    ) -> None:
         fresh = host.store.load_turn(session_id, turn_id)
         host._admit(request, turn=fresh, observed=observed, selection_recovery=selection_recovery)
         if getattr(adapter, "upstream_thread_id", None) != original_thread:
@@ -499,7 +503,11 @@ def execute_steward_turn(
         if report_lease:
             report_lease_proof()
         if managed_lease and managed_lease_request is not None:
-            host._task_lease_proof(managed_lease_request, managed_lease)
+            host._task_lease_proof(
+                managed_lease_request,
+                managed_lease,
+                allow_settled_self_release=allow_settled_self_release,
+            )
 
     def session_binding(envelope: Mapping[str, object]) -> dict[str, object]:
         current(None)
@@ -838,7 +846,7 @@ def execute_steward_turn(
                     response = as_mapping(typed_adapter.start_turn(prompt, invocation_sink, **usage_callback))
         finally:
             guard_owner._launch_guard = previous_guard
-        current(None)
+        current(None, allow_settled_self_release=not report_work)
         if (observation_only or write_authorized_undeclared) and managed_turn:
             managed_turn.recheck_observation(dict(request))
         built = _finalize_candidate_and_build_result(
@@ -940,6 +948,25 @@ def execute_steward_turn(
             if selected.get("matched") is True:
                 managed_lease_request = dict(request)
                 managed_lease = managed_leases.enter_context(host._task_execution_lease(request, turn_id))
+
+        managed_inbox_urgency_projector: Callable[..., dict[str, object]] | None = None
+        scheduled_work = request.get("work_kind") == "scheduled_task"
+        if managed_native or report_work or scheduled_work:
+            session_row = host.store.load_session(session_id) or {}
+            if report_work or scheduled_work or session_row.get("continue_goal") is True:
+                from ...cli_commands.lark_inbox import build_lark_operator_inbox_urgency_projector
+
+                # An already-admitted managed Goal Turn, frozen periodic report, or
+                # scheduled calendar task (including its correlated replan recovery)
+                # must not be preempted by foreign routes or ordinary non-@ inbox
+                # messages: live @ mentions steer natively and ordinary group
+                # messages flow via turn_start hooks.
+                managed_inbox_urgency_projector = build_lark_operator_inbox_urgency_projector(
+                    runtime_root_arg=runtime_root,
+                    allowed_reply_routes=(),
+                    defer_material_review_preemption=not dispatch_material_review,
+                )
+
         if selection_recovery and "probe" not in selection_recovery:
             governance_work = True
 
@@ -957,6 +984,7 @@ def execute_steward_turn(
                     native_host_runner=run,
                     native_session_binding_resolver=session_binding,
                     native_host_usage_readback=usage_readback,
+                    native_operator_inbox_urgency_projector=managed_inbox_urgency_projector,
                 )
                 return observed_gov
 
@@ -1042,21 +1070,6 @@ def execute_steward_turn(
         elif steward_advancement:
             task_validator = steward_validator
             completion_lease_resolver = managed_completion_lease_proof
-
-        managed_inbox_urgency_projector: Callable[..., dict[str, object]] | None = None
-        if managed_native:
-            session_row = host.store.load_session(session_id) or {}
-            if session_row.get("continue_goal") is True:
-                from ...cli_commands.lark_inbox import build_lark_operator_inbox_urgency_projector
-
-                # An already-admitted managed Goal Turn must not be preempted by
-                # foreign routes or ordinary non-@ messages: live @ mentions steer
-                # it natively and ordinary group messages flow via turn_start hooks.
-                managed_inbox_urgency_projector = build_lark_operator_inbox_urgency_projector(
-                    runtime_root_arg=runtime_root,
-                    allowed_reply_routes=(),
-                    defer_material_review_preemption=not dispatch_material_review,
-                )
 
         def run_primary_turn() -> None:
             result.clear()

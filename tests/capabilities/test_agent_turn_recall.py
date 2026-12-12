@@ -940,7 +940,7 @@ def test_freshness_detail_rejects_untyped_and_unsafe_fields() -> None:
                 "decision_at": "/Users/someone/private/time",
                 "age_days": {"nested": "dict"},
                 "newer_event_count_7d": True,
-                "reason": "token ghp_exampleexampleexampleexample1234 should not leak",
+                "reason": "token " + "ghp_" + "exampleexampleexampleexample1234 should not leak",
             },
             "not-a-mapping",
             {

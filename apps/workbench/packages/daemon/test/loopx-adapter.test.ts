@@ -6,7 +6,7 @@ import { test } from 'node:test';
 import { corePermission, fromCorePermission, goalAgentFor, goalThreadMode, LoopxBindings, permissionAvailable, type GoalAdapter, type LoopxBinding } from '../src/adapters/loopx/binding.js';
 import { goalContextBlock } from '../src/adapters/loopx/context.js';
 import { boundedVisibleText, goalCreateRequest, goalLocale, workspaceRef } from '../src/adapters/loopx/core.js';
-import { GoalStateCache, GoalStatusUnavailable, projectGoalState, readControllerTurn, readGoalState } from '../src/adapters/loopx/status.js';
+import { GoalStateCache, GoalStatusUnavailable, oarRuntimeForAdapter, previewControllerProfile, projectGoalState, readControllerTurn, readGoalState, roleArguments } from '../src/adapters/loopx/status.js';
 
 const payload = (over: Record<string, unknown> = {}) => ({
   goal_filter: 'g1',
@@ -53,6 +53,10 @@ test('every Goal agent may write; read only needs an agent that asks first', () 
   const agy = agent('agy', ['auto_edit', 'full_access']);
   const dsh = agent('dsh', []);
   for (const a of [codex, claude, agy, dsh]) assert.equal(permissionAvailable(a, 'workspace_auto').ok, true, a.id);
+  for (const a of [codex, claude, agy]) assert.equal(permissionAvailable(a, 'full_access').ok, true);
+  assert.equal(permissionAvailable(dsh, 'full_access').ok, false);
+  assert.equal(corePermission('full_access'), 'workspace_write_on_confirmation');
+  assert.equal(fromCorePermission(corePermission('full_access')), 'workspace_auto');
   assert.equal(permissionAvailable(claude, 'read_only').ok, true);
   assert.equal(permissionAvailable(agy, 'read_only').ok, false, 'it cannot ask, so read only would not hold');
   assert.equal(goalThreadMode(codex, 'workspace_auto'), 'ask', 'codex keeps its sandbox policy');
@@ -84,6 +88,16 @@ test('the Goal context names the boundary and says so when the state could not b
   const withState = goalContextBlock(binding, projectGoalState(payload(), 'g1'));
   assert.match(withState, /<loopx-context kind="loop">/);
   assert.match(withState, /工作区内自动/);
+  if (process.platform === 'linux') {
+    for (const permission of ['read_only', 'workspace_auto'] as const) {
+      const restricted = goalContextBlock({ ...binding, permission }, null);
+      assert.doesNotMatch(restricted, /main-dispatch|main-tasks/);
+      assert.match(restricted, /无法连接后台派工服务/);
+    }
+  }
+  const full = goalContextBlock({ ...binding, permission: 'full_access' }, null);
+  assert.match(full, /完全访问（无沙盒）/);
+  assert.match(full, /main-dispatch/);
   assert.match(withState, /- first/);
   const without = goalContextBlock(binding, null, 'loopx_unavailable');
   assert.match(without, /读不到（loopx_unavailable）/);
@@ -233,4 +247,78 @@ test('registry membership keeps a stopped or unreadable Goal distinct from a del
     error => error instanceof GoalStatusUnavailable && error.goalTitle === undefined);
   const removed = { ...registered, registry_member: false, status: 'legacy-runtime' };
   assert.throws(() => projectGoalState({ ...payload(), run_history: { goals: [removed] } }, 'g1'), /goal_not_found/);
+});
+
+test('OAR-managed Workbench runtimes map to --host oar --oar-runtime <runtime> with named agent_id', async () => {
+  assert.equal(oarRuntimeForAdapter('pi'), 'pi');
+  assert.equal(oarRuntimeForAdapter('opencode'), 'opencode');
+  assert.equal(oarRuntimeForAdapter('agy'), 'antigravity');
+  assert.equal(oarRuntimeForAdapter('codex'), null);
+
+  const oarArgs = roleArguments({
+    goalId: 'personal-loopx-maintenance',
+    agentId: 'edgebench-analysis-20261004',
+    project: 'personal-loopx-maintenance',
+    workspace: '/w',
+    deadline: 1800,
+    validator: 'true',
+    oarRuntime: 'pi',
+  });
+  assert.deepEqual(oarArgs.slice(0, 10), [
+    '--goal-id', 'personal-loopx-maintenance',
+    '--agent-id', 'edgebench-analysis-20261004',
+    '--project', 'personal-loopx-maintenance',
+    '--host', 'oar',
+    '--oar-runtime', 'pi',
+  ]);
+  assert.equal(oarArgs.includes('--codex-controller-worker-preview'), false);
+
+  const previewFixture = {
+    ok: true,
+    schema_version: 'loopx_turn_execution_v0',
+    mode: 'run_once',
+    dry_run: true,
+    status: 'preview',
+    host: { executable: 'built-in', kind: 'oar' },
+    effects: { host_invoked: false, state_written: false, quota_spent: false, scheduler_acknowledged: false },
+    route: { kind: 'ready_for_host', would_invoke_host: true, selected_todo_id: 'todo_1' },
+  };
+  const cli = {
+    registry: 'fixture-registry.json',
+    command: [
+      process.execPath,
+      '-e',
+      `const args = process.argv.slice(2);
+       if (!args.includes('--host') || args[args.indexOf('--host') + 1] !== 'oar') process.exit(1);
+       if (!args.includes('--oar-runtime') || args[args.indexOf('--oar-runtime') + 1] !== 'pi') process.exit(2);
+       if (!args.includes('--agent-id') || args[args.indexOf('--agent-id') + 1] !== 'edgebench-analysis-20261004') process.exit(3);
+       console.log(JSON.stringify(${JSON.stringify(previewFixture)}));`,
+      '--',
+    ],
+  };
+  const preview = await previewControllerProfile(cli, {
+    goalId: 'personal-loopx-maintenance',
+    agentId: 'edgebench-analysis-20261004',
+    project: 'personal-loopx-maintenance',
+    workspace: '/w',
+    deadline: 1800,
+    todoId: 'todo_1',
+    instance: 'turn-1',
+    oarRuntime: 'pi',
+  });
+  assert.deepEqual(preview, { iterationContext: 'fresh', operatorInput: false, workSelected: true });
+
+  await assert.rejects(
+    () => previewControllerProfile(cli, {
+      goalId: 'personal-loopx-maintenance',
+      agentId: 'edgebench-analysis-20261004',
+      project: 'personal-loopx-maintenance',
+      workspace: '/w',
+      deadline: 1800,
+      todoId: 'todo_other',
+      instance: 'turn-2',
+      oarRuntime: 'pi',
+    }),
+    /controller_profile_unavailable/,
+  );
 });
