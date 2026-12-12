@@ -1,4 +1,4 @@
-import type { GoalBinding } from './loopx/launch';
+import type { GoalBinding, GoalPermission } from './loopx/launch';
 import { parseGoalDetail, type LoopxGoalDetail } from './loopx/goal-detail';
 import { LoopxStatusError } from './loopx/status';
 import type { PreviewNote, PreviewPick } from './preview-notes';
@@ -124,7 +124,7 @@ export interface StewardPromoteTaskInput {
   objective?: string;
   completion?: string;
   boundary?: string;
-  permission?: 'read_only' | 'workspace_auto';
+  permission?: GoalPermission;
   cwd?: string;
   agent?: string;
 }
@@ -2909,6 +2909,19 @@ export class Api {
 
   answerInput(id: string, answer: UserInputAnswer): Promise<void> {
     return this.request('POST', `/api/inputs/${id}`, answer);
+  }
+
+  async changeGoalPermission(id: string, expectedPermission: GoalPermission, permission: GoalPermission): Promise<Thread> {
+    try {
+      await this.request('POST', `/api/loopx/goal/${encodeURIComponent(id)}/permission`, { expectedPermission, permission });
+    } catch (error) {
+      if (error instanceof ApiError && error.message === 'goal_permission_changed') throw new Error(t('loopx.goal.permissionUnconfirmed'));
+      if (error instanceof ApiError && error.message === 'goal_permission_busy') throw new Error(t('loopx.goal.permissionBusy'));
+      throw error;
+    }
+    const thread = await this.thread(id);
+    if (thread.loopx?.permission !== permission) throw new Error(t('loopx.goal.permissionUnconfirmed'));
+    return thread;
   }
 
   updateThread(

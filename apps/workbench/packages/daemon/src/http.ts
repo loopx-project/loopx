@@ -43,6 +43,7 @@ import { sendToolArtifact } from './borrowing-server.js';
 import { PetService } from './pets.js';
 import { CoreError, coreJson } from './adapters/loopx/core.js';
 import { corePath, coreUrl, proxyToCore } from './adapters/loopx/proxy.js';
+import { isLoopxPermission } from './adapters/loopx/binding.js';
 import type { LoopxService } from './adapters/loopx/service.js';
 import { LinkTokens } from './link-tokens.js';
 import { todoStages } from './todo-stage.js';
@@ -1509,14 +1510,7 @@ export function createHttpServer(deps: HttpDeps): Server {
       const taskId = decodeURIComponent(stewardTaskPromoteMatch[1]!);
       const body = await readJson(req);
       const mode = body.mode !== undefined ? body.mode : typeof body.goalId === 'string' && body.goalId.trim() ? 'attach' : 'create';
-      if (
-        body.permission !== undefined &&
-        body.permission !== null &&
-        body.permission !== 'read_only' &&
-        body.permission !== 'workspace_auto'
-      ) {
-        throw new HttpError(400, 'permission must be read_only or workspace_auto');
-      }
+      if (body.permission != null && !isLoopxPermission(body.permission)) throw new HttpError(400, 'invalid Goal permission');
       return sendJson(
         res,
         200,
@@ -1527,10 +1521,7 @@ export function createHttpServer(deps: HttpDeps): Server {
           objective: typeof body.objective === 'string' ? body.objective : undefined,
           completion: typeof body.completion === 'string' ? body.completion : undefined,
           boundary: typeof body.boundary === 'string' ? body.boundary : undefined,
-          permission:
-            body.permission === 'read_only' || body.permission === 'workspace_auto'
-              ? body.permission
-              : undefined,
+          permission: body.permission ?? undefined,
           cwd: typeof body.cwd === 'string' ? body.cwd : undefined,
           agent: typeof body.agent === 'string' ? body.agent : undefined,
           acceptLanguage: typeof req.headers['accept-language'] === 'string' ? req.headers['accept-language'] : undefined,

@@ -760,6 +760,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
   const [worktreeOffer, setWorktreeOffer] = useState<{ cwd: string; branch: string | null; changes: number } | null>(null);
   const [draftSectionId, setDraftSectionId] = useState<string | null>(null);
   const [draftWorkMode, setDraftWorkMode] = useState<WorkMode>('execute');
+  const [changingGoalPermission, setChangingGoalPermission] = useState(false);
   const [modeBusy, setModeBusy] = useState(false);
   /** Writing mode for a thread not started yet: switched on once the first message creates it. */
   const [draftWriting, setDraftWriting] = useState<WritingStage | null>(null);
@@ -3151,6 +3152,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
     setDraftSectionId(null);
     setGoalOrigin(null);
     setGoalRequest(null);
+    setDraftGoalPermission(null);
     setDraftMain(true);
     const preferredCwd = opts.cwd ?? (draftCwd || roots[0]?.path || '');
     if (preferredCwd) setDraftCwd(preferredCwd);
@@ -3517,8 +3519,19 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
       </div>} />}
     </Popover>);
 
+  const currentGoal = goalOf(selected);
   const left = (<>
-    {goalOf(selected) ? null : !selected && draftMain ? (
+    {currentGoal && selected ? (
+      <GoalPermissionPicker capability={goalCaps.find(cap => cap.agent === selected.agent)} value={currentGoal.permission}
+        openSignal={permissionSignal} disabled={running || changingGoalPermission} onChange={next => {
+          if (next === currentGoal.permission) return;
+          setChangingGoalPermission(true);
+          void api.changeGoalPermission(selected.id, currentGoal.permission, next)
+            .then(updated => setThreads(prev => prev.map(thread => thread.id === updated.id ? updated : thread)))
+            .catch(error => { void refreshThreads(); handleError(error); })
+            .finally(() => setChangingGoalPermission(false));
+        }} />
+    ) : !selected && draftMain ? (
       <GoalPermissionPicker capability={goalCap} value={draftGoalLevel} onChange={setDraftGoalPermission} />
     ) : (
       <PermissionPicker
