@@ -103,6 +103,12 @@ OPAQUE_VALUE_MIN_LENGTH = 16
 CREDENTIAL_LABEL_PATTERN_SOURCE = (
     "(?:" + "Bear" + r"er|tok" + r"en|pass" + r"word|sec" + r"ret)"
 )
+HTTP_STATUS_CODE_EXCLUSION_PATTERN_SOURCE = (
+    r"(?!(?:"
+    + "Bear"
+    + r"er|tok"
+    + r"en)\s+[1-5][0-9]{2}(?![A-Za-z0-9._~+/=-]))"
+)
 # One connector definition, shared by the two connector arms so the Python and
 # TypeScript owners cannot drift on which separators and copulas count. `:` and
 # `=` are deliberately absent: the assignment arm already carries anything after
@@ -127,6 +133,7 @@ _OPAQUE_VALUE_RUN_SOURCE = r"[A-Za-z]{%d,}" % OPAQUE_VALUE_MIN_LENGTH
 # no longer rejects an ordinary English word just because it is long-ish.
 CONNECTED_CREDENTIAL_VALUE_SHAPE_PATTERN = re.compile(
     r"\b"
+    + HTTP_STATUS_CODE_EXCLUSION_PATTERN_SOURCE
     + CREDENTIAL_LABEL_PATTERN_SOURCE
     + CREDENTIAL_VALUE_CONNECTOR_PATTERN_SOURCE
     + r"(?:"
