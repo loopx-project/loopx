@@ -39,6 +39,8 @@ export interface CanonicalTaskLeaseLifecycleInput {
   transfer_claim?: boolean;
   /** Admission constraint on the decision and replay, not a new business intent. */
   required_handoff_mode?: ExecutionHandoffMode;
+  /** Provider head already qualified by an enclosing authority transaction. */
+  expected_provider_revision?: string;
   registered_agents: readonly string[];
   now: Date;
 }
@@ -144,6 +146,9 @@ export async function executeCanonicalTaskLeaseLifecycle(store: AuthorityStore, 
     if (observation.kind === "receipt") return currentDependencyProof(observation.result);
     const head = observation.authority;
     if (head.status !== "loaded") return {schema_version: contract.result, ...head, failure_stage: "validation", changed: false};
+    if (input.expected_provider_revision !== undefined && head.provider_revision !== input.expected_provider_revision) {
+      return failed("provider_revision_mismatch", "Current authority changed before lease mutation");
+    }
     const index = indexCoordinationProjection(head.head, input.goal_id);
     validateCoordinationTodoReadModel(head.head, input.goal_id);
     const todo = index.todos.get(input.todo_id), rawLease = index.leases.get(input.todo_id);

@@ -143,10 +143,22 @@ def _completed_native_execution(turn: Any) -> Mapping[str, Any] | None:
     return native if isinstance(native, Mapping) else None
 
 
+def should_wake_managed_continuation(turn: Mapping[str, Any]) -> bool:
+    """A fresh settlement can request one earlier admission check, never another budget."""
+    result = _completed_native_execution(turn)
+    if (not result or result.get("status") != "committed" or result.get("replayed")
+            or result.get("result_kind") not in ("validated_progress", "replan_required")):
+        return False
+    client_id = str(turn.get("client_turn_id") or "")
+    last_step = f"{ADVANCEMENT_PROGRESS_STEP_PREFIX}{DEFAULT_BOUNDED_PROGRESS_MAX_TURNS - 1}"
+    return not (client_id.startswith("managed.advancement.") and client_id.endswith(last_step))
+
+
 def _bound_continuation_decision(
     controller: Any,
     *,
     actor: Mapping[str, Any],
+    session: Mapping[str, Any],
     todo_id: str,
     turn_instance_id: str,
     allowed_reply_routes: Sequence[str],
@@ -158,6 +170,7 @@ def _bound_continuation_decision(
     from ...control_plane.quota.live_decision import build_live_quota_should_run_decision
     from ...control_plane.scheduler.execution_context import scheduler_execution_context_for_turn
     from ...status import AUTONOMOUS_REPLAN_PERIODIC_LOOKBACK, collect_status
+    from .steward_managed_mode import managed_session_host_for_session
 
     goal_id = str(actor.get("goal_id") or "")
     agent_id = str(actor.get("agent_id") or "")
@@ -197,7 +210,7 @@ def _bound_continuation_decision(
         turn_instance_id=turn_instance_id,
         workspace_path=workspace_path,
         scheduler_execution_context=scheduler_execution_context_for_turn(
-            host="codex-app-server", execution_mode="isolated-headless"
+            host=managed_session_host_for_session(session), execution_mode="isolated-headless"
         ),
     )
 
@@ -269,8 +282,8 @@ def advance_idle_session(service: Any, monitor: Any, actor: dict[str, Any]) -> d
 
     agent = actor["agent_id"]
     session = actor["session_id"]
-    row = service.store.load_session(session) or {}
-    reply_routes = authorized_continuation_reply_routes(row if isinstance(row, dict) else None)
+    session_row = service.store.load_session(session) or {}
+    reply_routes = authorized_continuation_reply_routes(session_row if isinstance(session_row, dict) else None)
     guard = _should_run_guard(
         service.controller,
         goal_id=actor["goal_id"],
@@ -366,6 +379,7 @@ def advance_idle_session(service: Any, monitor: Any, actor: dict[str, Any]) -> d
                 lambda next_turn_id, todo_id=str(todo["todo_id"]): _bound_continuation_decision(
                     service.controller,
                     actor=actor,
+                    session=session_row,
                     todo_id=todo_id,
                     turn_instance_id=next_turn_id,
                     allowed_reply_routes=reply_routes,

@@ -96,6 +96,7 @@ def cart_host(environment, monkeypatch):
     server = ChatHTTPServer(("127.0.0.1", 0), ChatRequestHandler)
     server.verbose = False
     server.registry_path, server.runtime_root = registry, runtime
+    server.chat_store = store
     server.runtime_controller, server.action_store, server.action_service = controller, actions, service
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()

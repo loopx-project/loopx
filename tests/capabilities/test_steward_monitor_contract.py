@@ -1108,6 +1108,33 @@ def test_idle_pumps_use_scheduler_deadlines_without_dispatch(
     }
 
 
+@pytest.mark.parametrize("status,kind,replayed,capped,wake", [
+    ("committed", "validated_progress", False, False, True),
+    ("committed", "replan_required", False, False, True),
+    ("committed", "wait", False, False, False),
+    ("failed", "validated_progress", False, False, False),
+    ("committed", "validated_progress", True, False, False),
+    ("committed", "validated_progress", False, True, False),
+])
+def test_managed_wake_retains_other_sessions_and_failure_deadlines(
+    tmp_path: Path, status: str, kind: str, replayed: bool, capped: bool, wake: bool,
+) -> None:
+    from loopx.control_plane.turn_driver.loop_controller import DEFAULT_BOUNDED_PROGRESS_MAX_TURNS
+
+    ctrl = _StubController(tmp_path)
+    cache = {"session.original": 1060.0, "session.other": 1050.0, "failure.continuation.session.original": 1120.0}
+    setattr(ctrl, "_steward_monitor_next_check", cache)
+    client = "managed.advancement.example"
+    if capped:
+        client += f".progress.{DEFAULT_BOUNDED_PROGRESS_MAX_TURNS - 1}"
+    steward_monitor_pump.wake_managed_continuation(_as_controller(ctrl), "original", {
+        "status": "completed", "client_turn_id": client,
+        "response": {"native_loopx": {"status": status, "result_kind": kind, "replayed": replayed}},
+    })
+    assert cache.get("session.original") == (None if wake else 1060.0)
+    assert cache["session.other"] == 1050.0 and cache["failure.continuation.session.original"] == 1120.0
+
+
 def test_steward_pump_failure_backoff_dedup_and_clear(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:

@@ -31,14 +31,29 @@ export class ControllerProfileContextConflict extends Error {
   static readonly code = 'codex_role_context_strategy_incompatible';
 }
 
+export const OAR_MANAGED_WORKBENCH_RUNTIMES = {
+  pi: 'pi',
+  opencode: 'opencode',
+  agy: 'antigravity',
+} as const;
+export type OarManagedWorkbenchRuntime =
+  (typeof OAR_MANAGED_WORKBENCH_RUNTIMES)[keyof typeof OAR_MANAGED_WORKBENCH_RUNTIMES];
+
+export function oarRuntimeForAdapter(adapterId: string): OarManagedWorkbenchRuntime | null {
+  return (OAR_MANAGED_WORKBENCH_RUNTIMES as Record<string, OarManagedWorkbenchRuntime | undefined>)[adapterId] ?? null;
+}
+
 export type ControllerProfileInput = {
   goalId: string; agentId: string; project: string; workspace: string; deadline: number; contextStrategy?: 'off';
+  oarRuntime?: OarManagedWorkbenchRuntime;
 } & ({ validator: string; todoId?: never; instance?: never } | { todoId: string; instance: string; validator?: never });
 
-function roleArguments(input: ControllerProfileInput) {
+export function roleArguments(input: ControllerProfileInput) {
+  const hostArgs = input.oarRuntime
+    ? ['--host', 'oar', '--oar-runtime', input.oarRuntime]
+    : ['--host', 'codex-cli', '--codex-controller-worker-preview', input.workspace, '--codex-sandbox', 'workspace-write'];
   return ['--goal-id', input.goalId, '--agent-id', input.agentId, '--project', input.project,
-    '--host', 'codex-cli', '--codex-controller-worker-preview', input.workspace,
-    '--codex-sandbox', 'workspace-write', '--timeout-seconds', String(input.deadline),
+    ...hostArgs, '--timeout-seconds', String(input.deadline),
     ...(input.todoId === undefined ? ['--validation-command-json', JSON.stringify([input.validator])]
       : ['--todo-id', input.todoId, '--turn-instance-id', input.instance, '--validation-from-task']),
     ...(input.contextStrategy === 'off' ? ['--context-strategy-mode', 'off'] : [])];
@@ -68,19 +83,39 @@ export function previewControllerProfile(
           return reject(new ControllerProfileContextConflict());
         }
         const config = preview.codex_role_configuration;
+        const oarManaged = Boolean(input.oarRuntime);
         if (err || preview.ok !== true
-          || preview.dry_run !== true || preview.status !== 'preview' || config?.host !== 'codex-cli'
+          || preview.dry_run !== true || preview.status !== 'preview'
+          || typeof preview.route?.would_invoke_host !== 'boolean') {
+          throw new Error('controller_profile_unavailable');
+        }
+        if (oarManaged) {
+          const previewHostKind = typeof preview.host === 'string' ? preview.host : preview.host?.kind;
+          if (preview.route?.host !== 'oar' && previewHostKind !== 'oar') {
+            throw new Error('controller_profile_unavailable');
+          }
+        } else if (
+          config?.host !== 'codex-cli'
           || config.execution_mode !== 'isolated-headless' || config.iteration_context !== 'fresh'
-          || typeof config.operator_input !== 'boolean' || typeof preview.route?.would_invoke_host !== 'boolean') {
+          || typeof config.operator_input !== 'boolean'
+        ) {
           throw new Error('controller_profile_unavailable');
         }
         const fingerprint = preview.role_launch_fingerprint;
-        if (input.todoId && preview.route.would_invoke_host && (preview.route.selected_todo_id !== input.todoId
-          || typeof fingerprint !== 'string' || !/^[a-f0-9]{64}$/.test(fingerprint))) {
-          throw new Error('controller_profile_unavailable');
+        if (input.todoId && preview.route.would_invoke_host) {
+          if (preview.route.selected_todo_id !== input.todoId) {
+            throw new Error('controller_profile_unavailable');
+          }
+          if (!oarManaged && (typeof fingerprint !== 'string' || !/^[a-f0-9]{64}$/.test(fingerprint))) {
+            throw new Error('controller_profile_unavailable');
+          }
         }
-        resolve({ iterationContext: config.iteration_context, operatorInput: config.operator_input,
-          workSelected: preview.route.would_invoke_host, ...(input.todoId && preview.route.would_invoke_host ? { fingerprint } : {}) });
+        resolve({
+          iterationContext: 'fresh',
+          operatorInput: oarManaged ? false : Boolean(config.operator_input),
+          workSelected: preview.route.would_invoke_host,
+          ...(input.todoId && preview.route.would_invoke_host && typeof fingerprint === 'string' ? { fingerprint } : {}),
+        });
       } catch {
         reject(new Error('controller_profile_unavailable'));
       }
@@ -94,7 +129,9 @@ export function startControllerRole(
   if (!cli.registry) return Promise.reject(new Error('controller_profile_unavailable'));
   const [exe, ...prefix] = cli.command;
   const args = [...prefix, '--registry', cli.registry, '--format', 'json', 'turn', 'run-once',
-    ...roleArguments(input), '--expect-role-launch-fingerprint', fingerprint, '--execute'];
+    ...roleArguments(input),
+    ...(fingerprint ? ['--expect-role-launch-fingerprint', fingerprint] : []),
+    '--execute'];
   return new Promise((resolve, reject) => {
     execFile(exe, args, { cwd: cli.cwd, maxBuffer: 512 * 1024,
       env: { ...process.env, ...(codexHome ? { CODEX_HOME: codexHome } : {}), LOOPX_USAGE_PING: '0' } },

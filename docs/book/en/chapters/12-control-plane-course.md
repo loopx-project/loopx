@@ -60,7 +60,7 @@ new Goal or acceptance protocol, and committing exercise notes are not prerequis
 ### Environment and evidence limits {#checkpoint-environment}
 
 Run tests from the root of a complete LoopX source checkout, not the business project. They require
-Python 3.11+, Node.js 22.22.3+, uv, and the test extra. Installing dependencies may access package indexes.
+Python 3.11+, Node.js 24.21.0+, uv, and the test extra. Installing dependencies may access package indexes.
 Record the actual checkout first:
 
 ```bash
