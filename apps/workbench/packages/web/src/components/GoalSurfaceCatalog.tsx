@@ -1,5 +1,5 @@
 /**
- * The fifteen components a Goal surface can name, drawn with the Workbench's own tokens.
+ * The components a Goal surface can name, drawn with the Workbench's own tokens.
  *
  * A component holds no number or sentence of its own: each field is a literal from the layout or a
  * pointer into the DataModel, resolved here just before it is drawn. A field that names nothing,
@@ -9,6 +9,7 @@
  * down, says so: it is never drawn as a zero, and a trend keeps its gaps.
  */
 import { useEffect, useId, useMemo, useRef, useState, type ReactElement, type ReactNode, type RefObject } from 'react';
+import { AcceptanceTreeAdaptiveCard, UnifiedVerifyTreeExplorer } from './GoalAcceptance';
 import { formatDate, formatDateTime, formatNumber, t, type MessageKey } from '../i18n';
 import {
   asA2UISurface, validateA2UISurface, validateGoalSurfaceDataModel,
@@ -608,6 +609,14 @@ export function SurfaceNode({ id, components, ctx }: { id: string; components: R
     case 'DataTable': return <DataTable component={component} resolve={resolve} ctx={ctx} />;
     case 'HypothesisTree': return <HypothesisTree component={component} resolve={resolve} ctx={ctx} />;
     case 'MemoryList': return <MemoryList component={component} resolve={resolve} ctx={ctx} />;
+    case 'AcceptanceTreeCard': {
+      const tree = resolve<GoalSurfaceDataModel['acceptanceTree']>(component.tree);
+      return tree ? <AcceptanceTreeAdaptiveCard tree={tree} compact={component.compact} /> : <Empty>{t('a2ui.acceptance.unavailable')}</Empty>;
+    }
+    case 'VerifyTreeExplorer': {
+      const mounted = resolve<GoalSurfaceDataModel['mountedVerifyTree']>(component.mounted);
+      return mounted ? <UnifiedVerifyTreeExplorer mounted={mounted} /> : <Empty>{t('a2ui.verify.unavailable')}</Empty>;
+    }
     case 'ActionBar': return <ActionBar component={component} resolve={resolve} ctx={ctx} />;
   }
 }

@@ -984,18 +984,25 @@ export class LoopxService implements LoopxHooks {
 
   /** Best-effort native Goal fields for the local A2UI surface; Core failure is not a UI error. */
   async goalSurfaceDetail(goalId: string): Promise<Record<string, unknown> | undefined> {
-    try {
-      const state = await this.states.get(goalId);
-      return {
-        title: state.title,
-        ...(state.updatedAt ? { sinceDelta: `Core state updated ${state.updatedAt}` } : {}),
-        ...(state.summary ? { summary: state.summary } : {}),
-        userTodos: state.userTodos,
-        agentTodos: state.agentTodos,
-      };
-    } catch {
-      return undefined;
-    }
+    const [status, acceptance] = await Promise.allSettled([
+      this.states.get(goalId),
+      coreJson<Record<string, unknown>>(`/api/chat/goal-acceptance?goal_id=${encodeURIComponent(goalId)}`, { timeoutMs: 2000 }, this.core),
+    ]);
+    const state = status.status === 'fulfilled' ? status.value : undefined;
+    const reply = acceptance.status === 'fulfilled' ? acceptance.value : undefined;
+    const trees = reply?.ok === true && reply.goal_id === goalId ? {
+      goal_acceptance_contract: reply.goal_acceptance_contract,
+      mounted_verify_tree: reply.mounted_verify_tree,
+    } : undefined;
+    if (!state) return trees;
+    return {
+      title: state.title,
+      ...(state.updatedAt ? { sinceDelta: `Core state updated ${state.updatedAt}` } : {}),
+      ...(state.summary ? { summary: state.summary } : {}),
+      userTodos: state.userTodos,
+      agentTodos: state.agentTodos,
+      ...trees,
+    };
   }
 
   async requireOrdinaryTurn(thread: Pick<ThreadView, 'agent' | 'agentSessionId' | 'cwd'>): Promise<void> {

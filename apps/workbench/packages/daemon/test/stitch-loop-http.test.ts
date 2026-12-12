@@ -6,7 +6,10 @@ import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'nod
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import type { Server } from 'node:http';
+import { createServer, type Server } from 'node:http';
+import { LoopxService } from '../src/adapters/loopx/service.js';
+import { Workdirs } from '../src/workdirs.js';
+import type { GoalDetailLoader } from '../src/stitch-loop-routes.js';
 import { createHttpServer } from '../src/http.js';
 import { GoalSurfaceGenerator } from '../src/goal-surface-generator.js';
 import type { SurfaceChange } from '../src/a2ui-goal-surface.js';
@@ -71,7 +74,7 @@ const surface = {
   components: [{ id: 'root', type: 'Stack', children: ['status'] }, { id: 'status', type: 'StatusBanner', title: 'Custom' }],
 };
 
-async function startApi(probeValue = { current: 3 }, askOnce?: ThreadManager['askOnce']) {
+async function startApi(probeValue = { current: 3 }, askOnce?: ThreadManager['askOnce'], goalDetailLoader?: GoalDetailLoader) {
   const repo = makeRepo();
   const dataDir = join(scratch, `data-${++count}`);
   const service = new ProductLoopsService({
@@ -87,8 +90,7 @@ async function startApi(probeValue = { current: 3 }, askOnce?: ThreadManager['as
     },
   });
   services.push(service);
-  // No LoopX Core service, URL, or proxy is configured. Goal-detail loading also fails explicitly:
-  // all local Goal-surface and loop routes must still complete with local evidence.
+  // Unless a test supplies Core detail, routes must still work with local evidence alone.
   const closed = Promise.withResolvers<void>();
   const manager = {
     askOnce, subscribe: () => () => closed.resolve(),
@@ -98,7 +100,7 @@ async function startApi(probeValue = { current: 3 }, askOnce?: ThreadManager['as
   const server = createHttpServer({
     manager, generator,
     loops: service,
-    goalDetailLoader: async () => { throw new Error('Core unavailable in test'); },
+    goalDetailLoader: goalDetailLoader ?? (async () => { throw new Error('Core unavailable in test'); }),
     trusted: true,
     token: '',
     webDir: null,
@@ -894,4 +896,100 @@ test('loop changes trigger reactive generation only while an SSE client remains 
   await service.ingestSignal(second.id, { title: 'unwatched' });
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(calls, 3);
+});
+
+test('Goal surfaces read scoped Core trees independently of status and never forward tree writes', async t => {
+  const goalId = 'tree/a & b';
+  const path = '/api/loopx/goal-surfaces/' + encodeURIComponent(goalId);
+  const reads: string[] = [];
+  let mode = 'normal';
+  let revision = 3;
+  const core = createServer((req, res) => {
+    reads.push(req.method + ' ' + req.url);
+    if (mode === 'unavailable') return req.socket.destroy();
+    if (mode === 'slow') return;
+    res.end(JSON.stringify({
+      ok: mode !== 'error', goal_id: mode === 'foreign' ? 'different' : goalId, provider_revision: 'private-revision',
+      goal_acceptance_contract: { acceptance_tree: {
+        schema_version: 'loopx_goal_acceptance_tree_v0', goal_id: goalId, revision, objective: 'Test quality',
+        capability_profile: { active_tier: 'owner_gated', paired_abba_active: true, out_of_tree_seal_active: true, l4_stall_branching_active: true },
+        gates: [{ id: 'quality', verdict: 'failed', check_argv: ['private-check'], counterexample_ref: '/private/example' }],
+        pending_owner_gate: { gate_id: 'quality', reason: 'Needs review' },
+        turn_guidance: { kind: 'blocked_m1_prerequisite', failing_gates: [{ id: 'quality' }] },
+        metrics: [{ id: 'score', ratchet: { best_value: 9 }, history: [{ value: 9, status: 'promoted' }] }],
+      } },
+      mounted_verify_tree: { schema_version: 'mounted_verify_tree_explorer_v0',
+        public_pack: { pack_id: 'public', suites: [{ id: 'one', path: 'checks/one' }] },
+        external_packs: [{ pack_id: 'extra', repository: '/private/repo', local_path: '/private/location',
+          description: 'source C:\\private\\repo', suites: [{ id: 'two', path: '/private/suite', domain: 'search' }] }],
+        total_external_packs: 1, total_external_suites: 1, unbound_external_pack_ids: ['extra'] },
+    }));
+  });
+  servers.push(core);
+  await new Promise<void>(resolve => core.listen(0, '127.0.0.1', resolve));
+  const cliData = { goal_filter: goalId, attention_queue: { items: [{ goal_id: goalId, goal_channel_projection: { display_name: 'Full title' } }] } };
+  const makeService = (status: object) => new LoopxService({
+    dataDir: scratch, dirs: new Workdirs([]), adapters: new Map(),
+    core: new URL(`http://127.0.0.1:${(core.address() as AddressInfo).port}`),
+    cli: { command: [process.execPath, '-e', `console.log(JSON.stringify(${JSON.stringify(status)}))`, '--'] },
+  });
+  let service = makeService(cliData);
+  const { api, base } = await startApi(undefined, async () => JSON.stringify({
+    ...surface, components: [{ id: 'root', type: 'Stack', children: ['packs', 'tree'] },
+      { id: 'tree', type: 'AcceptanceTreeCard', tree: { $bind: '/acceptanceTree' } },
+      { id: 'packs', type: 'VerifyTreeExplorer', mounted: { $bind: '/mountedVerifyTree' } }],
+  }), id => service.goalSurfaceDetail(id));
+  const review = () => api(path + '?stage=review');
+  const result = await review();
+  assert.deepEqual(reads, ['GET /api/chat/goal-acceptance?goal_id=tree%2Fa%20%26%20b']);
+  const { goal, acceptanceTree: tree, mountedVerifyTree: mounted } = result.dataModel;
+  assert.equal(goal.title, 'Full title');
+  assert.equal(tree.revision, revision);
+  assert.equal(tree.objective, 'Test quality');
+  assert.equal(tree.activeTier, 'owner_gated');
+  assert.equal(tree.firstScreenMode, 'climbing_curve');
+  assert.ok(tree.pairedAbbaActive && tree.outOfTreeSealActive && tree.l4BranchingActive);
+  assert.equal(tree.pendingOwnerGate.gateId, 'quality');
+  assert.deepEqual(tree.turnGuidance.failingGateIds, ['quality']);
+  assert.equal(tree.metrics[0].history[0].value, 9);
+  assert.equal(mounted.publicPack.suites[0].path, 'checks/one');
+  assert.equal(mounted.externalPacks[0].suites[0].path, 'two');
+  assert.deepEqual(mounted.unboundExternalPackIds, ['extra']);
+  assert.doesNotMatch(JSON.stringify(result), /private|check_argv|local_path/);
+  for (const actionId of ['resolve-tree-gate', 'bind-mounted-packs', 'run-tree']) {
+    const error = await api(path + '/action', { status: 400, body: { actionId } });
+    assert.match(error.error, /disallowed actionId/);
+  }
+  assert.equal(reads.length, 1);
+  for (mode of ['unavailable', 'slow', 'foreign', 'error']) {
+    const degraded = await review();
+    assert.equal(degraded.dataModel.goal.title, 'Full title', mode);
+    assert.equal(degraded.dataModel.acceptanceTree, undefined);
+    assert.equal(degraded.dataModel.mountedVerifyTree, undefined);
+    assert.ok(!degraded.surface.components.some((c: { type: string }) => c.type.includes('Tree')));
+  }
+  mode = 'normal';
+  service = makeService({});
+  const watch = () => api(path + '?stage=watch');
+  assert.equal((await watch()).stage, 'watch');
+  const watchReads = reads.length;
+  await watch();
+  assert.equal(reads.length, watchReads);
+  revision++;
+  const stream = await readSurfaces(base);
+  t.after(() => stream.close());
+  const generated = await api(path + '/generate', { body: { stage: 'review' } });
+  assert.equal((await stream.next()).status, 'generating');
+  const ready = await stream.next();
+  assert.equal(ready.status, 'ready');
+  assert.equal(ready.stateHash, generated.stateHash);
+  assert.equal(generated.dataModel.goal.title, goalId);
+  assert.equal(generated.dataModel.acceptanceTree.revision, revision);
+  revision++;
+  const updated = await review();
+  assert.deepEqual(updated.surface.components[0].children, ['packs', 'tree']);
+  assert.equal(updated.overrideStateHash, ready.stateHash);
+  assert.notEqual(updated.stateHash, ready.stateHash);
+  assert.equal(updated.dataModel.acceptanceTree.revision, revision);
+  assert.ok(reads.every(request => request.startsWith('GET ')));
 });

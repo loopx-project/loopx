@@ -232,3 +232,42 @@ test('a hung provider is aborted at 45 seconds without replacing the saved revis
   assert.equal(calls[1][2]?.signal?.aborted, true);
   assert.equal(store.readOverride('g', 'explore').revision, 1);
 });
+
+test('Agent can prioritize failed gates, compose both read-only trees, and redraw on a new tree revision', async () => {
+  const { generator, store, env, calls } = harness();
+  let revision = 1;
+  const detail = () => ({
+    goal_acceptance_contract: { acceptance_tree: {
+      schema_version: 'loopx_goal_acceptance_tree_v0', revision,
+      gates: [{ id: 'quality', verdict: 'failed', check_argv: ['private-check'] }],
+      pending_owner_gate: { gate_id: 'owner' },
+    } },
+    mounted_verify_tree: { schema_version: 'mounted_verify_tree_explorer_v0', public_pack: { pack_id: 'base' },
+      external_packs: [{ pack_id: 'extra', local_path: '/private/repo', suites: [{ id: 'suite', path: '/private/file' }] }] },
+  });
+  const card = { id: 'card', type: 'AcceptanceTreeCard', tree: { $bind: '/acceptanceTree' }, compact: true };
+  const explorer = { id: 'packs', type: 'VerifyTreeExplorer', mounted: { $bind: '/mountedVerifyTree' } };
+  const layout = { rootId: 'stack', components: [{ id: 'stack', type: 'Stack', children: ['card', 'packs'] }, card, explorer] };
+  env.reply = async () => JSON.stringify(layout);
+  await generator.generate('g', { stage: 'review', reactive: true }, detail);
+  const prompt = calls[0][1];
+  assert.match(prompt, /failed gates/i);
+  assert.match(prompt, /pending owner/i);
+  assert.doesNotMatch(prompt, /private|resolve-tree-gate|run-tree|bind-mounted-packs/);
+  const reference = JSON.parse(prompt.split('Reference: ')[1].split('\n')[0]);
+  assert.ok(reference.components.some((c: any) => c.tree?.$bind === '/acceptanceTree'));
+  assert.ok(reference.components.some((c: any) => c.mounted?.$bind === '/mountedVerifyTree'));
+  const data = JSON.parse(prompt.split('Data: ')[1]);
+  assert.equal(data.acceptanceTree.gates[0].verdict, 'failed');
+  assert.equal(data.acceptanceTree.pendingOwnerGate.gateId, 'owner');
+  assert.deepEqual(store.readOverride('g', 'review').surface?.components, layout.components);
+  store.setStoredStage('g', 'review');
+  await generator.maybeGenerateReactive('g', undefined, detail);
+  assert.equal(calls.length, 1);
+  revision++;
+  await generator.maybeGenerateReactive('g', undefined, detail);
+  assert.equal(calls.length, 2);
+  env.reply = async () => invalid({ ...card, id: 'root', writable: true });
+  await assert.rejects(generator.generate('g', { stage: 'review' }, detail), { status: 422 });
+  assert.equal(store.readOverride('g', 'review').revision, 2);
+});
