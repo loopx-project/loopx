@@ -147,6 +147,8 @@
 
 /* ---------- The surface ---------- */
 .gs-canvas, .gs-stack { display: flex; flex-direction: column; gap: 12px; min-width: 0; }
+.gs .acceptance-tree-m1-note { color: var(--gs-warn-ink); }
+.gs .acceptance-tree-curve .curve-point.is-diagnostic_only { stroke: var(--gs-warn-ink); }
 .gs-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; min-width: 0; }
 .gs-grid[data-columns='1'] { grid-template-columns: minmax(0, 1fr); }
 .gs-grid[data-columns='3'] { grid-template-columns: repeat(3, minmax(0, 1fr)); }
