@@ -8,6 +8,7 @@ import {
   A2UI_COMPONENT_TYPES,
   A2UI_VERSION,
   ALLOWED_SURFACE_ACTION_IDS,
+  computeSurfaceStateHash,
   GoalSurfaceStore,
   GoalSurfaceValidationError,
   GOAL_SURFACE_STAGES,
@@ -76,19 +77,83 @@ function assertRejected(label: string, surface: unknown): void {
   if (!result.ok) assert.ok(result.errors.length > 0, `${label}: error details required`);
 }
 
-test('contract has exactly 15 components, 10 actions, and four stages', () => {
+test('contract has exactly 15 components, 11 actions, and four stages', () => {
   assert.equal(A2UI_COMPONENT_TYPES.length, 15);
   assert.deepEqual([...A2UI_COMPONENT_TYPES], [
     'Stack', 'Grid', 'Section', 'StatusBanner', 'MetricCard', 'TrendChart', 'EvidenceList',
     'SolutionCompare', 'VisualBeforeAfter', 'DiffPreview', 'Checklist', 'DataTable',
     'HypothesisTree', 'MemoryList', 'ActionBar',
   ]);
-  assert.equal(ALLOWED_SURFACE_ACTION_IDS.length, 10);
+  assert.equal(ALLOWED_SURFACE_ACTION_IDS.length, 11);
+  assert.ok(ALLOWED_SURFACE_ACTION_IDS.includes('regenerate_surface'));
   assert.equal(GOAL_SURFACE_STAGES.length, 4);
   assert.ok(!ALLOWED_SURFACE_ACTION_IDS.includes('merge_pr' as any));
   assert.ok(!ALLOWED_SURFACE_ACTION_IDS.includes('auto_merge' as any));
   assert.equal(nextGoalSurfaceStage('explore'), 'decide');
   assert.equal(nextGoalSurfaceStage('watch'), 'explore');
+});
+
+test('catalog validates top-level and props fields as the renderer does', () => {
+  for (const wrapped of [false, true]) {
+    const one = (type: string, fields: object) => ({
+      version: A2UI_VERSION, rootId: 'r', components: [{ id: 'r', type, ...(wrapped ? { props: fields } : fields) }],
+    });
+    const action = { actionId: 'regenerate_surface', style: 'positive' };
+    const title = { $bind: '/goal/title' };
+    assertRejected('action style', one('ActionBar', { actions: [{ ...action, style: 'danger' }] }));
+    assertRejected('misplaced action', one('Stack', { actions: [action] }));
+    assertRejected('title required', one('StatusBanner', {}));
+    assertRejected('title shape', one('StatusBanner', { title: 42 }));
+    for (const columns of [4, 0, '2', null]) assertRejected('grid columns', one('Grid', { columns }));
+    assertRejected('unknown object', one('Section', { extra: { text: 'oops' } }));
+    assertRejected('unknown array', one('MetricCard', { extra: [] }));
+    for (const valid of [one('ActionBar', { actions: [action] }), one('StatusBanner', { title }),
+      one('Grid', { columns: 3 }), one('Section', { extra: title }), one('TrendChart', { points: [1, null] })]) {
+      assert.equal(validateA2UISurface(valid).ok, true);
+    }
+  }
+});
+
+test('state hash tracks layout decisions and ignores bound readings, history and timestamps', () => {
+  const hash = computeSurfaceStateHash('explore', dataModel);
+  assert.match(hash, /^[0-9a-f]{16}$/);
+  const tick = structuredClone(dataModel);
+  Object.assign(tick.metric, { current: 19, history: [1, 2, 3], delta: '+18', observedAt: 'later' });
+  tick.goal.sinceDelta = 'just now';
+  tick.secondaryMetric!.current = 0;
+  tick.evidence[0].observedAt = 'now';
+  assert.equal(computeSurfaceStateHash('explore', tick), hash);
+  assert.notEqual(computeSurfaceStateHash('review', tick), hash);
+  for (const change of [
+    { evidence: [{ ...dataModel.evidence[0], severity: 'medium' as const }] }, { solutions: [] },
+    { selectedSolutionId: null }, { visual: undefined }, { pr: undefined }, { table: undefined },
+    { secondaryMetric: undefined }, { hypotheses: [] }, { memory: [] }, { checklist: [] },
+    { loop: { ...dataModel.loop!, cycleStage: 'building' } },
+  ]) assert.notEqual(computeSurfaceStateHash('explore', { ...dataModel, ...change }), hash);
+});
+
+test('override revisions survive restart and reset, notifications follow successful writes only', () => {
+  const dir = join(scratch, 'revisions');
+  const store = new GoalSurfaceStore(dir);
+  const events: string[] = [];
+  const off = store.subscribe(event => events.push(event.status));
+  const first = store.putOverride('g', 'watch', baseSurface());
+  assert.equal(first.revision, 1);
+  assert.throws(() => store.putOverride('g', 'watch', { ...baseSurface(), rootId: 'missing' }));
+  assert.equal(store.getReactiveEnabled('g'), false);
+  store.setReactiveEnabled('g', true);
+  store.setStoredStage('g', 'watch');
+  store.setChecklistItem('g', 'one', true);
+  store.deleteOverride('g', 'watch');
+  off();
+  store.setChecklistItem('g', 'one', false);
+  assert.deepEqual(events, ['ready', 'ready', 'ready', 'reset']);
+  const reloaded = new GoalSurfaceStore(dir);
+  assert.equal(reloaded.getReactiveEnabled('g'), true);
+  assert.equal(reloaded.getReactiveEnabled('other'), false);
+  assert.equal(reloaded.putOverride('g', 'watch', baseSurface()).revision, 2);
+  assert.equal(reloaded.putOverride('g', 'watch', baseSurface()).revision, 3);
+  assert.equal(reloaded.readOverride('g', 'watch').revision, 3);
 });
 
 test('every synthesized stage validates and every binding resolves against the DataModel', () => {

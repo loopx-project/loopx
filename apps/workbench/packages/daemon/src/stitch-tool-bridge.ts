@@ -205,8 +205,8 @@ export function createStitchToolBridge(deps: StitchToolBridgeDeps) {
         stage,
         args.surface as A2UISurfaceSpec,
         typeof args.authoredBy === 'string' ? args.authoredBy : context.actor ?? 'mcp-agent',
+        { trigger: 'mcp', activate: true },
       );
-      if (stage) deps.loops.surfaceStore.setStoredStage(targetGoal, stage);
       const effectiveStage = stage ?? deps.loops.surfaceStore.getStoredStage(targetGoal) ?? 'explore';
       return {
         ok: true,
