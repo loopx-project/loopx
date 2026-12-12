@@ -569,3 +569,23 @@ readback still gate delivery, and only final delivery acknowledges the request.
 provider 编辑次数耗尽也允许续接。关闭或创建结果不明时，恢复原有投递意图，不盲目
 重发、不重跑任务。最终完整答案替换最新草稿，超长答案沿用既有完整发送路径；
 来源、App、接收范围和最终读回校验仍然有效。
+
+## Built-in preset card templates
+
+[`presentation/card_templates.py`](presentation/card_templates.py) ships four
+default interactive card presets for recurring human-in-the-loop workflows:
+
+| Preset ID | Header | Intended workflow |
+| --- | --- | --- |
+| `human_review_closed_loop` | `orange` | Closed-loop human review / CR gate (`cause -> change -> verified outcome -> validation boundary & review focus`) |
+| `incident_feedback_summary` | `blue` | Root-cause post-mortem and prioritized cross-team feedback (`P0/P1/P2`) |
+| `milestone_progress_digest` | `green` | Goal or milestone progress sync with metric snapshots, deliverables, and blockers |
+| `approval_escalation_alert` | `red` | Transparent blocker / approval escalation with self-exploration attempted and exact decision requested |
+
+Inspect or render any preset locally without external network calls:
+
+```bash
+loopx lark-inbox card-templates list
+loopx lark-inbox card-templates describe --template human_review_closed_loop
+loopx lark-inbox card-templates render --template human_review_closed_loop --payload-file payload.json --out card.json
+```
