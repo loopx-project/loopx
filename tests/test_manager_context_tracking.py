@@ -33,7 +33,8 @@ def fixture(tmp_path):
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
-def test_followup_marks_one_original_request_across_on_demand_and_scheduled_reads(tmp_path, monkeypatch, provider):
+@pytest.mark.parametrize("hours", [None, 2])
+def test_followup_marks_one_original_request_across_on_demand_and_scheduled_reads(tmp_path, monkeypatch, provider, hours):
     from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime, promoted_create_fixture
     from loopx.capabilities.manager_context import tracking
     from loopx.capabilities.native_chat.steward_monitor_signals import collect_signal_monitor
@@ -45,32 +46,41 @@ def test_followup_marks_one_original_request_across_on_demand_and_scheduled_read
     isolate_sqlite_runtime(tmp_path, monkeypatch)
     registry, root, _ = promoted_create_fixture(tmp_path, provider=provider)
     session = {"session_id": "manager-session", "channel_id": "manager"}
+    binding = "a" * 24
+    if hours:
+        session["steward_context"] = {"binding_id": binding}
+    store = SimpleNamespace(root=root / "chat", load_session=lambda sid: session if sid == session["session_id"] else None)
     turn = {"client_turn_id": "request-one", "origin": "web", "message": "Review the cart change"}
     target = {"goal_id": "goal-a", "agent_id": "agent-a"}
     context = {"goals": [{"goal_id": "goal-a", "attention": {"items": []}}]}
     tool = ManagerInspection(context=context, registry_path=registry, runtime_root=root, owner_scope=True,
-                             channel_id="manager", session_id=session["session_id"], scope_valid=lambda: True, record=lambda _: None)
+                             channel_id="manager", session_id=session["session_id"], source_store=store, scope_valid=lambda: True, record=lambda _: None)
     monkeypatch.setattr(tracking, "_now", lambda: "2026-01-01T00:00:00Z")
     rid = deliver(root, registry, session=session, turn=turn, request=target)["request_id"]
     other = dict(session, session_id="separate-session")
     deliver(root, registry, session=other, turn=dict(turn, client_turn_id="other"), request=target)
-    monkeypatch.setattr(tracking, "_now", lambda: "2026-01-01T09:00:00Z")
+    from datetime import datetime
+    now = "2026-01-01T02:05:00+00:00" if hours else "2026-01-01T09:00:00+00:00"
+    monkeypatch.setattr(tracking, "_now", lambda: now)
+    monkeypatch.setattr("loopx.capabilities.native_chat.steward_monitor_signals.now_utc", lambda: datetime.fromisoformat(now))
 
     def inspect():
         page = tool.read(TOOL_NAME, {"view": "handoffs", "request_id": rid})
         assert page["ok"] and not page["unknown"], page
         return page["rows"][0]
 
-    key = inspect()["followthrough"]["followup_key"]
-    actor = {"goal_id": "steward", "agent_id": "steward", "session_id": session["session_id"]}
+    actor = {"goal_id": "steward-agent-" + binding if hours else "steward", "agent_id": "steward", "session_id": session["session_id"]}
     watch = {"todo_id": "todo_follow", "target_key": "steward-delegation-followthrough"}
-    write_steward_monitor_scope(root, "steward", watch["target_key"], {
-        "schema_version": "steward_signal_monitor_scope_v0", "include_portfolio": False,
-        "include_inbox": False, "delegation_filter": {},
-    })
+    def configure(threshold):
+        write_steward_monitor_scope(root, actor["goal_id"], watch["target_key"], {
+            "schema_version": "steward_signal_monitor_scope_v0", "include_portfolio": False,
+            "include_inbox": False, "delegation_filter": {"min_ack_stall_hours": threshold} if threshold else {},
+        })
+
+    configure(hours)
     controller = SimpleNamespace(
         coordination_runtime_root=root, registry_path=registry,
-        store=SimpleNamespace(root=root / "chat", load_session=lambda _: session),
+        store=store,
         project_contexts=SimpleNamespace(conversation_bindings=SimpleNamespace(_core=effect_runtime_result)),
     )
 
@@ -82,7 +92,15 @@ def test_followup_marks_one_original_request_across_on_demand_and_scheduled_read
 
     observed, followup = poll()
     assert observed["delegation_summary"]["total_tracked"] == 1
-    assert observed["delegation_buckets"]["stalled_unacknowledged"][0]["followup_key"] == key
+    key = observed["delegation_buckets"]["stalled_unacknowledged"][0]["followup_key"]
+    if hours:
+        # A key observed before the owner raised the threshold is not authority.
+        configure(6)
+        assert "followup_key" not in inspect()["followthrough"]
+        with pytest.raises(ValueError, match="no longer needs"):
+            deliver(root, registry, session=session, turn=turn, request={**target, "followup_key": key})
+        configure(hours)
+    assert inspect()["followthrough"]["followup_key"] == key
     assert "--next-agent-todo" in followup
     watch["result_hash"] = observed["result_hash"]
     assert poll()[1] == []

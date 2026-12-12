@@ -378,7 +378,8 @@ def followthrough_page(root, source, *, goals=(), session_id=None, channel_id=No
     page = source["rows"]
     if not page:
         return page
-    observation = _observe_delegations(page, source["observed_at"], source["coverage"], goals)
+    session = source_store.load_session(session_id) if source_store is not None and session_id else None
+    observation = _observe_delegations(root, session, page, source["observed_at"], source["coverage"], goals)
     if observation["observation_incomplete"] or observation["delegation_summary"]["unknown_count"]:
         source["followthrough_incomplete"] = True
     if observation["observation_incomplete"]:
@@ -439,11 +440,14 @@ def delegation_snapshot(page, coverage, goals):
     return {"items": items, "coverage": coverage, "goals": gates}
 
 
-def _observe_delegations(page, observed_at, coverage, goals):
+def _observe_delegations(root, session, page, observed_at, coverage, goals):
+    from ..native_chat.steward_monitor_scope import session_delegation_filter
+
     return effect_runtime_result("collaboration.steward.monitor.signal_observation", {
         "signal_scope": {
             "schema_version": "steward_signal_monitor_scope_v0",
-            "include_portfolio": False, "include_inbox": False, "delegation_filter": {},
+            "include_portfolio": False, "include_inbox": False,
+            "delegation_filter": session_delegation_filter(root, session),
         },
         "observed_at": observed_at,
         "delegation_snapshot": delegation_snapshot(page, coverage, goals),
@@ -482,7 +486,8 @@ def record_followup(root, registry, *, session, request, scope, source_store):
                    "request_revision": current.get("request_revision"), "request_control": state.get("request_control_view"),
                    "inbox_state": state.get("kind"), "agenda": facts["agenda_items"][0],
                    "remaining_work": state.get("remaining_work"), "return_replies": facts["return_items"][0]}
-            observation = _observe_delegations([row], _now(), {}, [{"goal_id": goal_id, "attention": [row for row in core.values() if row]}])
+            goals = [{"goal_id": goal_id, "attention": [item for item in core.values() if item]}]
+            observation = _observe_delegations(root, session, [row], _now(), {}, goals)
             if not any(item.get("followup_key") == key and item.get("auto_nudge_eligible") is True
                        for bucket in observation.get("delegation_buckets", {}).values() for item in bucket):
                 raise ValueError("the original request no longer needs this follow-up")
