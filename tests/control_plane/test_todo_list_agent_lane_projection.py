@@ -303,3 +303,62 @@ def test_explicit_done_filter_remains_a_full_detail_cold_path(
     assert len(payload["agent_todos"]["items"]) == 220
     assert "returned_todo_count" not in payload
     assert "todo_list_projection" not in payload
+
+
+def test_todo_list_cli_and_render_preserve_errors_and_receipts_on_runtime_startup_failure(
+    tmp_path: Path, monkeypatch: object
+) -> None:
+    import os
+    import subprocess
+    import sys
+
+    from loopx.control_plane.runtime.effect_client_errors import EffectRuntimeStartupError
+
+    fake_node = tmp_path / "version-only-node"
+    fake_node.write_text("#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo v24.21.0; exit 0; fi\nexit 1\n", encoding="utf-8")
+    fake_node.chmod(0o755)
+    reg = tmp_path / "registry.json"
+    reg.write_text('{"schema_version":1,"goals":[]}\n', encoding="utf-8")
+    rt = tmp_path / "runtime"
+    itmp = tmp_path / "tmp"
+    itmp.mkdir()
+    env = {**os.environ, "LOOPX_NODE_BIN": str(fake_node), "LOOPX_RUNTIME_ROOT": str(rt), "TMPDIR": str(itmp)}
+
+    md_proc = subprocess.run(
+        [sys.executable, "-m", "loopx.cli", "--registry", str(reg), "--runtime-root", str(rt), "todo", "list", "--goal-id", "missing-goal"],
+        env=env, capture_output=True, text=True, check=False,
+    )
+    assert md_proc.returncode == 1 and md_proc.stderr == ""
+    assert "missing-goal" in md_proc.stdout
+    assert "Host Render Diagnostic" in md_proc.stdout
+
+    json_proc = subprocess.run(
+        [sys.executable, "-m", "loopx.cli", "--format", "json", "--registry", str(reg), "--runtime-root", str(rt), "todo", "list", "--goal-id", "missing-goal"],
+        env=env, capture_output=True, text=True, check=False,
+    )
+    assert json_proc.returncode == 1
+    assert json.loads(json_proc.stdout)["ok"] is False
+
+    import loopx.control_plane.todos.markdown as todo_md_mod
+    monkeypatch.setattr(  # type: ignore[attr-defined]
+        todo_md_mod,
+        "effect_runtime_result",
+        lambda *_a, **_kw: (_ for _ in ()).throw(
+            EffectRuntimeStartupError("exited before ready", diagnostic_code="startup_failed")
+        ),
+    )
+    committed = {
+        "ok": True,
+        "goal_id": GOAL_ID,
+        "todo_id": "todo_committed_1",
+        "status": "applied",
+        "claim_operation_id": "op-claim-1",
+        "provider_revision": "sqlite:abc:42",
+        "rollout_event": {"event_id": "evt_1234", "event_kind": "todo_claim", "status": "applied"},
+    }
+    fallback = render_todo_markdown(committed)
+    assert "todo_committed_1" in fallback
+    assert "op-claim-1" in fallback
+    assert "sqlite:abc:42" in fallback
+    assert "evt_1234" in fallback
+    assert "Host Render Diagnostic" in fallback
