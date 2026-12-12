@@ -45,9 +45,11 @@ export class AgentHandoff {
     }
   }
 
+  inProgress(id: string): boolean { return this.running.has(id); }
+
   locked(id: string) {
     const phase = this.bindings.get(id)?.handoff?.phase;
-    return this.running.has(id) || phase === 'releasing' || phase === 'activating' || phase === 'completed';
+    return this.inProgress(id) || phase === 'releasing' || phase === 'activating' || phase === 'completed';
   }
 
   private async source(manager: ThreadManager, id: string, previous?: HandoffCheckpoint) {

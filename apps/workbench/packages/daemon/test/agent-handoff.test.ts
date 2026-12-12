@@ -19,6 +19,7 @@ import { LinkTokens } from '../src/link-tokens.js';
 import { Scheduler } from '../src/scheduler.js';
 import { Store } from '../src/store.js';
 import { ThreadManager } from '../src/threads.js';
+import { runningThreadCount } from '../src/workbench-lifecycle.js';
 import { Workdirs } from '../src/workdirs.js';
 
 const sessionId = 'source-chapter';
@@ -315,6 +316,22 @@ test('read proof, native eligibility and fresh source are required before retiri
   assert.equal(registryGoal().calls, 1);
   await assert.rejects(manager.startTurn(thread.id, { text: 'duplicate' }), /handoff/);
   await assert.rejects(manager.deleteThread(thread.id), /original/);
+});
+
+test('lifecycle holds idle source threads only while the handoff request is in flight', async t => {
+  const { service, manager, thread, selection, facts, call } = await setup(t);
+  const input = await selection();
+  const running = () => runningThreadCount(manager, service.handoffs);
+  facts.preflight = 'workspace_required';
+  const apply = service.handoffs.apply(manager, thread.id, input);
+  const during = running();
+  await assert.rejects(apply);
+  assert.equal(during, 1);
+  assert.equal(running(), 0);
+  facts.preflight = 'scheduled';
+  assert.equal((await call(input)).handoff.phase, 'completed');
+  assert.equal(service.handoffLocked(thread.id), true);
+  assert.equal(running(), 0);
 });
 
 test('a blocked preflight leaves the old wakes intact and reuses the proof after recovery', async t => {
