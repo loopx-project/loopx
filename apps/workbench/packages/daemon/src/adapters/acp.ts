@@ -101,14 +101,15 @@ function isScheduleToolCall(update: any): boolean {
   return update?.sessionUpdate === 'tool_call' && update?.name === 'schedule';
 }
 
-type ScheduleDetachState = {
+type DetachState = {
+  messageId?: string;
   sawSchedule: boolean;
   sawMessage: boolean;
   usageAtSchedule: number | null;
   armed: boolean;
 };
 
-function freshDetachState(): ScheduleDetachState {
+function freshDetachState(): DetachState {
   return { sawSchedule: false, sawMessage: false, usageAtSchedule: null, armed: false };
 }
 
@@ -352,16 +353,18 @@ export class AcpSession implements AgentSession {
   private readonly backgroundTools = new Set<string>();
   private backgroundPendingRequests = 0;
   private backgroundIdleTimer: ReturnType<typeof setTimeout> | null = null;
-  private backgroundDetach: ScheduleDetachState = freshDetachState();
+  private backgroundDetach: DetachState = freshDetachState();
   /** Open `schedule` timer tool calls in this native session (may outlive the turn that created them). */
   private readonly activeSchedules = new Set<string>();
   /** Non-schedule tool calls currently open during the active prompted turn. */
   private readonly promptTools = new Set<string>();
   private promptPendingRequests = 0;
-  private promptDetach: ScheduleDetachState = freshDetachState();
+  private promptDetach: DetachState = freshDetachState();
   private promptDetachTimer: ReturnType<typeof setTimeout> | null = null;
-  private detachPrompt: (() => void) | null = null;
-  /** An earlier session/prompt left open on the wire solely because a schedule timer is still waiting. */
+  /** A provider may confirm that this exact reply is idle with native children still running. */
+  waitingForChild?: (messageId: string) => boolean;
+  private detachPrompt: ((reason: string) => void) | null = null;
+  /** An earlier session/prompt left open on the wire while a timer or native child is running. */
   private parkedPrompt: { id: number } | null = null;
   private parkedPromptSeq = 0;
   private lastUsageUsed: number | null = null;
@@ -394,9 +397,7 @@ export class AcpSession implements AgentSession {
     private readonly backgroundIdleMs: number = 0,
     /** Poll transcript-tailed thinking before tool calls when the agent does not stream thoughts over ACP. */
     private readonly syncThinking: boolean = false,
-    /** For ACP agents whose `session/prompt` stays open while a non-daemon `schedule` timer ticks
-     *  (e.g. agy 1.5.15+), detach the prompted turn after this much silence past the post-schedule
-     *  `usage_update` once no non-schedule tool or human request remains open. 0 disables detaching. */
+    /** Delay before checking a pending schedule or a provider-confirmed child wait. 0 disables both. */
     private readonly scheduleDetachIdleMs: number = 0,
   ) {}
 
@@ -419,15 +420,25 @@ export class AcpSession implements AgentSession {
     }
   }
 
+  private canPark(state: DetachState): boolean {
+    return (this.activeSchedules.size > 0 && state.armed)
+      || Boolean(this.waitingForChild && state.messageId && this.workMode === 'execute' && !this.manualCompaction);
+  }
+
+  // Silence schedules a check. Only the provider can confirm an idle foreground reply.
+  private parkReason(state: DetachState): string | undefined {
+    if (this.activeSchedules.size > 0 && state.armed) return 'end_turn';
+    if (state.messageId && this.waitingForChild?.(state.messageId)) return 'background';
+  }
+
   private canDetachPrompt(): boolean {
     return Boolean(
       this.scheduleDetachIdleMs > 0
       && this.hooks
       && this.detachPrompt
-      && this.activeSchedules.size > 0
       && this.promptTools.size === 0
       && this.promptPendingRequests === 0
-      && this.promptDetach.armed,
+      && this.canPark(this.promptDetach),
     );
   }
 
@@ -436,7 +447,9 @@ export class AcpSession implements AgentSession {
     if (!this.canDetachPrompt()) return;
     this.promptDetachTimer = setTimeout(() => {
       this.promptDetachTimer = null;
-      if (this.canDetachPrompt()) this.detachPrompt?.();
+      if (!this.canDetachPrompt()) return;
+      const reason = this.parkReason(this.promptDetach);
+      if (reason) this.detachPrompt?.(reason);
     }, this.scheduleDetachIdleMs);
     this.promptDetachTimer.unref?.();
   }
@@ -447,9 +460,8 @@ export class AcpSession implements AgentSession {
     if (this.backgroundTools.size > 0 || this.backgroundPendingRequests > 0) return;
     let delayMs = this.backgroundIdleMs;
     if (this.parkedPrompt) {
-      // A detached prompt is still open on the wire: when no schedule timer remains active, wait
-      // for the agent's own session/prompt response rather than splitting mid-thought.
-      if (this.activeSchedules.size === 0 || !this.backgroundDetach.armed || !this.scheduleDetachIdleMs) return;
+      // A child result may itself start another child. Keep the original wire request alive.
+      if (!this.canPark(this.backgroundDetach)) return;
       delayMs = this.scheduleDetachIdleMs;
     } else if (this.backgroundDetach.sawSchedule && !this.backgroundDetach.armed) {
       return;
@@ -458,8 +470,13 @@ export class AcpSession implements AgentSession {
     this.backgroundIdleTimer = setTimeout(() => {
       this.backgroundIdleTimer = null;
       if (this.hooks || !this.background || this.backgroundTools.size > 0 || this.backgroundPendingRequests > 0) return;
-      if (this.parkedPrompt && (this.activeSchedules.size === 0 || !this.backgroundDetach.armed)) return;
-      if (!this.parkedPrompt && this.backgroundDetach.sawSchedule && !this.backgroundDetach.armed) return;
+      if (this.parkedPrompt) {
+        if (!this.canPark(this.backgroundDetach)) return;
+        const reason = this.parkReason(this.backgroundDetach);
+        if (reason) this.finishBackground(reason);
+        return;
+      }
+      if (this.backgroundDetach.sawSchedule && !this.backgroundDetach.armed) return;
       this.finishBackground('end_turn');
     }, delayMs);
     this.backgroundIdleTimer.unref?.();
@@ -479,12 +496,14 @@ export class AcpSession implements AgentSession {
 
   private observeTurnActivity(
     value: any,
-    state: ScheduleDetachState,
+    state: DetachState,
     openTools: Set<string>,
     pendingRequests: number,
     clearTimer: () => void,
     completedSchedule: boolean,
   ): void {
+    if (value?.sessionUpdate === 'tool_call' || value?.sessionUpdate === 'tool_call_update'
+      || value?.sessionUpdate === 'agent_thought_chunk' || value?.sessionUpdate === 'plan') state.messageId = undefined;
     if (value?.sessionUpdate === 'tool_call' && typeof value.toolCallId === 'string') {
       clearTimer();
       state.armed = false;
@@ -514,7 +533,10 @@ export class AcpSession implements AgentSession {
     } else if (value?.sessionUpdate === 'agent_message_chunk') {
       clearTimer();
       state.armed = false;
-      if (textOf(value.content).length > 0) state.sawMessage = true;
+      if (textOf(value.content).length > 0) {
+        state.sawMessage = true;
+        state.messageId = !pendingRequests && typeof value.messageId === 'string' ? value.messageId : undefined;
+      }
     } else if (value?.sessionUpdate === 'usage_update' && this.scheduleDetachIdleMs > 0) {
       const used = typeof value.used === 'number' && Number.isFinite(value.used) ? value.used : null;
       const postScheduleStep = state.sawMessage
@@ -589,6 +611,8 @@ export class AcpSession implements AgentSession {
         const value = update as any;
         if (value?.sessionUpdate === 'agent_thought_chunk') this.nativeThinking = true;
         if (value?.sessionUpdate === 'tool_call' && !this.nativeThinking && this.activeLive === live && this.hooks === hooks) {
+          // A new tool is already on the wire, even if transcript synchronization is slow.
+          if (this.waitingForChild) this.clearPromptDetach();
           await live.poll();
         }
         this.applyUpdate(update);
@@ -679,6 +703,21 @@ export class AcpSession implements AgentSession {
     else if (this.canDetachPrompt()) this.schedulePromptDetach();
   }
 
+  private beginHumanRequest() {
+    const background = this.hooks ? null : this.background;
+    const prompted = Boolean(this.hooks);
+    if (background) {
+      this.backgroundPendingRequests++;
+      this.backgroundDetach.messageId = undefined;
+      this.clearBackgroundIdle();
+    } else if (prompted) {
+      this.promptPendingRequests++;
+      this.promptDetach.messageId = undefined;
+      this.clearPromptDetach();
+    }
+    return { background, prompted };
+  }
+
   /** Called by the peer for session/request_permission. */
   async onPermission(params: any, rpcId?: number | string): Promise<unknown> {
     const cancelled = { outcome: { outcome: 'cancelled' } };
@@ -701,15 +740,7 @@ export class AcpSession implements AgentSession {
     const current = { stop: new AbortController(), tool, rpcId };
     turn.calls.set(id, current);
     const signal = AbortSignal.any([turn.lifetime.signal, current.stop.signal]);
-    const background = this.hooks ? null : this.background;
-    const prompted = Boolean(this.hooks);
-    if (background) {
-      this.backgroundPendingRequests++;
-      this.clearBackgroundIdle();
-    } else if (prompted) {
-      this.promptPendingRequests++;
-      this.clearPromptDetach();
-    }
+    const { background, prompted } = this.beginHumanRequest();
     let stop!: () => void;
     const ended = new Promise<ApprovalDecision>(resolve => { stop = () => resolve({ cancelled: true }); });
     signal.addEventListener('abort', stop, { once: true });
@@ -766,15 +797,7 @@ export class AcpSession implements AgentSession {
     const questions = params.mode === 'form' ? formQuestions(params.requestedSchema, params.message) : null;
     const hooks = this.turnHooks;
     if (!questions?.length || !hooks?.requestInput) return { action: 'cancel' };
-    const background = this.hooks ? null : this.background;
-    const prompted = Boolean(this.hooks);
-    if (background) {
-      this.backgroundPendingRequests++;
-      this.clearBackgroundIdle();
-    } else if (prompted) {
-      this.promptPendingRequests++;
-      this.clearPromptDetach();
-    }
+    const { background, prompted } = this.beginHumanRequest();
     try {
       const answer = await hooks.requestInput({ id: params.toolCallId, title: params.message || '需要你的意见', questions });
       if ('cancelled' in answer) return { action: 'cancel' };
@@ -905,7 +928,7 @@ export class AcpSession implements AgentSession {
     let samples: UsageSample[] = [];
     let clearSchedulesAfterDrain = false;
     // The hub holds prompts until the agent's own work ends; if one gets through, it owns what follows.
-    // Sending a new prompt steers any previously parked schedule-waiting prompt cleanly on the agent,
+    // Sending a new prompt steers any previously parked prompt cleanly on the agent,
     // so supersede the parked handle up front before starting live readers or sending the RPC.
     this.parkedPrompt = null;
     this.finishBackground('end_turn');
@@ -932,21 +955,21 @@ export class AcpSession implements AgentSession {
       const parkedId = ++this.parkedPromptSeq;
       let settled = false;
       let detached = false;
-      let resolveDetached!: () => void;
-      const detachedPromise = new Promise<void>(resolve => { resolveDetached = resolve; });
+      let resolveDetached!: (reason: string) => void;
+      const detachedPromise = new Promise<string>(resolve => { resolveDetached = resolve; });
       const responseOutcome = response.then(
         (res) => ({ kind: 'resolved' as const, res }),
         (err) => ({ kind: 'rejected' as const, err }),
       );
-      this.detachPrompt = () => {
+      this.detachPrompt = reason => {
         if (settled || detached) return;
         detached = true;
-        resolveDetached();
+        resolveDetached(reason);
       };
       submitted();
       const winner = await Promise.race([
         responseOutcome,
-        detachedPromise.then(() => ({ kind: 'detached' as const })),
+        detachedPromise.then(stopReason => ({ kind: 'detached' as const, stopReason })),
       ]);
       settled = true;
       this.clearPromptDetach();
@@ -957,7 +980,7 @@ export class AcpSession implements AgentSession {
           if (outcome.kind === 'resolved') this.onParkedPromptSettled(parkedId, outcome.res);
           else this.onParkedPromptFailed(parkedId, outcome.err);
         });
-        return { stopReason: 'end_turn' };
+        return { stopReason: winner.stopReason };
       }
       // Normal or errored session/prompt completion proves no non-daemon background task is holding
       // it open; clear after draining updateQueue so queued syncThinking tool_calls cannot re-add it.
@@ -1028,14 +1051,14 @@ export abstract class AcpAdapter implements AgentAdapter {
   protected liveUsage(_id: string, _cwd: string, _emit: (sample: UsageSample) => void, _onThinking?: (text: string) => void): LiveUsage | undefined { return undefined; }
   /** Quiet-time settlement for ACP agents whose autonomous background turns never report cost. */
   protected backgroundIdleMs = 0;
-  /** Quiet-time detachment for ACP agents whose `session/prompt` stays open while `schedule` timers wait. */
+  /** Delay before checking whether an ACP prompt can be parked. */
   protected scheduleDetachIdleMs = 0;
   /** When true, AcpSession tails transcript thinking via liveUsage unless native agent_thought_chunk arrives. */
   protected syncThinking = false;
   /** Plan usage observed in-band, as the agent answers; wired by whoever owns the adapter. */
   onQuotaObserved?: (quota: PlanQuota) => void;
   /** Optional protocol extensions supplied by a concrete adapter. */
-  protected configureSession(_session: AcpSession, _peer: JsonRpcPeer): void {}
+  protected configureSession(_session: AcpSession, _peer: JsonRpcPeer, _opts: StartOptions, _pid?: number): void {}
   /** Agent-specific options that must be present when a fresh native session is created. */
   protected initialSessionOptions(_opts: StartOptions): { meta?: Record<string, unknown>; model?: boolean; effort?: boolean } { return {}; }
   abstract readonly id: string;
@@ -1266,7 +1289,7 @@ export abstract class AcpAdapter implements AgentAdapter {
 
       const session = new AcpSession(sessionId, peer, this.modeIds, offeredModes, effortConfigIdOf(configOptions), (emit, onThinking) => this.liveUsage(sessionId, opts.cwd, emit, onThinking), configOptions, this.backgroundIdleMs, this.syncThinking, this.scheduleDetachIdleMs);
       session.onQuota = quota => this.onQuotaObserved?.(quota);
-      this.configureSession(session, peer);
+      this.configureSession(session, peer, opts, child.pid);
       holder.session = session;
       // An agent without session modes (DeepSeek Harness) has no permission level to set; set_mode
       // would only be rejected, and a plan the hub somehow still carries is refused up front.
