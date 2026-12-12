@@ -2539,6 +2539,7 @@ export const zh = {
   'view.sentImage': '发送的图片',
   'view.working': '工作中',
   'view.preparing': '正在准备',
+  'view.waitingUpdate': '等待更新',
   'view.waitingResponse': '等待响应',
   'view.backgroundTurn': 'agent 自行继续',
   'view.channelMeetingPrep': (count: number) => `会前准备 · ${count} 场会议`,

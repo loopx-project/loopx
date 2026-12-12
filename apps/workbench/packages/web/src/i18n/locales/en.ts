@@ -2541,6 +2541,7 @@ export const en: Messages = {
   'view.sentImage': 'Sent image',
   'view.working': 'Working',
   'view.preparing': 'Preparing',
+  'view.waitingUpdate': 'Waiting for updates',
   'view.waitingResponse': 'Waiting for response',
   'view.backgroundTurn': 'The agent continued on its own',
   'view.channelMeetingPrep': (count: number) => `Meeting prep · ${count} ${count === 1 ? 'meeting' : 'meetings'}`,

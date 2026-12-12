@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { buildTimeline, type StoredEvent } from '../src/timeline.js';
+import { buildTimeline, workWaitDuration, type StoredEvent } from '../src/timeline.js';
 
 const event = (type: string, data = {}, seq = 1): StoredEvent => ({
   threadId: 'thread', turnId: 'turn', seq, type, data, ts: '2026-10-19T13:00:00.000Z',
@@ -40,4 +40,30 @@ test('a turn the agent started on its own is marked as such and never waits', ()
   const user = items.find(i => i.kind === 'user');
   assert.equal(user?.kind === 'user' && user.background, true);
   assert.ok(items.some(i => i.kind === 'work'), 'its work is shown');
+});
+
+test('a quiet reply waits for updates without settling the turn, including after reload', () => {
+  const reply = { ...event('message.delta', { text: 'Progress' }, 4), ts: '2026-10-19T13:01:00.000Z' };
+  const now = '2026-10-19T13:05:11.000Z';
+  const live = [event('tool.start', { id: 'check' }, 2), event('tool.end', { id: 'check', status: 'completed' }, 3)];
+  for (const steps of [live, [event('history.work', { count: 1, version: 5 }, 2)]]) {
+    const events = [start, ...steps, reply, event('usage.updated', { used: 12, size: 50 }, 5)];
+    const elapsed = (more: StoredEvent[], at = now, busy = false) => {
+      const timeline = buildTimeline([...events, ...more]);
+      const work = timeline.items.find(i => i.kind === 'work')!;
+      return workWaitDuration(work, at, busy);
+    };
+    assert.equal(buildTimeline(events).running, true);
+    assert.equal(elapsed([]), '4 分 11 秒');
+    assert.equal(elapsed([], '2026-10-19T13:01:14.999Z'), '');
+    assert.equal(elapsed([], '2026-10-19T13:01:15.000Z'), '15 秒');
+    assert.equal(elapsed([], now, true), '', 'an active tool still owns the label');
+    assert.equal(elapsed([{ ...reply, seq: 6, ts: now }]), '', 'a new chunk resets the wait');
+    assert.equal(elapsed([{ ...event('message.replace', { previous: 'Progress', text: 'Updated' }, 6), ts: now }]), '');
+    for (const next of [event('reasoning.delta', { text: 'more' }, 6), event('tool.start', { id: 'next' }, 6),
+      event('turn.done', { stopReason: 'end_turn' }, 6), event('turn.done', { stopReason: 'cancelled' }, 6),
+      event('turn.error', { message: 'failed' }, 6)]) {
+      assert.equal(elapsed([next]), '', next.type);
+    }
+  }
 });

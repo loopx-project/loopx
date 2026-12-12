@@ -63,6 +63,7 @@ import {
   stepTitle,
   stepStatusLabel,
   workHasFollowingOutput,
+  workWaitDuration,
   workSections,
   mergeWorkEntries,
   type ApprovalOption,
@@ -1628,7 +1629,7 @@ function TurnWaiting({ item }: { item: Extract<Item, { kind: 'waiting' }> }) {
 }
 
 /** Only this small label ticks; the Markdown and tool output do not rerender every second. */
-function WorkLabel({ item }: { item: Extract<Item, { kind: 'work' }> }) {
+function WorkLabel({ item, busy }: { item: Extract<Item, { kind: 'work' }>; busy: boolean }) {
   const [now, setNow] = useState(() => new Date().toISOString());
   useEffect(() => {
     if (item.done || !item.timed) return;
@@ -1638,6 +1639,8 @@ function WorkLabel({ item }: { item: Extract<Item, { kind: 'work' }> }) {
     document.addEventListener('visibilitychange', tick);
     return () => { window.clearInterval(timer); document.removeEventListener('visibilitychange', tick); };
   }, [item.done, item.timed, item.startedAt]);
+  const waiting = workWaitDuration(item, now, busy);
+  if (waiting) return <span className="work-label">{t('view.waitingUpdate')} · {waiting}</span>;
   const hasDuration = item.timed && (!item.done || (item.endedAt && Date.parse(item.endedAt) > Date.parse(item.startedAt)));
   const time = hasDuration ? durationLabel(item.startedAt, item.done ? item.endedAt : now) : '';
   const label = !item.done ? time ? `${t('view.working')} · ${time}` : t('view.working') : item.stopped ? stoppedLabel(time) : time ? t('view.workedFor', time) : t('view.processed');
@@ -1701,11 +1704,12 @@ function WorkGroup({
     [entries, roots, item.files, item.images],
   );
   const activeSteps = running ? entries.flatMap((e) => (e.kind === 'step' && stepActive(e.step) ? [e.step] : [])) : [];
+  const incomplete = !!item.deferred && (!loaded || resource.value?.nextCursor != null);
   const activeTitle = activeSteps.length ? (stepCommand(activeSteps[0]) || activeSteps[0].title || t('step.running')) : '';
   return (
     <div className="row work">
       <button className="work-toggle" onClick={() => setOpen((v) => !v)} aria-expanded={open}>
-        <WorkLabel item={item} />
+        <WorkLabel item={item} busy={activeSteps.length > 0 || incomplete} />
         {count > 0 && <span className="muted">· {t('view.steps', count)}</span>}
         {!open && activeSteps.length > 0 && <span className="work-active" title={activeTitle}>· {t('view.runningSteps', activeSteps.length, activeTitle)}</span>}
         <IconChevron size={14} open={open} />

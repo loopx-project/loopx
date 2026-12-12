@@ -2537,6 +2537,7 @@ export const ja: Messages = {
   'view.sentImage': '送信した画像',
   'view.working': '作業中',
   'view.preparing': '準備中',
+  'view.waitingUpdate': '更新待ち',
   'view.waitingResponse': '応答待ち',
   'view.backgroundTurn': 'エージェントが自動で続行',
   'view.channelMeetingPrep': (count: number) => `会議の準備 · ${count} 件`,
