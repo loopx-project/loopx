@@ -1147,7 +1147,7 @@ export class LoopxService implements LoopxHooks {
     if (path === '/api/loopx/capabilities' && method === 'GET') { send(res, 200, { agents: this.capabilities() }); return true; }
     if (path === '/api/loopx/workspaces' && method === 'GET') {
       const granted = await grantedWorkspaces(this.core).catch((err) => { throw new HttpError(502, err.message, { code: 'loopx_core_unavailable' }); });
-      const items = granted.map((g) => ({ ...g, path: this.locate(g) }));
+      const items = granted.map((g) => ({ ...g, path: this.locate(g), granted: true }));
       const seenRefs = new Set(items.map((w) => w.ref));
       const seenPaths = new Set(items.flatMap((w) => (w.path ? [w.path] : [])));
       for (const root of this.deps.dirs.all()) {
@@ -1157,7 +1157,7 @@ export class LoopxService implements LoopxHooks {
         if (seenRefs.has(ref) || seenPaths.has(real)) continue;
         seenRefs.add(ref);
         seenPaths.add(real);
-        items.push({ ref, title: basename(real) || real, path: real });
+        items.push({ ref, title: basename(real) || real, path: real, granted: false });
       }
       send(res, 200, { workspaces: items });
       return true;

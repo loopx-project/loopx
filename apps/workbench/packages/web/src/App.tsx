@@ -157,7 +157,7 @@ import { LoopCycleIcon } from './components/LoopCycleIcon';
 import { LoopRightRail } from './components/LoopRightRail';
 import { parseLoopSupervisionIntent, recordLoopTaskSeen, useLoopMatterState } from './loopx/supervision';
 import { SendCancelled } from './drafts';
-import { defaultGoalPermission, fetchGoalCapabilities, goalOf, LoopxError, type GoalAgentCapability, type GoalPermission, type LaunchImage } from './loopx/launch';
+import { defaultGoalPermission, fetchGoalCapabilities, goalOf, isWorkspaceGrantError, LoopxError, type GoalAgentCapability, type GoalPermission, type LaunchImage } from './loopx/launch';
 import { ExtensionsPage } from './components/ExtensionsPage';
 import { VoiceOrb, VoiceControls } from './components/VoiceOrb';
 import { useVoiceSession } from './voice-session';
@@ -2606,7 +2606,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
     } catch (e) {
       if (e instanceof OneClickError) goalAttempt.current = e.attempt ?? null;
       // A directory the core has not granted is chosen in the dialog: it opens for that, with the words and the attachments.
-      if (e instanceof LoopxError && e.code === 'workspace_not_granted') {
+      if (isWorkspaceGrantError(e)) {
         return await new Promise<void>((resolve, reject) => setPendingGoal({ text, images, videos, onCreated: created, resolve, reject }));
       }
       throw e instanceof LoopxError && e.code === 'loopx_core_unavailable' ? new Error(t('loopx.goal.coreDown')) : e;
@@ -4908,7 +4908,13 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
                   <h2>{t('mainConv.emptyHeadingShort')}</h2>
                   <LoopStarters api={api} cwd={draftCwd} token={token} agent={draftAgent} model={draftModel} effort={draftEffort}
                     permissionFor={prefill => prefill.initialPermission && goalCap?.permissions.find(p => p.id === prefill.initialPermission)?.available ? prefill.initialPermission : draftGoalLevel}
-                    onCreated={created => { setCreatedLoop({ ...created, nonce: Date.now() }); goalsChanged(); }}
+                    onCreated={created => {
+                      setCreatedLoop({ ...created, nonce: Date.now() });
+                      setDraftMain(false);
+                      setSelectedId(created.threadId);
+                      setView('thread');
+                      goalsChanged();
+                    }}
                     onCustomize={prefill => setPendingGoal({ ...prefill, resolve: () => undefined, reject: () => undefined })} />
                 </>
               ) : (

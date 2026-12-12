@@ -5,7 +5,7 @@ import { fetchGoalDetail, type LoopxGoalDetail } from '../loopx/goal-detail';
 import { goalConversation, type GoalSection } from '../loopx/goal-navigation';
 import { isPlaceholderGoalText } from '../loopx/goal-summary';
 import { statusWord } from '../loopx/launch';
-import { fetchManagedExecutors, hasRegisteredExternalThreads, probeOriginalConversations, type OriginalConversationsProbe } from '../loopx/original-conversations';
+import { fetchManagedExecutors, hasRegisteredExternalThreads, isManagedExecutorAvailable, probeOriginalConversations, type OriginalConversationsProbe } from '../loopx/original-conversations';
 import { formatDateTime, t } from '../i18n';
 import { GoalTasks } from './GoalTasks';
 import { GoalControllerProfile } from './GoalControllerProfile';
@@ -386,7 +386,7 @@ export function GoalDetails({ token, goalId, machineAvailable = true, goal, thre
     }
     const controller = new AbortController();
     void fetchManagedExecutors(token, controller.signal)
-      .then(list => { if (!controller.signal.aborted) setManagedLaunchAvailable(list.some(item => item.available)); })
+      .then(list => { if (!controller.signal.aborted) setManagedLaunchAvailable(list.some(isManagedExecutorAvailable)); })
       .catch(() => { if (!controller.signal.aborted) setManagedLaunchAvailable(false); });
     return () => controller.abort();
   }, [directReader, externalSessionsProbe, registeredAgentsKey, goalStopped, token]);
