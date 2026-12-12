@@ -6,7 +6,7 @@ import { fetchGoalDetail, type LoopxGoalDetail } from '../loopx/goal-detail';
 import { goalConversation, type GoalSection } from '../loopx/goal-navigation';
 import { isPlaceholderGoalText } from '../loopx/goal-summary';
 import { statusWord } from '../loopx/launch';
-import { canLaunchManagedExecutor, fetchManagedExecutors, hasRegisteredExternalThreads, probeOriginalConversations, type OriginalConversationsProbe } from '../loopx/original-conversations';
+import { hasRegisteredExternalThreads, probeOriginalConversations, type OriginalConversationsProbe } from '../loopx/original-conversations';
 import { formatDateTime, t } from '../i18n';
 import { GoalTasks } from './GoalTasks';
 import { GoalControllerProfile } from './GoalControllerProfile';
@@ -401,25 +401,9 @@ export function GoalDetails({ cadenceThreadId, onOpenCadenceThread, token, goalI
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [directReader, goalId, token, registeredAgentsKey, refreshKey, localRefresh, probeRefresh]);
 
-  // Registering the first employee does not need an executor. Probe launch
-  // availability only for an existing roster without any sessions.
-  const [managedLaunchAvailable, setManagedLaunchAvailable] = useState(false);
   const goalStopped = goal?.activationState === 'stopped';
-  const hasRegisteredAgents = Boolean(registeredAgentsKey);
-  const canProbeManagedLaunch = Boolean(
-    directReader && !goalStopped && hasRegisteredAgents && externalSessionsProbe === 'empty',
-  );
-  useEffect(() => {
-    if (!canProbeManagedLaunch) {
-      setManagedLaunchAvailable(false);
-      return;
-    }
-    const controller = new AbortController();
-    void fetchManagedExecutors(token, controller.signal)
-      .then(list => { if (!controller.signal.aborted) setManagedLaunchAvailable(list.some(canLaunchManagedExecutor)); })
-      .catch(() => { if (!controller.signal.aborted) setManagedLaunchAvailable(false); });
-    return () => controller.abort();
-  }, [canProbeManagedLaunch, token]);
+  // A known roster supports registration even when no executor can launch.
+  const canRegister = directReader && !goalStopped && goal?.registeredAgents != null;
 
   const handleMutated = () => {
     setLocalRefresh(v => v + 1);
@@ -509,8 +493,7 @@ export function GoalDetails({ cadenceThreadId, onOpenCadenceThread, token, goalI
     externalSessionsProbe === 'available'
     || externalSessionsProbe === 'error'
     || hasRegisteredExternalThreads(goal?.registeredAgents, goal?.hostTurns)
-    || (directReader && !goalStopped && goal?.registeredAgents?.length === 0)
-    || (canProbeManagedLaunch && managedLaunchAvailable)
+    || canRegister
     || section === 'conversations'
     || activeSection === 'conversations'
     || conversationsMounted;
