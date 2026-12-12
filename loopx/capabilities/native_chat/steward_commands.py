@@ -174,36 +174,41 @@ def native_command(
     return result
 
 
-def _renew_same_agent_active_lease(
+def _adopt_same_agent_claim_lease(
     controller: Any,
     *,
     todo_args: list[str],
     owner: str,
     retained: Mapping[str, Any],
+    new_idempotency_key: str,
 ) -> dict[str, Any]:
-    """Renew the calling agent's own active hard-lease instead of self-conflicting."""
+    """Atomically transfer the calling agent's preparation claim lease to this Turn's execution key."""
     existing_key = str(retained.get("idempotency_key") or "").strip()
     if not existing_key:
         raise ValueError("active task lease is missing its idempotency_key")
-    renewed = native_command(
+    transferred = native_command(
         controller,
         [
             "task-lease",
-            "renew",
+            "transfer",
             *todo_args,
             "--owner",
             owner,
             "--idempotency-key",
             existing_key,
+            "--new-owner",
+            owner,
+            "--new-idempotency-key",
+            new_idempotency_key,
             "--ttl-seconds",
             "3600",
             "--expected-version",
             str(retained["version"]),
         ],
     ).get("lease")
-    if not isinstance(renewed, dict):
-        raise ValueError("native task lease renew did not return a lease")
-    return renewed
+    if not isinstance(transferred, dict):
+        raise ValueError("native task lease transfer did not return a lease")
+    return transferred
 
 
 _CLAIM_PREPARATION_LEASE_KEY_RE = re.compile(r"^claim-[0-9a-f]{64}$")
@@ -271,11 +276,12 @@ def acquire_steward_task_lease(
             owner=str(actor["agent_id"]),
         )
     ):
-        return _renew_same_agent_active_lease(
+        return _adopt_same_agent_claim_lease(
             controller,
             todo_args=todo_args,
             owner=str(actor["agent_id"]),
             retained=retained,
+            new_idempotency_key=str(request["turn_instance_id"]),
         )
 
     version = retained["version"] if retained else 0
