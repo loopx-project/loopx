@@ -1280,6 +1280,7 @@ export function GoalTasks({ token, goalId, focusTask, refreshKey = 0, readOnly =
     {inspected ? (
       <GoalTodoInspector
         token={token}
+        refreshKey={refreshKey}
         goalId={goalId}
         todoId={inspected.todoId}
         role={inspected.role}

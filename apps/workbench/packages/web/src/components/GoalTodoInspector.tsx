@@ -129,6 +129,7 @@ export function localizeTodoMutationError(
 }
 
 interface PendingActionState {
+  basis: string;
   kind: TodoMutationKind;
   decision?: GateDecisionOutcome;
   agentId: string;
@@ -147,6 +148,7 @@ function actionSummary(kind: TodoMutationKind, detail: TodoDetail, decision?: st
 
 export function GoalTodoInspector({
   token,
+  refreshKey = 0,
   goalId,
   todoId,
   role,
@@ -161,6 +163,7 @@ export function GoalTodoInspector({
   onSelectTodo,
 }: {
   token: string | undefined;
+  refreshKey?: number;
   goalId: string;
   todoId: string;
   role?: TaskRole;
@@ -192,7 +195,7 @@ export function GoalTodoInspector({
   const mountedRef = useRef(true);
   const mountAbortRef = useRef<AbortController | null>(null);
 
-  const [detailState, setDetailState] = useState<{ scopeKey: string; selectionEpoch: number; data: TodoDetail } | null>(null);
+  const [detailState, setDetailState] = useState<{ scopeKey: string; selectionEpoch: number; data: TodoDetail; refreshKey: number } | null>(null);
   const [loading, setLoading] = useState(true);
   const [errorState, setErrorState] = useState<{ scopeKey: string; selectionEpoch: number; message: string } | null>(null);
   const [reloadNonce, setReloadNonce] = useState(0);
@@ -239,7 +242,7 @@ export function GoalTodoInspector({
     void fetchGoalTodoDetail(token, goalId, todoId, { role, signal: controller.signal }).then(
       data => {
         if (!alive || scopeKeyRef.current !== requestScopeKey || selectionEpochRef.current !== requestEpoch) return;
-        setDetailState({ scopeKey: requestScopeKey, selectionEpoch: requestEpoch, data });
+        setDetailState({ scopeKey: requestScopeKey, selectionEpoch: requestEpoch, data, refreshKey });
         setErrorState(null);
         setLoading(false);
       },
@@ -257,7 +260,7 @@ export function GoalTodoInspector({
       alive = false;
       controller.abort();
     };
-  }, [token, goalId, todoId, role, scopeKey, selectionEpoch, reloadNonce]);
+  }, [token, goalId, todoId, role, scopeKey, selectionEpoch, reloadNonce, refreshKey]);
 
   const setPendingForSession = (
     targetScopeKey: string,
@@ -292,9 +295,12 @@ export function GoalTodoInspector({
     : null;
 
   const noRegisteredAgents = hasExplicitRegisteredAgents && availableAgents.length === 0;
+  const refreshing = loading || !!error || detailState?.refreshKey !== refreshKey;
+  // Preserve the note for copying, but never apply an older confirmation to a changed task.
+  const changed = pending && pending.basis !== JSON.stringify(detail);
 
   const submitAction = async (target: PendingActionState) => {
-    if (!detail || detail.todoId !== todoId) return;
+    if (refreshing || !detail || detail.todoId !== todoId || target.basis !== JSON.stringify(detail)) return;
     const targetDetail = detail;
     const actionGoalId = goalId;
     const actionScopeKey = scopeKey;
@@ -419,9 +425,10 @@ export function GoalTodoInspector({
   };
 
   const startAction = (kind: TodoMutationKind, decision?: GateDecisionOutcome) => {
-    if (!detail || detail.todoId !== todoId || pending?.busy) return;
+    if (refreshing || !detail || detail.todoId !== todoId || pending?.busy) return;
     if (kind === 'run_now' && sharedMonitorRun?.busy) return;
     const next: PendingActionState = {
+      basis: JSON.stringify(detail),
       kind,
       decision,
       agentId: defaultTodoActorAgent(detail, availableAgents, hasExplicitRegisteredAgents),
@@ -489,7 +496,7 @@ export function GoalTodoInspector({
         : localRunReceipt?.message ?? null);
   const canRunMonitorNow = (!readOnly || allowMonitorRunNow) && isOpenMonitor;
   const showActions = !readOnly || canRunMonitorNow || Boolean(activeRunReceipt) || Boolean(activeSharedRunError);
-  const showLoading = !detail && (loading || !error);
+  const showLoading = !error && (!detail || (refreshing && !pending));
 
   return (
     <aside className="goal-todo-inspector" aria-label={t('loopx.tasks.inspector.title')} data-inspector-todo={todoId}>
@@ -501,14 +508,19 @@ export function GoalTodoInspector({
       </header>
 
       {showLoading ? <p className="goal-task-empty" role="status">{t('common.loading')}</p> : null}
-      {error && !detail ? (
+      {activeRunReceipt && !pending && (
+        <p className="goal-task-run-receipt" role="status" data-monitor-run-receipt={detail?.todoId}>
+          {activeRunReceipt}
+        </p>
+      )}
+      {error ? (
         <div role="alert" className="goal-failure">
           <span>{error}</span>{' '}
           <button type="button" className="goal-task-btn" onClick={() => setReloadNonce(n => n + 1)}>{t('common.retry')}</button>
         </div>
       ) : null}
 
-      {detail ? (
+      {detail && (!refreshing || pending) ? (
         <div className="goal-todo-inspector-body">
           <div className="goal-todo-inspector-summary">
             <div className="goal-todo-inspector-badges">
@@ -714,12 +726,6 @@ export function GoalTodoInspector({
                 ) : null}
               </div>
 
-              {activeRunReceipt && !pending ? (
-                <p className="goal-task-run-receipt" role="status" data-monitor-run-receipt={detail.todoId}>
-                  {activeRunReceipt}
-                </p>
-              ) : null}
-
               {activeSharedRunError && !pending ? (
                 <p className="goal-failure" role="alert" data-monitor-run-error={detail.todoId}>
                   {activeSharedRunError}
@@ -772,7 +778,7 @@ export function GoalTodoInspector({
                     </label>
                   ) : null}
 
-                  {pending.gate ? (
+                  {changed ? <p role="alert" className="goal-failure">{t('loopx.tasks.mutation.stale')}</p> : pending.gate ? (
                     <div role="alert" className="goal-task-gate" data-gate-kind={pending.gate.kind ?? 'protected_action'}>
                       {pending.gate.kind === 'monitor_carrier_busy' ? (
                         <>
@@ -792,7 +798,7 @@ export function GoalTodoInspector({
                     <button
                       type="button"
                       className="goal-task-btn is-primary"
-                      disabled={pending.busy || (pending.kind === 'run_now' && Boolean(sharedMonitorRun?.busy))}
+                      disabled={refreshing || !!changed || pending.busy || (pending.kind === 'run_now' && Boolean(sharedMonitorRun?.busy))}
                       onClick={() => void submitAction(pending)}
                     >
                       {pending.busy || (pending.kind === 'run_now' && Boolean(sharedMonitorRun?.busy))

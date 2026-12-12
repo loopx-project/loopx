@@ -733,7 +733,10 @@ test('the page draws what the daemon sends, repeats its reason for a refused lay
   try {
     const api = new Api('token', 'http://hub.test');
     let changed = 0;
-    const renderer = await render(React.createElement(GoalSurfaceRenderer, { api, goalId: 'g', onClassic: () => {}, onChanged: () => { changed += 1; } }));
+    const renderer = await render(React.createElement(GoalSurfaceRenderer, {
+      api, goalId: 'g', onClassic: () => {}, onChanged: () => { changed += 1; },
+      renderExploration: detail => 'Explore ' + detail.goalId,
+    }));
     await settle();
     const shown = () => words(renderer.toJSON());
     const stageButton = (name: GoalSurfaceStage) => renderer.root.findAll(node => node.props['data-testid'] === `goal-surface-stage-${name}`)[0];
@@ -741,6 +744,7 @@ test('the page draws what the daemon sends, repeats its reason for a refused lay
     const surfaceReads = () => calls.filter(call => call.startsWith('GET /api/loopx/goal-surfaces/g'));
 
     // The daemon's layout is drawn as sent, under its reason for refusing the saved one.
+    assert.equal(renderer.root.findAllByType('details').length, 0);
     assert.equal(renderer.root.findAll(node => node.props.className === 'gs-refused').length, 1);
     assert.ok(shown().includes(t('a2ui.issue.hub_refused', REFUSED)), shown().slice(0, 400));
     assert.equal(renderer.root.findAll(node => node.props.className === 'gs-canvas').length, 1);
@@ -760,6 +764,32 @@ test('the page draws what the daemon sends, repeats its reason for a refused lay
     assert.equal(renderer.root.findAll(node => node.props.className === 'gs-refused').length, 0);
     assert.ok(shown().includes('Synthesized surface restored'));
     const posts = () => calls.filter(call => call.startsWith('POST')).slice(1);
+
+    // No telemetry: real Goal actions first, native controls still reachable on demand.
+    const monitoring = () => renderer.root.findAllByProps({ className: 'goal-home-monitoring' });
+    assert.ok(shown().includes('Explore g'));
+    assert.equal(monitoring()[0].props.open, undefined);
+    assert.equal(monitoring()[0].findAllByProps({ 'data-action': 'run_probe' }).length, 1);
+    const fixture = made('explore');
+    const readSurface = answers['GET /api/loopx/goal-surfaces/g'];
+    const refresh = async (override: object) => {
+      answers['GET /api/loopx/goal-surfaces/g'] = () => ({ ...fixture, ...override });
+      await act(async () => { renderer.root.findByProps({ 'aria-label': t('a2ui.refresh') }).props.onClick(); });
+      await settle();
+    };
+    for (const change of [
+      { source: 'agent_override' }, { loop: { id: 'loop' } }, { activeCycle: { id: 'active' } },
+      { dataModel: { ...fixture.dataModel, evidence: [{ source: 'review', severity: 'low', title: 'Checked', detail: 'Notes' }] } },
+      { dataModel: { ...fixture.dataModel, metric: { ...fixture.dataModel.metric, current: 0 } } },
+      { dataModel: { ...fixture.dataModel, metric: { ...fixture.dataModel.metric, history: [null, 0] } } },
+    ]) {
+      await refresh(change);
+      assert.equal(monitoring().length, 0);
+      assert.equal(renderer.root.findAllByProps({ className: 'gs-refused' }).length, 0);
+    }
+    await refresh({ dataModel: { ...fixture.dataModel, checklist: [{ id: 'item', text: 'Read the draft', owner: 'user', done: false }] } });
+    assert.equal(monitoring().length, 1);
+    answers['GET /api/loopx/goal-surfaces/g'] = readSurface;
 
     // A probe needs a loop: on a Goal that has none, the way to attach one opens instead of a failed request.
     await act(async () => { byAction(renderer, 'run_probe')[0].props.onClick(); });

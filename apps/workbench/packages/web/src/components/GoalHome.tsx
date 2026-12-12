@@ -1,5 +1,6 @@
-import { useEffect, useId, useRef, useState } from 'react';
+import { useEffect, useId, useRef, useState, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
+import { copyText } from '../clipboard';
 import { t } from '../i18n';
 import type { AcceptanceTreeView } from '../loopx/acceptance';
 import type { LoopxGoalDetail } from '../loopx/goal-detail';
@@ -12,8 +13,37 @@ import { GoalLandscape, IdeaArt } from './GoalHomeArt';
 import { IconArrowRight, IconChevronRight, IconClose, IconCornerUpLeft, IconExternal, IconRefresh, IconSliders, IconSparkle, IconTarget } from './icons';
 
 const openLabel = (row?: Direction) => row?.task ? t('entity.openTask')
-  : row?.destination === 'files' ? t('loopx.home.files')
+  : row?.destination === 'draft' || row?.destination === 'files' ? t('loopx.home.draft')
   : row?.destination === 'acceptance' ? t('loopx.home.acceptance') : t('loopx.home.tasks');
+
+function HomeDialog({ title, children, onClose }: { title: string; children: ReactNode; onClose: () => void }) {
+  const headingId = useId();
+  const sheet = <DialogSurface labelledBy={headingId} className="goal-home-dialog" onClose={onClose}>
+    <div className="goal-home-row">
+      <h2 id={headingId}>{title}</h2>
+      <button type="button" className="icon-btn" aria-label={t('common.close')} onClick={onClose}><IconClose /></button>
+    </div>
+    {children}
+  </DialogSurface>;
+  return typeof document !== 'undefined' && document.body ? createPortal(sheet, document.body) : sheet;
+}
+
+export function ExplorationDraft({ direction, objective, onClose }: { direction: Direction; objective?: string | null; onClose: () => void }) {
+  const [text, setText] = useState(() => t('loopx.home.question', direction.objective || '', direction.title, direction.reason));
+  const [copied, setCopied] = useState<boolean>();
+  return <HomeDialog title={t('loopx.home.draft')} onClose={onClose}>
+    <textarea rows={7} aria-label={t('loopx.home.draft')} value={text} onChange={event => {
+      setText(event.target.value);
+      setCopied(undefined);
+    }} />
+    <p className="goal-home-note">{t('loopx.home.draftHint')}</p>
+    {direction.objective !== objective && <p role="status">{t('loopx.home.changed')}</p>}
+    <button type="button" className="goal-home-primary" disabled={!text.trim()} onClick={async () => setCopied(await copyText(text))}>
+      {copied ? t('common.copied') : t('common.copy')}
+    </button>
+    {copied === false && <p role="alert">{t('view.copyFailed')}</p>}
+  </HomeDialog>;
+}
 
 function GoalSource({ token, goalId, summary }: { token?: string; goalId: string; summary?: string | null }) {
   const [read, setRead] = useState<{ revision?: GoalObjectiveRevision | null; error?: boolean }>({});
@@ -41,23 +71,30 @@ function GoalSource({ token, goalId, summary }: { token?: string; goalId: string
   </>;
 }
 
-export function GoalHome({ token, goalId, detail, goal, tree, choices, onChoose, onOpen }: {
+export function GoalHome({ token, goalId, detail, goal, tree, choices, refreshKey, onChoose, onOpen, onDraft }: {
   token?: string;
   goalId: string;
+  refreshKey: number;
   detail: LoopxGoalDetail | null;
   goal?: LoopxGoal;
   tree: AcceptanceTreeView | null;
   choices: string[];
   onChoose: (choices: string[]) => void;
+  onDraft: (direction: Direction) => void;
   onOpen: (section: HomeDestination, task?: Direction['task']) => void;
 }) {
   const { heading, title, objective, directions } = goalHome(detail, goal, tree);
-  const status = goalStatusInfo({ goal });
+  const status = goalStatusInfo({ goal: goal && detail ? {
+    ...goal, status: detail.status ?? goal.status,
+    activationState: detail.activationState === 'unknown' ? goal.activationState : detail.activationState,
+  } : goal });
   const [dialog, setDialog] = useState<string | null>(null);
   const [batch, setBatch] = useState(0);
-  const headingId = useId();
   const step = useRef<HTMLButtonElement>(null);
   const chosen = directions.find(row => row.id === choices.at(-1));
+  useEffect(() => {
+    if (detail && choices.length && !chosen) onChoose([]);
+  }, [detail, choices, chosen, onChoose]);
   const current = chosen ?? directions[0];
   const ideas = directions.filter(row => row !== current);
   const offset = ideas.length ? batch * 3 % ideas.length : 0;
@@ -69,14 +106,12 @@ export function GoalHome({ token, goalId, detail, goal, tree, choices, onChoose,
     setBatch(0);
     step.current?.focus();
   };
-  const sheet = (dialog === 'source' || dialog === 'adjust' || preview) && <DialogSurface key={dialog} labelledBy={headingId} className="goal-home-dialog" onClose={() => setDialog(null)}>
-    <div className="goal-home-row">
-      <h2 id={headingId}>{dialog === 'source' ? t('loopx.home.current') : dialog === 'adjust' ? t('loopx.home.adjust') : t('loopx.home.preview')}</h2>
-      <button type="button" className="icon-btn" aria-label={t('common.close')} onClick={() => setDialog(null)}><IconClose /></button>
-    </div>
+  const sheet = (dialog === 'source' || dialog === 'adjust' || preview) && <HomeDialog key={dialog}
+    title={dialog === 'source' ? t('loopx.home.current') : dialog === 'adjust' ? t('loopx.home.adjust') : t('loopx.home.preview')}
+    onClose={() => setDialog(null)}>
     {dialog === 'source' ? <>
       {title && title !== objective && <h3>{title}</h3>}
-      <GoalSource token={token} goalId={goalId} summary={objective} />
+      <GoalSource key={refreshKey} token={token} goalId={goalId} summary={objective} />
     </> : dialog === 'adjust' ? ideas.map(row =>
       <button className="goal-home-option" type="button" key={row.id} onClick={() => setDialog(row.id)}>
         {row.title}<IconChevronRight size={16} />
@@ -89,7 +124,7 @@ export function GoalHome({ token, goalId, detail, goal, tree, choices, onChoose,
           {t('loopx.home.adopt')}<IconArrowRight />
         </button>
       </>}
-  </DialogSurface>;
+  </HomeDialog>;
 
   return <div className="goal-home">
     <header className="goal-home-hero">
@@ -117,9 +152,11 @@ export function GoalHome({ token, goalId, detail, goal, tree, choices, onChoose,
           {current && <p>{current.reason}</p>}
           {chosen && <small>{t('loopx.home.chosen')}</small>}
         </div>
-        <button type="button" ref={step} className="goal-home-primary" onClick={() => onOpen(current?.destination ?? 'tasks', current?.task)}>
+        {current && <button type="button" ref={step} className="goal-home-primary" onClick={() =>
+          current.destination === 'draft' || current.destination === 'files' ? onDraft(current) : onOpen(current.destination, current.task)}>
           {openLabel(current)}<IconArrowRight />
-        </button>
+        </button>}
+        {current?.destination === 'files' && <button className="goal-home-files" type="button" onClick={() => onOpen('files')}>{t('loopx.home.files')}</button>}
       </div>
     </section>}
     {ideas.length > 0 && <section>
@@ -136,6 +173,6 @@ export function GoalHome({ token, goalId, detail, goal, tree, choices, onChoose,
         </button>)}
       </div>
     </section>}
-    {sheet && (typeof document !== 'undefined' && document.body ? createPortal(sheet, document.body) : sheet)}
+    {sheet}
   </div>;
 }
