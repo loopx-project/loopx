@@ -1185,6 +1185,31 @@ managed native `loopx turn` work in the existing conversation. A blocked Todo
 stays open while other eligible work can continue. The existing admission policy
 bounds retries and preserves accepted attempts across restarts.
 
+Before retiring a previous host, check for `can_prepare_continuation` on the
+same endpoint with `GET ?agent_id=worker`. Send
+`{"agent_id":"worker","prepare_continuation":true}` to the idle receiver.
+Preparation can create a Git worktree. It leaves continuation, quotas, tasks,
+and the original conversation unchanged. The idle worker repeats this check
+when a later task first requires independent repository writes.
+
+Core checks the registered Goal directory even when the service starts outside
+the repository. An authorized workspace repair creates a separate branch from
+the local default remote-tracking revision (local HEAD for a local-only repo).
+The Session reuses its checkout for admission, execution and validation. A
+foreign target or a missing or replaced checkout stops delivery. Restore the
+original checkout and recheck the same Session. No branch is reset or deleted.
+
+With continuation enabled, `GET ?agent_id=worker` includes the most recent
+`continuation` observation. `checked_at_ms` timestamps the check. A scheduled
+wait can include `next_eligible_at_ms`. The observation is local to the serving
+process and may return to `checking` on restart. Reapplying the same setting
+with the original reply routes requests a fresh check without replaying work.
+
+交接前可在原生接口使用 `prepare_continuation` 预检接手会话。需要隔离写入且获得工作区
+修复许可时，LoopX 自动创建并复用该会话的独立工作树，随后重新检查。预检不启动任务，
+也不消耗配额。工作树丢失或被替换时，恢复原目录后重新检查。开启续跑后，原接口的
+`continuation` 返回最近一次检查结果，定时等待可包含下次允许运行的时间。
+
 To allow an employee to respond to direct `@` mentions in one configured group,
 include its exact route key as `reply_route` when enabling continuation. The
 Lark layer only converts bound-route `@` mentions into native steering messages
