@@ -3574,3 +3574,184 @@ def test_verifier_gate_successor_todo_acceptance_digest_folds_cleanly_file_and_s
     assert seen_t2_missing[0]["semantic_unit_fold"]["operator"] == "KeepRaw"
     assert seen_t2_missing[0]["semantic_unit_fold"]["fallback_reason"] == "missing_verifier_evidence"
     assert seen_t2_missing[0]["exploratory_context"] == turn2_exp
+
+
+def test_turn_journal_persists_host_capabilities_erasure_mode_and_fallback_reason(
+    tmp_path: Path,
+) -> None:
+    """Turn journal records effective history_erasure_mode, host_capabilities, and fallback_reason per host tier."""
+    from loopx.control_plane.turn_driver.journal_store import turn_journal_path
+
+    project, runtime, registry = _write_live_fixture(tmp_path, provider="file")
+    route = ["--registry", str(registry), "--runtime-root", str(runtime)]
+    goal_id = "loopx-turn-fixture"
+    bloat = "verbose exploratory payload for host capability tier routing " * 240
+    turn_exp = [{"todo_id": "todo_fixture0001", "step": 1, "output": bloat}]
+
+    cases = [
+        ("dsh", "resume", "FoldToReceipt", "in_session_surface_replace", None, "in_tree_span_fold"),
+        ("codex-app-server", "resume", "FoldToReceipt", "in_session_surface_replace", None, "in_tree_span_fold"),
+        ("codex-cli-hooks", "resume", "FoldToReceipt", "hook_span_fold", None, "fold_and_prefetch"),
+        ("codex-cli", "resume", "KeepRaw", "retain_native_keep_raw", "native_resume_retains_history", None),
+        ("codex-cli", "start_new", "FoldToReceipt", "fresh_session_boundary", None, None),
+    ]
+    for idx, (host_kind, session_action, expected_op, expected_mode, expected_fallback, required_flag) in enumerate(cases):
+        plan = _plan_turn(route, f"turn-cap-tier-{idx}-{host_kind}")
+        host_entry = {**dict(plan.get("host") or {}), "kind": host_kind}
+        host_entry.pop("supported_capabilities", None)
+        plan["host"] = host_entry
+        plan["session"] = {
+            **dict(plan.get("session") or {}),
+            "action": session_action,
+            "context_policy": {
+                **dict((plan.get("session") or {}).get("context_policy") or {}),
+                "mode": "resume" if session_action == "resume" else "fresh",
+            },
+        }
+        seen: list[dict] = []
+        res = run_loopx_turn_once(
+            plan,
+            project=project,
+            runtime_root=runtime,
+            goal_id=goal_id,
+            timeout_seconds=10.0,
+            execute=True,
+            semantic_unit_fold={
+                "enabled": True,
+                "todo_id": "todo_fixture0001",
+                "context_epoch": f"epoch-tier-{idx}",
+                "parent_prefix": {"policy": "preserve"},
+                "exploratory_context": turn_exp,
+                "baseline_text": bloat,
+                "min_net_savings_tokens": 64,
+            },
+            **_completion_callbacks("todo_fixture0001", seen, result_kind="validated_completion"),
+        )
+        assert res["ok"] is True
+        settled_fold = res.get("semantic_unit_fold")
+        assert isinstance(settled_fold, dict), f"missing settlement fold receipt for {host_kind}"
+        assert settled_fold["operator"] == expected_op
+        assert settled_fold["history_erasure_mode"] == expected_mode
+        assert settled_fold["fallback_reason"] == expected_fallback
+        assert isinstance(settled_fold["host_capabilities"], list)
+        if required_flag is not None:
+            assert required_flag in settled_fold["host_capabilities"]
+        if host_kind == "codex-cli":
+            assert "in_tree_span_fold" not in settled_fold["host_capabilities"]
+            assert "fold_and_prefetch" not in settled_fold["host_capabilities"]
+
+        # Turn 2 projects the prior fold decision into its persisted immutable Turn journal.
+        plan2 = _plan_turn(route, f"turn-cap-tier-{idx}-{host_kind}-t2")
+        host_entry2 = {**dict(plan2.get("host") or {}), "kind": host_kind}
+        host_entry2.pop("supported_capabilities", None)
+        plan2["host"] = host_entry2
+        plan2["session"] = {
+            **dict(plan2.get("session") or {}),
+            "action": session_action,
+            "context_policy": {
+                **dict((plan2.get("session") or {}).get("context_policy") or {}),
+                "mode": "resume" if session_action == "resume" else "fresh",
+            },
+        }
+        seen2: list[dict] = []
+        res2 = run_loopx_turn_once(
+            plan2,
+            project=project,
+            runtime_root=runtime,
+            goal_id=goal_id,
+            timeout_seconds=10.0,
+            execute=True,
+            semantic_unit_fold={
+                "enabled": True,
+                "todo_id": "todo_fixture0002",
+                "context_epoch": f"epoch-tier-{idx}",
+                "parent_prefix": {"policy": "preserve"},
+            },
+            **_completion_callbacks("todo_fixture0002", seen2, result_kind="validated_progress"),
+        )
+        assert res2["ok"] is True
+        turn2_key = str((plan2.get("transaction") or {})["turn_key"])
+        journal2_file = turn_journal_path(runtime, goal_id=goal_id, turn_key=turn2_key)
+        journal2 = json.loads(journal2_file.read_text(encoding="utf-8"))
+        recorded = journal2.get("semantic_unit_fold")
+        assert isinstance(recorded, dict), f"missing persisted Turn 2 journal fold for {host_kind}"
+        assert recorded["operator"] == expected_op
+        assert recorded["history_erasure_mode"] == expected_mode
+        assert isinstance(recorded["host_capabilities"], list)
+        if required_flag is not None:
+            assert required_flag in recorded["host_capabilities"]
+        if expected_op == "KeepRaw":
+            assert recorded["fallback_reason"] == expected_fallback
+            assert "in_tree_span_fold" not in recorded["host_capabilities"]
+
+
+def test_codex_app_server_thread_revert_executes_and_fails_open_to_keep_raw() -> None:
+    """codex-app-server invokes real thread/revert(beforeTurnId) and fails open to KeepRaw on error."""
+    from loopx.capabilities.native_chat.codex_adapter import revert_native_thread_before_turn
+    from loopx.chat_agent import CodexChatAgentError
+    from loopx.control_plane.turn_driver.codex_operation_host import (
+        _apply_in_session_semantic_unit_fold_revert,
+    )
+
+    rpc_calls: list[tuple[str, dict[str, object]]] = []
+
+    class _FakeSession:
+        thread_id = "thr_fold_1"
+        response_timeout_sec = 5.0
+        oar_backend = None
+        _oar_session_key = None
+        _primed_turn_prompt_mode = "full"
+
+        def _runtime_error(self, message: str) -> CodexChatAgentError:
+            return CodexChatAgentError(message, gate=None, error_code="runtime_error")
+
+        def _request(self, method: str, params: dict[str, object], *, deadline: float | None = None) -> dict[str, object]:
+            rpc_calls.append((method, dict(params)))
+            if params.get("beforeTurnId") == "turn_fail":
+                raise self._runtime_error("Codex app-server rejected thread/revert.")
+            return {"thread": {"id": self.thread_id}}
+
+        def revert_before_turn(self, before_turn_id: str) -> dict[str, object]:
+            return revert_native_thread_before_turn(self, before_turn_id)  # type: ignore[arg-type]
+
+    session = _FakeSession()
+    fold_ok = {
+        "operator": "FoldToReceipt",
+        "history_erasure_mode": "in_session_surface_replace",
+        "before_turn_id": "turn_anchor_42",
+        "replacement_text": "compact receipt mu",
+        "preserved_failure_facts": ["f1"],
+        "preserved_open_obligations": ["o1"],
+    }
+    updated_ok = _apply_in_session_semantic_unit_fold_revert(
+        session,  # type: ignore[arg-type]
+        {"turn_key": "tk-1", "semantic_unit_fold": fold_ok},
+        binding_resumed=True,
+    )
+    assert rpc_calls == [("thread/revert", {"threadId": "thr_fold_1", "beforeTurnId": "turn_anchor_42"})]
+    assert updated_ok["semantic_unit_fold"]["operator"] == "FoldToReceipt"
+    assert updated_ok["semantic_unit_fold"]["reverted_before_turn_id"] == "turn_anchor_42"
+
+    # Error from thread/revert fails open to KeepRaw without raising or dropping obligations.
+    updated_err = _apply_in_session_semantic_unit_fold_revert(
+        session,  # type: ignore[arg-type]
+        {"turn_key": "tk-2", "semantic_unit_fold": {**fold_ok, "before_turn_id": "turn_fail"}},
+        binding_resumed=True,
+    )
+    assert updated_err["semantic_unit_fold"]["operator"] == "KeepRaw"
+    assert updated_err["semantic_unit_fold"]["fallback_reason"] == "host_revert_failed"
+    assert updated_err["semantic_unit_fold"]["history_erasure_mode"] == "retain_native_keep_raw"
+    assert "in_tree_span_fold" in updated_err["semantic_unit_fold"]["host_capabilities"]
+    assert updated_err["semantic_unit_fold"]["preserved_failure_facts"] == ["f1"]
+    assert updated_err["semantic_unit_fold"]["preserved_open_obligations"] == ["o1"]
+
+    # Missing before_turn_id anchor fails open to KeepRaw without invoking RPC.
+    calls_before = len(rpc_calls)
+    updated_missing = _apply_in_session_semantic_unit_fold_revert(
+        session,  # type: ignore[arg-type]
+        {"turn_key": "tk-3", "semantic_unit_fold": {k: v for k, v in fold_ok.items() if k != "before_turn_id"}},
+        binding_resumed=True,
+    )
+    assert len(rpc_calls) == calls_before
+    assert updated_missing["semantic_unit_fold"]["operator"] == "KeepRaw"
+    assert updated_missing["semantic_unit_fold"]["fallback_reason"] == "missing_revert_anchor"

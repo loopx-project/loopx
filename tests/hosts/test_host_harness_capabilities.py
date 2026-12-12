@@ -212,6 +212,7 @@ def test_flagship_hosts_register_exact_shipped_capabilities() -> None:
         "managed_thread_resume",
         "local_file_pointer_read",
         "session_identity_binding",
+        "in_tree_span_fold",
     )
     assert CODEX_APP_SERVER_HOST_CAPABILITIES.hook_events == ()
     assert CODEX_APP_SERVER_HOST_CAPABILITIES.requires_utf8_stdio is True
@@ -249,7 +250,9 @@ def test_flagship_hosts_register_exact_shipped_capabilities() -> None:
 
     assert DSH_HOST_CAPABILITIES.integration_tier == "in_tree_codesigned"
     assert DSH_HOST_CAPABILITIES.supported_capabilities == (
-        "local_file_pointer_read", "session_identity_binding",
+        "local_file_pointer_read",
+        "session_identity_binding",
+        "in_tree_span_fold",
     )
     assert DSH_HOST_CAPABILITIES.hook_events == ()
     assert DSH_HOST_CAPABILITIES.native_goal_primitive is False
@@ -260,8 +263,10 @@ def test_flagship_hosts_register_exact_shipped_capabilities() -> None:
     assert host_supports_capability("codex-app", "native_context_budget") is False
     assert host_supports_capability("codex-app-server", "session_fork") is True
     assert host_supports_capability("codex-app-server", "managed_thread_resume") is True
+    assert host_supports_capability("codex-app-server", "in_tree_span_fold") is True
     assert host_supports_capability("codex-cli", "epoch_reset") is True
     assert host_supports_capability("codex-cli", "fold_and_prefetch") is False
+    assert host_supports_capability("codex-cli", "in_tree_span_fold") is False
     assert host_supports_capability("codex-cli", "quiet_turn") is True
     assert host_supports_capability("codex-cli", "managed_thread_resume") is True
     assert host_supports_capability("codex-cli", "compact_hook") is False
@@ -271,6 +276,9 @@ def test_flagship_hosts_register_exact_shipped_capabilities() -> None:
     assert [
         entry.host_id for entry in list_host_capabilities(capability="fold_and_prefetch")
     ] == ["codex-cli-hooks"]
+    assert [
+        entry.host_id for entry in list_host_capabilities(capability="in_tree_span_fold")
+    ] == ["codex-app-server", "dsh"]
     assert host_supports_capability("dsh", "native_context_budget") is False
     assert host_supports_capability("dsh", "managed_thread_resume") is False
     assert host_supports_capability("agy", "quiet_turn") is False
@@ -1325,12 +1333,15 @@ def test_dsh_output_token_budget_does_not_claim_native_context_budget() -> None:
         "hard_tool_budget_supported": False,
     }
 
+    assert [
+        entry.host_id for entry in list_host_capabilities(capability="in_tree_span_fold")
+    ] == ["codex-app-server", "dsh"]
     assert host_supports_capability("dsh", "native_context_budget") is False
     py_dsh = get_host_capabilities("dsh")
     assert py_dsh is not None
     assert host_supports_capability("dsh", "local_file_pointer_read") is True
     assert host_supports_capability("dsh", "delta_captured_file") is False
-    assert host_supports_capability("dsh", "in_tree_span_fold") is False
+    assert host_supports_capability("dsh", "in_tree_span_fold") is True
     assert (
         HostCapabilitiesRegistry(builtin_modules=BUILTIN_HOST_ADAPTER_MODULES).supports(
             "dsh", "native_context_budget"
