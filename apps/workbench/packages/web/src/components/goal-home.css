@@ -62,9 +62,9 @@
   background: linear-gradient(115deg, var(--surface-2), var(--goal-sky));
 }
 .goal-home-hills {
-  position: absolute; bottom: 0; right: 0; width: min(100%, 480px); height: var(--hill-height); overflow: hidden;
+  position: absolute; bottom: 0; right: 0; max-width: 100%; height: var(--hill-height); overflow: hidden;
   z-index: -1; color: var(--goal-color); pointer-events: none;
-  mask-image: linear-gradient(to right, transparent 41%, var(--text) 73%);
+  mask-image: linear-gradient(to right, transparent, var(--text) 40%);
 }
 .goal-home-heading { display: flex; align-items: center; flex-wrap: wrap; gap: 0 10px; margin-bottom: 4px; }
 .goal-home-heading .loopx-status-pill { font-size: 12px; white-space: normal; height: auto; min-height: 22px; line-height: 1.35; }
@@ -148,12 +148,13 @@
 .dialog.goal-home-dialog {
   display: flex; flex-direction: column; overflow: hidden; min-width: 0;
   width: min(540px, 100%); max-height: min(88dvh, 760px);
-  padding: 10px clamp(16px, 4vw, 24px) calc(16px + var(--safe-bottom));
+  padding: 10px 0 calc(16px + var(--safe-bottom)); background: var(--surface);
 }
+.goal-home-dialog > * { padding-inline: clamp(16px, 4vw, 24px); }
 .goal-home-dialog .goal-home-row { flex-shrink: 0; }
 .goal-home-dialog-body {
   flex: 1 1 auto; min-height: 0; overflow-y: auto; overscroll-behavior: contain;
-  margin-inline: -5px; padding: 6px 5px; scrollbar-width: thin;
+  padding-block: 6px; scrollbar-width: thin;
 }
 .goal-home-dialog-footer {
   flex-shrink: 0; display: flex; flex-wrap: wrap; gap: 8px;
@@ -185,7 +186,7 @@
   .goal-home-hero { min-height: 210px; padding: 24px 41% 32px 32px; }
   .goal-home-hero h2 { font-size: clamp(28px, 3.6cqi, 38px); -webkit-line-clamp: 2; }
   .goal-home .goal-home-hero p { margin-top: 10px; font-size: 16px; line-height: 1.6; }
-  .goal-home-hills { width: 49%; height: auto; mask-image: linear-gradient(to right, transparent, var(--text) 40%); }
+  .goal-home-hills { width: 49%; height: auto; }
   .goal-home-body { margin: 24px 0; }
   .goal-home-body:has(.goal-home-explore) { grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr); gap: 4cqi; }
   .goal-home-row h2 { font-size: 17px; }
