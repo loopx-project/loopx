@@ -1182,6 +1182,21 @@ def _close_oar_session_quietly(
         pass
 
 
+def _prepare_local_codex_launch(
+    resolved: str, runtime_id: str, deadline: OarTurnDeadline, oar_client: OarSessionClient,
+) -> None:
+    try:
+        _require_codex_oar_binary(resolved, deadline=deadline, oar_client=oar_client)
+    except TimeoutError as exc:
+        raise BuiltInHostError("codex_cli_timeout", failure_kind="executor_timeout") from exc
+    except (OSError, ValueError) as exc:
+        raise BuiltInHostError("codex_cli_oar_probe_failed", failure_kind="transport_lost") from exc
+    if runtime_id == "codex":
+        from ...workflow_skill_install import prepare_codex_workflow_skills
+
+        prepare_codex_workflow_skills(Path(os.environ.get("CODEX_HOME") or "~/.codex"))
+
+
 def _run_codex_via_oar(
     request: Mapping[str, Any],
     *,
@@ -1255,12 +1270,7 @@ def _run_codex_via_oar(
         try:
             with launch_guard():
                 if verify_oar_binary:
-                    try:
-                        _require_codex_oar_binary(resolved, deadline=deadline, oar_client=oar_client)
-                    except TimeoutError as exc:
-                        raise BuiltInHostError("codex_cli_timeout", failure_kind="executor_timeout") from exc
-                    except (OSError, ValueError) as exc:
-                        raise BuiltInHostError("codex_cli_oar_probe_failed", failure_kind="transport_lost") from exc
+                    _prepare_local_codex_launch(resolved, runtime_id, deadline, oar_client)
                 opened = deadline.open(oar_client, open_params, startup_timeout=65.0)
         except OarHostError as exc:
             if exc.failure_kind == "executor_timeout" or exc.code in {
@@ -1530,9 +1540,6 @@ def run_codex_cli_host(
     if epoch_binding_backup is not None and selected_document != epoch_binding_backup.get("document"):
         raise ValueError("native session binding changed before the EpochReset candidate launched")
     profile_home = Path(os.environ.get("CODEX_HOME") or "~/.codex").expanduser().resolve()
-    from ...workflow_skill_install import prepare_codex_workflow_skills
-
-    prepare_codex_workflow_skills(profile_home)
     profile_config = read_codex_user_config(profile_home) if session_scope == "agent" else None
 
     def digest_profile(config: bytes, sandbox: str) -> str:
