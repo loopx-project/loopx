@@ -255,6 +255,10 @@ export function extractNumericMetric(
     if (raw === undefined) {
       throw new Error(`regex extractor '${validated.pattern}' did not match group ${groupIdx}`);
     }
+    // A missing reading is not a measured zero, even though Number("") is 0.
+    if (raw.trim() === "") {
+      throw new Error("regex extractor captured an empty metric");
+    }
     const num = Number(raw);
     if (!Number.isFinite(num)) {
       throw new Error(`regex extractor captured non-finite number '${raw}'`);

@@ -274,6 +274,28 @@ def test_leaf_executor_cli_auto_low_snr_escalates_asymmetric_linear_drift(
     assert abs(receipt["signed_improvement"]) < 1.0
 
 
+@pytest.mark.parametrize("field", ["", "   ", " 0 "])
+def test_regex_metric_distinguishes_absent_latency_from_zero(field: str) -> None:
+    def command(value: str) -> dict[str, object]:
+        return {
+            "argv": [sys.executable, "-c", "import sys; print('latency,' + sys.argv[1] + ',ms')", value],
+            "metricExtractor": {"kind": "regex", "pattern": r"^latency,([^,]*),ms$"},
+        }
+
+    proc = _run_leaf_cli("run-paired-abba", {
+        "strategy": "paired_abba", "higherIsBetter": False, "rounds": 3,
+        "baselineCommand": command("10"), "candidateCommand": command(field),
+    })
+    receipt = json.loads(proc.stdout)
+    if field.strip():
+        assert proc.returncode == 0 and receipt["ok"] is True
+        assert receipt["candidate_value"] == 0 and receipt["verdict"] == "improved"
+    else:
+        assert proc.returncode == 1 and receipt["ok"] is False
+        assert receipt["error_code"] == "leaf_executor_error"
+        assert "candidate_value" not in receipt and "verdict" not in receipt
+
+
 def test_leaf_executor_cli_metric_extractor_counterexample_and_valid_modes() -> None:
     baseline_cmd = [sys.executable, "-c", 'print(\'{"score": 10, "samples": 30}\')']
     regressed_cmd = [sys.executable, "-c", 'print(\'{"score": 9, "samples": 50}\')']
