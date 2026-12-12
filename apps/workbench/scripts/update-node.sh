@@ -133,9 +133,21 @@ fi
 # Its own turns end first, the way restart.sh waits for this hub's.
 busy_seen=''
 while :; do
-  busy="$(curl -sf -m 5 --unix-socket "$socket" http://localhost/api/threads 2>/dev/null \
-    | node -e 'let b="";process.stdin.setEncoding("utf8");process.stdin.on("data",c=>b+=c);process.stdin.on("end",()=>{try{console.log(JSON.parse(b).filter(t=>t.status==="running"||t.loopx?.handoffInProgress===true).length)}catch{console.log("?")}})' \
-    || echo '?')"
+  busy="$(curl -sf -m 5 -w '%{http_code}' --unix-socket "$socket" http://localhost/api/threads 2>/dev/null \
+    | node -e '
+      let body = "";
+      process.stdin.setEncoding("utf8");
+      process.stdin.on("data", chunk => body += chunk);
+      process.stdin.on("end", () => {
+        const code = body.slice(-3);
+        if (code === "401" || code === "403") return console.log("denied");
+        if (code !== "200") return console.log("?");
+        try {
+          const threads = JSON.parse(body.slice(0, -3));
+          console.log(threads.filter(t => t.status === "running" || t.loopx?.handoffInProgress === true).length);
+        } catch { console.log("?"); }
+      });' || echo '?')"
+  [ "$busy" != "denied" ] || fail "the node rejected the idle check; check the service socket and its settings"
   [ "$busy" = "0" ] && break
   [ "$busy" != "$busy_seen" ] && { say "waiting for $busy running thread(s) over there"; busy_seen="$busy"; }
   sleep "$poll"

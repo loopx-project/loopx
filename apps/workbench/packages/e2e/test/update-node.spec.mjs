@@ -90,7 +90,19 @@ fi
 `;
   const curlShim = `#!/usr/bin/env sh
 case "$*" in
-  */api/threads*) printf '[]' ;;
+  */api/threads*)
+    if [ -f "$LOOPX_WORKBENCH_TEST_STATE/reject-check" ]; then
+      rm "$LOOPX_WORKBENCH_TEST_STATE/reject-check"
+      printf '403'
+      exit 22
+    fi
+    if [ -f "$LOOPX_WORKBENCH_TEST_STATE/pending-handoff" ]; then
+      rm "$LOOPX_WORKBENCH_TEST_STATE/pending-handoff"
+      printf '[{"status":"idle","loopx":{"handoffInProgress":true}}]'
+    else
+      printf '[]'
+    fi
+    case "$*" in *http_code*) printf '200' ;; esac ;;
   */api/health*)
     echo check >> "$LOOPX_WORKBENCH_TEST_STATE/health.log"
     [ ! -e "$LOOPX_WORKBENCH_TEST_STATE/unhealthy" ] ;;
@@ -386,4 +398,23 @@ test('a release marker alone cannot serve as a current or healthy process readba
   writeFileSync(join(state, 'unhealthy'), '');
   assert.match(runUpdater(clone).stdout, /^fail /m);
   assert.equal(readFileSync(join(state, 'restart.log'), 'utf8').trim(), 'restart --no-build');
+});
+
+test('a rejected node idle check does not wait forever or change the service', t => {
+  const { clone, home, state, runUpdater, advanceUpstream } = makeFixture(t);
+  advanceUpstream('idle-check-denied');
+  writeFileSync(join(state, 'reject-check'), '');
+  const result = runUpdater(clone);
+  assert.match(result.stdout, /^fail .*idle check/m, result.stdout);
+  assert.equal(existsSync(join(state, 'restart.log')), false);
+  assert.equal(existsSync(join(home, '.config/systemd/user/loopx-workbench.service.d')), false);
+});
+
+test('an idle node with an active handoff is waited on before the switch', t => {
+  const { clone, state, runUpdater, advanceUpstream } = makeFixture(t);
+  advanceUpstream('wait-for-handoff');
+  writeFileSync(join(state, 'pending-handoff'), '');
+  const result = runUpdater(clone);
+  assert.match(result.stdout, /waiting for 1 running thread/);
+  assert.match(result.stdout, /^done:/m);
 });
