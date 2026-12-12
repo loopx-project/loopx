@@ -13,7 +13,7 @@
 import { useEffect, useId, useMemo, useRef, useState, type ReactNode } from 'react';
 import { ApiError, type Api } from '../api';
 import {
-  GOAL_SURFACE_STAGES, describeSurfaceIssue, isGoalSurfaceStage, loopStateOf, measuredSamples, nextGoalSurfaceStage,
+  GOAL_SURFACE_STAGES, describeSurfaceAction, describeSurfaceIssue, isGoalSurfaceStage, loopStateOf, measuredSamples, nextGoalSurfaceStage,
   readGoalSurfaceDocument, stageFromCycleStage, synthesizeLocalGoalSurface, validateA2UISurface, validateGoalSurfaceDataModel,
   type A2UIValidationIssue, type AllowedSurfaceActionId, type GoalSurfaceActionResult, type GoalSurfaceChangedEvent, type GoalSurfaceDocument,
   type GoalSurfaceStage, type StitchLoop,
@@ -134,12 +134,12 @@ function GoalSurfaceRenderer({ api, surfaceEvent, hostId = null, token, goalId, 
   const [stage, setStage] = useState<GoalSurfaceStage | null>(null);
   const [current, setCurrent] = useState<GoalSurfaceStage>('explore');
   const [revision, setRevision] = useState(0);
-  const [snapshot, setSnapshot] = useState<{ refreshKey: number; load: Load } | null>(null);
+  const [snapshot, setSnapshot] = useState<{ refreshKey: number; actionRefreshKey?: number; load: Load } | null>(null);
   const [generation, setGeneration] = useState<GoalSurfaceDocument['generation']>();
   const generating = generation?.status === 'generating';
   const flight = useRef<AbortController | null>(null);
   const lastEvent = useRef(surfaceEvent);
-  const load = snapshot?.refreshKey === refreshKey || generating ? snapshot?.load : null;
+  const load = snapshot?.refreshKey === refreshKey || snapshot?.actionRefreshKey === refreshKey || generating ? snapshot?.load : null;
   const [reading, setReading] = useState(false);
   const [inspector, setInspector] = useState(false);
   const [loopDialog, setLoopDialog] = useState(false);
@@ -263,8 +263,9 @@ function GoalSurfaceRenderer({ api, surfaceEvent, hostId = null, token, goalId, 
   const ready = load?.kind === 'ready' && load.goalId === goalId && load.hostKey === hostKey ? load : null;
   const failedLoad = load?.kind === 'failed' && load.goalId === goalId && load.hostKey === hostKey ? load : null;
   const document = ready?.document ?? null;
-  const liveScopeRef = useRef({ hostKey, goalId, viewed: stage ?? document?.stage ?? current });
-  liveScopeRef.current = { hostKey, goalId, viewed: stage ?? document?.stage ?? current };
+  const liveScope = { hostKey, goalId, refreshKey, viewed: stage ?? document?.stage ?? current };
+  const liveScopeRef = useRef(liveScope);
+  liveScopeRef.current = liveScope;
   const issues = useMemo(() => (document ? [...validateA2UISurface(document.surface), ...validateGoalSurfaceDataModel(document.dataModel, goalId)] : []), [document, goalId]);
   const reload = () => setRevision(value => value + 1);
   const viewed = document?.stage ?? stage ?? current;
@@ -312,6 +313,7 @@ function GoalSurfaceRenderer({ api, surfaceEvent, hostId = null, token, goalId, 
         ...previous, load: { ...previous.load, document: saved.document, exploration: undefined, detailFailed: false, refused: null },
       } : previous);
       setGeneration(saved.document.generation);
+      if (answer.toast) setOutcome({ actionId: 'regenerate_surface', ok: true, message: answer.toast });
     } catch (cause) {
       if (flight.current === controller) setGeneration({ status: 'failed', error: cause instanceof Error ? cause.message : String(cause) });
     } finally {
@@ -319,7 +321,6 @@ function GoalSurfaceRenderer({ api, surfaceEvent, hostId = null, token, goalId, 
     }
   };
 
-  const changed = () => onChanged?.();
   const handleInspectorSaved = (savedStage: GoalSurfaceStage, savedScope: GoalSurfaceInspectorScope) => {
     if (!mountedRef.current) return;
     const live = liveScopeRef.current;
@@ -361,8 +362,15 @@ function GoalSurfaceRenderer({ api, surfaceEvent, hostId = null, token, goalId, 
     const event = lastEvent.current;
     const resetAnnounced = actionId === 'reset_surface' && event !== before && event?.status === 'reset'
       && event.goalId === goalId && (!event.stage || event.stage === viewed);
+    if (followGoal && onChanged) {
+      // GoalDetails bumps its version once for this mutation. A new read replaces the snapshot
+      // (including this exception), and any further external version still hides stale data.
+      if (liveScopeRef.current.refreshKey === refreshKey) {
+        setSnapshot(last => last?.refreshKey === refreshKey ? { ...last, actionRefreshKey: refreshKey + 1 } : last);
+      }
+      onChanged();
+    }
     if (!resetAnnounced) reload();
-    if (followGoal) changed();
   };
 
   const run = (actionId: AllowedSurfaceActionId, payload?: Record<string, unknown>) => {
@@ -432,22 +440,25 @@ function GoalSurfaceRenderer({ api, surfaceEvent, hostId = null, token, goalId, 
           </button>
         </li>)}
       </ol>
-      <div className="gs-bar-tools">
-        <GoalSurfaceLoop api={api} goalId={goalId} goalTitle={goalTitle} loops={ready?.loops ?? []} supported={ready?.loopsSupported ?? false}
-          busy={busy} open={loopDialog} onOpen={setLoopDialog} defaultName={goalTitle} run={run} onChanged={changed} />
-        {document && <span className="gs-source" data-source={document.source}
+      {document && <div className="gs-origin">
+        <span className="gs-source" data-source={document.source}
           title={[document.authoredBy, document.updatedAt && formatDateTime(document.updatedAt)].filter(Boolean).join(' · ')}>
           {document.source === 'synthesized' ? t('a2ui.source.default')
             : document.revision ? t('a2ui.source.agent', document.revision) : t('a2ui.source.stored')}
-        </span>}
-        {document?.overrideStateHash && document.stateHash && document.overrideStateHash !== document.stateHash &&
+        </span>
+        {document.overrideStateHash && document.stateHash && document.overrideStateHash !== document.stateHash &&
           <span className="gs-meta">{t('a2ui.source.stale')}</span>}
+      </div>}
+      <div className="gs-bar-tools">
+        <GoalSurfaceLoop api={api} goalId={goalId} goalTitle={goalTitle} loops={ready?.loops ?? []} supported={ready?.loopsSupported ?? false}
+          busy={busy} open={loopDialog} onOpen={setLoopDialog} defaultName={goalTitle} run={run} onChanged={() => onChanged?.()} />
         {canGenerate && <button type="button" className="gs-tool" data-testid="goal-surface-regenerate"
+          aria-label={t('a2ui.action.regenerate_surface')} title={t('a2ui.action.regenerate_surface')}
           disabled={busy} onClick={() => void generate()}>
-          <IconSparkle size={14} />{t('a2ui.action.regenerate_surface')}
+          <IconSparkle size={14} /><span>{t('a2ui.action.regenerate_surface')}</span>
         </button>}
         {ready?.writable && document?.source === 'agent_override' && <button type="button" className="gs-tool"
-          data-testid="goal-surface-reset" disabled={busy} onClick={reset}>
+          data-testid="goal-surface-reset" title={t('a2ui.action.reset_surface')} disabled={busy} onClick={reset}>
           {t('a2ui.confirm.reset.ok')}
         </button>}
         <button type="button" className="gs-tool" aria-expanded={inspector} aria-controls={panelId} aria-label={t('a2ui.inspector.open')} title={t('a2ui.inspector.open')} disabled={!document}
@@ -460,7 +471,7 @@ function GoalSurfaceRenderer({ api, surfaceEvent, hostId = null, token, goalId, 
       </div>
     </div>
 
-    {generating ? <p className="gs-notice" role="status">{t('a2ui.generation.running')}</p>
+    {generating ? <p className="gs-generating" role="status"><IconSparkle size={14} />{t('a2ui.generation.running')}</p>
       : generation?.status === 'failed' && <p className="gs-outcome" role="alert">
         <IconXCircle size={14} /><span>{generationFailure(generation.error)}</span>
         {canGenerate && <button type="button" className="ghost" disabled={busy} onClick={() => void generate()}>{t('common.retry')}</button>}
@@ -469,7 +480,7 @@ function GoalSurfaceRenderer({ api, surfaceEvent, hostId = null, token, goalId, 
       ? <p className="gs-outcome" role="status">{t('a2ui.action.working')}</p>
       : outcome && <p className="gs-outcome" data-ok={outcome.ok || undefined} role={outcome.ok ? 'status' : 'alert'}>
         {outcome.ok ? <IconCheckCircle size={14} /> : <IconXCircle size={14} />}
-        <span>{outcome.ok ? outcome.message || t('a2ui.action.done') : t('a2ui.action.failed', outcome.message)}</span>
+        <span>{outcome.ok ? describeSurfaceAction(outcome.actionId, outcome.message) : t('a2ui.action.failed', outcome.message)}</span>
         <button type="button" className="gs-outcome-close" aria-label={t('common.close')} onClick={() => setOutcome(null)}><IconClose size={12} /></button>
       </p>}
 

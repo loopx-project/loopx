@@ -14,6 +14,7 @@
  * so the page shows live state instead of waiting for it or inventing it.
  */
 import { formatDateTime, t, type MessageKey } from '../i18n';
+import { en } from '../i18n/locales/en';
 import type { LoopxGoalDetail } from '../loopx/goal-detail';
 import { selectGoalSummary } from '../loopx/goal-summary';
 import { statusWord } from '../loopx/launch';
@@ -1190,6 +1191,37 @@ export function readGoalSurfaceAction(payload: unknown): GoalSurfaceActionResult
   if (stage !== undefined && !isGoalSurfaceStage(stage)) throw new Error('the hub sent an invalid surface action stage');
   if (!optionalText(own(payload, 'toast'))) throw new Error('the hub sent an invalid surface action message');
   return { stage: isGoalSurfaceStage(stage) ? stage : null, message: text(own(payload, 'toast')) };
+}
+
+/** Match only this action's stock daemon receipt. Custom text and unknown results stay verbatim. */
+export function describeSurfaceAction(action: AllowedSurfaceActionId, message: string): string {
+  if (!message) return t('a2ui.action.done');
+  switch (action) {
+    case 'advance_stage': {
+      const stage = GOAL_SURFACE_STAGES.find(name => message === en['a2ui.receipt.advance_stage'](name));
+      return stage ? t('a2ui.receipt.advance_stage', t(`a2ui.stage.${stage}`)) : message;
+    }
+    case 'run_probe': {
+      if (message === en['a2ui.receipt.unavailable']) return t('a2ui.receipt.unavailable');
+      const probe = /^Probe complete: (no value|-?\d+(?:\.\d+)?(?:e[+-]?\d+)?) (.*)$/.exec(message);
+      if (!probe) return message;
+      const value = probe[1] === 'no value' ? t('a2ui.metric.noReading') : probe[1];
+      return t('a2ui.receipt.run_probe', value, probe[2]);
+    }
+    case 'refresh_reflect': {
+      const verdict = /^Reflection: (\w+)$/.exec(message)?.[1];
+      return verdictShape(verdict) ? t('a2ui.receipt.refresh_reflect', t(`a2ui.memory.verdict.${verdict as GoalSurfaceMemoryVerdict}`)) : message;
+    }
+    case 'start_build':
+      if (message === en['a2ui.receipt.buildFailed']) return t('a2ui.receipt.buildFailed');
+      if (message === en['a2ui.receipt.branchReady']) return t('a2ui.receipt.branchReady');
+      break;
+    case 'toggle_checklist':
+      if (message === en['a2ui.receipt.reopened']) return t('a2ui.receipt.reopened');
+      break;
+  }
+  const key = `a2ui.receipt.${action}` as const;
+  return message === en[key] ? t(key) : message;
 }
 
 // ---------------------------------------------------------------------------------------

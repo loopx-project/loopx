@@ -7,7 +7,7 @@ import { Api, ApiError } from '../src/api';
 import type { ReactTestInstance } from 'react-test-renderer';
 import {
   A2UI_CATALOG_ID, A2UI_VERSION, CATALOG_SPEC, GOAL_SURFACE_MODE_KEY, GOAL_SURFACE_STAGES, MAX_SURFACE_COMPONENTS,
-  bind, catalogDescription, catalogRoleLabel, describeSurfaceIssue, historyTailState, measuredSamples, metricReadingState,
+  bind, catalogDescription, catalogRoleLabel, describeSurfaceAction, describeSurfaceIssue, historyTailState, measuredSamples, metricReadingState,
   nextGoalSurfaceStage, parseStitchLoop, parseStitchLoops, readGoalSurfaceAction, readGoalSurfaceChangedEvent, readGoalSurfaceDocument, readGoalSurfaceMode, resolveBinding,
   resolveJsonPointer, stageFromCycleStage, synthesizeLocalGoalSurface, validateA2UISurface, validateGoalSurfaceDataModel, writeGoalSurfaceMode,
   type A2UIComponent, type A2UIIssueCode, type A2UISurfaceSpec, type A2UIValidationIssue, type GoalSurfaceDocument,
@@ -17,6 +17,7 @@ import GoalSurfaceRenderer, { GoalSurfaceCanvas } from '../src/components/GoalSu
 import { GoalSurfaceInspector, type GoalSurfaceInspectorScope } from '../src/components/GoalSurfaceInspector';
 import { SurfaceNode, type SurfaceContext } from '../src/components/GoalSurfaceCatalog';
 import { GoalDetails } from '../src/components/GoalDetails';
+import { IconSparkle } from '../src/components/icons';
 import { DemoApi, DemoError } from '../src/demo/DemoApi';
 import { demoData } from '../src/demo/data';
 import { setLocale, t } from '../src/i18n';
@@ -471,6 +472,30 @@ test('every refusal and every catalog entry has words in every language', () => 
   } finally { setLocale('zh'); }
 });
 
+test('stock receipts retain the result and custom feedback stays verbatim', () => {
+  try {
+    setLocale('zh');
+    assert.equal(describeSurfaceAction('resume_loop', 'Loop resumed'), '巡检已恢复');
+    assert.equal(describeSurfaceAction('toggle_checklist', 'Checklist item reopened'), '已取消勾选');
+    assert.equal(describeSurfaceAction('toggle_checklist', 'Checklist item marked done'), '检查项已勾选');
+    assert.equal(describeSurfaceAction('select_solution', 'Solution direction recorded'), '已记录所选方案');
+    assert.match(describeSurfaceAction('dismiss_cycle', 'Cycle dismissed and saved to RewardMemory'), /已放弃.*保存/);
+    assert.match(describeSurfaceAction('start_build', 'Build failed; no pull request was opened'), /构建失败.*未创建 PR/);
+    assert.match(describeSurfaceAction('start_build', 'Verified local branch ready; PR creation unavailable'), /本地分支.*无法创建 PR/);
+    assert.match(describeSurfaceAction('start_build', 'PR opened; human review and merge required'), /已创建 PR.*人工审核/);
+    assert.match(describeSurfaceAction('run_probe', 'Probe complete: 0 ms'), /巡检完成.*0 ms/);
+    assert.match(describeSurfaceAction('run_probe', 'Probe unavailable; no healthy value was substituted'), /巡检不可用/);
+    assert.match(describeSurfaceAction('refresh_reflect', 'Reflection: improved'), /有效/);
+    assert.equal(describeSurfaceAction('refresh_reflect', 'Reflection: unknown'), 'Reflection: unknown');
+    assert.equal(describeSurfaceAction('run_probe', 'Probe complete: custom note'), 'Probe complete: custom note');
+    assert.equal(describeSurfaceAction('resume_loop', 'Loop paused'), 'Loop paused');
+    setLocale('ja');
+    assert.equal(describeSurfaceAction('pause_loop', 'Loop paused'), 'ループを一時停止しました');
+    setLocale('en');
+    assert.equal(describeSurfaceAction('reset_surface', 'Synthesized surface restored'), 'Synthesized surface restored');
+  } finally { setLocale('zh'); }
+});
+
 test('the surface stylesheet draws from the design tokens and nothing else', () => {
   const css = readFileSync(new URL('../src/components/goal-surface.css', import.meta.url), 'utf8');
   assert.doesNotMatch(css, /#[0-9a-f]{3,8}\b/i, 'no colour literal');
@@ -776,7 +801,8 @@ test('the page draws what the daemon sends, repeats its reason for a refused lay
     await settle();
     assert.deepEqual(calls.filter(call => call.startsWith('POST')), ['POST /api/loopx/goal-surfaces/g/action {"actionId":"reset_surface","payload":{"stage":"explore"}}']);
     assert.equal(renderer.root.findAll(node => node.props.className === 'gs-refused').length, 0);
-    assert.ok(shown().includes('Synthesized surface restored'));
+    assert.match(shown(), /已恢复默认工作面/);
+    assert.doesNotMatch(shown(), /Synthesized surface restored/);
     const posts = () => calls.filter(call => call.startsWith('POST')).slice(1);
 
     // No telemetry: real Goal actions first, native controls still reachable on demand.
@@ -840,7 +866,7 @@ test('the page draws what the daemon sends, repeats its reason for a refused lay
     await act(async () => { buttonSaying(renderer, t('a2ui.confirm.advance.ok')).props.onClick(); });
     await settle();
     assert.deepEqual(posts(), ['POST /api/loopx/goal-surfaces/g/action {"actionId":"advance_stage"}']);
-    assert.ok(shown().includes('Switched to decide'), 'the daemon\'s words for what it did are said');
+    assert.match(shown(), /已切换到「拍板」/);
     assert.equal(stageButton('decide').props['data-current'], true, 'the Goal is followed to its new stage');
     assert.equal(renderer.root.findAll(node => node.props.className === 'gs-refused').length, 0, 'the refusal belonged to the stage left behind');
     assert.equal(surfaceReads().at(-1), 'GET /api/loopx/goal-surfaces/g', 'read back as the Goal stands, not as the page was looking at it');
@@ -1239,6 +1265,7 @@ test('Goal Home stays mounted until a validated layout arrives, with confirmed a
         if (generation === 1) await new Promise<void>(resolve => { answer = resolve; });
         if (generation === 2) return Response.json({ error: 'generation_timeout' }, { status: 504 });
         revision++;
+        return Response.json({ ...envelope(), toast: 'Goal surface generated' });
       } else revision = 0;
     }
     return Response.json(envelope());
@@ -1254,13 +1281,18 @@ test('Goal Home stays mounted until a validated layout arrives, with confirmed a
   await click(tool('regenerate'));
   assert.equal(home(), initial);
   assert.equal(bar().props['data-generating'], 'true');
+  const progress = bar().findByProps({ className: 'gs-generating', role: 'status' });
+  assert.equal(says(progress), t('a2ui.generation.running'));
+  assert.ok(progress.findByType(IconSparkle));
   assert.equal(tool('regenerate').props.disabled, true);
+  assert.equal(tool('regenerate').props['aria-label'], t('a2ui.action.regenerate_surface'));
   await click(tool('regenerate'));
   assert.deepEqual(posts, [['/api/loopx/goal-surfaces/g/generate', { stage: 'explore' }]]);
   await act(async () => answer());
   await settle();
   assert.equal(home(), undefined);
   assert.match(says(renderer.root), /r1/);
+  assert.match(says(renderer.root), /已生成工作面/);
   assert.ok(says(renderer.root).includes(t('a2ui.source.stale')));
   assert.match(renderer.root.findByProps({ className: 'gs-source' }).props.title, /writer/);
   const regenerate = () => byAction(renderer, 'regenerate_surface')[0];
@@ -1335,6 +1367,45 @@ test('external updates only refresh the matching Goal, preserve the view on fail
   context.mock.method(api, 'getGoalSurface', async () => ({ ...stageEnvelope('g', 'explore', valid()), source: 'synthesized' }));
   await update({ status: 'reset', stage: null, revision: 0, source: 'synthesized' });
   assert.match(shown(), /Default Home/);
+});
+
+test('a confirmed pause keeps the same canvas through its own readback only', async context => {
+  const globals = globalThis as Record<string, unknown>;
+  const savedDocument = globals.document;
+  globals.document = { addEventListener() {}, removeEventListener() {}, body: { style: {} } };
+  context.after(async () => { await unmountAll(); globals.document = savedDocument; });
+  const api = new Api('');
+  const layout = spec([{ id: 'root', type: 'ActionBar', actions: [{ actionId: 'pause_loop' }] }]);
+  let pending: Promise<void> | undefined;
+  context.mock.method(api, 'getGoalDetail', async () => detail({ goalId: 'g' }));
+  context.mock.method(api, 'listStitchLoops', async () => []);
+  context.mock.method(api, 'getGoalSurface', async () => {
+    await pending;
+    return { ...stageEnvelope('g', 'explore', layout), generation: { status: 'idle' } };
+  });
+  context.mock.method(api, 'dispatchGoalSurfaceAction', async () => ({ stage: 'explore', message: 'Loop paused' }));
+  const page = (refreshKey: number) => details({ goalId: 'g', goal, directReader: true, surfaceApi: api, threads: [], refreshKey, onBrowseFiles() {} });
+  const renderer = await render(page(0));
+  await act(async () => switchButtons(renderer)[0].props.onClick());
+  await settle();
+  const canvas = renderer.root.findByProps({ className: 'gs-canvas' });
+  const regenerate = renderer.root.findByProps({ 'data-testid': 'goal-surface-regenerate' });
+  await act(async () => byAction(renderer, 'pause_loop')[0].props.onClick());
+  let release!: () => void;
+  pending = new Promise(resolve => { release = resolve; });
+  await act(async () => buttonSaying(renderer, t('a2ui.confirm.pause.ok')).props.onClick());
+  await settle();
+  assert.equal(renderer.root.findByType(GoalSurfaceRenderer).props.refreshKey, 1);
+  assert.equal(renderer.root.findByProps({ className: 'gs' }).props['data-busy'], 'true');
+  assert.equal(renderer.root.findByProps({ className: 'gs-canvas' }), canvas);
+  assert.equal(regenerate.props.disabled, true);
+  assert.match(says(renderer.root), /巡检已暂停/);
+  assert.doesNotMatch(says(renderer.root), /Loop paused|正在读取工作面/);
+  await act(async () => renderer.update(page(1)));
+  assert.equal(renderer.root.findAllByProps({ className: 'gs-canvas' }).length, 0);
+  await act(async () => release());
+  await settle();
+  assert.ok(renderer.root.findByProps({ className: 'gs-canvas' }));
 });
 
 test('layout buttons use the displayed loop and cycle, ask before writes and read back the outcome', async context => {
