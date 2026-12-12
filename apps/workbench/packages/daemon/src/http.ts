@@ -538,6 +538,9 @@ export function createHttpServer(deps: HttpDeps): Server {
     }
 
     // LoopX core (goals, todos, steward, status): forwarded behind this hub's auth and workdir guard.
+    if ((path.startsWith('/api/loopx/agent-handoff/') || path.startsWith('/api/loopx/session-reader/')) && !tokenMatches(bearer, token)) {
+      return sendJson(res, 403, { error: 'Owner access required', code: 'handoff_owner' });
+    }
     const core = corePath(path);
     if (core !== null) {
       const allowedWorkdirs = Array.isArray(manager.allowedWorkdirs) ? manager.allowedWorkdirs : [];

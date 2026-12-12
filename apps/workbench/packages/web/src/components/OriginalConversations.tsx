@@ -33,7 +33,8 @@ import { Popover } from './Popover';
 import { IconChevron, IconCheck } from './icons';
 import { OarSessionStatus } from './OarSessionStatus';
 import { OriginalConversationTask } from './OriginalConversationTask';
-import type { GoalBinding } from '../loopx/launch';
+import { previewAgentHandoff, type AgentHandoff, type GoalBinding, type HandoffCadence } from '../loopx/launch';
+import { cadenceLabel } from './AgentHandoffDialog';
 import { clockLabel } from '../timeline';
 import { ChatMessagePreview, TurnResultMessage } from './ChatMessagePreview';
 import { EntityMarkdown } from './EntityMarkdown';
@@ -101,10 +102,10 @@ type LiveTurnView = {
   error: string | null;
 };
 
-function ContinuationSwitch({ checked, disabled, onChange, launching }: {
-  checked: boolean; disabled: boolean; onChange: () => void; launching?: boolean;
+function ContinuationSwitch({ checked, disabled, onChange, launching, handoff }: {
+  checked: boolean; disabled: boolean; onChange: () => void; launching?: boolean; handoff?: boolean;
 }) {
-  const label = t('loopx.original.autoContinue');
+  const label = t(handoff ? 'loopx.handoff.managedContinue' : 'loopx.original.autoContinue');
   return <label className="original-continue-toggle">
     {label}
     <button type="button" role="switch" className="personal-switch" aria-label={label} aria-checked={checked}
@@ -134,6 +135,33 @@ function initialManagerTurn(turn: ManagerActiveTurn): ManagerTurn {
 
 function formatExternalThreadTime(row: HostTurnThread): string | null {
   return row.lastEventAt && Number.isFinite(Date.parse(row.lastEventAt)) ? formatDateTime(row.lastEventAt) : null;
+}
+
+export function continuationNotice(check: ManagedTurnControlState['continuation'], now = Date.now()) {
+  if (!check) return null;
+  const note = (text: string, retry = false) => ({ text, retry });
+  if (check.state === 'scheduled' && check.nextAt && check.nextAt > now) {
+    return note(t('loopx.handoff.earliest', formatDateTime(new Date(check.nextAt).toISOString())));
+  }
+  const age = check.checkedAt ? now - check.checkedAt : 0;
+  if (check.state === 'workspace_required') return age < 120_000
+    ? note(t('loopx.handoff.preparing')) : note(t('loopx.handoff.workspaceError'), true);
+  if (age > 180_000) return note(t('loopx.handoff.outdated'), true);
+  if (check.state === 'waiting' && check.loginPending) return note(t('loopx.handoff.loginWait'), true);
+  if (check.state === 'admission_failed') return note(t('loopx.handoff.admissionError'), true);
+  if (check.state === 'retained_wait') return note(t(check.taskReadOnly ? 'loopx.handoff.readOnlyWait' : 'loopx.handoff.retainedWait'));
+  if (check.state === 'no_new_work') return note(t('loopx.handoff.noWork'));
+  if (check.state === 'checking' || check.state === 'eligible' || check.state === 'submitted') {
+    return note(t('loopx.handoff.checkContinuation'));
+  }
+  switch (check.action) {
+    case 'unsettled_host_turn_recovery': return note(t('loopx.handoff.unsettled'), true);
+    case 'peer_coordination_blocked': return note(t('loopx.handoff.peerWait'));
+    case 'quota_skip': return note(t('loopx.handoff.quotaWait'));
+    case 'operator_gate_notify': return note(t('loopx.handoff.approvalNeeded'), true);
+  }
+  if (check.state === 'blocked') return note(t('loopx.handoff.admissionError'), true);
+  return note(t('loopx.handoff.waiting'));
 }
 
 type InitialAgentLaunch = {
@@ -185,9 +213,9 @@ async function launchEmployee(
   return result;
 }
 
-function AgentConversations({ goalId, agentId, token, binding, directReader, active = true, externalThreads = [], initialLaunch = null }: { directReader?: boolean; active?: boolean; binding?: GoalBinding | null; goalId: string; agentId: string; token?: string; externalThreads?: HostTurnThread[]; initialLaunch?: InitialAgentLaunch | null }) {
+function AgentConversations({ handoffs, initial, goalId, agentId, token, binding, directReader, active = true, externalThreads = [], initialLaunch = null }: { handoffs?: AgentHandoff[]; initial?: OriginalConversation; directReader?: boolean; active?: boolean; binding?: GoalBinding | null; goalId: string; agentId: string; token?: string; externalThreads?: HostTurnThread[]; initialLaunch?: InitialAgentLaunch | null }) {
   const matchedLaunch = initialLaunch && initialLaunch.agentId === agentId ? initialLaunch : null;
-  const [selected, select] = useState<OriginalConversation | null>(() => matchedLaunch?.session ?? null);
+  const [selected, select] = useState<OriginalConversation | null>(() => initial ?? matchedLaunch?.session ?? null);
   const [view, setView] = useState<View>({ kind: 'loading' });
   const [refreshError, setRefreshError] = useState(false);
   const [showList, setShowList] = useState(false);
@@ -215,6 +243,8 @@ function AgentConversations({ goalId, agentId, token, binding, directReader, act
   const actionControllerRef = useRef<AbortController | null>(null);
   const actionGenRef = useRef(0);
   const controlBusy = Boolean(selected && controlBusyOp && controlBusyOp.sessionId === selected.sessionId);
+  // Older hosts only acknowledge configuration writes. Do not replace their receipt with a stale read.
+  const suspendObservation = controlBusy && !!(control?.canPrepare || control?.continuation);
   const activeControlError = selected && controlError && controlError.sessionId === selected.sessionId
     ? controlError.message
     : null;
@@ -242,6 +272,8 @@ function AgentConversations({ goalId, agentId, token, binding, directReader, act
       && (!selected || binding.goalInstanceId === selected.instance),
   );
   const canManage = Boolean(directReader || isWritableBinding);
+  const handoff = selected && handoffs?.find(h => h.sessionId === selected.sessionId && h.source.goalId === goalId
+    && h.source.agentId === agentId && h.source.goalInstanceId === selected.instance);
 
   // Main directory & idle-history polling effect (pauses automatically while SSE streams an active turn).
   useEffect(() => {
@@ -347,7 +379,7 @@ function AgentConversations({ goalId, agentId, token, binding, directReader, act
       clearTimeout(timer);
       void read();
     };
-    void read();
+    if (!initial || activeRef.current) void read();
     return () => {
       manualRefreshRef.current = null;
       pausePollingRef.current = null;
@@ -438,21 +470,29 @@ function AgentConversations({ goalId, agentId, token, binding, directReader, act
       setControl(null);
       return;
     }
+    if (suspendObservation) return;
     const ctrl = new AbortController();
-    void inspectManagedTurn(selected, token, ctrl.signal)
-      .then(next => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const inspect = async () => {
+      try {
+        const next = await inspectManagedTurn(selected, token, ctrl.signal);
         if (ctrl.signal.aborted) return;
         setControl(next);
         if (next?.continueGoal) {
           setStartContinueError(curr => (curr && curr.sessionId === selected.sessionId ? null : curr));
         }
         if (next && next.replyRoutes.length > 0) preservedRoutesRef.current = next.replyRoutes;
-      })
-      .catch(() => {
-        if (!ctrl.signal.aborted) setControl(null);
-      });
-    return () => ctrl.abort();
-  }, [selected, canManage, active, token, activeTurn?.turnId]);
+        if (next?.continuation && !activeTurn) timer = setTimeout(inspect, 30_000);
+      } catch {
+        if (!ctrl.signal.aborted) {
+          setControl(null);
+          timer = setTimeout(inspect, 30_000);
+        }
+      }
+    };
+    void inspect();
+    return () => { ctrl.abort(); clearTimeout(timer); };
+  }, [selected, canManage, active, token, activeTurn?.turnId, suspendObservation]);
 
   // Discover Core executors lazily ONLY when launching a new managed session from an empty list.
   useEffect(() => {
@@ -558,13 +598,13 @@ function AgentConversations({ goalId, agentId, token, binding, directReader, act
     }
   }
 
-  async function handleToggleContinue() {
+  async function handleToggleContinue(recheck = false) {
     if (!selected || !control || controlBusy) return;
     const sessionId = selected.sessionId;
     const { signal, gen } = nextActionSignal();
     setControlBusyOp({ sessionId, gen });
     setControlError(null);
-    const nextContinue = !control.continueGoal;
+    const nextContinue = recheck || !control.continueGoal;
     const routesToPreserve = control.replyRoutes.length > 0 ? control.replyRoutes : preservedRoutesRef.current;
     try {
       const updated = await configureManagedContinuation(selected, token, signal, {
@@ -577,6 +617,7 @@ function AgentConversations({ goalId, agentId, token, binding, directReader, act
         setStartContinueError(curr => (curr && curr.sessionId === sessionId ? null : curr));
       }
       setControl(prev => ({
+        canPrepare: prev?.canPrepare,
         available: prev?.available ?? updated.available,
         reason: prev?.reason ?? updated.reason,
         continueGoal: updated.continueGoal,
@@ -630,6 +671,7 @@ function AgentConversations({ goalId, agentId, token, binding, directReader, act
     </div>
   ) : null;
 
+  const notice = !activeTurn && control?.continueGoal ? continuationNotice(control.continuation) : null;
   const lastMessageAt = view.kind === 'history' ? view.messages.at(-1)?.createdAt : null;
   return <div className="goal-files-reader">
     {externalThreads.length > 0 && <ul className="goal-files-list" data-external-conversations="true">
@@ -645,7 +687,8 @@ function AgentConversations({ goalId, agentId, token, binding, directReader, act
       })}
     </ul>}
     {selected && <div className="original-selection">
-      <button type="button" className="text-btn" onClick={() => choose(null)}>{t('references.tab.threads')}</button>
+      {initial ? <strong>{agentId}</strong> :
+        <button type="button" className="text-btn" onClick={() => choose(null)}>{t('references.tab.threads')}</button>}
       {selected.createdAt && <span>{t('loopx.original.created')} <time dateTime={selected.createdAt} title={formatDateTime(selected.createdAt)}>{clockLabel(selected.createdAt)}</time></span>}
       {lastMessageAt && Number.isFinite(Date.parse(lastMessageAt)) &&
         <span>{t('loopx.original.lastMessage')} <time dateTime={lastMessageAt} title={formatDateTime(lastMessageAt)}>{clockLabel(lastMessageAt)}</time></span>}
@@ -654,6 +697,7 @@ function AgentConversations({ goalId, agentId, token, binding, directReader, act
     {view.kind === 'history' && selected && canManage && control && (
       <div className="original-managed-bar" data-managed-controls="true">
         <div className="original-managed-actions">
+          {handoff && activeTurn && <span role="status">{t('status.running')}</span>}
           {activeTurn ? (
             <button type="button" className="ghost" disabled={controlBusy} onClick={() => void handleInterrupt()}>
               {t('composer.stop')}
@@ -669,7 +713,7 @@ function AgentConversations({ goalId, agentId, token, binding, directReader, act
               {controlBusy ? t('loopx.original.advancingTurn') : t('loopx.original.advanceTurn')}
             </button>
           )}
-          <ContinuationSwitch checked={control.continueGoal} disabled={controlBusy} onChange={() => void handleToggleContinue()} />
+          <ContinuationSwitch handoff={!!handoff} checked={control.continueGoal} disabled={controlBusy} onChange={() => void handleToggleContinue()} />
           {control.replyRoutes.length > 0 && (
             <span className="original-route-tags" data-managed-routes="true">
               {control.replyRoutes.map(route => (
@@ -678,7 +722,12 @@ function AgentConversations({ goalId, agentId, token, binding, directReader, act
             </span>
           )}
         </div>
-        {!control.available && control.reason && <p className="original-control-reason">{control.reason}</p>}
+        {notice && <div className="original-continuation-note" role="status">
+          <span>{notice.text}</span>
+          {notice.retry && <button type="button" className="ghost" disabled={controlBusy}
+            onClick={() => void handleToggleContinue(true)}>{t('loopx.handoff.recheck')}</button>}
+        </div>}
+        {!activeTurn && !control.available && control.reason && <p className="original-control-reason">{control.reason}</p>}
         {activeStartContinueError && (
           <p role="alert" className="goal-failure" data-managed-start-continue-error="true">{activeStartContinueError}</p>
         )}
@@ -732,20 +781,25 @@ function AgentConversations({ goalId, agentId, token, binding, directReader, act
           {launchError && <p role="alert" className="goal-failure">{launchError}</p>}
         </div>}
       </div>)}
-    {directReader && liveBubble}
-    {view.kind === 'history' && (view.messages.length ? <ol className="original-messages">{(directReader ? newestTurnsFirst(view.messages) : view.messages).map(message =>
+    {directReader && !initial && liveBubble}
+    {view.kind === 'history' && (view.messages.length ? <ol className="original-messages">{(directReader && !initial ? newestTurnsFirst(view.messages) : view.messages).map(message =>
       <li key={message.id} className={message.role === 'user' ? 'row user' : 'row assistant'}>
         {message.role === 'user' ? <div className="bubble">
           {message.origin === 'native_loopx' && <span className="term-chip">LoopX</span>}
-          <ChatMessagePreview text={message.text}>{message.text}</ChatMessagePreview>
+          {handoff?.turnId && message.turnId === handoff.turnId
+            ? <details className="handoff-details"><summary>{t('loopx.attached.details')}{!initial && <> · {handoff.model} · {handoff.effort}</>}</summary>
+                <pre>{message.text}</pre></details>
+            : <ChatMessagePreview text={message.text}>{message.text}</ChatMessagePreview>}
         </div> : message.role === 'error'
           ? <p className="goal-failure"><strong>{t('status.error')}</strong> · {message.text}</p>
+          : handoff?.phase === 'completed' && handoff.turnId && message.turnId === handoff.turnId
+            ? <EntityMarkdown className="markdown original-answer" text={message.text.replace(/\nHANDOFF_READ [0-9a-f]{64}\s*$/, '')} />
           : <TurnResultMessage text={message.text}><EntityMarkdown className="markdown original-answer" text={message.text} /></TurnResultMessage>}
         {message.createdAt && Number.isFinite(Date.parse(message.createdAt)) &&
           <time className="message-time" dateTime={message.createdAt} title={formatDateTime(message.createdAt)}>{clockLabel(message.createdAt)}</time>}
       </li>)}</ol>
       : !liveBubble && <p className="goal-empty">{t('loopx.original.noMessages')}</p>)}
-    {!directReader && liveBubble}
+    {(!directReader || initial) && liveBubble}
     {view.kind === 'history' && selected && <OarSessionStatus key={selected.sessionId} source="core" target={selected} token={token} />}
     {view.kind === 'history' && selected && canManage && <>
       <OriginalConversationComposer
@@ -764,7 +818,44 @@ function AgentConversations({ goalId, agentId, token, binding, directReader, act
   </div>;
 }
 
-export function OriginalConversations({ goalId, agents, token, binding, directReader, active = true, hostTurns, goalStopped = false, onAgentsChanged }: { directReader?: boolean; active?: boolean; binding?: GoalBinding | null; goalId: string; agents?: string[]; token?: string; hostTurns?: HostTurnObservation | null; goalStopped?: boolean; onAgentsChanged?: () => void }) {
+/** A completed handoff opens the exact Core session in its existing thread slot. */
+export function ManagedConversation({ handoff, threadId, token, active, onSource }: {
+  threadId?: string;
+  handoff: AgentHandoff; token: string; active: boolean; onSource: () => void;
+}) {
+  const { goalId, agentId, goalInstanceId } = handoff.source;
+  const [cadence, setCadence] = useState<HandoffCadence | null>(null);
+  useEffect(() => {
+    if (!threadId || !active) return;
+    const controller = new AbortController();
+    let timer: ReturnType<typeof setTimeout>;
+    const refresh = async () => {
+      try {
+        const view = await previewAgentHandoff(token, threadId, controller.signal);
+        if (!controller.signal.aborted) setCadence(view.handoff?.sessionId === handoff.sessionId ? view.cadence : null);
+      } catch { if (!controller.signal.aborted) setCadence(null); }
+      if (!controller.signal.aborted) timer = setTimeout(refresh, 60_000);
+    };
+    void refresh();
+    return () => { controller.abort(); clearTimeout(timer); };
+  }, [token, threadId, active, handoff.sessionId]);
+  if (!handoff.sessionId || handoff.phase !== 'completed') return null;
+  const initial = { goalId, agentId, instance: goalInstanceId, sessionId: handoff.sessionId, updatedAt: null };
+  return <section className="thread attached-history" aria-label={t('loopx.handoff.managed')}>
+    <div className="attached-tools">
+      <span className="managed-route">
+        <span>{handoff.model} · {handoff.effort}</span>
+        {handoff.subscriptionSlot && <span>{t('loopx.handoff.subscription')} {handoff.subscriptionSlot}</span>}
+        {cadence && cadence.minIntervalMinutes > 0 && <span className="agent-handoff-cadence">{cadenceLabel(cadence)}</span>}
+      </span>
+      <button className="ghost" type="button" onClick={onSource}>{t('loopx.attached.source')}</button>
+    </div>
+    <AgentConversations key={handoff.sessionId} initial={initial} handoffs={[handoff]} directReader active={active}
+      goalId={goalId} agentId={agentId} token={token} />
+  </section>;
+}
+
+export function OriginalConversations({ handoffs, goalId, agents, token, binding, directReader, active = true, hostTurns, goalStopped = false, onAgentsChanged }: { handoffs?: AgentHandoff[]; directReader?: boolean; active?: boolean; binding?: GoalBinding | null; goalId: string; agents?: string[]; token?: string; hostTurns?: HostTurnObservation | null; goalStopped?: boolean; onAgentsChanged?: () => void }) {
   const [chosen, choose] = useState<string | null>(null);
   const [localAgents, setLocalAgents] = useState<string[]>([]);
   const [registerOpen, setRegisterOpen] = useState(false);
@@ -1009,6 +1100,6 @@ export function OriginalConversations({ goalId, agents, token, binding, directRe
       )}
     </div>
     {registerPanel}
-    {agent && <AgentConversations directReader={directReader} active={active} key={JSON.stringify([agent, token])} binding={binding} goalId={goalId} agentId={agent} token={token} externalThreads={externalThreads} initialLaunch={initialLaunch} />}
+    {agent && <AgentConversations handoffs={handoffs} directReader={directReader} active={active} key={JSON.stringify([agent, token])} binding={binding} goalId={goalId} agentId={agent} token={token} externalThreads={externalThreads} initialLaunch={initialLaunch} />}
   </>;
 }

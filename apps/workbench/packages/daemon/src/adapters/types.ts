@@ -123,6 +123,10 @@ export interface AgentSession {
   setQueuedInput?(pending: boolean): void;
   /** Submit text and/or validated images to the live turn. Undefined means nothing was sent. */
   steer?(input: TurnInput): Promise<void> | undefined;
+  /** A detached child still owns work, even after its foreground reply ended. */
+  readonly hasParkedChild?: boolean;
+  /** Only the exact, detached schedule wait. Cancellation must be acknowledged by its host. */
+  readonly parkedSchedule?: { cancel: () => Promise<boolean> };
   /** Native controls that can run without queueing behind the current goal. */
   controlGoal?(action: GoalControl): Promise<string>;
   /** The native goal right now, for the goal card. Null when there is none. */

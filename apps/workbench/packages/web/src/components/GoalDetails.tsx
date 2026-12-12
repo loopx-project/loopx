@@ -309,6 +309,10 @@ export function GoalDetails({ cadenceThreadId, onOpenCadenceThread, token, goalI
   compactOverview?: { hideStatus?: boolean; hideObjective?: boolean; hideTodoProgress?: boolean };
 }) {
   const bound = goalConversation(goalId, threads);
+  const handoffs = threads.flatMap(thread => {
+    const h = thread.loopx?.handoff;
+    return h?.source.goalId === goalId && h.sessionId && h.turnId ? [h] : [];
+  });
   const boundRef = useRef(bound);
   boundRef.current = bound;
   const sectionRef = useRef(section);
@@ -466,7 +470,7 @@ export function GoalDetails({ cadenceThreadId, onOpenCadenceThread, token, goalI
       <GoalTasks token={token} goalId={goalId} refreshKey={refreshKey + localRefresh} readOnly={!bound} allowMonitorRunNow={Boolean(token) && goal?.activationState !== 'stopped'} onOpenReport={todoId => { setSelectedReportId(todoId); setReportsFocused(true); selectDirectSection('reports'); setReportOpenNonce(n => n + 1); onSelectReport?.(todoId); }} onChanged={handleMutated} />
     ) },
     { id: 'conversations', label: t('loopx.original.title'), open: section === 'conversations', body: (
-      <OriginalConversations directReader={directReader} binding={bound?.loopx} key={goalId} token={token} goalId={goalId} agents={goal?.registeredAgents} hostTurns={goal?.hostTurns} goalStopped={goalStopped} onAgentsChanged={handleMutated} />
+      <OriginalConversations handoffs={handoffs} directReader={directReader} binding={bound?.loopx} key={goalId} token={token} goalId={goalId} agents={goal?.registeredAgents} hostTurns={goal?.hostTurns} goalStopped={goalStopped} onAgentsChanged={handleMutated} />
     ) },
     { id: 'files', label: t('loopx.tabFiles'), open: section === 'files', body: (
       <GoalFiles token={token} goalId={goalId} threads={threads} onBrowse={onBrowseFiles} onOpenConversations={bound ? onOpenConversation : undefined} />
@@ -604,6 +608,7 @@ export function GoalDetails({ cadenceThreadId, onOpenCadenceThread, token, goalI
       {(conversationsMounted || conversationsActive) && (
         <div hidden={!conversationsActive}>
           <OriginalConversations
+            handoffs={handoffs}
             directReader={directReader}
             active={conversationsActive}
             binding={bound?.loopx}

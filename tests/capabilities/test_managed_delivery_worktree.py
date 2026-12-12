@@ -1,0 +1,180 @@
+"""Managed host integration over real linked Git directories and the original Session."""
+from __future__ import annotations
+
+import json
+from pathlib import Path
+import subprocess
+import sys
+
+import pytest
+
+from loopx.capabilities.native_chat import managed_goal_continuation as continuation
+from loopx.capabilities.native_chat.managed_worktree import observed_worktree
+from loopx.repository_identity import workspace_git_environment
+from tests.test_native_steward_private import finish, steward  # noqa: F401
+from tests.test_native_steward_turn_host import cli, managed_fixture
+
+
+def git(root, *args):
+    return subprocess.run(["git", "-C", str(root), *args], check=True,
+        env=workspace_git_environment(), capture_output=True, text=True).stdout.strip()
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_preparation_rechecks_in_own_checkout_and_resumes_original_host(steward, tmp_path, monkeypatch, provider):
+    store, runtime, *_ = steward
+    runtime.codex_home = tmp_path / "profile"
+    runtime.codex_home.mkdir()
+    service, session, _, todo, original, capture = managed_fixture(steward, tmp_path, monkeypatch, provider)
+    sid = session["session_id"]
+    row = store.load_session(sid)
+    agent, repo = row["managed_agent_id"], original.parent
+    assert Path(row["codex_home"]).is_relative_to(tmp_path)
+    git(repo, "init", "-b", "main")
+    git(repo, "add", original.name)
+    git(repo, "-c", "user.name=Fixture", "-c", "user.email=test@example.invalid",
+        "-c", "commit.gpgSign=false", "commit", "-m", "fixture")
+    git(repo, "remote", "add", "origin", "https://example.invalid/team/project.git")
+    git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+    original.write_text("local edit")
+    registry = json.loads(runtime.registry_path.read_text())
+    goal = next(g for g in registry["goals"] if g["id"] == row["goal_id"])
+    goal["coordination"]["registered_agents"].append("peer")
+    runtime.registry_path.write_text(json.dumps(registry))
+    command = [sys.executable, "-c", "from pathlib import Path; assert Path('managed-source.txt').read_text() == 'ready'"]
+    todo = cli(runtime, "todo", "add", "--goal-id", row["goal_id"], "--role", "agent", "--claimed-by", agent,
+        "--priority", "P0", "--task-class", "advancement_task", "--text", "Ship a tested independent change.",
+        "--action-kind", "implement", "--task-domain", "code", "--task-repository", "git:example.invalid/team/project",
+        "--validation-command-json", json.dumps(command), "--execute")["todo_id"]
+    paths = []
+    native = continuation.native_command
+
+    def admission(*args, **kwargs):
+        paths.append(kwargs["guard_workspace"])
+        return native(*args, **kwargs)
+
+    monkeypatch.setattr(continuation, "native_command", admission)
+    monkeypatch.chdir(tmp_path)
+    before = capture.read_bytes()
+    result = service.prepare_continuation(sid, agent_id=agent)
+    assert result["continuation"]["independent_worktree"] is True
+    current = store.load_session(sid)
+    checkout = observed_worktree(store, current)
+    assert paths == [repo, checkout]
+    assert checkout != repo and checkout.is_relative_to(runtime.codex_home / "worktrees")
+    assert (checkout / original.name).read_text() == "ready"
+    assert current["managed_workspace_path"] == str(repo)
+    assert current["upstream_thread_id"] == row["upstream_thread_id"]
+    assert not current.get("continue_goal") and current.get("active_turn_id") is None
+    assert "managed_worktree" not in store.public_session(current)
+    assert "managed_worktree_registration" not in store.public_session(current)
+    with pytest.raises(ValueError, match="worktree"):
+        observed_worktree(store, {**current, "managed_worktree_registration": None})
+    assert str(checkout) not in json.dumps(result) and before == capture.read_bytes()
+    service.prepare_continuation(sid, agent_id=agent)
+    assert paths == [repo, checkout, checkout]
+    assert git(repo, "worktree", "list", "--porcelain").count("worktree ") == 2
+    service.configure_continuation(sid, agent_id=agent, continue_goal=True)
+    # A valid linked checkout at the same path is not this Session's checkout.
+    branch = git(checkout, "symbolic-ref", "--short", "HEAD")
+    moved = checkout.with_name("original")
+    git(repo, "worktree", "move", str(checkout), str(moved))
+    git(repo, "worktree", "add", "-b", "other", str(checkout), "HEAD")
+    for ref in ("other", branch):
+        if ref == branch:
+            # Even the expected branch can be attached to a different registration.
+            git(moved, "switch", "--detach")
+            git(checkout, "switch", branch)
+        with pytest.raises(ValueError, match="worktree"):
+            service.prepare_continuation(sid, agent_id=agent)
+        with pytest.raises(ValueError, match="worktree"):
+            service.submit(sid, agent_id=agent, operation_id="substitution", todo_id=todo, _automatic=True)
+        assert git(checkout, "symbolic-ref", "--short", "HEAD") == ref
+        assert store.load_session(sid).get("active_turn_id") is None
+        assert before == capture.read_bytes()
+    git(repo, "worktree", "move", str(checkout), str(checkout.with_name("replacement")))
+    git(repo, "worktree", "move", str(moved), str(checkout))
+    with pytest.raises(ValueError, match="worktree"):
+        observed_worktree(store, current)
+    git(checkout.with_name("replacement"), "switch", "other")
+    git(checkout, "switch", branch)
+    git(checkout, "-c", "user.name=Fixture", "-c", "user.email=test@example.invalid",
+        "-c", "commit.gpgSign=false", "commit", "--allow-empty", "-m", "progress")
+    assert observed_worktree(store, store.load_session(sid)) == checkout
+    accepted, created = service.submit(sid, agent_id=agent, operation_id="verify-directory", todo_id=todo, _automatic=True)
+    assert created
+    finished = finish(runtime, accepted)
+    assert finished["status"] == "completed"
+    assert finished["response"]["native_loopx"]["ok"] is True, finished["response"]["native_loopx"].get("reason")
+    assert original.read_text() == "local edit"
+    calls = [json.loads(line) for line in capture.read_bytes()[len(before):].splitlines()]
+    assert any(r.get("method") == "thread/resume" and r["params"]["cwd"] == str(checkout)
+               and r["params"]["threadId"] == row["upstream_thread_id"] for r in calls)
+    # A Workbench refresh first reads the directory by registered Goal, even for
+    # an agent whose delivery work now runs in its own linked checkout.
+    import http.client
+    import threading
+    from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
+
+    with ChatHTTPServer(("127.0.0.1", 0), ChatRequestHandler) as server:
+        server.runtime_controller, server.chat_store, server.verbose = runtime, store, False
+        server.registry_path, server.selected_goal_id = runtime.registry_path, row["goal_id"]
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        conn = http.client.HTTPConnection(*server.server_address, timeout=20)
+        try:
+            for owner in (agent, "peer"):
+                conn.request("GET", f"/api/chat/sessions?goal_id={row['goal_id']}&managed_agent_id={owner}")
+                reply = conn.getresponse()
+                assert reply.status == 200
+                sessions = json.loads(reply.read())["sessions"]
+                assert any(s["session_id"] == sid for s in sessions) == (owner == agent)
+            # Moving or substituting the checkout must never silently resume in the primary tree.
+            checkout.rename(checkout.with_name("moved"))
+            checkout.symlink_to(repo, target_is_directory=True)
+            with pytest.raises(ValueError, match="worktree"):
+                service.admit(service._request(sid, agent, "preview"))
+            conn.request("GET", f"/api/chat/sessions?goal_id={row['goal_id']}&managed_agent_id={agent}")
+            assert any(s["session_id"] == sid for s in json.loads(conn.getresponse().read())["sessions"])
+        finally:
+            conn.close()
+            server.shutdown()
+
+
+def test_minimum_interval_defers_even_authorized_repair(monkeypatch):
+    from types import SimpleNamespace
+    controller = SimpleNamespace(_managed_continuation_checks={})
+    actor = {"session_id": "session", "agent_id": "peer", "goal_id": "demo", "workspace_path": "/repo"}
+    guard = {"should_run": True, "effective_action": "agent_workspace_repair", "workspace_repair_allowed": True,
+             "automation_cadence_readback": {"min_interval_minutes": 720,
+                 "eligibility": {"eligible_now": False, "next_eligible_at_ms": 4070908800000}}}
+    monkeypatch.setattr(continuation, "native_command", lambda *a, **k: guard)
+    assert continuation.check_continuation(SimpleNamespace(controller=controller), actor, ()) == (actor, guard)
+    status = continuation.continuation_status(controller, actor)
+    assert status["state"] == "scheduled" and status["next_eligible_at_ms"] == 4070908800000
+    assert not status["independent_worktree"]
+
+def test_wait_receipt_is_distinct_from_an_empty_queue_and_never_requests_replay(monkeypatch):
+    from unittest.mock import Mock
+
+    service, monitor = Mock(), Mock()
+    service.controller._managed_continuation_checks = {}
+    service.controller.registry_path = None
+    service.store.load_session.return_value = {"continue_goal": True}
+    actor = {"schema_version": "loopx_managed_session_actor_v0", "agent_id": "worker",
+             "goal_id": "example", "session_id": "original"}
+    task = {"todo_id": "todo_a", "claimed_by": "worker", "task_class": "advancement_task", "status": "open"}
+    monitor.todos.return_value = [task, {**task, "todo_id": "todo_b"}]
+    guard = {"should_run": True, "effective_action": "normal_run", "selected_todo": task,
+             "action_portfolio": {"selection_policy": {"requires_explicit_turn_binding": True}}}
+    monkeypatch.setattr(continuation, "_should_run_guard", lambda *_a, **_kw: guard)
+    prior = {"status": "stopped", "result_kind": "wait", "effects": {"state_written": False},
+             "receipt": {"lineage": {"goal_id": "example", "agent_id": "worker", "todo_id": "todo_b"}}}
+    service.store.turn_for_client.side_effect = lambda _, token: (
+        {"status": "completed", "response": {"native_loopx": prior}}
+        if token.startswith("managed.advancement.choice.") and not token.endswith(".progress.1") else None)
+    assert continuation.advance_idle_session(service, monitor, actor) is None
+    assert continuation.continuation_status(service.controller, actor)["state"] == "retained_wait"
+    prior["receipt"]["lineage"]["agent_id"] = "other"
+    assert continuation.advance_idle_session(service, monitor, actor) is None
+    assert continuation.continuation_status(service.controller, actor)["state"] != "retained_wait"
+    service.submit.assert_not_called()

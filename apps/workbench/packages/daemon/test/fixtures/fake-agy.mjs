@@ -416,7 +416,7 @@ createInterface({ input: process.stdin }).on('line', async line => {
               if (toResolve !== null) reply(toResolve, { stopReason: 'end_turn', usage: { inputTokens: 160, outputTokens: 20, totalTokens: 180 } });
             }, 260);
           }, 40);
-        }, 280);
+        }, Number(process.env.FAKE_AGY_SCHEDULE_WAIT_MS || 280));
         break;
       }
       if (text === 'steer-while-scheduled') {
