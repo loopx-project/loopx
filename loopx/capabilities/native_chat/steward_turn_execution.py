@@ -312,7 +312,11 @@ def execute_steward_turn(
     def report_lease_proof() -> dict[str, object]:
         return host._task_lease_proof(request, report_lease)
 
-    def current(observed: dict[str, object] | None = None) -> None:
+    def current(
+        observed: dict[str, object] | None = None,
+        *,
+        allow_settled_self_release: bool = False,
+    ) -> None:
         fresh = host.store.load_turn(session_id, turn_id)
         host._admit(request, turn=fresh, observed=observed, selection_recovery=selection_recovery)
         if getattr(adapter, "upstream_thread_id", None) != original_thread:
@@ -320,7 +324,11 @@ def execute_steward_turn(
         if report_lease:
             report_lease_proof()
         if managed_lease and managed_lease_request is not None:
-            host._task_lease_proof(managed_lease_request, managed_lease)
+            host._task_lease_proof(
+                managed_lease_request,
+                managed_lease,
+                allow_settled_self_release=allow_settled_self_release,
+            )
 
     def session_binding(envelope: Mapping[str, object]) -> dict[str, object]:
         current(None)
@@ -637,7 +645,7 @@ def execute_steward_turn(
                     response = as_mapping(typed_adapter.start_turn(prompt, invocation_sink, **usage_callback))
         finally:
             guard_owner._launch_guard = previous_guard
-        current(None)
+        current(None, allow_settled_self_release=not report_work)
         if (observation_only or write_authorized_undeclared) and managed_turn:
             managed_turn.recheck_observation(dict(request))
         built = _finalize_candidate_and_build_result(

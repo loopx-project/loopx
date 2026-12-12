@@ -307,6 +307,8 @@ class StewardTurnHostProtocol(Protocol):
         self,
         request: Mapping[str, object],
         lease: Mapping[str, object] | None,
+        *,
+        allow_settled_self_release: bool = False,
     ) -> dict[str, object]: ...
 
     def _task_execution_lease(
