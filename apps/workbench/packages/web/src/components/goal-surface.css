@@ -60,6 +60,7 @@
   border: 0; border-radius: var(--radius-pill); background: transparent; color: var(--gs-ink-2);
   font: inherit; font-size: 13px; cursor: pointer;
 }
+.gs-tool:disabled { opacity: 0.55; cursor: default; }
 .gs-tool:hover:not(:disabled), .gs-tool[aria-expanded='true'] { background: var(--hover); color: var(--gs-ink); }
 .gs-source {
   padding: 3px 8px; border: 1px solid var(--gs-line); border-radius: var(--radius-pill);
@@ -423,12 +424,19 @@ pre.gs-json { min-height: 0; max-height: none; border: 0; padding: 4px 0 8px 24p
 @container gs (max-width: 560px) {
   .gs-grid, .gs-visual { grid-template-columns: minmax(0, 1fr); }
 }
+@container gs (max-width: 960px) {
+  .gs-tool[aria-controls] span { display: none; }
+}
 @container gs (max-width: 440px) {
   .gs-stage-no { display: none; }
   .gs-stage { padding-inline: 10px; }
-  .gs-bar-tools { width: 100%; margin-inline-start: 0; }
-  .gs-loop { flex: 1 1 auto; max-width: none; }
-  .gs-loop-state, .gs-tool span, .gs-source { display: none; }
+  .gs-bar { gap: 6px 4px; }
+  .gs-bar-tools { display: contents; }
+  .gs-source { order: -1; margin-inline-start: auto; }
+  .gs-stages { order: -1; }
+  .gs-tool { padding-inline: 6px; }
+  .gs-loop { flex: 1 1 86px; min-width: 0; max-width: none; }
+  .gs-loop-state { display: none; }
   .gs-tab { padding: 0 8px; }
   .gs-tab svg { display: none; }
   .gs-card { padding: 12px; }
@@ -443,4 +451,5 @@ pre.gs-json { min-height: 0; max-height: none; border: 0; padding: 4px 0 8px 24p
 .goal-details > .goal-surface-switch:hover { background: var(--hover); color: var(--text); }
 .goal-details > .goal-surface-switch[aria-pressed='true'] { background: var(--hover); border-color: var(--border-strong); color: var(--text); font-weight: 600; }
 .managed-goal-sections > .goal-surface-switch { border-radius: 6px; }
+.managed-goal-sections > .goal-surface-switch[data-has-override]::after { content: ""; width: 6px; height: 6px; border-radius: 50%; background: var(--chart-1); }
 .managed-goal-sections > .goal-surface-switch[aria-pressed='true'] { background: var(--hover); color: var(--text); font-weight: 600; }

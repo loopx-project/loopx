@@ -121,6 +121,7 @@ import { StewardPage } from './components/StewardPage';
 import { StewardBoard } from './components/StewardBoard';
 import { StewardSignalReview } from './components/StewardSignalReview';
 import { StewardOverview } from './components/StewardOverview';
+import { readGoalSurfaceChangedEvent, type GoalSurfaceChangedEvent } from './a2ui/goal-surface';
 import { buildStewardBoardModel, useStewardSurface, type StewardBoardLaneId } from './loopx/steward-board';
 import { useLoopxStatus } from './loopx/use-status';
 import { setLoopxHostId } from './loopx/host-url';
@@ -1570,6 +1571,9 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
     rememberDraft(hostId, { agent: draftAgent, cwd: draftScratch ? '' : draftCwd, scratch: draftScratch && scratchAvailable });
   }, [keepThreads, hostId, selected, draftAgent, draftCwd, draftScratch, scratchAvailable]);
 
+  const [surfaceChanges, setSurfaceChanges] = useState<{ api: Api; events: Map<string, GoalSurfaceChangedEvent> }>();
+  const surfaceEvents = surfaceChanges?.api === api ? surfaceChanges.events : undefined;
+
   // Thread-list changes, pushed by the daemon. Refresh is debounced.
   useEffect(() => {
     if (!api) return;
@@ -1605,6 +1609,13 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
           await api.stream<StoredEvent>(
             '/api/stream',
             (ev) => {
+              if (ev.type === 'goal_surface.changed') {
+                const change = readGoalSurfaceChangedEvent(ev.data);
+                if (change && !ctrl.signal.aborted) setSurfaceChanges(prev => ({
+                  api, events: new Map(prev?.api === api ? prev.events : undefined).set(change.goalId, change),
+                }));
+                return;
+              }
               if (ev.type === 'extensions.changed') void reloadExtensions();
               else if (ev.type === 'quota.updated') {
                 const { agent, quota } = ev.data as { agent: string; quota: PlanQuota };
@@ -1622,6 +1633,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
             ctrl.signal,
             undefined,
             () => {
+              if (attempt > 0) setSurfaceChanges(undefined);
               threadFeed.stream(true);
               // Catch a receipt that changed between the initial Todo read and subscribing.
               scheduleTodoRead();
@@ -4762,7 +4774,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
                     attention={loopxStatus?.attention.find(item => item.goalId === readerGoalId)}
                     section={goalRequest?.section ?? null}
                     directReader onChanged={goalsChanged}
-                    surfaceApi={api} hostId={hostId}
+                    surfaceApi={api} hostId={hostId} surfaceEvent={surfaceEvents?.get(readerGoalId)}
                     onSectionChange={view === 'goals' ? (nextSection) => {
                       setGoalRequest(prev => syncGoalReaderSection(prev, readerGoalId, nextSection));
                     } : undefined}
@@ -5368,6 +5380,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
             key={`${hostId ?? ''}:${activeGoalPanel.threadId ?? 'steward'}:${activeGoalPanel.goalId}`}
             token={token}
             surfaceApi={api}
+            surfaceEvent={surfaceEvents?.get(activeGoalPanel.goalId)}
             hostId={hostId}
             machineAvailable={hostUp && (!hostId || hostsLoaded)}
             goalId={activeGoalPanel.goalId}

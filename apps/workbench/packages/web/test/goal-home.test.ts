@@ -367,6 +367,13 @@ test('Overview retries reads, reveals the full revision only on demand and keeps
     await click(button(t('loopx.home.more', 1, 2)));
     await click(button(t('loopx.home.more', 2, 2)));
     assert.deepEqual(titles(), first);
+    await click(ideas()[2]);
+    await click(button(t('loopx.home.nextIdea')));
+    const fourth = root().findByProps({ role: 'dialog' }).findByType('h3').children[0];
+    await click(button(t('common.close')));
+    assert.equal(titles()[0], fourth);
+    assert.ok(button(t('loopx.home.more', 2, 2)));
+    await click(button(t('loopx.home.resetBatch')));
     await click(ideas()[0]);
     assert.equal(next(), initial);
     await click(button(t('loopx.home.nextIdea')));
@@ -386,7 +393,9 @@ test('Overview retries reads, reveals the full revision only on demand and keeps
     await click(button(t('loopx.home.draft')));
     assert.ok(root().findByType('textarea').props.value.includes(first[0]), 'done alone does not establish an available report');
     await click(button(t('common.close')));
-    await click(button(t('loopx.home.files')));
+    const files = root().findByProps({ className: 'goal-home-step' }).findByType('button');
+    assert.ok(files.children.includes(t('loopx.home.files')));
+    await click(files);
     assert.equal(root().findByProps({ 'data-testid': 'managed-goal-tab-files' }).props['aria-current'], 'page');
     await click(root().findByProps({ 'data-testid': 'managed-goal-tab-overview' }));
     assert.equal(next(), first[0]);
@@ -573,6 +582,11 @@ test('Explore binds observations without enabling solution writes and retires a 
     const trial = root.findByType('textarea').props.value;
     for (const text of ['Sidebar', 'Try Inline', 'Try Sidebar', finding.detail, 'Errors 0', t('a2ui.metric.stale')]) assert.ok(trial.includes(text));
     await click(root.findByProps({ 'aria-label': t('common.close') }));
+    const unchanged = '0% -> 0% (0%)';
+    await refresh({ dataModel: { ...data, metric: { ...data.metric, delta: unchanged } } });
+    assert.ok(!reading().findAll(node => node.children.includes(unchanged)).length);
+    await click(root.findByProps({ className: 'gs-section-toggle' }));
+    assert.equal(root.findByProps({ className: 'gs goal-home-basis' }).findAllByProps({ className: 'gs-metric-delta' }).length, 0);
     const fresh = { ...data, metric: { ...data.metric, freshness: 'fresh', history: [2, 0, 0], delta: '-2%' } };
     await refresh({ dataModel: fresh });
     assert.ok(next().includes(finding.title), 'a change to the metric alone retires the pick');

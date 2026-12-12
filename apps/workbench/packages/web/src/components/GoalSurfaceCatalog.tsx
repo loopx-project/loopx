@@ -32,6 +32,7 @@ export interface SurfaceContext {
   trialId?: string;
   /** False when the hub takes no surface actions: nothing is then drawn as a control. */
   writable: boolean;
+  canGenerate?: boolean;
   /** An action is running: every control waits for it. */
   busy: boolean;
   /** The action that is running, so its own button can say so. */
@@ -89,6 +90,7 @@ const ACTION_LABELS: Record<AllowedSurfaceActionId, MessageKey> = {
   pause_loop: 'a2ui.action.pause_loop',
   resume_loop: 'a2ui.action.resume_loop',
   reset_surface: 'a2ui.action.reset_surface',
+  regenerate_surface: 'a2ui.action.regenerate_surface',
 };
 
 /** The width of an element as laid out, so a chart can be drawn in real pixels. Zero before the first measure. */
@@ -572,6 +574,7 @@ function ActionBar({ component, resolve, ctx }: NodeProps<A2UIActionBar>) {
   return <div className="gs-actionbar">
     {hint && <p className="gs-actions-hint">{hint}</p>}
     <div className="gs-actions-row">{(component.actions ?? []).map((action, index) => {
+      if (action.actionId === 'regenerate_surface' && ctx.canGenerate === false) return null;
       const label = text(resolve(action.label)) ?? t(ACTION_LABELS[action.actionId]);
       const working = ctx.busyAction === action.actionId;
       // `positive` is the daemon's word for the filled button.

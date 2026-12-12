@@ -1,5 +1,6 @@
 import { useEffect, useId, useMemo, useRef, useState, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
+import { metricChange } from '../a2ui/goal-surface';
 import { copyText } from '../clipboard';
 import { formatNumber, t } from '../i18n';
 import type { AcceptanceTreeView } from '../loopx/acceptance';
@@ -80,14 +81,15 @@ export function ExplorationDraft({ direction, objective, initialEdit, onClose }:
   const [edit, setEdit] = useState(initialEdit);
   const original = draftQuestion(direction);
   const text = edit ?? original;
-  const [copied, setCopied] = useState<boolean>();
+  const [copy, setCopy] = useState<{ text: string; ok: boolean }>();
+  const copied = copy?.text === text ? copy.ok : undefined;
   const update = (value: string) => {
     setEdit(value === original ? undefined : value);
-    setCopied(undefined);
+    setCopy(undefined);
   };
   return <HomeDialog title={t('loopx.home.draft')} theme={direction} onClose={() => onClose(edit)} footer={<>
     {copied === false && <p role="alert">{t('view.copyFailed')}</p>}
-    <button type="button" className="goal-home-primary" disabled={!text.trim()} onClick={async () => setCopied(await copyText(text))}>
+    <button type="button" className="goal-home-primary" disabled={!text.trim()} onClick={async () => setCopy({ text, ok: await copyText(text) })}>
       {copied ? t('common.copied') : t('common.copy')}
     </button>
     {edit !== undefined && <button type="button" className="ghost" onClick={() => update(original)}>{t('loopx.home.resetDraft')}</button>}
@@ -175,11 +177,17 @@ export function GoalHome({ token, goalId, detail, goal, tree, observations, prev
   const ideas = directions.filter(row => row !== current);
   const pages = Math.ceil(ideas.length / 3);
   const page = batch < pages ? batch : 0;
+  if (page !== batch) setBatch(page);
   const visible = ideas.slice(page * 3, page * 3 + 3);
   const landmark = failed ? 'unavailable' : scene ?? 'start';
   const theme: Theme = { scene: landmark, failed: tree?.gates.some(gate => gate.verdict === 'failed') || undefined };
   const pair = preview && (ideas.find(row => row.trials?.includes(preview)) ?? preview);
   const previewIndex = pair ? ideas.indexOf(pair) : -1;
+  const browseIdea = (offset: number) => {
+    const index = (previewIndex + ideas.length + offset) % ideas.length;
+    setBatch(Math.floor(index / 3));
+    setDialog(ideas[index].id);
+  };
   const choose = (direction?: Direction) => {
     focusNext.current = true;
     onChoose(direction?.id);
@@ -201,8 +209,8 @@ export function GoalHome({ token, goalId, detail, goal, tree, observations, prev
     bodyKey={pair?.id}
     title={dialog === 'source' ? t('loopx.home.current') : dialog === 'adjust' ? t('loopx.home.adjust') : t('loopx.home.preview')}
     tools={previewIndex >= 0 && ideas.length > 1 && <div className="goal-home-cycle">
-      <button type="button" aria-label={t('loopx.home.previousIdea')} onClick={() => setDialog(ideas[(previewIndex + ideas.length - 1) % ideas.length].id)}><IconArrowLeft /></button>
-      <button type="button" aria-label={t('loopx.home.nextIdea')} onClick={() => setDialog(ideas[(previewIndex + 1) % ideas.length].id)}><IconArrowRight /></button>
+      <button type="button" aria-label={t('loopx.home.previousIdea')} onClick={() => browseIdea(-1)}><IconArrowLeft /></button>
+      <button type="button" aria-label={t('loopx.home.nextIdea')} onClick={() => browseIdea(1)}><IconArrowRight /></button>
     </div>}
     onClose={() => setDialog(null)}
     footer={preview && <>
@@ -227,6 +235,7 @@ export function GoalHome({ token, goalId, detail, goal, tree, observations, prev
       </>}
   </HomeDialog>;
 
+  const delta = reading && metricChange(reading);
   const past = history && previous?.goal.id === goalId ? previous : undefined;
   const StepIcon = current?.task?.role === 'user' || tree?.pendingOwnerGate ? IconHand
     : current?.task ? IconList : current?.basis?.evidence?.length ? IconSearch : IconArrowRight;
@@ -269,13 +278,14 @@ export function GoalHome({ token, goalId, detail, goal, tree, observations, prev
                 <strong>{metricNumber(reading.current)} {reading.unit}</strong>
                 <Sparkline points={reading.history} />
                 {reading.target != null && <span>{t('a2ui.metric.target', [metricNumber(reading.target), reading.unit].filter(Boolean).join(' '))}</span>}
-                {reading.delta && <span>{reading.delta}</span>}
+                {delta && <span>{delta}</span>}
                 <span>{t(reading.freshness === 'stale' ? 'a2ui.metric.stale' : 'loopx.home.fresh')}</span>
               </> : <>— {t('a2ui.metric.noReading')}</>}
             </div>}
             {current?.trials && trialButtons(current, current, choose)}
-            <button type="button" ref={step} className="goal-home-primary" onClick={() => current ? open(current) : onOpen('tasks')}>
-              {current ? label(current) : t('loopx.home.tasks')}<IconArrowRight />
+            <button type="button" ref={step} className="goal-home-primary" onClick={() => !current ? onOpen('tasks')
+              : current.destination === 'files' ? onOpen('files') : open(current)}>
+              {current?.destination === 'files' ? t('loopx.home.files') : current ? label(current) : t('loopx.home.tasks')}<IconArrowRight />
             </button>
           </div>
           {completed && current?.task?.role === 'agent' && <button type="button" className="goal-home-done"
@@ -285,7 +295,8 @@ export function GoalHome({ token, goalId, detail, goal, tree, observations, prev
           <div className="goal-home-links">
             {current?.basis && <Basis key={current.id} data={current.basis} trialId={current.trialId} />}
             {previous && <button type="button" onClick={() => setHistory(true)}>{t('loopx.home.previous')}</button>}
-            {(current?.destination === 'files' || completed && current?.task?.role === 'agent') &&
+            {current?.destination === 'files' && <button type="button" onClick={() => open(current)}>{label(current)}</button>}
+            {completed && current?.task?.role === 'agent' &&
               <button type="button" className="goal-home-files" onClick={() => onOpen('files')}>{t('loopx.home.files')}</button>}
           </div>
         </>}

@@ -559,7 +559,7 @@ export function UnifiedVerifyTreeExplorer({
 
 /** The write basis and the prepared plan, read together and refreshed while the page is open. */
 function useAcceptance(token: string | undefined, goalId: string) {
-  const [state, setState] = useState<{ readback: Readback | null; plan: PreparedPlan | null; failed: boolean }>({ readback: null, plan: null, failed: false });
+  const [state, setState] = useState<{ readback: Readback | null; plan: PreparedPlan | null; planFailed?: boolean; failed: boolean }>({ readback: null, plan: null, failed: false });
   const [nonce, setNonce] = useState(0);
   useEffect(() => {
     let alive = true, timer: ReturnType<typeof setTimeout>;
@@ -568,9 +568,8 @@ function useAcceptance(token: string | undefined, goalId: string) {
     const once = async () => {
       try {
         const readback = await readAcceptance(token, goalId, controller.signal);
-        // A plan that cannot be read only hides the plan; the contract above it stays true.
-        const plan = await readPreparedPlan(token, goalId, controller.signal).catch(() => null);
-        if (alive) setState({ readback, plan, failed: false });
+        const plan = await readPreparedPlan(token, goalId, controller.signal).catch(() => undefined);
+        if (alive) setState({ readback, plan: plan ?? null, planFailed: plan === undefined, failed: false });
       } catch {
         if (!alive || controller.signal.aborted) return;
         setState(prev => ({ ...prev, failed: true }));
@@ -592,9 +591,9 @@ type Pending = { kind: 'verify' | 'clear-checks' } | { kind: 'adopt' };
 export function GoalAcceptance({ token, goal, readOnly = false, focus }: {
   token: string | undefined; goal: LoopxGoal; readOnly?: boolean; focus?: HomeTarget['acceptance'];
 }) {
-  const { readback, plan, failed, reload } = useAcceptance(token, goal.goalId);
+  const { readback, plan, planFailed, failed, reload } = useAcceptance(token, goal.goalId);
   const observation: Observation | null = goal.acceptance?.goalId === goal.goalId ? goal.acceptance : null;
-  const contract: Contract | null = readback?.contract ?? observation?.contract ?? null;
+  const contract: Contract | null = readback ? readback.contract : observation?.contract ?? null;
   const treeView = resolveAcceptanceTreeView(contract);
   const [pending, setPending] = useState<Pending | null>(null);
   const [busy, setBusy] = useState(false);
@@ -604,6 +603,8 @@ export function GoalAcceptance({ token, goal, readOnly = false, focus }: {
   useEffect(() => { setPending(null); setError(''); setNotice(''); }, [goal.goalId, readOnly]);
   const active = (contract?.lifecycleState ?? 'active') === 'active' && goal.activationState === 'active';
   const writable = !readOnly && readback !== null && !failed && active;
+  // A poll must not transfer an open confirmation to another revision or proposal.
+  useEffect(() => setPending(null), [readback?.providerRevision, plan?.proposalId, writable]);
   const checks = contract?.checks ?? null;
   const outcomeReqs = (contract?.outcomes ?? []).flatMap(o => o.requirements);
   const ownCriteria = checks ? criterionStates(checks).filter(c => !outcomeReqs.some(r => r.id === c.id && r.description === c.description)) : [];
@@ -671,7 +672,7 @@ export function GoalAcceptance({ token, goal, readOnly = false, focus }: {
     const target = region.current?.querySelector<HTMLElement>('[tabindex="-1"]') ?? region.current;
     target?.focus({ preventScroll: true });
     target?.scrollIntoView({ block: 'nearest' });
-  }, [focus]);
+  }, [focus, !!readback]);
   const confirmText = pending?.kind === 'clear-checks' ? t('loopx.accept.clearConfirm') : t('loopx.accept.runConfirm');
   return <section ref={region} tabIndex={focus ? -1 : undefined} className="goal-acceptance" aria-label={t('loopx.accept.title')} aria-busy={busy}>
     <div className="goal-acceptance-head">
@@ -679,7 +680,7 @@ export function GoalAcceptance({ token, goal, readOnly = false, focus }: {
       {checks ? <span className={`goal-accept-chip is-${displayStatus(checks)}`}>{statusWord(displayStatus(checks))}</span> : null}
     </div>
     <p className="goal-acceptance-note">{t('loopx.accept.note')}</p>
-    {failed ? <p className="goal-failure" role="alert">{t('loopx.accept.unavailable')} <button type="button" className="ghost" onClick={reload}>{t('common.retry')}</button></p> : null}
+    {failed || planFailed ? <p className="goal-failure" role="alert">{t(failed ? 'loopx.accept.unavailable' : 'loopx.accept.plan.unavailable')} <button type="button" className="ghost" onClick={reload}>{t('common.retry')}</button></p> : null}
 
     {contract?.acceptanceTree ? (
       <AcceptanceTreeAdaptiveCard
@@ -769,7 +770,7 @@ export function GoalAcceptance({ token, goal, readOnly = false, focus }: {
       title={pending.kind === 'clear-checks' ? t('loopx.accept.clear') : pending.kind === 'adopt' ? t('loopx.accept.plan.adopt') : t('loopx.accept.verify')}
       confirmLabel={pending.kind === 'clear-checks' ? t('loopx.accept.clear') : pending.kind === 'adopt' ? t('loopx.accept.plan.adopt') : t('loopx.accept.verify')}
       danger={pending.kind === 'clear-checks'}
-      confirmDisabled={busy}
+      confirmDisabled={busy || !writable || (pending.kind === 'adopt' && !plan)}
       onConfirm={() => void run(pending.kind)}
       onCancel={() => setPending(null)}
     >

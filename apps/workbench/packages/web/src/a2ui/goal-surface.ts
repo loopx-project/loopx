@@ -45,7 +45,7 @@ export const GOAL_SURFACE_STAGES: readonly GoalSurfaceStage[] = ['explore', 'dec
 /** The only actions a surface can ask for. None of them merges or publishes anything. */
 export const ALLOWED_SURFACE_ACTION_IDS = [
   'advance_stage', 'run_probe', 'select_solution', 'dismiss_cycle', 'start_build',
-  'toggle_checklist', 'refresh_reflect', 'pause_loop', 'resume_loop', 'reset_surface',
+  'toggle_checklist', 'refresh_reflect', 'pause_loop', 'resume_loop', 'reset_surface', 'regenerate_surface',
 ] as const;
 export type AllowedSurfaceActionId = (typeof ALLOWED_SURFACE_ACTION_IDS)[number];
 
@@ -286,12 +286,48 @@ export type GoalSurfaceLoopState = GoalSurfaceLoop & GoalSurfaceCycle;
 /** Who wrote the layout on screen, in the daemon's words: someone who saved it for the Goal, or nobody. */
 export type GoalSurfaceSource = 'agent_override' | 'synthesized';
 
+export interface GoalSurfaceGenerateOptions {
+  stage?: GoalSurfaceStage;
+  instruction?: string;
+  agent?: string;
+  model?: string | null;
+  reactive?: boolean;
+}
+
+interface SurfaceMetadata {
+  revision?: number;
+  authoredBy?: string | null;
+  stateHash?: string;
+  overrideStateHash?: string | null;
+  reactive?: boolean;
+  generation?: {
+    status: 'idle' | 'generating' | 'ready' | 'failed';
+    startedAt?: string;
+    finishedAt?: string;
+    agent?: string;
+    model?: string | null;
+    error?: string;
+  };
+}
+
+export interface GoalSurfaceChangedEvent {
+  goalId: string;
+  stage: GoalSurfaceStage | null;
+  source: GoalSurfaceSource;
+  revision: number;
+  status: 'generating' | 'ready' | 'failed' | 'reset';
+  authoredBy?: string;
+  stateHash?: string;
+  error?: string;
+}
+
 /**
  * What `GET /api/loopx/goal-surfaces/:goalId` answers, and what every write answers back.
  * `validationError` is set when the daemon refused a saved layout and sent one it made instead;
  * `toast` is what the daemon says a write did.
  */
-export interface GoalSurfaceEnvelope {
+export interface GoalSurfaceEnvelope extends SurfaceMetadata {
+  deduped?: boolean;
   ok?: true;
   goalId: string;
   stage: GoalSurfaceStage;
@@ -307,7 +343,7 @@ export interface GoalSurfaceEnvelope {
 }
 
 /** The layout and the data it binds to, as the page renders them. */
-export interface GoalSurfaceDocument {
+export interface GoalSurfaceDocument extends SurfaceMetadata {
   goalId: string;
   stage: GoalSurfaceStage;
   surface: A2UISurfaceSpec;
@@ -584,6 +620,34 @@ const recordShape = (fields: Record<string, Shape>): Shape => value => isRecord(
   && !Object.prototype.hasOwnProperty.call(value, '$bind')
   && Object.entries(fields).every(([key, shape]) => shape(own(value, key)));
 const optionalText = optional(nullable(stringShape));
+const revisionShape: Shape = value => typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
+const generationShape = recordShape({
+  status: oneOf('idle', 'generating', 'ready', 'failed'),
+  startedAt: optional(stringShape), finishedAt: optional(stringShape), agent: optional(stringShape),
+  model: optionalText, error: optional(stringShape),
+});
+const metadataFields = {
+  revision: optional(revisionShape), authoredBy: optionalText, stateHash: optional(stringShape),
+  overrideStateHash: optionalText, reactive: optional(boolShape), generation: optional(generationShape),
+};
+const changeFields = {
+  goalId: idShape, stage: nullable(isGoalSurfaceStage), source: oneOf('agent_override', 'synthesized'),
+  revision: revisionShape, status: oneOf('generating', 'ready', 'failed', 'reset'),
+  authoredBy: optional(stringShape), stateHash: optional(stringShape), error: optional(stringShape),
+};
+const changeShape = recordShape(changeFields);
+
+/** A stream notification invalidates a read. It never supplies the layout or action authority. */
+export function readGoalSurfaceChangedEvent(data: unknown): GoalSurfaceChangedEvent | null {
+  if (!isRecord(data) || !changeShape(data)) return null;
+  const event: Record<string, unknown> = {};
+  for (const key of Object.keys(changeFields)) {
+    const value = own(data, key);
+    if (value !== undefined) event[key] = value;
+  }
+  return event as unknown as GoalSurfaceChangedEvent;
+}
+
 const directionShape = oneOf('higher_is_better', 'lower_is_better');
 const freshnessShape = oneOf('fresh', 'stale', 'unavailable');
 const historyShape = list(nullable(numberShape));
@@ -905,6 +969,12 @@ const deltaText = (before: number, after: number, unit: string): string => {
   return `${before}${unit} -> ${after}${unit} (${delta > 0 ? '+' : ''}${delta}${unit})`;
 };
 
+/** Keep actual zeros, but do not repeat the identical baseline and value in the daemon's delta format. */
+export function metricChange(metric: GoalSurfaceMetric) {
+  const { current, unit, delta } = metric;
+  return current !== null && delta === deltaText(current, current, unit ?? '') ? null : delta;
+}
+
 function currentWatch(cycle: Record<string, unknown> | null, direction: unknown, memory: unknown): GoalSurfaceMetric['watch'] {
   const cycleId = text(cycle?.id);
   const reflection = isRecord(cycle?.reflection) ? cycle.reflection : null;
@@ -1095,13 +1165,19 @@ export function readGoalSurfaceDocument(payload: unknown, goalId: string, fallba
   for (const key of ['updatedAt', 'validationError', 'toast']) {
     if (!optionalText(own(payload, key))) issues.push({ code: 'document_invalid', path: `/${key}` });
   }
+  const metadata: Record<string, unknown> = {};
+  for (const [key, shape] of Object.entries(metadataFields)) {
+    const value = own(payload, key);
+    if (!shape(value)) issues.push({ code: 'document_invalid', path: `/${key}` });
+    else if (value !== undefined) metadata[key] = value;
+  }
   issues.push(...validateGoalSurfaceDataModel(dataModel, goalId).map(issue => ({ ...issue, path: `/dataModel${issue.path}` })));
   if (issues.length) return { issues };
   return {
     document: {
       goalId, stage, surface: asA2UISurface(surface), dataModel: dataModel as unknown as GoalSurfaceDataModel,
       source: payload.source === 'agent_override' ? 'agent_override' : 'synthesized',
-      updatedAt: text(own(payload, 'updatedAt')),
+      ...metadata, updatedAt: text(own(payload, 'updatedAt')),
     },
     refused: text(own(payload, 'validationError')),
   };

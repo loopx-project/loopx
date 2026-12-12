@@ -26,7 +26,7 @@ export interface GeneralSettings {
 import type { CoreActionKind, CoreActionRiskLevel } from './loopx/actions';
 import {
   parseStitchLoop, parseStitchLoops, readGoalSurfaceAction,
-  type AllowedSurfaceActionId, type A2UISurfaceSpec, type GoalSurfaceActionResult, type GoalSurfaceEnvelope,
+  type AllowedSurfaceActionId, type A2UISurfaceSpec, type GoalSurfaceActionResult, type GoalSurfaceEnvelope, type GoalSurfaceGenerateOptions,
   type GoalSurfaceProbeSnapshot, type GoalSurfaceStage, type StitchLoop, type StitchLoopCreateInput, type StitchLoopPatch,
 } from './a2ui/goal-surface';
 
@@ -2477,6 +2477,10 @@ export class Api {
   /** The surface of a Goal: the one saved for its stage, or the one the daemon made. */
   getGoalSurface(goalId: string, stage?: GoalSurfaceStage, signal?: AbortSignal): Promise<GoalSurfaceEnvelope> {
     return this.request('GET', `/api/loopx/goal-surfaces/${encodeURIComponent(goalId)}${stage ? `?stage=${encodeURIComponent(stage)}` : ''}`, undefined, { signal });
+  }
+
+  generateGoalSurface(goalId: string, opts: GoalSurfaceGenerateOptions = {}, signal?: AbortSignal): Promise<GoalSurfaceEnvelope> {
+    return this.request('POST', `/api/loopx/goal-surfaces/${encodeURIComponent(goalId)}/generate`, opts, { signal });
   }
 
   /** Saves the layout of a Goal's stage (its current stage when `stage` is left out) as this person's edit. */
