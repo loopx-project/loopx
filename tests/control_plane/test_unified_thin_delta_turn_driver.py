@@ -492,35 +492,6 @@ def test_recheck_observation_allows_model_todo_lifecycle_updates_when_write_auth
         readonly_turn.recheck_observation({"actor": {"goal_id": "g1", "agent_id": "a1", "workspace_path": "."}})
 
 
-def test_turn_mode_workflow_skills_discovery_and_public_safe_catalog(tmp_path):
-    from loopx.workflow_skill_install import discover_turn_workflow_skills
-    from loopx.control_plane.turn_driver.host_candidate import format_turn_workflow_skills_prompt_block
-    from loopx.skill_install_readback import PACKAGED_HOST_SKILL_IDS
-
-    project = tmp_path / "demo-project"
-    extra_skill = project / ".agents" / "skills" / "loopx-custom-demo"
-    extra_skill.mkdir(parents=True)
-    (extra_skill / "SKILL.md").write_text(
-        "---\nname: loopx-custom-demo\ndescription: \"Demo project-scoped workflow skill.\"\n---\n# Demo\n",
-        encoding="utf-8",
-    )
-
-    skills = discover_turn_workflow_skills(project=project, skills_dir=tmp_path / "empty-skills")
-    skill_ids = [item["skill_id"] for item in skills]
-    assert skill_ids[: len(PACKAGED_HOST_SKILL_IDS)] == list(PACKAGED_HOST_SKILL_IDS)
-    assert "loopx-project" in skill_ids
-    assert "loopx-self-repair" in skill_ids
-    assert "loopx-custom-demo" in skill_ids
-
-    block = format_turn_workflow_skills_prompt_block(skills)
-    assert "`loopx-project`" in block
-    assert "Loaded LoopX workflow skills (public-safe catalog):" in block
-    assert "- loopx-project:" in block
-    assert "- loopx-custom-demo: Demo project-scoped workflow skill." in block
-    # Strict public-safe guarantee: never leak local filesystem paths into Turn prompts.
-    assert str(tmp_path) not in block
-
-
 def test_ensure_turn_codex_workflow_skills_materializes_and_guards_symlinks(tmp_path):
     from loopx.workflow_skill_install import ensure_turn_codex_workflow_skills
     from loopx.skill_install_readback import PACKAGED_HOST_SKILL_IDS
@@ -695,7 +666,6 @@ def test_turn_render_prompt_includes_workflow_skills_and_inline_autonomy():
         WORKFLOW_SKILLS_ROUTING_RULE,
     )
     from loopx.control_plane.turn_driver.host_candidate import render_prompt
-    from loopx.workflow_skill_install import discover_turn_workflow_skills
 
     authority = {
         "primary_action": "Execute admitted work",
@@ -704,14 +674,13 @@ def test_turn_render_prompt_includes_workflow_skills_and_inline_autonomy():
             "detail_ref": {},
         },
     }
-    skills = discover_turn_workflow_skills()
     rendered = render_prompt(
         authority,
         inline_provenance_note=True,
-        workflow_skills=skills,
     )
     assert WORKFLOW_SKILLS_ROUTING_RULE in rendered
     assert OUTER_EXECUTOR_EFFECT_BOUNDARY_RULE in rendered
     assert "Do not write LoopX state" not in rendered
-    assert "- loopx-project:" in rendered
+    assert "Loaded LoopX workflow skills" not in rendered
+    assert "`loopx-project`" in rendered
     assert rendered.count(OUTER_EXECUTOR_EFFECT_BOUNDARY_RULE) == 1

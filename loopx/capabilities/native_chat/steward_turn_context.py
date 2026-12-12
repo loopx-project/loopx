@@ -445,8 +445,6 @@ def build_steward_turn_prompt(
             if remote_only_sandbox is not None
             else is_ark_ma_host
         )
-        from ...workflow_skill_install import discover_turn_workflow_skills
-
         prompt = str(
             render_prompt(
                 authority,
@@ -454,7 +452,6 @@ def build_steward_turn_prompt(
                 deliver_model_input=deliver_model_input if single_goal_managed else None,
                 inline_provenance_note=remote_ma_host,
                 detail_read_instruction=ARK_MA_REMOTE_DETAIL_READ_INSTRUCTION if remote_ma_host else None,
-                workflow_skills=discover_turn_workflow_skills() if is_ark_ma_host else None,
             )
         )
         if not single_goal_managed:

@@ -7,7 +7,6 @@ from importlib.metadata import PackageNotFoundError, distribution
 import json
 import os
 from pathlib import Path, PurePosixPath
-import re
 import shutil
 import sys
 import tempfile
@@ -24,7 +23,6 @@ from .skill_install_readback import (
     SKILL_INSTALL_OWNERS,
     SKILL_INSTALL_READBACK_FILENAME,
     SKILL_VERSION_MARKER_FILENAME,
-    configured_host_skills_dir,
     hash_skill_tree,
     inspect_skill_install_readback,
     retire_duplicate_managed_skills,
@@ -688,92 +686,6 @@ def render_workflow_skill_install_markdown(payload: Mapping[str, Any]) -> str:
     if payload.get("reason"):
         lines.append(f"- reason: {payload['reason']}")
     return "\n".join(lines) + "\n"
-
-
-_TURN_SKILL_FRONTMATTER_RE = re.compile(r"\A---\s*\n(.*?)\n---(?:\s*\n|\Z)", re.DOTALL)
-_TURN_SKILL_DESC_RE = re.compile(r"^description\s*:\s*(.+)$", re.MULTILINE)
-_TURN_SKILL_DESC_MAX_CHARS = 180
-
-
-def _extract_skill_description(skill_md: Path) -> str:
-    try:
-        text = skill_md.read_text(encoding="utf-8", errors="replace")
-    except OSError:
-        return ""
-    front = _TURN_SKILL_FRONTMATTER_RE.match(text)
-    if not front:
-        return ""
-    match = _TURN_SKILL_DESC_RE.search(front.group(1))
-    if not match:
-        return ""
-    raw = match.group(1).strip()
-    if len(raw) >= 2 and raw[0] == raw[-1] and raw[0] in {'"', "'"}:
-        raw = raw[1:-1]
-    collapsed = " ".join(raw.split())
-    if len(collapsed) > _TURN_SKILL_DESC_MAX_CHARS:
-        return collapsed[: _TURN_SKILL_DESC_MAX_CHARS - 3].rstrip() + "..."
-    return collapsed
-
-
-def _installed_skill_md(skills_dir: Path | None, skill_id: str) -> Path | None:
-    if skills_dir is None:
-        return None
-    candidate = skills_dir / skill_id / "SKILL.md"
-    return candidate if candidate.is_file() else None
-
-
-def discover_turn_workflow_skills(
-    *,
-    project: Path | None = None,
-    skills_dir: Path | None = None,
-) -> list[dict[str, str]]:
-    """Return public-safe LoopX workflow skill descriptors aligned with `loopx quota`."""
-    installed_root = skills_dir
-    if installed_root is None:
-        try:
-            installed_root = configured_host_skills_dir(os.environ)
-        except OSError:
-            installed_root = None
-    packaged_root: Path | None = None
-    try:
-        source = resolve_workflow_skill_source()
-        if source.get("available") and source.get("skills_root"):
-            packaged_root = Path(source["skills_root"])
-    except Exception:
-        packaged_root = None
-    discovered: list[dict[str, str]] = []
-    seen: set[str] = set()
-    for skill_id in PACKAGED_HOST_SKILL_IDS:
-        installed_md = _installed_skill_md(installed_root, skill_id)
-        packaged_md = _installed_skill_md(packaged_root, skill_id)
-        skill_md = installed_md or packaged_md
-        if skill_md is None:
-            continue
-        discovered.append({
-            "skill_id": skill_id,
-            "source_scope": "installed" if installed_md is not None else "packaged",
-            "description": _extract_skill_description(skill_md),
-        })
-        seen.add(skill_id)
-    if project is not None:
-        project_skills_root = Path(project) / ".agents" / "skills"
-        if project_skills_root.is_dir() and not project_skills_root.is_symlink():
-            for entry in sorted(project_skills_root.iterdir(), key=lambda p: p.name):
-                skill_id = entry.name
-                if skill_id in seen or not skill_id.startswith("loopx-"):
-                    continue
-                if entry.is_symlink() or not entry.is_dir():
-                    continue
-                skill_md = entry / "SKILL.md"
-                if not skill_md.is_file():
-                    continue
-                discovered.append({
-                    "skill_id": skill_id,
-                    "source_scope": "project",
-                    "description": _extract_skill_description(skill_md),
-                })
-                seen.add(skill_id)
-    return discovered
 
 
 def ensure_turn_codex_workflow_skills(codex_home: Path) -> dict[str, Any]:

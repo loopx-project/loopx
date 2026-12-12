@@ -631,14 +631,12 @@ def run_ark_ma_turn_host(
             epoch=epoch,
             remote_sandbox=True,
         )
-    from ...workflow_skill_install import discover_turn_workflow_skills
 
     prompt_text = render_prompt(
         authority,
         deliver_model_input=deliver_model_input,
         inline_provenance_note=True,
         detail_read_instruction=ARK_MA_REMOTE_DETAIL_READ_INSTRUCTION,
-        workflow_skills=discover_turn_workflow_skills(),
     )
 
     send_timeout = remaining_timeout(active_session_id=session_id)

@@ -72,8 +72,8 @@ WORK_CONTEXT_UNAVAILABLE_RULE = (
 
 
 WORKFLOW_SKILLS_ROUTING_RULE = (
-    "Use installed LoopX workflow skills aligned with loopx quota mode: "
-    "consult `loopx-project` for Goal lifecycle, registry, or material Goal/acceptance changes, "
+    "Use LoopX workflow skills available in your current session. "
+    "Consult `loopx-project` for Goal lifecycle, registry, or material Goal/acceptance changes, "
     "`loopx-self-repair` for runtime/projection drift, and other packaged LoopX workflow skills "
     "(`loopx-doc-registry`, `loopx-pr-review`, `loopx-pr-program`, `loopx-benchmark`, "
     "`loopx-performance-diagnosis`) when relevant to the admitted work."

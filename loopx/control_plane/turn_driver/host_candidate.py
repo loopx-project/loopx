@@ -6,7 +6,7 @@ boundaries. DSH and optional cloud hosts share this exact result contract.
 """
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Mapping
 from copy import deepcopy
 from hashlib import sha256
 import json
@@ -414,7 +414,6 @@ def render_prompt(
     authority: Mapping[str, Any], *, allow_completion: bool = False, detail_read_instruction: str | None = None,
     deliver_model_input: Callable[[str, Mapping[str, Any], str], str] | None = None,
     inline_provenance_note: bool = False,
-    workflow_skills: Sequence[Mapping[str, str]] | None = None,
 ) -> str:
     """Wrap one signed Turn authority packet in a typed JSON result request.
 
@@ -477,7 +476,6 @@ def render_prompt(
         if model_input is not None and model_input.get("retry_remediation")
         else authority.get("retry_remediation")
     )
-    skills_guidance = format_turn_workflow_skills_prompt_block(workflow_skills)
     retry_text = f"{raw_retry.strip()}\n" if isinstance(raw_retry, str) and raw_retry.strip() else ""
     if model_input is not None:
         from ..todos.write_hint import worker_owner_blocker_instruction
@@ -512,7 +510,7 @@ def render_prompt(
             "covers only active_write_scope; other approval gates remain.\n"
             f"{TURN_EXECUTION_BOUNDARY_RULE}\n"
             f"{WORK_CONTEXT_UNAVAILABLE_RULE}\n"
-            f"{skills_guidance}\n"
+            f"{WORKFLOW_SKILLS_ROUTING_RULE}\n"
             f"{goal_acceptance_prompt_instruction(authority)}"
             "The selected Todo summary is not its full requirements, and Todo "
             "completion cannot close the Goal. Use execution_profile to size and "
@@ -579,7 +577,7 @@ def render_prompt(
         "Obey execution_policy and task_orchestration_contract when supplied. "
         "Scheduler and response plans describe the surrounding Turn. "
         f"{OUTER_EXECUTOR_EFFECT_BOUNDARY_RULE} "
-        f"{skills_guidance} "
+        f"{WORKFLOW_SKILLS_ROUTING_RULE} "
         "Return the semantic result so the outer Turn executor can reconcile settlement.\n\n"
         f"{context_instruction}"
         f"{planning_context_instruction}"
@@ -845,15 +843,3 @@ def build_result(
             limit=TEXT_LIMITS["vision_unchanged_reason"],
         )
     return result
-
-
-def format_turn_workflow_skills_prompt_block(skills: Sequence[Mapping[str, str]] | None) -> str:
-    if not skills:
-        return WORKFLOW_SKILLS_ROUTING_RULE
-    lines = [WORKFLOW_SKILLS_ROUTING_RULE, "Loaded LoopX workflow skills (public-safe catalog):"]
-    for item in skills:
-        skill_id = str(item.get("skill_id") or "").strip()
-        desc = str(item.get("description") or "").strip()
-        if skill_id:
-            lines.append(f"- {skill_id}: {desc}" if desc else f"- {skill_id}")
-    return "\n".join(lines)
