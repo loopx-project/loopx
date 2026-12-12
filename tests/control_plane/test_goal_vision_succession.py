@@ -787,3 +787,70 @@ def test_recent_completed_advancement_projection_is_agent_scoped() -> None:
     )
     assert gaps[0]["completed_todo_count"] == 5
     assert gaps[0]["completed_todo_threshold"] == 5
+
+
+def test_todo_completion_checkpoint_preserves_microsecond_boundary_and_invalid_skip() -> None:
+    checkpoint = _material_checkpoint(generated_at="2026-10-12T00:10:00.123050Z")
+    active_vision = _outcome_vision(
+        generated_at="2026-10-12T00:10:00.123050Z",
+        evidence_refs=["result:checkpointed-milestone"],
+    )
+    summary = {
+        "recent_completed_advancement_items": [
+            {"todo_id": "todo_bad_ts", "claimed_by": AGENT_ID, "completed_at": "invalid"},
+            {
+                "todo_id": "todo_micro_after",
+                "claimed_by": AGENT_ID,
+                "completed_at": "2026-10-12T00:10:00.123100Z",
+            },
+            {
+                "todo_id": "todo_m1",
+                "claimed_by": AGENT_ID,
+                "completed_at": "2026-10-12T00:11:00Z",
+            },
+            {
+                "todo_id": "todo_m2",
+                "claimed_by": AGENT_ID,
+                "completed_at": "2026-10-12T00:12:00Z",
+            },
+            {
+                "todo_id": "todo_m3",
+                "claimed_by": AGENT_ID,
+                "completed_at": "2026-10-12T00:13:00Z",
+            },
+            {
+                "todo_id": "todo_m4",
+                "claimed_by": AGENT_ID,
+                "completed_at": "2026-10-12T00:14:00Z",
+            },
+        ]
+    }
+    gaps = acceptance_gaps_from_todo_completion_checkpoint(
+        active_vision,
+        checkpoint,
+        agent_todo_summary=summary,
+        agent_id=AGENT_ID,
+    )
+    assert len(gaps) == 1
+    assert gaps[0]["kind"] == "vision_outcome_checkpoint_required"
+    assert gaps[0]["completed_todo_count"] == 5
+
+    # Control: when the first completion matches/precedes the microsecond checkpoint, count drops to 4 (< 5).
+    at_or_before = {
+        "recent_completed_advancement_items": [
+            {
+                **summary["recent_completed_advancement_items"][1],
+                "completed_at": "2026-10-12T00:10:00.123050Z",
+            },
+            *summary["recent_completed_advancement_items"][2:],
+        ]
+    }
+    assert (
+        acceptance_gaps_from_todo_completion_checkpoint(
+            active_vision,
+            checkpoint,
+            agent_todo_summary=at_or_before,
+            agent_id=AGENT_ID,
+        )
+        == []
+    )
