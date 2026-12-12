@@ -95,10 +95,10 @@ def _runner(root, candidate, *, follow=False, reviewed=False):
     return runner
 
 
-def _run_turn(project, runtime, registry, runner, *, turn=None, resume=None, follow=False):
+def _run_turn(project, runtime, registry, runner, *, turn=None, resume=None, follow_todo_id=None):
     validator = (
         "from pathlib import Path; assert Path('answer.txt').read_text() == '42'"
-        if follow else
+        if follow_todo_id else
         "import json; from pathlib import Path; "
         "assert json.loads(Path('plan.json').read_text()) == {'inputs': [17, 25]}"
     )
@@ -107,7 +107,8 @@ def _run_turn(project, runtime, registry, runner, *, turn=None, resume=None, fol
         "--project", str(project), "--dsh-runner", str(runner),
         "--dsh-home", str(project.parent / "dsh-home"),
         "--validation-command-json", json.dumps([sys.executable, "-c", validator]),
-         "--no-global-sync", "--execute",
+        "--no-global-sync", "--execute",
+        *(["--todo-id", follow_todo_id] if follow_todo_id else []),
         *(["--turn-instance-id", turn] if turn else []),
         *(["--resume-turn-key", resume] if resume else []), cwd=project)
 
@@ -175,8 +176,11 @@ def test_replan_retains_context_and_requires_shared_authoring(tmp_path, monkeypa
         "--goal-id", GOAL_ID, "--agent-id", AGENT_ID)
     assert rc == 0 and guard.get("autonomous_replan_obligation") is None, guard
     assert guard["should_run"] is True, guard
-    assert guard["selected_todo"]["todo_id"] == SELECTED_REPLAN_TODO_ID
-    rc, result = _run_turn(project, runtime, registry, follow, turn=turn + "-next", follow=True)
+    # This scripted host explicitly chooses the retained task to consume its
+    # plan. Quota's recommendation alone does not authorize a new selection.
+    retained = guard["selected_todo"]["todo_id"]
+    assert retained == SELECTED_REPLAN_TODO_ID
+    rc, result = _run_turn(project, runtime, registry, follow, turn=turn + "-next", follow_todo_id=retained)
     assert rc == 0 and result["status"] == "committed", result
     assert result["validation"]["status"] == "passed"
     assert (project / "answer.txt").read_text() == "42"

@@ -129,7 +129,7 @@ test('a directory inside LOOPX_WORKBENCH_WORKDIRS works with or without pre-gran
 
   // Outside LOOPX_WORKBENCH_WORKDIRS or missing directories are still strictly rejected with 400.
   const outside = realpathSync(mkdtempSync(join(tmpdir(), 'loopx-outside-')));
-  await rejects(service.preview({ ...launch, cwd: outside, permission: 'read_only' }), 400);
+  await rejects(service.preview({ ...launch, cwd: outside, permission: 'read_only' }), 400, 'workspace_not_granted');
   await rejects(service.preview({ ...launch, cwd: join(root, 'does-not-exist'), permission: 'read_only' }), 400);
 });
 
@@ -341,7 +341,10 @@ test('the granted directories and allowed workdirs carry where they are here, so
   assert.equal(status, 200);
   assert.equal(payload.workspaces[0].ref, workspaceRef(granted));
   assert.equal(payload.workspaces[0].path, granted);
-  assert.ok(payload.workspaces.some((w: { path: string }) => w.path === root), 'allowed workdir roots are also selectable');
+  assert.equal(payload.workspaces[0].granted, true);
+  const localRoot = payload.workspaces.find((w: { path: string }) => w.path === root);
+  assert.ok(localRoot, 'allowed workdir roots are also returned');
+  assert.equal(localRoot.granted, false, 'local-only workdir roots are marked granted=false so GoalConfirm prefers Core-granted roots');
 });
 
 test('capabilities say whose writing a sandbox holds to the workspace, and writing is every agent’s default', async () => {

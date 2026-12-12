@@ -849,6 +849,9 @@ test('OriginalConversations starts a managed session from empty state with chose
         return Response.json({ ok: true, session: openedSession }, { status: 201 });
       }
       if (url === '/api/loopx/api/chat/sessions/managed-new-1/native-turn') {
+        if ('continue_goal' in body) {
+          return Response.json({ ok: true, continue_goal: body.continue_goal === true, reply_routes: [] }, { status: 200 });
+        }
         return Response.json({
           ok: true,
           session_id: 'managed-new-1',
@@ -921,6 +924,11 @@ test('OriginalConversations starts a managed session from empty state with chose
   const executor = options.find((option: React.ReactElement) => option.key === 'agy-cli');
   assert.ok(executor && !executor.props.disabled);
   await act(async () => { executor.props.onClick(); });
+  // Toggle auto-continue OFF explicitly to verify opt-out skips continue_goal and only posts session + turn.
+  const optOutSwitch = ui.root.findByProps({ 'data-managed-start-continue': 'true' });
+  assert.equal(optOutSwitch.props['aria-checked'], true);
+  await act(async () => { optOutSwitch.props.onClick(); });
+  assert.equal(ui.root.findByProps({ 'data-managed-start-continue': 'true' }).props['aria-checked'], false);
   const startBtn = ui.root.findByProps({ 'data-managed-start': 'true' });
   await act(async () => {
     startBtn.props.onClick();
@@ -935,6 +943,9 @@ test('OriginalConversations starts a managed session from empty state with chose
   assert.equal(posts[1]!.url, '/api/loopx/api/chat/sessions/managed-new-1/native-turn');
   assert.equal(posts[1]!.body.agent_id, 'writer');
   assert.equal(typeof posts[1]!.body.operation_id, 'string');
+  assert.equal(ui.root.findByProps({ 'data-managed-continue': 'true' }).props['aria-checked'], false);
+  assert.equal(ui.root.findByProps({ 'data-managed-controls': 'true' }).findAllByProps({ role: 'alert' }).length, 0);
+  assert.equal(ui.root.findAllByProps({ 'data-managed-start-continue-error': 'true' }).length, 0);
 });
 
 test('OriginalConversations streams active turns live via SSE, steers running turns, toggles auto-continue preserving reply_routes, and recovers from errors', async ctx => {

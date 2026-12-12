@@ -23,6 +23,8 @@ if (process.env.FAKE_PI_CHILDREN && !args.includes('--no-mcp')) {
   await once(child.stdout, 'data');
   appendFileSync(process.env.FAKE_PI_CHILDREN, JSON.stringify({ pid: child.pid, kind: args[0] === 'mcp' ? 'mcp' : 'session' }) + '\n');
 }
+let statsRead = 0;
+let rejectOnce = process.env.FAKE_PI_REJECT_STOP;
 const catalogState = () => process.env.FAKE_PI_CATALOG_FILE ? JSON.parse(readFileSync(process.env.FAKE_PI_CATALOG_FILE, 'utf8')) : {};
 if (process.env.FAKE_PI_PROBE_LOG) appendFileSync(process.env.FAKE_PI_PROBE_LOG, JSON.stringify({ kind: args[0] === 'mcp' ? 'mcp' : args.includes('--no-session') ? 'catalog' : 'session', noMcp: args.includes('--no-mcp') }) + '\n');
 // `pi mcp list --json` is a shell command, not an RPC session: FAKE_PI_MCP=1 reports the zai vision
@@ -184,6 +186,13 @@ rl.on('line', (line) => {
       }
       return reply({ models: MODELS });
     case 'get_commands':
+      if (!ephemeral && process.env.FAKE_PI_LOOPX_SOURCE) {
+        if (rejectOnce === 'catalog') {
+          rejectOnce = '';
+          return reply(null, false, 'catalog unavailable');
+        }
+        return reply({ commands: [{ name: 'loopx', source: process.env.FAKE_PI_LOOPX_SOURCE }] });
+      }
       if (!ephemeral) return reply(null, false, 'probe ran without --no-session');
       return reply({
         commands: [
@@ -250,6 +259,16 @@ rl.on('line', (line) => {
         cost: 0.02,
         contextUsage: { tokens: contextUnknown ? null : 1200, contextWindow: 200000, percent: contextUnknown ? null : 0.6 },
       });
+      if (process.env.FAKE_PI_QUEUE_LOG && process.env.LOOPX_WORKBENCH_PI_THREAD) {
+        const signal = process.env.FAKE_PI_QUEUE_LOG + ++statsRead;
+        const release = signal + '.release';
+        writeFileSync(signal, process.env.LOOPX_WORKBENCH_PI_PENDING_INPUT ?? '');
+        return watchFile(release, { interval: 10 }, () => {
+          if (!existsSync(release)) return;
+          unwatchFile(release);
+          answer();
+        });
+      }
       const delay = Number(process.env.FAKE_PI_STATS_DELAY_MS);
       return delay ? setTimeout(answer, delay) : answer();
     }
@@ -359,6 +378,17 @@ rl.on('line', (line) => {
         return;
       }
       if (cmd.message === '/loopx pause') {
+        const log = process.env.FAKE_PI_QUEUE_LOG;
+        if (log) writeFileSync(log + '.pause', String(existsSync(process.env.LOOPX_WORKBENCH_PI_PENDING_INPUT)));
+        if (rejectOnce === 'readback') {
+          rejectOnce = '';
+          writeFileSync(process.env.FAKE_PI_BRIDGE_FILE, '{');
+          return reply({ disposition: 'handled' });
+        }
+        if (rejectOnce === 'pause') {
+          rejectOnce = '';
+          return reply(null, false, 'pause unavailable');
+        }
         if (process.env.FAKE_PI_BRIDGE_FILE && existsSync(process.env.FAKE_PI_BRIDGE_FILE)) {
           const bridge = JSON.parse(readFileSync(process.env.FAKE_PI_BRIDGE_FILE, 'utf8'));
           writeFileSync(process.env.FAKE_PI_BRIDGE_FILE, JSON.stringify({ ...bridge, autoResume: false, pauseReason: 'explicit_pause' }, null, 2));

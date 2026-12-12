@@ -9,6 +9,7 @@ import {
   originalConversations,
   readOriginalHistory,
   runManagedTurn,
+  selectPreferredManagedExecutor,
   startManagedSession,
   type ManagedExecutorOption,
   type ManagedTurnControlState,
@@ -98,6 +99,23 @@ type LiveTurnView = {
   error: string | null;
 };
 
+function ContinuationSwitch({ checked, disabled, onChange, launching, handoff }: {
+  checked: boolean; disabled: boolean; onChange: () => void; launching?: boolean; handoff?: boolean;
+}) {
+  const label = t(handoff ? 'loopx.handoff.managedContinue' : 'loopx.original.autoContinue');
+  return <label className="original-continue-toggle">
+    {label}
+    <button type="button" role="switch" className="personal-switch" aria-label={label} aria-checked={checked}
+      data-managed-continue={launching ? undefined : 'true'} data-managed-start-continue={launching ? 'true' : undefined}
+      disabled={disabled} onClick={onChange}><span /></button>
+  </label>;
+}
+
+type SessionScopedError = {
+  sessionId: string;
+  message: string;
+};
+
 function initialManagerTurn(turn: ManagerActiveTurn): ManagerTurn {
   return {
     turnId: turn.turnId,
@@ -153,11 +171,12 @@ function AgentConversations({ handoffs, initial, goalId, agentId, token, binding
   const [liveTurn, setLiveTurn] = useState<LiveTurnView | null>(null);
   const [control, setControl] = useState<ManagedTurnControlState | null>(null);
   const [controlBusyOp, setControlBusyOp] = useState<{ sessionId: string; gen: number } | null>(null);
-  const [controlError, setControlError] = useState<string | null>(null);
+  const [controlError, setControlError] = useState<SessionScopedError | null>(null);
+  const [startContinueError, setStartContinueError] = useState<SessionScopedError | null>(null);
   const [executors, setExecutors] = useState<ManagedExecutorOption[]>([]);
   const [selectedExecutor, setSelectedExecutor] = useState('');
-  const executor = executors.find(item => item.id === selectedExecutor && canLaunchManagedExecutor(item))
-    ?? executors.find(canLaunchManagedExecutor);
+  const [autoContinueOnStart, setAutoContinueOnStart] = useState(true);
+  const executor = selectPreferredManagedExecutor(executors, selectedExecutor);
   const [launching, setLaunching] = useState(false);
   const [launchError, setLaunchError] = useState<string | null>(null);
 
@@ -169,6 +188,12 @@ function AgentConversations({ handoffs, initial, goalId, agentId, token, binding
   const controlBusy = Boolean(selected && controlBusyOp && controlBusyOp.sessionId === selected.sessionId);
   // Older hosts only acknowledge configuration writes. Do not replace their receipt with a stale read.
   const suspendObservation = controlBusy && !!(control?.canPrepare || control?.continuation);
+  const activeControlError = selected && controlError && controlError.sessionId === selected.sessionId
+    ? controlError.message
+    : null;
+  const activeStartContinueError = selected && startContinueError && startContinueError.sessionId === selected.sessionId
+    ? startContinueError.message
+    : null;
   const activeRef = useRef(active);
   activeRef.current = active;
   const activeTurnRef = useRef<ManagerActiveTurn | null>(activeTurn);
@@ -377,9 +402,15 @@ function AgentConversations({ handoffs, initial, goalId, agentId, token, binding
       preservedRoutesSessionRef.current = nextSessionId;
       preservedRoutesRef.current = [];
     }
+    if (!nextSessionId || !canManage) {
+      setControlError(null);
+      setStartContinueError(null);
+    } else {
+      setControlError(curr => (curr && curr.sessionId === nextSessionId ? curr : null));
+      setStartContinueError(curr => (curr && curr.sessionId === nextSessionId ? curr : null));
+    }
     if (!selected || !canManage || !active) {
       setControl(null);
-      setControlError(null);
       return;
     }
     if (suspendObservation) return;
@@ -390,6 +421,9 @@ function AgentConversations({ handoffs, initial, goalId, agentId, token, binding
         const next = await inspectManagedTurn(selected, token, ctrl.signal);
         if (ctrl.signal.aborted) return;
         setControl(next);
+        if (next?.continueGoal) {
+          setStartContinueError(curr => (curr && curr.sessionId === selected.sessionId ? null : curr));
+        }
         if (next && next.replyRoutes.length > 0) preservedRoutesRef.current = next.replyRoutes;
         if (next?.continuation && !activeTurn) timer = setTimeout(inspect, 30_000);
       } catch {
@@ -435,6 +469,7 @@ function AgentConversations({ handoffs, initial, goalId, agentId, token, binding
     setControl(null);
     setControlBusyOp(null);
     setControlError(null);
+    setStartContinueError(curr => (curr && row && curr.sessionId === row.sessionId ? curr : null));
     setLaunching(false);
     setShowList(!row);
     select(row);
@@ -458,6 +493,8 @@ function AgentConversations({ handoffs, initial, goalId, agentId, token, binding
     const { signal, gen } = nextActionSignal();
     setLaunching(true);
     setLaunchError(null);
+    setControlError(null);
+    setStartContinueError(null);
     try {
       const opened = await startManagedSession({
         goalId,
@@ -468,7 +505,21 @@ function AgentConversations({ handoffs, initial, goalId, agentId, token, binding
       });
       if (signal.aborted || actionGenRef.current !== gen) return;
       let startedTurn: ManagerActiveTurn | null = null;
+      let startContinueErr: string | null = null;
       let turnError: string | null = null;
+      if (autoContinueOnStart) {
+        try {
+          const saved = await configureManagedContinuation(opened, token, signal, { continueGoal: true });
+          if (!saved.continueGoal) startContinueErr = t('loopx.original.controlError');
+        } catch (continueErr) {
+          if (!signal.aborted && actionGenRef.current === gen) {
+            startContinueErr = continueErr instanceof Error && continueErr.message.trim()
+              ? continueErr.message.trim()
+              : t('loopx.original.controlError');
+          }
+        }
+      }
+      if (signal.aborted || actionGenRef.current !== gen) return;
       try {
         const ack = await runManagedTurn(opened, token, signal, crypto.randomUUID());
         if (!signal.aborted && actionGenRef.current === gen) {
@@ -486,7 +537,8 @@ function AgentConversations({ handoffs, initial, goalId, agentId, token, binding
       }
       if (signal.aborted || actionGenRef.current !== gen) return;
       if (startedTurn) pendingTurnRef.current = { sessionId: opened.sessionId, turn: startedTurn };
-      if (turnError) setControlError(turnError);
+      setStartContinueError(startContinueErr ? { sessionId: opened.sessionId, message: startContinueErr } : null);
+      setControlError(turnError ? { sessionId: opened.sessionId, message: turnError } : null);
       setShowList(false);
       select(opened);
     } catch (cause) {
@@ -504,6 +556,7 @@ function AgentConversations({ handoffs, initial, goalId, agentId, token, binding
     const { signal, gen } = nextActionSignal();
     setControlBusyOp({ sessionId, gen });
     setControlError(null);
+    // A manual Turn cannot confirm or repair a failed continuation setting.
     try {
       const ack = await runManagedTurn(selected, token, signal, crypto.randomUUID());
       if (signal.aborted || actionGenRef.current !== gen) return;
@@ -515,7 +568,10 @@ function AgentConversations({ handoffs, initial, goalId, agentId, token, binding
       });
     } catch (cause) {
       if (!signal.aborted && actionGenRef.current === gen) {
-        setControlError(cause instanceof Error && cause.message.trim() ? cause.message.trim() : t('loopx.original.controlError'));
+        setControlError({
+          sessionId,
+          message: cause instanceof Error && cause.message.trim() ? cause.message.trim() : t('loopx.original.controlError'),
+        });
       }
     } finally {
       setControlBusyOp(curr => (curr && curr.gen === gen ? null : curr));
@@ -537,6 +593,9 @@ function AgentConversations({ handoffs, initial, goalId, agentId, token, binding
       });
       if (signal.aborted || actionGenRef.current !== gen) return;
       if (updated.replyRoutes.length > 0) preservedRoutesRef.current = updated.replyRoutes;
+      if (updated.continueGoal) {
+        setStartContinueError(curr => (curr && curr.sessionId === sessionId ? null : curr));
+      }
       setControl(prev => ({
         canPrepare: prev?.canPrepare,
         available: prev?.available ?? updated.available,
@@ -547,7 +606,10 @@ function AgentConversations({ handoffs, initial, goalId, agentId, token, binding
       }));
     } catch (cause) {
       if (!signal.aborted && actionGenRef.current === gen) {
-        setControlError(cause instanceof Error && cause.message.trim() ? cause.message.trim() : t('loopx.original.controlError'));
+        setControlError({
+          sessionId,
+          message: cause instanceof Error && cause.message.trim() ? cause.message.trim() : t('loopx.original.controlError'),
+        });
       }
     } finally {
       setControlBusyOp(curr => (curr && curr.gen === gen ? null : curr));
@@ -564,7 +626,10 @@ function AgentConversations({ handoffs, initial, goalId, agentId, token, binding
       await interruptManagerTurn(token, sessionId, activeTurn.turnId);
     } catch (cause) {
       if (!signal.aborted && actionGenRef.current === gen) {
-        setControlError(cause instanceof Error && cause.message.trim() ? cause.message.trim() : t('loopx.original.controlError'));
+        setControlError({
+          sessionId,
+          message: cause instanceof Error && cause.message.trim() ? cause.message.trim() : t('loopx.original.controlError'),
+        });
       }
     } finally {
       setControlBusyOp(curr => (curr && curr.gen === gen ? null : curr));
@@ -628,18 +693,7 @@ function AgentConversations({ handoffs, initial, goalId, agentId, token, binding
               {controlBusy ? t('loopx.original.advancingTurn') : t('loopx.original.advanceTurn')}
             </button>
           )}
-          <button
-            type="button"
-            role="switch"
-            aria-checked={control.continueGoal}
-            className={`ghost original-continue-toggle${control.continueGoal ? ' is-on' : ''}`}
-            data-managed-continue="true"
-            disabled={controlBusy}
-            onClick={() => void handleToggleContinue()}
-          >
-            {t(handoff ? 'loopx.handoff.managedContinue' : 'loopx.original.autoContinue')}
-            {handoff && <span aria-hidden="true" className={control.continueGoal ? 'switch on' : 'switch'}><span className="switch-knob" /></span>}
-          </button>
+          <ContinuationSwitch handoff={!!handoff} checked={control.continueGoal} disabled={controlBusy} onChange={() => void handleToggleContinue()} />
           {control.replyRoutes.length > 0 && (
             <span className="original-route-tags" data-managed-routes="true">
               {control.replyRoutes.map(route => (
@@ -654,8 +708,19 @@ function AgentConversations({ handoffs, initial, goalId, agentId, token, binding
             onClick={() => void handleToggleContinue(true)}>{t('loopx.handoff.recheck')}</button>}
         </div>}
         {!activeTurn && !control.available && control.reason && <p className="original-control-reason">{control.reason}</p>}
-        {controlError && <p role="alert" className="goal-failure">{controlError}</p>}
+        {activeStartContinueError && (
+          <p role="alert" className="goal-failure" data-managed-start-continue-error="true">{activeStartContinueError}</p>
+        )}
+        {activeControlError && activeControlError !== activeStartContinueError && (
+          <p role="alert" className="goal-failure">{activeControlError}</p>
+        )}
       </div>
+    )}
+    {view.kind === 'history' && selected && canManage && !control && activeStartContinueError && (
+      <p role="alert" className="goal-failure" data-managed-start-continue-error="true">{activeStartContinueError}</p>
+    )}
+    {view.kind === 'history' && selected && canManage && !control && activeControlError && activeControlError !== activeStartContinueError && (
+      <p role="alert" className="goal-failure">{activeControlError}</p>
     )}
     {view.kind === 'loading' && <p role="status" className="goal-empty">{t('common.loading')}</p>}
     {view.kind === 'error' && <p role="alert" className="goal-failure">{t('loopx.original.error')} <button type="button" className="ghost" onClick={() => retry(n => n + 1)}>{t('common.retry')}</button></p>}
@@ -665,7 +730,7 @@ function AgentConversations({ handoffs, initial, goalId, agentId, token, binding
         <strong>{row.updatedAt && Number.isFinite(Date.parse(row.updatedAt)) ? formatDateTime(row.updatedAt) : row.agentId}</strong>
         <small>{row.sessionId}</small>
       </button></li>)}</ul> : <div className="original-empty-launch">
-        {!externalThreads.length && <p className="goal-empty">{t('loopx.original.empty')}</p>}
+        {!externalThreads.length && !(canManage && executor) && <p className="goal-empty">{t('loopx.original.empty')}</p>}
         {canManage && <div className="original-launch-bar" data-managed-launch="true">
           {executors.length > 0 && (
             <Popover label={t('loopx.original.executor')} triggerClassName="ghost" placement="below"
@@ -682,9 +747,11 @@ function AgentConversations({ handoffs, initial, goalId, agentId, token, binding
             </Popover>
           )}
           {executor?.managedUnrestrictedAvailable && <span className="original-control-reason">{t('loopx.original.noSandbox')}</span>}
+          <ContinuationSwitch launching checked={autoContinueOnStart} disabled={launching}
+            onChange={() => setAutoContinueOnStart(value => !value)} />
           <button
             type="button"
-            className="ghost"
+            className="primary"
             data-managed-start="true"
             disabled={launching || !executor}
             onClick={() => void handleStartManaged()}
@@ -721,7 +788,7 @@ function AgentConversations({ handoffs, initial, goalId, agentId, token, binding
         target={selected}
         activeTurn={activeTurn}
         onHistory={messages => { setRefreshError(false); setView({ kind: 'history', messages }); }}
-        onTurnStarted={turn => { setRefreshError(false); attachTurn(turn); }}
+        onTurnStarted={turn => { setRefreshError(false); setControlError(null); attachTurn(turn); }}
         onSteered={msg => {
           setLiveTurn(prev => prev ? { ...prev, steered: [...prev.steered, msg] } : prev);
         }}
@@ -776,8 +843,8 @@ export function OriginalConversations({ handoffs, goalId, agents, token, binding
   const externalThreads = agent ? (hostTurns?.threads ?? []).filter(row => row.agent === agent) : [];
   return <>
     {directReader && (agents.length === 1 || !agent) && <p className="managed-goal-agent">{agent ?? t('loopx.original.choose')}</p>}
-    {agents.length > 1 && <div role="group" aria-label={t('loopx.original.choose')}>{agents.map(id =>
-      <button type="button" key={id} className="ghost" aria-pressed={id === agent} onClick={() => choose(id)}>{id}</button>)}</div>}
+    {agents.length > 1 && <div className="original-agent-choices" role="group" aria-label={t('loopx.original.choose')}>{agents.map(id =>
+      <button type="button" key={id} className="ghost" aria-pressed={id === agent} onClick={() => choose(id)}>{id === agent && <IconCheck size={14} />}{id}</button>)}</div>}
     {agent && <AgentConversations handoffs={handoffs} directReader={directReader} active={active} key={JSON.stringify([agent, token])} binding={binding} goalId={goalId} agentId={agent} token={token} externalThreads={externalThreads} />}
   </>;
 }

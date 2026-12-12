@@ -55,24 +55,10 @@ def test_pi_guided_start_goal_delivers_packet_without_editor_box() -> None:
 
 def test_pi_extension_disposes_the_loop_on_session_shutdown() -> None:
     adapter = extension_source()
-    runtime = runtime_source()
-    # session_shutdown must atomically invalidate the extension instance: the
-    # adapter disposes the whole loop instead of only cancelling the current
-    # session timer.
+    # Limit source checks to the shipped adapter wiring. The Node contracts
+    # below exercise disposal during waits, probes and reactivation via events.
     assert "loop.dispose()" in adapter
     assert 'pi.on("session_shutdown"' in adapter
-    # The runtime owns the instance-wide disposed guard after an in-flight
-    # quota probe returns, and re-checks the same epoch after every await that
-    # can yield to the event loop (post-probe read, writes). Goal identity is
-    # enforced through the persisted generation: activate() bumps it and every
-    # evaluation write commits via the store's compare-and-swap.
-    assert "disposed = true" in runtime
-    assert "cancelAll()" in runtime
-    assert "if (disposed) return" in runtime
-    assert "epoch !== instanceEpoch" in runtime
-    assert "capturedGen" in runtime
-    assert "casMatches" in runtime
-    assert "expected" in runtime
 
 
 def test_pi_extension_never_self_declares_closure() -> None:

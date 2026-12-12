@@ -62,8 +62,8 @@ test('the same loop row opens its exact managed conversation and keeps the verif
   assert.match(text(), /Finished proofing/);
   const toggle = ui.root.findByProps({ 'data-managed-continue': 'true' });
   assert.equal(toggle.props['aria-checked'], false);
-  assert.ok(toggle.children.includes(tr('loopx.handoff.managedContinue')));
-  assert.equal(toggle.findByProps({ 'aria-hidden': 'true' }).props.className, 'switch');
+  assert.equal(toggle.props['aria-label'], tr('loopx.handoff.managedContinue'));
+  assert.equal(toggle.props.className, 'personal-switch');
   assert.doesNotMatch(text(), /HANDOFF_READ/);
   assert.equal(ui.root.findAllByProps({ className: 'handoff-details' }).length, 1);
   assert.equal(ui.root.findAllByType('textarea').length, 1);
