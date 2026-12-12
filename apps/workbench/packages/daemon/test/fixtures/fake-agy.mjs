@@ -338,6 +338,10 @@ createInterface({ input: process.stdin }).on('line', async line => {
     case 'session/load':
       conversation = p.sessionId ?? (process.env.FAKE_HANDOVER_EXHAUST_ONCE || process.env.FAKE_TRANSIENT_ONCE ? `agy-conv-${process.pid}` : 'agy-conv-1');
       ensureConversationDb(conversation);
+      if (process.env.FAKE_AGY_PROFILE) {
+        const profile = new DatabaseSync(join(process.env.FAKE_AGY_PROFILE, 'conversation_summaries.db'), { readOnly: true });
+        process.once('exit', () => profile.close());
+      }
       reply(msg.id, info());
       update({ sessionUpdate: 'available_commands_update', availableCommands: [
         { name: 'compact', description: 'Compact the conversation' }, { name: 'goal', description: 'Set a native goal' },
@@ -362,6 +366,16 @@ createInterface({ input: process.stdin }).on('line', async line => {
       pending = msg.id;
       let text = p.prompt.filter(c => c.type === 'text').map(c => c.text).join('');
       if (p.prompt.some(c => c.type === 'image')) text += ';image:embedded';
+      if (text.startsWith('child-wait')) {
+        parkedSchedulePrompt = msg.id;
+        update({ sessionUpdate: 'tool_call', toolCallId: 'child', name: 'invoke_subagent', status: 'completed' });
+        if (text === 'child-wait-tool') update({ sessionUpdate: 'tool_call', toolCallId: 'work', name: 'run_command', status: 'in_progress' });
+        update({ sessionUpdate: 'agent_message_chunk', messageId: 'step-5', content: { type: 'text', text: 'delegated' } });
+        if (text === 'child-wait-approval') out({ jsonrpc: '2.0', id: ++approvalId, method: 'session/request_permission',
+          params: { sessionId: conversation, toolCall: { toolCallId: 'work' }, options: [{ optionId: 'allow', kind: 'allow_once' }] } });
+        if (text === 'child-wait-thought') update({ sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: 'working' } });
+        break;
+      }
       if (text === 'schedule-wait' || text === 'schedule-chain') {
         const chain = text === 'schedule-chain';
         parkedSchedulePrompt = msg.id;
