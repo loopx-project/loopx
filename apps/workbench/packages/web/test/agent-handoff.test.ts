@@ -25,6 +25,7 @@ test('the same loop row opens its exact managed conversation and keeps the verif
   let current = true;
   const rechecks: object[] = [];
   let enabled = false;
+  let pendingAccount = false;
   t.mock.method(globalThis, 'fetch', async (path: string, init: RequestInit) => {
     if (path.endsWith('/native-turn') && init.method === 'POST') {
       rechecks.push(JSON.parse(String(init.body)));
@@ -34,7 +35,8 @@ test('the same loop row opens its exact managed conversation and keeps the verif
     reads.push(path);
     if (path.includes('native-turn?')) return Response.json({ ok: true, available: true, session_id: 'received',
       continue_goal: enabled, managed_agent_id: 'editor', reply_routes: ['group_a', 'group_b'],
-      continuation: { state: 'workspace_required', checked_at_ms: Date.now() - 150_000 } });
+      continuation: pendingAccount ? { state: 'waiting', checked_at_ms: Date.now(), reason: 'model_auth_unavailable' }
+        : { state: 'workspace_required', checked_at_ms: Date.now() - 150_000 } });
     if (path.endsWith('?goal_id=book&managed_agent_id=editor')) {
       const sibling = { ...session, session_id: 'sibling' };
       return Response.json({ ok: true, schema_version: 'loopx_chat_session_list_v1', goal_id: 'book',
@@ -74,6 +76,12 @@ test('the same loop row opens its exact managed conversation and keeps the verif
   assert.ok(retry.findByType('span').children.includes(tr('loopx.handoff.workspaceError')));
   await act(async () => retry.findByType('button').props.onClick());
   assert.deepEqual(rechecks, [{ agent_id: 'editor', continue_goal: true, reply_routes: ['group_a', 'group_b'] }]);
+  pendingAccount = true;
+  await act(async () => ui.update(element(false)));
+  await act(async () => ui.update(element(true)));
+  const waiting = ui.root.findByProps({ className: 'original-continuation-note' });
+  assert.ok(waiting.findByType('span').children.includes(tr('loopx.handoff.loginWait')));
+  assert.doesNotMatch(text(), /model_auth_unavailable/);
   current = false;
   await act(async () => ui.update(element(false)));
   await act(async () => ui.update(element(true)));

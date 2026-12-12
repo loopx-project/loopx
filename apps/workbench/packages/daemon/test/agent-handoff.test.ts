@@ -324,13 +324,18 @@ test('lifecycle holds idle source threads only while the handoff request is in f
   const running = () => runningThreadCount(manager, service.handoffs);
   facts.preflight = 'workspace_required';
   const apply = service.handoffs.apply(manager, thread.id, input);
+  const visible = () => manager.listThreads().find(row => row.id === thread.id)?.loopx?.handoffInProgress;
   const during = running();
+  const active = visible();
   await assert.rejects(apply);
+  assert.equal(active, true);
+  assert.equal(visible(), undefined);
   assert.equal(during, 1);
   assert.equal(running(), 0);
   facts.preflight = 'scheduled';
   assert.equal((await call(input)).handoff.phase, 'completed');
   assert.equal(service.handoffLocked(thread.id), true);
+  assert.equal(visible(), undefined);
   assert.equal(running(), 0);
 });
 
