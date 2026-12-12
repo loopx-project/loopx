@@ -900,6 +900,7 @@ test('directReader keeps an empty External runs in More only when Core can start
   const saved = globalThis.fetch;
   let renderer: ReactTestRenderer | undefined;
   let executorAvailable = true;
+  let managedAvailable = false;
   const capabilityReads: string[] = [];
   globalThis.fetch = async input => {
     const path = String(input);
@@ -909,7 +910,8 @@ test('directReader keeps an empty External runs in More only when Core can start
     }
     if (path.includes('/api/chat/capabilities')) {
       capabilityReads.push(path);
-      return Response.json({ ok: true, adapters: [{ agent_id: 'agy-cli', display_name: 'AGY CLI', available: executorAvailable }] });
+      return Response.json({ ok: true, adapters: [{ agent_id: 'agy-cli', display_name: 'AGY CLI',
+        available: executorAvailable, managed_unrestricted_available: managedAvailable }] });
     }
     if (path.includes('/api/actions')) return Response.json({ proposals: [] });
     return Response.json({ ok: true, items: [], total: 0, next_cursor: null });
@@ -941,6 +943,12 @@ test('directReader keeps an empty External runs in More only when Core can start
     await act(async () => renderer?.unmount());
 
     executorAvailable = false;
+    managedAvailable = true;
+    await render('active');
+    assert.ok((await openMore()).includes(t('loopx.original.title')), 'managed-only OAR still offers External runs');
+    await act(async () => renderer?.unmount());
+
+    managedAvailable = false;
     await render('active');
     assert.ok(!(await openMore()).includes(t('loopx.original.title')), 'no available executor keeps the empty External runs hidden');
     await act(async () => renderer?.unmount());

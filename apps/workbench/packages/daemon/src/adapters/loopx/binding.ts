@@ -122,7 +122,7 @@ export function isBinding(value: unknown): value is LoopxBinding {
 const GOAL_AGENTS: Record<string, string> = {
   codex: 'codex',
   claude: 'claude-code',
-  agy: 'antigravity',
+  agy: 'agy-cli',
   dsh: 'dsh',
   pi: 'pi',
   opencode: 'opencode',

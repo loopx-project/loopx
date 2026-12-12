@@ -3594,6 +3594,7 @@ export const en: Messages = {
   'loopx.goal.moreSections': 'More',
   'loopx.original.externalReadOnly': 'External host · read-only',
   'loopx.original.executor': 'Runtime',
+  'loopx.original.noSandbox': 'No read-only sandbox',
   'loopx.original.startManaged': 'Start managed turn',
   'loopx.original.startingManaged': 'Starting…',
   'loopx.original.advanceTurn': 'Advance turn',
