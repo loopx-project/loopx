@@ -1274,7 +1274,7 @@ def test_dsh_plan_and_launch_keep_both_session_transports(tmp_path, monkeypatch,
         assert plan["effects"]["host_invoked"] is False
         assert plan["host"]["kind"] == "dsh"
         assert set(plan["host"]["supported_capabilities"]) == {
-            "local_file_pointer_read", "session_identity_binding",
+            "local_file_pointer_read", "session_identity_binding", "in_tree_span_fold",
         }
         return plan["session"]["action"]
 
