@@ -270,14 +270,10 @@ class ArkMaChatAdapter:
             )
         resolved_env_id = binding.environment_id
         resolved_vaults = binding.vault_ids
-        client_environ: Mapping[str, str] = source
-        if binding.use_model_auth is False:
-            client_environ = {
-                k: v
-                for k, v in source.items()
-                if k not in {DEFAULT_ARK_MA_MODEL_AUTH_ENV_VAR, "LOOPX_ARK_MA_MODEL_AUTH_HEADER", "LOOPX_ARK_MA_MODEL_AUTH_PREFIX"}
-            }
-        resolved_client = client or resolve_ark_ma_client_from_env(environ=client_environ)
+        resolved_client = client or resolve_ark_ma_client_from_env(
+            use_model_auth=binding.use_model_auth,
+            environ=source,
+        )
         if resolved_client is None:
             raise _ark_ma_chat_error(
                 "Ark Managed Agent transport is not configured.",

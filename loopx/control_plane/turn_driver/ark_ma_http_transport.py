@@ -974,6 +974,48 @@ class ArkMaHttpClient:
             max_tool_rounds=max_tool_rounds,
         )
 
+    def _resume_requires_action_round(
+        self,
+        *,
+        session_id: str,
+        quoted: str,
+        session_thread_id: str | None,
+        requires_action_ids: list[str],
+        tool_use_by_id: dict[str, dict[str, Any]],
+        submitted_tool_use_ids: set[str],
+        collected: list[dict[str, Any]],
+        seen_ids: set[str],
+        tool_executor: Callable[[Mapping[str, Any], float | None], tuple[str, bool]],
+        cancel_event: threading.Event | None,
+        deadline: float | None,
+        remaining_fn: Callable[[], float | None],
+        tool_rounds: int,
+        max_tool_rounds: int | None,
+        on_anchor: Callable[[str], None] | None,
+    ) -> tuple[bool, str | None]:
+        if max_tool_rounds is not None and tool_rounds >= max(1, max_tool_rounds):
+            raise ArkMaClientError(
+                f"Ark MA self-hosted tool continuation exceeded max_tool_rounds ({max_tool_rounds})",
+                failure_kind="contract_rejected",
+            )
+        resumed, new_anchor = self._execute_requires_action_round(
+            session_id=session_id,
+            quoted=quoted,
+            session_thread_id=session_thread_id,
+            requires_action_ids=requires_action_ids,
+            tool_use_by_id=tool_use_by_id,
+            submitted_tool_use_ids=submitted_tool_use_ids,
+            collected=collected,
+            seen_ids=seen_ids,
+            tool_executor=tool_executor,
+            cancel_event=cancel_event,
+            deadline=deadline,
+            remaining_fn=remaining_fn,
+        )
+        if resumed and new_anchor and on_anchor is not None:
+            on_anchor(new_anchor)
+        return resumed, new_anchor
+
     def _poll_turn_events(
         self,
         *,
@@ -1081,12 +1123,7 @@ class ArkMaHttpClient:
                 last_activity = time.monotonic()
             terminal_seen = terminal_seen or batch_terminal
             if requires_action_ids and not saw_non_action_terminal and tool_executor is not None:
-                if max_tool_rounds is not None and tool_rounds >= max(1, max_tool_rounds):
-                    raise ArkMaClientError(
-                        f"Ark MA self-hosted tool continuation exceeded max_tool_rounds ({max_tool_rounds})",
-                        failure_kind="contract_rejected",
-                    )
-                resumed, new_anchor = self._execute_requires_action_round(
+                resumed, new_anchor = self._resume_requires_action_round(
                     session_id=session_id,
                     quoted=quoted,
                     session_thread_id=session_thread_id,
@@ -1099,6 +1136,9 @@ class ArkMaHttpClient:
                     cancel_event=cancel_event,
                     deadline=deadline,
                     remaining_fn=remaining,
+                    tool_rounds=tool_rounds,
+                    max_tool_rounds=max_tool_rounds,
+                    on_anchor=on_anchor,
                 )
                 if not resumed:
                     return collected
@@ -1106,8 +1146,6 @@ class ArkMaHttpClient:
                 if new_anchor:
                     anchor_event_id = new_anchor
                     anchor_seen = False
-                    if on_anchor is not None:
-                        on_anchor(new_anchor)
                 round_start_idx = len(collected)
                 tool_rounds += 1
                 terminal_seen = False
@@ -1127,10 +1165,6 @@ class ArkMaHttpClient:
                 raise
             status = str(session_state.get("status") or "").strip().lower()
             if status == "idle":
-                # Re-poll events after observing idle: in self-hosted tool mode,
-                # `status == "idle"` also signals `stop_reason.type == "requires_action"`,
-                # which may have landed after the preceding /events poll while a preamble
-                # agent.message was already collected.
                 try:
                     catchup_events = self._list_session_events(
                         session_id,
@@ -1164,12 +1198,7 @@ class ArkMaHttpClient:
                     last_activity = time.monotonic()
                 terminal_seen = terminal_seen or catchup_terminal
                 if catchup_requires_action and not catchup_non_action_terminal and tool_executor is not None:
-                    if max_tool_rounds is not None and tool_rounds >= max(1, max_tool_rounds):
-                        raise ArkMaClientError(
-                            f"Ark MA self-hosted tool continuation exceeded max_tool_rounds ({max_tool_rounds})",
-                            failure_kind="contract_rejected",
-                        )
-                    resumed, new_anchor = self._execute_requires_action_round(
+                    resumed, new_anchor = self._resume_requires_action_round(
                         session_id=session_id,
                         quoted=quoted,
                         session_thread_id=session_thread_id,
@@ -1182,6 +1211,9 @@ class ArkMaHttpClient:
                         cancel_event=cancel_event,
                         deadline=deadline,
                         remaining_fn=remaining,
+                        tool_rounds=tool_rounds,
+                        max_tool_rounds=max_tool_rounds,
+                        on_anchor=on_anchor,
                     )
                     if not resumed:
                         return collected
@@ -1189,8 +1221,6 @@ class ArkMaHttpClient:
                     if new_anchor:
                         anchor_event_id = new_anchor
                         anchor_seen = False
-                        if on_anchor is not None:
-                            on_anchor(new_anchor)
                     round_start_idx = len(collected)
                     tool_rounds += 1
                     terminal_seen = False

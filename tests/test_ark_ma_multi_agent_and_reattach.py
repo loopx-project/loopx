@@ -832,7 +832,9 @@ def test_ark_ma_idle_catchup_executes_requires_action_after_round0_preamble(
 
 
 def test_startup_sweep_reattaches_only_active_ark_ma_sessions(tmp_path: Path) -> None:
-    from loopx.chat_server import _recover_active_ark_ma_sessions_on_startup
+    from loopx.chat.ark_ma_reattach import (
+        recover_active_ark_ma_sessions_on_startup as _recover_active_ark_ma_sessions_on_startup,
+    )
 
     store = ChatSessionStore(tmp_path / "chat")
     ark_active = store.create_session(

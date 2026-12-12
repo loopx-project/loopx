@@ -7,9 +7,6 @@ from .control_plane.goals.acceptance_http import GoalAcceptanceRequestMixin
 
 import json
 import mimetypes
-import os
-import signal
-import threading
 import time
 import uuid
 from collections.abc import Callable, Mapping
@@ -1959,14 +1956,15 @@ def serve_chat(
     print("Todo writes: preview-locked on loopback", flush=True)
     if enable_goal_subagent_configuration:
         print("Goal sub-agent configuration: preview-locked opt-in enabled", flush=True)
+    from .chat.ark_ma_reattach import (
+        drain_active_turns_on_shutdown,
+        install_sigterm_shutdown_handler,
+        recover_active_ark_ma_sessions_on_startup,
+        restore_sigterm_shutdown_handler,
+    )
     if open_browser:
         webbrowser.open(url)
-    prev_sigterm = None
-    if threading.current_thread() is threading.main_thread() and hasattr(signal, "SIGTERM"):
-        def _handle_sigterm(_signum: int, _frame: object) -> None:
-            threading.Thread(target=server.shutdown, name="loopx-chat-sigterm", daemon=True).start()
-
-        prev_sigterm = signal.signal(signal.SIGTERM, _handle_sigterm)
+    prev_sigterm = install_sigterm_shutdown_handler(server)
     try:
         bindings = server.runtime_controller.project_contexts.conversation_bindings
         if bindings is not None:
@@ -1976,47 +1974,11 @@ def serve_chat(
         background_api.register_chat_background_services(server)
         server.background_services.start()
         server.chat_store.start_background_compaction()
-        _recover_active_ark_ma_sessions_on_startup(server.chat_store, server.runtime_controller)
+        recover_active_ark_ma_sessions_on_startup(server.chat_store, server.runtime_controller)
         server.serve_forever()
     except KeyboardInterrupt:
         print("Stopping LoopX Chat", flush=True)
     finally:
-        raw_drain = str(os.environ.get("LOOPX_CHAT_SHUTDOWN_DRAIN_SECONDS") or "").strip()
-        if raw_drain:
-            try:
-                drain_seconds = max(0.0, min(float(raw_drain), 300.0))
-            except ValueError:
-                drain_seconds = 0.0
-            if drain_seconds > 0:
-                deadline = time.monotonic() + drain_seconds
-                with server.runtime_controller.lock:
-                    pending = list(server.runtime_controller.turn_done_events.values())
-                for done in pending:
-                    rem = deadline - time.monotonic()
-                    if rem <= 0:
-                        break
-                    done.wait(timeout=rem)
-        if prev_sigterm is not None and threading.current_thread() is threading.main_thread():
-            signal.signal(signal.SIGTERM, prev_sigterm)
+        drain_active_turns_on_shutdown(server.runtime_controller)
+        restore_sigterm_shutdown_handler(prev_sigterm)
         server.server_close()
-
-
-def _recover_active_ark_ma_sessions_on_startup(
-    store: ChatSessionStore,
-    controller: ChatRuntimeController,
-) -> list[str]:
-    """Reattach in-flight Ark Managed Agent turns immediately after Core restart."""
-    recovered: list[str] = []
-    for _, session in store.iter_session_metadata():
-        if session.get("adapter_kind") != "ark_managed_agent":
-            continue
-        active_turn_id = session.get("active_turn_id")
-        session_id = str(session.get("session_id") or "").strip()
-        if not session_id or not isinstance(active_turn_id, str) or not active_turn_id.strip():
-            continue
-        try:
-            controller.recover_exited_turn(session_id, active_turn_id)
-            recovered.append(session_id)
-        except Exception:  # noqa: BLE001 - startup sweep must stay fail-open per session.
-            continue
-    return recovered

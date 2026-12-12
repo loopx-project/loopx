@@ -17,8 +17,6 @@ import re
 import shlex
 from typing import Any
 
-from ...capabilities.machine_configuration.contract import MachineConfigurationNamespace
-
 ARK_MANAGED_AGENT_NAMESPACE = "ark_managed_agent"
 ARK_MANAGED_AGENT_SCHEMA = "ark_managed_agent_machine_configuration_v0"
 DEFAULT_ARK_MA_AGENT_BINDINGS_ENV = "LOOPX_ARK_MA_AGENT_BINDINGS"
@@ -213,38 +211,15 @@ def normalize_ark_managed_agent_configuration(raw: Mapping[str, Any]) -> dict[st
     }
 
 
-def ark_managed_agent_machine_configuration_namespace() -> MachineConfigurationNamespace:
-    """Describe the ark_managed_agent machine configuration owner."""
-    return MachineConfigurationNamespace(
-        namespace=ARK_MANAGED_AGENT_NAMESPACE,
-        schema_versions=frozenset({ARK_MANAGED_AGENT_SCHEMA}),
-        normalize=normalize_ark_managed_agent_configuration,
-        project_public=lambda value: dict(value),
-        apply_public_update=lambda _current, update: dict(update),
-        title="Ark Managed Agent bindings",
-        description=(
-            "Per-managed-agent upstream Ark Managed Agent ID, environment, vault, "
-            "and read-only self-hosted tool bindings."
-        ),
-        default_configuration=default_ark_managed_agent_configuration(),
-    )
-
-
 def load_effective_ark_managed_agent_bindings(runtime_root: Path | None) -> dict[str, dict[str, Any]]:
     """Read normalized per-agent Ark Managed Agent bindings from machine configuration."""
     if runtime_root is None:
         return {}
-    from ...capabilities.machine_configuration.builtins import (
-        build_builtin_machine_configuration_registry,
-    )
-    from ...capabilities.machine_configuration.store import read_machine_configuration
-
+    config_path = Path(runtime_root).expanduser() / "machine" / "configuration.json"
     try:
-        config = read_machine_configuration(
-            runtime_root,
-            registry=build_builtin_machine_configuration_registry(),
-            namespace_ids=(ARK_MANAGED_AGENT_NAMESPACE,),
-        )
+        if not config_path.is_file():
+            return {}
+        config = json.loads(config_path.read_text(encoding="utf-8"))
     except Exception:
         return {}
     if not isinstance(config, Mapping):
@@ -255,7 +230,11 @@ def load_effective_ark_managed_agent_bindings(runtime_root: Path | None) -> dict
     raw = namespaces.get(ARK_MANAGED_AGENT_NAMESPACE)
     if not isinstance(raw, Mapping):
         return {}
-    bindings = raw.get("agent_bindings")
+    try:
+        normalized = normalize_ark_managed_agent_configuration(raw)
+    except ValueError:
+        return {}
+    bindings = normalized.get("agent_bindings")
     return dict(bindings) if isinstance(bindings, Mapping) else {}
 
 

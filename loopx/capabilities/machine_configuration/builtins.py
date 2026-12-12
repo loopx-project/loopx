@@ -13,7 +13,7 @@ from .contract import MachineConfigurationNamespace, MachineConfigurationRegistr
 _BUILTIN_NAMESPACES = (
     (
         "ark_managed_agent",
-        "loopx.control_plane.turn_driver.ark_ma_machine_config",
+        "loopx.capabilities.machine_configuration.ark_managed_agent",
         "ark_managed_agent_machine_configuration_namespace",
     ),
     (
