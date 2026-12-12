@@ -66,6 +66,12 @@ def resolve(runtime: Path, home: Path, slot: object, *, expected: str | None = N
             error_code="model_auth_unavailable", gate=None) from None
 
 
+def resolve_saved(runtime: Path, home: Path, session: Mapping[str, Any]) -> ModelSubscription:
+    """Observe the original pin without creating an authenticated process or changing login."""
+    saved = binding(session["managed_subscription"])
+    return resolve(runtime, home, saved["slot"], expected=saved["account_ref"])
+
+
 def prepare(environment: dict[str, str], config: dict[str, Any], *, eligible: bool) -> dict[str, Any]:
     from ...chat_agent import CodexChatAgentError
 

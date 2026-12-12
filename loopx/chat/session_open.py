@@ -1026,9 +1026,8 @@ class ChatSessionLifecycleMixin:
         if "managed_subscription" in session:
             if selected_agent != "codex" or not session.get("managed_agent_id") or quota_route:
                 raise ValueError("The selected subscription requires its original Codex conversation.")
-            saved = managed_subscription.binding(session["managed_subscription"])
-            subscription = managed_subscription.resolve(
-                self.coordination_runtime_root, selected_codex_home, saved["slot"], expected=saved["account_ref"])
+            subscription = managed_subscription.resolve_saved(
+                self.coordination_runtime_root, selected_codex_home, session)
             native_account_epoch = subscription.epoch
         elif selected_agent == "codex" and (
             active

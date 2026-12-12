@@ -861,6 +861,14 @@ class ManagedSessionTurn:
                     resumed = self.store.turn_for_client(session_id, client_id)
                     if resumed is not None:
                         return resumed, False
+            if _automatic and "managed_subscription" in row:
+                # A cold account observer can lag Chat on startup. Avoid reserving
+                # the one automatic operation while its owner cannot confirm it.
+                # Adapter launch still checks the binding again under its own guard.
+                from . import codex_context, managed_subscription
+
+                home = codex_context.checked_session_home(controller.codex_home, row)
+                managed_subscription.resolve_saved(controller.coordination_runtime_root, home, row)
             registry_path, _ = native_goal_source(controller, request["actor"]["goal_id"])
             commit = managed_session_goal_commit(store=self.store,
                 registry_path=registry_path, session_id=session_id)
