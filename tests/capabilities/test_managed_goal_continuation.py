@@ -577,6 +577,44 @@ def test_adopt_claim_lease_transfer_blocks_second_live_turn_and_preserves_first_
         )
         assert resumed["version"] == 2 and resumed["idempotency_key"] == "turn-exec-1"
 
+        # Variant 2: Turn 1 claims natively via claim_args (preparation path) and stays open.
+        # Lease must be bound to Turn 1's turn_instance_id immediately so Turn 2 cannot hijack it.
+        rc, added2 = run_cli(
+            "todo", "add", "--goal-id", "g1", "--role", "agent", "--priority", "P1",
+            "--task-class", "advancement_task", "--text", "Native claim work", "--execute",
+        )
+        assert rc == 0, added2
+        todo2 = added2["todo_id"]
+        req_native_1 = {"actor": {"goal_id": "g1", "agent_id": "worker"}, "todo_id": todo2, "turn_instance_id": "turn-native-1"}
+        claim_args = [
+            "todo", "claim", "--goal-id", "g1", "--todo-id", todo2,
+            "--agent-id", "worker", "--claimed-by", "worker",
+        ]
+        native_lease1 = steward_commands.acquire_steward_task_lease(
+            ctrl, req_native_1, "tn1", recovery=False, admission_retry=False, claim_args=claim_args,
+        )
+        assert native_lease1["idempotency_key"] == "turn-native-1"
+        assert native_lease1["version"] == 2 and native_lease1["lease_epoch"] == 2
+
+        # Same-Turn replay with identical claim_args/turn_id returns Turn 1's bound lease idempotently.
+        native_replay = steward_commands.acquire_steward_task_lease(
+            ctrl, req_native_1, "tn1", recovery=False, admission_retry=False, claim_args=claim_args,
+        )
+        assert native_replay["idempotency_key"] == "turn-native-1"
+        assert native_replay["version"] == 2 and native_replay["lease_epoch"] == 2
+
+        # Concurrent Turn 2 for the same agent (explicit selection, no claim_args) must be rejected
+        # and MUST leave Turn 1's lease proof intact on both file and sqlite backends.
+        req_native_2 = {"actor": {"goal_id": "g1", "agent_id": "worker"}, "todo_id": todo2, "turn_instance_id": "turn-native-2"}
+        with pytest.raises(steward_commands.NativeStewardCommandError):
+            steward_commands.acquire_steward_task_lease(
+                ctrl, req_native_2, "tn2", recovery=False, admission_retry=False, claim_args=None,
+            )
+        rc, inspected2 = run_cli("task-lease", "inspect", "--goal-id", "g1", "--todo-id", todo2)
+        assert rc == 0 and inspected2["active"] is True
+        assert inspected2["lease"]["idempotency_key"] == "turn-native-1"
+        assert inspected2["lease"]["version"] == 2 and inspected2["lease"]["lease_epoch"] == 2
+
 
 def _qualified_progress_execution(
     *,
