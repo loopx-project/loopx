@@ -396,6 +396,7 @@ export function createEffectRuntimeHandlers(
     ["goal.peer_coordination_digest.project", lazyHandler(() => import("./goals/peer_coordination_digest.ts"), ({projectPeerCoordinationDigest}) => projectPeerCoordinationDigest)],
     ["goal.operator_actions.project", lazyHandler(() => import("./goals/operator_actions.ts"), ({projectGoalOperatorActions}) => projectGoalOperatorActions)],
     ["goal.activation.migrate", lazyHandler(() => import("./goals/activation_migration.ts"), ({migrateGoalActivationMetadata}) => migrateGoalActivationMetadata)],
+    ["goal.global_registry_health.evaluate", lazyHandler(() => import("./goals/global_registry_health_policy.ts"), ({evaluateGlobalRegistryHealthPolicy}) => evaluateGlobalRegistryHealthPolicy)],
     ["goal.amendment.execute", lazyHandler(() => import("./goals/goal_amendment_authority.ts"), ({goalAmendmentLocal}) => goalAmendmentLocal)],
     ["goal.direction.execute", lazyHandler(() => import("./goals/direction_authority.ts"), ({directionLocal}) => directionLocal)],
     ["goal.amendment_proposal.admit", lazyHandler(() => import("./goals/goal_amendment_proposal.ts"), ({admitGoalAmendmentProposal}) => admitGoalAmendmentProposal)],
