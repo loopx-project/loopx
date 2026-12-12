@@ -2348,6 +2348,8 @@ export const zh = {
   'composer.images': (n: number) => `${n} 张图`,
   'composer.videos': (n: number) => `${n} 个视频`,
   'composer.files': (n: number) => `${n} 个文件`,
+  'composer.prioritize': '优先发送',
+  'composer.prioritizeHint': '能在当前轮接收时直接送达，否则排在下一轮最前面',
   'composer.sendNowHint': '打断当前这一轮，马上发送这条',
   'composer.sendNow': '立即发送',
   'composer.editQueued': '撤回到输入框里编辑',

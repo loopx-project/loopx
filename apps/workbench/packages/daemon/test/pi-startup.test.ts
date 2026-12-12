@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -176,12 +176,106 @@ test('legacy Pi pauses omit the input warning and still need explicit resume', a
     const liveActive = await session.goalState?.();
     assert.equal(liveActive?.status, 'active');
     assert.equal(liveActive?.objective, 'sample-project-maintenance');
-    assert.ok(goalSnapshots.some(g => g?.status === 'active'));
+    // Settlement resolves the prompt before the asynchronous card refresh.
+    const deadline = Date.now() + 2000;
+    while (!goalSnapshots.some(g => g?.status === 'active')) {
+      assert.ok(Date.now() < deadline, 'missing active goal notification');
+      await new Promise(resolve => setTimeout(resolve, 10));
+    }
     await session.controlGoal!('pause');
     const manual = await session.goalState?.();
     assert.equal(manual?.status, 'paused');
     assert.match(manual?.objective ?? '', /手动暂停/);
   } finally { await session.close(); rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('a restart reopens only a scheduled Workbench goal on its original idle Pi session, without sending input', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'pi-wake-'));
+  const cwd = join(dir, 'project');
+  const sessions = join(dir, 'sessions', '--project--');
+  const folder = join(cwd, '.loopx', 'pi');
+  for (const path of [sessions, folder]) mkdirSync(path, { recursive: true });
+  const sessionId = randomUUID();
+  const sessionFile = join(sessions, 'session_' + sessionId + '.jsonl');
+  const header = { type: 'session', version: 3, id: sessionId, cwd };
+  const key = piSessionKey(sessionFile);
+  const file = join(folder, key + '.json');
+  const store = new Store(dir);
+  const adapter = new PiRpcAdapter([process.execPath, fixture], {
+    PI_CODING_AGENT_DIR: dir, FAKE_PI_SESSION_FILE: sessionFile,
+  });
+  const started: Array<Parameters<typeof adapter.start>[0]> = [];
+  const start = adapter.start.bind(adapter);
+  adapter.start = opts => { started.push(opts); return start(opts); };
+  const manager = new ThreadManager(store, new Map([['pi', adapter]]), [cwd], new AttachmentStore(dir));
+  try {
+    const { id } = await manager.createThread({ agent: 'pi', cwd });
+    const hubTurnAt = '2026-01-01T01:00:00.000Z';
+    store.updateThread(id, { agentSessionId: sessionId, hubTurnAt });
+    const goal = { goalId: 'one', goalAgentId: 'pi', workspace: cwd, goalInstanceId: null, managedAgentId: null,
+      permission: 'workspace_auto' as const, basis: 'core' as const, goalMissing: false };
+    const hooks = { binding: () => goal, info: () => null, context: async () => '', refuse: () => null, requireOrdinaryTurn: async () => {} };
+    const core = { schemaVersion: 'loopx_pi_goal_bridge_v0', sessionKey: key, directory: cwd,
+      goalId: goal.goalId, agentId: 'agent', terminal: false, pauseReason: '', generation: 3, autoResume: true };
+    const pendingWake = { goalId: 'one', agentId: 'agent', generation: 3, dueAt: Date.now() + 120_000, threadId: id };
+    const bridge = { ...core, pendingWake };
+    writeFileSync(sessionFile, JSON.stringify(header) + '\n');
+    writeFileSync(file, JSON.stringify(bridge));
+    await manager.restoreGoalWakes(); // no daemon binding
+    assert.equal(started.length, 0, "missing binding");
+    manager.loopx = hooks;
+    for (const changes of [{ pendingWake: null }, { generation: 4 }, { agentId: 'other' }, { autoResume: false },
+      { terminal: true }, { pauseReason: 'aborted' }, { goalId: 'other' }, { sessionKey: 'other' },
+      { pendingWake: { ...pendingWake, threadId: 'foreign' } }, { pendingWake: { ...pendingWake, dueAt: 'bad' } }]) {
+      writeFileSync(file, JSON.stringify({ ...bridge, ...changes }));
+      await manager.restoreGoalWakes();
+      assert.equal(started.length, 0, JSON.stringify(changes));
+    }
+    writeFileSync(file, JSON.stringify(bridge));
+    writeFileSync(sessionFile, JSON.stringify({ ...header, id: 'wrong' }) + '\n');
+    await manager.restoreGoalWakes();
+    writeFileSync(sessionFile, JSON.stringify(header) + '\n');
+    assert.equal(started.length, 0, 'header');
+    goal.goalMissing = true;
+    await manager.restoreGoalWakes();
+    assert.equal(started.length, 0, 'orphan');
+    goal.goalMissing = false;
+    store.setThreadProgress(id, { doneAt: hubTurnAt });
+    await manager.restoreGoalWakes();
+    assert.equal(started.length, 0, 'done');
+    store.setThreadProgress(id, { doneAt: null });
+    for (const patch of [{ externalAt: '2026-01-02' }, { archivedAt: hubTurnAt },
+      { workMode: 'plan' as const }, { status: 'running' as const }, { status: 'error' as const }]) {
+      store.updateThread(id, patch);
+      await manager.restoreGoalWakes();
+      assert.equal(started.length, 0, JSON.stringify(patch));
+      store.updateThread(id, { externalAt: null, archivedAt: null, workMode: 'execute', status: 'idle' });
+    }
+    const inspect = adapter.pendingGoalWake.bind(adapter);
+    adapter.pendingGoalWake = async opts => {
+      const wake = await inspect(opts);
+      store.setThreadProgress(id, { doneAt: hubTurnAt });
+      return wake;
+    };
+    await manager.restoreGoalWakes();
+    adapter.pendingGoalWake = inspect;
+    store.setThreadProgress(id, { doneAt: null });
+    assert.equal(started.length, 0);
+    const before = manager.listEvents(id, 0).length;
+    await Promise.all([manager.restoreGoalWakes(), manager.restoreGoalWakes()]);
+    await manager.restoreGoalWakes();
+    assert.equal(started.length, 1);
+    assert.equal(started[0].resumeId, sessionId);
+    assert.equal(started[0].workbenchThreadId, id);
+    assert.deepEqual(started[0].goalWake, { ...pendingWake, sessionKey: key });
+    assert.equal(store.getThread(id)?.agentSessionId, sessionId);
+    assert.equal(store.getThread(id)?.status, 'idle');
+    assert.ok(manager.listEvents(id, 0).slice(before).every(e => e.type !== 'turn.started'));
+  } finally {
+    await manager.shutdown();
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test('Pi messages keep the active goal and deliver once when native continuation wins the prompt race', { timeout: 10_000 }, async () => {
@@ -334,6 +428,126 @@ const waitUntil = async (condition: () => boolean, label = 'condition') => {
     await new Promise(resolve => setTimeout(resolve, 15));
   }
 };
+
+test('Pi sees pending input until the final queue item is withdrawn or delivered', { timeout: 10_000 }, async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'pi-waiting-'));
+  const store = new Store(dir);
+  const log = join(dir, 'queue-path');
+  const adapter = new PiRpcAdapter([process.execPath, fixture], { FAKE_PI_QUEUE_LOG: log });
+  const manager = new ThreadManager(store, new Map([['pi', adapter]]), [dir], new AttachmentStore(dir));
+  try {
+    const { id } = await manager.createThread({ agent: 'pi', cwd: dir });
+    await manager.startTurn(id, { text: 'first' });
+    await waitUntil(() => existsSync(log + '1'), 'first statistics request');
+    const marker = readFileSync(log + '1', 'utf8');
+    assert.ok(marker);
+    assert.equal(existsSync(marker), false);
+    const enqueue = async (text: string) => {
+      const result = await manager.startTurn(id, { text, queue: true, fromUser: true });
+      assert.ok('queued' in result);
+      assert.equal(existsSync(marker), true);
+      return result.id;
+    };
+    const first = await enqueue('edit me');
+    const last = await enqueue('take back');
+    manager.removeQueued(id, first);
+    assert.equal(existsSync(marker), true);
+    manager.removeQueued(id, last);
+    assert.equal(existsSync(marker), false);
+    await enqueue('delivered');
+    writeFileSync(log + '1.release', '');
+    await waitUntil(() => existsSync(log + '2'), 'queued statistics request');
+    const events = () => manager.listEvents(id, 0);
+    assert.ok(events().some(e => e.type === 'message.delta' && String(e.data.text).includes('delivered')));
+    assert.equal(existsSync(marker), true);
+    writeFileSync(log + '2.release', '');
+    await waitUntil(() => store.getThread(id)?.status === 'idle', 'delivery settled');
+    assert.equal(existsSync(marker), false);
+    assert.equal(events().filter(e => e.type === 'turn.done').length, 2);
+  } finally {
+    await manager.shutdown();
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+for (const { source, keepQueue, reject = '', bound = true } of [
+  { source: 'extension', keepQueue: false },
+  { source: 'prompt', keepQueue: false },
+  { source: 'extension', keepQueue: true },
+  { source: 'extension', keepQueue: false, reject: 'catalog' },
+  { source: 'extension', keepQueue: false, reject: 'pause' },
+  { source: 'extension', keepQueue: false, reject: 'binding' },
+  { source: 'extension', keepQueue: false, reject: 'readback' },
+  { source: 'extension', keepQueue: false, bound: false },
+]) {
+  test(`Pi settlement with ${bound ? source : 'no binding'} and ${keepQueue ? 'keepQueue' : 'Stop'}${reject && ' after rejected ' + reject}`, { timeout: 10_000 }, async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'pi-stop-'));
+    const log = join(dir, 'stats');
+    const sessionFile = join(dir, 'session.jsonl');
+    const key = piSessionKey(sessionFile);
+    const bridge = join(dir, key + '.json');
+    const binding = { schemaVersion: 'loopx_pi_goal_bridge_v0', sessionKey: key, goalId: 'docs', autoResume: true };
+    if (bound) writeFileSync(bridge, JSON.stringify(binding));
+    const store = new Store(dir);
+    const adapter = new PiRpcAdapter([process.execPath, fixture], {
+      LOOPX_PI_STATE_DIR: dir, FAKE_PI_SESSION_FILE: sessionFile, FAKE_PI_BRIDGE_FILE: bridge,
+      FAKE_PI_QUEUE_LOG: log, FAKE_PI_LOOPX_SOURCE: source, FAKE_PI_REJECT_STOP: reject,
+    });
+    const manager = new ThreadManager(store, new Map([['pi', adapter]]), [dir], new AttachmentStore(dir));
+    try {
+      const { id } = await manager.createThread({ agent: 'pi', cwd: dir });
+      await manager.startTurn(id, { text: 'first' });
+      await waitUntil(() => existsSync(log + '1'), 'waiting on stats after agent_settled');
+      const marker = readFileSync(log + '1', 'utf8');
+      const queued = await manager.startTurn(id, { text: 'queued', queue: true, fromUser: true });
+      assert.ok('queued' in queued);
+      if (reject) {
+        // Exercise an unreadable binding before discovery and a malformed
+        // readback after a successful command acknowledgement.
+        if (reject === 'binding') {
+          rmSync(bridge);
+          mkdirSync(bridge);
+        }
+        await assert.rejects(manager.cancelTurn(id), /unavailable/);
+        if (reject === 'binding' || reject === 'readback') {
+          rmSync(bridge, { recursive: true });
+          writeFileSync(bridge, JSON.stringify(binding));
+        }
+        const [restored] = manager.threadView(id).queued;
+        assert.equal(restored?.id, queued.id);
+        assert.ok(restored?.error);
+        assert.equal(existsSync(log + '.pause'), reject === 'pause' || reject === 'readback');
+        assert.equal(existsSync(marker), true);
+        writeFileSync(log + '1.release', '');
+        await waitUntil(() => store.getThread(id)?.status === 'idle', 'failed Stop returned');
+        assert.equal(existsSync(marker), true);
+      }
+      assert.deepEqual((await manager.cancelTurn(id, { keepQueue })).dropped, keepQueue ? [] : ['queued']);
+      const pause = bound && !keepQueue && source === 'extension';
+      if (reject) assert.deepEqual(manager.threadView(id).queued, []);
+      assert.equal(existsSync(log + '.pause'), pause);
+      if (pause) assert.equal(readFileSync(log + '.pause', 'utf8'), 'true');
+      assert.equal(existsSync(bridge), bound);
+      if (bound) assert.deepEqual(JSON.parse(readFileSync(bridge, 'utf8')), pause
+        ? { ...binding, autoResume: false, pauseReason: 'explicit_pause' } : binding);
+      writeFileSync(log + '1.release', '');
+      if (keepQueue) {
+        await waitUntil(() => existsSync(log + '2'), 'queued turn');
+        assert.equal(existsSync(marker), true);
+        writeFileSync(log + '2.release', '');
+      }
+      await waitUntil(() => store.getThread(id)?.status === 'idle', 'settlement');
+      assert.equal(existsSync(marker), false);
+      assert.equal(manager.listEvents(id, 0).filter(e => e.type === 'turn.started').length, keepQueue ? 2 : 1);
+    } finally {
+      writeFileSync(log + '1.release', '');
+      await manager.shutdown();
+      store.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+}
 
 for (const overlap of ['admission', 'context'] as const) {
   test(`queued guidance survives Pi continuation during ${overlap} lookup`, { timeout: 12_000 }, async () => {

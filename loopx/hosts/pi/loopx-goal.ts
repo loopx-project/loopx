@@ -29,6 +29,7 @@ import { StringEnum } from "@earendil-works/pi-ai";
 import { Text } from "@earendil-works/pi-tui";
 import { execFile as execFileCallback } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import { existsSync } from "node:fs";
 import { promisify } from "node:util";
 import { Type } from "typebox";
 import {
@@ -270,7 +271,12 @@ export default function (pi: ExtensionAPI) {
   // One loop per extension instance. Session services (store, idle probe,
   // notify) are bound per key on every event, and `session_shutdown` disposes
   // the whole instance so no old session can keep continuing.
+  const workbenchThreadId = process.env.LOOPX_WORKBENCH_PI_PROCESS_OWNER
+    ? process.env.LOOPX_WORKBENCH_PI_THREAD : undefined;
+  const queueMarker = workbenchThreadId && process.env.LOOPX_WORKBENCH_PI_PENDING_INPUT;
   const loop = createGoalLoop({
+    workbenchThreadId,
+    hasQueuedInput: () => !!queueMarker && existsSync(queueMarker),
     quotaProbe: probeLoopxQuota,
     sendMessage: (prompt: string) => {
       pi.sendUserMessage(prompt, { deliverAs: "followUp", triggerTurn: true });
@@ -613,6 +619,20 @@ export default function (pi: ExtensionAPI) {
       };
     },
   });
+
+  // Restore the original timer, never /resume or a synthetic user message.
+  // The native session and the saved binding must both match the hub's snapshot.
+  const wakeRequest = workbenchThreadId && process.env.LOOPX_WORKBENCH_PI_WAKE;
+  if (wakeRequest) {
+    pi.on("session_start", async (_event, ctx) => {
+      if (ctx.mode !== "rpc" || !ctx.sessionManager.getSessionFile()) return;
+      const wake = parseJsonObject(wakeRequest);
+      if (!wake || wake.threadId !== workbenchThreadId || wake.sessionKey !== keyFor(ctx) ||
+          wake.sessionId !== ctx.sessionManager.getSessionId()) return;
+      const { key } = bindContext(ctx);
+      await loop.restore(key, wake);
+    });
+  }
 
   // When the agent settles and a goal is bound, let LoopX decide the next move.
   pi.on("agent_settled", async (_event, ctx) => {

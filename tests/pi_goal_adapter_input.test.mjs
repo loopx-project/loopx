@@ -64,7 +64,7 @@ async function harness(t, { prime = true } = {}) {
   extension(pi);
   const ctx = {
     cwd: directory, isIdle: () => idle,
-    sessionManager: { getSessionFile: () => file },
+    sessionManager: { getSessionFile: () => file, getSessionId: () => "synthetic-session" },
     ui: { setWidget() {}, notify: (message, kind) => notices.push({message, kind}) },
   };
   const emit = (name, event = {}) => events.get(name)?.({type: name, ...event}, ctx);
@@ -95,6 +95,82 @@ async function harness(t, { prime = true } = {}) {
     restart: async () => { await emit("session_shutdown"); extension(pi); },
     busy: () => { idle = false; }, probes: () => probes};
 }
+
+function workbenchEnvironment(t) {
+  const keys = ["LOOPX_WORKBENCH_PI_PROCESS_OWNER", "LOOPX_WORKBENCH_PI_THREAD",
+    "LOOPX_WORKBENCH_PI_WAKE", "LOOPX_WORKBENCH_PI_PENDING_INPUT"];
+  const previous = keys.map(k => process.env[k]);
+  t.after(() => keys.forEach((k, i) => {
+    if (previous[i] == null) delete process.env[k];
+    else process.env[k] = previous[i];
+  }));
+  process.env.LOOPX_WORKBENCH_PI_PROCESS_OWNER = "hub";
+  process.env.LOOPX_WORKBENCH_PI_THREAD = "thread";
+  delete process.env.LOOPX_WORKBENCH_PI_WAKE;
+  delete process.env.LOOPX_WORKBENCH_PI_PENDING_INPUT;
+}
+
+test("Workbench shutdown cancels a queue wait even if the pending check fires after withdrawal", async t => {
+  workbenchEnvironment(t);
+  const h = await harness(t, {prime: false});
+  const marker = path.join(h.directory, "queued");
+  process.env.LOOPX_WORKBENCH_PI_PENDING_INPUT = marker;
+  await fs.writeFile(marker, "");
+  await h.restart();
+  h.ctx.mode = "rpc";
+  const check = Promise.withResolvers();
+  t.mock.method(globalThis, "setTimeout", callback => {
+    check.resolve(callback);
+    return {unref() {}};
+  });
+  await h.settle();
+  const retry = await check.promise;
+  assert.equal(h.probes(), 0);
+  await h.emit("session_shutdown");
+  await fs.unlink(marker);
+  await retry();
+  assert.equal(h.probes(), 0);
+  assert.deepEqual(h.outgoing, []);
+  assert.equal((await h.read()).autoResume, true);
+});
+
+test("Workbench restart restores only the original RPC session timer and calls Quota before the next message", async t => {
+  workbenchEnvironment(t);
+  const h = await harness(t, {prime: false});
+  const normal = cliReply;
+  cliReply = () => ({ should_run: false, scheduler_hint: {
+    action: "backoff_until_state_change", cold_path_detail: { local_scheduler: { recommended_interval_minutes: 3 } },
+  } });
+  await h.settle();
+  const state = await h.read();
+  assert.equal(state.pendingWake.threadId, "thread");
+  const wake = { ...state.pendingWake, sessionKey: state.sessionKey, sessionId: "synthetic-session" };
+  cliReply = normal;
+  const timers = [];
+  t.mock.method(globalThis, "setTimeout", (callback, ms) => {
+    timers.push({callback, ms});
+    return {unref() {}};
+  });
+  h.ctx.mode = "rpc";
+  for (const change of [{sessionKey: "wrong"}, {sessionId: "wrong"}, {generation: 999}, {agentId: "other"}, {dueAt: 42}]) {
+    process.env.LOOPX_WORKBENCH_PI_WAKE = JSON.stringify({...wake, ...change});
+    await h.restart();
+    await h.emit("session_start");
+    assert.equal(timers.length, 0);
+  }
+  process.env.LOOPX_WORKBENCH_PI_WAKE = JSON.stringify(wake);
+  await h.restart();
+  await h.emit("session_start");
+  await h.emit("session_start");
+  assert.equal(h.probes(), 0);
+  assert.equal(h.outgoing.length, 0);
+  assert.equal(timers.length, 1);
+  assert.ok(timers[0].ms > 0 && timers[0].ms <= 180_000);
+  await timers[0].callback();
+  assert.equal(h.probes(), 1);
+  assert.deepEqual(h.outgoing, ["Synthetic task body"]);
+  assert.equal((await h.read()).pendingWake, null);
+});
 
 test("RPC settlement releases the hub before a quota probe finishes and honors intervening input",
   {timeout: 5000}, async t => {

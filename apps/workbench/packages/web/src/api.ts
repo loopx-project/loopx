@@ -1179,6 +1179,7 @@ export interface ChildTaskReport {
 }
 
 export interface QueuedMessage {
+  prioritize?: boolean;
   channel?: TurnChannel;
   childTaskReport?: ChildTaskReport;
   targets?: string[];

@@ -92,3 +92,55 @@ def test_explicit_clear_write_scope_keeps_working(tmp_path: Path) -> None:
     assert _write_scope(registry) == ["src/"]
     configure_goal(registry_path=registry, goal_id="selected", clear_write_scope=True, execute=True)
     assert _write_scope(registry) == []
+
+
+@pytest.mark.parametrize(
+    ("kwarg", "expected_flag", "bad_values", "execute"),
+    [
+        ("clear_agent_profiles", "--clear-agent-profile", [","], True),
+        ("clear_agent_work_modes", "--clear-agent-work-mode", [","], True),
+        ("clear_todo_lifecycle_authority", "--clear-todo-lifecycle-authority", [","], True),
+        ("clear_agent_profiles", "--clear-agent-profile", [""], True),
+        ("clear_agent_profiles", "--clear-agent-profile", [" , "], True),
+        ("clear_agent_profiles", "--clear-agent-profile", [","], False),
+    ],
+)
+def test_delimiter_only_clear_agent_lists_are_rejected(
+    tmp_path: Path, kwarg: str, expected_flag: str, bad_values: list[str], execute: bool
+) -> None:
+    registry = _registry(tmp_path)
+    before = registry.read_bytes()
+    with pytest.raises(
+        ValueError, match=f"{expected_flag} contained only empty or delimiter-only values"
+    ):
+        configure_goal(
+            registry_path=registry, goal_id="selected", execute=execute, **{kwarg: bad_values}
+        )
+    assert registry.read_bytes() == before
+
+
+@pytest.mark.parametrize(
+    ("bad_values", "execute"),
+    [
+        ([","], True),
+        ([""], False),
+        ([" , "], True),
+    ],
+)
+def test_delimiter_only_append_write_scope_is_rejected(
+    tmp_path: Path, bad_values: list[str], execute: bool
+) -> None:
+    registry = _registry(tmp_path)
+    configure_goal(
+        registry_path=registry, goal_id="selected",
+        write_scope=["src/"], replace_write_scope=True, execute=True,
+    )
+    assert _write_scope(registry) == ["src/"]
+    before = registry.read_bytes()
+    with pytest.raises(ValueError, match="--write-scope contained only empty"):
+        configure_goal(
+            registry_path=registry, goal_id="selected",
+            write_scope=bad_values, replace_write_scope=False, execute=execute,
+        )
+    assert registry.read_bytes() == before
+    assert _write_scope(registry) == ["src/"]

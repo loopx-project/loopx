@@ -4,7 +4,10 @@ import argparse
 import shlex
 from collections.abc import Callable, Mapping
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from .turn_action_selection import NativeTaskSelector
 
 from ..control_plane.effect_runtime import effect_runtime_request_scope
 from ..control_plane.goals.first_party_host_admission import (
@@ -57,6 +60,7 @@ def handle_turn_command(
     native_host_runner: Callable[..., dict[str, Any]] | None = None,
     native_session_binding_resolver: Callable[[Mapping[str, Any]], dict[str, Any]] | None = None,
     native_host_usage_readback: Callable[[], Mapping[str, Any] | None] | None = None,
+    native_task_selector: NativeTaskSelector | None = None,
     native_execution_preparer: Callable[[Mapping[str, Any]], str | None] | None = None,
     native_completion_lease_resolver: Callable[[], Mapping[str, Any]] | None = None,
     native_task_validator: Callable[[Mapping[str, Any], Mapping[str, Any]], Mapping[str, Any]] | None = None,
@@ -74,6 +78,7 @@ def handle_turn_command(
             native_host_runner=native_host_runner,
             native_session_binding_resolver=native_session_binding_resolver,
             native_host_usage_readback=native_host_usage_readback,
+            native_task_selector=native_task_selector,
             native_execution_preparer=native_execution_preparer,
             native_completion_lease_resolver=native_completion_lease_resolver,
             native_task_validator=native_task_validator,
@@ -91,6 +96,7 @@ def _handle_turn_command_scoped(
     native_host_runner: Callable[..., dict[str, Any]] | None = None,
     native_session_binding_resolver: Callable[[Mapping[str, Any]], dict[str, Any]] | None = None,
     native_host_usage_readback: Callable[[], Mapping[str, Any] | None] | None = None,
+    native_task_selector: NativeTaskSelector | None = None,
     native_execution_preparer: Callable[[Mapping[str, Any]], str | None] | None = None,
     native_completion_lease_resolver: Callable[[], Mapping[str, Any]] | None = None,
     native_task_validator: Callable[[Mapping[str, Any], Mapping[str, Any]], Mapping[str, Any]] | None = None,
@@ -153,6 +159,8 @@ def _handle_turn_command_scoped(
             raise ValueError("a native completion lease requires its original host connection")
         if native_host_usage_readback is not None and native_host_runner is None:
             raise ValueError("a native usage readback requires its original host connection")
+        if native_task_selector is not None and (native_host_runner is None or native_task_validator is None):
+            raise ValueError("native task selection requires the original host and task validator")
         if native_task_validator is not None and native_host_runner is None:
             raise ValueError("a native task validator requires its original host connection")
         if native_execution_preparer is not None and native_host_runner is None:
@@ -517,7 +525,7 @@ def _handle_turn_command_scoped(
             from .turn_action_selection import resolve_fresh_turn
             decision_owner, fresh = resolve_fresh_turn(
                 args, read_owner=read_decision_owner, registry_path=registry_path,
-                runtime_root=runtime_root, goal_ref=goal_ref,
+                runtime_root=runtime_root, goal_ref=goal_ref, native_selector=native_task_selector,
             )
             operator_inbox_urgency_projector = decision_owner.operator_inbox_urgency_projector
             scheduler_context = decision_owner.scheduler_execution_context
