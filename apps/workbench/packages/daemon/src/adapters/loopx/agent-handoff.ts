@@ -121,12 +121,16 @@ export class AgentHandoff {
         const { source } = ready;
         const { parked, schedules, resume, autoHandover } = manager.handoffContinuation(id);
         requireHandoff(!parked && !schedules && !resume && !autoHandover, 'continuation');
-        await this.verifyPause(manager, id, ready);
         if (autoContinue) {
-          const activating = ready.phase === 'activating' ? ready : save({ ...ready, phase: 'activating', autoContinue });
           await this.core.cadence(source);
-          const session = await this.core.activate(activating);
+          const session = await this.core.activate(ready, async () => {
+            // Preserve the release fence for fresh proof until an enable can actually be sent.
+            await this.verifyPause(manager, id, ready);
+            if (ready.phase !== 'activating') save({ ...ready, phase: 'activating', autoContinue });
+          });
           manager.observeActivity(id, session.last_activity_at ?? session.updated_at);
+        } else {
+          await this.verifyPause(manager, id, ready);
         }
         return { handoff: save({ ...ready, phase: 'completed', autoContinue }) };
       };

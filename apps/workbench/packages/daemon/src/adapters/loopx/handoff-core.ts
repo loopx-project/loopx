@@ -283,13 +283,17 @@ export class HandoffCore {
   }
 
   /** No manual model kick. Native admission honors the existing clock, lease and budget. */
-  async activate(checkpoint: HandoffCheckpoint) {
+  async activate(checkpoint: HandoffCheckpoint, beforeEnable: () => Promise<void>) {
     const { sessionId, source } = checkpoint;
-    requireHandoff(checkpoint.phase === 'activating' && checkpoint.autoContinue && sessionId, 'receiver');
+    requireHandoff((checkpoint.phase === 'releasing' || checkpoint.phase === 'activating') && checkpoint.autoContinue && sessionId, 'receiver');
     const { session, active_turn } = await this.receiver(checkpoint);
     await this.confirmDetached(checkpoint);
-    if ((await this.continuation(checkpoint)).continue_goal) return session; // interrupted after a successful enable
+    if ((await this.continuation(checkpoint)).continue_goal) {
+      requireHandoff(checkpoint.phase === 'activating', 'receiver');
+      return session; // interrupted after a successful enable
+    }
     requireHandoff(session.status === 'ready' && !session.active_turn_id && !active_turn, 'receiver');
+    await beforeEnable();
     await this.request(`/api/chat/sessions/${sessionId}/native-turn`, { agent_id: source.agentId, continue_goal: true });
     requireHandoff((await this.continuation(checkpoint)).continue_goal, 'activation');
     return session;

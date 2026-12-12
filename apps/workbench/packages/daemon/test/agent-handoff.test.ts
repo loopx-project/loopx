@@ -66,7 +66,7 @@ async function setup(t: TestContext, host: 'agy' | 'pi' = 'agy') {
   const registryGoal = () => JSON.parse(readFileSync(registry, 'utf8')).goals[0];
   const patchGoal = (patch: object) => writeFileSync(registry, JSON.stringify({ goals: [{ ...registryGoal(), ...patch }] }));
   const facts = { state: pi ? 'unknown' : 'idle', reason: pi ? 'unsupported_host' : '', repause: false, clash: false, peerState: '', peerAfter: '', peerDrift: false, incomplete: false, read: true, late: false, changedModel: false,
-    reread: false, subscription: '', denySlot: false, driftSlot: false, native: true, preflight: 'eligible', prepares: 0, failReadback: false, lostAck: false, enables: 0, opens: 0, turns: 0, instance: 'edition', actor: 'writer' };
+    afterReleaseRead: undefined as (() => void) | undefined, reread: false, subscription: '', denySlot: false, driftSlot: false, native: true, preflight: 'eligible', prepares: 0, failReadback: false, lostAck: false, enables: 0, opens: 0, turns: 0, instance: 'edition', actor: 'writer' };
   const target = { last_activity_at: new Date(Date.now() - 5_000).toISOString(), goal_id: 'book', managed_agent_id: 'writer', channel_id: 'agent.writer', session_id: receiver,
     goal_instance_id: 'edition', session_mode: 'managed_runtime', agent_id: 'codex', executor_endpoint_id: 'codex',
     agent_model_id: model, agent_reasoning_effort: effort, active_turn_id: null, status: 'ready', continue_goal: false };
@@ -110,6 +110,7 @@ async function setup(t: TestContext, host: 'agy' | 'pi' = 'agy') {
         return ok({ schema_version: 'loopx_chat_store_v1', active_turn: null, messages,
           session: { ...target, ...(facts.driftSlot ? { subscription_slot: 'foreign' } : {}), managed_agent_id: facts.actor, agent_model_id: facts.changedModel ? 'substitution' : model } });
       case '/api/chat/sessions/' + receiver + '/native-turn':
+        if (released && !body) facts.afterReleaseRead?.();
         if (body?.prepare_continuation) {
           assert.deepEqual(body, { agent_id: 'writer', prepare_continuation: true });
           assert.equal(target.continue_goal, false);
@@ -135,8 +136,8 @@ async function setup(t: TestContext, host: 'agy' | 'pi' = 'agy') {
         assert.equal(page.receiver, receiver);
         assert.equal(page.session_id, sessionId);
         if (pi) {
-          assert.equal(page.text, 'Found typos');
-          assert.equal(page.events, 2);
+          assert.equal(page.text, facts.reread ? 'Latest revision' : 'Found typos');
+          assert.equal(page.events, facts.reread ? 3 : 2);
           assert.equal(page.turn, 1);
           if (facts.repause) pause({ generation: 9 });
         }
@@ -673,4 +674,43 @@ test('Pi handoff requires a matching explicit pause, no pending wake, and unambi
   assert.equal(facts.opens, 1);
   assert.equal(facts.enables, 0);
   assert.equal(registryGoal().released, undefined);
+});
+
+for (const change of ['resume', 'generation', 'append']) {
+  test('Pi stays fenced if the source changes during the last admission read: ' + change, async t => {
+    const { call, selection, facts, pause, append, target, manager, thread, service } = await setup(t, 'pi');
+    const input = await selection();
+    let reads = 0;
+    facts.afterReleaseRead = () => {
+      if (++reads !== 2) return;
+      if (change === 'append') append('Latest revision');
+      else pause(change === 'resume' ? { autoResume: true } : { generation: 9 });
+    };
+    const result = await call(input);
+    assert.equal(facts.enables, 0);
+    assert.equal(reads, 2);
+    assert.equal(result.code, change === 'resume' ? 'handoff_host_wake' : 'handoff_changed');
+    assert.equal(target.continue_goal, false);
+    assert.equal(service.binding(thread.id)?.handoff?.phase, 'releasing');
+    assert.throws(() => manager.requireSourceAvailable(thread.id));
+    if (change === 'append') {
+      facts.reread = true;
+      assert.equal((await call(await selection())).handoff.phase, 'completed');
+      assert.equal(facts.opens, 1);
+      assert.equal(facts.turns, 2);
+      assert.equal(facts.enables, 1);
+    }
+  });
+}
+
+test('a lost Pi enable acknowledgement recovers without another enable or proof turn', async t => {
+  const { call, selection, facts, target } = await setup(t, 'pi');
+  const input = await selection();
+  facts.lostAck = true;
+  assert.equal((await call(input)).status, 502);
+  assert.equal(target.continue_goal, true);
+  assert.equal((await call(input)).handoff.phase, 'completed');
+  assert.equal(facts.opens, 1);
+  assert.equal(facts.turns, 1);
+  assert.equal(facts.enables, 1);
 });
