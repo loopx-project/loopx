@@ -24,9 +24,12 @@
 1. 一个策略 owner（quota）保存上限；一个测量 owner（run history 上的 usage 读模型）
    提供已观测花费。准入在它本来就会持有的锁内同时读取两者与 slot 账。
 2. 只有当本次启动携带**同一计量单位、可执行的本次启动上界**时，上限才能被称作"硬上限"：
-   例如 provider 强制的 token 预算，或启动方实际施加并可读回的等价宿主约束。一个配置数字
-   不是上界。硬上限下缺少可执行上界的启动以 `spend_launch_bound_unavailable` 拒绝；该
-   scope 也可以显式声明为软模式——软模式只叫停下一次启动，不能叫停正在进行的那次。
+   例如 provider 强制的 token 预算，或启动方实际施加并可读回的等价宿主约束。上界属于本次
+   Turn 的 Host 启动者：启动方把它写进该 Turn 的 Host 请求，Host 结果必须回显 LoopX 为该
+   Turn 派生的 readback id，否则结果被拒绝。选定的 Host 还必须在其启动器旁随发行物携带一份
+   绑定本次确切命令的能力声明；该声明在任何预留或 Host 启动之前核对，操作员不能通过命令行
+   提供声明，也不能把金额抬到它声明的单位上限之上。操作员估算不是上界：软模式仅把它当作提示
+   数字；硬上限下没有启动方的可执行上界就不准入，以 `spend_launch_bound_unavailable` 拒绝。
 3. 未测量或损坏的花费不等于零。配置上限后，若已观测花费无法证明，准入以
    `spend_measurement_unreadable` 拒绝（token 历史仅部分覆盖时为
    `spend_measurement_incomplete`）。只有软模式 scope 可以记录
@@ -177,6 +180,13 @@ usage 读模型位置不变。准入是"一个纯函数加一次持久写"，因
 次启动的美元上界：美元硬上限要求宿主强制的美元或 token 价格上界，否则拒绝。该声明是
 数据，不是策略例外：宿主不能靠声称"做不到"来放宽上限。
 
+M1 的声明是随启动器发行的 `loopx_host_bound_capability_v0` JSON 文件，路径为
+`<launcher>.loopx-host-bound.json`。它写明解析后的启动路径、它所覆盖的确切 argv 摘要、
+每个可强制单位的一条 `{unit, max_amount}` 上界，以及它回显的
+`spend_launch_bound_readback` 字段。LoopX 从即将启动的启动器推导该路径，永不接受操作员
+给出的路径。声明缺失、不可读、形状错误、绑定到另一命令或超出单位上限时，硬模式在准入前
+拒绝，零预留且 Host 不启动；只接受现有请求协议的普通适配器因此不能冒充硬模式。
+
 ## 6. 备选方案
 
 | 方案 | 不采用的原因 |
@@ -219,7 +229,7 @@ usage 读模型位置不变。准入是"一个纯函数加一次持久写"，因
 | CONCURRENCY | 预留阻止并发超用 | 对同一剩余边界并发两次准入 | 恰有一次准入，另一次拒绝或重放 | 单宿主 |
 | UNREADABLE | 未知测量失败关闭 | 窗口内存在损坏的 `run_usage_v0` 行 | `deny`，原因 `spend_measurement_unreadable`；除决策记录外不写状态 | 不覆盖 provider 侧丢失 |
 | HARD-WARNING | 硬模式忽略告警放行 | 硬模式 scope 配置 `admit_with_warning`，历史不可读且启动上界有效 | `deny`，原因为 `spend_measurement_unreadable`；token 历史仅部分覆盖时为 `spend_measurement_incomplete` | 使用合成 usage 行 |
-| HARD-BOUND | 硬模式要求可执行上界 | 硬模式 scope，启动方只给出配置估算 | `deny`，原因 `spend_launch_bound_unavailable`；同一数字在软模式只作提示 | 使用桩启动方 |
+| HARD-BOUND | 硬模式要求可执行上界 | 先：硬模式 scope 下启动方只给出操作员估算；再：同一 scope 下普通适配器未携带能力声明；最后：带声明的启动器施加每 Turn 上界但不回显 readback id | 只有估算时 `deny`，原因 `spend_launch_bound_unavailable`，Host 不启动；没有声明的普通适配器在准入前拒绝，零预留且 Host 不启动；声明绑定到另一命令、另一单位或更小上限时同样拒绝；已施加的上界只有在确切 Host 请求携带它、且 Host 结果回显时才被准入，缺失或不同则结果校验失败、预留保留；同一估算在软模式只作提示 | 在 File 与 SQLite 上使用带声明的合成启动器与 Host |
 | BREACH | 超界可被发现 | 以 60 token 上界准入，结算 75 token 用量 | 记录 `spend_reservation_breach`；按 75 重算余量；宿主 profile 的硬 token 资格失效 | 合成 usage 行 |
 | IN-FLIGHT | 在途预留跨越窗口滚动 | 100 中预留 60，滚动窗口后再请求一次启动 | 第二次启动被拒绝；预留仍占用余量 | 时钟可信 |
 | ROLLBACK | 回滚保留在途余量 | 100 中预留 60，窗口滚动后停用并再次启用，再请求 60 | 第二次启动仍被拒绝，直到终态证据释放第一笔预留 | 信任时钟与策略 revision |
@@ -236,7 +246,8 @@ usage 读模型位置不变。准入是"一个纯函数加一次持久写"，因
 - `loopx quota status` 增加 `spend_ceiling` 块：已配置上限、已观测花费、余量、窗口、覆盖度
   与最近一次拒绝原因。
 - 类型化原因码：`spend_ceiling_exceeded`、`spend_measurement_unreadable`、
-  `spend_price_unknown`、`spend_launch_bound_unavailable`、`spend_reservation_breach`、
+  `spend_price_unknown`、`spend_launch_bound_unit_mismatch`、
+  `spend_launch_bound_unavailable`、`spend_reservation_breach`、
   `spend_ceiling_conflict`。
 - 运维动作：配置、预览、读取，以及附带无法再花费声明的预留释放。任何动作都不得按时间
   自动释放预留。

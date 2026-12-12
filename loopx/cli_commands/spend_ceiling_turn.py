@@ -1,0 +1,302 @@
+"""Managed-Turn spend-ceiling admission and settlement (RFC #10175, milestone 1).
+
+Inactive unless ``turn run-once --spend-ceiling-guard`` opts this Turn in, so a
+Goal without the flag behaves exactly as before. The admission takes a
+reservation before the Host launches; settlement books the run's measured
+usage so the hold releases only once that spend is visible in the run index.
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any, Mapping
+
+from ..control_plane.effect_runtime import effect_runtime_result
+from .host_bound_capability import (
+    HostBoundCapabilityUnavailable,
+    host_bound_capability,
+)
+from ..control_plane.quota.spend_observation import (
+    _observe_admission,
+    _pending_settlement_runs,
+    _rule_bindings,
+    _visible_run_usage,
+)
+
+TURN_SPEND_REQUEST_PREFIX = "turn-spend:"
+TURN_COMPLETED_EVIDENCE = "turn_run_once_complete"
+TURN_NOT_STARTED_EVIDENCE = "turn_host_not_started"
+
+
+def turn_spend_request_id(turn_instance_id: str) -> str:
+    """One idempotency key per Turn instance, so a retry replays its decision."""
+    if not turn_instance_id.strip():
+        raise ValueError("spend-ceiling admission requires a Turn instance id")
+    return f"{TURN_SPEND_REQUEST_PREFIX}{turn_instance_id}"
+
+
+def host_started_from_payload(payload: Mapping[str, Any]) -> bool:
+    """Return whether the Host definitely started.
+
+    A missing or non-boolean launch effect is treated as started so an
+    uncertain execution keeps its reservation for a later measured settlement
+    rather than releasing headroom that may already have been spent.
+    """
+    effects = payload.get("effects")
+    if not isinstance(effects, Mapping):
+        return True
+    return effects.get("host_invoked") is not False
+
+
+HOST_LAUNCH_BOUND_SOURCE = "host-adapter:generic-cli"
+
+
+def estimate_from_args(args: Any) -> dict[str, Any] | None:
+    """Decode an operator spend estimate, which is advisory only.
+
+    A configured number is not an executable bound (RFC section 1, decision 2).
+    It therefore never satisfies a hard rule; soft mode may keep using it as
+    the advisory figure it always was.
+    """
+    amount = getattr(args, "spend_estimate_amount", None)
+    if amount is None:
+        return None
+    unit = getattr(args, "spend_estimate_unit", None)
+    if not unit:
+        raise ValueError("--spend-estimate-amount requires --spend-estimate-unit")
+    if amount <= 0:
+        raise ValueError("--spend-estimate-amount must be positive")
+    if unit == "tokens" and float(amount) != int(amount):
+        raise ValueError("a token spend estimate must be a whole number of tokens")
+    return {
+        "unit": unit,
+        "amount": int(amount) if unit == "tokens" else float(amount),
+        "source": "operator_estimate",
+        # Typed fact the quota owner uses to keep an estimate out of hard
+        # admission and out of the bounded hold on soft admission.
+        "advisory": True,
+    }
+
+
+def host_launch_bound_from_args(
+    args: Any,
+    turn_instance_id: str,
+    *,
+    host_argv: list[str] | None = None,
+    project_root: Path | None = None,
+) -> dict[str, Any] | None:
+    """Derive the executable bound the selected host launcher will apply.
+
+    The bound belongs to the launch, not to the quota gate: the adapter must
+    ship a capability declaration beside its launcher that names this exact
+    command and the unit ceiling it enforces. The operator's ``--host-hard-``
+    request stays a request; a host without the declaration is refused before
+    any reservation or launch. The readback id is derived from the Turn
+    instance id here, never supplied by the operator, and the adapter must
+    echo it back or the result is rejected after the launch.
+    """
+    amount = getattr(args, "host_hard_token_budget", None)
+    if amount is None:
+        return None
+    host = str(getattr(args, "host", "") or "")
+    if host != "generic-cli":
+        raise ValueError(
+            "--host-hard-token-budget is only executable through --host generic-cli"
+        )
+    if amount <= 0 or float(amount) != int(amount):
+        raise ValueError("--host-hard-token-budget must be a positive whole number of tokens")
+    if not str(turn_instance_id or "").strip():
+        raise ValueError("a host launch bound requires a Turn instance id")
+    if host_argv is None:
+        raise HostBoundCapabilityUnavailable(
+            "a hard spend bound requires the exact Host launch command"
+        )
+    capability = host_bound_capability(
+        host_argv, project_root=project_root or Path.cwd(),
+    )
+    maximum = capability["hard_bound"].get("tokens")
+    if maximum is None:
+        raise HostBoundCapabilityUnavailable(
+            "selected Host launcher declares no token hard-bound capability"
+        )
+    if int(amount) > maximum:
+        raise HostBoundCapabilityUnavailable(
+            "--host-hard-token-budget exceeds the declared Host hard-bound ceiling"
+        )
+    return {
+        "unit": "tokens",
+        "amount": int(amount),
+        "source": HOST_LAUNCH_BOUND_SOURCE,
+        "readback_id": f"host-spend-bound:{turn_instance_id}",
+    }
+
+
+def admit_turn_spend(
+    *,
+    runtime_root: Path,
+    goal_id: str,
+    agent_id: str | None,
+    turn_instance_id: str,
+    launch_bound: Mapping[str, Any] | None = None,
+    advisory_estimate: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Hold one managed Turn against every applicable ceiling rule.
+
+    Observations and the settlement revision come from one index view, so a
+    release by another request between this read and the locked write forces a
+    re-read instead of grading stale usage against newer holds.
+    """
+    request_id = turn_spend_request_id(turn_instance_id)
+    readback = effect_runtime_result(
+        "quota.spend_ceiling.manage",
+        {"runtime_root": str(runtime_root), "goal_id": goal_id,
+         "agent_id": agent_id, "operation": "read"},
+        retry_safe=True,
+    )
+    rules = [
+        rule for rule in readback.get("contributing_rules") or []
+        if isinstance(rule, Mapping)
+    ]
+    tracked = _pending_settlement_runs(readback)
+    # The launcher's executable bound wins. With none, the request still
+    # carries the operator estimate as a typed advisory fact so the quota
+    # owner, not this caller, decides that hard admission needs a real bound.
+    if launch_bound is not None:
+        effective_bound = dict(launch_bound)
+    elif advisory_estimate is not None:
+        # This path only accepts an advisory estimate, so mark it as one even
+        # when the caller passed the figure without the typed fact.
+        effective_bound = dict(advisory_estimate)
+        effective_bound["advisory"] = True
+    else:
+        effective_bound = None
+    if rules:
+        observations, visible = _observe_admission(
+            runtime_root, goal_id, rules, tracked
+        )
+    else:
+        observations, visible = {}, _visible_run_usage(
+            runtime_root, goal_id, tracked
+        )
+    payload: dict[str, Any] = {
+        "runtime_root": str(runtime_root),
+        "goal_id": goal_id,
+        "agent_id": agent_id,
+        "operation": "admit",
+        "request_id": request_id,
+        "observations": observations,
+    }
+    if rules:
+        payload["rule_bindings"] = _rule_bindings(rules)
+        payload["expected_settlement_revision"] = int(
+            readback.get("settlement_revision") or 0
+        )
+    if visible:
+        payload["visible_run_usage"] = visible
+    if effective_bound is not None:
+        payload["launch_bound"] = effective_bound
+    result = effect_runtime_result(
+        "quota.spend_ceiling.manage", payload, retry_safe=True
+    )
+    decision = result.get("decision")
+    decision = dict(decision) if isinstance(decision, Mapping) else {}
+    return {
+        "admitted": decision.get("decision") == "admit",
+        "request_id": request_id,
+        "decision": decision,
+        "replay": result.get("replay") is True,
+        "reservation": result.get("reservation"),
+    }
+
+
+def settle_or_release_turn_spend(
+    *,
+    runtime_root: Path,
+    goal_id: str,
+    agent_id: str | None,
+    turn_instance_id: str,
+    host_started: bool,
+) -> dict[str, Any] | None:
+    """Close this Turn's hold, or release it when the Host never launched.
+
+    Usage the run index does not yet carry keeps the reservation in flight: the
+    hold stays at its bound rather than being settled against an unmeasured
+    zero. A operator can settle it later with the run's authoritative usage.
+    """
+    request_id = turn_spend_request_id(turn_instance_id)
+    readback = effect_runtime_result(
+        "quota.spend_ceiling.manage",
+        {"runtime_root": str(runtime_root), "goal_id": goal_id,
+         "agent_id": agent_id, "operation": "read"},
+        retry_safe=True,
+    )
+    reservation = next(
+        (r for r in readback.get("outstanding_reserved") or []
+         if isinstance(r, Mapping) and r.get("request_id") == request_id),
+        None,
+    )
+    if reservation is None:
+        return None
+    if not host_started:
+        result = effect_runtime_result(
+            "quota.spend_ceiling.manage",
+            {"runtime_root": str(runtime_root), "goal_id": goal_id,
+             "agent_id": agent_id, "operation": "release",
+             "request_id": request_id,
+             "terminal_evidence": TURN_NOT_STARTED_EVIDENCE},
+            retry_safe=False,
+        )
+        return {
+            "settled": False,
+            "released": True,
+            "reservation": result.get("reservation"),
+        }
+    unit = str(reservation.get("unit") or "tokens")
+    run_id = turn_instance_id
+    tracked = _pending_settlement_runs(readback)
+    tracked.setdefault(run_id, set()).add(unit)
+    rules = [
+        rule for rule in readback.get("contributing_rules") or []
+        if isinstance(rule, Mapping)
+    ]
+    if rules:
+        observations, visible = _observe_admission(
+            runtime_root, goal_id, rules, tracked
+        )
+    else:
+        observations, visible = {}, _visible_run_usage(
+            runtime_root, goal_id, tracked
+        )
+    actual = visible.get(run_id, {}).get(unit)
+    if actual is None:
+        # The run's usage row has not landed. Settlement needs a measured
+        # amount; grading an unmeasured zero would release headroom it never
+        # proved the run did not spend.
+        return {
+            "settled": False,
+            "released": False,
+            "reason": "run_usage_not_visible",
+            "reservation": dict(reservation),
+        }
+    payload: dict[str, Any] = {
+        "runtime_root": str(runtime_root),
+        "goal_id": goal_id,
+        "agent_id": agent_id,
+        "operation": "settle",
+        "request_id": request_id,
+        "terminal_evidence": TURN_COMPLETED_EVIDENCE,
+        "run_id": run_id,
+        "actual_amount": actual,
+        "observations": observations,
+        "visible_run_usage": visible,
+    }
+    result = effect_runtime_result(
+        "quota.spend_ceiling.manage", payload, retry_safe=False
+    )
+    return {
+        "settled": True,
+        "released": False,
+        "usage_visible": True,
+        "reservation": result.get("reservation"),
+        "reason_code": result.get("reason_code"),
+    }

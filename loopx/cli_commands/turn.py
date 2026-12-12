@@ -860,6 +860,108 @@ def _handle_turn_command_scoped(
                 print_payload(payload, output_format(args), _render_loopx_turn_plan_markdown)
                 return 0
 
+            spend_admission: dict[str, Any] | None = None
+            spend_turn_instance_id = ""
+            if (
+                getattr(args, "spend_ceiling_guard", False)
+                and args.execute
+                and (payload.get("route") or {}).get("would_invoke_host") is True
+            ):
+                transaction = payload.get("transaction")
+                transaction = transaction if isinstance(transaction, Mapping) else {}
+                spend_turn_instance_id = str(
+                    transaction.get("turn_instance_id")
+                    or transaction.get("turn_key")
+                    or ""
+                )
+                from .spend_ceiling_turn import (
+                    admit_turn_spend,
+                    estimate_from_args,
+                    host_launch_bound_from_args,
+                )
+
+                try:
+                    # The bound must be carried by the exact command this
+                    # Turn launches, so take the same normalized argv the
+                    # execution path will use before any admission write.
+                    spend_host_argv: list[str] | None = None
+                    spend_project = Path(args.project).expanduser().resolve()
+                    if args.host == "generic-cli":
+                        from .turn_host_request import prepare_turn_host_arguments
+                        from ..control_plane.turn_driver.command_validation import (
+                            build_loopx_turn_command_validator,
+                            normalize_host_argv,
+                        )
+
+                        _, spend_raw_argv, _ = prepare_turn_host_arguments(
+                            args,
+                            native_host_runner=None,
+                            native_session_binding_resolver=None,
+                            native_task_validator=None,
+                            validator_builder=build_loopx_turn_command_validator,
+                        )
+                        spend_host_argv = (
+                            normalize_host_argv(spend_raw_argv)
+                            if spend_raw_argv is not None else None
+                        )
+                    launch_bound = host_launch_bound_from_args(
+                        args,
+                        spend_turn_instance_id,
+                        host_argv=spend_host_argv,
+                        project_root=spend_project,
+                    )
+                    spend_admission = admit_turn_spend(
+                        runtime_root=runtime_root,
+                        goal_id=args.goal_id,
+                        agent_id=args.agent_id,
+                        turn_instance_id=spend_turn_instance_id,
+                        launch_bound=launch_bound,
+                        advisory_estimate=estimate_from_args(args),
+                    )
+                    if launch_bound is not None:
+                        # The Host launcher reads this exact bound back from the
+                        # request it sends; admission holds against the same one.
+                        payload["spend_launch_bound"] = dict(launch_bound)
+                except (OSError, ValueError, RuntimeError) as exc:
+                    from .host_bound_capability import (
+                        HostBoundCapabilityUnavailable,
+                    )
+
+                    spend_error: dict[str, Any] = {"error": str(exc)}
+                    if isinstance(exc, HostBoundCapabilityUnavailable):
+                        # The typed reason the quota owner uses for a hard
+                        # rule without a proof the selected Host can apply it.
+                        spend_error["reason_code"] = "spend_launch_bound_unavailable"
+                    payload.update(
+                        mode="run_once", status="spend_ceiling_unavailable",
+                        execute=bool(args.execute), executed=False,
+                        spend_ceiling=spend_error,
+                    )
+                    from ..capabilities.turn_start import attach_turn_start_effects
+
+                    attach_turn_start_effects(payload, turn_start_hook_dispatch)
+                    project_preparation_effects(payload)
+                    print_payload(
+                        payload, output_format(args),
+                        _render_loopx_turn_execution_markdown,
+                    )
+                    return 1
+                if spend_admission.get("admitted") is not True:
+                    payload.update(
+                        mode="run_once", status="spend_ceiling_denied",
+                        execute=bool(args.execute), executed=False,
+                        spend_ceiling=spend_admission.get("decision") or {},
+                    )
+                    from ..capabilities.turn_start import attach_turn_start_effects
+
+                    attach_turn_start_effects(payload, turn_start_hook_dispatch)
+                    project_preparation_effects(payload)
+                    print_payload(
+                        payload, output_format(args),
+                        _render_loopx_turn_execution_markdown,
+                    )
+                    return 1
+
             from .turn_run_once import execute_turn_run_once
 
             payload = execute_turn_run_once(
@@ -887,6 +989,24 @@ def _handle_turn_command_scoped(
             )
             if payload.get("status") == "preview" and role_launch_fingerprint is not None:
                 payload["role_launch_fingerprint"] = role_launch_fingerprint
+            if spend_admission is not None and spend_admission.get("admitted") is True:
+                from .spend_ceiling_turn import (
+                    host_started_from_payload,
+                    settle_or_release_turn_spend,
+                )
+
+                try:
+                    settlement = settle_or_release_turn_spend(
+                        runtime_root=runtime_root,
+                        goal_id=args.goal_id,
+                        agent_id=args.agent_id,
+                        turn_instance_id=spend_turn_instance_id,
+                        host_started=host_started_from_payload(payload),
+                    )
+                except (OSError, ValueError, RuntimeError) as exc:
+                    settlement = {"settled": False, "error": str(exc)}
+                if settlement is not None:
+                    payload["spend_ceiling_settlement"] = settlement
         else:
             raise ValueError("turn requires the `plan` or `run-once` subcommand")
     except Exception as exc:  # noqa: BLE001 - CLI boundary renders typed JSON failure

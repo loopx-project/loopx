@@ -31,10 +31,16 @@ Decisions:
 2. A ceiling is only claimed as *hard* when the launch presents an
    executable, same-unit upper bound for that specific launch: a
    provider-enforced token budget, or an equivalent host-managed stop that the
-   launcher applies and reads back. A configured number is not a bound. A hard
-   ceiling with no executable bound denies with `spend_launch_bound_unavailable`;
-   the scope may instead be declared soft, where the ceiling stops the next
-   launch but cannot stop the current one.
+   launcher applies and reads back. The bound belongs to the Host launcher of
+   this exact Turn: the launcher writes it into the Turn's Host request and the
+   Host result must echo the readback id LoopX derived for that Turn, or the
+   result is rejected. The selected Host must also ship, beside its launcher,
+   a capability declaration bound to this exact command; that declaration is
+   checked before any reservation or Host launch, and an operator command line
+   cannot supply it or raise the amount above its declared unit ceiling. An
+   operator estimate is not a bound; soft mode keeps it as an advisory figure,
+   while a hard ceiling admits no launch without the launcher's executable
+   bound and denies with `spend_launch_bound_unavailable`.
 3. Unmeasured or corrupt spend is not zero. If a ceiling is configured and
    observed spend cannot be proven, admission denies with
    `spend_measurement_unreadable` (partial token history denies with
@@ -235,6 +241,17 @@ ceiling requires a host-enforced dollar or token-price bound, otherwise it
 denies. The declaration is data, not a policy exception: a host cannot relax a
 ceiling by claiming inability.
 
+The M1 declaration is a `loopx_host_bound_capability_v0` JSON file that ships
+beside the launcher as `<launcher>.loopx-host-bound.json`. It names the resolved
+launcher path, the digest of the exact argv it covers, one bounded
+`{unit, max_amount}` entry per unit it can enforce, and the
+`spend_launch_bound_readback` field it echoes. LoopX derives the path from the
+launcher it is about to spawn and never accepts an operator-supplied path. A
+missing, unreadable, mistyped, differently-bound or unit-exceeding declaration
+denies the hard launch before admission, with no reservation and no Host start;
+an ordinary adapter that merely accepts the request protocol therefore cannot
+claim hard mode.
+
 ## 6. Alternatives and design choices
 
 | Alternative | Why not |
@@ -288,7 +305,7 @@ represent spend.
 | CONCURRENCY | Reservation prevents concurrent overshoot | Two concurrent admissions against one remaining bound | Exactly one admits; the other denies or replays | Single host |
 | UNREADABLE | Unknown measurement fails closed | A corrupt `run_usage_v0` row inside the window | `deny` with `spend_measurement_unreadable`; no state write beyond the decision record | Does not cover provider-side loss |
 | HARD-WARNING | Hard mode ignores the warning override | A hard scope with `admit_with_warning`, unreadable history and a valid launch bound | `deny` with `spend_measurement_unreadable`; partial token history denies with `spend_measurement_incomplete` | Uses synthetic usage rows |
-| HARD-BOUND | Hard mode requires an executable bound | Hard scope whose launcher presents only a configured estimate | `deny` with `spend_launch_bound_unavailable`; soft mode with the same number previews as advisory | Uses a stub launcher |
+| HARD-BOUND | Hard mode requires an executable bound | Hard scope whose launcher presents only a configured estimate; the same scope with an ordinary adapter that ships no capability declaration; a declared launcher that applies a per-Turn bound without echoing its readback id | Operator estimate alone denies with `spend_launch_bound_unavailable` and the Host never starts; an ordinary adapter without the declaration denies before admission with zero reservation and no Host start, while a declaration for another command, another unit or a smaller ceiling denies the same way; an applied bound is admitted only when the exact Host request carries it and the Host result reads it back, otherwise the result fails validation and the hold stays reserved; soft mode with the same estimate previews as advisory | Uses a synthetic declared launcher and Host on File and SQLite |
 | BREACH | Bound breach is detected | Admit with a 60-token bound, settle 75 tokens of usage | `spend_reservation_breach` recorded; headroom recomputed from 75; host profile unqualified for hard tokens | Synthetic usage row |
 | IN-FLIGHT | In-flight reservation survives window rollover | Reserve 60 of 100, advance the window, request a second launch | Second launch denies; the reservation still occupies headroom | Clock is trusted |
 | ROLLBACK | Rollback preserves in-flight headroom | Reserve 60 of 100, disable and re-enable after the window rolls, then request another 60 | Second launch still denies until terminal evidence releases the first reservation | Clock and policy revision are trusted |
@@ -306,8 +323,8 @@ All rows must pass on File and SQLite with real CLI entrypoints, not mocks.
   observed spend, headroom, window, coverage and the last denial reason.
 - Typed reason codes: `spend_ceiling_exceeded`,
   `spend_measurement_unreadable`, `spend_price_unknown`,
-  `spend_launch_bound_unavailable`, `spend_reservation_breach`,
-  `spend_ceiling_conflict`.
+  `spend_launch_bound_unit_mismatch`, `spend_launch_bound_unavailable`,
+  `spend_reservation_breach`, `spend_ceiling_conflict`.
 - Operator actions: configure, preview, read, and release a reservation with a
   recorded cannot-spend attestation. No action releases a reservation by age.
 - Denials are idempotent and visible in the existing decision projection so
