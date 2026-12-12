@@ -156,9 +156,11 @@ export function ChoiceDialog({ title, choices, onPick, onCancel }: ChoiceProps) 
 }
 
 /** Shared modal surface for dialogs with custom content. */
-export function DialogSurface({ children, className = '', labelledBy, onClose, busy = false }: {
+export function DialogSurface({ children, className = '', labelledBy, onClose, busy = false, ...data }: {
   children: ReactNode;
   className?: string;
+  'data-scene'?: string;
+  'data-failed'?: boolean;
   labelledBy: string;
   onClose: () => void;
   busy?: boolean;
@@ -195,7 +197,7 @@ export function DialogSurface({ children, className = '', labelledBy, onClose, b
   }, []);
   return (
     <div className="dialog-scrim" onPointerDown={e => { pressedOutside.current = e.target === e.currentTarget; }} onClick={e => { if (!busy && pressedOutside.current && e.target === e.currentTarget) onClose(); }}>
-      <div ref={ref} tabIndex={-1} className={`dialog ${className}`} role="dialog" aria-modal="true" aria-labelledby={labelledBy}
+      <div {...data} ref={ref} tabIndex={-1} className={`dialog ${className}`} role="dialog" aria-modal="true" aria-labelledby={labelledBy}
         onClick={(e) => e.stopPropagation()}>
         {children}
       </div>
