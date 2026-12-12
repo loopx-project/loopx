@@ -1,0 +1,2901 @@
+import { createHash } from 'node:crypto';
+import type { DatabaseSync } from 'node:sqlite';
+import { userRequest } from './context-history.js';
+import { replaceMessageTail, toolText, type StoredEvent } from './events.js';
+import { extractGrams, extractQueryGrams } from './gram-exclusion-index.js';
+import { turnOutcome } from './lifecycle.js';
+import type { Store } from './store.js';
+
+export const WORKER_SESSION_SCOPE_SCHEMA = 'worker_session_scope_v0' as const;
+export const WORKER_SESSION_CONTEXT_SCHEMA = 'worker_session_retrieval_context_v0' as const;
+export const WORKER_SESSION_RECEIPT_SCHEMA = 'worker_session_retrieval_receipt_v0' as const;
+export const WORKER_SESSION_PROVIDER_ID = 'workbench-session-store' as const;
+export const WORKER_SESSION_DISABLED_PROVIDER_ID = 'disabled' as const;
+export const WORKER_SESSION_RETRIEVAL_SETTING_KEY = 'workerSessionRetrieval' as const;
+
+export interface WorkerSessionRetrievalSettings {
+  enabled?: boolean;
+}
+
+export const SESSION_RETRIEVAL_OPERATIONS = ['locate', 'timeline', 'search', 'read_slice'] as const;
+export const SESSION_EVENT_KINDS = [
+  'assistant_summary',
+  'tool_call',
+  'tool_error',
+  'state_handoff',
+  'status_note',
+] as const;
+export const SESSION_SOURCE_CLASSES = [
+  'live_host_observation',
+  'local_indexed_history',
+  'external_historical_recall',
+] as const;
+export const COVERAGE_STATES = [
+  'complete',
+  'partial',
+  'stale_index',
+  'provider_unavailable',
+  'unauthorized_source',
+] as const;
+export const RETRIEVAL_STATUSES = [
+  'preview',
+  'completed',
+  'empty',
+  'degraded',
+  'scope_rejected',
+  'provider_unavailable',
+] as const;
+export const RETRIEVAL_REASON_CODES = [
+  'ok',
+  'preview_only',
+  'missing_scope',
+  'cross_scope_mismatch',
+  'invalid_session_ref',
+  'multiple_bindings',
+  'target_not_found',
+  'target_unreadable',
+  'provider_not_configured',
+  'provider_timeout',
+  'provider_error',
+  'budget_truncated',
+  'no_matches',
+] as const;
+export const REDACTION_CATEGORIES = [
+  'credential_secret',
+  'absolute_path',
+  'raw_env_value',
+  'oversized_payload',
+] as const;
+
+export type SessionRetrievalOperation = (typeof SESSION_RETRIEVAL_OPERATIONS)[number];
+export type SessionEventKind = (typeof SESSION_EVENT_KINDS)[number];
+export type SessionSourceClass = (typeof SESSION_SOURCE_CLASSES)[number];
+export type CoverageState = (typeof COVERAGE_STATES)[number];
+export type RetrievalStatus = (typeof RETRIEVAL_STATUSES)[number];
+export type RetrievalReasonCode = (typeof RETRIEVAL_REASON_CODES)[number];
+export type RedactionCategory = (typeof REDACTION_CATEGORIES)[number];
+
+const MAX_TIMELINE_LIMIT = 50;
+const DEFAULT_TIMELINE_LIMIT = 20;
+const MAX_SEARCH_LIMIT = 10;
+const DEFAULT_SEARCH_LIMIT = 5;
+const MAX_HIT_CHARS = 420;
+const MAX_SEARCH_TOTAL_CHARS = 3400;
+const DEFAULT_SLICE_MAX_CHARS = 2000;
+const HARD_SLICE_MAX_CHARS = 8000;
+const TIER3_RAW_DUMP_THRESHOLD = 4000;
+const DEFAULT_MAX_EVENTS_PER_SYNC = 600;
+const DEFAULT_MAX_CANDIDATE_TURNS = 64;
+
+export interface RetrievalBoundaryAssertions {
+  advisory_only: true;
+  grants_new_action_authority: false;
+  replaces_independent_validator: false;
+  raw_transcript_persisted: false;
+  raw_tool_outputs_persisted: false;
+  credentials_captured: false;
+  local_paths_captured: false;
+  writes_loopx_state: false;
+  spends_quota: false;
+}
+
+const DEFAULT_BOUNDARY: RetrievalBoundaryAssertions = {
+  advisory_only: true,
+  grants_new_action_authority: false,
+  replaces_independent_validator: false,
+  raw_transcript_persisted: false,
+  raw_tool_outputs_persisted: false,
+  credentials_captured: false,
+  local_paths_captured: false,
+  writes_loopx_state: false,
+  spends_quota: false,
+};
+
+export interface WorkerSessionBindingTarget {
+  targetAgentId: string;
+  targetName: string;
+  threadId: string | null;
+  sessionRef: string;
+  role: string;
+  host?: string;
+  hostObservedState: string;
+  requestIds: string[];
+  todoIds: string[];
+  /** Optional inclusive event-sequence ceiling (e.g. handover/fork segment upperSeq boundary). */
+  maxSeq?: number;
+}
+
+export interface WorkerSessionScope {
+  schema_version: typeof WORKER_SESSION_SCOPE_SCHEMA;
+  unit_scope_id: string;
+  goal_id?: string;
+  caller_agent_id: string;
+  target_agent_id?: string;
+  request_id?: string;
+  todo_id?: string;
+  session_ref?: string;
+}
+
+export interface WorkerSessionRetrievalRequest {
+  operation: SessionRetrievalOperation;
+  scope: WorkerSessionScope;
+  execute?: boolean;
+  query?: string;
+  eventRef?: string;
+  facets?: {
+    file?: string;
+    toolName?: string;
+    exitCode?: number;
+    eventKinds?: SessionEventKind[];
+  };
+  limit?: number;
+  offset?: number;
+  maxChars?: number;
+}
+
+export interface WorkerSessionBindingDescriptor {
+  session_ref: string;
+  target_agent_id: string;
+  target_name: string;
+  role: string;
+  source_class: SessionSourceClass;
+  host_observed_state: string;
+  coverage_state: CoverageState;
+  latest_turn_id: string | null;
+  last_error_ref: string | null;
+  touched_files: string[];
+  uncertainty_reason?: RetrievalReasonCode;
+}
+
+export interface WorkerSessionTimelineItem {
+  turn_index: number;
+  turn_id: string;
+  event_ref: string;
+  event_kind: SessionEventKind;
+  status: string;
+  source_class: SessionSourceClass;
+  compact_summary: string;
+  touched_files: string[];
+  has_error: boolean;
+}
+
+export interface WorkerSessionSearchHit {
+  event_ref: string;
+  turn_id: string;
+  turn_index: number;
+  target_agent_id: string;
+  session_ref: string;
+  event_kind: SessionEventKind;
+  source_class: SessionSourceClass;
+  snippet: string;
+  score_bucket: 'high' | 'medium' | 'low';
+  truncated: boolean;
+  repeat_count?: number;
+  superseded_by_turn?: string;
+}
+
+export interface WorkerSessionSliceResult {
+  event_ref: string;
+  turn_id: string;
+  session_ref: string;
+  source_class: SessionSourceClass;
+  offset: number;
+  next_offset: number | null;
+  total_chars: number;
+  truncated: boolean;
+  entries: Array<{
+    event_kind: SessionEventKind;
+    text: string;
+  }>;
+}
+
+type WorkerSessionWorkBinding = Pick<WorkerSessionBindingDescriptor, 'session_ref' | 'target_agent_id'>;
+
+export interface WorkerSessionRetrievalContext {
+  schema_version: typeof WORKER_SESSION_CONTEXT_SCHEMA;
+  advisory_only: true;
+  grants_new_action_authority: false;
+  replaces_independent_validator: false;
+  operation: SessionRetrievalOperation;
+  source_class: SessionSourceClass;
+  coverage_state: CoverageState;
+  scope: {
+    unit_scope_id: string;
+    goal_id?: string;
+    caller_agent_id: string;
+    target_agent_id?: string;
+    request_id?: string;
+    todo_id?: string;
+    session_ref?: string;
+  };
+  work_binding?: WorkerSessionWorkBinding;
+  bindings?: WorkerSessionBindingDescriptor[];
+  timeline?: WorkerSessionTimelineItem[];
+  hits?: WorkerSessionSearchHit[];
+  slice?: WorkerSessionSliceResult;
+}
+
+export interface WorkerSessionRetrievalReceipt {
+  schema_version: typeof WORKER_SESSION_RECEIPT_SCHEMA;
+  ok: boolean;
+  status: RetrievalStatus;
+  reason_code: RetrievalReasonCode;
+  operation: SessionRetrievalOperation;
+  provider_id: string;
+  source_class: SessionSourceClass;
+  coverage_state: CoverageState;
+  unit_scope_id: string;
+  goal_id?: string;
+  caller_agent_id: string;
+  target_refs: {
+    target_agent_id?: string;
+    request_id?: string;
+    todo_id?: string;
+    session_ref?: string;
+  };
+  work_binding?: WorkerSessionWorkBinding;
+  result_count: number;
+  truncated: boolean;
+  redaction_categories: RedactionCategory[];
+  provider_call_count: number;
+  latency_ms: number;
+  boundary: RetrievalBoundaryAssertions;
+}
+
+export interface WorkerSessionRetrievalResponse {
+  context: WorkerSessionRetrievalContext;
+  receipt: WorkerSessionRetrievalReceipt;
+}
+
+export interface SessionRetrievalProvider {
+  readonly providerId: string;
+  readonly configured?: boolean;
+  locate(targets: readonly WorkerSessionBindingTarget[]): {
+    bindings: WorkerSessionBindingDescriptor[];
+    sourceClass: SessionSourceClass;
+    coverageState: CoverageState;
+  };
+  timeline(
+    targets: readonly WorkerSessionBindingTarget[],
+    opts: { limit: number },
+  ): {
+    items: WorkerSessionTimelineItem[];
+    sourceClass: SessionSourceClass;
+    coverageState: CoverageState;
+    truncated: boolean;
+    redactions: RedactionCategory[];
+  };
+  search(
+    targets: readonly WorkerSessionBindingTarget[],
+    opts: {
+      query: string;
+      facets?: WorkerSessionRetrievalRequest['facets'];
+      limit: number;
+    },
+  ): {
+    hits: WorkerSessionSearchHit[];
+    sourceClass: SessionSourceClass;
+    coverageState: CoverageState;
+    truncated: boolean;
+    redactions: RedactionCategory[];
+  };
+  readSlice(
+    target: WorkerSessionBindingTarget,
+    opts: { eventRef: string; offset: number; maxChars: number },
+  ): {
+    slice: WorkerSessionSliceResult | null;
+    sourceClass: SessionSourceClass;
+    coverageState: CoverageState;
+    redactions: RedactionCategory[];
+    reasonCode?: RetrievalReasonCode;
+  };
+}
+
+export function opaqueSessionRef(threadId: string): string {
+  const digest = createHash('sha256').update(`loopx-session:${threadId}`, 'utf8').digest('hex').slice(0, 16);
+  return `sess_${digest}`;
+}
+
+const OPAQUE_SESSION_REF_RE = /^[A-Za-z0-9_.:-]{4,128}$/;
+const SECRET_REF_PATTERNS = [/\bsk-[A-Za-z0-9_-]{8,}/i, /\bgh[opsu]_[A-Za-z0-9]{8,}/i, /\bBearer\s+/i, /\bAKIA[0-9A-Z]{8,}/];
+
+export function isValidOpaqueSessionRef(value: unknown): value is string {
+  if (typeof value !== 'string') return false;
+  const trimmed = value.trim();
+  if (!trimmed || !OPAQUE_SESSION_REF_RE.test(trimmed)) return false;
+  if (trimmed.includes('/') || trimmed.includes('\\') || trimmed.includes('..') || trimmed.includes('://')) return false;
+  return !SECRET_REF_PATTERNS.some((re) => re.test(trimmed));
+}
+
+const SECRET_TEXT_RULES: Array<{ category: RedactionCategory; re: RegExp; replacement: string }> = [
+  { category: 'credential_secret', re: /\bBearer\s+[A-Za-z0-9._~+/=-]{8,}/gi, replacement: 'Bearer [REDACTED]' },
+  { category: 'credential_secret', re: /\b(?:sk|rk|pk)-[A-Za-z0-9_-]{12,}/g, replacement: '[REDACTED_KEY]' },
+  { category: 'credential_secret', re: /\bgh[opsu]_[A-Za-z0-9]{16,}/g, replacement: '[REDACTED_TOKEN]' },
+  { category: 'credential_secret', re: /\bAKIA[0-9A-Z]{16}\b/g, replacement: '[REDACTED_AWS_KEY]' },
+  { category: 'raw_env_value', re: /\b([A-Z0-9_]*(?:TOKEN|SECRET|PASSWORD|API_KEY|PRIVATE_KEY)[A-Z0-9_]*)=([^\s"'`]+)/g, replacement: '$1=[REDACTED]' },
+  { category: 'absolute_path', re: /(?:\/Users\/[^/\s"'`]+|\/home\/[^/\s"'`]+|[A-Za-z]:\\Users\\[^\\\s"'`]+)(?:[\\/][^\s"'`,;:)]+)*/g, replacement: '[REDACTED_PATH]' },
+];
+
+export function redactRetrievalText(
+  raw: string,
+  maxChars?: number,
+): { text: string; truncated: boolean; redactions: RedactionCategory[] } {
+  let out = raw;
+  const categories = new Set<RedactionCategory>();
+  for (const rule of SECRET_TEXT_RULES) {
+    rule.re.lastIndex = 0;
+    if (rule.re.test(out)) {
+      categories.add(rule.category);
+      rule.re.lastIndex = 0;
+      out = out.replace(rule.re, rule.replacement);
+    }
+  }
+  let truncated = false;
+  if (maxChars !== undefined && out.length > maxChars) {
+    truncated = true;
+    categories.add('oversized_payload');
+    out = out.slice(0, Math.max(0, maxChars - 1)) + '…';
+  }
+  return { text: out, truncated, redactions: [...categories] };
+}
+
+interface ExtractedTurnRecord {
+  threadId: string;
+  turnId: string;
+  turnIndex: number;
+  ts: string;
+  maxSeq: number;
+  turnInput: string;
+  assistantConclusion: string;
+  toolIntent: string;
+  errorSignature: string;
+  touchedFiles: string[];
+  toolNames: string[];
+  maxExitCode: number;
+  hasError: boolean;
+  lastEventRef: string;
+  sourceClass: SessionSourceClass;
+  isHotTail: boolean;
+  redactionCategories: RedactionCategory[];
+}
+
+const OUTPUT_EXIT_CODE_RE =
+  /(?:\(exit\s+(\d+)\)|\b(?:process\s+)?exited\s+with(?:\s+(?:code|status))?\s+(\d+)\b|(?:^|\n)\s*exit(?:\s+(?:code|status))?\s*[:=]\s*(\d+)\b)/gi;
+
+const DIAGNOSTIC_EXCEPTION_HEADLINE_RE =
+  /^(?:Uncaught\s+)?(?:[A-Z][A-Za-z0-9_]*(?:Error|Exception)|Error|Exception)(?:\s+\[[A-Z0-9_]+\])?:\s+(.+)$/;
+const DIAGNOSTIC_BANNER_LINE_RE =
+  /^(?:\[\d{4}[^\]]*\]\s+|\d{4}-\d{2}-\d{2}[T\s]\S+\s+)?(?:\[(?:ERROR|FATAL|CRITICAL)\]\s+\S|(?:ERROR|FATAL|CRITICAL)(?:\s+\[[A-Z0-9_]+\])?:\s+\S)/;
+const DIAGNOSTIC_TOOLCHAIN_LINE_RE =
+  /^(?:Traceback \(most recent call last\):|(?:FAILED|FAIL)(?::|\s+\S)|---\s*FAIL:\s+\S|(?:fatal|panic):\s+\S|npm ERR!\b|error\[E\d+\]:\s+\S|[^\s:]+:\d+:\d+:\s*(?:fatal\s+)?error:\s+\S|(?:ETIMEDOUT|ECONNREFUSED|EACCES|EPERM|ENOENT|ERR_[A-Z0-9_]+|[A-Z0-9_]+_ERROR)(?::\s+\S|\s+\S))/;
+const DIAGNOSTIC_TS_ERROR_RE = /\berror\s+TS\d+:\s+\S/;
+
+/**
+ * Shared diagnostic-context predicate used by both incremental indexing (`syncThread`)
+ * and `readSlice`. Requires an explicit line-anchored diagnostic headline (exception colon +
+ * message, structured `[ERROR]`/`ERROR:`/`FATAL:` banner, stack-trace header, or compiler/test
+ * runner failure header) so successful source-code searches/inspections printing identifiers
+ * like `class WorkerServiceError extends Error` or TS property lines never misclassify as errors.
+ */
+function isDiagnosticFailureLine(trimmedLine: string): boolean {
+  if (!trimmedLine || /^(?:\/\/|\/\*|\*|#\s)/.test(trimmedLine)) return false;
+  if (
+    DIAGNOSTIC_BANNER_LINE_RE.test(trimmedLine) ||
+    DIAGNOSTIC_TOOLCHAIN_LINE_RE.test(trimmedLine) ||
+    DIAGNOSTIC_TS_ERROR_RE.test(trimmedLine)
+  ) {
+    return true;
+  }
+  const exc = DIAGNOSTIC_EXCEPTION_HEADLINE_RE.exec(trimmedLine);
+  if (!exc) return false;
+  const detail = exc[1]!.trim();
+  if (!detail) return false;
+  if (/^[{\[]|^typeof\b/.test(detail)) return false;
+  if (/[;{]$/.test(detail)) return false;
+  if (/^['"`].*['"`],$/.test(detail)) return false;
+  return true;
+}
+
+function hasDiagnosticFailureHint(outputText: string): boolean {
+  if (!outputText) return false;
+  for (const rawLine of outputText.split('\n')) {
+    if (isDiagnosticFailureLine(rawLine.trim())) return true;
+  }
+  return false;
+}
+
+function parseLastOutputExitCode(outputText: string): number {
+  OUTPUT_EXIT_CODE_RE.lastIndex = 0;
+  let last = 0;
+  let match: RegExpExecArray | null;
+  while ((match = OUTPUT_EXIT_CODE_RE.exec(outputText)) !== null) {
+    const rawNum = match[1] ?? match[2] ?? match[3];
+    if (rawNum !== undefined) last = Number(rawNum);
+  }
+  return Number.isFinite(last) ? Math.trunc(last) : 0;
+}
+
+const TERMINAL_SUCCESS_TOOL_STATUSES = new Set(['completed', 'succeeded', 'ok', 'success']);
+const TERMINAL_FAILURE_TOOL_STATUSES = new Set(['failed', 'error', 'cancelled', 'canceled', 'timed_out', 'timeout']);
+const IN_PROGRESS_TOOL_STATUSES = new Set(['in_progress', 'running', 'pending', 'scheduled']);
+
+/**
+ * Outcome-first tool classification shared across `timeline`, `locate`, `search`, and `readSlice`.
+ * Authoritative structured execution outcomes (`explicitExitCode` or terminal `status` such as
+ * `'completed'` / `'failed'`) always determine `exitCode` and `isFailure`. Still-running tools
+ * (`!ended` with `in_progress`/`running`/`pending`) defer failure attribution until their matching
+ * terminal event; stdout diagnostic/exit hints infer failure ONLY when structured execution outcome
+ * is absent on a finalized/untyped tool event.
+ */
+function classifyToolOutcome(params: {
+  ended?: boolean;
+  explicitExitCode?: number;
+  status?: string;
+  parsedOutputExitCode: number;
+  outputHasErrorHint: boolean;
+  isTier3DumpFlag?: boolean;
+}): {
+  exitCode: number;
+  isFailure: boolean;
+  hasAuthoritativeOutcome: boolean;
+} {
+  const normStatus = typeof params.status === 'string' ? params.status.trim().toLowerCase() : '';
+  const statusFailed = TERMINAL_FAILURE_TOOL_STATUSES.has(normStatus);
+  const statusSucceeded = TERMINAL_SUCCESS_TOOL_STATUSES.has(normStatus);
+
+  if (params.explicitExitCode !== undefined) {
+    if (statusFailed) {
+      return {
+        exitCode: params.explicitExitCode !== 0 ? params.explicitExitCode : 1,
+        isFailure: true,
+        hasAuthoritativeOutcome: true,
+      };
+    }
+    return {
+      exitCode: params.explicitExitCode,
+      isFailure: params.explicitExitCode !== 0,
+      hasAuthoritativeOutcome: true,
+    };
+  }
+
+  if (statusFailed) {
+    return {
+      exitCode: params.parsedOutputExitCode !== 0 ? params.parsedOutputExitCode : 1,
+      isFailure: true,
+      hasAuthoritativeOutcome: true,
+    };
+  }
+
+  if (statusSucceeded) {
+    return {
+      exitCode: 0,
+      isFailure: false,
+      hasAuthoritativeOutcome: true,
+    };
+  }
+
+  if (!params.ended && IN_PROGRESS_TOOL_STATUSES.has(normStatus)) {
+    return {
+      exitCode: 0,
+      isFailure: false,
+      hasAuthoritativeOutcome: false,
+    };
+  }
+
+  const exitCode = params.parsedOutputExitCode;
+  const isFailure = exitCode !== 0 || (!params.isTier3DumpFlag && params.outputHasErrorHint);
+  return {
+    exitCode,
+    isFailure,
+    hasAuthoritativeOutcome: false,
+  };
+}
+
+function parseToolFilePaths(data: Record<string, unknown>): string[] {
+  const paths: string[] = [];
+  if (typeof data.file === 'string' && data.file.trim()) paths.push(data.file.trim());
+  const input = data.input;
+  if (input && typeof input === 'object') {
+    const rec = input as Record<string, unknown>;
+    for (const key of ['file', 'path', 'Path', 'TargetFile', 'file_path']) {
+      if (typeof rec[key] === 'string' && String(rec[key]).trim()) paths.push(String(rec[key]).trim());
+    }
+  }
+  if (Array.isArray(data.content)) {
+    for (const part of data.content) {
+      if (part && typeof part === 'object' && (part as { type?: unknown }).type === 'diff') {
+        const p = (part as { path?: unknown }).path;
+        if (typeof p === 'string' && p.trim()) paths.push(p.trim());
+      }
+    }
+  }
+  return [...new Set(paths)];
+}
+
+function parseToolCommand(data: Record<string, unknown>): string {
+  if (typeof data.command === 'string' && data.command.trim()) return data.command.trim();
+  const input = data.input;
+  if (input && typeof input === 'object') {
+    const rec = input as Record<string, unknown>;
+    for (const key of ['command', 'CommandLine', 'cmd']) {
+      if (typeof rec[key] === 'string' && String(rec[key]).trim()) return String(rec[key]).trim();
+    }
+  }
+  if (typeof data.title === 'string' && data.title.trim()) return data.title.trim();
+  return '';
+}
+
+const ASSISTANT_STREAM_BLOCK_SIZE = 4096;
+const ASSISTANT_TRIMMED_PREVIEW_CAP = 2048;
+const MAX_SAVED_ANCHOR_BLOCKS = 16;
+const MAX_OPEN_TOOLS_PER_TURN = 64;
+
+interface SavedAssistantBlock {
+  index: number;
+  text: string;
+}
+
+interface PendingAssistantReplay {
+  replaceSeq: number;
+  cursorSeq: number;
+  firstBlockIdx: number;
+  charPos: number;
+  partialBlock: string;
+}
+
+interface AssistantStreamState {
+  totalLen: number;
+  head: string;
+  blocks: string[];
+  tail: string;
+  allWhitespaceSoFar: boolean;
+  leadingWsLen: number;
+  trimmedHead: string;
+  replaceCount: number;
+  lastReplaceSeq: number;
+  lastReplaceTotalLen: number;
+  pendingAnchorBlockIndex: number | null;
+  savedBlocks: SavedAssistantBlock[];
+}
+
+interface PendingToolState {
+  turnId: string | null;
+  id: string | null;
+  seq: number;
+  ended: boolean;
+  status?: string;
+  name?: string;
+  title?: string;
+  kind?: string;
+  command?: string;
+  files: string[];
+  explicitExitCode?: number;
+  parsedOutputExitCode: number;
+  outputHasErrorHint: boolean;
+  outputLength: number;
+  isTier3DumpFlag: boolean;
+  headLines: string[];
+  diagnosticLines: string[];
+}
+
+interface FoldedTurnAccumulator {
+  turnId: string;
+  turnIndex: number;
+  startSeq: number;
+  maxSeq: number;
+  ts: string;
+  userText: string;
+  assistant: AssistantStreamState;
+  pendingReplay: PendingAssistantReplay | null;
+  turnErrorMessage: string;
+  lastToolRef: string;
+  toolIntents: string[];
+  errorSigs: string[];
+  touchedFiles: string[];
+  toolNames: string[];
+  maxExitCode: number;
+  hasError: boolean;
+  openTools: PendingToolState[];
+  isClosed: boolean;
+}
+
+function sha256Base64(text: string): string {
+  return createHash('sha256').update(text).digest('base64');
+}
+
+function createAssistantStreamState(): AssistantStreamState {
+  return {
+    totalLen: 0,
+    head: '',
+    blocks: [],
+    tail: '',
+    allWhitespaceSoFar: true,
+    leadingWsLen: 0,
+    trimmedHead: '',
+    replaceCount: 0,
+    lastReplaceSeq: 0,
+    lastReplaceTotalLen: 0,
+    pendingAnchorBlockIndex: null,
+    savedBlocks: [],
+  };
+}
+
+function resetAssistantStreamContent(state: AssistantStreamState): void {
+  state.totalLen = 0;
+  state.head = '';
+  state.blocks = [];
+  state.tail = '';
+  state.allWhitespaceSoFar = true;
+  state.leadingWsLen = 0;
+  state.trimmedHead = '';
+  state.pendingAnchorBlockIndex = null;
+  state.savedBlocks = [];
+}
+
+function saveAssistantAnchorBlock(state: AssistantStreamState, index: number, text: string): void {
+  const existingIdx = state.savedBlocks.findIndex((b) => b.index === index);
+  if (existingIdx >= 0) {
+    state.savedBlocks[existingIdx] = { index, text };
+    return;
+  }
+  state.savedBlocks.push({ index, text });
+  if (state.savedBlocks.length > MAX_SAVED_ANCHOR_BLOCKS) {
+    state.savedBlocks.shift();
+  }
+}
+
+function truncateAssistantBlocks(state: AssistantStreamState, count: number): void {
+  state.blocks = state.blocks.slice(0, count);
+  state.savedBlocks = state.savedBlocks.filter((b) => b.index < count);
+  if (state.pendingAnchorBlockIndex !== null && state.pendingAnchorBlockIndex >= count) {
+    state.pendingAnchorBlockIndex = null;
+  }
+}
+
+function truncateAssistantTrimmedHead(state: AssistantStreamState, keptLen: number): void {
+  if (keptLen <= 0) {
+    state.allWhitespaceSoFar = true;
+    state.leadingWsLen = 0;
+    state.trimmedHead = '';
+    return;
+  }
+  if (state.allWhitespaceSoFar || keptLen <= state.leadingWsLen) {
+    state.allWhitespaceSoFar = true;
+    state.leadingWsLen = keptLen;
+    state.trimmedHead = '';
+    return;
+  }
+  const keptNonWs = keptLen - state.leadingWsLen;
+  if (keptNonWs < state.trimmedHead.length) {
+    state.trimmedHead = state.trimmedHead.slice(0, keptNonWs);
+  }
+}
+
+function markAssistantAnchorBoundary(state: AssistantStreamState): void {
+  if (state.tail.length > 0) {
+    state.pendingAnchorBlockIndex = state.blocks.length;
+  }
+}
+
+function appendAssistantDelta(state: AssistantStreamState, chunk: string): void {
+  if (!chunk) return;
+  if (state.head.length < ASSISTANT_STREAM_BLOCK_SIZE) {
+    state.head += chunk.slice(0, ASSISTANT_STREAM_BLOCK_SIZE - state.head.length);
+  }
+  if (state.allWhitespaceSoFar) {
+    const trimmed = chunk.replace(/^\s+/, '');
+    if (!trimmed) {
+      state.leadingWsLen += chunk.length;
+    } else {
+      state.leadingWsLen += chunk.length - trimmed.length;
+      state.allWhitespaceSoFar = false;
+      state.trimmedHead = trimmed.slice(0, ASSISTANT_TRIMMED_PREVIEW_CAP);
+    }
+  } else if (state.trimmedHead.length < ASSISTANT_TRIMMED_PREVIEW_CAP) {
+    state.trimmedHead += chunk.slice(0, ASSISTANT_TRIMMED_PREVIEW_CAP - state.trimmedHead.length);
+  }
+
+  let buf = state.tail + chunk;
+  let pos = 0;
+  while (buf.length - pos >= ASSISTANT_STREAM_BLOCK_SIZE) {
+    const blockIdx = state.blocks.length;
+    const block = buf.slice(pos, pos + ASSISTANT_STREAM_BLOCK_SIZE);
+    state.blocks.push(sha256Base64(block));
+    if (state.pendingAnchorBlockIndex === blockIdx) {
+      saveAssistantAnchorBlock(state, blockIdx, block);
+      state.pendingAnchorBlockIndex = null;
+    }
+    pos += ASSISTANT_STREAM_BLOCK_SIZE;
+  }
+  state.tail = pos > 0 ? buf.slice(pos) : buf;
+  state.totalLen += chunk.length;
+}
+
+function recordAppliedReplace(state: AssistantStreamState, replaceSeq: number): void {
+  state.replaceCount += 1;
+  state.lastReplaceSeq = replaceSeq;
+  state.lastReplaceTotalLen = state.totalLen;
+  markAssistantAnchorBoundary(state);
+}
+
+function completeMidBlockReplace(
+  state: AssistantStreamState,
+  data: Record<string, unknown>,
+  replaceSeq: number,
+  firstBlockIdx: number,
+  blockText: string,
+): { kind: 'applied' | 'noop' } {
+  const previous = data.previous;
+  const nextText = data.text;
+  if (typeof previous !== 'string' || previous.length === 0 || typeof nextText !== 'string') {
+    return { kind: 'noop' };
+  }
+  if (blockText.length !== ASSISTANT_STREAM_BLOCK_SIZE || sha256Base64(blockText) !== state.blocks[firstBlockIdx]) {
+    return { kind: 'noop' };
+  }
+  const offset = state.totalLen - previous.length;
+  const intraOffset = offset - firstBlockIdx * ASSISTANT_STREAM_BLOCK_SIZE;
+  if (blockText.slice(intraOffset) !== previous.slice(0, ASSISTANT_STREAM_BLOCK_SIZE - intraOffset)) {
+    return { kind: 'noop' };
+  }
+  const keptPrefix = blockText.slice(0, intraOffset);
+  truncateAssistantBlocks(state, firstBlockIdx);
+  state.tail = keptPrefix;
+  state.totalLen = offset;
+  truncateAssistantTrimmedHead(state, offset);
+  appendAssistantDelta(state, nextText);
+  recordAppliedReplace(state, replaceSeq);
+  return { kind: 'applied' };
+}
+
+function tryReplaceAssistantStream(
+  state: AssistantStreamState,
+  data: Record<string, unknown>,
+  replaceSeq: number,
+): { kind: 'applied' | 'noop' } | { kind: 'needs_replay'; firstBlockIdx: number } {
+  const previous = data.previous;
+  const nextText = data.text;
+  if (
+    typeof previous !== 'string' ||
+    previous.length === 0 ||
+    typeof nextText !== 'string' ||
+    previous.length > state.totalLen
+  ) {
+    return { kind: 'noop' };
+  }
+
+  const offset = state.totalLen - previous.length;
+  const blocksLen = state.blocks.length * ASSISTANT_STREAM_BLOCK_SIZE;
+
+  if (offset >= blocksLen) {
+    if (!state.tail.endsWith(previous)) return { kind: 'noop' };
+    const keptTail = state.tail.slice(0, state.tail.length - previous.length);
+    if (state.blocks.length === 0) {
+      resetAssistantStreamContent(state);
+      appendAssistantDelta(state, keptTail + nextText);
+    } else {
+      state.tail = keptTail;
+      state.totalLen = blocksLen + keptTail.length;
+      truncateAssistantTrimmedHead(state, state.totalLen);
+      appendAssistantDelta(state, nextText);
+    }
+    recordAppliedReplace(state, replaceSeq);
+    return { kind: 'applied' };
+  }
+
+  if (state.tail.length > 0 && previous.slice(blocksLen - offset) !== state.tail) {
+    return { kind: 'noop' };
+  }
+
+  const firstBlockIdx = Math.floor(offset / ASSISTANT_STREAM_BLOCK_SIZE);
+  const intraOffset = offset % ASSISTANT_STREAM_BLOCK_SIZE;
+  for (let m = firstBlockIdx + 1; m < state.blocks.length; m++) {
+    const sliceStart = m * ASSISTANT_STREAM_BLOCK_SIZE - offset;
+    const sliceEnd = sliceStart + ASSISTANT_STREAM_BLOCK_SIZE;
+    if (sha256Base64(previous.slice(sliceStart, sliceEnd)) !== state.blocks[m]) {
+      return { kind: 'noop' };
+    }
+  }
+
+  if (intraOffset === 0) {
+    if (sha256Base64(previous.slice(0, ASSISTANT_STREAM_BLOCK_SIZE)) !== state.blocks[firstBlockIdx]) {
+      return { kind: 'noop' };
+    }
+    if (firstBlockIdx === 0) {
+      resetAssistantStreamContent(state);
+      appendAssistantDelta(state, nextText);
+    } else {
+      truncateAssistantBlocks(state, firstBlockIdx);
+      state.tail = '';
+      state.totalLen = offset;
+      truncateAssistantTrimmedHead(state, offset);
+      appendAssistantDelta(state, nextText);
+    }
+    recordAppliedReplace(state, replaceSeq);
+    return { kind: 'applied' };
+  }
+
+  if (firstBlockIdx === 0) {
+    if (state.head.slice(intraOffset) !== previous.slice(0, ASSISTANT_STREAM_BLOCK_SIZE - intraOffset)) {
+      return { kind: 'noop' };
+    }
+    const keptPrefix = state.head.slice(0, intraOffset);
+    resetAssistantStreamContent(state);
+    appendAssistantDelta(state, keptPrefix + nextText);
+    recordAppliedReplace(state, replaceSeq);
+    return { kind: 'applied' };
+  }
+
+  const saved = state.savedBlocks.find((b) => b.index === firstBlockIdx);
+  if (saved) {
+    return completeMidBlockReplace(state, data, replaceSeq, firstBlockIdx, saved.text);
+  }
+  return { kind: 'needs_replay', firstBlockIdx };
+}
+
+function createTurnAccumulator(turnId: string, turnIndex: number, startSeq: number, ts: string): FoldedTurnAccumulator {
+  return {
+    turnId,
+    turnIndex,
+    startSeq,
+    maxSeq: startSeq,
+    ts,
+    userText: '',
+    assistant: createAssistantStreamState(),
+    pendingReplay: null,
+    turnErrorMessage: '',
+    lastToolRef: '',
+    toolIntents: [],
+    errorSigs: [],
+    touchedFiles: [],
+    toolNames: [],
+    maxExitCode: 0,
+    hasError: false,
+    openTools: [],
+    isClosed: false,
+  };
+}
+
+function extractToolDiagnosticLines(output: string): {
+  hasErrorHint: boolean;
+  headLines: string[];
+  diagnosticLines: string[];
+} {
+  const nonEmpty = output
+    .split('\n')
+    .map((line) => line.trim())
+    .filter(Boolean);
+  if (!nonEmpty.length) {
+    return { hasErrorHint: false, headLines: [], diagnosticLines: [] };
+  }
+  const matchingIndices: number[] = [];
+  for (let i = 0; i < nonEmpty.length; i++) {
+    if (isDiagnosticFailureLine(nonEmpty[i]!)) matchingIndices.push(i);
+  }
+  const hasErrorHint = matchingIndices.length > 0;
+  const headLines = nonEmpty.slice(0, 4).map((line) => line.slice(0, 240));
+  if (nonEmpty.length <= 4) {
+    return { hasErrorHint, headLines, diagnosticLines: headLines };
+  }
+
+  const picked = new Set<number>();
+  if (matchingIndices.length > 0) {
+    for (const idx of matchingIndices.slice(-3)) picked.add(idx);
+    const anchor = matchingIndices[Math.max(0, matchingIndices.length - 2)]!;
+    for (let i = anchor + 1; i < nonEmpty.length && picked.size < 4; i++) {
+      picked.add(i);
+    }
+    if (picked.size < 4) {
+      picked.add(nonEmpty.length - 1);
+    }
+  } else {
+    picked.add(0);
+    for (let i = Math.max(1, nonEmpty.length - 3); i < nonEmpty.length; i++) {
+      picked.add(i);
+    }
+  }
+
+  const ordered = [...picked].sort((a, b) => a - b).slice(-4);
+  let lines = ordered.map((i) => nonEmpty[i]!.slice(0, 240));
+  if (lines.join(' | ').length > 350) {
+    const perLineCap = Math.max(80, Math.floor(348 / lines.length));
+    lines = ordered.map((i) => nonEmpty[i]!.slice(0, perLineCap));
+  }
+  return { hasErrorHint, headLines, diagnosticLines: lines };
+}
+
+function mergeToolEventIntoPendingState(prev: PendingToolState | null, ev: StoredEvent): PendingToolState {
+  const state: PendingToolState = prev
+    ? {
+        ...prev,
+        files: [...prev.files],
+        headLines: [...prev.headLines],
+        diagnosticLines: [...prev.diagnosticLines],
+      }
+    : {
+        turnId: ev.turnId,
+        id: typeof ev.data.id === 'string' && ev.data.id ? ev.data.id : null,
+        seq: ev.seq,
+        ended: false,
+        files: [],
+        parsedOutputExitCode: 0,
+        outputHasErrorHint: false,
+        outputLength: 0,
+        isTier3DumpFlag: false,
+        headLines: [],
+        diagnosticLines: [],
+      };
+
+  state.seq = ev.seq;
+  if (ev.type === 'tool.end') state.ended = true;
+  if (typeof ev.data.id === 'string' && ev.data.id) state.id = ev.data.id;
+  if (typeof ev.data.status === 'string' && ev.data.status.trim()) state.status = ev.data.status.trim().toLowerCase();
+  if (typeof ev.data.name === 'string' && ev.data.name.trim()) state.name = ev.data.name.trim();
+  if (typeof ev.data.kind === 'string' && ev.data.kind.trim()) state.kind = ev.data.kind.trim();
+  if (typeof ev.data.title === 'string' && ev.data.title.trim()) state.title = ev.data.title.trim();
+
+  const cmd = parseToolCommand(ev.data);
+  if (cmd) state.command = cmd;
+
+  const extraFiles = Array.isArray(ev.data._extractedFiles)
+    ? (ev.data._extractedFiles as unknown[]).filter((x): x is string => typeof x === 'string')
+    : [];
+  for (const f of [...parseToolFilePaths(ev.data), ...extraFiles]) {
+    if (!state.files.includes(f) && state.files.length < 48) state.files.push(f);
+  }
+
+  const rawEc = ev.data.exitCode ?? ev.data.exit_code;
+  if (typeof rawEc === 'number' && Number.isFinite(rawEc)) {
+    state.explicitExitCode = Math.trunc(rawEc);
+  }
+  if (ev.data.is_tier3_dump) {
+    state.isTier3DumpFlag = true;
+  }
+
+  const said = toolText(ev.data.output, ev.data.content);
+  if (said) {
+    state.outputLength = said.length;
+    state.parsedOutputExitCode = parseLastOutputExitCode(said);
+    const extracted = extractToolDiagnosticLines(said);
+    state.outputHasErrorHint = extracted.hasErrorHint;
+    state.headLines = extracted.headLines;
+    state.diagnosticLines = extracted.diagnosticLines;
+  }
+  return state;
+}
+
+function flushPendingToolIntoAccumulator(acc: FoldedTurnAccumulator, state: PendingToolState): void {
+  const toolId = state.id || `seq_${state.seq}`;
+  acc.lastToolRef = `${acc.turnId}:tool:${toolId}`;
+  const toolName = String(state.name ?? state.kind ?? state.title ?? 'tool').trim();
+  if (toolName && !acc.toolNames.includes(toolName) && acc.toolNames.length < 32) {
+    acc.toolNames.push(toolName);
+  }
+  for (const f of state.files) {
+    if (!acc.touchedFiles.includes(f) && acc.touchedFiles.length < 48) acc.touchedFiles.push(f);
+  }
+  const cmd = state.command ?? '';
+
+  const outcome = classifyToolOutcome(state);
+  const ec = outcome.exitCode;
+  if (ec > acc.maxExitCode) acc.maxExitCode = ec;
+
+  const isFailure = outcome.isFailure;
+  if (isFailure) acc.hasError = true;
+
+  if (acc.toolIntents.length < 32) {
+    acc.toolIntents.push([toolName, cmd, state.files.join(' '), `exit_code=${ec}`].filter(Boolean).join(' '));
+  }
+
+  const isTier3Dump = state.isTier3DumpFlag || (!isFailure && state.outputLength > TIER3_RAW_DUMP_THRESHOLD);
+  if (isFailure) {
+    const lines = state.diagnosticLines.length ? state.diagnosticLines : state.headLines;
+    if (acc.errorSigs.length < 32) {
+      acc.errorSigs.push(`exit=${ec} ${lines.join(' | ').slice(0, 360)}`.trim());
+    }
+  } else if (!state.isTier3DumpFlag && state.outputHasErrorHint && state.diagnosticLines.length > 0 && acc.errorSigs.length < 24) {
+    acc.errorSigs.push(state.diagnosticLines.join(' | ').slice(0, 360));
+  } else if (!isTier3Dump && state.headLines.length > 0 && acc.errorSigs.length < 24) {
+    acc.errorSigs.push(state.headLines[0]!.slice(0, 180));
+  }
+}
+
+function normalizeDeserializedAccumulator(raw: Record<string, unknown>): FoldedTurnAccumulator | null {
+  if (typeof raw.turnId !== 'string' || typeof raw.turnIndex !== 'number') return null;
+  const acc = raw as unknown as FoldedTurnAccumulator & { pendingTool?: PendingToolState | StoredEvent | null };
+  if (!acc.assistant || typeof acc.assistant !== 'object') {
+    acc.assistant = createAssistantStreamState();
+    if (typeof raw.assistantText === 'string' && raw.assistantText) {
+      appendAssistantDelta(acc.assistant, raw.assistantText);
+    }
+  } else {
+    acc.assistant.blocks = Array.isArray(acc.assistant.blocks) ? acc.assistant.blocks : [];
+    acc.assistant.savedBlocks = Array.isArray(acc.assistant.savedBlocks) ? acc.assistant.savedBlocks : [];
+    acc.assistant.pendingAnchorBlockIndex ??= null;
+  }
+  acc.pendingReplay ??= null;
+  if (!Array.isArray(acc.openTools)) {
+    acc.openTools = [];
+    if (acc.pendingTool && typeof acc.pendingTool === 'object') {
+      const legacy =
+        'data' in (acc.pendingTool as unknown as Record<string, unknown>)
+          ? mergeToolEventIntoPendingState(null, acc.pendingTool as StoredEvent)
+          : (acc.pendingTool as PendingToolState);
+      acc.openTools.push(legacy);
+    }
+  }
+  delete acc.pendingTool;
+  return acc;
+}
+
+function pushOpenToolBounded(acc: FoldedTurnAccumulator, state: PendingToolState): void {
+  acc.openTools.push(state);
+  while (acc.openTools.length > MAX_OPEN_TOOLS_PER_TURN) {
+    const evicted = acc.openTools.shift()!;
+    flushPendingToolIntoAccumulator(acc, evicted);
+  }
+}
+
+function foldEventIntoAccumulator(acc: FoldedTurnAccumulator, ev: StoredEvent): void {
+  acc.ts = ev.ts || acc.ts;
+  acc.maxSeq = Math.max(acc.maxSeq, ev.seq);
+
+  if (ev.type !== 'message.delta') {
+    markAssistantAnchorBoundary(acc.assistant);
+  }
+
+  const isToolLifecycle = ev.type === 'tool.start' || ev.type === 'tool.update' || ev.type === 'tool.end';
+  if (isToolLifecycle) {
+    const toolId = typeof ev.data.id === 'string' && ev.data.id ? ev.data.id : null;
+    if (toolId !== null) {
+      const idx = acc.openTools.findIndex((t) => !t.ended && t.id === toolId);
+      if (ev.type === 'tool.start') {
+        if (idx >= 0) {
+          const [prev] = acc.openTools.splice(idx, 1);
+          if (prev) flushPendingToolIntoAccumulator(acc, prev);
+        }
+        pushOpenToolBounded(acc, mergeToolEventIntoPendingState(null, ev));
+        acc.lastToolRef = `${acc.turnId}:tool:${toolId}`;
+        return;
+      }
+      if (ev.type === 'tool.update') {
+        if (idx >= 0) {
+          acc.openTools[idx] = mergeToolEventIntoPendingState(acc.openTools[idx]!, ev);
+        } else {
+          pushOpenToolBounded(acc, mergeToolEventIntoPendingState(null, ev));
+        }
+        acc.lastToolRef = `${acc.turnId}:tool:${toolId}`;
+        return;
+      }
+      // ev.type === 'tool.end': merge with matching open tool (if any) and finalize now.
+      if (idx >= 0) {
+        const [prev] = acc.openTools.splice(idx, 1);
+        flushPendingToolIntoAccumulator(acc, mergeToolEventIntoPendingState(prev!, ev));
+      } else {
+        flushPendingToolIntoAccumulator(acc, mergeToolEventIntoPendingState(null, ev));
+      }
+      return;
+    }
+
+    flushPendingToolIntoAccumulator(acc, mergeToolEventIntoPendingState(null, ev));
+    return;
+  }
+
+  // Explicitly skip private internal reasoning (`reasoning.delta`).
+  if (ev.type === 'reasoning.delta') return;
+
+  if (ev.type === 'turn.started') {
+    acc.userText = userRequest(ev.data).slice(0, 1200);
+    return;
+  }
+  if (ev.type === 'message.delta') {
+    appendAssistantDelta(acc.assistant, typeof ev.data.text === 'string' ? ev.data.text : '');
+    return;
+  }
+  if (ev.type === 'message.replace') {
+    tryReplaceAssistantStream(acc.assistant, ev.data, ev.seq);
+    return;
+  }
+  if (ev.type === 'turn.error') {
+    acc.isClosed = true;
+    acc.hasError = true;
+    acc.maxExitCode = Math.max(acc.maxExitCode, 1);
+    const msg = typeof ev.data.message === 'string' ? ev.data.message : 'turn.error';
+    acc.turnErrorMessage = msg.slice(0, 1000);
+    if (acc.errorSigs.length < 32) acc.errorSigs.push(msg.slice(0, 300));
+    return;
+  }
+  if (ev.type === 'turn.done') {
+    acc.isClosed = true;
+    const end = turnOutcome(ev);
+    if (end && end.outcome !== 'ok') {
+      acc.hasError = true;
+      acc.maxExitCode = Math.max(acc.maxExitCode, 1);
+      if (end.message && acc.errorSigs.length < 32) acc.errorSigs.push(end.message.slice(0, 300));
+    }
+    return;
+  }
+  if (ev.type.startsWith('tool.')) {
+    flushPendingToolIntoAccumulator(acc, mergeToolEventIntoPendingState(null, ev));
+  }
+}
+
+function finalizeTurnAccumulator(
+  threadId: string,
+  sourceAcc: FoldedTurnAccumulator,
+  sourceClass: SessionSourceClass,
+  isHotTail: boolean,
+): ExtractedTurnRecord {
+  const acc: FoldedTurnAccumulator = {
+    ...sourceAcc,
+    toolIntents: [...sourceAcc.toolIntents],
+    errorSigs: [...sourceAcc.errorSigs],
+    touchedFiles: [...sourceAcc.touchedFiles],
+    toolNames: [...sourceAcc.toolNames],
+    openTools: [...sourceAcc.openTools],
+  };
+  for (const openTool of acc.openTools) {
+    flushPendingToolIntoAccumulator(acc, openTool);
+  }
+  acc.openTools = [];
+
+  const redactionSet = new Set<RedactionCategory>();
+  const collectRedaction = (r: { text: string; redactions: RedactionCategory[] }) => {
+    for (const cat of r.redactions) redactionSet.add(cat);
+    return r.text;
+  };
+  const redactedInput = collectRedaction(redactRetrievalText(acc.userText.trim(), 400));
+  const redactedAssistant = collectRedaction(
+    redactRetrievalText((acc.assistant.trimmedHead.trim() || acc.turnErrorMessage).trim(), 500),
+  );
+  const redactedTools = collectRedaction(redactRetrievalText(acc.toolIntents.join(' ; '), 500));
+  const redactedErrors = collectRedaction(redactRetrievalText(acc.errorSigs.join(' ; '), 600));
+  const redactedFiles = acc.touchedFiles.map((f) => collectRedaction(redactRetrievalText(f)));
+
+  return {
+    threadId,
+    turnId: acc.turnId,
+    turnIndex: acc.turnIndex,
+    ts: acc.ts,
+    maxSeq: acc.maxSeq,
+    turnInput: redactedInput,
+    assistantConclusion: redactedAssistant,
+    toolIntent: redactedTools,
+    errorSignature: redactedErrors,
+    touchedFiles: redactedFiles,
+    toolNames: acc.toolNames,
+    maxExitCode: acc.maxExitCode,
+    hasError: acc.hasError,
+    lastEventRef: acc.lastToolRef || `${acc.turnId}:turn`,
+    sourceClass,
+    isHotTail,
+    redactionCategories: [...redactionSet],
+  };
+}
+
+function eventKindOf(rec: ExtractedTurnRecord): SessionEventKind {
+  if (rec.hasError) return 'tool_error';
+  if (rec.toolNames.length) return 'tool_call';
+  if (rec.assistantConclusion.includes('[进度]')) return 'status_note';
+  return 'assistant_summary';
+}
+
+function formatCompactHitSnippet(rec: ExtractedTurnRecord, targetName: string): string {
+  const parts = [`[${targetName}/${rec.turnId}]`];
+  if (rec.touchedFiles.length) parts.push(`files=${rec.touchedFiles.join(' ')}`);
+  if (rec.errorSignature) parts.push(`${rec.hasError ? 'err' : 'out'}=${rec.errorSignature}`);
+  if (rec.assistantConclusion) parts.push(`summary=${rec.assistantConclusion}`);
+  else if (rec.turnInput) parts.push(`ask=${rec.turnInput}`);
+  return parts.join(' | ');
+}
+
+function normalizeRetrySig(rec: ExtractedTurnRecord): string {
+  return rec.errorSignature
+    .replace(/\battempt\s+\d+\b/gi, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 100);
+}
+
+/**
+ * No-op provider used while `workerSessionRetrieval` remains default-off.
+ * Never creates derived SQLite tables or reads thread events.
+ */
+export class DisabledSessionRetrievalProvider implements SessionRetrievalProvider {
+  readonly providerId = WORKER_SESSION_DISABLED_PROVIDER_ID;
+  readonly configured = false;
+
+  locate(): ReturnType<SessionRetrievalProvider['locate']> {
+    return { bindings: [], sourceClass: 'local_indexed_history', coverageState: 'provider_unavailable' };
+  }
+  timeline(): ReturnType<SessionRetrievalProvider['timeline']> {
+    return { items: [], sourceClass: 'local_indexed_history', coverageState: 'provider_unavailable', truncated: false, redactions: [] };
+  }
+  search(): ReturnType<SessionRetrievalProvider['search']> {
+    return { hits: [], sourceClass: 'local_indexed_history', coverageState: 'provider_unavailable', truncated: false, redactions: [] };
+  }
+  readSlice(): ReturnType<SessionRetrievalProvider['readSlice']> {
+    return {
+      slice: null,
+      sourceClass: 'local_indexed_history',
+      coverageState: 'provider_unavailable',
+      redactions: [],
+      reasonCode: 'provider_not_configured',
+    };
+  }
+}
+
+interface StoredTurnRow {
+  thread_id: string;
+  turn_id: string;
+  turn_index: number;
+  ts: string;
+  max_seq: number;
+  turn_input: string;
+  assistant_conclusion: string;
+  tool_intent: string;
+  error_signature: string;
+  touched_files: string;
+  tool_names: string;
+  max_exit_code: number;
+  has_error: number;
+  last_event_ref: string;
+  redaction_categories: string;
+}
+
+function escapeSqlLike(raw: string): string {
+  return raw.replace(/[\\%_]/g, (m) => `\\${m}`);
+}
+
+function rowToExtractedRecord(r: StoredTurnRow): ExtractedTurnRecord {
+  let parsedRedactions: RedactionCategory[] = [];
+  try {
+    const parsed = JSON.parse(r.redaction_categories);
+    if (Array.isArray(parsed)) parsedRedactions = parsed.filter((x): x is RedactionCategory => typeof x === 'string');
+  } catch {
+    parsedRedactions = [];
+  }
+  return {
+    threadId: r.thread_id,
+    turnId: r.turn_id,
+    turnIndex: r.turn_index,
+    ts: r.ts,
+    maxSeq: r.max_seq,
+    turnInput: r.turn_input,
+    assistantConclusion: r.assistant_conclusion,
+    toolIntent: r.tool_intent,
+    errorSignature: r.error_signature,
+    touchedFiles: r.touched_files ? r.touched_files.split(' ').filter(Boolean) : [],
+    toolNames: r.tool_names ? r.tool_names.split(' ').filter(Boolean) : [],
+    maxExitCode: r.max_exit_code,
+    hasError: Boolean(r.has_error),
+    lastEventRef: r.last_event_ref,
+    sourceClass: 'local_indexed_history',
+    isHotTail: false,
+    redactionCategories: parsedRedactions,
+  };
+}
+
+/**
+ * Default Workbench SQLite provider combining:
+ * - Opt-in lazy schema creation (never mutates baseline Workbench SQLite until an enabled read executes)
+ * - Bounded incremental per-thread watermark sync (`Store.listEvents(threadId, watermarkSeq, budget)`)
+ * - Tier-1/2 structured extraction (excluding Tier-3 large raw dumps and private reasoning)
+ * - Pre-materialization SQL gram & facet candidate pruning (`extractGrams` + indexed predicates)
+ * - Live hot-tail bypass for unindexed running turns (`events` + `context_tool_current`)
+ * - Retry-storm collapse and superseded-by resolution linking
+ */
+export class WorkbenchSessionRetrievalProvider implements SessionRetrievalProvider {
+  readonly providerId = WORKER_SESSION_PROVIDER_ID;
+  readonly configured = true;
+  private schemaReady = false;
+  private readonly maxEventsPerSync: number;
+  private readonly maxCandidateTurns: number;
+
+  constructor(
+    private readonly store: Store,
+    opts: { maxEventsPerSync?: number; maxCandidateTurns?: number } = {},
+  ) {
+    this.maxEventsPerSync = Math.max(8, Math.trunc(opts.maxEventsPerSync ?? DEFAULT_MAX_EVENTS_PER_SYNC));
+    this.maxCandidateTurns = Math.max(8, Math.trunc(opts.maxCandidateTurns ?? DEFAULT_MAX_CANDIDATE_TURNS));
+  }
+
+  private ensureSchema(): void {
+    if (this.schemaReady) return;
+    const db = this.store.db;
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS worker_session_retrieval_watermarks (
+        thread_id TEXT PRIMARY KEY REFERENCES threads(id) ON DELETE CASCADE,
+        indexed_seq INTEGER NOT NULL,
+        scan_seq INTEGER NOT NULL DEFAULT 0,
+        open_turns_json TEXT NOT NULL DEFAULT '[]',
+        updated_at TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS worker_session_retrieval_turns (
+        thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+        turn_id TEXT NOT NULL,
+        turn_index INTEGER NOT NULL,
+        ts TEXT NOT NULL,
+        max_seq INTEGER NOT NULL,
+        turn_input TEXT NOT NULL,
+        assistant_conclusion TEXT NOT NULL,
+        tool_intent TEXT NOT NULL,
+        error_signature TEXT NOT NULL,
+        touched_files TEXT NOT NULL,
+        tool_names TEXT NOT NULL,
+        max_exit_code INTEGER NOT NULL,
+        has_error INTEGER NOT NULL,
+        last_event_ref TEXT NOT NULL,
+        redaction_categories TEXT NOT NULL DEFAULT '[]',
+        PRIMARY KEY (thread_id, turn_id)
+      );
+      CREATE INDEX IF NOT EXISTS idx_wsr_turns_meta
+        ON worker_session_retrieval_turns(thread_id, max_exit_code, has_error);
+      CREATE INDEX IF NOT EXISTS idx_wsr_turns_order
+        ON worker_session_retrieval_turns(thread_id, turn_index DESC);
+      CREATE TABLE IF NOT EXISTS worker_session_retrieval_grams (
+        gram TEXT NOT NULL,
+        thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+        turn_id TEXT NOT NULL,
+        PRIMARY KEY (gram, thread_id, turn_id)
+      );
+      CREATE INDEX IF NOT EXISTS idx_wsr_grams_gram ON worker_session_retrieval_grams(gram);
+    `);
+    const cols = db.prepare('PRAGMA table_info(worker_session_retrieval_turns)').all() as Array<{ name: string }>;
+    if (!cols.some((c) => c.name === 'redaction_categories')) {
+      db.exec(`ALTER TABLE worker_session_retrieval_turns ADD COLUMN redaction_categories TEXT NOT NULL DEFAULT '[]'`);
+    }
+    const wmCols = db.prepare('PRAGMA table_info(worker_session_retrieval_watermarks)').all() as Array<{ name: string }>;
+    if (!wmCols.some((c) => c.name === 'scan_seq')) {
+      db.exec(`ALTER TABLE worker_session_retrieval_watermarks ADD COLUMN scan_seq INTEGER NOT NULL DEFAULT 0`);
+    }
+    if (!wmCols.some((c) => c.name === 'open_turns_json')) {
+      db.exec(`ALTER TABLE worker_session_retrieval_watermarks ADD COLUMN open_turns_json TEXT NOT NULL DEFAULT '[]'`);
+    }
+    this.schemaReady = true;
+  }
+
+  private resolveMidBlockReplace(
+    threadId: string,
+    acc: FoldedTurnAccumulator,
+    ev: StoredEvent,
+    firstBlockIdx: number,
+  ): 'done' | 'incomplete' {
+    const blockStart = firstBlockIdx * ASSISTANT_STREAM_BLOCK_SIZE;
+    const blockEnd = blockStart + ASSISTANT_STREAM_BLOCK_SIZE;
+
+    if (acc.assistant.lastReplaceTotalLen <= blockStart) {
+      const rp: PendingAssistantReplay =
+        acc.pendingReplay &&
+        acc.pendingReplay.replaceSeq === ev.seq &&
+        acc.pendingReplay.firstBlockIdx === firstBlockIdx
+          ? acc.pendingReplay
+          : {
+              replaceSeq: ev.seq,
+              cursorSeq: Math.max(acc.startSeq - 1, acc.assistant.lastReplaceSeq),
+              firstBlockIdx,
+              charPos: acc.assistant.lastReplaceTotalLen,
+              partialBlock: '',
+            };
+
+      const batch = this.store.listEvents(threadId, rp.cursorSeq, this.maxEventsPerSync);
+      let reachedTarget = batch.length < this.maxEventsPerSync;
+      for (const rev of batch) {
+        if (rev.seq >= ev.seq) {
+          reachedTarget = true;
+          break;
+        }
+        rp.cursorSeq = rev.seq;
+        if (rev.turnId !== acc.turnId || rev.type !== 'message.delta') continue;
+        const chunk = typeof rev.data.text === 'string' ? rev.data.text : '';
+        if (!chunk) continue;
+        const chunkStart = rp.charPos;
+        const chunkEnd = chunkStart + chunk.length;
+        rp.charPos = chunkEnd;
+        if (chunkEnd > blockStart && chunkStart < blockEnd) {
+          const from = Math.max(0, blockStart - chunkStart);
+          const to = Math.min(chunk.length, blockEnd - chunkStart);
+          rp.partialBlock += chunk.slice(from, to);
+        }
+        if (rp.partialBlock.length >= ASSISTANT_STREAM_BLOCK_SIZE) {
+          reachedTarget = true;
+          break;
+        }
+      }
+
+      if (!reachedTarget && rp.partialBlock.length < ASSISTANT_STREAM_BLOCK_SIZE) {
+        acc.pendingReplay = rp;
+        return 'incomplete';
+      }
+
+      acc.pendingReplay = null;
+      completeMidBlockReplace(acc.assistant, ev.data, ev.seq, firstBlockIdx, rp.partialBlock);
+      return 'done';
+    }
+
+    let rebuilt = '';
+    let cursor = acc.startSeq - 1;
+    while (cursor < ev.seq) {
+      const batch = this.store.listEvents(threadId, cursor, this.maxEventsPerSync);
+      if (!batch.length) break;
+      for (const rev of batch) {
+        if (rev.seq >= ev.seq) {
+          cursor = ev.seq;
+          break;
+        }
+        cursor = rev.seq;
+        if (rev.turnId !== acc.turnId) continue;
+        if (rev.type === 'message.delta') {
+          rebuilt += typeof rev.data.text === 'string' ? rev.data.text : '';
+        } else if (rev.type === 'message.replace') {
+          rebuilt = replaceMessageTail(rebuilt, rev.data);
+        }
+      }
+      if (batch.length < this.maxEventsPerSync) break;
+    }
+    acc.pendingReplay = null;
+    completeMidBlockReplace(acc.assistant, ev.data, ev.seq, firstBlockIdx, rebuilt.slice(blockStart, blockEnd));
+    return 'done';
+  }
+
+  /**
+   * Sync events per thread starting strictly after `scan_seq` up to `maxEventsPerSync`.
+   * Separates `scan_seq` (bounded incremental event cursor + folded open-turn accumulators)
+   * from `indexed_seq` (completed turn watermark), so a single completed turn spanning multiple
+   * event-budget pages advances `scan_seq` on every page without livelocking or hiding later turns.
+   */
+  private syncThread(threadId: string): {
+    watermarkSeq: number;
+    hotTail: ExtractedTurnRecord[];
+    backlogRemaining: boolean;
+  } {
+    this.ensureSchema();
+    const row = this.store.db
+      .prepare('SELECT indexed_seq, scan_seq, open_turns_json FROM worker_session_retrieval_watermarks WHERE thread_id = ?')
+      .get(threadId) as { indexed_seq: number; scan_seq: number; open_turns_json: string } | undefined;
+    let indexedSeq = row?.indexed_seq ?? 0;
+    let scanSeq = Math.max(indexedSeq, row?.scan_seq ?? 0);
+
+    const openTurns = new Map<string, FoldedTurnAccumulator>();
+    if (row?.open_turns_json) {
+      try {
+        const parsed = JSON.parse(row.open_turns_json);
+        if (Array.isArray(parsed)) {
+          for (const item of parsed) {
+            if (item && typeof item === 'object') {
+              const acc = normalizeDeserializedAccumulator(item as Record<string, unknown>);
+              if (acc) openTurns.set(acc.turnId, acc);
+            }
+          }
+        }
+      } catch {
+        openTurns.clear();
+      }
+    }
+
+    const fetched = this.store.listEvents(threadId, scanSeq, this.maxEventsPerSync + 1);
+    if (!fetched.length) {
+      const hotTail = [...openTurns.values()].map((acc) =>
+        finalizeTurnAccumulator(threadId, acc, 'live_host_observation', true),
+      );
+      return { watermarkSeq: indexedSeq, hotTail, backlogRemaining: false };
+    }
+
+    const scanBudgetReached = fetched.length > this.maxEventsPerSync;
+    const events = scanBudgetReached ? fetched.slice(0, this.maxEventsPerSync) : fetched;
+
+    const maxIdxRow = this.store.db
+      .prepare('SELECT COALESCE(MAX(turn_index), -1) AS max_idx FROM worker_session_retrieval_turns WHERE thread_id = ?')
+      .get(threadId) as { max_idx: number };
+    let maxAssignedIdx = maxIdxRow.max_idx;
+    for (const acc of openTurns.values()) {
+      if (acc.turnIndex > maxAssignedIdx) maxAssignedIdx = acc.turnIndex;
+    }
+    let nextTurnIndex = maxAssignedIdx + 1;
+
+    const completedRecords: ExtractedTurnRecord[] = [];
+    let replayPaused = false;
+
+    for (const ev of events) {
+      if (!ev.turnId) {
+        scanSeq = Math.max(scanSeq, ev.seq);
+        continue;
+      }
+      let acc = openTurns.get(ev.turnId);
+      if (!acc) {
+        const existingIdxRow = this.store.db
+          .prepare('SELECT turn_index FROM worker_session_retrieval_turns WHERE thread_id = ? AND turn_id = ?')
+          .get(threadId, ev.turnId) as { turn_index: number } | undefined;
+        const turnIdx = existingIdxRow ? existingIdxRow.turn_index : nextTurnIndex++;
+        acc = createTurnAccumulator(ev.turnId, turnIdx, ev.seq, ev.ts);
+        openTurns.set(ev.turnId, acc);
+      }
+
+      if (ev.type === 'message.replace') {
+        markAssistantAnchorBoundary(acc.assistant);
+        const replaceOutcome = tryReplaceAssistantStream(acc.assistant, ev.data, ev.seq);
+        if (replaceOutcome.kind === 'needs_replay') {
+          const resolved = this.resolveMidBlockReplace(threadId, acc, ev, replaceOutcome.firstBlockIdx);
+          if (resolved === 'incomplete') {
+            replayPaused = true;
+            break;
+          }
+        }
+        acc.ts = ev.ts || acc.ts;
+        acc.maxSeq = Math.max(acc.maxSeq, ev.seq);
+        scanSeq = Math.max(scanSeq, ev.seq);
+        continue;
+      }
+
+      foldEventIntoAccumulator(acc, ev);
+      scanSeq = Math.max(scanSeq, ev.seq);
+      if (acc.isClosed) {
+        completedRecords.push(finalizeTurnAccumulator(threadId, acc, 'local_indexed_history', false));
+        openTurns.delete(ev.turnId);
+      }
+    }
+
+    if (openTurns.size === 0) {
+      indexedSeq = scanSeq;
+    } else {
+      let minOpenStartSeq = Infinity;
+      for (const acc of openTurns.values()) {
+        if (acc.startSeq < minOpenStartSeq) minOpenStartSeq = acc.startSeq;
+      }
+      if (Number.isFinite(minOpenStartSeq)) {
+        indexedSeq = Math.max(indexedSeq, minOpenStartSeq - 1);
+      }
+    }
+
+    const serializedOpenTurns = JSON.stringify([...openTurns.values()]);
+    this.store.transaction(() => {
+      if (completedRecords.length) {
+        const insertTurn = this.store.db.prepare(
+          `INSERT INTO worker_session_retrieval_turns
+           (thread_id, turn_id, turn_index, ts, max_seq, turn_input, assistant_conclusion, tool_intent, error_signature, touched_files, tool_names, max_exit_code, has_error, last_event_ref, redaction_categories)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT(thread_id, turn_id) DO UPDATE SET
+             turn_index=excluded.turn_index, ts=excluded.ts, max_seq=excluded.max_seq,
+             turn_input=excluded.turn_input, assistant_conclusion=excluded.assistant_conclusion,
+             tool_intent=excluded.tool_intent, error_signature=excluded.error_signature,
+             touched_files=excluded.touched_files, tool_names=excluded.tool_names,
+             max_exit_code=excluded.max_exit_code, has_error=excluded.has_error,
+             last_event_ref=excluded.last_event_ref, redaction_categories=excluded.redaction_categories`,
+        );
+        const deleteGrams = this.store.db.prepare(
+          'DELETE FROM worker_session_retrieval_grams WHERE thread_id = ? AND turn_id = ?',
+        );
+        const insertGram = this.store.db.prepare(
+          'INSERT OR IGNORE INTO worker_session_retrieval_grams (gram, thread_id, turn_id) VALUES (?, ?, ?)',
+        );
+        for (const rec of completedRecords) {
+          insertTurn.run(
+            rec.threadId,
+            rec.turnId,
+            rec.turnIndex,
+            rec.ts,
+            rec.maxSeq,
+            rec.turnInput,
+            rec.assistantConclusion,
+            rec.toolIntent,
+            rec.errorSignature,
+            rec.touchedFiles.join(' '),
+            rec.toolNames.join(' '),
+            rec.maxExitCode,
+            rec.hasError ? 1 : 0,
+            rec.lastEventRef,
+            JSON.stringify(rec.redactionCategories),
+          );
+          deleteGrams.run(rec.threadId, rec.turnId);
+          const corpus = [
+            rec.turnInput,
+            rec.assistantConclusion,
+            rec.toolIntent,
+            rec.errorSignature,
+            rec.touchedFiles.join(' '),
+          ].join('\n');
+          for (const gram of extractGrams(corpus)) {
+            insertGram.run(gram, rec.threadId, rec.turnId);
+          }
+        }
+      }
+      this.store.db
+        .prepare(
+          `INSERT INTO worker_session_retrieval_watermarks (thread_id, indexed_seq, scan_seq, open_turns_json, updated_at)
+           VALUES (?, ?, ?, ?, ?)
+           ON CONFLICT(thread_id) DO UPDATE SET
+             indexed_seq=excluded.indexed_seq,
+             scan_seq=excluded.scan_seq,
+             open_turns_json=excluded.open_turns_json,
+             updated_at=excluded.updated_at`,
+        )
+        .run(threadId, indexedSeq, scanSeq, serializedOpenTurns, new Date().toISOString());
+    });
+
+    const hotTail = [...openTurns.values()].map((acc) =>
+      finalizeTurnAccumulator(threadId, acc, 'live_host_observation', true),
+    );
+
+    return { watermarkSeq: indexedSeq, hotTail, backlogRemaining: scanBudgetReached || replayPaused };
+  }
+
+  private syncTargets(targets: readonly WorkerSessionBindingTarget[]): {
+    localTargets: WorkerSessionBindingTarget[];
+    hotTail: ExtractedTurnRecord[];
+    hasUnreadable: boolean;
+    anyBacklog: boolean;
+  } {
+    const localTargets: WorkerSessionBindingTarget[] = [];
+    const hotTail: ExtractedTurnRecord[] = [];
+    let hasUnreadable = false;
+    let anyBacklog = false;
+
+    for (const target of targets) {
+      if (!target.threadId || target.host) {
+        hasUnreadable = true;
+        continue;
+      }
+      localTargets.push(target);
+      const sync = this.syncThread(target.threadId);
+      for (const rec of sync.hotTail) {
+        if (target.maxSeq === undefined || rec.maxSeq <= target.maxSeq) {
+          hotTail.push(rec);
+        }
+      }
+      if (sync.backlogRemaining) anyBacklog = true;
+    }
+    return { localTargets, hotTail, hasUnreadable, anyBacklog };
+  }
+
+  private buildTargetBoundClause(
+    targets: readonly WorkerSessionBindingTarget[],
+    colPrefix: string,
+  ): { clause: string; params: Array<string | number> } {
+    const hasBound = targets.some((t) => t.maxSeq !== undefined);
+    if (!hasBound) {
+      const ids = targets.map((t) => t.threadId!);
+      return {
+        clause: `${colPrefix}thread_id IN (${ids.map(() => '?').join(', ')})`,
+        params: ids,
+      };
+    }
+    const parts: string[] = [];
+    const params: Array<string | number> = [];
+    for (const target of targets) {
+      if (target.maxSeq !== undefined) {
+        parts.push(`(${colPrefix}thread_id = ? AND ${colPrefix}max_seq <= ?)`);
+        params.push(target.threadId!, target.maxSeq);
+      } else {
+        parts.push(`(${colPrefix}thread_id = ?)`);
+        params.push(target.threadId!);
+      }
+    }
+    return { clause: `(${parts.join(' OR ')})`, params };
+  }
+
+  locate(targets: readonly WorkerSessionBindingTarget[]): {
+    bindings: WorkerSessionBindingDescriptor[];
+    sourceClass: SessionSourceClass;
+    coverageState: CoverageState;
+  } {
+    let anyRemote = false;
+    let anyLive = false;
+    let anyPartial = false;
+    const bindings: WorkerSessionBindingDescriptor[] = [];
+
+    for (const target of targets) {
+      if (!target.threadId || target.host) {
+        anyRemote = true;
+        bindings.push({
+          session_ref: target.sessionRef,
+          target_agent_id: target.targetAgentId,
+          target_name: target.targetName,
+          role: target.role,
+          source_class: 'live_host_observation',
+          host_observed_state: target.hostObservedState,
+          coverage_state: 'provider_unavailable',
+          latest_turn_id: null,
+          last_error_ref: null,
+          touched_files: [],
+          uncertainty_reason: 'target_unreadable',
+        });
+        continue;
+      }
+
+      const sync = this.syncThread(target.threadId);
+      const visibleHotTail = target.maxSeq !== undefined
+        ? sync.hotTail.filter((r) => r.maxSeq <= target.maxSeq!)
+        : sync.hotTail;
+      if (sync.backlogRemaining) anyPartial = true;
+      if (visibleHotTail.length || (target.maxSeq === undefined && target.hostObservedState === 'running')) anyLive = true;
+
+      const maxSeqClause = target.maxSeq !== undefined ? ' AND max_seq <= ?' : '';
+      const baseParams: Array<string | number> =
+        target.maxSeq !== undefined ? [target.threadId, target.maxSeq] : [target.threadId];
+
+      const latestRow = this.store.db
+        .prepare(
+          `SELECT turn_id, turn_index FROM worker_session_retrieval_turns
+           WHERE thread_id = ?${maxSeqClause} ORDER BY turn_index DESC LIMIT 1`,
+        )
+        .get(...baseParams) as { turn_id: string; turn_index: number } | undefined;
+
+      const lastErrRow = this.store.db
+        .prepare(
+          `SELECT last_event_ref, turn_index FROM worker_session_retrieval_turns
+           WHERE thread_id = ?${maxSeqClause} AND has_error = 1 ORDER BY turn_index DESC LIMIT 1`,
+        )
+        .get(...baseParams) as { last_event_ref: string; turn_index: number } | undefined;
+
+      const recentFileRows = this.store.db
+        .prepare(
+          `SELECT touched_files FROM worker_session_retrieval_turns
+           WHERE thread_id = ?${maxSeqClause} ORDER BY turn_index DESC LIMIT 3`,
+        )
+        .all(...baseParams) as Array<{ touched_files: string }>;
+
+      const orderedTail = [...visibleHotTail].sort((a, b) => a.turnIndex - b.turnIndex);
+      const latestTail = orderedTail.at(-1);
+      const latestTurnId =
+        latestTail && (!latestRow || latestTail.turnIndex >= latestRow.turn_index)
+          ? latestTail.turnId
+          : latestRow?.turn_id ?? null;
+
+      const lastTailErr = [...orderedTail].reverse().find((r) => r.hasError);
+      const lastErrorRef =
+        lastTailErr && (!lastErrRow || lastTailErr.turnIndex >= lastErrRow.turn_index)
+          ? lastTailErr.lastEventRef
+          : lastErrRow?.last_event_ref ?? null;
+
+      const indexedRecentFiles = recentFileRows
+        .slice()
+        .reverse()
+        .flatMap((r) => (r.touched_files ? r.touched_files.split(' ').filter(Boolean) : []));
+      const touched = [...new Set([...indexedRecentFiles, ...orderedTail.flatMap((r) => r.touchedFiles)])].slice(-8);
+
+      const uncertaintyReason: RetrievalReasonCode | undefined = sync.backlogRemaining
+        ? 'budget_truncated'
+        : targets.length > 1
+          ? 'multiple_bindings'
+          : undefined;
+
+      bindings.push({
+        session_ref: target.sessionRef,
+        target_agent_id: target.targetAgentId,
+        target_name: target.targetName,
+        role: target.role,
+        source_class: visibleHotTail.length || (target.maxSeq === undefined && target.hostObservedState === 'running') ? 'live_host_observation' : 'local_indexed_history',
+        host_observed_state: target.hostObservedState,
+        coverage_state: sync.backlogRemaining ? 'partial' : 'complete',
+        latest_turn_id: latestTurnId,
+        last_error_ref: lastErrorRef,
+        touched_files: touched,
+        ...(uncertaintyReason ? { uncertainty_reason: uncertaintyReason } : {}),
+      });
+    }
+
+    const coverageState: CoverageState = anyRemote
+      ? bindings.some((b) => b.coverage_state !== 'provider_unavailable')
+        ? 'partial'
+        : 'provider_unavailable'
+      : anyPartial
+        ? 'partial'
+        : 'complete';
+
+    return {
+      bindings,
+      sourceClass: anyLive ? 'live_host_observation' : 'local_indexed_history',
+      coverageState,
+    };
+  }
+
+  timeline(
+    targets: readonly WorkerSessionBindingTarget[],
+    opts: { limit: number },
+  ): {
+    items: WorkerSessionTimelineItem[];
+    sourceClass: SessionSourceClass;
+    coverageState: CoverageState;
+    truncated: boolean;
+    redactions: RedactionCategory[];
+  } {
+    const { localTargets, hotTail, hasUnreadable, anyBacklog } = this.syncTargets(targets);
+    const merged = new Map<string, ExtractedTurnRecord>();
+    let sqlMoreAvailable = false;
+
+    if (localTargets.length > 0) {
+      const bound = this.buildTargetBoundClause(localTargets, '');
+      const rows = this.store.db
+        .prepare(
+          `SELECT thread_id, turn_id, turn_index, ts, max_seq, turn_input, assistant_conclusion,
+                  tool_intent, error_signature, touched_files, tool_names, max_exit_code, has_error, last_event_ref, redaction_categories
+           FROM worker_session_retrieval_turns
+           WHERE ${bound.clause}
+           ORDER BY ts DESC, turn_index DESC
+           LIMIT ?`,
+        )
+        .all(...bound.params, opts.limit + 1) as unknown as StoredTurnRow[];
+      if (rows.length > opts.limit) sqlMoreAvailable = true;
+      for (const r of rows.slice(0, opts.limit + 1)) {
+        const rec = rowToExtractedRecord(r);
+        merged.set(`${rec.threadId}:${rec.turnId}`, rec);
+      }
+    }
+    for (const rec of hotTail) merged.set(`${rec.threadId}:${rec.turnId}`, rec);
+
+    const ordered = [...merged.values()].sort((a, b) => (b.ts !== a.ts ? b.ts.localeCompare(a.ts) : b.turnIndex - a.turnIndex));
+    const items: WorkerSessionTimelineItem[] = [];
+    const redactions = new Set<RedactionCategory>();
+    let totalChars = 0;
+    let truncated = sqlMoreAvailable || anyBacklog;
+
+    for (const rec of ordered) {
+      if (items.length >= opts.limit) {
+        truncated = true;
+        break;
+      }
+      const rawSummary = rec.assistantConclusion || rec.errorSignature || rec.toolIntent || rec.turnInput || '(empty turn)';
+      const safe = redactRetrievalText(rawSummary, MAX_HIT_CHARS);
+      for (const r of rec.redactionCategories) redactions.add(r);
+      for (const r of safe.redactions) redactions.add(r);
+      if (totalChars + safe.text.length > MAX_SEARCH_TOTAL_CHARS && items.length > 0) {
+        truncated = true;
+        break;
+      }
+      totalChars += safe.text.length;
+      items.push({
+        turn_index: rec.turnIndex,
+        turn_id: rec.turnId,
+        event_ref: rec.lastEventRef,
+        event_kind: eventKindOf(rec),
+        status: rec.isHotTail ? 'running' : rec.hasError ? 'error' : 'completed',
+        source_class: rec.sourceClass,
+        compact_summary: safe.text,
+        touched_files: rec.touchedFiles.slice(0, 6),
+        has_error: rec.hasError,
+      });
+    }
+
+    const coverageState: CoverageState =
+      hasUnreadable && !localTargets.length && !items.length
+        ? 'provider_unavailable'
+        : hasUnreadable || anyBacklog
+          ? 'partial'
+          : 'complete';
+
+    return {
+      items,
+      sourceClass: hotTail.length ? 'live_host_observation' : 'local_indexed_history',
+      coverageState,
+      truncated,
+      redactions: [...redactions],
+    };
+  }
+
+  search(
+    targets: readonly WorkerSessionBindingTarget[],
+    opts: {
+      query: string;
+      facets?: WorkerSessionRetrievalRequest['facets'];
+      limit: number;
+    },
+  ): {
+    hits: WorkerSessionSearchHit[];
+    sourceClass: SessionSourceClass;
+    coverageState: CoverageState;
+    truncated: boolean;
+    redactions: RedactionCategory[];
+  } {
+    const targetByThread = new Map<string, WorkerSessionBindingTarget>();
+    for (const t of targets) {
+      if (t.threadId && !t.host) targetByThread.set(t.threadId, t);
+    }
+
+    const { localTargets, hotTail, hasUnreadable, anyBacklog } = this.syncTargets(targets);
+    const terms = opts.query
+      .trim()
+      .split(/\s+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const queryGrams = extractQueryGrams(opts.query);
+    const facets = opts.facets;
+    const candidateCap = Math.max(opts.limit * 8, this.maxCandidateTurns);
+    let candidateCapHit = false;
+
+    const merged = new Map<string, ExtractedTurnRecord>();
+
+    if (localTargets.length > 0) {
+      const threadIds = localTargets.map((t) => t.threadId!);
+      const threadPlaceholders = threadIds.map(() => '?').join(', ');
+      const bound = this.buildTargetBoundClause(localTargets, 't.');
+
+      const facetClauses: string[] = [];
+      const facetParams: Array<string | number> = [];
+      if (facets?.exitCode !== undefined) {
+        facetClauses.push('t.max_exit_code = ?');
+        facetParams.push(facets.exitCode);
+      }
+      if (facets?.file) {
+        facetClauses.push("LOWER(t.touched_files) LIKE ? ESCAPE '\\'");
+        facetParams.push(`%${escapeSqlLike(facets.file.toLowerCase())}%`);
+      }
+      if (facets?.toolName) {
+        facetClauses.push("LOWER(t.tool_names) LIKE ? ESCAPE '\\'");
+        facetParams.push(`%${escapeSqlLike(facets.toolName.toLowerCase())}%`);
+      }
+      if (facets?.eventKinds?.length === 1 && facets.eventKinds[0] === 'tool_error') {
+        facetClauses.push('t.has_error = 1');
+      }
+      const facetWhere = facetClauses.length ? ` AND ${facetClauses.join(' AND ')}` : '';
+
+      if (queryGrams.size > 0) {
+        // Intersect gram postings and rank strictly by t.turn_index DESC in SQLite
+        // (never slicing turn_id strings lexicographically, since production turnIds are random UUIDs).
+        const gramList = [...queryGrams].slice(0, 64);
+        const gramPlaceholders = gramList.map(() => '?').join(', ');
+        const rows = this.store.db
+          .prepare(
+            `SELECT t.thread_id, t.turn_id, t.turn_index, t.ts, t.max_seq, t.turn_input, t.assistant_conclusion,
+                    t.tool_intent, t.error_signature, t.touched_files, t.tool_names, t.max_exit_code, t.has_error,
+                    t.last_event_ref, t.redaction_categories
+             FROM (
+               SELECT thread_id, turn_id
+               FROM worker_session_retrieval_grams
+               WHERE gram IN (${gramPlaceholders})
+                 AND thread_id IN (${threadPlaceholders})
+               GROUP BY thread_id, turn_id
+               HAVING COUNT(*) = ?
+             ) g
+             JOIN worker_session_retrieval_turns t
+               ON t.thread_id = g.thread_id AND t.turn_id = g.turn_id
+             WHERE ${bound.clause}${facetWhere}
+             ORDER BY t.turn_index DESC
+             LIMIT ?`,
+          )
+          .all(...gramList, ...threadIds, gramList.length, ...bound.params, ...facetParams, candidateCap + 1) as unknown as StoredTurnRow[];
+        if (rows.length > candidateCap) candidateCapHit = true;
+        for (const r of rows.slice(0, candidateCap)) {
+          const rec = rowToExtractedRecord(r);
+          merged.set(`${rec.threadId}:${rec.turnId}`, rec);
+        }
+      } else {
+        // Facet-only or short-term query without 3-char ASCII grams: push SQL facets + bounded LIMIT directly.
+        const rows = this.store.db
+          .prepare(
+            `SELECT t.thread_id, t.turn_id, t.turn_index, t.ts, t.max_seq, t.turn_input, t.assistant_conclusion,
+                    t.tool_intent, t.error_signature, t.touched_files, t.tool_names, t.max_exit_code, t.has_error,
+                    t.last_event_ref, t.redaction_categories
+             FROM worker_session_retrieval_turns t
+             WHERE ${bound.clause}${facetWhere}
+             ORDER BY t.turn_index DESC
+             LIMIT ?`,
+          )
+          .all(...bound.params, ...facetParams, candidateCap + 1) as unknown as StoredTurnRow[];
+        if (rows.length > candidateCap) candidateCapHit = true;
+        for (const r of rows.slice(0, candidateCap)) {
+          const rec = rowToExtractedRecord(r);
+          merged.set(`${rec.threadId}:${rec.turnId}`, rec);
+        }
+      }
+    }
+
+    // Live hot-tail ALWAYS overrides indexed candidates for the same turn.
+    for (const rec of hotTail) {
+      merged.set(`${rec.threadId}:${rec.turnId}`, rec);
+    }
+
+    const scored: Array<{ score: number; rec: ExtractedTurnRecord }> = [];
+
+    for (const rec of merged.values()) {
+      if (facets?.exitCode !== undefined && rec.maxExitCode !== facets.exitCode) continue;
+      if (facets?.file) {
+        const fileNeedle = facets.file.toLowerCase();
+        if (!rec.touchedFiles.some((f) => f.toLowerCase().includes(fileNeedle))) continue;
+      }
+      if (facets?.toolName) {
+        const toolNeedle = facets.toolName.toLowerCase();
+        if (!rec.toolNames.some((n) => n.toLowerCase().includes(toolNeedle))) continue;
+      }
+      if (facets?.eventKinds?.length && !facets.eventKinds.includes(eventKindOf(rec))) continue;
+
+      const fieldWeights: Array<[string, number]> = [
+        [rec.errorSignature.toLowerCase(), 3.2],
+        [rec.touchedFiles.join(' ').toLowerCase(), 2.8],
+        [rec.toolIntent.toLowerCase(), 2.2],
+        [rec.assistantConclusion.toLowerCase(), 2.0],
+        [rec.turnInput.toLowerCase(), 1.2],
+      ];
+
+      let matchedTerms = 0;
+      let score = 0;
+      for (const term of terms) {
+        const tLow = term.toLowerCase();
+        let best = 0;
+        for (const [text, weight] of fieldWeights) {
+          if (text.includes(tLow)) best = Math.max(best, weight);
+        }
+        if (best > 0) {
+          matchedTerms += 1;
+          score += best;
+        }
+      }
+      if (terms.length > 0 && matchedTerms < terms.length) continue;
+
+      if (terms.length > 0) score += 4.0 * terms.length;
+      if (facets && (facets.exitCode !== undefined || facets.file || facets.toolName)) score += 3.0;
+      if (rec.isHotTail) score += 4.5;
+      if (!rec.hasError && /\b(resolved|succeeded|passed|fixed)\b|已解决|通过|完成/i.test(rec.assistantConclusion)) {
+        score += 2.5;
+      }
+      scored.push({ score, rec });
+    }
+
+    scored.sort((a, b) => (b.score !== a.score ? b.score - a.score : b.rec.ts !== a.rec.ts ? b.rec.ts.localeCompare(a.rec.ts) : b.rec.turnIndex - a.rec.turnIndex));
+
+    const hotTailByThread = new Map<string, ExtractedTurnRecord[]>();
+    for (const rec of hotTail) {
+      let arr = hotTailByThread.get(rec.threadId);
+      if (!arr) {
+        arr = [];
+        hotTailByThread.set(rec.threadId, arr);
+      }
+      arr.push(rec);
+    }
+
+    const findResolutionTurn = (rec: ExtractedTurnRecord): ExtractedTurnRecord | undefined => {
+      const boundTarget = targetByThread.get(rec.threadId);
+      const maxSeqClause = boundTarget?.maxSeq !== undefined ? ' AND max_seq <= ?' : '';
+      const params: Array<string | number> =
+        boundTarget?.maxSeq !== undefined ? [rec.threadId, rec.turnIndex, boundTarget.maxSeq] : [rec.threadId, rec.turnIndex];
+      const cleanIndexedRows = this.store.db
+        .prepare(
+          `SELECT thread_id, turn_id, turn_index, ts, max_seq, turn_input, assistant_conclusion,
+                  tool_intent, error_signature, touched_files, tool_names, max_exit_code, has_error, last_event_ref, redaction_categories
+           FROM worker_session_retrieval_turns
+           WHERE thread_id = ? AND turn_index > ? AND has_error = 0${maxSeqClause}
+           ORDER BY turn_index ASC
+           LIMIT 8`,
+        )
+        .all(...params) as unknown as StoredTurnRow[];
+      const candidates = [
+        ...cleanIndexedRows.map(rowToExtractedRecord),
+        ...(hotTailByThread.get(rec.threadId) ?? []).filter((cand) => cand.turnIndex > rec.turnIndex && !cand.hasError),
+      ];
+      if (!candidates.length) return undefined;
+      const fileSet = new Set(rec.touchedFiles);
+      const toolSet = new Set(rec.toolNames);
+      return candidates.sort((a, b) => {
+        const aFileOverlap = a.touchedFiles.some((f) => fileSet.has(f)) ? 1 : 0;
+        const bFileOverlap = b.touchedFiles.some((f) => fileSet.has(f)) ? 1 : 0;
+        if (bFileOverlap !== aFileOverlap) return bFileOverlap - aFileOverlap;
+        const aToolOverlap = a.toolNames.some((t) => toolSet.has(t)) ? 1 : 0;
+        const bToolOverlap = b.toolNames.some((t) => toolSet.has(t)) ? 1 : 0;
+        if (bToolOverlap !== aToolOverlap) return bToolOverlap - aToolOverlap;
+        return a.turnIndex - b.turnIndex;
+      })[0];
+    };
+
+    const collapsed: Array<{ hit: WorkerSessionSearchHit; resolutionRec?: ExtractedTurnRecord; threadId: string; rawScore: number }> = [];
+    const sigMap = new Map<string, number>();
+    const redactions = new Set<RedactionCategory>();
+    let totalChars = 0;
+    let truncated = candidateCapHit || anyBacklog;
+
+    for (const { score, rec } of scored) {
+      const sig = rec.hasError && rec.errorSignature ? `${rec.threadId}:${normalizeRetrySig(rec)}` : null;
+      if (sig && sigMap.has(sig)) {
+        const existingIdx = sigMap.get(sig)!;
+        collapsed[existingIdx]!.hit.repeat_count = (collapsed[existingIdx]!.hit.repeat_count ?? 1) + 1;
+        continue;
+      }
+
+      if (collapsed.length >= opts.limit) {
+        truncated = true;
+        break;
+      }
+
+      const target = targetByThread.get(rec.threadId)!;
+      const resolutionRec = rec.hasError ? findResolutionTurn(rec) : undefined;
+      const supersededByTurn = resolutionRec?.turnId;
+
+      let rawSnippet = formatCompactHitSnippet(rec, target.targetName);
+      if (supersededByTurn) rawSnippet += ` | superseded_by=${supersededByTurn}`;
+      const safe = redactRetrievalText(rawSnippet, MAX_HIT_CHARS);
+      for (const r of rec.redactionCategories) redactions.add(r);
+      for (const r of safe.redactions) redactions.add(r);
+      if (totalChars + safe.text.length > MAX_SEARCH_TOTAL_CHARS && collapsed.length > 0) {
+        truncated = true;
+        break;
+      }
+      totalChars += safe.text.length;
+
+      const hit: WorkerSessionSearchHit = {
+        event_ref: rec.lastEventRef,
+        turn_id: rec.turnId,
+        turn_index: rec.turnIndex,
+        target_agent_id: target.targetAgentId,
+        session_ref: target.sessionRef,
+        event_kind: eventKindOf(rec),
+        source_class: rec.sourceClass,
+        snippet: safe.text,
+        score_bucket: score >= 8 ? 'high' : score >= 4 ? 'medium' : 'low',
+        truncated: safe.truncated,
+        ...(supersededByTurn ? { superseded_by_turn: supersededByTurn } : {}),
+      };
+      if (sig) sigMap.set(sig, collapsed.length);
+      collapsed.push({ hit, resolutionRec, threadId: rec.threadId, rawScore: score });
+    }
+
+    // Annotate collapsed repeat counts and surface linked resolution turns within remaining budget.
+    const existingKeys = new Set(collapsed.map((c) => `${c.threadId}:${c.hit.turn_id}`));
+    const companions: WorkerSessionSearchHit[] = [];
+    for (const item of collapsed) {
+      if ((item.hit.repeat_count ?? 1) > 1) {
+        item.hit.snippet = redactRetrievalText(`${item.hit.snippet} (collapsed x${item.hit.repeat_count})`, MAX_HIT_CHARS).text;
+      }
+      if (item.resolutionRec && collapsed.length + companions.length < opts.limit) {
+        const fixRec = item.resolutionRec;
+        const fixKey = `${item.threadId}:${fixRec.turnId}`;
+        if (existingKeys.has(fixKey)) continue;
+        const target = targetByThread.get(item.threadId);
+        if (target) {
+          const safeFix = redactRetrievalText(
+            `[resolution for ${item.hit.turn_id}] ` + formatCompactHitSnippet(fixRec, target.targetName),
+            MAX_HIT_CHARS,
+          );
+          for (const r of fixRec.redactionCategories) redactions.add(r);
+          for (const r of safeFix.redactions) redactions.add(r);
+          if (totalChars + safeFix.text.length <= MAX_SEARCH_TOTAL_CHARS) {
+            totalChars += safeFix.text.length;
+            existingKeys.add(fixKey);
+            companions.push({
+              event_ref: fixRec.lastEventRef,
+              turn_id: fixRec.turnId,
+              turn_index: fixRec.turnIndex,
+              target_agent_id: target.targetAgentId,
+              session_ref: target.sessionRef,
+              event_kind: eventKindOf(fixRec),
+              source_class: fixRec.sourceClass,
+              snippet: safeFix.text,
+              score_bucket: 'high',
+              truncated: safeFix.truncated,
+            });
+          }
+        }
+      }
+    }
+
+    const finalHits = companions.length
+      ? [...collapsed.map((c) => c.hit), ...companions].slice(0, opts.limit)
+      : collapsed.map((c) => c.hit);
+
+    const coverageState: CoverageState =
+      hasUnreadable && !localTargets.length && !finalHits.length
+        ? 'provider_unavailable'
+        : hasUnreadable || anyBacklog || candidateCapHit
+          ? 'partial'
+          : 'complete';
+
+    return {
+      hits: finalHits,
+      sourceClass: hotTail.length || finalHits.some((h) => h.source_class === 'live_host_observation')
+        ? 'live_host_observation'
+        : 'local_indexed_history',
+      coverageState,
+      truncated,
+      redactions: [...redactions],
+    };
+  }
+
+  readSlice(
+    target: WorkerSessionBindingTarget,
+    opts: { eventRef: string; offset: number; maxChars: number },
+  ): {
+    slice: WorkerSessionSliceResult | null;
+    sourceClass: SessionSourceClass;
+    coverageState: CoverageState;
+    redactions: RedactionCategory[];
+    reasonCode?: RetrievalReasonCode;
+  } {
+    if (!target.threadId || target.host) {
+      return {
+        slice: null,
+        sourceClass: 'live_host_observation',
+        coverageState: 'provider_unavailable',
+        redactions: [],
+        reasonCode: 'target_unreadable',
+      };
+    }
+
+    const colon = opts.eventRef.indexOf(':');
+    const turnId = colon > 0 ? opts.eventRef.slice(0, colon) : opts.eventRef;
+    const allTurnEvents = this.store.listTurnEvents(target.threadId, turnId);
+    const rawEvents =
+      target.maxSeq !== undefined
+        ? allTurnEvents.filter((ev) => ev.seq <= target.maxSeq!)
+        : allTurnEvents;
+    if (!rawEvents.length) {
+      return {
+        slice: null,
+        sourceClass: 'local_indexed_history',
+        coverageState: 'complete',
+        redactions: [],
+        reasonCode: 'target_not_found',
+      };
+    }
+
+    const rawEntries: Array<{ event_kind: SessionEventKind; text: string } | null> = [];
+    let assistantText = '';
+    const redactions = new Set<RedactionCategory>();
+
+    const toolTargetId = opts.eventRef.includes(':tool:') ? opts.eventRef.split(':tool:')[1] : null;
+    let isClosed = false;
+    const openSliceTools = new Map<string, { state: PendingToolState; output: string; entryIndex: number }>();
+
+    const materializeSliceTool = (
+      state: PendingToolState,
+      output: string,
+    ): { event_kind: SessionEventKind; text: string } | null => {
+      const tid = state.id || `seq_${state.seq}`;
+      if (toolTargetId && tid !== toolTargetId) return null;
+      const name = String(state.name ?? state.kind ?? state.title ?? 'tool').trim();
+      const cmd = state.command ?? '';
+      const outcome = classifyToolOutcome(state);
+      const kind: SessionEventKind = outcome.isFailure ? 'tool_error' : 'tool_call';
+      return {
+        event_kind: kind,
+        text: [`[${name}${cmd ? ` ${cmd}` : ''} exit=${outcome.exitCode}]`, output].filter(Boolean).join('\n'),
+      };
+    };
+
+    for (const ev of rawEvents) {
+      if (ev.type === 'reasoning.delta') continue; // Never expose internal reasoning deltas.
+
+      const isToolLifecycle = ev.type === 'tool.start' || ev.type === 'tool.update' || ev.type === 'tool.end';
+      if (isToolLifecycle) {
+        const toolId = typeof ev.data.id === 'string' && ev.data.id ? ev.data.id : null;
+        if (toolId !== null) {
+          const existing = openSliceTools.get(toolId);
+          if (ev.type === 'tool.start') {
+            if (existing) {
+              rawEntries[existing.entryIndex] = materializeSliceTool(existing.state, existing.output);
+              openSliceTools.delete(toolId);
+            }
+            const entryIndex = rawEntries.length;
+            rawEntries.push(null);
+            openSliceTools.set(toolId, {
+              state: mergeToolEventIntoPendingState(null, ev),
+              output: toolText(ev.data.output, ev.data.content),
+              entryIndex,
+            });
+            continue;
+          }
+          if (ev.type === 'tool.update') {
+            if (existing) {
+              existing.state = mergeToolEventIntoPendingState(existing.state, ev);
+              const said = toolText(ev.data.output, ev.data.content);
+              if (said) existing.output = said;
+            } else {
+              const entryIndex = rawEntries.length;
+              rawEntries.push(null);
+              openSliceTools.set(toolId, {
+                state: mergeToolEventIntoPendingState(null, ev),
+                output: toolText(ev.data.output, ev.data.content),
+                entryIndex,
+              });
+            }
+            continue;
+          }
+          // ev.type === 'tool.end'
+          if (existing) {
+            const finalState = mergeToolEventIntoPendingState(existing.state, ev);
+            const said = toolText(ev.data.output, ev.data.content);
+            rawEntries[existing.entryIndex] = materializeSliceTool(finalState, said || existing.output);
+            openSliceTools.delete(toolId);
+          } else {
+            rawEntries.push(materializeSliceTool(mergeToolEventIntoPendingState(null, ev), toolText(ev.data.output, ev.data.content)));
+          }
+          continue;
+        }
+        rawEntries.push(materializeSliceTool(mergeToolEventIntoPendingState(null, ev), toolText(ev.data.output, ev.data.content)));
+        continue;
+      }
+
+      if (ev.type === 'turn.done' || ev.type === 'turn.error') isClosed = true;
+      if (ev.type === 'turn.started') {
+        const ask = userRequest(ev.data);
+        if (ask) rawEntries.push({ event_kind: 'state_handoff', text: ask });
+      } else if (ev.type === 'message.delta') {
+        assistantText += typeof ev.data.text === 'string' ? ev.data.text : '';
+      } else if (ev.type === 'message.replace') {
+        assistantText = replaceMessageTail(assistantText, ev.data);
+      } else if (ev.type === 'turn.error') {
+        rawEntries.push({ event_kind: 'tool_error', text: String(ev.data.message ?? 'turn.error') });
+      } else if (ev.type.startsWith('tool.')) {
+        rawEntries.push(materializeSliceTool(mergeToolEventIntoPendingState(null, ev), toolText(ev.data.output, ev.data.content)));
+      }
+    }
+    for (const open of openSliceTools.values()) {
+      rawEntries[open.entryIndex] = materializeSliceTool(open.state, open.output);
+    }
+    if (assistantText.trim()) {
+      rawEntries.push({ event_kind: 'assistant_summary', text: assistantText.trim() });
+    }
+
+    // Flatten with per-entry redaction, then apply bounded window [offset, offset + maxChars).
+    const redactedEntries = rawEntries
+      .filter((entry): entry is { event_kind: SessionEventKind; text: string } => entry !== null)
+      .map((entry) => {
+        const safe = redactRetrievalText(entry.text);
+        for (const r of safe.redactions) redactions.add(r);
+        return { event_kind: entry.event_kind, text: safe.text };
+      });
+    const totalChars = redactedEntries.reduce((acc, e) => acc + e.text.length, 0);
+    const offset = Math.max(0, Math.min(opts.offset, totalChars));
+    let remaining = opts.maxChars;
+    let cursor = 0;
+    const slicedEntries: Array<{ event_kind: SessionEventKind; text: string }> = [];
+
+    for (const entry of redactedEntries) {
+      const entryEnd = cursor + entry.text.length;
+      if (entryEnd <= offset) {
+        cursor = entryEnd;
+        continue;
+      }
+      if (remaining <= 0) break;
+      const startInEntry = Math.max(0, offset - cursor);
+      const take = entry.text.slice(startInEntry, startInEntry + remaining);
+      if (take) {
+        slicedEntries.push({ event_kind: entry.event_kind, text: take });
+        remaining -= take.length;
+      }
+      cursor = entryEnd;
+    }
+
+    const consumed = opts.maxChars - remaining;
+    const nextOffset = offset + consumed < totalChars ? offset + consumed : null;
+    if (nextOffset !== null) redactions.add('oversized_payload');
+
+    return {
+      slice: {
+        event_ref: opts.eventRef,
+        turn_id: turnId,
+        session_ref: target.sessionRef,
+        source_class: isClosed ? 'local_indexed_history' : 'live_host_observation',
+        offset,
+        next_offset: nextOffset,
+        total_chars: totalChars,
+        truncated: nextOffset !== null,
+        entries: slicedEntries,
+      },
+      sourceClass: isClosed ? 'local_indexed_history' : 'live_host_observation',
+      coverageState: 'complete',
+      redactions: [...redactions],
+    };
+  }
+}
+
+export class WorkerSessionRetrieval {
+  constructor(private readonly provider: SessionRetrievalProvider) {}
+
+  execute(
+    req: WorkerSessionRetrievalRequest,
+    resolved: {
+      authorizedTargets: readonly WorkerSessionBindingTarget[];
+      scopeRejectedReason?: RetrievalReasonCode;
+    },
+  ): WorkerSessionRetrievalResponse {
+    const startedAt = Date.now();
+    const { scope, operation } = req;
+
+    const makeResponse = (params: {
+      status: RetrievalStatus;
+      reasonCode: RetrievalReasonCode;
+      sourceClass: SessionSourceClass;
+      coverageState: CoverageState;
+      redactions: RedactionCategory[];
+      truncated: boolean;
+      providerCallCount: number;
+      resultCount: number;
+      bindings?: WorkerSessionBindingDescriptor[];
+      timeline?: WorkerSessionTimelineItem[];
+      hits?: WorkerSessionSearchHit[];
+      slice?: WorkerSessionSliceResult;
+    }): WorkerSessionRetrievalResponse => {
+      // Workbench thread attribution is partial until the work attempt can be verified.
+      const unverifiedLineage = params.providerCallCount > 0 &&
+        (params.coverageState === 'complete' || params.coverageState === 'partial');
+      const coverageState = unverifiedLineage ? 'partial' : params.coverageState;
+      const reasonCode = unverifiedLineage && (params.reasonCode === 'ok' || params.reasonCode === 'no_matches')
+        ? 'target_unreadable'
+        : params.reasonCode;
+      const target = resolved.authorizedTargets.length === 1 ? resolved.authorizedTargets[0] : undefined;
+      const workBinding: WorkerSessionWorkBinding | undefined =
+        unverifiedLineage && target?.threadId && !target.host
+          ? { session_ref: target.sessionRef, target_agent_id: target.targetAgentId }
+          : undefined;
+      const bindings = params.bindings?.map((binding): WorkerSessionBindingDescriptor => {
+        if (binding.coverage_state !== 'complete') return binding;
+        return {
+          ...binding,
+          coverage_state: 'partial',
+          uncertainty_reason: binding.uncertainty_reason ?? 'target_unreadable',
+        };
+      });
+      const ok = params.status === 'completed' || params.status === 'empty' || params.status === 'preview';
+      return {
+        context: {
+          schema_version: WORKER_SESSION_CONTEXT_SCHEMA,
+          advisory_only: true,
+          grants_new_action_authority: false,
+          replaces_independent_validator: false,
+          operation,
+          source_class: params.sourceClass,
+          coverage_state: coverageState,
+          scope: {
+            unit_scope_id: scope.unit_scope_id,
+            ...(scope.goal_id ? { goal_id: scope.goal_id } : {}),
+            caller_agent_id: scope.caller_agent_id,
+            ...(scope.target_agent_id ? { target_agent_id: scope.target_agent_id } : {}),
+            ...(scope.request_id ? { request_id: scope.request_id } : {}),
+            ...(scope.todo_id ? { todo_id: scope.todo_id } : {}),
+            ...(scope.session_ref ? { session_ref: scope.session_ref } : {}),
+          },
+          ...(workBinding ? { work_binding: workBinding } : {}),
+          ...(bindings ? { bindings } : {}),
+          ...(params.timeline ? { timeline: params.timeline } : {}),
+          ...(params.hits ? { hits: params.hits } : {}),
+          ...(params.slice ? { slice: params.slice } : {}),
+        },
+        receipt: {
+          schema_version: WORKER_SESSION_RECEIPT_SCHEMA,
+          ok,
+          status: params.status,
+          reason_code: reasonCode,
+          operation,
+          provider_id: this.provider.providerId,
+          source_class: params.sourceClass,
+          coverage_state: coverageState,
+          unit_scope_id: scope.unit_scope_id,
+          ...(scope.goal_id ? { goal_id: scope.goal_id } : {}),
+          caller_agent_id: scope.caller_agent_id,
+          target_refs: {
+            ...(scope.target_agent_id ? { target_agent_id: scope.target_agent_id } : {}),
+            ...(scope.request_id ? { request_id: scope.request_id } : {}),
+            ...(scope.todo_id ? { todo_id: scope.todo_id } : {}),
+            ...(scope.session_ref ? { session_ref: scope.session_ref } : {}),
+          },
+          ...(workBinding ? { work_binding: workBinding } : {}),
+          result_count: params.resultCount,
+          truncated: params.truncated,
+          redaction_categories: params.redactions,
+          provider_call_count: params.providerCallCount,
+          latency_ms: Math.max(0, Date.now() - startedAt),
+          boundary: DEFAULT_BOUNDARY,
+        },
+      };
+    };
+
+    // 1. Fail-closed boundary checks BEFORE touching any provider.
+    if (!scope.unit_scope_id.trim() || !scope.caller_agent_id.trim()) {
+      return makeResponse({
+        status: 'scope_rejected',
+        reasonCode: 'missing_scope',
+        sourceClass: 'local_indexed_history',
+        coverageState: 'unauthorized_source',
+        redactions: [],
+        truncated: false,
+        providerCallCount: 0,
+        resultCount: 0,
+      });
+    }
+    if (scope.session_ref !== undefined && !isValidOpaqueSessionRef(scope.session_ref)) {
+      return makeResponse({
+        status: 'scope_rejected',
+        reasonCode: 'invalid_session_ref',
+        sourceClass: 'local_indexed_history',
+        coverageState: 'unauthorized_source',
+        redactions: [],
+        truncated: false,
+        providerCallCount: 0,
+        resultCount: 0,
+      });
+    }
+    if (resolved.scopeRejectedReason) {
+      return makeResponse({
+        status: 'scope_rejected',
+        reasonCode: resolved.scopeRejectedReason,
+        sourceClass: 'local_indexed_history',
+        coverageState: 'unauthorized_source',
+        redactions: [],
+        truncated: false,
+        providerCallCount: 0,
+        resultCount: 0,
+      });
+    }
+    if (!SESSION_RETRIEVAL_OPERATIONS.includes(operation)) {
+      return makeResponse({
+        status: 'scope_rejected',
+        reasonCode: 'missing_scope',
+        sourceClass: 'local_indexed_history',
+        coverageState: 'unauthorized_source',
+        redactions: [],
+        truncated: false,
+        providerCallCount: 0,
+        resultCount: 0,
+      });
+    }
+
+    // 2. Default-off provider check before preview/execute: never touch SQLite when disabled.
+    if (this.provider.configured === false) {
+      return makeResponse({
+        status: req.execute === true ? 'provider_unavailable' : 'preview',
+        reasonCode: 'provider_not_configured',
+        sourceClass: 'local_indexed_history',
+        coverageState: 'provider_unavailable',
+        redactions: [],
+        truncated: false,
+        providerCallCount: 0,
+        resultCount: 0,
+      });
+    }
+
+    // 3. Preview-first gating: validate scope without calling provider.
+    if (req.execute !== true) {
+      return makeResponse({
+        status: 'preview',
+        reasonCode: 'preview_only',
+        sourceClass: 'local_indexed_history',
+        coverageState: 'complete',
+        redactions: [],
+        truncated: false,
+        providerCallCount: 0,
+        resultCount: 0,
+      });
+    }
+
+    if (!resolved.authorizedTargets.length) {
+      return makeResponse({
+        status: 'empty',
+        reasonCode: 'target_not_found',
+        sourceClass: 'live_host_observation',
+        coverageState: 'complete',
+        redactions: [],
+        truncated: false,
+        providerCallCount: 0,
+        resultCount: 0,
+      });
+    }
+
+    try {
+      if (operation === 'locate') {
+        const res = this.provider.locate(resolved.authorizedTargets);
+        const allUnreadable = res.bindings.every((b) => b.coverage_state === 'provider_unavailable');
+        const reasonCode: RetrievalReasonCode = allUnreadable
+          ? 'target_unreadable'
+          : res.bindings.length > 1
+            ? 'multiple_bindings'
+            : res.bindings[0]?.uncertainty_reason ?? 'ok';
+        return makeResponse({
+          status: allUnreadable ? 'provider_unavailable' : res.coverageState === 'partial' ? 'degraded' : 'completed',
+          reasonCode,
+          sourceClass: res.sourceClass,
+          coverageState: res.coverageState,
+          redactions: [],
+          truncated: false,
+          providerCallCount: 1,
+          resultCount: res.bindings.length,
+          bindings: res.bindings,
+        });
+      }
+
+      if (operation === 'timeline') {
+        const limit = Math.max(1, Math.min(req.limit ?? DEFAULT_TIMELINE_LIMIT, MAX_TIMELINE_LIMIT));
+        const res = this.provider.timeline(resolved.authorizedTargets, { limit });
+        const status: RetrievalStatus =
+          res.coverageState === 'provider_unavailable'
+            ? 'provider_unavailable'
+            : res.coverageState === 'partial'
+              ? 'degraded'
+              : res.items.length
+                ? 'completed'
+                : 'empty';
+        return makeResponse({
+          status,
+          reasonCode: res.items.length ? (res.truncated ? 'budget_truncated' : 'ok') : res.coverageState === 'provider_unavailable' ? 'target_unreadable' : 'no_matches',
+          sourceClass: res.sourceClass,
+          coverageState: res.coverageState,
+          redactions: res.redactions,
+          truncated: res.truncated,
+          providerCallCount: 1,
+          resultCount: res.items.length,
+          timeline: res.items,
+        });
+      }
+
+      if (operation === 'search') {
+        const limit = Math.max(1, Math.min(req.limit ?? DEFAULT_SEARCH_LIMIT, MAX_SEARCH_LIMIT));
+        const query = typeof req.query === 'string' ? req.query.trim() : '';
+        if (!query && !req.facets?.file && !req.facets?.toolName && req.facets?.exitCode === undefined) {
+          return makeResponse({
+            status: 'scope_rejected',
+            reasonCode: 'missing_scope',
+            sourceClass: 'local_indexed_history',
+            coverageState: 'complete',
+            redactions: [],
+            truncated: false,
+            providerCallCount: 0,
+            resultCount: 0,
+          });
+        }
+        const res = this.provider.search(resolved.authorizedTargets, {
+          query,
+          facets: req.facets,
+          limit,
+        });
+        const status: RetrievalStatus =
+          res.coverageState === 'provider_unavailable'
+            ? 'provider_unavailable'
+            : res.coverageState === 'partial'
+              ? 'degraded'
+              : res.hits.length
+                ? 'completed'
+                : 'empty';
+        return makeResponse({
+          status,
+          reasonCode: res.hits.length
+            ? res.truncated
+              ? 'budget_truncated'
+              : 'ok'
+            : res.coverageState === 'provider_unavailable'
+              ? 'target_unreadable'
+              : 'no_matches',
+          sourceClass: res.sourceClass,
+          coverageState: res.coverageState,
+          redactions: res.redactions,
+          truncated: res.truncated,
+          providerCallCount: 1,
+          resultCount: res.hits.length,
+          hits: res.hits,
+        });
+      }
+
+      // operation === 'read_slice'
+      if (resolved.authorizedTargets.length > 1) {
+        return makeResponse({
+          status: 'degraded',
+          reasonCode: 'multiple_bindings',
+          sourceClass: 'live_host_observation',
+          coverageState: 'partial',
+          redactions: [],
+          truncated: false,
+          providerCallCount: 0,
+          resultCount: 0,
+        });
+      }
+      const eventRef = typeof req.eventRef === 'string' ? req.eventRef.trim() : '';
+      if (!eventRef) {
+        return makeResponse({
+          status: 'scope_rejected',
+          reasonCode: 'missing_scope',
+          sourceClass: 'local_indexed_history',
+          coverageState: 'complete',
+          redactions: [],
+          truncated: false,
+          providerCallCount: 0,
+          resultCount: 0,
+        });
+      }
+      const maxChars = Math.max(200, Math.min(req.maxChars ?? DEFAULT_SLICE_MAX_CHARS, HARD_SLICE_MAX_CHARS));
+      const offset = Math.max(0, req.offset ?? 0);
+      const res = this.provider.readSlice(resolved.authorizedTargets[0]!, { eventRef, offset, maxChars });
+      if (!res.slice) {
+        return makeResponse({
+          status: res.coverageState === 'provider_unavailable' ? 'provider_unavailable' : 'empty',
+          reasonCode: res.reasonCode ?? 'target_not_found',
+          sourceClass: res.sourceClass,
+          coverageState: res.coverageState,
+          redactions: res.redactions,
+          truncated: false,
+          providerCallCount: 1,
+          resultCount: 0,
+        });
+      }
+      return makeResponse({
+        status: 'completed',
+        reasonCode: res.slice.truncated ? 'budget_truncated' : 'ok',
+        sourceClass: res.sourceClass,
+        coverageState: res.coverageState,
+        redactions: res.redactions,
+        truncated: res.slice.truncated,
+        providerCallCount: 1,
+        resultCount: res.slice.entries.length,
+        slice: res.slice,
+      });
+    } catch {
+      // Provider faults fail open as degraded so autonomous control loops are never stranded.
+      return makeResponse({
+        status: 'degraded',
+        reasonCode: 'provider_error',
+        sourceClass: 'live_host_observation',
+        coverageState: 'provider_unavailable',
+        redactions: [],
+        truncated: false,
+        providerCallCount: 1,
+        resultCount: 0,
+      });
+    }
+  }
+}
+
+/**
+ * Single-authority default-off opt-in check shared by Controller->Worker (`StewardLedgerService`),
+ * LoopX Goal context (`LoopxService`), and Agent Handoff (`ContextReferences`).
+ */
+export function isWorkerSessionRetrievalEnabled(store: Store, explicitOverride?: boolean): boolean {
+  if (explicitOverride !== undefined) return explicitOverride;
+  if (process.env.LOOPX_WORKBENCH_SESSION_RETRIEVAL === '1') return true;
+  if (process.env.LOOPX_WORKBENCH_SESSION_RETRIEVAL === '0') return false;
+  const setting = store.hubSetting<WorkerSessionRetrievalSettings>(WORKER_SESSION_RETRIEVAL_SETTING_KEY, {});
+  return setting?.enabled === true;
+}
+
+export interface ParsedSessionRetrievalInput {
+  operation: SessionRetrievalOperation;
+  execute: boolean;
+  target?: string;
+  sessionRef?: string;
+  requestId?: string;
+  todoId?: string;
+  query?: string;
+  eventRef?: string;
+  facets?: WorkerSessionRetrievalRequest['facets'];
+  limit?: number;
+  offset?: number;
+  maxChars?: number;
+  scopeRejectedReason?: RetrievalReasonCode;
+}
+
+/** Parse and normalize raw RPC / socket / CLI session retrieval parameters. */
+export function parseSessionRetrievalInput(input: Record<string, unknown>): ParsedSessionRetrievalInput {
+  const rawOp = String(input.operation ?? input.action ?? 'locate').replace(/-/g, '_');
+  const operation = (
+    SESSION_RETRIEVAL_OPERATIONS.includes(rawOp as SessionRetrievalOperation) ? rawOp : 'locate'
+  ) as SessionRetrievalOperation;
+
+  const str = (...keys: string[]): string | undefined => {
+    for (const k of keys) {
+      const v = input[k];
+      if (typeof v === 'string' && v.trim()) return v.trim();
+    }
+    return undefined;
+  };
+  const num = (...keys: string[]): number | undefined => {
+    for (const k of keys) {
+      const v = input[k];
+      if (typeof v === 'number' && Number.isFinite(v)) return Math.trunc(v);
+      if (typeof v === 'string' && v.trim() && Number.isFinite(Number(v))) return Math.trunc(Number(v));
+    }
+    return undefined;
+  };
+
+  const rawKinds = input.eventKinds ?? input.event_kinds;
+  const eventKinds = Array.isArray(rawKinds)
+    ? rawKinds.filter((k): k is SessionEventKind => typeof k === 'string' && SESSION_EVENT_KINDS.includes(k as SessionEventKind))
+    : undefined;
+  const file = str('file');
+  const toolName = str('tool', 'toolName', 'tool_name');
+  const exitCode = num('exitCode', 'exit_code');
+  const facets =
+    file || toolName || exitCode !== undefined || eventKinds?.length
+      ? {
+          ...(file ? { file } : {}),
+          ...(toolName ? { toolName } : {}),
+          ...(exitCode !== undefined ? { exitCode } : {}),
+          ...(eventKinds?.length ? { eventKinds } : {}),
+        }
+      : undefined;
+
+  // A thread match cannot satisfy an explicit attempt or generation constraint.
+  const bindingRefs = [input.bindingRef, input.binding_ref];
+  const invalidBindingRef = bindingRefs.some((ref) => ref !== undefined && !isValidOpaqueSessionRef(ref));
+  const attemptScopeRequested = [
+    'bindingRef', 'binding_ref', 'sessionGeneration', 'session_generation',
+    'requestRevision', 'request_revision', 'turnId', 'turn_id', 'attemptId', 'attempt_id',
+  ].some((key) => Object.hasOwn(input, key));
+  return {
+    operation,
+    execute: input.execute === true,
+    scopeRejectedReason: invalidBindingRef
+      ? 'invalid_session_ref'
+      : attemptScopeRequested
+        ? 'cross_scope_mismatch'
+        : undefined,
+    target: str('target', 'targetAgentId', 'target_agent_id'),
+    sessionRef: str('sessionRef', 'session_ref'),
+    requestId: str('requestId', 'request_id'),
+    todoId: str('todoId', 'todo_id'),
+    query: str('query'),
+    eventRef: str('eventRef', 'event_ref'),
+    facets,
+    limit: num('limit'),
+    offset: num('offset'),
+    maxChars: num('maxChars', 'max_chars'),
+  };
+}
+
+/**
+ * Role-neutral target filter shared by Controller->Worker, Agent Handoff, and future same-Goal
+ * multi-agent peer retrieval. Enforces fail-closed `cross_scope_mismatch` whenever an explicit
+ * `sessionRef` (or an existing thread ID outside the caller's authorized scope) is requested.
+ */
+export function resolveScopedSessionTargets(
+  allTargets: readonly WorkerSessionBindingTarget[],
+  selector: Pick<ParsedSessionRetrievalInput, 'target' | 'sessionRef' | 'requestId' | 'todoId' | 'scopeRejectedReason'>,
+  isKnownOutOfScopeThread?: (threadId: string) => boolean,
+): {
+  authorizedTargets: WorkerSessionBindingTarget[];
+  scopeRejectedReason?: RetrievalReasonCode;
+} {
+  if (selector.scopeRejectedReason) {
+    return { authorizedTargets: [], scopeRejectedReason: selector.scopeRejectedReason };
+  }
+  let authorized = [...allTargets];
+
+  if (selector.sessionRef) {
+    if (!isValidOpaqueSessionRef(selector.sessionRef)) {
+      return { authorizedTargets: [], scopeRejectedReason: 'invalid_session_ref' };
+    }
+    authorized = authorized.filter((t) => t.sessionRef === selector.sessionRef);
+    if (!authorized.length) {
+      return { authorizedTargets: [], scopeRejectedReason: 'cross_scope_mismatch' };
+    }
+  }
+
+  if (selector.target) {
+    const needle = selector.target;
+    const needleLower = needle.toLowerCase();
+    const matched = authorized.filter(
+      (t) =>
+        t.targetAgentId === needle ||
+        t.threadId === needle ||
+        t.sessionRef === needle ||
+        t.targetName.toLowerCase() === needleLower ||
+        t.requestIds.includes(needle),
+    );
+    if (!matched.length && isKnownOutOfScopeThread?.(needle)) {
+      return { authorizedTargets: [], scopeRejectedReason: 'cross_scope_mismatch' };
+    }
+    authorized = matched;
+  }
+
+  if (selector.requestId) {
+    authorized = authorized.filter((t) => t.requestIds.includes(selector.requestId!));
+  }
+
+  if (selector.todoId) {
+    authorized = authorized.filter((t) => t.todoIds.includes(selector.todoId!));
+  }
+
+  return { authorizedTargets: authorized };
+}
