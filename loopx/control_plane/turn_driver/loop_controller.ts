@@ -102,7 +102,8 @@ export function qualifyExecution(value: unknown, integers: JsonObject = {}, requ
   requireThat((TURN_RESULT_KINDS as readonly string[]).includes(kind),
     `validated turn receipt has unsupported result_kind ${repr(receipt.result_kind)}`);
   requireThat(execution.result_kind === kind, "execution result_kind does not match its receipt");
-  const material = ["validated_completion", "validated_progress"].includes(kind);
+  const material = ["validated_completion", "validated_progress"].includes(kind)
+    || (kind === "replan_required" && (receipt.status === "committed" || execution.status === "committed"));
   requireThat(!material || receipt.status === "committed" && execution.status === "committed",
     `material result ${kind} requires a fully committed Turn execution and receipt`);
   const identity = object(receipt.lineage);
