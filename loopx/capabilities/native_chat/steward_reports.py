@@ -132,6 +132,16 @@ class _StewardReportsBase:
     def _has_attempt_source_only(folder: Path) -> bool:
         if any(path.is_symlink() or not path.is_file() for path in (folder / "source.json", folder / "editorial-request.json")):
             return False
+        return _StewardReportsBase._has_no_attempt_outputs(folder)
+
+    @staticmethod
+    def _has_no_attempt_outputs(folder: Path) -> bool:
+        if folder.is_symlink():
+            return False
+        if not folder.exists():
+            return True
+        if not folder.is_dir():
+            return False
         for name in (
             "editorial-response.json", "generation-bundle.json", "report.md",
             "publication-candidate.json", "private-generation.json", "private-delivery.json",
@@ -142,6 +152,56 @@ class _StewardReportsBase:
                 continue
             return False
         return True
+
+    def _pre_dispatch_failed_report(
+        self, actor: dict[str, object], window: dict[str, object], turn: dict[str, object] | None,
+    ) -> dict[str, str] | None:
+        """Verify a failed report Turn that crashed locally before reaching any upstream model."""
+        from ...chat_store import _read_jsonl
+
+        if not turn:
+            return None
+        parts = self._matched_report_parts(actor, window, turn)
+        if not parts:
+            return None
+        request, native = parts
+        sid = str(actor["session_id"])
+        todo_id = request.get("todo_id")
+        operation = "report." + str(window["window_id"])
+        if actor.get("schema_version") == "loopx_managed_session_actor_v0":
+            managed_req = as_mapping(ManagedSessionTurn(self.controller)._request(sid, str(actor["agent_id"]), operation))
+            operation = str(managed_req["turn_instance_id"])
+        allowed = {operation, operation + ".quota-recovery", operation + ".timeout-recovery"}
+        if (
+            native
+            or turn.get("origin") != "native_loopx"
+            or turn.get("loopx_execution") is not True
+            or turn.get("session_id") != sid
+            or turn.get("status") != "failed"
+            or turn.get("upstream_turn_id") is not None
+            or turn.get("response") is not None
+            or int(turn.get("delta_count") or 0) != 0
+            or request.get("turn_instance_id") not in allowed
+            or not isinstance(todo_id, str)
+            or not todo_id
+        ):
+            return None
+        folder = attempt_directory(self.goal_runtime_root(str(actor["goal_id"])), window)
+        if not self._has_no_attempt_outputs(folder):
+            return None
+        turn_id = str(turn.get("turn_id") or "")
+        if not turn_id:
+            return None
+        store = cast(_ReportsStoreProtocol, self.controller.store)
+        events = _read_jsonl(store._event_path(sid, turn_id), raise_on_error=True, strict=True)
+        for event in events:
+            kind = str(event.get("kind") or "")
+            if kind in {"native_loopx.result", "answer.delta", "answer.final", "turn.completed"}:
+                return None
+            payload = as_mapping(event.get("payload"))
+            if kind == "turn.started" and payload.get("upstream_turn_id"):
+                return None
+        return {"turn_id": turn_id, "todo_id": todo_id}
 
     def _matched_report_parts(
         self, actor: Mapping[str, object], window: Mapping[str, object], turn: dict[str, object] | None,
@@ -189,9 +249,12 @@ class _StewardReportsBase:
             return known
         from .steward_turn import report_turn
 
+        turn = report_turn(self.controller.store, actor, window)
+        pre_dispatch = self._pre_dispatch_failed_report(actor, window, turn)
+        if pre_dispatch is not None:
+            return pre_dispatch
         if not self._has_attempt_source_only(attempt_directory(self.goal_runtime_root(str(actor["goal_id"])), window)):
             return None
-        turn = report_turn(self.controller.store, actor, window)
         parts = self._matched_report_parts(actor, window, turn)
         if not turn or not parts:
             return None
@@ -212,6 +275,8 @@ class _StewardReportsBase:
         from .steward_turn import report_turn
 
         turn = report_turn(self.controller.store, actor, window)
+        if self._pre_dispatch_failed_report(actor, window, turn) is not None:
+            return True
         parts = self._matched_report_parts(actor, window, turn)
         return bool(
             turn and parts and (turn.get("status") in {"failed", "interrupted", "timed_out"} or parts[1].get("status") == "failed")
@@ -235,10 +300,25 @@ class _StewardReportsBase:
         store = cast(_ReportsStoreProtocol, self.controller.store)
         goal_id, agent_id = str(actor["goal_id"]), str(actor["agent_id"])
         root = self.goal_runtime_root(goal_id)
-        if not self._has_attempt_source_only(attempt_directory(root, window)):
-            return False
         sid = str(actor["session_id"])
         turn = report_turn(store, actor, window)
+        if turn and turn.get("status") == "failed" and turn.get("upstream_turn_id") is None:
+            turn_id = str(turn.get("turn_id") or "")
+            if not turn_id:
+                return False
+            with try_exclusive_file_lock(
+                store.turn_execution_lock_path(sid, turn_id), operation="observe_failed_report_window", preserve_holder=True,
+            ) as ownership:
+                session = store.load_session(sid)
+                if (
+                    ownership is None or not session or session.get("active_turn_id")
+                    or store.queued_turns(sid, strict=True, include_reserved=True)
+                    or report_turn(store, actor, window) != turn
+                ):
+                    return False
+                return self._pre_dispatch_failed_report(actor, window, turn) is not None
+        if not self._has_attempt_source_only(attempt_directory(root, window)):
+            return False
         if not turn or turn.get("status") != "completed" or not turn.get("upstream_turn_id"):
             return False
         turn_id = str(turn["turn_id"])

@@ -1785,3 +1785,71 @@ def test_periodic_report_uses_shipped_reporting_templates_and_respects_workspace
     else:
         assert frozen["reporting"] == expected_default
         assert "360" in frozen["reporting"] and "https://github.com/example-org/example-repo/pull/123" in frozen["reporting"]
+
+
+def test_pre_dispatch_runtime_crash_report_window_is_cancellable_and_replaced_on_next_cadence(
+    steward, tmp_path, monkeypatch
+):
+    """A pre-dispatch runtime_error before model execution must not permanently brick periodic reporting."""
+    from datetime import timezone
+    from loopx.capabilities.periodic_report import cadence_runtime
+    import loopx.capabilities.native_chat.steward_reports as report_host
+
+    point = datetime.now(timezone.utc).replace(hour=9, minute=1, second=0, microsecond=0) - timedelta(days=2)
+
+    class CalendarClock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return point.astimezone(tz) if tz else point.replace(tzinfo=None)
+
+    monkeypatch.setattr(report_host, "datetime", CalendarClock)
+    monkeypatch.setattr(cadence_runtime, "datetime", CalendarClock)
+    store, runtime, _, _, _, _, _ = steward
+    session, reports, _, _ = configured_local_report(steward, tmp_path, monkeypatch, "sqlite")
+    sid = session["session_id"]
+    actor = reports.selected(sid)["actor"]
+
+    # Inject a local pre-dispatch runtime crash before prepare()/model execution.
+    from loopx.capabilities.native_chat import steward_turn as steward_turn_mod
+
+    def _crash_before_dispatch(*_args, **_kwargs):
+        raise RuntimeError("simulated pre-dispatch runtime_error")
+
+    orig_execute = steward_turn_mod.execute_steward_turn
+    monkeypatch.setattr(steward_turn_mod, "execute_steward_turn", _crash_before_dispatch)
+    crashed = finish(runtime, pump_steward_monitors(runtime)[0])
+    assert crashed["status"] == "failed"
+    assert crashed["upstream_turn_id"] is None
+    assert crashed["response"] is None
+
+    _, failed_window = reports.current_window(sid)
+    assert failed_window is not None
+    assert not attempt_directory(reports.root, failed_window).exists()
+
+    # Failure is honestly surfaced and owner-cancellable without retrying the same failed window.
+    assert reports._execution_failed(actor, failed_window) is True
+    cancellable = reports._cancellable_failed_window(actor, failed_window)
+    assert cancellable == {"turn_id": crashed["turn_id"], "todo_id": crashed["loopx_request"]["todo_id"]}
+    assert reports._failed_without_generation(actor, failed_window, require_recovery_exhausted=True) is True
+    runtime._steward_monitor_next_check.clear()
+    assert pump_steward_monitors(runtime) == []
+
+    # Fail-closed guard: if an output artifact exists, never classify as pre-dispatch failure.
+    folder = attempt_directory(reports.root, failed_window)
+    folder.mkdir(parents=True)
+    (folder / "editorial-response.json").write_text("{}", encoding="utf-8")
+    assert reports._pre_dispatch_failed_report(actor, failed_window, crashed) is None
+    (folder / "editorial-response.json").unlink()
+    folder.rmdir()
+
+    # Advance to the next scheduled cadence boundary; the failed window must be archived & replaced.
+    monkeypatch.setattr(steward_turn_mod, "execute_steward_turn", orig_execute)
+    point = point + timedelta(days=7)
+    install_model(steward, tmp_path, sid)
+    runtime._steward_monitor_next_check.clear()
+    queued = pump_steward_monitors(runtime)
+    assert len(queued) == 1
+    recovered = finish(runtime, queued[0])
+    assert recovered["response"]["native_loopx"]["status"] == "committed"
+    _, next_window = reports.current_window(sid)
+    assert next_window is not None and next_window["window_id"] != failed_window["window_id"]
