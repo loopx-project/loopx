@@ -8,6 +8,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { Server } from 'node:http';
 import { createHttpServer } from '../src/http.js';
+import { GoalSurfaceGenerator } from '../src/goal-surface-generator.js';
+import type { SurfaceChange } from '../src/a2ui-goal-surface.js';
 import { ProductLoopsService, type ProbeResult } from '../src/product-loops.js';
 import type { ThreadManager } from '../src/threads.js';
 
@@ -69,7 +71,7 @@ const surface = {
   components: [{ id: 'root', type: 'Stack', children: ['status'] }, { id: 'status', type: 'StatusBanner', title: 'Custom' }],
 };
 
-async function startApi(probeValue = { current: 3 }) {
+async function startApi(probeValue = { current: 3 }, askOnce?: ThreadManager['askOnce']) {
   const repo = makeRepo();
   const dataDir = join(scratch, `data-${++count}`);
   const service = new ProductLoopsService({
@@ -87,8 +89,14 @@ async function startApi(probeValue = { current: 3 }) {
   services.push(service);
   // No LoopX Core service, URL, or proxy is configured. Goal-detail loading also fails explicitly:
   // all local Goal-surface and loop routes must still complete with local evidence.
+  const closed = Promise.withResolvers<void>();
+  const manager = {
+    askOnce, subscribe: () => () => closed.resolve(),
+    personal: { settings: () => ({ agent: 'local', model: null }) },
+  } as unknown as ThreadManager;
+  const generator = askOnce ? new GoalSurfaceGenerator({ loops: service, manager }) : undefined;
   const server = createHttpServer({
-    manager: {} as ThreadManager,
+    manager, generator,
     loops: service,
     goalDetailLoader: async () => { throw new Error('Core unavailable in test'); },
     trusted: true,
@@ -112,7 +120,7 @@ async function startApi(probeValue = { current: 3 }) {
     return payload;
   }
 
-  return { service, api, base, dataDir, repo, values: probeValue };
+  return { service, api, base, dataDir, repo, values: probeValue, closed: closed.promise };
 }
 
 test('Goal surface HTTP roundtrip: synthesized, PUT/GET, actions, validation errors, and DELETE', async () => {
@@ -735,4 +743,155 @@ test('Stateless MCP JSON-RPC exposes the seven tools over HTTP and stdio and kee
   assert.equal(byId.get(22)?.result.structuredContent.loops[0].goalId, 'goal-mcp');
   assert.equal(byId.get(23)?.result.isError, true);
   assert.match(byId.get(23)?.result.content[0].text, /write-gated/);
+});
+
+test('generate and regenerate share validation, metadata and stage-scoped reset; GET never asks', async () => {
+  let calls = 0;
+  const { api } = await startApi(undefined, async () => { calls++; return JSON.stringify(surface); });
+  const path = '/api/loopx/goal-surfaces/live';
+  const initial = await api(path);
+  assert.equal(initial.source, 'synthesized');
+  assert.equal(initial.generation.status, 'idle');
+  assert.equal(initial.reactive, false);
+  assert.equal(initial.revision, 0);
+  assert.equal(initial.overrideStateHash, null);
+  for (const body of [{ instruction: 'x'.repeat(501) }, { agent: 1 }, { reactive: 'yes' }, { stage: 'unknown' }]) {
+    await api(path + '/generate', { body, status: 400 });
+  }
+  assert.equal(calls, 0);
+  const first = await api(path + '/generate', { body: { agent: 'custom', model: 'm', reactive: true, instruction: 'x'.repeat(500) } });
+  assert.equal(first.source, 'agent_override');
+  assert.equal(first.deduped, false);
+  assert.equal(first.revision, 1);
+  assert.equal(first.authoredBy, 'custom');
+  assert.equal(first.generation.status, 'ready');
+  assert.equal(first.generation.model, 'm');
+  assert.equal(first.reactive, true);
+  assert.equal(first.stateHash, initial.stateHash);
+  assert.equal(first.overrideStateHash, first.stateHash);
+  const saved = await api(path);
+  for (const key of ['revision', 'authoredBy', 'stateHash', 'overrideStateHash', 'reactive', 'generation', 'surface']) {
+    assert.deepEqual(saved[key], first[key]);
+  }
+  const other = await api(path + '/action', {
+    body: { actionId: 'regenerate_surface', payload: { stage: 'review', reactive: false } },
+  });
+  assert.equal(other.stage, 'review');
+  assert.equal(other.source, 'agent_override');
+  assert.equal(other.reactive, false);
+  assert.equal(other.authoredBy, 'local');
+  assert.equal(other.generation.status, 'ready');
+  assert.equal(other.deduped, false);
+  assert.notEqual(other.stateHash, first.stateHash);
+  await api(path + '/action', { body: { actionId: 'reset_surface', payload: { stage: 'invalid' } }, status: 400 });
+  assert.equal((await api(path + '?stage=review')).source, 'agent_override');
+  const reset = await api(path + '/action', { body: { actionId: 'reset_surface', payload: { stage: 'review' } } });
+  assert.equal(reset.stage, 'review');
+  assert.equal(reset.source, 'synthesized');
+  assert.equal(reset.generation.status, 'idle');
+  assert.equal((await api(path + '?stage=explore')).source, 'agent_override');
+  await api(path + '/action', { body: { actionId: 'reset_surface' } });
+  assert.equal((await api(path + '?stage=explore')).source, 'synthesized');
+  assert.equal(calls, 2);
+});
+
+async function readSurfaces(base: string) {
+  const response = await fetch(base + '/api/stream', { signal: AbortSignal.timeout(10_000) });
+  assert.equal(response.status, 200);
+  const reader = response.body!.pipeThrough(new TextDecoderStream()).getReader();
+  let buffer = '';
+  return {
+    close: () => reader.cancel(),
+    async next(): Promise<SurfaceChange> {
+      for (;;) {
+        const end = buffer.indexOf('\n\n');
+        if (end === -1) {
+          const { value, done } = await reader.read();
+          if (done) throw new Error('SSE closed before expected event');
+          buffer += value;
+          continue;
+        }
+        const frame = buffer.slice(0, end);
+        buffer = buffer.slice(end + 2);
+        if (!frame.includes('event: goal_surface.changed\n')) continue;
+        const event = JSON.parse(frame.split('data: ')[1]);
+        assert.equal(event.type, 'goal_surface.changed');
+        return event.data;
+      }
+    },
+  };
+}
+
+test('live SSE carries generation, failure, MCP, inspector and reset through the same stream', async t => {
+  let reply = JSON.stringify(surface);
+  const { api, base, service } = await startApi(undefined, async () => reply);
+  const path = '/api/loopx/goal-surfaces/live';
+  const stream = await readSurfaces(base);
+  t.after(() => stream.close());
+  const generated = await api(path + '/generate', { body: {} });
+  const start = await stream.next();
+  assert.equal(start.status, 'generating');
+  assert.equal(start.source, 'synthesized');
+  assert.equal(start.goalId, 'live');
+  const ready = await stream.next();
+  assert.equal(ready.status, 'ready');
+  assert.equal(ready.stage, 'explore');
+  assert.equal(ready.source, 'agent_override');
+  assert.equal(ready.revision, generated.revision);
+  assert.equal(ready.stateHash, generated.overrideStateHash);
+  reply = 'invalid';
+  const rejected = await api(path + '/generate', { body: {}, status: 422 });
+  assert.equal(rejected.code, 'invalid_generated_surface');
+  assert.ok(rejected.errors.length);
+  assert.equal((await stream.next()).status, 'generating');
+  assert.equal((await stream.next()).status, 'failed');
+  const retained = await api(path);
+  assert.equal(retained.revision, generated.revision);
+  assert.equal(retained.generation.status, 'failed');
+  const result = await api('/api/loopx/stitch-mcp?goalId=live&write=1', {
+    body: { jsonrpc: '2.0', id: 1, method: 'tools/call',
+      params: { name: 'goal_surface_put', arguments: { goalId: 'live', stage: 'explore', surface } } },
+  });
+  assert.equal(result.result.isError, false);
+  const mcp = await stream.next();
+  assert.equal(mcp.status, 'ready');
+  assert.equal(mcp.authoredBy, 'mcp');
+  assert.equal(mcp.revision, generated.revision + 1);
+  assert.equal(service.surfaceStore.readOverride('live', 'explore').trigger, 'mcp');
+  assert.equal((await api(path)).generation.status, 'idle');
+  const put = await api(path, { method: 'PUT', body: { surface, authoredBy: 'inspector' } });
+  const event = await stream.next();
+  assert.equal(event.status, 'ready');
+  assert.equal(event.revision, put.revision);
+  assert.equal(event.authoredBy, 'inspector');
+  await api(path + '/action', { body: { actionId: 'reset_surface' } });
+  const reset = await stream.next();
+  assert.equal(reset.status, 'reset');
+  assert.equal(reset.source, 'synthesized');
+});
+
+test('loop changes trigger reactive generation only while an SSE client remains connected', async () => {
+  let calls = 0;
+  const { service, api, base, closed } = await startApi(undefined, async () => { calls++; return JSON.stringify(surface); });
+  const first = await service.create({ goalId: 'watching', template: 'custom', runInitialProbe: false });
+  const second = await service.create({ goalId: 'away', template: 'custom', runInitialProbe: false });
+  for (const goal of ['watching', 'away']) {
+    await api('/api/loopx/goal-surfaces/' + goal + '/generate', { body: { reactive: true } });
+  }
+  assert.equal(calls, 2);
+  const stream = await readSurfaces(base);
+  try {
+    await service.ingestSignal(first.id, { title: 'new' });
+    let event = await stream.next();
+    while (event.status === 'ready') event = await stream.next();
+    assert.equal(event.status, 'generating');
+    assert.equal((await stream.next()).status, 'ready');
+    assert.equal(calls, 3);
+  } finally {
+    await stream.close();
+  }
+  await closed;
+  await service.ingestSignal(second.id, { title: 'unwatched' });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(calls, 3);
 });

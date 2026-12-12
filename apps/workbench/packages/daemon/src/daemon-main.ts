@@ -45,6 +45,7 @@ import { LarkEvents } from './channels/lark-events.js';
 import { LoopxService } from './adapters/loopx/service.js';
 import { schedulePostListenWarmup, type PostListenWarmupHandle } from './startup-warmup.js';
 import { ProductLoopsService } from './product-loops.js';
+import { GoalSurfaceGenerator } from './goal-surface-generator.js';
 import { closeSync, existsSync, rmSync, writeSync } from 'node:fs';
 import { join } from 'node:path';
 
@@ -161,6 +162,7 @@ async function main(): Promise<void> {
     dataDir: config.dataDir,
   });
   stitchLoops.start();
+  const generator = new GoalSurfaceGenerator({ loops: stitchLoops, manager, store });
   const goalDetailLoader = (goalId: string) => loopx.goalSurfaceDetail(goalId);
   const interruptedTurns = manager.recoverInterrupted();
   manager.personal.proactive.recover();
@@ -260,7 +262,7 @@ async function main(): Promise<void> {
   // Login links (wl_… tokens) live with the rest of this daemon's state, so they survive a restart.
   const linkTokens = new LinkTokens(config.dataDir);
   await linkTokens.load();
-  const server = createHttpServer({ manager, loopx, loops: stitchLoops, goalDetailLoader, push, feishu, registry, terminals, desktop, hosts, scheduler, extensions, voice, autotitle, localSessions, stewardLedger, machineUsage: machineUsage ?? undefined, linkTokens, token: config.token, webDir: config.webDir, version: VERSION, previewPort });
+  const server = createHttpServer({ manager, loopx, loops: stitchLoops, generator, goalDetailLoader, push, feishu, registry, terminals, desktop, hosts, scheduler, extensions, voice, autotitle, localSessions, stewardLedger, machineUsage: machineUsage ?? undefined, linkTokens, token: config.token, webDir: config.webDir, version: VERSION, previewPort });
   // Same requests, other origin: preview frames load from here so their pages cannot reach the
   // app, while their own CSS and scripts load same-origin. Without the port, previews say so.
   const preview = createHttpServer({ manager, registry, terminals, hosts, scheduler, extensions, token: config.token, webDir: null, version: VERSION, previewPort, coreUrl: loopx.coreEndpoint });
@@ -269,7 +271,7 @@ async function main(): Promise<void> {
   });
   preview.listen(previewPort, config.host, () => console.log(`previews on http://${config.host}:${previewPort}`));
   // The same API on a socket only this user can open: how a hub on another machine reaches this one.
-  const local = config.socket ? createHttpServer({ manager, loopx, loops: stitchLoops, goalDetailLoader, push, feishu, registry, terminals, desktop, scheduler, extensions, voice, autotitle, localSessions, stewardLedger, machineUsage: machineUsage ?? undefined, trusted: true, token: config.token, webDir: null, version: VERSION }) : null;
+  const local = config.socket ? createHttpServer({ manager, loopx, loops: stitchLoops, generator, goalDetailLoader, push, feishu, registry, terminals, desktop, scheduler, extensions, voice, autotitle, localSessions, stewardLedger, machineUsage: machineUsage ?? undefined, trusted: true, token: config.token, webDir: null, version: VERSION }) : null;
   let ownsSocket = false;
   if (local && config.socket) {
     listenPrivate(local, config.socket)

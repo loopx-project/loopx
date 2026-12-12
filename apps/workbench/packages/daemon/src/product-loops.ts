@@ -17,6 +17,7 @@ import {
   type GoalSolution,
   type GoalSurfaceDataModel,
   type GoalSurfaceStage,
+  type SurfaceListener,
   type GoalTable,
   type GoalVisual,
   type MetricDirection,
@@ -24,6 +25,7 @@ import {
   type TelemetryFreshness,
 } from './a2ui-goal-surface.js';
 import { HttpError } from './errors.js';
+import type { GoalSurfaceGenerator } from './goal-surface-generator.js';
 import type { StoredEvent } from './events.js';
 import { turnOutcome } from './lifecycle.js';
 import { turnAnswer } from './coordination.js';
@@ -610,6 +612,7 @@ export function stageForCycle(stage: CycleStage | null | undefined, state?: Loop
 }
 
 export class ProductLoopsService {
+  private reactiveHook?: (goalId: string) => Promise<void>;
   private readonly store?: Store;
   private readonly manager?: ThreadManager;
   private readonly adapters: Map<string, AgentAdapter>;
@@ -637,6 +640,23 @@ export class ProductLoopsService {
     this.prCommandRunner = deps.prCommandRunner;
     this.buildTimeoutMs = deps.buildTimeoutMs ?? 20 * 60_000;
     if (!this.store) mkdirSync(this.dataDir, { recursive: true });
+  }
+
+  subscribeSurface(listener: SurfaceListener, generator?: GoalSurfaceGenerator): () => void {
+    const offStore = this.surfaceStore.subscribe(listener);
+    const offGenerator = generator?.subscribe(listener);
+    return () => { offStore(); offGenerator?.(); };
+  }
+
+  setReactiveHook(hook: (goalId: string) => Promise<void>): void {
+    this.reactiveHook = hook;
+  }
+
+  private refreshSurface(loop: ProductLoopRecord): void {
+    const { goalId } = loop;
+    if (!goalId || !this.reactiveHook) return;
+    // A failed refresh must never delay or roll back the originating loop operation.
+    void Promise.resolve().then(() => this.reactiveHook!(goalId)).catch(() => {});
   }
 
   // ---------------------------------------------------------------- persistence
@@ -744,6 +764,14 @@ export class ProductLoopsService {
     const goalId = typeof opts === 'string' ? opts : opts.goalId;
     const loops = this.readAll();
     return (goalId ? loops.filter(loop => loop.goalId === goalId) : loops).map(decorateLoop);
+  }
+
+  latestLoopForGoal(goalId: string): ProductLoopRecord | null {
+    return this.listLoops({ goalId }).sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt))[0] ?? null;
+  }
+
+  currentSurfaceStage(goalId: string, loop = this.latestLoopForGoal(goalId)): GoalSurfaceStage {
+    return this.surfaceStore.getStoredStage(goalId) ?? stageForCycle(loop?.cycle?.stage, loop?.state);
   }
 
   getLoop(loopId: string): ProductLoopRecord {
@@ -1118,6 +1146,7 @@ export class ProductLoopsService {
       loop.health = loop.state;
       const saved = this.saveLoop(loop);
       if (loop.goalId) this.setStage(saved);
+      this.refreshSurface(saved);
       return publicResult(saved, snapshot);
     });
   }
@@ -1216,6 +1245,7 @@ export class ProductLoopsService {
     };
     const saved = this.saveLoop(loop);
     if (loop.goalId) this.setStage(saved, stageForCycle(saved.cycle?.stage, saved.state));
+    this.refreshSurface(saved);
     return publicResult(saved, snapshot);
   }
 
@@ -1243,6 +1273,7 @@ export class ProductLoopsService {
     });
     this.setStage(next, 'decide');
     if (build) return this.buildCycle(loopId, cycleId, typeof opts === 'object' ? opts : undefined);
+    this.refreshSurface(next);
     return publicResult(next);
   }
 
@@ -1321,6 +1352,7 @@ export class ProductLoopsService {
       return loop;
     });
     this.setStage(next, 'watch');
+    this.refreshSurface(next);
     return publicResult(next, undefined, memoryEntry);
   }
 
@@ -1615,6 +1647,7 @@ export class ProductLoopsService {
       this.setStage(saved, 'review');
     });
     const loop = this.getLoop(loopId);
+    this.refreshSurface(loop);
     return publicResult(loop);
   }
 
@@ -1626,7 +1659,7 @@ export class ProductLoopsService {
       throw new HttpError(400, 'pr url must be an http(s) pull request URL');
     }
     const number = finiteNumber(input.number) ?? (Number(url.match(/\/(?:pull|merge_requests)\/(\d+)/)?.[1]) || null);
-    return this.mutate(loopId, loop => {
+    const saved = this.mutate(loopId, loop => {
       const cycle = this.findCycle(loop, cycleId);
       if (!cycle) throw new HttpError(404, `Cycle not found: ${cycleId}`);
       cycle.build ??= {
@@ -1646,6 +1679,8 @@ export class ProductLoopsService {
       cycle.updatedAt = nowIso();
       return loop;
     });
+    this.refreshSurface(saved);
+    return saved;
   }
 
   // ---------------------------------------------------------------- reflection
@@ -1821,6 +1856,7 @@ export class ProductLoopsService {
         return loop;
       });
       this.setStage(saved, followUp ? 'explore' : stageForCycle(saved.cycle?.stage, saved.state));
+      this.refreshSurface(saved);
       return publicResult(saved, undefined, memoryEntry);
     });
   }
@@ -1861,13 +1897,9 @@ export class ProductLoopsService {
    * progress/metric is invented.
    */
   buildGoalSurfaceDataModel(goalId: string, goalDetail?: unknown, stageOverride?: GoalSurfaceStage): GoalSurfaceDataModel {
-    const loops = this.listLoops({ goalId });
-    loops.sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt));
-    const loop = loops[0] ?? null;
+    const loop = this.latestLoopForGoal(goalId);
     const detail = normalizeGoalDetail(goalId, goalDetail);
-    const stage = stageOverride
-      ?? (loop?.goalId ? this.surfaceStore.getStoredStage(goalId) : null)
-      ?? stageForCycle(loop?.cycle?.stage, loop?.state);
+    const stage = stageOverride ?? this.currentSurfaceStage(goalId, loop);
     const cycle = loop?.cycle ?? null;
     const metric = metricFromLoopOrDetail(loop, detail);
     const secondary = secondaryFromDetail(detail);

@@ -51,6 +51,7 @@ import { teamMessage } from './teams.js';
 import type { LoopDiscovery } from './loop-discovery.js';
 import type { LoopGoalDraft } from './loop-goal-draft.js';
 import type { ProductLoopsService } from './product-loops.js';
+import type { GoalSurfaceGenerator } from './goal-surface-generator.js';
 import { createStitchLoopRouter, type GoalDetailLoader } from './stitch-loop-routes.js';
 
 export interface HttpDeps {
@@ -59,6 +60,7 @@ export interface HttpDeps {
   loopGoalDraft?: LoopGoalDraft;
   /** Local product-loop state and A2UI Goal surfaces. Routes stay available without Core. */
   loops?: ProductLoopsService;
+  generator?: GoalSurfaceGenerator;
   /** Best-effort native Goal title/todo/acceptance projection; failures degrade to local data. */
   goalDetailLoader?: GoalDetailLoader;
   /** Optional explicit LoopX Core URL override (defaults to `loopx.coreEndpoint` when attached). */
@@ -324,11 +326,17 @@ function serveDownload(
   createReadStream(file.path, { start, end }).pipe(res);
 }
 
+// The network server and private socket share one loop service. Preview has none.
+const streamClients = new WeakMap<ProductLoopsService, number>();
+
 export function createHttpServer(deps: HttpDeps): Server {
   const { manager, registry, terminals, desktop, hosts, scheduler, extensions, voice, trusted, token, webDir, version, autotitle, localSessions, machineUsage } = deps;
   const pets = deps.pets ?? new PetService();
+  const activeStreamClients = () => deps.loops ? streamClients.get(deps.loops) ?? 0 : 0;
   const stitchLoopRouter = createStitchLoopRouter({
     loops: deps.loops,
+    generator: deps.generator,
+    activeStreamClients,
     goalDetailLoader: deps.goalDetailLoader,
     readJson,
     sendJson,
@@ -1814,7 +1822,13 @@ export function createHttpServer(deps: HttpDeps): Server {
       const offExtensions = extensions?.onChange(() =>
         writeEvent(res, { threadId: '', seq: 0, turnId: null, type: 'extensions.changed', ts: new Date().toISOString(), data: {} }),
       );
+      const offSurfaces = deps.loops?.subscribeSurface(data =>
+        writeEvent(res, { threadId: '', seq: 0, turnId: null, type: 'goal_surface.changed', ts: new Date().toISOString(), data }),
+      deps.generator);
+      if (deps.loops) streamClients.set(deps.loops, activeStreamClients() + 1);
       return finishStream(req, res, () => {
+        if (deps.loops) streamClients.set(deps.loops, activeStreamClients() - 1);
+        offSurfaces?.();
         offThreads();
         offSchedules?.();
         offExtensions?.();
