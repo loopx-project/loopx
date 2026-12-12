@@ -287,6 +287,7 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
         self.hard_timeout_sec = hard_timeout_sec
         self.endpoint_registry = endpoint_registry or AgentEndpointRegistry(store.root)
         self.adapters: dict[str, ChatRuntimeAdapter] = {}
+        self._managed_continuation_checks: dict[str, dict[str, object]] = {}
         self.compacting_history: set[str] = set()
         self.cancelled_turns: set[tuple[str, str]] = set()
         self.turn_event_buffers: dict[tuple[str, str], _TurnEventBuffer] = {}

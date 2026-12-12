@@ -445,6 +445,7 @@ def execute_quota_should_run(
     goal_ref: dict[str, str] | None,
     turn_start_hook_dispatch: dict[str, object] | None,
     retained_action_selection_todo_id: str | None,
+    guard_workspace: Path | None = None,
     state: ShouldRunExecutionState | None = None,
 ) -> ShouldRunExecutionState:
     from ..capabilities.explore.turn_context import turn_context_projector
@@ -517,6 +518,7 @@ def execute_quota_should_run(
     outcome_navigation = complete_context and context_delivery_for_arguments(args)["progressive_enabled"]
     decision_builder = export("build_live_quota_should_run_decision")
     decision_kwargs = {
+        **({"workspace_path": guard_workspace} if guard_workspace is not None else {}),
         "goal_id": args.goal_id,
         "agent_id": args.agent_id,
         "inline_goal_source": complete_context,

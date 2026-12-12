@@ -112,6 +112,7 @@ def native_command(
     argv: list[str],
     *,
     operator_inbox_urgency_projector: Callable[..., dict[str, Any]] | None = None,
+    guard_workspace: Path | None = None,
     claim_expected_provider_revision: str | None = None,
     claim_expected_registry_sha256: str | None = None,
 ) -> dict[str, Any]:
@@ -169,6 +170,7 @@ def native_command(
     elif args.command == "quota":
         code = handle_quota_command(
             args,
+            guard_workspace=guard_workspace,
             **kwargs,
             append_cli_rollout_event=append_cli_rollout_event,
             operator_inbox_urgency_projector=operator_inbox_urgency_projector,

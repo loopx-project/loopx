@@ -839,26 +839,24 @@ class ChatRequestHandler(
         query = parse_qs(urlparse(self.path).query, keep_blank_values=True)
         if "managed_agent_id" in query:
             # Agent registration is distinct from the executor's agent_id. Reuse Core's exact identity admission.
-            from .capabilities.native_chat.steward_managed_mode import StewardManagedMode, managed_session_identity
+            from .capabilities.native_chat.steward_managed_mode import registered_managed_session_identity
             if (set(query) != {"goal_id", "managed_agent_id"}
                     or any(len(values) != 1 or not values[0] for values in query.values())):
                 return self._send_error("select one exact registered Goal and Agent", status=400)
             goal_id, managed_agent_id = query["goal_id"][0], query["managed_agent_id"][0]
             try:
-                goal = StewardManagedMode(self.server.runtime_controller, None)._goal(goal_id)
-                if not goal:
-                    raise ValueError("original Goal unavailable")
-                workspace = Path(goal["workspace_path"])
-                identity = managed_session_identity(self.server.runtime_controller,
-                    goal_id=goal_id, agent_id=managed_agent_id, workspace=workspace)
+                # Directory reads follow the registered Goal. The execution host
+                # separately admits its private checkout before starting work.
+                identity = registered_managed_session_identity(registry_path=self.server.registry_path,
+                    goal_id=goal_id, agent_id=managed_agent_id)
                 sessions = []
                 for row in self.server.chat_store.list_sessions(goal_id=goal_id, channel_id=identity["channel_id"]):
                     session = self.server.chat_store.load_session(row["session_id"])
                     if not session or session.get("managed_agent_id") != managed_agent_id:
                         continue
                     try:
-                        managed_session_identity(self.server.runtime_controller, goal_id=goal_id,
-                            agent_id=managed_agent_id, workspace=workspace, session=session)
+                        registered_managed_session_identity(registry_path=self.server.registry_path,
+                            goal_id=goal_id, agent_id=managed_agent_id, session=session)
                     except (ValueError, RuntimeError):
                         continue
                     sessions.append(row)
