@@ -1,5 +1,6 @@
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
+import type { HandoffCheckpoint } from './handoff-core.js';
 import type { PermissionMode } from '../types.js';
 
 /** What a Goal conversation may do. Only an explicit user selection grants full access. */
@@ -48,6 +49,10 @@ export interface LoopxBinding {
   /** How the thread came to be bound: here (`workbench`), through the core's external-session bindings, or by its own text. */
   basis?: 'core' | 'content' | 'workbench';
   source?: string;
+  /** A handoff is a pointer to one managed receiver. The original thread remains readable. */
+  handoff?: HandoffCheckpoint;
+  canHandoff?: boolean;
+  nativeHistory?: boolean;
 }
 
 /** Bindings live in their own file, so removing this adapter leaves the thread store untouched. */

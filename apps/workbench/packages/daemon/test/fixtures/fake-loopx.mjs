@@ -1,8 +1,39 @@
 #!/usr/bin/env node
-import { readFileSync } from 'node:fs';
+import { readFileSync, writeFileSync } from 'node:fs';
 const args = process.argv.slice(2);
 if (args.includes('--version')) console.log('loopx ' + (process.env.FAKE_LOOPX_VERSION || '1.4.2'));
 else if (args.at(-1) === 'registry') console.log(JSON.stringify({ ok: true, goals: JSON.parse(readFileSync(args[args.indexOf('--registry') + 1], 'utf8')).goals }));
+else if (args.includes('automation-cadence')) {
+  const read = name => args[args.indexOf(name) + 1];
+  const { cadence } = JSON.parse(readFileSync(read('--registry'), 'utf8')).goals[0];
+  console.log(JSON.stringify({ ok: true, schema_version: 'automation_cadence_result_v1', goal_id: read('--goal-id'),
+    agent_id: read('--agent-id'), enabled: false, min_interval_minutes: 0, pre_model_admission: 'not_qualified',
+    eligibility: { eligible_now: null, next_eligible_at_ms: null }, ...cadence }));
+}
+else if (args.includes('unbind-agent-thread')) {
+  const read = name => args[args.indexOf(name) + 1];
+  const registry = read('--registry');
+  const data = JSON.parse(readFileSync(registry, 'utf8'));
+  const goal = data.goals.find(g => g.id === read('--goal-id'));
+  const row = goal.attachment;
+  if (!row || row.agent_id !== read('--agent-id') || row.session_id !== read('--thread-id')
+      || row.host_surface !== read('--host-surface') || row.host_surface === 'agy'
+      && (!args.includes('--with-agy-hooks') || args.includes('--with-agy-watchdog') !== (process.platform === 'darwin'))) process.exit(1);
+  const execute = args.includes('--execute');
+  const changed = !goal.released;
+  if (execute) {
+    goal.released = true;
+    goal.calls = (goal.calls ?? 0) + 1;
+    writeFileSync(registry, JSON.stringify(data));
+  }
+  console.log(JSON.stringify({ ok: true, execute, dry_run: !execute, global_registry: registry, ...row,
+    thread_id: row.session_id, changed, written: execute && changed,
+    binding: { status: 'missing', agent_id: null, thread_id: row.session_id, host_surface: row.host_surface },
+    registration_readback: { verified: true }, global_sync: { ok: true },
+    antigravity_watchdog: { ok: true, operation: 'uninstall-launchd', dry_run: !execute, uninstalled: execute,
+      ...(execute ? { loaded: Boolean(goal.stillLoaded) } : { exists: changed || Boolean(goal.plistLeft) }) },
+    antigravity_hooks: { status: changed || goal.hookLeft ? execute ? 'retired' : 'would_retire' : 'absent' } }));
+}
 else if (args.includes('run-once')) {
   if (args.includes('--execute') || args[args.indexOf('--goal-id') + 1] !== 'g-a'
       || args[args.indexOf('--agent-id') + 1] !== 'registered-agent') process.exit(1);
