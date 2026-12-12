@@ -157,9 +157,15 @@ function GoalOverviewRead({
     );
     return () => { active = false; controller.abort(); };
   }, [token, goalId, revision]);
-  if (read.error) return <p className="goal-failure" role="alert">{read.error} <button type="button" className="ghost" onClick={() => { setRevision(value => value + 1); onRefresh?.(); }}>{t('common.retry')}</button></p>;
-  if (!read.detail) return <p className="goal-home-loading" role="status" aria-busy="true">{t('common.loading')}</p>;
+  const overviewTree = reconcileOverviewAcceptanceTree(goalId, parentTree, parentNativeRevision, liveTree);
   const detail = read.detail;
+  const home = (detail || goal?.goalId === goalId) && <GoalHome token={token} goalId={goalId} detail={detail}
+    goal={goal?.goalId === goalId ? goal : undefined} tree={overviewTree}
+    choices={choices} onChoose={onChoose} onOpen={onOpen} />;
+  if (!detail) return <div className="goal-detail-overview">{home}
+    {read.error ? <p className="goal-failure" role="alert">{read.error} <button type="button" className="ghost" onClick={() => { setRevision(value => value + 1); onRefresh?.(); }}>{t('common.retry')}</button></p>
+      : <p className="goal-home-loading" role="status" aria-busy="true">{t('common.loading')}</p>}
+  </div>;
   const observation = detail.hostTurns;
   const openTurns = observation?.threads.filter(row => row.state === 'turn_open').length ?? 0;
   const soonestMonitor = detail.monitors[0] ?? null;
@@ -169,7 +175,6 @@ function GoalOverviewRead({
         : formatDateTime(soonestMonitor.nextDueAt))
     : t('loopx.monitors.unscheduled');
   const onOpenAcceptance = () => onOpen('acceptance');
-  const overviewTree = reconcileOverviewAcceptanceTree(goalId, parentTree, parentNativeRevision, liveTree);
   const handleOverviewOwnerGate = async (decision: 'approve' | 'reject') => {
     if (gateFlight.current || !writable || !overviewTree?.pendingOwnerGate) return;
     const targetGoalId = goalId;
@@ -252,8 +257,7 @@ function GoalOverviewRead({
   };
   const statusText = !compactOverview?.hideStatus ? statusWord(detail.status ?? goal?.status ?? 'unknown') : null;
   return <div className="goal-detail-overview">
-    <GoalHome token={token} detail={detail} goal={goal} tree={overviewTree}
-      choices={choices} onChoose={onChoose} onOpen={onOpen} />
+    {home}
     {overviewTree && (
       <AcceptanceTreeAdaptiveCard
         tree={overviewTree}

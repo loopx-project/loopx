@@ -19,11 +19,12 @@ export interface Direction {
 }
 
 /** Reading suggestions only. Neither their order nor the reader's choice changes Core priority. */
-export function goalHome(detail: LoopxGoalDetail, goal: LoopxGoal | undefined, tree: AcceptanceTreeView | null) {
-  const title = [goal?.title, detail.title].find(text => text && text !== detail.goalId && !isPlaceholderGoalText(text));
+export function goalHome(detail: LoopxGoalDetail | null, goal: LoopxGoal | undefined, tree: AcceptanceTreeView | null) {
+  const title = [goal?.title, detail?.title].find(text => text && text !== (detail?.goalId ?? goal?.goalId) && !isPlaceholderGoalText(text));
   const objective = !isPlaceholderGoalText(goal?.objective) ? goal?.objective : null;
   const heading = title && !isRedundantGoalSummary(objective, title) ? title : objective || title;
   const directions: Direction[] = [];
+  if (!detail) return { title, heading, objective, directions };
   // Changing the underlying task, decision or supporting text invalidates a preview or pick.
   const add = (key: string, title: string, reason: string, destination: HomeDestination, source: string, evidence: string, task?: Direction['task']) => {
     const id = JSON.stringify([key, task, objective, title, reason, evidence]);
