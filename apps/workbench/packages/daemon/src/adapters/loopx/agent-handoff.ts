@@ -8,7 +8,7 @@ import { isWithinWorkdirs } from '../../workdirs.js';
 import { quoteArg } from '../session-location.js';
 import { codexWakeStopped, locateSession } from './attached-sessions.js';
 import type { LoopxBindings } from './binding.js';
-import { registeredGoalRoot } from './core.js';
+import { CoreError, registeredGoalRoot } from './core.js';
 import { HandoffCore, handoffFailure, requireHandoff, type HandoffCheckpoint, type HandoffTarget } from './handoff-core.js';
 import { nativeSource, pinSession, prepareSession, readSession } from './session-reader.js';
 import type { LoopxDeps } from './service.js';
@@ -77,16 +77,19 @@ export class AgentHandoff {
           models: [{ id: previous.model, label: previous.model, efforts: [previous.effort] }] };
       }
       const { origin, native, hostWake } = await this.source(manager, id, previous);
-      const [models, cadence] = await Promise.all([this.core.options(origin.goalId), this.core.cadence(origin)]);
+      const [models, cadence, subscriptionSlots] = await Promise.all([
+        this.core.options(origin.goalId), this.core.cadence(origin), this.core.subscriptions(),
+      ]);
       return { agentId: origin.agentId, goalId: origin.goalId, revision: native.revision, updatedAt: native.updatedAt,
-        continuation: { hostWake, ...manager.handoffContinuation(id) }, models, cadence, handoff: previous };
+        continuation: { hostWake, ...manager.handoffContinuation(id) }, models, cadence, subscriptionSlots, handoff: previous };
     } catch (err) { throw handoffFailure(err); }
   }
 
   async apply(manager: ThreadManager, id: string, input: Input) {
     requireHandoff(input && typeof input.model === 'string' && typeof input.effort === 'string' && typeof input.revision === 'string'
       && (input.autoContinue === undefined || typeof input.autoContinue === 'boolean')
-      && Object.keys(input).every(k => ['revision', 'model', 'effort', 'autoContinue'].includes(k)), 'selection');
+      && (input.subscriptionSlot === undefined || typeof input.subscriptionSlot === 'string' && !!input.subscriptionSlot)
+      && Object.keys(input).every(k => ['revision', 'model', 'effort', 'autoContinue', 'subscriptionSlot'].includes(k)), 'selection');
     requireHandoff(!this.running.has(id), 'busy');
     this.running.add(id);
     const save = (handoff: HandoffCheckpoint) => {
@@ -97,7 +100,8 @@ export class AgentHandoff {
     };
     try {
       let checkpoint = this.bindings.get(id)?.handoff;
-      const { model, effort, revision } = input;
+      const { model, effort, revision, subscriptionSlot } = input;
+      requireHandoff(!checkpoint || checkpoint.subscriptionSlot === subscriptionSlot, 'subscription');
       requireHandoff(!checkpoint || checkpoint.model === model && checkpoint.effort === effort, 'selection');
       if (checkpoint?.phase === 'completed') return { handoff: checkpoint };
       const autoContinue = input.autoContinue ?? checkpoint?.autoContinue ?? true;
@@ -129,12 +133,23 @@ export class AgentHandoff {
       const [models] = await Promise.all([this.core.options(origin.goalId), this.core.cadence(origin)]);
       requireHandoff(models.some(m => m.id === model && m.efforts.includes(effort)), 'selection');
       requireHandoff(checkpoint?.phase !== 'creating', 'conflict');
+      if (subscriptionSlot) requireHandoff((await this.core.subscriptions()).includes(subscriptionSlot), 'subscription');
       const prepared = await prepareSession(native);
       if (!checkpoint) {
         // Persist before sending: an unknown creation outcome must never create a second receiver.
-        checkpoint = save({ phase: 'creating', source: origin, model, effort, revision, autoContinue, sourceUpdatedAt: native.updatedAt, clientTurnId: randomUUID() });
-        const sessionId = await this.core.create(checkpoint);
-        checkpoint = save({ ...checkpoint, phase: 'reading', sessionId });
+        checkpoint = save({ phase: 'creating', source: origin, model, effort, revision, subscriptionSlot, autoContinue, sourceUpdatedAt: native.updatedAt, clientTurnId: randomUUID() });
+        try {
+          const sessionId = await this.core.create(checkpoint);
+          checkpoint = save({ ...checkpoint, phase: 'reading', sessionId });
+        } catch (err) {
+          // Only a definitive pre-creation refusal permits a fresh selection. Retain ambiguous outcomes.
+          if (subscriptionSlot && err instanceof CoreError && err.status === 424 && err.code === 'model_auth_unavailable') {
+            this.bindings.update(id, { handoff: undefined });
+            manager.announceLoopx(id);
+            requireHandoff(false, 'subscription');
+          }
+          throw err;
+        }
       }
       const replay = checkpoint.phase === 'releasing';
       if (!replay && checkpoint.revision !== revision) {
@@ -167,6 +182,7 @@ export class AgentHandoff {
         if (!replay) save({ ...checkpoint, clientTurnId: randomUUID(), turnId: undefined });
         requireHandoff(false, 'unread');
       }
+      if (autoContinue) await this.core.prepare(checkpoint);
       requireHandoff(manager.handoffIdle(id) && manager.getThread(id).agentSessionId === origin.sessionId, 'busy');
       requireHandoff((await nativeSource(origin, current.path)).revision === revision, 'changed');
       checkpoint = save({ ...checkpoint, phase: 'releasing', autoContinue, sourceUpdatedAt: native.updatedAt });

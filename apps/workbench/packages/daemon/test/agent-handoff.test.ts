@@ -44,7 +44,7 @@ async function setup(t: TestContext) {
   const registryGoal = () => JSON.parse(readFileSync(registry, 'utf8')).goals[0];
   const patchGoal = (patch: object) => writeFileSync(registry, JSON.stringify({ goals: [{ ...registryGoal(), ...patch }] }));
   const facts = { state: 'idle', clash: false, peerState: '', peerAfter: '', peerDrift: false, incomplete: false, read: true, late: false, changedModel: false,
-    native: true, failReadback: false, lostAck: false, enables: 0, opens: 0, turns: 0, instance: 'edition', actor: 'writer' };
+    subscription: '', denySlot: false, driftSlot: false, native: true, preflight: 'eligible', prepares: 0, failReadback: false, lostAck: false, enables: 0, opens: 0, turns: 0, instance: 'edition', actor: 'writer' };
   const target = { last_activity_at: new Date(Date.now() - 5_000).toISOString(), goal_id: 'book', managed_agent_id: 'writer', channel_id: 'agent.writer', session_id: receiver,
     goal_instance_id: 'edition', session_mode: 'managed_runtime', agent_id: 'codex', executor_endpoint_id: 'codex',
     agent_model_id: model, agent_reasoning_effort: effort, active_turn_id: null, status: 'ready', continue_goal: false };
@@ -70,19 +70,30 @@ async function setup(t: TestContext) {
             observed_at: new Date().toISOString(), threads: released ? peerActivity : [{ ...row, state: facts.state }, ...peerActivity] } }] } });
       case '/api/chat/capabilities':
         return ok({ adapters: [{ agent_id: 'codex', adapter_kind: 'codex_app_server', available: true, tool_calls: true, trust_scope: 'read_only' }] });
+      case '/api/chat/managed-subscriptions':
+        return facts.subscription ? ok({ slots: [facts.subscription] }) : res.writeHead(404).end();
       case '/api/chat/agent-model-options':
         return ok({ agent_id: 'codex', supported: true, model: { options: [{ value: model, reasoning_efforts: [effort] }] } });
       case '/api/chat/sessions':
         if (!body) return ok({ schema_version: 'loopx_chat_session_list_v1', goal_id: 'book', managed_agent_id: 'writer',
           goal_instance_id: facts.instance, sessions: facts.opens ? [target] : [] });
+        if (facts.denySlot) return res.writeHead(424).end(JSON.stringify({ error_code: 'model_auth_unavailable' }));
         facts.opens++;
+        if (body.subscription_slot) Object.assign(target, { subscription_slot: body.subscription_slot });
         assert.deepEqual(body, { goal_id: 'book', mode: 'new', managed_agent_id: 'writer', agent_id: 'codex',
-          agent_model_id: model, agent_reasoning_effort: effort });
+          agent_model_id: model, agent_reasoning_effort: effort,
+          ...(facts.subscription ? { subscription_slot: facts.subscription } : {}) });
         return ok({ session_id: receiver, session: target, resumed: false });
       case '/api/chat/sessions/' + receiver:
         return ok({ schema_version: 'loopx_chat_store_v1', active_turn: null, messages,
-          session: { ...target, managed_agent_id: facts.actor, agent_model_id: facts.changedModel ? 'substitution' : model } });
+          session: { ...target, ...(facts.driftSlot ? { subscription_slot: 'foreign' } : {}), managed_agent_id: facts.actor, agent_model_id: facts.changedModel ? 'substitution' : model } });
       case '/api/chat/sessions/' + receiver + '/native-turn':
+        if (body?.prepare_continuation) {
+          assert.deepEqual(body, { agent_id: 'writer', prepare_continuation: true });
+          assert.equal(target.continue_goal, false);
+          facts.prepares++;
+          return ok({ session_id: receiver, managed_agent_id: 'writer', continuation: { state: facts.preflight } });
+        }
         if (body) {
           assert.deepEqual(body, { agent_id: 'writer', continue_goal: true });
           assert.equal(released, true);
@@ -90,7 +101,7 @@ async function setup(t: TestContext) {
           target.continue_goal = true;
           if (facts.lostAck) return res.writeHead(503).end();
         }
-        return ok({ available: facts.native, session_id: receiver, managed_agent_id: 'writer', continue_goal: target.continue_goal });
+        return ok({ available: facts.native, can_prepare_continuation: true, session_id: receiver, managed_agent_id: 'writer', continue_goal: target.continue_goal });
       case '/api/chat/sessions/' + receiver + '/turns': {
         const turn_id = randomUUID().replaceAll('-', '');
         facts.turns++;
@@ -306,6 +317,20 @@ test('read proof, native eligibility and fresh source are required before retiri
   await assert.rejects(manager.deleteThread(thread.id), /original/);
 });
 
+test('a blocked preflight leaves the old wakes intact and reuses the proof after recovery', async t => {
+  const { call, facts, registryGoal, selection } = await setup(t);
+  const input = await selection();
+  facts.preflight = 'workspace_required';
+  assert.equal((await call(input)).code, 'handoff_prepare');
+  assert.equal(registryGoal().released, undefined);
+  assert.equal(facts.enables, 0);
+  facts.preflight = 'scheduled';
+  assert.equal((await call(input)).handoff.phase, 'completed');
+  assert.equal(facts.prepares, 2);
+  assert.equal(facts.turns, 1);
+  assert.equal(facts.enables, 1);
+});
+
 test('activate the exact receiver by default, preserving a long minimum and a later manual stop', async t => {
   const { call, facts, target, patchGoal, selection } = await setup(t);
   const next = Date.now() + 720 * 60_000;
@@ -335,6 +360,7 @@ test('explicit opt-out still stops the source and never enables managed continua
   assert.equal((await call({ ...input, autoContinue: 'false' })).code, 'handoff_selection');
   assert.equal((await call({ ...input, autoContinue: false })).handoff.autoContinue, false);
   assert.equal(registryGoal().released, true);
+  assert.equal(facts.prepares, 0);
   assert.equal(facts.enables, 0);
   assert.equal(target.continue_goal, false);
 });
@@ -492,4 +518,26 @@ test('an idle AGY thread can still hold a native timer and must acknowledge its 
   assert.equal((await call(input)).handoff.phase, 'completed');
   assert.deepEqual(cancellations(), [sessionId]);
   assert.equal(manager.handoffContinuation(thread.id).parked, false);
+});
+
+test('an explicit native subscription survives retries and must match before any read or detachment', async t => {
+  const { call, selection, facts, registryGoal } = await setup(t);
+  const stale = { ...await selection(), subscriptionSlot: 'worker' };
+  assert.equal((await call(stale)).code, 'handoff_subscription');
+  facts.subscription = 'worker';
+  assert.deepEqual((await call()).subscriptionSlots, ['worker']);
+  facts.denySlot = true;
+  assert.equal((await call(stale)).code, 'handoff_subscription');
+  assert.equal((await call()).handoff, undefined);
+  assert.equal(facts.opens, 0);
+  facts.denySlot = false;
+  facts.driftSlot = true;
+  assert.equal((await call(stale)).code, 'handoff_receiver');
+  assert.equal(facts.turns, 0);
+  assert.equal(registryGoal().released, undefined);
+  assert.equal((await call(await selection())).code, 'handoff_subscription');
+  facts.driftSlot = false;
+  assert.equal((await call(stale)).handoff.subscriptionSlot, 'worker');
+  assert.equal(facts.opens, 1);
+  assert.equal(facts.enables, 1);
 });
