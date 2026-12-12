@@ -631,11 +631,20 @@ def execute_steward_turn(
                 ))
             elif managed_turn and not dispatch_governance:
                 assert managed_policy is not None
-                response = as_mapping(
-                    typed_adapter.start_native_task_turn(
-                        prompt, invocation_sink, managed_policy, **usage_callback
-                    )
-                )
+                from ...control_plane.turn_driver.todo_unit_settlement import NativeFoldRequest
+
+                if (isinstance(native_request, NativeFoldRequest) and isinstance(adapter, CodexAppServerAdapter)
+                        and not adapter.uses_oar_backend and original_thread == adapter.upstream_thread_id):
+                    from .codex_task_fold import prepare_codex_task_fold
+
+                    prompt, completed = prepare_codex_task_fold(adapter.session, native_request, prompt)
+                    response = as_mapping(adapter.start_native_task_turn(
+                        prompt, invocation_sink, managed_policy, on_task_completed=completed, **usage_callback,
+                    ))
+                else:
+                    response = as_mapping(typed_adapter.start_native_task_turn(
+                        prompt, invocation_sink, managed_policy, **usage_callback,
+                    ))
             else:
                 if (report_work or steward_advancement or dispatch_governance) and isinstance(adapter, AntigravityAdapter):
                     response = as_mapping(

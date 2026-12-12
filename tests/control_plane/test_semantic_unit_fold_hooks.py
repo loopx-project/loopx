@@ -3574,3 +3574,257 @@ def test_verifier_gate_successor_todo_acceptance_digest_folds_cleanly_file_and_s
     assert seen_t2_missing[0]["semantic_unit_fold"]["operator"] == "KeepRaw"
     assert seen_t2_missing[0]["semantic_unit_fold"]["fallback_reason"] == "missing_verifier_evidence"
     assert seen_t2_missing[0]["exploratory_context"] == turn2_exp
+
+
+def test_turn_journal_persists_host_capabilities_erasure_mode_and_fallback_reason(
+    tmp_path: Path,
+) -> None:
+    """Turn journal records effective history_erasure_mode, host_capabilities, and fallback_reason per host tier."""
+    from loopx.control_plane.turn_driver.journal_store import turn_journal_path
+
+    project, runtime, registry = _write_live_fixture(tmp_path, provider="file")
+    route = ["--registry", str(registry), "--runtime-root", str(runtime)]
+    goal_id = "loopx-turn-fixture"
+    bloat = "verbose exploratory payload for host capability tier routing " * 240
+    turn_exp = [{"todo_id": "todo_fixture0001", "step": 1, "output": bloat}]
+
+    cases = [
+        ("dsh", "resume", "FoldToReceipt", "in_session_surface_replace", None, "in_tree_span_fold"),
+        # A plain callback cannot attest a native app-server launch.
+        ("codex-app-server", "resume", "KeepRaw", "retain_native_keep_raw", "missing_revert_anchor", "in_tree_span_fold"),
+        ("codex-cli-hooks", "resume", "FoldToReceipt", "hook_span_fold", None, "fold_and_prefetch"),
+        ("codex-cli", "resume", "KeepRaw", "retain_native_keep_raw", "native_resume_retains_history", None),
+        ("codex-cli", "start_new", "FoldToReceipt", "fresh_session_boundary", None, None),
+    ]
+    for idx, (host_kind, session_action, expected_op, expected_mode, expected_fallback, required_flag) in enumerate(cases):
+        plan = _plan_turn(route, f"turn-cap-tier-{idx}-{host_kind}")
+        host_entry = {**dict(plan.get("host") or {}), "kind": host_kind}
+        host_entry.pop("supported_capabilities", None)
+        plan["host"] = host_entry
+        plan["session"] = {
+            **dict(plan.get("session") or {}),
+            "action": session_action,
+            "context_policy": {
+                **dict((plan.get("session") or {}).get("context_policy") or {}),
+                "mode": "resume" if session_action == "resume" else "fresh",
+            },
+        }
+        seen: list[dict] = []
+        res = run_loopx_turn_once(
+            plan,
+            project=project,
+            runtime_root=runtime,
+            goal_id=goal_id,
+            timeout_seconds=10.0,
+            execute=True,
+            semantic_unit_fold={
+                "enabled": True,
+                "todo_id": "todo_fixture0001",
+                "context_epoch": f"epoch-tier-{idx}",
+                "parent_prefix": {"policy": "preserve"},
+                "exploratory_context": turn_exp,
+                "baseline_text": bloat,
+                "min_net_savings_tokens": 64,
+            },
+            **_completion_callbacks("todo_fixture0001", seen, result_kind="validated_completion"),
+        )
+        assert res["ok"] is True
+        settled_fold = res.get("semantic_unit_fold")
+        assert isinstance(settled_fold, dict), f"missing settlement fold receipt for {host_kind}"
+        assert settled_fold["operator"] == expected_op
+        assert settled_fold["history_erasure_mode"] == expected_mode
+        assert settled_fold["fallback_reason"] == expected_fallback
+        assert isinstance(settled_fold["host_capabilities"], list)
+        if required_flag is not None:
+            assert required_flag in settled_fold["host_capabilities"]
+        if host_kind == "codex-cli":
+            assert "in_tree_span_fold" not in settled_fold["host_capabilities"]
+            assert "fold_and_prefetch" not in settled_fold["host_capabilities"]
+
+        # Turn 2 projects the prior fold decision into its persisted immutable Turn journal.
+        plan2 = _plan_turn(route, f"turn-cap-tier-{idx}-{host_kind}-t2")
+        host_entry2 = {**dict(plan2.get("host") or {}), "kind": host_kind}
+        host_entry2.pop("supported_capabilities", None)
+        plan2["host"] = host_entry2
+        plan2["session"] = {
+            **dict(plan2.get("session") or {}),
+            "action": session_action,
+            "context_policy": {
+                **dict((plan2.get("session") or {}).get("context_policy") or {}),
+                "mode": "resume" if session_action == "resume" else "fresh",
+            },
+        }
+        seen2: list[dict] = []
+        res2 = run_loopx_turn_once(
+            plan2,
+            project=project,
+            runtime_root=runtime,
+            goal_id=goal_id,
+            timeout_seconds=10.0,
+            execute=True,
+            semantic_unit_fold={
+                "enabled": True,
+                "todo_id": "todo_fixture0002",
+                "context_epoch": f"epoch-tier-{idx}",
+                "parent_prefix": {"policy": "preserve"},
+            },
+            **_completion_callbacks("todo_fixture0002", seen2, result_kind="validated_progress"),
+        )
+        assert res2["ok"] is True
+        turn2_key = str((plan2.get("transaction") or {})["turn_key"])
+        journal2_file = turn_journal_path(runtime, goal_id=goal_id, turn_key=turn2_key)
+        journal2 = json.loads(journal2_file.read_text(encoding="utf-8"))
+        recorded = journal2.get("semantic_unit_fold")
+        assert isinstance(recorded, dict), f"missing persisted Turn 2 journal fold for {host_kind}"
+        assert recorded["operator"] == expected_op
+        assert recorded["history_erasure_mode"] == expected_mode
+        assert isinstance(recorded["host_capabilities"], list)
+        if required_flag is not None:
+            assert required_flag in recorded["host_capabilities"]
+        if expected_op == "KeepRaw":
+            assert recorded["fallback_reason"] == expected_fallback
+            if host_kind == "codex-cli":
+                assert "in_tree_span_fold" not in recorded["host_capabilities"]
+
+
+@pytest.mark.parametrize("effect", [
+    "ack", "lost_ack", "stale", "steered", "other_thread", "rpc_rejected", "below", "unknown",
+    "missing_receipt", "substituted_receipt", "receipt_link", "foreign_source", "stale_proof",
+])
+def test_native_fold_from_validated_task_through_resume(tmp_path: Path, effect: str) -> None:
+    """The ordinary journal and projection must deliver an attested, single-turn native suffix."""
+    from contextlib import contextmanager
+    from loopx.capabilities.native_chat.codex_task_fold import prepare_codex_task_fold
+    from loopx.control_plane.turn_driver.decision_capture import LocalChatHostRunner
+    from loopx.control_plane.turn_driver.journal_store import turn_journal_path
+
+    project, runtime, registry = _write_live_fixture(tmp_path, provider="file")
+    route = ["--registry", str(registry), "--runtime-root", str(runtime)]
+    goal_id = "loopx-turn-fixture"
+    tip = "native-task-A"
+    marker = "Keep the confirmed defect and the next test."
+    reverts: list[dict] = []
+    prompts: list[str] = []
+
+    class Native:
+        thread_id = "native-bound-thread"
+        response_timeout_sec = 2
+        current_turn_id = ""
+        history = [tip, "retained"]
+        guarded = False
+
+        @contextmanager
+        def _launch_guard(self):
+            self.guarded = True
+            try:
+                yield
+            finally:
+                self.guarded = False
+
+        def _background_terminals(self, _deadline):
+            return []
+
+        def _control_items(self, method, params, _deadline):
+            assert method == "thread/items/list" and params == {"turnId": tip}
+            messages = [prompts[0]] + (["user steering"] if effect == "steered" else [])
+            for text in messages:
+                yield {"turnId": tip, "item": {"type": "userMessage", "content": [{"type": "text", "text": text}]}}
+
+        def _request(self, method, params, *, deadline, write_guard=None):
+            assert params["threadId"] == self.thread_id
+            if method == "thread/turns/list":
+                assert params["sortDirection"] == "desc" and params["limit"] == 2
+                return {"data": [{"id": uid, "status": "completed"} for uid in self.history[:2]]}
+            assert method == "thread/revert"
+            with write_guard():
+                assert self.guarded
+                reverts.append(params)
+            if effect == "rpc_rejected":
+                raise OSError("rejected")
+            self.history = self.history[1:]
+            if effect == "lost_ack":
+                raise OSError("acknowledgement lost")
+            return {"thread": {"id": self.thread_id}}
+
+    native = Native()
+
+    def run(index: int) -> dict:
+        todo = f"todo_fixture000{index}"
+        plan = _plan_turn(route, f"loopx-task-{index}")
+        plan["host"] = {"kind": "codex-app-server"}
+        plan["session"] = {**plan["session"], "action": "resume", "context_policy": {"mode": "resume"}}
+        callbacks = _completion_callbacks(todo, [], result_kind="validated_completion" if index == 1 else "validated_progress")
+        result = callbacks["host_runner"]
+
+        def managed(request):
+            prompt, observe = prepare_codex_task_fold(native, request, f"input {index}")
+            prompts.append(prompt)
+            native.current_turn_id = tip if index == 1 else "native-task-B"
+            observe(native.current_turn_id, None if effect == "unknown" else {
+                "last": {"totalTokens": 750}, "total": {"totalTokens": 20000}, "modelContextWindow": 1000,
+            })
+            native.current_turn_id = ""
+            return result(request)
+
+        callbacks["host_runner"] = LocalChatHostRunner(managed)
+        completed = run_loopx_turn_once(
+            plan, project=project, runtime_root=runtime, goal_id=goal_id, timeout_seconds=10.0,
+            execute=True, semantic_unit_fold={
+                "enabled": True, "todo_id": todo, "context_epoch": "stable",
+                "parent_prefix": {"policy": "preserve"}, "baseline_text": "exploration " * 1400,
+                "failure_facts": ["test failed"], "open_obligations": [marker],
+                "before_turn_id": "invented", "reclaim_bounds": {"before_turn_id": "invented"},
+                **({"source_ref": {"path": "other.json", "sha256": "d" * 64}} if effect == "foreign_source" else {}),
+                "high_watermark_ratio": 0.8 if effect == "below" else 0.75, "high_watermark_tokens": 750,
+            }, **callbacks,
+        )
+        assert completed["ok"] is True, completed
+        key = plan["transaction"]["turn_key"]
+        journal = json.loads(turn_journal_path(runtime, goal_id=goal_id, turn_key=key).read_text())
+        if index == 1:
+            assert journal["native_revert_anchor"]["before_turn_id"] == tip
+            return completed["semantic_unit_fold"]
+        return journal["semantic_unit_fold"]
+
+    source = run(1)
+    if effect == "foreign_source":
+        assert source["operator"] == "KeepRaw"
+        assert not reverts
+        return
+    assert source["operator"] == "FoldToReceipt", source
+    assert source["reclaim_bounds"]["before_turn_id"] == tip
+    path = Path(source["receipt_mu"]["source_ref"]["path"])
+    if effect == "missing_receipt":
+        path.unlink()
+    if effect == "substituted_receipt":
+        path.write_text("{}")
+    if effect == "receipt_link":
+        path.symlink_to(path.rename(tmp_path / "indirect.json"))
+    if effect == "stale_proof":
+        old_key = json.loads(path.read_text())["turn_key"]
+        old = turn_journal_path(runtime, goal_id=goal_id, turn_key=old_key)
+        old_journal = json.loads(old.read_text())
+        old_journal.pop("native_revert_anchor")
+        old.write_text(json.dumps(old_journal))
+    if effect == "stale":
+        native.history.insert(0, "later-user-work")
+    if effect == "other_thread":
+        native.thread_id = "another"
+    applied = run(2)
+    assert applied["preserved_failure_facts"] == ["test failed"]
+    assert applied["preserved_open_obligations"] == [marker]
+    if effect in {"ack", "lost_ack", "rpc_rejected"}:
+        assert reverts == [{"threadId": "native-bound-thread", "beforeTurnId": tip}]
+    else:
+        assert not reverts
+    if effect in {"ack", "lost_ack"}:
+        assert native.history == ["retained"]
+        assert applied["reverted_before_turn_id"] == tip
+        assert marker in prompts[-1] and "test failed" in prompts[-1]
+    else:
+        assert tip in native.history
+        assert applied["operator"] == "KeepRaw"
+        assert applied["history_erasure_mode"] == "retain_native_keep_raw"
+        assert prompts[-1] == "input 2"
+        if effect in {"below", "unknown"}:
+            assert applied["fallback_reason"] == "context_below_high_watermark"
