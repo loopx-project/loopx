@@ -2,6 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { constants } from 'node:fs';
 import { mkdir, open, readFile, rename, rm, stat, writeFile, type FileHandle } from 'node:fs/promises';
 import { basename, join } from 'node:path';
+import type { PausedGoal } from '../types.js';
 import { extractAgyUserText } from '../agy-history.js';
 import { maskSecrets } from '../../mask-secrets.js';
 
@@ -10,7 +11,8 @@ export interface SessionOrigin {
   goalId: string;
   goalInstanceId: string | null;
   agentId: string;
-  host: 'agy' | 'codex-app';
+  host: 'agy' | 'codex-app' | 'pi';
+  pi?: PausedGoal;
   sessionId: string;
 }
 
@@ -52,11 +54,19 @@ export async function nativeSource(origin: SessionOrigin, path: string): Promise
   if (!st.isFile() || !st.size || st.size > BigInt(Number.MAX_SAFE_INTEGER)) throw new Error('Original session unavailable');
   const fileId = `${st.dev}:${st.ino}`;
   const revision = digest(JSON.stringify([origin.goalId, origin.goalInstanceId, origin.agentId, origin.host,
-    origin.sessionId, path, fileId, String(st.size), String(st.mtimeNs), String(st.ctimeNs)]));
+    origin.sessionId, ...(origin.pi ? [origin.pi.sessionKey, origin.pi.generation] : []), path, fileId, String(st.size), String(st.mtimeNs), String(st.ctimeNs)]));
   return { ...origin, path, fileId, bytes: Number(st.size), revision, updatedAt: st.mtime.toISOString() };
 }
 
 function message(source: NativeSource, row: any): { role: Entry['role']; text: string } | null {
+  if (source.host === 'pi' && row?.type === 'message') {
+    const msg = row.message;
+    const user = msg?.role === 'user';
+    if (!user && !(msg?.role === 'assistant' && msg.stopReason === 'stop')) return null;
+    const text = typeof msg.content === 'string' ? msg.content : Array.isArray(msg.content)
+      ? msg.content.map((b: any) => b?.type === 'text' && typeof b.text === 'string' ? b.text : '').join('') : '';
+    return { role: user ? 'user' : 'agent', text };
+  }
   if (source.host === 'agy') {
     if (typeof row?.content !== 'string') return null;
     if (row.type === 'USER_INPUT' || row.source === 'USER_EXPLICIT' || row.source === 'USER') {
@@ -83,9 +93,36 @@ async function openSource(source: NativeSource): Promise<FileHandle> {
   }
 }
 
+/** Pi appends branches in the same file. Only the current leaf's ancestry belongs in the handoff. */
+class PiBranch {
+  private nodes = new Map<string, { parent: string | null; entry?: Entry }>();
+  private leaf: string | null = null;
+
+  add(row: any, entry?: Entry) {
+    if (!row || row.type === 'session' || typeof row.id !== 'string' || !row.id || this.nodes.has(row.id)
+      || row.parentId !== null && !this.nodes.has(row.parentId)) throw new Error('Incomplete Pi branch');
+    this.nodes.set(row.id, { parent: row.parentId, entry });
+    this.leaf = row.id;
+  }
+
+  current(): Entry[] {
+    const entries: Entry[] = [];
+    let id = this.leaf;
+    while (id !== null) {
+      const node = this.nodes.get(id)!;
+      if (node.entry) entries.push(node.entry);
+      id = node.parent;
+    }
+    let turn = 0;
+    for (const entry of entries.reverse()) entry.turn = entry.role === 'user' ? ++turn : turn;
+    return entries;
+  }
+}
+
 /** Index only offsets, roles and digests. No messages, tool arguments, reasoning or attachments on disk. */
 async function indexMessages(source: NativeSource): Promise<Entry[]> {
   const entries: Entry[] = [];
+  const pi = source.host === 'pi' ? new PiBranch() : null;
   const file = await openSource(source);
   try {
     let tail: Buffer = Buffer.alloc(0);
@@ -101,13 +138,17 @@ async function indexMessages(source: NativeSource): Promise<Entry[]> {
         const row = JSON.parse(line.toString('utf8'));
         if (source.host === 'codex-app' && (pos === 0 || row?.type === 'session_meta') &&
             (row?.type !== 'session_meta' || row.payload?.id !== source.sessionId)) throw new Error('Wrong session');
+        if (pi && pos === 0 && (row?.type !== 'session' || row.id !== source.sessionId)) throw new Error('Wrong session');
         const entry = message(source, row);
         if (entry?.role === 'user') turn++;
+        let offset: Entry | undefined;
         if (entry?.text.trim()) {
           const date = row.created_at ?? row.timestamp;
           const at = typeof date === 'string' && Number.isFinite(Date.parse(date)) ? new Date(date).toISOString() : null;
-          entries.push({ start: pos, length: line.length, digest: digest(line), role: entry.role, turn, at });
+          offset = { start: pos, length: line.length, digest: digest(line), role: entry.role, turn, at };
         }
+        if (pi && pos > 0) pi.add(row, offset);
+        else if (offset) entries.push(offset);
         pos += line.length + 1;
       }
       tail = buffer.subarray(start);
@@ -116,7 +157,7 @@ async function indexMessages(source: NativeSource): Promise<Entry[]> {
     if (pos !== source.bytes || (await nativeSource(source, source.path)).revision !== source.revision) {
       throw new Error('Session is being written');
     }
-    return entries;
+    return pi ? pi.current() : entries;
   } finally {
     await file.close();
   }
