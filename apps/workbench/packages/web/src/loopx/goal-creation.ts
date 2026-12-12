@@ -1,5 +1,7 @@
+import { joinGoalConversation } from './join';
+import { getLoopxHostId } from './host-url';
 import type { Api, Schedule } from '../api';
-import { applyGoal, type ApplyInput } from './launch';
+import { applyGoal, applyManagedGoal, type GoalPreview, type ApplyInput } from './launch';
 import type { LoopSuggestedSchedule } from './discovery';
 import { t } from '../i18n';
 
@@ -39,4 +41,18 @@ export async function createConfirmedGoal(input: {
     } catch (error) { scheduleError = error instanceof Error ? error.message : String(error); }
   }
   return { ...done, schedule, scheduleError };
+}
+
+/** Core starts the only writer. Join without text so the Workbench conversation stays idle. */
+export async function createManagedGoal(token: string | undefined, preview: GoalPreview) {
+  if (!preview.managed || preview.permission !== 'workspace_auto') throw new Error(t('turns.unsupported'));
+  const host = getLoopxHostId();
+  const result = await applyManagedGoal(token, preview);
+  if (!result.managed || result.goalId !== preview.goalId || result.managedAgentId !== preview.goalAgent) {
+    throw new Error(t('turns.actionFailed'));
+  }
+  // Failure to bind the conversation cannot undo creation. Go to the existing Goal.
+  if (host !== getLoopxHostId()) return null;
+  const joined = await joinGoalConversation(token, { goalId: result.goalId, agent: preview.agent, cwd: preview.workspace }).catch(() => null);
+  return joined?.goalId === result.goalId ? joined.threadId : null;
 }

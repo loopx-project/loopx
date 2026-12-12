@@ -1,3 +1,4 @@
+import type { GoalExecutionModeState, GoalInlineTurnsResponse, GoalModeRequest, GateDecision } from './loopx/goal-loop-turn';
 import type { GoalBinding, GoalPermission } from './loopx/launch';
 import { parseGoalDetail, type LoopxGoalDetail } from './loopx/goal-detail';
 import { LoopxStatusError } from './loopx/status';
@@ -1969,7 +1970,7 @@ export function getTabVoiceOwner(): string {
 const isRecord = (value: unknown): value is Record<string, unknown> => typeof value === 'object' && value !== null && !Array.isArray(value);
 
 /**
- * The loop record a Stitch Loop answer carries under `loop`. Anything else is a failed read, not
+ * The loop record a monitoring loop answer carries under `loop`. Anything else is a failed read, not
  * an empty loop.
  */
 function answeredLoop(raw: unknown): StitchLoop {
@@ -2457,7 +2458,23 @@ export class Api {
     return this.request('POST', '/api/loopx/goal-draft', input, { signal });
   }
 
-  // A2UI Goal Surfaces and Stitch Loops. The daemon owns the data; a surface is layout that binds to it.
+  goalInlineTurns(goalId: string, signal?: AbortSignal): Promise<GoalInlineTurnsResponse> {
+    return this.request('GET', `/api/loopx/goals/${encodeURIComponent(goalId)}/inline-turns`, undefined, { signal });
+  }
+
+  setGoalExecutionMode(goalId: string, input: GoalModeRequest): Promise<{ ok: true; execution: GoalExecutionModeState }> {
+    return this.request('POST', `/api/loopx/goals/${encodeURIComponent(goalId)}/execution-mode`, input);
+  }
+
+  runGoalTurnOnce(goalId: string, executor?: string): Promise<{ ok: true; execution: GoalExecutionModeState; runId?: string | null }> {
+    return this.request('POST', `/api/loopx/goals/${encodeURIComponent(goalId)}/turns/run-once`, { executor });
+  }
+
+  resolveGoalGate(goalId: string, gateId: string, decision: GateDecision): Promise<{ ok: true; gateId: string; decision: GateDecision }> {
+    return this.request('POST', `/api/loopx/goals/${encodeURIComponent(goalId)}/gates/${encodeURIComponent(gateId)}/resolve`, { decision });
+  }
+
+  // A2UI Goal Surfaces and monitoring loops. The daemon owns the data; a surface is layout that binds to it.
   // Every read comes back unchecked: the page runs the layout through the catalog validator
   // (`readGoalSurfaceDocument`) before anything is drawn.
 
@@ -2499,7 +2516,7 @@ export class Api {
       payload && Object.keys(payload).length ? { actionId, payload } : { actionId }).then(readGoalSurfaceAction);
   }
 
-  /** The Stitch Loops of one Goal, or of the whole workspace. */
+  /** The monitoring loops of one Goal, or of the whole workspace. */
   listStitchLoops(goalId?: string, signal?: AbortSignal): Promise<StitchLoop[]> {
     return this.request('GET', `/api/loopx/stitch-loops${goalId ? `?goalId=${encodeURIComponent(goalId)}` : ''}`, undefined, { signal })
       .then((answer: unknown) => parseStitchLoops(answer, goalId));
