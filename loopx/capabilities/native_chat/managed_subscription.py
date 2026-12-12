@@ -1,0 +1,121 @@
+"""Bind one original managed Codex conversation to a native model subscription."""
+from __future__ import annotations
+
+from importlib import import_module
+import re
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, Mapping, Protocol
+
+if TYPE_CHECKING:
+    from ...chat_agent import CodexChatAgentSession
+
+
+class ModelSubscription(Protocol):
+    slot: str
+    account_ref: str
+
+    @property
+    def epoch(self) -> tuple[str, str]: ...
+
+    def read(self, *, refresh: bool = False, previous_account_id: str | None = None) -> dict[str, str]: ...
+
+
+def valid_slot(value: object) -> bool:
+    return isinstance(value, str) and value != "openai-api" and bool(re.fullmatch("[a-z][a-z0-9-]{0,23}", value))
+
+
+def binding(value: object) -> dict[str, str]:
+    if (not isinstance(value, dict) or set(value) != {"slot", "account_ref"}
+            or not valid_slot(value["slot"]) or not isinstance(value["account_ref"], str)
+            or not re.fullmatch("[a-f0-9]{64}", value["account_ref"])):
+        raise ValueError("Invalid managed subscription binding.")
+    return {"slot": value["slot"], "account_ref": value["account_ref"]}
+
+
+def available_slots(controller: Any) -> list[str]:
+    """Missing optional packages and an offline owner do not disable ordinary Chat."""
+    from .machine_defaults import codex_profile_home, load_codex_chat_defaults
+
+    try:
+        NativeAccounts = import_module("loopx_codex_provider_routing.native").NativeAccounts
+        home = codex_profile_home(controller.codex_home, load_codex_chat_defaults(controller.store.root.parent))
+        slots = NativeAccounts(controller.coordination_runtime_root).conversation_subscriptions(codex_home=home)
+        if isinstance(slots, list) and len(slots) <= 16 and all(valid_slot(item) for item in slots):
+            return list(dict.fromkeys(slots))
+    except Exception:
+        pass
+    return []
+
+
+def resolve(runtime: Path, home: Path, slot: object, *, expected: str | None = None) -> ModelSubscription:
+    from ...chat_agent import CodexChatAgentError
+
+    if not valid_slot(slot):
+        raise ValueError("Select an approved native subscription.")
+    try:
+        NativeAccounts = import_module("loopx_codex_provider_routing.native").NativeAccounts
+        broker: ModelSubscription = NativeAccounts(runtime).conversation_subscription(
+            codex_home=home, slot=slot, account_ref=expected)
+        binding({"slot": broker.slot, "account_ref": broker.account_ref})
+        if broker.slot != slot or expected is not None and broker.account_ref != expected:
+            raise ValueError()
+        return broker
+    except Exception:
+        raise CodexChatAgentError(
+            "The selected subscription is unavailable. Check the original account and its allowance.",
+            error_code="model_auth_unavailable", gate=None) from None
+
+
+def prepare(environment: dict[str, str], config: dict[str, Any], *, eligible: bool) -> dict[str, Any]:
+    from ...chat_agent import CodexChatAgentError
+
+    if not eligible or config.get("model_provider") or config.get("model_providers") or config.get("openai_base_url"):
+        raise CodexChatAgentError("A selected subscription requires the native Codex transport.",
+                                  error_code="model_auth_unavailable", gate=None)
+    for name in ("OPENAI_API_KEY", "CODEX_API_KEY", "OPENAI_BASE_URL", "CHATGPT_BASE_URL", "CODEX_CHATGPT_BASE_URL"):
+        environment.pop(name, None)
+    return {**config, "model_provider": "openai"}
+
+
+def _native_configuration(result: Mapping[str, Any]) -> bool:
+    cfg = result.get("config") or {}
+    if (cfg.get("cli_auth_credentials_store") != "ephemeral" or cfg.get("model_provider") != "openai"
+            or not isinstance(result.get("layers"), list)):
+        return False
+    for layer in [result, *result["layers"]]:
+        if layer.get("disabledReason"):
+            continue
+        value = layer["config"]
+        if (value.get("model_provider") not in (None, "openai") or "openai" in (value.get("model_providers") or {})
+                or value.get("openai_base_url") or value.get("chatgpt_base_url", "").rstrip("/")
+                not in ("", "https://chatgpt.com", "https://chatgpt.com/backend-api")):
+            return False
+    return True
+
+
+def authenticate(session: CodexChatAgentSession, broker: ModelSubscription,
+                 config: Mapping[str, Any], model: str | None, effort: str | None) -> None:
+    """Use only a new ephemeral process and the native model-only login RPC."""
+    try:
+        if not _native_configuration(config):
+            raise ValueError()
+        if session._request("account/read", {"refreshToken": False}, request_id=40).get("account") is not None:
+            raise ValueError()
+        login = session._request("account/login/start", {"type": "chatgptAuthTokens", **broker.read()}, request_id=41)
+        if login.get("type") != "chatgptAuthTokens":
+            raise ValueError()
+        session._host_model_auth = broker
+        observed = session._request("account/read", {"refreshToken": False}, request_id=42)
+        if (observed.get("account") or {}).get("type") != "chatgpt":
+            raise ValueError()
+        if model:
+            catalog = session._request("model/list", {"includeHidden": False, "limit": 100}, request_id=43)
+            if not any(model in (row.get("model"), row.get("id"))
+                       and (not effort or any(o.get("reasoningEffort") == effort
+                           for o in row.get("supportedReasoningEfforts", []))) for row in catalog.get("data", [])):
+                raise ValueError()
+    except Exception:
+        from ...chat_agent import CodexChatAgentError
+        raise CodexChatAgentError(
+            "The selected subscription or model is unavailable. Check the original subscription and model.",
+            error_code="model_auth_unavailable", gate=None) from None

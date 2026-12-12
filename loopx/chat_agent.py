@@ -16,6 +16,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Iterator, Mapping
 
+from .capabilities.native_chat import managed_subscription
 from .control_plane.turn_driver.codex_worker_identity import CodexWorkerIdentity
 from .control_plane.turn_driver.native_context_profile import (
     NATIVE_CONTEXT_STDIO_CONFIG_KEY,
@@ -575,6 +576,7 @@ class CodexChatAgentSession:
         launch_guard: Callable[[], AbstractContextManager[None]] | None = None,
         account_runtime_root: Path | None = None,
         account_consumer: str = "worker",
+        subscription: managed_subscription.ModelSubscription | None = None,
         worker_identity: CodexWorkerIdentity | None = None,
         _compatibility_catalog_path: Path | None = None,
         has_history_import: bool = False,
@@ -661,10 +663,19 @@ class CodexChatAgentSession:
         )
         account_base_config = host_config
         from .capabilities.native_chat import codex_auth
-        host_config, provider_override, api_transport, retain_transport = codex_auth.prepare_conversation_transport(
-            account_runtime_root, base_home, runtime_home, existing_thread_id, current=host_config or {},
-            provider=provider_override, eligible=not execution_mode, consumer=account_consumer,
-            model=model, environment=runtime_env)
+        if subscription is not None:
+            host_config = managed_subscription.prepare(runtime_env, host_config or {}, eligible=bool(
+                account_consumer == "worker" and requires_native_turn_options and not execution_mode
+                and not provider_override and not (permissions_profile or worker_identity or read_only_review)
+                and base_home == runtime_home and project_context is None
+                and (not existing_thread_id or codex_auth.recorded_provider(runtime_home, existing_thread_id) == "openai")
+            ))
+            provider_override, api_transport, retain_transport = "openai", None, True
+        else:
+            host_config, provider_override, api_transport, retain_transport = codex_auth.prepare_conversation_transport(
+                account_runtime_root, base_home, runtime_home, existing_thread_id, current=host_config or {},
+                provider=provider_override, eligible=not execution_mode, consumer=account_consumer,
+                model=model, environment=runtime_env)
         from .chat.oar_codex_chat import (
             CodexChatSecurityShellRequirements,
             OarCodexChatBackend,
@@ -700,6 +711,9 @@ class CodexChatAgentSession:
             oar_client=oar_client,
             oar_scripted_turns=oar_scripted_turns,
         )
+        if backend_route.uses_oar and subscription is not None:
+            raise CodexChatAgentError("A selected subscription requires Codex app-server.",
+                                      error_code="model_auth_unavailable", gate=None)
         if backend_route.uses_oar:
             session = OarCodexChatBackend.open(
                 cls,
@@ -735,6 +749,8 @@ class CodexChatAgentSession:
             # Keep this native store independent even when the account's
             # default credential backend is a shared OS keychain.
             command.extend(["-c", 'cli_auth_credentials_store="file"'])
+        if subscription is not None:
+            command.extend(["-c", 'cli_auth_credentials_store="ephemeral"'])
         if api_transport is not None or retain_transport:
             command.extend(codex_auth.transport_arguments(host_config))
         if _compatibility_catalog_path is not None:
@@ -856,6 +872,8 @@ class CodexChatAgentSession:
                 effective = config_result.get("config", {})
                 if not isinstance(effective, dict):
                     raise session._runtime_error("Codex returned an invalid project configuration.")
+                if subscription is not None:
+                    managed_subscription.authenticate(session, subscription, config_result, model, reasoning_effort)
                 lower_transport = codex_auth.lower_transport_configuration(config_result)
                 if api_transport is not None:
                     host_config = api_transport.configuration(host_config or {}, lower_transport)
@@ -1027,7 +1045,7 @@ class CodexChatAgentSession:
                     host_config=account_base_config if api_transport is not None or retain_transport else host_config,
                     launch_guard=launch_guard,
                     account_runtime_root=account_runtime_root,
-                    account_consumer=account_consumer,
+                    account_consumer=account_consumer, subscription=subscription,
                     requires_native_turn_options=requires_native_turn_options,
                     managed_context_reader=managed_context_reader,
                     _compatibility_catalog_path=catalog_path,

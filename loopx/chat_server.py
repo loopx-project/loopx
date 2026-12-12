@@ -482,7 +482,7 @@ class ChatRequestHandler(
     def _create_session(self) -> None:
         try:
             body = self._read_json()
-            unknown = set(body) - {"goal_id", "agent_id", "managed_agent_id", "agent_model_id", "agent_reasoning_effort", "mode", "context_kind", "project_ref"}
+            unknown = set(body) - {"goal_id", "agent_id", "managed_agent_id", "subscription_slot", "agent_model_id", "agent_reasoning_effort", "mode", "context_kind", "project_ref"}
             if unknown:
                 raise ValueError("unknown session field")
             goal_id: str | None = _compact_text(body.get("goal_id"), limit=160) or self.server.selected_goal_id or ""
@@ -490,6 +490,8 @@ class ChatRequestHandler(
             # when the caller does not make one. Each channel then resolves its
             # own default through its own owner instead of inheriting whatever
             # executor this client happens to ship with.
+            if "subscription_slot" in body and not isinstance(body["subscription_slot"], str):
+                raise ValueError("Select an approved native subscription.")
             requested_endpoint = _compact_text(body.get("agent_id"), limit=80)
             model_value = body.get("agent_model_id")
             requested_model = normalize_agent_model_id(model_value) if model_value not in (None, "") else None
@@ -537,6 +539,7 @@ class ChatRequestHandler(
                 requested_endpoint=requested_endpoint,
                 agent_model_id=requested_model,
                 **({"managed_agent_id": body["managed_agent_id"]} if "managed_agent_id" in body else {}),
+                **({"subscription_slot": body["subscription_slot"]} if "subscription_slot" in body else {}),
                 **({"agent_reasoning_effort": requested_effort} if requested_effort is not None else {}),
                 **({"project_ref": project_ref} if context_kind == "project" else {}),
                 **({"host_container": host_container} if context_kind == "manager" and host_container else {}),
@@ -1607,6 +1610,10 @@ class ChatRequestHandler(
             }
             add_goal_subagent_capability(capabilities, server=self.server)
             self._send_json(capabilities)
+            return
+        if path == "/api/chat/managed-subscriptions":
+            from .capabilities.native_chat.managed_subscription import available_slots
+            self._send_json({"ok": True, "slots": available_slots(self.server.runtime_controller)})
             return
         if path == CHAT_ENDPOINTS_PATH:
             return self._send_json(
