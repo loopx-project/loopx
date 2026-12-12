@@ -1215,6 +1215,13 @@ A failed or unknown attempt cannot do so. The observation never fabricates a
 monitor-poll receipt. Local Session watches and Steward monitors keep their
 dedicated model-free paths.
 
+Automatic starts for the same Goal are staggered during initial admission.
+After a lock timeout before dispatch, the original window allows one retry
+after a minute if the same request still qualifies. A replan that reached
+the executor also needs a consistent, recoverable journal and independent
+evidence from the original Codex thread that no model turn started.
+Ambiguous or exhausted attempts stay visible as admission failures.
+
 交接前可在原生接口使用 `prepare_continuation` 预检接手会话。需要隔离写入且获得工作区
 修复许可时，LoopX 自动创建并复用该会话的独立工作树，随后重新检查。预检不启动任务，
 也不消耗配额。工作树丢失或被替换时，恢复原目录后重新检查。开启续跑后，原接口的
@@ -1222,8 +1229,11 @@ dedicated model-free paths.
 
 调度选中普通成员到期的只读巡检任务时，Codex 可以执行一次只读观察。任务负责人、
 到期时间和频率须与原记录一致。仅当本轮明确返回等待且没有持久化副作用时，才可在
-任务周期和成员最小间隔都满足后再次观察。失败或结果不明时不会自动重放。会话本地
-巡检和管家巡检仍走原有的无模型路径。
+任务周期和成员最小间隔都满足后再次观察。会话本地巡检和管家巡检仍走原有的无模型路径。
+
+同一 Goal 下的自动启动会错开。执行前抢锁超时，至少一分钟后重查原请求，仍符合
+条件才在原窗口补跑一次。已进入执行器的重规划，还须由原始日志确认可以恢复，并由
+Codex 原会话轨迹独立确认没有启动模型任务。证据不足或补跑失败时保留阻塞状态。
 
 To allow an employee to respond to direct `@` mentions in one configured group,
 include its exact route key as `reply_route` when enabling continuation. The
