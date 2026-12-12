@@ -53,12 +53,15 @@ class Scenario:
     todo_count: int
     agent_count: int
     run_count: int
+    turn_todo_id: str | None = None
 
 
 SCENARIOS = (
     Scenario("small", todo_count=1, agent_count=1, run_count=1),
     Scenario("crowded", todo_count=36, agent_count=1, run_count=12),
-    Scenario("multi_agent", todo_count=18, agent_count=3, run_count=12),
+    # This scenario has multiple eligible Todos and no pending replan. Pin
+    # the same fixture choice on both revisions to measure the complete plan.
+    Scenario("multi_agent", todo_count=18, agent_count=3, run_count=12, turn_todo_id="todo_fixture_000"),
 )
 
 
@@ -382,6 +385,7 @@ def _surface_commands(
     state_file: Path,
     output_format: str,
     context_delivery: str | None = "off",
+    turn_todo_id: str | None = None,
 ) -> dict[str, list[str]]:
     delivery = ["--context-delivery", context_delivery] if context_delivery else []
     common = [
@@ -441,6 +445,7 @@ def _surface_commands(
             GOAL_ID,
             "--agent-id",
             AGENT_IDS[0],
+            *(["--todo-id", turn_todo_id] if turn_todo_id else []),
         ],
         "status": common
         + [
@@ -503,6 +508,7 @@ def _measure_scenario(root: Path, scenario: Scenario) -> dict[str, dict[str, dic
         results: dict[str, dict[str, dict]] = {}
         for output_format in ("json", "markdown"):
             commands = _surface_commands(
+                turn_todo_id=scenario.turn_todo_id,
                 project=project,
                 runtime=runtime,
                 registry_path=registry_path,

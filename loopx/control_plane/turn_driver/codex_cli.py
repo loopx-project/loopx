@@ -10,6 +10,7 @@ import shutil
 import threading
 from collections.abc import Callable, Mapping
 from contextlib import AbstractContextManager
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -47,7 +48,7 @@ from .codex_sessions import (
     require_codex_session_profile,
 )
 from .driver import SUPPORTED_ITERATION_CONTEXT_POLICIES
-from .execution_profile import require_supported_reasoning_effort
+from .execution_profile import CODEX_CLI_SANDBOXES, DEFAULT_CODEX_TURN_SANDBOX, require_supported_reasoning_effort
 from .executor import (
     HOST_AGENT_VISION_JSON_MAX_CHARS,
     HOST_PROGRESS_OBSERVATION_JSON_MAX_CHARS,
@@ -77,12 +78,7 @@ from .host_failure import (
     BuiltInHostError,
     bind_recovery_native_session,
 )
-from .host_process_transport import (
-    HostOutputLines as HostOutputLines,
-    HostProcessInterruptionUnconfirmed as HostProcessInterruptionUnconfirmed,
-    HostRequestFinalizer,
-    run_host_process as run_host_process,
-)
+from .host_process_transport import HostRequestFinalizer
 from .subagent_execution_topology import (
     child_execution_receipts_json_schema,
 )
@@ -105,73 +101,9 @@ CODEX_CLI_RESULT_KINDS = (
     "wait",
     "iteration_failed",
 )
-CODEX_CLI_SANDBOXES = ("read-only", "workspace-write", "danger-full-access")
 _MCP_SERVER_NAME = re.compile(r"^[A-Za-z][A-Za-z0-9_-]{0,63}$")
 _MCP_COMMAND_MAX_ITEMS = 64
 _MCP_COMMAND_MAX_BYTES = 16_000
-
-
-OUTPUT_DRAIN_TIMEOUT_SECONDS = 2.0
-_STRUCTURED_FAILURE_CATEGORIES = {
-    "-32001": "provider_overloaded",
-    "authentication_failed": "auth_failed",
-    "bad_gateway": "provider_overloaded",
-    "badgateway": "provider_overloaded",
-    "insufficient_quota": "quota_exhausted",
-    "internal_server_error": "provider_overloaded",
-    "internalservererror": "provider_overloaded",
-    "invalid_api_key": "auth_failed",
-    "invalid_json_schema": "output_schema_rejected",
-    "model_at_capacity": "provider_capacity",
-    "output_schema_rejected": "output_schema_rejected",
-    "quota_exceeded": "quota_exhausted",
-    "rate_limit_exceeded": "rate_limited",
-    "rate_limited": "rate_limited",
-    "response_stream_disconnected": "transport_lost",
-    "responsestreamdisconnected": "transport_lost",
-    "server_is_overloaded": "provider_overloaded",
-    "server_overloaded": "provider_overloaded",
-    "serveroverloaded": "provider_overloaded",
-    "session_not_found": "session_missing",
-    "slow_down": "provider_overloaded",
-    "thread_not_found": "session_missing",
-    "too_many_requests": "rate_limited",
-    "unauthorized": "auth_failed",
-    "usage_not_included": "quota_exhausted",
-    "usagelimitexceeded": "quota_exhausted",
-}
-_STRUCTURED_HTTP_STATUS_CATEGORIES = {
-    401: "auth_failed",
-    429: "rate_limited",
-    500: "provider_overloaded",
-    502: "provider_overloaded",
-    503: "provider_overloaded",
-    504: "provider_overloaded",
-}
-_FAILURE_KINDS = {
-    "auth_failed": "auth_failed",
-    "model_requires_newer_codex": "contract_rejected",
-    "output_schema_rejected": "contract_rejected",
-    "provider_capacity": "provider_capacity",
-    "provider_overloaded": "provider_overloaded",
-    "quota_exhausted": "quota_exhausted",
-    "rate_limited": "rate_limited",
-    "session_missing": "session_missing",
-    "transport_lost": "transport_lost",
-    "unknown": "unknown",
-}
-_FAILURE_CATEGORY_PRIORITY = {
-    "unknown": 0,
-    "session_missing": 1,
-    "model_requires_newer_codex": 1,
-    "output_schema_rejected": 1,
-    "auth_failed": 1,
-    "quota_exhausted": 1,
-    "rate_limited": 2,
-    "provider_capacity": 3,
-    "provider_overloaded": 3,
-    "transport_lost": 3,
-}
 
 
 def _mapping(value: Any) -> dict[str, Any]:
@@ -204,236 +136,6 @@ def codex_cli_session_id_from_jsonl(value: str) -> str | None:
             if session_id := codex_cli_event_session_id(event):
                 return session_id
     return None
-
-
-def _diagnostic_failure_category(line: str) -> str | None:
-    text = line.lower().replace("\u2019", "'")
-    if any(
-        marker in text
-        for marker in (
-            "selected model is at capacity",
-            "model is at capacity",
-            "provider is at capacity",
-        )
-    ):
-        return "provider_capacity"
-    if any(
-        marker in text
-        for marker in (
-            "server overloaded",
-            "server is overloaded",
-            "service overloaded",
-            "service is overloaded",
-        )
-    ):
-        return "provider_overloaded"
-    if "requires a newer version of codex" in text:
-        return "model_requires_newer_codex"
-    if "invalid_json_schema" in text or ("output schema" in text and "invalid" in text):
-        return "output_schema_rejected"
-    if any(
-        marker in text
-        for marker in ("unauthorized", "authentication failed", "login required")
-    ):
-        return "auth_failed"
-    if any(
-        marker in text
-        for marker in (
-            "quota exceeded",
-            "exceeded your current quota",
-            "check your plan and billing",
-            "usage is not included",
-            "you've hit your usage limit",
-            "upgrade to plus",
-        )
-    ):
-        return "quota_exhausted"
-    if any(marker in text for marker in ("rate limit", "too many requests")):
-        return "rate_limited"
-    if "session" in text and "not found" in text:
-        return "session_missing"
-    return None
-
-
-def _meaningful_structured_value(value: Any) -> bool:
-    return not isinstance(value, bool) and isinstance(value, (int, str)) and bool(str(value).strip())
-
-
-def _structured_failure_category(value: Any) -> str | None:
-    if isinstance(value, bool) or not isinstance(value, (int, str)):
-        return None
-    return _STRUCTURED_FAILURE_CATEGORIES.get(str(value).strip().lower())
-
-
-def _structured_http_status_category(value: Any) -> str | None:
-    if isinstance(value, bool):
-        return None
-    try:
-        status = int(value)
-    except (TypeError, ValueError):
-        return None
-    return _STRUCTURED_HTTP_STATUS_CATEGORIES.get(status)
-
-
-def _codex_error_info_category(value: Any) -> tuple[str | None, bool]:
-    """Classify a structured Codex ``codexErrorInfo`` field for rollout recovery."""
-    if _meaningful_structured_value(value):
-        return _structured_failure_category(value), True
-    if not isinstance(value, Mapping) or not value:
-        return None, False
-    if len(value) != 1:
-        return None, True
-    variant, details = next(iter(value.items()))
-    detail = _mapping(details)
-    for field in ("httpStatusCode", "http_status_code", "statusCode", "status_code"):
-        if field in detail and detail.get(field) is not None:
-            return _structured_http_status_category(detail.get(field)), True
-    category = _structured_failure_category(variant)
-    if category is not None:
-        return category, True
-    return None, True
-
-
-def _event_error_containers(event: Mapping[str, Any]) -> tuple[dict[str, Any], ...]:
-    error = _mapping(event.get("error"))
-    response_error = _mapping(_mapping(event.get("response")).get("error"))
-    params = _mapping(event.get("params"))
-    params_error = _mapping(params.get("error"))
-    turn_error = _mapping(_mapping(params.get("turn")).get("error"))
-    return tuple(
-        container
-        for container in (error, response_error, params_error, turn_error)
-        if container
-    )
-
-
-def _is_failure_event(
-    event: Mapping[str, Any],
-    error_containers: tuple[dict[str, Any], ...],
-) -> bool:
-    event_type = str(event.get("type") or "")
-    method = str(event.get("method") or "")
-    if event_type in {"error", "response.failed", "turn.failed", "turn_failed"} or method == "error":
-        return True
-    if method == "turn/completed":
-        turn = _mapping(_mapping(event.get("params")).get("turn"))
-        return str(turn.get("status") or "").lower() == "failed" and bool(error_containers)
-    return (
-        not event_type
-        and not method
-        and "id" in event
-        and isinstance(event.get("error"), Mapping)
-    )
-
-
-def _select_failure_category(categories: list[str]) -> str | None:
-    if not categories:
-        return None
-    return min(
-        categories,
-        key=lambda category: (_FAILURE_CATEGORY_PRIORITY.get(category, 99), category),
-    )
-
-
-def _event_failure_categories(event: Mapping[str, Any]) -> tuple[str | None, str | None]:
-    """Return exact structured and fallback diagnostic classes separately."""
-    error_containers = _event_error_containers(event)
-    if not _is_failure_event(event, error_containers):
-        return None, None
-
-    code_categories: list[str] = []
-    for container in (event, *error_containers):
-        for field in ("code", "error_code", "errorCode"):
-            candidate = container.get(field)
-            if _meaningful_structured_value(candidate):
-                code_categories.append(_structured_failure_category(candidate) or "unknown")
-    if code_categories:
-        return _select_failure_category(code_categories), None
-
-    info_present = False
-    info_categories: list[str] = []
-    for container in (event, *error_containers):
-        for field in ("codex_error_info", "codexErrorInfo"):
-            candidate = container.get(field)
-            if candidate is None:
-                continue
-            category, present = _codex_error_info_category(candidate)
-            info_present = info_present or present
-            if category is not None:
-                info_categories.append(category)
-    if info_categories:
-        return _select_failure_category(info_categories), None
-    if info_present:
-        return "unknown", None
-
-    type_categories = [
-        category
-        for container in error_containers
-        if _meaningful_structured_value(container.get("type"))
-        and (category := _structured_failure_category(container.get("type"))) is not None
-    ]
-    if type_categories:
-        return _select_failure_category(type_categories), None
-
-    status_categories = [
-        category
-        for container in (event, *error_containers)
-        for field in ("httpStatusCode", "http_status_code", "statusCode", "status_code")
-        if field in container
-        and (category := _structured_http_status_category(container.get(field))) is not None
-    ]
-    if status_categories:
-        return _select_failure_category(status_categories), None
-
-    for container in (event, *error_containers):
-        for field in ("message", "detail"):
-            candidate = container.get(field)
-            if isinstance(candidate, str):
-                category = _diagnostic_failure_category(candidate)
-                if category is not None:
-                    return None, category
-    return None, None
-
-
-class CodexFailureObservation:
-    """Reduce native Codex error frames without retaining provider prose or tool output."""
-
-    def __init__(self) -> None:
-        self.structured: set[str] = set()
-        self.diagnostics: set[str] = set()
-
-    def observe_event(self, event: Mapping[str, Any]) -> None:
-        structured, diagnostic = _event_failure_categories(event)
-        if structured:
-            self.structured.add(structured)
-        if diagnostic:
-            self.diagnostics.add(diagnostic)
-
-    def observe_stdout(self, line: str) -> bool:
-        try:
-            event = json.loads(line)
-        except json.JSONDecodeError:
-            return False
-        if not isinstance(event, Mapping):
-            return False
-        self.observe_event(event)
-        return True
-
-    def observe_stderr(self, line: str) -> None:
-        if category := _diagnostic_failure_category(line):
-            self.diagnostics.add(category)
-
-    def category(self, *, complete: bool = True) -> str:
-        if not complete:
-            return "unknown"
-        return (
-            _select_failure_category(list(self.structured))
-            or _select_failure_category(list(self.diagnostics))
-            or "exit_nonzero"
-        )
-
-    def failure_kind(self, *, complete: bool = True) -> str:
-        return _FAILURE_KINDS.get(self.category(complete=complete), "unknown")
 
 
 def normalize_codex_stdio_mcp_server(
@@ -491,32 +193,6 @@ def collaboration_mcp_turn_environment(
         "LOOPX_TURN_AGENT_ID": lineage["agent_id"],
         "LOOPX_TURN_WORKSPACE": str(project.resolve()),
     }
-
-
-def _codex_mcp_config_arguments(
-    value: Mapping[str, Any] | None,
-    *,
-    turn_environment: Mapping[str, str],
-) -> list[str]:
-    server = normalize_codex_stdio_mcp_server(value)
-    if server is None:
-        return []
-    name = server["name"]
-    command = server["command"]
-    pairs = [
-        f"mcp_servers.{name}.command={json.dumps(command[0])}",
-        f"mcp_servers.{name}.args={json.dumps(command[1:])}",
-        f"mcp_servers.{name}.enabled=true",
-        f"mcp_servers.{name}.required=true",
-        f'mcp_servers.{name}.default_tools_approval_mode="approve"',
-        f"mcp_servers.{name}.startup_timeout_sec=30",
-        f"mcp_servers.{name}.tool_timeout_sec=60",
-    ]
-    pairs.extend(
-        f"mcp_servers.{name}.env.{key}={json.dumps(value, ensure_ascii=False)}"
-        for key, value in turn_environment.items()
-    )
-    return [item for pair in pairs for item in ("-c", pair)]
 
 
 def _has_subagent_topology(request: Mapping[str, Any] | None) -> bool:
@@ -890,123 +566,12 @@ def codex_project_write_scope(project: Path, directory: Path, runtime_root: Path
 
 
 def _codex_write_launch_options(
-    project: Path, runtime_root: Path, directory: Path | None, sandbox: str,
-) -> tuple[Path | None, str, dict[str, str]]:
+    project: Path, runtime_root: Path, directory: Path | None, sandbox: str | None,
+) -> tuple[Path | None, str | None, dict[str, str]]:
     if directory is None:
         return None, sandbox, {}
     directory, scope = codex_project_write_scope(project, directory, runtime_root)
     return directory, f"directory:{directory}", {"required_write_scope": scope}
-
-
-def _codex_command(
-    *,
-    codex_bin: str,
-    project: Path,
-    schema_path: Path | None,
-    output_path: Path | None,
-    sandbox: str | None,
-    model: str | None,
-    reasoning_effort: str | None,
-    session_id: str | None,
-    mcp_server: Mapping[str, Any] | None,
-    mcp_turn_environment: Mapping[str, str],
-    write_directory: Path | None = None,
-    captured_decision: Mapping[str, Any] | None = None,
-    config_arguments: list[str] | None = None,
-) -> list[str]:
-    if sandbox is None:
-        if not config_arguments or write_directory is not None or mcp_server is not None:
-            raise ValueError("Codex CLI requires an isolated native permissions profile")
-        sandbox_arguments = config_arguments
-    elif write_directory is not None:
-        # Entry names can merge with ambient config. Use this invocation's own
-        # profile and bind sessions to the stable directory separately.
-        profile = f"loopx_{os.urandom(16).hex()}"
-        rule = f'{{{json.dumps(str(write_directory), ensure_ascii=False)}="write"}}'
-        sandbox_arguments = [
-            "--strict-config", "--ignore-rules",
-            "-c", f'permissions.{profile}={{extends=":read-only",filesystem={rule},network={{enabled=false}}}}',
-            "-c", f'default_permissions="{profile}"',
-            "-c", 'approval_policy="never"',
-        ]
-    elif session_id:
-        sandbox_arguments = ["-c", f'sandbox_mode="{sandbox}"']
-    else:
-        sandbox_arguments = ["--sandbox", sandbox]
-    if session_id:
-        command = [
-            codex_bin,
-            "exec",
-            "--skip-git-repo-check",
-            "-C",
-            str(project),
-            "resume",
-            *sandbox_arguments,
-            "--json",
-        ]
-    else:
-        command = [
-            codex_bin,
-            "exec",
-            "--skip-git-repo-check",
-            *sandbox_arguments,
-            "-C",
-            str(project),
-            "--json",
-        ]
-    if schema_path is not None:
-        command.extend(["--output-schema", str(schema_path)])
-    if output_path is not None:
-        command.extend(["--output-last-message", str(output_path)])
-    if model:
-        command.extend(["--model", model])
-    if reasoning_effort:
-        command.extend(
-            [
-                "-c",
-                f"model_reasoning_effort={json.dumps(reasoning_effort)}",
-            ]
-        )
-    command.extend(_codex_mcp_config_arguments(
-        mcp_server, turn_environment=mcp_turn_environment,
-    ))
-    if (
-        captured_decision is not None
-        and isinstance(captured_decision.get("sha256"), str)
-        and private_capture_supported()
-        and (sandbox != "danger-full-access" or write_directory is not None)
-    ):
-        # Keep reader, pagination, and error recovery in the same networkless shell.
-        command.extend(["-c", f'{NATIVE_CONTEXT_STDIO_CONFIG_KEY}="stdio"'])
-    if session_id:
-        command.append(session_id)
-    command.append("-")
-    return command
-
-
-def _run_codex_exec(
-    command: list[str],
-    *,
-    project: Path,
-    input_text: str | Callable[[], str],
-    timeout_seconds: float | None,
-    on_stdout: Callable[[str], None],
-    on_stderr: Callable[[str], None],
-    launch_guard: Callable[[], AbstractContextManager[None]],
-    check_running: Callable[[], None] | None,
-) -> dict[str, Any]:
-    try:
-        observation = run_host_process(
-            command, project=project, input_text=input_text, timeout_seconds=timeout_seconds,
-            drain_timeout_seconds=OUTPUT_DRAIN_TIMEOUT_SECONDS, on_stdout=on_stdout, on_stderr=on_stderr,
-            launch_guard=launch_guard, check_running=check_running,
-            interrupt_before_terminate=check_running is not None,
-        )
-    except HostProcessInterruptionUnconfirmed as exc:
-        raise BuiltInHostError("codex_cli_stop_unconfirmed") from exc
-    if check_running is not None:
-        check_running()
-    return observation
 
 
 _OAR_CODEX_BINARY_CACHE: dict[tuple[str, int, int, int, bytes], bool] = {}
@@ -1092,7 +657,6 @@ def build_oar_codex_session_params(
     write_directory: Path | None,
     executable_path: str | None,
     runtime_id: str = "codex",
-    captured_decision: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Construct ``oar.open_session`` params enforcing LoopX's Codex Turn sandbox."""
     permission_mode = (
@@ -1118,13 +682,9 @@ def build_oar_codex_session_params(
         params["writeDirectory"] = str(write_directory)
     if executable_path:
         params["executablePath"] = executable_path
-    if (
-        runtime_id == "codex"
-        and captured_decision is not None
-        and isinstance(captured_decision.get("sha256"), str)
-        and private_capture_supported()
-        and (sandbox != "danger-full-access" or write_directory is not None)
-    ):
+    # Even an inline Turn without a captured reader needs the local kernel
+    # transport. Restricted shells cannot reach the loopback daemon.
+    if runtime_id == "codex" and private_capture_supported() and permission_mode != "unrestricted_explicit":
         params["launchArgs"] = ["-c", f'{NATIVE_CONTEXT_STDIO_CONFIG_KEY}="stdio"']
     if mcp_server is not None:
         command = list(mcp_server["command"])
@@ -1226,7 +786,7 @@ def _run_codex_via_oar(
     from ..quota.turn_envelope import original_host_context_reader
 
     mcp_env = collaboration_mcp_turn_environment(
-        mcp_server, turn_key=request["turn_key"], lineage=lineage, project=project,
+        mcp_server, turn_key=request["turn_key"] if mcp_server else "", lineage=lineage, project=project,
     )
     if "LOOPX_TURN_KEY" in mcp_env:
         # @botiverse/oar's sessionCredentialRedactor treats any *_KEY MCP env
@@ -1247,7 +807,6 @@ def _run_codex_via_oar(
         write_directory=write_directory,
         executable_path=resolved if runtime_id == "codex" else None,
         runtime_id=runtime_id,
-        captured_decision=capture,
     )
     if scripted_turns is not None:
         open_params["scriptedTurns"] = scripted_turns
@@ -1422,7 +981,7 @@ def _run_codex_via_oar(
         raise BuiltInHostError("codex_cli_final_result_missing", native_session_id=stored_id) from exc
     if not isinstance(result, dict):
         raise BuiltInHostError("codex_cli_final_result_not_object", native_session_id=stored_id)
-    return finish_result(normalize_codex_result(request, result, native_session_id=stored_id), native_id)
+    return finish_result(result, native_id)
 
 
 def _parse_codex_turn_result_payload(raw_text: str) -> Any:
@@ -1477,13 +1036,150 @@ def _codex_cli_planned_session_id(
     return str(binding.get("session_id")) if binding else None
 
 
+@dataclass(frozen=True)
+class CodexAgentChoice:
+    """Ephemeral handoff between two phases of the same agent invocation."""
+
+    todo_id: str
+    session_id: str
+    previous_binding: Mapping[str, Any] | None
+    profile_digest: str
+
+    def retain_initial_session(
+        self, runtime_root: Path, *, lineage: Mapping[str, str],
+        admission: FirstPartyHostGoalAdmission, goal_ref: Mapping[str, Any] | None,
+    ) -> CodexAgentChoice:
+        """A revalidated choice can be the agent's first resumable conversation."""
+        written = admission.accept_result(lambda: _store_codex_cli_session(
+            runtime_root, lineage=lineage, session_scope="agent", session_id=self.session_id,
+            session_profile_digest=self.profile_digest, goal_ref=goal_ref,
+            require_absent=True, expected_document=None,
+        ))
+        return CodexAgentChoice(self.todo_id, self.session_id, written, self.profile_digest)
+
+
+@dataclass
+class _CodexLaunch:
+    executable: str
+    document: dict[str, Any] | None
+    binding: dict[str, Any] | None
+    sandbox: str
+    profile_digest: str | None = None
+    verify_opened: Callable[[], None] | None = None
+
+
+def _prepare_codex_launch(
+    runtime_root: Path, *, lineage: Mapping[str, str], session_scope: str, fresh: bool,
+    goal_admission: FirstPartyHostGoalAdmission | None, registry_path: Path | None,
+    project: Path, codex_bin: str, session_sandbox: str | None, model: str | None, reasoning_effort: str | None,
+    mcp_server: Mapping[str, Any] | None, verify_binary: bool, allow_native_start_trust: bool,
+) -> _CodexLaunch:
+    """Qualify the delivery profile before either selection or work can touch a thread."""
+    resolved = shutil.which(codex_bin) if os.path.sep not in codex_bin else codex_bin
+    if verify_binary and (not resolved or not Path(resolved).exists()):
+        raise ValueError("Codex CLI executable is unavailable")
+    document, binding = _select_codex_cli_session_snapshot(
+        runtime_root, lineage=lineage, session_scope=session_scope, goal_admission=goal_admission, fresh=fresh,
+    )
+    if binding and binding.get("operation_transport"):
+        raise ValueError(
+            "operation-equipped session requires its original managed transport; select a fresh iteration explicitly to change it"
+        )
+    launch = _CodexLaunch(str(resolved or codex_bin), document, binding, session_sandbox or DEFAULT_CODEX_TURN_SANDBOX)
+    if session_scope != "agent":
+        return launch
+    home = Path(os.environ.get("CODEX_HOME") or "~/.codex").expanduser().resolve()
+    config = read_codex_user_config(home)
+
+    def digest(sandbox: str) -> str:
+        return codex_session_profile_digest(
+            project=project, codex_bin=launch.executable, home=home, model=model,
+            reasoning_effort=reasoning_effort, sandbox=sandbox, mcp_server=mcp_server, config_bytes=config,
+        )
+
+    # A new product default cannot widen an existing read-only binding.
+    # Changing that profile explicitly still needs current scoped approval.
+    read_only = binding and binding.get("session_profile_digest") == digest("read-only")
+    if session_sandbox is None and read_only:
+        launch.sandbox = "read-only"
+    launch.profile_digest = digest(launch.sandbox)
+    if binding and not (read_only and session_sandbox == "workspace-write"
+                        and approved_codex_workspace_write_resume(registry_path, lineage=lineage, project=project)):
+        require_codex_session_profile(binding, launch.profile_digest)
+
+    def verify_opened_profile() -> None:
+        nonlocal config
+        opened = read_codex_user_config(home)
+        if opened == config:
+            return
+        # Only a new writable thread can persist project trust during startup.
+        if (binding or not allow_native_start_trust or launch.sandbox not in {"workspace-write", "danger-full-access"}
+                or not codex_native_start_added_project_trust(project, before=config, after=opened)):
+            raise BuiltInHostError("codex_cli_profile_changed_at_open")
+        config = opened
+        launch.profile_digest = digest(launch.sandbox)
+
+    launch.verify_opened = verify_opened_profile
+    return launch
+
+
+def choose_codex_cli_todo(
+    *, project: Path, runtime_root: Path, lineage: Mapping[str, str], admission: FirstPartyHostGoalAdmission,
+    codex_bin: str, sandbox: str | None, model: str | None, reasoning_effort: str | None, fresh: bool,
+    input_text: str, timeout_seconds: float | None, admit_start: Callable[[], None],
+    on_dispatch: Callable[[], None], on_usage: Callable[[Mapping[str, Any]], None],
+) -> CodexAgentChoice:
+    """Ask the current agent for a Todo ID without minting a work request or persisting a binding."""
+    from ..todos.contract import normalize_todo_id
+
+    deadline = OarTurnDeadline(timeout_seconds)
+    if sandbox is not None and sandbox not in CODEX_CLI_SANDBOXES:
+        raise ValueError(f"Codex CLI sandbox must be one of {CODEX_CLI_SANDBOXES}")
+    if reasoning_effort is not None:
+        reasoning_effort = require_supported_reasoning_effort(reasoning_effort)
+    launch = _prepare_codex_launch(
+        runtime_root, lineage=lineage, session_scope="agent", fresh=fresh, goal_admission=admission,
+        registry_path=admission.registry_path, project=project, codex_bin=codex_bin, session_sandbox=sandbox,
+        model=model, reasoning_effort=reasoning_effort, mcp_server=None, verify_binary=True, allow_native_start_trust=True,
+    )
+    assert launch.profile_digest is not None
+
+    def opened() -> None:
+        assert launch.verify_opened is not None
+        launch.verify_opened()
+        on_dispatch()
+
+    def receive(answer: dict[str, Any], session_id: str | None) -> dict[str, Any]:
+        todo_id = answer.get("todo_id")
+        if (not session_id or set(answer) != {"todo_id"} or not isinstance(todo_id, str)
+                or not todo_id or normalize_todo_id(todo_id) != todo_id):
+            raise ValueError("Expected one typed Todo choice from the agent")
+        return {"todo_id": todo_id, "session_id": session_id}
+
+    ensure_oar_execution_engine()
+    admit_start()
+    answer = _run_codex_via_oar(
+        {}, project=project, resolved=launch.executable, sandbox=launch.sandbox, model=model,
+        reasoning_effort=reasoning_effort, session_id=(launch.binding or {}).get("session_id"),
+        session_scope="agent", mcp_server=None, write_directory=None, write_context={}, lineage=lineage,
+        result_schema={"type": "object", "properties": {"todo_id": {"type": "string"}},
+                       "required": ["todo_id"], "additionalProperties": False},
+        deadline=deadline, launch_guard=lambda: admission.launch_lifetime(operation="codex_cli_host_launch"),
+        check_running=lambda: admission.require_running(operation="codex_cli_host_continue"),
+        store_session=lambda _: None, discard_session=lambda: None, finish_result=receive,
+        oar_client=default_oar_client(), goal_admission=admission, input_text=input_text,
+        on_usage_observed=on_usage, verify_oar_binary=True, verify_opened_profile=opened,
+    )
+    return CodexAgentChoice(answer["todo_id"], answer["session_id"], launch.document, launch.profile_digest)
+
+
 def run_codex_cli_host(
     request: Mapping[str, Any],
     *,
     runtime_root: Path,
     project: Path,
     codex_bin: str = "codex",
-    sandbox: str = "read-only",
+    sandbox: str | None = None,
     model: str | None = None,
     reasoning_effort: str | None = None,
     mcp_server: Mapping[str, Any] | None = None,
@@ -1498,18 +1194,15 @@ def run_codex_cli_host(
     on_usage_observed: Callable[[Mapping[str, Any]], None] | None = None,
     finalize_request: HostRequestFinalizer | None = None,
     epoch_binding_backup: Mapping[str, Any] | None = None,
+    agent_choice: CodexAgentChoice | None = None,
 ) -> dict[str, Any]:
     deadline = OarTurnDeadline(timeout_seconds)
     assert_turn_host_request_version(request)
-    if sandbox not in CODEX_CLI_SANDBOXES:
+    if sandbox is not None and sandbox not in CODEX_CLI_SANDBOXES:
         raise ValueError(f"Codex CLI sandbox must be one of {CODEX_CLI_SANDBOXES}")
     if reasoning_effort is not None:
         reasoning_effort = require_supported_reasoning_effort(reasoning_effort)
     mcp_server = normalize_codex_stdio_mcp_server(mcp_server)
-    resolved = shutil.which(codex_bin) if os.path.sep not in codex_bin else codex_bin
-    if oar_client is None and (not resolved or not Path(resolved).exists()):
-        raise ValueError("Codex CLI executable is unavailable")
-    resolved = str(resolved or codex_bin)
     write_directory, session_sandbox, write_context = _codex_write_launch_options(
         project, runtime_root, write_directory, sandbox,
     )
@@ -1531,54 +1224,26 @@ def run_codex_cli_host(
         raise ValueError("iteration context policy must be fresh or resume")
     fresh_iteration = context_policy.get("mode") == "fresh"
     session_scope = str(context_policy.get("binding_scope") or "todo")
-    selected_document, binding = _select_codex_cli_session_snapshot(
-        runtime_root, lineage=lineage, session_scope=session_scope,
-        goal_admission=goal_admission, fresh=fresh_iteration,
+    launch = _prepare_codex_launch(
+        runtime_root, lineage=lineage, session_scope=session_scope, fresh=fresh_iteration,
+        goal_admission=goal_admission, registry_path=registry_path, project=project, codex_bin=codex_bin,
+        session_sandbox=session_sandbox, model=model, reasoning_effort=reasoning_effort,
+        mcp_server=mcp_server, verify_binary=oar_client is None, allow_native_start_trust=agent_choice is None,
     )
+    selected_document, binding = launch.document, launch.binding
     if epoch_binding_backup is not None and selected_document != epoch_binding_backup.get("document"):
         raise ValueError("native session binding changed before the EpochReset candidate launched")
-    profile_home = Path(os.environ.get("CODEX_HOME") or "~/.codex").expanduser().resolve()
-    profile_config = read_codex_user_config(profile_home) if session_scope == "agent" else None
-
-    def digest_profile(config: bytes, sandbox: str) -> str:
-        return codex_session_profile_digest(
-            project=project, codex_bin=resolved, home=profile_home, model=model,
-            reasoning_effort=reasoning_effort, sandbox=sandbox, mcp_server=mcp_server, config_bytes=config,
-        )
-
-    profile_digest = digest_profile(profile_config, session_sandbox) if profile_config is not None else None
-    if binding and profile_config is not None and profile_digest:
-        approved_write_resume = (
-            session_sandbox == "workspace-write"
-            and binding.get("session_profile_digest") == digest_profile(profile_config, "read-only")
-            and approved_codex_workspace_write_resume(
-                registry_path, lineage=lineage, project=project,
-            )
-        )
-        if not approved_write_resume:
-            require_codex_session_profile(binding, profile_digest)
     session_id = _codex_cli_planned_session_id(planned_action, binding)
+    if agent_choice is not None and _mapping(request.get("epoch_prefetch")).get("operator") != "EpochReset":
+        if (session_scope != "agent" or agent_choice.previous_binding != selected_document
+                or agent_choice.profile_digest != launch.profile_digest or not agent_choice.session_id
+                or agent_choice.todo_id != lineage["todo_id"]
+                or (session_id and session_id != agent_choice.session_id)):
+            raise ValueError("The agent choice no longer matches the native session or selected Todo")
+        session_id = agent_choice.session_id
     request = bind_recovery_native_session(request, session_id)
-    if binding and binding.get("operation_transport"):
-        raise ValueError(
-            "operation-equipped session requires its original managed transport; select a fresh iteration explicitly to change it"
-        )
     goal_ref = request.get("goal_ref")
     exact_goal_ref = dict(goal_ref) if isinstance(goal_ref, Mapping) else None
-
-    def verify_opened_profile() -> None:
-        nonlocal profile_config, profile_digest
-        assert profile_config is not None
-        opened_config = read_codex_user_config(profile_home)
-        if opened_config == profile_config:
-            return
-        # thread/start may persist trust before it loads a fresh writable
-        # thread's config. Bind what that thread used before sending its prompt.
-        if (session_id is not None or session_sandbox not in {"workspace-write", "danger-full-access"}
-                or not codex_native_start_added_project_trust(project, before=profile_config, after=opened_config)):
-            raise BuiltInHostError("codex_cli_profile_changed_at_open")
-        profile_config = opened_config
-        profile_digest = digest_profile(opened_config, session_sandbox)
 
     # Publish a fresh EpochReset session only after the Turn's validation and settlement.
     # When prefetch is staged, the actual operator is decided by the guarded pre-dispatch read.
@@ -1593,14 +1258,15 @@ def run_codex_cli_host(
         defer_binding = fresh_iteration and _mapping(finalized.get("epoch_prefetch")).get("operator") == "EpochReset"
         return finalized
 
-    def finish_result(normalized: dict[str, Any], native_id: str | None) -> dict[str, Any]:
+    def finish_result(result: dict[str, Any], native_id: str | None) -> dict[str, Any]:
+        normalized = normalize_codex_result(request, result, native_session_id=None if defer_binding else native_id)
         if defer_binding and native_id:
             return HostResultWithSessionCandidate(normalized, {
                 "lineage": lineage,
                 "session_scope": session_scope,
                 "session_id": native_id,
                 "goal_ref": exact_goal_ref,
-                "session_profile_digest": profile_digest,
+                "session_profile_digest": launch.profile_digest,
                 "previous_binding": selected_document,
             })
         return normalized
@@ -1618,7 +1284,7 @@ def run_codex_cli_host(
                 session_id=observed_session_id,
                 session_scope=session_scope,
                 expected_document=selected_document,
-                session_profile_digest=profile_digest,
+                session_profile_digest=launch.profile_digest,
                 goal_ref=exact_goal_ref,
             )
 
@@ -1676,8 +1342,8 @@ def run_codex_cli_host(
     return _run_codex_via_oar(
         request,
         project=project,
-        resolved=resolved,
-        sandbox=sandbox,
+        resolved=launch.executable,
+        sandbox=launch.sandbox if write_directory is None else "workspace-write",
         model=model,
         reasoning_effort=reasoning_effort,
         session_id=session_id,
@@ -1703,7 +1369,5 @@ def run_codex_cli_host(
         finalize_request=finalize_for_dispatch if finalize_request is not None else None,
         input_text=initial_prompt if finalize_request is None else None,
         verify_oar_binary=oar_client is None,
-        verify_opened_profile=(
-            verify_opened_profile if profile_config is not None and oar_runtime_id == "codex" else None
-        ),
+        verify_opened_profile=launch.verify_opened if oar_runtime_id == "codex" else None,
     )

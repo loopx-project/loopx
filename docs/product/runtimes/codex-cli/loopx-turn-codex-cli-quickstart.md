@@ -35,17 +35,26 @@ loopx turn run-once \
   --agent-id <agent-id> \
   --host codex-cli \
   --project "$PWD" \
-  --codex-sandbox workspace-write \
   --codex-model <qualified-model> \
   --validation-command-json '["./verify-postcondition"]' \
   --execute
 ```
 
-For an eligible task that requires preparation, this command now performs the
-ordinary managed claim automatically, rechecks the same task, then starts Codex.
-Previously the caller had to claim it separately. Invalid validator arguments
-and scheduled waits do not claim the task or write its Turn receipt. A rejected
-claim may have committed before its acknowledgement was lost: inspect the task
+When Quota leaves the choice open, Codex can inspect the queue and select
+any eligible Todo. LoopX checks it against current state before claiming
+and continuing work in the same agent session. Pass `--todo-id` to choose
+up front. A dry run can return `action_selection_required`. Keep its Turn
+identity when supplying your choice. Invalid validator arguments and
+scheduled waits do not claim work or write a delivery receipt.
+
+New ordinary Codex Turns default to `workspace-write` for selection and
+delivery. Selection only asks for an ID. Existing read-only agent bindings
+retain their restriction when you omit `--codex-sandbox`. Set it explicitly
+to `read-only` for inspection or `workspace-write` for project edits. Only
+use `danger-full-access` inside independent isolation. Operation tools
+default to read-only.
+
+A rejected claim may have committed before its acknowledgement was lost. Inspect the task
 lease and retry the original Turn identity before starting new work. Confirmed
 results recover through their recorded `--resume-turn-key`. A settled Turn
 refuses a fresh claim even if its task lease was later released; use

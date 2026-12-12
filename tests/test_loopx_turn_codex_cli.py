@@ -325,7 +325,13 @@ threading.Thread(target=_control_reader, daemon=True).start()
 if os.environ.get("FAKE_CODEX_PROMPT_CAPTURE"):
     pathlib.Path(os.environ["FAKE_CODEX_PROMPT_CAPTURE"]).write_text(prompt, encoding="utf-8")
 _log_invocation(open_method, open_params, effort)
-turn_key = re.search(r'"turn_key":"([^"]+)"', prompt).group(1)
+selecting = (params.get("outputSchema") or {}).get("required") == ["todo_id"]
+if selecting:
+    scope = json.loads(prompt.splitlines()[-1])
+    pathlib.Path(os.environ["FAKE_CODEX_SELECTION_LOG"]).write_text(json.dumps({
+        "scope": scope, "method": open_method, "thread": thread_id, "sandbox": _sandbox_readback(cwd_val)["type"],
+    }))
+turn_key = "selection" if selecting else re.search(r'"turn_key":"([^"]+)"', prompt).group(1)
 for event in json.loads(os.environ.get("FAKE_CODEX_TURN_EVENTS", "[]")):
     if isinstance(event, dict) and event.get("type") == "turn.completed" and isinstance(event.get("usage"), dict):
         u = event["usage"]
@@ -397,6 +403,9 @@ result = {
     "validation_evidence": ["check:fixture-validation"]
 }
 result.update(json.loads(os.environ.get("FAKE_CODEX_RESULT_FIELDS", "{}")))
+if selecting:
+    result = json.loads(os.environ["FAKE_CODEX_SELECTION"])
+
 _send({
     "method": "item/completed",
     "params": {
@@ -823,12 +832,16 @@ def test_approved_agent_write_resume_preserves_native_session(tmp_path, monkeypa
                    registry_path=registry)
     run_codex_cli_host(request, sandbox="read-only", **options)
     request["session"]["action"] = "resume"
+    # Omitting a policy on a later wake preserves an existing restriction,
+    # even when the registry would allow an explicit workspace upgrade.
+    run_codex_cli_host(request, **options)
     run_codex_cli_host(request, sandbox="workspace-write", **options)
     run_codex_cli_host(request, sandbox="workspace-write", **options)
     calls = [json.loads(line) for line in log.read_text().splitlines()]
-    assert len(calls) == 3
+    assert len(calls) == 4
     assert all("resume" in call and "session-fixture-0001" in call for call in calls[1:])
-    assert all('sandbox_mode="workspace-write"' in call for call in calls[1:])
+    assert all('sandbox_mode="read-only"' in call for call in calls[:2])
+    assert all('sandbox_mode="workspace-write"' in call for call in calls[2:])
     assert len(_session_files(tmp_path / "runtime")) == 1
 
 
@@ -2142,7 +2155,6 @@ def test_codex_cli_reaps_descendants_after_result_or_timeout(
     marker = tmp_path / "child-work"
     monkeypatch.setenv("FAKE_CODEX_LOG", str(log_path))
     monkeypatch.setenv("FAKE_CODEX_CHILD_MARKER", str(marker))
-    monkeypatch.setattr("loopx.control_plane.turn_driver.codex_cli.OUTPUT_DRAIN_TIMEOUT_SECONDS", .05)
     if timeout:
         monkeypatch.setenv("FAKE_CODEX_SLEEP", "30")
     try:
