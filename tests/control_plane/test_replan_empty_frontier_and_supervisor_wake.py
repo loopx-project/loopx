@@ -403,3 +403,103 @@ def test_supervisor_peer_alerts_truncate_stale_turn_journal_after_newer_recovery
     assert rewoken["alerts"] == [
         {"agent_id": PEER_ID, "reason_code": "peer_writeback_rejected", "consecutive_failures": 1}
     ]
+
+
+def test_supervisor_peer_alert_wake_projects_intervention_primary_action_and_preserves_peer_ownership(
+    tmp_path: Path,
+) -> None:
+    """When woken solely by a failed peer, interaction_contract primary_action must name the peer alert, not the peer's claimed P0."""
+    import io
+    from contextlib import redirect_stdout
+    from loopx.cli import main as cli_main
+
+    proj = tmp_path / "proj"
+    proj.mkdir(parents=True)
+    reg = tmp_path / "registry.json"
+    rt = tmp_path / "runtime"
+    rt.mkdir(parents=True)
+    base = ["--format", "json", "--registry", str(reg), "--runtime-root", str(rt)]
+
+    def run_cli(*args: str):
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = cli_main([*base, *args])
+        return rc, json.loads(buf.getvalue())
+
+    assert run_cli("connect", "--goal-id", GOAL_ID, "--project", str(proj), "--objective", "Test")[0] == 0
+    for aid in ("codex-supervisor-a", "codex-fixture", "codex-quiet"):
+        assert run_cli("register-agent", "--goal-id", GOAL_ID, "--agent-id", aid, "--execute")[0] == 0
+    # Configure supervisor relationship in registry.
+    reg_doc = json.loads(reg.read_text(encoding="utf-8"))
+    reg_doc["goals"][0]["coordination"]["supervisor"] = {
+        "agent_id": "codex-supervisor-a",
+        "supervised_agents": ["codex-fixture", "codex-quiet"],
+    }
+    reg.write_text(json.dumps(reg_doc, indent=2), encoding="utf-8")
+
+    # Supervisor holds only a future-due 2099 monitor; peer holds a claimed P0 advancement Todo.
+    rc, mon = run_cli(
+        "todo", "add", "--goal-id", GOAL_ID, "--role", "agent", "--priority", "P2",
+        "--task-class", "continuous_monitor", "--action-kind", "monitor",
+        "--target-key", "watch-quiet-fleet", "--watch-only",
+        "--claimed-by", "codex-supervisor-a",
+        "--next-due-at", "2099-01-01T00:00:00Z", "--cadence", "30m",
+        "--text", "Watch quiet fleet", "--execute",
+    )
+    assert rc == 0, mon
+    rc, peer_p0 = run_cli(
+        "todo", "add", "--goal-id", GOAL_ID, "--role", "agent", "--priority", "P0",
+        "--task-class", "advancement_task", "--claimed-by", "codex-fixture",
+        "--text", "Advance one public fixture.", "--execute",
+    )
+    assert rc == 0, peer_p0
+
+    # Record a real writeback_failed Turn journal for codex-fixture.
+    turns_dir = rt / "goals" / GOAL_ID / "turns"
+    turns_dir.mkdir(parents=True, exist_ok=True)
+    (turns_dir / "peer-fail.json").write_text(
+        json.dumps({
+            "turn_key": "sha256:" + "a" * 64,
+            "status": "failed",
+            "result_kind": "writeback_failed",
+            "receipt": {"lineage": {"goal_id": GOAL_ID, "agent_id": "codex-fixture", "todo_id": peer_p0["todo_id"]}},
+        }),
+        encoding="utf-8",
+    )
+
+    rc, wake = run_cli(
+        "quota", "should-run", "--goal-id", GOAL_ID, "--agent-id", "codex-supervisor-a",
+        "--context-delivery", "off",
+    )
+    assert rc == 0, wake
+    assert wake["decision"] == "run" and wake["effective_action"] == "normal_run"
+    lane = wake["work_lane_contract"]
+    assert lane["must_attempt_work"] is True
+    assert "supervised_peer_health_alert" in (lane.get("reason_codes") or [])
+    assert not lane.get("selected_todo_id")
+
+    primary_action = (wake.get("interaction_contract") or {}).get("agent_channel", {}).get("primary_action") or ""
+    assert "supervised peer health alert" in primary_action
+    assert "codex-fixture" in primary_action
+    assert "Advance one public fixture" not in primary_action
+
+    # Peer ownership remains unchanged.
+    rc, listed = run_cli("todo", "list", "--goal-id", GOAL_ID, "--todo-id", peer_p0["todo_id"])
+    item = listed.get("todo") or (listed.get("items") or listed.get("todos") or [None])[0]
+    assert rc == 0 and isinstance(item, dict) and item["claimed_by"] == "codex-fixture", listed
+
+    # Adding the supervisor's own runnable Todo restores normal own-Todo priority.
+    rc, own_todo = run_cli(
+        "todo", "add", "--goal-id", GOAL_ID, "--role", "agent", "--priority", "P1",
+        "--task-class", "advancement_task", "--claimed-by", "codex-supervisor-a",
+        "--text", "Own supervisor engineering task.", "--execute",
+    )
+    assert rc == 0, own_todo
+    rc, own_wake = run_cli(
+        "quota", "should-run", "--goal-id", GOAL_ID, "--agent-id", "codex-supervisor-a",
+        "--context-delivery", "off",
+    )
+    assert rc == 0, own_wake
+    own_primary = (own_wake.get("interaction_contract") or {}).get("agent_channel", {}).get("primary_action") or ""
+    assert own_todo["todo_id"] in own_primary
+    assert "supervised peer health alert" not in own_primary
