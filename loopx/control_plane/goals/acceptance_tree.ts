@@ -556,6 +556,14 @@ function normalizeRatchet(rawValue: unknown): MetricRatchetState {
   };
 }
 
+function metricTurnIndex(value: unknown): number {
+  treeRequire(
+    typeof value === "number" && Number.isSafeInteger(value) && value >= 0,
+    "turn_index must be a non-negative integer",
+  );
+  return value;
+}
+
 function normalizeHistoryPoint(rawValue: unknown): MetricTrajectoryPoint {
   const raw = treeObject(rawValue, "MetricTrajectoryPoint");
   treeRequire(
@@ -2230,16 +2238,7 @@ export function evaluateAcceptanceTree(
     typeof input.candidate_ref === "string" && input.candidate_ref.trim()
       ? boundedText(input.candidate_ref, "candidate_ref", 160)
       : null;
-  const topTurnIndex =
-    input.turn_index === undefined || input.turn_index === null
-      ? null
-      : Number(input.turn_index);
-  if (topTurnIndex !== null) {
-    treeRequire(
-      Number.isSafeInteger(topTurnIndex) && topTurnIndex >= 0,
-      "turn_index must be a non-negative integer",
-    );
-  }
+  const topTurnIndex = input.turn_index == null ? null : metricTurnIndex(input.turn_index);
   const metricReadings = Array.isArray(input.metric_readings) ? input.metric_readings : [];
   const metricBatchCandidateRefs = new Set<string>();
   for (const rawReading of metricReadings) {
@@ -2435,14 +2434,9 @@ export function evaluateAcceptanceTree(
       mr.candidate_ref === undefined || mr.candidate_ref === null
         ? topCandidateRef!
         : boundedText(mr.candidate_ref, "candidate_ref", 160);
-    const turnIndex =
-      mr.turn_index === undefined || mr.turn_index === null
-        ? (topTurnIndex ?? metric.history.length)
-        : Number(mr.turn_index);
-    treeRequire(
-      Number.isSafeInteger(turnIndex) && turnIndex >= 0,
-      "turn_index must be a non-negative integer",
-    );
+    const turnIndex = mr.turn_index == null
+      ? (topTurnIndex ?? metric.history.length)
+      : metricTurnIndex(mr.turn_index);
     const variance =
       mr.relative_variance === undefined || mr.relative_variance === null
         ? null
