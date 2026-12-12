@@ -1,0 +1,170 @@
+from __future__ import annotations
+
+import http.client
+import json
+from pathlib import Path
+import threading
+
+import pytest
+
+import loopx.chat_server as chat_server
+from loopx.chat_store import ChatSessionStore
+from loopx.global_registry import sync_project_registry_to_global
+from loopx.history import load_registry
+from loopx.registry import registry_goals
+
+
+def _write_project_registry(repo: Path, goal_id: str, registered_agents: list[str] | None = None) -> Path:
+    reg_dir = repo / ".loopx"
+    state_dir = reg_dir / "goals" / goal_id
+    state_dir.mkdir(parents=True, exist_ok=True)
+    state_file = state_dir / "ACTIVE_GOAL_STATE.md"
+    state_file.write_text("# Active Goal State\n", encoding="utf-8")
+    goal: dict[str, object] = {
+        "id": goal_id,
+        "title": "Demo Goal",
+        "repo": str(repo),
+        "state_file": str(state_file),
+    }
+    if registered_agents is not None:
+        goal["coordination"] = {
+            "agent_model": "peer_v1",
+            "registered_agents": list(registered_agents),
+        }
+    reg_path = reg_dir / "registry.json"
+    reg_path.write_text(json.dumps({"schema_version": "loopx_registry_v1", "goals": [goal]}, indent=2), encoding="utf-8")
+    return reg_path
+
+
+def _start_server(registry_path: Path, runtime_root: Path):
+    from loopx.chat_runtime import ChatRuntimeController
+
+    store = ChatSessionStore(runtime_root)
+    controller = ChatRuntimeController(store=store, codex_bin="codex")
+    server = chat_server.ChatHTTPServer(("127.0.0.1", 0), chat_server.ChatRequestHandler)
+    server.verbose = False
+    server.registry_path = registry_path
+    server.runtime_root_override = runtime_root
+    server.chat_store = store
+    server.runtime_controller = controller
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    def post(body: dict[str, object], *, origin: str | None = None):
+        conn = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=5)
+        try:
+            headers = {
+                "Content-Type": "application/json",
+                "Origin": origin or f"http://127.0.0.1:{server.server_port}",
+            }
+            conn.request("POST", chat_server.CHAT_GOAL_AGENTS_PATH, body=json.dumps(body), headers=headers)
+            resp = conn.getresponse()
+            return resp.status, json.loads(resp.read())
+        finally:
+            conn.close()
+
+    def close():
+        server.shutdown()
+        thread.join(timeout=5)
+        server.server_close()
+        controller.close()
+
+    return post, close
+
+
+def test_register_goal_agent_single_project_registry_and_collision(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    runtime_root = tmp_path / "runtime"
+    reg_path = _write_project_registry(repo, "demo-goal", ["writer"])
+    post, close = _start_server(reg_path, runtime_root)
+    try:
+        status, payload = post({"goal_id": "demo-goal", "agent_id": "Bench-Pi"})
+        assert status == 201, payload
+        assert payload == {
+            "ok": True,
+            "schema_version": "loopx_chat_goal_agent_register_v1",
+            "goal_id": "demo-goal",
+            "agent_id": "bench-pi",
+            "registered_agents": ["writer", "bench-pi"],
+            "changed": True,
+            "written": True,
+        }
+        reloaded = load_registry(reg_path)
+        goal = registry_goals(reloaded)[0]
+        assert goal["coordination"]["registered_agents"] == ["writer", "bench-pi"]
+        assert goal["coordination"]["agent_model"] == "peer_v1"
+
+        # Duplicate with default require_new=True fails closed with 409.
+        dup_status, dup_payload = post({"goal_id": "demo-goal", "agent_id": "bench-pi"})
+        assert dup_status == 409, dup_payload
+        assert dup_payload["ok"] is False
+        assert dup_payload["error_kind"] == "agent_identity_already_registered"
+        assert dup_payload["registered_agents"] == ["writer", "bench-pi"]
+
+        # Duplicate with require_new=False is idempotent 200 without writing.
+        idem_status, idem_payload = post({"goal_id": "demo-goal", "agent_id": "bench-pi", "require_new": False})
+        assert idem_status == 200, idem_payload
+        assert idem_payload["ok"] is True
+        assert idem_payload["changed"] is False
+        assert idem_payload["written"] is False
+    finally:
+        close()
+
+
+def test_register_goal_agent_routes_global_registry_to_source_and_syncs(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    runtime_root = tmp_path / "runtime"
+    source_reg = _write_project_registry(repo, "shared-goal", ["owner-a"])
+    sync_result = sync_project_registry_to_global(
+        registry_path=source_reg,
+        runtime_root_override=str(runtime_root),
+        goal_id="shared-goal",
+        dry_run=False,
+    )
+    assert sync_result["ok"] is True
+    global_reg = runtime_root / "registry.global.json"
+    assert global_reg.exists()
+
+    post, close = _start_server(global_reg, runtime_root)
+    try:
+        status, payload = post({"goal_id": "shared-goal", "agent_id": "pi-worker"})
+        assert status == 201, payload
+        assert payload["agent_id"] == "pi-worker"
+        assert payload["registered_agents"] == ["owner-a", "pi-worker"]
+
+        source_goal = registry_goals(load_registry(source_reg))[0]
+        global_goal = registry_goals(load_registry(global_reg))[0]
+        assert source_goal["coordination"]["registered_agents"] == ["owner-a", "pi-worker"]
+        assert global_goal["coordination"]["registered_agents"] == ["owner-a", "pi-worker"]
+    finally:
+        close()
+
+
+@pytest.mark.parametrize(
+    ("body", "expected_status"),
+    [
+        ({"goal_id": "demo-goal", "agent_id": "../escape"}, 400),
+        ({"goal_id": "demo-goal", "agent_id": "123-starts-digit"}, 400),
+        ({"goal_id": "demo-goal", "agent_id": "a,b"}, 400),
+        ({"goal_id": "demo-goal", "agent_id": "   "}, 400),
+        ({"goal_id": "demo-goal", "agent_id": "valid-agent", "extra": 1}, 400),
+        ({"goal_id": "missing-goal", "agent_id": "valid-agent"}, 400),
+    ],
+)
+def test_register_goal_agent_validation_and_origin_guards(
+    tmp_path: Path, body: dict[str, object], expected_status: int
+) -> None:
+    repo = tmp_path / "repo"
+    runtime_root = tmp_path / "runtime"
+    reg_path = _write_project_registry(repo, "demo-goal", [])
+    post, close = _start_server(reg_path, runtime_root)
+    try:
+        status, payload = post(body)
+        assert status == expected_status, payload
+        assert payload["ok"] is False
+
+        # Non-loopback origin must be rejected with 403.
+        bad_origin_status, _ = post({"goal_id": "demo-goal", "agent_id": "valid-agent"}, origin="https://evil.example")
+        assert bad_origin_status == 403
+    finally:
+        close()

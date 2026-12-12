@@ -395,11 +395,16 @@ export function GoalDetails({ token, goalId, machineAvailable = true, surfaceApi
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [directReader, goalId, token, registeredAgentsKey, refreshKey, localRefresh, probeRefresh]);
 
-  // An empty External runs still carries a real action when Core can start a managed turn for this Goal.
+  // An empty External runs (or a Goal with no registered agents yet) still carries a real action
+  // when Core can register a named agent and start a managed turn for this Goal.
   const [managedLaunchAvailable, setManagedLaunchAvailable] = useState(false);
   const goalStopped = goal?.activationState === 'stopped';
+  const hasRegisteredAgents = Boolean(registeredAgentsKey);
+  const canProbeManagedLaunch = Boolean(
+    directReader && !goalStopped && (!hasRegisteredAgents || externalSessionsProbe === 'empty'),
+  );
   useEffect(() => {
-    if (!directReader || externalSessionsProbe !== 'empty' || !registeredAgentsKey || goalStopped) {
+    if (!canProbeManagedLaunch) {
       setManagedLaunchAvailable(false);
       return;
     }
@@ -408,7 +413,7 @@ export function GoalDetails({ token, goalId, machineAvailable = true, surfaceApi
       .then(list => { if (!controller.signal.aborted) setManagedLaunchAvailable(list.some(item => item.available)); })
       .catch(() => { if (!controller.signal.aborted) setManagedLaunchAvailable(false); });
     return () => controller.abort();
-  }, [directReader, externalSessionsProbe, registeredAgentsKey, goalStopped, token]);
+  }, [canProbeManagedLaunch, token]);
 
   const handleMutated = () => {
     setLocalRefresh(v => v + 1);
@@ -459,7 +464,7 @@ export function GoalDetails({ token, goalId, machineAvailable = true, surfaceApi
       <GoalTasks token={token} goalId={goalId} refreshKey={refreshKey + localRefresh} readOnly={!bound} allowMonitorRunNow={Boolean(token) && goal?.activationState !== 'stopped'} onOpenReport={todoId => { setSelectedReportId(todoId); setReportsFocused(true); selectDirectSection('reports'); setReportOpenNonce(n => n + 1); onSelectReport?.(todoId); }} onChanged={handleMutated} />
     ) },
     { id: 'conversations', label: t('loopx.original.title'), open: section === 'conversations', body: (
-      <OriginalConversations directReader={directReader} binding={bound?.loopx} key={goalId} token={token} goalId={goalId} agents={goal?.registeredAgents} hostTurns={goal?.hostTurns} />
+      <OriginalConversations directReader={directReader} binding={bound?.loopx} key={goalId} token={token} goalId={goalId} agents={goal?.registeredAgents} hostTurns={goal?.hostTurns} goalStopped={goalStopped} onAgentsChanged={handleMutated} />
     ) },
     { id: 'files', label: t('loopx.tabFiles'), open: section === 'files', body: (
       <GoalFiles token={token} goalId={goalId} threads={threads} onBrowse={onBrowseFiles} onOpenConversations={bound ? onOpenConversation : undefined} />
@@ -604,6 +609,8 @@ export function GoalDetails({ token, goalId, machineAvailable = true, surfaceApi
             goalId={goalId}
             agents={goal?.registeredAgents}
             hostTurns={goal?.hostTurns}
+            goalStopped={goalStopped}
+            onAgentsChanged={handleMutated}
           />
         </div>
       )}
