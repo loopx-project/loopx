@@ -29,6 +29,8 @@ test('The dialog scrolls its body only, and the narrow hero reserves the entire 
     assert.ok(dialog.includes(declaration), declaration);
   }
   const body = rule('.goal-home-dialog-body');
+  assert.match(dialog, /background: var\(--surface\)/);
+  assert.doesNotMatch(body, /margin-inline:\s*-/, 'keep the scroll region inside the dialog');
   assert.match(body, /min-height: 0/);
   assert.match(body, /overflow-y: auto/);
   assert.match(rule('.goal-home-dialog-footer'), /flex-shrink: 0/);
