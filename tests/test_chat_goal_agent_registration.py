@@ -168,3 +168,73 @@ def test_register_goal_agent_validation_and_origin_guards(
         assert bad_origin_status == 403
     finally:
         close()
+
+
+@pytest.mark.parametrize("route", ["project", "project_with_projection", "global"])
+def test_registration_uses_bound_runtime_when_defaults_conflict(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, route: str,
+) -> None:
+    from loopx import paths
+
+    monkeypatch.setattr(paths, "DEFAULT_RUNTIME_ROOT", tmp_path / "current")
+    monkeypatch.setattr(paths, "LEGACY_RUNTIME_ROOT", tmp_path / "legacy")
+    defaults = [paths.global_registry_path(root) for root in (
+        paths.DEFAULT_RUNTIME_ROOT, paths.LEGACY_RUNTIME_ROOT,
+    )]
+    for path in defaults:
+        path.parent.mkdir()
+        path.write_text('{"goals":[]}', encoding="utf-8")
+    assert paths.default_runtime_route()["status"] == "conflict"
+
+    source = _write_project_registry(tmp_path / "repo", "demo", [])
+    runtime = tmp_path / "bound"
+    projection = paths.global_registry_path(runtime)
+    if route != "project":
+        assert sync_project_registry_to_global(
+            registry_path=source, runtime_root_override=str(runtime), goal_id="demo",
+        )["ok"]
+    post, close = _start_server(projection if route == "global" else source, runtime)
+    try:
+        status, payload = post({"goal_id": "demo", "agent_id": "editor"})
+        assert status == 201, payload
+        assert payload["registered_agents"] == ["editor"]
+    finally:
+        close()
+
+    for path in ([source] if route == "project" else [source, projection]):
+        goal = registry_goals(load_registry(path))[0]
+        assert goal["coordination"]["registered_agents"] == ["editor"]
+    assert projection.exists() == (route != "project")
+    assert all(path.read_text(encoding="utf-8") == '{"goals":[]}' for path in defaults)
+    with pytest.raises(ValueError):
+        paths.select_default_runtime_root()
+
+
+@pytest.mark.parametrize("damage", ["missing", "unreadable", "other_goal"])
+def test_agent_registration_never_writes_an_unowned_projection(
+    tmp_path: Path, damage: str,
+) -> None:
+    runtime = tmp_path / "bound"
+    source = _write_project_registry(tmp_path / "project", "demo", ["writer"])
+    assert sync_project_registry_to_global(
+        registry_path=source, runtime_root_override=str(runtime), goal_id="demo",
+    )["ok"]
+    projection = runtime / "registry.global.json"
+    if damage == "missing":
+        contents = json.loads(projection.read_text(encoding="utf-8"))
+        del contents["goals"][0]["source_registry"]
+        projection.write_text(json.dumps(contents), encoding="utf-8")
+    elif damage == "other_goal":
+        contents = json.loads(source.read_text(encoding="utf-8"))
+        contents["goals"][0]["id"] = "other"
+        source.write_text(json.dumps(contents), encoding="utf-8")
+    else:
+        source.write_text("{", encoding="utf-8")
+    before = (source.read_bytes(), projection.read_bytes())
+    post, close = _start_server(projection, runtime)
+    try:
+        status, payload = post({"goal_id": "demo", "agent_id": "editor"})
+        assert status == 400 and payload.get("ok") is not True
+    finally:
+        close()
+    assert (source.read_bytes(), projection.read_bytes()) == before

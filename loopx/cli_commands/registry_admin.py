@@ -12,10 +12,10 @@ from ..capabilities.multi_subagent import (
 )
 from ..configure_goal import configure_goal, render_configure_goal_markdown
 from ..control_plane.goals.configure_goal_service import (
-    _resolve_authoritative_source_registry,
     configure_goal_with_global_sync,
 )
 from ..control_plane.projects.registry_codec import project_registry_transaction
+from ..control_plane.runtime.runtime_projection_route import resolve_goal_source_runtime_route
 from ..file_lock import lock_timeout_error_fields
 from ..global_registry import sync_project_registry_to_global
 from ..history import load_registry
@@ -217,25 +217,15 @@ def _agent_registration_readback(
     requested_agents: list[str],
 ) -> dict[str, object]:
     source_agents = _goal_registered_agents(_registry_goal(source_registry_path, goal_id))
-    if global_path is None:
-        requested_present = all(agent_id in source_agents for agent_id in requested_agents)
-        return {
-            "schema_version": "loopx_agent_registration_readback_v0",
-            "performed": True,
-            "verified": requested_present,
-            "requested_agents": requested_agents,
-            "source_registered_agents": source_agents,
-            "global_registered_agents": None,
-        }
-    global_agents = _goal_registered_agents(_registry_goal(global_path, goal_id))
-    requested_present = all(
-        agent_id in source_agents and agent_id in global_agents
-        for agent_id in requested_agents
+    global_agents = (
+        _goal_registered_agents(_registry_goal(global_path, goal_id))
+        if global_path is not None else None
     )
+    requested_present = all(agent_id in source_agents for agent_id in requested_agents)
     return {
         "schema_version": "loopx_agent_registration_readback_v0",
         "performed": True,
-        "verified": requested_present and source_agents == global_agents,
+        "verified": requested_present and (global_agents is None or source_agents == global_agents),
         "requested_agents": requested_agents,
         "source_registered_agents": source_agents,
         "global_registered_agents": global_agents,
@@ -251,32 +241,23 @@ def register_agent_via_source_registry(
     require_new: bool = False,
     registry_path_arg: Path | None = None,
 ) -> dict[str, object]:
-    global_path = explicit_global_registry(runtime_root_arg)
-    if registry_path_arg is not None:
-        invoked_registry = Path(registry_path_arg).expanduser().resolve()
-        source_registry_path = _resolve_authoritative_source_registry(
-            registry_path=invoked_registry,
-            goal_id=goal_id,
+    global_path = explicit_global_registry(runtime_root_arg, registry_path=registry_path_arg)
+    if registry_path_arg is None and not global_path.exists():
+        raise FileNotFoundError(f"global registry does not exist: {global_path}")
+    # A bound runtime supplies missing defaults. Passing a diagnostic override
+    # here would treat the projection as the source and bypass its project link.
+    route = resolve_goal_source_runtime_route(
+        registry_path=registry_path_arg or global_path,
+        goal_id=goal_id,
+        undeclared_runtime_root=global_path.parent,
+    )
+    source_registry_path = Path(route["source_registry"])
+    if route["status"] == "global_runtime" or source_registry_path == global_path.resolve():
+        raise ValueError(
+            f"{goal_id}: global registry entry has no source_registry; "
+            "use configure-goal with an explicit --registry instead of connect"
         )
-        sync_global = (
-            invoked_registry == global_path.expanduser().resolve()
-            or (global_path.exists() and global_path.expanduser().resolve() != source_registry_path)
-        )
-    else:
-        if not global_path.exists():
-            raise FileNotFoundError(f"global registry does not exist: {global_path}")
-        global_registry = load_registry(global_path)
-        goal = next((item for item in registry_goals(global_registry) if item.get("id") == goal_id), None)
-        if goal is None:
-            raise ValueError(f"goal_id not found in global registry: {goal_id}")
-        source_registry = goal.get("source_registry")
-        if not source_registry:
-            raise ValueError(
-                f"{goal_id}: global registry entry has no source_registry; "
-                "use configure-goal with an explicit --registry instead of connect"
-            )
-        source_registry_path = Path(str(source_registry)).expanduser()
-        sync_global = True
+    sync_global = global_path.exists()
     source_goal = _registry_goal(source_registry_path, goal_id)
     existing_agents = _goal_registered_agents(source_goal)
     requested_agents, rejected_agents = agent_registration_tokens(agent_ids)
@@ -407,19 +388,12 @@ def register_agent_via_source_registry(
                         goal_id=goal_id,
                         dry_run=False,
                     )
-                    readback_payload = _agent_registration_readback(
-                        source_registry_path=source_registry_path,
-                        global_path=global_path,
-                        goal_id=goal_id,
-                        requested_agents=requested_agents,
-                    )
-                else:
-                    readback_payload = _agent_registration_readback(
-                        source_registry_path=source_registry_path,
-                        global_path=None,
-                        goal_id=goal_id,
-                        requested_agents=requested_agents,
-                    )
+                readback_payload = _agent_registration_readback(
+                    source_registry_path=source_registry_path,
+                    global_path=global_path if sync_global else None,
+                    goal_id=goal_id,
+                    requested_agents=requested_agents,
+                )
     else:
         configure_payload = configure_goal(
             registry_path=source_registry_path,
@@ -459,7 +433,7 @@ def register_agent_via_source_registry(
                 else None
             )
         ),
-        "global_sync": sync_payload or {"enabled": bool(execute), "wrote": False},
+        "global_sync": sync_payload or {"enabled": execute and sync_global, "wrote": False},
         "registration_readback": readback_payload,
     }
     result["host_loop_activation"] = unresolved_host_loop_activation()
