@@ -737,8 +737,10 @@ export class LoopxService implements LoopxHooks {
     if (state.activation && state.activation !== 'active') throw new HttpError(409, `这个 Goal 当前不是活跃状态（${state.activation}）`, { code: 'goal_not_active' });
     const workspace = await this.resolveGoalWorkspace(goalId, [input.cwd]);
     try {
+      const text = typeof input.text === 'string' ? input.text.trim() : '';
+      // A join with a message uses the ordinary first-turn title under the shared Goal.
       const thread = await manager.createThread({
-        agent: input.agent, cwd: workspace, title: state.title !== goalId ? state.title : goalId, ...threadMode(adapter, permission),
+        agent: input.agent, cwd: workspace, title: text ? undefined : state.title || goalId, ...threadMode(adapter, permission),
         ...(typeof input.model === 'string' && input.model ? { model: input.model } : {}),
         ...(typeof input.effort === 'string' && input.effort ? { effort: input.effort } : {}),
       });
@@ -748,7 +750,6 @@ export class LoopxService implements LoopxHooks {
       this.bindings.set(thread.id, { goalId, goalAgentId, managedAgentId: namedManagedAgentId ?? earlier?.managedAgentId ?? null, goalInstanceId: earlier?.goalInstanceId ?? null, workspace, permission, goalTitle: state.title, basis: 'workbench', source: 'join' });
       manager.announceLoopx(thread.id);
       manager.autoHandover.setOverride(thread.id, false);
-      const text = typeof input.text === 'string' && input.text.trim() ? input.text.trim() : '';
       const started = text ? await manager.startTurn(thread.id, { text, fromUser: true } as never) : null;
       return { threadId: thread.id, goalId, workspace, permission, ...(started && 'turnId' in started ? { turnId: started.turnId } : {}) };
     } catch (err) { return this.fail(err); }

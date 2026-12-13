@@ -717,6 +717,8 @@ test('the Goal owns acceptance, an editable multi-recipient handoff and the resu
   const group = page.locator('[data-loop-goal="' + first.goalId + '"]');
   await group.locator('.loop-goal-title:not([aria-expanded])').waitFor({timeout: 15_000});
   assert.equal(await group.locator('.loop-goal-members .thread-item').count(), 2);
+  // A second loop should be recognizable by its own work, even with the same agent.
+  await group.locator('.loop-goal-members .thread-title').filter({hasText: '整理预览结果'}).waitFor({timeout: 5000});
   await group.locator('.loop-goal-title').click();
   await page.getByTestId('acceptance-tree-gates').waitFor({timeout: 12_000});
   assert.equal(await page.getByTestId('managed-goal-tab-overview').getAttribute('aria-current'), 'page');
