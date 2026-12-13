@@ -17,6 +17,7 @@ import { sessionCommand } from '../src/adapters/loopx/session-reader.js';
 import { AttachmentStore } from '../src/attachments.js';
 import { createHttpServer } from '../src/http.js';
 import { LinkTokens } from '../src/link-tokens.js';
+import { LocalSessions } from '../src/local-sessions.js';
 import { Scheduler } from '../src/scheduler.js';
 import { Store } from '../src/store.js';
 import { ThreadManager } from '../src/threads.js';
@@ -65,14 +66,15 @@ async function setup(t: TestContext, host: 'agy' | 'pi' = 'agy') {
   writeFileSync(registry, JSON.stringify({ goals: [{ id: 'book', repo: dir, attachment: row }] }));
   const registryGoal = () => JSON.parse(readFileSync(registry, 'utf8')).goals[0];
   const patchGoal = (patch: object) => writeFileSync(registry, JSON.stringify({ goals: [{ ...registryGoal(), ...patch }] }));
-  const facts = { state: pi ? 'unknown' : 'idle', reason: pi ? 'unsupported_host' : '', repause: false, clash: false, peerState: '', peerAfter: '', peerDrift: false, incomplete: false, read: true, late: false, changedModel: false,
+  const facts = { selectorStatus: 0, state: pi ? 'unknown' : 'idle', reason: pi ? 'unsupported_host' : '', repause: false, clash: false, peerState: '', peerAfter: '', peerDrift: false, incomplete: false, read: true, late: false, changedModel: false,
     enableFailure: 0, noReadback: false, afterReleaseRead: undefined as (() => void) | undefined, reread: false, subscription: '', denySlot: false, driftSlot: false, native: true, preflight: 'eligible', prepares: 0, failReadback: false, lostAck: false, enables: 0, opens: 0, turns: 0, instance: 'edition', actor: 'writer' };
   const target = { last_activity_at: new Date(Date.now() - 5_000).toISOString(), goal_id: 'book', managed_agent_id: 'writer', channel_id: 'agent.writer', session_id: receiver,
     goal_instance_id: 'edition', session_mode: 'managed_runtime', agent_id: 'codex', executor_endpoint_id: 'codex',
     agent_model_id: model, agent_reasoning_effort: effort, active_turn_id: null, status: 'ready', continue_goal: false };
+  const activityReads: Array<string | null> = [];
   let messages: object[] = [];
   const core = createServer(async (req, res) => {
-    const path = new URL(req.url!, 'http://localhost').pathname;
+    const { pathname: path, searchParams } = new URL(req.url!, 'http://localhost');
     const ok = (result: object) => res.end(JSON.stringify({ ok: true, ...result }));
     const released = registryGoal().released;
     const peers = facts.peerState ? [{ ...row, host_surface: 'codex-app', session_id: 'prior-edition' }] : [];
@@ -97,6 +99,11 @@ async function setup(t: TestContext, host: 'agy' | 'pi' = 'agy') {
       case '/api/chat/agent-model-options':
         return ok({ agent_id: 'codex', supported: true, model: { options: [{ value: model, reasoning_efforts: [effort] }] } });
       case '/api/chat/sessions':
+        if (!body) {
+          const selected = searchParams.get('session_id');
+          activityReads.push(selected);
+          if (selected && facts.selectorStatus) return res.writeHead(facts.selectorStatus).end();
+        }
         if (!body) return ok({ schema_version: 'loopx_chat_session_list_v1', goal_id: 'book', managed_agent_id: 'writer',
           goal_instance_id: facts.instance, sessions: facts.opens ? [target] : [] });
         if (facts.denySlot) return res.writeHead(424).end(JSON.stringify({ error_code: 'model_auth_unavailable' }));
@@ -172,7 +179,9 @@ async function setup(t: TestContext, host: 'agy' | 'pi' = 'agy') {
   const linkTokens = new LinkTokens(dir);
   const link = (await linkTokens.issue()).token;
   const token = randomUUID();
-  const server = createHttpServer({ manager, token, linkTokens, webDir: null, version: 'test', loopx: service });
+  const localSessions = new LocalSessions({ adapters, workdirs: () => [dir], importedSessions: () => new Map(), instances: () => [] });
+  const server = createHttpServer({ manager, token, linkTokens, webDir: null, version: 'test', loopx: service, localSessions });
+  const stream = () => fetch(new URL('/api/stream', url), { headers: { Authorization: 'Bearer ' + token } });
   const url = await listen(server);
   t.after(async () => {
     server.close();
@@ -198,7 +207,7 @@ async function setup(t: TestContext, host: 'agy' | 'pi' = 'agy') {
     assert.equal(preview.agentId, 'writer');
     return { revision: preview.revision, model, effort };
   };
-  return { call, selection, append, source, pause, facts, registryGoal, patchGoal, link, manager, service, thread, store, deps, target, rpc };
+  return { stream, activityReads, call, selection, append, source, pause, facts, registryGoal, patchGoal, link, manager, service, thread, store, deps, target, rpc };
 }
 
 test('a Core attachment is a pointer, including after viewing, searching, syncing and reading a newer host message', async t => {
@@ -243,6 +252,56 @@ test('recency follows host activity until cutover and only the exact receiver af
   assert.equal(latest().updatedAt, target.last_activity_at);
   assert.equal(store.listEventsOfType(thread.id, 'turn.started').length, 0);
   assert.equal(manager.listThreads().length, 1);
+});
+
+test('live sidebars share pinned activity reads and the last disconnect stops them', async t => {
+  const { call, selection, manager, service, target, activityReads, store, thread } = await setup(t);
+  assert.equal((await call(await selection())).handoff.phase, 'completed');
+  const observed = () => manager.listThreads().find(row => row.id === thread.id)!.updatedAt;
+  const verify = async () => {
+    for (let i = 0; i < 100 && observed() !== target.last_activity_at; i++) await delay(10);
+    assert.equal(observed(), target.last_activity_at);
+  };
+  activityReads.length = 0;
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  const now = Date.now();
+  target.last_activity_at = new Date(now - 2000).toISOString();
+  const first = service.watchManagedActivity();
+  const second = service.watchManagedActivity();
+  await verify();
+  assert.deepEqual(activityReads, [receiver]);
+  first();
+  target.last_activity_at = new Date(now - 1000).toISOString();
+  t.mock.timers.tick(30_000);
+  await verify();
+  assert.deepEqual(activityReads, [receiver, receiver]);
+  second();
+  const before = observed();
+  target.last_activity_at = new Date(now).toISOString();
+  t.mock.timers.tick(90_000);
+  await delay(40);
+  assert.equal(observed(), before);
+  assert.equal(activityReads.length, 2);
+  assert.equal(store.listEventsOfType(thread.id, 'turn.started').length, 0);
+});
+
+test('the sidebar stream never turns a rejected selector into a directory scan', async t => {
+  const { call, selection, stream, facts, service, activityReads } = await setup(t);
+  assert.equal((await call(await selection())).handoff.phase, 'completed');
+  activityReads.length = 0;
+  facts.selectorStatus = 400;
+  const view = await stream();
+  try {
+    assert.equal(view.status, 200);
+    for (let i = 0; i < 100 && !activityReads.length; i++) await delay(10);
+    await delay(40);
+    assert.deepEqual(activityReads, [receiver]);
+    await service.syncSessions([]);
+    assert.deepEqual(activityReads, [receiver, receiver, null], 'the regular scan retains older Core compatibility');
+    facts.selectorStatus = 403;
+    await service.syncSessions([]);
+    assert.deepEqual(activityReads, [receiver, receiver, null, receiver], 'refusal never widens a read');
+  } finally { await view.body?.cancel(); }
 });
 
 test('no receiver is created when the source has no answer or a partial final record', async t => {

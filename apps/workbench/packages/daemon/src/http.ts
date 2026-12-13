@@ -1809,6 +1809,7 @@ export function createHttpServer(deps: HttpDeps): Server {
       const offThreads = manager.subscribe((ev) => {
         if (GLOBAL_EVENT_TYPES.has(ev.type)) writeEvent(res, ev);
       });
+      const offActivity = localSessions?.isEnabled() ? deps.loopx?.watchManagedActivity() : undefined;
       // Schedule changes ride the same stream: the list page refreshes like the thread list does.
       const offSchedules = scheduler?.subscribe(() =>
         writeEvent(res, { threadId: '', seq: 0, turnId: null, type: 'schedules.changed', ts: new Date().toISOString(), data: {} }),
@@ -1819,6 +1820,7 @@ export function createHttpServer(deps: HttpDeps): Server {
       );
       return finishStream(req, res, () => {
         offThreads();
+        offActivity?.();
         offSchedules?.();
         offExtensions?.();
       });
