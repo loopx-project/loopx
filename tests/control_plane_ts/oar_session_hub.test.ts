@@ -43,6 +43,7 @@ import {
   decodeAnswerQuestionParams,
   decodeOpenSessionParams,
   decodeSendPromptParams,
+  decodeSteeringInput,
 } from "../../loopx/control_plane/oar/session_hub.ts";
 import { postLoopbackJson } from "../../loopx/control_plane/oar/loopback_http.ts";
 import { buildLoopxSessionOptions } from "../../loopx/control_plane/oar/session_policy.ts";
@@ -1170,6 +1171,17 @@ test("OarSessionHub tracks active turnId, forwards images, and enforces expected
       return true;
     },
   );
+
+  const images = [{ path: imgPath, mediaType: "image/png" }];
+  const visual = decodeSteeringInput({ input: "", images });
+  assert.deepEqual(visual, { input: "", images });
+  assert.throws(() => decodeSteeringInput({ input: "caption", images: [] }));
+  assert.throws(() => decodeSteeringInput({ input: "", images: [{ path: "" }] }));
+  for (const requireSteer of [false, true]) {
+    await assert.rejects(hub.steerOrQueue({
+      ...visual, sessionKey: "sess-steer", requireSteer, expectedTurnId: "turn-alpha",
+    }), /live Codex steering/);
+  }
 
   const steered = await hub.steerOrQueue({
     sessionKey: "sess-steer",
