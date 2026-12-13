@@ -209,6 +209,35 @@ def admit_turn_spend(
     }
 
 
+def begin_turn_spend_launch(
+    *,
+    runtime_root: Path,
+    goal_id: str,
+    agent_id: str | None,
+    turn_instance_id: str,
+) -> dict[str, Any]:
+    """Hand out this Turn's one launch permit inside the quota transaction.
+
+    The quota owner flips ``launch_dispatch`` from ``pending`` to ``issued``
+    under the store lock. A replay of a hold that already issued a launch is
+    refused, so a retry after a lost Host readback cannot start a second
+    process against the same reservation.
+    """
+    request_id = turn_spend_request_id(turn_instance_id)
+    result = effect_runtime_result(
+        "quota.spend_ceiling.manage",
+        {"runtime_root": str(runtime_root), "goal_id": goal_id,
+         "agent_id": agent_id, "operation": "begin_launch",
+         "request_id": request_id},
+        retry_safe=False,
+    )
+    return {
+        "allowed": result.get("launch_allowed") is True,
+        "reason_code": result.get("reason_code"),
+        "reservation": result.get("reservation"),
+    }
+
+
 def settle_or_release_turn_spend(
     *,
     runtime_root: Path,

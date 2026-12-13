@@ -407,6 +407,50 @@ test("a replay cannot restate a larger launch budget", () => withRoot(async root
   assert.equal((same.decision as Record<string, unknown>).decision, "admit");
 }));
 
+test("one reservation hands out one launch permit", () => withRoot(async root => {
+  await manageSpendCeiling({
+    runtime_root: root, goal_id: goal, operation: "configure", execute: true,
+    unit: "tokens", mode: "hard", window: "24h", amount: 100,
+    owner_reference: "owner", expected_revision: 0,
+  });
+  const admitted = await manageSpendCeiling({
+    runtime_root: root, goal_id: goal, operation: "admit", request_id: "req-permit",
+    observations: {"": { unit: "tokens", observed: 0, coverage: "complete" }},
+    launch_bound: {
+      unit: "tokens", amount: 100, source: "host",
+      readback_id: "host-spend-bound:turn-permit", advisory: false,
+    },
+  });
+  assert.equal((admitted.decision as Record<string, unknown>).decision, "admit");
+  assert.equal((admitted.reservation as Record<string, unknown>).launch_dispatch, "pending");
+  const permit = await manageSpendCeiling({
+    runtime_root: root, goal_id: goal, operation: "begin_launch", request_id: "req-permit",
+  });
+  assert.equal(permit.launch_allowed, true);
+  assert.equal((permit.reservation as Record<string, unknown>).launch_dispatch, "issued");
+  // A retry after a lost Host readback must not dispatch a second launch
+  // against the same hold, and the hold itself stays reserved.
+  const again = await manageSpendCeiling({
+    runtime_root: root, goal_id: goal, operation: "begin_launch", request_id: "req-permit",
+  });
+  assert.equal(again.launch_allowed, false);
+  assert.equal(again.reason_code, "spend_launch_already_issued");
+  assert.equal((again.reservation as Record<string, unknown>).state, "reserved");
+  assert.equal((again.reservation as Record<string, unknown>).launch_dispatch, "issued");
+  const read = await manageSpendCeiling({ runtime_root: root, goal_id: goal, operation: "read" });
+  assert.equal((read.outstanding_reserved as unknown[]).length, 1);
+  const released = await manageSpendCeiling({
+    runtime_root: root, goal_id: goal, operation: "release", request_id: "req-permit",
+    terminal_evidence: "the Host never started and can no longer spend",
+  });
+  assert.equal((released.reservation as Record<string, unknown>).state, "released");
+  const terminal = await manageSpendCeiling({
+    runtime_root: root, goal_id: goal, operation: "begin_launch", request_id: "req-permit",
+  });
+  assert.equal(terminal.launch_allowed, false);
+  assert.equal(terminal.reason_code, "spend_reservation_terminal");
+}));
+
 test("a released hold cannot authorize a second launch at zero headroom", () => withRoot(async root => {
   await manageSpendCeiling({
     runtime_root: root, goal_id: goal, operation: "configure", execute: true,

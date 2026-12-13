@@ -77,6 +77,8 @@ import json, os, pathlib, sys
 r = json.load(sys.stdin)
 p = pathlib.Path(os.environ["SPEND_TEST_CAPTURE"])
 p.write_text(json.dumps(r))
+with pathlib.Path(str(p) + ".count").open("a") as c:
+    c.write("1 ")
 b = r.get("spend_launch_bound")
 if {require_bound!r}: assert isinstance(b, dict), "Host request carries no spend_launch_bound"
 pathlib.Path("fixture-artifact.txt").write_text("validated")
@@ -147,6 +149,7 @@ def _run_once(
     require_bound: bool = True,
     wrong_readback: bool = False,
     host_argv: list[str] | None = None,
+    turn_id: str = TURN_ID,
 ) -> tuple[int, dict]:
     if host_argv is None:
         host_argv = _install_launcher(
@@ -161,7 +164,7 @@ def _run_once(
         "--host", "generic-cli",
         "--goal-id", GOAL_ID,
         "--agent-id", AGENT_ID,
-        "--turn-instance-id", TURN_ID,
+        "--turn-instance-id", turn_id,
         "--project", str(project),
         "--host-adapter-request-schema", "loopx_turn_host_request_v1",
         "--host-command-json",
@@ -184,6 +187,13 @@ def _run_once(
         else:
             os.environ["SPEND_TEST_CAPTURE"] = previous
     return code, json.loads(output.getvalue())
+
+
+def _host_invocations(capture: Path) -> int:
+    path = Path(str(capture) + ".count")
+    if not path.exists():
+        return 0
+    return len(path.read_text(encoding="utf-8").split())
 
 
 def _reservations(runtime: Path) -> list[dict]:
@@ -514,7 +524,7 @@ def test_hard_ceiling_without_host_readback_keeps_the_hold(
     if provider == "sqlite":
         isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry = _write_live_fixture(tmp_path, provider=provider)
-    _configure_rule(runtime, mode="hard")
+    _configure_rule(runtime, mode="hard", amount=100)
     capture = project / "host-request.json"
 
     code, payload = _run_once(
@@ -530,6 +540,36 @@ def test_hard_ceiling_without_host_readback_keeps_the_hold(
     reservations = _reservations(runtime)
     assert len(reservations) == 1
     assert reservations[0]["state"] == "reserved"
+    assert reservations[0]["launch_dispatch"] == "issued"
+    assert _host_invocations(capture) == 1
+
+    # A different Turn cannot start on the headroom this hold still occupies.
+    code, payload = _run_once(
+        registry=registry, runtime=runtime, project=project,
+        capture=capture, echo_readback=False,
+        turn_id="spend-launch-other-turn",
+        extra=["--host-hard-token-budget", "100"],
+    )
+    assert code == 1, payload
+    assert payload["status"] == "spend_ceiling_denied"
+    assert payload["spend_ceiling"]["reason_code"] == "spend_ceiling_exceeded"
+    assert _host_invocations(capture) == 1
+
+    # Repeating the original request reads back its admission, but the one
+    # launch permit was already handed to the attempt whose readback was lost.
+    code, payload = _run_once(
+        registry=registry, runtime=runtime, project=project,
+        capture=capture, echo_readback=False,
+        extra=["--host-hard-token-budget", "100"],
+    )
+    assert code == 1, payload
+    assert payload["status"] == "spend_ceiling_denied"
+    assert payload["spend_ceiling"]["reason_code"] == "spend_launch_already_issued"
+    assert _host_invocations(capture) == 1
+    reservations = _reservations(runtime)
+    assert len(reservations) == 1
+    assert reservations[0]["state"] == "reserved"
+    assert reservations[0]["launch_dispatch"] == "issued"
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
