@@ -1054,7 +1054,9 @@ export class StewardSupervisionService {
     this.lastEnabled = enabled;
     this.reconcileGrants = enabled;
     if (!enabled && !this.disposed) {
-      this.clearScheduledRetries();
+      this.opts.store.db.prepare(
+        'UPDATE steward_supervision_state SET next_retry_at = NULL WHERE next_retry_at IS NOT NULL',
+      ).run();
       for (const [taskId, turnId] of this.pendingRecovery) this.releaseRecovery(taskId, turnId);
     }
     const shouldRun = !this.disposed && this.startTimer && enabled;
@@ -1566,8 +1568,8 @@ export class StewardSupervisionService {
       } else if (!opts.preserveStandingIntent && this.getTaskGrant(taskId)?.revokedAt === null) {
         this.revokeGrant(taskId, 'loop_disabled');
         revokedTaskIds.push(taskId);
-      } else if (task.threadId) {
-        this.clearScheduledRetries(task.threadId);
+      } else {
+        this.clearTaskRecovery(task);
       }
     }
     return {
@@ -1603,15 +1605,16 @@ export class StewardSupervisionService {
     return cleared;
   }
 
-  private clearScheduledRetries(threadId?: string): void {
-    const rows = this.opts.store.db.prepare(
-      `SELECT thread_id, last_turn_id FROM steward_supervision_state WHERE next_retry_at IS NOT NULL${threadId ? ' AND thread_id = ?' : ''}`,
-    ).all(...(threadId ? [threadId] : [])) as Array<{thread_id: string; last_turn_id: string | null}>;
-    for (const row of rows) {
-      this.opts.store.db.prepare('UPDATE steward_supervision_state SET next_retry_at = NULL WHERE thread_id = ?').run(row.thread_id);
-      const task = this.opts.dispatch.latestTaskForThread(row.thread_id);
-      if (task && row.last_turn_id) this.releaseRecovery(task.id, row.last_turn_id);
+  private clearTaskRecovery(task: StewardTaskRecord): void {
+    if (!task.lastTurnId) return;
+    // A continued thread can have older grants. Only its current task owns the retry timer.
+    if (task.threadId && this.opts.dispatch.latestTaskForThread(task.threadId)?.id === task.id) {
+      this.opts.store.db.prepare(
+        `UPDATE steward_supervision_state SET next_retry_at = NULL, updated_at = ?
+         WHERE thread_id = ? AND last_turn_id = ? AND next_retry_at IS NOT NULL`,
+      ).run(new Date(this.now()).toISOString(), task.threadId, task.lastTurnId);
     }
+    this.releaseRecovery(task.id, task.lastTurnId);
   }
 
   /** One rule for a scope change, child dispatch and recovery after restart. */
@@ -1680,22 +1683,11 @@ export class StewardSupervisionService {
       )
       .run(nowIso, revokedReason, nowIso, taskId);
     const task = this.opts.dispatch.getTask(taskId);
-    const threadIds = new Set<string>();
-    if (existing.threadId) threadIds.add(existing.threadId);
-    if (task?.threadId) threadIds.add(task.threadId);
-    for (const threadId of threadIds) {
-      const state = this.getState(threadId);
-      if (state && state.next_retry_at !== null) {
-        state.next_retry_at = null;
-        state.updated_at = nowIso;
-        this.upsertState(state);
-      }
-    }
     this.logEvent('supervision_grant_revoked', `已撤回任务监督授权（${revokedReason}）`, {
       taskId,
       threadId: task?.threadId ?? existing.threadId,
     });
-    if (task?.lastTurnId) this.releaseRecovery(task.id, task.lastTurnId);
+    if (task) this.clearTaskRecovery(task);
     return this.getTaskGrant(taskId)!;
   }
 

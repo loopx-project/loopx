@@ -425,6 +425,39 @@ test('no_progress alerts use plain language and clear on same-turn progress or s
   }
 });
 
+test('revoking an older task preserves the next authorized retry on a reused thread', async () => {
+  const h = await createSupervisionHarness({ autoReviewOnIdle: false });
+  try {
+    const { dispatch, supervision } = h.ledger;
+    const first = (await dispatch.taskPlan({
+      tasks: [{ title: 'First', objective: 'check the first draft', cwd: h.workdir, readonly: true }],
+    })).tasks[0]!;
+    await waitFor(() => dispatch.getTask(first.id)?.status === 'idle');
+    supervision.grantTaskSupervision(first.id);
+
+    h.adapter.enqueue(async () => { throw new Error('HTTP 429 Too Many Requests'); });
+    const { task: second } = await dispatch.sessionHandoff({
+      mode: 'continue', targetKind: 'workbench_thread', targetId: first.threadId!, message: 'check the revision',
+    });
+    assert.notEqual(second.id, first.id);
+    assert.equal(second.threadId, first.threadId);
+    await waitFor(() => dispatch.getTask(second.id)?.status === 'failed');
+    supervision.grantTaskSupervision(second.id);
+    assert.equal((await supervision.tick(h.now())).retriesScheduled, 1);
+    const scheduled = supervision.status().scheduledRetries;
+    assert.equal(scheduled.length, 1);
+
+    supervision.revokeTaskSupervision(first.id);
+    assert.ok(supervision.getTaskGrant(first.id)?.revokedAt);
+    assert.equal(supervision.getTaskGrant(second.id)?.revokedAt, null);
+    assert.deepEqual(supervision.status().scheduledRetries, scheduled);
+    h.advanceMs(61_000);
+    assert.equal((await supervision.tick(h.now())).retriesTriggered, 1);
+    await waitFor(() => dispatch.getTask(second.id)?.status === 'idle');
+    assert.equal(h.store.listTurns(first.threadId!).length, 3);
+  } finally { await h.cleanup(); }
+});
+
 test('30s rule-first tick: 429 exponential auto-retry applies only to Steward tasks, leaves ordinary chats untouched, and fails fast on permanent errors', async () => {
   const h = await createSupervisionHarness({ autoReviewOnIdle: false });
   try {
@@ -1062,6 +1095,7 @@ test('supervision admission: default off (unconfigured), explicit global off, co
       body: JSON.stringify({ reason: 'owner_cancelled_supervision' }),
     });
     assert.equal(revokeRes.status, 200);
+    assert.equal(hLive.ledger.supervision.status().scheduledRetries.length, 0);
     hLive.advanceMs(120_000);
     const tickAfterRevoke = await fetch(`${base}/api/steward/supervision/tick`, { method: 'POST' }).then(
       (r) => r.json() as Promise<Record<string, any>>,
