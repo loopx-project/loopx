@@ -522,9 +522,10 @@ test('Explore binds observations without enabling solution writes and retires a 
       await click(root.findByProps({ 'aria-label': t('a2ui.refresh') }));
     };
     await act(async () => {
-      root.findByProps({ 'data-testid': 'managed-goal-surface' }).props.onClick();
+      assert.equal(root.findByProps({ 'data-testid': 'managed-goal-surface' }).props['aria-pressed'], true);
       await import('../src/components/GoalSurfaceRenderer');
     });
+    await click(root.findByProps({ className: 'gs-tool gs-explore' }));
     assert.ok(next().includes('Missing link'));
     const monitoring = root.findByProps({ className: 'goal-home-monitoring' });
     assert.equal(monitoring.type, 'details');
@@ -540,7 +541,7 @@ test('Explore binds observations without enabling solution writes and retires a 
     assert.ok(reading().findAll(node => node.children.includes(t('a2ui.metric.stale'))).length);
     for (const option of data.solutions) assert.ok(idea(t('loopx.home.compare')).findAll(n => n.children.includes(option.summary)).length);
     await click(root.findByProps({ className: 'gs-section-toggle' }));
-    assert.ok(root.findByProps({ className: 'gs-evidence' }).findAll(node => node.children.includes(finding.detail)).length);
+    assert.ok(root.findByProps({ className: 'goal-home' }).findByProps({ className: 'gs-evidence' }).findAll(node => node.children.includes(finding.detail)).length);
     await click(idea(t('loopx.home.compare')));
     const modal = root.findByProps({ role: 'dialog' });
     assert.equal(modal.props['data-scene'], 'observation');

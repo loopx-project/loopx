@@ -2,7 +2,10 @@ import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { HttpError } from '../../errors.js';
 import { CoreError, coreJson } from './core.js';
-import { actionGate, coreTurns, rows, type Row } from './inline-turns.js';
+import type { StewardDispatchService } from '../../steward-dispatch.js';
+import type { ThreadManager } from '../../threads.js';
+import type { LoopxBindings } from './binding.js';
+import { mergeTurns, workbenchGate, workbenchTurn, actionGate, coreTurns, rows, type Row } from './inline-turns.js';
 import type { LoopxCli } from './status.js';
 
 const base = '/api/chat/sessions';
@@ -13,7 +16,20 @@ const valid = (s: Row, goalId: string, agent: string) => s?.goal_id === goalId &
   && typeof s.session_id === 'string' && /^[\w.-]+$/.test(s.session_id) && !['.', '..'].includes(s.session_id);
 
 export class ManagedGoals {
-  constructor(private core: URL, private cli: LoopxCli) {}
+  private readonly listeners = new Set<(goalId: string) => void>();
+  private readonly resolving = new Set<string>();
+  dispatch?: StewardDispatchService;
+
+  constructor(private core: URL, private cli: LoopxCli, private bindings: LoopxBindings) {}
+
+  subscribe(listener: (goalId: string) => void) {
+    this.listeners.add(listener);
+    return () => this.listeners.delete(listener);
+  }
+
+  changed(goalId?: string) {
+    if (goalId) for (const listener of this.listeners) listener(goalId);
+  }
 
   async status(goalId: string) {
     const payload = await coreJson('/status.json?goal_id=' + encodeURIComponent(goalId), {}, this.core);
@@ -45,64 +61,6 @@ export class ManagedGoals {
     return result.sessions;
   }
 
-  // The unfiltered directory covers managed writers on every channel of this Goal.
-  async writers(goalId: string, instance?: string | null): Promise<Row[]> {
-    const reply = await coreJson(base + '?goal_id=' + encodeURIComponent(goalId), {}, this.core);
-    if (reply?.ok !== true || !Array.isArray(reply.sessions)) throw invalid();
-    return reply.sessions.filter((s: Row) => s.goal_id === goalId && (instance == null || s.goal_instance_id === instance)
-      && s.session_mode === 'managed_runtime' && s.status !== 'closed' && (s.active_turn_id || s.continue_goal));
-  }
-
-  async assertSoleWriter(session: Row) {
-    if ((await this.writers(session.goal_id, session.goal_instance_id)).some(s => s.session_id !== session.session_id)) {
-      throw new HttpError(409, 'Another managed session owns this Goal', { code: 'managed_session_changed' });
-    }
-  }
-
-  async resume(goalId: string, agent: string, executor?: string): Promise<Row> {
-    const reply = await coreJson(base, { body: {
-      goal_id: goalId, managed_agent_id: agent, mode: 'resume_latest', ...(executor ? { agent_id: executor } : {}),
-    } }, this.core);
-    if (reply?.ok !== true || !valid(reply.session, goalId, agent)
-      || (executor && (reply.session.executor_endpoint_id ?? reply.session.agent_id) !== executor)) throw invalid();
-    return reply.session;
-  }
-
-  async continuation(session: Row, enabled: boolean, routes: string[]) {
-    const body = { agent_id: session.managed_agent_id, continue_goal: enabled,
-      ...(enabled && routes.length ? { reply_routes: routes } : {}) };
-    const ack = await coreJson(path(session) + '/native-turn', { body }, this.core);
-    if (ack?.ok !== true || ack.session_id !== session.session_id || ack.continue_goal !== enabled) throw invalid();
-  }
-
-  async submit(session: Row, operation: string): Promise<Row> {
-    const body = { agent_id: session.managed_agent_id, operation_id: operation };
-    const reply = await coreJson(path(session) + '/native-turn', { body }, this.core);
-    const turn = reply?.turn;
-    if (reply?.ok !== true || !turn?.turn_id || turn.session_id !== session.session_id) throw invalid();
-    return turn;
-  }
-
-  async stop(session: Row, interrupt: boolean) {
-    await this.continuation(session, false, []);
-    // Disabling continuation does not retire an already running writer.
-    const fresh = (await this.sessions(session.goal_id, session.managed_agent_id)).find(s => s.session_id === session.session_id);
-    if (!fresh || fresh.continue_goal || fresh.goal_instance_id !== session.goal_instance_id) throw invalid();
-    if (fresh.active_turn_id && interrupt) {
-      if (fresh.active_turn_id !== session.active_turn_id) throw new HttpError(409, 'Core turn changed');
-      const receipt = await coreJson(path(fresh) + '/turns/' + encodeURIComponent(fresh.active_turn_id) + '/interrupt',
-        { body: {} }, this.core);
-      if (receipt?.ok !== true || receipt.session_id !== fresh.session_id || receipt.turn_id !== fresh.active_turn_id
-        || !['completed', 'failed', 'timed_out', 'interrupted'].includes(receipt.status)) {
-        throw new HttpError(409, 'Core turn is still stopping', { code: 'core_turn_stopping' });
-      }
-      const remaining = await this.sessions(session.goal_id, session.managed_agent_id);
-      if (remaining.some(s => s.continue_goal || s.active_turn_id)) throw new HttpError(409, 'Core is still active');
-      return { outcome: receipt.status === 'interrupted' ? 'interrupted' : 'turn_finished' };
-    }
-    return { outcome: 'continuation_stopped', active: fresh.active_turn_id ? fresh : undefined };
-  }
-
   private readonly receipts = new Map<string, Row>();
 
   // A transcript says what was said. Only the terminal event carries the native verification receipt.
@@ -127,12 +85,14 @@ export class ManagedGoals {
     } catch { return undefined; }
   }
 
-  async inline(goalId: string, preferred?: string) {
+  private async inline(goalId: string) {
     const [{ goal, attention, agents }, actions, quotaRow] = await Promise.all([
       this.status(goalId),
       coreJson('/api/actions?goal_id=' + encodeURIComponent(goalId), {}, this.core).catch(() => null),
       this.quota(goalId),
     ]);
+    const binding = this.bindings.latest(goalId)?.binding;
+    const preferred = binding?.managedAgentId ?? binding?.goalAgentId;
     const registered = agents.length ? agents : preferred ? [preferred] : [];
     const sessions = (await Promise.all(registered.map(a => this.sessions(goalId, a)))).flat();
     const snapshots: Row[] = [];
@@ -150,10 +110,10 @@ export class ManagedGoals {
       snapshots.push(snapshot);
     }
     const auto = coreTurns(goal, attention, snapshots, rows(actions?.proposals));
-    return { goal, attention, quotaRow, auto, sessions: snapshots.map(s => s.session) };
+    return { goal, attention, quotaRow, auto };
   }
 
-  async resolve(goalId: string, id: string, decision: 'approve' | 'defer') {
+  private async decideProposal(goalId: string, id: string, decision: 'approve' | 'defer') {
     const endpoint = '/api/actions/' + encodeURIComponent(id);
     const { proposal } = await coreJson(endpoint, {}, this.core);
     const approve = decision === 'approve';
@@ -163,5 +123,57 @@ export class ManagedGoals {
       throw new HttpError(409, 'Core did not confirm the decision');
     }
     return result.proposal.status as 'applied' | 'deferred';
+  }
+
+  async read(goalId: string, manager: ThreadManager) {
+    const { goal, attention, quotaRow, auto } = await this.inline(goalId);
+    const dispatch = this.dispatch;
+    const co = dispatch?.goalTasks(goalId).map(task => workbenchTurn(task, manager, dispatch.taskTokens(task))) ?? [];
+    const current = this.bindings.latest(goalId);
+    const permissions = current && !current.binding.goalMissing ? {
+      permission: current.binding.permission,
+      availablePermissions: current.binding.managedLaunch ? [] : manager.availableGoalPermissions(current.threadId),
+    } : undefined;
+    return { ok: true, goalId, permissions, ...mergeTurns(goal, attention, quotaRow, auto, co) };
+  }
+
+  async resolve(id: string, gateId: string, input: Row, manager: ThreadManager) {
+    const { decision, note, answers } = input;
+    const invalid = () => new HttpError(400, 'Unsupported gate decision');
+    if (note !== undefined && typeof note !== 'string') throw invalid();
+    const key = gateId.slice(gateId.indexOf(':') + 1);
+    const stale = () => new HttpError(409, 'Gate is no longer pending', { code: 'gate_not_pending' });
+    if (this.resolving.has(gateId)) throw stale();
+    this.resolving.add(gateId);
+    try {
+      let outcome: 'approved' | 'rejected' | 'answered' | 'cancelled' | 'deferred' | 'applied';
+      if (gateId.startsWith('action:')) {
+        const { auto } = await this.inline(id);
+        const gate = auto.find(t => t.gate?.gateId === gateId)?.gate;
+        if (!gate) throw stale();
+        if ((decision !== 'approve' && decision !== 'defer') || !gate.supportedActions.includes(decision)) throw invalid();
+        outcome = await this.decideProposal(id, key, decision);
+      } else {
+        const task = this.dispatch?.goalTasks(id).find(t => workbenchGate(t, manager)?.gateId === gateId);
+        const gate = task && workbenchGate(task, manager);
+        if (!task || !gate || !this.dispatch) throw stale();
+        if (!gate.supportedActions.includes(decision)) throw invalid();
+        if (gate.kind === 'task_plan') {
+          if (decision === 'approve') await this.dispatch.approvePlan(task.id);
+          else this.dispatch.deferTask(task, note);
+          outcome = decision === 'approve' ? 'approved' : 'deferred';
+        } else if (gate.kind === 'tool_approval') {
+          const approval = manager.listPendingApprovals().find(a => a.approvalId === key);
+          const option = approval?.options.find(o => o.kind === (decision === 'approve' ? 'allow_once' : 'reject_once'));
+          if (!option || !manager.resolveApproval(key, { optionId: option.optionId })) throw stale();
+          outcome = decision === 'approve' ? 'approved' : 'rejected';
+        } else {
+          if (!manager.inputs.answer(key, decision === 'answer' ? { answers } : { cancelled: true }, true)) throw stale();
+          outcome = decision === 'answer' ? 'answered' : 'cancelled';
+        }
+      }
+      this.changed(id);
+      return { ok: true, gateId, decision, outcome };
+    } finally { this.resolving.delete(gateId); }
   }
 }

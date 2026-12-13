@@ -4,10 +4,15 @@ import React, { useRef } from 'react';
 import { act, create, type ReactTestInstance, type ReactTestRenderer } from 'react-test-renderer';
 import { setLocale } from '../src/i18n';
 import { Api } from '../src/api';
-import { GoalLoopTurnStrip, useGoalTurns, type GoalTurns } from '../src/components/GoalLoopTurnStrip';
+import { TurnFeedback, TurnPermission, useGoalTurns, type GoalTurns } from '../src/components/GoalInlineTurns';
 import { renderTimelineOverlayEntries } from '../src/components/TimelineLoopCards';
 import { interleaveTimelineOverlays } from '../src/loopx/timeline-stream';
-import type { GoalInlineTurnItem, GoalTurnFeed, GoalExecutionModeState } from '../src/loopx/goal-loop-turn';
+import { readFileSync } from 'node:fs';
+import type { ClassifiedLoopTask } from '../src/loopx/supervision';
+import { zh } from '../src/i18n/locales/zh';
+import { en } from '../src/i18n/locales/en';
+import { ja } from '../src/i18n/locales/ja';
+import { goalTurnFeed, type DisplayTurn, type GoalInlineTurnItem, type GoalTurnFeed } from '../src/loopx/goal-loop-turn';
 
 const test = (globalThis as { test?: typeof nodeTest }).test ?? nodeTest;
 const tick = () => new Promise<void>(resolve => setImmediate(resolve));
@@ -31,18 +36,13 @@ async function withConversation(run: (ctx: ReturnType<typeof conversation>) => P
 
 function conversation() {
   const api = new Api('');
-  const execution: GoalExecutionModeState = {
-    goalId: 'g', mode: 'co_create', leaseOwner: 'workbench', drainingTargetMode: null, activeCoCreateTasks: [],
-    activeAutoTurnId: null, activeAutoPhase: null, coreExecutor: null, canSwitchToAutonomous: true,
-    handoffRequired: false, updatedAt: '2026-01-01',
-  };
+  const permissions = {};
   const budget = { completedTodos: 3, totalTodos: 7, autoTurnCount: 2, coCreateRoundCount: 1,
     tokensUsed: null, tokenBudget: null, budgetRatio: null, stopConditions: ['上限时停止'], quotaAvailable: false };
-  const data = { ok: true, goalId: 'g', execution, budget, turns: [] as GoalInlineTurnItem[] };
+  const data = { ok: true, goalId: 'g', permissions, budget, turns: [] as GoalInlineTurnItem[] };
   const posts: { path: string; body: Record<string, string> }[] = [];
   let view: ReactTestRenderer, control: GoalTurns;
   let permissionFailure = 0;
-  let partial = false;
   let reads = 0, fail = false, delay: Promise<void> | undefined, child = '';
   globalThis.fetch = async (input, init) => {
     const path = String(input);
@@ -61,30 +61,9 @@ function conversation() {
       if (permissionFailure) return Response.json({ ok: false,
         code: permissionFailure === 409 ? 'read_only_unavailable' : 'invalid_goal_permission', error: 'unsupported' },
       { status: permissionFailure });
-      Object.assign(execution, { permission: body.permission });
-      return Response.json({ ok: true, goalId: 'g', permission: body.permission, execution });
+      Object.assign(permissions, { permission: body.permission });
+      return Response.json({ ok: true, goalId: 'g', permission: body.permission, permissions });
     }
-    if (path.endsWith('/execution-mode')) {
-      if (body.strategy === 'check' && execution.handoffRequired) {
-        return Response.json({ ok: false, code: 'handoff_required', error: 'handoff', execution }, { status: 409 });
-      }
-      if (partial) {
-        execution.activeCoCreateTasks = execution.activeCoCreateTasks.slice(0, 1);
-        return Response.json({ ok: false, code: 'handoff_incomplete', execution, error: 'incomplete',
-          interruptedTaskIds: [], cancelledTaskIds: ['B'], failedTaskIds: ['A'] }, { status: 409 });
-      }
-      if (body.strategy === 'drain' && body.mode === 'co_create') {
-        execution.drainingTargetMode = 'co_create';
-        return Response.json({ ok: true, execution, outcome: 'continuation_stopped' });
-      }
-      if (body.strategy === 'drain') Object.assign(execution, { drainingTargetMode: 'autonomous', leaseOwner: 'draining' });
-      else Object.assign(execution, { mode: body.mode, activeAutoTurnId: null, activeCoCreateTasks: [],
-        leaseOwner: body.mode === 'autonomous' ? 'core_turn' : 'workbench' });
-      if (body.strategy === 'interrupt') return Response.json({ ok: true, execution, outcome: 'interrupted' });
-      if (body.strategy === 'interrupt_and_cancel') return Response.json({ ok: true, execution, interruptedTaskIds: ['A'],
-        cancelledTaskIds: ['B'], failedTaskIds: [] });
-    }
-    if (path.endsWith('/run-once')) execution.activeAutoTurnId = 'current';
     if (path.endsWith('/resolve')) {
       await delay;
       const gate = data.turns.find(t => t.gate && path.endsWith('/' + encodeURIComponent(t.gate.gateId) + '/resolve'))!.gate!;
@@ -93,13 +72,13 @@ function conversation() {
       data.turns = [turn(1, { status: body.decision === 'defer' ? 'needs_user' : 'running' })];
       return Response.json({ ok: true, gateId: gate.gateId, decision: body.decision, outcome });
     }
-    return Response.json({ ok: true, execution });
+    throw new Error('Unexpected request ' + path);
   };
   function Conversation() {
     control = useGoalTurns(api, 'g', '', [], useRef<GoalTurnFeed | null>(null), 0);
     const plan = interleaveTimelineOverlays([], [], [], control.turns);
     const onOpenChildThread = (id: string) => { child = id; };
-    return <><GoalLoopTurnStrip control={control} />
+    return <><TurnPermission control={control} /><TurnFeedback control={control} />
       {renderTimelineOverlayEntries(plan.beforeFirst, { agents: [], onOpenChildThread,
         goalTurns: { control, onOpenChildThread } })}</>;
   }
@@ -110,11 +89,10 @@ function conversation() {
   };
   return {
     mount() { view = create(<Conversation />); }, unmount() { view?.unmount(); },
-    data, execution, posts, button,
+    data, permissions, posts, button,
     get reads() { return reads; }, get control() { return control; }, get child() { return child; },
     get root() { return view.root; }, get text() { return text(view.root); },
     rejectPermission(status: number) { permissionFailure = status; },
-    failInterrupt() { partial = true; },
     failWrites(value: boolean) { fail = value; },
     hold() {
       let release!: () => void;
@@ -128,71 +106,6 @@ function conversation() {
     },
     async refresh() { await act(async () => { await control.feed.refresh(); }); },
   };
-}
-
-test('idle switch, run once and checkpoint return use distinct requests and fence dispatch', () => withConversation(async c => {
-  assert.match(c.text, /待办 3\/7.*自动 2 · 协创 1.*上限时停止/);
-  assert.doesNotMatch(c.text, /%/);
-  assert.equal(c.control.dispatchBlocked, false);
-  await c.click('自动');
-  assert.match(c.text, /自动就绪/);
-  assert.equal(c.control.dispatchBlocked, true);
-  await c.click('跑一轮');
-  assert.match(c.text, /自动运行中/);
-  assert.ok(c.button('跑一轮').props.disabled);
-  await c.click('协创');
-  assert.equal(c.posts.length, 2);
-  assert.match(c.text, /停止后续自动续跑.*立即中断当前回合/);
-  await c.click('立即中断当前回合');
-  assert.match(c.text, /已中断当前回合/);
-  assert.equal(c.control.dispatchBlocked, false);
-  assert.deepEqual(c.posts, [
-    { path: '/api/loopx/goals/g/execution-mode', body: { mode: 'autonomous', strategy: 'check' } },
-    { path: '/api/loopx/goals/g/turns/run-once', body: {} },
-    { path: '/api/loopx/goals/g/execution-mode', body: { mode: 'co_create', strategy: 'interrupt', turnId: 'current' } },
-  ]);
-}));
-
-test('returning to co-create can be abandoned or stop only continuation', () => withConversation(async c => {
-  await c.click('自动');
-  await c.click('跑一轮');
-  await c.click('协创');
-  await c.click('放弃切换');
-  assert.equal(c.posts.length, 2);
-  await c.click('协创');
-  await c.click('停止后续自动续跑');
-  assert.deepEqual(c.posts.at(-1)?.body, { mode: 'co_create', strategy: 'drain', turnId: 'current' });
-  assert.match(c.text, /已停止续跑，等待本轮结束/);
-  assert.doesNotMatch(c.text, /已中断/);
-  assert.equal(c.control.dispatchBlocked, true);
-}));
-
-for (const strategy of ['drain', 'interrupt_and_cancel', 'cancel', 'partial']) {
-  test('409 handoff chooses ' + strategy + ' without implicit interruption', () => withConversation(async c => {
-    Object.assign(c.execution, { handoffRequired: true, canSwitchToAutonomous: false, activeCoCreateTasks: [
-      { taskId: 'A', title: 'Build', status: 'running' }, { taskId: 'B', title: 'Check', status: 'queued_workspace' }] });
-    await c.click('自动');
-    assert.match(c.text, /运行中 1 项 · 排队中 1 项.*Build.*Check/);
-    assert.equal(c.posts.length, 1);
-    if (strategy === 'partial') c.failInterrupt();
-    await c.click(strategy === 'drain' ? '等待当前任务完成后切自动' : strategy === 'cancel' ? '放弃切换' : '中断运行并取消排队后切自动');
-    assert.equal(c.root.findAllByProps({ className: 'turn-handoff' }).length, 0);
-    if (strategy === 'partial') {
-      assert.match(c.text, /已取消排队 · B.*未能确认停止 · A.*切换未完成/);
-      assert.doesNotMatch(c.text, /已中断|自动就绪/);
-      return;
-    }
-    if (strategy === 'interrupt_and_cancel') assert.match(c.text, /已中断 · A.*已取消排队 · B/);
-    if (strategy === 'cancel') {
-      assert.equal(c.posts.length, 1);
-      assert.equal(c.control.dispatchBlocked, false);
-    } else {
-      assert.deepEqual(c.posts[1].body, { mode: 'autonomous', strategy,
-        ...(strategy === 'interrupt_and_cancel' ? { taskIds: ['A', 'B'] } : {}) });
-      assert.match(c.text, strategy === 'drain' ? /等待排空交棒中/ : /自动就绪/);
-      assert.equal(c.control.dispatchBlocked, true);
-    }
-  }));
 }
 
 test('only contiguous verified batches fold; cards expand evidence, safe artifacts and child links in place', () => withConversation(async c => {
@@ -253,38 +166,13 @@ test('SSE changes refresh only the selected Goal and preserve expansion through 
   feed.event('goal_inline_turns.updated', { goalId: 'other' });
   assert.equal(c.reads, reads);
   const release = c.hold();
-  Object.assign(c.execution, { mode: 'autonomous' });
-  await act(async () => { feed.event('goal_execution_mode.changed', { goalId: 'g', execution: c.execution }); });
-  assert.match(c.text, /自动就绪.*Before/);
+  await act(async () => { feed.event('goal_inline_turns.updated', { goalId: 'g' }); });
+  assert.match(c.text, /Before/);
   c.data.turns[0].evidenceSummary = 'After';
   await act(async () => { feed.event('goal_inline_turns.updated', { goalId: 'g' }); release(); await tick(); });
   assert.equal(c.reads, reads + 2);
   assert.match(c.text, /After/);
   assert.doesNotMatch(c.text, /Before/);
-}));
-
-test('a failed mode switch leaves co-creation usable and does not present a handoff', () => withConversation(async c => {
-  c.failWrites(true);
-  await c.click('自动');
-  assert.match(c.text, /请重试/);
-  assert.doesNotMatch(c.text, /交棒方式|跑一轮/);
-  assert.equal(c.control.dispatchBlocked, false);
-  c.failWrites(false);
-  await c.click('自动');
-  assert.match(c.text, /跑一轮/);
-  assert.doesNotMatch(c.text, /请重试/);
-}));
-
-test('a delayed snapshot cannot take the lease back from a newer SSE change', () => withConversation(async c => {
-  await act(async () => {
-    c.control.feed.event('goal_execution_mode.changed', { goalId: 'g', execution: {
-      ...c.execution, mode: 'autonomous', leaseOwner: 'core_turn', activeAutoTurnId: 'new', updatedAt: '2026-01-02',
-    } });
-    await tick();
-  });
-  assert.match(c.text, /自动运行中/);
-  assert.equal(c.control.dispatchBlocked, true);
-  assert.equal(c.control.run, undefined);
 }));
 
 test('only the gate being submitted reports progress when multiple approvals are visible', () => withConversation(async c => {
@@ -300,7 +188,7 @@ test('only the gate being submitted reports progress when multiple approvals are
 
 test('permission grants require a separate full-access confirmation and use the Goal endpoint', () => withConversation(async c => {
   assert.equal(c.root.findAllByProps({ className: 'turn-permission' }).length, 0);
-  Object.assign(c.execution, { permission: 'read_only', permissionEditable: true,
+  Object.assign(c.permissions, { permission: 'read_only',
     availablePermissions: ['read_only', 'workspace_auto', 'full_access'] });
   await c.refresh();
   await c.click('只读');
@@ -318,16 +206,15 @@ test('permission grants require a separate full-access confirmation and use the 
   })));
   assert.equal(text(c.button('完全权限')), '完全权限');
   await act(async () => {
-    c.control.feed.event('goal_execution_mode.changed', { goalId: 'g', execution: {
-      ...c.execution, permission: 'read_only', permissionEditable: false, updatedAt: '2026-02-02',
-    } });
+    Object.assign(c.permissions, { permission: 'read_only', availablePermissions: [] });
+    c.control.feed.event('goal_inline_turns.updated', { goalId: 'g' });
     await tick();
   });
   assert.equal(c.button('只读').props.disabled, true);
 }));
 
 test('permission changes respect the advertised ceiling, preserve the confirmed tier and stop on 404', () => withConversation(async c => {
-  Object.assign(c.execution, { permission: 'workspace_auto', permissionEditable: true,
+  Object.assign(c.permissions, { permission: 'workspace_auto',
     availablePermissions: ['read_only', 'workspace_auto'] });
   await c.refresh();
   for (const status of [409, 400, 404]) {
@@ -446,3 +333,73 @@ test('a legacy plan can still be deferred, while legacy tool and input gates nev
   }
   assert.equal(c.posts.length, 1);
 }));
+
+test('timeline deduplicates by identity and keeps unrelated dispatch, plan and intervening messages', () => {
+  const tasks = ['one', 'two', 'three', 'four'].map((id, i) => ({
+    task: { id, title: 'Same title', threadId: 'child-' + i, status: i === 3 ? 'awaiting_approval' : 'running' },
+  })) as ClassifiedLoopTask[];
+  const turns = ['co_create:one', 'different-id', 'co_create:four'].map((id, i) => ({
+    id, source: 'co_create', title: 'Same title', status: 'running', threadId: i === 1 ? 'child-1' : null,
+    startedAt: '2026-01-01', elapsedMs: null, tokensUsed: null, updatedAt: '2026-01-02', turnNumber: i + 1,
+  })) as DisplayTurn[];
+  const plan = interleaveTimelineOverlays([], tasks, [], turns);
+  assert.deepEqual(plan.beforeFirst.map(row => row.kind), ['goal_turns', 'goal_turns', 'dispatch', 'plan']);
+  assert.equal(plan.beforeFirst[2].key, 'dispatch:three');
+  const split = interleaveTimelineOverlays([{ turnId: 't', items: [{ kind: 'user', at: '2026-01-04' } as never] }],
+    [], [], Array.from({ length: 6 }, (_, i) => ({ ...turns[0], id: String(i), source: 'auto_turn',
+      status: 'verified', startedAt: '2026-01-0' + (i + 1) })));
+  assert.equal(split.beforeFirst[0].kind === 'goal_turns' && split.beforeFirst[0].items.length, 3);
+  assert.equal(split.afterGroup.get(0)?.length, 1);
+});
+
+test('404 reads scoped legacy progress, active managed sessions and tasks without claiming verification', async () => {
+  const saved = globalThis.fetch;
+  const paths: string[] = [];
+  globalThis.fetch = async (url, init) => {
+    assert.ok(String(url).startsWith('/api/hosts/remote/proxy/'));
+    assert.equal(init?.method ?? 'GET', 'GET');
+    paths.push(String(url));
+    if (String(url).includes('status.json')) return Response.json({ goal_filter: 'g', attention_queue: { items: [
+      { goal_id: 'g', user_todos: { done_count: 1, total_count: 2 }, agent_todos: { done_count: 2, total_count: 5 } },
+    ] } });
+    if (String(url).includes('chat/sessions')) return Response.json({ ok: true, schema_version: 'loopx_chat_session_list_v1',
+      goal_id: 'g', managed_agent_id: 'a', goal_instance_id: null, sessions: [{ session_id: 'session', goal_instance_id: null,
+        goal_id: 'g', managed_agent_id: 'a', channel_id: 'agent.a', session_mode: 'managed_runtime', active_turn_id: 'live' }] });
+    if (String(url).includes('steward/tasks')) return Response.json({ tasks: ['other', 'g', 'cancelled'].map(id => ({
+      id, title: 'Build', returnRoute: { goalId: id === 'other' ? id : 'g' }, status: id === 'cancelled' ? id : 'completed', createdAt: '2026-01-01',
+    })) });
+    return new Response('not found', { status: 404 });
+  };
+  try {
+    const feed = goalTurnFeed(new Api('', '', 'remote'), 'g');
+    await feed.load(['a']);
+    const { snapshot, readFailed } = feed.getSnapshot();
+    assert.equal(readFailed, false);
+    assert.equal(snapshot?.legacy, true);
+    assert.deepEqual(snapshot?.budget, { completedTodos: 3, totalTodos: 7 });
+    assert.deepEqual(snapshot.turns.map(t => [t.id, t.status]), [['live', 'running'], ['g', 'completed'], ['cancelled', 'cancelled']]);
+    assert.equal(paths.length, 4);
+  } finally { globalThis.fetch = saved; }
+});
+
+test('all turn labels are translated and locale sources contain no retired branding', () => {
+  const keys = (dict: typeof zh) => Object.keys(dict).filter(key => key.startsWith('turns.')).sort();
+  for (const [language, dict] of Object.entries({ zh, en, ja })) {
+    assert.deepEqual(keys(dict), keys(zh));
+    assert.ok(keys(dict).length > 0);
+    for (const key of keys(dict)) assert.ok(dict[key as keyof typeof zh]);
+    assert.ok(!readFileSync(new URL('../src/i18n/locales/' + language + '.ts', import.meta.url), 'utf8').includes(['Stitch', 'Loop'].join(' ')));
+  }
+});
+
+test('pending plans retain editing and receive their own gate without another dispatch card', () => {
+  const plan = { task: { id: 'p', planId: 'plan', status: 'awaiting_approval' } } as ClassifiedLoopTask;
+  const request: DisplayTurn = { id: 'co_create:p', title: 'Review plan', source: 'co_create', status: 'needs_user',
+    turnNumber: 1, startedAt: '', updatedAt: '', elapsedMs: null, tokensUsed: null, gate: { gateId: 'task:p', prompt: 'Proceed?' } };
+  const { beforeFirst } = interleaveTimelineOverlays([], [plan], [], [request]);
+  assert.equal(beforeFirst.length, 1);
+  const entry = beforeFirst[0];
+  assert.equal(entry.kind, 'plan');
+  assert.deepEqual(entry.gates, [request]);
+  assert.deepEqual(entry.tasks, [plan]);
+});

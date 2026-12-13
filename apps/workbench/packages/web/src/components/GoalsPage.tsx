@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from 'react';
 import type { Thread } from '../api';
-import { t } from '../i18n';
+import { t, type MessageKey } from '../i18n';
 import { hasMeaningfulGoalProgress } from '../loopx/goal-summary';
 import {
   buildGoalsDirectory,
@@ -14,7 +14,7 @@ import {
 } from '../loopx/goals-page';
 import type { LoopxAttention, LoopxGoal } from '../loopx/status';
 import { timeAgo } from '../sessions';
-import { IconClose, IconPlus, IconSearch, IconTarget } from './icons';
+import { IconClose, IconSideChat, IconPlus, IconSearch, IconTarget } from './icons';
 
 export interface GoalsPageProps {
   goals: readonly LoopxGoal[];
@@ -28,17 +28,20 @@ export interface GoalsPageProps {
   onQueryChange?: (next: string) => void;
   onRetry: () => void;
   onNewGoal?: () => void;
-  /** The title opens the Goal overview even when several worker loops are bound. */
+  /** Opens the Goal overview, or bound main chat when `onOpenGoalDetail` is supplied. */
   onOpenGoal: (item: GoalsDirectoryItem) => void;
+  /** The primary row always opens the Goal overview when supplied. */
+  onOpenGoalDetail?: (item: GoalsDirectoryItem) => void;
   /** Open this Goal’s coordinator, preserving the portfolio and worker conversations. */
-  onOpenGoalSteward: (item: GoalsDirectoryItem) => void;
+  onOpenGoalSteward?: (item: GoalsDirectoryItem) => void;
 }
 
-const FILTER_LABELS: Record<GoalsPageFilter, 'loopx.goalsPage.filterAll' | 'loopx.goalsPage.filterNeedsYou' | 'loopx.goalsPage.filterActive' | 'loopx.goalsPage.filterPaused'> = {
+const FILTER_LABELS: Record<GoalsPageFilter, MessageKey> = {
   all: 'loopx.goalsPage.filterAll',
   needs_you: 'loopx.goalsPage.filterNeedsYou',
-  active: 'loopx.goalsPage.filterActive',
-  paused: 'loopx.goalsPage.filterPaused',
+  running: 'loopx.goalsPage.filterRunning',
+  idle: 'loopx.goalsPage.filterIdle',
+  done: 'loopx.goalsPage.filterDone',
 };
 
 /**
@@ -59,6 +62,7 @@ export function GoalsPage({
   onRetry,
   onNewGoal,
   onOpenGoal,
+  onOpenGoalDetail,
   onOpenGoalSteward,
 }: GoalsPageProps) {
   const [localFilter, setLocalFilter] = useState<GoalsPageFilter>('all');
@@ -207,15 +211,15 @@ export function GoalsPage({
         </div>
       ) : (
         <ul className="goals-list" data-testid="goals-list">
-          {visible.map((item) => {
-            const tone = item.status?.tone ?? (item.isPaused ? 'paused' : 'neutral');
-            const live = Boolean(item.status?.live);
+          {visible.map((item, index) => {
+            const live = item.bucket === 'running';
+            const tone = live ? 'running' : item.needsYou ? 'attention' : item.status?.tone === 'running' ? 'neutral' : item.status?.tone;
             const disambiguator = duplicateSuffixes.get(item.goal.goalId);
             const relTime = item.updatedAt ? timeAgo(item.updatedAt, now) : '';
             const showProgress = hasMeaningfulGoalProgress(item.progress);
             const showStatus = Boolean(
               item.status
-              && (item.needsYou || item.isPaused || item.status.tone === 'issue' || item.status.tone === 'deleted' || live),
+              && (item.isPaused || item.status.tone === 'issue' || item.status.tone === 'deleted'),
             );
             const showMeta = showStatus || Boolean(item.summary) || showProgress;
 
@@ -225,6 +229,8 @@ export function GoalsPage({
                 className={`goals-list-item${item.needsYou ? ' is-needs-you' : ''}${item.isPaused ? ' is-paused' : ''}`}
                 data-goal-row={item.goal.goalId}
               >
+                {filter === 'all' && visible[index - 1]?.bucket !== item.bucket &&
+                  <h2 className="goals-bucket">{t(FILTER_LABELS[item.bucket])}</h2>}
                 <div
                   className={`goals-row${item.needsYou ? ' is-needs-you' : ''}${item.isPaused ? ' is-paused' : ''}${showMeta ? '' : ' is-quiet'}`}
                   data-tone={tone}
@@ -233,7 +239,7 @@ export function GoalsPage({
                     type="button"
                     className="goals-row-trigger"
                     data-testid={`goals-row-${item.goal.goalId}`}
-                    onClick={() => onOpenGoal(item)}
+                    onClick={() => (onOpenGoalDetail ?? onOpenGoal)(item)}
                   >
                     <span
                       className={`goals-status-dot${live ? ' is-live' : ''}`}
@@ -241,7 +247,7 @@ export function GoalsPage({
                     />
                     <span className="goals-row-body">
                       <span className="goals-row-head">
-                        <span className="goals-row-title" title={item.title}>
+                        <span className="goals-row-title" title={item.goal.title}>
                           {item.title}
                         </span>
                         {disambiguator && (
@@ -296,7 +302,20 @@ export function GoalsPage({
                       </span>
                     )}
                   </button>
-                  <button
+                  {onOpenGoalDetail && item.boundThread && <button
+                    type="button"
+                    className="icon-btn goals-row-detail-btn"
+                    data-testid={`goals-row-chat-${item.goal.goalId}`}
+                    title={t('loopx.goalsPage.openMainChat')}
+                    aria-label={`${t('loopx.goalsPage.openMainChat')} · ${item.title}`}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onOpenGoal(item);
+                    }}
+                  >
+                    <IconSideChat size={16} />
+                  </button>}
+                  {onOpenGoalSteward && <button
                     type="button"
                     className="goals-row-steward"
                     data-testid={`goals-row-steward-${item.goal.goalId}`}
@@ -304,7 +323,7 @@ export function GoalsPage({
                     onClick={() => onOpenGoalSteward(item)}
                   >
                     {t('loopx.goalSteward.title')}
-                  </button>
+                  </button>}
                 </div>
               </li>
             );

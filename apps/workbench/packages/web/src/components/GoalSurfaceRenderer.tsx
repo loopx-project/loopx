@@ -7,8 +7,7 @@
  * A daemon without the surface feature still gets a page: the default layout, built from the Goal's
  * own status, with nothing on it that pretends to be a control.
  *
- * The toolbar can explicitly request generation. An untrusted layout must ask for confirmation
- * first and cannot select the Agent, override stage, or opt into reactive updates.
+ * Only the reader toolbar can request generation. Layout actions cannot start an Agent.
  */
 import { useEffect, useId, useMemo, useRef, useState, type ReactNode } from 'react';
 import { ApiError, type Api } from '../api';
@@ -25,14 +24,14 @@ import { Dialog } from './Dialog';
 import { GoalSurfaceCanvas, type SurfaceContext } from './GoalSurfaceCatalog';
 import { GoalSurfaceInspector, type GoalSurfaceInspectorScope } from './GoalSurfaceInspector';
 import { GoalSurfaceLoop } from './GoalSurfaceLoop';
-import { IconAlertTriangle, IconCheckCircle, IconClose, IconRefresh, IconSparkle, IconSurface, IconXCircle } from './icons';
+import { IconAlertTriangle, IconCheckCircle, IconClose, IconMore, IconRefresh, IconSparkle, IconSurface, IconXCircle } from './icons';
 
 export { GoalSurfaceCanvas };
 
 const STAGE_KEYS: Record<GoalSurfaceStage, MessageKey> = { explore: 'a2ui.stage.explore', decide: 'a2ui.stage.decide', review: 'a2ui.stage.review', watch: 'a2ui.stage.watch' };
 const MODE_WORDS: Record<'observe' | 'propose' | 'pr', MessageKey> = { observe: 'a2ui.loop.mode.observe', propose: 'a2ui.loop.mode.propose', pr: 'a2ui.loop.mode.pr' };
 /** The actions that ask before they run, and where their words are. The others only read. */
-const CONFIRMED = new Set<AllowedSurfaceActionId>(['advance_stage', 'start_build', 'select_solution', 'dismiss_cycle', 'pause_loop', 'resume_loop', 'reset_surface', 'regenerate_surface']);
+const CONFIRMED = new Set<AllowedSurfaceActionId>(['advance_stage', 'start_build', 'select_solution', 'dismiss_cycle', 'pause_loop', 'resume_loop', 'reset_surface']);
 /** How many issues the refusal lists before the rest are left to the inspector. */
 const LISTED_ISSUES = 6;
 /** The actions that act on the Goal's loop. The others act on the Goal or on this page's layout. */
@@ -46,6 +45,7 @@ type Load =
     hostKey: string;
     goalId: string;
     document: GoalSurfaceDocument;
+    detail?: LoopxGoalDetail;
     exploration?: LoopxGoalDetail;
     detailFailed?: boolean;
     previous?: GoalSurfaceDocument['dataModel'];
@@ -113,7 +113,7 @@ function generationFailure(code?: string) {
   }
 }
 
-function GoalSurfaceRenderer({ api, surfaceEvent, hostId = null, token, goalId, goalTitle = '', refreshKey = 0, onClassic, onChanged, renderExploration }: {
+function GoalSurfaceRenderer({ api, surfaceEvent, hostId = null, token, goalId, goalTitle = '', refreshKey = 0, onClassic, onChanged, tools, renderExploration }: {
   api: Api;
   surfaceEvent?: GoalSurfaceChangedEvent;
   /** Host identity scoping drafts and live surface reads; null/empty for the local hub. */
@@ -126,6 +126,7 @@ function GoalSurfaceRenderer({ api, surfaceEvent, hostId = null, token, goalId, 
   refreshKey?: number;
   /** Returns to the classic tabs. */
   onClassic: () => void;
+  tools?: ReactNode;
   renderExploration?: (detail: LoopxGoalDetail, data: GoalSurfaceDocument['dataModel'], previous?: GoalSurfaceDocument['dataModel']) => ReactNode;
   onChanged?: () => void;
 }) {
@@ -141,6 +142,8 @@ function GoalSurfaceRenderer({ api, surfaceEvent, hostId = null, token, goalId, 
   const lastEvent = useRef(surfaceEvent);
   const load = snapshot?.refreshKey === refreshKey || snapshot?.actionRefreshKey === refreshKey || generating ? snapshot?.load : null;
   const [reading, setReading] = useState(false);
+  const [more, setMore] = useState(false);
+  const [exploring, setExploring] = useState(false);
   const [inspector, setInspector] = useState(false);
   const [loopDialog, setLoopDialog] = useState(false);
   const [working, setWorking] = useState<AllowedSurfaceActionId | null>(null);
@@ -165,6 +168,8 @@ function GoalSurfaceRenderer({ api, surfaceEvent, hostId = null, token, goalId, 
     if (scopeRef.current.hostKey === hostKey && scopeRef.current.goalId === goalId) return;
     scopeRef.current = { hostKey, goalId };
     setStage(null);
+    setExploring(false);
+    setMore(false);
     setOutcome(null);
     setConfirming(null);
   }, [hostKey, goalId]);
@@ -228,6 +233,7 @@ function GoalSurfaceRenderer({ api, surfaceEvent, hostId = null, token, goalId, 
         const exploration = explore && 'value' in detail && detail.value.goalId === goalId ? detail.value : undefined;
         settle({
           kind: 'ready', hostKey, goalId, document: saved.document, loops: rows, loopsSupported, writable: !api.demo, live: true,
+          detail: 'value' in detail && detail.value.goalId === goalId ? detail.value : undefined,
           exploration, detailFailed: explore && !exploration,
           unobserved: !loop && !envelope?.loop && !envelope?.activeCycle && unobservedExplore(saved.document),
           // The daemon's reason, when it refused the saved layout and sent one it made instead.
@@ -247,7 +253,7 @@ function GoalSurfaceRenderer({ api, surfaceEvent, hostId = null, token, goalId, 
         kind: 'ready',
         hostKey,
         goalId,
-        document: fallback,
+        document: fallback, detail: detail.value,
         exploration: live && !saved && fallback.stage === 'explore' && detail.value.goalId === goalId ? detail.value : undefined,
         emptyLocal: !loop && !fallback.dataModel.goal.recommendedAction && !fallback.dataModel.goal.todoProgress && !fallback.dataModel.table,
         loops: rows, loopsSupported,
@@ -263,6 +269,21 @@ function GoalSurfaceRenderer({ api, surfaceEvent, hostId = null, token, goalId, 
   const ready = load?.kind === 'ready' && load.goalId === goalId && load.hostKey === hostKey ? load : null;
   const failedLoad = load?.kind === 'failed' && load.goalId === goalId && load.hostKey === hostKey ? load : null;
   const document = ready?.document ?? null;
+  // Merge only the current Goal's typed status fields. A layout never supplies data or changes ownership.
+  const projection = useMemo(() => ready?.detail && document
+    ? synthesizeLocalGoalSurface(ready.detail, document.stage, null, document.dataModel) : null, [ready, document]);
+  const liveData = useMemo(() => {
+    if (!document || !projection || !ready?.live || ready.refused) return document?.dataModel;
+    const { status, todoProgress, recommendedAction } = projection.dataModel.goal;
+    return {
+      ...document.dataModel,
+      goal: { ...document.dataModel.goal, status, todoProgress, recommendedAction },
+      checklist: [
+        ...(projection.dataModel.checklist ?? []).map(item => ({ ...item, id: 'todo-' + item.id })),
+        ...(document.dataModel.checklist ?? []).filter(item => !item.id.startsWith('todo-')),
+      ],
+    };
+  }, [document, projection, ready]);
   const liveScope = { hostKey, goalId, refreshKey, viewed: stage ?? document?.stage ?? current };
   const liveScopeRef = useRef(liveScope);
   liveScopeRef.current = liveScope;
@@ -301,7 +322,7 @@ function GoalSurfaceRenderer({ api, surfaceEvent, hostId = null, token, goalId, 
     setOutcome(null);
     setGeneration({ status: 'generating' });
     try {
-      const answer = await api.generateGoalSurface(goalId, { stage: viewed }, controller.signal);
+      const answer = await api.generateGoalSurface(goalId, { stage: viewed, reactive: false }, controller.signal);
       if (flight.current !== controller) return;
       const saved = readGoalSurfaceDocument(answer, goalId, viewed);
       if (!('document' in saved) || saved.refused || saved.document.stage !== viewed || saved.document.source !== 'agent_override') {
@@ -333,7 +354,7 @@ function GoalSurfaceRenderer({ api, surfaceEvent, hostId = null, token, goalId, 
   };
 
   const perform = async (actionId: AllowedSurfaceActionId, payload: Record<string, unknown> = {}) => {
-    if (actionId === 'regenerate_surface') return generate();
+    if (actionId === 'regenerate_surface') return;
     const loop = ready?.loops[0] ?? null;
     const before = lastEvent.current;
     setWorking(actionId);
@@ -401,19 +422,18 @@ function GoalSurfaceRenderer({ api, surfaceEvent, hostId = null, token, goalId, 
       const mode = ready?.loops[0]?.autonomyMode ?? 'observe';
       return { title: t('a2ui.confirm.resume.title'), message: t('a2ui.confirm.resume.body', t(MODE_WORDS[mode])) };
     }
-    if (actionId === 'regenerate_surface') return { title: t('a2ui.confirm.regenerate.title'), message: t('a2ui.confirm.regenerate.body') };
     return { title: t('a2ui.confirm.reset.title'), message: t('a2ui.confirm.reset.body') };
   };
   const CONFIRM_OK: Record<AllowedSurfaceActionId, MessageKey> = {
     advance_stage: 'a2ui.confirm.advance.ok', start_build: 'a2ui.confirm.build.ok', select_solution: 'a2ui.confirm.select.ok',
     dismiss_cycle: 'a2ui.confirm.dismiss.ok', pause_loop: 'a2ui.confirm.pause.ok', resume_loop: 'a2ui.confirm.resume.ok',
-    regenerate_surface: 'a2ui.confirm.regenerate.ok', reset_surface: 'a2ui.confirm.reset.ok', run_probe: 'a2ui.action.run_probe', toggle_checklist: 'a2ui.action.toggle_checklist',
+    regenerate_surface: 'a2ui.action.regenerate_surface', reset_surface: 'a2ui.confirm.reset.ok', run_probe: 'a2ui.action.run_probe', toggle_checklist: 'a2ui.action.toggle_checklist',
     refresh_reflect: 'a2ui.action.refresh_reflect',
   };
 
   let content: ReactNode;
-  if (document && ready) {
-    const ctx: SurfaceContext = { data: document.dataModel, writable: ready.writable, busy, busyAction: working, canGenerate, run };
+  if (document && ready && liveData) {
+    const ctx: SurfaceContext = { data: liveData, detail: ready.detail, writable: ready.writable, busy, busyAction: working, run };
     content = <GoalSurfaceCanvas surface={document.surface} ctx={ctx}
       fallback={<SurfaceRefused issues={issues.length ? issues : [{ code: 'document_invalid', path: '/surface' }]} onReset={reset} onClassic={onClassic} />} />;
   } else if (failedLoad) {
@@ -428,7 +448,17 @@ function GoalSurfaceRenderer({ api, surfaceEvent, hostId = null, token, goalId, 
   }
 
   return <div className="gs" data-generating={generating ? 'true' : undefined} data-busy={reading && document ? 'true' : undefined}>
-    <div className="gs-bar">
+    <div className="gs-header">
+      {tools}
+      {canGenerate && <button type="button" className="gs-tool" data-testid="goal-surface-regenerate"
+        aria-label={t('a2ui.action.regenerate_surface')} title={t('a2ui.action.regenerate_surface')}
+        disabled={busy} onClick={() => void generate()}>
+        <IconSparkle size={14} /><span>{t('a2ui.action.regenerate_surface')}</span>
+      </button>}
+      <button type="button" className="gs-tool" aria-label={t('a2ui.more')} title={t('a2ui.more')}
+        aria-expanded={more} onClick={() => setMore(value => !value)}><IconMore size={16} /></button>
+    </div>
+    <div className="gs-bar" hidden={!more}>
       <ol className="gs-stages" aria-label={t('a2ui.stage.label')}>
         {GOAL_SURFACE_STAGES.map((name, index) => <li key={name}>
           <button type="button" className="gs-stage" data-testid={`goal-surface-stage-${name}`} aria-pressed={viewed === name}
@@ -452,11 +482,6 @@ function GoalSurfaceRenderer({ api, surfaceEvent, hostId = null, token, goalId, 
       <div className="gs-bar-tools">
         <GoalSurfaceLoop api={api} goalId={goalId} goalTitle={goalTitle} loops={ready?.loops ?? []} supported={ready?.loopsSupported ?? false}
           busy={busy} open={loopDialog} onOpen={setLoopDialog} defaultName={goalTitle} run={run} onChanged={() => onChanged?.()} />
-        {canGenerate && <button type="button" className="gs-tool" data-testid="goal-surface-regenerate"
-          aria-label={t('a2ui.action.regenerate_surface')} title={t('a2ui.action.regenerate_surface')}
-          disabled={busy} onClick={() => void generate()}>
-          <IconSparkle size={14} /><span>{t('a2ui.action.regenerate_surface')}</span>
-        </button>}
         {ready?.writable && document?.source === 'agent_override' && <button type="button" className="gs-tool"
           data-testid="goal-surface-reset" title={t('a2ui.action.reset_surface')} disabled={busy} onClick={reset}>
           {t('a2ui.confirm.reset.ok')}
@@ -474,7 +499,7 @@ function GoalSurfaceRenderer({ api, surfaceEvent, hostId = null, token, goalId, 
     {generating ? <p className="gs-generating" role="status"><IconSparkle size={14} />{t('a2ui.generation.running')}</p>
       : generation?.status === 'failed' && <p className="gs-outcome" role="alert">
         <IconXCircle size={14} /><span>{generationFailure(generation.error)}</span>
-        {canGenerate && <button type="button" className="ghost" disabled={busy} onClick={() => void generate()}>{t('common.retry')}</button>}
+
       </p>}
     {working
       ? <p className="gs-outcome" role="status">{t('a2ui.action.working')}</p>
@@ -498,8 +523,13 @@ function GoalSurfaceRenderer({ api, surfaceEvent, hostId = null, token, goalId, 
         refused={ready?.refused ?? null} writable={!!ready?.writable} busy={busy}
         onSaved={handleInspectorSaved} />
     </div>}
-    {ready?.exploration && renderExploration && !issues.length ? <>
-      {renderExploration(ready.exploration, ready.unobserved ? { goal: ready.document.dataModel.goal } : ready.document.dataModel, ready.previous)}
+    {projection && ready?.exploration && renderExploration && !issues.length ? <>
+      <GoalSurfaceCanvas surface={projection.surface} ctx={{
+        data: projection.dataModel, detail: ready.detail, writable: false, busy, busyAction: null, run,
+      }} fallback={content} />
+      <button type="button" className="gs-tool gs-explore" aria-expanded={exploring}
+        onClick={() => setExploring(value => !value)}>{t('loopx.home.explore')}</button>
+      {exploring && renderExploration(ready.exploration, ready.unobserved ? { goal: ready.document.dataModel.goal } : ready.document.dataModel, ready.previous)}
       <details className="goal-home-monitoring">
         <summary>{t('loopx.home.monitoring')}</summary>
         {content}

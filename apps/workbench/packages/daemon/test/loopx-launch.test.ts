@@ -6,7 +6,6 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, before, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { managedFixture } from './fixtures/managed-core.js';
 import { imagePathNote } from '../src/attachments.js';
 import { LoopxBindings } from '../src/adapters/loopx/binding.js';
 import { workspaceRef } from '../src/adapters/loopx/core.js';
@@ -20,15 +19,13 @@ const granted = join(root, 'a'), other = join(root, 'b');
 mkdirSync(granted); mkdirSync(other);
 const proposals = new Map<string, any>();
 let applies = 0;
-let receiver: { earlyPause: boolean; opens: number; enables: number; enabled: boolean; wrongInstance: boolean; lost: boolean; truncated?: number } | undefined;
+let receiver: { earlyPause: boolean; opens: number; enables: number; enabled: boolean; wrongInstance: boolean; lost: boolean; truncated?: number };
 const sessionId = '5'.repeat(32);
-const managed = managedFixture();
 let server: Server;
 let core: URL;
 
 before(async () => {
   server = createServer(async (req, res) => {
-    if (req.url?.startsWith('/api/chat/sessions') && !receiver) return void managed.handle(req, res);
     const chunks: Buffer[] = [];
     for await (const c of req) chunks.push(c as Buffer);
     const body = chunks.length ? JSON.parse(Buffer.concat(chunks).toString()) : null;
@@ -36,7 +33,7 @@ before(async () => {
     const url = req.url ?? '';
     if (url === '/api/chat/capabilities') return send(200, { ok: true, adapters: [
       { agent_id: 'codex', adapter_kind: 'codex_app_server', available: true, tool_calls: true, trust_scope: 'read_only' }] });
-    if (url.startsWith('/api/chat/sessions') && receiver) {
+    if (url.startsWith('/api/chat/sessions')) {
       const goal_id = [...proposals.values()].at(-1).normalized_parameters.goal_id;
       const address = { session_id: sessionId, managed_agent_id: 'codex' };
       const ok = { ok: true, ...address };
@@ -185,36 +182,6 @@ test('a confirmation cannot raise the permission it was previewed with', async (
   assert.equal(threads.length, 0);
   const done = await service.apply({ proposalId: preview.proposalId, agent: 'codex' });
   assert.equal(service.binding(done.threadId)!.permission, 'read_only');
-});
-
-test('a managed preview pins the execution owner, applies once and never starts a local writer', async () => {
-  const { service, threads, turns } = harness();
-  const input = { ...launch, cwd: granted, executionOwner: 'core_turn', managedRuntime: true, continueGoal: true, permission: 'workspace_auto' };
-  await rejects(service.preview({ ...input, permission: 'read_only' }), 400);
-  const preview = await service.preview(input);
-  const proposalId = preview.proposalId;
-  assert.equal(preview.managed, true);
-  assert.equal(proposals.get(proposalId).normalized_parameters.open_session, false);
-  const before = applies;
-  await rejects(service.apply({ proposalId }), 409, 'launch_mode_mismatch');
-  await rejects(service.apply({ proposalId, managed: true, continueGoal: false }), 409, 'launch_mode_mismatch');
-  assert.equal(applies, before);
-  const [first, second] = await Promise.all([service.apply({ proposalId, managed: true }), service.apply({ proposalId, ...input })]);
-  assert.equal(first.goalId, preview.goalId);
-  assert.equal(first.execution.leaseOwner, 'core_turn');
-  assert.deepEqual(second, first);
-  assert.equal(applies, before + 1);
-  assert.equal(managed.history.filter(r => r.body?.operation_id).length, 1);
-  assert.equal(managed.session.continue_goal, true);
-  await rejects(service.apply({ proposalId, managed: false }), 409, 'launch_mode_mismatch');
-  assert.deepEqual(threads, []);
-  assert.deepEqual(turns, []);
-  const local = await service.preview({ ...launch, cwd: granted, permission: 'workspace_auto' });
-  await rejects(service.apply({ proposalId: local.proposalId, managed: true }), 409, 'launch_mode_mismatch');
-  await service.apply({ proposalId: local.proposalId });
-  await rejects(service.apply({ proposalId: local.proposalId, managed: true }), 409, 'launch_mode_mismatch');
-  assert.equal(threads.length, 1);
-  assert.equal(turns.length, 1);
 });
 
 test('full access is a Workbench choice confirmed against the reviewed Core write grant', async () => {
@@ -497,7 +464,6 @@ test('pi and opencode adapters support workspace_auto Goal launch while rejectin
 });
 
 test('the reviewed Core launcher opens one receiver and never runs a competing local Turn, including after a pause', async () => {
-  try {
   for (const scenario of ['normal', 'lost', 'wrongInstance', 'earlyPause', 'partialSuccess', 'partialConflict']) {
     receiver = { earlyPause: scenario === 'earlyPause', opens: 0, enables: 0, enabled: false, lost: scenario === 'lost', wrongInstance: scenario === 'wrongInstance',
       truncated: scenario === 'partialSuccess' ? 200 : scenario === 'partialConflict' ? 409 : 0 };
@@ -531,7 +497,6 @@ test('the reviewed Core launcher opens one receiver and never runs a competing l
     assert.equal(receiver.enables, noWake ? 0 : 1);
     assert.deepEqual(turns, []);
   }
-  } finally { receiver = undefined; }
 });
 
 test('Core launch cannot replace a different account, permission, or longer initial message', async () => {

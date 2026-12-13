@@ -15,7 +15,7 @@
 .main:has(> .scroller > .managed-goal-page .goal-home-hero h2) > .topbar [data-goal-title] { display: none; }
 .managed-goal-page:has(.goal-home, .gs-bar) { max-width: 70rem; }
 @media (max-width: 640px) {
-  .topbar:has([data-goal-title]) .goal-reader-back span { display: none; }
+  .topbar .goal-reader-back span { display: none; }
   .main:has(> .scroller > .managed-goal-page .goal-home-hero h2) > .topbar .goal-reader-back span { display: inline; }
   .managed-goal-page:has(.goal-home, .gs-bar) { padding-block-start: 0; }
   .managed-goal-page .goal-details:has(.goal-home, .gs-bar) { margin-top: 0; }
@@ -217,3 +217,13 @@
 }
 @keyframes goal-shift { from { transform: translateY(4px); } }
 @keyframes goal-trace { from { stroke-dashoffset: 13; } }
+
+.goals-list .goals-bucket {
+  margin: 18px 0 4px; padding-inline: 12px; color: var(--muted); font-size: 13px; font-weight: 550;
+}
+
+@media (max-width: 899.98px) {
+  .app:not(.in-titlebar) .main > .topbar[data-goal-chat] {
+    height: calc(48px + env(safe-area-inset-top) + var(--lg-top-clearance, 0px));
+  }
+}

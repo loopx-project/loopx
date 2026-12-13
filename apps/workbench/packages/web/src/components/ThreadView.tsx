@@ -169,7 +169,7 @@ interface Props {
   onOpenEntity?: (target: EntityTarget) => void;
   /** Existing local task receipts interleaved chronologically into the conversation. */
   loopOverlays?: {
-    goalTurns?: Pick<TurnActions, 'control' | 'focus' | 'onExpand'>;
+    goalTurns?: Pick<TurnActions, 'control' | 'onExpand'>;
     tasks: readonly ClassifiedLoopTask[];
     agents: readonly AgentInfo[];
     onOpenChildThread: (threadId: string) => void;

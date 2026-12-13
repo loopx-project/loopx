@@ -1,11 +1,11 @@
-import type { GoalTurns } from './GoalLoopTurnStrip';
+import type { GoalTurns } from './GoalInlineTurns';
 import { useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import type { GoalSurfaceChangedEvent } from '../a2ui/goal-surface';
 import type { Api, Thread } from '../api';
 import { t } from '../i18n';
 import type { GoalSection } from '../loopx/goal-navigation';
-import { goalStatusInfo, goalTodoProgress, isPlaceholderGoalText } from '../loopx/goal-summary';
+import { goalDisplayTitle, goalStatusInfo, goalTodoProgress, hasMeaningfulGoalProgress, isPlaceholderGoalText } from '../loopx/goal-summary';
 import type { LoopxAttention, LoopxGoal } from '../loopx/status';
 import { DockPanel } from './DockPanel';
 import { GoalDetails } from './GoalDetails';
@@ -39,7 +39,7 @@ export interface GoalDetailPanelProps {
   onClose: () => void;
   onBack?: () => void;
   onBrowseFiles: (threadId: string) => void;
-  onOpenConversation?: (turnId?: string) => void;
+  onOpenConversation?: () => void;
   onOpenManagedSession?: () => void;
   onChanged: () => void;
 }
@@ -160,6 +160,8 @@ export function GoalDetailPanel({
             )}
           </div>
           <div className="goal-sidebar-controls">
+            {onOpenConversation && <button type="button" className="ghost goals-action-btn"
+              onClick={onOpenConversation}>{t('loopx.goalsPage.openMainChat')}</button>}
             {onOpenManagedSession && goal?.registeredAgents?.length ? (
               <button
                 type="button"
@@ -186,7 +188,7 @@ export function GoalDetailPanel({
           </div>
         </div>
         <h1 ref={headingRef} tabIndex={-1} className={`goal-sidebar-title${missing ? ' gone' : ''}`} title={title}>
-          {title}
+          {goalDisplayTitle(title)}
         </h1>
       </header>
       <div className="goal-sidebar-body">
@@ -194,10 +196,10 @@ export function GoalDetailPanel({
           const objective = goal?.objective && !isPlaceholderGoalText(goal.objective) ? goal.objective : null;
           return (
             <>
-              {!missing && (objective || progress) && (
+              {!missing && (objective || hasMeaningfulGoalProgress(progress)) && (
                 <div className="goal-sidebar-summary">
                   {objective && <p className="goal-sidebar-objective">{objective}</p>}
-                  {progress && (
+                  {hasMeaningfulGoalProgress(progress) && (
                     <div
                       className="loopx-card-progress goal-sidebar-progress"
                       aria-label={t('loopx.overview.todoProgress', progress.done, progress.total)}

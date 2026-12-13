@@ -233,9 +233,8 @@ export async function readOriginalHistory(target: OriginalConversation, token: s
 export async function fetchManagedExecutors(
   token: string | undefined,
   signal: AbortSignal,
-  hostId?: string | null,
 ): Promise<ManagedExecutorOption[]> {
-  const result = await get(capabilitiesPath, token, signal, hostId);
+  const result = await get(capabilitiesPath, token, signal);
   const rawAdapters = result.adapters;
   const rows: Row[] = Array.isArray(rawAdapters)
     ? rawAdapters.filter(object)

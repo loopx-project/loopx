@@ -46,6 +46,8 @@ export interface LoopxGoal {
   activationState: string;
   lifecyclePhase: string | null;
   updatedAt: string | null;
+  latestOutcome?: string | null;
+  activeRun?: boolean;
   /** The agents the core says may work this Goal, when it says any. */
   agents: string[];
   /** Registration in Core, independent of host eligibility. */
@@ -198,7 +200,29 @@ interface RawNotification {
   last_notified_at?: string | null;
 }
 
+interface RawRun {
+  goal_id?: string;
+  generated_at?: string;
+  failure_summary?: string;
+  evidence_summary?: string;
+  progress_observation?: string;
+  merge_decision?: string;
+  pr_url?: string;
+  result_status?: string;
+}
+
+function latestOutcome(goal: RawGoal): Pick<LoopxGoal, 'updatedAt' | 'latestOutcome'> {
+  const run = goal.latest_status_run ?? (Array.isArray(goal.latest_runs) ? goal.latest_runs[0] : null);
+  if (!run || run.goal_id && run.goal_id !== goal.id) return { updatedAt: text(goal.updated_at) };
+  const outcome = text(run.failure_summary) ?? text(run.merge_decision) ?? text(run.evidence_summary)
+    ?? text(run.pr_url) ?? text(run.progress_observation) ?? (run.result_status === 'failed' ? t('turns.failed') : null);
+  return { updatedAt: text(goal.updated_at) ?? text(run.generated_at), latestOutcome: outcome };
+}
+
 interface RawGoal {
+  active_run?: RawRun;
+  latest_status_run?: RawRun;
+  latest_runs?: RawRun[];
   id?: string;
   parent_goal_id?: string | null;
   display_name?: string;
@@ -337,7 +361,9 @@ export function parseLoopxStatus(payload: unknown): LoopxStatus {
     status: String(goal.status ?? goal.activation_state ?? 'unknown'),
     activationState: String(goal.activation_state ?? 'unknown'),
     lifecyclePhase: text(goal.lifecycle_phase),
-    updatedAt: text(goal.updated_at),
+    ...latestOutcome(goal),
+    ...(goal.active_run?.result_status === 'running' && (!goal.active_run.goal_id || goal.active_run.goal_id === goal.id)
+      ? { activeRun: true } : {}),
     ...registration(goal.coordination),
     agents: Array.isArray(goal.zcode_goal_eligible_agent_ids)
       ? goal.zcode_goal_eligible_agent_ids.filter((id): id is string => typeof id === 'string' && id.trim() !== '')

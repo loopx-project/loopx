@@ -34,7 +34,6 @@ export type MainDockTab = 'approvals' | 'done';
 export type MainDockInlinePanel = 'approvals' | 'in_progress' | 'unseen_done' | 'done' | null;
 
 export interface MainConversationDockProps {
-  dispatchBlocked?: boolean;
   api: Api;
   token: string | undefined;
   thread: Thread;

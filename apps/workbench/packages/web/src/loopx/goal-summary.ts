@@ -17,6 +17,10 @@ export interface GoalTodoProgress {
   percent: number;
 }
 
+export function goalDisplayTitle(raw: string): string {
+  return raw.trim().replace(/^\/(?:[^/\s]+\/)+([^/\s]+)\/?(?=\s|$)/u, '$1').replace(/\s+/g, ' ');
+}
+
 /** Matches boilerplate Goal-advancement prefixes emitted by Core todos when repeating the Goal title. */
 const GOAL_SUMMARY_PREFIX = /^(?:(推进目标直到满足|advance the goal until it is met)|(?:推进|执行|完成|处理|继续|跟进)?(?:当前)?(?:目标|任务|goal)|(?:advance|continue|work\s+on|complete|execute|pursue)\s+(?:(?:this|the)\s+)?goal|goal)\s*[:：\-–—]\s*/i;
 

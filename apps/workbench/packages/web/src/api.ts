@@ -1,4 +1,4 @@
-import type { GoalExecutionModeState, GoalInlineTurnsResponse, GoalModeRequest, GateDecision, GateOutcome, HandoffReceipt } from './loopx/goal-loop-turn';
+import type { GoalInlineTurnsResponse, GateDecision, GateOutcome } from './loopx/goal-loop-turn';
 import type { GoalBinding, GoalPermission } from './loopx/launch';
 import { parseGoalDetail, type LoopxGoalDetail } from './loopx/goal-detail';
 import { LoopxStatusError } from './loopx/status';
@@ -2366,17 +2366,9 @@ export class Api {
   }
 
   setGoalPermission(goalId: string, permission: GoalPermission): Promise<{
-    ok: true; goalId: string; permission: GoalPermission; execution: GoalExecutionModeState;
+    ok: true; goalId: string; permission: GoalPermission;
   }> {
     return this.request('POST', '/api/loopx/goals/' + encodeURIComponent(goalId) + '/permission', { permission });
-  }
-
-  setGoalExecutionMode(goalId: string, input: GoalModeRequest): Promise<HandoffReceipt & { ok: true; execution: GoalExecutionModeState }> {
-    return this.request('POST', `/api/loopx/goals/${encodeURIComponent(goalId)}/execution-mode`, input);
-  }
-
-  runGoalTurnOnce(goalId: string, executor?: string): Promise<{ ok: true; execution: GoalExecutionModeState; runId?: string | null }> {
-    return this.request('POST', `/api/loopx/goals/${encodeURIComponent(goalId)}/turns/run-once`, { executor });
   }
 
   resolveGoalGate(goalId: string, gateId: string, decision: GateDecision, answers?: Record<string, string[]>):
@@ -2402,35 +2394,8 @@ export class Api {
   }
 
   /** The surface of a Goal: the one saved for its stage, or the one the daemon made. */
-  async getGoalSurface(goalId: string, stage?: GoalSurfaceStage, signal?: AbortSignal): Promise<GoalSurfaceEnvelope> {
-    const result = await this.request<GoalSurfaceEnvelope>('GET', `/api/loopx/goal-surfaces/${encodeURIComponent(goalId)}${stage ? `?stage=${encodeURIComponent(stage)}` : ''}`, undefined, { signal });
-    if (!this.demo && signal && !signal.aborted && result.goalId === goalId && result.reactive === true) {
-      this.watchReactiveGoal(goalId, signal);
-    }
-    return result;
-  }
-
-  // The renderer aborts this read's signal on navigation or replacement. The app-wide stream
-  // already delivers changes, so this subscription only indicates a visible, opted-in Goal.
-  private watchReactiveGoal(goalId: string, signal: AbortSignal): void {
-    if (typeof document === 'undefined') return;
-    let view: AbortController | undefined;
-    let retry: ReturnType<typeof setTimeout> | undefined;
-    const stop = () => {
-      clearTimeout(retry);
-      view?.abort();
-    };
-    const connect = () => {
-      stop();
-      if (signal.aborted || document.hidden) return;
-      const current = view = new AbortController();
-      void this.stream(`/api/stream?goalId=${encodeURIComponent(goalId)}`, () => {}, current.signal)
-        .catch(error => { if (error instanceof AuthError) current.abort(); })
-        .then(() => { if (!current.signal.aborted) retry = setTimeout(connect, 2000); });
-    };
-    signal.addEventListener('abort', stop, { once: true });
-    document.addEventListener('visibilitychange', connect, { signal });
-    connect();
+  getGoalSurface(goalId: string, stage?: GoalSurfaceStage, signal?: AbortSignal): Promise<GoalSurfaceEnvelope> {
+    return this.request<GoalSurfaceEnvelope>('GET', `/api/loopx/goal-surfaces/${encodeURIComponent(goalId)}${stage ? `?stage=${encodeURIComponent(stage)}` : ''}`, undefined, { signal });
   }
 
   generateGoalSurface(goalId: string, opts: GoalSurfaceGenerateOptions = {}, signal?: AbortSignal): Promise<GoalSurfaceEnvelope> {

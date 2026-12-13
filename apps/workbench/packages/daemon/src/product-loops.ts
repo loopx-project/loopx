@@ -1973,8 +1973,16 @@ export class ProductLoopsService {
       ?? (cycle ? `Cycle ${cycle.id} updated ${cycle.updatedAt}` : loop?.lastProbedAt ? `Last probe ${loop.lastProbedAt}` : 'No observations yet');
     const kind = boundedString(detail.kind, 100) ?? loop?.goalKind ?? loop?.template ?? 'goal';
 
+    const status = boundedString(detail.status, 100);
+    const recommendedAction = boundedString(detail.active_state_next_action ?? detail.summary, 500);
+    const groups = [detail.userTodos, detail.agentTodos];
+    const complete = groups.every(group => isRecord(group) && group.complete === true);
+    const done = detail.todos?.filter(todo => ['done', 'completed', 'verified'].includes(String(todo.status))).length;
     return {
-      goal: { id: goalId, title, sinceDelta, stage, kind },
+      goal: { id: goalId, title, sinceDelta, stage, kind,
+        ...(status && { status }), ...(recommendedAction && { recommendedAction }),
+        ...(complete && detail.todos?.length ? { todoProgress: `${done}/${detail.todos.length}` } : {}),
+      },
       metric,
       ...(secondary ? { secondaryMetric: secondary } : {}),
       evidence,
@@ -2240,7 +2248,7 @@ function collectChecklist(
     const text = boundedString(todo.text ?? todo.title, 500);
     if (!id || !text) continue;
     const status = boundedString(todo.status ?? todo.state, 80) ?? 'open';
-    add(`todo-${id}`, text, boundedString(todo.owner, 80) ?? (todo.role === 'user' ? 'human' : 'agent'), ['done', 'completed', 'archived', 'accepted'].includes(status));
+    add(`todo-${id}`, text, boundedString(todo.owner, 80) ?? (todo.role === 'user' ? 'human' : 'agent'), ['done', 'completed', 'verified', 'archived', 'accepted'].includes(status));
   }
   const build = loop?.cycle?.build;
   if (build) {

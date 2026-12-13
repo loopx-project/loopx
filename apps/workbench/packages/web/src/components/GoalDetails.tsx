@@ -1,5 +1,4 @@
-import { GoalInlineTurns } from './GoalInlineTurns';
-import { GoalLoopTurnStrip, type GoalTurns } from './GoalLoopTurnStrip';
+import { TurnFeedback, TurnPermission, type GoalTurns } from './GoalInlineTurns';
 import { Fragment, lazy, Suspense, useEffect, useRef, useState, type ReactNode } from 'react';
 import type { Api, Thread } from '../api';
 import { type GoalSurfaceChangedEvent, readGoalSurfaceMode, surfaceModeStorage, writeGoalSurfaceMode } from '../a2ui/goal-surface';
@@ -339,7 +338,7 @@ export function GoalDetails({ cadenceThreadId, onOpenCadenceThread, token, goalI
   machineAvailable?: boolean;
   token?: string; goalId: string; goal?: LoopxGoal; threads: Thread[]; refreshKey?: number;
   attention?: LoopxAttention;
-  onBrowseFiles: (threadId: string) => void; onOpenConversation?: (turnId?: string) => void;
+  onBrowseFiles: (threadId: string) => void; onOpenConversation?: () => void;
   directReader?: boolean;
   /** The section a link named, open from the start. */
   section?: GoalSection | null;
@@ -357,11 +356,7 @@ export function GoalDetails({ cadenceThreadId, onOpenCadenceThread, token, goalI
     const h = thread.loopx?.handoff;
     return h?.source.goalId === goalId && h.sessionId && h.turnId ? [h] : [];
   });
-  const turnControl = machineAvailable && goalTurns?.feed.goalId === goalId
-    && (bound || directReader && goal?.registeredAgents?.length) ? goalTurns : undefined;
-  const [localTurn, selectLocalTurn] = useState<{ api: Api; goalId: string; id: string }>();
-  const localItem = !bound && localTurn?.goalId === goalId && localTurn.api === turnControl?.feed.api
-    ? turnControl?.turns.find(item => item.id === localTurn.id) : undefined;
+  const turnControl = machineAvailable && bound && goalTurns?.feed.goalId === goalId ? goalTurns : undefined;
   const boundRef = useRef(bound);
   boundRef.current = bound;
   const sectionRef = useRef(section);
@@ -479,7 +474,7 @@ export function GoalDetails({ cadenceThreadId, onOpenCadenceThread, token, goalI
   };
   const selectDirectSection = (id: GoalDetailTabId, target?: HomeTarget) => {
     setFocus(target);
-    switchSurface(false);
+    setSurface({ goalId, hostId, on: false });
     userSelectedRef.current = true;
     if (id === 'conversations') setConversationsMounted(true);
     setActiveSection(id);
@@ -494,7 +489,7 @@ export function GoalDetails({ cadenceThreadId, onOpenCadenceThread, token, goalI
   };
   const showControllerProfile = Boolean(bound?.loopx && (bound.agent === 'codex' || bound.loopx.goalAgentId === 'codex'));
   const sections: { id: GoalDetailTabId; label: string; open: boolean; body: ReactNode }[] = [
-    { id: 'overview', label: t('loopx.tabOverview'), open: section === 'overview', body: (
+    { id: 'overview', label: t(surfaceApi && directReader ? 'loopx.goalsPage.openDetail' : 'loopx.tabOverview'), open: section === 'overview', body: (
       <GoalOverviewRead
         key={JSON.stringify([hostId, goalId])}
         refreshKey={snapshot.version}
@@ -526,10 +521,10 @@ export function GoalDetails({ cadenceThreadId, onOpenCadenceThread, token, goalI
       <GoalTasks key={JSON.stringify([hostId, goalId])} token={token} goalId={goalId} focusTask={focus?.task} refreshKey={snapshot.version} readOnly={!bound} allowMonitorRunNow={Boolean(token) && !goalStopped} onOpenReport={todoId => { setSelectedReportId(todoId); setReportsFocused(true); selectDirectSection('reports'); setReportOpenNonce(n => n + 1); onSelectReport?.(todoId); }} onChanged={handleMutated} />
     ) },
     { id: 'conversations', label: t('loopx.original.title'), open: section === 'conversations', body: (
-      <OriginalConversations handoffs={handoffs} execution={turnControl?.snapshot?.execution} directReader={directReader} binding={bound?.loopx} key={goalId} token={token} goalId={goalId} agents={goal?.registeredAgents} hostTurns={goal?.hostTurns} goalStopped={goalStopped} onAgentsChanged={handleMutated} />
+      <OriginalConversations handoffs={handoffs} directReader={directReader} binding={bound?.loopx} key={goalId} token={token} goalId={goalId} agents={goal?.registeredAgents} hostTurns={goal?.hostTurns} goalStopped={goalStopped} onAgentsChanged={handleMutated} />
     ) },
     { id: 'files', label: t('loopx.tabFiles'), open: section === 'files', body: (
-      <GoalFiles token={token} goalId={goalId} threads={threads} onBrowse={onBrowseFiles} onOpenConversations={bound && onOpenConversation ? () => onOpenConversation() : undefined} />
+      <GoalFiles token={token} goalId={goalId} threads={threads} onBrowse={onBrowseFiles} onOpenConversations={bound ? onOpenConversation : undefined} />
     ) },
     { id: 'acceptance', label: t('loopx.accept.title'), open: section === 'acceptance', body: (
       goal?.goalId === goalId ? <GoalAcceptance key={goalId} token={token} goal={goal} focus={focus?.acceptance} readOnly={!bound} onAskSteward={goalStopped ? undefined : onAskSteward} /> : <p className="goal-empty" role="status">{t('loopx.goal.stateUnavailable')}</p>
@@ -557,7 +552,8 @@ export function GoalDetails({ cadenceThreadId, onOpenCadenceThread, token, goalI
     ) },
   ];
 
-  const primarySections = DIRECT_PRIMARY_TABS
+  const primaryIds = DIRECT_PRIMARY_TABS.filter(id => !surfaceApi || id !== 'overview');
+  const primarySections = primaryIds
     .map(id => sections.find(item => item.id === id))
     .filter((item): item is (typeof sections)[number] => Boolean(item));
   // Observed external host threads are real read-only content, so they keep External runs reachable without Core sessions.
@@ -570,7 +566,7 @@ export function GoalDetails({ cadenceThreadId, onOpenCadenceThread, token, goalI
     || activeSection === 'conversations'
     || conversationsMounted;
   const overflowSections = sections.filter(item =>
-    !DIRECT_PRIMARY_TABS.includes(item.id)
+    !primaryIds.includes(item.id)
     && (item.id !== 'conversations' || showConversationsInMenu),
   );
   // Keep External runs at the tail of the More menu behind a subtle separator.
@@ -581,6 +577,10 @@ export function GoalDetails({ cadenceThreadId, onOpenCadenceThread, token, goalI
   const activePanel = sections.find(item => item.id === activeSection) ?? sections[0];
   const activeOverflow = showSurface ? null : orderedOverflow.find(item => item.id === activePanel?.id) ?? null;
   const conversationsActive = !showSurface && activePanel?.id === 'conversations';
+  const permission = turnControl && <>
+    <TurnPermission key={goalId} control={turnControl} />
+    <TurnFeedback control={turnControl} />
+  </>;
   const surfaceSwitch = surfaceApi && <button
     type="button"
     className="goal-surface-switch"
@@ -588,9 +588,9 @@ export function GoalDetails({ cadenceThreadId, onOpenCadenceThread, token, goalI
     aria-pressed={showSurface}
     data-has-override={!showSurface && surfaceEvent?.goalId === goalId && surfaceEvent.source === 'agent_override' ? 'true' : undefined}
     title={t(showSurface ? 'a2ui.mode.hide' : 'a2ui.mode.show')}
-    onClick={() => switchSurface(!showSurface)}
+    onClick={() => showSurface && directReader ? openFromHome('tasks') : switchSurface(!showSurface)}
   >
-    <IconSurface size={14} /><span>{t('a2ui.mode.surface')}</span>
+    <IconSurface size={14} /><span>{t(showSurface ? directReader ? 'loopx.tabTasks' : 'a2ui.mode.hide' : 'a2ui.mode.surface')}</span>
   </button>;
 
   const surfacePanel = showSurface && surfaceApi && <Suspense fallback={<div className="gs gs-skeleton" role="status" aria-busy="true">{t('a2ui.state.loading')}</div>}>
@@ -603,6 +603,7 @@ export function GoalDetails({ cadenceThreadId, onOpenCadenceThread, token, goalI
         goalId={goalId}
         goalTitle={goal?.title}
         refreshKey={snapshot.version}
+        tools={<>{surfaceSwitch}{permission}</>}
         onClassic={() => switchSurface(false)}
         renderExploration={(detail, observations, previous) => <GoalHome observations={observations} previous={previous} token={token} goalId={goalId} detail={detail} refreshKey={snapshot.version}
           goal={goal?.goalId === goalId ? goal : undefined}
@@ -613,11 +614,6 @@ export function GoalDetails({ cadenceThreadId, onOpenCadenceThread, token, goalI
     </Suspense>;
 
   return <div className="goal-details" data-goal-detail={goalId}>
-    {turnControl && <GoalLoopTurnStrip key={goalId} control={turnControl}
-      onOpenTurn={bound ? onOpenConversation : id => selectLocalTurn(current =>
-        current?.api === turnControl.feed.api && current.goalId === goalId && current.id === id ? undefined : { api: turnControl.feed.api, goalId, id })} />}
-    {turnControl && localItem && <GoalInlineTurns key={localItem.id} items={[{ turn: localItem }]}
-      actions={{ control: turnControl }} />}
     {draft && <ExplorationDraft direction={draft} objective={goal?.objective} initialEdit={draftEdits[draft.id]}
       onClose={edit => {
         if (edit !== draftEdits[draft.id]) setDraftEdits(previous => {
@@ -629,10 +625,11 @@ export function GoalDetails({ cadenceThreadId, onOpenCadenceThread, token, goalI
         setDraft(undefined);
       }} />}
     {directReader ? <>
-      <nav className="managed-goal-sections" aria-label={t('loopx.tabs')}>
+      {!showSurface && <nav className="managed-goal-sections" aria-label={t('loopx.tabs')}>
+        {surfaceSwitch}
         {primarySections.map(item => <button type="button" key={item.id}
           data-testid={`managed-goal-tab-${item.id}`}
-          aria-current={!showSurface && activePanel?.id === item.id ? 'page' : undefined}
+          aria-current={activePanel?.id === item.id ? 'page' : undefined}
           onClick={() => selectDirectSection(item.id)}>{item.label}</button>)}
         {orderedOverflow.length > 0 && (
           <Popover
@@ -652,7 +649,7 @@ export function GoalDetails({ cadenceThreadId, onOpenCadenceThread, token, goalI
             }
           >
             {(close) => orderedOverflow.map((item, idx) => {
-              const selected = !showSurface && activePanel?.id === item.id;
+              const selected = activePanel?.id === item.id;
               return (
                 <Fragment key={item.id}>
                   {item.id === 'conversations' && idx > 0 && (
@@ -678,14 +675,12 @@ export function GoalDetails({ cadenceThreadId, onOpenCadenceThread, token, goalI
             })}
           </Popover>
         )}
-        {surfaceSwitch}
-      </nav>
+      </nav>}
       {surfacePanel}
       {(conversationsMounted || conversationsActive) && (
         <div hidden={!conversationsActive}>
           <OriginalConversations
             handoffs={handoffs}
-            execution={turnControl?.snapshot?.execution}
             directReader={directReader}
             active={conversationsActive}
             binding={bound?.loopx}
@@ -701,7 +696,7 @@ export function GoalDetails({ cadenceThreadId, onOpenCadenceThread, token, goalI
       )}
       {!showSurface && !conversationsActive && activePanel?.body}
     </> : <>
-      {surfaceSwitch && <nav className="managed-goal-sections" aria-label={t('loopx.tabs')}>{surfaceSwitch}</nav>}
+      {!showSurface && surfaceSwitch && <nav className="managed-goal-sections" aria-label={t('loopx.tabs')}>{surfaceSwitch}{permission}</nav>}
       {surfacePanel}
       {!showSurface && sections.map(item => <GoalDetailSection key={item.id} label={item.label} initiallyOpen={item.open}
         forceOpenSignal={item.id === 'reports' ? reportOpenNonce : sectionOpens[item.id]}>{item.body}</GoalDetailSection>)}

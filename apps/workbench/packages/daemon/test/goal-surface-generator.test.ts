@@ -324,3 +324,20 @@ test('Agent can prioritize failed gates, compose both read-only trees, and redra
   await assert.rejects(generator.generate('g', { stage: 'review' }, detail), { status: 422 });
   assert.equal(store.readOverride('g', 'review').revision, 2);
 });
+
+test('the default layout request exposes live Goal pointers and never renews on state changes', async () => {
+  const { generator, calls, store, loops } = harness();
+  const current = { status: 'blocked', summary: 'Confirm release',
+    userTodos: { complete: true, items: [{ id: 'a', text: 'Check release', status: 'open' }] },
+    agentTodos: { complete: true, items: [{ id: 'b', text: 'Build', status: 'verified' }] } };
+  await generator.generate('g', {}, () => current);
+  assert.equal(store.getReactiveEnabled('g'), false);
+  for (const pointer of ['/goal/status', '/goal/todoProgress', '/goal/recommendedAction', '/checklist']) {
+    assert.ok(calls[0][1].includes(pointer));
+  }
+  assert.equal(loops.buildGoalSurfaceDataModel('g', current).goal.todoProgress, '1/2');
+  current.userTodos.items[0].status = 'done';
+  assert.equal(loops.buildGoalSurfaceDataModel('g', current).goal.todoProgress, '2/2');
+  await generator.maybeGenerateReactive('g', () => 1, () => current);
+  assert.equal(calls.length, 1);
+});

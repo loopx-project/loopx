@@ -1,10 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
 import { actionGate, coreTurns, mergeTurns, workbenchGate } from '../src/adapters/loopx/inline-turns.js';
-import { GoalExecution } from '../src/adapters/loopx/execution-mode.js';
-import { LoopxBindings } from '../src/adapters/loopx/binding.js';
 import type { StewardTaskRecord } from '../src/steward-dispatch.js';
 
 // The package's node:test sweep and Vitest exercise the same contract.
@@ -34,39 +29,6 @@ test('runs exclude foreign or ungoverned rows and merge matching receipts once, 
   assert.deepEqual(turns.map(t => [t.turnNumber, t.runId]), [[1, 'earlier'], [2, 'run']]);
   assert.equal(turns[1].evidenceSummary, 'Accepted');
   assert.equal(turns[1].tokensUsed, 30);
-});
-
-test('a starting task owns the write slot across async preparation; draining survives restart and can be withdrawn', async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'goal-lease-'));
-  const open = () => new GoalExecution(dir, new LoopxBindings(join(dir, 'threads.json')), { writers: async () => [] } as never);
-  const owner = open();
-  const release = owner.reserve({ id: 'w', readonly: false, returnRoute: { goalId: 'g' } } as StewardTaskRecord);
-  await assert.rejects(owner.switch('g', { mode: 'autonomous' }), (e: any) => e.details?.execution?.activeCoCreateTasks[0]?.taskId === 'w');
-  await owner.switch('g', { mode: 'autonomous', strategy: 'drain' });
-  release!();
-  const recovered = open();
-  await assert.rejects(recovered.assertWritable('g'), (e: any) => e.details.code === 'goal_owned_by_autonomous_turn');
-  await recovered.assertWritable('other');
-  await recovered.assertWritable('g', true);
-  await recovered.switch('g', { mode: 'co_create' });
-  await open().assertWritable('g');
-  writeFileSync(join(dir, 'loopx-execution.json'), '{');
-  assert.throws(open);
-});
-
-test('a transition fences reentrant dispatch and serializes competing mode requests even on a failed Core open', async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'goal-lease-'));
-  const owner = new GoalExecution(dir, new LoopxBindings(join(dir, 'threads.json')), {
-    writers: async () => [],
-    resume: async () => { throw new Error('unavailable'); },
-  } as never);
-  const attempt = owner.switch('g', { mode: 'autonomous' }, false, 'registered');
-  await Promise.all([
-    assert.rejects(owner.assertWritable('g')),
-    assert.rejects(owner.switch('g', { mode: 'co_create' }), (e: any) => e.details.code === 'handoff_in_progress'),
-    assert.rejects(attempt, /unavailable/),
-  ]);
-  await owner.assertWritable('g');
 });
 
 test('gate reasons follow typed signals and the current turn even with misleading prompt text', () => {

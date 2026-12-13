@@ -20,6 +20,8 @@ import { formatDateTime, t, type MessageKey } from '../i18n';
 import { en } from '../i18n/locales/en';
 import type { LoopxGoalDetail } from '../loopx/goal-detail';
 import { selectGoalSummary } from '../loopx/goal-summary';
+import { countHostTurnStates } from '../loopx/status';
+import { isTaskDone } from '../loopx/tasks';
 import { statusWord } from '../loopx/launch';
 
 export type { GoalSurfaceAcceptanceTree, GoalSurfaceMountedVerifyTree } from '../../../daemon/src/a2ui-verify-tree';
@@ -1348,20 +1350,21 @@ export function synthesizeLocalGoalSurface(
   detail: LoopxGoalDetail,
   stage: GoalSurfaceStage,
   loop: GoalSurfaceLoopState | null = null,
+  observations?: GoalSurfaceDataModel,
 ): GoalSurfaceDocument {
   const rows = [
     ...detail.userTodos.items.map((item) => ({ item, owner: t('a2ui.synth.you') })),
     ...detail.agentTodos.items.map((item) => ({ item, owner: t('a2ui.synth.agent') })),
   ];
   const seen = new Set<string>();
-  const isDone = (row: (typeof rows)[number]) => row.item.status === 'done';
+  const isDone = (row: (typeof rows)[number]) => isTaskDone(row.item.status);
   // Open work first, so a long board still shows what is left; the done rows fill the rest.
   const checklist: GoalSurfaceChecklistItem[] = [];
   for (const { item, owner } of [...rows.filter((row) => !isDone(row)), ...rows.filter(isDone)]) {
     if (seen.has(item.id)) continue;
     seen.add(item.id);
     if (checklist.length === DEFAULT_CHECKLIST_ROWS) break;
-    checklist.push({ id: item.id, text: item.text, owner, done: item.status === 'done' });
+    checklist.push({ id: item.id, text: item.text, owner, done: isTaskDone(item.status) });
   }
   const todoTotal = detail.userTodos.total + detail.agentTodos.total;
   const todoDone = detail.userTodos.done + detail.agentTodos.done;
@@ -1380,16 +1383,22 @@ export function synthesizeLocalGoalSurface(
 
   const status = detail.status ?? 'unknown';
   const waitingOnYou = detail.waitingOn === 'user' || detail.waitingOn === 'owner'
-    || status === 'active_state_user_gate' || status === 'active_state_user_todo';
+    || detail.userTodos.open > 0 || status === 'active_state_user_gate' || status === 'active_state_user_todo'
+    || status === 'pending_approval' || status === 'awaiting_approval' || status === 'blocked';
   const stopped = detail.activationState === 'stopped' || status === 'stopped';
   const unreadable = status === 'unknown' || status === 'state_incomplete' || status === 'state_projection_gap' || status === 'run_artifact_missing';
-  const tone: A2UIStatusTone = waitingOnYou ? 'warn' : unreadable ? 'danger' : stopped ? 'neutral' : 'info';
+  const finished = ['done', 'completed', 'archived'].includes(status) || detail.activationState === 'archived';
+  const live = countHostTurnStates(detail.hostTurns).live > 0;
+  const stateLabel = finished ? t('loopx.goalsPage.filterDone') : stopped ? t('loopx.stoppedShort')
+    : waitingOnYou ? t('loopx.goalsPage.filterNeedsYou') : live ? t('loopx.goalsPage.filterRunning')
+    : status === 'active' || status === 'active_state_running' ? t('loopx.goalsPage.filterIdle') : statusWord(status);
+  const tone: A2UIStatusTone = waitingOnYou && !stopped && !finished ? 'warn' : unreadable ? 'danger' : stopped ? 'neutral' : 'info';
   const recommendation = selectGoalSummary(detail.title, [detail.nextAction, detail.recommendedAction]);
 
   const dataModel: GoalSurfaceDataModel = {
     goal: {
       id: detail.goalId, title: detail.title, sinceDelta: null, stage, kind: null,
-      status: statusWord(status),
+      status: stateLabel,
       recommendedAction: recommendation ?? (waitingOnYou ? t('a2ui.synth.waitingOnYou') : null),
       todoProgress: todoTotal > 0 ? t('loopx.overview.todoProgress', todoDone, todoTotal) : null,
     },
@@ -1397,7 +1406,9 @@ export function synthesizeLocalGoalSurface(
     table,
     metric: loop ? (loop.metric ?? null) : null,
     secondaryMetric: loop?.secondaryMetric ?? null,
-    evidence: loop?.evidence ?? [],
+    ...(observations?.acceptanceTree && { acceptanceTree: observations.acceptanceTree }),
+    ...(observations?.mountedVerifyTree && { mountedVerifyTree: observations.mountedVerifyTree }),
+    evidence: observations?.evidence ?? loop?.evidence ?? [],
     solutions: loop?.solutions ?? [],
     selectedSolutionId: loop?.selectedSolutionId ?? null,
     visual: loop?.visual ?? null,
@@ -1419,6 +1430,8 @@ export function synthesizeLocalGoalSurface(
 
   // The page already names the Goal; the banner leads with where the Goal stands and what is asked of its owner.
   root.push(add('StatusBanner', { tone, title: bind('/goal/status'), subtitle: bind('/goal/recommendedAction') }));
+  if (observations && dataModel.acceptanceTree) root.push(add('AcceptanceTreeCard', { tree: bind('/acceptanceTree'), compact: true }));
+  if (observations && dataModel.mountedVerifyTree) root.push(add('VerifyTreeExplorer', { mounted: bind('/mountedVerifyTree') }));
   if (loop && !recommendation && !waitingOnYou && todoTotal > 0 && !checklist.length) {
     // Todos are counted but none was listed: say how many, rather than show an empty list or nothing.
     root.push(add('StatusBanner', { tone: 'neutral', title: bind('/goal/todoProgress') }));
@@ -1457,9 +1470,12 @@ export function synthesizeLocalGoalSurface(
   if (checklist.length) {
     root.push(add('Checklist', {
       // The core may have counted more todos than it listed, or the list may be cut: the title says how many are shown.
-      title: checklist.length < todoTotal ? t('a2ui.synth.openWorkPartial', checklist.length, todoTotal) : t('a2ui.synth.openWork'),
+      title: observations ? bind('/goal/todoProgress') : checklist.length < todoTotal ? t('a2ui.synth.openWorkPartial', checklist.length, todoTotal) : t('a2ui.synth.openWork'),
       items: bind('/checklist'),
     }));
+  }
+  if (observations && !checklist.length && todoTotal > 0) {
+    root.push(add('StatusBanner', { tone: 'neutral', title: bind('/goal/todoProgress') }));
   }
   if (table) root.push(add('DataTable', { ...(loop?.table ? {} : { title: t('a2ui.synth.monitors') }), table: bind('/table') }));
 
@@ -1506,14 +1522,14 @@ export function surfaceModeStorage(): SurfaceModeStorage | null {
 
 const modeScope = (hostId: string | null | undefined, goalId: string): string => `${hostId ? `${hostId}:` : ''}${goalId}`;
 
-/** True only when this Goal was switched to the surface on this device. Anything else is the classic tabs. */
+/** A reader defaults to the live view unless explicitly switched to details on this host. */
 export function readGoalSurfaceMode(storage: SurfaceModeStorage | null | undefined, hostId: string | null | undefined, goalId: string): boolean {
   try {
     const parsed: unknown = JSON.parse(storage?.getItem(GOAL_SURFACE_MODE_KEY) ?? 'null');
     const goals = isRecord(parsed) ? own(parsed, 'on') : null;
-    return isRecord(goals) && own(goals, modeScope(hostId, goalId)) === true;
+    return !isRecord(goals) || own(goals, modeScope(hostId, goalId)) !== false;
   } catch {
-    return false;
+    return true;
   }
 }
 
@@ -1525,8 +1541,8 @@ export function writeGoalSurfaceMode(storage: SurfaceModeStorage | null | undefi
     // No prototype: a Goal id is whatever the core says, and must only ever become one own key.
     const goals: Record<string, boolean> = Object.assign(Object.create(null) as Record<string, boolean>, isRecord(saved) ? saved : {});
     const scope = modeScope(hostId, goalId);
-    if (on) goals[scope] = true;
-    else delete goals[scope];
+    if (on) delete goals[scope];
+    else goals[scope] = false;
     storage.setItem(GOAL_SURFACE_MODE_KEY, JSON.stringify({ on: goals }));
   } catch {
     // Storage can be blocked: the choice then lasts for this page only.

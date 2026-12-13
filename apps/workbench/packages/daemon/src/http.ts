@@ -187,16 +187,7 @@ function sendJson(res: ServerResponse, status: number, body: unknown): void {
 
 function sendError(res: ServerResponse, err: unknown): void {
   if (err instanceof HttpError) {
-    let error = err.message;
-    const language = res.req.headers['accept-language']?.slice(0, 2).toLowerCase();
-    if (err.details?.code === 'handoff_required') {
-      if (language === 'en') error = 'Wait for active tasks to finish or pause them before switching to Automatic.';
-      if (language === 'ja') error = 'タスクの終了を待つか、一時停止してから自動に切り替えてください。';
-    } else if (err.details?.code === 'goal_owned_by_autonomous_turn') {
-      if (language === 'en') error = 'Switch back to Co-create before assigning a task with write access.';
-      if (language === 'ja') error = '書き込みを伴うタスクを依頼する前に、共創に戻してください。';
-    }
-    sendJson(res, err.status, { ...err.details, error });
+    sendJson(res, err.status, { ...err.details, error: err.message });
     return;
   }
   const message = err instanceof Error ? err.message : 'internal error';
@@ -289,20 +280,6 @@ export function normalizePreviewOrigins(raw: readonly string[] | string | undefi
   return [...seen].sort();
 }
 
-// Desktop VS Code nests its webview inside the vscode-app window. CSP checks both ancestors.
-const PLUGIN_EMBED_FRAME_ANCESTORS =
-  "'self' http://localhost:* https://localhost:* http://127.0.0.1:* https://127.0.0.1:* vscode-webview: vscode-file://vscode-app chrome-extension: moz-extension:";
-
-function allowsPluginEmbedFrame(req: IncomingMessage, url: URL): boolean {
-  const embed = url.searchParams.get('embed');
-  if (embed === '0' || embed === 'full') return false;
-  return req.headers['x-loopx-surface'] === 'plugin'
-    || req.headers['sec-fetch-dest'] === 'iframe'
-    || embed === 'plugin'
-    || embed === '1'
-    || url.searchParams.get('surface') === 'plugin';
-}
-
 /**
  * Strict Content-Security-Policy for the Workbench SPA HTML shell: blocks inline/eval script
  * execution and cross-origin embedding while permitting same-origin assets, blobs, WebSockets,
@@ -313,7 +290,6 @@ export function workbenchSpaCsp(
   hostHeader?: string,
   previewPort?: number | null,
   allowedOrigins?: readonly string[],
-  allowPluginEmbed = false,
 ): string {
   const frameSources = new Set<string>(["'self'", 'blob:', ...LOOPBACK_PREVIEW_FRAME_SOURCES]);
   if (typeof previewPort === 'number' && Number.isInteger(previewPort) && previewPort > 0 && previewPort <= 65535) {
@@ -339,7 +315,7 @@ export function workbenchSpaCsp(
     "object-src 'none'",
     "base-uri 'self'",
     "form-action 'self'",
-    `frame-ancestors ${allowPluginEmbed ? PLUGIN_EMBED_FRAME_ANCESTORS : "'none'"}`,
+    "frame-ancestors 'none'",
   ].join('; ');
 }
 
@@ -347,11 +323,10 @@ function serveStatic(
   req: IncomingMessage,
   res: ServerResponse,
   webDir: string,
-  url: URL,
+  urlPath: string,
   previewPort?: number | null,
   previewAllowedOrigins?: readonly string[],
 ): void {
-  const urlPath = url.pathname;
   let rel: string;
   try {
     rel = urlPath === '/' ? 'index.html' : decodeURIComponent(urlPath.slice(1));
@@ -380,9 +355,8 @@ function serveStatic(
     'X-Content-Type-Options': 'nosniff',
   };
   if (ext === '.html') {
-    const embedFrame = allowsPluginEmbedFrame(req, url);
-    headers['Content-Security-Policy'] = workbenchSpaCsp(req.headers.host, previewPort, previewAllowedOrigins, embedFrame);
-    if (!embedFrame) headers['X-Frame-Options'] = 'DENY';
+    headers['Content-Security-Policy'] = workbenchSpaCsp(req.headers.host, previewPort, previewAllowedOrigins);
+    headers['X-Frame-Options'] = 'DENY';
     headers['Referrer-Policy'] = 'no-referrer';
   }
   res.writeHead(200, headers);
@@ -492,14 +466,10 @@ export function createHttpServer(deps: HttpDeps): Server {
     const url = new URL(req.url ?? '/', 'http://localhost');
     const path = url.pathname;
     const method = req.method ?? 'GET';
-    // Surface is diagnostic only. Never echo an arbitrary header, URL or project path.
-    if (req.headers['x-loopx-surface'] === 'plugin') res.setHeader('X-LoopX-Surface', 'plugin');
-    else if (req.headers['sec-fetch-dest'] === 'iframe') res.setHeader('X-LoopX-Surface', 'iframe');
-
     if (path.startsWith('/pets/') && (method === 'GET' || method === 'HEAD') && pets.serve(path, res)) return;
     if (!path.startsWith('/api/')) {
       if (webDir && (method === 'GET' || method === 'HEAD')) {
-        return serveStatic(req, res, webDir, url, deps.previewPort, previewAllowedOrigins);
+        return serveStatic(req, res, webDir, path, deps.previewPort, previewAllowedOrigins);
       }
       res.writeHead(404).end();
       return;
@@ -2024,8 +1994,8 @@ export function createHttpServer(deps: HttpDeps): Server {
       const offExtensions = extensions?.onChange(() =>
         writeEvent(res, { threadId: '', seq: 0, turnId: null, type: 'extensions.changed', ts: new Date().toISOString(), data: {} }),
       );
-      const offGoals = deps.loopx?.execution?.subscribe((type, data) =>
-        writeEvent(res, { threadId: '', seq: 0, turnId: null, type, ts: new Date().toISOString(), data }));
+      const offGoals = deps.loopx?.inlineTurns?.subscribe(goalId =>
+        writeEvent(res, { threadId: '', seq: 0, turnId: null, type: 'goal_inline_turns.updated', ts: new Date().toISOString(), data: { goalId } }));
       const offSurfaces = deps.loops?.subscribeSurface(data =>
         writeEvent(res, { threadId: '', seq: 0, turnId: null, type: 'goal_surface.changed', ts: new Date().toISOString(), data }),
       deps.generator);

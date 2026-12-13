@@ -6,7 +6,7 @@ import { Composer, prefillComposerDraft } from '../src/components/Composer';
 import { GoalHome } from '../src/components/GoalHome';
 import { GoalInlineTurns } from '../src/components/GoalInlineTurns';
 import { GoalItemActions } from '../src/components/GoalItemActions';
-import type { GoalTurns } from '../src/components/GoalLoopTurnStrip';
+import type { GoalTurns } from '../src/components/GoalInlineTurns';
 import { GoalTasks } from '../src/components/GoalTasks';
 import { parseGoalDetail } from '../src/loopx/goal-detail';
 

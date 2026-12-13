@@ -23,7 +23,7 @@ import {
   type GoalsPageFilter,
 } from '../src/loopx/goals-page.js';
 import { legacyGoalRoute } from '../src/loopx/goal-navigation.js';
-import type { LoopxAttention, LoopxGoal } from '../src/loopx/status.js';
+import { parseLoopxStatus, type LoopxAttention, type LoopxGoal } from '../src/loopx/status.js';
 
 (globalThis as unknown as { React: typeof React }).React = React;
 
@@ -79,7 +79,7 @@ function collectText(node: unknown): string {
   return '';
 }
 
-test('buildGoalsDirectory sorts needs_you -> live -> active -> paused and computes honest filter counts without managed jargon', () => {
+test('buildGoalsDirectory sorts needs_you -> running -> idle and computes honest filter counts without managed jargon', () => {
   const goals: LoopxGoal[] = [
     sampleGoal({ goalId: 'g-paused', title: 'Paused migration', status: 'stopped', activationState: 'stopped', updatedAt: '2026-12-08T12:00:00Z' }),
     sampleGoal({ goalId: 'g-idle', title: 'Steady docs', status: 'active_state_agent_todo', updatedAt: '2026-12-08T11:00:00Z' }),
@@ -126,15 +126,12 @@ test('buildGoalsDirectory sorts needs_you -> live -> active -> paused and comput
   assert.equal(items[2]!.status?.live, false, 'stored active status without observed open turn never shows live');
 
   const counts = countGoalsByFilter(items);
-  assert.deepEqual(counts, { all: 4, needs_you: 1, active: 3, paused: 1 });
-  assert.deepEqual(visibleGoalFilterIds(counts), ['all', 'needs_you', 'active', 'paused']);
-  assert.deepEqual(visibleGoalFilterIds({ all: 3, needs_you: 0, active: 3, paused: 0 }), ['all', 'active']);
-  assert.equal(resolveActiveGoalFilter('paused', { all: 3, needs_you: 0, active: 3, paused: 0 }), 'all');
-  assert.equal(resolveActiveGoalFilter('needs_you', { all: 3, needs_you: 0, active: 3, paused: 1 }), 'all');
-  assert.equal(resolveActiveGoalFilter('paused', { all: 3, needs_you: 0, active: 2, paused: 1 }), 'paused');
-
+  assert.deepEqual(counts, { all: 4, needs_you: 1, running: 1, idle: 2, done: 0 });
+  assert.deepEqual(visibleGoalFilterIds(counts), ['all', 'needs_you', 'running', 'idle']);
+  assert.equal(resolveActiveGoalFilter('done', counts), 'all');
+  assert.equal(resolveActiveGoalFilter('idle', counts), 'idle');
   assert.deepEqual(filterGoalsDirectory(items, 'needs_you', '').map((i) => i.goal.goalId), ['g-needs']);
-  assert.deepEqual(filterGoalsDirectory(items, 'paused', '').map((i) => i.goal.goalId), ['g-paused']);
+  assert.deepEqual(filterGoalsDirectory(items, 'idle', '').map((i) => i.goal.goalId), ['g-idle', 'g-paused']);
   assert.deepEqual(filterGoalsDirectory(items, 'all', 'chaos-verifier').map((i) => i.goal.goalId), ['g-needs']);
   assert.deepEqual(filterGoalsDirectory(items, 'all', 'g-live').map((i) => i.goal.goalId), ['g-live']);
   assert.deepEqual(filterGoalsDirectory(items, 'all', 'workspace/demo').map((i) => i.goal.goalId), ['g-needs'], 'search indexes bound workspace path');
@@ -178,8 +175,9 @@ test('needs-you parity and reader hashes survive reloads including the Goal stew
   const items = buildGoalsDirectory([gateOnly, stoppedWithStaleAtt], [staleAttention], []);
   const counts = countGoalsByFilter(items);
   assert.equal(counts.needs_you, 1);
-  assert.equal(counts.paused, 1);
+  assert.equal(counts.idle, 1);
   assert.equal(directoryNeedsYouIds([gateOnly, stoppedWithStaleAtt], [staleAttention]).size, 1);
+  assert.equal(countNeedsYouGoals([gateOnly, stoppedWithStaleAtt], [staleAttention]), 1);
 
   assert.equal(goalReaderHash('goal/alpha 1'), '#/goals/goal%2Falpha%201/overview');
   const hash = goalReaderHash('goal/alpha 1', 'overview');
@@ -200,9 +198,9 @@ test('needs-you parity and reader hashes survive reloads including the Goal stew
   // App.tsx wires GoalDetails directReader onSectionChange back into goalRequest strictly on the goals view.
   const appSource = readFileSync(new URL('../src/App.tsx', import.meta.url), 'utf8');
   const backStrip = appSource.slice(appSource.indexOf('const backStrip ='), appSource.indexOf('const canCompact ='));
-  assert.match(backStrip, /fromGoalsThread/);
+  assert.doesNotMatch(backStrip, /fromGoalsThread/);
   assert.doesNotMatch(backStrip, /readerGoalId/);
-  assert.match(appSource, /readerGoalId \? \(\s*<button[^>]+goal-reader-back[^>]+onClick=\{openGoalsPage\}/);
+  assert.match(appSource, /readerGoalId \|\| fromGoalsThread \? \(\s*<button[^>]+goal-reader-back[^>]+onClick=\{openGoalsPage\}/);
   const homeStyles = readFileSync(new URL('../src/components/goal-home.css', import.meta.url), 'utf8');
   assert.match(homeStyles, /\.managed-goal-page \.goal-home-hero h2\) > \.topbar \[data-goal-title\] \{ display: none/);
   assert.match(appSource, /onSectionChange=\{view === 'goals' \? \(nextSection\) => \{[\s\S]*?syncGoalReaderSection\(prev, readerGoalId, nextSection\)/);
@@ -313,7 +311,7 @@ test('GoalsPage omits employee jargon, hides 0/1 and boilerplate lines, hides ze
     sampleGoal({
       goalId: '77c901af-8e23-419b-904d-5e1a8b63c204',
       title: 'Cold archive lifecycle study',
-      status: 'stopped',
+      status: 'archived',
       activationState: 'stopped',
     }),
   ];
@@ -333,6 +331,7 @@ test('GoalsPage omits employee jargon, hides 0/1 and boilerplate lines, hides ze
     }),
   ];
   const opened: GoalsDirectoryItem[] = [];
+  const detailOpened: GoalsDirectoryItem[] = [];
   const stewardOpened: GoalsDirectoryItem[] = [];
   const filterChanges: GoalsPageFilter[] = [];
   let retries = 0;
@@ -348,6 +347,7 @@ test('GoalsPage omits employee jargon, hides 0/1 and boilerplate lines, hides ze
       onFilterChange(next) { filterChanges.push(next); },
       onRetry() { retries += 1; },
       onOpenGoal(item) { opened.push(item); },
+      onOpenGoalDetail(item) { detailOpened.push(item); },
       onOpenGoalSteward(item) { stewardOpened.push(item); },
     }));
   });
@@ -361,27 +361,36 @@ test('GoalsPage omits employee jargon, hides 0/1 and boilerplate lines, hides ze
 
   // No managed filter tab exists.
   assert.equal(renderer.root.findAllByProps({ 'data-testid': 'goals-filter-managed' }).length, 0);
-  // Both needs_you and paused tabs exist while non-empty.
+  // Both needs_you and done tabs exist while non-empty.
   assert.equal(renderer.root.findAllByProps({ 'data-testid': 'goals-filter-needs_you' }).length, 1);
-  assert.equal(renderer.root.findAllByProps({ 'data-testid': 'goals-filter-paused' }).length, 1);
+  assert.equal(renderer.root.findAllByProps({ 'data-testid': 'goals-filter-done' }).length, 1);
 
   // Quiet placeholder row omits second meta line completely.
   const quietRow = renderer.root.findByProps({ 'data-goal-row': goals[1]!.goalId });
   assert.equal(quietRow.findAllByProps({ className: 'goals-row-meta' }).length, 0);
 
-  // Independent sibling buttons choose the overview and this Goal's steward.
+  // Independent sibling buttons choose the overview, chat shortcut, and this Goal's steward.
+  let stopped = false;
   await act(async () => {
     renderer.root.findByProps({ 'data-testid': `goals-row-${goals[0]!.goalId}` }).props.onClick();
+    assert.equal(detailOpened.length, 1);
+    assert.equal(opened.length, 0);
+    renderer.root.findByProps({ 'data-testid': `goals-row-chat-${goals[0]!.goalId}` }).props.onClick({
+      stopPropagation() { stopped = true; },
+    });
     renderer.root.findByProps({ 'data-testid': `goals-row-steward-${goals[0]!.goalId}` }).props.onClick();
   });
+  assert.equal(stopped, true);
+  assert.equal(detailOpened.length, 1);
+  assert.equal(detailOpened[0]!.goal.goalId, goals[0]!.goalId);
   assert.equal(opened.length, 1);
   assert.equal(opened[0]!.goal.goalId, goals[0]!.goalId);
   assert.equal(stewardOpened.length, 1);
   assert.equal(stewardOpened[0]!.goal.goalId, goals[0]!.goalId);
 
-  // Select paused filter, then remove all paused goals -> paused tab hides & filter auto-falls back to all.
+  // Select done filter, then remove all archived goals -> done tab hides & filter auto-falls back to all.
   await act(async () => {
-    renderer.root.findByProps({ 'data-testid': 'goals-filter-paused' }).props.onClick();
+    renderer.root.findByProps({ 'data-testid': 'goals-filter-done' }).props.onClick();
   });
   assert.equal(renderer.root.findAllByProps({ className: 'goals-row-trigger' }).length, 1);
 
@@ -396,10 +405,11 @@ test('GoalsPage omits employee jargon, hides 0/1 and boilerplate lines, hides ze
       onFilterChange(next) { filterChanges.push(next); },
       onRetry() { retries += 1; },
       onOpenGoal(item) { opened.push(item); },
+      onOpenGoalDetail(item) { detailOpened.push(item); },
       onOpenGoalSteward(item) { stewardOpened.push(item); },
     }));
   });
-  assert.equal(renderer.root.findAllByProps({ 'data-testid': 'goals-filter-paused' }).length, 0);
+  assert.equal(renderer.root.findAllByProps({ 'data-testid': 'goals-filter-done' }).length, 0);
   assert.equal(renderer.root.findAllByProps({ 'data-testid': 'goals-filter-needs_you' }).length, 0);
   assert.equal(filterChanges.at(-1), 'all');
   assert.equal(renderer.root.findAllByProps({ className: 'goals-row-trigger' }).length, 2);
@@ -433,4 +443,23 @@ test('GoalsPage omits employee jargon, hides 0/1 and boilerplate lines, hides ze
   assert.equal(retries, 1);
 
   await act(async () => { renderer.unmount(); });
+});
+
+test('only live work runs, and noisy idle titles remain searchable alongside their last outcome', () => {
+  const title = '/workspace/example/.local/handoffs/HANDOFF.md   Review the release';
+  const { goals } = parseLoopxStatus({ run_history: { goals: [
+    ...Array.from({ length: 22 }, (_, i) => ({ id: 'g' + i, title, status: 'active',
+      latest_status_run: { evidence_summary: 'PR #42 checks passed', generated_at: '2026-04-02T12:00:00Z' } })),
+    { id: 'gate', title: 'Choose', status: 'pending_approval' },
+    { id: 'stuck', title: 'Blocked', status: 'blocked' },
+    { id: 'done', title: 'Review', status: 'completed' },
+  ] } });
+  const items = buildGoalsDirectory(goals, [sampleAttention({ goalId: 'done', waitingOn: 'user' })],
+    [{ ...sampleThread('main', 'g1'), status: 'running' }, { ...sampleThread('wait', 'g2'), waiting: true }]);
+  assert.deepEqual(countGoalsByFilter(items), { all: 25, needs_you: 3, running: 1, idle: 20, done: 1 });
+  const match = filterGoalsDirectory(items, 'idle', '.local/handoffs')[0];
+  assert.equal(match.title, 'HANDOFF.md Review the release');
+  assert.equal(match.goal.title, title);
+  assert.equal(match.summary, 'PR #42 checks passed');
+  assert.equal(match.updatedAt, '2026-04-02T12:00:00Z');
 });

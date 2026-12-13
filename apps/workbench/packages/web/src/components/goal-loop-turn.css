@@ -1,4 +1,4 @@
-.turn-strip, .turn-stack {
+.turn-stack {
   --turn-blue: color-mix(in srgb, var(--chart-1) 84%, var(--text));
   --turn-violet: color-mix(in srgb, var(--usage-cache-write) 79%, var(--text));
   --turn-amber: color-mix(in srgb, var(--warn) 83%, var(--text));
@@ -9,23 +9,7 @@
   font-variant-numeric: tabular-nums;
   overflow-wrap: anywhere;
 }
-.turn-strip {
-  flex: none;
-  font-size: 12px;
-  color: var(--muted);
-  padding-block: 4px 8px;
-  border-bottom: 1px solid var(--border);
-  background: var(--bg);
-}
-.main > .turn-strip {
-  position: relative;
-  z-index: 3;
-  align-self: center;
-  width: min(var(--content-w), 100% - 32px);
-  max-height: 40dvh;
-  overflow: auto;
-}
-.turn-strip button, .turn-stack button, .turn-switch button, .turn-links a {
+.turn-stack button, .turn-links a {
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -38,42 +22,31 @@
   border-radius: var(--radius-sm);
   line-height: 1.4;
 }
-.turn-strip svg, .turn-stack svg { flex: none; }
-.turn-strip button:hover:enabled, .turn-stack button:hover:enabled, .turn-switch button:hover:enabled { background-color: var(--hover); }
-.turn-strip button:focus-visible, .turn-stack button:focus-visible { outline-offset: -2px; }
-.turn-strip .turn-primary, .turn-stack .turn-primary {
+.turn-stack svg { flex: none; }
+.turn-stack button:hover:enabled { background-color: var(--hover); }
+.turn-stack button:focus-visible { outline-offset: -2px; }
+.turn-stack .turn-primary {
   background: var(--accent);
   color: var(--accent-fg);
   font-weight: 550;
   padding-inline: 11px;
 }
-.turn-strip .turn-primary:hover:enabled, .turn-stack .turn-primary:hover:enabled { background: color-mix(in srgb, var(--accent) 85%, var(--bg)); }
-.turn-strip .turn-secondary, .turn-stack .turn-secondary {
+.turn-stack .turn-primary:hover:enabled { background: color-mix(in srgb, var(--accent) 85%, var(--bg)); }
+.turn-stack .turn-secondary {
   border: 1px solid var(--border-strong);
   color: var(--text);
   background: var(--surface);
 }
-.turn-strip-line, .turn-auto-actions, .turn-handoff, .turn-links, .turn-gate > div, .turn-handoff strong, .turn-recent {
+.turn-links, .turn-gate > div {
   display: flex;
   align-items: center;
   gap: 8px;
   min-width: 0;
 }
-.turn-strip-line, .turn-handoff, .turn-links, .turn-gate > div { flex-wrap: wrap; }
-.turn-switch { display: inline-flex; align-self: flex-start; gap: 2px; padding: 3px; background: var(--user-bg); border-radius: var(--radius); }
-.empty-loop-start > .turn-switch { align-self: center; margin-top: 10px; }
-.turn-switch button { font-size: 13px; font-weight: 500; color: var(--muted); padding-inline: 11px; }
-.turn-switch [aria-pressed=true] { color: var(--text); background: var(--surface); opacity: 1; box-shadow: var(--shadow-selected); font-weight: 600; }
-.turn-switch [aria-pressed=true] svg { color: var(--chart-1); }
-.turn-switch button:first-child[aria-pressed=true] svg { color: var(--usage-cache-write); }
-.turn-auto-actions { flex: 0 1 auto; gap: 4px; white-space: nowrap; }
-.turn-strip-line .pop { max-width: 100px; min-width: 0; flex-shrink: 1; }
-.turn-auto-actions .turn-primary { flex-shrink: 0; }
-.turn-executor span, .turn-stop, .turn-recent span, .turn-title strong { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
-.turn-strip .turn-executor { padding-inline: 5px; font-size: inherit; }
-.turn-live, .turn-ready { display: inline-flex; align-items: center; gap: 5px; }
-.turn-live, .turn-links a, .turn-links button { color: var(--turn-blue); }
-.turn-live::before, .turn-ready::before, .turn-gate strong::before {
+.turn-links, .turn-gate > div { flex-wrap: wrap; }
+.turn-title strong { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.turn-links a, .turn-links button { color: var(--turn-blue); }
+.turn-gate strong::before {
   content: '';
   display: inline-block;
   width: 6px;
@@ -81,20 +54,7 @@
   border-radius: var(--radius-pill);
   background: currentColor;
 }
-.turn-ready::before { background: var(--positive); }
-@media (prefers-reduced-motion: no-preference) {
-  .turn-live::before { animation: turn-breathe 1.7s ease-in-out infinite; }
-}
-@keyframes turn-breathe { 50% { opacity: .45; box-shadow: 0 0 0 3px color-mix(in srgb, currentColor 16%, transparent); } }
-.turn-strip .turn-budget { margin-left: auto; gap: 12px; white-space: nowrap; padding-inline: 4px; min-width: 0; }
-.turn-stop { max-width: 130px; }
-.turn-meter { display: inline-flex; gap: 6px; align-items: center; color: var(--text); font-weight: 550; }
-.turn-meter i { display: block; border-radius: var(--radius-pill); height: 5px; width: 54px; background: var(--active); }
-.turn-meter i i { background: var(--turn-blue); }
-.turn-budget-detail { text-align: end; padding: 4px; white-space: pre-wrap; }
-.turn-skeleton { display: block; height: 36px; width: 142px; border-radius: var(--radius); background: var(--user-bg); }
-.turn-strip [role=alert], .turn-wait { color: var(--turn-amber); }
-.turn-handoff, .turn-gate {
+.turn-gate {
   padding: 12px 14px;
   background: var(--turn-wash);
   color: var(--text);
@@ -103,10 +63,7 @@
   margin-top: 8px;
   font-size: 13px;
 }
-.turn-handoff strong, .turn-gate strong { color: var(--turn-amber); font-weight: 600; }
-.turn-recent { margin-top: 4px; gap: 2px; }
-.turn-recent button { min-width: 0; flex: 1; justify-content: start; }
-.turn-recent b { flex: none; white-space: nowrap; font-weight: 500; color: var(--turn-blue); }
+.turn-gate strong { color: var(--turn-amber); font-weight: 600; }
 .turn-stack { display: grid; gap: 10px; }
 .thread .turn-stack + .turn-stack { margin-top: -6px; }
 .inline-turn { --turn-ink: var(--turn-blue); min-width: 0; }
@@ -138,10 +95,6 @@
 .turn-links:not(:empty), .turn-steps { font-size: 13px; margin-top: 10px; }
 .turn-steps { display: flex; gap: 12px; color: var(--muted); }
 .turn-steps [aria-current] { color: var(--text); font-weight: 600; }
-.turn-affected { width: 100%; color: var(--text); }
-.turn-receipt { display: flex; gap: 8px; color: var(--text); }
-.turn-receipt span { flex: 1; min-width: 0; color: var(--muted); }
-.turn-receipt span, .turn-affected > div { white-space: nowrap; text-overflow: ellipsis; overflow: hidden; }
 .turn-gate input {
   flex: 1 1 12em;
   min-width: 0;
@@ -154,23 +107,8 @@
 .turn-gate strong::before { margin-right: 7px; }
 .turn-gate p { white-space: pre-wrap; margin: 8px 0 12px; font-size: 14px; line-height: 1.6; }
 .turn-earlier { justify-self: center; color: var(--muted); font-size: 13px; }
-@container (max-width: 700px) {
-  .turn-strip-line { gap: 3px 6px; }
-  .turn-strip .turn-budget { width: 100%; justify-content: space-between; gap: 6px; }
-  .turn-auto-actions { flex: 1; justify-content: end; }
-  .turn-handoff strong { width: 100%; }
-  .turn-skeleton { height: 65px; }
-}
 @container (max-width: 480px) {
-  .turn-strip .turn-switch button { padding-inline: 7px; min-height: 34px; }
-  .turn-strip .turn-switch svg { display: none; }
-  .turn-strip .turn-auto-actions { max-width: 100%; flex-wrap: wrap; }
-  .turn-strip .turn-budget { flex-wrap: wrap; }
-  .turn-strip .turn-permission { min-height: 36px; }
-  .turn-strip .turn-auto-actions .pop { max-width: 80px; }
-  .turn-strip .turn-primary, .turn-stack .turn-primary, .turn-secondary, .turn-links button { min-height: 36px; padding-inline: 8px; }
-  .turn-meter i { width: 34px; }
-  .turn-stop { flex: 1; text-align: end; }
+  .turn-stack .turn-primary, .turn-secondary, .turn-links button { min-height: 36px; padding-inline: 8px; }
   .turn-stack .turn-summary { gap: 8px; padding: 12px 10px; }
   .turn-mark { height: 30px; width: 30px; }
   .turn-title, .turn-meta { gap: 6px; }
@@ -178,8 +116,7 @@
   .turn-detail dl > div { display: block; }
 }
 
-.turn-strip-line > .pop:has(.turn-permission) { max-width: 100%; flex: none; }
-.turn-strip .turn-permission {
+.managed-goal-sections .turn-permission {
   background: var(--surface);
   color: var(--text);
   font-size: 13px;
@@ -187,7 +124,7 @@
   border: 1px solid var(--border);
   border-radius: var(--radius-pill);
 }
-.turn-strip .turn-permission:disabled { opacity: 1; color: var(--muted); }
+.managed-goal-sections .turn-permission:disabled { opacity: 1; color: var(--muted); }
 .turn-permission-panel .primary { width: 100%; }
 .turn-reason { margin-top: 8px; }
 .turn-reason span:first-child {

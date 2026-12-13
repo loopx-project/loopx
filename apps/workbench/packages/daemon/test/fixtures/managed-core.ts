@@ -9,8 +9,6 @@ export function managedFixture() {
   };
   const proposal = { proposal_id: 'proposal', context: { goal_id: 'g', session_id: 'original', turn_id: 'past' },
     summary: 'Approve the next step', action_kind: 'todo.update', status: 'preview_ready' };
-  const flags = { stopPending: false, rejectContinuation: false, otherWriter: false };
-  let sequence = 0;
   const handle = async (req: IncomingMessage, res: ServerResponse) => {
     const chunks = [];
     for await (const c of req) chunks.push(c);
@@ -30,13 +28,6 @@ export function managedFixture() {
       return json({ proposal });
     }
     const base = '/api/chat/sessions';
-    if (path === base && body?.goal_id?.startsWith('goal-')) Object.assign(session,
-      { goal_id: body.goal_id, channel_id: 'agent.codex', managed_agent_id: 'codex' });
-    if (path === base && body?.managed_agent_id === session.managed_agent_id && body.mode === 'resume_latest') return json({ session });
-    if (path === base + '?goal_id=' + session.goal_id) {
-      const other = { ...session, managed_agent_id: 'other', channel_id: 'agent.other', session_id: 'other', continue_goal: true };
-      return json({ sessions: flags.otherWriter ? [session, other] : [session] });
-    }
     if (path === base + '?goal_id=' + session.goal_id + '&managed_agent_id=' + session.managed_agent_id) {
       return json({ goal_id: session.goal_id, goal_instance_id: 'instance', managed_agent_id: session.managed_agent_id, sessions: [session] });
     }
@@ -52,24 +43,7 @@ export function managedFixture() {
           usage: { total_tokens: 30 }, validation: { summary: '3 checks passed' } } } } };
       return res.writeHead(200, { 'Content-Type': 'text/event-stream' }).end('data: ' + JSON.stringify(event) + '\n\n');
     }
-    if (path === base + '/original/native-turn' && body?.agent_id === session.managed_agent_id) {
-      if (typeof body.continue_goal === 'boolean') {
-        if (flags.rejectContinuation) return res.writeHead(409).end('{}');
-        session.continue_goal = body.continue_goal;
-        return json({ session_id: session.session_id, continue_goal: session.continue_goal });
-      }
-      if (body.operation_id && !session.active_turn_id) {
-        session.active_turn_id = 'turn-' + ++sequence;
-        session.status = 'running';
-        return json({ turn: { session_id: session.session_id, turn_id: session.active_turn_id, status: 'running' } });
-      }
-    }
-    if (session.active_turn_id && path === base + '/original/turns/' + session.active_turn_id + '/interrupt') {
-      const turn_id = session.active_turn_id;
-      if (!flags.stopPending) Object.assign(session, { active_turn_id: null, status: 'idle' });
-      return json({ session_id: session.session_id, turn_id, status: flags.stopPending ? 'interrupting' : 'interrupted' });
-    }
     res.writeHead(404).end('{}');
   };
-  return { history, session, flags, proposal, handle };
+  return { history, session, proposal, handle };
 }

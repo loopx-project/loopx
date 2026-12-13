@@ -338,7 +338,7 @@
 .gs-check input { flex: none; width: 15px; height: 15px; margin: 3px 0 0; accent-color: var(--accent); }
 .gs-check input:disabled { cursor: default; }
 .gs-check-text { flex: 1 1 auto; min-width: 0; color: var(--gs-ink); font-size: 13px; line-height: 1.5; overflow-wrap: anywhere; }
-.gs-check[data-done] .gs-check-text { color: var(--gs-ink-2); text-decoration: line-through; text-decoration-color: var(--gs-faint); }
+.gs-check[data-done] .gs-check-text { color: var(--gs-ink-2); }
 .gs-owner, .gs-check-state { flex: none; padding-block-start: 2px; color: var(--gs-ink-2); font-size: 12px; }
 
 /* DataTable: tabular figures, because the rows are there to be compared. */
@@ -466,3 +466,28 @@ pre.gs-json { min-height: 0; max-height: none; border: 0; padding: 4px 0 8px 24p
 .managed-goal-sections > .goal-surface-switch { border-radius: 6px; }
 .managed-goal-sections > .goal-surface-switch[data-has-override]::after { content: ""; width: 6px; height: 6px; border-radius: 50%; background: var(--chart-1); }
 .managed-goal-sections > .goal-surface-switch[aria-pressed='true'] { background: var(--hover); color: var(--text); font-weight: 600; }
+
+/* Keep navigation and the one layout request together. Secondary tools open in place. */
+.gs-header { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.gs-header .goal-surface-switch, .gs-header .turn-permission {
+  display: inline-flex; align-items: center; gap: 5px; min-height: 34px; padding: 0 8px;
+  border: 0; border-radius: var(--radius-sm); background: transparent; color: var(--muted); font-size: 13px;
+}
+.gs-header .goal-surface-switch:hover, .gs-header .turn-permission:hover { background: var(--hover); color: var(--text); }
+.gs-header .gs-tool:not(.gs-tool + .gs-tool) { margin-inline-start: auto; }
+.gs-header .gs-tool span { display: inline; }
+.gs-bar[hidden] { display: none; }
+.gs-explore { align-self: flex-start; }
+.gs > .gs-canvas > .gs-stack { gap: 20px; }
+.gs > .gs-canvas > .gs-stack > .gs-card { padding: 0; border: 0; box-shadow: none; background: transparent; }
+.gs-check { align-items: baseline; }
+.gs-check .goal-discuss { flex-shrink: 0; }
+.gs-check-text strong { font-weight: 500; color: var(--text); }
+.gs-check-text summary { cursor: pointer; font-size: 12px; color: var(--muted); }
+@container gs (max-width: 440px) {
+  .gs-header { gap: 2px; }
+  .gs-header .turn-permission, .gs-header .goal-surface-switch { padding-inline: 4px; }
+  .gs-check { flex-wrap: wrap; gap: 4px 8px; }
+  .gs-check .gs-check-text { flex-basis: 72%; }
+  .gs-check .goal-discuss { margin-inline-start: auto; }
+}

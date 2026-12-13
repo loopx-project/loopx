@@ -7,7 +7,7 @@ import { IconExternal, IconSideChat } from './icons';
 
 export const GoalItemActions = createContext<{
   discuss: (prefix: string) => void;
-  openFile: (path: string) => Promise<void>;
+  openFile?: (path: string) => Promise<void>;
 } | null>(null);
 
 type Subject = { task: Pick<Task, 'title' | 'state' | 'role'> } | { turn: { title: string; turnNumber: number } } | { next: string };

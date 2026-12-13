@@ -206,6 +206,9 @@ export interface GoalSurfaceDataModel {
     sinceDelta: string;
     stage: GoalSurfaceStage;
     kind: string;
+    status?: string;
+    recommendedAction?: string;
+    todoProgress?: string;
   };
   metric: GoalMetric;
   secondaryMetric?: GoalMetric;

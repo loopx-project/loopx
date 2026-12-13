@@ -9,6 +9,8 @@
  * down, says so: it is never drawn as a zero, and a trend keeps its gaps.
  */
 import { useEffect, useId, useMemo, useRef, useState, type ReactElement, type ReactNode, type RefObject } from 'react';
+import { DiscussItem } from './GoalItemActions';
+import type { LoopxGoalDetail } from '../loopx/goal-detail';
 import { AcceptanceTreeAdaptiveCard, UnifiedVerifyTreeExplorer } from './GoalAcceptance';
 import { formatDate, formatDateTime, formatNumber, t, type MessageKey } from '../i18n';
 import {
@@ -29,11 +31,11 @@ import {
 /** What a component needs beyond its own fields: the data it binds to, and how it asks for an action. */
 export interface SurfaceContext {
   data: GoalSurfaceDataModel;
+  detail?: LoopxGoalDetail;
   /** Local preview only. The selected solution still comes from the document. */
   trialId?: string;
   /** False when the hub takes no surface actions: nothing is then drawn as a control. */
   writable: boolean;
-  canGenerate?: boolean;
   /** An action is running: every control waits for it. */
   busy: boolean;
   /** The action that is running, so its own button can say so. */
@@ -154,6 +156,7 @@ function StatusBanner({ component, resolve }: NodeProps<A2UIStatusBanner>) {
     <div className="gs-banner-text">
       <p className="gs-banner-title">{text(resolve(component.title))}</p>
       {subtitle && <p className="gs-banner-sub">{subtitle}</p>}
+      {subtitle && isA2UIBinding(component.subtitle) && component.subtitle.$bind === '/goal/recommendedAction' && <DiscussItem next={subtitle} />}
     </div>
   </div>;
 }
@@ -355,6 +358,7 @@ function EvidenceList({ component, resolve }: NodeProps<A2UIEvidenceList>) {
         <div className="gs-row-head">
           <Chip tone={SEVERITY_TONE[severity]}>{t(`a2ui.severity.${severity}`)}</Chip>
           <p className="gs-row-title">{item.title}</p>
+          <DiscussItem next={item.title} />
         </div>
         {item.detail && <p className="gs-row-detail">{item.detail}</p>}
         {source && <p className="gs-meta">{source}</p>}
@@ -390,6 +394,7 @@ function SolutionCompare({ component, resolve, ctx }: NodeProps<A2UISolutionComp
           <p className="gs-label">{t('a2ui.solution.tradeoffs')}</p>
           <ul className="gs-tradeoffs">{tradeoffs.map((tradeoff, at) => <li key={at}>{tradeoff}</li>)}</ul>
         </>}
+        <DiscussItem next={item.title} />
         {ctx.writable && id !== null && <div className="gs-actions-row">
           {/* One step at a time: a proposal is chosen first, and the build then starts from the chosen one. */}
           {selected
@@ -480,19 +485,27 @@ function DiffPreview({ component, resolve }: NodeProps<A2UIDiffPreview>) {
 function Checklist({ component, resolve, ctx }: NodeProps<A2UIChecklist>) {
   const title = text(resolve(component.title)) ?? t('a2ui.checklist.title');
   const items = records<GoalSurfaceChecklistItem>(resolve(component.items));
+  const tasks = ctx.detail ? [...ctx.detail.userTodos.items, ...ctx.detail.agentTodos.items] : [];
   return <section className="gs-card">
     <div className="gs-card-head"><h3 className="gs-title">{title}</h3></div>
     {items.length ? <ul className="gs-checks">{items.map((item, index) => {
       const id = text(item.id);
       const done = item.done === true;
       const label = item.text ?? '';
+      const todo = tasks.find(row => (id === row.id || id === 'todo-' + row.id) && row.text === label);
+      const result = done && todo && (todo.evidence || todo.note);
       return <li className="gs-check" key={id ?? index} data-done={done || undefined}>
-        {ctx.writable && id !== null
+        {ctx.writable && !todo && id !== null
           ? <input type="checkbox" checked={done} aria-label={t('a2ui.checklist.toggle', label)} disabled={ctx.busy}
               onChange={() => ctx.run('toggle_checklist', { itemId: id, done: !done })} />
           : <span className="gs-check-state">{t(done ? 'loopx.tasks.state.done' : 'loopx.tasks.state.open')}</span>}
-        <span className="gs-check-text">{label}</span>
+        <div className="gs-check-text">{result ? <>
+          <strong>{result}</strong>
+          <details><summary>{t('loopx.tasks.original')}</summary>{label}</details>
+        </> : label}</div>
         {text(item.owner) && <span className="gs-owner">{item.owner}</span>}
+        <DiscussItem task={{ title: label, state: done ? 'done' : 'open',
+          role: item.owner === 'human' || item.owner === t('a2ui.synth.you') ? 'user' : 'agent' }} />
       </li>;
     })}</ul> : <Empty>{t('a2ui.checklist.empty')}</Empty>}
   </section>;
@@ -571,11 +584,11 @@ function MemoryList({ component, resolve }: NodeProps<A2UIMemoryList>) {
 function ActionBar({ component, resolve, ctx }: NodeProps<A2UIActionBar>) {
   const hint = text(resolve(component.hint));
   // Where the hub takes no action there is nothing to press: the bar is left out altogether.
-  if (!ctx.writable) return null;
+  const actions = component.actions?.filter(action => action.actionId !== 'regenerate_surface');
+  if (!ctx.writable || !actions?.length) return null;
   return <div className="gs-actionbar">
     {hint && <p className="gs-actions-hint">{hint}</p>}
-    <div className="gs-actions-row">{(component.actions ?? []).map((action, index) => {
-      if (action.actionId === 'regenerate_surface' && ctx.canGenerate === false) return null;
+    <div className="gs-actions-row">{actions.map((action, index) => {
       const label = text(resolve(action.label)) ?? t(ACTION_LABELS[action.actionId]);
       const working = ctx.busyAction === action.actionId;
       // `positive` is the daemon's word for the filled button.
@@ -583,7 +596,7 @@ function ActionBar({ component, resolve, ctx }: NodeProps<A2UIActionBar>) {
         data-action={action.actionId} aria-busy={working || undefined} onClick={() => ctx.run(action.actionId, action.payload)}>
         {working ? t('a2ui.action.working') : label}
       </button>;
-    })}</div>
+    })}<DiscussItem next={hint ?? text(resolve(actions[0].label)) ?? t(ACTION_LABELS[actions[0].actionId])} /></div>
   </div>;
 }
 
