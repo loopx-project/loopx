@@ -296,10 +296,11 @@ def test_direction_preserves_unknown_and_identical_without_relaxing_metadata_lim
 def _install_stub_gh(tmp_path, monkeypatch, payload_path, *, exit_code: int = 0, record_path=None):
     bin_dir = tmp_path / "stub-bin"
     bin_dir.mkdir(exist_ok=True)
+    record_value = str(record_path) if record_path is not None else ""
     body = (
         f"#!{sys.executable}\n"
         "import json, os, pathlib, sys\n"
-        f"record = {str(record_path)!r}\n"
+        f"record = {record_value!r}\n"
         "if record:\n"
         "    pathlib.Path(record).write_text(json.dumps({'argv': sys.argv[1:], 'prompt_disabled': os.environ.get('GH_PROMPT_DISABLED')}), encoding='utf-8')\n"
         f"sys.stdout.buffer.write(pathlib.Path({str(payload_path)!r}).read_bytes())\n"
