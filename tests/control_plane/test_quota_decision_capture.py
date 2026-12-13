@@ -118,6 +118,61 @@ def test_prepared_capture_verifies_the_same_complete_turn(
     assert _spend_run_count(runtime) == 0
 
 
+@pytest.mark.skipif(os.name != "posix", reason="private recovery requires a POSIX host")
+def test_bounded_guard_can_recover_with_only_a_host_temp_directory(tmp_path, monkeypatch):
+    import tempfile
+
+    from loopx.cli_commands import quota_failure_report as reporting
+    from loopx.control_plane.turn_driver.decision_capture import read_context_read_reference
+
+    root = tmp_path / "job scratch"
+    root.mkdir(mode=0o700)
+    monkeypatch.setenv("TMPDIR", str(root))
+    create = tempfile.mkdtemp
+
+    def restricted(*args, **kwargs):
+        if kwargs.get("dir") == "/tmp":
+            raise PermissionError("denied by the host")
+        return create(*args, **kwargs)
+
+    monkeypatch.setattr(tempfile, "mkdtemp", restricted)
+    args = argparse.Namespace()
+    calls = []
+    results = []
+
+    def guard():
+        reader = args._quota_failure_reader
+        calls.append(reader.reference)
+        original = {"ok": False, "reason": "diagnostics " * 1000}
+        result = reporting._bounded_quota_transport_failure(original, 4096, reader, None, None)
+        assert len(json.dumps(result).encode()) < 4096
+        assert str(reader.reference) in shlex.split(result["command"])
+        return 9
+
+    def observe(value, *_):
+        results.append(value)
+
+    assert reporting.run_with_quota_failure_reader(args, 4096, run=guard, print_payload=observe) == 9
+    reference, = calls
+    assert reference.parent.parent == root.resolve()
+    assert reference.parent.stat().st_mode & 0o077 == 0
+    _, route = read_context_read_reference(str(reference))
+    assert json.loads(Path(route["path"]).read_text())["reason"] == "diagnostics " * 1000
+    assert not results
+
+    # A longer locator must fit the reply, and the working directory is never
+    # an implicit location for private recovery state.
+    shared = tmp_path / "shared"
+    shared.mkdir()
+    shared.chmod(0o777)
+    for directory, budget in ((str(root), 60), (str(shared), 4096), ("relative", 4096), ("", 4096)):
+        monkeypatch.setenv("TMPDIR", directory)
+        assert reporting.run_with_quota_failure_reader(args, budget, run=guard, print_payload=observe) == 1
+        assert not results[-1].get("ok")
+    assert calls == [reference]
+    assert list(root.iterdir()) == [reference.parent]
+
+
 def test_disabled_capture_does_not_touch_disk(tmp_path):
     assert prepare_decision_capture(request(None)) is None
     capture_decision(None, {'not_serializable': object()})
