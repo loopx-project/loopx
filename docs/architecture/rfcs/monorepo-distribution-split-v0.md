@@ -799,6 +799,22 @@ them. Measure real status/admission/settlement latency separately on
 representative small and large state, including SQLite contention/recovery;
 do not apply a CLI-help target to those operations or subtract their required I/O.
 
+### D2 / R1 candidate checks (2026-12-13)
+
+Against `01051e4013`, retain report subscription checks and defer profile and
+adapter imports when no schedule exists. Reading quality policy and machine
+defaults needs no receipt or repository inspection. Explore still routes explicit
+research requests. Ordinary Turns and replay skip Explore evaluation. These
+implementations remain packaged. In the installed SQLite fixture, loaded Python
+capability modules fell from 59 to 47 on recovery and from 41 to 34 on both
+missing-validator refusal and settled replay. Counts describe this fixture only.
+
+Both baseline and candidate Core wheels passed a native Codex host check. One
+process started a read-only Session. A second process used a new Turn key,
+resumed the same nonempty Session ID and recalled a random marker omitted from
+the second request. This covers host restart between completed Turns. Mid-turn
+native interruption, end-to-end managed Todo settlement and full R1 remain open.
+
 ## 10. Operational contract
 
 - `loopx doctor` reports the installed distribution set and versions and flags
