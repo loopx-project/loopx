@@ -1981,16 +1981,11 @@ def serve_chat(
     print("Todo writes: preview-locked on loopback", flush=True)
     if enable_goal_subagent_configuration:
         print("Goal sub-agent configuration: preview-locked opt-in enabled", flush=True)
-    from .chat.ark_ma_reattach import (
-        drain_active_turns_on_shutdown,
-        install_sigterm_shutdown_handler,
-        recover_active_ark_ma_sessions_on_startup,
-        restore_sigterm_shutdown_handler,
-    )
     if open_browser:
         webbrowser.open(url)
-    prev_sigterm = install_sigterm_shutdown_handler(server)
-    try:
+    from .chat.ark_ma_reattach import run_server_with_ark_ma_lifecycle
+
+    def _start_services() -> None:
         bindings = server.runtime_controller.project_contexts.conversation_bindings
         if bindings is not None:
             bindings.reconcile_steward_executors()
@@ -1999,11 +1994,5 @@ def serve_chat(
         background_api.register_chat_background_services(server)
         server.background_services.start()
         server.chat_store.start_background_compaction()
-        recover_active_ark_ma_sessions_on_startup(server.chat_store, server.runtime_controller)
-        server.serve_forever()
-    except KeyboardInterrupt:
-        print("Stopping LoopX Chat", flush=True)
-    finally:
-        drain_active_turns_on_shutdown(server.runtime_controller)
-        restore_sigterm_shutdown_handler(prev_sigterm)
-        server.server_close()
+
+    run_server_with_ark_ma_lifecycle(server, _start_services)

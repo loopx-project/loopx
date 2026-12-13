@@ -53,6 +53,21 @@ def drain_active_turns_on_shutdown(controller: Any) -> None:
         done.wait(timeout=rem)
 
 
+def run_server_with_ark_ma_lifecycle(server: Any, start_services: Any) -> None:
+    """Run a LoopX Chat server with SIGTERM handling, startup reattach, and shutdown drain."""
+    prev_sigterm = install_sigterm_shutdown_handler(server)
+    try:
+        start_services()
+        recover_active_ark_ma_sessions_on_startup(server.chat_store, server.runtime_controller)
+        server.serve_forever()
+    except KeyboardInterrupt:
+        print("Stopping LoopX Chat", flush=True)
+    finally:
+        drain_active_turns_on_shutdown(server.runtime_controller)
+        restore_sigterm_shutdown_handler(prev_sigterm)
+        server.server_close()
+
+
 def recover_active_ark_ma_sessions_on_startup(
     store: ChatSessionStore,
     controller: Any,
