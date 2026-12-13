@@ -2090,6 +2090,11 @@ export async function readQuotaSettlement(value: unknown): Promise<JsonObject> {
       // artifacts as the immediate lost-reply probe. Historical index-only
       // projections do not opt into this proof and keep their existing rules.
       if (input.confirm_spend_ref !== undefined) {
+        // Delivery binds the original identity and its writeback. Recheck
+        // both under this lock before an existing debit can settle the Turn.
+        if (jsonObject(jsonObject(result.delivery)?.result)?.failure !== null) {
+          throw new EffectRuntimeRequestError("original writeback is unconfirmed", "malformed_settlement_state");
+        }
         const ref = input.confirm_spend_ref;
         const run = matchedSpend.run;
         const metadata = jsonObject(run?.quota_spend_commit);

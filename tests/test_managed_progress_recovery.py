@@ -11,6 +11,7 @@ import pytest
 from loopx.capabilities.native_chat import managed_progress as progress, steward_commands as commands
 from loopx.capabilities.native_chat.steward_monitor_pump import pump_managed_session_monitors
 from loopx.cli_commands import turn_settlement_probes as probes
+from loopx.control_plane.effect_program import SettlementIdentity
 from loopx.control_plane.effect_runtime import EffectRuntimeResponseAmbiguous
 from loopx.control_plane.quota import execution_preparation, spend_commit
 from loopx.control_plane.work_items.task_lease import lease_expires_at
@@ -280,6 +281,31 @@ def test_lost_spend_response_uses_original_quota_run(steward, tmp_path, monkeypa
         finally:
             debit.write_bytes(payload)
         assert progress.load_turn_journal(path)["status"] == "in_progress"
+        # A valid debit alone does not prove delivery. Remove only this
+        # Turn's writeback between initial admission and the locked recheck.
+        prior = probe(
+            runtime_root=root, registry_path=registry, goal_ref=progress.load_turn_journal(path)["plan"].get("goal_ref"),
+            settlement_identity=SettlementIdentity(actor["goal_id"], actor["agent_id"], tid, req["turn_instance_id"]),
+        )
+        assert prior.delivery.failure is None
+        for artifact, record in (
+            (index, prior.writeback_run),
+            (index.parent.parent / "rollout-event-log.jsonl", prior.writeback_event),
+        ):
+            snapshot = artifact.read_bytes()
+            lines = snapshot.splitlines(keepends=True)
+            kept = [line for line in lines if json.loads(line) != record]
+            assert len(kept) == len(lines) - 1
+            artifact.write_bytes(b"".join(kept))
+            try:
+                missing = progress._settlement_facts(service, turn, original, root)
+                assert not service.admit(req, progress_settlement=missing)["resume_progress"]
+                with pytest.raises(ValueError, match="no confirmed receipt"):
+                    progress._resume(service, turn, facts, registry, root)
+                assert progress.load_turn_journal(path)["status"] == "in_progress"
+                assert not progress.recovered_progress(store, turn)
+            finally:
+                artifact.write_bytes(snapshot)
         assert progress.settle_idle_progress(service, actor)
         result = progress.recovered_progress(store, turn)
         assert result and result["replayed"] and not any(result["effects"].values())

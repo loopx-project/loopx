@@ -107,6 +107,7 @@ def _settlement_facts(service: Any, turn: dict[str, Any], failure: dict[str, Any
             settlement_identity=SettlementIdentity(goal, agent, tid, request["turn_instance_id"]),
         )
         basis["attempt"] = (journal.get("effect_attempts") or {}).get("quota_spend")
+        basis["writeback_confirmed"] = readback.delivery.failure is None
         basis["spend_run"] = _fields(readback.spend_run or {}, "goal_id", "agent_id", "classification", "effect_ref")
     else:
         from ...control_plane.quota.execution_preparation import progress_writeback_source

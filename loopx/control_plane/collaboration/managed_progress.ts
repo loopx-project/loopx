@@ -67,7 +67,8 @@ export function recoverableProgress(
   if (preparedSpend(inspection)) {
     // A lost reply can also interrupt the spend after lease recovery.
     const attempt = jsonObject(facts.attempt), run = jsonObject(facts.spend_run);
-    return typeof identity.effect_id === "string" && attempt?.status === "prepared"
+    return facts.writeback_confirmed === true
+      && typeof identity.effect_id === "string" && attempt?.status === "prepared"
       && attempt.effect_ref === identity.effect_id + "#quota_spend"
       && run?.classification === "quota_slot_spent" && run.effect_ref === attempt.effect_ref
       && run.goal_id === actor.goal_id && run.agent_id === actor.agent_id ? {} : null;
