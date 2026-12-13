@@ -24,6 +24,7 @@ export interface StitchLoopRouterDeps {
   loops?: ProductLoopsService;
   generator?: GoalSurfaceGenerator;
   activeStreamClients?: (goalId: string) => number;
+  surfaceEvents: (req: IncomingMessage, res: ServerResponse, goalId: string) => void;
   goalDetailLoader?: GoalDetailLoader;
   goalDetailTimeoutMs?: number;
   readJson: (req: IncomingMessage) => Promise<any>;
@@ -155,11 +156,12 @@ export function createStitchLoopRouter(deps: StitchLoopRouterDeps) {
     deps.loops?.setReactiveHook(goalId => generator.maybeGenerateReactive(goalId, deps.activeStreamClients, loadGoalDetail));
   }
 
-  async function loadGoalDetail(goalId: string, stage?: GoalSurfaceStage): Promise<unknown> {
+  async function loadGoalDetail(goalId: string, stage?: GoalSurfaceStage, cacheOnly = false): Promise<unknown> {
     if (!deps.goalDetailLoader) return undefined;
     // Review must see the latest tree revision and owner gate, including loss of Core access.
     const cached = stage === 'review' ? undefined : detailCache.get(goalId);
     if (cached && Date.now() - cached.at < 5_000) return cached.value;
+    if (cacheOnly) return undefined;
     try {
       const timeout = deps.goalDetailTimeoutMs ?? 2_500;
       const detail = await Promise.race([
@@ -182,8 +184,9 @@ export function createStitchLoopRouter(deps: StitchLoopRouterDeps) {
     goalId: string,
     requestedStage?: GoalSurfaceStage | null,
     toast?: string,
+    cacheOnly = false,
   ): Promise<GoalSurfaceEnvelope> {
-    const detail = await loadGoalDetail(goalId, requestedStage ?? loops.currentSurfaceStage(goalId));
+    const detail = await loadGoalDetail(goalId, requestedStage ?? loops.currentSurfaceStage(goalId), cacheOnly);
     const loop = loops.latestLoopForGoal(goalId);
     const stage = requestedStage ?? loops.currentSurfaceStage(goalId, loop);
     const dataModel = loops.buildGoalSurfaceDataModel(goalId, detail, stage);
@@ -223,6 +226,11 @@ export function createStitchLoopRouter(deps: StitchLoopRouterDeps) {
     if (!parsed.action) {
       if (method === 'GET') {
         const stage = parseStage(url.searchParams.get('stage'));
+        if (stage && url.searchParams.get('generation') === '1') {
+          const generation = generator?.statusOf(goalId, stage) ?? { status: 'idle' };
+          deps.sendJson(res, 200, { goalId, stage, generation });
+          return;
+        }
         deps.sendJson(res, 200, await envelope(loops, goalId, stage));
         return;
       }
@@ -266,8 +274,16 @@ export function createStitchLoopRouter(deps: StitchLoopRouterDeps) {
         throw new HttpError(400, 'Invalid model');
       }
       if (reactive !== undefined && typeof reactive !== 'boolean') throw new HttpError(400, 'Invalid reactive flag');
+      if (payload.async !== undefined && typeof payload.async !== 'boolean') throw new HttpError(400, 'Invalid async flag');
+      if (payload.wait !== undefined && typeof payload.wait !== 'boolean') throw new HttpError(400, 'Invalid wait flag');
       if (!generator) throw new HttpError(409, 'no_surface_agent', { code: 'no_surface_agent' });
-      const result = await generator.generate(goalId, { stage, instruction, agent, model, reactive }, loadGoalDetail);
+      const wait = payload.wait ?? !payload.async;
+      const result = await generator.generate(goalId, { stage, instruction, agent, model, reactive, wait }, loadGoalDetail);
+      if (result.accepted) {
+        const current = await envelope(loops, goalId, result.stage, undefined, true);
+        deps.sendJson(res, 202, { ...current, accepted: true, deduped: result.deduped });
+        return;
+      }
       const document = await envelope(loops, goalId, result.stage, 'Goal surface generated');
       deps.sendJson(res, 200, { ...document, deduped: result.deduped });
       return;
@@ -485,12 +501,22 @@ export function createStitchLoopRouter(deps: StitchLoopRouterDeps) {
     method: string,
   ): Promise<boolean> {
     const path = url.pathname;
+    const scoped = /^\/api\/loopx\/goals\/([^/]+)\/surface\/(generate|events)$/.exec(path);
     const isGoal = path === GOAL_PREFIX || path.startsWith(`${GOAL_PREFIX}/`);
     const isLoop = path === LOOP_PREFIX || path.startsWith(`${LOOP_PREFIX}/`);
     const isMcp = path === MCP_PATH;
-    if (!isGoal && !isLoop && !isMcp) return false;
+    if (!scoped && !isGoal && !isLoop && !isMcp) return false;
     try {
-      if (isMcp) {
+      if (scoped) {
+        const goalId = decodeSegment(scoped[1], 'goalId');
+        if (scoped[2] === 'events') {
+          if (method !== 'GET') throw new HttpError(405, 'method not allowed');
+          requireLoopService(deps.loops);
+          deps.surfaceEvents(req, res, goalId);
+        } else {
+          await handleGoal(req, res, url, method, { goalId, action: 'generate' });
+        }
+      } else if (isMcp) {
         await handleMcp(req, res, url, method);
       } else if (path === GOAL_PREFIX && method === 'GET' && url.searchParams.has('goal_id')) {
         const ids = [...new Set(url.searchParams.getAll('goal_id'))];

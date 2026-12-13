@@ -15,6 +15,7 @@ import type { Store } from './store.js';
 import type { ThreadManager } from './threads.js';
 
 interface GenerationRequest {
+  wait?: boolean;
   stage?: GoalSurfaceStage;
   agent?: string;
   model?: string | null;
@@ -26,6 +27,7 @@ type Candidate = { agent: string; model: string | null };
 type GenerationIdentity = { candidates: Candidate[]; reactive: boolean; instruction: string };
 
 interface GenerationContext {
+  background?: boolean;
   loadDetail?: GoalDetailLoader;
   reactive?: boolean;
   reactiveData?: GoalSurfaceDataModel;
@@ -239,19 +241,30 @@ export class GoalSurfaceGenerator {
   async generate(goalId: string, request: GenerationRequest = {}, loadDetail?: GoalDetailLoader) {
     const stage = request.stage ?? this.options.loops.currentSurfaceStage(goalId);
     const key = keyOf(goalId, stage);
-    const identity = this.resolveIdentity(goalId, request);
+    const identity = this.resolveIdentity(goalId, request).catch(cause => {
+      logFailure({}, cause);
+      throw generationError(cause, request.agent);
+    });
     const flight = this.flights.get(key);
     if (flight) {
       const [first, next] = await Promise.all([flight.identity, identity]);
       if (!isDeepStrictEqual(first, next)) {
         throw new HttpError(409, 'generation_conflict', { code: 'generation_conflict' });
       }
-      await flight.promise;
-      return { stage, deduped: true };
     }
     // Reserve the flight synchronously, including while agent/model discovery is pending.
-    await this.start(goalId, stage, identity, { loadDetail, reactive: request.reactive });
-    return { stage, deduped: false };
+    const background = request.wait === false;
+    const completion = flight?.promise ?? this.start(goalId, stage, identity, { loadDetail, reactive: request.reactive, background });
+    if (background) {
+      // run publishes the terminal status even after the HTTP caller disconnects.
+      void completion.catch(() => {});
+      await identity;
+      if (this.flights.get(key)?.promise === completion && this.statusOf(goalId, stage).status === 'generating') {
+        return { stage, deduped: !!flight, accepted: true };
+      }
+    }
+    await completion;
+    return { stage, deduped: !!flight };
   }
 
   async maybeGenerateReactive(goalId: string, activeStreamClients = this.options.activeStreamClients, loadDetail?: GoalDetailLoader): Promise<void> {
@@ -336,11 +349,21 @@ export class GoalSurfaceGenerator {
     try {
       const { candidates, instruction } = await identity;
       signal.throwIfAborted();
+      status = { ...status, ...candidates[0] };
+      if (context.background) {
+        publish('generating');
+        // Let the acknowledgement flush before Core reads or adapter startup.
+        await new Promise<void>(resolve => setImmediate(resolve));
+        signal.throwIfAborted();
+      } else {
+        this.statuses.set(key, { revision, value: status });
+      }
       const data = reactiveData ?? loops.buildGoalSurfaceDataModel(goalId, await loadDetail?.(goalId, stage), stage);
       stateHash = computeSurfaceStateHash(stage, data);
       signal.throwIfAborted();
       const prompt = promptFor(goalId, stage, data, instruction);
       const timeoutMs = this.options.timeoutMs ?? (reactiveData ? REACTIVE_TIMEOUT_MS : TIMEOUT_MS);
+      const expiresAt = this.now() + timeoutMs;
       const deadline = new Promise<never>((_, reject) => {
         timer = setTimeout(() => {
           reject(new HttpError(504, 'generation_timeout'));
@@ -348,6 +371,12 @@ export class GoalSurfaceGenerator {
         }, timeoutMs);
       });
       let agent: string, model: string | null, answer: string;
+      const askAgent = (text: string, budget: number) => Promise.race([
+        (ask ?? manager.askOnce.bind(manager))(agent, text, {
+          model, effort: 'low', title: `Goal surface · ${goalId}`, signal, recordPrompt: false, timeoutMs: budget,
+        }),
+        deadline,
+      ]);
       for (let i = 0; ; i++) {
         const candidate = candidates[i];
         agent = candidate.agent;
@@ -356,14 +385,9 @@ export class GoalSurfaceGenerator {
         model = i === 0 ? candidate.model : await Promise.race([this.effectiveModel(candidate, false), deadline]);
         signal.throwIfAborted();
         status.model = model;
-        publish('generating');
+        if (!context.background || i > 0) publish('generating');
         try {
-          answer = await Promise.race([
-            (ask ?? manager.askOnce.bind(manager))(agent, prompt, {
-              model, effort: 'low', title: `Goal surface · ${goalId}`, signal, recordPrompt: false, timeoutMs,
-            }),
-            deadline,
-          ]);
+          answer = await askAgent(prompt, timeoutMs);
           break;
         } catch (cause) {
           if (signal.aborted || !candidates[i + 1] || !adapterProblem(cause)) throw cause;
@@ -371,7 +395,16 @@ export class GoalSurfaceGenerator {
         }
       }
       signal.throwIfAborted();
-      const surface = parseSurface(answer, goalId, stage);
+      let surface: A2UISurfaceSpec;
+      try {
+        surface = parseSurface(answer, goalId, stage);
+      } catch (cause) {
+        const remaining = expiresAt - this.now();
+        if (reactiveData || !(cause instanceof GoalSurfaceValidationError) || remaining <= 0) throw cause;
+        const corrected = await askAgent(prompt + '\nOutput ONLY the raw JSON object starting with { and ending with }', remaining);
+        signal.throwIfAborted();
+        surface = parseSurface(corrected, goalId, stage);
+      }
       off();
       const save = () => store.putOverride(goalId, stage, surface, agent, {
         reactive,
@@ -386,6 +419,8 @@ export class GoalSurfaceGenerator {
         this.statuses.delete(key);
         throw superseded;
       }
+      // Admission errors belong only to the requester. No generation started.
+      if (!status.agent) throw cause;
       logFailure(status, cause);
       const error = generationError(cause, status.agent);
       status = { ...status, status: 'failed', finishedAt: new Date(this.now()).toISOString(),

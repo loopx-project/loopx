@@ -235,7 +235,33 @@ test('a reactive adapter exit never switches the authorized pair or overwrites t
   assert.equal(generator.statusOf('g', 'explore').error, 'generation_failed');
 });
 
-test('one wrapped object is accepted, while unsafe, ambiguous or malformed answers never reach storage or retry', async t => {
+test('manual generation corrects prose or invalid schema once on the same agent and deadline', async () => {
+  for (const bad of ['Here is your layout.', invalid({ type: 'StatusBanner' })]) {
+    const { generator, env, calls, events, store } = harness(1000);
+    env.reply = async () => {
+      if (calls.length === 1) { env.now += 700; return bad; }
+      return valid;
+    };
+    await generator.generate('g', { instruction: 'compact', reactive: true });
+    assert.deepEqual(calls.map(([id, , opts]) => [id, opts?.model, opts?.timeoutMs]), [
+      ['personal', 'personal-model', 1000], ['personal', 'personal-model', 300],
+    ]);
+    assert.equal(calls[0][2]?.signal, calls[1][2]?.signal);
+    assert.ok(calls[1][1].startsWith(calls[0][1]));
+    assert.ok(calls[1][1].endsWith('Output ONLY the raw JSON object starting with { and ending with }'));
+    assert.deepEqual(events.map(event => event.status), ['generating', 'ready']);
+    assert.equal(store.readOverride('g', 'explore').revision, 1);
+  }
+});
+
+test('an expired manual deadline leaves no budget for a correction', async () => {
+  const { generator, env, calls } = harness(1000);
+  env.reply = async () => { env.now += 1000; return 'prose'; };
+  await assert.rejects(generator.generate('g'), { message: 'invalid_generated_surface' });
+  assert.equal(calls.length, 1);
+});
+
+test('one wrapped object is accepted, repeated unsafe, ambiguous or malformed answers never reach storage', async t => {
   const { generator, env, store, calls } = harness();
   const fenced = '```json\n' + valid + '\n```';
   const status = '\n[进度] 待验收：布局已生成';
@@ -258,7 +284,7 @@ test('one wrapped object is accepted, while unsafe, ambiguous or malformed answe
   }
   assert.equal(store.readOverride('g', 'explore').revision, wrapped.length);
   assert.equal(write.mock.callCount(), 0);
-  assert.equal(calls.length, wrapped.length + 2 * rejected.length);
+  assert.equal(calls.length, wrapped.length + 2 * rejected.length * 2);
 });
 
 test('a completion marker permits one verbatim replay, never competing or invalid layouts', async () => {

@@ -2398,8 +2398,15 @@ export class Api {
     return this.request<GoalSurfaceEnvelope>('GET', `/api/loopx/goal-surfaces/${encodeURIComponent(goalId)}${stage ? `?stage=${encodeURIComponent(stage)}` : ''}`, undefined, { signal });
   }
 
+  getGoalSurfaceGeneration(goalId: string, stage: GoalSurfaceStage, signal: AbortSignal) {
+    return this.request<Pick<GoalSurfaceEnvelope, 'goalId' | 'stage' | 'generation'>>(
+      'GET', `/api/loopx/goal-surfaces/${encodeURIComponent(goalId)}?stage=${stage}&generation=1`, undefined, { signal });
+  }
+
   generateGoalSurface(goalId: string, opts: GoalSurfaceGenerateOptions = {}, signal?: AbortSignal): Promise<GoalSurfaceEnvelope> {
-    return this.request('POST', `/api/loopx/goal-surfaces/${encodeURIComponent(goalId)}/generate`, opts, { signal });
+    const id = encodeURIComponent(goalId);
+    const path = opts.async ? `goals/${id}/surface` : `goal-surfaces/${id}`;
+    return this.request('POST', `/api/loopx/${path}/generate`, opts, { signal });
   }
 
   /** Saves the layout of a Goal's stage (its current stage when `stage` is left out) as this person's edit. */

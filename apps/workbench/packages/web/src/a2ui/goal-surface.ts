@@ -311,6 +311,7 @@ export type GoalSurfaceLoopState = GoalSurfaceLoop & GoalSurfaceCycle;
 export type GoalSurfaceSource = 'agent_override' | 'synthesized';
 
 export interface GoalSurfaceGenerateOptions {
+  async?: boolean;
   stage?: GoalSurfaceStage;
   instruction?: string;
   agent?: string;
@@ -354,6 +355,7 @@ export interface GoalSurfaceChangedEvent {
  * `toast` is what the daemon says a write did.
  */
 export interface GoalSurfaceEnvelope extends SurfaceMetadata {
+  accepted?: boolean;
   deduped?: boolean;
   ok?: true;
   goalId: string;

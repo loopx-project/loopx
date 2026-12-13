@@ -103,8 +103,7 @@
 }
 .gs-notice .ghost { width: auto; min-height: 30px; padding: 0 12px; font-size: 13px; }
 .gs-generating {
-  display: flex; align-items: center; gap: 8px; padding: 8px 12px;
-  background: var(--gs-well); border-radius: var(--radius-sm); color: var(--gs-ink-2);
+  display: flex; align-items: center; gap: 6px; color: var(--gs-ink-2);
 }
 .gs-generating > svg { color: var(--gs-note-ink); }
 @media (prefers-reduced-motion: no-preference) {
@@ -631,8 +630,12 @@ pre.gs-json { min-height: 0; max-height: none; border: 0; padding: 4px 0 8px 24p
 }
 .gs-ideas button:nth-child(2) .goal-home-symbol { color: var(--goal-teal); }
 .gs-caption {
-  display: flex; align-items: center; justify-content: center; gap: 8px; margin: 8px auto 0; padding: 0 13px;
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 0 12px; margin: 8px auto 0; padding: 0 13px;
   color: var(--goal-dim); background: var(--goal-wash); border-radius: var(--radius-pill); font-size: 12px;
+}
+@container gs (max-width: 390px) {
+  .gs-caption { border-radius: var(--radius-lg); }
+  .gs-caption span { flex-basis: 100%; text-align: center; justify-content: center; padding-top: 8px; }
 }
 .gs-caption:empty { display: none; }
 .gs-caption button { flex: none; font-weight: 550; color: var(--goal-violet); min-height: 36px; }

@@ -51,6 +51,7 @@ import { teamMessage } from './teams.js';
 import type { LoopDiscovery } from './loop-discovery.js';
 import type { LoopGoalDraft } from './loop-goal-draft.js';
 import type { ProductLoopsService } from './product-loops.js';
+import type { SurfaceListener } from './a2ui-goal-surface.js';
 import type { GoalSurfaceGenerator } from './goal-surface-generator.js';
 import { createStitchLoopRouter, type GoalDetailLoader } from './stitch-loop-routes.js';
 
@@ -451,10 +452,31 @@ export function createHttpServer(deps: HttpDeps): Server {
   const viewers = (deps.loops && streamClients.get(deps.loops)) ?? new Map<string, number>();
   if (deps.loops) streamClients.set(deps.loops, viewers);
   const activeStreamClients = (goalId: string) => viewers.get(goalId) ?? 0;
+  const subscribeSurfaces = (goalId: string | undefined, listener: SurfaceListener) => {
+    const off = deps.loops?.subscribeSurface(listener, deps.generator);
+    // Only explicitly scoped viewers count towards reactive refresh eligibility.
+    if (goalId) viewers.set(goalId, activeStreamClients(goalId) + 1);
+    return () => {
+      if (goalId) {
+        const remaining = activeStreamClients(goalId) - 1;
+        if (remaining > 0) viewers.set(goalId, remaining);
+        else viewers.delete(goalId);
+      }
+      off?.();
+    };
+  };
   const stitchLoopRouter = createStitchLoopRouter({
     loops: deps.loops,
     generator: deps.generator,
     activeStreamClients,
+    surfaceEvents(req, res, goalId) {
+      openSse(res, true);
+      finishStream(req, res, subscribeSurfaces(goalId, change => {
+        if (change.goalId !== goalId) return;
+        const event = change.status === 'ready' || change.status === 'reset' ? 'surface_updated' : 'generation';
+        res.write(`event: ${event}\ndata: ${JSON.stringify(change)}\n\n`);
+      }));
+    },
     goalDetailLoader: deps.goalDetailLoader,
     readJson,
     sendJson,
@@ -1996,21 +2018,12 @@ export function createHttpServer(deps: HttpDeps): Server {
       );
       const offGoals = deps.loopx?.inlineTurns?.subscribe(goalId =>
         writeEvent(res, { threadId: '', seq: 0, turnId: null, type: 'goal_inline_turns.updated', ts: new Date().toISOString(), data: { goalId } }));
-      const offSurfaces = deps.loops?.subscribeSurface(data =>
-        writeEvent(res, { threadId: '', seq: 0, turnId: null, type: 'goal_surface.changed', ts: new Date().toISOString(), data }),
-      deps.generator);
-      // Global streams still receive events, but only an explicit Goal view permits a refresh.
       const goals = url.searchParams.getAll('goalId');
-      const goalId = goals.length === 1 ? goals[0] : undefined;
-      if (goalId) viewers.set(goalId, activeStreamClients(goalId) + 1);
+      const offSurfaces = subscribeSurfaces(goals.length === 1 ? goals[0] : undefined, data =>
+        writeEvent(res, { threadId: '', seq: 0, turnId: null, type: 'goal_surface.changed', ts: new Date().toISOString(), data }));
       return finishStream(req, res, () => {
-        if (goalId) {
-          const remaining = activeStreamClients(goalId) - 1;
-          if (remaining > 0) viewers.set(goalId, remaining);
-          else viewers.delete(goalId);
-        }
         offGoals?.();
-        offSurfaces?.();
+        offSurfaces();
         offThreads();
         offActivity?.();
         offSchedules?.();

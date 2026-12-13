@@ -922,8 +922,9 @@ for (const change of [{ agent: 'beta' }, { model: 'b' }, { reactive: false }, { 
   });
 }
 
-async function readSurfaces(base: string, goalId?: string) {
-  const path = '/api/stream' + (goalId ? '?goalId=' + encodeURIComponent(goalId) : '');
+async function readSurfaces(base: string, goalId?: string, scoped = false) {
+  const path = scoped ? '/api/loopx/goals/' + encodeURIComponent(goalId!) + '/surface/events'
+    : '/api/stream' + (goalId ? '?goalId=' + encodeURIComponent(goalId) : '');
   const response = await fetch(base + path, { signal: AbortSignal.timeout(10_000) });
   assert.equal(response.status, 200);
   const reader = response.body!.pipeThrough(new TextDecoderStream()).getReader();
@@ -941,6 +942,12 @@ async function readSurfaces(base: string, goalId?: string) {
         }
         const frame = buffer.slice(0, end);
         buffer = buffer.slice(end + 2);
+        if (scoped && frame.startsWith('event: ')) {
+          const change = JSON.parse(frame.split('data: ')[1]);
+          const name = ['ready', 'reset'].includes(change.status) ? 'surface_updated' : 'generation';
+          assert.ok(frame.startsWith('event: ' + name + '\n'));
+          return change;
+        }
         if (!frame.includes('event: goal_surface.changed\n')) continue;
         const event = JSON.parse(frame.split('data: ')[1]);
         assert.equal(event.type, 'goal_surface.changed');
@@ -949,6 +956,86 @@ async function readSurfaces(base: string, goalId?: string) {
     },
   };
 }
+
+test('async admission precedes Core and Agent, dedupes and rejects conflicts before broadcasting the saved revision', { timeout: 5000 }, async t => {
+  const detail = Promise.withResolvers<object>();
+  const reply = Promise.withResolvers<string>();
+  const asked = Promise.withResolvers<void>();
+  let calls = 0;
+  const { api, base, service } = await startApi(undefined, async () => {
+    calls++;
+    asked.resolve();
+    return reply.promise;
+  }, () => detail.promise);
+  t.after(() => { detail.resolve({}); reply.resolve(JSON.stringify(surface)); });
+  const stream = await readSurfaces(base);
+  t.after(() => stream.close());
+  const path = '/api/loopx/goal-surfaces/g';
+  const body = { async: true, stage: 'review', instruction: 'wide', agent: 'alpha', model: 'a', reactive: true };
+  const start = performance.now();
+  const first = await api(path + '/generate', { body, status: 202 });
+  t.diagnostic('async POST ms: ' + (performance.now() - start).toFixed(2));
+  assert.deepEqual([first.accepted, first.deduped, first.source, first.generation.status, first.generation.agent, first.generation.model],
+    [true, false, 'synthesized', 'generating', 'alpha', 'a']);
+  assert.equal((await stream.next()).status, 'generating');
+  assert.equal(calls, 0);
+  const progress = await api(path + '?stage=review&generation=1');
+  assert.deepEqual(progress, { goalId: 'g', stage: 'review', generation: first.generation });
+  const same = await api('/api/loopx/goals/g/surface/generate', { body, status: 202 });
+  assert.deepEqual([same.accepted, same.deduped, same.generation.status], [true, true, 'generating']);
+  detail.resolve({ title: 'Current Goal' });
+  await asked.promise;
+  for (const change of [{ agent: 'beta' }, { model: 'b' }, { instruction: '' }, { reactive: false }]) {
+    const conflict = await api(path + '/generate', { body: { ...body, ...change }, status: 409 });
+    assert.equal(conflict.code, 'generation_conflict');
+  }
+  assert.equal(service.surfaceStore.readOverride('g', 'review').surface, null);
+  reply.resolve(JSON.stringify(surface));
+  const ready = await stream.next();
+  assert.deepEqual([ready.goalId, ready.stage, ready.status, ready.source, ready.revision, ready.authoredBy],
+    ['g', 'review', 'ready', 'agent_override', 1, 'alpha']);
+  assert.equal((await api(path + '?stage=review')).generation.status, 'ready');
+  assert.equal(service.surfaceStore.readOverride('g', 'review').revision, 1);
+  assert.equal(calls, 1);
+});
+
+test('async validation rejects bad options and unavailable selections before acceptance, wait keeps the final response', async () => {
+  let calls = 0;
+  const { api, models, generator } = await startApi(undefined, async () => { calls++; return JSON.stringify(surface); });
+  const path = '/api/loopx/goals/g/surface/generate';
+  for (const body of [{ async: 1 }, { async: true, wait: 'no' }, { async: true, instruction: 1 }]) {
+    await api(path, { body, status: 400 });
+  }
+  models.length = 0;
+  assert.equal((await api(path, { body: { async: true, agent: 'missing' }, status: 409 })).code, 'no_surface_agent');
+  assert.equal((await api(path, { body: { async: true, agent: 'alpha', reactive: true }, status: 409 })).code, 'no_surface_model');
+  assert.equal(calls, 0);
+  assert.equal(generator!.statusOf('g', 'explore').status, 'idle');
+  const result = await api(path, { body: { wait: true, async: true } });
+  assert.equal(result.generation.status, 'ready');
+  assert.equal(calls, 1);
+});
+
+test('scoped SSE broadcasts safe background failure and keeps the previous layout', async t => {
+  const { api, base } = await startApi(undefined, async () => { throw new Error('adapter exited code=1 /private/script'); });
+  const path = '/api/loopx/goal-surfaces/g';
+  const before = await api(path, { method: 'PUT', body: { surface } });
+  const stream = await readSurfaces(base, 'g', true);
+  t.after(() => stream.close());
+  await api(path + '2', { method: 'PUT', body: { surface } });
+  const result = await api(path + '/generate', { body: { async: true, agent: 'alpha' }, status: 202 });
+  assert.equal(result.generation.status, 'generating');
+  assert.equal((await stream.next()).status, 'generating');
+  const failed = await stream.next();
+  assert.deepEqual([failed.status, failed.error, failed.detail, failed.revision], ['failed', 'generation_failed', 'alpha: exit 1', before.revision]);
+  const after = await api(path);
+  assert.deepEqual(after.surface, before.surface);
+  assert.equal(after.revision, before.revision);
+  assert.deepEqual([after.generation.status, after.generation.agent, after.generation.model, after.generation.detail],
+    ['failed', 'alpha', 'a', failed.detail]);
+  await api(path, { method: 'PUT', body: { surface } });
+  assert.equal((await stream.next()).status, 'ready');
+});
 
 test('POST, live SSE and the next read expose the same safe generation failure', async t => {
   const { api, base } = await startApi(undefined, async () => { throw new Error('adapter exited code=1 /private/script'); });

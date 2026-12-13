@@ -109,6 +109,7 @@ function SurfaceRefused({ issues, onReset, onClassic }: { issues: A2UIValidation
 function generationFailure(code?: string) {
   switch (code) {
     case 'no_surface_agent': return t('a2ui.generation.noAgent');
+    case 'no_surface_model': return t('a2ui.generation.noModel');
     case 'generation_conflict': return t('a2ui.generation.conflict');
     case 'invalid_generated_surface': return t('a2ui.generation.invalid');
     case 'generation_timeout': return t('a2ui.generation.timeout');
@@ -187,15 +188,18 @@ function GoalSurfaceRenderer({ api, surfaceEvent, hostId = null, token, goalId, 
 
   useEffect(() => {
     mountedRef.current = true;
-    setGeneration(undefined);
     setAgent(undefined);
     setWorking(null);
+    return () => { mountedRef.current = false; };
+  }, [api, hostKey, goalId]);
+
+  useEffect(() => {
+    setGeneration(undefined);
     return () => {
-      mountedRef.current = false;
       flight.current?.abort();
       flight.current = null;
     };
-  }, [api, hostKey, goalId]);
+  }, [api, hostKey, goalId, stage]);
 
   useEffect(() => {
     if (scopeRef.current.hostKey === hostKey && scopeRef.current.goalId === goalId) return;
@@ -244,6 +248,12 @@ function GoalSurfaceRenderer({ api, surfaceEvent, hostId = null, token, goalId, 
       api.listStitchLoops(goalId, controller.signal).then(value => ({ value }), (cause: unknown) => ({ cause })),
     ]).then(([detail, stored, loops]) => {
       if (!active) return;
+      // A reconnect can race a still-offline read. Keep the last checked layout and retry the status read.
+      if (generating && load?.kind === 'ready' && load.hostKey === hostKey && load.goalId === goalId
+        && (!stage || load.document.stage === stage) && ('cause' in stored || 'cause' in loops)) {
+        setReading(false);
+        return;
+      }
       const rows = 'value' in loops ? loops.value : [];
       // Only a missing route qualifies as legacy support; a failed read does not establish absence.
       if ('cause' in loops && !(loops.cause instanceof ApiError && loops.cause.status === 404)) {
@@ -333,10 +343,32 @@ function GoalSurfaceRenderer({ api, surfaceEvent, hostId = null, token, goalId, 
   const issues = useMemo(() => (document ? [...validateA2UISurface(document.surface), ...validateGoalSurfaceDataModel(document.dataModel, goalId)] : []), [document, goalId]);
   const reload = () => setRevision(value => value + 1);
   const viewed = document?.stage ?? stage ?? current;
-  const busy = working !== null || reading || generating;
+  const busy = working !== null || reading;
+  const generationBusy = busy || generating;
   const canGenerate = !!ready?.writable && !!(document?.generation || generation);
   // A rejected layout is read-only. Allow only the scoped recovery action for this Goal.
   const canReset = ready?.writable || (!!ready?.refused && ready.loopsSupported && ready.live);
+
+  useEffect(() => {
+    if (!generating || reading) return;
+    const controller = new AbortController();
+    let checking = false;
+    const timer = setInterval(async () => {
+      if (checking || flight.current) return;
+      checking = true;
+      try {
+        const state = await api.getGoalSurfaceGeneration(goalId, viewed, controller.signal);
+        if (controller.signal.aborted || state.goalId !== goalId || state.stage !== viewed) return;
+        const status = state.generation?.status;
+        if (status === 'ready' || status === 'failed' || status === 'idle') reload();
+      } catch {
+        // Safari may still be offline. Only a checked read or stream event can settle the flight.
+      } finally {
+        checking = false;
+      }
+    }, 3000);
+    return () => { clearInterval(timer); controller.abort(); };
+  }, [api, hostKey, goalId, viewed, stage, generating, reading]);
 
   useEffect(() => {
     if (surfaceEvent === lastEvent.current) return;
@@ -348,25 +380,34 @@ function GoalSurfaceRenderer({ api, surfaceEvent, hostId = null, token, goalId, 
       setOutcome(null);
       if (!surfaceEvent.stage || surfaceEvent.stage === viewed) {
         flight.current = null;
-        setGeneration(undefined);
+        if (status === 'reset') setGeneration(undefined);
       }
       reload();
     } else if (!surfaceEvent.stage || surfaceEvent.stage === viewed) {
-      if (status === 'failed') flight.current = null;
-      setConfirming(null);
+      if (status === 'failed') {
+        flight.current = null;
+        setOutcome(null);
+      }
       setGeneration({ status, error, detail: surfaceEvent.detail });
     }
   }, [surfaceEvent, goalId, stage, viewed]);
 
   const generate = async () => {
-    if (!canGenerate || busy || flight.current) return;
+    if (!canGenerate || generationBusy || flight.current) return;
     const controller = new AbortController();
     flight.current = controller;
     setOutcome(null);
     setGeneration({ status: 'generating' });
     try {
-      const answer = await api.generateGoalSurface(goalId, { stage: viewed, reactive: false, agent }, controller.signal);
+      const answer = await api.generateGoalSurface(goalId, { stage: viewed, reactive: false, agent, async: true }, controller.signal);
       if (flight.current !== controller) return;
+      // Acceptance carries the old layout, possibly without Core detail. Never replace the page with it.
+      if (answer.accepted) {
+        if (answer.goalId !== goalId || answer.stage !== viewed || answer.generation?.status !== 'generating') {
+          setGeneration({ status: 'failed', error: 'invalid_generated_surface' });
+        }
+        return;
+      }
       const saved = readGoalSurfaceDocument(answer, goalId, viewed);
       if (!('document' in saved) || saved.refused || saved.document.stage !== viewed || saved.document.source !== 'agent_override') {
         setGeneration({ status: 'failed', error: 'invalid_generated_surface' });
@@ -380,7 +421,13 @@ function GoalSurfaceRenderer({ api, surfaceEvent, hostId = null, token, goalId, 
       if (answer.toast) setOutcome({ actionId: 'regenerate_surface', ok: true, message: answer.toast });
     } catch (cause) {
       if (flight.current === controller) {
+        // A lost POST response does not establish that the server rejected it. Read back, never resubmit.
+        if (cause instanceof TypeError) { reload(); return; }
         const details = cause instanceof ApiError ? cause.details : undefined;
+        if (details?.code === 'generation_conflict') {
+          setGeneration({ status: 'generating', code: 'generation_conflict' });
+          return;
+        }
         setGeneration({ status: 'failed', error: words(details?.code) ?? (cause instanceof Error ? cause.message : String(cause)),
           detail: words(details?.detail) ?? undefined });
       }
@@ -483,10 +530,10 @@ function GoalSurfaceRenderer({ api, surfaceEvent, hostId = null, token, goalId, 
     panelClassName="gs-menu">
     {close => <>
       {(headerSlot || reader) && tools}
-      {canGenerate && <button type="button" disabled={busy} onClick={() => { close(); void generate(); }}>
+      {canGenerate && <button type="button" disabled={generationBusy} onClick={() => { close(); void generate(); }}>
         <IconSparkle size={15} />{t('loopx.home.redraw')}
       </button>}
-      {canGenerate && <GenerationAgentPicker api={api} value={agent} onChange={setAgent} disabled={busy} />}
+      {canGenerate && <GenerationAgentPicker api={api} value={agent} onChange={setAgent} disabled={generationBusy} />}
       <button type="button" aria-expanded={more} onClick={() => { close(); setMore(!more); setExploring(false); }}>
         <IconSliders size={15} />{t('loopx.home.monitoring')}
       </button>
@@ -527,7 +574,7 @@ function GoalSurfaceRenderer({ api, surfaceEvent, hostId = null, token, goalId, 
         {GOAL_SURFACE_STAGES.map((name, index) => <li key={name}>
           <button type="button" className="gs-stage" data-testid={`goal-surface-stage-${name}`} aria-pressed={viewed === name}
             data-current={current === name || undefined} title={t('a2ui.stage.view', t(STAGE_KEYS[name]))}
-            disabled={working !== null || generating} onClick={() => { setOutcome(null); setStage(name); }}>
+            disabled={working !== null} onClick={() => { setOutcome(null); setStage(name); }}>
             <span className="gs-stage-no" aria-hidden="true">{index + 1}</span>
             <span>{t(STAGE_KEYS[name])}</span>
             {current === name && <span className="sr-only">{t('a2ui.stage.current', t(STAGE_KEYS[name]))}</span>}
@@ -548,10 +595,6 @@ function GoalSurfaceRenderer({ api, surfaceEvent, hostId = null, token, goalId, 
       <div className="gs-bar-tools">
         <GoalSurfaceLoop api={api} goalId={goalId} goalTitle={goalTitle} loops={ready?.loops ?? []} supported={ready?.loopsSupported ?? false}
           busy={busy} open={loopDialog} onOpen={setLoopDialog} defaultName={goalTitle} run={run} onChanged={() => onChanged?.()} />
-        {ready?.writable && document?.source === 'agent_override' && <button type="button" className="gs-tool"
-          data-testid="goal-surface-reset" title={t('a2ui.action.reset_surface')} disabled={busy} onClick={reset}>
-          {t('a2ui.confirm.reset.ok')}
-        </button>}
         <button type="button" className="gs-tool" aria-expanded={inspector} aria-controls={panelId} aria-label={t('a2ui.inspector.open')} title={t('a2ui.inspector.open')} disabled={!document}
           onClick={() => setInspector(value => !value)}>
           <IconSurface size={14} /><span>{t('a2ui.inspector.open')}</span>
@@ -562,11 +605,6 @@ function GoalSurfaceRenderer({ api, surfaceEvent, hostId = null, token, goalId, 
       </div>
     </div>
 
-    {generating ? <p className="gs-generating" role="status"><IconSparkle size={14} />{t('a2ui.generation.running')}</p>
-      : generation?.status === 'failed' && <p className="gs-outcome" role="alert">
-        <IconXCircle size={14} /><span>{generationFailure(generation.code ?? generation.error)}{generation.detail && ` · ${generation.detail}`}</span>
-        {canGenerate && <button type="button" className="text-btn" disabled={busy} onClick={() => void generate()}>{t('common.retry')}</button>}
-      </p>}
     {working
       ? <p className="gs-outcome" role="status">{t('a2ui.action.working')}</p>
       : outcome && <p className="gs-outcome" data-ok={outcome.ok || undefined} role={outcome.ok ? 'status' : 'alert'}>
@@ -597,11 +635,20 @@ function GoalSurfaceRenderer({ api, surfaceEvent, hostId = null, token, goalId, 
         data: projection.dataModel, detail: ready.detail, editorial: !!overview, core, writable: false, busy, busyAction: null, run,
       }} fallback={content} />)}
     </> : wrapOverview(content)}
+    {(generation?.status === 'failed' || generation?.code === 'generation_conflict') && <p className="gs-outcome" role="alert">
+      <IconXCircle size={14} /><span>{generationFailure(generation.code ?? generation.error)}{generation.detail && ` · ${generation.detail}`}</span>
+      {canGenerate && !generating && <button type="button" className="text-btn" disabled={busy} onClick={() => void generate()}>{t('common.retry')}</button>}
+    </p>}
     {ready && !ready.refused && <footer className="gs-caption">
-      {ready.live && ready.detail && <span>{t(document?.source === 'agent_override' ? 'loopx.home.cached' : 'loopx.home.live')}</span>}
+      {generating ? <span className="gs-generating" role="status"><IconSparkle size={14} />{t('a2ui.generation.running')}</span>
+        : ready.live && ready.detail && <span>{t(document?.source === 'agent_override' ? 'loopx.home.cached' : 'loopx.home.live')}</span>}
       {canGenerate && <button type="button" data-testid="goal-surface-regenerate"
-        aria-label={t('a2ui.action.regenerate_surface')} disabled={busy} onClick={() => void generate()}>
+        aria-label={t('a2ui.action.regenerate_surface')} disabled={generationBusy} onClick={() => void generate()}>
         {t('a2ui.action.regenerate_surface')}
+      </button>}
+      {ready.writable && document?.source === 'agent_override' && <button type="button"
+        data-testid="goal-surface-reset" title={t('a2ui.action.reset_surface')} disabled={busy} onClick={reset}>
+        {t('a2ui.confirm.reset.ok')}
       </button>}
     </footer>}
     {ready?.emptyLocal && !(ready.exploration && renderExploration) && <button type="button" className="ghost" onClick={onClassic}>

@@ -1309,7 +1309,7 @@ test('Goal Home stays mounted until a validated layout arrives, with confirmed a
   assert.equal(tool('regenerate').props.disabled, true);
   assert.equal(tool('regenerate').props['aria-label'], t('a2ui.action.regenerate_surface'));
   await click(tool('regenerate'));
-  assert.deepEqual(posts, [['/api/loopx/goal-surfaces/g/generate', { stage: 'explore', reactive: false }]]);
+  assert.deepEqual(posts, [['/api/loopx/goals/g/surface/generate', { stage: 'explore', reactive: false, async: true }]]);
   await act(async () => answer());
   await settle();
   assert.equal(home(), undefined);
@@ -1361,11 +1361,114 @@ test('the reader offers visible agents on demand, retries a failed choice and cl
   assert.match(says(renderer.root.findByProps({ role: 'alert' })), /codex: adapter exited/);
   await click(buttonSaying(renderer, t('common.retry')));
   assert.doesNotMatch(says(renderer.root), /adapter exited/);
-  assert.deepEqual(requests, Array(2).fill({ stage: 'explore', reactive: false, agent: 'codex' }));
+  assert.deepEqual(requests, Array(2).fill({ stage: 'explore', reactive: false, agent: 'codex', async: true }));
   await act(async () => renderer.update(page('other')));
   await settle();
   await click(renderer.root.findByProps({ 'data-testid': 'goal-surface-regenerate' }));
   assert.equal(requests[2]?.agent, undefined);
+});
+
+test('202 leaves the current Goal interactive until SSE replaces it, with scoped polling for missed events', async context => {
+  context.after(unmountAll);
+  context.mock.timers.enable({ apis: ['setInterval'] });
+  const api = new Api('');
+  context.mock.method(api, 'listStitchLoops', async () => []);
+  context.mock.method(api, 'getGoalDetail', async () => detail({ goalId: 'g' }));
+  let generation: GoalSurfaceDocument['generation'] = { status: 'idle' };
+  let revision = 0, polls = 0, reads = 0, posts = 0;
+  const current = () => ({
+    ...stageEnvelope('g', 'explore', revision ? stageSpec('next', 'Layout ' + revision) : valid()),
+    source: revision ? 'agent_override' : 'synthesized', generation, revision,
+  });
+  context.mock.method(globalThis, 'fetch', async (path: string, init: RequestInit) => {
+    if (init.method === 'POST') {
+      posts++;
+      assert.equal(path, '/api/loopx/goals/g/surface/generate');
+      assert.deepEqual(JSON.parse(String(init.body)), { stage: 'explore', reactive: false, async: true });
+      generation = { status: 'generating' };
+      if (posts === 2) return Response.json({ code: 'generation_conflict' }, { status: 409 });
+      return Response.json({ ...current(), accepted: true, surface: stageSpec('old', 'Partial receipt') }, { status: 202 });
+    }
+    if (path === '/api/loopx/goal-surfaces/g?stage=explore&generation=1') {
+      if (++polls === 1) throw new TypeError('Load failed');
+      return Response.json({ goalId: 'g', stage: 'explore', generation });
+    }
+    reads++;
+    return Response.json(current());
+  });
+  const page = (surfaceEvent?: GoalSurfaceChangedEvent) => React.createElement(GoalSurfaceRenderer, {
+    api, goalId: 'g', surfaceEvent, onClassic() {},
+  });
+  const renderer = await render(page());
+  const shown = () => says(renderer.root);
+  const click = async (label: string) => { await act(async () => buttonSaying(renderer, label).props.onClick()); await settle(); };
+  const advance = async (ms: number) => { await act(async () => context.mock.timers.tick(ms)); await settle(); };
+  const canvas = renderer.root.findByProps({ className: 'gs-canvas' });
+  await click(t('a2ui.action.regenerate_surface'));
+  assert.equal(renderer.root.findByProps({ className: 'gs-canvas' }), canvas);
+  assert.equal(byAction(renderer, 'advance_stage')[0].props.disabled, false);
+  assert.equal(renderer.root.findByProps({ 'data-testid': 'goal-surface-stage-watch' }).props.disabled, false);
+  assert.ok(shown().includes(t('a2ui.generation.running')));
+  assert.doesNotMatch(shown(), /Partial receipt/);
+  generation = { status: 'ready' };
+  revision++;
+  await act(async () => renderer.update(page({ goalId: 'g', stage: 'explore', status: 'ready', revision, source: 'agent_override' })));
+  await settle();
+  assert.match(shown(), /Layout 1/);
+  assert.ok(shown().includes(t('loopx.home.cached')));
+  assert.ok(renderer.root.findByProps({ className: 'gs-caption' }).findByProps({ 'data-testid': 'goal-surface-reset' }));
+  await advance(6000);
+  assert.deepEqual([polls, reads], [0, 2]);
+  await click(t('a2ui.action.regenerate_surface'));
+  assert.ok(shown().includes(t('a2ui.generation.conflict')));
+  await advance(3000);
+  assert.match(shown(), /Layout 1/);
+  assert.deepEqual([polls, reads], [1, 2]);
+  generation = { status: 'failed', error: 'generation_failed', detail: 'alpha: exit 1' };
+  await advance(3000);
+  assert.match(shown(), /alpha: exit 1/);
+  assert.match(shown(), /Layout 1/);
+  assert.ok(!shown().includes(t('a2ui.generation.conflict')));
+  await advance(6000);
+  assert.equal(polls, 2);
+  await click(t('common.retry'));
+  generation = { status: 'ready' };
+  revision++;
+  await advance(3000);
+  assert.match(shown(), /Layout 2/);
+  assert.ok(!shown().includes(t('a2ui.generation.running')));
+  await advance(6000);
+  assert.deepEqual([polls, posts], [3, 3]);
+});
+
+test('a lost POST receipt and offline read keep the last layout until recovery, without resubmitting', async context => {
+  context.after(unmountAll);
+  context.mock.timers.enable({ apis: ['setInterval'] });
+  const api = new Api('');
+  let online = true;
+  let posts = 0;
+  context.mock.method(api, 'listStitchLoops', async () => []);
+  context.mock.method(api, 'getGoalDetail', async () => detail({ goalId: 'g' }));
+  context.mock.method(api, 'getGoalSurface', async () => {
+    if (!online) throw new TypeError('Load failed');
+    return { ...stageEnvelope('g', 'explore', stageSpec('banner', posts ? 'Recovered' : 'Original')), generation: { status: 'ready' } };
+  });
+  context.mock.method(api, 'generateGoalSurface', async () => {
+    posts++;
+    online = false;
+    throw new TypeError('Load failed');
+  });
+  context.mock.method(api, 'getGoalSurfaceGeneration', async () => ({ goalId: 'g', stage: 'explore', generation: { status: 'ready' } }));
+  const renderer = await render(React.createElement(GoalSurfaceRenderer, { api, goalId: 'g', onClassic() {} }));
+  await act(async () => buttonSaying(renderer, t('a2ui.action.regenerate_surface')).props.onClick());
+  await settle();
+  assert.match(says(renderer.root), /Original/);
+  assert.equal(renderer.root.findAllByProps({ role: 'alert' }).length, 0);
+  online = true;
+  await act(async () => context.mock.timers.tick(3000));
+  await settle();
+  assert.match(says(renderer.root), /Recovered/);
+  assert.equal(posts, 1);
 });
 
 test('external updates only refresh the matching Goal, preserve the view on failure and reject bad layouts', async context => {
