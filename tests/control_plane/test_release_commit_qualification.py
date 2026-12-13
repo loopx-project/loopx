@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 import os
 import runpy
@@ -563,7 +564,16 @@ def test_qualify_release_commit_parallelism_and_preflight_selection(
 
     monkeypatch.setattr(sys, "platform", "darwin")
     assert parallelism(18) == 8
+    monkeypatch.setattr(os, "cpu_count", lambda: 18)
+    layout = runner["_pytest_layout"]
+    assert layout(None, None) == (8, 8)
+    assert layout(None, 2) == (2, 2)
+    assert layout(None, 16) == (8, 8)
+    assert layout(10, None) == (10, 8)
+    assert layout(10, 2) == (10, 2)
+    assert layout(10, 12) == (10, 10)
     monkeypatch.setattr(sys, "platform", "linux")
+    assert layout(16, None) == (16, 12)
     assert parallelism(18) == 12
 
     parser = runner["_parser"]()
@@ -624,14 +634,7 @@ def test_qualify_release_commit_parallelism_and_preflight_selection(
 
 
 def test_qualify_release_commit_resume_requires_exact_source_and_reduces_junit(tmp_path: Path) -> None:
-    import importlib.util
-
-    spec = importlib.util.spec_from_file_location(
-        "qualify_release_commit", REPO_ROOT / "scripts" / "qualify_release_commit.py"
-    )
-    assert spec is not None and spec.loader is not None
-    runner = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(runner)
+    from scripts import qualify_release_commit as runner
 
     summary_path = tmp_path / "pytest-shard-1-process-summary.json"
     xml_path = tmp_path / "pytest-shard-1.xml"
@@ -643,67 +646,68 @@ def test_qualify_release_commit_resume_requires_exact_source_and_reduces_junit(t
     )
     expected = _source()
     selection_fp = runner.shard_selection_fingerprint(
-        shards=12, use_pytest_split=True, durations_path=None, extra_pytest_args=[]
+        shards=12, split_algorithm="duration_based_chunks", seed=None, extra_pytest_args=[]
     )
-    summary_path.write_text(
-        json.dumps(
-            {
-                "source": expected,
-                "current_source": expected,
-                "selection_fingerprint": selection_fp,
-                "exit_code": 0,
-                "groups": 12,
-            }
-        ),
-        encoding="utf-8",
-    )
-    assert (
-        runner.can_reuse_shard_receipt(
-            summary_path,
-            xml_path,
-            expected_source=expected,
-            expected_groups=12,
-            expected_selection_fingerprint=selection_fp,
+    receipt = {
+        "source": expected, "current_source": expected, "selection_fingerprint": selection_fp,
+        "exit_code": 0, "group": 1, "groups": 12,
+        "junit_sha256": hashlib.sha256(xml_path.read_bytes()).hexdigest(),
+    }
+    summary_path.write_text(json.dumps(receipt), encoding="utf-8")
+
+    def reuse(
+        source: dict[str, object] = expected,
+        *,
+        group: int = 1,
+        groups: int = 12,
+        fingerprint: str = selection_fp,
+    ) -> dict[str, object] | None:
+        return runner._reusable_shard(
+            summary_path, xml_path, expected_source=source, group=group, groups=groups,
+            selection_fingerprint=fingerprint,
         )
-        is True
-    )
-    assert (
-        runner.can_reuse_shard_receipt(
-            summary_path,
-            xml_path,
-            expected_source=expected,
-            expected_groups=12,
-            expected_selection_fingerprint="sha256:" + "0" * 64,
-        )
-        is False
-    )
-    assert runner.can_reuse_shard_receipt(summary_path, xml_path, expected_source=expected, expected_groups=6) is False
-    assert (
-        runner.can_reuse_shard_receipt(
-            summary_path, xml_path, expected_source=_source(commit="9" * 40), expected_groups=12
-        )
-        is False
-    )
-    assert (
-        runner.can_reuse_shard_receipt(
-            summary_path, xml_path, expected_source=_source(tree="9" * 40), expected_groups=12
-        )
-        is False
-    )
-    assert (
-        runner.can_reuse_shard_receipt(
-            summary_path, xml_path, expected_source=_source(dirty=True), expected_groups=12
-        )
-        is False
-    )
+
+    first = reuse()
+    assert first is not None
+    # Same inputs on the former runner, which inherited untracked pytest filters.
+    legacy = "sha256:d20055c1a5d3cc234fe0c59c20667b2e5fee83c47687d2f7b69ca3f3f756e8e8"
+    assert reuse(fingerprint=legacy) is None
+    assert reuse(groups=6) is None
+    assert reuse(group=2) is None
+    assert reuse(_source(commit="9" * 40)) is None
+    assert reuse(_source(tree="9" * 40)) is None
+    assert reuse(_source(dirty=True)) is None
+    for change in ({"exit_code": 1}, {"group": True}, {"current_source": _source(dirty=True)}):
+        summary_path.write_text(json.dumps({**receipt, **change}), encoding="utf-8")
+        assert reuse() is None
+    del receipt["junit_sha256"]
+    summary_path.write_text(json.dumps(receipt), encoding="utf-8")
+    assert reuse() is None
+    summary_path.write_bytes(b"\xff")
+    assert reuse() is None
 
     xml_two = tmp_path / "pytest-shard-2.xml"
     xml_two.write_text(
         '<testsuite name="pytest" tests="5" errors="0" failures="0" skipped="1" time="0.5"/>\n',
         encoding="utf-8",
     )
-    counts = runner.summarize_junit_xml_files([xml_path, xml_two])
+    second = {**receipt, "group": 2, "junit_sha256": hashlib.sha256(xml_two.read_bytes()).hexdigest()}
+    summary_path.write_text(json.dumps(second), encoding="utf-8")
+    other = runner._reusable_shard(
+        summary_path, xml_two, expected_source=expected, group=2, groups=12,
+        selection_fingerprint=selection_fp,
+    )
+    assert other is not None
+    counts, ok = runner._reduce_shards(tmp_path, [first, other])
+    assert ok
     assert counts == {"passed_count": 12, "failed_count": 0, "skipped_count": 3}
+    xml_two.write_bytes(xml_path.read_bytes())
+    assert not runner._reduce_shards(tmp_path, [first, other])[1]
+    xml_two.unlink()
+    assert not runner._reduce_shards(tmp_path, [first, other])[1]
+    for invalid in (b"partial", b"<testsuites/>", b'<testsuite tests="1" failures="0" errors="0" skipped="2"/>'):
+        xml_two.write_bytes(invalid)
+        assert runner._junit_report(xml_two) is None
 
     receipt_check = {
         "schema_version": "exact_release_check_receipt_v0",
@@ -721,30 +725,38 @@ def test_qualify_release_commit_resume_requires_exact_source_and_reduces_junit(t
     assert evaluated["qualifications"]["pytest"]["summary"] == counts
 
 
-def test_qualify_release_commit_runs_end_to_end_on_clean_repo(tmp_path: Path) -> None:
+def _clean_release_repo(tmp_path: Path, tests: dict[str, str]) -> Path:
     repo = tmp_path / "clean-repo"
     (repo / "loopx").mkdir(parents=True)
-    (repo / "tests").mkdir(parents=True)
-    (repo / ".gitignore").write_text("__pycache__/\n*.pyc\n", encoding="utf-8")
-    (repo / "pyproject.toml").write_text(f'[project]\nname = "loopx"\nversion = "{__version__}"\n', encoding="utf-8")
-    (repo / "loopx" / "__init__.py").write_text(f'__version__ = "{__version__}"\n', encoding="utf-8")
-    (repo / "tests" / "test_sample.py").write_text(
-        "from pathlib import Path\n"
-        "import loopx\n"
-        "import pytest\n"
-        "def test_candidate_import():\n"
-        "    assert Path(loopx.__file__).resolve().parent.parent == Path.cwd()\n"
-        "def test_skip_b(): pytest.skip('ok')\n",
+    (repo / "tests").mkdir()
+    (repo / ".gitignore").write_text("__pycache__/\n*.pyc\n.test_durations\n", encoding="utf-8")
+    # Anchor pytest node IDs to the candidate even when TMPDIR is inside a checkout.
+    (repo / "pyproject.toml").write_text(
+        f'[project]\nname = "loopx"\nversion = "{__version__}"\n\n[tool.pytest.ini_options]\n',
         encoding="utf-8",
     )
-    for args in (
-        ("init",),
-        ("config", "user.email", "loopx@example.invalid"),
-        ("config", "user.name", "LoopX Test"),
-        ("add", "."),
-        ("commit", "-m", "init"),
-    ):
-        subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True, text=True)
+    (repo / "loopx" / "__init__.py").write_text(f'__version__ = "{__version__}"\n', encoding="utf-8")
+    for name, source in tests.items():
+        (repo / "tests" / name).write_text(source, encoding="utf-8")
+    _git(repo, "init")
+    _git(repo, "config", "user.email", "loopx@example.invalid")
+    _git(repo, "config", "user.name", "LoopX Test")
+    _git(repo, "add", ".gitignore", "pyproject.toml", "loopx/__init__.py", "tests")
+    _git(repo, "commit", "-m", "init")
+    return repo
+
+
+def test_qualify_release_commit_runs_end_to_end_on_clean_repo(tmp_path: Path) -> None:
+    repo = _clean_release_repo(tmp_path, {
+        "test_sample.py": (
+            "from pathlib import Path\n"
+            "import loopx\n"
+            "import pytest\n"
+            "def test_candidate_import():\n"
+            "    assert Path(loopx.__file__).resolve().parent.parent == Path.cwd()\n"
+            "def test_skip_b(): pytest.skip('ok')\n"
+        ),
+    })
 
     stale = tmp_path / "stale" / "loopx"
     stale.mkdir(parents=True)
@@ -763,7 +775,10 @@ def test_qualify_release_commit_runs_end_to_end_on_clean_repo(tmp_path: Path) ->
             "--no-pytest-split",
         ],
         cwd=REPO_ROOT,
-        env={**os.environ, "PYTHONPATH": str(stale.parent), "PYTHONSAFEPATH": "1"},
+        env={
+            **os.environ, "PYTHONPATH": str(stale.parent), "PYTHONSAFEPATH": "1",
+            "PYTEST_ADDOPTS": "-k candidate_import",
+        },
         check=False,
         capture_output=True,
         text=True,
@@ -773,6 +788,36 @@ def test_qualify_release_commit_runs_end_to_end_on_clean_repo(tmp_path: Path) ->
     assert receipt["status"] == "passed"
     assert receipt["summary"] == {"passed_count": 1, "failed_count": 0, "skipped_count": 1}
     assert str(tmp_path) not in json.dumps(receipt)
+
+
+def test_failed_release_preflight_cannot_leave_a_passing_wave(tmp_path: Path) -> None:
+    repo = _clean_release_repo(tmp_path, {"test_base.py": "def test_base(): pass\n"})
+    changed = "tests/test_changed.py"
+    (repo / changed).write_text(
+        "def test_visible(): pass\ndef test_regression(): assert False\n", encoding="utf-8"
+    )
+    _git(repo, "add", changed)
+    _git(repo, "commit", "-m", "change")
+    out = tmp_path / "out"
+    out.mkdir()
+    receipt = out / "receipt-pytest.json"
+    receipt.write_text('{"status":"passed"}', encoding="utf-8")
+    result = subprocess.run(
+        [
+            sys.executable, str(REPO_ROOT / "scripts" / "qualify_release_commit.py"),
+            "--repo-root", str(repo), "--output-dir", str(out), "--preflight-since", "HEAD^",
+            "--shards", "1", "--no-pytest-split", "--resume",
+        ],
+        cwd=REPO_ROOT, env={**os.environ, "PYTEST_ADDOPTS": "-k visible"},
+        capture_output=True, text=True,
+    )
+    assert result.returncode == 1, result.stdout + result.stderr
+    preflight = json.loads(result.stdout)["preflight"]
+    assert preflight["selected_tests"] == [changed]
+    assert preflight["exit_code"] == 1
+    assert (out / "preflight.xml").is_file()
+    assert not receipt.exists()
+    assert not (out / "pytest-shard-1.xml").exists()
 
 
 def test_select_preflight_tests_honors_pyproject_norecursedirs(tmp_path: Path) -> None:
@@ -808,35 +853,129 @@ def test_select_preflight_tests_honors_pyproject_norecursedirs(tmp_path: Path) -
     ]
 
 
+@pytest.mark.parametrize("option", [
+    "@selection.txt", "-c", "-cpytest.ini", "--config-file=external.ini", "--group=1", "--junitxml=other.xml",
+    "-k", "--deselect=test.py", "--last-failed", "-p", "--override-ini=addopts=-k sample",
+])
+def test_release_rejects_unfrozen_selection_before_reuse(
+    tmp_path: Path, option: str, capsys: pytest.CaptureFixture[str],
+) -> None:
+    runner = runpy.run_path(str(REPO_ROOT / "scripts" / "qualify_release_commit.py"))
+    receipt = tmp_path / "receipt-pytest.json"
+    receipt.write_text("previous success", encoding="utf-8")
+    mask = os.umask(0o022)
+    try:
+        with pytest.raises(SystemExit) as error:
+            runner["main"](["--output-dir", str(tmp_path), "--resume", f"--pytest-arg={option}"])
+    finally:
+        os.umask(mask)
+    assert error.value.code == 2 and "reporting options only" in capsys.readouterr().err
+    assert not receipt.exists()
+
+
+def test_concurrent_release_waves_cannot_sign_another_partition(tmp_path: Path) -> None:
+    import time
+
+    repo = _clean_release_repo(tmp_path, {
+        "test_pair.py": "def test_a(): pass\ndef test_b(): pass\n",
+        "conftest.py": """
+import os, time
+from pathlib import Path
+
+def pytest_unconfigure(config):
+    if marker := os.environ.get("RELEASE_WAVE_MARKER"):
+        barrier = Path(marker)
+        barrier.write_text(str(config.option.xmlpath), encoding="utf-8")
+        deadline = time.monotonic() + 60
+        while not barrier.with_suffix(".go").exists():
+            assert time.monotonic() < deadline
+            time.sleep(0.05)
+""",
+    })
+    out = tmp_path / "qualification"
+    marker = tmp_path / "first"
+    command = [
+        sys.executable, str(REPO_ROOT / "scripts" / "qualify_release_commit.py"),
+        "--repo-root", str(repo), "--output-dir", str(out), "--shards",
+    ]
+    with subprocess.Popen(
+        [*command, "1"], env={**os.environ, "RELEASE_WAVE_MARKER": str(marker)},
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    ) as first:
+        try:
+            deadline = time.monotonic() + 60
+            while not marker.exists() and first.poll() is None and time.monotonic() < deadline:
+                time.sleep(0.05)
+            assert marker.is_file()
+            # A waiter must fail before deleting or replacing the first wave's evidence.
+            second = subprocess.run([*command, "2"], capture_output=True, text=True, timeout=45)
+        finally:
+            marker.with_suffix(".go").touch()
+            stdout, stderr = first.communicate(timeout=45)
+        assert first.returncode == 0, stdout + stderr
+
+    resumed = subprocess.run([*command, "1", "--resume"], capture_output=True, text=True, timeout=45)
+    assert resumed.returncode == 0, resumed.stdout + resumed.stderr
+    assert json.loads(resumed.stdout)["summary"]["passed_count"] == 2
+    assert second.returncode != 0 and "output directory is busy" in second.stderr
+    # The child cannot publish late into a new wave even if its parent is interrupted.
+    child_xml = Path(marker.read_text(encoding="utf-8"))
+    assert child_xml.parent != out and not child_xml.exists()
+    first_shard, = json.loads((out / "pytest-shards-process-summary.json").read_text())["shards"]
+    assert first_shard["resumed"] is True and not (out / "pytest-shard-2.xml").exists()
+
+
+def test_release_shards_freeze_implicit_timings_and_resume_the_same_partition(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import xml.etree.ElementTree as ET
+
+    monkeypatch.setenv("PYTEST_DISABLE_PLUGIN_AUTOLOAD", "1")
+    # A cache refresh between serial workers must not change the second group's membership.
+    repo = _clean_release_repo(tmp_path, {
+        "test_cases.py": (
+            "from pathlib import Path\n"
+            "def test_a(): Path('.test_durations').write_text('{}')\n"
+            "def test_b(): pass\n"
+            "def test_c(): pass\n"
+            "def test_d(): pass\n"
+        ),
+    })
+    (repo / ".test_durations").write_text(json.dumps({
+        f"tests/test_cases.py::test_{key}": seconds
+        for key, seconds in zip("abcd", (10, 1, 1, 1), strict=True)
+    }))
+    out = tmp_path / "out"
+
+    def run() -> list[list[str]]:
+        completed = subprocess.run(
+            [
+                sys.executable, str(REPO_ROOT / "scripts" / "qualify_release_commit.py"),
+                "--repo-root", str(repo), "--output-dir", str(out),
+                "--shards", "2", "--max-workers", "1", "--resume",
+                "--pytest-arg=--tb=short",
+            ],
+            cwd=REPO_ROOT, capture_output=True, text=True,
+        )
+        assert completed.returncode == 0, completed.stdout + completed.stderr
+        return [
+            [case.attrib["name"] for case in ET.parse(out / f"pytest-shard-{group}.xml").iter("testcase")]
+            for group in (1, 2)
+        ]
+
+    assert run() == [["test_a"], ["test_b", "test_c", "test_d"]]
+    # The new cache is outside Git identity. Combining old group 1 with new group 2 drops test_b.
+    (out / "pytest-shard-2.xml").unlink()
+    assert run() == [["test_a", "test_b"], ["test_c", "test_d"]]
+
+
 def test_qualify_release_commit_clean_durations_and_resume_seed_merge(tmp_path: Path) -> None:
-    repo = tmp_path / "clean-repo"
-    (repo / "loopx").mkdir(parents=True)
-    (repo / "tests").mkdir(parents=True)
-    (repo / ".gitignore").write_text("__pycache__/\n*.pyc\n", encoding="utf-8")
-    (repo / "pyproject.toml").write_text(
-        f'[project]\nname = "loopx"\nversion = "{__version__}"\n',
-        encoding="utf-8",
-    )
-    (repo / "loopx" / "__init__.py").write_text(
-        f'__version__ = "{__version__}"\n',
-        encoding="utf-8",
-    )
-    (repo / "tests" / "test_alpha.py").write_text(
-        "def test_alpha(): assert 1 + 1 == 2\n",
-        encoding="utf-8",
-    )
-    (repo / "tests" / "test_beta.py").write_text(
-        "def test_beta(): assert 2 + 2 == 4\n",
-        encoding="utf-8",
-    )
-    for args in (
-        ("init",),
-        ("config", "user.email", "loopx@example.invalid"),
-        ("config", "user.name", "LoopX Test"),
-        ("add", "."),
-        ("commit", "-m", "init"),
-    ):
-        subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True, text=True)
+    # Reproduce an enclosing pytest project even with a system temporary directory.
+    (tmp_path / "pytest.ini").write_text("[pytest]\n", encoding="utf-8")
+    repo = _clean_release_repo(tmp_path, {
+        "test_alpha.py": "def test_alpha(): assert 1 + 1 == 2\n",
+        "test_beta.py": "def test_beta(): assert 2 + 2 == 4\n",
+    })
 
     seed_path = tmp_path / "seed-durations.json"
     seed_path.write_text(
@@ -851,27 +990,22 @@ def test_qualify_release_commit_clean_durations_and_resume_seed_merge(tmp_path: 
     )
     out_dir = tmp_path / "out"
     merged_path = tmp_path / "merged-durations.json"
-    completed = subprocess.run(
-        [
-            sys.executable,
-            str(REPO_ROOT / "scripts" / "qualify_release_commit.py"),
-            "--repo-root",
-            str(repo),
-            "--output-dir",
-            str(out_dir),
-            "--shards",
-            "2",
-            "--durations-path",
-            str(seed_path),
-            "--durations-out",
-            str(merged_path),
-        ],
-        cwd=REPO_ROOT,
-        check=False,
-        capture_output=True,
-        text=True,
-    )
-    assert completed.returncode == 0, completed.stdout + completed.stderr
+
+    def qualify(durations: Path, *options: str) -> list[bool]:
+        completed = subprocess.run(
+            [
+                sys.executable, str(REPO_ROOT / "scripts" / "qualify_release_commit.py"),
+                "--repo-root", str(repo), "--output-dir", str(out_dir), "--shards", "2",
+                "--durations-path", str(seed_path), "--durations-out", str(durations), *options,
+            ],
+            cwd=REPO_ROOT, capture_output=True, text=True,
+        )
+        assert completed.returncode == 0, completed.stdout + completed.stderr
+        rows = json.loads((out_dir / "pytest-shards-process-summary.json").read_text())["shards"]
+        assert [row["group"] for row in rows] == [1, 2]
+        return [row["resumed"] for row in rows]
+
+    assert qualify(merged_path) == [False, False]
     merged = json.loads(merged_path.read_text(encoding="utf-8"))
     assert set(merged) == {
         "tests/test_alpha.py::test_alpha",
@@ -895,35 +1029,69 @@ def test_qualify_release_commit_clean_durations_and_resume_seed_merge(tmp_path: 
         if shard1_key == "tests/test_alpha.py::test_alpha"
         else "tests/test_alpha.py::test_alpha"
     )
-    (out_dir / "pytest-shard-2-process-summary.json").unlink()
-    (out_dir / "pytest-shard-2.xml").unlink()
     resumed_out = tmp_path / "resumed-durations.json"
-    resumed = subprocess.run(
-        [
-            sys.executable,
-            str(REPO_ROOT / "scripts" / "qualify_release_commit.py"),
-            "--repo-root",
-            str(repo),
-            "--output-dir",
-            str(out_dir),
-            "--shards",
-            "2",
-            "--resume",
-            "--durations-path",
-            str(seed_path),
-            "--durations-out",
-            str(resumed_out),
-        ],
-        cwd=REPO_ROOT,
-        check=False,
-        capture_output=True,
-        text=True,
-    )
-    assert resumed.returncode == 0, resumed.stdout + resumed.stderr
+    assert qualify(resumed_out, "--resume") == [True, True]
+    # An otherwise successful XML report from another group cannot prove coverage.
+    second_xml = out_dir / "pytest-shard-2.xml"
+    second_xml.write_text(shard1_xml, encoding="utf-8")
+    assert qualify(resumed_out, "--resume") == [True, False]
+    assert shard2_key.split("::")[1] in second_xml.read_text(encoding="utf-8")
     resumed_merged = json.loads(resumed_out.read_text(encoding="utf-8"))
     expected_shard1_seed = 99.0 if shard1_key == "tests/test_alpha.py::test_alpha" else 88.0
+    assert resumed_merged.keys() == merged.keys()
     assert resumed_merged[shard1_key] == expected_shard1_seed
     assert 0.0 <= resumed_merged[shard2_key] < 10.0
+    second_xml.unlink()
+    (out_dir / "pytest-shard-2-process-summary.json").unlink()
+    assert qualify(resumed_out, "--resume") == [True, False]
+
+
+def test_release_resume_preserves_unseeded_measurements_and_repairs_only_damaged_shards(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(os, "cpu_count", lambda: 6)
+    qualify = runpy.run_path(str(REPO_ROOT / "scripts" / "qualify_release_commit.py"))["main"]
+    repo = _clean_release_repo(tmp_path, {
+        "test_cases.py": (
+            "from pathlib import Path\n"
+            "def test_a(): pass\n"
+            "def test_b(): assert not Path('.test_durations').exists()\n"
+        ),
+    })
+    out = tmp_path / "out"
+    merged = tmp_path / "merged.json"
+
+    def run(*, expected: int = 0, automatic: bool = False) -> list[bool]:
+        # Retry the same partition on a smaller worker pool.
+        options = ["--max-workers", "2"] if automatic else ["--shards", "2", "--max-workers", "1"]
+        assert qualify([
+            "--repo-root", str(repo), "--output-dir", str(out), *options,
+            "--resume", "--durations-out", str(merged), "--no-keep-failed-namespaces",
+        ]) == expected
+        rows = json.loads((out / "pytest-shards-process-summary.json").read_text())["shards"]
+        return [row["resumed"] for row in rows]
+
+    assert run(automatic=True) == [False, False]
+    original = json.loads(merged.read_text())
+    assert set(original) == {"tests/test_cases.py::test_a", "tests/test_cases.py::test_b"}
+    merged.unlink()  # No previous aggregate or input seed is available.
+    assert run() == [True, True]
+    assert json.loads(merged.read_text()) == original
+
+    second = out / "pytest-shard-2-durations.json"
+    second.write_text('{"unrelated": 999}')
+    assert run() == [True, False]
+    repaired = json.loads(merged.read_text())
+    assert repaired.keys() == original.keys()
+    assert repaired["tests/test_cases.py::test_a"] == original["tests/test_cases.py::test_a"]
+
+    # Missing timing evidence requires remeasurement. A failed wave must not
+    # replace the last complete scheduling input with a partial one.
+    second.unlink()
+    (repo / ".test_durations").write_text("{}")
+    assert run(expected=1) == [True, False]
+    assert json.loads(merged.read_text()) == repaired
+    assert json.loads((out / "receipt-pytest.json").read_text())["status"] == "failed"
 
 
 def test_remove_tree_tolerant_reclaims_readonly_and_skips_links(tmp_path: Path) -> None:
@@ -983,6 +1151,7 @@ def test_only_preflight_requires_preflight_since_and_isolated_node_compile_cache
     assert exc.value.code == 2
     assert "--only-preflight requires --preflight-since" in capsys.readouterr().err
 
+    monkeypatch.setenv("PYTEST_PLUGINS", "local_selection_plugin")
     monkeypatch.delenv("NODE_DISABLE_COMPILE_CACHE", raising=False)
     monkeypatch.delenv("NODE_V8_COVERAGE", raising=False)
     monkeypatch.delenv("NODE_COMPILE_CACHE", raising=False)
@@ -990,6 +1159,7 @@ def test_only_preflight_requires_preflight_since_and_isolated_node_compile_cache
     enabled_env = isolated_env(
         enabled_root, repo_root=REPO_ROOT, python_bin=Path(sys.executable), extra_bin_dirs=[]
     )
+    assert enabled_env.get("PYTEST_PLUGINS") is None
     cache_dir = enabled_root / "node-compile-cache"
     assert enabled_env["NODE_COMPILE_CACHE"] == str(cache_dir)
     assert cache_dir.is_dir()
