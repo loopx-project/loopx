@@ -854,8 +854,8 @@ describe('DSH driver diagnostics and restart resume (#9299)', () => {
     firstDriver.onAgentError(unwritableSession.agent)
     await firstDriver.dispose()
 
-    // Restore permissions and simulate a fresh host process (clear in-process latch).
-    await chmod(pauseDir, 0o700)
+    // Keep pauseDir read-only (0o500) across restart and the first GoalBar Start attempt so we
+    // also prove failed pause clears fail closed instead of reporting applied or queuing work.
     clearInProcessUnverifiedPauseLatch()
 
     // Fallback pause file must exist on disk and hold the session paused.
@@ -948,7 +948,8 @@ describe('DSH driver diagnostics and restart resume (#9299)', () => {
     await thirdDriver.dispose()
     expect(diagFallbackResolved).toEqual([])
 
-    // Explicit GoalBar Start on a fresh Driver clears the persisted error pause cleanly at the same seq.
+    // First GoalBar Start while primary pauseDir is still read-only (0o500) must fail closed:
+    // keep memory paused, emit resume_pause_clear_failed, queue 0 turns, and stay paused on restart.
     const liveAfterRestart = makeTestAgent('sess-unwritable-pause', {
       events: [makeSkillInvocationEvent(1), makeTurnEndEvent(2, 'completed')],
     })
@@ -956,16 +957,72 @@ describe('DSH driver diagnostics and restart resume (#9299)', () => {
       isLiveAgent: () => true,
       errorPauseHome: home,
       diagnosticHome: home,
-      runner: makeRunner({ shouldRun: false }),
+      runner: makeRunner({ shouldRun: true }),
+      makeTurnInstanceId: () => 'turn-after-clear-retry',
       retryDelaysMs: [0, 0],
     })
     startDriver.observeAgent(liveAfterRestart.agent)
+    const blockedStartReceipt = await startDriver.evaluateActivatedSession({
+      agent: liveAfterRestart.agent,
+      session: liveAfterRestart.session,
+    })
+    expect(blockedStartReceipt).toEqual({ kind: 'unavailable', reason: 'evaluation_unavailable' })
+    await startDriver.flushDiagnostics()
+    expect(liveAfterRestart.nextTurn).toHaveLength(0)
+    const recordsAfterBlockedStart = await readDiagnosticRecords(home)
+    expect(recordsAfterBlockedStart.some(entry =>
+      entry.kind === 'resume_pause_clear_failed'
+      && entry.sessionId === 'sess-unwritable-pause',
+    )).toBe(true)
+    expect(recordsAfterBlockedStart.some(entry =>
+      entry.kind === 'queued'
+      && entry.sessionId === 'sess-unwritable-pause',
+    )).toBe(false)
+
+    // Cold restart after failed clear must still keep the session paused.
+    clearInProcessUnverifiedPauseLatch()
+    const coldAfterFailedClear = makeTestAgent('sess-unwritable-pause', {
+      events: [makeSkillInvocationEvent(1), makeTurnEndEvent(2, 'completed')],
+    })
+    const resumedAfterFailedClear: string[] = []
+    const blockedColdDriver = new LoopXContinuationDriver({
+      isLiveAgent: () => false,
+      errorPauseHome: home,
+      diagnosticHome: home,
+      runner: makeRunner({ shouldRun: true }),
+      retryDelaysMs: [0, 0],
+    })
+    await blockedColdDriver.resumePersistedSessions(
+      {
+        async listSessions() { return [{ header: coldAfterFailedClear.session.header, persisted: true }] },
+        async inspectSession(_id, inspect) { return inspect(coldAfterFailedClear.session) },
+      },
+      {
+        async resolveAgent(id) {
+          resumedAfterFailedClear.push(String(id))
+          return { agent: coldAfterFailedClear.agent }
+        },
+      },
+      () => false,
+      new AbortController().signal,
+    )
+    await blockedColdDriver.dispose()
+    expect(resumedAfterFailedClear).toEqual([])
+
+    // Restore primary pauseDir permissions and retry GoalBar Start: queues exactly once and persists paused=false.
+    await chmod(pauseDir, 0o700)
     const startReceipt = await startDriver.evaluateActivatedSession({
       agent: liveAfterRestart.agent,
       session: liveAfterRestart.session,
     })
     expect(startReceipt).toEqual({ kind: 'applied' })
+    await waitFor(() => liveAfterRestart.nextTurn.length === 1)
+    expect(liveAfterRestart.nextTurn).toHaveLength(1)
     await startDriver.dispose()
+    const clearedDiskRecord = JSON.parse(
+      await readFile(errorPauseFile(home, liveAfterRestart.session)!, 'utf8'),
+    ) as { paused: boolean }
+    expect(clearedDiskRecord.paused).toBe(false)
     clearInProcessUnverifiedPauseLatch()
 
     // Now cold-start resume succeeds because the pause was durably cleared!
@@ -996,6 +1053,69 @@ describe('DSH driver diagnostics and restart resume (#9299)', () => {
     )
     await fourthDriver.dispose()
     expect(resumedAfterStart).toEqual(['sess-unwritable-pause'])
+
+    // Exact regression: valid primary pause file written while writable, then ONLY primary pauseDir
+    // made read-only (0o500) while logs/ stays writable -> GoalBar Start fails closed without queuing,
+    // cold restart stays paused, and retrying after chmod 0o700 queues exactly once.
+    const primaryPaused = makeTestAgent('sess-primary-clear-fail', {
+      events: [makeSkillInvocationEvent(1), makeTurnEndEvent(2, 'completed')],
+    })
+    const primaryWriteDriver = new LoopXContinuationDriver({
+      isLiveAgent: () => true,
+      errorPauseHome: home,
+      diagnosticHome: home,
+      runner: makeRunner({ shouldRun: true }),
+      makeTurnInstanceId: () => 'turn-primary-clear-retry',
+      retryDelaysMs: [0, 0],
+    })
+    primaryWriteDriver.observeAgent(primaryPaused.agent)
+    primaryWriteDriver.onAgentError(primaryPaused.agent)
+    await primaryWriteDriver.flushDiagnostics()
+    const primaryPausePath = errorPauseFile(home, primaryPaused.session)!
+    expect((JSON.parse(await readFile(primaryPausePath, 'utf8')) as { paused: boolean }).paused).toBe(true)
+
+    await chmod(pauseDir, 0o500)
+    const failedPrimaryClear = await primaryWriteDriver.evaluateActivatedSession({
+      agent: primaryPaused.agent,
+      session: primaryPaused.session,
+    })
+    expect(failedPrimaryClear).toEqual({ kind: 'unavailable', reason: 'evaluation_unavailable' })
+    await primaryWriteDriver.flushDiagnostics()
+    expect(primaryPaused.nextTurn).toHaveLength(0)
+    expect((JSON.parse(await readFile(primaryPausePath, 'utf8')) as { paused: boolean }).paused).toBe(true)
+    const primaryColdBlocked: string[] = []
+    const primaryColdDriver = new LoopXContinuationDriver({
+      isLiveAgent: () => false,
+      errorPauseHome: home,
+      diagnosticHome: home,
+      runner: makeRunner({ shouldRun: true }),
+      retryDelaysMs: [0, 0],
+    })
+    const coldPrimary1 = makeTestAgent('sess-primary-clear-fail', {
+      events: [makeSkillInvocationEvent(1), makeTurnEndEvent(2, 'completed')],
+    })
+    await primaryColdDriver.resumePersistedSessions(
+      {
+        async listSessions() { return [{ header: coldPrimary1.session.header, persisted: true }] },
+        async inspectSession(_id, inspect) { return inspect(coldPrimary1.session) },
+      },
+      { async resolveAgent(id) { primaryColdBlocked.push(String(id)); return { agent: coldPrimary1.agent } } },
+      () => false,
+      new AbortController().signal,
+    )
+    await primaryColdDriver.dispose()
+    expect(primaryColdBlocked).toEqual([])
+
+    await chmod(pauseDir, 0o700)
+    const retriedPrimaryClear = await primaryWriteDriver.evaluateActivatedSession({
+      agent: primaryPaused.agent,
+      session: primaryPaused.session,
+    })
+    expect(retriedPrimaryClear).toEqual({ kind: 'applied' })
+    await waitFor(() => primaryPaused.nextTurn.length === 1)
+    expect(primaryPaused.nextTurn).toHaveLength(1)
+    await primaryWriteDriver.dispose()
+    expect((JSON.parse(await readFile(primaryPausePath, 'utf8')) as { paused: boolean }).paused).toBe(false)
 
     // Explicit human user/message with seq > throughSeq also clears a persisted pause across restart.
     const humanRecoverySession = makeTestAgent('sess-human-recovery', {

@@ -1221,12 +1221,17 @@ export class LoopXContinuationDriver {
       return { kind: 'unavailable', reason: 'session_unavailable' }
     }
 
-    retainedState(capture.agent, capture.session).goalBarPaused = false
+    const retained = retainedState(capture.agent, capture.session)
     state.activation = foldSessionActivation(capture.session)
     if (state.activation.activated) {
       retainedState(capture.agent, capture.session, this.errorPauseHome)
     }
-    this.resumeAfterError(state)
+    if (!this.resumeAfterError(state, { requireDurableClear: true })) {
+      return this.captureIsLive(capture)
+        ? { kind: 'unavailable', reason: 'evaluation_unavailable' }
+        : { kind: 'unavailable', reason: 'session_unavailable' }
+    }
+    retained.goalBarPaused = false
     if (!state.activation.activated) return { kind: 'applied' }
 
     state.retrySelection = state.activation.pendingSelection !== undefined
@@ -2229,42 +2234,66 @@ export class LoopXContinuationDriver {
     this.onAdmissionChange?.(state.activation.session)
   }
 
-  private setErrorPause(state: DriverState, paused: boolean): void {
+  private setErrorPause(
+    state: DriverState,
+    paused: boolean,
+    options: { readonly requireDurableClear?: boolean } = {},
+  ): boolean {
     const { session, activated } = state.activation
     const retained = retainedState(state.agent, session)
     const shouldClearPersisted = !paused
       && activated
       && this.errorPauseHome !== undefined
       && hasPersistedErrorPauseMarker(session, this.errorPauseHome)
-    if (retained.paused === paused && !shouldClearPersisted) return
-    retained.paused = paused
-    if (!activated || this.errorPauseHome === undefined) return
+    if (retained.paused === paused && !shouldClearPersisted) return true
+    if (!activated || this.errorPauseHome === undefined) {
+      retained.paused = paused
+      return true
+    }
     retained.persistedPauseHome = this.errorPauseHome
     const result = writePersistedErrorPause(session, this.errorPauseHome, paused)
-    if (paused && !result.ok) {
-      this.diagnostics.log('resume_pause_write_failed', session.id, {
-        throughSeq: result.throughSeq,
-        updatedAt: result.updatedAt,
-        fallbackWritten: result.fallbackWritten,
-      })
-    } else if (!paused && result.ok) {
+    if (paused) {
+      retained.paused = true
+      if (!result.ok) {
+        this.diagnostics.log('resume_pause_write_failed', session.id, {
+          throughSeq: result.throughSeq,
+          updatedAt: result.updatedAt,
+          fallbackWritten: result.fallbackWritten,
+        })
+      }
+      return result.ok
+    }
+    if (result.ok) {
+      retained.paused = false
       this.diagnostics.log('resume_pause_cleared', session.id, {
         throughSeq: result.throughSeq,
         updatedAt: result.updatedAt,
       })
-    } else if (!paused && !result.ok) {
-      this.diagnostics.log('resume_pause_clear_failed', session.id, {
-        throughSeq: result.throughSeq,
-        updatedAt: result.updatedAt,
-      })
+      return true
     }
+    this.diagnostics.log('resume_pause_clear_failed', session.id, {
+      throughSeq: result.throughSeq,
+      updatedAt: result.updatedAt,
+    })
+    if (options.requireDurableClear) {
+      retained.paused = true
+      return false
+    }
+    retained.paused = false
+    return false
   }
 
-  private resumeAfterError(state: DriverState): void {
-    this.setErrorPause(state, false)
+  private resumeAfterError(
+    state: DriverState,
+    options: { readonly requireDurableClear?: boolean } = {},
+  ): boolean {
+    if (!this.setErrorPause(state, false, options) && options.requireDurableClear) {
+      return false
+    }
     if (retainedState(state.agent, state.activation.session).admissionFailure === 'admission_rejected') {
       this.clearAdmissionFailure(state)
     }
+    return true
   }
 
   private clearAdmissionFailure(state: DriverState): void {
