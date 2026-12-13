@@ -407,6 +407,51 @@ test("a replay cannot restate a larger launch budget", () => withRoot(async root
   assert.equal((same.decision as Record<string, unknown>).decision, "admit");
 }));
 
+test("a released hold cannot authorize a second launch at zero headroom", () => withRoot(async root => {
+  await manageSpendCeiling({
+    runtime_root: root, goal_id: goal, operation: "configure", execute: true,
+    unit: "tokens", mode: "hard", window: "24h", amount: 100,
+    owner_reference: "owner", expected_revision: 0,
+  });
+  const bound = {
+    unit: "tokens" as const, amount: 100, source: "host", readback_id: "host-spend-bound:turn-a",
+    advisory: false,
+  };
+  const admitInput = {
+    runtime_root: root, goal_id: goal, operation: "admit", request_id: "req-a",
+    observations: {"": { unit: "tokens", observed: 0, coverage: "complete" }},
+    launch_bound: bound,
+  };
+  const first = await manageSpendCeiling(admitInput);
+  assert.equal((first.decision as Record<string, unknown>).decision, "admit");
+  const released = await manageSpendCeiling({
+    runtime_root: root, goal_id: goal, operation: "release", request_id: "req-a",
+    terminal_evidence: "the Host never started and can no longer spend",
+  });
+  assert.equal((released.reservation as Record<string, unknown>).state, "released");
+  const second = await manageSpendCeiling({
+    runtime_root: root, goal_id: goal, operation: "admit", request_id: "req-b",
+    observations: {"": { unit: "tokens", observed: 0, coverage: "complete" }},
+    launch_bound: { ...bound, readback_id: "host-spend-bound:turn-b" },
+  });
+  assert.equal((second.decision as Record<string, unknown>).decision, "admit");
+  // Replaying A must read back its terminal receipt without handing the Host
+  // a launch at the headroom B now holds.
+  const retried = await manageSpendCeiling({
+    ...admitInput,
+    launch_bound: { ...bound, readback_id: "host-spend-bound:turn-a" },
+  });
+  assert.equal(retried.replay, true);
+  const retriedDecision = retried.decision as Record<string, unknown>;
+  assert.equal(retriedDecision.decision, "deny");
+  assert.equal(retriedDecision.reason_code, "spend_reservation_terminal");
+  const read = await manageSpendCeiling({ runtime_root: root, goal_id: goal, operation: "read" });
+  const held = read.outstanding_reserved as Record<string, unknown>[];
+  assert.equal(held.length, 1);
+  assert.equal(held[0].request_id, "req-b");
+  assert.equal(held[0].amount, 100);
+}));
+
 test("a settled reservation keeps headroom until its run usage is visible", () => withRoot(async root => {
   await manageSpendCeiling({
     runtime_root: root, goal_id: goal, operation: "configure", execute: true,
