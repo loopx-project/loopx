@@ -58,7 +58,7 @@ def test_idle_employee_advances_independent_admitted_todo_when_selected_retained
     assert len(seen_argvs) == 1
     key = advancement_turn_id(independent)
     service.submit.assert_called_once_with("original", agent_id="worker", operation_id=key,
-                                          todo_id="second", _automatic=True)
+                                          todo_id="second", _automatic=True, _observed_activity_at=None)
     # Once `second` also has a retained attempt at its current revision, neither Todo re-runs.
     recorded.add("managed." + key)
     assert continuation.advance_idle_session(service, actor) is None
@@ -150,6 +150,7 @@ def test_reply_due_delivers_idle_mention_or_falls_back_when_already_delivered(mo
         operation_id=advancement_turn_id(todo),
         todo_id="todo_goal",
         _automatic=True,
+        _observed_activity_at=None,
     )
 
 
@@ -160,7 +161,7 @@ def test_real_quota_advances_independent_todo_when_selected_todo_retained(
     steward, tmp_path, monkeypatch
 ):
     """Real quota should-run (unmocked native_command) advances independent Todo #2 without QUOTA_VALIDATION_FAILED."""
-    from loopx.capabilities.native_chat.steward_monitor import StewardMonitor
+    from loopx.capabilities.native_chat.steward_commands import native_agent_todos
     from tests.test_native_steward_turn_host import cli, managed_fixture
 
     service, session, actor, todo1_id, _observation, _capture = managed_fixture(
@@ -232,8 +233,7 @@ def test_real_quota_advances_independent_todo_when_selected_todo_retained(
         "schema_version": "loopx_managed_session_actor_v0",
         "session_id": session["session_id"],
     }
-    monitor = StewardMonitor(runtime)
-    todos_by_id = {row["todo_id"]: row for row in monitor.todos(employee_actor)}
+    todos_by_id = {row["todo_id"]: row for row in native_agent_todos(runtime, employee_actor)}
     assert {todo1_id, todo2_id, todo3_id, todo4_id}.issubset(todos_by_id)
     # Mark any pre-existing open Todos other than todo1_id/todo2_id as done so the test
     # isolates exactly {todo1_id (retained), todo2_id (independent), todo3_id (blocked), todo4_id (deferred)}.
@@ -259,7 +259,9 @@ def test_real_quota_advances_independent_todo_when_selected_todo_retained(
 
     submitted: list[dict[str, object]] = []
 
-    def recording_submit(session_id, *, agent_id, operation_id, todo_id=None, _automatic=False):
+    def recording_submit(session_id, *, agent_id, operation_id, todo_id=None, _automatic=False,
+                         _observed_activity_at=None):
+        assert _observed_activity_at == service.store.load_session(session_id)["last_activity_at"]
         submitted.append(
             {
                 "session_id": session_id,

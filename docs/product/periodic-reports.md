@@ -1206,6 +1206,13 @@ process and may return to `checking` on restart. A `retained_wait` denotes an
 unchanged attempt that returned wait without writing task state. It does not
 mark the task done or authorize replay. Reapplying the same setting
 with the original reply routes requests a fresh check without replaying work.
+If the same Agent later runs that exact Todo explicitly, the next check can
+resume from its validated progress. LoopX checks the adjacent native receipt
+in the Session’s recent history and revalidates the task revision, current
+dispatch decision, cadence and remaining turn budget. LoopX records whether
+it started the Turn automatically, so an explicit operation ID may start
+with `advancement.`. Missing evidence, ambiguous older IDs or intervening
+activity keep the old wait in place.
 
 When quota selects a due, ordinary watch-only Todo for a registered worker,
 Codex can run one read-only observation. The original owner, deadline and cadence
@@ -1228,6 +1235,10 @@ journal. Ambiguous or exhausted attempts stay visible as admission failures.
 修复许可时，LoopX 自动创建并复用该会话的独立工作树，随后重新检查。预检不启动任务，
 也不消耗配额。工作树丢失或被替换时，恢复原目录后重新检查。开启续跑后，原接口的
 `continuation` 返回最近一次检查结果，定时等待可包含下次允许运行的时间。
+未写入任务状态的等待会保留。若同一成员随后在原会话明确执行了同一任务，且进展通过
+验证，LoopX 会核对近期历史中相邻的原生回执，重新检查任务版本、当前调度许可、最小
+间隔和剩余轮次。LoopX 会记录这轮是否由自动续跑发起，手动操作的编号可以用
+`advancement.` 开头。证据不足、旧编号来源不明或中间有其他活动时仍保持等待。
 
 调度选中普通成员到期的只读巡检任务时，Codex 可以执行一次只读观察。任务负责人、
 到期时间和频率须与原记录一致。仅当本轮明确返回等待且没有持久化副作用时，才可在
