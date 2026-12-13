@@ -169,7 +169,17 @@ export interface WorkerSessionBindingDescriptor extends Partial<DispatchBinding>
   uncertainty_reason?: RetrievalReasonCode;
 }
 
-export interface WorkerSessionTimelineItem {
+type EvidenceSource = Pick<WorkerSessionBindingDescriptor, 'target_agent_id' | 'session_ref' | 'binding_ref'>;
+
+function evidenceSource(target: WorkerSessionBindingTarget): EvidenceSource {
+  return {
+    target_agent_id: target.targetAgentId,
+    session_ref: target.sessionRef,
+    ...(target.binding ? { binding_ref: target.binding.binding_ref } : {}),
+  };
+}
+
+export interface WorkerSessionTimelineItem extends EvidenceSource {
   turn_index: number;
   turn_id: string;
   event_ref: string;
@@ -181,12 +191,10 @@ export interface WorkerSessionTimelineItem {
   has_error: boolean;
 }
 
-export interface WorkerSessionSearchHit {
+export interface WorkerSessionSearchHit extends EvidenceSource {
   event_ref: string;
   turn_id: string;
   turn_index: number;
-  target_agent_id: string;
-  session_ref: string;
   event_kind: SessionEventKind;
   source_class: SessionSourceClass;
   snippet: string;
@@ -1942,6 +1950,7 @@ export class WorkbenchSessionRetrievalProvider implements SessionRetrievalProvid
     for (const rec of hotTail) merged.set(`${rec.threadId}:${rec.turnId}`, rec);
 
     const ordered = [...merged.values()].sort((a, b) => (b.ts !== a.ts ? b.ts.localeCompare(a.ts) : b.turnIndex - a.turnIndex));
+    const targetByThread = new Map(localTargets.map(t => [t.threadId, t]));
     const items: WorkerSessionTimelineItem[] = [];
     const redactions = new Set<RedactionCategory>();
     let totalChars = 0;
@@ -1962,6 +1971,7 @@ export class WorkbenchSessionRetrievalProvider implements SessionRetrievalProvid
       }
       totalChars += safe.text.length;
       items.push({
+        ...evidenceSource(targetByThread.get(rec.threadId)!),
         turn_index: rec.turnIndex,
         turn_id: rec.turnId,
         event_ref: `${rec.turnId}:turn`,
@@ -2194,14 +2204,14 @@ export class WorkbenchSessionRetrievalProvider implements SessionRetrievalProvid
       }
       totalChars += safe.text.length;
 
-      // Text and aggregate facets match a turn. Only an observed exit identifies a specific tool.
-      const exitRef = opts.facets?.exitCode === undefined ? undefined : rec.exitRefs[opts.facets.exitCode];
+      // Combined filters match the whole turn. A single tool may not contain all the evidence.
+      const exitOnly = !terms.length && !facets?.file && !facets?.toolName && !facets?.eventKinds?.length;
+      const exitRef = exitOnly && facets?.exitCode !== undefined ? rec.exitRefs[facets.exitCode] : undefined;
       const hit: WorkerSessionSearchHit = {
         event_ref: exitRef ?? `${rec.turnId}:turn`,
         turn_id: rec.turnId,
         turn_index: rec.turnIndex,
-        target_agent_id: target.targetAgentId,
-        session_ref: target.sessionRef,
+        ...evidenceSource(target),
         event_kind: eventKindOf(rec),
         source_class: rec.sourceClass,
         snippet: safe.text,
@@ -2239,8 +2249,7 @@ export class WorkbenchSessionRetrievalProvider implements SessionRetrievalProvid
               event_ref: `${fixRec.turnId}:turn`,
               turn_id: fixRec.turnId,
               turn_index: fixRec.turnIndex,
-              target_agent_id: target.targetAgentId,
-              session_ref: target.sessionRef,
+              ...evidenceSource(target),
               event_kind: eventKindOf(fixRec),
               source_class: fixRec.sourceClass,
               snippet: safeFix.text,
@@ -2682,6 +2691,12 @@ export class WorkerSessionRetrieval {
         });
       }
 
+      const resultReason = (coverage: CoverageState, truncated: boolean, count: number): RetrievalReasonCode => {
+        if (coverage === 'provider_unavailable') return 'target_unreadable';
+        if (truncated) return 'budget_truncated';
+        return count ? 'ok' : 'no_matches';
+      };
+
       if (operation === 'timeline') {
         const limit = Math.max(1, Math.min(req.limit ?? DEFAULT_TIMELINE_LIMIT, MAX_TIMELINE_LIMIT));
         const res = this.provider.timeline(resolved.authorizedTargets, { limit });
@@ -2695,7 +2710,7 @@ export class WorkerSessionRetrieval {
                 : 'empty';
         return makeResponse({
           status,
-          reasonCode: res.items.length ? (res.truncated ? 'budget_truncated' : 'ok') : res.coverageState === 'provider_unavailable' ? 'target_unreadable' : 'no_matches',
+          reasonCode: resultReason(res.coverageState, res.truncated, res.items.length),
           sourceClass: res.sourceClass,
           coverageState: res.coverageState,
           redactions: res.redactions,
@@ -2736,13 +2751,7 @@ export class WorkerSessionRetrieval {
                 : 'empty';
         return makeResponse({
           status,
-          reasonCode: res.hits.length
-            ? res.truncated
-              ? 'budget_truncated'
-              : 'ok'
-            : res.coverageState === 'provider_unavailable'
-              ? 'target_unreadable'
-              : 'no_matches',
+          reasonCode: resultReason(res.coverageState, res.truncated, res.hits.length),
           sourceClass: res.sourceClass,
           coverageState: res.coverageState,
           redactions: res.redactions,

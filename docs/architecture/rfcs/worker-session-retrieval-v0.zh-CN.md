@@ -357,12 +357,12 @@ loopx --format json worker-session-retrieval read-slice \
 loopx-context session locate --scope workers
 loopx-context session locate --scope workers --execute
 loopx-context session timeline --binding-ref "$BINDING_REF" --execute
-loopx-context session search --binding-ref "$BINDING_REF" --event-kind tool_error --exit-code 1 --execute
+loopx-context session search --binding-ref "$BINDING_REF" --exit-code 1 --execute
 loopx-context session read-slice --binding-ref "$BINDING_REF" --event-ref "$EVENT_REF" --offset 0 --max-chars 64 --execute
 ```
 
 - 交接场景每次调用均指定 `--scope handover`。每次读取重新核验授权与快照上界。原生 `session REF operation` 保持独立鉴权，任一路拒绝后禁止换路重试。
-- 配对使用会话引用与事件引用。轮次命中可读整轮上下文。工具引用只返回该工具，即使同轮有多个退出码也须指向匹配工具。未知工具不返回内容。保持引用不变，按返回的 `next_offset` 续读至空值。显式正数预算只封顶、不抬底。实时输出发生变化时重新读取。
+- 时间线和搜索结果的每一条都带上目标、会话和事件引用。用同一条的 `binding_ref`（缺少时使用 `session_ref`）配合 `event_ref` 回读。单独按退出码搜索可直接定位工具。组合条件按整轮匹配，可能分别命中不同工具，需展开整轮核实关联。结果为零且回执为 `budget_truncated` 时，先缩小范围或继续追平索引，不能据此判定证据不存在。工具引用只返回该工具，即使同轮有多个退出码也须指向匹配工具。未知工具不返回内容。保持引用不变，按返回的 `next_offset` 续读至空值。显式正数预算只封顶、不抬底。实时输出发生变化时重新读取。
 - 成功重跑仅供参考，关闭故障前须按当前版本复验。仍在运行、无关成功或缺少数值退出码都不能证明重跑成功。
 - 开启后，Workbench 在派发、监督重试和返工实际启动时记录不透明绑定。请求对应派发任务，任务验收条件和提交提示的摘要标识请求版本。会话代次取启动时观测到的宿主会话标识的摘要，尚无原生标识时为本次启动单独分配代次。每次启动都有独立尝试 ID。这些标识只证明 Workbench 的派发关系，不能证明外部 Core 的执行尝试或后续原生会话恢复。
 - 每页都携带 `locate` 返回的同一个 `binding_ref`。也可以用唯一匹配的 `session_ref` 与 `session_generation` 选择尝试。同一代次有多次尝试时加 `--attempt-id`。线程读取有歧义时返回 `multiple_bindings`。发现结果截断时用目标或 `--request-id` 缩小范围。选择器冲突、Goal 生命周期变化或引用超出快照时，须在读取内容前拒绝。

@@ -908,7 +908,11 @@ test('warm limit=1 CLI queries read 0 historical raw events and input event budg
     }) as typeof h.store.listEvents;
 
     try {
-      const firstCatchup = await h.runMainCli('goal-warm-main', ['session', 'locate', 'alpha', '--execute']);
+      const firstCatchup = await h.runMainCli('goal-warm-main', [
+        'session', 'search', 'alpha', '--query', 'UniqueWarmWatermarkNeedle_187', '--execute',
+      ]);
+      assert.equal(firstCatchup.receipt.result_count, 0);
+      assert.equal(firstCatchup.receipt.reason_code, 'budget_truncated');
       assert.equal(firstCatchup.receipt.coverage_state, 'partial');
       assert.equal(firstCatchup.receipt.status, 'degraded');
       const secondCatchup = await h.runMainCli('goal-warm-main', ['session', 'locate', 'alpha', '--execute']);
@@ -1905,6 +1909,12 @@ test('worker CLI preserves observed exits, verified retries and exact slice wind
       }
     };
     await checkEvidence();
+    // The text and the exit can come from different tools in this turn.
+    const combined = await cli('search', '--query', 'lint', '--exit-code', '1');
+    const evidence = await cli('read-slice', '--event-ref', combined.context.hits![0]!.event_ref);
+    const text = evidence.context.slice!.entries.map(e => e.text).join(' ');
+    assert.match(text, /build exit=1/);
+    assert.match(text, /lint exit=2/);
     for (const ref of ['mixed:tool:unknown', 'mixed:tool:', 'mixed:bogus']) {
       const missing = await cli('read-slice', '--event-ref', ref);
       assert.equal(missing.context.slice, undefined);
@@ -1988,6 +1998,7 @@ test('pinned dispatch reads stay on the admitted turn across a second dispatch',
     const cold = await cli('search', ...pin, '--query', 'earlierProbeEvidence');
     assert.equal(cold.context.hits?.[0]?.turn_id, first.turnId);
     assert.equal(cold.receipt.coverage_state, 'complete');
+    assert.equal(cold.context.hits![0]!.binding_ref, old.binding_ref);
     const watermark = h.store.db.prepare('SELECT scan_seq FROM worker_session_retrieval_watermarks WHERE thread_id=?')
       .get(worker) as { scan_seq: number };
     assert.equal(watermark.scan_seq, 600);
@@ -2016,6 +2027,10 @@ test('pinned dispatch reads stay on the admitted turn across a second dispatch',
     assert.deepEqual(alternate.context.work_binding, timeline.context.work_binding);
     assert.deepEqual(timeline.context.timeline?.map(t => t.turn_id), [first.turnId]);
     assert.equal(timeline.receipt.target_refs.binding_ref, old.binding_ref);
+    const item = timeline.context.timeline![0]!;
+    assert.equal(item.binding_ref, old.binding_ref);
+    const fromRow = await cli('read-slice', '--binding-ref', item.binding_ref!, '--event-ref', item.event_ref);
+    assert.match(JSON.stringify(fromRow.context.slice), /earlierProbeEvidence/);
     assert.deepEqual(timeline.context.work_binding, timeline.receipt.work_binding);
     assert.equal((await cli('search', ...pin, '--query', 'laterProbeEvidence')).receipt.result_count, 0);
     assert.equal((await cli('search', ...pin, '--query', 'earlierProbeEvidence')).receipt.result_count, 1);
@@ -2090,6 +2105,14 @@ test('peer reads require a directional grant and current Goal instance on both e
     assert.equal((await peer('left', 'search', '--query', 'afterSnapshot')).receipt.result_count, 0);
     assert.equal((await peer('left', 'read-slice', '--session-ref', ref, '--event-ref', 'later:turn')).context.slice, undefined);
     assert.equal((await peer('right', 'timeline', '--session-ref', opaqueSessionRef('left'))).receipt.provider_call_count, 0);
+    grant('left', 'private');
+    const timeline = await peer('left', 'timeline');
+    assert.equal(timeline.context.timeline?.length, 2);
+    for (const item of timeline.context.timeline!) {
+      assert.equal(item.session_ref, opaqueSessionRef(item.target_agent_id));
+      const page = await peer('left', 'read-slice', '--session-ref', item.session_ref, '--event-ref', item.event_ref);
+      assert.equal(page.context.slice?.entries.at(-1)?.text, item.target_agent_id + 'Evidence');
+    }
     grant('right', 'left');
     assert.equal((await peer('right', 'timeline')).context.timeline?.[0]?.turn_id, 'left-first');
     h.loopx.bindings.update('right', { goalInstanceId: 'instance-two' });
