@@ -13,7 +13,7 @@ import { useEffect, useId, useMemo, useRef, useState, type ReactNode } from 'rea
 import { ApiError, type Api } from '../api';
 import {
   GOAL_SURFACE_STAGES, describeSurfaceAction, describeSurfaceIssue, isGoalSurfaceStage, loopStateOf, measuredSamples, nextGoalSurfaceStage,
-  readGoalSurfaceDocument, stageFromCycleStage, synthesizeLocalGoalSurface, validateA2UISurface, validateGoalSurfaceDataModel,
+  isA2UIBinding, readGoalSurfaceDocument, stageFromCycleStage, synthesizeLocalGoalSurface, validateA2UISurface, validateGoalSurfaceDataModel,
   type A2UIValidationIssue, type AllowedSurfaceActionId, type GoalSurfaceActionResult, type GoalSurfaceChangedEvent, type GoalSurfaceDocument,
   type GoalSurfaceStage, type StitchLoop,
 } from '../a2ui/goal-surface';
@@ -284,6 +284,15 @@ function GoalSurfaceRenderer({ api, surfaceEvent, hostId = null, token, goalId, 
       ],
     };
   }, [document, projection, ready]);
+  // An Agent can give the checklist a custom title and omit the live counts.
+  const summary = useMemo(() => {
+    if (document?.source !== 'agent_override' || !projection || !ready?.live || ready.refused) return '';
+    const bound = new Set(document.surface.components.flatMap(node =>
+      Object.values(node).filter(isA2UIBinding).map(field => field.$bind)));
+    const { status, todoProgress } = projection.dataModel.goal;
+    return [!bound.has('/goal/status') && status, !bound.has('/goal/todoProgress') && todoProgress]
+      .filter(Boolean).join(' · ');
+  }, [document, projection, ready]);
   const liveScope = { hostKey, goalId, refreshKey, viewed: stage ?? document?.stage ?? current };
   const liveScopeRef = useRef(liveScope);
   liveScopeRef.current = liveScope;
@@ -523,6 +532,7 @@ function GoalSurfaceRenderer({ api, surfaceEvent, hostId = null, token, goalId, 
         refused={ready?.refused ?? null} writable={!!ready?.writable} busy={busy}
         onSaved={handleInspectorSaved} />
     </div>}
+    {summary && <div className="gs-count">{summary}</div>}
     {projection && ready?.exploration && renderExploration && !issues.length ? <>
       <GoalSurfaceCanvas surface={projection.surface} ctx={{
         data: projection.dataModel, detail: ready.detail, writable: false, busy, busyAction: null, run,

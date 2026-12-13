@@ -1590,13 +1590,14 @@ test('a ready event replaces the review layout with native ratchet and pack widg
   assert.doesNotMatch(says(root), /Review threshold|public-checks/);
 });
 
-test('a stored layout rebinds current Goal counts, next step and task outcomes without regeneration', async context => {
+for (const customTitle of [true, false]) test('a stored layout rebinds live Goal fields once with ' +
+  (customTitle ? 'custom headings' : 'bound headings'), async context => {
   context.after(unmountAll);
   const api = new Api('');
   const layout = spec([
     { id: 'root', type: 'Stack', children: ['progress', 'tasks'] },
-    { id: 'progress', type: 'StatusBanner', title: { $bind: '/goal/todoProgress' }, subtitle: { $bind: '/goal/recommendedAction' } },
-    { id: 'tasks', type: 'Checklist', items: { $bind: '/checklist' } },
+    { id: 'progress', type: 'StatusBanner', title: bind(customTitle ? '/goal/title' : '/goal/status'), subtitle: bind('/goal/recommendedAction') },
+    { id: 'tasks', type: 'Checklist', title: customTitle ? 'Review queue' : bind('/goal/todoProgress'), items: bind('/checklist') },
   ]);
   const stored = stageEnvelope('g', 'explore', layout);
   const current = detail({ goalId: 'g' });
@@ -1607,7 +1608,8 @@ test('a stored layout rebinds current Goal counts, next step and task outcomes w
   const page = (refreshKey: number) => React.createElement(GoalSurfaceRenderer, { api, goalId: 'g', refreshKey, onClassic() {} });
   const renderer = await render(page(0));
   await settle();
-  assert.match(says(renderer.root), /1\/3/);
+  assert.equal(says(renderer.root).match(/1\/3/g)?.length, 1);
+  assert.equal(says(renderer.root).split(t('loopx.goalsPage.filterNeedsYou')).length, 2);
   assert.match(says(renderer.root), /Pick a direction/);
   current.nextAction = 'Verify signatures';
   current.agentTodos = { total: 2, done: 2, open: 0, complete: true,
@@ -1615,7 +1617,8 @@ test('a stored layout rebinds current Goal counts, next step and task outcomes w
   await act(async () => renderer.update(page(1)));
   await settle();
   const shown = says(renderer.root);
-  assert.match(shown, /2\/3/);
+  assert.equal(shown.match(/2\/3/g)?.length, 1);
+  if (customTitle) assert.match(shown, /Review queue/);
   assert.match(shown, /Verify signatures/);
   assert.ok(shown.includes('PR #42 accepted') && shown.indexOf('PR #42 accepted') < shown.indexOf('Original task'));
   assert.doesNotMatch(shown, /Pick a direction|Reproduce the bug/);
