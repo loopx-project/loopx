@@ -704,6 +704,17 @@ artifact or a surviving child writes after interruption, preserve the original
 Turn for reconciliation. Blocking a retry neither accepts the Todo nor spends
 a quota slot. This guard covers newly indexed dispatches only.
 
+If the original dispatch already produced a complete result, use
+`--resume-turn-key` without requesting another attempt. The same trusted probe
+may return the exact dispatch digest, `host_stopped: true`, `effects_absent: false`
+and a `candidate` containing the original Turn's `validated_completion` with
+work and validation evidence. The native Session must match. Core validates
+the result contract and runs the independent validator before publishing
+the typed result and validation checkpoints in order. Normal Todo and quota
+settlement then resume without invoking the model. A partial effect, missing
+evidence or failed validation leaves the original attempt unresolved, even
+if retry was requested. A probe must account for all relevant effects.
+
 Ordinary C1 composition and replay use shared Explore guidance and exact
 context references. An empty read with graph and planning disabled returns
 the existing disabled view before loading the graph projector. A scoped

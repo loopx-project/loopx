@@ -250,15 +250,19 @@ def recover_host_candidate(
         response = _strict_object("".join(output))
         if codex:
             # A trusted, pre-bound verifier must independently witness both
-            # termination and absence of effects for this exact dispatch.
+            # termination and the outcome of this exact dispatch.
             witness = _strict_object(request)
             digest = witness.get("native_session_sha256")
             if (witness.get("turn_key") == turn_key and witness.get("attempt") == attempt
                     and isinstance(digest, str) and BARE_SHA256_PATTERN.fullmatch(digest)
-                    and set(response) == {"dispatch_sha256", "host_stopped", "effects_absent"}
-                    and response["dispatch_sha256"] == _digest(request)
-                    and response["host_stopped"] is True and response["effects_absent"] is True):
-                return witness
+                    and response.get("dispatch_sha256") == _digest(request)
+                    and response.get("host_stopped") is True):
+                fields = {"dispatch_sha256", "host_stopped", "effects_absent"}
+                if set(response) == fields and response["effects_absent"] is True:
+                    return witness
+                if (set(response) == fields | {"candidate"} and response["effects_absent"] is False
+                        and isinstance(response["candidate"], dict)):
+                    return {**witness, "candidate": response["candidate"]}
             return None
         if set(response) == {"ok", "candidate"} and response["ok"] is True:
             candidate = response["candidate"]

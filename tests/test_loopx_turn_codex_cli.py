@@ -146,6 +146,10 @@ print(json.dumps(receipt))
                     {"candidate": {}}, {"effects_absent": False}):
         assert lookup(invalid) is None
     assert lookup({}) == witness
+    completion = {"turn_key": "key", "result_kind": "validated_completion"}
+    assert lookup({"effects_absent": False, "candidate": completion}) == {**witness, "candidate": completion}
+    assert lookup({"effects_absent": False, "candidate": completion, "host_stopped": False}) is None
+    assert lookup({"effects_absent": False, "candidate": completion, "dispatch_sha256": "0" * 64}) is None
 
 
 def test_unsettled_codex_dispatch_follows_todo_across_turn_keys(tmp_path):
