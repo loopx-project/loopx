@@ -137,7 +137,30 @@ function formatExternalThreadTime(row: HostTurnThread): string | null {
   return row.lastEventAt && Number.isFinite(Date.parse(row.lastEventAt)) ? formatDateTime(row.lastEventAt) : null;
 }
 
-export function continuationNotice(check: ManagedTurnControlState['continuation'], now = Date.now()) {
+function lastReplyIndex(messages?: readonly ManagerMessage[]): number {
+  if (messages) {
+    for (let i = messages.length - 1; i >= 0; i--) {
+      if (messages[i]?.role === 'agent') return i;
+    }
+  }
+  return -1;
+}
+
+function turnError(message: ManagerMessage, later?: ManagerMessage) {
+  if (message.turnId && later?.turnId && message.turnId !== later.turnId) {
+    return <details className="original-prior-error">
+      <summary>{t('loopx.handoff.priorError')}</summary>
+      <p className="goal-failure">{message.text}</p>
+    </details>;
+  }
+  return <p className="goal-failure"><strong>{t('status.error')}</strong> · {message.text}</p>;
+}
+
+const CHECK_TTL_MS = 180_000;
+
+export function continuationNotice(
+  check: ManagedTurnControlState['continuation'], now = Date.now(), messages?: readonly ManagerMessage[],
+) {
   if (!check) return null;
   const note = (text: string, retry = false) => ({ text, retry });
   if (check.state === 'scheduled' && check.nextAt && check.nextAt > now) {
@@ -146,7 +169,19 @@ export function continuationNotice(check: ManagedTurnControlState['continuation'
   const age = check.checkedAt ? now - check.checkedAt : 0;
   if (check.state === 'workspace_required') return age < 120_000
     ? note(t('loopx.handoff.preparing')) : note(t('loopx.handoff.workspaceError'), true);
-  if (age > 180_000) return note(t('loopx.handoff.outdated'), true);
+  // Core keeps the dispatch time until the next idle check. Only a reply paired
+  // with the native request spanning that dispatch can explain an old submission.
+  if (check.state === 'submitted' && check.checkedAt) {
+    const prompt = messages?.at(-2);
+    const reply = messages?.at(-1);
+    if (prompt?.role === 'user' && prompt.origin === 'native_loopx' && prompt.turnId
+        && reply?.role === 'agent' && reply.turnId === prompt.turnId && prompt.createdAt && reply.createdAt) {
+      const end = Date.parse(reply.createdAt);
+      if (Date.parse(prompt.createdAt) <= check.checkedAt && check.checkedAt <= end
+          && end <= now && now - end <= CHECK_TTL_MS) return note(t('loopx.handoff.nextCheck'));
+    }
+  }
+  if (age > CHECK_TTL_MS) return note(t('loopx.handoff.outdated'), true);
   if (check.state === 'waiting' && check.loginPending) return note(t('loopx.handoff.loginWait'), true);
   if (check.state === 'admission_failed') return note(t('loopx.handoff.admissionError'), true);
   if (check.state === 'retained_wait') return note(t(check.taskReadOnly ? 'loopx.handoff.readOnlyWait' : 'loopx.handoff.retainedWait'));
@@ -692,8 +727,11 @@ function AgentConversations({
     </div>
   ) : null;
 
-  const notice = !activeTurn && control?.continueGoal ? continuationNotice(control.continuation) : null;
-  const lastMessageAt = view.kind === 'history' ? view.messages.at(-1)?.createdAt : null;
+  const history = view.kind === 'history' ? view.messages : undefined;
+  const notice = !activeTurn && control?.continueGoal
+    ? continuationNotice(control.continuation, Date.now(), history) : null;
+  const lastMessageAt = history?.at(-1)?.createdAt;
+  const lastAnswer = initial ? lastReplyIndex(history) : -1;
   const runAction = control && (activeTurn ? (
     <button type="button" className="ghost" disabled={controlBusy} onClick={() => void handleInterrupt()}>
       {t('composer.stop')}
@@ -831,7 +869,7 @@ function AgentConversations({
         </div>}
       </div>)}
     {directReader && !initial && liveBubble}
-    {view.kind === 'history' && (view.messages.length ? <ol className="original-messages">{(directReader && !initial ? newestTurnsFirst(view.messages) : view.messages).map(message =>
+    {view.kind === 'history' && (view.messages.length ? <ol className="original-messages">{(directReader && !initial ? newestTurnsFirst(view.messages) : view.messages).map((message, index) =>
       <li key={message.id} className={message.role === 'user' ? 'row user' : 'row assistant'}>
         {message.role === 'user' ? <div className="bubble">
           {message.origin === 'native_loopx' && <span className="term-chip">LoopX</span>}
@@ -840,7 +878,7 @@ function AgentConversations({
                 <pre>{message.text}</pre></details>
             : <ChatMessagePreview text={message.text}>{message.text}</ChatMessagePreview>}
         </div> : message.role === 'error'
-          ? <p className="goal-failure"><strong>{t('status.error')}</strong> · {message.text}</p>
+          ? turnError(message, index < lastAnswer ? view.messages[lastAnswer] : undefined)
           : handoff?.phase === 'completed' && handoff.turnId && message.turnId === handoff.turnId
             ? <EntityMarkdown className="markdown original-answer" text={message.text.replace(/\nHANDOFF_READ [0-9a-f]{64}\s*$/, '')} />
           : <TurnResultMessage text={message.text}><EntityMarkdown className="markdown original-answer" text={message.text} /></TurnResultMessage>}

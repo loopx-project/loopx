@@ -4054,7 +4054,9 @@ a.pop-item {
 .attached-history .row.user .ghost { align-self: flex-end; }
 .attached-history .original-messages { grid-template-columns: minmax(0, 1fr); margin-top: 0; }
 .attached-history > .ghost { align-self: center; }
-.handoff-details summary { cursor: pointer; font-size: 13px; }
+.handoff-details summary,
+.original-prior-error summary { cursor: pointer; font-size: 13px; }
+.original-prior-error summary { color: var(--muted); }
 .handoff-details pre { white-space: pre-wrap; overflow-wrap: anywhere; font-size: 12px; }
 .agent-handoff { max-height: 92dvh; overflow: auto; }
 .original-continuation-note { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; font-size: 13px; color: var(--muted); }

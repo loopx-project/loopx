@@ -4106,6 +4106,8 @@ export const zh = {
   'loopx.handoff.cadenceError': '暂时无法核实目标的调度间隔，请稍后重试。',
   'loopx.handoff.activationError': '原会话已停用。继续交接以核实托管会话的续跑状态。',
   'loopx.handoff.preparationError': '无法准备托管工作区或通过续跑检查。请核对目标仓库和运行条件后重试。',
+  'loopx.handoff.nextCheck': '上轮已回复，等待下次检查',
+  'loopx.handoff.priorError': '先前轮次出错',
   'loopx.handoff.checkContinuation': '正在检查续跑条件',
   'loopx.handoff.loginWait': '等待模型账号就绪，将自动重试',
   'loopx.handoff.waiting': '等待下一次调度',
