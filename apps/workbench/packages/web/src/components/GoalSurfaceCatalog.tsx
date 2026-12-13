@@ -13,6 +13,7 @@ import { goalDisplayTitle, isRedundantGoalSummary } from '../loopx/goal-summary'
 import { DiscussItem, GoalArtifact, GoalItemActions } from './GoalItemActions';
 import type { LoopxGoalDetail } from '../loopx/goal-detail';
 import { AcceptanceTreeAdaptiveCard, DeliveryChecks, UnifiedVerifyTreeExplorer } from './GoalAcceptance';
+import { GoalHorizon } from './GoalHomeArt';
 import { formatDate, formatDateTime, formatNumber, t, type MessageKey } from '../i18n';
 import {
   asA2UISurface, validateA2UISurface, validateGoalSurfaceDataModel,
@@ -26,7 +27,7 @@ import {
   type MetricDirection, type MetricFreshness, type MetricHistory,
 } from '../a2ui/goal-surface';
 import {
-  IconAlertTriangle, IconCheck, IconCheckCircle, IconChevron, IconExternal, IconFlask, IconInfo, IconPullRequest, IconXCircle,
+  IconAlertTriangle, IconCheck, IconCheckCircle, IconChevron, IconExternal, IconFlask, IconInfo, IconPullRequest, IconTarget, IconXCircle,
 } from './icons';
 
 /** What a component needs beyond its own fields: the data it binds to, and how it asks for an action. */
@@ -34,6 +35,7 @@ export interface SurfaceContext {
   data: GoalSurfaceDataModel;
   detail?: LoopxGoalDetail;
   editorial?: boolean;
+  hero?: { id: string; original?: ReactNode };
   core?: ReactNode;
   coreHost?: string;
   /** Local preview only. The selected solution still comes from the document. */
@@ -152,18 +154,40 @@ function Section({ component, resolve, children }: NodeProps<A2UISection> & { ch
 const BANNER_ICONS: Partial<Record<Tone, Icon>> = { positive: IconCheckCircle, warn: IconAlertTriangle, danger: IconXCircle, info: IconInfo };
 
 function StatusBanner({ component, resolve, ctx }: NodeProps<A2UIStatusBanner>) {
+  const [source, setSource] = useState(false);
   const shade = toneOf(resolve(component.tone));
   const Mark = BANNER_ICONS[shade];
   const title = text(resolve(component.title));
   const subtitle = text(resolve(component.subtitle));
   const owned = isA2UIBinding(component.title) && ['/goal/status', '/goal/title'].includes(component.title.$bind);
-  if (ctx.editorial && owned && (!subtitle || (isA2UIBinding(component.subtitle) && component.subtitle.$bind === '/goal/recommendedAction'))) return null;
+  const next = isA2UIBinding(component.subtitle) && component.subtitle.$bind === '/goal/recommendedAction';
+  if (ctx.hero?.id === component.id) {
+    const { goal, latestProgress, executionTasks } = ctx.data;
+    const badge = executionTasks?.failed ? t('loopx.delivery.failed', executionTasks.failed)
+      : executionTasks?.awaitingReview ? t('loopx.delivery.review', executionTasks.awaitingReview) : goal.status;
+    const heading = !title || title === goal.status ? goal.title : title;
+    return <header className="gs-hero" data-tint={shade === 'warn' || shade === 'danger' ? 'decision' : 'work'}>
+      <GoalHorizon />
+      <div className="gs-between">
+        {badge && <Chip tone={shade} icon={Mark && <Mark size={13} />}>{goalDisplayTitle(badge)}</Chip>}
+        {ctx.hero.original && <button type="button" aria-expanded={source} onClick={() => setSource(!source)}>
+          <IconTarget size={15} />{t('loopx.home.read')}<IconChevron size={14} open={source} />
+        </button>}
+      </div>
+      <h1>{goalDisplayTitle(heading)}</h1>
+      {subtitle && subtitle !== goal.status && subtitle !== heading && <p>{goalDisplayTitle(subtitle)}</p>}
+      {latestProgress && latestProgress !== subtitle && latestProgress !== heading && <p className="gs-latest">{latestProgress}</p>}
+      {next && subtitle && <DiscussItem next={subtitle} />}
+      {source && <div className="gs-original">{ctx.hero.original}</div>}
+    </header>;
+  }
+  if (ctx.editorial && component.type === 'StatusBanner' && owned && (!subtitle || next)) return null;
   return <div className="gs-banner" data-tone={shade} role="status">
     {Mark && <span className="gs-banner-mark"><Mark size={16} /></span>}
     <div className="gs-banner-text">
       <p className="gs-banner-title">{title && goalDisplayTitle(title)}</p>
       {subtitle && <p className="gs-banner-sub">{goalDisplayTitle(subtitle)}</p>}
-      {!ctx.editorial && subtitle && isA2UIBinding(component.subtitle) && component.subtitle.$bind === '/goal/recommendedAction' && <DiscussItem next={subtitle} />}
+      {!ctx.editorial && component.type === 'StatusBanner' && subtitle && next && <DiscussItem next={subtitle} />}
     </div>
   </div>;
 }
@@ -661,6 +685,7 @@ export function SurfaceNode({ id, components, ctx }: { id: string; components: R
     case 'Stack': return <Stack>{nest()}</Stack>;
     case 'Grid': return <Grid columns={resolve(component.columns)}>{nest()}</Grid>;
     case 'Section': return <Section component={component} resolve={resolve} ctx={ctx}>{nest()}</Section>;
+    case 'Callout':
     case 'StatusBanner': return <StatusBanner component={component} resolve={resolve} ctx={ctx} />;
     case 'MetricCard': return <MetricCard component={component} resolve={resolve} ctx={ctx} />;
     case 'TrendChart': return <TrendChart component={component} resolve={resolve} ctx={ctx} />;
@@ -673,7 +698,7 @@ export function SurfaceNode({ id, components, ctx }: { id: string; components: R
     case 'DataTable': return <DataTable component={component} resolve={resolve} ctx={ctx} />;
     case 'HypothesisTree': return <HypothesisTree component={component} resolve={resolve} ctx={ctx} />;
     case 'MemoryList': return <MemoryList component={component} resolve={resolve} ctx={ctx} />;
-    // The reader pins native checks above the layout, even if an override omits or collapses them.
+    // The default overview already includes the native checks.
     case 'DeliveryChecks':
       return ctx.editorial ? null : <DeliveryChecks data={ctx.data} detail={ctx.detail} />;
     case 'AcceptanceTreeCard': {

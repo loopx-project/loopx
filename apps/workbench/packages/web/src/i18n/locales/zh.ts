@@ -3612,7 +3612,8 @@ export const zh = {
   'loopx.delivery.evidence': '核对交付结果与验收依据',
   'a2ui.catalog.desc.DeliveryChecks': '按状态查看子任务与交付结果',
   'loopx.home.reviewResults': '回顾成果与验收依据',
-  'loopx.home.cached': 'A2UI 智能视图 · 实时数据已绑定',
+  'loopx.home.cached': (revision?: number, author?: string | null) =>
+    ['✨ A2UI 智能视图', [revision != null && `r${revision}`, author && `(${author})`].filter(Boolean).join(' '), '实时数据已绑定'].filter(Boolean).join(' · '),
   'loopx.home.live': 'A2UI 默认视图 · 实时数据已绑定',
   'loopx.home.redraw': '让 Agent 重绘视图',
   'loopx.home.refresh': '换一批',
@@ -5141,6 +5142,7 @@ export const zh = {
   'a2ui.catalog.desc.Stack': '纵向堆叠子组件',
   'a2ui.catalog.desc.Grid': '两列或三列网格',
   'a2ui.catalog.desc.Section': '可折叠的分区',
+  'a2ui.catalog.desc.Callout': '带标题和说明的只读提示',
   'a2ui.catalog.desc.StatusBanner': '带语气色的状态横幅',
   'a2ui.catalog.desc.MetricCard': '一个读数，连同目标、变化和走势',
   'a2ui.catalog.desc.TrendChart': '时间序列折线和目标基准线',

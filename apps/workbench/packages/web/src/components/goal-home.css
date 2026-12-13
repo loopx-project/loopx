@@ -37,6 +37,7 @@
 .main .managed-goal-page .goal-details:has(.gs-bar) { margin: 0; }
 @media (min-width: 900px) {
   .main .managed-goal-page:has(.gs-bar) { padding: 18px 28px 36px; }
+  .main .managed-goal-page:has(.gs-agent-surface) { max-width: calc(740px + 2 * 28px); }
   .app:not(.in-titlebar) .main > .topbar:has(.goal-reader-tools) { padding-inline: 22px; }
 }
 .managed-goal-page:has(.goal-home) { max-width: 70rem; }
@@ -46,7 +47,7 @@
   .managed-goal-page .goal-details:has(.goal-home) { margin-top: 0; }
   .managed-goal-page .goal-details:has(.goal-home) > .managed-goal-sections { margin-bottom: 6px; }
 }
-.goal-sidebar:has(.goal-home, .gs-overview) .goal-sidebar-summary,
+.goal-sidebar:has(.goal-home, .gs-overview, .gs-agent-surface .gs-hero) .goal-sidebar-summary,
 .goal-sidebar .goal-home-heading .loopx-status-pill { display: none; }
 .goal-sidebar:has(.goal-home-hero h2, .gs-hero h1) .goal-sidebar-title {
   position: absolute; width: 1px; height: 1px; clip-path: inset(50%);

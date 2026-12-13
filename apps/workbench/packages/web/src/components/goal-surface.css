@@ -503,7 +503,7 @@ pre.gs-json { min-height: 0; max-height: none; border: 0; padding: 4px 0 8px 24p
 .gs-menu button:disabled, .gs-caption button:disabled { opacity: .55; cursor: default; }
 .gs-bar .gs-explore { color: var(--goal-violet); }
 
-.gs-overview {
+.gs-overview, .gs-agent-surface {
   --gs-accent: var(--goal-violet);
   --gs-air: var(--goal-mist);
   --gs-sky: var(--goal-sky-work);
@@ -514,7 +514,7 @@ pre.gs-json { min-height: 0; max-height: none; border: 0; padding: 4px 0 8px 24p
   --gs-line: var(--goal-line);
   color: var(--gs-ink); overflow-wrap: anywhere; font-variant-numeric: tabular-nums;
 }
-.gs-overview[data-tint=decision] {
+.gs-overview[data-tint=decision], .gs-agent-surface .gs-hero[data-tint=decision] {
   --gs-accent: var(--goal-amber);
   --gs-air: var(--goal-mist-decision);
   --gs-sky: var(--goal-sky-decision);
@@ -530,11 +530,42 @@ pre.gs-json { min-height: 0; max-height: none; border: 0; padding: 4px 0 8px 24p
   display: flex; flex-direction: column; gap: 18px; min-width: 0;
 }
 .gs-overview .gs-stack:empty, .gs-overview .gs-canvas:has(> .gs-stack:only-child:empty) { display: none; }
-.gs-overview :is(.gs-card, .acceptance-tree-card) {
+:is(.gs-overview, .gs-agent-surface) :is(.gs-card, .acceptance-tree-card) {
   margin: 0; padding: 16px; border: 1px solid var(--gs-line); border-radius: var(--goal-radius);
   background: var(--gs-panel); box-shadow: none;
 }
-.gs-overview .gs-title { font-size: 16px; font-weight: 650; letter-spacing: -.25px; }
+:is(.gs-overview, .gs-agent-surface) .gs-title { font-size: 16px; font-weight: 650; letter-spacing: -.25px; }
+.gs-agent-surface { width: 100%; max-width: 740px; margin-inline: auto; }
+.gs-agent-surface :is(.gs-canvas, .gs-stack, .gs-section-body) { gap: 16px; }
+.gs-agent-surface .gs-banner { border-radius: var(--goal-radius); padding: 14px 16px; border-inline-start-width: 1px; }
+.gs-agent-surface .gs-chip { max-width: 100%; height: auto; min-height: 24px; white-space: normal; }
+.gs-agent-surface .gs-hero .gs-chip { background: var(--goal-paper); }
+.gs-agent-surface .gs-hero .gs-between button { margin-inline-start: auto; color: var(--gs-accent); flex: none; }
+.gs-agent-surface .gs-hero h1 { display: block; }
+.gs-agent-surface .gs-hero > .gs-latest { white-space: normal; }
+.gs-agent-surface .gs-metric .gs-title { font-size: 13px; font-weight: 500; color: var(--gs-ink-2); text-wrap: balance; }
+.gs-agent-surface .gs-metric-num { font-size: clamp(24px, 5cqi, 28px); }
+.gs-agent-surface .gs-metric-unit { font-size: 14px; }
+.gs-agent-surface .gs-spark { max-width: 100%; }
+.gs-agent-surface .gs-actionbar button:is(.primary, .ghost) {
+  min-height: 44px; max-width: 100%; padding: 8px 18px; white-space: normal; border-radius: var(--radius-pill);
+  border: 1px solid var(--gs-line); color: var(--gs-ink); background: transparent;
+}
+.gs-agent-surface .gs-actionbar button.primary { color: var(--gs-panel); background: var(--gs-ink); border-color: var(--gs-ink); }
+.gs-agent-surface .gs-actionbar button:enabled:hover { opacity: .8; }
+.gs-agent-surface .gs-grid[data-columns='3']:not(:has(> :not(.gs-metric))) {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+@container gs (max-width: 440px) {
+  .gs-agent-surface .gs-grid { gap: 8px; }
+  .gs-agent-surface .gs-grid .gs-metric { padding: 14px 10px; }
+  .gs-agent-surface .gs-grid .gs-metric-target > span { margin-inline: 0; }
+}
+@container gs (max-width: 315px) {
+  .gs-agent-surface .gs-grid[data-columns='3']:not(:has(> :not(.gs-metric))) {
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 100px), 1fr));
+  }
+}
 .gs-hero {
   position: relative; isolation: isolate; padding: 22px; min-height: 156px;
   overflow: hidden; border-radius: 20px; background: linear-gradient(155deg, var(--gs-air) 0%, var(--gs-sky) 100%);
@@ -631,7 +662,7 @@ pre.gs-json { min-height: 0; max-height: none; border: 0; padding: 4px 0 8px 24p
 .gs-ideas button:nth-child(2) .goal-home-symbol { color: var(--goal-teal); }
 .gs-caption {
   display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 0 12px; margin: 8px auto 0; padding: 0 13px;
-  color: var(--goal-dim); background: var(--goal-wash); border-radius: var(--radius-pill); font-size: 12px;
+  max-width: 100%; overflow-wrap: anywhere; color: var(--goal-dim); background: var(--goal-wash); border-radius: var(--radius-pill); font-size: 12px;
 }
 @container gs (max-width: 390px) {
   .gs-caption { border-radius: var(--radius-lg); }

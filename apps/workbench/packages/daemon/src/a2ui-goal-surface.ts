@@ -18,6 +18,7 @@ export const A2UI_COMPONENT_TYPES = [
   'Grid',
   'Section',
   'StatusBanner',
+  'Callout',
   'MetricCard',
   'TrendChart',
   'EvidenceList',
@@ -293,10 +294,11 @@ const reading = (v: unknown) => v === null || Number.isFinite(v);
 const history = (v: unknown) => arrayOf(v, reading);
 const direction = (v: unknown) => v === 'higher_is_better' || v === 'lower_is_better';
 const freshness = (v: unknown) => v === 'fresh' || v === 'stale' || v === 'unavailable';
+const bannerFields = { title: text, subtitle: optionalText, tone: (v: unknown) => ['neutral', 'positive', 'warn', 'danger', 'info'].includes(v as string) };
 const literalFields: Record<string, Record<string, (value: unknown) => boolean>> = {
   Grid: { columns: v => v === 1 || v === 2 || v === 3 },
   Section: { title: text, open: v => typeof v === 'boolean' },
-  StatusBanner: { title: text, subtitle: optionalText, tone: v => ['neutral', 'positive', 'warn', 'danger', 'info'].includes(v as string) },
+  StatusBanner: bannerFields, Callout: bannerFields,
   MetricCard: { label: text, value: reading, unit: text, target: reading, direction, delta: optionalText,
     freshness, sparkline: history, observedAt: optionalText, note: optionalText },
   TrendChart: { title: text, points: history, target: reading, unit: text, direction, freshness, note: optionalText },
@@ -446,8 +448,8 @@ export function validateA2UISurface(spec: unknown): A2UIValidationResult {
       fail(`Component "${component.id}" has invalid props`);
     }
     const title = component.title ?? (isRecord(props) ? props.title : undefined);
-    if (component.type === 'StatusBanner' && !text(title) && !binding(title)) {
-      fail(`StatusBanner "${component.id}" requires a title`);
+    if ((component.type === 'StatusBanner' || component.type === 'Callout') && !text(title) && !binding(title)) {
+      fail(`${component.type} "${component.id}" requires a title`);
     }
     for (const fields of [component, props]) {
       if (!isRecord(fields)) continue;

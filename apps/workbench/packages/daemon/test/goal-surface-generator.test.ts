@@ -112,6 +112,7 @@ test('the compact prompt example is a valid flat surface with concrete bindings 
   await generator.generate('g');
   const prompt = calls[0][1];
   assert.match(prompt, /Return ONLY the compact JSON object immediately without lengthy deliberation; do NOT call tools\./);
+  assert.match(prompt, /Goal language.*失败任务.*待验收.*已完成/);
   const example = prompt.split('Reference: ')[1].split('\nData: ')[0];
   assert.ok(example.length < 1200 && example.split('\n').length <= 15);
   const surface = JSON.parse(example);
@@ -125,6 +126,7 @@ test('the compact prompt example is a valid flat surface with concrete bindings 
   assert.equal(byType.VerifyTreeExplorer.mounted.$bind, '/mountedVerifyTree');
   assert.equal(byType.Checklist.items.$bind, '/checklist');
   assert.ok(byType.ActionBar.actions[0].actionId);
+  assert.notEqual(byType.ActionBar.actions[0].actionId, 'regenerate_surface', 'the reader owns regeneration');
 });
 
 test('resolution preserves agent/model pairs and falls back through visible available agents', async () => {

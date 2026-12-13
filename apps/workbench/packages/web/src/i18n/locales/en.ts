@@ -3614,7 +3614,8 @@ export const en: Messages = {
   'loopx.delivery.evidence': 'Compare the results with acceptance evidence',
   'a2ui.catalog.desc.DeliveryChecks': 'Inspect work and results by status',
   'loopx.home.reviewResults': 'Review results and evidence',
-  'loopx.home.cached': 'A2UI smart view · Live data connected',
+  'loopx.home.cached': (revision?: number, author?: string | null) =>
+    ['✨ A2UI smart view', [revision != null && `r${revision}`, author && `(${author})`].filter(Boolean).join(' '), 'Live data connected'].filter(Boolean).join(' · '),
   'loopx.home.live': 'Default A2UI · Live data',
   'loopx.home.redraw': 'Update view',
   'loopx.home.refresh': 'Refresh',
@@ -5149,6 +5150,7 @@ export const en: Messages = {
   'a2ui.catalog.desc.Stack': 'Stacks its children top to bottom',
   'a2ui.catalog.desc.Grid': 'Lays its children out in two or three columns',
   'a2ui.catalog.desc.Section': 'A section that opens and closes',
+  'a2ui.catalog.desc.Callout': 'A read-only note with a headline and detail',
   'a2ui.catalog.desc.StatusBanner': 'A status line with its tone',
   'a2ui.catalog.desc.MetricCard': 'One reading with its target, change and trend',
   'a2ui.catalog.desc.TrendChart': 'A line over time with the target line',

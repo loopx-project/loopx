@@ -3610,7 +3610,8 @@ export const ja: Messages = {
   'loopx.delivery.evidence': '成果と検収の根拠を照合',
   'a2ui.catalog.desc.DeliveryChecks': '状態別にタスクと成果を表示',
   'loopx.home.reviewResults': '成果と検証結果を確認',
-  'loopx.home.cached': 'A2UI スマートビュー · 最新データ連携',
+  'loopx.home.cached': (revision?: number, author?: string | null) =>
+    ['✨ A2UI スマートビュー', [revision != null && `r${revision}`, author && `(${author})`].filter(Boolean).join(' '), '最新データ連携'].filter(Boolean).join(' · '),
   'loopx.home.live': 'A2UI 標準表示 · 最新データ連携',
   'loopx.home.redraw': '表示を更新',
   'loopx.home.refresh': '入れ替え',
@@ -5139,6 +5140,7 @@ export const ja: Messages = {
   'a2ui.catalog.desc.Stack': '子コンポーネントを縦に並べます',
   'a2ui.catalog.desc.Grid': '子コンポーネントを 2 列または 3 列に並べます',
   'a2ui.catalog.desc.Section': '開閉できるセクション',
+  'a2ui.catalog.desc.Callout': '見出しと詳細を含む読み取り専用の注記',
   'a2ui.catalog.desc.StatusBanner': '状態とそのトーンを示すバナー',
   'a2ui.catalog.desc.MetricCard': '測定値、目標、変化、推移を 1 枚に',
   'a2ui.catalog.desc.TrendChart': '時系列の折れ線と目標線',

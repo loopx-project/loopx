@@ -35,7 +35,7 @@ export const A2UI_CATALOG_ID: A2UICatalogId = 'loopx-workbench-v0';
 /** The only component types a surface may name. Anything else is refused before it is drawn. */
 export const A2UI_COMPONENT_TYPES = [
   'Stack', 'Grid', 'Section',
-  'StatusBanner', 'MetricCard', 'TrendChart',
+  'StatusBanner', 'Callout', 'MetricCard', 'TrendChart',
   'EvidenceList', 'SolutionCompare', 'VisualBeforeAfter', 'DiffPreview',
   'Checklist', 'DataTable', 'HypothesisTree', 'MemoryList',
   'AcceptanceTreeCard', 'VerifyTreeExplorer', 'DeliveryChecks', 'ActionBar',
@@ -84,7 +84,7 @@ export interface A2UIGrid extends A2UIComponentBase { type: 'Grid'; columns?: 1 
 export interface A2UISection extends A2UIComponentBase { type: 'Section'; title?: A2UIValue<string>; open?: A2UIValue<boolean>; children?: string[] }
 export type A2UIStatusTone = 'neutral' | 'positive' | 'warn' | 'danger' | 'info';
 export interface A2UIStatusBanner extends A2UIComponentBase {
-  type: 'StatusBanner';
+  type: 'StatusBanner' | 'Callout';
   tone?: A2UIValue<A2UIStatusTone>;
   title: A2UIValue<string>;
   subtitle?: A2UIValue<string | null>;
@@ -443,6 +443,7 @@ export const CATALOG_SPEC: readonly A2UICatalogEntry[] = [
   { type: 'Stack', role: 'layout', sample: { id: 'custom-stack', type: 'Stack', children: [] } },
   { type: 'Grid', role: 'layout', sample: { id: 'custom-grid', type: 'Grid', columns: 2, children: [] } },
   { type: 'Section', role: 'disclosure', sample: { id: 'custom-section', type: 'Section', title: bind('/goal/title'), open: false, children: [] } },
+  { type: 'Callout', role: 'status', sample: { id: 'custom-note', type: 'Callout', title: bind('/goal/recommendedAction'), tone: 'info' } },
   { type: 'StatusBanner', role: 'status', sample: { id: 'custom-banner', type: 'StatusBanner', tone: 'info', title: bind('/goal/title'), subtitle: bind('/goal/sinceDelta') } },
   {
     type: 'MetricCard', role: 'metric',
@@ -486,6 +487,7 @@ const CATALOG_DESCRIPTION_KEYS: Record<A2UIComponentType, MessageKey> = {
   Grid: 'a2ui.catalog.desc.Grid',
   Section: 'a2ui.catalog.desc.Section',
   StatusBanner: 'a2ui.catalog.desc.StatusBanner',
+  Callout: 'a2ui.catalog.desc.Callout',
   MetricCard: 'a2ui.catalog.desc.MetricCard',
   TrendChart: 'a2ui.catalog.desc.TrendChart',
   EvidenceList: 'a2ui.catalog.desc.EvidenceList',
@@ -812,9 +814,10 @@ export function validateGoalSurfaceDataModel(data: unknown, goalId?: string): A2
 }
 
 // These are the same typed literal shapes used by the DataModel, not a second data owner.
+const bannerFields = { tone: oneOf('neutral', 'positive', 'warn', 'danger', 'info'), title: stringShape, subtitle: nullable(stringShape) };
 const literalFields: Record<string, Record<string, Shape>> = {
   Stack: {}, Grid: { columns: oneOf(1, 2, 3) }, Section: { title: stringShape, open: boolShape },
-  StatusBanner: { tone: oneOf('neutral', 'positive', 'warn', 'danger', 'info'), title: stringShape, subtitle: nullable(stringShape) },
+  StatusBanner: bannerFields, Callout: bannerFields,
   MetricCard: { label: stringShape, value: nullable(numberShape), unit: stringShape, target: nullable(numberShape),
     direction: directionShape, delta: nullable(stringShape), freshness: freshnessShape, sparkline: historyShape,
     observedAt: nullable(stringShape), note: nullable(stringShape) },
@@ -880,7 +883,7 @@ function checkComponentFields(type: string, raw: Record<string, unknown>, at: st
     }
   };
   checkFields(raw, at);
-  if (type === 'StatusBanner') {
+  if (type === 'StatusBanner' || type === 'Callout') {
     const title = own(raw, 'title') ?? (isRecord(raw.props) ? own(raw.props, 'title') : undefined);
     if (typeof title !== 'string' && !isA2UIBinding(title)) issues.push({ code: 'field_shape', path: `${at}/title` });
   }

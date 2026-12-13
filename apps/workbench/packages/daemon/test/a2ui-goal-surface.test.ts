@@ -79,10 +79,10 @@ function assertRejected(label: string, surface: unknown): void {
   if (!result.ok) assert.ok(result.errors.length > 0, `${label}: error details required`);
 }
 
-test('contract has exactly 18 components, 11 actions, and four stages', () => {
-  assert.equal(A2UI_COMPONENT_TYPES.length, 18);
+test('contract has exactly 19 components, 11 actions, and four stages', () => {
+  assert.equal(A2UI_COMPONENT_TYPES.length, 19);
   assert.deepEqual([...A2UI_COMPONENT_TYPES], [
-    'Stack', 'Grid', 'Section', 'StatusBanner', 'MetricCard', 'TrendChart', 'EvidenceList',
+    'Stack', 'Grid', 'Section', 'StatusBanner', 'Callout', 'MetricCard', 'TrendChart', 'EvidenceList',
     'SolutionCompare', 'VisualBeforeAfter', 'DiffPreview', 'Checklist', 'DataTable',
     'HypothesisTree', 'MemoryList', 'AcceptanceTreeCard', 'VerifyTreeExplorer', 'DeliveryChecks', 'ActionBar',
   ]);
@@ -105,11 +105,13 @@ test('catalog validates top-level and props fields as the renderer does', () => 
     assertRejected('action style', one('ActionBar', { actions: [{ ...action, style: 'danger' }] }));
     assertRejected('misplaced action', one('Stack', { actions: [action] }));
     assertRejected('title required', one('StatusBanner', {}));
+    assertRejected('callout title required', one('Callout', {}));
+    assertRejected('callout with actions', one('Callout', { title, actions: [action] }));
     assertRejected('title shape', one('StatusBanner', { title: 42 }));
     for (const columns of [4, 0, '2', null]) assertRejected('grid columns', one('Grid', { columns }));
     assertRejected('unknown object', one('Section', { extra: { text: 'oops' } }));
     assertRejected('unknown array', one('MetricCard', { extra: [] }));
-    for (const valid of [one('ActionBar', { actions: [action] }), one('StatusBanner', { title }),
+    for (const valid of [one('ActionBar', { actions: [action] }), one('StatusBanner', { title }), one('Callout', { title, tone: 'warn' }),
       one('Grid', { columns: 3 }), one('Section', { extra: title }), one('TrendChart', { points: [1, null] })]) {
       assert.equal(validateA2UISurface(valid).ok, true);
     }
