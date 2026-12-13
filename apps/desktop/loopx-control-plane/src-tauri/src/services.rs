@@ -2,7 +2,7 @@ use crate::service_endpoints::{ServiceEndpoints, WorkspaceSurface};
 use command_group::{CommandGroup, GroupChild};
 use std::{
     env,
-    ffi::OsStr,
+    ffi::{OsStr, OsString},
     fmt, fs,
     io::{ErrorKind, Read, Write},
     net::{SocketAddr, TcpStream},
@@ -104,6 +104,7 @@ impl ServiceKind {
         }
     }
 
+    #[cfg(test)]
     fn command_args(self) -> Vec<String> {
         self.command_args_on_port(self.port())
     }
@@ -125,6 +126,106 @@ impl ServiceKind {
         .map(str::to_string)
         .collect()
     }
+
+    fn command_args_for_launch(self, port: u16, scan_roots_file: Option<&Path>) -> Vec<OsString> {
+        let mut args: Vec<OsString> = self
+            .command_args_on_port(port)
+            .into_iter()
+            .map(OsString::from)
+            .collect();
+        if matches!(self, Self::Chat) {
+            if let Some(path) = scan_roots_file {
+                args.push(OsString::from("--scan-roots-file"));
+                args.push(path.as_os_str().to_os_string());
+            }
+        }
+        args
+    }
+}
+
+fn parse_env_value(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.len() >= 2
+        && ((trimmed.starts_with('"') && trimmed.ends_with('"'))
+            || (trimmed.starts_with('\'') && trimmed.ends_with('\'')))
+    {
+        return trimmed[1..trimmed.len() - 1].to_string();
+    }
+    trimmed.to_string()
+}
+
+fn read_workbench_data_dir_override(env_file: &Path) -> Option<PathBuf> {
+    let content = fs::read_to_string(env_file).ok()?;
+    let mut primary = None;
+    let mut legacy = None;
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let trimmed = trimmed.strip_prefix("export ").unwrap_or(trimmed).trim();
+        let Some((key, value)) = trimmed.split_once('=') else {
+            continue;
+        };
+        let key = key.trim();
+        let parsed = parse_env_value(value);
+        if parsed.is_empty() {
+            continue;
+        }
+        let path = PathBuf::from(parsed);
+        if !path.is_absolute() {
+            continue;
+        }
+        match key {
+            "LOOPX_WORKBENCH_DATA_DIR" => primary = Some(path),
+            "LOOCHAT_DATA_DIR" => legacy = Some(path),
+            _ => {}
+        }
+    }
+    primary.or(legacy)
+}
+
+fn default_workbench_scan_roots_file_with(
+    state_dir_env: Option<&OsStr>,
+    xdg_state_home: Option<&OsStr>,
+    home: Option<&OsStr>,
+) -> Option<PathBuf> {
+    let state_dir = if let Some(explicit) = state_dir_env.filter(|v| !v.is_empty()) {
+        PathBuf::from(explicit)
+    } else {
+        let base = if let Some(xdg) = xdg_state_home.filter(|v| !v.is_empty()) {
+            PathBuf::from(xdg)
+        } else {
+            PathBuf::from(home.filter(|v| !v.is_empty())?).join(".local/state")
+        };
+        let primary = base.join("loopx-workbench");
+        let legacy = base.join("loochat-workbench");
+        if !primary.exists() && legacy.exists() {
+            legacy
+        } else {
+            primary
+        }
+    };
+    let data_dir = read_workbench_data_dir_override(&state_dir.join(".env"))
+        .unwrap_or_else(|| state_dir.join("data"));
+    Some(data_dir.join("workdirs.json"))
+}
+
+fn workbench_scan_roots_file(
+    endpoints: &ServiceEndpoints,
+    isolated_state: Option<&Path>,
+) -> Option<PathBuf> {
+    if endpoints.surface != WorkspaceSurface::Workbench {
+        return None;
+    }
+    if endpoints.isolated {
+        return isolated_state.map(|dir| dir.join("data").join("workdirs.json"));
+    }
+    default_workbench_scan_roots_file_with(
+        env::var_os("WORKBENCH_STATE_DIR").as_deref(),
+        env::var_os("XDG_STATE_HOME").as_deref(),
+        env::var_os("HOME").as_deref(),
+    )
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -227,13 +328,37 @@ impl ServiceSet {
         if !endpoints.isolated {
             align_managed_runtime(runtime, endpoints)?;
         }
+        let isolated_workbench_state =
+            if endpoints.surface == WorkspaceSurface::Workbench && endpoints.isolated {
+                Some(tempfile::tempdir().map_err(|error| {
+                    ServiceError(format!(
+                        "could not create isolated Workbench state directory: {error}"
+                    ))
+                })?)
+            } else {
+                None
+            };
+        let scan_roots_file = workbench_scan_roots_file(
+            endpoints,
+            isolated_workbench_state.as_ref().map(|dir| dir.path()),
+        );
         progress(&SERVICE_KINDS);
         let mut services = Self::collect(
-            [connect(ServiceKind::Chat, runtime, endpoints)],
+            [connect(
+                ServiceKind::Chat,
+                runtime,
+                endpoints,
+                scan_roots_file.as_deref(),
+            )],
             runtime.clone(),
         )?;
         if endpoints.surface == WorkspaceSurface::Workbench {
-            match start_workbench(runtime, endpoints, workbench_dir) {
+            match start_workbench(
+                runtime,
+                endpoints,
+                workbench_dir,
+                isolated_workbench_state,
+            ) {
                 Ok((launch_url, isolated_state)) => {
                     services.workspace_launch_url = Some(launch_url);
                     services.isolated_workbench_state = isolated_state;
@@ -309,10 +434,15 @@ impl ServiceSet {
             self.last_recovery_attempt = Some(now);
             service.stop();
             let mut replacement = None;
+            let scan_roots_file = workbench_scan_roots_file(
+                endpoints,
+                self.isolated_workbench_state.as_ref().map(|dir| dir.path()),
+            );
             let result = connect_owned_service(
                 service.kind,
                 endpoints.port(service.kind),
                 &self.runtime,
+                scan_roots_file.as_deref(),
                 &mut replacement,
             );
             if let Err(error) = result {
@@ -350,6 +480,7 @@ fn start_workbench(
     runtime: &SelectedRuntime,
     endpoints: &ServiceEndpoints,
     workbench_dir: Option<&Path>,
+    isolated_state: Option<tempfile::TempDir>,
 ) -> Result<(tauri::Url, Option<tempfile::TempDir>), ServiceError> {
     let mut command = Command::new(&runtime.executable);
     configure_runtime_environment(&mut command);
@@ -367,11 +498,14 @@ fn start_workbench(
         command.env("LOOPX_WORKBENCH_BUNDLED_DIR", dir);
     }
     let isolated_state = if endpoints.isolated {
-        let state_dir = tempfile::tempdir().map_err(|error| {
-            ServiceError(format!(
-                "could not create isolated Workbench state directory: {error}"
-            ))
-        })?;
+        let state_dir = match isolated_state {
+            Some(existing) => existing,
+            None => tempfile::tempdir().map_err(|error| {
+                ServiceError(format!(
+                    "could not create isolated Workbench state directory: {error}"
+                ))
+            })?,
+        };
         command
             .arg("--state-dir")
             .arg(state_dir.path())
@@ -540,13 +674,20 @@ fn connect(
     kind: ServiceKind,
     runtime: &SelectedRuntime,
     endpoints: &ServiceEndpoints,
+    scan_roots_file: Option<&Path>,
 ) -> ServiceOutcome {
     let mut owned = None;
     let mut healed = false;
     let result = if endpoints.isolated {
-        connect_owned_service(kind, endpoints.port(kind), runtime, &mut owned)
+        connect_owned_service(
+            kind,
+            endpoints.port(kind),
+            runtime,
+            scan_roots_file,
+            &mut owned,
+        )
     } else {
-        connect_service(kind, runtime, &mut owned, &mut healed)
+        connect_service(kind, runtime, scan_roots_file, &mut owned, &mut healed)
     };
     ServiceOutcome {
         owned,
@@ -561,6 +702,7 @@ fn connect_owned_service(
     kind: ServiceKind,
     port: u16,
     runtime: &SelectedRuntime,
+    scan_roots_file: Option<&Path>,
     owned: &mut Option<OwnedService>,
 ) -> Result<(), ServiceError> {
     if std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() {
@@ -579,7 +721,7 @@ fn connect_owned_service(
         );
     }
     command
-        .args(kind.command_args_on_port(port))
+        .args(kind.command_args_for_launch(port, scan_roots_file))
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
@@ -625,6 +767,7 @@ fn connect_owned_service(
 fn connect_service(
     kind: ServiceKind,
     runtime: &SelectedRuntime,
+    scan_roots_file: Option<&Path>,
     owned: &mut Option<OwnedService>,
     healed: &mut bool,
 ) -> Result<(), ServiceError> {
@@ -724,7 +867,7 @@ fn connect_service(
         );
     }
     command
-        .args(kind.command_args())
+        .args(kind.command_args_for_launch(kind.port(), scan_roots_file))
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
@@ -2334,8 +2477,8 @@ mod tests {
             executable: "not-used-for-an-occupied-endpoint".into(),
             identity: None,
         };
-        let error =
-            connect_owned_service(ServiceKind::Chat, port, &runtime, &mut owned).unwrap_err();
+        let error = connect_owned_service(ServiceKind::Chat, port, &runtime, None, &mut owned)
+            .unwrap_err();
         assert!(error.to_string().contains("already occupied"));
         assert!(owned.is_none());
         assert!(TcpStream::connect(("127.0.0.1", port)).is_ok());
@@ -2358,6 +2501,68 @@ mod tests {
         assert!(chat.windows(2).any(|pair| pair == ["--host", "127.0.0.1"]));
         assert!(chat.iter().any(|argument| argument == "--global-registry"));
         assert!(chat.iter().any(|argument| argument == "--no-open"));
+    }
+
+    #[test]
+    fn workbench_chat_launch_passes_scan_roots_file_matching_workbench_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        fs::create_dir_all(&home).unwrap();
+
+        // Default ordinary state directory: ~/.local/state/loopx-workbench/data/workdirs.json
+        let default_path =
+            default_workbench_scan_roots_file_with(None, None, Some(home.as_os_str())).unwrap();
+        assert_eq!(
+            default_path,
+            home.join(".local/state/loopx-workbench/data/workdirs.json")
+        );
+
+        // Legacy fallback when only loochat-workbench exists.
+        let legacy_state = home.join(".local/state/loochat-workbench");
+        fs::create_dir_all(&legacy_state).unwrap();
+        let legacy_path =
+            default_workbench_scan_roots_file_with(None, None, Some(home.as_os_str())).unwrap();
+        assert_eq!(legacy_path, legacy_state.join("data/workdirs.json"));
+
+        // Explicit WORKBENCH_STATE_DIR and LOOPX_WORKBENCH_DATA_DIR override in .env.
+        let explicit_state = dir.path().join("custom-state");
+        let custom_data = dir.path().join("custom-data");
+        fs::create_dir_all(&explicit_state).unwrap();
+        fs::write(
+            explicit_state.join(".env"),
+            format!("LOOPX_WORKBENCH_DATA_DIR='{}'\n", custom_data.display()),
+        )
+        .unwrap();
+        let override_path = default_workbench_scan_roots_file_with(
+            Some(explicit_state.as_os_str()),
+            None,
+            Some(home.as_os_str()),
+        )
+        .unwrap();
+        assert_eq!(override_path, custom_data.join("workdirs.json"));
+
+        // Isolated Workbench surface uses its isolated state dir; LegacyDashboard omits it.
+        let isolated_wb =
+            ServiceEndpoints::allocate_for_surface(true, WorkspaceSurface::Workbench).unwrap();
+        let isolated_path =
+            workbench_scan_roots_file(&isolated_wb, Some(explicit_state.as_path())).unwrap();
+        assert_eq!(isolated_path, explicit_state.join("data/workdirs.json"));
+        let args = ServiceKind::Chat.command_args_for_launch(8767, Some(&isolated_path));
+        assert!(args
+            .windows(2)
+            .any(|pair| pair == [OsStr::new("--scan-roots-file"), isolated_path.as_os_str()]));
+
+        let legacy_surface =
+            ServiceEndpoints::allocate_for_surface(true, WorkspaceSurface::LegacyDashboard)
+                .unwrap();
+        assert_eq!(
+            workbench_scan_roots_file(&legacy_surface, Some(explicit_state.as_path())),
+            None
+        );
+        let legacy_args = ServiceKind::Chat.command_args_for_launch(8767, None);
+        assert!(!legacy_args
+            .iter()
+            .any(|arg| arg == OsStr::new("--scan-roots-file")));
     }
 
     #[test]
