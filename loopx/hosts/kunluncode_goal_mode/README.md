@@ -74,6 +74,10 @@ creates one explicitly named global entry, `loopx-kunluncode`; project and
 identity selection still come from the current working directory and the
 ignored `.loopx/kunluncode.json` binding.
 
+After upgrading, rerun `loopx-kunluncode install` to replace a managed MCP
+registration that points to the former top-level script. Python callers must
+import `loopx.hosts.kunluncode_goal_mode`.
+
 The installer never overwrites a foreign same-name entry unless `--replace` is
 explicit. If adding the replacement fails, it restores a command-based previous
 entry; registrations that cannot be safely reconstructed are rejected before
