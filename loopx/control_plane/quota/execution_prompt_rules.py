@@ -328,20 +328,27 @@ STRUCTURED_EXECUTION_PROFILE_EVIDENCE_RULE = (
 )
 
 
-def build_codex_material_result_instructions() -> tuple[str, ...]:
-    """Assemble Codex CLI material-result instructions from shared canonical rules."""
+SELECTED_TODO_RESULT_RULE = (
+    "Use validated_completion when all selected Todo requirements are met. "
+    "For verified partial work use validated_progress and name the remaining check or iteration in next_action."
+)
+
+
+def build_codex_material_result_instructions(
+    checked: Mapping[str, Any] | None = None,
+) -> tuple[str, ...]:
+    """Use Core's dispatch decision. Historical envelopes lack this check."""
     return (
-        "Return only the schema-constrained result. Use validated_completion when the "
-        "selected Todo's full requirements are met; the adapter runs its declared "
-        "completion validation and durably completes it before accountable writeback. "
-        "Use validated_progress for partial work; progress alone never completes a Todo. "
+        f"Return only the schema-constrained result. {SELECTED_TODO_RESULT_RULE} "
+        "For completion the adapter validates and durably closes the Todo before writeback. "
         "Neither result proves Goal closure. For validated_progress, validated_completion, "
         "repair_required, or replan_required, fill every material field with public-safe evidence.",
         EXECUTION_PROFILE_EVIDENCE_RULE,
         PUBLIC_SAFE_HOST_RESULT_EVIDENCE_GUIDANCE,
         MATERIAL_PATH_DELTA_MODE_RULE,
         UNCHANGED_PATH_DELTA_MODE_RULE,
-        AUTONOMOUS_REPLAN_SUCCESSOR_RULE,
+        AUTONOMOUS_REPLAN_SUCCESSOR_RULE if checked is None or checked["replan_admitted"]
+        else 'Leave replan_successor_json="" on ordinary work Turns.',
         PROGRESS_OBSERVATION_RULE,
     )
 
@@ -357,14 +364,10 @@ def build_structured_result_schema_rules(
     *, allow_completion: bool, has_execution_profile: bool, include_replan_rules: bool = True,
 ) -> str:
     """Assemble structured-host JSON output-schema rules from shared canonical rules."""
-    replan_fields = (
-        f"- progress_observation_json (material results): {PROGRESS_OBSERVATION_RULE}\n"
+    replan_field = (
         f"- replan_successor_json (Todo-less autonomous_replan, optional): {AUTONOMOUS_REPLAN_SUCCESSOR_RULE}\n"
         if include_replan_rules
-        else (
-            f"- progress_observation_json (material results): {PROGRESS_OBSERVATION_RULE}\n"
-            "- replan_successor_json (optional): omit or empty on ordinary work Turns.\n"
-        )
+        else "- replan_successor_json (optional): omit or empty on ordinary work Turns.\n"
     )
     return (
         "When finished, return only one JSON object (no Markdown fence) with "
@@ -381,7 +384,9 @@ def build_structured_result_schema_rules(
         f"- delivery_outcome (material results): {' | '.join(_SETTLEABLE_DELIVERY_OUTCOME_CHOICES)} (surface_only cannot settle)\n"
         "- vision_unchanged_reason: why a material result's goal path is unchanged "
         "(<=240 chars)\n"
-        + replan_fields
+        f"- progress_observation_json (material results): {PROGRESS_OBSERVATION_RULE}\n"
+        + replan_field
+        + (SELECTED_TODO_RESULT_RULE + "\n" if allow_completion else "")
         + "For material result kinds (validated_progress, repair_required, and "
         + ("validated_completion, " if allow_completion else "")
         + "replan_required), describe the path outcome. "
