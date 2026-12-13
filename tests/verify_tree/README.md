@@ -8,7 +8,7 @@
    - `test_nextgen_portable_contract_tree.py` — rewrite-portable CLI black-box contracts
    - `test_nextgen_cli_entrypoint_tree.py` — CLI entrypoint, routing, and exit contracts
    - `test_nextgen_quota_settlement_tree.py` — quota reservation, spend, and idempotent settlement
-   - `test_nextgen_turn_driver_executor_tree.py` — turn admission, managed worktree scope, command validation, completion and replay via CLI and HTTP
+   - `test_nextgen_turn_driver_executor_tree.py` — turn admission, managed worktree scope, wait and revision handling across Quota and Turn, command validation, completion and replay via CLI and HTTP
    - `test_nextgen_context_delivery_tree.py` — context delivery and source-binding contracts
    - `test_nextgen_coordination_hooks_tree.py` — coordination hook contracts
    - `test_nextgen_projection_output_budget_tree.py` — projection output budget invariants
