@@ -10,6 +10,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import shlex
 import shutil
 import stat
 import tempfile
@@ -357,13 +358,14 @@ def plan_local_state_migration(
                 details.append(f"{reg_path} (goal: {', '.join(gids)})")
             else:
                 details.append(str(reg_path))
-        retire_hint = (
-            " (for example: `loopx retire-global-goal "
-            + " ".join(f"--goal-id {gid}" for gid in goal_ids)
-            + "`)"
-            if goal_ids
-            else ""
-        )
+        retire_cmd = " ".join([
+            "loopx",
+            "--runtime-root",
+            shlex.quote(str(source)),
+            "retire-global-goal",
+            *(f"--goal-id {shlex.quote(gid)}" for gid in goal_ids),
+        ])
+        retire_hint = f" (for example: `{retire_cmd}`)" if goal_ids else ""
         raise FileNotFoundError(
             f"registered project registry is missing: {'; '.join(details)}; "
             f"restore the project route or retire its global Goal before migration{retire_hint}"
@@ -627,6 +629,9 @@ def migrate_local_state(
             {**entry, "after_digest": _digest(Path(entry["target"]))}
             for entry in recovery_receipt["entries"]
         ]
+        rollback_cmd = (
+            f"loopx migrate-local-state --rollback-receipt {shlex.quote(str(backup / RECEIPT_NAME))}"
+        )
         receipt = {
             **plan,
             "dry_run": False,
@@ -635,7 +640,7 @@ def migrate_local_state(
             "entries": after,
             "recommended_action": (
                 "Migration complete. Run `loopx doctor` to verify the active route, "
-                f"or preview rollback with `loopx migrate-local-state --rollback-receipt {backup / RECEIPT_NAME}`."
+                f"or preview rollback with `{rollback_cmd}`."
             ),
         }
         _require_backup_path(backup)
