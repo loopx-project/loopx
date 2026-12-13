@@ -16,7 +16,7 @@ from test_original_task_entry import (
 
 @pytest.mark.parametrize("storage_provider", ["file", "sqlite"])
 @pytest.mark.parametrize("mode", [
-    "single", "alternate", "ambiguous", "stale", "retained", "independent", "new-wait", "manual", "resume-choice", "resume-one",
+    "single", "repaired", "alternate", "ambiguous", "stale", "retained", "independent", "new-wait", "manual", "resume-choice", "resume-one",
     "choose-after-wait", "choose-after-limit", "choose-after-gate", "all-waits", "single-after-wait", "single-after-gate",
 ])
 def test_real_idle_advance_chains_validated_progress_across_file_and_sqlite(
@@ -28,8 +28,9 @@ def test_real_idle_advance_chains_validated_progress_across_file_and_sqlite(
     configure, *_ = environment
     configure(storage_provider)
     actions, request, controller, _capture, project, runtime = cart_host
-    single = mode in ("single", "resume-one")
-    resume = mode in ("resume-one", "resume-choice", "choose-after-wait")
+    single = mode in ("single", "resume-one", "repaired")
+    waited = mode in ("resume-one", "resume-choice", "choose-after-wait")
+    resume = waited or mode == "repaired"
     extra = () if single else ("Verify the free shipping threshold.",)
     if mode in ("retained", "independent", "new-wait", "manual"):
         extra += ("Verify discounts with two line items.",)
@@ -166,7 +167,7 @@ def test_real_idle_advance_chains_validated_progress_across_file_and_sqlite(
             ):
                 return {"message": json.dumps({"result_kind": "user_action_required", "classification": "missing_input",
                     "summary": "Coupon terms unavailable.", "next_action": "Supply the coupon terms."})}
-            if mode in ("all-waits", "single-after-wait") or resume and sum(scope == "workspaceWrite" for _, scope in dispatches) == 1:
+            if mode in ("all-waits", "single-after-wait") or waited and sum(scope == "workspaceWrite" for _, scope in dispatches) == 1:
                 return {"message": json.dumps({"result_kind": "wait", "classification": "observation",
                     "summary": "Waiting for a verified subtotal.", "next_action": "Check the subtotal."})}
             return {"message": progress}
@@ -207,8 +208,30 @@ def test_real_idle_advance_chains_validated_progress_across_file_and_sqlite(
         assert result["effects"]["quota_spent"] is True
         return
 
-    # Turn 1: real advance_idle_session launches initial advancement Turn and commits validated_progress.
-    first, = pump_managed_session_monitors(controller)
+    # Launch through the same idle-session path as the service.
+    if mode == "repaired":
+        from loopx.capabilities.native_chat import steward_monitor_turns
+        from loopx.hosts.errors import CodexChatAgentError
+
+        # Fail both preparations before any host turn. Repair alone is not a new attempt.
+        rejected = []
+        monkeypatch.setattr(steward_monitor_turns, "ADVANCEMENT_PRECOMMIT_RETRY_COOLDOWN_SECONDS", 0)
+
+        def unavailable(*args, accepted_turn_id, **kwargs):
+            rejected.append(accepted_turn_id)
+            raise CodexChatAgentError("session unavailable", error_code="resume_failed", gate=None)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(controller, "_ensure_adapter_locked", unavailable)
+            for _ in range(2):
+                controller._steward_monitor_next_check.clear()
+                assert not pump_managed_session_monitors(controller)
+        first, retry = (controller.store.load_turn(sid, key) for key in rejected)
+        assert retry["client_turn_id"] == first["client_turn_id"] + ".precommit-retry"
+        assert all(t["status"] == "failed" and not t["response"] for t in (first, retry))
+        assert dispatches == []
+    else:
+        first, = pump_managed_session_monitors(controller)
     expected_bound = todo_id if single else None
     assert first["loopx_request"]["todo_id"] == expected_bound
     first_done = controller.wait_for_turn(session_id=sid, turn_id=first["turn_id"], timeout_sec=20)
@@ -294,7 +317,7 @@ def test_real_idle_advance_chains_validated_progress_across_file_and_sqlite(
             return advance(*args, **{**kwargs, "max_turns": 1})
 
         monkeypatch.setattr(continuation, "_next_advancement", one_slot)
-    if resume:
+    if waited:
         wait = first_done["response"]["native_loopx"]
         assert (wait["status"], wait["result_kind"], wait["effects"]["state_written"]) == ("stopped", "wait", False)
         assert wait["receipt"]["lineage"]["todo_id"] == choices[0]
@@ -325,7 +348,26 @@ def test_real_idle_advance_chains_validated_progress_across_file_and_sqlite(
         direct = controller.wait_for_turn(session_id=sid, turn_id=accepted["turn"]["turn_id"], timeout_sec=20)
         fresh = direct["response"]["native_loopx"]
         assert fresh["result_kind"] == "validated_progress" and fresh["status"] == "committed"
-        assert fresh["receipt"]["lineage"] == wait["receipt"]["lineage"]
+        assert fresh["receipt"]["lineage"]["todo_id"] == choices[0]
+        if waited:
+            assert fresh["receipt"]["lineage"] == wait["receipt"]["lineage"]
+        else:
+            from loopx.capabilities.native_chat.managed_goal_continuation import _next_advancement
+
+            # Qualification only. The manual receipt cannot override Quota or reset the budget.
+            attempts = []
+
+            def deny(tid, key):
+                attempts.append((tid, key))
+                return None
+
+            base = first["client_turn_id"].removeprefix("managed.")
+            for limit in (1, 3):
+                assert _next_advancement(
+                    controller.store, direct["loopx_request"]["actor"], base=base, todo_ids={todo_id},
+                    max_turns=limit, decision_for=deny,
+                ) is None
+            assert attempts == [(todo_id, "managed-session." + base + ".progress.1")]
         assert fresh["effects"]["quota_spent"] is True
         assert first_done["_automatic_continuation"] is True
         assert direct["_automatic_continuation"] is False
