@@ -299,14 +299,18 @@ def test_bound_inbox_observation_defers_a_large_sqlite_mailbox(scenario):
     hook = turn_start_hook(root, registry, "delivery", "reviewer", model_read=True, turn_instance_id="inbox-recovery-turn")
     observed = dispatch_turn_start_hooks([hook])
     result, = observed["results"]
-    assert (result["status"], result["observation_count"]) == ("partial", 0)
-    assert observed["failures"] == [] and len(observed["required_reads"]) == 1
+    assert (result["status"], result["observation_count"]) == ("deferred", 0)
+    assert result["agent_read_required"] and result["error_code"] is None
+    assert observed["failures"] == [] and not observed.get("contexts")
+    required, = observed["required_reads"]
+    assert (required["kind"], required["ordering"]) == ("operator_inbox", "before_work")
     assert database.read_bytes() == before
 
     read_args = ("--attention-only", "--turn-instance-id", "inbox-recovery-turn")
     first = cli(root, registry, "reviewer", "read", *read_args)
     assert len(first["items"]) == 20 and first["has_more"]
     second = cli(root, registry, "reviewer", "read", *read_args, "--cursor", first["next_cursor"])
+    assert len(second["items"]) == 1 and not second["has_more"]
     assert {item["request_id"] for page in (first, second) for item in page["items"]} == request_ids
 
 
