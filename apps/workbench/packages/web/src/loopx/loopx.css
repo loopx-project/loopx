@@ -4653,3 +4653,13 @@ button.goal-distance-chip:hover {
 
 @media (max-width: 600px) { .research-turn-costs button { min-height: 44px; } }
 .original-external-row { cursor: default; }
+
+.dialog.research-usage-dialog { min-width: 0; max-width: 100vw; }
+.research-usage-table { width: 100%; min-width: 0; table-layout: fixed; }
+.research-usage-table th, .research-usage-table td { white-space: normal; overflow-wrap: anywhere; }
+.research-usage-table th:first-child { width: 36%; }
+.research-usage-table caption { text-align: left; color: var(--muted); margin: 12px 0; }
+.research-usage-comparison .research-turn-cost-controls { flex-wrap: wrap; }
+.research-usage-comparison .goal-task-btn { max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
+
+@media (max-width: 600px) { .research-usage-dialog button { min-height: 44px; } }
