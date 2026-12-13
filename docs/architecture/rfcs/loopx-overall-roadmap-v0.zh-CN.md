@@ -158,8 +158,9 @@ LoopX 的权威与决策基座（`AuthorityStore`、`CAS`、`claim/lease`、`Tur
   个顶层 `loopx/*_goal_mode/` 包已全部收敛迁入 `loopx/hosts/` 并统一到共享
   `HostHarnessCapabilities` 投影（`hosts/agy`、`hosts/claude_goal_mode`、`hosts/dsh`、
   `hosts/kiro_cli`、`hosts/kunluncode_goal_mode`、`hosts/opencode`、`hosts/opencode2`、
-  `hosts/pi`、`hosts/zcode_goal_mode`），仅在外部调用方切换完成前于
-  `loopx/{agy,claude,dsh,kunluncode,zcode}_goal_mode` 保留薄向后兼容转发层与 CLI 别名。
+  `hosts/pi`、`hosts/zcode_goal_mode`）。仅 AGY 和 DSH 继续为外部调用方保留原有转发包。
+  Claude、KunlunCode 和 ZCode 的导入和脚本路径须分别改用 `loopx.hosts` 和 `loopx/hosts/`。
+  已有 Claude 和 KunlunCode 注册请用各自的安装器刷新。`loopx-kunluncode` 命令名不变。
 - **漏斗验证门禁：** `BoundaryCLI`、`OrchestratedApp` 与 `InTree` 的协同优化（`Quiet-Turn`、
   `EpochReset`、`Subagent Scope`、`FoldAndPrefetch`）在通过[四层漏斗验证协议](long-horizon-harness-benchmark-research-program-v0.zh-CN.md#55-四层漏斗验证协议)前均为架构与设计目标，不直接等同已测收益或默认切换。
 

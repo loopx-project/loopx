@@ -27,6 +27,11 @@ complete original receipt when needed, including after Claude exits. Follow
 
 ## Install (opt-in)
 
+When upgrading from the former top-level adapter, rerun the installer below
+with the same scope, project and options (including `--harden` if previously
+enabled). Update manual hook paths to `loopx/hosts/claude_goal_mode/` and
+Python imports to `loopx.hosts.claude_goal_mode`. The old scripts are removed.
+
 The adapter is **never** installed by the normal LoopX installer. You enable it
 explicitly, and nothing is written to `~/.claude` unless you ask. `install.py`
 **requires** an explicit `--scope`; **project** scope is preferred (it only

@@ -213,8 +213,10 @@ top-level packages:
   projections per
   [the unified contract's retirement gate](controller-executor-unified-contract-v0.md#3-normative-retirement-backlog-and-ratchet-rules)
   and [`top_level_module_budget.json`](../../../tests/architecture/top_level_module_budget.json),
-  retaining thin backward-compatible shims (`loopx/{agy,claude,dsh,kunluncode,zcode}_goal_mode`)
-  strictly for external callers/entrypoints until caller cutover completes.
+  retaining only the existing AGY and DSH forwarding packages for their external
+  callers. Claude, KunlunCode and ZCode now require `loopx.hosts` imports and
+  scripts under `loopx/hosts/`. Refresh saved Claude and KunlunCode registrations
+  with their installers. The `loopx-kunluncode` command name is unchanged.
 - **Funnel-gated validation:** co-design optimizations across `BoundaryCLI`,
   `OrchestratedApp`, and `InTree` remain architecture targets until verified
   through the [Four-Tier Verification Funnel](long-horizon-harness-benchmark-research-program-v0.md#55-four-tier-verification-funnel).

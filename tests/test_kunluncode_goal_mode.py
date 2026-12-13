@@ -4,6 +4,7 @@ import asyncio
 import inspect
 import json
 import subprocess
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -567,6 +568,34 @@ def test_installer_registers_only_the_owned_global_mcp_entry(
             str(cli.MCP_SCRIPT),
         ]
     ]
+
+
+@pytest.mark.parametrize("prefix", ["loopx", "loopx/hosts"])
+def test_install_migrates_managed_script_to_canonical_path(
+    monkeypatch: pytest.MonkeyPatch, prefix: str,
+) -> None:
+    entry = {
+        "name": cli.MCP_SERVER_NAME,
+        "command": "python",
+        "args": [f"/release/{prefix}/kunluncode_goal_mode/server.py"],
+    }
+    calls: list[list[str]] = []
+    monkeypatch.setattr(cli.shutil, "which", lambda name: name)
+    monkeypatch.setattr(cli, "_compatible_python", lambda _: True)
+    monkeypatch.setattr(cli, "_configured_mcp_servers", lambda _: [entry])
+
+    def capture(command: list[str]) -> subprocess.CompletedProcess[str]:
+        calls.append(command)
+        return subprocess.CompletedProcess(command, 0, "", "")
+
+    monkeypatch.setattr(cli, "_run", capture)
+    cli.install_mcp(python=sys.executable, dry_run=True, replace=False)
+    assert not calls
+    cli.install_mcp(python=sys.executable, dry_run=False, replace=False)
+    assert calls[0] == ["kunluncode", "mcp", "remove", cli.MCP_SERVER_NAME]
+    assert calls[1][1:3] == ["mcp", "add"]
+    assert calls[1][-1] == str(Path(cli.__file__).with_name("server.py"))
+    assert Path(calls[1][-1]).parts[-4:] == ("loopx", "hosts", "kunluncode_goal_mode", "server.py")
 
 
 def test_provisioner_installs_matching_distribution_outside_a_checkout(
