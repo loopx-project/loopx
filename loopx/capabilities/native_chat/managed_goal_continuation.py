@@ -667,6 +667,9 @@ def _next_advancement(
     recovered: set[str] = set()
     for i, (_, turn) in enumerate(attempts):
         result = _completed_native_execution(turn)
+        if result and result.get("error_code") == "refresh_task_lease_unavailable":
+            from .managed_progress import recovered_progress
+            result = recovered_progress(store, turn)
         if result is None:
             return None
         receipt = result.get("receipt")
@@ -838,6 +841,11 @@ def advance_idle_session(service: ManagedSessionTurn, actor: dict[str, Any]) -> 
     agent = actor["agent_id"]
     session = actor["session_id"]
     session_row = service.store.load_session(session) or {}
+    if session_row.get("continue_goal") and session_row.get("last_activity_at"):
+        from .managed_progress import settle_idle_progress
+        if settle_idle_progress(service, actor):
+            record_check(service.controller, session, "checking")
+            return None
     enrolled = authorized_continuation_reply_routes(session_row if isinstance(session_row, dict) else None)
     for effective_reply_routes in (enrolled, ()):
         previous_actor = actor

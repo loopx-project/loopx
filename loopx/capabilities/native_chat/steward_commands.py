@@ -239,8 +239,6 @@ def _adopt_same_agent_claim_lease(
             owner,
             "--new-idempotency-key",
             new_idempotency_key,
-            "--ttl-seconds",
-            "3600",
             "--expected-version",
             str(retained["version"]),
         ],
@@ -457,6 +455,7 @@ def acquire_steward_task_lease(
     recovery: bool,
     admission_retry: bool,
     claim_args: list[str] | None,
+    expected_retired: Mapping[str, object] | None = None,
 ) -> dict[str, Any]:
     """Use the original claim or lease for native Steward work."""
     actor = request["actor"]
@@ -474,6 +473,10 @@ def acquire_steward_task_lease(
 
     observed = native_command(controller, ["task-lease", "inspect", *todo_args])
     retained = observed.get("lease")
+    if expected_retired is not None and (
+        not recovery or observed.get("active") is not False or retained != expected_retired
+    ):
+        raise ValueError("the original task lease changed during settlement recovery")
     if request.get("resume_turn_key") and not recovery:
         # The launch guard independently verifies the original generation.
         if (observed.get("active") is not True or not isinstance(retained, dict)
@@ -524,8 +527,6 @@ def acquire_steward_task_lease(
                 actor["agent_id"],
                 "--idempotency-key",
                 key,
-                "--ttl-seconds",
-                "3600",
                 "--expected-version",
                 str(version),
             ],

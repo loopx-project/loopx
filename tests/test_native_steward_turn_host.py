@@ -1162,6 +1162,11 @@ def test_preclaimed_task_uses_its_execution_lease_at_admission(steward, tmp_path
     assert result["effects"]["state_written"] and result["effects"]["quota_spent"]
     assert sum(json.loads(row)["method"] == "turn/start" for row in capture.read_bytes()[len(before):].splitlines()) == 1
     settled = cli(runtime, "task-lease", "inspect", *target)["lease"]
+    from loopx.control_plane.runtime.time import parse_timestamp
+    from loopx.control_plane.work_items.task_lease import DEFAULT_TASK_LEASE_TTL_SECONDS
+
+    duration = parse_timestamp(settled["expires_at"]) - parse_timestamp(accepted["created_at"])
+    assert duration.total_seconds() >= DEFAULT_TASK_LEASE_TTL_SECONDS - 1
     assert settled["lease_epoch"] == original["lease_epoch"] + 1
     assert settled["idempotency_key"] == accepted["loopx_request"]["turn_instance_id"]
 
