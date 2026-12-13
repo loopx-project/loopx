@@ -593,8 +593,9 @@ def run_ark_ma_turn_host(
         "profile": profile or "",
         "base_url": base_url or "",
         "vault_ids": list(normalized_vaults),
-        "use_model_auth": use_model_auth,
     }
+    if use_model_auth is not None:
+        profile_payload["use_model_auth"] = use_model_auth
     profile_digest = hashlib.sha256(json.dumps(profile_payload, sort_keys=True).encode("utf-8")).hexdigest()
     if session_action == "resume" and (
         binding is None or binding.get("session_profile_digest") != profile_digest

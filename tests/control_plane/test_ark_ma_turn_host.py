@@ -829,3 +829,107 @@ def test_public_cli_turn_run_once_honors_per_agent_use_model_auth_over_loopback(
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_ark_ma_turn_host_resumes_pre_upgrade_binding_without_use_model_auth_key(tmp_path: Path, monkeypatch) -> None:
+    """Existing Ark MA session bindings created before `use_model_auth` existed must still resume when unset,
+    while switching to an explicit `use_model_auth=False` or `True` must still reject profile mismatch."""
+    import hashlib
+
+    isolate_sqlite_runtime(tmp_path, monkeypatch)
+    fixture = _fixture_module()
+    project, runtime, _workspace, registry = fixture._write_fixture(tmp_path, turn_count=2)
+    state = project / ".codex/goals" / fixture.GOAL_ID / "ACTIVE_GOAL_STATE.md"
+    summary = parse_active_state_todos(state.read_text(encoding="utf-8"), state_path=state, item_limit=None)
+    initialize_canonical_authority(
+        runtime,
+        fixture.GOAL_ID,
+        build_todo_runtime_shadow_projection(
+            goal_id=fixture.GOAL_ID,
+            handoff_mode="soft_claim",
+            todos=summary["agent_todos"]["items"],
+        ),
+        state_path=state,
+        provider="sqlite",
+    )
+
+    req = _build_captured_request(tmp_path, fixture, project, runtime, registry, tid="t-pre-upgrade-1", action="start_new")
+    first_events = _ok_turn_events(
+        {
+            "schema_version": "loopx_turn_result_v0",
+            "turn_key": req["turn_key"],
+            "result_kind": "wait",
+            "completed_phases": ["host_execute", "typed_result"],
+            "summary": "turn 1",
+        }
+    )
+    client = _FakeArkMaClient([first_events])
+    res1 = run_ark_ma_turn_host(
+        req,
+        ark_agent_id="agent-upgrade-compat",
+        runtime_root=runtime,
+        environment_id="env-upgrade-compat",
+        env="sandbox",
+        use_model_auth=None,
+        client=client,
+    )
+    assert res1["result_kind"] == "wait"
+
+    # Verify the persisted digest matches the pre-upgrade schema (no `use_model_auth` key).
+    legacy_digest = hashlib.sha256(
+        json.dumps(
+            {
+                "env": "sandbox",
+                "ark_agent_id": "agent-upgrade-compat",
+                "environment_id": "env-upgrade-compat",
+                "profile": "",
+                "base_url": "",
+                "vault_ids": [],
+            },
+            sort_keys=True,
+        ).encode("utf-8")
+    ).hexdigest()
+    binding_docs = [
+        json.loads(path.read_text(encoding="utf-8"))
+        for path in runtime.rglob("*.json")
+        if "session_profile_digest" in path.read_text(encoding="utf-8")
+    ]
+    assert binding_docs, "expected persisted session binding file"
+    assert any(doc.get("session_profile_digest") == legacy_digest for doc in binding_docs), binding_docs
+
+    # Resuming with use_model_auth=None reuses the pre-upgrade session seamlessly.
+    req2 = _build_captured_request(tmp_path, fixture, project, runtime, registry, tid="t-pre-upgrade-2", action="resume")
+    second_events = _ok_turn_events(
+        {
+            "schema_version": "loopx_turn_result_v0",
+            "turn_key": req2["turn_key"],
+            "result_kind": "wait",
+            "completed_phases": ["host_execute", "typed_result"],
+            "summary": "turn 2",
+        },
+        turn_id="turn-ma-002",
+    )
+    client2 = _FakeArkMaClient([second_events])
+    res2 = run_ark_ma_turn_host(
+        req2,
+        ark_agent_id="agent-upgrade-compat",
+        runtime_root=runtime,
+        environment_id="env-upgrade-compat",
+        env="sandbox",
+        use_model_auth=None,
+        client=client2,
+    )
+    assert res2["result_kind"] == "wait"
+    assert len(client2.created_sessions) == 0, "must reuse existing session on upgrade without creating a new one"
+
+    # Switching to explicit use_model_auth=False still rejects incompatible reuse.
+    with pytest.raises(BuiltInHostError, match="profile changed"):
+        run_ark_ma_turn_host(
+            req2,
+            ark_agent_id="agent-upgrade-compat",
+            runtime_root=runtime,
+            environment_id="env-upgrade-compat",
+            env="sandbox",
+            use_model_auth=False,
+            client=_FakeArkMaClient([second_events]),
+        )
