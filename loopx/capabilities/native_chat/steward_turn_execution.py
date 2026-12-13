@@ -830,6 +830,15 @@ def execute_steward_turn(
                        "approved workspace scope and return result_kind=validated_progress, replan_required, "
                        "repair_required, user_action_required, or wait (do not return validated_completion "
                        "without a declared completion validator).")
+        if (managed_policy and managed_policy.get("type") == "workspaceWrite"
+                and managed_policy.get("writableRoots") == [str(admitted["workspace_path"])]):
+            # Project the admitted policy, never infer write access from paths in the prompt.
+            prompt += ("\nThe current Todo lease and effective Goal scope permit ordinary in-scope edits "
+                       "in this delivery checkout. Use project-relative paths here. The project grant "
+                       "maps to this checkout, including when the registered project is elsewhere. "
+                       "Checkpointed paths supplement the configured scope. For tests that need TMPDIR, "
+                       "use a private temporary directory here and clean it up. Other approval, publication, "
+                       "production and stop conditions remain in force.")
         if steward_advancement and not dispatch_governance:
             selected_todo_id = as_mapping(authority.get("_work_identity")).get("todo_id") or request.get("todo_id")
             if selected_todo_id and managed_lease is None:

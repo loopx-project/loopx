@@ -630,7 +630,7 @@ class ManagedSessionTurn:
         row = self.store.load_session(session_id)
         if not row or row.get("active_turn_id") or self.store.queued_turns(session_id):
             raise ValueError("the original managed conversation must be idle")
-        check_continuation(self, request["actor"], authorized_continuation_reply_routes(row), enrolling=True)
+        check_continuation(self, request["actor"], authorized_continuation_reply_routes(row), session=row, enrolling=True)
         self.admit(self._request(session_id, agent_id, "preview"))
         return {"ok": True, "session_id": session_id, "managed_agent_id": agent_id,
                 "continuation": continuation_status(self.controller, self.store.load_session(session_id))}

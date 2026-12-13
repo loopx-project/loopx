@@ -18,7 +18,12 @@ from ...control_plane.turn_driver.loop_controller import (
 )
 from ...control_plane.work_items.action_selection_contract import action_portfolio_requires_explicit_selection
 from .codex_context import cold_writer_busy
-from .managed_retry import Recover, recovery_probe, retry_candidate
+from .managed_retry import (
+    ADVANCEMENT_PROGRESS_STEP_PREFIX, Recover, automatic_advancement, choice_operation,
+    completed_native_execution as _completed_native_execution,
+    held_choice_ids, recovery_probe, retained_choice_owner,
+    retry_candidate, scheduled_followup,
+)
 from .steward_followup_reconcile import has_no_turn_delivery_effects, has_steward_delivery_output
 from .steward_commands import native_agent_todos, native_command, native_goal_source
 from .steward_monitor_turns import (
@@ -32,8 +37,6 @@ from .steward_monitor_turns import (
 
 if TYPE_CHECKING:
     from .steward_managed_mode import ManagedSessionTurn
-
-ADVANCEMENT_PROGRESS_STEP_PREFIX = ".progress."
 
 
 def launching_goals(
@@ -139,6 +142,7 @@ def _should_run_guard(
     allowed_reply_routes: Sequence[str],
     defer_material_review_preemption: bool = True,
     workspace: Path | None = None,
+    turn_host: str | None = None,
 ) -> dict[str, Any]:
     return native_command(
         controller,
@@ -146,7 +150,7 @@ def _should_run_guard(
             "quota", "should-run", "--goal-id", goal_id, "--agent-id", agent_id,
             "--dry-run", "--context-delivery", "off",
         ],
-        guard_workspace=workspace,
+        guard_workspace=workspace, guard_turn_host=turn_host,
         operator_inbox_urgency_projector=_scoped_inbox_projector(
             controller,
             goal_id,
@@ -334,12 +338,17 @@ def _submit_idle_material_review(
     agent: str,
     session: str,
 ) -> dict[str, Any] | None:
+    from .steward_managed_mode import managed_session_host_for_session
+
+    path = actor.get("workspace_path")
     guard = _should_run_guard(
         service.controller,
         goal_id=actor["goal_id"],
         agent_id=agent,
         allowed_reply_routes=(),
         defer_material_review_preemption=False,
+        workspace=Path(path) if path else None,
+        turn_host=managed_session_host_for_session(service.store.load_session(session) or {}),
     )
     cadence = guard.get("automation_cadence_readback") or {}
     if (cadence.get("eligibility") or {}).get("eligible_now") is False:
@@ -432,23 +441,6 @@ def _is_runnable_advancement_row(
     )
 
 
-def _completed_native_execution(turn: Any) -> Mapping[str, Any] | None:
-    if not isinstance(turn, Mapping) or turn.get("status") != "completed":
-        return None
-    response = turn.get("response")
-    if not isinstance(response, Mapping):
-        return None
-    native = response.get("native_loopx")
-    return native if isinstance(native, Mapping) else None
-
-
-def _automatic_advancement(turn: Mapping[str, Any]) -> bool:
-    """Only older Turns lack the submission source. Keep ambiguous legacy waits closed."""
-    if "_automatic_continuation" in turn:
-        return turn["_automatic_continuation"] is not False
-    return str(turn.get("client_turn_id") or "").startswith("managed.advancement.")
-
-
 def should_wake_managed_continuation(turn: Mapping[str, Any]) -> bool:
     """A fresh settlement can request one earlier admission check, never another budget."""
     result = _completed_native_execution(turn)
@@ -457,7 +449,7 @@ def should_wake_managed_continuation(turn: Mapping[str, Any]) -> bool:
         return False
     client_id = str(turn.get("client_turn_id") or "")
     last_step = f"{ADVANCEMENT_PROGRESS_STEP_PREFIX}{DEFAULT_BOUNDED_PROGRESS_MAX_TURNS - 1}"
-    return not (_automatic_advancement(turn) and client_id.endswith(last_step))
+    return not (automatic_advancement(turn) and client_id.endswith(last_step))
 
 
 def _bound_continuation_decision(
@@ -580,7 +572,7 @@ def _progress_after_wait(
     saved, client = direct.get("loopx_request"), direct.get("client_turn_id")
     if (direct.get("session_id") != sid or direct.get("origin") != "native_loopx"
             or direct.get("loopx_execution") is not True or progress.get("ok") is not True
-            or not isinstance(client, str) or not client.startswith("managed.") or _automatic_advancement(direct)
+            or not isinstance(client, str) or not client.startswith("managed.") or automatic_advancement(direct)
             or not isinstance(saved, Mapping) or saved.get("operation") != "native_turn"
             or saved.get("work_kind") != "native_turn" or saved.get("todo_id") != todo_id
             or saved.get("turn_instance_id") != "managed-session." + client.removeprefix("managed.")
@@ -602,8 +594,40 @@ def _progress_after_wait(
     return progress
 
 
+def _pending_replan(
+    service: ManagedSessionTurn, actor: dict[str, Any], guard: Mapping[str, Any], obligation: str,
+) -> str | None:
+    """No new identity on a poll. Each later wake needs a completed stop on this obligation."""
+    session = actor["session_id"]
+    base = "replan." + hashlib.sha256(obligation.encode()).hexdigest()[:40]
+    recover = recovery_probe(service, actor, obligation=obligation)
+    attempt = 0
+    while True:
+        operation = f"{base}.review.{attempt}" if attempt else base
+        prior = service.store.turn_for_client(session, "managed." + operation)
+        if prior is None:
+            return operation
+        retry, previous = retry_candidate(service.store, actor, operation, prior, recover)
+        if retry:
+            return retry
+        attempt += 1
+        completed = parse_timestamp(previous.get("completed_at"))
+        next_check = scheduled_followup(
+            actor, guard, previous, operation=operation, obligation=obligation, wait_count=attempt,
+        ).get("recheck_after_seconds")
+        if not completed or not next_check:
+            record_check(service.controller, session, "blocked", action=EffectiveAction.AUTONOMOUS_REPLAN_REQUIRED.value)
+            return None
+        due = int((completed.timestamp() + next_check) * 1000)
+        if due > time.time_ns() // 1_000_000:
+            record_check(service.controller, session, "scheduled", action=EffectiveAction.AUTONOMOUS_REPLAN_REQUIRED.value,
+                         next_eligible_at_ms=due)
+            return None
+
+
 def _next_advancement(
     store: Any, actor: dict[str, Any], *, base: str, todo_ids: set[str],
+    on_retained: Callable[[str, Mapping[str, Any], bool], None] | None = None,
     decision_for: Callable[[str, str], Mapping[str, Any] | None],
     on_wait: Callable[[bool], None] | None = None,
     recover: Recover | None = None,
@@ -633,6 +657,8 @@ def _next_advancement(
         if latest is None:
             return None
         attempts.append((cache.get(operation) or latest, latest))
+        if on_retained and step + 1 == max_turns:
+            on_retained(operation, latest, True)
     else:
         return None
     # Neutral operations can alternate tasks. Qualify actual receipts separately
@@ -674,9 +700,15 @@ def _next_advancement(
             # A retained wait is distinct from an empty queue. Only surface a
             # matching receipt. This observation never decides whether to run.
             last = executions[-1]
+            if (on_retained and last.get("status") == "stopped"
+                    and last is _completed_native_execution(attempts[-1][1])):
+                index = len(attempts) - 1
+                previous = f"{base}{ADVANCEMENT_PROGRESS_STEP_PREFIX}{index}" if index else base
+                on_retained(previous, attempts[-1][1], False)
             latest_receipt, effects = last.get("receipt"), last.get("effects")
             origin = latest_receipt.get("lineage") if isinstance(latest_receipt, Mapping) else None
-            if (on_wait and last.get("status") == "stopped" and last.get("result_kind") == "wait"
+            if (on_wait and last.get("status") == "stopped"
+                    and last.get("result_kind") in ("wait", "user_action_required")
                     and isinstance(effects, Mapping) and effects.get("state_written") is False
                     and isinstance(origin, Mapping) and origin.get("goal_id") == actor.get("goal_id")
                     and origin.get("agent_id") == actor.get("agent_id")):
@@ -723,34 +755,77 @@ def continuation_status(controller: Any, row: Mapping[str, Any]) -> dict[str, An
     return {**result, "independent_worktree": bool(row.get("managed_worktree"))}
 
 
+def _alternative_workspace_repair(
+    service: Any, actor: Mapping[str, Any], session: Mapping[str, Any], guard: dict[str, Any],
+    routes: Sequence[str],
+) -> Mapping[str, Any] | None:
+    """The recommended read and an eligible repository edit can need different checkouts."""
+    from ...control_plane.agents.workspace_guard import peer_candidate_requires_worktree
+
+    peers = (guard.get("agent_identity") or {}).get("registered_agents")
+    selected = guard.get("selected_todo") or {}
+    if (session.get("managed_worktree") or not isinstance(peers, list) or len(peers) < 2
+            or selected.get("task_class") != "advancement_task" or selected.get("claimed_by") != actor["agent_id"]):
+        return None
+    rows = native_agent_todos(service.controller, actor)
+    excluded, index = _excluded_summary_todo_ids(guard), _todo_index(rows)
+    for candidate in rows:
+        if (candidate.get("todo_id") == selected.get("todo_id") or not peer_candidate_requires_worktree(candidate)
+                or not _is_runnable_advancement_row(candidate, agent=actor["agent_id"], excluded_ids=excluded,
+                                                    todos_by_id=index)):
+            continue
+        tid = str(candidate["todo_id"])
+        preview = _bound_continuation_decision(
+            service.controller, actor=actor, session=session, todo_id=tid,
+            turn_instance_id="managed-session." + advancement_turn_id(candidate), allowed_reply_routes=routes,
+        ) or {}
+        eligibility = (preview.get("automation_cadence_readback") or {}).get("eligibility") or {}
+        if (preview.get("effective_action") == EffectiveAction.AGENT_WORKSPACE_REPAIR.value
+                and preview.get("should_run") is True and preview.get("workspace_repair_allowed") is True
+                and (preview.get("selected_todo") or {}).get("todo_id") == tid
+                and (preview.get("workspace_guard") or {}).get("current_workspace") == "canonical_checkout"
+                and eligibility.get("eligible_now") is not False):
+            return preview
+    return None
+
+
 def check_continuation(service: Any, actor: dict[str, Any], routes: Sequence[str], *,
-                       enrolling: bool = False) -> tuple[dict[str, Any], dict[str, Any]]:
+                       session: Mapping[str, Any] | None = None, enrolling: bool = False) -> tuple[dict[str, Any], dict[str, Any]]:
     """Use the same admitted directory in the idle preview, binding and execution."""
+    from .steward_managed_mode import managed_session_host_for_session
+
     controller, sid = service.controller, actor["session_id"]
+    turn_host = managed_session_host_for_session(session or {})
     for attempt in range(2):
         path = actor.get("workspace_path")
         guard = _should_run_guard(
             controller, goal_id=actor["goal_id"], agent_id=actor["agent_id"], allowed_reply_routes=routes,
-            workspace=Path(path) if path else None,
+            workspace=Path(path) if path else None, turn_host=turn_host,
         )
         action = guard.get("effective_action")
         eligibility = (guard.get("automation_cadence_readback") or {}).get("eligibility") or {}
         if eligibility.get("eligible_now") is False:
             record_check(controller, sid, "scheduled", next_eligible_at_ms=eligibility.get("next_eligible_at_ms"))
-        elif guard.get("should_run") is True and action == EffectiveAction.AGENT_WORKSPACE_REPAIR.value:
+            return actor, guard
+        repair = None
+        if guard.get("should_run") is True:
+            if action == EffectiveAction.AGENT_WORKSPACE_REPAIR.value:
+                repair = guard
+            elif action == EffectiveAction.NORMAL_RUN.value and not attempt:
+                repair = _alternative_workspace_repair(service, actor, session or {}, guard, routes)
+        if repair:
             from .managed_worktree import prepare_worktree
 
             record_check(controller, sid, "workspace_required")
-            if attempt or guard.get("workspace_repair_allowed") is not True:
+            if attempt or repair.get("workspace_repair_allowed") is not True:
                 raise ValueError("the registered project still requires an independent worktree")
-            actor = prepare_worktree(service, actor, guard, enrolling=enrolling)
+            actor = prepare_worktree(service, actor, dict(repair), enrolling=enrolling)
             continue
-        else:
-            known = action if isinstance(action, str) and action in EffectiveAction._value2member_map_ else None
-            supported = action in (EffectiveAction.NORMAL_RUN.value, EffectiveAction.AUTONOMOUS_REPLAN_REQUIRED.value,
-                                   EffectiveAction.LARK_INBOX_REPLY_DUE.value)
-            record_check(controller, sid, "eligible" if guard.get("should_run") is True and supported
-                         else "blocked" if guard.get("should_run") is True else "waiting", action=known)
+        known = action if isinstance(action, str) and action in EffectiveAction._value2member_map_ else None
+        supported = action in (EffectiveAction.NORMAL_RUN.value, EffectiveAction.AUTONOMOUS_REPLAN_REQUIRED.value,
+                               EffectiveAction.LARK_INBOX_REPLY_DUE.value)
+        record_check(controller, sid, "eligible" if guard.get("should_run") is True and supported
+                     else "blocked" if guard.get("should_run") is True else "waiting", action=known)
         return actor, guard
     raise ValueError("workspace admission did not converge")
 
@@ -763,58 +838,46 @@ def advance_idle_session(service: ManagedSessionTurn, actor: dict[str, Any]) -> 
     agent = actor["agent_id"]
     session = actor["session_id"]
     session_row = service.store.load_session(session) or {}
-    reply_routes = authorized_continuation_reply_routes(session_row if isinstance(session_row, dict) else None)
-    effective_reply_routes = reply_routes
-    actor, guard = check_continuation(service, actor, effective_reply_routes)
-    cadence = guard.get("automation_cadence_readback") or {}
-    if (cadence.get("eligibility") or {}).get("eligible_now") is False:
-        return None
-    action = guard.get("effective_action")
-    if (guard.get("should_run") is True or action in _IDLE_MATERIAL_REVIEW_ACTIONS) and cold_writer_busy(
-        service.controller, session_row,
-    ):
-        record_check(service.controller, session, "waiting", reason="session_busy")
-        return None
-    if guard.get("should_run") is not True:
-        if action in _IDLE_MATERIAL_REVIEW_ACTIONS:
-            return _submit_idle_material_review(service, actor, agent=agent, session=session)
-        return None
-    if action == "lark_inbox_reply_due":
-        if reply_routes:
-            from ...extensions.lark.managed_inbox_steering import deliver_idle_mention
-
-            for reply_route in reply_routes:
-                delivered = deliver_idle_mention(service, actor, reply_route)
-                if delivered is not None:
-                    return delivered
-        # All pending enrolled-route mentions were already delivered once (via live
-        # steering or idle enqueue). Re-evaluate without reply preemption so Goal
-        # advancement is never deadlocked while the native Turn inbox hook still
-        # surfaces any remaining unacknowledged inbox items.
-        effective_reply_routes = ()
-        actor, guard = check_continuation(service, actor, effective_reply_routes)
+    enrolled = authorized_continuation_reply_routes(session_row if isinstance(session_row, dict) else None)
+    for effective_reply_routes in (enrolled, ()):
+        previous_actor = actor
+        actor, guard = check_continuation(service, actor, effective_reply_routes, session=session_row)
+        if actor != previous_actor:
+            session_row = service.store.load_session(session) or {}
         cadence = guard.get("automation_cadence_readback") or {}
         if (cadence.get("eligibility") or {}).get("eligible_now") is False:
             return None
         action = guard.get("effective_action")
-    if guard.get("should_run") is not True:
-        if action in _IDLE_MATERIAL_REVIEW_ACTIONS:
-            return _submit_idle_material_review(service, actor, agent=agent, session=session)
-        return None
+        if (guard.get("should_run") is True or action in _IDLE_MATERIAL_REVIEW_ACTIONS) and cold_writer_busy(
+            service.controller, session_row,
+        ):
+            record_check(service.controller, session, "waiting", reason="session_busy")
+            return None
+        if guard.get("should_run") is not True:
+            if action in _IDLE_MATERIAL_REVIEW_ACTIONS:
+                return _submit_idle_material_review(service, actor, agent=agent, session=session)
+            return None
+        if action != "lark_inbox_reply_due" or not effective_reply_routes:
+            break
+        from ...extensions.lark.managed_inbox_steering import deliver_idle_mention
+
+        for reply_route in effective_reply_routes:
+            delivered = deliver_idle_mention(service, actor, reply_route)
+            if delivered is not None:
+                return delivered
+        # Already delivered via steering or enqueue. Recheck once with reply
+        # preemption cleared, keeping the same execution context for binding.
     operation: str | None
     if action == "autonomous_replan_required":
         obligation = (guard.get("replan_action_packet") or {}).get("obligation_id")
         if not isinstance(obligation, str) or not obligation:
             return None
-        operation = "replan." + hashlib.sha256(obligation.encode()).hexdigest()[:40]
-        prior = service.store.turn_for_client(session, "managed." + operation)
-        if prior is not None:
-            retry, _ = retry_candidate(service.store, actor, operation, prior,
-                recovery_probe(service, actor, obligation=obligation))
-            if not retry:
-                return _submit_idle_material_review(service, actor, agent=agent, session=session)
-            operation = retry
-        turn, created = service.submit(session, agent_id=agent, operation_id=operation, _automatic=True)
+        operation = _pending_replan(service, actor, guard, obligation)
+        if not operation:
+            return _submit_idle_material_review(service, actor, agent=agent, session=session)
+        observed = session_row.get("last_activity_at")
+        turn, created = service.submit(session, agent_id=agent, operation_id=operation, _automatic=True,
+                                       _observed_activity_at=observed if isinstance(observed, str) else None)
         return turn if created else None
     if action != "normal_run":
         return None
@@ -892,45 +955,67 @@ def advance_idle_session(service: ManagedSessionTurn, actor: dict[str, Any]) -> 
 
     activity = session_row.get("last_activity_at")
     observed = activity if isinstance(activity, str) else None
+    choices: dict[str, str] | None = None
+    bound: str | None = None
+    # A previous choice stays stopped for this revision even when the
+    # remaining portfolio no longer requires an explicit selection.
+    held = held_choice_ids(
+        service.store, session_row, actor, guard,
+        {str(row["todo_id"]): advancement_turn_id(row) for row in rows},
+    )
+    if held:
+        retained_wait(False)
+        rows = [row for row in rows if row["todo_id"] not in held]
     if len(rows) > 1 and action_portfolio_requires_explicit_selection(guard):
         # Existing retained attempts stay retained. With a single remaining
         # candidate preserve the original bound continuation and retry identity.
         rows = [row for row in rows if operation_for(row, allow_retry=False) is not None]
-        if len(rows) > 1:
+        while len(rows) > 1:
             revisions = {str(row["todo_id"]): advancement_turn_id(row) for row in rows}
-            base = "advancement.choice." + hashlib.sha256("|".join(sorted(revisions.values())).encode()).hexdigest()[:40]
+            base = choice_operation(revisions)
+            followup: dict[str, Any] = {}
+
+            def retain(operation_id: str, turn: Mapping[str, Any], exhausted: bool) -> None:
+                owner = retained_choice_owner(service.store, session_row, actor, turn)
+                followup.update(scheduled_followup(
+                    owner, guard, turn, operation=operation_id, choices=revisions, exhausted=exhausted,
+                ))
+
             operation = _next_advancement(
                 service.store, actor, base=base, todo_ids=set(revisions),
                 decision_for=decision_for, on_wait=retained_wait,
                 recover=recovery_probe(service, actor, choices=revisions),
+                on_retained=retain,
             )
             if operation is None:
-                return None
-            turn, created = service.submit(
-                session, agent_id=agent, operation_id=operation, _automatic=True,
-                _advancement_choices=revisions, _observed_activity_at=observed,
-            )
-            return turn if created else None
-    rows.sort(
-        key=lambda row: (
+                retained = followup.get("exclude_todo_id")
+                if retained not in revisions:
+                    return None
+                # Do not reset the exhausted Todo's budget. Only independent
+                # siblings enter the next agent-owned selection.
+                rows = [row for row in rows if row["todo_id"] != retained]
+                continue
+            choices = revisions
+            break
+    if choices is None:
+        rows.sort(key=lambda row: (
             row["todo_id"] != selected_todo_id,
             _PRIORITY_ORDER.get(str(row.get("priority") or ""), 99),
             str(row.get("created_at") or ""),
             str(row["todo_id"]),
-        )
+        ))
+        for todo in rows:
+            operation = operation_for(todo, allow_retry=True)
+            if operation is not None:
+                bound = str(todo["todo_id"])
+                rows = [todo]
+                break
+        else:
+            return _submit_idle_material_review(service, actor, agent=agent, session=session)
+
+    binding: dict[str, Any] = {"_advancement_choices": choices} if choices else {"todo_id": bound}
+    accepted, created = service.submit(
+        session, agent_id=agent, operation_id=operation, _automatic=True,
+        _observed_activity_at=observed, **binding,
     )
-    for todo in rows:
-        operation = operation_for(todo, allow_retry=True)
-        if operation is None:
-            continue
-        accepted, created = service.submit(
-            session,
-            agent_id=agent,
-            operation_id=operation,
-            todo_id=str(todo["todo_id"]),
-            _automatic=True,
-            _observed_activity_at=observed,
-        )
-        if created:
-            return accepted
-    return _submit_idle_material_review(service, actor, agent=agent, session=session)
+    return accepted if created else None
