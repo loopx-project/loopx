@@ -339,7 +339,7 @@ export class LoopxService implements LoopxHooks {
     await activity;
   }
 
-  private activityRead?: Promise<void>;
+  private activityRead?: { duringScan: boolean; done: Promise<void> };
   private activityTimer?: NodeJS.Timeout;
   private activityViewers = 0;
 
@@ -365,7 +365,16 @@ export class LoopxService implements LoopxHooks {
   }
 
   private refreshActivity(manager: ThreadManager, duringScan: boolean) {
-    return this.activityRead ??= this.readManagedActivity(manager, duringScan).finally(() => { this.activityRead = undefined; });
+    const active = this.activityRead;
+    if (active && (!duringScan || active.duringScan)) return active.done;
+    // A timer cannot widen its selector. Queue one scan behind it so a 400
+    // can use the registered directory without racing older timestamps.
+    const read = () => this.readManagedActivity(manager, duringScan);
+    const done = (active ? active.done.then(read, read) : read()).finally(() => {
+      if (this.activityRead?.done === done) this.activityRead = undefined;
+    });
+    this.activityRead = { duringScan, done };
+    return done;
   }
 
   private async readManagedActivity(manager: ThreadManager, duringScan: boolean) {

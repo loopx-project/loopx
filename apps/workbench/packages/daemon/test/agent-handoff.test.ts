@@ -66,7 +66,7 @@ async function setup(t: TestContext, host: 'agy' | 'pi' = 'agy') {
   writeFileSync(registry, JSON.stringify({ goals: [{ id: 'book', repo: dir, attachment: row }] }));
   const registryGoal = () => JSON.parse(readFileSync(registry, 'utf8')).goals[0];
   const patchGoal = (patch: object) => writeFileSync(registry, JSON.stringify({ goals: [{ ...registryGoal(), ...patch }] }));
-  const facts = { selectorStatus: 0, state: pi ? 'unknown' : 'idle', reason: pi ? 'unsupported_host' : '', repause: false, clash: false, peerState: '', peerAfter: '', peerDrift: false, incomplete: false, read: true, late: false, changedModel: false,
+  const facts = { selectorWait: undefined as Promise<void> | undefined, selectorStatus: 0, state: pi ? 'unknown' : 'idle', reason: pi ? 'unsupported_host' : '', repause: false, clash: false, peerState: '', peerAfter: '', peerDrift: false, incomplete: false, read: true, late: false, changedModel: false,
     enableFailure: 0, noReadback: false, afterReleaseRead: undefined as (() => void) | undefined, reread: false, subscription: '', denySlot: false, driftSlot: false, native: true, preflight: 'eligible', prepares: 0, failReadback: false, lostAck: false, enables: 0, opens: 0, turns: 0, instance: 'edition', actor: 'writer' };
   const target = { last_activity_at: new Date(Date.now() - 5_000).toISOString(), goal_id: 'book', managed_agent_id: 'writer', channel_id: 'agent.writer', session_id: receiver,
     goal_instance_id: 'edition', session_mode: 'managed_runtime', agent_id: 'codex', executor_endpoint_id: 'codex',
@@ -102,6 +102,7 @@ async function setup(t: TestContext, host: 'agy' | 'pi' = 'agy') {
         if (!body) {
           const selected = searchParams.get('session_id');
           activityReads.push(selected);
+          if (selected) await facts.selectorWait;
           if (selected && facts.selectorStatus) return res.writeHead(facts.selectorStatus).end();
         }
         if (!body) return ok({ schema_version: 'loopx_chat_session_list_v1', goal_id: 'book', managed_agent_id: 'writer',
@@ -283,6 +284,30 @@ test('live sidebars share pinned activity reads and the last disconnect stops th
   assert.equal(observed(), before);
   assert.equal(activityReads.length, 2);
   assert.equal(store.listEventsOfType(thread.id, 'turn.started').length, 0);
+});
+
+test('a discovery scan joining a sidebar tick retains its own older Core fallback', async t => {
+  const { call, selection, facts, service, activityReads, manager, target, thread } = await setup(t);
+  assert.equal((await call(await selection())).handoff.phase, 'completed');
+  for (const status of [400, 403]) {
+    activityReads.length = 0;
+    facts.selectorStatus = status;
+    let release!: () => void;
+    facts.selectorWait = new Promise<void>(resolve => { release = resolve; });
+    const stop = service.watchManagedActivity();
+    try {
+      for (let i = 0; i < 100 && !activityReads.length; i++) await delay(10);
+      assert.deepEqual(activityReads, [receiver]);
+      target.last_activity_at = new Date(Date.now() - 1000).toISOString();
+      const scan = service.syncSessions([]);
+      release();
+      await scan;
+      assert.equal(activityReads.filter(row => row === null).length, status === 400 ? 1 : 0);
+      if (status === 400) {
+        assert.equal(manager.listThreads().find(row => row.id === thread.id)?.updatedAt, target.last_activity_at);
+      }
+    } finally { release(); stop(); }
+  }
 });
 
 test('the sidebar stream never turns a rejected selector into a directory scan', async t => {
