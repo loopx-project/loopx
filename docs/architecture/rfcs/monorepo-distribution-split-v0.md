@@ -816,6 +816,20 @@ and Turn overhead separately; observer failure does not rewrite committed
 results, while required evidence/delivery receipts remain governed by their
 owner. Capacity/backpressure and recovery retain existing work/host contracts.
 
+### R1 native runtime exit
+
+On a standalone install from `01051e4013`, killing Codex during tool execution
+left a saved Session but no recovery instruction in the failed Turn journal.
+Retrying the same key conflicted with the existing binding. The candidate wheel
+maps OAR `runtime_exited` to the existing `resume_session` path. Recovery
+requires a saved native identity and still checks binding and retry policy.
+In the SQLite hard-lease case, SIGKILL stopped the dedicated Codex process
+before artifact creation. The same Session resumed, independent validation
+passed and the Todo read back done. Two attempts spent one LoopX slot and
+replay had no effects. LoopX remained alive to record the failure. Machine
+crashes, deduplication of prior external effects and provider billing are outside
+this evidence.
+
 ## 11. Normative delivery plan
 
 | Milestone | Deliverable | Entry gate | Exit evidence | Rollback |
