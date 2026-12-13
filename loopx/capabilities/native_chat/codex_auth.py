@@ -6,6 +6,7 @@ seeded into the project store, tool environment or model context.
 """
 from __future__ import annotations
 
+import inspect
 import json
 import os
 import queue
@@ -329,8 +330,13 @@ def conversation_account_epoch(runtime_root: Path, home: Path, *, managed: bool 
         return None
     try:
         owner = NativeAccounts(runtime_root)
-        return owner.conversation_epoch(codex_home=home,
-            **(consumer if callable(getattr(owner, 'model_transport', None)) else {}))
+        epoch = owner.conversation_epoch
+        # Optional providers can predate both consumer routing and strict verification.
+        params = inspect.signature(epoch).parameters
+        options = {key: value for key, value in consumer.items() if key in params}
+        if managed and "require_verified" in params:
+            options["require_verified"] = True
+        return epoch(codex_home=home, **options)
     except Exception as exc:
         if managed:
             raise _unverified_login() from None

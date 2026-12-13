@@ -249,7 +249,8 @@ class NativeAccounts:
                                   account_ref: str | None = None) -> ConversationSubscription:
         return ConversationSubscription(self, codex_home, slot, account_ref)
 
-    def conversation_epoch(self, *, codex_home: Path, consumer: str = "worker", model: str | None = None) -> tuple[str, str] | None:
+    def conversation_epoch(self, *, codex_home: Path, consumer: str = "worker",
+                           model: str | None = None, require_verified: bool = False) -> tuple[str, str] | None:
         """An existing Chat process observes the native owner's login revision.
 
         The caller may reopen its idle adapter, never restart the account owner
@@ -265,11 +266,15 @@ class NativeAccounts:
         if state["policy"].get("enabled") is not True or not adapter:
             return None
         native = self.transport(adapter, "status")
-        if (native.get("current_login_matches") is not True or native.get("recovery_required")
-                or state.get("action") == "handoff_interrupted"):
-            return None
         revision, slot = native.get("selection_revision"), native.get("active_slot")
-        return (revision, slot) if isinstance(revision, str) and revision and isinstance(slot, str) and slot else None
+        if (native.get("current_login_matches") is True and native.get("recovery_required") is False
+                and state.get("action") != "handoff_interrupted" and not (require_verified and state.get("intent"))
+                and isinstance(revision, str) and revision.strip() and isinstance(slot, str) and slot.strip()):
+            return revision, slot
+        # Only an enabled owner for this profile can veto managed dispatch.
+        if require_verified:
+            raise HostError("native_unavailable")
+        return None
 
     def steward_route(self, *, codex_home: Path, primary: str, pool: list[str], current: str,
                       primary_capacity: dict | None, fallback_capacity: dict | None = None,

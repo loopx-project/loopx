@@ -218,21 +218,34 @@ def test_managed_turn_reopens_on_owner_change_without_replaying(steward, tmp_pat
 
     def status(_adapter, operation):
         assert operation == "status"
-        if slot is None:
+        if sample == "timeout":
             raise TimeoutError()
-        return dict(current_login_matches=True, recovery_required=False, selection_revision=slot, active_slot=slot)
+        return dict(current_login_matches=sample != "mismatch",
+                    recovery_required=None if sample == "unknown" else sample == "recovery",
+                    selection_revision="" if sample == "missing-revision" else slot,
+                    active_slot=None if sample == "missing-slot" else slot)
 
     owner.transport = status
     sid = session["session_id"]
-    for operation, slot, expected in (
+    for sample, slot, expected in (
         ("first", "first", ["thread/resume", "turn/start"]),
         ("warm", "first", ["turn/start"]),
-        ("unverified", None, []),
+        ("timeout", "first", []),
+        ("mismatch", "first", []),
+        ("recovery", "first", []),
+        ("unknown", "first", []),
+        ("missing-revision", "first", []),
+        ("missing-slot", "first", []),
+        ("pending", "first", []),
+        ("interrupted", "first", []),
         ("recovered", "second", ["thread/resume", "turn/start"]),
     ):
+        state["action"] = "handoff_interrupted" if sample == "interrupted" else "ready"
+        state["intent"] = {"target": "second"} if sample == "pending" else None
+        native.atomic(owner.path, state)
         offset = capture.stat().st_size
-        args = dict(agent_id=actor["agent_id"], operation_id=operation, todo_id=todo)
-        if slot is None:
+        args = dict(agent_id=actor["agent_id"], operation_id=sample, todo_id=todo)
+        if not expected:
             with pytest.raises(CodexChatAgentError) as failure:
                 service.submit(sid, **args)
             assert failure.value.error_code == "model_auth_unavailable"
