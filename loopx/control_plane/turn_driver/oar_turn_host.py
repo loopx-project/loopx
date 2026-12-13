@@ -391,6 +391,7 @@ def _fail_unconfirmed_oar_compaction(
     session_file: Any,
     lineage: Mapping[str, str] | None = None,
     session_scope: str = "todo",
+    raise_error: bool = True,
 ) -> None:
     if rotation_session_id:
         _mark_oar_compaction_unconfirmed(runtime_root, resolved_runtime, rotation_session_id)
@@ -406,11 +407,12 @@ def _fail_unconfirmed_oar_compaction(
                     target.unlink(missing_ok=True)
         except (OSError, ValueError):
             pass
-    raise BuiltInHostError(
-        "OAR compaction observed but context epoch could not be persisted or invalidated",
-        failure_kind="unknown",
-        native_session_id=None,
-    )
+    if raise_error:
+        raise BuiltInHostError(
+            "OAR compaction observed but context epoch could not be persisted or invalidated",
+            failure_kind="unknown",
+            native_session_id=None,
+        )
 
 
 def run_oar_turn_host(
@@ -593,19 +595,26 @@ def run_oar_turn_host(
                 session_scope=session_scope,
                 identity=authority.get("_work_identity") if isinstance(authority.get("_work_identity"), Mapping) else None,
             )
+            if not epoch_invalidated:
+                _fail_unconfirmed_oar_compaction(
+                    runtime_root=runtime_root,
+                    resolved_runtime=resolved_runtime,
+                    rotation_session_id=rotation_session_id,
+                    session_file=session_file,
+                    lineage=lineage,
+                    session_scope=session_scope,
+                    raise_error=False,
+                )
         try:
             deadline.close(client, session_key)
         except Exception:
             pass
 
     if not epoch_invalidated:
-        _fail_unconfirmed_oar_compaction(
-            runtime_root=runtime_root,
-            resolved_runtime=resolved_runtime,
-            rotation_session_id=rotation_session_id,
-            session_file=session_file,
-            lineage=lineage,
-            session_scope=session_scope,
+        raise BuiltInHostError(
+            "OAR compaction observed but context epoch could not be persisted or invalidated",
+            failure_kind="unknown",
+            native_session_id=None,
         )
 
     if goal_admission is not None:

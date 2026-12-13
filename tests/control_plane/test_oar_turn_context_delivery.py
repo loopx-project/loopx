@@ -51,6 +51,8 @@ class _OfflineOarClient:
         self.candidate = candidate
         self.sent_prompts: list[str] = []
         self.emit_compaction_on_turns: set[int] = set()
+        self.timeout_after_compaction_turns: set[int] = set()
+        self.closed_session_keys: list[str] = []
 
     def open_session(self, params: dict[str, Any], **_kwargs: Any) -> dict[str, Any]:
         return {
@@ -70,6 +72,10 @@ class _OfflineOarClient:
         self.sent_prompts.append(prompt_text)
         if on_event is not None and turn_index in self.emit_compaction_on_turns:
             on_event({"kind": "context_compaction", "turn_id": params.get("turn_id")})
+        if turn_index in self.timeout_after_compaction_turns:
+            from loopx.hosts.oar_client import OarHostError
+
+            raise OarHostError("executor_timeout", "simulated stream timeout after compaction", failure_kind="executor_timeout")
         return {
             "kind": "ended",
             "outcome": {"kind": "completed"},
@@ -77,8 +83,8 @@ class _OfflineOarClient:
             "text": json.dumps(self.candidate),
         }
 
-    def close_session(self, *_args: Any, **_kwargs: Any) -> None:
-        pass
+    def close_session(self, session_key: str = "", *_args: Any, **_kwargs: Any) -> None:
+        self.closed_session_keys.append(str(session_key))
 
 
 def _build_sanitized_request(
@@ -722,3 +728,129 @@ def test_oar_unconfirmed_compaction_revokes_native_session_binding_when_context_
     )
     assert '"mode":"delta"' not in fresh_client.sent_prompts[0]
     assert len(fresh_client.sent_prompts[0].encode("utf-8")) == len(generic_prompt_4.encode("utf-8"))
+
+
+def test_oar_compaction_followed_by_timeout_under_readonly_context_store_revokes_binding_in_subprocess(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Compaction event followed by executor_timeout under a read-only context-delivery store
+    must preserve the timeout error, close the session, and revoke the persisted binding so a
+    fresh Python process cannot resume and send a stale delta."""
+    if os.name != "posix" or not hasattr(os, "getuid"):
+        pytest.skip("private capture context-read requires POSIX")
+    import subprocess
+    import sys
+    from loopx.control_plane.turn_driver.codex_sessions import _session_path
+    from loopx.control_plane.turn_driver.host_failure import BuiltInHostError
+    from loopx.control_plane.turn_driver.oar_turn_host import (
+        oar_turn_session_file,
+        run_oar_turn_host,
+    )
+    from loopx.control_plane.quota.turn_envelope import turn_host_lineage
+
+    isolate_sqlite_runtime(tmp_path, monkeypatch)
+    fixture = _fixture_module()
+    project, runtime, _workspace, registry = fixture._write_fixture(tmp_path, turn_count=6)
+    state = project / ".codex/goals" / fixture.GOAL_ID / "ACTIVE_GOAL_STATE.md"
+    summary = parse_active_state_todos(state.read_text(encoding="utf-8"), state_path=state, item_limit=None)
+    initialize_canonical_authority(
+        runtime,
+        fixture.GOAL_ID,
+        build_todo_runtime_shadow_projection(
+            goal_id=fixture.GOAL_ID,
+            handoff_mode="soft_claim",
+            todos=summary["agent_todos"]["items"],
+        ),
+        state_path=state,
+        provider="sqlite",
+    )
+    candidate = {
+        "result_kind": "validated_progress",
+        "classification": "offline_oar_timeout_after_compaction",
+        "summary": "OAR timeout after compaction under read-only context-delivery.",
+        "recommended_action": "Continue next work item.",
+        "next_action": "Proceed to next bounded step.",
+        "delivery_batch_scale": "single_surface",
+        "delivery_outcome": "outcome_progress",
+        "path_delta_mode": "unchanged",
+        "vision_unchanged_reason": "Read-only timeout compaction verification.",
+        "work_evidence": ["verified"],
+        "validation_evidence": ["checked"],
+    }
+    monkeypatch.setattr(
+        "loopx.control_plane.turn_driver.native_context_profile.private_capture_supported",
+        lambda: True,
+    )
+    session_id = "oar-ro-timeout-session"
+    client = _OfflineOarClient(native_session_id=session_id, candidate=candidate)
+
+    req1 = _build_sanitized_request(tmp_path, fixture, project, runtime, registry, tid="oar-rot-t1", action="start_new")
+    run_oar_turn_host(
+        req1, runtime_id="codex", runtime_root=runtime, project=project, permission_mode="read_only", oar_client=client
+    )
+    lineage = turn_host_lineage(req1)
+    binding_path = _session_path(runtime, lineage, "todo", session_file=oar_turn_session_file("codex"))
+    assert binding_path.is_file()
+
+    # Turn 2 emits context_compaction then times out while context-delivery rejects writes/unlinks.
+    client.emit_compaction_on_turns.add(2)
+    client.timeout_after_compaction_turns.add(2)
+    context_root = (runtime / "context-delivery").resolve()
+    orig_write_text = Path.write_text
+    orig_unlink = Path.unlink
+
+    def _ro_write(self: Path, data: str, *args: Any, **kwargs: Any) -> int:
+        if context_root in self.resolve(strict=False).parents or self.resolve(strict=False) == context_root:
+            raise PermissionError("simulated read-only context-delivery store")
+        return orig_write_text(self, data, *args, **kwargs)
+
+    def _ro_unlink(self: Path, *args: Any, **kwargs: Any) -> None:
+        if context_root in self.resolve(strict=False).parents:
+            raise PermissionError("simulated read-only context-delivery store")
+        return orig_unlink(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "write_text", _ro_write)
+    monkeypatch.setattr(Path, "unlink", _ro_unlink)
+    req2 = _build_sanitized_request(tmp_path, fixture, project, runtime, registry, tid="oar-rot-t2", action="resume")
+    with pytest.raises(BuiltInHostError) as timeout_err:
+        run_oar_turn_host(
+            req2, runtime_id="codex", runtime_root=runtime, project=project, permission_mode="read_only", oar_client=client
+        )
+    assert timeout_err.value.failure_kind == "executor_timeout"
+    assert len(client.closed_session_keys) == 2
+    assert not binding_path.exists()
+
+    # Restore store writability and verify a fresh Python subprocess rejects resume with session_missing.
+    monkeypatch.setattr(Path, "write_text", orig_write_text)
+    monkeypatch.setattr(Path, "unlink", orig_unlink)
+    req3 = _build_sanitized_request(tmp_path, fixture, project, runtime, registry, tid="oar-rot-t3", action="resume")
+    req3_file = tmp_path / "req3.json"
+    req3_file.write_text(json.dumps(req3), encoding="utf-8")
+    probe_code = (
+        "import json\n"
+        "from pathlib import Path\n"
+        "from loopx.control_plane.turn_driver.host_failure import BuiltInHostError\n"
+        "from loopx.control_plane.turn_driver.oar_turn_host import run_oar_turn_host\n"
+        "class _GuardClient:\n"
+        "    def open_session(self, *_a, **_k): raise AssertionError('should not open')\n"
+        "    def prompt_stream(self, *_a, **_k): raise AssertionError('should not prompt')\n"
+        "    def close_session(self, *_a, **_k): pass\n"
+        f"req = json.loads(Path({str(req3_file)!r}).read_text(encoding='utf-8'))\n"
+        "try:\n"
+        f"    run_oar_turn_host(req, runtime_id='codex', runtime_root=Path({str(runtime)!r}), "
+        f"project=Path({str(project)!r}), permission_mode='read_only', oar_client=_GuardClient())\n"
+        "except BuiltInHostError as exc:\n"
+        "    print(exc.failure_kind)\n"
+        "else:\n"
+        "    raise SystemExit(2)\n"
+    )
+    repo_root = Path(__file__).resolve().parents[2]
+    proc = subprocess.run(
+        [sys.executable, "-c", probe_code],
+        cwd=str(repo_root),
+        env={**os.environ, "PYTHONPATH": str(repo_root)},
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert proc.stdout.strip() == "session_missing"
