@@ -48,6 +48,9 @@ const GOAL_VISION_DURABLE_FIELDS = [
   "acceptance_summary",
   "advancement_policy",
 ] as const;
+export const AUTONOMOUS_VISION_CHANGE_RULE =
+  `Autonomous review: changing or dropping any of ${GOAL_VISION_DURABLE_FIELDS.join(", ")} ` +
+  "requires outcome=replan, even when the Goal objective stays unchanged. Retaining these fields permits continue/no_change.";
 const GOAL_PATH_DELTA_OUTCOMES = [
   "ask_human",
   "continue",
@@ -136,7 +139,7 @@ export function visionAuthoringContract(autonomousReplan = false): JsonObject {
     rule: "Material closeout: acceptance_summary + evidence-linked path_delta. " +
       "Progress wait: set resume_when and path_delta.reentry_condition; blocked gap allows wait. " +
       (autonomousReplan
-        ? `Autonomous review: changing ${GOAL_VISION_DURABLE_FIELDS.join(", ")} requires outcome=replan, even when the Goal objective stays unchanged. Retaining these fields permits continue/no_change. `
+        ? AUTONOMOUS_VISION_CHANGE_RULE + " "
         : "Changed mainline: outcome=replan. ") +
       "vision_closed closes a stage, not Goal; no_followup: no scoped work.",
     // Autonomous planning/Stride and settlement-only recovery carry their own

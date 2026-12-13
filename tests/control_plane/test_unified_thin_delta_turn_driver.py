@@ -415,6 +415,11 @@ def test_shared_execution_prompt_rules_single_owner_across_turn_driver_and_heart
     )
     assert canonical_rules.AUTONOMOUS_REPLAN_SUCCESSOR_RULE in structured
     assert canonical_rules.PROGRESS_OBSERVATION_RULE in structured
+    for instructions in (" ".join(codex_cli._CODEX_MATERIAL_RESULT_INSTRUCTIONS), structured):
+        assert "success_bar" not in instructions and "non_goals" not in instructions
+        assert "preserve durable vision_patch fields, including acceptance_summary" in instructions
+        assert "path_delta_mode=material_replan" in instructions
+        assert "vision_unchanged_reason" in instructions
     assert "delivery_outcome=outcome_gap" in canonical_rules.PROGRESS_OBSERVATION_RULE
     for field in ("result_class=blocked", "work_item_id", "blocker_id", "evidence_ids"):
         assert field in canonical_rules.PROGRESS_OBSERVATION_RULE
