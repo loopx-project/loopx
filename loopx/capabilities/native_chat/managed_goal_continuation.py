@@ -567,7 +567,7 @@ def _progress_after_wait(
 def _pending_replan(
     service: ManagedSessionTurn, actor: dict[str, Any], guard: Mapping[str, Any], obligation: str,
 ) -> str | None:
-    """No new identity on a poll. Each later wake needs a completed stop on this obligation."""
+    """A later wake needs a qualified wait or a rejected review with a changed basis."""
     candidate, due = next_replan_attempt(service, actor, guard, obligation, now_ms=time.time_ns() // 1_000_000)
     if candidate:
         return candidate

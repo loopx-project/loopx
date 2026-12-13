@@ -237,12 +237,16 @@ class ScheduledTurnCheck(NamedTuple):
     exhausted: bool = False
     stop_observation: Mapping[str, Any] | None = None
     recovered_progress: Mapping[str, Any] | None = None
+    review_observation: Mapping[str, Any] | None = None
 
     def facts(self) -> dict[str, Any]:
         result = _execution_facts(self.execution)
         check: dict[str, Any] = {"execution": result, "exhausted": self.exhausted}
         if self.stop_observation:
             check["stop_observation"] = self.stop_observation
+        if self.review_observation:
+            result.update({k: self.execution.get(k) for k in ("mode", "validation_stage", "validation", "resume_turn_key")})
+            check["review_observation"] = self.review_observation
         if self.recovered_progress:
             result.update({k: self.execution.get(k) for k in ("mode", "effects_scope", "resume_turn_key")})
             check["recovered_progress"] = _execution_facts(self.recovered_progress)

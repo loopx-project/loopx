@@ -378,6 +378,14 @@ def stopped_turn_observation(
     if (controller is None or execution.get("status") != "stopped" or not execution.get("agent_selection")
             or not isinstance(effects, Mapping) or effects.get("state_written") is not True):
         return None
+    return _journal_observation(controller, actor, turn, execution)
+
+
+def _journal_observation(
+    controller: Any, actor: Mapping[str, Any], turn: Mapping[str, Any], execution: Mapping[str, Any],
+    *, review: bool = False,
+) -> dict[str, Any] | None:
+    """Project the attempted Turn, never the active session's latest unrelated result."""
     from ...control_plane.turn_driver.journal_store import load_turn_journal, turn_journal_path
     from ...control_plane.turn_driver.turn_journal_runtime import interpret_turn_journal_projection
     from ...paths import validate_goal_id_path_segment
@@ -391,14 +399,32 @@ def stopped_turn_observation(
         journal = load_turn_journal(turn_journal_path(root, goal_id=goal, turn_key=key))
         if not journal or journal.get("settlement_result") is not None:
             return None
-        proof = interpret_turn_journal_projection(journal, goal_id=goal, agent_id=actor["agent_id"], turn_key=key)
-        identity = journal["plan"]["transaction"]["settlement_plan"]["identity"]
-        return {"turn_key": key, "receipt": journal["receipt"], "identity": identity,
-                "request_instance": turn["loopx_request"]["turn_instance_id"],
-                "inspection": {k: proof[k] for k in (
-                    "schema_version", "journal_consistent", "replay_legal", "journal_status",
-                    "turn_key_matches", "goal_matches", "owner_matches", "recorded_effects",
-                )}}
+        proof = interpret_turn_journal_projection(
+            journal, goal_id=goal, agent_id=actor["agent_id"], turn_key=key, retry_failed=review,
+        )
+        plan = journal["plan"]
+        facts = {"turn_key": key, "receipt": journal["receipt"],
+                 "identity": plan["transaction"]["settlement_plan"]["identity"],
+                 "request_instance": turn["loopx_request"]["turn_instance_id"],
+                 "inspection": {k: proof[k] for k in (
+                     "schema_version", "journal_consistent", "replay_legal", "journal_status",
+                     "turn_key_matches", "goal_matches", "owner_matches", "recorded_effects",
+                 )}}
+        if review:
+            from ...control_plane.turn_driver.replan_successor import admitted_replan_obligation_and_packet
+
+            obligation, packet = admitted_replan_obligation_and_packet(plan)
+            stride = journal["host_result"]["agent_vision"]["stride_decision"]
+            facts.update(
+                automatic=turn.get("_automatic_continuation"), route=plan["route"],
+                recovery=proof["recovery_decision"], validation_stage=journal["validation_stage"],
+                validation=journal["task_validation"], host_kind=journal["host_result"]["result_kind"],
+                obligation=obligation["obligation_id"], context=obligation["replan_context"]["context_id"],
+                delivered=packet["stride_control"]["reference_context_id"],
+                delivered_obligation=packet["stride_control"]["reference_obligation_id"],
+                cited=stride["reference_context_id"], cited_obligation=stride["reference_obligation_id"],
+            )
+        return facts
     except (KeyError, OSError, ValueError, TypeError, RuntimeError):
         # Never infer zero task effects from an unavailable or ambiguous journal.
         return None
@@ -423,7 +449,7 @@ def scheduled_followup(
 def next_replan_attempt(
     service: Any, actor: dict[str, Any], guard: Mapping[str, Any], obligation: str, *, now_ms: int,
 ) -> tuple[str | None, int | None]:
-    """Return an unused operation, a future deadline, or neither for a blocked chain."""
+    """Recheck each stop or failed review under one current Quota snapshot."""
     base = "replan." + hashlib.sha256(obligation.encode()).hexdigest()[:40]
     recover = recovery_probe(service, actor, obligation=obligation)
     attempt = 0
@@ -445,7 +471,10 @@ def next_replan_attempt(
             execution = _owned_execution(actor, previous, operation, None)
             if not completed or not execution:
                 return None, None
-            waits.append(ScheduledTurnCheck(execution))
+            evidence = None
+            if execution.get("result_kind") == "validation_failed":
+                evidence = _journal_observation(service.controller, actor, previous, execution, review=True)
+            waits.append(ScheduledTurnCheck(execution, review_observation=evidence))
             ends.append(completed.timestamp())
             attempt += 1
         checks = scheduled_turn_followups(
