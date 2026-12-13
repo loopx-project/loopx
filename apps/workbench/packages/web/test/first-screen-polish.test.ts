@@ -37,8 +37,20 @@ test('isExternalAppDrivenSession distinguishes active macOS Antigravity App thre
   assert.equal(isExternalAppDrivenSession({ agent: 'agy', origin: 'app' }, { ...agyAgent, externalApp: false }, null), true);
 
   for (const origin of ['app', null] as const) {
-    for (const phase of ['reading', 'releasing', 'activating', 'completed']) {
-      const transferred = { ...agyCoreThread, origin, loopx: { ...agyCoreThread.loopx, handoff: { phase } } };
+    for (const phase of ['reading', 'releasing', 'activating', 'completed'] as const) {
+      const transferred = {
+        ...agyCoreThread,
+        origin,
+        loopx: {
+          ...agyCoreThread.loopx,
+          handoff: {
+            phase,
+            source: { goalId: agyCoreThread.loopx.goalId, agentId: agyCoreThread.loopx.goalAgentId, goalInstanceId: null },
+            model: 'codex',
+            effort: 'medium',
+          },
+        },
+      };
       assert.equal(isExternalAppDrivenSession(transferred, agyAgent, null), false);
     }
   }
