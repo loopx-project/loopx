@@ -160,7 +160,7 @@ import { LoopCycleIcon } from './components/LoopCycleIcon';
 import { LoopRightRail } from './components/LoopRightRail';
 import { parseLoopSupervisionIntent, recordLoopTaskSeen, useLoopMatterState } from './loopx/supervision';
 import { SendCancelled } from './drafts';
-import { canContinueLaunch, defaultGoalPermission, fetchGoalCapabilities, goalOf, LoopxError, type AgentHandoff, type GoalAgentCapability, type GoalPermission, type LaunchImage } from './loopx/launch';
+import { canContinueLaunch, defaultGoalPermission, fetchGoalCapabilities, goalOf, hasLinkedReceiver, LoopxError, type AgentHandoff, type GoalAgentCapability, type GoalPermission, type LaunchImage } from './loopx/launch';
 import { ExtensionsPage } from './components/ExtensionsPage';
 import { VoiceOrb, VoiceControls } from './components/VoiceOrb';
 import { useVoiceSession } from './voice-session';
@@ -1437,22 +1437,34 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
   const [jump, setJump] = useState<{ threadId: string; turnId: string } | null>(null);
   const [originalRecord, setOriginalRecord] = useState<string | null>(null);
   const [localRecord, setLocalRecord] = useState<string | null>(null);
-  const ownerView = Boolean(token && !hostId && !demo && authKind?.kind === 'permanent');
+  const localView = Boolean(token && !hostId && !demo);
+  const ownerView = localView && authKind?.kind === 'permanent';
+  const linkView = localView && authKind?.kind === 'link';
   const launchLimits = ownerView ? goalCap?.managedLaunch : undefined;
-  const launched = ownerView && selected?.loopx?.managedLaunch ? selected.loopx : null;
-  const managed = selected?.loopx?.handoff?.phase === 'completed' ? selected.loopx.handoff : null;
-  // A retired source cannot own another controller turn. Its previous discovery
-  // state must not route a fresh owner visit back to the old journal.
-  const nativeSession = Boolean(ownerView
-    && (managed || selected?.loopx?.nativeHistory && !controller.turn && !controller.discovering
-      && !controller.unavailable && !selected.coordination));
+  const binding = selected?.loopx;
+  const managed = binding?.handoff?.phase === 'completed' ? binding.handoff : null;
+  const checkingReceiver = Boolean(localView && authKindRead.loading && (managed || binding?.managedLaunch));
+  // Directory recovery and native source traces are owner-only. The reader also
+  // checks the exact receiver against the current Core registration on each read.
+  const canOpenReceiver = ownerView || linkView && hasLinkedReceiver(binding);
+  const launched = canOpenReceiver && !managed && binding?.managedLaunch ? binding : null;
+  const nativeSession = Boolean(managed ? canOpenReceiver
+    : ownerView && binding?.nativeHistory && !controller.turn && !controller.discovering
+      && !controller.unavailable && !selected?.coordination);
   const showNative = nativeSession && selectedId !== localRecord && jump?.threadId !== selectedId
     && (Boolean(managed) || selected?.status !== 'running' && !optimistic.hasForThread(selectedId));
-  const showReceiver = Boolean(launched || managed && showNative && selectedId !== originalRecord);
+  const showReceiver = Boolean(launched || managed && showNative && (linkView || selectedId !== originalRecord));
+  const skipLocalHistory = Boolean(checkingReceiver || launched || showNative);
+  const returnToReceiver = () => { setJump(null); setLocalRecord(null); setOriginalRecord(null); };
   useEffect(() => { setOriginalRecord(null); }, [selectedId, api]);
   useEffect(() => { if (jump?.threadId === selectedId) setLocalRecord(selectedId); }, [selectedId, jump]);
   useEffect(() => { setLocalRecord(id => id === selectedId ? id : null); }, [selectedId, api]);
-  const readingPosition = useReadingPosition(scrollerRef, stickToBottom, selectedId, events, `${historyEpoch}:${onSettings}`, Boolean(jump));
+  // The same thread ID can switch from an old journal to a different, asynchronously
+  // loaded transcript. Pin once on entry, then respect scrolling within the receiver.
+  useLayoutEffect(() => {
+    if (showReceiver) stickToBottom.current = true;
+  }, [selectedId, showReceiver]);
+  const readingPosition = useReadingPosition(scrollerRef, stickToBottom, selectedId, events, `${historyEpoch}:${onSettings}:${showReceiver}`, Boolean(jump));
   // The thread on screen, for answers that arrive after the user has moved on.
   const shownThread = useRef<string | null>(null);
   shownThread.current = selectedId;
@@ -1677,7 +1689,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
     return () => { active = false; };
   }, [api, selectedId, historyEpoch]);
   useEffect(() => {
-    if (showNative || isOptimisticThreadId(selectedId)) {
+    if (skipLocalHistory || isOptimisticThreadId(selectedId)) {
       setEvents([]); setHistoryTurnIds([]); setHasOlder(false); setLoadingOlder(false);
       setHistoryReady(true); setEventsLoading(false); historyCursor.current = null; olderRequest.current = null;
       return;
@@ -1719,7 +1731,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
     void watchHistory(api, selectedId, ctrl.signal, callbacks);
     return () => ctrl.abort();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [api, selectedId, historyEpoch, showNative]);
+  }, [api, selectedId, historyEpoch, skipLocalHistory]);
 
   /** Prepends the page of turns before the loaded ones, keeping the scroll position on the same content. */
   const loadOlder = async () => {
@@ -1775,7 +1787,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
   // scroller is watched too: a phone keyboard shrinks it and would hide the newest lines.
   useEffect(() => {
     const el = scrollerRef.current;
-    const content = el?.querySelector('.thread');
+    const content = el?.querySelector('.thread:not([hidden] .thread)');
     if (!el || !content) return;
     const ro = new ResizeObserver(() => {
       if (stickToBottom.current) { readingPosition.capture(); el.scrollTop = el.scrollHeight; }
@@ -1789,7 +1801,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
     ro.observe(content);
     ro.observe(el);
     return () => ro.disconnect();
-  }, [selected?.id, eventsLoading, onSettings]);
+  }, [selected?.id, eventsLoading, onSettings, showReceiver, showNative, checkingReceiver]);
 
   // A phone keyboard does not resize the page: it covers the bottom of it, and the browser pans
   // what is left (the visual viewport) over the page to keep the focused field in sight. So the
@@ -2767,6 +2779,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
   };
 
   const pick = (id: string) => navigate(() => {
+    if (id === selectedId && managed) returnToReceiver();
     setDraftMain(false);
     setGoalOrigin(null);
     setGoalRequest(null);
@@ -4848,15 +4861,17 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
           </div>
         ) : (
         <div key="thread" className="scroller" ref={scrollerRef} data-note-target={composerDraftKey} data-note-thread={selectedId ?? undefined} onScroll={onScroll} {...gestureProps}>
-          {nativeSession && selected && selected.status !== 'running' && !showNative && <div className="attached-records">
+          {ownerView && nativeSession && selected && selected.status !== 'running' && !showNative && <div className="attached-records">
             <button className="ghost" type="button" onClick={() => { setOriginalRecord(selectedId); setLocalRecord(null); }}>
               {t('loopx.attached.source')}
             </button></div>}
-          {launched && token && <LaunchedConversation key={selectedId} binding={launched} token={token} active={showReceiver} />}
+          {launched && token && <LaunchedConversation key={selectedId} readOnly={linkView} binding={launched} token={token} active={showReceiver} />}
           {showNative && managed && token && <div hidden={!showReceiver}>
-            <ManagedConversation key={managed.sessionId} handoff={managed} threadId={selectedId ?? undefined} token={token} active={showReceiver} onSource={() => setOriginalRecord(selectedId)} />
+            <ManagedConversation key={managed.sessionId} handoff={managed} threadId={selectedId ?? undefined} token={token}
+              readOnly={linkView} active={showReceiver} onSource={ownerView ? () => setOriginalRecord(selectedId)
+                : selected?.hubTurnAt ? () => setLocalRecord(selectedId) : undefined} />
           </div>}
-          {showReceiver ? null : showNative && selected && token ? <AttachedHistory key={selected.id} threadId={selected.id} token={token} onLocal={selected.hubTurnAt === null ? undefined : () => setLocalRecord(selected.id)} /> : <>
+          {checkingReceiver ? <ConversationSkeleton /> : showReceiver ? null : ownerView && showNative && selected && token ? <AttachedHistory key={selected.id} threadId={selected.id} token={token} onLocal={selected.hubTurnAt === null ? undefined : () => setLocalRecord(selected.id)} /> : <>
           {selected && !controller.turn && !controller.discovering && <TurnRuler key={`ruler:${selected.id}`} threadId={selected.id} scrollerRef={scrollerRef} previews={turnPreviewMap} turnIds={rulerTurnIds} onJump={turnId => setJump({ threadId: selected.id, turnId })} />}
           {selected && (controller.discovering || (!controller.turn && eventsLoading)) && <ConversationSkeleton />}
           {showcase && selected && !eventsLoading && !timeline.items.length && showcase.intro(selected.id)}
@@ -5042,9 +5057,9 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
           }} />}
         {showcase ? showcase.composer(selectedId) : <>
         {selected?.coordination?.team && selected.coordination.rootId === selected.id && ['awaiting_confirm', 'needs_attention'].includes(selected.coordination.team.status) && <div className="team-task-notice">{selected.coordination.team.status === 'needs_attention' && <span>{selected.coordination.team.error}</span>}{selected.coordination.team.status === 'awaiting_confirm' && <button className="ghost" onClick={() => void api.configureCoordination(selected.id, { action: 'confirm' }).then(value => { setCoordination(value); void refreshThreads(); }).catch(handleError)}>{t('teams.confirm')}</button>}</div>}
-        {showReceiver ? null : managed ? <div className="agent-handoff-source">
+        {checkingReceiver || showReceiver ? null : managed ? <div className="agent-handoff-source">
           <span>{t('loopx.handoff.history')}</span>
-          {nativeSession && <button className="ghost" onClick={() => { setLocalRecord(null); setOriginalRecord(null); }}>{t('loopx.handoff.open')}</button>}
+          {nativeSession && <button className="ghost" onClick={returnToReceiver}>{t('loopx.handoff.open')}</button>}
         </div> : voice.state.error ? <div className="voice-reconnect-row"><button className="voice-reconnect" onClick={() => void voice.start()}>{t('voice.reconnect')}</button><VoiceControls session={voice.state} onMute={voice.toggleMute} onStop={voice.dismissError} /></div> : handoffActive && selected && handoffTarget ? <HandoffComposer
           key={`handoff:${handoffTarget.thread.id}:${handoffTarget.mode}`}
           api={api} agents={agents} target={handoffTarget} draftKey={composerDraftKey} modelsByAgent={modelsByAgent}

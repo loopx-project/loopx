@@ -45,7 +45,8 @@ export interface ManagedTurnControlState {
   reason: string | null;
   continueGoal: boolean;
   canPrepare?: boolean;
-  continuation?: { state: string; nextAt: number | null; checkedAt: number | null; worktree: boolean; action: string | null; loginPending?: boolean; taskReadOnly?: boolean };
+  messageReadOnly?: boolean;
+  continuation?: { state: string; nextAt: number | null; checkedAt: number | null; worktree: boolean; action: string | null; loginPending?: boolean; taskReadOnly?: boolean; maxTurns?: number };
   replyRoute: string | null;
   replyRoutes: string[];
 }
@@ -376,6 +377,8 @@ export async function inspectManagedTurn(
       nextAt: timestamp(observed.next_eligible_at_ms),
       checkedAt: timestamp(observed.checked_at_ms),
       worktree: observed.independent_worktree === true,
+      ...(observed.state === 'turn_limit' && typeof observed.max_turns === 'number'
+        && Number.isSafeInteger(observed.max_turns) && observed.max_turns > 0 ? { maxTurns: observed.max_turns } : {}),
       ...(observed.state === 'retained_wait' && observed.task_read_only === true ? { taskReadOnly: true } : {}),
       ...(observed.state === 'waiting' && observed.reason === 'model_auth_unavailable' ? { loginPending: true } : {}),
       action: typeof observed.action === 'string' ? observed.action : null,
@@ -384,6 +387,7 @@ export async function inspectManagedTurn(
     available: res.available,
     reason: typeof res.reason === 'string' && res.reason.trim() ? res.reason.trim() : null,
     continueGoal: res.continue_goal === true,
+    ...(res.message_read_only === true && res.managed_agent_id === target.agentId ? { messageReadOnly: true } : {}),
     ...(res.can_prepare_continuation === true && res.managed_agent_id === target.agentId ? { canPrepare: true } : {}),
     ...(continuation ? { continuation } : {}),
     replyRoute: replyRoutes[0] ?? null,

@@ -22,6 +22,9 @@ test('an issued link is accepted until it expires, then says expired', async () 
     assert.deepEqual(links.check(token), { ok: true, id: record.id, expiresAt: record.expiresAt });
     now = day(start, 8);
     assert.deepEqual(links.check(token), { ok: false, reason: 'expired' });
+    // A successful check queues a last-use save. Drain it via the public revoke
+    // operation before removing the directory, including in the restart case below.
+    await links.revoke(record.id);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
@@ -59,6 +62,7 @@ test('anything else is not a link token: null, so the hub token decides', async 
     await links.revoke(a.record.id);
     assert.deepEqual(links.check(a.token), { ok: false, reason: 'revoked' });
     assert.equal(links.check(b.token)?.ok, true);
+    await links.revoke(b.record.id);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
@@ -76,6 +80,7 @@ test('links survive a restart, and the stored file holds hashes only', async () 
     const listed = again.list();
     assert.equal(listed.length, 1);
     assert.equal(listed[0].id, record.id);
+    await again.revoke(record.id);
     const stored = await readFile(join(dir, 'link-tokens.json'), 'utf8');
     assert.ok(!stored.includes(token), 'the token string itself must not be persisted');
     assert.ok(stored.includes('hash'), 'the hash is what is persisted');
