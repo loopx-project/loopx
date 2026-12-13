@@ -280,6 +280,30 @@ test("explicit /loopx pause and /loopx stop persist explicit_pause until /loopx 
   }
 });
 
+test("only the final Pi outcome delays another automatic run", async t => {
+  const h = await harness(t, {prime: false});
+  const timers = [];
+  t.mock.method(globalThis, "setTimeout", (callback, ms) => {
+    timers.push({callback, ms});
+    return {unref() {}};
+  });
+  await h.emit("agent_before_settle", {outcome: "error"});
+  await h.settle();
+  assert.equal(h.probes(), 1);
+  assert.deepEqual(h.outgoing, []);
+  assert.equal(timers.length, 1);
+  assert.equal((await h.read()).autoResume, true);
+  await timers[0].callback();
+  assert.equal(h.probes(), 2);
+  assert.deepEqual(h.outgoing, ["Synthetic task body"]);
+  // Pi may recover internally before final settlement.
+  await h.emit("agent_before_settle", {outcome: "error", continue: true});
+  await h.emit("agent_before_settle", {outcome: "completed"});
+  await h.settle();
+  assert.equal(h.outgoing.length, 2);
+  assert.equal(timers.length, 1);
+});
+
 test("OAuth auth_expired assistant error pauses durably with auth_expired until /loopx resume", async t => {
   const h = await harness(t);
   await h.emit("agent_end", {

@@ -1308,6 +1308,16 @@ export class PiRpcAdapter implements AgentAdapter {
   async sessionLocation(agentSessionId: string | null, cwd: string) {
     const { configDir, sessionPath, bridge } = await this.nativeLocation(agentSessionId, cwd);
     const coreSessionIds = piCoreSessionIds(sessionPath, this.env);
+    let pausedGoal;
+    if (sessionPath && agentSessionId && bridge?.directory === cwd && bridge.agentId
+      && bridge.sessionKey === piSessionKey(sessionPath) && bridge.pauseReason === 'explicit_pause'
+      && bridge.autoResume === false && bridge.terminal === false && bridge.pendingWake == null
+      && typeof bridge.generation === 'number' && Number.isSafeInteger(bridge.generation) && bridge.generation > 0) {
+      const summary = await readPiSummary(sessionPath);
+      if (summary?.id === agentSessionId && summary.cwd === cwd) {
+        pausedGoal = { sessionKey: bridge.sessionKey, generation: bridge.generation, goalId: bridge.goalId, agentId: bridge.agentId };
+      }
+    }
     const bridgeAgentId = typeof bridge?.agentId === 'string' && bridge.agentId.trim() ? bridge.agentId.trim() : undefined;
     const loopxGoalHint = bridge && bridge.terminal !== true
       ? { goalId: bridge.goalId, kind: 'activation' as const, ...(bridgeAgentId ? { agentId: bridgeAgentId } : {}) }
@@ -1316,6 +1326,7 @@ export class PiRpcAdapter implements AgentAdapter {
       configDir,
       sessionPath,
       ...(coreSessionIds.length ? { coreSessionIds } : {}),
+      ...(pausedGoal ? { pausedGoal } : {}),
       ...(loopxGoalHint ? { loopxGoalHint } : {}),
       ...(agentSessionId ? { resumeCommand: `env PI_CODING_AGENT_DIR=${quoteArg(configDir)} pi --session ${quoteArg(sessionPath ?? agentSessionId)}` } : {}),
     };

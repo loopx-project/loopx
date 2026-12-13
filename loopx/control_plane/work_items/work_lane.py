@@ -479,10 +479,11 @@ def operator_inbox_material_review_due_work_lane_contract(
         "action": (
             f"drain and read at most {drain_limit} captured operator-inbox materials "
             "before ordinary work; classify each as steering, Goal replan, context "
-            "capture, continue-current-work, or no-follow-up; write the matching "
-            "durable effect or explicit no-follow-up receipt, settle it idempotently, "
-            "and ACK; "
-            "do not send a reply unless a separate reply_due item requires one"
+            "capture, continue-current-work, or no-follow-up; decide autonomously "
+            "per message whether replying in the source thread adds concrete value "
+            "(when reply is enabled, send and verify the reply before acknowledging) "
+            "or whether staying silent is better (write the matching durable effect "
+            "or explicit no-follow-up receipt, settle it idempotently, and ACK)"
         ),
     }
 

@@ -123,6 +123,10 @@ export interface AgentSession {
   setQueuedInput?(pending: boolean): void;
   /** Submit text and/or validated images to the live turn. Undefined means nothing was sent. */
   steer?(input: TurnInput): Promise<void> | undefined;
+  /** A detached child still owns work, even after its foreground reply ended. */
+  readonly hasParkedChild?: boolean;
+  /** Only the exact, detached schedule wait. Cancellation must be acknowledged by its host. */
+  readonly parkedSchedule?: { cancel: () => Promise<boolean> };
   /** Native controls that can run without queueing behind the current goal. */
   controlGoal?(action: GoalControl): Promise<string>;
   /** The native goal right now, for the goal card. Null when there is none. */
@@ -330,6 +334,8 @@ export interface DiscoveredAccount {
 /** An existing native timer. It can only trigger a new admission check on its owner. */
 export type NativeGoalOwner = { threadId: string; sessionId: string; cwd: string; goalId: string };
 
+export type PausedGoal = { sessionKey: string; generation: number; goalId: string; agentId: string };
+
 export interface NativeGoalWake {
   threadId: string;
   sessionKey: string;
@@ -512,6 +518,8 @@ export interface AgentAdapter {
     resumeCommand?: string;
     /** Alternate host session ids this adapter registers in Core bindings (e.g. path-digested keys). */
     coreSessionIds?: string[];
+    /** Adapter-verified manual pause of this exact host session. Never expose the bridge itself. */
+    pausedGoal?: PausedGoal;
     /** Durable host-bridge Goal clue discovered alongside the session file. */
     loopxGoalHint?: { goalId: string; kind: 'bootstrap' | 'activation'; agentId?: string } | null;
   }>;

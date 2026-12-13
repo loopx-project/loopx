@@ -282,7 +282,7 @@ interface Props {
    */
   takeover?: { from: string; current: string; go: (agent: string, note: string, references: string[]) => Promise<void> };
   /** Controls at the left of the bottom bar, after the add menu. */
-  left: ReactNode;
+  left: ReactNode | ((text: string, hasMedia: boolean, busy: boolean) => ReactNode);
   /** Controls at the right of the bottom bar, before the send button. */
   right: ReactNode;
   /** Host-owned extension actions stay reachable when the phone composer is collapsed. */
@@ -1699,7 +1699,7 @@ export function Composer({
                 onPending={value => { if (scopeRef.current === scope) setPickerPending(value); }}
                 onAgent={agent => { close(); chooseMention(agent); }} onPick={reference => { if (scopeRef.current !== scope) return; close(); chooseReference(reference); }} />}
             </Popover>}
-            {!collapsed && left}
+            {!collapsed && (typeof left === 'function' ? left(text, !!(images.length || videos.length), busy) : left)}
             {/* Only active modes take space; their compact marks can turn them off. */}
             {planMode?.active && (
               <button

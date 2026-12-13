@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import { evaluateTurnEnvelope } from "../../loopx/control_plane/quota/turn_envelope.ts";
+import { LIVE_STRIDE_STRATEGY, strideControlContract } from "../../loopx/control_plane/work_items/stride_policy.ts";
 
 function applyChanges(source: Record<string, unknown>, projection: Record<string, unknown>): Record<string, unknown> {
   const result = structuredClone(source);
@@ -380,4 +381,68 @@ test("projectThinCapturedModelContext offloads todo_backlog_hygiene on normal ca
   assert.equal(replanPointers.includes("/todo_backlog_hygiene"), false);
   const replanView = applyChanges(replanComplete, replanThin.model_context_changes as Record<string, unknown>);
   assert.deepEqual(replanView.todo_backlog_hygiene, hygiene);
+});
+
+test("only a journal-bound pair of readers can replace duplicate replan instructions", () => {
+  type Obj = Record<string, unknown>;
+  const obligation_id = "replan-x";
+  const context = {schema_version: "replan_context_v0", context_id: "ctx-x", obligation_id,
+    stride_strategy: LIVE_STRIDE_STRATEGY, core_goal: {objective: "Verify the result"},
+    decision_followthrough: {guidance: "Keep the original scope.", recorded_progress_count: 1},
+    evidence: [{evidence_ref: "e1", summary: "Preserve this source-only detail."}]};
+  const packet = {schema_version: "replan_action_packet_v0", decision: "replan_required", obligation_id,
+    planning_guidance: ["Read the original evidence before choosing the next step. ".repeat(24)],
+    stride_control: strideControlContract(context, obligation_id), writeback_contract: {rule: "Preserve the receipt."}};
+  const raw = makeHeavyDecision("goal", "todo");
+  for (const key of ["schema_version", "contract_binding", "selected_todo"]) delete raw[key];
+  const argv = ["loopx"];
+  const path = "captures/original.json";
+  const project = (source: Obj, mutate?: (readers: Obj, capture: Obj) => void, readable = true) => {
+    const decision = evaluateTurnEnvelope({operation: "compose_complete", scheduler_execution_args: "",
+      payload: {...raw, effective_action: "autonomous_replan_required", replan_action_packet: source,
+        autonomous_replan_obligation: {schema_version: "autonomous_replan_obligation_v0",
+          required: true, obligation_id, replan_context: context}}});
+    const source_hash = (decision.contract_binding as Obj).content_hash;
+    const turn_key = "sha256:" + "a".repeat(64);
+    const header = evaluateTurnEnvelope({operation: "bind_capture", payload: decision, turn_key,
+      captured_decision_path: path, turn_instance_id: "turn-x", reader_argv: argv,
+      complete_host_request: {schema_version: "loopx_turn_host_request_v1", turn_key, source_decision_hash: source_hash}});
+    const detail = header.detail_ref as Obj;
+    const capture = detail.captured_decision as Obj;
+    capture.sha256 = "d".repeat(64);
+    mutate?.(detail.replan_action_packet as Obj, capture);
+    const original = structuredClone(decision);
+    const result = evaluateTurnEnvelope({operation: "host_context", payload: decision,
+      complete_host_request: header, include_model_context: true, original_context_readable: readable,
+      model_context_reader_argv: argv, model_context_read_command: "read --select '<pointer>'"});
+    assert.deepEqual(decision, original);
+    const view = applyChanges(decision, result.model_context_changes as Obj);
+    assert.deepEqual(view.autonomous_replan_obligation, original.autonomous_replan_obligation);
+    const channel = (value: Obj) => ((value.interaction_contract as Obj).agent_channel as Obj).work_context;
+    assert.deepEqual(channel(view), channel(original));
+    return {view: view.replan_action_packet as Obj, digests: result.model_context_section_digests as Obj,
+      stage: (stage: string) => evaluateTurnEnvelope({operation: "replan_view", payload: decision, stage, source_hash})};
+  };
+  const saved = project(packet);
+  const review = saved.stage("review"), writer = saved.stage("writeback");
+  assert.deepEqual(review.planning_guidance, packet.planning_guidance);
+  assert.deepEqual(review.decision_value_review, packet.stride_control.decision_value_review);
+  assert.deepEqual((writer.stride_control as Obj).compact_authoring, packet.stride_control.compact_authoring);
+  assert.deepEqual(saved.view.writeback_contract, packet.writeback_contract);
+  assert.deepEqual(saved.view.planning_guidance, packet.planning_guidance);
+  assert.equal(Object.hasOwn(saved.view, "stride_control"), false);
+  assert.match(String(saved.digests["/replan_action_packet/stride_control"]), /^[a-f0-9]{16}$/);
+  assert.deepEqual(project(packet, undefined, false).view, packet);
+  assert.deepEqual(project(packet, readers => {delete readers.review;}).view, packet);
+  assert.deepEqual(project(packet, readers => {readers.writeback = readers.review;}).view, packet);
+  assert.deepEqual(project(packet, readers => {
+    readers.review = String(readers.review).replace(path, "captures/other.json");
+  }).view, packet);
+  assert.deepEqual(project(packet, (_, capture) => {delete capture.sha256;}).view, packet);
+  const {stride_control: _stride, ...withoutStride} = packet;
+  assert.deepEqual(project(withoutStride).view, withoutStride);
+  const different = {...packet, stride_control: {...packet.stride_control, decision_followthrough: {guidance: "Different."}}};
+  assert.deepEqual(project(different).view.stride_control, different.stride_control);
+  const extended = {...packet, stride_control: {...packet.stride_control, additional_constraint: "Keep this visible."}};
+  assert.deepEqual(project(extended).view.stride_control, extended.stride_control);
 });

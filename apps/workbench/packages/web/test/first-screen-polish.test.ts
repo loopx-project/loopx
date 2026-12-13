@@ -30,6 +30,13 @@ test('isExternalAppDrivenSession distinguishes active macOS Antigravity App thre
   assert.equal(isExternalAppDrivenSession({ agent: 'agy', origin: 'app' }, agyAgent, null), true);
   assert.equal(isExternalAppDrivenSession({ agent: 'agy', origin: 'app' }, { ...agyAgent, externalApp: false }, null), true);
 
+  for (const origin of ['app', null] as const) {
+    for (const phase of ['reading', 'releasing', 'activating', 'completed']) {
+      const transferred = { ...agyCoreThread, origin, loopx: { ...agyCoreThread.loopx, handoff: { phase } } };
+      assert.equal(isExternalAppDrivenSession(transferred, agyAgent, null), false);
+    }
+  }
+
   // Explicit CLI-origin session keeps full CLI recovery even when the same host also has an App store.
   assert.equal(isExternalAppDrivenSession({ agent: 'agy', origin: 'cli' }, agyAgent, null), false);
   assert.equal(
