@@ -150,14 +150,18 @@ if (root / "move").is_file():
     seal(core)
     pin = seal(pack)
 
-    def run(revision: str, success: bool) -> None:
+    def run(revision: str | None, success: bool) -> None:
         outcome = subprocess.run([
             sys.executable, str(ROOT / "scripts/qualify_release_commit.py"),
             "--repo-root", str(core), "--output-dir", str(output),
-            "--only-verify-tree", "--verify-tree-repo", str(pack), "--verify-tree-revision", revision,
+            "--only-verify-tree", "--verify-tree-repo", str(pack),
+            *(["--verify-tree-revision", revision] if revision is not None else []),
         ], capture_output=True, text=True,
            env={**os.environ, "LOOPX_VERIFY_BIN": "other", "PYTEST_ADDOPTS": "-k nothing"})
         assert "private-output" not in outcome.stdout + outcome.stderr
+        if not revision:
+            assert "--verify-tree-revision" in outcome.stderr
+            assert "Running offline VerifyTree pack" not in outcome.stderr
         assert (outcome.returncode == 0) is success, outcome.stderr
         receipt = output / "receipt-verify-tree.json"
         assert receipt.is_file() is success
@@ -175,6 +179,10 @@ if (root / "move").is_file():
             assert "verify_tree" in checked["completed_qualification_ids"]
             assert not checked["ready_for_release"]  # Other release evidence is still required.
 
+    run(pin, True)
+    # Never turn whatever is checked out into the reviewed release pin.
+    run(None, False)
+    run("", False)
     run(pin, True)
     run("0" * 40, False)
     (pack / "interrupt").touch()

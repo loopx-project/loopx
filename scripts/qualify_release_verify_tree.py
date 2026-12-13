@@ -30,13 +30,13 @@ def _pack_environment(home: Path) -> dict[str, str]:
 
 
 def run_release_verify_tree(
-    *, core: Path, source: dict[str, Any], pack_repo: Path, expected_revision: str | None,
+    *, core: Path, source: dict[str, Any], pack_repo: Path, expected_revision: str,
 ) -> dict[str, Any]:
     """Collect full-pack evidence. No external checkout is discovered or executed during reduction."""
     packs = pack_repo.expanduser().resolve()
     runner_path = "scripts/run_verify_tree_pack.py"
     pinned = clean_release_revision(packs, tracked_path=runner_path)
-    if expected_revision is not None and pinned != expected_revision:
+    if pinned != expected_revision:
         raise ValueError("VerifyTree revision differs from the release pin")
     if core == packs or clean_release_revision(core) != source["git_commit"]:
         raise ValueError("VerifyTree requires the original candidate and a separate pack checkout")

@@ -734,7 +734,7 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--only-preflight", action="store_true")
     parser.add_argument("--verify-tree-repo", type=Path,
                         help="Run the full offline release profile from this trusted, clean Git checkout.")
-    parser.add_argument("--verify-tree-revision", help="Require this exact VerifyTree commit before execution.")
+    parser.add_argument("--verify-tree-revision", help="Required with --verify-tree-repo. Supply the reviewed full commit SHA.")
     parser.add_argument("--only-verify-tree", action="store_true",
                         help="Write only the required VerifyTree release receipt, without running pytest shards.")
     parser.add_argument("--resume", action="store_true")
@@ -756,8 +756,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     os.umask(0o022)
     parser = _parser()
     args = parser.parse_args(argv)
-    if (args.only_verify_tree or args.verify_tree_revision is not None) and not args.verify_tree_repo:
-        parser.error("VerifyTree qualification requires --verify-tree-repo")
+    output_dir = args.output_dir.expanduser().resolve()
+    receipt_path = output_dir / "receipt-verify-tree.json"
+    reviewed_revision = args.verify_tree_revision or ""
+    if args.only_verify_tree or args.verify_tree_repo or args.verify_tree_revision is not None:
+        # Even an omitted release pin must invalidate an older success.
+        receipt_path.unlink(missing_ok=True)
+        if not args.verify_tree_repo or not reviewed_revision:
+            parser.error("VerifyTree requires --verify-tree-repo and a reviewed --verify-tree-revision")
     if args.verify_tree_repo and args.only_preflight:
         parser.error("--only-preflight cannot qualify release packs")
     if args.only_preflight and not args.preflight_since:
@@ -766,15 +772,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         raise ValueError("--shards must be at least 1")
     workers = args.shards if args.max_workers is None else max(1, min(args.shards, args.max_workers))
     repo_root = args.repo_root.expanduser().resolve()
-    output_dir = args.output_dir.expanduser().resolve()
     output_dir.mkdir(parents=True, exist_ok=True)
     python_bin = Path(os.path.abspath(os.fspath(args.python.expanduser())))
     extra_bins = [path.expanduser().resolve() for path in args.extra_bin_dir]
 
-    receipt_path = output_dir / "receipt-verify-tree.json"
-    if args.verify_tree_repo:
-        # A failed or interrupted rerun must not leave an older success at the output path.
-        receipt_path.unlink(missing_ok=True)
     source = _require_clean_source(repo_root)
     if args.ensure_chat_bundle:
         _ensure_chat_bundle(
@@ -794,7 +795,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         try:
             summary = run_release_verify_tree(
                 core=repo_root, source=source, pack_repo=args.verify_tree_repo,
-                expected_revision=args.verify_tree_revision,
+                expected_revision=reviewed_revision,
             )
             digest = _canonical_sha256(summary)
             issues = validate_release_verify_tree(summary, commit=source["git_commit"], digest=digest)
