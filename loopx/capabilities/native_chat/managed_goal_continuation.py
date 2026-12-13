@@ -19,7 +19,8 @@ from ...control_plane.turn_driver.loop_controller import (
 from ...control_plane.work_items.action_selection_contract import action_portfolio_requires_explicit_selection
 from .managed_retry import (
     ADVANCEMENT_PROGRESS_STEP_PREFIX, Recover, automatic_advancement, choice_operation,
-    completed_native_execution, held_choice_ids, recovery_probe, retained_choice_owner,
+    completed_native_execution as _completed_native_execution,
+    held_choice_ids, recovery_probe, retained_choice_owner,
     retry_candidate, scheduled_followup,
 )
 from .steward_followup_reconcile import has_no_turn_delivery_effects, has_steward_delivery_output
@@ -441,7 +442,7 @@ def _is_runnable_advancement_row(
 
 def should_wake_managed_continuation(turn: Mapping[str, Any]) -> bool:
     """A fresh settlement can request one earlier admission check, never another budget."""
-    result = completed_native_execution(turn)
+    result = _completed_native_execution(turn)
     if (not result or result.get("status") != "committed" or result.get("replayed")
             or result.get("result_kind") not in ("validated_progress", "replan_required")):
         return False
@@ -536,7 +537,7 @@ def _progress_after_wait(
     following: Mapping[str, Any] | None,
 ) -> Mapping[str, Any] | None:
     """Locate explicit progress inside this gap. The loop controller qualifies it below."""
-    prior = completed_native_execution(waited)
+    prior = _completed_native_execution(waited)
     if (not prior or prior.get("ok") is not True or prior.get("replayed") is not False
             or prior.get("status") != "stopped" or prior.get("result_kind") != "wait"
             or has_steward_delivery_output(waited)):
@@ -563,7 +564,7 @@ def _progress_after_wait(
         if row.get("active_turn_id") or row.get("last_activity_at") == waited.get("completed_at"):
             return None
     direct = store.previous_reply_turn(sid, before_turn_id=before)
-    progress = completed_native_execution(direct)
+    progress = _completed_native_execution(direct)
     if (not direct or not progress or progress.get("status") != "committed"
             or progress.get("replayed") is not False or progress.get("dry_run") is not False):
         return None
@@ -664,7 +665,7 @@ def _next_advancement(
     histories: dict[str, list[Mapping[str, Any]]] = {}
     recovered: set[str] = set()
     for i, (_, turn) in enumerate(attempts):
-        result = completed_native_execution(turn)
+        result = _completed_native_execution(turn)
         if result is None:
             return None
         receipt = result.get("receipt")
@@ -699,7 +700,7 @@ def _next_advancement(
             # matching receipt. This observation never decides whether to run.
             last = executions[-1]
             if (on_retained and last.get("status") == "stopped"
-                    and last is completed_native_execution(attempts[-1][1])):
+                    and last is _completed_native_execution(attempts[-1][1])):
                 index = len(attempts) - 1
                 previous = f"{base}{ADVANCEMENT_PROGRESS_STEP_PREFIX}{index}" if index else base
                 on_retained(previous, attempts[-1][1], False)
