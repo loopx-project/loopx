@@ -223,6 +223,24 @@ healthy() {
   done
   return 1
 }
+restore_service() {
+  [ "$(systemctl --user show -p WorkingDirectory --value "$service")" = "$workdir" ] || return 1
+  pid="$(systemctl --user show -p MainPID --value "$service")" || return 1
+  case "$pid" in
+    0)
+      # A stopped unit has no activity to drain. Start is idempotent if it came back meanwhile.
+      systemctl --user start "$service" ;;
+    ''|*[!0-9]*) return 1 ;;
+    *)
+      # A live replacement still requires the old checkout's idle-aware restart.
+      # Bound the helper itself: older releases can poll an invalid IPv6 URL forever.
+      node -e '
+        const result = require("node:child_process").spawnSync(process.argv[1], ["--no-build"],
+          { stdio: "inherit", timeout: 180_000 });
+        if (result.error || result.status !== 0) process.exit(1);
+      ' "$workdir/scripts/restart.sh" ;;
+  esac
+}
 put_back() {
   # The new script can reject an unreadable idle check before touching the old process.
   # Check its live directory before restoring the pin. A healthy old process can stay up.
@@ -234,7 +252,7 @@ put_back() {
     serving "$workdir" || fail "rollback failed; check the $service service before retrying"
     return
   fi
-  "$workdir/scripts/restart.sh" --no-build && healthy "$workdir" \
+  restore_service && healthy "$workdir" \
     || fail "rollback failed; check the $service service before retrying"
 }
 

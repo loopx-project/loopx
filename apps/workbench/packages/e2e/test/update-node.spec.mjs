@@ -59,6 +59,11 @@ set -euo pipefail
 UNIT="$HOME/.config/systemd/user/loopx-workbench.service"
 DROP_DIR="$HOME/.config/systemd/user/loopx-workbench.service.d"
 echo "$*" >> "$LOOPX_WORKBENCH_TEST_STATE/systemctl.log"
+if [[ " $* " == *" start loopx-workbench "* ]]; then
+  [[ ! -f "$LOOPX_WORKBENCH_TEST_STATE/start-fails" ]] || exit 1
+  rm -f "$LOOPX_WORKBENCH_TEST_STATE/no-pid"
+  exit 0
+fi
 if [[ " $* " == *" show -p FragmentPath "* ]]; then
   [[ -f "$UNIT" ]] && echo "$UNIT"
   exit 0
@@ -486,3 +491,37 @@ test('a rejected restart restores the pin without restarting the verified live c
   const pin = join(home, '.config/systemd/user/loopx-workbench.service.d/90-loopx-workbench-release.conf');
   assert.ok(readFileSync(pin, 'utf8').split('\n').includes('WorkingDirectory=' + original));
 });
+
+for (const outcome of ['healthy', 'start-fails', 'wrong-cwd']) {
+  test(`rollback when the previous service has stopped uses the restored unit (${outcome})`, t => {
+    const { home, state, clone, upstream, advanceUpstream, runUpdater } = makeFixture(t);
+    const original = join(clone, 'apps/workbench');
+    const snapshot = checkoutBytes(clone);
+    // The candidate stopped the old service and failed before a replacement could listen.
+    writeFileSync(join(upstream, 'apps/workbench/scripts/restart.sh'), `#!/usr/bin/env sh
+touch "$LOOPX_WORKBENCH_TEST_STATE/no-pid"
+if [ -f "$LOOPX_WORKBENCH_TEST_STATE/wrong-cwd" ]; then
+  echo "$HOME" >"$LOOPX_WORKBENCH_TEST_STATE/running-cwd"
+fi
+exit 1
+`);
+    advanceUpstream('failed-after-stop');
+    if (outcome !== 'healthy') writeFileSync(join(state, outcome), '');
+    const result = runUpdater(clone);
+    const calls = readFileSync(join(state, 'systemctl.log'), 'utf8').trim().split('\n');
+    const start = calls.indexOf('--user start loopx-workbench');
+    assert.ok(start > calls.lastIndexOf('--user daemon-reload'), result.stdout);
+    assert.equal(calls.filter(line => line === '--user start loopx-workbench').length, 1);
+    assert.equal(existsSync(join(state, 'restart.log')), false, 'no legacy restart polls on a stopped unit');
+    assert.deepEqual(checkoutBytes(clone), snapshot);
+    const pin = join(home, '.config/systemd/user/loopx-workbench.service.d/90-loopx-workbench-release.conf');
+    assert.ok(readFileSync(pin, 'utf8').split('\n').includes('WorkingDirectory=' + original));
+    if (outcome === 'healthy') {
+      assert.match(result.stdout, /^fail the switch failed; back on workbench$/m, result.stdout);
+      assert.equal(readFileSync(join(state, 'health.log'), 'utf8').trim(), 'check');
+    } else {
+      assert.match(result.stdout, /^fail .*rollback failed/m);
+      assert.doesNotMatch(result.stdout, /back on |rolled back/);
+    }
+  });
+}
