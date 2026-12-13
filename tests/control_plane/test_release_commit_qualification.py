@@ -815,6 +815,7 @@ def test_failed_release_preflight_cannot_leave_a_passing_wave(tmp_path: Path) ->
     preflight = json.loads(result.stdout)["preflight"]
     assert preflight["selected_tests"] == [changed]
     assert preflight["exit_code"] == 1
+    assert (out / "preflight.xml").is_file()
     assert not receipt.exists()
     assert not (out / "pytest-shard-1.xml").exists()
 
@@ -852,6 +853,78 @@ def test_select_preflight_tests_honors_pyproject_norecursedirs(tmp_path: Path) -
     ]
 
 
+@pytest.mark.parametrize("option", [
+    "@selection.txt", "-c", "-cpytest.ini", "--config-file=external.ini", "--group=1", "--junitxml=other.xml",
+    "-k", "--deselect=test.py", "--last-failed", "-p", "--override-ini=addopts=-k sample",
+])
+def test_release_rejects_unfrozen_selection_before_reuse(
+    tmp_path: Path, option: str, capsys: pytest.CaptureFixture[str],
+) -> None:
+    runner = runpy.run_path(str(REPO_ROOT / "scripts" / "qualify_release_commit.py"))
+    receipt = tmp_path / "receipt-pytest.json"
+    receipt.write_text("previous success", encoding="utf-8")
+    mask = os.umask(0o022)
+    try:
+        with pytest.raises(SystemExit) as error:
+            runner["main"](["--output-dir", str(tmp_path), "--resume", f"--pytest-arg={option}"])
+    finally:
+        os.umask(mask)
+    assert error.value.code == 2 and "reporting options only" in capsys.readouterr().err
+    assert not receipt.exists()
+
+
+def test_concurrent_release_waves_cannot_sign_another_partition(tmp_path: Path) -> None:
+    import time
+
+    repo = _clean_release_repo(tmp_path, {
+        "test_pair.py": "def test_a(): pass\ndef test_b(): pass\n",
+        "conftest.py": """
+import os, time
+from pathlib import Path
+
+def pytest_unconfigure(config):
+    if marker := os.environ.get("RELEASE_WAVE_MARKER"):
+        barrier = Path(marker)
+        barrier.write_text(str(config.option.xmlpath), encoding="utf-8")
+        deadline = time.monotonic() + 60
+        while not barrier.with_suffix(".go").exists():
+            assert time.monotonic() < deadline
+            time.sleep(0.05)
+""",
+    })
+    out = tmp_path / "qualification"
+    marker = tmp_path / "first"
+    command = [
+        sys.executable, str(REPO_ROOT / "scripts" / "qualify_release_commit.py"),
+        "--repo-root", str(repo), "--output-dir", str(out), "--shards",
+    ]
+    with subprocess.Popen(
+        [*command, "1"], env={**os.environ, "RELEASE_WAVE_MARKER": str(marker)},
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    ) as first:
+        try:
+            deadline = time.monotonic() + 60
+            while not marker.exists() and first.poll() is None and time.monotonic() < deadline:
+                time.sleep(0.05)
+            assert marker.is_file()
+            # A waiter must fail before deleting or replacing the first wave's evidence.
+            second = subprocess.run([*command, "2"], capture_output=True, text=True, timeout=45)
+        finally:
+            marker.with_suffix(".go").touch()
+            stdout, stderr = first.communicate(timeout=45)
+        assert first.returncode == 0, stdout + stderr
+
+    resumed = subprocess.run([*command, "1", "--resume"], capture_output=True, text=True, timeout=45)
+    assert resumed.returncode == 0, resumed.stdout + resumed.stderr
+    assert json.loads(resumed.stdout)["summary"]["passed_count"] == 2
+    assert second.returncode != 0 and "output directory is busy" in second.stderr
+    # The child cannot publish late into a new wave even if its parent is interrupted.
+    child_xml = Path(marker.read_text(encoding="utf-8"))
+    assert child_xml.parent != out and not child_xml.exists()
+    first_shard, = json.loads((out / "pytest-shards-process-summary.json").read_text())["shards"]
+    assert first_shard["resumed"] is True and not (out / "pytest-shard-2.xml").exists()
+
+
 def test_release_shards_freeze_implicit_timings_and_resume_the_same_partition(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -880,8 +953,7 @@ def test_release_shards_freeze_implicit_timings_and_resume_the_same_partition(
                 sys.executable, str(REPO_ROOT / "scripts" / "qualify_release_commit.py"),
                 "--repo-root", str(repo), "--output-dir", str(out),
                 "--shards", "2", "--max-workers", "1", "--resume",
-                # A forwarded group must not make both workers run the first shard.
-                "--pytest-arg=--group=1",
+                "--pytest-arg=--tb=short",
             ],
             cwd=REPO_ROOT, capture_output=True, text=True,
         )

@@ -10,6 +10,7 @@ import hashlib
 import importlib.util
 import json
 import os
+import re
 import shutil
 import stat
 import subprocess
@@ -19,6 +20,7 @@ import time
 import tomllib
 import xml.etree.ElementTree as ET
 from collections.abc import Mapping, Sequence
+from contextlib import ExitStack
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -34,7 +36,7 @@ from loopx.control_plane.testing.release_commit_qualification import (  # noqa: 
     collect_release_source_identity,
     validate_release_verify_tree,
 )
-from loopx.file_lock import write_bytes_atomic  # noqa: E402
+from loopx.file_lock import LockAcquireTimeoutError, exclusive_file_lock, write_bytes_atomic  # noqa: E402
 
 PYTEST_SUMMARY_SCHEMA_VERSION = EXPECTED_RESULT_SCHEMA_BY_QUALIFICATION["pytest"]
 _STRIPPED_ENV_PREFIXES = ("CODEX_", "LOOPX_", "ANTIGRAVITY_")
@@ -429,7 +431,9 @@ def shard_selection_fingerprint(
     )
 
 
-def _junit_report(path: Path) -> tuple[str, dict[str, int]] | None:
+def _junit_report(
+    path: Path, *, publish_to: Path | None = None,
+) -> tuple[str, dict[str, int]] | None:
     """Hash and count the same pytest report, including skip-only shards."""
     try:
         raw = path.read_bytes()
@@ -449,6 +453,8 @@ def _junit_report(path: Path) -> tuple[str, dict[str, int]] | None:
         return None
     if not (passed or failed or skipped):
         return None
+    if publish_to is not None:
+        write_bytes_atomic(publish_to, raw)
     return hashlib.sha256(raw).hexdigest(), {
         "passed_count": passed, "failed_count": failed, "skipped_count": skipped,
     }
@@ -577,6 +583,8 @@ def run_preflight(
     git_ref: str,
     runtime_stopper: Any,
 ) -> dict[str, Any]:
+    published = output_dir / "preflight.xml"
+    published.unlink(missing_ok=True)
     changed = git_changed_paths_since(repo_root, git_ref)
     selected = select_preflight_tests(changed, repo_root=repo_root)
     receipt: dict[str, Any] = {
@@ -602,7 +610,7 @@ def run_preflight(
         "tmp_path_retention_policy=failed",
         "-o",
         f"cache_dir={root / 'pytest-cache'}",
-        "--junitxml=" + str(output_dir / "preflight.xml"),
+        "--junitxml=" + str(root / "report.xml"),
         *selected,
     ]
     start = time.perf_counter()
@@ -614,6 +622,7 @@ def run_preflight(
     finally:
         if runtime_stopper is not None:
             runtime_stopper(root)
+    _junit_report(root / "report.xml", publish_to=published)
     receipt["wall_seconds"] = time.perf_counter() - start
     receipt["exit_code"] = result.returncode
     if result.returncode == 0:
@@ -681,9 +690,10 @@ def _run_shard(
     ]
     if (repo_root / "scripts" / "ci" / "pytest_timing.py").is_file():
         cmd.extend(["-p", "scripts.ci.pytest_timing", "--ci-stall-after", "120"])
-    # pytest uses the last occurrence. Keep shard coordinates and timing inputs
-    # under the same owner as the selection fingerprint, even with forwarded flags.
-    cmd.extend(["--junitxml=" + str(xml_path), *extra_pytest_args])
+    # A child may outlive its runner. Only the parent holding the output
+    # lock can publish evidence from this attempt's private directory.
+    attempt_xml = root / "report.xml"
+    cmd.extend([*extra_pytest_args, "--junitxml=" + str(attempt_xml)])
     if split_algorithm is not None:
         # Always specify a private path, even when no seed existed at wave start.
         if store_durations:
@@ -721,6 +731,7 @@ def _run_shard(
         if runtime_stopper is not None:
             runtime_stopper(root)
     try:
+        report = _junit_report(attempt_xml, publish_to=xml_path)
         measured = timings.read_bytes() if result.returncode == 0 and store_durations else None
     finally:
         if result.returncode == 0 or not keep_failed_namespaces:
@@ -728,7 +739,6 @@ def _run_shard(
             cleanup = "removed_after_runtime_shutdown"
         else:
             cleanup = "retained_for_diagnosis"
-    report = _junit_report(xml_path)
     receipt: dict[str, Any] = {
         "source": dict(source),
         "current_source": current_source,
@@ -747,7 +757,7 @@ def _run_shard(
     if measured is not None:
         write_bytes_atomic(timing_cache, measured)
         receipt["timings_sha256"] = hashlib.sha256(measured).hexdigest()
-    summary_path.write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
+    write_bytes_atomic(summary_path, (json.dumps(receipt, indent=2) + "\n").encode())
     return {**receipt, "counts": report[1] if report else {}}, measured
 
 
@@ -813,7 +823,7 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--extra-bin-dir", type=Path, action="append", default=[])
     parser.add_argument(
         "--pytest-arg", type=str, action="append", default=[],
-        help="Forward an argument to pytest. Runner-managed shard and timing options take precedence.",
+        help="Forward a reporting option such as --tb=short, -ra or --durations=20. Run custom selections directly with pytest.",
     )
     parser.add_argument("--no-keep-failed-namespaces", action="store_true")
     parser.add_argument(
@@ -829,6 +839,18 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = _parser()
     args = parser.parse_args(argv)
     output_dir = args.output_dir.expanduser().resolve()
+    output_dir.mkdir(parents=True, exist_ok=True)
+    with ExitStack() as stack:
+        try:
+            stack.enter_context(exclusive_file_lock(
+                output_dir / ".qualification", timeout_seconds=0, operation="release-qualification",
+            ))
+        except LockAcquireTimeoutError:
+            parser.error("release output directory is busy. Wait for that run or use another directory.")
+        return _qualify(parser, args, output_dir)
+
+
+def _qualify(parser: argparse.ArgumentParser, args: argparse.Namespace, output_dir: Path) -> int:
     # A full retry supersedes its aggregate even if preparation or preflight fails.
     # Keep individual shard evidence for validated resume and standalone checks.
     pytest_receipt = output_dir / "receipt-pytest.json"
@@ -845,9 +867,18 @@ def main(argv: Sequence[str] | None = None) -> int:
         parser.error("--only-preflight cannot qualify release packs")
     if args.only_preflight and not args.preflight_since:
         parser.error("--only-preflight requires --preflight-since")
+    # Hashing arbitrary argv cannot freeze response files, external ini
+    # options, selectors or plugins. Only standalone reporting options are
+    # meaningful for a full-suite receipt. Validate before launching any lane.
+    for arg in args.pytest_arg:
+        if not re.fullmatch(
+            r"-q+|-v+|-s|-l|-r[a-zA-Z]+|--quiet|--verbose|--showlocals|--disable-warnings|--no-header"
+            r"|--no-summary|--tb=(?:auto|long|short|line|native|no)|--color=(?:yes|no|auto)"
+            r"|--durations=[0-9]+|--durations-min=[0-9]+(?:[.][0-9]+)?", arg,
+        ):
+            parser.error("release --pytest-arg accepts reporting options only. Run custom selections with pytest.")
     shards, workers = _pytest_layout(args.shards, args.max_workers)
     repo_root = args.repo_root.expanduser().resolve()
-    output_dir.mkdir(parents=True, exist_ok=True)
     python_bin = Path(os.path.abspath(os.fspath(args.python.expanduser())))
     extra_bins = [path.expanduser().resolve() for path in args.extra_bin_dir]
 
@@ -972,9 +1003,6 @@ def main(argv: Sequence[str] | None = None) -> int:
         "completed_at": completed_at,
         "summary": counts,
     }
-    pytest_receipt.write_text(
-        json.dumps(receipt_payload, indent=2) + "\n", encoding="utf-8"
-    )
     shards_summary = {
         "source": source,
         "shards": sorted(results, key=lambda row: int(row["group"])),
@@ -986,6 +1014,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     (output_dir / "pytest-shards-process-summary.json").write_text(
         json.dumps(shards_summary, indent=2) + "\n", encoding="utf-8"
     )
+    write_bytes_atomic(pytest_receipt, (json.dumps(receipt_payload, indent=2) + "\n").encode())
     print(json.dumps(receipt_payload, indent=2))
     return 0 if receipt_payload["status"] == "passed" else 1
 

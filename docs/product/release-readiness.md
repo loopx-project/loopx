@@ -1469,6 +1469,13 @@ same clean commit, tree, partition and pytest selection. Keep the input
 a separate file. A missing or mismatched timing cache causes only that
 group to rerun when recording durations.
 
+Use a separate output directory for each concurrent run. The runner rejects
+a second writer before touching the first run’s receipts. For full-suite
+qualification, `--pytest-arg` accepts reporting options such as
+`--pytest-arg=--tb=short` and `--pytest-arg=--durations=20`. Run custom
+selections, argument files, plugins and external configurations directly
+with pytest for local diagnosis.
+
 Keep
 `scripts/qualify-doubao-model-behavior-live.py` or `scripts/qualify-deepseek-model-behavior-live.py` (`--max-workers 6` by default)
 concurrent with network/CPU lanes without mutating the clean candidate tree.
