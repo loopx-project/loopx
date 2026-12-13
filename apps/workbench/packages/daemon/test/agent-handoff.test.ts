@@ -66,7 +66,7 @@ async function setup(t: TestContext, host: 'agy' | 'pi' = 'agy') {
   writeFileSync(registry, JSON.stringify({ goals: [{ id: 'book', repo: dir, attachment: row }] }));
   const registryGoal = () => JSON.parse(readFileSync(registry, 'utf8')).goals[0];
   const patchGoal = (patch: object) => writeFileSync(registry, JSON.stringify({ goals: [{ ...registryGoal(), ...patch }] }));
-  const facts = { selectorWait: undefined as Promise<void> | undefined, selectorStatus: 0, state: pi ? 'unknown' : 'idle', reason: pi ? 'unsupported_host' : '', repause: false, clash: false, peerState: '', peerAfter: '', peerDrift: false, incomplete: false, read: true, late: false, changedModel: false,
+  const facts = { preparationIds: [] as string[], selectorWait: undefined as Promise<void> | undefined, selectorStatus: 0, state: pi ? 'unknown' : 'idle', reason: pi ? 'unsupported_host' : '', repause: false, clash: false, peerState: '', peerAfter: '', peerDrift: false, incomplete: false, read: true, late: false, changedModel: false,
     enableFailure: 0, noReadback: false, afterReleaseRead: undefined as (() => void) | undefined, reread: false, subscription: '', denySlot: false, driftSlot: false, native: true, preflight: 'eligible', prepares: 0, failReadback: false, lostAck: false, enables: 0, opens: 0, turns: 0, instance: 'edition', actor: 'writer' };
   const target = { last_activity_at: new Date(Date.now() - 5_000).toISOString(), goal_id: 'book', managed_agent_id: 'writer', channel_id: 'agent.writer', session_id: receiver,
     goal_instance_id: 'edition', session_mode: 'managed_runtime', agent_id: 'codex', executor_endpoint_id: 'codex',
@@ -138,6 +138,7 @@ async function setup(t: TestContext, host: 'agy' | 'pi' = 'agy') {
       case '/api/chat/sessions/' + receiver + '/turns': {
         const turn_id = randomUUID().replaceAll('-', '');
         facts.turns++;
+        facts.preparationIds.push(turn_id);
         assert.equal(released, facts.reread ? true : undefined);
         assert.doesNotMatch(body.message, /Review chapter|Found typos|Final copy/);
         const match = /'session' '([^']+)' read_slice (\d+)\n/.exec(body.message)!;
@@ -581,6 +582,9 @@ for (const kind of ['PLANNER_RESPONSE', 'TOOL_RESULT']) {
     assert.equal(result.handoff.phase, 'completed');
     assert.equal(result.handoff.sessionId, receiver);
     assert.equal(result.handoff.revision, fresh.revision);
+    assert.deepEqual(result.handoff.priorPreparationTurnIds, facts.preparationIds.slice(0, 2));
+    assert.equal(result.handoff.turnId, facts.preparationIds[2]);
+    assert.deepEqual(new LoopxService(deps).binding(thread.id)?.handoff?.priorPreparationTurnIds, facts.preparationIds.slice(0, 2));
     assert.deepEqual([facts.opens, facts.turns, facts.enables], [1, 3, 1]);
     // Replay checks host cleanup again (including a loaded watchdog), but cannot remove a binding twice.
     assert.deepEqual([registryGoal().calls, registryGoal().writes], [2, 1]);

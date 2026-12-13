@@ -321,8 +321,11 @@ test('a link opens only the bound receiver, shows live progress and keeps owner 
     });
     if (path === base + '/received') return Response.json({
       ok: true, session, schema_version: 'loopx_chat_store_v1', messages: [
+        { role: 'user', turn_id: 'earlier', message_id: 'initial', text: 'Initial preparation' },
+        { role: 'agent', turn_id: 'earlier', message_id: 'initialProof', text: 'Earlier answer\nHANDOFF_READ ' + 'c'.repeat(64) },
         { role: 'user', turn_id: 'receipt', message_id: 'handoff', text: 'Receiver instructions' },
         { role: 'agent', turn_id: 'receipt', message_id: 'proof', text: 'Adopted\nHANDOFF_READ ' + 'd'.repeat(64) },
+        { role: 'user', turn_id: 'latest', message_id: 'followup', text: 'Check the original chapter' },
         { role: 'agent', turn_id: 'latest', message_id: 'answer', text: 'Latest chapter delivered' },
       ],
     });
@@ -332,17 +335,19 @@ test('a link opens only the bound receiver, shows live progress and keeps owner 
   let opened = false;
   let ui!: ReactTestRenderer;
   await act(async () => { ui = create(React.createElement(ManagedConversation, {
-    threadId: 'old', handoff: { ...handoff, subscriptionSlot: 'private-slot' },
+    threadId: 'old', handoff: { ...handoff, priorPreparationTurnIds: ['earlier'], subscriptionSlot: 'private-slot' },
     active: true, readOnly: true, token: 'test', onOpened: () => { openedCount++; }, onSource: () => { opened = true; },
   })); });
   t.after(async () => { await act(async () => ui.unmount()); });
   const text = () => JSON.stringify(ui.toJSON());
+  assert.match(text(), /Earlier answer/);
+  assert.match(text(), /Check the original chapter/);
   assert.match(text(), /Latest chapter delivered/);
   assert.equal(openedCount, 1);
   assert.deepEqual(foreground, [reads[0].slice(4), base + '/received']);
   assert.ok(text().includes(tr('loopx.handoff.turnLimit', 8)));
   assert.ok(text().includes(tr('loopx.handoff.linkReadOnly')));
-  assert.doesNotMatch(text(), /internal-route|private-slot|Receiver instructions|HANDOFF_READ|data-managed-(continue|advance)/);
+  assert.doesNotMatch(text(), /internal-route|private-slot|Initial preparation|Receiver instructions|HANDOFF_READ|data-managed-(continue|advance)/);
   assert.equal(ui.root.findAllByType('textarea').length, 0);
   const sourceButton = ui.root.findByProps({ role: 'group', 'aria-label': tr('loopx.handoff.managed') });
   sourceButton.findAllByType('button').find(b => b.children.includes(tr('loopx.attached.source')))!.props.onClick();

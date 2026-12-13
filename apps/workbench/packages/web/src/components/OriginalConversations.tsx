@@ -331,6 +331,8 @@ function AgentConversations({
   const canInspect = canManage || Boolean(readOnly && initial && view.kind === 'history');
   const handoff = selected && handoffs?.find(h => h.sessionId === selected.sessionId && h.source.goalId === goalId
     && h.source.agentId === agentId && h.source.goalInstanceId === selected.instance);
+  const preparationIds = new Set(handoff?.priorPreparationTurnIds);
+  if (handoff?.turnId) preparationIds.add(handoff.turnId);
 
   // Main directory & idle-history polling effect (pauses automatically while SSE streams an active turn).
   useEffect(() => {
@@ -891,13 +893,13 @@ function AgentConversations({
         {message.role === 'user' ? <div className="bubble">
           <ConversationImages images={message.images} />
           {message.origin === 'native_loopx' && <span className="term-chip">LoopX</span>}
-          {handoff?.turnId && message.turnId === handoff.turnId
+          {handoff && message.turnId && preparationIds.has(message.turnId)
             ? readOnly ? t('loopx.attached.details') : <details className="handoff-details"><summary>{t('loopx.attached.details')}{!initial && <> · {handoff.model} · {handoff.effort}</>}</summary>
                 <pre>{message.text}</pre></details>
             : <ChatMessagePreview text={message.text}>{message.text}</ChatMessagePreview>}
         </div> : message.role === 'error'
           ? turnError(message, index < lastAnswer ? view.messages[lastAnswer] : undefined)
-          : handoff?.phase === 'completed' && handoff.turnId && message.turnId === handoff.turnId
+          : handoff?.phase === 'completed' && message.turnId && preparationIds.has(message.turnId)
             ? <EntityMarkdown className="markdown original-answer" text={message.text.replace(/\nHANDOFF_READ [0-9a-f]{64}\s*$/, '')} />
           : <TurnResultMessage text={message.text}><EntityMarkdown className="markdown original-answer" text={message.text} /></TurnResultMessage>}
         {message.createdAt && Number.isFinite(Date.parse(message.createdAt)) &&

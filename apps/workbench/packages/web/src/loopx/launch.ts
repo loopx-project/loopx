@@ -11,6 +11,7 @@ export interface AgentHandoff {
   source: { goalId: string; agentId: string; goalInstanceId: string | null };
   sessionId?: string;
   turnId?: string;
+  priorPreparationTurnIds?: string[];
   model: string;
   effort: string;
 }
