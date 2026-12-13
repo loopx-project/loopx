@@ -132,6 +132,7 @@ def execute_turn_run_once(
     native_session_binding_resolver: Callable[[Mapping[str, Any]], dict[str, Any]] | None = None,
     native_host_usage_readback: Callable[[], Mapping[str, Any] | None] | None = None,
     native_completion_lease_resolver: Callable[[], Mapping[str, Any]] | None = None,
+    native_spend_confirmation_only: bool = False,
     native_task_validator: Callable[[Mapping[str, Any], Mapping[str, Any]], Mapping[str, Any]] | None = None,
     recorded_execution_context: dict[str, Any] | None = None,
     cli_start_replay: CliStartReplay | None = None,
@@ -288,7 +289,7 @@ def execute_turn_run_once(
             replan_obligation_id_from_packet(
                 execution_context["replan_action_packet"]
             )
-            if replan_guard_scoped
+            if replan_guard_scoped and not settlement_identity.work_lane_obligation_id
             else None
         )
 
@@ -414,6 +415,7 @@ def execute_turn_run_once(
                 delivery_workspace_path=delivery_workspace_path,
                 task_lease_proof=task_lease_proof,
                 rebound_lease_active=rebound_lease_active,
+                expected_writeback_source=(cached_completion_lease or {}).get("expected_writeback_source"),
                 retry_failed_turn=bool(args.retry_failed_turn),
                 no_global_sync=bool(args.no_global_sync),
                 goal_ref=goal_ref,
@@ -821,6 +823,7 @@ def execute_turn_run_once(
             spend_resolver,
             terminal_closeout_resolver,
         ) = build_turn_settlement_resolvers(
+            spend_confirmation_only=native_spend_confirmation_only,
             goal_id=args.goal_id,
             registry_path=registry_path,
             runtime_root=runtime_root,
@@ -951,6 +954,7 @@ def execute_turn_run_once(
             spend=spend if args.execute else None,
             writeback_resolver=writeback_resolver if args.execute else None,
             spend_resolver=spend_resolver if args.execute else None,
+            spend_confirmation_only=native_spend_confirmation_only,
             terminal_closeout_resolver=(
                 terminal_closeout_resolver if args.execute else None
             ),

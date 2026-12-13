@@ -1407,6 +1407,7 @@ export function createHttpServer(deps: HttpDeps): Server {
       return sendJson(res, 200, {
         grants: deps.stewardLedger.supervision.listTaskGrants({
           activeOnly: url.searchParams.get('activeOnly') === 'true',
+          taskId: url.searchParams.get('taskId')?.trim(),
         }),
       });
     }
@@ -1440,7 +1441,8 @@ export function createHttpServer(deps: HttpDeps): Server {
       if (!deps.stewardLedger) throw new HttpError(404, 'steward supervision unavailable');
       const goalId = url.searchParams.get('goalId')?.trim() || null;
       const parentThreadId = url.searchParams.get('parentThreadId')?.trim() || null;
-      const policy = deps.stewardLedger.supervision.getLoopSupervisionPolicy({ goalId, parentThreadId });
+      const scope = deps.stewardLedger.dispatch.resolveMainScope({ goalId, parentThreadId });
+      const policy = deps.stewardLedger.supervision.getLoopSupervisionPolicy(scope);
       if (!policy) throw new HttpError(400, 'loop_scope_required');
       return sendJson(res, 200, policy);
     }
@@ -1809,6 +1811,7 @@ export function createHttpServer(deps: HttpDeps): Server {
       const offThreads = manager.subscribe((ev) => {
         if (GLOBAL_EVENT_TYPES.has(ev.type)) writeEvent(res, ev);
       });
+      const offActivity = localSessions?.isEnabled() ? deps.loopx?.watchManagedActivity() : undefined;
       // Schedule changes ride the same stream: the list page refreshes like the thread list does.
       const offSchedules = scheduler?.subscribe(() =>
         writeEvent(res, { threadId: '', seq: 0, turnId: null, type: 'schedules.changed', ts: new Date().toISOString(), data: {} }),
@@ -1819,6 +1822,7 @@ export function createHttpServer(deps: HttpDeps): Server {
       );
       return finishStream(req, res, () => {
         offThreads();
+        offActivity?.();
         offSchedules?.();
         offExtensions?.();
       });

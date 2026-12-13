@@ -16,6 +16,7 @@ import hashlib
 import json
 import math
 from pathlib import Path
+import secrets
 from typing import Any
 
 from ...hosts.capabilities import NativeSessionFile
@@ -24,8 +25,10 @@ from ...hosts.oar_client import (
     OarHostError,
     OarSessionClient,
     default_oar_client,
+    is_oar_root_event,
     run_guarded_oar_turn,
 )
+from ..content_digest import BARE_SHA256_PATTERN
 from ..quota.turn_envelope import turn_host_lineage
 from ..goals.first_party_host_admission import (
     FirstPartyHostGoalAdmission,
@@ -139,6 +142,61 @@ def _require_oar_turn_completed(
         )
 
 
+_OAR_COMPACTION_EVENT_KINDS = frozenset(
+    {
+        "context_compaction",
+        "contextCompaction",
+        "compacted",
+        "session.context_compaction",
+        "thread/compacted",
+    }
+)
+
+
+def _oar_event_indicates_compaction(event: object, session_id: str) -> bool:
+    """The OAR host forwards the projected event for both root and child sessions."""
+    if not isinstance(event, Mapping):
+        return False
+    kind = event.get("kind")
+    if kind == "compaction_ended":
+        return is_oar_root_event(event, session_id) and event.get("outcome") == "completed"
+    if ("agentPath" in event or "sessionId" in event) and not is_oar_root_event(event, session_id):
+        return False
+    # Older adapters report a direct notification. Never interpret the contents of a tool event.
+    tag = kind or event.get("type") or event.get("event") or event.get("method")
+    if tag is None:
+        return event.get("compacted") is True or event.get("compaction_observed") is True
+    return isinstance(tag, str) and tag in _OAR_COMPACTION_EVENT_KINDS
+
+
+def _build_oar_model_delivery(
+    *,
+    runtime_root: Path,
+    resolved_runtime: str,
+    native_session_id: str,
+    session_scope: str,
+    authority: Mapping[str, Any],
+    permission_mode: str,
+    profile_digest: str,
+    turn_key: str,
+    epoch: str,
+) -> Any:
+    if not native_session_id or not isinstance(authority.get("_work_identity"), Mapping):
+        return None
+    from .session_context import managed_session_model_delivery
+
+    return managed_session_model_delivery(
+        root=runtime_root / "context-delivery",
+        host=f"oar:{resolved_runtime}",
+        native_session=native_session_id,
+        session_id=session_scope,
+        identity=authority["_work_identity"],
+        policy={"permission_mode": permission_mode, "profile_digest": profile_digest},
+        capture_id=turn_key,
+        epoch=epoch,
+    )
+
+
 def run_oar_turn_host(
     request: Mapping[str, Any],
     *,
@@ -243,7 +301,7 @@ def run_oar_turn_host(
     observed_id = opened.get("native_session_id")
     native_session_id = observed_id if isinstance(observed_id, str) else ""
 
-    def store_session(native_id: str) -> None:
+    def store_session(native_id: str, epoch: str) -> None:
         nonlocal original
         if not native_id:
             return
@@ -252,7 +310,7 @@ def run_oar_turn_host(
             nonlocal original
             original = _store_codex_cli_session(
                 runtime_root, lineage=lineage, session_scope=session_scope, host="oar",
-                session_id=native_id, goal_ref=request.get("goal_ref"),
+                session_id=native_id, goal_ref=request.get("goal_ref"), context_epoch=epoch,
                 session_profile_digest=profile_digest, session_file=session_file,
                 expected_document=original,
             )
@@ -268,47 +326,43 @@ def run_oar_turn_host(
         else None
     )
 
+    compaction_observed = False
+    # Reserve a cold generation in the binding before the prompt can run.
+    # The offered context uses the last confirmed generation. Only a completed,
+    # uncompacted Turn can make that generation eligible for the next delta.
+    delivered_epoch = binding.get("context_epoch") if binding else None
+    if not isinstance(delivered_epoch, str) or not BARE_SHA256_PATTERN.fullmatch(delivered_epoch):
+        delivered_epoch = secrets.token_hex(32)
+    reserved_epoch = secrets.token_hex(32)
     try:
         if resume_id and native_session_id != resume_id:
             raise BuiltInHostError("OAR did not resume the selected native session", failure_kind="contract_rejected")
-        store_session(native_session_id)
-        deliver_model_input = None
-        if native_session_id and isinstance(authority.get("_work_identity"), Mapping):
-            from .session_context import managed_session_model_delivery
+        store_session(native_session_id, reserved_epoch)
 
-            deliver_model_input = managed_session_model_delivery(
-                root=runtime_root / "context-delivery",
-                host=f"oar:{resolved_runtime}",
-                native_session=native_session_id,
-                session_id=session_scope,
-                identity=authority["_work_identity"],
-                policy={"permission_mode": permission_mode, "profile_digest": profile_digest},
-                capture_id=str(request["turn_key"]),
-                epoch=native_session_id,
-            )
+        def _observe_oar_event(event: object) -> None:
+            nonlocal compaction_observed
+            if _oar_event_indicates_compaction(event, native_session_id):
+                compaction_observed = True
+
+        deliver_model_input = _build_oar_model_delivery(
+            runtime_root=runtime_root,
+            resolved_runtime=resolved_runtime,
+            native_session_id=native_session_id,
+            session_scope=session_scope,
+            authority=authority,
+            permission_mode=permission_mode,
+            profile_digest=profile_digest,
+            turn_key=str(request["turn_key"]),
+            epoch=delivered_epoch,
+        )
         prompt_text = render_prompt(authority, deliver_model_input=deliver_model_input)
         prompt: dict[str, object] = {"sessionKey": session_key, "input": prompt_text}
-        if isinstance(client, OarSessionClient):
-            prompt_result = client.run_guarded_turn(
-                session_key,
-                prompt,
-                deadline=deadline,
-                launch_guard=launch_ctx if goal_admission is not None else None,
-                check_running=check_running_cb,
-                check_interval=_RUNNING_GOAL_CHECK_SECONDS,
-                watcher_name=f"loopx-oar-turn-{resolved_runtime}-watch",
-            )
-        else:
-            prompt_result = run_guarded_oar_turn(
-                client,
-                session_key,
-                prompt,
-                deadline=deadline,
-                launch_guard=launch_ctx if goal_admission is not None else None,
-                check_running=check_running_cb,
-                check_interval=_RUNNING_GOAL_CHECK_SECONDS,
-                watcher_name=f"loopx-oar-turn-{resolved_runtime}-watch",
-            )
+        prompt_result = run_guarded_oar_turn(
+            client, session_key, prompt, deadline=deadline, on_event=_observe_oar_event,
+            launch_guard=launch_ctx if goal_admission is not None else None,
+            check_running=check_running_cb, check_interval=_RUNNING_GOAL_CHECK_SECONDS,
+            watcher_name=f"loopx-oar-turn-{resolved_runtime}-watch",
+        )
     except FirstPartyHostRuntimeRejected:
         raise
     except OarHostError as exc:
@@ -330,7 +384,11 @@ def run_oar_turn_host(
     final_id = prompt_result.get("native_session_id")
     if final_id is not None and (not isinstance(final_id, str) or (native_session_id and final_id != native_session_id)):
         raise BuiltInHostError("OAR native session identity changed during Turn", failure_kind="contract_rejected")
-    store_session(final_id or native_session_id)
+    compacted = (
+        compaction_observed or prompt_result.get("compacted") is True
+        or prompt_result.get("compaction_observed") is True
+    )
+    store_session(final_id or native_session_id, reserved_epoch if compacted else delivered_epoch)
 
     raw_text = str(prompt_result.get("text") or "")
     parsed = parse_model_json(raw_text)

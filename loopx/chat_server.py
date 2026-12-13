@@ -769,15 +769,15 @@ class ChatRequestHandler(
     @effect_runtime_request_scope()
     def _session_snapshot(self, session_id: str) -> None:
         try:
-            selection = parse_chat_history_selection(parse_qs(urlparse(self.path).query, keep_blank_values=True))
             store = self.server.chat_store
+            query = parse_qs(urlparse(self.path).query, keep_blank_values=True)
+            selection = parse_chat_history_selection(query, store=store, session_id=session_id)
             session = prepare_chat_history_session(store, session_id, selection,
                 recover_turn=self.server.runtime_controller.recover_exited_turn)
             media = self.server.private_media_history
             contexts = getattr(self.server.runtime_controller, "project_contexts", None)
-            bindings = getattr(contexts, "conversation_bindings", None)
             scoped = selection["turn_id"] is not None or selection["report_message_id"] is not None
-            markers = [] if scoped else media.read(store, bindings, session)
+            markers = [] if scoped else media.read(store, getattr(contexts, "conversation_bindings", None), session)
             payload = read_chat_history_selection(
                 self.server.runtime_controller.coordination_runtime_root, store, session_id,
                 registry=self.server.registry_path, selection=selection,
@@ -841,10 +841,10 @@ class ChatRequestHandler(
 
     def _list_sessions(self) -> None:
         query = parse_qs(urlparse(self.path).query, keep_blank_values=True)
-        if "managed_agent_id" in query:
+        if "managed_agent_id" in query or "session_id" in query:
             # Agent registration is distinct from the executor's agent_id. Reuse Core's exact identity admission.
             from .capabilities.native_chat.steward_managed_mode import registered_managed_session_identity
-            if (set(query) != {"goal_id", "managed_agent_id"}
+            if (set(query) - {"session_id"} != {"goal_id", "managed_agent_id"}
                     or any(len(values) != 1 or not values[0] for values in query.values())):
                 return self._send_error("select one exact registered Goal and Agent", status=400)
             goal_id, managed_agent_id = query["goal_id"][0], query["managed_agent_id"][0]
@@ -853,17 +853,22 @@ class ChatRequestHandler(
                 # separately admits its private checkout before starting work.
                 identity = registered_managed_session_identity(registry_path=self.server.registry_path,
                     goal_id=goal_id, agent_id=managed_agent_id)
+                store = self.server.chat_store
+                # A bound sidebar already knows the receiver. Never enumerate siblings to refresh one row.
+                selected = query.get("session_id")
+                rows = ([{"session_id": selected[0]}] if selected else
+                        store.list_sessions(goal_id=goal_id, channel_id=identity["channel_id"]))
                 sessions = []
-                for row in self.server.chat_store.list_sessions(goal_id=goal_id, channel_id=identity["channel_id"]):
-                    session = self.server.chat_store.load_session(row["session_id"])
-                    if not session or session.get("managed_agent_id") != managed_agent_id:
+                for row in rows:
+                    session = store.load_session(row["session_id"])
+                    if not session or session.get("session_id") != row["session_id"] or session.get("managed_agent_id") != managed_agent_id:
                         continue
                     try:
                         registered_managed_session_identity(registry_path=self.server.registry_path,
                             goal_id=goal_id, agent_id=managed_agent_id, session=session)
                     except (ValueError, RuntimeError):
                         continue
-                    sessions.append(row)
+                    sessions.append(store.public_session(session) if selected else row)
                 return self._send_json({"ok": True, "schema_version": "loopx_chat_session_list_v1",
                     "goal_id": goal_id, "managed_agent_id": managed_agent_id,
                     "goal_instance_id": identity["goal_instance_id"], "sessions": sessions})

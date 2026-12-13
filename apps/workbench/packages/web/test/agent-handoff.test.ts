@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import * as React from 'react';
 import { act, create, type ReactTestRenderer } from 'react-test-renderer';
-import type { AgentHandoff } from '../src/loopx/launch';
+import { hasLinkedReceiver, type AgentHandoff } from '../src/loopx/launch';
 import { isLoopxRow } from '../src/sidebar';
 import type { Thread } from '../src/api';
 
@@ -27,6 +27,7 @@ test('the same loop row opens its exact managed conversation and keeps the verif
   let enabled = false;
   let pendingAccount = false;
   let readOnlyWait = false;
+  let turnLimit: unknown;
   t.mock.method(globalThis, 'fetch', async (path: string, init: RequestInit) => {
     if (path.endsWith('/native-turn') && init.method === 'POST') {
       rechecks.push(JSON.parse(String(init.body)));
@@ -36,10 +37,12 @@ test('the same loop row opens its exact managed conversation and keeps the verif
     reads.push(path);
     if (path.includes('native-turn?')) return Response.json({ ok: true, available: true, session_id: 'received',
       continue_goal: enabled, managed_agent_id: 'editor', reply_routes: ['group_a', 'group_b'],
-      continuation: readOnlyWait ? { state: 'retained_wait', checked_at_ms: Date.now(), task_read_only: true }
+      message_read_only: enabled,
+      continuation: turnLimit !== undefined ? { state: 'turn_limit', max_turns: turnLimit, checked_at_ms: Date.now() }
+        : readOnlyWait ? { state: 'retained_wait', checked_at_ms: Date.now(), task_read_only: true }
         : pendingAccount ? { state: 'waiting', checked_at_ms: Date.now(), reason: 'model_auth_unavailable' }
         : { state: 'workspace_required', checked_at_ms: Date.now() - 150_000 } });
-    if (path.endsWith('?goal_id=book&managed_agent_id=editor')) {
+    if (path.endsWith('?goal_id=book&managed_agent_id=editor&session_id=received')) {
       const sibling = { ...session, session_id: 'sibling' };
       return Response.json({ ok: true, schema_version: 'loopx_chat_session_list_v1', goal_id: 'book',
         managed_agent_id: 'editor', goal_instance_id: 'edition', sessions: current ? [sibling, session] : [sibling] });
@@ -90,6 +93,21 @@ test('the same loop row opens its exact managed conversation and keeps the verif
   const retained = ui.root.findByProps({ className: 'original-continuation-note' });
   assert.ok(retained.findByType('span').children.includes(tr('loopx.handoff.readOnlyWait')));
   assert.equal(retained.findAllByType('button').length, 0);
+  turnLimit = 5;
+  await act(async () => ui.update(element(false)));
+  await act(async () => ui.update(element(true)));
+  const capped = ui.root.findByProps({ className: 'original-continuation-note' });
+  assert.ok(capped.findByType('span').children.includes(tr('loopx.handoff.turnLimit', 5)));
+  assert.equal(capped.findAllByType('button').length, 0);
+  assert.equal(ui.root.findByProps({ 'data-managed-advance': 'true' }).props.disabled, false);
+  assert.equal(ui.root.findByProps({ 'data-managed-continue': 'true' }).props['aria-checked'], true);
+  assert.ok(ui.root.findByProps({ className: 'original-composer' }).findByProps({ type: 'submit' })
+    .children.includes(tr('loopx.original.askReadOnly')));
+  turnLimit = '5';
+  await act(async () => ui.update(element(false)));
+  await act(async () => ui.update(element(true)));
+  assert.ok(!text().includes(tr('loopx.handoff.turnLimit', 5)));
+  assert.equal(rechecks.length, 1);
   current = false;
   await act(async () => ui.update(element(false)));
   await act(async () => ui.update(element(true)));
@@ -168,6 +186,8 @@ test('a long cadence is never labeled stalled while an unavailable checkout gets
   assert.equal(continuationNotice({ ...snapshot, state: 'workspace_required' }, now)?.retry, true);
   assert.deepEqual(continuationNotice({ ...snapshot, state: 'retained_wait', checkedAt: now }, now),
     { text: tr('loopx.handoff.retainedWait'), retry: false });
+  assert.deepEqual(continuationNotice({ ...snapshot, state: 'turn_limit', maxTurns: 5 }, now),
+    { text: tr('loopx.handoff.outdated'), retry: true });
   assert.equal(continuationNotice(undefined, now), null);
 });
 
@@ -200,7 +220,7 @@ test('the managed reader keeps the receiver status and its actions together outs
       ok: true, session_id: 'received', managed_agent_id: 'editor', available: true, continue_goal: enabled,
       continuation: { state: 'scheduled', next_eligible_at_ms: nextAt, checked_at_ms: Date.now() },
     });
-    if (path.endsWith('?goal_id=book&managed_agent_id=editor')) return Response.json({
+    if (path.endsWith('?goal_id=book&managed_agent_id=editor&session_id=received')) return Response.json({
       ok: true, schema_version: 'loopx_chat_session_list_v1', goal_id: 'book', managed_agent_id: 'editor',
       goal_instance_id: 'edition', sessions: [session],
     });
@@ -258,4 +278,126 @@ test('a recent native reply ends its long submission without renewing unrelated 
     [{ ...prompt, createdAt: new Date(checkedAt + 10).toISOString() }, reply],
     [prompt, { ...reply, createdAt: new Date(checkedAt - 10).toISOString() }],
   ]) assert.deepEqual(continuationNotice(check, now, messages), stale);
+});
+
+test('a link needs one completed receiver in the same Goal lifetime, including older AGY imports', () => {
+  const slot = { goalId: 'book', goalInstanceId: 'edition', managedAgentId: null,
+    goalAgentId: 'external', permission: 'workspace_auto' as const, workspace: 'book' };
+  assert.equal(hasLinkedReceiver({ ...slot, handoff }), true);
+  assert.equal(hasLinkedReceiver({ ...slot, nativeHistory: true }), false);
+  assert.equal(hasLinkedReceiver({ ...slot, handoff: { ...handoff, phase: 'reading' } }), false);
+  assert.equal(hasLinkedReceiver({ ...slot, handoff: { ...handoff, sessionId: '  ' } }), false);
+  assert.equal(hasLinkedReceiver({ ...slot, handoff, goalId: 'other' }), false);
+  assert.equal(hasLinkedReceiver({ ...slot, handoff, goalInstanceId: 'reopened' }), false);
+  assert.equal(hasLinkedReceiver({ ...slot, managedLaunch: { sessionId: 'received' } }), false);
+  assert.equal(hasLinkedReceiver({ ...slot, managedAgentId: 'editor', managedLaunch: {} }), false);
+  assert.equal(hasLinkedReceiver({ ...slot, managedAgentId: 'editor', managedLaunch: { sessionId: 'received' } }), true);
+});
+
+test('a link opens only the bound receiver, shows live progress and keeps owner actions out of the reader', async t => {
+  const { ManagedConversation, LaunchedConversation } = await import('../src/components/OriginalConversations');
+  const { t: tr } = await import('../src/i18n');
+  const prior = Object.getOwnPropertyDescriptor(globalThis, 'React');
+  Object.assign(globalThis, { React });
+  t.after(() => {
+    if (prior) Object.defineProperty(globalThis, 'React', prior);
+    else Reflect.deleteProperty(globalThis, 'React');
+  });
+
+  const reads: string[] = [];
+  const foreground: string[] = [];
+  let openedCount = 0;
+  const base = '/api/loopx/api/chat/sessions';
+  t.mock.method(globalThis, 'fetch', async (path: string, init: RequestInit) => {
+    reads.push((init.method ?? 'GET') + ' ' + path);
+    if (init.priority === 'high') foreground.push(path);
+    if (path === base + '?goal_id=book&managed_agent_id=editor&session_id=received') return Response.json({
+      ok: true, schema_version: 'loopx_chat_session_list_v1', goal_id: 'book', managed_agent_id: 'editor',
+      goal_instance_id: 'edition', sessions: [{ ...session, session_id: 'other' }, session],
+    });
+    if (path === base + '/received/native-turn?agent_id=editor') return Response.json({
+      ok: true, available: true, session_id: 'received', managed_agent_id: 'editor', continue_goal: true,
+      reply_routes: ['internal-route'], continuation: { state: 'turn_limit', max_turns: 8, checked_at_ms: Date.now() },
+    });
+    if (path === base + '/received') return Response.json({
+      ok: true, session, schema_version: 'loopx_chat_store_v1', messages: [
+        { role: 'user', turn_id: 'earlier', message_id: 'initial', text: 'Initial preparation' },
+        { role: 'agent', turn_id: 'earlier', message_id: 'initialProof', text: 'Earlier answer\nHANDOFF_READ ' + 'c'.repeat(64) },
+        { role: 'user', turn_id: 'receipt', message_id: 'handoff', text: 'Receiver instructions' },
+        { role: 'agent', turn_id: 'receipt', message_id: 'proof', text: 'Adopted\nHANDOFF_READ ' + 'd'.repeat(64) },
+        { role: 'user', turn_id: 'latest', message_id: 'followup', text: 'Check the original chapter' },
+        { role: 'agent', turn_id: 'latest', message_id: 'answer', text: 'Latest chapter delivered' },
+      ],
+    });
+    throw new Error('Unexpected request');
+  });
+
+  let opened = false;
+  let ui!: ReactTestRenderer;
+  await act(async () => { ui = create(React.createElement(ManagedConversation, {
+    threadId: 'old', handoff: { ...handoff, priorPreparationTurnIds: ['earlier'], subscriptionSlot: 'private-slot' },
+    active: true, readOnly: true, token: 'test', onOpened: () => { openedCount++; }, onSource: () => { opened = true; },
+  })); });
+  t.after(async () => { await act(async () => ui.unmount()); });
+  const text = () => JSON.stringify(ui.toJSON());
+  assert.match(text(), /Earlier answer/);
+  assert.match(text(), /Check the original chapter/);
+  assert.match(text(), /Latest chapter delivered/);
+  assert.equal(openedCount, 1);
+  assert.deepEqual(foreground, [reads[0].slice(4), base + '/received']);
+  assert.ok(text().includes(tr('loopx.handoff.turnLimit', 8)));
+  assert.ok(text().includes(tr('loopx.handoff.linkReadOnly')));
+  assert.doesNotMatch(text(), /internal-route|private-slot|Initial preparation|Receiver instructions|HANDOFF_READ|data-managed-(continue|advance)/);
+  assert.equal(ui.root.findAllByType('textarea').length, 0);
+  const sourceButton = ui.root.findByProps({ role: 'group', 'aria-label': tr('loopx.handoff.managed') });
+  sourceButton.findAllByType('button').find(b => b.children.includes(tr('loopx.attached.source')))!.props.onClick();
+  assert.equal(opened, true);
+
+  // Pointer-only sources have no local transcript. They must not open an empty journal.
+  await act(async () => { ui.update(React.createElement(ManagedConversation, {
+    threadId: 'old', handoff, active: true, readOnly: true, token: 'test',
+  })); });
+  assert.ok(!text().includes(tr('loopx.attached.source')));
+  assert.match(text(), /Latest chapter delivered/);
+
+  const binding = { ...source, goalAgentId: 'source', managedAgentId: 'editor', workspace: 'book', permission: 'workspace_auto' as const };
+  const launch = (sessionId?: string) => React.createElement(LaunchedConversation, {
+    binding: { ...binding, managedLaunch: { sessionId } }, active: true, readOnly: true, token: 'test',
+  });
+  await act(async () => { ui.update(launch('received')); });
+  assert.match(text(), /Latest chapter delivered/);
+  assert.equal(ui.root.findAllByType('textarea').length, 0);
+  const allowed = ['?goal_id=book&managed_agent_id=editor&session_id=received', '/received', '/received/native-turn?agent_id=editor'].map(p => 'GET ' + base + p);
+  assert.deepEqual(new Set(reads), new Set(allowed));
+  reads.length = 0;
+  await act(async () => { ui.update(launch()); });
+  assert.equal(ui.toJSON(), null);
+  assert.deepEqual(reads, []);
+});
+
+test('replacing an owner credential clears its privileges before the link check finishes', async t => {
+  const { useAuthKind } = await import('../src/components/LinkLoginNotice');
+  let respond!: (response: Response) => void;
+  t.mock.method(globalThis, 'fetch', async (_path: string, init: RequestInit) =>
+    (init.headers as Record<string, string>).Authorization === 'Bearer owner'
+      ? Response.json({ kind: 'permanent' }) : new Promise<Response>(resolve => { respond = resolve; }));
+  const seen: string[] = [];
+  function Reader({ token }: { token?: string }) {
+    const { auth, loading, error } = useAuthKind(token);
+    seen.push(auth?.kind ?? (loading ? 'pending' : error?.reason ?? 'none'));
+    return null;
+  }
+  let ui!: ReactTestRenderer;
+  await act(async () => { ui = create(React.createElement(Reader, { token: 'owner' })); });
+  t.after(async () => { await act(async () => ui.unmount()); });
+  assert.equal(seen.at(-1), 'permanent');
+  seen.length = 0;
+  await act(async () => { ui.update(React.createElement(Reader, { token: 'new' })); });
+  assert.deepEqual(seen, ['pending']);
+  await act(async () => { respond(Response.json({ kind: 'link', linkId: 'example', expiresAt: '2030-01-01' })); });
+  assert.equal(seen.at(-1), 'link');
+  await act(async () => { ui.update(React.createElement(Reader, { token: 'expired' })); });
+  assert.equal(seen.at(-1), 'pending');
+  await act(async () => { respond(Response.json({ auth_error: 'link_expired' }, { status: 401 })); });
+  assert.equal(seen.at(-1), 'link_expired');
 });

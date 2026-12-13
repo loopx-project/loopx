@@ -2,7 +2,7 @@ import type {JsonObject} from "../effect_program.ts";
 import {isDeepStrictEqual} from "node:util";
 import {createHash} from "node:crypto";
 import {BARE_SHA256_PATTERN, ENVELOPED_SHA256_PATTERN} from "../content_digest.ts";
-import {EffectRuntimeRequestError} from "../effect_runtime_errors.ts";
+import {EffectRuntimeConflictError, EffectRuntimeRequestError} from "../effect_runtime_errors.ts";
 import {jsonObject, requireInteger, requireJsonObject, requireNonEmptyString} from "../runtime_decode.ts";
 import {requireAutomationCadenceEligibility} from "../quota/automation_cadence.ts";
 import {boundConversationExecutorMatches, normalizeProjectContext, normalizeStewardContext, normalizeStewardGoalScope} from "./conversation_scope.ts";
@@ -256,9 +256,26 @@ function observed(row: JsonObject, value: unknown): void {
     "provider or operator identity is not independently verified");
 }
 
+function checkBindingRevision(params: JsonObject, current: ReturnType<typeof state>): void {
+  if (params.operation !== "configure" || params.binding_id === undefined) {
+    ensure(params.expected_revision === current.revision, "conversation binding revision changed");
+    return;
+  }
+  // A model editor names the original binding. Never rebase a stale edit onto
+  // a replacement or turn it into a new grant, even if the App still matches.
+  const original = current.bindings.find(row => row.binding_id === params.binding_id);
+  const next = requireJsonObject(params.binding, "conversation binding");
+  if (params.expected_revision !== current.revision || !original || original.context_kind !== "project"
+      || original.audience === "group" || original.agent_targets || next.audience === "group" || next.agent_targets
+      || !fieldsMatch(original, next, ["transport_ref", "context_kind", "project_ref", "provider_ref", "operator_ref", "grant"])
+      || !isNonBlankStr(next.executor_model) || !isNonBlankStr(next.executor_reasoning_effort)) {
+    throw new EffectRuntimeConflictError("Refresh the private project binding before editing its model.", "conversation_binding_conflict");
+  }
+}
+
 export function planConversationBinding(params: JsonObject): JsonObject {
   const current = state(params.current);
-  ensure(params.expected_revision === current.revision, "conversation binding revision changed");
+  checkBindingRevision(params, current);
   const unchanged = {changed: false, state: current};
   const findBinding = (id: string) => current.bindings.find(row => row.binding_id === id);
   const replaceBinding = (id: string, patch: JsonObject): JsonObject[] =>

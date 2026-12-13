@@ -45,7 +45,8 @@ export interface ManagedTurnControlState {
   reason: string | null;
   continueGoal: boolean;
   canPrepare?: boolean;
-  continuation?: { state: string; nextAt: number | null; checkedAt: number | null; worktree: boolean; action: string | null; loginPending?: boolean; taskReadOnly?: boolean };
+  messageReadOnly?: boolean;
+  continuation?: { state: string; nextAt: number | null; checkedAt: number | null; worktree: boolean; action: string | null; loginPending?: boolean; taskReadOnly?: boolean; maxTurns?: number };
   replyRoute: string | null;
   replyRoutes: string[];
 }
@@ -131,8 +132,9 @@ function parseOriginalRow(row: Row, goalId: string, agentId: string, instance: s
   };
 }
 
-async function get(path: string, token: string | undefined, signal: AbortSignal, hostId?: string | null): Promise<Row> {
-  const response = await fetch(loopxApiPath(path, hostId), { headers: { Authorization: `Bearer ${token ?? ''}` }, signal });
+async function get(path: string, token: string | undefined, signal: AbortSignal, hostId?: string | null, priority?: RequestInit['priority'], legacyPath?: string): Promise<Row> {
+  const response = await fetch(loopxApiPath(path, hostId), { priority, headers: { Authorization: `Bearer ${token ?? ''}` }, signal });
+  if (response.status === 400 && legacyPath && !signal.aborted) return get(legacyPath, token, signal, hostId, priority);
   if (!response.ok) throw new Error('Core conversation read failed');
   const result: unknown = await response.json();
   if (!object(result) || result.ok !== true) throw new Error('Invalid Core reply');
@@ -145,9 +147,14 @@ function matches(row: unknown, goalId: string, agentId: string, instance: string
     && row.session_mode === 'managed_runtime' && row.status !== 'closed';
 }
 
-export async function originalConversations(goalId: string, agentId: string, token: string | undefined, signal: AbortSignal, hostId?: string | null) {
+export async function originalConversations(
+  goalId: string, agentId: string, token: string | undefined, signal: AbortSignal,
+  hostId?: string | null, sessionId?: string,
+) {
   const query = new URLSearchParams({ goal_id: goalId, managed_agent_id: agentId });
-  const result = await get(`${base}?${query}`, token, signal, hostId);
+  const directory = `${base}?${query}`;
+  if (sessionId) query.set('session_id', sessionId);
+  const result = await get(`${base}?${query}`, token, signal, hostId, 'high', sessionId ? directory : undefined);
   const instance = result.goal_instance_id;
   if (result.schema_version !== 'loopx_chat_session_list_v1' || result.goal_id !== goalId || result.managed_agent_id !== agentId
     || !(instance === null || typeof instance === 'string' && instance.length > 0) || !Array.isArray(result.sessions)) {
@@ -203,19 +210,19 @@ export async function originalHistory(target: OriginalConversation, token: strin
 /** A visible reader checks the small directory before downloading a changed transcript. */
 export async function readOriginalHistory(target: OriginalConversation, token: string | undefined, signal: AbortSignal, previousRevision?: string | null) {
   // Registration or the Goal lifetime can change between opening the list and selecting a row.
-  const current = await originalConversations(target.goalId, target.agentId, token, signal);
+  const current = await originalConversations(target.goalId, target.agentId, token, signal, undefined, target.sessionId);
   const row = current.find(row => row.sessionId === target.sessionId && row.instance === target.instance);
   if (!row) throw new OriginalSessionUnavailableError('Session no longer registered');
   const rowRevision = row.transcriptRevision ?? null;
   if (rowRevision !== null && previousRevision != null && rowRevision === previousRevision && !row.activeTurnId) return null;
-  const snapshot = await get(`${base}/${encodeURIComponent(target.sessionId)}`, token, signal);
+  const snapshot = await get(`${base}/${encodeURIComponent(target.sessionId)}`, token, signal, undefined, 'high');
   if (snapshot.schema_version !== 'loopx_chat_store_v1' || !matches(snapshot.session, target.goalId, target.agentId, target.instance)
     || snapshot.session.session_id !== target.sessionId || !Array.isArray(snapshot.messages)) throw new OriginalSessionUnavailableError('Unverified conversation history');
   const snapshotRevision = parseTranscriptRevision(snapshot.session.transcript_revision);
   const activeTurn: ManagerActiveTurn | null = parseManagerActiveTurn(target.sessionId, snapshot);
   return {
     imagesEnabled: snapshot.session.steering_images === true,
-    messages: parseManagerHistory(snapshot.messages, snapshot.session.steering_images === true),
+    messages: parseManagerHistory(snapshot.messages, { goalId: target.goalId, includeImages: snapshot.session.steering_images === true }),
     transcriptRevision: snapshotRevision ?? rowRevision,
     updatedAt: row.updatedAt,
     activeTurn,
@@ -376,6 +383,8 @@ export async function inspectManagedTurn(
       nextAt: timestamp(observed.next_eligible_at_ms),
       checkedAt: timestamp(observed.checked_at_ms),
       worktree: observed.independent_worktree === true,
+      ...(observed.state === 'turn_limit' && typeof observed.max_turns === 'number'
+        && Number.isSafeInteger(observed.max_turns) && observed.max_turns > 0 ? { maxTurns: observed.max_turns } : {}),
       ...(observed.state === 'retained_wait' && observed.task_read_only === true ? { taskReadOnly: true } : {}),
       ...(observed.state === 'waiting' && observed.reason === 'model_auth_unavailable' ? { loginPending: true } : {}),
       action: typeof observed.action === 'string' ? observed.action : null,
@@ -384,6 +393,7 @@ export async function inspectManagedTurn(
     available: res.available,
     reason: typeof res.reason === 'string' && res.reason.trim() ? res.reason.trim() : null,
     continueGoal: res.continue_goal === true,
+    ...(res.message_read_only === true && res.managed_agent_id === target.agentId ? { messageReadOnly: true } : {}),
     ...(res.can_prepare_continuation === true && res.managed_agent_id === target.agentId ? { canPrepare: true } : {}),
     ...(continuation ? { continuation } : {}),
     replyRoute: replyRoutes[0] ?? null,

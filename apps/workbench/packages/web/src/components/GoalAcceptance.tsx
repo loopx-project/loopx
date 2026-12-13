@@ -4,6 +4,7 @@ import {
   adoptPlan,
   bindMountedVerifyTreePacks,
   criterionStates,
+  gateCounts,
   displayStatus,
   operateAcceptance,
   PAIRED_ABBA_VARIANCE_THRESHOLD,
@@ -210,6 +211,7 @@ export function AcceptanceTreeAdaptiveCard({
   compact = false,
   onResolveOwnerGate,
   onOpenAcceptance,
+  onAskSteward,
   onRunTree,
 }: {
   tree: AcceptanceTreeView;
@@ -218,16 +220,20 @@ export function AcceptanceTreeAdaptiveCard({
   compact?: boolean;
   onResolveOwnerGate?: (decision: 'approve' | 'reject') => void;
   onOpenAcceptance?: () => void;
+  onAskSteward?: (draft: string) => void;
   onRunTree?: () => void;
 }) {
-  const passedGates = tree.gates.filter(g => g.verdict === 'passed').length;
+  const { passed, failed, total } = gateCounts(tree);
+  const visibleGates = compact
+    ? [...tree.gates.filter(g => g.verdict !== 'passed'), ...tree.gates.filter(g => g.verdict === 'passed')].slice(0, 4)
+    : tree.gates;
   const hasRunnableNodes =
     tree.gates.some(g => g.hasCheckArgv || g.sealedHoldout || g.externalPackId !== null) ||
     tree.metrics.some(m => m.hasMeasureArgv);
   const gateSummaryStatus: AcceptanceStatus =
-    tree.gates.some(g => g.verdict === 'failed')
+    failed > 0
       ? 'failed'
-      : tree.gates.length > 0 && passedGates === tree.gates.length
+      : total > 0 && passed === total
         ? 'accepted'
         : 'unverified';
 
@@ -239,7 +245,7 @@ export function AcceptanceTreeAdaptiveCard({
     >
       <div className="acceptance-tree-bar">
         <span className={`goal-accept-chip is-${gateSummaryStatus}`}>
-          {t('loopx.accept.tree.gatesSummary', passedGates, tree.gates.length)}
+          {t('loopx.accept.tree.gatesSummary', passed, total)}
         </span>
         <div className="acceptance-tree-escalations">
           {tree.pairedAbbaActive && <span className="goal-accept-chip">{t('loopx.accept.tree.badgeAbba')}</span>}
@@ -356,7 +362,7 @@ export function AcceptanceTreeAdaptiveCard({
       ))}
 
       <ul className="acceptance-tree-gates" data-testid="acceptance-tree-gates">
-        {(compact ? tree.gates.slice(0, 4) : tree.gates).map(gate => {
+        {visibleGates.map(gate => {
           const chipState: AcceptanceStatus =
             gate.verdict === 'passed' ? 'accepted' : gate.verdict === 'failed' ? 'failed' : 'unverified';
           return (
@@ -368,6 +374,13 @@ export function AcceptanceTreeAdaptiveCard({
               {gate.thresholdLabel && <code>{gate.thresholdLabel}</code>}
               {gate.addedBy === 'agent_tightening' && (
                 <span className="goal-accept-chip">{t('loopx.accept.tree.tightenedTag')}</span>
+              )}
+              {onAskSteward && gate.verdict !== 'passed' && gate.tier !== 'owner_gated' && !tree.pendingOwnerGate && (
+                <button type="button" className="text-btn gate-ask-steward" disabled={busy}
+                  aria-label={t('loopx.goalSteward.askAbout', gate.title)}
+                  onClick={() => onAskSteward(t('loopx.goalSteward.gateDraft', gate.title, gate.id, tree.revision))}>
+                  {t('loopx.goalSteward.askAction')}
+                </button>
               )}
               {gate.counterexampleRef && <small>{gate.counterexampleRef}</small>}
             </li>
@@ -583,7 +596,9 @@ const statusWord = (status: AcceptanceStatus) => t(`loopx.accept.status.${status
 type Pending = { kind: 'verify' | 'clear-checks' } | { kind: 'adopt' };
 
 /** The Goal's unified AcceptanceTree & owner check surface. */
-export function GoalAcceptance({ token, goal, readOnly = false }: { token: string | undefined; goal: LoopxGoal; readOnly?: boolean }) {
+export function GoalAcceptance({ token, goal, readOnly = false, onAskSteward }: {
+  token: string | undefined; goal: LoopxGoal; readOnly?: boolean; onAskSteward?: (draft: string) => void;
+}) {
   const { readback, plan, failed, reload } = useAcceptance(token, goal.goalId);
   const observation: Observation | null = goal.acceptance?.goalId === goal.goalId ? goal.acceptance : null;
   const contract: Contract | null = readback?.contract ?? observation?.contract ?? null;
@@ -667,6 +682,7 @@ export function GoalAcceptance({ token, goal, readOnly = false }: { token: strin
     {contract?.acceptanceTree ? (
       <AcceptanceTreeAdaptiveCard
         tree={contract.acceptanceTree}
+        onAskSteward={onAskSteward}
         writable={writable}
         busy={busy}
         onResolveOwnerGate={decision => void handleResolveOwnerGate(decision)}

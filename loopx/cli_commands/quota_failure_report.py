@@ -17,10 +17,10 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from ..command_invocation import (
+    compact_context_reader_route,
     current_loopx_cli_argv,
     loopx_cli_argv,
     resolve_command_path,
-    same_context_reader_route,
 )
 from ..control_plane.coordination.legacy_writer_fence import (
     LegacyCoordinationWriterFenced,
@@ -444,15 +444,7 @@ def _prepare_quota_failure_reader(limit: int, *, cli_bin: str | None = None) -> 
             raise
         directory = Path(mkdtemp(prefix="lx-", dir=scratch))
     reference = directory / "r"
-    # Keep the caller's explicit route for wrappers. When the running
-    # release or console script already identifies itself, spell it once.
-    if route[1:2] == ["--cli-bin"]:
-        # A released scripts/loopx can be chosen explicitly by a different
-        # caller. Its own release discovery follows symlinks to this entry.
-        release_launcher = Path(__file__).resolve().parents[2] / "scripts" / "loopx"
-        if (same_context_reader_route(current_loopx_cli_argv(preserve_override=False), route)
-                or same_context_reader_route([str(release_launcher)], route)):
-            route = route[:1]
+    route = compact_context_reader_route(route, bound=True)
     try:
         validate_compact_recovery_budget(reference, limit, route)
         command = context_capture_read_command(reference, "", reference_file=reference,

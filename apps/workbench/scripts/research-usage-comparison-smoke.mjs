@@ -40,7 +40,13 @@ try {
    const trigger=research.getByRole('button',{name:'捕获用量对比',exact:true});
    assert.equal(reads.length,0,'Explore remains first; no capture reads before open');
    if(process.env.LOOPX_EXPECT_NO_COMPARISON){assert.equal(await trigger.count(),0);console.log(`BASELINE ${width}/${theme}: populated Explore has no capture comparison`);continue;}
-   await page.evaluate(()=>document.fonts.ready);await trigger.scrollIntoViewIfNeeded();await trigger.focus();
+   await page.evaluate(async () => {
+    await document.fonts.ready;
+    // Measure the retained reading position after machine/navigation transitions settle.
+    await Promise.all(document.getAnimations().filter(animation => animation.effect?.getComputedTiming().endTime !== Infinity)
+      .map(animation => animation.finished.catch(() => {})));
+   });
+   await trigger.scrollIntoViewIfNeeded();await trigger.focus();
    if(shots){await mkdir(shots,{recursive:true});await page.screenshot({path:resolve(shots,`overview-${width}-${theme}.png`)});}
    const before=await research.boundingBox();await page.keyboard.press('Enter');
    const dialog=page.getByRole('dialog',{name:'捕获用量对比',exact:true});

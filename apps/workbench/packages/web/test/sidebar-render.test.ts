@@ -47,15 +47,11 @@ test('the sidebar keeps mutually exclusive segment tabs, active-only 10px ∞ Lo
     assert.match(html, /Goal conversation/, 'loop tab shows loop conversations by default');
     assert.match(html, /External loop/, 'loop tab shows external loop conversations by default');
     assert.doesNotMatch(html, /Plain conversation/, 'loop tab excludes ordinary conversations');
-    assert.match(html, /class="thread-row-loop is-waiting"[^>]*><svg width="10" height="10"/, 'waiting Loop row shows a compact 10px ∞ mark');
-    assert.match(html, /class="thread-row-dot is-idle"[^>]*><\/span><span class="thread-title">External loop/, 'idle Loop row stays a quiet 6px dot instead of repeating ∞');
-    // The list is by time by default: day labels, no folder headings.
-    assert.match(html, /<nav class="thread-groups activity"/, 'the default list is by time, not by folder');
-    assert.doesNotMatch(html, /group-name/, 'the time list has no folder or section headings');
-    assert.match(html, /data-testid="sidebar-order-btn"[^>]*aria-pressed="true"/, 'the order button sits beside search, pressed in while the list is by time');
-    assert.match(html, /data-testid="sidebar-order-btn"[^>]*>[\s\S]*?M6\.5 16\.5v-5\.6a5\.5 5\.5 0 0111 0v5\.6/, 'the order button is the bell, as it always was');
-    assert.match(html, /data-testid="sidebar-order-btn"[\s\S]*?<span class="bell-dot"/, 'the bell shows its dot while something waits on the person');
-    assert.doesNotMatch(html, /data-testid="sidebar-order-btn"[\s\S]{0,600}?M12 3\.5l1\.6 2\.3/, 'the order button is not a folder or a clock');
+    assert.match(html, /data-loop-goal="goal"[\s\S]*Bound goal[\s\S]*Goal conversation/);
+    assert.match(html, /data-loop-goal="g-ext"[\s\S]*Ext[\s\S]*External loop/);
+    assert.doesNotMatch(html, /thread-row-loop is-waiting/, 'Goal attention must not flag each idle loop');
+    assert.match(html, /class="thread-row-dot is-idle"[^>]*><\/span><span class="thread-title">External loop/);
+    assert.doesNotMatch(html, /group-name|sidebar-order-btn|sidebar-ws-strip/, 'loop groups cannot be split by time or workspace');
     assert.doesNotMatch(html, /sidebar-filter-all|sidebar-filter-loop|sidebar-filter-steward/, 'workspace strip does not inline Loop or Steward chips');
     assert.equal((html.match(/data-testid="loop-cycle-icon"/g) ?? []).length, 1, 'Sidebar renders orbital infinity icon only once in the top-left brand');
     assert.match(html, /brand-orbital[\s\S]*data-loop-cycle-state="idle"/);
@@ -391,7 +387,7 @@ test('three-tab segment (Chat / loop / Steward) stays mutually exclusive, scopes
     const visibleIds = () => renderer.root.findAll((n) => typeof n.props?.['data-thread-id'] === 'string').map((n) => n.props['data-thread-id']);
     const chipLabels = () => renderer.root.findAllByProps({ className: 'sidebar-ws-chip-label' }).map((n) => n.children.join(''));
 
-    // Default loop tab (first column): only loop threads, workspace strip scoped to loop threads (alpha, beta — no gamma or /tmp).
+    // Goal membership replaces workspace filters on the loop tab.
     const segment = renderer.root.findByProps({ 'data-testid': 'sidebar-segment' });
     assert.match(segment.props.className, /sidebar-segment-3/);
     assert.deepEqual(
@@ -403,7 +399,7 @@ test('three-tab segment (Chat / loop / Steward) stays mutually exclusive, scopes
     assert.equal(renderer.root.findByProps({ 'data-testid': 'sidebar-seg-chat' }).props['aria-pressed'], false);
     assert.equal(renderer.root.findByProps({ 'data-testid': 'sidebar-seg-steward' }).props['aria-pressed'], false);
     assert.deepEqual(visibleIds().sort(), ['alpha-loop', 'beta-loop']);
-    assert.deepEqual(chipLabels().sort(), ['alpha', 'beta'], 'loop workspace chips exclude chat-only workspaces');
+    assert.deepEqual(chipLabels(), []);
     assert.equal(renderer.root.findAllByProps({ 'data-testid': 'sidebar-ws-more' }).length, 0, 'loop tab has no hidden or secondary folders');
 
     // Switch to Chat tab: only ordinary threads, workspace strip scoped to ordinary threads (alpha, gamma + folded /tmp).
@@ -426,13 +422,14 @@ test('three-tab segment (Chat / loop / Steward) stays mutually exclusive, scopes
     assert.deepEqual(visibleIds().sort(), ['alpha-loop', 'beta-loop']);
     assert.equal(stewardLeaves, 0);
 
-    // Filter loop tab by workspace alpha, then reset with All while remaining on loop tab.
-    await act(async () => { renderer.root.findByProps({ title: 'alpha' }).props.onClick(); });
+    // Collapse one Goal without hiding other Goals.
+    const beta = renderer.root.findByProps({ 'data-loop-goal': 'g-beta-loop' });
+    const toggle = beta.findByProps({ className: 'loop-goal-toggle' });
+    await act(async () => { toggle.props.onClick(); });
     assert.deepEqual(visibleIds(), ['alpha-loop']);
-    assert.equal(renderer.root.findByProps({ 'data-testid': 'sidebar-ws-all' }).props['aria-pressed'], false);
-    await act(async () => { renderer.root.findByProps({ 'data-testid': 'sidebar-ws-all' }).props.onClick(); });
+    assert.equal(toggle.props['aria-expanded'], false);
+    await act(async () => { toggle.props.onClick(); });
     assert.deepEqual(visibleIds().sort(), ['alpha-loop', 'beta-loop']);
-    assert.equal(renderer.root.findByProps({ 'data-testid': 'sidebar-ws-all' }).props['aria-pressed'], true);
 
     // Enter Steward tab: only Steward is active, waiting dot visible.
     await act(async () => { renderer.root.findByProps({ 'data-testid': 'sidebar-seg-steward' }).props.onClick(); });

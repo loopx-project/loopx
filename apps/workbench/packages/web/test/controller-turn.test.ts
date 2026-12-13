@@ -23,7 +23,6 @@ const {
   suppressOrdinaryActionSheet,
 } = await import('../src/loopx/controller-turn.js');
 const { useLoopMatterState } = await import('../src/loopx/supervision.js');
-const { LoopSupervisionBar } = await import('../src/components/LoopSupervisionBar.js');
 
 const tick = () => new Promise<void>((resolve) => setImmediate(resolve));
 
@@ -79,7 +78,7 @@ test('ordinary ActionSheet and main-conversation Goal binding are suppressed whi
   assert.equal(resolveMainConversationGoalId({ discovering: false, turn: sampleTurn, unavailable: true }, 'goal-1'), null);
 });
 
-test('C1 Controller turn, discovering, and unavailable states suppress LoopSupervisionBar and prevent useLoopMatterState polling', async () => {
+test('C1 Controller turn, discovering, and unavailable states suppress the task dock and prevent useLoopMatterState polling', async () => {
   const calls: string[] = [];
   const thread = makeThread();
   const fakeApi = {
@@ -131,19 +130,12 @@ test('C1 Controller turn, discovering, and unavailable states suppress LoopSuper
       threads: [thread],
       refreshTick: 0,
       onChanged: () => undefined,
-      onApprovalsNeeded: () => undefined,
     });
     return createElement(
       'div',
       null,
       selectedMainGoalId && !controllerSuppressed
-        ? createElement(LoopSupervisionBar, {
-            goalId: selectedMainGoalId,
-            state: loopMatter,
-            attention: undefined,
-            onOpenGeneralSettings: () => undefined,
-            onOpenApprovals: () => undefined,
-          })
+        ? createElement('output', null, loopMatter.scopeKey)
         : null,
     );
   }
@@ -166,18 +158,18 @@ test('C1 Controller turn, discovering, and unavailable states suppress LoopSuper
       renderer.update(createElement(Harness, { controller: state }));
       await tick();
     });
-    assert.equal(renderer.root.findAllByType(LoopSupervisionBar).length, 0);
+    assert.equal(renderer.root.findAllByType('output').length, 0);
     assert.deepEqual(calls, []);
   }
 
-  // Once discovery settles for a non-Controller ordinary Goal-bound thread, supervision mounts and polls.
+  // Once discovery settles for a non-Controller ordinary Goal-bound thread, the task dock reads its scope.
   await act(async () => {
     renderer.update(
       createElement(Harness, { controller: { discovering: false, turn: null, unavailable: false } }),
     );
     await tick();
   });
-  assert.equal(renderer.root.findAllByType(LoopSupervisionBar).length, 1);
+  assert.equal(renderer.root.findAllByType('output').length, 1);
   assert.ok(calls.includes('stewardSurface'));
   assert.ok(calls.includes('stewardTasks'));
 

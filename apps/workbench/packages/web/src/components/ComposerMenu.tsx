@@ -1,5 +1,5 @@
 import type { AgentInfo, SlashCommand } from '../api';
-import { IconAgents, IconBolt, IconCheck, IconChevron, IconFork, IconImage, IconList, IconPen, IconQuote, IconSettings, IconSparkle, IconTarget } from './icons';
+import { IconAgents, IconBolt, IconCheck, IconChevron, IconImage, IconList, IconPen, IconQuote, IconSparkle, IconTarget } from './icons';
 import { t } from '../i18n';
 
 export type GoalCapability = NonNullable<AgentInfo['capabilities']['goal']>;
@@ -23,9 +23,6 @@ interface Props {
   attachTitle: string;
   attachDisabled?: boolean;
   onAttach: () => void;
-  onManualDispatch?: () => void;
-  onOpenDispatchPresets?: () => void;
-  dispatchPresetHint?: string | null;
   onReference?: () => void;
   onBrowse: (section: 'actions' | 'skills') => void;
   onGoal: (action: GoalAction) => void;
@@ -36,7 +33,6 @@ interface Props {
 /** Writing mode belongs to the hub, so every agent has it. */
 export interface WritingMode { active: boolean; disabled: boolean; onChange: (active: boolean) => void }
 
-/** Universal '+' popover menu housing upload, manual dispatch, default presets, and secondary actions. */
 export function ComposerMenu({
   commands,
   planMode,
@@ -46,9 +42,6 @@ export function ComposerMenu({
   attachTitle,
   attachDisabled,
   onAttach,
-  onManualDispatch,
-  onOpenDispatchPresets,
-  dispatchPresetHint,
   onReference,
   onBrowse,
   onGoal,
@@ -74,36 +67,6 @@ export function ComposerMenu({
         <span className="pop-item-label">{t('composerMenu.uploadFiles')}</span>
       </span>
     </button>
-    {onManualDispatch && (
-      <button
-        type="button"
-        role="menuitem"
-        className="pop-item"
-        data-testid="composer-menu-manual-dispatch"
-        onClick={() => pick(onManualDispatch)}
-      >
-        <span className="pop-item-icon"><IconFork size={18} /></span>
-        <span className="pop-item-text">
-          <span className="pop-item-label">{t('composerMenu.manualDispatch')}</span>
-          <small className="pop-item-hint">{t('composerMenu.manualDispatchHint')}</small>
-        </span>
-      </button>
-    )}
-    {onOpenDispatchPresets && (
-      <button
-        type="button"
-        role="menuitem"
-        className="pop-item"
-        data-testid="composer-menu-dispatch-presets"
-        onClick={() => pick(onOpenDispatchPresets)}
-      >
-        <span className="pop-item-icon"><IconSettings size={18} /></span>
-        <span className="pop-item-text">
-          <span className="pop-item-label">{t('composerMenu.dispatchPresets')}</span>
-          {dispatchPresetHint && <small className="pop-item-hint">{dispatchPresetHint}</small>}
-        </span>
-      </button>
-    )}
     {(onReference || collaboration) && <div className="pop-divider" />}
     {onReference && <button type="button" role="menuitem" className="pop-item" onClick={() => pick(onReference)}><span className="pop-item-icon"><IconQuote size={18} /></span><span className="pop-item-label">{t('references.add')}</span></button>}
     {collaboration && <button type="button" role="menuitem" className="pop-item" title={collaboration.active ? t('app.collabOn') : t('app.collab')} onClick={() => pick(collaboration.open)}>

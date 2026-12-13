@@ -12,9 +12,10 @@ import type { JsonObject } from "../runtime_decode.ts";
 import { jsonObject, requireJsonObject, requireNonEmptyString } from "../runtime_decode.ts";
 import { floorEpochSecondsMicros, parseIsoTimestamp, parseTodoTimestampMicros } from "../runtime_timestamp.ts";
 import { EffectRuntimeRequestError } from "../effect_runtime_errors.ts";
-import { ENVELOPED_SHA256_PATTERN } from "../content_digest.ts";
+import { BARE_SHA256_PATTERN, ENVELOPED_SHA256_PATTERN } from "../content_digest.ts";
 import {boundConversationExecutorMatches, goalAgentConversationIdentity, resolveConversationScope} from "./conversation_scope.ts";
 import {readTurnSelectionRejection} from "../turn_driver/selection_rejection.ts";
+import {recoverableProgress} from "./managed_progress.ts";
 import {EffectiveAction} from "../quota/effective_action.generated.ts";
 import {projectTurnBoundary, turnPlanWorkSource} from "../quota/turn_envelope.ts";
 import {projectGoalWriteScopes} from "../todos/work_requirements.ts";
@@ -492,6 +493,11 @@ export function admitManagedSessionIdentity(params: JsonObject): JsonObject {
   return {...identity, goal_instance_id: goal.goal_instance_id ?? null};
 }
 
+function hasWorktreeRegistration(session: JsonObject): boolean {
+  return typeof session.managed_worktree_registration === "string"
+    && BARE_SHA256_PATTERN.test(session.managed_worktree_registration);
+}
+
 /** A fresh automatic check can offer one bounded pre-commit retry. Only
  * failures before a model turn started qualify. The normal worker still
  * rechecks the complete current request, budget, lease and cadence. */
@@ -508,7 +514,23 @@ function retryBeforeStart(session: JsonObject, request: JsonObject, basis: JsonO
       || !prior || prior.session_id !== session.session_id || prior.client_turn_id !== "managed." + operation
       || prior.origin !== "native_loopx" || prior.loopx_execution !== true
       || prior.delta_count !== 0 || prior.upstream_turn_id != null
-      || !isDeepStrictEqual(prior.loopx_request, request) || basis.cooled !== true || basis.before_start !== true) return false;
+      || basis.cooled !== true || basis.before_start !== true) return false;
+  if (!isDeepStrictEqual(prior.loopx_request, request)) {
+    // The current checkout and Goal lifetime have already been admitted.
+    // An automatic attempt that never started may predate checkout isolation.
+    // Only that one directory change is allowed, never a different revision.
+    // Before the origin flag, only the automatic path supplied a choice
+    // set, validated by requireAdvancementChoices. Explicit IDs are arbitrary.
+    const legacyChoice = prior.automatic_advancement === undefined && request.advancement_choices !== undefined;
+    if (basis.journal !== "absent" || basis.obligation != null || (!legacyChoice && prior.automatic_advancement !== true)
+        || request.registered_watch !== undefined || !operation.startsWith("advancement.")
+        || (request.advancement_choices === undefined && request.todo_id === null)
+        || typeof session.managed_worktree !== "string" || actor.workspace_path !== session.managed_worktree
+        || !hasWorktreeRegistration(session)
+        || !isDeepStrictEqual(prior.loopx_request, {
+          ...request, actor: {...actor, workspace_path: session.managed_workspace_path},
+        })) return false;
+  }
   if (basis.obligation != null) {
     if (typeof basis.obligation !== "string" || !basis.obligation || request.todo_id != null) return false;
     const replan = "replan." + createHash("sha256").update(basis.obligation).digest("hex").slice(0, 40);
@@ -581,7 +603,9 @@ export function admitManagedSessionTurn(params: JsonObject): JsonObject {
   // A linked Git checkout changes the delivery directory only. Registration,
   // lifetime and owner scope remain tied to the original Goal above.
   const delivery = session.managed_worktree ?? goal.workspace_path;
-  if (params.observed_worktree !== session.managed_worktree || (session.managed_worktree !== undefined
+  const restoring = params.missing_worktree !== undefined;
+  if ((restoring ? params.missing_worktree : params.observed_worktree) !== session.managed_worktree ||
+      (session.managed_worktree !== undefined
       && (typeof delivery !== "string" || delivery === goal.workspace_path
         || !(posix.isAbsolute(delivery) || win32.isAbsolute(delivery))))) {
     throw new EffectRuntimeRequestError("the original managed worktree is unavailable");
@@ -716,9 +740,24 @@ export function admitManagedSessionTurn(params: JsonObject): JsonObject {
     : session.active_turn_id || params.queued_turn_count !== 0) {
     throw new EffectRuntimeRequestError("the original conversation is busy or no longer owns this Turn; retain its current work");
   }
+  if (restoring) {
+    if (turn !== null || session.continue_goal !== true || params.observed_worktree !== undefined
+        || request.work_kind !== "native_turn" || request.turn_instance_id !== "managed-session.preview"
+        || request.todo_id != null || creation || params.workspace_repair !== undefined
+        || !hasWorktreeRegistration(session)) {
+      throw new EffectRuntimeRequestError("only an idle enrolled Session may restore its original worktree");
+    }
+    return {restore_worktree: true};
+  }
   admitReportSelectionRecovery(params, request, session.session_id);
   admitReportQuotaRecovery(params, request, session);
   admitReportTimeoutRecovery(params, request, session);
+  if (params.progress_settlement !== undefined) {
+    const resolution = !turn && params.workspace_repair === undefined && params.continuation_retry === undefined
+      ? recoverableProgress(session, request, actor, requireJsonObject(params.progress_settlement, "managed progress"))
+      : null;
+    return {resume_progress: resolution !== null, ...resolution};
+  }
   if (params.continuation_retry !== undefined) {
     return {retry_allowed: !turn && params.workspace_repair === undefined
       && retryBeforeStart(session, request, requireJsonObject(params.continuation_retry, "prior attempt"))};

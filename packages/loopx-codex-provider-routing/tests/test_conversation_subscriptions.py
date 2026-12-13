@@ -68,6 +68,37 @@ def test_conversation_pins_keep_identity_and_refresh_under_the_owner(tmp_path, m
         secondary.read(refresh=True, previous_account_id="first")
     with pytest.raises(native_host.HostError):
         owner.conversation_subscription(codex_home=tmp_path, slot="second")
+    # Existing pins only. A broker already used for a turn cannot migrate on refresh.
+    active = "first"
+    state["accounts"][1].update(availability="exhausted", reset_at=150)
+    state["accounts"][0]["primary_used"] = 10
+    def resume():
+        return owner.conversation_subscription(codex_home=home, slot="second", account_ref=secondary.account_ref)
+    atomic(owner.path, state)
+    with pytest.raises(native_host.HostError):
+        resume()
+    state["policy"]["managed_subscription_failover"] = True
+    atomic(owner.path, state)
+    with pytest.raises(native_host.HostError):
+        owner.conversation_subscription(codex_home=home, slot="second")
+    with pytest.raises(native_host.HostError):
+        secondary.read()
+    fallback = resume()
+    assert fallback.slot == "second" and fallback.account_ref == secondary.account_ref
+    assert fallback.epoch == primary.epoch
+    assert fallback.read()["chatgptAccountId"] == "first"
+    accounts["first"] = "replaced"
+    with pytest.raises(native_host.HostError):
+        fallback.read()
+    accounts["first"] = "first"
+    accounts["second"] = "replaced"
+    with pytest.raises(native_host.HostError):
+        resume()
+    accounts["second"] = "second"
+    state["accounts"][1]["availability"] = "available"
+    atomic(owner.path, state)
+    assert resume().read()["chatgptAccountId"] == "second"
+    atomic(owner.path, json.loads(before))
     accounts["second"] = "replacement"
     with pytest.raises(native_host.HostError):
         secondary.read()
@@ -77,3 +108,15 @@ def test_conversation_pins_keep_identity_and_refresh_under_the_owner(tmp_path, m
     atomic(owner.path, {**state, "policy": {"enabled": False, "slots": list(accounts)}})
     with pytest.raises(native_host.HostError):
         primary.read()
+
+
+def test_failover_requires_explicit_owner_opt_in(tmp_path):
+    owner = NativeAccounts(tmp_path)
+    policy = {"enabled": False, "slots": ["first", "second"]}
+    with pytest.raises(native_host.HostError, match="invalid_policy"):
+        owner.configure(expected_revision=0, **policy, managed_subscription_failover="true")
+    for revision, change, expected in [(0, {}, False), (1, {"managed_subscription_failover": True}, True),
+                                       (2, {}, True), (3, {"managed_subscription_failover": False}, False)]:
+        result = owner.configure(expected_revision=revision, **policy, **change)
+        assert result["policy"].get("managed_subscription_failover", False) is expected
+        assert owner._load()["policy"] == result["policy"]

@@ -23,3 +23,23 @@ test("subscriptions require an approved fresh native slot and disclose only its 
   assert.deepEqual(conversationSubscriptions({native: {...native, accounts: [...native.accounts, account("shared")]}, now}),
     {slots: ["primary"]});
 });
+
+test("only a fresh, approved exhausted preference permits subscription failover", () => {
+  const preferred = "primary";
+  const spent = {...account(preferred), availability: "exhausted", reset_at: now + 60};
+  const policy = {...native.policy, managed_subscription_failover: true};
+  const route = (row = spent, change = {}) => conversationSubscriptions({now, preferred, native: {
+    ...native, policy, accounts: [row, {...account("shared"), primary_used: 34}, account("openai-api")], ...change,
+  }});
+  assert.deepEqual(route(), {slots: ["shared"], fallback: "shared"});
+  for (const row of [{...spent, reset_at: now}, {...spent, observed_at: 79}, {...spent, observed_at: 201},
+      {...spent, availability: "unknown"}, {...spent, availability: "auth_required"},
+      {...spent, availability: "plan_ineligible"}]) {
+    assert.deepEqual(route(row), {slots: ["shared"]});
+  }
+  for (const change of [{policy: native.policy}, {policy: {...policy, slots: ["shared"]}},
+      {slots: ["shared"]}, {accounts: [spent, spent, account("shared")]},
+      {accounts: [spent, account("openai-api")]}, {api_active: true}, {observer: {state: "stopped"}}]) {
+    assert.equal(route(spent, change).fallback, undefined);
+  }
+});

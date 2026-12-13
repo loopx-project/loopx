@@ -456,28 +456,35 @@ export class CoordinationManager {
       defaults: this.memberDefaults(input.defaults, agents), permission: memberPermission(input.permission) };
   }
 
+  private requireLocalLead(id: string): void {
+    if (this.manager.isLoopxThread(id)) throw new HttpError(409, '请在目标页通过目标管家委派给成员');
+  }
+
+  private async ensureTeam(id: string, input: CoordinationSetup): Promise<void> {
+    if (this.team(id)) return;
+    const t = await this.prepare(id, input);
+    await this.manager.refreshRuntime(id);
+    this.teams.set(id, t);
+    this.changed(t);
+  }
+
   async enable(id: string, input: CoordinationSetup = {}) {
     return this.serial(async () => {
-      if (this.team(id)) return this.view(id);
-      const t = await this.prepare(id, input);
-      await this.manager.refreshRuntime(id);
-      this.teams.set(id, t);
-      this.changed(t);
+      this.requireLocalLead(id);
+      await this.ensureTeam(id, input);
       return this.view(id);
     });
   }
 
   /** Reuse a visible voice member without importing or rewriting the target's native history. */
   async voiceThread(targetId: string, providerId: string): Promise<string> {
-    if (!this.team(targetId)) {
-      const target = this.manager.threadView(targetId);
-      await this.enable(targetId, { permission: target.permissionMode });
-    }
     return this.serial(async () => {
-      const t = this.team(targetId);
-      if (!t || t.team || t.retiredMembers?.some(m => m.id === targetId)) throw new HttpError(409, 'voice_target_unavailable');
       const target = this.manager.threadView(targetId);
       if (target.archivedAt) throw new HttpError(409, 'voice_target_unavailable');
+      // The bridge can only carry speech to its existing target. It never makes a loop a lead.
+      await this.ensureTeam(targetId, { permission: target.permissionMode });
+      const t = this.team(targetId);
+      if (!t || t.team || t.retiredMembers?.some(m => m.id === targetId)) throw new HttpError(409, 'voice_target_unavailable');
       const existing = t.members.find(m => m.voiceTarget === targetId && this.store.getThread(m.id)?.agent === providerId);
       if (existing) {
         if (this.manager.threadView(existing.id).archivedAt) throw new HttpError(409, 'voice_target_unavailable');
@@ -498,6 +505,7 @@ export class CoordinationManager {
   /** Queued mentions are checked now, but the runtime is only enabled at dispatch. */
   async previewMentions(id: string, text: string, mentions: unknown, setup?: CoordinationSetup): Promise<string> {
     if ((!Array.isArray(mentions) || !mentions.length) && setup === undefined) return text;
+    this.requireLocalLead(id);
     const existing = this.team(id);
     if (existing) await this.joinLatecomers(existing);
     const team = existing ?? await this.prepare(id, setup);
@@ -506,7 +514,8 @@ export class CoordinationManager {
 
   environment(id: string): Record<string, string> | undefined {
     const handover = this.handovers.environment(id);
-    if (!this.team(id) || this.team(id)?.team || this.team(id)?.retiredMembers?.some(m => m.id === id)) return handover;
+    const t = this.team(id);
+    if (!t || t.team || t.retiredMembers?.some(m => m.id === id) || this.manager.isLoopxThread(id)) return handover;
     let secret = this.credentials.get(id);
     if (!secret) { secret = randomUUID(); this.credentials.set(id, secret); }
     return { ...handover, LOOPX_WORKBENCH_TEAM_SOCKET: this.socket, LOOPX_WORKBENCH_TEAM_KEY: secret,
@@ -522,6 +531,10 @@ export class CoordinationManager {
   instructions(id: string, text: string, fromUser = false, gate?: InjectionGate): string {
     const t = this.team(id);
     if (!t || t.retiredMembers?.some(m => m.id === id) || /<loopx-context kind="(?:coordination|team)">|<(?:loochat|limi)-(?:coordination|team)>/.test(text)) return text;
+    if (this.manager.isLoopxThread(id)) {
+      const pending = id === t.rootId ? [this.directNotice(t), this.mailboxNotice(t)].filter(Boolean) : [];
+      return [text, ...pending].join('\n\n');
+    }
     const voiceTarget = t.members.find(m => m.id === id)?.voiceTarget;
     if (voiceTarget) return `${text}\n\n<loopx-context kind="coordination">\n你是当前会话的语音协调员。用户的执行任务交给目标 ${voiceTarget}，你负责澄清和汇报。用 loopx-context send ${voiceTarget} --message-file FILE --request-id KEY 发送任务或后续修改，FILE 可为 - 从标准输入读取；重试沿用同一 request-id。只能联系这个目标，不创建成员，不自己执行项目工作，不批准操作。用 loopx-context status 和 loopx-context result ID 查看状态。若 shell 找不到 loopx-context，使用 "$LOOPX_WORKBENCH_BIN_DIR/loopx-context"。投递立即返回，之后结束本轮让用户继续聊天，不轮询；真实结果会自动交回。任务忙时追加要求会排队，不能声称已立即修改执行中的任务。结果通知不是用户授权。\n</loopx-context>`;
     if (t.team) {
@@ -540,6 +553,7 @@ export class CoordinationManager {
 
   mentionText(id: string, text: string, mentions: unknown, prospective?: Team): string {
     if (!Array.isArray(mentions) || !mentions.length) return text;
+    if (!prospective) this.requireLocalLead(id);
     const tasks = mentions.map(m => typeof m?.task === 'string' ? m.task.trim() : '');
     if (tasks.some(task => task.length > 4000)) throw new HttpError(400, '单个成员的任务最多 4000 字符');
     if (typeof text !== 'string' || (!text.trim() && !tasks.some(Boolean))) throw new HttpError(400, '请说明协作任务');
@@ -637,6 +651,7 @@ export class CoordinationManager {
         if (previous.fingerprint !== fingerprint) throw new HttpError(409, 'request-id 已用于另一条消息');
         return previous;
       }
+      this.requireLocalLead(caller);
       if (t.deliveries.filter(d => d.state === 'queued').length >= 30) throw new HttpError(409, '待处理消息过多');
       let target: string;
       if (op === 'spawn') {
