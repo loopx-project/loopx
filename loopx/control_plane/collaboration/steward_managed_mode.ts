@@ -15,6 +15,7 @@ import { EffectRuntimeRequestError } from "../effect_runtime_errors.ts";
 import { ENVELOPED_SHA256_PATTERN } from "../content_digest.ts";
 import {boundConversationExecutorMatches, goalAgentConversationIdentity, resolveConversationScope} from "./conversation_scope.ts";
 import {readTurnSelectionRejection} from "../turn_driver/selection_rejection.ts";
+import {recoverableProgress} from "./managed_progress.ts";
 import {EffectiveAction} from "../quota/effective_action.generated.ts";
 import {projectTurnBoundary, turnPlanWorkSource} from "../quota/turn_envelope.ts";
 import {projectGoalWriteScopes} from "../todos/work_requirements.ts";
@@ -731,6 +732,12 @@ export function admitManagedSessionTurn(params: JsonObject): JsonObject {
   admitReportSelectionRecovery(params, request, session.session_id);
   admitReportQuotaRecovery(params, request, session);
   admitReportTimeoutRecovery(params, request, session);
+  if (params.progress_settlement !== undefined) {
+    const resolution = !turn && params.workspace_repair === undefined && params.continuation_retry === undefined
+      ? recoverableProgress(session, request, actor, requireJsonObject(params.progress_settlement, "managed progress"))
+      : null;
+    return {resume_progress: resolution !== null, ...resolution};
+  }
   if (params.continuation_retry !== undefined) {
     return {retry_allowed: !turn && params.workspace_repair === undefined
       && retryBeforeStart(session, request, requireJsonObject(params.continuation_retry, "prior attempt"))};
