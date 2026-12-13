@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { HttpError } from '../../errors.js';
 import type { StewardDispatchService, StewardTaskRecord } from '../../steward-dispatch.js';
 import type { ThreadManager } from '../../threads.js';
-import type { LoopxBindings } from './binding.js';
+import type { LoopxBindings, LoopxPermission } from './binding.js';
 import { mergeTurns, workbenchGate, workbenchTurn, type Row } from './inline-turns.js';
 import { ManagedGoals } from './managed-goals.js';
 
@@ -12,6 +12,9 @@ type Mode = 'co_create' | 'autonomous';
 type TaskSummary = { taskId: string; title: string; status: string; agent: string; threadId: string | null };
 export interface GoalExecutionModeState {
   goalId: string;
+  permission?: LoopxPermission;
+  availablePermissions?: LoopxPermission[];
+  permissionEditable?: boolean;
   mode: Mode;
   leaseOwner: 'workbench' | 'core_turn' | 'draining' | 'none';
   drainingTargetMode: Mode | null;
@@ -51,7 +54,8 @@ export class GoalExecution {
   private dispatch?: StewardDispatchService;
   private timer?: NodeJS.Timeout;
 
-  constructor(private dataDir: string, private bindings: LoopxBindings, private core: ManagedGoals) {
+  constructor(private dataDir: string, private bindings: LoopxBindings, private core: ManagedGoals,
+    private readonly permissionsFor?: (threadId: string) => LoopxPermission[]) {
     this.file = join(dataDir, 'loopx-execution.json');
     if (existsSync(this.file)) {
       for (const [id, lease] of Object.entries<Lease>(JSON.parse(readFileSync(this.file, 'utf8')))) {
@@ -101,10 +105,15 @@ export class GoalExecution {
 
   state(id: string): GoalExecutionModeState {
     const { mode, leaseOwner, drainingTargetMode, activeAutoTurnId, activeAutoPhase, coreExecutor, updatedAt } = this.leases.get(id) ?? initial();
+    const current = this.bindings.latest(id);
+    const availablePermissions = current && !current.binding.goalMissing ? this.permissionsFor?.(current.threadId) ?? [] : [];
+    const changedAt = current?.binding.permissionChangedAt;
     const activeCoCreateTasks = this.active(id);
     const handoffRequired = mode === 'co_create' && activeCoCreateTasks.length > 0;
     return { goalId: id, mode, leaseOwner, drainingTargetMode, activeCoCreateTasks, activeAutoTurnId, activeAutoPhase,
-      coreExecutor, canSwitchToAutonomous: !handoffRequired && leaseOwner === 'workbench', handoffRequired, updatedAt };
+      permission: current?.binding.permission, availablePermissions, permissionEditable: availablePermissions.length > 0,
+      coreExecutor, canSwitchToAutonomous: !handoffRequired && leaseOwner === 'workbench', handoffRequired,
+      updatedAt: changedAt && changedAt > updatedAt ? changedAt : updatedAt };
   }
 
   private save(id: string, value: Lease) {
@@ -114,6 +123,10 @@ export class GoalExecution {
     writeFileSync(tmp, JSON.stringify(Object.fromEntries(new Map(this.leases).set(id, lease))), { mode: 0o600 });
     renameSync(tmp, this.file);
     this.leases.set(id, lease);
+    return this.publish(id);
+  }
+
+  publish(id: string) {
     const execution = this.state(id);
     for (const listener of this.listeners) listener('goal_execution_mode.changed', { goalId: id, execution });
     this.changed(id);
@@ -145,7 +158,7 @@ export class GoalExecution {
   }
 
   private preferred(id: string) {
-    const binding = this.bindings.threadsOf(id).map(t => this.bindings.get(t)!).at(-1);
+    const binding = this.bindings.latest(id)?.binding;
     return this.leases.get(id)?.agent ?? binding?.managedAgentId ?? binding?.goalAgentId;
   }
 
@@ -216,7 +229,7 @@ export class GoalExecution {
     const agent = lease.agent ?? (await this.core.status(id)).agents[0];
     if (!agent) throw new HttpError(409, 'Goal has no registered agent');
     const session = await this.core.resume(id, agent, lease.coreExecutor ?? undefined);
-    const binding = this.bindings.threadsOf(id).map(t => this.bindings.get(t)!).at(-1);
+    const binding = this.bindings.latest(id)?.binding;
     if (binding?.goalInstanceId && binding.goalInstanceId !== session.goal_instance_id) {
       throw new HttpError(409, 'Goal instance changed');
     }

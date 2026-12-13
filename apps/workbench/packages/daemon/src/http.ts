@@ -731,6 +731,23 @@ export function createHttpServer(deps: HttpDeps): Server {
       const allowedWorkdirs = Array.isArray(manager.allowedWorkdirs) ? manager.allowedWorkdirs : [];
       return proxyToCore(req, res, core, url.search, deps.coreUrl ?? deps.loopx?.coreEndpoint, { allowedWorkdirs });
     }
+    const permission = /^\/api\/loopx\/goals\/([^/]+)\/permission$/.exec(path);
+    if (permission && method === 'POST') {
+      // As for one-shot escalations, a local transport alone cannot grant a wider sandbox.
+      if (!tokenMatches(bearer, token) && !deps.linkTokens?.check(bearer)?.ok) throw new HttpError(401, 'unauthorized');
+      try {
+        if (!deps.loopx) throw new HttpError(409, 'goal_binding_unavailable');
+        const id = decodeURIComponent(permission[1]);
+        if (!/^[\w][\w.-]{0,159}$/.test(id)) throw new HttpError(400, 'invalid_goal_id');
+        const body = await readJson(req, 1024);
+        return sendJson(res, 200, await deps.loopx.setGoalPermission(id, body?.permission));
+      } catch (err) {
+        const status = err instanceof HttpError ? err.status : err instanceof URIError ? 400 : 409;
+        const code = status === 400 ? 'invalid_goal_permission_request'
+          : err instanceof HttpError ? err.message : 'goal_permission_change_failed';
+        return sendJson(res, status, { ok: false, code, error: err instanceof HttpError ? err.message : code });
+      }
+    }
     if (path.startsWith('/api/loopx/') && deps.loopx && await deps.loopx.handle(req, res, path, url)) return;
 
     const parts = path.split('/').filter(Boolean); // ['api', ...]

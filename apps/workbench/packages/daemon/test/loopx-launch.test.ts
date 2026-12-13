@@ -108,13 +108,13 @@ before(async () => {
 });
 after(() => server.close());
 
-type Manager = { threads: { id: string; cwd: string }[]; turns: string[]; events: Map<string, { type: string; turnId: string; data?: Record<string, unknown> }[]>; fail: 'none' | 'before' | 'after' };
+type Manager = { threads: { id: string; cwd: string; permissionMode?: string }[]; turns: string[]; events: Map<string, { type: string; turnId: string; data?: Record<string, unknown> }[]>; fail: 'none' | 'before' | 'after' };
 
 function fakeManager(fail: Manager['fail'] = 'none', activeAgent = 'codex'): Manager & { api: unknown } {
   const m: Manager = { threads: [], turns: [], events: new Map(), fail };
   const api = {
     // Slow enough that two confirmations of one proposal overlap here.
-    createThread: async (o: { cwd: string }) => { await new Promise((r) => setTimeout(r, 20)); const t = { id: `t${m.threads.length + 1}`, cwd: o.cwd }; m.threads.push(t); return t; },
+    createThread: async (o: { cwd: string; permissionMode?: string }) => { await new Promise((r) => setTimeout(r, 20)); const t = { id: `t${m.threads.length + 1}`, cwd: o.cwd, permissionMode: o.permissionMode }; m.threads.push(t); return t; },
     startTurn: async (id: string) => {
       if (m.fail === 'before') { m.fail = 'none'; throw new Error('agent offline'); }
       m.turns.push(id);
@@ -287,7 +287,9 @@ test('joining a Goal works in its registered root, read-only unless the Goal was
   await rejects(service.join({ goalId: 'g-a', agent: 'codex', permission: 'full_access' }), 409, 'permission_mismatch');
   service.bindings.update(joined.threadId, { permission: 'full_access' });
   assert.equal((await service.join({ goalId: 'g-a', agent: 'codex', permission: 'full_access' })).permission, 'full_access');
-  assert.equal((await service.join({ goalId: 'g-a', agent: 'codex' })).permission, 'workspace_auto');
+  assert.equal((await service.join({ goalId: 'g-a', agent: 'codex' })).permission, 'full_access');
+  assert.equal(threads.at(-1)!.permissionMode, 'full_access');
+  assert.equal((await service.join({ goalId: 'g-a', agent: 'codex', permission: 'read_only' })).permission, 'read_only');
   await rejects(service.join({ goalId: 'g-unknown', agent: 'codex' }), 409, 'goal_root_unknown');
 });
 

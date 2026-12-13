@@ -2248,7 +2248,7 @@ export class StewardDispatchService {
    * Main-chat direct start: starts immediately unless any task declares `ownerStep`
    * (`money` | `outward` | `irreversible`) or `requireApproval` is explicitly true.
    */
-  async taskPlan(input: StewardTaskPlanInput): Promise<StewardTaskPlanResult> {
+  async taskPlan(input: StewardTaskPlanInput, permissionCeiling?: LoopxPermission): Promise<StewardTaskPlanResult> {
     if (!Array.isArray(input.tasks) || input.tasks.length === 0) {
       throw new HttpError(400, 'tasks_required');
     }
@@ -2288,7 +2288,18 @@ export class StewardDispatchService {
       const agent = resolved.agent;
       const permissionMode = resolved.permissionMode;
       // Validate permission compatibility before persisting any task row.
-      this.permissionModeFor(agent, readonly, permissionMode);
+      const mode = this.permissionModeFor(agent, readonly, permissionMode);
+      if (permissionCeiling) {
+        // Selection can await adapter discovery. Recheck the binding and real path before admission.
+        const binding = returnRoute?.parentThreadId && this.deps.loopx?.binding(returnRoute.parentThreadId);
+        if (!binding || binding.goalId !== returnRoute?.goalId || binding.permission !== permissionCeiling) {
+          throw new HttpError(409, 'goal_permission_changed');
+        }
+        if (!isWithinWorkdirs(sourceCwd, [binding.workspace])) throw new HttpError(403, 'cwd_outside_goal_workspace');
+        if ((permissionCeiling === 'read_only' && !readonly) || (permissionCeiling !== 'full_access' && mode === 'full_access')) {
+          throw new HttpError(403, 'permission_escalation_denied');
+        }
+      }
 
       const taskId = `task_${randomUUID().slice(0, 12)}`;
       if (item.skipProjectMemory === true) {
@@ -2626,10 +2637,10 @@ export class StewardDispatchService {
         }
 
         const explicitAgent = Boolean(input.agent && input.agent.trim());
-        // First-time writable main-conversation dispatch without explicit --agent and without
-        // a remembered thread/global auto-dispatch preset pauses on an inline Plan Card.
+        // Only the authenticated main socket supplies a ceiling. A caller-provided route is not authority.
         const needsFirstTimePlanApproval =
           returnRoute?.channel === 'main_conversation' &&
+          !permissionCeiling &&
           !explicitAgent &&
           !readonly &&
           input.requireApproval !== false &&
@@ -2655,7 +2666,7 @@ export class StewardDispatchService {
           ],
           requireApproval: effectiveRequireApproval,
           returnRoute,
-        });
+        }, permissionCeiling);
         const task = plan.tasks[0]!;
         if (parentThreadId && parentThreadId !== task.threadId) {
           this.deps.manager.notifyCoordination(parentThreadId);

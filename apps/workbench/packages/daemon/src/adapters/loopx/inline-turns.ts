@@ -2,10 +2,35 @@ import type { StewardTaskRecord } from '../../steward-dispatch.js';
 import type { ThreadManager } from '../../threads.js';
 import { boundedVisibleText } from './core.js';
 
+const reasonSummaries = {
+  owner_step_money: '这项操作涉及费用，需要你确认。',
+  owner_step_outward: '这项操作会对外发送或发布内容，需要你确认。',
+  owner_step_irreversible: '这项操作无法撤销，需要你确认。',
+  permission_escalation: '任务需要的权限超出了当前 Goal 的授权。',
+  workspace_boundary: '目标目录在当前 Goal 的工作区之外。',
+  tool_approval: '工具需要你授权才能继续执行。',
+  plan_confirmation: '执行这份计划前需要你确认。',
+  user_decision: '需要你决定下一步如何处理。',
+};
+
+export type GoalGateReasonCode = keyof typeof reasonSummaries;
+
+export function gateReason(reasonCode: GoalGateReasonCode) {
+  return { reasonCode, reasonSummary: reasonSummaries[reasonCode] };
+}
+
+export function approvalReason(kind: unknown, fallback: GoalGateReasonCode = 'tool_approval') {
+  if (kind === 'cwd_outside_goal_workspace' || kind === 'workspace_boundary') return gateReason('workspace_boundary');
+  if (kind === 'permission_escalation' || kind === 'permission_escalation_denied') return gateReason('permission_escalation');
+  return gateReason(fallback);
+}
+
 export interface GoalInlineTurnGate {
   gateId: string;
   prompt: string;
   kind: string;
+  reasonCode?: GoalGateReasonCode | null;
+  reasonSummary?: string | null;
 }
 
 export interface GoalInlineTurnItem {
@@ -52,15 +77,20 @@ const tokens = (r: Row) => count(r.tokens_used) ?? count(r.usage?.total_tokens) 
 const time = (v: unknown) => typeof v === 'string' && Number.isFinite(Date.parse(v)) ? v : null;
 
 export function workbenchGate(task: StewardTaskRecord, manager: ThreadManager): GoalInlineTurnGate | null {
-  if (task.status === 'awaiting_approval') return { gateId: 'task:' + task.id, kind: 'task', prompt: task.objective };
+  if (task.status === 'awaiting_approval') {
+    const reason = task.ownerStep ? gateReason(`owner_step_${task.ownerStep}`) : gateReason('plan_confirmation');
+    return { gateId: 'task:' + task.id, kind: 'task', prompt: task.objective, ...reason };
+  }
   if (task.status !== 'running' || !task.threadId) return null;
   const current = (v: { threadId: string; turnId: string }) =>
     v.threadId === task.threadId && (!task.lastTurnId || v.turnId === task.lastTurnId);
   const approval = manager.listPendingApprovals().find(current);
-  if (approval) return { gateId: 'approval:' + approval.approvalId, kind: 'approval', prompt: approval.title };
+  if (approval) return { gateId: 'approval:' + approval.approvalId, kind: 'approval', prompt: approval.title,
+    ...approvalReason(approval.kind) };
   const input = manager.inputs.listPending().find(current);
   if (!input) return null;
   return { gateId: 'input:' + input.inputId, kind: input.request.kind ?? 'question',
+    ...gateReason(input.request.kind === 'plan' ? 'plan_confirmation' : 'user_decision'),
     prompt: input.request.plan || input.request.questions.map(q => q.question).join('\n') || input.request.title };
 }
 
@@ -84,7 +114,8 @@ export function actionGate(proposal: Row, goalId: string): GoalInlineTurnGate | 
     || !['preview_ready', 'previewed', 'pending', 'awaiting_confirmation'].includes(proposal.status)
     || proposal.context?.goal_id !== goalId
     || (proposal.normalized_parameters?.goal_id && proposal.normalized_parameters.goal_id !== goalId)) return null;
-  return { kind: 'core_action', gateId: 'action:' + proposal.proposal_id, prompt: proposal.summary };
+  return { kind: 'core_action', gateId: 'action:' + proposal.proposal_id, prompt: proposal.summary,
+    ...approvalReason(proposal.gate?.kind ?? proposal.reason, 'user_decision') };
 }
 
 /** Keep the original turn identity when a run receipt and its managed transcript overlap. */

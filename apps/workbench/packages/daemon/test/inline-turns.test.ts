@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { coreTurns, mergeTurns } from '../src/adapters/loopx/inline-turns.js';
+import { actionGate, coreTurns, mergeTurns, workbenchGate } from '../src/adapters/loopx/inline-turns.js';
 import { GoalExecution } from '../src/adapters/loopx/execution-mode.js';
 import { LoopxBindings } from '../src/adapters/loopx/binding.js';
 import type { StewardTaskRecord } from '../src/steward-dispatch.js';
@@ -64,4 +64,23 @@ test('a transition fences reentrant dispatch and serializes competing mode reque
   await assert.rejects(owner.switch('g', { mode: 'co_create' }), (e: any) => e.details.code === 'handoff_in_progress');
   await assert.rejects(attempt, /unavailable/);
   owner.assertWritable('g');
+});
+
+test('gate reasons follow typed signals and the current turn even with misleading prompt text', () => {
+  const title = 'permission_escalation money plan';
+  const task = { id: 't', threadId: 'child', lastTurnId: 'now', status: 'running' } as StewardTaskRecord;
+  const current = { threadId: 'child', turnId: 'now', approvalId: 'a', title };
+  const pending = (kind: string, input = false) => workbenchGate(task, {
+    listPendingApprovals: () => [{ ...current, turnId: 'old' }, ...(input ? [] : [{ ...current, kind }])],
+    inputs: { listPending: () => [{ ...current, inputId: 'i', request: { kind, title, questions: [] } }] },
+  } as never);
+  assert.equal(pending('command')?.reasonCode, 'tool_approval');
+  assert.equal(pending('permission_escalation')?.reasonCode, 'permission_escalation');
+  assert.equal(pending('cwd_outside_goal_workspace')?.reasonCode, 'workspace_boundary');
+  assert.equal(pending('plan', true)?.reasonCode, 'plan_confirmation');
+  assert.equal(pending('question', true)?.reasonCode, 'user_decision');
+  const proposal = { proposal_id: 'p', status: 'pending', context: { goal_id: 'g' }, summary: title };
+  assert.equal(actionGate(proposal, 'g')?.reasonCode, 'user_decision');
+  assert.equal(actionGate({ ...proposal, gate: { kind: 'permission_escalation' } }, 'g')?.reasonCode, 'permission_escalation');
+  assert.equal(actionGate(proposal, 'other'), null);
 });

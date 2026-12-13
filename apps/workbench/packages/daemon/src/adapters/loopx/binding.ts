@@ -85,6 +85,11 @@ export class LoopxBindings {
     return [...this.map].filter(([, b]) => b.goalId === goalId).map(([id]) => id);
   }
 
+  latest(goalId: string) {
+    const threadId = this.threadsOf(goalId).at(-1);
+    return threadId ? { threadId, binding: this.map.get(threadId)! } : undefined;
+  }
+
   byProposal(proposalId: string): string | null {
     for (const [id, b] of this.map) if (b.proposalId === proposalId) return id;
     return null;
