@@ -2609,6 +2609,7 @@ def test_native_observed_opening_uses_same_pointer_layout_as_fallback(
     tmp_path, monkeypatch, navigated_decision, replan, linked,
 ):
     from test_codex_context_lifecycle import deliver, setup
+    from loopx.cli_commands.quota_capture import project_native_quota_context
     from loopx.control_plane.turn_driver.decision_capture import read_context_read_reference
 
     event = setup(tmp_path, monkeypatch)
@@ -2635,13 +2636,17 @@ def test_native_observed_opening_uses_same_pointer_layout_as_fallback(
     def capture(name):
         directory = tmp_path / name
         directory.mkdir(mode=0o700)
-        prepared = codex_context.prepare_codex_context(source, directory=str(tmp_path),
-            capture_directory=directory, goal_id="fixture", agent_id="author", surface="quota_packet",
-            capture_id=name, include_work_opening=True, progressive_enabled=True,
-            max_page_output_bytes=8000)
-        return model_context_reference(native_context_capture_view(prepared.delivery, directory,
-            context_directory=str(tmp_path), initial_read_plan=prepared.initial_read_plan,
-            include_work_opening=True, max_page_output_bytes=8000))
+        view = project_native_quota_context(source,
+            Namespace(codex_context_dir=str(tmp_path), quota_command="should-run", begin_turn=True),
+            capture_directory=directory, decision_identity=("fixture", "author"), capture_id=name,
+            progressive_enabled=True, reader_argv=None, max_page_output_bytes=8000)
+        # A code-mode reader chooses its decoder before fetching any content.
+        # A v1-only object map silently loses every packed row.
+        assert len(json.dumps(view, ensure_ascii=False, separators=(",", ":")).encode()) + 1 <= 7900
+        assert "schema_version" in view["instruction"]
+        assert "{pointer,value}" in view["instruction"] and "[i,suffix,value" in view["instruction"]
+        assert "pointer_prefixes[i]+suffix" in view["instruction"]
+        return view
 
     def read(command):
         pages = []

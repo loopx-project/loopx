@@ -44,6 +44,7 @@ from .quota_context_reader import (
     bind_capture_selection_transport as bind_capture_selection_transport,
     _native_context_read_bytes as _native_context_read_bytes,
     _native_context_reference,
+    _native_navigation_fits,
     _native_output_bytes,
     model_context_reference as model_context_reference,
     read_context_capture as read_context_capture,
@@ -482,8 +483,16 @@ def project_native_quota_context(payload: dict[str, Any], args: argparse.Namespa
         include_work_opening=getattr(args, "quota_command", None) == "should-run",
         include_vision_detail=progressive_enabled and "vision" in detail_sections,
         max_page_output_bytes=max_output_bytes, reader_argv=reader_argv)
-    return _present_work_opening(view, reader_argv=reader_argv,
-        output_limit=max_output_bytes)
+    readable = _present_work_opening(view, reader_argv=reader_argv, output_limit=max_output_bytes)
+    if progressive_enabled and captured_file_host is None and directory is not None and view.get("first_read_reference"):
+        from ..control_plane.turn_driver.native_selection_layout import SELECTION_DECODING_GUIDANCE
+
+        # A reader may choose its decoder before seeing the first page. Add
+        # the hint last so it never displaces an opening or settlement step.
+        candidate = {**readable, "instruction": readable["instruction"] + " " + SELECTION_DECODING_GUIDANCE}
+        if _native_navigation_fits(candidate, max_output_bytes):
+            return candidate
+    return readable
 
 
 def progressive_context_or_current(payload: dict[str, Any], args: argparse.Namespace, *,
