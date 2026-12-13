@@ -632,6 +632,7 @@ def test_managed_native_replans_without_a_todo_validator(steward, tmp_path, monk
 
 def test_managed_replan_rechecks_the_same_obligation_after_a_quiet_wait(steward, tmp_path, monkeypatch):
     """Use the real Quota, Chat and settlement. The synthetic host returns an inadmissible delivery."""
+    from types import SimpleNamespace
     from loopx.capabilities.native_chat import managed_goal_continuation as continuation
     from loopx.configure_goal import configure_goal
     from loopx.control_plane.runtime.time import parse_timestamp
@@ -654,11 +655,13 @@ def test_managed_replan_rechecks_the_same_obligation_after_a_quiet_wait(steward,
     receipt = done["response"]["native_loopx"]
     assert receipt["result_kind"] == "wait" and not receipt["effects"]["quota_spent"]
     count = capture.stat().st_size
-    # Immediate checks, including after a restart, cannot duplicate the attempt.
+    # Rechecking immediately before the deadline cannot duplicate the attempt.
+    end_ms = int(parse_timestamp(done["completed_at"]).timestamp() * 1000)
+    now_ms = end_ms + 59_999
+    monkeypatch.setattr(continuation, "time", SimpleNamespace(time_ns=lambda: now_ms * 1_000_000))
     assert continuation.advance_idle_session(service, actor) is None
     status = continuation.continuation_status(runtime, store.load_session(sid))
     assert status["state"] == "scheduled"
-    end_ms = int(parse_timestamp(done["completed_at"]).timestamp() * 1000)
     assert status["next_eligible_at_ms"] == end_ms + 60_000
     _, guard = continuation.check_continuation(service, actor, (), session=store.load_session(sid))
     obligation = guard["replan_action_packet"]["obligation_id"]
@@ -680,7 +683,7 @@ def test_managed_replan_rechecks_the_same_obligation_after_a_quiet_wait(steward,
     with pytest.raises(ValueError, match="content integrity mismatch"):
         recheck(current={**guard, "should_run": False})
     assert capture.stat().st_size == count
-    monkeypatch.setattr(continuation, "time", type("Clock", (), {"time_ns": lambda: (end_ms + 60_001) * 1_000_000}))
+    now_ms = end_ms + 60_000
     resumed = continuation.advance_idle_session(service, actor)
     assert resumed["client_turn_id"] == pending["client_turn_id"] + ".review.1"
     assert resumed["loopx_request"]["todo_id"] is None
