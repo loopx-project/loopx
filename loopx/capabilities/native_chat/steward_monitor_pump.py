@@ -579,8 +579,8 @@ def _process_managed_session(
         return
     cache[key] = now_mono + _DEFAULT_POLL_INTERVAL_SECONDS
     service = ManagedSessionTurn(controller)
-    request = service._request(session_id, str(managed_agent_id), "preview")
-    service.admit(request)
+    from .managed_worktree import admit_idle_request
+    request = admit_idle_request(service, session_id, str(managed_agent_id))
     session_goal_id = str(session["goal_id"])
     wctx = _WitnessCtx(controller, cache, failures, witnesses, now_mono, [session_id], session_goal_id)
     report_config = native_goal_periodic_report_config(controller, session_goal_id)

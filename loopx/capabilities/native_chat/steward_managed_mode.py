@@ -603,7 +603,9 @@ class ManagedSessionTurn:
                 raise ValueError("the original creation request source is unavailable")
             creation = {"creation_proposal": facts["proposal"],
                 "current_original_task": facts["current_original_task"]}
-        checkout = observed_worktree(self.store, session or {})
+        # A missing checkout permits only the typed restore preview, never normal delivery.
+        restoring = repair is not None and "missing_worktree" in repair
+        checkout = None if restoring else observed_worktree(self.store, session or {})
         return ChatConversationBindings._core("collaboration.session.managed_turn.admit", {
             "session": session, "request": request, "turn": turn,
             **({"observed_worktree": str(checkout)} if checkout else {}),

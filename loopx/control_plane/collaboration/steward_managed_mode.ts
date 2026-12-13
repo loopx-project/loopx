@@ -581,7 +581,9 @@ export function admitManagedSessionTurn(params: JsonObject): JsonObject {
   // A linked Git checkout changes the delivery directory only. Registration,
   // lifetime and owner scope remain tied to the original Goal above.
   const delivery = session.managed_worktree ?? goal.workspace_path;
-  if (params.observed_worktree !== session.managed_worktree || (session.managed_worktree !== undefined
+  const restoring = params.missing_worktree !== undefined;
+  if ((restoring ? params.missing_worktree : params.observed_worktree) !== session.managed_worktree ||
+      (session.managed_worktree !== undefined
       && (typeof delivery !== "string" || delivery === goal.workspace_path
         || !(posix.isAbsolute(delivery) || win32.isAbsolute(delivery))))) {
     throw new EffectRuntimeRequestError("the original managed worktree is unavailable");
@@ -715,6 +717,16 @@ export function admitManagedSessionTurn(params: JsonObject): JsonObject {
       || turn.loopx_execution !== true || JSON.stringify(turn.loopx_request) !== JSON.stringify(request)
     : session.active_turn_id || params.queued_turn_count !== 0) {
     throw new EffectRuntimeRequestError("the original conversation is busy or no longer owns this Turn; retain its current work");
+  }
+  if (restoring) {
+    if (turn !== null || session.continue_goal !== true || params.observed_worktree !== undefined
+        || request.work_kind !== "native_turn" || request.turn_instance_id !== "managed-session.preview"
+        || request.todo_id != null || creation || params.workspace_repair !== undefined
+        || typeof session.managed_worktree_registration !== "string"
+        || !/^[a-f0-9]{64}$/.test(session.managed_worktree_registration)) {
+      throw new EffectRuntimeRequestError("only an idle enrolled Session may restore its original worktree");
+    }
+    return {restore_worktree: true};
   }
   admitReportSelectionRecovery(params, request, session.session_id);
   admitReportQuotaRecovery(params, request, session);
