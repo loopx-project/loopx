@@ -174,6 +174,16 @@ export class AgentHandoff {
       // Releasing is also the durable fence. Refresh proof on this same receiver
       // without returning to reading, even if the previous unbind already committed.
       if (checkpoint.revision !== revision) {
+        if (checkpoint.promptDigest && !checkpoint.turnId) {
+          // A dropped acknowledgement may hide a committed turn. Never POST the obsolete prompt to find out.
+          const view = await this.core.receiver(checkpoint, false, checkpoint.clientTurnId);
+          const selected = view.selected_turn;
+          const questions = view.messages.filter(m => m.role === 'user');
+          requireHandoff(selected?.terminal === true && /^[a-f0-9]{32}$/.test(selected.turn_id)
+            && questions.length === 1 && questions[0].turn_id === selected.turn_id
+            && promptDigest(questions[0].text) === checkpoint.promptDigest, 'pending');
+          checkpoint = { ...checkpoint, turnId: selected.turn_id };
+        }
         checkpoint = save({ ...nextReading(checkpoint), revision, sourceUpdatedAt: native.updatedAt });
       }
       requireHandoff(checkpoint.sessionId && revision === checkpoint.revision, 'changed');
