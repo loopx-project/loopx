@@ -35,6 +35,7 @@ export type SpendReason =
   | "spend_launch_bound_unit_mismatch"
   | "spend_launch_bound_unavailable"
   | "spend_launch_bound_replay_mismatch"
+  | "spend_reservation_terminal"
   | "unconfigured";
 
 type Rule = {
@@ -147,6 +148,7 @@ const SPEND_REASONS = [
   "spend_launch_bound_unit_mismatch",
   "spend_launch_bound_unavailable",
   "spend_launch_bound_replay_mismatch",
+  "spend_reservation_terminal",
   "unconfigured",
 ] as const;
 
@@ -571,6 +573,7 @@ const REASON_PRECEDENCE: SpendReason[] = [
   "spend_launch_bound_unit_mismatch",
   "spend_launch_bound_unavailable",
   "spend_launch_bound_replay_mismatch",
+  "spend_reservation_terminal",
   "spend_ceiling_exceeded",
 ];
 
@@ -745,6 +748,13 @@ function replayMismatchDecision(replay: Reservation): SpendDecision {
     reason_code: "spend_launch_bound_replay_mismatch", warning: null};
 }
 
+/** A replay of a settled, released or breached hold reads back the first
+ * receipt but grants no permission to launch a second time. */
+function replayTerminalDecision(replay: Reservation): SpendDecision {
+  return {...replayDecision(replay), decision: "deny",
+    reason_code: "spend_reservation_terminal", warning: null};
+}
+
 const ruleView = (rule: Rule): JsonObject => ({
   unit: rule.unit, mode: rule.mode, window: rule.window, amount: rule.amount,
   unknown_spend: rule.unknown_spend, revision: rule.revision,
@@ -800,6 +810,13 @@ export async function manageSpendCeiling(p: JsonObject): Promise<JsonObject> {
         // must not hand the Host a larger launch than the reservation covers.
         if (replayLaunchMismatch(replay, launchBound(p.launch_bound))) {
           return {...projection(store, s), decision: replayMismatchDecision(replay),
+            replay: true};
+        }
+        // A replay is idempotent only while the hold is still reserved. A
+        // settled, released or breached receipt is history: read it back, but
+        // never send another launch under a hold that no longer exists.
+        if (replay.state !== "reserved") {
+          return {...projection(store, s), decision: replayTerminalDecision(replay),
             replay: true};
         }
         return {...projection(store, s), decision: replayDecision(replay), replay: true};

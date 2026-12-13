@@ -24,6 +24,7 @@ from loopx.cli_commands.host_bound_capability import argv_digest
 from loopx.cli_commands.spend_ceiling_turn import (
     admit_turn_spend,
     host_launch_bound_from_args,
+    settle_or_release_turn_spend,
 )
 from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime
 from tests.test_loopx_turn_driver import _write_live_fixture
@@ -43,7 +44,7 @@ raise SystemExit(0 if artifact.read_text(encoding="utf-8") == "validated" else 7
 """
 
 
-def _configure_rule(runtime: Path, *, mode: str) -> None:
+def _configure_rule(runtime: Path, *, mode: str, amount: int = 1000) -> None:
     index = runtime / "goals" / GOAL_ID / "runs" / "index.jsonl"
     index.parent.mkdir(parents=True, exist_ok=True)
     index.write_text("", encoding="utf-8")
@@ -57,7 +58,7 @@ def _configure_rule(runtime: Path, *, mode: str) -> None:
             "unit": "tokens",
             "mode": mode,
             "window": "24h",
-            "amount": 1000,
+            "amount": amount,
             "unknown_spend": "deny",
             "owner_reference": "fixture owner",
             "expected_revision": 0,
@@ -416,6 +417,71 @@ def test_hard_ceiling_replay_refuses_a_larger_budget(
     assert request["spend_launch_bound"]["amount"] == 100
     reservations = _reservations(runtime)
     assert len(reservations) == 1
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_hard_ceiling_refuses_a_replay_of_a_released_hold(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str,
+) -> None:
+    if provider == "sqlite":
+        isolate_sqlite_runtime(tmp_path, monkeypatch)
+    project, runtime, registry = _write_live_fixture(tmp_path, provider=provider)
+    _configure_rule(runtime, mode="hard", amount=100)
+    capture = project / "host-request.json"
+    host_argv = _install_launcher(project, echo_readback=True, require_bound=False)
+
+    first_bound = host_launch_bound_from_args(
+        SimpleNamespace(host="generic-cli", host_hard_token_budget=100), TURN_ID,
+        host_argv=host_argv, project_root=project,
+    )
+    first = admit_turn_spend(
+        runtime_root=runtime, goal_id=GOAL_ID, agent_id=AGENT_ID,
+        turn_instance_id=TURN_ID, launch_bound=first_bound,
+    )
+    assert first["admitted"] is True, first
+    assert _reservations(runtime)[0]["amount"] == 100
+
+    # A proved the Host never started and can no longer spend, so its hold is
+    # gone. B then takes the whole window with its own Turn.
+    released = settle_or_release_turn_spend(
+        runtime_root=runtime, goal_id=GOAL_ID, agent_id=AGENT_ID,
+        turn_instance_id=TURN_ID, host_started=False,
+    )
+    assert released is not None and released["released"] is True, released
+    assert _reservations(runtime) == []
+
+    other_id = "spend-launch-other-turn"
+    other_bound = host_launch_bound_from_args(
+        SimpleNamespace(host="generic-cli", host_hard_token_budget=100), other_id,
+        host_argv=host_argv, project_root=project,
+    )
+    other = admit_turn_spend(
+        runtime_root=runtime, goal_id=GOAL_ID, agent_id=AGENT_ID,
+        turn_instance_id=other_id, launch_bound=other_bound,
+    )
+    assert other["admitted"] is True, other
+    held = _reservations(runtime)
+    assert len(held) == 1
+    assert held[0]["state"] == "reserved"
+    assert held[0]["amount"] == 100
+
+    # Retrying A repeats its historical request and binding, but the hold that
+    # once covered it is terminal. The run must not launch at zero headroom.
+    code, payload = _run_once(
+        registry=registry, runtime=runtime, project=project,
+        capture=capture, host_argv=host_argv,
+        extra=["--host-hard-token-budget", "100"],
+    )
+
+    assert code == 1, payload
+    assert payload["status"] == "spend_ceiling_denied"
+    assert payload["spend_ceiling"]["reason_code"] == "spend_reservation_terminal"
+    assert not capture.exists()
+    assert not (project / "fixture-artifact.txt").exists()
+    reservations = _reservations(runtime)
+    assert len(reservations) == 1
+    assert reservations[0]["state"] == "reserved"
+    assert reservations[0]["amount"] == 100
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
