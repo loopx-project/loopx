@@ -14,7 +14,7 @@ registerHooks({
   },
 });
 
-const { StewardConversation } = await import('../src/components/StewardConversation.js');
+const { StewardPage } = await import('../src/components/StewardPage.js');
 const { StewardBoard } = await import('../src/components/StewardBoard.js');
 const { buildStewardBoardModel } = await import('../src/loopx/steward-board.js');
 const {
@@ -175,7 +175,7 @@ test('StewardConversation renders inline cards, separated status dock pills, and
   try {
     await act(async () => {
       renderer = create(
-        createElement(StewardConversation, { token: 'tok', failure: null, api: fakeApi }),
+        createElement(StewardPage, { token: 'tok', failure: null, api: fakeApi }),
         { createNodeMock: () => ({ scrollIntoView() {} }) },
       );
       await tick();
@@ -358,7 +358,7 @@ test('StewardConversation renders Slice 3 supervision cards (free_text_question,
   try {
     await act(async () => {
       renderer = create(
-        createElement(StewardConversation, { token: 'tok', failure: null, api: fakeApi }),
+        createElement(StewardPage, { token: 'tok', failure: null, api: fakeApi }),
         { createNodeMock: () => ({ scrollIntoView() {} }) },
       );
       await tick();
@@ -529,7 +529,7 @@ test('StewardConversation consolidates cross-Goal core_action_proposal cards int
   try {
     await act(async () => {
       renderer = create(
-        createElement(StewardConversation, { token: 'tok', failure: null, api: fakeApi }),
+        createElement(StewardPage, { token: 'tok', failure: null, api: fakeApi }),
         { createNodeMock: () => ({ scrollIntoView() {} }) },
       );
       await tick();
@@ -1693,7 +1693,7 @@ test('escalation_approval works in both StewardConversation and MainConversation
   try {
     await act(async () => {
       convRenderer = create(
-        createElement(StewardConversation, {
+        createElement(StewardPage, {
           token: 'tok',
           failure: null,
           api: fakeApi,

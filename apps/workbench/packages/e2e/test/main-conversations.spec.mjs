@@ -797,6 +797,18 @@ test('a single loop message becomes an unsent quote for the same Goal, with regi
   assert.equal(await page.locator('.goal-steward-members [aria-pressed=true]').count(), 0);
   assert.deepEqual(fakeCore.state.stewardOpens.at(-1), {context_kind: 'goal', goal_id: first.goalId});
   assert.ok(!page.url().includes(encodeURIComponent(observation)));
+  for (const edit of ['改为只检查移动端。', '']) {
+    await draft.fill(edit);
+    await page.route('**/api/loopx/status.json', route => route.fulfill({status: 502, json: {error: 'offline'}}));
+    const retry = page.locator('.managed-goal-page [role=alert] button');
+    await retry.waitFor({timeout: 30000});
+    assert.equal(await draft.count(), 0);
+    await page.unroute('**/api/loopx/status.json');
+    await retry.click();
+    await draft.waitFor();
+    assert.equal(await draft.inputValue(), edit);
+    assert.equal(fakeCore.state.stewardTurns.length, prior);
+  }
   await draft.fill(quote + '请核对 @la');
   await page.locator('.goal-steward-members button').filter({hasText: 'layout'}).waitFor();
   assert.equal(await page.locator('.goal-steward-members button').count(), 1);

@@ -176,7 +176,8 @@ function StewardMessageActions({
  */
 export function StewardConversation({
   goalScope,
-  initialDraft,
+  draft,
+  setDraft,
   token,
   failure,
   deferSessionOpen = false,
@@ -198,7 +199,8 @@ export function StewardConversation({
 }: {
   token: string | undefined;
   failure: LoopxStatusFailure | null;
-  initialDraft?: string;
+  draft: string;
+  setDraft: (value: string) => void;
   goalScope?: { goalId: string; registeredAgents?: readonly string[] };
   deferSessionOpen?: boolean;
   api?: Api;
@@ -231,7 +233,6 @@ export function StewardConversation({
   const [capabilities, setCapabilities] = useState<ManagerCapabilities | null>(null);
   const [switchingAgent, setSwitchingAgent] = useState<string | null>(null);
   const [turn, setTurn] = useState<ManagerTurn | null>(null);
-  const [draft, setDraft] = useState(initialDraft ?? '');
   const [notes, setNotes] = useState<DraftNote[]>([]);
   const notesRef = useRef<DraftNote[]>([]);
   notesRef.current = notes;

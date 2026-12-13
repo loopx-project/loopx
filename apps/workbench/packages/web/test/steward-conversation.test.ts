@@ -11,7 +11,7 @@ import { act, create, type ReactTestRenderer } from 'react-test-renderer';
 registerHooks({ load(url, context, next) {
   return url.endsWith('.svg') ? { format: 'module', source: 'export default "icon.svg"', shortCircuit: true } : next(url, context);
 } });
-const { StewardConversation } = await import('../src/components/StewardConversation.js');
+const { StewardPage } = await import('../src/components/StewardPage.js');
 const {
   ManagerError,
   detectStewardHostContainer,
@@ -50,7 +50,7 @@ for (const concurrent of [false, true]) for (const failed of [false, true]) {
       throw new Error(`unexpected request: ${path}`);
     };
     try {
-      await act(async () => { renderer = create(createElement(StewardConversation, { token: 'test-token', failure: null }), { unstable_isConcurrent: concurrent, createNodeMock: () => ({ scrollIntoView() {} }) } as Parameters<typeof create>[1]); await tick(); });
+      await act(async () => { renderer = create(createElement(StewardPage, { token: 'test-token', failure: null }), { unstable_isConcurrent: concurrent, createNodeMock: () => ({ scrollIntoView() {} }) } as Parameters<typeof create>[1]); await tick(); });
       const send = async (text: string) => {
         await act(async () => { renderer!.root.findByType('textarea').props.onChange({ target: { value: text } }); });
         await act(async () => { renderer!.root.findByType('form').props.onSubmit({ preventDefault() {} }); await tick(); });
@@ -109,7 +109,7 @@ test('a pending turn submission holds synchronous ownership and late acceptance 
   };
   try {
     await act(async () => {
-      renderer = create(createElement(StewardConversation, { token: 'token-1', failure: null }), { createNodeMock: () => ({ scrollIntoView() {} }) });
+      renderer = create(createElement(StewardPage, { token: 'token-1', failure: null }), { createNodeMock: () => ({ scrollIntoView() {} }) });
       await tick();
     });
     // Submit T1 while POST /turns stays unresolved: input must lock immediately and reject duplicate submit.
@@ -122,7 +122,7 @@ test('a pending turn submission holds synchronous ownership and late acceptance 
 
     // Reopen session under a new token and start T2, then release delayed T1 202 response.
     await act(async () => {
-      renderer!.update(createElement(StewardConversation, { token: 'token-2', failure: null }));
+      renderer!.update(createElement(StewardPage, { token: 'token-2', failure: null }));
       await tick();
     });
     assert.equal(renderer!.root.findByType('textarea').props.disabled, false);
@@ -193,7 +193,7 @@ test('when the steward default endpoint is missing, the failure view offers avai
   };
   try {
     await act(async () => {
-      renderer = create(createElement(StewardConversation, { token: 'token-1', failure: null }), { createNodeMock: () => ({ scrollIntoView() {} }) });
+      renderer = create(createElement(StewardPage, { token: 'token-1', failure: null }), { createNodeMock: () => ({ scrollIntoView() {} }) });
       await tick();
       await tick();
     });
@@ -269,7 +269,7 @@ test('when an alternate steward session fails to open, the restricted manager_ru
   };
   try {
     await act(async () => {
-      renderer = create(createElement(StewardConversation, { token: 'token-1', failure: null }), { createNodeMock: () => ({ scrollIntoView() {} }) });
+      renderer = create(createElement(StewardPage, { token: 'token-1', failure: null }), { createNodeMock: () => ({ scrollIntoView() {} }) });
       await tick();
       await tick();
     });
@@ -523,7 +523,7 @@ test('a Goal-reader entry opens no session until the first explicit message and 
     throw new Error(`unexpected request: ${path}`);
   };
   try {
-    await act(async () => { renderer = create(createElement(StewardConversation, { token: 'reader-token', failure: null, deferSessionOpen: true }), { createNodeMock: () => ({ scrollIntoView() {} }) }); await tick(); });
+    await act(async () => { renderer = create(createElement(StewardPage, { token: 'reader-token', failure: null, deferSessionOpen: true }), { createNodeMock: () => ({ scrollIntoView() {} }) }); await tick(); });
     assert.equal(sessions, 0);
     assert.equal(renderer!.root.findByType('textarea').props.disabled, false);
     await act(async () => renderer!.root.findByType('textarea').props.onChange({ target: { value: 'Explicit question' } }));
@@ -556,10 +556,10 @@ test('a delayed session open from the prior token never sends into the new owner
     throw new Error(`unexpected request: ${path}`);
   };
   try {
-    await act(async () => { renderer = create(createElement(StewardConversation, { token: 'old-token', failure: null, deferSessionOpen: true }), { createNodeMock: () => ({ scrollIntoView() {} }) }); });
+    await act(async () => { renderer = create(createElement(StewardPage, { token: 'old-token', failure: null, deferSessionOpen: true }), { createNodeMock: () => ({ scrollIntoView() {} }) }); });
     await act(async () => renderer!.root.findByType('textarea').props.onChange({ target: { value: 'Old question' } }));
     await act(async () => { renderer!.root.findByType('form').props.onSubmit({ preventDefault() {} }); await tick(); });
-    await act(async () => { renderer!.update(createElement(StewardConversation, { token: 'new-token', failure: null, deferSessionOpen: true })); await tick(); });
+    await act(async () => { renderer!.update(createElement(StewardPage, { token: 'new-token', failure: null, deferSessionOpen: true })); await tick(); });
     assert.equal(renderer!.root.findByType('textarea').props.value, '');
     await act(async () => renderer!.root.findByType('textarea').props.onChange({ target: { value: 'New question' } }));
     await act(async () => { renderer!.root.findByType('form').props.onSubmit({ preventDefault() {} }); await tick(); });
@@ -581,7 +581,7 @@ test('StewardConversation omits duplicate bottom quiet status bar so topbar Matt
   }));
   try {
     await act(async () => {
-      renderer = create(createElement(StewardConversation, {
+      renderer = create(createElement(StewardPage, {
         token: 'orb-token',
         failure: null,
         deferSessionOpen: true,
@@ -655,7 +655,7 @@ test('narrow steward composer auto-collapses to single-line pill, expands on foc
 
   try {
     await act(async () => {
-      renderer = create(createElement(StewardConversation, {
+      renderer = create(createElement(StewardPage, {
         token: 'narrow-tok',
         failure: null,
         deferSessionOpen: true,
@@ -695,7 +695,7 @@ test('narrow steward composer auto-collapses to single-line pill, expands on foc
 
     // 5. Attached quote note keeps composer expanded even when blurred; removing note collapses back.
     await act(async () => {
-      renderer!.update(createElement(StewardConversation, {
+      renderer!.update(createElement(StewardPage, {
         token: 'narrow-tok',
         failure: null,
         deferSessionOpen: true,
@@ -748,7 +748,7 @@ test('retry a lost POST receipt with the same identity only for the restored dra
     await act(async () => { renderer!.root.findByType('form').props.onSubmit({ preventDefault() {} }); await tick(); });
   };
   const open = async (token: string) => {
-    const element = createElement(StewardConversation, { token, failure: null });
+    const element = createElement(StewardPage, { token, failure: null });
     await act(async () => {
       if (renderer) renderer.update(element);
       else renderer = create(element, { createNodeMock: () => ({ scrollIntoView() {} }) });
@@ -794,7 +794,7 @@ test('deferring session open while a session open is pending clears the loading 
   };
   try {
     await act(async () => {
-      renderer = create(createElement(StewardConversation, {
+      renderer = create(createElement(StewardPage, {
         token: 'steward-token',
         failure: null,
         deferSessionOpen: false,
@@ -804,7 +804,7 @@ test('deferring session open while a session open is pending clears the loading 
     assert.equal(renderer!.root.findAllByProps({ className: 'steward-hint' }).length, 1);
 
     await act(async () => {
-      renderer!.update(createElement(StewardConversation, {
+      renderer!.update(createElement(StewardPage, {
         token: 'steward-token',
         failure: null,
         deferSessionOpen: true,
@@ -843,7 +843,7 @@ test('live steward turn merges 16 noisy status events and work steps into one co
 
   try {
     await act(async () => {
-      renderer = create(createElement(StewardConversation, { token: 's5-token', failure: null }), { createNodeMock: () => ({ scrollIntoView() {} }) });
+      renderer = create(createElement(StewardPage, { token: 's5-token', failure: null }), { createNodeMock: () => ({ scrollIntoView() {} }) });
       await tick();
     });
     await act(async () => { renderer!.root.findByType('textarea').props.onChange({ target: { value: '检查管家进度' } }); });
@@ -937,7 +937,7 @@ test('stored messages support ThreadView notes, selection comments, quote action
   };
 
   const renderWith = (note: { id: string; quote: string; comment: string; nonce: number } | null) =>
-    createElement(StewardConversation, {
+    createElement(StewardPage, {
       token: 'quote-token',
       failure: null,
       noteTargetKey: 'steward',
@@ -1054,7 +1054,7 @@ test('mounting StewardConversation with an active_turn immediately attaches SSE,
 
   try {
     await act(async () => {
-      renderer = create(createElement(StewardConversation, { token: 's8-tok', failure: null }), { createNodeMock: () => ({ scrollIntoView() {} }) });
+      renderer = create(createElement(StewardPage, { token: 's8-tok', failure: null }), { createNodeMock: () => ({ scrollIntoView() {} }) });
       await tick();
       await tick();
     });
@@ -1124,7 +1124,7 @@ test('sending immediately renders 0-step progress bar across sending -> streamin
 
   try {
     await act(async () => {
-      renderer = create(createElement(StewardConversation, { token: 's8-tok', failure: null }), { createNodeMock: () => ({ scrollIntoView() {} }) });
+      renderer = create(createElement(StewardPage, { token: 's8-tok', failure: null }), { createNodeMock: () => ({ scrollIntoView() {} }) });
       await tick();
     });
     await act(async () => { renderer!.root.findByType('textarea').props.onChange({ target: { value: '查一下当前进展' } }); });
@@ -1238,7 +1238,7 @@ test('visibilitychange and window focus silently recover active turns or complet
 
   try {
     await act(async () => {
-      renderer = create(createElement(StewardConversation, {
+      renderer = create(createElement(StewardPage, {
         token: 's8-tok',
         failure: null,
         onRefreshSurface: () => { surfaceRefreshes++; },
@@ -1335,7 +1335,7 @@ test('StewardConversation loads earlier tail-paged messages on demand and preser
 
   try {
     await act(async () => {
-      renderer = create(createElement(StewardConversation, { token: 'paged-tok', failure: null }), {
+      renderer = create(createElement(StewardPage, { token: 'paged-tok', failure: null }), {
         createNodeMock: () => ({
           scrollIntoView() {},
           scrollHeight: 400,
@@ -1433,7 +1433,7 @@ test('StewardConversation foreground refresh preserves expanded history and re-e
 
   try {
     await act(async () => {
-      renderer = create(createElement(StewardConversation, { token: 'disjoint-tok', failure: null }), {
+      renderer = create(createElement(StewardPage, { token: 'disjoint-tok', failure: null }), {
         createNodeMock: () => ({
           scrollIntoView() {},
           scrollHeight: 400,
@@ -1612,7 +1612,7 @@ test('StewardConversation auto-recovers unconfigured missing Codex to ready Anti
   let renderer: ReactTestRenderer | undefined;
   try {
     await act(async () => {
-      renderer = create(createElement(StewardConversation, { token: 'agy-auto-tok', failure: null }));
+      renderer = create(createElement(StewardPage, { token: 'agy-auto-tok', failure: null }));
       await tick();
       await tick();
       await tick();
@@ -1673,7 +1673,7 @@ test('StewardConversation never silently overrides an explicitly configured miss
   let renderer: ReactTestRenderer | undefined;
   try {
     await act(async () => {
-      renderer = create(createElement(StewardConversation, { token: 'agy-explicit-tok', failure: null }));
+      renderer = create(createElement(StewardPage, { token: 'agy-explicit-tok', failure: null }));
       await tick();
       await tick();
       await tick();
@@ -1748,7 +1748,7 @@ test('StewardConversation deferred open sends the first prompt once after auto-r
   let renderer: ReactTestRenderer | undefined;
   try {
     await act(async () => {
-      renderer = create(createElement(StewardConversation, { token: 'agy-deferred-tok', failure: null, deferSessionOpen: true }));
+      renderer = create(createElement(StewardPage, { token: 'agy-deferred-tok', failure: null, deferSessionOpen: true }));
       await tick();
     });
     const askBtn = renderer!.root.findAllByProps({ className: 'steward-ask' })[0]!;
@@ -1830,7 +1830,7 @@ test('StewardConversation deferred open preserves prompt in draft when auto-reco
   let renderer: ReactTestRenderer | undefined;
   try {
     await act(async () => {
-      renderer = create(createElement(StewardConversation, { token: 'agy-busy-tok', failure: null, deferSessionOpen: true }));
+      renderer = create(createElement(StewardPage, { token: 'agy-busy-tok', failure: null, deferSessionOpen: true }));
       await tick();
     });
     const askBtn = renderer!.root.findAllByProps({ className: 'steward-ask' })[0]!;

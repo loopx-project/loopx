@@ -13,7 +13,7 @@ registerHooks({
   },
 });
 
-const { StewardConversation } = await import('../src/components/StewardConversation.js');
+const { StewardPage } = await import('../src/components/StewardPage.js');
 const { StewardOverview } = await import('../src/components/StewardOverview.js');
 const { GeneralSettingsDialog } = await import('../src/components/GeneralSettingsDialog.js');
 import type { Api, GeneralSettings, StewardLedgerItem, StewardLedgerSnapshot, StewardSessionFindHit } from '../src/api.js';
@@ -97,7 +97,7 @@ test('@ session mention searches local sessions and opens peek without sending a
   try {
     await act(async () => {
       renderer = create(
-        createElement(StewardConversation, {
+        createElement(StewardPage, {
           token: 'tok',
           failure: null,
           api: fakeApi,
@@ -170,7 +170,7 @@ test('@ session mention searches local sessions and opens peek without sending a
     // When ledgerCapture=false, @ button and popover are completely hidden.
     await act(async () => {
       renderer!.update(
-        createElement(StewardConversation, {
+        createElement(StewardPage, {
           token: 'tok',
           failure: null,
           api: fakeApi,
@@ -243,7 +243,7 @@ test('@ session mention distinguishes incomplete degraded sources from healthy e
   try {
     await act(async () => {
       renderer = create(
-        createElement(StewardConversation, {
+        createElement(StewardPage, {
           token: 'tok',
           failure: null,
           api: fakeApi,

@@ -4667,14 +4667,17 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
               onOpenGoalSteward={item => openGoalDetailReader(item.goal.goalId, 'steward')}
             />
           </div>
-        ) : inGoalSteward && readerGoal && !loopxRead.failure ? (
-          <div key={JSON.stringify([hostId, readerGoal.goalId])} className="scroller">
+        ) : inGoalSteward && readerGoalId ? (
+          <div key={JSON.stringify([hostId, readerGoalId])} className="scroller">
             <StewardPage
               token={token}
               failure={null}
               goalScope={readerGoal}
+              unavailable={loopxRead.failure
+                ? <p role="alert">{failureLabel(loopxRead.failure)} <button className="ghost" onClick={loopxRead.reload}>{t('common.retry')}</button></p>
+                : !readerGoal && <p role="status">{t(loopxStatus ? 'loopx.goal.stateUnavailable' : 'common.loading')}</p>}
               initialDraft={goalDraft?.text}
-              onOpenGoal={id => { if (id === readerGoal.goalId) openGoalDetailReader(id); }}
+              onOpenGoal={id => { if (id === readerGoalId) openGoalDetailReader(id); }}
             />
           </div>
         ) : readerGoalId ? (
