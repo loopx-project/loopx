@@ -2,6 +2,7 @@ import {compactPythonWhitespace} from "../coordination/python_whitespace.ts";
 import type {JsonObject, JsonValue} from "../effect_program.ts";
 import {EffectRuntimeRequestError} from "../effect_runtime_errors.ts";
 import {requireJsonObject} from "../runtime_decode.ts";
+import {EXECUTION_LANE_LIVE} from "./management_projection_policy.ts";
 
 export const PEER_SUPERVISOR_SCHEMA_VERSION = "peer_supervisor_v0";
 export const SUPERVISOR_CONTRACT_SCHEMA_VERSION = "peer_supervisor_contract_v0";
@@ -348,15 +349,20 @@ function summarizePeerExecution(rawExecution: unknown): JsonObject {
     ? exec.managed_session_active_goal_ids.filter((item) => typeof item === "string" && item.trim().length > 0)
     : [];
   const managedSessionActive = exec.managed_session_active === true || activeGoalIds.length > 0;
+  const delegationWorkerActive = exec.delegation_worker_active === true;
   const lease = isPlainObject(exec.lease) ? exec.lease : null;
   const leaseActive = lease !== null
     && pythonStrOrEmpty(lease.status).trim().toLowerCase() === "active"
     && lease.expired !== true;
-  const active = lane === "active" || managedSessionActive || leaseActive;
+  const active = lane === EXECUTION_LANE_LIVE
+    || managedSessionActive
+    || delegationWorkerActive
+    || leaseActive;
   return {
     lane,
     active,
     managed_session_active: managedSessionActive,
+    ...(delegationWorkerActive ? {delegation_worker_active: true} : {}),
   };
 }
 

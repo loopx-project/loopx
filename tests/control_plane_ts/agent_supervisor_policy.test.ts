@@ -394,3 +394,45 @@ test("buildSupervisorObservationPacket preserves observed peers and separates of
   const compaction = packet.payload_compaction as Record<string, unknown>;
   assert.equal(compaction.full_detail_cold_path, "agent-directory --goal-id goal-paginated --cursor agent-24");
 });
+
+test("buildSupervisorObservationPacket counts live lane and delegation_worker_active peers as active and blocks restart", () => {
+  const supervisor = {agent_id: "supervisor-0", supervised_agents: ["peer-live", "peer-deleg", "peer-idle"]};
+  const logs = {
+    "peer-live": {ok: true, ledger_count: 0, matched_count: 0, truncated: false, ledger: []},
+    "peer-deleg": {ok: true, ledger_count: 0, matched_count: 0, truncated: false, ledger: []},
+    "peer-idle": {ok: true, ledger_count: 0, matched_count: 0, truncated: false, ledger: []},
+  };
+  const packet = buildSupervisorObservationPacket(
+    "goal-liveness",
+    supervisor,
+    {
+      ok: true,
+      attention_queue: {items: [{goal_id: "goal-liveness", status: "active", waiting_on: "none"}]},
+      agent_management_projection: {
+        generated_at: "2026-12-13T00:00:00Z",
+        agents: [
+          {agent_id: "peer-live", state: "executing", execution: {lane: "live"}},
+          {agent_id: "peer-deleg", state: "executing", execution: {lane: "absent", delegation_worker_active: true}},
+          {agent_id: "peer-idle", state: "registered", execution: {lane: "absent"}},
+        ],
+      },
+    },
+    logs,
+  );
+  const fleet = packet.peer_fleet_summary as Record<string, unknown>;
+  assert.equal(fleet.active_execution_peer_count, 2);
+  assert.equal(fleet.managed_session_active_count, 0);
+  assert.equal(fleet.safe_for_host_restart, false);
+  const peers = packet.peers as Array<Record<string, unknown>>;
+  assert.deepEqual(peers.find((r) => r.agent_id === "peer-live")?.execution, {
+    lane: "live",
+    active: true,
+    managed_session_active: false,
+  });
+  assert.deepEqual(peers.find((r) => r.agent_id === "peer-deleg")?.execution, {
+    lane: "absent",
+    active: true,
+    managed_session_active: false,
+    delegation_worker_active: true,
+  });
+});

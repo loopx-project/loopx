@@ -215,3 +215,34 @@ def test_supervisor_observe_50_peers_hydrates_paginated_sqlite_projection_and_re
     page2_rows = page2.get("rows") or []
     page2_ids = {row["agent_id"] for row in page2_rows if isinstance(row, dict) and "agent_id" in row}
     assert "agent-42" in page2_ids
+
+    # Real agent_lane_lock on a peer without a task lease must count as active (0 -> 1 -> 0)
+    # and forbid host restart while held.
+    from loopx.control_plane.turn_driver.lane_fence import agent_lane_lock
+
+    observe_argv = [
+        "--format", "json",
+        "--registry", str(registry_path),
+        "--runtime-root", str(runtime_root),
+        "supervisor-observe",
+        "--goal-id", "goal-fifty",
+        "--agent-id", "agent-00",
+    ]
+    before_lock = _run_json(observe_argv)
+    assert before_lock["peer_fleet_summary"]["active_execution_peer_count"] == 0
+    assert before_lock["peer_fleet_summary"]["safe_for_host_restart"] is True
+
+    with agent_lane_lock(runtime_root=runtime_root, goal_id="goal-fifty", agent_id="agent-49") as (_target, lock_path):
+        assert lock_path is not None
+        during_lock = _run_json(observe_argv)
+        fleet_during = during_lock["peer_fleet_summary"]
+        assert fleet_during["active_execution_peer_count"] == 1, fleet_during
+        assert fleet_during["safe_for_host_restart"] is False, fleet_during
+        locked_rows = [row for row in during_lock["peers"] if row["agent_id"] == "agent-49"]
+        assert len(locked_rows) == 1
+        assert locked_rows[0]["execution"]["lane"] == "live"
+        assert locked_rows[0]["execution"]["active"] is True
+
+    after_lock = _run_json(observe_argv)
+    assert after_lock["peer_fleet_summary"]["active_execution_peer_count"] == 0
+    assert after_lock["peer_fleet_summary"]["safe_for_host_restart"] is True
