@@ -247,6 +247,8 @@ class ScheduledTurnCheck(NamedTuple):
             check["stop_observation"] = self.stop_observation
         if self.watch_observation:
             result.update({k: self.execution.get(k) for k in ("mode", "host", "host_failure", "resume_turn_key")})
+            if "admission" in self.execution:
+                result["admission"] = self.execution["admission"]
             check["watch_observation"] = self.watch_observation
         if self.review_observation:
             result.update({k: self.execution.get(k) for k in ("mode", "validation_stage", "validation", "resume_turn_key")})

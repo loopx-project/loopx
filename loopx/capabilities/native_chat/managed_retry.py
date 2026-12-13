@@ -421,11 +421,14 @@ def _journal_observation(
             selected = plan["route"]["selected_todo"]
             facts.update(
                 host=journal["host"], host_failure=journal["host_failure"],
-                attempt=journal["host_attempt_count"], admitted=journal["admission"]["admitted"],
+                attempt=journal["host_attempt_count"],
+                cadence=plan["work_contract"]["automation_cadence_readback"],
                 completed_phases=journal["completed_phases"],
                 has_result="host_result" in journal, has_attempted_effect="effect_attempts" in journal,
                 selected={k: selected[k] for k in ("todo_id", "claimed_by", "task_class", "next_due_at", "status")},
             )
+            if "admission" in journal:
+                facts["admission"] = journal["admission"]
         if review:
             from ...control_plane.turn_driver.replan_successor import admitted_replan_obligation_and_packet
 

@@ -22,7 +22,7 @@ from tests.test_native_steward_turn_host import cli
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("failure", ["", "lock", "lock_then_auth", "auth", "host", "lock_then_host"])
+@pytest.mark.parametrize("failure", ["", "lock", "lock_then_auth", "auth", "host", "lock_then_host", "host_default"])
 def test_watch_uses_one_read_only_turn_and_preserves_the_owner_interval(
     steward, tmp_path, monkeypatch, provider, failure,  # noqa: F811
 ):
@@ -46,8 +46,9 @@ def test_watch_uses_one_read_only_turn_and_preserves_the_owner_interval(
     session = runtime.open_session(goal_id=goal, agent_id="codex", work_dir=workspace,
         objective="Inspect the release history", channel_id=f"goal.{goal}", mode="new", managed_agent_id=agent)[0]
     sid = session["session_id"]
-    cli(runtime, "automation-cadence", "--goal-id", goal, "--agent-id", agent, "--min-interval-minutes", "720",
-        "--expected-revision", "0", "--owner-reference", "fixture-owner", "--execute")
+    if failure != "host_default":
+        cli(runtime, "automation-cadence", "--goal-id", goal, "--agent-id", agent, "--min-interval-minutes", "720",
+            "--expected-revision", "0", "--owner-reference", "fixture-owner", "--execute")
     item = cli(runtime, "todo", "add", "--goal-id", goal, "--role", "agent",
         "--text", "Check for new release evidence at the registered interval.", "--claimed-by", agent,
         "--task-class", "continuous_monitor", "--target-key", "project-review", "--watch-only", "--cadence", "12h",
@@ -60,7 +61,7 @@ def test_watch_uses_one_read_only_turn_and_preserves_the_owner_interval(
     before = capture.read_bytes()
     expected_suffix = ""
     pending_guard = continuation.check_continuation(service, actor, (), session=session)[1]
-    host_failed = failure in ("host", "lock_then_host")
+    host_failed = failure in ("host", "lock_then_host", "host_default")
     if host_failed:
         from loopx.capabilities.native_chat import steward_turn_execution
 
@@ -151,6 +152,9 @@ def test_watch_uses_one_read_only_turn_and_preserves_the_owner_interval(
         for replacement in (
             {"status": "running"}, {"status": "failed"}, {"loopx_request": {}}, {"_automatic_continuation": False},
             {"response": {"native_loopx": {**native, "replayed": True}}},
+            {"response": {"native_loopx": {**native, "scheduler": {"completed": True}}}},
+            {"response": {"native_loopx": {**native, "settlement_result": 1}}},
+            {"response": {"native_loopx": {**native, "agent_selection": 1}}},
             {"response": {"native_loopx": {**native, "effects": {**native["effects"], "quota_spent": True}}}},
         ):
             changed = managed_watch._observation(service, actor, source, expected_operation, {**result, **replacement})
@@ -163,13 +167,30 @@ def test_watch_uses_one_read_only_turn_and_preserves_the_owner_interval(
             facts = proof.watch_observation
             journal = facts["journal"]
             invalid = [None, *({**journal, **delta} for delta in (
-                {"admitted": False}, {"attempt": 0}, {"has_attempted_effect": True}, {"has_result": True},
+                {"admission": None}, {"attempt": 0}, {"has_attempted_effect": True}, {"has_result": True},
                 {"request_instance": "unrelated"}, {"selected": {**journal["selected"], "claimed_by": "other"}},
                 {"inspection": {**journal["inspection"], "journal_consistent": False}},
                 {"inspection": {**journal["inspection"], "owner_matches": False}},
             ))]
+            cadence = journal["cadence"]
+            if failure == "host_default":
+                assert cadence["eligibility"]["state"] == "unconfigured" and "admission" not in journal
+            else:
+                assert journal["admission"]["reserved"] and cadence["min_interval_minutes"] == 720
             checks = [proof._replace(watch_observation={**facts, "journal": value}) for value in invalid]
             checks.append(proof._replace(watch_observation={**facts, "source": {**source, "target_key": "other"}}))
+            unreserved = {k: v for k, v in journal.items() if k != "admission"}
+            no_start = {k: v for k, v in proof.execution.items() if k != "admission"}
+            invalid_policy = (None, {**cadence, "agent_id": "other"}, {**cadence, "min_interval_minutes": 720})
+            for policy in invalid_policy:
+                checks.append(proof._replace(
+                    execution=no_start, watch_observation={**facts, "journal": {**unreserved, "cadence": policy}},
+                ))
+            for reservation in (None, {}, {**journal.get("admission", {}), "admitted": True, "reserved": False}):
+                checks.append(proof._replace(
+                    execution={**proof.execution, "admission": reservation},
+                    watch_observation={**facts, "journal": {**journal, "admission": reservation}},
+                ))
             for kind in ("auth_failed", "contract_rejected", "quota_exhausted", "session_missing"):
                 refused_failure = {**journal["host_failure"], "kind": kind, "retryable": False}
                 checks.append(proof._replace(

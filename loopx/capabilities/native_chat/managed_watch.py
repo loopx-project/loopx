@@ -42,6 +42,8 @@ def _observation(
             # An older native watch may have a recorded quiet stop before
             # the automatic bit existed. A failed host needs explicit proof.
             or turn.get("_automatic_continuation", result.get("result_kind") == "wait") is not True
+            or any(result.get(key) is not None and not isinstance(result[key], Mapping)
+                   for key in ("agent_selection", "settlement_result", "scheduler"))
             or has_steward_delivery_output(turn)):
         return None
     expected = service._request(actor["session_id"], actor["agent_id"], client.removeprefix("managed."), source["todo_id"])
