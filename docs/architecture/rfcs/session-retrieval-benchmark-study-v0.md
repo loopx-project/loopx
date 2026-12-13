@@ -5,7 +5,7 @@
 - **Delivery maturity:** Proposal
 - **Authors / owners:** LoopX Research and Benchmark Toolkit maintainers (proposed)
 - **Created:** 2026-12-11
-- **Last normative revision:** 2026-12-11
+- **Last normative revision:** 2026-12-13
 - **Implementation baseline:** `45e4a59f9a`
 - **Related contracts:** [Long-horizon research program](long-horizon-harness-benchmark-research-program-v0.md#6-measurement-model) · [Obelisk session evidence provider](obelisk-session-evidence-provider-v0.md) · [Explicit Todo continuation: Stage A](cross-session-memory-substrate-v0.md) · [Post-outcome memory utility](post-outcome-memory-utility-attribution-v0.md) · [Controller–executor unified contract](controller-executor-unified-contract-v0.md#worker-session-discovery)
 - **Language mirror:** [中文版](session-retrieval-benchmark-study-v0.zh-CN.md) is the semantic mirror.
@@ -205,6 +205,39 @@ Extend `benchmark/microbench` with a disjoint `M4` scenario family across
    self-contained single-turn bugfixes requiring zero historical recall to measure
    idle protocol tax.
 
+#### Decision points and additional controls
+
+Start model trials only after the manual path passes offline checks for routing,
+scope, mixed exits, event readback and page budgets. Freeze each decision **before**
+the successor acts. Pin the repository, environment, Goal/Todo, handoff summary,
+authorized history ceiling and remaining budget. Preserve the parent comparison
+identity. Keep later outcomes and independent validation outside the solver view.
+
+- Derive public synthetic cases from failure patterns in private long runs.
+  Preserve interleaving, distractors, evidence age and handoff boundaries.
+  Keep real replay local and private. Split tuning and blind cases by original
+  task or PR family before derivation. Check that the same hypotheses remain
+  plausible after synthesis and report replay and synthetic results separately.
+- Add two diagnostic comparisons alongside §5.1. Compare against the existing
+  native `session REF` reader only where authorization, available evidence and
+  budgets match. Record unmatched cases separately. For the second comparison,
+  supply a reviewed minimal excerpt available at the cutoff, charge its tokens
+  and withhold the solution. This estimates the value of evidence access.
+  Neither diagnostic substitutes for a promotion arm or authorizes broader reads.
+- Include changed revisions, superseded instructions, misleading prior diagnoses
+  and long histories with no relevant evidence. Count each eligible decision
+  once if the successor repeats an already falsified hypothesis under unchanged
+  conditions without new information. Exclude necessary reproduction and
+  verification after a change. Report harmful adoption over all assigned
+  decisions and separately over actual adoptions. Require a witnessed action
+  based on stale or incorrect evidence and independent contradiction. Preserve
+  uncertain attribution separately.
+- Treat the 12 M4a pairs as a pilot. Before confirmatory runs freeze a
+  non-inferiority margin, primary efficiency endpoint, sample size and stopping
+  rule. Estimate uncertainty by independent task family, keeping paired runs
+  together. Require the lower confidence bound of the pass-rate difference
+  to exceed the negative margin. Inconclusive evidence cannot open §9's gate.
+
 ### 6.2 Stage 2 (`EdgeBench` long-horizon promotion arena)
 
 Long-horizon scalar and systems optimization on `EdgeBench` stresses cross-epoch
@@ -266,7 +299,7 @@ separate funnel stages alongside native outcomes and complete cost:
 | Dimension | Required metrics | Attribution rule |
 | --- | --- | --- |
 | Primary native outcome | Official task pass rate or native `EdgeBench` scalar score | Benchmark-native verifier remains sole truth |
-| Dead-end avoidance | `repeated_dead_end_rate` (re-executing a prior failed command/hypothesis); `cost_to_grounded_successor` (turns, calls, tokens to first novel valid probe) | Measured from typed tool/action traces, not prose claims |
+| Dead-end avoidance | `repeated_dead_end_rate` (share of eligible decisions with an unjustified retry under §6.1); `cost_to_grounded_successor` (turns, calls, tokens to first novel valid probe) | Measured from typed tool/action traces, not prose claims |
 | Four-stage recall funnel | `eligible_situations` -> `uptake_rate` (queried) -> `adoption_rate` (trace witnesses behavioral use, not ignored/contradicted) -> `attributed_uplift` | Report both Intent-to-Treat (all eligible tasks) and treated subset |
 | Complete cost & hygiene | `total_processed_tokens` (`cached_prefix_tokens`, `uncached_input_tokens`, `output_tokens`), `peak_context_tokens`, payload chars/call, `latency_ms`, `100%` cross-scope rejection | Cache-busting prompt churn counts as real cost (§6.2) |
 

@@ -5,7 +5,7 @@
 - **交付成熟度：** Proposal
 - **作者 / 责任人：** LoopX Research 与 Benchmark Toolkit 维护者（提议）
 - **创建：** 2026-12-11
-- **最近规范修订：** 2026-12-11
+- **最近规范修订：** 2026-12-13
 - **实现基线：** `45e4a59f9a`
 - **相关契约：** [长程研究计划](long-horizon-harness-benchmark-research-program-v0.zh-CN.md#6-测量模型) · [Obelisk Session 证据 Provider](obelisk-session-evidence-provider-v0.zh-CN.md) · [显式 Todo 接续：阶段 A](cross-session-memory-substrate-v0.zh-CN.md) · [结果后记忆效用归因](post-outcome-memory-utility-attribution-v0.zh-CN.md) · [Router—Controller—Worker 统一契约](controller-executor-unified-contract-v0.zh-CN.md#worker-session-discovery)
 - **语言镜像：** 本文与 [English](session-retrieval-benchmark-study-v0.md) 互为语义镜像。
@@ -104,6 +104,15 @@ Stage 2: EdgeBench 长程晋升场 (Linux x86_64 Docker + SForge，受 Stage 1B 
 2. **`M4b_replan_dead_end_retry`（`24` 组配对任务）：** 冻结包含大段噪音工具输出与真实根因线索的首轮自然失败会话，重置工作树后在新会话重试。同场对比 `A0`、`A1`、`A2a`、`A2b` 与 `A3`，正面检验 H2（`3.4k` 有界切片 vs `25–51k` 原始消息）与 H3（跨模型 `uptake`）。
 3. **强制回归哨兵：** 同批联跑 `m1_m2_m3_behavior_efficiency_gate` 及无需任何历史召回的单轮直通修复题，量化空转协议税。
 
+#### 决策点与补充对照
+
+手动检索先通过路由、作用域、混合退出码、事件回读和分页预算的离线检查，再启动模型实验。在接手者采取行动**之前**冻结决策点，锁定仓库、环境、Goal/Todo、交接摘要、获授权的历史上界和剩余预算。沿用上位计划的完整比较身份。后续结果和独立验证器对求解者不可见。
+
+- 从私有长程运行的失败模式提炼公开合成题，保留工具交错、干扰信息、证据时效与交接边界。真实回放只留在本地私有环境。派生样本前按原始任务或 PR 家族隔离调试集和盲测集。检查合成后相同假设是否仍有吸引力，真实回放与合成结果分开报告。
+- 在第 5.1 节之外增加两项诊断对照。仅在权限、可用证据和预算一致时与现有原生 `session REF` 读取入口比较，无法匹配的样本单列。另一组直接提供截止时刻已可见、经人工核验的最小证据片段，计入输入成本，隐藏解法，用于估计获得证据的价值。两项诊断均不得替代晋级实验组或扩大读取权限。
+- 纳入版本变化、被替代的指令、错误旧诊断以及没有有效线索的长历史。每个符合条件的决策点最多计一次无效重试，即条件未变、没有新增信息却重复已证伪的假设。排除必要复现和修改后的验证。分别以全部分配的决策点和实际采纳样本为分母报告有害采纳率。须有行动证据表明使用了过期或错误信息，且有独立反证。无法明确归因的情况单列。
+- 将 M4a 的 12 对样本用于探索。在确认性实验前冻结非劣界值、主要效率指标、样本量和停止规则。按独立任务家族估算不确定性，保留组间配对。通过率差值的置信下界须高于非劣界值的负值。证据不足不得通过第 9 节晋级门槛。
+
 ### 6.2 Stage 2（`EdgeBench` 长程优化与恢复晋升场）
 
 `EdgeBench` 的多小时连续标量/工程优化直接考验跨周期记忆：经历 `EpochReset` 或 `stopped_recovery` 后，求解器常重复尝试数小时前未通过冷却裁判的核函数分块或参数方向。
@@ -132,7 +141,7 @@ Stage 2: EdgeBench 长程晋升场 (Linux x86_64 Docker + SForge，受 Stage 1B 
 | 评估维度 | 必测指标 | 归因规则 |
 | --- | --- | --- |
 | 原生终局结果 | 官方测试通过率或 `EdgeBench` 原生标量得分 | Benchmark 原生验证器为唯一结果真相 |
-| 死路规避信号 | `repeated_dead_end_rate`（重跑前序已失败命令/假设的比率）；`cost_to_grounded_successor`（到首个有效新探测所需的轮次、调用数与 Token） | 依据类型化工具/动作轨迹判定，不采信模型自评文本 |
+| 死路规避信号 | `repeated_dead_end_rate`（第 6.1 节中发生无效重试的合格决策点占比）；`cost_to_grounded_successor`（到首个有效新探测所需的轮次、调用数与 Token） | 依据类型化工具/动作轨迹判定，不采信模型自评文本 |
 | 四阶召回漏斗 | `eligible_situations`（应查情境） -> `uptake_rate`（实际查询率） -> `adoption_rate`（轨迹见证行为采用，而非忽略或相悖） -> `attributed_uplift`（配对净收益） | 同时报告全样本意向分析（ITT）与实际调用子集 |
 | 完整成本与卫生 | `total_processed_tokens`（拆出 `cached_prefix_tokens`、`uncached_input_tokens`、`output_tokens`）、`peak_context_tokens`、单次返回字符数、`latency_ms`、`100%` 越界拒绝率 | 破坏前缀缓存的提示词抖动按真实成本计入（§6.2） |
 
