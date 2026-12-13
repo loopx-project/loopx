@@ -519,7 +519,10 @@ function retryBeforeStart(session: JsonObject, request: JsonObject, basis: JsonO
     // The current checkout and Goal lifetime have already been admitted.
     // An automatic attempt that never started may predate checkout isolation.
     // Only that one directory change is allowed, never a different revision.
-    if (basis.journal !== "absent" || basis.obligation != null || prior.automatic_advancement !== true
+    // Before the origin flag, only the automatic path supplied a choice
+    // set, validated by requireAdvancementChoices. Explicit IDs are arbitrary.
+    const legacyChoice = prior.automatic_advancement === undefined && request.advancement_choices !== undefined;
+    if (basis.journal !== "absent" || basis.obligation != null || (!legacyChoice && prior.automatic_advancement !== true)
         || request.registered_watch !== undefined || !operation.startsWith("advancement.")
         || (request.advancement_choices === undefined && request.todo_id === null)
         || typeof session.managed_worktree !== "string" || actor.workspace_path !== session.managed_worktree

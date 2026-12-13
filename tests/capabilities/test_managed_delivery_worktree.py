@@ -109,12 +109,15 @@ def _prior_choice_timeout(service, runtime, sid, agent, actor, todos):
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize(("action", "migrated"), [
-    ("implement", False), ("validate", False), pytest.param("validate", True, id="after-migration"),
+@pytest.mark.parametrize(("action", "migrated", "auth"), [
+    ("implement", False, False), ("validate", False, False),
+    pytest.param("validate", True, False, id="after-migration"),
+    pytest.param("validate", True, True, id="after-migration-auth"),
 ])
 def test_choice_can_pick_repository_work_under_one_long_interval(
-    steward, tmp_path, monkeypatch, provider, action, migrated,
+    steward, tmp_path, monkeypatch, provider, action, migrated, auth,
 ):
+    from loopx.capabilities.native_chat import managed_retry
     from loopx.capabilities.native_chat.codex_adapter import CodexAppServerAdapter
     from loopx.capabilities.native_chat.steward_monitor_pump import pump_managed_session_monitors
 
@@ -152,13 +155,45 @@ def test_choice_can_pick_repository_work_under_one_long_interval(
         assert prepared["continuation"]["independent_worktree"] is True
         assert launches == [] and not store.load_session(sid).get("continue_goal")
     service.configure_continuation(sid, agent_id=agent, continue_goal=True)
+    if auth:
+        from unittest.mock import Mock
+        from loopx.capabilities.native_chat.steward_monitor_pump import clear_steward_monitor_check_hints
+        from loopx.hosts.errors import CodexChatAgentError
+
+        with monkeypatch.context() as patch:
+            patch.setattr(runtime, "_ensure_adapter_locked", Mock(side_effect=CodexChatAgentError(
+                "Account owner starting", error_code="model_auth_unavailable", gate=None)))
+            assert not pump_managed_session_monitors(runtime)
+        refused = store.turn_for_client(sid, prior["client_turn_id"] + ".precommit-retry")
+        assert not launches and refused["status"] == "failed" and refused["started_at"] is None
+        check = managed_retry.recovery_probe(service, refused["loopx_request"]["actor"],
+            choices=prior["loopx_request"]["advancement_choices"])
+        operation = prior["client_turn_id"].removeprefix("managed.")
+        assert check(operation, prior)  # older automatic choice set predates the marker
+        for source in (False, None, 0, "yes"):
+            assert not check(operation, {**prior, "_automatic_continuation": source})
+        clear_steward_monitor_check_hints(runtime, sid)
+        monkeypatch.setattr(managed_retry, "timestamp_age_at_least", lambda *a, **kw: True)
     accepted, = pump_managed_session_monitors(runtime)
     settled = finish(runtime, accepted)["response"]["native_loopx"]
     assert settled.get("status") == "committed", settled.get("error") or settled.get("reason")
     assert settled["quota_slot_spend_count"] == 1 and settled["receipt"]["lineage"]["todo_id"] == second
     if prior:
-        assert accepted["client_turn_id"] == prior["client_turn_id"] + ".precommit-retry"
+        suffix = ".precommit-retry.admission-retry" if auth else ".precommit-retry"
+        assert accepted["client_turn_id"] == prior["client_turn_id"] + suffix
         assert store.load_turn(sid, prior["turn_id"]) == prior
+        if auth:
+            assert store.load_turn(sid, refused["turn_id"]) == refused
+        # Re-read the same revision after restart, before the 12h cadence can
+        # mask a broken association between the old and new workspace.
+        base = prior["client_turn_id"].removeprefix("managed.")
+        active = accepted["loopx_request"]["actor"]
+        candidate, latest = managed_retry.retry_candidate(store, active, base, prior, None)
+        assert candidate is None and latest["turn_id"] == accepted["turn_id"]
+        for field in ("goal_instance_id", "agent_id", "workspace_path"):
+            changed = {**prior["loopx_request"], "actor": {**actor, field: "foreign"}}
+            with pytest.raises(ValueError, match="different original request"):
+                managed_retry.retry_candidate(store, active, base, {**prior, "loopx_request": changed}, None)
     checkout = observed_worktree(store, store.load_session(sid))
     assert checkout and str(checkout) == accepted["loopx_request"]["actor"]["workspace_path"]
     assert original.read_text() == "local edit" and str(original.parent) == actor["workspace_path"]

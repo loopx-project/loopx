@@ -58,7 +58,16 @@ def retry_candidate(
             if recover and len(retry) <= 100 and all(recover(key, turn) for key, turn in attempts):
                 return retry, previous
             return None, previous
-        expected = {**prior["loopx_request"], "turn_instance_id": "managed-session." + retry}
+        expected = {**previous["loopx_request"], "turn_instance_id": "managed-session." + retry}
+        # Compare adjacent attempts. An already admitted retry may be the
+        # first one in the registered checkout. Never switch back after it.
+        if (existing.get("loopx_request") != expected and operation.startswith("advancement.")
+                and previous.get("_automatic_continuation", "advancement_choices" in expected) is True
+                and existing.get("_automatic_continuation") is True
+                and existing.get("loopx_request") == {**expected, "actor": actor}):
+            original = retained_choice_owner(store, store.load_session(actor["session_id"]) or {}, actor, previous)
+            if original != actor and expected.get("actor") == original:
+                expected["actor"] = actor
         if (existing.get("session_id") != actor["session_id"] or existing.get("origin") != "native_loopx"
                 or existing.get("client_turn_id") != "managed." + retry or existing.get("loopx_request") != expected):
             raise ValueError("the prior managed retry has a different original request")
@@ -137,7 +146,10 @@ def recovery_probe(
             "delta_count", "upstream_turn_id", "started_at", "first_event_at", "error_code",
         )}
         observed["has_error"] = prior.get("error") is not None
-        observed["automatic_advancement"] = automatic_advancement(prior)
+        # Retaining an ambiguous wait and authorizing a retry require
+        # different evidence. Do not infer automatic origin from a caller ID.
+        if "_automatic_continuation" in prior:
+            observed["automatic_advancement"] = prior["_automatic_continuation"] is True
         observed["response"] = None if preparing else {"native_loopx": {k: native[k] for k in (
             "ok", "schema_version", "mode", "status", "result_kind", "replayed", "effects", "effects_scope",
             "error_code", "agent_selection", "receipt", "resume_turn_key", "quota_slot_spend_count",
