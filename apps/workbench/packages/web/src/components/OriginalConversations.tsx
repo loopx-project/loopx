@@ -102,7 +102,7 @@ type LiveTurnView = {
   error: string | null;
 };
 
-function ContinuationSwitch({ checked, disabled, onChange, launching, handoff }: {
+export function ContinuationSwitch({ checked, disabled, onChange, launching, handoff }: {
   checked: boolean; disabled: boolean; onChange: () => void; launching?: boolean; handoff?: boolean;
 }) {
   const label = t(handoff ? 'loopx.handoff.managedContinue' : 'loopx.original.autoContinue');
@@ -233,6 +233,7 @@ function AgentConversations({
   const [view, setView] = useState<View>({ kind: 'loading' });
   const [refreshError, setRefreshError] = useState(false);
   const [showList, setShowList] = useState(false);
+  const recoveryInstance = directReader && binding?.managedLaunch && !initial ? binding.goalInstanceId ?? null : undefined;
   const [attempt, retry] = useState(0);
   const [activeTurn, setActiveTurn] = useState<ManagerActiveTurn | null>(null);
   const [liveTurn, setLiveTurn] = useState<LiveTurnView | null>(null);
@@ -341,7 +342,13 @@ function AgentConversations({
         } else {
           const rows = await originalConversations(goalId, agentId, token, controller.signal);
           if (!controller.signal.aborted) {
-            if (directReader && !showList && rows.length === 1) select(rows[0]);
+            // A lost launch response is not a fresh agent browser. A sole row might
+            // belong to a replacement Goal, and an empty directory cannot authorize a new start.
+            if (recoveryInstance !== undefined
+              && (!recoveryInstance || !rows.length || rows.some(row => row.instance !== recoveryInstance))) {
+              throw new OriginalSessionUnavailableError('Original launch unavailable');
+            }
+            if (directReader && recoveryInstance === undefined && !showList && rows.length === 1) select(rows[0]);
             else setView({ kind: 'list', rows });
           }
         }
@@ -401,7 +408,7 @@ function AgentConversations({
       controller.abort();
       clearTimeout(timer);
     };
-  }, [goalId, agentId, selected, token, attempt, directReader, showList]);
+  }, [goalId, agentId, selected, token, attempt, directReader, showList, recoveryInstance]);
 
   // Live SSE streaming effect while an active Core turn is running.
   useEffect(() => {
@@ -858,6 +865,19 @@ function AgentConversations({
       <OriginalConversationTask target={selected} token={token} />
     </>}
   </div>;
+}
+
+// If Core lost the first reply, expose its session chooser without automatically resubmitting.
+export function LaunchedConversation({ binding, token, active }: {
+  binding: GoalBinding; token: string; active: boolean;
+}) {
+  const { goalId, goalInstanceId: instance, managedAgentId: agentId, managedLaunch } = binding;
+  const sessionId = managedLaunch?.sessionId;
+  if (!agentId) return null;
+  return <section className="thread attached-history" aria-label={t('loopx.handoff.managed')}>
+    <AgentConversations key={JSON.stringify([goalId, instance, agentId, sessionId])} binding={binding} directReader active={active} goalId={goalId} agentId={agentId} token={token}
+      initial={sessionId ? { goalId, agentId, instance, sessionId, updatedAt: null } : undefined} />
+  </section>;
 }
 
 /** A completed handoff opens the exact Core session in its existing thread slot. */

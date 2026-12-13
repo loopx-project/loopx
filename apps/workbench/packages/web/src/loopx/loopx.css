@@ -61,6 +61,23 @@
 .composer-loopx-label { font-size: 12.5px; font-weight: 600; }
 .composer-goal-permission { width: auto !important; padding: 0 10px; gap: 6px; }
 .composer-goal-permission-name { font-size: 12.5px; }
+.composer-bar .original-continue-toggle {
+  margin-inline-start: 8px;
+  color: var(--muted);
+  font-size: 12.5px;
+  white-space: nowrap;
+}
+.composer-bar .original-continue-toggle::before {
+  content: "";
+  width: 1px;
+  height: 14px;
+  background: var(--border-strong);
+  margin-inline-end: 6px;
+}
+@media (max-width: 480px) {
+  .composer-bar:has(.original-continue-toggle) .composer-goal-permission-name { display: none; }
+  .composer-bar .original-continue-toggle { margin-inline-start: 0; }
+}
 .loopx-controller-notice { display: grid; gap: 4px; padding: 6px 14px; font-size: 12.5px; color: var(--muted); }
 .loopx-controller-notice p { margin: 0; }
 .loopx-controller-stop { justify-self: start; width: auto; padding-inline: 8px; }

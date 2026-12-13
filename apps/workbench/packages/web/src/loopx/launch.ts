@@ -37,6 +37,7 @@ export interface GoalBinding {
   canHandoff?: boolean;
   nativeHistory?: boolean;
   handoff?: AgentHandoff;
+  managedLaunch?: { sessionId?: string };
   goalId: string;
   goalAgentId: string;
   goalTitle?: string;
@@ -51,6 +52,7 @@ export interface GoalBinding {
 export const goalOf = (thread: object | null | undefined): GoalBinding | null => (thread as { loopx?: GoalBinding | null } | null | undefined)?.loopx ?? null;
 
 export interface GoalAgentCapability {
+  managedLaunch?: { maxLength: number; detailOverhead: number };
   agent: string;
   available: boolean;
   reason?: string;
@@ -72,6 +74,7 @@ export interface GoalBarRead {
 }
 
 export interface GoalPreview {
+  executionOwner?: LaunchInput['executionOwner'];
   proposalId: string; goalId: string; title: string; workspace: string; agent: string; goalAgent: string;
   permission: GoalPermission; objective: string; completion: string; boundary: string;
 }
@@ -85,6 +88,8 @@ const SENSITIVE_MATERIAL_RE = /^([A-Za-z0-9_.\[\]-]+)\s+contains sensitive mater
  * into localized user-facing copy without exposing internal field names, while keeping readable messages intact.
  */
 export function formatLoopxErrorMessage(raw: string, code?: string): string {
+  if (code === 'managed_launch_unconfirmed') return t('loopx.goal.checkManagedLaunch');
+  if (code === 'managed_executor' || code === 'managed_launch_unavailable' || code === 'launch_owner_mismatch') return t('loopx.goal.noManagedLaunch');
   const text = raw.trim();
   if (!text) return code === 'loopx_core_unavailable' ? t('loopx.goal.coreDown') : raw;
   const boundedMatch = BOUNDED_VISIBLE_TEXT_RE.exec(text);
@@ -167,11 +172,25 @@ export function selectableGoalWorkspaces(workspaces: readonly GoalWorkspace[]): 
   return coreGranted.length > 0 ? coreGranted : withPath;
 }
 
-export interface LaunchInput { agent: string; cwd: string; permission: GoalPermission; objective: string; title?: string; completion?: string; boundary?: string }
-export const previewGoal = (token: string | undefined, input: LaunchInput, signal?: AbortSignal) =>
-  call<GoalPreview>(token, '/api/loopx/launch/preview', input, signal);
+// Core works from the reviewed Goal. A scheduled, longer or media-bearing first message needs its own dispatcher.
+export function canContinueLaunch(limits: GoalAgentCapability['managedLaunch'], permission: GoalPermission,
+    hasMedia: boolean, objective: string, ...details: string[]) {
+  if (!limits || permission !== 'workspace_auto' || hasMedia) return false;
+  return details.reduce((n, text) => n + (text.trim() ? text.trim().length + limits.detailOverhead : 0),
+    objective.trim().length) <= limits.maxLength;
+}
+
+export interface LaunchInput { executionOwner?: 'core_turn'; agent: string; cwd: string; permission: GoalPermission; objective: string; title?: string; completion?: string; boundary?: string }
+export async function previewGoal(token: string | undefined, input: LaunchInput, signal?: AbortSignal) {
+  const preview = await call<GoalPreview>(token, '/api/loopx/launch/preview', input, signal);
+  if (input.executionOwner && preview.executionOwner !== input.executionOwner) {
+    throw new LoopxError(t('loopx.goal.noManagedLaunch'), 409, 'launch_owner_mismatch');
+  }
+  return preview;
+}
 
 export interface ApplyInput {
+  executionOwner?: LaunchInput['executionOwner'];
   proposalId: string;
   agent: string;
   permission: GoalPermission;

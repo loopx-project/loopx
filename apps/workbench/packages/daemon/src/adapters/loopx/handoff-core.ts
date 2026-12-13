@@ -3,7 +3,8 @@ import { basename, dirname } from 'node:path';
 import { promisify } from 'node:util';
 import { HttpError } from '../../errors.js';
 import type { LoopxCli } from './status.js';
-import { CoreError, coreJson } from './core.js';
+import { CoreError } from './core.js';
+import { ManagedSessions } from './managed-sessions.js';
 import type { SessionOrigin } from './session-reader.js';
 
 export type HandoffTarget = { model: string; effort: string; subscriptionSlot?: string };
@@ -30,45 +31,19 @@ interface Goal {
   host_thread_activity: { schema_version: string; observed_at: string; completeness: string;
     threads: Array<{ state: string; reason?: string; agent_id: string; host_surface: string }> };
 }
-interface ManagedSession {
-  goal_id: string;
-  managed_agent_id: string;
-  goal_instance_id?: string | null;
-  session_mode: string;
-  session_id: string;
-  channel_id: string;
-  agent_id: string;
-  executor_endpoint_id: string;
-  agent_model_id: string;
-  agent_reasoning_effort: string;
-  subscription_slot?: string;
-  status: string;
-  active_turn_id: string | null;
-  continue_goal?: boolean;
-  last_activity_at?: string;
-  updated_at?: string;
-}
-interface ChatView {
-  schema_version: string;
-  session: ManagedSession;
-  active_turn: unknown;
-  messages: Array<{ turn_id: string; role: string; text: string }>;
-}
-
 export function requireHandoff(ok: unknown, code: string): asserts ok {
   if (!ok) throw new HttpError(409, code, { code: 'handoff_' + code });
 }
 
 /** Only Core can resolve the registered Agent, admit the receiver, or retire an exact host binding. */
-export class HandoffCore {
-  constructor(private readonly core: URL, private readonly cli: LoopxCli) {}
+export class HandoffCore extends ManagedSessions {
+  constructor(core: URL, private readonly cli: LoopxCli) { super(core); }
 
-  private async request<T>(path: string, body?: unknown, timeoutMs = 60_000) {
-    requireHandoff(this.core.protocol === 'http:' && ['localhost', '127.0.0.1', '[::1]'].includes(this.core.hostname)
-      && this.cli.registry && basename(this.cli.registry) === 'registry.global.json', 'local_only');
-    const result = await coreJson<T & { ok?: boolean }>(path, { body, redirect: 'error', timeoutMs }, this.core);
-    requireHandoff(result && (path.startsWith('/status.json?') ? result.ok !== false : result.ok === true), 'incomplete');
-    return result;
+  protected override require(ok: unknown, code: string): asserts ok { requireHandoff(ok, code); }
+
+  protected override request<T>(path: string, body?: unknown, timeoutMs?: number) {
+    requireHandoff(this.cli.registry && basename(this.cli.registry) === 'registry.global.json', 'local_only');
+    return super.request<T>(path, body, timeoutMs);
   }
 
   async subscriptions(): Promise<string[]> {
@@ -83,14 +58,12 @@ export class HandoffCore {
   }
 
   async options(goalId: string) {
-    const [cap, catalog] = await Promise.all([
-      this.request<{ adapters: Array<{ agent_id: string; adapter_kind: string; available: boolean; tool_calls: boolean; trust_scope: string }> }>('/api/chat/capabilities'),
+    const [, catalog] = await Promise.all([
+      this.executor(),
       this.request<{ agent_id: string; supported: boolean; model: { options: Array<{ value: string; label: string; reasoning_efforts: string[] }> } }>(
         '/api/chat/agent-model-options', { goal_id: goalId, agent_id: 'codex' }),
     ]);
-    requireHandoff(cap.adapters?.some(a => a.agent_id === 'codex' && a.adapter_kind === 'codex_app_server'
-      && a.available === true && a.tool_calls === true && a.trust_scope === 'read_only')
-      && catalog.agent_id === 'codex' && catalog.supported === true && Array.isArray(catalog.model?.options), 'executor');
+    requireHandoff(catalog.agent_id === 'codex' && catalog.supported === true && Array.isArray(catalog.model?.options), 'executor');
     const options = catalog.model.options.flatMap(o => {
       const efforts = Array.isArray(o.reasoning_efforts) ? o.reasoning_efforts.filter(e => typeof e === 'string' && e.trim()) : [];
       return typeof o.value === 'string' && o.value.trim() && efforts.length ? [{ id: o.value, label: o.label || o.value, efforts }] : [];
@@ -155,24 +128,6 @@ export class HandoffCore {
     return source;
   }
 
-  private async sessions(goalId: string, agentId: string) {
-    const sessions = await this.request<{ schema_version: string; goal_id: string; managed_agent_id: string; goal_instance_id: string | null; sessions: ManagedSession[] }>(
-      '/api/chat/sessions?' + new URLSearchParams({ goal_id: goalId, managed_agent_id: agentId }));
-    requireHandoff(sessions.schema_version === 'loopx_chat_session_list_v1' && sessions.goal_id === goalId
-      && sessions.managed_agent_id === agentId && (sessions.goal_instance_id === null || typeof sessions.goal_instance_id === 'string')
-      && Array.isArray(sessions.sessions), 'incomplete');
-    return sessions;
-  }
-
-  /** Refresh a pointer with outline metadata only. A replacement session never inherits the row. */
-  async activity({ source, sessionId }: HandoffCheckpoint) {
-    const list = await this.sessions(source.goalId, source.agentId);
-    const session = list.sessions.find(s => s.session_id === sessionId && s.goal_id === source.goalId
-      && s.managed_agent_id === source.agentId && s.session_mode === 'managed_runtime'
-      && (s.goal_instance_id ?? null) === source.goalInstanceId && list.goal_instance_id === source.goalInstanceId);
-    return session?.last_activity_at ?? session?.updated_at;
-  }
-
   private async local(args: string[]) {
     const [exe, ...prefix] = this.cli.command;
     const registry = this.cli.registry;
@@ -227,59 +182,11 @@ export class HandoffCore {
     return hooks !== 'absent' || watchdog && job.exists === true;
   }
 
-  async create({ source, model, effort, subscriptionSlot }: HandoffCheckpoint) {
-    const result = await this.request<{ session_id: string; resumed: boolean; session: ManagedSession }>('/api/chat/sessions',
-      { mode: 'new', goal_id: source.goalId, managed_agent_id: source.agentId, agent_id: 'codex',
-        agent_model_id: model, agent_reasoning_effort: effort, ...(subscriptionSlot ? { subscription_slot: subscriptionSlot } : {}) });
-    requireHandoff(result.session?.subscription_slot === subscriptionSlot, 'subscription');
-    requireHandoff(result.resumed === false && result.session_id === result.session?.session_id && /^[a-f0-9]{32}$/.test(result.session_id), 'receiver');
-    return result.session_id;
-  }
-
-  async receiver(checkpoint: HandoffCheckpoint) {
-    const { source, sessionId, model, effort } = checkpoint;
-    const view = await this.request<ChatView>(`/api/chat/sessions/${sessionId}?message_order=tail&message_limit=8`);
-    const s = view.session;
-    requireHandoff(view.schema_version === 'loopx_chat_store_v1' && s?.session_id === sessionId
-      && s.goal_id === source.goalId && (s.goal_instance_id ?? null) === source.goalInstanceId
-      && s.managed_agent_id === source.agentId && s.channel_id === 'agent.' + source.agentId && s.session_mode === 'managed_runtime'
-      && s.agent_id === 'codex' && s.executor_endpoint_id === 'codex' && s.agent_model_id === model
-      && s.subscription_slot === checkpoint.subscriptionSlot && s.agent_reasoning_effort === effort && s.status !== 'closed'
-      && (checkpoint.phase === 'activating' || s.continue_goal !== true) && Array.isArray(view.messages), 'receiver');
-    return view;
-  }
-
   async submit({ sessionId, clientTurnId }: HandoffCheckpoint, message: string) {
     const sent = await this.request<{ session_id: string; turn_id: string }>(`/api/chat/sessions/${sessionId}/turns`,
       { message, client_turn_id: clientTurnId });
     requireHandoff(sent.session_id === sessionId && /^[a-f0-9]{32}$/.test(sent.turn_id), 'receiver');
     return sent.turn_id;
-  }
-
-  private async continuation({ source, sessionId }: HandoffCheckpoint) {
-    const native = await this.request<{ session_id: string; managed_agent_id: string; available: boolean; continue_goal?: boolean; can_prepare_continuation?: boolean }>(
-      `/api/chat/sessions/${sessionId}/native-turn?` + new URLSearchParams({ agent_id: source.agentId }));
-    requireHandoff(native.session_id === sessionId && native.managed_agent_id === source.agentId
-      && (native.available === true || native.continue_goal === true)
-      && (native.continue_goal === undefined || typeof native.continue_goal === 'boolean'), 'receiver');
-    return native;
-  }
-
-  /** The owner may need to create an independent Git worktree. Never spend a Turn to test eligibility. */
-  async prepare(checkpoint: HandoffCheckpoint) {
-    const { sessionId, source } = checkpoint;
-    const native = await this.continuation(checkpoint);
-    requireHandoff(native.available && !native.continue_goal, 'receiver');
-    if (native.can_prepare_continuation === undefined) return; // Earlier Core only supports checking on the next wake.
-    requireHandoff(native.can_prepare_continuation === true, 'prepare');
-    try {
-      const result = await this.request<{ session_id: string; managed_agent_id: string; continuation?: { state?: string } }>(
-        `/api/chat/sessions/${sessionId}/native-turn`, { agent_id: source.agentId, prepare_continuation: true }, 120_000);
-      requireHandoff(result.session_id === sessionId && result.managed_agent_id === source.agentId
-        && ['eligible', 'waiting', 'scheduled'].includes(result.continuation?.state ?? ''), 'prepare');
-    } catch {
-      requireHandoff(false, 'prepare');
-    }
   }
 
   /** Only a confirmed idle, disabled receiver may go back to reading on the release fence.
@@ -300,9 +207,10 @@ export class HandoffCore {
 
   /** No manual model kick. Native admission honors the existing clock, lease and budget. */
   async activate(checkpoint: HandoffCheckpoint, beforeEnable: () => Promise<void>) {
-    const { sessionId, source } = checkpoint;
+    const { sessionId } = checkpoint;
     requireHandoff((checkpoint.phase === 'releasing' || checkpoint.phase === 'activating') && checkpoint.autoContinue && sessionId, 'receiver');
-    const { session, active_turn } = await this.receiver(checkpoint);
+    requireHandoff(checkpoint.model && checkpoint.effort, 'receiver');
+    const { session, active_turn } = await this.receiver(checkpoint, checkpoint.phase === 'activating');
     await this.confirmDetached(checkpoint);
     if ((await this.continuation(checkpoint)).continue_goal) {
       requireHandoff(checkpoint.phase === 'activating', 'receiver');
@@ -310,8 +218,7 @@ export class HandoffCore {
     }
     requireHandoff(checkpoint.phase === 'releasing' && session.status === 'ready' && !session.active_turn_id && !active_turn, 'receiver');
     await beforeEnable();
-    await this.request(`/api/chat/sessions/${sessionId}/native-turn`, { agent_id: source.agentId, continue_goal: true });
-    requireHandoff((await this.continuation(checkpoint)).continue_goal, 'activation');
+    await this.enable(checkpoint);
     return session;
   }
 
