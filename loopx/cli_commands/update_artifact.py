@@ -242,10 +242,12 @@ def _read_github_compare_via_gh(repo: str, current: str, target: str) -> dict[st
         and SHA.fullmatch(target)
     ):
         return None
+    import threading
+
     path = f"repos/{repo}/compare/{current}...{target}?per_page=1&page=2"
     try:
         # Never start an interactive login or let GH_HOST redirect the read to another host.
-        result = subprocess.run(
+        proc = subprocess.Popen(
             [
                 "gh", "api",
                 "--hostname", "github.com",
@@ -254,19 +256,57 @@ def _read_github_compare_via_gh(repo: str, current: str, target: str) -> dict[st
                 path,
             ],
             env={**os.environ, "GH_PROMPT_DISABLED": "1"},
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=5,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
         )
+    except OSError:
+        return None
+    timed_out = threading.Event()
+
+    def _kill() -> None:
+        timed_out.set()
+        try:
+            proc.kill()
+        except OSError:
+            pass
+
+    timer = threading.Timer(5.0, _kill)
+    timer.daemon = True
+    timer.start()
+    raw = b""
+    try:
+        if proc.stdout is None:
+            return None
+        raw = proc.stdout.read(MAX_MANIFEST + 1)
+        if len(raw) > MAX_MANIFEST:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+            proc.wait(timeout=2)
+            return None
+        returncode = proc.wait(timeout=5)
     except (OSError, subprocess.SubprocessError):
         return None
-    if result.returncode != 0 or len(result.stdout.encode("utf-8")) > MAX_MANIFEST:
+    finally:
+        timer.cancel()
+        if proc.stdout is not None:
+            proc.stdout.close()
+        if proc.poll() is None:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+            try:
+                proc.wait(timeout=2)
+            except (OSError, subprocess.SubprocessError):
+                pass
+    if timed_out.is_set() or returncode != 0 or len(raw) > MAX_MANIFEST:
         return None
     try:
-        value = json.loads(result.stdout)
-    except ValueError:
+        value = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
         return None
     return value if isinstance(value, dict) else None
 
@@ -291,7 +331,8 @@ def target_direction(repo: str, current: str | None, target: str) -> str:
         value = _read_github_compare_via_gh(repo, current, target) if _should_retry_compare_via_gh(exc) else None
         if value is None:
             return "unknown"
-    return str(value.get("status")) if value.get("status") in {"ahead", "behind", "diverged", "identical"} else "unknown"
+    status = value.get("status")
+    return status if isinstance(status, str) and status in {"ahead", "behind", "diverged", "identical"} else "unknown"
 
 
 def cache_root() -> Path:

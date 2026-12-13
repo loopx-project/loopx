@@ -293,8 +293,34 @@ def test_direction_preserves_unknown_and_identical_without_relaxing_metadata_lim
     assert update.target_direction("example/loopx", "a" * 40, "b" * 40) == "unknown"
 
 
+def _install_stub_gh(tmp_path, monkeypatch, payload_path, *, exit_code: int = 0, record_path=None):
+    bin_dir = tmp_path / "stub-bin"
+    bin_dir.mkdir(exist_ok=True)
+    body = (
+        f"#!{sys.executable}\n"
+        "import json, os, pathlib, sys\n"
+        f"record = {str(record_path)!r}\n"
+        "if record:\n"
+        "    pathlib.Path(record).write_text(json.dumps({'argv': sys.argv[1:], 'prompt_disabled': os.environ.get('GH_PROMPT_DISABLED')}), encoding='utf-8')\n"
+        f"sys.stdout.buffer.write(pathlib.Path({str(payload_path)!r}).read_bytes())\n"
+        "sys.stdout.buffer.flush()\n"
+        f"raise SystemExit({exit_code})\n"
+    )
+    if os.name == "nt":
+        script = bin_dir / "gh_stub.py"
+        script.write_text(body, encoding="utf-8")
+        wrapper = bin_dir / "gh.cmd"
+        wrapper.write_text(f'@"{sys.executable}" "{script}" %*\r\n', encoding="utf-8")
+    else:
+        script = bin_dir / "gh"
+        script.write_text(body, encoding="utf-8")
+        script.chmod(0o755)
+    monkeypatch.setenv("PATH", str(bin_dir) + os.pathsep + os.environ.get("PATH", ""))
+    return script
+
+
 @pytest.mark.parametrize("cause_kind", ["http_403", "http_429", "http_503", "os_error"])
-def test_direction_falls_back_to_gh_api_on_rate_limit_or_transport_failure(monkeypatch, cause_kind):
+def test_direction_falls_back_to_gh_api_on_rate_limit_or_transport_failure(tmp_path, monkeypatch, cause_kind):
     from urllib.error import HTTPError
 
     def fail_anonymous(url):
@@ -303,25 +329,21 @@ def test_direction_falls_back_to_gh_api_on_rate_limit_or_transport_failure(monke
             raise ValueError("Update metadata unavailable") from HTTPError(url, code, "rate limited", None, None)
         raise ValueError("Update metadata unavailable") from OSError("temporary transport error")
 
-    recorded = []
-
-    def fake_run(cmd, **kwargs):
-        recorded.append((cmd, kwargs))
-        return subprocess.CompletedProcess(cmd, 0, json.dumps({"status": "ahead"}), "")
-
+    payload = tmp_path / "gh-payload.bin"
+    payload.write_bytes(b'{"status":"ahead"}')
+    record = tmp_path / "gh-record.json"
+    _install_stub_gh(tmp_path, monkeypatch, payload, record_path=record)
     monkeypatch.setattr(update, "read_json", fail_anonymous)
-    monkeypatch.setattr(update.subprocess, "run", fake_run)
     assert update.target_direction("example/loopx", "a" * 40, "b" * 40) == "ahead"
-    assert len(recorded) == 1
-    cmd, kwargs = recorded[0]
-    assert cmd == [
-        "gh", "api",
+    recorded = json.loads(record.read_text(encoding="utf-8"))
+    assert recorded["argv"] == [
+        "api",
         "--hostname", "github.com",
         "--method", "GET",
         "--header", "Accept: application/vnd.github+json",
         f"repos/example/loopx/compare/{'a' * 40}...{'b' * 40}?per_page=1&page=2",
     ]
-    assert kwargs["env"]["GH_PROMPT_DISABLED"] == "1"
+    assert recorded["prompt_disabled"] == "1"
 
 
 def test_direction_does_not_retry_gh_on_non_retryable_or_authoritative_results(monkeypatch):
@@ -333,12 +355,16 @@ def test_direction_does_not_retry_gh_on_non_retryable_or_authoritative_results(m
         gh_calls.append((args, kwargs))
         raise AssertionError("gh api fallback must not run for this case")
 
-    monkeypatch.setattr(update.subprocess, "run", fail_if_gh)
+    monkeypatch.setattr(update.subprocess, "Popen", fail_if_gh)
 
     # Authoritative non-forward answers never retry under another account.
     for relation in ("behind", "diverged"):
         monkeypatch.setattr(update, "read_json", lambda _url, rel=relation: {"status": rel})
         assert update.target_direction("example/loopx", "a" * 40, "b" * 40) == relation
+
+    # Unhashable/non-string status never raises TypeError.
+    monkeypatch.setattr(update, "read_json", lambda _url: {"status": ["ahead"]})
+    assert update.target_direction("example/loopx", "a" * 40, "b" * 40) == "unknown"
 
     # HTTP 404 and size-limit rejections do not bypass via gh.
     def not_found(url):
@@ -360,25 +386,53 @@ def test_direction_does_not_retry_gh_on_non_retryable_or_authoritative_results(m
     assert not gh_calls
 
 
-@pytest.mark.parametrize("mode", ["missing_gh", "nonzero", "oversized", "bad_json"])
-def test_direction_gh_fallback_fails_closed_on_errors_or_oversized_output(monkeypatch, mode):
+def test_direction_gh_fallback_enforces_raw_byte_limit_strict_utf8_and_string_status(tmp_path, monkeypatch):
     from urllib.error import HTTPError
+    from loopx.cli_commands import update_source
+    from loopx.self_update import build_update_plan
+    from test_self_update_runtime_activation import doctor_payload
 
     def rate_limited(url):
         raise ValueError("Update metadata unavailable") from HTTPError(url, 403, "rate limited", None, None)
 
-    def fake_run(cmd, **_kwargs):
-        if mode == "missing_gh":
-            raise FileNotFoundError("gh")
-        if mode == "nonzero":
-            return subprocess.CompletedProcess(cmd, 1, "", "not logged in")
-        if mode == "oversized":
-            return subprocess.CompletedProcess(cmd, 0, json.dumps({"status": "ahead", "pad": "x" * update.MAX_MANIFEST}), "")
-        return subprocess.CompletedProcess(cmd, 0, "not-json", "")
-
     monkeypatch.setattr(update, "read_json", rate_limited)
-    monkeypatch.setattr(update.subprocess, "run", fake_run)
-    assert update.target_direction("example/loopx", "a" * 40, "b" * 40) == "unknown"
+    monkeypatch.setattr(update_source, "resolve_artifact", lambda *_: {"source_revision": "2" * 40, "package_version": "2.4.3"})
+
+    prefix = b'{"status":"ahead"}'
+    payload = tmp_path / "payload.bin"
+
+    # Exactly MAX_MANIFEST bytes (including CRLF) is accepted.
+    exact = prefix + b" " * (update.MAX_MANIFEST - len(prefix) - 2) + b"\r\n"
+    assert len(exact) == update.MAX_MANIFEST
+    payload.write_bytes(exact)
+    _install_stub_gh(tmp_path, monkeypatch, payload)
+    assert update.target_direction("example/loopx", "1" * 40, "2" * 40) == "ahead"
+    ok_plan = build_update_plan(action="apply", doctor_payload=doctor_payload(installed_commit="1" * 40), resolve_remote=True)
+    assert ok_plan["plan"]["apply_supported"] is True
+
+    # One byte over MAX_MANIFEST with trailing CRLF must be rejected before newline folding.
+    over_crlf = prefix + b" " * (update.MAX_MANIFEST - len(prefix) - 1) + b"\r\n"
+    assert len(over_crlf) == update.MAX_MANIFEST + 1
+    payload.write_bytes(over_crlf)
+    assert update.target_direction("example/loopx", "1" * 40, "2" * 40) == "unknown"
+    blocked_plan = build_update_plan(action="apply", doctor_payload=doctor_payload(installed_commit="1" * 40), resolve_remote=True)
+    assert blocked_plan["plan"]["apply_supported"] is False
+
+    # Invalid UTF-8 bytes must fail closed instead of being replaced into valid JSON.
+    payload.write_bytes(b'{"status":"ahead","note":"\xff"}')
+    assert update.target_direction("example/loopx", "1" * 40, "2" * 40) == "unknown"
+
+    # Non-string / unhashable status must return unknown without raising TypeError.
+    payload.write_bytes(b'{"status":["ahead"]}')
+    assert update.target_direction("example/loopx", "1" * 40, "2" * 40) == "unknown"
+
+    # Non-zero exit code and missing gh executable fail closed.
+    payload.write_bytes(b'{"status":"ahead"}')
+    _install_stub_gh(tmp_path, monkeypatch, payload, exit_code=1)
+    assert update.target_direction("example/loopx", "1" * 40, "2" * 40) == "unknown"
+
+    monkeypatch.setattr(update.subprocess, "Popen", lambda *_a, **_kw: (_ for _ in ()).throw(FileNotFoundError("gh")))
+    assert update.target_direction("example/loopx", "1" * 40, "2" * 40) == "unknown"
 
 
 def test_read_json_uses_github_vendor_accept_header_for_api_github(monkeypatch):
