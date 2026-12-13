@@ -1,14 +1,13 @@
 /**
  * The components a Goal surface can name, drawn with the Workbench's own tokens.
  *
- * A component holds no number or sentence of its own: each field is a literal from the layout or a
- * pointer into the DataModel, resolved here just before it is drawn. A field that names nothing,
- * or names something of the wrong shape, leaves its region with a line saying it is empty.
+ * Briefings carry plain text. Live readings resolve validated DataModel pointers at render time.
  *
  * A reading that was never measured stays missing. A metric with no value, or whose source is
  * down, says so: it is never drawn as a zero, and a trend keeps its gaps.
  */
 import { useContext, useEffect, useId, useMemo, useRef, useState, type ReactElement, type ReactNode, type RefObject } from 'react';
+import type { MilestoneTrack, ComparisonMatrix, InsightDeck } from '../../../daemon/src/a2ui-briefing';
 import { goalDisplayTitle, isRedundantGoalSummary } from '../loopx/goal-summary';
 import { DiscussItem, GoalArtifact, GoalItemActions } from './GoalItemActions';
 import type { LoopxGoalDetail } from '../loopx/goal-detail';
@@ -20,14 +19,14 @@ import {
   bind, historyTailState, isA2UIBinding, isMetricUnavailable, measuredSamples, resolveBinding, safeSurfaceUrl,
   type A2UIActionBar, type A2UIChecklist, type A2UIComponent, type A2UIDataTable, type A2UIDiffPreview,
   type A2UIEvidenceList, type A2UIGrid, type A2UIHypothesisTree, type A2UIMemoryList, type A2UIMetricCard,
-  type A2UISection, type A2UISolutionCompare, type A2UIStack, type A2UIStatusBanner, type A2UIStatusTone,
+  type A2UISection, type A2UISolutionCompare, type A2UIStack, type A2UIStatusBanner,
   type A2UITrendChart, type A2UIValue, type A2UIVisualBeforeAfter, type AllowedSurfaceActionId,
   type GoalSurfaceChecklistItem, type GoalSurfaceDataModel, type GoalSurfaceDiffLine, type GoalSurfaceEvidence,
   type GoalSurfaceHypothesis, type GoalSurfaceMemoryEntry, type GoalSurfaceSolution, type GoalSurfaceTableRow,
   type MetricDirection, type MetricFreshness, type MetricHistory,
 } from '../a2ui/goal-surface';
 import {
-  IconAlertTriangle, IconCheck, IconCheckCircle, IconChevron, IconExternal, IconFlask, IconInfo, IconPullRequest, IconTarget, IconXCircle,
+  IconAlertTriangle, IconArrowRight, IconSideChat, IconCheck, IconCheckCircle, IconChevron, IconExternal, IconFlask, IconInfo, IconPullRequest, IconTarget, IconXCircle,
 } from './icons';
 
 /** What a component needs beyond its own fields: the data it binds to, and how it asks for an action. */
@@ -51,10 +50,10 @@ export interface SurfaceContext {
 
 type Resolve = <T>(value: A2UIValue<T> | undefined) => T | undefined;
 interface NodeProps<C> { component: C; resolve: Resolve; ctx: SurfaceContext }
-type Tone = A2UIStatusTone;
+type Tone = typeof TONES[number];
 type Icon = (props: { size?: number }) => ReactElement;
 
-const TONES: readonly Tone[] = ['neutral', 'positive', 'warn', 'danger', 'info'];
+const TONES = ['neutral', 'positive', 'warn', 'danger', 'info'] as const;
 const DIRECTIONS: readonly MetricDirection[] = ['higher_is_better', 'lower_is_better'];
 const FRESHNESS: readonly MetricFreshness[] = ['fresh', 'stale', 'unavailable'];
 const CHART_HEIGHT = 172;
@@ -70,7 +69,8 @@ const strings = (value: unknown): string[] => (Array.isArray(value) ? value.filt
 /** A series with anything but a finite number replaced by a gap. */
 const series = (value: unknown): MetricHistory => (Array.isArray(value) ? value.map(sample => numeric(sample)) : []);
 const oneOf = <T extends string>(value: unknown, allowed: readonly T[]): T | null => (allowed.includes(value as T) ? value as T : null);
-const toneOf = (value: unknown): Tone => oneOf(value, TONES) ?? 'neutral';
+const toneOf = (value: unknown): Tone =>
+  value === 'success' ? 'positive' : value === 'warning' ? 'warn' : oneOf(value, TONES) ?? 'neutral';
 /** A reading with its unit: "4.16 %". */
 const reading = (value: number, unit?: string | null): string => `${formatNumber(value, { maximumFractionDigits: 3 })}${unit ? ` ${unit}` : ''}`;
 /** A date and time in the words of the interface, or null for anything that is not one. */
@@ -176,7 +176,7 @@ function StatusBanner({ component, resolve, ctx }: NodeProps<A2UIStatusBanner>) 
       </div>
       <h1>{goalDisplayTitle(heading)}</h1>
       {subtitle && subtitle !== goal.status && subtitle !== heading && <p>{goalDisplayTitle(subtitle)}</p>}
-      {latestProgress && latestProgress !== subtitle && latestProgress !== heading && <p className="gs-latest">{latestProgress}</p>}
+      {owned && latestProgress && latestProgress !== subtitle && latestProgress !== heading && <p className="gs-latest">{latestProgress}</p>}
       {next && subtitle && <DiscussItem next={subtitle} />}
       {source && <div className="gs-original">{ctx.hero.original}</div>}
     </header>;
@@ -190,6 +190,78 @@ function StatusBanner({ component, resolve, ctx }: NodeProps<A2UIStatusBanner>) 
       {!ctx.editorial && component.type === 'StatusBanner' && subtitle && next && <DiscussItem next={subtitle} />}
     </div>
   </div>;
+}
+
+const milestoneState = {
+  done: 'loopx.tasks.state.done', active: 'loopx.running', blocked: 'loopx.tasks.state.blocked', pending: 'loopx.tasks.state.open',
+} as const;
+
+function Briefing({ component, resolve }: { component: MilestoneTrack | ComparisonMatrix | InsightDeck; resolve: Resolve }) {
+  const actions = useContext(GoalItemActions);
+  const title = text(resolve(component.title));
+  const subtitle = 'subtitle' in component && component.subtitle;
+  return <section className="gs-card gs-brief">
+    <div className="gs-card-head">
+      <h3 className="gs-title">{title}</h3>
+      <span className="gs-attribution">{t('a2ui.brief.summary')}</span>
+    </div>
+    {subtitle && <p className="gs-row-detail">{subtitle}</p>}
+    {component.type === 'MilestoneTrack' && <ol className="gs-track">
+      {component.items.map((item, i) => {
+        const state = t(milestoneState[item.status]);
+        const quote = [item.title, item.ref].filter(Boolean).join(' · ');
+        return <li key={i} data-status={item.status}>
+          <span className="gs-node" title={state}>
+            {item.status === 'done' ? <IconCheck size={13} /> : item.status === 'blocked' && <IconAlertTriangle size={16} />}
+            <span className="sr-only">{state}</span>
+          </span>
+          <div>
+            <div className="gs-track-title">
+              <strong>{item.title}</strong>
+              {item.badge && <Chip>{item.badge}</Chip>}
+              {item.ref && <span className="gs-count">{item.ref}</span>}
+            </div>
+            {item.summary && <p className="gs-row-detail">{item.summary}</p>}
+          </div>
+          {actions && <button type="button" className="gs-track-discuss" title={t('loopx.tasks.discuss')}
+            aria-label={t('a2ui.brief.discuss', item.title)} onClick={() => actions.discuss(t('loopx.tasks.about', quote, state))}>
+            <IconSideChat size={16} />
+          </button>}
+        </li>;
+      })}
+    </ol>}
+    {component.type === 'ComparisonMatrix' && <Matrix matrix={component} />}
+    {component.type === 'InsightDeck' && component.items.map(({ kind, title, detail, actionPrompt, actionLabel }, i) => {
+      const Mark = kind === 'conclusion' ? IconCheckCircle : kind === 'decision' ? IconTarget : IconAlertTriangle;
+      return <article className="gs-insight" key={i} data-kind={kind}>
+        <Mark size={17} />
+        <div>
+          <strong><span className="sr-only">{t(`a2ui.brief.${kind}`)} </span>{title}</strong>
+          {detail && <p className="gs-row-detail">{detail}</p>}
+          {actionPrompt && actions && <button type="button" onClick={() => actions.discuss(actionPrompt)}>
+            {actionLabel ?? t('loopx.tasks.discuss')}<IconArrowRight size={14} />
+          </button>}
+        </div>
+      </article>;
+    })}
+  </section>;
+}
+
+function Matrix({ matrix: { columns, rows, title } }: { matrix: ComparisonMatrix }) {
+  const headers = rows[0].cells.length === columns.length ? ['', ...columns] : columns;
+  return <table className="gs-table gs-matrix" aria-label={title}>
+    <thead><tr>{headers.map((header, i) => <th scope="col" key={i}>{header}</th>)}</tr></thead>
+    <tbody>{rows.map(({ label, cells, highlight, badge }, i) => {
+      const pill = badge ?? (highlight && label);
+      return <tr key={i}>
+        <th scope="row">
+          {(!highlight || badge) && label}
+          {pill && <Chip tone={highlight === 'warning' ? 'warn' : highlight}>{pill}</Chip>}
+        </th>
+        {cells.map((cell, j) => <td key={j} data-column={headers[j + 1]}>{cell}</td>)}
+      </tr>;
+    })}</tbody>
+  </table>;
 }
 
 /** A line without axes: the shape of a series, gaps included. */
@@ -687,6 +759,9 @@ export function SurfaceNode({ id, components, ctx }: { id: string; components: R
     case 'Section': return <Section component={component} resolve={resolve} ctx={ctx}>{nest()}</Section>;
     case 'Callout':
     case 'StatusBanner': return <StatusBanner component={component} resolve={resolve} ctx={ctx} />;
+    case 'MilestoneTrack':
+    case 'ComparisonMatrix':
+    case 'InsightDeck': return <Briefing component={component} resolve={resolve} />;
     case 'MetricCard': return <MetricCard component={component} resolve={resolve} ctx={ctx} />;
     case 'TrendChart': return <TrendChart component={component} resolve={resolve} ctx={ctx} />;
     case 'EvidenceList': return <EvidenceList component={component} resolve={resolve} ctx={ctx} />;

@@ -31,7 +31,21 @@ export interface GoalActivity {
   progressAt?: string;
 }
 
+// Only project the scoped Core counters. Provider credentials and raw quota metadata stay out.
+export function goalQuota(value: unknown) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return;
+  const row = value as Record<string, unknown>;
+  const count = (v: unknown) => typeof v === 'number' && Number.isSafeInteger(v) && v >= 0 ? v : undefined;
+  const usage = row.usage ?? row.token_usage;
+  const total = usage && typeof usage === 'object' && 'total_tokens' in usage ? usage.total_tokens : undefined;
+  const tokensUsed = count(row.tokens_used ?? row.tokensUsed ?? total);
+  const tokenBudget = count(row.token_budget ?? row.tokenBudget);
+  const state = progressText(row.state, 64) || undefined;
+  if (tokensUsed !== undefined || tokenBudget !== undefined || state) return { tokensUsed, tokenBudget, state };
+}
+
 export interface GoalSurfaceProgress extends GoalActivity {
+  quota?: ReturnType<typeof goalQuota>;
   executionTasks?: ExecutionCounts & { items: ExecutionTask[]; focus?: ExecutionTask };
   deliveryChecks?: DeliveryCheck[];
   verifySummary?: {
@@ -107,6 +121,29 @@ const tasksSql = (review: string) => `${fields(review)} WHERE rowid IN (
 export class GoalProgressReader {
   constructor(private readonly store: Store, private readonly bindings?: LoopxBindings) {}
 
+  private threadFor(goalId: string) {
+    const main = this.bindings?.latest(goalId);
+    return main && !main.binding.goalMissing ? main.threadId : null;
+  }
+
+  // Generation only. Never copy conversation history into HTTP models or the reactive state hash.
+  private turns?: ReturnType<Store['db']['prepare']>;
+  recentTurns(goalId: string): string[] {
+    const thread = this.threadFor(goalId);
+    if (!thread) return [];
+    this.turns ??= this.store.db.prepare(`SELECT substr(text,1,1024) AS excerpt FROM turn_text
+      WHERE thread_id = ? AND role = 'assistant' ORDER BY ts DESC, rowid DESC LIMIT 8`);
+    const rows = this.turns.all(thread);
+    if (!rows.length) return [];
+    // Leave space for the enclosing key, commas and quotes. A UTF-16 unit needs at most 3 UTF-8 bytes.
+    const budget = Math.floor((4096 - '{"recentTurns":[]}'.length) / rows.length) - 1;
+    return rows.map(row => {
+      const text = progressText(row.excerpt, 360).replace(/[\x00-\x1f\p{Cs}]/gu, '');
+      if (Buffer.byteLength(JSON.stringify(text)) <= budget) return text;
+      return text.slice(0, Math.floor((budget - 2) / 3)).replace(/[\uD800-\uDBFF]$/, '').trimEnd();
+    }).filter(Boolean);
+  }
+
   private answer?: ReturnType<Store['db']['prepare']>;
   private queries?: ReturnType<GoalProgressReader['prepare']>;
   private prepare() {
@@ -129,8 +166,7 @@ export class GoalProgressReader {
   read(goalId: string, detail: true): GoalSurfaceProgress;
   read(goalId: string, detail: false): GoalActivity;
   read(goalId: string, detail: boolean): GoalActivity | GoalSurfaceProgress {
-    const main = this.bindings?.latest(goalId);
-    const thread = main && !main.binding.goalMissing ? main.threadId : null;
+    const thread = this.threadFor(goalId);
     const progress: GoalActivity = {};
     if (thread) {
       this.answer ??= this.store.db.prepare(`SELECT ts, substr(text,1,2048) head, substr(text,-1024) tail FROM turn_text

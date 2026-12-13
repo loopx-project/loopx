@@ -60,8 +60,8 @@ test('the validator accepts a well-formed tree and refuses everything outside th
   // The action is read from a literal: data cannot choose it either.
   refuses(spec([{ id: 'root', type: 'ActionBar', actions: [{ actionId: bind('/goal/action') as never }] }]), 'action_not_allowed');
   refuses(spec([{ id: 'root', type: 'Callout', title: 'Notice', actions: [{ actionId: 'reset_surface' }] } as A2UIComponent]), 'field_shape');
-  assert.deepEqual(validateA2UISurface(spec([{ id: 'root', type: 'Stack', children: ['a', 'b'] }, { id: 'a', type: 'Stack', children: ['b'] }, { id: 'b', type: 'MetricCard' }])), [], 'a shared child is a legal DAG');
-  refuses(spec([{ id: 'root', type: 'Stack' }, { id: 'root', type: 'MetricCard' }]), 'duplicate_id');
+  assert.deepEqual(validateA2UISurface(spec([{ id: 'root', type: 'Stack', children: ['a', 'b'] }, { id: 'a', type: 'Stack', children: ['b'] }, { id: 'b', type: 'MetricCard', value: bind('/metric/current') }])), [], 'a shared child is a legal DAG');
+  refuses(spec([{ id: 'root', type: 'Stack' }, { id: 'root', type: 'MetricCard', value: bind('/metric/current') }]), 'duplicate_id');
   refuses(spec([{ id: 'root', type: 'Stack', children: ['ghost'] }]), 'child_dangling');
   refuses({ ...valid(), version: 'a2ui/0.8' }, 'version_unsupported');
   refuses({ ...valid(), catalogId: 'someone-elses-catalog' }, 'catalog_unsupported');
@@ -467,7 +467,7 @@ test('every refusal and every catalog entry has words in every language', () => 
         assert.ok(words.trim().length > 0, `${locale} ${code}`);
         if (detail) assert.ok(words.includes(detail), `${locale} ${code}: "${words}" names "${detail}"`);
       }
-      assert.equal(CATALOG_SPEC.length, 19);
+      assert.equal(CATALOG_SPEC.length, 22);
       for (const entry of CATALOG_SPEC) {
         assert.ok(catalogDescription(entry.type).trim().length > 0, `${locale} ${entry.type}`);
         assert.ok(catalogRoleLabel(entry.role).trim().length > 0, `${locale} ${entry.role}`);
@@ -1275,14 +1275,17 @@ test('Goal Home swaps the editorial view for a visible custom layout and resets 
       { id: 'root', type: 'Stack', children: ['banner', 'grid', 'checks', 'actions'] },
       { id: 'banner', type: 'StatusBanner', title: bind('/goal/title'), subtitle: bind('/goal/recommendedAction') },
       { id: 'grid', type: 'Grid', columns: 3, children: ['failed', 'review', 'done'] },
-      { id: 'failed', type: 'MetricCard', label: '失败任务', value: 0 },
-      { id: 'review', type: 'MetricCard', label: '待验收', value: 2 },
-      { id: 'done', type: 'MetricCard', label: '已完成', value: 8 },
+      { id: 'failed', type: 'MetricCard', label: '失败任务', value: bind('/executionTasks/failed') },
+      { id: 'review', type: 'MetricCard', label: '待验收', value: bind('/executionTasks/awaitingReview') },
+      { id: 'done', type: 'MetricCard', label: '已完成', value: bind('/executionTasks/completed') },
       { id: 'checks', type: 'DeliveryChecks', checks: bind('/deliveryChecks') },
       { id: 'actions', type: 'ActionBar', actions: [
         { actionId: 'regenerate_surface', label: 'Try', payload: { stage: 'watch', reactive: true, agent: 'foreign' } },
       ] },
     ]) : valid()),
+    dataModel: { ...stageEnvelope('g', 'explore', valid()).dataModel, executionTasks: {
+      total: 10, completed: 8, awaitingReview: 2, running: 0, failed: 0, updatedAt: 'now', items: [],
+    } },
     revision, source: revision ? 'agent_override' : 'synthesized', authoredBy: revision ? 'writer' : null,
     stateHash: 'new', overrideStateHash: revision ? 'old' : null, reactive: false, generation: { status: 'idle' },
   });
@@ -1913,4 +1916,55 @@ test('only a fresh, matching reflection supplies a comparison baseline, even wit
     if (cycleId === 'c1') assert.match(says(view.root), /↓ 77\.4%.*186 ms/);
     else assert.doesNotMatch(says(view.root), /77\.4|186 ms/);
   }
+});
+
+test('briefing takes precedence over exploration, rebinds live counts and only drafts the chosen discussion', async context => {
+  context.after(unmountAll);
+  const api = new Api('');
+  const layout = spec([
+    { id: 'root', type: 'Stack', children: ['headline', 'live', 'track', 'matrix', 'deck'] },
+    { id: 'headline', type: 'StatusBanner', title: 'Export ready for review', subtitle: 'Confirm rollout', tone: 'warning' },
+    { id: 'live', type: 'MetricCard', label: 'Completed', value: bind('/executionTasks/completed') },
+    { id: 'track', type: 'MilestoneTrack', title: 'Stages', subtitle: 'One release', items: [
+      { title: 'Batch export', status: 'done', summary: 'Measured', badge: 'Merged', ref: 'PR #42' },
+      { title: 'Pilot', status: 'active' }, { title: 'Docs', status: 'pending' }, { title: 'Upload', status: 'blocked' },
+    ] },
+    { id: 'matrix', type: 'ComparisonMatrix', title: 'Timing', columns: ['Before', 'After'],
+      rows: [{ label: 'Runtime', cells: ['8s', '2s'], highlight: 'positive', badge: 'Faster' }] },
+    { id: 'deck', type: 'InsightDeck', title: 'Decisions', items: [
+      { kind: 'conclusion', title: 'Export accelerated' }, { kind: 'risk', title: 'Upload paused' },
+      { kind: 'decision', title: 'Expand the pilot?', detail: 'Choose a cohort', actionPrompt: 'Review the pilot', actionLabel: 'Discuss rollout' },
+    ] },
+  ]);
+  const stored = stageEnvelope('g', 'explore', layout);
+  context.mock.method(api, 'getGoalDetail', async () => detail({ goalId: 'g' }));
+  context.mock.method(api, 'listStitchLoops', async () => []);
+  let completed = 7;
+  context.mock.method(api, 'getGoalSurface', async () => ({
+    ...stored, revision: 5, authoredBy: 'writer', dataModel: { ...stored.dataModel, latestProgress: 'Verbose raw progress',
+      executionTasks: { total: 10, completed, running: 0, failed: 0, awaitingReview: 10 - completed, updatedAt: 'now', items: [] } },
+  }));
+  const drafts: string[] = [];
+  const view = (refreshKey: number, enabled = true) => React.createElement(GoalItemActions.Provider,
+    { value: enabled ? { discuss: text => drafts.push(text) } : null },
+    React.createElement(GoalSurfaceRenderer, { api, goalId: 'g', refreshKey, onClassic() {}, renderExploration: () => 'Explore instead' }));
+  const page = await render(view(0));
+  await settle();
+  const canvas = () => page.root.findByProps({ className: 'gs-agent-surface' });
+  assert.ok(page.root.findByProps({ className: 'gs-tool gs-explore' }));
+  assert.match(says(canvas()), /Export ready for review.*Batch export.*PR #42.*Timing.*Runtime.*8s.*2s.*Expand the pilot.*Choose a cohort/);
+  assert.doesNotMatch(says(page.root), /Explore instead|Verbose raw progress/);
+  assert.equal(canvas().findAllByProps({ className: 'gs-attribution' }).length, 3);
+  assert.equal(says(canvas().findByProps({ className: 'gs-metric-num' })), '7');
+  assert.match(says(page.root.findByProps({ className: 'gs-caption' })), /r5 \(writer\)/);
+  assert.deepEqual(drafts, []);
+  await act(async () => canvas().findAllByProps({ className: 'gs-track-discuss' })[0].props.onClick());
+  await act(async () => buttonSaying(page, 'Discuss rollout').props.onClick());
+  assert.deepEqual(drafts, [t('loopx.tasks.about', 'Batch export · PR #42', t('loopx.tasks.state.done')), 'Review the pilot']);
+  completed = 9;
+  await act(async () => page.update(view(1, false)));
+  await settle();
+  assert.equal(says(canvas().findByProps({ className: 'gs-metric-num' })), '9');
+  assert.equal(canvas().findAllByProps({ className: 'gs-track-discuss' }).length, 0);
+  assert.doesNotMatch(says(canvas()), /Discuss rollout/);
 });

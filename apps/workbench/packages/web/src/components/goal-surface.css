@@ -539,6 +539,65 @@ pre.gs-json { min-height: 0; max-height: none; border: 0; padding: 4px 0 8px 24p
 .gs-agent-surface :is(.gs-canvas, .gs-stack, .gs-section-body) { gap: 16px; }
 .gs-agent-surface .gs-banner { border-radius: var(--goal-radius); padding: 14px 16px; border-inline-start-width: 1px; }
 .gs-agent-surface .gs-chip { max-width: 100%; height: auto; min-height: 24px; white-space: normal; }
+/* Briefing text is a snapshot. Keep it distinct from the live KPI strip. */
+.gs-brief { container: briefing / inline-size; border-radius: var(--goal-radius); overflow-wrap: anywhere; }
+.gs-brief .gs-title { min-width: 0; flex: 1; }
+.gs-brief .gs-chip { height: auto; min-height: 22px; max-width: 100%; white-space: normal; }
+.gs-attribution { color: var(--gs-ink-2); font-size: 12px; }
+.gs-brief strong { font-size: 14px; font-weight: 620; line-height: 1.5; }
+.gs-track { margin: 14px 0 0; padding: 0; list-style: none; }
+.gs-track li {
+  display: grid; grid-template-columns: 18px minmax(0, 1fr) auto; gap: 10px;
+  position: relative; align-items: start; padding-bottom: 16px;
+}
+.gs-track li:last-child { padding-bottom: 0; }
+.gs-track li:not(:last-child)::before {
+  content: ''; position: absolute; inset: 22px auto -2px 8px; width: 1px; background: var(--gs-line-2);
+}
+.gs-node {
+  display: grid; place-items: center; margin-top: 3px; width: 17px; height: 17px;
+  border-radius: var(--radius-pill); color: var(--gs-panel);
+}
+.gs-track [data-status=done] .gs-node { background: var(--goal-green); }
+.gs-track [data-status=active] .gs-node {
+  background: var(--goal-violet); border: 4px solid color-mix(in srgb, var(--goal-violet) 18%, var(--gs-panel));
+}
+.gs-track [data-status=blocked] .gs-node { color: var(--gs-serious-ink); }
+.gs-track [data-status=pending] .gs-node { border: 1.5px solid var(--gs-faint); }
+.gs-track-title { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; }
+.gs-track-discuss, .gs-insight button {
+  display: inline-flex; align-items: center; justify-content: center; border: 0; border-radius: var(--radius-pill);
+  background: transparent; color: var(--gs-ink-2); cursor: pointer;
+}
+.gs-track-discuss { width: 36px; height: 36px; margin-top: -6px; }
+.gs-track-discuss:hover { background: var(--gs-well); color: var(--gs-ink); }
+.gs-insight {
+  --gs-strip: var(--goal-green);
+  display: grid; grid-template-columns: 18px minmax(0, 1fr); gap: 10px;
+  margin-top: 10px; padding: 12px; border-radius: var(--radius); background: color-mix(in srgb, var(--gs-strip) 7%, var(--gs-panel));
+}
+.gs-insight[data-kind=decision] { --gs-strip: var(--goal-amber); }
+.gs-insight[data-kind=risk] { --gs-strip: var(--gs-serious-ink); }
+.gs-insight > svg { color: var(--gs-strip); margin-top: 2px; }
+.gs-insight button {
+  gap: 6px; margin-top: 8px; padding: 6px 12px; min-height: 32px; max-width: 100%; background: var(--gs-panel);
+  color: color-mix(in srgb, var(--gs-strip) 75%, var(--gs-ink)); font: inherit; font-size: 13px; font-weight: 600;
+}
+.gs-insight button:hover { box-shadow: var(--shadow-card); }
+.gs-matrix { table-layout: fixed; margin-top: 12px; }
+.gs-matrix thead th { white-space: normal; }
+.gs-matrix th, .gs-matrix td { padding: 12px 8px; vertical-align: middle; line-height: 1.5; }
+.gs-matrix tbody th .gs-chip { display: flex; width: fit-content; }
+@container briefing (max-width: 480px) {
+  .gs-matrix, .gs-matrix tbody, .gs-matrix tr, .gs-matrix th { display: block; }
+  .gs-matrix thead { display: none; }
+  .gs-matrix tr { padding: 10px 0; border-top: 1px solid var(--gs-line); }
+  .gs-matrix tbody th, .gs-matrix td { display: flex; flex-wrap: wrap; gap: 6px; padding: 4px 0; border: 0; }
+  .gs-matrix td { display: grid; grid-template-columns: minmax(0, 2fr) minmax(0, 3fr); }
+  .gs-matrix td::before { content: attr(data-column); color: var(--gs-ink-2); }
+  .gs-matrix tr:last-child { padding-bottom: 0; }
+}
+
 .gs-agent-surface .gs-hero .gs-chip { background: var(--goal-paper); }
 .gs-agent-surface .gs-hero .gs-between button { margin-inline-start: auto; color: var(--gs-accent); flex: none; }
 .gs-agent-surface .gs-hero h1 { display: block; }

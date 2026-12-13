@@ -1194,6 +1194,7 @@ export class LoopxService implements LoopxHooks {
       ...(state.summary ? { summary: state.summary } : {}),
       userTodos: state.userTodos,
       agentTodos: state.agentTodos,
+      ...(state.quota && { quota: state.quota }),
       acceptance_observation: state.acceptanceObservation,
       ...trees,
     };

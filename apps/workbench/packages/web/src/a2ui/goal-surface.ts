@@ -2,9 +2,8 @@
  * A2UI Goal Surface: the contract the Workbench page shares with its daemon, and the checks that
  * keep a surface to layout.
  *
- * A surface says which whitelisted component sits where. Every value a component shows is a JSON
- * Pointer into a DataModel the daemon owns (`{ "$bind": "/metric/current" }`), so a saved layout
- * carries no number of its own and a fresh read never waits for the layout to be written again.
+ * Live readings and verification bind to the daemon's DataModel. Briefing blocks can add
+ * bounded, attributed prose, with discussion limited to a draft in the existing composer.
  * Nothing in a surface is HTML or code: `validateA2UISurface` refuses what is outside the catalog
  * before anything is drawn, and an action is one of the allowlisted ids.
  *
@@ -13,6 +12,9 @@
  * offline), `synthesizeLocalGoalSurface` builds a deterministic one from the Goal's own status,
  * so the page shows live state instead of waiting for it or inventing it.
  */
+import {
+  bannerFields, briefingTypes, validBriefing, type bannerTones, type MilestoneTrack, type ComparisonMatrix, type InsightDeck,
+} from '../../../daemon/src/a2ui-briefing';
 import { deliveryChecks, type GoalSurfaceProgress } from '../../../daemon/src/adapters/loopx/goal-progress';
 import {
   safeTreeText, treeLimits, validTreeComponent, type GoalSurfaceAcceptanceTree, type GoalSurfaceMountedVerifyTree,
@@ -38,7 +40,7 @@ export const A2UI_COMPONENT_TYPES = [
   'StatusBanner', 'Callout', 'MetricCard', 'TrendChart',
   'EvidenceList', 'SolutionCompare', 'VisualBeforeAfter', 'DiffPreview',
   'Checklist', 'DataTable', 'HypothesisTree', 'MemoryList',
-  'AcceptanceTreeCard', 'VerifyTreeExplorer', 'DeliveryChecks', 'ActionBar',
+  'AcceptanceTreeCard', 'VerifyTreeExplorer', 'DeliveryChecks', ...briefingTypes, 'ActionBar',
 ] as const;
 export type A2UIComponentType = (typeof A2UI_COMPONENT_TYPES)[number];
 
@@ -82,17 +84,17 @@ interface A2UIComponentBase { id: string }
 export interface A2UIStack extends A2UIComponentBase { type: 'Stack'; children?: string[] }
 export interface A2UIGrid extends A2UIComponentBase { type: 'Grid'; columns?: 1 | 2 | 3; children?: string[] }
 export interface A2UISection extends A2UIComponentBase { type: 'Section'; title?: A2UIValue<string>; open?: A2UIValue<boolean>; children?: string[] }
-export type A2UIStatusTone = 'neutral' | 'positive' | 'warn' | 'danger' | 'info';
+export type A2UIStatusTone = typeof bannerTones[number];
 export interface A2UIStatusBanner extends A2UIComponentBase {
   type: 'StatusBanner' | 'Callout';
   tone?: A2UIValue<A2UIStatusTone>;
   title: A2UIValue<string>;
-  subtitle?: A2UIValue<string | null>;
+  subtitle?: A2UIValue<string>;
 }
 export interface A2UIMetricCard extends A2UIComponentBase {
   type: 'MetricCard';
   label?: A2UIValue<string>;
-  value?: A2UIValue<number | null>;
+  value: A2UIBinding;
   unit?: A2UIValue<string>;
   target?: A2UIValue<number | null>;
   /** Which way a better reading goes. Without it a target is shown but not judged. */
@@ -153,6 +155,7 @@ export interface A2UISurfaceAction {
 export interface A2UIActionBar extends A2UIComponentBase { type: 'ActionBar'; hint?: A2UIValue<string | null>; actions?: A2UISurfaceAction[] }
 
 export type A2UIComponent =
+  | MilestoneTrack | ComparisonMatrix | InsightDeck
   | A2UIStack | A2UIGrid | A2UISection | A2UIStatusBanner | A2UIMetricCard | A2UITrendChart
   | A2UIEvidenceList | A2UISolutionCompare | A2UIVisualBeforeAfter | A2UIDiffPreview | A2UIChecklist
   | A2UIDataTable | A2UIHypothesisTree | A2UIMemoryList | A2UIAcceptanceTreeCard | A2UIVerifyTreeExplorer | A2UIDeliveryChecks | A2UIActionBar;
@@ -464,6 +467,12 @@ export const CATALOG_SPEC: readonly A2UICatalogEntry[] = [
   { type: 'AcceptanceTreeCard', role: 'acceptance', sample: { id: 'custom-acceptance', type: 'AcceptanceTreeCard', tree: bind('/acceptanceTree') } },
   { type: 'DeliveryChecks', role: 'acceptance', sample: { id: 'custom-delivery', type: 'DeliveryChecks', checks: bind('/deliveryChecks') } },
   { type: 'VerifyTreeExplorer', role: 'acceptance', sample: { id: 'custom-verify', type: 'VerifyTreeExplorer', mounted: bind('/mountedVerifyTree') } },
+  { type: 'MilestoneTrack', role: 'status', sample: { id: 'custom-track', type: 'MilestoneTrack', title: bind('/goal/title'),
+    items: [{ title: '…', status: 'pending' }] } },
+  { type: 'ComparisonMatrix', role: 'research', sample: { id: 'custom-comparison', type: 'ComparisonMatrix',
+    title: '…', columns: ['A', 'B'], rows: [{ label: '…', cells: ['—', '—'] }] } },
+  { type: 'InsightDeck', role: 'decision', sample: { id: 'custom-insights', type: 'InsightDeck', title: '…',
+    items: [{ kind: 'decision', title: '…' }] } },
   { type: 'ActionBar', role: 'action', sample: { id: 'custom-actions', type: 'ActionBar', hint: bind('/goal/recommendedAction'), actions: [{ actionId: 'advance_stage', style: 'primary' }] } },
 ];
 
@@ -501,6 +510,9 @@ const CATALOG_DESCRIPTION_KEYS: Record<A2UIComponentType, MessageKey> = {
   AcceptanceTreeCard: 'a2ui.catalog.desc.AcceptanceTreeCard',
   DeliveryChecks: 'a2ui.catalog.desc.DeliveryChecks',
   VerifyTreeExplorer: 'a2ui.catalog.desc.VerifyTreeExplorer',
+  MilestoneTrack: 'a2ui.catalog.desc.MilestoneTrack',
+  ComparisonMatrix: 'a2ui.catalog.desc.ComparisonMatrix',
+  InsightDeck: 'a2ui.catalog.desc.InsightDeck',
   ActionBar: 'a2ui.catalog.desc.ActionBar',
 };
 export const catalogRoleLabel = (role: A2UICatalogRole): string => t(CATALOG_ROLE_KEYS[role]);
@@ -775,6 +787,7 @@ const executionTaskShape = recordShape({ id: idShape, title: excerptShape(180), 
   model: nullable(stringShape), agent: stringShape, updatedAt: stringShape, settledAt: nullable(stringShape),
   resultSummary: nullable(excerptShape(240)), errorMessage: nullable(excerptShape(180)) });
 const dataFields: Record<string, Shape> = {
+  quota: optional(recordShape({ tokensUsed: optional(revisionShape), tokenBudget: optional(revisionShape), state: optional(excerptShape(64)) })),
   executionTasks: optional(recordShape({
     total: revisionShape, running: revisionShape, completed: revisionShape, failed: revisionShape,
     awaitingReview: revisionShape, updatedAt: stringShape,
@@ -814,11 +827,10 @@ export function validateGoalSurfaceDataModel(data: unknown, goalId?: string): A2
 }
 
 // These are the same typed literal shapes used by the DataModel, not a second data owner.
-const bannerFields = { tone: oneOf('neutral', 'positive', 'warn', 'danger', 'info'), title: stringShape, subtitle: nullable(stringShape) };
 const literalFields: Record<string, Record<string, Shape>> = {
   Stack: {}, Grid: { columns: oneOf(1, 2, 3) }, Section: { title: stringShape, open: boolShape },
   StatusBanner: bannerFields, Callout: bannerFields,
-  MetricCard: { label: stringShape, value: nullable(numberShape), unit: stringShape, target: nullable(numberShape),
+  MetricCard: { label: stringShape, value: isA2UIBinding, unit: stringShape, target: nullable(numberShape),
     direction: directionShape, delta: nullable(stringShape), freshness: freshnessShape, sparkline: historyShape,
     observedAt: nullable(stringShape), note: nullable(stringShape) },
   TrendChart: { title: stringShape, points: historyShape, target: nullable(numberShape), unit: stringShape,
@@ -854,6 +866,13 @@ function checkActions(value: unknown, path: string, issues: A2UIValidationIssue[
 
 /** Checks top-level and props literals; only top-level container children place nodes. */
 function checkComponentFields(type: string, raw: Record<string, unknown>, at: string, issues: A2UIValidationIssue[]): string[] {
+  if (briefingTypes.some(name => name === type)) {
+    if (!validBriefing(raw, isA2UIBinding)) issues.push({ code: 'field_shape', path: at });
+    return [];
+  }
+  if (type === 'MetricCard' && !Object.hasOwn(raw, 'value') && !(isRecord(raw.props) && Object.hasOwn(raw.props, 'value'))) {
+    issues.push({ code: 'field_shape', path: `${at}/value` });
+  }
   if (!validTreeComponent(raw)) issues.push({ code: 'field_shape', path: at });
   const children: string[] = [];
   const checkFields = (fields: Record<string, unknown>, base: string, props = false): void => {
@@ -1425,7 +1444,7 @@ export function synthesizeLocalGoalSurface(
     : waitingOnYou ? t('loopx.goalsPage.filterNeedsYou') : execution ? executionSummary(execution)
     : observations?.latestProgress ? t('loopx.delivery.progress') : live ? t('loopx.goalsPage.filterRunning')
     : status === 'active' || status === 'active_state_running' ? t('loopx.goalsPage.filterIdle') : statusWord(status);
-  const tone: A2UIStatusTone = waitingOnYou && !stopped && !finished ? 'warn' : unreadable ? 'danger' : stopped ? 'neutral' : 'info';
+  const tone: A2UIStatusTone = waitingOnYou && !stopped && !finished ? 'warning' : unreadable ? 'danger' : stopped ? 'neutral' : 'info';
   const recommendation = (!finished && !stopped && !waitingOnYou && !observations?.acceptanceTree?.pendingOwnerGate
     ? executionNext(execution)?.title : null) ?? selectGoalSummary(detail.title, [detail.nextAction, detail.recommendedAction]);
 

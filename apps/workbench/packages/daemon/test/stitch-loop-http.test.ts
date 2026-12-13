@@ -203,6 +203,19 @@ test('live progress reads scoped dispatches and the bound answer with no Core ac
   assert.equal(next.executionTasks?.items.length, 20);
   assert.equal(next.executionTasks?.focus?.id, '05', 'an older failure still supplies the next action');
   assert.equal(next.latestProgress, 'First sentence. Second sentence.');
+  for (let i = 0; i < 8; i++) answer.run('long-' + i, 'assistant', '05', 'PR #' + i + ' ' + '证据'.repeat(200));
+  store.db.prepare('UPDATE steward_tasks SET title = ?, result_summary = ? WHERE parent_goal_id = ?')
+    .run('任务'.repeat(90), '验证'.repeat(120), 'g');
+  await api(path + '/g/generate', { body: { stage: 'explore' } });
+  const json = prompt.split('\nData: ')[1];
+  assert.ok(Buffer.byteLength(json) <= 32 * 1024);
+  const compact = JSON.parse(json);
+  assert.equal(compact.executionTasks.items.length, 20);
+  assert.match(compact.executionTasks.items[19].resultSummary, /^验证/);
+  assert.equal(compact.recentTurns.length, 8);
+  assert.match(compact.recentTurns[0], /^PR #7/);
+  assert.equal(compact.recentTurns[7].length, compact.recentTurns[0].length);
+  assert.ok(!('recentTurns' in (await api(path + '/g')).dataModel));
   bindings.delete('main');
   const detached = service.buildGoalSurfaceDataModel('g');
   assert.equal(detached.executionTasks?.total, 28);
@@ -582,7 +595,7 @@ test('HTTP watch binds current reflection to matching memory instead of latest l
   assert.equal(current.dataModel.metric.after, 2);
   assert.deepEqual(current.dataModel.metric.watchHistory, [3, 2]);
   assert.deepEqual(current.surface.components.find((c: any) => c.type === 'MetricCard').freshness, { $bind: '/metric/watch/freshness' });
-  assert.equal(current.surface.components.find((c: any) => c.type === 'StatusBanner').tone, 'positive');
+  assert.equal(current.surface.components.find((c: any) => c.type === 'StatusBanner').tone, 'success');
   const modifiers: Array<(record: any) => void> = [
     record => { record.memory[0].cycleId = 'another-cycle'; },
     record => { record.memory[0].afterValue = 0; },

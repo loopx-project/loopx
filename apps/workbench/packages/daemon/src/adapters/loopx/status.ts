@@ -1,3 +1,4 @@
+import { goalQuota } from './goal-progress.js';
 import { execFile } from 'node:child_process';
 
 /** What the Goal bar and the per-turn context need from `loopx status`, never more than the core said. */
@@ -11,6 +12,7 @@ export interface GoalState {
   agentTodos: TodoGroup;
   userTodos: TodoGroup;
   updatedAt?: string;
+  quota?: ReturnType<typeof goalQuota>;
   acceptanceObservation?: Record<string, unknown>;
 }
 export interface TodoGroup {
@@ -379,9 +381,11 @@ export function projectGoalState(payload: any, goalId: string): GoalState {
     throw new Error('goal_not_found');
   }
   const channel = row.goal_channel_projection;
+  const quota = goalQuota(row.quota ?? goal?.quota);
   return {
     goalId,
     title: channel?.display_name || goalId,
+    ...(quota && { quota }),
     ...(goal?.acceptance_observation?.goal_id === goalId && { acceptanceObservation: goal.acceptance_observation }),
     status: typeof row.status === 'string' ? row.status : 'unknown',
     ...(typeof row.recommended_action === 'string' ? { summary: row.recommended_action } : {}),

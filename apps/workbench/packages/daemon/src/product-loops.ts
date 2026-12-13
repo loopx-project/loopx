@@ -25,7 +25,7 @@ import {
   type TelemetryFreshness,
 } from './a2ui-goal-surface.js';
 import type { LoopxBindings } from './adapters/loopx/binding.js';
-import { deliveryChecks, GoalProgressReader, type GoalActivity } from './adapters/loopx/goal-progress.js';
+import { deliveryChecks, goalQuota, GoalProgressReader, type GoalActivity } from './adapters/loopx/goal-progress.js';
 import { projectSurfaceTrees } from './a2ui-verify-tree.js';
 import { HttpError } from './errors.js';
 import type { GoalSurfaceGenerator } from './goal-surface-generator.js';
@@ -1925,6 +1925,10 @@ export class ProductLoopsService {
     }
   }
 
+  recentGoalTurns(goalId: string): string[] {
+    return this.progress?.recentTurns(goalId) ?? [];
+  }
+
   goalActivity(goalId: string): GoalActivity {
     return this.progress?.read(goalId, false) ?? {};
   }
@@ -1983,6 +1987,7 @@ export class ProductLoopsService {
     const kind = boundedString(detail.kind, 100) ?? loop?.goalKind ?? loop?.template ?? 'goal';
 
     const activity = this.progress?.read(goalId, true);
+    const quota = goalQuota(detail.quota);
     const checks = deliveryChecks(detail.todos ?? [], activity?.executionTasks?.items ?? []);
     const status = boundedString(detail.status, 100);
     const recommendedAction = boundedString(detail.active_state_next_action ?? detail.summary, 500);
@@ -2006,6 +2011,7 @@ export class ProductLoopsService {
       ...(table ? { table } : {}),
       memory,
       ...activity,
+      ...(quota && { quota }),
       deliveryChecks: checks,
       ...projectSurfaceTrees(goalId, detail),
       loop: loop ? {

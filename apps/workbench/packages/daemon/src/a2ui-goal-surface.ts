@@ -1,3 +1,4 @@
+import { bannerFields, briefingTypes, validBriefing } from './a2ui-briefing.js';
 import type { GoalSurfaceProgress } from './adapters/loopx/goal-progress.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
@@ -32,6 +33,7 @@ export const A2UI_COMPONENT_TYPES = [
   'AcceptanceTreeCard',
   'VerifyTreeExplorer',
   'DeliveryChecks',
+  ...briefingTypes,
   'ActionBar',
 ] as const;
 
@@ -294,12 +296,11 @@ const reading = (v: unknown) => v === null || Number.isFinite(v);
 const history = (v: unknown) => arrayOf(v, reading);
 const direction = (v: unknown) => v === 'higher_is_better' || v === 'lower_is_better';
 const freshness = (v: unknown) => v === 'fresh' || v === 'stale' || v === 'unavailable';
-const bannerFields = { title: text, subtitle: optionalText, tone: (v: unknown) => ['neutral', 'positive', 'warn', 'danger', 'info'].includes(v as string) };
 const literalFields: Record<string, Record<string, (value: unknown) => boolean>> = {
   Grid: { columns: v => v === 1 || v === 2 || v === 3 },
   Section: { title: text, open: v => typeof v === 'boolean' },
   StatusBanner: bannerFields, Callout: bannerFields,
-  MetricCard: { label: text, value: reading, unit: text, target: reading, direction, delta: optionalText,
+  MetricCard: { label: text, value: binding, unit: text, target: reading, direction, delta: optionalText,
     freshness, sparkline: history, observedAt: optionalText, note: optionalText },
   TrendChart: { title: text, points: history, target: reading, unit: text, direction, freshness, note: optionalText },
   EvidenceList: { title: text }, SolutionCompare: { title: text, selectedId: optionalText },
@@ -438,6 +439,10 @@ export function validateA2UISurface(spec: unknown): A2UIValidationResult {
       }
     }
 
+    if (briefingTypes.some(type => type === component.type)) {
+      if (!validBriefing(component, binding)) fail(`Component "${component.id}" has invalid ${component.type} fields`);
+      continue;
+    }
     if (!validTreeComponent(component)) fail(`Component "${component.id}" requires a read-only tree binding`);
     const richField = component.type === 'VisualBeforeAfter' ? 'data'
       : component.type === 'DiffPreview' ? 'pr'
@@ -446,6 +451,9 @@ export function validateA2UISurface(spec: unknown): A2UIValidationResult {
     const props = component.props;
     if (props !== undefined && (!isRecord(props) || Object.hasOwn(props, '$bind'))) {
       fail(`Component "${component.id}" has invalid props`);
+    }
+    if (component.type === 'MetricCard' && !binding(component.value) && !(isRecord(props) && binding(props.value))) {
+      fail(`MetricCard "${component.id}" requires a value binding`);
     }
     const title = component.title ?? (isRecord(props) ? props.title : undefined);
     if ((component.type === 'StatusBanner' || component.type === 'Callout') && !text(title) && !binding(title)) {
@@ -671,8 +679,8 @@ export function synthesizeGoalSurface(
     && typeof watch?.beforeValue === 'number' && Number.isFinite(watch.beforeValue)
     ? watch?.verdict : undefined;
   const bannerTone = stage === 'watch'
-    ? watchVerdict === 'improved' ? 'positive' : watchVerdict === 'regressed' ? 'danger' : 'neutral'
-    : freshness === 'unavailable' ? 'warn' : highEvidence ? 'danger' : 'info';
+    ? watchVerdict === 'improved' ? 'success' : watchVerdict === 'regressed' ? 'danger' : 'neutral'
+    : freshness === 'unavailable' ? 'warning' : highEvidence ? 'danger' : 'info';
   const bannerTitle = stage === 'explore'
     ? 'Grounded observations and open hypotheses'
     : stage === 'decide'

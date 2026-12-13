@@ -4,7 +4,7 @@ import { mkdtempSync, readFileSync, readdirSync, rmSync, statSync } from 'node:f
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
-import { GoalSurfaceStore, validateA2UISurface, type SurfaceChange } from '../src/a2ui-goal-surface.js';
+import { A2UI_COMPONENT_TYPES, ALLOWED_SURFACE_ACTION_IDS, GoalSurfaceStore, validateA2UISurface, type SurfaceChange } from '../src/a2ui-goal-surface.js';
 import { AgyAdapter } from '../src/adapters/agy.js';
 import { LoopxBindings } from '../src/adapters/loopx/binding.js';
 import { AttachmentStore } from '../src/attachments.js';
@@ -107,7 +107,7 @@ test('askOnce sends low effort to the scratch session only when the selected mod
   assert.match(await manager.askOnce('agy', 'layout', { model: 'fast' }), /model:fast;mode:/);
 });
 
-test('the compact prompt example is a valid flat surface with concrete bindings and an allowed action', async () => {
+test('the compact prompt names the whole catalog and models a valid briefing with live bindings', async () => {
   const { generator, calls } = harness();
   await generator.generate('g');
   const prompt = calls[0][1];
@@ -119,14 +119,20 @@ test('the compact prompt example is a valid flat surface with concrete bindings 
   assert.equal(validateA2UISurface(surface).ok, true);
   assert.equal(surface.surfaceId, 'goal-g-explore');
   const byType = Object.fromEntries(surface.components.map((c: { type: string }) => [c.type, c]));
-  assert.equal(byType.StatusBanner.title.$bind, '/goal/title');
+  for (const literal of [...A2UI_COMPONENT_TYPES, ...ALLOWED_SURFACE_ACTION_IDS, 'neutral|info|success|warning|danger',
+    'done|active|blocked|pending', 'positive|warning|neutral', 'conclusion|decision|risk', 'primary|positive|secondary']) {
+    assert.ok(prompt.includes(literal), literal);
+  }
+  assert.equal(typeof byType.StatusBanner.title, 'string');
+  assert.equal(byType.Grid.columns, 3);
+  assert.equal(byType.MilestoneTrack.items[0].status, 'done');
+  assert.equal(byType.ComparisonMatrix.rows[0].cells.length, 2);
+  assert.ok(byType.InsightDeck.items[0].actionPrompt);
   assert.ok(byType.Grid.children.includes(byType.MetricCard.id));
-  assert.equal(byType.MetricCard.value.$bind, '/metric/current');
+  assert.deepEqual(surface.components.filter((c: any) => c.type === 'MetricCard').map((c: any) => c.value.$bind),
+    ['/executionTasks/failed', '/executionTasks/awaitingReview', '/executionTasks/completed']);
   assert.equal(byType.DeliveryChecks.checks.$bind, '/deliveryChecks');
   assert.equal(byType.VerifyTreeExplorer.mounted.$bind, '/mountedVerifyTree');
-  assert.equal(byType.Checklist.items.$bind, '/checklist');
-  assert.ok(byType.ActionBar.actions[0].actionId);
-  assert.notEqual(byType.ActionBar.actions[0].actionId, 'regenerate_surface', 'the reader owns regeneration');
 });
 
 test('resolution preserves agent/model pairs and falls back through visible available agents', async () => {
@@ -571,4 +577,42 @@ test('the default layout request exposes live Goal pointers and never renews on 
   assert.equal(loops.buildGoalSurfaceDataModel('g', current).goal.todoProgress, '2/2');
   await generator.maybeGenerateReactive('g', () => 1, () => current);
   assert.equal(calls.length, 1);
+});
+
+test('generation alone sees eight indexed, redacted assistant highlights scoped to the latest binding', async t => {
+  const { dataDir, manager, bindings } = harness();
+  const store = new Store(dataDir);
+  t.after(() => store.close());
+  const loops = new ProductLoopsService({ dataDir, store, bindings });
+  const write = store.db.prepare('INSERT INTO turn_text VALUES (?, ?, ?, ?, ?)');
+  for (const id of ['old', 'main']) {
+    store.createThread({ id, agent: 'test', title: id, cwd: scratch, permissionMode: 'ask', model: null, effort: null });
+    bindings.set(id, { goalId: 'g', goalAgentId: 'test', managedAgentId: null, goalInstanceId: null, workspace: scratch, permission: 'read_only' });
+  }
+  write.run('old', 'old', 'assistant', '99', 'foreign');
+  write.run('main', 'user', 'user', '99', 'user-only');
+  for (let i = 0; i < 10; i++) write.run('main', String(i), 'assistant', '01',
+    'PR #' + i + ' /data00/example/log，CPU 36% → 0% password=hidden ' + '验证'.repeat(300));
+  let prompt = '';
+  const generator = new GoalSurfaceGenerator({ loops, manager, ask: async (_, input) => { prompt = String(input); return valid; } });
+  const read = async () => {
+    await generator.generate('g', {}, () => ({ title: 'Board', quota: { tokens_used: 12, token_budget: 50, private: 'hidden' },
+      agentTodos: { items: [{ id: 't', text: 'Review release', status: 'open' }] } }));
+    return JSON.parse(prompt.split('\nData: ')[1]);
+  };
+  const data = await read();
+  assert.equal(data.recentTurns.length, 8);
+  assert.ok(Buffer.byteLength(JSON.stringify({ recentTurns: data.recentTurns })) <= 4096);
+  data.recentTurns.forEach((text: string, i: number) => {
+    assert.ok(text.length <= 360 && text.isWellFormed());
+    assert.ok(text.startsWith('PR #' + (9 - i)));
+    assert.match(text, /CPU 36% → 0%/);
+  });
+  assert.doesNotMatch(prompt, /foreign|user-only|data00|hidden/);
+  assert.equal(data.quota.tokensUsed, 12);
+  assert.equal(data.quota.tokenBudget, 50);
+  assert.match(prompt, /Review release/);
+  assert.ok(!('recentTurns' in loops.buildGoalSurfaceDataModel('g')));
+  bindings.update('main', { goalMissing: true });
+  assert.equal((await read()).recentTurns, undefined);
 });
