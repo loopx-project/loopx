@@ -57,7 +57,7 @@ loopx-context ask --text-file FILE|- [--timeout SECONDS]
 loopx-context main-dispatch [--agent ID] [--model ID] [--effort LEVEL] [--title TITLE] (--message-file FILE|- | --message TEXT) [--permission MODE] [--cwd DIR] [--request-id KEY] [--readonly] [--request-approval] [--impact TEXT]
 loopx-context main-tasks
 loopx-context main-surface
-loopx-context session locate|timeline|search|read-slice [TARGET] [--scope workers|handover] [--request-id ID] [--todo-id ID] [--session-ref REF] [--binding-ref REF] [--session-generation ID] [--query TEXT] [--file PATH] [--tool NAME] [--exit-code N] [--event-kind KIND] [--event-ref REF] [--limit N] [--offset N] [--max-chars N] [--execute]
+loopx-context session locate|timeline|search|read-slice [TARGET] [--scope workers|peers|handover] [--request-id ID] [--todo-id ID] [--session-ref REF] [--binding-ref REF] [--session-generation ID] [--query TEXT] [--file PATH] [--tool NAME] [--exit-code N] [--event-kind KIND] [--event-ref REF] [--limit N] [--offset N] [--max-chars N] [--execute]
   Scoped to the current LoopX Goal main conversation's dispatched workers (LOOPX_WORKBENCH_MAIN_SOCKET / LOOPX_WORKBENCH_MAIN_TOKEN) or a thread's read-only handover/reference chain (LOOPX_WORKBENCH_TOOLS_SOCKET or LOOPX_WORKBENCH_HANDOVER_SOCKET); no chat collaboration required. Default is preview; pass --execute to run read-only retrieval.
   Read receipts report partial coverage when the Workbench thread has no verified work-attempt binding.
 FILE may be - for stdin. Reuse the request ID only when retrying the same request.
@@ -274,8 +274,8 @@ try {
       const value = rest.shift();
       if (!Object.hasOwn(valueFlags, flag) || value === undefined || !value.trim()) throw new Error(`Invalid argument: ${flag}`);
       if (key === '_scope') {
-        if (scopeMode !== undefined || !['workers', 'handover'].includes(value)) {
-          throw new Error(`Invalid value for --scope: ${value} (expected workers or handover).`);
+        if (scopeMode !== undefined || !['workers', 'peers', 'handover'].includes(value)) {
+          throw new Error(`Invalid value for --scope: ${value} (expected workers, peers or handover).`);
         }
         scopeMode = value;
         continue;
@@ -293,14 +293,16 @@ try {
     }
 
     const hasMain = Boolean(process.env.LOOPX_WORKBENCH_MAIN_SOCKET && process.env.LOOPX_WORKBENCH_MAIN_TOKEN);
-    const useWorkers = scopeMode === 'workers' || (!scopeMode && hasMain);
-    if (useWorkers) {
+    const useMain = scopeMode === 'workers' || scopeMode === 'peers' || (!scopeMode && hasMain);
+    if (useMain) {
       const mainSocket = process.env.LOOPX_WORKBENCH_MAIN_SOCKET;
       const mainToken = process.env.LOOPX_WORKBENCH_MAIN_TOKEN;
       if (!mainSocket || !mainToken) {
+        if (scopeMode === 'peers') throw new Error('Peer retrieval requires a LoopX Goal conversation.');
         throw new Error('Run "loopx-context session --scope workers" inside a LoopX Goal main conversation (LOOPX_WORKBENCH_MAIN_SOCKET and LOOPX_WORKBENCH_MAIN_TOKEN are required; no chat collaboration toggle is needed).');
       }
       const { op: _ignored, ...rpcParams } = input;
+      if (scopeMode === 'peers') rpcParams.scope = 'peers';
       const payload = JSON.stringify({ method: 'steward_session_retrieve', params: rpcParams });
       await new Promise((resolvePromise, rejectPromise) => {
         const req = request({

@@ -249,9 +249,13 @@ export class ContextReferences {
    * Strictly honors each segment's `upperSeq` ceiling (`maxSeq`) so recipients never see
    * events appended to an ancestor after the handoff boundary.
    */
-  retrieveSession(owner: string, input: Record<string, unknown>): WorkerSessionRetrievalResponse {
+  retrieveSession(owner: string, input: Record<string, unknown>, peerGoal?: string): WorkerSessionRetrievalResponse {
     const parsed = parseSessionRetrievalInput(input);
-    const chain = this.manager.handoverChain({ id: owner });
+    const caller = peerGoal ? this.manager.loopx?.binding(owner) : null;
+    const peerAllowed = caller && caller.goalId === peerGoal && caller.goalInstanceId &&
+      !caller.goalMissing && (caller.basis === 'workbench' || caller.basis === 'core');
+    if (peerGoal && !peerAllowed) parsed.scopeRejectedReason = 'cross_scope_mismatch';
+    const chain = peerGoal ? [] : this.manager.handoverChain({ id: owner });
 
     const targetMap = new Map<string, WorkerSessionBindingTarget>();
     const mergeSegmentTarget = (
@@ -294,11 +298,21 @@ export class ContextReferences {
         continue;
       }
       for (const seg of this.segments(reference)) {
-        mergeSegmentTarget(seg, 'referenced_thread', seg.upperSeq);
+        if (peerGoal) {
+          // A Goal binding is a filter on an actual reference grant. Never
+          // inherit the peer's predecessors, fork family or private siblings.
+          if (!peerAllowed || seg.id === owner || seg.id !== reference.sourceId || seg.archived || seg.lowerSeq) continue;
+          const peer = this.manager.loopx?.binding(seg.id);
+          if (!peer || peer.goalMissing || peer.goalId !== peerGoal || peer.goalInstanceId !== caller.goalInstanceId ||
+              (peer.basis !== 'workbench' && peer.basis !== 'core')) continue;
+          mergeSegmentTarget(seg, 'peer', seg.upperSeq);
+        } else {
+          mergeSegmentTarget(seg, 'referenced_thread', seg.upperSeq);
+        }
       }
     }
 
-    for (const famId of this.manager.forkFamilyIds(owner)) {
+    for (const famId of peerGoal ? [] : this.manager.forkFamilyIds(owner)) {
       const famThread = this.store.getThread(famId);
       if (!famThread) continue;
       mergeSegmentTarget(
@@ -335,7 +349,8 @@ export class ContextReferences {
         operation: parsed.operation,
         scope: {
           schema_version: WORKER_SESSION_SCOPE_SCHEMA,
-          unit_scope_id: `handover:${owner}`,
+          unit_scope_id: peerGoal ? `goal:${peerGoal}:${owner}` : `handover:${owner}`,
+          ...(peerGoal ? { goal_id: peerGoal } : {}),
           caller_agent_id: owner,
           ...(parsed.target ? { target_agent_id: parsed.target } : {}),
           ...(parsed.requestId ? { request_id: parsed.requestId } : {}),
@@ -358,7 +373,10 @@ export class ContextReferences {
   async command(owner: string, input: Record<string, unknown>) {
     if (owner === 'operator') throw new HttpError(403, 'history requires thread-scoped credentials');
     this.manager.getThread(owner);
-    if (input.op === 'session') return this.retrieveSession(owner, input);
+    if (input.op === 'session') {
+      if (input.scope !== undefined && input.scope !== 'handover') throw new HttpError(403, 'invalid_session_scope');
+      return this.retrieveSession(owner, input);
+    }
     const chain = this.manager.handoverChain({ id: owner });
     if (input.op === 'handover') return { threadId: owner, scope: 'self-and-ancestors',
       segments: await Promise.all(chain.map(async segment => ({ ...segment, ...await this.manager.handoverLocation(segment.id),

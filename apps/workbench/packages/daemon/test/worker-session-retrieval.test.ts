@@ -881,7 +881,7 @@ test('warm limit=1 CLI queries read 0 historical raw events and input event budg
     for (let i = 1; i <= 240; i++) {
       const padded = String(i).padStart(3, '0');
       appendTurnEvents(h.store, 'worker-alpha', `turn-${padded}`, {
-        ask: `Routine step ${padded}`,
+        ask: i === 3 ? 'QZ' : `Routine step ${padded}`,
         tools: [
           {
             name: 'run_command',
@@ -933,6 +933,12 @@ test('warm limit=1 CLI queries read 0 historical raw events and input event budg
       assert.ok(listEventsCalls[0]!.afterSeq >= 720, `expected pushed-down watermark >= 720, got ${listEventsCalls[0]!.afterSeq}`);
       assert.equal(listEventsCalls[0]!.returned, 0, 'warm query must materialize 0 raw events from Store');
 
+      listEventsCalls.length = 0;
+      const short = await h.runMainCli('goal-warm-main', [
+        'session', 'search', 'alpha', '--query', 'qz', '--limit', '1', '--execute',
+      ]);
+      assert.equal(short.context.hits?.[0]?.turn_id, 'turn-003');
+      assert.equal(listEventsCalls[0]!.returned, 0);
       listEventsCalls.length = 0;
       const warmCliTimeline = await h.runMainCli('goal-warm-main', ['session', 'timeline', 'alpha', '--limit', '1', '--execute']);
       assert.equal(warmCliTimeline.context.timeline?.length, 1);
@@ -1970,12 +1976,21 @@ test('pinned dispatch reads stay on the admitted turn across a second dispatch',
     };
     const cli = (op: string, ...args: string[]) =>
       h.runMainCli('main-pin', ['session', op, worker, ...args, '--execute']);
+    for (let i = 0; i < 550; i++) {
+      appendTurnEvents(h.store, worker, 'older-' + i, { ask: 'unrelated history', answer: 'older' });
+    }
     const first = await dispatch('earlierProbeEvidence');
     const old = (await cli('locate')).context.bindings![0]!;
     assert.ok(old.binding_ref);
     assert.equal(old.turn_id, first.turnId);
     assert.equal(old.request_id, first.task.id);
     const pin = ['--binding-ref', old.binding_ref];
+    const cold = await cli('search', ...pin, '--query', 'earlierProbeEvidence');
+    assert.equal(cold.context.hits?.[0]?.turn_id, first.turnId);
+    assert.equal(cold.receipt.coverage_state, 'complete');
+    const watermark = h.store.db.prepare('SELECT scan_seq FROM worker_session_retrieval_watermarks WHERE thread_id=?')
+      .get(worker) as { scan_seq: number };
+    assert.equal(watermark.scan_seq, 600);
     const read = (id: string, offset = 0) => cli('read-slice', ...pin, '--event-ref', id + ':turn',
       '--offset', String(offset), '--max-chars', '7');
     const page = (await read(first.turnId!)).context.slice!;
@@ -2036,6 +2051,53 @@ test('pinned dispatch reads stay on the admitted turn across a second dispatch',
       assert.equal(stale.receipt.status, 'scope_rejected');
       assert.equal(stale.receipt.provider_call_count, 0);
     }
+  } finally {
+    await h.close();
+  }
+});
+
+test('peer reads require a directional grant and current Goal instance on both ends', async () => {
+  const h = await makeControllerHarness();
+  try {
+    for (const id of ['left', 'right', 'other', 'private']) {
+      h.bindGoalMain(id, id === 'other' ? 'another' : 'shared', id);
+      h.loopx.bindings.update(id, { goalInstanceId: 'instance-one' });
+      appendTurnEvents(h.store, id, id + '-first', { ask: 'Initial', answer: id + 'Evidence' });
+    }
+    const grant = (owner: string, sourceId: string) => {
+      const ref = h.manager.references.create({ kind: 'thread', sourceId });
+      h.manager.references.grant(owner, [ref]);
+    };
+    const peer = (from: string, op: string, ...args: string[]) =>
+      h.runMainCli(from, ['session', op, '--scope', 'peers', ...args, '--execute']);
+    grant('left', 'right');
+    grant('left', 'other');
+    assert.equal((await peer('left', 'locate')).receipt.provider_call_count, 0);
+    h.store.saveHubSetting(WORKER_SESSION_RETRIEVAL_SETTING_KEY, { enabled: true });
+    appendTurnEvents(h.store, 'right', 'later', { ask: 'Late', answer: 'afterSnapshot' });
+    const located = await peer('left', 'locate');
+    assert.deepEqual(located.context.bindings?.map(b => b.target_agent_id), ['right']);
+    assert.equal(located.context.scope.goal_id, 'shared');
+    const ref = located.context.bindings![0]!.session_ref;
+    for (const id of ['private', 'other', 'left']) {
+      const denied = await peer('left', 'timeline', '--session-ref', opaqueSessionRef(id));
+      assert.equal(denied.receipt.status, 'scope_rejected');
+      assert.equal(denied.receipt.provider_call_count, 0);
+    }
+    const found = await peer('left', 'search', '--session-ref', ref, '--query', 'rightEvidence');
+    const read = await peer('left', 'read-slice', '--session-ref', ref, '--event-ref', found.context.hits![0]!.event_ref);
+    assert.match(JSON.stringify(read.context.slice), /rightEvidence/);
+    assert.equal((await peer('left', 'search', '--query', 'afterSnapshot')).receipt.result_count, 0);
+    assert.equal((await peer('left', 'read-slice', '--session-ref', ref, '--event-ref', 'later:turn')).context.slice, undefined);
+    assert.equal((await peer('right', 'timeline', '--session-ref', opaqueSessionRef('left'))).receipt.provider_call_count, 0);
+    grant('right', 'left');
+    assert.equal((await peer('right', 'timeline')).context.timeline?.[0]?.turn_id, 'left-first');
+    h.loopx.bindings.update('right', { goalInstanceId: 'instance-two' });
+    assert.equal((await peer('left', 'timeline', '--session-ref', ref)).receipt.provider_call_count, 0);
+    h.loopx.bindings.update('right', { goalInstanceId: 'instance-one', basis: 'content' });
+    assert.equal((await peer('left', 'timeline', '--session-ref', ref)).receipt.provider_call_count, 0);
+    h.loopx.bindings.update('left', { goalInstanceId: null });
+    assert.equal((await peer('left', 'locate')).receipt.status, 'scope_rejected');
   } finally {
     await h.close();
   }

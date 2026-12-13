@@ -1633,6 +1633,11 @@ export class WorkbenchSessionRetrievalProvider implements SessionRetrievalProvid
              max_exit_code=excluded.max_exit_code, observations=excluded.observations, has_error=excluded.has_error,
              last_event_ref=excluded.last_event_ref, redaction_categories=excluded.redaction_categories`,
         );
+        // The gram index is keyed by gram first. A delete by thread/turn scans
+        // every posting, so only do it when replacing an existing indexed turn.
+        const indexedTurn = this.store.db.prepare(
+          'SELECT 1 FROM worker_session_retrieval_turns WHERE thread_id = ? AND turn_id = ?',
+        );
         const deleteGrams = this.store.db.prepare(
           'DELETE FROM worker_session_retrieval_grams WHERE thread_id = ? AND turn_id = ?',
         );
@@ -1640,6 +1645,7 @@ export class WorkbenchSessionRetrievalProvider implements SessionRetrievalProvid
           'INSERT OR IGNORE INTO worker_session_retrieval_grams (gram, thread_id, turn_id) VALUES (?, ?, ?)',
         );
         for (const rec of completedRecords) {
+          if (indexedTurn.get(rec.threadId, rec.turnId)) deleteGrams.run(rec.threadId, rec.turnId);
           insertTurn.run(
             rec.threadId,
             rec.turnId,
@@ -1658,7 +1664,6 @@ export class WorkbenchSessionRetrievalProvider implements SessionRetrievalProvid
             rec.lastEventRef,
             JSON.stringify(rec.redactionCategories),
           );
-          deleteGrams.run(rec.threadId, rec.turnId);
           const corpus = [
             rec.turnInput,
             rec.assistantConclusion,
@@ -1691,6 +1696,36 @@ export class WorkbenchSessionRetrievalProvider implements SessionRetrievalProvid
     return { watermarkSeq: indexedSeq, hotTail, backlogRemaining: scanBudgetReached || replayPaused };
   }
 
+  // A dispatch already identifies one turn. Seek past an unrelated backlog
+  // without advancing its watermark. Complex replacements and page-spanning
+  // turns still use the incremental replay path.
+  private coldBoundTurn(threadId: string, turnId: string, ceiling: number): ExtractedTurnRecord | undefined {
+    this.ensureSchema();
+    if (this.store.db.prepare('SELECT 1 FROM worker_session_retrieval_turns WHERE thread_id=? AND turn_id=?')
+      .get(threadId, turnId)) return;
+    const start = this.store.db.prepare(`
+      SELECT seq, ts FROM events WHERE thread_id=? AND type='turn.started' AND turn_id=?
+      AND seq<=? AND seq>COALESCE((SELECT scan_seq FROM worker_session_retrieval_watermarks
+        WHERE thread_id=?),0)+? ORDER BY seq DESC LIMIT 1`)
+      .get(threadId, turnId, ceiling, threadId, this.maxEventsPerSync) as {seq: number; ts: string} | undefined;
+    if (!start) return;
+    const end = this.store.db.prepare(`SELECT seq FROM events WHERE thread_id=? AND seq BETWEEN ? AND ?
+      AND type IN ('turn.done','turn.error') AND turn_id=?
+      ORDER BY seq LIMIT 1`).get(threadId, start.seq, Math.min(ceiling, start.seq + this.maxEventsPerSync - 1),
+        turnId) as {seq: number} | undefined;
+    if (!end || this.store.db.prepare(`SELECT 1 FROM events WHERE thread_id=? AND seq BETWEEN ? AND ?
+      AND turn_id=? AND type='message.replace' LIMIT 1`).get(threadId, start.seq, end.seq, turnId)) return;
+    const index = this.store.db.prepare(`SELECT count(*) AS n FROM events
+      WHERE thread_id=? AND type='turn.started' AND seq<?`).get(threadId, start.seq) as {n: number};
+    const acc = createTurnAccumulator(turnId, index.n, start.seq, start.ts);
+    for (const ev of this.store.iterateEvents(threadId, start.seq - 1, end.seq - start.seq + 1)) {
+      if (ev.seq > end.seq) break;
+      if (ev.turnId !== turnId) continue;
+      foldEventIntoAccumulator(acc, ev);
+      if (acc.isClosed) return finalizeTurnAccumulator(threadId, acc, 'local_indexed_history', false);
+    }
+  }
+
   private syncTargets(targets: readonly WorkerSessionBindingTarget[]): {
     localTargets: WorkerSessionBindingTarget[];
     hotTail: ExtractedTurnRecord[];
@@ -1708,6 +1743,13 @@ export class WorkbenchSessionRetrievalProvider implements SessionRetrievalProvid
         continue;
       }
       localTargets.push(target);
+      if (targets.length === 1 && target.binding) {
+        const direct = this.coldBoundTurn(target.threadId, target.binding.turn_id, target.maxSeq ?? Number.MAX_SAFE_INTEGER);
+        if (direct) {
+          hotTail.push(direct);
+          continue;
+        }
+      }
       const sync = this.syncThread(target.threadId);
       for (const rec of sync.hotTail) {
         if ((!target.binding || target.binding.turn_id === rec.turnId) && (target.maxSeq === undefined || rec.maxSeq <= target.maxSeq)) {
@@ -1941,7 +1983,7 @@ export class WorkbenchSessionRetrievalProvider implements SessionRetrievalProvid
 
     return {
       items,
-      sourceClass: hotTail.length ? 'live_host_observation' : 'local_indexed_history',
+      sourceClass: hotTail.some(rec => rec.isHotTail) ? 'live_host_observation' : 'local_indexed_history',
       coverageState,
       truncated,
       redactions: [...redactions],
@@ -1973,7 +2015,10 @@ export class WorkbenchSessionRetrievalProvider implements SessionRetrievalProvid
       .split(/\s+/)
       .map((s) => s.trim())
       .filter(Boolean);
-    const queryGrams = extractQueryGrams(opts.query);
+    // A pinned turn has an exact primary key. Intersecting thread-wide
+    // postings cannot narrow it further. Apply the same final scorer below.
+    const pinned = localTargets.length === 1 && localTargets[0]!.binding !== undefined;
+    const queryGrams = pinned ? new Set<string>() : extractQueryGrams(opts.query);
     const facets = opts.facets;
     const candidateCap = Math.max(opts.limit * 8, this.maxCandidateTurns);
     let candidateCapHit = false;
@@ -2001,6 +2046,15 @@ export class WorkbenchSessionRetrievalProvider implements SessionRetrievalProvid
       }
       if (facets?.eventKinds?.length === 1 && facets.eventKinds[0] === 'tool_error') {
         facetClauses.push('t.has_error = 1');
+      }
+      // Without a usable gram, filter short ASCII terms before the candidate
+      // cap so an older match isn't hidden behind unrelated recent rows.
+      if (!pinned && !queryGrams.size) {
+        for (const term of terms.slice(0, 64)) {
+          if (!/^[a-z0-9]{1,2}$/i.test(term)) continue;
+          facetClauses.push("instr(lower(t.turn_input || char(10) || t.assistant_conclusion || char(10) || t.tool_intent || char(10) || t.error_signature || char(10) || t.touched_files), ?) > 0");
+          facetParams.push(term.toLowerCase());
+        }
       }
       const facetWhere = facetClauses.length ? ` AND ${facetClauses.join(' AND ')}` : '';
 
@@ -2236,7 +2290,7 @@ export class WorkbenchSessionRetrievalProvider implements SessionRetrievalProvid
 
     return {
       hits: finalHits,
-      sourceClass: hotTail.length || finalHits.some((h) => h.source_class === 'live_host_observation')
+      sourceClass: hotTail.some(rec => rec.isHotTail) || finalHits.some((h) => h.source_class === 'live_host_observation')
         ? 'live_host_observation'
         : 'local_indexed_history',
       coverageState,

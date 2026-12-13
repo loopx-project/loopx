@@ -37,6 +37,10 @@ export function goalContextBlock(
   } else {
     lines.push(`Goal 状态暂时读不到（${unavailable ?? '未知原因'}）。不要凭记忆说明进度，需要时请用户刷新。`);
   }
+  if (opts.sessionRetrievalEnabled && binding.goalInstanceId && !binding.goalMissing &&
+      (binding.basis === 'workbench' || binding.basis === 'core')) {
+    lines.push('同一 Goal 实例中，使用 `loopx-context session locate --scope peers --execute` 查看已授权的对话引用。后续 timeline、search、read-slice 均保留 --scope peers 和返回的会话或执行绑定。');
+  }
   // Linux restricted networking permits AF_UNIX socket creation but rejects connect(2)
   // with EPERM, even when the endpoint is inside the writable workspace.
   if (goalDispatchUnavailable(binding.goalAgentId, binding.permission)) {

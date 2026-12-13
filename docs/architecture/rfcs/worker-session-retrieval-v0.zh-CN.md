@@ -368,6 +368,16 @@ loopx-context session read-slice --binding-ref "$BINDING_REF" --event-ref "$EVEN
 - 每页都携带 `locate` 返回的同一个 `binding_ref`。也可以用唯一匹配的 `session_ref` 与 `session_generation` 选择尝试。同一代次有多次尝试时加 `--attempt-id`。线程读取有歧义时返回 `multiple_bindings`。发现结果截断时用目标或 `--request-id` 缩小范围。选择器冲突、Goal 生命周期变化或引用超出快照时，须在读取内容前拒绝。
 - 本地启动记录表只保存标识、摘要和模型元数据，随任务或线程级联删除。检索不追补过去的启动记录，无法核验的历史线程保持 `partial`。关闭功能保留已有本地记录。独立评测前保持自动检索关闭。
 
+#### 同 Goal 的 Peer 检索
+
+在 Workbench 将来源对话作为会话引用附到接收方的 Goal 对话。启用检索后，在接收方运行 `loopx-context session locate --scope peers --execute`，再用 `session search --scope peers --session-ref "$SESSION_REF" --query TEXT --execute` 搜索。每页都保留 Peer 作用域和已选的执行绑定。反向读取需独立授权，无需 Leader 或开启 Team 协作。
+
+两边都必须有 Workbench 或 Core 维护的有效绑定，Goal 和非空实例 ID 必须一致。Goal 套接字验证读取方。只能读取直接引用的来源，沿用已有快照上界或实时指针语义。不会自动开放同级线程、前任、分叉或其他 Worker。生命周期变化后原 Peer 查询失效。只引用一条消息不授予整段会话的读取权。
+
+#### 查询开销与覆盖范围
+
+跨轮反复检索保留增量结构化索引。首次写入轮次跳过无效的倒排记录删除。指定执行绑定时跳过字符倒排求交。遇到超出当前扫描窗口、已结束的短轮次，可以按序号直读，不推进历史索引水位。流式替换和长轮次仍按预算增量回放。无可用字符索引的短 ASCII 词先过滤紧凑记录，再限制候选数。部分覆盖时未命中不能证明历史中没有该证据。
+
 ## 11. 规范性交付计划
 
 | 里程碑 | 交付行为 | 准入条件 | 退出证据 | 回滚路径 |

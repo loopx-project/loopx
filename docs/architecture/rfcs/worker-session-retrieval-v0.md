@@ -368,6 +368,16 @@ loopx-context session read-slice --binding-ref "$BINDING_REF" --event-ref "$EVEN
 - Use the selected `binding_ref` from `locate` for every page. A unique `session_ref` plus `session_generation` can also select an attempt. Disambiguate with `--attempt-id` when a generation has multiple attempts. An ambiguous thread read returns `multiple_bindings`. Narrow a truncated discovery with a target or `--request-id`. Mismatched selectors, Goal lifetime changes and out-of-snapshot bindings must fail before reading content.
 - The admission table stores identifiers, digests and model metadata locally, with cascading deletion alongside the task or thread. Retrieval never backfills prior launches. Unverified historical threads retain `partial` coverage. Disabling retrieval leaves prior local records in place. Automatic retrieval remains off pending independent evaluation.
 
+#### Same-Goal peer lookup
+
+In Workbench, attach the source conversation as a reference to the receiving Goal conversation. With retrieval enabled, use `loopx-context session locate --scope peers --execute` there. Continue with `session search --scope peers --session-ref "$SESSION_REF" --query TEXT --execute`, keeping the peer scope and any selected binding on every page. A grant in the other direction is independent. No leader or Team collaboration toggle is required.
+
+Both conversations must have a current Workbench or Core binding to the same Goal and nonempty instance ID. The Goal socket authenticates the reader. Only directly referenced sources are eligible, with the existing snapshot ceiling or live pointer semantics. No implicit access to siblings, ancestors, forks, or unrelated workers. A changed lifetime invalidates a prior peer lookup. A quoted message alone grants no thread access.
+
+#### Query costs and coverage
+
+Keep incremental structured indexing for repeated cross-turn queries. Fresh turns skip deletion of nonexistent postings. For an exact dispatch binding, bypass the gram intersection. A short completed turn beyond the current scan window can be read directly by sequence without advancing the historical watermark. Stream replacements and long turns retain bounded incremental replay. Short ASCII terms without usable grams filter compact rows before the candidate cap. A partial miss does not prove absence.
+
 ## 11. Normative delivery plan
 
 | Milestone | Shipped behavior | Entry gate | Exit evidence | Rollback |

@@ -535,7 +535,7 @@ export class StewardLedgerService {
     }
   }
 
-  private readonly mainTokens = new Map<string, { token: string; threadId: string; goalId: string }>();
+  private readonly mainTokens = new Map<string, { token: string; threadId: string; goalId: string; instance: string | null }>();
 
   /** Read the current LoopX Goal binding for a thread, if any. */
   loopxBinding(threadId: string): LoopxBinding | null {
@@ -568,9 +568,10 @@ export class StewardLedgerService {
     const binding = this.deps.loopx?.binding(threadId);
     if (!binding?.goalId) return undefined;
     let entry = this.mainTokens.get(threadId);
-    if (!entry || entry.goalId !== binding.goalId) {
+    if (!entry || entry.goalId !== binding.goalId || (entry.instance !== binding.goalInstanceId && this.isSessionRetrievalEnabled())) {
       entry = {
         token: randomBytes(32).toString('hex'),
+        instance: binding.goalInstanceId,
         threadId,
         goalId: binding.goalId,
       };
@@ -629,6 +630,14 @@ export class StewardLedgerService {
     caller: { role: 'supervisor' } | { role: 'main_conversation'; threadId: string; goalId: string },
     rawParams: Record<string, unknown>,
   ): WorkerSessionRetrievalResponse {
+    if (rawParams.scope === 'peers') {
+      if (caller.role !== 'main_conversation' ||
+          this.mainTokens.get(caller.threadId)?.instance !== this.loopxBinding(caller.threadId)?.goalInstanceId) {
+        throw new HttpError(403, 'unauthorized_caller_role');
+      }
+      return this.deps.manager.references.retrieveSession(caller.threadId, rawParams, caller.goalId);
+    }
+    if (rawParams.scope !== undefined && rawParams.scope !== 'workers') throw new HttpError(400, 'invalid_session_scope');
     const parsed = parseSessionRetrievalInput(rawParams);
     const goalId =
       caller.role === 'main_conversation'
