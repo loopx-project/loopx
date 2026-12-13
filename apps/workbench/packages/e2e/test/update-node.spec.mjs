@@ -3,7 +3,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -412,7 +412,10 @@ test('a partial idle check on a live replacement never restarts it during rollba
   assert.equal(readFileSync(join(state, 'observed'), 'utf8'), 'running\nrefused\n');
   assert.equal(existsSync(join(state, 'restart.log')), false);
   assert.doesNotMatch(readFileSync(join(state, 'systemctl.log'), 'utf8'), /--user (re)?start /);
-  assert.equal(readFileSync(join(state, 'running-cwd'), 'utf8').trim(), join(home, '.local/share/loopx-workbench-' + next));
+  assert.equal(
+    realpathSync(readFileSync(join(state, 'running-cwd'), 'utf8').trim()),
+    realpathSync(join(home, '.local/share/loopx-workbench-' + next)),
+  );
 });
 
 test('branch selection preserves local-ahead releases and refuses divergent upstream without merging', t => {
