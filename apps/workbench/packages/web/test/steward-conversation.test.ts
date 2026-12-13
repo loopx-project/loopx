@@ -721,19 +721,28 @@ test('narrow steward composer auto-collapses to single-line pill, expands on foc
   }
 });
 
-test('retry a lost POST receipt with the same identity only for the restored draft and session', async t => {
+for (const { label, goal, pending } of [
+  { label: 'in the portfolio', goal: false, pending: false },
+  { label: 'after losing a Goal receipt and then the directory', goal: true, pending: false },
+  { label: 'after the Goal directory disappears during POST', goal: true, pending: true },
+]) test(`retry a lost POST receipt only for the restored draft and session ${label}`, async t => {
   const location = Object.getOwnPropertyDescriptor(globalThis, 'location');
   Object.defineProperty(globalThis, 'location', { configurable: true, value: { origin: 'http://localhost' } });
   Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
   const submissions: { client_turn_id: string; message: string }[] = [];
   let renderer: ReactTestRenderer | undefined;
   let loseReceipt = true;
+  const goalScope = { goalId: 'preview', registeredAgents: ['review'] };
+  const session = { session_id: 'original', goal_id: goalScope.goalId, channel_id: 'goal.preview' };
   t.mock.method(globalThis, 'fetch', async (input: RequestInfo | URL, init: RequestInit) => {
     const url = new URL(String(input), 'http://localhost').pathname;
-    if (url.endsWith('/sessions')) return json({ session_id: 'original' });
-    if (url.endsWith('/sessions/original')) return json({ messages: [] });
+    if (url.endsWith('/sessions')) return json(goal ? { ...session, session, context_kind: 'goal' } : { session_id: 'original' });
+    if (url.endsWith('/sessions/original')) return json({ session: goal ? session : undefined, messages: [] });
     if (url.endsWith('/turns')) {
       submissions.push(JSON.parse(String(init.body)));
+      if (pending && submissions.length === 1) {
+        return new Promise<Response>((_, reject) => init.signal!.addEventListener('abort', () => reject(init.signal!.reason)));
+      }
       if (submissions.length === 2) return new Response(null, { status: 429 });
       if (loseReceipt) throw new TypeError('response lost after acceptance');
       return json({ turn_id: 'accepted', events_url: '/api/chat/sessions/original/turns/accepted/events' });
@@ -747,8 +756,11 @@ test('retry a lost POST receipt with the same identity only for the restored dra
     });
     await act(async () => { renderer!.root.findByType('form').props.onSubmit({ preventDefault() {} }); await tick(); });
   };
-  const open = async (token: string) => {
-    const element = createElement(StewardPage, { token, failure: null });
+  const open = async (token: string, offline = false) => {
+    const element = createElement(StewardPage, {
+      token, failure: null, goalScope: goal && !offline ? goalScope : undefined,
+      unavailable: offline ? createElement('p', null, 'Offline') : null,
+    });
     await act(async () => {
       if (renderer) renderer.update(element);
       else renderer = create(element, { createNodeMock: () => ({ scrollIntoView() {} }) });
@@ -758,6 +770,12 @@ test('retry a lost POST receipt with the same identity only for the restored dra
   try {
     await open('scope-one');
     await submit('Check the draft');
+    if (goal) {
+      await open('scope-one', true);
+      assert.equal(renderer!.root.findAllByType('form').length, 0);
+      await open('scope-one');
+    }
+    assert.equal(submissions.length, 1);
     assert.equal(renderer!.root.findByType('textarea').props.value, 'Check the draft');
     loseReceipt = false;
     await submit();
@@ -771,7 +789,9 @@ test('retry a lost POST receipt with the same identity only for the restored dra
     assert.notEqual(submissions[3]!.client_turn_id, submissions[2]!.client_turn_id);
     await submit('Check the revision');
     assert.notEqual(submissions[4]!.client_turn_id, submissions[3]!.client_turn_id);
+    if (goal) await open('scope-one', true);
     await open('scope-two');
+    assert.equal(renderer!.root.findByType('textarea').props.value, '');
     await submit('Check the revision');
     assert.notEqual(submissions[5]!.client_turn_id, submissions[4]!.client_turn_id);
   } finally {

@@ -168,6 +168,23 @@ function StewardMessageActions({
   );
 }
 
+/** Keep unsent text, references and retry identity together when a directory read hides the sender. */
+export function useStewardDraft(token: string | undefined, initialDraft = '') {
+  const [draft, setDraft] = useState(initialDraft);
+  const [notes, setNotes] = useState<DraftNote[]>([]);
+  const noteSeqRef = useRef(0);
+  const unconfirmedPost = useRef<{ sessionId: string; message: string; clientTurnId: string } | null>(null);
+  const owner = useRef(token);
+  useLayoutEffect(() => {
+    if (owner.current === token) return;
+    owner.current = token;
+    unconfirmedPost.current = null;
+    setDraft('');
+    setNotes([]);
+  }, [token]);
+  return { draft, setDraft, notes, setNotes, noteSeqRef, unconfirmedPost };
+}
+
 /**
  * The steward conversation: the Python manager's own session, spoken to through the proxy. The page
  * is the chat, drawn with the thread's own parts — the person's words as user rows, the steward's
@@ -176,8 +193,7 @@ function StewardMessageActions({
  */
 export function StewardConversation({
   goalScope,
-  draft,
-  setDraft,
+  editor: { draft, setDraft, notes, setNotes, noteSeqRef, unconfirmedPost },
   token,
   failure,
   deferSessionOpen = false,
@@ -199,8 +215,7 @@ export function StewardConversation({
 }: {
   token: string | undefined;
   failure: LoopxStatusFailure | null;
-  draft: string;
-  setDraft: (value: string) => void;
+  editor: ReturnType<typeof useStewardDraft>;
   goalScope?: { goalId: string; registeredAgents?: readonly string[] };
   deferSessionOpen?: boolean;
   api?: Api;
@@ -233,10 +248,8 @@ export function StewardConversation({
   const [capabilities, setCapabilities] = useState<ManagerCapabilities | null>(null);
   const [switchingAgent, setSwitchingAgent] = useState<string | null>(null);
   const [turn, setTurn] = useState<ManagerTurn | null>(null);
-  const [notes, setNotes] = useState<DraftNote[]>([]);
   const notesRef = useRef<DraftNote[]>([]);
   notesRef.current = notes;
-  const noteSeqRef = useRef(0);
   const consumedNoteRef = useRef<number | null>(null);
   const onNotesChangeRef = useRef(onNotesChange);
   onNotesChangeRef.current = onNotesChange;
@@ -388,7 +401,6 @@ export function StewardConversation({
   const turnRef = useRef<ManagerTurn | null>(null);
   const attemptRef = useRef(0);
   const cursorRef = useRef<string>('');
-  const unconfirmedPost = useRef<{ sessionId: string; message: string; clientTurnId: string } | null>(null);
   const sendAbort = useRef<AbortController | null>(null);
   const streamAbort = useRef<AbortController | null>(null);
   const foregroundSyncAbort = useRef<AbortController | null>(null);
@@ -508,7 +520,6 @@ export function StewardConversation({
     // a later status refresh does not open another session over the one already open.
     if (sessionOwner.current !== token) {
       sessionOwner.current = token;
-      unconfirmedPost.current = null;
       attemptRef.current++;
       sendAbort.current?.abort();
       streamAbort.current?.abort();
@@ -527,7 +538,7 @@ export function StewardConversation({
       setLoadOlderError(null);
       selectedAgentRef.current = undefined;
       autoRecoveredRef.current = false;
-      setDraft(''); updateNotes([]); setSelectionSheetText(null); setContextMenu(null); setError(null); setCapabilities(null);
+      updateNotes([]); setSelectionSheetText(null); setContextMenu(null); setError(null); setCapabilities(null);
       setMessages(deferSessionOpen ? [] : null);
       showTurn(null);
     }
@@ -946,13 +957,11 @@ export function StewardConversation({
     const localId = `local-${startedAtMs}-${attempt}`;
     const previous = unconfirmedPost.current;
     const retry = previous?.sessionId === id && previous.message === body ? previous : null;
-    // Rejecting a retry does not resolve the original POST whose receipt was lost.
-    unconfirmedPost.current = retry;
     const clientTurnId = retry?.clientTurnId ?? (crypto.randomUUID?.() ?? `${startedAtMs}-${attempt}`);
+    // The directory can disappear before fetch settles. Only an acknowledgement consumes the draft.
+    unconfirmedPost.current = { sessionId: id, message: body, clientTurnId };
     const startedAt = new Date(startedAtMs).toISOString();
     showTurn({ turnId: clientTurnId, eventsPath: '', state: 'sending', startedAt, steps: [], answer: '', error: null });
-    setDraft('');
-    updateNotes([]);
     if (isTouch) {
       textareaRef.current?.blur?.();
       setFocused(false);
@@ -964,10 +973,16 @@ export function StewardConversation({
       const { turnId, eventsPath } = await sendManagerTurn(token, id, body, clientTurnId, postController.signal);
       if (!ownsAttempt()) return;
       unconfirmedPost.current = null;
+      setDraft('');
+      updateNotes([]);
       showTurn({ turnId, eventsPath, state: 'streaming', startedAt, steps: [], answer: '', error: null });
       await runStream(id, turnId, eventsPath, attempt);
     } catch (cause) {
       if (postController.signal.aborted || !ownsAttempt()) return;
+      // A definite rejection applies to this attempt, never to an earlier ambiguous POST.
+      if (cause instanceof ManagerError && cause.status < 500 && cause.status !== 408) {
+        unconfirmedPost.current = retry;
+      }
       if (cause instanceof ManagerError && cause.status === 409 && typeof cause.body.active_turn_id === 'string') {
         // A turn is already running (this page or the dashboard opened it); show it instead of failing.
         // This message was not sent: it goes back to the draft for after that turn.
@@ -979,11 +994,6 @@ export function StewardConversation({
         showTurn({ turnId, eventsPath, state: 'streaming', startedAt: new Date(Date.now()).toISOString(), steps: [], answer: '', error: null });
         await runStream(id, turnId, eventsPath, attempt);
         return;
-      }
-      // A transport or gateway failure can hide a committed Core Turn. Resubmitting
-      // the restored draft must recover that receipt with its original request ID.
-      if (!(cause instanceof ManagerError) || cause.status >= 500 || cause.status === 408) {
-        unconfirmedPost.current = { sessionId: id, message: body, clientTurnId };
       }
       showTurn(null);
       const message = managerErrorText(cause);
