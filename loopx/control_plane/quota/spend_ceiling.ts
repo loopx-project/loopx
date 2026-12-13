@@ -35,6 +35,7 @@ export type SpendReason =
   | "spend_launch_bound_unit_mismatch"
   | "spend_launch_bound_unavailable"
   | "spend_launch_bound_replay_mismatch"
+  | "spend_launch_already_issued"
   | "spend_reservation_terminal"
   | "unconfigured";
 
@@ -74,6 +75,11 @@ type Reservation = {
   /** The executable binding the first admission reserved this request
    * against. A replay must repeat it, not restate a larger launch budget. */
   launch_binding: SpendLaunchBound | null;
+  /** Whether this hold's one launch permit has been handed out. Only a
+   * `pending` hold may dispatch; once issued, another process cannot reuse
+   * the same reservation for a second Host start even if the readback was
+   * lost. Unknown historical records decode as `issued` (fail closed). */
+  launch_dispatch: "pending" | "issued";
 };
 type Store = {
   schema_version: typeof SPEND_CEILING_SCHEMA;
@@ -148,6 +154,7 @@ const SPEND_REASONS = [
   "spend_launch_bound_unit_mismatch",
   "spend_launch_bound_unavailable",
   "spend_launch_bound_replay_mismatch",
+  "spend_launch_already_issued",
   "spend_reservation_terminal",
   "unconfigured",
 ] as const;
@@ -404,6 +411,11 @@ function decode(value: unknown, goal: string): Store {
       // below; a current record also proves the readback it was admitted with.
       launch_binding: r.launch_binding == null
         ? null : launchBound(r.launch_binding),
+      // A reservation written before dispatch tracking may already have sent
+      // its one launch, so history decodes as consumed.
+      launch_dispatch: r.launch_dispatch === undefined ? "issued"
+        : requireStringLiteral(r.launch_dispatch, ["pending", "issued"] as const,
+          "launch_dispatch"),
     };
   });
   return {schema_version: SPEND_CEILING_SCHEMA, goal_id: goal, revision, rules, reservations,
@@ -573,6 +585,7 @@ const REASON_PRECEDENCE: SpendReason[] = [
   "spend_launch_bound_unit_mismatch",
   "spend_launch_bound_unavailable",
   "spend_launch_bound_replay_mismatch",
+  "spend_launch_already_issued",
   "spend_reservation_terminal",
   "spend_ceiling_exceeded",
 ];
@@ -694,6 +707,7 @@ function reservationView(r: Reservation): JsonObject {
     state: r.state, bounded: r.bounded, actual: r.actual,
     run_id: r.run_id, usage_visible: r.usage_visible,
     terminal_evidence: r.terminal_evidence, created_at: r.created_at,
+    launch_dispatch: r.launch_dispatch,
   };
 }
 
@@ -789,7 +803,8 @@ function projection(store: Store, s: {goal_id: string; agent_id: string | null})
 /** Read, configure (exact-revision CAS), preview, admit or settle. */
 export async function manageSpendCeiling(p: JsonObject): Promise<JsonObject> {
   const operation = requireStringLiteral(p.operation,
-    ["read", "configure", "preview", "admit", "settle", "release"] as const, "operation");
+    ["read", "configure", "preview", "admit", "settle", "release",
+      "begin_launch"] as const, "operation");
   const goal = text(p.goal_id, "goal_id");
   const root = requireNonEmptyString(p.runtime_root, "runtime_root");
   const s = scope(p, goal);
@@ -810,16 +825,17 @@ export async function manageSpendCeiling(p: JsonObject): Promise<JsonObject> {
         // must not hand the Host a larger launch than the reservation covers.
         if (replayLaunchMismatch(replay, launchBound(p.launch_bound))) {
           return {...projection(store, s), decision: replayMismatchDecision(replay),
-            replay: true};
+            replay: true, reservation: reservationView(replay)};
         }
         // A replay is idempotent only while the hold is still reserved. A
         // settled, released or breached receipt is history: read it back, but
         // never send another launch under a hold that no longer exists.
         if (replay.state !== "reserved") {
           return {...projection(store, s), decision: replayTerminalDecision(replay),
-            replay: true};
+            replay: true, reservation: reservationView(replay)};
         }
-        return {...projection(store, s), decision: replayDecision(replay), replay: true};
+        return {...projection(store, s), decision: replayDecision(replay),
+          replay: true, reservation: reservationView(replay)};
       }
     }
     const current = applicableSpendRule(store.rules, s.agent_id);
@@ -860,10 +876,35 @@ export async function manageSpendCeiling(p: JsonObject): Promise<JsonObject> {
         run_id: null, usage_visible: false,
         decision,
         launch_binding: bounded && bound ? {...bound, advisory: false} : null,
+        launch_dispatch: "pending",
       };
       store.reservations = [...store.reservations, reservation];
       await atomicWriteJson(path, store);
       return {...projection(store, s), decision, reservation: reservationView(reservation)};
+    }
+    if (operation === "begin_launch") {
+      const heldId = text(p.request_id, "request_id");
+      const reservation = store.reservations.find(r => r.request_id === heldId);
+      if (!reservation) fail("reservation not found for request_id");
+      if (reservation.goal_id !== goal || reservation.agent_id !== s.agent_id) {
+        conflict("request_id belongs to a different scope");
+      }
+      if (reservation.state !== "reserved") {
+        return {...projection(store, s), launch_allowed: false,
+          reason_code: "spend_reservation_terminal",
+          reservation: reservationView(reservation)};
+      }
+      if (reservation.launch_dispatch !== "pending") {
+        // The hold may already have sent a launch whose readback never
+        // arrived. Refusing here keeps the one-launch-per-hold invariant.
+        return {...projection(store, s), launch_allowed: false,
+          reason_code: "spend_launch_already_issued",
+          reservation: reservationView(reservation)};
+      }
+      reservation.launch_dispatch = "issued";
+      await atomicWriteJson(path, store);
+      return {...projection(store, s), launch_allowed: true,
+        reservation: reservationView(reservation)};
     }
     if (operation === "settle" || operation === "release") {
       const requestId = text(p.request_id, "request_id");

@@ -217,7 +217,11 @@ the interval-policy reduction rule.
    different binding is denied before the Host starts, and the original
    reservation stays as it was. Only a replay whose reservation is still
    reserved may launch again; a settled, released or breached reservation is
-   returned as history and refuses another launch.
+   returned as history and refuses another launch. One reservation authorizes
+   one Host launch: the quota owner hands out that permit atomically before the
+   launch, and a replay whose permit was already issued is refused with
+   `spend_launch_already_issued` while the hold stays reserved until settlement
+   or release evidence.
 
 Window rollover ages out settled spend only. A reservation attached to an
 in-flight or unknown launch continues to consume headroom across windows until

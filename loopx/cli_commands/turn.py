@@ -966,6 +966,49 @@ def _handle_turn_command_scoped(
                     # A denied or unavailable admission sends nothing, so the
                     # payload only carries a bound the Host will actually get.
                     payload["spend_launch_bound"] = dict(launch_bound)
+                if spend_admission.get("reservation") is not None:
+                    # A hold covers exactly one potentially chargeable launch.
+                    # The quota owner hands out that permit atomically, so a
+                    # retry after a lost Host readback reuses the history but
+                    # cannot start a second process against the same hold.
+                    from .spend_ceiling_turn import begin_turn_spend_launch
+
+                    try:
+                        launch_permit = begin_turn_spend_launch(
+                            runtime_root=runtime_root,
+                            goal_id=args.goal_id,
+                            agent_id=args.agent_id,
+                            turn_instance_id=spend_turn_instance_id,
+                        )
+                    except (OSError, ValueError, RuntimeError) as exc:
+                        launch_permit = {
+                            "allowed": False,
+                            "reason_code": "spend_launch_already_issued",
+                            "error": str(exc),
+                        }
+                    if launch_permit.get("allowed") is not True:
+                        spend_error = {
+                            "decision": "deny",
+                            "reason_code": launch_permit.get("reason_code")
+                            or "spend_launch_already_issued",
+                            "reservation": launch_permit.get("reservation"),
+                        }
+                        if launch_permit.get("error"):
+                            spend_error["error"] = launch_permit["error"]
+                        payload.update(
+                            mode="run_once", status="spend_ceiling_denied",
+                            execute=bool(args.execute), executed=False,
+                            spend_ceiling=spend_error,
+                        )
+                        from ..capabilities.turn_start import attach_turn_start_effects
+
+                        attach_turn_start_effects(payload, turn_start_hook_dispatch)
+                        project_preparation_effects(payload)
+                        print_payload(
+                            payload, output_format(args),
+                            _render_loopx_turn_execution_markdown,
+                        )
+                        return 1
 
             from .turn_run_once import execute_turn_run_once
 
