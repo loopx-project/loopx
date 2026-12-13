@@ -417,38 +417,6 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
         done = self.turn_done_events.get((session["session_id"], turn["turn_id"]))
         return done is not None and not done.is_set()
 
-    def _sync_direct_managed_turn_openviking(
-        self,
-        *,
-        session: Mapping[str, Any],
-        turn: Mapping[str, Any],
-        response: Mapping[str, Any],
-    ) -> None:
-        """Fail-open OpenViking sync for direct/web turns on registered managed employee sessions."""
-        managed_agent_id = str(session.get("managed_agent_id") or "").strip()
-        goal_id = str(session.get("goal_id") or "").strip()
-        if not managed_agent_id or not goal_id or turn.get("origin") == "lark":
-            return
-        turn_id = str(turn.get("turn_id") or "").strip()
-        session_id = str(session.get("session_id") or "").strip()
-        if not turn_id or not session_id:
-            return
-        try:
-            from .extensions.openviking_managed_turn.runtime import sync_managed_turn_memory
-
-            sync_managed_turn_memory(
-                runtime_root=self.coordination_runtime_root,
-                goal_id=goal_id,
-                agent_id=managed_agent_id,
-                epoch=f"direct:{session_id}",
-                turn_key=f"direct:{turn_id}",
-                inbound_summary=str(turn.get("message") or ""),
-                outbound_summary=str(response.get("message") or ""),
-                compacted=True,
-            )
-        except Exception:  # noqa: BLE001 - OpenViking memory writeback must fail open.
-            return
-
     def submit_turn(
         self,
         *,
@@ -1255,7 +1223,12 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
                 except Exception:  # noqa: BLE001 - Lark delivery must fail open without breaking Turn completion.
                     pass
             if not native_loopx:
-                self._sync_direct_managed_turn_openviking(
+                from .extensions.openviking_managed_turn.turn_hooks import (
+                    sync_direct_managed_turn_openviking,
+                )
+
+                sync_direct_managed_turn_openviking(
+                    runtime_root=self.coordination_runtime_root,
                     session=current_session,
                     turn=completed_turn,
                     response=response,

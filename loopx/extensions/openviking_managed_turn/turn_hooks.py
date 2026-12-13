@@ -193,3 +193,34 @@ def openviking_settlement_registration(
         OPENVIKING_TURN_MEMORY_CAPABILITY_ID,
         settle_callback,
     )
+
+
+def sync_direct_managed_turn_openviking(
+    *,
+    runtime_root: Path | None,
+    session: Mapping[str, object],
+    turn: Mapping[str, object],
+    response: Mapping[str, object],
+) -> None:
+    """Fail-open OpenViking sync for direct/web turns on registered managed employee sessions."""
+    managed_agent_id = str(session.get("managed_agent_id") or "").strip()
+    goal_id = str(session.get("goal_id") or "").strip()
+    if not managed_agent_id or not goal_id or turn.get("origin") == "lark":
+        return
+    turn_id = str(turn.get("turn_id") or "").strip()
+    session_id = str(session.get("session_id") or "").strip()
+    if not turn_id or not session_id:
+        return
+    try:
+        sync_managed_turn_memory(
+            runtime_root=runtime_root,
+            goal_id=goal_id,
+            agent_id=managed_agent_id,
+            epoch=f"direct:{session_id}",
+            turn_key=f"direct:{turn_id}",
+            inbound_summary=str(turn.get("message") or ""),
+            outbound_summary=str(response.get("message") or ""),
+            compacted=True,
+        )
+    except Exception:  # noqa: BLE001 - OpenViking memory writeback must fail open.
+        return
