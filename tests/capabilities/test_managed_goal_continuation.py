@@ -1071,12 +1071,13 @@ def test_final_automatic_progress_is_distinct_from_an_empty_queue(monkeypatch):
             rows.append({**task, "todo_id": "todo_2"})
         # The neutral choice can settle a different Todo from the one suggested by quota.
         selected = rows[-1]["todo_id"]
-        success = _qualified_progress_execution(todo_id=selected)
+        config = {"todo_id": selected}
 
         def previous(session, client):
             assert session == actor["session_id"]
             if choice and not client.startswith("managed.advancement.choice."):
                 return None
+            success = _qualified_progress_execution(turn_key=client, effect_id="settled." + client, **config)
             return {"status": "completed", "response": {"native_loopx": success}}
 
         service.store.turn_for_client.side_effect = previous
@@ -1088,7 +1089,7 @@ def test_final_automatic_progress_is_distinct_from_an_empty_queue(monkeypatch):
         assert running["state"] == "running" and "max_turns" not in running
         for invalid in ({"agent_id": "foreign"}, {"goal_id": "foreign"}, {"todo_id": "other"},
                         {"include_settlement": False}, {"scheduler_completed": False}):
-            success = _qualified_progress_execution(**{"todo_id": selected, **invalid})
+            config = {"todo_id": selected, **invalid}
             assert continuation.advance_idle_session(service, actor) is None
             assert continuation.continuation_status(service.controller, actor)["state"] != "turn_limit"
     service.submit.assert_not_called()
@@ -1129,6 +1130,69 @@ def test_limit_requires_the_whole_progress_history_without_another_quota_read(mi
             todo_id=middle, **change,
         )
         assert check() == []
+
+
+@pytest.mark.parametrize("middle", ["todo_1", "todo_2"])
+def test_distinct_receipts_across_choices_before_quota_or_budget(middle, monkeypatch):
+    from loopx.control_plane.turn_driver import loop_controller as controller
+
+    ids = ["todo_1", middle, "todo_1"]
+    actor = {"schema_version": "loopx_managed_session_actor_v0",
+             "session_id": "s1", "agent_id": "worker", "goal_id": "g1"}
+    base = "advancement.case"
+    clients = ["managed." + base, "managed." + base + ".progress.1", "managed." + base + ".progress.2"]
+    runs = [_qualified_progress_execution(todo_id=tid, turn_key=f"turn-{index}", effect_id=f"settled-{index}")
+            for index, tid in enumerate(ids)]
+    store = Mock()
+    store.turn_for_client.side_effect = lambda _, client: (
+        {"status": "completed", "response": {"native_loopx": runs[clients.index(client)]}}
+        if client in clients else None
+    )
+    requests = []
+    transport = controller.effect_runtime_projection_result
+
+    def observe(method, params):
+        if method == "turn.controller":
+            requests.append(params["operation"])
+        return transport(method, params)
+
+    monkeypatch.setattr(controller, "effect_runtime_projection_result", observe)
+
+    def check(limit):
+        observed = []
+        requests.clear()
+        op = continuation._next_advancement(
+            store, actor, base=base, todo_ids=set(ids), max_turns=limit,
+            decision_for=lambda tid, _: observed.append(tid), on_limit=observed.append, on_wait=observed.append,
+        )
+        assert requests == ["progress_history"]
+        return op, observed
+
+    assert check(3) == (None, [3])
+    assert check(4) == (base + ".progress.3", list(dict.fromkeys(ids)))
+    for key, effect in (("turn-0", "settled-0"), ("turn-0", "settled-1"), ("turn-1", "settled-0")):
+        runs[1] = _qualified_progress_execution(todo_id=middle, turn_key=key, effect_id=effect, replayed=True)
+        assert check(3) == (None, [])
+        assert check(4) == (None, [])
+    runs[1] = _qualified_progress_execution(todo_id=middle, include_settlement=False)
+    assert check(4) == (None, [])
+    wait = {
+        "schema_version": "loopx_turn_execution_v0", "ok": True, "execution_mode": "isolated-headless",
+        "dry_run": False, "replayed": False, "status": "stopped", "result_kind": "wait", "quota_slot_spend_count": 0,
+        "effects": {"host_invoked": True, "state_written": False, "quota_spent": False, "scheduler_acknowledged": False},
+        "receipt": {
+            "schema_version": "loopx_turn_receipt_validation_v0", "turn_key": "wait-1", "ok": True,
+            "result_kind": "wait", "status": "stopped",
+            "commit_eligibility": {"writeback": False, "quota_spend": False, "scheduler_ack": False},
+            "lineage": {"goal_id": "g1", "agent_id": "worker", "todo_id": middle},
+        },
+    }
+    runs[1] = wait
+    assert check(3) == (None, [])
+    assert check(4) == (None, [])
+    runs[1], runs[2] = runs[2], wait
+    assert check(3) == (None, [False])
+    assert check(4) == (None, [False])
 
 
 def test_progress_history_batches_receipts_and_checks_provenance_before_quota(monkeypatch):
