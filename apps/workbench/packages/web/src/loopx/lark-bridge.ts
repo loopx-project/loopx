@@ -536,6 +536,18 @@ function parseManagedSteward(raw: unknown): LarkManagedStewardHealth | null {
   };
 }
 
+function privateDiagnostics(r: Record<string, unknown>) {
+  const ownerAttention = parseOwnerAttention(r.owner_attention);
+  return {
+    listenerStatus: normalizeListenerStatus(r.listener_status),
+    pendingCount: int(r.pending_count),
+    recoveryCount: int(r.recovery_count),
+    ownerAttentionEnabled: ownerAttention?.available ? ownerAttention.enabled : null,
+    ownerAttention,
+    managedSteward: parseManagedSteward(r.managed_steward),
+  };
+}
+
 export function parsePrivateConnections(payload: unknown): {
   revision: number;
   appStewardBindingId: string | null;
@@ -566,7 +578,6 @@ export function parsePrivateConnections(payload: unknown): {
     const appRef = str(r.app_ref);
     const projectRef = str(r.project_ref);
     if (!bindingId || !appRef || !projectRef) return [];
-    const ownerAttention = parseOwnerAttention(r.owner_attention);
     return [{
       bindingId,
       appRef,
@@ -585,12 +596,7 @@ export function parsePrivateConnections(payload: unknown): {
       groupCount: int(r.group_count),
       goalCount: int(r.goal_count),
       goalScope: str(r.goal_scope),
-      listenerStatus: normalizeListenerStatus(r.listener_status),
-      pendingCount: int(r.pending_count),
-      recoveryCount: int(r.recovery_count),
-      ownerAttentionEnabled: ownerAttention?.available ? ownerAttention.enabled : null,
-      ownerAttention,
-      managedSteward: parseManagedSteward(r.managed_steward),
+      ...privateDiagnostics(r),
     }];
   });
   const rawRecoveries = Array.isArray(p.stop_recoveries) ? p.stop_recoveries : [];
@@ -777,10 +783,11 @@ export async function configureLarkStewardPresets(
 export async function fetchLarkBridgeSnapshot(
   token: string | undefined,
   signal?: AbortSignal,
+  hostId?: string | null,
 ): Promise<LarkBridgeSnapshot> {
   const [privResult, goalResult] = await Promise.allSettled([
-    callBridge<unknown>(token, PRIVATE_CONVERSATIONS_PATH, { signal }),
-    callBridge<unknown>(token, GOAL_CONNECTIONS_PATH, { signal }),
+    callBridge<unknown>(token, PRIVATE_CONVERSATIONS_PATH, { signal }, hostId),
+    callBridge<unknown>(token, GOAL_CONNECTIONS_PATH, { signal }, hostId),
   ]);
 
   if (privResult.status === 'rejected') {
@@ -886,6 +893,26 @@ export async function fetchLarkBridgeOptions(
 export async function readBridgeSettings(token: string | undefined, signal?: AbortSignal, hostId?: string | null) {
   const raw = await callBridge(token, PRIVATE_CONVERSATIONS_PATH + '?view=settings', { signal }, hostId);
   return parsePrivateConnections(raw);
+}
+
+/** A diagnostics row carries no settings. Join only a complete matching binding revision. */
+export async function readBridgeDiagnostics(token: string | undefined, settings: ReturnType<typeof parsePrivateConnections>,
+  signal?: AbortSignal, hostId?: string | null) {
+  const raw = rec(await callBridge(token, PRIVATE_CONVERSATIONS_PATH + '?view=diagnostics&revision=' + settings.revision,
+    { signal }, hostId));
+  const invalid = () => new LarkBridgeError(409, 'bridge_invalid_readback', 'Refresh to verify the current bindings.');
+  if (raw.revision !== settings.revision || !Array.isArray(raw.connections)
+      || raw.connections.length !== settings.connections.length) throw invalid();
+  const rows = new Map(raw.connections.map(item => {
+    const row = rec(item);
+    return [str(row.binding_id), row] as const;
+  }));
+  const connections = settings.connections.map(connection => {
+    const row = rows.get(connection.bindingId);
+    if (!row) throw invalid();
+    return { ...connection, ...privateDiagnostics(row) };
+  });
+  return { ...settings, connections, stopRecoveries: parsePrivateConnections(raw).stopRecoveries };
 }
 
 export interface ConnectLarkBridgeInput {

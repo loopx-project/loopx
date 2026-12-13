@@ -9,6 +9,7 @@ import {
   fetchLarkBridgeOptions,
   fetchLarkBridgeSnapshot,
   readBridgeSettings,
+  readBridgeDiagnostics,
   isBridgeListenerLive,
   selectAppSteward,
   summarizeStewardMonitorSchedule,
@@ -286,22 +287,33 @@ export function LoopxLarkBridgeSettings({
   const [executorId, setExecutorId] = useState('codex');
   const [projectGrant, setProjectGrant] = useState<'workspace_read' | 'workspace_write'>('workspace_read');
 
-  const load = useCallback(async (signal?: AbortSignal) => {
+  const load = useCallback(async (signal?: AbortSignal, previous?: LarkBridgeSnapshot | null) => {
     const id = ++request.current;
     setLoading(true);
     setLoadError(null);
     try {
       // Bindings are cheap. Diagnostic scans can take much longer on busy machines.
-      void readBridgeSettings(token, signal, hostId).then(settings => {
+      const settingsRead = readBridgeSettings(token, signal, hostId).then(settings => {
         if (signal?.aborted || id !== request.current) return;
         setSnapshot(prev => prev && prev.revision >= settings.revision ? prev
           : { ...settings, goalConnections: prev?.goalConnections ?? [], goalConnectionsError: null });
         setChecking(true);
-      }).catch(() => { /* Older Core versions still serve the combined snapshot. */ });
-      const snap = await fetchLarkBridgeSnapshot(token, signal);
+        return settings;
+      }).catch(() => undefined); // Older Core versions only serve a combined snapshot.
+      const [settings, snap] = await Promise.all([settingsRead, fetchLarkBridgeSnapshot(token, signal, hostId)]);
       if (signal?.aborted || id !== request.current) return;
+      const current = previous && (!settings || previous.revision > settings.revision) ? previous : settings;
+      if (current && current.revision > snap.revision) {
+        const groups = { goalConnections: snap.goalConnections, goalConnectionsError: snap.goalConnectionsError };
+        setSnapshot({ ...current, ...groups });
+        setChecking(true);
+        const checked = await readBridgeDiagnostics(token, current, signal, hostId);
+        if (signal?.aborted || id !== request.current) return;
+        setSnapshot({ ...checked, ...groups });
+      } else {
+        setSnapshot(snap);
+      }
       setChecking(false);
-      setSnapshot(prev => prev && prev.revision > snap.revision ? prev : snap);
     } catch (err) {
       if (signal?.aborted || id !== request.current) return;
       setLoadError(err instanceof Error ? err.message : String(err));
@@ -373,7 +385,7 @@ export function LoopxLarkBridgeSettings({
     setSaved(label);
     setChecking(true);
     setSnapshot(prev => ({ ...next, goalConnections: prev?.goalConnections ?? [], goalConnectionsError: prev?.goalConnectionsError ?? null }));
-    void load();
+    void load(undefined, next);
   };
   const liveCount = snapshot?.connections.filter((c) => isBridgeListenerLive(c.listenerStatus)).length ?? 0;
   const refreshButton = !failed ? (
@@ -384,7 +396,7 @@ export function LoopxLarkBridgeSettings({
       onClick={() => {
         setOptions(null);
         setSaved('');
-        void load();
+        void load(undefined, snapshot);
       }}
     >
       {t('loopx.bridge.refresh')}
@@ -397,7 +409,7 @@ export function LoopxLarkBridgeSettings({
       {!failed && loadError && (
         <p className="personal-warning" role="alert">
           {loadError}{' '}
-          <button type="button" className="ghost" onClick={() => void load()}>{t('common.retry')}</button>
+          <button type="button" className="ghost" onClick={() => void load(undefined, snapshot)}>{t('common.retry')}</button>
         </p>
       )}
       {actionError && <p className="personal-warning" role="alert">{actionError}</p>}
@@ -437,7 +449,7 @@ export function LoopxLarkBridgeSettings({
                   key={`${hostId}:${conn.bindingId}`}
                   hostId={hostId}
                   conn={conn}
-                  checking={checking && !loadError}
+                  checking={checking}
                   onModelSaved={(label, next) => modelSaved(conn.projectTitle + ' · ' + label, next)}
                   revision={snapshot.revision}
                   isPrimarySteward={snapshot.appStewardBindingId === conn.bindingId}

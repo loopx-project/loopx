@@ -1200,11 +1200,15 @@ test('Steward preferences reject a stale preview and preserve the fallback model
   } finally { globalThis.fetch = saved; }
 });
 
-test('project model is visible before slow diagnostics and an older snapshot cannot overwrite it', async () => {
+for (const result of ['matching', 'wrong revision', 'wrong binding']) {
+test(`project model and Goal groups survive slow, stale diagnostics followed by ${result} readback`, async () => {
   const saved = globalThis.fetch;
   let renderer: ReactTestRenderer | undefined;
   let finish!: (value: Response) => void;
   const diagnostics = new Promise<Response>(resolve => { finish = resolve; });
+  let verify!: (value: Response) => void;
+  const current = new Promise<Response>(resolve => { verify = resolve; });
+  let checked = 0;
   const connection = { binding_id: 'notes', app_ref: 'assistant', project_ref: 'notes', project_title: 'Notes',
     context_kind: 'project', audience: 'owner', context_available: true, grant: 'workspace_read', agent_targets: [],
     executor_endpoint_id: 'runtime', executor_model: 'saved-model', executor_reasoning_effort: 'high' };
@@ -1213,7 +1217,9 @@ test('project model is visible before slow diagnostics and an older snapshot can
       assert.equal(init?.method ?? 'GET', 'GET');
       if (String(path).endsWith('?view=settings')) return Response.json({ revision: 8, connections: [connection] });
       if (String(path).endsWith('/private-conversations')) return diagnostics;
-      return Response.json({ connections: [] });
+      if (String(path).endsWith('?view=diagnostics&revision=8')) { checked++; return current; }
+      return Response.json({ connections: [{ connection_id: 'group', goal_id: 'delivery',
+        goal_title: 'Delivery', chat_name: 'Team updates', listener_status: 'listening' }] });
     };
     await act(async () => {
       renderer = create(React.createElement(LoopxLarkBridgeSettings, { token: undefined, failed: false, onManageNotify: () => {} }));
@@ -1227,8 +1233,21 @@ test('project model is visible before slow diagnostics and an older snapshot can
     });
     assert.match(textOf(renderer!.root), /saved-model · high/);
     assert.doesNotMatch(textOf(renderer!.root), /obsolete/);
+    assert.match(textOf(renderer!.root), /Team updates/);
+    assert.ok(textOf(renderer!.root).includes(t('loopx.bridge.checking')));
+    assert.equal(checked, 1);
+    await act(async () => {
+      verify(Response.json({ revision: result === 'wrong revision' ? 7 : 8,
+        connections: [{ binding_id: result === 'wrong binding' ? 'other' : 'notes', listener_status: 'listening' }] }));
+      await tick();
+    });
+    assert.match(textOf(renderer!.root), /Team updates/);
+    assert.match(textOf(renderer!.root), /saved-model · high/);
+    assert.equal(textOf(renderer!.root).includes(t('loopx.bridge.checking')), result !== 'matching');
+    if (result !== 'matching') assert.ok(renderer!.root.findAllByProps({ role: 'alert' }).length);
   } finally { renderer?.unmount(); globalThis.fetch = saved; }
 });
+}
 
 test('Steward settings load independently of any Lark integration', async () => {
   const { StewardSettings } = await import('../src/components/ExecutorModelEditor');
