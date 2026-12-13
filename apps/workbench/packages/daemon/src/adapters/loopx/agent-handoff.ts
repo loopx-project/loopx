@@ -193,8 +193,21 @@ export class AgentHandoff {
         const view = await this.core.receiver(checkpoint);
         if (!checkpoint.turnId) {
           requireHandoff(!view.active_turn && !view.session.active_turn_id || view.messages.some(m => m.role === 'user' && m.text === command), 'busy');
+          const firstAttempt = checkpoint.promptDigest === undefined;
           checkpoint = save({ ...checkpoint, promptDigest: promptDigest(command) });
-          const turnId = await this.core.submit(checkpoint, command);
+          let turnId: string;
+          try {
+            turnId = await this.core.submit(checkpoint, command);
+          } catch (err) {
+            // A retry refusal cannot disprove a previous delivery with the same client ID.
+            const body = err instanceof CoreError ? err.body : null;
+            if (firstAttempt && body && typeof body === 'object'
+              && 'turn_replay_safe' in body && body.turn_replay_safe === true
+              && 'delivery_state' in body && body.delivery_state === 'not_delivered') {
+              save({ ...checkpoint, promptDigest: undefined });
+            }
+            throw err;
+          }
           checkpoint = save({ ...checkpoint, turnId });
         }
         await this.waitForReading(checkpoint);

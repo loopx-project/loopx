@@ -146,6 +146,11 @@ async function setup(t: TestContext, host: 'agy' | 'pi' = 'agy') {
         }
         return ok({ available: facts.native, can_prepare_continuation: true, session_id: receiver, managed_agent_id: 'writer', continue_goal: target.continue_goal });
       case '/api/chat/sessions/' + receiver + '/turns': {
+        if (facts.dropPreparation === 'refused') {
+          return res.writeHead(400, { 'Content-Type': 'application/json' }).end(JSON.stringify({
+            error: 'Goal temporarily unavailable', turn_replay_safe: true, delivery_state: 'not_delivered',
+          }));
+        }
         const turn_id = randomUUID().replaceAll('-', '');
         facts.turns++;
         facts.preparationIds.push(turn_id);
@@ -420,6 +425,28 @@ test('an archived peer becoming live at cutover blocks activation without creati
   assert.equal(facts.enables, 1);
 });
 
+test('a refused preparation allows a newer source revision on the same receiver', async t => {
+  const { call, selection, append, service, thread, facts, registryGoal, manager, deps } = await setup(t);
+  const original = await selection();
+  facts.dropPreparation = 'refused';
+  assert.equal((await call(original)).status, 502);
+  assert.equal(registryGoal().released, undefined);
+  const pending = service.binding(thread.id)!.handoff!;
+  assert.equal(pending.turnId, undefined);
+  assert.deepEqual([facts.opens, facts.turns, facts.enables], [1, 0, 0]);
+  append('New source revision');
+  facts.dropPreparation = '';
+  const restarted = new LoopxService(deps);
+  manager.loopx = restarted;
+  const revision = (await restarted.handoffs.preview(manager, thread.id)).revision!;
+  assert.notEqual(revision, original.revision);
+  const { handoff } = await restarted.handoffs.apply(manager, thread.id, { ...original, revision });
+  assert.equal(handoff.sessionId, pending.sessionId);
+  assert.equal(handoff.phase, 'completed');
+  assert.equal(handoff.turnId, facts.preparationIds[0]);
+  assert.deepEqual([facts.opens, facts.turns, facts.enables], [1, 1, 1]);
+});
+
 for (const loss of ['disconnect', 'unavailable']) {
   test('reconcile an unacknowledged preparation before replacing its client ID after restart: ' + loss, async t => {
     const { call, selection, append, manager, service, thread, deps, facts, registryGoal } = await setup(t);
@@ -429,6 +456,10 @@ for (const loss of ['disconnect', 'unavailable']) {
     const pending = service.binding(thread.id)!.handoff!;
     assert.equal(pending.turnId, undefined);
     assert.ok(pending.promptDigest);
+    // A refusal on retry says nothing about the earlier lost response.
+    facts.dropPreparation = 'refused';
+    assert.equal((await call(original)).status, 502);
+    assert.equal(service.binding(thread.id)?.handoff?.promptDigest, pending.promptDigest);
     facts.dropPreparation = '';
     append('New source revision');
     const restarted = new LoopxService(deps);
