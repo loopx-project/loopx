@@ -122,7 +122,7 @@ import { StewardBoard } from './components/StewardBoard';
 import { StewardSignalReview } from './components/StewardSignalReview';
 import { StewardOverview } from './components/StewardOverview';
 import { buildStewardBoardModel, useStewardSurface, type StewardBoardLaneId } from './loopx/steward-board';
-import { useLoopxStatus } from './loopx/use-status';
+import { useConversationOpening, useLoopxStatus } from './loopx/use-status';
 import { getLoopxHostId, setLoopxHostId } from './loopx/host-url';
 import { failureLabel, needsYouGoalIds, resolveStewardMonitorGoal, sortGoalTree, type LoopxGoal } from './loopx/status';
 import { fetchLarkBridgeSnapshot, resolveBoundStewardGoalId, type LarkBridgeSnapshot } from './loopx/lark-bridge';
@@ -442,10 +442,6 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
   const [sections, setSections] = useState<Section[]>([]);
   const [todoRead, setTodoRead] = useState<{ api: Api; todos: Todo[]; failed: boolean } | null>(null);
   const todos = useMemo(() => todoRead?.api === api ? todoRead.todos : [], [api, todoRead]);
-  // The LoopX core status: the Goals group, the work pages and the steward brief all read this.
-  const loopxRead = useLoopxStatus(token, 15000, hostId);
-  const loopxStatus = loopxRead.status;
-  const loopxNeedsYou = useMemo(() => needsYouGoalIds(loopxStatus?.attention ?? []), [loopxStatus]);
   // What this device logged in with: the hub's own token, or a login link that runs out. A link
   // that has died ends the session with its own words, so the login page can say what happened.
   const authKindRead = useAuthKind(token);
@@ -456,22 +452,6 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
       onToken('', reason === 'link_expired' ? t('auth.linkExpired') : t('auth.linkRevoked'));
     }
   }, [token, authKindRead.error, onToken]);
-  // A browser alert for each Goal that newly waits on the person. The first read is only the baseline.
-  const alertSeen = useRef<Set<string> | null>(null);
-  const openGoalRef = useRef<(goalId: string | null, section?: GoalSection | null, reportId?: string | null) => void>(() => undefined);
-  useEffect(() => {
-    if (!loopxStatus) return;
-    const { now, fresh } = newlyWaiting(alertSeen.current, loopxStatus.attention);
-    alertSeen.current = now;
-    if (!fresh.length || !browserAlertsWanted() || browserPermission() !== 'granted') return;
-    for (const id of fresh) {
-      const title = loopxStatus.goals.find(goal => goal.goalId === id)?.title ?? id;
-      try {
-        const alert = new Notification(t('app.name'), { body: t('loopx.notify.alert', title), tag: `loopx-goal-${id}` });
-        alert.onclick = () => { window.focus(); openGoalRef.current(id); alert.close(); };
-      } catch { /* a browser that refuses the constructor (some phones) just does not alert */ }
-    }
-  }, [loopxStatus]);
   const [paletteOpen, setPaletteOpen] = useState(false);
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
@@ -1056,6 +1036,33 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
   const selectedAdapter = selected ? agents.find(agent => agent.id === selected.agent)?.adapter ?? selected.agent : null;
   const controller = useControllerTurn(token, !api.demo && !hostId && selectedAdapter === 'codex' ? selected?.id ?? null : null, selected?.agentSessionId);
   const threadPending = !selected && (Boolean(threadLink) || (Boolean(selectedId) && !threadsKnown));
+  const binding = selected?.loopx;
+  const managed = binding?.handoff?.phase === 'completed' ? binding.handoff : null;
+  const localView = Boolean(token && !hostId && !demo);
+  const receiverId = managed?.sessionId ?? binding?.managedLaunch?.sessionId;
+  const opening = useConversationOpening(localView && view === 'thread'
+    ? threadPending ? 'resolving-thread' : receiverId ?? null
+    : null);
+  // The LoopX core status: the Goals group, the work pages and the steward brief all read this.
+  const loopxRead = useLoopxStatus(token, 15000, hostId, opening.pending);
+  const loopxStatus = loopxRead.status;
+  const loopxNeedsYou = useMemo(() => needsYouGoalIds(loopxStatus?.attention ?? []), [loopxStatus]);
+  // A browser alert for each Goal that newly waits on the person. The first read is only the baseline.
+  const alertSeen = useRef<Set<string> | null>(null);
+  const openGoalRef = useRef<(goalId: string | null, section?: GoalSection | null, reportId?: string | null) => void>(() => undefined);
+  useEffect(() => {
+    if (!loopxStatus) return;
+    const { now, fresh } = newlyWaiting(alertSeen.current, loopxStatus.attention);
+    alertSeen.current = now;
+    if (!fresh.length || !browserAlertsWanted() || browserPermission() !== 'granted') return;
+    for (const id of fresh) {
+      const title = loopxStatus.goals.find(goal => goal.goalId === id)?.title ?? id;
+      try {
+        const alert = new Notification(t('app.name'), { body: t('loopx.notify.alert', title), tag: `loopx-goal-${id}` });
+        alert.onclick = () => { window.focus(); openGoalRef.current(id); alert.close(); };
+      } catch { /* a browser that refuses the constructor (some phones) just does not alert */ }
+    }
+  }, [loopxStatus]);
   // Her own conversation is told apart by the hub's answer, never by its agent or title.
   const [routerThreadId, setRouterThreadId] = useState<string | null>(() => (api.demo ? null : cachedRouterThreadId(api.host)));
   useEffect(() => {
@@ -1437,12 +1444,9 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
   const [jump, setJump] = useState<{ threadId: string; turnId: string } | null>(null);
   const [originalRecord, setOriginalRecord] = useState<string | null>(null);
   const [localRecord, setLocalRecord] = useState<string | null>(null);
-  const localView = Boolean(token && !hostId && !demo);
   const ownerView = localView && authKind?.kind === 'permanent';
   const linkView = localView && authKind?.kind === 'link';
   const launchLimits = ownerView ? goalCap?.managedLaunch : undefined;
-  const binding = selected?.loopx;
-  const managed = binding?.handoff?.phase === 'completed' ? binding.handoff : null;
   const checkingReceiver = Boolean(localView && authKindRead.loading && (managed || binding?.managedLaunch));
   // Directory recovery and native source traces are owner-only. The reader also
   // checks the exact receiver against the current Core registration on each read.
@@ -3658,16 +3662,23 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
   const stewardMonitorGoal = stewardBridgePending
     ? null
     : resolveStewardMonitorGoal(loopxStatus?.goals ?? [], boundStewardGoalId);
-  const reloadStewardLedger = useCallback(() => {
+  const reloadStewardLedger = useCallback((signal?: AbortSignal) => {
     if (api.demo || !token) {
       setStewardLedger(null);
       return;
     }
-    void api.stewardLedger({ limit: 60 }).then(setStewardLedger).catch(() => undefined);
+    void api.stewardLedger({ limit: 60 }, signal).then(snapshot => {
+      if (!signal?.aborted) setStewardLedger(snapshot);
+    }).catch(() => undefined);
   }, [api, token]);
+  const deferLedger = !onSteward && (!threadsKnown || opening.pending && !stewardLedger);
   useEffect(() => {
-    reloadStewardLedger();
-  }, [reloadStewardLedger, threads.length, externalSessions.length, externalNonce, onSteward]);
+    if (deferLedger) return;
+    const controller = new AbortController();
+    // The initial thread and external-session lists often arrive in one burst.
+    const timer = setTimeout(() => reloadStewardLedger(controller.signal), onSteward ? 0 : 150);
+    return () => { clearTimeout(timer); controller.abort(); };
+  }, [reloadStewardLedger, threads.length, externalSessions.length, externalNonce, onSteward, deferLedger]);
 
   const stewardSurfaceState = useStewardSurface(
     api && !api.demo ? api : null,
@@ -3802,13 +3813,14 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
     return () => ctrl.abort();
   }, [api]);
 
+  const taskGoalId = opening.pending ? null : selectedMainGoalId;
   useEffect(() => {
-    if (!selectedMainGoalId || !token || demo) {
+    if (!taskGoalId || !token || demo) {
       setActiveGoalTodos([]);
       return;
     }
     const ctrl = new AbortController();
-    fetchGoalTasks(token, selectedMainGoalId, ctrl.signal)
+    fetchGoalTasks(token, taskGoalId, ctrl.signal)
       .then((res) => {
         if (!ctrl.signal.aborted) setActiveGoalTodos([...res.user.tasks, ...res.agent.tasks]);
       })
@@ -3816,12 +3828,12 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
         if (!ctrl.signal.aborted) setActiveGoalTodos([]);
       });
     return () => ctrl.abort();
-  }, [token, selectedMainGoalId, todosKey, demo]);
+  }, [token, taskGoalId, todosKey, demo]);
 
   const loopMatter = useLoopMatterState({
     api: api && !api.demo ? api : null,
-    thread: selected && selectedMainGoalId ? selected : null,
-    goalId: selectedMainGoalId,
+    thread: selected && taskGoalId ? selected : null,
+    goalId: taskGoalId,
     threads,
     refreshTick: todosKey,
     onChanged: goalsChanged,
@@ -4865,9 +4877,9 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
             <button className="ghost" type="button" onClick={() => { setOriginalRecord(selectedId); setLocalRecord(null); }}>
               {t('loopx.attached.source')}
             </button></div>}
-          {launched && token && <LaunchedConversation key={selectedId} readOnly={linkView} binding={launched} token={token} active={showReceiver} />}
+          {launched && token && <LaunchedConversation onOpened={opening.finish} key={selectedId} readOnly={linkView} binding={launched} token={token} active={showReceiver} />}
           {showNative && managed && token && <div hidden={!showReceiver}>
-            <ManagedConversation key={managed.sessionId} handoff={managed} threadId={selectedId ?? undefined} token={token}
+            <ManagedConversation onOpened={opening.finish} key={managed.sessionId} handoff={managed} threadId={selectedId ?? undefined} token={token}
               readOnly={linkView} active={showReceiver} onSource={ownerView ? () => setOriginalRecord(selectedId)
                 : selected?.hubTurnAt ? () => setLocalRecord(selectedId) : undefined} />
           </div>}

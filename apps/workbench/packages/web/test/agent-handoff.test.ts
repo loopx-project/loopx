@@ -305,9 +305,12 @@ test('a link opens only the bound receiver, shows live progress and keeps owner 
   });
 
   const reads: string[] = [];
+  const foreground: string[] = [];
+  let openedCount = 0;
   const base = '/api/loopx/api/chat/sessions';
   t.mock.method(globalThis, 'fetch', async (path: string, init: RequestInit) => {
     reads.push((init.method ?? 'GET') + ' ' + path);
+    if (init.priority === 'high') foreground.push(path);
     if (path === base + '?goal_id=book&managed_agent_id=editor') return Response.json({
       ok: true, schema_version: 'loopx_chat_session_list_v1', goal_id: 'book', managed_agent_id: 'editor',
       goal_instance_id: 'edition', sessions: [{ ...session, session_id: 'other' }, session],
@@ -330,11 +333,13 @@ test('a link opens only the bound receiver, shows live progress and keeps owner 
   let ui!: ReactTestRenderer;
   await act(async () => { ui = create(React.createElement(ManagedConversation, {
     threadId: 'old', handoff: { ...handoff, subscriptionSlot: 'private-slot' },
-    active: true, readOnly: true, token: 'test', onSource: () => { opened = true; },
+    active: true, readOnly: true, token: 'test', onOpened: () => { openedCount++; }, onSource: () => { opened = true; },
   })); });
   t.after(async () => { await act(async () => ui.unmount()); });
   const text = () => JSON.stringify(ui.toJSON());
   assert.match(text(), /Latest chapter delivered/);
+  assert.equal(openedCount, 1);
+  assert.deepEqual(foreground, [reads[0].slice(4), base + '/received']);
   assert.ok(text().includes(tr('loopx.handoff.turnLimit', 8)));
   assert.ok(text().includes(tr('loopx.handoff.linkReadOnly')));
   assert.doesNotMatch(text(), /internal-route|private-slot|Receiver instructions|HANDOFF_READ|data-managed-(continue|advance)/);

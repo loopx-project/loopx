@@ -250,10 +250,11 @@ async function launchEmployee(
 }
 
 function AgentConversations({
-  handoffs, initial, source, goalId, agentId, token, binding, directReader, readOnly = false, active = true, externalThreads = [], initialLaunch = null,
+  handoffs, initial, onOpened, source, goalId, agentId, token, binding, directReader, readOnly = false, active = true, externalThreads = [], initialLaunch = null,
 }: {
   handoffs?: AgentHandoff[];
   initial?: OriginalConversation;
+  onOpened?: () => void;
   source?: { cadence: HandoffCadence | null; onSource?: () => void };
   directReader?: boolean;
   readOnly?: boolean;
@@ -268,6 +269,9 @@ function AgentConversations({
   const matchedLaunch = initialLaunch && initialLaunch.agentId === agentId ? initialLaunch : null;
   const [selected, select] = useState<OriginalConversation | null>(() => initial ?? matchedLaunch?.session ?? null);
   const [view, setView] = useState<View>({ kind: 'loading' });
+  useEffect(() => {
+    if (active && (view.kind === 'history' || view.kind === 'error')) onOpened?.();
+  }, [active, view.kind, onOpened]);
   const [refreshError, setRefreshError] = useState(false);
   const [showList, setShowList] = useState(false);
   const recoveryInstance = directReader && binding?.managedLaunch && !initial ? binding.goalInstanceId ?? null : undefined;
@@ -930,20 +934,22 @@ function AgentConversations({
 }
 
 // If Core lost the first reply, expose its session chooser without automatically resubmitting.
-export function LaunchedConversation({ binding, token, active, readOnly = false }: {
+export function LaunchedConversation({ binding, token, active, onOpened, readOnly = false }: {
+  onOpened?: () => void;
   binding: GoalBinding; token: string; active: boolean; readOnly?: boolean;
 }) {
   const { goalId, goalInstanceId: instance, managedAgentId: agentId, managedLaunch } = binding;
   const sessionId = managedLaunch?.sessionId;
   if (!agentId || readOnly && !sessionId?.trim()) return null;
   return <section className="thread attached-history" aria-label={t('loopx.handoff.managed')}>
-    <AgentConversations key={JSON.stringify([goalId, instance, agentId, sessionId])} binding={binding} readOnly={readOnly} directReader active={active} goalId={goalId} agentId={agentId} token={token}
+    <AgentConversations onOpened={onOpened} key={JSON.stringify([goalId, instance, agentId, sessionId])} binding={binding} readOnly={readOnly} directReader active={active} goalId={goalId} agentId={agentId} token={token}
       initial={sessionId ? { goalId, agentId, instance, sessionId, updatedAt: null } : undefined} />
   </section>;
 }
 
 /** A completed handoff opens the exact Core session in its existing thread slot. */
-export function ManagedConversation({ handoff, threadId, token, active, onSource, readOnly = false }: {
+export function ManagedConversation({ handoff, threadId, token, active, onOpened, onSource, readOnly = false }: {
+  onOpened?: () => void;
   threadId?: string;
   readOnly?: boolean;
   handoff: AgentHandoff; token: string; active: boolean; onSource?: () => void;
@@ -967,7 +973,7 @@ export function ManagedConversation({ handoff, threadId, token, active, onSource
   if (!handoff.sessionId || handoff.phase !== 'completed') return null;
   const initial = { goalId, agentId, instance: goalInstanceId, sessionId: handoff.sessionId, updatedAt: null };
   return <section className="thread attached-history" aria-label={t('loopx.handoff.managed')}>
-    <AgentConversations key={handoff.sessionId} initial={initial} readOnly={readOnly} source={{ cadence: readOnly ? null : cadence, onSource }} handoffs={[handoff]} directReader active={active}
+    <AgentConversations onOpened={onOpened} key={handoff.sessionId} initial={initial} readOnly={readOnly} source={{ cadence: readOnly ? null : cadence, onSource }} handoffs={[handoff]} directReader active={active}
       goalId={goalId} agentId={agentId} token={token} />
   </section>;
 }
