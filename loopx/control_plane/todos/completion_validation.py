@@ -18,6 +18,7 @@ from ..agents.delivery_workspace import normalize_delivery_workspace_snapshot
 from ..agents.workspace_guard import (
     capture_delivery_workspace,
     delivery_workspace_repository,
+    linked_goal_repository,
 )
 from ..coordination.local_authority import LocalCoordinationAuthorityUnavailable
 from ..runtime.validation_command import (
@@ -145,7 +146,21 @@ def _resolve_completion_validation_workspace(
         )
     expected_repository = str(task_repository or "").strip()
     if not expected_repository:
-        return goal_workspace, None
+        # A Turn can isolate delivery in a linked checkout of the registered
+        # Goal even when the Todo does not repeat its repository identity.
+        # Never infer that override from the CLI cwd or a remote URL alone.
+        if (not isinstance(delivery_workspace, Mapping)
+                or delivery_workspace.get("repository_source") != "turn.delivery_workspace"
+                or delivery_workspace.get("workspace_kind") != "independent_git_worktree"):
+            return goal_workspace, None
+        implicit = (linked_goal_repository(goal_workspace, validation_workspace_path)
+                    if validation_workspace_path is not None else None)
+        if not implicit or not delivery_workspace.get("workspace_revision_digest"):
+            return None, _workspace_failure(
+                label, status="workspace_repository_mismatch",
+                summary="the Turn checkout is not a verified worktree of the registered Goal",
+            )
+        expected_repository = implicit
 
     recorded = None
     if delivery_workspace is not None:
@@ -330,7 +345,7 @@ def _run_declared_completion_validation(
         )
         # A successful command must still describe the revision that will
         # receive credit. Never promote a changed or newly dirty checkout.
-        if receipt.get("passed") and task_repository and delivery_workspace is not None:
+        if receipt.get("passed") and delivery_workspace is not None:
             _, changed = resolve_workspace()
             if changed is not None:
                 return changed

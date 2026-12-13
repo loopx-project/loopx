@@ -137,6 +137,7 @@ def native_command(
     *,
     operator_inbox_urgency_projector: Callable[..., dict[str, Any]] | None = None,
     guard_workspace: Path | None = None,
+    guard_turn_host: str | None = None,
     claim_expected_provider_revision: str | None = None,
     claim_expected_registry_sha256: str | None = None,
 ) -> dict[str, Any]:
@@ -192,6 +193,12 @@ def native_command(
             claim_expected_registry_sha256=claim_expected_registry_sha256,
         )
     elif args.command == "quota":
+        if guard_turn_host is not None:
+            from ...control_plane.scheduler.execution_context import scheduler_execution_context_for_turn
+
+            args._turn_scheduler_context = scheduler_execution_context_for_turn(
+                host=guard_turn_host, execution_mode="isolated-headless",
+            )
         code = handle_quota_command(
             args,
             guard_workspace=guard_workspace,

@@ -1720,8 +1720,10 @@ for line in sys.stdin:
     elif method == "turn/start":
         policy = params.get("sandboxPolicy", {})
         with Path(__file__).with_suffix(".jsonl").open("a") as out:
+            note = "permit ordinary in-scope edits" in json.dumps(params["input"])
             print(json.dumps(dict(policy=policy, cwd=str(cwd), thread=params["threadId"],
-                                  approval=params["approvalPolicy"], roots=params.get("runtimeWorkspaceRoots"))), file=out)
+                                  approval=params["approvalPolicy"], note=note,
+                                  roots=params.get("runtimeWorkspaceRoots"))), file=out)
         key = "turn-" + str(request["id"])
         event = {"threadId": thread, "turn": {"id": key}}
         send(method="turn/started", params=event)
@@ -1803,7 +1805,7 @@ def _managed_chat(root, home, base):
 
 @pytest.mark.skipif(os.name == "nt", reason="executable script fixture needs a POSIX shebang")
 @pytest.mark.parametrize("provider", ["sqlite", "file"])
-@pytest.mark.parametrize("scope", ["repository", "subtree", "dirty"])
+@pytest.mark.parametrize("scope", ["repository", "subtree", "dirty", "replan"])
 def test_vt_turn_driver_07_managed_workspace_execution(tmp_path: Path, provider: str, scope: str) -> None:
     """An owner grant follows a verified checkout. Narrow grants cannot expand."""
     goal_id, owner = "managed-verification", "vt-worker"
@@ -1824,6 +1826,12 @@ def test_vt_turn_driver_07_managed_workspace_execution(tmp_path: Path, provider:
         "--execute", cwd=project, home_dir=home,
     )
     assert code == 0 and todo["ok"], todo
+    if scope == "replan":
+        code, configured, _ = _run_json(
+            *base, "configure-goal", "--goal-id", goal_id, "--execution-replan-after-turns", "1",
+            "--execute", cwd=project, home_dir=home,
+        )
+        assert code == 0 and configured["ok"], configured
     with _managed_chat(root, home, base) as (request, trace):
         if scope == "dirty":
             trace.with_suffix(".dirty").touch()
@@ -1850,13 +1858,14 @@ def test_vt_turn_driver_07_managed_workspace_execution(tmp_path: Path, provider:
         checkout = Path(record["cwd"])
         assert checkout != project and source.read_text() == "local change\n"
         assert record["thread"] == "verify-session" and record["approval"] == "never"
+        assert record["note"] is (scope in {"repository", "dirty", "replan"})
         result = turn["response"]["native_loopx"]
         if scope == "dirty":
             assert result["status"] == "failed" and result["result_kind"] == "writeback_failed", result
             assert result["validation"]["ok"] and not result["effects"]["quota_spent"]
             assert not result["effects"]["state_written"]
             assert (checkout / "README.md").read_text() == "checked\n"
-        elif scope == "repository":
+        elif scope in ("repository", "replan"):
             assert record["roots"] == [str(checkout)]
             assert result["status"] == "committed" and result["result_kind"] == "validated_completion", result
             assert result["effects"]["state_written"] is True and "task_read_only" not in result
@@ -1868,3 +1877,39 @@ def test_vt_turn_driver_07_managed_workspace_execution(tmp_path: Path, provider:
             assert not result["effects"]["state_written"] and not result["effects"]["quota_spent"]
             assert record["policy"] == {"type": "readOnly", "networkAccess": False}
             assert (checkout / "README.md").read_text() == "VerifyTree turn driver fixture.\n"
+
+        if scope == "replan":
+            code, successor, _ = _run_json(
+                *base, "todo", "add", "--goal-id", goal_id, "--role", "agent", "--claimed-by", owner,
+                "--text", "Recheck the introduction.", "--action-kind", "validate",
+                "--execute", cwd=project, home_dir=home,
+            )
+            assert code == 0 and successor["ok"], successor
+            _check_managed_replan_wake(request, route, owner, trace)
+
+
+def _check_managed_replan_wake(request, route, owner, trace):
+    """An opted-in session must recheck a quiet replan without repeating work or declaring an empty queue."""
+    settings = {"agent_id": owner, "continue_goal": True}
+    assert request(route, settings)["continue_goal"]
+    status = route + "?agent_id=" + owner
+    deadline = time.monotonic() + 35
+    while time.monotonic() < deadline:
+        if len(trace.read_text().splitlines()) > 1 and request(status)["continuation"]["state"] != "running":
+            break
+        time.sleep(0.25)
+    assert len(trace.read_text().splitlines()) == 2, request(status)
+    # Request an immediate scheduler observation without waiting out a poll cycle.
+    assert request(route, settings)["continue_goal"]
+    deadline = time.monotonic() + 25
+    while time.monotonic() < deadline:
+        observation = request(status)["continuation"]
+        if observation["state"] not in ("checking", "eligible"):
+            break
+        time.sleep(0.25)
+    assert observation["state"] == "scheduled", observation
+    assert observation["next_eligible_at_ms"] > time.time() * 1000
+    assert [json.loads(line)["policy"]["type"] for line in trace.read_text().splitlines()] == [
+        "workspaceWrite", "readOnly",
+    ]
+    assert not request(route, {**settings, "continue_goal": False})["continue_goal"]

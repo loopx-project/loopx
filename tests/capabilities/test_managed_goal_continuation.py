@@ -383,8 +383,9 @@ def test_idle_employee_submits_native_material_review_and_deduplicates_page(monk
 
     def fake_guard(
         _controller, *, goal_id, agent_id, allowed_reply_routes,
-        defer_material_review_preemption=True, workspace=None,
+        defer_material_review_preemption=True, workspace=None, turn_host=None,
     ):
+        assert turn_host == "codex-app-server"
         calls.append(
             {
                 "goal_id": goal_id,
@@ -463,8 +464,9 @@ def test_idle_material_review_runs_when_replan_retained_and_skips_when_ineligibl
 
     def fake_guard(
         _controller, *, goal_id, agent_id, allowed_reply_routes,
-        defer_material_review_preemption=True, workspace=None,
+        defer_material_review_preemption=True, workspace=None, turn_host=None,
     ):
+        assert turn_host == "codex-app-server"
         if defer_material_review_preemption:
             return {
                 "should_run": True,
