@@ -201,6 +201,13 @@ def _completed_native_execution(turn: Any) -> Mapping[str, Any] | None:
     return native if isinstance(native, Mapping) else None
 
 
+def _automatic_advancement(turn: Mapping[str, Any]) -> bool:
+    """Only older Turns lack the submission source. Keep ambiguous legacy waits closed."""
+    if "_automatic_continuation" in turn:
+        return turn["_automatic_continuation"] is not False
+    return str(turn.get("client_turn_id") or "").startswith("managed.advancement.")
+
+
 def should_wake_managed_continuation(turn: Mapping[str, Any]) -> bool:
     """A fresh settlement can request one earlier admission check, never another budget."""
     result = _completed_native_execution(turn)
@@ -209,7 +216,7 @@ def should_wake_managed_continuation(turn: Mapping[str, Any]) -> bool:
         return False
     client_id = str(turn.get("client_turn_id") or "")
     last_step = f"{ADVANCEMENT_PROGRESS_STEP_PREFIX}{DEFAULT_BOUNDED_PROGRESS_MAX_TURNS - 1}"
-    return not (client_id.startswith("managed.advancement.") and client_id.endswith(last_step))
+    return not (_automatic_advancement(turn) and client_id.endswith(last_step))
 
 
 def _bound_continuation_decision(
@@ -332,7 +339,7 @@ def _progress_after_wait(
     saved, client = direct.get("loopx_request"), direct.get("client_turn_id")
     if (direct.get("session_id") != sid or direct.get("origin") != "native_loopx"
             or direct.get("loopx_execution") is not True or progress.get("ok") is not True
-            or not isinstance(client, str) or not client.startswith("managed.") or client.startswith("managed.advancement.")
+            or not isinstance(client, str) or not client.startswith("managed.") or _automatic_advancement(direct)
             or not isinstance(saved, Mapping) or saved.get("operation") != "native_turn"
             or saved.get("work_kind") != "native_turn" or saved.get("todo_id") != todo_id
             or saved.get("turn_instance_id") != "managed-session." + client.removeprefix("managed.")

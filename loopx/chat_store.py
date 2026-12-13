@@ -99,7 +99,7 @@ def public_chat_turn(turn: dict[str, Any] | None) -> dict[str, Any] | None:
         return None
     reserved = scheduled_task_completion_request(turn) is not None
     return {key: value for key, value in turn.items()
-            if key != "_acceptance" and (key != "response" or not reserved)}
+            if key not in ("_acceptance", "_automatic_continuation") and (key != "response" or not reserved)}
 
 
 def utc_now() -> str:
@@ -1100,6 +1100,7 @@ class ChatSessionStore(ChatEventStreamMixin, ChatIngressStore):
         display_message: str | None = None,
         loopx_execution: bool = False,
         loopx_request: dict[str, object] | None = None,
+        automatic_continuation: bool | None = None,
     ) -> AcceptedManagedTurn:
         session_token = _opaque_id(session_id, field="session_id")
         client_id = _opaque_id(client_turn_id, field="client_turn_id")
@@ -1189,6 +1190,10 @@ class ChatSessionStore(ChatEventStreamMixin, ChatIngressStore):
                     "delta_count": 0,
                     "sse_reconnect_count": 0,
                     **({"loopx_execution": True, "loopx_request": loopx_request} if loopx_execution else {}),
+                    # Server provenance belongs to the first submission. A replay
+                    # returns the original Turn without reclassifying it.
+                    **({"_automatic_continuation": automatic_continuation}
+                       if loopx_execution and automatic_continuation is not None else {}),
                     "_acceptance": {
                         "schema_version": CHAT_TURN_ACCEPTANCE_CAPSULE_SCHEMA,
                         "phase": "prepared",

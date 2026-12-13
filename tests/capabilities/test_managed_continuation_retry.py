@@ -158,11 +158,26 @@ def test_only_a_later_direct_turn_on_this_waited_todo_can_supply_progress(tmp_pa
 
     # The journal is a bounded record locator. It cannot qualify an incomplete settlement.
     assert located() == progress
+    # The operation token is caller-chosen, including the last automatic step suffix.
+    step = continuation.DEFAULT_BOUNDED_PROGRESS_MAX_TURNS - 1
+    token = f"advancement.manual.progress.{step}"
+    answer.update(client_turn_id="managed." + token, _automatic_continuation=False,
+                  loopx_request={**saved, "turn_instance_id": "managed-session." + token})
+    assert located() == progress
+    assert continuation.should_wake_managed_continuation(answer)
+    answer["_automatic_continuation"] = True
+    assert located() is None
+    assert not continuation.should_wake_managed_continuation(answer)
+    del answer["_automatic_continuation"]
+    assert located() is None
+    assert not continuation.should_wake_managed_continuation(answer)
+    answer.update(direct)
     assert continuation.resolve_validated_progress_continuation_step(
         prior_executions=[progress], lineage={**actor, "todo_id": "todo_a"}, max_turns=2,
     ) is None
     for changes in (
         {"turn_id": "different"}, {"session_id": "other"}, {"origin": "web"}, {"status": "running"},
+        {"_automatic_continuation": True}, {"_automatic_continuation": 0},
         {"loopx_execution": False}, {"created_at": wait["completed_at"]}, {"completed_at": "unknown"},
         {"client_turn_id": "managed.advancement.other",
          "loopx_request": {**saved, "turn_instance_id": "managed-session.advancement.other"}},

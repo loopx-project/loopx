@@ -205,15 +205,23 @@ def test_real_idle_advance_chains_validated_progress_across_file_and_sqlite(
         assert wait["receipt"]["lineage"]["todo_id"] == choices[0]
         controller._steward_monitor_next_check.clear()
         assert not pump_managed_session_monitors(controller)
-        status, accepted = request(f"/api/chat/sessions/{sid}/native-turn", {
-            "agent_id": "codex", "todo_id": choices[0], "operation_id": "explicit-progress",
-        })
+        operation = "advancement.manual-progress" if single else "explicit-progress"
+        body = {"agent_id": "codex", "todo_id": choices[0], "operation_id": operation}
+        url = f"/api/chat/sessions/{sid}/native-turn"
+        status, accepted = request(url, body)
         assert status == 202
         direct = controller.wait_for_turn(session_id=sid, turn_id=accepted["turn"]["turn_id"], timeout_sec=20)
         fresh = direct["response"]["native_loopx"]
         assert fresh["result_kind"] == "validated_progress" and fresh["status"] == "committed"
         assert fresh["receipt"]["lineage"] == wait["receipt"]["lineage"]
         assert fresh["effects"]["quota_spent"] is True
+        assert first_done["_automatic_continuation"] is True
+        assert direct["_automatic_continuation"] is False
+        assert "_automatic_continuation" not in accepted["turn"]
+        status, replay = request(url, body)
+        assert status == 202 and replay["created"] is False
+        assert replay["turn"]["turn_id"] == direct["turn_id"]
+        assert request(url, {**body, "_automatic_continuation": False})[0] == 409
         from loopx.capabilities.native_chat.steward_managed_mode import ManagedSessionTurn
 
         with pytest.raises(ValueError, match="advanced during admission"):

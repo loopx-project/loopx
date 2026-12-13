@@ -928,7 +928,10 @@ class ManagedSessionTurn:
                     display_message="生成本期定时报告。" if report_window is not None else
                         "执行本期定时任务。" if scheduled_window is not None else
                         "检查当前 Goal 原生任务状态。" if monitor_deadline is not None else "推进一次 LoopX 任务。",
-                    origin="native_loopx", loopx_execution=True, loopx_request=request)
+                    origin="native_loopx", loopx_execution=True, loopx_request=request,
+                    automatic_continuation=(
+                        _automatic if request["work_kind"] == "native_turn" and _creation_request is None else None
+                    ))
             self._dispatch_accepted_turn(accepted.turn, admitted)
             return accepted.turn, accepted.created
 
