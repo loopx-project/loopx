@@ -11,15 +11,28 @@ function observedTime(value: unknown): Date | null {
   return typeof value === "string" ? parseIsoTimestamp(value) : null;
 }
 
-function preparedSpend(observation: JsonObject | null): boolean {
-  const decision = jsonObject(observation?.recovery_decision);
-  const recorded = jsonObject(observation?.recorded_effects);
-  return observation?.journal_status === "in_progress" && observation.journal_consistent === true
-    && decision?.action === "continue" && decision.can_continue === true && decision.reinvoke_host === false
-    && decision.resume_from === "quota_spend" && decision.reason === "resolve_prepared_effect"
-    && isDeepStrictEqual(observation.completed_phases, ["host_execute", "typed_result", "validation", "durable_writeback"])
-    && recorded?.host_invoked === true && recorded.state_written === true
-    && recorded.quota_spent === null && recorded.scheduler_acknowledged === false;
+function reachedSpend(observation: JsonObject): boolean {
+  const recorded = jsonObject(observation.recorded_effects);
+  const decision = jsonObject(observation.recovery_decision);
+  return observation.journal_consistent === true && decision?.reinvoke_host === false
+    && decision.resume_from === "quota_spend" && recorded?.host_invoked === true
+    && recorded.state_written === true && recorded.scheduler_acknowledged === false
+    && isDeepStrictEqual(observation.completed_phases, ["host_execute", "typed_result", "validation", "durable_writeback"]);
+}
+
+function preparedSpend(observation: JsonObject): boolean {
+  const decision = jsonObject(observation.recovery_decision);
+  return observation.journal_status === "in_progress" && reachedSpend(observation)
+    && decision?.action === "continue" && decision.can_continue === true && decision.reason === "resolve_prepared_effect"
+    && jsonObject(observation.recorded_effects)?.quota_spent === null;
+}
+
+function rejectedSpend(failure: JsonObject, original: JsonObject): boolean {
+  const decision = jsonObject(original.recovery_decision);
+  return failure.status === "failed" && failure.result_kind === "quota_spend_failed"
+    && original.journal_status === "failed" && reachedSpend(original)
+    && decision?.action === "return_existing" && decision.can_continue === false
+    && decision.reason === "failed_retry_not_requested" && jsonObject(original.recorded_effects)?.quota_spent === false;
 }
 
 export function recoverableProgress(
@@ -56,8 +69,10 @@ export function recoverableProgress(
 
   const leaseFailure = failure.error_code === "refresh_task_lease_unavailable";
   const original = jsonObject(failure.journal_observation);
+  // A definitive rejection is never authority to retry a debit here. An
+  // explicit repair can leave a committed journal behind the original reply.
   if (!leaseFailure && !(original?.scope === "original_turn" && original.status === "observed"
-      && preparedSpend(original))) return null;
+      && (preparedSpend(original) || (journal.status === "committed" && rejectedSpend(failure, original))))) return null;
 
   // A crash between settlement and Chat publication needs no new execution lease.
   if (journal.status === "committed") {

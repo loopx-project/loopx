@@ -82,7 +82,8 @@ def _settlement_facts(service: Any, turn: dict[str, Any], failure: dict[str, Any
     tid = identity["todo_id"]
     basis: dict[str, Any] = {
         "prior": _fields(turn, "session_id", "client_turn_id", "origin", "status", "loopx_execution", "completed_at"),
-        "failure": _fields(failure, "ok", "schema_version", "mode", "error_code", "resume_turn_key"),
+        "failure": _fields(failure, "ok", "schema_version", "mode", "status", "result_kind",
+                           "error_code", "resume_turn_key"),
         "journal": _fields(journal, "schema_version", "goal_id", "turn_key", "status", "host", "host_attempt_count",
                            "validation_stage", "result_kind"),
         "inspection": inspection, "identity": identity,
