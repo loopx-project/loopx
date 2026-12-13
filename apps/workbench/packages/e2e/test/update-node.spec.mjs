@@ -18,6 +18,13 @@ function git(cwd, ...args) {
   return res.stdout.trim();
 }
 
+// The replacement started, but its health was never confirmed.
+const failedSwitch = `#!/usr/bin/env sh
+cd "$(dirname "$0")/.." || exit 1
+pwd -P > "$LOOPX_WORKBENCH_TEST_STATE/running-cwd"
+exit 1
+`;
+
 function makeFixture(t) {
   const root = mkdtempSync(join(tmpdir(), 'loopx-workbench-update-node-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));
@@ -59,6 +66,12 @@ set -euo pipefail
 UNIT="$HOME/.config/systemd/user/loopx-workbench.service"
 DROP_DIR="$HOME/.config/systemd/user/loopx-workbench.service.d"
 echo "$*" >> "$LOOPX_WORKBENCH_TEST_STATE/systemctl.log"
+if [[ " $* " == *" restart loopx-workbench "* ]]; then
+  [[ ! -f "$LOOPX_WORKBENCH_TEST_STATE/restart-fails" ]] || exit 1
+  cd "$(systemctl --user show -p WorkingDirectory --value loopx-workbench)"
+  pwd -P > "$LOOPX_WORKBENCH_TEST_STATE/running-cwd"
+  exec npm start --silent
+fi
 if [[ " $* " == *" start loopx-workbench "* ]]; then
   [[ ! -f "$LOOPX_WORKBENCH_TEST_STATE/start-fails" ]] || exit 1
   rm -f "$LOOPX_WORKBENCH_TEST_STATE/no-pid"
@@ -100,7 +113,18 @@ for flag in "$@"; do
   [ "$flag" != "--unix-socket" ] || after=1
 done
 case "$*" in
+  *"/api/threads?archived=1"*)
+    if [ -e "$LOOPX_WORKBENCH_TEST_STATE/running-cwd" ] && [ -e "$LOOPX_WORKBENCH_TEST_STATE/archive-refused" ]; then
+      echo refused >> "$LOOPX_WORKBENCH_TEST_STATE/observed"
+      exit 7
+    fi
+    printf '[]200' ;;
   */api/threads*)
+    if [ -e "$LOOPX_WORKBENCH_TEST_STATE/running-cwd" ] && [ -e "$LOOPX_WORKBENCH_TEST_STATE/archive-refused" ]; then
+      echo running >> "$LOOPX_WORKBENCH_TEST_STATE/observed"
+      printf '[{"status":"running"}]200'
+      exit 0
+    fi
     checks="$LOOPX_WORKBENCH_TEST_STATE/checks"
     if [ -s "$checks" ]; then
       head -n 1 "$checks" | tr -d '\\n'
@@ -273,7 +297,8 @@ test('build and restart use the shared control plane from the same fetched commi
 });
 
 test('a failed rollback reports the outage without claiming the old service is healthy', t => {
-  const { clone, state, runUpdater, advanceUpstream } = makeFixture(t);
+  const { clone, state, upstream, runUpdater, advanceUpstream } = makeFixture(t);
+  writeFileSync(join(upstream, 'apps/workbench/scripts/restart.sh'), failedSwitch);
   advanceUpstream('cannot-start');
   writeFileSync(join(state, 'restart-fails'), '');
   const result = runUpdater(clone);
@@ -361,7 +386,7 @@ test('a failed first service switch can restart the untouched original checkout'
   const { home, state, upstream, clone, advanceUpstream, runUpdater } = makeFixture(t);
   const oldWorkdir = join(clone, 'apps/workbench');
   const head = git(clone, 'rev-parse', 'HEAD'), bytes = checkoutBytes(clone);
-  writeFileSync(join(upstream, 'apps/workbench/scripts/restart.sh'), '#!/usr/bin/env sh\nexit 1\n');
+  writeFileSync(join(upstream, 'apps/workbench/scripts/restart.sh'), failedSwitch);
   advanceUpstream('cannot-start-candidate');
   const failed = runUpdater(clone);
   assert.equal(failed.status, 0, failed.stderr);
@@ -372,7 +397,22 @@ test('a failed first service switch can restart the untouched original checkout'
   assert.deepEqual(checkoutBytes(clone), bytes);
   assert.match(readFileSync(join(home, '.config/systemd/user/loopx-workbench.service.d/90-loopx-workbench-release.conf'), 'utf8'),
     new RegExp(`^WorkingDirectory=${oldWorkdir}$`, 'm'));
-  assert.match(readFileSync(join(state, 'restart.log'), 'utf8'), /restart --no-build/);
+  assert.equal(existsSync(join(state, 'restart.log')), false, 'never execute the legacy restart helper');
+  assert.match(readFileSync(join(state, 'systemctl.log'), 'utf8'), /^--user restart loopx-workbench$/m);
+});
+
+test('a partial idle check on a live replacement never restarts it during rollback', t => {
+  const { home, state, upstream, clone, advanceUpstream, runUpdater } = makeFixture(t);
+  writeFileSync(join(upstream, 'apps/workbench/scripts/restart.sh'), failedSwitch);
+  writeFileSync(join(state, 'archive-refused'), '');
+  const next = advanceUpstream('incomplete-replacement-activity');
+  const result = runUpdater(clone);
+  assert.match(result.stdout, /^fail .*rollback failed/m, result.stdout);
+  assert.doesNotMatch(result.stdout, /back on |rolled back/);
+  assert.equal(readFileSync(join(state, 'observed'), 'utf8'), 'running\nrefused\n');
+  assert.equal(existsSync(join(state, 'restart.log')), false);
+  assert.doesNotMatch(readFileSync(join(state, 'systemctl.log'), 'utf8'), /--user (re)?start /);
+  assert.equal(readFileSync(join(state, 'running-cwd'), 'utf8').trim(), join(home, '.local/share/loopx-workbench-' + next));
 });
 
 test('branch selection preserves local-ahead releases and refuses divergent upstream without merging', t => {
@@ -398,7 +438,8 @@ test('an unchanged live process cannot acknowledge a switch even when the socket
   const result = runUpdater(clone);
   assert.match(result.stdout, /^fail .*rolled back/m, result.stdout);
   assert.doesNotMatch(result.stdout, /^done:|^current:/m);
-  assert.equal(readFileSync(join(state, 'restart.log'), 'utf8').trim().split('\n').length, 2);
+  assert.equal(readFileSync(join(state, 'restart.log'), 'utf8').trim(), 'restart --no-build');
+  assert.doesNotMatch(readFileSync(join(state, 'systemctl.log'), 'utf8'), /--user (re)?start /);
 });
 
 test('a release marker alone cannot serve as a current or healthy process readback', t => {

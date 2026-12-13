@@ -23,7 +23,7 @@ if (url.includes('/api/threads') && !process.argv.includes('Authorization: Beare
 }
 const mode = readFileSync(join(state, 'mode'), 'utf8').trim();
 
-if (mode === 'down' || mode === 'downonce') {
+if (mode === 'down' || mode === 'downonce' || (mode === 'archive-down' && url.endsWith('?archived=1'))) {
   if (mode === 'downonce') writeFileSync(join(state, 'mode'), 'up');
   console.error('curl-fake: connection refused (down)');
   process.exit(7);

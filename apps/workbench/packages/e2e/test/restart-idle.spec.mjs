@@ -120,12 +120,23 @@ test('an idle hub is restarted after confirmation polls, without waiting message
   assert.match(f.read('systemctl.log'), /restart .*loopx-workbench/);
 });
 
-test('a hub with nothing listening is restarted right away', async (t) => {
-  const f = await fixture(t, { hub: 'down' });
+test('a stopped unit is started without interrupting a concurrent recovery', async (t) => {
+  const f = await fixture(t, { hub: 'downonce' });
   const result = f.run(['--no-build']);
-  assert.match(result.stdout, /Nothing answers/);
-  assert.match(f.read('systemctl.log'), /restart .*loopx-workbench/);
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  assert.match(f.read('systemctl.log'), /^start .*loopx-workbench/);
 });
+
+for (const hub of ['archive-down', 'down']) {
+  test(`a refused request cannot discard running work (${hub})`, async (t) => {
+    const f = await fixture(t, { hub, threadsScript: RUNNING });
+    if (hub === 'down') writeFileSync(join(f.state, 'pid'), 'live');
+    const result = f.run(['--no-build']);
+    assert.equal(result.status, 1, result.stdout + result.stderr);
+    assert.match(result.stderr, /idle check failed three times/i);
+    assert.equal(f.read('systemctl.log'), '');
+  });
+}
 
 test('a failed systemctl restart fails the script', async (t) => {
   const f = await fixture(t, { threadsScript: IDLE });

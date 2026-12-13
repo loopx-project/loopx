@@ -7,7 +7,7 @@
 #   scripts/restart.sh --no-build  skip `npm run build`
 #
 # Confirm idle twice. Stop after three unreadable polls, but wait for known running work
-# for as long as needed. A hub with nothing listening at all is restarted right away.
+# for as long as needed. Only a confirmed stopped unit can skip both polls.
 #
 # Run from inside the hub (by an agent in one of its threads), it cannot wait in the foreground:
 # its own turn would never finish. It schedules the restart in the background instead, for when
@@ -32,6 +32,7 @@ POLL="${LOOPX_WORKBENCH_RESTART_POLL:-${LOOCHAT_RESTART_POLL:-5}}" # seconds bet
 CLEAN_POLLS="${LOOPX_WORKBENCH_RESTART_CLEAN_POLLS:-${LOOCHAT_RESTART_CLEAN_POLLS:-2}}"
 
 FORCE=0 BUILD=1 BACKGROUND=0
+ACTION=restart
 for arg in "$@"; do
   case "$arg" in
     --force) FORCE=1 ;;
@@ -92,8 +93,8 @@ esac
 BASE="http://$HOST:$PORT"
 
 # Fetches a thread list. Status 0: answered, body on stdout. Status 1: no answer (busy or
-# broken; an unreadable poll cannot authorize a restart). Status 2: nothing listens at $BASE at
-# all, so no turn can be running and restarting is safe. Status 3: access denied.
+# broken; an unreadable poll cannot authorize a restart). Status 2: connection refused.
+# Status 3: access denied. Neither says whether the systemd unit is running.
 fetch_threads() {
   local body rc=0
   body="$(curl --noproxy '*' -sf -m 5 -w '%{http_code}' -H "Authorization: Bearer $TOKEN" "$BASE/api/threads$1")" || rc=$?
@@ -107,7 +108,12 @@ fetch_threads() {
 running_threads() {
   local active archived
   active="$(fetch_threads "")" || return
-  archived="$(fetch_threads "?archived=1")" || return
+  # An active-list response proves that the hub answered. A refused second
+  # connection makes this poll incomplete, even if MainPID changed meanwhile.
+  archived="$(fetch_threads "?archived=1")" || {
+    [ "$?" != 3 ] || return 3
+    return 1
+  }
   # The thread list outgrew the kernel's per-argument limit (~128K), which used to fail exec
   # ("Argument list too long") and read as "no threads running", restarting under active turns.
   # So the lists reach node through stdin, NUL-separated, never through argv.
@@ -132,15 +138,16 @@ running_threads() {
 }
 
 wait_until_idle() {
-  local list rc last="" clean=0 unreadable=0
+  local list rc main last="" clean=0 unreadable=0
   while :; do
     rc=0
     list="$(running_threads)" || rc=$?
     if [ "$rc" -eq 3 ]; then
       die "Hub rejected the idle check. Check the service and its .env settings before restarting."
     fi
-    if [ "$rc" -eq 2 ]; then
-      say "Nothing answers at $BASE; restarting brings the hub back."
+    if [ "$rc" -eq 2 ] && main="$(systemctl --user show -p MainPID --value "$NAME")" && [ "$main" = 0 ]; then
+      # Start is idempotent if the service recovers before systemd takes the job.
+      ACTION=start
       return 0
     fi
     [ "$rc" -ne 0 ] || unreadable=0
@@ -202,10 +209,10 @@ if [ "$BACKGROUND" = 1 ]; then
   exec 9>"$STATE_DIR/restart.lock"
   flock -n 9 || { say "A restart is already scheduled."; exit 0; }
   wait_until_idle
-  say "Restarting $NAME."
+  say "Requesting $ACTION for $NAME."
   # --no-block: restarting stops this process too (it lives in the service's cgroup); the job
   # itself belongs to systemd and finishes regardless.
-  systemctl --user restart --no-block "$NAME"
+  systemctl --user "$ACTION" --no-block "$NAME"
   exit 0
 fi
 
@@ -244,6 +251,6 @@ fi
 if [ "$FORCE" = 0 ]; then
   wait_until_idle
 fi
-say "Restarting $NAME."
-systemctl --user restart "$NAME"
+say "Requesting $ACTION for $NAME."
+systemctl --user "$ACTION" "$NAME"
 check_health

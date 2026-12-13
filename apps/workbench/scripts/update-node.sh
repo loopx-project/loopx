@@ -109,7 +109,7 @@ running_from() {
 }
 serving() {
   [ "$(systemctl --user show -p WorkingDirectory --value "$service")" = "$1" ] \
-    && curl -sf -m 2 --unix-socket "$socket" http://localhost/api/health >/dev/null 2>&1 \
+    && curl --noproxy '*' -sf -m 2 --unix-socket "$socket" http://localhost/api/health >/dev/null 2>&1 \
     && running_from "$1"
 }
 
@@ -145,26 +145,46 @@ if ! ( cd "$snap" && npm install --no-audit --no-fund >/dev/null 2>&1 && npm run
   fail "build failed; the running daemon was left alone"
 fi
 
-# Its own turns end first, the way restart.sh waits for this hub's.
+# The detached updater must work across releases, including when the old
+# restart helper cannot distinguish a partial poll from a stopped service.
+node_activity() {
+  set --
+  for suffix in '' '?archived=1'; do
+    rc=0
+    body="$(curl --noproxy '*' -sf -m 5 -w '%{http_code}' --unix-socket "$socket" \
+      "http://localhost/api/threads$suffix" 2>/dev/null)" || rc=$?
+    case "$rc:$body" in
+      22:401|22:403) echo denied; return ;;
+      0:*200) set -- "$@" "${body%200}" ;;
+      *) echo '?'; return ;;
+    esac
+  done
+  # Keep both lists out of argv, including when a response exceeds ARG_MAX.
+  printf '%s\0' "$@" | node -e '
+    let buf = "";
+    process.stdin.setEncoding("utf8");
+    process.stdin.on("data", chunk => buf += chunk);
+    process.stdin.on("end", () => {
+      try {
+        const docs = buf.split("\0");
+        if (docs.length !== 3 || docs.pop() !== "") throw Error();
+        let busy = 0;
+        for (const doc of docs) {
+          const threads = JSON.parse(doc);
+          if (!Array.isArray(threads)) throw Error();
+          for (const t of threads) {
+            if (!["idle", "running", "error"].includes(t?.status)) throw Error();
+            if (t.status === "running" || t.loopx?.handoffInProgress === true) busy++;
+          }
+        }
+        console.log(busy);
+      } catch { console.log("?"); }
+    });' || echo '?'
+}
 busy_seen=''
 unreadable=0
 while :; do
-  busy="$(curl -sf -m 5 -w '%{http_code}' --unix-socket "$socket" http://localhost/api/threads 2>/dev/null \
-    | node -e '
-      let body = "";
-      process.stdin.setEncoding("utf8");
-      process.stdin.on("data", chunk => body += chunk);
-      process.stdin.on("end", () => {
-        const code = body.slice(-3);
-        if (code === "401" || code === "403") return console.log("denied");
-        if (code !== "200") return console.log("?");
-        try {
-          const threads = JSON.parse(body.slice(0, -3));
-          if (!Array.isArray(threads) || threads.some(t => !["idle", "running", "error"].includes(t?.status)))
-            return console.log("?");
-          console.log(threads.filter(t => t.status === "running" || t.loopx?.handoffInProgress === true).length);
-        } catch { console.log("?"); }
-      });' || echo '?')"
+  busy="$(node_activity)"
   case "$busy" in
     denied) fail "the node rejected the idle check; check the service socket and its settings" ;;
     '?')
@@ -225,34 +245,26 @@ healthy() {
 }
 restore_service() {
   [ "$(systemctl --user show -p WorkingDirectory --value "$service")" = "$workdir" ] || return 1
-  pid="$(systemctl --user show -p MainPID --value "$service")" || return 1
-  case "$pid" in
-    0)
-      # A stopped unit has no activity to drain. Start is idempotent if it came back meanwhile.
-      systemctl --user start "$service" ;;
+  previous_pid="$(systemctl --user show -p MainPID --value "$service")" || return 1
+  case "$previous_pid" in
+    0) systemctl --user start "$service" ;;
     ''|*[!0-9]*) return 1 ;;
     *)
-      # A live replacement still requires the old checkout's idle-aware restart.
-      # Bound the helper itself: older releases can poll an invalid IPv6 URL forever.
-      node -e '
-        const result = require("node:child_process").spawnSync(process.argv[1], ["--no-build"],
-          { stdio: "inherit", timeout: 180_000 });
-        if (result.error || result.status !== 0) process.exit(1);
-      ' "$workdir/scripts/restart.sh" ;;
+      # The old process may still be serving. Leave it up even if the
+      # candidate claimed to have restarted successfully.
+      if running_from "$workdir"; then return 0; fi
+      # Only replace this exact candidate after two complete idle polls.
+      # A busy or unreadable service needs attention, never a forced restart.
+      running_from "$snap" && [ "$pid" = "$previous_pid" ] \
+        && [ "$(node_activity)" = 0 ] && sleep 1 && [ "$(node_activity)" = 0 ] \
+        && running_from "$snap" && [ "$pid" = "$previous_pid" ] \
+        && [ "$(systemctl --user show -p WorkingDirectory --value "$service")" = "$workdir" ] \
+        && systemctl --user restart "$service" ;;
   esac
 }
 put_back() {
-  # The new script can reject an unreadable idle check before touching the old process.
-  # Check its live directory before restoring the pin. A healthy old process can stay up.
-  retained=0
-  if [ "${1:-}" = switch_failed ] && running_from "$workdir"; then retained=1; fi
   [ -n "$workdir" ] && pin_write "$workdir" && systemctl --user daemon-reload \
-    || fail "rollback failed; check the $service service before retrying"
-  if [ "$retained" = 1 ]; then
-    serving "$workdir" || fail "rollback failed; check the $service service before retrying"
-    return
-  fi
-  restore_service && healthy "$workdir" \
+    && restore_service && healthy "$workdir" \
     || fail "rollback failed; check the $service service before retrying"
 }
 
@@ -266,7 +278,7 @@ if [ -f "$pin" ]; then
 fi
 pin_write "$snap" || fail "cannot pin the new release"
 if ! systemctl --user daemon-reload || ! "$snap/scripts/restart.sh" --no-build; then
-  put_back switch_failed
+  put_back
   fail "the switch failed; back on ${workdir##*/}"
 fi
 if ! healthy "$snap"; then
