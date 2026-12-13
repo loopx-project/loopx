@@ -267,6 +267,14 @@ function mergePersistedPause(
   }
 }
 
+function optionalFileMayExist(file: string): boolean {
+  try {
+    return statSync(file, { throwIfNoEntry: false }) !== undefined
+  } catch {
+    return true
+  }
+}
+
 function clearOptionalPauseFile(
   file: string,
   sessionId: string,
@@ -349,17 +357,29 @@ export function writePersistedErrorPause(
     return { ok: false, durable: fallbackWritten, throughSeq, updatedAt, fallbackWritten }
   }
 
-  // Clearing a pause requires primary write + readback AND removing or clearing every fallback marker.
-  const primaryCleared = writeAndVerifyPauseFile(primary, session.id, throughSeq, false, updatedAt)
-  const fallbackCleared = primaryCleared
-    ? clearOptionalPauseFile(fallback, session.id, throughSeq, updatedAt)
-    : false
-  const logDirCleared = primaryCleared
+  // Clearing a pause uses a two-phase commit so a failed fallback cleanup never commits
+  // a newer primary `paused=false` record that would override an unremoved pause across restart:
+  // 1. Anchor `paused=true` on primary when any secondary file may exist (proving primary is
+  //    writable without discarding fallback pause protection).
+  // 2. Remove or clear every secondary marker.
+  // 3. Commit primary `paused=false` with readback verification only after all fallbacks succeed.
+  const hasSecondary = optionalFileMayExist(fallback) || optionalFileMayExist(logDirFallback)
+  const primaryAnchored = !hasSecondary
+    || writeAndVerifyPauseFile(primary, session.id, throughSeq, true, updatedAt)
+  if (!primaryAnchored) {
+    return { ok: false, durable: false, throughSeq, updatedAt, fallbackWritten: false }
+  }
+  const fallbackCleared = clearOptionalPauseFile(fallback, session.id, throughSeq, updatedAt)
+  const logDirCleared = fallbackCleared
     ? clearOptionalPauseFile(logDirFallback, session.id, throughSeq, updatedAt)
     : false
-  const ok = primaryCleared && fallbackCleared && logDirCleared
-  if (ok) unverifiedPauseLatch.delete(key)
-  return { ok, durable: ok, throughSeq, updatedAt, fallbackWritten: false }
+  if (!fallbackCleared || !logDirCleared) {
+    return { ok: false, durable: false, throughSeq, updatedAt, fallbackWritten: false }
+  }
+  const commitAt = hasSecondary ? nextPauseTimestamp() : updatedAt
+  const primaryCleared = writeAndVerifyPauseFile(primary, session.id, throughSeq, false, commitAt)
+  if (primaryCleared) unverifiedPauseLatch.delete(key)
+  return { ok: primaryCleared, durable: primaryCleared, throughSeq, updatedAt: commitAt, fallbackWritten: false }
 }
 
 /**

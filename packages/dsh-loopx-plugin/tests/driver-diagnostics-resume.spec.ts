@@ -1117,6 +1117,118 @@ describe('DSH driver diagnostics and restart resume (#9299)', () => {
     await primaryWriteDriver.dispose()
     expect((JSON.parse(await readFile(primaryPausePath, 'utf8')) as { paused: boolean }).paused).toBe(false)
 
+    // Exact regression: pause lands in fallback file (primary 0o500), then permissions swap
+    // (primary 0o700, fallback dir 0o500, logs/ writable). GoalBar Start must fail closed without
+    // committing a newer primary paused=false record: 0 queued now, cold restart STILL skips, and
+    // after restoring fallback dir 0o700, retrying GoalBar Start queues exactly once and unblocks restart.
+    const fallbackSwapHome = await makeTempHome('dsh-fallback-clear-fail-')
+    const swapSession = makeTestAgent('sess-fallback-clear-fail', {
+      events: [makeSkillInvocationEvent(1), makeTurnEndEvent(2, 'completed')],
+    })
+    const swapPrimaryDir = dirname(errorPauseFile(fallbackSwapHome, swapSession.session)!)
+    const swapFallbackPath = errorPauseFallbackFile(fallbackSwapHome, swapSession.session)!
+    const swapFallbackDir = dirname(swapFallbackPath)
+    await mkdir(swapPrimaryDir, { recursive: true })
+    await chmod(swapPrimaryDir, 0o500)
+    restoredModes.push({ path: swapPrimaryDir, mode: 0o700 }, { path: swapFallbackDir, mode: 0o700 })
+
+    const swapPauseDriver = new LoopXContinuationDriver({
+      isLiveAgent: () => true,
+      errorPauseHome: fallbackSwapHome,
+      diagnosticHome: fallbackSwapHome,
+      runner: makeRunner({ shouldRun: false }),
+      retryDelaysMs: [0, 0],
+    })
+    swapPauseDriver.observeAgent(swapSession.agent)
+    swapPauseDriver.onAgentError(swapSession.agent)
+    await swapPauseDriver.dispose()
+    expect((await stat(swapFallbackPath)).isFile()).toBe(true)
+
+    // Swap permissions: primary writable (0o700), fallback dir read-only (0o500), logs/ writable.
+    await chmod(swapPrimaryDir, 0o700)
+    await chmod(swapFallbackDir, 0o500)
+    clearInProcessUnverifiedPauseLatch()
+
+    const swapLive = makeTestAgent('sess-fallback-clear-fail', {
+      events: [makeSkillInvocationEvent(1), makeTurnEndEvent(2, 'completed')],
+    })
+    const swapStartDriver = new LoopXContinuationDriver({
+      isLiveAgent: () => true,
+      errorPauseHome: fallbackSwapHome,
+      diagnosticHome: fallbackSwapHome,
+      runner: makeRunner({ shouldRun: true }),
+      makeTurnInstanceId: () => 'turn-fallback-clear-retry',
+      retryDelaysMs: [0, 0],
+    })
+    swapStartDriver.observeAgent(swapLive.agent)
+    const failedFallbackClear = await swapStartDriver.evaluateActivatedSession({
+      agent: swapLive.agent,
+      session: swapLive.session,
+    })
+    expect(failedFallbackClear).toEqual({ kind: 'unavailable', reason: 'evaluation_unavailable' })
+    await swapStartDriver.flushDiagnostics()
+    expect(swapLive.nextTurn).toHaveLength(0)
+
+    // Cold restart with cleared in-process latch must STILL skip this session!
+    clearInProcessUnverifiedPauseLatch()
+    const swapCold1 = makeTestAgent('sess-fallback-clear-fail', {
+      events: [makeSkillInvocationEvent(1), makeTurnEndEvent(2, 'completed')],
+    })
+    const swapColdResolved1: string[] = []
+    const swapColdDriver1 = new LoopXContinuationDriver({
+      isLiveAgent: () => false,
+      errorPauseHome: fallbackSwapHome,
+      diagnosticHome: fallbackSwapHome,
+      runner: makeRunner({ shouldRun: true }),
+      retryDelaysMs: [0, 0],
+    })
+    await swapColdDriver1.resumePersistedSessions(
+      {
+        async listSessions() { return [{ header: swapCold1.session.header, persisted: true }] },
+        async inspectSession(_id, inspect) { return inspect(swapCold1.session) },
+      },
+      { async resolveAgent(id) { swapColdResolved1.push(String(id)); return { agent: swapCold1.agent } } },
+      () => false,
+      new AbortController().signal,
+    )
+    await swapColdDriver1.dispose()
+    expect(swapColdResolved1).toEqual([])
+
+    // Restore fallback dir permissions and retry GoalBar Start -> queues once and unblocks cold restart.
+    await chmod(swapFallbackDir, 0o700)
+    const retriedFallbackClear = await swapStartDriver.evaluateActivatedSession({
+      agent: swapLive.agent,
+      session: swapLive.session,
+    })
+    expect(retriedFallbackClear).toEqual({ kind: 'applied' })
+    await waitFor(() => swapLive.nextTurn.length === 1)
+    expect(swapLive.nextTurn).toHaveLength(1)
+    await swapStartDriver.dispose()
+    clearInProcessUnverifiedPauseLatch()
+
+    const swapCold2 = makeTestAgent('sess-fallback-clear-fail', {
+      events: [makeSkillInvocationEvent(1), makeTurnEndEvent(2, 'completed')],
+    })
+    const swapColdResolved2: string[] = []
+    const swapColdDriver2 = new LoopXContinuationDriver({
+      isLiveAgent: () => false,
+      errorPauseHome: fallbackSwapHome,
+      diagnosticHome: fallbackSwapHome,
+      runner: makeRunner({ shouldRun: true }),
+      retryDelaysMs: [0, 0],
+    })
+    await swapColdDriver2.resumePersistedSessions(
+      {
+        async listSessions() { return [{ header: swapCold2.session.header, persisted: true }] },
+        async inspectSession(_id, inspect) { return inspect(swapCold2.session) },
+      },
+      { async resolveAgent(id) { swapColdResolved2.push(String(id)); return { agent: swapCold2.agent } } },
+      () => false,
+      new AbortController().signal,
+    )
+    await swapColdDriver2.dispose()
+    expect(swapColdResolved2).toEqual(['sess-fallback-clear-fail'])
+
     // Explicit human user/message with seq > throughSeq also clears a persisted pause across restart.
     const humanRecoverySession = makeTestAgent('sess-human-recovery', {
       events: [makeSkillInvocationEvent(1), makeTurnEndEvent(2, 'completed')],
