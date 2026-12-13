@@ -739,6 +739,34 @@ def test_managed_postcondition_checks_complete_source_before_argv(steward, tmp_p
     assert capture.read_bytes() == after
 
 
+def test_managed_monitor_pins_one_runtime_revision_per_session(steward, tmp_path, monkeypatch):
+    from unittest.mock import patch
+
+    from loopx.agent_registry import load_goal_from_registry
+    from loopx.capabilities.native_chat.steward_monitor_pump import pump_managed_session_monitors
+    from loopx.control_plane import effect_runtime
+
+    _, first, actor, _, _, capture = managed_fixture(steward, tmp_path, monkeypatch)
+    _, runtime, *_ = steward
+    goal = load_goal_from_registry(runtime.registry_path, actor["goal_id"])
+    second, _ = runtime.open_session(
+        goal_id=actor["goal_id"], agent_id="codex", work_dir=Path(goal["repo"]),
+        objective="Observe a separate session", mode="new", managed_agent_id=actor["agent_id"],
+    )
+    ids = {first["session_id"], second["session_id"]}
+    assert len(ids) == 2
+    before = capture.read_bytes()
+    with patch.object(effect_runtime, "_runtime_fingerprint", wraps=effect_runtime._runtime_fingerprint) as resolve:
+        assert not pump_managed_session_monitors(runtime)
+        assert all("session." + sid in runtime._steward_monitor_next_check for sid in ids)
+        assert not runtime._steward_monitor_failure_state
+        assert resolve.call_count == len(ids)
+        # A second, throttled tick must not resolve a revision or start a host.
+        assert not pump_managed_session_monitors(runtime)
+        assert resolve.call_count == len(ids)
+    assert capture.read_bytes() == before
+
+
 @pytest.mark.parametrize("provider", ["sqlite"])
 @pytest.mark.parametrize("goal_only", [False], ids=["todo"])
 def test_managed_turn_http_correlates_readback_without_accepting_commands(steward, tmp_path, monkeypatch, provider, goal_only):
@@ -783,9 +811,16 @@ def test_managed_turn_http_correlates_readback_without_accepting_commands(stewar
         assert not [json.loads(line) for line in capture.read_bytes()[len(before):].splitlines()
                     if json.loads(line)["method"] in {"thread/start", "turn/start"}]
         before = capture.read_bytes()
-        assert request()[1]["available"]
+        from unittest.mock import patch
+        from loopx.control_plane import effect_runtime
+
+        # Both GETs inspect the real provider. Keep the runtime revision local to one request.
+        with patch.object(effect_runtime, "_runtime_fingerprint", wraps=effect_runtime._runtime_fingerprint) as resolve:
+            assert request()[1]["available"]
+            assert resolve.call_count == 1
+            inspection = request(suffix="?agent_id=" + actor["agent_id"])[1]
+            assert resolve.call_count == 2
         preview = {"agent_id": actor["agent_id"], "prepare_continuation": True}
-        inspection = request(suffix="?agent_id=" + actor["agent_id"])[1]
         assert inspection["can_prepare_continuation"] is True and inspection["continue_goal"] is False
         assert request(preview, origin="https://foreign.example")[0] == 403
         assert request({**preview, "workspace": "elsewhere"})[0] == 409

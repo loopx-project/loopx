@@ -1,8 +1,5 @@
 from __future__ import annotations
 
-from .capabilities.machine_configuration.verify_tree_packs import (
-    VerifyTreePacksAcceptanceHttpMixin,
-)
 from .control_plane.goals.acceptance_http import GoalAcceptanceRequestMixin
 
 import json
@@ -1667,10 +1664,10 @@ class ChatRequestHandler(
         with effect_runtime_request_scope():
             if self._dispatch_chat_queue(path, apply=False):
                 return
+            if len(parts) == 5 and parts[:3] == ["api", "chat", "sessions"] and parts[4] == "native-turn":
+                return self._managed_native_turn(parts[3])
         if len(parts) == 5 and parts[:3] == ["api", "chat", "sessions"] and parts[4] == "oar-status":
             return self._session_oar_status(parts[3])
-        if len(parts) == 5 and parts[:3] == ["api", "chat", "sessions"] and parts[4] == "native-turn":
-            return self._managed_native_turn(parts[3])
         if len(parts) == 5 and parts[:3] == ["api", "chat", "sessions"] and parts[4] == "loopx":
             return handle_loopx_request(self, parts[3])
         if len(parts) == 4 and parts[:3] == ["api", "chat", "sessions"]:
