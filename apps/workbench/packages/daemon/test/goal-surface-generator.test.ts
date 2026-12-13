@@ -22,20 +22,24 @@ function harness() {
   const loops = new ProductLoopsService({ dataDir });
   const personal = { agent: 'personal', model: 'personal-model' } as { agent: string | null; model: string | null };
   const discovery = { agent: 'discovery', model: 'discovery-model' } as typeof personal;
-  const agents = [{ id: 'missing', available: false }, { id: 'hidden', available: true, hidden: true }, { id: 'visible', available: true }];
+  const agents = [{ id: 'missing', available: false }, { id: 'hidden', available: true, hidden: true },
+    { id: 'visible', available: true }, { id: 'personal', available: true }];
   const calls: Parameters<ThreadManager['askOnce']>[] = [];
   const events: SurfaceChange[] = [];
   const env = { viewers: 1, now: 0, reply: async () => valid };
+  const manager = {
+    personal: { settings: () => personal }, listAgents: async () => agents,
+    listModels: async (agent: string) => agent === 'personal' ? [{ id: 'personal-model', isDefault: true }] : [],
+  } as unknown as ThreadManager;
   const generator = new GoalSurfaceGenerator({
-    loops,
-    manager: { personal: { settings: () => personal }, listAgents: async () => agents } as unknown as ThreadManager,
+    loops, manager,
     store: { hubSetting: <T>() => discovery as T },
     now: () => env.now,
     activeStreamClients: () => env.viewers,
     ask: async (...args) => { calls.push(args); return env.reply(); },
   });
   const off = loops.subscribeSurface(event => events.push(event), generator);
-  return { generator, loops, store: loops.surfaceStore, dataDir, personal, discovery, agents, calls, events, off, env };
+  return { generator, manager, loops, store: loops.surfaceStore, dataDir, personal, discovery, agents, calls, events, off, env };
 }
 
 test('raw and fenced replies persist normalized layouts, metadata, and a bounded instruction-isolated prompt', async () => {
@@ -92,7 +96,7 @@ test('resolution preserves agent/model pairs and falls back through visible avai
   await generator.generate('discovery');
   discovery.agent = null;
   await generator.generate('fallback');
-  agents.pop();
+  agents.length = 2;
   await assert.rejects(generator.generate('none'), { status: 409, message: 'no_surface_agent' });
   assert.deepEqual(calls.map(([agent, , opts]) => [agent, opts?.model]), [
     ['explicit', 'explicit-model'], ['linked', 'linked-model'], ['personal', 'personal-model'],
@@ -156,6 +160,55 @@ test('reset or a newer write during generation wins over the late answer', async
     await assert.rejects(flight);
     assert.equal(store.readOverride('g', 'explore').authoredBy, reset ? undefined : 'inspector');
   }
+});
+
+test('default discovery reserves the first flight and normalizes whitespace, omitted model and opt-in', async () => {
+  const { generator, manager, store, env, calls } = harness();
+  const discovery = Promise.withResolvers<Awaited<ReturnType<ThreadManager['listModels']>>>();
+  manager.listModels = () => discovery.promise;
+  store.setReactiveEnabled('g', true);
+  const reply = Promise.withResolvers<string>();
+  env.reply = () => reply.promise;
+  const first = generator.generate('g', { agent: ' personal ', model: null, instruction: ' wide ' });
+  const same = generator.generate('g', { agent: 'personal', model: ' personal-model ', instruction: 'wide', reactive: true });
+  const conflict = generator.generate('g', { instruction: 'wide', reactive: false });
+  discovery.resolve([{ id: 'personal-model', label: 'Personal', isDefault: true }]);
+  await assert.rejects(conflict, { status: 409, message: 'generation_conflict' });
+  reply.resolve(valid);
+  assert.deepEqual((await Promise.all([first, same])).map(r => r.deduped), [false, true]);
+  assert.equal(calls.length, 1);
+  assert.equal(store.readOverride('g', 'explore').generatorModel, 'personal-model');
+});
+
+test('closing the Goal during model discovery cancels refresh without spending its budget', async () => {
+  const { generator, manager, loops, env, calls } = harness();
+  const loop = await loops.create({ goalId: 'g', template: 'custom', runInitialProbe: false });
+  await generator.generate('g', { reactive: true });
+  await loops.ingestSignal(loop.id, { title: 'new' });
+  const models = manager.listModels;
+  manager.listModels = async agent => { env.viewers = 0; return models(agent); };
+  await generator.maybeGenerateReactive('g');
+  assert.equal(calls.length, 1);
+  manager.listModels = models;
+  env.viewers = 1;
+  await generator.maybeGenerateReactive('g');
+  assert.equal(calls.length, 2);
+});
+
+test('a one-off manual generation cannot replace the authorized reactive pair', async () => {
+  const { generator, manager, loops, calls } = harness();
+  const loop = await loops.create({ goalId: 'g', template: 'custom', runInitialProbe: false });
+  await generator.generate('g', { reactive: true });
+  manager.listModels = async () => [{ id: 'other', label: 'Other' }];
+  await generator.generate('g', { agent: 'visible', model: 'other' });
+  await loops.ingestSignal(loop.id, { title: 'new' });
+  await generator.maybeGenerateReactive('g');
+  assert.equal(calls.length, 2);
+  assert.equal(generator.statusOf('g', 'explore').error, 'reactive_authorization_changed');
+  await generator.generate('g', { agent: 'visible', model: 'other', reactive: true });
+  await loops.ingestSignal(loop.id, { title: 'another' });
+  await generator.maybeGenerateReactive('g');
+  assert.equal(calls.length, 4);
 });
 
 test('reactive generation requires opt-in, an active override, a structural change and a viewer', async () => {

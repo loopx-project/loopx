@@ -1240,6 +1240,42 @@ test('live metadata and stream data are checked independently of the surface lay
   assert.deepEqual(await new Api('').generateGoalSurface('g/a', opts, signal), envelope);
 });
 
+test('only a visible reactive Goal view subscribes, and leaving the view cancels the stream', async context => {
+  const globals = globalThis as Record<string, unknown>;
+  const saved = globals.document;
+  const page = Object.assign(new EventTarget(), { hidden: false });
+  globals.document = page;
+  context.after(() => { globals.document = saved; });
+  const api = new Api('');
+  const streams: { path: string; signal: AbortSignal }[] = [];
+  const goalId = 'g/a & b';
+  let reactive = false;
+  context.mock.method(globalThis, 'fetch', async () => Response.json({ goalId, reactive }));
+  context.mock.method(api, 'stream', async (path: string, _: unknown, signal: AbortSignal) => {
+    streams.push({ path, signal });
+    await new Promise(resolve => signal.addEventListener('abort', resolve, { once: true }));
+  });
+  const view = new AbortController();
+  await api.getGoalSurface(goalId, undefined, view.signal);
+  reactive = true;
+  await api.getGoalSurface(goalId);
+  await api.getGoalSurface('different', undefined, view.signal);
+  assert.equal(streams.length, 0);
+  await api.getGoalSurface(goalId, undefined, view.signal);
+  assert.equal(streams[0].path, '/api/stream?goalId=g%2Fa%20%26%20b');
+  assert.equal(streams[0].signal.aborted, false);
+  page.hidden = true;
+  page.dispatchEvent(new Event('visibilitychange'));
+  assert.equal(streams[0].signal.aborted, true);
+  page.hidden = false;
+  page.dispatchEvent(new Event('visibilitychange'));
+  assert.equal(streams[1].signal.aborted, false);
+  view.abort();
+  page.dispatchEvent(new Event('visibilitychange'));
+  assert.equal(streams[1].signal.aborted, true);
+  assert.equal(streams.length, 2);
+});
+
 test('Goal Home stays mounted until a validated layout arrives, with confirmed actions and stage-only reset', async context => {
   const globals = globalThis as Record<string, unknown>;
   const savedDocument = globals.document;

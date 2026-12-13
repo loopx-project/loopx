@@ -23,7 +23,7 @@ export type GoalDetailLoader = (goalId: string, stage?: GoalSurfaceStage) => Pro
 export interface StitchLoopRouterDeps {
   loops?: ProductLoopsService;
   generator?: GoalSurfaceGenerator;
-  activeStreamClients?: () => number;
+  activeStreamClients?: (goalId: string) => number;
   goalDetailLoader?: GoalDetailLoader;
   goalDetailTimeoutMs?: number;
   readJson: (req: IncomingMessage) => Promise<any>;

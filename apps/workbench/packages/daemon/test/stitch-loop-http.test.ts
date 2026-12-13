@@ -74,9 +74,9 @@ const surface = {
   components: [{ id: 'root', type: 'Stack', children: ['status'] }, { id: 'status', type: 'StatusBanner', title: 'Custom' }],
 };
 
-async function startApi(probeValue = { current: 3 }, askOnce?: ThreadManager['askOnce'], goalDetailLoader?: GoalDetailLoader) {
+async function startApi(probeValue = { current: 3 }, askOnce?: ThreadManager['askOnce'], goalDetailLoader?: GoalDetailLoader,
+  dataDir = join(scratch, `data-${++count}`)) {
   const repo = makeRepo();
-  const dataDir = join(scratch, `data-${++count}`);
   const service = new ProductLoopsService({
     dataDir,
     probeRunner: async () => probe(probeValue.current),
@@ -92,11 +92,16 @@ async function startApi(probeValue = { current: 3 }, askOnce?: ThreadManager['as
   services.push(service);
   // Unless a test supplies Core detail, routes must still work with local evidence alone.
   const closed = Promise.withResolvers<void>();
+  const clock = { now: 0 };
+  const alpha = { id: 'alpha', available: true };
+  const models = [{ id: 'a', label: 'A', isDefault: true }];
   const manager = {
     askOnce, subscribe: () => () => closed.resolve(),
-    personal: { settings: () => ({ agent: 'local', model: null }) },
+    personal: { settings: () => ({ agent: 'local', model: 'b' }) },
+    listAgents: async () => [alpha, { id: 'local', available: true }],
+    listModels: async (agent: string) => agent === 'alpha' ? models : [{ id: 'b', label: 'B', isDefault: true }],
   } as unknown as ThreadManager;
-  const generator = askOnce ? new GoalSurfaceGenerator({ loops: service, manager }) : undefined;
+  const generator = askOnce ? new GoalSurfaceGenerator({ loops: service, manager, now: () => clock.now }) : undefined;
   const server = createHttpServer({
     manager, generator,
     loops: service,
@@ -122,7 +127,7 @@ async function startApi(probeValue = { current: 3 }, askOnce?: ThreadManager['as
     return payload;
   }
 
-  return { service, api, base, dataDir, repo, values: probeValue, closed: closed.promise };
+  return { service, api, base, dataDir, repo, values: probeValue, closed: closed.promise, clock, alpha, models, generator };
 }
 
 test('Goal surface HTTP roundtrip: synthesized, PUT/GET, actions, validation errors, and DELETE', async () => {
@@ -797,8 +802,50 @@ test('generate and regenerate share validation, metadata and stage-scoped reset;
   assert.equal(calls, 2);
 });
 
-async function readSurfaces(base: string) {
-  const response = await fetch(base + '/api/stream', { signal: AbortSignal.timeout(10_000) });
+for (const change of [{ agent: 'beta' }, { model: 'b' }, { reactive: false }, { instruction: '' }]) {
+  test(`concurrent generate joins equal options and rejects a different ${Object.keys(change)[0]} before the first reply`, async t => {
+    const started = Promise.withResolvers<void>();
+    const reply = Promise.withResolvers<string>();
+    const calls: Parameters<ThreadManager['askOnce']>[] = [];
+    const { api, service, generator } = await startApi(undefined, async (...args) => {
+      calls.push(args);
+      started.resolve();
+      return reply.promise;
+    });
+    const path = '/api/loopx/goal-surfaces/concurrent';
+    const body = { instruction: 'wide', agent: 'alpha', model: 'a', reactive: true };
+    const first = api(path + '/generate', { body });
+    await started.promise;
+    const entered = Promise.withResolvers<void>();
+    const generate = generator!.generate.bind(generator);
+    t.mock.method(generator!, 'generate', (...args: Parameters<typeof generate>) => {
+      entered.resolve();
+      return generate(...args);
+    });
+    const same = api(path + '/generate', { body });
+    await entered.promise;
+    try {
+      const conflict = await Promise.race([
+        api(path + '/generate', { body: { ...body, ...change }, status: 409 }),
+        new Promise<never>((_, reject) => setTimeout(() => reject(new Error('conflict waited for the model')), 2000).unref()),
+      ]);
+      assert.equal(conflict.code, 'generation_conflict');
+    } finally {
+      reply.resolve(JSON.stringify(surface));
+    }
+    assert.equal((await first).deduped, false);
+    assert.equal((await same).deduped, true);
+    const saved = await api(path);
+    assert.deepEqual([saved.revision, saved.reactive, saved.generation.agent, saved.generation.model], [1, true, 'alpha', 'a']);
+    const record = service.surfaceStore.readOverride('concurrent', 'explore');
+    assert.deepEqual([record.revision, record.generatorAgent, record.generatorModel], [1, 'alpha', 'a']);
+    assert.deepEqual(calls.map(([agent, , opts]) => [agent, opts?.model]), [['alpha', 'a']]);
+  });
+}
+
+async function readSurfaces(base: string, goalId?: string) {
+  const path = '/api/stream' + (goalId ? '?goalId=' + encodeURIComponent(goalId) : '');
+  const response = await fetch(base + path, { signal: AbortSignal.timeout(10_000) });
   assert.equal(response.status, 200);
   const reader = response.body!.pipeThrough(new TextDecoderStream()).getReader();
   let buffer = '';
@@ -872,30 +919,100 @@ test('live SSE carries generation, failure, MCP, inspector and reset through the
   assert.equal(reset.source, 'synthesized');
 });
 
-test('loop changes trigger reactive generation only while an SSE client remains connected', async () => {
+test('only a live subscription to the changed Goal permits refresh, even with other pages connected', async t => {
   let calls = 0;
-  const { service, api, base, closed } = await startApi(undefined, async () => { calls++; return JSON.stringify(surface); });
-  const first = await service.create({ goalId: 'watching', template: 'custom', runInitialProbe: false });
-  const second = await service.create({ goalId: 'away', template: 'custom', runInitialProbe: false });
-  for (const goal of ['watching', 'away']) {
-    await api('/api/loopx/goal-surfaces/' + goal + '/generate', { body: { reactive: true } });
-  }
-  assert.equal(calls, 2);
-  const stream = await readSurfaces(base);
+  const { service, api, base, closed, clock } = await startApi(undefined, async () => { calls++; return JSON.stringify(surface); });
+  const goal = 'watching/a & b';
+  const first = await service.create({ goalId: goal, template: 'custom', runInitialProbe: false });
+  await api('/api/loopx/goal-surfaces/' + encodeURIComponent(goal) + '/generate', { body: { reactive: true } });
+  const other = await readSurfaces(base, 'other');
+  t.after(() => other.close());
+  const ingest = (title: string) => api(`/api/loopx/stitch-loops/${first.id}/ingest`, { body: { title } });
+  await ingest('only another Goal is open');
+  assert.equal(calls, 1);
+  const general = await readSurfaces(base);
+  t.after(() => general.close());
+  await ingest('general stream');
+  assert.equal(calls, 1);
+  const stream = await readSurfaces(base, goal);
   try {
-    await service.ingestSignal(first.id, { title: 'new' });
+    await ingest('new');
     let event = await stream.next();
     while (event.status === 'ready') event = await stream.next();
     assert.equal(event.status, 'generating');
     assert.equal((await stream.next()).status, 'ready');
-    assert.equal(calls, 3);
+    assert.equal(calls, 2);
   } finally {
     await stream.close();
   }
   await closed;
-  await service.ingestSignal(second.id, { title: 'unwatched' });
-  await new Promise(resolve => setImmediate(resolve));
-  assert.equal(calls, 3);
+  clock.now += 60_000;
+  await ingest('unwatched again');
+  assert.equal(calls, 2);
+});
+
+for (const missing of ['agent', 'model']) {
+  test(`reactive HTTP generation pins the chosen pair and stops for an unavailable ${missing}`, async t => {
+    const calls: unknown[] = [];
+    const { api, base, service, clock, alpha, models } = await startApi(undefined, async (agent, _, opts) => {
+      calls.push([agent, opts?.model]);
+      return JSON.stringify(surface);
+    });
+    const loop = await service.create({ goalId: 'pinned', template: 'custom', runInitialProbe: false });
+    const path = '/api/loopx/goal-surfaces/pinned';
+    await api(path + '/generate', { body: { agent: 'alpha', model: 'a', reactive: true } });
+    const stream = await readSurfaces(base, 'pinned');
+    t.after(() => stream.close());
+    for (let i = 1; i <= 3; i++) {
+      clock.now += 60_000;
+      if (i === 3) {
+        if (missing === 'agent') alpha.available = false;
+        else models[0].id = 'replacement';
+      }
+      await api(`/api/loopx/stitch-loops/${loop.id}/ingest`, { body: { title: 'change ' + i } });
+      const saved = await api(path);
+      assert.equal(saved.revision, Math.min(i + 1, 3));
+      if (i === 3) {
+        assert.equal(saved.generation.status, 'failed');
+        assert.equal(saved.generation.error, `reactive_${missing}_unavailable`);
+      }
+    }
+    assert.deepEqual(calls, Array(3).fill(['alpha', 'a']));
+  });
+}
+
+test('six rolling HTTP refreshes still block the seventh after reopening the same storage', async t => {
+  const calls: unknown[] = [];
+  const ask: ThreadManager['askOnce'] = async (agent, _, opts) => {
+    calls.push([agent, opts?.model]);
+    return JSON.stringify(surface);
+  };
+  const first = await startApi(undefined, ask);
+  const loop = await first.service.create({ goalId: 'budget', template: 'custom', runInitialProbe: false });
+  const path = '/api/loopx/goal-surfaces/budget';
+  const ingest = `/api/loopx/stitch-loops/${loop.id}/ingest`;
+  await first.api(path + '/generate', { body: { agent: 'alpha', model: 'a', reactive: true } });
+  const stream = await readSurfaces(first.base, 'budget');
+  t.after(() => stream.close());
+  for (let i = 0; i < 6; i++) {
+    first.clock.now = i * 60_000;
+    await first.api(ingest, { body: { title: 'change ' + i } });
+    assert.equal(calls.length, i + 2);
+  }
+  first.clock.now += 60_000;
+  await first.api(ingest, { body: { title: 'limited' } });
+  assert.equal(calls.length, 7);
+  const reopened = await startApi(undefined, ask, undefined, first.dataDir);
+  reopened.clock.now = first.clock.now;
+  const next = await readSurfaces(reopened.base, 'budget');
+  t.after(() => next.close());
+  await reopened.api(ingest, { body: { title: 'still limited' } });
+  assert.equal((await reopened.api(path)).revision, 7);
+  assert.equal(calls.length, 7);
+  reopened.clock.now = 3_600_000;
+  await reopened.api(ingest, { body: { title: 'one slot freed' } });
+  assert.equal((await reopened.api(path)).revision, 8);
+  assert.deepEqual(calls, Array(8).fill(['alpha', 'a']));
 });
 
 test('Goal surfaces read scoped Core trees independently of status and never forward tree writes', async t => {

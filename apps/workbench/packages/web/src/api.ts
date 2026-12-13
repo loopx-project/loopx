@@ -2401,8 +2401,35 @@ export class Api {
   }
 
   /** The surface of a Goal: the one saved for its stage, or the one the daemon made. */
-  getGoalSurface(goalId: string, stage?: GoalSurfaceStage, signal?: AbortSignal): Promise<GoalSurfaceEnvelope> {
-    return this.request('GET', `/api/loopx/goal-surfaces/${encodeURIComponent(goalId)}${stage ? `?stage=${encodeURIComponent(stage)}` : ''}`, undefined, { signal });
+  async getGoalSurface(goalId: string, stage?: GoalSurfaceStage, signal?: AbortSignal): Promise<GoalSurfaceEnvelope> {
+    const result = await this.request<GoalSurfaceEnvelope>('GET', `/api/loopx/goal-surfaces/${encodeURIComponent(goalId)}${stage ? `?stage=${encodeURIComponent(stage)}` : ''}`, undefined, { signal });
+    if (!this.demo && signal && !signal.aborted && result.goalId === goalId && result.reactive === true) {
+      this.watchReactiveGoal(goalId, signal);
+    }
+    return result;
+  }
+
+  // The renderer aborts this read's signal on navigation or replacement. The app-wide stream
+  // already delivers changes, so this subscription only indicates a visible, opted-in Goal.
+  private watchReactiveGoal(goalId: string, signal: AbortSignal): void {
+    if (typeof document === 'undefined') return;
+    let view: AbortController | undefined;
+    let retry: ReturnType<typeof setTimeout> | undefined;
+    const stop = () => {
+      clearTimeout(retry);
+      view?.abort();
+    };
+    const connect = () => {
+      stop();
+      if (signal.aborted || document.hidden) return;
+      const current = view = new AbortController();
+      void this.stream(`/api/stream?goalId=${encodeURIComponent(goalId)}`, () => {}, current.signal)
+        .catch(error => { if (error instanceof AuthError) current.abort(); })
+        .then(() => { if (!current.signal.aborted) retry = setTimeout(connect, 2000); });
+    };
+    signal.addEventListener('abort', stop, { once: true });
+    document.addEventListener('visibilitychange', connect, { signal });
+    connect();
   }
 
   generateGoalSurface(goalId: string, opts: GoalSurfaceGenerateOptions = {}, signal?: AbortSignal): Promise<GoalSurfaceEnvelope> {

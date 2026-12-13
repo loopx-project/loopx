@@ -5,6 +5,7 @@ import {
   type A2UISurfaceSpec, type GoalSurfaceDataModel, type GoalSurfaceStage, type SurfaceListener,
 } from './a2ui-goal-surface.js';
 import { HttpError } from './errors.js';
+import { authorizeReactivePair, reserveReactiveAttempt } from './goal-surface-store.js';
 import type { ProductLoopsService } from './product-loops.js';
 import type { GoalDetailLoader } from './stitch-loop-routes.js';
 import type { Store } from './store.js';
@@ -18,6 +19,14 @@ interface GenerationRequest {
   reactive?: boolean;
 }
 
+type GenerationIdentity = Required<Omit<GenerationRequest, 'stage'>>;
+
+interface GenerationContext {
+  loadDetail?: GoalDetailLoader;
+  reactive?: boolean;
+  reactiveData?: GoalSurfaceDataModel;
+}
+
 export interface GenerationStatus {
   status: 'idle' | 'generating' | 'ready' | 'failed';
   startedAt?: string;
@@ -29,10 +38,10 @@ export interface GenerationStatus {
 
 interface GeneratorOptions {
   loops: ProductLoopsService;
-  manager: Pick<ThreadManager, 'askOnce' | 'listAgents' | 'personal'>;
+  manager: Pick<ThreadManager, 'askOnce' | 'listAgents' | 'listModels' | 'personal'>;
   store?: Pick<Store, 'hubSetting'>;
   ask?: ThreadManager['askOnce'];
-  activeStreamClients?: () => number;
+  activeStreamClients?: (goalId: string) => number;
   now?: () => number;
 }
 
@@ -97,7 +106,7 @@ function generationError(cause: unknown): HttpError {
       code: 'invalid_generated_surface', errors: cause.errors.map(error => error.slice(0, 300)),
     });
   }
-  if (cause instanceof HttpError && cause.details?.code === 'no_surface_agent') return cause;
+  if (cause instanceof HttpError && (cause.details?.code === 'no_surface_agent' || cause.details?.code === 'no_surface_model')) return cause;
   if ((cause instanceof HttpError && cause.status === 504)
     || (cause instanceof Error && (cause.name === 'TimeoutError' || /timed?\s*out/i.test(cause.message)))) {
     return new HttpError(504, 'generation_timeout', { code: 'generation_timeout' });
@@ -106,9 +115,8 @@ function generationError(cause: unknown): HttpError {
 }
 
 export class GoalSurfaceGenerator {
-  private readonly flights = new Map<string, { instruction: string; promise: Promise<void> }>();
+  private readonly flights = new Map<string, { identity: Promise<GenerationIdentity>; promise: Promise<void> }>();
   private readonly statuses = new Map<string, { revision: number; value: GenerationStatus; failedHash?: string }>();
-  private readonly attempts = new Map<string, number[]>();
   private readonly listeners = new Set<SurfaceListener>();
   private readonly now: () => number;
 
@@ -143,51 +151,98 @@ export class GoalSurfaceGenerator {
     return { agent: available.id, model: request.model ?? null };
   }
 
+  private async resolveIdentity(goalId: string, request: GenerationRequest): Promise<GenerationIdentity> {
+    const reactive = request.reactive ?? this.options.loops.surfaceStore.getReactiveEnabled(goalId);
+    const { agent, model } = await this.resolveAgent(goalId, {
+      agent: request.agent?.trim(), model: request.model?.trim() || null,
+    });
+    let effectiveModel = model;
+    if (!model || model === 'default') {
+      const models = await this.options.manager.listModels(agent).catch(() => []);
+      effectiveModel = models.find(item => item.isDefault && item.id !== 'default')?.id ?? model;
+      if (reactive && (!effectiveModel || effectiveModel === 'default')) {
+        throw new HttpError(409, 'no_surface_model', { code: 'no_surface_model' });
+      }
+    }
+    return { agent, model: effectiveModel, reactive, instruction: request.instruction?.trim() ?? '' };
+  }
+
   async generate(goalId: string, request: GenerationRequest = {}, loadDetail?: GoalDetailLoader) {
     const stage = request.stage ?? this.options.loops.currentSurfaceStage(goalId);
     const key = keyOf(goalId, stage);
-    const instruction = request.instruction?.trim() ?? '';
+    const identity = this.resolveIdentity(goalId, request);
     const flight = this.flights.get(key);
     if (flight) {
-      if (instruction && flight.instruction !== instruction) {
+      const [first, next] = await Promise.all([flight.identity, identity]);
+      if (first.instruction !== next.instruction || first.agent !== next.agent
+        || first.model !== next.model || first.reactive !== next.reactive) {
         throw new HttpError(409, 'generation_conflict', { code: 'generation_conflict' });
       }
       await flight.promise;
       return { stage, deduped: true };
     }
-    await this.start(goalId, stage, { ...request, instruction }, loadDetail);
+    // Reserve the flight synchronously, including while agent/model discovery is pending.
+    await this.start(goalId, stage, identity, { loadDetail, reactive: request.reactive });
     return { stage, deduped: false };
   }
 
   async maybeGenerateReactive(goalId: string, activeStreamClients = this.options.activeStreamClients, loadDetail?: GoalDetailLoader): Promise<void> {
     const { loops } = this.options;
     const store = loops.surfaceStore;
-    if (!store.getReactiveEnabled(goalId) || !activeStreamClients || activeStreamClients() <= 0) return;
+    if (!store.getReactiveEnabled(goalId) || !activeStreamClients || activeStreamClients(goalId) <= 0) return;
     const stage = loops.currentSurfaceStage(goalId);
     const key = keyOf(goalId, stage);
     if (this.flights.has(key) || !store.readOverride(goalId, stage).surface) return;
     const detail = await loadDetail?.(goalId, stage);
     const override = store.readOverride(goalId, stage);
-    if (!override.surface || !store.getReactiveEnabled(goalId) || loops.currentSurfaceStage(goalId) !== stage
-      || this.flights.has(key) || activeStreamClients() <= 0) return;
+    const stillWatching = () => store.getReactiveEnabled(goalId) && loops.currentSurfaceStage(goalId) === stage
+      && !this.flights.has(key) && activeStreamClients(goalId) > 0;
+    if (!override.surface || !stillWatching()) return;
     const data = loops.buildGoalSurfaceDataModel(goalId, detail, stage);
     const hash = computeSurfaceStateHash(stage, data);
     if (hash === override.stateHash || hash === this.statuses.get(key)?.failedHash) return;
-    const now = this.now();
-    const attempts = (this.attempts.get(goalId) ?? []).filter(time => now - time < 3_600_000);
-    if (attempts.length >= 6 || (attempts.length && now - attempts.at(-1)! < 60_000)) return;
-    this.attempts.set(goalId, [...attempts, now]);
-    await this.start(goalId, stage, {}, undefined, data).catch(() => { /* Failure is recorded and broadcast. */ });
+    const { generatorAgent: agent, generatorModel: model } = override;
+    const { manager } = this.options;
+    const available = agent && (await manager.listAgents().catch(() => []))
+      .some(item => item.id === agent && item.available && !item.hidden);
+    const validModel = available && model && model !== 'default'
+      && (await manager.listModels(agent, true).catch(() => [])).some(item => item.id === model);
+    if (!stillWatching() || store.readOverride(goalId, stage).revision !== override.revision) return;
+    let error: string;
+    if (!available) error = 'reactive_agent_unavailable';
+    else if (!validModel) error = 'reactive_model_unavailable';
+    else {
+      const result = reserveReactiveAttempt(loops.dataDir, goalId, agent, model, this.now(), override.trigger === 'user_generate');
+      if (result === 'limited') return;
+      if (result === 'reserved') {
+        const identity = Promise.resolve({ agent, model, reactive: true, instruction: '' });
+        return this.start(goalId, stage, identity, { reactiveData: data }).catch(() => { /* Already broadcast. */ });
+      }
+      error = result;
+    }
+    const revision = override.revision ?? 0;
+    this.statuses.set(key, { revision, failedHash: hash, value: {
+      status: 'failed', agent, model, error, finishedAt: new Date(this.now()).toISOString(),
+    } });
+    this.publish({ goalId, stage, status: 'failed', source: override.source, revision,
+      authoredBy: override.authoredBy, stateHash: hash, error });
   }
 
-  private start(goalId: string, stage: GoalSurfaceStage, request: GenerationRequest, loadDetail?: GoalDetailLoader, reactiveData?: GoalSurfaceDataModel) {
+  private publish(change: Parameters<SurfaceListener>[0]) {
+    for (const listener of this.listeners) {
+      try { listener(change); } catch { /* Listener failures cannot change the generation outcome. */ }
+    }
+  }
+
+  private start(goalId: string, stage: GoalSurfaceStage, identity: Promise<GenerationIdentity>, context: GenerationContext) {
     const key = keyOf(goalId, stage);
-    const promise = this.run(goalId, stage, request, loadDetail, reactiveData).finally(() => this.flights.delete(key));
-    this.flights.set(key, { instruction: request.instruction ?? '', promise });
+    const promise = this.run(goalId, stage, identity, context).finally(() => this.flights.delete(key));
+    this.flights.set(key, { identity, promise });
     return promise;
   }
 
-  private async run(goalId: string, stage: GoalSurfaceStage, request: GenerationRequest, loadDetail?: GoalDetailLoader, reactiveData?: GoalSurfaceDataModel) {
+  private async run(goalId: string, stage: GoalSurfaceStage, identity: Promise<GenerationIdentity>, context: GenerationContext) {
+    const { loadDetail, reactive, reactiveData } = context;
     const { loops, manager, ask } = this.options;
     const store = loops.surfaceStore;
     const key = keyOf(goalId, stage);
@@ -198,12 +253,8 @@ export class GoalSurfaceGenerator {
     let stateHash: string | undefined;
     const publish = (phase: 'generating' | 'failed', error?: string) => {
       this.statuses.set(key, { revision, value: status, failedHash: phase === 'failed' ? stateHash : undefined });
-      for (const listener of this.listeners) {
-        try {
-          listener({ goalId, stage, status: phase, source: before.source, revision,
-            authoredBy: before.authoredBy, stateHash, error });
-        } catch { /* Listener failures cannot change the generation outcome. */ }
-      }
+      this.publish({ goalId, stage, status: phase, source: before.source, revision,
+        authoredBy: before.authoredBy, stateHash, error });
     };
     const controller = new AbortController();
     const { signal } = controller;
@@ -214,13 +265,14 @@ export class GoalSurfaceGenerator {
     });
     let timer: NodeJS.Timeout | undefined;
     try {
+      const { agent, model, instruction } = await identity;
+      signal.throwIfAborted();
       const data = reactiveData ?? loops.buildGoalSurfaceDataModel(goalId, await loadDetail?.(goalId, stage), stage);
       stateHash = computeSurfaceStateHash(stage, data);
-      const { agent, model } = await this.resolveAgent(goalId, request);
       signal.throwIfAborted();
       status = { ...status, agent, model };
       publish('generating');
-      const prompt = promptFor(goalId, stage, data, request.instruction ?? '');
+      const prompt = promptFor(goalId, stage, data, instruction);
       const answer = await Promise.race([
         (ask ?? manager.askOnce.bind(manager))(agent, prompt, {
           model, title: `Goal surface · ${goalId}`, signal, recordPrompt: false, timeoutMs: TIMEOUT_MS,
@@ -235,10 +287,11 @@ export class GoalSurfaceGenerator {
       signal.throwIfAborted();
       const surface = parseSurface(answer, goalId, stage);
       off();
-      const saved = store.putOverride(goalId, stage, surface, agent, {
-        reactive: request.reactive,
+      const save = () => store.putOverride(goalId, stage, surface, agent, {
+        reactive,
         stateHash, generatorAgent: agent, generatorModel: model, trigger: reactiveData ? 'reactive' : 'user_generate',
       });
+      const saved = reactive && model ? authorizeReactivePair(loops.dataDir, goalId, agent, model, save) : save();
       this.statuses.set(key, { revision: saved.revision!, value: {
         ...status, status: 'ready', finishedAt: new Date(this.now()).toISOString(),
       } });

@@ -468,13 +468,15 @@ function serveDownload(
 }
 
 // The network server and private socket share one loop service. Preview has none.
-const streamClients = new WeakMap<ProductLoopsService, number>();
+const streamClients = new WeakMap<ProductLoopsService, Map<string, number>>();
 
 export function createHttpServer(deps: HttpDeps): Server {
   const { manager, registry, terminals, desktop, hosts, scheduler, extensions, voice, trusted, token, webDir, version, autotitle, localSessions, machineUsage } = deps;
   const previewAllowedOrigins = normalizePreviewOrigins(deps.previewAllowedOrigins);
   const pets = deps.pets ?? new PetService();
-  const activeStreamClients = () => deps.loops ? streamClients.get(deps.loops) ?? 0 : 0;
+  const viewers = (deps.loops && streamClients.get(deps.loops)) ?? new Map<string, number>();
+  if (deps.loops) streamClients.set(deps.loops, viewers);
+  const activeStreamClients = (goalId: string) => viewers.get(goalId) ?? 0;
   const stitchLoopRouter = createStitchLoopRouter({
     loops: deps.loops,
     generator: deps.generator,
@@ -2027,9 +2029,16 @@ export function createHttpServer(deps: HttpDeps): Server {
       const offSurfaces = deps.loops?.subscribeSurface(data =>
         writeEvent(res, { threadId: '', seq: 0, turnId: null, type: 'goal_surface.changed', ts: new Date().toISOString(), data }),
       deps.generator);
-      if (deps.loops) streamClients.set(deps.loops, activeStreamClients() + 1);
+      // Global streams still receive events, but only an explicit Goal view permits a refresh.
+      const goals = url.searchParams.getAll('goalId');
+      const goalId = goals.length === 1 ? goals[0] : undefined;
+      if (goalId) viewers.set(goalId, activeStreamClients(goalId) + 1);
       return finishStream(req, res, () => {
-        if (deps.loops) streamClients.set(deps.loops, activeStreamClients() - 1);
+        if (goalId) {
+          const remaining = activeStreamClients(goalId) - 1;
+          if (remaining > 0) viewers.set(goalId, remaining);
+          else viewers.delete(goalId);
+        }
         offGoals?.();
         offSurfaces?.();
         offThreads();
