@@ -98,7 +98,7 @@ async function startApi(probeValue = { current: 3 }, askOnce?: ThreadManager['as
   const manager = {
     askOnce, subscribe: () => () => closed.resolve(),
     personal: { settings: () => ({ agent: 'local', model: 'b' }) },
-    listAgents: async () => [alpha, { id: 'local', available: true }],
+    listAgents: async () => [alpha, ...['local', 'custom', 'beta'].map(id => ({ id, available: true }))],
     listModels: async (agent: string) => agent === 'alpha' ? models : [{ id: 'b', label: 'B', isDefault: true }],
   } as unknown as ThreadManager;
   const generator = askOnce ? new GoalSurfaceGenerator({ loops: service, manager, now: () => clock.now }) : undefined;
@@ -870,6 +870,19 @@ async function readSurfaces(base: string, goalId?: string) {
     },
   };
 }
+
+test('POST, live SSE and the next read expose the same safe generation failure', async t => {
+  const { api, base } = await startApi(undefined, async () => { throw new Error('adapter exited code=1 /private/script'); });
+  const path = '/api/loopx/goal-surfaces/live';
+  const stream = await readSurfaces(base);
+  t.after(() => stream.close());
+  const failure = await api(path + '/generate', { body: { agent: 'alpha' }, status: 502 });
+  assert.equal(failure.code, 'generation_failed');
+  assert.equal(failure.detail, 'alpha: exit 1');
+  assert.equal((await stream.next()).status, 'generating');
+  assert.equal((await stream.next()).detail, failure.detail);
+  assert.equal((await api(path)).generation.detail, failure.detail);
+});
 
 test('live SSE carries generation, failure, MCP, inspector and reset through the same stream', async t => {
   let reply = JSON.stringify(surface);

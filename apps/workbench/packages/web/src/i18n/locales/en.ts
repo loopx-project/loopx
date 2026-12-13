@@ -5081,6 +5081,8 @@ export const en: Messages = {
   'a2ui.generation.invalid': 'The generated layout failed validation',
   'a2ui.generation.timeout': 'Layout generation timed out',
   'a2ui.generation.failed': 'The Agent could not generate a layout',
+  'a2ui.generation.agent': 'Layout agent',
+  'a2ui.generation.auto': 'Automatic',
   'a2ui.state.loading': 'Reading the surface…',
   'a2ui.state.detailFailed': 'The Goal state could not be read, so there is no default surface to show',
   'a2ui.state.loopsFailed': 'Could not load loops. Retry before changing this Goal.',

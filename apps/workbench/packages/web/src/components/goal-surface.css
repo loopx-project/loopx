@@ -493,11 +493,13 @@ pre.gs-json { min-height: 0; max-height: none; border: 0; padding: 4px 0 8px 24p
 .gs-local-tools { display: flex; align-items: center; justify-content: flex-end; gap: 8px; }
 .gs-local-tools .goal-surface-switch { margin-right: auto; }
 .pop-panel.gs-menu { padding: 6px; min-width: 238px; font-size: 14px; }
-.gs-menu > button, .gs-menu .turn-permission, .gs-local-tools > button {
+.gs-menu > button, .gs-menu .turn-permission, .gs-menu .gs-agent, .gs-local-tools > button {
   display: flex; align-items: center; gap: 9px; border: 0; border-radius: var(--radius-sm);
   font: inherit; padding: 0 10px; min-height: 40px; background: transparent; color: var(--text); cursor: pointer;
 }
-.gs-menu > button, .gs-menu .pop, .gs-menu .turn-permission { width: 100%; text-align: start; }
+.gs-menu > button, .gs-menu .pop, .gs-menu .turn-permission, .gs-menu .gs-agent { width: 100%; text-align: start; }
+.gs-agent span { max-width: 22ch; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.gs-outcome .text-btn { flex: none; }
 .gs-menu button:hover { background: var(--hover); }
 .gs-menu button:disabled, .gs-caption button:disabled { opacity: .55; cursor: default; }
 .gs-bar .gs-explore { color: var(--goal-violet); }

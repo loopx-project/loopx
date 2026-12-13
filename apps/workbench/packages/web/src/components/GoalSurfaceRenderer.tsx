@@ -13,7 +13,8 @@ import { useEffect, useId, useMemo, useRef, useState, type ReactNode } from 'rea
 import { createPortal } from 'react-dom';
 import { CoreSummary, GoalSurfaceOverview, type GoalSurfaceReader } from './GoalSurfaceOverview';
 import { Popover } from './Popover';
-import { ApiError, type Api } from '../api';
+import { ApiError, type AgentInfo, type Api } from '../api';
+import { offeredAgents } from './Pickers';
 import {
   GOAL_SURFACE_STAGES, describeSurfaceAction, describeSurfaceIssue, isGoalSurfaceStage, loopStateOf, measuredSamples, nextGoalSurfaceStage,
   isA2UIBinding, readGoalSurfaceDocument, stageFromCycleStage, synthesizeLocalGoalSurface, validateA2UISurface, validateGoalSurfaceDataModel,
@@ -27,7 +28,7 @@ import { Dialog } from './Dialog';
 import { GoalSurfaceCanvas, type SurfaceContext } from './GoalSurfaceCatalog';
 import { GoalSurfaceInspector, type GoalSurfaceInspectorScope } from './GoalSurfaceInspector';
 import { GoalSurfaceLoop } from './GoalSurfaceLoop';
-import { IconAlertTriangle, IconCheckCircle, IconClose, IconMore, IconSliders, IconRefresh, IconSparkle, IconSurface, IconXCircle } from './icons';
+import { IconAlertTriangle, IconCheck, IconCheckCircle, IconChevron, IconClose, IconMore, IconSliders, IconRefresh, IconSparkle, IconSurface, IconXCircle } from './icons';
 
 export { GoalSurfaceCanvas };
 
@@ -116,6 +117,30 @@ function generationFailure(code?: string) {
   }
 }
 
+function GenerationAgentPicker({ api, value, onChange, disabled }: {
+  api: Api; value?: string; onChange: (id?: string) => void; disabled: boolean;
+}) {
+  const [agents, setAgents] = useState<AgentInfo[] | null>();
+  const load = () => api.agents().then(rows => setAgents(offeredAgents(rows)), () => setAgents(null));
+  const label = t('a2ui.generation.agent');
+  const automatic = t('a2ui.generation.auto');
+  return <Popover label={label} align="end" placement="below" disabled={disabled} onOpen={load}
+    triggerClassName="gs-agent" trigger={<><IconChevron size={15} open /><span>{label} · {value ?? automatic}</span></>}>
+    {close => <>
+      {[{ id: '', label: automatic }, ...(agents ?? [])].map(agent =>
+        <button key={agent.id} type="button" className="pop-item" role="menuitemradio" aria-checked={agent.id === (value ?? '')}
+          onClick={() => { onChange(agent.id || undefined); close(); }}>
+          <span className="pop-item-text">{agent.label || agent.id}
+            {agent.id && agent.label !== agent.id && <span className="pop-item-hint">{agent.id}</span>}
+          </span>
+          {agent.id === (value ?? '') && <IconCheck size={15} />}
+        </button>)}
+      {agents === null ? <button type="button" className="pop-item" onClick={load}>{t('common.retry')}</button>
+        : !agents?.length && <div className="pop-title">{t(agents ? 'a2ui.generation.noAgent' : 'common.loading')}</div>}
+    </>}
+  </Popover>;
+}
+
 function GoalSurfaceRenderer({ api, surfaceEvent, hostId = null, token, goalId, goalTitle = '', refreshKey = 0, onClassic, onChanged, tools, feedback, headerSlot, reader, renderExploration }: {
   api: Api;
   surfaceEvent?: GoalSurfaceChangedEvent;
@@ -143,6 +168,7 @@ function GoalSurfaceRenderer({ api, surfaceEvent, hostId = null, token, goalId, 
   const [revision, setRevision] = useState(0);
   const [snapshot, setSnapshot] = useState<{ refreshKey: number; actionRefreshKey?: number; load: Load } | null>(null);
   const [generation, setGeneration] = useState<GoalSurfaceDocument['generation']>();
+  const [agent, setAgent] = useState<string>();
   const generating = generation?.status === 'generating';
   const flight = useRef<AbortController | null>(null);
   const lastEvent = useRef(surfaceEvent);
@@ -162,6 +188,7 @@ function GoalSurfaceRenderer({ api, surfaceEvent, hostId = null, token, goalId, 
   useEffect(() => {
     mountedRef.current = true;
     setGeneration(undefined);
+    setAgent(undefined);
     setWorking(null);
     return () => {
       mountedRef.current = false;
@@ -326,7 +353,7 @@ function GoalSurfaceRenderer({ api, surfaceEvent, hostId = null, token, goalId, 
     } else if (!surfaceEvent.stage || surfaceEvent.stage === viewed) {
       if (status === 'failed') flight.current = null;
       setConfirming(null);
-      setGeneration({ status, error });
+      setGeneration({ status, error, detail: surfaceEvent.detail });
     }
   }, [surfaceEvent, goalId, stage, viewed]);
 
@@ -337,7 +364,7 @@ function GoalSurfaceRenderer({ api, surfaceEvent, hostId = null, token, goalId, 
     setOutcome(null);
     setGeneration({ status: 'generating' });
     try {
-      const answer = await api.generateGoalSurface(goalId, { stage: viewed, reactive: false }, controller.signal);
+      const answer = await api.generateGoalSurface(goalId, { stage: viewed, reactive: false, agent }, controller.signal);
       if (flight.current !== controller) return;
       const saved = readGoalSurfaceDocument(answer, goalId, viewed);
       if (!('document' in saved) || saved.refused || saved.document.stage !== viewed || saved.document.source !== 'agent_override') {
@@ -351,7 +378,11 @@ function GoalSurfaceRenderer({ api, surfaceEvent, hostId = null, token, goalId, 
       setGeneration(saved.document.generation);
       if (answer.toast) setOutcome({ actionId: 'regenerate_surface', ok: true, message: answer.toast });
     } catch (cause) {
-      if (flight.current === controller) setGeneration({ status: 'failed', error: cause instanceof Error ? cause.message : String(cause) });
+      if (flight.current === controller) {
+        const details = cause instanceof ApiError ? cause.details : undefined;
+        setGeneration({ status: 'failed', error: words(details?.code) ?? (cause instanceof Error ? cause.message : String(cause)),
+          detail: words(details?.detail) ?? undefined });
+      }
     } finally {
       if (flight.current === controller) flight.current = null;
     }
@@ -454,6 +485,7 @@ function GoalSurfaceRenderer({ api, surfaceEvent, hostId = null, token, goalId, 
       {canGenerate && <button type="button" disabled={busy} onClick={() => { close(); void generate(); }}>
         <IconSparkle size={15} />{t('loopx.home.redraw')}
       </button>}
+      {canGenerate && <GenerationAgentPicker api={api} value={agent} onChange={setAgent} disabled={busy} />}
       <button type="button" aria-expanded={more} onClick={() => { close(); setMore(!more); setExploring(false); }}>
         <IconSliders size={15} />{t('loopx.home.monitoring')}
       </button>
@@ -531,8 +563,8 @@ function GoalSurfaceRenderer({ api, surfaceEvent, hostId = null, token, goalId, 
 
     {generating ? <p className="gs-generating" role="status"><IconSparkle size={14} />{t('a2ui.generation.running')}</p>
       : generation?.status === 'failed' && <p className="gs-outcome" role="alert">
-        <IconXCircle size={14} /><span>{generationFailure(generation.error)}</span>
-
+        <IconXCircle size={14} /><span>{generationFailure(generation.code ?? generation.error)}{generation.detail && ` · ${generation.detail}`}</span>
+        {canGenerate && <button type="button" className="text-btn" disabled={busy} onClick={() => void generate()}>{t('common.retry')}</button>}
       </p>}
     {working
       ? <p className="gs-outcome" role="status">{t('a2ui.action.working')}</p>

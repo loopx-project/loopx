@@ -162,7 +162,7 @@ async function main(): Promise<void> {
     dataDir: config.dataDir,
   });
   stitchLoops.start();
-  const generator = new GoalSurfaceGenerator({ loops: stitchLoops, manager, store });
+  const generator = new GoalSurfaceGenerator({ loops: stitchLoops, manager, store, bindings: loopx.bindings });
   const goalDetailLoader = (goalId: string) => loopx.goalSurfaceDetail(goalId);
   const interruptedTurns = manager.recoverInterrupted();
   manager.personal.proactive.recover();

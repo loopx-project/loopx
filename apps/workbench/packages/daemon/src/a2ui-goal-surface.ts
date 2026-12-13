@@ -868,6 +868,7 @@ export type SurfaceChange = {
   authoredBy?: string;
   stateHash?: string;
   error?: string;
+  detail?: string;
 };
 export type SurfaceListener = (change: SurfaceChange) => void;
 

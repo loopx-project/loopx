@@ -5073,6 +5073,8 @@ export const zh = {
   'a2ui.generation.invalid': '生成的布局未通过校验',
   'a2ui.generation.timeout': '生成布局超时',
   'a2ui.generation.failed': 'Agent 未能生成布局',
+  'a2ui.generation.agent': '生成 Agent',
+  'a2ui.generation.auto': '自动选择',
   'a2ui.state.loading': '正在读取工作面…',
   'a2ui.state.detailFailed': 'Goal 状态暂时读不到，无法生成默认工作面',
   'a2ui.state.loopsFailed': '暂时无法读取自动巡检，请重试后再修改 Goal',

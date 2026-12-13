@@ -1232,7 +1232,7 @@ test('live metadata and stream data are checked independently of the surface lay
   for (const [key, value] of Object.entries(meta)) assert.deepEqual(read.document[key as keyof GoalSurfaceDocument], value);
   const event = { goalId: 'g/a', stage: null, status: 'reset', revision: 0, source: 'synthesized' };
   assert.deepEqual(readGoalSurfaceChangedEvent({ ...event, surface: valid(), get error() { throw new Error('accessor'); } }), event);
-  for (const patch of [{ goalId: '' }, { stage: 'unknown' }, { revision: 0.1 }, { status: 'idle' }, { source: null }, { error: {} }]) {
+  for (const patch of [{ goalId: '' }, { stage: 'unknown' }, { revision: 0.1 }, { status: 'idle' }, { source: null }, { error: {} }, { detail: [] }]) {
     assert.equal(readGoalSurfaceChangedEvent({ ...event, ...patch }), null);
   }
   const opts = { stage: 'review', instruction: 'Show changes', agent: 'writer', model: null, reactive: false } as const;
@@ -1331,6 +1331,43 @@ test('Goal Home stays mounted until a validated layout arrives, with confirmed a
   assert.equal(renderer.root.findAllByProps({ 'data-testid': 'goal-surface-reset' }).length, 0);
 });
 
+test('the reader offers visible agents on demand, retries a failed choice and clears it on a different Goal', async context => {
+  context.after(unmountAll);
+  const api = new Api('');
+  const agents = context.mock.method(api, 'agents', async () => [
+    { id: 'codex', label: 'Codex', available: true }, { id: 'hidden', hidden: true, available: true }, { id: 'missing', available: false },
+  ]);
+  context.mock.method(api, 'listStitchLoops', async () => []);
+  context.mock.method(api, 'getGoalDetail', async (goalId: string) => detail({ goalId }));
+  context.mock.method(api, 'getGoalSurface', async (id: string) => ({ ...stageEnvelope(id, 'explore', valid()), generation: { status: 'idle' } }));
+  const requests: Parameters<Api['generateGoalSurface']>[1][] = [];
+  context.mock.method(api, 'generateGoalSurface', async (id: string, opts: Parameters<Api['generateGoalSurface']>[1]) => {
+    requests.push(opts);
+    if (requests.length === 1) throw new ApiError('generation_failed', { code: 'generation_failed', detail: 'codex: adapter exited' }, 502);
+    return { ...stageEnvelope(id, 'explore', valid()), source: 'agent_override', generation: { status: 'ready' } };
+  });
+  const page = (goalId: string) => React.createElement(GoalSurfaceRenderer, { api, goalId, onClassic() {} });
+  const renderer = await render(page('g'));
+  const click = async (button: ReactTestInstance) => { await act(async () => button.props.onClick()); await settle(); };
+  await click(renderer.root.findByProps({ 'data-testid': 'goal-reader-menu' }));
+  assert.equal(agents.mock.callCount(), 0);
+  await click(renderer.root.findByProps({ className: 'gs-agent' }));
+  const items = renderer.root.findAllByProps({ role: 'menuitemradio' });
+  assert.equal(items.length, 2);
+  assert.match(says(items[1]), /Codex/);
+  await click(items[1]);
+  assert.equal(requests.length, 0);
+  await click(buttonSaying(renderer, t('loopx.home.redraw')));
+  assert.match(says(renderer.root.findByProps({ role: 'alert' })), /codex: adapter exited/);
+  await click(buttonSaying(renderer, t('common.retry')));
+  assert.doesNotMatch(says(renderer.root), /adapter exited/);
+  assert.deepEqual(requests, Array(2).fill({ stage: 'explore', reactive: false, agent: 'codex' }));
+  await act(async () => renderer.update(page('other')));
+  await settle();
+  await click(renderer.root.findByProps({ 'data-testid': 'goal-surface-regenerate' }));
+  assert.equal(requests[2]?.agent, undefined);
+});
+
 test('external updates only refresh the matching Goal, preserve the view on failure and reject bad layouts', async context => {
   context.after(unmountAll);
   const api = new Api('');
@@ -1363,6 +1400,9 @@ test('external updates only refresh the matching Goal, preserve the view on fail
   assert.ok(shown().includes(t('a2ui.generation.running')));
   await update({ status: 'failed', error: 'No local model' });
   assert.match(shown(), /No local model/);
+  await update({ status: 'failed', error: 'generation_failed', detail: 'codex: adapter exited' });
+  assert.match(shown(), /codex: adapter exited/);
+  assert.ok(buttonSaying(renderer, t('common.retry')));
   assert.ok(renderer.root.findByProps({ 'data-testid': 'goal-surface-regenerate' }));
   assert.match(shown(), /First layout/);
   assert.equal(reads, 1);

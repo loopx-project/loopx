@@ -4,6 +4,7 @@ import { mkdtempSync, readFileSync, readdirSync, rmSync, statSync } from 'node:f
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { GoalSurfaceStore, type SurfaceChange } from '../src/a2ui-goal-surface.js';
+import { LoopxBindings } from '../src/adapters/loopx/binding.js';
 import { HttpError } from '../src/errors.js';
 import { GoalSurfaceGenerator } from '../src/goal-surface-generator.js';
 import { ProductLoopsService } from '../src/product-loops.js';
@@ -20,10 +21,12 @@ const invalid = (component: object) => JSON.stringify({ rootId: 'root', componen
 function harness() {
   const dataDir = mkdtempSync(join(scratch, 'data-'));
   const loops = new ProductLoopsService({ dataDir });
+  const bindings = new LoopxBindings(join(dataDir, 'loopx-threads.json'));
+  const threads = new Map<string, { agent: string; model: string | null }>();
   const personal = { agent: 'personal', model: 'personal-model' } as { agent: string | null; model: string | null };
   const discovery = { agent: 'discovery', model: 'discovery-model' } as typeof personal;
   const agents = [{ id: 'missing', available: false }, { id: 'hidden', available: true, hidden: true },
-    { id: 'visible', available: true }, { id: 'personal', available: true }];
+    { id: 'visible', available: true }, { id: 'personal', available: true }, { id: 'discovery', available: true }];
   const calls: Parameters<ThreadManager['askOnce']>[] = [];
   const events: SurfaceChange[] = [];
   const env = { viewers: 1, now: 0, reply: async () => valid };
@@ -32,14 +35,14 @@ function harness() {
     listModels: async (agent: string) => agent === 'personal' ? [{ id: 'personal-model', isDefault: true }] : [],
   } as unknown as ThreadManager;
   const generator = new GoalSurfaceGenerator({
-    loops, manager,
-    store: { hubSetting: <T>() => discovery as T },
+    loops, manager, bindings,
+    store: { hubSetting: <T>() => discovery as T, getThread: id => threads.get(id) ?? null },
     now: () => env.now,
     activeStreamClients: () => env.viewers,
     ask: async (...args) => { calls.push(args); return env.reply(); },
   });
   const off = loops.subscribeSurface(event => events.push(event), generator);
-  return { generator, manager, loops, store: loops.surfaceStore, dataDir, personal, discovery, agents, calls, events, off, env };
+  return { generator, manager, loops, bindings, threads, store: loops.surfaceStore, dataDir, personal, discovery, agents, calls, events, off, env };
 }
 
 test('raw and fenced replies persist normalized layouts, metadata, and a bounded instruction-isolated prompt', async () => {
@@ -88,6 +91,7 @@ test('raw and fenced replies persist normalized layouts, metadata, and a bounded
 
 test('resolution preserves agent/model pairs and falls back through visible available agents', async () => {
   const { generator, loops, personal, discovery, agents, calls } = harness();
+  agents.push({ id: 'explicit', available: true }, { id: 'linked', available: true });
   await loops.create({ template: 'custom', goalId: 'loop', agent: 'linked', model: 'linked-model', runInitialProbe: false });
   await generator.generate('loop', { agent: 'explicit', model: 'explicit-model' });
   await generator.generate('loop');
@@ -102,6 +106,138 @@ test('resolution preserves agent/model pairs and falls back through visible avai
     ['explicit', 'explicit-model'], ['linked', 'linked-model'], ['personal', 'personal-model'],
     ['discovery', 'discovery-model'], ['visible', null],
   ]);
+});
+
+test('the latest bound conversation supplies its instance and model without a loop, subject to visibility', async () => {
+  const { generator, loops, bindings, threads, agents, calls, personal } = harness();
+  assert.equal(loops.latestLoopForGoal('g'), null);
+  for (const id of ['old', 'latest']) {
+    bindings.set(id, { goalId: 'g', goalAgentId: 'codex', managedAgentId: null, goalInstanceId: null,
+      workspace: '.', permission: 'read_only' });
+  }
+  agents.push({ id: 'codex-team', available: true });
+  for (const agent of ['codex-team', 'hidden', 'missing', 'unregistered']) {
+    threads.set('latest', { agent, model: 'thread-model' });
+    await generator.generate('g');
+  }
+  personal.agent = 'hidden';
+  threads.clear();
+  await generator.generate('g');
+  assert.deepEqual(calls.map(([agent, , opts]) => [agent, opts?.model]), [
+    ['codex-team', 'thread-model'], ...Array(3).fill(['personal', 'personal-model']), ['discovery', 'discovery-model'],
+  ]);
+});
+
+test('manual startup failure retries Codex once and persists only the successful pair', async () => {
+  const { generator, manager, agents, calls, store, personal, discovery, env } = harness();
+  agents.push({ id: 'claude', available: true }, { id: 'codex', available: true });
+  personal.agent = discovery.agent = 'claude';
+  manager.listModels = async id => [{ id: id + '-default', label: id, isDefault: true }];
+  env.reply = async () => {
+    if (calls.length === 1) throw new HttpError(502, 'claude-acp exited (code=1, signal=null)');
+    return valid;
+  };
+  await generator.generate('g', { reactive: false });
+  assert.deepEqual(calls.map(([agent, , opts]) => [agent, opts?.model]), [['claude', 'personal-model'], ['codex', 'codex-default']]);
+  const saved = store.readOverride('g', 'explore');
+  assert.deepEqual([saved.revision, saved.authoredBy, saved.generatorAgent, saved.generatorModel], [1, 'codex', 'codex', 'codex-default']);
+  const status = generator.statusOf('g', 'explore');
+  assert.deepEqual([status.status, status.agent, status.model], ['ready', 'codex', 'codex-default']);
+});
+
+test('automatic selection prefers Codex and stops after three distinct startup failures', async () => {
+  const { generator, agents, personal, discovery, calls, env } = harness();
+  personal.agent = discovery.agent = null;
+  agents.push({ id: 'codex', available: true }, { id: 'claude-magpie', available: true });
+  env.reply = async () => { throw new Error('spawn adapter ENOENT'); };
+  await assert.rejects(generator.generate('g'), { message: 'generation_failed' });
+  assert.deepEqual(calls.map(([id]) => id), ['codex', 'claude-magpie', 'visible']);
+});
+
+test('only adapter availability failures may change agents, never cancellation, quota or timeout', async () => {
+  for (const [cause, retry] of [
+    [new HttpError(409, 'sign in', { code: 'agent_login_required' }), true],
+    [new Error('unknown model for personal: old'), true],
+    [new Error('spawn failed'), true],
+    [new Error('upstream error'), false],
+    [new HttpError(429, 'agent unavailable: quota exhausted'), false],
+    [new HttpError(504, 'adapter exited too late'), false],
+    [new DOMException('adapter exited', 'AbortError'), false],
+  ] as const) {
+    const { generator, calls, env } = harness();
+    env.reply = async () => { if (calls.length === 1) throw cause; return valid; };
+    if (retry) await generator.generate('g');
+    else await assert.rejects(generator.generate('g'));
+    assert.deepEqual(calls.map(([id]) => id), retry ? ['personal', 'discovery'] : ['personal']);
+  }
+});
+
+test('an explicit choice cannot join an automatic retry or switch after adapter exit', async () => {
+  const { generator, env, calls } = harness();
+  const first = generator.generate('g');
+  await assert.rejects(generator.generate('g', { agent: 'personal' }), { message: 'generation_conflict' });
+  await first;
+  env.reply = async () => { throw new Error('adapter exited code=1'); };
+  for (const request of [{ agent: 'personal' }, { reactive: true }]) {
+    await assert.rejects(generator.generate('g', request), { message: 'generation_failed' });
+  }
+  assert.deepEqual(calls.map(([id]) => id), ['personal', 'personal', 'personal']);
+});
+
+test('a reactive adapter exit never switches the authorized pair or overwrites the last surface', async () => {
+  const { generator, loops, env, calls, personal, store } = harness();
+  const loop = await loops.create({ goalId: 'g', template: 'custom', runInitialProbe: false });
+  await generator.generate('g', { reactive: true });
+  personal.agent = 'visible';
+  env.reply = async () => { throw new Error('adapter exited code=1'); };
+  await loops.ingestSignal(loop.id, { title: 'changed' });
+  await generator.maybeGenerateReactive('g');
+  assert.deepEqual(calls.map(([agent, , opts]) => [agent, opts?.model]), Array(2).fill(['personal', 'personal-model']));
+  assert.equal(store.readOverride('g', 'explore').revision, 1);
+  assert.equal(generator.statusOf('g', 'explore').error, 'generation_failed');
+});
+
+test('one wrapped object is accepted, while unsafe, ambiguous or malformed answers never reach storage or retry', async t => {
+  const { generator, env, store, calls } = harness();
+  for (const wrapper of [valid, '```json\n' + valid + '\n```']) {
+    env.reply = async () => 'Layout follows.\n' + wrapper + '\nReady.';
+    await generator.generate('g');
+  }
+  const write = t.mock.method(store, 'putOverride');
+  for (const text of ['[' + valid + ']', valid + valid, valid.slice(0, -1), invalid({ type: 'Script' }),
+    valid.replace('/goal/title', '/__proto__'), valid.replace('{', '{"version":"bad",')]) {
+    env.reply = async () => 'Layout:\n' + text + '\nDone.';
+    await assert.rejects(generator.generate('g'), { message: 'invalid_generated_surface' });
+  }
+  assert.equal(store.readOverride('g', 'explore').revision, 2);
+  assert.equal(write.mock.callCount(), 0);
+  assert.equal(calls.length, 8);
+});
+
+test('adapter failures keep the cause in the daemon and send only a bounded diagnostic to HTTP, GET and SSE', async t => {
+  const { generator, env, events } = harness();
+  const log = t.mock.method(console, 'warn', () => {});
+  env.reply = async () => { throw new Error('claude-acp exited code=1 /private/test/script.js C:\\Users\\test\\file token=notpublic'); };
+  const error = await generator.generate('g', { agent: 'personal' }).catch(cause => cause);
+  assert.equal(error.details.code, 'generation_failed');
+  const detail = error.details.detail;
+  assert.match(detail, /personal.*exit/i);
+  assert.ok(detail.length <= 160);
+  assert.doesNotMatch(detail, /private|test|Users|notpublic/);
+  assert.equal(generator.statusOf('g', 'explore').detail, detail);
+  assert.equal(events.at(-1)?.detail, detail);
+  const logged = JSON.stringify(log.mock.calls[0].arguments);
+  assert.match(logged, /personal-model/);
+  assert.match(logged, /claude-acp exited code=1/);
+  assert.doesNotMatch(logged, /notpublic/);
+  for (const path of ['/private/test', 'C:\\Users\\test']) {
+    env.reply = async () => { throw new Error('service failed token=notpublic at ' + path + '\nprivate context'); };
+    await assert.rejects(generator.generate('g'), { message: 'generation_failed' });
+    const failure = generator.statusOf('g', 'explore');
+    assert.equal(failure.code, 'generation_failed');
+    assert.match(failure.detail!, /service failed/);
+    assert.doesNotMatch(failure.detail!, /private|test|Users|notpublic/);
+  }
 });
 
 test('invalid output, timeout and upstream errors leave the last accepted file untouched and publish bounded failures', async () => {

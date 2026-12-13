@@ -5071,6 +5071,8 @@ export const ja: Messages = {
   'a2ui.generation.invalid': '生成したレイアウトは検証に失敗しました',
   'a2ui.generation.timeout': 'レイアウトの生成がタイムアウトしました',
   'a2ui.generation.failed': 'Agent がレイアウトを生成できませんでした',
+  'a2ui.generation.agent': '生成する Agent',
+  'a2ui.generation.auto': '自動選択',
   'a2ui.state.loading': '作業面を読み込み中…',
   'a2ui.state.detailFailed': 'Goal の状態を読み取れないため、既定の作業面を表示できません',
   'a2ui.state.loopsFailed': '巡回ループを読み込めません。Goal を変更する前に再試行してください',

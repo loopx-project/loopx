@@ -326,6 +326,8 @@ interface SurfaceMetadata {
     agent?: string;
     model?: string | null;
     error?: string;
+    code?: string;
+    detail?: string;
   };
 }
 
@@ -338,6 +340,7 @@ export interface GoalSurfaceChangedEvent {
   authoredBy?: string;
   stateHash?: string;
   error?: string;
+  detail?: string;
 }
 
 /**
@@ -647,7 +650,7 @@ const revisionShape: Shape = value => typeof value === 'number' && Number.isSafe
 const generationShape = recordShape({
   status: oneOf('idle', 'generating', 'ready', 'failed'),
   startedAt: optional(stringShape), finishedAt: optional(stringShape), agent: optional(stringShape),
-  model: optionalText, error: optional(stringShape),
+  model: optionalText, error: optional(stringShape), code: optional(stringShape), detail: optional(stringShape),
 });
 const metadataFields = {
   revision: optional(revisionShape), authoredBy: optionalText, stateHash: optional(stringShape),
@@ -656,7 +659,7 @@ const metadataFields = {
 const changeFields = {
   goalId: idShape, stage: nullable(isGoalSurfaceStage), source: oneOf('agent_override', 'synthesized'),
   revision: revisionShape, status: oneOf('generating', 'ready', 'failed', 'reset'),
-  authoredBy: optional(stringShape), stateHash: optional(stringShape), error: optional(stringShape),
+  authoredBy: optional(stringShape), stateHash: optional(stringShape), error: optional(stringShape), detail: optional(stringShape),
 };
 const changeShape = recordShape(changeFields);
 
