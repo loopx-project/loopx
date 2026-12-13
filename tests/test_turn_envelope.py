@@ -948,9 +948,12 @@ def test_ordinary_host_preserves_signed_surrounding_turn_policies() -> None:
         del altered[field]
         with pytest.raises(ValueError, match='action signature'):
             extract_turn_authority({'turn_envelope': altered})
-    # Carrying policy is not delegating its effects to the model. The native
-    # executor still applies settlement and scheduler operations after return.
-    assert 'do not execute state writeback, quota or scheduler commands' in prompt
+    # Managed Turn prompts align LoopX CLI state autonomy with `loopx quota`
+    # while keeping outer Turn settlement reconciliation explicit.
+    assert 'Do not write LoopX state' not in prompt
+    assert 'do not execute state writeback, quota or scheduler commands' not in prompt
+    assert 'aligned with loopx quota mode' in prompt
+    assert 'reconciles Turn settlement' in prompt
     assert 'writeback' not in authority
 
 

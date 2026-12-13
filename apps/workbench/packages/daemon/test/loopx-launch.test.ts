@@ -19,6 +19,8 @@ const granted = join(root, 'a'), other = join(root, 'b');
 mkdirSync(granted); mkdirSync(other);
 const proposals = new Map<string, any>();
 let applies = 0;
+let receiver: { opens: number; enables: number; enabled: boolean; wrongInstance: boolean; lost: boolean };
+const sessionId = '5'.repeat(32);
 let server: Server;
 let core: URL;
 
@@ -29,6 +31,33 @@ before(async () => {
     const body = chunks.length ? JSON.parse(Buffer.concat(chunks).toString()) : null;
     const send = (status: number, value: unknown) => { res.writeHead(status, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(value)); };
     const url = req.url ?? '';
+    if (url === '/api/chat/capabilities') return send(200, { ok: true, adapters: [
+      { agent_id: 'codex', adapter_kind: 'codex_app_server', available: true, tool_calls: true, trust_scope: 'read_only' }] });
+    if (url.startsWith('/api/chat/sessions')) {
+      const goal_id = [...proposals.values()].at(-1).normalized_parameters.goal_id;
+      const address = { session_id: sessionId, managed_agent_id: 'codex' };
+      const ok = { ok: true, ...address };
+      if (url.startsWith('/api/chat/sessions?')) return send(200, { ...ok, goal_id, goal_instance_id: 'v1',
+        schema_version: 'loopx_chat_session_list_v1', sessions: [] });
+      if (url === '/api/chat/sessions') {
+        receiver.opens++;
+        assert.deepEqual(body, { mode: 'new', goal_id, agent_id: 'codex', managed_agent_id: 'codex', agent_model_id: 'large', agent_reasoning_effort: 'high' });
+        return send(200, { ...ok, resumed: false, session: address });
+      }
+      if (url.startsWith(`/api/chat/sessions/${sessionId}?`)) return send(200, {
+        ...ok, schema_version: 'loopx_chat_store_v1', messages: [], session: { ...address, goal_id, status: 'ready',
+          channel_id: 'agent.codex', agent_id: 'codex', executor_endpoint_id: 'codex', session_mode: 'managed_runtime',
+          goal_instance_id: receiver.wrongInstance ? 'v2' : 'v1', agent_model_id: 'large', agent_reasoning_effort: 'high' } });
+      if (url.startsWith(`/api/chat/sessions/${sessionId}/native-turn?`)) return send(200,
+        { ...ok, available: true, continue_goal: receiver.enabled, can_prepare_continuation: true });
+      if (url === `/api/chat/sessions/${sessionId}/native-turn`) {
+        if (body.prepare_continuation) return send(200, { ...ok, continuation: { state: 'waiting' } });
+        assert.deepEqual(body, { agent_id: 'codex', continue_goal: true });
+        receiver.enables++;
+        receiver.enabled = true;
+        return receiver.lost ? send(503, {}) : send(200, { ...ok, continue_goal: true });
+      }
+    }
     if (url === '/api/chat/projects') return send(200, { ok: true, projects: [{ project_ref: 'p', title: 'a', grant: 'workspace_read', goal_workspace_ref: workspaceRef(granted) }] });
     if (url === '/api/actions/preview') {
       const p = body.normalized_parameters;
@@ -55,7 +84,9 @@ before(async () => {
     const m = /^\/api\/actions\/([^/]+)(\/apply)?$/.exec(url);
     if (m && proposals.has(m[1]!)) {
       const p = proposals.get(m[1]!);
-      if (m[2]) { applies++; Object.assign(p, { status: 'applied', receipt: { outcome: 'goal_created', resource_ids: { goal_id: p.normalized_parameters.goal_id } } }); }
+      if (m[2]) { applies++; Object.assign(p, { status: 'applied', receipt: { outcome: 'goal_created', resource_ids: {
+        goal_id: p.normalized_parameters.goal_id, creation_operation_id: p.proposal_id, managed_agent_id: p.normalized_parameters.agent_id,
+        goal_instance_id: 'v1', channel_id: 'agent.' + p.normalized_parameters.agent_id, todo_ids: ['initial'] } } }); }
       return send(200, { proposal: p });
     }
     send(404, { error: 'unknown path' });
@@ -129,7 +160,7 @@ test('a directory inside LOOPX_WORKBENCH_WORKDIRS works with or without pre-gran
 
   // Outside LOOPX_WORKBENCH_WORKDIRS or missing directories are still strictly rejected with 400.
   const outside = realpathSync(mkdtempSync(join(tmpdir(), 'loopx-outside-')));
-  await rejects(service.preview({ ...launch, cwd: outside, permission: 'read_only' }), 400);
+  await rejects(service.preview({ ...launch, cwd: outside, permission: 'read_only' }), 400, 'workspace_not_granted');
   await rejects(service.preview({ ...launch, cwd: join(root, 'does-not-exist'), permission: 'read_only' }), 400);
 });
 
@@ -341,7 +372,10 @@ test('the granted directories and allowed workdirs carry where they are here, so
   assert.equal(status, 200);
   assert.equal(payload.workspaces[0].ref, workspaceRef(granted));
   assert.equal(payload.workspaces[0].path, granted);
-  assert.ok(payload.workspaces.some((w: { path: string }) => w.path === root), 'allowed workdir roots are also selectable');
+  assert.equal(payload.workspaces[0].granted, true);
+  const localRoot = payload.workspaces.find((w: { path: string }) => w.path === root);
+  assert.ok(localRoot, 'allowed workdir roots are also returned');
+  assert.equal(localRoot.granted, false, 'local-only workdir roots are marked granted=false so GoalConfirm prefers Core-granted roots');
 });
 
 test('capabilities say whose writing a sandbox holds to the workspace, and writing is every agent’s default', async () => {
@@ -415,5 +449,40 @@ test('pi and opencode adapters support workspace_auto Goal launch while rejectin
     assert.equal(proposals.get(preview.proposalId)?.normalized_parameters?.agent_id, agentId);
     const applied = await service.apply({ proposalId: preview.proposalId, agent: agentId, permission: 'workspace_auto' });
     assert.equal(applied.adapter, agentId);
+  }
+});
+
+test('the reviewed Core launcher opens one receiver and never runs a competing local Turn, including after a pause', async () => {
+  for (const scenario of ['normal', 'lost', 'wrongInstance']) {
+    receiver = { opens: 0, enables: 0, enabled: false, lost: scenario === 'lost', wrongInstance: scenario === 'wrongInstance' };
+    const { service, threads, turns, manager, dataDir } = harness();
+    const request = { ...launch, cwd: granted, permission: 'workspace_auto', executionOwner: 'core_turn' };
+    const { proposalId } = await service.preview(request);
+    const input = { proposalId, executionOwner: 'core_turn', model: 'large', effort: 'high' };
+    await rejects(service.apply({ proposalId }), 409);
+    for (const change of [{ continueGoal: false }, { images: [{}] }, { text: 'other' }]) {
+      await rejects(service.apply({ ...input, ...change }), 400);
+    }
+    const [opened, replay] = await Promise.all([service.apply(input), service.apply(input)]);
+    assert.equal(threads.length, 1);
+    assert.equal(opened.threadId, replay.threadId);
+    assert.equal(receiver.enabled, !receiver.wrongInstance);
+    assert.equal(service.binding(opened.threadId)?.managedLaunch?.sessionId, receiver.wrongInstance ? undefined : sessionId);
+    assert.equal('delivery' in opened && opened.delivery === 'uncertain', receiver.wrongInstance);
+    receiver.enabled = false; // An explicit pause after a successful write.
+    const restart = harness('none', { manager, dataDir });
+    assert.equal((await restart.service.apply(input)).threadId, opened.threadId);
+    assert.equal(restart.service.handoffLocked(opened.threadId), true);
+    assert.equal(receiver.enabled, false);
+    assert.equal(receiver.opens, 1);
+    assert.equal(receiver.enables, receiver.wrongInstance ? 0 : 1);
+    assert.deepEqual(turns, []);
+  }
+});
+
+test('Core launch cannot replace a different account, permission, or longer initial message', async () => {
+  const { service } = harness();
+  for (const change of [{ agent: 'codex-custom' }, { permission: 'read_only' }, { permission: 'full_access' }, { objective: 'a'.repeat(1001) }]) {
+    await rejects(service.preview({ ...launch, cwd: granted, permission: 'workspace_auto', executionOwner: 'core_turn', ...change }), 400);
   }
 });

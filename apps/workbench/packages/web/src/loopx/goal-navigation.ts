@@ -33,7 +33,7 @@ export function goalsBoardTarget(storage: WebHostStorage): string {
 
 /** Reading a Goal reuses its conversation; it never creates one or starts work. */
 export function goalConversation(goalId: string, threads: Thread[]): Thread | null {
-  return threads.find(thread => !thread.archivedAt && !thread.loopxInfo?.missing
+  return threads.find(thread => !thread.archivedAt && !thread.loopxInfo?.missing && goalOf(thread)?.handoff?.phase !== 'completed'
     && (goalOf(thread)?.goalId ?? thread.loopxInfo?.goalId) === goalId) ?? null;
 }
 

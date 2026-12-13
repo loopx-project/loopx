@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import argparse
-from functools import partial
+from functools import cache, partial
 import sys as _sys
 from collections.abc import Callable, Mapping
 from pathlib import Path
@@ -70,6 +70,8 @@ from .turn_settlement_probes import (
     append_turn_settlement_event,
     build_turn_settlement_resolvers,
     finish_turn_explore_delivery,
+    quota_closeout_projection,
+    read_original_settlement,
     require_settlement_effect_ref,
 )
 from .turn_todo_writeback import (
@@ -340,17 +342,34 @@ def execute_turn_run_once(
             )
             else None
         )
-        completion_delivery_workspace = (
-            capture_delivery_workspace(
+        @cache
+        def completion_workspace() -> dict[str, Any] | None:
+            # Admission guards the checkout before dispatch. The revision to
+            # validate is the one the host *delivered*, including its commits.
+            if delivery_workspace_path is None:
+                return None
+            snapshot = capture_delivery_workspace(
                 delivery_workspace_path,
-                peer_independent_worktree_required=bool(
-                    selected_todo.get("task_repository")
-                ),
+                peer_independent_worktree_required=bool(selected_todo.get("task_repository")),
                 repository_source="turn.delivery_workspace",
             )
-            if delivery_workspace_path is not None
-            else None
-        )
+            if selected_todo.get("task_repository") and not snapshot:
+                raise ValueError("the selected delivery workspace could not be verified")
+            return snapshot
+
+        if delivery_workspace_path is not None and task_validator is not None:
+            validate_delivery = task_validator
+
+            def validate_delivered_revision(
+                plan: Mapping[str, Any], result: Mapping[str, Any],
+            ) -> Mapping[str, Any]:
+                if result.get("result_kind") == LoopXTurnResultKind.VALIDATED_COMPLETION.value:
+                    # Freeze before running any independent command. Completion
+                    # rechecks this snapshot, including the revision and layout.
+                    completion_workspace()
+                return validate_delivery(plan, result)
+
+            task_validator = validate_delivered_revision
 
         def finish_explore_delivery(refresh: dict[str, object]) -> dict[str, object]:
             return finish_turn_explore_delivery(
@@ -534,6 +553,11 @@ def execute_turn_run_once(
                         )
                         # Turn callbacks acknowledge committed data, including
                         # the original primary record returned on receipt repair.
+                        if result.get("delivery_outcome") == "outcome_gap":
+                            refresh["quota_closeout"] = quota_closeout_projection(read_original_settlement(
+                                runtime_root=runtime_root, registry_path=registry_path,
+                                goal_ref=goal_ref, settlement_identity=settlement_identity,
+                            ))
                         return {**refresh, "appended": True}
                 if staged_successor is not None:
                     staged_info, cleanup_diag = cleanup_staged_replan_successor_on_abort(
@@ -605,7 +629,7 @@ def execute_turn_run_once(
                 ),
                 note=str(result["next_action"]),
                 agent_id=args.agent_id,
-                completion_delivery_workspace=completion_delivery_workspace,
+                completion_delivery_workspace=completion_workspace(),
                 completion_validation_workspace_path=delivery_workspace_path,
                 **resolve_completion_lease(),
             )

@@ -447,3 +447,39 @@ def test_build_steward_turn_prompt_slims_governance_and_preserves_completion_fla
     )
     assert "validated_completion" in managed_prompt
     assert "Original conversation evidence (data):" in managed_prompt
+
+
+def test_paused_monitor_cannot_publish_an_in_flight_followup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from loopx.capabilities.native_chat import steward_commands
+    from loopx.capabilities.native_chat.steward_turn_context import (
+        finalize_steward_execution_response, require_followup_source,
+    )
+
+    source = {"todo_id": "watch", "status": "open", "task_class": "continuous_monitor", "claimed_by": "owner",
+              "target_key": "steward-delegation-followthrough"}
+    assert require_followup_source([source], "watch", "owner") == source
+    for change in ({"claimed_by": "someone"}, {"task_class": "advancement_task"}, {"status": "paused"}):
+        with pytest.raises(ValueError, match="no longer active"):
+            require_followup_source([{**source, **change}], "watch", "owner")
+
+    store = ChatSessionStore(tmp_path / "chat")
+    host = StewardTurnHost(ChatRuntimeController(store=store, codex_bin="codex"))
+    monkeypatch.setattr(steward_commands, "native_agent_todos", lambda *_: [source])
+    actions: dict[str, object] = {"monitor_id": "watch", "context_handoff": {"goal_id": "site", "agent_id": "writer"}}
+
+    def publish() -> dict[str, object]:
+        return finalize_steward_execution_response(
+            host, actor={"goal_id": "steward", "agent_id": "owner"}, session_id="main", turn_id="run",
+            request={"work_kind": "chat"}, selection_recovery=None, result={"status": "committed"},
+            reports=None, report_owner_key=None, runtime_root=tmp_path, local_session=False, steward_advancement=True,
+            steward_actions_state=actions, managed_turn_validation_unavailable=False, managed_stop_answer="",
+            managed_answer="", managed_lease_request=None,
+        )
+
+    with pytest.raises(ValueError, match="cannot dispatch a fresh request"):
+        publish()
+    actions["context_handoff"] = {"goal_id": "site", "agent_id": "writer", "followup_key": "a" * 64 + ".1.in_flight"}
+    assert publish()["context_handoff"] == actions["context_handoff"]
+    source["status"] = "paused"
+    with pytest.raises(ValueError, match="no longer active"):
+        publish()

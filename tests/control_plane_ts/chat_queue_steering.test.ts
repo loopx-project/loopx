@@ -157,6 +157,15 @@ test("queued steering requires an unclaimed original and exact live target", () 
   }
 });
 
+test("steering cannot drop an unverified queued attachment or import an external image", () => {
+  const input = facts();
+  const turn = { ...input.turn, attachment_count: 2, validated_web_images: 2 };
+  assert.equal(planQueuedChatSteering({ ...input, turn }).action, "dispatch");
+  assert.equal(planQueuedChatSteering({ ...input, turn: { ...turn, origin: "external" } }).action, "reject");
+  assert.equal(planQueuedChatSteering({ ...input, turn: { ...turn, validated_web_images: 1 } }).action, "reject");
+  assert.equal(planQueuedChatSteering({ ...input, turn, session: { ...input.session, web_origin_only: true } }).action, "reject");
+});
+
 test("uncertain delivery never dispatches again or becomes eligible FIFO work", () => {
   const f = facts(); f.turn.reservation = held;
   for (const state of ["pending", "failed"]) {

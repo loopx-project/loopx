@@ -964,6 +964,8 @@ export interface ThreadBrief {
 }
 
 export interface Thread {
+  /** Null on attached pointers with no local conversation. */
+  hubTurnAt?: string | null;
   autoHandover?: AutoHandoverView;
   /** Present when the daemon retries this thread's transient failure; absent on older daemons. */
   autoRetry?: AutoRetryView | null;
@@ -1179,6 +1181,7 @@ export interface ChildTaskReport {
 }
 
 export interface QueuedMessage {
+  prioritize?: boolean;
   channel?: TurnChannel;
   childTaskReport?: ChildTaskReport;
   targets?: string[];

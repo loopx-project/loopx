@@ -514,6 +514,20 @@ def pinned_initial_view(payload, directory):
         initial_read_plan={"initial": True, "plan": plan, "capture": capture})
 
 
+def test_first_read_includes_current_caller_guidance(tmp_path, decision):
+    guidance = {"agent_scopes": ["Read the sample."], "permission_rule": "Keep the report private."}
+    decision["interaction_contract"]["agent_channel"]["work_context"]["caller_guidance"] = guidance
+    view = pinned_initial_view(decision, tmp_path)
+    page = read_context_capture(Namespace(
+        capture_file=view["recovery"]["path"], capture_sha256=view["recovery"]["sha256"],
+        format="json", select=None, initial_read=True, offset=0,
+        page_bytes=64000, max_page_output_bytes=64000,
+    ))
+    assert page["ok"] and page["eof"]
+    values = selected_context_values(page["content"])
+    assert values["/interaction_contract/agent_channel/work_context/caller_guidance"] == guidance
+
+
 def test_first_read_keeps_goal_turn_binding_ahead_of_work_context(tmp_path, decision):
     interaction = decision["interaction_contract"]
     action = "loopx quota should-run --runtime-profile codex_cli --turn-instance-id fixture-turn"

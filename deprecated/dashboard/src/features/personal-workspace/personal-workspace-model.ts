@@ -40,6 +40,7 @@ export type WorkspaceAgentTodo = {
   completedAt?: string | null;
   resumeWhen?: string | null;
   resumeReady?: boolean | null;
+  resumeMonitorId?: string | null;
   resumeInvalidReason?: string | null;
   resumeReceiptId?: string | null;
   /** Read-only provenance from the Run that owns this temporary retry. */
@@ -95,6 +96,8 @@ export function workspaceAgentTodoFromItem(todo: Pick<TodoItem,
     completedAt: todo.completed_at ?? null,
     resumeWhen: todo.resume_when ?? null,
     resumeReady: todo.resume_ready ?? null,
+    resumeMonitorId: todo.resume_condition?.kind === "monitor_changed" && typeof todo.resume_condition.target_todo_id === "string"
+      ? todo.resume_condition.target_todo_id : null,
     resumeInvalidReason: typeof todo.resume_condition?.invalid_state === "string"
       ? todo.resume_condition.invalid_state : null,
     resumeReceiptId: typeof receiptId === "string" && receiptId.trim() ? receiptId.trim() : null,

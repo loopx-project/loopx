@@ -46,6 +46,7 @@ interface Deps {
   markdownOf: (thread: Thread) => Promise<string>;
   /** Opens the inline handoff/fork composer in the active view when available. */
   onOpenHandoff?: (target: HandoffTarget) => void;
+  onAgentHandoff?: (thread: Thread) => void;
   /** The auto-titles extension is installed and on: threads get "name it again". */
   autotitle?: boolean;
   /** The board extension is installed and on: threads can be placed in its columns. */
@@ -322,6 +323,21 @@ export function useThreadActions(deps: Deps) {
 
   /** What a row's menu offers: how the thread sits in the list. As in ChatGPT and the Claude app,
    *  a row menu holds only row management, never the conversation's own tools. */
+  const managedItems = (thread: Thread): MenuEntry[] => {
+    const binding = goalOf(thread);
+    if (thread.archivedAt || !binding?.canHandoff || !deps.onAgentHandoff) return [];
+    const done = binding.handoff?.phase === 'completed';
+    return [{ id: 'agent-handoff', label: t(done ? 'loopx.handoff.open' : 'loopx.handoff.title'),
+      icon: done ? IconExternal : IconHandover, disabled: !done && thread.status === 'running',
+      onSelect: () => deps.onAgentHandoff?.(thread) }];
+  };
+
+  const deleteItems = (thread: Thread): MenuEntry[] => {
+    const phase = goalOf(thread)?.handoff?.phase;
+    return phase === 'completed' || phase === 'releasing' ? []
+      : [{ id: 'delete', label: t('archive.delete'), icon: IconTrash, danger: true, onSelect: () => run('delete', thread) }];
+  };
+
   const listItems = (thread: Thread): MenuEntry[] => {
     const goalMain = isGoalMain(thread);
     const filed = sections.some((s) => s.id === thread.sectionId);
@@ -339,6 +355,7 @@ export function useThreadActions(deps: Deps) {
       onSelect: () => void (id === 'done' ? patch(thread, { done: stage !== 'done' }) : stage !== id && patch(thread, { stage: id })),
     });
     return [
+      ...managedItems(thread),
       ...(!thread.archivedAt ? [
         ...(!goalMain ? [
           { id: 'fork', label: t('sidebar.fork'), icon: IconFork, disabled: Boolean(fullForkBlocked(thread)), onSelect: () => run('fork', thread) },
@@ -414,7 +431,7 @@ export function useThreadActions(deps: Deps) {
       thread.archivedAt
         ? { id: 'restore', label: t('archive.restore'), icon: IconArchive, onSelect: () => run('restore', thread) }
         : { id: 'archive', label: t('actions.archive'), icon: IconArchive, onSelect: () => run('archive', thread) },
-      { id: 'delete', label: t('archive.delete'), icon: IconTrash, danger: true, onSelect: () => run('delete', thread) },
+      ...deleteItems(thread),
     ];
   };
 
@@ -422,6 +439,8 @@ export function useThreadActions(deps: Deps) {
    *  to the thread itself while reading it, kept at the first level rather than behind a submenu. */
   const pageItems = (thread: Thread): MenuEntry[] => {
     const goalMain = isGoalMain(thread);
+    const handoff = goalOf(thread)?.handoff;
+    const receiver = handoff?.phase === 'completed' ? handoff.sessionId : undefined;
     return [
     { id: 'files', label: t('files.files'), icon: IconFiles, onSelect: () => onOpenFiles(thread) },
     ...(onOpenGit && !api?.demo ? [{ id: 'git', label: t('git.label'), icon: IconWorktree, onSelect: onOpenGit }] : []),
@@ -446,19 +465,20 @@ export function useThreadActions(deps: Deps) {
         {
           id: 'copy-resume',
           label: t('actions.resumeCommand'),
-          disabled: !thread.resumeCommand,
+          disabled: Boolean(receiver) || !thread.resumeCommand,
           onSelect: () => void copy(thread.resumeCommand),
         },
         {
           id: 'copy-id',
           label: t('statusPanel.sessionId'),
-          disabled: !thread.agentSessionId,
-          onSelect: () => void copy(thread.agentSessionId),
+          disabled: !receiver && !thread.agentSessionId,
+          onSelect: () => void copy(receiver ?? thread.agentSessionId),
         },
         { id: 'copy-cwd', label: t('actions.cwd'), onSelect: () => void copy(thread.cwd) },
         ...(api && !api.demo ? [{ id: 'copy-handover', label: t('handover.copy'), onSelect: () => void copy(api.handoverSummary(thread.id).then((r) => ('summary' in r ? r.summary : ''))) }] : []),
       ],
     },
+    ...managedItems(thread),
     ...(!thread.archivedAt && !goalMain
       ? [
           { id: 'fork', label: t('sidebar.fork'), icon: IconFork, disabled: Boolean(fullForkBlocked(thread)), onSelect: () => run('fork', thread) },
@@ -471,7 +491,7 @@ export function useThreadActions(deps: Deps) {
     thread.archivedAt
       ? { id: 'restore', label: t('archive.restore'), icon: IconArchive, onSelect: () => run('restore', thread) }
       : { id: 'archive', label: t('actions.archive'), icon: IconArchive, onSelect: () => run('archive', thread) },
-    { id: 'delete', label: t('archive.delete'), icon: IconTrash, danger: true, onSelect: () => run('delete', thread) },
+    ...deleteItems(thread),
   ];
   };
 

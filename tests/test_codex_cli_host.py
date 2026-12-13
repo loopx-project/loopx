@@ -8,10 +8,8 @@ import pytest
 
 from loopx.control_plane.turn_driver.codex_cli import (
     _OAR_CODEX_BINARY_CACHE,
-    CodexFailureObservation,
     _codex_binary_cache_key,
     _codex_binary_supports_oar,
-    _codex_error_info_category,
     _require_codex_oar_binary,
     run_codex_cli_host,
 )
@@ -20,6 +18,7 @@ from loopx.control_plane.turn_driver.host_failure import (
     build_host_failure_record,
     host_failure_retry_available,
 )
+from loopx.hosts.codex_exec import CodexFailureObservation, codex_error_info_category
 from loopx.hosts.oar_client import (
     OAR_EXECUTION_ENGINE_ENV,
     OAR_LEGACY_ENGINE_REMOVED_CODE,
@@ -87,9 +86,7 @@ def test_codex_error_info_category_classifies_rollout_recovery_codes(
     raw_info: object,
     expected: tuple[str | None, bool],
 ) -> None:
-    from loopx.control_plane.turn_driver.codex_cli import _event_failure_categories
-
-    assert _codex_error_info_category(raw_info) == expected
+    assert codex_error_info_category(raw_info) == expected
     if raw_info is not None:
         event = {
             "method": "turn/completed",
@@ -104,7 +101,9 @@ def test_codex_error_info_category_classifies_rollout_recovery_codes(
             },
         }
         expected_cat = expected[0] if expected[0] is not None else "unknown"
-        assert _event_failure_categories(event) == (expected_cat, None)
+        observation = CodexFailureObservation()
+        observation.observe_event(event)
+        assert observation.category() == expected_cat
 
 
 @pytest.mark.parametrize(

@@ -4,7 +4,7 @@ Exercises shipped production owners without fake stores or persistence mocks:
 1. Boundary Todo text validation (`normalize_new_todo` and `update_goal_todo`) on File + SQLite.
 2. Stale `task-lease` generation isolation (`acquire` -> `renew`/`transfer` CAS) with clean historical readback.
 3. Basis-consistency context folding guard (`Stage-then-Swap` TS/Python owner + `VerifiedClose` basis digests -> `KeepRaw`).
-4. Turn settlement and `quota_spend` idempotent replay under identical effect identity on File + SQLite.
+4. Turn settlement, failed receipt repair and idempotent replay with File + SQLite Todo authority.
 5. Multi-agent deferred-resume presentation-budget independence (no peer starvation) on File + SQLite.
 6. Multi-agent peer-lane isolation against cross-peer unclaimed blocked successors on File + SQLite.
 7. Executable TypeScript VerifyTree spine and anti-drift guard.
@@ -65,6 +65,7 @@ from tests.control_plane.canonical_authority_fixture import (
     initialize_canonical_source_fixture,
     isolate_sqlite_runtime,
     read_fixture_todos,
+    run_json_cli_inprocess,
 )
 from tests.test_loopx_turn_codex_cli import _fake_codex
 from tests.test_loopx_turn_driver import _write_live_fixture
@@ -699,12 +700,10 @@ def test_verify_tree_basis_consistency_fold_guard_keeps_raw_on_mismatch(
     assert stale_replay["fold_payload"]["preserves_raw_state"] is True
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-def test_verify_tree_turn_settlement_and_quota_spend_idempotent_replay(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    provider: str,
-) -> None:
+def _settlement_turn(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str,
+) -> tuple[list[str], Path, Path, Path]:
+    """Use the same Codex adapter and independent artifact check for normal and interrupted settlement."""
     isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry = _write_live_fixture(tmp_path, provider=provider)
     executable, invocations = _fake_codex(tmp_path)
@@ -761,6 +760,16 @@ def test_verify_tree_turn_settlement_and_quota_spend_idempotent_replay(
         "--no-global-sync",
         "--execute",
     ]
+    return run_base, runtime, registry, invocations
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_verify_tree_turn_settlement_and_quota_spend_idempotent_replay(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    provider: str,
+) -> None:
+    run_base, runtime, registry, invocations = _settlement_turn(tmp_path, monkeypatch, provider)
     code, committed = _invoke_turn(
         [*run_base, "--todo-id", "todo_fixture0001", "--turn-instance-id", "verifytree-settlement-replay"]
     )
@@ -820,6 +829,98 @@ def test_verify_tree_turn_settlement_and_quota_spend_idempotent_replay(
     assert sum(e["event_kind"] == "quota_spend" for e in load_rollout_events(events_path)) == 1
 
 
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_verify_tree_spend_commit_survives_failed_receipt_repair(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str,
+) -> None:
+    """A failed read or receipt write after a debit must never run the host or spend again."""
+    from unittest.mock import Mock
+
+    from loopx.cli_commands import turn_run_once, turn_settlement_probes
+    from tests.control_plane.turn_interruption_oracle import assert_run_rows, jsonl_rows
+
+    args, runtime, _, invocations = _settlement_turn(tmp_path, monkeypatch, provider)
+    goal = "loopx-turn-fixture"
+    instance = "verifytree-receipt-repair"
+    index = runtime / "goals" / goal / "runs" / "index.jsonl"
+    events = rollout_event_log_path(runtime, goal)
+    append = turn_run_once.append_cli_rollout_event
+    attempts: list[str] = []
+    spend = Mock(wraps=turn_run_once.spend_quota_slot)
+    monkeypatch.setattr(turn_run_once, "spend_quota_slot", spend)
+
+    def unavailable(payload, **kwargs):
+        if kwargs["event_kind"] == "quota_spend":
+            attempts.append(kwargs["details"]["settlement_effect_id"])
+            raise OSError("fixture receipt store unavailable")
+        return append(payload, **kwargs)
+
+    def receipts() -> list[dict]:
+        return [r for r in load_rollout_events(events) if r["event_kind"] == "quota_spend"]
+
+    with monkeypatch.context() as fault:
+        fault.setattr(turn_run_once, "append_cli_rollout_event", unavailable)
+        code, lost = _invoke_turn([*args, "--todo-id", "todo_fixture0001", "--turn-instance-id", instance])
+        assert code == 1, lost
+        key = lost.get("turn_key") or lost["resume_turn_key"]
+        (first_launch,) = jsonl_rows(invocations)
+        journal = turn_journal_path(runtime, goal_id=goal, turn_key=key)
+        rows = jsonl_rows(index)
+        interrupted = load_turn_journal(journal)
+        plan = interrupted["plan"]
+        identity = plan["transaction"]["settlement_plan"]["identity"]
+        assert identity["turn_instance_id"] == instance and identity["todo_id"] == "todo_fixture0001"
+        effect = identity["effect_id"]
+        assert_run_rows(rows, identity, plan.get("goal_ref"), writebacks=1, debits=1)
+        prepared = {"status": "prepared", "effect_ref": effect + "#quota_spend"}
+        assert interrupted["effect_attempts"]["quota_spend"] == prepared
+        assert attempts == [effect] and not receipts()
+
+        resume = [*args, "--resume-turn-key", key, "--retry-failed-turn"]
+
+        def assert_once() -> None:
+            assert spend.call_count == 1
+            assert jsonl_rows(index) == rows
+            assert jsonl_rows(invocations) == [first_launch]
+
+        def assert_held() -> None:
+            code, held = _invoke_turn(resume)
+            assert_once()
+            assert code == 1 and held.get("settlement_result"), held
+            assert held["settlement_result"]["failure"]["kind"] == "effect_outcome_unknown"
+            assert load_turn_journal(journal)["effect_attempts"]["quota_spend"] == prepared
+            assert not receipts()
+
+        # Restoring read access alone still leaves publication blocked.
+        with monkeypatch.context() as outage:
+            read = Mock(side_effect=OSError("fixture read unavailable"))
+            outage.setattr(turn_settlement_probes, "read_original_settlement", read)
+            assert_held()
+            assert read.called and attempts == [effect]
+        assert_held()
+        assert attempts == [effect, effect]
+
+    # Only the missing receipt can be repaired. Replaying it must be read-only.
+    code, recovered = _invoke_turn(resume)
+    assert code == 0 and recovered["status"] == "committed", recovered
+    assert_once()
+    (receipt,) = receipts()
+    assert receipt["status"] == "receipt_repaired"
+    assert receipt["run_id"] == instance
+    assert all(receipt[k] == identity[k] for k in ("agent_id", "goal_id", "todo_id"))
+    assert receipt["details"]["settlement_effect_id"] == effect
+    saved = load_turn_journal(journal)
+    assert "effect_attempts" not in saved
+    final = saved["settlement_result"]["receipts"][-1]
+    assert final["step_kind"] == "quota_spend" and final["status"] == "committed"
+    assert final["effect_id"] == effect and final["source_ref"] == "turn_journal:" + prepared["effect_ref"]
+    code, replay = _invoke_turn([*args, "--resume-turn-key", key])
+    assert code == 0 and replay["replayed"] is True, replay
+    assert_once()
+    assert receipts() == [receipt]
+    assert load_turn_journal(journal)["settlement_result"] == saved["settlement_result"]
+
+
 @pytest.mark.parametrize("provider", ["file", "sqlite"], ids=["file", "sqlite"])
 def test_verify_tree_multi_agent_deferred_resume_not_starved_by_display_limit(
     tmp_path: Path,
@@ -834,46 +935,22 @@ def test_verify_tree_multi_agent_deferred_resume_not_starved_by_display_limit(
     registry, runtime, state = fixture(tmp_path)
     prefix = state.read_text(encoding="utf-8").split("## Agent Todo")[0]
 
-    deferred_rows: list[str] = []
-    # Other peers occupy the first 10 overdue ready deferred slots (exceeding limit=8).
-    for idx in range(5):
-        deferred_rows.append(
-            f"- [ ] [P1] Operations deferred task {idx}.\n"
-            + format_todo_metadata_line(
-                todo_id=f"todo_ops_ready_{idx}",
-                status="deferred",
-                task_class="advancement_task",
-                claimed_by="operations",
-                resume_when="resume_at:2026-01-01T00:00:00Z",
-            )
+    # Ten overdue peer tasks fill the display budget before the target at slot 11.
+    tasks = [
+        (f"todo_ops_ready_{idx}", "operations", f"Operations deferred task {idx}") for idx in range(5)
+    ] + [
+        (f"todo_scout_ready_{idx}", "value-scout", f"Value-scout deferred task {idx}") for idx in range(5)
+    ]
+    tasks.append(("todo_target_peer_ready", AGENT, "Target peer overdue deferred task"))
+    deferred_rows = [
+        f"- [ ] [P1] {title}.\n" + format_todo_metadata_line(
+            todo_id=todo_id, status="deferred", task_class="advancement_task",
+            claimed_by=claimant, resume_when="resume_at:2026-01-01T00:00:00Z",
         )
-    for idx in range(5):
-        deferred_rows.append(
-            f"- [ ] [P1] Value-scout deferred task {idx}.\n"
-            + format_todo_metadata_line(
-                todo_id=f"todo_scout_ready_{idx}",
-                status="deferred",
-                task_class="advancement_task",
-                claimed_by="value-scout",
-                resume_when="resume_at:2026-01-01T00:00:00Z",
-            )
-        )
-    # Target peer sits at slot #11 (past the global display cap of 8).
-    deferred_rows.append(
-        "- [ ] [P1] Target peer overdue deferred task.\n"
-        + format_todo_metadata_line(
-            todo_id="todo_target_peer_ready",
-            status="deferred",
-            task_class="advancement_task",
-            claimed_by=AGENT,
-            resume_when="resume_at:2026-01-01T00:00:00Z",
-        )
-    )
+        for todo_id, claimant, title in tasks
+    ]
     state.write_text(
-        prefix
-        + "## Agent Todo\n\n"
-        + "\n".join(deferred_rows)
-        + "\n\n## Completed Work Archive\n",
+        prefix + "## Agent Todo\n\n" + "\n".join(deferred_rows) + "\n\n## Completed Work Archive\n",
         encoding="utf-8",
     )
     initialize_canonical_source_fixture(runtime, GOAL, state_path=state, provider=provider)
@@ -974,7 +1051,7 @@ def test_verify_tree_unbound_vision_ack_does_not_permanently_cover_the_gap(
         "text": "Validate the evidence when it becomes available.",
         "resume_when": "resume_at:2099-01-01T00:00:00Z",
     }
-    call, runtime, index = _fixture(
+    fresh_cli, runtime, index = _fixture(
         tmp_path, monkeypatch, provider, later_vision=True,
         future_monitor=scenario in {"independent_monitor", "newer_evidence"},
         initial_todos=[waiting] if scenario == "typed_wait" else None,
@@ -982,6 +1059,8 @@ def test_verify_tree_unbound_vision_ack_does_not_permanently_cover_the_gap(
     age = timedelta(minutes=5) if scenario in {"cooldown", "newer_evidence"} else timedelta(hours=2)
     acknowledgement_at = datetime.now(timezone.utc).replace(microsecond=0) - age
     rows = [json.loads(line) for line in index.read_text().splitlines()]
+    ack, = (row["autonomous_replan_ack"] for row in rows if "autonomous_replan_ack" in row)
+    acknowledged_id = ack["semantic_delta"]["obligation_id"]
     for row in rows:
         row["generated_at"] = acknowledgement_at.isoformat()
         if vision := row.get("agent_vision"):
@@ -995,18 +1074,29 @@ def test_verify_tree_unbound_vision_ack_does_not_permanently_cover_the_gap(
     index.write_text("".join(json.dumps(row) + "\n" for row in rows))
     turn = f"verifytree-unbound-vision-{provider}-{scenario}-{policy or 'omitted'}"
 
-    first = call(
+    # Keep replay in a fresh interpreter. The original CLI must see state
+    # written by another process, including settlement of its own Turn.
+    def local_cli(*args: str, expected_code: int = 0) -> dict[str, Any]:
+        code, payload = run_json_cli_inprocess(
+            *args, registry_path=tmp_path / "registry.json", runtime_root=runtime,
+            env_overrides={"LOOPX_CONTEXT_DELIVERY": "off"},
+        )
+        assert code == expected_code, payload.get("error")
+        return payload
+
+    first = local_cli(
         "quota", "should-run", "--codex-app", "--goal-id", GOAL,
         "--agent-id", AGENT, "--turn-instance-id", turn, "--include-detail", "scheduler",
     )
-    replay = _guard(call, turn)
-    frontier = first["goal_frontier_projection"]
+    replay = _guard(fresh_cli, turn)
     if scenario == "cooldown":
-        assert first["should_run"] is False and replay["should_run"] is False
-        assert first["interaction_contract"]["agent_channel"]["must_attempt"] is False
-        assert "settlement_identity" not in first["heartbeat_receipt"]
-        due = datetime.fromisoformat(frontier["vision_recheck_deadline"]["next_due_at"])
-        assert due == acknowledgement_at + timedelta(hours=1)
+        for decision in (first, replay):
+            assert decision["should_run"] is False
+            assert decision["interaction_contract"]["agent_channel"]["must_attempt"] is False
+            assert "settlement_identity" not in decision["heartbeat_receipt"]
+            deadline = decision["goal_frontier_projection"]["vision_recheck_deadline"]
+            assert deadline["identity"] == acknowledged_id
+            assert datetime.fromisoformat(deadline["next_due_at"]) == acknowledgement_at + timedelta(hours=1)
         hint = first["scheduler_hint"]
         recheck = hint["cold_path_detail"]["frontier_recheck"]
         assert recheck["frontier_recheck_source"] == "vision_acceptance_gap"
@@ -1015,7 +1105,7 @@ def test_verify_tree_unbound_vision_ack_does_not_permanently_cover_the_gap(
 
         for directory in ("native", "captures"):
             (tmp_path / directory).mkdir(mode=0o700)
-        presented = call(
+        presented = fresh_cli(
             "quota", "should-run", "--codex-app", "--goal-id", GOAL, "--agent-id", AGENT,
             "--turn-instance-id", turn + "-next", "--context-delivery", "on",
             "--codex-context-dir", str(tmp_path / "native"),
@@ -1026,15 +1116,20 @@ def test_verify_tree_unbound_vision_ack_does_not_permanently_cover_the_gap(
         assert next_policy["should_run"] is False
         assert next_policy["scheduler_hint"]["app_automation"]["recommended_interval_minutes"] == hint["app_automation"]["recommended_interval_minutes"]
     elif scenario == "typed_wait":
-        assert first["should_run"] is False and replay["should_run"] is False
-        assert first["vision_wait_state"]["resume_when"] == waiting["resume_when"]
-        assert "vision_recheck_deadline" not in frontier
+        for decision in (first, replay):
+            assert decision["should_run"] is False
+            assert decision["vision_wait_state"]["resume_when"] == waiting["resume_when"]
+            assert "vision_recheck_deadline" not in decision["goal_frontier_projection"]
     else:
-        assert first["effective_action"] == "autonomous_replan_required"
-        assert first["autonomous_replan_obligation"]["triggers"][0]["kind"] == "vision_acceptance_gap"
-        assert first["autonomous_replan_obligation"]["obligation_id"] != "replan-1111111111111111"
         assert first["heartbeat_receipt"]["settlement_identity"] == replay["heartbeat_receipt"]["settlement_identity"]
-        assert "vision_recheck_deadline" not in frontier
+        for decision in (first, replay):
+            assert decision["should_run"] is True
+            assert decision["effective_action"] == "autonomous_replan_required"
+            obligation = decision["autonomous_replan_obligation"]
+            assert obligation["triggers"][0]["kind"] == "vision_acceptance_gap"
+            assert obligation["obligation_id"] != acknowledged_id
+            assert obligation["obligation_id"] == decision["heartbeat_receipt"]["settlement_identity"]["replan_obligation_id"]
+            assert "vision_recheck_deadline" not in decision["goal_frontier_projection"]
     assert not any(
         event["event_kind"] == "quota_spend"
         for event in load_rollout_events(rollout_event_log_path(runtime, GOAL))
@@ -1043,7 +1138,7 @@ def test_verify_tree_unbound_vision_ack_does_not_permanently_cover_the_gap(
         return
 
     identity = first["heartbeat_receipt"]["settlement_identity"]
-    added = call(
+    added = local_cli(
         "todo", "add", "--goal-id", GOAL, "--claimed-by", AGENT, "--role", "agent",
         "--task-class", "advancement_task", "--action-kind", "validate",
         "--target-key", "verify-unresolved-evidence", "--text", "Verify the uncovered evidence.",
@@ -1061,7 +1156,7 @@ def test_verify_tree_unbound_vision_ack_does_not_permanently_cover_the_gap(
     packet["stride_decision"] = first["replan_action_packet"]["stride_control"]["minimal_example"]
     vision_path = tmp_path / "accepted-recheck-vision.json"
     vision_path.write_text(json.dumps(packet), encoding="utf-8")
-    settled = call(
+    settled = fresh_cli(
         "refresh-state", "--goal-id", GOAL, "--agent-id", AGENT,
         "--turn-instance-id", turn, "--replan-obligation-id", identity["replan_obligation_id"],
         "--classification", "Read the outstanding acceptance evidence",
@@ -1073,12 +1168,12 @@ def test_verify_tree_unbound_vision_ack_does_not_permanently_cover_the_gap(
     )
     assert settled["settlement_identity"] == identity
     assert settled["settlement_progress"]["state"] == "settled"
-    assert _guard(call, turn)["should_run"] is False
+    assert _guard(local_cli, turn)["should_run"] is False
     assert sum(
         event["event_kind"] == "quota_spend"
         for event in load_rollout_events(rollout_event_log_path(runtime, GOAL))
     ) == 1
-    assert _guard(call, turn + "-next")["selected_todo"]["todo_id"] == added["todo_id"]
+    assert _guard(local_cli, turn + "-next")["selected_todo"]["todo_id"] == added["todo_id"]
 
 
 def test_invariant_7_verify_tree_typescript_spine_and_anti_drift_guard() -> None:

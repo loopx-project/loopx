@@ -94,6 +94,7 @@ def test_core_staging_excludes_workspace_and_reuses_kernel_bytes(tmp_path):
     assert not (package / "presentation/research_analysis_api.py").exists()
     assert not (package / "presentation/runtime_workspace.py").exists()
     for name in (
+        "managed_inbox_read.py",
         "steward_turn.py",
         "steward_turn_common.py",
         "steward_turn_context.py",
@@ -1600,10 +1601,21 @@ def test_installed_core_codex_prepares_only_an_admitted_valid_request(core_pytho
         "--owner", AGENT, "--idempotency-key", lease["idempotency_key"],
         "--expected-version", str(lease["version"])], workspace)
     binary, log = _fake_codex(tmp_path)
+    # The native Codex CLI receives the project directory as `-C <project>`
+    # (thread/start `cwd` on the app-server transport), not through any
+    # particular spawned process working directory. Honor that request here
+    # so the prompt lands in the project the host actually bound; a host
+    # that stops sending the project directory fails this test instead of
+    # writing to a stray cwd. Anchored on the prompt-capture block, which
+    # #10962 left unchanged (the former `turn_key = re.search(...)` anchor
+    # no longer matches the fake script and silently inserted nothing).
     binary.write_text(binary.read_text().replace(
-        'turn_key = re.search(r\'"turn_key":"([^"]+)"\', prompt).group(1)',
-        'pathlib.Path("worker-prompt.txt").write_text(prompt, encoding="utf-8")\n'
-        'turn_key = re.search(r\'"turn_key":"([^"]+)"\', prompt).group(1)',
+        'if os.environ.get("FAKE_CODEX_PROMPT_CAPTURE"):\n'
+        '    pathlib.Path(os.environ["FAKE_CODEX_PROMPT_CAPTURE"]).write_text(prompt, encoding="utf-8")',
+        'if os.environ.get("FAKE_CODEX_PROMPT_CAPTURE"):\n'
+        '    pathlib.Path(os.environ["FAKE_CODEX_PROMPT_CAPTURE"]).write_text(prompt, encoding="utf-8")\n'
+        'pathlib.Path(cwd_val or ".").joinpath("worker-prompt.txt")'
+        '.write_text(prompt, encoding="utf-8")',
     ).replace(
         'result.update(json.loads(os.environ.get("FAKE_CODEX_RESULT_FIELDS", "{}")))',
         'pathlib.Path("squares.json").write_text(json.dumps([n*n for n in range(8)]))\n'

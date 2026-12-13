@@ -57,6 +57,8 @@ run? [Choose a task below](#try-loopx).
      not news. Keep both languages aligned, newest first, using verified publication
      dates (UTC). -->
 
+- **2026-12-07 · 🌳 [Verify Tree connects user goals to tests](docs/architecture/rfcs/ledger/verify-tree-v0/2026-12-06-unified-ts-tree-and-domain-pack-architecture.md)** — What if LoopX deducts quota but the reply gets lost? [See the test](https://github.com/loopx-project/loopx/blob/c995763a0876e1a33d8169069a21b89535b38a7c/tests/verify_tree/test_nextgen_quota_settlement_tree.py#L631-L650) that retries the same request and checks that the turn counts only once.
+- **2026-12-06 · 🖥️ [LoopX Workbench in 2.4.2](https://github.com/loopx-project/loopx/releases/tag/v2.4.2)** — Open a Goal’s main conversation, review an agent’s proposed actions, and follow the same Todo through to its report. [Start Workbench](apps/workbench/README.md#统一启动命令).
 - **2026-11-01 · 📘 [Progressive context delivery for 24/7 agents](https://loopx-project.github.io/loopx/blog/context-delivery/)** — Compaction-cycle structured deltas and progressive views cut control-plane bytes across 213 model-facing wakes (`32.5%` single-layer progressive view; `3.0%` body / `5.0%` CLI stacked first-read entry across 112 in-cycle continuations) while preserving lossless baseline recovery.
 - **2026-10-25 · 🤝 [Long-horizon agent research: collaborators welcome](https://loopx-project.github.io/loopx/blog/edgebench-feedback-and-memory/)** — Exploring **breakthroughs in long-horizon outcomes under equal budgets**, through feedback, replanning and reproducible evaluation on EdgeBench and real-world tasks. Academic labs and industry teams are welcome to collaborate, comparing outcomes and total cost. [Discuss collaboration](https://github.com/loopx-project/loopx/discussions).
 - **2026-10-20 · 🚀 [LoopX 2.0](https://github.com/loopx-project/loopx/releases/tag/v2.0.0)** — A shared TypeScript state layer and long-horizon research workbench. [Migration guide](docs/product/releases/v2.0.0.md) · [Engineering story](https://loopx-project.github.io/loopx/blog/typescript-control-plane-refactor/).
@@ -233,12 +235,20 @@ contract](docs/reference/protocols/lark-manager-context-authority-v0.md).
 loopx dashboard
 ```
 
-For the optional [Workbench](apps/workbench/README.md#统一启动命令), use
-`loopx workbench start`, `loopx workbench status`, and `loopx workbench stop`
-after installing its separate application. These commands preserve its data and
-leave independently managed Core services running. Opt in to current-user login
-startup and crash recovery with `loopx workbench start --autostart` (macOS launchd
-or Linux systemd); `stop --disable-autostart` removes that registration and keeps data.
+[Workbench](apps/workbench/README.md#统一启动命令) brings conversations, approvals,
+and Todos together. The `loopx workbench` commands require macOS or Linux and
+Node.js 24.21.0+. With npm available, `scripts/install-local.sh` builds Workbench
+alongside the CLI. If you installed LoopX with pip, [install Workbench separately](apps/workbench/docs/install-agent.md#用-loopx-cli-管理-workbench)
+with `--no-service` first.
+
+To open a Goal, run `loopx workbench start --with-core` and follow the private
+sign-in link. This reuses a running Core or starts one for this instance.
+For Workbench alone, run `loopx workbench start`. Check the connection with
+`loopx workbench status`. Once agents are idle, `loopx workbench stop` keeps
+your history and stops only the Core it started.
+
+Use `loopx workbench start --autostart` to start at login and
+`loopx workbench stop --disable-autostart` to remove that registration.
 
 `loopx dashboard` is the supported browser/PWA launch path. You can also download
 native desktop previews from the [current release](https://github.com/loopx-project/loopx/releases/latest);
@@ -322,8 +332,8 @@ The exact, copy-ready setup messages and host recovery paths live in
 [Getting Started](docs/guides/getting-started.md). Host integrations can inspect
 the [Codex App host command registry contract](docs/reference/protocols/codex-app-host-command-registry-v0.md),
 the [Codex CLI packaged install path](docs/product/runtimes/codex-cli/codex-cli-packaged-install.md),
-the [Claude Code adapter](loopx/claude_goal_mode/README.md), the
-[KunlunCode native Goal adapter](loopx/kunluncode_goal_mode/README.md), the
+the [Claude Code adapter](loopx/hosts/claude_goal_mode/README.md), the
+[KunlunCode native Goal adapter](loopx/hosts/kunluncode_goal_mode/README.md), the
 [Kiro CLI goal-mode adapter](loopx/hosts/kiro_cli/README.md), or the
 [DeepSeek Harness turn adapter](loopx/hosts/dsh/README.md).
 

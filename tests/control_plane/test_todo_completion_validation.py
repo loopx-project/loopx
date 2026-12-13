@@ -343,6 +343,35 @@ def test_same_repository_validation_prefers_recorded_exact_worktree(
     assert _agent_todo(state, str(todo["todo_id"]))["status"] == "done"
 
 
+@pytest.mark.parametrize("commit", [False, True])
+def test_passing_validator_must_leave_the_recorded_revision_intact(
+    tmp_path: Path, commit: bool,
+) -> None:
+    registry, repository, worktree, snapshot, _other = _same_repository_worktrees(tmp_path)
+    command = "from pathlib import Path; Path('delivery-only').write_text('changed')"
+    if commit:
+        command += "; import subprocess; subprocess.run(['git', 'commit', '-qam', 'changed'], check=True)"
+    todo = _add_todo(
+        registry,
+        validation_command_json=json.dumps([sys.executable, "-c", command]),
+        task_repository=repository,
+    )
+    result = complete_goal_todo(
+        registry_path=registry, goal_id=GOAL_ID, todo_id=str(todo["todo_id"]), agent_id=AGENT,
+        evidence="validation must cover the delivered revision",
+        completion_delivery_workspace=snapshot,
+        completion_validation_workspace_path=worktree,
+    )
+
+    assert (worktree / "delivery-only").read_text() == "changed"
+    assert result["validation_blocked_completion"] is True
+    receipt = _validation_receipt(result)
+    assert receipt["status"] == ("workspace_repository_mismatch" if commit else "workspace_dirty")
+    assert str(tmp_path) not in json.dumps(receipt)
+    state = registry.parent / "repo" / "ACTIVE_GOAL_STATE.md"
+    assert _agent_todo(state, str(todo["todo_id"]))["status"] == "open"
+
+
 def test_same_repository_validation_rejects_different_revision_without_running(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

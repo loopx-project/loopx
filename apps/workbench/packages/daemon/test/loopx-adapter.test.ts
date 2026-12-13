@@ -64,7 +64,8 @@ test('every Goal agent may write; read only needs an agent that asks first', () 
   assert.equal(goalThreadMode(claude, 'workspace_auto'), 'full_access');
   assert.equal(goalThreadMode(agy, 'workspace_auto'), 'full_access');
   assert.equal(goalThreadMode(dsh, 'workspace_auto'), undefined);
-  assert.deepEqual(['codex', 'claude', 'agy', 'dsh', 'traex', 'pi'].map(goalAgentFor), ['codex', 'claude-code', 'antigravity', 'dsh', null, 'pi']);
+  assert.deepEqual(['codex', 'claude', 'agy', 'dsh', 'traex', 'pi', 'opencode'].map(goalAgentFor),
+    ['codex', 'claude-code', 'agy-cli', 'dsh', null, 'pi', 'opencode']);
   assert.equal(corePermission('workspace_auto'), 'workspace_write_on_confirmation');
   assert.equal(fromCorePermission('read_only'), 'read_only');
   assert.equal(fromCorePermission('workspace_auto'), null);
@@ -256,18 +257,18 @@ test('OAR-managed Workbench runtimes map to --host oar --oar-runtime <runtime> w
   assert.equal(oarRuntimeForAdapter('codex'), null);
 
   const oarArgs = roleArguments({
-    goalId: 'personal-loopx-maintenance',
-    agentId: 'edgebench-analysis-20261004',
-    project: 'personal-loopx-maintenance',
+    goalId: 'sample-project-maintenance',
+    agentId: 'sample-validation-agent',
+    project: 'sample-project-maintenance',
     workspace: '/w',
     deadline: 1800,
     validator: 'true',
     oarRuntime: 'pi',
   });
   assert.deepEqual(oarArgs.slice(0, 10), [
-    '--goal-id', 'personal-loopx-maintenance',
-    '--agent-id', 'edgebench-analysis-20261004',
-    '--project', 'personal-loopx-maintenance',
+    '--goal-id', 'sample-project-maintenance',
+    '--agent-id', 'sample-validation-agent',
+    '--project', 'sample-project-maintenance',
     '--host', 'oar',
     '--oar-runtime', 'pi',
   ]);
@@ -291,15 +292,15 @@ test('OAR-managed Workbench runtimes map to --host oar --oar-runtime <runtime> w
       `const args = process.argv.slice(2);
        if (!args.includes('--host') || args[args.indexOf('--host') + 1] !== 'oar') process.exit(1);
        if (!args.includes('--oar-runtime') || args[args.indexOf('--oar-runtime') + 1] !== 'pi') process.exit(2);
-       if (!args.includes('--agent-id') || args[args.indexOf('--agent-id') + 1] !== 'edgebench-analysis-20261004') process.exit(3);
+       if (!args.includes('--agent-id') || args[args.indexOf('--agent-id') + 1] !== 'sample-validation-agent') process.exit(3);
        console.log(JSON.stringify(${JSON.stringify(previewFixture)}));`,
       '--',
     ],
   };
   const preview = await previewControllerProfile(cli, {
-    goalId: 'personal-loopx-maintenance',
-    agentId: 'edgebench-analysis-20261004',
-    project: 'personal-loopx-maintenance',
+    goalId: 'sample-project-maintenance',
+    agentId: 'sample-validation-agent',
+    project: 'sample-project-maintenance',
     workspace: '/w',
     deadline: 1800,
     todoId: 'todo_1',
@@ -310,9 +311,9 @@ test('OAR-managed Workbench runtimes map to --host oar --oar-runtime <runtime> w
 
   await assert.rejects(
     () => previewControllerProfile(cli, {
-      goalId: 'personal-loopx-maintenance',
-      agentId: 'edgebench-analysis-20261004',
-      project: 'personal-loopx-maintenance',
+      goalId: 'sample-project-maintenance',
+      agentId: 'sample-validation-agent',
+      project: 'sample-project-maintenance',
       workspace: '/w',
       deadline: 1800,
       todoId: 'todo_other',

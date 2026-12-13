@@ -15,6 +15,8 @@ from ..control_plane.turn_driver.host_binding import (
     resolve_default_turn_host,
 )
 from ..control_plane.turn_driver.execution_profile import (
+    CODEX_CLI_SANDBOXES,
+    DEFAULT_CODEX_TURN_SANDBOX,
     OAR_TURN_RUNTIME_CHOICES,
     REASONING_EFFORTS,
 )
@@ -297,7 +299,7 @@ def register_turn_commands(
     )
     validation.add_argument(
         "--oar-sandbox",
-        choices=["read-only", "workspace-write", "danger-full-access"],
+        choices=CODEX_CLI_SANDBOXES,
         default="workspace-write",
         help=(
             "Permission posture enforced by LoopX session policy for --host oar "
@@ -344,12 +346,11 @@ def register_turn_commands(
     )
     validation.add_argument(
         "--codex-sandbox",
-        choices=["read-only", "workspace-write", "danger-full-access"],
-        default="read-only",
+        choices=CODEX_CLI_SANDBOXES,
         help=(
-            "Codex CLI sandbox (default: read-only). danger-full-access explicitly "
-            "disables the inner sandbox; callers must provide their own isolation. "
-            "The setting is passed explicitly for both new and resumed sessions."
+            f"Codex CLI permissions for selection and work (new ordinary Turns default to {DEFAULT_CODEX_TURN_SANDBOX}). "
+            "An existing read-only agent binding stays read-only when omitted. "
+            "Operation tools default to read-only. Use danger-full-access only with independent isolation."
         ),
     )
     adapters.add_argument(

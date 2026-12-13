@@ -48,6 +48,21 @@ const baseRenderParams = {
   thin_prompt_command: "loopx heartbeat-prompt --thin --goal-id loopx-stage1b-fixture",
 };
 
+test("the ordinary App guard carries the current rule once, including on resume", () => {
+  const rule = "Only update the assigned fixture.";
+  const guard = baseRenderParams.quota_guard_command + ' --heartbeat-guidance=\'{"permission_rule":"' + rule + '"}\'';
+  for (const render of [renderHeartbeatTaskBody, renderCompactHeartbeatTaskBody,
+    renderBriefHeartbeatTaskBody, renderThinHeartbeatTaskBody]) {
+    const params = {...baseRenderParams, permission_rule: rule, quota_guard_command: guard, rules_in_guard: true};
+    const body = render(params);
+    assert.equal(body.split(rule).length, 2);
+    assert.ok(body.includes("Apply --heartbeat-guidance"));
+    assert.ok(body.includes("No learning queue unless asked."));
+    assert.ok(render({...baseRenderParams, permission_rule: rule}).includes(rule));
+    assert.equal(render({...params, resumed_codex_session: true}).split(rule).length, 2);
+  }
+});
+
 test("renders all heartbeat and visible-goal modes cleanly", () => {
   const full = renderHeartbeatTaskBody(baseRenderParams);
   assert.ok(full.includes("Advance `loopx-stage1b-fixture` using `/fixture/ACTIVE_GOAL_STATE.md`."));

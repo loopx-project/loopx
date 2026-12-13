@@ -22,7 +22,6 @@ from loopx.capabilities.native_chat.steward_managed_mode import ManagedSessionTu
 from loopx.capabilities.native_chat.steward_monitor_pump import (
     pump_managed_session_monitors,
 )
-from loopx.capabilities.native_chat.steward_monitor import StewardMonitor
 from loopx.extensions.lark.event_inbox import (
     acknowledge_lark_event_inbox,
     ingest_lark_event_inbox,
@@ -201,7 +200,7 @@ def test_dual_group_collector_does_not_preempt_enrolled_employee_goal_work(
     # Enrolled employee advances its original Goal Todo via managed loopx turn.
     (project / "execute-native").write_text("goal-work")
     offset = capture.stat().st_size
-    turn = advance_idle_session(employee, StewardMonitor(controller), actor)
+    turn = advance_idle_session(employee, actor)
     assert turn is not None
     assert turn["origin"] == "native_loopx" and turn["loopx_execution"] is True
     assert turn["loopx_request"]["todo_id"] == ids["todo_ids"][0]
@@ -270,7 +269,7 @@ def test_idle_enrolled_mention_runs_same_steering_message_on_original_session(
     assert ingest_lark_event_inbox(project=project, config_path=inbox_b, events=[event_b], execute=True)["accepted_count"] == 1
 
     offset = capture.stat().st_size
-    turn = advance_idle_session(employee, StewardMonitor(controller), actor)
+    turn = advance_idle_session(employee, actor)
     assert turn is not None
     assert turn["origin"] == "lark" and not turn.get("loopx_execution")
     finished = controller.wait_for_turn(session_id=sid, turn_id=turn["turn_id"], timeout_sec=20)
@@ -293,7 +292,7 @@ def test_idle_enrolled_mention_runs_same_steering_message_on_original_session(
     assert replay["duplicate_count"] == 1 and replay["accepted_count"] == 0
     assert deliver_idle_mention(employee, actor, "group_a") is None
     (project / "execute-native").write_text("after-mention")
-    next_turn = advance_idle_session(employee, StewardMonitor(controller), actor)
+    next_turn = advance_idle_session(employee, actor)
     assert next_turn is not None
     assert next_turn["origin"] == "native_loopx" and next_turn["loopx_execution"] is True
     finished_next = controller.wait_for_turn(session_id=sid, turn_id=next_turn["turn_id"], timeout_sec=20)
@@ -372,7 +371,7 @@ def test_ordinary_non_at_group_message_flows_through_native_turn_inbox_hook(
     # Managed continuation runs normal_run natively and surfaces pending messages via turn_start hook.
     (project / "execute-native").write_text("with-inbox-hook")
     offset = capture.stat().st_size
-    turn = advance_idle_session(employee, StewardMonitor(controller), actor)
+    turn = advance_idle_session(employee, actor)
     assert turn is not None
     assert turn["origin"] == "native_loopx" and turn["loopx_execution"] is True
     assert turn["loopx_request"]["todo_id"] == ids["todo_ids"][0]
@@ -456,10 +455,10 @@ def test_idle_managed_employee_runs_native_material_review_work_lane_and_dedupli
     actor = employee._request(sid, "codex", "read")["actor"]
     config = configure_inbox(controller, runtime, project, actor["goal_id"])
     # Drain any initial replan turn triggered by closing the last Todo so the employee is truly idle.
-    replan_turn = advance_idle_session(employee, StewardMonitor(controller), actor)
+    replan_turn = advance_idle_session(employee, actor)
     if replan_turn is not None:
         controller.wait_for_turn(session_id=sid, turn_id=replan_turn["turn_id"], timeout_sec=20)
-    assert advance_idle_session(employee, StewardMonitor(controller), actor) is None
+    assert advance_idle_session(employee, actor) is None
 
     assert (
         ingest_lark_event_inbox(
@@ -546,7 +545,7 @@ def test_idle_managed_employee_runs_native_material_review_work_lane_and_dedupli
     monkeypatch.setattr(adapter, "start_turn", fake_start_turn)
 
     # 1. Negative case: un-ACKed page MUST NOT commit or spend quota even with validated_progress.
-    turn = advance_idle_session(employee, StewardMonitor(controller), actor)
+    turn = advance_idle_session(employee, actor)
     assert turn is not None
     assert turn["origin"] == "native_loopx" and turn["loopx_execution"] is True
     assert turn["client_turn_id"].startswith("managed.material-review.")
@@ -573,7 +572,7 @@ def test_idle_managed_employee_runs_native_material_review_work_lane_and_dedupli
         lambda _turn, *, attempt, now=None: True,
     )
     phase["step"] = "transient_ack_failure"
-    recovery_turn_1 = advance_idle_session(employee, StewardMonitor(controller), actor)
+    recovery_turn_1 = advance_idle_session(employee, actor)
     assert recovery_turn_1 is not None
     assert recovery_turn_1["client_turn_id"] == f"{turn['client_turn_id']}.recovery"
     finished_recovery_1 = controller.wait_for_turn(
@@ -588,7 +587,7 @@ def test_idle_managed_employee_runs_native_material_review_work_lane_and_dedupli
     assert reply_writes["count"] == 1
 
     phase["step"] = "recover_ack_only"
-    recovery_turn_2 = advance_idle_session(employee, StewardMonitor(controller), actor)
+    recovery_turn_2 = advance_idle_session(employee, actor)
     assert recovery_turn_2 is not None
     assert recovery_turn_2["client_turn_id"] == f"{turn['client_turn_id']}.recovery.2"
     finished_recovery = controller.wait_for_turn(
@@ -604,11 +603,11 @@ def test_idle_managed_employee_runs_native_material_review_work_lane_and_dedupli
     assert reply_writes["count"] == 1
 
     # Settled inbox stays quiet (drain any replan turn triggered by committed state writeback).
-    post_replan = advance_idle_session(employee, StewardMonitor(controller), actor)
+    post_replan = advance_idle_session(employee, actor)
     if post_replan is not None:
         assert post_replan["client_turn_id"].startswith("managed.replan.")
         controller.wait_for_turn(session_id=sid, turn_id=post_replan["turn_id"], timeout_sec=20)
-    assert advance_idle_session(employee, StewardMonitor(controller), actor) is None
+    assert advance_idle_session(employee, actor) is None
 
     # 3. Positive silent branch: a new ordinary message wakes the idle agent and commits after material-review + ACK.
     assert (
@@ -629,7 +628,7 @@ def test_idle_managed_employee_runs_native_material_review_work_lane_and_dedupli
         == 1
     )
     phase["step"] = "silent_material_review"
-    second_turn = advance_idle_session(employee, StewardMonitor(controller), actor)
+    second_turn = advance_idle_session(employee, actor)
     assert second_turn is not None
     assert second_turn["client_turn_id"].startswith("managed.material-review.")
     assert second_turn["client_turn_id"] != turn["client_turn_id"]
@@ -685,10 +684,10 @@ def test_production_idle_pump_recovers_second_attempt_and_projects_exhausted_ack
     employee = ManagedSessionTurn(controller)
     actor = employee._request(sid, "codex", "read")["actor"]
     config = configure_inbox(controller, runtime, project, actor["goal_id"])
-    replan_turn = advance_idle_session(employee, StewardMonitor(controller), actor)
+    replan_turn = advance_idle_session(employee, actor)
     if replan_turn is not None:
         controller.wait_for_turn(session_id=sid, turn_id=replan_turn["turn_id"], timeout_sec=20)
-    assert advance_idle_session(employee, StewardMonitor(controller), actor) is None
+    assert advance_idle_session(employee, actor) is None
 
     def _clear_pump_throttle():
         for attr in (
@@ -801,7 +800,7 @@ def test_production_idle_pump_recovers_second_attempt_and_projects_exhausted_ack
     assert inspect_lark_event_inbox(project=project, config_path=config, limit=10)["pending_count"] == 0
 
     # Drain any post-commit replan turn before scenario B.
-    post_replan = advance_idle_session(employee, StewardMonitor(controller), actor)
+    post_replan = advance_idle_session(employee, actor)
     if post_replan is not None:
         controller.wait_for_turn(session_id=sid, turn_id=post_replan["turn_id"], timeout_sec=20)
 
