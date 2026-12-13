@@ -15,12 +15,6 @@ import {
 } from '../src/components/ImageStrip.js';
 import { Lightbox, type LightboxImage } from '../src/components/Lightbox.js';
 import { ComposerMenu } from '../src/components/ComposerMenu.js';
-import {
-  formatPresetOptionDisplay,
-  TimelinePatrolCard,
-  TimelinePlanCard,
-  type TimelinePlanCardSubmit,
-} from '../src/components/TimelineLoopCards.js';
 import { DispatchSettingsSection } from '../src/components/DispatchSettingsSection.js';
 import { ModelPicker } from '../src/components/Pickers.js';
 import { MainConversationDock } from '../src/components/MainConversationDock.js';
@@ -32,7 +26,6 @@ import {
   type LoopMatterState,
 } from '../src/loopx/supervision.js';
 import {
-  formatPatrolEventDisplay,
   interleaveTimelineOverlays,
 } from '../src/loopx/timeline-stream.js';
 import { buildTimeline, groupByTurn, type StoredEvent, type WorkEntry } from '../src/timeline.js';
@@ -885,9 +878,7 @@ test('classifyLoopTask restricts in_progress strictly to running/queued_workspac
     const baseCtx = {
       approvalThreadIds: new Set<string>(),
       threadById: new Map(),
-      activeGrantsByTaskId: new Map(),
       reviewingTaskIds: new Set<string>(),
-      acceptedTaskIds: new Set<string>(),
       seenAtByKey: readTaskSeenMap(),
     };
 
@@ -919,7 +910,12 @@ test('classifyLoopTask restricts in_progress strictly to running/queued_workspac
     const reloadedSeen = readTaskSeenMap();
     const afterSeen = classifyLoopTask(idleTask, { ...baseCtx, seenAtByKey: reloadedSeen });
     assert.equal(afterSeen.bucket, 'done');
-    assert.equal(afterSeen.stateKey, 'completed');
+    assert.equal(afterSeen.stateKey, 'idle');
+    const pendingReview = classifyLoopTask(idleTask, {
+      ...baseCtx, reviewingTaskIds: new Set([idleTask.id]), seenAtByKey: reloadedSeen,
+    });
+    assert.equal(pendingReview.stateKey, 'reviewing');
+    assert.equal(pendingReview.isUnseenDone, false);
 
     // 4. If the task runs again and settles later than seenAt, it re-enters unseen_done.
     const futureSettled = new Date(Date.now() + 60_000).toISOString();
@@ -931,10 +927,7 @@ test('classifyLoopTask restricts in_progress strictly to running/queued_workspac
     assert.equal(classifyLoopTask(rerunIdle, { ...baseCtx, seenAtByKey: reloadedSeen }).bucket, 'unseen_done');
 
     // 5. Supervision acceptance fades into done immediately even without opening child thread.
-    const accepted = classifyLoopTask(rerunIdle, {
-      ...baseCtx,
-      acceptedTaskIds: new Set(['t-idle']),
-    });
+    const accepted = classifyLoopTask({ ...rerunIdle, status: 'completed' }, baseCtx);
     assert.equal(accepted.bucket, 'done');
     assert.equal(accepted.stateKey, 'completed');
   });
@@ -944,7 +937,7 @@ test('classifyLoopTask restricts in_progress strictly to running/queued_workspac
 // 4. Composer universal '+' Popover menu
 // ---------------------------------------------------------------------------
 
-test('ComposerMenu houses Upload, Manual dispatch, and Default dispatch presets and invokes each handler', async () => {
+test('ComposerMenu keeps Upload without per-loop dispatch or preset controls', async () => {
   Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
   const called: string[] = [];
   let renderer!: ReactTestRenderer;
@@ -955,9 +948,6 @@ test('ComposerMenu houses Upload, Manual dispatch, and Default dispatch presets 
         running: false,
         attachTitle: 'Upload',
         onAttach: () => called.push('attach'),
-        onManualDispatch: () => called.push('manual_dispatch'),
-        onOpenDispatchPresets: () => called.push('presets'),
-        dispatchPresetHint: 'Codex · gpt-5',
         onBrowse: () => undefined,
         onGoal: () => undefined,
         close: () => called.push('close'),
@@ -967,20 +957,16 @@ test('ComposerMenu houses Upload, Manual dispatch, and Default dispatch presets 
 
   await act(async () => {
     renderer.root.findByProps({ 'data-testid': 'composer-menu-attach' }).props.onClick();
-    renderer.root.findByProps({ 'data-testid': 'composer-menu-manual-dispatch' }).props.onClick();
-    renderer.root.findByProps({ 'data-testid': 'composer-menu-dispatch-presets' }).props.onClick();
   });
-
-  assert.deepEqual(called, ['close', 'attach', 'close', 'manual_dispatch', 'close', 'presets']);
+  for (const id of ['composer-menu-manual-dispatch', 'composer-menu-dispatch-presets']) {
+    assert.equal(renderer.root.findAllByProps({ 'data-testid': id }).length, 0);
+  }
+  assert.deepEqual(called, ['close', 'attach']);
   renderer.unmount();
 });
 
 // ---------------------------------------------------------------------------
-// 5. Inline TimelinePlanCard & plan grouping in timeline overlays
-// ---------------------------------------------------------------------------
-
-test('interleaveTimelineOverlays groups awaiting_approval tasks into chronological plan cards and TimelinePlanCard submits preset overrides + remember policy', async () => {
-  Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
+test('pending plan approvals appear only in the action panel', () => {
   const events: StoredEvent[] = [
     { threadId: 'main-1', seq: 1, turnId: 't1', type: 'turn.started', ts: '2026-12-06T10:00:00Z', data: { text: 'Split work' } },
     { threadId: 'main-1', seq: 2, turnId: 't1', type: 'message.delta', ts: '2026-12-06T10:00:05Z', data: { text: 'Proposed plan ready.' } },
@@ -996,385 +982,12 @@ test('interleaveTimelineOverlays groups awaiting_approval tasks into chronologic
     tone: 'waiting',
     isWaiting: true,
     isReviewing: false,
-    activeGrant: null,
-    supervisable: false,
   }));
 
-  const overlays = interleaveTimelineOverlays(groups, classified, []);
+  const overlays = interleaveTimelineOverlays(groups, classified);
   const afterT1 = overlays.afterGroup.get(0) ?? [];
-  assert.equal(afterT1.length, 1);
-  assert.equal(afterT1[0]!.kind, 'plan');
-  if (afterT1[0]!.kind === 'plan') {
-    assert.equal(afterT1[0]!.planId, 'plan_abc');
-    assert.equal(afterT1[0]!.tasks.length, 2);
-  }
-
-  // Render TimelinePlanCard: default state shows muted single-value chips + Start / Edit / Cancel,
-  // with zero inline nested `.timeline-plan-chooser` dropdowns.
-  const agents: AgentInfo[] = [
-    { id: 'codex', label: 'Codex', icon: '', available: true, capabilities: { effortLevels: ['medium', 'high'] } } as AgentInfo,
-    { id: 'claude', label: 'Claude', icon: '', available: true, capabilities: { effortLevels: ['medium', 'high'] } } as AgentInfo,
-  ];
-  const modelsByAgent: Record<string, ModelOption[]> = {
-    codex: [{ id: 'gpt-5', label: 'GPT-5' }],
-    claude: [{ id: 'claude-sonnet-4-5', label: 'Claude Sonnet 4.5' }],
-  };
-  const settings: DispatchPresetSettings = {
-    customPresets: [
-      { id: 'custom-claude', name: 'Claude 深度', agent: 'claude', model: 'claude-sonnet-4-5', effort: 'high', permissionMode: 'auto_edit' },
-    ],
-    globalDefaultPresetId: null,
-    threadDefaults: {},
-    autoDispatchWithPreset: false,
-  };
-  let submitted: TimelinePlanCardSubmit | null = null;
-
-  let renderer!: ReactTestRenderer;
-  await act(async () => {
-    renderer = create(
-      createElement(TimelinePlanCard, {
-        mode: 'approval',
-        planId: 'plan_abc',
-        initialTasks: classified,
-        agents,
-        modelsByAgent,
-        settings,
-        threadId: 'main-1',
-        onConfirm: async (payload) => { submitted = payload; },
-        onCancel: async () => undefined,
-      }),
-    );
-  });
-
-  // Default card: 3 action buttons (Start / Edit / Cancel), 3 muted chips per task, zero inline choosers,
-  // multi-task shows quiet task count and indices, and no edit sheet open yet.
-  assert.equal(renderer.root.findAllByProps({ 'data-testid': 'plan-card-start' }).length, 1);
-  assert.equal(renderer.root.findAllByProps({ 'data-testid': 'plan-card-edit' }).length, 1);
-  assert.equal(renderer.root.findAllByProps({ 'data-testid': 'plan-card-cancel' }).length, 1);
-  assert.equal(renderer.root.findAllByProps({ 'data-testid': 'plan-card-preset-chip' }).length, 2);
-  assert.equal(renderer.root.findAllByProps({ 'data-testid': 'plan-card-workspace-chip' }).length, 2);
-  assert.equal(renderer.root.findAllByProps({ 'data-testid': 'plan-card-permission-chip' }).length, 2);
-  assert.equal(renderer.root.findAllByProps({ 'data-testid': 'plan-card-preset-chooser' }).length, 0);
-  assert.equal(renderer.root.findAllByProps({ 'data-testid': 'plan-card-env-chooser' }).length, 0);
-  assert.equal(renderer.root.findAllByProps({ className: 'timeline-plan-chooser' }).length, 0);
-  assert.equal(renderer.root.findAllByProps({ 'data-testid': 'plan-edit-sheet' }).length, 0);
-  assert.equal(renderer.root.findAllByProps({ 'data-testid': 'plan-card-task-count' }).length, 1);
-  assert.equal(renderer.root.findAllByProps({ 'data-testid': 'plan-card-task-num' }).length, 2);
-
-  // Click preset chip on task 0 -> opens standalone PlanEditSheet (zero inline chooser, zero preset list wall, zero raw <select>).
-  const presetChips = renderer.root.findAllByProps({ 'data-testid': 'plan-card-preset-chip' });
-  await act(async () => { presetChips[0]!.props.onClick(); });
-  assert.equal(renderer.root.findAllByProps({ 'data-testid': 'plan-edit-sheet' }).length, 1);
-  assert.equal(renderer.root.findAllByProps({ 'data-testid': 'plan-card-preset-chooser' }).length, 0);
-  assert.equal(renderer.root.findAllByProps({ 'data-testid': 'plan-edit-presets' }).length, 0, 'PlanEditSheet must NOT mix a preset list into task editing');
-  assert.equal(renderer.root.findAllByType('select').length, 0, 'PlanEditSheet must use LoopX composer Popover/ModelPicker instead of raw <select>');
-
-  // Switch task 0 Agent -> Claude via Agent Popover, set Model & Effort via real ModelPicker,
-  // switch to task 1 tab inside sheet and set workspace to readonly via Workspace Popover, then apply ('完成').
-  await act(async () => {
-    renderer.root.findByProps({ 'data-testid': 'plan-edit-agent' }).props.onClick();
-  });
-  await act(async () => {
-    renderer.root.findByProps({ 'data-agent-id': 'claude' }).props.onClick();
-  });
-  const modelPicker = renderer.root.findByType(ModelPicker);
-  await act(async () => {
-    modelPicker.props.onModel('claude-sonnet-4-5');
-    modelPicker.props.onEffort('high');
-  });
-  const taskTabs = renderer.root.findAllByProps({ 'data-testid': 'plan-edit-task-tab' });
-  assert.equal(taskTabs.length, 2);
-  await act(async () => { taskTabs[1]!.props.onClick(); });
-  await act(async () => {
-    renderer.root.findByProps({ 'data-testid': 'plan-edit-workspace' }).props.onClick();
-  });
-  await act(async () => {
-    renderer.root.findByProps({ 'data-workspace': 'readonly' }).props.onClick();
-  });
-  await act(async () => {
-    renderer.root.findByProps({ 'data-testid': 'plan-edit-done' }).props.onClick();
-  });
-
-  // Sheet closes and card chips reflect the updated defaults immediately.
-  assert.equal(renderer.root.findAllByProps({ 'data-testid': 'plan-edit-sheet' }).length, 0);
-  const updatedPresetChips = renderer.root.findAllByProps({ 'data-testid': 'plan-card-preset-chip' });
-  assert.match(textOf(updatedPresetChips[0]!), /Claude.*Claude Sonnet 4\.5/);
-
-  // Opening sheet via Edit button, switching Agent via Popover, and clicking Cancel discards uncommitted edits cleanly.
-  await act(async () => {
-    renderer.root.findByProps({ 'data-testid': 'plan-card-edit' }).props.onClick();
-  });
-  assert.equal(renderer.root.findAllByProps({ 'data-testid': 'plan-edit-sheet' }).length, 1);
-  await act(async () => {
-    renderer.root.findByProps({ 'data-testid': 'plan-edit-agent' }).props.onClick();
-  });
-  await act(async () => {
-    renderer.root.findByProps({ 'data-agent-id': 'codex' }).props.onClick();
-  });
-  await act(async () => {
-    renderer.root.findByProps({ 'data-testid': 'plan-edit-cancel' }).props.onClick();
-  });
-  assert.equal(renderer.root.findAllByProps({ 'data-testid': 'plan-edit-sheet' }).length, 0);
-  assert.match(textOf(renderer.root.findAllByProps({ 'data-testid': 'plan-card-preset-chip' })[0]!), /Claude.*Claude Sonnet 4\.5/);
-
-  // Minimalist footer: 3 side-by-side remember pills are gone; replaced by a single-line checkbox + progressive global toggle.
-  assert.equal(renderer.root.findAllByProps({ 'data-testid': 'plan-card-remember-once' }).length, 0);
-  assert.equal(renderer.root.findAllByProps({ 'data-testid': 'plan-card-remember-thread' }).length, 0);
-  assert.equal(renderer.root.findAllByProps({ 'data-testid': 'plan-card-remember-global' }).length, 0);
-  assert.equal(renderer.root.findAllByProps({ 'data-testid': 'plan-card-remember-scope-toggle' }).length, 0);
-
-  // Check remember checkbox -> defaults to 'thread' and reveals subtle '· 设为全局' toggle on the same line.
-  const checkbox = renderer.root.findByProps({ 'data-testid': 'plan-card-remember-checkbox' });
-  assert.equal(checkbox.props.checked, false);
-  await act(async () => {
-    checkbox.props.onChange({ target: { checked: true } });
-  });
-  let toggle = renderer.root.findByProps({ 'data-testid': 'plan-card-remember-scope-toggle' });
-  assert.equal(toggle.props['data-remember-target'], 'thread');
-
-  // Click progressive toggle -> switches to 'global', then click again -> back to 'thread'.
-  await act(async () => {
-    toggle.props.onClick();
-  });
-  toggle = renderer.root.findByProps({ 'data-testid': 'plan-card-remember-scope-toggle' });
-  assert.equal(toggle.props['data-remember-target'], 'global');
-  await act(async () => {
-    toggle.props.onClick();
-  });
-  toggle = renderer.root.findByProps({ 'data-testid': 'plan-card-remember-scope-toggle' });
-  assert.equal(toggle.props['data-remember-target'], 'thread');
-
-  await act(async () => {
-    await renderer.root.findByProps({ 'data-testid': 'plan-card-start' }).props.onClick();
-  });
-
-  assert.ok(submitted);
-  const res = submitted as TimelinePlanCardSubmit;
-  assert.equal(res.mode, 'approval');
-  assert.equal(res.planId, 'plan_abc');
-  assert.equal(res.remember, 'thread');
-  assert.equal(res.rememberScope, 'thread');
-  assert.equal(res.overrides[0]!.agent, 'claude');
-  assert.equal(res.overrides[0]!.model, 'claude-sonnet-4-5');
-  assert.equal(res.overrides[0]!.effort, 'high');
-  assert.equal(res.overrides[1]!.workspace, 'none');
-  assert.equal(res.overrides[1]!.readonly, true);
-  renderer.unmount();
-});
-
-test('formatPresetOptionDisplay deduplicates identical name/detail labels and keeps distinct custom names', () => {
-  const agents: AgentInfo[] = [
-    { id: 'codex', label: 'Codex', icon: '', available: true, capabilities: {} } as AgentInfo,
-    { id: 'claude', label: 'Claude', icon: '', available: true, capabilities: {} } as AgentInfo,
-  ];
-  const modelsByAgent: Record<string, ModelOption[]> = {
-    codex: [{ id: 'gpt-5.4', label: 'GPT-5.4' }],
-  };
-  // Identical (case-insensitive) -> detail must be null (no duplicated text).
-  const dup = formatPresetOptionDisplay(
-    { name: 'codex · gpt-5.4 · 高', agent: 'codex', model: 'gpt-5.4', effort: 'high' },
-    agents,
-    modelsByAgent,
-  );
-  assert.equal(dup.primary, 'codex · gpt-5.4 · 高');
-  assert.equal(dup.detail, null);
-
-  // Distinct custom short name -> keeps primary name and muted detail.
-  const custom = formatPresetOptionDisplay(
-    { name: 'Codex 主力', agent: 'codex', model: 'gpt-5.4', effort: 'high' },
-    agents,
-    modelsByAgent,
-  );
-  assert.equal(custom.primary, 'Codex 主力');
-  assert.equal(custom.detail, 'Codex · GPT-5.4 · 高');
-});
-
-test('TimelinePlanCard hides single-task count/number clutter, hides remember checkbox for readonly-only plans, and normalizes permissions via PlanEditSheet by agent capabilities', async () => {
-  Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
-  const agents: AgentInfo[] = [
-    {
-      id: 'claude',
-      label: 'Claude',
-      icon: '',
-      available: true,
-      capabilities: { effortLevels: ['medium', 'high'], permissionModes: ['ask', 'auto_edit', 'full_access'] },
-    } as unknown as AgentInfo,
-    {
-      id: 'traex',
-      label: 'TraeX',
-      icon: '',
-      available: true,
-      capabilities: { effortLevels: ['medium'], permissionModes: ['auto_edit', 'full_access'] },
-    } as unknown as AgentInfo,
-    {
-      id: 'oar',
-      label: 'OAR',
-      icon: '',
-      available: true,
-      capabilities: { effortLevels: [], permissionModes: ['full_access'], defaultPermissionMode: 'full_access' },
-    } as unknown as AgentInfo,
-    {
-      id: 'pi',
-      label: 'Pi',
-      icon: '',
-      available: true,
-      capabilities: { effortLevels: [], permissionModes: [] },
-    } as unknown as AgentInfo,
-  ];
-  const settings: DispatchPresetSettings = {
-    customPresets: [
-      { id: 'p-traex-ro', name: 'TraeX Preset', agent: 'traex', model: 'traex-1', effort: 'medium', permissionMode: 'read_only' },
-      { id: 'p-oar', name: 'OAR Preset', agent: 'oar', model: null, effort: null, permissionMode: 'auto_edit' },
-      { id: 'p-pi', name: 'Pi Preset', agent: 'pi', model: null, effort: null, permissionMode: 'full_access' },
-    ],
-    globalDefaultPresetId: null,
-    threadDefaults: {},
-    autoDispatchWithPreset: false,
-  };
-
-  // 1. Single-task readonly plan hides task count badge, task number circle, and remember checkbox, and submits rememberScope='none'.
-  const roTask = makeTask({
-    id: 'tp-ro',
-    planId: 'plan_ro',
-    title: 'Inspect logs read-only',
-    status: 'awaiting_approval',
-    readonly: true,
-    agent: 'claude',
-    permissionMode: 'read_only',
-    workspacePolicy: 'none',
-  });
-  const roClassified: ClassifiedLoopTask[] = [{
-    task: roTask,
-    bucket: 'needs_you',
-    stateKey: 'waiting',
-    tone: 'waiting',
-    isWaiting: true,
-    isReviewing: false,
-    activeGrant: null,
-    supervisable: false,
-  }];
-  let roSubmitted: TimelinePlanCardSubmit | null = null;
-  let roRenderer!: ReactTestRenderer;
-  await act(async () => {
-    roRenderer = create(
-      createElement(TimelinePlanCard, {
-        mode: 'approval',
-        planId: 'plan_ro',
-        initialTasks: roClassified,
-        agents,
-        settings,
-        threadId: 'main-1',
-        onConfirm: async (payload) => { roSubmitted = payload; },
-        onCancel: async () => undefined,
-      }),
-    );
-  });
-  assert.equal(roRenderer.root.findAllByProps({ 'data-testid': 'plan-card-task-count' }).length, 0);
-  assert.equal(roRenderer.root.findAllByProps({ 'data-testid': 'plan-card-task-num' }).length, 0);
-  assert.equal(roRenderer.root.findAllByProps({ 'data-testid': 'plan-card-remember-row' }).length, 0);
-  await act(async () => {
-    await roRenderer.root.findByProps({ 'data-testid': 'plan-card-start' }).props.onClick();
-  });
-  assert.equal((roSubmitted as TimelinePlanCardSubmit | null)?.rememberScope, 'none');
-
-  // 2. Open PlanEditSheet via Edit button, switch from read_only claude -> traex (no read_only/ask):
-  //    permission normalizes to auto_edit & workspace to new; composer-style Popovers only expose supported modes.
-  await act(async () => {
-    roRenderer.root.findByProps({ 'data-testid': 'plan-card-edit' }).props.onClick();
-  });
-  await act(async () => {
-    roRenderer.root.findByProps({ 'data-testid': 'plan-edit-agent' }).props.onClick();
-  });
-  await act(async () => {
-    roRenderer.root.findByProps({ 'data-agent-id': 'traex' }).props.onClick();
-  });
-  await act(async () => {
-    roRenderer.root.findByProps({ 'data-testid': 'plan-edit-permission' }).props.onClick();
-  });
-  const permOptionValues = roRenderer.root
-    .findAllByProps({ 'data-testid': 'plan-edit-permission-option' })
-    .map((opt) => opt.props['data-permission']);
-  assert.deepEqual(permOptionValues, ['auto_edit', 'full_access']);
-  await act(async () => {
-    roRenderer.root.findByProps({ 'data-testid': 'plan-edit-permission' }).props.onClick();
-  });
-  await act(async () => {
-    roRenderer.root.findByProps({ 'data-testid': 'plan-edit-workspace' }).props.onClick();
-  });
-  const wsOptionValues = roRenderer.root
-    .findAllByProps({ 'data-testid': 'plan-edit-workspace-option' })
-    .map((opt) => opt.props['data-workspace']);
-  assert.deepEqual(wsOptionValues, ['new', 'shared']);
-  await act(async () => {
-    roRenderer.root.findByProps({ 'data-testid': 'plan-edit-done' }).props.onClick();
-  });
-  // Now writable -> remember checkbox appears on card.
-  assert.equal(roRenderer.root.findAllByProps({ 'data-testid': 'plan-card-remember-row' }).length, 1);
-
-  // 3. Switch to OAR (only supports full_access) via workspace chip -> Agent Popover -> apply, check global remember.
-  await act(async () => {
-    roRenderer.root.findByProps({ 'data-testid': 'plan-card-workspace-chip' }).props.onClick();
-  });
-  await act(async () => {
-    roRenderer.root.findByProps({ 'data-testid': 'plan-edit-agent' }).props.onClick();
-  });
-  await act(async () => {
-    roRenderer.root.findByProps({ 'data-agent-id': 'oar' }).props.onClick();
-  });
-  assert.equal(roRenderer.root.findAllByProps({ 'data-testid': 'plan-edit-composer-bar' }).length, 1);
-  assert.equal(roRenderer.root.findAllByProps({ 'data-testid': 'plan-edit-model-picker' }).length, 1);
-  await act(async () => {
-    roRenderer.root.findByProps({ 'data-testid': 'plan-edit-done' }).props.onClick();
-  });
-  await act(async () => {
-    roRenderer.root.findByProps({ 'data-testid': 'plan-card-remember-checkbox' }).props.onChange({ target: { checked: true } });
-  });
-  await act(async () => {
-    roRenderer.root.findByProps({ 'data-testid': 'plan-card-remember-scope-toggle' }).props.onClick();
-  });
-  let oarSubmitted: TimelinePlanCardSubmit | null = null;
-  await act(async () => {
-    roRenderer.update(
-      createElement(TimelinePlanCard, {
-        mode: 'approval',
-        planId: 'plan_ro',
-        initialTasks: roClassified,
-        agents,
-        settings,
-        threadId: 'main-1',
-        onConfirm: async (payload) => { oarSubmitted = payload; },
-        onCancel: async () => undefined,
-      }),
-    );
-  });
-  await act(async () => {
-    await roRenderer.root.findByProps({ 'data-testid': 'plan-card-start' }).props.onClick();
-  });
-  assert.equal((oarSubmitted as TimelinePlanCardSubmit | null)?.rememberScope, 'global');
-  assert.equal((oarSubmitted as TimelinePlanCardSubmit | null)?.overrides[0]?.agent, 'oar');
-  assert.equal((oarSubmitted as TimelinePlanCardSubmit | null)?.overrides[0]?.permissionMode, 'full_access');
-  assert.equal((oarSubmitted as TimelinePlanCardSubmit | null)?.overrides[0]?.readonly, false);
-  assert.equal((oarSubmitted as TimelinePlanCardSubmit | null)?.overrides[0]?.workspace, 'new');
-
-  // 4. Switch to Pi via permission chip -> Agent Popover (empty permissionModes -> normalizes full_access to auto_edit).
-  await act(async () => {
-    roRenderer.root.findByProps({ 'data-testid': 'plan-card-permission-chip' }).props.onClick();
-  });
-  await act(async () => {
-    roRenderer.root.findByProps({ 'data-testid': 'plan-edit-agent' }).props.onClick();
-  });
-  await act(async () => {
-    roRenderer.root.findByProps({ 'data-agent-id': 'pi' }).props.onClick();
-  });
-  await act(async () => {
-    roRenderer.root.findByProps({ 'data-testid': 'plan-edit-done' }).props.onClick();
-  });
-  await act(async () => {
-    await roRenderer.root.findByProps({ 'data-testid': 'plan-card-start' }).props.onClick();
-  });
-  assert.equal((oarSubmitted as TimelinePlanCardSubmit | null)?.overrides[0]?.agent, 'pi');
-  assert.equal((oarSubmitted as TimelinePlanCardSubmit | null)?.overrides[0]?.permissionMode, 'auto_edit');
-  roRenderer.unmount();
+  assert.equal(afterT1.length, 0);
+  assert.deepEqual(overlays.beforeFirst, []);
 });
 
 test('DispatchSettingsSection edits remembered global defaults, toggles auto-dispatch, and clears per-thread overrides in Settings', async () => {
@@ -1496,7 +1109,7 @@ test('DispatchSettingsSection edits remembered global defaults, toggles auto-dis
   renderer.unmount();
 });
 
-test('MainConversationDock deduplicates pending plan_approval cards already rendered inline as TimelinePlanCard while keeping summary pill and non-inline approvals', async () => {
+test('MainConversationDock preserves existing plan approval once, with scope and permission', async () => {
   Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
   const thread = {
     id: 'main-dedupe',
@@ -1525,7 +1138,8 @@ test('MainConversationDock deduplicates pending plan_approval cards already rend
     planId: 'plan_inline_1',
     title: 'Inline plan task',
     ownerSteps: [],
-    tasks: [],
+    tasks: [{ taskId: 'tp-inline', title: 'Check preview', objective: 'Verify both views',
+      cwd: 'preview', agent: 'codex', permissionMode: 'read_only', ownerStep: null, doneWhen: ['Mobile and desktop'] }],
     createdAt: '2026-12-06T10:00:00Z',
   };
   const planApprovalOrphan: StewardInlineCard = {
@@ -1547,23 +1161,13 @@ test('MainConversationDock deduplicates pending plan_approval cards already rend
     options: [{ optionId: 'allow', name: 'Allow', kind: 'allow_once' }],
   };
 
-  const makeState = (cards: StewardInlineCard[], classified: ClassifiedLoopTask[]): LoopMatterState => ({
+  const makeState = (cards: LoopMatterState['approvalCards'], classified: ClassifiedLoopTask[]): LoopMatterState => ({
     scopeKey: 'main-dedupe:goal-1',
     surface: null,
     tasks: classified.map((c) => c.task),
-    supervisionStatus: null,
-    globalSupervisionEnabled: true,
     approvalCards: cards,
     approvalThreadIds: new Set(),
     classifiedTasks: classified,
-    activeGrantsByTaskId: new Map(),
-    hasAnyLoopGrant: false,
-    standingIntent: null,
-    eligibleTaskCount: 0,
-    loopRecentEvents: [],
-    supervisionUi: { panelOpen: false, busy: false, error: null, receipt: null, autoGrantedCount: 0 },
-    setSupervisionPanelOpen: () => undefined,
-    runSupervision: async () => null,
     reloadNow: () => undefined,
   });
 
@@ -1574,56 +1178,34 @@ test('MainConversationDock deduplicates pending plan_approval cards already rend
     tone: 'waiting',
     isWaiting: true,
     isReviewing: false,
-    activeGrant: null,
-    supervisable: false,
   }];
 
-  const focusedPlans: string[] = [];
   let renderer!: ReactTestRenderer;
-  const renderDock = (cards: StewardInlineCard[], classified: ClassifiedLoopTask[], inlinePlanIds?: ReadonlySet<string>) =>
+  const renderDock = (cards: LoopMatterState['approvalCards'], classified: ClassifiedLoopTask[]) =>
     createElement(MainConversationDock, {
       api: {} as Api,
       token: 'tok',
       thread,
       goalId: 'goal-1',
       agents,
-      threads: [thread],
-      goal: undefined,
-      attention: undefined,
-      refreshTick: 0,
       sharedState: makeState(cards, classified),
-      inlineDecision: true,
-      ...(inlinePlanIds ? { inlinePlanIds } : {}),
-      onFocusInlinePlan: (pid) => focusedPlans.push(pid),
       onOpenThread: () => undefined,
       onChanged: () => undefined,
     });
 
-  // 1. Only inline plan pending -> bottom floating card does NOT auto-open; summary pill stays & focuses inline card on click.
   await act(async () => {
-    renderer = create(renderDock([planApprovalInline], inlineClassified, new Set(['plan_inline_1'])));
+    renderer = create(renderDock([planApprovalInline, childApproval], inlineClassified));
   });
-  assert.equal(renderer.root.findAllByProps({ 'data-testid': 'wb-sup-approvals-card' }).length, 0);
-  const pill = renderer.root.findByProps({ 'data-testid': 'wb-pill-approvals' });
-  assert.ok(textOf(pill).includes('1'));
-  await act(async () => {
-    pill.props.onClick();
-  });
-  assert.deepEqual(focusedPlans, ['plan_inline_1']);
-  assert.equal(renderer.root.findAllByProps({ 'data-testid': 'wb-sup-approvals-card' }).length, 0);
-
-  // 2. Inline plan + child thread_approval -> bottom floating card opens with ONLY child thread_approval (no duplicate inline plan row).
-  await act(async () => {
-    renderer.update(renderDock([planApprovalInline, childApproval], inlineClassified, new Set(['plan_inline_1'])));
-  });
-  assert.equal(renderer.root.findAllByProps({ 'data-testid': 'wb-sup-approvals-card' }).length, 1);
   const rows = renderer.root.findAllByProps({ 'data-testid': 'wb-sup-row' });
-  assert.equal(rows.length, 1);
-  assert.equal(rows[0]!.props['data-card-id'], 'approval:apr-child-1');
-
-  // 3. Plan approval WITHOUT an inline card -> still shown in bottom floating card so nothing is stranded.
+  assert.deepEqual(rows.map(r => r.props['data-card-id']), ['plan:plan_inline_1', 'approval:apr-child-1']);
+  await act(async () => { rows[0]!.props.onClick(); });
+  const details = textOf(renderer.root.findByProps({ 'data-testid': 'wb-inline-decision-card' }));
+  assert.match(details, /Verify both views/);
+  assert.match(details, /Mobile and desktop/);
+  assert.match(details, /codex/);
+  assert.match(details, /只读|Read.only|読み取り/i);
   await act(async () => {
-    renderer.update(renderDock([planApprovalOrphan], [], new Set()));
+    renderer.update(renderDock([planApprovalOrphan], []));
   });
   const orphanRows = renderer.root.findAllByProps({ 'data-testid': 'wb-sup-row' });
   assert.equal(orphanRows.length, 1);
@@ -1632,42 +1214,6 @@ test('MainConversationDock deduplicates pending plan_approval cards already rend
 });
 
 // ---------------------------------------------------------------------------
-// 6. Patrol timeline Chinese readability & Fold.images extraction
-// ---------------------------------------------------------------------------
-
-test('formatPatrolEventDisplay strips raw agent_reported markers from first line and keeps technical details behind expand toggle', async () => {
-  Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
-  const rawEvent: StewardSupervisionEventRecord = {
-    id: 77,
-    kind: 'review_pending_verification',
-    taskId: 'task_x',
-    threadId: 'th-task_x',
-    turnId: 'turn-1',
-    detail: 'agent_reported: 仅完成自述汇报，缺少独立验收 (supervision_not_authorized)',
-    createdAt: '2026-12-06T10:12:00Z',
-  };
-  const formatted = formatPatrolEventDisplay(rawEvent, '重构图库灯箱');
-  assert.equal(formatted.headline, '待核验结果');
-  assert.doesNotMatch(formatted.summary, /agent_reported/i);
-  assert.match(formatted.summary, /重构图库灯箱/);
-  assert.ok(formatted.technicalDetail && /agent_reported/.test(formatted.technicalDetail));
-
-  let renderer!: ReactTestRenderer;
-  await act(async () => {
-    renderer = create(createElement(TimelinePatrolCard, { event: rawEvent, taskTitle: '重构图库灯箱' }));
-  });
-  const collapsedText = textOf(renderer.root);
-  assert.doesNotMatch(collapsedText, /agent_reported/i);
-  assert.equal(renderer.root.findAllByProps({ 'data-testid': 'wb-patrol-tech-detail' }).length, 0);
-
-  await act(async () => {
-    renderer.root.findByProps({ 'data-testid': 'wb-patrol-toggle' }).props.onClick();
-  });
-  const tech = renderer.root.findByProps({ 'data-testid': 'wb-patrol-tech-detail' });
-  assert.match(textOf(tech), /agent_reported/);
-  renderer.unmount();
-});
-
 test('extractWorkImagePaths extracts deduplicated local images from tool steps and notes while excluding remote URLs and attachments', () => {
   const entries: WorkEntry[] = [
     {

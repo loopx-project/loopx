@@ -1,4 +1,6 @@
 import type { Thread } from '../api';
+import { t } from '../i18n';
+import { gateCounts } from './acceptance';
 import { goalConversation, type GoalSection } from './goal-navigation';
 import { goalStatusInfo, goalTodoProgress, isPlaceholderGoalText, selectGoalSummary, type GoalStatusBadge, type GoalTodoProgress } from './goal-summary';
 import { needsYouGoalIds, sortGoalTree, type LoopxAttention, type LoopxGoal } from './status';
@@ -61,6 +63,13 @@ export function isGoalPaused(goal: Pick<LoopxGoal, 'activationState'> & { status
   return goal.activationState === 'stopped' || goal.status === 'stopped';
 }
 
+// Use the inventory projection only. Opening the directory never fetches a tree per Goal.
+function directoryTree(goal: LoopxGoal) {
+  const observation = goal.acceptance;
+  if (!observation || observation.goalId !== goal.goalId || observation.coverage === 'unavailable' || observation.truncated) return null;
+  return observation.contract?.acceptanceTree ?? null;
+}
+
 /** Shared typed attention predicate combining attention rows and Goal status tone. */
 export function isGoalNeedsYou(
   goal: LoopxGoal,
@@ -72,18 +81,18 @@ export function isGoalNeedsYou(
   const inAttention = needsIds
     ? needsIds.has(goal.goalId)
     : Boolean(attention && (attention.userTodos.open > 0 || attention.waitingOn === 'user' || attention.waitingOn === 'owner'));
-  return inAttention || status?.tone === 'attention';
+  return inAttention || status?.tone === 'attention' || Boolean(directoryTree(goal)?.pendingOwnerGate);
 }
 
-/** Count non-paused Goals waiting on the owner, shared between Sidebar entry and GoalsPage. */
-export function countNeedsYouGoals(goals: readonly LoopxGoal[], attention: readonly LoopxAttention[]): number {
+/** One set for the directory count and the corresponding Goal headings. */
+export function directoryNeedsYouIds(goals: readonly LoopxGoal[], attention: readonly LoopxAttention[]): Set<string> {
   const attentionById = new Map(attention.map((item) => [item.goalId, item]));
   const needsIds = needsYouGoalIds([...attention]);
-  let count = 0;
+  const ids = new Set<string>();
   for (const goal of goals) {
-    if (isGoalNeedsYou(goal, attentionById.get(goal.goalId) ?? null, needsIds)) count += 1;
+    if (isGoalNeedsYou(goal, attentionById.get(goal.goalId) ?? null, needsIds)) ids.add(goal.goalId);
   }
-  return count;
+  return ids;
 }
 
 /** Fallback count when only slim sidebar Goal rows and precomputed needsYou IDs are available. */
@@ -96,21 +105,6 @@ export function countSidebarNeedsYou(
     if (!isGoalPaused(goal) && needsYouIds.has(goal.goalId)) count += 1;
   }
   return count;
-}
-
-/** Preferred click destination for a Goal row: bound main conversation first, else Goal reader. */
-export function resolveGoalDirectoryDestination(
-  _goal: Pick<LoopxGoal, 'goalId' | 'registeredAgents'>,
-  boundThread: Thread | null,
-  localCoreAvailable: boolean,
-): { kind: 'reader'; section: 'overview' | null } | { kind: 'thread'; thread: Thread } | { kind: 'fallback' } {
-  if (boundThread) {
-    return { kind: 'thread', thread: boundThread };
-  }
-  if (localCoreAvailable) {
-    return { kind: 'reader', section: null };
-  }
-  return { kind: 'fallback' };
 }
 
 function newestTimestamp(values: ReadonlyArray<string | null | undefined>): string | null {
@@ -152,11 +146,18 @@ export function buildGoalsDirectory(
     const att = attentionById.get(goal.goalId) ?? null;
     const boundThread = goalConversation(goal.goalId, liveThreads);
     const status = goalStatusInfo({ goal, attention: att });
-    const progress = goalTodoProgress(null, att);
     const title = goal.title.trim() || goal.goalId;
-    const summary = selectGoalSummary(title, [att?.topTodo?.text, att?.nextAction, goal.objective]);
     const isPaused = isGoalPaused(goal);
     const needsYou = isGoalNeedsYou(goal, att, needsIds, status);
+    const tree = directoryTree(goal);
+    const gates = tree?.gates.length ? gateCounts(tree) : null;
+    const summary = !isPaused && tree?.pendingOwnerGate
+      ? t('loopx.distance.headline.awaitingOwner')
+      : gates && !needsYou
+        ? t('loopx.accept.tree.gatesSummary', gates.passed, gates.total)
+        : selectGoalSummary(title, [att?.topTodo?.text, att?.nextAction, goal.objective]);
+    // Do not put a competing Todo fraction beside acceptance progress.
+    const progress = gates ? null : goalTodoProgress(null, att);
     const registeredAgents = goal.registeredAgents ?? [];
     const updatedAt = newestTimestamp([att?.lastActivityAt, boundThread?.updatedAt, goal.updatedAt]);
 
@@ -223,6 +224,8 @@ export function filterGoalsDirectory(
       item.title,
       item.goal.goalId,
       item.summary ?? '',
+      item.attention?.topTodo?.text ?? '',
+      item.attention?.nextAction ?? '',
       objective,
       item.boundThread?.cwd ?? '',
       ...item.registeredAgents,

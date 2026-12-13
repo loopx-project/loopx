@@ -89,16 +89,11 @@ test('the Goal context names the boundary and says so when the state could not b
   const withState = goalContextBlock(binding, projectGoalState(payload(), 'g1'));
   assert.match(withState, /<loopx-context kind="loop">/);
   assert.match(withState, /工作区内自动/);
-  if (process.platform === 'linux') {
-    for (const permission of ['read_only', 'workspace_auto'] as const) {
-      const restricted = goalContextBlock({ ...binding, permission }, null);
-      assert.doesNotMatch(restricted, /main-dispatch|main-tasks/);
-      assert.match(restricted, /无法连接后台派工服务/);
-    }
+  for (const permission of ['read_only', 'workspace_auto', 'full_access'] as const) {
+    const context = goalContextBlock({ ...binding, permission }, null);
+    assert.doesNotMatch(context, /main-dispatch|main-tasks|派工|督办|closeout/);
+    if (permission === 'full_access') assert.match(context, /完全访问（无沙盒）/);
   }
-  const full = goalContextBlock({ ...binding, permission: 'full_access' }, null);
-  assert.match(full, /完全访问（无沙盒）/);
-  assert.match(full, /main-dispatch/);
   assert.match(withState, /- first/);
   const without = goalContextBlock(binding, null, 'loopx_unavailable');
   assert.match(without, /读不到（loopx_unavailable）/);

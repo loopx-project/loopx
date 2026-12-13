@@ -64,6 +64,7 @@ from ..quota.execution_prompt_rules import (
     CHECKPOINTED_WRITE_APPROVAL_RULE,
     HOST_RESULT_VISION_DELTA_GUIDANCE,
     TURN_EXECUTION_BOUNDARY_RULE,
+    WORKFLOW_SKILLS_ROUTING_RULE as WORKFLOW_SKILLS_ROUTING_RULE,
     build_codex_material_result_instructions,
     detail_read_boundary_instruction,
     goal_acceptance_prompt_instruction,
@@ -364,11 +365,8 @@ def _checked_prompt_context(
     return checked
 
 
-_CODEX_MATERIAL_RESULT_INSTRUCTIONS = build_codex_material_result_instructions()
-
-
 def prepare_codex_cli_input(
-    request: Mapping[str, Any], *, required_write_scope: str | None = None,
+    request: Mapping[str, Any], *, required_write_scope: str | None = None, local_kernel: bool = True,
 ) -> tuple[str, dict[str, Any]]:
     """Prepare one launch's prompt and schema from one complete-source check.
 
@@ -378,7 +376,7 @@ def prepare_codex_cli_input(
     the original Host and outer executor.
     """
     checked = _checked_prompt_context(request, required_write_scope=required_write_scope)
-    return _render_prompt(request, checked=checked), _result_schema(request, checked=checked)
+    return _render_prompt(request, checked=checked, local_kernel=local_kernel), _result_schema(request, checked=checked)
 
 
 def prepare_codex_controller_input(
@@ -390,7 +388,7 @@ def prepare_codex_controller_input(
         _render_prompt(request, checked=checked, controller_dispatch=True),
         _result_schema(request, checked=checked),
         "\n".join((
-            *_CODEX_MATERIAL_RESULT_INSTRUCTIONS,
+            *build_codex_material_result_instructions(checked),
             "Reuse the current checkpoint when the observed work leaves it valid.",
             HOST_RESULT_VISION_DELTA_GUIDANCE,
         )),
@@ -415,6 +413,7 @@ def _prepare_codex_cli_prompt(
 
 def _render_prompt(
     request: Mapping[str, Any], *, checked: Mapping[str, Any] | None, controller_dispatch: bool = False,
+    local_kernel: bool = True,
 ) -> str:
     from ..quota.turn_envelope import assert_turn_envelope_consumer_version
     from ..quota.turn_envelope import projected_host_model_input
@@ -426,7 +425,9 @@ def _render_prompt(
         assert_turn_envelope_consumer_version(envelope)
     model_request: Mapping[str, Any] = complete_input if complete_input is not None else request
     detail = _mapping((complete_input if complete_input is not None else envelope).get("detail_ref"))
-    staged = _mapping(detail.get("replan_action_packet")).get("review")
+    staged = (checked is None or checked["replan_admitted"]) and _mapping(
+        detail.get("replan_action_packet")
+    ).get("review")
     if staged and not complete:
         from .host_candidate import extract_turn_authority
 
@@ -469,9 +470,16 @@ def _render_prompt(
         ("Use task_context for the admitted work. Its interaction_contract.agent_channel carries work_context, required_reads and primary_action; the outer adapter retains the complete original source and Core effect instructions. " if complete else ("Use turn_authority as the verified authority for this Turn. " if staged else "Use the TurnEnvelope as the source of truth. "))
         + "Read work_context and remaining required_reads before primary_action; do not repeat fulfilled reads; perform work only when its contract allows it. The selected Todo summary is not its full requirements, and completing that work does not prove Goal completion.",
         outer_executor_effect_boundary_rule("the adapter"),
+        WORKFLOW_SKILLS_ROUTING_RULE,
     ]
+    if complete and local_kernel and not controller_dispatch:
+        from ...command_invocation import managed_todo_read
+
+        queue = managed_todo_read(_mapping(model_request.get("task_context")), request.get("goal_ref"))
+        if queue:
+            instructions.append("Optional open Todo read. Reuse this CLI and scope for authorized work.\n" + queue)
     if not controller_dispatch:
-        instructions.extend(_CODEX_MATERIAL_RESULT_INSTRUCTIONS)
+        instructions.extend(build_codex_material_result_instructions(checked))
     instructions.extend([
         "For user_action_required, wait, or iteration_failed, leave material-only fields empty and explain the stop in summary. iteration_failed ends only this iteration and never requests a retry or successor.",
         'completed_phases must be exactly ["host_execute","typed_result"], and turn_key must match the request.',
@@ -752,6 +760,21 @@ def _close_oar_session_quietly(
         pass
 
 
+def _prepare_local_codex_launch(
+    resolved: str, runtime_id: str, deadline: OarTurnDeadline, oar_client: OarSessionClient,
+) -> None:
+    try:
+        _require_codex_oar_binary(resolved, deadline=deadline, oar_client=oar_client)
+    except TimeoutError as exc:
+        raise BuiltInHostError("codex_cli_timeout", failure_kind="executor_timeout") from exc
+    except (OSError, ValueError) as exc:
+        raise BuiltInHostError("codex_cli_oar_probe_failed", failure_kind="transport_lost") from exc
+    if runtime_id == "codex":
+        from ...workflow_skill_install import prepare_codex_workflow_skills
+
+        prepare_codex_workflow_skills(Path(os.environ.get("CODEX_HOME") or "~/.codex"))
+
+
 def _run_codex_via_oar(
     request: Mapping[str, Any],
     *,
@@ -784,6 +807,7 @@ def _run_codex_via_oar(
     input_text: str | None = None,
     verify_oar_binary: bool = False,
     verify_opened_profile: Callable[[], None] | None = None,
+    parse_result: Callable[[str], dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Execute one bounded Codex Turn through LoopX's persistent ``OarSessionHost``."""
     from ..quota.turn_envelope import original_host_context_reader
@@ -825,12 +849,7 @@ def _run_codex_via_oar(
         try:
             with launch_guard():
                 if verify_oar_binary:
-                    try:
-                        _require_codex_oar_binary(resolved, deadline=deadline, oar_client=oar_client)
-                    except TimeoutError as exc:
-                        raise BuiltInHostError("codex_cli_timeout", failure_kind="executor_timeout") from exc
-                    except (OSError, ValueError) as exc:
-                        raise BuiltInHostError("codex_cli_oar_probe_failed", failure_kind="transport_lost") from exc
+                    _prepare_local_codex_launch(resolved, runtime_id, deadline, oar_client)
                 opened = deadline.open(oar_client, open_params, startup_timeout=65.0)
         except OarHostError as exc:
             if exc.failure_kind == "executor_timeout" or exc.code in {
@@ -979,7 +998,7 @@ def _run_codex_via_oar(
 
     raw_text = str(prompt_result.get("text") or "").strip()
     try:
-        result = _parse_codex_turn_result_payload(raw_text)
+        result = (parse_result or _parse_codex_turn_result_payload)(raw_text)
     except (ValueError, RecursionError) as exc:
         raise BuiltInHostError("codex_cli_final_result_missing", native_session_id=stored_id) from exc
     if not isinstance(result, dict):
@@ -1133,7 +1152,7 @@ def choose_codex_cli_todo(
     on_dispatch: Callable[[], None], on_usage: Callable[[Mapping[str, Any]], None],
 ) -> CodexAgentChoice:
     """Ask the current agent for a Todo ID without minting a work request or persisting a binding."""
-    from ..todos.contract import normalize_todo_id
+    from ..work_items.action_selection_contract import parse_todo_choice
 
     deadline = OarTurnDeadline(timeout_seconds)
     if sandbox is not None and sandbox not in CODEX_CLI_SANDBOXES:
@@ -1153,11 +1172,9 @@ def choose_codex_cli_todo(
         on_dispatch()
 
     def receive(answer: dict[str, Any], session_id: str | None) -> dict[str, Any]:
-        todo_id = answer.get("todo_id")
-        if (not session_id or set(answer) != {"todo_id"} or not isinstance(todo_id, str)
-                or not todo_id or normalize_todo_id(todo_id) != todo_id):
+        if not session_id:
             raise ValueError("Expected one typed Todo choice from the agent")
-        return {"todo_id": todo_id, "session_id": session_id}
+        return {**answer, "session_id": session_id}
 
     ensure_oar_execution_engine()
     admit_start()
@@ -1171,7 +1188,7 @@ def choose_codex_cli_todo(
         check_running=lambda: admission.require_running(operation="codex_cli_host_continue"),
         store_session=lambda _: None, discard_session=lambda: None, finish_result=receive,
         oar_client=default_oar_client(), goal_admission=admission, input_text=input_text,
-        on_usage_observed=on_usage, verify_oar_binary=True, verify_opened_profile=opened,
+        on_usage_observed=on_usage, verify_oar_binary=True, verify_opened_profile=opened, parse_result=parse_todo_choice,
     )
     return CodexAgentChoice(answer["todo_id"], answer["session_id"], launch.document, launch.profile_digest)
 

@@ -1,5 +1,6 @@
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
+import type { HandoffCheckpoint } from './handoff-core.js';
 import type { PermissionMode } from '../types.js';
 
 /** What a Goal conversation may do. Only an explicit user selection grants full access. */
@@ -48,6 +49,14 @@ export interface LoopxBinding {
   /** How the thread came to be bound: here (`workbench`), through the core's external-session bindings, or by its own text. */
   basis?: 'core' | 'content' | 'workbench';
   source?: string;
+  /** A handoff is a pointer to one managed receiver. The original thread remains readable. */
+  handoff?: HandoffCheckpoint;
+  /** A newly created Goal has no retired source. Its only writer is Core, even after a lost reply. */
+  managedLaunch?: { sessionId?: string; confirmed?: boolean };
+  canHandoff?: boolean;
+  /** Only on live views. Retained checkpoints never hold a service restart. */
+  handoffInProgress?: boolean;
+  nativeHistory?: boolean;
 }
 
 /** Bindings live in their own file, so removing this adapter leaves the thread store untouched. */
@@ -148,7 +157,7 @@ export function permissionAvailable(adapter: GoalAdapter, permission: LoopxPermi
   return { ok: false, reason: 'read_only_unavailable' };
 }
 
-export const goalDispatchUnavailable = (adapterId: string, permission: LoopxPermission): boolean =>
+export const goalSocketUnavailable = (adapterId: string, permission: LoopxPermission): boolean =>
   process.platform === 'linux' && adapterId === 'codex' && permission !== 'full_access';
 
 /** Whether this agent's writing is held to the workspace by a sandbox (Codex), or only by what it is told. */

@@ -219,7 +219,38 @@ class NativeAccounts:
         native = self.transport(adapter, "status")
         return self._projection(state, native)
 
-    def conversation_epoch(self, *, codex_home: Path, consumer: str = "worker", model: str | None = None) -> tuple[str, str] | None:
+    def _conversation_owner(self, codex_home: Path):
+        from .native_host import NativeHost
+
+        state = self._load()
+        adapter = state.get("adapter")
+        if (not adapter or not state.get("policy", {}).get("enabled") or state.get("intent")
+                or Path(adapter["profile"]["home"]).resolve() != codex_home.resolve()):
+            raise HostError("subscription_unavailable")
+        return state, NativeHost(adapter, reconcile_services=False)
+
+    def _conversation_slots(self, state: dict, owner, preferred: str | None = None) -> tuple[dict, str]:
+        native = owner.status(adopt_current=False)
+        projected = self._projection(state, native)
+        route = policy({"operation": "conversation-subscriptions", "now": self.clock(),
+                        "native": projected, "preferred": preferred})
+        return route, native["active_slot"]
+
+    def conversation_subscriptions(self, *, codex_home: Path) -> list[str]:
+        """Local labels only. Never adopt a login, refresh or start an observer from Chat."""
+        if not self._load().get("policy", {}).get("enabled"):
+            return []
+        with self._lock(wait_seconds=4):
+            state, owner = self._conversation_owner(codex_home)
+            with owner.manager.lock(enrollment=True):
+                return self._conversation_slots(state, owner)[0]["slots"]
+
+    def conversation_subscription(self, *, codex_home: Path, slot: str,
+                                  account_ref: str | None = None) -> ConversationSubscription:
+        return ConversationSubscription(self, codex_home, slot, account_ref)
+
+    def conversation_epoch(self, *, codex_home: Path, consumer: str = "worker",
+                           model: str | None = None, require_verified: bool = False) -> tuple[str, str] | None:
         """An existing Chat process observes the native owner's login revision.
 
         The caller may reopen its idle adapter, never restart the account owner
@@ -235,11 +266,15 @@ class NativeAccounts:
         if state["policy"].get("enabled") is not True or not adapter:
             return None
         native = self.transport(adapter, "status")
-        if (native.get("current_login_matches") is not True or native.get("recovery_required")
-                or state.get("action") == "handoff_interrupted"):
-            return None
         revision, slot = native.get("selection_revision"), native.get("active_slot")
-        return (revision, slot) if isinstance(revision, str) and revision and isinstance(slot, str) and slot else None
+        if (native.get("current_login_matches") is True and native.get("recovery_required") is False
+                and state.get("action") != "handoff_interrupted" and not (require_verified and state.get("intent"))
+                and isinstance(revision, str) and revision.strip() and isinstance(slot, str) and slot.strip()):
+            return revision, slot
+        # Only an enabled owner for this profile can veto managed dispatch.
+        if require_verified:
+            raise HostError("native_unavailable")
+        return None
 
     def steward_route(self, *, codex_home: Path, primary: str, pool: list[str], current: str,
                       primary_capacity: dict | None, fallback_capacity: dict | None = None,
@@ -314,12 +349,15 @@ class NativeAccounts:
 
     def configure(self, *, expected_revision: int, enabled: bool, slots: list[str], reconnect: bool = False,
                   restart_clients: bool | None = None, force_quit_clients: bool | None = None,
-                  api_fallback: bool | None = None, steward_api_role: str | None = None) -> dict:
+                  api_fallback: bool | None = None, steward_api_role: str | None = None,
+                  managed_subscription_failover: bool | None = None) -> dict:
         if type(enabled) is not bool or not isinstance(slots, list) or len(slots) > 16 or len(slots) != len(set(slots)):
             raise HostError("invalid_policy")
         if restart_clients is not None and type(restart_clients) is not bool:
             raise HostError("invalid_policy")
         if force_quit_clients is not None and type(force_quit_clients) is not bool:
+            raise HostError("invalid_policy")
+        if managed_subscription_failover is not None and type(managed_subscription_failover) is not bool:
             raise HostError("invalid_policy")
         if api_fallback is not None and type(api_fallback) is not bool:
             raise HostError("invalid_policy")
@@ -350,6 +388,8 @@ class NativeAccounts:
                 state.update(adapter=adapter, native=native)
                 if enabled and use_api:
                     self._validate_api(native)
+            if managed_subscription_failover is None:
+                managed_subscription_failover = state["policy"].get("managed_subscription_failover")
             state.update(policy={"enabled": enabled, "slots": slots, "cooldown_seconds": 300,
                                  "restart_clients": restart_clients if restart_clients is not None
                                  else state["policy"].get("restart_clients", False),
@@ -359,6 +399,8 @@ class NativeAccounts:
                          revision=state["revision"] + 1, retry_at=None, code=None,
                          intent=pending if pending.get("handoff_receipt") else None,
                          action="checking" if enabled else "disabled", failure_count=0)
+            if managed_subscription_failover is not None:
+                state["policy"]["managed_subscription_failover"] = managed_subscription_failover
             if use_steward is not None:
                 state["policy"]["steward_api_role"] = use_steward
             atomic(self.path, state)
@@ -580,6 +622,71 @@ class NativeAccounts:
             state.update(native=native, launch_failed=False, code=None)
             atomic(self.path, state)
             return self._projection(state)
+
+
+class ConversationSubscription:
+    """One approved native identity for an ephemeral Codex app-server.
+
+    The account owner keeps refresh authority. A renewal can be consumed by
+    the existing process. A replacement account must be selected afresh.
+    """
+
+    def __init__(self, provider: NativeAccounts, home: Path, slot: str, expected: str | None):
+        self.provider, self.home, self.slot = provider, home, slot
+        self.account_ref = expected
+        self._revision = None
+        self._effective = None
+        self._observe()
+
+    def _observe(self, *, login=False, refresh=False, previous=None):
+        from .native_host import model_login
+
+        with self.provider._lock(wait_seconds=8):
+            state, owner = self.provider._conversation_owner(self.home)
+            with owner.manager.lock(enrollment=True):
+                # A saved preference remains bound to its original identity even
+                # when this fresh process borrows another authorized subscription.
+                route, current = self.provider._conversation_slots(
+                    state, owner, self.slot if self.account_ref is not None else None)
+                selected = route.get("fallback", self.slot)
+                if selected not in route["slots"]:
+                    raise HostError("subscription_unavailable")
+
+                def verified(slot):
+                    original = owner.accounts.read_private(owner.manager.slot(slot))
+                    raw = owner.accounts.read_private(owner.manager.auth) if current == slot else original
+                    identity = owner.accounts.identity(original)
+                    if (owner.accounts.auth_kind(raw) != "subscription"
+                            or owner.accounts.identity(raw) != identity):
+                        raise HostError("subscription_changed")
+                    return raw, identity
+
+                raw, identity = verified(self.slot)
+                if self.account_ref is not None and self.account_ref != identity:
+                    raise HostError("subscription_changed")
+                self.account_ref = identity
+                if selected != self.slot:
+                    raw, identity = verified(selected)
+                # Never cross accounts on refresh or while an input is in flight.
+                if self._effective is not None and self._effective != (selected, identity):
+                    raise HostError("subscription_changed")
+                self._effective = (selected, identity)
+                revision = hashlib.sha256(raw).hexdigest()
+                if refresh and self._revision == revision:
+                    raise HostError("subscription_renewal_pending")
+                self._revision = revision
+                if login:
+                    result = model_login(raw)
+                    if previous is not None and previous != result["chatgptAccountId"]:
+                        raise HostError("subscription_changed")
+                    return result
+
+    @property
+    def epoch(self) -> tuple[str, str]:
+        return self._effective[0], self._revision
+
+    def read(self, *, refresh: bool = False, previous_account_id: str | None = None) -> dict[str, str]:
+        return self._observe(login=True, refresh=refresh, previous=previous_account_id)
 
 
 class Watcher:

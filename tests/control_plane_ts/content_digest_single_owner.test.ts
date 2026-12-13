@@ -94,6 +94,10 @@ const DECLARED_UNFOLDABLE: Record<string, { count: number; reason: string }> = {
     count: 4,
     reason: "resume-condition patterns are carried by the coordination state contract record, not digest matchers",
   },
+  "control_plane/verify_tree/paired_abba.ts": {
+    count: 2,
+    reason: "runtime regex metric extractor validation and capture, not digest matchers",
+  },
 };
 
 /** Every module that reads the owner, pinned so that dropping an import is loud. */
@@ -189,6 +193,7 @@ const CANONICAL_CONSUMERS = [
   "control_plane/todos/completion_validation_revision.ts",
   "control_plane/todos/read_transport.ts",
   "control_plane/turn_driver/capability_context.ts",
+  "control_plane/turn_driver/chat_queue_steering.ts",
   "control_plane/turn_driver/chat_turn_acceptance.ts",
   "control_plane/turn_driver/controller_input.ts",
   "control_plane/turn_driver/turn_journal.ts",
@@ -212,8 +217,8 @@ const CANONICAL_CONSUMERS = [
   "control_plane/work_items/task_lease_lifecycle_request.ts",
   "control_plane/work_items/task_lease_workspace.ts",
   "control_plane/work_items/yardstick_decision.ts",
-  "zcode_goal_mode/cli.ts",
-  "zcode_goal_mode/runtime.ts",
+  "hosts/zcode_goal_mode/cli.ts",
+  "hosts/zcode_goal_mode/runtime.ts",
 ];
 
 function packageFiles(dir: string, base = ""): string[] {

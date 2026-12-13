@@ -683,7 +683,7 @@ def test_configure_continuation_and_advance_idle_session_multi_route(monkeypatch
     )
 
     actor = {"session_id": "sess-1", "agent_id": "codex", "goal_id": "demo"}
-    result = advance_idle_session(service, Mock(), actor)
+    result = advance_idle_session(service, actor)
     assert result == {"turn_id": "turn-from-b", "origin": "lark"}
     assert guard_routes == [("group_a", "group_b")]
     assert attempted_routes == ["group_a", "group_b"]

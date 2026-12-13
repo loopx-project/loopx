@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import argparse
-from functools import partial
+from functools import cache, partial
 import sys as _sys
 from collections.abc import Callable, Mapping
 from pathlib import Path
@@ -132,6 +132,7 @@ def execute_turn_run_once(
     native_session_binding_resolver: Callable[[Mapping[str, Any]], dict[str, Any]] | None = None,
     native_host_usage_readback: Callable[[], Mapping[str, Any] | None] | None = None,
     native_completion_lease_resolver: Callable[[], Mapping[str, Any]] | None = None,
+    native_spend_confirmation_only: bool = False,
     native_task_validator: Callable[[Mapping[str, Any], Mapping[str, Any]], Mapping[str, Any]] | None = None,
     recorded_execution_context: dict[str, Any] | None = None,
     cli_start_replay: CliStartReplay | None = None,
@@ -288,7 +289,7 @@ def execute_turn_run_once(
             replan_obligation_id_from_packet(
                 execution_context["replan_action_packet"]
             )
-            if replan_guard_scoped
+            if replan_guard_scoped and not settlement_identity.work_lane_obligation_id
             else None
         )
 
@@ -342,17 +343,34 @@ def execute_turn_run_once(
             )
             else None
         )
-        completion_delivery_workspace = (
-            capture_delivery_workspace(
+        @cache
+        def completion_workspace() -> dict[str, Any] | None:
+            # Admission guards the checkout before dispatch. The revision to
+            # validate is the one the host *delivered*, including its commits.
+            if delivery_workspace_path is None:
+                return None
+            snapshot = capture_delivery_workspace(
                 delivery_workspace_path,
-                peer_independent_worktree_required=bool(
-                    selected_todo.get("task_repository")
-                ),
+                peer_independent_worktree_required=bool(selected_todo.get("task_repository")),
                 repository_source="turn.delivery_workspace",
             )
-            if delivery_workspace_path is not None
-            else None
-        )
+            if selected_todo.get("task_repository") and not snapshot:
+                raise ValueError("the selected delivery workspace could not be verified")
+            return snapshot
+
+        if delivery_workspace_path is not None and task_validator is not None:
+            validate_delivery = task_validator
+
+            def validate_delivered_revision(
+                plan: Mapping[str, Any], result: Mapping[str, Any],
+            ) -> Mapping[str, Any]:
+                if result.get("result_kind") == LoopXTurnResultKind.VALIDATED_COMPLETION.value:
+                    # Freeze before running any independent command. Completion
+                    # rechecks this snapshot, including the revision and layout.
+                    completion_workspace()
+                return validate_delivery(plan, result)
+
+            task_validator = validate_delivered_revision
 
         def finish_explore_delivery(refresh: dict[str, object]) -> dict[str, object]:
             return finish_turn_explore_delivery(
@@ -397,6 +415,7 @@ def execute_turn_run_once(
                 delivery_workspace_path=delivery_workspace_path,
                 task_lease_proof=task_lease_proof,
                 rebound_lease_active=rebound_lease_active,
+                expected_writeback_source=(cached_completion_lease or {}).get("expected_writeback_source"),
                 retry_failed_turn=bool(args.retry_failed_turn),
                 no_global_sync=bool(args.no_global_sync),
                 goal_ref=goal_ref,
@@ -612,7 +631,7 @@ def execute_turn_run_once(
                 ),
                 note=str(result["next_action"]),
                 agent_id=args.agent_id,
-                completion_delivery_workspace=completion_delivery_workspace,
+                completion_delivery_workspace=completion_workspace(),
                 completion_validation_workspace_path=delivery_workspace_path,
                 **resolve_completion_lease(),
             )
@@ -804,6 +823,7 @@ def execute_turn_run_once(
             spend_resolver,
             terminal_closeout_resolver,
         ) = build_turn_settlement_resolvers(
+            spend_confirmation_only=native_spend_confirmation_only,
             goal_id=args.goal_id,
             registry_path=registry_path,
             runtime_root=runtime_root,
@@ -934,6 +954,7 @@ def execute_turn_run_once(
             spend=spend if args.execute else None,
             writeback_resolver=writeback_resolver if args.execute else None,
             spend_resolver=spend_resolver if args.execute else None,
+            spend_confirmation_only=native_spend_confirmation_only,
             terminal_closeout_resolver=(
                 terminal_closeout_resolver if args.execute else None
             ),

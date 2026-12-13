@@ -5,6 +5,7 @@ import json
 import os
 import plistlib
 import subprocess
+import sys
 from pathlib import Path
 
 from scripts import desktop_app_install as installer
@@ -232,3 +233,31 @@ def test_property_corrupt_utf8_and_non_dict_json_never_crash_installer(tmp_path,
         assert installer._desktop_version(desktop) == "0.1.0"
         selection_path.write_bytes(bad_payload)
         assert installer.clear_stale_managed_runtime_selection(release_id="20261206T105736Z", home=tmp_path) is False
+
+
+def test_automatic_source_install_preserves_bundled_app_until_forced(tmp_path):
+    desktop = _make_fake_desktop_dir(tmp_path)
+    app_dir = tmp_path / "App destination"
+    resources = app_dir / "LoopX.app" / "Contents" / "Resources"
+    identity = resources / "runtime" / "identity.json"
+    identity.parent.mkdir(parents=True)
+    # Even an unreadable or damaged identity is not permission to replace the App.
+    identity.write_bytes(b"incomplete")
+    binary = tmp_path / "thin"
+    binary.write_bytes(b"#!/bin/sh\nexit 0\n")
+    command = [
+        sys.executable, str(ROOT / "scripts" / "desktop_app_install.py"), str(desktop),
+        "--app-dir", str(app_dir), "--prebuilt-binary", str(binary), "--json",
+    ]
+
+    def install(mode):
+        env = dict(os.environ, HOME=str(tmp_path), LOOPX_INSTALL_DESKTOP_APP=mode)
+        return json.loads(subprocess.check_output(command, env=env, text=True))
+
+    result = install("auto")
+    assert identity.read_bytes() == b"incomplete"
+    assert result["preserved"] and result["app_path"] == str(app_dir / "LoopX.app")
+    assert not (resources / installer.RECEIPT_NAME).exists()
+    assert install("1")["reused"] is False
+    assert not identity.exists()
+    assert install("auto")["reused"] is True

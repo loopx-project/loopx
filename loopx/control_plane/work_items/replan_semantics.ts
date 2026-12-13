@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import { BARE_SHA256_PATTERN } from "../content_digest.ts";
 import { EffectRuntimeRequestError } from "../effect_runtime_errors.ts";
 import { optionalNonEmptyString, requireJsonObject, requireNonEmptyString } from "../runtime_decode.ts";
-import { visionAuthoringContract } from "../goals/vision_checkpoint.ts";
+import { AUTONOMOUS_VISION_CHANGE_RULE, visionAuthoringContract } from "../goals/vision_checkpoint.ts";
 import { parseTodoTimestampMicros } from "../runtime_timestamp.ts";
 import { TODO_COMPLETION_RECOVERIES } from "../todos/completion_state.ts";
 import { id as todoId, readResume, taskClass } from "../todos/read_codec.ts";
@@ -630,7 +630,10 @@ function writebackProjection(required: SemanticOutcome[], externalReview: boolea
       },
     };
   }
-  return {cli_semantic_args: PROGRESS_CLI_ARGS, writeback_contract: {}};
+  // A successor can reuse the checkpoint. If it carries a replacement packet,
+  // the same durable-field guard applies even without a fresh Vision duty.
+  return {cli_semantic_args: PROGRESS_CLI_ARGS, writeback_contract:
+    required.includes("new_runnable_successor") ? {rule: AUTONOMOUS_VISION_CHANGE_RULE} : {}};
 }
 
 function isProseOnlyAsNeededVisionGap(gap: JsonObject): boolean {

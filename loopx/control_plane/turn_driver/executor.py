@@ -56,7 +56,7 @@ from .quiet_turn_store import (
     resolve_quiet_wait_or_replay_before_admission,
     resolve_turn_request_or_quiet_wait,
 )
-from .execution_readback import deferred_progress_payload, execution_payload, preview_execution_payload
+from .execution_readback import deferred_progress_payload, empty_turn_effects, execution_payload, preview_execution_payload
 from .host_process_transport import (
     HOST_RESULT_MAX_BYTES,
     HostRequestFinalizer,
@@ -874,6 +874,39 @@ def _compact_callback(payload: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
+def _host_request_finalizer(
+    runner: HostRunner | None, plan: Mapping[str, Any], request: Mapping[str, Any],
+    original_request: Mapping[str, Any], *, metadata: dict[str, Any], options: Mapping[str, Any],
+    journal: dict[str, Any], persist: Callable[[Mapping[str, Any]], None], journal_path: Path,
+    goal_id: str, settlement_lineage: Mapping[str, Any] | None,
+) -> HostRequestFinalizer | None:
+    """Resolve staged epoch input first, then bind only this launch's opted-in native observation."""
+    prefetch = request.get("epoch_prefetch")
+    staged = (isinstance(metadata.get("epoch_prefetch"), Mapping) and isinstance(prefetch, Mapping)
+              and prefetch.get("operator") == "EpochReset")
+
+    def finalize_prefetch(dispatch_request: Mapping[str, Any]) -> Mapping[str, Any]:
+        finalized, receipt = finalize_turn_epoch_prefetch_request(
+            dispatch_request, original_request, metadata["epoch_prefetch"], options=options,
+        )
+        if receipt is not None:
+            metadata["epoch_prefetch"] = receipt
+            journal["epoch_prefetch"] = project_epoch_prefetch_receipt(receipt)
+            persist(journal)
+        return finalized
+
+    finalize = finalize_prefetch if staged else None
+    if (not isinstance(runner, LocalChatHostRunner) or (plan.get("host") or {}).get("kind") != "codex-app-server"
+            or not ("semantic_unit_anchor" in metadata or "semantic_unit_fold" in metadata)):
+        return finalize
+    from .todo_unit_settlement import native_fold_finalizer
+
+    return native_fold_finalizer(
+        journal, persist, finalize, metadata=metadata, goal_state_root=journal_path.parent.parent,
+        goal_id=goal_id, agent_id=effective_turn_agent_id(plan, settlement_lineage),
+    )
+
+
 def _host_result_stage(
     plan: Mapping[str, Any],
     request: Mapping[str, Any],
@@ -905,6 +938,7 @@ def _host_result_stage(
     checked_role_receipt: tuple[dict[str, Any], dict[str, Any]] | None = None
     if "typed_result" not in completed_phases:
         journal.pop("host_session_candidate", None)
+        journal.pop("native_revert_anchor", None)
         journal["host_attempt_count"] = int(journal.get("host_attempt_count") or 0) + 1
         record_host_attempt_runtime(journal)
         if host_usage_readback is not None:
@@ -1237,6 +1271,7 @@ def _typed_settlement_stage(
     terminal_closeout: TerminalCloseout | None,
     spend: Spend,
     effect_resolvers: Mapping[SettlementStepKind, TurnEffectResolver],
+    spend_confirmation_only: bool,
     scheduler: Scheduler,
     post_settlement: PostSettlement | None,
     adopt_session_candidate: Callable[[Mapping[str, Any]], bool] | None,
@@ -1357,6 +1392,7 @@ def _typed_settlement_stage(
         allow_absent_reexecute=journal_adapter.allows_absent_reexecute,
         effect_attempts=journal_adapter.effect_attempts,
         effect_resolvers=effect_resolvers,
+        spend_confirmation_only=spend_confirmation_only,
         turn_result_kind=str(result.get("result_kind") or "") or None,
     )
 
@@ -1589,6 +1625,7 @@ def run_loopx_turn_once(
     spend: Spend | None = None,
     writeback_resolver: TurnEffectResolver | None = None,
     spend_resolver: TurnEffectResolver | None = None,
+    spend_confirmation_only: bool = False,
     terminal_closeout_resolver: TurnEffectResolver | None = None,
     scheduler: Scheduler | None = None,
     post_settlement: PostSettlement | None = None,
@@ -1617,12 +1654,7 @@ def run_loopx_turn_once(
         "host": "generic-cli" if argv is not None else str(planned_host.get("kind") or ""),
         "host_input_renderer": host_input_renderer,
     }
-    empty_effects = {
-        "host_invoked": False,
-        "state_written": False,
-        "quota_spent": False,
-        "scheduler_acknowledged": False,
-    }
+    empty_effects = empty_turn_effects()
     if not execute:
         return _preview_turn_execution(
             plan, transaction_plan, host_runner=host_runner, resume_existing_turn=resume_existing_turn,
@@ -1852,16 +1884,6 @@ def run_loopx_turn_once(
 
         effects = dict(empty_effects)
 
-        def finalize_host_request(dispatch_request: Mapping[str, Any]) -> Mapping[str, Any]:
-            finalized, receipt = finalize_turn_epoch_prefetch_request(
-                dispatch_request, original_request, epoch_metadata["epoch_prefetch"], options=quiet_options,
-            )
-            if receipt is not None:
-                epoch_metadata["epoch_prefetch"] = receipt
-                journal["epoch_prefetch"] = project_epoch_prefetch_receipt(receipt)
-                persist_journal(journal)
-            return finalized
-
         def finish_recovery(payload: dict[str, Any]) -> dict[str, Any]:
             if recovery_decision is None:
                 return payload
@@ -1875,8 +1897,6 @@ def run_loopx_turn_once(
             payload["recovery"] = dict(journal["recovery_audit"])
             return payload
 
-        prefetch = request.get("epoch_prefetch")
-        has_staged_prefetch = isinstance(epoch_metadata.get("epoch_prefetch"), Mapping)
         result, completed_phases, terminal = _host_result_stage(
             plan,
             request,
@@ -1897,11 +1917,11 @@ def run_loopx_turn_once(
                 record_host_dispatch, journal=journal, persist_journal=persist_journal,
                 path=journal_path, turn_key=turn_key, argv=argv, descriptor=host_recovery, project=project,
             ) if host_recovery is not None and argv is not None else None,
-            finalize_request=finalize_host_request if (
-                has_staged_prefetch
-                and isinstance(prefetch, Mapping)
-                and prefetch.get("operator") == "EpochReset"
-            ) else None,
+            finalize_request=_host_request_finalizer(
+                host_runner, plan, request, original_request, metadata=epoch_metadata, options=quiet_options,
+                journal=journal, persist=persist_journal, journal_path=journal_path, goal_id=goal_id,
+                settlement_lineage=settlement_lineage,
+            ),
         )
         if terminal is not None:
             return finish_recovery(terminal)
@@ -1933,6 +1953,7 @@ def run_loopx_turn_once(
                 completion_intent=completion_intent,
                 terminal_closeout=terminal_closeout,
                 spend=spend,
+                spend_confirmation_only=spend_confirmation_only,
                 effect_resolvers=turn_effect_resolvers(
                     writeback=writeback_resolver,
                     spend=spend_resolver,

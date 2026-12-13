@@ -6,6 +6,7 @@ seeded into the project store, tool environment or model context.
 """
 from __future__ import annotations
 
+import inspect
 import json
 import os
 import queue
@@ -15,6 +16,8 @@ import time
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
+
+from . import managed_subscription
 
 
 _locks: dict[Path, threading.Lock] = {}
@@ -259,11 +262,17 @@ def prepare_api_transport(runtime_root: Path | None, home: Path, *, isolated_hom
 
 def prepare_conversation_transport(runtime_root: Path | None, base_home: Path, runtime_home: Path,
         thread_id: str | None, *, current: dict[str, Any], provider: str, eligible: bool,
-        consumer: str, model: str | None, environment: dict[str, str]):
+        consumer: str, model: str | None, environment: dict[str, str],
+        subscription: managed_subscription.ModelSubscription | None = None, managed: bool = False):
     """Keep native identity fixed; only the account owner's transport can change."""
     from .codex_context import shared_chatgpt_transport
     eligible = eligible and not provider and not current.get("model_provider")
     original = recorded_provider(runtime_home, thread_id) if eligible else None
+    if subscription is not None:
+        selected = managed_subscription.prepare(environment, current, eligible=(
+            eligible and managed and consumer == "worker" and base_home == runtime_home
+            and (not thread_id or original == "openai")))
+        return selected, "openai", None, True
     project_auth = runtime_home / "auth.json"
     retain = (eligible and original in TRANSPORT_PROVIDERS and (runtime_home == base_home
               or not (project_auth.exists() or project_auth.is_symlink())))
@@ -280,6 +289,19 @@ def prepare_conversation_transport(runtime_root: Path | None, base_home: Path, r
         current = shared_chatgpt_transport(current, {}, provider=original)
         provider = original
     return current, provider, api, retain
+
+
+def process_auth_arguments(config: dict[str, Any], *, isolated: bool, transport: bool,
+                           subscription: managed_subscription.ModelSubscription | None) -> list[str]:
+    """Keep the process away from the shared keychain when it has an explicit owner."""
+    arguments = []
+    if subscription is not None:
+        arguments = ["-c", 'cli_auth_credentials_store="ephemeral"']
+    elif isolated:
+        arguments = ["-c", 'cli_auth_credentials_store="file"']
+    if transport:
+        arguments.extend(transport_arguments(config))
+    return arguments
 
 
 def authenticate_isolated(session, home: Path, isolated: Path, binary: str, *, api_transport) -> CodexHostModelAuth | None:
@@ -299,15 +321,32 @@ def authenticate_isolated(session, home: Path, isolated: Path, binary: str, *, a
             "Restore the host account and retry this same Session.") from None
 
 
-def conversation_account_epoch(runtime_root: Path, home: Path, **consumer) -> tuple[str, str] | None:
+def conversation_account_epoch(runtime_root: Path, home: Path, *, managed: bool = False, **consumer) -> tuple[str, str] | None:
     try:
         from loopx_codex_provider_routing.native import NativeAccounts
-        owner = NativeAccounts(runtime_root)
-        return owner.conversation_epoch(codex_home=home,
-            **(consumer if callable(getattr(owner, 'model_transport', None)) else {}))
-    except ImportError:
+    except ImportError as exc:
+        if managed and not (isinstance(exc, ModuleNotFoundError) and exc.name == "loopx_codex_provider_routing"):
+            raise _unverified_login() from None
         return None
+    try:
+        owner = NativeAccounts(runtime_root)
+        epoch = owner.conversation_epoch
+        # Optional providers can predate both consumer routing and strict verification.
+        params = inspect.signature(epoch).parameters
+        options = {key: value for key, value in consumer.items() if key in params}
+        if managed and "require_verified" in params:
+            options["require_verified"] = True
+        return epoch(codex_home=home, **options)
     except Exception as exc:
+        if managed:
+            raise _unverified_login() from None
         import logging
         logging.getLogger(__name__).warning("Native account epoch observation held (%s)", type(exc).__name__)
         return None
+
+
+def _unverified_login():
+    from ...chat_agent import CodexChatAgentError
+    return CodexChatAgentError(
+        "Cannot verify the native login. Check the account service and retry this turn.",
+        error_code="model_auth_unavailable", gate=None)

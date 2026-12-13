@@ -85,7 +85,7 @@ import {
 import {
   WORK_CONTEXT_GOAL_ACCEPTANCE_REF_PATTERN, WORK_CONTEXT_OUTCOME_REQUIREMENTS_REF_PATTERN,
   type ReplanReadPrecision, bindReplanSuccessorContract, deferredReplanWriteback, inlineOutcomeRequirements,
-  nativeReplanPresentation, referenceCurrentTaskTitle, referenceExploreGuidance, referenceGoalAcceptance,
+  hasStagedHostReplan, nativeReplanPresentation, referenceCurrentTaskTitle, referenceExploreGuidance, referenceGoalAcceptance,
   expandCliVisionAuditForRead, referenceReplanAuthoring, referenceVisionContinuation, replanActionPacket, replanAuthoringContract,
   replanCliView, replanGoalContext, replanReadCommands, replanReadPrecision, replanView, replanWorkContext,
   requiredReads, requireCompleteDecisionSource, requireCompleteTurnDecision,
@@ -960,7 +960,7 @@ function pickTyped(source: JsonObject, spec: Record<string, "string" | "number" 
  * thin view plus exact RFC 6901 pointers and sha256_16 digests for every
  * offloaded section. When no verified capture reader exists, callers skip this
  * helper and retain the full inline view. */
-function projectThinCapturedModelContext(decision: JsonObject, view: JsonObject): {
+function projectThinCapturedModelContext(decision: JsonObject, view: JsonObject, request: JsonObject): {
   view: JsonObject;
   offloaded_pointers: string[];
   section_digests: Record<string, string>;
@@ -982,6 +982,11 @@ function projectThinCapturedModelContext(decision: JsonObject, view: JsonObject)
   // 1. Offload heavy work_context.sources (keeping metadata + per-source index/digests).
   // Replan turns retain work_context.sources inline so Explore guidance & material readers remain directly readable.
   const isReplanTurn = decision.replan_action_packet != null || decision.autonomous_replan_obligation != null;
+  if (isReplanTurn && hasStagedHostReplan(decision, view, request)) {
+    const {stride_control, ...packet} = object(view.replan_action_packet);
+    recordOffload("/replan_action_packet/stride_control", stride_control);
+    thin.replan_action_packet = packet;
+  }
   const interaction = jsonObject(thin.interaction_contract);
   const agent = jsonObject(interaction?.agent_channel);
   const work = jsonObject(agent?.work_context);
@@ -1213,7 +1218,7 @@ function hostModelContextChanges(
   const ordinary = decision.effective_action === EffectiveAction.NORMAL_RUN && decision.normal_delivery_allowed === true;
   const baseView = ordinary ? omitEmptyTaskTodoLanes(context) : context;
   if (canReadOriginal) {
-    const thin = projectThinCapturedModelContext(decision, baseView);
+    const thin = projectThinCapturedModelContext(decision, baseView, request);
     return {
       projection: contextProjectionChanges(decision, thin.view),
       offloaded_pointers: thin.offloaded_pointers,

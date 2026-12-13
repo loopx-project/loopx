@@ -564,3 +564,103 @@ def test_unsettled_host_turn_recovery_shares_effect_runtime_request_scope_and_un
         )
     assert fingerprint_calls == 2
     assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+
+
+def test_spend_quota_slot_recovers_committed_receipt_after_ambiguous_response(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from loopx.control_plane.effect_runtime import EffectRuntimeResponseAmbiguous
+    from loopx.control_plane.quota import spend_commit as spend_commit_mod
+
+    runtime_root = tmp_path / "runtime"
+    status_payload = _status(runtime_root)
+    real_rpc = spend_commit_mod.effect_runtime_result
+    calls: list[str | None] = []
+
+    def commit_then_timeout(method: str, params: dict, **kwargs):
+        calls.append(params.get("operation"))
+        if method == "quota.spend.commit" and params.get("operation") is None and params.get("execute") is True:
+            # Simulate the real failure mode: commit succeeds on disk, then response times out.
+            real_rpc(method, params, **kwargs)
+            raise EffectRuntimeResponseAmbiguous(
+                "TypeScript Effect runtime returned no verifiable response for quota.spend.commit (request budget 10s)",
+                timeout=10.0,
+            )
+        return real_rpc(method, params, **kwargs)
+
+    monkeypatch.setattr(spend_commit_mod, "effect_runtime_result", commit_then_timeout)
+    recovered = spend_quota_slot(
+        status_payload,
+        goal_id=GOAL_ID,
+        slots=1,
+        execute=True,
+        source="heartbeat",
+        effect_ref="ambiguous-committed-effect#quota_spend",
+    )
+    assert calls[-2:] == [None, "verify_committed"]
+    assert recovered["ok"] is True
+    assert recovered["appended"] is False
+    assert recovered["idempotent_replay"] is True
+    assert Path(str(recovered["json_path"])).exists()
+    index_lines = (runtime_root / "goals" / GOAL_ID / "runs" / "index.jsonl").read_text(encoding="utf-8").strip().splitlines()
+    assert len(index_lines) == 1
+
+
+def test_spend_quota_slot_ambiguous_response_fails_closed_when_uncommitted_or_conflicting(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from loopx.control_plane.effect_runtime import EffectRuntimeResponseAmbiguous
+    from loopx.control_plane.quota import spend_commit as spend_commit_mod
+
+    runtime_root = tmp_path / "runtime"
+    status_payload = _status(runtime_root)
+    real_rpc = spend_commit_mod.effect_runtime_result
+
+    # 1) When commit never completed on disk, EffectRuntimeResponseAmbiguous must propagate.
+    def timeout_before_write(method: str, params: dict, **kwargs):
+        if method == "quota.spend.commit" and params.get("operation") is None and params.get("execute") is True:
+            raise EffectRuntimeResponseAmbiguous("simulated pre-commit timeout", timeout=10.0)
+        return real_rpc(method, params, **kwargs)
+
+    monkeypatch.setattr(spend_commit_mod, "effect_runtime_result", timeout_before_write)
+    with pytest.raises(EffectRuntimeResponseAmbiguous, match="simulated pre-commit timeout"):
+        spend_quota_slot(
+            status_payload,
+            goal_id=GOAL_ID,
+            slots=1,
+            execute=True,
+            source="heartbeat",
+            effect_ref="ambiguous-uncommitted-effect#quota_spend",
+        )
+
+    # 2) When a different request already owns the same effect_id, verify_committed fails closed with ValueError.
+    monkeypatch.setattr(spend_commit_mod, "effect_runtime_result", real_rpc)
+    first = _commit(runtime_root, _preview(effect_ref="ambiguous-conflict-effect", slots=1, after=_decision(1)))
+    assert first["ok"] is True
+
+    with pytest.raises(ValueError, match="different request"):
+        spend_commit_mod.verify_committed_quota_spend_from_preview(
+            _preview(effect_ref="ambiguous-conflict-effect", slots=2, after=_decision(2)),
+            {"runtime_root": str(runtime_root)},
+            goal_id=GOAL_ID,
+            source="heartbeat",
+        )
+
+
+def test_quota_spend_index_digest_streaming_matches_sha256(tmp_path: Path) -> None:
+    import hashlib
+    from loopx.control_plane.quota.spend_commit import quota_spend_index_digest
+
+    missing = tmp_path / "missing.jsonl"
+    assert quota_spend_index_digest(missing) is None
+
+    empty = tmp_path / "empty.jsonl"
+    empty.write_bytes(b"")
+    assert quota_spend_index_digest(empty) == f"sha256:{hashlib.sha256(b'').hexdigest()}"
+
+    multi_chunk = tmp_path / "multi.jsonl"
+    payload = (b'{"ok":true,"note":"stream-check"}\n' * 12000)
+    multi_chunk.write_bytes(payload)
+    assert quota_spend_index_digest(multi_chunk) == f"sha256:{hashlib.sha256(payload).hexdigest()}"

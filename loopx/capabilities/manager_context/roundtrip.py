@@ -536,12 +536,12 @@ def project_chat_session_snapshot(root, store, session_id, *, registry,
 
 
 
-def parse_chat_history_selection(query):
+def parse_chat_history_selection(query, *, store=None, session_id=None):
     """Validate one HTTP history selection before any recovery observation."""
-    from .chat_history import MAX_KNOWN_HISTORY_MESSAGES
+    from .chat_history import MAX_KNOWN_HISTORY_MESSAGES, select_client_turn
     keys = set(query)
     report = "report_message_id" in keys
-    if (keys - {"message_limit", "message_cursor", "message_order", "turn_id", "known_history",
+    if (keys - {"message_limit", "message_cursor", "message_order", "turn_id", "client_turn_id", "known_history",
                       "task_goal_id", "task_todo_id", "report_message_id"}
             or any(len(values) != 1 or not values[0] for values in query.values())
             or (report and keys - {"report_message_id", "turn_id"})
@@ -555,6 +555,8 @@ def parse_chat_history_selection(query):
         raise ValueError("invalid history page order")
     if order == "tail" and "known_history" in keys:
         raise ValueError("invalid history resume arguments")
+    if "client_turn_id" in keys:
+        query = select_client_turn(query, store=store, session_id=session_id)
     task_scope = None
     if "task_goal_id" in query or "task_todo_id" in query:
         if not {"turn_id", "message_limit", "task_goal_id", "task_todo_id"} <= query.keys():

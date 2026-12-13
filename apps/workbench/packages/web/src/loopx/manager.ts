@@ -3,19 +3,69 @@ import { loopxApiPath } from './host-url';
 
 /**
  * The LoopX steward conversation, on the Python manager service, read through the workbench proxy
- * (`/api/loopx/api/chat/*`). One session per person (context_kind "manager"), turns streamed over
+ * (`/api/loopx/api/chat/*`). Portfolio and Goal conversations share history and turns streamed over
  * SSE. The event stream carries the core's own words; unknown kinds pass through as-is instead of
  * being dropped, so a newer core never renders as silence.
  */
 
+export interface ChatImage {
+  name: string;
+  data_url: string;
+}
+
 /** One stored message of the manager conversation, as the session snapshot serves it. */
 export interface ManagerMessage {
   origin?: 'native_loopx';
+  delegations?: ManagerDelegation[];
+  images?: ChatImage[];
   id: string;
   role: 'user' | 'agent' | 'error';
   text: string;
   createdAt: string | null;
   turnId: string | null;
+}
+
+// Core supplies the audience-checked replies on the original message. Display
+// only the per-recipient summary, never a host dispatch or a guessed completion.
+export interface ManagerDelegation {
+  requestId: string;
+  goalId: string;
+  agentId: string;
+  purpose: string;
+  readStatus: string;
+  decision: string;
+  returnStatus: string | null;
+}
+
+function objectRow(value: unknown): Record<string, unknown> {
+  return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
+}
+
+function readDelegations(message: Record<string, unknown>, goalId?: string): ManagerDelegation[] {
+  const rows = Array.isArray(message.collaborations) ? message.collaborations : [message.collaboration];
+  const out = new Map<string, ManagerDelegation>();
+  for (const value of rows) {
+    const row = objectRow(value);
+    if (row.schema_version !== 'collaboration_request_readback_v0'
+      || typeof row.request_id !== 'string' || !row.request_id
+      || typeof row.agent_id !== 'string' || !row.agent_id
+      || typeof row.goal_id !== 'string' || !row.goal_id || (goalId && row.goal_id !== goalId)) continue;
+    const purpose = objectRow(row.brief).purpose;
+    const returns = Array.isArray(row.returns) ? row.returns.map(objectRow) : [];
+    const conclusion = returns.filter(reply => reply.phase === 'conclusion'
+      && (row.request_revision === undefined
+        ? reply.request_revision === undefined || reply.request_revision === 1
+        : reply.request_revision === row.request_revision && Number.isInteger(row.request_revision))).at(-1);
+    out.set(row.request_id, {
+      requestId: row.request_id, goalId: row.goal_id, agentId: row.agent_id,
+      purpose: typeof purpose === 'string' ? purpose : '',
+      readStatus: typeof row.read_status === 'string' ? row.read_status : 'unavailable',
+      decision: typeof row.decision === 'string' ? row.decision : 'unavailable',
+      returnStatus: conclusion && !conclusion.error && typeof conclusion.status === 'string'
+        ? conclusion.status : conclusion ? 'unavailable' : null,
+    });
+  }
+  return [...out.values()];
 }
 
 /** One live activity event of a turn (agent.phase steps, answer deltas, turn bookkeeping). */
@@ -52,6 +102,17 @@ export interface ManagerSessionSnapshot {
 
 /** Number of recent messages loaded on initial Steward open and refresh. */
 export const DEFAULT_MANAGER_HISTORY_LIMIT = 30;
+
+/** Only receipts the next tail read could update justify a refresh. */
+export function hasPendingGoalReturns(messages: readonly ManagerMessage[] | null, goalId: string): boolean {
+  if (!messages) return false;
+  return messages.slice(-DEFAULT_MANAGER_HISTORY_LIMIT).some(message => message.delegations?.some(item => {
+    if (item.goalId !== goalId) return false;
+    if (item.returnStatus !== null) return item.returnStatus === 'queued';
+    return item.decision === 'pending' || item.decision === 'not_recorded'
+      || item.decision === 'adopt' || item.decision === 'defer';
+  }));
+}
 
 export interface ManagerTurn {
   turnId: string;
@@ -188,6 +249,29 @@ export async function openManagerSession(
     activeTurn: snapshot.activeTurn,
     historyPage: snapshot.historyPage ?? null,
   };
+}
+
+function requireGoalCoordinator(raw: unknown, sessionId: string, goalId: string) {
+  const session = objectRow(raw);
+  if (session.session_id !== sessionId || session.goal_id !== goalId
+    || session.channel_id !== 'goal.' + goalId || session.managed_agent_id != null) {
+    throw new ManagerError(409, 'wrong_goal_session', 'The original Goal conversation is unavailable.');
+  }
+}
+
+/** A Goal steward coordinates registered members. No worker selection, portfolio fallback or host override. */
+export async function openGoalStewardSession(token: string | undefined, goalId: string, signal?: AbortSignal) {
+  if (!goalId.trim()) throw new ManagerError(400, 'missing_goal', 'Select a Goal.');
+  const opened = await call<Record<string, unknown>>(token, '/api/loopx/api/chat/sessions', {
+    method: 'POST', body: JSON.stringify({ context_kind: 'goal', goal_id: goalId }), signal,
+  });
+  const sessionId = opened.session_id;
+  if (typeof sessionId !== 'string' || !sessionId || opened.goal_id !== goalId || opened.context_kind !== 'goal') {
+    throw new ManagerError(409, 'wrong_goal_session', 'The original Goal conversation is unavailable.');
+  }
+  requireGoalCoordinator(opened.session, sessionId, goalId);
+  const snapshot = await readManagerSessionSnapshot(token, sessionId, signal, { goalId });
+  return {sessionId, ...snapshot, historyPage: snapshot.historyPage ?? null};
 }
 
 /** Read the core's adapter readiness and steward channel policy when opening the steward fails. */
@@ -653,7 +737,7 @@ export async function readManagerSessionSnapshot(
   token: string | undefined,
   sessionId: string,
   signal?: AbortSignal,
-  options: { limit?: number; cursor?: string | null } = {},
+  options: { limit?: number; cursor?: string | null; goalId?: string } = {},
 ): Promise<ManagerSessionSnapshot> {
   const limit = Math.max(1, Math.min(200, Math.floor(options.limit ?? DEFAULT_MANAGER_HISTORY_LIMIT)));
   const cursor = options.cursor?.trim() || null;
@@ -671,8 +755,9 @@ export async function readManagerSessionSnapshot(
       throw cause;
     }
   }
+  if (options.goalId) requireGoalCoordinator(snapshot.session, sessionId, options.goalId);
   return {
-    messages: parseManagerHistory(snapshot.messages),
+    messages: parseManagerHistory(snapshot.messages, { goalId: options.goalId }),
     activeTurn: parseManagerActiveTurn(sessionId, snapshot),
     historyPage: parseManagerHistoryPage(snapshot.message_page),
   };
@@ -685,8 +770,9 @@ export async function loadOlderManagerHistory(
   cursor: string,
   signal?: AbortSignal,
   limit = DEFAULT_MANAGER_HISTORY_LIMIT,
+  goalId?: string,
 ): Promise<{ messages: ManagerMessage[]; historyPage: ManagerHistoryPage | null }> {
-  const snapshot = await readManagerSessionSnapshot(token, sessionId, signal, { limit, cursor });
+  const snapshot = await readManagerSessionSnapshot(token, sessionId, signal, { limit, cursor, goalId });
   return { messages: snapshot.messages, historyPage: snapshot.historyPage ?? null };
 }
 
@@ -695,7 +781,17 @@ export async function readManagerHistory(token: string | undefined, sessionId: s
   return (await readManagerSessionSnapshot(token, sessionId, signal)).messages;
 }
 
-export function parseManagerHistory(raw: unknown): ManagerMessage[] {
+function chatImages(raw: unknown): ChatImage[] {
+  if (!Array.isArray(raw)) return [];
+  return raw.slice(0, 4).flatMap(row => {
+    const data = row?.data_url;
+    if (typeof data !== 'string' || data.length > 7_000_000
+      || !/^data:image\/(?:png|jpeg|gif|webp);base64,[a-zA-Z0-9+/=]+$/.test(data)) return [];
+    return [{ data_url: data, name: typeof row.name === 'string' ? row.name.slice(0, 180) : '' }];
+  });
+}
+
+export function parseManagerHistory(raw: unknown, { goalId, includeImages = false }: { goalId?: string; includeImages?: boolean } = {}): ManagerMessage[] {
   if (!Array.isArray(raw)) return [];
   const out: ManagerMessage[] = [];
   for (const item of raw) {
@@ -703,10 +799,14 @@ export function parseManagerHistory(raw: unknown): ManagerMessage[] {
     const record = item as Record<string, unknown>;
     const role = record.role === 'user' || record.role === 'agent' || record.role === 'error' ? record.role : null;
     const text = typeof record.text === 'string' ? record.text : '';
-    if (!role || !text.trim()) continue;
+    const images = includeImages && role === 'user' ? chatImages(record.attachments) : [];
+    const delegations = readDelegations(record, goalId);
+    if (!role || (!text.trim() && !delegations.length && !images.length)) continue;
     out.push({
       id: String(record.message_id ?? ''),
       role, text,
+      ...(delegations.length ? {delegations} : {}),
+      ...(images.length ? { images } : {}),
       ...(record.origin === 'native_loopx' ? { origin: 'native_loopx' as const } : {}),
       createdAt: typeof record.created_at === 'string' ? record.created_at : null,
       turnId: typeof record.turn_id === 'string' ? record.turn_id : null,
@@ -716,9 +816,16 @@ export function parseManagerHistory(raw: unknown): ManagerMessage[] {
 }
 
 /** Submit a turn; the core answers 202 with the turn and its event stream. */
-export async function sendManagerTurn(token: string | undefined, sessionId: string, text: string, clientTurnId: string, signal?: AbortSignal): Promise<{ turnId: string; eventsPath: string }> {
+export async function sendManagerTurn(
+  token: string | undefined, sessionId: string, text: string, clientTurnId: string,
+  signal?: AbortSignal, attachments?: ChatImage[],
+): Promise<{ turnId: string; eventsPath: string }> {
   const accepted = await call<{ turn_id?: string; events_url?: string }>(token, `/api/loopx/api/chat/sessions/${encodeURIComponent(sessionId)}/turns`, {
-    method: 'POST', body: JSON.stringify({ message: text, client_turn_id: clientTurnId }), signal,
+    method: 'POST', signal,
+    body: JSON.stringify({
+      message: text, client_turn_id: clientTurnId,
+      ...(attachments?.length ? { attachments: attachments.map((image, i) => ({ ...image, id: clientTurnId + '-' + i })) } : {}),
+    }),
   });
   if (!accepted.turn_id || !accepted.events_url) throw new ManagerError(502, 'bad_turn_answer', 'the core did not name the turn');
   return { turnId: accepted.turn_id, eventsPath: proxyPathOfCorePath(accepted.events_url) };

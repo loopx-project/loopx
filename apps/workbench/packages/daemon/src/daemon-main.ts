@@ -1,4 +1,4 @@
-import { serveLifecycle } from './workbench-lifecycle.js';
+import { runningThreadCount, serveLifecycle } from './workbench-lifecycle.js';
 import { once } from 'node:events';
 import { dirname, delimiter } from 'node:path';
 import { isWorkbenchDependency } from './adapters/session-location.js';
@@ -305,6 +305,7 @@ async function main(): Promise<void> {
     }
     // Kick off local transcript scanning, CLI/account auto-join, model probing, and usage metering
     // only after the HTTP server is accepting requests so the first browser load responds immediately.
+    void manager.restoreGoalWakes().catch(() => console.warn('Could not restore native goal timers'));
     postListenWarmup = schedulePostListenWarmup({
       startLocalSessions: () => localSessions.start(),
       startAutoJoin: () => registry.startAutoJoin(),
@@ -378,8 +379,7 @@ async function main(): Promise<void> {
     lifecycle = await serveLifecycle(lifecycleSocket, {
       url, appDir: dirname(dirname(dirname(dirname(fileURLToPath(import.meta.url))))),
       dataDir: config.dataDir, coreUrl: coreUrl().toString(),
-      running: () => [...manager.listThreads(), ...manager.listThreads({ archived: true })]
-        .filter(thread => thread.status === 'running').length,
+      running: () => runningThreadCount(manager, loopx.handoffs),
       loginLink: async () => `${url}/#token=${(await linkTokens.issue()).token}`,
       shutdown: () => shutdown('workbench stop'),
     });

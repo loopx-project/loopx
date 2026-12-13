@@ -84,11 +84,18 @@ def _share_item_guidance(result: dict) -> dict:
             text = items[0].get(key)
             if isinstance(text, str) and text and all(item.get(key) == text for item in items[1:]):
                 shared[key] = text
-        advice = items[0].get("receiver_followthrough")
-        if isinstance(advice, dict) and advice:
-            encoded = json.dumps(advice)
-            if all(json.dumps(item.get("receiver_followthrough")) == encoded for item in items[1:]):
-                shared["receiver_followthrough"] = advice
+        # Share a parent only within its sibling page. Preserve JSON types
+        # (including true vs 1), revisions and every child-specific field.
+        parent = items[0].get("parent_request_id")
+        siblings = isinstance(parent, str) and parent and all(item.get("parent_request_id") == parent for item in items)
+        for key in ("receiver_followthrough", "inherited_context"):
+            if key == "inherited_context" and not siblings:
+                continue
+            value = items[0].get(key)
+            if isinstance(value, dict) and value:
+                encoded = json.dumps(value, ensure_ascii=False)
+                if all(json.dumps(item.get(key), ensure_ascii=False) == encoded for item in items[1:]):
+                    shared[key] = value
 
     if shared and "shared_item_guidance" not in result:
         return {
@@ -134,6 +141,7 @@ def _read_markdown(
     *,
     runtime_root: Path,
     max_inline_output_bytes: int | None = None,
+    cursors_followed: bool = False,
 ) -> tuple[str, bool]:
     """Deliver the already-recorded scoped read without repeating its effects."""
     from ..control_plane.turn_driver.native_context_profile import (
@@ -147,7 +155,8 @@ def _read_markdown(
     if os.environ.get(NATIVE_CONTEXT_OUTPUT_ENV) != str(output_bytes):
         page_bytes = output_bytes = limit
 
-    view = _share_item_guidance(result)
+    view = ({"pages": [_share_item_guidance(page) for page in result["pages"]]}
+            if cursors_followed and "pages" in result else _share_item_guidance(result))
     body = _render_read_markdown(view)
     size = len((body + os.linesep).encode("utf-8"))
     inline_limit = limit if max_inline_output_bytes is None else max_inline_output_bytes
@@ -180,9 +189,10 @@ def _read_markdown(
                     "If output is missing or truncated, reread that range of the same capture with smaller "
                     "--page-bytes and --max-page-output-bytes. "
                     + CONTEXT_CAPTURE_CODE_MODE_GUIDANCE
-                    + "Apply any shared_item_guidance to the items on this page. After the page is complete, "
-                      "follow its next_cursor, operation_handoff_next_cursor, peer_returns.next_cursor, or native_child_results.next_cursor with the original Inbox command. "
-                      "A captured page is not request adoption, result consumption or completion."}
+                    + "Apply any shared_item_guidance to the items on its own page. "
+                    + ("The host already followed the Inbox cursors. " if cursors_followed else
+                       "After the page is complete, follow its next_cursor, operation_handoff_next_cursor, peer_returns.next_cursor, or native_child_results.next_cursor with the original Inbox command. ")
+                    + "A captured page is not request adoption, result consumption or completion."}
             if private_capture_supported():
                 try:
                     reader = write_context_read_reference(path, digest)
@@ -617,7 +627,7 @@ def handle_manager_inbox(args, registry_path, runtime_root):
                     "escalate_after_seconds": args.escalate_after_seconds,
                 }, scope=scope)
         elif args.manager_inbox_action == "status":
-            from ..capabilities.manager_context.tracking import query
+            from ..capabilities.manager_context.tracking import followthrough_page, query
 
             result = {
                 "ok": True,
@@ -632,6 +642,7 @@ def handle_manager_inbox(args, registry_path, runtime_root):
                     limit=args.limit,
                 ),
             }
+            result["rows"] = followthrough_page(runtime_root, result)
         else:
             result = acknowledge(
                 runtime_root,

@@ -296,6 +296,9 @@ export type StewardInlineCard =
         doneWhen: string[];
         cwd: string;
         agent: string;
+        model?: string | null;
+        permissionMode?: StewardTaskRecord['permissionMode'];
+        readonly?: boolean;
         ownerStep: StewardOwnerStep | null;
       }>;
       createdAt: string;
@@ -625,82 +628,12 @@ export interface StewardTaskRecord {
   pendingPromotionProposalId?: string | null;
 }
 
-export interface StewardPlanTaskOverride {
-  taskId: string;
-  agent?: string;
-  model?: string | null;
-  effort?: string | null;
-  permissionMode?: StewardTaskPermissionMode;
-  readonly?: boolean;
-  workspace?: 'new' | 'existing' | 'existing_queue' | 'none' | 'shared' | 'readonly';
-}
-
-export interface StewardTaskPlanItemInput {
-  title: string;
-  objective: string;
-  doneWhen?: string[];
-  cwd?: string;
-  agent?: string;
-  model?: string | null;
-  effort?: string | null;
-  readonly?: boolean;
-  permissionMode?: StewardTaskPermissionMode;
-  workspace?: 'new' | 'existing' | 'existing_queue' | 'none' | 'shared' | 'readonly';
-  clientRequestId?: string;
-}
-
-export interface StewardTaskPlanInput {
-  tasks: StewardTaskPlanItemInput[];
-  requireApproval?: boolean;
-  returnRoute?: StewardReturnRoute | null;
-}
-
-export interface StewardTaskPlanResult {
-  planId: string;
-  status: 'started' | 'queued' | 'awaiting_approval' | 'partial';
-  requiresApproval: boolean;
-  tasks: StewardTaskRecord[];
-}
-
-export interface StewardSessionHandoffInput {
-  mode: 'spawn' | 'continue';
-  title?: string;
-  objective?: string;
-  message?: string;
-  doneWhen?: string[];
-  readonly?: boolean;
-  cwd?: string;
-  repo?: string;
-  agent?: string;
-  model?: string | null;
-  effort?: string | null;
-  permissionMode?: StewardTaskPermissionMode | null;
-  workspace?: 'new' | 'existing' | 'existing_queue' | 'none';
-  ownerStep?: StewardOwnerStep | null;
-  requireApproval?: boolean;
-  targetKind?: 'workbench_thread' | 'local_session';
-  targetId?: string;
-  expectedLastTurnId?: string | null;
-  queue?: boolean;
-  returnRoute?: StewardReturnRoute | null;
-  clientRequestId?: string | null;
-}
-
-export interface StewardSessionHandoffResult {
-  mode: 'spawn' | 'continue';
-  task: StewardTaskRecord;
-  threadId: string | null;
-  turnId: string | null;
-  queuedId: string | null;
-  imported: boolean;
-  reused?: boolean;
-}
-
 export interface StewardSurfaceSnapshot {
   generatedAt: string;
   supervisionEnabled?: boolean;
   loopSupervisionPaused?: boolean;
   loopSupervisionPausedReason?: string | null;
+  loopHasActiveGrants?: boolean;
   loopStandingSupervision?: {
     armedAt: string;
     source: 'top_bar' | 'chat_input';
@@ -728,7 +661,6 @@ import type { DraftModelPreference, ModelPreferencePatch } from '../../daemon/sr
 export type { DraftModelPreference } from '../../daemon/src/model-preferences';
 import type { DispatchPreset, DispatchPresetPatch, DispatchPresetSettings } from '../../daemon/src/dispatch-presets';
 export type { DispatchPreset, DispatchPresetPatch, DispatchPresetSettings } from '../../daemon/src/dispatch-presets';
-export type StewardPlanRememberScope = 'none' | 'thread' | 'global';
 export interface UserQuestion { id: string; question: string; header?: string; options: Array<{ value: string; label: string; description?: string }>; multiple?: boolean; freeText?: boolean; customFieldId?: string; schemaType?: 'string' | 'array' | 'boolean'; required?: boolean }
 export type UserInputAnswer = { answers: Record<string, string[]> } | { cancelled: true };
 import type { UsageReport, AgentDiagnostic, CostReport, DailyUsage } from './observability';
@@ -964,6 +896,8 @@ export interface ThreadBrief {
 }
 
 export interface Thread {
+  /** Null on attached pointers with no local conversation. */
+  hubTurnAt?: string | null;
   autoHandover?: AutoHandoverView;
   /** Present when the daemon retries this thread's transient failure; absent on older daemons. */
   autoRetry?: AutoRetryView | null;
@@ -1179,6 +1113,7 @@ export interface ChildTaskReport {
 }
 
 export interface QueuedMessage {
+  prioritize?: boolean;
   channel?: TurnChannel;
   childTaskReport?: ChildTaskReport;
   targets?: string[];
@@ -2178,33 +2113,8 @@ export class Api {
     const suffix = q.toString();
     return this.request('GET', `/api/steward/tasks${suffix ? `?${suffix}` : ''}`, undefined, { signal });
   }
-  stewardHandoff(input: StewardSessionHandoffInput): Promise<StewardSessionHandoffResult> {
-    return this.request('POST', '/api/steward/handoff', input);
-  }
-  stewardTaskPlan(input: StewardTaskPlanInput): Promise<StewardTaskPlanResult> {
-    return this.request('POST', '/api/steward/tasks/plan', input);
-  }
-  stewardApprovePlan(
-    planId: string,
-    overrides?: readonly StewardPlanTaskOverride[],
-    opts?: {
-      rememberScope?: StewardPlanRememberScope;
-      rememberPresetId?: string | null;
-      rememberPresetName?: string | null;
-    },
-  ): Promise<{ id: string; tasks: StewardTaskRecord[]; dispatchPresets?: DispatchPresetSettings }> {
-    const body: Record<string, unknown> = {};
-    if (overrides?.length) body.overrides = overrides;
-    if (opts?.rememberScope && opts.rememberScope !== 'none') {
-      body.rememberScope = opts.rememberScope;
-      if (opts.rememberPresetId) body.rememberPresetId = opts.rememberPresetId;
-      if (opts.rememberPresetName) body.rememberPresetName = opts.rememberPresetName;
-    }
-    return this.request(
-      'POST',
-      `/api/steward/plans/${encodeURIComponent(planId)}/approve`,
-      body,
-    );
+  stewardApprovePlan(planId: string): Promise<{ id: string; tasks: StewardTaskRecord[] }> {
+    return this.request('POST', `/api/steward/plans/${encodeURIComponent(planId)}/approve`, {});
   }
   stewardRejectPlan(planId: string, reason?: string): Promise<{ id: string; cancelledCount: number }> {
     return this.request('POST', `/api/steward/plans/${encodeURIComponent(planId)}/reject`, reason ? { reason } : {});
@@ -2292,8 +2202,11 @@ export class Api {
   stewardSupervisionStatus(signal?: AbortSignal): Promise<StewardSupervisionStatus> {
     return this.request('GET', '/api/steward/supervision', undefined, { signal });
   }
-  stewardSupervisionGrants(activeOnly = false): Promise<{ grants: StewardSupervisionGrant[] }> {
-    return this.request('GET', `/api/steward/supervision/grants${activeOnly ? '?activeOnly=true' : ''}`);
+  stewardSupervisionGrants(activeOnly = false, taskId?: string): Promise<{ grants: StewardSupervisionGrant[] }> {
+    const query = new URLSearchParams();
+    if (activeOnly) query.set('activeOnly', 'true');
+    if (taskId) query.set('taskId', taskId);
+    return this.request('GET', '/api/steward/supervision/grants' + (query.size ? '?' + query : ''));
   }
   stewardGrantTaskSupervision(
     taskId: string,
@@ -2304,20 +2217,10 @@ export class Api {
   stewardRevokeTaskSupervision(taskId: string, reason?: string): Promise<StewardSupervisionGrant> {
     return this.request('POST', `/api/steward/tasks/${encodeURIComponent(taskId)}/supervision/revoke`, reason ? { reason } : {});
   }
-  stewardSetLoopSupervision(body: {
-    goalId?: string;
-    parentThreadId?: string;
-    enabled: boolean;
-    reason?: string;
-    source?: 'top_bar' | 'chat_input';
-  }): Promise<{
-    scopeKey: string;
-    enabled: boolean;
-    pausedReason: string | null;
-    standingIntent?: { armedAt: string; source: 'top_bar' | 'chat_input' } | null;
-    updatedAt: string;
-  }> {
-    return this.request('POST', '/api/steward/supervision/loop', body);
+  revokeLoopRecovery(goalId: string, parentThreadId: string): Promise<void> {
+    return this.request('POST', '/api/steward/supervision/loop', {
+      goalId, parentThreadId, enabled: false, reason: 'owner_revoked_in_loop',
+    });
   }
   exploreSources(): Promise<ExploreSource[]> { return this.request('GET', '/api/personal/explore/sources'); }
   startExplore(sources: ExploreSourceId[]): Promise<{ id: string }> { return this.request('POST', '/api/personal/explore', { sources }); }

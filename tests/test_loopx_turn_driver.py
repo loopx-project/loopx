@@ -1274,7 +1274,7 @@ def test_dsh_plan_and_launch_keep_both_session_transports(tmp_path, monkeypatch,
         assert plan["effects"]["host_invoked"] is False
         assert plan["host"]["kind"] == "dsh"
         assert set(plan["host"]["supported_capabilities"]) == {
-            "local_file_pointer_read", "session_identity_binding",
+            "local_file_pointer_read", "session_identity_binding", "in_tree_span_fold",
         }
         return plan["session"]["action"]
 
@@ -1738,7 +1738,7 @@ def test_turn_cli_projects_explicit_fresh_iteration_context(
     }
 
 
-@pytest.mark.parametrize("case", ["direct", "prior_quota", "stale", "invalid", "cadence", "claim", "read-only", "danger-full-access"])
+@pytest.mark.parametrize("case", ["direct", "prior_quota", "stale", "invalid", "ambiguous", "cadence", "claim", "read-only", "danger-full-access"])
 def test_unattended_turn_rechecks_agent_choice_before_executing_in_the_same_session(tmp_path, monkeypatch, case):
     import shlex
 
@@ -1760,7 +1760,9 @@ def test_unattended_turn_rechecks_agent_choice_before_executing_in_the_same_sess
     monkeypatch.setenv("CODEX_HOME", str(home))
     monkeypatch.setenv("FAKE_CODEX_LOG", str(log))
     monkeypatch.setenv("FAKE_CODEX_SELECTION_LOG", str(choice_log))
-    monkeypatch.setenv("FAKE_CODEX_SELECTION", json.dumps({"todo_id": chosen}))
+    selection = ('{"todo_id":"todo_fixture0001","todo_id":"todo_fixture0002"}'
+                 if case == "ambiguous" else json.dumps({"todo_id": chosen}))
+    monkeypatch.setenv("FAKE_CODEX_SELECTION", selection)
     args = ["--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
             "turn", "run-once", "--goal-id", "loopx-turn-fixture", "--agent-id", "codex-fixture",
             "--host", "codex-cli", "--project", str(project), "--turn-instance-id", "agent-selects",
@@ -1813,8 +1815,13 @@ def test_unattended_turn_rechecks_agent_choice_before_executing_in_the_same_sess
     assert observation["sandbox"] == {
         "read-only": "readOnly", "workspace-write": "workspaceWrite", "danger-full-access": "dangerFullAccess",
     }[permission]
-    assert result["agent_selection"]["todo_id"] == chosen
     calls = [json.loads(row) for row in log.read_text().splitlines()]
+    if case == "ambiguous":
+        assert code and result["agent_selection"]["todo_id"] is None
+        assert len(calls) == 1 and result["effects"]["quota_spent"] is False
+        assert not list((runtime / "goals/loopx-turn-fixture/turns").glob("*.json"))
+        return
+    assert result["agent_selection"]["todo_id"] == chosen
     if case in {"invalid", "stale"}:
         assert code and result["error_code"] == "turn_todo_selection_rejected", result
         assert len(calls) == 1 and result["effects"]["quota_spent"] is False
