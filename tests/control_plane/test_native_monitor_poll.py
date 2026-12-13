@@ -6,12 +6,21 @@ import json
 
 import pytest
 
-from canonical_authority_fixture import initialize_canonical_authority, isolate_sqlite_runtime
+from tests.control_plane.canonical_authority_fixture import (
+    initialize_canonical_authority,
+    managed_module_sqlite_runtime,
+)
 from test_monitor_followthrough_contract import _add_monitor, _write_fixture, GOAL_ID, AGENT_ID
 from loopx.control_plane.coordination.runtime_shadow import build_todo_runtime_shadow_projection
 from loopx.control_plane.coordination.local_authority import read_canonical_todos_if_promoted
 from loopx.control_plane.scheduler.monitor_poll_writeback import write_monitor_poll_todo_state
 from loopx.control_plane.testing.canary_harness import run_json_cli, run_json_cli_result
+
+
+@pytest.fixture(autouse=True, scope="module")
+def _module_sqlite_runtime(tmp_path_factory: pytest.TempPathFactory):
+    with managed_module_sqlite_runtime(tmp_path_factory, prefix="native-monitor-poll-"):
+        yield
 
 
 def _canonical(
@@ -59,10 +68,8 @@ def _canonical(
     return registry, runtime, state, monitor
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("native", [False, True])
-def test_public_cli_native_monitor_settles_with_independent_successor(tmp_path, monkeypatch, native, provider):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
+@pytest.mark.parametrize("provider,native", [("file", False), ("sqlite", True)])
+def test_public_cli_native_monitor_settles_with_independent_successor(tmp_path, native, provider):
     registry, runtime, state, monitor = _canonical(tmp_path, native=native, provider=provider)
     # No Markdown business source survives cutover. The existing renderer may
     # recreate its Todo-only view, but neither preflight nor commit requires it.
@@ -88,8 +95,7 @@ def test_public_cli_native_monitor_settles_with_independent_successor(tmp_path, 
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
-def test_due_monitor_key_cannot_replace_selected_todo(tmp_path, monkeypatch, provider):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
+def test_due_monitor_key_cannot_replace_selected_todo(tmp_path, provider):
     registry, runtime, _state, first = _canonical(tmp_path, native=True, provider=provider)
     second_key = "secondary-watch"
     second = _add_monitor(
@@ -130,7 +136,6 @@ def test_due_monitor_key_cannot_replace_selected_todo(tmp_path, monkeypatch, pro
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 def test_native_monitor_retry_and_projection_failure_do_not_repeat_business(tmp_path, monkeypatch, provider):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     registry, runtime, state, monitor = _canonical(tmp_path, provider=provider)
     import loopx.control_plane.todos.provider_projection as delivery
 

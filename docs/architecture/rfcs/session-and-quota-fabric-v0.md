@@ -138,13 +138,13 @@ below remain binding.
 - **Pre-PR baseline (`45c015ffd9`):**
   - [`ssh_host_catalog.py`](../../../loopx/control_plane/status/ssh_host_catalog.py)
     serves `/ssh-hosts` with `{ ok: true, schema_version: "ssh_host_catalog_v0", hosts: [{ alias }] }`.
-  - [`ssh-host-catalog.ts`](../../../apps/presentation/dashboard/src/data/ssh-host-catalog.ts)
+  - [`ssh-host-catalog.ts`](../../../deprecated/dashboard/src/data/ssh-host-catalog.ts)
     parses `ssh_host_catalog_v0` safe aliases (`^[A-Za-z0-9][A-Za-z0-9._-]{0,254}$`)
     and calls `/api/ssh-source/ensure` and `/api/ssh-source/goal-lifecycle`.
   - [`codex_attached_api.py`](../../../loopx/presentation/codex_attached_api.py)
     filters `row["host_surface"] == "codex-app"` in `bound_conversations()`,
-    while [`attached-agent-conversations.tsx`](../../../apps/presentation/dashboard/src/features/personal-workspace/attached-agent-conversations.tsx)
-    and [`goal-agent-work-page.tsx`](../../../apps/presentation/dashboard/src/features/personal-workspace/goal-agent-work-page.tsx)
+    while [`attached-agent-conversations.tsx`](../../../deprecated/dashboard/src/features/personal-workspace/attached-agent-conversations.tsx)
+    and [`goal-agent-work-page.tsx`](../../../deprecated/dashboard/src/features/personal-workspace/goal-agent-work-page.tsx)
     render bound attached and managed conversations inside one Goal view.
   - [`chat_store.py`](../../../loopx/chat_store.py) owns the canonical
     `managed_runtime` and `attached_host` session modes.
@@ -159,7 +159,7 @@ below remain binding.
     (reusing canonical `CHAT_SESSION_MODES` owned by `loopx/chat_store.py`).
   - Extends [`ssh_host_catalog.py`](../../../loopx/control_plane/status/ssh_host_catalog.py)
     (`project_ssh_host_catalog` / opt-in `observations`) and
-    [`ssh-host-catalog.ts`](../../../apps/presentation/dashboard/src/data/ssh-host-catalog.ts)
+    [`ssh-host-catalog.ts`](../../../deprecated/dashboard/src/data/ssh-host-catalog.ts)
     (`isSafeHostAlias`, `decodeSshHostObservationWith`) to preserve optional
     validated `observation` metadata when present while leaving default
     no-observation `/ssh-hosts` output and safe alias acceptance byte-identical

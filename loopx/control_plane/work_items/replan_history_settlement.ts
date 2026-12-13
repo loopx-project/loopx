@@ -14,6 +14,7 @@ import {
 } from "../rollout_receipt_log.ts";
 import { parseQuotaAccountingOwner, withQuotaAccountingOwner,
   withBorrowedQuotaAccountingOwner, quotaOwnerOwnsProjection } from "../quota/source_admission.ts";
+import { isSideEffectFreeTurnArchivalRecord } from "../quota/side_effect_free_turn_archival_record.ts";
 import {
   finishReplanHistory,
   periodicCandidateTurns,
@@ -144,11 +145,17 @@ export async function projectSettledReplanHistory(value: unknown): Promise<JsonO
         turn_instance_id: candidate.turn, resolve_original_binding: true,
         infer_turn_instance_id: false, allow_unbound_binding: false,
       }, owner, snapshot);
-      // A debit, a poll, or an uncommitted attempt is insufficient. Accepted
-      // negative work is not excluded merely because it produced no improvement.
+      // A debit, a poll, an uncommitted attempt, or an administrative
+      // side-effect-free archival closeout is insufficient. Accepted negative
+      // work is not excluded merely because it produced no improvement.
+      const writebackRun = jsonObject(settlement.writeback_run);
+      const isSideEffectFreeArchival = writebackRun !== null && (
+        isSideEffectFreeTurnArchivalRecord(writebackRun.side_effect_free_turn_archival)
+        || isSideEffectFreeTurnArchivalRecord(writebackRun.blocked_retry)
+      );
       if (jsonObject(settlement.progress)?.state === "settled" &&
-          settlement.replay_phase === "settled" && settlement.writeback_run != null &&
-          settlement.monitor_phase !== "settled") {
+          settlement.replay_phase === "settled" && writebackRun !== null &&
+          settlement.monitor_phase !== "settled" && !isSideEffectFreeArchival) {
         qualified.add(candidate.key);
         if (tolerate && qualified.size >= prepared.request.periodic) {
           break;

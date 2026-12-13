@@ -4,7 +4,10 @@ import argparse
 import shlex
 from collections.abc import Callable, Mapping
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from .turn_action_selection import NativeTaskSelector
 
 from ..control_plane.effect_runtime import effect_runtime_request_scope
 from ..control_plane.goals.first_party_host_admission import (
@@ -57,6 +60,7 @@ def handle_turn_command(
     native_host_runner: Callable[..., dict[str, Any]] | None = None,
     native_session_binding_resolver: Callable[[Mapping[str, Any]], dict[str, Any]] | None = None,
     native_host_usage_readback: Callable[[], Mapping[str, Any] | None] | None = None,
+    native_task_selector: NativeTaskSelector | None = None,
     native_execution_preparer: Callable[[Mapping[str, Any]], str | None] | None = None,
     native_completion_lease_resolver: Callable[[], Mapping[str, Any]] | None = None,
     native_task_validator: Callable[[Mapping[str, Any], Mapping[str, Any]], Mapping[str, Any]] | None = None,
@@ -74,6 +78,7 @@ def handle_turn_command(
             native_host_runner=native_host_runner,
             native_session_binding_resolver=native_session_binding_resolver,
             native_host_usage_readback=native_host_usage_readback,
+            native_task_selector=native_task_selector,
             native_execution_preparer=native_execution_preparer,
             native_completion_lease_resolver=native_completion_lease_resolver,
             native_task_validator=native_task_validator,
@@ -91,6 +96,7 @@ def _handle_turn_command_scoped(
     native_host_runner: Callable[..., dict[str, Any]] | None = None,
     native_session_binding_resolver: Callable[[Mapping[str, Any]], dict[str, Any]] | None = None,
     native_host_usage_readback: Callable[[], Mapping[str, Any] | None] | None = None,
+    native_task_selector: NativeTaskSelector | None = None,
     native_execution_preparer: Callable[[Mapping[str, Any]], str | None] | None = None,
     native_completion_lease_resolver: Callable[[], Mapping[str, Any]] | None = None,
     native_task_validator: Callable[[Mapping[str, Any], Mapping[str, Any]], Mapping[str, Any]] | None = None,
@@ -125,6 +131,8 @@ def _handle_turn_command_scoped(
     preparation_state_written: bool | None = False
 
     def project_preparation_effects(value: dict[str, Any]) -> None:
+        if choice := getattr(args, "_agent_choice", None):
+            choice.project(value)
         effects = value.setdefault("effects", {})
         if preparation_state_written is not False and effects.get("state_written") is not True:
             effects["state_written"] = preparation_state_written
@@ -142,7 +150,7 @@ def _handle_turn_command_scoped(
 
             args.oar_runtime = normalize_oar_turn_runtime_id(getattr(args, "oar_runtime", None))
         if (native_host_runner is not None or native_session_binding_resolver is not None) and (
-            args.host not in {"codex-app-server", "oar"}
+            args.host not in {"codex-app-server", "oar", "ark-managed-agent"}
             or native_host_runner is None
             or native_session_binding_resolver is None
         ):
@@ -151,6 +159,8 @@ def _handle_turn_command_scoped(
             raise ValueError("a native completion lease requires its original host connection")
         if native_host_usage_readback is not None and native_host_runner is None:
             raise ValueError("a native usage readback requires its original host connection")
+        if native_task_selector is not None and (native_host_runner is None or native_task_validator is None):
+            raise ValueError("native task selection requires the original host and task validator")
         if native_task_validator is not None and native_host_runner is None:
             raise ValueError("a native task validator requires its original host connection")
         if native_execution_preparer is not None and native_host_runner is None:
@@ -162,7 +172,7 @@ def _handle_turn_command_scoped(
             registry_path=registry_path,
             runtime_root_override=runtime_root_arg,
         )
-        from .turn_cadence import managed_cadence_start, uses_effect_bound_start_identity
+        from .turn_cadence import managed_cadence_start, managed_start_requests, uses_effect_bound_start_identity
 
         preparation_admission: dict[str, Any] | None = None
         execution_preparer = native_execution_preparer
@@ -201,7 +211,7 @@ def _handle_turn_command_scoped(
                 cadence = managed_cadence_start(
                     runtime_root=runtime_root, goal_id=args.goal_id, agent_id=args.agent_id,
                     automation_id=args.automation_id, manual_reason=args.manual_interval_bypass_reason,
-                    request_id=identity.effect_id,
+                    **managed_start_requests(args, identity),
                 )
                 preparation_admission = cadence.admit({"attempt": 1})
                 return preparation_admission.get("admitted") is True
@@ -512,10 +522,14 @@ def _handle_turn_command_scoped(
                     operator_inbox_urgency_projector=native_operator_inbox_urgency_projector,
                 )
 
-            decision_owner = read_decision_owner()
+            from .turn_action_selection import resolve_fresh_turn
+            decision_owner, fresh = resolve_fresh_turn(
+                args, read_owner=read_decision_owner, registry_path=registry_path,
+                runtime_root=runtime_root, goal_ref=goal_ref, native_selector=native_task_selector,
+            )
             operator_inbox_urgency_projector = decision_owner.operator_inbox_urgency_projector
             scheduler_context = decision_owner.scheduler_execution_context
-            decision = compose_turn_decision(decision_owner.resolve(), scheduler_execution_context=scheduler_context)
+            decision = compose_turn_decision(fresh, scheduler_execution_context=scheduler_context)
             resume_requested, session_binding = resolve_turn_resume_session_binding(args)
             if execution_preparer is not None and args.turn_command == "run-once" and args.execute:
                 prepared_todo = execution_preparer(decision)
@@ -586,7 +600,9 @@ def _handle_turn_command_scoped(
                     return 1
             # Operation-equipped app-server sessions retain their Todo-bound
             # approval/handoff contract; this option controls exec conversation reuse.
-            native_in_process_oar = bool(args.host == "oar" and native_host_runner is not None)
+            native_in_process_oar = bool(
+                args.host in {"oar", "ark-managed-agent"} and native_host_runner is not None
+            )
             session_scope = resolve_turn_session_scope(
                 host=args.host,
                 requested_session_scope=args.session_scope,

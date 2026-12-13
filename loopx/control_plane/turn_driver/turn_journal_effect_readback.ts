@@ -1,3 +1,4 @@
+import { blockedCloseout } from "./blocked_closeout.ts";
 /** Lower-bound observations of the original Turn, never new execution effects. */
 export interface RecordedTurnEffects {
   host_invoked: boolean | null;
@@ -49,6 +50,6 @@ export function recordedTurnEffects(
       : pending("quota_spend") ? null : false,
     // A completed outer-controller phase need not acknowledge any host cadence.
     scheduler_acknowledged: typeof scheduler.acknowledged === "boolean"
-      ? scheduler.acknowledged : completed.has("quota_spend") ? null : false,
+      ? scheduler.acknowledged : completed.has("quota_spend") || completed.has(blockedCloseout) ? null : false,
   };
 }

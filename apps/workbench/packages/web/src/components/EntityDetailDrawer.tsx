@@ -19,7 +19,6 @@ import {
   formatScopeFolderTail,
   isTaskSupervisable,
   redactRawPathsInText,
-  supervisionActionsForTask,
 } from '../loopx/supervision';
 import { formatSupervisionActionsLocalized } from '../loopx/steward-board';
 import {
@@ -70,6 +69,7 @@ type TaskStatusKey =
   | 'running'
   | 'queued_workspace'
   | 'reviewing'
+  | 'idle'
   | 'failed'
   | 'cancelled'
   | 'user_intervened'
@@ -78,7 +78,6 @@ type TaskStatusKey =
 function taskStatusKey(task: StewardTaskRecord, isReviewing: boolean): TaskStatusKey {
   if (task.status === 'awaiting_approval') return 'waiting';
   if (task.status === 'idle' && isReviewing) return 'reviewing';
-  if (task.status === 'idle') return 'completed';
   return task.status;
 }
 
@@ -331,7 +330,7 @@ export function EntityDetailDrawer({
     }
     let alive = true;
     api
-      .stewardSupervisionGrants(false)
+      .stewardSupervisionGrants(false, target.id)
       .then((res) => {
         if (!alive) return;
         const found = res.grants.find((g) => g.taskId === target.id) ?? null;
@@ -407,8 +406,9 @@ export function EntityDetailDrawer({
       : isTaskReviewing
         ? 'reviewing'
         : 'running';
-    const summary = cleanReviewingSummary(task?.resultSummary ?? matchedSurfaceItem?.summary);
+    const result = cleanReviewingSummary(task?.resultSummary ?? matchedSurfaceItem?.summary);
     const errorMsg = task ? (cleanReadableSummary(task.errorMessage) || task.errorMessage) : null;
+    const summary = result === errorMsg ? null : result;
     const canReview = isTaskReviewing && !api.demo && typeof api.stewardReviewTask === 'function';
     const canInterrupt = Boolean(task?.status === 'running' && effectiveThreadId && !api.demo);
     const isReadOnlySurface = !canReview && !canInterrupt;
@@ -419,7 +419,7 @@ export function EntityDetailDrawer({
     const activeGrant = effectiveGrant && effectiveGrant.revokedAt === null ? effectiveGrant : null;
     const taskAllowsGrant = task ? isTaskSupervisable(task) : true;
     const canGrantSupervision = Boolean(
-      !api.demo && !activeGrant && taskAllowsGrant && typeof api.stewardGrantTaskSupervision === 'function',
+      !api.demo && supervisionEnabled === true && !activeGrant && taskAllowsGrant && typeof api.stewardGrantTaskSupervision === 'function',
     );
     const canRevokeSupervision = Boolean(
       !api.demo && activeGrant && typeof api.stewardRevokeTaskSupervision === 'function',
@@ -658,7 +658,7 @@ export function EntityDetailDrawer({
 
         <details className="entity-drawer-details" data-testid="entity-drawer-work-details">
           <summary className="entity-drawer-details-summary">
-            {t('entity.drawer.workDetailsAndSupervision')}
+            {t('entity.drawer.workDetails')}
           </summary>
           <div className="entity-drawer-details-body">
             <dl className="entity-drawer-meta">
@@ -708,72 +708,71 @@ export function EntityDetailDrawer({
               )}
             </dl>
 
-            <div className="entity-drawer-supervision" data-testid="entity-drawer-supervision">
-              <div className="entity-drawer-supervision-head">
-                <span className="entity-drawer-supervision-title">
-                  {t('entity.drawer.supervisionHeading')}
-                </span>
-              </div>
-              <p className="entity-drawer-supervision-status">
-                {activeGrant
-                  ? t(
-                      'loopx.stewardSupervision.granted',
-                      formatSupervisionActionsLocalized(activeGrant.actions),
-                      grantScopeShort,
-                    )
-                  : effectiveGrant?.revokedAt
-                    ? t('loopx.stewardSupervision.revoked', grantScopeShort)
-                    : t('loopx.stewardSupervision.notGranted', grantScopeShort)}
-                {supervisionEnabled === false ? ` · ${t('loopx.stewardSupervision.globalOff')}` : ''}
-              </p>
-              <div className="entity-drawer-supervision-actions">
-                {canRevokeSupervision && (
-                  <button
-                    type="button"
-                    className="ghost"
-                    data-supervision-action="revoke"
-                    disabled={supervisionBusy}
-                    onClick={() =>
-                      void runSupervisionMutation(async () => {
-                        await api.stewardRevokeTaskSupervision(effectiveTaskId);
-                        setFetchedGrant(null);
-                      })
-                    }
-                  >
-                    {supervisionBusy ? t('common.loading') : t('loopx.stewardSupervision.revoke')}
-                  </button>
-                )}
-                {canGrantSupervision && (
-                  <button
-                    type="button"
-                    className="ghost"
-                    data-supervision-action="grant"
-                    disabled={supervisionBusy}
-                    onClick={() =>
-                      void runSupervisionMutation(async () => {
-                        const granted = await api.stewardGrantTaskSupervision(effectiveTaskId, {
-                          actions: task ? supervisionActionsForTask(task) : ['retry', 'review', 'rework'],
-                          scopeCwd: effectiveRawCwd || undefined,
-                        });
-                        setFetchedGrant(granted);
-                      })
-                    }
-                  >
-                    {supervisionBusy ? t('common.loading') : t('loopx.stewardSupervision.grant')}
-                  </button>
-                )}
-              </div>
-              {supervisionNotice && (
-                <p className="entity-drawer-notice" role="status">
-                  {supervisionNotice}
+            {(canGrantSupervision || activeGrant || supervisionNotice || supervisionError) && (
+              <div className="entity-drawer-supervision" data-testid="entity-drawer-supervision">
+                <div className="entity-drawer-supervision-head">
+                  <span className="entity-drawer-supervision-title">
+                    {t('entity.drawer.supervisionHeading')}
+                  </span>
+                </div>
+                <p className="entity-drawer-supervision-status">
+                  {activeGrant
+                    ? t(
+                        'loopx.stewardSupervision.granted',
+                        formatSupervisionActionsLocalized(activeGrant.actions),
+                        grantScopeShort,
+                      )
+                    : effectiveGrant?.revokedAt
+                      ? t('loopx.stewardSupervision.revoked', grantScopeShort)
+                      : t('loopx.stewardSupervision.notGranted', grantScopeShort)}
+                  {supervisionEnabled === false ? ` · ${t('loopx.stewardSupervision.globalOff')}` : ''}
                 </p>
-              )}
-              {supervisionError && (
-                <p className="entity-drawer-action-error" role="alert">
-                  {supervisionError}
-                </p>
-              )}
-            </div>
+                <div className="entity-drawer-supervision-actions">
+                  {canRevokeSupervision && (
+                    <button
+                      type="button"
+                      className="ghost"
+                      data-supervision-action="revoke"
+                      disabled={supervisionBusy}
+                      onClick={() =>
+                        void runSupervisionMutation(async () => {
+                          await api.stewardRevokeTaskSupervision(effectiveTaskId);
+                          setFetchedGrant(null);
+                        })
+                      }
+                    >
+                      {supervisionBusy ? t('common.loading') : t('loopx.stewardSupervision.revoke')}
+                    </button>
+                  )}
+                  {canGrantSupervision && (
+                    <button
+                      type="button"
+                      className="ghost"
+                      data-supervision-action="grant"
+                      disabled={supervisionBusy}
+                      onClick={() =>
+                        void runSupervisionMutation(async () => {
+                          const granted = await api.stewardGrantTaskSupervision(effectiveTaskId, { scopeCwd: effectiveRawCwd || undefined });
+                          setFetchedGrant(granted);
+                        })
+                      }
+                    >
+                      {supervisionBusy ? t('common.loading') : t('loopx.stewardSupervision.grant')}
+                    </button>
+                  )}
+                </div>
+                {supervisionNotice && (
+                  <p className="entity-drawer-notice" role="status">
+                    {supervisionNotice}
+                  </p>
+                )}
+                {supervisionError && (
+                  <p className="entity-drawer-action-error" role="alert">
+                    {supervisionError}
+                  </p>
+                )}
+              </div>
+            )}
           </div>
         </details>
 

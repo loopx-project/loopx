@@ -9,10 +9,12 @@ import type { ImageInput } from '../attachments.js';
 import type { EmittedEvent } from '../events.js';
 import { configDirectory } from './session-location.js';
 import type { AgentSessionSummary, HistoryTurn } from './types.js';
+import { sanitizeSessionTitle } from '../session-title.js';
 
 export const AGY_SESSION_ID = /^[a-z0-9_-]{1,128}$/i;
 const MAX_ANNOTATION_BYTES = 256 * 1024;
 const MAX_IMAGE_BYTES = 20 * 1024 * 1024;
+const MAX_SUMMARY_ROWS = 2000;
 
 export type CopySnapshotFn = (from: string, to: string) => Promise<void>;
 
@@ -27,6 +29,28 @@ export function agyStoreDirs(env: Record<string, string>, cwd: string): string[]
   const home = resolve(env.HOME ?? process.env.HOME ?? homedir());
   const appDir = join(home, '.gemini', 'antigravity');
   return appDir === cliDir ? [cliDir] : [cliDir, appDir];
+}
+
+/** True when `storeDir` is the Antigravity desktop App store (`~/.gemini/antigravity`) rather than the CLI store. */
+export function isAgyAppStoreDir(storeDir: string, env: Record<string, string>, cwd = process.cwd()): boolean {
+  const cliDir = configDirectory(env, ['LOOPX_WORKBENCH_AGY_HOME', 'LOOCHAT_AGY_HOME'], ['.gemini', 'antigravity-cli'], cwd);
+  const home = resolve(env.HOME ?? process.env.HOME ?? homedir());
+  const appDir = join(home, '.gemini', 'antigravity');
+  return resolve(storeDir) === resolve(appDir) && resolve(appDir) !== resolve(cliDir);
+}
+
+/** Non-blocking check for a local Antigravity desktop App conversation store on this host. */
+export async function hasAgyAppStore(env: Record<string, string>): Promise<boolean> {
+  if (env.LOOPX_WORKBENCH_AGY_HOME ?? env.LOOCHAT_AGY_HOME ?? process.env.LOOPX_WORKBENCH_AGY_HOME ?? process.env.LOOCHAT_AGY_HOME) {
+    return false;
+  }
+  const home = resolve(env.HOME ?? process.env.HOME ?? homedir());
+  try {
+    await access(join(home, '.gemini', 'antigravity', 'conversation_summaries.db'));
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 function unescapeProtoString(escaped: string): string {
@@ -159,7 +183,8 @@ async function querySummaryRows(storeDir: string, sessionId?: string): Promise<S
       FROM conversation_summaries
       WHERE parent_conversation_id = '' AND nesting_depth = 0 AND step_count > 0 AND killed = 0
       ORDER BY last_modified_time DESC
-    `).all() as SummaryRow[];
+      LIMIT ?
+    `).all(MAX_SUMMARY_ROWS) as SummaryRow[];
   } catch {
     return [];
   } finally {
@@ -167,12 +192,28 @@ async function querySummaryRows(storeDir: string, sessionId?: string): Promise<S
   }
 }
 
+function resolveAgyTitle(annTitle: string | null, row: SummaryRow): string {
+  const candidates = [
+    annTitle,
+    typeof row.title === 'string' ? row.title : null,
+    typeof row.preview === 'string' ? row.preview : null,
+  ];
+  for (const raw of candidates) {
+    if (!raw || !raw.trim()) continue;
+    const clean = sanitizeSessionTitle(raw);
+    if (clean) return clean;
+  }
+  return '';
+}
+
 export async function listAgySessions(storeDirs: readonly string[]): Promise<AgentSessionSummary[]> {
   const seen = new Set<string>();
   const out: AgentSessionSummary[] = [];
   for (const storeDir of storeDirs) {
     const rows = await querySummaryRows(storeDir);
+    let processed = 0;
     for (const row of rows) {
+      if (++processed % 25 === 0) await new Promise<void>((r) => setImmediate(r));
       const id = typeof row.conversation_id === 'string' ? row.conversation_id.trim() : '';
       if (!id || id === '.' || id === '..' || !AGY_SESSION_ID.test(id) || seen.has(id)) continue;
       const cwd = parseAgyWorkspaceCwd(row.workspace_uris);
@@ -180,13 +221,10 @@ export async function listAgySessions(storeDirs: readonly string[]): Promise<Age
       const ann = await readAgyAnnotation(storeDir, id);
       seen.add(id);
       if (ann.archived) continue;
-      const fallbackTitle = (typeof row.title === 'string' && row.title.trim())
-        || (typeof row.preview === 'string' && row.preview.trim())
-        || '';
       out.push({
         id,
         cwd,
-        title: ann.title ?? fallbackTitle,
+        title: resolveAgyTitle(ann.title, row),
         updatedAt: parseAgyTimestamp(row.last_modified_time),
       });
     }
@@ -202,13 +240,10 @@ export async function getAgySession(storeDirs: readonly string[], sessionId: str
       const cwd = parseAgyWorkspaceCwd(row.workspace_uris);
       if (!cwd) continue;
       const ann = await readAgyAnnotation(storeDir, sessionId);
-      const fallbackTitle = (typeof row.title === 'string' && row.title.trim())
-        || (typeof row.preview === 'string' && row.preview.trim())
-        || '';
       return {
         id: sessionId,
         cwd,
-        title: ann.title ?? fallbackTitle,
+        title: resolveAgyTitle(ann.title, row),
         updatedAt: parseAgyTimestamp(row.last_modified_time),
       };
     }

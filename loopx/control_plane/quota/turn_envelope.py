@@ -292,6 +292,7 @@ def complete_turn_host_source(
     include_model_context: bool = False,
     recorded_capability_result: bool = False,
     required_write_scope: str | None = None,
+    allow_local_capture_reader: bool = True,
 ) -> dict[str, Any] | None:
     if "schema_version" in request:
         assert_turn_host_request_version(request)
@@ -301,7 +302,7 @@ def complete_turn_host_source(
         return None
     wire = turn_host_source_check_wire(request, operation=operation)
     reader = (original_host_context_reader(request)
-              if include_model_context and "complete_host_request" in wire else None)
+              if allow_local_capture_reader and include_model_context and "complete_host_request" in wire else None)
     if reader is not None:
         from ...command_invocation import current_loopx_cli_argv
 

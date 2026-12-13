@@ -1,6 +1,6 @@
 # Frontend build and delivery
 
-Chat source lives in `apps/presentation/dashboard`. `loopx/web/chat/` is generated,
+Chat source lives in `deprecated/dashboard`. `loopx/web/chat/` is generated,
 ignored output, not a second editable source tree. Feature PRs commit source and
 validation only; resolving a source merge followed by a build produces one
 coherent HTML/JavaScript/CSS set. Do not concatenate competing HTML entrypoints or
@@ -11,7 +11,7 @@ The source launcher (`bash scripts/dashboard-dev.sh`, also used by source-mode
 when an older Node can run Vite. It uses the runtime's existing version rule,
 tries compatible installed NVM candidates, and rejects unsupported runtimes
 before installing frontend dependencies. For a UI-only preview, run
-`npm run dev:web` in `apps/presentation/dashboard`; that command does not start
+`npm run dev:web` in `deprecated/dashboard`; that command does not start
 the control plane or change the installed runtime.
 
 For owner-authorized reads of existing runtimes, shared access lives in
@@ -301,8 +301,8 @@ the full original message visible.
 After building Chat, reproduce the production SQLite/HTTP journey with:
 
 ```sh
-node apps/presentation/dashboard/smoke/conversation-reply-browser-smoke.mjs
-node apps/presentation/dashboard/smoke/delegation-media-browser-smoke.mjs
+node deprecated/dashboard/smoke/conversation-reply-browser-smoke.mjs
+node deprecated/dashboard/smoke/delegation-media-browser-smoke.mjs
 ```
 
 The first uses synthetic provider identity and the real existing frozen-context
@@ -552,7 +552,7 @@ when deliberately carrying a prior local delivery; release and installation
 commands select their predecessor automatically.
 
 With frontend dependencies already installed, `npm run build:chat` inside
-`apps/presentation/dashboard` rebuilds the packaged UI. That npm entry runs
+`deprecated/dashboard` rebuilds the packaged UI. That npm entry runs
 `scripts/chat_bundle_launcher.mjs`, which selects a Python 3.11+ interpreter the
 same way the rest of LoopX does (`LOOPX_PYTHON`, then the installer-recorded
 `.loopx-python`, the repository `.venv`, and `python3`/`python`, plus the `py`
@@ -670,8 +670,8 @@ Validation commands:
 
 ```sh
 uv run --extra test python -m pytest tests/presentation/test_chat_bundle.py
-npm --prefix apps/presentation/dashboard run smoke:chat-upgrade
-npm --prefix apps/presentation/dashboard run smoke:personal-workspace-packaged
+npm --prefix deprecated/dashboard run smoke:chat-upgrade
+npm --prefix deprecated/dashboard run smoke:personal-workspace-packaged
 python scripts/verify_installed_chat.py --python /path/to/installed/environment/bin/python
 ```
 

@@ -19,10 +19,15 @@ import {hasMetaGoalVerificationValue, matchesQuestionYardstick, passesMetaGoalVe
 import {PROGRESS_RESULT_CLASSES} from "./replan_history.ts";
 import {MATERIAL_DELIVERY_OUTCOMES} from "./delivery_outcome.ts";
 import {EXPLORE_RESULT_ATTACHMENT_SCHEMA} from "../capabilities/explore_context_delivery.ts";
-import {projectUnconditionedBlockedReview, readBlockedReviewRevision,
-  UNCONDITIONED_BLOCKED_BACKLOG} from "../todos/backlog_hygiene.ts";
-import {extractTriagedBacklogHygieneDigests, projectTodoBacklogHygieneTriage,
-  validateTodoBacklogHygieneReport} from "../todos/backlog_hygiene.ts";
+import {
+  extractTriagedBacklogHygieneDigests,
+  isCleanTodoBacklogHygieneProjection,
+  projectTodoBacklogHygieneTriage,
+  projectUnconditionedBlockedReview,
+  readBlockedReviewRevision,
+  UNCONDITIONED_BLOCKED_BACKLOG,
+  validateTodoBacklogHygieneReport,
+} from "../todos/backlog_hygiene.ts";
 
 const CONTEXT_SCHEMA = "replan_context_v0";
 // Replan is an infrequent decision, not the ordinary guard's display window.
@@ -1497,7 +1502,9 @@ export function projectReplanContext(
     ...backlogReview,
     truncated_finding_count: reviewTrigger?.truncated_finding_count ?? backlogReview.truncated_finding_count,
   };
-  if (todoBacklogHygiene) context.todo_backlog_hygiene = todoBacklogHygiene;
+  if (todoBacklogHygiene && !isCleanTodoBacklogHygieneProjection(todoBacklogHygiene)) {
+    context.todo_backlog_hygiene = todoBacklogHygiene;
+  }
   if (exploreBasis) context.explore_basis = metaGoalProjection?.workYardsticks
     ? {...exploreBasis, work_yardsticks: publicYardstickCues(metaGoalProjection.workYardsticks)} : exploreBasis;
   // Source-replayed supplemental pages qualify a proposal, not a new admission

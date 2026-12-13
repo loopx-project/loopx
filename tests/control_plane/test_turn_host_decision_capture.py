@@ -18,8 +18,18 @@ from loopx.control_plane.turn_driver.decision_capture import (
 )
 from loopx.control_plane.turn_driver.journal_store import load_loopx_turn_plan_from_journal, turn_journal_path
 from loopx.control_plane.todos.active_state_todo_parser import parse_active_state_todos
-from tests.control_plane.canonical_authority_fixture import initialize_canonical_authority, isolate_sqlite_runtime
+from tests.control_plane.canonical_authority_fixture import (
+    initialize_canonical_authority,
+    isolate_sqlite_runtime,
+    managed_module_sqlite_runtime,
+)
 from tests.control_plane.host_process_fixture import assert_host_task_context
+
+
+@pytest.fixture(autouse=True, scope="module")
+def _module_sqlite_runtime(tmp_path_factory):
+    with managed_module_sqlite_runtime(tmp_path_factory, prefix="turn-host-decision-capture-"):
+        yield
 
 
 def _fixture_module():
@@ -95,44 +105,39 @@ def _shared_complete_host_request_seed(tmp_path_factory):
     from loopx.control_plane.quota.turn_envelope import build_turn_envelope
 
     root = tmp_path_factory.mktemp("shared-complete-host-request")
-    mp = pytest.MonkeyPatch()
-    try:
-        isolate_sqlite_runtime(root, mp)
-        fixture = _fixture_module()
-        project, runtime, _workspace, registry = fixture._write_fixture(root, turn_count=2)
-        state = project / ".codex/goals" / fixture.GOAL_ID / "ACTIVE_GOAL_STATE.md"
-        summary = parse_active_state_todos(state.read_text(), state_path=state, item_limit=None)
-        initialize_canonical_authority(
-            runtime,
-            fixture.GOAL_ID,
-            build_todo_runtime_shadow_projection(
-                goal_id=fixture.GOAL_ID,
-                handoff_mode="soft_claim",
-                todos=summary["agent_todos"]["items"],
-            ),
-            state_path=state,
-            provider="sqlite",
-        )
-        code, plan = fixture._run_cli([
-            "--registry", str(registry), "--runtime-root", str(runtime),
-            "--format", "json", "turn", "plan", "--goal-id", fixture.GOAL_ID,
-            "--agent-id", fixture.AGENT_ID, "--turn-instance-id", "optional-host-source",
-            "--host", "generic-cli", "--iteration-context", "fresh",
-            "--execution-mode", "isolated-headless", "--include-transaction-detail",
-        ])
-        assert code == 0, plan
-        contract = plan["work_contract"]
-        assert contract["schema_version"] == "loopx_turn_envelope_v1"
-        legacy = {
-            **build_loopx_turn_host_request(plan),
-            "schema_version": "loopx_turn_host_request_v0",
-            "turn_envelope": build_turn_envelope(contract),
-        }
-        legacy.pop("source_decision_hash", None)
-        legacy.pop("detail_ref", None)
-        return legacy, contract
-    finally:
-        mp.undo()
+    fixture = _fixture_module()
+    project, runtime, _workspace, registry = fixture._write_fixture(root, turn_count=2)
+    state = project / ".codex/goals" / fixture.GOAL_ID / "ACTIVE_GOAL_STATE.md"
+    summary = parse_active_state_todos(state.read_text(), state_path=state, item_limit=None)
+    initialize_canonical_authority(
+        runtime,
+        fixture.GOAL_ID,
+        build_todo_runtime_shadow_projection(
+            goal_id=fixture.GOAL_ID,
+            handoff_mode="soft_claim",
+            todos=summary["agent_todos"]["items"],
+        ),
+        state_path=state,
+        provider="sqlite",
+    )
+    code, plan = fixture._run_cli([
+        "--registry", str(registry), "--runtime-root", str(runtime),
+        "--format", "json", "turn", "plan", "--goal-id", fixture.GOAL_ID,
+        "--agent-id", fixture.AGENT_ID, "--turn-instance-id", "optional-host-source",
+        "--host", "generic-cli", "--iteration-context", "fresh",
+        "--execution-mode", "isolated-headless", "--include-transaction-detail",
+    ])
+    assert code == 0, plan
+    contract = plan["work_contract"]
+    assert contract["schema_version"] == "loopx_turn_envelope_v1"
+    legacy = {
+        **build_loopx_turn_host_request(plan),
+        "schema_version": "loopx_turn_host_request_v0",
+        "turn_envelope": build_turn_envelope(contract),
+    }
+    legacy.pop("source_decision_hash", None)
+    legacy.pop("detail_ref", None)
+    return legacy, contract
 
 
 @pytest.fixture
@@ -182,10 +187,9 @@ def test_staged_turn_capture_binds_exact_bytes_before_publication(_shared_comple
         pytest.param("file", "danger-full-access", id="danger-full-access-file"),
     ],
 )
-def test_codex_consumes_original_decision_inline(tmp_path, monkeypatch, provider, sandbox):
+def test_codex_consumes_original_decision_inline(tmp_path, provider, sandbox):
     from tests.control_plane.host_process_fixture import write_python_host_fixture
 
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     fixture = _fixture_module()
     project, runtime, workspace, registry = fixture._write_fixture(tmp_path, turn_count=2)
     state = project / ".codex/goals" / fixture.GOAL_ID / "ACTIVE_GOAL_STATE.md"
@@ -746,8 +750,7 @@ def test_typed_result_recovery_does_not_start_a_pending_goal_host(
         pytest.param("file", "", id="unconfirmed-file"),
     ],
 )
-def test_todo_scope_turn_requires_unambiguous_native_identity(tmp_path, monkeypatch, provider, returned_id):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
+def test_todo_scope_turn_requires_unambiguous_native_identity(tmp_path, provider, returned_id):
     fixture = _fixture_module()
     project, runtime, workspace, registry = fixture._write_fixture(tmp_path, turn_count=1)
     state = project / ".codex/goals" / fixture.GOAL_ID / "ACTIVE_GOAL_STATE.md"
@@ -821,7 +824,6 @@ def test_real_host_reads_original_capture_after_source_change(
         raise AssertionError("native launch reinterpreted historical selection")
 
     monkeypatch.setattr(turn_decision, "selected_turn_todo", legacy_launch_selection, raising=False)
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     f = _fixture_module()
     project, runtime, workspace, registry = f._write_fixture(tmp_path, turn_count=2)
     state = project / ".codex/goals" / f.GOAL_ID / "ACTIVE_GOAL_STATE.md"
@@ -1231,8 +1233,7 @@ def test_complete_dsh_binds_session_and_tools_to_shared_work(
         pytest.param("file", "generic_stdio", id="generic-stdio-file"),
     ],
 )
-def test_real_dsh_cli_preserves_complete_input_and_once_only_settlement(tmp_path, monkeypatch, provider, launch):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
+def test_real_dsh_cli_preserves_complete_input_and_once_only_settlement(tmp_path, provider, launch):
     fixture = _fixture_module()
     project, runtime, workspace, registry = fixture._write_fixture(tmp_path, turn_count=2)
     state = project / ".codex/goals" / fixture.GOAL_ID / "ACTIVE_GOAL_STATE.md"
@@ -1289,10 +1290,9 @@ def test_real_dsh_cli_preserves_complete_input_and_once_only_settlement(tmp_path
 
 @pytest.mark.skipif(os.name != "posix", reason="the deterministic TraeX executable uses a POSIX shebang")
 def test_real_traex_cli_checks_the_adapter_before_dispatch_and_replays_once(
-    tmp_path, monkeypatch,
+    tmp_path,
 ):
     provider = "sqlite"
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     fixture = _fixture_module()
     project, runtime, workspace, registry = fixture._write_fixture(tmp_path, turn_count=2)
     state = project / ".codex/goals" / fixture.GOAL_ID / "ACTIVE_GOAL_STATE.md"
@@ -2001,7 +2001,6 @@ def test_complete_codex_launch_shares_input_check_only_within_attempt(
     from loopx.control_plane.turn_driver.executor import MATERIAL_HOST_RESULT_KINDS
     from tests.test_codex_operation_host import FAKE_SERVER
 
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     request, _ = _shared_complete_host_request
     project, runtime, _workspace, registry = _fixture_module()._write_fixture(tmp_path, turn_count=2)
     expected_prompt, expected_schema = _prompt(request), codex_cli_result_schema(request)

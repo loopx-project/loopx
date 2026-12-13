@@ -96,7 +96,7 @@ test("undeclared check absence inherits approved workspace writes while keeping 
   const input = policyInput();
   const validation = {todo_id: "original", state: "unbound", source: null, canonical_done: false,
     reason: "no_declaration", effects: []};
-  // Without checkpointed workspace write approval, an undeclared task stays read-only.
+  // An undeclared task without a workspace grant stays read-only.
   assert.deepEqual(canonicalNativeTaskSandboxPolicy({...input, validation}), {type: "readOnly", networkAccess: false});
   // With active whole-workspace approval and matching lease, undeclared tasks may execute workspace writes
   // for non-completion progress/replan instead of spinning in read-only observation mode.
@@ -177,4 +177,38 @@ test("OAR antigravity native Task policy discloses unrestricted_explicit and nev
   ]) {
     assert.throws(() => canonicalNativeTaskSandboxPolicy(invalid));
   }
+});
+
+test("ordinary Goal scope admits Codex writes only in the verified delivery checkout", () => {
+  const input = {...policyInput(), goal_workspace_path: "/source"};
+  const expected = {type: "workspaceWrite", writableRoots: ["/exercise"], networkAccess: false,
+    excludeTmpdirEnvVar: true, excludeSlashTmp: true};
+  for (const scope of ["**", "./**", "/source/**"]) {
+    input.authority.goal_boundary = {write_scope: [scope, "/other/tool.json"], checkpointed_boundary_authority: {
+      schema_version: "checkpointed_boundary_authority_v0", active_count: 1, active_write_scope: ["docs/**"]}};
+    assert.deepEqual(canonicalNativeTaskSandboxPolicy(input), expected, scope);
+    const undeclared = {todo_id: "original", state: "unbound", source: null, canonical_done: false,
+      reason: "no_declaration", effects: []};
+    assert.deepEqual(canonicalNativeTaskSandboxPolicy({...input, validation: undeclared}), expected, scope);
+    assert.equal(canonicalNativeTaskSandboxPolicy({...input, registered_watch: {todo_id: "original"}}).type, "readOnly");
+    assert.equal(canonicalNativeTaskSandboxPolicy({...input, task_lease: {...input.task_lease,
+      write_scopes: ["tests/**"]}}).type, "readOnly");
+  }
+  assert.equal(canonicalNativeTaskSandboxPolicy({...input, creation_read_only: true}).type, "readOnly");
+  assert.equal(canonicalNativeTaskSandboxPolicy({...input, actor: {...input.actor, workspace_path: "/"}}).type, "readOnly");
+  assert.throws(() => canonicalNativeTaskSandboxPolicy({...input, task_lease: {...input.task_lease, owner: "peer"}}));
+  input.authority.goal_boundary = {write_scope: ["/exercise/**"]};
+  assert.deepEqual(canonicalNativeTaskSandboxPolicy({...input, goal_workspace_path: "/exercise"}), expected);
+});
+
+test("read-only, unrelated and narrow grants never authorize the checkout", () => {
+  const input = {...policyInput(), goal_workspace_path: "/source"};
+  for (const write_scope of [[], ["/else/source/**"], ["/source-other/**"], ["/source"],
+    ["/source/../source/**"], ["src/**"], ["src/*.py"], ["/source/tests/**"], ["/exercise/**"]]) {
+    input.authority.goal_boundary = {write_scope};
+    assert.deepEqual(canonicalNativeTaskSandboxPolicy(input), {type: "readOnly", networkAccess: false});
+  }
+  input.authority.goal_boundary = {write_scope: [], checkpointed_boundary_authority: {
+    schema_version: "checkpointed_boundary_authority_v0", active_count: 1, active_write_scope: ["**"]}};
+  assert.equal(canonicalNativeTaskSandboxPolicy(input).type, "readOnly");
 });

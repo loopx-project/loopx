@@ -346,7 +346,7 @@ project's [name and marks guidance](docs/project/trademarks.md).
 For dashboard changes:
 
 ```bash
-cd apps/presentation/dashboard
+cd deprecated/dashboard
 npm install
 npm run build
 npm run smoke:demo-readiness

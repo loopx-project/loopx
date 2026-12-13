@@ -188,7 +188,9 @@ PROTOCOL_BINDINGS = {
 }
 EXPECTED_TOP_LEVEL_KEYS = {
     "schema_version", "todo_read_record", "todo_domain_record",
-    "todo_projection_metadata", "todo_priority", "compatibility", "source_transfer_limits", *PROTOCOL_BINDINGS,
+    "todo_projection_metadata", "todo_priority", "compatibility",
+    "source_transfer_limits", "legacy_writer_fence_storage", "todo_resume_grammar",
+    *PROTOCOL_BINDINGS,
 }
 
 
@@ -214,6 +216,33 @@ def load_contract() -> dict[str, Any]:
     if (not isinstance(transfer, dict) or set(transfer) != {"max_bytes"}
         or type(transfer["max_bytes"]) is not int or not 0 < transfer["max_bytes"] <= 2**53 - 1):
         raise ValueError("source transfer max_bytes must be a positive safe integer")
+    fence_storage = raw.get("legacy_writer_fence_storage")
+    fence_storage_keys = {
+        "authority_transition_dir", "file_store_dir", "goal_digest_hex_length",
+        "fence_file_prefix", "todo_lock_key", "lease_lock_key", "fenced_remediation_template",
+    }
+    if not isinstance(fence_storage, dict) or set(fence_storage) != fence_storage_keys:
+        raise ValueError("legacy writer fence storage contract has unexpected fields")
+    if type(fence_storage["goal_digest_hex_length"]) is not int or not 1 <= fence_storage["goal_digest_hex_length"] <= 64:
+        raise ValueError("legacy writer fence goal_digest_hex_length must be an integer between 1 and 64")
+    for field in fence_storage_keys - {"goal_digest_hex_length"}:
+        if not isinstance(fence_storage[field], str) or not fence_storage[field]:
+            raise ValueError(f"legacy_writer_fence_storage.{field} must be a non-empty string")
+    for placeholder in ("{authority_mode}", "{goal_id}", "{fence_id}"):
+        if placeholder not in fence_storage["fenced_remediation_template"]:
+            raise ValueError(f"legacy writer fence remediation template missing {placeholder}")
+    resume_grammar = raw.get("todo_resume_grammar")
+    resume_grammar_keys = {
+        "kinds", "pr_merged_event_kinds", "todo_id_pattern",
+        "capability_pattern", "resume_when_pattern", "pr_merged_pattern",
+    }
+    if not isinstance(resume_grammar, dict) or set(resume_grammar) != resume_grammar_keys:
+        raise ValueError("Todo resume grammar contract has unexpected fields")
+    _string_list(resume_grammar["kinds"], label="todo_resume_grammar.kinds")
+    _string_list(resume_grammar["pr_merged_event_kinds"], label="todo_resume_grammar.pr_merged_event_kinds")
+    for pattern in ("todo_id_pattern", "capability_pattern", "resume_when_pattern", "pr_merged_pattern"):
+        if not isinstance(resume_grammar[pattern], str) or not resume_grammar[pattern]:
+            raise ValueError(f"todo_resume_grammar.{pattern} must be a non-empty string")
     priority = raw.get("todo_priority")
     if not isinstance(priority, dict) or set(priority) != {"values", "legacy_prefix_pattern", "legacy_label_pattern", "missing_rank"}:
         raise ValueError("Todo priority contract has unexpected fields")

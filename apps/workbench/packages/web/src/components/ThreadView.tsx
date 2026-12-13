@@ -6,8 +6,7 @@ import { MessageActionButton, MessageMore, PointMessageMenu, SelectMessage, useM
 import { SentNotes } from './NoteMarks';
 import { channelRows, hydrateHistoryFiles } from '../timeline';
 import { normalizeUserQuestions } from '../user-questions';
-import { ApiError, type AgentInfo, type Api, type ModelOption, type StewardSupervisionEventRecord } from '../api';
-import type { DispatchPresetSettings } from '../../../daemon/src/dispatch-presets';
+import { ApiError, type AgentInfo, type Api } from '../api';
 import { hydrateWork, HistoryClient, type HistoryDetail, type HistoryWork, type ResourceKind, type WorkFiles } from '../history';
 import { Children, createContext, Fragment, isValidElement, memo, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ComponentProps, type KeyboardEvent, type ReactNode } from 'react';
 import Markdown from 'react-markdown';
@@ -16,7 +15,7 @@ import { buildEntityLinkIndex, entityLinks, pathLinks, threadLinkIndex, threadMe
 import type { ClassifiedLoopTask } from '../loopx/supervision';
 import { interleaveTimelineOverlays } from '../loopx/timeline-stream';
 import { EntityJump, entityLinkLabel, type EntityTarget } from './EntityMarkdown';
-import { renderTimelineOverlayEntries, TimelinePlanCard, type TimelinePlanCardSubmit } from './TimelineLoopCards';
+import { renderTimelineOverlayEntries } from './TimelineLoopCards';
 import { usePathLinks, type AskPaths } from '../path-presence';
 import { OPTIMISTIC_THREAD_PREFIX } from '../optimistic';
 import { findPathRefs, splitAtRefs, uniquePaths, type PathRef } from '../path-refs';
@@ -121,6 +120,7 @@ interface Props {
   onHandoff?: () => void;
   onQuote?: (text: string, turnId: string, threadId?: string) => void;
   onMessageContext?: (text: string, turnId: string, threadId?: string) => Promise<void>;
+  onAskGoalSteward?: (text: string) => void;
   onHandToAssistant?: (text: string, turnId: string, threadId?: string) => Promise<void>;
   /**
    * When the last turn failed because the agent's plan ran out: hand the thread to another agent.
@@ -166,20 +166,12 @@ interface Props {
   entities?: readonly EntityLinkItem[];
   /** Opens a task://, todo://, or goal:// entity in the in-place detail drawer/sheet. */
   onOpenEntity?: (target: EntityTarget) => void;
-  /** Loop dispatched tasks, pending plan cards, and supervision patrol events interleaved chronologically into the conversation. */
+  /** Existing local task receipts interleaved chronologically into the conversation. */
   loopOverlays?: {
     tasks: readonly ClassifiedLoopTask[];
-    patrolEvents: readonly StewardSupervisionEventRecord[];
     agents: readonly AgentInfo[];
-    threadId?: string;
-    modelsByAgent?: Record<string, ModelOption[]>;
-    dispatchPresets?: DispatchPresetSettings;
-    draftPlan?: { id: string; initialTitle: string; createdAt: string } | null;
     onOpenChildThread: (threadId: string) => void;
     onOpenApprovals?: () => void;
-    onNeedModels?: (agentId: string) => void;
-    onConfirmPlan?: (payload: TimelinePlanCardSubmit) => Promise<void> | void;
-    onCancelPlan?: (planId: string | null) => Promise<void> | void;
   } | null;
   /** The history this view was built from; an edit is sent against it. */
   revision?: number;
@@ -195,7 +187,7 @@ const NEAR_TOP_PX = 600;
 /** Nearest scrollable container for a thread: panel scrollers first, falling back to the main page scroller. */
 const THREAD_SCROLLER = '.chat-flow, .agent-panel-body, .thread-peek-body, .side-chat-body, .scroller';
 
-export function ThreadView({ onOpenFinds, observeOlder = true, beforeItems, olderLabel, olderError, revealTurnId, historyApi, historyThreadId, historyTitle, items: originalItems, roots, loadImage, loadFile, onOpenFile, onPreview, hasOlder, loadingOlder, onLoadOlder, onFork, onHandoff, onQuote, onMessageContext, onHandToAssistant, forkAnyTurn, onEdit, revision = 0, takeover, resume, autoRetry, memberThreadId, onOpenMemberThread, threads, onOpenThread, entities, onOpenEntity, loopOverlays }: Props) {
+export function ThreadView({ onOpenFinds, observeOlder = true, beforeItems, olderLabel, olderError, revealTurnId, historyApi, historyThreadId, historyTitle, items: originalItems, roots, loadImage, loadFile, onOpenFile, onPreview, hasOlder, loadingOlder, onLoadOlder, onFork, onHandoff, onQuote, onMessageContext, onHandToAssistant, onAskGoalSteward, forkAnyTurn, onEdit, revision = 0, takeover, resume, autoRetry, memberThreadId, onOpenMemberThread, threads, onOpenThread, entities, onOpenEntity, loopOverlays }: Props) {
   const machineId = useReferenceMachine(historyApi?.demo ? null : historyApi);
   const sourceTitle = historyTitle ?? threads?.find(thread => thread.id === historyThreadId)?.title ?? historyThreadId ?? '';
   const [selection, setSelection] = useState<{ text: string; turnId: string } | null>(null);
@@ -211,6 +203,7 @@ export function ThreadView({ onOpenFinds, observeOlder = true, beforeItems, olde
       rememberCopiedQuote(quote);
     } },
     ...(onQuote ? [{ key: 'quote', label: t('references.quote'), icon: IconQuote, run: () => onQuote(text, turnId, historyThreadId) }] : []),
+    ...(onAskGoalSteward ? [{ key: 'goal-steward', label: t('loopx.goalSteward.withMessage'), icon: IconSparkle, run: () => onAskGoalSteward(text) }] : []),
     ...(onHandToAssistant ? [{ key: 'assistant', label: t('messageActions.assistant'), icon: IconSparkle, run: () => onHandToAssistant(text, turnId, historyThreadId) }] : []),
     ...(onMessageContext ? [{ key: 'context', label: t('messageActions.context'), icon: IconPaperclip, run: () => onMessageContext(text, turnId, historyThreadId) }] : []),
     ...(onHandoff ? [{ key: 'handoff', label: t('actions.handoffContinue'), icon: IconHandover, run: () => onHandoff() }] : []),
@@ -281,7 +274,7 @@ export function ThreadView({ onOpenFinds, observeOlder = true, beforeItems, olde
   const hiddenCount = folded ? groups.length - shown.length : 0;
   const hiddenMessages = folded ? groups.slice(0, -RECENT_TURNS).reduce((n, g) => n + g.items.length, 0) : 0;
   const overlayPlan = useMemo(
-    () => (loopOverlays ? interleaveTimelineOverlays(shown, loopOverlays.tasks, loopOverlays.patrolEvents) : null),
+    () => (loopOverlays ? interleaveTimelineOverlays(shown, loopOverlays.tasks) : null),
     [loopOverlays, shown],
   );
 
@@ -442,7 +435,7 @@ export function ThreadView({ onOpenFinds, observeOlder = true, beforeItems, olde
               {item.at && Number.isFinite(Date.parse(item.at)) && (
                 <time className="message-time" dateTime={item.at} title={new Date(item.at).toLocaleString()}>{clockLabel(item.at)}</time>
               )}
-              {onEdit && (body || item.images.length > 0 || draft.references.length > 0 || draft.notes.length > 0) && !item.optimistic && !item.voice && !item.fromTerminal && !item.scheduled && !item.coordination && (
+              {onEdit && (body || item.images.length > 0 || draft.references.length > 0 || draft.notes.length > 0) && !item.optimistic && !item.steered && !item.voice && !item.fromTerminal && !item.scheduled && !item.coordination && (
                 <EditMessage
                   text={item.text}
                   imageIds={item.images.map((img) => img.id)}
@@ -551,28 +544,12 @@ export function ThreadView({ onOpenFinds, observeOlder = true, beforeItems, olde
       }
     });
 
-  const taskTitleById = useMemo(() => {
-    const map = new Map<string, string>();
-    for (const item of loopOverlays?.tasks ?? []) {
-      map.set(item.task.id, item.task.title);
-    }
-    return map;
-  }, [loopOverlays?.tasks]);
-
   const overlayRenderOpts = loopOverlays
     ? {
         agents: loopOverlays.agents,
-        threadId: loopOverlays.threadId ?? historyThreadId,
-        modelsByAgent: loopOverlays.modelsByAgent,
-        dispatchPresets: loopOverlays.dispatchPresets,
-        taskTitleById,
-        entityIndex,
         onOpenChildThread: loopOverlays.onOpenChildThread,
         onOpenEntity,
         onOpenApprovals: loopOverlays.onOpenApprovals,
-        onNeedModels: loopOverlays.onNeedModels,
-        onConfirmPlan: loopOverlays.onConfirmPlan,
-        onCancelPlan: loopOverlays.onCancelPlan,
       }
     : null;
 
@@ -610,21 +587,6 @@ export function ThreadView({ onOpenFinds, observeOlder = true, beforeItems, olde
             {overlayRenderOpts && overlayPlan && renderTimelineOverlayEntries(overlayPlan.afterGroup.get(gIdx), overlayRenderOpts)}
           </Fragment>
         ))}
-        {loopOverlays?.draftPlan && (
-          <TimelinePlanCard
-            key={loopOverlays.draftPlan.id}
-            mode="draft"
-            initialDraftTitle={loopOverlays.draftPlan.initialTitle}
-            threadId={loopOverlays.threadId ?? historyThreadId}
-            agents={loopOverlays.agents}
-            modelsByAgent={loopOverlays.modelsByAgent}
-            settings={loopOverlays.dispatchPresets}
-            createdAt={loopOverlays.draftPlan.createdAt}
-            onNeedModels={loopOverlays.onNeedModels}
-            onConfirm={(payload) => loopOverlays.onConfirmPlan?.(payload)}
-            onCancel={(pid) => loopOverlays.onCancelPlan?.(pid)}
-          />
-        )}
       </Pictures.Provider>
       </EntityJump.Provider>
       </ThreadJump.Provider>

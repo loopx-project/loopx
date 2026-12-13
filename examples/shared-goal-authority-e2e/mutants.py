@@ -168,13 +168,13 @@ CASES.extend([
 # The retained exact-release path still observes the durable promotion fence.
 CASES.append(Case("native_fence_remediation_truncated", (
     (COORDINATION + "legacy_writer_fence.ts", replacement(
-        'export const LEGACY_WRITER_FENCED_REMEDIATION =\n  "legacy coordination writer is fenced; use the promoted canonical authority ({authority_mode}) for goal {goal_id}; fence {fence_id}; the primary record was not changed";',
+        'export const LEGACY_WRITER_FENCED_REMEDIATION =\n  FENCE_STORAGE.fenced_remediation_template;',
         'export const LEGACY_WRITER_FENCED_REMEDIATION =\n  "legacy coordination writer is fenced";')),
 ), "tests/control_plane_ts/task_lease_lifecycle.test.ts",
    pattern="^exact legacy release honors an engaged promotion fence without writes$"))
 CASES.append(Case("python_fence_remediation_truncated", (
     (COORDINATION + "legacy_writer_fence.py", replacement(
-        'LEGACY_WRITER_FENCED_REMEDIATION = (\n    "legacy coordination writer is fenced; use the promoted canonical authority "\n    "({authority_mode}) for goal {goal_id}; fence {fence_id}; "\n    "the primary record was not changed"\n)',
+        'LEGACY_WRITER_FENCED_REMEDIATION: str = _FENCE_STORAGE["fenced_remediation_template"]',
         'LEGACY_WRITER_FENCED_REMEDIATION = "legacy coordination writer is fenced"')),
 ), "tests/control_plane/test_legacy_coordination_writer_fence.py::test_present_fence_delegates_to_typescript_and_blocks"))
 CASES.append(Case("fence_envelope_schema_leak", (

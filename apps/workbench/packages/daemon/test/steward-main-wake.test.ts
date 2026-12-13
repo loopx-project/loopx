@@ -1001,6 +1001,7 @@ test('supervision coordination: suppresses intermediate rework/transient-retry n
   try {
     const main = await hAccepted.bindMainThread('goal_sup_accept', 'Supervised Accept Goal');
     const route = { channel: 'main_conversation', goalId: 'goal_sup_accept', parentThreadId: main.id, originId: main.id };
+    hAccepted.ledger.supervision.setLoopAutoSupervision({ ...route, enabled: true });
 
     hAccepted.workerAdapter.enqueue(
       // Turn 1: transient 429 error -> supervision will auto-retry (MUST NOT wake)
@@ -1091,6 +1092,7 @@ test('supervision coordination: suppresses intermediate rework/transient-retry n
   try {
     const main = await hDefault.bindMainThread('goal_sup_default', 'Default Supervision Goal');
     const route = { channel: 'main_conversation', goalId: 'goal_sup_default', parentThreadId: main.id, originId: main.id };
+    hDefault.ledger.supervision.setLoopAutoSupervision({ ...route, enabled: true });
 
     // B1. Good closeout -> rule review yields pending_verification -> wakes main once
     hDefault.workerAdapter.enqueue(async (_input, hooks) => {
@@ -1115,7 +1117,10 @@ test('supervision coordination: suppresses intermediate rework/transient-retry n
     await sleep(50);
     assert.equal(hDefault.turnStartsFor(main.id).length, 0, 'must wait for supervision review before waking');
 
-    await hDefault.ledger.supervision.tick(hDefault.now());
+    assert.equal(hDefault.ledger.supervision.hasPendingRecovery(hDefault.ledger.dispatch.getTask(pvTask.task.id)!), true);
+    const pvTick = await hDefault.ledger.supervision.tick(hDefault.now());
+    assert.equal(pvTick.reviewsRun, 1);
+    assert.equal(hDefault.ledger.supervision.getTaskReviewState(pvTask.task.id)?.reviewStatus, 'pending_verification');
     await waitFor(() => hDefault.turnStartsFor(main.id).length === 1);
     await waitFor(() => hDefault.store.getThread(main.id)?.status === 'idle');
     assert.match(String(hDefault.turnStartsFor(main.id)[0]!.data.text ?? ''), /- status: idle/);
@@ -1651,12 +1656,46 @@ test('unavailable, archived, deleted, or unbound parentThreadId skips safely wit
   }
 });
 
+test('switching recovery off cancels the retry and returns the original failure just once', async () => {
+  const h = await createWakeHarness({ wakeEnabled: true, wakeDebounceMs: 0 });
+  try {
+    const main = await h.bindMainThread('goal_disable', 'Disable pending recovery');
+    const route = { channel: 'main_conversation', goalId: 'goal_disable', parentThreadId: main.id, originId: main.id };
+    const sup = h.ledger.supervision;
+    sup.setLoopAutoSupervision({ ...route, enabled: true });
+    h.workerAdapter.enqueue(async () => { throw new Error('HTTP 503 Service Unavailable'); });
+    const child = await h.ledger.dispatch.sessionHandoff({
+      mode: 'spawn', agent: 'codex', cwd: h.ws, title: 'Read', objective: 'Read', readonly: true, returnRoute: route,
+    });
+    await waitFor(() => h.ledger.dispatch.getTask(child.task.id)?.status === 'failed');
+    assert.equal((await sup.tick(h.now())).retriesScheduled, 1);
+    assert.equal(h.turnStartsFor(main.id).length, 0);
+    h.manager.saveGeneralSettings({ startupPage: 'new-thread', supervisionEnabled: false });
+    sup.syncTimer();
+    assert.equal(sup.listScheduledRetries().length, 0);
+    await waitFor(() => h.turnStartsFor(main.id).length === 1);
+    assert.match(String(h.turnStartsFor(main.id)[0]!.data.text), /- status: failed/);
+    h.manager.saveGeneralSettings({ startupPage: 'new-thread', supervisionEnabled: true });
+    sup.syncTimer();
+    for (let i = 0; i < 2; ++i) {
+      h.advanceMs(31 * 60_000);
+      await sup.tick(h.now());
+    }
+    assert.equal(h.store.listTurns(child.threadId!).length, 1);
+    assert.equal(sup.listScheduledRetries().length, 0);
+    assert.equal(h.turnStartsFor(main.id).length, 1);
+  } finally {
+    await h.close();
+  }
+});
+
 test('revoking grant on deferred idle task, exhausted transient retries, and no_progress loop each wake Main Conversation once', async () => {
   const h = await createWakeHarness({ wakeEnabled: true, wakeDebounceMs: 0 });
   try {
     const main = await h.bindMainThread('goal_sup_edges', 'Supervision Edges Goal');
     const route = { channel: 'main_conversation', goalId: 'goal_sup_edges', parentThreadId: main.id, originId: main.id };
 
+    h.ledger.supervision.setLoopAutoSupervision({ ...route, enabled: true });
     // 1. Revoking supervision grant while writable task is already idle & unreviewed wakes Main Conversation
     h.workerAdapter.enqueue(async (_input, hooks) => {
       hooks.emit({ type: 'message.delta', data: { text: 'Deferred idle task output.' } });
@@ -2075,6 +2114,7 @@ test('restart and staleness guards suppress historical/reconciled/interrupted ta
       assert.equal(h2.turnStartsFor(mainId).length, 0, 'pre-boot, reconciled, and interrupted historical tasks must never wake Main Conversation');
       assert.equal(h2.ledger.dispatch.getTask('task_old_idle')?.status, 'completed', 'ledger record remains intact');
 
+      h2.ledger.supervision.setLoopAutoSupervision({ goalId: 'goal_guards', parentThreadId: mainId, enabled: true });
       // Stale-age guard on a long-running daemon: a post-boot task whose turn finished past maxWakeStaleAgeMs must not wake
       h2.workerAdapter.enqueue(async (_input, hooks) => {
         hooks.emit({ type: 'message.delta', data: { text: 'Deferred stale work.' } });

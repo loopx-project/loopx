@@ -102,7 +102,8 @@ export function qualifyExecution(value: unknown, integers: JsonObject = {}, requ
   requireThat((TURN_RESULT_KINDS as readonly string[]).includes(kind),
     `validated turn receipt has unsupported result_kind ${repr(receipt.result_kind)}`);
   requireThat(execution.result_kind === kind, "execution result_kind does not match its receipt");
-  const material = ["validated_completion", "validated_progress"].includes(kind);
+  const material = ["validated_completion", "validated_progress"].includes(kind)
+    || (kind === "replan_required" && (receipt.status === "committed" || execution.status === "committed"));
   requireThat(!material || receipt.status === "committed" && execution.status === "committed",
     `material result ${kind} requires a fully committed Turn execution and receipt`);
   const identity = object(receipt.lineage);
@@ -366,6 +367,65 @@ export function decideManagedStep(params: JsonObject): JsonObject {
   return result;
 }
 
+/** An automatic wake is a new Quota evaluation, never a replay of a stopped
+ * attempt. Only a pending replan may be reconsidered. A spent or waiting
+ * choice can only narrow the next selection to its independent siblings. */
+function scheduledFollowup(params: JsonObject): JsonObject {
+  const decision = object(params.decision);
+  const fresh = completePlanningFacts({payload: decision, source_number_tokens: params.decision_source_number_tokens});
+  const actor = object(params.actor);
+  const hint = object(decision.scheduler_hint);
+  const context = object(hint.execution_context);
+  const cadence = object(decision.automation_cadence_readback);
+  if (!fresh.agent_id || fresh.agent_id !== actor.agent_id || !fresh.goal_id || fresh.goal_id !== actor.goal_id
+      || decision.should_run !== true || decision.requires_user_action === true || decision.action_required === true
+      || object(decision.user).action_required === true
+      || hint.action !== "run_now" || context.valid !== true || context.scheduler_owner !== "outer_controller"
+      || object(cadence.eligibility).eligible_now === false) return {};
+  // A single integrity check covers this snapshot. Every receipt still has
+  // to prove its own selection or its position in the same replan obligation.
+  if (!Array.isArray(params.checks)) return {};
+  return {followups: params.checks.map((candidate, index) =>
+    scheduledReceipt(object(candidate), decision, fresh, actor, params.obligation,
+      typeof params.wait_count === "number" ? params.wait_count + index : null))};
+}
+
+function scheduledReceipt(params: JsonObject, decision: JsonObject, fresh: JsonObject, actor: JsonObject,
+  requestedObligation: unknown, waitCount: number | null): JsonObject {
+  const result = object(params.execution), receipt = object(result.receipt), origin = object(receipt.lineage);
+  const effects = object(result.effects);
+  if (result.schema_version !== "loopx_turn_execution_v0" || result.ok !== true || result.dry_run !== false
+      || result.replayed !== false || result.execution_mode !== "isolated-headless"
+      || receipt.schema_version !== "loopx_turn_receipt_validation_v0" || receipt.ok !== true
+      || !text(receipt.turn_key) || result.result_kind !== receipt.result_kind || result.status !== receipt.status
+      || origin.agent_id !== actor.agent_id || origin.goal_id !== actor.goal_id || effects.host_invoked !== true) return {};
+  const stopped = result.status === "stopped" && result.quota_slot_spend_count === 0
+    && effects.state_written === false && effects.quota_spent === false && effects.scheduler_acknowledged === false
+    && object(receipt.commit_eligibility).writeback === false && object(receipt.commit_eligibility).quota_spend === false;
+  if (fresh.route === "replan_required") {
+    const obligation = object(decision.replan_action_packet).obligation_id;
+    if (!stopped || result.result_kind !== "wait"
+        || !obligation || origin.todo_id !== ""
+        || origin.replan_obligation_id !== obligation || requestedObligation !== obligation) return {};
+    // Repeat quiet stops back off on the scheduler's one-minute poll scale.
+    // The owner's cadence is an additional lower bound, including after restart.
+    const n = waitCount;
+    if (typeof n !== "number" || !Number.isSafeInteger(n) || n < 1) return {};
+    return {recheck_after_seconds: 60 * Math.min(60, 2 ** Math.min(n - 1, 6))};
+  }
+  if (decision.effective_action !== EffectiveAction.NORMAL_RUN || requestedObligation != null
+      || !origin.todo_id || object(result.agent_selection).todo_id !== origin.todo_id) return {};
+  // A request for input on one selected task stays visible and cannot be
+  // retried here. Only fresh, independently eligible siblings may proceed.
+  const heldChoice = stopped && (result.result_kind === "wait"
+    || (result.result_kind === "user_action_required"
+      && object(result.agent_selection).host_invoked === true
+      && object(receipt.commit_eligibility).scheduler_ack === false));
+  if (heldChoice || (params.exhausted === true && result.result_kind === "validated_progress"
+      && qualifyExecution(result).status === "committed")) return {exclude_todo_id: origin.todo_id};
+  return {};
+}
+
 /** One request carries all facts for the chosen public boundary. Preserve Python
  * input-error classes/messages; transport/internal failures remain runtime errors. */
 export function controllerRequest(params: JsonObject): JsonObject {
@@ -375,6 +435,7 @@ export function controllerRequest(params: JsonObject): JsonObject {
       case "route": return {ok: true, value: {route: typedTurnRoute(object(params.decision),
         jsonObject(params.historical_route_text) ?? undefined)}};
       case "disposition": return {ok: true, value: decideLoopDisposition(params)};
+      case "scheduled_followup": return {ok: true, value: scheduledFollowup(params)};
       case "managed": return {ok: true, value: decideManagedStep(params)};
       default: throw new EffectRuntimeRequestError("unsupported Turn controller operation");
     }

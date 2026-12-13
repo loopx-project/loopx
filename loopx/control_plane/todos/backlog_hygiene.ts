@@ -113,6 +113,7 @@ export interface TodoBacklogHygieneReport {
   };
   readonly totals: TodoBacklogHygieneTotals;
   readonly counts_by_finding: Readonly<Record<TodoBacklogHygieneFindingCode, number>>;
+  readonly current_agent_overdue_ready_deferred_todo_ids: readonly string[];
   readonly owner_breakdown: readonly TodoBacklogOwnerSummary[];
   readonly findings: readonly TodoBacklogHygieneFinding[];
   readonly truncated_finding_count: number;
@@ -663,6 +664,14 @@ export function triageTodoBacklogHygiene(
     return left.todo_id.localeCompare(right.todo_id);
   });
 
+  const currentAgentOverdueReadyDeferredTodoIds = [
+    ...new Set(
+      allFindings
+        .filter((finding) => finding.finding_code === "current_agent_overdue_ready_deferred")
+        .map((finding) => finding.todo_id),
+    ),
+  ].sort((left, right) => compareNullableStrings(left, right));
+
   const boundedFindings = allFindings.slice(0, maxFindings);
   const truncatedFindingCount = Math.max(0, allFindings.length - boundedFindings.length);
   const highSeverityCount = allFindings.filter((f) => f.severity === "high").length;
@@ -700,6 +709,7 @@ export function triageTodoBacklogHygiene(
       requires_replan_triage: highSeverityCount > 0,
     },
     counts_by_finding: countsByFinding,
+    current_agent_overdue_ready_deferred_todo_ids: currentAgentOverdueReadyDeferredTodoIds,
     owner_breakdown: ownerBreakdown,
     findings: boundedFindings,
     truncated_finding_count: truncatedFindingCount,
@@ -976,6 +986,13 @@ export function isCleanTodoBacklogHygieneProjection(value: unknown): boolean {
     && hint.requires_replan_triage === false && hint.triage_recommended === false
     && hint.suppressed_by_digest === false
     && Array.isArray(value.findings) && value.findings.length === 0
+    && (
+      value.current_agent_overdue_ready_deferred_todo_ids === undefined
+      || (
+        Array.isArray(value.current_agent_overdue_ready_deferred_todo_ids)
+        && value.current_agent_overdue_ready_deferred_todo_ids.length === 0
+      )
+    )
     && value.truncated_finding_count === 0;
 }
 
@@ -1021,6 +1038,19 @@ export function validateTodoBacklogHygieneReport(value: unknown): JsonObject {
   if (!Array.isArray(value.findings)) {
     throw new EffectRuntimeRequestError(
       "todo_backlog_hygiene.findings must be an array",
+    );
+  }
+  if (
+    value.current_agent_overdue_ready_deferred_todo_ids !== undefined &&
+    (
+      !Array.isArray(value.current_agent_overdue_ready_deferred_todo_ids) ||
+      value.current_agent_overdue_ready_deferred_todo_ids.some(
+        (item) => typeof item !== "string" || !item.trim(),
+      )
+    )
+  ) {
+    throw new EffectRuntimeRequestError(
+      "todo_backlog_hygiene.current_agent_overdue_ready_deferred_todo_ids must be a string array",
     );
   }
   if (value.replan_triage_hint !== undefined) {

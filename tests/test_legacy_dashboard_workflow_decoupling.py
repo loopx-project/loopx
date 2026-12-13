@@ -4,9 +4,12 @@ from __future__ import annotations
 
 import json
 import os
+import re
+import shutil
 import subprocess
 from pathlib import Path
 
+import pytest
 import yaml
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -106,6 +109,49 @@ def test_windows_python_exe_rebuild_step_uses_resolved_dashboard_and_npm_entry()
         if step.get("name") == "Verify the Windows-built Chat bundle"
     )
     assert "python scripts/chat_bundle.py verify --source" in verify.get("run", "")
+
+
+def test_site_analytics_smoke_resolves_playwright_from_existing_dashboard():
+    """The #10852 dashboard move must not orphan the analytics smoke's playwright require."""
+    script = REPO_ROOT / "apps/presentation/site/scripts/analytics-smoke.mjs"
+    source = script.read_text(encoding="utf-8")
+    assert '"../dashboard/package.json"' not in source, (
+        "analytics smoke must not anchor playwright at the retired dashboard path"
+    )
+    specifier_match = re.search(
+        r'import\s*\{\s*legacyDashboardPath\s*\}\s*from\s*"([^"]+)"', source
+    )
+    assert specifier_match, (
+        "analytics smoke must resolve playwright through the canonical dashboard locator"
+    )
+    specifier = specifier_match.group(1)
+
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("Node is required to execute the analytics smoke's resolution")
+    probe = (
+        "import { existsSync } from 'node:fs';\n"
+        "import { createRequire } from 'node:module';\n"
+        "import { pathToFileURL } from 'node:url';\n"
+        f"const scriptUrl = pathToFileURL({json.dumps(str(script))});\n"
+        "const { legacyDashboardPath } = await import(\n"
+        f"  new URL({json.dumps(specifier)}, scriptUrl).href\n"
+        ");\n"
+        f"const anchor = legacyDashboardPath({json.dumps(str(REPO_ROOT))}, 'package.json');\n"
+        "if (!existsSync(anchor)) throw new Error(`missing playwright anchor: ${anchor}`);\n"
+        "const manifest = createRequire(anchor)('./package.json');\n"
+        "const declared = manifest.devDependencies?.playwright ?? manifest.dependencies?.playwright;\n"
+        "if (!declared) throw new Error(`anchored dashboard does not declare playwright: ${anchor}`);\n"
+        "console.log(anchor);\n"
+    )
+    completed = subprocess.run(
+        [node, "--input-type=module", "--eval", probe],
+        cwd=REPO_ROOT, capture_output=True, text=True, timeout=60, check=False,
+    )
+    assert completed.returncode == 0, completed.stderr
+    anchor = Path(completed.stdout.strip())
+    assert anchor.is_file(), anchor
+    assert anchor != REPO_ROOT / "apps/presentation/dashboard/package.json"
 
 
 def test_dashboard_coverage_workflow_passes_resolved_dir_to_portable_npm_entry():

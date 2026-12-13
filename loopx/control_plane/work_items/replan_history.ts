@@ -150,10 +150,10 @@ function decode(value: unknown): Request {
     retryObservedAt: optionalNonEmptyString(raw.retry_observed_at, "retry_observed_at"),
     agent: optionalNonEmptyString(raw.agent_id, "agent_id"),
     monitorAgent: optionalNonEmptyString(raw.monitor_agent_id, "monitor_agent_id"),
-    // Older callers may omit canonical no-change writebacks. They are neutral
-    // for lane selection, work counting and feedback selection alike.
+    // Older callers may omit canonical no-change/administrative writebacks. They
+    // are neutral for lane selection, work counting and feedback selection alike.
     neutral: new Set([...requireStringArray(raw.neutral_classifications, "neutral_classifications"),
-      "replan_noop", "repair_noop"]),
+      "replan_noop", "repair_noop", "side_effect_free_turn_archived"]),
     stall: integer(raw.stall_threshold, "stall_threshold", 2),
     periodic: integer(raw.periodic_threshold, "periodic_threshold", 1),
     monitor: integer(raw.monitor_threshold, "monitor_threshold", 1),

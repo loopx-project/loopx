@@ -310,6 +310,16 @@ function text(value: unknown): string | null {
   return typeof value === 'string' && value.trim() ? value : null;
 }
 
+function registration(coordination: RawGoal['coordination']): Pick<LoopxGoal, 'registeredAgents'> {
+  if (!coordination || typeof coordination !== 'object' || Array.isArray(coordination)) return {};
+  // Bootstrap omits the roster until the first registration. A missing
+  // coordination record or an invalid roster cannot establish that fact.
+  if (!Object.hasOwn(coordination, 'registered_agents')) return { registeredAgents: [] };
+  const roster = coordination.registered_agents;
+  return Array.isArray(roster) && roster.every((id): id is string => typeof id === 'string' && !!id.trim())
+    ? { registeredAgents: roster } : {};
+}
+
 /** Parse the narrow slice; anything unexpected says so instead of guessing. */
 export function parseLoopxStatus(payload: unknown): LoopxStatus {
   if (typeof payload !== 'object' || payload === null) throw new Error('status is not an object');
@@ -328,8 +338,7 @@ export function parseLoopxStatus(payload: unknown): LoopxStatus {
     activationState: String(goal.activation_state ?? 'unknown'),
     lifecyclePhase: text(goal.lifecycle_phase),
     updatedAt: text(goal.updated_at),
-    ...(Array.isArray(goal.coordination?.registered_agents) && goal.coordination.registered_agents.every((id): id is string => typeof id === 'string' && !!id)
-      ? { registeredAgents: goal.coordination.registered_agents } : {}),
+    ...registration(goal.coordination),
     agents: Array.isArray(goal.zcode_goal_eligible_agent_ids)
       ? goal.zcode_goal_eligible_agent_ids.filter((id): id is string => typeof id === 'string' && id.trim() !== '')
       : [],
@@ -369,7 +378,7 @@ export function parseLoopxStatus(payload: unknown): LoopxStatus {
 export async function fetchLoopxStatus(options: { url?: string; token?: string; hostId?: string | null; signal?: AbortSignal } = {}): Promise<LoopxStatus> {
   const headers: Record<string, string> = {};
   if (options.token) headers.Authorization = `Bearer ${options.token}`;
-  const response = await fetch(options.url ?? loopxApiPath('/api/loopx/status.json', options.hostId), { headers, signal: options.signal });
+  const response = await fetch(options.url ?? loopxApiPath('/api/loopx/status.json', options.hostId), { headers, signal: options.signal, priority: 'low' });
   if (response.status === 404) throw new LoopxStatusError('not-connected', 'the LoopX core is not proxied');
   if (response.status === 401) throw new LoopxStatusError('unavailable', 'the LoopX core rejected the token');
   if (response.status === 502) {

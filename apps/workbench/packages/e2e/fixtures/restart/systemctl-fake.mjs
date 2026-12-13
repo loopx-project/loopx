@@ -22,7 +22,12 @@ if (args.includes('show')) {
   const key = args[args.indexOf('-p') + 1];
   if (key === 'WorkingDirectory') console.log(resolve(readFileSync(join(state, 'service-dir'), 'utf8').trim()));
   if (key === 'Environment') console.log(`LOOPX_WORKBENCH_ENV_FILE=${join(state, 'env')}`);
-  if (key === 'MainPID') console.log('0');
+  if (key === 'MainPID') console.log(existsSync(join(state, 'pid')) ? '4242' : '0');
+  exit();
+}
+
+if (args.includes('start')) {
+  appendFileSync(join(state, 'systemctl.log'), `start ${args.join(' ')}\n`);
   exit();
 }
 

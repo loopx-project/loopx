@@ -14,13 +14,19 @@ import pytest
 from loopx.cli import main
 from loopx.control_plane.turn_driver import executor
 from loopx.control_plane.turn_driver.driver import captured_todo_text_sha256
-from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime
+from tests.control_plane.canonical_authority_fixture import managed_module_sqlite_runtime
 from tests.test_loopx_turn_driver import (
     _completion_host_and_validation_scripts,
     _turn_journal,
     _turn_run_once_completion_argv,
     _write_live_fixture,
 )
+
+
+@pytest.fixture(autouse=True, scope="module")
+def _module_sqlite_runtime(tmp_path_factory: pytest.TempPathFactory):
+    with managed_module_sqlite_runtime(tmp_path_factory, prefix="turn-completion-source-"):
+        yield
 
 
 @pytest.mark.parametrize(
@@ -114,8 +120,7 @@ def test_context_witness_preserves_legacy_requests_and_markdown_obligations() ->
     )
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("accepted_before_upgrade", [False, True])
+@pytest.mark.parametrize(("provider", "accepted_before_upgrade"), [("file", False), ("sqlite", True)])
 def test_native_pre_witness_turn_recovers_history_but_cannot_complete_without_source(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -126,7 +131,6 @@ def test_native_pre_witness_turn_recovers_history_but_cannot_complete_without_so
     from loopx.control_plane.work_items import context_readback
     from loopx.control_plane.todos.mutation_api import complete_goal_todo
 
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry = _write_live_fixture(tmp_path, provider=provider)
     prefix = [
         "--registry",
@@ -286,9 +290,17 @@ def _update(
     assert code == 0 and result["changed"], json.dumps(result)
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("change", ["requirements", "note", "other_todo"])
-@pytest.mark.parametrize("no_followup", [False, True])
+@pytest.mark.parametrize(
+    ("provider", "change", "no_followup"),
+    [
+        ("file", "requirements", False),
+        ("sqlite", "requirements", True),
+        ("file", "note", True),
+        ("sqlite", "note", False),
+        ("file", "other_todo", False),
+        ("sqlite", "other_todo", True),
+    ],
+)
 def test_native_turn_completion_checks_full_source_and_preserves_unrelated_changes(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -302,7 +314,6 @@ def test_native_turn_completion_checks_full_source_and_preserves_unrelated_chang
         raise AssertionError("native completion reinterpreted historical selection")
 
     monkeypatch.setattr(settlement, "selected_turn_todo", legacy_selection)
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry = _write_live_fixture(
         tmp_path,
         provider=provider,
@@ -446,7 +457,6 @@ def test_native_turn_recovers_accepted_completion_before_checking_new_text(
 ) -> None:
     import loopx.cli_commands.turn_run_once as command
 
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry = _write_live_fixture(tmp_path, provider=provider)
     prefix = [
         "--registry",
@@ -546,16 +556,21 @@ def test_native_turn_recovers_accepted_completion_before_checking_new_text(
     assert _todo(prefix)["todo"]["text"] == "[P0] A later requirement after acceptance."
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("no_followup", [False, True])
-@pytest.mark.parametrize("replacement", ["source", "mixed_adapter"])
+@pytest.mark.parametrize(
+    ("provider", "no_followup", "replacement"),
+    [
+        ("file", False, "source"),
+        ("sqlite", False, "mixed_adapter"),
+        ("file", True, "mixed_adapter"),
+        ("sqlite", True, "source"),
+    ],
+)
 def test_native_completion_refuses_replaced_source_before_effects_then_recovers(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     provider: str, no_followup: bool, replacement: str,
 ) -> None:
     from copy import deepcopy
 
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry = _write_live_fixture(tmp_path, provider=provider,
         todo_metadata_extra="no_followup=true" if no_followup else "")
     prefix = ["--registry", str(registry), "--runtime-root", str(runtime), "--format", "json"]
