@@ -28,7 +28,7 @@ import {
 } from '../loopx/manager';
 import type { HostTurnObservation, HostTurnThread } from '../loopx/status';
 
-import { OriginalConversationComposer } from './OriginalConversationComposer';
+import { ConversationImages, OriginalConversationComposer, type SteeringUpdate } from './OriginalConversationComposer';
 import { Popover } from './Popover';
 import { IconChevron, IconCheck } from './icons';
 import { OarSessionStatus } from './OarSessionStatus';
@@ -92,13 +92,13 @@ export function newestTurnsFirst(messages: ManagerMessage[]): ManagerMessage[] {
 type View =
   | { kind: 'loading' | 'error' }
   | { kind: 'list'; rows: OriginalConversation[] }
-  | { kind: 'history'; messages: ManagerMessage[] };
+  | { kind: 'history'; messages: ManagerMessage[]; imagesEnabled: boolean };
 
 type LiveTurnView = {
   turnId: string;
   answer: string;
   steps: string[];
-  steered: string[];
+  steered: SteeringUpdate[];
   error: string | null;
 };
 
@@ -318,7 +318,7 @@ function AgentConversations({ handoffs, initial, goalId, agentId, token, binding
           loadedHistory = true;
           if (result) {
             lastRevision = result.transcriptRevision;
-            setView({ kind: 'history', messages: result.messages });
+            setView({ kind: 'history', messages: result.messages, imagesEnabled: result.imagesEnabled });
             if (result.activeTurn) {
               activeTurnRef.current = result.activeTurn;
               setActiveTurn(result.activeTurn);
@@ -402,7 +402,6 @@ function AgentConversations({ handoffs, initial, goalId, agentId, token, binding
     const streamController = new AbortController();
     pausePollingRef.current?.();
     let fold = initialManagerTurn(activeTurn);
-    const steered: string[] = [];
     setLiveTurn({ turnId: activeTurn.turnId, answer: '', steps: [], steered: [], error: null });
 
     void (async () => {
@@ -411,20 +410,18 @@ function AgentConversations({ handoffs, initial, goalId, agentId, token, binding
           signal: streamController.signal,
           onEvent: event => {
             if (streamController.signal.aborted) return;
-            if (event.kind === 'turn.steered') {
-              const payload = event.payload ?? {};
-              const steeredText = typeof payload.message === 'string' && payload.message.trim()
-                ? payload.message.trim()
-                : t('loopx.original.steerSent');
-              steered.push(steeredText);
-            }
+            const payload = event.kind === 'turn.steered' ? event.payload : null;
+            const id = typeof payload?.client_ingress_id === 'string' ? payload.client_ingress_id : '';
+            const messageId = typeof payload?.message_id === 'string' ? payload.message_id : undefined;
+            const message = typeof payload?.message === 'string' && payload.message.trim()
+              ? payload.message.trim() : t('loopx.original.steerSent');
             fold = applyManagerEvent(fold, event);
-            setLiveTurn({
-              turnId: activeTurn.turnId,
-              answer: fold.answer,
-              steps: fold.steps,
-              steered: [...steered],
-              error: fold.error,
+            const { answer, steps, error } = fold;
+            setLiveTurn(prev => {
+              if (prev?.turnId !== activeTurn.turnId) return prev;
+              const steered = payload && (!id || !prev.steered.some(update => update.id === id))
+                ? [...prev.steered, { id, message, messageId }] : prev.steered;
+              return { ...prev, answer, steps, error, steered };
             });
           },
         });
@@ -670,8 +667,11 @@ function AgentConversations({ handoffs, initial, goalId, agentId, token, binding
         <strong>{agentId}</strong>
         <span className="original-live-phase">{liveTurn.steps.at(-1) || t('loopx.original.liveStreaming')}</span>
       </header>
-      {liveTurn.steered.map((item, idx) => (
-        <p key={idx} className="original-live-steered">{item}</p>
+      {liveTurn.steered.filter(item => !item.messageId || view.kind !== 'history'
+        || !view.messages.some(message => message.id === item.messageId)).map((item, idx) => (
+        <div key={item.id || idx} className="original-live-steered">
+          <ConversationImages images={item.images} />{item.message}
+        </div>
       ))}
       {liveTurn.answer && <TurnResultMessage text={liveTurn.answer}><EntityMarkdown className="markdown original-answer" text={liveTurn.answer} /></TurnResultMessage>}
       {liveTurn.error && <p role="alert" className="goal-failure">{liveTurn.error}</p>}
@@ -792,6 +792,7 @@ function AgentConversations({ handoffs, initial, goalId, agentId, token, binding
     {view.kind === 'history' && (view.messages.length ? <ol className="original-messages">{(directReader && !initial ? newestTurnsFirst(view.messages) : view.messages).map(message =>
       <li key={message.id} className={message.role === 'user' ? 'row user' : 'row assistant'}>
         {message.role === 'user' ? <div className="bubble">
+          <ConversationImages images={message.images} />
           {message.origin === 'native_loopx' && <span className="term-chip">LoopX</span>}
           {handoff?.turnId && message.turnId === handoff.turnId
             ? <details className="handoff-details"><summary>{t('loopx.attached.details')}{!initial && <> · {handoff.model} · {handoff.effort}</>}</summary>
@@ -814,10 +815,19 @@ function AgentConversations({ handoffs, initial, goalId, agentId, token, binding
         token={token}
         target={selected}
         activeTurn={activeTurn}
-        onHistory={messages => { setRefreshError(false); setView({ kind: 'history', messages }); }}
-        onTurnStarted={turn => { setRefreshError(false); setControlError(null); attachTurn(turn); }}
-        onSteered={msg => {
-          setLiveTurn(prev => prev ? { ...prev, steered: [...prev.steered, msg] } : prev);
+        imagesEnabled={view.imagesEnabled}
+        onHistory={messages => { setRefreshError(false); setView({ ...view, messages }); }}
+        onTurnStarted={(turn, input) => {
+          setRefreshError(false);
+          setControlError(null);
+          setView(prev => prev.kind !== 'history' || prev.messages.some(item => item.turnId === turn.turnId)
+            ? prev : { ...prev, messages: [...prev.messages, input] });
+          attachTurn(turn);
+        }}
+        onSteered={(turnId, update) => {
+          setLiveTurn(prev => prev?.turnId === turnId ? {
+            ...prev, steered: [...prev.steered.filter(item => item.id !== update.id), update],
+          } : prev);
         }}
       />
       <OriginalConversationTask target={selected} token={token} />

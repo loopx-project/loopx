@@ -1020,7 +1020,8 @@ test('OriginalConversations streams active turns live via SSE, steers running tu
         }, { status: 202 });
       }
       if (url.endsWith('/turns/turn-live-99/steer')) {
-        return Response.json({ ok: true, turn_id: 'turn-live-99', status: 'delivered', created: true });
+        return Response.json({ ok: true, session_id: 'second', client_ingress_id: body.client_ingress_id,
+          turn_id: 'turn-live-99', status: 'delivered', created: true });
       }
     }
     if (url.includes('/turns/turn-live-99/events')) {
