@@ -147,10 +147,12 @@ study without inventing a parallel scoring stack:
 
 ## 5. Experimental design: arms and trigger modes
 
-Every paired cell fixes the §5.1 comparison identity—`(benchmark_id,
-benchmark_revision, task_id, environment_digest, verifier_revision, model_id,
-reasoning_effort, seed, budget)`—varying only the session-retrieval arm and
-trigger policy.
+Match every field of the [parent program’s minimum comparison identity
+(§5.1)](long-horizon-harness-benchmark-research-program-v0.md#51-unit-of-comparison)
+and additionally fix `reasoning_effort`. Only the preregistered retrieval arm
+and trigger policy may vary. At manifest freeze, vary each fixed field in
+isolation and verify that every mismatch rejects the pair. Record missing
+or unknown values explicitly and reject the pair even when both are unknown.
 
 ### 5.1 Matched treatment arms
 

@@ -67,7 +67,7 @@ LoopX `main` 已具备运行本研究的核心测量与执行原语，无需另�
 
 ## 5. 实验设计：对照臂与触发方式
 
-每个配对单元严格固定 §5.1 比较身份——`(benchmark_id, benchmark_revision, task_id, environment_digest, verifier_revision, model_id, reasoning_effort, seed, budget)`——仅改变检索实验臂与触发策略。
+每个配对单元须逐字段匹配[长程研究计划 §5.1 的完整最小比较身份](long-horizon-harness-benchmark-research-program-v0.zh-CN.md#51-比较单位)，并额外固定 `reasoning_effort`。仅允许预先登记的检索实验臂和触发策略变化。冻结清单时逐一替换每个固定字段，确认任一差异都阻止配对。缺失或未知值须显式记录，即使双方都未知也不得配对。
 
 ### 5.1 配对实验臂（Arms）
 
