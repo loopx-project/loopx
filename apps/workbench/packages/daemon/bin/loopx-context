@@ -57,7 +57,7 @@ loopx-context ask --text-file FILE|- [--timeout SECONDS]
 loopx-context main-dispatch [--agent ID] [--model ID] [--effort LEVEL] [--title TITLE] (--message-file FILE|- | --message TEXT) [--permission MODE] [--cwd DIR] [--request-id KEY] [--readonly] [--request-approval] [--impact TEXT]
 loopx-context main-tasks
 loopx-context main-surface
-loopx-context session locate|timeline|search|read-slice [TARGET] [--scope workers|handover] [--request-id ID] [--todo-id ID] [--session-ref REF] [--query TEXT] [--file PATH] [--tool NAME] [--exit-code N] [--event-kind KIND] [--event-ref REF] [--limit N] [--offset N] [--max-chars N] [--execute]
+loopx-context session locate|timeline|search|read-slice [TARGET] [--scope workers|handover] [--request-id ID] [--todo-id ID] [--session-ref REF] [--binding-ref REF] [--session-generation ID] [--query TEXT] [--file PATH] [--tool NAME] [--exit-code N] [--event-kind KIND] [--event-ref REF] [--limit N] [--offset N] [--max-chars N] [--execute]
   Scoped to the current LoopX Goal main conversation's dispatched workers (LOOPX_WORKBENCH_MAIN_SOCKET / LOOPX_WORKBENCH_MAIN_TOKEN) or a thread's read-only handover/reference chain (LOOPX_WORKBENCH_TOOLS_SOCKET or LOOPX_WORKBENCH_HANDOVER_SOCKET); no chat collaboration required. Default is preview; pass --execute to run read-only retrieval.
   Read receipts report partial coverage when the Workbench thread has no verified work-attempt binding.
 FILE may be - for stdin. Reuse the request ID only when retrying the same request.
@@ -248,6 +248,11 @@ try {
       '--request-id': 'requestId',
       '--todo-id': 'todoId',
       '--session-ref': 'sessionRef',
+      '--binding-ref': 'bindingRef',
+      '--session-generation': 'sessionGeneration',
+      '--request-revision': 'requestRevision',
+      '--turn-id': 'turnId',
+      '--attempt-id': 'attemptId',
       '--query': 'query',
       '--file': 'file',
       '--tool': 'tool',

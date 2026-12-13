@@ -1948,3 +1948,95 @@ test('worker CLI preserves observed exits, verified retries and exact slice wind
     await h.close();
   }
 });
+
+test('pinned dispatch reads stay on the admitted turn across a second dispatch', async () => {
+  const h = await makeControllerHarness();
+  try {
+    h.bindGoalMain('main-pin', 'goal-pin', 'Pin');
+    const worker = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+    createThreadRow(h.store, worker, h.cwd, 'Pin worker');
+    h.store.saveHubSetting(WORKER_SESSION_RETRIEVAL_SETTING_KEY, { enabled: true });
+    const dispatch = async (message: string) => {
+      const result = await h.ledger.dispatch.sessionHandoff({
+        mode: 'continue', targetKind: 'workbench_thread', targetId: worker, message,
+        returnRoute: { channel: 'main_conversation', parentThreadId: 'main-pin', goalId: 'goal-pin' },
+      });
+      assert.ok(result.turnId);
+      for (let i = 0; i < 200; i++) {
+        if (h.store.listTurnEvents(worker, result.turnId).some(e => e.type === 'turn.done')) return result;
+        await new Promise(resolve => setTimeout(resolve, 20));
+      }
+      assert.fail('worker did not complete');
+    };
+    const cli = (op: string, ...args: string[]) =>
+      h.runMainCli('main-pin', ['session', op, worker, ...args, '--execute']);
+    const first = await dispatch('earlierProbeEvidence');
+    const old = (await cli('locate')).context.bindings![0]!;
+    assert.ok(old.binding_ref);
+    assert.equal(old.turn_id, first.turnId);
+    assert.equal(old.request_id, first.task.id);
+    const pin = ['--binding-ref', old.binding_ref];
+    const read = (id: string, offset = 0) => cli('read-slice', ...pin, '--event-ref', id + ':turn',
+      '--offset', String(offset), '--max-chars', '7');
+    const page = (await read(first.turnId!)).context.slice!;
+    assert.equal(page.next_offset, 7);
+    createThreadRow(h.store, 'reader-pin', h.cwd, 'Snapshot reader');
+    const snapshot = h.manager.references.create({ kind: 'thread', sourceId: worker });
+    h.manager.references.grant('reader-pin', [snapshot]);
+    const second = await dispatch('laterProbeEvidence');
+    const found = (await cli('locate')).context.bindings!;
+    assert.equal(found.length, 2);
+    assert.notEqual(found[0]!.binding_ref, old.binding_ref);
+    assert.notEqual(found[0]!.attempt_id, old.attempt_id);
+    assert.equal((await cli('timeline')).receipt.reason_code, 'multiple_bindings');
+    const handoff = (ref: string) => h.runHandoverCli('reader-pin', [
+      'session', 'timeline', worker, '--binding-ref', ref, '--execute',
+    ]);
+    assert.deepEqual((await handoff(old.binding_ref)).context.timeline?.map(t => t.turn_id), [first.turnId]);
+    assert.equal((await handoff(found[0]!.binding_ref!)).receipt.provider_call_count, 0);
+    const timeline = await cli('timeline', ...pin);
+    assert.equal(timeline.receipt.coverage_state, 'complete');
+    const alternate = await cli('timeline', '--session-ref', old.session_ref,
+      '--session-generation', old.session_generation!, '--attempt-id', old.attempt_id!);
+    assert.deepEqual(alternate.context.work_binding, timeline.context.work_binding);
+    assert.deepEqual(timeline.context.timeline?.map(t => t.turn_id), [first.turnId]);
+    assert.equal(timeline.receipt.target_refs.binding_ref, old.binding_ref);
+    assert.deepEqual(timeline.context.work_binding, timeline.receipt.work_binding);
+    assert.equal((await cli('search', ...pin, '--query', 'laterProbeEvidence')).receipt.result_count, 0);
+    assert.equal((await cli('search', ...pin, '--query', 'earlierProbeEvidence')).receipt.result_count, 1);
+    assert.equal((await read(first.turnId!, 7)).context.slice?.entries[0]?.text, 'ProbeEv');
+    const wrongPage = await read(second.turnId!);
+    assert.equal(wrongPage.context.slice, undefined);
+    assert.equal(wrongPage.receipt.provider_call_count, 0);
+    assert.equal(wrongPage.receipt.reason_code, 'cross_scope_mismatch');
+    assert.equal(JSON.stringify(old).includes(h.cwd), false);
+    assert.ok(old.workspace_ref && old.observed_at && old.request_revision);
+    for (const args of [['--attempt-id', found[0]!.attempt_id!], ['--session-generation', 'wrong'],
+      ['--request-id', second.task.id], ['--turn-id', second.turnId!]]) {
+      const rejected = await cli('timeline', ...pin, ...args);
+      assert.equal(rejected.receipt.status, 'scope_rejected');
+      assert.equal(rejected.receipt.provider_call_count, 0);
+    }
+    // Simulate a new native host session, then admit a retry of the same dispatch.
+    h.store.updateThread(worker, { agentSessionId: 'restart-pin' });
+    const retry = await h.ledger.dispatch.agentSend({
+      threadId: worker, message: 'retryProbe', expectedLastTurnId: second.turnId,
+    }, undefined, second.task);
+    const afterRestart = await cli('locate', '--request-id', second.task.id);
+    const attempts = afterRestart.context.bindings!;
+    assert.equal(attempts.length, 2);
+    assert.equal(attempts[0]!.turn_id, retry.turnId);
+    assert.notEqual(attempts[0]!.session_generation, attempts[1]!.session_generation);
+    assert.notEqual(attempts[0]!.attempt_id, attempts[1]!.attempt_id);
+    assert.equal(attempts[1]!.binding_ref, found[0]!.binding_ref);
+    assert.equal((await read(first.turnId!, 7)).context.slice?.entries[0]?.text, 'ProbeEv');
+    h.loopx.bindings.update('main-pin', { goalInstanceId: 'new-instance' });
+    for (const args of [pin, []]) {
+      const stale = await cli('timeline', ...args);
+      assert.equal(stale.receipt.status, 'scope_rejected');
+      assert.equal(stale.receipt.provider_call_count, 0);
+    }
+  } finally {
+    await h.close();
+  }
+});

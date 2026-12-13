@@ -356,15 +356,17 @@ The daemon's built-in `workbench-session-store` serves Controller → Worker and
 ```sh
 loopx-context session locate --scope workers
 loopx-context session locate --scope workers --execute
-loopx-context session timeline --session-ref "$SESSION_REF" --execute
-loopx-context session search --session-ref "$SESSION_REF" --event-kind tool_error --exit-code 1 --execute
-loopx-context session read-slice --session-ref "$SESSION_REF" --event-ref "$EVENT_REF" --offset 0 --max-chars 64 --execute
+loopx-context session timeline --binding-ref "$BINDING_REF" --execute
+loopx-context session search --binding-ref "$BINDING_REF" --event-kind tool_error --exit-code 1 --execute
+loopx-context session read-slice --binding-ref "$BINDING_REF" --event-ref "$EVENT_REF" --offset 0 --max-chars 64 --execute
 ```
 
 - For a handoff use `--scope handover` on every call. Recheck authorization and the snapshot ceiling on each read. The native `session REF operation` route retains its own credentials. Never retry a denied call on the other route.
 - Use the returned session and event together. A turn match includes the turn context. A tool reference returns only that tool, even when several exits occur in one turn. An unknown tool yields no content. Continue with the returned `next_offset` until null, keeping the reference fixed. A positive page budget is only capped from above. Restart live reads if the underlying output changes.
 - A successful rerun is advisory evidence. Revalidate against the current revision before closing a failure. An active retry, unrelated success or missing numeric exit cannot establish a successful rerun.
-- The current dispatch store identifies threads. Missing attempt or generation provenance keeps coverage `partial`. Reject explicit unverifiable attempt selectors before provider access. A session reference cannot substitute for the §9 cross-generation test. Core/host issuance of a verified binding and pinned continuation remain open. Keep automatic retrieval off pending independent evaluation.
+- Enabled Workbench dispatches, supervised retries and rework record an opaque binding at launch. The dispatch task is the request. A digest of the task criteria and submitted prompt identifies its revision. The session generation identifies the observed host session at admission, or a fresh launch epoch when no native ID exists. Each admission receives its own attempt ID. These are Workbench identities. They do not certify an external Core attempt or later native resumption.
+- Use the selected `binding_ref` from `locate` for every page. A unique `session_ref` plus `session_generation` can also select an attempt. Disambiguate with `--attempt-id` when a generation has multiple attempts. An ambiguous thread read returns `multiple_bindings`. Narrow a truncated discovery with a target or `--request-id`. Mismatched selectors, Goal lifetime changes and out-of-snapshot bindings must fail before reading content.
+- The admission table stores identifiers, digests and model metadata locally, with cascading deletion alongside the task or thread. Retrieval never backfills prior launches. Unverified historical threads retain `partial` coverage. Disabling retrieval leaves prior local records in place. Automatic retrieval remains off pending independent evaluation.
 
 ## 11. Normative delivery plan
 

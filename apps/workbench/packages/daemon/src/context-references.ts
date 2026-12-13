@@ -327,6 +327,7 @@ export class ContextReferences {
       candidateTargets,
       parsed,
       (tid) => Boolean(this.store.getThread(tid)),
+      this.isSessionRetrievalEnabled() ? { store: this.store } : undefined,
     );
 
     return this.getSessionRetrieval().execute(

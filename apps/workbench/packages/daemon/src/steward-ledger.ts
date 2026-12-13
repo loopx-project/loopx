@@ -692,6 +692,8 @@ export class StewardLedgerService {
       allTargets,
       parsed,
       (tid) => Boolean(this.deps.store.getThread(tid)),
+      this.isSessionRetrievalEnabled() ? { store: this.deps.store, goalId, parent: parentThreadId,
+        lifetime: parentThreadId ? this.deps.loopx?.binding(parentThreadId)?.goalInstanceId : null } : undefined,
     );
 
     const unitScopeId =

@@ -356,15 +356,17 @@ loopx --format json worker-session-retrieval read-slice \
 ```sh
 loopx-context session locate --scope workers
 loopx-context session locate --scope workers --execute
-loopx-context session timeline --session-ref "$SESSION_REF" --execute
-loopx-context session search --session-ref "$SESSION_REF" --event-kind tool_error --exit-code 1 --execute
-loopx-context session read-slice --session-ref "$SESSION_REF" --event-ref "$EVENT_REF" --offset 0 --max-chars 64 --execute
+loopx-context session timeline --binding-ref "$BINDING_REF" --execute
+loopx-context session search --binding-ref "$BINDING_REF" --event-kind tool_error --exit-code 1 --execute
+loopx-context session read-slice --binding-ref "$BINDING_REF" --event-ref "$EVENT_REF" --offset 0 --max-chars 64 --execute
 ```
 
 - 交接场景每次调用均指定 `--scope handover`。每次读取重新核验授权与快照上界。原生 `session REF operation` 保持独立鉴权，任一路拒绝后禁止换路重试。
 - 配对使用会话引用与事件引用。轮次命中可读整轮上下文。工具引用只返回该工具，即使同轮有多个退出码也须指向匹配工具。未知工具不返回内容。保持引用不变，按返回的 `next_offset` 续读至空值。显式正数预算只封顶、不抬底。实时输出发生变化时重新读取。
 - 成功重跑仅供参考，关闭故障前须按当前版本复验。仍在运行、无关成功或缺少数值退出码都不能证明重跑成功。
-- 当前派发记录能标识线程。缺少尝试或代次来源时，覆盖度保持 `partial`。显式指定无法核验的尝试时，在调用提供方前拒绝。会话引用无法替代第 9 节的跨代次测试。仍需 Core 或宿主签发可核验的绑定并支持锁定代次续读。独立评测前保持自动检索关闭。
+- 开启后，Workbench 在派发、监督重试和返工实际启动时记录不透明绑定。请求对应派发任务，任务验收条件和提交提示的摘要标识请求版本。会话代次取启动时观测到的宿主会话标识的摘要，尚无原生标识时为本次启动单独分配代次。每次启动都有独立尝试 ID。这些标识只证明 Workbench 的派发关系，不能证明外部 Core 的执行尝试或后续原生会话恢复。
+- 每页都携带 `locate` 返回的同一个 `binding_ref`。也可以用唯一匹配的 `session_ref` 与 `session_generation` 选择尝试。同一代次有多次尝试时加 `--attempt-id`。线程读取有歧义时返回 `multiple_bindings`。发现结果截断时用目标或 `--request-id` 缩小范围。选择器冲突、Goal 生命周期变化或引用超出快照时，须在读取内容前拒绝。
+- 本地启动记录表只保存标识、摘要和模型元数据，随任务或线程级联删除。检索不追补过去的启动记录，无法核验的历史线程保持 `partial`。关闭功能保留已有本地记录。独立评测前保持自动检索关闭。
 
 ## 11. 规范性交付计划
 

@@ -1,3 +1,4 @@
+import { admittedBindings, type DispatchBinding } from './worker-session-bindings.js';
 import { createHash } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
 import { userRequest } from './context-history.js';
@@ -112,6 +113,7 @@ const DEFAULT_BOUNDARY: RetrievalBoundaryAssertions = {
 };
 
 export interface WorkerSessionBindingTarget {
+  binding?: DispatchBinding;
   targetAgentId: string;
   targetName: string;
   threadId: string | null;
@@ -153,7 +155,7 @@ export interface WorkerSessionRetrievalRequest {
   maxChars?: number;
 }
 
-export interface WorkerSessionBindingDescriptor {
+export interface WorkerSessionBindingDescriptor extends Partial<DispatchBinding> {
   session_ref: string;
   target_agent_id: string;
   target_name: string;
@@ -209,7 +211,7 @@ export interface WorkerSessionSliceResult {
   }>;
 }
 
-type WorkerSessionWorkBinding = Pick<WorkerSessionBindingDescriptor, 'session_ref' | 'target_agent_id'>;
+type WorkerSessionWorkBinding = Partial<DispatchBinding> & Pick<WorkerSessionBindingDescriptor, 'session_ref' | 'target_agent_id'>;
 
 export interface WorkerSessionRetrievalContext {
   schema_version: typeof WORKER_SESSION_CONTEXT_SCHEMA;
@@ -247,7 +249,7 @@ export interface WorkerSessionRetrievalReceipt {
   unit_scope_id: string;
   goal_id?: string;
   caller_agent_id: string;
-  target_refs: {
+  target_refs: Partial<DispatchBinding> & {
     target_agent_id?: string;
     request_id?: string;
     todo_id?: string;
@@ -1708,7 +1710,7 @@ export class WorkbenchSessionRetrievalProvider implements SessionRetrievalProvid
       localTargets.push(target);
       const sync = this.syncThread(target.threadId);
       for (const rec of sync.hotTail) {
-        if (target.maxSeq === undefined || rec.maxSeq <= target.maxSeq) {
+        if ((!target.binding || target.binding.turn_id === rec.turnId) && (target.maxSeq === undefined || rec.maxSeq <= target.maxSeq)) {
           hotTail.push(rec);
         }
       }
@@ -1721,7 +1723,7 @@ export class WorkbenchSessionRetrievalProvider implements SessionRetrievalProvid
     targets: readonly WorkerSessionBindingTarget[],
     colPrefix: string,
   ): { clause: string; params: Array<string | number> } {
-    const hasBound = targets.some((t) => t.maxSeq !== undefined);
+    const hasBound = targets.some((t) => t.maxSeq !== undefined || t.binding);
     if (!hasBound) {
       const ids = targets.map((t) => t.threadId!);
       return {
@@ -1732,13 +1734,17 @@ export class WorkbenchSessionRetrievalProvider implements SessionRetrievalProvid
     const parts: string[] = [];
     const params: Array<string | number> = [];
     for (const target of targets) {
+      const terms = [`${colPrefix}thread_id = ?`];
+      params.push(target.threadId!);
       if (target.maxSeq !== undefined) {
-        parts.push(`(${colPrefix}thread_id = ? AND ${colPrefix}max_seq <= ?)`);
-        params.push(target.threadId!, target.maxSeq);
-      } else {
-        parts.push(`(${colPrefix}thread_id = ?)`);
-        params.push(target.threadId!);
+        terms.push(`${colPrefix}max_seq <= ?`);
+        params.push(target.maxSeq);
       }
+      if (target.binding) {
+        terms.push(`${colPrefix}turn_id = ?`);
+        params.push(target.binding.turn_id);
+      }
+      parts.push(`(${terms.join(' AND ')})`);
     }
     return { clause: `(${parts.join(' OR ')})`, params };
   }
@@ -1752,6 +1758,7 @@ export class WorkbenchSessionRetrievalProvider implements SessionRetrievalProvid
     let anyLive = false;
     let anyPartial = false;
     const bindings: WorkerSessionBindingDescriptor[] = [];
+    const synced = new Map<string, ReturnType<WorkbenchSessionRetrievalProvider['syncThread']>>();
 
     for (const target of targets) {
       if (!target.threadId || target.host) {
@@ -1772,35 +1779,33 @@ export class WorkbenchSessionRetrievalProvider implements SessionRetrievalProvid
         continue;
       }
 
-      const sync = this.syncThread(target.threadId);
-      const visibleHotTail = target.maxSeq !== undefined
-        ? sync.hotTail.filter((r) => r.maxSeq <= target.maxSeq!)
-        : sync.hotTail;
+      const sync = synced.get(target.threadId) ?? this.syncThread(target.threadId);
+      synced.set(target.threadId, sync);
+      const visibleHotTail = sync.hotTail.filter((r) =>
+        (!target.binding || target.binding.turn_id === r.turnId) &&
+        (target.maxSeq === undefined || r.maxSeq <= target.maxSeq));
       if (sync.backlogRemaining) anyPartial = true;
-      if (visibleHotTail.length || (target.maxSeq === undefined && target.hostObservedState === 'running')) anyLive = true;
-
-      const maxSeqClause = target.maxSeq !== undefined ? ' AND max_seq <= ?' : '';
-      const baseParams: Array<string | number> =
-        target.maxSeq !== undefined ? [target.threadId, target.maxSeq] : [target.threadId];
+      if (visibleHotTail.length || (!target.binding && target.maxSeq === undefined && target.hostObservedState === 'running')) anyLive = true;
+      const { clause, params: baseParams } = this.buildTargetBoundClause([target], '');
 
       const latestRow = this.store.db
         .prepare(
           `SELECT turn_id, turn_index FROM worker_session_retrieval_turns
-           WHERE thread_id = ?${maxSeqClause} ORDER BY turn_index DESC LIMIT 1`,
+           WHERE ${clause} ORDER BY turn_index DESC LIMIT 1`,
         )
         .get(...baseParams) as { turn_id: string; turn_index: number } | undefined;
 
       const lastErrRow = this.store.db
         .prepare(
           `SELECT last_event_ref, turn_index FROM worker_session_retrieval_turns
-           WHERE thread_id = ?${maxSeqClause} AND has_error = 1 ORDER BY turn_index DESC LIMIT 1`,
+           WHERE ${clause} AND has_error = 1 ORDER BY turn_index DESC LIMIT 1`,
         )
         .get(...baseParams) as { last_event_ref: string; turn_index: number } | undefined;
 
       const recentFileRows = this.store.db
         .prepare(
           `SELECT touched_files FROM worker_session_retrieval_turns
-           WHERE thread_id = ?${maxSeqClause} ORDER BY turn_index DESC LIMIT 3`,
+           WHERE ${clause} ORDER BY turn_index DESC LIMIT 3`,
         )
         .all(...baseParams) as Array<{ touched_files: string }>;
 
@@ -1834,7 +1839,8 @@ export class WorkbenchSessionRetrievalProvider implements SessionRetrievalProvid
         target_agent_id: target.targetAgentId,
         target_name: target.targetName,
         role: target.role,
-        source_class: visibleHotTail.length || (target.maxSeq === undefined && target.hostObservedState === 'running') ? 'live_host_observation' : 'local_indexed_history',
+        ...target.binding,
+        source_class: visibleHotTail.length || (!target.binding && target.maxSeq === undefined && target.hostObservedState === 'running') ? 'live_host_observation' : 'local_indexed_history',
         host_observed_state: target.hostObservedState,
         coverage_state: sync.backlogRemaining ? 'partial' : 'complete',
         latest_turn_id: latestTurnId,
@@ -2105,6 +2111,7 @@ export class WorkbenchSessionRetrievalProvider implements SessionRetrievalProvid
     const findResolutionTurn = (rec: ExtractedTurnRecord): ExtractedTurnRecord | undefined => {
       if (rec.isHotTail || !rec.failedCommands.length) return undefined;
       const boundTarget = targetByThread.get(rec.threadId);
+      if (boundTarget?.binding) return undefined;
       const maxSeqClause = boundTarget?.maxSeq !== undefined ? ' AND max_seq <= ?' : '';
       const params: Array<string | number> =
         boundTarget?.maxSeq !== undefined ? [rec.threadId, rec.turnIndex, boundTarget.maxSeq] : [rec.threadId, rec.turnIndex];
@@ -2265,6 +2272,7 @@ export class WorkbenchSessionRetrievalProvider implements SessionRetrievalProvid
     };
     if (!match) return missing;
     const turnId = match[1]!;
+    if (target.binding && target.binding.turn_id !== turnId) return missing;
     const toolTargetId = match[2];
     const allTurnEvents = this.store.listTurnEvents(target.threadId, turnId);
     const rawEvents =
@@ -2434,6 +2442,7 @@ export class WorkerSessionRetrieval {
     req: WorkerSessionRetrievalRequest,
     resolved: {
       authorizedTargets: readonly WorkerSessionBindingTarget[];
+      bindingsTruncated?: boolean;
       scopeRejectedReason?: RetrievalReasonCode;
     },
   ): WorkerSessionRetrievalResponse {
@@ -2455,7 +2464,7 @@ export class WorkerSessionRetrieval {
       slice?: WorkerSessionSliceResult;
     }): WorkerSessionRetrievalResponse => {
       // Workbench thread attribution is partial until the work attempt can be verified.
-      const unverifiedLineage = params.providerCallCount > 0 &&
+      const unverifiedLineage = params.providerCallCount > 0 && resolved.authorizedTargets.some(t => !t.binding) &&
         (params.coverageState === 'complete' || params.coverageState === 'partial');
       const coverageState = unverifiedLineage ? 'partial' : params.coverageState;
       const reasonCode = unverifiedLineage && (params.reasonCode === 'ok' || params.reasonCode === 'no_matches')
@@ -2463,11 +2472,13 @@ export class WorkerSessionRetrieval {
         : params.reasonCode;
       const target = resolved.authorizedTargets.length === 1 ? resolved.authorizedTargets[0] : undefined;
       const workBinding: WorkerSessionWorkBinding | undefined =
-        unverifiedLineage && target?.threadId && !target.host
-          ? { session_ref: target.sessionRef, target_agent_id: target.targetAgentId }
-          : undefined;
+        params.providerCallCount > 0 && target?.binding
+          ? { ...target.binding, session_ref: target.sessionRef, target_agent_id: target.targetAgentId }
+          : unverifiedLineage && target?.threadId && !target.host
+            ? { session_ref: target.sessionRef, target_agent_id: target.targetAgentId }
+            : undefined;
       const bindings = params.bindings?.map((binding): WorkerSessionBindingDescriptor => {
-        if (binding.coverage_state !== 'complete') return binding;
+        if (binding.binding_ref || binding.coverage_state !== 'complete') return binding;
         return {
           ...binding,
           coverage_state: 'partial',
@@ -2516,6 +2527,7 @@ export class WorkerSessionRetrieval {
             ...(scope.request_id ? { request_id: scope.request_id } : {}),
             ...(scope.todo_id ? { todo_id: scope.todo_id } : {}),
             ...(scope.session_ref ? { session_ref: scope.session_ref } : {}),
+            ...workBinding,
           },
           ...(workBinding ? { work_binding: workBinding } : {}),
           result_count: params.resultCount,
@@ -2630,11 +2642,11 @@ export class WorkerSessionRetrieval {
             : res.bindings[0]?.uncertainty_reason ?? 'ok';
         return makeResponse({
           status: allUnreadable ? 'provider_unavailable' : res.coverageState === 'partial' ? 'degraded' : 'completed',
-          reasonCode,
+          reasonCode: resolved.bindingsTruncated ? 'budget_truncated' : reasonCode,
           sourceClass: res.sourceClass,
-          coverageState: res.coverageState,
+          coverageState: resolved.bindingsTruncated ? 'partial' : res.coverageState,
           redactions: [],
-          truncated: false,
+          truncated: Boolean(resolved.bindingsTruncated),
           providerCallCount: 1,
           resultCount: res.bindings.length,
           bindings: res.bindings,
@@ -2793,6 +2805,11 @@ export function isWorkerSessionRetrievalEnabled(store: Store, explicitOverride?:
 }
 
 export interface ParsedSessionRetrievalInput {
+  bindingRef?: string;
+  sessionGeneration?: string;
+  requestRevision?: string;
+  turnId?: string;
+  attemptId?: string;
   operation: SessionRetrievalOperation;
   execute: boolean;
   target?: string;
@@ -2863,10 +2880,16 @@ export function parseSessionRetrievalInput(input: Record<string, unknown>): Pars
   const bindingRefs = [input.bindingRef, input.binding_ref];
   const invalidBindingRef = bindingRefs.some((ref) => ref !== undefined && !isValidOpaqueSessionRef(ref));
   const attemptScopeRequested = [
-    'bindingRef', 'binding_ref', 'sessionGeneration', 'session_generation',
+    'sessionGeneration', 'session_generation',
     'requestRevision', 'request_revision', 'turnId', 'turn_id', 'attemptId', 'attempt_id',
   ].some((key) => Object.hasOwn(input, key));
+  const bindingRef = str('bindingRef', 'binding_ref');
   const parsed = {
+    bindingRef,
+    sessionGeneration: str('sessionGeneration', 'session_generation'),
+    requestRevision: str('requestRevision', 'request_revision'),
+    turnId: str('turnId', 'turn_id'),
+    attemptId: str('attemptId', 'attempt_id'),
     operation,
     execute: input.execute === true,
     target: str('target', 'targetAgentId', 'target_agent_id'),
@@ -2883,7 +2906,7 @@ export function parseSessionRetrievalInput(input: Record<string, unknown>): Pars
   return {
     ...parsed,
     scopeRejectedReason: invalidBindingRef ? 'invalid_session_ref'
-      : attemptScopeRequested ? 'cross_scope_mismatch'
+      : attemptScopeRequested && !bindingRef && !(parsed.sessionRef && parsed.sessionGeneration) ? 'cross_scope_mismatch'
       : invalid ? 'missing_scope' : undefined,
   };
 }
@@ -2895,10 +2918,12 @@ export function parseSessionRetrievalInput(input: Record<string, unknown>): Pars
  */
 export function resolveScopedSessionTargets(
   allTargets: readonly WorkerSessionBindingTarget[],
-  selector: Pick<ParsedSessionRetrievalInput, 'target' | 'sessionRef' | 'requestId' | 'todoId' | 'scopeRejectedReason'>,
+  selector: ParsedSessionRetrievalInput,
   isKnownOutOfScopeThread?: (threadId: string) => boolean,
+  owner?: { store: Store; goalId?: string; parent?: string; lifetime?: string | null },
 ): {
   authorizedTargets: WorkerSessionBindingTarget[];
+  bindingsTruncated?: boolean;
   scopeRejectedReason?: RetrievalReasonCode;
 } {
   if (selector.scopeRejectedReason) {
@@ -2941,5 +2966,43 @@ export function resolveScopedSessionTargets(
     authorized = authorized.filter((t) => t.todoIds.includes(selector.todoId!));
   }
 
+  const pinned = selector.bindingRef || selector.sessionGeneration;
+  if (owner && (pinned || selector.execute)) {
+    const matches: WorkerSessionBindingTarget[] = [];
+    for (const target of authorized) {
+      if (pinned && selector.bindingRef && !selector.bindingRef.startsWith('bind_')) {
+        return { authorizedTargets: [], scopeRejectedReason: 'cross_scope_mismatch' };
+      }
+      const requestId = selector.requestId ?? (selector.target && target.requestIds.includes(selector.target)
+        ? selector.target : undefined);
+      const rows = target.threadId && !target.host
+        ? admittedBindings(owner.store, target.threadId, target.maxSeq, owner, { ...selector, requestId })
+        : [];
+      if (!pinned && !rows.length) {
+        // A known dispatch in a different lifetime/request cannot degrade to a whole-thread read.
+        if (owner.parent && target.threadId && admittedBindings(owner.store, target.threadId, target.maxSeq, {}, {}).length) {
+          return { authorizedTargets: [], scopeRejectedReason: 'cross_scope_mismatch' };
+        }
+        matches.push(target);
+      }
+      if (!pinned && selector.operation !== 'locate' && rows.length > 1) {
+        return { authorizedTargets: [], scopeRejectedReason: 'multiple_bindings' };
+      }
+      for (const binding of rows) {
+        if (selector.operation === 'read_slice' && selector.eventRef &&
+            !selector.eventRef.startsWith(binding.turn_id + ':')) {
+          return { authorizedTargets: [], scopeRejectedReason: 'cross_scope_mismatch' };
+        }
+        matches.push({ ...target, binding });
+      }
+      if (selector.operation === 'locate' && matches.length > MAX_TIMELINE_LIMIT) {
+        return { authorizedTargets: matches.slice(0, MAX_TIMELINE_LIMIT), bindingsTruncated: true };
+      }
+    }
+    if (pinned && matches.length !== 1) return { authorizedTargets: [], scopeRejectedReason: 'cross_scope_mismatch' };
+    authorized = matches;
+  } else if (pinned) {
+    return { authorizedTargets: [], scopeRejectedReason: 'cross_scope_mismatch' };
+  }
   return { authorizedTargets: authorized };
 }
