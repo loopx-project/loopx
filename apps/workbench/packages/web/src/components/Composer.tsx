@@ -282,7 +282,7 @@ interface Props {
    */
   takeover?: { from: string; current: string; go: (agent: string, note: string, references: string[]) => Promise<void> };
   /** Controls at the left of the bottom bar, after the add menu. */
-  left: ReactNode;
+  left: ReactNode | ((text: string, hasMedia: boolean, busy: boolean) => ReactNode);
   /** Controls at the right of the bottom bar, before the send button. */
   right: ReactNode;
   /** Host-owned extension actions stay reachable when the phone composer is collapsed. */
@@ -1501,8 +1501,8 @@ export function Composer({
                     {!!q.files && <span className="muted"> · {t('composer.files', q.files!)}</span>}
                   </span>
                   {!!q.targets?.length && <span className="queue-targets" title={t('composer.queueTargets', q.targets.join(', '))} aria-label={t('composer.queueTargets', q.targets.join(', '))}><span className="queue-target-names">@{q.targets.join(', ')}</span><span className="queue-target-count">{t('composer.queueTargetCount', q.targets.length)}</span></span>}
-                  <button type="button" className="queue-now" title={t(q.error ? 'common.retry' : 'composer.sendNowHint')} onClick={() => onSendQueuedNow(q.id)}>
-                    {t(q.error ? 'common.retry' : 'composer.sendNow')}
+                  <button type="button" className="queue-now" title={t(q.error ? 'common.retry' : q.prioritize ? 'composer.prioritizeHint' : 'composer.sendNowHint')} onClick={() => onSendQueuedNow(q.id)}>
+                    {t(q.error ? 'common.retry' : q.prioritize ? 'composer.prioritize' : 'composer.sendNow')}
                   </button>
                   <button type="button" className="queue-remove" aria-label={t('composer.editQueued')} title={t('composer.edit')} onClick={() => void editQueued(q.id)}>
                     <IconEdit size={13} />
@@ -1699,7 +1699,7 @@ export function Composer({
                 onPending={value => { if (scopeRef.current === scope) setPickerPending(value); }}
                 onAgent={agent => { close(); chooseMention(agent); }} onPick={reference => { if (scopeRef.current !== scope) return; close(); chooseReference(reference); }} />}
             </Popover>}
-            {!collapsed && left}
+            {!collapsed && (typeof left === 'function' ? left(text, !!(images.length || videos.length), busy) : left)}
             {/* Only active modes take space; their compact marks can turn them off. */}
             {planMode?.active && (
               <button

@@ -775,7 +775,15 @@ def _restore_legacy_preparation_capabilities(
         if original and all(original.get(key) == action.get(key) for key in (
             "goal_id", "agent_id", "todo_id", "turn_instance_id", "authority_route",
         )):
-            return {**action, "runtime_available_capabilities": original["runtime_available_capabilities"]}
+            return {
+                **action,
+                "runtime_available_capabilities": original["runtime_available_capabilities"],
+                **(
+                    {"caller_guidance": original["caller_guidance"]}
+                    if "caller_guidance" not in action and "caller_guidance" in original
+                    else {}
+                ),
+            }
     return {**action, "readback_only": True, "runtime_capability_capture_unavailable": True}
 
 

@@ -39,10 +39,11 @@ export function deriveGoalSuggestions(input: GoalSuggestionInput): GoalSuggestio
   if (waiting !== null && waiting > 0) {
     suggestions.push({ kind: "open_decisions", count: waiting, oldestWaitingSince: needsYou?.oldestWaitingSince ?? null });
   }
-  const blocked = digest.work.classes.blocked;
+  const blockedRows = digest.work.rows.filter((row) => row.displayClass === "blocked");
+  const blocked = blockedRows.length;
   if (blocked > 0) {
     const text = new Map(input.todos.map((todo) => [todo.todoId, todo.text.trim()]));
-    const titles = digest.work.rail.blocked.map((id) => text.get(id) ?? "").filter(Boolean).slice(0, 2);
+    const titles = blockedRows.map((row) => text.get(row.todoId) ?? "").filter(Boolean).slice(0, 2);
     suggestions.push({ kind: "explain_blocked", count: blocked, titles });
   }
   const failed = (input.criteria ?? []).filter((criterion) => criterion.state === "failed");
@@ -63,4 +64,15 @@ export function deriveGoalSuggestions(input: GoalSuggestionInput): GoalSuggestio
     suggestions.push({ kind: "review_results", done: digest.work.done ?? 0 });
   }
   return suggestions.slice(0, goalSuggestionLimit);
+}
+
+export function explainBlockedPromptParams(
+  suggestion: Extract<GoalSuggestion, { kind: "explain_blocked" }>,
+  locale: string,
+): { count: number; titles: string } {
+  const zh = locale === "zh-CN";
+  return {
+    count: suggestion.count,
+    titles: suggestion.titles.map((title) => (zh ? `「${title}」` : `“${title}”`)).join(zh ? "、" : ", "),
+  };
 }

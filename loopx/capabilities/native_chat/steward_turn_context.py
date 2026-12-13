@@ -29,7 +29,7 @@ _GOVERNANCE_CONTRACT_REMINDER = (
     "Keep each `work_evidence` and `validation_evidence` item <=200 chars (1-8 public-safe items, <=1200 chars total per field) with zero local file paths. "
     "When `Steward governance replan context` supplies `writeback`: set `agent_vision_json` (JSON string of `goal_vision_replan_contract_v0`) keeping total counted text <=1400 chars (hard cap 1800; keep each `stride_decision` plan/reason/probe field <=60 chars), and omit `vision_unchanged_reason`. "
     "If keeping `current_agent_vision.vision_patch` identical, set `path_delta_mode='unchanged'` and `path_delta.outcome='continue'` (or `'no_change'`); if updating any `vision_patch` field or creating an initial baseline, set `path_delta_mode='material_replan'` and `path_delta.outcome='replan'`. "
-    "Populate `path_delta.evidence_refs` from `review.recent_evidence` (1-3 IDs), `todo_delta` using `retain:<todo_id>` only for verified IDs in `open_agent_todos` (<=8 items), and when `writeback.stride_control.required_on_periodic_review` is true include `agent_vision.stride_decision` with exact `schema_version`, `strategy_version`, `reference_context_id`, and `reference_obligation_id` from `stride_control` (plus `previous_review` when `previous_decision_ref` is non-null). "
+    "Populate `path_delta.evidence_refs` from `review.recent_evidence` (1-3 IDs), `todo_delta` using `retain:<todo_id>` only for verified IDs in `open_agent_todos` (<=8 items), and when `writeback.stride_control.required_on_periodic_review` is true include `agent_vision.stride_decision` using `stride_control.compact_authoring` (`stride_decision_v3`: string axes + 2-field `next_probe`) or full `stride_control` (`stride_decision_v2`), with exact `reference_context_id` and `reference_obligation_id` from `stride_control` (plus `previous_review` when `previous_decision_ref` is non-null). "
     "For `previous_review`, set `reference_decision_ref` to `review.decision_followthrough.previous_decision.evidence_ref` and populate `evidence_refs` ONLY with delivered `evidence_ref` IDs from `review.recent_evidence`, `review.decision_followthrough.observations`, or `review.decision_followthrough.ordinary_work.evidence` (never cite `previous_decision.evidence_ref`, `history_evidence_ref`, or undelivered IDs). "
     "If `review.decision_followthrough.observations` and `ordinary_work.evidence` are empty, set `adoption='unknown'`, `information_gain='unknown'`, and `goal_gain='unknown'`; if `planned_work` is non-empty and none of your cited `evidence_refs` appear in `planned_work[*].observation_refs` or `ordinary_evidence_refs` (or `execution_and_goal_gain=='unknown'`), set `adoption='unknown'` and `goal_gain='unknown'`. "
     "All review, writeback, stride_control, current_agent_vision, and open_agent_todos facts are already provided in Steward governance replan context below; return only the single typed JSON object directly without invoking periodic-report CLI commands or inspecting host source code."
@@ -42,6 +42,7 @@ _STEWARD_ADVANCEMENT_INSTRUCTIONS = (
     "`context_handoff` (single object or array <=32 of {goal_id, agent_id, brief} with `schema_version='collaboration_brief_v0'` and `inputs=[]` when referencing URLs/PRs, restricted to `context_delegation.targets`), "
     "`steward_owner_report` (optional non-empty Markdown string <=24000 chars or `{markdown}` delivered once directly to the bound Steward App and Feishu conversation; omit or set `null` when silent/no report should be sent), "
     "and `steward_user_actions` (array <=16 of {dedupe_key, priority:'P0'|'P1'|'P2', text}; do NOT emit per-PR `steward_user_actions` when the monitor prompt asks for an aggregated report). Keep each `work_evidence` and `validation_evidence` item <=200 chars (1-8 items, <=1200 chars total per field). Set `result_kind='validated_completion'` when triage/handoff/report/user-action preparation is complete.\n"
+    "For a stalled delegation use only `{goal_id, agent_id, followup_key}` from an eligible observation in `context_handoff`. This flags the original Inbox item once. Never resend the brief or request execution. "
     "When `signal_snapshot.repository_snapshot.repositories` spans multiple repositories, each PR item carries `repository` (`owner/repo`); deduplicate by `owner/repo#PR@headRefOid` and never leak private-repository code, manifests, or internal details into public repositories or public channels.\n"
     "Steward monitor & dedupe context (data):\n"
 )
@@ -69,6 +70,16 @@ class ExecutionReportServiceProtocol(Protocol):
     def publish(self, session_id: str, window: Mapping[str, object]) -> bool: ...
 
 
+def require_followup_source(
+    todos: list[dict[str, object]], source_id: str, agent_id: object,
+) -> dict[str, object]:
+    source = next((row for row in todos if row.get("todo_id") == source_id), None)
+    if (not source or source.get("task_class") != "continuous_monitor"
+            or source.get("status") != "open" or source.get("claimed_by") != agent_id):
+        raise ValueError("the original follow-up monitor is no longer active")
+    return source
+
+
 def steward_followup_context(
     host: StewardTurnHostProtocol,
     actor: Mapping[str, object],
@@ -78,30 +89,18 @@ def steward_followup_context(
 ) -> dict[str, object]:
     """Assemble selected-todo, monitor snapshot, open user todos, and handoff receipt dedupe context."""
     from ...control_plane.todos.list_readback import list_goal_todos
-    from .steward_commands import native_goal_source
+    from .steward_commands import native_agent_todos
     from .steward_monitor import FOLLOWUP_TARGET_PREFIX, steward_monitor_snapshot_path
 
     goal_id = str(actor["goal_id"])
-    agent_id = str(actor["agent_id"])
-    registry_path, runtime_root = native_goal_source(host.controller, goal_id)
     todo_id = as_mapping(authority.get("_work_identity")).get("todo_id") or request.get("todo_id")
-    agent_todos = as_dict_list(
-        as_mapping(
-            list_goal_todos(
-                registry_path=registry_path,
-                runtime_root_arg=str(runtime_root),
-                goal_id=goal_id,
-                agent_id=agent_id,
-                role="agent",
-            )
-        ).get("todos")
-    )
+    agent_todos = native_agent_todos(host.controller, actor)
     selected = next((row for row in agent_todos if row.get("todo_id") == todo_id), None)
     payload: dict[str, object] = {"selected_todo": selected}
     target_key = as_str((selected or {}).get("target_key"))
     if target_key.startswith(FOLLOWUP_TARGET_PREFIX):
         source_id = target_key.removeprefix(FOLLOWUP_TARGET_PREFIX)
-        payload["source_monitor"] = next((row for row in agent_todos if row.get("todo_id") == source_id), None)
+        payload["source_monitor"] = require_followup_source(agent_todos, source_id, actor["agent_id"])
         snap = steward_monitor_snapshot_path(host.controller.coordination_runtime_root, goal_id, source_id)
         if snap.is_file():
             try:
@@ -401,6 +400,7 @@ def build_steward_turn_prompt(
     managed_turn_active: bool,
     steward_advancement: bool,
     report_context: str,
+    steward_actions_state: dict[str, object] | None = None,
     deliver_model_input: Callable[[str, Mapping[str, object], str], str] | None = None,
     remote_only_sandbox: bool | None = None,
 ) -> str:
@@ -439,10 +439,11 @@ def build_steward_turn_prompt(
             actor.get("schema_version") == "loopx_managed_session_actor_v0"
             and not steward_advancement
         )
+        is_ark_ma_host = str(request.get("host") or "") == ARK_MA_HOST_KIND
         remote_ma_host = (
             remote_only_sandbox
             if remote_only_sandbox is not None
-            else str(request.get("host") or "") == ARK_MA_HOST_KIND
+            else is_ark_ma_host
         )
         prompt = str(
             render_prompt(
@@ -465,6 +466,10 @@ def build_steward_turn_prompt(
             prompt += "\nSteward governance replan context (data):\n" + json.dumps(gov_ctx, ensure_ascii=False)
     if steward_advancement and not governance_work:
         followup_ctx = host._steward_followup_context(actor, session_id, request, authority)
+        if steward_actions_state is not None:
+            # The native turn may settle its selected Todo before returning a result.
+            # Retain the host-read source identity, never a model-provided identifier.
+            steward_actions_state["monitor_id"] = as_mapping(followup_ctx.get("source_monitor")).get("todo_id")
         prompt += _STEWARD_ADVANCEMENT_INSTRUCTIONS + json.dumps(followup_ctx, ensure_ascii=False)
     if request.get("work_kind") == "scheduled_task":
         from .session_calendar_tasks import SessionCalendarTasks
@@ -537,6 +542,19 @@ def finalize_steward_execution_response(
             },
         }
     user_action_receipts: list[dict[str, object]] = []
+    monitor_id = as_str(steward_actions_state.get("monitor_id"))
+    if monitor_id and steward_advancement and result.get("status") == "committed" and any(
+        steward_actions_state.get(field) for field in ("context_handoff", "user_actions", "owner_report")
+    ):
+        from .steward_commands import native_agent_todos
+
+        # Recheck after the model returns, including a pause during its execution.
+        source = require_followup_source(native_agent_todos(host.controller, actor), monitor_id, actor["agent_id"])
+        handoffs = steward_actions_state.get("context_handoff")
+        if source.get("target_key") == "steward-delegation-followthrough" and handoffs:
+            for item in handoffs if isinstance(handoffs, list) else [handoffs]:
+                if not as_mapping(item).get("followup_key"):
+                    raise ValueError("delegation follow-through cannot dispatch a fresh request")
     raw_user_actions = steward_actions_state.get("user_actions")
     typed_user_actions: list[dict[str, str]] = (
         [

@@ -43,17 +43,24 @@ import { sendToolArtifact } from './borrowing-server.js';
 import { PetService } from './pets.js';
 import { CoreError, coreJson } from './adapters/loopx/core.js';
 import { corePath, coreUrl, proxyToCore } from './adapters/loopx/proxy.js';
+import { isLoopxPermission } from './adapters/loopx/binding.js';
 import type { LoopxService } from './adapters/loopx/service.js';
 import { LinkTokens } from './link-tokens.js';
 import { todoStages } from './todo-stage.js';
 import { teamMessage } from './teams.js';
 import type { LoopDiscovery } from './loop-discovery.js';
 import type { LoopGoalDraft } from './loop-goal-draft.js';
+import type { ProductLoopsService } from './product-loops.js';
+import { createStitchLoopRouter, type GoalDetailLoader } from './stitch-loop-routes.js';
 
 export interface HttpDeps {
   loopx?: LoopxService;
   loopDiscovery?: LoopDiscovery;
   loopGoalDraft?: LoopGoalDraft;
+  /** Local product-loop state and A2UI Goal surfaces. Routes stay available without Core. */
+  loops?: ProductLoopsService;
+  /** Best-effort native Goal title/todo/acceptance projection; failures degrade to local data. */
+  goalDetailLoader?: GoalDetailLoader;
   /** Optional explicit LoopX Core URL override (defaults to `loopx.coreEndpoint` when attached). */
   coreUrl?: URL;
   push?: PushService;
@@ -320,6 +327,12 @@ function serveDownload(
 export function createHttpServer(deps: HttpDeps): Server {
   const { manager, registry, terminals, desktop, hosts, scheduler, extensions, voice, trusted, token, webDir, version, autotitle, localSessions, machineUsage } = deps;
   const pets = deps.pets ?? new PetService();
+  const stitchLoopRouter = createStitchLoopRouter({
+    loops: deps.loops,
+    goalDetailLoader: deps.goalDetailLoader,
+    readJson,
+    sendJson,
+  });
   const withCurrentRoots = <T>(operation: () => Promise<T>) =>
     manager.dirs ? manager.dirs.withCurrentRoots(operation) : operation();
 
@@ -452,6 +465,10 @@ export function createHttpServer(deps: HttpDeps): Server {
       return sendJson(res, 200, await goalDraft.draft(await readJson(req)));
     }
 
+    // Workbench-owned Goal surfaces and product loops precede the Core proxy so they also work
+    // when LoopX Core is stopped. Unknown actions fail closed here and never become Core writes.
+    if (await stitchLoopRouter(req, res, url, method)) return;
+
     // App-port report preview grant: Bearer-authenticated, zero Core mutation, issues a path-scoped
     // cookie for the isolated preview origin.
     if (method === 'GET' && path === '/api/loopx/report-preview-link') {
@@ -521,6 +538,9 @@ export function createHttpServer(deps: HttpDeps): Server {
     }
 
     // LoopX core (goals, todos, steward, status): forwarded behind this hub's auth and workdir guard.
+    if ((path.startsWith('/api/loopx/agent-handoff/') || path.startsWith('/api/loopx/session-reader/')) && !tokenMatches(bearer, token)) {
+      return sendJson(res, 403, { error: 'Owner access required', code: 'handoff_owner' });
+    }
     const core = corePath(path);
     if (core !== null) {
       const allowedWorkdirs = Array.isArray(manager.allowedWorkdirs) ? manager.allowedWorkdirs : [];
@@ -1493,14 +1513,7 @@ export function createHttpServer(deps: HttpDeps): Server {
       const taskId = decodeURIComponent(stewardTaskPromoteMatch[1]!);
       const body = await readJson(req);
       const mode = body.mode !== undefined ? body.mode : typeof body.goalId === 'string' && body.goalId.trim() ? 'attach' : 'create';
-      if (
-        body.permission !== undefined &&
-        body.permission !== null &&
-        body.permission !== 'read_only' &&
-        body.permission !== 'workspace_auto'
-      ) {
-        throw new HttpError(400, 'permission must be read_only or workspace_auto');
-      }
+      if (body.permission != null && !isLoopxPermission(body.permission)) throw new HttpError(400, 'invalid Goal permission');
       return sendJson(
         res,
         200,
@@ -1511,10 +1524,7 @@ export function createHttpServer(deps: HttpDeps): Server {
           objective: typeof body.objective === 'string' ? body.objective : undefined,
           completion: typeof body.completion === 'string' ? body.completion : undefined,
           boundary: typeof body.boundary === 'string' ? body.boundary : undefined,
-          permission:
-            body.permission === 'read_only' || body.permission === 'workspace_auto'
-              ? body.permission
-              : undefined,
+          permission: body.permission ?? undefined,
           cwd: typeof body.cwd === 'string' ? body.cwd : undefined,
           agent: typeof body.agent === 'string' ? body.agent : undefined,
           acceptLanguage: typeof req.headers['accept-language'] === 'string' ? req.headers['accept-language'] : undefined,
@@ -1799,6 +1809,7 @@ export function createHttpServer(deps: HttpDeps): Server {
       const offThreads = manager.subscribe((ev) => {
         if (GLOBAL_EVENT_TYPES.has(ev.type)) writeEvent(res, ev);
       });
+      const offActivity = localSessions?.isEnabled() ? deps.loopx?.watchManagedActivity() : undefined;
       // Schedule changes ride the same stream: the list page refreshes like the thread list does.
       const offSchedules = scheduler?.subscribe(() =>
         writeEvent(res, { threadId: '', seq: 0, turnId: null, type: 'schedules.changed', ts: new Date().toISOString(), data: {} }),
@@ -1809,6 +1820,7 @@ export function createHttpServer(deps: HttpDeps): Server {
       );
       return finishStream(req, res, () => {
         offThreads();
+        offActivity?.();
         offSchedules?.();
         offExtensions?.();
       });

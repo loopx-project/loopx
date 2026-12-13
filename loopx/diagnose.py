@@ -12,6 +12,7 @@ from .control_plane.goals.orphaned_goal_state import (
     orphaned_goal_state_gate,
     orphaned_goal_state_projection,
 )
+from .control_plane.quota.effective_action import EffectiveAction
 from .control_plane.scheduler.execution_context import (
     GENERIC_CLI_OUTER_CONTROLLER_SCHEDULER_CONTEXT,
     render_scheduler_execution_args,
@@ -116,12 +117,14 @@ def _agent_commands(
     goal_id: str | None,
     registry_path: Path,
     limit: int,
-    agent_id: str | None,
+    agent_ids: Sequence[str | None],
+    runtime_root_override: str | None,
     available_capabilities: object = None,
     capability_args: str | None = None,
 ) -> list[str]:
-    registry_arg = shlex.quote(str(registry_path))
-    agent_arg = f" --agent-id {shlex.quote(agent_id)}" if agent_id else ""
+    cli = f"loopx --registry {shlex.quote(str(registry_path))}"
+    if runtime_root_override:
+        cli += f" --runtime-root {shlex.quote(runtime_root_override)}"
     caps_arg = (
         capability_args
         if capability_args is not None
@@ -132,19 +135,15 @@ def _agent_commands(
     )
     goal_arg = f" --goal-id {shlex.quote(goal_id)}" if goal_id else ""
     bounded_limit = max(1, limit)
-    commands = [
-        f"loopx --registry {registry_arg} diagnose{goal_arg}{agent_arg}{caps_arg} --limit {bounded_limit}",
-        f"loopx --registry {registry_arg} status{goal_arg}{agent_arg} --limit {bounded_limit}",
-    ]
+    commands = []
+    for agent_id in agent_ids:
+        agent_arg = f" --agent-id {shlex.quote(agent_id)}" if agent_id else ""
+        commands.append(f"{cli} diagnose{goal_arg}{agent_arg}{caps_arg} --limit {bounded_limit}")
+        commands.append(f"{cli} status{goal_arg}{agent_arg} --limit {bounded_limit}")
+        if goal_id:
+            commands.append(f"{cli} --format json quota should-run{goal_arg}{agent_arg}{caps_arg}{scheduler_args}")
     if goal_id:
-        quoted_goal = shlex.quote(goal_id)
-        commands.append(
-            f"loopx --registry {registry_arg} --format json quota should-run "
-            f"--goal-id {quoted_goal}{agent_arg}{caps_arg}{scheduler_args}"
-        )
-        commands.append(
-            f"loopx --registry {registry_arg} history --goal-id {quoted_goal} --limit {bounded_limit}"
-        )
+        commands.append(f"{cli} history{goal_arg} --limit {bounded_limit}")
     return commands
 
 
@@ -156,12 +155,52 @@ def _build_goal_packet(
     registry_path: Path,
     limit: int,
     agent_id: str | None,
+    runtime_root_override: str | None = None,
     available_capabilities: object = None,
     normalized_capabilities: Sequence[str] | None = None,
     capability_args: str | None = None,
 ) -> dict[str, object]:
     goal_id = str((item or {}).get("goal_id") or quota.get("goal_id") or "")
     item_map = item or {}
+    # An unscoped observation alone cannot establish that a host heartbeat is stale.
+    upgrade = _as_mapping(quota.get("automation_prompt_upgrade"))
+    retry_agents: list[str] = []
+    if (
+        agent_id is None
+        and quota.get("effective_action") == EffectiveAction.AUTOMATION_PROMPT_UPGRADE_REQUIRED
+        and upgrade.get("registry_migration_required") is False
+    ):
+        retry_agents = [
+            agent for agent in _as_items(upgrade.get("registered_agents"))
+            if isinstance(agent, str) and agent.strip()
+        ]
+    commands = _agent_commands(
+        goal_id=goal_id or None,
+        registry_path=registry_path,
+        limit=limit,
+        agent_ids=retry_agents[:limit] or [agent_id],
+        runtime_root_override=runtime_root_override,
+        available_capabilities=available_capabilities,
+        capability_args=capability_args,
+    )
+    contract = _compact_interaction_contract(_as_mapping(quota.get("interaction_contract")))
+    if retry_agents:
+        guidance = "Choose the intended registered agent and rerun diagnose with its --agent-id."
+        if len(retry_agents) > limit:
+            guidance += f" Showing {limit} of {len(retry_agents)} agents. Increase --limit for more."
+        quota = {
+            **quota,
+            "reason": "This diagnosis omitted --agent-id. Heartbeat freshness is unknown.",
+            "recommended_action": guidance,
+        }
+        contract["agent_channel"] = {
+            **_as_mapping(contract.get("agent_channel")), "primary_action": guidance,
+        }
+        contract["cli_channel"] = {
+            **_as_mapping(contract.get("cli_channel")),
+            "next_cli_actions": commands,
+            "spend_policy": "No spend. Check quota with the intended registered agent first.",
+        }
     user_summary = _todo_summary(quota, item_map, role="user")
     agent_summary = _todo_summary(quota, item_map, role="agent")
     capabilities = (
@@ -188,7 +227,7 @@ def _build_goal_packet(
         "quota_signals": _compact_quota_signals(quota),
         "agent_id": agent_id,
         "available_capabilities": capabilities,
-        "interaction_contract": _compact_interaction_contract(_as_mapping(quota.get("interaction_contract"))),
+        "interaction_contract": contract,
         "work_lane_contract": dict(_as_mapping(quota.get("work_lane_contract"))),
         "goal_boundary": dict(_as_mapping(quota.get("goal_boundary"))),
         "projection_warnings": {
@@ -198,14 +237,7 @@ def _build_goal_packet(
             "autonomous_replan_obligation": dict(_as_mapping(quota.get("autonomous_replan_obligation"))),
         },
         "agent_reasoning_checklist": AGENT_REASONING_CHECKLIST,
-        "agent_commands": _agent_commands(
-            goal_id=goal_id or None,
-            registry_path=registry_path,
-            limit=limit,
-            agent_id=agent_id,
-            available_capabilities=available_capabilities,
-            capability_args=capability_args,
-        ),
+        "agent_commands": commands,
     }
 
 
@@ -299,6 +331,7 @@ def collect_diagnosis(
             item=item_by_goal.get(current_goal_id),
             quota=quota,
             registry_path=registry_path,
+            runtime_root_override=runtime_root_override,
             limit=limit,
             agent_id=agent_id,
             normalized_capabilities=normalized_capabilities,
@@ -328,6 +361,7 @@ def collect_diagnosis(
             item=selected_item,
             quota={"ok": True, "goal_id": selected_goal_id, "agent_id": agent_id, "should_run": False},
             registry_path=registry_path,
+            runtime_root_override=runtime_root_override,
             limit=limit,
             agent_id=agent_id,
             normalized_capabilities=normalized_capabilities,

@@ -287,6 +287,7 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
         self.hard_timeout_sec = hard_timeout_sec
         self.endpoint_registry = endpoint_registry or AgentEndpointRegistry(store.root)
         self.adapters: dict[str, ChatRuntimeAdapter] = {}
+        self._managed_continuation_checks: dict[str, dict[str, object]] = {}
         self.compacting_history: set[str] = set()
         self.cancelled_turns: set[tuple[str, str]] = set()
         self.turn_event_buffers: dict[tuple[str, str], _TurnEventBuffer] = {}
@@ -535,7 +536,7 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
 
     def steer_queued_turn(
         self, *, session_id: str, queued_turn_id: str, expected_turn_id: str,
-        client_ingress_id: str,
+        client_ingress_id: str, local_web: bool = False,
     ) -> dict[str, Any]:
         """Transfer original queued input under the automatic consumer's fences.
 
@@ -546,24 +547,32 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
 
         self._require_steering_session(session_id)
         return steer_queued_turn(self, session_id=session_id, queued_turn_id=queued_turn_id,
-            expected_turn_id=expected_turn_id, client_ingress_id=client_ingress_id)
+            expected_turn_id=expected_turn_id, client_ingress_id=client_ingress_id, local_web=local_web)
 
     def steer_active_turn(
         self, *, session_id: str, client_ingress_id: str, message: str,
         expected_turn_id: str | None = None, _queued_turn_id: str | None = None,
-        origin: str | None = None,
+        origin: str | None = None, attachments: list[AttachmentPayload] | None = None,
     ) -> tuple[dict[str, Any], bool]:
         """Steer the exact active Codex Turn with durable ingress deduplication."""
         session = self._require_steering_session(session_id)
         with self.store.steering_delivery_lock(session_id, client_ingress_id):
             return self._steer_active_turn(session=session, session_id=session_id,
                 client_ingress_id=client_ingress_id, message=message, expected_turn_id=expected_turn_id,
-                _queued_turn_id=_queued_turn_id, origin=origin)
+                _queued_turn_id=_queued_turn_id, origin=origin, attachments=attachments)
 
     def _steer_active_turn(
         self, *, session: Mapping[str, object], session_id: str, client_ingress_id: str,
         message: str, expected_turn_id: str | None, _queued_turn_id: str | None, origin: str | None,
+        attachments: list[AttachmentPayload] | None = None,
     ) -> tuple[dict[str, object], bool]:
+        from .chat.attachments import steering_images, supports_steering_images
+
+        if attachments and (origin != "web" or not expected_turn_id
+                            or not supports_steering_images(session)):
+            raise ValueError("steering images require a local managed Codex Turn")
+        images, fingerprints = steering_images(attachments)
+
         def fail_ingress(error_code: str, *, record: bool = True) -> NoReturn:
             if record:
                 self.store.update_ingress_receipt(
@@ -576,6 +585,7 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
             client_ingress_id=client_ingress_id,
             mode="live_steering",
             message=message,
+            **({"image_fingerprints": fingerprints} if fingerprints else {}),
             expected_turn_id=expected_turn_id,
         )
         if attached_live_steering_unavailable(session):
@@ -590,7 +600,7 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
             if receipt.get("status") == "failed" and receipt.get("error_code") in STEERING_NOT_DELIVERED_CODES:
                 raise RuntimeError(str(receipt["error_code"]))
             from .capabilities.native_chat.queued_admission import reconcile_steering_delivery
-            recovered = reconcile_steering_delivery(self, session, receipt)
+            recovered = reconcile_steering_delivery(self, session, receipt, attachments=images)
             if recovered is not None:
                 return recovered, False
             raise RuntimeError("live_steering_delivery_unresolved")
@@ -605,7 +615,8 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
         from .chat.oar_chat_adapter import OarChatAdapter
 
         adapter = self.adapters.get(session_id)
-        if not isinstance(adapter, (CodexAppServerAdapter, OarChatAdapter)) or not adapter.healthcheck():
+        if (not isinstance(adapter, (CodexAppServerAdapter, OarChatAdapter))
+                or (images and not isinstance(adapter, CodexAppServerAdapter)) or not adapter.healthcheck()):
             fail_ingress("live_steering_session_not_attached")
         upstream_turn_id = ""
         deadline = time.monotonic() + min(5.0, self.startup_timeout_sec)
@@ -624,7 +635,7 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
         from .capabilities.native_chat.queued_admission import send_native_steering
         turn = send_native_steering(self, adapter, session_id=session_id, active_turn_id=active_turn_id,
             upstream_turn_id=upstream_turn_id, client_ingress_id=client_ingress_id,
-            message=message, queued_turn_id=_queued_turn_id, origin=origin)
+            message=message, queued_turn_id=_queued_turn_id, origin=origin, attachments=images)
         return turn, True
 
     def enqueue_turn(
@@ -1199,12 +1210,16 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
                         self.store.append_event(session_id, turn_id, kind="steward.memory", payload=memory_receipt)
                 except Exception:  # noqa: BLE001 - memory writeback must fail open without breaking Turn completion.
                     pass
-            self.store.finalize_managed_turn_completion(
+            finalized = self.store.finalize_managed_turn_completion(
                 session_id,
                 turn_id,
                 coordination_runtime_root=self.coordination_runtime_root,
             )
             if current_session.get("continue_goal") is True:
+                if native_loopx and native_request.get("work_kind") == "native_turn" and finalized:
+                    from .capabilities.native_chat.steward_monitor_pump import wake_managed_continuation
+                    from .capabilities.native_chat.steward_turn_common import monitor_controller_for
+                    wake_managed_continuation(monitor_controller_for(self), session_id, finalized)
                 try:
                     from .extensions.lark.managed_inbox_steering import (
                         finalize_managed_inbox_mention_turn,

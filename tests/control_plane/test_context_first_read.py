@@ -514,6 +514,20 @@ def pinned_initial_view(payload, directory):
         initial_read_plan={"initial": True, "plan": plan, "capture": capture})
 
 
+def test_first_read_includes_current_caller_guidance(tmp_path, decision):
+    guidance = {"agent_scopes": ["Read the sample."], "permission_rule": "Keep the report private."}
+    decision["interaction_contract"]["agent_channel"]["work_context"]["caller_guidance"] = guidance
+    view = pinned_initial_view(decision, tmp_path)
+    page = read_context_capture(Namespace(
+        capture_file=view["recovery"]["path"], capture_sha256=view["recovery"]["sha256"],
+        format="json", select=None, initial_read=True, offset=0,
+        page_bytes=64000, max_page_output_bytes=64000,
+    ))
+    assert page["ok"] and page["eof"]
+    values = selected_context_values(page["content"])
+    assert values["/interaction_contract/agent_channel/work_context/caller_guidance"] == guidance
+
+
 def test_first_read_keeps_goal_turn_binding_ahead_of_work_context(tmp_path, decision):
     interaction = decision["interaction_contract"]
     action = "loopx quota should-run --runtime-profile codex_cli --turn-instance-id fixture-turn"
@@ -1788,6 +1802,42 @@ def test_initial_read_surfaces_bounded_peer_return_attention_before_long_sources
     assert prefix not in values and prefix + "/items" not in values
     goal_text = "/interaction_contract/agent_channel/work_context/sources/0/content/text"
     assert list(values).index(attention_path) < list(values).index(goal_text)
+
+
+def test_initial_read_surfaces_bounded_incoming_attention_before_long_sources(tmp_path, decision):
+    command = "loopx manager-inbox read --goal-id fixture --agent-id author"
+    read = {"source": "turn_start_capability_hook", "kind": "operator_inbox",
+        "capability_id": "manager-context", "hook_id": "manager.context_inbox",
+        "ordering": "before_work", "command": command}
+    incoming_attention = {"count": 2, "omitted_count": 1, "items": [{
+        "request_id": "c" * 64, "request_revision": 1, "step": "assess_request",
+        "decision": None, "source_agent_id": "steward", "agent_id": "author",
+    }]}
+    items = [{"request_id": f"{index:064x}", "direction": "incoming",
+        "step": "review_request_work", "purpose": "Keep the original evidence. " * 16}
+        for index in range(20)]
+    agenda = {"count_unit": "request", "incoming_count": 20, "outgoing_count": 0,
+        "items": items, "omitted_count": 0, "incoming_attention": incoming_attention,
+        "return_attention": {"count": 0, "items": [], "omitted_count": 0},
+        "scan_complete": True, "unavailable_count": 0, "read_command": command,
+        "instruction": "Read the full current request before acting."}
+    decision.update(should_run=True, normal_delivery_allowed=True, effective_action="normal_run")
+    channel = decision["interaction_contract"]["agent_channel"]
+    channel.update(delivery_allowed=True, must_attempt=True)
+    channel["required_reads"].append(read)
+    sources = channel["work_context"]["sources"]
+    sources.append({**read, "content": {"ok": True, "read_complete": False,
+        "unfinished_delegations": agenda}})
+
+    view = native_context_capture_view(decision, tmp_path)
+    _, values = read_selection(view["first_read_command"])
+    prefix = f"/interaction_contract/agent_channel/work_context/sources/{len(sources) - 1}/content/unfinished_delegations"
+    incoming_path = prefix + "/incoming_attention"
+    assert values[incoming_path] == incoming_attention
+    assert prefix not in values and prefix + "/items" not in values
+    assert prefix + "/return_attention" not in values
+    goal_text = "/interaction_contract/agent_channel/work_context/sources/0/content/text"
+    assert list(values).index(incoming_path) < list(values).index(goal_text)
 
 
 def test_unknown_settlement_plan_is_not_compacted(tmp_path, decision):

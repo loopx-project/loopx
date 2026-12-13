@@ -288,6 +288,93 @@ def _sync_codex_context_if_configured(
     )
 
 
+class NativeFoldRequest(dict[str, object]):
+    """Host-only observations. Neither the wire request nor the model can set these callbacks."""
+
+    def __init__(
+        self, request: Mapping[str, object], *, fold: Mapping[str, object],
+        record_anchor: Callable[[dict[str, object]], None],
+        record_projection: Callable[[dict[str, object]], None],
+    ) -> None:
+        super().__init__(request)
+        self.fold = fold
+        self.record_anchor = record_anchor
+        self.record_projection = record_projection
+
+
+def _native_source_matches(
+    fold: Mapping[str, object], goal_state_root: Path, goal_id: str, agent_id: str,
+) -> bool:
+    """Only the settled task's immutable receipt and original host proof can retire history."""
+    from .journal_store import load_turn_journal, turn_journal_path
+
+    receipt = _as_dict(fold.get("receipt_mu"))
+    source = _as_dict(receipt.get("source_ref"))
+    directory = goal_state_root / "semantic_unit_fold" / "receipts"
+    path = Path(str(source.get("path") or ""))
+    if path.parent != directory or len(path.stem) != 64 or path.suffix != ".json":
+        return False
+    try:
+        if directory.parent.is_symlink() or directory.is_symlink() or path.is_symlink() or not path.is_file():
+            return False
+        raw = path.read_bytes()
+        if hashlib.sha256(raw).hexdigest() != source.get("sha256"):
+            return False
+        record = _as_dict(json.loads(raw))
+        key = str(record.get("turn_key") or "")
+        if path.stem != _sha256_text(key):
+            return False
+        prior = turn_journal_path(goal_state_root.parent.parent, goal_id=goal_id, turn_key=key)
+        if prior.parent.is_symlink() or prior.is_symlink():
+            return False
+        settled = load_turn_journal(prior) or {}
+    except (OSError, ValueError, RecursionError):
+        return False
+    completion = _as_dict(_as_dict(settled.get("writeback")).get("completion"))
+    proof = _as_dict(settled.get("native_revert_anchor"))
+    bounds = _as_dict(fold.get("reclaim_bounds"))
+    return (
+        record.get("goal_id") == goal_id == settled.get("goal_id") and record.get("agent_id") == agent_id
+        and record.get("todo_id") == fold.get("todo_id") == completion.get("todo_id") == receipt.get("todo_id")
+        and record.get("turn_instance_id") == fold.get("turn_instance_id") == receipt.get("turn_instance_id")
+        and record.get("completion_receipt_id") == receipt.get("completion_receipt_id")
+        and settled.get("turn_key") == key and settled.get("status") in {"committed", "scheduler_action_required"}
+        and settled.get("result_kind") == "validated_completion"
+        and _as_dict(settled.get("writeback")).get("ok") is True
+        and _as_dict(settled.get("quota_spend")).get("ok") is True
+        and all(proof.get(k) and proof[k] == bounds.get(k) for k in (
+            "before_turn_id", "native_input_sha256", "native_session_sha256",
+        ))
+    )
+
+
+def native_fold_finalizer(
+    journal: dict[str, object], persist: Callable[[Mapping[str, object]], None],
+    finalize: Callable[[Mapping[str, object]], Mapping[str, object]] | None,
+    *, metadata: Mapping[str, object], goal_state_root: Path, goal_id: str, agent_id: str,
+) -> Callable[[Mapping[str, object]], NativeFoldRequest]:
+    """Bind the current private journal after any epoch input finalization."""
+    def record_projection(fold: dict[str, object]) -> None:
+        journal["semantic_unit_fold"] = fold
+        persist(journal)
+
+    def bind(request: Mapping[str, object]) -> NativeFoldRequest:
+        dispatched = finalize(request) if finalize else request
+        # A previous attempt may have left an older projection in the journal.
+        # Only the current opt-in, rechecked metadata belongs to this launch.
+        fold = _as_dict(metadata.get("semantic_unit_fold"))
+        if (fold.get("operator") == "FoldToReceipt"
+                and not _native_source_matches(fold, goal_state_root, goal_id, agent_id)):
+            fold["reclaim_bounds"] = None
+        return NativeFoldRequest(
+            dispatched, fold=fold,
+            record_anchor=lambda proof: journal.update(native_revert_anchor=proof),
+            record_projection=record_projection,
+        )
+
+    return bind
+
+
 def _apply_fold_to_next_request(
     *,
     request: Mapping[str, object],
@@ -683,6 +770,16 @@ def commit_turn_semantic_unit_fold_after_settlement(
         quiescent = settlement_prep.get("quiescent") is True
         covered_digests = settlement_prep.get("covered_exploratory_digests")
 
+        # Native provenance belongs to the successful host attempt. A configured
+        # verifier anchor (or a host result field) is never a thread/revert grant.
+        if anchor is not None:
+            anchor.pop("native_revert", None)
+            proof = journal.get("native_revert_anchor")
+            completion = _as_dict(_as_dict(journal.get("writeback")).get("completion"))
+            if ("source_ref" not in fold_cfg and "completion_receipt" not in fold_cfg
+                    and isinstance(proof, Mapping) and anchor == journal.get("semantic_unit_anchor")
+                    and anchor == anchors_map.get(todo_id) and completion.get("todo_id") == todo_id):
+                anchor["native_revert"] = dict(proof)
         outcome = _evaluate_semantic_unit_fold(
             fold_req=fold_eval_req,
             anchor=anchor,

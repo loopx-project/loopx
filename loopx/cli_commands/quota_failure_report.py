@@ -428,9 +428,21 @@ def _prepare_quota_failure_reader(limit: int, *, cli_bin: str | None = None) -> 
 
     # Use a short same-user POSIX directory because caller-selected capture and
     # launcher paths can otherwise consume the entire reply.
-    private_capture_uid()
+    uid = private_capture_uid()
     route = _quota_failure_reader_route(cli_bin)
-    directory = Path(mkdtemp(prefix="lx-", dir="/tmp"))
+    try:
+        directory = Path(mkdtemp(prefix="lx-", dir="/tmp"))
+    except OSError:
+        # A workspace-only host can deny /tmp and supply a separate temp
+        # directory. Never let tempfile fall back to the working directory.
+        scratch = Path(os.environ.get("TMPDIR", ""))
+        if not scratch.is_absolute():
+            raise
+        scratch = scratch.resolve(strict=True)
+        parent = scratch.stat()
+        if parent.st_uid != uid or parent.st_mode & 0o022:
+            raise
+        directory = Path(mkdtemp(prefix="lx-", dir=scratch))
     reference = directory / "r"
     # Keep the caller's explicit route for wrappers. When the running
     # release or console script already identifies itself, spell it once.

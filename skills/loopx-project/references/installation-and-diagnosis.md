@@ -118,6 +118,10 @@ If the target goal is known:
 loopx diagnose --goal-id <STABLE_GOAL_ID>
 ```
 
+For a goal with registered agents, select the intended identity and rerun
+`loopx diagnose --goal-id <STABLE_GOAL_ID> --agent-id <REGISTERED_AGENT_ID>`.
+An unscoped query alone cannot establish whether a heartbeat needs repair.
+
 The `diagnose` command is not the final judge. It returns compact
 `status`, `quota should-run`, todo, interaction-contract, and boundary signals
 plus a reasoning checklist. Use those signals as evidence, then answer in your
