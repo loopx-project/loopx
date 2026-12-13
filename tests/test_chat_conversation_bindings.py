@@ -748,6 +748,24 @@ def test_original_history_and_turn_pages_freeze_boundaries_and_scope_fences(ordi
     assert code == 200 and first["message_page"]["turn_id"] == tid
     assert first["selected_turn"] == {"turn_id": tid, "status": "completed", "terminal": True}
     assert first["active_turn"] is None, "The scoped response must not carry another Turn's details"
+    # The client can lose the POST acknowledgement even after the answer was saved.
+    by_client = {"message_limit": 8, "message_order": "tail", "client_turn_id": "selected-original"}
+    status, back = request(path + "?" + urlencode(by_client))
+    assert status == 200 and back["selected_turn"] == first["selected_turn"]
+    assert back["active_turn"] is None and back["messages"] == expected[-8:]
+    for mismatch in ({"session_id": "other"}, {"client_turn_id": "other"}):
+        with monkeypatch.context() as patch:
+            patch.setattr(store, "turn_for_client", lambda *_: {**turn, **mismatch})
+            assert request(path + "?" + urlencode(by_client))[0] == 400
+    for bad in ({"client_turn_id": "missing"}, {"turn_id": tid}, {"report_message_id": "a"},
+                {"task_goal_id": "g", "task_todo_id": "t"}, {"known_history": "1:" + "a" * 64}):
+        assert request(path + "?" + urlencode({**by_client, **bad}))[0] == 400
+    with monkeypatch.context() as patch:
+        patch.setattr(store, "turn_for_client", lambda *_: pytest.fail("invalid history must not read the Session"))
+        for invalid in ("client_turn_id=selected-original", "message_limit=1&client_turn_id=&client_turn_id=other",
+                        "message_limit=201&client_turn_id=other", "message_limit=8&message_order=wrong&client_turn_id=other"):
+            assert request(path + "?" + invalid)[0] == 400
+
     assert len(first["messages"]) == 200 and first["message_page"]["total"] == len(expected) == 203
     cursor = first["message_page"]["next_cursor"]
     store.append_message(sid, role="agent", text="Outside the frozen original prefix", turn_id=tid)

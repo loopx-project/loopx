@@ -14,6 +14,7 @@ from ...control_plane.quota.effective_action import EffectiveAction
 from ...control_plane.runtime.time import parse_timestamp, timestamp_age_at_least
 from ...control_plane.turn_driver.loop_controller import (
     DEFAULT_BOUNDED_PROGRESS_MAX_TURNS,
+    ValidatedTurnReceipt,
     resolve_validated_progress_continuation_step,
 )
 from ...control_plane.work_items.action_selection_contract import action_portfolio_requires_explicit_selection
@@ -521,6 +522,7 @@ def _resolve_managed_advancement_operation_id(
     quota_decision: Mapping[str, Any] | None = None,
     decision_builder: Callable[[str], Mapping[str, Any] | None] | None = None,
     on_wait: Callable[[bool], None] | None = None,
+    on_limit: Callable[[int], None] | None = None,
     recover: Recover | None = None,
     max_turns: int = DEFAULT_BOUNDED_PROGRESS_MAX_TURNS,
 ) -> str | None:
@@ -529,7 +531,7 @@ def _resolve_managed_advancement_operation_id(
         store, actor, base=advancement_turn_id(todo), todo_ids={str(todo.get("todo_id") or "")},
         decision_for=lambda _, turn: quota_decision if quota_decision is not None else (
             decision_builder(turn) if decision_builder is not None else None
-        ), max_turns=max_turns, on_wait=on_wait, recover=recover,
+        ), max_turns=max_turns, on_wait=on_wait, on_limit=on_limit, recover=recover,
     )
 
 
@@ -630,6 +632,7 @@ def _next_advancement(
     on_retained: Callable[[str, Mapping[str, Any], bool], None] | None = None,
     decision_for: Callable[[str, str], Mapping[str, Any] | None],
     on_wait: Callable[[bool], None] | None = None,
+    on_limit: Callable[[int], None] | None = None,
     recover: Recover | None = None,
     max_turns: int = DEFAULT_BOUNDED_PROGRESS_MAX_TURNS,
 ) -> str | None:
@@ -660,6 +663,19 @@ def _next_advancement(
         if on_retained and step + 1 == max_turns:
             on_retained(operation, latest, True)
     else:
+        # All automatic slots for this revision were used. This only describes
+        # the stop and must never grant another attempt or claim task completion.
+        last = _completed_native_execution(attempts[-1][1]) if attempts and on_limit else None
+        if last and on_limit:
+            try:
+                final = ValidatedTurnReceipt.from_execution(last)
+            except (ValueError, TypeError, KeyError, OSError, RuntimeError):
+                return None
+            if (final.result_kind == "validated_progress"
+                    and final.lineage.get("goal_id") == actor.get("goal_id")
+                    and final.lineage.get("agent_id") == actor.get("agent_id")
+                    and final.lineage.get("todo_id") in todo_ids):
+                on_limit(max_turns)
         return None
     # Neutral operations can alternate tasks. Qualify actual receipts separately
     # so no task ever supplies another task's progress, admission or lineage.
@@ -936,6 +952,9 @@ def advance_idle_session(service: ManagedSessionTurn, actor: dict[str, Any]) -> 
         )
     ]
 
+    def reached_limit(limit: int) -> None:
+        record_check(service.controller, session, "turn_limit", max_turns=limit)
+
     def retained_wait(read_only: bool) -> None:
         record_check(service.controller, session, "retained_wait", **({"task_read_only": True} if read_only else {}))
 
@@ -948,7 +967,7 @@ def advance_idle_session(service: ManagedSessionTurn, actor: dict[str, Any]) -> 
     def operation_for(row: dict[str, object], *, allow_retry: bool) -> str | None:
         tid = str(row["todo_id"])
         return _resolve_managed_advancement_operation_id(
-            service.store, actor, row, on_wait=retained_wait,
+            service.store, actor, row, on_wait=retained_wait, on_limit=reached_limit,
             recover=recovery_probe(service, actor, todo_id=tid) if allow_retry else None,
             decision_builder=lambda turn_id: decision_for(tid, turn_id),
         )
@@ -983,7 +1002,7 @@ def advance_idle_session(service: ManagedSessionTurn, actor: dict[str, Any]) -> 
 
             operation = _next_advancement(
                 service.store, actor, base=base, todo_ids=set(revisions),
-                decision_for=decision_for, on_wait=retained_wait,
+                decision_for=decision_for, on_wait=retained_wait, on_limit=reached_limit,
                 recover=recovery_probe(service, actor, choices=revisions),
                 on_retained=retain,
             )

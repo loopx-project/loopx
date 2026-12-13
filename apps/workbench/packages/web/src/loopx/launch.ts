@@ -11,6 +11,7 @@ export interface AgentHandoff {
   source: { goalId: string; agentId: string; goalInstanceId: string | null };
   sessionId?: string;
   turnId?: string;
+  priorPreparationTurnIds?: string[];
   model: string;
   effort: string;
 }
@@ -46,6 +47,16 @@ export interface GoalBinding {
   goalInstanceId: string | null;
   workspace: string;
   permission: GoalPermission;
+}
+
+/** Link views can open a bound receiver, never a directory or an unconfirmed replacement. */
+export function hasLinkedReceiver(binding?: GoalBinding | null): boolean {
+  if (!binding) return false;
+  const { handoff, managedLaunch } = binding;
+  if (handoff) return Boolean(handoff.phase === 'completed' && handoff.sessionId?.trim()
+    && handoff.source.agentId && handoff.source.goalId === binding.goalId
+    && handoff.source.goalInstanceId === binding.goalInstanceId);
+  return Boolean(binding.managedAgentId && managedLaunch?.sessionId?.trim());
 }
 
 /** The binding a thread carries when it is a Goal conversation; absent on an ordinary thread. */

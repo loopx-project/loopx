@@ -1045,6 +1045,48 @@ def _qualified_progress_execution(
     return payload
 
 
+def test_final_automatic_progress_is_distinct_from_an_empty_queue(monkeypatch):
+    service = Mock()
+    service.controller._managed_continuation_checks = {}
+    service.controller.registry_path = None
+    service.store.load_session.return_value = {"continue_goal": True}
+    actor = {"schema_version": "loopx_managed_session_actor_v0", "goal_id": "g1",
+             "agent_id": "worker", "session_id": "original"}
+    task = {"todo_id": "todo_1", "claimed_by": "worker", "task_class": "advancement_task", "status": "open"}
+    rows = [task]
+    monkeypatch.setattr(continuation, "native_agent_todos", lambda *_: rows)
+    guard = {"should_run": True, "effective_action": "normal_run", "selected_todo": task,
+             "action_portfolio": {"selection_policy": {"requires_explicit_turn_binding": True}}}
+    monkeypatch.setattr(continuation, "_should_run_guard", lambda *_a, **_kw: guard)
+    limit = continuation.DEFAULT_BOUNDED_PROGRESS_MAX_TURNS
+    for choice in (False, True):
+        if choice:
+            rows.append({**task, "todo_id": "todo_2"})
+        # The neutral choice can settle a different Todo from the one suggested by quota.
+        selected = rows[-1]["todo_id"]
+        success = _qualified_progress_execution(todo_id=selected)
+
+        def previous(session, client):
+            assert session == actor["session_id"]
+            if choice and not client.startswith("managed.advancement.choice."):
+                return None
+            return {"status": "completed", "response": {"native_loopx": success}}
+
+        service.store.turn_for_client.side_effect = previous
+        assert continuation.advance_idle_session(service, actor) is None
+        observed = continuation.continuation_status(service.controller, actor)
+        assert observed["state"] == "turn_limit" and observed["max_turns"] == limit
+        assert "todo_id" not in observed
+        running = continuation.continuation_status(service.controller, {**actor, "active_turn_id": "live"})
+        assert running["state"] == "running" and "max_turns" not in running
+        for invalid in ({"agent_id": "foreign"}, {"goal_id": "foreign"}, {"todo_id": "other"},
+                        {"include_settlement": False}, {"scheduler_completed": False}):
+            success = _qualified_progress_execution(**{"todo_id": selected, **invalid})
+            assert continuation.advance_idle_session(service, actor) is None
+            assert continuation.continuation_status(service.controller, actor)["state"] != "turn_limit"
+    service.submit.assert_not_called()
+
+
 def test_managed_continuation_delegates_validated_progress_chain_to_loop_controller():
     from loopx.capabilities.native_chat.steward_monitor_turns import advancement_turn_id
     from loopx.capabilities.native_chat.steward_turn_common import native_steward_client_id
