@@ -29,13 +29,13 @@ function failure(err: unknown) {
   }
 }
 
-export function cadenceLabel(cadence: HandoffCadence) {
+export function cadenceLabel(cadence: HandoffCadence, { showNext = true } = {}) {
   const minutes = cadence.minIntervalMinutes;
   if (!minutes) return t('loopx.handoff.adaptive');
   const unit = minutes % 60 === 0 ? 'hour' : 'minute';
   const value = unit === 'hour' ? minutes / 60 : minutes;
   const duration = new Intl.NumberFormat(localeTag(), { style: 'unit', unit, unitDisplay: 'long' }).format(value);
-  const next = cadence.eligibleNow === false && cadence.nextEligibleAtMs
+  const next = showNext && cadence.eligibleNow === false && cadence.nextEligibleAtMs
     ? new Date(cadence.nextEligibleAtMs).toLocaleString(localeTag(), { dateStyle: 'short', timeStyle: 'short' }) : null;
   return t('loopx.handoff.minimum', duration) + (next ? ' · ' + t('loopx.handoff.earliest', next) : '');
 }

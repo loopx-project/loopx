@@ -170,3 +170,92 @@ test('a long cadence is never labeled stalled while an unavailable checkout gets
     { text: tr('loopx.handoff.retainedWait'), retry: false });
   assert.equal(continuationNotice(undefined, now), null);
 });
+
+test('the managed reader keeps the receiver status and its actions together outside the scrolling messages', async t => {
+  const { ManagedConversation } = await import('../src/components/OriginalConversations');
+  const { t: tr, formatDateTime, localeTag } = await import('../src/i18n');
+  const prior = Object.getOwnPropertyDescriptor(globalThis, 'React');
+  Object.assign(globalThis, { React });
+  t.after(() => {
+    if (prior) Object.defineProperty(globalThis, 'React', prior);
+    else Reflect.deleteProperty(globalThis, 'React');
+  });
+  const nextAt = Date.now() + 720 * 60_000;
+  let enabled = true;
+  const messages = Array.from({ length: 32 }, (_, i) => ({
+    role: i === 3 || i === 31 ? 'error' : 'agent', turn_id: 'step-' + i,
+    message_id: String(i), text: 'Delivery ' + i, created_at: new Date().toISOString(),
+  }));
+  t.mock.method(globalThis, 'fetch', async (path: string, init: RequestInit) => {
+    if (init.method === 'POST') {
+      assert.equal(path, '/api/loopx/api/chat/sessions/received/native-turn');
+      enabled = JSON.parse(String(init.body)).continue_goal;
+      return Response.json({ ok: true, continue_goal: enabled });
+    }
+    assert.equal(init.method ?? 'GET', 'GET');
+    if (path === '/api/loopx/agent-handoff/external') return Response.json({
+      handoff, cadence: { minIntervalMinutes: 720, eligibleNow: false, nextEligibleAtMs: nextAt - 60_000 },
+    });
+    if (path.includes('/native-turn?')) return Response.json({
+      ok: true, session_id: 'received', managed_agent_id: 'editor', available: true, continue_goal: enabled,
+      continuation: { state: 'scheduled', next_eligible_at_ms: nextAt, checked_at_ms: Date.now() },
+    });
+    if (path.endsWith('?goal_id=book&managed_agent_id=editor')) return Response.json({
+      ok: true, schema_version: 'loopx_chat_session_list_v1', goal_id: 'book', managed_agent_id: 'editor',
+      goal_instance_id: 'edition', sessions: [session],
+    });
+    assert.equal(path, '/api/loopx/api/chat/sessions/received');
+    return Response.json({ ok: true, session, schema_version: 'loopx_chat_store_v1', messages });
+  });
+  let ui!: ReactTestRenderer;
+  await act(async () => {
+    ui = create(React.createElement(ManagedConversation, {
+      handoff, threadId: 'external', active: true, token: 'test', onSource() {},
+    }));
+  });
+  t.after(async () => { await act(async () => ui.unmount()); });
+  const bar = ui.root.findByProps({ role: 'group', 'aria-label': tr('loopx.handoff.managed') });
+  assert.ok(bar.findAllByType('button').some(item => item.children.includes(tr('loopx.attached.source'))));
+  assert.equal(bar.findByProps({ role: 'switch' }).props['aria-checked'], true);
+  assert.ok(bar.findByProps({ 'data-managed-advance': 'true' }));
+  assert.equal(bar.findAllByType('ol').length, 0);
+  assert.equal(ui.root.findByProps({ className: 'original-messages' }).findAllByType('li').length, 32);
+  const older = ui.root.findAllByProps({ className: 'original-prior-error' });
+  assert.equal(older.length, 1);
+  assert.ok(older[0].findByType('p').children.includes('Delivery 3'));
+  assert.equal(older[0].props.open, undefined);
+  const latest = ui.root.findByProps({ className: 'original-messages' }).findAllByType('li').at(-1)!;
+  assert.equal(latest.findAllByType('details').length, 0);
+  assert.ok(latest.findByProps({ className: 'goal-failure' }).children.includes('Delivery 31'));
+  const hours = new Intl.NumberFormat(localeTag(), { style: 'unit', unit: 'hour', unitDisplay: 'long' });
+  assert.equal(bar.findByProps({ className: 'agent-handoff-cadence' }).children.join(''), tr('loopx.handoff.minimum', hours.format(12)));
+  const schedule = () => bar.findByProps({ role: 'status' }).findByType('span').children.join('');
+  assert.equal(schedule(), tr('loopx.handoff.earliest', formatDateTime(nextAt)));
+  // Older Core responses can omit the preparation flag. A fresh check still follows re-enabling.
+  await act(async () => { bar.findByProps({ role: 'switch' }).props.onClick(); });
+  assert.equal(bar.findAllByProps({ role: 'status' }).length, 0);
+  await act(async () => { bar.findByProps({ role: 'switch' }).props.onClick(); });
+  assert.equal(schedule(), tr('loopx.handoff.earliest', formatDateTime(nextAt)));
+});
+
+test('a recent native reply ends its long submission without renewing unrelated or expired checks', async () => {
+  const { continuationNotice } = await import('../src/components/OriginalConversations');
+  const { t: tr } = await import('../src/i18n');
+  const now = Date.UTC(2031, 0, 2, 2);
+  const checkedAt = now - 17 * 60_000;
+  const check = { state: 'submitted', checkedAt, nextAt: null, worktree: true, action: null };
+  const prompt = { id: 'u', role: 'user', origin: 'native_loopx', turnId: 'run', text: 'check',
+    createdAt: new Date(checkedAt - 25).toISOString() } as const;
+  const reply = { id: 'a', role: 'agent', turnId: 'run', text: 'done', createdAt: new Date(now - 1_000).toISOString() } as const;
+  const stale = { text: tr('loopx.handoff.outdated'), retry: true };
+  assert.deepEqual(continuationNotice(check, now, [prompt, reply]), { text: tr('loopx.handoff.nextCheck'), retry: false });
+  assert.deepEqual(continuationNotice(check, now + 180_000, [prompt, reply]), stale);
+  assert.deepEqual(continuationNotice({ ...check, state: 'admission_failed' }, now, [prompt, reply]), stale);
+  for (const messages of [
+    [], [reply], [{ ...prompt, origin: undefined }, reply], [prompt, { ...reply, turnId: 'elsewhere' }],
+    [prompt, { ...reply, role: 'error' as const }], [prompt, { ...reply, createdAt: null }],
+    [prompt, { ...reply, createdAt: new Date(now + 1).toISOString() }],
+    [{ ...prompt, createdAt: new Date(checkedAt + 10).toISOString() }, reply],
+    [prompt, { ...reply, createdAt: new Date(checkedAt - 10).toISOString() }],
+  ]) assert.deepEqual(continuationNotice(check, now, messages), stale);
+});

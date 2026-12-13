@@ -4108,6 +4108,8 @@ export const en: Messages = {
   'loopx.handoff.cadenceError': 'Unable to verify the Goal schedule. Try again.',
   'loopx.handoff.activationError': 'The source is off. Resume the handoff to verify managed continuation.',
   'loopx.handoff.preparationError': 'Could not prepare the managed workspace or verify continuation. Check the Goal repository and retry.',
+  'loopx.handoff.nextCheck': 'Reply received. Waiting for the next check.',
+  'loopx.handoff.priorError': 'Earlier turn failed',
   'loopx.handoff.checkContinuation': 'Checking continuation',
   'loopx.handoff.loginWait': 'Waiting for the model account. LoopX will retry automatically.',
   'loopx.handoff.waiting': 'Waiting for the next check',
