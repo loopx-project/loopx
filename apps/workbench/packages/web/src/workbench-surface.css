@@ -4897,6 +4897,8 @@
 .goals-row:has(.goals-row-actions) .goals-row-meta { padding-inline-end: 152px; }
 .goals-row:has(.goals-row-actions):not(:has(.goals-row-steward)) .goals-row-meta { padding-inline-end: 76px; }
 .goals-row:has(.goals-row-actions) .goals-row-head:last-child { margin-bottom: 35px; }
+.goals-row-meta[data-dispatch] { flex-wrap: wrap; row-gap: 4px; }
+.goals-row-meta[data-dispatch] .goals-meta-summary { white-space: normal; text-wrap: balance; }
 .goals-row-meta > span:first-child { overflow: hidden; text-overflow: ellipsis; }
 .goals-meta-progress { flex: none; }
 .goals-micro { display: flex; gap: 3px; width: 45px; }

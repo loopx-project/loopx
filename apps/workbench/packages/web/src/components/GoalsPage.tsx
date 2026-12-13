@@ -11,7 +11,7 @@ import {
   type GoalsDirectoryItem,
   type GoalsPageFilter,
 } from '../loopx/goals-page';
-import { isPlaceholderGoalText } from '../loopx/goal-summary';
+import { isPlaceholderGoalText, progressSegments } from '../loopx/goal-summary';
 import type { LoopxAttention, LoopxGoal } from '../loopx/status';
 import { timeAgo } from '../sessions';
 import { IconAlertTriangle, IconCheckCircle, IconPause, IconClose, IconSideChat, IconPlus, IconSearch, IconTarget } from './icons';
@@ -209,7 +209,8 @@ export function GoalsPage({
       ) : (
         <ul className="goals-list" data-testid="goals-list">
           {visible.map(item => {
-            const Status = BUCKET_ICONS[item.bucket];
+            const bucket = filter === 'running' ? 'running' : item.bucket;
+            const Status = BUCKET_ICONS[bucket];
             const disambiguator = duplicateSuffixes.get(item.goal.goalId);
             const relTime = item.updatedAt ? timeAgo(item.updatedAt, now) : '';
             const progress = item.progress && item.progress.total >= 2 ? item.progress : null;
@@ -217,28 +218,27 @@ export function GoalsPage({
               ? item.status?.label : null;
             const singleTask = item.progress?.total === 1 && !item.progress.done && !isPlaceholderGoalText(item.goal.objective);
             const summary = item.summary || (!status && singleTask ? t('mainConv.decision.footerTodos', 1) : null);
-            const segments = Math.min(progress?.total ?? 0, 6);
             return (
-              <li key={item.goal.goalId} className="goals-row" data-goal-row={item.goal.goalId} data-bucket={item.bucket}>
+              <li key={item.goal.goalId} className="goals-row" data-goal-row={item.goal.goalId} data-bucket={bucket}>
                 <button type="button" className="goals-row-trigger" data-testid={`goals-row-${item.goal.goalId}`}
                   onClick={() => (onOpenGoalDetail ?? onOpenGoal)(item)}>
                   <span className="goals-row-state">
-                    <Status size={16} />{t(FILTER_LABELS[item.bucket])}
+                    <Status size={16} />{t(FILTER_LABELS[bucket])}
                     {relTime && <time className="goals-row-time" dateTime={item.updatedAt ?? undefined}>{relTime}</time>}
                   </span>
                   <span className="goals-row-head">
                     <strong className="goals-row-title" title={item.title}>{item.title}</strong>
                     {disambiguator && <span className="goals-row-disambig">{disambiguator}</span>}
                   </span>
-                  {(status || summary || progress) && <span className="goals-row-meta">
+                  {(status || summary || progress) && <span className="goals-row-meta" data-dispatch={item.goal.executionTasks ? true : undefined}>
                     {status && <span>{status}</span>}
                     {summary && <span className="goals-meta-summary" title={summary}>{summary}</span>}
                     {progress && <span className="goals-meta-progress"
-                      aria-label={t('loopx.overview.todoProgress', progress.done, progress.total)}>
+                      aria-label={t(item.goal.executionTasks ? 'loopx.delivery.ratio' : 'loopx.overview.todoProgress', progress.done, progress.total)}>
                       {progress.done}/{progress.total}
                       <span className="goals-micro" aria-hidden="true">
-                        {Array.from({ length: segments }, (_, i) =>
-                          <i key={i} data-done={(i + 1) * progress.total <= progress.done * segments || undefined} />)}
+                        {progressSegments(progress.done, progress.total, 6).map((done, i) =>
+                          <i key={i} data-done={done || undefined} />)}
                       </span>
                     </span>}
                   </span>}

@@ -2,7 +2,7 @@ import type { Thread } from '../api';
 import { t } from '../i18n';
 import { gateCounts } from './acceptance';
 import { goalConversation, type GoalSection } from './goal-navigation';
-import { goalDisplayTitle, goalStatusInfo, goalTodoProgress, isPlaceholderGoalText, selectGoalSummary, type GoalStatusBadge, type GoalTodoProgress } from './goal-summary';
+import { executionSummary, goalDisplayTitle, goalStatusInfo, goalTodoProgress, isPlaceholderGoalText, selectGoalSummary, type GoalStatusBadge, type GoalTodoProgress } from './goal-summary';
 import { countHostTurnStates, needsYouGoalIds, sortGoalTree, type LoopxAttention, type LoopxGoal } from './status';
 
 /** Local UI filter category for the dedicated Goals directory page. */
@@ -77,6 +77,7 @@ export function isGoalNeedsYou(
   boundThread?: Thread | null,
 ): boolean {
   if (isGoalPaused(goal) || isFinished(goal)) return false;
+  if (goal.executionTasks?.failed || goal.executionTasks?.awaitingReview) return true;
   const inAttention = needsIds
     ? needsIds.has(goal.goalId)
     : Boolean(attention && (attention.userTodos.open > 0 || attention.waitingOn === 'user' || attention.waitingOn === 'owner'));
@@ -146,25 +147,30 @@ export function buildGoalsDirectory(
     const att = attentionById.get(goal.goalId) ?? null;
     const boundThread = goalConversation(goal.goalId, liveThreads);
     const status = goalStatusInfo({ goal, attention: att });
+    const tasks = goal.executionTasks;
     const title = goalDisplayTitle(goal.title, goal.objective) || goal.goalId;
     const isPaused = isGoalPaused(goal);
     const finished = isFinished(goal);
     const needsYou = isGoalNeedsYou(goal, att, needsIds, status, boundThread);
-    const live = !isPaused && (goal.activeRun || countHostTurnStates(goal.hostTurns).live > 0 || boundThread?.status === 'running');
+    const live = !isPaused && (tasks?.running || goal.activeRun || countHostTurnStates(goal.hostTurns).live > 0 || boundThread?.status === 'running');
     const bucket = finished ? 'done' : needsYou ? 'needs_you' : live ? 'running' : 'idle';
     const tree = directoryTree(goal);
     const gates = tree?.gates.length ? gateCounts(tree) : null;
+    const dispatchSummary = executionSummary(tasks, true);
     const summary = !isPaused && tree?.pendingOwnerGate
       ? t('loopx.distance.headline.awaitingOwner')
-      : gates && !needsYou
+      : dispatchSummary ?? (gates && !needsYou
         ? t('loopx.accept.tree.gatesSummary', gates.passed, gates.total)
         : selectGoalSummary(title, [
+          goal.latestProgress,
           needsYou ? att?.topTodo?.text : null, goal.latestOutcome, att?.nextAction, att?.topTodo?.text, goal.objective,
-        ].map(value => value && goalDisplayTitle(value)));
-    // Do not put a competing Todo fraction beside acceptance progress.
-    const progress = gates ? null : goalTodoProgress(null, att);
+        ].map(value => value && goalDisplayTitle(value))));
+    // Do not put a competing Todo fraction beside acceptance progress when no dispatched work is tracked.
+    const progress = tasks?.total ? {
+      done: tasks.completed, total: tasks.total, percent: Math.round(100 * tasks.completed / tasks.total),
+    } : gates ? null : goalTodoProgress(null, att);
     const registeredAgents = goal.registeredAgents ?? [];
-    const updatedAt = newestTimestamp([att?.lastActivityAt, boundThread?.updatedAt, goal.updatedAt]);
+    const updatedAt = newestTimestamp([tasks?.updatedAt, goal.progressAt, att?.lastActivityAt, boundThread?.updatedAt, goal.updatedAt]);
 
     return {
       goal,
@@ -198,10 +204,18 @@ export function buildGoalsDirectory(
     .map((entry) => entry.item);
 }
 
+// A live worker can coexist with a blocked sibling. Keep the attention badge and both filters.
+function alsoRunning(item: GoalsDirectoryItem) {
+  return item.bucket === 'needs_you' && !!item.goal.executionTasks?.running;
+}
+
 /** Count Goals per filter bucket for segmented filter tab badges. */
 export function countGoalsByFilter(items: readonly GoalsDirectoryItem[]): GoalsFilterCounts {
   const counts = { all: items.length, needs_you: 0, running: 0, idle: 0, done: 0 };
-  for (const item of items) counts[item.bucket]++;
+  for (const item of items) {
+    counts[item.bucket]++;
+    if (alsoRunning(item)) counts.running++;
+  }
   return counts;
 }
 
@@ -213,7 +227,7 @@ export function filterGoalsDirectory(
 ): GoalsDirectoryItem[] {
   const q = query.trim().toLocaleLowerCase();
   return items.filter((item) => {
-    if (filter !== 'all' && item.bucket !== filter) return false;
+    if (filter !== 'all' && item.bucket !== filter && !(filter === 'running' && alsoRunning(item))) return false;
     if (!q) return true;
     const objective = item.goal.objective && !isPlaceholderGoalText(item.goal.objective)
       ? item.goal.objective

@@ -6,7 +6,7 @@ import { t } from '../i18n';
 import type { AcceptanceTreeView, Gap } from './acceptance';
 import type { LoopxGoalDetail, LoopxTodoItem } from './goal-detail';
 import type { GoalSection } from './goal-navigation';
-import { isPlaceholderGoalText, isRedundantGoalSummary, repeatsCompletion } from './goal-summary';
+import { executionNext, isPlaceholderGoalText, isRedundantGoalSummary, repeatsCompletion } from './goal-summary';
 import type { LoopxGoal } from './status';
 import { isTaskDone, type TodoDetail } from './tasks';
 
@@ -98,7 +98,7 @@ export function goalHome(detail: LoopxGoalDetail | null, goal: LoopxGoal | undef
   const taskTitle = (item: LoopxTodoItem) => item !== user && initial(item) ? t('loopx.home.slice') : item.text;
   const repeated = completion && unverified?.id === 'completion' && unverified.title === completion;
   const check = t('loopx.accept.title');
-  const tasks = t('loopx.tabTasks');
+  const taskLabel = t('loopx.tabTasks');
 
   const checks = [failed, unverified].flatMap(row => row ? [{ cells: [
     [t(row.verdict === 'failed' ? 'loopx.accept.status.failed' : 'loopx.accept.status.unverified'), row.title].join(' · '),
@@ -128,15 +128,30 @@ export function goalHome(detail: LoopxGoalDetail | null, goal: LoopxGoal | undef
   if (failed) add(`failed:${failed.id}`, t('loopx.home.failed'), failed.title, 'acceptance', check, failed.title, { table }, { acceptance: { gateId: failed.id } });
   if (user) addTask('user', user, 'user');
   else if (detail.userTodos.open > 0) add('user', t('loopx.distance.blocker.userTodos', detail.userTodos.open),
-    t('loopx.home.userReason'), 'tasks', tasks, t('loopx.distance.blocker.userTodos', detail.userTodos.open));
+    t('loopx.home.userReason'), 'tasks', taskLabel, t('loopx.distance.blocker.userTodos', detail.userTodos.open));
+  const data = observations?.goal.id === detail.goalId ? observations : undefined;
+  const tasks = data?.executionTasks;
+  const progress = data?.latestProgress;
+  const delivery = executionNext(tasks);
+  if (delivery) {
+    const { item } = delivery;
+    add('dispatch:' + item.id, delivery.title, item.errorMessage || item.resultSummary || progress || item.agent,
+      'draft', taskLabel, item.title);
+  }
+  if (!delivery) {
+    const check = data?.deliveryChecks?.find(row => row.source === 'core' && row.group !== 'other' && row.group !== 'completed');
+    if (check) {
+      const action = check.group === 'failed' ? 'fix' : check.group === 'awaitingReview' ? 'verify' : 'follow';
+      add('todo:' + check.id, t(`loopx.delivery.${action}`, check.title), taskLabel, 'tasks', taskLabel, check.title);
+    }
+  }
   if (gap?.reason) add('gap', gap.resolutionHint || t('loopx.home.gap'), gap.reason, 'acceptance', check, gap.reason, { table }, { acceptance: { gap } });
   if (next && !isRedundantGoalSummary(agent?.text, next)) add('core', next, t('loopx.home.coreReason'), 'draft', t('loopx.home.core'), next);
-  if (agent) addTask('agent', agent, 'agent');
+  if (agent && !(initial(agent) && (tasks || progress || detail.agentTodos.done))) addTask('agent', agent, 'agent');
   if (unverified) add(`verify:${unverified.id}`, t('loopx.home.verify'), repeated && objective?.includes(completion) ? t('loopx.home.finishReason') : unverified.title,
     'acceptance', check, unverified.title, { table }, { acceptance: { gateId: unverified.id } });
 
   // Only the validated Explore document can supply observations. Surface marks never set task state.
-  const data = observations?.goal.id === detail.goalId ? observations : undefined;
   const finding = data?.evidence?.find(row => row.severity === 'high') ?? data?.evidence?.[0];
   const metric = data?.metric;
   const state = metricReadingState(metric);
@@ -178,16 +193,30 @@ export function goalHome(detail: LoopxGoalDetail | null, goal: LoopxGoal | undef
   const requirement = gap?.evidenceRequired || [pending?.title, pending?.thresholdLabel].filter(Boolean).join(' ');
   const focus = user ?? agent;
   const other = workItems.find(row => row !== agent);
+  const completed = detail.agentTodos.items.find(item => isTaskDone(item.status) && distinct(item.text) && !initial(item));
+  if (tasks || progress) {
+    const last = delivery?.item ?? tasks?.items[0];
+    const evidence = last?.errorMessage || last?.resultSummary || progress || last?.title || '';
+    if (!directions.length) {
+      const remaining = tasks?.items.find(item => item.status !== 'completed');
+      const label = remaining ? t('loopx.delivery.continue', remaining.title) : t('loopx.home.reviewResults');
+      add('results', label, evidence, 'draft', taskLabel, evidence);
+    }
+    const experiment = tasks?.failed ? 'retry' : tasks?.awaitingReview ? 'e2e' : tasks?.running ? 'dependencies' : 'evidence';
+    add('test-delivery', t(`loopx.delivery.${experiment}`), last?.title || evidence, 'draft', taskLabel, evidence);
+    if (!data?.mountedVerifyTree) add('criteria', t('loopx.delivery.criteria'), t('loopx.home.testReason'), 'draft', check, evidence);
+    return { title, heading, objective, directions, scene, reading, hasMetric: !!metric, completed };
+  }
   if (requirement) {
     const proof = repeated && requirement === completion ? t('loopx.home.finish') : t('loopx.home.proof', requirement);
     add('proof', proof, focus ? t('loopx.home.cover', taskTitle(focus)) : t('loopx.home.testReason'),
       'draft', check, requirement, { table, checklist: focus ? [taskBasis(focus, user ? 'user' : 'agent')] : [] });
   } else if (focus && !other) {
-    add('trial', t('loopx.home.trial', taskTitle(focus)), t('loopx.home.trialReason'), 'draft', tasks, focus.text,
+    add('trial', t('loopx.home.trial', taskTitle(focus)), t('loopx.home.trialReason'), 'draft', taskLabel, focus.text,
       { checklist: [taskBasis(focus, user ? 'user' : 'agent')] });
   }
   if (agent && other) add('order', t('loopx.home.parallel'), t('loopx.home.order', taskTitle(agent), taskTitle(other)),
-    'draft', tasks, other.text, { checklist: [agent, other].map(row => taskBasis(row, 'agent')) });
+    'draft', taskLabel, other.text, { checklist: [agent, other].map(row => taskBasis(row, 'agent')) });
   if (other) addTask('other', other, 'agent');
 
   // An objective alone supports questions to try, never a claim that files, results or checks exist.
@@ -196,8 +225,10 @@ export function goalHome(detail: LoopxGoalDetail | null, goal: LoopxGoal | undef
       add(id, label, reason, section, t('loopx.home.summary'), objective);
     const bare = !directions.length;
     const criteria = tree?.gates.length || acceptance?.contract?.checks?.criteria.length ? 'acceptance' : 'draft';
-    if (bare) suggest('slice', t('loopx.home.slice'), t('loopx.home.sliceReason'));
-    suggest('output', t('loopx.home.output'), t('loopx.home.outputReason'), 'files');
+    if (bare && (detail.agentTodos.done || detail.userTodos.done)) suggest('results', t('loopx.home.reviewResults'), t('loopx.home.userReason'));
+    else if (bare) suggest('slice', t('loopx.home.slice'), t('loopx.home.sliceReason'));
+    if (data?.verifySummary?.packStatus === 'absent') suggest('criteria', t('loopx.delivery.criteria'), t('loopx.home.testReason'));
+    else suggest('output', t('loopx.home.output'), t('loopx.home.outputReason'), 'files');
     if (bare || directions.length < 4) suggest('finish', t('loopx.home.finish'), t('loopx.home.finishReason'), criteria);
     if (bare || directions.length < 4) suggest('risk', t('loopx.home.risk'), t('loopx.home.riskReason'));
     if (bare) {
@@ -206,6 +237,5 @@ export function goalHome(detail: LoopxGoalDetail | null, goal: LoopxGoal | undef
       suggest('parallel', t('loopx.home.parallel'), t('loopx.home.parallelReason'));
     }
   }
-  const completed = detail.agentTodos.items.find(item => isTaskDone(item.status) && distinct(item.text) && !initial(item));
   return { title, heading, objective, directions, scene, reading, hasMetric: !!metric, completed };
 }

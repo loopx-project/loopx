@@ -1182,6 +1182,7 @@ export class LoopxService implements LoopxHooks {
     const state = status.status === 'fulfilled' ? status.value : undefined;
     const reply = acceptance.status === 'fulfilled' ? acceptance.value : undefined;
     const trees = reply?.ok === true && reply.goal_id === goalId ? {
+      acceptanceRead: true,
       goal_acceptance_contract: reply.goal_acceptance_contract,
       mounted_verify_tree: reply.mounted_verify_tree,
     } : undefined;
@@ -1193,6 +1194,7 @@ export class LoopxService implements LoopxHooks {
       ...(state.summary ? { summary: state.summary } : {}),
       userTodos: state.userTodos,
       agentTodos: state.agentTodos,
+      acceptance_observation: state.acceptanceObservation,
       ...trees,
     };
   }

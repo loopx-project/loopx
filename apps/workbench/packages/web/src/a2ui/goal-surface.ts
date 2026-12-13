@@ -13,13 +13,14 @@
  * offline), `synthesizeLocalGoalSurface` builds a deterministic one from the Goal's own status,
  * so the page shows live state instead of waiting for it or inventing it.
  */
+import { deliveryChecks, type GoalSurfaceProgress } from '../../../daemon/src/adapters/loopx/goal-progress';
 import {
   safeTreeText, treeLimits, validTreeComponent, type GoalSurfaceAcceptanceTree, type GoalSurfaceMountedVerifyTree,
 } from '../../../daemon/src/a2ui-verify-tree';
 import { formatDateTime, t, type MessageKey } from '../i18n';
 import { en } from '../i18n/locales/en';
 import type { LoopxGoalDetail } from '../loopx/goal-detail';
-import { selectGoalSummary } from '../loopx/goal-summary';
+import { executionNext, executionSummary, selectGoalSummary } from '../loopx/goal-summary';
 import { countHostTurnStates } from '../loopx/status';
 import { isTaskDone } from '../loopx/tasks';
 import { statusWord } from '../loopx/launch';
@@ -37,7 +38,7 @@ export const A2UI_COMPONENT_TYPES = [
   'StatusBanner', 'MetricCard', 'TrendChart',
   'EvidenceList', 'SolutionCompare', 'VisualBeforeAfter', 'DiffPreview',
   'Checklist', 'DataTable', 'HypothesisTree', 'MemoryList',
-  'AcceptanceTreeCard', 'VerifyTreeExplorer', 'ActionBar',
+  'AcceptanceTreeCard', 'VerifyTreeExplorer', 'DeliveryChecks', 'ActionBar',
 ] as const;
 export type A2UIComponentType = (typeof A2UI_COMPONENT_TYPES)[number];
 
@@ -132,6 +133,10 @@ export interface A2UIAcceptanceTreeCard extends A2UIComponentBase {
   tree: { $bind: '/acceptanceTree' };
   compact?: boolean;
 }
+export interface A2UIDeliveryChecks extends A2UIComponentBase {
+  type: 'DeliveryChecks';
+  checks: { $bind: '/deliveryChecks' };
+}
 export interface A2UIVerifyTreeExplorer extends A2UIComponentBase {
   type: 'VerifyTreeExplorer';
   mounted: { $bind: '/mountedVerifyTree' };
@@ -150,7 +155,7 @@ export interface A2UIActionBar extends A2UIComponentBase { type: 'ActionBar'; hi
 export type A2UIComponent =
   | A2UIStack | A2UIGrid | A2UISection | A2UIStatusBanner | A2UIMetricCard | A2UITrendChart
   | A2UIEvidenceList | A2UISolutionCompare | A2UIVisualBeforeAfter | A2UIDiffPreview | A2UIChecklist
-  | A2UIDataTable | A2UIHypothesisTree | A2UIMemoryList | A2UIAcceptanceTreeCard | A2UIVerifyTreeExplorer | A2UIActionBar;
+  | A2UIDataTable | A2UIHypothesisTree | A2UIMemoryList | A2UIAcceptanceTreeCard | A2UIVerifyTreeExplorer | A2UIDeliveryChecks | A2UIActionBar;
 
 export interface A2UISurfaceSpec {
   version: A2UIVersion;
@@ -268,7 +273,7 @@ export interface GoalSurfaceLoop {
   cycleId: string | null;
   cycleStage: StitchCycleStage | null;
 }
-export interface GoalSurfaceDataModel {
+export interface GoalSurfaceDataModel extends GoalSurfaceProgress {
   goal: GoalSurfaceGoal;
   metric?: GoalSurfaceMetric | null;
   secondaryMetric?: GoalSurfaceMetric | null;
@@ -454,6 +459,7 @@ export const CATALOG_SPEC: readonly A2UICatalogEntry[] = [
   { type: 'HypothesisTree', role: 'research', sample: { id: 'custom-hypotheses', type: 'HypothesisTree', items: bind('/hypotheses') } },
   { type: 'MemoryList', role: 'memory', sample: { id: 'custom-memory', type: 'MemoryList', items: bind('/memory') } },
   { type: 'AcceptanceTreeCard', role: 'acceptance', sample: { id: 'custom-acceptance', type: 'AcceptanceTreeCard', tree: bind('/acceptanceTree') } },
+  { type: 'DeliveryChecks', role: 'acceptance', sample: { id: 'custom-delivery', type: 'DeliveryChecks', checks: bind('/deliveryChecks') } },
   { type: 'VerifyTreeExplorer', role: 'acceptance', sample: { id: 'custom-verify', type: 'VerifyTreeExplorer', mounted: bind('/mountedVerifyTree') } },
   { type: 'ActionBar', role: 'action', sample: { id: 'custom-actions', type: 'ActionBar', hint: bind('/goal/recommendedAction'), actions: [{ actionId: 'advance_stage', style: 'primary' }] } },
 ];
@@ -489,6 +495,7 @@ const CATALOG_DESCRIPTION_KEYS: Record<A2UIComponentType, MessageKey> = {
   HypothesisTree: 'a2ui.catalog.desc.HypothesisTree',
   MemoryList: 'a2ui.catalog.desc.MemoryList',
   AcceptanceTreeCard: 'a2ui.catalog.desc.AcceptanceTreeCard',
+  DeliveryChecks: 'a2ui.catalog.desc.DeliveryChecks',
   VerifyTreeExplorer: 'a2ui.catalog.desc.VerifyTreeExplorer',
   ActionBar: 'a2ui.catalog.desc.ActionBar',
 };
@@ -759,7 +766,23 @@ const mountedVerifyTreeShape = recordShape({
   publicPack: nullable(packShape), externalPacks: treeList(packShape, treeLimits.packs),
   totalExternalPacks: revisionShape, totalExternalSuites: revisionShape, unboundExternalPackIds: treeList(treeId, treeLimits.packs),
 });
+const excerptShape = (max: number): Shape => value => typeof value === 'string' && value.length <= max && !/\/data\d+\//.test(value);
+const executionTaskShape = recordShape({ id: idShape, title: excerptShape(180), status: idShape, awaitingReview: boolShape,
+  model: nullable(stringShape), agent: stringShape, updatedAt: stringShape, settledAt: nullable(stringShape),
+  resultSummary: nullable(excerptShape(240)), errorMessage: nullable(excerptShape(180)) });
 const dataFields: Record<string, Shape> = {
+  executionTasks: optional(recordShape({
+    total: revisionShape, running: revisionShape, completed: revisionShape, failed: revisionShape,
+    awaitingReview: revisionShape, updatedAt: stringShape,
+    items: treeList(executionTaskShape, 20), focus: optional(executionTaskShape),
+  })),
+  latestProgress: optional(excerptShape(220)), progressAt: optional(stringShape),
+  deliveryChecks: optional(treeList(recordShape({ id: idShape, title: excerptShape(240), source: oneOf('core', 'dispatch'),
+    group: oneOf('completed', 'failed', 'running', 'awaitingReview', 'other') }), 84)),
+  verifySummary: optional(recordShape({ packStatus: oneOf('attached', 'absent', 'unavailable'),
+    passedGates: revisionShape, totalGates: revisionShape,
+    guards: treeList(recordShape({ reason: excerptShape(240), evidenceRequired: excerptShape(240), todoId: stringShape })),
+  })),
   acceptanceTree: optional(nullable(acceptanceTreeShape)), mountedVerifyTree: optional(nullable(mountedVerifyTreeShape)),
   goal: recordShape({ id: idShape, title: stringShape, sinceDelta: optionalText,
     stage: optional(nullable(oneOf(...GOAL_SURFACE_STAGES))), kind: optionalText, status: optionalText,
@@ -1392,23 +1415,31 @@ export function synthesizeLocalGoalSurface(
   const unreadable = status === 'unknown' || status === 'state_incomplete' || status === 'state_projection_gap' || status === 'run_artifact_missing';
   const finished = ['done', 'completed', 'archived'].includes(status) || detail.activationState === 'archived';
   const live = countHostTurnStates(detail.hostTurns).live > 0;
+  const execution = observations?.executionTasks;
   const stateLabel = finished ? t('loopx.goalsPage.filterDone') : stopped ? t('loopx.stoppedShort')
-    : waitingOnYou ? t('loopx.goalsPage.filterNeedsYou') : live ? t('loopx.goalsPage.filterRunning')
+    : waitingOnYou ? t('loopx.goalsPage.filterNeedsYou') : execution ? executionSummary(execution)
+    : observations?.latestProgress ? t('loopx.delivery.progress') : live ? t('loopx.goalsPage.filterRunning')
     : status === 'active' || status === 'active_state_running' ? t('loopx.goalsPage.filterIdle') : statusWord(status);
   const tone: A2UIStatusTone = waitingOnYou && !stopped && !finished ? 'warn' : unreadable ? 'danger' : stopped ? 'neutral' : 'info';
-  const recommendation = selectGoalSummary(detail.title, [detail.nextAction, detail.recommendedAction]);
+  const recommendation = (!finished && !stopped && !waitingOnYou && !observations?.acceptanceTree?.pendingOwnerGate
+    ? executionNext(execution)?.title : null) ?? selectGoalSummary(detail.title, [detail.nextAction, detail.recommendedAction]);
 
   const dataModel: GoalSurfaceDataModel = {
     goal: {
       id: detail.goalId, title: detail.title, sinceDelta: null, stage, kind: null,
       status: stateLabel,
       recommendedAction: recommendation ?? (waitingOnYou ? t('a2ui.synth.waitingOnYou') : null),
-      todoProgress: todoTotal > 0 ? t('loopx.overview.todoProgress', todoDone, todoTotal) : null,
+      todoProgress: execution ? t('loopx.delivery.ratio', execution.completed, execution.total) : todoTotal > 0 ? t('loopx.overview.todoProgress', todoDone, todoTotal) : null,
     },
     checklist,
     table,
     metric: loop ? (loop.metric ?? null) : observations?.metric ?? null,
     secondaryMetric: loop?.secondaryMetric ?? null,
+    ...(observations?.executionTasks && { executionTasks: observations.executionTasks }),
+    ...(observations?.latestProgress && { latestProgress: observations.latestProgress }),
+    ...(observations?.progressAt && { progressAt: observations.progressAt }),
+    ...(observations?.deliveryChecks && { deliveryChecks: deliveryChecks(rows.map(row => row.item), execution?.items ?? []) }),
+    ...(observations?.verifySummary && { verifySummary: observations.verifySummary }),
     ...(observations?.acceptanceTree && { acceptanceTree: observations.acceptanceTree }),
     ...(observations?.mountedVerifyTree && { mountedVerifyTree: observations.mountedVerifyTree }),
     evidence: observations?.evidence ?? loop?.evidence ?? [],
@@ -1433,8 +1464,11 @@ export function synthesizeLocalGoalSurface(
 
   // The page already names the Goal; the banner leads with where the Goal stands and what is asked of its owner.
   root.push(add('StatusBanner', { tone, title: bind('/goal/status'), subtitle: bind('/goal/recommendedAction') }));
-  if (observations && dataModel.acceptanceTree) root.push(add('AcceptanceTreeCard', { tree: bind('/acceptanceTree'), compact: true }));
+  if (observations && dataModel.acceptanceTree) root.push(add('AcceptanceTreeCard', { tree: bind('/acceptanceTree') }));
   if (observations && dataModel.mountedVerifyTree) root.push(add('VerifyTreeExplorer', { mounted: bind('/mountedVerifyTree') }));
+  if (dataModel.deliveryChecks && (!dataModel.mountedVerifyTree || dataModel.executionTasks || dataModel.verifySummary?.guards.length)) {
+    root.push(add('DeliveryChecks', { checks: bind('/deliveryChecks') }));
+  }
   if (loop && !recommendation && !waitingOnYou && todoTotal > 0 && !checklist.length) {
     // Todos are counted but none was listed: say how many, rather than show an empty list or nothing.
     root.push(add('StatusBanner', { tone: 'neutral', title: bind('/goal/todoProgress') }));

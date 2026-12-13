@@ -554,6 +554,20 @@ pre.gs-json { min-height: 0; max-height: none; border: 0; padding: 4px 0 8px 24p
   display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
 }
 .gs-hero > p { font-size: 14px; color: var(--goal-body); line-height: 1.65; max-width: 82%; }
+.gs-hero > .gs-latest, .goal-home .gs-latest {
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 100%; margin-top: 6px; font-size: 13px;
+}
+.gs-progress { display: flex; align-items: center; gap: 12px; font-size: 13px; margin-top: 6px; color: var(--gs-accent); }
+.gs-progress .goals-micro { width: min(44%, 120px); }
+.gs-delivery h4 { font-size: 13px; font-weight: 550; color: var(--goal-dim); margin: 14px 0 0; }
+.gs-delivery [data-group=failed] h4 { color: var(--gs-serious-ink); }
+.gs-delivery [data-group=awaitingReview] h4 { color: var(--gs-warn-ink); }
+.gs-delivery [data-group=running] h4 { color: var(--gs-accent); }
+.gs-delivery [data-group=completed] h4 { color: var(--goal-green); }
+.gs-delivery .gs-checks { border-inline-start: 1px solid var(--gs-line); padding-inline-start: 12px; margin: 4px 0; }
+.gs-delivery .gs-check-body { padding-inline-start: 0; }
+.gs-delivery .gs-meta { margin: 8px 0 0; }
+.gs-delivery .gs-between .gs-meta { margin: 0; white-space: nowrap; }
 .gs-original, .gs-proof {
   margin-top: 12px; padding: 12px; border-radius: var(--radius-sm); background: var(--gs-panel);
   white-space: pre-wrap; font-size: 14px; line-height: 1.7;

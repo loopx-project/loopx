@@ -4,9 +4,10 @@ import { formatNumber, t } from '../i18n';
 import type { AcceptanceTreeView } from '../loopx/acceptance';
 import type { LoopxGoalDetail } from '../loopx/goal-detail';
 import { goalHome, type HomeDestination, type HomeTarget } from '../loopx/goal-home';
-import { goalDisplayTitle, selectGoalSummary } from '../loopx/goal-summary';
+import { executionNext, executionSummary, goalDisplayTitle, progressSegments, selectGoalSummary } from '../loopx/goal-summary';
 import type { LoopxGoal } from '../loopx/status';
 import { draftQuestion, GoalSource } from './GoalHome';
+import { GoalVerification } from './GoalAcceptance';
 import { GoalHorizon, IdeaArt } from './GoalHomeArt';
 import type { GoalTurns } from './GoalInlineTurns';
 import { GoalArtifact, GoalItemActions } from './GoalItemActions';
@@ -64,18 +65,26 @@ export function GoalSurfaceOverview({ reader, token, detail, data, children }: {
   const finished = ['done', 'completed', 'archived'].includes(status) || goal.activationState === 'archived';
   const gate = turns?.readFailed ? undefined : turns?.turns.find(turn => turn.gate && turn.status === 'needs_user')?.gate;
   const decision = tree?.pendingOwnerGate;
-  const attention = decision || gate || scene === 'decision' ||
+  const tasks = data.executionTasks;
+  const activity = executionSummary(tasks, true);
+  const checks = tree?.gates.length ? t('loopx.accept.tree.gatesSummary',
+    tree.gates.filter(row => row.verdict === 'passed').length, tree.gates.length) : null;
+  const active = !!(activity || data.latestProgress || checks);
+  const attention = tasks?.failed || tasks?.awaitingReview || decision || gate || scene === 'decision' ||
     ['blocked', 'pending_approval', 'awaiting_approval', 'active_state_user_gate', 'active_state_user_todo'].includes(status);
-  const idle = finished || goal.activationState === 'stopped' || status === 'connected_without_run' || status === 'idle';
-  const line = selectGoalSummary(title, [data.goal.recommendedAction, step?.title].map(s => s && goalDisplayTitle(s)));
+  const stopped = goal.activationState === 'stopped' || status === 'stopped';
+  const idle = finished || stopped || (!active && (status === 'connected_without_run' || status === 'idle'));
+  const candidates = active ? [step?.title ?? executionNext(tasks)?.title, data.goal.recommendedAction]
+    : [data.goal.recommendedAction, step?.title];
+  const line = selectGoalSummary(title, candidates.map(s => s && goalDisplayTitle(s)));
   const next = decision ? t('loopx.home.owner') : gate ? goalDisplayTitle(gate.prompt)
-    : finished ? t('loopx.home.reviewResults') : line || t('loopx.home.slice');
-  const proof = decision?.reason || gate?.reasonSummary || (finished ? goal.latestOutcome : step?.evidence)
+    : finished ? t('loopx.home.reviewResults') : line || (active ? t('loopx.home.reviewResults') : t('loopx.home.slice'));
+  const proof = decision?.reason || gate?.reasonSummary || (finished ? goal.latestOutcome : step?.reason || step?.evidence)
     || data.evidence?.[0]?.detail || goal.objective || detail?.recommendedAction;
   const metric = reading && reading.current != null
     ? [reading.label, formatNumber(reading.current), reading.unit, reading.freshness === 'stale' && t('a2ui.metric.stale')].filter(Boolean).join(' ')
     : null;
-  const caption = [data.goal.todoProgress, metric].filter(Boolean).join(' · ') || step?.reason;
+  const caption = active ? metric : [data.goal.todoProgress, metric].filter(Boolean).join(' · ') || step?.reason;
   const open = () => {
     if (decision) onOpen('acceptance', { acceptance: { ownerId: decision.gateId } });
     else if (actions) actions.discuss(t('loopx.tasks.next', next));
@@ -89,7 +98,15 @@ export function GoalSurfaceOverview({ reader, token, detail, data, children }: {
         <IconTarget size={16} />{t('loopx.home.read')}<IconChevron size={14} open={source} />
       </button>
       <h1>{title}</h1>
-      <p role="status">{goalDisplayTitle(data.goal.status || t('loopx.goal.status.unknown'))}</p>
+      <p role="status">{[(!active || finished || stopped) && goalDisplayTitle(data.goal.status || t('loopx.goal.status.unknown')),
+        active && (decision || gate || scene === 'decision') && t('loopx.goalsPage.filterNeedsYou'),
+        activity || checks || (data.latestProgress && t('loopx.delivery.progress'))].filter(Boolean).join(' · ')}</p>
+      {tasks && tasks.total >= 2 && <div className="gs-progress">
+        <span>{t('loopx.delivery.ratio', tasks.completed, tasks.total)}</span>
+        <span className="goals-micro" aria-hidden="true">{progressSegments(tasks.completed, tasks.total, 12).map((done, i) =>
+          <i key={i} data-done={done || undefined} />)}</span>
+      </div>}
+      {data.latestProgress && <p className="gs-latest" title={data.latestProgress}>{data.latestProgress}</p>}
       {source && <div className="gs-original">
         <GoalSource goalId={goal.goalId} token={token} summary={goal.objective || goal.title} />
         {workspace && <p>{t('loopx.goal.workspace')} · <code>{workspace}</code></p>}
@@ -113,6 +130,7 @@ export function GoalSurfaceOverview({ reader, token, detail, data, children }: {
         <IconArrowRight size={17} />
       </button>
     </section>
+    <GoalVerification data={data} detail={detail} tree={tree} />
     {last && (last.status === 'verified' || last.status === 'completed') && !!last.artifacts?.length &&
       <section className="gs-card gs-products">
         <h3 className="gs-title">{goalDisplayTitle(last.evidenceSummary || last.title)}</h3>

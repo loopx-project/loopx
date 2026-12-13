@@ -79,12 +79,12 @@ function assertRejected(label: string, surface: unknown): void {
   if (!result.ok) assert.ok(result.errors.length > 0, `${label}: error details required`);
 }
 
-test('contract has exactly 17 components, 11 actions, and four stages', () => {
-  assert.equal(A2UI_COMPONENT_TYPES.length, 17);
+test('contract has exactly 18 components, 11 actions, and four stages', () => {
+  assert.equal(A2UI_COMPONENT_TYPES.length, 18);
   assert.deepEqual([...A2UI_COMPONENT_TYPES], [
     'Stack', 'Grid', 'Section', 'StatusBanner', 'MetricCard', 'TrendChart', 'EvidenceList',
     'SolutionCompare', 'VisualBeforeAfter', 'DiffPreview', 'Checklist', 'DataTable',
-    'HypothesisTree', 'MemoryList', 'AcceptanceTreeCard', 'VerifyTreeExplorer', 'ActionBar',
+    'HypothesisTree', 'MemoryList', 'AcceptanceTreeCard', 'VerifyTreeExplorer', 'DeliveryChecks', 'ActionBar',
   ]);
   assert.equal(ALLOWED_SURFACE_ACTION_IDS.length, 11);
   assert.ok(ALLOWED_SURFACE_ACTION_IDS.includes('regenerate_surface'));
@@ -121,6 +121,7 @@ test('both catalogs require the exact read-only tree bindings, including in prop
   assert.deepEqual(A2UI_COMPONENT_TYPES, web.A2UI_COMPONENT_TYPES);
   assert.deepEqual(ALLOWED_SURFACE_ACTION_IDS, web.ALLOWED_SURFACE_ACTION_IDS);
   for (const [type, key, path] of [
+    ['DeliveryChecks', 'checks', '/deliveryChecks'],
     ['AcceptanceTreeCard', 'tree', '/acceptanceTree'], ['VerifyTreeExplorer', 'mounted', '/mountedVerifyTree'],
   ]) {
     const fields = { [key]: { $bind: path } };
@@ -176,7 +177,8 @@ test('review binds bounded Core trees and hashes structural changes independentl
     { id: 'verify', type: 'VerifyTreeExplorer', mounted: { $bind: '/mountedVerifyTree' } },
   ]);
   for (const stage of ['explore', 'decide', 'watch'] as const) {
-    assert.equal(synthesizeGoalSurface('g', stage, model).components.some(c => c.type === 'AcceptanceTreeCard' || c.type === 'VerifyTreeExplorer'), false);
+    assert.deepEqual(synthesizeGoalSurface('g', stage, model).components.filter(c => c.type === 'AcceptanceTreeCard' || c.type === 'VerifyTreeExplorer'),
+      review.components.filter(c => c.type.includes('Tree')));
   }
   const hash = computeSurfaceStateHash('review', model);
   for (const change of [{ revision: 4 }, { milestoneStatus: 'passed' }, { pendingOwnerGate: null },

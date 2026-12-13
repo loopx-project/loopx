@@ -23,7 +23,7 @@ import {
   type GoalsPageFilter,
 } from '../src/loopx/goals-page.js';
 import { legacyGoalRoute } from '../src/loopx/goal-navigation.js';
-import { parseLoopxStatus, type LoopxAttention, type LoopxGoal } from '../src/loopx/status.js';
+import { fetchLoopxStatus, parseLoopxStatus, type LoopxAttention, type LoopxGoal } from '../src/loopx/status.js';
 
 (globalThis as unknown as { React: typeof React }).React = React;
 
@@ -445,6 +445,32 @@ test('GoalsPage omits employee jargon, hides 0/1 and boilerplate lines, hides ze
   assert.equal(retries, 1);
 
   await act(async () => { renderer.unmount(); });
+});
+
+test('Goal activity joins by id, counts concurrent attention and execution, and degrades to Core on older hubs', async context => {
+  const ids = ['run', 'review', 'failed', 'mixed', 'answer'];
+  const counts = { total: 4, completed: 3, awaitingReview: 0, failed: 0, running: 1, updatedAt: '2026-10-01' };
+  let available = true;
+  context.mock.method(globalThis, 'fetch', async (url: string) => {
+    if (url.endsWith('status.json')) return Response.json({ run_history: { goals: ids.map(id => ({ id, status: 'connected_without_run' })) } });
+    if (!available) return Response.json({}, { status: 404 });
+    return Response.json({ goals: [
+      { goalId: 'mixed', executionTasks: { ...counts, total: 5, failed: 1 } },
+      { goalId: 'failed', executionTasks: { ...counts, running: 0, failed: 1 } },
+      { goalId: 'review', executionTasks: { ...counts, running: 0, awaitingReview: 1 } },
+      { goalId: 'run', executionTasks: counts },
+      { goalId: 'answer', latestProgress: 'Offline preview tested' },
+    ] });
+  });
+  const read = async () => buildGoalsDirectory((await fetchLoopxStatus()).goals, [], []);
+  const rows = await read();
+  assert.deepEqual(countGoalsByFilter(rows), { all: 5, running: 2, needs_you: 3, idle: 1, done: 0 });
+  assert.deepEqual(filterGoalsDirectory(rows, 'running', '').map(item => item.goal.goalId).sort(), ['mixed', 'run']);
+  assert.equal(rows.find(item => item.goal.goalId === 'answer')?.summary, 'Offline preview tested');
+  assert.deepEqual(rows.find(item => item.goal.goalId === 'run')?.progress, { total: 4, done: 3, percent: 75 });
+  assert.match(rows.find(item => item.goal.goalId === 'review')!.summary!, /待验收/);
+  available = false;
+  assert.equal(countGoalsByFilter(await read()).idle, 5);
 });
 
 test('only live work runs, and noisy idle titles remain searchable alongside their last outcome', () => {

@@ -400,12 +400,12 @@ test('Overview retries reads, reveals the full revision only on demand and keeps
     await click(root().findByProps({ 'data-testid': 'managed-goal-tab-overview' }));
     assert.equal(next(), first[0]);
     await click(button(t('loopx.home.undo')));
-    assert.equal(next(), initial);
+    assert.equal(next(), t('loopx.home.reviewResults'), 'undo restores the current completed task context');
     await click(button(t('loopx.home.adjust')));
     await click(root().findAllByProps({ className: 'goal-home-option' })[0]);
     await click(button(t('loopx.home.adopt')));
     await act(async () => { renderer!.update(page('remote')); });
-    assert.equal(next(), initial, 'a same-named Goal from a different host starts with its own suggestions');
+    assert.equal(next(), t('loopx.home.reviewResults'), 'a same-named Goal from a different host starts with its own suggestions');
     const action = 'Compare bus schedules';
     rows = { active_state_next_action: action, status: 'active_state_user_todo' };
     await click(button(t('loopx.goal.refresh')));

@@ -12,7 +12,7 @@ import { useContext, useEffect, useId, useMemo, useRef, useState, type ReactElem
 import { goalDisplayTitle, isRedundantGoalSummary } from '../loopx/goal-summary';
 import { DiscussItem, GoalArtifact, GoalItemActions } from './GoalItemActions';
 import type { LoopxGoalDetail } from '../loopx/goal-detail';
-import { AcceptanceTreeAdaptiveCard, UnifiedVerifyTreeExplorer } from './GoalAcceptance';
+import { AcceptanceTreeAdaptiveCard, DeliveryChecks, UnifiedVerifyTreeExplorer } from './GoalAcceptance';
 import { formatDate, formatDateTime, formatNumber, t, type MessageKey } from '../i18n';
 import {
   asA2UISurface, validateA2UISurface, validateGoalSurfaceDataModel,
@@ -518,6 +518,9 @@ function Checklist({ component, resolve, ctx, footer }: NodeProps<A2UIChecklist>
   const items = records<GoalSurfaceChecklistItem>(resolve(component.items));
   const tasks = ctx.detail ? [...ctx.detail.userTodos.items, ...ctx.detail.agentTodos.items] : [];
   const goal = goalDisplayTitle(ctx.detail?.title || ctx.data.goal.title);
+  if (ctx.editorial && ctx.data.deliveryChecks && (!ctx.data.mountedVerifyTree || ctx.data.executionTasks)
+    && isA2UIBinding(component.title) && component.title.$bind === '/goal/todoProgress'
+    && items.every(item => tasks.some(row => item.id === row.id || item.id === 'todo-' + row.id))) return <>{footer}</>;
   const heading = ctx.editorial && isA2UIBinding(component.title) && component.title.$bind === '/goal/todoProgress'
     ? t('loopx.tabTasks') : goalDisplayTitle(title);
   return <section className="gs-card gs-tasks">
@@ -670,11 +673,16 @@ export function SurfaceNode({ id, components, ctx }: { id: string; components: R
     case 'DataTable': return <DataTable component={component} resolve={resolve} ctx={ctx} />;
     case 'HypothesisTree': return <HypothesisTree component={component} resolve={resolve} ctx={ctx} />;
     case 'MemoryList': return <MemoryList component={component} resolve={resolve} ctx={ctx} />;
+    // The reader pins native checks above the layout, even if an override omits or collapses them.
+    case 'DeliveryChecks':
+      return ctx.editorial ? null : <DeliveryChecks data={ctx.data} detail={ctx.detail} />;
     case 'AcceptanceTreeCard': {
+      if (ctx.editorial) return null;
       const tree = resolve<GoalSurfaceDataModel['acceptanceTree']>(component.tree);
-      return tree ? <AcceptanceTreeAdaptiveCard tree={tree} compact={component.compact} editorial={ctx.editorial} /> : <Empty>{t('a2ui.acceptance.unavailable')}</Empty>;
+      return tree ? <AcceptanceTreeAdaptiveCard tree={tree} compact={component.compact} /> : <Empty>{t('a2ui.acceptance.unavailable')}</Empty>;
     }
     case 'VerifyTreeExplorer': {
+      if (ctx.editorial) return null;
       const mounted = resolve<GoalSurfaceDataModel['mountedVerifyTree']>(component.mounted);
       return mounted ? <UnifiedVerifyTreeExplorer mounted={mounted} /> : <Empty>{t('a2ui.verify.unavailable')}</Empty>;
     }

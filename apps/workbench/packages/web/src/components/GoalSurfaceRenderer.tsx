@@ -77,7 +77,7 @@ const words = (value: unknown): string | null => (typeof value === 'string' ? va
 // which are actionable in the overview and do not by themselves supply an observation.
 function unobservedExplore({ stage, dataModel: data, surface }: GoalSurfaceDocument) {
   const metric = data.metric;
-  return stage === 'explore' && !data.loop && !data.secondaryMetric &&
+  return stage === 'explore' && !data.executionTasks && !data.latestProgress && !data.loop && !data.secondaryMetric &&
     !data.evidence?.length && !data.solutions?.length && !data.selectedSolutionId &&
     !data.memory?.length && !data.hypotheses?.length && !data.table && !data.pr && !data.visual &&
     !data.goal.recommendedAction && !data.goal.todoProgress && !surface.components.some(node => node.type === 'Checklist') &&
@@ -297,7 +297,7 @@ function GoalSurfaceRenderer({ api, surfaceEvent, hostId = null, token, goalId, 
       });
     });
     return () => { active = false; controller.abort(); };
-  }, [api, hostKey, token, goalId, stage, refreshKey, revision]);
+  }, [api, hostKey, token, goalId, stage, refreshKey, revision, reader?.goal.executionTasks?.updatedAt, reader?.goal.progressAt]);
 
   const ready = load?.kind === 'ready' && load.goalId === goalId && load.hostKey === hostKey ? load : null;
   const failedLoad = load?.kind === 'failed' && load.goalId === goalId && load.hostKey === hostKey ? load : null;
@@ -310,6 +310,7 @@ function GoalSurfaceRenderer({ api, surfaceEvent, hostId = null, token, goalId, 
     const { status, todoProgress, recommendedAction } = projection.dataModel.goal;
     return {
       ...document.dataModel,
+      ...(projection.dataModel.deliveryChecks && { deliveryChecks: projection.dataModel.deliveryChecks }),
       goal: { ...document.dataModel.goal, status, todoProgress, recommendedAction },
       checklist: [
         ...(projection.dataModel.checklist ?? []).map(item => ({ ...item, id: 'todo-' + item.id })),

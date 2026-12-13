@@ -156,7 +156,7 @@ async function main(): Promise<void> {
   manager.sessionIndex = (sessionId) => localSessions.find(sessionId);
   manager.hiddenSessionDirs = config.hiddenSessionDirs;
   const stitchLoops = new ProductLoopsService({
-    store,
+    store, bindings: loopx.bindings,
     manager,
     adapters,
     dataDir: config.dataDir,

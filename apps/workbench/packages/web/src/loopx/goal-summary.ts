@@ -1,3 +1,4 @@
+import type { GoalSurfaceProgress } from '../../../daemon/src/adapters/loopx/goal-progress';
 import { t } from '../i18n';
 import { statusWord, type GoalState } from './launch';
 import { countHostTurnStates, type LoopxAttention, type LoopxGoal } from './status';
@@ -109,6 +110,32 @@ export function selectGoalSummary(
     }
   }
   return null;
+}
+
+export function executionNext(tasks: GoalSurfaceProgress['executionTasks']) {
+  const item = tasks?.focus ?? tasks?.items.find(row => row.status === 'failed')
+    ?? tasks?.items.find(row => row.awaitingReview)
+    ?? tasks?.items.find(row => row.status === 'running');
+  if (!item) return null;
+  const action = item.status === 'failed' ? 'fix' : item.awaitingReview ? 'verify' : 'follow';
+  return { item, title: t(`loopx.delivery.${action}`, item.title) };
+}
+
+export function progressSegments(done: number, total: number, limit: number) {
+  const count = Math.min(total, limit);
+  return Array.from({ length: count }, (_, i) => (i + 1) * total <= done * count);
+}
+
+export function executionSummary(tasks: LoopxGoal['executionTasks'], withRatio = false) {
+  if (!tasks?.total) return null;
+  const other = tasks.total - tasks.running - tasks.completed - tasks.awaitingReview - tasks.failed;
+  return [
+    tasks.failed && t('loopx.delivery.failed', tasks.failed),
+    tasks.awaitingReview && t('loopx.delivery.review', tasks.awaitingReview),
+    tasks.running && t('loopx.delivery.running', tasks.running),
+    (!withRatio || tasks.completed === tasks.total) && tasks.completed && t('loopx.delivery.done', tasks.completed),
+    other > 0 && t('loopx.delivery.other', other),
+  ].filter(Boolean).join(' · ');
 }
 
 /** Resolve truthful status label, semantic tone, and observed-liveness cue for a Goal. */

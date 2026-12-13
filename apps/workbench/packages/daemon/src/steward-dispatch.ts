@@ -787,6 +787,8 @@ export class StewardDispatchService {
       CREATE INDEX IF NOT EXISTS idx_steward_tasks_promoted_goal ON steward_tasks(promoted_goal_id);
       CREATE INDEX IF NOT EXISTS idx_steward_tasks_parent_goal ON steward_tasks(parent_goal_id);
       CREATE INDEX IF NOT EXISTS idx_steward_tasks_parent_thread ON steward_tasks(parent_thread_id);
+      CREATE INDEX IF NOT EXISTS idx_steward_goal_recent ON steward_tasks(parent_goal_id, updated_at);
+      CREATE INDEX IF NOT EXISTS idx_steward_parent_recent ON steward_tasks(parent_thread_id, updated_at);
       CREATE UNIQUE INDEX IF NOT EXISTS idx_steward_tasks_client_req
         ON steward_tasks(COALESCE(parent_thread_id, ''), client_request_id)
         WHERE client_request_id IS NOT NULL;

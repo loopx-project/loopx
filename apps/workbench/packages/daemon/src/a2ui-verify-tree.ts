@@ -1,3 +1,4 @@
+import { progressText, type GoalSurfaceProgress } from './adapters/loopx/goal-progress.js';
 import {
   parseAcceptanceTree, parseMountedVerifyTree,
   type AcceptanceTreeView, type MountedVerifyTreeView, type TreeReader,
@@ -35,12 +36,27 @@ const surfaceReader: TreeReader = {
 };
 
 export function projectSurfaceTrees(goalId: string, detail: Record<string, unknown>) {
+  const observation = record(detail.acceptance) && (!detail.acceptance.goal_id || detail.acceptance.goal_id === goalId)
+    ? detail.acceptance : undefined;
   const contract = detail.goal_acceptance_contract;
-  const tree = record(contract) ? contract.acceptance_tree : undefined;
+  const fallback = observation?.goal_acceptance_contract;
+  const tree = (record(contract) ? contract.acceptance_tree : undefined)
+    ?? (record(fallback) ? fallback.acceptance_tree : undefined);
   const acceptanceTree = record(tree) && (tree.goal_id == null || tree.goal_id === goalId)
     ? parseAcceptanceTree(tree, surfaceReader) : null;
   const mountedVerifyTree = parseMountedVerifyTree(detail.mounted_verify_tree, surfaceReader);
+  const guards = surfaceReader.list(observation?.guards ?? detail.guards).filter(record).map(row => ({
+    reason: progressText(row.reason, 240), evidenceRequired: progressText(row.evidence_required, 240),
+    todoId: progressText(row.todo_id, 120),
+  })).filter(row => row.reason || row.evidenceRequired);
+  const verifySummary: GoalSurfaceProgress['verifySummary'] = {
+    packStatus: mountedVerifyTree ? 'attached' : detail.acceptanceRead ? 'absent' : 'unavailable',
+    passedGates: acceptanceTree?.gates.filter(gate => gate.verdict === 'passed').length ?? 0,
+    totalGates: acceptanceTree?.gates.length ?? 0,
+    guards,
+  };
   return {
+    verifySummary,
     ...(acceptanceTree ? { acceptanceTree } : {}),
     ...(mountedVerifyTree ? { mountedVerifyTree } : {}),
   };
@@ -48,9 +64,10 @@ export function projectSurfaceTrees(goalId: string, detail: Record<string, unkno
 
 /** Tree widgets only accept their whole native projection, never layout-supplied data or controls. */
 export function validTreeComponent(node: Record<string, unknown>): boolean {
-  if (node.type !== 'AcceptanceTreeCard' && node.type !== 'VerifyTreeExplorer') return true;
+  if (node.type !== 'AcceptanceTreeCard' && node.type !== 'VerifyTreeExplorer' && node.type !== 'DeliveryChecks') return true;
   const card = node.type === 'AcceptanceTreeCard';
-  const key = card ? 'tree' : 'mounted';
+  const key = card ? 'tree' : node.type === 'DeliveryChecks' ? 'checks' : 'mounted';
+  const path = card ? '/acceptanceTree' : key === 'checks' ? '/deliveryChecks' : '/mountedVerifyTree';
   const props = node.props ?? {};
   if (!record(props)) return false;
   for (const fields of [node, props]) {
@@ -58,7 +75,7 @@ export function validTreeComponent(node: Record<string, unknown>): boolean {
       if (fields === node && (name === 'id' || name === 'type' || name === 'props')) continue;
       if (name === 'compact' && card && typeof value === 'boolean') continue;
       if (name !== key || !record(value) || Object.keys(value).length !== 1
-        || value.$bind !== (card ? '/acceptanceTree' : '/mountedVerifyTree')) return false;
+        || value.$bind !== path) return false;
     }
   }
   return Object.hasOwn(node, key) || Object.hasOwn(props, key);

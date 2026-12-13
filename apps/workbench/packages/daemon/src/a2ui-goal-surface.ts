@@ -1,3 +1,4 @@
+import type { GoalSurfaceProgress } from './adapters/loopx/goal-progress.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -29,6 +30,7 @@ export const A2UI_COMPONENT_TYPES = [
   'MemoryList',
   'AcceptanceTreeCard',
   'VerifyTreeExplorer',
+  'DeliveryChecks',
   'ActionBar',
 ] as const;
 
@@ -199,7 +201,7 @@ export interface GoalLoopRef {
 }
 
 /** The authoritative, backend-owned model every `$bind` pointer addresses. */
-export interface GoalSurfaceDataModel {
+export interface GoalSurfaceDataModel extends GoalSurfaceProgress {
   goal: {
     id: string;
     title: string;
@@ -236,6 +238,7 @@ export function computeSurfaceStateHash(stage: GoalSurfaceStage, data: GoalSurfa
     ownerGate: data.acceptanceTree?.pendingOwnerGate?.gateId,
     milestone: data.acceptanceTree?.milestoneStatus,
     externalPacks: data.mountedVerifyTree?.totalExternalPacks,
+    delivery: data.executionTasks && [data.executionTasks.failed > 0, data.executionTasks.awaitingReview > 0, data.executionTasks.running > 0],
     severity, solutions: data.solutions.length, selected: data.selectedSolutionId,
     secondary: !!data.secondaryMetric, watch: !!data.metric.watch,
     visual: !!data.visual, pr: !!data.pr, table: !!data.table,
@@ -691,15 +694,19 @@ export function synthesizeGoalSurface(
   add(component('banner', 'StatusBanner', {
     tone: bannerTone,
     title: bannerTitle,
-    subtitle: bind('/goal/sinceDelta'),
+    subtitle: bind(dataModel.latestProgress ? '/latestProgress' : '/goal/sinceDelta'),
   }));
   rootChildren.push('banner');
 
-  if (stage === 'review' && dataModel.acceptanceTree) {
+  if (dataModel.acceptanceTree) {
     rootChildren.push(add(component('acceptance', 'AcceptanceTreeCard', { tree: bind('/acceptanceTree') })));
   }
-  if (stage === 'review' && dataModel.mountedVerifyTree) {
+  if (dataModel.mountedVerifyTree) {
     rootChildren.push(add(component('verify', 'VerifyTreeExplorer', { mounted: bind('/mountedVerifyTree') })));
+  }
+
+  if (dataModel.deliveryChecks && (!dataModel.mountedVerifyTree || dataModel.executionTasks || dataModel.verifySummary?.guards.length)) {
+    rootChildren.push(add(component('delivery', 'DeliveryChecks', { checks: bind('/deliveryChecks') })));
   }
 
   const metricValuePointer = stage === 'watch' && showAfter ? '/metric/after' : '/metric/current';

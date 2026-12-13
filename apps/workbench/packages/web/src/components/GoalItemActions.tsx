@@ -10,13 +10,13 @@ export const GoalItemActions = createContext<{
   openFile?: (path: string) => Promise<void>;
 } | null>(null);
 
-type Subject = { task: Pick<Task, 'title' | 'state' | 'role'> } | { turn: { title: string; turnNumber: number } } | { next: string };
+type Subject = { task: Pick<Task, 'title' | 'state' | 'role'> } | { turn: { title: string; turnNumber: number } } | { next: string } | { delivery: string; status: string };
 
 export function DiscussItem(subject: Subject & { inline?: boolean }) {
   const actions = useContext(GoalItemActions);
   if (!actions) return null;
   const discuss = () => {
-    const title = ('task' in subject ? subject.task.title : 'turn' in subject ? subject.turn.title : subject.next)
+    const title = ('task' in subject ? subject.task.title : 'turn' in subject ? subject.turn.title : 'delivery' in subject ? subject.delivery : subject.next)
       .trim().replace(/\s+/g, ' ');
     const label = title.length > 100 ? Array.from(title).slice(0, 99).join('') + '…' : title;
     if ('task' in subject) {
@@ -26,6 +26,8 @@ export function DiscussItem(subject: Subject & { inline?: boolean }) {
     } else if ('turn' in subject) {
       actions.discuss(subject.turn.turnNumber > 0 ? t('turns.about', subject.turn.turnNumber, label)
         : t('loopx.tasks.about', label, t('turns.dispatch')));
+    } else if ('delivery' in subject) {
+      actions.discuss(t('loopx.tasks.about', label, subject.status));
     } else actions.discuss(t('loopx.tasks.next', label));
   };
   return <button type="button" className="goal-discuss" onClick={discuss}>

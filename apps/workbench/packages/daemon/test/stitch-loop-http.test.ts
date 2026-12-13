@@ -8,6 +8,10 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createServer, type Server } from 'node:http';
 import { LoopxService } from '../src/adapters/loopx/service.js';
+import { LoopxBindings } from '../src/adapters/loopx/binding.js';
+import { Store } from '../src/store.js';
+import { StewardSupervisionService } from '../src/steward-supervision.js';
+import { StewardDispatchService } from '../src/steward-dispatch.js';
 import { Workdirs } from '../src/workdirs.js';
 import type { GoalDetailLoader } from '../src/stitch-loop-routes.js';
 import { createHttpServer } from '../src/http.js';
@@ -75,10 +79,10 @@ const surface = {
 };
 
 async function startApi(probeValue = { current: 3 }, askOnce?: ThreadManager['askOnce'], goalDetailLoader?: GoalDetailLoader,
-  dataDir = join(scratch, `data-${++count}`)) {
+  dataDir = join(scratch, `data-${++count}`), hub?: { store: Store; bindings: LoopxBindings }) {
   const repo = makeRepo();
   const service = new ProductLoopsService({
-    dataDir,
+    dataDir, ...hub,
     probeRunner: async () => probe(probeValue.current),
     buildRunner: async context => {
       writeFileSync(join(context.sandbox.root, 'fix.ts'), 'export const fixed = true;\n');
@@ -129,6 +133,81 @@ async function startApi(probeValue = { current: 3 }, askOnce?: ThreadManager['as
 
   return { service, api, base, dataDir, repo, values: probeValue, closed: closed.promise, clock, alpha, models, generator };
 }
+
+test('live progress reads scoped dispatches and the bound answer with no Core acceptance writes', async t => {
+  const dataDir = join(scratch, 'progress');
+  const store = new Store(dataDir);
+  const manager = { subscribe: () => () => {} } as unknown as ThreadManager;
+  const dispatch = new StewardDispatchService({ store, manager });
+  const supervision = new StewardSupervisionService({ store, manager, dispatch, dataDir, enabled: false });
+  t.after(() => { supervision.dispose(); dispatch.dispose(); store.close(); });
+  const bindings = new LoopxBindings(join(dataDir, 'loopx-threads.json'));
+  store.createThread({ id: 'main', agent: 'test', title: 'Main', cwd: scratch, permissionMode: 'ask', model: null, effort: null });
+  bindings.set('main', { goalId: 'g', goalAgentId: 'test', managedAgentId: null, goalInstanceId: null, workspace: scratch, permission: 'read_only' });
+  const answer = store.db.prepare("INSERT INTO turn_text VALUES ('main', ?, ?, ?, ?)");
+  answer.run('z', 'assistant', '01', 'obsolete');
+  answer.run('a', 'assistant', '02', 'details\n[进度] 已验证 /data00/example/private/file，等待复核。\nmore');
+  answer.run('b', 'user', '03', 'not an answer');
+  const write = store.db.prepare(`INSERT INTO steward_tasks
+    (id, title, objective, done_when_json, agent, model, source_cwd, resolved_cwd, workspace_policy, workspace_resolved_json,
+     parent_goal_id, parent_thread_id, status, result_summary, error_message, created_at, updated_at)
+    VALUES (?, ?, '', '[]', 'test', 'model', '', '', 'none', '{}', ?, ?, ?, ?, ?, '00', ?)`);
+  const add = (id: string, status: string, goal: string | null, thread: string | null, result: string | null = null) =>
+    write.run(id, 'Work ' + id, goal, thread, status, result, status === 'failed' ? 'timeout '.repeat(40) : null, id);
+  add('01', 'completed', 'g', 'main', 'passed');
+  add('02', 'idle', null, 'main', 'ready '.repeat(60));
+  add('03', 'idle', 'g', null);
+  add('04', 'running', 'g', null);
+  add('05', 'failed', 'g', null);
+  add('06', 'failed', 'other', null);
+  let prompt = '';
+  const { api, service } = await startApi(undefined, async (_agent, input) => {
+    prompt = String(input);
+    return JSON.stringify(surface);
+  }, () => ({ title: 'Demo', agentTodos: { items: [{ id: 't', text: 'Sign off', status: 'open' }] } }),
+  dataDir, { store, bindings });
+  const path = '/api/loopx/goal-surfaces';
+  const { dataModel: model, surface: layout } = await api(path + '/g');
+  assert.ok(model.executionTasks);
+  const { items, ...counts } = model.executionTasks;
+  assert.deepEqual(counts, { total: 5, completed: 1, failed: 1, running: 1, awaitingReview: 1, updatedAt: '05' });
+  assert.deepEqual(items.map((item: { id: string }) => item.id), ['05', '04', '03', '02', '01']);
+  assert.equal(items[0].errorMessage.length, 180);
+  assert.equal(items[3].resultSummary.length, 240);
+  assert.match(model.latestProgress, /已验证.*等待复核/);
+  assert.doesNotMatch(JSON.stringify(model), /obsolete|private|data00|not an answer|more/);
+  assert.equal(model.deliveryChecks.length, 6);
+  assert.equal(model.deliveryChecks.find((row: { id: string }) => row.id === '03').group, 'other');
+  assert.equal(model.verifySummary.packStatus, 'unavailable');
+  assert.equal(model.mountedVerifyTree, undefined);
+  assert.ok(layout.components.some((c: { type: string }) => c.type === 'DeliveryChecks'));
+  const summaries = await api(path + '?goal_id=g&goal_id=other');
+  assert.deepEqual(summaries.goals[0].executionTasks, counts);
+  assert.equal(summaries.goals[1].executionTasks.failed, 1);
+  assert.equal(summaries.goals[1].latestProgress, undefined);
+  assert.doesNotMatch(JSON.stringify(summaries), /resultSummary|errorMessage/);
+  await api(path + '/g/generate', { body: { stage: 'explore' } });
+  assert.match(prompt, /Work 05/);
+  assert.match(prompt, /等待复核/);
+  store.db.exec("INSERT INTO steward_task_supervision (task_id, review_status, updated_at) VALUES ('03', 'pending_verification', '07')");
+  const live = (await api(path + '/g')).dataModel;
+  assert.equal(live.executionTasks.awaitingReview, 2);
+  assert.equal(live.executionTasks.items.find((row: { id: string }) => row.id === '03').awaitingReview, true);
+  assert.equal(live.deliveryChecks.find((row: { id: string }) => row.id === '03').group, 'awaitingReview');
+  await api(path + '?' + Array.from({ length: 41 }, (_, i) => 'goal_id=' + i).join('&'), { status: 400 });
+  for (let i = 10; i < 34; i++) add(String(i), 'completed', 'g', null);
+  answer.run('c', 'assistant', '04', 'First sentence. Second sentence. Third.');
+  const next = service.buildGoalSurfaceDataModel('g');
+  assert.equal(next.executionTasks?.total, 29);
+  assert.equal(next.executionTasks?.running, 1);
+  assert.equal(next.executionTasks?.items.length, 20);
+  assert.equal(next.executionTasks?.focus?.id, '05', 'an older failure still supplies the next action');
+  assert.equal(next.latestProgress, 'First sentence. Second sentence.');
+  bindings.delete('main');
+  const detached = service.buildGoalSurfaceDataModel('g');
+  assert.equal(detached.executionTasks?.total, 28);
+  assert.equal(detached.latestProgress, undefined);
+});
 
 test('Goal surface HTTP roundtrip: synthesized, PUT/GET, actions, validation errors, and DELETE', async () => {
   const { service, api } = await startApi();
@@ -1057,7 +1136,9 @@ test('Goal surfaces read scoped Core trees independently of status and never for
   });
   servers.push(core);
   await new Promise<void>(resolve => core.listen(0, '127.0.0.1', resolve));
-  const cliData = { goal_filter: goalId, attention_queue: { items: [{ goal_id: goalId, goal_channel_projection: { display_name: 'Full title' } }] } };
+  const cliData = { goal_filter: goalId, run_history: { goals: [{ id: goalId, acceptance_observation: {
+    goal_id: goalId, guards: [{ reason: 'Need independent check', evidence_required: 'Replay', todo_id: 'check' }],
+  } }] }, attention_queue: { items: [{ goal_id: goalId, goal_channel_projection: { display_name: 'Full title' } }] } };
   const makeService = (status: object) => new LoopxService({
     dataDir: scratch, dirs: new Workdirs([]), adapters: new Map(),
     core: new URL(`http://127.0.0.1:${(core.address() as AddressInfo).port}`),
@@ -1074,6 +1155,9 @@ test('Goal surfaces read scoped Core trees independently of status and never for
   assert.deepEqual(reads, ['GET /api/chat/goal-acceptance?goal_id=tree%2Fa%20%26%20b']);
   const { goal, acceptanceTree: tree, mountedVerifyTree: mounted } = result.dataModel;
   assert.equal(goal.title, 'Full title');
+  assert.deepEqual(result.dataModel.verifySummary, { packStatus: 'attached', passedGates: 0, totalGates: 1,
+    guards: [{ reason: 'Need independent check', evidenceRequired: 'Replay', todoId: 'check' }] });
+  assert.equal(mounted.publicPack.verifiedSuiteCount, 0, 'no SHA receipt cannot count as verified');
   assert.equal(tree.revision, revision);
   assert.equal(tree.objective, 'Test quality');
   assert.equal(tree.activeTier, 'owner_gated');

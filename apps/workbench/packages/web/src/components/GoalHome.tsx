@@ -6,12 +6,13 @@ import { formatNumber, t } from '../i18n';
 import type { AcceptanceTreeView } from '../loopx/acceptance';
 import type { LoopxGoalDetail } from '../loopx/goal-detail';
 import { homeBasis, goalHome, type Direction, type HomeDestination, type HomeScene, type HomeTarget } from '../loopx/goal-home';
-import { compactGoalText, goalStatusInfo } from '../loopx/goal-summary';
+import { compactGoalText, executionSummary, goalStatusInfo } from '../loopx/goal-summary';
 import { readObjectiveRevision, type GoalObjectiveRevision } from '../loopx/governance';
 import type { LoopxGoal } from '../loopx/status';
 import { DialogSurface } from './Dialog';
 import { DiscussItem } from './GoalItemActions';
 import { GoalLandscape, IdeaArt } from './GoalHomeArt';
+import { GoalVerification } from './GoalAcceptance';
 import { GoalSurfaceCanvas, Sparkline } from './GoalSurfaceCatalog';
 import { IconArrowLeft, IconArrowRight, IconChevronRight, IconClose, IconCornerUpLeft, IconHand, IconList, IconSearch, IconRefresh, IconSliders, IconSparkle, IconTarget } from './icons';
 
@@ -145,7 +146,7 @@ export function GoalHome({ token, goalId, detail, goal, tree, observations, prev
   onOpen: (section: HomeDestination, row?: HomeTarget) => void;
 }) {
   const { heading, title, objective, directions, scene, reading, hasMetric, completed } = useMemo(
-    () => goalHome(detail, goal, tree, observations), [detail, goal, tree, observations],
+    () => goalHome(detail, goal, observations?.acceptanceTree ?? tree, observations), [detail, goal, tree, observations],
   );
   const status = goalStatusInfo({ goal: goal && detail ? {
     ...goal, status: detail.status ?? goal.status,
@@ -253,6 +254,8 @@ export function GoalHome({ token, goalId, detail, goal, tree, observations, prev
             ? t('loopx.distance.blocker.userTodos', detail.userTodos.open) : status.label}</span>}
       </div>
       {heading && <h2>{compactGoalText(heading)}</h2>}
+      {observations?.executionTasks && <p>{executionSummary(observations.executionTasks)}</p>}
+      {observations?.latestProgress && <p className="gs-latest">{observations.latestProgress}</p>}
       {!objective ? <p>{t('loopx.home.missing')}</p> : heading !== objective && <p>{compactGoalText(objective)}</p>}
     </header>
     {detail && <div className="goal-home-body">
@@ -307,6 +310,7 @@ export function GoalHome({ token, goalId, detail, goal, tree, observations, prev
           </div>
         </>}
       </section>
+      {!past && observations && <GoalVerification data={observations} tree={observations.acceptanceTree ?? tree} detail={detail} />}
       {!past && ideas.length > 0 && <section className="goal-home-explore">
         <div className="goal-home-row">
           <h2><IconSparkle size={18} />{t('loopx.home.explore')}</h2>

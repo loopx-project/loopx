@@ -24,6 +24,8 @@ import {
   type ReflectionVerdictKind,
   type TelemetryFreshness,
 } from './a2ui-goal-surface.js';
+import type { LoopxBindings } from './adapters/loopx/binding.js';
+import { deliveryChecks, GoalProgressReader, type GoalActivity } from './adapters/loopx/goal-progress.js';
 import { projectSurfaceTrees } from './a2ui-verify-tree.js';
 import { HttpError } from './errors.js';
 import type { GoalSurfaceGenerator } from './goal-surface-generator.js';
@@ -295,6 +297,7 @@ export interface BuildRunnerResult {
 }
 
 export interface ProductLoopsDeps {
+  bindings?: LoopxBindings;
   store?: Store;
   manager?: ThreadManager;
   adapters?: Map<string, AgentAdapter>;
@@ -615,6 +618,7 @@ export function stageForCycle(stage: CycleStage | null | undefined, state?: Loop
 export class ProductLoopsService {
   private reactiveHook?: (goalId: string) => Promise<void>;
   private readonly store?: Store;
+  private readonly progress?: GoalProgressReader;
   private readonly manager?: ThreadManager;
   private readonly adapters: Map<string, AgentAdapter>;
   readonly dataDir: string;
@@ -631,6 +635,7 @@ export class ProductLoopsService {
   constructor(deps: ProductLoopsDeps) {
     if (!deps?.dataDir) throw new Error('ProductLoopsService requires dataDir');
     this.store = deps.store;
+    if (deps.store) this.progress = new GoalProgressReader(deps.store, deps.bindings);
     this.manager = deps.manager;
     this.adapters = deps.adapters ?? new Map();
     this.dataDir = deps.dataDir;
@@ -1920,6 +1925,10 @@ export class ProductLoopsService {
     }
   }
 
+  goalActivity(goalId: string): GoalActivity {
+    return this.progress?.read(goalId, false) ?? {};
+  }
+
   // ---------------------------------------------------------------- projection
 
   /**
@@ -1973,6 +1982,8 @@ export class ProductLoopsService {
       ?? (cycle ? `Cycle ${cycle.id} updated ${cycle.updatedAt}` : loop?.lastProbedAt ? `Last probe ${loop.lastProbedAt}` : 'No observations yet');
     const kind = boundedString(detail.kind, 100) ?? loop?.goalKind ?? loop?.template ?? 'goal';
 
+    const activity = this.progress?.read(goalId, true);
+    const checks = deliveryChecks(detail.todos ?? [], activity?.executionTasks?.items ?? []);
     const status = boundedString(detail.status, 100);
     const recommendedAction = boundedString(detail.active_state_next_action ?? detail.summary, 500);
     const groups = [detail.userTodos, detail.agentTodos];
@@ -1994,6 +2005,8 @@ export class ProductLoopsService {
       hypotheses,
       ...(table ? { table } : {}),
       memory,
+      ...activity,
+      deliveryChecks: checks,
       ...projectSurfaceTrees(goalId, detail),
       loop: loop ? {
         id: loop.id,

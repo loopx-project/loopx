@@ -11,6 +11,7 @@ export interface GoalState {
   agentTodos: TodoGroup;
   userTodos: TodoGroup;
   updatedAt?: string;
+  acceptanceObservation?: Record<string, unknown>;
 }
 export interface TodoGroup {
   total: number;
@@ -381,6 +382,7 @@ export function projectGoalState(payload: any, goalId: string): GoalState {
   return {
     goalId,
     title: channel?.display_name || goalId,
+    ...(goal?.acceptance_observation?.goal_id === goalId && { acceptanceObservation: goal.acceptance_observation }),
     status: typeof row.status === 'string' ? row.status : 'unknown',
     ...(typeof row.recommended_action === 'string' ? { summary: row.recommended_action } : {}),
     ...(typeof row.waiting_on === 'string' ? { waitingOn: row.waiting_on } : {}),

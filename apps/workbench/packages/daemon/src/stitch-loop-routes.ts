@@ -492,6 +492,12 @@ export function createStitchLoopRouter(deps: StitchLoopRouterDeps) {
     try {
       if (isMcp) {
         await handleMcp(req, res, url, method);
+      } else if (path === GOAL_PREFIX && method === 'GET' && url.searchParams.has('goal_id')) {
+        const ids = [...new Set(url.searchParams.getAll('goal_id'))];
+        if (ids.length > 40) throw new HttpError(400, 'Too many Goal IDs');
+        const loops = requireLoopService(deps.loops);
+        const goals = ids.map(id => ({ goalId: id, ...loops.goalActivity(validateSegment(id, 'goalId')) }));
+        deps.sendJson(res, 200, { goals });
       } else if (isGoal) {
         const parsed = parseGoalPath(path)!;
         await handleGoal(req, res, url, method, parsed);

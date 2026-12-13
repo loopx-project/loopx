@@ -466,7 +466,7 @@ test('every refusal and every catalog entry has words in every language', () => 
         assert.ok(words.trim().length > 0, `${locale} ${code}`);
         if (detail) assert.ok(words.includes(detail), `${locale} ${code}: "${words}" names "${detail}"`);
       }
-      assert.equal(CATALOG_SPEC.length, 17);
+      assert.equal(CATALOG_SPEC.length, 18);
       for (const entry of CATALOG_SPEC) {
         assert.ok(catalogDescription(entry.type).trim().length > 0, `${locale} ${entry.type}`);
         assert.ok(catalogRoleLabel(entry.role).trim().length > 0, `${locale} ${entry.role}`);
@@ -1667,6 +1667,62 @@ for (const customTitle of [true, false]) test('a stored layout rebinds live Goal
   assert.doesNotMatch(shown, /Pick a direction|Reproduce the bug/);
   assert.equal(renderer.root.findAllByProps({ type: 'checkbox' }).length, 0);
   assert.equal(generate.mock.callCount(), 0);
+});
+
+test('the reader pins progress above custom layouts, drafts a single row and reads renewed Core evidence', async context => {
+  context.after(unmountAll);
+  const api = new Api('');
+  const current = detail({ goalId: 'g', title: goal.title, status: 'connected_without_run', waitingOn: null, monitors: [],
+    recommendedAction: null, userTodos: { items: [], total: 0, open: 0, done: 0, complete: true },
+    agentTodos: { items: [{ id: 't', text: '[P1] 推进目标直到满足：Proposal', status: 'open' }],
+      total: 1, open: 1, done: 0, complete: true },
+  });
+  const make = (id: string, status: 'failed' | 'running' | 'idle' | 'completed') => ({
+    id, title: id, status, agent: 'dev', model: null, updatedAt: 'now', settledAt: null,
+    errorMessage: status === 'failed' ? 'Export timed out' : null,
+    resultSummary: status === 'idle' ? 'Screenshots ready' : null, awaitingReview: status === 'idle',
+  });
+  const items = [make('Sync', 'running'), make('Preview', 'idle'), make('Export', 'failed'), make('Index', 'completed')];
+  const executionTasks = { items, total: 4, completed: 1, awaitingReview: 1, failed: 1, running: 1, updatedAt: 'now' };
+  const model = { goal: { id: 'g', title: goal.title }, deliveryChecks: [], executionTasks,
+    latestProgress: 'Testing export', ...projectSurfaceTrees('g', { acceptanceRead: true }) };
+  const envelope = stageEnvelope('g', 'explore', stageSpec('layout', 'Saved overview'));
+  let data = model;
+  context.mock.method(api, 'getGoalDetail', async () => current);
+  context.mock.method(api, 'listStitchLoops', async () => []);
+  context.mock.method(api, 'getGoalSurface', async () => ({ ...envelope, dataModel: data }));
+  const drafts: string[] = [];
+  const view = (refreshKey: number) => React.createElement(GoalItemActions.Provider, { value: { discuss: text => drafts.push(text) } },
+    React.createElement(GoalSurfaceRenderer, { api, goalId: 'g', reader: { goal, tree: null, onOpen() {} }, refreshKey, onClassic() {} }));
+  const page = await render(view(0));
+  const hero = () => says(page.root.findByProps({ className: 'gs-hero' }));
+  const focus = () => says(page.root.findByProps({ className: 'gs-focus' }));
+  assert.match(hero(), /Testing export/);
+  assert.match(hero(), /1\/4/);
+  assert.doesNotMatch(hero() + focus(), /已关联|待办 0\/1|拆出一个/);
+  assert.match(focus(), /Export/);
+  const tree = page.root.findByProps({ 'data-testid': 'goal-delivery' });
+  assert.match(says(tree), /Export timed out/);
+  assert.match(says(tree), /Screenshots ready/);
+  assert.match(says(tree), /尚未挂载/);
+  const discussion = tree.findByProps({ 'data-group': 'awaitingReview' }).findByProps({ className: 'goal-discuss' });
+  assert.deepEqual(drafts, []);
+  await act(async () => discussion.props.onClick());
+  assert.equal(drafts.length, 1);
+  assert.match(drafts[0], /Preview.*待验收/);
+  data = { ...model, executionTasks: { ...executionTasks, items: items.slice(0, 2), total: 2, completed: 0, failed: 0 } };
+  await act(async () => page.update(view(1)));
+  assert.match(focus(), /验收.*Preview/);
+  data = { ...model, executionTasks: { ...executionTasks, items: items.slice(0, 1), total: 1, completed: 0, failed: 0, awaitingReview: 0 } };
+  await act(async () => page.update(view(2)));
+  assert.match(focus(), /跟进.*Sync/);
+  data = { ...data, ...reviewTrees(), goal: model.goal };
+  await act(async () => page.update(view(3)));
+  assert.equal(page.root.findByProps({ 'data-testid': 'acceptance-tree-gates' }).findAllByType('li').length, 7);
+  assert.equal(page.root.findAllByProps({ 'data-testid': 'unified-verify-tree-explorer' }).length, 1);
+  assert.match(focus(), new RegExp(t('loopx.home.owner')));
+  assert.ok(validateGoalSurfaceDataModel({ ...model, latestProgress: '/data00/example/test' }).length);
+  assert.ok(validateGoalSurfaceDataModel({ ...model, executionTasks: { ...executionTasks, items: Array(21).fill(items[0]) } }).length);
 });
 
 test('a sparse reader keeps task context behind one disclosure and only drafts from an explicit click', async test => {
