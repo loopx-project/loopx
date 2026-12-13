@@ -2748,3 +2748,47 @@ test('first-screen AcceptanceTree covers partial-contract GoalDetails Overview, 
     globalThis.fetch = saved;
   }
 });
+
+test('overview cache updates do not reissue reads after gate decisions or task completion', async () => {
+  const saved = globalThis.fetch;
+  let renderer: ReactTestRenderer | undefined;
+  let reads = 0;
+  let writes = 0;
+  const goalId = 'g-quant';
+  const contract = parseContract({ acceptance_tree: rawQuantitativeTree })!;
+  const tree = resolveAcceptanceTreeView(contract)!;
+  function Overview({ running }: { running: boolean }) {
+    const [cached, setCached] = React.useState<typeof tree | null>(tree);
+    return React.createElement(LoopxGoalGroup, {
+      token: 'tok', thread: { id: 'sample', status: running ? 'running' : 'idle',
+        loopx: { goalId, permission: 'workspace_auto' },
+        loopxInfo: { goalId, goalTitle: 'Bound Goal', missing: false } } as unknown as Thread,
+      onChanged() {}, prefetchedTree: cached, onLiveTreeResolved: (_, value) => setCached(value),
+    });
+  }
+  globalThis.fetch = async (input, init) => {
+    if (!String(input).includes('goal-acceptance')) return Response.json({});
+    if (init?.method === 'POST') {
+      if (++writes === 1) return Response.json({ error: 'conflict' }, { status: 409 });
+    } else if (++reads > 5) throw new Error('unexpected refresh loop');
+    return Response.json({ ok: true, goal_id: goalId, provider_revision: 'current',
+      goal_acceptance_contract: { acceptance_tree: { ...rawQuantitativeTree,
+        ...(writes === 2 ? { revision: 4, pending_owner_gate: null } : {}) } } });
+  };
+  const decide = () => renderer!.root.findByProps({ 'data-testid': 'acceptance-owner-gate' }).findAllByType('button')[0]!.props.onClick();
+  try {
+    await act(async () => { renderer = create(React.createElement(Overview, { running: true })); await tick(); });
+    assert.equal(reads, 0);
+    await act(async () => { await decide(); await tick(); });
+    assert.equal(renderer!.root.findByProps({ role: 'alert' }).children.join(''), t('loopx.accept.unconfirmed'));
+    await act(async () => { await decide(); await tick(); });
+    assert.equal(writes, 2);
+    assert.equal(reads, 3);
+    await act(async () => { renderer!.update(React.createElement(Overview, { running: false })); await tick(); });
+    assert.equal(reads, 4);
+    assert.equal(renderer!.root.findAllByProps({ role: 'alert' }).length, 0);
+  } finally {
+    await act(async () => renderer?.unmount());
+    globalThis.fetch = saved;
+  }
+});

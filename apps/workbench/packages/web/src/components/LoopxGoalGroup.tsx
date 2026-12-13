@@ -113,10 +113,11 @@ export function LoopxGoalGroup({
     return () => { active = false; clearInterval(timer); };
   }, [thread.id, token, info?.goalId, info?.missing, bound, revision]);
 
+  // Snapshot identity is an output of the read. Only initial availability
+  // and explicit refresh events should affect whether a request is needed.
+  const needsRead = revision > 0 || (!hasParentNativeTree && prefetchedTree === undefined);
   useEffect(() => {
-    if (!token || !goalId || info?.missing || !bound) return;
-    if (hasParentNativeTree && revision === 0) return;
-    if (prefetchedTree !== undefined && revision === 0) return;
+    if (!token || !goalId || info?.missing || !bound || !needsRead) return;
     let active = true;
     const controller = new AbortController();
     const targetGoalId = goalId;
@@ -137,7 +138,7 @@ export function LoopxGoalGroup({
       active = false;
       controller.abort();
     };
-  }, [token, goalId, info?.missing, bound, hasParentNativeTree, prefetchedTree, revision]);
+  }, [token, goalId, info?.missing, bound, needsRead, revision]);
 
   const wasRunning = useRef({ id: thread.id, running: thread.status === 'running' });
   useEffect(() => {
@@ -267,11 +268,11 @@ export function LoopxGoalGroup({
                 compact
                 writable={writable}
                 busy={gateBusy || treeRunning}
-                error={gateError}
                 onResolveOwnerGate={handleOwnerGate}
                 onRunTree={handleRunTree}
               />
             )}
+            {gateError && <p role="alert" className="goal-failure">{gateError}</p>}
             {bound && !read && !goal && <p className="loopx-group-note" role="status">{t('loopx.goal.reading')}</p>}
             {read?.freshness === 'unavailable' && <p className="loopx-group-note" role="status">{t('loopx.goal.stateUnavailable')}</p>}
             <div className="overview-goal-actions loopx-card-actions">
