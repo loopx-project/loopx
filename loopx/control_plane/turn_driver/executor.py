@@ -56,7 +56,7 @@ from .quiet_turn_store import (
     resolve_quiet_wait_or_replay_before_admission,
     resolve_turn_request_or_quiet_wait,
 )
-from .execution_readback import deferred_progress_payload, execution_payload, preview_execution_payload
+from .execution_readback import deferred_progress_payload, empty_turn_effects, execution_payload, preview_execution_payload
 from .host_process_transport import (
     HOST_RESULT_MAX_BYTES,
     HostRequestFinalizer,
@@ -1271,6 +1271,7 @@ def _typed_settlement_stage(
     terminal_closeout: TerminalCloseout | None,
     spend: Spend,
     effect_resolvers: Mapping[SettlementStepKind, TurnEffectResolver],
+    spend_confirmation_only: bool,
     scheduler: Scheduler,
     post_settlement: PostSettlement | None,
     adopt_session_candidate: Callable[[Mapping[str, Any]], bool] | None,
@@ -1391,6 +1392,7 @@ def _typed_settlement_stage(
         allow_absent_reexecute=journal_adapter.allows_absent_reexecute,
         effect_attempts=journal_adapter.effect_attempts,
         effect_resolvers=effect_resolvers,
+        spend_confirmation_only=spend_confirmation_only,
         turn_result_kind=str(result.get("result_kind") or "") or None,
     )
 
@@ -1623,6 +1625,7 @@ def run_loopx_turn_once(
     spend: Spend | None = None,
     writeback_resolver: TurnEffectResolver | None = None,
     spend_resolver: TurnEffectResolver | None = None,
+    spend_confirmation_only: bool = False,
     terminal_closeout_resolver: TurnEffectResolver | None = None,
     scheduler: Scheduler | None = None,
     post_settlement: PostSettlement | None = None,
@@ -1651,12 +1654,7 @@ def run_loopx_turn_once(
         "host": "generic-cli" if argv is not None else str(planned_host.get("kind") or ""),
         "host_input_renderer": host_input_renderer,
     }
-    empty_effects = {
-        "host_invoked": False,
-        "state_written": False,
-        "quota_spent": False,
-        "scheduler_acknowledged": False,
-    }
+    empty_effects = empty_turn_effects()
     if not execute:
         return _preview_turn_execution(
             plan, transaction_plan, host_runner=host_runner, resume_existing_turn=resume_existing_turn,
@@ -1955,6 +1953,7 @@ def run_loopx_turn_once(
                 completion_intent=completion_intent,
                 terminal_closeout=terminal_closeout,
                 spend=spend,
+                spend_confirmation_only=spend_confirmation_only,
                 effect_resolvers=turn_effect_resolvers(
                     writeback=writeback_resolver,
                     spend=spend_resolver,

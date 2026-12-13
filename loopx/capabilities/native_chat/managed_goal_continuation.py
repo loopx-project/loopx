@@ -668,7 +668,7 @@ def _next_advancement(
     recovered: set[str] = set()
     for i, (_, turn) in enumerate(attempts):
         result = _completed_native_execution(turn)
-        if result and result.get("error_code") == "refresh_task_lease_unavailable":
+        if result and result.get("ok") is False:
             from .managed_progress import recovered_progress
             result = recovered_progress(store, turn)
         if result is None:
