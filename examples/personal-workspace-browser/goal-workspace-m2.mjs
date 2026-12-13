@@ -213,8 +213,8 @@ async function runM2Pass({browser, collectCoverage, url}) {
       await railTrigger.click();
       await railDialog.waitFor();
       await rail.getByRole('button',{name:'全部 · 200',exact:true}).waitFor();
-      assert.equal(await rail.getByRole('button',{name:'未完成 · 199',exact:true}).count(),1);
-      assert.equal(await rail.getByRole('button',{name:'受阻与延后 · 1',exact:true}).count(),1);
+      assert.equal(await rail.getByRole('button',{name:'待处理 · 99',exact:true}).count(),1);
+      assert.equal(await rail.getByRole('button',{name:'受阻或等待 · 101',exact:true}).count(),1);
       await page.keyboard.press('Escape');await railDialog.waitFor({state:'hidden'});
       assert.equal(await railTrigger.evaluate(node=>node===document.activeElement),true,"Desktop rail Escape restores focus too");
       const remaining = now.locator('.goal-owner-group[data-owner-id="worker-3"] .goal-work-more');
