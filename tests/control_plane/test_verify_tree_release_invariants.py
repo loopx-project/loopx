@@ -65,6 +65,7 @@ from tests.control_plane.canonical_authority_fixture import (
     initialize_canonical_source_fixture,
     isolate_sqlite_runtime,
     read_fixture_todos,
+    run_json_cli_inprocess,
 )
 from tests.test_loopx_turn_codex_cli import _fake_codex
 from tests.test_loopx_turn_driver import _write_live_fixture
@@ -834,46 +835,22 @@ def test_verify_tree_multi_agent_deferred_resume_not_starved_by_display_limit(
     registry, runtime, state = fixture(tmp_path)
     prefix = state.read_text(encoding="utf-8").split("## Agent Todo")[0]
 
-    deferred_rows: list[str] = []
-    # Other peers occupy the first 10 overdue ready deferred slots (exceeding limit=8).
-    for idx in range(5):
-        deferred_rows.append(
-            f"- [ ] [P1] Operations deferred task {idx}.\n"
-            + format_todo_metadata_line(
-                todo_id=f"todo_ops_ready_{idx}",
-                status="deferred",
-                task_class="advancement_task",
-                claimed_by="operations",
-                resume_when="resume_at:2026-01-01T00:00:00Z",
-            )
+    # Ten overdue peer tasks fill the display budget before the target at slot 11.
+    tasks = [
+        (f"todo_ops_ready_{idx}", "operations", f"Operations deferred task {idx}") for idx in range(5)
+    ] + [
+        (f"todo_scout_ready_{idx}", "value-scout", f"Value-scout deferred task {idx}") for idx in range(5)
+    ]
+    tasks.append(("todo_target_peer_ready", AGENT, "Target peer overdue deferred task"))
+    deferred_rows = [
+        f"- [ ] [P1] {title}.\n" + format_todo_metadata_line(
+            todo_id=todo_id, status="deferred", task_class="advancement_task",
+            claimed_by=claimant, resume_when="resume_at:2026-01-01T00:00:00Z",
         )
-    for idx in range(5):
-        deferred_rows.append(
-            f"- [ ] [P1] Value-scout deferred task {idx}.\n"
-            + format_todo_metadata_line(
-                todo_id=f"todo_scout_ready_{idx}",
-                status="deferred",
-                task_class="advancement_task",
-                claimed_by="value-scout",
-                resume_when="resume_at:2026-01-01T00:00:00Z",
-            )
-        )
-    # Target peer sits at slot #11 (past the global display cap of 8).
-    deferred_rows.append(
-        "- [ ] [P1] Target peer overdue deferred task.\n"
-        + format_todo_metadata_line(
-            todo_id="todo_target_peer_ready",
-            status="deferred",
-            task_class="advancement_task",
-            claimed_by=AGENT,
-            resume_when="resume_at:2026-01-01T00:00:00Z",
-        )
-    )
+        for todo_id, claimant, title in tasks
+    ]
     state.write_text(
-        prefix
-        + "## Agent Todo\n\n"
-        + "\n".join(deferred_rows)
-        + "\n\n## Completed Work Archive\n",
+        prefix + "## Agent Todo\n\n" + "\n".join(deferred_rows) + "\n\n## Completed Work Archive\n",
         encoding="utf-8",
     )
     initialize_canonical_source_fixture(runtime, GOAL, state_path=state, provider=provider)
@@ -974,7 +951,7 @@ def test_verify_tree_unbound_vision_ack_does_not_permanently_cover_the_gap(
         "text": "Validate the evidence when it becomes available.",
         "resume_when": "resume_at:2099-01-01T00:00:00Z",
     }
-    call, runtime, index = _fixture(
+    fresh_cli, runtime, index = _fixture(
         tmp_path, monkeypatch, provider, later_vision=True,
         future_monitor=scenario in {"independent_monitor", "newer_evidence"},
         initial_todos=[waiting] if scenario == "typed_wait" else None,
@@ -982,6 +959,8 @@ def test_verify_tree_unbound_vision_ack_does_not_permanently_cover_the_gap(
     age = timedelta(minutes=5) if scenario in {"cooldown", "newer_evidence"} else timedelta(hours=2)
     acknowledgement_at = datetime.now(timezone.utc).replace(microsecond=0) - age
     rows = [json.loads(line) for line in index.read_text().splitlines()]
+    ack, = (row["autonomous_replan_ack"] for row in rows if "autonomous_replan_ack" in row)
+    acknowledged_id = ack["semantic_delta"]["obligation_id"]
     for row in rows:
         row["generated_at"] = acknowledgement_at.isoformat()
         if vision := row.get("agent_vision"):
@@ -995,18 +974,29 @@ def test_verify_tree_unbound_vision_ack_does_not_permanently_cover_the_gap(
     index.write_text("".join(json.dumps(row) + "\n" for row in rows))
     turn = f"verifytree-unbound-vision-{provider}-{scenario}-{policy or 'omitted'}"
 
-    first = call(
+    # Keep replay in a fresh interpreter. The original CLI must see state
+    # written by another process, including settlement of its own Turn.
+    def local_cli(*args: str, expected_code: int = 0) -> dict[str, Any]:
+        code, payload = run_json_cli_inprocess(
+            *args, registry_path=tmp_path / "registry.json", runtime_root=runtime,
+            env_overrides={"LOOPX_CONTEXT_DELIVERY": "off"},
+        )
+        assert code == expected_code, payload.get("error")
+        return payload
+
+    first = local_cli(
         "quota", "should-run", "--codex-app", "--goal-id", GOAL,
         "--agent-id", AGENT, "--turn-instance-id", turn, "--include-detail", "scheduler",
     )
-    replay = _guard(call, turn)
-    frontier = first["goal_frontier_projection"]
+    replay = _guard(fresh_cli, turn)
     if scenario == "cooldown":
-        assert first["should_run"] is False and replay["should_run"] is False
-        assert first["interaction_contract"]["agent_channel"]["must_attempt"] is False
-        assert "settlement_identity" not in first["heartbeat_receipt"]
-        due = datetime.fromisoformat(frontier["vision_recheck_deadline"]["next_due_at"])
-        assert due == acknowledgement_at + timedelta(hours=1)
+        for decision in (first, replay):
+            assert decision["should_run"] is False
+            assert decision["interaction_contract"]["agent_channel"]["must_attempt"] is False
+            assert "settlement_identity" not in decision["heartbeat_receipt"]
+            deadline = decision["goal_frontier_projection"]["vision_recheck_deadline"]
+            assert deadline["identity"] == acknowledged_id
+            assert datetime.fromisoformat(deadline["next_due_at"]) == acknowledgement_at + timedelta(hours=1)
         hint = first["scheduler_hint"]
         recheck = hint["cold_path_detail"]["frontier_recheck"]
         assert recheck["frontier_recheck_source"] == "vision_acceptance_gap"
@@ -1015,7 +1005,7 @@ def test_verify_tree_unbound_vision_ack_does_not_permanently_cover_the_gap(
 
         for directory in ("native", "captures"):
             (tmp_path / directory).mkdir(mode=0o700)
-        presented = call(
+        presented = fresh_cli(
             "quota", "should-run", "--codex-app", "--goal-id", GOAL, "--agent-id", AGENT,
             "--turn-instance-id", turn + "-next", "--context-delivery", "on",
             "--codex-context-dir", str(tmp_path / "native"),
@@ -1026,15 +1016,20 @@ def test_verify_tree_unbound_vision_ack_does_not_permanently_cover_the_gap(
         assert next_policy["should_run"] is False
         assert next_policy["scheduler_hint"]["app_automation"]["recommended_interval_minutes"] == hint["app_automation"]["recommended_interval_minutes"]
     elif scenario == "typed_wait":
-        assert first["should_run"] is False and replay["should_run"] is False
-        assert first["vision_wait_state"]["resume_when"] == waiting["resume_when"]
-        assert "vision_recheck_deadline" not in frontier
+        for decision in (first, replay):
+            assert decision["should_run"] is False
+            assert decision["vision_wait_state"]["resume_when"] == waiting["resume_when"]
+            assert "vision_recheck_deadline" not in decision["goal_frontier_projection"]
     else:
-        assert first["effective_action"] == "autonomous_replan_required"
-        assert first["autonomous_replan_obligation"]["triggers"][0]["kind"] == "vision_acceptance_gap"
-        assert first["autonomous_replan_obligation"]["obligation_id"] != "replan-1111111111111111"
         assert first["heartbeat_receipt"]["settlement_identity"] == replay["heartbeat_receipt"]["settlement_identity"]
-        assert "vision_recheck_deadline" not in frontier
+        for decision in (first, replay):
+            assert decision["should_run"] is True
+            assert decision["effective_action"] == "autonomous_replan_required"
+            obligation = decision["autonomous_replan_obligation"]
+            assert obligation["triggers"][0]["kind"] == "vision_acceptance_gap"
+            assert obligation["obligation_id"] != acknowledged_id
+            assert obligation["obligation_id"] == decision["heartbeat_receipt"]["settlement_identity"]["replan_obligation_id"]
+            assert "vision_recheck_deadline" not in decision["goal_frontier_projection"]
     assert not any(
         event["event_kind"] == "quota_spend"
         for event in load_rollout_events(rollout_event_log_path(runtime, GOAL))
@@ -1043,7 +1038,7 @@ def test_verify_tree_unbound_vision_ack_does_not_permanently_cover_the_gap(
         return
 
     identity = first["heartbeat_receipt"]["settlement_identity"]
-    added = call(
+    added = local_cli(
         "todo", "add", "--goal-id", GOAL, "--claimed-by", AGENT, "--role", "agent",
         "--task-class", "advancement_task", "--action-kind", "validate",
         "--target-key", "verify-unresolved-evidence", "--text", "Verify the uncovered evidence.",
@@ -1061,7 +1056,7 @@ def test_verify_tree_unbound_vision_ack_does_not_permanently_cover_the_gap(
     packet["stride_decision"] = first["replan_action_packet"]["stride_control"]["minimal_example"]
     vision_path = tmp_path / "accepted-recheck-vision.json"
     vision_path.write_text(json.dumps(packet), encoding="utf-8")
-    settled = call(
+    settled = fresh_cli(
         "refresh-state", "--goal-id", GOAL, "--agent-id", AGENT,
         "--turn-instance-id", turn, "--replan-obligation-id", identity["replan_obligation_id"],
         "--classification", "Read the outstanding acceptance evidence",
@@ -1073,12 +1068,12 @@ def test_verify_tree_unbound_vision_ack_does_not_permanently_cover_the_gap(
     )
     assert settled["settlement_identity"] == identity
     assert settled["settlement_progress"]["state"] == "settled"
-    assert _guard(call, turn)["should_run"] is False
+    assert _guard(local_cli, turn)["should_run"] is False
     assert sum(
         event["event_kind"] == "quota_spend"
         for event in load_rollout_events(rollout_event_log_path(runtime, GOAL))
     ) == 1
-    assert _guard(call, turn + "-next")["selected_todo"]["todo_id"] == added["todo_id"]
+    assert _guard(local_cli, turn + "-next")["selected_todo"]["todo_id"] == added["todo_id"]
 
 
 def test_invariant_7_verify_tree_typescript_spine_and_anti_drift_guard() -> None:
