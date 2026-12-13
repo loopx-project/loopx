@@ -790,8 +790,8 @@ class ChatRequestHandler(
                                 loader(sid, tid) if callable(loader := getattr(store, "load_turn", None)) else None
                             ),
                         ))))
-            if ("session" in payload and is_loopback_host(str(self.server.server_address[0]))
-                    and supports_steering_images(session)):
+            if ("session" in payload and supports_steering_images(session)
+                    and is_loopback_host(str(self.server.server_address[0]))):
                 payload["session"] = {**payload["session"], "steering_images": True}
             if markers and "session" in payload:
                 payload["session"] = media.summary(payload["session"], markers)
