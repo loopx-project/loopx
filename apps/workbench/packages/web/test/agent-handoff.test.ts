@@ -311,7 +311,7 @@ test('a link opens only the bound receiver, shows live progress and keeps owner 
   t.mock.method(globalThis, 'fetch', async (path: string, init: RequestInit) => {
     reads.push((init.method ?? 'GET') + ' ' + path);
     if (init.priority === 'high') foreground.push(path);
-    if (path === base + '?goal_id=book&managed_agent_id=editor') return Response.json({
+    if (path === base + '?goal_id=book&managed_agent_id=editor&session_id=received') return Response.json({
       ok: true, schema_version: 'loopx_chat_session_list_v1', goal_id: 'book', managed_agent_id: 'editor',
       goal_instance_id: 'edition', sessions: [{ ...session, session_id: 'other' }, session],
     });
@@ -362,7 +362,7 @@ test('a link opens only the bound receiver, shows live progress and keeps owner 
   await act(async () => { ui.update(launch('received')); });
   assert.match(text(), /Latest chapter delivered/);
   assert.equal(ui.root.findAllByType('textarea').length, 0);
-  const allowed = ['?goal_id=book&managed_agent_id=editor', '/received', '/received/native-turn?agent_id=editor'].map(p => 'GET ' + base + p);
+  const allowed = ['?goal_id=book&managed_agent_id=editor&session_id=received', '/received', '/received/native-turn?agent_id=editor'].map(p => 'GET ' + base + p);
   assert.deepEqual(new Set(reads), new Set(allowed));
   reads.length = 0;
   await act(async () => { ui.update(launch()); });
