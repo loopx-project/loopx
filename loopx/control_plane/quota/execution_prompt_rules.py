@@ -290,11 +290,11 @@ AUTONOMOUS_REPLAN_SUCCESSOR_RULE = (
     'with path_delta_mode=material_replan, agent_vision.state="no_followup", and '
     'path_delta.outcome="stop" only when all Goal acceptance requirements are satisfied '
     'or exhausted; otherwise leave replan_successor_json="". Keep '
-    "replan_successor_json.text concise (<= 600 chars), and whenever agent_vision_json "
-    "modifies any durable vision field (vision_summary, role_scope, success_bar, "
-    'non_goals), include path_delta with schema_version="goal_path_delta_v0" and '
-    'outcome="replan" (or omit agent_vision_json and set vision_unchanged_reason when '
-    "vision is unchanged)."
+    "replan_successor_json.text concise (<= 600 chars). Reuse the checkpoint via "
+    "vision_unchanged_reason when sufficient. A fresh agent_vision_json replaces "
+    "the packet. For continue/no_change preserve durable vision_patch fields, "
+    "including acceptance_summary. Editing or dropping one requires "
+    "path_delta_mode=material_replan with goal_path_delta_v0 outcome=replan."
 )
 
 PROGRESS_OBSERVATION_RULE = (
