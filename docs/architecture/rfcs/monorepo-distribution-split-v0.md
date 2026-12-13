@@ -830,6 +830,19 @@ replay had no effects. LoopX remained alive to record the failure. Machine
 crashes, deduplication of prior external effects and provider billing are outside
 this evidence.
 
+**Controller loss during execution.** A local wheel combining #11026, #11027,
+#11028 and #11030 was tested by killing both the Turn controller and Codex
+before artifact creation. The direct built-in route had no durable Session
+binding or result. Restart refused retry with `host_outcome_unknown`. Process
+exit alone cannot establish absence of external effects. A separate isolated
+run used `generic-cli` with an independent host retaining the original request
+and Session identity. After confirming no fixture artifact had been written,
+the host explicitly resumed that native Session. Without a receipt settlement
+remained blocked. Read-only lookup of the original Turn result allowed
+independent validation, done Todo readback and one slot spent after replay.
+This depends on a surviving host witness. Direct recovery after losing both
+processes remains open.
+
 ## 11. Normative delivery plan
 
 | Milestone | Deliverable | Entry gate | Exit evidence | Rollback |
