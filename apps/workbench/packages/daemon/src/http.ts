@@ -538,6 +538,9 @@ export function createHttpServer(deps: HttpDeps): Server {
     }
 
     // LoopX core (goals, todos, steward, status): forwarded behind this hub's auth and workdir guard.
+    if ((path.startsWith('/api/loopx/agent-handoff/') || path.startsWith('/api/loopx/session-reader/')) && !tokenMatches(bearer, token)) {
+      return sendJson(res, 403, { error: 'Owner access required', code: 'handoff_owner' });
+    }
     const core = corePath(path);
     if (core !== null) {
       const allowedWorkdirs = Array.isArray(manager.allowedWorkdirs) ? manager.allowedWorkdirs : [];
@@ -1806,6 +1809,7 @@ export function createHttpServer(deps: HttpDeps): Server {
       const offThreads = manager.subscribe((ev) => {
         if (GLOBAL_EVENT_TYPES.has(ev.type)) writeEvent(res, ev);
       });
+      const offActivity = localSessions?.isEnabled() ? deps.loopx?.watchManagedActivity() : undefined;
       // Schedule changes ride the same stream: the list page refreshes like the thread list does.
       const offSchedules = scheduler?.subscribe(() =>
         writeEvent(res, { threadId: '', seq: 0, turnId: null, type: 'schedules.changed', ts: new Date().toISOString(), data: {} }),
@@ -1816,6 +1820,7 @@ export function createHttpServer(deps: HttpDeps): Server {
       );
       return finishStream(req, res, () => {
         offThreads();
+        offActivity?.();
         offSchedules?.();
         offExtensions?.();
       });

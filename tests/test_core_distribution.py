@@ -94,6 +94,7 @@ def test_core_staging_excludes_workspace_and_reuses_kernel_bytes(tmp_path):
     assert not (package / "presentation/research_analysis_api.py").exists()
     assert not (package / "presentation/runtime_workspace.py").exists()
     for name in (
+        "managed_inbox_read.py",
         "steward_turn.py",
         "steward_turn_common.py",
         "steward_turn_context.py",

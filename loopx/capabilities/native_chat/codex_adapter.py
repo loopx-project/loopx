@@ -28,6 +28,7 @@ from ...chat_agent import (
     materialize_codex_thread,
 )
 from ...chat.codex_goal import CodexGoalDriver
+from .managed_subscription import ModelSubscription
 from ...control_plane.content_digest import BARE_SHA256_PATTERN
 from ...hosts.codex_capabilities import (
     CODEX_APP_SERVER_HOST_CAPABILITIES as CODEX_APP_SERVER_HOST_CAPABILITIES,
@@ -1061,6 +1062,7 @@ class CodexAppServerAdapter:
         answer_review_host_read: bool = False, codex_home: Path | None = None, model: str | None = None,
         reasoning_effort: str | None = None, service_tier: str | None = None,
         dynamic_tools: list[JsonDict] | None = None, account_runtime_root: Path | None = None,
+        subscription: ModelSubscription | None = None,
         account_consumer: str = "worker", history_check: Callable[[], None] | None = None,
         working_continuation: NativeWorkingContinuation | None = None,
         requires_native_turn_options: bool = False,
@@ -1103,6 +1105,7 @@ class CodexAppServerAdapter:
                     model=model, reasoning_effort=reasoning_effort,
                     host_config={"service_tier": service_tier} if service_tier else None,
                     dynamic_tools=dynamic_tools, account_runtime_root=account_runtime_root, account_consumer=account_consumer,
+                    subscription=subscription,
                     expected_native_provider=working_continuation.provider if working_continuation is not None else None,
                     fork_thread_id=(working_continuation.thread_id
                                     if working_continuation is not None and working_continuation.suffix else None),
@@ -1214,12 +1217,14 @@ class CodexAppServerAdapter:
         return self.session.send(message, on_event=event_sink, _native_task=True,
                                  sandbox_policy=deepcopy(policy), turn_start_guard=self.session._launch_guard,
                                  on_usage_observed=on_usage_observed,
-                                 **({"on_task_completed": on_task_completed} if on_task_completed else {}))
+                                 on_task_completed=on_task_completed)
 
-    def steer_turn(self, message: str, expected_turn_id: str, client_message_id: str | None = None) -> str:
-        if client_message_id is not None:
-            return self.session.steer(message, expected_turn_id=expected_turn_id, client_message_id=client_message_id)
-        return self.session.steer(message, expected_turn_id=expected_turn_id)
+    def steer_turn(self, message: str, expected_turn_id: str, client_message_id: str | None = None,
+                   *, attachments: list[JsonDict] | None = None) -> str:
+        return self.session.steer(
+            message, expected_turn_id=expected_turn_id,
+            client_message_id=client_message_id, attachments=attachments or None,
+        )
 
     def steering_delivery_readback(self, turn_id: str) -> list[JsonDict]:
         """Read every native item page without dispatching or resuming a Turn."""
@@ -1432,6 +1437,7 @@ def start_runtime_adapter(controller: ChatRuntimeController, *, work_dir: Path, 
                           read_only_review: bool, metadata_review_context: JsonDict | None,
                           answer_review_context: JsonDict | None, history_check: Callable[[], None] | None = None,
                           working_continuation: NativeWorkingContinuation | None = None,
+                          subscription: ModelSubscription | None = None,
                           check_preparation: bool = False, managed_read_default: bool = False) -> CodexAppServerAdapter:
     """Build the native adapter from already-authorized runtime arguments."""
     from ...chat import coordination as _coordination
@@ -1473,6 +1479,7 @@ def start_runtime_adapter(controller: ChatRuntimeController, *, work_dir: Path, 
         startup_kwargs["managed_context_reader"] = True
     adapter = CodexAppServerAdapter.start(
         codex_bin=controller.codex_bin, account_runtime_root=controller.coordination_runtime_root,
+        subscription=subscription,
         account_consumer="steward" if manager_profile is not None or review_context is not None else "worker",
         codex_home=codex_home_override or controller.codex_home,
         # Cold native resumes read effective Codex provider/model settings before reattaching.

@@ -806,8 +806,16 @@ export function progressiveContextPlan(request: JsonObject,
     {path: ["autonomous_replan_obligation", "replan_context", "core_goal", "acceptance_contract"]},
   ];
   const selectedTodo = jsonObject(payload.selected_todo);
+  // Pre-binding selection keeps the entire allowed set hot, including eligible
+  // tasks outside the suggested rows. Ordinary bound Turns keep their own scope.
+  const suggestions = jsonObject(payload.action_portfolio)?.suggested_actions;
+  const choiceIds = !selectedTodo && typeof payload.turn_instance_id === "string"
+    ? Array.isArray(payload.automatic_todo_ids) ? payload.automatic_todo_ids
+      : Array.isArray(suggestions) ? suggestions.map(row => jsonObject(row)?.todo_id) : []
+    : [];
   const relevantTodoIds = new Set<string>(
     [selectedTodo?.todo_id, selectedTodo?.unblocks_todo_id,
+      ...choiceIds,
       ...(Array.isArray(selectedTodo?.dependency_todo_ids) ? selectedTodo.dependency_todo_ids : []),
       ...(Array.isArray(selectedTodo?.successor_todo_ids) ? selectedTodo.successor_todo_ids : [])]
       .filter((id): id is string => typeof id === "string" && id.length > 0),

@@ -4,7 +4,40 @@ import { loopxApiPath } from './host-url';
 
 export type GoalPermission = 'read_only' | 'workspace_auto' | 'full_access';
 
+export interface AgentHandoff {
+  phase: 'creating' | 'reading' | 'releasing' | 'activating' | 'completed';
+  autoContinue?: boolean;
+  subscriptionSlot?: string;
+  source: { goalId: string; agentId: string; goalInstanceId: string | null };
+  sessionId?: string;
+  turnId?: string;
+  model: string;
+  effort: string;
+}
+
+export interface HandoffCadence {
+  minIntervalMinutes: number;
+  eligibleNow: boolean | null;
+  nextEligibleAtMs: number | null;
+}
+
+export interface AgentHandoffPreview {
+  subscriptionSlots?: string[];
+  cadence: HandoffCadence;
+  agentId: string;
+  goalId: string;
+  updatedAt: string;
+  revision: string;
+  continuation: { hostWake: boolean; parked: boolean; schedules: number; resume: boolean; autoHandover: boolean };
+  models: Array<{ id: string; label: string; efforts: string[] }>;
+  handoff?: AgentHandoff;
+}
+
 export interface GoalBinding {
+  canHandoff?: boolean;
+  nativeHistory?: boolean;
+  handoff?: AgentHandoff;
+  managedLaunch?: { sessionId?: string; confirmed?: boolean };
   goalId: string;
   goalAgentId: string;
   goalTitle?: string;
@@ -19,6 +52,7 @@ export interface GoalBinding {
 export const goalOf = (thread: object | null | undefined): GoalBinding | null => (thread as { loopx?: GoalBinding | null } | null | undefined)?.loopx ?? null;
 
 export interface GoalAgentCapability {
+  managedLaunch?: { maxLength: number; detailOverhead: number };
   agent: string;
   available: boolean;
   reason?: string;
@@ -40,6 +74,7 @@ export interface GoalBarRead {
 }
 
 export interface GoalPreview {
+  executionOwner?: LaunchInput['executionOwner'];
   proposalId: string; goalId: string; title: string; workspace: string; agent: string; goalAgent: string;
   permission: GoalPermission; objective: string; completion: string; boundary: string;
 }
@@ -53,6 +88,8 @@ const SENSITIVE_MATERIAL_RE = /^([A-Za-z0-9_.\[\]-]+)\s+contains sensitive mater
  * into localized user-facing copy without exposing internal field names, while keeping readable messages intact.
  */
 export function formatLoopxErrorMessage(raw: string, code?: string): string {
+  if (code === 'managed_launch_unconfirmed') return t('loopx.goal.checkManagedLaunch');
+  if (code === 'managed_executor' || code === 'managed_launch_unavailable' || code === 'launch_owner_mismatch') return t('loopx.goal.noManagedLaunch');
   const text = raw.trim();
   if (!text) return code === 'loopx_core_unavailable' ? t('loopx.goal.coreDown') : raw;
   const boundedMatch = BOUNDED_VISIBLE_TEXT_RE.exec(text);
@@ -99,19 +136,61 @@ async function call<T>(token: string | undefined, path: string, body?: unknown, 
   return json as T;
 }
 
+export interface AttachedMessage {
+  role: 'agent' | 'user'; event: number; turn: number; at: string | null; preview: string; truncated: boolean;
+}
+export interface AttachedPage {
+  revision: string; updated_at: string; hits: AttachedMessage[]; nextBefore: number | null; latest_answer: number; events: number;
+}
+export function attachedMessages(token: string, threadId: string, text: string, signal: AbortSignal, before?: number, revision?: string) {
+  return call<AttachedPage>(token, `/api/loopx/session-reader/${encodeURIComponent(threadId)}`,
+    { operation: text ? 'search' : 'timeline', text, before, revision }, signal);
+}
+export function attachedSlice(token: string, threadId: string, event: number, offset: number, revision: string) {
+  return call<{ text: string; nextOffset: number | null }>(token, `/api/loopx/session-reader/${encodeURIComponent(threadId)}`,
+    { operation: 'read_slice', event, offset, revision });
+}
+
+const handoffPath = (threadId: string) => `/api/loopx/agent-handoff/${encodeURIComponent(threadId)}`;
+export const previewAgentHandoff = (token: string, threadId: string, signal: AbortSignal) =>
+  call<AgentHandoffPreview>(token, handoffPath(threadId), undefined, signal);
+export const applyAgentHandoff = (token: string, threadId: string, input: { revision: string; model: string; effort: string; subscriptionSlot?: string; autoContinue: boolean }) =>
+  call<{ handoff: AgentHandoff }>(token, handoffPath(threadId), input);
+
 export const fetchGoalCapabilities = (token: string | undefined, signal?: AbortSignal) =>
   call<{ agents: GoalAgentCapability[] }>(token, '/api/loopx/capabilities', undefined, signal).then((r) => r.agents);
 
 /** The directories the core lets a Goal be created in; `path` is where that is here, null when this machine cannot tell. */
-export interface GoalWorkspace { ref: string; title: string; path: string | null }
+export interface GoalWorkspace { ref: string; title: string; path: string | null; granted?: boolean }
 export const fetchGoalWorkspaces = (token: string | undefined, signal?: AbortSignal) =>
   call<{ workspaces: GoalWorkspace[] }>(token, '/api/loopx/workspaces', undefined, signal).then((r) => r.workspaces);
 
-export interface LaunchInput { agent: string; cwd: string; permission: GoalPermission; objective: string; title?: string; completion?: string; boundary?: string }
-export const previewGoal = (token: string | undefined, input: LaunchInput, signal?: AbortSignal) =>
-  call<GoalPreview>(token, '/api/loopx/launch/preview', input, signal);
+/** Prefer located Core grants. A local-only host can still accept a verified path at preview. */
+export function selectableGoalWorkspaces(workspaces: readonly GoalWorkspace[]): GoalWorkspace[] {
+  const withPath = workspaces.filter((w) => Boolean(w.path));
+  const coreGranted = withPath.filter((w) => w.granted === true);
+  return coreGranted.length > 0 ? coreGranted : withPath;
+}
+
+// Core works from the reviewed Goal. A scheduled, longer or media-bearing first message needs its own dispatcher.
+export function canContinueLaunch(limits: GoalAgentCapability['managedLaunch'], permission: GoalPermission,
+    hasMedia: boolean, objective: string, ...details: string[]) {
+  if (!limits || permission !== 'workspace_auto' || hasMedia) return false;
+  return details.reduce((n, text) => n + (text.trim() ? text.trim().length + limits.detailOverhead : 0),
+    objective.trim().length) <= limits.maxLength;
+}
+
+export interface LaunchInput { executionOwner?: 'core_turn'; agent: string; cwd: string; permission: GoalPermission; objective: string; title?: string; completion?: string; boundary?: string }
+export async function previewGoal(token: string | undefined, input: LaunchInput, signal?: AbortSignal) {
+  const preview = await call<GoalPreview>(token, '/api/loopx/launch/preview', input, signal);
+  if (input.executionOwner && preview.executionOwner !== input.executionOwner) {
+    throw new LoopxError(t('loopx.goal.noManagedLaunch'), 409, 'launch_owner_mismatch');
+  }
+  return preview;
+}
 
 export interface ApplyInput {
+  executionOwner?: LaunchInput['executionOwner'];
   proposalId: string;
   agent: string;
   permission: GoalPermission;

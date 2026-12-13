@@ -6,7 +6,7 @@ import { fetchGoalDetail, type LoopxGoalDetail } from '../loopx/goal-detail';
 import { goalConversation, type GoalSection } from '../loopx/goal-navigation';
 import { isPlaceholderGoalText } from '../loopx/goal-summary';
 import { statusWord } from '../loopx/launch';
-import { canLaunchManagedExecutor, fetchManagedExecutors, hasRegisteredExternalThreads, probeOriginalConversations, type OriginalConversationsProbe } from '../loopx/original-conversations';
+import { hasRegisteredExternalThreads, probeOriginalConversations, type OriginalConversationsProbe } from '../loopx/original-conversations';
 import { formatDateTime, t } from '../i18n';
 import { GoalTasks } from './GoalTasks';
 import { GoalControllerProfile } from './GoalControllerProfile';
@@ -289,7 +289,9 @@ function GoalOverviewRead({
 }
 
 /** Shared in-place Goal details; an unbound Core Goal is a read-only reader. */
-export function GoalDetails({ token, goalId, machineAvailable = true, surfaceApi, hostId = null, goal, threads, refreshKey = 0, onBrowseFiles, onOpenConversation, directReader, section = null, reportId = null, onSectionChange, onSelectReport, onChanged, compactOverview }: {
+export function GoalDetails({ cadenceThreadId, onOpenCadenceThread, token, goalId, machineAvailable = true, surfaceApi, hostId = null, goal, threads, refreshKey = 0, onBrowseFiles, onOpenConversation, directReader, section = null, reportId = null, onSectionChange, onSelectReport, onChanged, compactOverview }: {
+  cadenceThreadId?: string | null;
+  onOpenCadenceThread?: (thread: Thread) => void;
   surfaceApi?: Api;
   hostId?: string | null;
   machineAvailable?: boolean;
@@ -307,6 +309,10 @@ export function GoalDetails({ token, goalId, machineAvailable = true, surfaceApi
   compactOverview?: { hideStatus?: boolean; hideObjective?: boolean; hideTodoProgress?: boolean };
 }) {
   const bound = goalConversation(goalId, threads);
+  const handoffs = threads.flatMap(thread => {
+    const h = thread.loopx?.handoff;
+    return h?.source.goalId === goalId && h.sessionId && h.turnId ? [h] : [];
+  });
   const boundRef = useRef(bound);
   boundRef.current = bound;
   const sectionRef = useRef(section);
@@ -395,20 +401,9 @@ export function GoalDetails({ token, goalId, machineAvailable = true, surfaceApi
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [directReader, goalId, token, registeredAgentsKey, refreshKey, localRefresh, probeRefresh]);
 
-  // An empty External runs still carries a real action when Core can start a managed turn for this Goal.
-  const [managedLaunchAvailable, setManagedLaunchAvailable] = useState(false);
   const goalStopped = goal?.activationState === 'stopped';
-  useEffect(() => {
-    if (!directReader || externalSessionsProbe !== 'empty' || !registeredAgentsKey || goalStopped) {
-      setManagedLaunchAvailable(false);
-      return;
-    }
-    const controller = new AbortController();
-    void fetchManagedExecutors(token, controller.signal)
-      .then(list => { if (!controller.signal.aborted) setManagedLaunchAvailable(list.some(canLaunchManagedExecutor)); })
-      .catch(() => { if (!controller.signal.aborted) setManagedLaunchAvailable(false); });
-    return () => controller.abort();
-  }, [directReader, externalSessionsProbe, registeredAgentsKey, goalStopped, token]);
+  // A known roster supports registration even when no executor can launch.
+  const canRegister = directReader && !goalStopped && goal?.registeredAgents != null;
 
   const handleMutated = () => {
     setLocalRefresh(v => v + 1);
@@ -459,7 +454,7 @@ export function GoalDetails({ token, goalId, machineAvailable = true, surfaceApi
       <GoalTasks token={token} goalId={goalId} refreshKey={refreshKey + localRefresh} readOnly={!bound} allowMonitorRunNow={Boolean(token) && goal?.activationState !== 'stopped'} onOpenReport={todoId => { setSelectedReportId(todoId); setReportsFocused(true); selectDirectSection('reports'); setReportOpenNonce(n => n + 1); onSelectReport?.(todoId); }} onChanged={handleMutated} />
     ) },
     { id: 'conversations', label: t('loopx.original.title'), open: section === 'conversations', body: (
-      <OriginalConversations directReader={directReader} binding={bound?.loopx} key={goalId} token={token} goalId={goalId} agents={goal?.registeredAgents} hostTurns={goal?.hostTurns} />
+      <OriginalConversations handoffs={handoffs} directReader={directReader} binding={bound?.loopx} key={goalId} token={token} goalId={goalId} agents={goal?.registeredAgents} hostTurns={goal?.hostTurns} goalStopped={goalStopped} onAgentsChanged={handleMutated} />
     ) },
     { id: 'files', label: t('loopx.tabFiles'), open: section === 'files', body: (
       <GoalFiles token={token} goalId={goalId} threads={threads} onBrowse={onBrowseFiles} onOpenConversations={bound ? onOpenConversation : undefined} />
@@ -486,7 +481,7 @@ export function GoalDetails({ token, goalId, machineAvailable = true, surfaceApi
       />
     ) },
     { id: 'governance', label: t('loopx.tabGovernance'), open: section === 'governance', body: (
-      <GoalGovernance token={token} goalId={goalId} readOnly={!bound} onChanged={handleMutated} />
+      <GoalGovernance token={token} goalId={goalId} cadenceContext={{ api: surfaceApi, threadId: cadenceThreadId, threads, onOpenThread: onOpenCadenceThread }} machineAvailable={machineAvailable} readOnly={!bound} onChanged={handleMutated} />
     ) },
   ];
 
@@ -498,7 +493,7 @@ export function GoalDetails({ token, goalId, machineAvailable = true, surfaceApi
     externalSessionsProbe === 'available'
     || externalSessionsProbe === 'error'
     || hasRegisteredExternalThreads(goal?.registeredAgents, goal?.hostTurns)
-    || managedLaunchAvailable
+    || canRegister
     || section === 'conversations'
     || activeSection === 'conversations'
     || conversationsMounted;
@@ -596,6 +591,7 @@ export function GoalDetails({ token, goalId, machineAvailable = true, surfaceApi
       {(conversationsMounted || conversationsActive) && (
         <div hidden={!conversationsActive}>
           <OriginalConversations
+            handoffs={handoffs}
             directReader={directReader}
             active={conversationsActive}
             binding={bound?.loopx}
@@ -604,6 +600,8 @@ export function GoalDetails({ token, goalId, machineAvailable = true, surfaceApi
             goalId={goalId}
             agents={goal?.registeredAgents}
             hostTurns={goal?.hostTurns}
+            goalStopped={goalStopped}
+            onAgentsChanged={handleMutated}
           />
         </div>
       )}

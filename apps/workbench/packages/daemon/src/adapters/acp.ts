@@ -365,7 +365,7 @@ export class AcpSession implements AgentSession {
   waitingForChild?: (messageId: string) => boolean;
   private detachPrompt: ((reason: string) => void) | null = null;
   /** An earlier session/prompt left open on the wire while a timer or native child is running. */
-  private parkedPrompt: { id: number } | null = null;
+  private parkedPrompt: { id: number; child: boolean; cancelled: Promise<boolean> } | null = null;
   private parkedPromptSeq = 0;
   private lastUsageUsed: number | null = null;
   private workMode: WorkMode = 'execute';
@@ -403,6 +403,26 @@ export class AcpSession implements AgentSession {
 
   setSessionHooks(hooks: SessionHooks): void { this.sessionHooks = hooks; }
 
+  get hasParkedChild(): boolean { return !!this.parkedPrompt?.child; }
+
+  get parkedSchedule() {
+    const parked = this.parkedPrompt;
+    if (!parked || parked.child) return undefined;
+    return { cancel: async () => {
+      // Do not cancel a follow-up or a wake that is already working. A notification
+      // only asks for cancellation. The parked request owns the actual stop reason.
+      if (parked !== this.parkedPrompt || this.turnHooks || !this.activeSchedules.size) return false;
+      this.peer.notify('session/cancel', { sessionId: this.agentSessionId });
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        const acknowledged = await Promise.race([parked.cancelled, new Promise<boolean>(resolve => {
+          timer = setTimeout(() => resolve(false), 10_000);
+        })]);
+        return acknowledged && !this.parkedPrompt && !this.turnHooks && !this.activeSchedules.size;
+      } finally { clearTimeout(timer); }
+    } };
+  }
+
   /** The hooks of whichever turn is running: the prompted one, or work the agent started itself. */
   private get turnHooks(): TurnHooks | null { return this.hooks ?? this.background?.hooks ?? null; }
 
@@ -427,8 +447,8 @@ export class AcpSession implements AgentSession {
 
   // Silence schedules a check. Only the provider can confirm an idle foreground reply.
   private parkReason(state: DetachState): string | undefined {
-    if (this.activeSchedules.size > 0 && state.armed) return 'end_turn';
     if (state.messageId && this.waitingForChild?.(state.messageId)) return 'background';
+    if (this.activeSchedules.size > 0 && state.armed) return 'end_turn';
   }
 
   private canDetachPrompt(): boolean {
@@ -975,11 +995,12 @@ export class AcpSession implements AgentSession {
       this.clearPromptDetach();
       this.detachPrompt = null;
       if (winner.kind === 'detached') {
-        this.parkedPrompt = { id: parkedId };
-        void responseOutcome.then((outcome) => {
+        const cancelled = responseOutcome.then((outcome) => {
           if (outcome.kind === 'resolved') this.onParkedPromptSettled(parkedId, outcome.res);
           else this.onParkedPromptFailed(parkedId, outcome.err);
+          return outcome.kind === 'resolved' && outcome.res?.stopReason === 'cancelled';
         });
+        this.parkedPrompt = { id: parkedId, child: winner.stopReason === 'background', cancelled };
         return { stopReason: winner.stopReason };
       }
       // Normal or errored session/prompt completion proves no non-daemon background task is holding

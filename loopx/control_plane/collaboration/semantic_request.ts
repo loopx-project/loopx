@@ -129,12 +129,19 @@ export function normalizeCollaborationRequest(value: unknown): JsonObject {
     return {recipient: normalizeOriginalConversationRecipient(request.recipient),
       brief: normalizeCollaborationBrief(request.brief)};
   }
-  exactKeys(request, ["goal_id", "agent_id", "brief", "execution_binding_id"], ["goal_id", "agent_id"]);
+  exactKeys(request, ["goal_id", "agent_id", "brief", "execution_binding_id", "followup_key"], ["goal_id", "agent_id"]);
   const result: JsonObject = {};
   for (const key of ["goal_id", "agent_id"]) {
     const id = requireNonEmptyString(request[key], key);
     if (!ID.test(id)) throw new EffectRuntimeRequestError(`invalid collaboration ${key}`);
     result[key] = id;
+  }
+  if (request.followup_key !== undefined) {
+    if (typeof request.followup_key !== "string" || !/^[a-f0-9]{64}\.[1-9][0-9]{0,14}\.(unacknowledged|in_flight)$/.test(request.followup_key)
+        || request.brief !== undefined || request.execution_binding_id !== undefined) {
+      throw new EffectRuntimeRequestError("an original request follow-up requires only its observed key and target");
+    }
+    return {...result, followup_key: request.followup_key};
   }
   if (request.brief !== undefined) result.brief = normalizeCollaborationBrief(request.brief);
   // Selection is data, not a grant. The host separately rechecks the source,
@@ -159,10 +166,12 @@ export function normalizeCollaborationHandoff(value: unknown): JsonObject {
   const seen = new Set<string>();
   const requests = value.map(raw => {
     const request = normalizeCollaborationRequest(raw);
-    if (!request.goal_id || !request.agent_id || !request.brief) {
-      throw new EffectRuntimeRequestError("each batch recipient requires exact Goal, Agent and semantic brief");
+    if (!request.goal_id || !request.agent_id || (!request.brief && !request.followup_key)) {
+      throw new EffectRuntimeRequestError("each batch recipient requires exact Goal, Agent and semantic brief or follow-up key");
     }
-    const key = JSON.stringify([request.goal_id, request.agent_id]);
+    // Two reminders for one recipient must refer to different original requests.
+    const original = typeof request.followup_key === "string" ? request.followup_key.split(".")[0] : null;
+    const key = JSON.stringify([request.goal_id, request.agent_id, original]);
     if (seen.has(key)) throw new EffectRuntimeRequestError("duplicate context handoff recipient");
     seen.add(key);
     return request;

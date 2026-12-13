@@ -176,6 +176,8 @@ def test_managed_task_without_declared_checks_can_investigate_in_original_sessio
     response = finished["response"]
     native = response["native_loopx"]
     assert native["status"] == "stopped" and native["result_kind"] == "wait", native
+    if observation:
+        assert native["task_read_only"] is True
     assert native["effects"]["host_invoked"]
     assert not native["effects"]["state_written"] and not native["effects"]["quota_spent"]
     if observation:
@@ -193,6 +195,68 @@ def test_managed_task_without_declared_checks_can_investigate_in_original_sessio
     assert other_sessions
     for other in other_sessions:
         assert service.inspect(other["session_id"], operation_id="observe")["turn"] is None
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_managed_turn_reopens_on_owner_change_without_replaying(steward, tmp_path, monkeypatch, provider):
+    from loopx.chat_agent import CodexChatAgentError
+
+    service, session, actor, todo, _, capture = managed_fixture(
+        steward, tmp_path, monkeypatch, provider=provider, validator=False,
+        candidate={"result_kind": "wait", "classification": "observation",
+                   "summary": "Recorded one observation.", "next_action": "Continue observing."})
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "packages/loopx-codex-provider-routing/src"))
+    from loopx_codex_provider_routing import native
+
+    owner = native.NativeAccounts(tmp_path / "owner")
+    owner.root.mkdir(parents=True, mode=0o700)
+    state = owner._load()
+    state["policy"].update(enabled=True, slots=["first", "second"])
+    state.update(adapter={"profile": {"home": str(session["codex_home"])}}, action="ready")
+    native.atomic(owner.path, state)
+    monkeypatch.setattr(native, "NativeAccounts", lambda root: owner)
+
+    def status(_adapter, operation):
+        assert operation == "status"
+        if sample == "timeout":
+            raise TimeoutError()
+        return dict(current_login_matches=sample != "mismatch",
+                    recovery_required=None if sample == "unknown" else sample == "recovery",
+                    selection_revision="" if sample == "missing-revision" else slot,
+                    active_slot=None if sample == "missing-slot" else slot)
+
+    owner.transport = status
+    sid = session["session_id"]
+    for sample, slot, expected in (
+        ("first", "first", ["thread/resume", "turn/start"]),
+        ("warm", "first", ["turn/start"]),
+        ("timeout", "first", []),
+        ("mismatch", "first", []),
+        ("recovery", "first", []),
+        ("unknown", "first", []),
+        ("missing-revision", "first", []),
+        ("missing-slot", "first", []),
+        ("pending", "first", []),
+        ("interrupted", "first", []),
+        ("recovered", "second", ["thread/resume", "turn/start"]),
+    ):
+        state["action"] = "handoff_interrupted" if sample == "interrupted" else "ready"
+        state["intent"] = {"target": "second"} if sample == "pending" else None
+        native.atomic(owner.path, state)
+        offset = capture.stat().st_size
+        args = dict(agent_id=actor["agent_id"], operation_id=sample, todo_id=todo)
+        if not expected:
+            with pytest.raises(CodexChatAgentError) as failure:
+                service.submit(sid, **args)
+            assert failure.value.error_code == "model_auth_unavailable"
+            assert not steward[0].load_session(sid)["active_turn_id"]
+        else:
+            submitted, created = service.submit(sid, **args)
+            assert created
+            assert finish(steward[1], submitted)["response"]["native_loopx"]["effects"]["host_invoked"]
+        calls = [json.loads(line) for line in capture.read_bytes()[offset:].splitlines()]
+        assert [row["method"] for row in calls if row["method"] in ("thread/resume", "turn/start")] == expected
+        assert steward[0].load_session(sid)["upstream_thread_id"] == session["upstream_thread_id"]
 
 
 def test_managed_model_input_reaches_resumed_native_turn(steward, tmp_path, monkeypatch):
@@ -739,6 +803,34 @@ def test_managed_postcondition_checks_complete_source_before_argv(steward, tmp_p
     assert capture.read_bytes() == after
 
 
+def test_managed_monitor_pins_one_runtime_revision_per_session(steward, tmp_path, monkeypatch):
+    from unittest.mock import patch
+
+    from loopx.agent_registry import load_goal_from_registry
+    from loopx.capabilities.native_chat.steward_monitor_pump import pump_managed_session_monitors
+    from loopx.control_plane import effect_runtime
+
+    _, first, actor, _, _, capture = managed_fixture(steward, tmp_path, monkeypatch)
+    _, runtime, *_ = steward
+    goal = load_goal_from_registry(runtime.registry_path, actor["goal_id"])
+    second, _ = runtime.open_session(
+        goal_id=actor["goal_id"], agent_id="codex", work_dir=Path(goal["repo"]),
+        objective="Observe a separate session", mode="new", managed_agent_id=actor["agent_id"],
+    )
+    ids = {first["session_id"], second["session_id"]}
+    assert len(ids) == 2
+    before = capture.read_bytes()
+    with patch.object(effect_runtime, "_runtime_fingerprint", wraps=effect_runtime._runtime_fingerprint) as resolve:
+        assert not pump_managed_session_monitors(runtime)
+        assert all("session." + sid in runtime._steward_monitor_next_check for sid in ids)
+        assert not runtime._steward_monitor_failure_state
+        assert resolve.call_count == len(ids)
+        # A second, throttled tick must not resolve a revision or start a host.
+        assert not pump_managed_session_monitors(runtime)
+        assert resolve.call_count == len(ids)
+    assert capture.read_bytes() == before
+
+
 @pytest.mark.parametrize("provider", ["sqlite"])
 @pytest.mark.parametrize("goal_only", [False], ids=["todo"])
 def test_managed_turn_http_correlates_readback_without_accepting_commands(steward, tmp_path, monkeypatch, provider, goal_only):
@@ -783,7 +875,25 @@ def test_managed_turn_http_correlates_readback_without_accepting_commands(stewar
         assert not [json.loads(line) for line in capture.read_bytes()[len(before):].splitlines()
                     if json.loads(line)["method"] in {"thread/start", "turn/start"}]
         before = capture.read_bytes()
-        assert request()[1]["available"]
+        from unittest.mock import patch
+        from loopx.control_plane import effect_runtime
+
+        # Both GETs inspect the real provider. Keep the runtime revision local to one request.
+        with patch.object(effect_runtime, "_runtime_fingerprint", wraps=effect_runtime._runtime_fingerprint) as resolve:
+            assert request()[1]["available"]
+            assert resolve.call_count == 1
+            inspection = request(suffix="?agent_id=" + actor["agent_id"])[1]
+            assert resolve.call_count == 2
+        preview = {"agent_id": actor["agent_id"], "prepare_continuation": True}
+        assert inspection["can_prepare_continuation"] is True and inspection["continue_goal"] is False
+        assert request(preview, origin="https://foreign.example")[0] == 403
+        assert request({**preview, "workspace": "elsewhere"})[0] == 409
+        assert request({**preview, "agent_id": "another"})[0] == 409
+        status, prepared = request(preview)
+        assert status == 200 and prepared["session_id"] == session["session_id"]
+        assert not prepared["continuation"]["independent_worktree"]
+        assert not runtime.store.load_session(session["session_id"]).get("continue_goal")
+        assert capture.read_bytes() == before
         body = {"agent_id": actor["agent_id"], "operation_id": "http-original", "todo_id": todo_id}
         assert request(body, origin="https://foreign.example")[0] == 403
         assert request({**body, "validation_command": ["arbitrary-command"]})[0] == 409

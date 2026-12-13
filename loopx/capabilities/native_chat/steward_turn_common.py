@@ -105,6 +105,8 @@ class MonitorRestartCarrier(TypedDict, total=False):
 class StewardStoreProtocol(Protocol):
     """Chat turn/session persistence surface consumed by StewardTurnHost."""
 
+    def list_sessions(self) -> list[dict[str, object]]: ...
+
     def load_session(self, session_id: str) -> dict[str, object] | None: ...
 
     def update_session(

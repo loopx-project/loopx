@@ -4,8 +4,8 @@ import { isCompaction, trackCompaction } from './compaction.js';
 import { PlanReply } from './plan-reply.js';
 import { sessionEnvironment } from './types.js';
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
-import { existsSync, readdirSync, readFileSync } from 'node:fs';
-import { homedir } from 'node:os';
+import { existsSync, readdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
+import { homedir, tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { mkdir, open, readdir, readFile, writeFile } from 'node:fs/promises';
 import { createHash, randomUUID } from 'node:crypto';
@@ -476,6 +476,7 @@ export async function readPiGoalBridgeState(
   sessionPath: string | null,
   cwd: string,
   env: Record<string, string> = {},
+  { requireReadable = false } = {},
 ): Promise<PiGoalBridgeState | null> {
   if (!cwd) return null;
   const keys = piCoreSessionIds(sessionPath, env);
@@ -485,12 +486,14 @@ export async function readPiGoalBridgeState(
     const file = join(dir, `${sanitizedPiKey(key)}.json`);
     try {
       const parsed = JSON.parse(await readFile(file, 'utf8')) as Partial<PiGoalBridgeState>;
-      if (parsed?.schemaVersion !== PI_BRIDGE_SCHEMA_VERSION) continue;
-      if (typeof parsed.goalId !== 'string' || !parsed.goalId.trim()) continue;
-      return parsed as PiGoalBridgeState;
-    } catch {
-      // Missing or unreadable bridge state means no active Pi goal loop for this key.
+      if (parsed?.schemaVersion === PI_BRIDGE_SCHEMA_VERSION && typeof parsed.goalId === 'string' && parsed.goalId.trim()
+        && (!requireReadable || !parsed.sessionKey || parsed.sessionKey === key)) return parsed as PiGoalBridgeState;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === 'ENOENT') continue;
     }
+    // Goal cards are best effort. A control cannot infer an unbound session
+    // from a failed read or an invalid record, nor leak its local path.
+    if (requireReadable) throw new Error('Pi goal binding unavailable');
   }
   return null;
 }
@@ -537,6 +540,7 @@ class PiSession implements AgentSession {
     private readonly child: ChildProcessWithoutNullStreams,
     private readonly label: string,
     private readonly owner: string,
+    private readonly queueMarker?: string,
   ) {
     child.stdout.setEncoding('utf8');
     child.stdout.on('data', (chunk: string) => this.onData(chunk));
@@ -558,13 +562,39 @@ class PiSession implements AgentSession {
   ): PiSession {
     const [bin, ...base] = command;
     const owner = randomUUID();
+    const queueMarker = env.LOOPX_WORKBENCH_PI_THREAD ? join(tmpdir(), `loopx-pi-input-${owner}`) : undefined;
     const child = spawn(bin, [...base, '--mode', 'rpc', ...extraArgs], {
       cwd,
       stdio: ['pipe', 'pipe', 'pipe'],
       detached: process.platform !== 'win32',
-      env: { ...process.env, ...env, LOOPX_WORKBENCH_PI_PROCESS_OWNER: owner },
+      env: { ...process.env, ...env, LOOPX_WORKBENCH_PI_PROCESS_OWNER: owner, LOOPX_WORKBENCH_PI_PENDING_INPUT: queueMarker },
     });
-    return new PiSession(child, label, owner);
+    return new PiSession(child, label, owner, queueMarker);
+  }
+
+  // The extension decides whether to continue before Pi sends agent_settled
+  // over RPC. Publish only a process-local hint, never the queue or its data.
+  private queuedInput = false;
+  private markerPresent = false;
+  private stopping?: Promise<void>;
+  private pauseUnconfirmed = false;
+
+  setQueuedInput(pending: boolean): void {
+    this.queuedInput = pending;
+    this.syncQueueMarker();
+  }
+
+  private syncQueueMarker(): void {
+    const pending = !this.exited && (this.queuedInput || !!this.stopping || this.pauseUnconfirmed);
+    if (!this.queueMarker || this.markerPresent === pending) return;
+    try {
+      if (pending) writeFileSync(this.queueMarker, '', { flag: 'wx', mode: 0o600 });
+      else unlinkSync(this.queueMarker);
+      this.markerPresent = pending;
+    } catch (err) {
+      if (!pending && (err as NodeJS.ErrnoException).code === 'ENOENT') this.markerPresent = false;
+      else console.warn('[pi] could not signal pending input');
+    }
   }
 
   /** A session for a thread. pi saves it, so it can be resumed later and from the terminal. */
@@ -745,7 +775,8 @@ class PiSession implements AgentSession {
       // The turn is over for pi; detach active ownership synchronously so an immediate
       // native continuation (`agent_start`) gets its own turn and hooks, while late stats
       // stay scoped to the settled turn before reporting it done.
-      void this.reportUsage(settled.hooks).finally(() => {
+      void this.reportUsage(settled.hooks).finally(async () => {
+        if (this.stopping) await this.stopping.catch(() => undefined);
         settled.resolve();
         void this.refreshAndPushGoal();
       });
@@ -805,6 +836,7 @@ class PiSession implements AgentSession {
   private onExit(code: number | null, signal: string | null | NodeJS.Signals): void {
     if (this.exited) return;
     this.exited = true;
+    this.setQueuedInput(false);
     void this.close().catch(error => console.error('[pi] process cleanup failed:', error));
     const err = new Error(`${this.label} exited (code=${code}, signal=${signal})`);
     for (const [, p] of this.pending) p.reject(err);
@@ -869,9 +901,17 @@ class PiSession implements AgentSession {
   async controlGoal(action: GoalControl): Promise<string> {
     if (action === 'show') return goalSummary(await this.goalState());
     const command = action === 'pause' ? '/loopx pause' : '/loopx stop';
-    await this.request('prompt', { message: command });
+    const reply = await this.request('prompt', { message: command });
+    this.confirmControl(command, reply);
     await this.refreshAndPushGoal();
     return action === 'pause' ? '目标自动续跑已暂停。' : '已停止当前目标循环。';
+  }
+
+  private confirmControl(message: string, reply: { disposition?: string } | undefined): void {
+    if (this.pauseUnconfirmed && reply?.disposition === 'handled' && /^\/loopx (pause|stop|resume)$/.test(message.trim())) {
+      this.pauseUnconfirmed = false;
+      this.syncQueueMarker();
+    }
   }
 
   private async nativeImages(): Promise<boolean> {
@@ -939,12 +979,13 @@ class PiSession implements AgentSession {
       }
       turn.submitted = true;
       hooks.emit({ type: 'turn.phase', data: { phase: 'prompt_sent' } });
-      await this.request('prompt', {
+      const reply = await this.request('prompt', {
         ...this.promptContent(message, input.images, native),
         // Pi can start an extension-driven run between the hub's idle check
         // and this RPC. Let Pi enqueue the message atomically in that case.
         streamingBehavior: 'followUp',
       });
+      this.confirmControl(message, reply);
       if (!effectiveText.trimStart().startsWith('/')) this.clearPlanInstruction = false;
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -988,7 +1029,46 @@ class PiSession implements AgentSession {
     return input.images.length ? this.nativeImages().then(submit) : submit(true);
   }
 
-  async cancel(): Promise<void> {
+  async cancel(options?: { stopContinuation?: boolean }): Promise<void> {
+    if (this.stopping) return this.stopping;
+    if (!options?.stopContinuation || !this.queueMarker) return this.abortTurn();
+    this.stopping = this.stopContinuation();
+    this.syncQueueMarker();
+    try {
+      await this.stopping;
+      this.pauseUnconfirmed = false;
+    } catch (error) {
+      // A failed RPC is not permission to resume. The next explicit goal
+      // control or Stop can retry without discarding the original session.
+      this.pauseUnconfirmed = true;
+      throw error;
+    } finally {
+      this.stopping = undefined;
+      this.syncQueueMarker();
+    }
+  }
+
+  private async stopContinuation(): Promise<void> {
+    await this.abortTurn();
+    // An abort normally disarms the loop in agent_end. After agent_settled
+    // there is nothing to abort. Keep the queue fence until the extension
+    // has acknowledged pause. Never send a slash prompt to an unbound Pi.
+    if (this.exited) return;
+    const file = await this.resolveSessionFile();
+    const read = () => readPiGoalBridgeState(file, this.cwd, this.env, { requireReadable: true });
+    const before = await read();
+    if (!before || before.terminal || before.autoResume === false) return;
+    const data = await this.request('get_commands', {});
+    if (!Array.isArray(data?.commands)) throw new Error('Pi did not report its commands');
+    if (!data.commands.some((c: { name: string; source: string }) => c?.name === 'loopx' && c.source === 'extension')) return;
+    await this.request('prompt', { message: '/loopx pause' });
+    const after = await read();
+    if (!after || after.goalId !== before.goalId || after.sessionKey !== before.sessionKey
+      || (!after.terminal && after.autoResume !== false)) throw new Error('Pi did not confirm the pause');
+    this.onGoal?.(piGoalSnapshot(after));
+  }
+
+  private async abortTurn(): Promise<void> {
     if (!this.turn && !this.compacting) return;
     if (this.turn) this.turn.cancelRequested = true;
     if (this.turn && !this.turn.submitted) { this.finishTurn('cancelled'); return; }
@@ -1228,6 +1308,16 @@ export class PiRpcAdapter implements AgentAdapter {
   async sessionLocation(agentSessionId: string | null, cwd: string) {
     const { configDir, sessionPath, bridge } = await this.nativeLocation(agentSessionId, cwd);
     const coreSessionIds = piCoreSessionIds(sessionPath, this.env);
+    let pausedGoal;
+    if (sessionPath && agentSessionId && bridge?.directory === cwd && bridge.agentId
+      && bridge.sessionKey === piSessionKey(sessionPath) && bridge.pauseReason === 'explicit_pause'
+      && bridge.autoResume === false && bridge.terminal === false && bridge.pendingWake == null
+      && typeof bridge.generation === 'number' && Number.isSafeInteger(bridge.generation) && bridge.generation > 0) {
+      const summary = await readPiSummary(sessionPath);
+      if (summary?.id === agentSessionId && summary.cwd === cwd) {
+        pausedGoal = { sessionKey: bridge.sessionKey, generation: bridge.generation, goalId: bridge.goalId, agentId: bridge.agentId };
+      }
+    }
     const bridgeAgentId = typeof bridge?.agentId === 'string' && bridge.agentId.trim() ? bridge.agentId.trim() : undefined;
     const loopxGoalHint = bridge && bridge.terminal !== true
       ? { goalId: bridge.goalId, kind: 'activation' as const, ...(bridgeAgentId ? { agentId: bridgeAgentId } : {}) }
@@ -1236,6 +1326,7 @@ export class PiRpcAdapter implements AgentAdapter {
       configDir,
       sessionPath,
       ...(coreSessionIds.length ? { coreSessionIds } : {}),
+      ...(pausedGoal ? { pausedGoal } : {}),
       ...(loopxGoalHint ? { loopxGoalHint } : {}),
       ...(agentSessionId ? { resumeCommand: `env PI_CODING_AGENT_DIR=${quoteArg(configDir)} pi --session ${quoteArg(sessionPath ?? agentSessionId)}` } : {}),
     };

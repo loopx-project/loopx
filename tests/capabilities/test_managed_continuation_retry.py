@@ -1,0 +1,255 @@
+"""A shared Goal launch may wait for a sibling. A lost start reply is never a retry permit."""
+from __future__ import annotations
+
+from datetime import datetime, timedelta, timezone
+import json
+import os
+from types import SimpleNamespace
+from unittest.mock import Mock
+from uuid import UUID
+
+import pytest
+
+from loopx import codex_app_thread_activity
+from loopx.capabilities.native_chat import managed_goal_continuation as continuation, managed_retry
+from loopx.capabilities.native_chat import steward_monitor_pump as pump
+from loopx.hosts.codex_rollout_file import codex_thread_idle_during
+
+
+@pytest.mark.parametrize("terminal", ["task_complete", "task_completed"])
+def test_codex_idle_requires_original_rollout_no_start_in_failure_window(tmp_path, monkeypatch, terminal):
+    path = tmp_path / "native.jsonl"
+    thread = "native"
+    now = datetime.now(timezone.utc)
+    monkeypatch.setattr(codex_app_thread_activity, "indexed_active_codex_rollout", lambda *_: path)
+
+    def record(seconds, kind, **fields):
+        header = kind == "session_meta"
+        return json.dumps({"timestamp": (now + timedelta(seconds=seconds)).isoformat(),
+                           "type": kind if header else "event_msg",
+                           "payload": {"type": kind, **fields}}) + "\n"
+
+    def idle(lines):
+        path.write_text("".join(lines))
+        return codex_thread_idle_during(tmp_path, thread_id=thread, started_at=now, completed_at=now + timedelta(seconds=3))
+
+    header = record(-10, "session_meta", id=thread)
+    start, end = record(-8, "task_started", turn_id="old"), record(-5, terminal, turn_id="old")
+    past = [header, start, end]
+    later = [record(4, "task_started", turn_id="next"), record(5, terminal, turn_id="next")]
+    assert idle(past)
+    assert idle(past + later)
+    for records in (
+        [], [header], [header, start], [header, end], [header, start, record(-5, terminal, turn_id="other")],
+        [record(-10, "session_meta", id="other"), start, end], past + [record(-6, "info")],
+        past + [record(0, "task_started", turn_id="lost")], past + [record(3, "agent_message")],
+        past + [later[0]], past + [record(1, "task_started", turn_id="next"), later[1]],
+    ):
+        assert not idle(records)
+    with pytest.raises(ValueError, match="incomplete"):
+        idle(past + ["{"])
+
+
+def test_stagger_same_goal_until_start_and_leave_other_goals_alone(monkeypatch):
+    store = Mock()
+    now = datetime.now(timezone.utc)
+    rows = [{"goal_id": goal, "session_id": sid, "continue_goal": True, "managed_agent_id": "worker"}
+            for goal, sid in (("first", "a"), ("first", "b"), ("second", "c"))]
+    store.list_sessions.return_value = rows
+    store.load_session.side_effect = lambda sid: next(row for row in rows if row["session_id"] == sid)
+    store.queued_turns.return_value = []
+    runtime = SimpleNamespace(store=store, _managed_continuation_checks={})
+    from loopx.capabilities.native_chat import steward_managed_mode
+    from loopx.extensions.lark import managed_inbox_steering
+
+    monkeypatch.setattr(managed_inbox_steering, "reconcile_pending_managed_inbox_deliveries", lambda *a, **kw: None)
+    service = Mock()
+    service._request.side_effect = lambda sid, *_: {"actor": {"session_id": sid}}
+    monkeypatch.setattr(steward_managed_mode, "ManagedSessionTurn", lambda _: service)
+    monkeypatch.setattr(pump, "native_goal_periodic_report_config", lambda *_: {})
+    monkeypatch.setattr(continuation, "advance_idle_session", lambda _s, actor: actor)
+    assert [t["session_id"] for t in pump.pump_managed_session_monitors(runtime)] == ["a", "c"]
+    assert continuation.continuation_status(runtime, rows[1])["state"] == "checking"
+    rows[0]["active_turn_id"] = "accepted"
+    starting = {"status": "running", "origin": "native_loopx", "created_at": now.isoformat()}
+    store.load_turn.return_value = starting
+    assert continuation.launching_goals(store, rows, hold_seconds=120) == {"first"}
+    for fields in ({"upstream_turn_id": "launched"}, {"status": "completed"}, {"origin": "web"},
+                   {"created_at": (now - timedelta(minutes=3)).isoformat()}):
+        store.load_turn.return_value = {**starting, **fields}
+        assert not continuation.launching_goals(store, rows, hold_seconds=120)
+
+
+@pytest.mark.parametrize("operation", ["advancement.choice.digest", "replan.digest"])
+def test_retry_never_rebinds_original_request_or_bypasses_missing_evidence(monkeypatch, operation, tmp_path):
+    actor = {"schema_version": "loopx_managed_session_actor_v0",
+             "session_id": "original", "agent_id": "worker", "goal_id": "goal"}
+    request = {"actor": actor, "turn_instance_id": "managed-session." + operation, "todo_id": None}
+    choices = {"todo_a": "first", "todo_b": "second"} if operation.startswith("advancement") else None
+    native = {"ok": False, "error_code": "lock_acquire_timeout"}
+    prior = {"turn_id": "one", "session_id": "original", "origin": "native_loopx",
+             "status": "completed", "client_turn_id": "managed." + operation,
+             "loopx_request": {**request, **({"advancement_choices": choices} if choices else {})},
+             "response": {"native_loopx": native}, "completed_at": "2020-01-01T00:00:00Z"}
+    events = [{"kind": "turn.queued"}, {"kind": "agent.phase", "payload": {"phase": "manager_context"}},
+              {"kind": "manager.context"}, {"kind": "native_loopx.result", "payload": native}, {"kind": "turn.completed"}]
+    service, store = Mock(), Mock()
+    service.store = store
+    service._request.side_effect = lambda *a: dict(request)
+    service.admit.return_value = {"retry_allowed": True}
+    store.turn_for_client.return_value = None
+    monkeypatch.setattr(managed_retry, "native_goal_source", lambda *a: (None, tmp_path))
+    monkeypatch.setattr(managed_retry, "_inspect_turn_native_journals", lambda *a, **kw: "absent")
+    probe = managed_retry.recovery_probe(service, actor, choices=choices)
+    for history in (events[:-1], events + [{"kind": "turn.started"}], events[:3] + [
+            {"kind": "native_loopx.result", "payload": {}}, events[-1]]):
+        store.events_after.return_value = history
+        assert not probe(operation, prior)
+    store.events_after.return_value = events
+    assert not probe(operation, {**prior, "loopx_request": {}})
+    assert not probe(operation, {**prior, "completed_at": None})
+    service.admit.assert_not_called()
+    retry, _ = managed_retry.retry_candidate(store, actor, operation, prior, probe)
+    assert retry == operation + ".precommit-retry"
+    if choices:
+        assert continuation._next_advancement(store=Mock(turn_for_client=lambda sid, client: prior
+            if client == prior["client_turn_id"] else None), actor=actor, base=operation,
+            todo_ids=set(choices), decision_for=lambda *_: None, recover=probe) == retry
+    existing = {**prior, "client_turn_id": "managed." + retry,
+                "loopx_request": {**prior["loopx_request"], "turn_instance_id": "managed-session." + retry}}
+    store.turn_for_client.return_value = {**existing, "session_id": "foreign"}
+    with pytest.raises(ValueError, match="different"):
+        managed_retry.retry_candidate(store, actor, operation, prior, probe)
+    store.turn_for_client.return_value = existing
+    with pytest.raises(ValueError, match="exhausted"):
+        managed_retry.retry_candidate(store, actor, operation, prior, probe)
+    assert managed_retry.retry_candidate(store, actor, retry, existing, probe)[0] is None
+
+
+def test_only_a_later_direct_turn_on_this_waited_todo_can_supply_progress(tmp_path, monkeypatch):
+    from loopx.chat_store import ChatSessionStore
+
+    actor = {"schema_version": "loopx_managed_session_actor_v0", "goal_id": "goal",
+             "agent_id": "worker", "session_id": "original", "goal_instance_id": "first"}
+    request = {"operation": "native_turn", "work_kind": "native_turn", "host": "codex-app-server",
+               "actor": actor, "todo_id": "todo_a"}
+    turn = {"session_id": "original", "origin": "native_loopx", "status": "completed", "loopx_execution": True}
+    effects = {"quota_spent": False, "state_written": False, "scheduler_acknowledged": False}
+    stopped = {"ok": True, "result_kind": "wait", "status": "stopped", "effects": effects, "replayed": False}
+    wait = {**turn, "turn_id": "first", "completed_at": "2026-01-01T10:00:00Z",
+            "loopx_request": request, "response": {"native_loopx": stopped}}
+    progress = {"ok": True, "result_kind": "validated_progress", "status": "committed",
+                "replayed": False, "dry_run": False}
+    saved = {**request, "turn_instance_id": "managed-session.direct"}
+    direct = {**turn, "turn_id": "second", "client_turn_id": "managed.direct", "loopx_request": saved,
+              "created_at": "2026-01-01T10:01:00Z", "completed_at": "2026-01-01T10:02:00Z",
+              "response": {"native_loopx": progress}}
+    store = ChatSessionStore(tmp_path, startup_maintenance=False)
+    session = {"last_activity_at": direct["completed_at"], "continue_goal": True}
+    monkeypatch.setattr(store, "load_session", lambda sid: session)
+    answer = dict(direct)
+    monkeypatch.setattr(store, "load_turn", lambda sid, tid: answer if tid == answer["turn_id"] else None)
+    messages = store._session_dir("original") / "messages.jsonl"
+    messages.parent.mkdir(exist_ok=True)
+    note = b'{"role":"agent","turn_id":"second","text":"wait"}\n'
+    after = b'{"role":"user","turn_id":"third"}\n'
+    messages.write_bytes(b"x" * 600_000 + b"\n" + note)
+
+    def located(prior=wait, next_turn=None):
+        return continuation._progress_after_wait(store, actor, "todo_a", prior, next_turn)
+
+    # The journal is a bounded record locator. It cannot qualify an incomplete settlement.
+    assert located() == progress
+    # The operation token is caller-chosen, including the last automatic step suffix.
+    step = continuation.DEFAULT_BOUNDED_PROGRESS_MAX_TURNS - 1
+    token = f"advancement.manual.progress.{step}"
+    answer.update(client_turn_id="managed." + token, _automatic_continuation=False,
+                  loopx_request={**saved, "turn_instance_id": "managed-session." + token})
+    assert located() == progress
+    assert continuation.should_wake_managed_continuation(answer)
+    answer["_automatic_continuation"] = True
+    assert located() is None
+    assert not continuation.should_wake_managed_continuation(answer)
+    del answer["_automatic_continuation"]
+    assert located() is None
+    assert not continuation.should_wake_managed_continuation(answer)
+    answer.update(direct)
+    assert continuation.resolve_validated_progress_continuation_step(
+        prior_executions=[progress], lineage={**actor, "todo_id": "todo_a"}, max_turns=2,
+    ) is None
+    for changes in (
+        {"turn_id": "different"}, {"session_id": "other"}, {"origin": "web"}, {"status": "running"},
+        {"_automatic_continuation": True}, {"_automatic_continuation": 0},
+        {"loopx_execution": False}, {"created_at": wait["completed_at"]}, {"completed_at": "unknown"},
+        {"client_turn_id": "managed.advancement.other",
+         "loopx_request": {**saved, "turn_instance_id": "managed-session.advancement.other"}},
+        *({"loopx_request": {**saved, **fields}} for fields in (
+            {"todo_id": "todo_b"}, {"actor": {**actor, "goal_instance_id": "second"}},
+            {"actor": {**actor, "agent_id": "peer"}}, {"work_kind": "report"},
+            {"host": "other"}, {"advancement_choices": {}}, {"registered_watch": {}},
+            {"creation_request": {}}, {"turn_instance_id": "managed-session.mismatch"},
+        )),
+        *({"response": {"native_loopx": {**progress, **fields}}} for fields in (
+            {"result_kind": "wait"}, {"status": "stopped"}, {"replayed": True}, {"ok": False}, {"dry_run": True},
+        )),
+    ):
+        answer.update(changes)
+        assert located() is None
+        answer.clear()
+        answer.update(direct)
+    for field in effects:
+        prior = {**stopped, "effects": {**effects, field: True}}
+        assert located({**wait, "response": {"native_loopx": prior}}) is None
+    session["continue_goal"] = False
+    assert located() is None
+    session.update(continue_goal=True, active_turn_id="busy")
+    assert located() is None
+    session.update(active_turn_id=None, last_activity_at="2026-01-01T10:04:00Z")
+    assert located() is None
+    following = {"turn_id": "third", "created_at": "2026-01-01T10:03:00Z"}
+    assert located(next_turn=following) is None
+    messages.write_bytes(note + after)
+    assert located(next_turn=following) == progress
+    assert located(next_turn={**following, "created_at": direct["completed_at"]}) is None
+    for data in (note[:-1], after, note + b"{\n", b'{"role":"agent","turn_id":"second","text":"' + b"x" * 600_000 + b'"}\n'):
+        messages.write_bytes(data)
+        assert store.previous_reply_turn("original") is None
+
+
+@pytest.mark.parametrize("action", ["normal_run", "autonomous_replan_required"])
+def test_cold_codex_writer_wait_preserves_first_operation_and_rechecks_quota(tmp_path, monkeypatch, action):
+    fcntl = pytest.importorskip("fcntl")
+    sid = "receiver"
+    thread = str(UUID(int=1))
+    row = {"session_id": sid, "agent_id": "codex", "adapter_kind": "codex_app_server",
+           "upstream_thread_id": thread, "codex_home": str(tmp_path), "continue_goal": True}
+    actor = {"session_id": sid, "agent_id": "editor", "goal_id": "book"}
+    todo = {"todo_id": "chapter", "task_class": "advancement_task", "status": "open",
+            "claimed_by": "editor", "created_at": "2026-01-01T00:00:00Z"}
+    guard = {"effective_action": action, "should_run": True, "selected_todo": todo,
+             "replan_action_packet": {"obligation_id": "next"}}
+    service = Mock(controller=SimpleNamespace(adapters={}, _managed_continuation_checks={}))
+    service.store.load_session.return_value = row
+    service.store.turn_for_client.return_value = None
+    service.submit.return_value = ({"turn_id": "one"}, True)
+    monkeypatch.setattr(continuation, "_should_run_guard", lambda *_a, **_k: guard)
+    monkeypatch.setattr(continuation, "native_agent_todos", lambda *_: [todo])
+    path = tmp_path / "thread-writer-locks" / (thread + ".lock")
+    path.parent.mkdir()
+    with path.open("xb") as owner:
+        fcntl.flock(owner, fcntl.LOCK_EX)
+        for _ in range(3):
+            assert continuation.advance_idle_session(service, actor) is None
+            check = continuation.continuation_status(service.controller, row)
+            assert (check["state"], check["reason"]) == ("waiting", "session_busy")
+        service.submit.assert_not_called()
+        assert path.stat().st_ino == os.fstat(owner.fileno()).st_ino
+    guard["should_run"] = False
+    assert continuation.advance_idle_session(service, actor) is None
+    service.submit.assert_not_called()
+    guard["should_run"] = True
+    assert continuation.advance_idle_session(service, actor) == {"turn_id": "one"}
+    service.submit.assert_called_once()
+    assert service.submit.call_args.args[0] == sid
+    assert service.submit.call_args.kwargs["_automatic"]
+    assert "retry" not in service.submit.call_args.kwargs["operation_id"]

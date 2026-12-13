@@ -457,15 +457,15 @@ def render_prompt(
         sort_keys=True,
         separators=(",", ":"),
     )
-    task_ctx = model_input.get("task_context") if isinstance(model_input, Mapping) else None
-    detail_obj = model_input.get("detail_ref") if isinstance(model_input, Mapping) else None
-    is_replan_turn = bool(
-        (isinstance(detail_obj, Mapping) and detail_obj.get("replan_action_packet"))
-        or (isinstance(task_ctx, Mapping) and (
-            task_ctx.get("replan_action_packet") or task_ctx.get("autonomous_replan_obligation")
-        ))
-        or authority.get("replan_action_packet")
-    )
+    # extract_turn_authority carries Core's decision, including explicit None
+    # when a different action won. Only detached inputs need a reader fallback.
+    is_replan_turn = bool(authority.get("replan_action_packet"))
+    if "replan_action_packet" not in authority and isinstance(model_input, Mapping):
+        task_ctx = _mapping(model_input.get("task_context"))
+        is_replan_turn = bool(
+            _mapping(model_input.get("detail_ref")).get("replan_action_packet")
+            or task_ctx.get("replan_action_packet") or task_ctx.get("autonomous_replan_obligation")
+        )
     output_schema_rules = build_structured_result_schema_rules(
         allow_completion=allow_completion,
         has_execution_profile=bool(authority.get("execution_profile")),
@@ -519,7 +519,8 @@ def render_prompt(
             + (f"{owner_blocker}\n" if owner_blocker else "")
             + f"{detail_boundary}\n"
             + effect_boundary_line
-            + replan_prompt_instruction(detail, packet_path="detail_ref.replan_action_packet")
+            + (replan_prompt_instruction(detail, packet_path="detail_ref.replan_action_packet")
+               if is_replan_turn else "")
             + "\n"
             + output_schema_rules
             + "\n\n"

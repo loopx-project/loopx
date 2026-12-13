@@ -425,7 +425,7 @@ export class ThreadManager {
   );
 
   /** Turns in flight. `cancelRequested` covers cancels that arrive before the agent session exists. */
-  private readonly running = new Map<string, { turnId: string; cancelRequested: boolean; since: string }>();
+  private readonly running = new Map<string, { turnId: string; cancelRequested: boolean; since: string; fromQueue?: boolean }>();
   readonly inputs = new UserInputs(
     (thread, turn, type, data) => this.emitThreadEvent(thread, turn, type, data),
     submission => this.acceptInput(submission),
@@ -772,7 +772,7 @@ export class ThreadManager {
    * importable thread.
    * Imports nobody clicked, such as the LoopX Goal sync, never widen where threads may work.
    */
-  async importSession(input: { agent?: unknown; sessionId?: unknown; addDirectory?: boolean }): Promise<ThreadView> {
+  async importSession(input: { agent?: unknown; sessionId?: unknown; addDirectory?: boolean; linkOnly?: boolean }): Promise<ThreadView> {
     const agent = String(input.agent ?? '');
     const sessionId = String(input.sessionId ?? '');
     const adapter = this.adapters.get(agent);
@@ -793,7 +793,7 @@ export class ThreadManager {
 
     this.importing.add(key);
     try {
-      const turns = await adapter.loadHistory(sessionId, summary.cwd);
+      const turns = input.linkOnly ? [] : await adapter.loadHistory(sessionId, summary.cwd);
       const title = (summary.title || turns[0]?.text || '').split('\n')[0].trim().slice(0, 60) || '导入的会话';
       const permissionMode = 'auto_edit'; // the same default a new thread gets
       const id = randomUUID();
@@ -818,7 +818,8 @@ export class ThreadManager {
         const events: StoredEvent[] = [];
         this.store.transaction(() => {
           this.store.createThread({ id, agent, cwd: summary.cwd, title, permissionMode, model: null, effort: null });
-          this.store.updateThread(id, { agentSessionId: sessionId, hubTurnAt: new Date().toISOString() });
+          this.store.updateThread(id, { agentSessionId: sessionId, hubTurnAt: input.linkOnly ? null : new Date().toISOString() },
+            { activityAt: input.linkOnly ? summary.updatedAt : null });
           const add = (turnId: string | null, type: EventType, data: Record<string, unknown>) =>
             events.push(this.store.appendEvent(id, turnId, type, data));
           add(null, 'thread.created', { agent, cwd: summary.cwd, imported: true });
@@ -1750,6 +1751,49 @@ export class ThreadManager {
     }
   }
 
+  requireSourceAvailable(id: string): void {
+    if (this.loopx?.handoffLocked?.(id)) throw new HttpError(409, 'Agent handoff in progress or complete', { code: 'handoff_locked' });
+  }
+
+  private boundSchedules(id: string) {
+    return this.store.listSchedules().filter(s => s.enabled && s.mode === 'same' && s.threadId === id);
+  }
+
+  handoffContinuation(id: string) {
+    return { parked: !!this.sessions.get(id)?.parkedSchedule, schedules: this.boundSchedules(id).length, resume: this.quotaResume.view(id) !== null,
+      autoHandover: this.autoHandover.view(id).enabled };
+  }
+
+  /** Keep schedule definitions, their runs, and global defaults. Retire only this source. */
+  async stopHandoffContinuation(id: string): Promise<void> {
+    if (!this.loopx?.handoffLocked?.(id) || !this.handoffIdle(id)) throw new HttpError(409, 'handoff_busy', { code: 'handoff_busy' });
+    const session = this.sessions.get(id);
+    const unconfirmed = () => new HttpError(409, 'handoff_continuation', { code: 'handoff_continuation' });
+    if (session) {
+      if (session.agentSessionId !== this.getThread(id).agentSessionId) throw unconfirmed();
+      const parked = session.parkedSchedule;
+      if (parked && !await parked.cancel().catch(() => false)) throw unconfirmed();
+      if (!this.handoffIdle(id) || session.parkedSchedule) throw unconfirmed();
+      await session.close().catch(() => { throw unconfirmed(); });
+      this.forgetSession(id, session);
+      if (this.sessions.has(id) || !this.handoffIdle(id)) throw unconfirmed();
+    }
+    const schedules = this.boundSchedules(id);
+    this.store.transaction(() => {
+      for (const task of schedules) this.store.updateSchedule(task.id, { enabled: false });
+      this.quotaResume.drop(id);
+      if (this.autoHandover.view(id).override !== false) this.autoHandover.setOverride(id, false);
+    });
+    if (schedules.length) this.emitThreadEvent(id, null, 'thread.updated', { schedulesChanged: true });
+  }
+
+  handoffIdle(id: string): boolean {
+    return !this.sessions.get(id)?.hasParkedChild && !this.running.has(id) && !this.startingTurns.has(id) && !this.sessionStarts.has(id)
+      && !this.changingModes.has(id) && !this.queues.get(id)?.length && !this.modelQueues.has(id)
+      && !this.voiceThreads.has(id) && !this.nativeTurns.get(id)?.size && !this.threadView(id).waiting
+      && !this.coordination?.metadata(id) && !this.autoHandover.held(id) && this.getThread(id).status !== 'running';
+  }
+
   threadView(id: string): ThreadView {
     return this.view(this.getThread(id));
   }
@@ -1814,7 +1858,7 @@ export class ThreadManager {
     // the idle restart guard) must not see an empty, idle thread in that gap.
     const status = thread.status === 'idle' && this.dispatchingQueues.has(thread.id)
       && this.startingTurns.has(thread.id) ? 'running' : thread.status;
-    return { ...thread, status, failure, writing: thread.writing ? { ...thread.writing, habits: habitsPath() } : null, autoHandover: { ...this.autoHandover.view(thread.id), resume: this.quotaResume.view(thread.id) }, worktree, resumeCommand, cwdReal, waiting, waitingReason, queued, modelQueue, terminalActivity, scratch, projectGone, runningSince, coordination: this.coordination?.metadata(thread.id), loopx: this.loopx?.binding(thread.id) ?? null, ...this.sessionInfo(thread) };
+    return { ...thread, status, failure, writing: thread.writing ? { ...thread.writing, habits: habitsPath() } : null, autoHandover: { ...this.autoHandover.view(thread.id), resume: this.quotaResume.view(thread.id) }, worktree, resumeCommand, cwdReal, waiting, waitingReason, queued, modelQueue, terminalActivity, scratch, projectGone, runningSince, coordination: this.coordination?.metadata(thread.id), loopx: this.loopx?.binding(thread.id, thread.agentSessionId) ?? null, ...this.sessionInfo(thread) };
   }
 
   /** A thread was just bound to a Goal: tell the pages. */
@@ -1852,6 +1896,23 @@ export class ThreadManager {
     } finally {
       this.changingModes.delete(id);
     }
+    this.announceLoopx(id);
+  }
+
+  /** A scan advances recency to a real conversation event, never to the time we looked. */
+  observeActivity(id: string, activityAt?: string | null): void {
+    const thread = this.store.getThread(id);
+    if (!thread || !activityAt || !Number.isFinite(Date.parse(activityAt))) return;
+    const delta = Date.parse(activityAt) - Date.parse(thread.updatedAt);
+    if (!delta) return;
+    if (delta < 0) {
+      // Old imports stamped the time of the import/sync itself. Correct that once, without
+      // ever moving a real Workbench turn or an already observed host event backwards.
+      if (!thread.hubTurnAt || thread.status === 'running'
+        || (thread.updatedAt !== thread.createdAt && thread.updatedAt !== thread.externalAt)
+        || this.store.hasLocalTurn(id)) return;
+    }
+    this.store.updateThread(id, {}, { activityAt });
     this.announceLoopx(id);
   }
 
@@ -2575,6 +2636,7 @@ export class ThreadManager {
    */
   async deleteThread(id: string, opts: { agentSession?: boolean; worktree?: boolean; force?: boolean; ifEmpty?: boolean } = {}): Promise<void> {
     const thread = this.getThread(id);
+    if (this.loopx?.handoffLocked?.(id)) throw new HttpError(409, 'Keep the original session for its managed Agent', { code: 'handoff_locked' });
     if (this.running.has(id)) throw new HttpError(409, 'cancel the running turn before deleting this thread');
     if (this.coordination?.metadata(id)) throw new HttpError(409, '协作对话请先归档，保留成员关系与消息记录');
     const assertEmpty = () => {
@@ -2870,6 +2932,20 @@ export class ThreadManager {
     if (!thread.agentSessionId || !adapter?.capabilities.history || !adapter.loadHistory) {
       throw new HttpError(400, `this thread's session cannot be read back`);
     }
+    if (this.loopx?.handoffLocked?.(id)) return { added: 0, terminalActivity: false };
+    // A linked host owns its transcript. Only retain the external-activity warning for local sends.
+    if (this.loopx?.binding(id)?.nativeHistory) {
+      const updatedAt = (await adapter.getSession?.(thread.agentSessionId))?.updatedAt;
+      const current = this.getThread(id);
+      if (updatedAt && !this.running.has(id) && !this.startingTurns.has(id)
+          && current.agentSessionId === thread.agentSessionId && !this.loopx.handoffLocked?.(id)
+          && Date.parse(updatedAt) > Math.max(Date.parse(current.hubTurnAt ?? '') || 0, Date.parse(current.externalAt ?? '') || 0)) {
+        this.store.updateThread(id, { externalAt: updatedAt },
+          { activityAt: Date.parse(updatedAt) > Date.parse(current.updatedAt) ? updatedAt : null });
+        this.emitThreadEvent(id, null, 'thread.updated', {});
+      }
+      return { added: 0, terminalActivity: this.threadView(id).terminalActivity };
+    }
     // A running turn is writing to the same session; syncing now would race it.
     if (this.running.has(id)) return { added: 0, terminalActivity: this.view(thread).terminalActivity };
     // The UI polls and anything else may sync too; two readers would both append the same turns.
@@ -2908,6 +2984,7 @@ export class ThreadManager {
     // Reading the history takes a while. A turn the hub started meanwhile is already in the agent's
     // session, so the hub's turns are read after it, and a turn still running is left for later.
     if (this.running.has(id)) return { added: 0, terminalActivity: this.view(thread).terminalActivity };
+    if (this.loopx?.handoffLocked?.(id)) return { added: 0, terminalActivity: false };
     // Every turn the hub has, not one page of the log: a turn missing from this list would look
     // new on the agent's side and be appended again on every sync.
     const hubTexts = this.store.listEventsOfType(id, 'turn.started').map((ev) => turnKey(String(ev.data.text ?? '')));
@@ -3313,6 +3390,7 @@ export class ThreadManager {
     if (alreadyQueued?.error) throw new HttpError(409, alreadyQueued.error);
     if (alreadyQueued) return { queued: true, id: alreadyQueued.id };
     const thread = this.getThread(threadId);
+    this.requireSourceAvailable(threadId);
     if (this.loopx) await this.loopx.requireOrdinaryTurn(thread);
     if (this.changingModes.has(threadId)) throw new HttpError(409, '模式正在切换，请稍后发送');
     if (input.workMode !== undefined) thread.workMode = this.validateWorkMode(thread.agent, input.workMode);
@@ -3381,8 +3459,7 @@ export class ThreadManager {
         this.store.transaction(() => this.store.routerSignals.record(signalKeys, threadId, queued.id, 'queued', thread.cwd));
         queued.routerSignalKeys = signalKeys;
       }
-      this.queues.set(threadId, [...queue, queued]);
-      this.emitThreadEvent(threadId, null, 'thread.updated', {});
+      this.setQueue(threadId, [...queue, queued]);
       return { queued: true, id: queued.id };
     }
 
@@ -3474,7 +3551,7 @@ export class ThreadManager {
           const now = this.store.getThread(threadId)?.writing;
           if (now) this.store.setThreadWriting(threadId, { stage: now.stage, file: now.file });
         }
-        this.running.set(threadId, { turnId, cancelRequested: false, since: new Date().toISOString() });
+        this.running.set(threadId, { turnId, fromQueue, cancelRequested: false, since: new Date().toISOString() });
         this.modelQueues.delete(threadId);
         this.store.updateThread(threadId, { status: 'running', workMode: thread.workMode ?? 'execute', hubTurnAt: new Date().toISOString() }, { touch: !input.childTaskReport });
         if (thread.title === 'New thread' && !input.voiceSummary && !input.childTaskReport) {
@@ -3805,6 +3882,7 @@ export class ThreadManager {
   private finishQueueDispatch(threadId: string): void {
     this.dispatchingQueues.delete(threadId);
     this.startNextQueued(threadId);
+    this.syncQueuedInput(threadId);
     if (!this.dispatchingQueues.has(threadId) && this.store.getThread(threadId)?.status === 'idle') {
       this.emitThreadEvent(threadId, null, 'thread.updated', {});
     }
@@ -3822,9 +3900,17 @@ export class ThreadManager {
     this.setQueue(threadId, [{ ...q, error: message || 'Message delivery failed' }, ...(this.queues.get(threadId) ?? [])]);
   }
 
+  private syncQueuedInput(threadId: string): void {
+    // Dequeue transfers ownership through async admission to the foreground
+    // turn. Do not signal an empty queue in either handoff window.
+    this.sessions.get(threadId)?.setQueuedInput?.(this.dispatchingQueues.has(threadId)
+      || !!this.running.get(threadId)?.fromQueue || !!this.queues.get(threadId)?.some(q => !q.error));
+  }
+
   private setQueue(threadId: string, queue: QueuedTurn[]): void {
     if (queue.length) this.queues.set(threadId, queue);
     else this.queues.delete(threadId);
+    this.syncQueuedInput(threadId);
     this.emitThreadEvent(threadId, null, 'thread.updated', {});
   }
 
@@ -3869,27 +3955,40 @@ export class ThreadManager {
     this.getThread(threadId);
     if (!opts.keepQueue) await this.coordination?.beforeStop(threadId);
     opts.authorize?.();
-    const mentions = opts.keepQueue ? [] : (this.queues.get(threadId) ?? []).flatMap(q => q.mentions ?? []);
-    const dropped = opts.keepQueue ? [] : (this.queues.get(threadId) ?? []).map((q) => q.displayText ?? q.text).filter(Boolean);
+    const waiting = opts.keepQueue ? [] : this.queues.get(threadId) ?? [];
     if (!opts.keepQueue) {
       const keys = this.store.routerSignals.waiting(threadId);
       if (keys.length) this.store.transaction(() => this.store.routerSignals.withdraw(keys, threadId, this.getThread(threadId).cwd));
-      for (const item of this.queues.get(threadId) ?? []) {
+      for (const item of waiting) {
         if (item[subscribedSignal]) this.store.stopQueuedWorkerSignal(item[subscribedSignal], 'withdrawn');
       }
-      if (this.queues.has(threadId)) this.setQueue(threadId, []);
     }
-    await this.stopTurn(threadId);
+    // Transfer ownership to Stop before publishing an empty queue. A native
+    // host may have settled while Workbench is still collecting usage.
+    const stopped = this.stopTurn(threadId, !opts.keepQueue && (this.running.has(threadId) || waiting.length > 0));
+    if (waiting.length) this.setQueue(threadId, []);
+    try {
+      await stopped;
+    } catch (error) {
+      // The caller cannot receive a draft from a failed request. Restore
+      // unacknowledged messages for manual recovery, never withdrawn signals.
+      for (const item of [...waiting].reverse()) {
+        if (!item[subscribedSignal] && !item.routerSignalKeys?.length) this.restoreQueueError(threadId, item, error);
+      }
+      throw error;
+    }
+    const mentions = waiting.flatMap(q => q.mentions ?? []);
+    const dropped = waiting.map(q => q.displayText ?? q.text).filter(Boolean);
     return { dropped, ...(mentions.length ? { mentions } : {}) };
   }
 
-  private async stopTurn(threadId: string): Promise<void> {
+  private async stopTurn(threadId: string, stopContinuation = false): Promise<void> {
     const run = this.running.get(threadId);
     if (run) run.cancelRequested = true;
     this.inputs.cancel(threadId, undefined, true);
     this.cancelApprovals(threadId);
     const session = this.sessions.get(threadId);
-    if (session) await session.cancel();
+    if (session) await session.cancel({ stopContinuation });
   }
 
   private approvalTurnIsCurrent(threadId: string, turnId: string): boolean {
@@ -4106,6 +4205,7 @@ export class ThreadManager {
       this.reportTurns.delete(turnId);
       if (!this.nativeTurns.get(thread.id)?.size) this.inputs.cancel(thread.id, undefined, true);
       if (this.running.get(thread.id)?.turnId === turnId) this.running.delete(thread.id);
+      this.syncQueuedInput(thread.id);
       this.clearModelQueue(thread.id, turnId);
       const nativeTurn = this.nativeTurns.get(thread.id)?.values().next().value;
       if (nativeTurn && !this.running.has(thread.id)) {
@@ -4157,6 +4257,7 @@ export class ThreadManager {
   }
 
   voiceProvider(threadId: string, fallbackProviderId?: string): { providerId: string } {
+    this.requireSourceAvailable(threadId);
     const thread = this.getThread(threadId);
     const native = this.adapters.get(thread.agent)?.capabilities.realtimeVoice;
     if (!native && !this.coordination?.metadata(threadId) && this.running.has(threadId)) {
@@ -4379,6 +4480,7 @@ export class ThreadManager {
   }
 
   private async ensureSession(thread: ThreadRecord, wake?: NativeGoalWake): Promise<AgentSession> {
+    this.requireSourceAvailable(thread.id);
     const pending = this.sessionStarts.get(thread.id);
     if (pending) return pending;
     const task = this.createSession(thread, wake);
@@ -4494,16 +4596,11 @@ export class ThreadManager {
     });
     this.personalScopes.set(thread.id, personalScope);
     this.sessions.set(thread.id, session);
+    this.syncQueuedInput(thread.id);
     this.sessionAdapters.set(thread.id, adapter);
     const onClosed = (session as { onClosed?: (listener: () => void) => unknown }).onClosed;
     if (typeof onClosed === 'function' && onClosed.length >= 1) {
-      onClosed.call(session, () => {
-        if (this.sessions.get(thread.id) === session) {
-          this.personalScopes.delete(thread.id);
-          this.sessions.delete(thread.id);
-          this.sessionAdapters.delete(thread.id);
-        }
-      });
+      onClosed.call(session, () => this.forgetSession(thread.id, session));
     }
     if (session.agentSessionId && session.agentSessionId !== thread.agentSessionId) {
       this.store.updateThread(thread.id, { agentSessionId: session.agentSessionId });
@@ -4511,13 +4608,18 @@ export class ThreadManager {
     return session;
   }
 
+  private forgetSession(threadId: string, expected?: AgentSession): void {
+    if (this.sessions.get(threadId) !== expected) return;
+    this.personalScopes.delete(threadId);
+    this.sessions.delete(threadId);
+    this.sessionAdapters.delete(threadId);
+  }
+
   private async dropSession(threadId: string): Promise<void> {
     const pending = this.sessionStarts.get(threadId);
     if (pending) await pending.catch(() => undefined);
     const s = this.sessions.get(threadId);
-    this.personalScopes.delete(threadId);
-    this.sessions.delete(threadId);
-    this.sessionAdapters.delete(threadId);
+    this.forgetSession(threadId, s);
     if (s) await s.close().catch(() => undefined);
   }
 

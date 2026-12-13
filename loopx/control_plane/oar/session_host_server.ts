@@ -30,6 +30,7 @@ import {
   decodeOarEnvironment,
   decodeOpenSessionParams,
   decodeSendPromptParams,
+  decodeSteeringInput,
   type DeliverPromptParams,
   type StreamEventSink,
 } from "./session_hub.ts";
@@ -357,7 +358,7 @@ async function handleMethod(
     case "oar.steer_or_queue":
       return hub.steerOrQueue({
         sessionKey: requireNonEmptyString(params.session_key ?? params.sessionKey, "session_key"),
-        input: requireNonEmptyString(params.input, "input"),
+        ...decodeSteeringInput(params.input),
         ...(typeof (params.input_id ?? params.inputId) === "string"
           ? { inputId: String(params.input_id ?? params.inputId) }
           : {}),

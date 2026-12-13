@@ -7,6 +7,7 @@ from collections.abc import Callable, Iterator, Mapping
 from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass, field
 import json
+import os
 from pathlib import Path
 import time
 from typing import Any
@@ -217,6 +218,41 @@ def _selection_admission(
     ).with_launch_decision(current)
 
 
+def _selection_context(
+    facts: dict[str, Any], *, host: str, runtime_root: Path, admitted: bool,
+) -> str:
+    """Only project the selector's read-only view. Choice admission still reads fresh Quota."""
+    from ..control_plane.turn_driver.native_context_profile import (
+        NATIVE_CONTEXT_LARGE_OUTPUT_BYTES, private_capture_supported,
+    )
+
+    inline = json.dumps(facts, ensure_ascii=False, separators=(",", ":"))
+    if (not admitted or host not in ("codex-app-server", "codex-cli")
+            or os.environ.get("LOOPX_CONTEXT_DELIVERY") == "off" or not private_capture_supported()
+            or len(inline.encode("utf-8")) <= NATIVE_CONTEXT_LARGE_OUTPUT_BYTES):
+        return inline
+
+    from ..control_plane.quota.turn_envelope import prepare_progressive_context
+    from .context_machine import capture_context_recovery
+
+    # Save the already filtered choices, never the pre-filter authorization packet.
+    source = {"ok": admitted, **facts}
+    capture = capture_context_recovery(source, runtime_root=runtime_root, index_and_select=False)
+    if not capture.get("command"):
+        return inline
+    try:
+        view = prepare_progressive_context(source, source_reference={
+            "path": capture["path"], "sha256": capture["sha256"], "source_path": capture["path"],
+            "command_template": f"{capture['command']} --select '<pointer>'",
+        })
+    except (OSError, RuntimeError, ValueError):
+        return inline
+    if not view.get("projected"):
+        return inline
+    projected = {k: v for k, v in view["context"].items() if k != "ok"}
+    return json.dumps(projected, ensure_ascii=False, separators=(",", ":"))
+
+
 def _choice_prompt(
     args: argparse.Namespace, decision: Mapping[str, Any], registry_path: Path, runtime_root: Path,
     goal_ref: Mapping[str, Any] | None, *, automatic_ids: tuple[str, ...] = (),
@@ -258,5 +294,5 @@ def _choice_prompt(
         "Choose any eligible Todo for this agent. The ordering and selected labels are non-binding suggestions. "
         f"{discovery}This is read-only selection. Do not execute work, claim a Todo, change state or spend quota. "
         'Return only JSON {"todo_id":"<chosen id>"}. LoopX will recheck it before work in this session.\n'
-        + json.dumps(facts, ensure_ascii=False, separators=(",", ":"))
+        + _selection_context(facts, host=args.host, runtime_root=runtime_root, admitted=decision.get("ok") is True)
     )
