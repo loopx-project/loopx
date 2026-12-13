@@ -7,7 +7,12 @@ import shlex
 from pathlib import Path
 from typing import Any
 
-from ..command_invocation import current_loopx_cli_argv, same_context_reader_route, validate_context_reader_route
+from ..command_invocation import (
+    compact_context_reader_route,
+    current_loopx_cli_argv,
+    same_context_reader_route,
+    validate_context_reader_route,
+)
 from ..control_plane.content_digest import BARE_SHA256_PATTERN
 from ..control_plane.effect_runtime import EffectRuntimeRemoteError, EffectRuntimeStartupError
 from ..control_plane.quota.error_codes import QuotaDecisionTransportError
@@ -61,6 +66,9 @@ def _capture_page(path: Path, raw: bytes, digest: str, *, offset: int, size: int
                   compact_reader: bool = False,
                   next_probe: tuple[set[str], str] | None = None) -> dict[str, Any]:
     total = len(raw)
+    # Resolve the launcher once, before fitting candidate UTF-8 prefixes.
+    if reference_file and output_limit is not None and reader_argv and not compact_reader:
+        reader_argv = compact_context_reader_route(reader_argv, bound=False)
 
     def page(text: str) -> dict[str, Any]:
         return _render_capture_page(path, text, digest, offset=offset, total=total,
