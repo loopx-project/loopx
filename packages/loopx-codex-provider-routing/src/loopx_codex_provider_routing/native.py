@@ -229,12 +229,12 @@ class NativeAccounts:
             raise HostError("subscription_unavailable")
         return state, NativeHost(adapter, reconcile_services=False)
 
-    def _conversation_slots(self, state: dict, owner) -> tuple[list[str], str]:
+    def _conversation_slots(self, state: dict, owner, preferred: str | None = None) -> tuple[dict, str]:
         native = owner.status(adopt_current=False)
         projected = self._projection(state, native)
-        slots = policy({"operation": "conversation-subscriptions", "now": self.clock(),
-                        "native": projected})["slots"]
-        return slots, native["active_slot"]
+        route = policy({"operation": "conversation-subscriptions", "now": self.clock(),
+                        "native": projected, "preferred": preferred})
+        return route, native["active_slot"]
 
     def conversation_subscriptions(self, *, codex_home: Path) -> list[str]:
         """Local labels only. Never adopt a login, refresh or start an observer from Chat."""
@@ -243,7 +243,7 @@ class NativeAccounts:
         with self._lock(wait_seconds=4):
             state, owner = self._conversation_owner(codex_home)
             with owner.manager.lock(enrollment=True):
-                return self._conversation_slots(state, owner)[0]
+                return self._conversation_slots(state, owner)[0]["slots"]
 
     def conversation_subscription(self, *, codex_home: Path, slot: str,
                                   account_ref: str | None = None) -> ConversationSubscription:
@@ -344,12 +344,15 @@ class NativeAccounts:
 
     def configure(self, *, expected_revision: int, enabled: bool, slots: list[str], reconnect: bool = False,
                   restart_clients: bool | None = None, force_quit_clients: bool | None = None,
-                  api_fallback: bool | None = None, steward_api_role: str | None = None) -> dict:
+                  api_fallback: bool | None = None, steward_api_role: str | None = None,
+                  managed_subscription_failover: bool | None = None) -> dict:
         if type(enabled) is not bool or not isinstance(slots, list) or len(slots) > 16 or len(slots) != len(set(slots)):
             raise HostError("invalid_policy")
         if restart_clients is not None and type(restart_clients) is not bool:
             raise HostError("invalid_policy")
         if force_quit_clients is not None and type(force_quit_clients) is not bool:
+            raise HostError("invalid_policy")
+        if managed_subscription_failover is not None and type(managed_subscription_failover) is not bool:
             raise HostError("invalid_policy")
         if api_fallback is not None and type(api_fallback) is not bool:
             raise HostError("invalid_policy")
@@ -380,6 +383,8 @@ class NativeAccounts:
                 state.update(adapter=adapter, native=native)
                 if enabled and use_api:
                     self._validate_api(native)
+            if managed_subscription_failover is None:
+                managed_subscription_failover = state["policy"].get("managed_subscription_failover")
             state.update(policy={"enabled": enabled, "slots": slots, "cooldown_seconds": 300,
                                  "restart_clients": restart_clients if restart_clients is not None
                                  else state["policy"].get("restart_clients", False),
@@ -389,6 +394,8 @@ class NativeAccounts:
                          revision=state["revision"] + 1, retry_at=None, code=None,
                          intent=pending if pending.get("handoff_receipt") else None,
                          action="checking" if enabled else "disabled", failure_count=0)
+            if managed_subscription_failover is not None:
+                state["policy"]["managed_subscription_failover"] = managed_subscription_failover
             if use_steward is not None:
                 state["policy"]["steward_api_role"] = use_steward
             atomic(self.path, state)
@@ -623,6 +630,7 @@ class ConversationSubscription:
         self.provider, self.home, self.slot = provider, home, slot
         self.account_ref = expected
         self._revision = None
+        self._effective = None
         self._observe()
 
     def _observe(self, *, login=False, refresh=False, previous=None):
@@ -631,17 +639,33 @@ class ConversationSubscription:
         with self.provider._lock(wait_seconds=8):
             state, owner = self.provider._conversation_owner(self.home)
             with owner.manager.lock(enrollment=True):
-                slots, current = self.provider._conversation_slots(state, owner)
-                if self.slot not in slots:
+                # A saved preference remains bound to its original identity even
+                # when this fresh process borrows another authorized subscription.
+                route, current = self.provider._conversation_slots(
+                    state, owner, self.slot if self.account_ref is not None else None)
+                selected = route.get("fallback", self.slot)
+                if selected not in route["slots"]:
                     raise HostError("subscription_unavailable")
-                original = owner.accounts.read_private(owner.manager.slot(self.slot))
-                raw = owner.accounts.read_private(owner.manager.auth) if current == self.slot else original
-                identity = owner.accounts.identity(original)
-                if (owner.accounts.auth_kind(raw) != "subscription"
-                        or owner.accounts.identity(raw) != identity
-                        or self.account_ref is not None and self.account_ref != identity):
+
+                def verified(slot):
+                    original = owner.accounts.read_private(owner.manager.slot(slot))
+                    raw = owner.accounts.read_private(owner.manager.auth) if current == slot else original
+                    identity = owner.accounts.identity(original)
+                    if (owner.accounts.auth_kind(raw) != "subscription"
+                            or owner.accounts.identity(raw) != identity):
+                        raise HostError("subscription_changed")
+                    return raw, identity
+
+                raw, identity = verified(self.slot)
+                if self.account_ref is not None and self.account_ref != identity:
                     raise HostError("subscription_changed")
                 self.account_ref = identity
+                if selected != self.slot:
+                    raw, identity = verified(selected)
+                # Never cross accounts on refresh or while an input is in flight.
+                if self._effective is not None and self._effective != (selected, identity):
+                    raise HostError("subscription_changed")
+                self._effective = (selected, identity)
                 revision = hashlib.sha256(raw).hexdigest()
                 if refresh and self._revision == revision:
                     raise HostError("subscription_renewal_pending")
@@ -654,7 +678,7 @@ class ConversationSubscription:
 
     @property
     def epoch(self) -> tuple[str, str]:
-        return self.slot, self._revision
+        return self._effective[0], self._revision
 
     def read(self, *, refresh: bool = False, previous_account_id: str | None = None) -> dict[str, str]:
         return self._observe(login=True, refresh=refresh, previous=previous_account_id)
