@@ -2205,11 +2205,18 @@ time.sleep(30)
 
         # 3. Reject control via store entrypoint: overlong TEMP fails closed before staging
         # and persists terminal failed status without leaving any staging directory behind.
+        # Keep the already-running TypeScript Effect runtime pinned to short_temp so its
+        # locator lookup does not try to re-spawn Node with cwd=overlong_temp on native Windows.
+        from loopx.control_plane import effect_runtime as er
+
+        live_runtime_dir = er._runtime_dir()
         overlong_temp = overlong_temp_anchor / ("u" * 80) / ("v" * 85)
         windows_extended_path(overlong_temp).mkdir(parents=True)
-        monkeypatch.setattr(tempfile, "tempdir", str(overlong_temp))
-        with pytest.raises(OSError, match="Windows process path limit"):
-            execute_pack(**operation, retry=True, codex=cancel_codex)
+        with monkeypatch.context() as reject_patch:
+            reject_patch.setattr(er, "_runtime_dir", lambda: live_runtime_dir)
+            reject_patch.setattr(tempfile, "tempdir", str(overlong_temp))
+            with pytest.raises(OSError, match="Windows process path limit"):
+                execute_pack(**operation, retry=True, codex=cancel_codex)
         rejected_receipt = ta.read_job(deep_job_dir)
         assert rejected_receipt["status"] == "failed"
         assert "Windows process path limit" in rejected_receipt["error"]
@@ -2220,7 +2227,6 @@ time.sleep(30)
             if p.name.startswith("lxta-")
         ] == []
         assert [p for p in short_temp.iterdir() if p.name.startswith("lxta-")] == []
-        monkeypatch.setattr(tempfile, "tempdir", str(short_temp))
 
         # 4. Succeeding retry: synthetic provider runs in short staging dir, raw output bytes
         # and terminal receipt persist in canonical >260-char job dir, and staging dir is cleaned.

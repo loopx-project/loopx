@@ -1234,11 +1234,28 @@ jobs:
           from pathlib import Path
           from loopx.control_plane.runtime.file_paths import windows_extended_path
 
+          FILE_PATH_LIMIT_WINERRORS = {2, 3, 123, 206}
+          CWD_PATH_LIMIT_WINERRORS = {3, 206, 267}
+
           root = Path(sys.argv[1]) / "plain-control"
+          short_dir = root / "short"
+          short_file = short_dir / "probe.txt"
           deep = root / ("p" * 64) / ("q" * 64) / ("r" * 64) / ("s" * 64) / "probe.txt"
           plain_len = len(str(deep))
           assert plain_len > 260, f"probe path too short: {plain_len}"
           try:
+              # Same-root short-path positive control proves permissions and python launch work.
+              short_dir.mkdir(parents=True, exist_ok=True)
+              short_file.write_bytes(b"short-probe")
+              assert short_file.read_bytes() == b"short-probe"
+              subprocess.run(
+                  [sys.executable, "-c", "pass"],
+                  cwd=str(short_dir),
+                  check=True,
+                  capture_output=True,
+              )
+              print("NATIVE_WINDOWS_LONG_PATH_CONTROL: short_baseline=OK")
+
               try:
                   deep.parent.mkdir(parents=True, exist_ok=True)
                   deep.write_bytes(b"plain-probe")
@@ -1249,16 +1266,25 @@ jobs:
                   )
               except OSError as exc:
                   winerr = getattr(exc, "winerror", None)
-                  print(
-                      f"NATIVE_WINDOWS_LONG_PATH_CONTROL: plain_long_path_write=RESTRICTED "
-                      f"path_len={plain_len} winerror={winerr} "
-                      f"error={type(exc).__name__} -> DISCRIMINATING: default MAX_PATH file limit enforced."
-                  )
+                  if not isinstance(exc, PermissionError) and winerr in FILE_PATH_LIMIT_WINERRORS:
+                      print(
+                          f"NATIVE_WINDOWS_LONG_PATH_CONTROL: plain_long_path_write=RESTRICTED "
+                          f"path_len={plain_len} winerror={winerr} "
+                          f"error={type(exc).__name__} -> DISCRIMINATING: default MAX_PATH file limit enforced."
+                      )
+                  else:
+                      print(
+                          f"NATIVE_WINDOWS_LONG_PATH_CONTROL: plain_long_path_write=INDETERMINATE "
+                          f"path_len={plain_len} winerror={winerr} error={type(exc).__name__}"
+                      )
+                      raise
+
               ext = windows_extended_path(deep)
               ext.parent.mkdir(parents=True, exist_ok=True)
               ext.write_bytes(b"extended-probe")
               assert ext.read_bytes() == b"extended-probe"
               print("NATIVE_WINDOWS_LONG_PATH_CONTROL: extended_path_write=OK")
+
               try:
                   proc = subprocess.run(
                       [sys.executable, "-c", "pass"],
@@ -1272,11 +1298,18 @@ jobs:
                   )
               except OSError as exc:
                   winerr = getattr(exc, "winerror", None)
-                  print(
-                      f"NATIVE_WINDOWS_LONG_PATH_CONTROL: plain_long_cwd=RESTRICTED "
-                      f"cwd_len={len(str(deep.parent))} winerror={winerr} "
-                      f"error={type(exc).__name__} -> DISCRIMINATING: CreateProcessW cwd limit enforced."
-                  )
+                  if not isinstance(exc, PermissionError) and winerr in CWD_PATH_LIMIT_WINERRORS:
+                      print(
+                          f"NATIVE_WINDOWS_LONG_PATH_CONTROL: plain_long_cwd=RESTRICTED "
+                          f"cwd_len={len(str(deep.parent))} winerror={winerr} "
+                          f"error={type(exc).__name__} -> DISCRIMINATING: CreateProcessW cwd limit enforced."
+                      )
+                  else:
+                      print(
+                          f"NATIVE_WINDOWS_LONG_PATH_CONTROL: plain_long_cwd=INDETERMINATE "
+                          f"cwd_len={len(str(deep.parent))} winerror={winerr} error={type(exc).__name__}"
+                      )
+                      raise
           finally:
               shutil.rmtree(windows_extended_path(root), ignore_errors=True)
           '
