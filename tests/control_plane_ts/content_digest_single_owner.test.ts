@@ -193,6 +193,7 @@ const CANONICAL_CONSUMERS = [
   "control_plane/todos/completion_validation_revision.ts",
   "control_plane/todos/read_transport.ts",
   "control_plane/turn_driver/capability_context.ts",
+  "control_plane/turn_driver/chat_queue_steering.ts",
   "control_plane/turn_driver/chat_turn_acceptance.ts",
   "control_plane/turn_driver/controller_input.ts",
   "control_plane/turn_driver/turn_journal.ts",

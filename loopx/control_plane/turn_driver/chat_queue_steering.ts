@@ -1,3 +1,4 @@
+import {BARE_SHA256_PATTERN} from "../content_digest.ts";
 import type {JsonObject} from "../effect_program.ts";
 import {requireJsonObject, requireNonEmptyString} from "../runtime_decode.ts";
 
@@ -158,7 +159,7 @@ function sameSteeringInput(message: string, images: unknown[], content: unknown[
     const expected = requireJsonObject(value, "steering image");
     const part = requireJsonObject(content[firstImage + index], "native user image");
     return part.type === "image" && typeof expected.sha256 === "string" &&
-      /^[a-f0-9]{64}$/.test(expected.sha256) && part.sha256 === expected.sha256;
+      BARE_SHA256_PATTERN.test(expected.sha256) && part.sha256 === expected.sha256;
   });
 }
 
