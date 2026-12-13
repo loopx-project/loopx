@@ -100,9 +100,9 @@ _CHECK_FIELDS = {
 
 
 def _exact_fields(value: Mapping[str, Any], allowed: set[str], *, field: str) -> None:
-    unknown = set(value) - allowed
-    if unknown:
-        raise ValueError(f"{field} contains unknown fields: {sorted(unknown)}")
+    # Undeclared field names can themselves contain private test data.
+    if set(value) - allowed:
+        raise ValueError(f"{field} contains unknown fields")
 
 
 def _token(value: Any, *, field: str) -> str:
@@ -507,9 +507,8 @@ def build_exact_release_commit_qualification(
     if not isinstance(raw_qualifications, Mapping):
         raise ValueError("manifest.qualifications must be an object")
     allowed_ids = set(REQUIRED_QUALIFICATION_IDS)
-    unknown_ids = sorted(set(raw_qualifications) - allowed_ids)
-    if unknown_ids:
-        raise ValueError(f"manifest.qualifications contains unknown ids: {unknown_ids}")
+    if set(raw_qualifications) - allowed_ids:
+        raise ValueError("manifest.qualifications contains unknown ids")
 
     required_ids = list(REQUIRED_QUALIFICATION_IDS)
     missing = sorted(set(required_ids) - set(raw_qualifications))

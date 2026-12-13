@@ -36,6 +36,7 @@ def _manifest() -> dict[str, Any]:
 
 @pytest.mark.parametrize("change", [
     "partial", "duplicate", "wrong_tier", "empty", "extra", "preview", "tamper", "digest", "noninteger",
+    "invalid_day", "missing_timezone", "padded_timestamp",
 ])
 def test_invalid_pack_is_not_evidence(change: str) -> None:
     manifest = _manifest()
@@ -54,6 +55,12 @@ def test_invalid_pack_is_not_evidence(change: str) -> None:
         packs[0]["log"] = "never-echo-this"
     elif change == "preview":
         receipt["verified_only"] = True
+    elif change == "invalid_day":
+        receipt["generated_at"] = "2026-02-29T00:00:00+00:00"
+    elif change == "missing_timezone":
+        receipt["generated_at"] = "2026-11-22T05:30:00"
+    elif change == "padded_timestamp":
+        receipt["generated_at"] += " "
     elif change == "tamper":
         receipt["passed_count"] += 1
     elif change == "digest":

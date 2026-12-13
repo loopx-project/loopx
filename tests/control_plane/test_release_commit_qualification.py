@@ -24,7 +24,7 @@ from loopx.control_plane.testing.release_commit_qualification import (
     build_exact_release_commit_qualification,
     collect_release_source_identity,
 )
-from tests.control_plane.release_verify_tree_fixture import verify_tree_fields
+from tests.control_plane.release_verify_tree_fixture import digest, verify_tree_fields
 
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -248,6 +248,37 @@ def release_source_repo(tmp_path: Path) -> Path:
     _git(source_repo, "add", "source.txt", "pyproject.toml", "loopx/__init__.py")
     _git(source_repo, "commit", "-m", "release source")
     return source_repo
+
+
+@pytest.mark.parametrize("boundary", ["time", "receipt", "source", "id"])
+def test_release_cli_never_echoes_verification_metadata(
+    tmp_path: Path, release_source_repo: Path, boundary: str,
+) -> None:
+    marker = "case-do-not-publish"
+    manifest = _manifest(source=collect_release_source_identity(release_source_repo))
+    checks = manifest["qualifications"]
+    verify = checks["verify_tree"]
+    if boundary == "time":
+        item = verify["summary"]["packs"][0]["attestation"]
+        item["generated_at"] = f"Wed, 09 Aug 2023 00:00:00 GMT ({marker})"
+        item.pop("attestation_sha256")
+        item["attestation_sha256"] = digest(item)
+        verify["result_digest"] = "sha256:" + digest(verify["summary"])
+    elif boundary == "id":
+        checks[marker] = {}
+    elif boundary == "source":
+        verify["source"] = {**verify["source"], marker: True}
+    else:
+        verify[marker] = {}
+    path = tmp_path / "manifest.json"
+    path.write_text(json.dumps(manifest), encoding="utf-8")
+    result = subprocess.run([
+        sys.executable, "-m", "loopx.cli", "--format", "json", "canary", "release-qualification",
+        "--manifest-json", str(path), "--repo-root", str(release_source_repo),
+    ], cwd=REPO_ROOT, capture_output=True, text=True)
+    assert marker not in result.stdout + result.stderr
+    assert result.returncode == 1
+    assert json.loads(result.stdout)["ok"] is False
 
 
 @pytest.mark.parametrize("module", [

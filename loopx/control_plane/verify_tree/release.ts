@@ -2,6 +2,7 @@
 import {canonicalAuthoritySha256} from "../coordination/authority_store_codec.ts";
 import {verifyHeldOutVerifyTreeAttestation} from "../goals/acceptance_tree.ts";
 import {jsonObject, type JsonObject} from "../runtime_decode.ts";
+import {parseIsoTimestamp} from "../runtime_timestamp.ts";
 
 const required = new Map([
   ["loopx-core-deep", "L2_private_deep"],
@@ -38,6 +39,13 @@ export function releaseVerifyTree(params: JsonObject): JsonObject {
     } catch {
       return invalid;
     }
+    // The reducer carries the original fields covered by the digest.
+    // Constrain the raw spelling before including it in the public receipt.
+    const original = jsonObject(pack.attestation);
+    const when = receipt.generated_at;
+    if (original?.pack_id !== receipt.pack_id || original.tier !== receipt.tier
+        || original.generated_at !== when || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$/u.test(when)
+        || !parseIsoTimestamp(when)) return invalid;
     if (seen.has(receipt.pack_id) || required.get(receipt.pack_id) !== receipt.tier
         || /^0+$/.test(receipt.manifest_sha256)) return invalid;
     seen.add(receipt.pack_id);
