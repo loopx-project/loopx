@@ -2,11 +2,13 @@ from __future__ import annotations
 
 import json
 
+from loopx.control_plane.effect_runtime import MAX_REQUEST_BYTES
 from loopx.control_plane.status.agent_lane_projection import (
     compact_agent_lane_status_payload_for_display,
 )
 from loopx.control_plane.todos.quota_summary import (
     compact_agent_lane_todos_for_status_display,
+    compact_quota_todo_summary_for_payload,
 )
 
 AGENT_ID = "codex-quality"
@@ -214,3 +216,67 @@ def test_agent_lane_status_bounds_production_shaped_duplicate_projection() -> No
     assert payload["run_history"]["latest_agent_run"]["agent_id"] == AGENT_ID
     assert payload["agent_management_projection"]["agents"][0]["agent_id"] == AGENT_ID
     assert len(json.dumps(payload, ensure_ascii=False, indent=2)) < 30_000
+
+
+def test_quota_summary_compaction_exceeds_inline_budget_via_local_snapshot() -> None:
+    from loopx.control_plane.effect_runtime import MAX_LOCAL_SNAPSHOT_BYTES
+
+    padding = "measured simplification evidence " * 64
+    large_items = [
+        {
+            "schema_version": "todo_item_v0",
+            "index": index,
+            "todo_id": f"todo_snap_{index:04d}",
+            "text": f"[P1] Synthetic large snapshot item {index}: {padding}",
+            "status": "open",
+            "priority": "P1",
+            "task_class": "advancement_task",
+            "claimed_by": AGENT_ID,
+            "reason": padding,
+        }
+        for index in range(400)
+    ]
+
+    large_summary = _todo_summary(large_items, role="agent")
+    large_summary_bytes = len(json.dumps(large_summary, ensure_ascii=False).encode("utf-8"))
+    assert MAX_REQUEST_BYTES < large_summary_bytes < MAX_LOCAL_SNAPSHOT_BYTES
+
+    compact_summary = compact_quota_todo_summary_for_payload(large_summary)
+    assert len(compact_summary["items"]) == 2
+    assert len(compact_summary["backlog_items"]) == 2
+    assert compact_summary["payload_compaction"]["compacted_lanes"]["backlog_items"] == {
+        "shown": 2,
+        "total": 400,
+    }
+    assert len(json.dumps(compact_summary, ensure_ascii=False).encode("utf-8")) < 100_000
+
+    status_items = large_items[:250]
+    large_status_payload = {
+        "attention_queue": {
+            "items": [
+                {
+                    "goal_id": GOAL_ID,
+                    "agent_todos": _todo_summary(status_items, role="agent"),
+                    "user_todos": _todo_summary(status_items[:120], role="user"),
+                    "project_asset": {
+                        "agent_todos": _project_asset_todo_summary(status_items),
+                        "user_todos": _project_asset_todo_summary(status_items[:120]),
+                    },
+                }
+            ]
+        }
+    }
+    status_bytes = len(json.dumps(large_status_payload, ensure_ascii=False).encode("utf-8"))
+    assert MAX_REQUEST_BYTES < status_bytes < MAX_LOCAL_SNAPSHOT_BYTES
+
+    compact_agent_lane_todos_for_status_display(large_status_payload)
+    compact_item = large_status_payload["attention_queue"]["items"][0]
+    assert len(compact_item["agent_todos"]["items"]) == 1
+    assert compact_item["agent_todos"]["items"][0]["todo_id"] == "todo_snap_0000"
+    assert (
+        compact_item["project_asset"]["agent_todos"]["payload_reference"]["canonical_path"]
+        == "attention_queue.items[].agent_todos"
+    )
+    assert large_status_payload["agent_lane_todo_summary_compaction"]["compacted_summary_count"] == 2
+    assert large_status_payload["agent_lane_todo_summary_compaction"]["project_asset_reference_count"] == 2
+    assert len(json.dumps(large_status_payload, ensure_ascii=False).encode("utf-8")) < 20_000
