@@ -199,8 +199,8 @@
       "observed_reference": "goal_id + goal_instance_id for source_session_v1; goal_id otherwise",
       "producer_sites": [
         "loopx/control_plane/quota/accounting_admission.py::quota_accounting_admission",
-        "loopx/control_plane/quota/spend_commit.py::record_quota_slot_spend_from_preview",
-        "loopx/control_plane/quota/slot_accounting.py::commit_quota_slot_void"
+        "loopx/control_plane/quota/slot_accounting.py::commit_quota_slot_void",
+        "loopx/control_plane/quota/spend_commit.py::record_quota_slot_spend_from_preview"
       ],
       "consumer_sites": [
         "loopx/control_plane/quota/ledger_readback.py::net_quota_slot_spend",
