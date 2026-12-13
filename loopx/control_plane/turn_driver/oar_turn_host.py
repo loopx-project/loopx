@@ -26,6 +26,7 @@ from ...hosts.oar_client import (
     OarHostError,
     OarSessionClient,
     default_oar_client,
+    is_oar_root_event,
     run_guarded_oar_turn,
 )
 from ..quota.turn_envelope import turn_host_lineage
@@ -153,19 +154,21 @@ _OAR_COMPACTION_EVENT_KINDS = frozenset(
 )
 
 
-def _oar_event_indicates_compaction(event: Mapping[str, Any] | object) -> bool:
+def _oar_event_indicates_compaction(event: object, session_id: str) -> bool:
+    """The OAR host forwards the projected event for both root and child sessions."""
     if not isinstance(event, Mapping):
         return False
-    for key in ("kind", "type", "event", "method"):
-        val = str(event.get(key) or "").strip()
-        if val in _OAR_COMPACTION_EVENT_KINDS:
-            return True
-    if event.get("compacted") is True or event.get("compaction_observed") is True:
-        return True
-    payload = event.get("payload")
-    if isinstance(payload, Mapping):
-        return _oar_event_indicates_compaction(payload)
-    return False
+    kind = event.get("kind")
+    if kind == "compaction_ended":
+        return is_oar_root_event(event, session_id) and event.get("outcome") == "completed"
+    if "agentPath" in event or "sessionId" in event:
+        if not is_oar_root_event(event, session_id):
+            return False
+    # Older adapters report a direct notification. Never interpret the contents of a tool event.
+    tag = kind or event.get("type") or event.get("event") or event.get("method")
+    if tag is None:
+        return event.get("compacted") is True or event.get("compaction_observed") is True
+    return isinstance(tag, str) and tag in _OAR_COMPACTION_EVENT_KINDS
 
 
 def _observe_oar_terminal_compaction(
@@ -278,22 +281,16 @@ def _invalidate_oar_context_baseline(
         return False
     from .codex_context import captured_file_context_directory
 
-    scope = json.dumps([session_scope, session_id])
-    cursor = captured_file_context_directory(
-        runtime_root / "context-delivery",
-        host=f"oar:{runtime}",
-        session=scope,
-        goal_id=goal_id,
-        agent_id=agent_id,
-    )
-    session_file = Path(cursor) / "session.json"
     try:
-        session_file.unlink()
-        return True
-    except FileNotFoundError:
-        return True
-    except OSError:
-        return not session_file.exists()
+        cursor = captured_file_context_directory(
+            runtime_root / "context-delivery", host=f"oar:{runtime}",
+            session=json.dumps([session_scope, session_id]), goal_id=goal_id, agent_id=agent_id,
+        )
+        (Path(cursor) / "session.json").unlink(missing_ok=True)
+    except (OSError, ValueError):
+        # An inaccessible context root does not prove the old cursor is gone.
+        return False
+    return True
 
 
 def _rotate_oar_session_epoch(
@@ -522,7 +519,7 @@ def run_oar_turn_host(
 
         def _observe_oar_event(event: Any) -> None:
             nonlocal compaction_observed
-            if _oar_event_indicates_compaction(event):
+            if _oar_event_indicates_compaction(event, native_session_id):
                 compaction_observed = True
 
         deliver_model_input = _build_oar_model_delivery(
