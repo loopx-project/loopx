@@ -436,6 +436,13 @@ def _read_prepared_effect(
         }
 
 
+def _confirmed_spend(observation: Mapping[str, Any], effect_ref: str) -> bool:
+    payload = observation.get("payload")
+    return (observation.get("kind") == "committed" and isinstance(payload, Mapping)
+            and payload.get("ok") is True and payload.get("appended") is True
+            and payload.get("effect_ref") == effect_ref)
+
+
 @effect_runtime_request_scope()
 def execute_turn_driver_settlement(
     transaction_plan: Mapping[str, Any],
@@ -458,6 +465,7 @@ def execute_turn_driver_settlement(
     allow_absent_reexecute: Callable[[SettlementStepKind, str], bool] | None = None,
     effect_attempts: Mapping[str, Mapping[str, Any]] | None = None,
     effect_resolvers: Mapping[SettlementStepKind, TurnEffectResolver] | None = None,
+    spend_confirmation_only: bool = False,
     turn_result_kind: str | None = None,
     blocked_result: Mapping[str, Any] | None = None,
 ) -> SettlementResult[TurnSettlementState]:
@@ -547,12 +555,16 @@ def execute_turn_driver_settlement(
             effect_ref = str(raw_effect.get("effect_ref") or "")
             if not effect_ref:
                 raise RuntimeError("TypeScript Turn settlement effect ref is empty")
+            if spend_confirmation_only and (step_kind is not SettlementStepKind.QUOTA_SPEND
+                    or action not in {"resolve_prepared", "checkpoint"}):
+                raise ValueError("quota confirmation cannot start a provider effect")
             if action == "resolve_prepared":
                 if resume_prepare is not None:
                     resume_prepare(step_kind, effect_ref)
-                observations[step_kind.value] = _read_prepared_effect(
-                    resolvers, step_kind, effect_ref
-                )
+                observation = _read_prepared_effect(resolvers, step_kind, effect_ref)
+                if spend_confirmation_only and not _confirmed_spend(observation, effect_ref):
+                    raise ValueError("the original quota spend is still unconfirmed")
+                observations[step_kind.value] = observation
                 continue
             if action in {"prepare_and_execute", "execute_prepared"}:
                 if action == "prepare_and_execute":
