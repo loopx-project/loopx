@@ -106,7 +106,13 @@ function promptFor(goalId: string, stage: GoalSurfaceStage, data: GoalSurfaceDat
 function parseSurface(answer: string, goalId: string, stage: GoalSurfaceStage): A2UISurfaceSpec {
   if (Buffer.byteLength(answer) > MAX_SURFACE_JSON_BYTES) throw new GoalSurfaceValidationError('Surface is too large');
   // A harness may append text, a tag or a bracketed label followed by text on its own line.
-  const text = answer.trimEnd().replace(/\n[ \t]*(?:\[\p{L}[^\]{}"\r\n]*\][ \t]+|[\p{L}<])[^{}\r\n]*$/u, '');
+  const reply = answer.trimEnd();
+  let text = reply.replace(/\r?\n[ \t]*(?:\[\p{L}[^\]{}"\r\n]*\][ \t]+|[\p{L}<])[^{}\r\n]*$/u, '');
+  // A harness can repeat its entire response verbatim when adding the completion marker.
+  if (reply.endsWith('\n<!-- GOAL_COMPLETE -->')) {
+    const copies = text.split(/\r?\n\r?\n/);
+    if (copies.length === 2 && copies[0] === copies[1]) text = copies[0];
+  }
   // Parse the entire brace range; never salvage a nested surface or one of two answers.
   const json = /^[^{}\[\]"]*(\{[\s\S]*\})[^{}\[\]"]*$/.exec(text)?.[1];
   if (!json) throw new GoalSurfaceValidationError('Expected a JSON surface');

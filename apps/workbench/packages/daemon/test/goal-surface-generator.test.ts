@@ -261,6 +261,20 @@ test('one wrapped object is accepted, while unsafe, ambiguous or malformed answe
   assert.equal(calls.length, wrapped.length + 2 * rejected.length);
 });
 
+test('a completion marker permits one verbatim replay, never competing or invalid layouts', async () => {
+  const { generator, env, store } = harness();
+  const repeat = (first: string, second = first) => first + '\n\n' + second + '\n<!-- GOAL_COMPLETE -->';
+  env.reply = async () => repeat(valid);
+  await generator.generate('g');
+  assert.equal(store.readOverride('g', 'explore').surface?.rootId, 'banner');
+  for (const reply of [valid + '\n\n' + valid, repeat(valid, valid.replace('/goal/title', '/goal/status')),
+    repeat(invalid({ type: 'Script' })), repeat(valid.slice(0, -1))]) {
+    env.reply = async () => reply;
+    await assert.rejects(generator.generate('g'), { status: 422 });
+  }
+  assert.equal(store.readOverride('g', 'explore').revision, 1);
+});
+
 test('adapter failures keep the cause in the daemon and send only a bounded diagnostic to HTTP, GET and SSE', async t => {
   const { generator, env, events } = harness();
   const log = t.mock.method(console, 'warn', () => {});
