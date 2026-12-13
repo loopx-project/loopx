@@ -69,7 +69,8 @@ export function validBriefing(node: Fields, binding: (v: unknown) => boolean): b
       return only(data, ['title', 'items']) && list(items, 1, 5)
         && items.every(row => record(row) && only(row, ['kind', 'title', 'detail', 'actionPrompt', 'actionLabel'])
           && member(row.kind, insightKinds) && plain(row.title, 96) && optional(row.detail, 200)
-          && optional(row.actionPrompt, 360) && optional(row.actionLabel, 32));
+          && optional(row.actionPrompt, 360) && optional(row.actionLabel, 32)
+          && (row.actionLabel === undefined || row.actionPrompt !== undefined));
     default:
       return false;
   }

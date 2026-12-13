@@ -131,6 +131,8 @@ test('the compact prompt names the whole catalog and models a valid briefing wit
   assert.ok(byType.Grid.children.includes(byType.MetricCard.id));
   assert.deepEqual(surface.components.filter((c: any) => c.type === 'MetricCard').map((c: any) => c.value.$bind),
     ['/executionTasks/failed', '/executionTasks/awaitingReview', '/executionTasks/completed']);
+  assert.ok(byType.Stack.children.includes(byType.Section.id));
+  assert.deepEqual(byType.Section.children, [byType.DeliveryChecks.id]);
   assert.equal(byType.DeliveryChecks.checks.$bind, '/deliveryChecks');
   assert.equal(byType.VerifyTreeExplorer.mounted.$bind, '/mountedVerifyTree');
 });
@@ -615,4 +617,40 @@ test('generation alone sees eight indexed, redacted assistant highlights scoped 
   assert.ok(!('recentTurns' in loops.buildGoalSurfaceDataModel('g')));
   bindings.update('main', { goalMissing: true });
   assert.equal((await read()).recentTurns, undefined);
+});
+
+test('a generated briefing retains reachable native checks even when the model omits them or reuses their IDs', async () => {
+  const { generator, store, env } = harness();
+  const detail = () => ({
+    goal_acceptance_contract: { acceptance_tree: {
+      schema_version: 'loopx_goal_acceptance_tree_v0', gates: [{ id: 'safety', verdict: 'failed' }],
+    } },
+    mounted_verify_tree: { schema_version: 'mounted_verify_tree_explorer_v0', public_pack: { pack_id: 'base' }, external_packs: [] },
+    guards: [{ reason: 'Review latest results' }],
+    agentTodos: { items: [{ id: 'a', text: 'Check results', status: 'open' }] },
+  });
+  const deck = { id: 'acceptance', type: 'InsightDeck', title: 'Review', items: [{ kind: 'risk', title: 'Retry' }] };
+  const verify = { id: 'v', type: 'VerifyTreeExplorer', mounted: { $bind: '/mountedVerifyTree' } };
+  const stack = { id: 'root', type: 'Stack', children: [deck.id, 's'] };
+  const section = { id: 's', type: 'Section', children: ['v'] };
+  for (const nodes of [[deck], [stack, deck, section, verify,
+    { id: 'orphan', type: 'AcceptanceTreeCard', tree: { $bind: '/acceptanceTree' } }]]) {
+    env.reply = async () => JSON.stringify({ rootId: nodes[0].id, components: nodes });
+    await generator.generate('g', { stage: 'review' }, detail);
+    const surface = store.readOverride('g', 'review').surface!;
+    assert.ok(validateA2UISurface(surface).ok);
+    const visible = (id: string): typeof surface.components => {
+      const node = surface.components.find(c => c.id === id)!;
+      return [node, ...(node.children ?? []).flatMap(visible)];
+    };
+    const shown = visible(surface.rootId);
+    assert.deepEqual(shown.find(c => c.type === 'InsightDeck'), deck);
+    for (const [type, key, path] of [['AcceptanceTreeCard', 'tree', '/acceptanceTree'],
+      ['VerifyTreeExplorer', 'mounted', '/mountedVerifyTree'], ['DeliveryChecks', 'checks', '/deliveryChecks']]) {
+      assert.deepEqual(shown.filter(c => c.type === type).map(c => c[key]), [{ $bind: path }]);
+    }
+  }
+  env.reply = async () => JSON.stringify({ rootId: stack.id, components: [stack, deck, section, { ...verify, mounted: [] }] });
+  await assert.rejects(generator.generate('g', { stage: 'review' }, detail), { status: 422 });
+  assert.equal(store.readOverride('g', 'review').revision, 2);
 });

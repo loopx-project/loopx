@@ -883,6 +883,8 @@ function checkComponentFields(type: string, raw: Record<string, unknown>, at: st
       if (key === 'props' && !props) {
         if (!isRecord(value) || Object.prototype.hasOwnProperty.call(value, '$bind')) issues.push({ code: 'field_shape', path });
         else checkFields(value, path, true);
+      } else if (key === 'child' && CONTAINER_TYPES.has(type)) {
+        issues.push({ code: 'field_shape', path });
       } else if (key === 'children') {
         if (props || !CONTAINER_TYPES.has(type) || !Array.isArray(value) || !value.every(id => typeof id === 'string' && id.length > 0)) {
           issues.push({ code: 'field_shape', path });

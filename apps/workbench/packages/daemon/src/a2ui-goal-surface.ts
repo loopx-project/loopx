@@ -466,6 +466,9 @@ export function validateA2UISurface(spec: unknown): A2UIValidationResult {
           if (fields === props) fail(`Component "${component.id}" cannot place ${key} in props`);
           continue;
         }
+        if (key === 'child' && ['Section', 'Grid', 'Stack'].includes(String(component.type))) {
+          fail(`Component "${component.id}" requires children as an array of ids`);
+        }
         if (key === 'actions' || value === undefined || binding(value)) continue;
         const shapes = literalFields[String(component.type)];
         const valid = key === richField ? validRichLiteral(String(component.type), value)
@@ -637,6 +640,39 @@ function action(label: string, actionId: AllowedSurfaceActionId, style: A2UIActi
   return { label, actionId, style };
 }
 
+function nativeChecks(data: GoalSurfaceDataModel): A2UIComponent[] {
+  const checks: A2UIComponent[] = [];
+  if (data.acceptanceTree) checks.push(component('acceptance', 'AcceptanceTreeCard', { tree: bind('/acceptanceTree') }));
+  if (data.mountedVerifyTree) checks.push(component('verify', 'VerifyTreeExplorer', { mounted: bind('/mountedVerifyTree') }));
+  if (data.deliveryChecks && (!data.mountedVerifyTree || data.executionTasks || data.verifySummary?.guards.length)) {
+    checks.push(component('delivery', 'DeliveryChecks', { checks: bind('/deliveryChecks') }));
+  }
+  return checks;
+}
+
+// Called only on a validated generated graph. A detached widget cannot make a check visible.
+export function includeBriefingChecks(surface: A2UISurfaceSpec, data: GoalSurfaceDataModel): A2UISurfaceSpec {
+  const nodes = new Map(surface.components.map(node => [node.id, node]));
+  const reachable = new Set([surface.rootId]);
+  const types = new Set<A2UIComponentType>();
+  for (const id of reachable) {
+    const node = nodes.get(id)!;
+    types.add(node.type);
+    for (const child of node.children ?? []) reachable.add(child);
+  }
+  if (!briefingTypes.some(type => types.has(type))) return surface;
+  const missing = nativeChecks(data).filter(node => !types.has(node.type));
+  if (!missing.length) return surface;
+
+  const unique = (id: string) => {
+    while (nodes.has(id)) id += '-';
+    return id;
+  };
+  const checks = missing.map(node => ({ ...node, id: unique(node.id) }));
+  const root = component(unique('briefing'), 'Stack', { children: [surface.rootId, ...checks.map(node => node.id)] });
+  return { ...surface, rootId: root.id, components: [root, ...surface.components, ...checks] };
+}
+
 /**
  * Deterministic, zero-LLM surface synthesis. Runs on page open and after stage transitions;
  * all volatile values stay in the DataModel so a cached surface can bind fresh state.
@@ -708,16 +744,7 @@ export function synthesizeGoalSurface(
   }));
   rootChildren.push('banner');
 
-  if (dataModel.acceptanceTree) {
-    rootChildren.push(add(component('acceptance', 'AcceptanceTreeCard', { tree: bind('/acceptanceTree') })));
-  }
-  if (dataModel.mountedVerifyTree) {
-    rootChildren.push(add(component('verify', 'VerifyTreeExplorer', { mounted: bind('/mountedVerifyTree') })));
-  }
-
-  if (dataModel.deliveryChecks && (!dataModel.mountedVerifyTree || dataModel.executionTasks || dataModel.verifySummary?.guards.length)) {
-    rootChildren.push(add(component('delivery', 'DeliveryChecks', { checks: bind('/deliveryChecks') })));
-  }
+  for (const check of nativeChecks(dataModel)) rootChildren.push(add(check));
 
   const metricValuePointer = stage === 'watch' && showAfter ? '/metric/after' : '/metric/current';
   const metricDeltaPointer = stage === 'watch' && showAfter ? '/metric/afterDelta' : '/metric/delta';

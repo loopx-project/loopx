@@ -750,6 +750,11 @@ test('briefing fields, live metric bindings and banner tones have identical clos
     check(type, { title, subtitle: 'x'.repeat(500) }, false);
     check(type, { title: '<script>bad()</script>' }, false);
   }
+  // A binding in a singular child field renders an empty disclosure and hides the checks.
+  for (const type of ['Stack', 'Grid', 'Section']) {
+    check(type, { child: { $bind: '/deliveryChecks' } }, false);
+    check(type, { child: 'checks' }, false);
+  }
   check('MetricCard', { value: { $bind: '/executionTasks/failed' } }, true);
   for (const fields of [{}, { value: 8 }, { value: null }, { value: { $bind: '/metric/current', fallback: 8 } }]) {
     check('MetricCard', fields, false);
@@ -768,7 +773,7 @@ test('briefing fields, live metric bindings and banner tones have identical clos
     { rows: [row, { ...row, cells: ['one'] }] }, { rows: [{ ...row, cells: [bind] }] }]) {
     check('ComparisonMatrix', { title, columns: ['Before', 'After'], rows: [row], ...fields }, false);
   }
-  for (const item of [{ ...insight, kind: 'todo' }, { ...insight, actionPrompt: bind }, { ...insight, actionId: 'start_build' },
+  for (const item of [{ kind: 'decision', title, actionLabel: 'Discuss' }, { ...insight, kind: 'todo' }, { ...insight, actionPrompt: bind }, { ...insight, actionId: 'start_build' },
     { ...insight, detail: '<svg onload=run()>' }, { ...insight, actionPrompt: 'x'.repeat(500) }]) {
     check('InsightDeck', { title, items: [item] }, false);
   }
