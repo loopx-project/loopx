@@ -29,6 +29,9 @@ def test_preparation_rechecks_in_own_checkout_and_resumes_original_host(steward,
     sid = session["session_id"]
     row = store.load_session(sid)
     agent, repo = row["managed_agent_id"], original.parent
+    # Plain conversation input and a leased Todo have different host policies.
+    assert service.inspect(sid, agent_id=agent)["message_read_only"] is True
+    assert "message_read_only" not in service.inspect(sid, agent_id="other")
     assert Path(row["codex_home"]).is_relative_to(tmp_path)
     git(repo, "init", "-b", "main")
     git(repo, "add", original.name)

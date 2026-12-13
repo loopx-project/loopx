@@ -711,6 +711,12 @@ class ManagedSessionTurn:
             "managed_agent_id": session.get("managed_agent_id"), "available": False, "turn": None}
         if session.get("managed_agent_id") and agent_id == session.get("managed_agent_id"):
             from .managed_goal_continuation import continuation_status
+            # Codex starts ordinary managed messages with the read-only default.
+            # Leased native tasks and steering have their own admission policy.
+            if (session.get("adapter_kind") == "codex_app_server"
+                    and session.get("session_mode") == "managed_runtime" and session.get("upstream_mode") == "chat"
+                    and not session.get("loopx_tools") and not (session.get("loopx_mode") or {}).get("enabled")):
+                result["message_read_only"] = True
             result["can_prepare_continuation"] = True
             result["continue_goal"] = session.get("continue_goal") is True
             if result["continue_goal"]:
