@@ -12,7 +12,7 @@ import type { JsonObject } from "../runtime_decode.ts";
 import { jsonObject, requireJsonObject, requireNonEmptyString } from "../runtime_decode.ts";
 import { floorEpochSecondsMicros, parseIsoTimestamp, parseTodoTimestampMicros } from "../runtime_timestamp.ts";
 import { EffectRuntimeRequestError } from "../effect_runtime_errors.ts";
-import { ENVELOPED_SHA256_PATTERN } from "../content_digest.ts";
+import { BARE_SHA256_PATTERN, ENVELOPED_SHA256_PATTERN } from "../content_digest.ts";
 import {boundConversationExecutorMatches, goalAgentConversationIdentity, resolveConversationScope} from "./conversation_scope.ts";
 import {readTurnSelectionRejection} from "../turn_driver/selection_rejection.ts";
 import {recoverableProgress} from "./managed_progress.ts";
@@ -493,6 +493,11 @@ export function admitManagedSessionIdentity(params: JsonObject): JsonObject {
   return {...identity, goal_instance_id: goal.goal_instance_id ?? null};
 }
 
+function hasWorktreeRegistration(session: JsonObject): boolean {
+  return typeof session.managed_worktree_registration === "string"
+    && BARE_SHA256_PATTERN.test(session.managed_worktree_registration);
+}
+
 /** A fresh automatic check can offer one bounded pre-commit retry. Only
  * failures before a model turn started qualify. The normal worker still
  * rechecks the complete current request, budget, lease and cadence. */
@@ -509,7 +514,23 @@ function retryBeforeStart(session: JsonObject, request: JsonObject, basis: JsonO
       || !prior || prior.session_id !== session.session_id || prior.client_turn_id !== "managed." + operation
       || prior.origin !== "native_loopx" || prior.loopx_execution !== true
       || prior.delta_count !== 0 || prior.upstream_turn_id != null
-      || !isDeepStrictEqual(prior.loopx_request, request) || basis.cooled !== true || basis.before_start !== true) return false;
+      || basis.cooled !== true || basis.before_start !== true) return false;
+  if (!isDeepStrictEqual(prior.loopx_request, request)) {
+    // The current checkout and Goal lifetime have already been admitted.
+    // An automatic attempt that never started may predate checkout isolation.
+    // Only that one directory change is allowed, never a different revision.
+    // Before the origin flag, only the automatic path supplied a choice
+    // set, validated by requireAdvancementChoices. Explicit IDs are arbitrary.
+    const legacyChoice = prior.automatic_advancement === undefined && request.advancement_choices !== undefined;
+    if (basis.journal !== "absent" || basis.obligation != null || (!legacyChoice && prior.automatic_advancement !== true)
+        || request.registered_watch !== undefined || !operation.startsWith("advancement.")
+        || (request.advancement_choices === undefined && request.todo_id === null)
+        || typeof session.managed_worktree !== "string" || actor.workspace_path !== session.managed_worktree
+        || !hasWorktreeRegistration(session)
+        || !isDeepStrictEqual(prior.loopx_request, {
+          ...request, actor: {...actor, workspace_path: session.managed_workspace_path},
+        })) return false;
+  }
   if (basis.obligation != null) {
     if (typeof basis.obligation !== "string" || !basis.obligation || request.todo_id != null) return false;
     const replan = "replan." + createHash("sha256").update(basis.obligation).digest("hex").slice(0, 40);
@@ -723,8 +744,7 @@ export function admitManagedSessionTurn(params: JsonObject): JsonObject {
     if (turn !== null || session.continue_goal !== true || params.observed_worktree !== undefined
         || request.work_kind !== "native_turn" || request.turn_instance_id !== "managed-session.preview"
         || request.todo_id != null || creation || params.workspace_repair !== undefined
-        || typeof session.managed_worktree_registration !== "string"
-        || !/^[a-f0-9]{64}$/.test(session.managed_worktree_registration)) {
+        || !hasWorktreeRegistration(session)) {
       throw new EffectRuntimeRequestError("only an idle enrolled Session may restore its original worktree");
     }
     return {restore_worktree: true};

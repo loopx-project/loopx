@@ -6,6 +6,7 @@ from contextlib import nullcontext
 from pathlib import Path
 from typing import Any
 
+from ...control_plane.effect_program import SettlementIdentity
 from ...control_plane.turn_driver.journal_store import load_turn_journal, turn_journal_path
 from ...control_plane.turn_driver.recovery import inspect_loopx_turn_journal
 from ...file_lock import exclusive_file_lock
@@ -20,14 +21,17 @@ def _failure(turn: Mapping[str, Any]) -> dict[str, Any] | None:
     if not isinstance(request, dict) or request.get("work_kind") != "native_turn":
         return None
     result = completed_native_execution(turn)
-    if (isinstance(result, dict) and result.get("error_code") == "refresh_task_lease_unavailable"
-            and isinstance(result.get("resume_turn_key"), str)):
+    if not isinstance(result, dict) or result.get("ok") is not False or not isinstance(result.get("resume_turn_key"), str):
+        return None
+    if result.get("error_code") == "refresh_task_lease_unavailable":
         return result
-    return None
+    observation = result.get("journal_observation")
+    recovery = observation.get("recovery_decision") if isinstance(observation, Mapping) else None
+    return result if isinstance(recovery, Mapping) and recovery.get("resume_from") == "quota_spend" else None
 
 
 def recovered_progress(store: Any, turn: Mapping[str, Any]) -> Mapping[str, Any] | None:
-    """Read a later native receipt for the same failed writeback. Never change the failed response."""
+    """Read a later native receipt for the same interrupted settlement. Never change the failed response."""
     failure = _failure(turn)
     if failure is None:
         return None
@@ -44,7 +48,6 @@ def recovered_progress(store: Any, turn: Mapping[str, Any]) -> Mapping[str, Any]
                 or value.get("ok") is not True):
             return None
         from ...control_plane.turn_driver.loop_controller import ValidatedTurnReceipt
-        from ...control_plane.effect_program import SettlementIdentity
 
         try:
             ValidatedTurnReceipt.from_execution(value)
@@ -88,7 +91,25 @@ def _settlement_facts(service: Any, turn: dict[str, Any], failure: dict[str, Any
         "preparation": contract.get("execution_preparation"),
     }
     basis["journal"]["task_validation"] = _fields(journal.get("task_validation") or {}, "ok", "status", "validator_kind")
-    if journal["status"] != "committed":
+    if failure.get("error_code") != "refresh_task_lease_unavailable":
+        basis["failure"]["journal_observation"] = failure.get("journal_observation")
+    if journal["status"] == "committed":
+        return basis
+    decision = inspection.get("recovery_decision")
+    if isinstance(decision, Mapping) and decision.get("resume_from") == "quota_spend":
+        # Writeback is already durable. Read the original bound Quota run,
+        # never the next Todo or a new execution lease. The Turn rechecks
+        # this evidence inside the journal lock before repairing the receipt.
+        from ...cli_commands.turn_settlement_probes import read_original_settlement
+        registry, _ = native_goal_source(service.controller, goal)
+        readback = read_original_settlement(
+            runtime_root=root, registry_path=registry, goal_ref=plan.get("goal_ref"),
+            settlement_identity=SettlementIdentity(goal, agent, tid, request["turn_instance_id"]),
+        )
+        basis["attempt"] = (journal.get("effect_attempts") or {}).get("quota_spend")
+        basis["writeback_confirmed"] = readback.delivery.failure is None
+        basis["spend_run"] = _fields(readback.spend_run or {}, "goal_id", "agent_id", "classification", "effect_ref")
+    else:
         from ...control_plane.quota.execution_preparation import progress_writeback_source
         row, basis["writeback_source"] = progress_writeback_source(root, goal, tid)
         lease = native_command(service.controller, ["task-lease", "inspect", "--goal-id", goal, "--todo-id", tid])
@@ -128,6 +149,7 @@ def _resume(service: Any, turn: dict[str, Any], facts: dict[str, Any], registry:
             args, registry_path=registry, runtime_root_arg=str(root),
             output_format=lambda *_a, **_kw: "json", print_payload=lambda value, *_a: result.update(value),
             native_host_runner=refuse_dispatch, native_task_validator=refuse_dispatch,
+            native_spend_confirmation_only=binding is None,
             native_session_binding_resolver=lambda _: {
                 "schema_version": "loopx_turn_session_binding_v0", "goal_id": actor["goal_id"], "agent_id": actor["agent_id"],
             },
@@ -142,7 +164,7 @@ def _resume(service: Any, turn: dict[str, Any], facts: dict[str, Any], registry:
 
 
 def settle_idle_progress(service: Any, actor: dict[str, Any]) -> bool:
-    """Resolve an expired writeback before another automatic operation can replace its evidence."""
+    """Resolve interrupted progress before another automatic operation can replace its evidence."""
     store, controller = service.store, service.controller
     sid = actor["session_id"]
     previous = store.previous_reply_turn(sid)
@@ -175,6 +197,13 @@ def settle_idle_progress(service: Any, actor: dict[str, Any]) -> bool:
         saved = load_turn_journal(turn_journal_path(root, goal_id=actor["goal_id"], turn_key=key))
         if not saved or saved.get("status") != "committed":
             raise ValueError("the original progress journal is not committed")
+        if "attempt" in facts:
+            # This invocation only resolved a debit. Publish the complete
+            # committed journal so consumers see the complete receipt chain.
+            from ...control_plane.turn_driver.execution_readback import empty_turn_effects, execution_payload
+            from ...control_plane.turn_driver.loop_controller import ValidatedTurnReceipt
+            result = execution_payload(saved["plan"], saved, execute=True, replayed=True, effects=empty_turn_effects())
+            ValidatedTurnReceipt.from_execution(result)
         store.append_message(sid, role="agent", origin="native_loopx", turn_id=tid,
                              message_id="settled." + tid, text=saved["host_result"]["summary"])
         store.append_event(sid, tid, kind="native_loopx.result", payload=result)

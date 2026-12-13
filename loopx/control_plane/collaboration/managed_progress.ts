@@ -11,6 +11,17 @@ function observedTime(value: unknown): Date | null {
   return typeof value === "string" ? parseIsoTimestamp(value) : null;
 }
 
+function preparedSpend(observation: JsonObject | null): boolean {
+  const decision = jsonObject(observation?.recovery_decision);
+  const recorded = jsonObject(observation?.recorded_effects);
+  return observation?.journal_status === "in_progress" && observation.journal_consistent === true
+    && decision?.action === "continue" && decision.can_continue === true && decision.reinvoke_host === false
+    && decision.resume_from === "quota_spend" && decision.reason === "resolve_prepared_effect"
+    && isDeepStrictEqual(observation.completed_phases, ["host_execute", "typed_result", "validation", "durable_writeback"])
+    && recorded?.host_invoked === true && recorded.state_written === true
+    && recorded.quota_spent === null && recorded.scheduler_acknowledged === false;
+}
+
 export function recoverableProgress(
   session: JsonObject, request: JsonObject, actor: JsonObject, facts: JsonObject,
 ): {lease_key?: string} | null {
@@ -28,7 +39,6 @@ export function recoverableProgress(
       || !prior.client_turn_id.startsWith("managed.")
       || request.turn_instance_id !== "managed-session." + prior.client_turn_id.slice("managed.".length)
       || failure?.ok !== false || failure.schema_version !== "loopx_turn_execution_v0" || failure.mode !== "run_once"
-      || failure.error_code !== "refresh_task_lease_unavailable"
       || typeof key !== "string" || !ENVELOPED_SHA256_PATTERN.test(key)
       || journal?.schema_version !== "loopx_turn_journal_v0" || journal.turn_key !== key
       || journal.goal_id !== actor.goal_id || journal.host_attempt_count !== 1
@@ -44,12 +54,26 @@ export function recoverableProgress(
       || request.todo_id !== null && request.todo_id !== identity.todo_id
       || selected?.todo_id !== identity.todo_id || selected.agent_id !== actor.agent_id) return null;
 
+  const leaseFailure = failure.error_code === "refresh_task_lease_unavailable";
+  const original = jsonObject(failure.journal_observation);
+  if (!leaseFailure && !(original?.scope === "original_turn" && original.status === "observed"
+      && preparedSpend(original))) return null;
+
   // A crash between settlement and Chat publication needs no new execution lease.
   if (journal.status === "committed") {
     return recovery.action === "return_existing" && inspection.replay_legal === true
       && recorded.state_written === true && recorded.quota_spent === true ? {} : null;
   }
-  if (journal.status !== "in_progress" || recovery.action !== "continue" || recovery.can_continue !== true
+  if (preparedSpend(inspection)) {
+    // A lost reply can also interrupt the spend after lease recovery.
+    const attempt = jsonObject(facts.attempt), run = jsonObject(facts.spend_run);
+    return facts.writeback_confirmed === true
+      && typeof identity.effect_id === "string" && attempt?.status === "prepared"
+      && attempt.effect_ref === identity.effect_id + "#quota_spend"
+      && run?.classification === "quota_slot_spent" && run.effect_ref === attempt.effect_ref
+      && run.goal_id === actor.goal_id && run.agent_id === actor.agent_id ? {} : null;
+  }
+  if (!leaseFailure || journal.status !== "in_progress" || recovery.action !== "continue" || recovery.can_continue !== true
       || recovery.resume_from !== "durable_writeback" || recovery.reason !== "resolve_prepared_effect"
       || !isDeepStrictEqual(inspection.completed_phases, ["host_execute", "typed_result", "validation"])
       || recorded.quota_spent !== false || recorded.scheduler_acknowledged !== false

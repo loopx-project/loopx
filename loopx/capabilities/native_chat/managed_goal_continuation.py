@@ -632,7 +632,7 @@ def _next_advancement(
     for i, (first, turn) in enumerate(attempts):
         following = attempts[i + 1][0] if i + 1 < len(attempts) else cache.get(operation)
         result = _completed_native_execution(turn)
-        if result and result.get("error_code") == "refresh_task_lease_unavailable":
+        if result and result.get("ok") is False:
             from .managed_progress import recovered_progress
             result = recovered_progress(store, turn)
         if result is None:
