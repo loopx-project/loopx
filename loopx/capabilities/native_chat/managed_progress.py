@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from contextlib import nullcontext
+from itertools import islice
 from pathlib import Path
 from typing import Any
 
@@ -72,7 +73,10 @@ def _fields(source: Mapping[str, Any], *names: str) -> dict[str, Any]:
     return {name: source[name] for name in names if name in source}
 
 
-def _settlement_facts(service: Any, turn: dict[str, Any], failure: dict[str, Any], root: Path) -> dict[str, Any]:
+def _settlement_facts(
+    service: Any, turn: dict[str, Any], failure: dict[str, Any], root: Path,
+    *, later: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
     request = turn["loopx_request"]
     actor = request["actor"]
     goal, agent, key = actor["goal_id"], actor["agent_id"], failure["resume_turn_key"]
@@ -98,11 +102,14 @@ def _settlement_facts(service: Any, turn: dict[str, Any], failure: dict[str, Any
     basis["journal"]["task_validation"] = _fields(journal.get("task_validation") or {}, "ok", "status", "validator_kind")
     if failure.get("error_code") != "refresh_task_lease_unavailable":
         basis["failure"]["journal_observation"] = failure.get("journal_observation")
+    if later is not None:
+        basis["prior"]["_automatic_continuation"] = turn.get("_automatic_continuation")
+        basis["later"] = [_intervening(service.store, row, actor) for row in later]
     if journal["status"] == "committed":
         return basis
     decision = inspection.get("recovery_decision")
     spend = isinstance(decision, Mapping) and decision.get("resume_from") == "quota_spend"
-    if spend or failure.get("error_code") == LOCK_ACQUIRE_TIMEOUT_ERROR_CODE:
+    if spend or later is not None or failure.get("error_code") == LOCK_ACQUIRE_TIMEOUT_ERROR_CODE:
         # Observe only the original bound Quota execution. The Turn rechecks
         # its effects under the journal lock before any provider can run.
         from ...cli_commands.turn_settlement_probes import read_original_settlement
@@ -179,14 +186,74 @@ def _resume(service: Any, turn: dict[str, Any], facts: dict[str, Any], registry:
     return result
 
 
+def _intervening(store: Any, turn: dict[str, Any], actor: dict[str, Any]) -> dict[str, Any]:
+    """Project only ownership, binding and receipt identity, never messages or candidate text."""
+    from .managed_retry import completed_native_execution
+    from .steward_followup_reconcile import has_steward_delivery_output
+
+    request = turn["loopx_request"]
+    execution = recovered_progress(store, turn) or completed_native_execution(turn) or {}
+    receipt = execution.get("receipt")
+    selection = execution.get("agent_selection")
+    choices = request.get("advancement_choices")
+    return {
+        **_fields(turn, "client_turn_id", "status", "session_id", "origin", "loopx_execution",
+                  "_automatic_continuation", "created_at", "completed_at"),
+        "same_actor": request.get("actor") == actor,
+        "delivery": has_steward_delivery_output(turn),
+        "request": _fields(request, "operation", "work_kind", "host", "turn_instance_id", "todo_id"),
+        "other_work": "creation_request" in request or "registered_watch" in request,
+        "choice": "advancement_choices" in request,
+        "selection": selection.get("todo_id") if isinstance(selection, Mapping) else None,
+        "selected_from_choices": isinstance(choices, Mapping) and isinstance(selection, Mapping)
+        and isinstance(selection.get("todo_id"), str) and selection["todo_id"] in choices,
+        "execution": _fields(execution, "schema_version", "ok", "mode", "status", "result_kind", "resume_turn_key"),
+        "receipt": _fields(receipt, "schema_version", "ok", "status", "result_kind", "lineage", "turn_key",
+                           "settlement_effect_id") if isinstance(receipt, Mapping) else None,
+    }
+
+
+def settle_displaced_progress(
+    service: Any, actor: dict[str, Any], revisions: Mapping[str, str], history: list[dict[str, Any]],
+) -> bool:
+    """Only consider interrupted automatic steps on this runnable revision, newest first."""
+    from ...control_plane.turn_driver.loop_controller import DEFAULT_BOUNDED_PROGRESS_MAX_TURNS
+    from .managed_retry import ADVANCEMENT_PROGRESS_STEP_PREFIX
+    from .steward_monitor_turns import ADVANCEMENT_ATTEMPT_SUFFIXES
+    from .steward_followup_reconcile import has_steward_delivery_output
+
+    pending = dict(revisions)
+    for i, turn in enumerate(history):
+        if turn.get("_automatic_continuation") is not True or has_steward_delivery_output(turn):
+            break
+        request = turn["loopx_request"]
+        todo = request.get("todo_id")
+        # No earlier step may advance past a newer direct request on that
+        # Todo. A selection needs its own receipt check in managed admission.
+        base = pending.pop(todo, None) if isinstance(todo, str) else None
+        if not i or not base or not _failure(turn):
+            continue
+        base = "managed." + base
+        if any(turn.get("client_turn_id") == base + (f"{ADVANCEMENT_PROGRESS_STEP_PREFIX}{step}" if step else "") + suffix
+               for step in range(DEFAULT_BOUNDED_PROGRESS_MAX_TURNS) for suffix in ADVANCEMENT_ATTEMPT_SUFFIXES):
+            if _settle(service, actor, turn, history[:i]):
+                return True
+    return False
+
+
 def settle_idle_progress(service: Any, actor: dict[str, Any]) -> bool:
     """Resolve interrupted progress before another automatic operation can replace its evidence."""
-    store, controller = service.store, service.controller
-    sid = actor["session_id"]
-    previous = store.previous_reply_turn(sid)
+    previous = service.store.previous_reply_turn(actor["session_id"])
     if not previous or not _failure(previous):
         return False
+    return _settle(service, actor, previous, [])
+
+
+def _settle(service: Any, actor: dict[str, Any], previous: dict[str, Any], later: list[dict[str, Any]]) -> bool:
     from .codex_context import cold_writer_busy
+
+    store, controller = service.store, service.controller
+    sid = actor["session_id"]
     if cold_writer_busy(controller, store.load_session(sid) or {}):
         return False
     tid = previous["turn_id"]
@@ -197,15 +264,29 @@ def settle_idle_progress(service: Any, actor: dict[str, Any]) -> bool:
         if (session.get("continue_goal") is not True or session.get("active_turn_id")
                 or session.get("status") == "closed" or store.queued_turns(sid)):
             return False
-        turn = store.previous_reply_turn(sid)
-        if not turn or turn["turn_id"] != tid:
-            return False
+        if later:
+            # Recheck the contiguous window under the same locks as settlement.
+            window = list(islice(store.previous_reply_turns(sid), len(later) + 1))
+            if window != [*later, previous]:
+                return False
+            turn = window[-1]
+        else:
+            turn = store.previous_reply_turn(sid)
+            if not turn or turn["turn_id"] != tid:
+                return False
         failure = _failure(turn)
         if not failure or turn["loopx_request"].get("actor") != actor or recovered_progress(store, turn):
             return False
         registry, root = native_goal_source(controller, actor["goal_id"])
-        facts = _settlement_facts(service, turn, failure, root)
-        admission = service.admit(turn["loopx_request"], progress_settlement=facts)
+        try:
+            facts = _settlement_facts(service, turn, failure, root, later=later or None)
+            admission = service.admit(turn["loopx_request"], progress_settlement=facts)
+        except (OSError, ValueError):
+            # Missing historical evidence cannot authorize a write or pin a
+            # different candidate. Never suppress an error after entering Turn.
+            if later:
+                return False
+            raise
         if admission.get("resume_progress") is not True:
             return False
         result = _resume(service, turn, {**facts, **admission}, registry, root)
@@ -220,7 +301,9 @@ def settle_idle_progress(service: Any, actor: dict[str, Any]) -> bool:
             from ...control_plane.turn_driver.loop_controller import ValidatedTurnReceipt
             result = execution_payload(saved["plan"], saved, execute=True, replayed=True, effects=empty_turn_effects())
             ValidatedTurnReceipt.from_execution(result)
-        store.append_message(sid, role="agent", origin="native_loopx", turn_id=tid,
-                             message_id="settled." + tid, text=saved["host_result"]["summary"])
+        # An old reply at the tail would mask every newer request in the Chat index.
+        if not later:
+            store.append_message(sid, role="agent", origin="native_loopx", turn_id=tid,
+                                 message_id="settled." + tid, text=saved["host_result"]["summary"])
         store.append_event(sid, tid, kind="native_loopx.result", payload=result)
         return True

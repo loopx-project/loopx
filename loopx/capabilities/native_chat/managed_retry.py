@@ -516,17 +516,32 @@ def choice_operation(revisions: Mapping[str, str]) -> str:
     return "advancement.choice." + hashlib.sha256("|".join(sorted(revisions.values())).encode()).hexdigest()[:40]
 
 
+def recent_automatic_turns(
+    store: Any, session: Mapping[str, Any], actor: Mapping[str, Any], revisions: Mapping[str, str],
+) -> list[dict[str, Any]]:
+    """Observe one bounded reply window for both retained choices and interrupted direct work."""
+    if not revisions or not session.get("last_activity_at") or not session.get("continue_goal"):
+        return []
+    history = []
+    for turn in islice(store.previous_reply_turns(actor["session_id"]), 64):
+        if (not automatic_advancement(turn) or not isinstance(turn.get("loopx_request"), Mapping)
+                or not completed_native_execution(turn)):
+            break
+        history.append(turn)
+    return history
+
+
 def held_choice_ids(
     store: Any, session: Mapping[str, Any], actor: Mapping[str, Any], guard: Mapping[str, Any],
-    revisions: Mapping[str, str], *, controller: Any = None,
+    revisions: Mapping[str, str], *, controller: Any = None, history: list[dict[str, Any]] | None = None,
 ) -> set[str]:
     """A different sibling set must not reopen the same stopped Todo revision."""
-    if not revisions or not session.get("last_activity_at") or not session.get("continue_goal"):
-        return set()
+    if history is None:
+        history = recent_automatic_turns(store, session, actor, revisions)
     pending = dict(revisions)
     stopped: list[ScheduledTurnCheck] = []
-    for turn in islice(store.previous_reply_turns(actor["session_id"]), 64):
-        if not pending or not automatic_advancement(turn):
+    for turn in history:
+        if not pending:
             break
         request, execution = turn.get("loopx_request"), completed_native_execution(turn)
         if not isinstance(request, Mapping) or not execution:

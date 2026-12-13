@@ -25,7 +25,7 @@ from .managed_retry import (
     ADVANCEMENT_PROGRESS_STEP_PREFIX, Recover, automatic_advancement, choice_operation,
     completed_native_execution as _completed_native_execution,
     direct_progress_in_gap, held_choice_ids, next_replan_attempt, progress_after_failed_start,
-    progress_after_failed_choice, recovery_probe, retained_choice_owner,
+    progress_after_failed_choice, recent_automatic_turns, recovery_probe, retained_choice_owner,
     retry_candidate, scheduled_followup, stopped_turn_observation, owned_choice_execution,
 )
 from .steward_followup_reconcile import has_no_turn_delivery_effects, has_steward_delivery_output
@@ -954,12 +954,16 @@ def advance_idle_session(service: ManagedSessionTurn, actor: dict[str, Any]) -> 
     observed = activity if isinstance(activity, str) else None
     choices: dict[str, str] | None = None
     bound: str | None = None
-    # A previous choice stays stopped for this revision even when the
-    # remaining portfolio no longer requires an explicit selection.
-    held = held_choice_ids(
-        service.store, session_row, actor, guard,
-        {str(row["todo_id"]): advancement_turn_id(row) for row in rows}, controller=service.controller,
-    )
+    from .managed_progress import settle_displaced_progress
+    revisions = {str(row["todo_id"]): advancement_turn_id(row) for row in rows}
+    history = recent_automatic_turns(service.store, session_row, actor, revisions)
+    if settle_displaced_progress(service, actor, revisions, history):
+        record_check(service.controller, session, "checking")
+        return None
+    # A previous choice stays stopped even when the remaining portfolio
+    # no longer requires an explicit selection.
+    held = held_choice_ids(service.store, session_row, actor, guard, revisions,
+                           controller=service.controller, history=history)
     if held:
         retained_wait(False)
         rows = [row for row in rows if row["todo_id"] not in held]
