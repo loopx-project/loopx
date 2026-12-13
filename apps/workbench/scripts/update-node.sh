@@ -224,8 +224,17 @@ healthy() {
   return 1
 }
 put_back() {
+  # The new script can reject an unreadable idle check before touching the old process.
+  # Check its live directory before restoring the pin. A healthy old process can stay up.
+  retained=0
+  if [ "${1:-}" = switch_failed ] && running_from "$workdir"; then retained=1; fi
   [ -n "$workdir" ] && pin_write "$workdir" && systemctl --user daemon-reload \
-    && "$workdir/scripts/restart.sh" --no-build && healthy "$workdir" \
+    || fail "rollback failed; check the $service service before retrying"
+  if [ "$retained" = 1 ]; then
+    serving "$workdir" || fail "rollback failed; check the $service service before retrying"
+    return
+  fi
+  "$workdir/scripts/restart.sh" --no-build && healthy "$workdir" \
     || fail "rollback failed; check the $service service before retrying"
 }
 
@@ -239,7 +248,7 @@ if [ -f "$pin" ]; then
 fi
 pin_write "$snap" || fail "cannot pin the new release"
 if ! systemctl --user daemon-reload || ! "$snap/scripts/restart.sh" --no-build; then
-  put_back
+  put_back switch_failed
   fail "the switch failed; back on ${workdir##*/}"
 fi
 if ! healthy "$snap"; then

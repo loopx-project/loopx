@@ -6,8 +6,8 @@
 #   scripts/restart.sh --force     build and restart now; running turns end with an error
 #   scripts/restart.sh --no-build  skip `npm run build`
 #
-# A hub that fails to answer counts as busy, never as idle, and idleness is confirmed by two
-# consecutive empty polls; a hub with nothing listening at all is restarted right away.
+# Confirm idle twice. Stop after three unreadable polls, but wait for known running work
+# for as long as needed. A hub with nothing listening at all is restarted right away.
 #
 # Run from inside the hub (by an agent in one of its threads), it cannot wait in the foreground:
 # its own turn would never finish. It schedules the restart in the background instead, for when
@@ -83,15 +83,20 @@ env_get() {
 HOST="$(env_get HOST)"; HOST="${HOST:-127.0.0.1}"
 PORT="$(env_get PORT)"; PORT="${PORT:-8787}"
 TOKEN="$(env_get TOKEN)"
-case "$HOST" in 0.0.0.0 | ::) HOST=127.0.0.1 ;; esac
+case "$HOST" in
+  0.0.0.0) HOST=127.0.0.1 ;;
+  ::) HOST='[::1]' ;;
+  \[*\]) ;; # already a URL host
+  *:*) HOST="[$HOST]" ;;
+esac
 BASE="http://$HOST:$PORT"
 
 # Fetches a thread list. Status 0: answered, body on stdout. Status 1: no answer (busy or
-# broken; callers must keep waiting, not restart). Status 2: nothing is listening at $BASE at
+# broken; an unreadable poll cannot authorize a restart). Status 2: nothing listens at $BASE at
 # all, so no turn can be running and restarting is safe. Status 3: access denied.
 fetch_threads() {
   local body rc=0
-  body="$(curl -sf -m 5 -w '%{http_code}' -H "Authorization: Bearer $TOKEN" "$BASE/api/threads$1")" || rc=$?
+  body="$(curl --noproxy '*' -sf -m 5 -w '%{http_code}' -H "Authorization: Bearer $TOKEN" "$BASE/api/threads$1")" || rc=$?
   [ "$rc" -ne 7 ] || return 2 # curl 7: connection refused
   if [ "$rc" -eq 22 ] && { [ "$body" = 401 ] || [ "$body" = 403 ]; }; then return 3; fi
   [ "$rc" -eq 0 ] && [[ "$body" == *200 ]] || return 1
@@ -111,16 +116,23 @@ running_threads() {
     process.stdin.setEncoding("utf8");
     process.stdin.on("data", (chunk) => (buf += chunk));
     process.stdin.on("end", () => {
-      for (const doc of buf.split("\0")) {
-        if (!doc.trim()) continue;
-        for (const t of JSON.parse(doc)) if (t.status === "running" || t.loopx?.handoffInProgress === true) console.log(`${t.title || t.id} (${t.agent})`);
+      const docs = buf.split("\0");
+      if (docs.length !== 3 || docs.pop() !== "") process.exit(1);
+      for (const doc of docs) {
+        let threads;
+        try { threads = JSON.parse(doc); } catch { process.exit(1); }
+        if (!Array.isArray(threads)) process.exit(1);
+        for (const t of threads) {
+          if (!["idle", "running", "error"].includes(t?.status)) process.exit(1);
+          if (t.status === "running" || t.loopx?.handoffInProgress === true) console.log(`${t.title || t.id} (${t.agent})`);
+        }
       }
     });
   '
 }
 
 wait_until_idle() {
-  local list rc last="" clean=0
+  local list rc last="" clean=0 unreadable=0
   while :; do
     rc=0
     list="$(running_threads)" || rc=$?
@@ -131,13 +143,16 @@ wait_until_idle() {
       say "Nothing answers at $BASE; restarting brings the hub back."
       return 0
     fi
+    [ "$rc" -ne 0 ] || unreadable=0
     if [ "$rc" -ne 0 ]; then
-      # A busy hub can miss the timeout; that is "unknown", never "idle".
+      # A busy hub can miss a poll. Repeated failures need a service check.
+      clean=0
+      unreadable=$((unreadable + 1))
+      [ "$unreadable" -lt 3 ] || die "Hub idle check failed three times. Check the service and its .env settings before retrying."
       if [ "$last" != "?no-answer" ]; then
         say "Hub did not answer; retrying."
         last="?no-answer"
       fi
-      clean=0
     elif [ -n "$list" ]; then
       clean=0
       if [ "$list" != "$last" ]; then
@@ -157,7 +172,7 @@ wait_until_idle() {
 
 check_health() {
   for _ in $(seq 1 30); do
-    if body="$(curl -sf -m 2 "$BASE/api/health")"; then
+    if body="$(curl --noproxy '*' -sf -m 2 "$BASE/api/health")"; then
       say "Up: $body"
       return 0
     fi

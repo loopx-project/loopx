@@ -472,3 +472,17 @@ test('legitimate busy replies reset the idle check error limit and keep waiting'
   assert.match(result.stdout, /^done:/m, result.stdout);
   assert.equal(readFileSync(join(state, 'checks'), 'utf8'), '');
 });
+
+test('a rejected restart restores the pin without restarting the verified live checkout', t => {
+  const { home, state, upstream, clone, advanceUpstream, runUpdater } = makeFixture(t);
+  const original = join(clone, 'apps/workbench');
+  writeFileSync(join(state, 'running-cwd'), original + '\n');
+  writeFileSync(join(upstream, 'apps/workbench/scripts/restart.sh'), '#!/usr/bin/env sh\nexit 1\n');
+  advanceUpstream('cannot-read-candidate-activity');
+  const result = runUpdater(clone);
+  assert.match(result.stdout, /^fail the switch failed; back on workbench$/m);
+  assert.equal(existsSync(join(state, 'restart.log')), false);
+  assert.equal(readFileSync(join(state, 'health.log'), 'utf8').trim(), 'check');
+  const pin = join(home, '.config/systemd/user/loopx-workbench.service.d/90-loopx-workbench-release.conf');
+  assert.ok(readFileSync(pin, 'utf8').split('\n').includes('WorkingDirectory=' + original));
+});

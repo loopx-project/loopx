@@ -166,3 +166,28 @@ test('permanent rejection while checking idleness stops with recovery guidance a
   assert.doesNotMatch(result.stdout + result.stderr, /synthetic-invalid/);
   assert.equal(f.read('systemctl.log'), '');
 });
+
+test('a literal IPv6 loopback is a valid URL for idle and health checks', async (t) => {
+  const f = await fixture(t, { threadsScript: seq(RUNNING, IDLE) });
+  writeFileSync(join(f.state, 'env'), f.read('env').replace('127.0.0.1', '::1'));
+  const result = f.run(['--no-build']);
+  assert.equal(result.status, 0, (result.stdout + result.stderr).slice(-400));
+  assert.match(result.stdout, /Waiting for 1 running thread/);
+  assert.match(f.read('systemctl.log'), /restart .*loopx-workbench/);
+});
+
+test('three unreadable thread lists stop restart without treating unknown work as idle', async (t) => {
+  const f = await fixture(t, { threadsScript: seq(IDLE, IDLE, '', '{}', '[{}]') });
+  const result = f.run(['--no-build']);
+  assert.equal(result.status, 1, result.stdout + result.stderr);
+  assert.match(result.stderr, /idle check failed three times/i);
+  assert.equal(f.read('systemctl.log'), '');
+});
+
+test('valid busy work breaks a run of unreadable replies and still needs consecutive idle checks', async (t) => {
+  const f = await fixture(t, { threadsScript: seq('{}', '{}', RUNNING, '{}', '[]') });
+  const result = f.run(['--no-build']);
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  assert.match(result.stdout, /Waiting for 1 running thread/);
+  assert.match(f.read('systemctl.log'), /restart .*loopx-workbench/);
+});
