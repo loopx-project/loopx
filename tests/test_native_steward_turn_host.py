@@ -197,24 +197,53 @@ def test_managed_task_without_declared_checks_can_investigate_in_original_sessio
         assert service.inspect(other["session_id"], operation_id="observe")["turn"] is None
 
 
-def test_managed_turn_reopens_on_owner_change_without_replaying(steward, tmp_path, monkeypatch):
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_managed_turn_reopens_on_owner_change_without_replaying(steward, tmp_path, monkeypatch, provider):
+    from loopx.chat_agent import CodexChatAgentError
+
     service, session, actor, todo, _, capture = managed_fixture(
-        steward, tmp_path, monkeypatch, provider="sqlite", validator=False,
+        steward, tmp_path, monkeypatch, provider=provider, validator=False,
         candidate={"result_kind": "wait", "classification": "observation",
                    "summary": "Recorded one observation.", "next_action": "Continue observing."})
-    offset = capture.stat().st_size
-    epochs = iter([("old", "first"), ("new", "second")])
-    monkeypatch.setattr("loopx.capabilities.native_chat.codex_auth.conversation_account_epoch",
-                        lambda *_args, **_kwargs: next(epochs))
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "packages/loopx-codex-provider-routing/src"))
+    from loopx_codex_provider_routing import native
+
+    owner = native.NativeAccounts(tmp_path / "owner")
+    owner.root.mkdir(parents=True, mode=0o700)
+    state = owner._load()
+    state["policy"].update(enabled=True, slots=["first", "second"])
+    state.update(adapter={"profile": {"home": str(session["codex_home"])}}, action="ready")
+    native.atomic(owner.path, state)
+    monkeypatch.setattr(native, "NativeAccounts", lambda root: owner)
+
+    def status(_adapter, operation):
+        assert operation == "status"
+        if slot is None:
+            raise TimeoutError()
+        return dict(current_login_matches=True, recovery_required=False, selection_revision=slot, active_slot=slot)
+
+    owner.transport = status
     sid = session["session_id"]
-    for operation in ("before-switch", "after-switch"):
-        submitted, created = service.submit(sid, agent_id=actor["agent_id"], operation_id=operation, todo_id=todo)
-        assert created
-        assert finish(steward[1], submitted)["response"]["native_loopx"]["effects"]["host_invoked"]
-    calls = [json.loads(line) for line in capture.read_bytes()[offset:].splitlines()]
-    assert [row["method"] for row in calls if row["method"] in ("thread/resume", "turn/start")] == [
-        "thread/resume", "turn/start", "thread/resume", "turn/start"]
-    assert steward[0].load_session(sid)["upstream_thread_id"] == session["upstream_thread_id"]
+    for operation, slot, expected in (
+        ("first", "first", ["thread/resume", "turn/start"]),
+        ("warm", "first", ["turn/start"]),
+        ("unverified", None, []),
+        ("recovered", "second", ["thread/resume", "turn/start"]),
+    ):
+        offset = capture.stat().st_size
+        args = dict(agent_id=actor["agent_id"], operation_id=operation, todo_id=todo)
+        if slot is None:
+            with pytest.raises(CodexChatAgentError) as failure:
+                service.submit(sid, **args)
+            assert failure.value.error_code == "model_auth_unavailable"
+            assert not steward[0].load_session(sid)["active_turn_id"]
+        else:
+            submitted, created = service.submit(sid, **args)
+            assert created
+            assert finish(steward[1], submitted)["response"]["native_loopx"]["effects"]["host_invoked"]
+        calls = [json.loads(line) for line in capture.read_bytes()[offset:].splitlines()]
+        assert [row["method"] for row in calls if row["method"] in ("thread/resume", "turn/start")] == expected
+        assert steward[0].load_session(sid)["upstream_thread_id"] == session["upstream_thread_id"]
 
 
 def test_managed_model_input_reaches_resumed_native_turn(steward, tmp_path, monkeypatch):

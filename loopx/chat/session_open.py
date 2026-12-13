@@ -1041,7 +1041,7 @@ class ChatSessionLifecycleMixin:
         ):
             from ..capabilities.native_chat.codex_auth import conversation_account_epoch
             native_account_epoch = conversation_account_epoch(
-                self.coordination_runtime_root, selected_codex_home,
+                self.coordination_runtime_root, selected_codex_home, managed=bool(session.get("managed_agent_id")),
                 **({"consumer": "steward", "model": (agent_config or {}).get("model")
                     or (executor_model or {}).get("model") or last_model}
                    if manager_runtime is not None else {}),
