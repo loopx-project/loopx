@@ -718,23 +718,29 @@ def test_upgrade_syncs_workbench_using_pinned_sha_and_respects_bundled_and_local
     def fake_run(cmd, **kwargs):
         if cmd[0] == "git":
             return subprocess.CompletedProcess(cmd, 0, revision, "")
+        raise AssertionError(f"unexpected subprocess.run command: {cmd}")
+
+    def fake_installer(cmd, *, env, timeout_seconds, progress):
         seen["cmd"] = cmd
-        seen["env_ref"] = kwargs["env"]["LOOPX_WORKBENCH_REF"]
-        assert kwargs["env"]["LOOPX_WORKBENCH_RELEASE_BUILD"] == "1"
+        seen["env_ref"] = env["LOOPX_WORKBENCH_REF"]
+        seen["installer_timeout"] = timeout_seconds
+        assert env["LOOPX_WORKBENCH_RELEASE_BUILD"] == "1"
         workbench = tmp_path / "wb-home/apps/workbench"
         _make_built_workbench(workbench)
         (tmp_path / "wb-home/.git").mkdir()
         (workbench / "node_modules/.loopx-web-inputs.json").write_text("[]")
-        return upgrade_mod.subprocess.CompletedProcess(cmd, 0, "", "")
+        return 0
 
     monkeypatch.setattr(upgrade_mod, "read_update_bytes", fake_read_update_bytes)
     monkeypatch.setattr(upgrade_mod.subprocess, "run", fake_run)
+    monkeypatch.setattr(upgrade_mod, "_run_workbench_installer", fake_installer)
     monkeypatch.setattr(upgrade_mod.shutil, "which", lambda name: f"/usr/bin/{name}")
     res_updated = upgrade_mod._sync_workbench_for_upgrade(payload, timeout_seconds=30)
     assert res_updated["ok"] is True and res_updated["status"] == "updated"
     assert seen["url"] == f"https://raw.githubusercontent.com/loopx-project/loopx/{revision}/apps/workbench/install.sh"
     assert seen["env_ref"] == revision
     assert seen["timeout"] == 30
+    assert seen["installer_timeout"] == 30
     assert "--no-service" in seen["cmd"]
 
     # 3. Explicit LOOPX_WORKBENCH_DIR is never overwritten.
@@ -830,3 +836,113 @@ echo daemon > packages/daemon/dist/index.js
     assert blocked["workbench_upgrade"]["status"] == "preserved_local_edits"
     assert blocked["upgrade_complete"] is False
     assert len(attempts) == 5 and shared.read_text() == "local edits"
+
+
+def test_workbench_installer_streams_sanitized_stages_and_enforces_timeout(tmp_path: Path):
+    from loopx.cli_commands import support_control_upgrade as upgrade_mod
+
+    script = tmp_path / "install.sh"
+    secret_path = str(tmp_path / "private-home" / ".env")
+    script.write_text(
+        "\n".join([
+            "#!/usr/bin/env bash",
+            "echo '==> Checking what LoopX Workbench needs'",
+            f"echo '==> Getting abcdef0 from https://github.com/loopx-project/loopx.git into {tmp_path}/private-home'",
+            "echo '==> Installing dependencies and building'",
+            "echo 'added 120 packages in 3s'",
+            "echo '> @loopx/workbench-web build'",
+            "echo '> @loopx/workbench-daemon build'",
+            f"echo '==> Settings in {secret_path}'",
+        ]) + "\n",
+        encoding="utf-8",
+    )
+    stages: list[str] = []
+    code = upgrade_mod._run_workbench_installer(
+        ["bash", str(script)],
+        env=dict(os.environ),
+        timeout_seconds=15,
+        progress=stages.append,
+    )
+    assert code == 0
+    assert stages == [
+        "Checking LoopX Workbench prerequisites",
+        "Fetching LoopX Workbench source",
+        "Installing LoopX Workbench dependencies",
+        "Building LoopX Workbench",
+        "Finalizing LoopX Workbench configuration",
+    ]
+    assert all("private-home" not in stage and ".env" not in stage for stage in stages)
+
+    slow_script = tmp_path / "slow.sh"
+    slow_script.write_text("#!/usr/bin/env bash\nsleep 10\n", encoding="utf-8")
+    with pytest.raises(subprocess.TimeoutExpired):
+        upgrade_mod._run_workbench_installer(
+            ["bash", str(slow_script)],
+            env=dict(os.environ),
+            timeout_seconds=1,
+            progress=lambda _stage: None,
+        )
+
+
+def test_desktop_upgrade_reports_sanitized_phase_transitions(tmp_path: Path, monkeypatch):
+    from loopx.cli_commands import support_control_upgrade as upgrade_mod
+
+    app = tmp_path / "LoopX.app"
+    (app / "Contents/MacOS").mkdir(parents=True)
+    receipt_dir = tmp_path / "receipts"
+    receipt_dir.mkdir()
+    monkeypatch.setattr(upgrade_mod, "_receipt_directory", lambda: receipt_dir)
+
+    observed_req: dict[str, str] = {}
+
+    def fake_restart(_app, request_id, channel, _timeout, *, target=None):
+        observed_req["id"] = request_id
+        observed_req["channel"] = channel
+
+    receipt_sequence = [
+        {"phase": "downloading", "update_checked": False, "pid": os.getpid()},
+        {"phase": "installing", "update_checked": False, "pid": os.getpid()},
+        {
+            "phase": "ready",
+            "app_version": "2.4.3",
+            "bundled_source_revision": "b" * 40,
+            "update_checked": True,
+            "pid": os.getpid(),
+            "runtime_identity": {"package_version": "2.4.3"},
+        },
+    ]
+
+    def fake_sleep(_seconds):
+        if receipt_sequence:
+            entry = receipt_sequence.pop(0)
+            (receipt_dir / f"{observed_req['id']}.json").write_text(
+                json.dumps({**entry, "request_id": observed_req["id"], "channel": observed_req["channel"]}),
+                encoding="utf-8",
+            )
+
+    monkeypatch.setattr(upgrade_mod, "_restart_app", fake_restart)
+    monkeypatch.setattr(upgrade_mod.time, "sleep", fake_sleep)
+    monkeypatch.setattr(
+        upgrade_mod,
+        "desktop_installation_status",
+        lambda *_a, **_kw: {"apps": [{"app_version": "2.4.3", "bundled_source_revision": "b" * 40}]},
+    )
+
+    stages: list[str] = []
+    result = upgrade_mod._upgrade_desktop(
+        {
+            "application": str(app),
+            "channel": "main",
+            "app_version": "2.2.0",
+            "preparation_supported": False,
+        },
+        timeout_seconds=10,
+        progress=stages.append,
+    )
+    assert result["ok"] is True and result["status"] == "ready"
+    assert stages == [
+        "Restarting LoopX Desktop App",
+        "Verifying LoopX Desktop App services",
+        "Downloading LoopX Desktop App update",
+        "Installing LoopX Desktop App update",
+    ]

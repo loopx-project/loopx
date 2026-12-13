@@ -13,9 +13,11 @@ from pathlib import Path
 import plistlib
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from typing import Any
 import uuid
@@ -208,15 +210,39 @@ def _restart_app(
     )
 
 
-def _upgrade_desktop(plan: dict[str, Any], timeout_seconds: int) -> dict[str, Any]:
+_DESKTOP_RECEIPT_PROGRESS_STAGES: dict[str, str] = {
+    "checking": "Checking LoopX Desktop App update",
+    "checking_update": "Checking LoopX Desktop App update",
+    "downloading": "Downloading LoopX Desktop App update",
+    "installing": "Installing LoopX Desktop App update",
+    "applying": "Installing LoopX Desktop App update",
+    "starting_services": "Verifying LoopX Desktop App services",
+    "verifying_services": "Verifying LoopX Desktop App services",
+}
+
+
+def _upgrade_desktop(
+    plan: dict[str, Any],
+    timeout_seconds: int,
+    progress: Callable[[str], None] = lambda _stage: None,
+) -> dict[str, Any]:
     app = Path(plan["application"])
     request_id = uuid.uuid4().hex
     receipt = _receipt_directory() / f"{request_id}.json"
     started = time.monotonic()
     last = None
+    last_stage: str | None = None
+
+    def emit_stage(stage: str) -> None:
+        nonlocal last_stage
+        if stage != last_stage:
+            last_stage = stage
+            progress(stage)
+
     try:
         target = None
         if plan.get("preparation_supported"):
+            emit_stage("Preparing LoopX Desktop App update")
             info = plistlib.loads((app / "Contents/Info.plist").read_bytes())
             executable = info.get("CFBundleExecutable", "")
             if (not isinstance(executable, str) or not executable or executable in {".", ".."}
@@ -240,10 +266,12 @@ def _upgrade_desktop(plan: dict[str, Any], timeout_seconds: int) -> dict[str, An
         remaining = timeout_seconds - (time.monotonic() - started)
         if remaining <= 0:
             raise subprocess.TimeoutExpired("native upgrade preparation", timeout_seconds)
+        emit_stage("Restarting LoopX Desktop App")
         if target is None:
             _restart_app(app, request_id, plan["channel"], remaining)
         else:
             _restart_app(app, request_id, plan["channel"], remaining, target=target)
+        emit_stage("Verifying LoopX Desktop App services")
         while time.monotonic() - started < timeout_seconds:
             try:
                 if receipt.stat().st_size <= 16 * 1024:
@@ -257,7 +285,10 @@ def _upgrade_desktop(plan: dict[str, Any], timeout_seconds: int) -> dict[str, An
             except (OSError, ValueError):
                 pass
             if last:
-                if last.get("phase") in {
+                phase = last.get("phase")
+                if isinstance(phase, str) and phase in _DESKTOP_RECEIPT_PROGRESS_STAGES:
+                    emit_stage(_DESKTOP_RECEIPT_PROGRESS_STAGES[phase])
+                if phase in {
                     "error",
                     "service_error",
                     "runtime_required",
@@ -352,6 +383,80 @@ def _installed_release_root(payload: dict[str, Any]) -> Path | None:
     return None
 
 
+def _workbench_installer_progress_stage(line: str) -> str | None:
+    """Map raw Workbench installer output to public-safe milestone labels."""
+    stripped = line.strip()
+    if not stripped:
+        return None
+    if stripped == "==> Checking what LoopX Workbench needs":
+        return "Checking LoopX Workbench prerequisites"
+    if stripped.startswith("==> Getting "):
+        return "Fetching LoopX Workbench source"
+    if stripped == "==> Installing dependencies and building":
+        return "Installing LoopX Workbench dependencies"
+    if stripped.startswith("==> Building") or (
+        stripped.startswith("> ") and "build" in stripped.lower()
+    ):
+        return "Building LoopX Workbench"
+    if stripped.startswith("==> Settings in "):
+        return "Finalizing LoopX Workbench configuration"
+    return None
+
+
+def _run_workbench_installer(
+    cmd: list[str],
+    *,
+    env: dict[str, str],
+    timeout_seconds: int,
+    progress: Callable[[str], None],
+) -> int:
+    """Run apps/workbench/install.sh while forwarding sanitized milestone stages."""
+    popen_kwargs: dict[str, Any] = {"start_new_session": True} if os.name != "nt" else {}
+    proc = subprocess.Popen(
+        cmd,
+        env=env,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        bufsize=1,
+        **popen_kwargs,
+    )
+    timed_out = threading.Event()
+
+    def _kill_on_timeout() -> None:
+        timed_out.set()
+        try:
+            if os.name != "nt":
+                os.killpg(proc.pid, signal.SIGKILL)
+            else:
+                proc.kill()
+        except OSError:
+            pass
+
+    timer = threading.Timer(timeout_seconds, _kill_on_timeout)
+    timer.daemon = True
+    timer.start()
+    last_stage: str | None = None
+    try:
+        if proc.stdout is not None:
+            for line in proc.stdout:
+                stage = _workbench_installer_progress_stage(line)
+                if stage and stage != last_stage:
+                    last_stage = stage
+                    progress(stage)
+        returncode = proc.wait()
+    finally:
+        timer.cancel()
+        if proc.stdout is not None:
+            proc.stdout.close()
+    if timed_out.is_set():
+        raise subprocess.TimeoutExpired(cmd, timeout_seconds)
+    return returncode
+
+
 def _sync_workbench_for_upgrade(
     payload: dict[str, Any],
     *,
@@ -440,12 +545,13 @@ def _sync_workbench_for_upgrade(
             "LOOPX_WORKBENCH_REF": revision,
             "LOOPX_WORKBENCH_RELEASE_BUILD": "1",
         }
-        result = subprocess.run(
+        returncode = _run_workbench_installer(
             ["bash", str(installer_path), "--no-service"],
-            env=env, capture_output=True, text=True, encoding="utf-8",
-            timeout=timeout_seconds,
+            env=env,
+            timeout_seconds=timeout_seconds,
+            progress=progress,
         )
-    if (result.returncode != 0 or not _workbench_ready(app_dir)
+    if (returncode != 0 or not _workbench_ready(app_dir)
             or not (home / ".git").is_dir() or _checkout_revision(home) != revision):
         return {
             "ok": False,
@@ -453,7 +559,7 @@ def _sync_workbench_for_upgrade(
             "revision": revision,
             "workbench_dir": str(app_dir),
             "changes_applied": False,
-            "returncode": result.returncode,
+            "returncode": returncode,
         }
     # The installer records the checkout revision before npm runs to protect
     # local commits. Only a completed build can supply a reusable receipt.
@@ -524,7 +630,7 @@ def finish_upgrade(
         progress(
             "Preparing App update before restart; then verifying native service readiness"
         )
-        desktop = _upgrade_desktop(desktop, timeout_seconds)
+        desktop = _upgrade_desktop(desktop, timeout_seconds, progress)
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         desktop = {
             **desktop,
