@@ -921,10 +921,6 @@ def _handle_turn_command_scoped(
                         launch_bound=launch_bound,
                         advisory_estimate=estimate_from_args(args),
                     )
-                    if launch_bound is not None:
-                        # The Host launcher reads this exact bound back from the
-                        # request it sends; admission holds against the same one.
-                        payload["spend_launch_bound"] = dict(launch_bound)
                 except (OSError, ValueError, RuntimeError) as exc:
                     from .host_bound_capability import (
                         HostBoundCapabilityUnavailable,
@@ -964,6 +960,12 @@ def _handle_turn_command_scoped(
                         _render_loopx_turn_execution_markdown,
                     )
                     return 1
+                if launch_bound is not None:
+                    # The Host launcher reads this exact bound back from the
+                    # request it sends; admission holds against the same one.
+                    # A denied or unavailable admission sends nothing, so the
+                    # payload only carries a bound the Host will actually get.
+                    payload["spend_launch_bound"] = dict(launch_bound)
 
             from .turn_run_once import execute_turn_run_once
 

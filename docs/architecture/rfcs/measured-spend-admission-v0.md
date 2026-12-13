@@ -212,7 +212,10 @@ the interval-policy reduction rule.
    release requires an explicit cannot-spend attestation and is recorded in the
    decision log; an ambiguous launch keeps its reservation indefinitely.
 6. **Replay** — the same `request_id` returns the original decision without
-   writing or double-counting.
+   writing or double-counting. A replay must repeat the first admission's
+   launch binding: the same unit, amount and readback id. A larger or otherwise
+   different binding is denied before the Host starts, and the original
+   reservation stays as it was.
 
 Window rollover ages out settled spend only. A reservation attached to an
 in-flight or unknown launch continues to consume headroom across windows until
