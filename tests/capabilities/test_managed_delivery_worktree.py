@@ -21,7 +21,7 @@ def git(root, *args):
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
-def test_preparation_rechecks_in_own_checkout_and_resumes_original_host(steward, tmp_path, monkeypatch, provider):
+def test_preparation_rechecks_in_own_checkout_and_resumes_original_host(steward, tmp_path, monkeypatch, provider):  # noqa: F811
     store, runtime, *_ = steward
     runtime.codex_home = tmp_path / "profile"
     runtime.codex_home.mkdir()

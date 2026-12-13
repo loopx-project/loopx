@@ -140,7 +140,7 @@ def test_followup_marks_one_original_request_across_on_demand_and_scheduled_read
 
     # Adoption consumes the first reminder. A later stall gets one marker on
     # the compact agenda, without returning another full brief to the worker.
-    from datetime import datetime, timedelta, timezone
+    from datetime import timedelta, timezone
     from loopx.control_plane.collaboration.peers import read_inbox
 
     record_read(root, pending(root, "goal-a", "agent-a")["items"])

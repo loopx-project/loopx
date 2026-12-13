@@ -25,7 +25,7 @@ def test_subscription_reference_is_an_exact_lowercase_bare_digest():
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 @pytest.mark.parametrize("selection", ["explicit", "config", "effort", "host"])
-def test_subscription_reaches_first_message_and_cold_managed_turn(steward, tmp_path, monkeypatch, provider, selection):
+def test_subscription_reaches_first_message_and_cold_managed_turn(steward, tmp_path, monkeypatch, provider, selection):  # noqa: F811
     original, other, actor, todo_id, _, capture = managed_fixture(steward, tmp_path, monkeypatch, provider)
     store, controller, *_ = steward
     fake = Path(controller.codex_bin)
