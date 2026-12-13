@@ -450,10 +450,10 @@ async function dispatch(scope, title, permissionMode = 'read_only') {
   return task;
 }
 
-async function openLoop(p, scope) {
+async function openLoop(p, scope, expectedTitle = fakeCore.state.goals.get(scope.goalId).title) {
   await p.goto(daemon.base + '/#/thread/' + scope.threadId + '?token=' + encodeURIComponent(daemon.token));
   await p.locator('.composer textarea').waitFor({timeout: 15_000});
-  await p.locator('.topbar-title').filter({hasText: fakeCore.state.goals.get(scope.goalId).title}).waitFor();
+  await p.locator('.topbar-title').filter({hasText: expectedTitle}).waitFor();
 }
 
 async function send(p, text) {
@@ -571,7 +571,7 @@ test('an old host alert cannot follow another conversation sharing the exact sam
         const url = new URL(response.url());
         return url.pathname === '/api/steward/tasks' && url.searchParams.get('parentThreadId') === sibling.threadId;
       });
-      await openLoop(page, sibling);
+      await openLoop(page, sibling, '只整理这次评审的结论');
       assert.deepEqual((await (await loaded).json()).tasks, []);
       await page.getByText('已收到：只整理这次评审的结论').waitFor({timeout: 10_000});
       assert.equal(await card(page, failed.id).count(), 0);
@@ -787,7 +787,8 @@ test('a single loop message becomes an unsent quote for the same Goal, with regi
   await send(page, observation);
   await page.getByText('已收到：' + observation).waitFor({timeout: 10_000});
   const quoteMessage = async () => {
-    await page.locator('.row.message-actions').last().getByRole('button', {name: '更多消息操作'}).click();
+    // The second reply can be visible before its actions mount. Never quote the launch reply.
+    await page.locator('.row.message-actions').nth(1).getByRole('button', {name: '更多消息操作'}).click();
     await page.getByRole('menuitem', {name: '交给目标管家'}).click({timeout: 8_000});
   };
   await quoteMessage();
