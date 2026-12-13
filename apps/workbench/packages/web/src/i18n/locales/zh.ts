@@ -3599,6 +3599,8 @@ export const zh = {
   'loopx.original.startingManaged': '正在启动…',
   'loopx.original.advanceTurn': '推进一轮',
   'loopx.original.advancingTurn': '正在推进…',
+  'loopx.goal.noManagedLaunch': '此处无法启动自动续跑，请检查执行环境或关闭自动续跑。',
+  'loopx.goal.checkManagedLaunch': '目标已创建。请检查会话中的自动续跑开关，启动尚未确认。',
   'loopx.original.autoContinue': '自动续跑',
   'loopx.original.steer': '插入本轮',
   'loopx.original.steerSent': '已送达当前回合',

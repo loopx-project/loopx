@@ -3597,6 +3597,8 @@ export const ja: Messages = {
   'loopx.original.startingManaged': '開始中…',
   'loopx.original.advanceTurn': '1ターン進める',
   'loopx.original.advancingTurn': '実行中…',
+  'loopx.goal.noManagedLaunch': '自動継続を開始できません。実行環境を確認するか、自動継続をオフにしてください。',
+  'loopx.goal.checkManagedLaunch': '目標を作成しました。会話のスイッチで自動継続を確認してください。',
   'loopx.original.autoContinue': '自動継続',
   'loopx.original.steer': '実行中に指示',
   'loopx.original.steerSent': '現在のターンに送信しました',
