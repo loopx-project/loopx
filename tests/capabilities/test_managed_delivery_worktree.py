@@ -20,11 +20,13 @@ def git(root, *args):
         env=workspace_git_environment(), capture_output=True, text=True).stdout.strip()
 
 
-def _peer_checkout(steward, tmp_path, monkeypatch, provider):
+def _peer_checkout(steward, tmp_path, monkeypatch, provider, *, candidate=None):
     store, runtime, *_ = steward
     runtime.codex_home = tmp_path / "profile"
     runtime.codex_home.mkdir()
-    service, session, _, todo, original, capture = managed_fixture(steward, tmp_path, monkeypatch, provider)
+    service, session, _, todo, original, capture = managed_fixture(
+        steward, tmp_path, monkeypatch, provider, candidate=candidate,
+    )
     sid = session["session_id"]
     row = store.load_session(sid)
     agent, repo = row["managed_agent_id"], original.parent
@@ -51,7 +53,39 @@ def _peer_checkout(steward, tmp_path, monkeypatch, provider):
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
-def test_choice_can_pick_repository_work_under_one_long_interval(steward, tmp_path, monkeypatch, provider):
+def test_implicit_progress_uses_the_checkout_that_can_settle(steward, tmp_path, monkeypatch, provider):
+    candidate = {
+        "result_kind": "validated_progress", "classification": "implementation",
+        "summary": "Checked the readiness source.", "next_action": "Verify the remaining cases.",
+        "delivery_batch_scale": "implementation", "delivery_outcome": "outcome_progress",
+        "vision_unchanged_reason": "The goal still needs the remaining cases.",
+        "work_evidence": ["Read managed-source.txt"],
+        "validation_evidence": ["The checkout contains the original readiness signal"],
+    }
+    service, row, agent, _, original, _ = _peer_checkout(
+        steward, tmp_path, monkeypatch, provider, candidate=candidate,
+    )
+    store, runtime, *_ = steward
+    sid = row["session_id"]
+    todo = cli(runtime, "todo", "add", "--goal-id", row["goal_id"], "--role", "agent", "--claimed-by", agent,
+        "--priority", "P0", "--task-class", "advancement_task", "--action-kind", "validate",
+        "--text", "Check the readiness signal and record progress.", "--execute")["todo_id"]
+    service.prepare_continuation(sid, agent_id=agent)
+    checkout = observed_worktree(store, store.load_session(sid))
+    assert checkout and (checkout / original.name).read_text() == "ready"
+    service.configure_continuation(sid, agent_id=agent, continue_goal=True)
+    accepted, created = service.submit(sid, agent_id=agent, operation_id="progress", todo_id=todo, _automatic=True)
+    assert created and accepted["loopx_request"]["actor"]["workspace_path"] == str(checkout)
+    result = finish(runtime, accepted)["response"]["native_loopx"]
+    assert result["status"] == "committed" and result["result_kind"] == "validated_progress", result.get("reason")
+    assert result["receipt"]["lineage"]["todo_id"] == todo
+    assert result["effects"]["state_written"] and result["quota_slot_spend_count"] == 1
+    assert original.read_text() == "local edit"
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+@pytest.mark.parametrize("action", ["implement", "validate"])
+def test_choice_can_pick_repository_work_under_one_long_interval(steward, tmp_path, monkeypatch, provider, action):
     from loopx.capabilities.native_chat.codex_adapter import CodexAppServerAdapter
     from loopx.capabilities.native_chat.steward_monitor_pump import pump_managed_session_monitors
 
@@ -60,7 +94,7 @@ def test_choice_can_pick_repository_work_under_one_long_interval(steward, tmp_pa
     sid, goal = row["session_id"], row["goal_id"]
     second = cli(runtime, "todo", "add", "--goal-id", goal, "--role", "agent", "--claimed-by", agent,
         "--priority", "P2", "--task-class", "advancement_task", "--text", "Update the repository.",
-        "--action-kind", "implement", "--task-domain", "code",
+        "--action-kind", action, "--task-domain", "code",
         "--validation-command-json", json.dumps([sys.executable, "-c",
             "from pathlib import Path; assert Path('managed-source.txt').read_text() == 'ready'"]),
         "--execute")["todo_id"]
@@ -112,15 +146,21 @@ def test_choice_can_pick_repository_work_under_one_long_interval(steward, tmp_pa
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
-def test_preparation_rechecks_in_own_checkout_and_resumes_original_host(steward, tmp_path, monkeypatch, provider):
+@pytest.mark.parametrize("explicit_repository", [True, False], ids=["repository", "implicit"])
+def test_preparation_rechecks_in_own_checkout_and_resumes_original_host(
+    steward, tmp_path, monkeypatch, provider, explicit_repository,
+):
     store, runtime, *_ = steward
     service, row, agent, _, original, capture = _peer_checkout(steward, tmp_path, monkeypatch, provider)
     sid, repo = row["session_id"], original.parent
     command = [sys.executable, "-c", "from pathlib import Path; assert Path('managed-source.txt').read_text() == 'ready'"]
+    # Validation with no declared write contract can still produce accountable progress.
+    contract = (["--action-kind", "implement", "--task-domain", "code",
+                 "--task-repository", "git:example.invalid/team/project"]
+                if explicit_repository else ["--action-kind", "validate"])
     todo = cli(runtime, "todo", "add", "--goal-id", row["goal_id"], "--role", "agent", "--claimed-by", agent,
         "--priority", "P0", "--task-class", "advancement_task", "--text", "Ship a tested independent change.",
-        "--action-kind", "implement", "--task-domain", "code", "--task-repository", "git:example.invalid/team/project",
-        "--validation-command-json", json.dumps(command), "--execute")["todo_id"]
+        *contract, "--validation-command-json", json.dumps(command), "--execute")["todo_id"]
     paths = []
     native = continuation.native_command
 
@@ -180,7 +220,10 @@ def test_preparation_rechecks_in_own_checkout_and_resumes_original_host(steward,
     assert created
     finished = finish(runtime, accepted)
     assert finished["status"] == "completed"
-    assert finished["response"]["native_loopx"]["ok"] is True, finished["response"]["native_loopx"].get("reason")
+    result = finished["response"]["native_loopx"]
+    assert result["ok"] is True, result.get("reason")
+    assert result["receipt"]["lineage"]["todo_id"] == todo
+    assert result["effects"]["state_written"] and result["quota_slot_spend_count"] == 1
     assert original.read_text() == "local edit"
     calls = [json.loads(line) for line in capture.read_bytes()[len(before):].splitlines()]
     assert any(r.get("method") == "thread/resume" and r["params"]["cwd"] == str(checkout)
