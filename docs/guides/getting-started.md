@@ -1106,7 +1106,7 @@ The dashboard should answer, before raw log drill-down:
 - what boundary cannot be crossed yet.
 
 See
-[apps/presentation/dashboard/README.md](https://github.com/loopx-project/loopx/blob/main/apps/presentation/dashboard/README.md).
+[deprecated/dashboard/README.md](https://github.com/loopx-project/loopx/blob/main/deprecated/dashboard/README.md).
 
 ## Public / Private Boundary
 
@@ -1156,7 +1156,7 @@ git diff --check
 For dashboard work:
 
 ```bash
-cd apps/presentation/dashboard
+cd deprecated/dashboard
 npm install
 npm run build
 npm run smoke:demo-readiness

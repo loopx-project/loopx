@@ -253,12 +253,30 @@ function isStrictlyInsideRealDir(childReal: string, parentReal: string): boolean
   return rel !== "" && !rel.startsWith("..") && !path.isAbsolute(rel);
 }
 
-function compileDiscoveryPattern(pattern: string): RegExp | undefined {
+function matchStarGlob(pattern: string, candidate: string): boolean {
+  const parts = pattern.split("*");
+  if (parts.length === 1) return candidate === pattern;
+  const first = parts[0];
+  const last = parts[parts.length - 1];
+  if (!candidate.startsWith(first) || !candidate.endsWith(last)) return false;
+  let pos = first.length;
+  const endLimit = candidate.length - last.length;
+  if (pos > endLimit) return false;
+  for (let i = 1; i < parts.length - 1; i++) {
+    const seg = parts[i];
+    if (!seg) continue;
+    const found = candidate.indexOf(seg, pos);
+    if (found === -1 || found + seg.length > endLimit) return false;
+    pos = found + seg.length;
+  }
+  return true;
+}
+
+function compileDiscoveryPattern(pattern: string): ((name: string) => boolean) | undefined {
   if (!pattern || !DISCOVERY_PATTERN_RE.test(pattern) || pattern.includes("..") || !pattern.endsWith(".py")) {
     return undefined;
   }
-  const escaped = pattern.replace(/[.+^${}()|[\]\\-]/g, "\\$&").replace(/\*/g, ".*");
-  return new RegExp(`^${escaped}$`);
+  return (name: string) => matchStarGlob(pattern, name);
 }
 
 function sortByRelPath(entries: readonly [string, string][]): [string, string][] {
@@ -316,8 +334,8 @@ function evaluateV2ManifestAndDiscover(
     });
     return { failed: true };
   }
-  const patternRegex = typeof patternRaw === "string" ? compileDiscoveryPattern(patternRaw) : undefined;
-  if (!patternRegex) {
+  const patternMatcher = typeof patternRaw === "string" ? compileDiscoveryPattern(patternRaw) : undefined;
+  if (!patternMatcher) {
     findings.push({
       code: "EXTERNAL_PACK_MANIFEST_MISMATCH",
       severity: "error",
@@ -453,7 +471,7 @@ function evaluateV2ManifestAndDiscover(
         const fileHash = sha256Hex(readFileSync(entryAbs));
         if (entryName.startsWith("_")) {
           helpers.push([entryRel, fileHash]);
-        } else if (patternRegex.test(entryName)) {
+        } else if (patternMatcher(entryName)) {
           suites.push([entryRel, fileHash]);
         } else {
           failed = true;

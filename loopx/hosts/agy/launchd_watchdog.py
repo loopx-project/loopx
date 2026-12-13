@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from collections.abc import Mapping
 import hashlib
 import os
 from pathlib import Path
@@ -185,10 +186,55 @@ def build_antigravity_launchd_plist(
     }
 
 
-def _run_launchctl(argv: list[str]) -> subprocess.CompletedProcess[str]:
+def _run_launchctl(
+    argv: list[str],
+    *,
+    timeout: float = 5.0,
+    env: Mapping[str, str] | None = None,
+) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
-        ["launchctl", *argv], capture_output=True, text=True, encoding="utf-8", timeout=5
+        ["launchctl", *argv],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=timeout,
+        env=dict(env) if env is not None else None,
     )
+
+
+def probe_launchd_agent_load_state(
+    label: str,
+    *,
+    timeout_seconds: float = 2.0,
+    platform: str | None = None,
+    env: Mapping[str, str] | None = None,
+) -> tuple[str, str | None]:
+    """Probe bounded ``launchctl print gui/<uid>/<label>`` load state on macOS.
+
+    Returns ``(load_state, error_kind)`` where ``load_state`` is one of:
+    - ``"loaded"``: ``launchd`` confirmed the service is loaded (exit code 0).
+    - ``"unloaded"``: ``launchd`` confirmed the service is absent (exit code 113 / ``could not find service``).
+    - ``"readback_unknown"``: ``launchctl`` timed out, is unavailable, or returned an inconclusive status.
+    """
+    effective_platform = sys.platform if platform is None else platform
+    if effective_platform != "darwin":
+        return "readback_unknown", "launchd_unsupported_platform"
+    uid = os.getuid() if hasattr(os, "getuid") else None
+    if not isinstance(uid, int):
+        return "readback_unknown", "launchd_uid_unavailable"
+    target = f"gui/{uid}/{label}"
+    try:
+        readback = _run_launchctl(["print", target], timeout=timeout_seconds, env=env)
+    except subprocess.TimeoutExpired:
+        return "readback_unknown", "launchctl_timeout"
+    except (OSError, subprocess.SubprocessError):
+        return "readback_unknown", "launchctl_unavailable"
+    if readback.returncode == 0:
+        return "loaded", None
+    readback_text = f"{readback.stdout}\n{readback.stderr}".lower()
+    if readback.returncode == 113 or "could not find service" in readback_text:
+        return "unloaded", "launchd_service_not_loaded"
+    return "readback_unknown", "launchctl_readback_failed"
 
 
 def _uninstall_launchd_agent(label: str) -> tuple[bool, bool | None, str | None]:

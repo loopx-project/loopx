@@ -485,20 +485,23 @@ def discover_antigravity_language_server(
     """
     source_env = os.environ if env is None else env
     explicit_token = str(source_env.get("ANTIGRAVITY_CSRF_TOKEN") or "").strip()
-    raw_url = str(
-        source_env.get("ANTIGRAVITY_LS_URL")
-        or (source_env.get("ANTIGRAVITY_LS_ADDRESS") if explicit_token else "")
-        or ""
+    explicit_ls_url = str(source_env.get("ANTIGRAVITY_LS_URL") or "").strip()
+    inherited_ls_address = str(
+        (source_env.get("ANTIGRAVITY_LS_ADDRESS") if explicit_token else "") or ""
     ).strip()
+    raw_url = explicit_ls_url or inherited_ls_address
     explicit_url = f"http://{raw_url}" if raw_url and "://" not in raw_url else raw_url
     if explicit_url or explicit_token:
         if not explicit_url or not explicit_token:
             return None
         try:
             explicit_url = _local_url(explicit_url)
-            timeout = 2.5 if deadline is None else min(2.5, deadline - monotonic_fn())
-            if timeout <= 0:
-                return None
+        except ValueError:
+            return None
+        timeout = 2.5 if deadline is None else min(2.5, deadline - monotonic_fn())
+        if timeout <= 0:
+            return None
+        try:
             return _probe_model_config(
                 explicit_url.rstrip("/"),
                 explicit_token,
@@ -508,8 +511,12 @@ def discover_antigravity_language_server(
                 include_model_config=include_model_config,
                 rpc_post_fn=rpc_post_fn,
             )
-        except (CodexChatAgentError, ValueError):
-            return None
+        except CodexChatAgentError:
+            # Explicit ANTIGRAVITY_LS_URL pins fail closed; inherited session
+            # ANTIGRAVITY_LS_ADDRESS goes stale when Antigravity restarts while
+            # a detached LoopX server stays alive, so fall back to live discovery.
+            if explicit_ls_url:
+                return None
 
     process_timeout = 3.0 if deadline is None else min(3.0, deadline - monotonic_fn())
     if process_timeout <= 0:

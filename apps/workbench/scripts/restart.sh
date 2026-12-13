@@ -89,7 +89,7 @@ running_threads() {
     process.stdin.on("end", () => {
       for (const doc of buf.split("\0")) {
         if (!doc.trim()) continue;
-        for (const t of JSON.parse(doc)) if (t.status === "running") console.log(`${t.title || t.id} (${t.agent})`);
+        for (const t of JSON.parse(doc)) if (t.status === "running" || t.loopx?.handoffInProgress === true) console.log(`${t.title || t.id} (${t.agent})`);
       }
     });
   '
@@ -114,7 +114,7 @@ wait_until_idle() {
     elif [ -n "$list" ]; then
       clean=0
       if [ "$list" != "$last" ]; then
-        say "Waiting for $(echo "$list" | wc -l) running thread(s):"
+        say "Waiting for $(printf '%s\n' "$list" | awk 'END {print NR}') running thread(s):"
         echo "$list" | sed 's/^/  - /'
         last="$list"
       fi

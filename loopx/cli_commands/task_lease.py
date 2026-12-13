@@ -5,7 +5,7 @@ import shlex
 from collections.abc import Callable
 from pathlib import Path
 
-from ..command_invocation import loopx_cli_argv
+from ..command_invocation import loopx_cli_argv, route_next_action_command
 from ..control_plane.runtime.runtime_projection_route import resolve_goal_command_source
 from ..control_plane.work_items.local_lease_record import TaskLeaseError
 from ..control_plane.work_items.task_lease import (
@@ -41,6 +41,17 @@ def render_task_lease_markdown(payload: dict[str, object]) -> str:
         lines.append(f"- error: {payload.get('error')}")
     if payload.get("error_code"):
         lines.append(f"- error_code: `{payload.get('error_code')}`")
+    if payload.get("ok") is not True:
+        for field in (
+            "current_status",
+            "lease_owner",
+            "lease_version",
+            "lease_expires_at",
+            "provider_revision",
+            "next_action_command",
+        ):
+            if payload.get(field) is not None:
+                lines.append(f"- {field}: `{payload.get(field)}`")
     inspection = payload.get("inspection")
     if isinstance(inspection, dict):
         lines.append(f"- inspect current state: `{shlex.join([loopx_cli_argv()[0], *inspection['cli_args']])}`")
@@ -277,6 +288,9 @@ def handle_task_lease_command(
         route_args = [*loopx_cli_argv()[1:], f"--registry={registry_path}", "--format", "json"]
         if runtime_root_arg is not None:
             route_args.append(f"--runtime-root={runtime_root_arg}")
+        if payload.get("next_action_command"):
+            payload.setdefault("reason", payload.get("error"))
+        route_next_action_command(payload, [loopx_cli_argv()[0], *route_args])
         recovery = payload.get("recovery")
         if isinstance(recovery, dict) and recovery.get("action") == "inspect_own_conflicting_lease":
             for name in ("inspect", "release"):

@@ -14,6 +14,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from examples.legacy_dashboard_paths import legacy_dashboard_relpath  # noqa: E402
 from loopx.hosts.oar_distribution import BUNDLE_MANIFEST, OAR_DIRECTORY, prepared_oar_bundle  # noqa: E402
 from loopx.presentation.chat_bundle import source_inputs, validate_bundle  # noqa: E402
 
@@ -72,8 +73,9 @@ def main() -> None:
             ):
                 add_tree(tar, REPO_ROOT, name)
             # The source archive builds Chat from the same inputs as a checkout.
+            legacy_dashboard_prefix = f"{legacy_dashboard_relpath(REPO_ROOT)}/"
             for name in source_inputs(REPO_ROOT):
-                if name.startswith("apps/presentation/dashboard/"):
+                if name.startswith(legacy_dashboard_prefix):
                     add_tree(tar, REPO_ROOT, name)
             if oar_bundle is not None and oar_bundle != REPO_ROOT / OAR_DIRECTORY:
                 for name in (BUNDLE_MANIFEST, "node_modules"):

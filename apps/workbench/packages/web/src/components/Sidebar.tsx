@@ -10,7 +10,7 @@ import { clockLabel, deliveredPreview } from '../timeline';
 import { useInTitlebar, useLongPress, useStoredFlag, useStoredSet } from '../hooks';
 import { threadMark, waitingLabel, type ThreadMark } from '../notices';
 import { folderName } from '../paths';
-import { buildActivity, buildMerged, buildSidebar, buildWorkspaceChips, compareBranches, filterThreadsByKind, forkGroupsByRoot, isHotFork, isHotTeamMember, isLoopxRow, layoutWorkspaceStrip, locateThreadInSidebar, markTerms, navOverflow, ownRows, partitionSidebarStatusGroups, projectDir, resolveSidebarTabKind, savedKindFilter, SEARCH_MIN, sidebarAttentionCount, sliceParallelBranches, snoozed, snoozeTimeLabel, taggedAgents, teamMembersByRoot, threadSidebarKind, withExternalSessions, type ForkSubchatItem, type HostSource, type SidebarKindFilter, type SidebarTabKind } from '../sidebar';
+import { buildActivity, buildMerged, buildSidebar, buildWorkspaceChips, compareBranches, filterThreadsByKind, forkGroupsByRoot, isHotFork, isHotTeamMember, isLoopxRow, layoutWorkspaceStrip, locateThreadInSidebar, markTerms, navOverflow, ownRows, partitionSidebarStatusGroups, projectDir, resolveSidebarTabKind, sanitizeSidebarTitle, savedKindFilter, SEARCH_MIN, sidebarAttentionCount, sliceParallelBranches, snoozed, snoozeTimeLabel, taggedAgents, teamMembersByRoot, threadSidebarKind, withExternalSessions, type ForkSubchatItem, type HostSource, type SidebarKindFilter, type SidebarTabKind } from '../sidebar';
 import { timeAgo } from '../sessions';
 import { DialogSurface } from './Dialog';
 import { HostSwitcher } from './Hosts';
@@ -337,7 +337,7 @@ export function Sidebar({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [coreDirectory?.active, coreDirectory?.selectedGoalId]);
   useEffect(() => {
-    if (mainDraftActive && !prevMainDraftRef.current) {
+    if (mainDraftActive && !prevMainDraftRef.current && storedKind === null) {
       chooseKindFilter('main');
     }
     prevMainDraftRef.current = mainDraftActive;
@@ -482,7 +482,12 @@ export function Sidebar({
   /**
    * Single-line quiet row: left status dot, single-line title, right status or time.
    */
-  const row = (thread: Thread, title = thread.title, preview = thread.preview, on?: Elsewhere, inDone = false) => {
+  const row = (thread: Thread, rawTitle = thread.title, preview = thread.preview, on?: Elsewhere, inDone = false) => {
+    const title = sanitizeSidebarTitle(rawTitle, {
+      goalTitle: thread.loopx?.goalTitle ?? thread.loopxInfo?.goalTitle ?? thread.external?.loopx?.goalTitle,
+      goalId: thread.loopx?.goalId ?? thread.loopxInfo?.goalId ?? thread.external?.loopx?.goalId,
+      fallback: thread.cwd.replace(/[\\/]+$/, '').split(/[\\/]/).pop() || thread.cwd,
+    });
     const open = on?.open;
     const mark = threadMark(thread, thread.id === selectedId, hasDraft(thread.id, on ? (on.hostId ?? null) : hostId));
     const offline = on?.offline ?? (!on && hostDown ? t('sidebar.hostDown') : undefined);
@@ -492,7 +497,10 @@ export function Sidebar({
     const agent = byId.get(thread.agent);
     const hint = [agent && tags.has(agent.id) ? agent.label : null, thread.worktree ? t('sidebar.inWorktree', thread.worktree.branch) : null, thread.forkedFrom ? t('sidebar.fork') : null, thread.schedule ? t('sidebar.scheduleRun', thread.schedule.name) : null].filter(Boolean).join(' · ');
     // One quiet line per row in every view; the latest words show only while searching.
-    const detail = query ? preview : null;
+    const handoff = thread.loopx?.handoff;
+    const launch = thread.loopx?.managedLaunch;
+    const managed = handoff ? handoff.phase === 'completed' : launch?.confirmed === true && !!launch.sessionId;
+    const detail = query && !managed ? preview : null;
     const back = snoozed(thread);
     const parentDone = Boolean(thread.doneAt) && !inDone;
     const loopRow = isLoopxRow(thread);
@@ -538,7 +546,9 @@ export function Sidebar({
             <span className="thread-title">{title}</span>
             {parentDone && <span className="thread-note parent-done">{t('sidebar.parentDone')}</span>}
             {flat && on?.label && <span className="thread-host" title={on.label}>{on.label}</span>}
-            {flat && <span className="thread-dir">{folderName(projectDir(thread).cwd)}</span>}
+            {handoff || managed
+              ? <span className="thread-note">{t(managed ? 'loopx.handoff.managed' : 'loopx.handoff.incomplete')}</span>
+              : flat && <span className="thread-dir">{folderName(projectDir(thread).cwd)}</span>}
           </span>
           {detail && <span className="thread-preview">{detail}</span>}
         </span>
@@ -1210,21 +1220,21 @@ export function Sidebar({
             <div className={`sidebar-segment${onOpenSteward ? ' sidebar-segment-3' : ''}`} role="group" aria-label={t('sidebar.kindFilter.label')} data-testid="sidebar-segment">
               <button
                 type="button"
-                className={`sidebar-seg-btn${!stewardActive && effectiveKind === 'ordinary' ? ' active' : ''}`}
-                data-testid="sidebar-seg-chat"
-                aria-pressed={!stewardActive && effectiveKind === 'ordinary'}
-                onClick={() => selectTab('ordinary')}
-              >
-                <span>{t('sidebar.modeChat')}</span>
-              </button>
-              <button
-                type="button"
                 className={`sidebar-seg-btn${!stewardActive && effectiveKind === 'main' ? ' active' : ''}`}
                 data-testid="sidebar-seg-loop"
                 aria-pressed={!stewardActive && effectiveKind === 'main'}
                 onClick={() => selectTab('main')}
               >
                 <span>{t('sidebar.modeLoop')}</span>
+              </button>
+              <button
+                type="button"
+                className={`sidebar-seg-btn${!stewardActive && effectiveKind === 'ordinary' ? ' active' : ''}`}
+                data-testid="sidebar-seg-chat"
+                aria-pressed={!stewardActive && effectiveKind === 'ordinary'}
+                onClick={() => selectTab('ordinary')}
+              >
+                <span>{t('sidebar.modeChat')}</span>
               </button>
               {onOpenSteward && (
                 <button

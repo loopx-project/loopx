@@ -90,6 +90,15 @@ test('waits while a turn is running and restarts once it ends', async (t) => {
   assert.match(f.read('systemctl.log'), /restart .*loopx-workbench/);
 });
 
+test('an idle source still holds restart until a live managed handoff finishes', async (t) => {
+  const preparing = JSON.stringify([{ id: 'old', title: 'review', status: 'idle', loopx: { handoffInProgress: true } }]);
+  const f = await fixture(t, { threadsScript: seq(preparing, IDLE) });
+  const result = f.run(['--no-build']);
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  assert.match(result.stdout, /Waiting for 1 running thread/);
+  assert.match(f.read('systemctl.log'), /restart .*loopx-workbench/);
+});
+
 test('a hub that drops one poll still counts as busy and delays the restart', async (t) => {
   const f = await fixture(t, { hub: 'flaky', threadsScript: seq(RUNNING, RUNNING, RUNNING) });
   writeFileSync(join(f.state, 'fail-next'), '');

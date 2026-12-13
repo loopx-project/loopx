@@ -4,7 +4,7 @@ Exercises external caller-visible CLI contracts ONLY via subprocess invocations 
 `LOOPX_VERIFY_BIN` (defaulting to `[sys.executable, "-m", "loopx.entrypoint"]`),
 inspecting public JSON stdout envelopes, exit codes, and durable filesystem state.
 
-Covers the four core coordination authority and post-writeback hook invariants:
+Covers the five core coordination authority and post-writeback hook invariants:
 - VT-COORD-HOOK-01: Local coordination authority Todo/Lease lifecycle (`todo add`,
   `todo claim`, `task-lease renew/transfer/release/acquire`, CAS version fencing,
   idempotent operation replay, and durable projection sync).
@@ -18,6 +18,8 @@ Covers the four core coordination authority and post-writeback hook invariants:
   recovery without duplicate commits or double quota spend).
 - VT-COORD-HOOK-04: File vs SQLite storage-authority parity across coordination
   authority commits, lease transfers, and post-writeback capability hook dispatch.
+- VT-COORD-HOOK-05: Display resilience across missing/malformed Markdown mirrors
+  during lease renewal and stale-hold acceptance restoration with idempotent replay.
 
 Zero internal `loopx.*` imports, zero monkeypatches, and zero internal helper
 assertions so the exact suite can run unchanged against a next-gen rewrite
@@ -1058,6 +1060,328 @@ def _exec_vt04_provider(root: Path, provider: str) -> dict[str, Any]:
     }
 
 
+def _exec_vt05(root: Path) -> dict[str, Any]:
+    ws, todo_id = _bootstrap_workspace(
+        root,
+        goal_id="vt-coord-05",
+        agents=("agent-a",),
+        provider="sqlite",
+        initial_todo_text="Validate display resilience and acceptance restoration.",
+        initial_todo_op="vt-op-add-05",
+    )
+    assert todo_id is not None
+    claimed = _claim_todo(
+        ws,
+        todo_id=todo_id,
+        agent_id="agent-a",
+        claim_operation_id="vt-op-claim-05",
+        lease_key="vt-lease-05-a1",
+    )
+    assert claimed["lease"]["version"] == 1
+
+    # Display missing: renew must still succeed from canonical authority without recreating display.
+    ws.state_file.unlink()
+    rc_miss, renewed_missing, p_miss = _run_json(
+        *ws.base_args,
+        "task-lease",
+        "renew",
+        "--goal-id",
+        ws.goal_id,
+        "--todo-id",
+        todo_id,
+        "--owner",
+        "agent-a",
+        "--idempotency-key",
+        "vt-lease-05-a1",
+        "--expected-version",
+        "1",
+        "--ttl-seconds",
+        "600",
+        cwd=ws.project_dir,
+        home_dir=ws.home_dir,
+    )
+    assert rc_miss == 0 and renewed_missing["ok"] is True, (renewed_missing, p_miss.stderr)
+    state_exists_after_missing_renew = ws.state_file.exists()
+
+    # Display malformed YAML frontmatter: renew must preserve bytes and succeed from canonical authority.
+    malformed = "---\nmode: [unterminated\n"
+    ws.state_file.write_text(malformed, encoding="utf-8")
+    rc_mal, renewed_malformed, p_mal = _run_json(
+        *ws.base_args,
+        "task-lease",
+        "renew",
+        "--goal-id",
+        ws.goal_id,
+        "--todo-id",
+        todo_id,
+        "--owner",
+        "agent-a",
+        "--idempotency-key",
+        "vt-lease-05-a1",
+        "--expected-version",
+        "2",
+        "--ttl-seconds",
+        "600",
+        cwd=ws.project_dir,
+        home_dir=ws.home_dir,
+    )
+    assert rc_mal == 0 and renewed_malformed["ok"] is True, (renewed_malformed, p_mal.stderr)
+    malformed_preserved = ws.state_file.read_text(encoding="utf-8") == malformed
+
+    # Set confirmed wait condition before configuring acceptance so clearing it creates a held stale transition.
+    rc_pre, pre_upd, p_pre = _run_json(
+        *ws.base_args,
+        "todo",
+        "update",
+        "--goal-id",
+        ws.goal_id,
+        "--todo-id",
+        todo_id,
+        "--agent-id",
+        "agent-a",
+        "--resume-when",
+        "resume_at:2020-01-01T00:00:00Z",
+        "--task-lease-idempotency-key",
+        "vt-lease-05-a1",
+        "--task-lease-expected-version",
+        "3",
+        cwd=ws.project_dir,
+        home_dir=ws.home_dir,
+    )
+    assert rc_pre == 0 and pre_upd["ok"] is True, (pre_upd, p_pre.stderr)
+
+    rc_i0, init_acc, p_i0 = _run_json(
+        *ws.base_args,
+        "goal-acceptance",
+        "inspect",
+        "--goal-id",
+        ws.goal_id,
+        cwd=ws.project_dir,
+        home_dir=ws.home_dir,
+    )
+    assert rc_i0 == 0 and init_acc["ok"] is True, (init_acc, p_i0.stderr)
+
+    doc_path = root / "acceptance-vt05.json"
+    doc_path.write_text(
+        json.dumps(
+            {
+                "scope": {"kind": "selected_work", "todo_ids": [todo_id]},
+                "objective": "VerifyTree acceptance restoration and display resilience",
+                "non_goals": [],
+                "criteria": [
+                    {
+                        "id": "artifact",
+                        "description": "Artifact validation command succeeds",
+                        "validation_argv": [sys.executable, "-c", "pass"],
+                    }
+                ],
+                "bindings": [{"todo_id": todo_id, "criterion_ids": ["artifact"]}],
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    rc_cfg, cfg_acc, p_cfg = _run_json(
+        *ws.base_args,
+        "goal-acceptance",
+        "configure",
+        "--goal-id",
+        ws.goal_id,
+        "--document",
+        str(doc_path),
+        "--expected-provider-revision",
+        str(init_acc["provider_revision"]),
+        "--operation-id",
+        "vt-acc-confirm-05",
+        "--execute",
+        cwd=ws.project_dir,
+        home_dir=ws.home_dir,
+    )
+    assert rc_cfg == 0 and cfg_acc["ok"] is True, (cfg_acc, p_cfg.stderr)
+    rc_conf, confirmed_acc, p_conf = _run_json(
+        *ws.base_args,
+        "goal-acceptance",
+        "inspect",
+        "--goal-id",
+        ws.goal_id,
+        cwd=ws.project_dir,
+        home_dir=ws.home_dir,
+    )
+    assert rc_conf == 0 and confirmed_acc["ok"] is True, (confirmed_acc, p_conf.stderr)
+
+    # Mutate todo under active lease by clearing confirmed wait condition so bound task becomes stale.
+    rc_upd, updated, p_upd = _run_json(
+        *ws.base_args,
+        "todo",
+        "update",
+        "--goal-id",
+        ws.goal_id,
+        "--todo-id",
+        todo_id,
+        "--agent-id",
+        "agent-a",
+        "--clear-resume-when",
+        "--task-lease-idempotency-key",
+        "vt-lease-05-a1",
+        "--task-lease-expected-version",
+        "3",
+        cwd=ws.project_dir,
+        home_dir=ws.home_dir,
+    )
+    assert rc_upd == 0 and updated["ok"] is True, (updated, p_upd.stderr)
+
+    rc_rel, released, p_rel = _run_json(
+        *ws.base_args,
+        "task-lease",
+        "release",
+        "--goal-id",
+        ws.goal_id,
+        "--todo-id",
+        todo_id,
+        "--owner",
+        "agent-a",
+        "--idempotency-key",
+        "vt-lease-05-a1",
+        "--expected-version",
+        "3",
+        cwd=ws.project_dir,
+        home_dir=ws.home_dir,
+    )
+    assert rc_rel == 0 and released["ok"] is True, (released, p_rel.stderr)
+
+    rc_st, stale_acc, p_st = _run_json(
+        *ws.base_args,
+        "goal-acceptance",
+        "inspect",
+        "--goal-id",
+        ws.goal_id,
+        cwd=ws.project_dir,
+        home_dir=ws.home_dir,
+    )
+    assert rc_st == 0 and stale_acc["ok"] is True, (stale_acc, p_st.stderr)
+
+    # Held stale task refuses lease acquire and unapproved mutation.
+    rc_held, held_acquire, _ = _run_json(
+        *ws.base_args,
+        "task-lease",
+        "acquire",
+        "--goal-id",
+        ws.goal_id,
+        "--todo-id",
+        todo_id,
+        "--owner",
+        "agent-a",
+        "--idempotency-key",
+        "vt-lease-05-a2",
+        "--expected-version",
+        "3",
+        "--ttl-seconds",
+        "600",
+        cwd=ws.project_dir,
+        home_dir=ws.home_dir,
+    )
+    rc_unapp, unapproved, _ = _run_json(
+        *ws.base_args,
+        "todo",
+        "update",
+        "--goal-id",
+        ws.goal_id,
+        "--todo-id",
+        todo_id,
+        "--agent-id",
+        "agent-a",
+        "--resume-when",
+        "resume_at:2021-01-01T00:00:00Z",
+        "--update-operation-id",
+        "vt-op-unapproved-05",
+        "--update-expected-provider-revision",
+        str(stale_acc["provider_revision"]),
+        cwd=ws.project_dir,
+        home_dir=ws.home_dir,
+    )
+    rc_after_unapp, after_unapp_acc, p_au = _run_json(
+        *ws.base_args,
+        "goal-acceptance",
+        "inspect",
+        "--goal-id",
+        ws.goal_id,
+        cwd=ws.project_dir,
+        home_dir=ws.home_dir,
+    )
+    assert rc_after_unapp == 0, (after_unapp_acc, p_au.stderr)
+
+    # Restore exact confirmed wait condition and replay idempotently.
+    restore_args = (
+        *ws.base_args,
+        "todo",
+        "update",
+        "--goal-id",
+        ws.goal_id,
+        "--todo-id",
+        todo_id,
+        "--agent-id",
+        "agent-a",
+        "--resume-when",
+        "resume_at:2020-01-01T00:00:00Z",
+        "--update-operation-id",
+        "vt-op-restore-05",
+        "--update-expected-provider-revision",
+        str(stale_acc["provider_revision"]),
+    )
+    rc_res, restored_cmd, p_res = _run_json(*restore_args, cwd=ws.project_dir, home_dir=ws.home_dir)
+    assert rc_res == 0, (restored_cmd, p_res.stderr)
+    rc_rep, replayed_cmd, p_rep = _run_json(*restore_args, cwd=ws.project_dir, home_dir=ws.home_dir)
+    assert rc_rep == 0, (replayed_cmd, p_rep.stderr)
+
+    rc_ra, restored_acc, p_ra = _run_json(
+        *ws.base_args,
+        "goal-acceptance",
+        "inspect",
+        "--goal-id",
+        ws.goal_id,
+        cwd=ws.project_dir,
+        home_dir=ws.home_dir,
+    )
+    assert rc_ra == 0, (restored_acc, p_ra.stderr)
+
+    rc_next, next_acquire, p_next = _run_json(
+        *ws.base_args,
+        "task-lease",
+        "acquire",
+        "--goal-id",
+        ws.goal_id,
+        "--todo-id",
+        todo_id,
+        "--owner",
+        "agent-a",
+        "--idempotency-key",
+        "vt-lease-05-a2",
+        "--expected-version",
+        "3",
+        "--ttl-seconds",
+        "600",
+        cwd=ws.project_dir,
+        home_dir=ws.home_dir,
+    )
+    assert rc_next == 0 and next_acquire["ok"] is True, (next_acquire, p_next.stderr)
+
+    return {
+        "renewed_missing": renewed_missing,
+        "state_exists_after_missing_renew": state_exists_after_missing_renew,
+        "renewed_malformed": renewed_malformed,
+        "malformed_preserved": malformed_preserved,
+        "confirmed_acc": confirmed_acc,
+        "stale_acc": stale_acc,
+        "held": (rc_held, held_acquire),
+        "unapproved": (rc_unapp, unapproved),
+        "after_unapp_acc": after_unapp_acc,
+        "restored_cmd": restored_cmd,
+        "replayed_cmd": replayed_cmd,
+        "restored_acc": restored_acc,
+        "next_acquire": next_acquire,
+    }
+
+
 @pytest.fixture(scope="module")
 def _vt_scenarios(
     request: pytest.FixtureRequest,
@@ -1076,6 +1400,8 @@ def _vt_scenarios(
     if "test_vt_coord_hook_04_file_vs_sqlite_storage_authority_parity" in selected:
         jobs["vt04_file"] = (_exec_vt04_provider, (base / "vt04_file", "file"))
         jobs["vt04_sqlite"] = (_exec_vt04_provider, (base / "vt04_sqlite", "sqlite"))
+    if "test_vt_coord_hook_05_display_resilience_and_lease_recovery" in selected:
+        jobs["vt05"] = (_exec_vt05, (base / "vt05",))
 
     with ThreadPoolExecutor(max_workers=max(1, len(jobs))) as pool:
         futures = {key: pool.submit(fn, *args) for key, (fn, args) in jobs.items()}
@@ -1183,3 +1509,32 @@ def test_vt_coord_hook_04_file_vs_sqlite_storage_authority_parity(
     assert file_result["receipt_count"] == 2
     assert file_result["spend_count"] == 1
     assert file_result["completed"] is True
+
+
+def test_vt_coord_hook_05_display_resilience_and_lease_recovery(
+    _vt_scenarios: dict[str, Future[dict[str, Any]]],
+) -> None:
+    """VT-COORD-HOOK-05: Missing/malformed display resilience on renew and stale-hold acceptance restoration."""
+    res = _vt_scenarios["vt05"].result()
+    assert res["renewed_missing"]["lease"]["version"] == 2
+    assert res["state_exists_after_missing_renew"] is False
+    assert res["renewed_malformed"]["lease"]["version"] == 3
+    assert res["malformed_preserved"] is True
+
+    confirmed = res["confirmed_acc"]["goal_acceptance_contract"]
+    assert res["stale_acc"]["goal_acceptance_contract"]["tasks"][0]["state"] == "stale"
+    assert res["after_unapp_acc"] == res["stale_acc"]
+
+    rc_held, held = res["held"]
+    assert rc_held != 0 and "stale" in json.dumps(held)
+    rc_unapp, unapproved = res["unapproved"]
+    assert rc_unapp != 0 and unapproved.get("ok") is False
+
+    assert res["restored_cmd"]["status"] == "applied"
+    assert res["replayed_cmd"]["status"] == "replayed"
+    restored = res["restored_acc"]["goal_acceptance_contract"]
+    assert restored["tasks"][0]["state"] == "ready"
+    for field in ("revision", "digest", "criteria"):
+        assert restored[field] == confirmed[field]
+    assert res["next_acquire"]["acquired"] is True
+    assert res["next_acquire"]["lease"]["version"] == 4

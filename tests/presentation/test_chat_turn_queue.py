@@ -604,7 +604,28 @@ def test_queue_steering_revoked_scope_and_wrong_turn_leave_original_unchanged(or
     assert store.load_turn(sid, queued) == original and capture.read_bytes() == before
 
 
-def test_attachment_queue_is_preserved_when_native_steering_is_text_only(ordinary):  # noqa: F811
+def test_local_queued_image_is_steered_once_without_losing_its_original_message(ordinary):  # noqa: F811
+    store, _, _, request, capture, *_ = ordinary
+    image = {"id": "one", "name": "one.png", "mime_type": "image/png",
+             "size": 3, "data_url": "data:image/png;base64,AQID"}
+    sid, active, queued, original = held_queue(ordinary, attachments=[image])
+    path = f"/api/chat/sessions/{sid}/queue/{queued}/steer"
+    operation = {"target_turn_id": active, "client_ingress_id": "image"}
+    assert request(path, {**operation, "target_turn_id": "stale"})[0] == 409
+    assert store.queued_turns(sid)[0]["attachments"] == [image]
+    for _ in range(2):
+        status, result = request(path, operation)
+        assert status == 200 and result["status"] == "delivered", result
+    rows = [json.loads(row) for row in capture.read_text().splitlines()]
+    assert [row["method"] for row in rows if row["method"] in ("turn/start", "turn/steer")] == ["turn/start", "turn/steer"]
+    steer, = [row["params"] for row in rows if row["method"] == "turn/steer"]
+    assert steer["input"] == [{"type": "text", "text": original["message"]},
+                              {"type": "image", "detail": "auto", "url": image["data_url"]}]
+    assert store.load_turn(sid, queued)["status"] == "completed"
+    assert [m["attachments"] for m in store.messages(sid) if m.get("attachments")] == [[image]]
+
+
+def test_document_queue_is_preserved_when_native_steering_accepts_only_images(ordinary):  # noqa: F811
     import base64
     store, runtime, contexts, request, capture, *_ = ordinary
     data = b"# Original attachment\n"

@@ -1089,7 +1089,18 @@ interrupted.wait(5)
     orig_popen = worker.subprocess.Popen
 
     def spy_popen(cmd, *args, **kwargs):
-        if isinstance(cmd, (list, tuple)) and cmd and str(cmd[0]) != "ioreg":
+        if (
+            isinstance(cmd, (list, tuple))
+            and cmd
+            and str(cmd[0]) != "ioreg"
+            and not (
+                Path(str(cmd[0])).name == "node"
+                and (
+                    list(cmd[1:]) == ["--version"]
+                    or any("effect_runtime_server.ts" in str(arg) for arg in cmd[1:])
+                )
+            )
+        ):
             popen_commands.append(list(cmd))
         return orig_popen(cmd, *args, **kwargs)
 
@@ -1167,7 +1178,18 @@ def test_turn_positive_shrink_flips_phase_selected_timeout_and_sets_budget_exhau
     orig_popen = worker.subprocess.Popen
 
     def spy_popen(cmd, *args, **kwargs):
-        if isinstance(cmd, (list, tuple)) and cmd and str(cmd[0]) != "ioreg":
+        if (
+            isinstance(cmd, (list, tuple))
+            and cmd
+            and str(cmd[0]) != "ioreg"
+            and not (
+                Path(str(cmd[0])).name == "node"
+                and (
+                    list(cmd[1:]) == ["--version"]
+                    or any("effect_runtime_server.ts" in str(arg) for arg in cmd[1:])
+                )
+            )
+        ):
             popen_commands.append(list(cmd))
         return orig_popen(cmd, *args, **kwargs)
 
@@ -1347,7 +1369,18 @@ out_path.write_text(json.dumps({{
     orig_popen = worker.subprocess.Popen
 
     def spy_popen(cmd, *args, **kwargs):
-        if isinstance(cmd, (list, tuple)) and cmd and str(cmd[0]) != "ioreg":
+        if (
+            isinstance(cmd, (list, tuple))
+            and cmd
+            and str(cmd[0]) != "ioreg"
+            and not (
+                Path(str(cmd[0])).name == "node"
+                and (
+                    list(cmd[1:]) == ["--version"]
+                    or any("effect_runtime_server.ts" in str(arg) for arg in cmd[1:])
+                )
+            )
+        ):
             popen_commands.append(list(cmd))
         return orig_popen(cmd, *args, **kwargs)
 
@@ -2148,13 +2181,15 @@ raise SystemExit(main())
         "status": "unavailable",
     }
     assert "pending_turn_retired_reason" not in receipt_unavail
+    assert not receipt_unavail.get("frozen_predispatch_paused")
     pending_unavail = runtime_unavail / "benchmark-pending-turn.json"
     assert pending_unavail.exists()
     assert json.loads(pending_unavail.read_text())["resume_turn_key"] == turn_key_unavail
 
     # 2. Observed non-false counterfactual (real unmodified CLI): when the journal already
     # has host_attempt_count >= 1, recorded_effects.host_invoked is None (uncertain), so
-    # worker must preserve pending.
+    # worker must preserve pending while signaling frozen_predispatch_paused (exit 75)
+    # so unattended external schedulers stop instead of spinning endlessly.
     env_uncertain, runtime_uncertain, turn_key_uncertain = setup_case(
         tmp_path / f"{provider}-uncertain-observed"
     )
@@ -2169,9 +2204,61 @@ raise SystemExit(main())
         is None
     )
     assert "pending_turn_retired_reason" not in receipt_uncertain
+    assert receipt_uncertain["frozen_predispatch_paused"] is True
     pending_uncertain = runtime_uncertain / "benchmark-pending-turn.json"
     assert pending_uncertain.exists()
-    assert json.loads(pending_uncertain.read_text())["resume_turn_key"] == turn_key_uncertain
+    pending_uncertain_payload = json.loads(pending_uncertain.read_text())
+    assert pending_uncertain_payload["resume_turn_key"] == turn_key_uncertain
+    assert not receipt_uncertain.get("budget_exhausted")
+    from benchmark.runtime.scheduler import WAKE_STOP_EXIT_CODE
+
+    monkeypatch.setattr(sys, "argv", ["worker"])
+    for key, val in env_uncertain.items():
+        monkeypatch.setenv(key, val)
+    assert worker.main() == WAKE_STOP_EXIT_CODE
+
+    assert json.loads(pending_uncertain.read_text()) == pending_uncertain_payload
+
+    # 2b. Sibling selection-changed counterfactual: when another open Todo becomes
+    # runnable after attempt 1, `build_turn_error_payload(..., execution_started=True)`
+    # emits `error_code="current_turn_selection_changed"` with `effects.host_invoked=None`;
+    # worker must likewise pause with `frozen_predispatch_paused=True` (exit 75).
+    state_uncertain = (
+        Path(env_uncertain["LOOPX_PROJECT"])
+        / ".codex"
+        / "goals"
+        / goal
+        / "ACTIVE_GOAL_STATE.md"
+    )
+    sel_todos = read_fixture_todos(state_uncertain)
+    sel_todos[0]["status"] = "deferred"
+    sel_todos[0]["resume_when"] = "todo_done:todo_sibling_open_000000002"
+    sel_todos.append(
+        {
+            **sel_todos[0],
+            "todo_id": "todo_sibling_open_000000002",
+            "status": "open",
+            "resume_when": None,
+            "title": "Sibling runnable task",
+            "text": "[P1] Sibling runnable task",
+        }
+    )
+    advance_canonical_fixture_authority(
+        runtime_uncertain,
+        goal,
+        build_todo_runtime_shadow_projection(
+            goal_id=goal, todos=sel_todos, handoff_mode="soft_claim"
+        ),
+        operation_id=f"selection-changed-{provider}",
+    )
+    receipt_sel_changed = worker.run_once(env_uncertain)
+    assert receipt_sel_changed["ok"] is False
+    assert receipt_sel_changed["turn_execution"]["error_code"] in {
+        "goal_launch_not_allowed",
+        "current_turn_selection_changed",
+    }
+    assert receipt_sel_changed["frozen_predispatch_paused"] is True
+    assert worker.main() == WAKE_STOP_EXIT_CODE
 
     # 3. Confirmed zero-effect counterfactual: pre-attempt rejection via
     # FirstPartyHostGoalAdmission.require_current before host_attempt_count increments,

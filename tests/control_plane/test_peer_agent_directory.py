@@ -490,51 +490,72 @@ def test_a_cursor_that_cannot_be_published_is_rejected_not_echoed() -> None:
         )
 
 
-def test_cli_agent_directory_continues_with_cursor(tmp_path) -> None:
-    registered = [f"agent-{index:02d}" for index in range(MAX_DIRECTORY_ROWS + 4)]
-    registry = tmp_path / "registry.json"
-    registry.write_text(
-        json.dumps(
-            {
-                "schema_version": "0.1",
-                "goals": [
-                    {"id": GOAL_ID, "coordination": {"registered_agents": registered}}
-                ],
-            }
-        )
-        + "\n",
-        encoding="utf-8",
-    )
-
+def _directory_fixture(tmp_path, registered, state_text: str, provider: str = "sqlite"):
     from canonical_authority_fixture import initialize_canonical_source_fixture
-    state = tmp_path / "STATE.md"
-    state.write_text("# Goal\n\n## Agent Todo\n\n", encoding="utf-8")
-    runtime = tmp_path / "runtime"
-    config = json.loads(registry.read_text(encoding="utf-8"))
-    config["common_runtime_root"] = str(runtime)
-    config["goals"][0].update(repo=str(tmp_path), state_file=str(state))
-    registry.write_text(json.dumps(config), encoding="utf-8")
-    initialize_canonical_source_fixture(runtime, GOAL_ID, state_path=state, provider="sqlite")
+
+    runtime, registry, state = tmp_path / "runtime", tmp_path / "registry.json", tmp_path / "STATE.md"
+    state.write_text(state_text, encoding="utf-8")
+    registry.write_text(json.dumps({
+        "schema_version": "0.1",
+        "common_runtime_root": str(runtime),
+        "goals": [{
+            "id": GOAL_ID, "coordination": {"registered_agents": registered},
+            "repo": str(tmp_path), "state_file": str(state),
+        }],
+    }), encoding="utf-8")
+    initialize_canonical_source_fixture(runtime, GOAL_ID, state_path=state, provider=provider)
 
     def run(*extra: str) -> dict[str, object]:
         output = io.StringIO()
         with contextlib.redirect_stdout(output):
-            exit_code = cli_main(
-                [
-                    "--registry",
-                    str(registry),
-                    "--format",
-                    "json",
-                    "agent-directory",
-                    "--goal-id",
-                    GOAL_ID,
-                    "--agent-id",
-                    registered[0],
-                    *extra,
-                ]
-            )
-        assert exit_code == 0
+            exit_code = cli_main([
+                "--registry", str(registry), "--format", "json", "agent-directory",
+                "--goal-id", GOAL_ID, "--agent-id", registered[0], *extra,
+            ])
+        assert exit_code == 0, output.getvalue()
         return json.loads(output.getvalue())
+
+    return runtime, run
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_cli_directory_preserves_live_claim_evidence(tmp_path, provider) -> None:
+    from loopx.chat_store import ChatSessionStore
+
+    state = (
+        "# Goal\n\n## Agent Todo\n\n- [ ] [P0] Check delivery.\n"
+        "  <!-- loopx:todo todo_id=todo_old_claim status=open task_class=advancement_task "
+        f"claimed_by={WORKING_AGENT} updated_at=2020-01-01T00%3A00%3A00Z -->\n"
+    )
+    runtime, run = _directory_fixture(tmp_path, [WORKING_AGENT], state, provider)
+    store = ChatSessionStore(runtime)
+
+    def check(*, stale: bool) -> None:
+        packet = run()
+        work = _rows_by_agent(packet)[WORKING_AGENT]["work"]
+        assert work["claim_age_state"] == ("suspected_stale" if stale else "fresh")
+        assert packet["rollup"]["stale_claims"] == ([WORKING_AGENT] if stale else [])
+
+    check(stale=True)
+    session = store.create_session(
+        goal_id=GOAL_ID, agent_id="codex", managed_agent_id=WORKING_AGENT,
+        managed_workspace_path=str(tmp_path), channel_id=f"agent.{WORKING_AGENT}",
+        adapter_kind="codex_app_server", upstream_thread_id="worker-session",
+    )
+    check(stale=True)
+    sid = session["session_id"]
+    turn, created = store.create_turn(sid, client_turn_id="worker-turn", message="Check delivery.")
+    assert created
+    check(stale=False)
+    store.update_turn(sid, turn["turn_id"], status="running")
+    check(stale=False)
+    store.update_turn(sid, turn["turn_id"], status="completed")
+    check(stale=True)
+
+
+def test_cli_agent_directory_continues_with_cursor(tmp_path) -> None:
+    registered = [f"agent-{index:02d}" for index in range(MAX_DIRECTORY_ROWS + 4)]
+    _, run = _directory_fixture(tmp_path, registered, "# Goal\n\n## Agent Todo\n\n")
 
     first = run()
     assert first["row_count"] == MAX_DIRECTORY_ROWS
@@ -680,3 +701,282 @@ def test_unavailable_source_does_not_resurrect_project_asset_or_hint() -> None:
     packet = build_peer_agent_directory(payload)
     assert _rows_by_agent(packet)[WORKING_AGENT]["work"] is None
     assert projected_agent_goals(payload)[GOAL_ID][WORKING_AGENT]["open_todo_ids"] == []
+
+
+def test_collect_agent_execution_facts_reads_live_core_managed_session_and_ignores_stale_busy(tmp_path) -> None:
+    from datetime import UTC, datetime, timedelta
+    import json
+    from loopx.control_plane.agents.execution_facts import collect_agent_execution_facts
+    from loopx.control_plane.agents.management_projection import build_agent_management_projection
+
+    payload = _status_payload([WORKING_AGENT])
+    for item in payload["todo_index"]["items"]:
+        item["status"] = "open"
+        item["task_class"] = "advancement_task"
+    now_iso = datetime.now(UTC).isoformat().replace("+00:00", "Z")
+    live_dir = tmp_path / "chat" / "sessions" / "sess_live_001"
+    (live_dir / "turns").mkdir(parents=True)
+    (live_dir / "turns" / "turn_active_1.json").write_text(json.dumps({"status": "running"}), encoding="utf-8")
+    (live_dir / "session.json").write_text(
+        json.dumps({
+            "session_id": "sess_live_001",
+            "goal_id": GOAL_ID,
+            "managed_agent_id": WORKING_AGENT,
+            "status": "busy",
+            "active_turn_id": "turn_active_1",
+            "last_activity_at": now_iso,
+        }),
+        encoding="utf-8",
+    )
+    facts = collect_agent_execution_facts(runtime_root=tmp_path, status_payload=payload)
+    assert facts is not None
+    assert facts[WORKING_AGENT]["managed_session_active_goal_ids"] == [GOAL_ID]
+    assert facts[WORKING_AGENT]["managed_session_id"] == "sess_live_001"
+    assert facts[WORKING_AGENT]["managed_session_activity_at"] == now_iso
+
+    projection = build_agent_management_projection(payload, execution_facts=facts)
+    row = next(item for item in projection["agents"] if item["agent_id"] == WORKING_AGENT)
+    assert row["state"] == "executing"
+    assert row["last_activity_at"] == now_iso
+    assert "stale_claim_hint" not in row
+
+    # A days-old crashed busy session must NOT falsely report executing.
+    stale_iso = (datetime.now(UTC) - timedelta(hours=10)).isoformat().replace("+00:00", "Z")
+    (live_dir / "session.json").write_text(
+        json.dumps({
+            "session_id": "sess_live_001",
+            "goal_id": GOAL_ID,
+            "managed_agent_id": WORKING_AGENT,
+            "status": "busy",
+            "active_turn_id": "turn_active_1",
+            "last_activity_at": stale_iso,
+        }),
+        encoding="utf-8",
+    )
+    stale_facts = collect_agent_execution_facts(runtime_root=tmp_path, status_payload=payload)
+    assert stale_facts is not None
+    assert not stale_facts[WORKING_AGENT].get("managed_session_active_goal_ids")
+
+
+def test_idle_managed_session_preserves_stale_claim_hint_and_status_reads_sessions_once_across_goals(
+    tmp_path, monkeypatch
+) -> None:
+    from datetime import UTC, datetime, timedelta
+    import json
+    from loopx.control_plane.agents import execution_facts as ef_mod
+    from loopx.control_plane.agents.management_projection import build_agent_management_projection
+
+    old_iso = (datetime.now(UTC) - timedelta(hours=72)).isoformat().replace("+00:00", "Z")
+    now_iso = datetime.now(UTC).isoformat().replace("+00:00", "Z")
+
+    def _multi_goal_payload(goal_count: int) -> dict:
+        goals = []
+        todos = []
+        for idx in range(goal_count):
+            gid = GOAL_ID if idx == 0 else f"other-goal-{idx}"
+            aid = WORKING_AGENT if idx == 0 else f"worker-{idx}"
+            goals.append({"id": gid, "coordination": {"registered_agents": [aid]}})
+            todos.append({
+                "todo_id": f"todo_old_{idx}",
+                "goal_id": gid,
+                "role": "agent",
+                "status": "open",
+                "priority": "P0",
+                "text": "Untouched claim",
+                "task_class": "advancement_task",
+                "claimed_by": aid,
+                "updated_at": old_iso,
+            })
+        return {"run_history": {"goals": goals}, "todo_index": {"items": todos}}
+
+    # Populate 260 closed unrelated sessions + 1 freshly created idle session (no turns).
+    sessions_root = tmp_path / "chat" / "sessions"
+    for idx in range(260):
+        sdir = sessions_root / f"closed_{idx:03d}"
+        sdir.mkdir(parents=True)
+        (sdir / "session.json").write_text(
+            json.dumps({
+                "session_id": f"closed_{idx:03d}",
+                "goal_id": "archived-goal",
+                "managed_agent_id": "archived-agent",
+                "status": "closed",
+                "last_activity_at": now_iso,
+            }),
+            encoding="utf-8",
+        )
+    idle_dir = sessions_root / "sess_idle_empty"
+    idle_dir.mkdir(parents=True)
+    (idle_dir / "session.json").write_text(
+        json.dumps({
+            "session_id": "sess_idle_empty",
+            "goal_id": GOAL_ID,
+            "managed_agent_id": WORKING_AGENT,
+            "status": "ready",
+            "active_turn_id": None,
+            "last_activity_at": now_iso,
+        }),
+        encoding="utf-8",
+    )
+
+    # Empty idle session preserves card activity timestamp but MUST NOT clear suspected_stale.
+    one_goal_payload = _multi_goal_payload(1)
+    orig_read = ef_mod._read_managed_session_json
+    read_counts: list[int] = []
+
+    def _counting_read(path):
+        if path.name == "session.json":
+            read_counts[-1] += 1
+        return orig_read(path)
+
+    monkeypatch.setattr(ef_mod, "_read_managed_session_json", _counting_read)
+
+    read_counts.append(0)
+    facts_1 = ef_mod.collect_agent_execution_facts(runtime_root=tmp_path, status_payload=one_goal_payload)
+    assert facts_1 is not None
+    assert not facts_1[WORKING_AGENT].get("managed_session_active_goal_ids")
+    proj_idle = build_agent_management_projection(one_goal_payload, execution_facts=facts_1)
+    row_idle = next(item for item in proj_idle["agents"] if item["agent_id"] == WORKING_AGENT)
+    assert row_idle["last_activity_at"] == now_iso
+    assert (row_idle.get("stale_claim_hint") or {}).get("state") == "suspected_stale"
+
+    # Adding 7 more Goals must NOT re-read session.json files (261 reads, not 261 * 8).
+    read_counts.append(0)
+    facts_8 = ef_mod.collect_agent_execution_facts(runtime_root=tmp_path, status_payload=_multi_goal_payload(8))
+    assert facts_8 is not None
+    assert read_counts[0] == 261
+    assert read_counts[1] == 261
+
+
+def test_collect_agent_execution_facts_filters_by_goal_before_capping_unrelated_sessions(tmp_path) -> None:
+    from datetime import UTC, datetime
+    import json
+    from loopx.control_plane.agents.execution_facts import collect_agent_execution_facts
+    from loopx.control_plane.agents.management_projection import build_agent_management_projection
+
+    payload = _status_payload([WORKING_AGENT])
+    for item in payload["todo_index"]["items"]:
+        item["status"] = "open"
+        item["task_class"] = "advancement_task"
+    now_iso = datetime.now(UTC).isoformat().replace("+00:00", "Z")
+    sessions_root = tmp_path / "chat" / "sessions"
+    for idx in range(260):
+        other_dir = sessions_root / f"0000-other-{idx:04d}"
+        other_dir.mkdir(parents=True)
+        (other_dir / "session.json").write_text(
+            json.dumps({
+                "session_id": f"0000-other-{idx:04d}",
+                "goal_id": "unrelated-goal",
+                "managed_agent_id": "other-agent",
+                "status": "closed",
+                "last_activity_at": now_iso,
+            }),
+            encoding="utf-8",
+        )
+    live_dir = sessions_root / "zzzz-live-session"
+    (live_dir / "turns").mkdir(parents=True)
+    (live_dir / "turns" / "turn_live_1.json").write_text(json.dumps({"status": "running"}), encoding="utf-8")
+    (live_dir / "session.json").write_text(
+        json.dumps({
+            "session_id": "zzzz-live-session",
+            "goal_id": GOAL_ID,
+            "managed_agent_id": WORKING_AGENT,
+            "status": "busy",
+            "active_turn_id": "turn_live_1",
+            "last_activity_at": now_iso,
+        }),
+        encoding="utf-8",
+    )
+    facts = collect_agent_execution_facts(runtime_root=tmp_path, status_payload=payload)
+    assert facts is not None
+    assert facts[WORKING_AGENT]["managed_session_active_goal_ids"] == [GOAL_ID]
+    assert facts[WORKING_AGENT]["managed_session_id"] == "zzzz-live-session"
+    projection = build_agent_management_projection(payload, execution_facts=facts)
+    row = next(item for item in projection["agents"] if item["agent_id"] == WORKING_AGENT)
+    assert row["state"] == "executing"
+    assert "stale_claim_hint" not in row
+
+    # A running Turn belonging to a different session or ID cannot prove activity here.
+    for mismatch in ({"session_id": "other-session"}, {"turn_id": "other-turn"}):
+        (live_dir / "turns" / "turn_live_1.json").write_text(
+            json.dumps({"status": "running", **mismatch}), encoding="utf-8",
+        )
+        mismatched = collect_agent_execution_facts(runtime_root=tmp_path, status_payload=payload)
+        assert mismatched is not None
+        assert not mismatched[WORKING_AGENT].get("managed_session_active_goal_ids")
+
+    # Finished Turn record must NOT report executing.
+    (live_dir / "turns" / "turn_live_1.json").write_text(json.dumps({"status": "completed"}), encoding="utf-8")
+    finished_facts = collect_agent_execution_facts(runtime_root=tmp_path, status_payload=payload)
+    assert finished_facts is not None
+    assert not finished_facts[WORKING_AGENT].get("managed_session_active_goal_ids")
+    finished_row = next(
+        item for item in build_agent_management_projection(payload, execution_facts=finished_facts)["agents"]
+        if item["agent_id"] == WORKING_AGENT
+    )
+    assert finished_row["state"] != "executing"
+
+    # Missing active Turn record must fail closed (never infer executing from busy session alone).
+    (live_dir / "turns" / "turn_live_1.json").unlink()
+    missing_facts = collect_agent_execution_facts(runtime_root=tmp_path, status_payload=payload)
+    assert missing_facts is not None
+    assert not missing_facts[WORKING_AGENT].get("managed_session_active_goal_ids")
+    missing_row = next(
+        item for item in build_agent_management_projection(payload, execution_facts=missing_facts)["agents"]
+        if item["agent_id"] == WORKING_AGENT
+    )
+    assert missing_row["state"] != "executing"
+
+
+@pytest.mark.parametrize("status", ["queued", "running"])
+def test_only_work_in_the_claim_goal_clears_a_stale_hint(tmp_path, status) -> None:
+    from loopx.chat_store import ChatSessionStore
+    from loopx.control_plane.agents.execution_facts import collect_agent_execution_facts
+
+    store = ChatSessionStore(tmp_path)
+    goals = ["busy-goal", "claim-goal"]
+    payload = {
+        "run_history": {"goals": [
+            {"id": goal, "coordination": {"registered_agents": [WORKING_AGENT]}}
+            for goal in goals
+        ]},
+        "todo_index": {"items": [{
+            "todo_id": "todo_old_claim", "goal_id": "claim-goal", "status": "open", "role": "agent",
+            "task_class": "advancement_task", "claimed_by": WORKING_AGENT, "updated_at": SUSPECTED_STALE_AT,
+            "text": "Confirm delivery",
+        }]},
+    }
+
+    def observe():
+        facts = collect_agent_execution_facts(runtime_root=tmp_path, status_payload=payload)
+        projection = build_agent_management_projection(payload, execution_facts=facts)
+        row = next(row for row in projection["agents"] if row["agent_id"] == WORKING_AGENT)
+        packet = build_peer_agent_directory(
+            {**payload, "agent_management_projection": projection}, goal_id="claim-goal", caller_agent_id=WORKING_AGENT,
+        )
+        assert (WORKING_AGENT in packet["rollup"]["stale_claims"]) == ("stale_claim_hint" in row)
+        return row
+
+    for goal in goals:
+        session = store.create_session(
+            goal_id=goal, agent_id="codex", managed_agent_id=WORKING_AGENT,
+            managed_workspace_path=str(tmp_path), channel_id=f"agent.{WORKING_AGENT}",
+            adapter_kind="codex_app_server", upstream_thread_id=f"thread-{goal}",
+        )
+        assert observe()["stale_claim_hint"]["state"] == "suspected_stale"
+        session_id = session["session_id"]
+        turn, created = store.create_turn(session_id, client_turn_id=f"check-{goal}", message="Check progress")
+        assert created
+        if status == "running":
+            store.update_turn(session_id, turn["turn_id"], status=status)
+        row = observe()
+        assert row["state"] == "executing"
+        assert row["current_todo"]["goal_id"] == "claim-goal"
+        if goal == "busy-goal":
+            assert row["stale_claim_hint"]["state"] == "suspected_stale"
+        else:
+            assert "stale_claim_hint" not in row
+
+    store.update_turn(session_id, turn["turn_id"], status="completed")
+    row = observe()
+    assert row["state"] == "executing"
+    assert row["stale_claim_hint"]["state"] == "suspected_stale"

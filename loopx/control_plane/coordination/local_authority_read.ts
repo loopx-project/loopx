@@ -5,17 +5,19 @@ import {requireJsonObject} from "../runtime_decode.ts";
 import {acceptanceWorkGuard, GoalAcceptanceRead} from "../goals/acceptance_contract.ts";
 import {authorityStoreSourceAuthority as sourceAuthorityFor,
   type AuthorityStoreCommittedTransaction} from "./authority_store.ts";
-import {canonicalAuthoritySha256, hasExactAuthorityKeys, parseAuthorityCursor,
+import {authorityUnicodeCompare, canonicalAuthoritySha256, hasExactAuthorityKeys, parseAuthorityCursor,
   requireAuthorityStoreId} from "./authority_store_codec.ts";
 import {openRuntimeAuthorityStore as openRuntimeStore, requireLocalAuthorityRuntimeRoot as runtimeRoot,
   localAuthorityOpenFailure, type LocalAuthorityProviderDependencies} from "./local_authority_provider.ts";
 import {CoordinationProjectionRead, indexCoordinationProjectionTodos, validateCoordinationTodoReadModel} from "./coordination_projection.ts";
-import {LOCAL_COORDINATION_TODO_LIST_REQUEST_SCHEMA, LOCAL_COORDINATION_TODO_LIST_RESULT_SCHEMA,
+import {COORDINATION_STATE_CONTRACT, LOCAL_COORDINATION_TODO_LIST_REQUEST_SCHEMA, LOCAL_COORDINATION_TODO_LIST_RESULT_SCHEMA,
   LOCAL_COORDINATION_TODO_READ_REQUEST_SCHEMA, LOCAL_COORDINATION_TODO_READ_RESULT_SCHEMA} from "./coordination_state_contract.generated.ts";
 import {decodeProjectionReadback, confirmProjectionReadback} from "../todos/projection_delivery.ts";
 import {canonicalAuthorityRouteFailure, requireCanonicalAuthority} from "./local_authority_write.ts";
+import {COORDINATION_TODO_CLAIM_RECEIPT_SCHEMA} from "./todo_claim.ts";
 import {completionTurnOperationId,
   COORDINATION_TODO_TERMINAL_LIFECYCLE_RECEIPT_SCHEMA} from "./todo_terminal_lifecycle.ts";
+import {COORDINATION_TODO_UPDATE_RECEIPT_SCHEMA} from "./todo_update.ts";
 
 /** Shared admission for full and paged collection reads. Pagination changes
  * transport only; retained records, read-model validation and acceptance keep
@@ -359,6 +361,52 @@ export async function listLocalCoordinationTodos(
   }
 }
 
+const VALID_TODO_COMMIT_WATCH_FIELDS: ReadonlySet<string> = new Set(
+  COORDINATION_STATE_CONTRACT.todo_read_record.fields,
+);
+const TODO_COMMIT_CURRENT_REQUIRED_KEYS = [
+  "schema_version", "runtime_root", "goal_id", "todo_id", "provider_revision", "cursor",
+] as const;
+const TODO_COMMIT_CURRENT_ALLOWED_KEYS: ReadonlySet<string> = new Set([
+  ...TODO_COMMIT_CURRENT_REQUIRED_KEYS,
+  "operation_id",
+  "fields",
+]);
+
+function decodeWatchedFields(raw: unknown): readonly string[] | null {
+  if (raw === undefined) return null;
+  if (!Array.isArray(raw) || raw.length === 0) {
+    throw new Error("fields must be a non-empty array of Todo field names");
+  }
+  const seen = new Set<string>();
+  const normalized: string[] = [];
+  for (const item of raw) {
+    if (typeof item !== "string" || !VALID_TODO_COMMIT_WATCH_FIELDS.has(item)) {
+      throw new Error("fields contains an unknown Todo field name");
+    }
+    if (seen.has(item)) {
+      throw new Error("fields must be unique");
+    }
+    seen.add(item);
+    normalized.push(item);
+  }
+  return normalized.sort(authorityUnicodeCompare);
+}
+
+function watchedTodoSnapshotSha(
+  todo: JsonObject,
+  watchedFields: readonly string[] | null,
+): string {
+  if (watchedFields === null) {
+    return canonicalAuthoritySha256(todo);
+  }
+  const snapshot: JsonObject = {};
+  for (const field of watchedFields) {
+    snapshot[field] = Object.hasOwn(todo, field) ? [true, todo[field]] : [false, null];
+  }
+  return canonicalAuthoritySha256(snapshot);
+}
+
 function transactionTouchesTodo(
   tx: AuthorityStoreCommittedTransaction,
   todoId: string,
@@ -375,6 +423,10 @@ function transactionTouchesTodo(
         return true;
       }
     }
+    const writeback = receipt.writeback;
+    if (writeback && typeof writeback === "object" && !Array.isArray(writeback)) {
+      if ((writeback as JsonObject).todo_id === todoId) return true;
+    }
   }
   for (const event of tx.events) {
     if (event.todo_id === todoId) return true;
@@ -383,7 +435,73 @@ function transactionTouchesTodo(
   return false;
 }
 
-/** Check whether a committed Todo transaction is still the latest commit touching that Todo.
+function receiptProvesWatchedFieldsUntouched(
+  receipt: JsonObject,
+  todoId: string,
+  watchedSet: ReadonlySet<string>,
+): boolean {
+  if (
+    receipt.schema_version === COORDINATION_TODO_UPDATE_RECEIPT_SCHEMA &&
+    receipt.todo_id === todoId
+  ) {
+    if (
+      !Array.isArray(receipt.written_fields) ||
+      receipt.written_fields.some((field) => typeof field !== "string")
+    ) {
+      return false;
+    }
+    if (receipt.monitor_poll_transition !== undefined && watchedSet.has("next_due_at")) {
+      return false;
+    }
+    return !(receipt.written_fields as string[]).some((field) => watchedSet.has(field));
+  }
+  if (
+    receipt.schema_version === COORDINATION_TODO_CLAIM_RECEIPT_SCHEMA &&
+    receipt.todo_id === todoId
+  ) {
+    return !watchedSet.has("claimed_by");
+  }
+  const nested = receipt.result;
+  if (
+    nested &&
+    typeof nested === "object" &&
+    !Array.isArray(nested) &&
+    (nested as JsonObject).transfer_claim === true &&
+    (nested as JsonObject).todo_id === todoId
+  ) {
+    return !watchedSet.has("claimed_by");
+  }
+  return false;
+}
+
+function transactionSupersedesTodo(
+  tx: AuthorityStoreCommittedTransaction,
+  goalId: string,
+  todoId: string,
+  watchedFields: readonly string[] | null,
+  watchedSet: ReadonlySet<string> | null,
+  anchorTargetSha: string,
+): boolean {
+  if (watchedFields === null || watchedSet === null) {
+    return transactionTouchesTodo(tx, todoId);
+  }
+  const txTodo = indexCoordinationProjectionTodos(tx.projection, goalId).todos.get(todoId);
+  if (txTodo === undefined || watchedTodoSnapshotSha(txTodo, watchedFields) !== anchorTargetSha) {
+    return true;
+  }
+  if (!transactionTouchesTodo(tx, todoId)) {
+    return false;
+  }
+  if (tx.receipts.length === 0) {
+    return true;
+  }
+  return tx.receipts.some(
+    (receipt) => !receiptProvesWatchedFieldsUntouched(receipt, todoId, watchedSet),
+  );
+}
+
+/** Check whether a committed Todo transaction is still the latest commit touching that Todo
+ * (or, when ``fields`` is provided, the latest commit writing any of those fields on that Todo).
  * Unrelated Goal Todo mutations advance Goal provider_revision without superseding this Todo. */
 export async function readLocalCoordinationTodoCommitCurrent(
   value: unknown,
@@ -401,9 +519,10 @@ export async function readLocalCoordinationTodoCommitCurrent(
   });
   try {
     const input = requireJsonObject(value, "local coordination Todo commit check request");
+    const keys = Object.keys(input);
     if (
-      !hasExactAuthorityKeys(input, ["schema_version", "runtime_root", "goal_id", "todo_id", "provider_revision", "cursor"]) &&
-      !hasExactAuthorityKeys(input, ["schema_version", "runtime_root", "goal_id", "todo_id", "provider_revision", "cursor", "operation_id"])
+      keys.some((key) => !TODO_COMMIT_CURRENT_ALLOWED_KEYS.has(key)) ||
+      TODO_COMMIT_CURRENT_REQUIRED_KEYS.some((key) => !Object.hasOwn(input, key))
     ) {
       return unavailable("todo_commit_check_request_invalid", "invalid Todo commit check request keys");
     }
@@ -418,6 +537,16 @@ export async function readLocalCoordinationTodoCommitCurrent(
     const operationId = input.operation_id === undefined
       ? null
       : requireAuthorityStoreId(input.operation_id, "operation id");
+    let watchedFields: readonly string[] | null;
+    try {
+      watchedFields = decodeWatchedFields(input.fields);
+    } catch (error) {
+      return unavailable(
+        "todo_commit_check_request_invalid",
+        error instanceof Error ? error.message : "invalid Todo commit check fields",
+      );
+    }
+    const watchedSet = watchedFields === null ? null : new Set(watchedFields);
     await requireCanonicalAuthority(root, goalId, "todo_read");
     const store = await openRuntimeStore(root, goalId, dependencies);
     sourceAuthority = sourceAuthorityFor(store);
@@ -458,7 +587,7 @@ export async function readLocalCoordinationTodoCommitCurrent(
     if (anchorTodo === undefined) {
       return unavailable("todo_commit_target_missing", "target Todo is absent from committed anchor");
     }
-    const anchorTodoSha = canonicalAuthoritySha256(anchorTodo);
+    const anchorTargetSha = watchedTodoSnapshotSha(anchorTodo, watchedFields);
 
     const superseded = (
       observedHead: {provider_revision: string; cursor: string},
@@ -481,7 +610,7 @@ export async function readLocalCoordinationTodoCommitCurrent(
     let scannedCursor = cursor;
     for (let pass = 0; pass < 8; pass += 1) {
       const headTodo = indexCoordinationProjectionTodos(head.head, goalId).todos.get(todoId);
-      if (headTodo === undefined || canonicalAuthoritySha256(headTodo) !== anchorTodoSha) {
+      if (headTodo === undefined || watchedTodoSnapshotSha(headTodo, watchedFields) !== anchorTargetSha) {
         return superseded(head, null, null);
       }
       if (head.cursor !== scannedCursor) {
@@ -493,7 +622,7 @@ export async function readLocalCoordinationTodoCommitCurrent(
           }
           if (page.transactions.length === 0) break;
           for (const tx of page.transactions) {
-            if (transactionTouchesTodo(tx, todoId)) {
+            if (transactionSupersedesTodo(tx, goalId, todoId, watchedFields, watchedSet, anchorTargetSha)) {
               return superseded(head, tx.cursor, tx.operation_id);
             }
             scannedCursor = tx.cursor;
@@ -513,7 +642,7 @@ export async function readLocalCoordinationTodoCommitCurrent(
       }
       if (finalHead.cursor === scannedCursor && (scannedCursor !== cursor || finalHead.provider_revision === revision)) {
         const finalHeadTodo = indexCoordinationProjectionTodos(finalHead.head, goalId).todos.get(todoId);
-        if (finalHeadTodo === undefined || canonicalAuthoritySha256(finalHeadTodo) !== anchorTodoSha) {
+        if (finalHeadTodo === undefined || watchedTodoSnapshotSha(finalHeadTodo, watchedFields) !== anchorTargetSha) {
           return superseded(finalHead, null, null);
         }
         return {

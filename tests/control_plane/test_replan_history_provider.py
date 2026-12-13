@@ -5,7 +5,11 @@ import shlex
 
 import pytest
 
-from canonical_authority_fixture import empty_todo_display, initialize_canonical_authority, isolate_sqlite_runtime
+from tests.control_plane.canonical_authority_fixture import (
+    empty_todo_display,
+    initialize_canonical_authority,
+    managed_module_sqlite_runtime,
+)
 from test_canonical_frontier_revision import _fixture
 from test_goal_amendment_proposal import _write_fixture, _stall_runs, _ack_run, GOAL_ID
 from loopx.control_plane.testing.canary_harness import run_json_cli_result
@@ -15,9 +19,14 @@ from loopx.control_plane.todos.todo_summary import structured_todo_item
 from loopx.status import active_state_todo_fields, autonomous_replan_obligation_from_runs
 
 
+@pytest.fixture(autouse=True, scope="module")
+def _module_sqlite_runtime(tmp_path_factory: pytest.TempPathFactory):
+    with managed_module_sqlite_runtime(tmp_path_factory, prefix="replan-history-provider-"):
+        yield
+
+
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
-def test_complex_provider_snapshot_replan_and_quota_readback(tmp_path, monkeypatch, provider):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
+def test_complex_provider_snapshot_replan_and_quota_readback(tmp_path, provider):
     paths = _write_fixture(tmp_path, runs=[], initialize=False)
     projection = _fixture()
     initialize_canonical_authority(paths["runtime"], GOAL_ID, projection,
@@ -64,8 +73,7 @@ def test_complex_provider_snapshot_replan_and_quota_readback(tmp_path, monkeypat
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
-def test_quota_shared_evidence_command_reads_exact_history_and_preserves_scope(tmp_path, monkeypatch, provider):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
+def test_quota_shared_evidence_command_reads_exact_history_and_preserves_scope(tmp_path, provider):
     paths = _write_fixture(tmp_path, runs=[], initialize=False)
     initialize_canonical_authority(paths["runtime"], GOAL_ID, _fixture(),
                                    state_path=paths["state_file"], provider=provider)
@@ -98,10 +106,9 @@ def test_quota_shared_evidence_command_reads_exact_history_and_preserves_scope(t
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
-def test_explicit_completed_todo_fallback_retains_twenty_record_threshold(
-    tmp_path, monkeypatch, provider,
+def test_completed_todo_fallback_counts_six_distinct_same_agent_material_runs(
+    tmp_path, provider,
 ):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     paths = _write_fixture(tmp_path, runs=[], initialize=False)
     registry = json.loads(paths["registry"].read_text())
     registry["goals"][0]["adapter"] = {"kind": "harness_self_improvement"}
@@ -140,24 +147,24 @@ def test_explicit_completed_todo_fallback_retains_twenty_record_threshold(
             "classification": classification, "delivery_outcome": "outcome_progress",
         }) + "\n" for n in range(count)))
 
-    history(20)
+    history(6)
     assert obligation() is None, "unsettled history is not effective-Turn evidence"
     call("configure-goal", "--goal-id", GOAL_ID,
          "--execution-replan-after-todos", "5", "--execute")
     for classification in ("replan_noop", "repair_noop"):
-        history(20, classification=classification)
+        history(6, classification=classification)
         assert obligation() is None, "unsuccessful reviews cannot create another periodic review"
-    history(19)
+    history(5)
     assert obligation() is None
-    history(20, retry=True)
-    assert obligation() is None, "retries cannot meet the twenty-Turn fallback"
-    history(20, peer=True)
+    history(6, retry=True)
+    assert obligation() is None, "retries cannot meet the six-record fallback"
+    history(6, peer=True)
     assert obligation() is None, "a peer cannot trigger the current Agent's review"
-    history(20)
+    history(6)
     original = obligation()
     trigger = original["triggers"][0]
     assert trigger["kind"] == "periodic_review_due"
-    assert trigger["run_count"] == trigger["threshold"] == 20
+    assert trigger["run_count"] == trigger["threshold"] == 6
     assert trigger["agent_id"] == "agent-a"
     with index.open("a") as stream:
         for n in range(200):

@@ -425,6 +425,7 @@ def handle_quota_command(
     append_cli_rollout_event: RolloutEventAppender,
     capture_directory: Path | None = None,
     retained_action_selection_todo_id: str | None = None,
+    guard_workspace: Path | None = None,
     operator_inbox_urgency_projector: Callable[..., dict[str, object]] | None = None,
 ) -> int:
     if args.quota_command == "receipt":
@@ -483,6 +484,7 @@ def handle_quota_command(
             with effect_runtime_request_scope():
                 return _execute_quota_command(
                     args,
+                    guard_workspace=guard_workspace,
                     registry_path=source_registry,
                     runtime_root_arg=source_runtime,
                     print_payload=print_payload,
@@ -493,6 +495,7 @@ def handle_quota_command(
                 )
         return _execute_quota_command(
             args,
+            guard_workspace=guard_workspace,
             registry_path=source_registry,
             runtime_root_arg=source_runtime,
             print_payload=print_payload,
@@ -518,6 +521,7 @@ def _execute_quota_command(
     append_cli_rollout_event: RolloutEventAppender,
     capture_directory: Path | None = None,
     retained_action_selection_todo_id: str | None = None,
+    guard_workspace: Path | None = None,
     recovery_refreshes_remaining: int = 3,
     operator_inbox_urgency_projector: Callable[..., dict[str, object]] | None = None,
 ) -> int:
@@ -579,6 +583,7 @@ def _execute_quota_command(
                 goal_ref=goal_ref,
                 turn_start_hook_dispatch=turn_start_hook_dispatch,
                 retained_action_selection_todo_id=retained_action_selection_todo_id,
+                guard_workspace=guard_workspace,
                 state=should_run_state,
             )
             assert should_run_state.payload is not None
@@ -695,6 +700,10 @@ def _execute_quota_command(
         )
     except QuotaCommandValidationError as exc:
         # Only typed CLI validation diagnostics are public-safe by contract.
+        # Invalid recovery arguments can surface after reading an existing receipt.
+        # Preserve that receipt or report an uncommitted preflight, without a write.
+        if should_run_state is not None:
+            action_selection_preflight_failed = True
         payload = _export("quota_validation_failure_payload")(
             args,
             exc,
@@ -738,6 +747,7 @@ def _execute_quota_command(
         reentry_args, retained_todo_id = reentry
         return _execute_quota_command(
             reentry_args,
+            guard_workspace=guard_workspace,
             registry_path=registry_path,
             runtime_root_arg=runtime_root_arg,
             print_payload=print_payload,
@@ -795,6 +805,7 @@ def _execute_quota_command(
             if retry_execution:
                 return _execute_quota_command(
                     args,
+                    guard_workspace=guard_workspace,
                     registry_path=registry_path,
                     runtime_root_arg=runtime_root_arg,
                     print_payload=print_payload,

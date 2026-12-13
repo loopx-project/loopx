@@ -18,7 +18,10 @@ from ..goals.goal_vision import (
     GOAL_VISION_TOTAL_LIMIT,
 )
 from ..work_items.delivery_batch_scale import DELIVERY_BATCH_SCALE_CHOICES
-from ..work_items.delivery_outcome import DELIVERY_OUTCOME_CHOICES
+from ..work_items.delivery_outcome import (
+    DELIVERY_OUTCOME_CHOICES,
+    MATERIAL_DELIVERY_OUTCOMES,
+)
 from ..work_items.progress_result import (
     PROGRESS_OBSERVATION_SCHEMA_VERSION,
     ProgressResultClass,
@@ -71,11 +74,23 @@ WORK_CONTEXT_UNAVAILABLE_RULE = (
 )
 
 
+WORKFLOW_SKILLS_ROUTING_RULE = (
+    "Use LoopX workflow skills available in your current session. "
+    "Consult `loopx-project` for Goal lifecycle, registry, or material Goal/acceptance changes, "
+    "`loopx-self-repair` for runtime/projection drift, and other packaged LoopX workflow skills "
+    "(`loopx-doc-registry`, `loopx-pr-review`, `loopx-pr-program`, `loopx-benchmark`, "
+    "`loopx-performance-diagnosis`) when relevant to the admitted work."
+)
+
+
 def outer_executor_effect_boundary_rule(owner: str = "the outer Turn executor") -> str:
-    """Explicit boundary separating outer-settled Turn hosts from self-settling CLI loops."""
+    """Align managed Turn LoopX CLI autonomy with `loopx quota` while reconciling outer settlement."""
     return (
-        f"Do not write LoopX state, spend quota or apply scheduler changes; "
-        f"{owner} owns those effects."
+        "Within authorized Goal scope, when the LoopX CLI is available, you may run "
+        "LoopX CLI state commands directly (such as todo add/update/claim/complete, "
+        "lark-inbox, or project refresh-state), aligned with loopx quota mode. "
+        f"Avoid duplicating quota spend or scheduler ack/fail commands when {owner} "
+        "also reconciles Turn settlement after you return."
     )
 
 
@@ -275,21 +290,21 @@ AUTONOMOUS_REPLAN_SUCCESSOR_RULE = (
     'with path_delta_mode=material_replan, agent_vision.state="no_followup", and '
     'path_delta.outcome="stop" only when all Goal acceptance requirements are satisfied '
     'or exhausted; otherwise leave replan_successor_json="". Keep '
-    "replan_successor_json.text concise (<= 600 chars), and whenever agent_vision_json "
-    "modifies any durable vision field (vision_summary, role_scope, success_bar, "
-    'non_goals), include path_delta with schema_version="goal_path_delta_v0" and '
-    'outcome="replan" (or omit agent_vision_json and set vision_unchanged_reason when '
-    "vision is unchanged)."
+    "replan_successor_json.text concise (<= 600 chars). Reuse the checkpoint via "
+    "vision_unchanged_reason when sufficient. A fresh agent_vision_json replaces "
+    "the packet. For continue/no_change preserve durable vision_patch fields, "
+    "including acceptance_summary. Editing or dropping one requires "
+    "path_delta_mode=material_replan with goal_path_delta_v0 outcome=replan."
 )
 
 PROGRESS_OBSERVATION_RULE = (
-    "When replan_action_packet requires a semantic delta, return "
-    f"progress_observation_json as a JSON-encoded {PROGRESS_OBSERVATION_SCHEMA_VERSION} with "
-    f"result_class ({_PROGRESS_RESULT_CLASS_CHOICES}), the observed surface_id/hypothesis_id/"
-    "probe_kind or blocker_id/coverage_scope_id fields. When supplied, use 1-12 evidence_ids "
-    "(1-128 chars, alphanumeric first, then alphanumerics or ._:/-). Report only independently "
-    "checked evidence; a plan summary or a vision change alone cannot substitute for the "
-    "required observation. Otherwise leave this field empty."
+    f"Encode {PROGRESS_OBSERVATION_SCHEMA_VERSION} in progress_observation_json for "
+    "delivery_outcome=outcome_gap or a required replan_action_packet semantic delta. "
+    "Else leave empty. Gaps need result_class=blocked, work_item_id matching the Todo or "
+    "replan obligation, blocker_id and 1-12 independently checked evidence_ids. No completion. "
+    f"Other deltas use result_class ({_PROGRESS_RESULT_CLASS_CHOICES}) and observed "
+    "surface_id/hypothesis_id/probe_kind or blocker_id/coverage_scope_id. "
+    "IDs match [A-Za-z0-9][A-Za-z0-9._:/-]{0,127}. Summaries do not qualify."
 )
 
 EXECUTION_PROFILE_EVIDENCE_RULE = (
@@ -313,36 +328,46 @@ STRUCTURED_EXECUTION_PROFILE_EVIDENCE_RULE = (
 )
 
 
-def build_codex_material_result_instructions() -> tuple[str, ...]:
-    """Assemble Codex CLI material-result instructions from shared canonical rules."""
+SELECTED_TODO_RESULT_RULE = (
+    "Use validated_completion when all selected Todo requirements are met. "
+    "For verified partial work use validated_progress and name the remaining check or iteration in next_action."
+)
+
+
+def build_codex_material_result_instructions(
+    checked: Mapping[str, Any] | None = None,
+) -> tuple[str, ...]:
+    """Use Core's dispatch decision. Historical envelopes lack this check."""
     return (
-        "Return only the schema-constrained result. Use validated_completion when the "
-        "selected Todo's full requirements are met; the adapter runs its declared "
-        "completion validation and durably completes it before accountable writeback. "
-        "Use validated_progress for partial work; progress alone never completes a Todo. "
+        f"Return only the schema-constrained result. {SELECTED_TODO_RESULT_RULE} "
+        "For completion the adapter validates and durably closes the Todo before writeback. "
         "Neither result proves Goal closure. For validated_progress, validated_completion, "
         "repair_required, or replan_required, fill every material field with public-safe evidence.",
         EXECUTION_PROFILE_EVIDENCE_RULE,
         PUBLIC_SAFE_HOST_RESULT_EVIDENCE_GUIDANCE,
         MATERIAL_PATH_DELTA_MODE_RULE,
         UNCHANGED_PATH_DELTA_MODE_RULE,
-        AUTONOMOUS_REPLAN_SUCCESSOR_RULE,
+        AUTONOMOUS_REPLAN_SUCCESSOR_RULE if checked is None or checked["replan_admitted"]
+        else 'Leave replan_successor_json="" on ordinary work Turns.',
         PROGRESS_OBSERVATION_RULE,
     )
+
+
+_SETTLEABLE_DELIVERY_OUTCOME_CHOICES: tuple[str, ...] = tuple(
+    choice
+    for choice in DELIVERY_OUTCOME_CHOICES
+    if choice in {item.value for item in MATERIAL_DELIVERY_OUTCOMES}
+)
 
 
 def build_structured_result_schema_rules(
     *, allow_completion: bool, has_execution_profile: bool, include_replan_rules: bool = True,
 ) -> str:
     """Assemble structured-host JSON output-schema rules from shared canonical rules."""
-    replan_fields = (
-        f"- progress_observation_json (material results, optional): {PROGRESS_OBSERVATION_RULE}\n"
+    replan_field = (
         f"- replan_successor_json (Todo-less autonomous_replan, optional): {AUTONOMOUS_REPLAN_SUCCESSOR_RULE}\n"
         if include_replan_rules
-        else (
-            f"- progress_observation_json (material results, optional): {PROGRESS_OBSERVATION_RULE}\n"
-            "- replan_successor_json (optional): omit or empty on ordinary work Turns.\n"
-        )
+        else "- replan_successor_json (optional): omit or empty on ordinary work Turns.\n"
     )
     return (
         "When finished, return only one JSON object (no Markdown fence) with "
@@ -356,10 +381,12 @@ def build_structured_result_schema_rules(
         "- recommended_action: the bounded follow-up recommendation (<=1200 chars)\n"
         "- next_action: the concrete next step (<=1200 chars)\n"
         f"- delivery_batch_scale (material results): {' | '.join(DELIVERY_BATCH_SCALE_CHOICES)}\n"
-        f"- delivery_outcome (material results): {' | '.join(DELIVERY_OUTCOME_CHOICES)}\n"
+        f"- delivery_outcome (material results): {' | '.join(_SETTLEABLE_DELIVERY_OUTCOME_CHOICES)} (surface_only cannot settle)\n"
         "- vision_unchanged_reason: why a material result's goal path is unchanged "
         "(<=240 chars)\n"
-        + replan_fields
+        f"- progress_observation_json (material results): {PROGRESS_OBSERVATION_RULE}\n"
+        + replan_field
+        + (SELECTED_TODO_RESULT_RULE + "\n" if allow_completion else "")
         + "For material result kinds (validated_progress, repair_required, and "
         + ("validated_completion, " if allow_completion else "")
         + "replan_required), describe the path outcome. "

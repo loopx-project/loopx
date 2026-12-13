@@ -181,11 +181,11 @@ it does not prove a live model chose or executed a better experiment.
 ### LoopX: correction transport, recovery and visible evidence
 
 Current workspace steering already persists the exact Session/Turn/text/request
-identity before dispatch. [`retainSteeringRequest`](../../apps/presentation/dashboard/src/features/personal-workspace/steering-recovery.ts)
-checks persistent readback; the [composer](../../apps/presentation/dashboard/src/features/personal-workspace/personal-workspace-page.tsx)
+identity before dispatch. [`retainSteeringRequest`](../../deprecated/dashboard/src/features/personal-workspace/steering-recovery.ts)
+checks persistent readback; the [composer](../../deprecated/dashboard/src/features/personal-workspace/personal-workspace-page.tsx)
 does not send if that fails, and an uncertain retry retains the original Turn
 even after completion. A confirmed non-delivery has a different recovery path.
-The [storage tests](../../apps/presentation/dashboard/src/features/personal-workspace/steering-recovery.test.mjs)
+The [storage tests](../../deprecated/dashboard/src/features/personal-workspace/steering-recovery.test.mjs)
 cover reload, a silently dropped write and another conversation's unsaved draft.
 This closes a transport-identity gap, not evidence that the model changed its plan.
 
@@ -197,7 +197,7 @@ still qualify; unknown prepared effects use their original readback path.
 keeps context adoption separate from lease transfer and dependency eligibility.
 Resuming context is not authorization to repeat an ambiguous external effect.
 
-The [team correction view](../../apps/presentation/dashboard/src/features/personal-workspace/goal-team-episode.tsx)
+The [team correction view](../../deprecated/dashboard/src/features/personal-workspace/goal-team-episode.tsx)
 follows explicit `revises`, `responds_to` and downstream `uses` relationships,
 checks artifact versions on demand and keeps missing adoption visible. It is a
 real companion surface, but does not consume every `stride_decision` as a
@@ -738,7 +738,7 @@ Preserve that acceptance contract throughout this episode:
    Packaged frontend and CLI should distinguish queued, delivered, adopted and
    validated facts, and expose missing/stale evidence without a success badge.
 
-The existing [correction evidence view](../../apps/presentation/dashboard/src/features/personal-workspace/goal-team-episode.tsx)
+The existing [correction evidence view](../../deprecated/dashboard/src/features/personal-workspace/goal-team-episode.tsx)
 can inspect explicit artifact/review/revision/adoption relationships. It is not
 a universal visual history of every stride decision. A missing frontend
 attachment/retry or decision-to-artifact connection remains companion work in

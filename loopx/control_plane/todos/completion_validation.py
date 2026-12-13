@@ -306,31 +306,35 @@ def _run_declared_completion_validation(
         else _COMPLETION_VALIDATION_TIMEOUT_SECONDS
     )
     label = validation_label or "todo completion validation"
-    workspace, workspace_failure = _resolve_completion_validation_workspace(
-        registry_path=registry_path,
-        goal_id=goal_id,
-        task_repository=task_repository,
-        delivery_workspace=delivery_workspace,
-        validation_workspace_path=validation_workspace_path,
-        label=label,
-    )
+    def resolve_workspace():
+        return _resolve_completion_validation_workspace(
+            registry_path=registry_path,
+            goal_id=goal_id,
+            task_repository=task_repository,
+            delivery_workspace=delivery_workspace,
+            validation_workspace_path=validation_workspace_path,
+            label=label,
+        )
+
+    workspace, workspace_failure = resolve_workspace()
     if workspace_failure is not None:
         return workspace_failure
     assert workspace is not None
     try:
-        if validation_argv is not None:
-            return run_caller_validation(
-                workspace,
-                validation_argv=validation_argv,
-                validation_label=label,
-                timeout_seconds=timeout_seconds,
-            )
-        return run_caller_validation(
+        receipt = run_caller_validation(
             workspace,
-            validation_command=str(validation_command),
+            validation_argv=validation_argv,
+            validation_command=None if validation_argv is not None else str(validation_command),
             validation_label=label,
             timeout_seconds=timeout_seconds,
         )
+        # A successful command must still describe the revision that will
+        # receive credit. Never promote a changed or newly dirty checkout.
+        if receipt.get("passed") and task_repository and delivery_workspace is not None:
+            _, changed = resolve_workspace()
+            if changed is not None:
+                return changed
+        return receipt
     except subprocess.TimeoutExpired:
         return {
             "schema_version": CALLER_VALIDATION_RECEIPT_SCHEMA_VERSION,

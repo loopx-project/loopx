@@ -636,17 +636,18 @@ export function parseGoalTopicConnections(payload: unknown): GoalTopicConnection
   });
 }
 
-async function callBridge<T>(
+export async function callBridge<T>(
   token: string | undefined,
   corePath: string,
   init: RequestInit = {},
+  hostId?: string | null,
 ): Promise<T> {
   const headers: Record<string, string> = {
     'Accept-Language': localeTag(),
   };
   if (token) headers.Authorization = `Bearer ${token}`;
   if (init.body !== undefined) headers['Content-Type'] = 'application/json';
-  const res = await fetch(loopxApiPath(`/api/loopx${corePath}`), {
+  const res = await fetch(loopxApiPath(`/api/loopx${corePath}`, hostId), {
     ...init,
     headers: { ...headers, ...(init.headers as Record<string, string> | undefined) },
   });

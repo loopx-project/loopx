@@ -5,7 +5,7 @@ via subprocess invocations of `LOOPX_VERIFY_BIN` (defaulting to
 `[sys.executable, "-m", "loopx.entrypoint"]`), inspecting public JSON stdout
 envelopes, exit codes, and durable filesystem effects.
 
-Covers the five core quota-settlement invariants:
+Covers the seven core quota-settlement invariants:
 - VT-QUOTA-SETTLE-01: Full Turn admission (`quota should-run`) ->
   `refresh-state --settle-turn --settlement-receipt` -> single-debit settlement
   and idempotent replay (zero duplicate debit on retry).
@@ -24,6 +24,8 @@ Covers the five core quota-settlement invariants:
 - VT-QUOTA-SETTLE-06: Execution-loss closeout (`refresh-state --execution-loss-closeout`)
   after peer lease takeover commits no-spend settlement (`settled`, `no_spend=True`)
   and unblocks clean next-Turn admission without duplicate debit.
+- VT-QUOTA-SETTLE-07: Wrong-workspace closeout refusal retains owed recovery
+  under hostile `PATH` shadowing and settles once across File & SQLite.
 
 Zero internal `loopx.*` imports, zero monkeypatches, and zero internal helper
 assertions so the exact suite can run unchanged against a next-gen rewrite
@@ -1663,3 +1665,175 @@ def test_vt_quota_settle_06_execution_loss_closeout_and_clean_next_admission(
     assert rc_next == 0 and next_guard["normal_delivery_allowed"] is True, (next_guard, p_next.stderr)
     assert next_guard.get("unsettled_host_turn_recovery") is None
     assert len(_spend_run_rows(runtime_root, goal_id)) == 0
+
+
+def test_vt_quota_settle_07_worktree_recovery_hostile_path_and_storage_parity(
+    tmp_path: Path,
+) -> None:
+    """VT-QUOTA-SETTLE-07: Worktree delivery recovery, hostile-PATH launcher isolation, and storage parity."""
+    observed: dict[str, dict[str, Any]] = {}
+    for provider in ("file", "sqlite"):
+        sub = tmp_path / f"vt-qs-07-{provider}"
+        goal_id = f"vt-qs-07-{provider}"
+        agent_a = "vt-peer-a"
+        agent_b = "vt-peer-b"
+        turn_id = f"vt-qs-07-turn-{provider}"
+        project_dir, home_dir, _registry, runtime_root, base_args = _bootstrap_goal(
+            sub,
+            goal_id=goal_id,
+            agents=(agent_a, agent_b),
+            provider=provider,
+            init_git=True,
+            write_scopes=("docs/**",),
+        )
+        linked_wt = sub / f"delivery-wt-{provider}"
+        subprocess.run(
+            ["git", "worktree", "add", "--quiet", "--detach", str(linked_wt)],
+            cwd=project_dir,
+            check=True,
+        )
+        todo_id, lease, _claim_op = _add_and_claim_todo(
+            base_args,
+            goal_id=goal_id,
+            agent_id=agent_a,
+            text="Verify delivery worktree recovery and hostile PATH isolation.",
+            lease_key=f"vt-qs-07-lease-{provider}",
+            cwd=linked_wt,
+            home_dir=home_dir,
+            action_kind="implement",
+            required_write_scopes=("docs/**",),
+        )
+        binding = (
+            "--goal-id",
+            goal_id,
+            "--agent-id",
+            agent_a,
+            "--todo-id",
+            todo_id,
+            "--turn-instance-id",
+            turn_id,
+        )
+        rc_g, guard, p_g = _run_json(
+            *base_args,
+            "quota",
+            "should-run",
+            "--codex-app",
+            "--context-delivery",
+            "off",
+            *binding,
+            "--available-capability",
+            "filesystem_read",
+            cwd=linked_wt,
+            home_dir=home_dir,
+        )
+        assert rc_g == 0 and guard["normal_delivery_allowed"] is True, (guard, p_g.stderr)
+        identity = guard["heartbeat_receipt"]["settlement_identity"]
+
+        refresh_head = (
+            *base_args,
+            "refresh-state",
+            *binding,
+            "--classification",
+            "verified_worktree_recovery",
+            "--delivery-batch-scale",
+            "single_surface",
+            "--delivery-outcome",
+            "outcome_progress",
+            "--delivery-boundary",
+            "in_flight_continuation",
+            "--task-lease-idempotency-key",
+            str(lease["idempotency_key"]),
+            "--task-lease-expected-version",
+            str(lease["version"]),
+            "--no-global-sync",
+            "--suppress-external-sinks",
+        )
+        # Wrong workspace (canonical checkout) fails before settlement; valid writeback then enters spend_required.
+        rc_pre, pre_wrong, _ = _run_json(
+            *refresh_head,
+            "--delivery-workspace-path",
+            str(project_dir),
+            "--settle-turn",
+            "--settlement-receipt",
+            cwd=project_dir,
+            home_dir=home_dir,
+        )
+        assert rc_pre != 0 and pre_wrong["ok"] is False, pre_wrong
+        assert len(_spend_run_rows(runtime_root, goal_id)) == 0
+
+        recovery_head = (*refresh_head, "--delivery-workspace-path", str(linked_wt))
+        rc_owed, owed_out, p_owed = _run_json(
+            *recovery_head,
+            cwd=linked_wt,
+            home_dir=home_dir,
+        )
+        assert rc_owed == 0 and owed_out["settlement_progress"]["state"] == "spend_required", (
+            owed_out,
+            p_owed.stderr,
+        )
+        assert owed_out["settlement_owed"]["kind"] == "quota_spend"
+        assert len(_spend_run_rows(runtime_root, goal_id)) == 0
+
+        # Settling from canonical checkout preserves spend_required, workspace_guard, and settlement_owed.
+        rc_wrong, wrong_out, _ = _run_json(
+            *refresh_head,
+            "--delivery-workspace-path",
+            str(project_dir),
+            "--settle-turn",
+            "--settlement-receipt",
+            cwd=project_dir,
+            home_dir=home_dir,
+        )
+        assert rc_wrong != 0 and wrong_out["ok"] is False, wrong_out
+        assert wrong_out["settlement_progress"]["state"] == "spend_required", wrong_out
+        assert wrong_out["settlement_identity"] == identity
+        assert wrong_out["settlement_owed"]["command"] == owed_out["settlement_owed"]["command"]
+        ws_guard = wrong_out["quota_spend"]["workspace_guard"]
+        assert ws_guard["blocks_delivery"] is True
+        assert ws_guard["action"] == "return_to_delivery_worktree"
+        assert len(_spend_run_rows(runtime_root, goal_id)) == 0
+
+        # Hostile ambient `loopx` binary earlier in PATH must not hijack recovery settlement.
+        trap_bin = sub / "hostile-bin"
+        trap_bin.mkdir()
+        trap_exe = trap_bin / "loopx"
+        trap_exe.write_text("#!/bin/sh\nexit 73\n", encoding="utf-8")
+        trap_exe.chmod(0o700)
+        hostile_env = {"PATH": f"{trap_bin}{os.pathsep}{os.environ.get('PATH', '')}"}
+
+        recovery_cmd = (
+            *recovery_head,
+            "--settle-turn",
+            "--settlement-receipt",
+        )
+        rc_ok, settled, p_ok = _run_json(
+            *recovery_cmd,
+            cwd=linked_wt,
+            home_dir=home_dir,
+            extra_env=hostile_env,
+        )
+        assert rc_ok == 0 and settled["settlement_progress"]["state"] == "settled", (
+            settled,
+            p_ok.stderr,
+        )
+        assert settled["settlement_identity"] == identity
+        assert len(_spend_run_rows(runtime_root, goal_id)) == 1
+
+        rc_rep, replay, p_rep = _run_json(
+            *recovery_cmd,
+            cwd=linked_wt,
+            home_dir=home_dir,
+            extra_env=hostile_env,
+        )
+        assert rc_rep == 0 and replay["idempotent_replay"] is True, (replay, p_rep.stderr)
+        assert len(_spend_run_rows(runtime_root, goal_id)) == 1
+
+        observed[provider] = {
+            "wrong_state": wrong_out["settlement_progress"]["state"],
+            "ws_action": ws_guard["action"],
+            "settled_state": settled["settlement_progress"]["state"],
+            "replay_idempotent": replay["idempotent_replay"],
+            "spend_count": len(_spend_run_rows(runtime_root, goal_id)),
+        }
+
+    assert observed["file"] == observed["sqlite"], observed

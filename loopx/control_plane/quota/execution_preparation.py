@@ -4,7 +4,7 @@ import hashlib
 import json
 import shlex
 import stat
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import ExitStack, nullcontext, contextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -369,6 +369,9 @@ def quota_prepared_lease_receipt_fields(
         fields.update(prepared_lease_receipt_fields(
             preparation["lease_proof"], lease_epoch=preparation.get("lease_epoch"),
         ))
+    claim_epoch = preparation.get("claim_lease_epoch")
+    if preparation.get("state") == "claim_required" and type(claim_epoch) is int and claim_epoch > 0:
+        fields["claim_lease_epoch"] = claim_epoch
     return fields
 
 
@@ -465,6 +468,45 @@ def prepared_task_lease_proof(
     return dict(proof) if observed == prepared_lease else None
 
 
+@contextmanager
+def guard_prepared_heartbeat_lease(
+    *, runtime_root: Path, goal_id: str, todo_id: str | None, agent_id: str | None,
+    receipt_details: Mapping[str, Any],
+) -> Iterator[Callable[[], None] | None]:
+    """Keep the prepared lease current through publication of its guard."""
+    if not todo_id or not agent_id or not receipt_details.get("prepared_lease_key_sha256"):
+        yield None
+        return
+
+    prepared = {
+        key: receipt_details[key]
+        for key in ("prepared_lease_key_sha256", "prepared_lease_version", "prepared_lease_epoch")
+        if key in receipt_details
+    }
+
+    def _verify_prepared_lease() -> None:
+        try:
+            require_shadow_primary_write_allowed(runtime_root, goal_id)
+            current = active_task_lease_matches_prepared_receipt(
+                runtime_root=runtime_root, goal_id=goal_id, todo_id=todo_id, agent_id=agent_id,
+                prepared_lease=prepared, allow_same_generation_lease_renewal=False,
+            )
+        except (OSError, RuntimeError, TypeError, ValueError) as exc:
+            raise RefreshTaskLeaseUnavailable("Prepared execution authority could not be rechecked.") from exc
+        if not current:
+            raise RefreshTaskLeaseUnavailable("Prepared execution lease changed before guard publication.")
+
+    # Use the canonical lease writer's lock before taking the rollout append lock,
+    # and yield the same check so rollout append re-verifies expiry inside its lock.
+    with exclusive_mutation_file_lock(
+        shadow_maintenance_lock_target(runtime_root, goal_id),
+        timeout_seconds=0,
+        operation="heartbeat-prepared-lease-commit",
+    ), effect_runtime_request_scope():
+        _verify_prepared_lease()
+        yield _verify_prepared_lease
+
+
 def _recovery_lease_bound(
     *,
     prepared_lease: Mapping[str, Any] | None,
@@ -516,28 +558,34 @@ def _recovery_lease_bound(
     return prepared_lease == admitted_fields
 
 
-def _autonomous_replan_guard_bound(
-    *,
-    settlement: QuotaSettlementReadback,
-    current: Mapping[str, Any],
-    current_proof: Mapping[str, Any] | None,
-    requested_proof: Mapping[str, Any] | None,
+_NON_NORMAL_REPAIR_INTERACTION_MODES = frozenset({
+    "control_plane_self_repair", "boundary_projection_repair",
+    "capability_bridge_repair", "outcome_floor_recovery",
+})
+
+
+def _non_delivery_guard_bound(
+    *, settlement: QuotaSettlementReadback, current: Mapping[str, Any],
+    current_proof: Mapping[str, Any] | None, requested_proof: Mapping[str, Any] | None,
 ) -> bool:
-    """Allow semantic writeback for a todo-bound autonomous replan guard without execution leases."""
-    guard = settlement.semantic_replan_guard
-    receipt = settlement.heartbeat_receipt
+    """Allow writeback for todo-bound replan or non-normal repair guards omitted from execution_preparation."""
+    if current.get("state") not in {"ready", "claim_required"}:
+        return False
+    if requested_proof is not None and (current_proof is None or requested_proof != current_proof):
+        return False
+    guard, receipt = settlement.semantic_replan_guard, settlement.heartbeat_receipt
     details = receipt.get("details") if isinstance(receipt, Mapping) else None
+    if not isinstance(receipt, Mapping) or not isinstance(details, Mapping):
+        return False
+    if (
+        isinstance(guard, Mapping) and guard.get("scope") == "turn_guard"
+        and isinstance(guard.get("selected_obligation_id"), str) and bool(guard.get("selected_obligation_id"))
+        and receipt.get("status") == "autonomous_replan_required" and details.get("delivery_allowed") is not True
+    ):
+        return True
     return (
-        isinstance(guard, Mapping)
-        and guard.get("scope") == "turn_guard"
-        and isinstance(guard.get("selected_obligation_id"), str)
-        and bool(guard.get("selected_obligation_id"))
-        and isinstance(receipt, Mapping)
-        and receipt.get("status") == "autonomous_replan_required"
-        and isinstance(details, Mapping)
-        and details.get("delivery_allowed") is not True
-        and current.get("state") in {"ready", "claim_required"}
-        and (requested_proof is None or (current_proof is not None and requested_proof == current_proof))
+        details.get("closeout_required") is True and details.get("delivery_allowed") is True
+        and details.get("interaction_mode") in _NON_NORMAL_REPAIR_INTERACTION_MODES
     )
 
 
@@ -599,21 +647,30 @@ def _hard_lease_execution_bound(
         if prepared_lease == observed:
             return True
     if snapshot["todo"].get("status") == "done" and prepared_lease is None:
-        # Admitted with claim_required, so there is no prepared generation to
-        # compare. The completed-Todo check below requires this Turn's own
-        # completion receipt, which needed the Todo's lease to be written.
-        return True
+        if settlement.claim_lease_epoch is not None:
+            # A claim-only receipt covers the admitted generation and this Turn's
+            # canonical completion. Later lease generations need their own proof.
+            return (
+                current_proof is not None
+                and current.get("lease_epoch") == settlement.claim_lease_epoch
+                and settlement.completion_event is not None
+            )
+        if settlement.legacy_claim_only_admission:
+            # Older claim-only receipts did not record claim_lease_epoch, but
+            # settlement still requires this agent's retired lease and this
+            # Turn's canonical completion event.
+            return (
+                current_proof is not None
+                and settlement.completion_event is not None
+            )
+        return False
     if not todo_open and _recovery_lease_bound(
-        prepared_lease=prepared_lease,
-        requested_proof=requested_proof,
-        current_proof=current_proof,
-        settlement=settlement,
-        todo_id=todo_id,
-        agent_id=agent_id,
+        prepared_lease=prepared_lease, requested_proof=requested_proof, current_proof=current_proof,
+        settlement=settlement, todo_id=todo_id, agent_id=agent_id,
         validation_recovery_turn_instance_id=validation_recovery_turn_instance_id,
     ):
         return True
-    return not prepared_required and prepared_lease is None and _autonomous_replan_guard_bound(
+    return not prepared_required and prepared_lease is None and _non_delivery_guard_bound(
         settlement=settlement, current=current, current_proof=current_proof, requested_proof=requested_proof,
     )
 
@@ -677,12 +734,8 @@ def guard_first_writeback_execution(
                     raise RefreshTaskLeaseUnavailable("The Todo's original hard-lease authority is unavailable.")
                 if snapshot.get("handoff_mode") == "hard_lease":
                     if not _hard_lease_execution_bound(
-                        snapshot=snapshot,
-                        goal_id=goal_id,
-                        todo_id=todo_id,
-                        agent_id=agent_id,
-                        requested_proof=requested_proof,
-                        settlement=settlement,
+                        snapshot=snapshot, goal_id=goal_id, todo_id=todo_id, agent_id=agent_id,
+                        requested_proof=requested_proof, settlement=settlement,
                         allow_same_generation_lease_renewal=allow_same_generation_lease_renewal,
                         validation_recovery_turn_instance_id=validation_recovery_turn_instance_id,
                     ):

@@ -466,26 +466,49 @@ class StewardTurnHost:
         )
 
     def _task_lease_proof(
-        self, request: Mapping[str, object], lease: Mapping[str, object] | None
+        self,
+        request: Mapping[str, object],
+        lease: Mapping[str, object] | None,
+        *,
+        allow_settled_self_release: bool = False,
     ) -> dict[str, object]:
         from .steward_commands import native_command
 
         actor = as_mapping(request["actor"])
+        goal_id = str(actor["goal_id"])
+        todo_id = str(request["todo_id"])
         observed = as_optional_dict(
             as_mapping(
                 native_command(
                     self.controller,
-                    ["task-lease", "inspect", "--goal-id", str(actor["goal_id"]), "--todo-id", str(request["todo_id"])],
+                    ["task-lease", "inspect", "--goal-id", goal_id, "--todo-id", todo_id],
                 )
             ).get("lease")
         )
         if (
             not lease
             or not observed
-            or observed.get("status") != "active"
             or any(observed.get(key) != lease.get(key) for key in ("owner", "idempotency_key", "lease_epoch", "version"))
         ):
             raise ValueError("the original task execution lease changed")
+        status = observed.get("status")
+        if status != "active":
+            if not (allow_settled_self_release and status == "released"):
+                raise ValueError("the original task execution lease changed")
+            todo_lookup = as_mapping(
+                native_command(
+                    self.controller,
+                    ["todo", "list", "--goal-id", goal_id, "--todo-id", todo_id],
+                )
+            )
+            todo_row = as_optional_dict(todo_lookup.get("todo"))
+            if todo_row is None:
+                rows = todo_lookup.get("todos")
+                if isinstance(rows, list) and rows and isinstance(rows[0], Mapping):
+                    todo_row = dict(rows[0])
+            todo_status = str((todo_row or {}).get("status") or "").strip().lower()
+            if todo_status not in {"blocked", "done", "superseded", "deferred"}:
+                raise ValueError("the original task execution lease changed")
         return {
             "task_lease_idempotency_key": observed["idempotency_key"],
             "task_lease_expected_version": observed["version"],

@@ -11,7 +11,10 @@ import time
 
 import pytest
 
-from canonical_authority_fixture import initialize_canonical_authority, isolate_sqlite_runtime
+from tests.control_plane.canonical_authority_fixture import (
+    initialize_canonical_authority,
+    managed_module_sqlite_runtime,
+)
 from loopx.chat_actions import ChatActionService
 from loopx.chat_action_store import ChatActionStore
 from loopx.control_plane.work_items.governed_transition_proposal import (
@@ -29,10 +32,14 @@ from loopx.control_plane.coordination.local_authority_shadow_projection import c
 from loopx.control_plane.todos import provider_projection
 
 
+@pytest.fixture(autouse=True, scope="module")
+def _module_sqlite_runtime(tmp_path_factory: pytest.TempPathFactory):
+    with managed_module_sqlite_runtime(tmp_path_factory, prefix="team-plan-authority-"):
+        yield
+
+
 @pytest.fixture(params=["file", "sqlite"])
-def canonical_team(tmp_path, request, monkeypatch):
-    if request.param == "sqlite":
-        isolate_sqlite_runtime(tmp_path, monkeypatch)
+def canonical_team(tmp_path, request):
     runtime = tmp_path / "runtime"
     state = tmp_path / "state.md"
     state.write_text('# Goal\n\n## Agent Todo\n\n')
@@ -585,11 +592,10 @@ def test_capture_free_chat_recovers_committed_projection(canonical_team, capture
 
 
 @pytest.fixture
-def historical_team(tmp_path, monkeypatch):
+def historical_team(tmp_path):
     """Persist the original typed receipt without calling a retired writer."""
     from loopx.control_plane.effect_runtime import effect_runtime_result
 
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     runtime = tmp_path / "runtime"
     state = tmp_path / "state.md"
     state.write_text("# Goal\n\n## Agent Todo\n\n")

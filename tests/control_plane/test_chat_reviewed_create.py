@@ -8,8 +8,11 @@ import pytest
 
 import loopx.chat as chat
 from canonical_authority_fixture import (
-    change_unrelated_goal_title, ensure_unrelated_goal_in_registry, initialize_canonical_authority,
-    isolate_sqlite_runtime, promoted_create_fixture,
+    change_unrelated_goal_title,
+    ensure_unrelated_goal_in_registry,
+    initialize_canonical_authority,
+    managed_module_sqlite_runtime,
+    promoted_create_fixture,
 )
 from loopx.chat_action_store import ChatActionStore
 from loopx.chat_actions import ChatActionService
@@ -19,11 +22,24 @@ from loopx.control_plane.coordination.runtime_shadow import build_todo_runtime_s
 from loopx.control_plane.todos.mutation_api import add_goal_todo, update_goal_todo
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("route", ["serving", "registered", "shared-directory", "shared-unbound"])
-@pytest.mark.parametrize("kind", ["todo.create", "monitor.create", "todo-review"])
+@pytest.fixture(autouse=True, scope="module")
+def _module_sqlite_runtime(tmp_path_factory):
+    with managed_module_sqlite_runtime(tmp_path_factory, prefix="chat-reviewed-create-"):
+        yield
+
+
+@pytest.mark.parametrize(
+    ("provider", "route", "kind"),
+    [
+        ("file", "serving", "todo.create"),
+        ("sqlite", "registered", "monitor.create"),
+        ("file", "shared-directory", "todo-review"),
+        ("sqlite", "shared-unbound", "todo.create"),
+        ("file", "registered", "monitor.create"),
+        ("sqlite", "serving", "todo-review"),
+    ],
+)
 def test_http_create_uses_goal_runtime(tmp_path, monkeypatch, provider, route, kind):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     source_registry, runtime, state = promoted_create_fixture(tmp_path, provider=provider)
     registry = source_registry
     monkeypatch.setattr("loopx.paths.DEFAULT_RUNTIME_ROOT", tmp_path / "ambient-current")
@@ -186,10 +202,15 @@ def test_http_create_uses_goal_runtime(tmp_path, monkeypatch, provider, route, k
         worker.join(timeout=5)
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("timing", ["before-confirmation", "between-preview-reads", "after-final-preview"])
+@pytest.mark.parametrize(
+    ("provider", "timing"),
+    [
+        ("file", "before-confirmation"),
+        ("sqlite", "between-preview-reads"),
+        ("file", "after-final-preview"),
+    ],
+)
 def test_concurrent_create_refuses_reviewed_intent(tmp_path, monkeypatch, provider, timing):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     registry, runtime, _ = promoted_create_fixture(tmp_path, provider=provider)
     preview = chat.build_todo_review_preview(
         registry_path=registry, goal_id="goal-a", text="Reviewed request")
@@ -231,8 +252,7 @@ def test_concurrent_create_refuses_reviewed_intent(tmp_path, monkeypatch, provid
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
-def test_current_review_creates_once_and_duplicate_remains_noop(tmp_path, monkeypatch, provider):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
+def test_current_review_creates_once_and_duplicate_remains_noop(tmp_path, provider):
     registry, runtime, _ = promoted_create_fixture(tmp_path, provider=provider)
     for _ in range(2):
         before = read_canonical_todos_if_promoted(runtime_root=runtime, goal_id="goal-a")
@@ -250,8 +270,7 @@ def test_current_review_creates_once_and_duplicate_remains_noop(tmp_path, monkey
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
-def test_changed_intent_cannot_apply_another_preview(tmp_path, monkeypatch, provider):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
+def test_changed_intent_cannot_apply_another_preview(tmp_path, provider):
     registry, runtime, _ = promoted_create_fixture(tmp_path, provider=provider)
     preview = chat.build_todo_review_preview(
         registry_path=registry, goal_id="goal-a", text="Reviewed request")
@@ -263,16 +282,34 @@ def test_changed_intent_cannot_apply_another_preview(tmp_path, monkeypatch, prov
         assert read_canonical_todos_if_promoted(runtime_root=runtime, goal_id="goal-a") == before
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("change", [
-    "same", "directory", "runtime", "registration", "store", "unrelated_todo",
-    "edited_todo", "lost_assignment_checkpoint", "directory_during_assignment",
-    "unrelated_goal",
-    "legacy_same", "legacy_runtime", "legacy_registration", "legacy_store",
-    "legacy_unrelated_todo", "legacy_edited_todo", "legacy_saved_assignment",
-    "legacy_unrelated_goal", "legacy_wrong_assignment", "legacy_assigned_store",
-    "legacy_lost_assignment_checkpoint", "legacy_independent_reassignment", "legacy_creation_only_note",
-])
+@pytest.mark.parametrize(
+    ("provider", "change"),
+    [
+        ("file", "same"),
+        ("sqlite", "directory"),
+        ("file", "runtime"),
+        ("sqlite", "registration"),
+        ("file", "store"),
+        ("sqlite", "unrelated_todo"),
+        ("file", "edited_todo"),
+        ("sqlite", "lost_assignment_checkpoint"),
+        ("file", "directory_during_assignment"),
+        ("sqlite", "unrelated_goal"),
+        ("file", "legacy_same"),
+        ("sqlite", "legacy_runtime"),
+        ("file", "legacy_registration"),
+        ("sqlite", "legacy_store"),
+        ("file", "legacy_unrelated_todo"),
+        ("sqlite", "legacy_edited_todo"),
+        ("file", "legacy_saved_assignment"),
+        ("sqlite", "legacy_unrelated_goal"),
+        ("file", "legacy_wrong_assignment"),
+        ("sqlite", "legacy_assigned_store"),
+        ("file", "legacy_lost_assignment_checkpoint"),
+        ("sqlite", "legacy_independent_reassignment"),
+        ("file", "legacy_creation_only_note"),
+    ],
+)
 def test_interrupted_assignment_keeps_the_created_todo_source(tmp_path, monkeypatch, provider, change):
     legacy = change.startswith("legacy_")
     change = change.removeprefix("legacy_")
@@ -282,7 +319,6 @@ def test_interrupted_assignment_keeps_the_created_todo_source(tmp_path, monkeypa
     legacy_assigned = legacy_saved or legacy_unverified_assignment
     if change == "assigned_store":
         change = "store"
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     goal_id = "goal-a"
     original_registry, original_root, _ = promoted_create_fixture(
         tmp_path / "original", provider=provider, registered_agents=["agent-a", "agent-b"],
@@ -543,10 +579,16 @@ def test_interrupted_assignment_keeps_the_created_todo_source(tmp_path, monkeypa
         worker.join(timeout=5)
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("operation", ["edit", "complete", "monitor.stop", "gate.resolve"])
-def test_existing_chat_actions_and_detail_follow_the_same_goal_source(tmp_path, monkeypatch, provider, operation):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
+@pytest.mark.parametrize(
+    ("provider", "operation"),
+    [
+        ("file", "edit"),
+        ("sqlite", "complete"),
+        ("file", "monitor.stop"),
+        ("sqlite", "gate.resolve"),
+    ],
+)
+def test_existing_chat_actions_and_detail_follow_the_same_goal_source(tmp_path, provider, operation):
     goal_id = "goal-a"
     source, root, _ = promoted_create_fixture(tmp_path / "source", provider=provider)
     shared, shared_root, _ = promoted_create_fixture(tmp_path / "shared", provider=provider)

@@ -25,7 +25,7 @@ shared presentation owner. Missing record times stay unknown.
 Either an append-only `explore-result-log.jsonl`, or one of the captured-event
 wrappers in the [three-checkpoint reproduction guide](../personal-workspace-browser/research-history.md).
 The Portfolio example is
-`apps/presentation/dashboard/src/data/fixtures/edgebench-research-history.json`.
+`deprecated/dashboard/src/data/fixtures/edgebench-research-history.json`.
 
 ```sh
 node --no-warnings --experimental-strip-types examples/research-history-lark/board.mts \

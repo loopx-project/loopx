@@ -652,7 +652,7 @@ def test_goal_create_without_a_session_returns_the_managed_agent_address(tmp_pat
             "normalized_parameters": {"goal_id": "goal-ws-missing", "title": "Missing", "objective": "Test",
                                       "agent_id": "codex", "open_session": False, "workspace_path": str(project / "nope")},
         })
-        assert status == 400, missing_dir
+        assert status == 400 and missing_dir["error_code"] == "invalid_action_preview", missing_dir
 
         # Directory outside configured --scan-path is strictly rejected (default deny).
         status, outside_res = request("/api/actions/preview", {
@@ -662,7 +662,7 @@ def test_goal_create_without_a_session_returns_the_managed_agent_address(tmp_pat
                                       "agent_id": "codex", "open_session": False,
                                       "workspace_ref": goal_workspace_ref(outside_dir), "workspace_path": str(outside_dir)},
         })
-        assert status == 400, outside_res
+        assert status == 400 and outside_res["error_code"] == "workspace_not_granted", outside_res
         assert not (outside_dir / ".loopx").exists()
 
         # Symlink inside workspace_roots pointing outside is also strictly rejected.

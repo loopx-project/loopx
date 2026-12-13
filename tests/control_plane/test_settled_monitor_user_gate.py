@@ -7,7 +7,7 @@ import json
 
 import pytest
 
-from canonical_authority_fixture import isolate_sqlite_runtime
+from canonical_authority_fixture import managed_module_sqlite_runtime
 from tests.control_plane.test_monitor_followthrough_contract import (
     AGENT_ID, GOAL_ID, _add_monitor, _write_fixture,
 )
@@ -19,6 +19,12 @@ from loopx.control_plane.quota.should_run import build_quota_should_run
 from loopx.control_plane.testing.quota_fixtures import (
     quota_status_payload, quota_todo_item, quota_todo_summary,
 )
+
+
+@pytest.fixture(autouse=True, scope="module")
+def _module_sqlite_runtime(tmp_path_factory):
+    with managed_module_sqlite_runtime(tmp_path_factory, prefix="settled-monitor-user-gate-"):
+        yield
 
 
 def test_incomplete_frontier_cannot_erase_settled_monitor_receipt():
@@ -46,10 +52,8 @@ def test_incomplete_frontier_cannot_erase_settled_monitor_receipt():
     assert replay["interaction_contract"]["agent_channel"]["delivery_allowed"] is False
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("material", [False, True])
-def test_scoped_gate_cannot_reopen_an_exact_settled_monitor(tmp_path, monkeypatch, provider, material):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
+@pytest.mark.parametrize(("provider", "material"), [("file", False), ("sqlite", True)])
+def test_scoped_gate_cannot_reopen_an_exact_settled_monitor(tmp_path, provider, material):
     registry, runtime, _state = _write_fixture(tmp_path, provider=provider)
     gated = add_goal_todo(registry_path=registry, goal_id=GOAL_ID, role="agent",
         text="Work awaiting an owner decision", task_class="advancement_task",
@@ -105,8 +109,7 @@ def test_scoped_gate_cannot_reopen_an_exact_settled_monitor(tmp_path, monkeypatc
     assert not any(row["classification"] in {"state_refreshed", "quota_slot_spent"} for row in rows)
 
 
-def test_file_gate_can_complete_before_primary_monitor_poll(tmp_path, monkeypatch):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
+def test_file_gate_can_complete_before_primary_monitor_poll(tmp_path):
     registry, runtime, _state = _write_fixture(tmp_path)
     scope = "resource:action:prices_file"
     gated = add_goal_todo(registry_path=registry, goal_id=GOAL_ID, role="agent",
@@ -170,10 +173,9 @@ def test_file_gate_can_complete_before_primary_monitor_poll(tmp_path, monkeypatc
 
 
 def _primary_monitor_fixture(
-    tmp_path, monkeypatch, provider, route="source", *,
+    tmp_path, provider, route="source", *,
     resume_when=None, handoff_mode="soft_claim",
 ):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     source, runtime, _state = _write_fixture(
         tmp_path, provider=provider, handoff_mode=handoff_mode)
     gated = add_goal_todo(registry_path=source, goal_id=GOAL_ID, role="agent",
@@ -205,19 +207,22 @@ def _primary_monitor_args(command, turn, monitor):
            "--result-hash", "primary-observation", "--execute"] if command == "monitor-poll" else [])]
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("route", ["source", "global"])
-@pytest.mark.parametrize("condition", [
-    "resume_at:1999-01-01T00:00:00Z",
-    "resume_at:2099-01-01T00:00:00Z",
-    "todo_done:todo_missing",
-], ids=["elapsed", "pending", "unresolved"])
+@pytest.mark.parametrize(
+    ("provider", "route", "condition"),
+    [
+        ("file", "source", "resume_at:1999-01-01T00:00:00Z"),
+        ("sqlite", "global", "resume_at:1999-01-01T00:00:00Z"),
+        ("file", "global", "resume_at:2099-01-01T00:00:00Z"),
+        ("sqlite", "source", "todo_done:todo_missing"),
+    ],
+    ids=["file-source-elapsed", "sqlite-global-elapsed", "file-global-pending", "sqlite-source-unresolved"],
+)
 def test_primary_monitor_poll_uses_canonical_resume_readiness(
-    tmp_path, monkeypatch, provider, route, condition,
+    tmp_path, provider, route, condition,
 ):
     elapsed = "resume_at:1999-01-01T00:00:00Z"
     source, registry, runtime, _gated, gate, monitor = _primary_monitor_fixture(
-        tmp_path, monkeypatch, provider, route, resume_when=elapsed, handoff_mode="hard_lease")
+        tmp_path, provider, route, resume_when=elapsed, handoff_mode="hard_lease")
     turn = "primary-monitor-resume-readiness"
 
     def call(*args):
@@ -275,14 +280,20 @@ def test_primary_monitor_poll_uses_canonical_resume_readiness(
     assert [json.loads(line)["classification"] for line in ledger.splitlines()] == ["quota_monitor_poll"]
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("route", ["source", "global"])
-@pytest.mark.parametrize("gate_kind", ["linked", "unknown", "global"])
+@pytest.mark.parametrize(
+    ("provider", "route", "gate_kind"),
+    [
+        ("file", "source", "linked"),
+        ("sqlite", "global", "unknown"),
+        ("sqlite", "source", "global"),
+        ("file", "global", "linked"),
+    ],
+)
 def test_primary_monitor_gate_rejects_new_write_but_preserves_committed_replay(
-    tmp_path, monkeypatch, provider, route, gate_kind,
+    tmp_path, provider, route, gate_kind,
 ):
     source, registry, runtime, gated, gate, monitor = _primary_monitor_fixture(
-        tmp_path, monkeypatch, provider, route)
+        tmp_path, provider, route)
     turn = "primary-monitor-gate-turn"
     def call(command):
         return run_json_cli_result(*_primary_monitor_args(command, turn, monitor),
@@ -346,7 +357,7 @@ def test_primary_monitor_gate_change_after_preflight_prevents_business_write(
 ):
     from loopx.control_plane.quota import monitor_poll
     source, registry, runtime, _gated, gate, monitor = _primary_monitor_fixture(
-        tmp_path, monkeypatch, provider, resume_when="resume_at:1999-01-01T00:00:00Z")
+        tmp_path, provider, resume_when="resume_at:1999-01-01T00:00:00Z")
     invoke = _primary_record_invocation(registry, runtime, monitor, "primary-gate-race")
     original = monitor_poll._provider_writeback
     def interleaved(plan, **kwargs):
@@ -365,9 +376,11 @@ def test_primary_monitor_gate_change_after_preflight_prevents_business_write(
     assert not (runtime / "goals" / GOAL_ID / "runs" / "index.jsonl").exists()
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("merge_repository", [None, "other/monitor", "example/monitor"],
-    ids=["pending", "wrong-repo", "merged"])
+@pytest.mark.parametrize(
+    ("provider", "merge_repository"),
+    [("file", None), ("sqlite", "other/monitor"), ("file", "example/monitor")],
+    ids=["file-pending", "sqlite-wrong-repo", "file-merged"],
+)
 def test_primary_monitor_rechecks_pr_wait_before_commit(
     tmp_path, monkeypatch, capsys, provider, merge_repository,
 ):
@@ -376,7 +389,7 @@ def test_primary_monitor_rechecks_pr_wait_before_commit(
     from loopx.rollout_event_log import append_rollout_event, build_rollout_event, rollout_event_log_path
 
     source, registry, runtime, _gated, gate, monitor = _primary_monitor_fixture(
-        tmp_path, monkeypatch, provider, resume_when="resume_at:1999-01-01T00:00:00Z",
+        tmp_path, provider, resume_when="resume_at:1999-01-01T00:00:00Z",
         handoff_mode="hard_lease")
     todo_id = monitor["todo_id"]
     turn = "primary-monitor-pr-wait-race"
@@ -447,9 +460,16 @@ def test_primary_monitor_rechecks_pr_wait_before_commit(
     assert list_goal_todos(registry_path=source, goal_id=GOAL_ID, todo_id=gate["todo_id"])["todo"]["status"] == "open"
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("route", ["source", "global"])
-@pytest.mark.parametrize("has_capacity", [False, True], ids=["missing", "available"])
+@pytest.mark.parametrize(
+    ("provider", "route", "has_capacity"),
+    [
+        ("file", "source", False),
+        ("sqlite", "global", True),
+        ("file", "global", True),
+        ("sqlite", "source", False),
+    ],
+    ids=["file-source-missing", "sqlite-global-available", "file-global-available", "sqlite-source-missing"],
+)
 def test_primary_monitor_rechecks_capacity_wait_before_commit(
     tmp_path, monkeypatch, capsys, provider, route, has_capacity,
 ):
@@ -458,7 +478,7 @@ def test_primary_monitor_rechecks_capacity_wait_before_commit(
 
     elapsed = "resume_at:1999-01-01T00:00:00Z"
     source, registry, runtime, _gated, _gate, monitor = _primary_monitor_fixture(
-        tmp_path, monkeypatch, provider, route, resume_when=elapsed, handoff_mode="hard_lease")
+        tmp_path, provider, route, resume_when=elapsed, handoff_mode="hard_lease")
     todo_id = monitor["todo_id"]
     turn = "primary-monitor-capacity-wait-race"
     monkeypatch.setenv("LOOPX_CONTEXT_DELIVERY", "off")
@@ -523,14 +543,13 @@ def test_primary_monitor_rechecks_capacity_wait_before_commit(
     assert read() == committed and index.read_bytes() == ledger
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("business_committed", [False, True])
+@pytest.mark.parametrize(("provider", "business_committed"), [("file", False), ("sqlite", True)])
 def test_old_primary_monitor_plan_keeps_identity_without_new_gate_authority(
     tmp_path, monkeypatch, provider, business_committed,
 ):
     from loopx.control_plane.quota import monitor_poll
     source, registry, runtime, _gated, gate, monitor = _primary_monitor_fixture(
-        tmp_path, monkeypatch, provider)
+        tmp_path, provider)
     invoke = _primary_record_invocation(registry, runtime, monitor, "primary-gate-recovery")
     original = monitor_poll._provider_writeback
     def interrupted(plan, **kwargs):

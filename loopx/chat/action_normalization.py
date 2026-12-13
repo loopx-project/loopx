@@ -18,6 +18,10 @@ from ..registry import registry_goals
 _AUTHORITY_PRINCIPAL = re.compile(r"^[a-z][a-z0-9._-]{0,30}:[A-Za-z0-9._:-]{1,200}$")
 
 
+class WorkspaceNotGranted(ValueError):
+    """The supplied directory exists but is outside all configured roots."""
+
+
 class ChatActionNormalizationMixin:
     """Normalize typed action inputs without owning effects or persistence."""
 
@@ -721,7 +725,7 @@ class ChatActionNormalizationMixin:
                     raise ValueError("workspace_path must be an existing directory")
                 allowed_root = self._match_configured_workspace_root(resolved_path)
                 if allowed_root is None:
-                    raise ValueError(
+                    raise WorkspaceNotGranted(
                         "workspace_path must lie within a server-configured workspace root (--scan-path)"
                     )
                 expected_ref = goal_workspace_ref(resolved_path)

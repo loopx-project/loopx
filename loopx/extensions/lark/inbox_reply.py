@@ -1519,16 +1519,21 @@ def send_lark_inbox_message(
     project: str | Path,
     config_path: str | Path,
     text: str,
+    content_format: str = "text",
+    delivery_id: str | None = None,
     execute: bool = False,
     provider_preflight: bool = False,
     runner: CommandRunner = _default_runner,
     before_send: Callable[[str], Mapping[str, Any]] | None = None,
+    short_message_limit: int | None = DEFAULT_LARK_TEXT_LIMIT,
 ) -> dict[str, Any]:
     """Send one verified chat-root message through the configured inbox bot.
 
     A chat-root notification keeps the compact self-imposed length: it is a
     notice on the channel, not an answer, and the reader expects it to stay
-    short.
+    short. Structured full-body callers (such as periodic reports) may pass
+    ``short_message_limit=None`` and ``content_format="markdown"`` to reuse
+    provider-bounded multi-part Markdown post delivery.
     """
 
     result = _deliver_lark_inbox_outbound(
@@ -1536,13 +1541,19 @@ def send_lark_inbox_message(
         config_path=config_path,
         message_id=None,
         text=text,
+        content_format=content_format,
+        delivery_id=delivery_id,
         execute=execute,
         provider_preflight=provider_preflight,
         runner=runner,
         before_send=before_send,
-        short_message_limit=DEFAULT_LARK_TEXT_LIMIT,
+        short_message_limit=short_message_limit,
     )
     result["schema_version"] = "lark_outbound_message_v0"
+    result.setdefault(
+        "content_format",
+        "markdown" if content_format == "markdown" and not expected_lark_mention_identities(text) else "text",
+    )
     blocker = result.get("blocker")
     if isinstance(blocker, str):
         result["blocker"] = blocker.replace(

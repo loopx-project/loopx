@@ -8,9 +8,15 @@ import { loopxApiPath } from './host-url';
  * being dropped, so a newer core never renders as silence.
  */
 
+export interface ChatImage {
+  name: string;
+  data_url: string;
+}
+
 /** One stored message of the manager conversation, as the session snapshot serves it. */
 export interface ManagerMessage {
   origin?: 'native_loopx';
+  images?: ChatImage[];
   id: string;
   role: 'user' | 'agent' | 'error';
   text: string;
@@ -88,6 +94,8 @@ export interface ManagerCapabilities {
   selectedAgentId: string | null;
   runtimeProfile: 'trusted_owner' | 'restricted' | null;
   selectionPolicy: 'preferred' | 'pinned' | 'flexible' | null;
+  endpointSource?: string | null;
+  configuredEndpoint?: string | null;
   eligibleEndpoints: string[];
   adapters: ManagerAdapter[];
   /** Available adapters the person can switch the steward to under the current policy. */
@@ -95,6 +103,62 @@ export interface ManagerCapabilities {
 }
 
 export const TRUSTED_OWNER_ENDPOINTS = new Set(['codex', 'antigravity']);
+
+export interface StewardHostContainerEnv {
+  search?: string;
+  hash?: string;
+  userAgent?: string;
+  hostContainer?: string | null;
+  hasAntigravityGlobal?: boolean;
+}
+
+/** Detect whether Workbench is mounted inside an Antigravity plugin/webview container. */
+export function detectStewardHostContainer(env?: StewardHostContainerEnv): 'antigravity' | null {
+  const hostAttr = env?.hostContainer ?? (typeof document !== 'undefined' ? document.documentElement?.dataset?.hostContainer : null);
+  if (typeof hostAttr === 'string' && hostAttr.trim().toLowerCase() === 'antigravity') return 'antigravity';
+
+  const hasGlobal = env?.hasAntigravityGlobal ?? (
+    typeof window !== 'undefined'
+    && Boolean((window as unknown as Record<string, unknown>).__ANTIGRAVITY__)
+  );
+  if (hasGlobal) return 'antigravity';
+
+  const search = env?.search ?? (typeof window !== 'undefined' ? window.location?.search ?? '' : '');
+  const hash = env?.hash ?? (typeof window !== 'undefined' ? window.location?.hash ?? '' : '');
+  for (const raw of [search, hash.includes('?') ? hash.slice(hash.indexOf('?')) : '']) {
+    if (!raw) continue;
+    try {
+      const params = new URLSearchParams(raw.startsWith('?') ? raw : `?${raw}`);
+      for (const key of ['host', 'container', 'host_container']) {
+        if (params.get(key)?.trim().toLowerCase() === 'antigravity') return 'antigravity';
+      }
+    } catch {
+      // Ignore malformed query/hash fragments.
+    }
+  }
+
+  const ua = env?.userAgent ?? (typeof navigator !== 'undefined' ? navigator.userAgent ?? '' : '');
+  if (/\bAntigravity\b/i.test(ua)) return 'antigravity';
+  return null;
+}
+
+/**
+ * When opening the steward fails because the unconfigured shipped default (codex) is not installed,
+ * return the ready Antigravity adapter for one automatic recovery attempt. Never overrides an
+ * explicit machine configuration, pinned policy, or explicit user agent selection.
+ */
+export function selectUnconfiguredStewardAutoRecovery(
+  cause: unknown,
+  capabilities: ManagerCapabilities | null,
+  explicitlySelectedAgent?: string,
+): ManagerAdapter | null {
+  if (explicitlySelectedAgent || !capabilities) return null;
+  if (!(cause instanceof ManagerError) || cause.code !== 'agent_endpoint_unavailable') return null;
+  if (capabilities.selectionPolicy === 'pinned') return null;
+  if (capabilities.endpointSource !== 'product_default') return null;
+  if (capabilities.configuredEndpoint) return null;
+  return capabilities.availableAlternatives.find(a => a.available && a.agentId === 'antigravity') ?? null;
+}
 
 async function call<T>(token: string | undefined, path: string, init: RequestInit = {}): Promise<T> {
   const res = await fetch(loopxApiPath(path), {
@@ -114,9 +178,13 @@ export async function openManagerSession(
   token: string | undefined,
   signal?: AbortSignal,
   agentId?: string,
+  hostContainer: 'antigravity' | null = detectStewardHostContainer(),
 ): Promise<{ sessionId: string; messages: ManagerMessage[]; activeTurn: ManagerActiveTurn | null; historyPage: ManagerHistoryPage | null }> {
   const created = await call<{ session_id: string }>(token, '/api/loopx/api/chat/sessions', {
-    method: 'POST', body: JSON.stringify({ context_kind: 'manager', ...(agentId ? { agent_id: agentId } : {}) }), signal,
+    method: 'POST',
+    headers: !agentId && hostContainer ? { 'X-LoopX-Host-Container': hostContainer } : undefined,
+    body: JSON.stringify({ context_kind: 'manager', ...(agentId ? { agent_id: agentId } : {}) }),
+    signal,
   });
   if (!created.session_id) throw new ManagerError(502, 'bad_session_answer', 'the core did not name the manager session');
   const snapshot = await readManagerSessionSnapshot(token, created.session_id, signal);
@@ -129,15 +197,27 @@ export async function openManagerSession(
 }
 
 /** Read the core's adapter readiness and steward channel policy when opening the steward fails. */
-export async function readManagerCapabilities(token: string | undefined, failedAgentId?: string | null, signal?: AbortSignal): Promise<ManagerCapabilities | null> {
+export async function readManagerCapabilities(
+  token: string | undefined,
+  failedAgentId?: string | null,
+  signal?: AbortSignal,
+  hostContainer: 'antigravity' | null = detectStewardHostContainer(),
+): Promise<ManagerCapabilities | null> {
   try {
-    const raw = await call<Record<string, unknown>>(token, '/api/loopx/api/chat/capabilities', { signal });
+    const raw = await call<Record<string, unknown>>(token, '/api/loopx/api/chat/capabilities', {
+      headers: hostContainer ? { 'X-LoopX-Host-Container': hostContainer } : undefined,
+      signal,
+    });
     const manager = typeof raw.manager === 'object' && raw.manager !== null ? raw.manager as Record<string, unknown> : {};
     const runtime = typeof manager.runtime === 'object' && manager.runtime !== null ? manager.runtime as Record<string, unknown> : {};
     const binding = typeof manager.channel_binding === 'object' && manager.channel_binding !== null ? manager.channel_binding as Record<string, unknown> : {};
     const runtimeProfile = runtime.runtime_profile === 'trusted_owner' || runtime.runtime_profile === 'restricted' ? runtime.runtime_profile : null;
     const selectionPolicy = binding.selection_policy === 'preferred' || binding.selection_policy === 'pinned' || binding.selection_policy === 'flexible'
       ? binding.selection_policy : null;
+    const endpointSource = typeof binding.executor_endpoint_source === 'string' && binding.executor_endpoint_source
+      ? binding.executor_endpoint_source : null;
+    const configuredEndpoint = typeof binding.configured_endpoint === 'string' && binding.configured_endpoint
+      ? binding.configured_endpoint : null;
     const selectedAgentId = typeof binding.executor_endpoint === 'string' && binding.executor_endpoint ? binding.executor_endpoint : (failedAgentId ?? null);
     const eligibleEndpoints = Array.isArray(binding.eligible_endpoints)
       ? binding.eligible_endpoints.filter((x): x is string => typeof x === 'string' && x.length > 0) : [];
@@ -159,7 +239,7 @@ export async function readManagerCapabilities(token: string | undefined, failedA
     const availableAlternatives = selectionPolicy === 'pinned'
       ? []
       : adapters.filter(a => a.available && a.agentId !== excluded && (selectionPolicy !== 'flexible' || eligibleEndpoints.includes(a.agentId)));
-    return { selectedAgentId, runtimeProfile, selectionPolicy, eligibleEndpoints, adapters, availableAlternatives };
+    return { selectedAgentId, runtimeProfile, selectionPolicy, endpointSource, configuredEndpoint, eligibleEndpoints, adapters, availableAlternatives };
   } catch {
     return null;
   }
@@ -621,7 +701,17 @@ export async function readManagerHistory(token: string | undefined, sessionId: s
   return (await readManagerSessionSnapshot(token, sessionId, signal)).messages;
 }
 
-export function parseManagerHistory(raw: unknown): ManagerMessage[] {
+function chatImages(raw: unknown): ChatImage[] {
+  if (!Array.isArray(raw)) return [];
+  return raw.slice(0, 4).flatMap(row => {
+    const data = row?.data_url;
+    if (typeof data !== 'string' || data.length > 7_000_000
+      || !/^data:image\/(?:png|jpeg|gif|webp);base64,[a-zA-Z0-9+/=]+$/.test(data)) return [];
+    return [{ data_url: data, name: typeof row.name === 'string' ? row.name.slice(0, 180) : '' }];
+  });
+}
+
+export function parseManagerHistory(raw: unknown, includeImages = false): ManagerMessage[] {
   if (!Array.isArray(raw)) return [];
   const out: ManagerMessage[] = [];
   for (const item of raw) {
@@ -629,10 +719,12 @@ export function parseManagerHistory(raw: unknown): ManagerMessage[] {
     const record = item as Record<string, unknown>;
     const role = record.role === 'user' || record.role === 'agent' || record.role === 'error' ? record.role : null;
     const text = typeof record.text === 'string' ? record.text : '';
-    if (!role || !text.trim()) continue;
+    const images = includeImages && role === 'user' ? chatImages(record.attachments) : [];
+    if (!role || (!text.trim() && !images.length)) continue;
     out.push({
       id: String(record.message_id ?? ''),
       role, text,
+      ...(images.length ? { images } : {}),
       ...(record.origin === 'native_loopx' ? { origin: 'native_loopx' as const } : {}),
       createdAt: typeof record.created_at === 'string' ? record.created_at : null,
       turnId: typeof record.turn_id === 'string' ? record.turn_id : null,
@@ -642,9 +734,16 @@ export function parseManagerHistory(raw: unknown): ManagerMessage[] {
 }
 
 /** Submit a turn; the core answers 202 with the turn and its event stream. */
-export async function sendManagerTurn(token: string | undefined, sessionId: string, text: string, clientTurnId: string, signal?: AbortSignal): Promise<{ turnId: string; eventsPath: string }> {
+export async function sendManagerTurn(
+  token: string | undefined, sessionId: string, text: string, clientTurnId: string,
+  signal?: AbortSignal, attachments?: ChatImage[],
+): Promise<{ turnId: string; eventsPath: string }> {
   const accepted = await call<{ turn_id?: string; events_url?: string }>(token, `/api/loopx/api/chat/sessions/${encodeURIComponent(sessionId)}/turns`, {
-    method: 'POST', body: JSON.stringify({ message: text, client_turn_id: clientTurnId }), signal,
+    method: 'POST', signal,
+    body: JSON.stringify({
+      message: text, client_turn_id: clientTurnId,
+      ...(attachments?.length ? { attachments: attachments.map((image, i) => ({ ...image, id: clientTurnId + '-' + i })) } : {}),
+    }),
   });
   if (!accepted.turn_id || !accepted.events_url) throw new ManagerError(502, 'bad_turn_answer', 'the core did not name the turn');
   return { turnId: accepted.turn_id, eventsPath: proxyPathOfCorePath(accepted.events_url) };

@@ -1,3 +1,4 @@
+import { blockedCloseout, hasBlockedCloseout } from "./blocked_closeout.ts";
 import { normalizeHostFailure, hostFailureRetryCheck } from "./host_failure.ts";
 import transactionContract from "../turn_transaction_contract.json" with {
   type: "json",
@@ -170,7 +171,7 @@ export function journalPhaseViolation(
     return "Stopped Turn journal must end after validation";
   }
   if (status === "scheduler_action_required" && completedPhases.length !== 5) {
-    return "Scheduler-pending Turn journal must end after quota spend";
+    return "Scheduler-pending Turn journal must end after settlement";
   }
   if (status === "in_progress" && completedPhases.length > 5) {
     return "In-progress Turn journal cannot claim scheduler completion";
@@ -351,7 +352,8 @@ function recoveryResumePhase(
   if (journalStatus === "failed" && transactionPhases.includes(failedPhase)) {
     return failedPhase;
   }
-  if (journalStatus === "scheduler_action_required") return "scheduler_apply";
+  if (journalStatus === "scheduler_action_required"
+      || (completedPhases.length === 4 && asObject(journal.writeback).quota_closeout != null)) return "scheduler_apply";
   return transactionPhases[completedPhases.length] ?? null;
 }
 
@@ -768,8 +770,15 @@ export function interpretTurnJournalEffect(
   let phasesFormOrderedPrefix = false;
   if (Array.isArray(journal.completed_phases)) {
     completedPhases = journal.completed_phases.map(stringifyPhase);
-    phasesFormOrderedPrefix = completedPhases.every(
-      (phase, index) => transactionPhases[index] === phase,
+    const writeback = asObject(journal.writeback);
+    const proof = writeback.quota_closeout != null || completedPhases.includes(blockedCloseout);
+    const bound = proof ? settlementIdentityFromPlan(transaction).value : null;
+    const verified = !!bound && journal.quota_spend == null && journal.terminal_closeout == null
+      && journal.effect_attempts == null && completedPhases.includes("durable_writeback")
+      && hasBlockedCloseout(bound, hostResult, writeback);
+    phasesFormOrderedPrefix = (!proof || verified) && completedPhases.every(
+      (phase, index) => (verified && transactionPhases[index] === "quota_spend"
+        ? blockedCloseout : transactionPhases[index]) === phase,
     );
     if (!phasesFormOrderedPrefix) {
       violations.push("completed_phases_not_ordered_prefix");

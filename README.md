@@ -568,7 +568,7 @@ its own policy and authority checks before proposing a transition.
 | Goal state and status | Tracks active state, todos, claims, gates, evidence, run history, and first-screen attention. | `loopx status`, `loopx diagnose`, `loopx review-packet` |
 | Quota and interaction contract | Decides whether a turn should deliver, ask, wait, self-repair, or stay quiet. | `loopx quota should-run`, [quota allocation](docs/quota-allocation.md) |
 | Agent runtime bridges | Keeps Codex App, Codex CLI, Claude Code, and generic workers aligned with the same guard. | `loopx heartbeat-prompt`, `loopx codex-cli-bootstrap-message`, `loopx worker-bridge` |
-| Operator surfaces | Renders compact status without making the browser the state authority. | `loopx serve-status`, [dashboard](apps/presentation/dashboard/README.md) |
+| Operator surfaces | Renders compact status without making the browser the state authority. | `loopx serve-status`, [dashboard](deprecated/dashboard/README.md) |
 | Session dash | Starts a live single-page panel that tracks fleet progress: sessions, their goals, and each goal's status/todo progress, with result statistics; auto-refreshes in place. | `loopx dash`, [session dash design](docs/product/surfaces/session-dash-panel-design.md) |
 | External projections | Projects todos and gates into collaboration surfaces while LoopX remains authoritative. | `loopx lark-kanban`, [Lark Kanban adapter](docs/integrations/lark-kanban-control-plane-adapter.md) |
 | Domain capabilities | Packages repeatable work lanes such as issue fixing, content operations, value connector planning, ML experiment advice, benchmark evidence, and Explore. | `loopx issue-fix`, `loopx content-ops`, `loopx value-connectors`, `loopx ml-experiment`, `loopx benchmark`, [Explore](loopx/capabilities/explore/README.md) |
@@ -709,7 +709,7 @@ the runnable same-host example from the earlier cross-runtime design sketch.
 
 ### App and Projection Paths
 
-- Local read-first UI: [dashboard guide](apps/presentation/dashboard/README.md)
+- Local read-first UI: [dashboard guide](deprecated/dashboard/README.md)
 - Public product overview: [public homepage](https://loopx-project.github.io/loopx/)
 - Documentation portal: [hosted docs](https://loopx-project.github.io/loopx/docs/)
 - Feishu/Lark projection: [Lark Kanban adapter](docs/integrations/lark-kanban-control-plane-adapter.md)
@@ -808,7 +808,7 @@ deeper documents and versioned protocols.
 - [Quota Allocation](docs/quota-allocation.md) and
   [Heartbeat Automation Prompt](docs/heartbeat-automation-prompt.md): scheduler
   eligibility, spend, and scheduled continuation.
-- [Dashboard](apps/presentation/dashboard/README.md) and
+- [Dashboard](deprecated/dashboard/README.md) and
   [Status Data Contract](docs/status-data-contract.md): operator-facing state
   and projection contracts.
 - [Release Readiness](docs/product/release-readiness.md): install/update paths,

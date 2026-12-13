@@ -25,6 +25,9 @@ test('the Goal conversation shortcut opens the board with the persistent long-ho
 test('Goal navigation reuses a live conversation and never chooses deleted or archived bindings', () => {
   const bound = (id: string, patch: Partial<Thread> = {}) => ({ id, loopxInfo: { goalId: 'g', goalTitle: 'Proposal' }, ...patch } as Thread);
   const live = bound('live');
+  const handedOff = bound('source', { loopx: { goalId: 'g', handoff: { phase: 'completed' } } as Thread['loopx'] });
+  assert.equal(goalConversation('g', [handedOff, live]), live);
+  assert.equal(goalConversation('g', [handedOff]), null);
   assert.equal(goalConversation('g', [bound('gone', { loopxInfo: { goalId: 'g', goalTitle: 'Proposal', missing: true } as Thread['loopxInfo'] }), bound('archived', { archivedAt: 'date' }), live]), live);
   assert.equal(goalConversation('missing', [live]), null);
 });

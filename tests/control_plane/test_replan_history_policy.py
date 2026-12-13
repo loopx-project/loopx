@@ -73,13 +73,13 @@ def test_peer_ack_does_not_discharge_current_lane() -> None:
     assert obligation(rows) is not None
 
 
-def test_twenty_distinct_turns_retain_periodic_identity() -> None:
-    rows = [run(n, turn=f"turn-{n}") for n in range(20, 0, -1)]
+def test_default_periodic_threshold_six_distinct_turns_retain_periodic_identity() -> None:
+    rows = [run(n, turn=f"turn-{n}") for n in range(6, 0, -1)]
     first = obligation(rows)
     assert first is not None
     trigger = first["triggers"][0]
     assert trigger["kind"] == "periodic_review_due"
-    assert trigger["run_count"] == 20
+    assert trigger["run_count"] == 6
     assert trigger["latest_generated_at"] == rows[0]["generated_at"]
     assert trigger["oldest_counted_generated_at"] == rows[-1]["generated_at"]
     assert obligation(rows) == first
@@ -94,7 +94,7 @@ def test_periodic_review_ignores_quiet_polls_but_counts_material_transitions() -
          "monitor_event": {"material_change": False}}
         for n in range(40, 20, -1)
     ]
-    work = [run(n, turn=f"work-{n}") for n in range(19, 0, -1)]
+    work = [run(n, turn=f"work-{n}") for n in range(5, 0, -1)]
 
     def periodic(rows: list[dict]) -> dict | None:
         return autonomous_replan_periodic_review_from_runs(rows, agent_todos=None)
@@ -108,7 +108,7 @@ def test_periodic_review_ignores_quiet_polls_but_counts_material_transitions() -
 
 
 def test_replan_noops_preserve_the_original_work_obligation_identity() -> None:
-    work = [run(n, turn=f"work-{n}") for n in range(20, 0, -1)]
+    work = [run(n, turn=f"work-{n}") for n in range(6, 0, -1)]
     original = obligation(work)
     assert original is not None
     for classification in ("replan_noop", "repair_noop"):

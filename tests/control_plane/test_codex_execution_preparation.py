@@ -11,6 +11,7 @@ import pytest
 from loopx.control_plane.turn_driver import codex_execution_preparation
 from loopx.control_plane.turn_driver.codex_execution_preparation import (
     codex_execution_preparation_context,
+    codex_execution_preparation_readback_context,
     compact_execution_preparation_request,
     execute_codex_execution_preparation,
 )
@@ -259,3 +260,79 @@ def test_executor_does_not_run_a_claim_without_live_binding(tmp_path: Path, faul
             capture_directory=capture, context_directory=native,
             runner=lambda *_args, **_kwargs: pytest.fail("unbound preparation must not run a subprocess"),
         )
+
+
+def test_native_preparation_and_readback_forward_validated_caller_guidance(
+    tmp_path: Path, open_turn,
+) -> None:
+    guidance = {
+        "agent_scopes": ["Only inspect public fixtures."],
+        "permission_rule": "Keep {todo_id} read-only.",
+        "material_queue_rule": "Do not consume queued items.",
+    }
+    packet = _packet(tmp_path)
+    packet["interaction_contract"] = {
+        "agent_channel": {"work_context": {"caller_guidance": guidance}},
+    }
+    request = compact_execution_preparation_request(packet, claim_source_sha256=ORIGINAL_DIGEST)
+    assert request is not None
+    assert request["caller_guidance"] == guidance
+    request["source_sha256"] = OBSERVED_DIGEST
+
+    # Forged authority keys inside caller_guidance must fail closed.
+    forged = _packet(tmp_path)
+    forged["interaction_contract"] = {
+        "agent_channel": {"work_context": {"caller_guidance": {**guidance, "delivery_allowed": True}}},
+    }
+    assert compact_execution_preparation_request(forged, claim_source_sha256=ORIGINAL_DIGEST) is None
+
+    calls: list[list[str]] = []
+
+    def runner(command, *, cwd, timeout):
+        calls.append(list(command))
+        if "should-run" not in command:
+            return _completed({"ok": True, "claimed": True, "claim_operation_id": CLAIM})
+        return _completed({
+            "ok": True,
+            "goal_id": GOAL,
+            "should_run": True,
+            "normal_delivery_allowed": True,
+            "selected_todo": {"todo_id": TODO},
+            "execution_preparation": {
+                "schema_version": "execution_preparation_v0",
+                "state": "ready",
+                "todo_id": TODO,
+                "agent_id": AGENT,
+                "delivery_allowed": True,
+            },
+            "heartbeat_receipt": {"turn_instance_id": "turn-example"},
+            "capture_sha256": READY_DIGEST,
+        })
+
+    receipt = execute_codex_execution_preparation(
+        request,
+        cwd=tmp_path.resolve(),
+        scenario="codex_app_heartbeat",
+        capture_directory=tmp_path / "ready",
+        context_directory=tmp_path / "native",
+        runner=runner,
+    )
+    assert receipt["event"] == "host_execution_prepared"
+    guard_cmd = next(cmd for cmd in calls if "should-run" in cmd)
+    encoded, = (word.split("=", 1)[1] for word in guard_cmd if word.startswith("--heartbeat-guidance="))
+    assert json.loads(encoded) == guidance
+
+    # Lost-response readback must also include --heartbeat-guidance in readiness_command.
+    readback_msg = codex_execution_preparation_readback_context(
+        {**request, "readback_only": True},
+        scenario="codex_app_heartbeat",
+        context_directory=str((tmp_path / "native").resolve()),
+        progressive_enabled=True,
+    )
+    assert readback_msg is not None
+    facts = json.loads(readback_msg.rsplit("Receipt: ", 1)[1])
+    readiness_words = shlex.split(facts["readiness_command"])
+    readback_encoded, = (
+        word.split("=", 1)[1] for word in readiness_words if word.startswith("--heartbeat-guidance=")
+    )
+    assert json.loads(readback_encoded) == guidance

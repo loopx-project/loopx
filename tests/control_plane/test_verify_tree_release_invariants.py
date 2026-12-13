@@ -4,7 +4,7 @@ Exercises shipped production owners without fake stores or persistence mocks:
 1. Boundary Todo text validation (`normalize_new_todo` and `update_goal_todo`) on File + SQLite.
 2. Stale `task-lease` generation isolation (`acquire` -> `renew`/`transfer` CAS) with clean historical readback.
 3. Basis-consistency context folding guard (`Stage-then-Swap` TS/Python owner + `VerifiedClose` basis digests -> `KeepRaw`).
-4. Turn settlement and `quota_spend` idempotent replay under identical effect identity on File + SQLite.
+4. Turn settlement, failed receipt repair and idempotent replay with File + SQLite Todo authority.
 5. Multi-agent deferred-resume presentation-budget independence (no peer starvation) on File + SQLite.
 6. Multi-agent peer-lane isolation against cross-peer unclaimed blocked successors on File + SQLite.
 7. Executable TypeScript VerifyTree spine and anti-drift guard.
@@ -699,12 +699,10 @@ def test_verify_tree_basis_consistency_fold_guard_keeps_raw_on_mismatch(
     assert stale_replay["fold_payload"]["preserves_raw_state"] is True
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-def test_verify_tree_turn_settlement_and_quota_spend_idempotent_replay(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    provider: str,
-) -> None:
+def _settlement_turn(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str,
+) -> tuple[list[str], Path, Path, Path]:
+    """Use the same Codex adapter and independent artifact check for normal and interrupted settlement."""
     isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry = _write_live_fixture(tmp_path, provider=provider)
     executable, invocations = _fake_codex(tmp_path)
@@ -761,6 +759,16 @@ def test_verify_tree_turn_settlement_and_quota_spend_idempotent_replay(
         "--no-global-sync",
         "--execute",
     ]
+    return run_base, runtime, registry, invocations
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_verify_tree_turn_settlement_and_quota_spend_idempotent_replay(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    provider: str,
+) -> None:
+    run_base, runtime, registry, invocations = _settlement_turn(tmp_path, monkeypatch, provider)
     code, committed = _invoke_turn(
         [*run_base, "--todo-id", "todo_fixture0001", "--turn-instance-id", "verifytree-settlement-replay"]
     )
@@ -818,6 +826,98 @@ def test_verify_tree_turn_settlement_and_quota_spend_idempotent_replay(
     )
     assert mismatch_replay["ok"] is False
     assert sum(e["event_kind"] == "quota_spend" for e in load_rollout_events(events_path)) == 1
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_verify_tree_spend_commit_survives_failed_receipt_repair(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str,
+) -> None:
+    """A failed read or receipt write after a debit must never run the host or spend again."""
+    from unittest.mock import Mock
+
+    from loopx.cli_commands import turn_run_once, turn_settlement_probes
+    from tests.control_plane.turn_interruption_oracle import assert_run_rows, jsonl_rows
+
+    args, runtime, _, invocations = _settlement_turn(tmp_path, monkeypatch, provider)
+    goal = "loopx-turn-fixture"
+    instance = "verifytree-receipt-repair"
+    index = runtime / "goals" / goal / "runs" / "index.jsonl"
+    events = rollout_event_log_path(runtime, goal)
+    append = turn_run_once.append_cli_rollout_event
+    attempts: list[str] = []
+    spend = Mock(wraps=turn_run_once.spend_quota_slot)
+    monkeypatch.setattr(turn_run_once, "spend_quota_slot", spend)
+
+    def unavailable(payload, **kwargs):
+        if kwargs["event_kind"] == "quota_spend":
+            attempts.append(kwargs["details"]["settlement_effect_id"])
+            raise OSError("fixture receipt store unavailable")
+        return append(payload, **kwargs)
+
+    def receipts() -> list[dict]:
+        return [r for r in load_rollout_events(events) if r["event_kind"] == "quota_spend"]
+
+    with monkeypatch.context() as fault:
+        fault.setattr(turn_run_once, "append_cli_rollout_event", unavailable)
+        code, lost = _invoke_turn([*args, "--todo-id", "todo_fixture0001", "--turn-instance-id", instance])
+        assert code == 1, lost
+        key = lost.get("turn_key") or lost["resume_turn_key"]
+        (first_launch,) = jsonl_rows(invocations)
+        journal = turn_journal_path(runtime, goal_id=goal, turn_key=key)
+        rows = jsonl_rows(index)
+        interrupted = load_turn_journal(journal)
+        plan = interrupted["plan"]
+        identity = plan["transaction"]["settlement_plan"]["identity"]
+        assert identity["turn_instance_id"] == instance and identity["todo_id"] == "todo_fixture0001"
+        effect = identity["effect_id"]
+        assert_run_rows(rows, identity, plan.get("goal_ref"), writebacks=1, debits=1)
+        prepared = {"status": "prepared", "effect_ref": effect + "#quota_spend"}
+        assert interrupted["effect_attempts"]["quota_spend"] == prepared
+        assert attempts == [effect] and not receipts()
+
+        resume = [*args, "--resume-turn-key", key, "--retry-failed-turn"]
+
+        def assert_once() -> None:
+            assert spend.call_count == 1
+            assert jsonl_rows(index) == rows
+            assert jsonl_rows(invocations) == [first_launch]
+
+        def assert_held() -> None:
+            code, held = _invoke_turn(resume)
+            assert_once()
+            assert code == 1 and held.get("settlement_result"), held
+            assert held["settlement_result"]["failure"]["kind"] == "effect_outcome_unknown"
+            assert load_turn_journal(journal)["effect_attempts"]["quota_spend"] == prepared
+            assert not receipts()
+
+        # Restoring read access alone still leaves publication blocked.
+        with monkeypatch.context() as outage:
+            read = Mock(side_effect=OSError("fixture read unavailable"))
+            outage.setattr(turn_settlement_probes, "read_original_settlement", read)
+            assert_held()
+            assert read.called and attempts == [effect]
+        assert_held()
+        assert attempts == [effect, effect]
+
+    # Only the missing receipt can be repaired. Replaying it must be read-only.
+    code, recovered = _invoke_turn(resume)
+    assert code == 0 and recovered["status"] == "committed", recovered
+    assert_once()
+    (receipt,) = receipts()
+    assert receipt["status"] == "receipt_repaired"
+    assert receipt["run_id"] == instance
+    assert all(receipt[k] == identity[k] for k in ("agent_id", "goal_id", "todo_id"))
+    assert receipt["details"]["settlement_effect_id"] == effect
+    saved = load_turn_journal(journal)
+    assert "effect_attempts" not in saved
+    final = saved["settlement_result"]["receipts"][-1]
+    assert final["step_kind"] == "quota_spend" and final["status"] == "committed"
+    assert final["effect_id"] == effect and final["source_ref"] == "turn_journal:" + prepared["effect_ref"]
+    code, replay = _invoke_turn([*args, "--resume-turn-key", key])
+    assert code == 0 and replay["replayed"] is True, replay
+    assert_once()
+    assert receipts() == [receipt]
+    assert load_turn_journal(journal)["settlement_result"] == saved["settlement_result"]
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"], ids=["file", "sqlite"])
@@ -1724,6 +1824,18 @@ def test_domain_pack_tree_checks_manifest_binding_without_running_leaves(
         response = validate(value, exit_code)
         if error_code is not None:
             assert response["violations"][0]["code"] == error_code
+
+    for new_runner in ("paired_abba", "out_of_tree_seal"):
+        swapped_benchmarks = [
+            {
+                **bench,
+                "leafBindings": [
+                    {**leaf, "runner": new_runner} for leaf in bench["leafBindings"]
+                ],
+            }
+            for bench in request["tree"]["benchmarks"]
+        ]
+        validate({**request, "tree": {**request["tree"], "benchmarks": swapped_benchmarks}}, 0)
 
     tree = request["tree"]
     primary, other = tree["domains"]
