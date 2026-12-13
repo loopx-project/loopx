@@ -208,6 +208,45 @@ class BoundedTurnBudget:
         return self.max_turns - self.completed_turns
 
 
+def _scheduled_execution(execution: Mapping[str, Any]) -> dict[str, Any]:
+    """Transport receipt facts only, without the provider response or task text."""
+    facts = {k: execution[k] for k in (
+        "schema_version", "ok", "status", "dry_run", "replayed", "execution_mode", "result_kind",
+        "receipt", "effects", "scheduler", "quota_slot_spend_count",
+    ) if k in execution}
+    settlement = execution.get("settlement_result")
+    if isinstance(settlement, Mapping):
+        facts["settlement_result"] = {k: settlement.get(k) for k in ("ok", "failure", "receipts")}
+    selection = execution.get("agent_selection")
+    if isinstance(selection, Mapping):
+        facts["agent_selection"] = {key: selection.get(key) for key in ("todo_id", "host_invoked")}
+    return facts
+
+
+def retained_selection_ids(
+    decision: Mapping[str, Any], executions: Sequence[tuple[Mapping[str, Any], bool]], *, actor: Mapping[str, Any],
+) -> set[str]:
+    if not executions:
+        return set()
+    result = _controller_result(
+        "scheduled_followup", decision=decision,
+        selections=[{"execution": _scheduled_execution(run), "exhausted": limit} for run, limit in executions],
+        actor={key: actor.get(key) for key in ("goal_id", "agent_id")},
+    )
+    return set(result.get("exclude_todo_ids", ()))
+
+
+def scheduled_turn_followup(
+    decision: Mapping[str, Any], execution: Mapping[str, Any], *, actor: Mapping[str, Any],
+    obligation: str | None, wait_count: int, exhausted: bool,
+) -> dict[str, Any]:
+    return _controller_result(
+        "scheduled_followup", decision=decision, execution=_scheduled_execution(execution), obligation=obligation,
+        actor={key: actor.get(key) for key in ("goal_id", "agent_id")},
+        wait_count=wait_count, exhausted=exhausted,
+    )
+
+
 def decide_loop_disposition(
     *,
     turn_receipt: ValidatedTurnReceipt | None,

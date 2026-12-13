@@ -1406,14 +1406,19 @@ class ChatSessionStore(ChatEventStreamMixin, ChatIngressStore):
     def previous_reply_turn(
         self, session_id: str, *, before_turn_id: str | None = None,
     ) -> dict[str, Any] | None:
-        """Locate one adjacent Turn. The bounded journal tail is only an index."""
+        return next(self.previous_reply_turns(session_id, before_turn_id=before_turn_id), None)
+
+    def previous_reply_turns(
+        self, session_id: str, *, before_turn_id: str | None = None,
+    ) -> Iterator[dict[str, Any]]:
+        """Read adjacent replies newest first. The bounded journal tail is only an index."""
         try:
             with (self._session_dir(session_id) / "messages.jsonl").open("rb") as stream:
                 offset = max(0, stream.seek(0, 2) - 512 * 1024)
                 stream.seek(offset)
                 data = stream.read(512 * 1024 + 1)
             if len(data) > 512 * 1024 or not data.endswith(b"\n"):
-                return None
+                return
             lines = data[:-1].split(b"\n")
             if offset:
                 del lines[:1]  # May start inside a record.
@@ -1423,18 +1428,23 @@ class ChatSessionStore(ChatEventStreamMixin, ChatIngressStore):
                 # Stop at the request, including when the later Turn failed.
                 end = next((i for i, row in enumerate(rows) if row.get("turn_id") == before_turn_id), 0)
                 if not end or rows[end].get("role") != "user":
-                    return None
-            if not end or rows[end - 1].get("role") != "agent":
-                return None
-            turn_id = rows[end - 1].get("turn_id")
-            if not isinstance(turn_id, str) or not turn_id:
-                return None
-            turn = self.load_turn(session_id, turn_id)
-            if turn and turn.get("turn_id") == turn_id and turn.get("session_id") == session_id:
-                return turn
+                    return
+            while end and rows[end - 1].get("role") == "agent":
+                turn_id = rows[end - 1].get("turn_id")
+                if not isinstance(turn_id, str) or not turn_id:
+                    return
+                turn = self.load_turn(session_id, turn_id)
+                if not turn or turn.get("turn_id") != turn_id or turn.get("session_id") != session_id:
+                    return
+                yield turn
+                end -= 1
+                while end and rows[end - 1].get("turn_id") == turn_id and rows[end - 1].get("role") == "agent":
+                    end -= 1
+                if not end or rows[end - 1].get("turn_id") != turn_id or rows[end - 1].get("role") != "user":
+                    return
+                end -= 1
         except (OSError, ValueError, RecursionError):
-            return None
-        return None
+            return
 
     def native_result(self, session_id: str, turn_id: str) -> dict[str, Any]:
         """Private provider facts, outside public Turn/event projections."""
