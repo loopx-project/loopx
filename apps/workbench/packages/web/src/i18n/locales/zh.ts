@@ -1351,6 +1351,7 @@ export const zh = {
   'preview.notes.sent': "已发送",
   'preview.notes.queued': "已加入当前会话队列",
   'preview.notes.unavailable': '此页面暂不支持批注',
+  'preview.notes.readOnly': '只读链接：仅可查看批注，需要操作权限才能编辑或发送',
   'preview.notes.save': "保存注释",
   'preview.notes.comment': "这里想怎么改？",
   'preview.notes.send': (n: number) => n ? `发送批注 ${n}` : "发送批注",

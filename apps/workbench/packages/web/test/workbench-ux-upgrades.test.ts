@@ -4,6 +4,7 @@ import { createElement } from 'react';
 import { act, create, type ReactTestRenderer } from 'react-test-renderer';
 import { HTML_FILE, PREVIEWABLE_FILE } from '../src/paths.js';
 import { t } from '../src/i18n/index.js';
+import { isReadOnlySession } from '../src/link-auth.js';
 import { PreviewPanel } from '../src/components/PreviewPanel.js';
 import {
   answerGridLayout,
@@ -394,6 +395,179 @@ test('PreviewPanel distinguishes final refusal from pending load, exits loading 
     const addNoteBtn = renderer.root.findAllByType('button').find(b => textOf(b).includes(t('preview.notes.add')));
     assert.ok(addNoteBtn && !addNoteBtn.props.disabled);
     assert.equal(textOf(renderer.root.findByProps({ className: 'preview-annotation-status' })), '');
+    await act(async () => { renderer.unmount(); });
+  } finally {
+    if (prevStorage) Object.defineProperty(globalThis, 'localStorage', prevStorage);
+    else Reflect.deleteProperty(globalThis, 'localStorage');
+    if (prevWin) Object.defineProperty(globalThis, 'window', prevWin);
+    else Reflect.deleteProperty(globalThis, 'window');
+    if (prevDoc) Object.defineProperty(globalThis, 'document', prevDoc);
+    else Reflect.deleteProperty(globalThis, 'document');
+    if (prevComputed) Object.defineProperty(globalThis, 'getComputedStyle', prevComputed);
+    else Reflect.deleteProperty(globalThis, 'getComputedStyle');
+  }
+});
+
+test('PreviewPanel gates annotation mutations on read-only link scope while keeping notes readable and operator writes working', async () => {
+  assert.equal(isReadOnlySession({ kind: 'link', linkId: 'l1', expiresAt: '2026-12-30T00:00:00Z', scope: 'read' }, 'wl_abc'), true);
+  assert.equal(isReadOnlySession({ kind: 'link', linkId: 'l1', expiresAt: '2026-12-30T00:00:00Z' }, 'wl_abc'), true);
+  assert.equal(isReadOnlySession(null, 'wl_abc'), true);
+  assert.equal(isReadOnlySession({ kind: 'link', linkId: 'l1', expiresAt: '2026-12-30T00:00:00Z', scope: 'operator' }, 'wl_abc'), false);
+  assert.equal(isReadOnlySession({ kind: 'permanent' }, 'perm-token'), false);
+  assert.equal(isReadOnlySession(null, 'perm-token'), false);
+
+  Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
+  const prevStorage = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
+  const prevWin = Object.getOwnPropertyDescriptor(globalThis, 'window');
+  const prevDoc = Object.getOwnPropertyDescriptor(globalThis, 'document');
+  const prevComputed = Object.getOwnPropertyDescriptor(globalThis, 'getComputedStyle');
+
+  const messageListeners = new Set<(event: MessageEvent) => void>();
+  const postedMessages: unknown[] = [];
+  const fakeFrameWindow = { postMessage(msg: unknown) { postedMessages.push(msg); } };
+  Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: makeMemoryStorage() });
+  Object.defineProperty(globalThis, 'getComputedStyle', {
+    configurable: true,
+    value: () => ({ getPropertyValue: () => '#111' }),
+  });
+  Object.defineProperty(globalThis, 'window', {
+    configurable: true,
+    value: {
+      innerWidth: 1320,
+      location: { origin: 'http://127.0.0.1:4100' },
+      open() {},
+      setTimeout: () => 1,
+      clearTimeout() {},
+      addEventListener(type: string, cb: (event: MessageEvent) => void) {
+        if (type === 'message') messageListeners.add(cb);
+      },
+      removeEventListener(type: string, cb: (event: MessageEvent) => void) {
+        if (type === 'message') messageListeners.delete(cb);
+      },
+    },
+  });
+  Object.defineProperty(globalThis, 'document', {
+    configurable: true,
+    value: {
+      documentElement: { clientWidth: 1320 },
+      querySelector() { return null; },
+      addEventListener() {},
+      removeEventListener() {},
+    },
+  });
+
+  const pendingNote = {
+    id: 'n-pending-1',
+    page: 'design.html',
+    at: '2026-12-14T00:00:00Z',
+    comment: 'Pending note awaiting send',
+    receipt: null,
+    target: { selector: '#cta', text: 'Continue', html: '<button id="cta">Continue</button>', rect: { x: 0, y: 0, width: 80, height: 32 } },
+    context: { title: 'Design', url: 'http://127.0.0.1:49999/api/threads/t1/files/design.html', theme: 'light', variant: 'default', revision: 'r1', viewport: { width: 1320, height: 888 } },
+  };
+  let sendCalls = 0;
+  let deleteCalls = 0;
+  let addCalls = 0;
+  const fakeApi = {
+    previewPolicy: async () => ({ loopback: true, previewPort: 49999, allowedOrigins: [] }),
+    previewNotes: async () => [pendingNote],
+    previewLink: async (_tid: string, p: string) => ({ url: `http://127.0.0.1:49999/api/threads/t1/files/${p}` }),
+    addPreviewNote: async () => { addCalls += 1; return pendingNote; },
+    removePreviewNote: async () => { deleteCalls += 1; },
+    sendPreviewNotes: async () => { sendCalls += 1; return { turnId: 'turn-sent-1' }; },
+  } as unknown as Api;
+
+  const flushMicrotasks = async () => {
+    for (let i = 0; i < 6; i += 1) await Promise.resolve();
+  };
+  const createNodeMock = (element: { type: unknown }) => (
+    element.type === 'iframe'
+      ? { contentWindow: fakeFrameWindow, addEventListener() {}, removeEventListener() {} }
+      : null
+  );
+
+  try {
+    let renderer!: ReactTestRenderer;
+
+    // 1. Read-only link on a REFUSED preview: existing pending note readable, Send disabled (0 writes), clear read-only status.
+    await act(async () => {
+      renderer = create(
+        createElement(PreviewPanel, {
+          api: fakeApi,
+          threadId: 't1',
+          path: 'http://[::1]:5173/app',
+          docked: true,
+          readOnly: true,
+          onClose: () => undefined,
+        }),
+        { createNodeMock },
+      );
+      await flushMicrotasks();
+    });
+    assert.equal(renderer.root.findAllByType('iframe').length, 0);
+    assert.equal(textOf(renderer.root.findByProps({ className: 'preview-annotation-status' })), t('preview.notes.readOnly'));
+    const readRefusedSend = renderer.root.findByProps({ className: 'primary preview-send-notes' });
+    assert.equal(readRefusedSend.props.disabled, true);
+    await act(async () => { readRefusedSend.props.onClick(); await flushMicrotasks(); });
+    assert.equal(sendCalls, 0);
+    await act(async () => { renderer.unmount(); });
+
+    // 2. Read-only link on an EMBEDDABLE page with live bridge: bridge connects (Locate works), yet Add/Send disabled & 0 writes.
+    await act(async () => {
+      renderer = create(
+        createElement(PreviewPanel, {
+          api: fakeApi,
+          threadId: 't1',
+          path: 'design.html',
+          docked: true,
+          readOnly: true,
+          onClose: () => undefined,
+        }),
+        { createNodeMock },
+      );
+      await flushMicrotasks();
+    });
+    assert.equal(renderer.root.findAllByType('iframe').length, 1);
+    await act(async () => {
+      for (const cb of messageListeners) {
+        cb({
+          source: fakeFrameWindow,
+          origin: 'http://127.0.0.1:49999',
+          data: { type: 'loopx-preview:connected' },
+        } as unknown as MessageEvent);
+      }
+    });
+    assert.equal(textOf(renderer.root.findByProps({ className: 'preview-annotation-status' })), t('preview.notes.readOnly'));
+    const readAddBtn = renderer.root.findAllByType('button').find(b => textOf(b).includes(t('preview.notes.add')));
+    assert.ok(readAddBtn && readAddBtn.props.disabled === true);
+    const readSendBtn = renderer.root.findByProps({ className: 'primary preview-send-notes' });
+    assert.equal(readSendBtn.props.disabled, true);
+    await act(async () => { readSendBtn.props.onClick(); await flushMicrotasks(); });
+    assert.equal(sendCalls, 0);
+    assert.equal(deleteCalls, 0);
+    assert.equal(addCalls, 0);
+
+    // 3. Switching the same embeddable preview to operator scope (readOnly=false): Add & Send enable and Send succeeds.
+    await act(async () => {
+      renderer.update(
+        createElement(PreviewPanel, {
+          api: fakeApi,
+          threadId: 't1',
+          path: 'design.html',
+          docked: true,
+          readOnly: false,
+          onClose: () => undefined,
+        }),
+      );
+      await flushMicrotasks();
+    });
+    const opAddBtn = renderer.root.findAllByType('button').find(b => textOf(b).includes(t('preview.notes.add')));
+    assert.ok(opAddBtn && opAddBtn.props.disabled === false);
+    const opSendBtn = renderer.root.findByProps({ className: 'primary preview-send-notes' });
+    assert.equal(opSendBtn.props.disabled, false);
+    await act(async () => { opSendBtn.props.onClick(); await flushMicrotasks(); });
+    assert.equal(sendCalls, 1);
+    assert.equal(textOf(renderer.root.findByProps({ className: 'preview-annotation-status' })), t('preview.notes.sent'));
     await act(async () => { renderer.unmount(); });
   } finally {
     if (prevStorage) Object.defineProperty(globalThis, 'localStorage', prevStorage);

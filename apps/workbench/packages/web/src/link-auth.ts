@@ -54,6 +54,13 @@ export type AuthKind =
   | { kind: 'permanent' }
   | { kind: 'link'; linkId: string; expiresAt: string; scope?: LinkTokenScope };
 
+/** True when the session uses a read-only link token (failing closed while a `wl_` token's scope loads). */
+export function isReadOnlySession(authKind: AuthKind | null | undefined, token?: string): boolean {
+  if (authKind?.kind === 'link') return authKind.scope !== 'operator';
+  if (authKind == null && typeof token === 'string' && token.startsWith('wl_')) return true;
+  return false;
+}
+
 export class AuthKindError extends Error {
   constructor(readonly reason: 'link_expired' | 'link_revoked' | 'unauthorized' | 'unreachable') {
     super(reason);

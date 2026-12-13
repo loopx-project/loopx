@@ -27,9 +27,11 @@ interface Props {
   onBack?: () => void;
   /** Switch directly to the syntax-highlighted source view in FilesPanel. */
   onViewSource?: () => void;
+  /** True when the current session is a read-only share link (disables annotation mutations). */
+  readOnly?: boolean;
 }
 
-export function PreviewPanel({ api, threadId, path, onClose, docked = false, onBack, onViewSource }: Props) {
+export function PreviewPanel({ api, threadId, path, onClose, docked = false, onBack, onViewSource, readOnly = false }: Props) {
   const frame = useRef<HTMLIFrameElement>(null);
   const [error, setError] = useState<string | null>(null);
   const [url, setUrl] = useState<string | null>(null);
@@ -222,6 +224,7 @@ export function PreviewPanel({ api, threadId, path, onClose, docked = false, onB
       frame={frame}
       generation={refreshedAt}
       unavailable={Boolean(error)}
+      readOnly={readOnly}
     />
   </>;
   if (docked) return <DockPanel label={t('preview.label', name)} onDismiss={onBack ?? onClose}><div className="preview docked">{bar}{body}</div></DockPanel>;
