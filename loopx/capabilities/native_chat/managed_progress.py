@@ -9,7 +9,7 @@ from typing import Any
 from ...control_plane.effect_program import SettlementIdentity
 from ...control_plane.turn_driver.journal_store import load_turn_journal, turn_journal_path
 from ...control_plane.turn_driver.recovery import inspect_loopx_turn_journal
-from ...file_lock import exclusive_file_lock
+from ...file_lock import LOCK_ACQUIRE_TIMEOUT_ERROR_CODE, exclusive_file_lock
 from .steward_commands import native_command, native_goal_source
 from .steward_turn_common import committed_steward_result_matches_request
 
@@ -27,7 +27,11 @@ def _failure(turn: Mapping[str, Any]) -> dict[str, Any] | None:
         return result
     observation = result.get("journal_observation")
     recovery = observation.get("recovery_decision") if isinstance(observation, Mapping) else None
-    return result if isinstance(recovery, Mapping) and recovery.get("resume_from") == "quota_spend" else None
+    if not isinstance(recovery, Mapping):
+        return None
+    if recovery.get("resume_from") == "durable_writeback" and result.get("error_code") == LOCK_ACQUIRE_TIMEOUT_ERROR_CODE:
+        return result
+    return result if recovery.get("resume_from") == "quota_spend" else None
 
 
 def recovered_progress(store: Any, turn: Mapping[str, Any]) -> Mapping[str, Any] | None:
@@ -81,7 +85,7 @@ def _settlement_facts(service: Any, turn: dict[str, Any], failure: dict[str, Any
     contract = plan["work_contract"]
     tid = identity["todo_id"]
     basis: dict[str, Any] = {
-        "prior": _fields(turn, "session_id", "client_turn_id", "origin", "status", "loopx_execution", "completed_at"),
+        "prior": _fields(turn, "session_id", "client_turn_id", "origin", "status", "loopx_execution", "created_at", "completed_at"),
         "failure": _fields(failure, "ok", "schema_version", "mode", "status", "result_kind",
                            "error_code", "resume_turn_key"),
         "journal": _fields(journal, "schema_version", "goal_id", "turn_key", "status", "host", "host_attempt_count",
@@ -97,29 +101,40 @@ def _settlement_facts(service: Any, turn: dict[str, Any], failure: dict[str, Any
     if journal["status"] == "committed":
         return basis
     decision = inspection.get("recovery_decision")
-    if isinstance(decision, Mapping) and decision.get("resume_from") == "quota_spend":
-        # Writeback is already durable. Read the original bound Quota run,
-        # never the next Todo or a new execution lease. The Turn rechecks
-        # this evidence inside the journal lock before repairing the receipt.
+    spend = isinstance(decision, Mapping) and decision.get("resume_from") == "quota_spend"
+    if spend or failure.get("error_code") == LOCK_ACQUIRE_TIMEOUT_ERROR_CODE:
+        # Observe only the original bound Quota execution. The Turn rechecks
+        # its effects under the journal lock before any provider can run.
         from ...cli_commands.turn_settlement_probes import read_original_settlement
         registry, _ = native_goal_source(service.controller, goal)
         readback = read_original_settlement(
             runtime_root=root, registry_path=registry, goal_ref=plan.get("goal_ref"),
             settlement_identity=SettlementIdentity(goal, agent, tid, request["turn_instance_id"]),
         )
-        basis["attempt"] = (journal.get("effect_attempts") or {}).get("quota_spend")
-        basis["writeback_confirmed"] = readback.delivery.failure is None
-        basis["spend_run"] = _fields(readback.spend_run or {}, "goal_id", "agent_id", "classification", "effect_ref")
-    else:
-        from ...control_plane.quota.execution_preparation import progress_writeback_source
-        row, basis["writeback_source"] = progress_writeback_source(root, goal, tid)
-        lease = native_command(service.controller, ["task-lease", "inspect", "--goal-id", goal, "--todo-id", tid])
-        basis.update(
-            lease_active=lease.get("active"), lease=lease.get("lease"),
-            todo=_fields(row, "todo_id", "status", "claimed_by", "role", "task_class",
-                         "content_revision", "completion_validation_required"),
-            validation_reason=service._validation_source(request, tid, allow_observation=True)["plan"].get("reason"),
-        )
+        attempts = journal.get("effect_attempts") or {}
+        if spend:
+            basis["attempt"] = attempts.get("quota_spend")
+            basis["writeback_confirmed"] = readback.delivery.failure is None
+            basis["spend_run"] = _fields(readback.spend_run or {}, "goal_id", "agent_id", "classification", "effect_ref")
+            return basis
+        basis["writeback_attempt"] = attempts.get("durable_writeback")
+        basis["observed_effects"] = {
+            "writeback": readback.writeback.failure.kind.value if readback.writeback.failure else None,
+            "spend": readback.spend.failure.kind.value if readback.spend.failure else None,
+            "recorded": any(row is not None for row in (
+                readback.writeback_run, readback.writeback_event, readback.spend_run, readback.spend_event,
+                readback.completion_event, readback.supersede_event,
+            )),
+        }
+    from ...control_plane.quota.execution_preparation import progress_writeback_source
+    row, basis["writeback_source"] = progress_writeback_source(root, goal, tid)
+    lease = native_command(service.controller, ["task-lease", "inspect", "--goal-id", goal, "--todo-id", tid])
+    basis.update(
+        lease_active=lease.get("active"), lease=lease.get("lease"),
+        todo=_fields(row, "todo_id", "status", "claimed_by", "role", "task_class",
+                     "content_revision", "completion_validation_required"),
+        validation_reason=service._validation_source(request, tid, allow_observation=True)["plan"].get("reason"),
+    )
     return basis
 
 
