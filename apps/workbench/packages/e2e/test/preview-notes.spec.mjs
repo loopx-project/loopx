@@ -83,17 +83,21 @@ test('a standalone playground uses the same picker and Hub storage', { timeout: 
     await page.getByRole('button', { name: '保存注释', exact: true }).click();
     await page.getByRole('button', { name: '发送批注 2', exact: true }).waitFor();
 
-    // An unapproved non-loopback origin renders an actionable alert instead of a CSP-blocked iframe.
+    // An unapproved non-loopback origin renders an actionable alert instead of a CSP-blocked iframe,
+    // and the annotation bar exits Loading into the unavailable state instead of hanging indefinitely.
     await page.goto(`${daemon.base}/#/thread/${thread.id}?preview=${encodeURIComponent('https://unapproved.example/app')}`);
     const alert = page.locator('.preview .panel-error[role="alert"]');
     await alert.waitFor();
     assert.ok((await alert.innerText()).includes('https://unapproved.example'));
     assert.equal(await page.locator('.preview-frame').count(), 0);
+    await page.locator('.preview-annotation-status').getByText('此页面暂不支持批注', { exact: true }).waitFor();
 
-    // Configured IPv6 bracketed origins cannot be represented in CSP3 frame-src and also fall back to New tab.
+    // Configured IPv6 bracketed origins cannot be represented in CSP3 frame-src and also fall back to New tab
+    // without leaving the annotation bar stuck on Loading.
     await page.goto(`${daemon.base}/#/thread/${thread.id}?preview=${encodeURIComponent('http://[::1]:5173/app')}`);
     await alert.waitFor();
     assert.ok((await alert.innerText()).includes('http://[::1]:5173'));
     assert.equal(await page.locator('.preview-frame').count(), 0);
+    await page.locator('.preview-annotation-status').getByText('此页面暂不支持批注', { exact: true }).waitFor();
   } finally { await context.close(); await new Promise(resolve => server.close(resolve)); }
 });

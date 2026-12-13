@@ -214,7 +214,15 @@ export function PreviewPanel({ api, threadId, path, onClose, docked = false, onB
         title={t('preview.label', name)}
       />
     ) : !error ? <div className="preview-loading" role="status">{t('preview.opening')}</div> : null}
-    <PreviewAnnotations api={api} threadId={threadId} path={path} url={url} frame={frame} generation={refreshedAt} />
+    <PreviewAnnotations
+      api={api}
+      threadId={threadId}
+      path={path}
+      url={url}
+      frame={frame}
+      generation={refreshedAt}
+      unavailable={Boolean(error)}
+    />
   </>;
   if (docked) return <DockPanel label={t('preview.label', name)} onDismiss={onBack ?? onClose}><div className="preview docked">{bar}{body}</div></DockPanel>;
   return createPortal(

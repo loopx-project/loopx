@@ -7,9 +7,25 @@ import { Dialog } from './Dialog';
 import { Popover } from './Popover';
 import { IconEdit } from './icons';
 
-export function PreviewAnnotations({ api, threadId, path, url, frame, generation }: { api: Api; threadId: string; path: string; url: string | null; frame: RefObject<HTMLIFrameElement>; generation: number }) {
+export function PreviewAnnotations({
+  api,
+  threadId,
+  path,
+  url,
+  frame,
+  generation,
+  unavailable = false,
+}: {
+  api: Api;
+  threadId: string;
+  path: string;
+  url: string | null;
+  frame: RefObject<HTMLIFrameElement>;
+  generation: number;
+  unavailable?: boolean;
+}) {
   const [ready, setReady] = useState(false);
-  const [connecting, setConnecting] = useState(true);
+  const [connecting, setConnecting] = useState(!unavailable);
   const [picking, setPicking] = useState(false);
   const pickingRef = useRef(false);
   const [pick, setPick] = useState<PreviewPick | null>(null);
@@ -28,7 +44,9 @@ export function PreviewAnnotations({ api, threadId, path, url, frame, generation
   };
   useEffect(() => { alive.current = true; void refresh(); return () => { alive.current = false; }; }, [api, threadId, path]);
   useEffect(() => {
-    setReady(false); setConnecting(true); setPicking(false); pickingRef.current = false;
+    setReady(false); setPicking(false); pickingRef.current = false;
+    if (unavailable) { setConnecting(false); return; }
+    setConnecting(true);
     if (!url) return;
     const timer = window.setTimeout(() => setConnecting(false), 3000);
     const origin = new URL(url).origin;
@@ -48,7 +66,7 @@ export function PreviewAnnotations({ api, threadId, path, url, frame, generation
     element?.addEventListener('load', init);
     init();
     return () => { clearTimeout(timer); window.removeEventListener('message', receive); element?.removeEventListener('load', init); };
-  }, [url, generation, frame]);
+  }, [url, generation, frame, unavailable]);
   const save = async () => {
     if (!pick || !comment.trim() || busy) return;
     setBusy(true); setError(false);
