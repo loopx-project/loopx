@@ -90,7 +90,7 @@ def test_expired_validated_writeback_resumes_once_in_original_turn(steward, tmp_
         assert not service.admit(req, progress_settlement=changed)["resume_progress"], (group, key)
 
     # Another writer can race admission. Never adopt an unexpected retired generation.
-    stale = deepcopy(facts)
+    stale = {**deepcopy(facts), **service.admit(req, progress_settlement=facts)}
     stale["lease"]["version"] -= 1
     registry, _ = commands.native_goal_source(runtime, actor["goal_id"])
     with pytest.raises(ValueError, match="original task lease changed"):
@@ -100,6 +100,20 @@ def test_expired_validated_writeback_resumes_once_in_original_turn(steward, tmp_
     assert not progress.settle_idle_progress(service, actor)
     store.update_session(sid, continue_goal=True)
     assert not progress.recovered_progress(store, turn)
+    # The command can stop after checkout of the recovery lease. Only the
+    # attempt bound to this Turn and this unchanged source can be continued.
+    from loopx.cli_commands import turn as native_turn
+    with monkeypatch.context() as patch:
+        def interrupted(*args, **kwargs):
+            raise OSError("settlement interrupted")
+        patch.setattr(native_turn, "handle_turn_command", interrupted)
+        with pytest.raises(OSError, match="settlement interrupted"):
+            progress.settle_idle_progress(service, actor)
+    retry = progress._settlement_facts(service, turn, failure, root)
+    assert retry["lease"]["version"] > facts["lease"]["version"]
+    assert service.admit(req, progress_settlement=retry)["resume_progress"]
+    retry["lease"]["idempotency_key"] = "another-operation"
+    assert not service.admit(req, progress_settlement=retry)["resume_progress"]
     if provider == "sqlite":
         # Simulate losing publication after commit. The next tick must use the receipt.
         with monkeypatch.context() as patch:
@@ -128,4 +142,35 @@ def test_expired_validated_writeback_resumes_once_in_original_turn(steward, tmp_
     events = store.events_after(sid, turn["turn_id"], None)
     assert sum(e["kind"] == "native_loopx.result" and e["payload"].get("status") == "committed"
                for e in events) == 1
+    assert capture.read_bytes() == saved
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_progress_rechecks_current_todo_under_the_writeback_lock(steward, tmp_path, monkeypatch, provider):
+    service, original, failure, capture = _expired_turn(steward, tmp_path, monkeypatch, provider)
+    store, runtime, *_ = steward
+    saved = capture.read_bytes()
+    req = original["loopx_request"]
+    actor = req["actor"]
+    _, root = commands.native_goal_source(runtime, actor["goal_id"])
+    resume = progress._resume
+
+    def edit_then_resume(service, turn, facts, registry, root):
+        # Admission and acquisition are both valid. The Todo itself has changed.
+        cli(runtime, "todo", "update", "--goal-id", actor["goal_id"], "--todo-id", facts["identity"]["todo_id"],
+            "--agent-id", actor["agent_id"], "--update-operation-id", "revise-before-refresh",
+            "--text", "Validate the replacement source instead.")
+        return resume(service, turn, facts, registry, root)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(progress, "_resume", edit_then_resume)
+        with pytest.raises(ValueError, match="no confirmed receipt"):
+            progress.settle_idle_progress(service, actor)
+    assert not progress.settle_idle_progress(service, actor)
+    assert not progress.recovered_progress(store, original)
+    observed = progress._settlement_facts(service, original, failure, root)
+    assert observed["todo"]["content_revision"] != observed["admitted"]["content_revision"]
+    inspection = observed["inspection"]
+    assert inspection["journal_status"] == "in_progress"
+    assert not inspection["recorded_effects"]["quota_spent"]
     assert capture.read_bytes() == saved

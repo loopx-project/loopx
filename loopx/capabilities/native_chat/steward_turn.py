@@ -523,7 +523,7 @@ class StewardTurnHost:
         recovery: bool = False,
         admission_retry: bool = False,
         claim_args: list[str] | None = None,
-        expected_retired: Mapping[str, object] | None = None,
+        recovery_binding: tuple[Mapping[str, object], str] | None = None,
         retain_for_retry: Callable[[], bool] | None = None,
     ) -> Iterator[dict[str, object]]:
         """Both generation and cached validation use the original Todo owner."""
@@ -539,7 +539,7 @@ class StewardTurnHost:
                 recovery=recovery,
                 admission_retry=admission_retry,
                 claim_args=claim_args,
-                **({"expected_retired": expected_retired} if expected_retired is not None else {}),
+                **({"recovery_binding": recovery_binding} if recovery_binding is not None else {}),
             )
         )
         try:

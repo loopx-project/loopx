@@ -721,8 +721,10 @@ export function admitManagedSessionTurn(params: JsonObject): JsonObject {
   admitReportQuotaRecovery(params, request, session);
   admitReportTimeoutRecovery(params, request, session);
   if (params.progress_settlement !== undefined) {
-    return {resume_progress: !turn && params.workspace_repair === undefined && params.continuation_retry === undefined
-      && recoverableProgress(session, request, actor, requireJsonObject(params.progress_settlement, "managed progress"))};
+    const resolution = !turn && params.workspace_repair === undefined && params.continuation_retry === undefined
+      ? recoverableProgress(session, request, actor, requireJsonObject(params.progress_settlement, "managed progress"))
+      : null;
+    return {resume_progress: resolution !== null, ...resolution};
   }
   if (params.continuation_retry !== undefined) {
     return {retry_allowed: !turn && params.workspace_repair === undefined

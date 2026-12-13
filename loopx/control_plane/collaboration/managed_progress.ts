@@ -1,5 +1,6 @@
 /** Resume only the remaining settlement of one already validated managed Turn.
  * Chat supplies observations. The native Turn journal owns the effect decision. */
+import {createHash} from "node:crypto";
 import {isDeepStrictEqual} from "node:util";
 import type {JsonObject} from "../runtime_decode.ts";
 import {jsonObject} from "../runtime_decode.ts";
@@ -12,7 +13,7 @@ function observedTime(value: unknown): Date | null {
 
 export function recoverableProgress(
   session: JsonObject, request: JsonObject, actor: JsonObject, facts: JsonObject,
-): boolean {
+): {lease_key?: string} | null {
   const prior = jsonObject(facts.prior), failure = jsonObject(facts.failure);
   const journal = jsonObject(facts.journal), host = jsonObject(journal?.host);
   const identity = jsonObject(facts.identity), selected = jsonObject(facts.selected);
@@ -41,12 +42,12 @@ export function recoverableProgress(
       || identity?.goal_id !== actor.goal_id || identity?.agent_id !== actor.agent_id
       || identity?.turn_instance_id !== request.turn_instance_id || typeof identity?.todo_id !== "string"
       || request.todo_id !== null && request.todo_id !== identity.todo_id
-      || selected?.todo_id !== identity.todo_id || selected.agent_id !== actor.agent_id) return false;
+      || selected?.todo_id !== identity.todo_id || selected.agent_id !== actor.agent_id) return null;
 
   // A crash between settlement and Chat publication needs no new execution lease.
   if (journal.status === "committed") {
     return recovery.action === "return_existing" && inspection.replay_legal === true
-      && recorded.state_written === true && recorded.quota_spent === true;
+      && recorded.state_written === true && recorded.quota_spent === true ? {} : null;
   }
   if (journal.status !== "in_progress" || recovery.action !== "continue" || recovery.can_continue !== true
       || recovery.resume_from !== "durable_writeback" || recovery.reason !== "resolve_prepared_effect"
@@ -58,21 +59,34 @@ export function recoverableProgress(
       || admitted?.content_revision !== todo.content_revision || admitted.todo_id !== todo.todo_id
       || admitted.agent_id !== actor.agent_id || admitted.claimed_by !== actor.agent_id
       || validation.validator_kind !== "undeclared_progress_boundary"
-      || facts.validation_reason !== "no_declaration" || todo.completion_validation_required === true) return false;
+      || facts.validation_reason !== "no_declaration" || todo.completion_validation_required === true) return null;
 
-  // The last writer must still be the very same expired generation. A later
-  // lease (even one with the same owner) is not permission to settle old work.
+  // A retry must refer either to the original expired generation or the
+  // precise CAS attempt made by this journal against this same Todo source.
   const execution = jsonObject(facts.preparation), proof = jsonObject(execution?.lease_proof);
   const lease = jsonObject(facts.lease);
-  const expired = observedTime(lease?.expires_at), completed = observedTime(prior.completed_at);
-  const released = observedTime(lease?.released_at);
-  return execution?.handoff_mode === "hard_lease" && execution.delivery_allowed === true
-    && execution.agent_id === actor.agent_id && execution.todo_id === todo.todo_id
-    && lease?.schema_version === "task_lease_v0" && facts.lease_active === false
-    && lease.goal_id === actor.goal_id && lease.owner === actor.agent_id && lease.todo_id === todo.todo_id
-    && Number.isSafeInteger(lease.version) && Number(lease.version) > 0 && lease.version === proof?.expected_version
-    && Number.isSafeInteger(lease.lease_epoch) && Number(lease.lease_epoch) > 0 && lease.lease_epoch === execution.lease_epoch
-    && lease.idempotency_key === request.turn_instance_id && proof?.idempotency_key === lease.idempotency_key
-    && !!expired && !!completed && expired <= completed
-    && (lease.status === "active" || (lease.status === "released" && !!released && released >= expired));
+  const version = lease?.version, epoch = lease?.lease_epoch;
+  const positive = (x: unknown): x is number => typeof x === "number" && Number.isSafeInteger(x) && x > 0;
+  if (execution?.handoff_mode !== "hard_lease" || execution.delivery_allowed !== true
+      || execution.agent_id !== actor.agent_id || execution.todo_id !== todo.todo_id
+      || lease?.schema_version !== "task_lease_v0" || typeof facts.lease_active !== "boolean"
+      || lease.goal_id !== actor.goal_id || lease.owner !== actor.agent_id || lease.todo_id !== todo.todo_id
+      || typeof facts.writeback_source !== "string" || !/^[0-9a-f]{64}$/.test(facts.writeback_source)
+      || !positive(version) || !positive(epoch) || !positive(proof?.expected_version)
+      || !positive(execution.lease_epoch) || proof.idempotency_key !== request.turn_instance_id) return null;
+
+  const delta = version - proof.expected_version;
+  if (delta < 0 || epoch - execution.lease_epoch !== delta) return null;
+  const prefix = "progress." + createHash("sha256")
+    .update(JSON.stringify([key, facts.writeback_source, request.turn_instance_id, proof.expected_version,
+      execution.lease_epoch])).digest("hex") + ".validation-recovery.";
+  if (delta === 0) {
+    const expired = observedTime(lease.expires_at), completed = observedTime(prior.completed_at);
+    const released = observedTime(lease.released_at);
+    if (lease.idempotency_key !== proof.idempotency_key || facts.lease_active
+        || !expired || !completed || expired > completed
+        || !(lease.status === "active" || (lease.status === "released" && released && released >= expired))) return null;
+  } else if (lease.idempotency_key !== prefix + (version - 1)
+      || !(lease.status === "active" || (lease.status === "released" && !facts.lease_active))) return null;
+  return {lease_key: prefix + (facts.lease_active ? version - 1 : version)};
 }

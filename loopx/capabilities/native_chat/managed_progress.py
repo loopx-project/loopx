@@ -9,7 +9,7 @@ from typing import Any
 from ...control_plane.turn_driver.journal_store import load_turn_journal, turn_journal_path
 from ...control_plane.turn_driver.recovery import inspect_loopx_turn_journal
 from ...file_lock import exclusive_file_lock
-from .steward_commands import native_agent_todos, native_command, native_goal_source
+from .steward_commands import native_command, native_goal_source
 from .steward_turn_common import committed_steward_result_matches_request
 
 
@@ -89,7 +89,8 @@ def _settlement_facts(service: Any, turn: dict[str, Any], failure: dict[str, Any
     }
     basis["journal"]["task_validation"] = _fields(journal.get("task_validation") or {}, "ok", "status", "validator_kind")
     if journal["status"] != "committed":
-        row = next((r for r in native_agent_todos(service.controller, actor) if r["todo_id"] == tid), {})
+        from ...control_plane.quota.execution_preparation import progress_writeback_source
+        row, basis["writeback_source"] = progress_writeback_source(root, goal, tid)
         lease = native_command(service.controller, ["task-lease", "inspect", "--goal-id", goal, "--todo-id", tid])
         basis.update(
             lease_active=lease.get("active"), lease=lease.get("lease"),
@@ -120,8 +121,9 @@ def _resume(service: Any, turn: dict[str, Any], facts: dict[str, Any], registry:
         raise ValueError("settlement cannot dispatch the host or launch a validator")
 
     result: dict[str, Any] = {}
-    with (host._task_execution_lease(selected, turn["turn_id"], recovery=True, expected_retired=facts["lease"])
-          if "lease" in facts else nullcontext(None)) as lease:
+    binding = (facts["lease"], facts.get("lease_key", "")) if "lease" in facts else None
+    with (host._task_execution_lease(selected, turn["turn_id"], recovery=True, recovery_binding=binding)
+          if binding else nullcontext(None)) as lease:
         handle_turn_command(
             args, registry_path=registry, runtime_root_arg=str(root),
             output_format=lambda *_a, **_kw: "json", print_payload=lambda value, *_a: result.update(value),
@@ -129,7 +131,9 @@ def _resume(service: Any, turn: dict[str, Any], facts: dict[str, Any], registry:
             native_session_binding_resolver=lambda _: {
                 "schema_version": "loopx_turn_session_binding_v0", "goal_id": actor["goal_id"], "agent_id": actor["agent_id"],
             },
-            native_completion_lease_resolver=(lambda: host._task_lease_proof(selected, lease)) if lease else None,
+            native_completion_lease_resolver=(lambda: {
+                **host._task_lease_proof(selected, lease), "expected_writeback_source": facts["writeback_source"],
+            }) if lease else None,
         )
     if (result.get("resume_turn_key") != key or result.get("result_kind") != "validated_progress"
             or not committed_steward_result_matches_request(result, selected, runtime_root=root)):
@@ -166,7 +170,7 @@ def settle_idle_progress(service: Any, actor: dict[str, Any]) -> bool:
         admission = service.admit(turn["loopx_request"], progress_settlement=facts)
         if admission.get("resume_progress") is not True:
             return False
-        result = _resume(service, turn, facts, registry, root)
+        result = _resume(service, turn, {**facts, **admission}, registry, root)
         key = result["resume_turn_key"]
         saved = load_turn_journal(turn_journal_path(root, goal_id=actor["goal_id"], turn_key=key))
         if not saved or saved.get("status") != "committed":
