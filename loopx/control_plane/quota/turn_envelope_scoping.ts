@@ -561,6 +561,16 @@ type ExploreColdReadBase = {
   agentId: string;
 };
 
+/** Model projection can reuse only the reader for this journal's verified bytes. */
+export function capturedHostReader(header: JsonObject, readerArgv: unknown) {
+  const capture = object(object(header.detail_ref).captured_decision);
+  if (!isNonEmptyFilePath(capture.path) || capture.turn_key !== header.turn_key
+      || typeof capture.sha256 !== "string" || !BARE_SHA256_PATTERN.test(capture.sha256)
+      || !Array.isArray(readerArgv) || readerArgv.length === 0
+      || !readerArgv.every(arg => typeof arg === "string" && arg.length > 0 && !/[\x00-\x1f]/.test(arg))) return null;
+  return {argv: readerArgv, path: capture.path, sha256: capture.sha256};
+}
+
 /** A measured Todo can reuse settled evidence before optional Explore authoring.
  * The built-in model recovers the original instructions from this Turn's capture. */
 export function capturedHostExploreGuidanceReadCommand(
@@ -577,14 +587,9 @@ export function capturedHostExploreGuidanceReadCommand(
   if (!nonEmptyString(todo.todo_id) || object(measured.meta_goal).todo_id !== todo.todo_id
       || !nonEmptyString(object(measured.latest_verification).evidence_ref)) return null;
 
-  const capture = object(object(header.detail_ref).captured_decision);
-  if (!isNonEmptyFilePath(capture.path) || capture.turn_key !== header.turn_key
-      || typeof capture.sha256 !== "string" || !BARE_SHA256_PATTERN.test(capture.sha256)
-      || !Array.isArray(readerArgv) || readerArgv.length === 0
-      || !readerArgv.every(arg => typeof arg === "string" && arg.length > 0 && !/[\x00-\x1f]/.test(arg))) return null;
-
-  return [...readerArgv, "--format", "json", "quota", "context-read",
-    "--capture-file", capture.path, "--capture-sha256", capture.sha256].map(shellQuote).join(" ");
+  const reader = capturedHostReader(header, readerArgv);
+  return reader && [...reader.argv, "--format", "json", "quota", "context-read",
+    "--capture-file", reader.path, "--capture-sha256", reader.sha256].map(shellQuote).join(" ");
 }
 
 function compactExploreGraphBoilerplate(

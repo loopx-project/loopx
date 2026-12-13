@@ -259,7 +259,24 @@ def test_captured_context_reaches_actual_host_without_readmission(tmp_path, monk
         assert delivered_work == plan["work_contract"]
         model_context = assert_host_task_context(actual, delivered_work)
         assert actual["source_decision_hash"] == plan["source_decision_hash"]
-        assert "Validate the complete acceptance: " + "preserve original evidence; " * 180 in json.dumps(model_context)
+        # A summary is insufficient. Use the exact reader and indexes received
+        # by the host to verify both independent sources, including the tail.
+        work = model_context["interaction_contract"]["agent_channel"]["work_context"]
+        detail_ref = actual["detail_ref"]
+        pointers = {row["source"]: row["pointer"] for row in work["source_index"]}
+        expected = "Validate the complete acceptance: " + "preserve original evidence; " * 180
+        for name, suffix in (("goal_state", "/content/text"), ("selected_todo", "/content/todo/text")):
+            pointer = pointers[name] + suffix
+            page = json.loads(subprocess.check_output(
+                [*shlex.split(detail_ref["context_read"]), "--select", pointer], cwd=project, timeout=30,
+            ))
+            assert page["ok"] and page["eof"] and page["sha256"] == detail["sha256"]
+            selection, = json.loads(page["content"])["selections"]
+            assert selection["pointer"] == pointer
+            if name == "goal_state":
+                assert selection["value"] == state.read_text() and expected in selection["value"]
+            else:
+                assert selection["value"] == "[P1] " + expected.rstrip()
         delivered_context = delivered_work["interaction_contract"].get("agent_context")
         assert delivered_context == context
         if context:
