@@ -249,7 +249,15 @@ def direct_progress_in_gap(
         before = None
         if row.get("active_turn_id") or row.get("last_activity_at") == prior.get("completed_at"):
             return None
-    direct = store.previous_reply_turn(sid, before_turn_id=before)
+    if runtime_root is None:
+        direct = store.previous_reply_turn(sid, before_turn_id=before)
+    else:
+        # A failed choice has no settlement. Only its immediate successor
+        # can bridge it; keep the original attempt if the tail is truncated.
+        adjacent = store.previous_reply_turns(sid, before_turn_id=before)
+        direct = next(adjacent, None)
+        if next(adjacent, None) != prior:
+            return None
     original = completed_native_execution(direct)
     progress = original
     if runtime_root is not None and direct and original and original.get("ok") is False:
@@ -331,19 +339,23 @@ def progress_after_failed_choice(
     failed = owned_choice_execution(store, actor, turn, operation, choices)
     selection, effects = failed.get("agent_selection"), failed.get("effects")
     key = failed.get("resume_turn_key")
-    if (failed.get("ok") is not False or failed.get("schema_version") != "loopx_turn_execution_v0"
+    if (turn.get("_automatic_continuation") is not True or not turn.get("turn_id")
+            or failed.get("ok") is not False or failed.get("schema_version") != "loopx_turn_execution_v0"
             or failed.get("mode") != "run_once" or failed.get("effects_scope") != "current_invocation"
             or failed.get("journal_observation") != {"scope": "original_turn", "status": "unavailable"}
             or any(k in failed for k in ("receipt", "result_kind", "settlement_result", "status"))
             or not isinstance(selection, Mapping) or selection.get("host_invoked") is not True
             or not isinstance(effects, Mapping) or effects.get("host_invoked") is not True
-            or effects.get("quota_spent") is not None or effects.get("scheduler_acknowledged") is not None
+            or (effects.get("state_written", False) is not None and effects.get("state_written") is not True)
+            or effects.get("quota_spent", False) is not None or effects.get("scheduler_acknowledged", False) is not None
             or turn.get("upstream_turn_id") or turn.get("delta_count") != 0 or not isinstance(key, str)):
         return None
     tid = selection.get("todo_id")
     if not isinstance(tid, str) or tid not in choices:
         return None
     _, root = native_goal_source(controller, actor["goal_id"])
+    if root is None:
+        return None
     # Do the inexpensive temporal and direct receipt checks before an
     # instance lookup. Missing evidence alone never lets this work proceed.
     progress = direct_progress_in_gap(store, actor, tid, turn, following, runtime_root=root)
@@ -363,7 +375,7 @@ def stopped_turn_observation(
 ) -> dict[str, Any] | None:
     """Read task effects only for an owned stop with aggregate invocation writes."""
     effects = execution.get("effects")
-    if (controller is None or execution.get("status") != "stopped"
+    if (controller is None or execution.get("status") != "stopped" or not execution.get("agent_selection")
             or not isinstance(effects, Mapping) or effects.get("state_written") is not True):
         return None
     from ...control_plane.turn_driver.journal_store import load_turn_journal, turn_journal_path
@@ -432,7 +444,7 @@ def next_replan_attempt(
             execution = _owned_execution(actor, previous, operation, None)
             if not completed or not execution:
                 return None, None
-            waits.append((execution, False, stopped_turn_observation(service.controller, actor, previous, execution)))
+            waits.append((execution, False, None))
             ends.append(completed.timestamp())
             attempt += 1
         checks = scheduled_turn_followups(

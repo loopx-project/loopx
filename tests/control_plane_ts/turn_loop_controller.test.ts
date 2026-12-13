@@ -177,6 +177,7 @@ test("selection bookkeeping is distinct from a task effect only with the origina
   const recorded_effects = {host_invoked: true, state_written: false, quota_spent: false, scheduler_acknowledged: false};
   const effects = {...recorded_effects, state_written: true};
   const run = {schema_version: "loopx_turn_execution_v0", ok: true, execution_mode: "isolated-headless",
+    agent_selection: {host_invoked: true, todo_id: identity.todo_id},
     status: "stopped", result_kind: "wait", dry_run: false, replayed: false, quota_slot_spend_count: 0, receipt, effects};
   const inspection = {schema_version: "loopx_turn_journal_inspection_v1", journal_consistent: true, replay_legal: true,
     journal_status: "stopped", owner_matches: true, goal_matches: true, turn_key_matches: true, recorded_effects};
@@ -199,6 +200,10 @@ test("selection bookkeeping is distinct from a task effect only with the origina
     ...Object.keys(recorded_effects).flatMap(key => [null, key !== "host_invoked"].map(value => (
       {inspection: {...inspection, recorded_effects: {...recorded_effects, [key]: value}}}))),
   ]) assert.equal(observe({...proof, ...patch}).ok, false);
+  for (const agent_selection of [null, {}, {...run.agent_selection, host_invoked: false},
+    {...run.agent_selection, todo_id: "foreign"}]) {
+    assert.equal(observe(proof, {...run, agent_selection}).ok, false);
+  }
   for (const patch of [{state_written: null}, {quota_spent: true}, {scheduler_acknowledged: true}]) {
     assert.equal(observe(proof, {...run, effects: {...effects, ...patch}}).ok, false);
   }

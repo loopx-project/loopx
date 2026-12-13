@@ -462,9 +462,9 @@ function stoppedBeforeWriteback(result: JsonObject, evidence: unknown): boolean 
     && isDeepStrictEqual(observed.receipt, receipt) && observed.turn_key === receipt.turn_key
     && binding != null && binding.goal_id === source.goal_id && binding.agent_id === source.agent_id
     && binding.effect_id === receipt.settlement_effect_id && binding.turn_instance_id === observed.request_instance
-    && (binding.binding_kind === "todo" && binding.todo_id === source.todo_id
-      || binding.binding_kind === "autonomous_replan" && source.todo_id === ""
-        && binding.replan_obligation_id === source.replan_obligation_id);
+    && binding.binding_kind === "todo" && binding.todo_id === source.todo_id
+    && object(result.agent_selection).host_invoked === true
+    && object(result.agent_selection).todo_id === binding.todo_id;
 }
 
 function unspentStop(result: JsonObject, evidence: unknown): boolean {
