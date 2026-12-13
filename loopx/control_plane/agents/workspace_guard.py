@@ -432,23 +432,12 @@ def _peer_candidate_items(agent_todo_summary: dict[str, Any] | None) -> list[dic
 
 
 def _peer_work_requires_isolated_workspace(
-    workspace_guard_policy: dict[str, Any],
-    agent_todo_summary: dict[str, Any] | None,
-    *,
-    selected_todo: dict[str, Any] | None = None,
-    local_goal_workspace: bool = False,
+    workspace_guard_policy: Mapping[str, Any], candidate: Mapping[str, Any], *, local_goal_workspace: bool,
 ) -> bool:
     explicit = workspace_guard_policy.get("peer_independent_worktree_required")
     if explicit is not None:
         return explicit is True
-    if local_goal_workspace:
-        return False
-    candidate = (
-        selected_todo
-        if isinstance(selected_todo, dict) and selected_todo
-        else next(iter(_peer_candidate_items(agent_todo_summary)), None)
-    )
-    return isinstance(candidate, dict) and peer_candidate_requires_worktree(candidate)
+    return not local_goal_workspace and peer_candidate_requires_worktree(candidate)
 
 
 def peer_candidate_requires_worktree(candidate: Mapping[str, Any]) -> bool:
@@ -460,8 +449,24 @@ def peer_candidate_requires_worktree(candidate: Mapping[str, Any]) -> bool:
     if candidate.get("required_write_scopes"):
         return True
     action_kind = str(candidate.get("action_kind") or "").strip().lower()
-    return action_kind in PEER_WRITE_ACTION_KINDS or action_kind.startswith(
+    if action_kind in PEER_WRITE_ACTION_KINDS or action_kind.startswith(
         tuple(f"{prefix}_" for prefix in PEER_WRITE_ACTION_KINDS)
+    ):
+        return True
+    if candidate.get("task_class") != "advancement_task" or not candidate.get("todo_id"):
+        return False
+    # Missing write declarations do not exempt accountable progress from
+    # settlement. Use the same typed exceptions as refresh, including checks.
+    from ..quota.settlement_workspace_causality import (
+        build_delivery_workspace_causality,
+        uses_registered_verification_workspace,
+    )
+
+    contract = build_delivery_workspace_causality(candidate)
+    if not contract or contract["requirement"] == "not_required":
+        return False
+    return not uses_registered_verification_workspace(
+        contract, task_repository=None, explicit_peer_worktree_requirement=None,
     )
 
 
@@ -565,10 +570,7 @@ def build_agent_workspace_guard(
     # caller cwd. Causal accounting still names the actual delivery workspace.
     local_admitted = (local.get("workspace") or {}).get("identity_kind") == "local_goal"
     if not _peer_work_requires_isolated_workspace(
-        workspace_guard_policy,
-        agent_todo_summary,
-        selected_todo=(candidate if candidate else selected_todo),
-        local_goal_workspace=local_admitted,
+        workspace_guard_policy, candidate, local_goal_workspace=local_admitted,
     ):
         return None
     task_repository = normalize_todo_task_repository(candidate.get("task_repository"))

@@ -786,9 +786,10 @@ def _alternative_workspace_repair(
     rows = native_agent_todos(service.controller, actor)
     excluded, index = _excluded_summary_todo_ids(guard), _todo_index(rows)
     for candidate in rows:
-        if (candidate.get("todo_id") == selected.get("todo_id") or not peer_candidate_requires_worktree(candidate)
+        if (candidate.get("todo_id") == selected.get("todo_id")
                 or not _is_runnable_advancement_row(candidate, agent=actor["agent_id"], excluded_ids=excluded,
-                                                    todos_by_id=index)):
+                                                    todos_by_id=index)
+                or not peer_candidate_requires_worktree(candidate)):
             continue
         tid = str(candidate["todo_id"])
         preview = _bound_continuation_decision(
