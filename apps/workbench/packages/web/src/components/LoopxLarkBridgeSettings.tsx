@@ -49,6 +49,7 @@ function PrivateConnectionRow({
   isPrimarySteward,
   checking,
   onModelSaved,
+  onRefresh,
   token,
   busy,
   onBusy,
@@ -63,6 +64,7 @@ function PrivateConnectionRow({
   isPrimarySteward: boolean;
   checking: boolean;
   onModelSaved: (label: string, next: LarkBridgeSnapshot) => void;
+  onRefresh: () => void;
   token: string | undefined;
   busy: boolean;
   onBusy: (v: boolean) => void;
@@ -159,7 +161,7 @@ function PrivateConnectionRow({
       {prepareOpen && <StewardPreparation key={`${revision}:${token}`} token={token} hostId={hostId} connection={conn}
         onClose={(updated) => { setPrepareOpen(false); if (updated) onConnection(updated); }} />}
       {editModel ? <ExecutorModelEditor key={revision} project={conn} blocked={busy || !!conn.pendingCount || !!conn.recoveryCount} revision={revision} token={token} hostId={hostId}
-        onBusy={onBusy} onClose={() => setEditModel(false)} onSaved={onModelSaved} /> : confirmDisconnect ? (
+        onBusy={onBusy} onRefresh={onRefresh} onClose={() => setEditModel(false)} onSaved={onModelSaved} /> : confirmDisconnect ? (
         <div className="loopx-notify-confirm" role="region" aria-label={t('loopx.bridge.disconnect')}>
           <p>{t('loopx.bridge.disconnectConfirm', conn.appRef, conn.projectTitle)}</p>
           <div className="settings-actions-inline">
@@ -388,16 +390,17 @@ export function LoopxLarkBridgeSettings({
     void load(undefined, next);
   };
   const liveCount = snapshot?.connections.filter((c) => isBridgeListenerLive(c.listenerStatus)).length ?? 0;
+  const refresh = () => {
+    setOptions(null);
+    setSaved('');
+    void load(undefined, snapshot);
+  };
   const refreshButton = !failed ? (
     <button
       type="button"
       className="ghost"
       disabled={loading || busy}
-      onClick={() => {
-        setOptions(null);
-        setSaved('');
-        void load(undefined, snapshot);
-      }}
+      onClick={refresh}
     >
       {t('loopx.bridge.refresh')}
     </button>
@@ -450,12 +453,13 @@ export function LoopxLarkBridgeSettings({
                   hostId={hostId}
                   conn={conn}
                   checking={checking}
+                  onRefresh={refresh}
                   onModelSaved={(label, next) => modelSaved(conn.projectTitle + ' · ' + label, next)}
                   revision={snapshot.revision}
                   isPrimarySteward={snapshot.appStewardBindingId === conn.bindingId}
                   token={token}
                   busy={busy}
-                  onBusy={setBusy}
+                  onBusy={active => { if (active) setSaved(''); setBusy(active); }}
                   onSnapshot={publishSnapshot}
                   onConnection={(updated) => setSnapshot(prev => prev ? {
                     ...prev, connections: prev.connections.map(item => item.bindingId === updated.bindingId ? updated : item),

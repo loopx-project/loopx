@@ -945,13 +945,18 @@ export async function connectLarkBridge(
         executor_endpoint_id: input.executorEndpointId,
         context_kind: 'project',
         project_grant: input.projectGrant,
-        ...(change && { executor_model: change.model, executor_reasoning_effort: change.effort }),
+        ...(change && {
+          binding_id: change.bindingId, revision: change.revision,
+          executor_model: change.model, executor_reasoning_effort: change.effort,
+        }),
       }),
     }, change?.hostId);
   } catch (err) {
     const status = err instanceof LarkBridgeError ? err.status : 502;
     const code = err instanceof LarkBridgeError ? err.code : 'bridge_connect_failed';
-    const message = err instanceof Error ? err.message : String(err);
+    const message = change && status === 409 && code === 'conversation_binding_conflict'
+      ? t('loopx.bridge.modelStale')
+      : err instanceof Error ? err.message : String(err);
     throw new LarkBridgeError(status, code, message, status >= 500);
   }
   let after: LarkBridgeSnapshot;

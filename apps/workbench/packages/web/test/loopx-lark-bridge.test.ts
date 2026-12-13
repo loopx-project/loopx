@@ -1158,12 +1158,24 @@ test('private model switch preserves the grant and requires both saved selection
     connection.audience = 'owner';
     connection.executor_reasoning_effort = 'low';
     await assert.rejects(connectLarkBridge('tok', input), { code: 'bridge_readback_unconfirmed' });
-    assert.deepEqual(writes, [{ app_ref: 'assistant', project_ref: 'notes', project_grant: 'workspace_write',
+    assert.deepEqual(writes, [{ binding_id: 'original', revision, app_ref: 'assistant', project_ref: 'notes', project_grant: 'workspace_write',
       context_kind: 'project', executor_endpoint_id: 'runtime', executor_model: 'new', executor_reasoning_effort: 'high' }]);
     connection.executor_reasoning_effort = 'high';
     const next = await connectLarkBridge('tok', input);
     assert.equal(next.connections[0].executorModel, 'new');
     assert.equal(next.connections[0].executorEffort, 'high');
+
+    const requests: string[] = [];
+    globalThis.fetch = async (_path, init) => {
+      requests.push(init?.method ?? 'GET');
+      return init?.method === 'POST'
+        ? Response.json({ error_code: 'conversation_binding_conflict' }, { status: 409 })
+        : Response.json({ revision, connections: [connection] });
+    };
+    await assert.rejects(connectLarkBridge('tok', input), {
+      status: 409, code: 'conversation_binding_conflict', message: t('loopx.bridge.modelStale'), maybeApplied: false,
+    });
+    assert.deepEqual(requests, ['GET', 'POST']);
   } finally { globalThis.fetch = saved; }
 });
 
@@ -1275,6 +1287,41 @@ test('Steward settings load independently of any Lark integration', async () => 
     assert.match(textOf(renderer!.root), /Available model/);
     assert.match(textOf(renderer!.root), /high/);
     assert.equal(textOf(renderer!.root).includes(t('actions.save')), false);
+  } finally {
+    renderer?.unmount();
+    globalThis.fetch = saved;
+  }
+});
+
+test('refresh inside the project editor reloads a replaced binding without writing the old selection', async () => {
+  const saved = globalThis.fetch;
+  let renderer: ReactTestRenderer | undefined;
+  let revision = 1;
+  let writes = 0;
+  try {
+    globalThis.fetch = async (path, init) => {
+      if (String(path).endsWith('/capabilities')) return Response.json({ adapters: [] });
+      if (init?.method === 'POST') writes++;
+      if (String(path).includes('/private-conversations')) return Response.json({ revision, connections: [{
+        binding_id: 'binding-' + revision, app_ref: 'assistant', project_ref: 'notes', project_title: 'Notes',
+        context_kind: 'project', audience: 'owner', context_available: true, grant: 'workspace_read', agent_targets: [],
+        executor_endpoint_id: 'local', executor_model: 'model-' + revision, executor_reasoning_effort: 'high',
+      }] });
+      return Response.json({ connections: [] });
+    };
+    await act(async () => {
+      renderer = create(React.createElement(LoopxLarkBridgeSettings, { token: undefined, failed: false, onManageNotify: () => {} }));
+      await tick();
+    });
+    const root = renderer!.root;
+    await act(async () => { findButton(root, t('pickers.modelAndEffort')).props.onClick(); await tick(); });
+    const editor = root.findByProps({ className: 'bridge-model-editor' });
+    assert.match(textOf(root), /model-1/);
+    revision++;
+    await act(async () => { findButton(editor, t('loopx.bridge.refresh')).props.onClick(); await tick(); });
+    assert.match(textOf(root), /model-2/);
+    assert.doesNotMatch(textOf(root), /model-1/);
+    assert.equal(writes, 0);
   } finally {
     renderer?.unmount();
     globalThis.fetch = saved;

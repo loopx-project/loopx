@@ -38,7 +38,7 @@ export function StewardSettings({ token, hostId, onNavigate }: HostProps & { onN
 }
 
 type EditorProps = HostProps & ({
-  project: LarkBridgeConnection; blocked: boolean; revision: number;
+  project: LarkBridgeConnection; blocked: boolean; revision: number; onRefresh: () => void;
   onBusy: (busy: boolean) => void; onSaved: (label: string, next: LarkBridgeSnapshot) => void; onClose: () => void;
 } | { project?: undefined });
 
@@ -152,6 +152,7 @@ export function ExecutorModelEditor(props: EditorProps) {
         setSaved('');
       }}>{t('common.cancel')}</button>}
       {error ? <button type="button" className="ghost" onClick={() => {
+        if (props.project) props.onRefresh();
         setError(''); setSaved(''); setExecutors([]); setEndpoint(''); setModels(undefined); setAttempt(n => n + 1);
       }}>{t('loopx.bridge.refresh')}</button> :
         <button type="button" className="primary" disabled={!ready || saving} onClick={() => void save()}>
