@@ -110,6 +110,19 @@ def _git_repository_identity(path: Path) -> str | None:
         return None
 
 
+def linked_goal_repository(goal: Path, candidate: Path) -> str | None:
+    """Match the registered project in this Git checkout, including its subdirectory."""
+    target, delivery = _git_worktree_root(goal), _git_worktree_root(candidate)
+    if target is None or delivery is None or target == delivery:
+        return None
+    common = _git_common_dir(target)
+    if not common or common != _git_common_dir(delivery):
+        return None
+    if goal.resolve().relative_to(target) != candidate.resolve().relative_to(delivery):
+        return None
+    return _git_repository_identity(target)
+
+
 def _capture_local_goal_workspace(
     path: Path, *, local_goal_id: str | None, local_project_root: Path | None,
     peer_independent_worktree_required: bool, repository_source: str | None,
@@ -435,8 +448,11 @@ def _peer_work_requires_isolated_workspace(
         if isinstance(selected_todo, dict) and selected_todo
         else next(iter(_peer_candidate_items(agent_todo_summary)), None)
     )
-    if not isinstance(candidate, dict):
-        return False
+    return isinstance(candidate, dict) and peer_candidate_requires_worktree(candidate)
+
+
+def peer_candidate_requires_worktree(candidate: Mapping[str, Any]) -> bool:
+    """Identify possible repository work. Only a current workspace guard authorizes repair."""
     if str(candidate.get("task_class") or "").strip().lower() == "continuous_monitor":
         return False
     if isinstance(candidate.get("task_repository"), str) and candidate["task_repository"].strip():

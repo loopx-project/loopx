@@ -17,6 +17,7 @@ from test_original_task_entry import (
 @pytest.mark.parametrize("storage_provider", ["file", "sqlite"])
 @pytest.mark.parametrize("mode", [
     "single", "alternate", "ambiguous", "stale", "retained", "independent", "new-wait", "manual", "resume-choice", "resume-one",
+    "choose-after-wait", "choose-after-limit", "choose-after-gate", "all-waits", "single-after-wait", "single-after-gate",
 ])
 def test_real_idle_advance_chains_validated_progress_across_file_and_sqlite(
     environment, cart_host, storage_provider, monkeypatch, mode
@@ -28,10 +29,12 @@ def test_real_idle_advance_chains_validated_progress_across_file_and_sqlite(
     configure(storage_provider)
     actions, request, controller, _capture, project, runtime = cart_host
     single = mode in ("single", "resume-one")
-    resume = mode in ("resume-one", "resume-choice")
+    resume = mode in ("resume-one", "resume-choice", "choose-after-wait")
     extra = () if single else ("Verify the free shipping threshold.",)
     if mode in ("retained", "independent", "new-wait", "manual"):
         extra += ("Verify discounts with two line items.",)
+    if mode in ("choose-after-wait", "choose-after-limit", "choose-after-gate", "all-waits"):
+        extra += ("Verify the same cart with a coupon.",)
     _, ids, _ = create_cart(cart_host, extra_todos=extra)
     sid = ids["session_id"]
     (check,) = [
@@ -121,6 +124,8 @@ def test_real_idle_advance_chains_validated_progress_across_file_and_sqlite(
     )
 
     choices = [ids["todo_ids"][-1], todo_id]
+    if mode == "choose-after-gate":
+        choices.insert(0, ids["todo_ids"][1])
     dispatches = []
     if resume:
         choices.append(choices[0])
@@ -156,7 +161,12 @@ def test_real_idle_advance_chains_validated_progress_across_file_and_sqlite(
         with adapter.session._launch_guard():
             dispatches.append((adapter.upstream_thread_id, policy["type"]))
         if policy["type"] == "workspaceWrite":
-            if resume and sum(scope == "workspaceWrite" for _, scope in dispatches) == 1:
+            if mode == "single-after-gate" or (
+                mode == "choose-after-gate" and sum(scope == "workspaceWrite" for _, scope in dispatches) == 2
+            ):
+                return {"message": json.dumps({"result_kind": "user_action_required", "classification": "missing_input",
+                    "summary": "Coupon terms unavailable.", "next_action": "Supply the coupon terms."})}
+            if mode in ("all-waits", "single-after-wait") or resume and sum(scope == "workspaceWrite" for _, scope in dispatches) == 1:
                 return {"message": json.dumps({"result_kind": "wait", "classification": "observation",
                     "summary": "Waiting for a verified subtotal.", "next_action": "Check the subtotal."})}
             return {"message": progress}
@@ -202,12 +212,106 @@ def test_real_idle_advance_chains_validated_progress_across_file_and_sqlite(
     expected_bound = todo_id if single else None
     assert first["loopx_request"]["todo_id"] == expected_bound
     first_done = controller.wait_for_turn(session_id=sid, turn_id=first["turn_id"], timeout_sec=20)
+    if mode in ("single-after-wait", "single-after-gate"):
+        from loopx.capabilities.native_chat.steward_commands import native_agent_todos, native_command
+        from loopx.capabilities.native_chat.steward_monitor_turns import advancement_turn_id
+        from loopx.todos import complete_goal_todo
+
+        # Another client completes the sibling. Changing the portfolio must
+        # not turn an unchanged stopped choice into a fresh single-task start.
+        sibling, selected = ids["todo_ids"]
+        stop = first_done["response"]["native_loopx"]
+        assert stop["receipt"]["lineage"]["todo_id"] == selected
+        expected = "wait" if mode == "single-after-wait" else "user_action_required"
+        assert (stop["status"], stop["result_kind"], stop["quota_slot_spend_count"]) == ("stopped", expected, 0)
+        source = first["loopx_request"]
+        target = ["--goal-id", "cart-repair", "--todo-id", sibling]
+        native_command(controller, ["todo", "claim", *target, "--agent-id", "codex", "--claimed-by", "codex"])
+        lease = native_command(controller, ["task-lease", "inspect", *target])["lease"]
+        complete_goal_todo(
+            task_lease_idempotency_key=lease["idempotency_key"], task_lease_expected_version=lease["version"],
+            successor_todo_ids=[selected], registry_path=controller.registry_path, runtime_root_arg=str(runtime),
+            goal_id="cart-repair", todo_id=sibling, agent_id="codex", evidence="The subtotal passed separately.",
+        )
+        row = next(t for t in native_agent_todos(controller, source["actor"]) if t["todo_id"] == selected)
+        assert advancement_turn_id(row) == source["advancement_choices"][selected]
+        controller._steward_monitor_next_check.clear()
+        assert not pump_managed_session_monitors(controller)
+        assert [scope for _, scope in dispatches] == ["readOnly", "workspaceWrite"]
+        return
+    if mode == "all-waits":
+        assert first_done["response"]["native_loopx"]["result_kind"] == "wait"
+        for remaining in (2, 1):
+            controller._steward_monitor_next_check.clear()
+            next_turn, = pump_managed_session_monitors(controller)
+            pending = controller.wait_for_turn(session_id=sid, turn_id=next_turn["turn_id"], timeout_sec=20)
+            result = pending["response"]["native_loopx"]
+            assert result["receipt"]["lineage"]["todo_id"] == ids["todo_ids"][2 - remaining]
+            assert result["result_kind"] == "wait" and result["quota_slot_spend_count"] == 0
+        # Losing the last single candidate changes the set hash. It cannot
+        # manufacture a fourth start from two unchanged stopped revisions.
+        controller._steward_monitor_next_check.clear()
+        assert not pump_managed_session_monitors(controller)
+        assert [scope for _, scope in dispatches] == ["readOnly", "workspaceWrite"] * 2 + ["workspaceWrite"]
+        from loopx.capabilities.native_chat.managed_goal_continuation import check_continuation
+        from loopx.capabilities.native_chat.managed_retry import held_choice_ids
+        from loopx.capabilities.native_chat.steward_managed_mode import ManagedSessionTurn
+
+        source = first["loopx_request"]
+        row = controller.store.load_session(sid)
+        actor, guard = check_continuation(ManagedSessionTurn(controller), source["actor"], (), session=row)
+        revisions = dict(source["advancement_choices"])
+        assert held_choice_ids(controller.store, row, actor, guard, revisions) == set(choices)
+        revisions[choices[0]] = "advancement." + "f" * 40
+        assert held_choice_ids(controller.store, row, actor, guard, revisions) == {choices[1]}
+        return
+    if mode == "choose-after-gate":
+        assert first_done["response"]["native_loopx"]["status"] == "committed"
+        controller._steward_monitor_next_check.clear()
+        held, = pump_managed_session_monitors(controller)
+        done = controller.wait_for_turn(session_id=sid, turn_id=held["turn_id"], timeout_sec=20)
+        blocked = done["response"]["native_loopx"]
+        assert (blocked["status"], blocked["result_kind"], blocked["quota_slot_spend_count"]) == (
+            "stopped", "user_action_required", 0)
+        assert blocked["receipt"]["lineage"]["todo_id"] == choices[1]
+        assert "Supply the coupon terms." in done["response"]["message"]
+    if mode == "choose-after-limit":
+        from loopx.capabilities.native_chat import managed_goal_continuation as continuation
+
+        # Use one real committed step as the entire budget. Neither the
+        # candidate that consumed it nor an invented extra step can be offered.
+        progress_result = first_done["response"]["native_loopx"]
+        assert progress_result["status"] == "committed" and progress_result["quota_slot_spend_count"] == 1
+        assert progress_result["receipt"]["lineage"]["todo_id"] == choices[0]
+        advance = continuation._next_advancement
+
+        def one_slot(*args, **kwargs):
+            return advance(*args, **{**kwargs, "max_turns": 1})
+
+        monkeypatch.setattr(continuation, "_next_advancement", one_slot)
     if resume:
         wait = first_done["response"]["native_loopx"]
         assert (wait["status"], wait["result_kind"], wait["effects"]["state_written"]) == ("stopped", "wait", False)
         assert wait["receipt"]["lineage"]["todo_id"] == choices[0]
+        assert not wait["effects"]["quota_spent"]
+    if mode in ("choose-after-wait", "choose-after-limit", "choose-after-gate"):
         controller._steward_monitor_next_check.clear()
+        independent, = pump_managed_session_monitors(controller)
+        assert independent["session_id"] == sid
+        assert independent["loopx_request"]["todo_id"] is None
+        assert set(independent["loopx_request"]["advancement_choices"]) == set(ids["todo_ids"][:-1])
         assert not pump_managed_session_monitors(controller)
+        settled = controller.wait_for_turn(session_id=sid, turn_id=independent["turn_id"], timeout_sec=20)
+        actual = settled["response"]["native_loopx"]
+        assert actual["receipt"]["lineage"]["todo_id"] == todo_id
+        assert actual["status"] == "committed" and actual["quota_slot_spend_count"] == 1
+        starts = 3 if mode == "choose-after-gate" else 2
+        assert [scope for _, scope in dispatches] == ["readOnly", "workspaceWrite"] * starts
+        return
+    if resume:
+        if single:
+            controller._steward_monitor_next_check.clear()
+            assert not pump_managed_session_monitors(controller)
         operation = "advancement.manual-progress" if single else "explicit-progress"
         body = {"agent_id": "codex", "todo_id": choices[0], "operation_id": operation}
         url = f"/api/chat/sessions/{sid}/native-turn"

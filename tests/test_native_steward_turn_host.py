@@ -630,6 +630,71 @@ def test_managed_native_replans_without_a_todo_validator(steward, tmp_path, monk
     assert cli(runtime, "todo", "list", "--goal-id", actor["goal_id"], "--todo-id", next_todo)["todo"]["status"] == "open"
 
 
+def test_managed_replan_rechecks_the_same_obligation_after_a_quiet_wait(steward, tmp_path, monkeypatch):
+    """Use the real Quota, Chat and settlement. The synthetic host returns an inadmissible delivery."""
+    from types import SimpleNamespace
+    from loopx.capabilities.native_chat import managed_goal_continuation as continuation
+    from loopx.configure_goal import configure_goal
+    from loopx.control_plane.runtime.time import parse_timestamp
+
+    service, row, owner, task, _, capture = managed_fixture(steward, tmp_path, monkeypatch, "sqlite")
+    store, runtime, *_ = steward
+    sid = row["session_id"]
+    assert configure_goal(registry_path=runtime.registry_path, goal_id=owner["goal_id"],
+                          execution_replan_after_turns=1, execute=True)["ok"]
+    first, _ = service.submit(sid, agent_id=owner["agent_id"], operation_id="first", todo_id=task)
+    assert finish(runtime, first)["response"]["native_loopx"]["status"] == "committed"
+    cli(runtime, "todo", "add", "--goal-id", owner["goal_id"], "--role", "agent",
+        "--text", "Check the successor.", "--action-kind", "validate",
+        "--claimed-by", owner["agent_id"], "--execute")
+    service.configure_continuation(sid, agent_id=owner["agent_id"], continue_goal=True)
+    actor = service._request(sid, owner["agent_id"], "preview")["actor"]
+    pending = continuation.advance_idle_session(service, actor)
+    assert pending and pending["client_turn_id"].startswith("managed.replan.")
+    done = finish(runtime, pending)
+    receipt = done["response"]["native_loopx"]
+    assert receipt["result_kind"] == "wait" and not receipt["effects"]["quota_spent"]
+    count = capture.stat().st_size
+    # Rechecking immediately before the deadline cannot duplicate the attempt.
+    end_ms = int(parse_timestamp(done["completed_at"]).timestamp() * 1000)
+    now_ms = end_ms + 59_999
+    monkeypatch.setattr(continuation, "time", SimpleNamespace(time_ns=lambda: now_ms * 1_000_000))
+    assert continuation.advance_idle_session(service, actor) is None
+    status = continuation.continuation_status(runtime, store.load_session(sid))
+    assert status["state"] == "scheduled"
+    assert status["next_eligible_at_ms"] == end_ms + 60_000
+    _, guard = continuation.check_continuation(service, actor, (), session=store.load_session(sid))
+    obligation = guard["replan_action_packet"]["obligation_id"]
+    operation = pending["client_turn_id"].removeprefix("managed.")
+
+    def recheck(*, previous=done, current=guard, result=receipt, requested=obligation, waits=1):
+        turn = {**previous, "response": {"native_loopx": result}}
+        return continuation.scheduled_followup(actor, current, turn, operation=operation,
+                                                 obligation=requested, wait_count=waits)
+
+    assert recheck(waits=18) == {"recheck_after_seconds": 3600}
+    assert not recheck(requested="changed")
+    assert not recheck(previous={**done, "_automatic_continuation": False})
+    assert not recheck(previous={**done, "session_id": "another"})
+    assert not recheck(result={**receipt, "replayed": True})
+    assert not recheck(result={**receipt, "effects": {**receipt["effects"], "state_written": True}})
+    assert not recheck(result={**receipt, "quota_slot_spend_count": 1})
+    # Rewriting even one action bit on the dry-run packet must fail its signature.
+    with pytest.raises(ValueError, match="content integrity mismatch"):
+        recheck(current={**guard, "should_run": False})
+    assert capture.stat().st_size == count
+    now_ms = end_ms + 60_000
+    resumed = continuation.advance_idle_session(service, actor)
+    assert resumed["client_turn_id"] == pending["client_turn_id"] + ".review.1"
+    assert resumed["loopx_request"]["todo_id"] is None
+    second = finish(runtime, resumed)["response"]["native_loopx"]
+    assert second["receipt"]["lineage"] == receipt["receipt"]["lineage"]
+    assert second["receipt"]["turn_key"] != receipt["receipt"]["turn_key"]
+    assert not second["effects"]["quota_spent"] and not second["effects"]["state_written"]
+    assert continuation.advance_idle_session(service, actor) is None
+    assert continuation.continuation_status(runtime, store.load_session(sid))["next_eligible_at_ms"] >= end_ms + 120_000
+
+
 def linked_goal_registry(source_controller, tmp_path):
     source_root, source_registry = source_controller.coordination_runtime_root, source_controller.registry_path
     source = json.loads(source_registry.read_text())

@@ -20,8 +20,7 @@ def git(root, *args):
         env=workspace_git_environment(), capture_output=True, text=True).stdout.strip()
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-def test_preparation_rechecks_in_own_checkout_and_resumes_original_host(steward, tmp_path, monkeypatch, provider):  # noqa: F811
+def _peer_checkout(steward, tmp_path, monkeypatch, provider):
     store, runtime, *_ = steward
     runtime.codex_home = tmp_path / "profile"
     runtime.codex_home.mkdir()
@@ -45,6 +44,75 @@ def test_preparation_rechecks_in_own_checkout_and_resumes_original_host(steward,
     goal["coordination"]["write_scope"] = [repo.resolve().as_posix() + "/**"]
     goal["coordination"].pop("checkpointed_boundary_authority", None)
     runtime.registry_path.write_text(json.dumps(registry))
+    return service, row, agent, todo, original, capture
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_choice_can_pick_repository_work_under_one_long_interval(steward, tmp_path, monkeypatch, provider):
+    from loopx.capabilities.native_chat.codex_adapter import CodexAppServerAdapter
+    from loopx.capabilities.native_chat.steward_monitor_pump import pump_managed_session_monitors
+
+    service, row, agent, first, original, _ = _peer_checkout(steward, tmp_path, monkeypatch, provider)
+    store, runtime, *_ = steward
+    sid, goal = row["session_id"], row["goal_id"]
+    second = cli(runtime, "todo", "add", "--goal-id", goal, "--role", "agent", "--claimed-by", agent,
+        "--priority", "P2", "--task-class", "advancement_task", "--text", "Update the repository.",
+        "--action-kind", "implement", "--task-domain", "code",
+        "--validation-command-json", json.dumps([sys.executable, "-c",
+            "from pathlib import Path; assert Path('managed-source.txt').read_text() == 'ready'"]),
+        "--execute")["todo_id"]
+    cli(runtime, "automation-cadence", "--goal-id", goal, "--agent-id", agent, "--min-interval-minutes", "720",
+        "--expected-revision", "0", "--owner-reference", "fixture-owner", "--execute")
+    actor = service._request(sid, agent, "preview")["actor"]
+    guard = continuation._should_run_guard(runtime, goal_id=goal, agent_id=agent, allowed_reply_routes=(),
+        workspace=original.parent, turn_host="codex-app-server")
+    assert guard["effective_action"] == "normal_run" and guard["selected_todo"]["todo_id"] == first
+    launches = []
+    invoke = CodexAppServerAdapter.start_native_task_turn
+
+    def choose(adapter, prompt, sink, policy, **kwargs):
+        launches.append((policy["type"], adapter.upstream_thread_id))
+        assert ("permit ordinary in-scope edits" in prompt) == (policy["type"] == "workspaceWrite")
+        if policy["type"] == "readOnly":
+            with adapter.session._launch_guard():
+                assert set(json.loads(prompt.split("\n", 1)[1])["automatic_todo_ids"]) == {first, second}
+                return {"message": json.dumps({"todo_id": second})}
+        return invoke(adapter, prompt, sink, policy, **kwargs)
+
+    monkeypatch.setattr(CodexAppServerAdapter, "start_native_task_turn", choose)
+    if provider == "file":
+        prepared = service.prepare_continuation(sid, agent_id=agent)
+        assert prepared["continuation"]["independent_worktree"] is True
+        assert launches == [] and not store.load_session(sid).get("continue_goal")
+    service.configure_continuation(sid, agent_id=agent, continue_goal=True)
+    accepted, = pump_managed_session_monitors(runtime)
+    settled = finish(runtime, accepted)["response"]["native_loopx"]
+    assert settled.get("status") == "committed", settled.get("error") or settled.get("reason")
+    assert settled["quota_slot_spend_count"] == 1 and settled["receipt"]["lineage"]["todo_id"] == second
+    checkout = observed_worktree(store, store.load_session(sid))
+    assert checkout and str(checkout) == accepted["loopx_request"]["actor"]["workspace_path"]
+    assert original.read_text() == "local edit" and str(original.parent) == actor["workspace_path"]
+    current = accepted["loopx_request"]["actor"]
+    bound = store.load_session(sid)
+    previous = {"loopx_request": {"actor": actor}}
+    assert continuation.retained_choice_owner(store, bound, current, previous) == actor
+    for field in ("goal_instance_id", "agent_id", "session_id", "workspace_path"):
+        foreign = {"loopx_request": {"actor": {**actor, field: "unrelated"}}}
+        assert continuation.retained_choice_owner(store, bound, current, foreign) == current
+    with pytest.raises(ValueError, match="binding"):
+        continuation.retained_choice_owner(store, {**bound, "managed_worktree_registration": None}, current, previous)
+    assert launches == [(policy, row["upstream_thread_id"]) for policy in ("readOnly", "workspaceWrite")]
+    runtime._steward_monitor_next_check.clear()
+    assert not pump_managed_session_monitors(runtime)
+    assert continuation.continuation_status(runtime, store.load_session(sid))["state"] == "scheduled"
+    assert len(launches) == 2
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_preparation_rechecks_in_own_checkout_and_resumes_original_host(steward, tmp_path, monkeypatch, provider):
+    store, runtime, *_ = steward
+    service, row, agent, _, original, capture = _peer_checkout(steward, tmp_path, monkeypatch, provider)
+    sid, repo = row["session_id"], original.parent
     command = [sys.executable, "-c", "from pathlib import Path; assert Path('managed-source.txt').read_text() == 'ready'"]
     todo = cli(runtime, "todo", "add", "--goal-id", row["goal_id"], "--role", "agent", "--claimed-by", agent,
         "--priority", "P0", "--task-class", "advancement_task", "--text", "Ship a tested independent change.",

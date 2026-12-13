@@ -145,7 +145,7 @@ async function main() {
     await page.locator(".personal-goal-link").filter({ hasText: "Task board scroll fixture" }).click();
     await page.getByRole("navigation", { name: "Goal 视图" }).getByRole("button", { name: /^(Tasks|任务)$/ }).click();
 
-    const lane = page.getByRole("region", { name: "待执行 / 进行中" });
+    const lane = page.getByRole("region", { name: /待执行 \/ 进行中|未完成任务/ });
     await lane.waitFor({ state: "visible" });
     const initial = await lane.evaluate((element) => ({
       clientHeight: element.clientHeight,

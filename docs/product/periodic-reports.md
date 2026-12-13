@@ -1185,6 +1185,13 @@ managed native `loopx turn` work in the existing conversation. A blocked Todo
 stays open while other eligible work can continue. The existing admission policy
 bounds retries and preserves accepted attempts across restarts.
 
+When a replan ends in a confirmed wait without a write or spend, Core checks
+the same obligation with Quota again after one minute. Repeated waits double
+that delay up to one hour. Longer Agent intervals still apply. For ordinary
+work, recent consecutive automatic replies keep a stopped choice on hold
+even if it becomes the only candidate. Other tasks and revised choices can
+proceed. The original operation keeps its replay protection.
+
 Before retiring a previous host, check for `can_prepare_continuation` on the
 same endpoint with `GET ?agent_id=worker`. Send
 `{"agent_id":"worker","prepare_continuation":true}` to the idle receiver.
@@ -1239,6 +1246,11 @@ journal. Ambiguous or exhausted attempts stay visible as admission failures.
 验证，LoopX 会核对近期历史中相邻的原生回执，重新检查任务版本、当前调度许可、最小
 间隔和剩余轮次。LoopX 会记录这轮是否由自动续跑发起，手动操作的编号可以用
 `advancement.` 开头。证据不足、旧编号来源不明或中间有其他活动时仍保持等待。
+
+重规划明确返回等待、没有写回或消耗配额时，Core 一分钟后向 Quota 复查同一项重规划。
+连续等待时，复查间隔逐次翻倍，最长一小时。成员设置的更长间隔仍然生效。
+对于普通任务，最近连续的自动回执会保留同一版本的等待，即使候选只剩这一项。
+其他任务和新版本仍可推进，原操作保留防重放保护。
 
 调度选中普通成员到期的只读巡检任务时，Codex 可以执行一次只读观察。任务负责人、
 到期时间和频率须与原记录一致。仅当本轮明确返回等待且没有持久化副作用时，才可在
