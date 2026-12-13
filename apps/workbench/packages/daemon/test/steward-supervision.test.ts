@@ -241,6 +241,12 @@ verified: pytest tests/test_csv.py (12/12 passed)
   assert.equal(closeoutWaitsOnNobody(mdCloseout), false);
 
   // 2. Error classification & backoff (permanent wins over transient; 429 starts at 60s)
+  for (const ms of [400, 401, 403, 413, 429]) {
+    const reason = `HTTP 503 timeout after ${ms} ms`;
+    assert.deepEqual(classifyTurnError(reason), { kind: 'transient', throttled: false, reason });
+  }
+  assert.equal(classifyTurnError('timeout after 401 ms').kind, 'transient');
+  assert.equal(classifyTurnError('upstream response status=403: timeout').kind, 'permanent');
   assert.equal(classifyTurnError('API Error: 429 rate_limit_exceeded').kind, 'transient');
   assert.equal(classifyTurnError('API Error: 429 rate_limit_exceeded').throttled, true);
   assert.equal(computeTransientRetryDelayMs(0, true), 60_000);

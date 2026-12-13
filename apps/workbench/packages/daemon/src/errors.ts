@@ -9,3 +9,11 @@ export class HttpError extends Error {
     super(message);
   }
 }
+
+/** Prefer a transport status. In prose, require a status position, never a duration or request ID. */
+export function errorHttpStatus(message: string, status?: unknown): number | undefined {
+  const explicit = String(status ?? '').trim();
+  if (/^[45]\d{2}$/.test(explicit)) return Number(explicit);
+  const match = /(?:^\s*|\b(?:http(?:\/\d(?:\.\d)?)?|status(?:[ _-]?code)?|error|response)(?:\s*[:=]\s*|\s+))([45]\d{2})\b(?!\s*(?:ms|milliseconds?|seconds?|s|bytes?)\b)/i.exec(message);
+  return match ? Number(match[1]) : undefined;
+}
