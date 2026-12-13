@@ -197,6 +197,68 @@ def test_managed_task_without_declared_checks_can_investigate_in_original_sessio
         assert service.inspect(other["session_id"], operation_id="observe")["turn"] is None
 
 
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_managed_turn_reopens_on_owner_change_without_replaying(steward, tmp_path, monkeypatch, provider):
+    from loopx.chat_agent import CodexChatAgentError
+
+    service, session, actor, todo, _, capture = managed_fixture(
+        steward, tmp_path, monkeypatch, provider=provider, validator=False,
+        candidate={"result_kind": "wait", "classification": "observation",
+                   "summary": "Recorded one observation.", "next_action": "Continue observing."})
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "packages/loopx-codex-provider-routing/src"))
+    from loopx_codex_provider_routing import native
+
+    owner = native.NativeAccounts(tmp_path / "owner")
+    owner.root.mkdir(parents=True, mode=0o700)
+    state = owner._load()
+    state["policy"].update(enabled=True, slots=["first", "second"])
+    state.update(adapter={"profile": {"home": str(session["codex_home"])}}, action="ready")
+    native.atomic(owner.path, state)
+    monkeypatch.setattr(native, "NativeAccounts", lambda root: owner)
+
+    def status(_adapter, operation):
+        assert operation == "status"
+        if sample == "timeout":
+            raise TimeoutError()
+        return dict(current_login_matches=sample != "mismatch",
+                    recovery_required=None if sample == "unknown" else sample == "recovery",
+                    selection_revision="" if sample == "missing-revision" else slot,
+                    active_slot=None if sample == "missing-slot" else slot)
+
+    owner.transport = status
+    sid = session["session_id"]
+    for sample, slot, expected in (
+        ("first", "first", ["thread/resume", "turn/start"]),
+        ("warm", "first", ["turn/start"]),
+        ("timeout", "first", []),
+        ("mismatch", "first", []),
+        ("recovery", "first", []),
+        ("unknown", "first", []),
+        ("missing-revision", "first", []),
+        ("missing-slot", "first", []),
+        ("pending", "first", []),
+        ("interrupted", "first", []),
+        ("recovered", "second", ["thread/resume", "turn/start"]),
+    ):
+        state["action"] = "handoff_interrupted" if sample == "interrupted" else "ready"
+        state["intent"] = {"target": "second"} if sample == "pending" else None
+        native.atomic(owner.path, state)
+        offset = capture.stat().st_size
+        args = dict(agent_id=actor["agent_id"], operation_id=sample, todo_id=todo)
+        if not expected:
+            with pytest.raises(CodexChatAgentError) as failure:
+                service.submit(sid, **args)
+            assert failure.value.error_code == "model_auth_unavailable"
+            assert not steward[0].load_session(sid)["active_turn_id"]
+        else:
+            submitted, created = service.submit(sid, **args)
+            assert created
+            assert finish(steward[1], submitted)["response"]["native_loopx"]["effects"]["host_invoked"]
+        calls = [json.loads(line) for line in capture.read_bytes()[offset:].splitlines()]
+        assert [row["method"] for row in calls if row["method"] in ("thread/resume", "turn/start")] == expected
+        assert steward[0].load_session(sid)["upstream_thread_id"] == session["upstream_thread_id"]
+
+
 def test_managed_model_input_reaches_resumed_native_turn(steward, tmp_path, monkeypatch):
     service, session, actor, todo, _, capture = managed_fixture(
         steward, tmp_path, monkeypatch, provider="sqlite", validator=False,
