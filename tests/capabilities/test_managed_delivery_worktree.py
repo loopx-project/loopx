@@ -11,7 +11,7 @@ import pytest
 from loopx.capabilities.native_chat import managed_goal_continuation as continuation
 from loopx.capabilities.native_chat.managed_worktree import observed_worktree
 from loopx.repository_identity import workspace_git_environment
-from tests.test_native_steward_private import finish, steward  # noqa: F401
+from tests.test_native_steward_private import finish, steward as steward
 from tests.test_native_steward_turn_host import cli, managed_fixture
 
 
@@ -136,6 +136,29 @@ def test_preparation_rechecks_in_own_checkout_and_resumes_original_host(steward,
                 assert reply.status == 200
                 sessions = json.loads(reply.read())["sessions"]
                 assert any(s["session_id"] == sid for s in sessions) == (owner == agent)
+            # Reading one pinned receiver must not enumerate other sessions or open their histories.
+            with monkeypatch.context() as local:
+                local.setattr(store, "list_sessions", lambda **_: pytest.fail("enumerated the directory"))
+                local.setattr(store, "session_snapshot", lambda *_a, **_k: pytest.fail("read history"))
+                address = f"/api/chat/sessions?goal_id={row['goal_id']}&managed_agent_id="
+                for owner, selected in ((agent, sid), ("peer", sid), (agent, "missing")):
+                    conn.request("GET", f"{address}{owner}&session_id={selected}")
+                    reply = conn.getresponse()
+                    payload = json.loads(reply.read())
+                    assert reply.status == 200
+                    rows = payload["sessions"]
+                    if selected == sid and owner == agent:
+                        assert [s["session_id"] for s in rows] == [sid]
+                        assert rows[0]["last_activity_at"] == store.load_session(sid)["last_activity_at"]
+                        assert not {"messages", "turns"}.intersection(rows[0])
+                    else:
+                        assert rows == []
+                for invalid in ("?session_id=" + sid, "?goal_id=g&managed_agent_id=a&session_id=",
+                                f"?goal_id=g&managed_agent_id=a&session_id={sid}&session_id=peer"):
+                    conn.request("GET", "/api/chat/sessions" + invalid)
+                    reply = conn.getresponse()
+                    reply.read()
+                    assert reply.status == 400
             # Moving or substituting the checkout must never silently resume in the primary tree.
             checkout.rename(checkout.with_name("moved"))
             checkout.symlink_to(repo, target_is_directory=True)
