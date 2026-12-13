@@ -485,6 +485,11 @@ def _turn_scoped_cli_settlement_context(
 ) -> tuple[dict[str, object] | None, dict[str, object] | None]:
     if selection.action_portfolio_requires_explicit_selection(payload):
         return None, None
+    if payload.get("effective_action") in {
+        EffectiveAction.LARK_INBOX_REPLY_DUE.value,
+        EffectiveAction.OPERATOR_INBOX_MATERIAL_REVIEW_DUE.value,
+    }:
+        return None, None
     agent_identity = _as_mapping(payload.get("agent_identity"))
     selected_todo = _as_mapping(payload.get("selected_todo"))
     goal_id = str(payload.get("goal_id") or "").strip()
@@ -1288,3 +1293,19 @@ def build_interaction_contract(
         turn_instance_id=turn_instance_id, runtime_root=runtime_root, registry_path=registry_path,
     )
     return contract
+
+
+def operator_inbox_material_review_lane_fields(payload: Mapping[str, object] | None) -> tuple[str, int]:
+    """Read canonical material_review_page_ref and bounded drain_limit from a decision or contract."""
+    if not isinstance(payload, Mapping):
+        return "", 20
+    lane = payload.get("work_lane_contract")
+    if not isinstance(lane, Mapping):
+        work_contract = payload.get("work_contract")
+        lane = work_contract.get("work_lane_contract") if isinstance(work_contract, Mapping) else None
+    if not isinstance(lane, Mapping):
+        return "", 20
+    page_ref = str(lane.get("material_review_page_ref") or "").strip()
+    raw_limit = lane.get("drain_limit")
+    drain_limit = max(1, min(int(raw_limit) if isinstance(raw_limit, int) else 20, 100))
+    return page_ref, drain_limit
