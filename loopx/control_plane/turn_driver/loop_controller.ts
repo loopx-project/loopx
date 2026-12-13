@@ -140,6 +140,49 @@ export function qualifyExecution(value: unknown, integers: JsonObject = {}, requ
     ...(Object.keys(completion).length ? {todo_completion: completion} : {})};
 }
 
+/** Qualify one chronological attempt chain, including alternating choices.
+ * A replay is evidence for its original slot once. Never count it twice. */
+function progressHistory(params: JsonObject): JsonObject {
+  const bounds = budget(params.budget);
+  const runs = params.executions;
+  requireThat(bounds && Array.isArray(runs) && runs.length > 0 && BigInt(runs.length) === bounds.completed_turns,
+    "progress history requires an execution for each completed Turn");
+  const ids = params.todo_ids === undefined ? [bounds.lineage.todo_id] : params.todo_ids;
+  requireThat(Array.isArray(ids) && ids.length <= runs.length && ids.every(id => typeof id === "string" && id),
+    "progress history requires bound Todo identities");
+  const allowed = new Set(ids);
+  const latest = new Map<string, JsonObject>();
+  const turns = new Set<string>(), effects = new Set<string>();
+  let finalTodo = "";
+  for (const [index, value] of runs.entries()) {
+    const run = object(value), receipt = qualifyExecution(run);
+    const source = lineage(receipt.lineage);
+    requireThat(source.goal_id === bounds.lineage.goal_id && source.agent_id === bounds.lineage.agent_id
+      && allowed.has(source.todo_id), "progress history requires receipts for bound Todos");
+    const key = text(receipt.turn_key), effect = text(receipt.settlement_effect_id);
+    requireThat(!turns.has(key), "progress history cannot reuse a Turn");
+    turns.add(key);
+    if (receipt.result_kind === "wait" || receipt.result_kind === "user_action_required") {
+      requireThat(index === runs.length - 1 && originalScheduledExecution(run, bounds.lineage) && unspentStop(run),
+        "only a verified final stop may describe a retained wait");
+    } else {
+      requireThat((receipt.result_kind === "validated_progress" || receipt.result_kind === "replan_required")
+        && receipt.status === "committed" && run.status === "committed"
+        && (!has(run, "ok") || run.ok === true) && (!has(run, "dry_run") || run.dry_run === false)
+        && (!has(run, "quota_slot_spend_count") || run.quota_slot_spend_count === 1),
+        "progress history requires committed progress or replan evidence");
+      requireThat(!effects.has(effect), "progress history cannot reuse a settlement");
+      effects.add(effect);
+    }
+    finalTodo = source.todo_id;
+    latest.set(finalTodo, receipt);
+  }
+  requireThat(latest.size === ids.length && finalTodo === bounds.lineage.todo_id,
+    "progress history must cover every Todo and end on the requested lineage");
+  const exhausted = latest.get(finalTodo)?.status === "committed" && bounds.completed_turns === bounds.max_turns;
+  return {latest: [...latest.values()], exhausted};
+}
+
 interface Rule {id: string; when: Record<string, readonly (string | boolean)[]>;
   check?: string; disposition?: string; reason?: string | Record<string, string>; lineage?: string; extra?: string}
 type Budget = {lineage: Lineage; max_turns: bigint; completed_turns: bigint};
@@ -390,18 +433,28 @@ function scheduledFollowup(params: JsonObject): JsonObject {
       typeof params.wait_count === "number" ? params.wait_count + index : null))};
 }
 
-function scheduledReceipt(params: JsonObject, decision: JsonObject, fresh: JsonObject, actor: JsonObject,
-  requestedObligation: unknown, waitCount: number | null): JsonObject {
-  const result = object(params.execution), receipt = object(result.receipt), origin = object(receipt.lineage);
+function originalScheduledExecution(result: JsonObject, actor: JsonObject): boolean {
+  const receipt = object(result.receipt), origin = object(receipt.lineage);
   const effects = object(result.effects);
-  if (result.schema_version !== "loopx_turn_execution_v0" || result.ok !== true || result.dry_run !== false
+  return !(result.schema_version !== "loopx_turn_execution_v0" || result.ok !== true || result.dry_run !== false
       || result.replayed !== false || result.execution_mode !== "isolated-headless"
       || receipt.schema_version !== "loopx_turn_receipt_validation_v0" || receipt.ok !== true
       || !text(receipt.turn_key) || result.result_kind !== receipt.result_kind || result.status !== receipt.status
-      || origin.agent_id !== actor.agent_id || origin.goal_id !== actor.goal_id || effects.host_invoked !== true) return {};
-  const stopped = result.status === "stopped" && result.quota_slot_spend_count === 0
+      || origin.agent_id !== actor.agent_id || origin.goal_id !== actor.goal_id || effects.host_invoked !== true);
+}
+
+function unspentStop(result: JsonObject): boolean {
+  const receipt = object(result.receipt), effects = object(result.effects);
+  return result.status === "stopped" && result.quota_slot_spend_count === 0
     && effects.state_written === false && effects.quota_spent === false && effects.scheduler_acknowledged === false
     && object(receipt.commit_eligibility).writeback === false && object(receipt.commit_eligibility).quota_spend === false;
+}
+
+function scheduledReceipt(params: JsonObject, decision: JsonObject, fresh: JsonObject, actor: JsonObject,
+  requestedObligation: unknown, waitCount: number | null): JsonObject {
+  const result = object(params.execution), receipt = object(result.receipt), origin = object(receipt.lineage);
+  if (!originalScheduledExecution(result, actor)) return {};
+  const stopped = unspentStop(result);
   if (fresh.route === "replan_required") {
     const obligation = object(decision.replan_action_packet).obligation_id;
     if (!stopped || result.result_kind !== "wait"
@@ -435,6 +488,7 @@ export function controllerRequest(params: JsonObject): JsonObject {
       case "route": return {ok: true, value: {route: typedTurnRoute(object(params.decision),
         jsonObject(params.historical_route_text) ?? undefined)}};
       case "disposition": return {ok: true, value: decideLoopDisposition(params)};
+      case "progress_history": return {ok: true, value: progressHistory(params)};
       case "scheduled_followup": return {ok: true, value: scheduledFollowup(params)};
       case "managed": return {ok: true, value: decideManagedStep(params)};
       default: throw new EffectRuntimeRequestError("unsupported Turn controller operation");

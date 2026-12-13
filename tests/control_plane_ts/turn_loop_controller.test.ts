@@ -124,3 +124,45 @@ test("empty legacy JSON values do not grant capability or signature admission", 
     assert.equal(controllerRequest(request).ok, false);
   }
 });
+
+test("progress history checks every slot and binds the latest receipt to the same Todo", () => {
+  const result_kind = "validated_progress";
+  const status = "committed";
+  const make = (id: string) => ({
+    schema_version: "loopx_turn_execution_v0", result_kind, status,
+    receipt: {schema_version: "loopx_turn_receipt_validation_v0", result_kind, status, ok: true,
+      turn_key: id, settlement_effect_id: id, lineage: identity},
+    effects: {state_written: true, quota_spent: true}, scheduler: {completed: true},
+    settlement_result: {ok: true, receipts: ["validation", "durable_writeback", "quota_spend"].map(
+      step_kind => ({step_kind, status, effect_id: id}))},
+  });
+  const first = make("start"), last = make("end");
+  const history = (older: JsonObject, maximum = "2", count = "2") => controllerRequest({
+    operation: "progress_history", executions: [older, last],
+    budget: {lineage: identity, max_turns: maximum, completed_turns: count},
+  });
+  const latest = [controllerRequest({operation: "receipt", execution: last}).value];
+  assert.deepEqual(history(first), {ok: true, value: {latest, exhausted: true}});
+  assert.deepEqual(history(first, "3"), {ok: true, value: {latest, exhausted: false}});
+  assert.equal(history(first, "3", "1").ok, false);
+  assert.equal(history(first, "1").ok, false);
+  const other = {...first, receipt: {...first.receipt, lineage: {...identity, todo_id: "other"}}};
+  const chain = (executions: JsonObject[], todo_ids = ["other", identity.todo_id]) => controllerRequest({
+    operation: "progress_history", executions, todo_ids,
+    budget: {lineage: identity, max_turns: "3", completed_turns: "2"},
+  });
+  assert.equal(chain([other, last]).ok, true);
+  assert.equal(chain([last, other]).ok, false);
+  assert.equal(chain([first, last]).ok, false);
+  assert.equal(chain([other, last], ["other", "other"]).ok, false);
+  assert.equal(history(last).ok, false);
+  assert.equal(history({...first, receipt: {...first.receipt, turn_key: last.receipt.turn_key}}).ok, false);
+  assert.equal(history({...last, receipt: {...last.receipt, turn_key: first.receipt.turn_key}}).ok, false);
+  for (const patch of [
+    {host_failure: null}, {scheduler: {completed: false}}, {settlement_result: null},
+    {ok: false}, {dry_run: true}, {quota_slot_spend_count: 0}, {quota_slot_spend_count: 2},
+    {receipt: {...first.receipt, lineage: {...identity, todo_id: "different"}}},
+    {result_kind: "replan_required", status: "stopped",
+      receipt: {...first.receipt, result_kind: "replan_required", status: "stopped"}},
+  ]) assert.equal(history({...first, ...patch}).ok, false);
+});

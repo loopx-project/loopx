@@ -6,6 +6,7 @@ import logging
 import time
 from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime, timezone
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -608,29 +609,19 @@ def _next_advancement(
         if latest is None:
             return None
         attempts.append((cache.get(operation) or latest, latest))
-        if on_retained and step + 1 == max_turns:
-            on_retained(operation, latest, True)
     else:
-        # All automatic slots for this revision were used. This only describes
-        # the stop and must never grant another attempt or claim task completion.
-        last = _completed_native_execution(attempts[-1][1]) if attempts and on_limit else None
-        if last and on_limit:
-            try:
-                final = ValidatedTurnReceipt.from_execution(last)
-            except (ValueError, TypeError, KeyError, OSError, RuntimeError):
-                return None
-            if (final.result_kind == "validated_progress"
-                    and final.lineage.get("goal_id") == actor.get("goal_id")
-                    and final.lineage.get("agent_id") == actor.get("agent_id")
-                    and final.lineage.get("todo_id") in todo_ids):
-                on_limit(max_turns)
-        return None
-    # Neutral operations can alternate tasks. Qualify actual receipts separately
-    # so no task ever supplies another task's progress, admission or lineage.
-    histories: dict[str, list[Mapping[str, Any]]] = {}
+        # No slot is free. Qualify the same histories before reporting a
+        # limit, even when the newest receipt alone appears valid.
+        candidate_operation = None
+    # Keep alternating choices in slot order for one controller validation.
+    executions: list[Mapping[str, Any]] = []
+    selected: set[str] = set()
     recovered: set[str] = set()
+    final_todo = ""
     for i, (first, turn) in enumerate(attempts):
-        following = attempts[i + 1][0] if i + 1 < len(attempts) else cache.get(operation)
+        following = attempts[i + 1][0] if i + 1 < len(attempts) else (
+            cache.get(operation) if candidate_operation is not None else None
+        )
         result = _completed_native_execution(turn)
         if result and result.get("ok") is False:
             from .managed_progress import recovered_progress
@@ -655,48 +646,50 @@ def _next_advancement(
             if newer is not None:
                 result = newer
                 recovered.add(tid)
-        histories.setdefault(tid, []).append(result)
-    for todo_id, executions in histories.items():
-        fresh = False
+        executions.append(result)
+        selected.add(tid)
+        final_todo = tid
 
-        def recheck(tid: str = todo_id) -> Mapping[str, Any] | None:
-            nonlocal fresh
-            decision = decision_for(tid, f"managed-session.{candidate_operation}")
-            fresh = bool(decision)
-            return decision
-
-        # Validate history before asking Quota. Manual progress needs a fresh decision.
-        if resolve_validated_progress_continuation_step(
-            prior_executions=executions,
-            lineage={
-                "goal_id": str(actor.get("goal_id") or ""),
-                "agent_id": str(actor.get("agent_id") or ""),
-                "todo_id": todo_id,
-            },
-            max_turns=max_turns,
-            decision_builder=recheck,
-            allow_host_execution_preparation=True,
-        ) is None:
-            # A retained wait is distinct from an empty queue. Only surface a
-            # matching receipt. This observation never decides whether to run.
+    def observe_stop(receipt: ValidatedTurnReceipt) -> None:
+        # A manual recovery can replace a stop. Only the actual final stop
+        # can describe the current wait or narrow a retained choice.
+        if receipt.status == "stopped":
             last = executions[-1]
-            if (on_retained and last.get("status") == "stopped"
-                    and last is _completed_native_execution(attempts[-1][1])):
+            if last is not _completed_native_execution(attempts[-1][1]):
+                return
+            if on_retained:
                 index = len(attempts) - 1
                 previous = f"{base}{ADVANCEMENT_PROGRESS_STEP_PREFIX}{index}" if index else base
                 on_retained(previous, attempts[-1][1], False)
-            latest_receipt, effects = last.get("receipt"), last.get("effects")
-            origin = latest_receipt.get("lineage") if isinstance(latest_receipt, Mapping) else None
-            if (on_wait and last.get("status") == "stopped"
-                    and last.get("result_kind") in ("wait", "user_action_required")
-                    and isinstance(effects, Mapping) and effects.get("state_written") is False
-                    and isinstance(origin, Mapping) and origin.get("goal_id") == actor.get("goal_id")
-                    and origin.get("agent_id") == actor.get("agent_id")):
+            if on_wait:
                 on_wait(last.get("task_read_only") is True)
-            return None
-        if todo_id in recovered and not fresh:
-            return None
-    return candidate_operation
+        elif candidate_operation is None and receipt.result_kind == "validated_progress":
+            if on_retained:
+                on_retained(operation, attempts[-1][1], True)
+            if on_limit:
+                on_limit(max_turns)
+
+    fresh: set[str] = set()
+
+    def recheck(tid: str) -> Mapping[str, Any] | None:
+        decision = decision_for(tid, f"managed-session.{candidate_operation}")
+        if decision:
+            fresh.add(tid)
+        return decision
+
+    builders = {tid: partial(recheck, tid) for tid in selected}
+    next_step = resolve_validated_progress_continuation_step(
+        prior_executions=executions,
+        lineage={
+            "goal_id": str(actor.get("goal_id") or ""),
+            "agent_id": str(actor.get("agent_id") or ""),
+            "todo_id": final_todo,
+        },
+        max_turns=max_turns, decision_builder=builders if len(builders) > 1 else builders[final_todo],
+        on_stop=observe_stop, allow_host_execution_preparation=True,
+    )
+    # Manual progress must be followed by a fresh decision for that Todo.
+    return candidate_operation if next_step is not None and recovered <= fresh else None
 
 
 def current_advancement_choice(
@@ -790,7 +783,7 @@ def check_continuation(service: Any, actor: dict[str, Any], routes: Sequence[str
         if eligibility.get("eligible_now") is False:
             record_check(controller, sid, "scheduled", next_eligible_at_ms=eligibility.get("next_eligible_at_ms"))
             return actor, guard
-        repair = None
+        repair: Mapping[str, Any] | None = None
         if guard.get("should_run") is True:
             if action == EffectiveAction.AGENT_WORKSPACE_REPAIR.value:
                 repair = guard
@@ -1004,6 +997,8 @@ def advance_idle_session(service: ManagedSessionTurn, actor: dict[str, Any]) -> 
         else:
             return _submit_idle_material_review(service, actor, agent=agent, session=session)
 
+    if operation is None:
+        return None
     binding: dict[str, Any] = {"_advancement_choices": choices} if choices else {"todo_id": bound}
     accepted, created = service.submit(
         session, agent_id=agent, operation_id=operation, _automatic=True,
