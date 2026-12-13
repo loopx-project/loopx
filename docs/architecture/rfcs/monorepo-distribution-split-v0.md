@@ -745,6 +745,20 @@ changes no current default.
 
 ## 9. Validation and acceptance
 
+**R1 native interruption recovery.** On a standalone Core 2.4.3 install from
+`01051e4013`, the built-in Codex host timed out on a SQLite hard-lease Todo
+before writing the artifact or spending a slot. A new process retried the same
+Turn key and resumed the same native Session. An independent command checked
+the artifact and the Todo read back done. Two host attempts spent one LoopX
+slot and replay had no further effects. Provider billing, arbitrary process
+crashes and full R1 remain outside this result. To reproduce, point
+`LOOPX_CORE_TEST_PYTHON` at the isolated Core interpreter, set `LOOPX_LIVE_CODEX_HOME` to an authenticated
+Codex profile directory, explicitly set
+`LOOPX_LIVE_CODEX_RECOVERY=1` and run
+`tests/test_core_distribution.py::test_installed_core_live_codex_recovery`.
+This uses real model capacity and requires POSIX, authenticated Codex and
+write access to the temporary workspace.
+
 | Claim | Test or evidence | Required result | Boundary / exclusions |
 | --- | --- | --- | --- |
 | Top-level module count never grows | `tests/architecture/test_top_level_module_budget.py` | fails when `len(loopx/*.py) > max_top_level_modules` | Does not judge module quality |
