@@ -79,13 +79,12 @@ test('image-only steering pins an uncertain retry to the original turn across re
   const file = (...bytes: number[]) => new File([new Uint8Array(bytes)], 'map.png', { type: 'image/png' });
   const paste = async (input: File) => {
     await act(async () => {
-      ui.root.findByType('textarea').props.onPaste({ clipboardData: { files: [input] }, preventDefault() {} });
+      await ui.root.findByType('textarea').props.onPaste({ clipboardData: { files: [input] }, preventDefault() {} });
     });
   };
   const send = async () => {
     await act(async () => {
-      ui.root.findByType('form').props.onSubmit({ preventDefault() {} });
-      await new Promise<void>(resolve => setImmediate(resolve));
+      await ui.root.findByType('form').props.onSubmit({ preventDefault() {} });
     });
   };
   await open('first', false);

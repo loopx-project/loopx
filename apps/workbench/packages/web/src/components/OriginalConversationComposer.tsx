@@ -212,7 +212,7 @@ export function OriginalConversationComposer({
     }
   }
 
-  return <form className="original-composer" data-original-composer-mode={steeringActive ? 'steer' : 'send'} onSubmit={e => { e.preventDefault(); void submit(); }}>
+  return <form className="original-composer" data-original-composer-mode={steeringActive ? 'steer' : 'send'} onSubmit={e => { e.preventDefault(); return submit(); }}>
     {imagesEnabled && <>
       <ConversationImages images={images} remove={index => {
         if (canPick && !preparing) setImages(prev => prev.filter((_, i) => i !== index));
@@ -228,8 +228,8 @@ export function OriginalConversationComposer({
         const files = Array.from(event.clipboardData.files).filter(file => file.type.startsWith('image/'));
         if (!files.length) return;
         event.preventDefault();
-        if (canPick) void pick(files);
-        else setError(t('composer.imageFailed'));
+        if (canPick) return pick(files);
+        setError(t('composer.imageFailed'));
       }}
       aria-label={t('loopx.original.message')}
       placeholder={steeringActive ? t('loopx.original.steerPlaceholder') : t('loopx.original.message')}
