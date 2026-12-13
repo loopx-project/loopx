@@ -822,6 +822,7 @@ class ManagedSessionTurn:
                scheduled_window: dict[str, Any] | None = None,
                _automatic: bool = False, _creation_request: dict[str, Any] | None = None,
                _registered_watch: dict[str, Any] | None = None,
+               _observed_activity_at: str | None = None,
                _advancement_choices: dict[str, str] | None = None) -> tuple[dict[str, Any], bool]:
         from ...attached_session import managed_session_goal_commit
         from .steward_commands import native_goal_source
@@ -832,6 +833,8 @@ class ManagedSessionTurn:
                 row = self.store.load_session(session_id)
                 if not row or row.get("continue_goal") is not True or row.get("active_turn_id") or self.store.queued_turns(session_id):
                     raise ValueError("the original managed Session is unavailable for automatic continuation")
+                if _observed_activity_at is not None and _observed_activity_at != row.get("last_activity_at"):
+                    raise ValueError("the managed conversation advanced during admission")
                 if _registered_watch is not None:
                     request["registered_watch"] = _registered_watch
                 if _advancement_choices is not None:
@@ -925,7 +928,10 @@ class ManagedSessionTurn:
                     display_message="生成本期定时报告。" if report_window is not None else
                         "执行本期定时任务。" if scheduled_window is not None else
                         "检查当前 Goal 原生任务状态。" if monitor_deadline is not None else "推进一次 LoopX 任务。",
-                    origin="native_loopx", loopx_execution=True, loopx_request=request)
+                    origin="native_loopx", loopx_execution=True, loopx_request=request,
+                    automatic_continuation=(
+                        _automatic if request["work_kind"] == "native_turn" and _creation_request is None else None
+                    ))
             self._dispatch_accepted_turn(accepted.turn, admitted)
             return accepted.turn, accepted.created
 

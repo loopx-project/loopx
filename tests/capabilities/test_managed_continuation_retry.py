@@ -122,3 +122,93 @@ def test_retry_never_rebinds_original_request_or_bypasses_missing_evidence(monke
     with pytest.raises(ValueError, match="exhausted"):
         managed_retry.retry_candidate(store, actor, operation, prior, probe)
     assert managed_retry.retry_candidate(store, actor, retry, existing, probe)[0] is None
+
+
+def test_only_a_later_direct_turn_on_this_waited_todo_can_supply_progress(tmp_path, monkeypatch):
+    from loopx.chat_store import ChatSessionStore
+
+    actor = {"schema_version": "loopx_managed_session_actor_v0", "goal_id": "goal",
+             "agent_id": "worker", "session_id": "original", "goal_instance_id": "first"}
+    request = {"operation": "native_turn", "work_kind": "native_turn", "host": "codex-app-server",
+               "actor": actor, "todo_id": "todo_a"}
+    turn = {"session_id": "original", "origin": "native_loopx", "status": "completed", "loopx_execution": True}
+    effects = {"quota_spent": False, "state_written": False, "scheduler_acknowledged": False}
+    stopped = {"ok": True, "result_kind": "wait", "status": "stopped", "effects": effects, "replayed": False}
+    wait = {**turn, "turn_id": "first", "completed_at": "2026-01-01T10:00:00Z",
+            "loopx_request": request, "response": {"native_loopx": stopped}}
+    progress = {"ok": True, "result_kind": "validated_progress", "status": "committed",
+                "replayed": False, "dry_run": False}
+    saved = {**request, "turn_instance_id": "managed-session.direct"}
+    direct = {**turn, "turn_id": "second", "client_turn_id": "managed.direct", "loopx_request": saved,
+              "created_at": "2026-01-01T10:01:00Z", "completed_at": "2026-01-01T10:02:00Z",
+              "response": {"native_loopx": progress}}
+    store = ChatSessionStore(tmp_path, startup_maintenance=False)
+    session = {"last_activity_at": direct["completed_at"], "continue_goal": True}
+    monkeypatch.setattr(store, "load_session", lambda sid: session)
+    answer = dict(direct)
+    monkeypatch.setattr(store, "load_turn", lambda sid, tid: answer if tid == answer["turn_id"] else None)
+    messages = store._session_dir("original") / "messages.jsonl"
+    messages.parent.mkdir(exist_ok=True)
+    note = b'{"role":"agent","turn_id":"second","text":"wait"}\n'
+    after = b'{"role":"user","turn_id":"third"}\n'
+    messages.write_bytes(b"x" * 600_000 + b"\n" + note)
+
+    def located(prior=wait, next_turn=None):
+        return continuation._progress_after_wait(store, actor, "todo_a", prior, next_turn)
+
+    # The journal is a bounded record locator. It cannot qualify an incomplete settlement.
+    assert located() == progress
+    # The operation token is caller-chosen, including the last automatic step suffix.
+    step = continuation.DEFAULT_BOUNDED_PROGRESS_MAX_TURNS - 1
+    token = f"advancement.manual.progress.{step}"
+    answer.update(client_turn_id="managed." + token, _automatic_continuation=False,
+                  loopx_request={**saved, "turn_instance_id": "managed-session." + token})
+    assert located() == progress
+    assert continuation.should_wake_managed_continuation(answer)
+    answer["_automatic_continuation"] = True
+    assert located() is None
+    assert not continuation.should_wake_managed_continuation(answer)
+    del answer["_automatic_continuation"]
+    assert located() is None
+    assert not continuation.should_wake_managed_continuation(answer)
+    answer.update(direct)
+    assert continuation.resolve_validated_progress_continuation_step(
+        prior_executions=[progress], lineage={**actor, "todo_id": "todo_a"}, max_turns=2,
+    ) is None
+    for changes in (
+        {"turn_id": "different"}, {"session_id": "other"}, {"origin": "web"}, {"status": "running"},
+        {"_automatic_continuation": True}, {"_automatic_continuation": 0},
+        {"loopx_execution": False}, {"created_at": wait["completed_at"]}, {"completed_at": "unknown"},
+        {"client_turn_id": "managed.advancement.other",
+         "loopx_request": {**saved, "turn_instance_id": "managed-session.advancement.other"}},
+        *({"loopx_request": {**saved, **fields}} for fields in (
+            {"todo_id": "todo_b"}, {"actor": {**actor, "goal_instance_id": "second"}},
+            {"actor": {**actor, "agent_id": "peer"}}, {"work_kind": "report"},
+            {"host": "other"}, {"advancement_choices": {}}, {"registered_watch": {}},
+            {"creation_request": {}}, {"turn_instance_id": "managed-session.mismatch"},
+        )),
+        *({"response": {"native_loopx": {**progress, **fields}}} for fields in (
+            {"result_kind": "wait"}, {"status": "stopped"}, {"replayed": True}, {"ok": False}, {"dry_run": True},
+        )),
+    ):
+        answer.update(changes)
+        assert located() is None
+        answer.clear()
+        answer.update(direct)
+    for field in effects:
+        prior = {**stopped, "effects": {**effects, field: True}}
+        assert located({**wait, "response": {"native_loopx": prior}}) is None
+    session["continue_goal"] = False
+    assert located() is None
+    session.update(continue_goal=True, active_turn_id="busy")
+    assert located() is None
+    session.update(active_turn_id=None, last_activity_at="2026-01-01T10:04:00Z")
+    assert located() is None
+    following = {"turn_id": "third", "created_at": "2026-01-01T10:03:00Z"}
+    assert located(next_turn=following) is None
+    messages.write_bytes(note + after)
+    assert located(next_turn=following) == progress
+    assert located(next_turn={**following, "created_at": direct["completed_at"]}) is None
+    for data in (note[:-1], after, note + b"{\n", b'{"role":"agent","turn_id":"second","text":"' + b"x" * 600_000 + b'"}\n'):
+        messages.write_bytes(data)
+        assert store.previous_reply_turn("original") is None

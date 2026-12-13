@@ -37,7 +37,7 @@ export interface GoalBinding {
   canHandoff?: boolean;
   nativeHistory?: boolean;
   handoff?: AgentHandoff;
-  managedLaunch?: { sessionId?: string };
+  managedLaunch?: { sessionId?: string; confirmed?: boolean };
   goalId: string;
   goalAgentId: string;
   goalTitle?: string;

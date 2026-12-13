@@ -1219,10 +1219,11 @@ class CodexAppServerAdapter:
                                  on_usage_observed=on_usage_observed,
                                  **({"on_task_completed": on_task_completed} if on_task_completed else {}))
 
-    def steer_turn(self, message: str, expected_turn_id: str, client_message_id: str | None = None) -> str:
-        if client_message_id is not None:
-            return self.session.steer(message, expected_turn_id=expected_turn_id, client_message_id=client_message_id)
-        return self.session.steer(message, expected_turn_id=expected_turn_id)
+    def steer_turn(self, message: str, expected_turn_id: str, client_message_id: str | None = None,
+                   *, attachments: list[JsonDict] | None = None) -> str:
+        return self.session.steer(message, expected_turn_id=expected_turn_id,
+            **({"client_message_id": client_message_id} if client_message_id is not None else {}),
+            **({"attachments": attachments} if attachments else {}))
 
     def steering_delivery_readback(self, turn_id: str) -> list[JsonDict]:
         """Read every native item page without dispatching or resuming a Turn."""

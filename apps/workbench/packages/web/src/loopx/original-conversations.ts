@@ -2,6 +2,7 @@ import {
   buildManagerTurnEventsPath,
   parseManagerActiveTurn,
   parseManagerHistory,
+  type ChatImage,
   type ManagerActiveTurn,
 } from './manager';
 import { loopxApiPath } from './host-url';
@@ -213,7 +214,8 @@ export async function readOriginalHistory(target: OriginalConversation, token: s
   const snapshotRevision = parseTranscriptRevision(snapshot.session.transcript_revision);
   const activeTurn: ManagerActiveTurn | null = parseManagerActiveTurn(target.sessionId, snapshot);
   return {
-    messages: parseManagerHistory(snapshot.messages),
+    imagesEnabled: snapshot.session.steering_images === true,
+    messages: parseManagerHistory(snapshot.messages, snapshot.session.steering_images === true),
     transcriptRevision: snapshotRevision ?? rowRevision,
     updatedAt: row.updatedAt,
     activeTurn,
@@ -484,6 +486,8 @@ export async function configureManagedContinuation(
   };
 }
 
+export class OriginalSteerRefused extends Error {}
+
 /** Steer an active Core turn in place via `POST /api/chat/sessions/:sid/turns/:tid/steer`. */
 export async function steerOriginalTurn(
   target: OriginalConversation,
@@ -492,6 +496,7 @@ export async function steerOriginalTurn(
   message: string,
   clientIngressId: string,
   signal: AbortSignal,
+  attachments?: ChatImage[],
 ): Promise<{ turnId: string; status: string; created: boolean }> {
   const path = `${base}/${encodeURIComponent(target.sessionId)}/turns/${encodeURIComponent(turnId)}/steer`;
   const res = await fetch(loopxApiPath(path), {
@@ -501,20 +506,21 @@ export async function steerOriginalTurn(
       Authorization: `Bearer ${token ?? ''}`,
       'Content-Type': 'application/json',
     },
-    body: JSON.stringify({ message, client_ingress_id: clientIngressId }),
+    body: JSON.stringify({ message, client_ingress_id: clientIngressId, ...(attachments?.length ? { attachments } : {}) }),
   });
   const payload: unknown = await res.json().catch(() => null);
   if (!res.ok || !object(payload) || payload.ok !== true) {
     const err = object(payload) && typeof payload.error === 'string' && payload.error.trim()
       ? payload.error.trim()
       : 'Could not steer active turn';
+    if (object(payload) && payload.delivery_state === 'not_delivered') throw new OriginalSteerRefused(err);
     throw new Error(err);
   }
-  return {
-    turnId: typeof payload.turn_id === 'string' && payload.turn_id ? payload.turn_id : turnId,
-    status: typeof payload.status === 'string' ? payload.status : 'delivered',
-    created: payload.created !== false,
-  };
+  if (payload.session_id !== target.sessionId || payload.turn_id !== turnId ||
+      payload.client_ingress_id !== clientIngressId || payload.status !== 'delivered') {
+    throw new Error('Unconfirmed steering receipt');
+  }
+  return { turnId, status: payload.status, created: payload.created !== false };
 }
 
 export interface OriginalOarStatus {

@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+from .capabilities.machine_configuration.verify_tree_packs import (
+    VerifyTreePacksAcceptanceHttpMixin,
+)
 from .control_plane.goals.acceptance_http import GoalAcceptanceRequestMixin
 
 import json
@@ -28,6 +31,7 @@ from .chat.attachments import (
     CHAT_JSON_MAX_BYTES,
     CHAT_TURN_MAX_BODY_BYTES,
     normalize_local_chat_attachments,
+    supports_steering_images,
     validate_chat_turn_envelope,
 )
 from .chat_actions import ChatActionService, ProtectedActionGate, goal_workspace_labels, goal_workspace_ref
@@ -42,7 +46,6 @@ from .chat.ingress_common import ChatTurnAcceptanceReadError
 from .chat.result_files_api import ChatResultFilesRequestMixin
 from .capabilities.native_chat.model_settings_api import ChatModelSettingsRequestMixin
 from .capabilities.native_chat.queue_api import ChatQueueRequestMixin
-from .capabilities.machine_configuration.verify_tree_packs import VerifyTreePacksAcceptanceHttpMixin
 from .chat.status_api import ChatStatusRequestMixin
 from .chat.todo_source import review_todo_create
 from .chat_runtime import (
@@ -787,6 +790,9 @@ class ChatRequestHandler(
                                 loader(sid, tid) if callable(loader := getattr(store, "load_turn", None)) else None
                             ),
                         ))))
+            if ("session" in payload and is_loopback_host(str(self.server.server_address[0]))
+                    and supports_steering_images(session)):
+                payload["session"] = {**payload["session"], "steering_images": True}
             if markers and "session" in payload:
                 payload["session"] = media.summary(payload["session"], markers)
             self._send_json(payload)
@@ -971,23 +977,29 @@ class ChatRequestHandler(
 
     def _steer_turn(self, session_id: str, turn_id: str) -> None:
         try:
-            body = self._read_json()
-            if set(body) - {"message", "client_ingress_id"}:
+            local = is_loopback_host(str(self.server.server_address[0]))
+            body = self._read_json(max_bytes=CHAT_TURN_MAX_BODY_BYTES if local else CHAT_JSON_MAX_BYTES)
+            if set(body) - {"message", "client_ingress_id", "attachments"}:
                 raise ValueError("unknown steering field")
+            validate_chat_turn_envelope(body)
+            attachments = body.get("attachments", [])
+            if not isinstance(attachments, list) or (attachments and not local):
+                raise ValueError("steering images require a local image list")
             message = body.get("message")
             ingress_id = body.get("client_ingress_id")
-            if not isinstance(message, str) or not message.strip() or len(message) > 12000:
-                raise ValueError("a message of 1–12000 characters is required")
+            if not isinstance(message, str) or not (message.strip() or attachments) or len(message) > 12000:
+                raise ValueError("a message of 1–12000 characters or an image is required")
             if not isinstance(ingress_id, str) or not ingress_id.strip():
                 raise ValueError("client_ingress_id is required")
             controller = self.server.runtime_controller
             steer = controller.steer_active_turn
-            if is_loopback_host(str(self.server.server_address[0])):
+            if local:
                 from .capabilities.native_chat.queued_admission import steer_web_turn
                 steer = partial(steer_web_turn, controller)
             turn, created = steer(
                 session_id=session_id, expected_turn_id=turn_id,
                 client_ingress_id=ingress_id, message=message,
+                **({"attachments": attachments} if attachments else {}),
             )
         except KeyError:
             self._send_error("chat session was not found", status=404)

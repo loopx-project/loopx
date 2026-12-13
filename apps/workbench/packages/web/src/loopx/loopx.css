@@ -1176,7 +1176,10 @@
   box-sizing: border-box; max-width: 100%; min-width: 0; font: inherit; color: var(--text);
   background: var(--surface); border: 1px solid var(--border); border-radius: 8px; padding: 6px 8px;
 }
-.original-composer textarea { flex: 1 1 12rem; resize: vertical; }
+.original-composer textarea { flex: 1 1 10rem; min-width: 0; resize: vertical; }
+.original-composer .attachments { flex-basis: 100%; padding: 8px 0 0; }
+.original-composer button[type="submit"] { align-self: center; }
+.original-composer .icon-btn { align-self: center; }
 .original-task { margin-top: .5rem; }
 .original-task summary { cursor: pointer; }
 .original-task select { display: block; width: 100%; margin: .5rem 0; }
@@ -1311,6 +1314,7 @@
   margin: 16px 0;
 }
 
+.original-message-meta { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
 .original-live-phase {
   font-size: 12px;
   color: var(--muted);
