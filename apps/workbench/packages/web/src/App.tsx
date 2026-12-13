@@ -1111,6 +1111,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
     ? goalRequest.goalId
     : null;
   const onGoals = view === 'goals' && !selectedId && !readerGoalId && goalReaderAvailable;
+  const [goalTools, setGoalTools] = useState<HTMLDivElement | null>(null);
   const readerGoal = readerGoalId ? loopxStatus?.goals.find(goal => goal.goalId === readerGoalId) : undefined;
   const inGoalSteward = Boolean(readerGoalId && goalRequest?.section === 'steward');
   const goalDraft = inGoalSteward && goalRequest?.stewardDraft?.hostId === hostId ? goalRequest.stewardDraft : undefined;
@@ -4349,7 +4350,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
           <div className="topbar-heading">
             {/* Every page names itself here, the way a thread does: the bar is never left blank. */}
             {/* On a phone there is no room for the tag: the title itself opens where the thread runs. */}
-            <div className="topbar-title-pill" title={readerGoal?.title} data-goal-title={Boolean(readerGoalId && hostUp) || undefined}>
+            <div className="topbar-title-pill" title={readerGoalId ? viewTitle ?? undefined : undefined} data-goal-title={Boolean(readerGoalId && hostUp) || undefined}>
               {placeShown && !compact && selected?.cwd && (
                 <span className="topbar-breadcrumb-wrap">
                   <ThreadPlace thread={selected!} agent={agentLabel(selected!.agent)} host={host?.label} title={<span className="topbar-breadcrumb-ws">{threadProjectName(selected)}</span>} />
@@ -4399,16 +4400,17 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
               )}
             </div>
           )}
+          {readerGoalId && !inGoalSteward && <div className="goal-reader-tools" ref={setGoalTools} />}
           {readerGoalId && (readerGoal || readerGoalBoundThread || joinAgent) && (
             <div className="topbar-actions">
               {!inGoalSteward && (readerGoalBoundThread || joinAgent) && (
                 <button
                   type="button"
-                  className="ghost goals-action-btn"
+                  className="primary goals-action-btn goal-reader-chat"
                   data-testid="managed-goal-open-main"
                   onClick={() => void openReaderChat()}
                 >
-                  {t('loopx.goalsPage.openMainChat')}
+                  {t('loopx.home.chat')}
                 </button>
               )}
               {readerGoal && (
@@ -4788,7 +4790,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
                 : <GoalDetails machineAvailable={hostUp && (!hostId || hostsLoaded)} token={token} goalId={readerGoalId} goal={readerGoal} threads={threads}
                     attention={loopxStatus?.attention.find(item => item.goalId === readerGoalId)}
                     section={goalRequest?.section ?? null}
-                    directReader onChanged={goalsChanged} goalTurns={goalTurns}
+                    directReader headerSlot={goalTools} onChanged={goalsChanged} goalTurns={goalTurns}
                     onAskSteward={draft => openGoalDetailReader(readerGoalId, 'steward', { stewardDraft: { hostId, text: draft } })}
                     cadenceThreadId={goalRequest?.cadenceContext?.api === api ? goalRequest.cadenceContext.threadId : undefined}
                     onOpenCadenceThread={thread => openCadenceThread(readerGoalId, thread)}

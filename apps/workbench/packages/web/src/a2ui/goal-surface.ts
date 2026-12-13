@@ -1404,7 +1404,7 @@ export function synthesizeLocalGoalSurface(
     },
     checklist,
     table,
-    metric: loop ? (loop.metric ?? null) : null,
+    metric: loop ? (loop.metric ?? null) : observations?.metric ?? null,
     secondaryMetric: loop?.secondaryMetric ?? null,
     ...(observations?.acceptanceTree && { acceptanceTree: observations.acceptanceTree }),
     ...(observations?.mountedVerifyTree && { mountedVerifyTree: observations.mountedVerifyTree }),
@@ -1449,6 +1449,13 @@ export function synthesizeLocalGoalSurface(
     observedAt: bind(`${pointer}/${reading === 'current' ? 'observedAt' : 'watch/observedAt'}`),
     note: bind(`${pointer}/reason`),
   });
+  if (!loop && stage === 'explore' && observations?.metric && (observations.metric.current != null || measuredSamples(observations.metric.history).length)) {
+    root.push(metricCard('/metric', 'current'));
+    if (measuredSamples(observations.metric.history).length > 1) root.push(add('TrendChart', {
+      points: bind('/metric/history'), target: bind('/metric/target'), unit: bind('/metric/unit'),
+      freshness: bind('/metric/freshness'), note: bind('/metric/reason'),
+    }));
+  }
   if ((stage === 'explore' || stage === 'watch') && loop) {
     const reading = stage === 'watch' && showAfter ? 'after' : 'current';
     root.push(loop.secondaryMetric

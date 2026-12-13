@@ -17,12 +17,23 @@ export interface GoalTodoProgress {
   percent: number;
 }
 
-export function goalDisplayTitle(raw: string): string {
-  return raw.trim().replace(/^\/(?:[^/\s]+\/)+([^/\s]+)\/?(?=\s|$)/u, '$1').replace(/\s+/g, ' ');
+/** Presentation only. Keep the original task, link targets and workspace untouched. */
+export function compactGoalText(clean: string): string {
+  const label = clean.replace(/^\[P[0-4]\]\s*/i, '').replace(GOAL_SUMMARY_PREFIX, '');
+  return (label || clean).replace(/(^|[\s:：,，(\[「"'])\/(?:[^/\s，。；：]+\/)+([^/\s，。；：]+)\/?/gu, '$1$2');
+}
+
+export function goalDisplayTitle(raw: string, objective?: string | null): string {
+  const title = compactGoalText(raw.trim().replace(/\s+/g, ' '));
+  if (objective && /(?:…|\.\.\.)$/.test(title)) {
+    const full = goalDisplayTitle(objective);
+    if (full.startsWith(title.replace(/(?:…|\.\.\.)$/, '').trimEnd())) return full;
+  }
+  return title;
 }
 
 /** Matches boilerplate Goal-advancement prefixes emitted by Core todos when repeating the Goal title. */
-const GOAL_SUMMARY_PREFIX = /^(?:(推进目标直到满足|advance the goal until it is met)|(?:推进|执行|完成|处理|继续|跟进)?(?:当前)?(?:目标|任务|goal)|(?:advance|continue|work\s+on|complete|execute|pursue)\s+(?:(?:this|the)\s+)?goal|goal)\s*[:：\-–—]\s*/i;
+const GOAL_SUMMARY_PREFIX = /^(?:(推进目标直到满足|advance the goal until it is met)|(?:推进|执行|完成|处理|继续|跟进)?(?:当前)?(?:目标|任务|goal)(?:直到满足)?|(?:advance|continue|work\s+on|complete|execute|pursue)\s+(?:(?:this|the)\s+)?goal(?: until it is met)?|goal)\s*[:：\-–—]\s*/i;
 
 /** The daemon's goalCreateRequest persists the first task in the creation language. */
 const GOAL_COMPLETION_PREFIXES = ['[P1] 推进目标直到满足：', '[P1] Advance the goal until it is met: '];
@@ -78,7 +89,9 @@ export function isRedundantGoalSummary(title: string | null | undefined, candida
   if (normCandidate === normTitle) return true;
   // Treat truncated prefixes of the title (or tiny punctuation/suffix echoes) as redundant.
   if (normCandidate.length >= 8 && normTitle.startsWith(normCandidate)) return true;
-  if (normTitle.length >= 8 && normCandidate.startsWith(normTitle) && normCandidate.length <= normTitle.length + 4) return true;
+  if (normTitle.length >= 8 && normCandidate.startsWith(normTitle)) {
+    return normCandidate.length <= normTitle.length + 4 || /(?:…|\.\.\.)$/.test(title?.trim() ?? '');
+  }
   return false;
 }
 

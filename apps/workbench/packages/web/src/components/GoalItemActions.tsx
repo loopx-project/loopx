@@ -3,7 +3,7 @@ import { safeSurfaceUrl } from '../a2ui/goal-surface';
 import { t } from '../i18n';
 import type { GoalInlineTurnArtifact } from '../loopx/goal-loop-turn';
 import type { Task } from '../loopx/tasks';
-import { IconExternal, IconSideChat } from './icons';
+import { IconArrowRight, IconExternal, IconSideChat } from './icons';
 
 export const GoalItemActions = createContext<{
   discuss: (prefix: string) => void;
@@ -12,7 +12,7 @@ export const GoalItemActions = createContext<{
 
 type Subject = { task: Pick<Task, 'title' | 'state' | 'role'> } | { turn: { title: string; turnNumber: number } } | { next: string };
 
-export function DiscussItem(subject: Subject) {
+export function DiscussItem(subject: Subject & { inline?: boolean }) {
   const actions = useContext(GoalItemActions);
   if (!actions) return null;
   const discuss = () => {
@@ -29,7 +29,7 @@ export function DiscussItem(subject: Subject) {
     } else actions.discuss(t('loopx.tasks.next', label));
   };
   return <button type="button" className="goal-discuss" onClick={discuss}>
-    <IconSideChat size={15} />{t('loopx.tasks.discuss')}
+    {!subject.inline && <IconSideChat size={15} />}{t('loopx.tasks.discuss')}{subject.inline && <IconArrowRight size={15} />}
   </button>;
 }
 

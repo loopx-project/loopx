@@ -328,11 +328,12 @@ function GoalOverviewRead({
 }
 
 /** Shared in-place Goal details; an unbound Core Goal is a read-only reader. */
-export function GoalDetails({ cadenceThreadId, onOpenCadenceThread, token, goalId, goalTurns, machineAvailable = true, surfaceApi, surfaceEvent, hostId = null, goal, attention, threads, refreshKey = 0, onBrowseFiles, onOpenConversation, directReader, section = null, reportId = null, onAskSteward, onSectionChange, onSelectReport, onChanged, compactOverview }: {
+export function GoalDetails({ headerSlot, cadenceThreadId, onOpenCadenceThread, token, goalId, goalTurns, machineAvailable = true, surfaceApi, surfaceEvent, hostId = null, goal, attention, threads, refreshKey = 0, onBrowseFiles, onOpenConversation, directReader, section = null, reportId = null, onAskSteward, onSectionChange, onSelectReport, onChanged, compactOverview }: {
   cadenceThreadId?: string | null;
   onOpenCadenceThread?: (thread: Thread) => void;
   surfaceApi?: Api;
   goalTurns?: GoalTurns;
+  headerSlot?: HTMLElement | null;
   surfaceEvent?: GoalSurfaceChangedEvent;
   hostId?: string | null;
   machineAvailable?: boolean;
@@ -577,10 +578,8 @@ export function GoalDetails({ cadenceThreadId, onOpenCadenceThread, token, goalI
   const activePanel = sections.find(item => item.id === activeSection) ?? sections[0];
   const activeOverflow = showSurface ? null : orderedOverflow.find(item => item.id === activePanel?.id) ?? null;
   const conversationsActive = !showSurface && activePanel?.id === 'conversations';
-  const permission = turnControl && <>
-    <TurnPermission key={goalId} control={turnControl} />
-    <TurnFeedback control={turnControl} />
-  </>;
+  const permission = turnControl && <TurnPermission key={goalId} control={turnControl} />;
+  const feedback = turnControl && <TurnFeedback control={turnControl} />;
   const surfaceSwitch = surfaceApi && <button
     type="button"
     className="goal-surface-switch"
@@ -593,6 +592,7 @@ export function GoalDetails({ cadenceThreadId, onOpenCadenceThread, token, goalI
     <IconSurface size={14} /><span>{t(showSurface ? directReader ? 'loopx.tabTasks' : 'a2ui.mode.hide' : 'a2ui.mode.surface')}</span>
   </button>;
 
+  const tree = goal?.acceptance?.goalId === goalId ? resolveAcceptanceTreeView(goal.acceptance.contract) : null;
   const surfacePanel = showSurface && surfaceApi && <Suspense fallback={<div className="gs gs-skeleton" role="status" aria-busy="true">{t('a2ui.state.loading')}</div>}>
       <GoalSurfaceRenderer
         key={`${hostId ?? ''}:${goalId}`}
@@ -603,11 +603,15 @@ export function GoalDetails({ cadenceThreadId, onOpenCadenceThread, token, goalI
         goalId={goalId}
         goalTitle={goal?.title}
         refreshKey={snapshot.version}
+        headerSlot={headerSlot}
+        reader={(directReader || compactOverview) && goal?.goalId === goalId
+          ? { goal, tree, workspace: bound?.loopx?.workspace ?? bound?.cwd, turns: turnControl, onOpen: openFromHome } : undefined}
         tools={<>{surfaceSwitch}{permission}</>}
+        feedback={feedback}
         onClassic={() => switchSurface(false)}
         renderExploration={(detail, observations, previous) => <GoalHome observations={observations} previous={previous} token={token} goalId={goalId} detail={detail} refreshKey={snapshot.version}
           goal={goal?.goalId === goalId ? goal : undefined}
-          tree={goal?.acceptance?.goalId === goalId ? resolveAcceptanceTreeView(goal.acceptance.contract) : null}
+          tree={tree}
           choice={choice} draftEdits={draftEdits} onChoose={setChoice} onOpen={openFromHome} onDraft={setDraft} />}
         onChanged={handleMutated}
       />
@@ -696,7 +700,7 @@ export function GoalDetails({ cadenceThreadId, onOpenCadenceThread, token, goalI
       )}
       {!showSurface && !conversationsActive && activePanel?.body}
     </> : <>
-      {!showSurface && surfaceSwitch && <nav className="managed-goal-sections" aria-label={t('loopx.tabs')}>{surfaceSwitch}{permission}</nav>}
+      {!showSurface && surfaceSwitch && <nav className="managed-goal-sections" aria-label={t('loopx.tabs')}>{surfaceSwitch}{permission}{feedback}</nav>}
       {surfacePanel}
       {!showSurface && sections.map(item => <GoalDetailSection key={item.id} label={item.label} initiallyOpen={item.open}
         forceOpenSignal={item.id === 'reports' ? reportOpenNonce : sectionOpens[item.id]}>{item.body}</GoalDetailSection>)}

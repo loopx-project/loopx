@@ -521,15 +521,18 @@ test('Explore binds observations without enabling solution writes and retires a 
       change = override;
       await click(root.findByProps({ 'aria-label': t('a2ui.refresh') }));
     };
-    await act(async () => {
-      assert.equal(root.findByProps({ 'data-testid': 'managed-goal-surface' }).props['aria-pressed'], true);
-      await import('../src/components/GoalSurfaceRenderer');
-    });
+    await act(async () => { await import('../src/components/GoalSurfaceRenderer'); });
+    const menu = root.findByProps({ 'data-testid': 'goal-reader-menu' });
+    assert.equal(root.findAllByProps({ 'data-testid': 'managed-goal-surface' }).length, 0);
+    assert.equal(root.findByProps({ className: 'goal-home-monitoring' }).props.hidden, true);
+    await click(menu);
+    assert.equal(root.findByProps({ 'data-testid': 'managed-goal-surface' }).props['aria-pressed'], true);
+    await click(button(t('loopx.home.monitoring')));
+    assert.equal(menu.props['aria-expanded'], false);
     await click(root.findByProps({ className: 'gs-tool gs-explore' }));
     assert.ok(next().includes('Missing link'));
     const monitoring = root.findByProps({ className: 'goal-home-monitoring' });
-    assert.equal(monitoring.type, 'details');
-    assert.equal(monitoring.props.open, undefined);
+    assert.equal(monitoring.props.hidden, false);
     assert.equal(monitoring.findAll(node => node.children.includes('Live monitoring')).length, 1);
     assert.equal(root.findAll(node => node.children.includes('Live monitoring')).length, 1);
     assert.ok(button(t('loopx.home.more', 1, 2)));

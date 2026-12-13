@@ -516,7 +516,7 @@ function parseResumeCondition(raw: unknown): string | null {
   return str(obj.summary) ?? str(obj.description) ?? str(obj.condition) ?? str(obj.kind) ?? null;
 }
 
-function parseReviewMaterials(raw: unknown): GoalInlineTurnArtifact[] {
+export function parseReviewMaterials(raw: unknown): GoalInlineTurnArtifact[] {
   if (!Array.isArray(raw)) return [];
   return raw.flatMap<GoalInlineTurnArtifact>(entry => {
     const obj = rec(entry);

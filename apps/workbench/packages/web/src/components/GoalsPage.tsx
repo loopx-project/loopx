@@ -1,7 +1,6 @@
 import { useEffect, useMemo, useState } from 'react';
 import type { Thread } from '../api';
 import { t, type MessageKey } from '../i18n';
-import { hasMeaningfulGoalProgress } from '../loopx/goal-summary';
 import {
   buildGoalsDirectory,
   countGoalsByFilter,
@@ -12,9 +11,10 @@ import {
   type GoalsDirectoryItem,
   type GoalsPageFilter,
 } from '../loopx/goals-page';
+import { isPlaceholderGoalText } from '../loopx/goal-summary';
 import type { LoopxAttention, LoopxGoal } from '../loopx/status';
 import { timeAgo } from '../sessions';
-import { IconClose, IconSideChat, IconPlus, IconSearch, IconTarget } from './icons';
+import { IconAlertTriangle, IconCheckCircle, IconPause, IconClose, IconSideChat, IconPlus, IconSearch, IconTarget } from './icons';
 
 export interface GoalsPageProps {
   goals: readonly LoopxGoal[];
@@ -44,11 +44,8 @@ const FILTER_LABELS: Record<GoalsPageFilter, MessageKey> = {
   done: 'loopx.goalsPage.filterDone',
 };
 
-/**
- * Dedicated Goals overview page with a compact borderless list layout.
- * Surfaces only real status filters, real todo progress, and non-redundant summaries
- * without protocol UUIDs or synthetic jargon.
- */
+const BUCKET_ICONS = { needs_you: IconAlertTriangle, running: IconTarget, idle: IconPause, done: IconCheckCircle };
+
 export function GoalsPage({
   goals,
   attention,
@@ -211,120 +208,57 @@ export function GoalsPage({
         </div>
       ) : (
         <ul className="goals-list" data-testid="goals-list">
-          {visible.map((item, index) => {
-            const live = item.bucket === 'running';
-            const tone = live ? 'running' : item.needsYou ? 'attention' : item.status?.tone === 'running' ? 'neutral' : item.status?.tone;
+          {visible.map(item => {
+            const Status = BUCKET_ICONS[item.bucket];
             const disambiguator = duplicateSuffixes.get(item.goal.goalId);
             const relTime = item.updatedAt ? timeAgo(item.updatedAt, now) : '';
-            const showProgress = hasMeaningfulGoalProgress(item.progress);
-            const showStatus = Boolean(
-              item.status
-              && (item.isPaused || item.status.tone === 'issue' || item.status.tone === 'deleted'),
-            );
-            const showMeta = showStatus || Boolean(item.summary) || showProgress;
-
+            const progress = item.progress && item.progress.total >= 2 ? item.progress : null;
+            const status = (item.isPaused && item.bucket !== 'done') || item.status?.tone === 'issue' || item.status?.tone === 'deleted'
+              ? item.status?.label : null;
+            const singleTask = item.progress?.total === 1 && !item.progress.done && !isPlaceholderGoalText(item.goal.objective);
+            const summary = item.summary || (!status && singleTask ? t('mainConv.decision.footerTodos', 1) : null);
+            const segments = Math.min(progress?.total ?? 0, 6);
             return (
-              <li
-                key={item.goal.goalId}
-                className={`goals-list-item${item.needsYou ? ' is-needs-you' : ''}${item.isPaused ? ' is-paused' : ''}`}
-                data-goal-row={item.goal.goalId}
-              >
-                {filter === 'all' && visible[index - 1]?.bucket !== item.bucket &&
-                  <h2 className="goals-bucket">{t(FILTER_LABELS[item.bucket])}</h2>}
-                <div
-                  className={`goals-row${item.needsYou ? ' is-needs-you' : ''}${item.isPaused ? ' is-paused' : ''}${showMeta ? '' : ' is-quiet'}`}
-                  data-tone={tone}
-                >
-                  <button
-                    type="button"
-                    className="goals-row-trigger"
-                    data-testid={`goals-row-${item.goal.goalId}`}
-                    onClick={() => (onOpenGoalDetail ?? onOpenGoal)(item)}
-                  >
-                    <span
-                      className={`goals-status-dot${live ? ' is-live' : ''}`}
-                      aria-hidden="true"
-                    />
-                    <span className="goals-row-body">
-                      <span className="goals-row-head">
-                        <span className="goals-row-title" title={item.goal.title}>
-                          {item.title}
-                        </span>
-                        {disambiguator && (
-                          <span className="goals-row-disambig" title={disambiguator}>
-                            {disambiguator}
-                          </span>
-                        )}
+              <li key={item.goal.goalId} className="goals-row" data-goal-row={item.goal.goalId} data-bucket={item.bucket}>
+                <button type="button" className="goals-row-trigger" data-testid={`goals-row-${item.goal.goalId}`}
+                  onClick={() => (onOpenGoalDetail ?? onOpenGoal)(item)}>
+                  <span className="goals-row-state">
+                    <Status size={16} />{t(FILTER_LABELS[item.bucket])}
+                    {relTime && <time className="goals-row-time" dateTime={item.updatedAt ?? undefined}>{relTime}</time>}
+                  </span>
+                  <span className="goals-row-head">
+                    <strong className="goals-row-title" title={item.title}>{item.title}</strong>
+                    {disambiguator && <span className="goals-row-disambig">{disambiguator}</span>}
+                  </span>
+                  {(status || summary || progress) && <span className="goals-row-meta">
+                    {status && <span>{status}</span>}
+                    {summary && <span className="goals-meta-summary" title={summary}>{summary}</span>}
+                    {progress && <span className="goals-meta-progress"
+                      aria-label={t('loopx.overview.todoProgress', progress.done, progress.total)}>
+                      {progress.done}/{progress.total}
+                      <span className="goals-micro" aria-hidden="true">
+                        {Array.from({ length: segments }, (_, i) =>
+                          <i key={i} data-done={(i + 1) * progress.total <= progress.done * segments || undefined} />)}
                       </span>
-                      {showMeta && (
-                        <span className="goals-row-meta">
-                          {(showStatus || item.summary) && (
-                            <span className="goals-meta-lead">
-                              {showStatus && item.status && (
-                                <span className="goals-meta-status">{item.status.label}</span>
-                              )}
-                              {item.summary && (
-                                <>
-                                  {showStatus && <span className="goals-meta-sep" aria-hidden="true">·</span>}
-                                  <span className="goals-meta-summary" title={item.summary}>
-                                    {item.summary}
-                                  </span>
-                                </>
-                              )}
-                            </span>
-                          )}
-                          {showProgress && item.progress && (
-                            <span className="goals-meta-stats">
-                              <span
-                                className="goals-meta-progress"
-                                aria-label={t('loopx.overview.todoProgress', item.progress.done, item.progress.total)}
-                              >
-                                <span className="loopx-card-progress-track" aria-hidden="true">
-                                  <span
-                                    className={`loopx-card-progress-fill${item.progress.percent >= 100 ? ' is-complete' : ''}${item.needsYou ? ' is-attention' : ''}`}
-                                    style={{ width: `${item.progress.percent}%` }}
-                                  />
-                                </span>
-                                <span>
-                                  {item.progress.done}/{item.progress.total}
-                                </span>
-                              </span>
-                            </span>
-                          )}
-                        </span>
-                      )}
-                    </span>
-                    {relTime && (
-                      <span className="goals-row-trail">
-                        <time className="goals-row-time" dateTime={item.updatedAt ?? undefined}>
-                          {relTime}
-                        </time>
-                      </span>
-                    )}
-                  </button>
-                  {onOpenGoalDetail && item.boundThread && <button
-                    type="button"
-                    className="icon-btn goals-row-detail-btn"
-                    data-testid={`goals-row-chat-${item.goal.goalId}`}
-                    title={t('loopx.goalsPage.openMainChat')}
-                    aria-label={`${t('loopx.goalsPage.openMainChat')} · ${item.title}`}
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      onOpenGoal(item);
-                    }}
-                  >
-                    <IconSideChat size={16} />
-                  </button>}
-                  {onOpenGoalSteward && <button
-                    type="button"
-                    className="goals-row-steward"
-                    data-testid={`goals-row-steward-${item.goal.goalId}`}
-                    aria-label={t('loopx.goalSteward.openFor', item.title)}
-                    onClick={() => onOpenGoalSteward(item)}
-                  >
-                    {t('loopx.goalSteward.title')}
-                  </button>}
-                </div>
+                    </span>}
+                  </span>}
+                </button>
+                {((onOpenGoalDetail && item.boundThread) || onOpenGoalSteward) && (
+                  <div className="goals-row-actions">
+                    {onOpenGoalSteward && <button type="button" className="goals-row-steward"
+                      data-testid={`goals-row-steward-${item.goal.goalId}`}
+                      aria-label={t('loopx.goalSteward.openFor', item.title)}
+                      onClick={event => { event.stopPropagation(); onOpenGoalSteward(item); }}>
+                      {t('loopx.goalSteward.title')}
+                    </button>}
+                    {onOpenGoalDetail && item.boundThread && <button type="button" className="goals-row-detail-btn"
+                      data-testid={`goals-row-chat-${item.goal.goalId}`}
+                      aria-label={`${t('loopx.goalsPage.openMainChat')} · ${item.title}`}
+                      onClick={event => { event.stopPropagation(); onOpenGoal(item); }}>
+                      <IconSideChat size={14} />{t('loopx.goalsPage.openMainChat')}
+                    </button>}
+                  </div>
+                )}
               </li>
             );
           })}

@@ -76,6 +76,7 @@ export function GoalDetailPanel({
   onOpenManagedSession,
   onChanged,
 }: GoalDetailPanelProps) {
+  const [goalTools, setGoalTools] = useState<HTMLDivElement | null>(null);
   const [localRevision, setLocalRevision] = useState(0);
   const headingRef = useRef<HTMLHeadingElement>(null);
   const drawerRef = useRef<HTMLElement>(null);
@@ -160,6 +161,7 @@ export function GoalDetailPanel({
             )}
           </div>
           <div className="goal-sidebar-controls">
+            <div className="goal-reader-tools" ref={setGoalTools} />
             {onOpenConversation && <button type="button" className="ghost goals-action-btn"
               onClick={onOpenConversation}>{t('loopx.goalsPage.openMainChat')}</button>}
             {onOpenManagedSession && goal?.registeredAgents?.length ? (
@@ -187,7 +189,7 @@ export function GoalDetailPanel({
             </button>
           </div>
         </div>
-        <h1 ref={headingRef} tabIndex={-1} className={`goal-sidebar-title${missing ? ' gone' : ''}`} title={title}>
+        <h1 ref={headingRef} tabIndex={-1} className={`goal-sidebar-title${missing ? ' gone' : ''}`} title={goalDisplayTitle(title)}>
           {goalDisplayTitle(title)}
         </h1>
       </header>
@@ -198,7 +200,7 @@ export function GoalDetailPanel({
             <>
               {!missing && (objective || hasMeaningfulGoalProgress(progress)) && (
                 <div className="goal-sidebar-summary">
-                  {objective && <p className="goal-sidebar-objective">{objective}</p>}
+                  {objective && <p className="goal-sidebar-objective">{goalDisplayTitle(objective)}</p>}
                   {hasMeaningfulGoalProgress(progress) && (
                     <div
                       className="loopx-card-progress goal-sidebar-progress"
@@ -221,6 +223,7 @@ export function GoalDetailPanel({
                 token={token}
                 cadenceThreadId={cadenceThreadId}
                 onOpenCadenceThread={onOpenCadenceThread}
+                headerSlot={goalTools}
                 surfaceApi={surfaceApi}
                 surfaceEvent={surfaceEvent}
                 hostId={hostId}

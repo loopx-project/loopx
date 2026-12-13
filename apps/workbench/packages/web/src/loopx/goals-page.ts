@@ -146,7 +146,7 @@ export function buildGoalsDirectory(
     const att = attentionById.get(goal.goalId) ?? null;
     const boundThread = goalConversation(goal.goalId, liveThreads);
     const status = goalStatusInfo({ goal, attention: att });
-    const title = goalDisplayTitle(goal.title) || goal.goalId;
+    const title = goalDisplayTitle(goal.title, goal.objective) || goal.goalId;
     const isPaused = isGoalPaused(goal);
     const finished = isFinished(goal);
     const needsYou = isGoalNeedsYou(goal, att, needsIds, status, boundThread);

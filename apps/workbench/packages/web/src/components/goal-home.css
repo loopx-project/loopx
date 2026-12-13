@@ -12,18 +12,43 @@
 :is(.goal-home, .goal-home-dialog)[data-scene='review'][data-failed] { --goal-color: var(--danger); }
 :is(.goal-home, .goal-home-dialog)[data-scene='unavailable'] { --goal-color: var(--muted); }
 .topbar .goal-reader-back { display: inline-flex; align-items: center; gap: 6px; min-width: 44px; min-height: 44px; padding: 0 8px; }
-.main:has(> .scroller > .managed-goal-page .goal-home-hero h2) > .topbar [data-goal-title] { display: none; }
-.managed-goal-page:has(.goal-home, .gs-bar) { max-width: 70rem; }
+/* Only the dedicated Goal reader owns this slot. Conversation chrome stays independent. */
+.app:not(.in-titlebar) .main > .topbar:has(.goal-reader-tools) {
+  height: calc(48px + env(safe-area-inset-top) + var(--lg-top-clearance, 0px));
+  padding-inline: 8px 14px; gap: 6px; flex-wrap: nowrap;
+  background: var(--goal-paper) !important; border-bottom: 1px solid var(--goal-line) !important;
+}
+.topbar:has(.goal-reader-tools) .goal-reader-back {
+  width: 34px; min-width: 34px; height: 38px; min-height: 38px; padding: 0;
+  border: none; background: transparent; box-shadow: none; color: var(--goal-text);
+}
+.topbar:has(.goal-reader-tools) .goal-reader-back span { display: none; }
+.topbar [data-goal-title] { display: flex; min-width: 0; overflow: hidden; }
+.topbar [data-goal-title] .topbar-title { font-size: 15px; letter-spacing: -.3px; color: var(--goal-text); }
+.goal-reader-tools { flex: none; display: flex; }
+.goal-reader-tools:empty { display: none; }
+.goal-reader-tools .icon-btn { width: 34px; height: 36px; color: var(--goal-dim); }
+.topbar .goal-reader-chat {
+  min-height: 31px; padding: 0 11px; border-radius: var(--radius-pill);
+  background: var(--goal-text); color: var(--goal-paper); font-size: 13px;
+}
+.main > .scroller:has(> .managed-goal-page .gs-bar) { background: var(--goal-paper); padding: 0; }
+.main .managed-goal-page:has(.gs-bar) { max-width: 720px; padding: 14px 16px 32px; }
+.main .managed-goal-page .goal-details:has(.gs-bar) { margin: 0; }
+@media (min-width: 900px) {
+  .main .managed-goal-page:has(.gs-bar) { padding: 18px 28px 36px; }
+  .app:not(.in-titlebar) .main > .topbar:has(.goal-reader-tools) { padding-inline: 22px; }
+}
+.managed-goal-page:has(.goal-home) { max-width: 70rem; }
 @media (max-width: 640px) {
   .topbar .goal-reader-back span { display: none; }
-  .main:has(> .scroller > .managed-goal-page .goal-home-hero h2) > .topbar .goal-reader-back span { display: inline; }
-  .managed-goal-page:has(.goal-home, .gs-bar) { padding-block-start: 0; }
-  .managed-goal-page .goal-details:has(.goal-home, .gs-bar) { margin-top: 0; }
-  .managed-goal-page .goal-details:has(.goal-home, .gs-bar) > .managed-goal-sections { margin-bottom: 6px; }
+  .managed-goal-page:has(.goal-home) { padding-block-start: 0; }
+  .managed-goal-page .goal-details:has(.goal-home) { margin-top: 0; }
+  .managed-goal-page .goal-details:has(.goal-home) > .managed-goal-sections { margin-bottom: 6px; }
 }
-.goal-sidebar:has(.goal-home) .goal-sidebar-summary,
+.goal-sidebar:has(.goal-home, .gs-overview) .goal-sidebar-summary,
 .goal-sidebar .goal-home-heading .loopx-status-pill { display: none; }
-.goal-sidebar:has(.goal-home-hero h2) .goal-sidebar-title {
+.goal-sidebar:has(.goal-home-hero h2, .gs-hero h1) .goal-sidebar-title {
   position: absolute; width: 1px; height: 1px; clip-path: inset(50%);
 }
 .goal-sidebar .goal-sidebar-title {
@@ -147,7 +172,6 @@
 .goal-home-ideas button:hover b { color: var(--goal-ink); }
 .goal-home-ideas button:hover .goal-home-symbol { background: color-mix(in srgb, var(--goal-color) 14%, var(--surface)); }
 .goal-home-data { margin: 20px 0 0; padding-top: 8px; border-top: 1px solid var(--border); }
-.goal-home-monitoring > summary { padding: 12px 0; cursor: pointer; font-size: 13px; color: var(--muted); }
 .dialog.goal-home-dialog {
   display: flex; flex-direction: column; overflow: hidden; min-width: 0;
   width: min(540px, 100%); max-height: min(88dvh, 760px);
@@ -217,10 +241,6 @@
 }
 @keyframes goal-shift { from { transform: translateY(4px); } }
 @keyframes goal-trace { from { stroke-dashoffset: 13; } }
-
-.goals-list .goals-bucket {
-  margin: 18px 0 4px; padding-inline: 12px; color: var(--muted); font-size: 13px; font-weight: 550;
-}
 
 @media (max-width: 899.98px) {
   .app:not(.in-titlebar) .main > .topbar[data-goal-chat] {

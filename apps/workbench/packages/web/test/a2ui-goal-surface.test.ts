@@ -18,6 +18,7 @@ import GoalSurfaceRenderer, { GoalSurfaceCanvas } from '../src/components/GoalSu
 import { GoalSurfaceInspector, type GoalSurfaceInspectorScope } from '../src/components/GoalSurfaceInspector';
 import { SurfaceNode, type SurfaceContext } from '../src/components/GoalSurfaceCatalog';
 import { GoalDetails } from '../src/components/GoalDetails';
+import { GoalItemActions } from '../src/components/GoalItemActions';
 import { IconSparkle } from '../src/components/icons';
 import { DemoApi, DemoError } from '../src/demo/DemoApi';
 import { demoData } from '../src/demo/data';
@@ -225,6 +226,8 @@ test('a trend keeps its gaps: a missing sample is neither a point nor a zero', a
   const gappedPath = line(gapped);
   assert.equal(points(gappedPath), 3);
   assert.equal((gappedPath.match(/M/g) ?? []).length, 2);
+  const fill = gapped.root.findByProps({ className: 'gs-chart-area' }).props.d;
+  assert.equal((fill.match(/Z/g) ?? []).length, 2, 'the area also breaks across missing samples');
   assert.match(words(gapped.toJSON()), new RegExp(t('a2ui.trend.outage')), 'the chart says the series has a gap');
   // Fewer than two samples: the chart says it cannot draw one.
   const empty = await render(canvas({ surface: surface, ctx: context(dataModel({ history: [null, 0.21] })), fallback: null }));
@@ -813,7 +816,7 @@ test('the page draws what the daemon sends, repeats its reason for a refused lay
     assert.equal(shown().includes('Explore g'), false);
     await act(async () => renderer.root.findByProps({ className: 'gs-tool gs-explore' }).props.onClick());
     assert.ok(shown().includes('Explore g'));
-    assert.equal(monitoring()[0].props.open, undefined);
+    assert.equal(monitoring()[0].props.hidden, true);
     assert.equal(monitoring()[0].findAllByProps({ 'data-action': 'run_probe' }).length, 1);
     const fixture = made('explore');
     const readSurface = answers['GET /api/loopx/goal-surfaces/g'];
@@ -847,7 +850,7 @@ test('the page draws what the daemon sends, repeats its reason for a refused lay
     ]) {
       await refresh(change);
       assert.equal(monitoring().length, 1);
-      assert.equal(monitoring()[0].props.open, undefined);
+      assert.equal(monitoring()[0].props.hidden, true);
       assert.equal(monitoring()[0].findAllByProps({ 'data-action': 'run_probe' }).length, 1);
       assert.equal(monitoring()[0].findAllByProps({ 'data-action': 'advance_stage' }).length, 1);
       assert.equal(renderer.root.findAllByProps({ className: 'gs-refused' }).length, 0);
@@ -1624,4 +1627,54 @@ for (const customTitle of [true, false]) test('a stored layout rebinds live Goal
   assert.doesNotMatch(shown, /Pick a direction|Reproduce the bug/);
   assert.equal(renderer.root.findAllByProps({ type: 'checkbox' }).length, 0);
   assert.equal(generate.mock.callCount(), 0);
+});
+
+test('a sparse reader keeps task context behind one disclosure and only drafts from an explicit click', async test => {
+  test.after(unmountAll);
+  const api = new Api('');
+  const title = '/workspace/demo/docs/HANDOFF.md Review the release';
+  const raw = '[P1] 推进目标：' + title;
+  const short = '/workspace/demo/docs/HANDOFF.md Review…';
+  const current = detail({ goalId: 'g', title: short, status: 'connected_without_run', waitingOn: null, monitors: [],
+    recommendedAction: raw, userTodos: { items: [], total: 0, open: 0, done: 0, complete: true },
+    agentTodos: { items: [{ id: 'task', text: raw, status: 'open' }], total: 1, open: 1, done: 0, complete: true },
+  });
+  test.mock.method(api, 'getGoalDetail', async () => current);
+  test.mock.method(api, 'listStitchLoops', async () => []);
+  test.mock.method(api, 'getGoalSurface', async () => synthesizeLocalGoalSurface(current, 'explore'));
+  const generate = test.mock.method(api, 'generateGoalSurface', async () => assert.fail('unexpected generation'));
+  const drafts: string[] = [];
+  const page = await render(React.createElement(GoalItemActions.Provider, { value: { discuss: text => drafts.push(text) } },
+    details({ goalId: 'g', goal: { ...goal, title: short, objective: title }, threads: [], directReader: true, surfaceApi: api, onBrowseFiles() {} })));
+  await settle();
+  const reader = page.root.findByProps({ className: 'gs-overview' });
+  assert.equal(says(reader.findByType('h1')), 'HANDOFF.md Review the release');
+  assert.equal(reader.findAllByProps({ className: 'gs-banner' }).length, 0);
+  assert.doesNotMatch(says(reader.findByProps({ className: 'gs-focus' })), /HANDOFF|workspace|\[P1\]/);
+  const row = reader.findByProps({ className: 'gs-check-text' });
+  assert.equal(row.type, 'details');
+  assert.ok(!row.props.open && says(row).includes(raw));
+  assert.doesNotMatch(says(row.findByType('summary')), /workspace|HANDOFF|\[P1\]/);
+  assert.equal(reader.findAllByProps({ className: 'goal-discuss' }).length, 1);
+  assert.equal(drafts.length, 0);
+  await act(async () => row.findByProps({ className: 'goal-discuss' }).props.onClick());
+  assert.match(drafts[0], /HANDOFF.md/);
+  const idea = reader.findByProps({ className: 'gs-ideas' }).findAllByType('button')[0];
+  await act(async () => idea.props.onClick());
+  assert.ok(drafts[1].includes(says(idea)));
+  assert.equal(generate.mock.callCount(), 0);
+});
+
+test('only a fresh, matching reflection supplies a comparison baseline, even with a rolling history', async test => {
+  test.after(unmountAll);
+  const watch = { beforeValue: 186, afterValue: 42, cycleId: 'c1', verdict: 'improved', freshness: 'fresh' } as const;
+  for (const cycleId of ['c1', 'other']) {
+    const data = { ...dataModel({ unit: 'ms', target: 80, current: 42, history: [90, 42], watch }),
+      loop: { id: 'p95', template: 'custom', autonomyMode: 'observe', state: 'watching', cycleId, cycleStage: null } };
+    const view = await render(canvas({ surface: metricSurface(), ctx: context(data) }));
+    const reading = says(view.root.findByProps({ className: 'gs-metric-num' }));
+    assert.equal(reading, '42');
+    if (cycleId === 'c1') assert.match(says(view.root), /↓ 77\.4%.*186 ms/);
+    else assert.doesNotMatch(says(view.root), /77\.4|186 ms/);
+  }
 });

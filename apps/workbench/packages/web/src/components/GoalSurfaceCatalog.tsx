@@ -8,8 +8,9 @@
  * A reading that was never measured stays missing. A metric with no value, or whose source is
  * down, says so: it is never drawn as a zero, and a trend keeps its gaps.
  */
-import { useEffect, useId, useMemo, useRef, useState, type ReactElement, type ReactNode, type RefObject } from 'react';
-import { DiscussItem } from './GoalItemActions';
+import { useContext, useEffect, useId, useMemo, useRef, useState, type ReactElement, type ReactNode, type RefObject } from 'react';
+import { goalDisplayTitle, isRedundantGoalSummary } from '../loopx/goal-summary';
+import { DiscussItem, GoalArtifact, GoalItemActions } from './GoalItemActions';
 import type { LoopxGoalDetail } from '../loopx/goal-detail';
 import { AcceptanceTreeAdaptiveCard, UnifiedVerifyTreeExplorer } from './GoalAcceptance';
 import { formatDate, formatDateTime, formatNumber, t, type MessageKey } from '../i18n';
@@ -32,6 +33,9 @@ import {
 export interface SurfaceContext {
   data: GoalSurfaceDataModel;
   detail?: LoopxGoalDetail;
+  editorial?: boolean;
+  core?: ReactNode;
+  coreHost?: string;
   /** Local preview only. The selected solution still comes from the document. */
   trialId?: string;
   /** False when the hub takes no surface actions: nothing is then drawn as a control. */
@@ -147,16 +151,19 @@ function Section({ component, resolve, children }: NodeProps<A2UISection> & { ch
 
 const BANNER_ICONS: Partial<Record<Tone, Icon>> = { positive: IconCheckCircle, warn: IconAlertTriangle, danger: IconXCircle, info: IconInfo };
 
-function StatusBanner({ component, resolve }: NodeProps<A2UIStatusBanner>) {
+function StatusBanner({ component, resolve, ctx }: NodeProps<A2UIStatusBanner>) {
   const shade = toneOf(resolve(component.tone));
   const Mark = BANNER_ICONS[shade];
+  const title = text(resolve(component.title));
   const subtitle = text(resolve(component.subtitle));
+  const owned = isA2UIBinding(component.title) && ['/goal/status', '/goal/title'].includes(component.title.$bind);
+  if (ctx.editorial && owned && (!subtitle || (isA2UIBinding(component.subtitle) && component.subtitle.$bind === '/goal/recommendedAction'))) return null;
   return <div className="gs-banner" data-tone={shade} role="status">
     {Mark && <span className="gs-banner-mark"><Mark size={16} /></span>}
     <div className="gs-banner-text">
-      <p className="gs-banner-title">{text(resolve(component.title))}</p>
-      {subtitle && <p className="gs-banner-sub">{subtitle}</p>}
-      {subtitle && isA2UIBinding(component.subtitle) && component.subtitle.$bind === '/goal/recommendedAction' && <DiscussItem next={subtitle} />}
+      <p className="gs-banner-title">{title && goalDisplayTitle(title)}</p>
+      {subtitle && <p className="gs-banner-sub">{goalDisplayTitle(subtitle)}</p>}
+      {!ctx.editorial && subtitle && isA2UIBinding(component.subtitle) && component.subtitle.$bind === '/goal/recommendedAction' && <DiscussItem next={subtitle} />}
     </div>
   </div>;
 }
@@ -198,7 +205,17 @@ function MetricCard({ component, resolve, ctx }: NodeProps<A2UIMetricCard>) {
   const direction = oneOf(resolve(component.direction), DIRECTIONS);
   const delta = text(resolve(component.delta));
   const spark = series(resolve(component.sparkline));
-  const last = measuredSamples(spark).at(-1)?.value ?? null;
+  const samples = measuredSamples(spark);
+  const last = samples.at(-1)?.value ?? null;
+  // A rolling history is not a baseline. Only the qualified watch supplies one.
+  const watch = source === '/metric' ? ctx.data.metric?.watch : null;
+  const baseline = watch && watch.cycleId === ctx.data.loop?.cycleId && watch.afterValue === value
+    && watch.freshness === 'fresh' && state === 'fresh' ? watch.beforeValue : null;
+  const change = value !== null && baseline != null && baseline !== 0
+    ? (value - baseline) / Math.abs(baseline) : null;
+  const improved = change && direction ? (direction === 'lower_is_better' ? change < 0 : change > 0) : null;
+  const difference = change ? (change < 0 ? '↓ ' : '↑ ') +
+    formatNumber(Math.abs(change), { style: 'percent', maximumFractionDigits: 1 }) : delta;
   const observedAt = moment(resolve(component.observedAt));
   const note = text(resolve(component.note));
   // A target says nothing on its own: whether a reading meets it depends on which way is better.
@@ -214,12 +231,14 @@ function MetricCard({ component, resolve, ctx }: NodeProps<A2UIMetricCard>) {
       </Chip>}
     </div>
     {value !== null
-      ? <p className="gs-metric-value"><span className="gs-metric-num">{reading(value)}</span>{unit && <span className="gs-metric-unit">{unit}</span>}</p>
+      ? <p className="gs-metric-value"><span className="gs-metric-num">{reading(value)}</span>{unit && <span className="gs-metric-unit">{unit}</span>}
+        {difference && <span className="gs-metric-delta" data-improved={improved ?? undefined}>{difference}</span>}
+      </p>
       // No reading is a dash, never a zero; what the data says about it is kept under the dash.
       : <p className="gs-metric-value gs-metric-none" aria-label={t('a2ui.metric.noReading')}>—</p>}
-    {value !== null && delta && <p className="gs-metric-delta">{delta}</p>}
-    {target !== null && <p className="gs-metric-target">
-      {t('a2ui.metric.target', reading(target, unit))}
+    {(target !== null || baseline != null) && <p className="gs-metric-target">
+      {baseline != null && <span>{t('loopx.accept.tree.baseline')} {reading(baseline, unit)}</span>}
+      {target !== null && t('a2ui.metric.target', reading(target, unit))}
       {met !== null && <span className="gs-verdict" data-tone={met ? 'positive' : 'warn'}>
         {met ? <IconCheckCircle size={13} /> : <IconAlertTriangle size={13} />}
         {t(met ? 'a2ui.metric.targetMet' : 'a2ui.metric.targetMissed')}
@@ -268,11 +287,14 @@ function TrendChart({ component, resolve, ctx }: NodeProps<A2UITrendChart>) {
   const x = (index: number) => CHART_BOX.left + (points.length > 1 ? (index / (points.length - 1)) * innerWidth : innerWidth / 2);
   const y = (value: number) => CHART_BOX.top + (1 - (value - floor) / (ceiling - floor)) * innerHeight;
   // Each run of consecutive measured samples is one line. A sample that was never taken ends it.
-  let line = '';
-  let previous: number | null = null;
-  for (const sample of samples) {
-    line += `${previous !== null && sample.index === previous + 1 ? ' L' : line ? ' M' : 'M'}${x(sample.index).toFixed(1)} ${y(sample.value).toFixed(1)}`;
-    previous = sample.index;
+  let line = '', area = '';
+  const bottom = CHART_HEIGHT - CHART_BOX.bottom;
+  for (const { index, value } of samples) {
+    const px = x(index).toFixed(1), py = y(value).toFixed(1);
+    const start = points[index - 1] == null;
+    line += (start ? 'M' : 'L') + px + ' ' + py;
+    area += (start ? 'M' + px + ' ' + bottom : '') + 'L' + px + ' ' + py;
+    if (points[index + 1] == null) area += 'V' + bottom + 'Z';
   }
   const ticks = [0, 1 / 3, 2 / 3, 1].map(fraction => ({
     top: CHART_BOX.top + fraction * innerHeight,
@@ -312,11 +334,19 @@ function TrendChart({ component, resolve, ctx }: NodeProps<A2UITrendChart>) {
           <line className="gs-chart-target" x1={CHART_BOX.left} x2={width - CHART_BOX.right} y1={y(target)} y2={y(target)} />
           <text className="gs-chart-target-label" x={width - CHART_BOX.right - 2} y={y(target) < CHART_BOX.top + 16 ? y(target) + 14 : y(target) - 6} textAnchor="end">{t('a2ui.metric.target', reading(target, unit))}</text>
         </g>}
+        <defs><linearGradient id={keyboardHint + '-fill'} x2="0" y2="1">
+          <stop stopColor="currentColor" stopOpacity=".18" />
+          <stop offset="1" stopColor="currentColor" stopOpacity=".015" />
+        </linearGradient></defs>
+        <path className="gs-chart-area" d={area} fill={'url(#' + keyboardHint + '-fill)'} />
         <path className="gs-chart-line" d={line} />
+        {points.length <= 16 && samples.slice(0, -1).map(sample =>
+          <circle key={sample.index} className="gs-chart-sample" cx={x(sample.index)} cy={y(sample.value)} r={3.5} />)}
         {cursor !== null && <line className="gs-chart-cursor" x1={cursorX} x2={cursorX} y1={CHART_BOX.top} y2={CHART_HEIGHT - CHART_BOX.bottom} />}
         {cursor !== null && cursorValue !== null && <circle className="gs-chart-dot" cx={cursorX} cy={y(cursorValue)} r={4.5} />}
         <circle className="gs-chart-dot" cx={x(last.index)} cy={y(last.value)} r={4.5} />
-        {/* The axis counts samples; the first and the last say how wide the series is. */}
+        {points.length <= 10 && points.slice(1, -1).map((_, i) =>
+          <text key={i} className="gs-chart-tick" x={x(i + 1)} y={CHART_HEIGHT - 6} textAnchor="middle">{i + 2}</text>)}
         {points.length > 1 && <>
           <text className="gs-chart-tick" x={CHART_BOX.left} y={CHART_HEIGHT - 6} textAnchor="middle">1</text>
           <text className="gs-chart-tick" x={width - CHART_BOX.right} y={CHART_HEIGHT - 6} textAnchor="middle">{formatNumber(points.length)}</text>
@@ -482,32 +512,49 @@ function DiffPreview({ component, resolve }: NodeProps<A2UIDiffPreview>) {
   </section>;
 }
 
-function Checklist({ component, resolve, ctx }: NodeProps<A2UIChecklist>) {
+function Checklist({ component, resolve, ctx, footer }: NodeProps<A2UIChecklist> & { footer?: ReactNode }) {
   const title = text(resolve(component.title)) ?? t('a2ui.checklist.title');
+  const actions = useContext(GoalItemActions);
   const items = records<GoalSurfaceChecklistItem>(resolve(component.items));
   const tasks = ctx.detail ? [...ctx.detail.userTodos.items, ...ctx.detail.agentTodos.items] : [];
-  return <section className="gs-card">
-    <div className="gs-card-head"><h3 className="gs-title">{title}</h3></div>
+  const goal = goalDisplayTitle(ctx.detail?.title || ctx.data.goal.title);
+  const heading = ctx.editorial && isA2UIBinding(component.title) && component.title.$bind === '/goal/todoProgress'
+    ? t('loopx.tabTasks') : goalDisplayTitle(title);
+  return <section className="gs-card gs-tasks">
+    <div className="gs-card-head"><h3 className="gs-title">{heading}</h3></div>
     {items.length ? <ul className="gs-checks">{items.map((item, index) => {
       const id = text(item.id);
       const done = item.done === true;
-      const label = item.text ?? '';
-      const todo = tasks.find(row => (id === row.id || id === 'todo-' + row.id) && row.text === label);
-      const result = done && todo && (todo.evidence || todo.note);
+      const raw = item.text ?? '';
+      const todo = tasks.find(row => (id === row.id || id === 'todo-' + row.id) && row.text === raw);
+      const result = todo?.evidence || todo?.note;
+      const label = goalDisplayTitle(raw);
+      const compact = !done && items.length === 1 && (isRedundantGoalSummary(goal, label)
+        || isRedundantGoalSummary(goalDisplayTitle(ctx.data.goal.title), label));
+      const headline = done && result ? goalDisplayTitle(result) : compact ? t('loopx.home.current') : label;
+      const editable = ctx.writable && !todo && id !== null;
       return <li className="gs-check" key={id ?? index} data-done={done || undefined}>
-        {ctx.writable && !todo && id !== null
-          ? <input type="checkbox" checked={done} aria-label={t('a2ui.checklist.toggle', label)} disabled={ctx.busy}
-              onChange={() => ctx.run('toggle_checklist', { itemId: id, done: !done })} />
-          : <span className="gs-check-state">{t(done ? 'loopx.tasks.state.done' : 'loopx.tasks.state.open')}</span>}
-        <div className="gs-check-text">{result ? <>
-          <strong>{result}</strong>
-          <details><summary>{t('loopx.tasks.original')}</summary>{label}</details>
-        </> : label}</div>
-        {text(item.owner) && <span className="gs-owner">{item.owner}</span>}
-        <DiscussItem task={{ title: label, state: done ? 'done' : 'open',
-          role: item.owner === 'human' || item.owner === t('a2ui.synth.you') ? 'user' : 'agent' }} />
+        {editable && <input type="checkbox" checked={done} aria-label={t('a2ui.checklist.toggle', label)} disabled={ctx.busy}
+          onChange={() => ctx.run('toggle_checklist', { itemId: id, done: !done })} />}
+        <details className="gs-check-text">
+          <summary>
+            {!editable && <span className="gs-check-state">{done ? <IconCheckCircle size={16} /> : <i />}
+              {t(done ? 'loopx.tasks.state.done' : 'loopx.tasks.state.open')}</span>}
+            <span>{headline}</span>
+            <IconChevron open size={15} />
+          </summary>
+          <div className="gs-check-body">
+            {result && result !== headline && <p>{result}</p>}
+            {todo?.reviewMaterials?.map((item, i) => <GoalArtifact key={i} item={item} onOpenFile={actions?.openFile} />)}
+            {done ? <details><summary>{t('loopx.tasks.original')}</summary>{raw}</details> : raw !== headline && <p>{raw}</p>}
+            {text(item.owner) && <span className="gs-owner">{item.owner}</span>}
+            <DiscussItem inline task={{ title: label, state: done ? 'done' : 'open',
+              role: item.owner === 'human' || item.owner === t('a2ui.synth.you') ? 'user' : 'agent' }} />
+          </div>
+        </details>
       </li>;
     })}</ul> : <Empty>{t('a2ui.checklist.empty')}</Empty>}
+    {footer}
   </section>;
 }
 
@@ -618,13 +665,14 @@ export function SurfaceNode({ id, components, ctx }: { id: string; components: R
     case 'SolutionCompare': return <SolutionCompare component={component} resolve={resolve} ctx={ctx} />;
     case 'VisualBeforeAfter': return <VisualBeforeAfter component={component} resolve={resolve} ctx={ctx} />;
     case 'DiffPreview': return <DiffPreview component={component} resolve={resolve} ctx={ctx} />;
-    case 'Checklist': return <Checklist component={component} resolve={resolve} ctx={ctx} />;
+    case 'Checklist': return <Checklist component={component} resolve={resolve} ctx={ctx}
+      footer={ctx.coreHost === id && ctx.core} />;
     case 'DataTable': return <DataTable component={component} resolve={resolve} ctx={ctx} />;
     case 'HypothesisTree': return <HypothesisTree component={component} resolve={resolve} ctx={ctx} />;
     case 'MemoryList': return <MemoryList component={component} resolve={resolve} ctx={ctx} />;
     case 'AcceptanceTreeCard': {
       const tree = resolve<GoalSurfaceDataModel['acceptanceTree']>(component.tree);
-      return tree ? <AcceptanceTreeAdaptiveCard tree={tree} compact={component.compact} /> : <Empty>{t('a2ui.acceptance.unavailable')}</Empty>;
+      return tree ? <AcceptanceTreeAdaptiveCard tree={tree} compact={component.compact} editorial={ctx.editorial} /> : <Empty>{t('a2ui.acceptance.unavailable')}</Empty>;
     }
     case 'VerifyTreeExplorer': {
       const mounted = resolve<GoalSurfaceDataModel['mountedVerifyTree']>(component.mounted);
@@ -641,7 +689,9 @@ export function GoalSurfaceCanvas({ surface, ctx, fallback }: { surface: unknown
   const issues = useMemo(() => [...validateA2UISurface(surface), ...validateGoalSurfaceDataModel(ctx.data)], [surface, ctx.data]);
   if (issues.length) return <>{fallback}</>;
   const spec = asA2UISurface(surface);
+  const coreHost = spec.components.find(node => node.type === 'Checklist')?.id;
   return <div className="gs-canvas" data-surface-id={spec.surfaceId}>
-    <SurfaceNode id={spec.rootId} components={new Map(spec.components.map(component => [component.id, component]))} ctx={ctx} />
+    <SurfaceNode id={spec.rootId} components={new Map(spec.components.map(component => [component.id, component]))} ctx={{ ...ctx, coreHost }} />
+    {!coreHost && ctx.core}
   </div>;
 }

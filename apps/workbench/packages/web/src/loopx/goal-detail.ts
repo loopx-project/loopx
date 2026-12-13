@@ -3,7 +3,7 @@
  * (`/api/loopx/status.json?goal_id=...`). The scoped answer carries the todo rows themselves,
  * not only the counts the sidebar's global read has, so the work page can list them.
  */
-import { isTaskDone } from './tasks';
+import { isTaskDone, parseReviewMaterials, type Task } from './tasks';
 import { LoopxStatusError, parseHostTurns, type HostTurnObservation, type LoopxTodoCounts } from './status';
 import { loopxApiPath } from './host-url';
 
@@ -14,6 +14,7 @@ export interface LoopxTodoItem {
   status: string;
   note?: string;
   evidence?: string;
+  reviewMaterials?: Task['reviewMaterials'];
 }
 
 export interface GoalMonitorItem {
@@ -62,6 +63,7 @@ interface RawItem {
   status?: string;
   note?: string;
   evidence?: string;
+  review_materials?: unknown;
   done?: boolean;
   task_class?: string;
   claimed_by?: string;
@@ -150,6 +152,7 @@ function group(raw: unknown): LoopxTodoGroup {
   const items = (Array.isArray(value.items) ? value.items : []).flatMap(item =>
     typeof item?.todo_id === 'string' && item.todo_id && typeof item.text === 'string'
       ? [{ id: item.todo_id, text: item.text, status: item.done === true ? 'done' : typeof item.status === 'string' ? item.status : 'unknown',
+        ...(Array.isArray(item.review_materials) && { reviewMaterials: parseReviewMaterials(item.review_materials) }),
         note: typeof item.note === 'string' ? item.note.trim() : undefined,
         evidence: typeof item.evidence === 'string' ? item.evidence.trim() : undefined }]
       : []);

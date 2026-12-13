@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { t } from '../i18n';
+import { DiscussItem } from './GoalItemActions';
+import { IconChevron } from './icons';
 import {
   adoptPlan,
   bindMountedVerifyTreePacks,
@@ -210,6 +212,7 @@ export function AcceptanceTreeAdaptiveCard({
   writable = false,
   busy = false,
   compact = false,
+  editorial,
   focus,
   summarized,
   onResolveOwnerGate,
@@ -221,6 +224,7 @@ export function AcceptanceTreeAdaptiveCard({
   writable?: boolean;
   busy?: boolean;
   compact?: boolean;
+  editorial?: boolean;
   focus?: HomeTarget['acceptance'];
   summarized?: string | null;
   onResolveOwnerGate?: (decision: 'approve' | 'reject') => void;
@@ -249,6 +253,7 @@ export function AcceptanceTreeAdaptiveCard({
       data-first-screen-mode={tree.firstScreenMode}
     >
       <div className="acceptance-tree-bar">
+        {editorial && <h3 className="gs-title">{t('loopx.accept.checks')}</h3>}
         <span className={`goal-accept-chip is-${gateSummaryStatus}`}>
           {t('loopx.accept.tree.gatesSummary', passed, total)}
         </span>
@@ -371,6 +376,20 @@ export function AcceptanceTreeAdaptiveCard({
         {visibleGates.map(gate => {
           const chipState: AcceptanceStatus =
             gate.verdict === 'passed' ? 'accepted' : gate.verdict === 'failed' ? 'failed' : 'unverified';
+          if (editorial) return <li key={gate.id}>
+            <details className="gs-check-text">
+              <summary>
+                <span className={`goal-accept-chip is-${chipState}`}>{t(`loopx.accept.status.${chipState}`)}</span>
+                <span>{gate.title}</span><IconChevron open size={15} />
+              </summary>
+              <div className="gs-check-body">
+                <p>{t(`loopx.accept.status.${chipState}`)} {gate.thresholdLabel && <code>{gate.thresholdLabel}</code>}</p>
+                {gate.addedBy === 'agent_tightening' && <span>{t('loopx.accept.tree.tightenedTag')}</span>}
+                {gate.counterexampleRef && <p>{gate.counterexampleRef}</p>}
+                <DiscussItem inline next={gate.title} />
+              </div>
+            </details>
+          </li>;
           return (
             <li key={gate.id} tabIndex={focus && 'gateId' in focus && focus.gateId === gate.id ? -1 : undefined}>
               <span className={`goal-accept-chip is-${chipState}`}>

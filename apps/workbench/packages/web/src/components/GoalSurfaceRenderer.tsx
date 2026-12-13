@@ -7,9 +7,12 @@
  * A daemon without the surface feature still gets a page: the default layout, built from the Goal's
  * own status, with nothing on it that pretends to be a control.
  *
- * Only the reader toolbar can request generation. Layout actions cannot start an Agent.
+ * Only the reader menu and caption can request generation. Layout actions cannot start an Agent.
  */
 import { useEffect, useId, useMemo, useRef, useState, type ReactNode } from 'react';
+import { createPortal } from 'react-dom';
+import { CoreSummary, GoalSurfaceOverview, type GoalSurfaceReader } from './GoalSurfaceOverview';
+import { Popover } from './Popover';
 import { ApiError, type Api } from '../api';
 import {
   GOAL_SURFACE_STAGES, describeSurfaceAction, describeSurfaceIssue, isGoalSurfaceStage, loopStateOf, measuredSamples, nextGoalSurfaceStage,
@@ -24,7 +27,7 @@ import { Dialog } from './Dialog';
 import { GoalSurfaceCanvas, type SurfaceContext } from './GoalSurfaceCatalog';
 import { GoalSurfaceInspector, type GoalSurfaceInspectorScope } from './GoalSurfaceInspector';
 import { GoalSurfaceLoop } from './GoalSurfaceLoop';
-import { IconAlertTriangle, IconCheckCircle, IconClose, IconMore, IconRefresh, IconSparkle, IconSurface, IconXCircle } from './icons';
+import { IconAlertTriangle, IconCheckCircle, IconClose, IconMore, IconSliders, IconRefresh, IconSparkle, IconSurface, IconXCircle } from './icons';
 
 export { GoalSurfaceCanvas };
 
@@ -113,7 +116,7 @@ function generationFailure(code?: string) {
   }
 }
 
-function GoalSurfaceRenderer({ api, surfaceEvent, hostId = null, token, goalId, goalTitle = '', refreshKey = 0, onClassic, onChanged, tools, renderExploration }: {
+function GoalSurfaceRenderer({ api, surfaceEvent, hostId = null, token, goalId, goalTitle = '', refreshKey = 0, onClassic, onChanged, tools, feedback, headerSlot, reader, renderExploration }: {
   api: Api;
   surfaceEvent?: GoalSurfaceChangedEvent;
   /** Host identity scoping drafts and live surface reads; null/empty for the local hub. */
@@ -127,6 +130,9 @@ function GoalSurfaceRenderer({ api, surfaceEvent, hostId = null, token, goalId, 
   /** Returns to the classic tabs. */
   onClassic: () => void;
   tools?: ReactNode;
+  feedback?: ReactNode;
+  headerSlot?: HTMLElement | null;
+  reader?: GoalSurfaceReader;
   renderExploration?: (detail: LoopxGoalDetail, data: GoalSurfaceDocument['dataModel'], previous?: GoalSurfaceDocument['dataModel']) => ReactNode;
   onChanged?: () => void;
 }) {
@@ -440,9 +446,27 @@ function GoalSurfaceRenderer({ api, surfaceEvent, hostId = null, token, goalId, 
     refresh_reflect: 'a2ui.action.refresh_reflect',
   };
 
+  const menu = <Popover label={t('a2ui.more')} triggerLabel={t('a2ui.more')} triggerTestId="goal-reader-menu"
+    align="end" placement="below" triggerClassName="icon-btn" trigger={<IconMore size={19} />}
+    panelClassName="gs-menu">
+    {close => <>
+      {(headerSlot || reader) && tools}
+      {canGenerate && <button type="button" disabled={busy} onClick={() => { close(); void generate(); }}>
+        <IconSparkle size={15} />{t('loopx.home.redraw')}
+      </button>}
+      <button type="button" aria-expanded={more} onClick={() => { close(); setMore(!more); setExploring(false); }}>
+        <IconSliders size={15} />{t('loopx.home.monitoring')}
+      </button>
+    </>}
+  </Popover>;
+  const overview = reader?.goal.goalId === goalId && !ready?.refused && !issues.length ? reader : undefined;
+  const core = overview?.turns && <CoreSummary turns={overview.turns} />;
   let content: ReactNode;
   if (document && ready && liveData) {
-    const ctx: SurfaceContext = { data: liveData, detail: ready.detail, writable: ready.writable, busy, busyAction: working, run };
+    const ctx: SurfaceContext = {
+      data: liveData, detail: ready.detail, editorial: !!overview, core: ready.exploration && renderExploration ? null : core,
+      writable: ready.writable, busy, busyAction: working, run,
+    };
     content = <GoalSurfaceCanvas surface={document.surface} ctx={ctx}
       fallback={<SurfaceRefused issues={issues.length ? issues : [{ code: 'document_invalid', path: '/surface' }]} onReset={reset} onClassic={onClassic} />} />;
   } else if (failedLoad) {
@@ -456,17 +480,15 @@ function GoalSurfaceRenderer({ api, surfaceEvent, hostId = null, token, goalId, 
     content = <div className="gs-state gs-skeleton" role="status" aria-busy="true">{t('a2ui.state.loading')}</div>;
   }
 
+  function wrapOverview(canvas: ReactNode) {
+    return overview && liveData && ready ? <GoalSurfaceOverview reader={overview} token={token} detail={ready.detail} data={liveData}>
+      {canvas}
+    </GoalSurfaceOverview> : canvas;
+  }
+
   return <div className="gs" data-generating={generating ? 'true' : undefined} data-busy={reading && document ? 'true' : undefined}>
-    <div className="gs-header">
-      {tools}
-      {canGenerate && <button type="button" className="gs-tool" data-testid="goal-surface-regenerate"
-        aria-label={t('a2ui.action.regenerate_surface')} title={t('a2ui.action.regenerate_surface')}
-        disabled={busy} onClick={() => void generate()}>
-        <IconSparkle size={14} /><span>{t('a2ui.action.regenerate_surface')}</span>
-      </button>}
-      <button type="button" className="gs-tool" aria-label={t('a2ui.more')} title={t('a2ui.more')}
-        aria-expanded={more} onClick={() => setMore(value => !value)}><IconMore size={16} /></button>
-    </div>
+    {headerSlot ? createPortal(menu, headerSlot) : <div className="gs-local-tools">{!(headerSlot || reader) && tools}{menu}</div>}
+    {feedback}
     <div className="gs-bar" hidden={!more}>
       <ol className="gs-stages" aria-label={t('a2ui.stage.label')}>
         {GOAL_SURFACE_STAGES.map((name, index) => <li key={name}>
@@ -488,6 +510,8 @@ function GoalSurfaceRenderer({ api, surfaceEvent, hostId = null, token, goalId, 
         {document.overrideStateHash && document.stateHash && document.overrideStateHash !== document.stateHash &&
           <span className="gs-meta">{t('a2ui.source.stale')}</span>}
       </div>}
+      {ready?.exploration && renderExploration && !issues.length && <button type="button" className="gs-tool gs-explore"
+        aria-expanded={exploring} onClick={() => setExploring(value => !value)}>{t('loopx.home.explore')}</button>}
       <div className="gs-bar-tools">
         <GoalSurfaceLoop api={api} goalId={goalId} goalTitle={goalTitle} loops={ready?.loops ?? []} supported={ready?.loopsSupported ?? false}
           busy={busy} open={loopDialog} onOpen={setLoopDialog} defaultName={goalTitle} run={run} onChanged={() => onChanged?.()} />
@@ -532,19 +556,21 @@ function GoalSurfaceRenderer({ api, surfaceEvent, hostId = null, token, goalId, 
         refused={ready?.refused ?? null} writable={!!ready?.writable} busy={busy}
         onSaved={handleInspectorSaved} />
     </div>}
-    {summary && <div className="gs-count">{summary}</div>}
+    {!overview && summary && <div className="gs-count">{summary}</div>}
     {projection && ready?.exploration && renderExploration && !issues.length ? <>
-      <GoalSurfaceCanvas surface={projection.surface} ctx={{
-        data: projection.dataModel, detail: ready.detail, writable: false, busy, busyAction: null, run,
-      }} fallback={content} />
-      <button type="button" className="gs-tool gs-explore" aria-expanded={exploring}
-        onClick={() => setExploring(value => !value)}>{t('loopx.home.explore')}</button>
+      <div className="goal-home-monitoring" hidden={!more}>{content}</div>
       {exploring && renderExploration(ready.exploration, ready.unobserved ? { goal: ready.document.dataModel.goal } : ready.document.dataModel, ready.previous)}
-      <details className="goal-home-monitoring">
-        <summary>{t('loopx.home.monitoring')}</summary>
-        {content}
-      </details>
-    </> : content}
+      {!exploring && wrapOverview(<GoalSurfaceCanvas surface={projection.surface} ctx={{
+        data: projection.dataModel, detail: ready.detail, editorial: !!overview, core, writable: false, busy, busyAction: null, run,
+      }} fallback={content} />)}
+    </> : wrapOverview(content)}
+    {ready && !ready.refused && <footer className="gs-caption">
+      {ready.live && ready.detail && <span>{t(document?.source === 'agent_override' ? 'loopx.home.cached' : 'loopx.home.live')}</span>}
+      {canGenerate && <button type="button" data-testid="goal-surface-regenerate"
+        aria-label={t('a2ui.action.regenerate_surface')} disabled={busy} onClick={() => void generate()}>
+        {t('a2ui.action.regenerate_surface')}
+      </button>}
+    </footer>}
     {ready?.emptyLocal && !(ready.exploration && renderExploration) && <button type="button" className="ghost" onClick={onClassic}>
       {t('loopx.tabOverview')} · {t('loopx.home.explore')}
     </button>}

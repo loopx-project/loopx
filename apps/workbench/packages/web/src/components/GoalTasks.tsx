@@ -27,6 +27,7 @@ import {
   type TodoMutationKind,
 } from '../loopx/tasks';
 import { failureLabel, loopxFailureOf, type LoopxStatusFailure } from '../loopx/status';
+import { goalDisplayTitle } from '../loopx/goal-summary';
 import { Popover } from './Popover';
 import { IconCheck, IconChevron } from './icons';
 import {
@@ -218,7 +219,7 @@ function CreateTodoPanel({
           <select value={prereqId} onChange={e => { setPrereqId(e.target.value); resetPreview(); }}>
             <option value="">{t('loopx.tasks.create.dependsOnNone')}</option>
             {knownTasks.map(item => (
-              <option key={`${item.role}:${item.id}`} value={item.id}>{item.title} ({item.id})</option>
+              <option key={`${item.role}:${item.id}`} value={item.id}>{goalDisplayTitle(item.title)} ({item.id})</option>
             ))}
           </select>
         </label>
@@ -392,7 +393,7 @@ function CompletedHistoryPanel({
                     data-history-todo={item.id}
                     onClick={() => onInspect(item.id, item.role)}
                   >
-                    <strong>{item.title}</strong>
+                    <strong>{goalDisplayTitle(item.title)}</strong>
                     <small>
                       {item.priority ? <span className={`goal-task-priority is-${item.priority.toLowerCase()}`}>{item.priority}</span> : null}
                       <span>{item.owner ?? t('loopx.tasks.unassigned')}</span>
@@ -476,7 +477,7 @@ function TaskCard({
 
   return <div className={`goal-task is-${task.state}${expanded ? ' is-expanded' : ''}`} data-task-id={task.id} data-role={task.role}>
     <button type="button" className="goal-task-main" aria-expanded={expanded} onClick={onToggle}>
-      <strong>{task.title}</strong>
+      <strong>{goalDisplayTitle(task.title)}</strong>
       <small>
         {task.priority ? <span className={`goal-task-priority is-${task.priority.toLowerCase()}`}>{task.priority}</span> : null}
         <span className={`goal-task-state is-${task.state}`}>{task.role === 'user' && task.state === 'open' ? t('loopx.tasks.needsYou') : t(`loopx.tasks.state.${task.state}`)}</span>
@@ -487,7 +488,7 @@ function TaskCard({
         {task.dependsOn.length > 0 ? <span className="goal-task-dep-pill">{t('loopx.tasks.dependsCount', task.dependsOn.length)}</span> : null}
         {task.blocks.length > 0 ? <span className="goal-task-dep-pill">{t('loopx.tasks.blocksCount', task.blocks.length)}</span> : null}
       </small>
-      {reason ? <span className="goal-task-reason">{reason}</span> : null}
+      {reason ? <span className="goal-task-reason">{goalDisplayTitle(reason)}</span> : null}
     </button>
 
     <div className="goal-task-actions" data-slot="task-actions">

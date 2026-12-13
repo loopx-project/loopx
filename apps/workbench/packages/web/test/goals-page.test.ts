@@ -202,7 +202,9 @@ test('needs-you parity and reader hashes survive reloads including the Goal stew
   assert.doesNotMatch(backStrip, /readerGoalId/);
   assert.match(appSource, /readerGoalId \|\| fromGoalsThread \? \(\s*<button[^>]+goal-reader-back[^>]+onClick=\{openGoalsPage\}/);
   const homeStyles = readFileSync(new URL('../src/components/goal-home.css', import.meta.url), 'utf8');
-  assert.match(homeStyles, /\.managed-goal-page \.goal-home-hero h2\) > \.topbar \[data-goal-title\] \{ display: none/);
+  assert.match(homeStyles, /\.topbar:has\(\.goal-reader-tools\)[^{]*\{[^}]*height: calc\(48px[^}]*flex-wrap: nowrap/);
+  assert.match(appSource, /goal-reader-tools" ref=\{setGoalTools\}[\s\S]*?managed-goal-open-main/);
+  assert.doesNotMatch(homeStyles, /\[data-goal-title\] \{ display: none/);
   assert.match(appSource, /onSectionChange=\{view === 'goals' \? \(nextSection\) => \{[\s\S]*?syncGoalReaderSection\(prev, readerGoalId, nextSection\)/);
 
   assert.deepEqual(legacyGoalRoute(goalReaderHash('g-1', 'steward')), { goalId: 'g-1', section: 'steward' });
@@ -462,4 +464,23 @@ test('only live work runs, and noisy idle titles remain searchable alongside the
   assert.equal(match.goal.title, title);
   assert.equal(match.summary, 'PR #42 checks passed');
   assert.equal(match.updatedAt, '2026-04-02T12:00:00Z');
+});
+
+test('Goal cards compact paths before comparing titles and next steps, preserving the searchable raw goal', () => {
+  const title = '/workspace/demo/docs/HANDOFF.md Review the release';
+  const item = sampleGoal({ goalId: 'demo', title, objective: title });
+  const next = (nextAction: string) => buildGoalsDirectory([item], [sampleAttention({ goalId: 'demo', nextAction })], [])[0];
+  const repeated = next('[P1] 推进目标：' + title);
+  assert.equal(repeated.title, 'HANDOFF.md Review the release');
+  assert.equal(repeated.summary, null);
+  assert.equal(repeated.goal.title, title);
+  const partial = { ...item, title: '/workspace/demo/docs/HANDOFF.md Review…' };
+  const [expanded] = buildGoalsDirectory([partial], [sampleAttention({ goalId: 'demo', nextAction: '[P1] Advance goal: ' + title })], []);
+  assert.equal(expanded.title, 'HANDOFF.md Review the release');
+  assert.equal(expanded.summary, null);
+  assert.equal(isRedundantGoalSummary('HANDOFF.md Review…', 'HANDOFF.md Review the release'), true);
+  assert.equal(isRedundantGoalSummary('HANDOFF.md Review', 'HANDOFF.md Review the release'), false);
+  assert.equal(next('[P1] 推进目标直到满足：检查 /workspace/demo/report.md').summary, '检查 report.md');
+  assert.equal(next('Compare /workspace/demo/a.md and /workspace/demo/b.md').summary, 'Compare a.md and b.md');
+  assert.equal(next('See https://example.org/docs/review').summary, 'See https://example.org/docs/review');
 });

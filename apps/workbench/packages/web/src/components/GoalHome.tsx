@@ -6,7 +6,7 @@ import { formatNumber, t } from '../i18n';
 import type { AcceptanceTreeView } from '../loopx/acceptance';
 import type { LoopxGoalDetail } from '../loopx/goal-detail';
 import { homeBasis, goalHome, type Direction, type HomeDestination, type HomeScene, type HomeTarget } from '../loopx/goal-home';
-import { goalStatusInfo } from '../loopx/goal-summary';
+import { compactGoalText, goalStatusInfo } from '../loopx/goal-summary';
 import { readObjectiveRevision, type GoalObjectiveRevision } from '../loopx/governance';
 import type { LoopxGoal } from '../loopx/status';
 import { DialogSurface } from './Dialog';
@@ -60,7 +60,7 @@ function SolutionLines({ comparison, trialId }: { comparison: Direction; trialId
 
 const metricNumber = (value: number) => formatNumber(value, { maximumSignificantDigits: 15 });
 
-function draftQuestion({ objective, title, reason, source, evidence, basis }: Direction) {
+export function draftQuestion({ objective, title, reason, source, evidence, basis }: Direction) {
   let question = t('loopx.home.question', objective || '', title, reason);
   if (evidence && !question.includes(evidence)) question += '\n\n' + source + '\n' + evidence;
   const finding = basis?.evidence?.[0];
@@ -102,7 +102,7 @@ export function ExplorationDraft({ direction, objective, initialEdit, onClose }:
   </HomeDialog>;
 }
 
-function GoalSource({ token, goalId, summary }: { token?: string; goalId: string; summary?: string | null }) {
+export function GoalSource({ token, goalId, summary }: { token?: string; goalId: string; summary?: string | null }) {
   const [read, setRead] = useState<{ revision?: GoalObjectiveRevision | null; error?: boolean }>({});
   const [attempt, setAttempt] = useState(0);
   useEffect(() => {
@@ -252,8 +252,8 @@ export function GoalHome({ token, goalId, detail, goal, tree, observations, prev
           <span className={`loopx-status-pill is-${status.tone}`}>{status.tone === 'attention' && detail && detail.userTodos.open > 1
             ? t('loopx.distance.blocker.userTodos', detail.userTodos.open) : status.label}</span>}
       </div>
-      {heading && <h2>{heading}</h2>}
-      {!objective ? <p>{t('loopx.home.missing')}</p> : heading !== objective && <p>{objective}</p>}
+      {heading && <h2>{compactGoalText(heading)}</h2>}
+      {!objective ? <p>{t('loopx.home.missing')}</p> : heading !== objective && <p>{compactGoalText(objective)}</p>}
     </header>
     {detail && <div className="goal-home-body">
       <section className="goal-home-focus">
@@ -267,8 +267,8 @@ export function GoalHome({ token, goalId, detail, goal, tree, observations, prev
         {past ? <Basis data={past} expanded /> : <>
           <div className="goal-home-step" aria-live="polite">
             <div key={current?.id} className="goal-home-summary">
-              <h3>{current?.title || t('loopx.home.noNext')}</h3>
-              {current?.trials ? <SolutionLines comparison={current} /> : current && <p>{current.reason}</p>}
+              <h3>{current?.title ? compactGoalText(current.title) : t('loopx.home.noNext')}</h3>
+              {current?.trials ? <SolutionLines comparison={current} /> : current && <p>{compactGoalText(current.reason)}</p>}
               {gap?.evidenceRequired && <p className="goal-home-required"><strong>{t('loopx.accept.required')}</strong> {gap.evidenceRequired}</p>}
               {chosen && <small>{t('loopx.home.chosen')}</small>}
             </div>
@@ -296,7 +296,7 @@ export function GoalHome({ token, goalId, detail, goal, tree, observations, prev
           </div>
           {completed && current?.task?.role === 'agent' && <button type="button" className="goal-home-done"
             onClick={() => onOpen('tasks', { task: { todoId: completed.id, role: 'agent' } })}>
-            <span>{t('loopx.tasks.state.done')}</span><b>{completed.text}</b><IconChevronRight size={14} />
+            <span>{t('loopx.tasks.state.done')}</span><b>{compactGoalText(completed.text)}</b><IconChevronRight size={14} />
           </button>}
           <div className="goal-home-links">
             {current?.basis && <Basis key={current.id} data={current.basis} trialId={current.trialId} />}
@@ -321,10 +321,10 @@ export function GoalHome({ token, goalId, detail, goal, tree, observations, prev
           {visible.map(row => <button key={row.id} type="button" aria-haspopup="dialog"
             onClick={() => setDialog(row.trials?.includes(current) ? current.id : row.id)}>
             <IdeaArt row={row} />
-            <span><b>{row.title}</b>
+            <span><b>{compactGoalText(row.title)}</b>
               {row.trials && <SolutionLines comparison={row} trialId={preview?.trialId ?? current?.trialId} />}
               {draftEdits[row.id] !== undefined ? <small>{t('loopx.home.saved')}</small>
-                : !row.trials && row.reason !== row.source && <small>{row.reason}</small>}
+                : !row.trials && row.reason !== row.source && <small>{compactGoalText(row.reason)}</small>}
             </span><IconChevronRight size={16} />
           </button>)}
         </div>

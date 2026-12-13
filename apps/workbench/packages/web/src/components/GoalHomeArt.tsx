@@ -9,6 +9,19 @@ const ridges = [
   'M-8 238C140 188 253 240 379 182S480 141 568 144',
 ];
 
+export const GoalHorizon = memo(function GoalHorizon() {
+  return <svg className="gs-horizon" aria-hidden="true" viewBox="0 -12 560 230" fill="none">
+    <circle cx="433" cy="78" r="51" fill="var(--goal-paper)" opacity=".8" />
+    {[61, 72, 84, 97].map(r => <circle key={r} cx="433" cy="78" r={r} stroke="currentColor" opacity=".14" />)}
+    <path d="M427 52q7-2 10 3 2-6 9-7m13-16q5-1 7 3 2-5 7-5m-73 40q6-1 8 3 1-5 7-6" stroke="currentColor" strokeWidth="2" opacity=".85" />
+    {ridges.map((d, layer) => <g key={d}>
+      <path d={d + 'V250H-8Z'} fill="var(--gs-sky)" />
+      <path d={d + 'V250H-8Z'} fill="currentColor" opacity={.13 + layer * .115} />
+      {[0, 6, 13, 21, 30, 40, 51, 63].map(y => <path key={y} d={d} transform={'translate(0 ' + y + ')'} stroke="var(--goal-paper)" opacity=".48" />)}
+    </g>)}
+  </svg>;
+});
+
 /** The landmark names the kind of work. Neither its position nor the trail measures progress. */
 function Landmark({ scene }: { scene: HomeScene }) {
   switch (scene) {
