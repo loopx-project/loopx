@@ -1,4 +1,4 @@
-"""Opt-in generic CLI recovery from an original Host's private receipt."""
+"""Opt-in Host recovery from a private dispatch capture."""
 
 from __future__ import annotations
 
@@ -31,9 +31,13 @@ _MAX_CAPTURE_BYTES = 6 * MAX_DISPATCH_BYTES + 4096
 def require_host_recovery_support(
     plan: Mapping[str, Any], host: Mapping[str, Any], *, host_runner: object, task_validator: object,
 ) -> None:
-    if (host_runner is not None or host.get("kind") != "generic-cli" or task_validator is None
+    from .executor import LaunchFinalizingHostRunner
+
+    direct = host.get("kind") == "codex-cli" and isinstance(host_runner, LaunchFinalizingHostRunner)
+    generic = host.get("kind") == "generic-cli" and host_runner is None
+    if (not (generic or direct) or task_validator is None
             or plan.get("schema_version") != COMPLETE_TURN_PLAN_SCHEMA_VERSION):
-        raise ValueError("Host receipt recovery requires a complete generic-cli Turn and an independent validator")
+        raise ValueError("Host receipt recovery requires a complete supported Turn and an independent validator")
     private_capture_uid()
 
 
@@ -42,19 +46,23 @@ class GenericHostRecoveryDescriptor:
     """Trusted argv prefix for read-only lookup. Core appends the original Turn key."""
 
     argv: tuple[str, ...]
+    validator: str | None = None
 
     @classmethod
-    def parse(cls, raw: str) -> GenericHostRecoveryDescriptor:
+    def parse(cls, raw: str, *, validator: str | None = None) -> GenericHostRecoveryDescriptor:
         value = json.loads(raw)
         if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
             raise ValueError("--host-recovery-command-json must be a JSON string array")
         # Keep room for the Turn key, which the operator cannot replace.
         if not value:
             raise ValueError("--host-recovery-command-json must contain a command")
-        return cls(tuple(normalize_host_argv([*value, "turn-key"])[:-1]))
+        return cls(tuple(normalize_host_argv([*value, "turn-key"])[:-1]), validator)
 
     def binding(self, project: Path) -> str:
-        return _digest(json.dumps([self.argv, str(project.resolve())], ensure_ascii=True))
+        parts = [self.argv, str(project.resolve())]
+        if self.validator is not None:
+            parts.append(self.validator)
+        return _digest(json.dumps(parts, ensure_ascii=True))
 
 
 def prepare_host_invocation(
@@ -155,6 +163,7 @@ def record_host_dispatch(
 def recover_host_candidate(
     path: Path, *, turn_key: str, attempt: object, binding: object, argv: Sequence[str] | None,
     descriptor: GenericHostRecoveryDescriptor, project: Path, timeout_seconds: float | None,
+    codex: bool = False,
 ) -> dict[str, Any] | None:
     if not isinstance(attempt, int) or isinstance(attempt, bool) or attempt < 1:
         return None
@@ -196,6 +205,18 @@ def recover_host_candidate(
         if process["outcome"] != "exited" or process["returncode"] != 0 or not process["output_complete"]:
             return None
         response = _strict_object("".join(output))
+        if codex:
+            # A trusted, pre-bound verifier must independently witness both
+            # termination and absence of effects for this exact dispatch.
+            witness = _strict_object(request)
+            digest = witness.get("native_session_sha256")
+            if (witness.get("turn_key") == turn_key and witness.get("attempt") == attempt
+                    and isinstance(digest, str) and BARE_SHA256_PATTERN.fullmatch(digest)
+                    and set(response) == {"dispatch_sha256", "host_stopped", "effects_absent"}
+                    and response["dispatch_sha256"] == _digest(request)
+                    and response["host_stopped"] is True and response["effects_absent"] is True):
+                return witness
+            return None
         if set(response) == {"ok", "candidate"} and response["ok"] is True:
             candidate = response["candidate"]
             if isinstance(candidate, dict):

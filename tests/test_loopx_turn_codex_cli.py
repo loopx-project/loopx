@@ -112,6 +112,42 @@ def _request(
     }
 
 
+@pytest.mark.skipif(os.name != "posix", reason="private dispatch requires POSIX ownership")
+def test_codex_dispatch_requires_bound_effect_free_witness(tmp_path):
+    from loopx.control_plane.turn_driver.host_recovery import (
+        GenericHostRecoveryDescriptor, capture_host_dispatch, recover_host_candidate,
+    )
+
+    path = tmp_path / "turn.json"
+    probe = """
+import hashlib, json, sys
+from pathlib import Path
+data = sys.stdin.buffer.read()
+assert json.loads(data)['turn_key'] == sys.argv[-1]
+receipt = dict(dispatch_sha256=hashlib.sha256(data).hexdigest(), host_stopped=True, effects_absent=True)
+receipt.update(json.loads(Path('override').read_text()))
+print(json.dumps(receipt))
+"""
+    argv = (sys.executable, "-I", "-c", probe)
+    descriptor = GenericHostRecoveryDescriptor(argv, "validator")
+    witness = dict(turn_key="key", attempt=1, native_session_sha256="a" * 64, nonce="b" * 32)
+    params = dict(path=path, turn_key="key", attempt=1, project=tmp_path, argv=["codex-cli"])
+    digest = capture_host_dispatch(**params, request=json.dumps(witness), descriptor=descriptor)
+
+    def lookup(override, validator="validator"):
+        (tmp_path / "override").write_text(json.dumps(override))
+        return recover_host_candidate(
+            **params, binding={"attempt": 1, "sha256": digest}, timeout_seconds=10,
+            descriptor=GenericHostRecoveryDescriptor(argv, validator), codex=True,
+        )
+
+    assert lookup({}, validator="changed") is None
+    for invalid in ({"host_stopped": False}, {"effects_absent": 1}, {"dispatch_sha256": "0" * 64},
+                    {"candidate": {}}, {"effects_absent": False}):
+        assert lookup(invalid) is None
+    assert lookup({}) == witness
+
+
 def _session_files(runtime_root: Path) -> list[Path]:
     # Session authority is a SHA-256 filename; lock diagnostics are not sessions.
     return [

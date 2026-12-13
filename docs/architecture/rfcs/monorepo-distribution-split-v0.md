@@ -685,6 +685,18 @@ defaults or a new LoopX model loop. Pinned sources are in Appendix C.
 
 ## 7. Safety, privacy, and compatibility
 
+R1 direct Codex recovery is opt-in. Supply the same trusted read-only
+`--host-recovery-command-json` prefix and independent `--validation-command-json`
+at dispatch and explicit `--resume-turn-key` with `--retry-failed-turn`. Before
+the prompt, Core stores the native Session and a private dispatch capture.
+The probe receives the Turn key as its last argument and JSON on stdin with
+`turn_key`, `attempt`, `nonce` and `native_session_sha256`. Only return
+`{"dispatch_sha256":"<SHA-256 of exact stdin>","host_stopped":true,"effects_absent":true}`
+after independently establishing termination and absence of effects, including
+external effects. Otherwise fail closed. Session presence alone cannot establish
+either fact. A permitted retry still requires normal admission and validation.
+Omit the probe on new Turns to disable this path.
+
 Ordinary C1 composition and replay use shared Explore guidance and exact
 context references. An empty read with graph and planning disabled returns
 the existing disabled view before loading the graph projector. A scoped

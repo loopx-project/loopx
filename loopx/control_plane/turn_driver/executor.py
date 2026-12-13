@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import secrets
 from contextlib import AbstractContextManager, nullcontext
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -98,6 +99,7 @@ from .recovery import (
     CLI_START_REPLAY_GUIDANCE,
     CliStartReplay,
     accept_recovered_host_result,
+    assess_existing_turn_recovery,
     assess_locked_turn_recovery,
     build_turn_recovery_audit,
     host_attempt_requirements,
@@ -201,10 +203,10 @@ JournalPersist = Callable[[Mapping[str, Any]], None]
 class LaunchFinalizingHostRunner:
     """A built-in Host that can finalize its request inside its launch guard."""
 
-    run: Callable[[Mapping[str, Any], HostRequestFinalizer | None], dict[str, Any]]
+    run: Callable[[Mapping[str, Any], HostRequestFinalizer | None, Callable[[str], None] | None], dict[str, Any]]
 
     def __call__(self, request: Mapping[str, Any]) -> dict[str, Any]:
-        return self.run(request, None)
+        return self.run(request, None, None)
 
 
 @dataclass(frozen=True)
@@ -816,6 +818,7 @@ def _run_host_runner(
     finalize_request: HostRequestFinalizer | None = None,
     record_role_observation: Callable[[Mapping[str, Any]], None] | None = None,
     role_receipt_remediation: RoleReceiptRemediation | None = None,
+    checkpoint: Callable[[str], None] | None = None,
 ) -> dict[str, Any]:
     if isinstance(runner, JournaledRoleHostRunner):
         if (finalize_request is not None or record_role_observation is None
@@ -823,7 +826,7 @@ def _run_host_runner(
             raise ValueError("native role preview requires the original captured Turn and journal")
         invoke = partial(runner.run, request, record_role_observation, role_receipt_remediation)
     elif isinstance(runner, LaunchFinalizingHostRunner):
-        invoke = partial(runner.run, request, finalize_request)
+        invoke = partial(runner.run, request, finalize_request, checkpoint)
     else:
         if finalize_request is not None:
             request = finalize_request(request)
@@ -997,6 +1000,7 @@ def _host_result_stage(
                         request,
                         runner=host_runner,
                         finalize_request=finalize_request,
+                        checkpoint=capture_dispatch,
                         **({
                             "record_role_observation": record_role_observation,
                             "role_receipt_remediation": role_receipt_remediation,
@@ -1749,6 +1753,8 @@ def run_loopx_turn_once(
             )
 
             def recover_original_result() -> bool:
+                if host_recovery is not None and isinstance(host_runner, LaunchFinalizingHostRunner):
+                    return False  # Native reconciliation never supplies a synthetic Host result.
                 if host_recovery is None:
                     return _recover_original_role_result(
                         journal, plan, request, runner=host_runner,
@@ -1782,6 +1788,34 @@ def run_loopx_turn_once(
                 session_binding_resolver=session_binding_resolver,
                 recover_original_result=(lambda: False) if cli_start_replay is not None else recover_original_result,
             )
+            if (assessment.decision.get("reason") == "host_outcome_unknown" and explicit_replay
+                    and retry_failed and cli_start_replay is None and recorded_plan is not None
+                    and host_recovery is not None and isinstance(host_runner, LaunchFinalizingHostRunner)
+                    and journal.get("host") == {"executable": "built-in", "kind": "codex-cli"}
+                    and not journal.get("completed_phases") and "host_result" not in journal):
+                witness = recover_host_candidate(
+                    journal_path, turn_key=turn_key, attempt=journal.get("host_attempt_count"),
+                    binding=journal.get("host_dispatch_capture"), argv=["codex-cli"], descriptor=host_recovery,
+                    project=project, timeout_seconds=timeout_seconds, codex=True,
+                )
+                if witness is not None:
+                    # Reuse failed-attempt policy, identity and retry limits. Do
+                    # not change the original journal on any failed check.
+                    reconciled = dict(journal)
+                    failure = _host_failure(plan, kind=LoopXTurnResultKind.HOST_FAILURE, completed_phases=[],
+                                            failed_phase="host_execute", reason="codex_cli_transport_lost")
+                    record_failed_host_stage_journal(
+                        reconciled, reason=failure["reason"], receipt=failure["receipt"],
+                        result_kind=LoopXTurnResultKind.HOST_FAILURE.value, failure_kind="transport_lost",
+                        recovery_kind="resume_session", native_session_sha256=witness["native_session_sha256"],
+                        persist_journal=lambda _: None,
+                    )
+                    assessment = assess_existing_turn_recovery(
+                        reconciled, request, goal_id=goal_id, agent_id=agent_id, turn_key=turn_key,
+                        retry_failed=True, session_binding_resolver=session_binding_resolver,
+                    )
+                    if assessment.decision.get("action") == "continue":
+                        journal.update(reconciled)
             needs_host = needs_host and not original_result_recovered
             recovery_decision = assessment.decision
             action = recovery_decision.get("action")
@@ -1899,6 +1933,15 @@ def run_loopx_turn_once(
             payload["recovery"] = dict(journal["recovery_audit"])
             return payload
 
+        def checkpoint_dispatch(value: str) -> None:
+            assert host_recovery is not None
+            if isinstance(host_runner, LaunchFinalizingHostRunner):
+                value = json.dumps({"turn_key": turn_key, "attempt": journal["host_attempt_count"],
+                                    "nonce": secrets.token_hex(16),
+                                    "native_session_sha256": value}, sort_keys=True)
+            record_host_dispatch(value, journal=journal, persist_journal=persist_journal, path=journal_path,
+                                 turn_key=turn_key, argv=argv or ["codex-cli"], descriptor=host_recovery, project=project)
+
         result, completed_phases, terminal = _host_result_stage(
             plan,
             request,
@@ -1915,10 +1958,7 @@ def run_loopx_turn_once(
             effects=effects,
             confirm_start=confirm_start if reserved_start else None,
             host_launch_guard=host_launch_guard,
-            capture_dispatch=partial(
-                record_host_dispatch, journal=journal, persist_journal=persist_journal,
-                path=journal_path, turn_key=turn_key, argv=argv, descriptor=host_recovery, project=project,
-            ) if host_recovery is not None and argv is not None else None,
+            capture_dispatch=checkpoint_dispatch if host_recovery is not None and (argv is not None or host_runner is not None) else None,
             finalize_request=_host_request_finalizer(
                 host_runner, plan, request, original_request, metadata=epoch_metadata, options=quiet_options,
                 journal=journal, persist=persist_journal, journal_path=journal_path, goal_id=goal_id,
