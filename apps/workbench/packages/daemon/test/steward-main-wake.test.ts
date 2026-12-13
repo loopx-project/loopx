@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { mkdtempSync, mkdirSync, rmSync } from 'node:fs';
+import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -165,7 +166,18 @@ async function createWakeHarness(opts: HarnessOptions = {}) {
   const attachments = new AttachmentStore(dataDir);
   const dirs = new Workdirs([ws]);
   const manager = new ThreadManager(store, adapters, dirs, attachments);
-  const loopx = new LoopxService({ dataDir, adapters, dirs });
+  // Writable wake fixtures have no managed writer. Never query the developer's Core.
+  const core = createServer((req, res) => {
+    if (req.method !== 'GET' || !req.url?.startsWith('/api/chat/sessions?goal_id=')) {
+      res.writeHead(404).end();
+      return;
+    }
+    res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify({ ok: true, sessions: [] }));
+  });
+  await new Promise<void>(resolve => core.listen(0, '127.0.0.1', resolve));
+  const address = core.address();
+  assert.ok(address && typeof address === 'object');
+  const loopx = new LoopxService({ dataDir, adapters, dirs, core: new URL(`http://127.0.0.1:${address.port}`) });
   loopx.attach(manager);
   manager.loopx = loopx;
 
@@ -240,6 +252,7 @@ async function createWakeHarness(opts: HarnessOptions = {}) {
     close: async (removeDir = ownsDir) => {
       ledger.dispose();
       await manager.shutdown();
+      await new Promise<void>(resolve => core.close(() => resolve()));
       store.close();
       if (removeDir) rmSync(dir, { recursive: true, force: true });
     },
