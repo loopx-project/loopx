@@ -102,8 +102,13 @@ def read_update_bytes(url: str, *, timeout: float = 10, accept: str = "*/*") -> 
 
 
 def read_json(url: str) -> dict[str, Any]:
+    accept = (
+        "application/vnd.github+json"
+        if urlsplit(url).hostname == "api.github.com"
+        else "application/json"
+    )
     try:
-        result = json.loads(read_update_bytes(url, accept="application/json"))
+        result = json.loads(read_update_bytes(url, accept=accept))
     except (OSError, ValueError, HTTPException) as exc:
         # Do not echo proxy credentials, signed URLs or response bodies.
         raise ValueError("Update metadata unavailable; retry online or explicitly use --source") from exc
@@ -186,8 +191,15 @@ def verify_runtime_installation_qualification(
         raise ValueError("Qualified runtime bytes differ from the candidate")
 
 
+def _is_valid_repo_slug(repo: object) -> bool:
+    if not isinstance(repo, str) or not REPOSITORY_PATTERN.fullmatch(repo):
+        return False
+    owner, _, name = repo.partition("/")
+    return owner not in {".", ".."} and name not in {".", ".."}
+
+
 def resolve_artifact(repo: str, ref: str) -> dict[str, Any]:
-    if not REPOSITORY_PATTERN.fullmatch(repo):
+    if not _is_valid_repo_slug(repo):
         raise ValueError("Update repo must use GitHub owner/name syntax")
     if ref == "stable":
         url = f"https://github.com/{repo}/releases/latest/download/loopx-runtime.json"
@@ -215,10 +227,58 @@ def resolve_artifact(repo: str, ref: str) -> dict[str, Any]:
     return validate_manifest(metadata, revision=ref if SHA.fullmatch(ref) else None)
 
 
+def _should_retry_compare_via_gh(exc: ValueError) -> bool:
+    cause = exc.__cause__
+    if isinstance(cause, HTTPError):
+        return cause.code in {403, 429, 500, 502, 503, 504}
+    return isinstance(cause, (OSError, HTTPException))
+
+
+def _read_github_compare_via_gh(repo: str, current: str, target: str) -> dict[str, Any] | None:
+    """Recover rate-limited public ancestry reads through an existing GitHub CLI session."""
+    if not (
+        _is_valid_repo_slug(repo)
+        and SHA.fullmatch(current)
+        and SHA.fullmatch(target)
+    ):
+        return None
+    path = f"repos/{repo}/compare/{current}...{target}?per_page=1&page=2"
+    try:
+        # Never start an interactive login or let GH_HOST redirect the read to another host.
+        result = subprocess.run(
+            [
+                "gh", "api",
+                "--hostname", "github.com",
+                "--method", "GET",
+                "--header", "Accept: application/vnd.github+json",
+                path,
+            ],
+            env={**os.environ, "GH_PROMPT_DISABLED": "1"},
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=5,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if result.returncode != 0 or len(result.stdout.encode("utf-8")) > MAX_MANIFEST:
+        return None
+    try:
+        value = json.loads(result.stdout)
+    except ValueError:
+        return None
+    return value if isinstance(value, dict) else None
+
+
 def target_direction(repo: str, current: str | None, target: str) -> str:
     if current == target:
         return "identical"
-    if not SHA.fullmatch(current or ""):
+    if not (
+        _is_valid_repo_slug(repo)
+        and SHA.fullmatch(current or "")
+        and SHA.fullmatch(target or "")
+    ):
         return "unknown"
     try:
         # Comparison status is present on every page. Changed-file patches
@@ -227,9 +287,11 @@ def target_direction(repo: str, current: str | None, target: str) -> str:
         value = read_json(
             f"https://api.github.com/repos/{repo}/compare/{current}...{target}?per_page=1&page=2"
         )
-        return str(value.get("status")) if value.get("status") in {"ahead", "behind", "diverged", "identical"} else "unknown"
-    except ValueError:
-        return "unknown"
+    except ValueError as exc:
+        value = _read_github_compare_via_gh(repo, current, target) if _should_retry_compare_via_gh(exc) else None
+        if value is None:
+            return "unknown"
+    return str(value.get("status")) if value.get("status") in {"ahead", "behind", "diverged", "identical"} else "unknown"
 
 
 def cache_root() -> Path:
@@ -499,8 +561,15 @@ def main() -> int:
         selected_repo = args.repo or (os.environ.get("LOOPX_REPO") if os.environ.get("LOOPX_UPDATE_REPO_EXPLICIT") == "1" else None) or installed.get("repo") or "loopx-project/loopx"
         selected_ref = args.ref or (os.environ.get("LOOPX_REF") if os.environ.get("LOOPX_UPDATE_REF_EXPLICIT") == "1" else None) or installed.get("ref") or "stable"
         manifest = resolve_artifact(selected_repo, selected_ref)
-        if installed and target_direction(selected_repo, installed.get("git_commit"), manifest["source_revision"]) not in {"ahead", "identical"} and os.environ.get("LOOPX_ALLOW_DOWNGRADE") != "1":
-            raise ValueError("Older, diverged or unverified target; inspect it before explicitly setting LOOPX_ALLOW_DOWNGRADE=1")
+        if installed:
+            installed_commit = installed.get("git_commit")
+            direction = target_direction(selected_repo, installed_commit, manifest["source_revision"])
+            if direction not in {"ahead", "identical"} and os.environ.get("LOOPX_ALLOW_DOWNGRADE") != "1":
+                if direction == "behind":
+                    raise ValueError("Target is older than the installed commit (downgrade); inspect it before explicitly setting LOOPX_ALLOW_DOWNGRADE=1")
+                if direction == "diverged":
+                    raise ValueError("Target diverged from the installed commit; inspect both revisions before explicitly setting LOOPX_ALLOW_DOWNGRADE=1")
+                raise ValueError("Target lineage could not be verified against GitHub (missing commit SHA, API unavailable, or rate-limited); retry online, authenticate `gh`, or explicitly set LOOPX_ALLOW_DOWNGRADE=1 after inspecting the target")
         env = dict(os.environ, LOOPX_REPO=selected_repo, LOOPX_REF=selected_ref, LOOPX_UPDATE_CHANNEL=selected_ref, LOOPX_UPDATE_EVENTS="1")
         result, _ = install_artifact(manifest, env=env,
             timeout_seconds=int(os.environ.get("LOOPX_INSTALLER_TIMEOUT_SECONDS", "600")), progress=report)

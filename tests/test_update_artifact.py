@@ -293,6 +293,110 @@ def test_direction_preserves_unknown_and_identical_without_relaxing_metadata_lim
     assert update.target_direction("example/loopx", "a" * 40, "b" * 40) == "unknown"
 
 
+@pytest.mark.parametrize("cause_kind", ["http_403", "http_429", "http_503", "os_error"])
+def test_direction_falls_back_to_gh_api_on_rate_limit_or_transport_failure(monkeypatch, cause_kind):
+    from urllib.error import HTTPError
+
+    def fail_anonymous(url):
+        if cause_kind.startswith("http_"):
+            code = int(cause_kind.split("_")[1])
+            raise ValueError("Update metadata unavailable") from HTTPError(url, code, "rate limited", None, None)
+        raise ValueError("Update metadata unavailable") from OSError("temporary transport error")
+
+    recorded = []
+
+    def fake_run(cmd, **kwargs):
+        recorded.append((cmd, kwargs))
+        return subprocess.CompletedProcess(cmd, 0, json.dumps({"status": "ahead"}), "")
+
+    monkeypatch.setattr(update, "read_json", fail_anonymous)
+    monkeypatch.setattr(update.subprocess, "run", fake_run)
+    assert update.target_direction("example/loopx", "a" * 40, "b" * 40) == "ahead"
+    assert len(recorded) == 1
+    cmd, kwargs = recorded[0]
+    assert cmd == [
+        "gh", "api",
+        "--hostname", "github.com",
+        "--method", "GET",
+        "--header", "Accept: application/vnd.github+json",
+        f"repos/example/loopx/compare/{'a' * 40}...{'b' * 40}?per_page=1&page=2",
+    ]
+    assert kwargs["env"]["GH_PROMPT_DISABLED"] == "1"
+
+
+def test_direction_does_not_retry_gh_on_non_retryable_or_authoritative_results(monkeypatch):
+    from urllib.error import HTTPError
+
+    gh_calls = []
+
+    def fail_if_gh(*args, **kwargs):
+        gh_calls.append((args, kwargs))
+        raise AssertionError("gh api fallback must not run for this case")
+
+    monkeypatch.setattr(update.subprocess, "run", fail_if_gh)
+
+    # Authoritative non-forward answers never retry under another account.
+    for relation in ("behind", "diverged"):
+        monkeypatch.setattr(update, "read_json", lambda _url, rel=relation: {"status": rel})
+        assert update.target_direction("example/loopx", "a" * 40, "b" * 40) == relation
+
+    # HTTP 404 and size-limit rejections do not bypass via gh.
+    def not_found(url):
+        raise ValueError("Update metadata unavailable") from HTTPError(url, 404, "not found", None, None)
+
+    monkeypatch.setattr(update, "read_json", not_found)
+    assert update.target_direction("example/loopx", "a" * 40, "b" * 40) == "unknown"
+
+    def oversized(_url):
+        raise ValueError("Update metadata unavailable") from ValueError("Update resource exceeds its size limit")
+
+    monkeypatch.setattr(update, "read_json", oversized)
+    assert update.target_direction("example/loopx", "a" * 40, "b" * 40) == "unknown"
+
+    # Malformed repo/revisions never touch network or subprocesses.
+    monkeypatch.setattr(update, "read_json", lambda _url: (_ for _ in ()).throw(AssertionError("no network")))
+    assert update.target_direction("../bad", "a" * 40, "b" * 40) == "unknown"
+    assert update.target_direction("example/loopx", "a" * 40, "short") == "unknown"
+    assert not gh_calls
+
+
+@pytest.mark.parametrize("mode", ["missing_gh", "nonzero", "oversized", "bad_json"])
+def test_direction_gh_fallback_fails_closed_on_errors_or_oversized_output(monkeypatch, mode):
+    from urllib.error import HTTPError
+
+    def rate_limited(url):
+        raise ValueError("Update metadata unavailable") from HTTPError(url, 403, "rate limited", None, None)
+
+    def fake_run(cmd, **_kwargs):
+        if mode == "missing_gh":
+            raise FileNotFoundError("gh")
+        if mode == "nonzero":
+            return subprocess.CompletedProcess(cmd, 1, "", "not logged in")
+        if mode == "oversized":
+            return subprocess.CompletedProcess(cmd, 0, json.dumps({"status": "ahead", "pad": "x" * update.MAX_MANIFEST}), "")
+        return subprocess.CompletedProcess(cmd, 0, "not-json", "")
+
+    monkeypatch.setattr(update, "read_json", rate_limited)
+    monkeypatch.setattr(update.subprocess, "run", fake_run)
+    assert update.target_direction("example/loopx", "a" * 40, "b" * 40) == "unknown"
+
+
+def test_read_json_uses_github_vendor_accept_header_for_api_github(monkeypatch):
+    seen = []
+
+    def fake_read(url, *, timeout=10, accept="*/*"):
+        seen.append((url, accept))
+        return b'{"ok": true}'
+
+    monkeypatch.setattr(update, "read_update_bytes", fake_read)
+    assert update.read_json("https://api.github.com/repos/example/loopx/compare/a...b") == {"ok": True}
+    assert update.read_json("https://github.com/example/loopx/releases/latest/download/loopx-runtime.json") == {"ok": True}
+    assert seen == [
+        ("https://api.github.com/repos/example/loopx/compare/a...b", "application/vnd.github+json"),
+        ("https://github.com/example/loopx/releases/latest/download/loopx-runtime.json", "application/json"),
+    ]
+
+
 @pytest.mark.parametrize("ignore_range,new_etag,wrong_range", [(False, False, False), (True, False, False), (False, True, False), (False, False, True)])
 def test_cross_invocation_resume_validates_origin_range_and_etag(tmp_path, ignore_range, new_etag, wrong_range):
     body = os.urandom(192 * 1024)
