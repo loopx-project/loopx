@@ -119,7 +119,6 @@ function evidenceForJournal(
     journalConflict(`Turn journal settlement identity is invalid: ${parsed.failure.reason}`);
   }
   const actual = parsed.value;
-  if (actual.goal_id !== expected.goal_id || actual.agent_id !== expected.agent_id) return null;
   const goalBinding = parseTurnJournalGoalBinding(journal);
   if (goalBinding.kind === "invalid") {
     journalConflict(`Turn journal GoalRef binding is invalid: ${goalBinding.violation}`);
@@ -134,15 +133,16 @@ function evidenceForJournal(
   } else if (checkLegacyBinding && goalBinding.kind !== "legacy") return null;
   const inspection = interpretTurnJournal({
     schema_version: "loopx_turn_journal_interpretation_request_v0",
-    journal, goal_id: expected.goal_id, agent_id: expected.agent_id, turn_key: turnKey,
+    journal, goal_id: actual.goal_id, agent_id: actual.agent_id, turn_key: turnKey,
     source_number_tokens: parsedSourceNumberTokens(journal, numbers),
   });
   if (!inspection.journal_consistent) {
     journalConflict(`Turn journal history is inconsistent: ${inspection.violations.join(", ")}`);
   }
-  // A matching transaction may name a contradictory settlement (or vice
-  // versa). Interpret the same owner's candidate before filtering its binding.
-  if (actual.turn_instance_id !== expected.turn_instance_id) return null;
+  // Interpret against the recorded owner first. Contradictory owner or
+  // instance fields must not turn an addressed snapshot into absence.
+  if (actual.goal_id !== expected.goal_id || actual.agent_id !== expected.agent_id ||
+      actual.turn_instance_id !== expected.turn_instance_id) return null;
   if (settlement !== null && (actual.binding_kind !== settlement.binding_kind ||
       actual.binding_id !== settlement.binding_id || actual.effect_id !== settlement.effect_id)) return null;
   return {

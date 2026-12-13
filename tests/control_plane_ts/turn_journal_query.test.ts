@@ -194,6 +194,27 @@ test("a self-consistent settlement cannot hide a different transaction instance"
   }
 });
 
+test("only an internally consistent foreign owner can be discarded as another Turn", async t => {
+  const { root, path } = await fixture(t);
+  const find = () => findTurnJournalsByInstance({
+    runtime_root: root, goal_id: "goal", agent_id: "actor", turn_instance_ids: ["unseen", "turn-7"],
+  });
+  for (const field of ["goal_id", "agent_id"] as const) {
+    const value = journal();
+    const binding = value.plan.transaction.settlement_plan.identity;
+    binding[field] = "other";
+    binding.effect_id = [binding.goal_id, binding.agent_id, binding.todo_id, binding.turn_instance_id].join(":");
+    await writeFile(path, JSON.stringify(value));
+    await assert.rejects(find(), EffectRuntimeConflictError);
+    await assert.rejects(lookup(root), EffectRuntimeConflictError);
+    value.plan.turn_envelope[field] = "other";
+    if (field === "goal_id") value.goal_id = "other";
+    await writeFile(path, JSON.stringify(value));
+    assert.deepEqual((await find()).instances.map(item => item.turn_key), [null, null]);
+    assert.deepEqual(await lookup(root), { turn_key: null });
+  }
+});
+
 test("one scan preserves separate wake and replan keys and rejects partial evidence", async t => {
   const { root, directory, path } = await fixture(t);
   const primary = selector.turn_instance_id, replan = primary + ".replan";
