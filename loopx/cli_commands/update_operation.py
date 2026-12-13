@@ -46,8 +46,12 @@ _FULL_OPERATION_ID = re.compile(r"[a-f0-9]{32}")
 _OPERATION_ID_PREFIX = re.compile(r"[a-f0-9]{8,32}")
 
 
-def _resolve_operation_id(root: Path, operation_id: str) -> str:
-    """Resolve a full 32-char operation id or an unambiguous 8..31-char hex prefix."""
+def _resolve_operation_id(root: Path, operation_id: str) -> str | None:
+    """Resolve a full 32-char operation id or an unambiguous 8..31-char hex prefix.
+
+    Returns None when a valid short prefix matches no full 32-char operation directory,
+    ensuring callers never open a non-canonical short-named directory.
+    """
     if not isinstance(operation_id, str) or not _OPERATION_ID_PREFIX.fullmatch(operation_id):
         raise ValueError("Invalid update operation id")
     if len(operation_id) == 32:
@@ -70,7 +74,7 @@ def _resolve_operation_id(root: Path, operation_id: str) -> str:
                     raise ValueError(
                         "Ambiguous update operation id prefix; provide more characters or the full 32-character id"
                     )
-    return matches[0] if len(matches) == 1 else operation_id
+    return matches[0] if len(matches) == 1 else None
 
 
 def read_operation(operation_id: str | None = None) -> dict:
@@ -80,7 +84,10 @@ def read_operation(operation_id: str | None = None) -> dict:
             operation_id = json.loads((root / f"{installation_key()}.active.json").read_text(encoding="utf-8"))["operation_id"]
         except (OSError, ValueError, KeyError):
             return {"ok": True, "status": "none", "operation_id": None}
-    operation_id = _resolve_operation_id(root, operation_id)
+    resolved_id = _resolve_operation_id(root, operation_id)
+    if resolved_id is None:
+        return {"operation_id": operation_id, "status": "unavailable", "ok": False}
+    operation_id = resolved_id
     folder = root / operation_id
     try:
         state = json.loads((folder / "status.json").read_text(encoding="utf-8"))

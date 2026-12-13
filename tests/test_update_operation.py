@@ -586,9 +586,16 @@ def test_read_operation_resolves_unique_short_prefix_and_rejects_ambiguous_or_in
     assert resolved["status"] == "succeeded"
     assert resolved["operation_id"] == op_one
 
-    # Non-matching valid-format prefix behaves like an unknown full id.
-    missing = operations.read_operation("12345678")
-    assert missing == {"operation_id": "12345678", "status": "unavailable", "ok": False}
+    # Non-matching valid-format prefix behaves like an unknown full id, even if a
+    # non-canonical short-named directory exists in the update state root.
+    bogus_short = root / "11223344"
+    bogus_short.mkdir()
+    operations.atomic_json(bogus_short / "status.json", {
+        "operation_id": "11223344", "status": "succeeded", "stage": "copy", "updated_at": time.time(),
+    })
+    operations.atomic_json(bogus_short / "result.json", {"ok": True, "changes_applied": True})
+    missing = operations.read_operation("11223344")
+    assert missing == {"operation_id": "11223344", "status": "unavailable", "ok": False}
 
     # Symlinked directories matching a prefix are never resolved.
     (root / ("abcdef01" + "4" * 24)).symlink_to(root / op_other, target_is_directory=True)

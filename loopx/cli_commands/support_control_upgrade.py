@@ -426,8 +426,7 @@ def _run_workbench_installer(
     )
     timed_out = threading.Event()
 
-    def _kill_on_timeout() -> None:
-        timed_out.set()
+    def _terminate_child() -> None:
         try:
             if os.name != "nt":
                 os.killpg(proc.pid, signal.SIGKILL)
@@ -435,6 +434,10 @@ def _run_workbench_installer(
                 proc.kill()
         except OSError:
             pass
+
+    def _kill_on_timeout() -> None:
+        timed_out.set()
+        _terminate_child()
 
     timer = threading.Timer(timeout_seconds, _kill_on_timeout)
     timer.daemon = True
@@ -450,6 +453,12 @@ def _run_workbench_installer(
         returncode = proc.wait()
     finally:
         timer.cancel()
+        if proc.poll() is None:
+            _terminate_child()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                pass
         if proc.stdout is not None:
             proc.stdout.close()
     if timed_out.is_set():

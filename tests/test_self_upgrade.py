@@ -839,6 +839,7 @@ echo daemon > packages/daemon/dist/index.js
 
 
 def test_workbench_installer_streams_sanitized_stages_and_enforces_timeout(tmp_path: Path):
+    import time
     from loopx.cli_commands import support_control_upgrade as upgrade_mod
 
     script = tmp_path / "install.sh"
@@ -882,6 +883,35 @@ def test_workbench_installer_streams_sanitized_stages_and_enforces_timeout(tmp_p
             timeout_seconds=1,
             progress=lambda _stage: None,
         )
+
+    # If the progress callback raises (e.g., disk full while writing status.json),
+    # the installer subprocess must be terminated and reaped before returning so it
+    # cannot continue mutating files after the upgrade fails.
+    marker = tmp_path / "should-not-be-written.txt"
+    callback_script = tmp_path / "callback-fail.sh"
+    callback_script.write_text(
+        "\n".join([
+            "#!/usr/bin/env bash",
+            "echo '==> Installing dependencies and building'",
+            "sleep 0.4",
+            f"echo written > '{marker}'",
+        ]) + "\n",
+        encoding="utf-8",
+    )
+
+    def fail_on_install(stage: str) -> None:
+        if stage == "Installing LoopX Workbench dependencies":
+            raise OSError("disk full")
+
+    with pytest.raises(OSError, match="disk full"):
+        upgrade_mod._run_workbench_installer(
+            ["bash", str(callback_script)],
+            env=dict(os.environ),
+            timeout_seconds=15,
+            progress=fail_on_install,
+        )
+    time.sleep(0.6)
+    assert not marker.exists()
 
 
 def test_desktop_upgrade_reports_sanitized_phase_transitions(tmp_path: Path, monkeypatch):
