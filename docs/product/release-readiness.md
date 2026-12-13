@@ -1455,10 +1455,21 @@ L3 留出基准包，无需线上模型凭据。把 `receipt-verify-tree.json` �
 
 For clean full-suite release runs, `scripts/qualify_release_commit.py` runs an
 optional changed-file preflight first (`--preflight-since`), then executes
-hardware-sized single-wave isolated pytest shards (defaulting to
-two-thirds of host CPUs capped at 12, with optional `--durations-path`,
-`--durations-out`, and fail-closed exact-commit/tree `--resume`) and reduces
-the shards into `receipt-pytest.json` with no local paths. Keep
+isolated pytest shards and reduces them into `receipt-pytest.json` with no
+local paths. By default, one wave uses half the CPUs on macOS (up to 8)
+or two-thirds elsewhere (up to 12). A lower `--max-workers` also reduces
+the automatic shard count so each worker collects the suite once.
+
+Use `--shards` to fix the partition count across retries. For example,
+`--shards 8 --max-workers 2 --resume` keeps eight groups and runs at most
+two at once. Setting only `--shards` keeps the default concurrency limit.
+Explicitly setting both options overrides that limit. Reuse requires the
+same clean commit, tree, partition and pytest selection. Keep the input
+`--durations-path` unchanged across retries and write `--durations-out` to
+a separate file. A missing or mismatched timing cache causes only that
+group to rerun when recording durations.
+
+Keep
 `scripts/qualify-doubao-model-behavior-live.py` or `scripts/qualify-deepseek-model-behavior-live.py` (`--max-workers 6` by default)
 concurrent with network/CPU lanes without mutating the clean candidate tree.
 
