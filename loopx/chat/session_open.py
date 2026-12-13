@@ -1036,7 +1036,7 @@ class ChatSessionLifecycleMixin:
             and active_id == accepted_turn_id
             and active.get("status") == "queued"
             and not active.get("upstream_turn_id")
-            and active.get("origin") != "native_loopx"
+            and (active.get("origin") != "native_loopx" or session.get("managed_agent_id"))
             or not active and session.get("parked_native_working")
         ):
             from ..capabilities.native_chat.codex_auth import conversation_account_epoch
