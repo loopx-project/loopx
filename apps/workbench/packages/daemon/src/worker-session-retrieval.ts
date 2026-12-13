@@ -372,6 +372,9 @@ interface ExtractedTurnRecord {
   touchedFiles: string[];
   toolNames: string[];
   maxExitCode: number;
+  exitCodes: number[];
+  failedCommands: string[];
+  successfulCommands: string[];
   hasError: boolean;
   lastEventRef: string;
   sourceClass: SessionSourceClass;
@@ -614,6 +617,9 @@ interface FoldedTurnAccumulator {
   touchedFiles: string[];
   toolNames: string[];
   maxExitCode: number;
+  exitCodes: number[];
+  failedCommands: string[];
+  successfulCommands: string[];
   hasError: boolean;
   openTools: PendingToolState[];
   isClosed: boolean;
@@ -870,6 +876,9 @@ function createTurnAccumulator(turnId: string, turnIndex: number, startSeq: numb
     touchedFiles: [],
     toolNames: [],
     maxExitCode: 0,
+    exitCodes: [],
+    failedCommands: [],
+    successfulCommands: [],
     hasError: false,
     openTools: [],
     isClosed: false,
@@ -998,6 +1007,14 @@ function flushPendingToolIntoAccumulator(acc: FoldedTurnAccumulator, state: Pend
 
   const outcome = classifyToolOutcome(state);
   const ec = outcome.exitCode;
+  // A status or diagnostic may imply failure without observing a numeric exit.
+  const observed = state.explicitExitCode;
+  if (observed !== undefined && !acc.exitCodes.includes(observed)) acc.exitCodes.push(observed);
+  if (state.ended && cmd.trim() && observed !== undefined) {
+    const keys = outcome.isFailure ? acc.failedCommands : acc.successfulCommands;
+    const key = createHash('sha256').update(JSON.stringify([toolName, cmd, state.files])).digest('hex');
+    if (keys.length < 32 && !keys.includes(key)) keys.push(key);
+  }
   if (ec > acc.maxExitCode) acc.maxExitCode = ec;
 
   const isFailure = outcome.isFailure;
@@ -1151,6 +1168,9 @@ function finalizeTurnAccumulator(
     toolIntents: [...sourceAcc.toolIntents],
     errorSigs: [...sourceAcc.errorSigs],
     touchedFiles: [...sourceAcc.touchedFiles],
+    exitCodes: [...sourceAcc.exitCodes],
+    failedCommands: [...sourceAcc.failedCommands],
+    successfulCommands: [...sourceAcc.successfulCommands],
     toolNames: [...sourceAcc.toolNames],
     openTools: [...sourceAcc.openTools],
   };
@@ -1183,6 +1203,9 @@ function finalizeTurnAccumulator(
     toolIntent: redactedTools,
     errorSignature: redactedErrors,
     touchedFiles: redactedFiles,
+    exitCodes: [...acc.exitCodes],
+    failedCommands: [...acc.failedCommands],
+    successfulCommands: [...acc.successfulCommands],
     toolNames: acc.toolNames,
     maxExitCode: acc.maxExitCode,
     hasError: acc.hasError,
@@ -1258,6 +1281,7 @@ interface StoredTurnRow {
   touched_files: string;
   tool_names: string;
   max_exit_code: number;
+  observations: string;
   has_error: number;
   last_event_ref: string;
   redaction_categories: string;
@@ -1275,6 +1299,8 @@ function rowToExtractedRecord(r: StoredTurnRow): ExtractedTurnRecord {
   } catch {
     parsedRedactions = [];
   }
+  const observations: Pick<ExtractedTurnRecord, 'exitCodes' | 'failedCommands' | 'successfulCommands'> =
+    JSON.parse(r.observations);
   return {
     threadId: r.thread_id,
     turnId: r.turn_id,
@@ -1288,6 +1314,9 @@ function rowToExtractedRecord(r: StoredTurnRow): ExtractedTurnRecord {
     touchedFiles: r.touched_files ? r.touched_files.split(' ').filter(Boolean) : [],
     toolNames: r.tool_names ? r.tool_names.split(' ').filter(Boolean) : [],
     maxExitCode: r.max_exit_code,
+    exitCodes: observations.exitCodes,
+    failedCommands: observations.failedCommands,
+    successfulCommands: observations.successfulCommands,
     hasError: Boolean(r.has_error),
     lastEventRef: r.last_event_ref,
     sourceClass: 'local_indexed_history',
@@ -1344,6 +1373,7 @@ export class WorkbenchSessionRetrievalProvider implements SessionRetrievalProvid
         touched_files TEXT NOT NULL,
         tool_names TEXT NOT NULL,
         max_exit_code INTEGER NOT NULL,
+        observations TEXT NOT NULL,
         has_error INTEGER NOT NULL,
         last_event_ref TEXT NOT NULL,
         redaction_categories TEXT NOT NULL DEFAULT '[]',
@@ -1364,6 +1394,15 @@ export class WorkbenchSessionRetrievalProvider implements SessionRetrievalProvid
     const cols = db.prepare('PRAGMA table_info(worker_session_retrieval_turns)').all() as Array<{ name: string }>;
     if (!cols.some((c) => c.name === 'redaction_categories')) {
       db.exec(`ALTER TABLE worker_session_retrieval_turns ADD COLUMN redaction_categories TEXT NOT NULL DEFAULT '[]'`);
+    }
+    if (!cols.some((c) => c.name === 'observations')) {
+      // A maximum cannot recover individual exits. Replay only the derived index.
+      this.store.transaction(() => {
+        db.exec(`DELETE FROM worker_session_retrieval_grams;
+          DELETE FROM worker_session_retrieval_turns;
+          DELETE FROM worker_session_retrieval_watermarks;
+          ALTER TABLE worker_session_retrieval_turns ADD COLUMN observations TEXT NOT NULL DEFAULT '{}';`);
+      });
     }
     const wmCols = db.prepare('PRAGMA table_info(worker_session_retrieval_watermarks)').all() as Array<{ name: string }>;
     if (!wmCols.some((c) => c.name === 'scan_seq')) {
@@ -1572,14 +1611,14 @@ export class WorkbenchSessionRetrievalProvider implements SessionRetrievalProvid
       if (completedRecords.length) {
         const insertTurn = this.store.db.prepare(
           `INSERT INTO worker_session_retrieval_turns
-           (thread_id, turn_id, turn_index, ts, max_seq, turn_input, assistant_conclusion, tool_intent, error_signature, touched_files, tool_names, max_exit_code, has_error, last_event_ref, redaction_categories)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           (thread_id, turn_id, turn_index, ts, max_seq, turn_input, assistant_conclusion, tool_intent, error_signature, touched_files, tool_names, max_exit_code, observations, has_error, last_event_ref, redaction_categories)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
            ON CONFLICT(thread_id, turn_id) DO UPDATE SET
              turn_index=excluded.turn_index, ts=excluded.ts, max_seq=excluded.max_seq,
              turn_input=excluded.turn_input, assistant_conclusion=excluded.assistant_conclusion,
              tool_intent=excluded.tool_intent, error_signature=excluded.error_signature,
              touched_files=excluded.touched_files, tool_names=excluded.tool_names,
-             max_exit_code=excluded.max_exit_code, has_error=excluded.has_error,
+             max_exit_code=excluded.max_exit_code, observations=excluded.observations, has_error=excluded.has_error,
              last_event_ref=excluded.last_event_ref, redaction_categories=excluded.redaction_categories`,
         );
         const deleteGrams = this.store.db.prepare(
@@ -1602,6 +1641,7 @@ export class WorkbenchSessionRetrievalProvider implements SessionRetrievalProvid
             rec.touchedFiles.join(' '),
             rec.toolNames.join(' '),
             rec.maxExitCode,
+            JSON.stringify({ exitCodes: rec.exitCodes, failedCommands: rec.failedCommands, successfulCommands: rec.successfulCommands }),
             rec.hasError ? 1 : 0,
             rec.lastEventRef,
             JSON.stringify(rec.redactionCategories),
@@ -1828,7 +1868,7 @@ export class WorkbenchSessionRetrievalProvider implements SessionRetrievalProvid
       const rows = this.store.db
         .prepare(
           `SELECT thread_id, turn_id, turn_index, ts, max_seq, turn_input, assistant_conclusion,
-                  tool_intent, error_signature, touched_files, tool_names, max_exit_code, has_error, last_event_ref, redaction_categories
+                  tool_intent, error_signature, touched_files, tool_names, max_exit_code, observations, has_error, last_event_ref, redaction_categories
            FROM worker_session_retrieval_turns
            WHERE ${bound.clause}
            ORDER BY ts DESC, turn_index DESC
@@ -1932,7 +1972,7 @@ export class WorkbenchSessionRetrievalProvider implements SessionRetrievalProvid
       const facetClauses: string[] = [];
       const facetParams: Array<string | number> = [];
       if (facets?.exitCode !== undefined) {
-        facetClauses.push('t.max_exit_code = ?');
+        facetClauses.push("EXISTS (SELECT 1 FROM json_each(t.observations, '$.exitCodes') WHERE value = ?)");
         facetParams.push(facets.exitCode);
       }
       if (facets?.file) {
@@ -1956,7 +1996,7 @@ export class WorkbenchSessionRetrievalProvider implements SessionRetrievalProvid
         const rows = this.store.db
           .prepare(
             `SELECT t.thread_id, t.turn_id, t.turn_index, t.ts, t.max_seq, t.turn_input, t.assistant_conclusion,
-                    t.tool_intent, t.error_signature, t.touched_files, t.tool_names, t.max_exit_code, t.has_error,
+                    t.tool_intent, t.error_signature, t.touched_files, t.tool_names, t.max_exit_code, t.observations, t.has_error,
                     t.last_event_ref, t.redaction_categories
              FROM (
                SELECT thread_id, turn_id
@@ -1983,7 +2023,7 @@ export class WorkbenchSessionRetrievalProvider implements SessionRetrievalProvid
         const rows = this.store.db
           .prepare(
             `SELECT t.thread_id, t.turn_id, t.turn_index, t.ts, t.max_seq, t.turn_input, t.assistant_conclusion,
-                    t.tool_intent, t.error_signature, t.touched_files, t.tool_names, t.max_exit_code, t.has_error,
+                    t.tool_intent, t.error_signature, t.touched_files, t.tool_names, t.max_exit_code, t.observations, t.has_error,
                     t.last_event_ref, t.redaction_categories
              FROM worker_session_retrieval_turns t
              WHERE ${bound.clause}${facetWhere}
@@ -2007,7 +2047,7 @@ export class WorkbenchSessionRetrievalProvider implements SessionRetrievalProvid
     const scored: Array<{ score: number; rec: ExtractedTurnRecord }> = [];
 
     for (const rec of merged.values()) {
-      if (facets?.exitCode !== undefined && rec.maxExitCode !== facets.exitCode) continue;
+      if (facets?.exitCode !== undefined && !rec.exitCodes.includes(facets.exitCode)) continue;
       if (facets?.file) {
         const fileNeedle = facets.file.toLowerCase();
         if (!rec.touchedFiles.some((f) => f.toLowerCase().includes(fileNeedle))) continue;
@@ -2052,17 +2092,8 @@ export class WorkbenchSessionRetrievalProvider implements SessionRetrievalProvid
 
     scored.sort((a, b) => (b.score !== a.score ? b.score - a.score : b.rec.ts !== a.rec.ts ? b.rec.ts.localeCompare(a.rec.ts) : b.rec.turnIndex - a.rec.turnIndex));
 
-    const hotTailByThread = new Map<string, ExtractedTurnRecord[]>();
-    for (const rec of hotTail) {
-      let arr = hotTailByThread.get(rec.threadId);
-      if (!arr) {
-        arr = [];
-        hotTailByThread.set(rec.threadId, arr);
-      }
-      arr.push(rec);
-    }
-
     const findResolutionTurn = (rec: ExtractedTurnRecord): ExtractedTurnRecord | undefined => {
+      if (rec.isHotTail || !rec.failedCommands.length) return undefined;
       const boundTarget = targetByThread.get(rec.threadId);
       const maxSeqClause = boundTarget?.maxSeq !== undefined ? ' AND max_seq <= ?' : '';
       const params: Array<string | number> =
@@ -2070,29 +2101,17 @@ export class WorkbenchSessionRetrievalProvider implements SessionRetrievalProvid
       const cleanIndexedRows = this.store.db
         .prepare(
           `SELECT thread_id, turn_id, turn_index, ts, max_seq, turn_input, assistant_conclusion,
-                  tool_intent, error_signature, touched_files, tool_names, max_exit_code, has_error, last_event_ref, redaction_categories
+                  tool_intent, error_signature, touched_files, tool_names, max_exit_code, observations, has_error, last_event_ref, redaction_categories
            FROM worker_session_retrieval_turns
            WHERE thread_id = ? AND turn_index > ? AND has_error = 0${maxSeqClause}
            ORDER BY turn_index ASC
            LIMIT 8`,
         )
         .all(...params) as unknown as StoredTurnRow[];
-      const candidates = [
-        ...cleanIndexedRows.map(rowToExtractedRecord),
-        ...(hotTailByThread.get(rec.threadId) ?? []).filter((cand) => cand.turnIndex > rec.turnIndex && !cand.hasError),
-      ];
-      if (!candidates.length) return undefined;
-      const fileSet = new Set(rec.touchedFiles);
-      const toolSet = new Set(rec.toolNames);
-      return candidates.sort((a, b) => {
-        const aFileOverlap = a.touchedFiles.some((f) => fileSet.has(f)) ? 1 : 0;
-        const bFileOverlap = b.touchedFiles.some((f) => fileSet.has(f)) ? 1 : 0;
-        if (bFileOverlap !== aFileOverlap) return bFileOverlap - aFileOverlap;
-        const aToolOverlap = a.toolNames.some((t) => toolSet.has(t)) ? 1 : 0;
-        const bToolOverlap = b.toolNames.some((t) => toolSet.has(t)) ? 1 : 0;
-        if (bToolOverlap !== aToolOverlap) return bToolOverlap - aToolOverlap;
-        return a.turnIndex - b.turnIndex;
-      })[0];
+      // Only a completed, successful rerun of the failed command supports a link.
+      return cleanIndexedRows.map(rowToExtractedRecord).find((candidate) =>
+        rec.failedCommands.every((key) => candidate.successfulCommands.includes(key)),
+      );
     };
 
     const collapsed: Array<{ hit: WorkerSessionSearchHit; resolutionRec?: ExtractedTurnRecord; threadId: string; rawScore: number }> = [];
@@ -2694,7 +2713,7 @@ export class WorkerSessionRetrieval {
         });
       }
       const eventRef = typeof req.eventRef === 'string' ? req.eventRef.trim() : '';
-      if (!eventRef) {
+      if (!eventRef || (req.maxChars !== undefined && (!Number.isSafeInteger(req.maxChars) || req.maxChars <= 0))) {
         return makeResponse({
           status: 'scope_rejected',
           reasonCode: 'missing_scope',
@@ -2706,7 +2725,7 @@ export class WorkerSessionRetrieval {
           resultCount: 0,
         });
       }
-      const maxChars = Math.max(200, Math.min(req.maxChars ?? DEFAULT_SLICE_MAX_CHARS, HARD_SLICE_MAX_CHARS));
+      const maxChars = Math.min(req.maxChars ?? DEFAULT_SLICE_MAX_CHARS, HARD_SLICE_MAX_CHARS);
       const offset = Math.max(0, req.offset ?? 0);
       const res = this.provider.readSlice(resolved.authorizedTargets[0]!, { eventRef, offset, maxChars });
       if (!res.slice) {

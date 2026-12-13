@@ -73,8 +73,9 @@ ${toolsHelp}
 ${personalHelp}`);
   process.exit(0);
 }
+const retrievalOps = ['locate', 'timeline', 'search', 'read-slice'];
 try {
-  if (args[0] === 'session') {
+  if (args[0] === 'session' && !retrievalOps.includes(args[1])) {
     const { sessionCommand } = await import('../dist/adapters/loopx/session-reader.js');
     const result = await sessionCommand(args.slice(1));
     await new Promise(done => process.stdout.write(JSON.stringify(result) + '\n', done));
@@ -239,9 +240,6 @@ try {
 
   if (args[0] === 'session') {
     const [, operation, ...rest] = args;
-    if (!['locate', 'timeline', 'search', 'read-slice'].includes(operation)) {
-      throw new Error('Use loopx-context session locate|timeline|search|read-slice [TARGET] [options].');
-    }
     const input = { op: 'session', operation: operation === 'read-slice' ? 'read_slice' : operation };
     let scopeMode;
     if (rest[0] && !rest[0].startsWith('--')) input.target = rest.shift();
@@ -280,6 +278,7 @@ try {
       if (['exitCode', 'limit', 'offset', 'maxChars'].includes(key)) {
         const parsed = Number(value);
         if (!Number.isSafeInteger(parsed)) throw new Error(`Invalid integer for ${flag}: ${value}`);
+        if (key === 'maxChars' && parsed <= 0) throw new Error('--max-chars must be positive');
         input[key] = parsed;
       } else {
         input[key] = value;

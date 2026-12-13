@@ -413,7 +413,10 @@ test('Agent Handoff retrieval searches handover ancestors and granted thread ref
     });
     appendTurnEvents(h.store, 'prev-1', 'turn-pre-2', {
       ask: 'Apply lock fix',
-      tools: [{ id: 'tool-lock-2', name: 'edit_file', file: 'src/lock.py', exitCode: 0, output: 'Patched lock guard' }],
+      tools: [
+        { id: 'tool-lock-2', name: 'edit_file', file: 'src/lock.py', exitCode: 0, output: 'Patched lock guard' },
+        { name: 'run_command', command: 'pytest lock.py', file: 'src/lock.py', exitCode: 0 },
+      ],
       answer: 'Resolved PreHandoffLockBug_501; ready for handoff.',
     });
 
@@ -716,6 +719,15 @@ test('worker-session-retrieval handles hot-tail live turns, Tier-3 exclusion, CJ
 
     // Warm index sync
     retrieval.execute({ operation: 'timeline', scope, execute: true }, { authorizedTargets: [target] });
+
+    // Simulate the old maximum-only index with populated watermarks.
+    h.store.db.exec('ALTER TABLE worker_session_retrieval_turns DROP COLUMN observations');
+    const upgraded = new WorkerSessionRetrieval(new WorkbenchSessionRetrievalProvider(h.store));
+    const restored = upgraded.execute(
+      { operation: 'search', scope, facets: { exitCode: 1 }, execute: true },
+      { authorizedTargets: [target] },
+    );
+    assert.equal(restored.context.hits?.[0]?.repeat_count, 5);
 
     // Turn 8: Live unclosed hot-tail turn (running, NO turn.done)
     h.store.updateThread('worker-1', { status: 'running' });
@@ -1844,6 +1856,66 @@ test('live timeline queries during interleaved Codex tool lifecycles match cold 
     assert.deepEqual(incremental.exit2, coldRebuild.exit2);
     assert.deepEqual(incremental.catSlice, coldRebuild.catSlice);
     assert.deepEqual(incremental.failSlice, coldRebuild.failSlice);
+  } finally {
+    await h.close();
+  }
+});
+
+test('worker CLI preserves observed exits, verified retries and exact slice windows across replay', async () => {
+  const h = await makeControllerHarness();
+  try {
+    h.bindGoalMain('main-budget', 'budget', 'Budget');
+    createThreadRow(h.store, 'worker-budget', h.cwd, 'probe');
+    h.registerWorkerTask({
+      taskId: 'task-budget', goalId: 'budget', parentThreadId: 'main-budget',
+      workerThreadId: 'worker-budget', title: 'probe',
+    });
+    h.store.saveHubSetting(WORKER_SESSION_RETRIEVAL_SETTING_KEY, { enabled: true });
+    const cli = (op: string, ...args: string[]) =>
+      h.runMainCli('main-budget', ['session', op, 'probe', ...args, '--execute']);
+    const search = async (code: number) => (await cli('search', '--exit-code', String(code))).context.hits ?? [];
+    const turn = (id: string, opts: Parameters<typeof appendTurnEvents>[3]) =>
+      appendTurnEvents(h.store, 'worker-budget', id, opts);
+    const build = { name: 'run_command', command: 'build', file: 'index.ts', exitCode: 1 };
+    const lint = { ...build, command: 'lint', exitCode: 2 };
+    turn('mixed', { ask: 'Check', tools: [build, lint], closed: false });
+    for (const code of [1, 2]) assert.equal((await search(code))[0]?.turn_id, 'mixed');
+    h.store.appendEvent('worker-budget', 'mixed', 'turn.done', { stopReason: 'end_turn' });
+    turn('chat', { ask: 'Explain', answer: 'x'.repeat(615) });
+    turn('format', { ask: 'Format', tools: [{ ...build, command: 'format', exitCode: 0 }] });
+    turn('retry', { ask: 'Retry', tools: [build, lint].map((tool) => ({ ...tool, exitCode: 0 })), closed: false });
+    const check = async (resolved: boolean) => {
+      for (const code of [1, 2]) {
+        const hits = await search(code);
+        assert.equal(hits[0]?.turn_id, 'mixed');
+        assert.equal(hits[0]?.superseded_by_turn, resolved ? 'retry' : undefined);
+        assert.equal(hits.length, resolved ? 2 : 1);
+      }
+      const successes = (await search(0)).map((hit) => hit.turn_id).sort();
+      assert.deepEqual(successes, ['format', 'retry']);
+    };
+    await check(false);
+    h.store.appendEvent('worker-budget', 'retry', 'turn.done', { stopReason: 'end_turn' });
+    await check(true);
+    h.store.db.exec('DELETE FROM worker_session_retrieval_grams; DELETE FROM worker_session_retrieval_turns; DELETE FROM worker_session_retrieval_watermarks;');
+    await check(true);
+
+    const page = async (size: number, offset = 0) => (await cli('read-slice', '--event-ref', 'chat:turn',
+      '--max-chars', String(size), '--offset', String(offset))).context.slice!;
+    const whole = (await page(1000)).entries.map((e) => e.text).join('');
+    assert.ok(whole.includes('x'.repeat(615)));
+    for (const size of [64, 199, 200, 201]) {
+      let text = '';
+      while (text.length < whole.length) {
+        const part = await page(size, text.length);
+        const chunk = part.entries.map((e) => e.text).join('');
+        assert.ok(chunk.length > 0 && chunk.length <= size);
+        text += chunk;
+        assert.equal(part.next_offset, text.length < whole.length ? text.length : null);
+      }
+      assert.equal(text, whole);
+    }
+    for (const size of [0, -1]) await assert.rejects(page(size), /must be positive/);
   } finally {
     await h.close();
   }
