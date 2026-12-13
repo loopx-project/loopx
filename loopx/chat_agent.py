@@ -1383,21 +1383,25 @@ class CodexChatAgentSession:
         return compact_native_history(self, check=check)
 
     def steer(self, user_message: str, *, expected_turn_id: str,
-              client_message_id: str | None = None) -> str:
+              client_message_id: str | None = None,
+              attachments: list[dict[str, Any]] | None = None) -> str:
         """Inject one user message into the exact active Codex Turn."""
         if (backend := self.oar_backend) is not None and self._oar_session_key is not None:
             return backend.steer(
                 user_message,
                 expected_turn_id=expected_turn_id,
                 client_message_id=client_message_id,
+                **({"attachments": attachments} if attachments else {}),
                 error_cls=CodexChatAgentError,
                 gate_fn=_host_tool_gate,
             )
 
         text = str(user_message or "").strip()
         selected_turn_id = str(expected_turn_id or "").strip()
-        if not text or not selected_turn_id:
-            raise ValueError("steering requires a message and expected active turn id")
+        from .chat.attachments import native_attachment_inputs
+
+        if not (text or attachments) or not selected_turn_id:
+            raise ValueError("steering requires input and expected active turn id")
         result = self._request(
             "turn/steer",
             {
@@ -1406,7 +1410,7 @@ class CodexChatAgentSession:
                 **({"clientUserMessageId": client_message_id} if client_message_id is not None else {}),
                 # The native Turn already has its task and policy. Replaying
                 # the start prompt would reframe this update as a new task.
-                "input": [{"type": "text", "text": text}],
+                "input": ([{"type": "text", "text": text}] if text else []) + native_attachment_inputs(attachments),
             },
         )
         turn_id = _extract_id(result, "turn", "turnId")

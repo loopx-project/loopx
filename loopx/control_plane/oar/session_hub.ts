@@ -143,6 +143,7 @@ export interface SteerOrQueueParams {
   readonly inputId?: string;
   readonly expectedTurnId?: string;
   readonly requireSteer?: boolean;
+  readonly images?: readonly InputImage[];
 }
 
 export interface ReadRecordsParams {
@@ -193,6 +194,7 @@ interface ManagedSessionEntry {
   activeTurnAbort: AbortController | null;
   activeTurnAbortOutcome: Promise<ActiveTurnAbortOutcome> | null;
   activeTurnId: string | null;
+  activeCodexTurnId?: string;
   readonly expectedMaxTokens?: number;
   turnBudgetError: EffectRuntimeRequestError | null;
   readonly cleanupOverlay?: (() => void) | null;
@@ -572,17 +574,7 @@ function decodeTurnGrantInput(raw: unknown): TurnCapabilityGrantInput {
   };
 }
 
-export function decodeSendPromptParams(raw: Record<string, unknown>): SendPromptParams {
-  const sessionKey = requireNonEmptyString(
-    raw.session_key !== undefined ? raw.session_key : raw.sessionKey,
-    "session_key",
-  );
-  const inputId = optionalStringField(raw, "input_id", "inputId");
-  const turnId = optionalStringField(raw, "turn_id", "turnId");
-  const timeoutMs = optionalNumberField(raw, "timeout_ms", "timeoutMs");
-  if (timeoutMs !== undefined && timeoutMs <= 0) {
-    throw new EffectRuntimeRequestError("timeout_ms must be a positive number", "invalid_request");
-  }
+function decodePromptInput(raw: Record<string, unknown>) {
   let images: InputImage[] | undefined;
   const rawImages = raw.images;
   if (rawImages !== undefined && rawImages !== null) {
@@ -603,6 +595,28 @@ export function decodeSendPromptParams(raw: Record<string, unknown>): SendPrompt
     }
   }
   const input = images?.length && typeof raw.input === "string" ? raw.input : requireNonEmptyString(raw.input, "input");
+  return { input, images };
+}
+
+export function decodeSteeringInput(value: unknown): Pick<SteerOrQueueParams, "input" | "images"> {
+  if (!isPlainRecord(value)) return { input: requireNonEmptyString(value, "input") };
+  const { input, images } = decodePromptInput(value);
+  if (!images?.length) throw new EffectRuntimeRequestError("Missing steering images", "invalid_request");
+  return { input, images };
+}
+
+export function decodeSendPromptParams(raw: Record<string, unknown>): SendPromptParams {
+  const sessionKey = requireNonEmptyString(
+    raw.session_key !== undefined ? raw.session_key : raw.sessionKey,
+    "session_key",
+  );
+  const inputId = optionalStringField(raw, "input_id", "inputId");
+  const turnId = optionalStringField(raw, "turn_id", "turnId");
+  const timeoutMs = optionalNumberField(raw, "timeout_ms", "timeoutMs");
+  if (timeoutMs !== undefined && timeoutMs <= 0) {
+    throw new EffectRuntimeRequestError("timeout_ms must be a positive number", "invalid_request");
+  }
+  const { input, images } = decodePromptInput(raw);
   const grant = raw.grant !== undefined && raw.grant !== null ? decodeTurnGrantInput(raw.grant) : undefined;
   return {
     sessionKey,
@@ -1444,6 +1458,11 @@ export class OarSessionHub {
       : undefined;
     const unsubscribeRaw = entry.session.rawEvents(
       (record: RawEvent) => {
+        if (entry.runtimeId === "codex" && record.kind === "frame" && record.sessionId === entry.session.id &&
+            !record.agentPath.length && record.body.type === "turn/started" && isPlainRecord(record.body.native)) {
+          const turn = record.body.native.turn;
+          entry.activeCodexTurnId = isPlainRecord(turn) && typeof turn.id === "string" ? turn.id : undefined;
+        }
         if (params.codexChatAnswer && entry.runtimeId === "codex") {
           completedAnswer = completedCodexChatAnswer(record, entry.session.id, completedAnswer);
         }
@@ -1574,6 +1593,7 @@ export class OarSessionHub {
         entry.activeTurnAbort = null;
         entry.activeTurnAbortOutcome = null;
         entry.activeTurnId = null;
+        entry.activeCodexTurnId = undefined;
         entry.activeTurnPersistence = null;
       }
       entry.lastActivityMs = Date.now();
@@ -1620,6 +1640,10 @@ export class OarSessionHub {
         );
       }
     }
+    // Temporary local files must be consumed by the named active Turn, never queued.
+    if (params.images?.length && (!params.requireSteer || !params.expectedTurnId || entry.runtimeId !== "codex")) {
+      throw new EffectRuntimeRequestError("Images require live Codex steering", "invalid_request");
+    }
     let result: Awaited<ReturnType<Session["steerOrQueue"]>>;
     try {
       if (params.requireSteer === true) {
@@ -1629,9 +1653,13 @@ export class OarSessionHub {
             "oar_steer_unavailable",
           );
         }
+        const codexTarget = entry.activeCodexTurnId;
         const outcome = await entry.session.steer(
           params.input,
-          normalizedInputId !== undefined ? { inputId: normalizedInputId } : undefined,
+          normalizedInputId !== undefined || params.images?.length ? {
+            ...(normalizedInputId !== undefined ? { inputId: normalizedInputId } : {}),
+            ...(params.images?.length ? { images: params.images } : {}),
+          } : undefined,
         );
         if (outcome.kind !== "accepted") {
           throw new EffectRuntimeRequestError(
@@ -1639,7 +1667,14 @@ export class OarSessionHub {
             "oar_steer_not_accepted",
           );
         }
-        if (params.expectedTurnId !== undefined && entry.activeTurnId !== params.expectedTurnId) {
+        // Codex can emit turn/completed in the same read as the steering reply.
+        // Only the captured root native ID can settle that raced completion.
+        const ack = outcome.response.body;
+        const nativeId = ack.kind === "accepted" && isPlainRecord(ack.native) ? ack.native.turnId : undefined;
+        const matchedCompletion = entry.activeTurnId === null && this.sessions.get(params.sessionKey) === entry &&
+          codexTarget && nativeId === codexTarget;
+        if ((codexTarget && nativeId !== undefined && nativeId !== codexTarget) ||
+            (params.expectedTurnId !== undefined && entry.activeTurnId !== params.expectedTurnId && !matchedCompletion)) {
           throw new EffectRuntimeRequestError(
             `Active turn changed while steering '${params.expectedTurnId}'`,
             "oar_turn_mismatch",

@@ -319,6 +319,7 @@ class ChatIngressStore(TurnDiscoveryCacheMixin):
         mode: str,
         message: str,
         expected_turn_id: str | None = None,
+        image_fingerprints: list[dict[str, str]] | None = None,
     ) -> tuple[dict[str, object], bool]:
         """Reserve one idempotent external ingress before provider delivery."""
         return _create_ingress_receipt(
@@ -328,6 +329,7 @@ class ChatIngressStore(TurnDiscoveryCacheMixin):
             mode=mode,
             message=message,
             expected_turn_id=expected_turn_id,
+            image_fingerprints=image_fingerprints,
             lock_fn=exclusive_file_lock,
         )
 

@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import base64
 import binascii
+import hashlib
 import json
 import re
 import uuid
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -42,6 +43,29 @@ def validate_chat_turn_envelope(body: dict[str, Any]) -> None:
         ]
     if len(json.dumps(envelope, ensure_ascii=False).encode("utf-8")) > CHAT_JSON_MAX_BYTES:
         raise ValueError("message and attachment metadata exceed the 64KB limit")
+
+
+def supports_steering_images(session: Mapping[str, object]) -> bool:
+    """Only a local managed Codex conversation can accept inline steering images."""
+    project = session.get("project_context")
+    return (session.get("session_mode") == "managed_runtime" and session.get("agent_id") == "codex"
+            and session.get("adapter_kind") == "codex_app_server" and session.get("steward_context") is None
+            and (project is None or isinstance(project, Mapping) and project.get("audience") == "local_owner"))
+
+
+def steering_image_digest(url: str) -> str:
+    return hashlib.sha256(url.encode()).hexdigest()
+
+
+def steering_images(value: Any) -> tuple[list[dict[str, Any]], list[dict[str, str]]]:
+    """Bind retries to ordered bytes and names, independent of temporary picker IDs."""
+    images = normalize_chat_image_attachments(value)
+    fingerprints = []
+    for index, image in enumerate(images):
+        digest = steering_image_digest(image["data_url"])
+        image["id"] = f"steer-{index}-{digest}"
+        fingerprints.append({"sha256": digest, "name_sha256": hashlib.sha256(image["name"].encode()).hexdigest()})
+    return images, fingerprints
 
 
 def _compact_text(value: Any, *, limit: int) -> str:
