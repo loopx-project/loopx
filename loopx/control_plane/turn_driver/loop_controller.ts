@@ -140,6 +140,26 @@ export function qualifyExecution(value: unknown, integers: JsonObject = {}, requ
     ...(Object.keys(completion).length ? {todo_completion: completion} : {})};
 }
 
+/** Qualify a Todo's complete history in one read, including its final
+ * budget slot. Only the newest receipt is needed for the next decision. */
+function progressHistory(params: JsonObject): JsonObject {
+  const bounds = budget(params.budget);
+  const runs = params.executions;
+  requireThat(bounds && Array.isArray(runs) && runs.length > 0 && BigInt(runs.length) === bounds.completed_turns,
+    "progress history requires an execution for each completed Turn");
+  let latest: JsonObject | undefined;
+  for (const run of runs) {
+    const receipt = qualifyExecution(run);
+    const source = lineage(receipt.lineage);
+    requireThat((receipt.result_kind === "validated_progress" || receipt.result_kind === "replan_required")
+      && receipt.status === "committed" && object(run).status === "committed"
+      && source.goal_id === bounds.lineage.goal_id && source.agent_id === bounds.lineage.agent_id
+      && source.todo_id === bounds.lineage.todo_id, "progress history requires committed receipts for one Todo");
+    latest = receipt;
+  }
+  return {latest, exhausted: bounds.completed_turns === bounds.max_turns};
+}
+
 interface Rule {id: string; when: Record<string, readonly (string | boolean)[]>;
   check?: string; disposition?: string; reason?: string | Record<string, string>; lineage?: string; extra?: string}
 type Budget = {lineage: Lineage; max_turns: bigint; completed_turns: bigint};
@@ -435,6 +455,7 @@ export function controllerRequest(params: JsonObject): JsonObject {
       case "route": return {ok: true, value: {route: typedTurnRoute(object(params.decision),
         jsonObject(params.historical_route_text) ?? undefined)}};
       case "disposition": return {ok: true, value: decideLoopDisposition(params)};
+      case "progress_history": return {ok: true, value: progressHistory(params)};
       case "scheduled_followup": return {ok: true, value: scheduledFollowup(params)};
       case "managed": return {ok: true, value: decideManagedStep(params)};
       default: throw new EffectRuntimeRequestError("unsupported Turn controller operation");

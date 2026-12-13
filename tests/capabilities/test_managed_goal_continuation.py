@@ -1,6 +1,8 @@
 import hashlib
 from unittest.mock import Mock
 
+import pytest
+
 from loopx.capabilities.native_chat import managed_goal_continuation as continuation
 from loopx.capabilities.native_chat.steward_monitor_turns import advancement_turn_id
 
@@ -1090,6 +1092,73 @@ def test_final_automatic_progress_is_distinct_from_an_empty_queue(monkeypatch):
             assert continuation.advance_idle_session(service, actor) is None
             assert continuation.continuation_status(service.controller, actor)["state"] != "turn_limit"
     service.submit.assert_not_called()
+
+
+@pytest.mark.parametrize("middle", ["todo_1", "todo_2"])
+def test_limit_requires_the_whole_progress_history_without_another_quota_read(middle):
+    actor = {"schema_version": "loopx_managed_session_actor_v0", "goal_id": "g1",
+             "agent_id": "worker", "session_id": "original"}
+    base = "advancement.case"
+    ids = ["todo_1", middle, "todo_1"]
+    turns = {}
+    for step, tid in enumerate(ids):
+        op = f"{base}.progress.{step}" if step else base
+        result = _qualified_progress_execution(todo_id=tid, effect_id=f"effect-{step}",
+            turn_key="sha256:" + str(step) * 64, replayed=step == 1)
+        turns["managed." + op] = {"status": "completed", "response": {"native_loopx": result}}
+
+    store = Mock()
+    store.turn_for_client.side_effect = lambda _, client: turns.get(client)
+
+    def check():
+        limits = []
+        retained = []
+        assert continuation._next_advancement(
+            store, actor, base=base, todo_ids=set(ids), max_turns=3, on_limit=limits.append,
+            on_retained=lambda op, _, full: retained.append((op, full)),
+            decision_for=lambda *_: pytest.fail("A full history must never request new work"),
+        ) is None
+        assert retained == [(base + ".progress.2", True)] * len(limits)
+        return limits
+
+    assert check() == [3]
+    # The newest receipt is intact. An older unverified settlement or a
+    # different owner must prevent the claim that this was all progress.
+    for change in ({"include_settlement": False}, {"agent_id": "another"}, {"scheduler_completed": False}):
+        turns["managed." + base + ".progress.1"]["response"]["native_loopx"] = _qualified_progress_execution(
+            todo_id=middle, **change,
+        )
+        assert check() == []
+
+
+def test_progress_history_batches_receipts_and_checks_provenance_before_quota(monkeypatch):
+    from loopx.control_plane.turn_driver import loop_controller as controller
+
+    runs = [{**_qualified_progress_execution(effect_id=f"slot-{i}", turn_key=f"turn-{i}"),
+             "response": "private provider output"} for i in range(3)]
+    seen = []
+    transport = controller.effect_runtime_projection_result
+
+    def observe(method, params):
+        if method == "turn.controller":
+            seen.append(params["operation"])
+            assert "private provider output" not in str(params)
+        return transport(method, params)
+
+    monkeypatch.setattr(controller, "effect_runtime_projection_result", observe)
+    reads = []
+
+    def check():
+        return controller.resolve_validated_progress_continuation_step(
+            prior_executions=runs, max_turns=4, lineage=runs[0]["receipt"]["lineage"],
+            decision_builder=lambda: reads.append(True),
+        )
+
+    assert check() == 3
+    assert seen == ["progress_history"] and reads == [True]
+    runs[0]["host_failure"] = None
+    assert check() is None
+    assert reads == [True]
 
 
 def test_managed_continuation_delegates_validated_progress_chain_to_loop_controller():

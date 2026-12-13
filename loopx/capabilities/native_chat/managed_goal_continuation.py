@@ -608,29 +608,19 @@ def _next_advancement(
         if latest is None:
             return None
         attempts.append((cache.get(operation) or latest, latest))
-        if on_retained and step + 1 == max_turns:
-            on_retained(operation, latest, True)
     else:
-        # All automatic slots for this revision were used. This only describes
-        # the stop and must never grant another attempt or claim task completion.
-        last = _completed_native_execution(attempts[-1][1]) if attempts and on_limit else None
-        if last and on_limit:
-            try:
-                final = ValidatedTurnReceipt.from_execution(last)
-            except (ValueError, TypeError, KeyError, OSError, RuntimeError):
-                return None
-            if (final.result_kind == "validated_progress"
-                    and final.lineage.get("goal_id") == actor.get("goal_id")
-                    and final.lineage.get("agent_id") == actor.get("agent_id")
-                    and final.lineage.get("todo_id") in todo_ids):
-                on_limit(max_turns)
-        return None
+        # No slot is free. Qualify the same histories before reporting a
+        # limit, even when the newest receipt alone appears valid.
+        candidate_operation = None
     # Neutral operations can alternate tasks. Qualify actual receipts separately
     # so no task ever supplies another task's progress, admission or lineage.
     histories: dict[str, list[Mapping[str, Any]]] = {}
     recovered: set[str] = set()
+    final_todo = ""
     for i, (first, turn) in enumerate(attempts):
-        following = attempts[i + 1][0] if i + 1 < len(attempts) else cache.get(operation)
+        following = attempts[i + 1][0] if i + 1 < len(attempts) else (
+            cache.get(operation) if candidate_operation is not None else None
+        )
         result = _completed_native_execution(turn)
         if result and result.get("ok") is False:
             from .managed_progress import recovered_progress
@@ -656,6 +646,13 @@ def _next_advancement(
                 result = newer
                 recovered.add(tid)
         histories.setdefault(tid, []).append(result)
+        final_todo = tid
+
+    exhausted: dict[str, ValidatedTurnReceipt] = {}
+
+    def at_limit(receipt: ValidatedTurnReceipt) -> None:
+        exhausted[receipt.lineage["todo_id"]] = receipt
+
     for todo_id, executions in histories.items():
         fresh = False
 
@@ -666,17 +663,21 @@ def _next_advancement(
             return decision
 
         # Validate history before asking Quota. Manual progress needs a fresh decision.
-        if resolve_validated_progress_continuation_step(
+        step_for_todo = resolve_validated_progress_continuation_step(
             prior_executions=executions,
             lineage={
                 "goal_id": str(actor.get("goal_id") or ""),
                 "agent_id": str(actor.get("agent_id") or ""),
                 "todo_id": todo_id,
             },
-            max_turns=max_turns,
-            decision_builder=recheck,
+            # Alternating Todos share one sequence of automatic slots.
+            max_turns=max_turns - (len(attempts) - len(executions)),
+            decision_builder=recheck, on_exhausted=at_limit,
             allow_host_execution_preparation=True,
-        ) is None:
+        )
+        if todo_id in exhausted:
+            continue
+        if step_for_todo is None:
             # A retained wait is distinct from an empty queue. Only surface a
             # matching receipt. This observation never decides whether to run.
             last = executions[-1]
@@ -696,6 +697,15 @@ def _next_advancement(
             return None
         if todo_id in recovered and not fresh:
             return None
+    if exhausted:
+        # The final Todo may be an earlier dictionary entry (A, B, A).
+        if (candidate_operation is None and len(exhausted) == len(histories)
+                and exhausted[final_todo].result_kind == "validated_progress"):
+            if on_retained:
+                on_retained(operation, attempts[-1][1], True)
+            if on_limit:
+                on_limit(max_turns)
+        return None
     return candidate_operation
 
 
@@ -790,7 +800,7 @@ def check_continuation(service: Any, actor: dict[str, Any], routes: Sequence[str
         if eligibility.get("eligible_now") is False:
             record_check(controller, sid, "scheduled", next_eligible_at_ms=eligibility.get("next_eligible_at_ms"))
             return actor, guard
-        repair = None
+        repair: Mapping[str, Any] | None = None
         if guard.get("should_run") is True:
             if action == EffectiveAction.AGENT_WORKSPACE_REPAIR.value:
                 repair = guard
@@ -1004,6 +1014,8 @@ def advance_idle_session(service: ManagedSessionTurn, actor: dict[str, Any]) -> 
         else:
             return _submit_idle_material_review(service, actor, agent=agent, session=session)
 
+    if operation is None:
+        return None
     binding: dict[str, Any] = {"_advancement_choices": choices} if choices else {"todo_id": bound}
     accepted, created = service.submit(
         session, agent_id=agent, operation_id=operation, _automatic=True,
