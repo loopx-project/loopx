@@ -10,6 +10,7 @@ model spend, zero live agent/AGY launch):
 from __future__ import annotations
 
 import copy
+import hashlib
 import importlib.util
 import json
 import os
@@ -34,11 +35,10 @@ from loopx.control_plane.turn_driver.host_candidate import (
     render_prompt,
 )
 from loopx.control_plane.quota.turn_envelope import turn_host_lineage
-from loopx.control_plane.turn_driver import oar_turn_host as oar_host_mod
 from loopx.control_plane.turn_driver.codex_sessions import _session_path
 from loopx.control_plane.turn_driver.host_failure import BuiltInHostError
 from loopx.control_plane.turn_driver.oar_turn_host import (
-    _oar_epoch_state_path, oar_turn_session_file, run_oar_turn_host,
+    oar_turn_session_file, run_oar_turn_host,
 )
 from loopx.hosts.oar_client import OarHostError
 
@@ -115,11 +115,10 @@ class _OfflineOarClient:
 class _Turns:
     """Plan through the real CLI and send the captured request through the OAR host."""
 
-    def __init__(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, turn_count: int = 6) -> None:
+    def __init__(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         isolate_sqlite_runtime(tmp_path, monkeypatch)
-        monkeypatch.setattr(oar_host_mod, "_UNCONFIRMED_COMPACTION_EPOCHS", set())
         fixture = _fixture_module()
-        project, runtime, _workspace, registry = fixture._write_fixture(tmp_path, turn_count=turn_count)
+        project, runtime, _workspace, registry = fixture._write_fixture(tmp_path, turn_count=6)
         state = project / ".codex/goals" / fixture.GOAL_ID / "ACTIVE_GOAL_STATE.md"
         summary = parse_active_state_todos(state.read_text(encoding="utf-8"), state_path=state, item_limit=None)
         initialize_canonical_authority(
@@ -174,25 +173,6 @@ def private_turns(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> _Turns:
     return _Turns(tmp_path, monkeypatch)
 
 
-def _read_only_context(runtime: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    context_root = (runtime / "context-delivery").resolve()
-    orig_write_text = Path.write_text
-    orig_unlink = Path.unlink
-
-    def _ro_write(self: Path, data: str, *args: Any, **kwargs: Any) -> int:
-        if self.resolve(strict=False).is_relative_to(context_root):
-            raise PermissionError("simulated read-only context-delivery store")
-        return orig_write_text(self, data, *args, **kwargs)
-
-    def _ro_unlink(self: Path, *args: Any, **kwargs: Any) -> None:
-        if self.resolve(strict=False).is_relative_to(context_root):
-            raise PermissionError("simulated read-only context-delivery store")
-        return orig_unlink(self, *args, **kwargs)
-
-    monkeypatch.setattr(Path, "write_text", _ro_write)
-    monkeypatch.setattr(Path, "unlink", _ro_unlink)
-
-
 def test_codex_compaction_crosses_the_oar_transport(private_turns: _Turns) -> None:
     """Use the real OAR transport and projection with a local app-server fixture."""
     from loopx.hosts.oar_client import OarSessionClient
@@ -228,12 +208,9 @@ def test_codex_compaction_crosses_the_oar_transport(private_turns: _Turns) -> No
     assert '"mode":"delta"' in resumed and len(resumed.encode()) < len(rebuilt.encode())
 
 
-def test_oar_turn_context_delivery_offline_parity_with_generic_cli(tmp_path: Path, monkeypatch):
+def test_oar_turn_context_delivery_offline_parity_with_generic_cli(private_turns: _Turns, monkeypatch):
     """Compare generic-cli vs OAR across cold, warm same-epoch delta, post-compaction re-baseline, and fallback."""
-    if os.name != "posix" or not hasattr(os, "getuid"):
-        pytest.skip("private capture context-read requires POSIX")
-    turns = _Turns(tmp_path, monkeypatch)
-    runtime = turns.runtime
+    turns = private_turns
     client = _OfflineOarClient(native_session_id="oar-sess-parity-01")
     # None of these events may invalidate the next root prompt.
     completion = {"sessionId": client.native_session_id, "agentPath": [], "kind": "compaction_ended", "outcome": "completed"}
@@ -255,13 +232,15 @@ def test_oar_turn_context_delivery_offline_parity_with_generic_cli(tmp_path: Pat
     t1_bytes = len(client.sent_prompts[0].encode("utf-8"))
     assert client.sent_prompts[0] == generic_prompt_1
 
-    # Verify private snapshot on disk has identity + byte digest for progressive readback.
-    capture_files = [
-        p for p in (runtime / "context-delivery").rglob("*.json") if p.parent.name != "oar-epochs"
-    ]
-    assert capture_files, "expected private context-delivery capture snapshot on disk"
-    serialized_captures = [p.read_text(encoding="utf-8") for p in capture_files]
-    assert any("context_digest" in raw or "sha256" in raw for raw in serialized_captures)
+    # Read back the private packet selected by the actual session cursor.
+    cursor, = (turns.runtime / "context-delivery").rglob("session.json")
+    saved = json.loads(cursor.read_bytes())
+    assert saved["session_id"] == client.native_session_id
+    source = saved["source_recovery"]
+    path = Path(source["path"])
+    assert path.resolve().is_relative_to(turns.runtime.resolve())
+    assert path.stat().st_mode & 0o077 == 0
+    assert hashlib.sha256(path.read_bytes()).hexdigest() == source["sha256"]
 
     # The warm prompt uses a smaller delta, followed by a compaction event.
     req2 = turns.plan("oar-parity-t2")
@@ -293,311 +272,208 @@ def test_oar_turn_context_delivery_offline_parity_with_generic_cli(tmp_path: Pat
     assert '"mode":"delta"' in client.sent_prompts[3]
     assert len(client.sent_prompts[3].encode("utf-8")) < t3_bytes
 
-    # Both unavailable and disabled delivery must match the full inline prompt.
+    # Neither unavailable private captures nor disabled delivery may send a delta.
     capability = "loopx.control_plane.turn_driver.native_context_profile.private_capture_supported"
-    monkeypatch.setattr(capability, lambda: False)
-    req5 = turns.plan("oar-parity-t5")
-    generic_prompt_5 = render_prompt(extract_turn_authority(req5))
-    oar_result_5 = turns.run(req5, client)
-    assert oar_result_5["result_kind"] == "validated_progress"
-    assert '"mode":"delta"' not in client.sent_prompts[4]
-    assert client.sent_prompts[4] == generic_prompt_5
-
-    monkeypatch.setattr(capability, lambda: True)
-    monkeypatch.setenv("LOOPX_CONTEXT_DELIVERY", "off")
-    req6 = turns.plan("oar-parity-t6")
-    generic_prompt_6 = render_prompt(extract_turn_authority(req6))
-    turns.run(req6, client)
-    assert '"mode":"delta"' not in client.sent_prompts[5]
-    assert client.sent_prompts[5] == generic_prompt_6
+    for available in (False, True):
+        monkeypatch.setattr(capability, lambda: available)
+        if available:
+            monkeypatch.setenv("LOOPX_CONTEXT_DELIVERY", "off")
+        request = turns.plan(f"oar-fallback-{available}")
+        assert turns.run(request, client)["result_kind"] == "validated_progress"
+        assert client.sent_prompts[-1] == render_prompt(extract_turn_authority(request))
 
 
 def test_oar_turn_host_pre_prompt_failure_preserves_error_and_closes_session(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Pre-prompt resume mismatch or binding write failure must not raise UnboundLocalError or leak the OAR session."""
-    turns = _Turns(tmp_path, monkeypatch, turn_count=2)
-    closed_sessions: list[str] = []
-    prompt_calls = 0
-    seed_req = turns.plan("oar-pre-fail-seed", "start_new")
-    turns.run(seed_req, _OfflineOarClient(native_session_id="expected-native-id"))
+    turns = _Turns(tmp_path, monkeypatch)
+    _bound_session(turns)
 
-    class _FakeOarClient:
-        def __init__(self, returned_native_id: str) -> None:
-            self._returned_native_id = returned_native_id
+    class WrongSession(_OfflineOarClient):
+        def open_session(self, params, **kwargs):
+            return super().open_session({}, **kwargs)
 
-        def open_session(self, _params: dict[str, Any], **_kwargs: Any) -> dict[str, Any]:
-            return {"session_key": "sess-key-1", "native_session_id": self._returned_native_id}
-
-        def prompt_stream(self, _params: dict[str, Any], **_kwargs: Any) -> dict[str, Any]:
-            nonlocal prompt_calls
-            prompt_calls += 1
-            raise AssertionError("prompt_stream must not run on pre-prompt failure")
-
-        def close_session(self, session_key: str, **_kwargs: Any) -> None:
-            closed_sessions.append(session_key)
-
+    client = WrongSession(native_session_id="different-native-id")
     req_resume = turns.plan("oar-pre-fail-1")
     with pytest.raises(BuiltInHostError) as exc_info:
-        turns.run(req_resume, _FakeOarClient("different-native-id"))
+        turns.run(req_resume, client)
     assert exc_info.value.failure_kind == "contract_rejected"
     assert "did not resume" in str(exc_info.value)
-    assert closed_sessions == ["sess-key-1"]
+    assert len(client.closed_session_keys) == 1
 
-    closed_sessions.clear()
     req_fresh = turns.plan("oar-pre-fail-2", "start_new")
     blocked_runtime = tmp_path / "blocked-runtime"
     blocked_runtime.write_text("not-a-directory", encoding="utf-8")
     with pytest.raises(OSError):
-        turns.run(req_fresh, _FakeOarClient("native-fresh-1"), root=blocked_runtime)
-    assert closed_sessions == ["sess-key-1"]
-    assert prompt_calls == 0
+        turns.run(req_fresh, client, root=blocked_runtime)
+    assert len(client.closed_session_keys) == 2
+    assert not client.sent_prompts
 
 
-
-@pytest.mark.parametrize(
-    "signal_mode",
-    ["stream_event", "terminal_compacted", "terminal_compaction_observed"],
-)
-def test_oar_compaction_epoch_write_failure_forces_full_baseline_or_fails_closed(
-    signal_mode: str,
-    private_turns: _Turns,
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize("signal", ["compacted", "compaction_observed", "projected"])
+def test_compaction_warms_again_after_one_full_delivery(
+    private_turns: _Turns, monkeypatch: pytest.MonkeyPatch, signal: str,
 ) -> None:
-    """Unwritable compaction epoch must never emit a pre-compaction delta on the resumed Turn."""
-    turns, runtime = private_turns, private_turns.runtime
+    turns = private_turns
+    client, _ = _bound_session(turns)
+    prompt = client.prompt_stream
 
-    # Case 1: epoch path occupied by a directory -> write raises IsADirectoryError;
-    # baseline invalidation + fail-closed epoch read guarantees Turn 3 sends full baseline.
-    session_id = f"oar-sess-block-{signal_mode}"
-    client = _OfflineOarClient(native_session_id=session_id)
-    if signal_mode == "stream_event":
-        client.emit_compaction_on_turns.add(2)
-    req1 = turns.plan("oar-dir-t1", "start_new")
-    turns.run(req1, client)
-    epoch_path = _oar_epoch_state_path(runtime, "codex", session_id)
-    orig_prompt_stream = client.prompt_stream
+    def compact(params, *, on_event, **kwargs):
+        result = prompt(params, on_event=on_event, **kwargs)
+        if signal == "projected":
+            on_event({"sessionId": client.native_session_id, "agentPath": [],
+                      "kind": "compaction_ended", "outcome": "completed"})
+        else:
+            result[signal] = True
+        return result
 
-    def _prompt_stream_block_epoch(params: dict[str, Any], *, on_event=None, **kwargs: Any) -> dict[str, Any]:
-        res = orig_prompt_stream(params, on_event=on_event, **kwargs)
-        turn_num = len(client.sent_prompts)
-        if turn_num in {2, 4}:
-            if signal_mode == "terminal_compacted":
-                res = {**res, "compacted": True}
-            elif signal_mode == "terminal_compaction_observed":
-                res = {**res, "compaction_observed": True}
-            if turn_num == 2:
-                epoch_path.mkdir(parents=True, exist_ok=True)
-        return res
-
-    monkeypatch.setattr(client, "prompt_stream", _prompt_stream_block_epoch)
-
-    req2 = turns.plan("oar-dir-t2")
-    turns.run(req2, client)
-    assert '"mode":"delta"' in client.sent_prompts[1]
-
-    req3 = turns.plan("oar-dir-t3")
-    generic_prompt_3 = render_prompt(extract_turn_authority(req3))
-    turns.run(req3, client)
-    assert '"mode":"delta"' not in client.sent_prompts[2]
-    assert client.sent_prompts[2] == generic_prompt_3
-
-    # Case 2: both epoch write AND baseline removal fail -> closes session cleanly and raises recoverable error.
-    client.closed_session_keys.clear()
-    if signal_mode == "stream_event":
-        client.emit_compaction_on_turns.add(4)
-    monkeypatch.setattr(
-        "loopx.control_plane.turn_driver.oar_turn_host._invalidate_oar_context_baseline",
-        lambda *_a, **_kw: False,
-    )
-    req4 = turns.plan("oar-dir-t4")
-    with pytest.raises(BuiltInHostError, match="compaction observed"):
-        turns.run(req4, client)
-    assert client.closed_session_keys == ["sk-oar-offline"]
+    with monkeypatch.context() as patch:
+        patch.setattr(client, "prompt_stream", compact)
+        turns.run(turns.plan("oar-compact"), client)
+    assert '"mode":"delta"' in client.sent_prompts[-1]
+    assert _resume_in_new_process(turns, client.native_session_id) == "full"
+    turns.run(turns.plan("oar-warm"), client)
+    assert '"mode":"delta"' in client.sent_prompts[-1]
 
 
-@pytest.mark.parametrize("clear_in_memory_taint", [False, True], ids=["same_process", "cross_process_restart"])
-def test_oar_double_invalidation_failure_with_readable_epoch_forces_full_baseline_on_reopen(
-    private_turns: _Turns, monkeypatch: pytest.MonkeyPatch, clear_in_memory_taint: bool
+@pytest.mark.parametrize("epoch", [None, "corrupt"])
+def test_missing_or_invalid_epoch_keeps_native_session_and_starts_cold(
+    private_turns: _Turns, epoch: str | None,
 ) -> None:
-    """When both epoch write and cursor unlink fail while the old epoch remains readable, reopening forces full baseline."""
-    turns, runtime = private_turns, private_turns.runtime
-    session_id = "oar-double-fail-readable-epoch"
-    client = _OfflineOarClient(native_session_id=session_id)
-
-    # Turn 1: normal compaction creates a real readable 0o600 epoch marker on disk.
-    client.emit_compaction_on_turns.add(1)
-    req1 = turns.plan("oar-df-t1", "start_new")
-    turns.run(req1, client)
-    epoch_path = _oar_epoch_state_path(runtime, "codex", session_id)
-    assert epoch_path.is_file()
-    initial_epoch_doc = epoch_path.read_text(encoding="utf-8")
-
-    # Turn 2: full baseline persisted against the readable epoch marker.
-    req2 = turns.plan("oar-df-t2")
-    turns.run(req2, client)
-    assert '"mode":"delta"' not in client.sent_prompts[1]
-
-    # Turn 3: hot delta observes compaction; BOTH epoch write AND cursor unlink fail while epoch stays readable.
-    client.emit_compaction_on_turns.add(3)
-    orig_write_text = Path.write_text
-
-    def _fail_epoch_write(self: Path, data: str, *args: Any, **kwargs: Any) -> int:
-        if self == epoch_path:
-            raise PermissionError("simulated read-only epoch marker")
-        return orig_write_text(self, data, *args, **kwargs)
-
-    monkeypatch.setattr(Path, "write_text", _fail_epoch_write)
-    monkeypatch.setattr(oar_host_mod, "_invalidate_oar_context_baseline", lambda *_a, **_kw: False)
-
-    req3 = turns.plan("oar-df-t3")
-    with pytest.raises(BuiltInHostError, match="compaction observed") as exc_info:
-        turns.run(req3, client)
-    assert exc_info.value.native_session_sha256 is None
-    assert '"mode":"delta"' in client.sent_prompts[2]
-    # The stored epoch is readable but stale.
-    assert epoch_path.read_text(encoding="utf-8") == initial_epoch_doc
-
-    if clear_in_memory_taint:
-        monkeypatch.setattr(oar_host_mod, "_UNCONFIRMED_COMPACTION_EPOCHS", set())
-
-    # Explicit resume must fail before any new prompt. A fresh start uses the full baseline.
-    monkeypatch.setattr(Path, "write_text", orig_write_text)
-    req4 = turns.plan("oar-df-t4")
-    with pytest.raises(BuiltInHostError, match="session binding is missing") as resume_exc:
-        turns.run(req4, client)
-    assert resume_exc.value.failure_kind == "session_missing"
-
-    req5 = turns.plan("oar-df-t5", "start_new")
-    generic_prompt_5 = render_prompt(extract_turn_authority(req5))
-    turns.run(req5, client)
-    assert '"mode":"delta"' not in client.sent_prompts[3]
-    assert client.sent_prompts[3] == generic_prompt_5
+    client, path = _bound_session(private_turns)
+    document = json.loads(path.read_text())
+    if epoch is None:
+        document.pop("context_epoch")
+    else:
+        document["context_epoch"] = epoch
+    path.write_text(json.dumps(document))
+    assert _resume_in_new_process(private_turns, client.native_session_id) == "full"
 
 
-def _start_compacting_session(turns: _Turns) -> tuple[_OfflineOarClient, Path]:
+@pytest.mark.parametrize("failed_write", [1, 2])
+def test_binding_write_failure_never_confirms_an_unacknowledged_delivery(
+    private_turns: _Turns, monkeypatch: pytest.MonkeyPatch, failed_write: int,
+) -> None:
+    turns = private_turns
+    client, path = _bound_session(turns)
+    before = path.read_bytes()
+    publish, writes = os.replace, 0
+
+    def fail_write(source, target, **kwargs):
+        nonlocal writes
+        if Path(target) == path:
+            writes += 1
+            if writes == failed_write:
+                raise PermissionError("binding unavailable")
+        return publish(source, target, **kwargs)
+
+    req = turns.plan("oar-publish-error")
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "replace", fail_write)
+        with pytest.raises(PermissionError, match="binding unavailable"):
+            turns.run(req, client)
+    assert len(client.closed_session_keys) == 2
+    assert len(client.sent_prompts) == failed_write
+    if failed_write == 1:
+        assert path.read_bytes() == before
+    else:
+        assert '"mode":"delta"' in client.sent_prompts[-1]
+    assert _resume_in_new_process(turns, client.native_session_id) == ("delta" if failed_write == 1 else "full")
+
+
+def _bound_session(turns: _Turns) -> tuple[_OfflineOarClient, Path]:
     client = _OfflineOarClient(native_session_id="oar-compacting")
     first = turns.plan("oar-first", "start_new")
     turns.run(first, client)
     binding = _session_path(turns.runtime, turn_host_lineage(first), "todo", session_file=oar_turn_session_file("codex"))
     assert binding.is_file()
-    client.emit_compaction_on_turns.add(2)
     return client, binding
 
 
-def test_oar_unconfirmed_compaction_revokes_native_session_binding_when_context_store_readonly(
-    private_turns: _Turns, monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """When context-delivery is temporarily read-only (blocking epoch, taint, and cursor writes),
-    revoking the real turn-sessions binding prevents a fresh process from resuming a stale delta."""
-    turns, runtime = private_turns, private_turns.runtime
-    client, binding_path = _start_compacting_session(turns)
-    req2 = turns.plan("oar-ro-t2")
-    with monkeypatch.context() as patch:
-        _read_only_context(runtime, patch)
-        with pytest.raises(BuiltInHostError, match="compaction observed"):
-            turns.run(req2, client)
-    assert not binding_path.exists()
-
-    # Forget the in-process taint after the store becomes writable again.
-    monkeypatch.setattr(oar_host_mod, "_UNCONFIRMED_COMPACTION_EPOCHS", set())
-
-    # Turn 3 cannot resume the revoked pre-compaction binding and delivers a fresh full baseline.
-    fresh_client = _OfflineOarClient(native_session_id="oar-fresh-after-revoke")
-    req3 = turns.plan("oar-ro-t3")
-    with pytest.raises(BuiltInHostError, match="session binding is missing") as resume_err:
-        turns.run(req3, fresh_client)
-    assert resume_err.value.failure_kind == "session_missing"
-    req4 = turns.plan("oar-ro-t4", "start_new")
-    generic_prompt_4 = render_prompt(extract_turn_authority(req4))
-    turns.run(req4, fresh_client)
-    assert '"mode":"delta"' not in fresh_client.sent_prompts[0]
-    assert fresh_client.sent_prompts[0] == generic_prompt_4
-
-
-@pytest.mark.parametrize(("replacement", "offline"), [
-    pytest.param(None, False, id="same_binding"),
-    pytest.param("oar-fresh-B", False, id="replaced"),
-    pytest.param(None, True, id="offline"),
-])
-def test_oar_compaction_followed_by_timeout_revokes_only_its_own_binding(
-    private_turns: _Turns, monkeypatch: pytest.MonkeyPatch, replacement: str | None, offline: bool,
-) -> None:
-    """After a failed rotation, a fresh process may resume a concurrent replacement only."""
-    turns, runtime, project = private_turns, private_turns.runtime, private_turns.project
-    client, binding_path = _start_compacting_session(turns)
-    client.timeout_after_compaction_turns.add(2)
-    prompt = client.prompt_stream
-    saved: bytes | None = None
-    storage = runtime / "context-delivery"
-    original = runtime / "detached"
-
-    def fail_rotation(*args: Any, **kwargs: Any) -> dict[str, Any]:
-        nonlocal saved
-        try:
-            return prompt(*args, **kwargs)
-        except OarHostError:
-            # Interleave a second successful start after A's compaction but before A cleans up.
-            if replacement:
-                fresh = turns.plan("oar-replace", "start_new")
-                turns.run(fresh, _OfflineOarClient(native_session_id=replacement))
-                saved = binding_path.read_bytes()
-            if offline:
-                storage.rename(original)
-                storage.write_text("unavailable")
-            else:
-                _read_only_context(runtime, patch)
-            raise
-
-    req2 = turns.plan("oar-rot-t2")
-    with monkeypatch.context() as patch:
-        patch.setattr(client, "prompt_stream", fail_rotation)
-        with pytest.raises(BuiltInHostError) as timeout_err:
-            turns.run(req2, client)
-    assert timeout_err.value.failure_kind == "executor_timeout"
-    assert len(client.closed_session_keys) == 2
-    if replacement:
-        assert saved and binding_path.read_bytes() == saved
-    else:
-        assert not binding_path.exists()
-
-    if offline:
-        storage.unlink()
-        original.rename(storage)
-    req3 = turns.plan("oar-rot-t3")
-    repo_root = Path(__file__).resolve().parents[2]
+def _resume_in_new_process(turns: _Turns, native_id: str) -> str:
+    req = turns.plan("oar-process-resume")
     proc = subprocess.run(
         [sys.executable, "-c", (
             "from tests.control_plane.test_oar_turn_context_delivery import _probe_resume; _probe_resume()"
         )],
-        input=json.dumps([req3, str(project), str(runtime), replacement]),
-        cwd=str(repo_root),
-        env={**os.environ, "PYTHONPATH": str(repo_root)},
-        capture_output=True,
-        text=True,
-        check=True,
+        input=json.dumps([req, str(turns.project), str(turns.runtime), native_id]),
+        cwd=Path(__file__).resolve().parents[2],
+        capture_output=True, text=True, check=True,
     )
-    assert proc.stdout.strip() == (replacement or "session_missing")
+    return proc.stdout.strip()
 
 
 def _probe_resume() -> None:
-
     req, project, runtime, expected = json.load(sys.stdin)
 
     class GuardClient(_OfflineOarClient):
         def open_session(self, params: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
-            assert expected and params.get("resume") == expected
+            assert params["resume"] == expected
             return super().open_session(params, **kwargs)
 
-    client = GuardClient(native_session_id=expected or "unexpected")
-    try:
-        run_oar_turn_host(
-            req, runtime_id="codex", runtime_root=Path(runtime), project=Path(project),
-            permission_mode="read_only", oar_client=client,
-        )
-    except BuiltInHostError as exc:
-        print(exc.failure_kind)
+    client = GuardClient(native_session_id=expected)
+    run_oar_turn_host(
+        req, runtime_id="codex", runtime_root=Path(runtime), project=Path(project),
+        permission_mode="read_only", oar_client=client,
+    )
+    sent, = client.sent_prompts
+    if sent == render_prompt(extract_turn_authority(req)):
+        print("full")
     else:
-        assert len(client.sent_prompts) == 1
-        print(expected)
+        assert '"mode":"delta"' in sent
+        print("delta")
+
+
+@pytest.mark.parametrize("fault", ["runtime", "context", "missing", "replacement"])
+def test_compaction_timeout_survives_storage_loss_and_restart(
+    private_turns: _Turns, monkeypatch: pytest.MonkeyPatch, fault: str,
+) -> None:
+    """A storage failure after dispatch must not make the sent delta reusable."""
+    from contextlib import ExitStack
+
+    turns = private_turns
+    client, binding = _bound_session(turns)
+    prompt = client.prompt_stream
+    runtime = turns.runtime
+    storage = runtime / "context-delivery"
+    session_id = client.native_session_id
+    replacement = None
+    client.timeout_after_compaction_turns.add(2)
+
+    def fail(params, *, on_event, **kwargs):
+        nonlocal session_id, replacement
+        on_event({"sessionId": client.native_session_id, "agentPath": [],
+                  "kind": "compaction_ended", "outcome": "completed"})
+        try:
+            return prompt(params, on_event=on_event, **kwargs)
+        except OarHostError:
+            if fault == "replacement":
+                session_id = "oar-fresh-B"
+                turns.run(turns.plan("oar-replace", "start_new"), _OfflineOarClient(native_session_id=session_id))
+                replacement = binding.read_bytes()
+            if fault == "missing":
+                original = runtime / "detached"
+                storage.rename(original)
+                restore.callback(original.rename, storage)
+                storage.write_text("unavailable")
+                restore.callback(storage.unlink)
+            else:
+                root = runtime if fault == "runtime" else storage
+                for path in [root, *root.rglob("*")]:
+                    if not path.is_symlink():
+                        mode = path.stat().st_mode & 0o777
+                        restore.callback(path.chmod, mode)
+                        path.chmod(mode & ~0o222)
+            raise
+
+    monkeypatch.setattr(client, "prompt_stream", fail)
+    request = turns.plan("oar-timeout")
+    with ExitStack() as restore, pytest.raises(BuiltInHostError) as caught:
+        turns.run(request, client)
+    assert caught.value.failure_kind == "executor_timeout"
+    assert len(client.closed_session_keys) == 2
+    assert '"mode":"delta"' in client.sent_prompts[1]
+    if replacement is not None:
+        assert binding.read_bytes() == replacement
+    mode = _resume_in_new_process(turns, session_id)
+    assert mode == ("delta" if replacement else "full")
