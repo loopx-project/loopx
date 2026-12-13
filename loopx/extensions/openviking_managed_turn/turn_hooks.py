@@ -39,18 +39,6 @@ def _extract_turn_query(payload: Mapping[str, Any], decision: Mapping[str, Any] 
             pa = str(work.get("primary_action") or "").strip()
             if pa:
                 parts.append(pa)
-            wlc = work.get("work_lane_contract")
-            if isinstance(wlc, Mapping):
-                for key in ("lane", "obligation"):
-                    val = str(wlc.get(key) or "").strip()
-                    if val:
-                        parts.append(val)
-        wlc = source.get("work_lane_contract")
-        if isinstance(wlc, Mapping):
-            for key in ("lane", "obligation"):
-                val = str(wlc.get(key) or "").strip()
-                if val:
-                    parts.append(val)
         if not parts:
             route = source.get("route")
             ea = (

@@ -5,6 +5,7 @@ from collections.abc import Mapping, Sequence
 import hashlib
 import http.client
 import json
+import time
 from typing import Any
 import urllib.error
 import urllib.parse
@@ -32,6 +33,71 @@ def _redact_secret(text: str, secret: str | None) -> str:
     if secret and len(secret) >= 6:
         return text.replace(secret, "[REDACTED]")
     return text
+
+
+def _extract_response_socket(stream: Any) -> Any:
+    """Locate the underlying socket object on an HTTPResponse or HTTPError stream."""
+    current = stream
+    for _ in range(6):
+        if current is None:
+            return None
+        if hasattr(current, "settimeout"):
+            return current
+        for attr in ("_sock", "raw", "fp"):
+            nxt = getattr(current, attr, None)
+            if nxt is not None and nxt is not current:
+                current = nxt
+                break
+        else:
+            return None
+    return None
+
+
+def _read_stream_until_deadline(
+    stream: Any,
+    *,
+    max_bytes: int,
+    deadline: float,
+    raise_on_timeout: bool,
+) -> bytes:
+    """Read up to max_bytes from an HTTP response stream under one monotonic deadline."""
+    target = getattr(stream, "fp", None) if isinstance(stream, urllib.error.HTTPError) else stream
+    if target is None or max_bytes <= 0:
+        return b""
+    sock = _extract_response_socket(target)
+    read_fn = getattr(target, "read1", None)
+    if not callable(read_fn):
+        read_fn = getattr(target, "read", None)
+    if not callable(read_fn):
+        return b""
+    isclosed_fn = getattr(target, "isclosed", None)
+    chunks: list[bytes] = []
+    remaining_bytes = max_bytes
+    while remaining_bytes > 0:
+        if callable(isclosed_fn) and isclosed_fn():
+            break
+        remaining_time = deadline - time.monotonic()
+        if remaining_time <= 0.0:
+            if not raise_on_timeout:
+                break
+            if chunks:
+                raise TimeoutError("response body timeout budget exhausted")
+            socket_timeout = 0.001
+        else:
+            socket_timeout = max(0.001, remaining_time)
+        try:
+            if sock is not None:
+                sock.settimeout(socket_timeout)
+            chunk = read_fn(remaining_bytes)
+        except (OSError, TimeoutError, http.client.HTTPException):
+            if raise_on_timeout:
+                raise
+            break
+        if not chunk:
+            break
+        chunks.append(chunk)
+        remaining_bytes -= len(chunk)
+    return b"".join(chunks)
 
 
 def filter_tenant_recall_entries(
@@ -105,6 +171,12 @@ class OpenVikingManagedTurnClient:
         extra_headers: Mapping[str, str] | None = None,
         timeout_seconds: float = 3.0,
     ) -> dict[str, Any]:
+        effective_timeout = float(timeout_seconds)
+        if effective_timeout <= 0.0:
+            raise OpenVikingTransportError(
+                f"OpenViking {method} {path} skipped: timeout budget exhausted",
+                outcome_uncertain=False,
+            )
         url = f"{self.service_url}{path}"
         data = (
             json.dumps(dict(body), ensure_ascii=False).encode("utf-8")
@@ -115,19 +187,33 @@ class OpenVikingManagedTurnClient:
         if extra_headers:
             headers.update(extra_headers)
         req = urllib.request.Request(url, data=data, headers=headers, method=method)
+        request_deadline = time.monotonic() + effective_timeout
         try:
-            with urllib.request.urlopen(req, timeout=max(0.2, float(timeout_seconds))) as resp:
-                raw = resp.read(262144).decode("utf-8", errors="replace")
+            with urllib.request.urlopen(req, timeout=max(0.001, effective_timeout)) as resp:
+                raw = _read_stream_until_deadline(
+                    resp,
+                    max_bytes=262144,
+                    deadline=request_deadline,
+                    raise_on_timeout=True,
+                ).decode("utf-8", errors="replace")
         except urllib.error.HTTPError as exc:
             try:
-                detail = exc.read(1024).decode("utf-8", errors="replace").strip()[:200]
-            except (OSError, http.client.HTTPException):
-                detail = ""
+                detail = (
+                    _read_stream_until_deadline(
+                        exc,
+                        max_bytes=1024,
+                        deadline=request_deadline,
+                        raise_on_timeout=False,
+                    )
+                    .decode("utf-8", errors="replace")
+                    .strip()[:200]
+                )
             finally:
                 exc.close()
+            redacted_detail = _redact_secret(detail, self._api_key)
+            suffix = f": {redacted_detail}" if redacted_detail else ""
             raise OpenVikingTransportError(
-                f"OpenViking {method} {path} returned {exc.code}: "
-                f"{_redact_secret(detail, self._api_key)}",
+                f"OpenViking {method} {path} returned {exc.code}{suffix}",
                 status_code=int(exc.code),
                 outcome_uncertain=False,
             ) from exc
