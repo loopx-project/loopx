@@ -2,24 +2,83 @@
 from __future__ import annotations
 
 import hashlib
+import logging
+import time
 from collections.abc import Callable, Mapping, Sequence
+from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from ...cli_commands.lark_inbox import build_lark_operator_inbox_urgency_projector
+from ...control_plane.quota.effective_action import EffectiveAction
+from ...control_plane.runtime.time import parse_timestamp, timestamp_age_at_least
 from ...control_plane.turn_driver.loop_controller import (
     DEFAULT_BOUNDED_PROGRESS_MAX_TURNS,
     resolve_validated_progress_continuation_step,
 )
 from ...control_plane.work_items.action_selection_contract import action_portfolio_requires_explicit_selection
-from .steward_commands import native_command, native_goal_source
+from .managed_retry import Recover, recovery_probe, retry_candidate
+from .steward_followup_reconcile import has_no_turn_delivery_effects, has_steward_delivery_output
+from .steward_commands import native_agent_todos, native_command, native_goal_source
 from .steward_monitor_turns import (
+    ADVANCEMENT_PRECOMMIT_RETRY_COOLDOWN_SECONDS,
     ADVANCEMENT_ATTEMPT_SUFFIXES,
+    FOLLOWUP_TARGET_PREFIX,
+    _past_precommit_cooldown,
     advancement_turn_id,
     resolve_advancement_attempt_id,
 )
 
+if TYPE_CHECKING:
+    from .steward_managed_mode import ManagedSessionTurn
+
 ADVANCEMENT_PROGRESS_STEP_PREFIX = ".progress."
+
+
+def launching_goals(
+    store: Any, sessions: Sequence[Mapping[str, object]], *, hold_seconds: float,
+) -> set[str]:
+    """Stagger automatic starts during admission, without serializing actual model work."""
+    launching = set()
+    now = datetime.now(timezone.utc)
+    for session in sessions:
+        if not isinstance(session, Mapping):
+            continue
+        active, goal = session.get("active_turn_id"), session.get("goal_id")
+        if (session.get("continue_goal") is not True or not isinstance(goal, str)
+                or not isinstance(active, str) or not active):
+            continue
+        try:
+            turn = store.load_turn(str(session["session_id"]), active)
+            if (not turn or turn.get("origin") != "native_loopx" or turn.get("upstream_turn_id")
+                    or turn.get("status") not in {"starting", "running"}):
+                continue
+            created = parse_timestamp(turn.get("created_at"))
+            if created and 0 <= (now - created).total_seconds() < hold_seconds:
+                launching.add(goal)
+        except (OSError, KeyError, ValueError, RuntimeError, TypeError):
+            # The individual session retains its own failure handling in the pump.
+            continue
+    return launching
+
+
+def reconcile_inbox(
+    controller: Any, session_id: str, *, running: tuple[Mapping[str, Any], dict[str, Any]] | None = None,
+) -> None:
+    """Reconcile the original private reply routes for both idle and live Turns."""
+    from ...extensions.lark.managed_inbox_steering import reconcile_pending_managed_inbox_deliveries, steer_running_inbox
+
+    try:
+        # list_sessions deliberately omits the private reply route.
+        enrolled = controller.store.load_session(session_id) or {}
+        reconcile_pending_managed_inbox_deliveries(controller, session=enrolled)
+        if running is not None:
+            from .steward_managed_mode import ManagedSessionTurn
+
+            turn, observations = running
+            steer_running_inbox(ManagedSessionTurn(controller), enrolled, turn, observations)
+    except (OSError, RuntimeError, ValueError) as exc:
+        logging.getLogger(__name__).debug("Managed Inbox delivery deferred (%s)", type(exc).__name__)
 
 
 def _scoped_inbox_projector(
@@ -27,6 +86,7 @@ def _scoped_inbox_projector(
     goal_id: str,
     *,
     allowed_reply_routes: Sequence[str],
+    defer_material_review_preemption: bool = True,
 ) -> Callable[..., dict[str, Any]]:
     runtime_root_arg: Any = None
     if getattr(controller, "registry_path", None) is not None:
@@ -37,7 +97,7 @@ def _scoped_inbox_projector(
     return build_lark_operator_inbox_urgency_projector(
         runtime_root_arg=runtime_root_arg,
         allowed_reply_routes=allowed_reply_routes,
-        defer_material_review_preemption=True,
+        defer_material_review_preemption=defer_material_review_preemption,
     )
 
 
@@ -49,6 +109,25 @@ _NON_EXECUTABLE_SUMMARY_LANES = (
     "current_agent_blocker_items",
     "blocker_items",
 )
+_IDLE_MATERIAL_REVIEW_ACTIONS = frozenset({"terminal_no_followup", "monitor_quiet_skip"})
+MAX_MATERIAL_REVIEW_RECOVERY_ATTEMPTS = 3
+MATERIAL_REVIEW_RECOVERY_EXHAUSTED_ERROR_CODE = "material_review_recovery_exhausted"
+
+
+class MaterialReviewRecoveryExhaustedError(RuntimeError):
+    """Raised when bounded material-review recovery attempts exhaust without ACK."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        page_ref: str,
+        recovery_message_id: str | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.error_code = MATERIAL_REVIEW_RECOVERY_EXHAUSTED_ERROR_CODE
+        self.page_ref = page_ref
+        self.recovery_message_id = recovery_message_id
 
 
 def _should_run_guard(
@@ -57,6 +136,8 @@ def _should_run_guard(
     goal_id: str,
     agent_id: str,
     allowed_reply_routes: Sequence[str],
+    defer_material_review_preemption: bool = True,
+    workspace: Path | None = None,
 ) -> dict[str, Any]:
     return native_command(
         controller,
@@ -64,12 +145,230 @@ def _should_run_guard(
             "quota", "should-run", "--goal-id", goal_id, "--agent-id", agent_id,
             "--dry-run", "--context-delivery", "off",
         ],
+        guard_workspace=workspace,
         operator_inbox_urgency_projector=_scoped_inbox_projector(
             controller,
             goal_id,
             allowed_reply_routes=allowed_reply_routes,
+            defer_material_review_preemption=defer_material_review_preemption,
         ),
     )
+
+
+def _is_zero_write_material_review_failure(turn: Any) -> bool:
+    if not isinstance(turn, dict) or turn.get("status") != "completed":
+        return False
+    response = turn.get("response")
+    if not isinstance(response, dict):
+        return False
+    native = response.get("native_loopx")
+    if not isinstance(native, dict) or native.get("status") != "failed":
+        return False
+    effects = native.get("effects")
+    return not (
+        isinstance(effects, dict)
+        and (effects.get("state_written") is True or effects.get("quota_spent") is True)
+    )
+
+
+def _past_material_review_recovery_cooldown(
+    turn: Any,
+    *,
+    attempt: int,
+    now: float | None = None,
+) -> bool:
+    if attempt <= 1:
+        return _past_precommit_cooldown(turn, now)
+    cooldown = ADVANCEMENT_PRECOMMIT_RETRY_COOLDOWN_SECONDS * (2 ** (attempt - 1))
+    return timestamp_age_at_least(turn.get("completed_at"), cooldown, now=now)
+
+
+def _resolve_material_review_operation_id(
+    store: Any,
+    session: str,
+    page_ref: str,
+    *,
+    now: float | None = None,
+) -> str | None:
+    base_op = "material-review." + hashlib.sha256(page_ref.encode()).hexdigest()[:40]
+    first = store.turn_for_client(session, "managed." + base_op)
+    if first is None:
+        return base_op
+    latest = first
+    for attempt in range(1, MAX_MATERIAL_REVIEW_RECOVERY_ATTEMPTS + 1):
+        if not _is_zero_write_material_review_failure(latest):
+            return None
+        recovery_op = f"{base_op}.recovery" if attempt == 1 else f"{base_op}.recovery.{attempt}"
+        recorded = store.turn_for_client(session, "managed." + recovery_op)
+        if recorded is None:
+            if not _past_material_review_recovery_cooldown(latest, attempt=attempt, now=now):
+                return None
+            return recovery_op
+        latest = recorded
+    if not _is_zero_write_material_review_failure(latest):
+        return None
+    if not _past_material_review_recovery_cooldown(
+        latest, attempt=MAX_MATERIAL_REVIEW_RECOVERY_ATTEMPTS + 1, now=now
+    ):
+        return None
+    raise MaterialReviewRecoveryExhaustedError(
+        "operator inbox material review page exhausted bounded recovery attempts without settlement; "
+        "inspect existing inbox receipts and complete ACK manually",
+        page_ref=page_ref,
+    )
+
+
+def _material_review_recovery_notice_id(page_ref: str) -> str:
+    return "material_review_recovery_exhausted." + hashlib.sha256(page_ref.encode()).hexdigest()[:24]
+
+
+def _record_material_review_recovery_exhausted_notice(
+    service: Any,
+    actor: dict[str, Any],
+    *,
+    session: str,
+    page_ref: str,
+    drain_limit: int = 20,
+) -> str | None:
+    """Project an idempotent, operator-readable ACK recovery notice into session history."""
+    store = getattr(service, "store", None)
+    if store is None or not callable(getattr(store, "append_message", None)):
+        return None
+    notice_id = _material_review_recovery_notice_id(page_ref)
+    messages_fn = getattr(store, "messages", None)
+    if callable(messages_fn):
+        try:
+            for existing in messages_fn(session):
+                if isinstance(existing, dict) and existing.get("message_id") == notice_id:
+                    return notice_id
+        except (OSError, ValueError):
+            pass
+    goal_id = str(actor.get("goal_id") or "").strip()
+    agent_id = str(actor.get("agent_id") or "").strip()
+    bounded_limit = max(1, min(int(drain_limit), 100))
+    receipt_rows: list[str] = []
+    verified_unacked_ids: list[str] = []
+    pending_ids: list[str] = []
+    controller = getattr(service, "controller", None)
+    if controller is not None and getattr(controller, "registry_path", None) is not None and goal_id:
+        try:
+            from ...cli_commands.lark_inbox import (
+                material_review_page,
+                material_review_page_existing_receipts,
+                resolve_goal_lark_inbox_scope,
+            )
+
+            registry_path, _ = native_goal_source(controller, goal_id)
+            inbox_project, inbox_config = resolve_goal_lark_inbox_scope(
+                registry_path=registry_path,
+                goal_id=goal_id,
+                agent_id=agent_id,
+            )
+            if inbox_config:
+                page = material_review_page(
+                    project=inbox_project,
+                    config_path=inbox_config,
+                    limit=bounded_limit,
+                    expected=page_ref,
+                )
+                for item in page.get("items") or []:
+                    if isinstance(item, dict) and item.get("message_id"):
+                        pending_ids.append(str(item["message_id"]))
+                existing_receipts = material_review_page_existing_receipts(
+                    project=inbox_project,
+                    config_path=inbox_config,
+                    page=page,
+                )
+                for row in existing_receipts:
+                    if isinstance(row, dict) and row.get("message_id") and not row.get("acknowledged"):
+                        mid = str(row["message_id"])
+                        verified_unacked_ids.append(mid)
+                        receipt_rows.append(f"{mid} ({row.get('receipt_kind') or 'verified'})")
+        except (OSError, ValueError):
+            pass
+    verified_set = set(verified_unacked_ids)
+    unreviewed_ids = [mid for mid in pending_ids if mid not in verified_set]
+    lines = [
+        f"Blocked (`{MATERIAL_REVIEW_RECOVERY_EXHAUSTED_ERROR_CODE}`): bounded operator-inbox material review "
+        f"recovery exhausted ({MAX_MATERIAL_REVIEW_RECOVERY_ATTEMPTS} retries) without ACK settlement.",
+        f"- Original page ref: `{page_ref}`",
+    ]
+    if receipt_rows:
+        lines.append(
+            "- Existing verified receipts awaiting ACK only (do NOT re-send duplicate replies): "
+            + ", ".join(receipt_rows)
+        )
+    if unreviewed_ids:
+        lines.append(
+            "- Remaining unreviewed message IDs on original page (review before ACK): "
+            + ", ".join(unreviewed_ids)
+        )
+    elif not receipt_rows and pending_ids:
+        lines.append("- Pending message IDs on original page: " + ", ".join(pending_ids))
+    if goal_id and agent_id:
+        lines.append(
+            f"- Authorized readback: `loopx lark-inbox drain --goal-id {goal_id} --agent-id {agent_id} "
+            f"--limit {bounded_limit} --expect-material-page {page_ref}`"
+        )
+        if verified_unacked_ids:
+            ack_flags = " ".join(f"--message-id {mid}" for mid in verified_unacked_ids)
+            lines.append(
+                f"- Authorized ACK for verified receipts only (no duplicate reply): "
+                f"`loopx lark-inbox ack --goal-id {goal_id} --agent-id {agent_id} {ack_flags} --execute`"
+            )
+    store.append_message(
+        session,
+        role="agent",
+        text="\n".join(lines),
+        origin="native_loopx",
+        message_id=notice_id,
+    )
+    return notice_id
+
+
+def _submit_idle_material_review(
+    service: Any,
+    actor: dict[str, Any],
+    *,
+    agent: str,
+    session: str,
+) -> dict[str, Any] | None:
+    guard = _should_run_guard(
+        service.controller,
+        goal_id=actor["goal_id"],
+        agent_id=agent,
+        allowed_reply_routes=(),
+        defer_material_review_preemption=False,
+    )
+    cadence = guard.get("automation_cadence_readback") or {}
+    if (cadence.get("eligibility") or {}).get("eligible_now") is False:
+        return None
+    if (
+        guard.get("should_run") is not True
+        or guard.get("effective_action") != EffectiveAction.OPERATOR_INBOX_MATERIAL_REVIEW_DUE.value
+    ):
+        return None
+    from ...control_plane.work_items.interaction_contract import operator_inbox_material_review_lane_fields
+
+    page_ref, drain_limit = operator_inbox_material_review_lane_fields(guard)
+    if not page_ref:
+        return None
+    try:
+        operation = _resolve_material_review_operation_id(service.store, session, page_ref)
+    except MaterialReviewRecoveryExhaustedError as exc:
+        notice_id = _record_material_review_recovery_exhausted_notice(
+            service,
+            actor,
+            session=session,
+            page_ref=page_ref,
+            drain_limit=drain_limit,
+        )
+        exc.recovery_message_id = notice_id
+        raise
+    if operation is None:
+        return None
+    turn, created = service.submit(session, agent_id=agent, operation_id=operation, _automatic=True)
+    return turn if created else None
 
 
 def _excluded_summary_todo_ids(guard: dict[str, Any]) -> set[str]:
@@ -103,6 +402,13 @@ def _has_unsatisfied_dependency(row: dict[str, Any], todos_by_id: dict[str, dict
     return False
 
 
+def _todo_index(rows: Sequence[dict[str, object]]) -> dict[str, dict[str, Any]]:
+    return {
+        key: row for row in rows
+        if isinstance(row, dict) and isinstance(key := row.get("todo_id"), str) and key
+    }
+
+
 def _is_runnable_advancement_row(
     row: dict[str, Any],
     *,
@@ -120,7 +426,7 @@ def _is_runnable_advancement_row(
         and row.get("claimed_by") == agent
         and row.get("resume_ready") is not False
         and row.get("action_kind") != "generate_periodic_report"
-        and not str(row.get("target_key") or "").startswith("cadence_")
+        and not str(row.get("target_key") or "").startswith(("cadence_", FOLLOWUP_TARGET_PREFIX))
         and not _has_unsatisfied_dependency(row, todos_by_id)
     )
 
@@ -135,6 +441,13 @@ def _completed_native_execution(turn: Any) -> Mapping[str, Any] | None:
     return native if isinstance(native, Mapping) else None
 
 
+def _automatic_advancement(turn: Mapping[str, Any]) -> bool:
+    """Only older Turns lack the submission source. Keep ambiguous legacy waits closed."""
+    if "_automatic_continuation" in turn:
+        return turn["_automatic_continuation"] is not False
+    return str(turn.get("client_turn_id") or "").startswith("managed.advancement.")
+
+
 def should_wake_managed_continuation(turn: Mapping[str, Any]) -> bool:
     """A fresh settlement can request one earlier admission check, never another budget."""
     result = _completed_native_execution(turn)
@@ -143,7 +456,7 @@ def should_wake_managed_continuation(turn: Mapping[str, Any]) -> bool:
         return False
     client_id = str(turn.get("client_turn_id") or "")
     last_step = f"{ADVANCEMENT_PROGRESS_STEP_PREFIX}{DEFAULT_BOUNDED_PROGRESS_MAX_TURNS - 1}"
-    return not (client_id.startswith("managed.advancement.") and client_id.endswith(last_step))
+    return not (_automatic_advancement(turn) and client_id.endswith(last_step))
 
 
 def _bound_continuation_decision(
@@ -214,6 +527,8 @@ def _resolve_managed_advancement_operation_id(
     *,
     quota_decision: Mapping[str, Any] | None = None,
     decision_builder: Callable[[str], Mapping[str, Any] | None] | None = None,
+    on_wait: Callable[[bool], None] | None = None,
+    recover: Recover | None = None,
     max_turns: int = DEFAULT_BOUNDED_PROGRESS_MAX_TURNS,
 ) -> str | None:
     """Delegate bounded validated_progress continuation to control_plane.turn_driver.loop_controller."""
@@ -221,46 +536,129 @@ def _resolve_managed_advancement_operation_id(
         store, actor, base=advancement_turn_id(todo), todo_ids={str(todo.get("todo_id") or "")},
         decision_for=lambda _, turn: quota_decision if quota_decision is not None else (
             decision_builder(turn) if decision_builder is not None else None
-        ), max_turns=max_turns,
+        ), max_turns=max_turns, on_wait=on_wait, recover=recover,
     )
+
+
+def _progress_after_wait(
+    store: Any, actor: Mapping[str, Any], todo_id: str, waited: Mapping[str, Any],
+    following: Mapping[str, Any] | None,
+) -> Mapping[str, Any] | None:
+    """Locate explicit progress inside this gap. The loop controller qualifies it below."""
+    prior = _completed_native_execution(waited)
+    if (not prior or prior.get("ok") is not True or prior.get("replayed") is not False
+            or prior.get("status") != "stopped" or prior.get("result_kind") != "wait"
+            or has_steward_delivery_output(waited)):
+        return None
+    request, effects = waited.get("loopx_request"), prior.get("effects")
+    sid = actor.get("session_id")
+    if (not sid or actor.get("schema_version") != "loopx_managed_session_actor_v0"
+            or waited.get("session_id") != sid or waited.get("origin") != "native_loopx"
+            or waited.get("loopx_execution") is not True or not isinstance(request, Mapping)
+            or request.get("actor") != actor or request.get("work_kind") != "native_turn"
+            or request.get("operation") != "native_turn" or not request.get("host")
+            or request.get("todo_id") not in (None, todo_id)
+            or not isinstance(effects, Mapping) or not has_no_turn_delivery_effects(effects)):
+        return None
+    row = store.load_session(sid)
+    if not row or row.get("continue_goal") is not True:
+        return None
+    if following is not None:
+        before = following.get("turn_id")
+        if not isinstance(before, str) or not before:
+            return None
+    else:
+        before = None
+        if row.get("active_turn_id") or row.get("last_activity_at") == waited.get("completed_at"):
+            return None
+    direct = store.previous_reply_turn(sid, before_turn_id=before)
+    progress = _completed_native_execution(direct)
+    if (not direct or not progress or progress.get("status") != "committed"
+            or progress.get("replayed") is not False or progress.get("dry_run") is not False):
+        return None
+    saved, client = direct.get("loopx_request"), direct.get("client_turn_id")
+    if (direct.get("session_id") != sid or direct.get("origin") != "native_loopx"
+            or direct.get("loopx_execution") is not True or progress.get("ok") is not True
+            or not isinstance(client, str) or not client.startswith("managed.") or _automatic_advancement(direct)
+            or not isinstance(saved, Mapping) or saved.get("operation") != "native_turn"
+            or saved.get("work_kind") != "native_turn" or saved.get("todo_id") != todo_id
+            or saved.get("turn_instance_id") != "managed-session." + client.removeprefix("managed.")
+            or saved.get("actor") != actor or saved.get("host") != request.get("host")
+            or any(k in saved for k in ("advancement_choices", "creation_request", "registered_watch"))
+            or progress.get("result_kind") != "validated_progress"):
+        return None
+    stop = parse_timestamp(waited.get("completed_at"))
+    start, end = parse_timestamp(direct.get("created_at")), parse_timestamp(direct.get("completed_at"))
+    if not stop or not start or not end or not stop < start <= end:
+        return None
+    if following is None:
+        if row.get("last_activity_at") != direct.get("completed_at"):
+            return None
+    else:
+        next_start = parse_timestamp(following.get("created_at"))
+        if not next_start or next_start <= end:
+            return None
+    return progress
 
 
 def _next_advancement(
     store: Any, actor: dict[str, Any], *, base: str, todo_ids: set[str],
     decision_for: Callable[[str, str], Mapping[str, Any] | None],
+    on_wait: Callable[[bool], None] | None = None,
+    recover: Recover | None = None,
     max_turns: int = DEFAULT_BOUNDED_PROGRESS_MAX_TURNS,
 ) -> str | None:
     """One bounded attempt chain per revision. A suggestion is never an execution receipt."""
-    prior_executions: list[Mapping[str, Any]] = []
+    # Keep the first admission and the final attempt paired, even on a retry.
+    attempts: list[tuple[Mapping[str, Any], Mapping[str, Any]]] = []
     for step in range(max_turns):
         operation = f"{base}{ADVANCEMENT_PROGRESS_STEP_PREFIX}{step}" if step else base
         cache: dict[str, Mapping[str, object] | None] = {}
         candidate_operation = resolve_advancement_attempt_id(store, actor, operation, cache=cache)
         if candidate_operation is not None:
-            if not prior_executions:
+            if not attempts:
                 return candidate_operation
             break
         # Include the same bounded retries on later steps as on the first.
         latest = next((cache[operation + suffix] for suffix in reversed(ADVANCEMENT_ATTEMPT_SUFFIXES)
                        if cache.get(operation + suffix) is not None), None)
-        execution = _completed_native_execution(latest)
-        if execution is None:
+        if latest is not None and latest is cache.get(operation) and recover is not None:
+            retry, latest = retry_candidate(store, actor, operation, latest, recover)
+            if retry is not None:
+                candidate_operation = retry
+                if not attempts:
+                    return retry
+                break
+        if latest is None:
             return None
-        prior_executions.append(execution)
+        attempts.append((cache.get(operation) or latest, latest))
     else:
         return None
     # Neutral operations can alternate tasks. Qualify actual receipts separately
     # so no task ever supplies another task's progress, admission or lineage.
     histories: dict[str, list[Mapping[str, Any]]] = {}
-    for result in prior_executions:
+    recovered: set[str] = set()
+    for i, (_, turn) in enumerate(attempts):
+        result = _completed_native_execution(turn)
+        if result is None:
+            return None
         receipt = result.get("receipt")
         lineage = receipt.get("lineage") if isinstance(receipt, Mapping) else None
         tid = lineage.get("todo_id") if isinstance(lineage, Mapping) else None
-        if not isinstance(tid, str) or tid not in todo_ids:
+        if not isinstance(lineage, Mapping) or not isinstance(tid, str) or tid not in todo_ids:
             return None
+        if (result.get("result_kind") == "wait" and lineage.get("agent_id") == actor.get("agent_id")
+                and lineage.get("goal_id") == actor.get("goal_id")):
+            following = attempts[i + 1][0] if i + 1 < len(attempts) else cache.get(operation)
+            newer = _progress_after_wait(store, actor, tid, turn, following)
+            if newer is not None:
+                result = newer
+                recovered.add(tid)
         histories.setdefault(tid, []).append(result)
     for todo_id, executions in histories.items():
         decision = decision_for(todo_id, f"managed-session.{candidate_operation}")
+        if todo_id in recovered and not decision:
+            return None
         if resolve_validated_progress_continuation_step(
             prior_executions=executions,
             lineage={
@@ -272,18 +670,28 @@ def _next_advancement(
             quota_decision=decision,
             allow_host_execution_preparation=True,
         ) is None:
+            # A retained wait is distinct from an empty queue. Only surface a
+            # matching receipt. This observation never decides whether to run.
+            last = executions[-1]
+            latest_receipt, effects = last.get("receipt"), last.get("effects")
+            origin = latest_receipt.get("lineage") if isinstance(latest_receipt, Mapping) else None
+            if (on_wait and last.get("status") == "stopped" and last.get("result_kind") == "wait"
+                    and isinstance(effects, Mapping) and effects.get("state_written") is False
+                    and isinstance(origin, Mapping) and origin.get("goal_id") == actor.get("goal_id")
+                    and origin.get("agent_id") == actor.get("agent_id")):
+                on_wait(last.get("task_read_only") is True)
             return None
     return candidate_operation
 
 
 def current_advancement_choice(
-    store: Any, monitor: Any, actor: dict[str, Any], revisions: Mapping[str, object],
+    store: Any, controller: Any, actor: dict[str, Any], revisions: Mapping[str, object],
     todo_id: str, decision: Mapping[str, Any],
 ) -> bool:
     """A fresh Quota grant cannot revive an attempt retained by this conversation."""
     if todo_id not in revisions:
         return False
-    current = {row["todo_id"]: row for row in monitor.todos(actor)}
+    current = _todo_index(native_agent_todos(controller, actor))
     row = current.get(todo_id)
     return bool(
         row and advancement_turn_id(row) == revisions[todo_id]
@@ -294,7 +702,59 @@ def current_advancement_choice(
     )
 
 
-def advance_idle_session(service: Any, monitor: Any, actor: dict[str, Any]) -> dict[str, Any] | None:
+def _observations(controller: Any) -> dict[str, dict[str, Any]]:
+    cache = getattr(controller, "_managed_continuation_checks", None)
+    return cache if isinstance(cache, dict) else {}
+
+
+def record_check(controller: Any, session_id: str, state: str, **facts: Any) -> None:
+    # Disposable readback only. Neither quota nor the worker consumes this cache.
+    cache = _observations(controller)
+    if len(cache) >= 512 and session_id not in cache:
+        cache.pop(next(iter(cache)), None)
+    cache[session_id] = {"state": state, "checked_at_ms": time.time_ns() // 1_000_000, **facts}
+
+
+def continuation_status(controller: Any, row: Mapping[str, Any]) -> dict[str, Any]:
+    result = _observations(controller).get(row["session_id"], {"state": "checking"})
+    if row.get("active_turn_id"):
+        result = {"state": "running"}
+    return {**result, "independent_worktree": bool(row.get("managed_worktree"))}
+
+
+def check_continuation(service: Any, actor: dict[str, Any], routes: Sequence[str], *,
+                       enrolling: bool = False) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Use the same admitted directory in the idle preview, binding and execution."""
+    controller, sid = service.controller, actor["session_id"]
+    for attempt in range(2):
+        path = actor.get("workspace_path")
+        guard = _should_run_guard(
+            controller, goal_id=actor["goal_id"], agent_id=actor["agent_id"], allowed_reply_routes=routes,
+            workspace=Path(path) if path else None,
+        )
+        action = guard.get("effective_action")
+        eligibility = (guard.get("automation_cadence_readback") or {}).get("eligibility") or {}
+        if eligibility.get("eligible_now") is False:
+            record_check(controller, sid, "scheduled", next_eligible_at_ms=eligibility.get("next_eligible_at_ms"))
+        elif guard.get("should_run") is True and action == EffectiveAction.AGENT_WORKSPACE_REPAIR.value:
+            from .managed_worktree import prepare_worktree
+
+            record_check(controller, sid, "workspace_required")
+            if attempt or guard.get("workspace_repair_allowed") is not True:
+                raise ValueError("the registered project still requires an independent worktree")
+            actor = prepare_worktree(service, actor, guard, enrolling=enrolling)
+            continue
+        else:
+            known = action if isinstance(action, str) and action in EffectiveAction._value2member_map_ else None
+            supported = action in (EffectiveAction.NORMAL_RUN.value, EffectiveAction.AUTONOMOUS_REPLAN_REQUIRED.value,
+                                   EffectiveAction.LARK_INBOX_REPLY_DUE.value)
+            record_check(controller, sid, "eligible" if guard.get("should_run") is True and supported
+                         else "blocked" if guard.get("should_run") is True else "waiting", action=known)
+        return actor, guard
+    raise ValueError("workspace admission did not converge")
+
+
+def advance_idle_session(service: ManagedSessionTurn, actor: dict[str, Any]) -> dict[str, Any] | None:
     from ...extensions.lark.conversation_interaction import (
         authorized_continuation_reply_routes,
     )
@@ -304,18 +764,15 @@ def advance_idle_session(service: Any, monitor: Any, actor: dict[str, Any]) -> d
     session_row = service.store.load_session(session) or {}
     reply_routes = authorized_continuation_reply_routes(session_row if isinstance(session_row, dict) else None)
     effective_reply_routes = reply_routes
-    guard = _should_run_guard(
-        service.controller,
-        goal_id=actor["goal_id"],
-        agent_id=agent,
-        allowed_reply_routes=effective_reply_routes,
-    )
-    if guard.get("should_run") is not True:
-        return None
+    actor, guard = check_continuation(service, actor, effective_reply_routes)
     cadence = guard.get("automation_cadence_readback") or {}
     if (cadence.get("eligibility") or {}).get("eligible_now") is False:
         return None
     action = guard.get("effective_action")
+    if guard.get("should_run") is not True:
+        if action in _IDLE_MATERIAL_REVIEW_ACTIONS:
+            return _submit_idle_material_review(service, actor, agent=agent, session=session)
+        return None
     if action == "lark_inbox_reply_due":
         if reply_routes:
             from ...extensions.lark.managed_inbox_steering import deliver_idle_mention
@@ -329,25 +786,28 @@ def advance_idle_session(service: Any, monitor: Any, actor: dict[str, Any]) -> d
         # advancement is never deadlocked while the native Turn inbox hook still
         # surfaces any remaining unacknowledged inbox items.
         effective_reply_routes = ()
-        guard = _should_run_guard(
-            service.controller,
-            goal_id=actor["goal_id"],
-            agent_id=agent,
-            allowed_reply_routes=effective_reply_routes,
-        )
-        if guard.get("should_run") is not True:
-            return None
+        actor, guard = check_continuation(service, actor, effective_reply_routes)
         cadence = guard.get("automation_cadence_readback") or {}
         if (cadence.get("eligibility") or {}).get("eligible_now") is False:
             return None
         action = guard.get("effective_action")
+    if guard.get("should_run") is not True:
+        if action in _IDLE_MATERIAL_REVIEW_ACTIONS:
+            return _submit_idle_material_review(service, actor, agent=agent, session=session)
+        return None
+    operation: str | None
     if action == "autonomous_replan_required":
         obligation = (guard.get("replan_action_packet") or {}).get("obligation_id")
         if not isinstance(obligation, str) or not obligation:
             return None
         operation = "replan." + hashlib.sha256(obligation.encode()).hexdigest()[:40]
-        if service.store.turn_for_client(session, "managed." + operation) is not None:
-            return None
+        prior = service.store.turn_for_client(session, "managed." + operation)
+        if prior is not None:
+            retry, _ = retry_candidate(service.store, actor, operation, prior,
+                recovery_probe(service, actor, obligation=obligation))
+            if not retry:
+                return _submit_idle_material_review(service, actor, agent=agent, session=session)
+            operation = retry
         turn, created = service.submit(session, agent_id=agent, operation_id=operation, _automatic=True)
         return turn if created else None
     if action != "normal_run":
@@ -357,7 +817,7 @@ def advance_idle_session(service: Any, monitor: Any, actor: dict[str, Any]) -> d
     if (
         not isinstance(selected_todo_id, str)
         or not selected_todo_id
-        or selected.get("task_class") != "advancement_task"
+        or selected.get("task_class") not in ("advancement_task", "continuous_monitor")
         or selected.get("claimed_by") != agent
     ):
         return None
@@ -366,13 +826,36 @@ def advance_idle_session(service: Any, monitor: Any, actor: dict[str, Any]) -> d
     # Filter out non-executable/blocked rows surfaced by quota's summary or
     # unsatisfied dependencies; explicit submission then verifies full quota
     # admission with turn identity before any model runs.
-    all_todos = list(monitor.todos(actor))
-    todos_by_id = {
-        str(row["todo_id"]): row
-        for row in all_todos
-        if isinstance(row, dict) and isinstance(row.get("todo_id"), str) and row.get("todo_id")
-    }
+    all_todos = native_agent_todos(service.controller, actor)
+    todos_by_id = _todo_index(all_todos)
     excluded_ids = _excluded_summary_todo_ids(guard)
+    if selected.get("task_class") == "continuous_monitor":
+        from .managed_watch import observation_window, watch_source
+
+        # Only the ordinary, bound watch may enter the read-only model lane.
+        # Dedicated session observations and calendar tasks have separate owners.
+        eligibility = cadence.get("eligibility") or {}
+        if (eligibility.get("state") not in ("eligible", "unconfigured")
+                or action_portfolio_requires_explicit_selection(guard)
+                or selected_todo_id in excluded_ids or selected.get("status") != "open"
+                or len([r for r in all_todos if r.get("todo_id") == selected_todo_id]) != 1):
+            return None
+        current = todos_by_id.get(selected_todo_id, {})
+        source = watch_source(current, agent)
+        if (source is None or _has_unsatisfied_dependency(current, todos_by_id)
+                or any(source[k] != selected.get(k) for k in ("target_key", "next_due_at"))):
+            return None
+        operation, due = observation_window(service.store, actor, source,
+            recover=recovery_probe(service, actor, todo_id=selected_todo_id, watch=source))
+        if due:
+            record_check(service.controller, session, "scheduled", next_eligible_at_ms=int(due.timestamp() * 1000))
+        if not operation:
+            return None
+        accepted, created = service.submit(
+            session, agent_id=agent, operation_id=operation, todo_id=selected_todo_id,
+            _automatic=True, _registered_watch=source,
+        )
+        return accepted if created else None
     rows = [
         row
         for row in all_todos
@@ -384,33 +867,42 @@ def advance_idle_session(service: Any, monitor: Any, actor: dict[str, Any]) -> d
         )
     ]
 
+    def retained_wait(read_only: bool) -> None:
+        record_check(service.controller, session, "retained_wait", **({"task_read_only": True} if read_only else {}))
+
     def decision_for(todo_id: str, turn_id: str) -> Mapping[str, Any] | None:
         return _bound_continuation_decision(
             service.controller, actor=actor, session=session_row,
             todo_id=todo_id, turn_instance_id=turn_id, allowed_reply_routes=effective_reply_routes,
         )
 
+    def operation_for(row: dict[str, object], *, allow_retry: bool) -> str | None:
+        tid = str(row["todo_id"])
+        return _resolve_managed_advancement_operation_id(
+            service.store, actor, row, on_wait=retained_wait,
+            recover=recovery_probe(service, actor, todo_id=tid) if allow_retry else None,
+            decision_builder=lambda turn_id: decision_for(tid, turn_id),
+        )
+
+    activity = session_row.get("last_activity_at")
+    observed = activity if isinstance(activity, str) else None
     if len(rows) > 1 and action_portfolio_requires_explicit_selection(guard):
         # Existing retained attempts stay retained. With a single remaining
         # candidate preserve the original bound continuation and retry identity.
-        rows = [
-            row for row in rows
-            if _resolve_managed_advancement_operation_id(
-                service.store, actor, row,
-                decision_builder=lambda turn_id, tid=row["todo_id"]: decision_for(tid, turn_id),
-            ) is not None
-        ]
+        rows = [row for row in rows if operation_for(row, allow_retry=False) is not None]
         if len(rows) > 1:
-            revisions = {row["todo_id"]: advancement_turn_id(row) for row in rows}
+            revisions = {str(row["todo_id"]): advancement_turn_id(row) for row in rows}
             base = "advancement.choice." + hashlib.sha256("|".join(sorted(revisions.values())).encode()).hexdigest()[:40]
             operation = _next_advancement(
-                service.store, actor, base=base, todo_ids={row["todo_id"] for row in rows},
-                decision_for=decision_for,
+                service.store, actor, base=base, todo_ids=set(revisions),
+                decision_for=decision_for, on_wait=retained_wait,
+                recover=recovery_probe(service, actor, choices=revisions),
             )
             if operation is None:
                 return None
             turn, created = service.submit(
-                session, agent_id=agent, operation_id=operation, _automatic=True, _advancement_choices=revisions,
+                session, agent_id=agent, operation_id=operation, _automatic=True,
+                _advancement_choices=revisions, _observed_activity_at=observed,
             )
             return turn if created else None
     rows.sort(
@@ -422,19 +914,17 @@ def advance_idle_session(service: Any, monitor: Any, actor: dict[str, Any]) -> d
         )
     )
     for todo in rows:
-        operation = _resolve_managed_advancement_operation_id(
-            service.store, actor, todo,
-            decision_builder=lambda turn_id, tid=todo["todo_id"]: decision_for(tid, turn_id),
-        )
+        operation = operation_for(todo, allow_retry=True)
         if operation is None:
             continue
         accepted, created = service.submit(
             session,
             agent_id=agent,
             operation_id=operation,
-            todo_id=todo["todo_id"],
+            todo_id=str(todo["todo_id"]),
             _automatic=True,
+            _observed_activity_at=observed,
         )
         if created:
             return accepted
-    return None
+    return _submit_idle_material_review(service, actor, agent=agent, session=session)

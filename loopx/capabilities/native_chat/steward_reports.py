@@ -180,7 +180,7 @@ class _StewardReportsBase:
             or turn.get("status") != "failed"
             or turn.get("upstream_turn_id") is not None
             or turn.get("response") is not None
-            or int(turn.get("delta_count") or 0) != 0
+            or turn.get("delta_count") not in (None, 0, "0")
             or request.get("turn_instance_id") not in allowed
             or not isinstance(todo_id, str)
             or not todo_id

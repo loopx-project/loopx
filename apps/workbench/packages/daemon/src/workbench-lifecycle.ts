@@ -1,11 +1,19 @@
 /** Local CLI lifecycle, on its own private socket. Never exposed over HTTP or relay. */
 import { createServer, type Server } from 'node:http';
 import { randomUUID } from 'node:crypto';
+import type { ThreadManager } from './threads.js';
+import type { AgentHandoff } from './adapters/loopx/agent-handoff.js';
 import { listenPrivate } from './http.js';
 import { configuredOarSessionOwner } from './adapters/oar-core.js';
 
 // The CLI checks this export on the lifecycle module compiled with the running daemon.
 export { configuredOarSessionOwner };
+
+export function runningThreadCount(manager: ThreadManager, handoffs: AgentHandoff): number {
+  return [...manager.listThreads(), ...manager.listThreads({ archived: true })]
+    // A transfer owns the idle source until the receiver is verified. Its durable lock outlives the request.
+    .filter(thread => thread.status === 'running' || handoffs.inProgress(thread.id)).length;
+}
 
 export async function serveLifecycle(socket: string, deps: {
   url: string; appDir: string; dataDir: string; coreUrl: string;

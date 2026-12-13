@@ -230,3 +230,56 @@ def test_review_batch_cli_composes_json(tmp_path, capsys) -> None:
 
     assert payload["schema_version"] == "review_batch_v0"
     assert payload["candidate_counts"]["selected"] == 2
+
+
+def test_review_batch_unicode_codepoint_limits_and_python_whitespace_cli(tmp_path, capsys) -> None:
+    request = _request()
+    request["candidate_sources"][0]["candidates"][1]["title"] = ("a" * 299) + "\U00020BB7"
+    request["candidate_sources"][0]["candidates"][1]["summary"] = "\u0085\ufeffKept BOM summary\u0085"
+    request_path = tmp_path / "unicode_request.json"
+    request_path.write_text(json.dumps(request, ensure_ascii=False), encoding="utf-8")
+
+    assert main(["--format", "json", "review-batch", "compose", "--request-json", str(request_path)]) == 0
+    batch = json.loads(capsys.readouterr().out)
+    target = batch["candidates"][0]
+    assert target["summary"] == "\ufeffKept BOM summary"
+
+    decisions_path = tmp_path / "unicode_decisions.json"
+    decisions_path.write_text(
+        json.dumps(
+            {
+                "schema_version": "review_batch_decisions_v0",
+                "decision_digest": batch["decision_digest"],
+                "decisions": [
+                    {
+                        "candidate_id": target["candidate_id"],
+                        "candidate_decision_digest": target["decision_digest"],
+                        "decision": "approve",
+                        "note": ("b" * 599) + "\U0001F600",
+                    }
+                ],
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    batch_path = tmp_path / "unicode_batch.json"
+    batch_path.write_text(json.dumps(batch, ensure_ascii=False), encoding="utf-8")
+
+    assert (
+        main(
+            [
+                "--format",
+                "json",
+                "review-batch",
+                "bind-decisions",
+                "--batch-json",
+                str(batch_path),
+                "--decisions-json",
+                str(decisions_path),
+            ]
+        )
+        == 0
+    )
+    receipt = json.loads(capsys.readouterr().out)
+    assert receipt["schema_version"] == "review_batch_decision_receipt_v0"

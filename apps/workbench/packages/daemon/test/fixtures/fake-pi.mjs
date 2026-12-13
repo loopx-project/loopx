@@ -263,11 +263,14 @@ rl.on('line', (line) => {
         const signal = process.env.FAKE_PI_QUEUE_LOG + ++statsRead;
         const release = signal + '.release';
         writeFileSync(signal, process.env.LOOPX_WORKBENCH_PI_PENDING_INPUT ?? '');
-        return watchFile(release, { interval: 10 }, () => {
+        // The parent may release the request before watchFile takes its
+        // first snapshot. Check the marker itself and acknowledge it once.
+        const poll = setInterval(() => {
           if (!existsSync(release)) return;
-          unwatchFile(release);
+          clearInterval(poll);
           answer();
-        });
+        }, 10);
+        return;
       }
       const delay = Number(process.env.FAKE_PI_STATS_DELAY_MS);
       return delay ? setTimeout(answer, delay) : answer();

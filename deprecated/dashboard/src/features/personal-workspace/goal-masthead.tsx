@@ -41,6 +41,7 @@ export function useGoalWorkspaceDigest(goal: WorkspaceGoal | null, userTodos: Wo
       todos: (goal?.agentTodos ?? []).map(todo => ({
         todoId: todo.todoId, done: todo.done, status: todo.status, taskClass: todo.taskClass,
         dependencies: dependencies.get(todo.todoId) ?? todo.dependencies,
+        resumeWhen: todo.resumeWhen, resumeReady: todo.resumeReady,
         ownerId: todo.claimedBy, completedAt: todo.completedAt, dependencyOrder: byTodo.get(todo.todoId)?.depth,
       })),
       doneCount: goal?.doneTodoCount, openCount: goal?.openTodoCount,

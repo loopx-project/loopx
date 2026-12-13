@@ -390,12 +390,13 @@ test("validated terminal no-follow-up stops and notifies without a message", asy
 
 
 test("only the owning Workbench thread can recover a scheduled check and Quota still decides", async () => {
-  for (const failedProbe of [false, true]) {
-    const before = harness(failedProbe ? new Error("offline") : backoffDecision(), "hub-thread")
+  for (const decision of [backoffDecision(), new Error("offline"), { should_run: true }]) {
+    const before = harness(decision, "hub-thread")
     const key = "native-session"
     before.loop.bind(key, before.services)
     await before.activate(key)
-    await before.loop.settle(key)
+    await before.loop.settle(key, { failed: decision.should_run === true })
+    assert.equal(before.calls.send, 0)
     const previous = await before.store.read(key)
     assert.equal(previous.pendingWake?.threadId, "hub-thread")
     assert.equal(previous.pendingWake.generation, previous.generation)
@@ -447,6 +448,125 @@ test("restart never re-arms an explicit stop, a missing timer, another owner or 
     assert.equal(fixture.calls.send, 0)
     fixture.loop.dispose()
   }
+})
+
+test("failed Pi runs wait, persist one wake and recheck Quota on the same binding", async () => {
+  const key = "failed-run"
+  const f = harness({ should_run: true }, "hub")
+  f.loop.bind(key, f.services)
+  await f.activate(key)
+  const original = await f.store.read(key)
+  for (const minutes of [3, 6, 12, 24, 48, 60, 60]) {
+    const before = f.calls.send
+    await f.loop.settle(key, { failed: true })
+    const timer = f.scheduled.at(-1)
+    const current = await f.store.read(key)
+    assert.equal(f.calls.send, before)
+    assert.equal(current.autoResume, true)
+    assert.equal(current.generation, original.generation)
+    assert.equal(current.pendingWake.threadId, "hub")
+    assert.equal(timer.delayMs, minutes * 60_000)
+    const probes = f.calls.quota
+    await timer.callback()
+    await timer.callback()
+    assert.equal(f.calls.quota, probes + 1)
+    assert.equal(f.calls.send, before + 1)
+    assert.equal((await f.store.read(key)).pendingWake, null)
+  }
+  // Success clears the streak. A check can revoke permission before a retry.
+  await f.loop.settle(key)
+  assert.equal(f.calls.send, 8)
+  await f.loop.settle(key, { failed: true })
+  assert.equal(f.scheduled.at(-1).delayMs, DEFAULT_RETRY_MINUTES * 60_000)
+  f.setDecision(terminalDecision())
+  await f.scheduled.at(-1).callback()
+  assert.equal(f.calls.send, 8)
+  assert.equal((await f.store.read(key)).terminal, true)
+})
+
+test("a queued owner message can be withdrawn or delivered during failed-run recovery", async () => {
+  for (const delivered of [false, true]) {
+    let queued = true
+    const key = "input-ready"
+    const f = harness({ should_run: true }, "hub", () => queued)
+    f.loop.bind(key, f.services)
+    await f.activate(key)
+    await f.loop.settle(key, { failed: true })
+    assert.equal(f.calls.quota, 0)
+    const pending = f.scheduled.at(-1)
+    if (delivered) await f.loop.ownerInput(key)
+    queued = false
+    await pending.callback()
+    assert.equal(f.calls.send, 0)
+    if (delivered) {
+      assert.equal(f.calls.quota, 0)
+      await f.loop.settle(key)
+      assert.equal(f.calls.send, 1)
+    } else {
+      assert.equal(f.calls.quota, 1)
+      assert.equal(f.scheduled.at(-1).delayMs, DEFAULT_RETRY_MINUTES * 60_000)
+      await f.scheduled.at(-1).callback()
+      assert.equal(f.calls.send, 1)
+    }
+  }
+})
+
+test("failure recovery honors a longer Core wait and an explicit stop", async () => {
+  const key = "core-delay"
+  const wait = backoffDecision()
+  const hint = wait.scheduler_hint.cold_path_detail.local_scheduler
+  hint.recommended_interval_minutes = 23
+  hint.example_progression_minutes = [23]
+  const f = harness(wait, "hub")
+  f.loop.bind(key, f.services)
+  await f.activate(key)
+  await f.loop.settle(key, { failed: true })
+  assert.equal(f.scheduled.at(-1).delayMs, 23 * 60_000)
+  f.setDecision({ should_run: false, scheduler_hint: { action: "stop_until_explicit_resume" } })
+  await f.scheduled.at(-1).callback()
+  assert.equal((await f.store.read(key)).autoResume, false)
+  assert.equal(f.calls.send, 0)
+  assert.equal(f.scheduled.length, 1)
+})
+
+test("a failed host cannot override stop, or delay a newer user turn", async () => {
+  for (const stop of [true, false]) {
+    const key = "failure-fence"
+    const f = harness(stop ? terminalDecision() : { should_run: true }, "hub")
+    f.loop.bind(key, f.services)
+    await f.activate(key)
+    await f.loop.settle(key, { failed: true })
+    if (stop) {
+      assert.equal((await f.store.read(key)).terminal, true)
+      assert.equal(f.scheduled.length, 0)
+    } else {
+      const timer = f.scheduled.at(-1)
+      await f.loop.ownerInput(key)
+      assert.equal(timer.cleared, true)
+      assert.equal((await f.store.read(key)).pendingWake, null)
+      await f.loop.settle(key)
+      await timer.callback()
+      assert.equal(f.calls.send, 1)
+    }
+  }
+})
+
+test("an explicit pause cancels failure backoff and resume starts a new streak", async () => {
+  const f = harness({ should_run: true }, "hub")
+  const key = "paused-retry"
+  f.loop.bind(key, f.services)
+  await f.activate(key)
+  await f.loop.settle(key, { failed: true })
+  const stale = f.scheduled.at(-1)
+  await f.loop.pause(key)
+  assert.equal((await f.store.read(key)).pendingWake, null)
+  await stale.callback()
+  assert.equal(f.calls.quota, 1)
+  assert.equal(f.calls.send, 0)
+  await f.loop.resume(key)
+  assert.equal(f.calls.send, 1)
+  await f.loop.settle(key, { failed: true })
+  assert.equal(f.scheduled.at(-1).delayMs, DEFAULT_RETRY_MINUTES * 60_000)
 })
 
 test("backoff schedules a timer from the scheduler hint", async () => {

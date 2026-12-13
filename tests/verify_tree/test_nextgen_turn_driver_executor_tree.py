@@ -1,11 +1,11 @@
 """Next-generation rewrite-portable black-box VerifyTree suite for Turn Driver & Executor (Wave 11).
 
-Exercises external caller-visible Turn Driver & Executor CLI contracts ONLY via
-subprocess invocations of `LOOPX_VERIFY_BIN` (defaulting to
+Exercises caller-visible Turn Driver & Executor contracts through the CLI
+and the loopback Chat HTTP server started by `LOOPX_VERIFY_BIN` (defaulting to
 `[sys.executable, "-m", "loopx.entrypoint"]`), inspecting public JSON stdout
 envelopes, exit codes, and durable workspace/runtime effects.
 
-Covers the five core Turn Driver & Executor invariants:
+Covers these Turn Driver & Executor invariants:
 - VT-TURN-DRIVER-01: Full `loopx turn` lifecycle (read-only `turn plan` ->
   preview -> admission -> host execution -> independent validation -> validated
   result writeback -> single-debit settlement & journal durability -> idempotent
@@ -22,6 +22,8 @@ Covers the five core Turn Driver & Executor invariants:
   (`FoldToReceipt`) / `KeepRaw` invariants, and File vs SQLite authority parity.
 - VT-TURN-DRIVER-06: Delegated `task-lease` renewal version advancement, stale
   expected-version rejection, release invalidation, and un-transferred claim guard.
+- VT-TURN-DRIVER-07: Managed session scope, independent checkout delivery,
+  command-validated completion and idempotent replay on SQLite and files.
 
 Zero internal `loopx.*` imports, zero monkeypatches, and zero internal helper
 assertions so the exact suite can run unchanged against a next-gen rewrite
@@ -29,13 +31,19 @@ assertions so the exact suite can run unchanged against a next-gen rewrite
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
+import http.client
 import json
 import os
 from pathlib import Path
 import shlex
+import socket
 import subprocess
 import sys
+import time
 from typing import Any
+
+import pytest
 
 
 def _cli_executable() -> list[str]:
@@ -1066,6 +1074,16 @@ def test_vt_turn_driver_04_lease_fencing_worktree_isolation_and_stop_preemption(
         required_write_scopes=("docs/**",),
     )
 
+    # Both tasks are selectable. Planning without a choice must have no
+    # effect. Compare the two checkouts using the same explicit selection.
+    rc_choice, choice, _ = _run_json(
+        *base_args, "turn", "plan", "--goal-id", goal_id, "--agent-id", peer_a,
+        "--host", "generic-cli", "--available-capability", "filesystem_read",
+        "--turn-instance-id", "vt-td-04-choice", cwd=linked_worktree, home_dir=home_dir,
+    )
+    assert rc_choice != 0 and choice["error_code"] == "action_selection_required"
+    assert not any(choice["effects"].values()) and "selected_todo" not in choice
+
     # 1. Worktree boundary isolation: canonical checkout blocks delivery; linked worktree permits execution.
     rc_canon, canon_plan, p_canon = _run_json(
         *base_args,
@@ -1075,6 +1093,8 @@ def test_vt_turn_driver_04_lease_fencing_worktree_isolation_and_stop_preemption(
         goal_id,
         "--agent-id",
         peer_a,
+        "--todo-id",
+        todo_1,
         "--host",
         "generic-cli",
         "--available-capability",
@@ -1096,6 +1116,8 @@ def test_vt_turn_driver_04_lease_fencing_worktree_isolation_and_stop_preemption(
         goal_id,
         "--agent-id",
         peer_a,
+        "--todo-id",
+        todo_1,
         "--host",
         "generic-cli",
         "--available-capability",
@@ -1333,6 +1355,7 @@ def test_vt_turn_driver_05_multi_step_continuation_fold_keepraw_and_storage_pari
         }
         rc_s1, s1_out, p_s1 = _run_json(
             *common_codex,
+            "--todo-id", todo_1,
             "--turn-instance-id",
             f"vt-td-05-{provider}-step-1",
             "--semantic-unit-fold-json",
@@ -1346,7 +1369,7 @@ def test_vt_turn_driver_05_multi_step_continuation_fold_keepraw_and_storage_pari
         )
         assert rc_s1 == 0, (s1_out, p_s1.stderr)
         assert s1_out["status"] == "committed"
-        assert s1_out["semantic_unit_fold"]["operator"] == "FoldToReceipt"
+        assert s1_out["semantic_unit_fold"]["operator"] == "FoldToReceipt", s1_out["semantic_unit_fold"]
 
         # Step 2: Same agent session continues onto todo_2 without inline covered copy (surface_op=replace)
         #         -> must stay KeepRaw with zero phantom savings.
@@ -1375,7 +1398,7 @@ def test_vt_turn_driver_05_multi_step_continuation_fold_keepraw_and_storage_pari
         assert s2_out["status"] == "committed"
 
         captures = json.loads(capture_log.read_text(encoding="utf-8"))
-        assert len(captures) == 2
+        assert len(captures) == 2 and all(step["turn_key"] for step in captures)
         assert todo_1 in captures[0]["prompt"]
         assert todo_2 in captures[1]["prompt"]
         assert "KeepRaw: reason=native_resume_retains_history" in captures[1]["prompt"]
@@ -1668,3 +1691,180 @@ def test_vt_turn_driver_06_delegated_task_lease_renewal_and_release_fencing(
     )
     assert rc_plan == 0, plan
     assert plan["route"]["would_invoke_host"] is False, plan
+
+
+# Model no approval logic here. The peer edits only when the host requests it.
+_MANAGED_CHAT_PEER = r'''#!/usr/bin/env python3
+import json
+from pathlib import Path
+import subprocess
+import sys
+
+def send(**fields):
+    print(json.dumps(fields), flush=True)
+
+thread = "verify-session"
+cwd = None
+for line in sys.stdin:
+    request = json.loads(line)
+    method, params = request.get("method"), request.get("params") or {}
+    if "id" not in request:
+        continue
+    result = {}
+    if method == "initialize":
+        result = {"serverInfo": {"name": "verify-codex"}}
+    elif method in {"thread/start", "thread/resume"}:
+        cwd = Path(params["cwd"])
+        thread = params.get("threadId", thread)
+        result = {"thread": {"id": thread}}
+    elif method == "turn/start":
+        policy = params.get("sandboxPolicy", {})
+        with Path(__file__).with_suffix(".jsonl").open("a") as out:
+            print(json.dumps(dict(policy=policy, cwd=str(cwd), thread=params["threadId"],
+                                  approval=params["approvalPolicy"], roots=params.get("runtimeWorkspaceRoots"))), file=out)
+        key = "turn-" + str(request["id"])
+        event = {"threadId": thread, "turn": {"id": key}}
+        send(method="turn/started", params=event)
+        send(id=request["id"], result={"turn": {"id": key, "status": "running"}})
+        if policy.get("type") == "workspaceWrite":
+            (cwd / "README.md").write_text("checked\n")
+            if not Path(__file__).with_suffix(".dirty").exists():
+                subprocess.run(["git", "add", "--", "README.md"], check=True, cwd=cwd)
+                subprocess.run(["git", "-c", "commit.gpgSign=false", "-c", "user.name=VerifyTree",
+                                "-c", "user.email=verify@example.invalid", "commit", "-s", "-q", "-m",
+                                "Check introduction", "--", "README.md"], cwd=cwd, check=True,
+                               stdout=subprocess.DEVNULL)
+            outcome = {"result_kind": "validated_completion", "classification": "implementation",
+                       "summary": "Revised the project introduction.", "next_action": "Continue other work.",
+                       "delivery_batch_scale": "implementation", "delivery_outcome": "outcome_progress",
+                       "vision_unchanged_reason": "The project introduction is the original task.",
+                       "work_evidence": ["Updated README.md in the working tree."],
+                       "validation_evidence": ["The original command checks its contents."]}
+        else:
+            outcome = {"result_kind": "wait", "classification": "observation",
+                       "summary": "Reviewed the workspace.", "next_action": "Await review."}
+        response = "<loopx-review-json>" + json.dumps({"schema_version": "loopx_chat_agent_response_v0",
+            "message": json.dumps(outcome), "proposals": [], "gate": None}) + "</loopx-review-json>"
+        send(method="item/agentMessage/delta", params={"threadId": thread, "turnId": key, "delta": response})
+        send(method="turn/completed", params=event)
+        continue
+    elif method in {"thread/turns/list", "thread/items/list", "thread/backgroundTerminals/list"}:
+        result = {"data": []}
+    send(id=request["id"], result=result)
+'''
+
+
+@contextmanager
+def _managed_chat(root, home, base):
+    peer = root / "offline-codex"
+    peer.write_text(_MANAGED_CHAT_PEER, encoding="utf-8")
+    peer.chmod(0o700)
+    with socket.socket() as slot:
+        slot.bind(("127.0.0.1", 0))
+        port = slot.getsockname()[1]
+    env = _isolated_env(home, extra={"CODEX_HOME": str(home / ".codex"), "XDG_STATE_HOME": str(home / "state")})
+    # Exercise HTTP only. No dashboard build or user assets are required.
+    assets = root / "assets"
+    assets.mkdir()
+    (assets / "index.html").write_text("<title>Offline workspace</title>")
+    log = root / "chat.log"
+    with log.open("w") as output:
+        server = subprocess.Popen(
+            [*_cli_executable(), *base, "chat", "--host", "127.0.0.1", "--port", str(port),
+             "--no-open", "--codex-bin", str(peer), "--assets-dir", str(assets)],
+            env=env, cwd=root, stdout=output, stderr=subprocess.STDOUT,
+        )
+
+    def request(route, body=None):
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=25)
+        try:
+            conn.request("GET" if body is None else "POST", "/api/chat/sessions" + route,
+                         json.dumps(body) if body is not None else None, {"Content-Type": "application/json"})
+            response = conn.getresponse()
+            data = json.loads(response.read())
+            assert 200 <= response.status < 300, (response.status, data)
+            return data
+        finally:
+            conn.close()
+
+    try:
+        deadline = time.monotonic() + 25
+        while time.monotonic() < deadline and server.poll() is None:
+            if "Serving LoopX Chat" in log.read_text():
+                break
+            time.sleep(0.05)
+        else:
+            pytest.fail("Chat did not start")
+        yield request, peer.with_suffix(".jsonl")
+    finally:
+        server.terminate()
+        server.wait(timeout=12)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="executable script fixture needs a POSIX shebang")
+@pytest.mark.parametrize("provider", ["sqlite", "file"])
+@pytest.mark.parametrize("scope", ["repository", "subtree", "dirty"])
+def test_vt_turn_driver_07_managed_workspace_execution(tmp_path: Path, provider: str, scope: str) -> None:
+    """An owner grant follows a verified checkout. Narrow grants cannot expand."""
+    goal_id, owner = "managed-verification", "vt-worker"
+    root = tmp_path.resolve()
+    project, home, _, _, base = _bootstrap_goal(
+        root, goal_id=goal_id, agents=(owner, "peer"), init_git=True, provider=provider,
+        write_scopes=(str(root / "project" / "**") if scope != "subtree" else "docs/**",),
+    )
+    subprocess.run(["git", "update-ref", "refs/remotes/origin/main", "HEAD"], cwd=project, check=True)
+    source = project / "README.md"
+    source.write_text("local change\n")
+    code, todo, _ = _run_json(
+        *base, "todo", "add", "--goal-id", goal_id, "--role", "agent", "--claimed-by", owner,
+        "--text", "Revise the project introduction.", "--task-class", "advancement_task",
+        "--action-kind", "implement", "--task-domain", "code", "--task-repository",
+        "git:github.com/example/verifytree-turn-driver-fixture", "--validation-command-json",
+        json.dumps([sys.executable, "-c", "from pathlib import Path; assert Path('README.md').read_text() == 'checked\\n'"]),
+        "--execute", cwd=project, home_dir=home,
+    )
+    assert code == 0 and todo["ok"], todo
+    with _managed_chat(root, home, base) as (request, trace):
+        if scope == "dirty":
+            trace.with_suffix(".dirty").touch()
+        opened = request("", {"goal_id": goal_id, "managed_agent_id": owner, "agent_id": "codex", "mode": "new"})
+        sid = opened["session"]["session_id"]
+        route = f"/{sid}/native-turn"
+        checked = request(route, {"agent_id": owner, "prepare_continuation": True})
+        assert checked["continuation"]["independent_worktree"] and not trace.exists(), checked
+        body = {"agent_id": owner, "operation_id": "introduction", "todo_id": todo["todo_id"]}
+        launched = request(route, body)
+        assert launched["created"]
+        turn_id = launched["turn"]["turn_id"]
+        deadline = time.monotonic() + 25
+        while time.monotonic() < deadline:
+            turn = request(route + f"?operation_id=introduction&agent_id={owner}")["turn"]
+            assert turn["turn_id"] == turn_id
+            if turn["status"] in ("completed", "failed", "cancelled", "interrupted"):
+                break
+            time.sleep(0.1)
+        assert turn["status"] == "completed", (turn["status"], turn.get("error_code"), turn.get("error"))
+        replay = request(route, body)
+        assert not replay["created"] and replay["turn"]["turn_id"] == turn_id
+        record, = [json.loads(line) for line in trace.read_text().splitlines()]
+        checkout = Path(record["cwd"])
+        assert checkout != project and source.read_text() == "local change\n"
+        assert record["thread"] == "verify-session" and record["approval"] == "never"
+        result = turn["response"]["native_loopx"]
+        if scope == "dirty":
+            assert result["status"] == "failed" and result["result_kind"] == "writeback_failed", result
+            assert result["validation"]["ok"] and not result["effects"]["quota_spent"]
+            assert not result["effects"]["state_written"]
+            assert (checkout / "README.md").read_text() == "checked\n"
+        elif scope == "repository":
+            assert record["roots"] == [str(checkout)]
+            assert result["status"] == "committed" and result["result_kind"] == "validated_completion", result
+            assert result["effects"]["state_written"] is True and "task_read_only" not in result
+            assert record["policy"] == {"type": "workspaceWrite", "writableRoots": [str(checkout)],
+                                        "networkAccess": False, "excludeTmpdirEnvVar": True, "excludeSlashTmp": True}
+            assert (checkout / "README.md").read_text() == "checked\n"
+        else:
+            assert result["result_kind"] == "wait" and result["task_read_only"] is True
+            assert not result["effects"]["state_written"] and not result["effects"]["quota_spent"]
+            assert record["policy"] == {"type": "readOnly", "networkAccess": False}
+            assert (checkout / "README.md").read_text() == "VerifyTree turn driver fixture.\n"
