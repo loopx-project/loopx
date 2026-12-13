@@ -185,6 +185,21 @@ fn read_workbench_data_dir_override(env_file: &Path) -> Option<PathBuf> {
     primary.or(legacy)
 }
 
+fn read_saved_launch_env_file(state_dir: &Path) -> Option<PathBuf> {
+    let raw = fs::read_to_string(state_dir.join("launch.json")).ok()?;
+    let parsed: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    let env_file = parsed.get("envFile")?.as_str()?.trim();
+    if env_file.is_empty() {
+        return None;
+    }
+    let path = PathBuf::from(env_file);
+    if path.is_absolute() {
+        Some(path)
+    } else {
+        Some(state_dir.join(path))
+    }
+}
+
 fn default_workbench_scan_roots_file_with(
     state_dir_env: Option<&OsStr>,
     xdg_state_home: Option<&OsStr>,
@@ -206,8 +221,10 @@ fn default_workbench_scan_roots_file_with(
             primary
         }
     };
-    let data_dir = read_workbench_data_dir_override(&state_dir.join(".env"))
-        .unwrap_or_else(|| state_dir.join("data"));
+    let env_file =
+        read_saved_launch_env_file(&state_dir).unwrap_or_else(|| state_dir.join(".env"));
+    let data_dir =
+        read_workbench_data_dir_override(&env_file).unwrap_or_else(|| state_dir.join("data"));
     Some(data_dir.join("workdirs.json"))
 }
 
@@ -2540,6 +2557,27 @@ mod tests {
         )
         .unwrap();
         assert_eq!(override_path, custom_data.join("workdirs.json"));
+
+        // Saved launch.json envFile takes precedence over <state>/.env, matching workbench.ts.
+        let external_env = dir.path().join("external.env");
+        let external_data = dir.path().join("external-data");
+        fs::write(
+            &external_env,
+            format!("LOOPX_WORKBENCH_DATA_DIR=\"{}\"\n", external_data.display()),
+        )
+        .unwrap();
+        fs::write(
+            explicit_state.join("launch.json"),
+            serde_json::json!({ "envFile": external_env.to_string_lossy() }).to_string(),
+        )
+        .unwrap();
+        let launch_env_path = default_workbench_scan_roots_file_with(
+            Some(explicit_state.as_os_str()),
+            None,
+            Some(home.as_os_str()),
+        )
+        .unwrap();
+        assert_eq!(launch_env_path, external_data.join("workdirs.json"));
 
         // Isolated Workbench surface uses its isolated state dir; LegacyDashboard omits it.
         let isolated_wb =
