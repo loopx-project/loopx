@@ -41,8 +41,10 @@ installer reuses a matching package. If Python, TypeScript or manifest files
 differ, even at the same version, it builds a separate environment with
 `uv` in offline mode. The build backend must already be cached. If unavailable,
 prepare a matching reviewed environment and supply its `LOOPX_PYTHON` when
-retrying. The previous snapshot keeps its original environment. Environments
-elsewhere remain operator-managed. A Core-only install does not enable accounts.
+retrying. The previous snapshot keeps its original environment. When staging with a
+temporary `HOME`, an explicitly selected provider under the login user's managed
+directory is still checked. Any replacement is built under the staging home.
+Other environments remain operator-managed. A Core-only install does not enable accounts.
 
 Keep the existing runtime root, private native-account state, key store and relay
 credentials outside this installation. Preserve original session storage, source
