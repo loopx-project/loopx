@@ -102,20 +102,42 @@ def ark_ma_chat_readiness(
     environ: Mapping[str, str] | None = None,
     *,
     runtime_root: Path | None = None,
+    managed_agent_id: str | None = None,
 ) -> dict[str, Any]:
     """Live readiness probe for the Ark Managed Agent chat endpoint (default-off)."""
     source = environ if environ is not None else os.environ
-    agent_id = (source.get(DEFAULT_ARK_MA_AGENT_ID_ENV) or "").strip()
-    if not agent_id and not has_configured_ark_ma_agent_bindings(runtime_root, environ=source):
-        return {
-            "available": False,
-            "unavailable_reason": "ark_ma_not_configured",
-            "environment_variable": DEFAULT_ARK_MA_AGENT_ID_ENV,
-        }
+    use_model_auth: bool | None = None
+    clean_managed_agent = (managed_agent_id or "").strip() or None
+    if clean_managed_agent is not None:
+        binding = resolve_ark_ma_agent_binding(
+            runtime_root,
+            managed_agent_id=clean_managed_agent,
+            environ=source,
+        )
+        agent_id = (binding.ark_agent_id or "").strip()
+        use_model_auth = binding.use_model_auth
+        if not agent_id:
+            return {
+                "available": False,
+                "unavailable_reason": "ark_ma_not_configured",
+                "environment_variable": DEFAULT_ARK_MA_AGENT_ID_ENV,
+            }
+    else:
+        agent_id = (source.get(DEFAULT_ARK_MA_AGENT_ID_ENV) or "").strip()
+        if not agent_id and not has_configured_ark_ma_agent_bindings(runtime_root, environ=source):
+            return {
+                "available": False,
+                "unavailable_reason": "ark_ma_not_configured",
+                "environment_variable": DEFAULT_ARK_MA_AGENT_ID_ENV,
+            }
     base_url = (source.get(DEFAULT_ARK_MA_BASE_URL_ENV) or "").strip()
     api_key_env = (source.get(DEFAULT_ARK_MA_API_KEY_ENV_VAR) or DEFAULT_ARK_MA_DEFAULT_API_KEY_ENV).strip()
     api_key_present = bool(source.get(api_key_env, "").strip())
-    model_auth_env = (source.get(DEFAULT_ARK_MA_MODEL_AUTH_ENV_VAR) or "").strip()
+    model_auth_env = (
+        ""
+        if use_model_auth is False
+        else (source.get(DEFAULT_ARK_MA_MODEL_AUTH_ENV_VAR) or "").strip()
+    )
     if base_url and api_key_present:
         if model_auth_env and not source.get(model_auth_env, "").strip():
             return {

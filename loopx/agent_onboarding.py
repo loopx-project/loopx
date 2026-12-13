@@ -449,7 +449,10 @@ def _ark_managed_agent_binding_readback(
         runtime_root,
         managed_agent_id=managed_agent_id,
     )
-    readiness = ark_ma_chat_readiness(runtime_root=runtime_root)
+    readiness = ark_ma_chat_readiness(
+        runtime_root=runtime_root,
+        managed_agent_id=managed_agent_id,
+    )
     return {
         "schema_version": "loopx_ark_ma_onboarding_binding_v0",
         "machine_config_namespace": ARK_MANAGED_AGENT_NAMESPACE,

@@ -1020,3 +1020,156 @@ def test_ark_ma_machine_config_read_only_bash_prefixes_validation_and_adapter_wi
     )
     assert adapter.default_read_only_tools is True
     assert adapter.default_read_only_bash_prefixes == ("cli-tool status", "cli-tool list")
+
+
+@pytest.mark.parametrize(
+    ("binding_mode", "expect_reattach_ready"),
+    [
+        (False, True),
+        (None, False),
+        (True, False),
+    ],
+)
+def test_reattach_and_onboarding_readiness_honor_per_agent_use_model_auth_when_global_model_cred_missing(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    binding_mode: bool | None,
+    expect_reattach_ready: bool,
+) -> None:
+    """Explicit `use_model_auth=False` peers must pass readiness and reattach even when the
+    global BYOK model credential env var is unset, while inherited/enabled peers still fail closed."""
+    from loopx.agent_onboarding import build_agent_onboarding_packet
+
+    state = _FakeMultiAgentMaState()
+    server, base_url = _start_fake_server(state)
+    try:
+        runtime_root = tmp_path / "runtime"
+        work_dir = tmp_path / "workspace"
+        work_dir.mkdir()
+        entry: dict[str, Any] = {"ark_agent_id": "agent-reattach-native-01"}
+        if binding_mode is not None:
+            entry["use_model_auth"] = binding_mode
+        cfg_path = runtime_root / "machine" / "configuration.json"
+        cfg_path.parent.mkdir(parents=True, exist_ok=True)
+        cfg_path.write_text(
+            json.dumps(
+                {
+                    "schema_version": "loopx_machine_configuration_v0",
+                    "namespaces": {
+                        ARK_MANAGED_AGENT_NAMESPACE: {
+                            "schema_version": ARK_MANAGED_AGENT_SCHEMA,
+                            "agent_bindings": {"worker-auth": entry},
+                        }
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        monkeypatch.setenv("LOOPX_ARK_MA_BASE_URL", base_url)
+        monkeypatch.setenv("ARK_API_KEY", "platform-base-key")
+        monkeypatch.setenv("LOOPX_ARK_MA_MODEL_AUTH_ENV", "MISSING_BYOK_MODEL_KEY")
+        monkeypatch.delenv("MISSING_BYOK_MODEL_KEY", raising=False)
+        monkeypatch.delenv("LOOPX_ARK_MA_AGENT_ID", raising=False)
+        monkeypatch.delenv("LOOPX_ARK_MA_CLI", raising=False)
+
+        readiness = ark_ma_chat_readiness(runtime_root=runtime_root, managed_agent_id="worker-auth")
+        assert bool(readiness.get("available")) is expect_reattach_ready, readiness
+        if not expect_reattach_ready:
+            assert readiness.get("unavailable_reason") == "api_key_not_set"
+
+        onboarding = build_agent_onboarding_packet(
+            project=work_dir,
+            agent_type="ark-managed-agent",
+            goal_id="goal-auth-reattach",
+            agent_id="worker-auth",
+            runtime_root_arg=str(runtime_root),
+        )
+        assert onboarding["ark_managed_agent_binding"]["transport_available"] is expect_reattach_ready
+
+        # Seed an upstream completed turn and verify restart reattach outcome matches binding mode.
+        upstream_sid = "sesn-reattach-auth-1"
+        with state.lock:
+            state.session_status[upstream_sid] = "idle"
+            state.events_by_session[upstream_sid] = [
+                {"id": "evt-user-1", "type": "user.message"},
+                {
+                    "id": "evt-done-2",
+                    "type": "agent.message",
+                    "content": [{"type": "text", "text": "adopted platform-native answer"}],
+                },
+                {
+                    "id": "evt-idle-3",
+                    "type": "session.status_idle",
+                    "stop_reason": {"type": "end_turn"},
+                },
+            ]
+
+        store = ChatSessionStore(runtime_root)
+        session = store.create_session(
+            goal_id="goal-auth-reattach",
+            managed_agent_id="worker-auth",
+            managed_workspace_path=str(work_dir),
+            agent_id=ARK_MA_CHAT_AGENT_ID,
+            executor_endpoint_id=ARK_MA_CHAT_AGENT_ID,
+            adapter_kind=ARK_MA_CHAT_ADAPTER_KIND,
+            upstream_thread_id=upstream_sid,
+            upstream_mode="default",
+            channel_id="agent.worker-auth",
+        )
+        turn, _ = store.create_turn(
+            session["session_id"],
+            client_turn_id="client-reattach-auth-1",
+            message="original work",
+            origin="web",
+        )
+        store.update_turn(
+            session["session_id"],
+            turn["turn_id"],
+            expected_statuses={"queued", "starting", "running"},
+            status="running",
+            upstream_turn_id=format_ark_ma_upstream_turn_id(upstream_sid, "evt-user-1"),
+        )
+        lock_path = store.turn_execution_lock_path(session["session_id"], turn["turn_id"])
+        from loopx.file_lock import (
+            _lock_id,
+            lock_holder_host_label,
+            lock_holder_machine_id,
+            lock_holder_path,
+        )
+        holder_path = lock_holder_path(lock_path)
+        holder_path.parent.mkdir(parents=True, exist_ok=True)
+        holder_record: dict[str, Any] = {
+            "schema_version": "loopx_file_lock_holder_v1",
+            "pid": 99999999,
+            "host": lock_holder_host_label(),
+            "lock_id": _lock_id(lock_path),
+            "agent_id": "loopx-chat",
+            "operation": "execute_chat_turn",
+            "policy": "single_flight",
+            "acquired_at": "2026-12-13T00:00:00Z",
+        }
+        mid = lock_holder_machine_id()
+        if mid is not None:
+            holder_record["machine_id"] = mid
+        holder_path.write_text(json.dumps(holder_record), encoding="utf-8")
+
+        controller = ChatRuntimeController(store=store, codex_bin="codex")
+        try:
+            controller.recover_exited_turn(session["session_id"], turn["turn_id"])
+            deadline = time.monotonic() + 10.0
+            final_turn = store.load_turn(session["session_id"], turn["turn_id"])
+            while time.monotonic() < deadline and final_turn and final_turn.get("status") in {"starting", "running", "completing"}:
+                time.sleep(0.05)
+                final_turn = store.load_turn(session["session_id"], turn["turn_id"])
+            assert final_turn is not None
+            if expect_reattach_ready:
+                assert final_turn["status"] == "completed", final_turn
+                assert final_turn["response"]["message"] == "adopted platform-native answer"
+            else:
+                assert final_turn["status"] == "failed", final_turn
+                assert final_turn["error_code"] == "server_restarted"
+        finally:
+            controller.close()
+    finally:
+        server.shutdown()
+        server.server_close()

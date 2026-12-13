@@ -97,7 +97,12 @@ def ark_ma_reattach_target(
     bound_upstream = str(session.get("upstream_thread_id") or "").strip()
     if not bound_upstream or upstream_session_id != bound_upstream:
         return None
-    readiness = ark_ma_chat_readiness(runtime_root=controller.coordination_runtime_root)
+    raw_managed_agent = session.get("managed_agent_id")
+    managed_agent_id = str(raw_managed_agent).strip() if isinstance(raw_managed_agent, str) and raw_managed_agent.strip() else None
+    readiness = ark_ma_chat_readiness(
+        runtime_root=controller.coordination_runtime_root,
+        managed_agent_id=managed_agent_id,
+    )
     if not readiness.get("available") or readiness.get("transport") != "http":
         return None
     raw_workspace = str(session.get("managed_workspace_path") or "").strip()
