@@ -365,9 +365,6 @@ def _checked_prompt_context(
     return checked
 
 
-_CODEX_MATERIAL_RESULT_INSTRUCTIONS = build_codex_material_result_instructions()
-
-
 def prepare_codex_cli_input(
     request: Mapping[str, Any], *, required_write_scope: str | None = None, local_kernel: bool = True,
 ) -> tuple[str, dict[str, Any]]:
@@ -391,7 +388,7 @@ def prepare_codex_controller_input(
         _render_prompt(request, checked=checked, controller_dispatch=True),
         _result_schema(request, checked=checked),
         "\n".join((
-            *_CODEX_MATERIAL_RESULT_INSTRUCTIONS,
+            *build_codex_material_result_instructions(checked),
             "Reuse the current checkpoint when the observed work leaves it valid.",
             HOST_RESULT_VISION_DELTA_GUIDANCE,
         )),
@@ -428,7 +425,9 @@ def _render_prompt(
         assert_turn_envelope_consumer_version(envelope)
     model_request: Mapping[str, Any] = complete_input if complete_input is not None else request
     detail = _mapping((complete_input if complete_input is not None else envelope).get("detail_ref"))
-    staged = _mapping(detail.get("replan_action_packet")).get("review")
+    staged = (checked is None or checked["replan_admitted"]) and _mapping(
+        detail.get("replan_action_packet")
+    ).get("review")
     if staged and not complete:
         from .host_candidate import extract_turn_authority
 
@@ -480,7 +479,7 @@ def _render_prompt(
         if queue:
             instructions.append("Optional open Todo read. Reuse this CLI and scope for authorized work.\n" + queue)
     if not controller_dispatch:
-        instructions.extend(_CODEX_MATERIAL_RESULT_INSTRUCTIONS)
+        instructions.extend(build_codex_material_result_instructions(checked))
     instructions.extend([
         "For user_action_required, wait, or iteration_failed, leave material-only fields empty and explain the stop in summary. iteration_failed ends only this iteration and never requests a retry or successor.",
         'completed_phases must be exactly ["host_execute","typed_result"], and turn_key must match the request.',

@@ -23,7 +23,7 @@ test('prefer a sandbox-capable executor unless the user picked another available
   assert.equal(selectPreferredManagedExecutor([missing, pi, codex], 'missing'), codex);
 });
 
-async function launch(ctx: TestContext, { reject = false, second = false, once = false } = {}) {
+async function launch(ctx: TestContext, { reject = false, second = false, once = false, lostReply = false, unreadable = false } = {}) {
   const oldLocation = Object.getOwnPropertyDescriptor(globalThis, 'location');
   Object.defineProperty(globalThis, 'location', { configurable: true, value: new URL('http://localhost/') });
   Object.assign(globalThis, { React });
@@ -61,6 +61,7 @@ async function launch(ctx: TestContext, { reject = false, second = false, once =
           return Response.json({ ok: false, error: 'Continuation unavailable' }, { status: 503 });
         }
         enabled = body.continue_goal === true;
+        if (lostReply) throw new Error('Lost response');
         return Response.json({ ok: true, continue_goal: enabled, reply_routes: [] });
       }
       return Response.json({ ok: true, created: true, session_id: 'docs',
@@ -75,6 +76,7 @@ async function launch(ctx: TestContext, { reject = false, second = false, once =
       ok: true, schema_version: 'loopx_chat_session_list_v1', goal_id: 'site', managed_agent_id: 'writer', goal_instance_id: null,
       sessions: !created ? [] : second ? [current, other] : [current],
     });
+    if (path.endsWith('/native-turn') && unreadable) throw new Error('Unavailable');
     if (path.endsWith('/native-turn')) return Response.json({
       ok: true, session_id: path === native ? 'docs' : 'other', available: true, managed_agent_id: 'writer',
       continue_goal: path === native && enabled, reply_routes: [],
@@ -131,15 +133,23 @@ async function launch(ctx: TestContext, { reject = false, second = false, once =
   return { ui, prefix, native, posts, change, turn, errors, confirmed, refused, complete, click };
 }
 
-test('one click opens a managed Pi, enables continuation and starts one turn', async ctx => {
+test('one click arms a managed Pi without racing Core with an extra manual turn', async ctx => {
   const h = await launch(ctx);
-  assert.deepEqual(h.posts.map(p => p.path), [h.prefix, h.native, h.native]);
+  assert.deepEqual(h.posts.map(p => p.path), [h.prefix, h.native]);
   assert.equal(h.posts[0].body.agent_id, 'pi');
   assert.deepEqual(h.posts[1].body, { agent_id: 'writer', continue_goal: true });
-  assert.equal(h.posts[2].body.agent_id, 'writer');
-  assert.equal(typeof h.posts[2].body.operation_id, 'string');
+  assert.equal('operation_id' in h.posts[1].body, false);
   h.confirmed(true);
 });
+
+for (const unreadable of [false, true]) test(
+  'a lost continuation reply cannot trigger a second manual start, unreadable=' + unreadable, async ctx => {
+    const h = await launch(ctx, { lostReply: true, unreadable });
+    assert.deepEqual(h.posts.map(p => p.path), [h.prefix, h.native]);
+    assert.equal(h.posts[1].body.continue_goal, true);
+    if (!unreadable) h.confirmed(true);
+  },
+);
 
 test('turning off continuation starts exactly one turn without arming the loop', async ctx => {
   const h = await launch(ctx, { once: true });

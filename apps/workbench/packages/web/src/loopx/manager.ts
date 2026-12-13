@@ -8,9 +8,15 @@ import { loopxApiPath } from './host-url';
  * being dropped, so a newer core never renders as silence.
  */
 
+export interface ChatImage {
+  name: string;
+  data_url: string;
+}
+
 /** One stored message of the manager conversation, as the session snapshot serves it. */
 export interface ManagerMessage {
   origin?: 'native_loopx';
+  images?: ChatImage[];
   id: string;
   role: 'user' | 'agent' | 'error';
   text: string;
@@ -695,7 +701,17 @@ export async function readManagerHistory(token: string | undefined, sessionId: s
   return (await readManagerSessionSnapshot(token, sessionId, signal)).messages;
 }
 
-export function parseManagerHistory(raw: unknown): ManagerMessage[] {
+function chatImages(raw: unknown): ChatImage[] {
+  if (!Array.isArray(raw)) return [];
+  return raw.slice(0, 4).flatMap(row => {
+    const data = row?.data_url;
+    if (typeof data !== 'string' || data.length > 7_000_000
+      || !/^data:image\/(?:png|jpeg|gif|webp);base64,[a-zA-Z0-9+/=]+$/.test(data)) return [];
+    return [{ data_url: data, name: typeof row.name === 'string' ? row.name.slice(0, 180) : '' }];
+  });
+}
+
+export function parseManagerHistory(raw: unknown, includeImages = false): ManagerMessage[] {
   if (!Array.isArray(raw)) return [];
   const out: ManagerMessage[] = [];
   for (const item of raw) {
@@ -703,10 +719,12 @@ export function parseManagerHistory(raw: unknown): ManagerMessage[] {
     const record = item as Record<string, unknown>;
     const role = record.role === 'user' || record.role === 'agent' || record.role === 'error' ? record.role : null;
     const text = typeof record.text === 'string' ? record.text : '';
-    if (!role || !text.trim()) continue;
+    const images = includeImages && role === 'user' ? chatImages(record.attachments) : [];
+    if (!role || (!text.trim() && !images.length)) continue;
     out.push({
       id: String(record.message_id ?? ''),
       role, text,
+      ...(images.length ? { images } : {}),
       ...(record.origin === 'native_loopx' ? { origin: 'native_loopx' as const } : {}),
       createdAt: typeof record.created_at === 'string' ? record.created_at : null,
       turnId: typeof record.turn_id === 'string' ? record.turn_id : null,
@@ -716,9 +734,16 @@ export function parseManagerHistory(raw: unknown): ManagerMessage[] {
 }
 
 /** Submit a turn; the core answers 202 with the turn and its event stream. */
-export async function sendManagerTurn(token: string | undefined, sessionId: string, text: string, clientTurnId: string, signal?: AbortSignal): Promise<{ turnId: string; eventsPath: string }> {
+export async function sendManagerTurn(
+  token: string | undefined, sessionId: string, text: string, clientTurnId: string,
+  signal?: AbortSignal, attachments?: ChatImage[],
+): Promise<{ turnId: string; eventsPath: string }> {
   const accepted = await call<{ turn_id?: string; events_url?: string }>(token, `/api/loopx/api/chat/sessions/${encodeURIComponent(sessionId)}/turns`, {
-    method: 'POST', body: JSON.stringify({ message: text, client_turn_id: clientTurnId }), signal,
+    method: 'POST', signal,
+    body: JSON.stringify({
+      message: text, client_turn_id: clientTurnId,
+      ...(attachments?.length ? { attachments: attachments.map((image, i) => ({ ...image, id: clientTurnId + '-' + i })) } : {}),
+    }),
   });
   if (!accepted.turn_id || !accepted.events_url) throw new ManagerError(502, 'bad_turn_answer', 'the core did not name the turn');
   return { turnId: accepted.turn_id, eventsPath: proxyPathOfCorePath(accepted.events_url) };

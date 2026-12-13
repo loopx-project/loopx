@@ -10,12 +10,14 @@ import { DatabaseSync } from 'node:sqlite';
 import { test, type TestContext } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { codexWakeStopped } from '../src/adapters/loopx/attached-sessions.js';
+import { PiRpcAdapter, piSessionKey } from '../src/adapters/pi.js';
 import { AgyAdapter } from '../src/adapters/agy.js';
 import { LoopxService } from '../src/adapters/loopx/service.js';
 import { sessionCommand } from '../src/adapters/loopx/session-reader.js';
 import { AttachmentStore } from '../src/attachments.js';
 import { createHttpServer } from '../src/http.js';
 import { LinkTokens } from '../src/link-tokens.js';
+import { LocalSessions } from '../src/local-sessions.js';
 import { Scheduler } from '../src/scheduler.js';
 import { Store } from '../src/store.js';
 import { ThreadManager } from '../src/threads.js';
@@ -24,7 +26,6 @@ import { Workdirs } from '../src/workdirs.js';
 
 const sessionId = 'source-chapter';
 const receiver = 'd'.repeat(32);
-const row = { session_id: sessionId, host_surface: 'agy', agent_id: 'writer', goal_id: 'book' };
 const model = 'example';
 const effort = 'high';
 const listen = async (s: Server) => {
@@ -32,26 +33,48 @@ const listen = async (s: Server) => {
   return new URL(`http://127.0.0.1:${(s.address() as AddressInfo).port}`);
 };
 
-async function setup(t: TestContext) {
+async function setup(t: TestContext, host: 'agy' | 'pi' = 'agy') {
   const dir = realpathSync(mkdtempSync(join(tmpdir(), 'agent-handoff-')));
-  const logs = join(dir, 'brain', sessionId, '.system_generated', 'logs');
+  const pi = host === 'pi';
+  const logs = pi ? join(dir, 'sessions', 'book') : join(dir, 'brain', sessionId, '.system_generated', 'logs');
   mkdirSync(logs, { recursive: true });
-  const source = join(logs, 'transcript.jsonl');
-  const append = (content: string) => appendFileSync(source, JSON.stringify({ type: 'PLANNER_RESPONSE', content }) + '\n');
-  writeFileSync(source, JSON.stringify({ type: 'USER_INPUT', content: 'Review chapter' }) + '\n');
-  append('Found typos');
+  const source = join(logs, pi ? 'book_' + sessionId + '.jsonl' : 'transcript.jsonl');
+  const row = { session_id: pi ? piSessionKey(source) : sessionId, host_surface: host, agent_id: 'writer', goal_id: 'book' };
+  const pause = (patch: object = {}) => writeFileSync(join(dir, row.session_id + '.json'), JSON.stringify({
+    schemaVersion: 'loopx_pi_goal_bridge_v0', goalId: 'book', agentId: 'writer', directory: dir, sessionKey: row.session_id,
+    autoResume: false, terminal: false, pauseReason: 'explicit_pause', generation: 7, pendingWake: null, ...patch,
+  }));
+  const record = (value: object) => appendFileSync(source, JSON.stringify(value) + '\n');
+  const append = (content: string) => record(pi
+    ? { type: 'message', id: randomUUID(), parentId: 'final', message: { role: 'assistant', stopReason: 'stop', content } }
+    : { type: 'PLANNER_RESPONSE', content });
+  if (pi) {
+    pause();
+    record({ type: 'session', id: sessionId, version: 3, cwd: dir });
+    record({ type: 'message', id: 'request', parentId: null, message: { role: 'user', content: 'Review chapter' } });
+    record({ type: 'message', id: 'abandoned', parentId: 'request', message: { role: 'assistant', stopReason: 'stop', content: 'Unrelated' } });
+    record({ type: 'message', id: 'tool', parentId: 'request', message: { role: 'toolResult', content: 'Output' } });
+    record({ type: 'message', id: 'final', parentId: 'tool', message: { role: 'assistant', stopReason: 'stop',
+      content: [{ type: 'thinking', text: 'Hidden' }, { type: 'text', text: 'Found typos' }, { type: 'image', text: 'Image' }] } });
+    record({ type: 'message', id: 'failure', parentId: 'final', message: { role: 'assistant', stopReason: 'error', content: 'Transient' } });
+    record({ type: 'model_change', id: 'change', parentId: 'failure' });
+  } else {
+    record({ type: 'USER_INPUT', content: 'Review chapter' });
+    append('Found typos');
+  }
   const registry = join(dir, 'registry.global.json');
   writeFileSync(registry, JSON.stringify({ goals: [{ id: 'book', repo: dir, attachment: row }] }));
   const registryGoal = () => JSON.parse(readFileSync(registry, 'utf8')).goals[0];
   const patchGoal = (patch: object) => writeFileSync(registry, JSON.stringify({ goals: [{ ...registryGoal(), ...patch }] }));
-  const facts = { state: 'idle', clash: false, peerState: '', peerAfter: '', peerDrift: false, incomplete: false, read: true, late: false, changedModel: false,
-    reread: false, subscription: '', denySlot: false, driftSlot: false, native: true, preflight: 'eligible', prepares: 0, failReadback: false, lostAck: false, enables: 0, opens: 0, turns: 0, instance: 'edition', actor: 'writer' };
+  const facts = { selectorWait: undefined as Promise<void> | undefined, selectorStatus: 0, state: pi ? 'unknown' : 'idle', reason: pi ? 'unsupported_host' : '', repause: false, clash: false, peerState: '', peerAfter: '', peerDrift: false, incomplete: false, read: true, late: false, changedModel: false,
+    enableFailure: 0, noReadback: false, afterReleaseRead: undefined as (() => void) | undefined, reread: false, subscription: '', denySlot: false, driftSlot: false, native: true, preflight: 'eligible', prepares: 0, failReadback: false, lostAck: false, enables: 0, opens: 0, turns: 0, instance: 'edition', actor: 'writer' };
   const target = { last_activity_at: new Date(Date.now() - 5_000).toISOString(), goal_id: 'book', managed_agent_id: 'writer', channel_id: 'agent.writer', session_id: receiver,
     goal_instance_id: 'edition', session_mode: 'managed_runtime', agent_id: 'codex', executor_endpoint_id: 'codex',
     agent_model_id: model, agent_reasoning_effort: effort, active_turn_id: null, status: 'ready', continue_goal: false };
+  const activityReads: Array<string | null> = [];
   let messages: object[] = [];
   const core = createServer(async (req, res) => {
-    const path = new URL(req.url!, 'http://localhost').pathname;
+    const { pathname: path, searchParams } = new URL(req.url!, 'http://localhost');
     const ok = (result: object) => res.end(JSON.stringify({ ok: true, ...result }));
     const released = registryGoal().released;
     const peers = facts.peerState ? [{ ...row, host_surface: 'codex-app', session_id: 'prior-edition' }] : [];
@@ -66,9 +89,9 @@ async function setup(t: TestContext) {
           bindings: released && !facts.failReadback ? peers : facts.clash ? [row, { ...row, session_id: 'sibling' }] : [row, ...peers] });
       case '/status.json':
         return ok({ run_history: { goals: [{ id: 'book', status: 'active', activation_state: 'active', registry_member: true,
-          coordination: { registered_agents: ['writer'], thread_agent_bindings: released ? peerBindings : [{ ...row, thread_id: sessionId }, ...peerBindings] },
+          coordination: { registered_agents: ['writer'], thread_agent_bindings: released ? peerBindings : [{ ...row, thread_id: row.session_id }, ...peerBindings] },
           host_thread_activity: { schema_version: 'loopx_host_thread_activity_v0', completeness: 'complete',
-            observed_at: new Date().toISOString(), threads: released ? peerActivity : [{ ...row, state: facts.state }, ...peerActivity] } }] } });
+            observed_at: new Date().toISOString(), threads: released ? peerActivity : [{ ...row, state: facts.state, reason: facts.reason }, ...peerActivity] } }] } });
       case '/api/chat/capabilities':
         return ok({ adapters: [{ agent_id: 'codex', adapter_kind: 'codex_app_server', available: true, tool_calls: true, trust_scope: 'read_only' }] });
       case '/api/chat/managed-subscriptions':
@@ -76,6 +99,12 @@ async function setup(t: TestContext) {
       case '/api/chat/agent-model-options':
         return ok({ agent_id: 'codex', supported: true, model: { options: [{ value: model, reasoning_efforts: [effort] }] } });
       case '/api/chat/sessions':
+        if (!body) {
+          const selected = searchParams.get('session_id');
+          activityReads.push(selected);
+          if (selected) await facts.selectorWait;
+          if (selected && facts.selectorStatus) return res.writeHead(facts.selectorStatus).end();
+        }
         if (!body) return ok({ schema_version: 'loopx_chat_session_list_v1', goal_id: 'book', managed_agent_id: 'writer',
           goal_instance_id: facts.instance, sessions: facts.opens ? [target] : [] });
         if (facts.denySlot) return res.writeHead(424).end(JSON.stringify({ error_code: 'model_auth_unavailable' }));
@@ -89,6 +118,8 @@ async function setup(t: TestContext) {
         return ok({ schema_version: 'loopx_chat_store_v1', active_turn: null, messages,
           session: { ...target, ...(facts.driftSlot ? { subscription_slot: 'foreign' } : {}), managed_agent_id: facts.actor, agent_model_id: facts.changedModel ? 'substitution' : model } });
       case '/api/chat/sessions/' + receiver + '/native-turn':
+        if (released && !body && facts.noReadback) return res.writeHead(503).end();
+        if (released && !body) facts.afterReleaseRead?.();
         if (body?.prepare_continuation) {
           assert.deepEqual(body, { agent_id: 'writer', prepare_continuation: true });
           assert.equal(target.continue_goal, false);
@@ -98,6 +129,7 @@ async function setup(t: TestContext) {
         if (body) {
           assert.deepEqual(body, { agent_id: 'writer', continue_goal: true });
           assert.equal(released, true);
+          if (facts.enableFailure) return res.writeHead(facts.enableFailure).end();
           facts.enables++;
           target.continue_goal = true;
           if (facts.lostAck) return res.writeHead(503).end();
@@ -113,6 +145,12 @@ async function setup(t: TestContext) {
         assert.equal(page.operation, 'read_slice');
         assert.equal(page.receiver, receiver);
         assert.equal(page.session_id, sessionId);
+        if (pi) {
+          assert.equal(page.text, facts.reread ? 'Latest revision' : 'Found typos');
+          assert.equal(page.events, facts.reread ? 3 : 2);
+          assert.equal(page.turn, 1);
+          if (facts.repause) pause({ generation: 9 });
+        }
         const text = facts.read ? 'Read it\nHANDOFF_READ ' + page.read_ref : 'I promise I read it';
         messages = [{ turn_id, role: 'user', text: body.message }, { turn_id, role: 'agent', text }];
         if (facts.late) append('Final copy');
@@ -122,13 +160,15 @@ async function setup(t: TestContext) {
     }
   });
   const rpc = join(dir, 'agy-rpc.jsonl');
-  const adapter = new AgyAdapter([process.execPath, fileURLToPath(new URL('./fixtures/fake-agy.mjs', import.meta.url))], {
+  const adapter = pi ? new PiRpcAdapter([process.execPath], { PI_CODING_AGENT_DIR: dir, LOOPX_PI_STATE_DIR: dir })
+    : new AgyAdapter([process.execPath, fileURLToPath(new URL('./fixtures/fake-agy.mjs', import.meta.url))], {
     LOOPX_WORKBENCH_AGY_HOME: dir, LOOPX_WORKBENCH_ACP_SCHEDULE_IDLE_MS: '40',
     FAKE_AGY_RPC_LOG: rpc, FAKE_AGY_SCHEDULE_WAIT_MS: '60000',
   });
   adapter.getSession = async id => ({ id, cwd: dir, title: 'Chapter', updatedAt: new Date(Date.now() - 7 * 86400_000).toISOString() });
-  adapter.loadHistory = async () => { throw new Error('must not materialize the transcript'); };
-  const adapters = new Map([['agy', adapter]]);
+  if (pi) adapter.loadHistory = async () => [];
+  else adapter.loadHistory = async () => { throw new Error('must not materialize the transcript'); };
+  const adapters = new Map([[host, adapter]]);
   const dirs = new Workdirs([dir], null);
   const store = new Store(dir);
   const manager = new ThreadManager(store, adapters, dirs, new AttachmentStore(dir));
@@ -140,7 +180,9 @@ async function setup(t: TestContext) {
   const linkTokens = new LinkTokens(dir);
   const link = (await linkTokens.issue()).token;
   const token = randomUUID();
-  const server = createHttpServer({ manager, token, linkTokens, webDir: null, version: 'test', loopx: service });
+  const localSessions = new LocalSessions({ adapters, workdirs: () => [dir], importedSessions: () => new Map(), instances: () => [] });
+  const server = createHttpServer({ manager, token, linkTokens, webDir: null, version: 'test', loopx: service, localSessions });
+  const stream = () => fetch(new URL('/api/stream', url), { headers: { Authorization: 'Bearer ' + token } });
   const url = await listen(server);
   t.after(async () => {
     server.close();
@@ -150,9 +192,9 @@ async function setup(t: TestContext) {
     rmSync(dir, { recursive: true, force: true });
   });
   await service.lookup().bindings();
-  await service.syncSessions([{ agent: 'agy', sessionId, cwd: dir, updatedAt: null,
-    loopx: { basis: 'core', goalId: 'book', source: 'agy', goalTitle: 'Book', agentId: 'writer' } }]);
-  const thread = manager.threadOfSession('agy', sessionId)!;
+  await service.syncSessions([{ agent: host, sessionId, cwd: dir, updatedAt: null,
+    loopx: { basis: 'core', goalId: 'book', source: host, goalTitle: 'Book', agentId: 'writer' } }]);
+  const thread = manager.threadOfSession(host, sessionId)!;
   const call = async (body?: object, kind = 'agent-handoff', auth = token) => {
     const res = await fetch(new URL(`/api/loopx/${kind}/${thread.id}`, url), {
       headers: { Authorization: 'Bearer ' + auth, 'Content-Type': 'application/json' },
@@ -166,7 +208,7 @@ async function setup(t: TestContext) {
     assert.equal(preview.agentId, 'writer');
     return { revision: preview.revision, model, effort };
   };
-  return { call, selection, append, source, facts, registryGoal, patchGoal, link, manager, service, thread, store, deps, target, rpc };
+  return { stream, activityReads, call, selection, append, source, pause, facts, registryGoal, patchGoal, link, manager, service, thread, store, deps, target, rpc };
 }
 
 test('a Core attachment is a pointer, including after viewing, searching, syncing and reading a newer host message', async t => {
@@ -211,6 +253,80 @@ test('recency follows host activity until cutover and only the exact receiver af
   assert.equal(latest().updatedAt, target.last_activity_at);
   assert.equal(store.listEventsOfType(thread.id, 'turn.started').length, 0);
   assert.equal(manager.listThreads().length, 1);
+});
+
+test('live sidebars share pinned activity reads and the last disconnect stops them', async t => {
+  const { call, selection, manager, service, target, activityReads, store, thread } = await setup(t);
+  assert.equal((await call(await selection())).handoff.phase, 'completed');
+  const observed = () => manager.listThreads().find(row => row.id === thread.id)!.updatedAt;
+  const verify = async () => {
+    for (let i = 0; i < 100 && observed() !== target.last_activity_at; i++) await delay(10);
+    assert.equal(observed(), target.last_activity_at);
+  };
+  activityReads.length = 0;
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  const now = Date.now();
+  target.last_activity_at = new Date(now - 2000).toISOString();
+  const first = service.watchManagedActivity();
+  const second = service.watchManagedActivity();
+  await verify();
+  assert.deepEqual(activityReads, [receiver]);
+  first();
+  target.last_activity_at = new Date(now - 1000).toISOString();
+  t.mock.timers.tick(30_000);
+  await verify();
+  assert.deepEqual(activityReads, [receiver, receiver]);
+  second();
+  const before = observed();
+  target.last_activity_at = new Date(now).toISOString();
+  t.mock.timers.tick(90_000);
+  await delay(40);
+  assert.equal(observed(), before);
+  assert.equal(activityReads.length, 2);
+  assert.equal(store.listEventsOfType(thread.id, 'turn.started').length, 0);
+});
+
+test('a discovery scan joining a sidebar tick retains its own older Core fallback', async t => {
+  const { call, selection, facts, service, activityReads, manager, target, thread } = await setup(t);
+  assert.equal((await call(await selection())).handoff.phase, 'completed');
+  for (const status of [400, 403]) {
+    activityReads.length = 0;
+    facts.selectorStatus = status;
+    let release!: () => void;
+    facts.selectorWait = new Promise<void>(resolve => { release = resolve; });
+    const stop = service.watchManagedActivity();
+    try {
+      for (let i = 0; i < 100 && !activityReads.length; i++) await delay(10);
+      assert.deepEqual(activityReads, [receiver]);
+      target.last_activity_at = new Date(Date.now() - 1000).toISOString();
+      const scan = service.syncSessions([]);
+      release();
+      await scan;
+      assert.equal(activityReads.filter(row => row === null).length, status === 400 ? 1 : 0);
+      if (status === 400) {
+        assert.equal(manager.listThreads().find(row => row.id === thread.id)?.updatedAt, target.last_activity_at);
+      }
+    } finally { release(); stop(); }
+  }
+});
+
+test('the sidebar stream never turns a rejected selector into a directory scan', async t => {
+  const { call, selection, stream, facts, service, activityReads } = await setup(t);
+  assert.equal((await call(await selection())).handoff.phase, 'completed');
+  activityReads.length = 0;
+  facts.selectorStatus = 400;
+  const view = await stream();
+  try {
+    assert.equal(view.status, 200);
+    for (let i = 0; i < 100 && !activityReads.length; i++) await delay(10);
+    await delay(40);
+    assert.deepEqual(activityReads, [receiver]);
+    await service.syncSessions([]);
+    assert.deepEqual(activityReads, [receiver, receiver, null], 'the regular scan retains older Core compatibility');
+    facts.selectorStatus = 403;
+    await service.syncSessions([]);
+    assert.deepEqual(activityReads, [receiver, receiver, null, receiver], 'refusal never widens a read');
+  } finally { await view.body?.cancel(); }
 });
 
 test('no receiver is created when the source has no answer or a partial final record', async t => {
@@ -596,4 +712,130 @@ test('an explicit native subscription survives retries and must match before any
   assert.equal((await call(stale)).handoff.subscriptionSlot, 'worker');
   assert.equal(facts.opens, 1);
   assert.equal(facts.enables, 1);
+});
+
+test('a manually paused Pi conversation retains local history and transfers its exact Core key to one subscription', async t => {
+  const { call, selection, thread, service, facts, registryGoal, target, manager } = await setup(t, 'pi');
+  const binding = service.binding(thread.id, sessionId);
+  assert.equal(binding?.nativeHistory, undefined);
+  assert.equal(binding?.canHandoff, true);
+  facts.subscription = 'worker';
+  const choice = { ...await selection(), subscriptionSlot: 'worker' };
+  const result = await call(choice);
+  assert.equal(result.status, 200, result.error);
+  assert.equal(result.handoff.phase, 'completed');
+  assert.equal(result.handoff.source.sessionId, sessionId);
+  assert.equal(result.handoff.source.agentId, 'writer');
+  assert.equal(result.handoff.subscriptionSlot, 'worker');
+  assert.equal((await call(choice)).handoff.sessionId, receiver);
+  assert.equal(registryGoal().calls, 1);
+  assert.equal(facts.opens, 1);
+  assert.equal(facts.enables, 1);
+  assert.equal(target.continue_goal, true);
+  assert.throws(() => manager.requireSourceAvailable(thread.id));
+  const original = await call({ operation: 'timeline' }, 'session-reader');
+  assert.deepEqual(original.hits.map((hit: any) => hit.preview), ['Found typos', 'Review chapter']);
+});
+
+test('Pi handoff requires a matching explicit pause, no pending wake, and unambiguous Core evidence', async t => {
+  const { call, pause, facts, selection, registryGoal } = await setup(t, 'pi');
+  for (const patch of [{ autoResume: true }, { pauseReason: 'aborted' }, { pendingWake: {} }, { terminal: true },
+    { directory: 'wrong' }, { sessionKey: 'wrong' }, { generation: 0 }, { goalId: 'another' }, { agentId: 'another' }]) {
+    pause(patch);
+    assert.equal((await call()).code, 'handoff_host_wake', JSON.stringify(patch));
+  }
+  pause();
+  facts.reason = 'unavailable';
+  assert.equal((await call()).code, 'handoff_busy');
+  facts.reason = 'unsupported_host';
+  facts.state = 'active';
+  assert.equal((await call()).code, 'handoff_busy');
+  facts.state = 'unknown';
+  facts.clash = true;
+  assert.equal((await call()).code, 'handoff_binding');
+  facts.clash = false;
+  assert.equal(facts.opens, 0);
+  facts.repause = true;
+  assert.equal((await call(await selection())).code, 'handoff_changed');
+  assert.equal(facts.opens, 1);
+  assert.equal(facts.enables, 0);
+  assert.equal(registryGoal().released, undefined);
+});
+
+for (const change of ['resume', 'generation', 'append']) {
+  test('Pi stays fenced if the source changes during the last admission read: ' + change, async t => {
+    const { call, selection, facts, pause, append, target, manager, thread, service } = await setup(t, 'pi');
+    const input = await selection();
+    let reads = 0;
+    facts.afterReleaseRead = () => {
+      if (++reads !== 2) return;
+      if (change === 'append') append('Latest revision');
+      else pause(change === 'resume' ? { autoResume: true } : { generation: 9 });
+    };
+    const result = await call(input);
+    assert.equal(facts.enables, 0);
+    assert.equal(reads, 2);
+    assert.equal(result.code, change === 'resume' ? 'handoff_host_wake' : 'handoff_changed');
+    assert.equal(target.continue_goal, false);
+    assert.equal(service.binding(thread.id)?.handoff?.phase, 'releasing');
+    assert.throws(() => manager.requireSourceAvailable(thread.id));
+    if (change === 'append') {
+      facts.reread = true;
+      assert.equal((await call(await selection())).handoff.phase, 'completed');
+      assert.equal(facts.opens, 1);
+      assert.equal(facts.turns, 2);
+      assert.equal(facts.enables, 1);
+    }
+  });
+}
+
+test('a lost Pi enable acknowledgement recovers without another enable or proof turn', async t => {
+  const { call, selection, facts, target } = await setup(t, 'pi');
+  const input = await selection();
+  facts.lostAck = true;
+  assert.equal((await call(input)).status, 502);
+  assert.equal(target.continue_goal, true);
+  assert.equal((await call(input)).handoff.phase, 'completed');
+  assert.equal(facts.opens, 1);
+  assert.equal(facts.turns, 1);
+  assert.equal(facts.enables, 1);
+});
+
+for (const failure of [409, 503]) {
+  test('refresh after an unsuccessful enable re-reads new Pi content on the same receiver: ' + failure, async t => {
+    const { call, selection, facts, append, service, thread, target, manager, deps } = await setup(t, 'pi');
+    const input = await selection();
+    facts.enableFailure = failure;
+    assert.ok((await call(input)).status >= 400);
+    assert.equal(service.binding(thread.id)?.handoff?.phase, 'activating');
+    assert.equal(target.continue_goal, false);
+    facts.enableFailure = 0;
+    append('Latest revision');
+    const restarted = new LoopxService(deps);
+    manager.loopx = restarted;
+    facts.noReadback = true;
+    await assert.rejects(restarted.handoffs.apply(manager, thread.id, input));
+    assert.equal(restarted.binding(thread.id)?.handoff?.phase, 'activating');
+    assert.deepEqual([facts.opens, facts.turns, facts.enables], [1, 1, 0]);
+    facts.noReadback = false;
+    const fresh = await restarted.handoffs.preview(manager, thread.id);
+    assert.notEqual(fresh.revision, input.revision);
+    await assert.rejects(restarted.handoffs.apply(manager, thread.id, input), /changed/);
+    assert.throws(() => manager.requireSourceAvailable(thread.id));
+    facts.reread = true;
+    const result = await restarted.handoffs.apply(manager, thread.id, { ...input, revision: fresh.revision! });
+    assert.equal(result.handoff.sessionId, receiver);
+    assert.equal(result.handoff.phase, 'completed');
+    assert.deepEqual([facts.opens, facts.turns, facts.enables], [1, 2, 1]);
+  });
+}
+
+test('a declined enable with unchanged Pi history reuses the same proof', async t => {
+  const { call, selection, facts } = await setup(t, 'pi');
+  const input = await selection();
+  facts.enableFailure = 409;
+  assert.ok((await call(input)).status >= 400);
+  facts.enableFailure = 0;
+  assert.equal((await call(await selection())).handoff.phase, 'completed');
+  assert.deepEqual([facts.opens, facts.turns, facts.enables], [1, 1, 1]);
 });

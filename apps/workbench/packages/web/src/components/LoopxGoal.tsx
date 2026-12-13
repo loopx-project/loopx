@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import '../loopx/loopx.css';
-import { defaultGoalPermission, fetchGoalBar, fetchGoalCapabilities, fetchGoalWorkspaces, LoopxError, permissionCopy, previewGoal, selectableGoalWorkspaces, statusWord,
+import { ContinuationSwitch } from './OriginalConversations';
+import { canContinueLaunch, defaultGoalPermission, fetchGoalBar, fetchGoalCapabilities, fetchGoalWorkspaces, LoopxError, permissionCopy, previewGoal, selectableGoalWorkspaces, statusWord,
   type GoalAgentCapability, type GoalBarRead, type GoalBinding, type GoalPermission, type GoalPreview, type GoalWorkspace } from '../loopx/launch';
 import { t } from '../i18n';
 import { Dialog } from './Dialog';
@@ -72,12 +73,13 @@ interface ConfirmProps {
   agentEfforts?: (agent: string) => string[];
   /** Pictures attached in the composer, for the Goal's first message. */
   images?: LaunchImage[];
-  onCreated: (threadId: string, scheduleError?: string) => void;
+  continueGoal?: boolean;
+  onCreated: (threadId: string, scheduleError?: string, unconfirmed?: boolean) => void;
   onCancel: () => void;
 }
 
 /** All entrypoints review the same proposal; automation stays off until explicitly selected. */
-export function GoalConfirm({ api, token, agent: draftAgent, agentLabel, cwd: draftCwd, permission: draftPermission, text, prefill, model, effort, agentEfforts, images, onCreated, onCancel }: ConfirmProps) {
+export function GoalConfirm({ api, token, agent: draftAgent, agentLabel, cwd: draftCwd, permission: draftPermission, text, prefill, model, effort, agentEfforts, images, continueGoal, onCreated, onCancel }: ConfirmProps) {
   const [agent, setAgent] = useState(draftAgent);
   const [permission, setPermission] = useState(prefill?.initialPermission ?? draftPermission);
   const [cwd, setCwd] = useState(prefill?.initialCwd ?? draftCwd);
@@ -111,7 +113,12 @@ export function GoalConfirm({ api, token, agent: draftAgent, agentLabel, cwd: dr
   const [creating, setCreating] = useState(false);
   const creatingRef = useRef(false);
   const [failure, setFailure] = useState<string | null>(null);
-  const inputKey = JSON.stringify({ agent, cwd, permission, objective, title, completion, boundary });
+  const [automatic, setAutomatic] = useState(continueGoal ?? true);
+  const capability = agents.find(a => a.agent === agent);
+  const eligible = canContinueLaunch(continueGoal !== undefined ? capability?.managedLaunch : undefined, permission,
+    scheduled || !!images?.length, objective, completion, boundary);
+  const executionOwner = eligible && automatic ? 'core_turn' : undefined;
+  const inputKey = JSON.stringify({ agent, cwd, permission, objective, title, completion, boundary, executionOwner });
   const [review, setReview] = useState<{ key: string; preview?: GoalPreview; error?: LoopxError | Error } | null>(null);
   const currentReview = review?.key === inputKey ? review : null;
   const hasPreviewedRef = useRef(false);
@@ -167,7 +174,6 @@ export function GoalConfirm({ api, token, agent: draftAgent, agentLabel, cwd: dr
     return () => { clearTimeout(timer); controller.abort(); };
   }, [token, inputKey]);
 
-  const capability = agents.find(a => a.agent === agent);
   const pickAgent = (next: string) => {
     if (next === agent) return;
     setAgent(next);
@@ -187,7 +193,7 @@ export function GoalConfirm({ api, token, agent: draftAgent, agentLabel, cwd: dr
     let done;
     try {
       done = await createConfirmedGoal({ api, token, title: currentReview.preview.title,
-        apply: { proposalId: currentReview.preview.proposalId, agent, permission, model: selectedModel, effort: selectedEffort,
+        apply: { proposalId: currentReview.preview.proposalId, agent, permission, executionOwner, model: selectedModel, effort: selectedEffort,
           ...(images?.length ? { images } : {}) },
         schedule: scheduled ? scheduleNow() : null });
     } catch (error) {
@@ -195,7 +201,7 @@ export function GoalConfirm({ api, token, agent: draftAgent, agentLabel, cwd: dr
       creatingRef.current = false; setCreating(false);
       return;
     }
-    onCreated(done.threadId, done.scheduleError);
+    onCreated(done.threadId, done.scheduleError, !!executionOwner && done.delivery === 'uncertain');
   };
   const error = currentReview?.error;
   const selectableWorkspaces = selectableGoalWorkspaces(workspaces);
@@ -243,7 +249,10 @@ export function GoalConfirm({ api, token, agent: draftAgent, agentLabel, cwd: dr
               )}
             </dd>
           </>}
-          <dt>{t('loopx.goal.permission')}</dt><dd><GoalPermissionPicker disabled={creating} capability={capability} value={permission} onChange={setPermission} /></dd>
+          <dt>{t('loopx.goal.permission')}</dt><dd>
+            <GoalPermissionPicker disabled={creating} capability={capability} value={permission} onChange={setPermission} />
+            {eligible && <ContinuationSwitch launching checked={automatic} disabled={creating} onChange={() => setAutomatic(v => !v)} />}
+          </dd>
           <dt>{t('loopx.goal.workspace')}</dt><dd className="goal-confirm-workspace-row"><label className="goal-confirm-field"><span className="sr-only">{t('loopx.goal.workspace')}</span><input value={cwd} onChange={e => setCwd(e.target.value)} /></label>
             {!!selectableWorkspaces.length && <Popover disabled={creating} label={t('loopx.goal.workspace')} triggerLabel={t('loopx.goal.chooseWorkspace')} trigger={t('loopx.goal.chooseWorkspace')} triggerClassName="goal-confirm-select">
               {close => selectableWorkspaces.map(w => <button type="button" className="pop-item" role="menuitemradio" aria-checked={w.path === cwd} disabled={creating} key={w.ref} title={w.path!} onClick={() => { setCwd(w.path!); close(); }}>{w.title}</button>)}

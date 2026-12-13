@@ -24,7 +24,7 @@ from tests.test_native_steward_turn_host import cli
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 @pytest.mark.parametrize("failure", ["", "lock", "lock_then_auth", "auth"])
 def test_watch_uses_one_read_only_turn_and_preserves_the_owner_interval(
-    steward, tmp_path, monkeypatch, provider, failure,
+    steward, tmp_path, monkeypatch, provider, failure,  # noqa: F811
 ):
     isolate_sqlite_runtime(tmp_path, monkeypatch)
     store, runtime, _, _, binding, capture, _ = steward

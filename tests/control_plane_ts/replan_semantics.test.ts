@@ -519,6 +519,24 @@ test("a recorded outcome review survives work-link refinement without cached con
   assert.equal(projectReplanSemantics({...request, selected_obligation_id: null}).obligation, null);
 });
 
+test("successor-only reviews surface the durable Vision boundary without requiring a fresh Vision", () => {
+  const successor = {
+    triggers: [{kind: "completed_advancement_without_successor"}],
+    satisfying_semantic_outcomes: ["new_runnable_successor", "new_concrete_blocker"],
+  };
+  const projection = projectReplanSemantics({operation: "requirements", obligation: successor});
+  const contract = projection.writeback_contract as JsonObject;
+  assert.deepEqual(projection.required_any_of, successor.satisfying_semantic_outcomes);
+  assert.equal(contract.vision_authoring, undefined);
+  const rule = String(contract.rule);
+  for (const field of ["vision_summary", "role_scope", "acceptance_summary", "advancement_policy"]) {
+    assert.ok(rule.includes(field), field);
+  }
+  assert.match(rule, /outcome=replan/);
+  assert.match(rule, /continue\/no_change/);
+  assert.ok(String(visionAuthoringContract(true).rule).includes(rule));
+});
+
 test("obligation source governs both authoring projection and semantic discharge", () => {
   const projection = projectReplanSemantics({operation: "requirements", obligation});
   assert.match(String(projection.cli_semantic_args), /--agent-vision-json/);

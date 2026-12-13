@@ -37,14 +37,6 @@ export class AgentHandoff {
     this.core = new HandoffCore(core, cli);
   }
 
-  async refreshActivity(manager: ThreadManager) {
-    for (const [id, { handoff }] of this.bindings.entries()) {
-      if (handoff?.phase !== 'completed' || !handoff.sessionId) continue;
-      const at = await this.core.activity(handoff).catch(() => null);
-      if (at && this.bindings.get(id)?.handoff === handoff) manager.observeActivity(id, at);
-    }
-  }
-
   inProgress(id: string): boolean { return this.running.has(id); }
 
   locked(id: string) {
@@ -53,13 +45,13 @@ export class AgentHandoff {
   }
 
   private async source(manager: ThreadManager, id: string, previous?: HandoffCheckpoint) {
-    const { binding, thread, sessionId, host, path, home } = await locateSession(this.deps, manager, this.bindings.get(id), id);
+    const { binding, thread, sessionId, host, path, home, pi } = await locateSession(this.deps, manager, this.bindings.get(id), id);
     requireHandoff(!binding.goalMissing && !thread.archivedAt, 'binding');
     requireHandoff(manager.handoffIdle(id), 'busy');
     requireHandoff(host !== 'codex-app' || codexWakeStopped(home, sessionId), 'host_wake');
     await manager.loopx?.requireOrdinaryTurn(thread);
     const [origin, root] = await Promise.all([
-      this.core.observe(binding.goalId, host, sessionId, previous),
+      this.core.observe(binding.goalId, host, sessionId, previous, false, pi),
       registeredGoalRoot(binding.goalId, this.cli),
     ]);
     requireHandoff(root && await realpath(root) === await realpath(binding.workspace)
@@ -69,9 +61,19 @@ export class AgentHandoff {
     return { origin, native, hostWake, home };
   }
 
+  /** Re-read the adapter after slow Core operations, including recovery after a restart. */
+  private async verifyPause(manager: ThreadManager, id: string, { source, revision }: HandoffCheckpoint) {
+    if (source.host !== 'pi') return;
+    const { pi, sessionId, path } = await locateSession(this.deps, manager, this.bindings.get(id), id);
+    requireHandoff(manager.handoffIdle(id) && sessionId === source.sessionId && pi && pi.agentId === source.agentId
+      && pi.goalId === source.goalId && pi.sessionKey === source.pi?.sessionKey && pi.generation === source.pi.generation
+      && (await nativeSource(source, path)).revision === revision, 'changed');
+  }
+
   async preview(manager: ThreadManager, id: string) {
     try {
-      const previous = this.bindings.get(id)?.handoff;
+      let previous = this.bindings.get(id)?.handoff;
+      if (previous?.phase === 'activating') previous = await this.core.recoverActivation(previous);
       if (previous?.phase === 'completed') return { handoff: previous, cadence: await this.core.cadence(previous.source) };
       if (previous?.phase === 'activating') {
         return { handoff: previous, agentId: previous.source.agentId, goalId: previous.source.goalId,
@@ -113,20 +115,26 @@ export class AgentHandoff {
         const { parked, schedules, resume, autoHandover } = manager.handoffContinuation(id);
         requireHandoff(!parked && !schedules && !resume && !autoHandover, 'continuation');
         if (autoContinue) {
-          const activating = ready.phase === 'activating' ? ready : save({ ...ready, phase: 'activating', autoContinue });
           await this.core.cadence(source);
-          const session = await this.core.activate(activating);
+          const session = await this.core.activate(ready, async () => {
+            // Preserve the release fence for fresh proof until an enable can actually be sent.
+            await this.verifyPause(manager, id, ready);
+            if (ready.phase !== 'activating') save({ ...ready, phase: 'activating', autoContinue });
+          });
           manager.observeActivity(id, session.last_activity_at ?? session.updated_at);
+        } else {
+          await this.verifyPause(manager, id, ready);
         }
         return { handoff: save({ ...ready, phase: 'completed', autoContinue }) };
       };
+      if (checkpoint?.phase === 'activating') checkpoint = await this.core.recoverActivation(checkpoint);
       if (checkpoint?.phase === 'activating') {
         requireHandoff(checkpoint.revision === revision && checkpoint.sessionId && manager.handoffIdle(id), 'changed');
         const { source } = checkpoint;
-        const { home, host, sessionId } = await locateSession(this.deps, manager, this.bindings.get(id), id);
+        const { home, host, sessionId, pi } = await locateSession(this.deps, manager, this.bindings.get(id), id);
         requireHandoff(host === source.host && sessionId === source.sessionId, 'binding');
         requireHandoff(host !== 'codex-app' || codexWakeStopped(home, sessionId), 'host_wake');
-        await this.core.observe(source.goalId, host, sessionId, checkpoint);
+        await this.core.observe(source.goalId, host, sessionId, checkpoint, false, pi);
         await this.core.unbind(source, 'verify');
         return await finish(checkpoint);
       }
@@ -194,6 +202,7 @@ export class AgentHandoff {
       // the old wake-ups and exact binding have been verified gone.
       await manager.stopHandoffContinuation(id);
       requireHandoff((await nativeSource(origin, current.path)).revision === revision, 'changed');
+      await this.verifyPause(manager, id, checkpoint);
       await this.core.unbind(origin, 'release', replay);
       await this.core.unbind(origin, 'verify');
       const { session } = await this.core.verify(checkpoint, true);

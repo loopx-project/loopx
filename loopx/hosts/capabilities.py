@@ -118,7 +118,7 @@ BUILTIN_HOST_ADAPTER_MODULES: Mapping[str, str] = {
     "agy": "loopx.hosts.agy",
     "antigravity-app": "loopx.hosts.agy",
     "ark-managed-agent": "loopx.hosts.ark_ma_capabilities",
-    "claude": "loopx.claude_goal_mode",
+    "claude": "loopx.hosts.claude_goal_mode",
     "codex-app": "loopx.hosts.codex_capabilities",
     "codex-app-server": "loopx.hosts.codex_capabilities",
     "codex-cli": "loopx.hosts.codex_capabilities",

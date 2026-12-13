@@ -27,6 +27,11 @@ complete original receipt when needed, including after Claude exits. Follow
 
 ## Install (opt-in)
 
+When upgrading from the former top-level adapter, rerun the installer below
+with the same scope, project and options (including `--harden` if previously
+enabled). Update manual hook paths to `loopx/hosts/claude_goal_mode/` and
+Python imports to `loopx.hosts.claude_goal_mode`. The old scripts are removed.
+
 The adapter is **never** installed by the normal LoopX installer. You enable it
 explicitly, and nothing is written to `~/.claude` unless you ask. `install.py`
 **requires** an explicit `--scope`; **project** scope is preferred (it only
@@ -46,13 +51,13 @@ Without `LOOPX_INSTALL_CLAUDE=1` the installer skips the adapter entirely.
 
 ```bash
 # this project only (recommended)
-python3 loopx/claude_goal_mode/scripts/install.py --scope project --project /path/to/project
+python3 loopx/hosts/claude_goal_mode/scripts/install.py --scope project --project /path/to/project
 
 # all your Claude Code projects (announced at install time)
-python3 loopx/claude_goal_mode/scripts/install.py --scope user
+python3 loopx/hosts/claude_goal_mode/scripts/install.py --scope user
 
 # preview without writing anything
-python3 loopx/claude_goal_mode/scripts/install.py --scope project --project /path/to/project --dry-run
+python3 loopx/hosts/claude_goal_mode/scripts/install.py --scope project --project /path/to/project --dry-run
 ```
 
 ### Optional hardening (`--harden`)
@@ -116,7 +121,7 @@ hook, statusline and `/loopx` commands through the selected shell for a plain
 path, an ordinary spaced path and literal `$`/quote paths.
 
 ```bash
-python3 loopx/claude_goal_mode/scripts/install.py --scope project --project /path/to/project --harden
+python3 loopx/hosts/claude_goal_mode/scripts/install.py --scope project --project /path/to/project --harden
 ```
 
 The installer **never** deletes existing permission rules: a legacy LoopX
@@ -126,7 +131,7 @@ manual-cleanup suggestion instead of being removed.
 ### One-shot connect (set up a goal + project-scoped install)
 
 ```bash
-python3 loopx/claude_goal_mode/scripts/connect.py \
+python3 loopx/hosts/claude_goal_mode/scripts/connect.py \
     --project /path/to/project --goal-id GOAL [--objective "..."] [--harden]
 ```
 

@@ -1585,8 +1585,12 @@ class OarSessionClient:
         input_id: str | None = None,
         expected_turn_id: str | None = None,
         require_steer: bool = False,
+        images: list[dict[str, str]] | None = None,
     ) -> dict[str, object]:
-        params: dict[str, object] = {"session_key": session_key, "input": text}
+        # Older hosts require a string. A structured input fails closed there
+        # instead of acknowledging only the caption and dropping the images.
+        params: dict[str, object] = {"session_key": session_key,
+            "input": {"input": text, "images": images} if images else text}
         if input_id is not None:
             params["input_id"] = input_id
         if expected_turn_id is not None:

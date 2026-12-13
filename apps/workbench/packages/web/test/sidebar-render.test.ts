@@ -22,6 +22,18 @@ test('the sidebar keeps mutually exclusive segment tabs, active-only 10px ∞ Lo
   Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: { getItem(key: string) { return key.endsWith('.kindFilter') ? 'all' : key.endsWith('.loopx') || key.endsWith('.activity') ? '1' : null; } } });
   try {
     const thread = (id: string, bound = false, status: Thread['status'] = 'idle') => ({ id, title: id, agent: 'codex', cwd: '/workspace/project', cwdReal: '/workspace/project', status, queued: [], createdAt: '2026-01-01', updatedAt: '2026-01-01', ...(bound ? { loopxInfo: { goalId: 'goal', goalTitle: 'Bound goal', missing: false } } : {}) } as Partial<Thread>) as Thread;
+    const direct = (id: string, confirmed: boolean) => ({
+      ...thread(id, true),
+      loopx: { goalId: 'goal', goalAgentId: 'codex', managedAgentId: 'writer', goalInstanceId: 'edition',
+        permission: 'workspace_auto' as const, workspace: '/workspace/project', managedLaunch: { sessionId: id, confirmed } },
+    });
+    const launchHtml = renderToStaticMarkup(createElement(Sidebar, {
+      threads: [direct('Confirmed', true), direct('Pending', false)], agents: [], sections: [], selectedId: null,
+      needsYouGoals: new Set<string>(), onSelect() {}, onNew() {}, onNewIn() {}, onThreadMenu() {}, onSectionMenu() {}, onNewSection() {}, onOpenSettings() {},
+    }));
+    assert.equal(launchHtml.split(t('loopx.handoff.managed')).length - 1, 1);
+    assert.ok(launchHtml.includes('Confirmed</span><span class="thread-note">' + t('loopx.handoff.managed')));
+
     const extLoop: ExternalSession = { agent: 'claude', sessionId: 'ext-loop-1', cwd: '/workspace/project', title: 'External loop', updatedAt: '2026-01-01', loopx: { goalId: 'g-ext', goalTitle: 'Ext', basis: 'workbench', source: 'binding' } };
     const html = renderToStaticMarkup(createElement(Sidebar, {
       threads: [thread('Plain conversation'), thread('Goal conversation', true)], external: [extLoop], agents: [], sections: [], selectedId: null,

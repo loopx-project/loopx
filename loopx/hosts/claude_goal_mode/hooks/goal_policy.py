@@ -61,8 +61,12 @@ from pathlib import Path
 # Goal context is resolved PER PROJECT from the event's cwd via the registry, and
 # "armed" = the project's .claude/loop.md exists (see goal_state.py). The registry
 # is the single source of truth; there is no separate active-state file.
-from goal_state import active_context
-from stdio_utf8 import pin_utf8_stdio
+if __package__:
+    from .goal_state import active_context
+    from .stdio_utf8 import pin_utf8_stdio
+else:
+    from goal_state import active_context
+    from stdio_utf8 import pin_utf8_stdio
 
 # Read-only tools are always allowed under goal-mode. Edit/Write are scoped to
 # write_scope; Bash is gated by a destructive-command denylist. (No OS sandbox in

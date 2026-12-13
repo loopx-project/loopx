@@ -13,9 +13,19 @@ from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
 from test_native_steward_turn_host import managed_fixture, finish, steward  # noqa: F401
 
 
+def test_subscription_reference_is_an_exact_lowercase_bare_digest():
+    reference = "10abcdef" * 8
+    pin = {"slot": "approved", "account_ref": reference}
+    assert pins.binding(pin) == pin
+    for invalid in (reference.upper(), reference[:-1], reference + "0",
+                    reference + "\n", "sha256:" + reference, None):
+        with pytest.raises(ValueError, match="Invalid managed subscription binding"):
+            pins.binding({**pin, "account_ref": invalid})
+
+
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 @pytest.mark.parametrize("selection", ["explicit", "config", "effort", "host"])
-def test_subscription_reaches_first_message_and_cold_managed_turn(steward, tmp_path, monkeypatch, provider, selection):
+def test_subscription_reaches_first_message_and_cold_managed_turn(steward, tmp_path, monkeypatch, provider, selection):  # noqa: F811
     original, other, actor, todo_id, _, capture = managed_fixture(steward, tmp_path, monkeypatch, provider)
     store, controller, *_ = steward
     fake = Path(controller.codex_bin)
