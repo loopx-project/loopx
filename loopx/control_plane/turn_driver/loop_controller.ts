@@ -382,7 +382,8 @@ function scheduledFollowup(params: JsonObject): JsonObject {
       || object(decision.user).action_required === true
       || hint.action !== "run_now" || context.valid !== true || context.scheduler_owner !== "outer_controller"
       || object(cadence.eligibility).eligible_now === false) return {};
-  // Reconcile the visible conversation tail under one fresh Quota decision.
+  // The original receipt proves selection. Today's portfolio can have just
+  // one remaining choice, so its binding policy cannot establish prior holds.
   if (Array.isArray(params.selections)) {
     const held = new Set<string>();
     for (const candidate of params.selections) {
@@ -417,7 +418,6 @@ function scheduledReceipt(params: JsonObject, decision: JsonObject, fresh: JsonO
     return {recheck_after_seconds: 60 * Math.min(60, 2 ** Math.min(n - 1, 6))};
   }
   if (decision.effective_action !== EffectiveAction.NORMAL_RUN || params.obligation != null
-      || object(object(decision.action_portfolio).selection_policy).requires_explicit_turn_binding !== true
       || !origin.todo_id || object(result.agent_selection).todo_id !== origin.todo_id) return {};
   // A request for input on one selected task stays visible and cannot be
   // retried here. Only fresh, independently eligible siblings may proceed.

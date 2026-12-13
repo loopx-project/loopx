@@ -957,17 +957,19 @@ def advance_idle_session(service: ManagedSessionTurn, actor: dict[str, Any]) -> 
     observed = activity if isinstance(activity, str) else None
     choices: dict[str, str] | None = None
     bound: str | None = None
+    # A previous choice stays stopped for this revision even when the
+    # remaining portfolio no longer requires an explicit selection.
+    held = held_choice_ids(
+        service.store, session_row, actor, guard,
+        {str(row["todo_id"]): advancement_turn_id(row) for row in rows},
+    )
+    if held:
+        retained_wait(False)
+        rows = [row for row in rows if row["todo_id"] not in held]
     if len(rows) > 1 and action_portfolio_requires_explicit_selection(guard):
         # Existing retained attempts stay retained. With a single remaining
         # candidate preserve the original bound continuation and retry identity.
         rows = [row for row in rows if operation_for(row, allow_retry=False) is not None]
-        held = held_choice_ids(
-            service.store, session_row, actor, guard,
-            {str(row["todo_id"]): advancement_turn_id(row) for row in rows},
-        )
-        if held:
-            retained_wait(False)
-            rows = [row for row in rows if row["todo_id"] not in held]
         while len(rows) > 1:
             revisions = {str(row["todo_id"]): advancement_turn_id(row) for row in rows}
             base = choice_operation(revisions)

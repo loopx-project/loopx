@@ -17,7 +17,7 @@ from test_original_task_entry import (
 @pytest.mark.parametrize("storage_provider", ["file", "sqlite"])
 @pytest.mark.parametrize("mode", [
     "single", "alternate", "ambiguous", "stale", "retained", "independent", "new-wait", "manual", "resume-choice", "resume-one",
-    "choose-after-wait", "choose-after-limit", "choose-after-gate", "all-waits",
+    "choose-after-wait", "choose-after-limit", "choose-after-gate", "all-waits", "single-after-wait", "single-after-gate",
 ])
 def test_real_idle_advance_chains_validated_progress_across_file_and_sqlite(
     environment, cart_host, storage_provider, monkeypatch, mode
@@ -161,10 +161,12 @@ def test_real_idle_advance_chains_validated_progress_across_file_and_sqlite(
         with adapter.session._launch_guard():
             dispatches.append((adapter.upstream_thread_id, policy["type"]))
         if policy["type"] == "workspaceWrite":
-            if mode == "choose-after-gate" and sum(scope == "workspaceWrite" for _, scope in dispatches) == 2:
+            if mode == "single-after-gate" or (
+                mode == "choose-after-gate" and sum(scope == "workspaceWrite" for _, scope in dispatches) == 2
+            ):
                 return {"message": json.dumps({"result_kind": "user_action_required", "classification": "missing_input",
                     "summary": "Coupon terms unavailable.", "next_action": "Supply the coupon terms."})}
-            if mode == "all-waits" or resume and sum(scope == "workspaceWrite" for _, scope in dispatches) == 1:
+            if mode in ("all-waits", "single-after-wait") or resume and sum(scope == "workspaceWrite" for _, scope in dispatches) == 1:
                 return {"message": json.dumps({"result_kind": "wait", "classification": "observation",
                     "summary": "Waiting for a verified subtotal.", "next_action": "Check the subtotal."})}
             return {"message": progress}
@@ -210,6 +212,33 @@ def test_real_idle_advance_chains_validated_progress_across_file_and_sqlite(
     expected_bound = todo_id if single else None
     assert first["loopx_request"]["todo_id"] == expected_bound
     first_done = controller.wait_for_turn(session_id=sid, turn_id=first["turn_id"], timeout_sec=20)
+    if mode in ("single-after-wait", "single-after-gate"):
+        from loopx.capabilities.native_chat.steward_commands import native_agent_todos, native_command
+        from loopx.capabilities.native_chat.steward_monitor_turns import advancement_turn_id
+        from loopx.todos import complete_goal_todo
+
+        # Another client completes the sibling. Changing the portfolio must
+        # not turn an unchanged stopped choice into a fresh single-task start.
+        sibling, selected = ids["todo_ids"]
+        stop = first_done["response"]["native_loopx"]
+        assert stop["receipt"]["lineage"]["todo_id"] == selected
+        expected = "wait" if mode == "single-after-wait" else "user_action_required"
+        assert (stop["status"], stop["result_kind"], stop["quota_slot_spend_count"]) == ("stopped", expected, 0)
+        source = first["loopx_request"]
+        target = ["--goal-id", "cart-repair", "--todo-id", sibling]
+        native_command(controller, ["todo", "claim", *target, "--agent-id", "codex", "--claimed-by", "codex"])
+        lease = native_command(controller, ["task-lease", "inspect", *target])["lease"]
+        complete_goal_todo(
+            task_lease_idempotency_key=lease["idempotency_key"], task_lease_expected_version=lease["version"],
+            successor_todo_ids=[selected], registry_path=controller.registry_path, runtime_root_arg=str(runtime),
+            goal_id="cart-repair", todo_id=sibling, agent_id="codex", evidence="The subtotal passed separately.",
+        )
+        row = next(t for t in native_agent_todos(controller, source["actor"]) if t["todo_id"] == selected)
+        assert advancement_turn_id(row) == source["advancement_choices"][selected]
+        controller._steward_monitor_next_check.clear()
+        assert not pump_managed_session_monitors(controller)
+        assert [scope for _, scope in dispatches] == ["readOnly", "workspaceWrite"]
+        return
     if mode == "all-waits":
         assert first_done["response"]["native_loopx"]["result_kind"] == "wait"
         for remaining in (2, 1):
