@@ -2,7 +2,11 @@ import {compactPythonWhitespace} from "../coordination/python_whitespace.ts";
 import type {JsonObject, JsonValue} from "../effect_program.ts";
 import {EffectRuntimeRequestError} from "../effect_runtime_errors.ts";
 import {requireJsonObject} from "../runtime_decode.ts";
-import {EXECUTION_LANE_LIVE} from "./management_projection_policy.ts";
+import {
+  EXECUTION_LANE_LIVE,
+  EXECUTION_LANE_UNKNOWN_STATES,
+  LEASE_STATUS_UNAVAILABLE,
+} from "./management_projection_policy.ts";
 
 export const PEER_SUPERVISOR_SCHEMA_VERSION = "peer_supervisor_v0";
 export const SUPERVISOR_CONTRACT_SCHEMA_VERSION = "peer_supervisor_contract_v0";
@@ -414,6 +418,7 @@ export function buildSupervisorObservationPacket(
   let activeExecutionPeerCount = 0;
   let managedSessionActiveCount = 0;
   let unloadedPeerCount = 0;
+  let unknownLivenessPeerCount = 0;
   const supervisedAgents = contract.supervised_agents as string[];
   for (let index = 0; index < supervisedAgents.length; index += 1) {
     const agentId = supervisedAgents[index];
@@ -452,6 +457,17 @@ export function buildSupervisorObservationPacket(
     }
     if (executionSummary.managed_session_active === true) {
       managedSessionActiveCount += 1;
+    }
+    const rawExec = isPlainObject(member.execution) ? member.execution : {};
+    const rawLease = isPlainObject(rawExec.lease) ? rawExec.lease : null;
+    const rawLeaseStatus = rawLease !== null ? pythonStrOrEmpty(rawLease.status).trim().toLowerCase() : "";
+    const leaseUnknown = rawLease !== null && (
+      rawLeaseStatus === LEASE_STATUS_UNAVAILABLE
+      || (rawLeaseStatus === "active" && rawLease.expired === true)
+    );
+    const laneUnknown = EXECUTION_LANE_UNKNOWN_STATES.has(pythonStrOrEmpty(executionSummary.lane));
+    if (!offPageUnloaded && (!memberPresent || laneUnknown || leaseUnknown)) {
+      unknownLivenessPeerCount += 1;
     }
     const staleHint = member.stale_claim_hint ?? null;
     const isDistressed = !offPageUnloaded
@@ -508,7 +524,10 @@ export function buildSupervisorObservationPacket(
     distressed_peer_count: distressedPeerCount,
     active_execution_peer_count: activeExecutionPeerCount,
     managed_session_active_count: managedSessionActiveCount,
-    safe_for_host_restart: activeExecutionPeerCount === 0,
+    unknown_liveness_peer_count: unknownLivenessPeerCount,
+    safe_for_host_restart: activeExecutionPeerCount === 0
+      && unknownLivenessPeerCount === 0
+      && unloadedPeerCount === 0,
     unloaded_peer_count: unloadedPeerCount,
     ...(unloadedPeerCount > 0 && lastLoadedAgentId !== null ? {next_cursor: lastLoadedAgentId} : {}),
     counts_by_state: orderedStateCounts,

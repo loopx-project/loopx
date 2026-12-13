@@ -237,12 +237,37 @@ def test_supervisor_observe_50_peers_hydrates_paginated_sqlite_projection_and_re
         during_lock = _run_json(observe_argv)
         fleet_during = during_lock["peer_fleet_summary"]
         assert fleet_during["active_execution_peer_count"] == 1, fleet_during
+        assert fleet_during["unknown_liveness_peer_count"] == 0, fleet_during
         assert fleet_during["safe_for_host_restart"] is False, fleet_during
         locked_rows = [row for row in during_lock["peers"] if row["agent_id"] == "agent-49"]
         assert len(locked_rows) == 1
         assert locked_rows[0]["execution"]["lane"] == "live"
         assert locked_rows[0]["execution"]["active"] is True
 
+        # Corrupt holder metadata while the same exclusive lock remains held:
+        # active count stays factual (0), unknown liveness rises to 1, and restart stays forbidden.
+        original_holder_bytes = lock_path.read_bytes()
+        try:
+            lock_path.write_text("{", encoding="utf-8")
+            corrupted = _run_json(observe_argv)
+            fleet_corrupted = corrupted["peer_fleet_summary"]
+            assert fleet_corrupted["active_execution_peer_count"] == 0, fleet_corrupted
+            assert fleet_corrupted["unknown_liveness_peer_count"] == 1, fleet_corrupted
+            assert fleet_corrupted["safe_for_host_restart"] is False, fleet_corrupted
+            corrupted_rows = [row for row in corrupted["peers"] if row["agent_id"] == "agent-49"]
+            assert len(corrupted_rows) == 1
+            assert corrupted_rows[0]["execution"]["lane"] == "unreadable"
+        finally:
+            lock_path.write_bytes(original_holder_bytes)
+
+        # Restoring holder metadata while still locked returns to active=1, safe_for_host_restart=False.
+        repaired = _run_json(observe_argv)
+        fleet_repaired = repaired["peer_fleet_summary"]
+        assert fleet_repaired["active_execution_peer_count"] == 1, fleet_repaired
+        assert fleet_repaired["unknown_liveness_peer_count"] == 0, fleet_repaired
+        assert fleet_repaired["safe_for_host_restart"] is False, fleet_repaired
+
     after_lock = _run_json(observe_argv)
     assert after_lock["peer_fleet_summary"]["active_execution_peer_count"] == 0
+    assert after_lock["peer_fleet_summary"]["unknown_liveness_peer_count"] == 0
     assert after_lock["peer_fleet_summary"]["safe_for_host_restart"] is True

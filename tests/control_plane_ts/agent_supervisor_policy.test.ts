@@ -331,6 +331,10 @@ test("buildSupervisorObservationPacket and prompt markdown enforce O(1) bounds a
   assert.equal((missingAll.warnings as unknown[]).length, MAX_SUPERVISOR_OBSERVATION_WARNINGS);
   assert.equal(missingAll.decision_input_complete, false);
   assert.ok(((missingAll.payload_compaction as Record<string, unknown>).omitted_warning_count as number) > 50);
+  const missingFleet = missingAll.peer_fleet_summary as Record<string, unknown>;
+  assert.equal(missingFleet.active_execution_peer_count, 0);
+  assert.equal(missingFleet.unknown_liveness_peer_count, 50);
+  assert.equal(missingFleet.safe_for_host_restart, false);
 });
 
 test("buildSupervisorObservationPacket preserves observed peers and separates off-page rows from truly missing peers on paginated projections", () => {
@@ -435,4 +439,30 @@ test("buildSupervisorObservationPacket counts live lane and delegation_worker_ac
     managed_session_active: false,
     delegation_worker_active: true,
   });
+
+  // Unknown liveness (unreadable / foreign_host lane) keeps active_execution_peer_count factual (0)
+  // while failing closed on safe_for_host_restart.
+  const unknownPkt = buildSupervisorObservationPacket(
+    "goal-liveness-unknown",
+    {agent_id: "supervisor-0", supervised_agents: ["peer-unreadable", "peer-idle"]},
+    {
+      ok: true,
+      attention_queue: {items: [{goal_id: "goal-liveness-unknown", status: "active", waiting_on: "none"}]},
+      agent_management_projection: {
+        generated_at: "2026-12-13T00:00:00Z",
+        agents: [
+          {agent_id: "peer-unreadable", state: "unknown", execution: {lane: "unreadable"}},
+          {agent_id: "peer-idle", state: "registered", execution: {lane: "absent"}},
+        ],
+      },
+    },
+    {
+      "peer-unreadable": {ok: true, ledger_count: 0, matched_count: 0, truncated: false, ledger: []},
+      "peer-idle": {ok: true, ledger_count: 0, matched_count: 0, truncated: false, ledger: []},
+    },
+  );
+  const unknownFleet = unknownPkt.peer_fleet_summary as Record<string, unknown>;
+  assert.equal(unknownFleet.active_execution_peer_count, 0);
+  assert.equal(unknownFleet.unknown_liveness_peer_count, 1);
+  assert.equal(unknownFleet.safe_for_host_restart, false);
 });
