@@ -34,6 +34,7 @@ export type SpendReason =
   | "spend_price_unknown"
   | "spend_launch_bound_unit_mismatch"
   | "spend_launch_bound_unavailable"
+  | "spend_launch_bound_replay_mismatch"
   | "unconfigured";
 
 type Rule = {
@@ -69,6 +70,9 @@ type Reservation = {
   /** The typed decision that admitted this request. A replay of the same
    * request returns it unchanged instead of reconstructing a weaker answer. */
   decision: SpendDecision | null;
+  /** The executable binding the first admission reserved this request
+   * against. A replay must repeat it, not restate a larger launch budget. */
+  launch_binding: SpendLaunchBound | null;
 };
 type Store = {
   schema_version: typeof SPEND_CEILING_SCHEMA;
@@ -142,6 +146,7 @@ const SPEND_REASONS = [
   "spend_price_unknown",
   "spend_launch_bound_unit_mismatch",
   "spend_launch_bound_unavailable",
+  "spend_launch_bound_replay_mismatch",
   "unconfigured",
 ] as const;
 
@@ -393,6 +398,10 @@ function decode(value: unknown, goal: string): Store {
         ? true : requireBoolean(r.usage_visible, "usage_visible"),
       // Older reservations predate the record; they keep the legacy replay.
       decision: r.decision == null ? null : storedDecision(r.decision, goal, agentId),
+      // A record written before this field still checks unit and amount
+      // below; a current record also proves the readback it was admitted with.
+      launch_binding: r.launch_binding == null
+        ? null : launchBound(r.launch_binding),
     };
   });
   return {schema_version: SPEND_CEILING_SCHEMA, goal_id: goal, revision, rules, reservations,
@@ -561,6 +570,7 @@ const REASON_PRECEDENCE: SpendReason[] = [
   "spend_price_unknown",
   "spend_launch_bound_unit_mismatch",
   "spend_launch_bound_unavailable",
+  "spend_launch_bound_replay_mismatch",
   "spend_ceiling_exceeded",
 ];
 
@@ -710,6 +720,31 @@ function replayDecision(r: Reservation): SpendDecision {
   };
 }
 
+/** Tell whether a replay would launch under a different binding than the one
+ * the first admission reserved. A soft pair keeps the legacy replay; a hard
+ * launch must repeat the same unit, amount and the readback it was admitted
+ * with. */
+function replayLaunchMismatch(replay: Reservation,
+  requested: SpendLaunchBound | null): boolean {
+  const requestedBounded = requested !== null && !requested.advisory;
+  if (!replay.bounded && !requestedBounded) return false;
+  if (replay.bounded !== requestedBounded) return true;
+  if (!replay.bounded) return true;
+  if (!requested) return true;
+  if (requested.unit !== replay.unit || requested.amount !== replay.amount) return true;
+  const stored = replay.launch_binding;
+  // A reservation written before the field still checks the amount above.
+  if (stored && (requested.unit !== stored.unit || requested.amount !== stored.amount
+    || requested.readback_id !== stored.readback_id)) return true;
+  return false;
+}
+
+/** A replay that restates a larger budget is denied, keeping the first hold. */
+function replayMismatchDecision(replay: Reservation): SpendDecision {
+  return {...replayDecision(replay), decision: "deny",
+    reason_code: "spend_launch_bound_replay_mismatch", warning: null};
+}
+
 const ruleView = (rule: Rule): JsonObject => ({
   unit: rule.unit, mode: rule.mode, window: rule.window, amount: rule.amount,
   unknown_spend: rule.unknown_spend, revision: rule.revision,
@@ -760,6 +795,13 @@ export async function manageSpendCeiling(p: JsonObject): Promise<JsonObject> {
         if (replay.goal_id !== goal || replay.agent_id !== s.agent_id) {
           conflict("request_id already belongs to a different scope");
         }
+        // The first admission's binding is the one the hold was graded
+        // against; a replay repeating the request_id with another budget
+        // must not hand the Host a larger launch than the reservation covers.
+        if (replayLaunchMismatch(replay, launchBound(p.launch_bound))) {
+          return {...projection(store, s), decision: replayMismatchDecision(replay),
+            replay: true};
+        }
         return {...projection(store, s), decision: replayDecision(replay), replay: true};
       }
     }
@@ -800,6 +842,7 @@ export async function manageSpendCeiling(p: JsonObject): Promise<JsonObject> {
         created_at: new Date().toISOString(), terminal_evidence: null, actual: null,
         run_id: null, usage_visible: false,
         decision,
+        launch_binding: bounded && bound ? {...bound, advisory: false} : null,
       };
       store.reservations = [...store.reservations, reservation];
       await atomicWriteJson(path, store);

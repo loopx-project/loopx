@@ -128,21 +128,22 @@ test("soft mode reports an advisory estimate without reserving a bound", () => w
   });
   assert.equal((admitted.decision as Record<string, unknown>).decision, "admit");
   assert.equal((admitted.decision as Record<string, unknown>).launch_bound, 200);
-  assert.equal(admitted.reservation?.bounded, false);
-  assert.equal(admitted.reservation?.amount, 0);
+  const reservation = admitted.reservation as Record<string, unknown> | undefined;
+  assert.equal(reservation?.bounded, false);
+  assert.equal(reservation?.amount, 0);
 }));
 
 test("hard mode denies when observed plus bound exceeds the ceiling", () => {
   const over = evaluateSpendDecision({
     goalId: goal, agentId: null, rules: [rule()],
     observations: {"": { unit: "tokens", observed: 400, coverage: "complete" }},
-    launchBound: { unit: "tokens", amount: 700, source: "host", readback_id: "r1" },
+    launchBound: { unit: "tokens", amount: 700, source: "host", readback_id: "r1", advisory: false },
   });
   assert.equal(over.reason_code, "spend_ceiling_exceeded");
   const fit = evaluateSpendDecision({
     goalId: goal, agentId: null, rules: [rule()],
     observations: {"": { unit: "tokens", observed: 400, coverage: "complete" }},
-    launchBound: { unit: "tokens", amount: 600, source: "host", readback_id: "r2" },
+    launchBound: { unit: "tokens", amount: 600, source: "host", readback_id: "r2", advisory: false },
   });
   assert.equal(fit.decision, "admit");
   assert.equal(fit.headroom_before, 600);
@@ -157,7 +158,7 @@ test("a bound in another unit is a typed mismatch, not a rejection", () => {
         ? rule({ unit: "usd", amount: 5 })
         : rule()],
       observations: {"": { unit: ruleUnit, observed: 0, coverage: "complete" }},
-      launchBound: { unit: boundUnit, amount: 1, source: "host", readback_id: "r1" },
+      launchBound: { unit: boundUnit, amount: 1, source: "host", readback_id: "r1", advisory: false },
     });
     assert.equal(decision.decision, "deny", `${ruleUnit} rule with ${boundUnit} bound`);
     assert.equal(decision.reason_code, "spend_launch_bound_unit_mismatch");
@@ -169,7 +170,7 @@ test("a soft rule also rejects a bound in another unit", () => {
     goalId: goal, agentId: null,
     rules: [rule({ unit: "usd", amount: 5, mode: "soft" })],
     observations: {"": { unit: "usd", observed: 1, coverage: "complete" }},
-    launchBound: { unit: "tokens", amount: 100, source: "host", readback_id: "r1" },
+    launchBound: { unit: "tokens", amount: 100, source: "host", readback_id: "r1", advisory: false },
   });
   assert.equal(decision.decision, "deny");
   assert.equal(decision.reason_code, "spend_launch_bound_unit_mismatch");
@@ -210,7 +211,7 @@ test("unreadable measurement fails closed unless explicitly admitted with warnin
   const denied = evaluateSpendDecision({
     goalId: goal, agentId: null, rules: [rule()],
     observations: {"": { unit: "tokens", observed: 0, coverage: "unreadable" }},
-    launchBound: { unit: "tokens", amount: 100, source: "host", readback_id: "r1" },
+    launchBound: { unit: "tokens", amount: 100, source: "host", readback_id: "r1", advisory: false },
   });
   assert.equal(denied.reason_code, "spend_measurement_unreadable");
   const warned = evaluateSpendDecision({
@@ -225,7 +226,7 @@ test("usd ceiling with partial price coverage denies", () => {
   const decision = evaluateSpendDecision({
     goalId: goal, agentId: null, rules: [rule({ unit: "usd", amount: 5 })],
     observations: {"": { unit: "usd", observed: 1, coverage: "partial" }},
-    launchBound: { unit: "usd", amount: 1, source: "host", readback_id: "r1" },
+    launchBound: { unit: "usd", amount: 1, source: "host", readback_id: "r1", advisory: false },
   });
   assert.equal(decision.reason_code, "spend_price_unknown");
 });
@@ -283,7 +284,7 @@ test("hard mode never warns past unreadable or partial measurement", () => {
   const partial = evaluateSpendDecision({
     goalId: goal, agentId: null, rules: [rule()],
     observations: {"": { unit: "tokens", observed: 20, coverage: "partial" }},
-    launchBound: { unit: "tokens", amount: 60, source: "host", readback_id: "r1" },
+    launchBound: { unit: "tokens", amount: 60, source: "host", readback_id: "r1", advisory: false },
   });
   assert.equal(partial.decision, "deny");
   assert.equal(partial.reason_code, "spend_measurement_incomplete");
@@ -311,7 +312,7 @@ test("an agent rule cannot relax the Goal rule", () => {
     goalId: goal, agentId: "agent-a", rules: [goalRule, agentRule],
     observations: {"": { unit: "tokens", observed: 90, coverage: "complete" },
       "agent-a": { unit: "tokens", observed: 90, coverage: "complete" }},
-    launchBound: { unit: "tokens", amount: 20, source: "host", readback_id: "r1" },
+    launchBound: { unit: "tokens", amount: 20, source: "host", readback_id: "r1", advisory: false },
   });
   assert.equal(decision.decision, "deny");
   assert.equal(decision.reason_code, "spend_ceiling_exceeded");
@@ -362,6 +363,48 @@ test("admit writes a reservation, replays it, and settle detects a breach", () =
     run_id: "run-1", actual_amount: 75, terminal_evidence: "run usage row appended",
   });
   assert.equal(replayed.replayed, true);
+}));
+
+test("a replay cannot restate a larger launch budget", () => withRoot(async root => {
+  await manageSpendCeiling({
+    runtime_root: root, goal_id: goal, operation: "configure", execute: true,
+    unit: "tokens", mode: "hard", window: "24h", amount: 1000,
+    owner_reference: "owner", expected_revision: 0,
+  });
+  const admitted = await manageSpendCeiling({
+    runtime_root: root, goal_id: goal, operation: "admit", request_id: "req-retry",
+    observations: {"": { unit: "tokens", observed: 0, coverage: "complete" }},
+    launch_bound: {
+      unit: "tokens", amount: 100, source: "host", readback_id: "host-spend-bound:turn",
+      advisory: false,
+    },
+  });
+  assert.equal((admitted.decision as Record<string, unknown>).decision, "admit");
+  assert.equal((admitted.reservation as Record<string, unknown>).amount, 100);
+  const bigger = await manageSpendCeiling({
+    runtime_root: root, goal_id: goal, operation: "admit", request_id: "req-retry",
+    observations: {"": { unit: "tokens", observed: 0, coverage: "complete" }},
+    launch_bound: {
+      unit: "tokens", amount: 200, source: "host", readback_id: "host-spend-bound:turn",
+      advisory: false,
+    },
+  });
+  assert.equal(bigger.replay, true);
+  assert.equal((bigger.decision as Record<string, unknown>).decision, "deny");
+  assert.equal((bigger.decision as Record<string, unknown>).reason_code,
+    "spend_launch_bound_replay_mismatch");
+  const read = await manageSpendCeiling({ runtime_root: root, goal_id: goal, operation: "read" });
+  assert.equal((read.outstanding_reserved as unknown[]).length, 1);
+  const same = await manageSpendCeiling({
+    runtime_root: root, goal_id: goal, operation: "admit", request_id: "req-retry",
+    observations: {"": { unit: "tokens", observed: 0, coverage: "complete" }},
+    launch_bound: {
+      unit: "tokens", amount: 100, source: "host", readback_id: "host-spend-bound:turn",
+      advisory: false,
+    },
+  });
+  assert.equal(same.replay, true);
+  assert.equal((same.decision as Record<string, unknown>).decision, "admit");
 }));
 
 test("a settled reservation keeps headroom until its run usage is visible", () => withRoot(async root => {
@@ -777,7 +820,7 @@ test("each rule reads its own scope and window observation", () => {
       "": { unit: "tokens", observed: 85, coverage: "complete" },
       "agent-a": { unit: "tokens", observed: 5, coverage: "complete" },
     },
-    launchBound: { unit: "tokens", amount: 10, source: "host", readback_id: "r1" },
+    launchBound: { unit: "tokens", amount: 10, source: "host", readback_id: "r1", advisory: false },
   });
   assert.equal(admitted.decision, "admit");
   assert.equal(admitted.window, "7d");
@@ -788,7 +831,7 @@ test("each rule reads its own scope and window observation", () => {
       "": { unit: "tokens", observed: 85, coverage: "complete" },
       "agent-a": { unit: "tokens", observed: 5, coverage: "complete" },
     },
-    launchBound: { unit: "tokens", amount: 20, source: "host", readback_id: "r2" },
+    launchBound: { unit: "tokens", amount: 20, source: "host", readback_id: "r2", advisory: false },
   });
   assert.equal(denied.decision, "deny");
   assert.equal(denied.reason_code, "spend_ceiling_exceeded");
@@ -800,7 +843,7 @@ test("a missing scope observation is unknown, never another scope's spend", () =
     goalId: goal, agentId: "agent-a",
     rules: [rule({ amount: 100 }), rule({ agent_id: "agent-a", amount: 90, revision: 2 })],
     observations: { "agent-a": { unit: "tokens", observed: 5, coverage: "complete" } },
-    launchBound: { unit: "tokens", amount: 10, source: "host", readback_id: "r1" },
+    launchBound: { unit: "tokens", amount: 10, source: "host", readback_id: "r1", advisory: false },
   });
   assert.equal(decision.decision, "deny");
   assert.equal(decision.reason_code, "spend_measurement_unreadable");
@@ -905,7 +948,7 @@ test("stacked rules in different units cannot hold one bound", () => {
       "": { unit: "tokens", observed: 10, coverage: "complete" },
       "agent-a": { unit: "usd", observed: 1, coverage: "complete" },
     },
-    launchBound: { unit: "tokens", amount: 10, source: "host", readback_id: "r1" },
+    launchBound: { unit: "tokens", amount: 10, source: "host", readback_id: "r1", advisory: false },
   });
   assert.equal(decision.decision, "deny");
   assert.equal(decision.reason_code, "spend_launch_bound_unit_mismatch");

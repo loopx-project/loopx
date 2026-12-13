@@ -14,12 +14,17 @@ import json
 import os
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
 from loopx.cli import main as cli_main
 from loopx.control_plane.effect_runtime import effect_runtime_result
 from loopx.cli_commands.host_bound_capability import argv_digest
+from loopx.cli_commands.spend_ceiling_turn import (
+    admit_turn_spend,
+    host_launch_bound_from_args,
+)
 from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime
 from tests.test_loopx_turn_driver import _write_live_fixture
 
@@ -358,6 +363,59 @@ def test_hard_ceiling_admits_the_launcher_bound_and_requires_readback(
     assert reservations[0]["state"] == "reserved"
     assert reservations[0]["bounded"] is True
     assert reservations[0]["amount"] == 100
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_hard_ceiling_replay_refuses_a_larger_budget(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str,
+) -> None:
+    if provider == "sqlite":
+        isolate_sqlite_runtime(tmp_path, monkeypatch)
+    project, runtime, registry = _write_live_fixture(tmp_path, provider=provider)
+    _configure_rule(runtime, mode="hard")
+    capture = project / "host-request.json"
+    host_argv = _install_launcher(project, echo_readback=True, require_bound=False)
+    # The first attempt persisted a 100-token bound and then the process died
+    # before the Host started, so the hold is reserved and no result exists.
+    first_bound = host_launch_bound_from_args(
+        SimpleNamespace(host="generic-cli", host_hard_token_budget=100), TURN_ID,
+        host_argv=host_argv, project_root=project,
+    )
+    first = admit_turn_spend(
+        runtime_root=runtime, goal_id=GOAL_ID, agent_id=AGENT_ID,
+        turn_instance_id=TURN_ID, launch_bound=first_bound,
+    )
+    assert first["admitted"] is True, first
+    assert _reservations(runtime)[0]["amount"] == 100
+
+    code, payload = _run_once(
+        registry=registry, runtime=runtime, project=project,
+        capture=capture, host_argv=host_argv,
+        extra=["--host-hard-token-budget", "200"],
+    )
+
+    assert code == 1, payload
+    assert payload["status"] == "spend_ceiling_denied"
+    assert payload["spend_ceiling"]["reason_code"] == "spend_launch_bound_replay_mismatch"
+    assert not capture.exists()
+    assert not (project / "fixture-artifact.txt").exists()
+    reservations = _reservations(runtime)
+    assert len(reservations) == 1
+    assert reservations[0]["state"] == "reserved"
+    assert reservations[0]["amount"] == 100
+
+    code, payload = _run_once(
+        registry=registry, runtime=runtime, project=project,
+        capture=capture, host_argv=host_argv,
+        extra=["--host-hard-token-budget", "100"],
+    )
+
+    assert code == 0, payload
+    assert payload["status"] == "committed"
+    request = json.loads(capture.read_text(encoding="utf-8"))
+    assert request["spend_launch_bound"]["amount"] == 100
+    reservations = _reservations(runtime)
+    assert len(reservations) == 1
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
