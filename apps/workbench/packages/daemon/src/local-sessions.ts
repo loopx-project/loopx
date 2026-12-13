@@ -61,18 +61,12 @@ export interface LocalSessionsDeps {
   now?: () => number;
 }
 
-const INTERNAL_HELPER_PROMPT_PATTERNS = [
-  /^generate a short git branch name that summarizes the coding task described below\b/i,
-];
-
 /**
- * Filter one-shot non-conversation sessions created by background probes or host helpers
- * (such as `claude -p /usage` quota probes and automated git branch-naming helper calls).
+ * Claude Code leaves a one-line session behind for every `claude -p /usage` the hub runs to read
+ * plan quota (until the probe asked it not to). Nobody wants to continue one, so they are not listed.
  */
 export function isProbeSession(title: string): boolean {
-  const trimmed = title.trim();
-  if (trimmed === '/usage') return true;
-  return INTERNAL_HELPER_PROMPT_PATTERNS.some((pattern) => pattern.test(trimmed));
+  return title.trim() === '/usage';
 }
 
 /**
