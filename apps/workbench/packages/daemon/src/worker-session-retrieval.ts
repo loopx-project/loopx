@@ -2026,8 +2026,6 @@ export class WorkbenchSessionRetrievalProvider implements SessionRetrievalProvid
     const merged = new Map<string, ExtractedTurnRecord>();
 
     if (localTargets.length > 0) {
-      const threadIds = localTargets.map((t) => t.threadId!);
-      const threadPlaceholders = threadIds.map(() => '?').join(', ');
       const bound = this.buildTargetBoundClause(localTargets, 't.');
 
       const facetClauses: string[] = [];
@@ -2058,54 +2056,31 @@ export class WorkbenchSessionRetrievalProvider implements SessionRetrievalProvid
       }
       const facetWhere = facetClauses.length ? ` AND ${facetClauses.join(' AND ')}` : '';
 
-      if (queryGrams.size > 0) {
-        // Intersect gram postings and rank strictly by t.turn_index DESC in SQLite
-        // (never slicing turn_id strings lexicographically, since production turnIds are random UUIDs).
-        const gramList = [...queryGrams].slice(0, 64);
-        const gramPlaceholders = gramList.map(() => '?').join(', ');
-        const rows = this.store.db
-          .prepare(
-            `SELECT t.thread_id, t.turn_id, t.turn_index, t.ts, t.max_seq, t.turn_input, t.assistant_conclusion,
-                    t.tool_intent, t.error_signature, t.touched_files, t.tool_names, t.max_exit_code, t.observations, t.has_error,
-                    t.last_event_ref, t.redaction_categories
-             FROM (
-               SELECT thread_id, turn_id
-               FROM worker_session_retrieval_grams
-               WHERE gram IN (${gramPlaceholders})
-                 AND thread_id IN (${threadPlaceholders})
-               GROUP BY thread_id, turn_id
-               HAVING COUNT(*) = ?
-             ) g
-             JOIN worker_session_retrieval_turns t
-               ON t.thread_id = g.thread_id AND t.turn_id = g.turn_id
-             WHERE ${bound.clause}${facetWhere}
-             ORDER BY t.turn_index DESC
-             LIMIT ?`,
-          )
-          .all(...gramList, ...threadIds, gramList.length, ...bound.params, ...facetParams, candidateCap + 1) as unknown as StoredTurnRow[];
-        if (rows.length > candidateCap) candidateCapHit = true;
-        for (const r of rows.slice(0, candidateCap)) {
-          const rec = rowToExtractedRecord(r);
-          merged.set(`${rec.threadId}:${rec.turnId}`, rec);
-        }
-      } else {
-        // Facet-only or short-term query without 3-char ASCII grams: push SQL facets + bounded LIMIT directly.
-        const rows = this.store.db
-          .prepare(
-            `SELECT t.thread_id, t.turn_id, t.turn_index, t.ts, t.max_seq, t.turn_input, t.assistant_conclusion,
-                    t.tool_intent, t.error_signature, t.touched_files, t.tool_names, t.max_exit_code, t.observations, t.has_error,
-                    t.last_event_ref, t.redaction_categories
-             FROM worker_session_retrieval_turns t
-             WHERE ${bound.clause}${facetWhere}
-             ORDER BY t.turn_index DESC
-             LIMIT ?`,
-          )
-          .all(...bound.params, ...facetParams, candidateCap + 1) as unknown as StoredTurnRow[];
-        if (rows.length > candidateCap) candidateCapHit = true;
-        for (const r of rows.slice(0, candidateCap)) {
-          const rec = rowToExtractedRecord(r);
-          merged.set(`${rec.threadId}:${rec.turnId}`, rec);
-        }
+      // Only candidate selection differs. Scope, ordering and limits must be
+      // identical for indexed, short-term, pinned and facet-only searches.
+      const gramParams: Array<string | number> = [];
+      let gramJoin = '';
+      if (queryGrams.size) {
+        const grams = [...queryGrams].slice(0, 64);
+        const ids = localTargets.map(t => t.threadId!);
+        gramJoin = `JOIN (
+          SELECT thread_id, turn_id FROM worker_session_retrieval_grams
+          WHERE gram IN (${grams.map(() => '?').join(', ')})
+            AND thread_id IN (${ids.map(() => '?').join(', ')})
+          GROUP BY thread_id, turn_id HAVING COUNT(*) = ?
+        ) g ON t.thread_id = g.thread_id AND t.turn_id = g.turn_id`;
+        gramParams.push(...grams, ...ids, grams.length);
+      }
+      const rows = this.store.db.prepare(`
+        SELECT t.* FROM worker_session_retrieval_turns t
+        ${gramJoin}
+        WHERE ${bound.clause}${facetWhere}
+        ORDER BY t.turn_index DESC LIMIT ?`
+      ).all(...gramParams, ...bound.params, ...facetParams, candidateCap + 1) as unknown as StoredTurnRow[];
+      candidateCapHit = rows.length > candidateCap;
+      for (const row of rows.slice(0, candidateCap)) {
+        const rec = rowToExtractedRecord(row);
+        merged.set(`${rec.threadId}:${rec.turnId}`, rec);
       }
     }
 

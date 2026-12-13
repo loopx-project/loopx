@@ -93,13 +93,15 @@ try {
     await toolsMain(args);
     process.exit(process.exitCode ?? 0);
   }
-  if (args[0] === 'main-dispatch' || args[0] === 'main-tasks' || args[0] === 'main-surface') {
+  function rpc(method, params) {
     const socket = process.env.LOOPX_WORKBENCH_MAIN_SOCKET;
     const token = process.env.LOOPX_WORKBENCH_MAIN_TOKEN;
+    const retrieval = method === 'steward_session_retrieve';
     if (!socket || !token) {
+      if (retrieval && params.scope === 'peers') throw new Error('Peer retrieval requires a LoopX Goal conversation.');
       throw new Error(`Run "loopx-context ${args[0]}" inside a LoopX Goal main conversation (LOOPX_WORKBENCH_MAIN_SOCKET and LOOPX_WORKBENCH_MAIN_TOKEN are provided automatically; no chat collaboration toggle is required).`);
     }
-    const rpc = (method, params) => new Promise((resolvePromise, rejectPromise) => {
+    return new Promise((resolvePromise, rejectPromise) => {
       const payload = JSON.stringify({ method, params });
       const req = request({
         socketPath: socket,
@@ -115,17 +117,24 @@ try {
         res.setEncoding('utf8');
         res.on('data', (chunk) => { text += chunk; });
         res.on('end', () => {
-          console.log(text);
           if ((res.statusCode ?? 500) >= 400) process.exitCode = 1;
-          resolvePromise();
+          else if (retrieval) {
+            try {
+              const response = JSON.parse(text);
+              text = JSON.stringify(response?.ok === true && response.result !== undefined ? response.result : response);
+            } catch { /* Preserve a non-JSON response for diagnosis. */ }
+          }
+          process.stdout.write(text + '\n', error => error ? rejectPromise(error) : resolvePromise());
         });
       });
-      req.setTimeout(30000, () => req.destroy(new Error('Timed out; retry with the same request-id.')));
-      req.on('error', error => rejectPromise(error.code === 'EPERM' && error.syscall === 'connect'
+      req.setTimeout(30000, () => req.destroy(new Error(retrieval ? 'Session read timed out.' : 'Timed out; retry with the same request-id.')));
+      req.on('error', error => rejectPromise(!retrieval && error.code === 'EPERM' && error.syscall === 'connect'
         ? new Error('Dispatch connection denied (EPERM). Use Manual dispatch in the Workbench composer menu, or explicitly select Full access (no sandbox) for agent dispatch.')
         : error));
       req.end(payload);
     });
+  }
+  if (args[0] === 'main-dispatch' || args[0] === 'main-tasks' || args[0] === 'main-surface') {
     if (args[0] === 'main-tasks') {
       await rpc('steward_task_list', {});
       process.exit(process.exitCode ?? 0);
@@ -295,48 +304,9 @@ try {
     const hasMain = Boolean(process.env.LOOPX_WORKBENCH_MAIN_SOCKET && process.env.LOOPX_WORKBENCH_MAIN_TOKEN);
     const useMain = scopeMode === 'workers' || scopeMode === 'peers' || (!scopeMode && hasMain);
     if (useMain) {
-      const mainSocket = process.env.LOOPX_WORKBENCH_MAIN_SOCKET;
-      const mainToken = process.env.LOOPX_WORKBENCH_MAIN_TOKEN;
-      if (!mainSocket || !mainToken) {
-        if (scopeMode === 'peers') throw new Error('Peer retrieval requires a LoopX Goal conversation.');
-        throw new Error('Run "loopx-context session --scope workers" inside a LoopX Goal main conversation (LOOPX_WORKBENCH_MAIN_SOCKET and LOOPX_WORKBENCH_MAIN_TOKEN are required; no chat collaboration toggle is needed).');
-      }
       const { op: _ignored, ...rpcParams } = input;
       if (scopeMode === 'peers') rpcParams.scope = 'peers';
-      const payload = JSON.stringify({ method: 'steward_session_retrieve', params: rpcParams });
-      await new Promise((resolvePromise, rejectPromise) => {
-        const req = request({
-          socketPath: mainSocket,
-          path: '/rpc',
-          method: 'POST',
-          headers: {
-            Authorization: `Bearer ${mainToken}`,
-            'Content-Type': 'application/json',
-            'Content-Length': Buffer.byteLength(payload),
-          },
-        }, (res) => {
-          let text = '';
-          res.setEncoding('utf8');
-          res.on('data', (chunk) => { text += chunk; });
-          res.on('end', () => {
-            if ((res.statusCode ?? 500) >= 400) {
-              console.log(text);
-              process.exitCode = 1;
-            } else {
-              try {
-                const parsed = JSON.parse(text);
-                console.log(JSON.stringify(parsed && parsed.ok === true && parsed.result !== undefined ? parsed.result : parsed));
-              } catch {
-                console.log(text);
-              }
-            }
-            resolvePromise();
-          });
-        });
-        req.setTimeout(30000, () => req.destroy(new Error('Timed out; retry with the same request-id.')));
-        req.on('error', rejectPromise);
-        req.end(payload);
-      });
+      await rpc('steward_session_retrieve', rpcParams);
       process.exit(process.exitCode ?? 0);
     }
 
