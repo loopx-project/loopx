@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState, type RefObject } from 'react';
 import { DiscussItem, GoalArtifact } from './GoalItemActions';
 import { localeTag, t } from '../i18n';
-import type { DisplayTurn } from '../loopx/goal-loop-turn';
+import type { DisplayTurn, GateDecision } from '../loopx/goal-loop-turn';
 import { recordLoopTaskSeen, type ClassifiedLoopTask } from '../loopx/supervision';
 import type { GoalTurns } from './GoalLoopTurnStrip';
 import { IconAgents, IconAlertTriangle, IconCheckCircle, IconChevron, IconClock, IconDatabase, IconExternal, IconRefresh } from './icons';
@@ -77,7 +77,9 @@ function TurnCard({ item, actions, task }: { item: DisplayTurn; actions: TurnAct
             {number > 0 && <span>#{number}</span>}<strong>{item.title}</strong>
             <span className={running ? 'turn-live turn-status' : 'turn-status'}>
               {item.status === 'verified' && <IconCheckCircle size={13} />}
-              {item.status === 'needs_user' && <IconAlertTriangle size={13} />}{t(`turns.${item.status}`)}
+              {item.status === 'needs_user' && <IconAlertTriangle size={13} />}{t(item.status === 'idle'
+                ? 'view.childTaskReportStatus.idle' : item.status === 'user_intervened'
+                  ? 'mainConv.dock.status.user_intervened' : `turns.${item.status}`)}
             </span>
           </span>
           <span className="turn-meta">
@@ -111,18 +113,40 @@ function TurnCard({ item, actions, task }: { item: DisplayTurn; actions: TurnAct
         </div>
       </div>}
     </div>
-    {item.status === 'needs_user' && item.gate && <TurnGate item={item} control={control} />}
+    {item.status === 'needs_user' && item.gate && <TurnGate key={item.gate.gateId} item={item} control={control} onOpenChildThread={onOpenChildThread} />}
   </article>;
 }
 
-export function TurnGate({ item, control, focus }: { item: DisplayTurn; control: GoalTurns; focus?: TurnActions['focus'] }) {
+export function TurnGate({ item, control, focus, onOpenChildThread }: {
+  item: DisplayTurn; control: GoalTurns; focus?: TurnActions['focus']; onOpenChildThread?: TurnActions['onOpenChildThread'];
+}) {
   const row = useRef<HTMLElement>(null);
+  const [answer, setAnswer] = useState('');
   useTurnFocus(row, item.id, focus);
   const gate = item.gate;
   if (!gate || control.receipt?.gateId === gate.gateId) return null;
   const summary = gate.reasonSummary?.trim();
   const reason = gate.reasonCode && t(`turns.reason.${gate.reasonCode}`);
   const pending = control.gateId === gate.gateId && control.pending;
+  const disabled = control.blocked || !!control.handoff;
+  // Older daemons overload "defer". Only the original task plan actually preserves the request.
+  const plan = gate.kind === 'task_plan' || gate.kind === 'task';
+  const tool = gate.kind === 'tool_approval' || gate.kind === 'approval';
+  const proposal = gate.kind === 'core_proposal' || gate.kind === 'core_action';
+  const input = gate.kind === 'input_request';
+  const actions: GateDecision[] = gate.supportedActions ?? (gate.kind === 'task' ? ['approve', 'defer']
+    : gate.kind === 'approval' || gate.kind === 'core_action' ? ['approve'] : []);
+  const question = input && gate.questions?.length === 1 ? gate.questions[0] : undefined;
+  const simple = question && !question.multiple && !question.customFieldId && actions.includes('answer')
+    && (question.options.length || question.freeText) ? question : undefined;
+  const original = !simple && (input || !actions.length || !gate.supportedActions && !plan);
+  const submit = (value: string) => simple && void control.feed.resolve(gate.gateId, 'answer', { [simple.id]: [value] });
+  const action = (decision: GateDecision, label: string, primary = false) => actions.includes(decision) &&
+    <button type="button" className={primary ? 'turn-primary' : 'turn-secondary'}
+      disabled={disabled || decision === 'approve' && gate.kind === 'task' && control.dispatchBlocked}
+      onClick={() => void control.feed.resolve(gate.gateId, decision)}>
+      {pending === decision ? t('turns.submitting') : label}
+    </button>;
   return <section ref={row} tabIndex={-1} className="turn-gate" aria-busy={!!pending}>
     <strong>{t('turns.confirm', item.turnNumber)}</strong>
     <div className="turn-reason">
@@ -130,16 +154,26 @@ export function TurnGate({ item, control, focus }: { item: DisplayTurn; control:
       {reason && summary && summary !== reason && summary !== gate.prompt && <span>{summary}</span>}
     </div>
     <p>{gate.prompt}</p>
+    {simple && simple.question !== gate.prompt && <p>{simple.question}</p>}
     <div>
-      <button type="button" className="turn-primary"
-        disabled={control.blocked || !!control.handoff || gate.kind === 'task' && control.dispatchBlocked}
-        onClick={() => void control.feed.resolve(gate.gateId, 'approve')}>
-        {pending === 'approve' ? t('turns.submitting') : gate.approveLabel || t('turns.approve')}
-      </button>
-      <button type="button" className="turn-secondary" disabled={control.blocked || !!control.handoff}
-        onClick={() => void control.feed.resolve(gate.gateId, 'defer')}>
-        {pending === 'defer' ? t('turns.submitting') : gate.deferLabel || t('turns.defer')}
-      </button>
+      {plan && action('approve', t('turns.startPlan'), true)}
+      {tool && action('approve', t('turns.allowOnce'), true)}
+      {proposal && action('approve', t('turns.apply'), true)}
+      {(plan || proposal) && action('defer', t('turns.defer'))}
+      {tool && action('reject', t('turns.rejectOnce'))}
+      {simple?.options.map(option => <button key={option.value} type="button" className="turn-secondary"
+        disabled={disabled} onClick={() => submit(option.value)}>
+        {option.label}{option.description && <small>{option.description}</small>}
+      </button>)}
+      {simple?.freeText && <>
+        <input aria-label={simple.question} maxLength={8000} value={answer} disabled={disabled}
+          onChange={event => setAnswer(event.target.value)} />
+        <button type="button" className="turn-primary" disabled={disabled || !answer.trim()}
+          onClick={() => submit(answer)}>{pending === 'answer' ? t('turns.submitting') : t('turns.answer')}</button>
+      </>}
+      {original && item.threadId && onOpenChildThread && <button type="button" className="turn-primary"
+        onClick={() => onOpenChildThread(item.threadId!)}>{t('turns.original')}<IconExternal size={13} /></button>}
+      {input && action('cancel', t('turns.cancelAnswer'))}
     </div>
   </section>;
 }

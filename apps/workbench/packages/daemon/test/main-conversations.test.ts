@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFile, execFileSync } from 'node:child_process';
 import { promisify } from 'node:util';
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer, request as httpRequest, type Server } from 'node:http';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
@@ -24,6 +24,7 @@ import type {
 import { HttpError } from '../src/errors.js';
 import { createHttpServer, listenPrivate } from '../src/http.js';
 import { LocalSessions } from '../src/local-sessions.js';
+import { StewardDispatchService } from '../src/steward-dispatch.js';
 import { StewardLedgerService, stewardServer } from '../src/steward-ledger.js';
 import { Store } from '../src/store.js';
 import { ThreadManager } from '../src/threads.js';
@@ -109,7 +110,9 @@ class MockAdapter implements AgentAdapter {
           const answer = await callbacks.requestInput({
             title: 'Choose target branch',
             kind: 'question',
-            questions: [{ id: 'branch', question: 'Which branch?', options: [{ value: 'main', label: 'main' }] }],
+            questions: input.text.includes('need-input-text')
+              ? [{ id: 'reason', question: 'Why?', freeText: true, options: [] }]
+              : [{ id: 'branch', question: 'Which branch?', options: [{ value: 'main', label: 'Main branch' }] }],
           });
           callbacks.emit({ type: 'message.delta', data: { text: `input:${JSON.stringify(answer)}` } });
           return { stopReason: 'end_turn' };
@@ -187,8 +190,12 @@ async function createHarness(opts: { coreProposals?: unknown[]; managed?: Return
 
   let coreServer: Server | null = null;
   let coreUrl: URL | null = null;
-  if (opts.coreProposals || opts.managed) {
+  {
     coreServer = createServer((req, res) => {
+      if (req.url?.startsWith('/api/chat/sessions?goal_id=') && (!opts.managed || req.url.endsWith('=other'))) {
+        res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify({ ok: true, sessions: [] }));
+        return;
+      }
       if (opts.managed) return void opts.managed.handle(req, res);
       if (req.url?.startsWith('/api/actions')) {
         res.writeHead(200, { 'Content-Type': 'application/json' }).end(
@@ -293,6 +300,8 @@ async function createHarness(opts: { coreProposals?: unknown[]; managed?: Return
     loopx,
     ledger,
     httpBase,
+    coreUrl,
+    adapters,
     token,
     bindGoalThread,
     close: async () => {
@@ -323,7 +332,21 @@ async function inlineHarness() {
     { method: 'steward_session_handoff', params: { mode: 'spawn', agent: 'claude', title: 'Task', objective: prompt,
       readonly, workspace: readonly ? 'none' : 'existing_queue', permissionMode: 'ask' } },
     h.ledger.mainConversationEnvironment(parent.id)!.LOOPX_WORKBENCH_MAIN_TOKEN);
-  return { ...h, parent, call, spawn, core, headers };
+  const reopen = () => {
+    h.ledger.dispatch.dispose();
+    const dataDir = join(h.dir, 'data');
+    const store = new Store(dataDir);
+    const dirs = new Workdirs([h.wsA, h.wsB]);
+    const manager = new ThreadManager(store, h.adapters, dirs, new AttachmentStore(dataDir));
+    const loopx = new LoopxService({ dataDir, adapters: h.adapters, dirs, core: h.coreUrl!,
+      cli: { command: [process.execPath, join(import.meta.dirname, 'fixtures/fake-loopx.mjs')] } });
+    loopx.attach(manager);
+    manager.loopx = loopx;
+    const dispatch = new StewardDispatchService({ store, manager, loopx, adapters: h.adapters });
+    return { manager, dispatch, execution: loopx.execution,
+      close: async () => { await manager.shutdown(); dispatch.dispose(); store.close(); } };
+  };
+  return { ...h, parent, call, spawn, core, headers, reopen };
 }
 
 test('Goal permission is read from its binding, switched live, persisted and broadcast only on success', async () => {
@@ -451,10 +474,11 @@ test('inline mode HTTP and stream: idle switch, read-only exception, restart, st
     assert.equal((await h.spawn('inspect', true)).status, 200);
     await h.call('turns/run-once', {}, 409);
     h.core.flags.stopPending = true;
-    await h.call('execution-mode', { mode: 'co_create' }, 409);
+    await h.call('execution-mode', { mode: 'co_create', strategy: 'interrupt' }, 409);
     assert.equal((await h.spawn()).status, 409);
     h.core.flags.stopPending = false;
-    const back = await h.call('execution-mode', { mode: 'co_create' });
+    const back = await h.call('execution-mode', { mode: 'co_create', strategy: 'interrupt' });
+    assert.equal(back.outcome, 'interrupted');
     assert.equal(back.execution.leaseOwner, 'workbench');
     assert.equal(h.core.session.continue_goal, false);
     assert.equal(h.core.session.active_turn_id, null);
@@ -510,7 +534,8 @@ test('inline drain excludes new writes and transfers only after the actual child
       tokensUsed: 80, tokenBudget: 320, budgetRatio: 0.25, stopConditions: ['goal_complete'], quotaAvailable: true });
     const resolve = 'gates/' + encodeURIComponent(work.gate.gateId) + '/resolve';
     await h.call(resolve, { decision: 'invalid' }, 400);
-    await h.call(resolve, { decision: 'approve' });
+    assert.equal((await h.call(resolve, { decision: 'approve' })).outcome, 'approved');
+    assert.equal((h.store.listEvents(task.threadId).find(e => e.type === 'approval.resolved')?.data.decision as any)?.optionId, 'allow');
     await h.call(resolve, { decision: 'approve' }, 409);
     await waitFor(() => h.loopx.execution.state('g').leaseOwner === 'core_turn');
     assert.equal(h.core.history.filter(row => row.body?.operation_id).length, 1);
@@ -531,7 +556,7 @@ test('pause_and_switch cancels queued writers before interrupting their holder a
     for (const child of [a, b]) assert.equal(h.ledger.dispatch.getTask(child.json.result.task.id)?.status, 'cancelled');
     assert.equal(h.manager.listPendingApprovals().length, 0);
     assert.equal(h.core.session.continue_goal, true);
-    const plan = { tasks: [{ cwd: h.wsB, objective: 'work', title: 'other', agent: 'claude', doneWhen: ['done'] }], requireApproval: true };
+    const plan = { tasks: [{ cwd: h.wsA, objective: 'work', title: 'other', agent: 'claude', doneWhen: ['done'] }], requireApproval: true };
     await assert.rejects(h.ledger.dispatch.taskPlan({ ...plan, returnRoute: { goalId: 'g' } }), (e: any) => e.details?.code === 'goal_owned_by_autonomous_turn');
     assert.equal((await h.ledger.dispatch.taskPlan({ ...plan, returnRoute: { goalId: 'other' } })).status, 'awaiting_approval');
   } finally { await h.close(); }
@@ -544,16 +569,22 @@ test('inline task deferral leaves the original approval pending and writable app
       agent: 'claude', doneWhen: ['verified'], cwd: h.wsA }], returnRoute: { goalId: 'g' }, requireApproval: true });
     const id = plan.tasks[0].id;
     const route = 'gates/task%3A' + id + '/resolve';
-    await h.call(route, { decision: 'defer', note: 'Later' });
+    const gate = (await h.call('inline-turns')).turns.at(-1).gate;
+    assert.equal(gate.kind, 'task_plan');
+    assert.deepEqual(gate.supportedActions, ['approve', 'defer']);
+    assert.equal((await h.call(route, { decision: 'defer', note: 'Later' })).outcome, 'deferred');
     assert.equal(h.ledger.dispatch.getTask(id)?.approvalDeferred, true);
     assert.equal(h.ledger.dispatch.getTask(id)?.status, 'awaiting_approval');
-    assert.equal((await h.call('inline-turns')).turns.at(-1).status, 'paused');
+    const deferred = (await h.call('inline-turns')).turns.at(-1);
+    assert.equal(deferred.gate.approvalDeferred, true);
+    assert.deepEqual(deferred.gate.supportedActions, ['approve']);
     await h.call('execution-mode', { mode: 'autonomous' });
     assert.equal((await h.call(route, { decision: 'approve' }, 409)).code, 'goal_owned_by_autonomous_turn');
     assert.equal(h.ledger.dispatch.getTask(id)?.threadId, null);
-    await h.call('execution-mode', { mode: 'co_create' });
-    await h.call(route, { decision: 'approve' });
+    await h.call('execution-mode', { mode: 'co_create', strategy: 'interrupt' });
+    assert.equal((await h.call(route, { decision: 'approve' })).outcome, 'approved');
     assert.ok(h.ledger.dispatch.getTask(id)?.threadId);
+    await h.call(route, { decision: 'approve' }, 409);
   } finally { await h.close(); }
 });
 
@@ -583,7 +614,7 @@ test('an unconfirmed Core handoff blocks writes until the original session confi
   } finally { await h.close(); }
 });
 
-test('a deferred child approval uses only the one-time option and sends the inline SSE after persistence', async () => {
+test('a rejected child approval uses only the one-time option and sends the inline SSE after persistence', async () => {
   const h = await inlineHarness();
   const controller = new AbortController();
   try {
@@ -593,7 +624,14 @@ test('a deferred child approval uses only the one-time option and sends the inli
     const stream = await fetch(h.httpBase + '/api/stream', { headers: h.headers,
       signal: AbortSignal.any([controller.signal, AbortSignal.timeout(8000)]) });
     const reader = stream.body!.pipeThrough(new TextDecoderStream()).getReader();
-    await h.call('gates/' + encodeURIComponent(gate.gateId) + '/resolve', { decision: 'defer' });
+    assert.equal(gate.kind, 'tool_approval');
+    assert.deepEqual(gate.supportedActions, ['approve', 'reject']);
+    const path = 'gates/' + encodeURIComponent(gate.gateId) + '/resolve';
+    await h.call(path, { decision: 'defer' }, 400);
+    assert.equal(h.manager.listPendingApprovals().length, 1);
+    assert.equal((await h.call(path, { decision: 'reject' })).outcome, 'rejected');
+    assert.equal(h.manager.listPendingApprovals().length, 0);
+    await h.call(path, { decision: 'reject' }, 409);
     let data = '';
     while (!data.includes('event: goal_inline_turns.updated')) data += (await reader.read()).value;
     assert.match(data, /"goalId":"g"/);
@@ -610,7 +648,11 @@ for (const decision of ['approve', 'defer']) test('Core inline gate ' + decision
     h.core.proposal.context.goal_id = 'other';
     await h.call(path, { decision }, 409);
     h.core.proposal.context.goal_id = 'g';
-    assert.deepEqual(await h.call(path, { decision }), { ok: true, decision, gateId: gate });
+    const proposal = (await h.call('inline-turns')).turns[0].gate;
+    assert.equal(proposal.kind, 'core_proposal');
+    assert.deepEqual(proposal.supportedActions, ['approve', 'defer']);
+    assert.deepEqual(await h.call(path, { decision }), { ok: true, decision, gateId: gate,
+      outcome: decision === 'approve' ? 'applied' : 'deferred' });
     assert.equal(h.core.proposal.status, decision === 'approve' ? 'applied' : 'deferred');
     await h.call(path, { decision }, 409);
     assert.equal((await h.call('inline-turns')).turns[0].gate, undefined);
@@ -1546,4 +1588,227 @@ test('scoped main-conversation surface excludes self-thread live prompts while k
   } finally {
     await h.close();
   }
+});
+
+test('opening a timeline never acquires a lease and dispatch sees the live writer before and after GET', async () => {
+  const h = await inlineHarness();
+  try {
+    const path = join(h.dir, 'data', 'loopx-execution.json');
+    const events: string[] = [];
+    h.loopx.execution.subscribe(type => events.push(type));
+    Object.assign(h.core.session, { active_turn_id: 'external', continue_goal: true });
+    const before = await h.spawn('check');
+    const view = await h.call('inline-turns');
+    const after = await h.spawn('check');
+    assert.deepEqual([before.status, after.status], [409, 409]);
+    assert.equal(view.execution.activeAutoTurnId, 'external');
+    assert.equal(h.loopx.execution.state('g').leaseOwner, 'workbench');
+    assert.equal(existsSync(path), false);
+    assert.deepEqual(events, []);
+    h.core.session.active_turn_id = null;
+    assert.equal((await h.spawn()).status, 409);
+    assert.equal((await h.spawn('inspect', true)).status, 200);
+    const task = { title: 'Separate', objective: 'inspect', cwd: h.wsB, agent: 'claude', doneWhen: ['done'] };
+    assert.equal((await h.ledger.dispatch.taskPlan({ tasks: [task], returnRoute: { goalId: 'g' } })).status, 'started');
+    h.core.session.continue_goal = false;
+    assert.equal((await h.call('inline-turns')).execution.mode, 'co_create');
+    const restart = h.reopen();
+    try {
+      const next = await restart.dispatch.taskPlan({ tasks: [{ title: 'After stop', objective: 'check', agent: 'claude',
+        cwd: h.wsA, workspace: 'existing_queue', doneWhen: ['done'] }], returnRoute: { goalId: 'g' } });
+      assert.equal(next.status, 'started');
+      assert.ok(next.tasks[0].threadId);
+    } finally { await restart.close(); }
+    assert.equal(h.core.history.some(r => r.body), false);
+  } finally { await h.close(); }
+});
+
+test('an externally stopped persisted lease cannot block dispatch or restart work after daemon recovery', async () => {
+  const h = await inlineHarness();
+  try {
+    await h.call('execution-mode', { mode: 'autonomous' });
+    const path = join(h.dir, 'data', 'loopx-execution.json');
+    const previous = readFileSync(path);
+    Object.assign(h.core.session, { active_turn_id: null, continue_goal: false });
+    assert.equal((await h.call('inline-turns')).execution.mode, 'co_create');
+    assert.deepEqual(readFileSync(path), previous);
+    const restart = h.reopen();
+    try {
+      const next = await restart.dispatch.taskPlan({ tasks: [{ title: 'After stop', objective: 'check', agent: 'claude',
+        cwd: h.wsA, workspace: 'existing_queue', doneWhen: ['done'] }], returnRoute: { goalId: 'g' } });
+      assert.equal(next.status, 'started');
+      assert.ok(next.tasks[0].threadId);
+    } finally { await restart.close(); }
+    assert.equal(h.core.history.filter(r => r.body?.operation_id).length, 1);
+  } finally { await h.close(); }
+});
+
+test('stopping continuation waits for the active turn without interrupting it', async () => {
+  const h = await inlineHarness();
+  try {
+    await h.call('execution-mode', { mode: 'autonomous' });
+    const result = await h.call('execution-mode', { mode: 'co_create' });
+    assert.equal(result.execution.drainingTargetMode, 'co_create');
+    assert.equal(result.outcome, 'continuation_stopped');
+    assert.equal(h.core.session.continue_goal, false);
+    assert.equal(h.core.session.active_turn_id, 'turn-1');
+    assert.equal(h.core.history.some(r => r.path.endsWith('/interrupt')), false);
+    assert.equal((await h.spawn()).status, 409);
+    h.core.session.active_turn_id = null;
+    assert.equal((await h.call('inline-turns')).execution.mode, 'co_create');
+    assert.equal((await h.spawn('next')).status, 200);
+  } finally { await h.close(); }
+});
+
+for (const strategy of ['drain', 'withdraw', 'interrupt_and_cancel', 'partial']) {
+  test('one running and one queued writer: ' + strategy, async () => {
+    const h = await inlineHarness();
+    try {
+      const a = (await h.spawn()).json.result.task;
+      await waitFor(() => h.manager.listPendingApprovals().length === 1);
+      const b = (await h.spawn('queued')).json.result.task;
+      const statuses = () => [a, b].map(t => h.ledger.dispatch.getTask(t.id)?.status);
+      const check = await h.call('execution-mode', { mode: 'autonomous' }, 409);
+      assert.deepEqual(check.execution.activeCoCreateTasks.map((t: any) => t.status), ['running', 'queued_workspace']);
+      if (strategy === 'withdraw' || strategy === 'drain') {
+        await h.call('execution-mode', { mode: 'autonomous', strategy: 'drain' });
+        if (strategy === 'withdraw') await h.call('execution-mode', { mode: 'co_create' });
+        assert.deepEqual(statuses(), ['running', 'queued_workspace']);
+        const approval = h.manager.listPendingApprovals()[0];
+        assert.ok(h.manager.resolveApproval(approval.approvalId, { optionId: 'allow' }));
+        await waitFor(() => statuses().every(s => s === 'idle'));
+        if (strategy === 'drain') await waitFor(() => !!h.core.session.active_turn_id);
+        assert.equal(!!h.core.session.active_turn_id, strategy === 'drain');
+        return;
+      }
+      const stale = await h.call('execution-mode', { mode: 'autonomous', strategy: 'interrupt_and_cancel', taskIds: [a.id] }, 409);
+      assert.equal(stale.code, 'handoff_required');
+      assert.deepEqual(statuses(), ['running', 'queued_workspace']);
+      const failed = strategy === 'partial';
+      if (failed) h.ledger.dispatch.agentInterrupt = async () => { throw new Error('still running'); };
+      const receipt = await h.call('execution-mode', { mode: 'autonomous', strategy: 'interrupt_and_cancel',
+        taskIds: [a.id, b.id] }, failed ? 409 : 200);
+      assert.deepEqual(receipt.interruptedTaskIds, failed ? [] : [a.id]);
+      assert.deepEqual(receipt.cancelledTaskIds, [b.id]);
+      assert.deepEqual(receipt.failedTaskIds, failed ? [a.id] : []);
+      assert.deepEqual(statuses(), [failed ? 'running' : 'cancelled', 'cancelled']);
+      assert.equal(!!h.core.session.active_turn_id, !failed);
+      const restart = h.reopen();
+      try {
+        const result = await restart.execution.inline('g', restart.manager);
+        assert.equal(result.turns.find(t => t.id === 'co_create:' + b.id)?.status, 'cancelled');
+      } finally { await restart.close(); }
+    } finally { await h.close(); }
+  });
+}
+
+for (const variant of ['option', 'text', 'cancel']) test('inline input ' + variant + ' resolves only the original request', async () => {
+  const h = await inlineHarness();
+  try {
+    const child = await h.spawn(variant === 'text' ? 'need-input-text' : 'need-input');
+    await waitFor(() => h.manager.inputs.listPending().length === 1);
+    const pending = h.manager.inputs.listPending()[0];
+    const gate = (await h.call('inline-turns')).turns.at(-1).gate;
+    assert.equal(gate.kind, 'input_request');
+    assert.deepEqual(gate.questions, pending.request.questions);
+    assert.deepEqual(gate.supportedActions, ['answer', 'cancel']);
+    const path = 'gates/' + encodeURIComponent(gate.gateId) + '/resolve';
+    await h.call(path, { decision: 'defer' }, 400);
+    await h.call(path, { decision: 'answer', answers: { unknown: ['x'] } }, 400);
+    await assert.rejects(h.loopx.execution.resolve('other', gate.gateId, { decision: 'cancel' }, h.manager),
+      (e: any) => e.status === 409);
+    assert.equal(h.manager.inputs.listPending().length, 1);
+    const answers = variant === 'text' ? { reason: ['verified'] } : { branch: ['main'] };
+    const body = variant === 'cancel' ? { decision: 'cancel' } : { decision: 'answer', answers };
+    assert.equal((await h.call(path, body)).outcome, variant === 'cancel' ? 'cancelled' : 'answered');
+    assert.equal(h.manager.inputs.listPending().length, 0);
+    const event = h.store.listEvents(child.json.result.threadId).find(e => e.type === 'input.resolved');
+    assert.deepEqual(event?.data.answer, variant === 'cancel' ? { cancelled: true } : { answers });
+    await h.call(path, body, 409);
+  } finally { await h.close(); }
+});
+
+test('a real new worktree is independent, while fallback to the original checkout checks live continuation', async () => {
+  const h = await inlineHarness();
+  try {
+    h.core.session.continue_goal = true;
+    const dispatch = () => h.ledger.dispatch.taskPlan({ returnRoute: { goalId: 'g' }, tasks: [{
+      title: 'Build', objective: 'Check', cwd: h.wsA, workspace: 'new', agent: 'claude', doneWhen: ['verified'],
+    }] });
+    await assert.rejects(dispatch(), (e: any) => e.details?.code === 'goal_owned_by_autonomous_turn');
+    const git = (...args: string[]) => execFileSync('git', args, { cwd: h.wsA });
+    git('init', '-q', '-b', 'main');
+    git('-c', 'user.email=test@example.invalid', '-c', 'user.name=Test', 'commit', '-s', '--allow-empty', '-qm', 'init');
+    const { tasks } = await dispatch();
+    assert.notEqual(tasks[0].resolvedCwd, h.wsA);
+    assert.equal(tasks[0].workspaceResolved.worktree?.of, h.wsA);
+    assert.equal(h.core.session.continue_goal, true);
+  } finally { await h.close(); }
+});
+
+test('an external automatic turn can be stopped without a prior GET and stale interrupts never hit its successor', async () => {
+  const h = await inlineHarness();
+  try {
+    Object.assign(h.core.session, { active_turn_id: 'current', continue_goal: true });
+    await h.call('execution-mode', { mode: 'co_create', strategy: 'interrupt', turnId: 'earlier' }, 409);
+    assert.equal(h.core.session.continue_goal, true);
+    assert.equal(h.core.history.some(r => r.body), false);
+    const receipt = await h.call('execution-mode', { mode: 'co_create', strategy: 'interrupt', turnId: 'current' });
+    assert.equal(receipt.outcome, 'interrupted');
+    assert.equal(h.core.session.active_turn_id, null);
+    assert.equal(h.core.session.continue_goal, false);
+  } finally { await h.close(); }
+});
+
+test('a proposal that supports only apply cannot be deferred and duplicate decisions execute once', async () => {
+  const h = await inlineHarness();
+  try {
+    Object.assign(h.core.proposal, { supported_actions: ['apply'] });
+    const gate = (await h.call('inline-turns')).turns[0].gate;
+    assert.deepEqual(gate.supportedActions, ['approve']);
+    await h.call('gates/action%3Aproposal/resolve', { decision: 'defer' }, 400);
+    assert.equal(h.core.proposal.status, 'preview_ready');
+    const resolve = () => h.loopx.execution.resolve('g', gate.gateId, { decision: 'approve' }, h.manager);
+    const [first, second] = await Promise.allSettled([resolve(), resolve()]);
+    assert.equal(first.status, 'fulfilled');
+    assert.equal(second.status, 'rejected');
+    assert.equal(h.core.history.filter(r => r.path.endsWith('/apply')).length, 1);
+    assert.equal(h.core.history.filter(r => r.path.endsWith('/defer')).length, 0);
+  } finally { await h.close(); }
+});
+
+test('a read-only tool gate never grants execution and explicit rejection retires it', async () => {
+  const h = await inlineHarness();
+  try {
+    const child = await h.spawn('need-approve', true);
+    assert.equal(child.json.result.task.readonly, true);
+    await waitFor(() => h.manager.listPendingApprovals().length === 1);
+    const gate = (await h.call('inline-turns')).turns.at(-1).gate;
+    assert.deepEqual(gate.supportedActions, ['reject']);
+    const path = 'gates/' + encodeURIComponent(gate.gateId) + '/resolve';
+    await h.call(path, { decision: 'approve' }, 400);
+    assert.equal(h.manager.listPendingApprovals().length, 1);
+    assert.equal((await h.call(path, { decision: 'reject' })).outcome, 'rejected');
+    assert.equal(h.manager.listPendingApprovals().length, 0);
+  } finally { await h.close(); }
+});
+
+test('task gates during automation allow inspection and independent directories but protect shared writes', async () => {
+  const h = await inlineHarness();
+  try {
+    const plan = await h.ledger.dispatch.taskPlan({ tasks: [h.wsA, h.wsB, h.wsA].map((cwd, i) => ({
+      cwd, title: 'Plan ' + i, objective: 'Review', agent: 'claude', readonly: i === 2,
+      workspace: 'existing_queue' as const, doneWhen: ['verified'],
+    })), returnRoute: { goalId: 'g' }, requireApproval: true });
+    h.core.session.continue_goal = true;
+    const { turns } = await h.call('inline-turns');
+    for (const [index, task] of plan.tasks.entries()) {
+      const gate = turns.find((t: any) => t.gate?.gateId === 'task:' + task.id).gate;
+      const path = 'gates/' + encodeURIComponent(gate.gateId) + '/resolve';
+      assert.equal(gate.supportedActions.includes('approve'), index !== 0);
+      const result = await h.call(path, { decision: 'approve' }, index === 0 ? 409 : 200);
+      if (index !== 0) assert.equal(result.outcome, 'approved');
+    }
+    assert.equal(h.ledger.dispatch.getTask(plan.tasks[0].id)?.status, 'awaiting_approval');
+  } finally { await h.close(); }
 });

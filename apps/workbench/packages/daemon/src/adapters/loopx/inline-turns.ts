@@ -1,3 +1,4 @@
+import type { UserQuestion } from '../types.js';
 import type { StewardTaskRecord } from '../../steward-dispatch.js';
 import type { ThreadManager } from '../../threads.js';
 import { boundedVisibleText } from './core.js';
@@ -25,10 +26,14 @@ export function approvalReason(kind: unknown, fallback: GoalGateReasonCode = 'to
   return gateReason(fallback);
 }
 
+export type GateDecision = 'approve' | 'defer' | 'reject' | 'answer' | 'cancel';
 export interface GoalInlineTurnGate {
   gateId: string;
   prompt: string;
-  kind: string;
+  kind: 'task_plan' | 'tool_approval' | 'input_request' | 'core_proposal';
+  supportedActions: GateDecision[];
+  questions?: UserQuestion[];
+  approvalDeferred?: boolean;
   reasonCode?: GoalGateReasonCode | null;
   reasonSummary?: string | null;
 }
@@ -38,7 +43,7 @@ export interface GoalInlineTurnItem {
   turnNumber: number;
   source: 'co_create' | 'auto_turn';
   title: string;
-  status: 'running' | 'queued' | 'verified' | 'needs_user' | 'paused' | 'failed';
+  status: 'running' | 'queued' | 'verified' | 'needs_user' | 'paused' | 'idle' | 'user_intervened' | 'cancelled' | 'failed';
   startedAt: string;
   updatedAt: string;
   elapsedMs: number | null;
@@ -79,17 +84,26 @@ const time = (v: unknown) => typeof v === 'string' && Number.isFinite(Date.parse
 export function workbenchGate(task: StewardTaskRecord, manager: ThreadManager): GoalInlineTurnGate | null {
   if (task.status === 'awaiting_approval') {
     const reason = task.ownerStep ? gateReason(`owner_step_${task.ownerStep}`) : gateReason('plan_confirmation');
-    return { gateId: 'task:' + task.id, kind: 'task', prompt: task.objective, ...reason };
+    return { gateId: 'task:' + task.id, kind: 'task_plan', prompt: task.objective,
+      supportedActions: task.approvalDeferred ? ['approve'] : ['approve', 'defer'],
+      approvalDeferred: !!task.approvalDeferred, ...reason };
   }
   if (task.status !== 'running' || !task.threadId) return null;
   const current = (v: { threadId: string; turnId: string }) =>
     v.threadId === task.threadId && (!task.lastTurnId || v.turnId === task.lastTurnId);
   const approval = manager.listPendingApprovals().find(current);
-  if (approval) return { gateId: 'approval:' + approval.approvalId, kind: 'approval', prompt: approval.title,
-    ...approvalReason(approval.kind) };
+  if (approval) {
+    const supportedActions: GateDecision[] = [];
+    if (!task.readonly && approval.options?.some(o => o.kind === 'allow_once')) supportedActions.push('approve');
+    if (approval.options?.some(o => o.kind === 'reject_once')) supportedActions.push('reject');
+    return { gateId: 'approval:' + approval.approvalId, kind: 'tool_approval', prompt: approval.title,
+      supportedActions, ...approvalReason(approval.kind) };
+  }
   const input = manager.inputs.listPending().find(current);
   if (!input) return null;
-  return { gateId: 'input:' + input.inputId, kind: input.request.kind ?? 'question',
+  return { gateId: 'input:' + input.inputId, kind: 'input_request',
+    questions: input.request.questions,
+    supportedActions: task.readonly && input.request.kind === 'plan' ? ['cancel'] : ['answer', 'cancel'],
     ...gateReason(input.request.kind === 'plan' ? 'plan_confirmation' : 'user_decision'),
     prompt: input.request.plan || input.request.questions.map(q => q.question).join('\n') || input.request.title };
 }
@@ -100,8 +114,8 @@ export function workbenchTurn(task: StewardTaskRecord, manager: ThreadManager, t
   const status = task.status;
   return {
     id: 'co_create:' + task.id, turnNumber: 0, source: 'co_create', title: task.title,
-    status: task.approvalDeferred ? 'paused' : gate ? 'needs_user' : status === 'queued_workspace' ? 'queued' : status === 'completed' ? 'verified'
-      : status === 'running' || status === 'failed' ? status : 'paused',
+    status: gate || status === 'awaiting_approval' ? 'needs_user' : status === 'queued_workspace' ? 'queued'
+      : status === 'completed' ? 'verified' : status,
     phase: status, startedAt, updatedAt: task.updatedAt,
     elapsedMs: task.startedAt ? elapsed(startedAt, task.settledAt ?? new Date().toISOString()) : null,
     executorLabel: task.agent, objective: task.objective, evidenceSummary: task.resultSummary ?? task.errorMessage,
@@ -110,11 +124,17 @@ export function workbenchTurn(task: StewardTaskRecord, manager: ThreadManager, t
 }
 
 export function actionGate(proposal: Row, goalId: string): GoalInlineTurnGate | null {
-  if (!text(proposal.proposal_id) || !text(proposal.summary) || proposal.stale || proposal.action_kind === 'operation.execute'
+  if (proposal.context?.binding_id || !text(proposal.proposal_id) || !text(proposal.summary) || proposal.stale || proposal.action_kind === 'operation.execute'
     || !['preview_ready', 'previewed', 'pending', 'awaiting_confirmation'].includes(proposal.status)
     || proposal.context?.goal_id !== goalId
     || (proposal.normalized_parameters?.goal_id && proposal.normalized_parameters.goal_id !== goalId)) return null;
-  return { kind: 'core_action', gateId: 'action:' + proposal.proposal_id, prompt: proposal.summary,
+  const supportedActions: GateDecision[] = [];
+  const actions = proposal.supported_actions;
+  const supports = (action: string) => actions === undefined || (Array.isArray(actions) && actions.includes(action));
+  if ((proposal.status === 'preview_ready' || actions !== undefined)
+    && (supports('apply') || supports('approve'))) supportedActions.push('approve');
+  if (proposal.status === 'preview_ready' && supports('defer')) supportedActions.push('defer');
+  return { kind: 'core_proposal', supportedActions, gateId: 'action:' + proposal.proposal_id, prompt: proposal.summary,
     ...approvalReason(proposal.gate?.kind ?? proposal.reason, 'user_decision') };
 }
 
@@ -147,11 +167,12 @@ export function coreTurns(goal: Row, attention: Row, snapshots: Row[], proposals
     const state = native.status ?? row.result_status ?? row.status;
     const phases = native.receipt?.completed_phases;
     const phase = Array.isArray(phases) ? phases.at(-1) : null;
-    const status = native.result_kind === 'user_action_required' || row.operator_gate?.required === true || state === 'needs_user'
+    const status = ['cancelled', 'interrupted'].includes(row.status) || ['cancelled', 'interrupted'].includes(state)
+      ? 'cancelled' : native.result_kind === 'user_action_required' || row.operator_gate?.required === true || state === 'needs_user'
       ? 'needs_user' : ['failed', 'error', 'timed_out'].includes(state) ? 'failed'
       : ['committed', 'verified', 'passed'].includes(state) ? 'verified'
       : ['running', 'starting', 'in_progress'].includes(state) ? 'running'
-      : state === 'queued' ? 'queued' : 'paused';
+      : state === 'queued' ? 'queued' : state === 'paused' ? 'paused' : 'idle';
     const evidence = text(native.validation?.summary ?? row.evidence_summary ?? row.validation?.summary
       ?? native.host_evidence?.validation_evidence?.[0] ?? row.answer);
     const artifacts = rows(row.artifacts ?? native.artifacts).flatMap(a => {
@@ -183,7 +204,7 @@ export function coreTurns(goal: Row, attention: Row, snapshots: Row[], proposals
     const grouped = new Map<string, Row>();
     for (const msg of rows(messages)) {
       if (!text(msg.turn_id)) continue;
-      if (msg.origin === 'native_loopx' && msg.role === 'user') grouped.set(msg.turn_id, { ...msg, status: 'paused' });
+      if (msg.origin === 'native_loopx' && msg.role === 'user') grouped.set(msg.turn_id, { ...msg, status: 'idle' });
       const entry = grouped.get(msg.turn_id);
       if (entry && msg.role === 'agent') Object.assign(entry, { answer: msg.text, updated_at: msg.created_at });
     }

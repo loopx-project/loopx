@@ -1,4 +1,4 @@
-import { ApiError, type Api, type StewardTaskRecord } from '../api';
+import { ApiError, type Api, type StewardTaskRecord, type UserQuestion } from '../api';
 import type { GoalPermission } from './launch';
 import { t } from '../i18n';
 import { originalConversations, type OriginalConversation } from './original-conversations';
@@ -6,7 +6,7 @@ import { originalConversations, type OriginalConversation } from './original-con
 export type GoalExecutionMode = 'co_create' | 'autonomous';
 export type GoalLeaseOwner = 'workbench' | 'core_turn' | 'draining' | 'none';
 export type GoalInlineTurnSource = 'auto_turn' | 'co_create';
-export type GoalInlineTurnStatus = 'running' | 'verified' | 'needs_user' | 'paused' | 'failed' | 'queued';
+export type GoalInlineTurnStatus = 'running' | 'verified' | 'needs_user' | 'paused' | 'failed' | 'queued' | 'cancelled' | 'idle' | 'user_intervened';
 
 export interface GoalActiveTaskSummary {
   taskId: string;
@@ -59,8 +59,9 @@ export interface GoalInlineTurnGate {
   reasonSummary?: string | null;
   gateId: string;
   prompt: string;
-  approveLabel?: string;
-  deferLabel?: string;
+  supportedActions?: GateDecision[];
+  questions?: UserQuestion[];
+  approvalDeferred?: boolean;
   kind?: string;
 }
 
@@ -94,10 +95,19 @@ export interface GoalInlineTurnsResponse {
   turns: GoalInlineTurnItem[];
 }
 
-export type GateDecision = 'approve' | 'defer';
+export type GateDecision = 'approve' | 'defer' | 'reject' | 'answer' | 'cancel';
+export type GateOutcome = 'approved' | 'deferred' | 'rejected' | 'answered' | 'cancelled' | 'applied';
+export interface HandoffReceipt {
+  interruptedTaskIds?: string[];
+  cancelledTaskIds?: string[];
+  failedTaskIds?: string[];
+  outcome?: 'continuation_stopped' | 'interrupted' | 'turn_finished';
+}
 export interface GoalModeRequest {
   mode: GoalExecutionMode;
-  strategy?: 'check' | 'drain' | 'pause_and_switch';
+  strategy?: 'check' | 'drain' | 'interrupt_and_cancel' | 'interrupt';
+  turnId?: string;
+  taskIds?: string[];
   executor?: string;
   continueGoal?: boolean;
 }
@@ -119,8 +129,7 @@ function legacySnapshot(detail: Awaited<ReturnType<Api['getGoalDetail']>> | null
     const end = task.settledAt && Date.parse(task.settledAt);
     turns.push({
       id: task.id, source: 'co_create', turnNumber: 0, title: task.title,
-      status: task.status === 'queued_workspace' ? 'queued'
-        : task.status === 'idle' || task.status === 'user_intervened' || task.status === 'cancelled' ? 'paused' : task.status,
+      status: task.status === 'queued_workspace' ? 'queued' : task.status,
       startedAt: task.startedAt || task.createdAt, updatedAt: task.updatedAt,
       elapsedMs: typeof end === 'number' && typeof start === 'number' && end >= start ? end - start : null,
       tokensUsed: null, threadId: task.threadId, executorLabel: task.agent, objective: task.objective,
@@ -166,7 +175,8 @@ interface TurnState {
   gateId?: string;
   error?: string;
   readFailed?: boolean;
-  receipt?: { gateId: string; decision: GateDecision };
+  receipt?: { gateId: string; outcome: GateOutcome };
+  handoffReceipt?: HandoffReceipt;
 }
 
 // One feed for the conversation and its Goal reader. Switching host or Goal replaces the
@@ -182,8 +192,10 @@ export function goalTurnFeed(api: Api, goalId: string, token?: string) {
   };
   const accept = (snapshot: Snapshot) => {
     const execution = snapshot.execution;
-    const handoff = execution?.mode === 'co_create' && !isDraining(execution) && execution.handoffRequired
-      ? state.handoff : undefined;
+    const keep = execution && !isDraining(execution) && (state.handoff?.mode === 'co_create'
+      ? execution.mode === 'autonomous' && execution.activeAutoTurnId === state.handoff.turnId
+      : execution.mode === 'co_create' && execution.handoffRequired);
+    const handoff = keep ? state.handoff : undefined;
     update({ snapshot, readFailed: false, handoff });
   };
   const refresh = async () => {
@@ -197,7 +209,10 @@ export function goalTurnFeed(api: Api, goalId: string, token?: string) {
         || !result.budget || !Array.isArray(result.turns)) throw new Error();
       const previous = state.snapshot?.execution;
       const newer = previous && Date.parse(previous.updatedAt) > Date.parse(result.execution.updatedAt);
-      accept({ ...result, execution: newer ? previous : result.execution });
+      // Older daemons expose the stored cancellation only in phase.
+      const turns = result.turns.map(item => item.status === 'paused' && item.phase === 'cancelled'
+        ? { ...item, status: 'cancelled' as const } : item);
+      accept({ ...result, turns, execution: newer ? previous : result.execution });
     } catch (cause) {
       if (signal.aborted) return;
       if (!(cause instanceof ApiError && cause.status === 404)) {
@@ -224,13 +239,16 @@ export function goalTurnFeed(api: Api, goalId: string, token?: string) {
   const write = async (pending: NonNullable<TurnState['pending']>, action: () => Promise<void>, gateId?: string) => {
     if (state.pending || !state.snapshot?.execution || state.readFailed || (state.handoff && pending !== 'mode')) return;
     read?.abort();
-    update({ pending, gateId, error: undefined, receipt: undefined });
+    update({ pending, gateId, error: undefined, receipt: undefined, handoffReceipt: undefined });
     try {
       await action();
       if (listeners.size && !state.handoff) await refresh();
     } catch (cause) {
       const status = cause instanceof ApiError ? cause.status : undefined;
-      if (pending === 'permission' && status === 404) {
+      if (pending === 'mode' && status === 409) {
+        update({ handoff: undefined, error: t('turns.actionFailed') });
+        await refresh();
+      } else if (pending === 'permission' && status === 404) {
         update({ permissionUnavailable: true });
       } else if (pending === 'permission') {
         const code = cause instanceof ApiError && cause.details?.code;
@@ -274,16 +292,26 @@ export function goalTurnFeed(api: Api, goalId: string, token?: string) {
       });
     },
     switchMode: (request: GoalModeRequest) => write('mode', async () => {
+      const active = state.snapshot?.execution?.activeAutoTurnId;
+      if (request.mode === 'co_create' && active && !request.strategy) {
+        update({ handoff: { ...request, turnId: active } });
+        return;
+      }
       try {
         const response = await api.setGoalExecutionMode(goalId, request);
         if (!response.ok) throw new Error();
         applyExecution(response.execution);
-        update({ handoff: undefined });
+        update({ handoff: undefined, handoffReceipt: response });
       } catch (error) {
-        if (request.mode !== 'autonomous' || !(error instanceof ApiError) || error.status !== 409
-          || error.details.code !== 'handoff_required') throw error;
+        if (!(error instanceof ApiError) || error.status !== 409) throw error;
+        if (error.details.code === 'handoff_incomplete') {
+          applyExecution(error.details.execution);
+          update({ handoff: undefined, handoffReceipt: error.details, error: t('turns.incomplete') });
+          return;
+        }
+        if (request.mode !== 'autonomous' || error.details.code !== 'handoff_required') throw error;
         applyExecution(error.details.execution);
-        update({ handoff: request });
+        update({ handoff: { mode: 'autonomous', executor: request.executor } });
       }
     }),
     run: (executor?: string) => write('run', async () => {
@@ -291,11 +319,18 @@ export function goalTurnFeed(api: Api, goalId: string, token?: string) {
       if (!result.ok) throw new Error();
       applyExecution(result.execution);
     }),
-    resolve: (gateId: string, decision: GateDecision) => write(decision, async () => {
-      const result = await api.resolveGoalGate(goalId, gateId, decision);
-      if (!result.ok || result.gateId !== gateId || result.decision !== decision) throw new Error();
-      update({ receipt: { gateId, decision } });
-    }, gateId),
+    resolve: async (gateId: string, decision: GateDecision, answers?: Record<string, string[]>) => {
+      const gate = state.snapshot?.turns.find(t => t.gate?.gateId === gateId)?.gate;
+      if (!gate || state.receipt?.gateId === gateId || (gate.supportedActions && !gate.supportedActions.includes(decision))) return;
+      return write(decision, async () => {
+        const result = await api.resolveGoalGate(goalId, gateId, decision, answers);
+        if (!result.ok || result.gateId !== gateId || result.decision !== decision) throw new Error();
+        const outcome = result.outcome ?? (!gate.supportedActions &&
+          (decision === 'approve' ? 'approved' : decision === 'defer' && gate.kind === 'task' ? 'deferred' : undefined));
+        if (!outcome || !['approved', 'deferred', 'rejected', 'answered', 'cancelled', 'applied'].includes(outcome)) throw new Error();
+        update({ receipt: { gateId, outcome } });
+      }, gateId);
+    },
   };
 }
 

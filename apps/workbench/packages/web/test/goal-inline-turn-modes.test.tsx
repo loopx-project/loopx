@@ -42,6 +42,7 @@ function conversation() {
   const posts: { path: string; body: Record<string, string> }[] = [];
   let view: ReactTestRenderer, control: GoalTurns;
   let permissionFailure = 0;
+  let partial = false;
   let reads = 0, fail = false, delay: Promise<void> | undefined, child = '';
   globalThis.fetch = async (input, init) => {
     const path = String(input);
@@ -67,15 +68,30 @@ function conversation() {
       if (body.strategy === 'check' && execution.handoffRequired) {
         return Response.json({ ok: false, code: 'handoff_required', error: 'handoff', execution }, { status: 409 });
       }
+      if (partial) {
+        execution.activeCoCreateTasks = execution.activeCoCreateTasks.slice(0, 1);
+        return Response.json({ ok: false, code: 'handoff_incomplete', execution, error: 'incomplete',
+          interruptedTaskIds: [], cancelledTaskIds: ['B'], failedTaskIds: ['A'] }, { status: 409 });
+      }
+      if (body.strategy === 'drain' && body.mode === 'co_create') {
+        execution.drainingTargetMode = 'co_create';
+        return Response.json({ ok: true, execution, outcome: 'continuation_stopped' });
+      }
       if (body.strategy === 'drain') Object.assign(execution, { drainingTargetMode: 'autonomous', leaseOwner: 'draining' });
       else Object.assign(execution, { mode: body.mode, activeAutoTurnId: null, activeCoCreateTasks: [],
         leaseOwner: body.mode === 'autonomous' ? 'core_turn' : 'workbench' });
+      if (body.strategy === 'interrupt') return Response.json({ ok: true, execution, outcome: 'interrupted' });
+      if (body.strategy === 'interrupt_and_cancel') return Response.json({ ok: true, execution, interruptedTaskIds: ['A'],
+        cancelledTaskIds: ['B'], failedTaskIds: [] });
     }
     if (path.endsWith('/run-once')) execution.activeAutoTurnId = 'current';
     if (path.endsWith('/resolve')) {
       await delay;
-      data.turns = [turn(1, { status: body.decision === 'defer' ? 'paused' : 'running' })];
-      return Response.json({ ok: true, gateId: 'action:a/b', decision: body.decision });
+      const gate = data.turns.find(t => t.gate && path.endsWith('/' + encodeURIComponent(t.gate.gateId) + '/resolve'))!.gate!;
+      const outcome = gate.supportedActions && ({ approve: gate.kind === 'core_proposal' ? 'applied' : 'approved',
+        defer: 'deferred', reject: 'rejected', answer: 'answered', cancel: 'cancelled' } as Record<string, string>)[body.decision];
+      data.turns = [turn(1, { status: body.decision === 'defer' ? 'needs_user' : 'running' })];
+      return Response.json({ ok: true, gateId: gate.gateId, decision: body.decision, outcome });
     }
     return Response.json({ ok: true, execution });
   };
@@ -98,6 +114,7 @@ function conversation() {
     get reads() { return reads; }, get control() { return control; }, get child() { return child; },
     get root() { return view.root; }, get text() { return text(view.root); },
     rejectPermission(status: number) { permissionFailure = status; },
+    failInterrupt() { partial = true; },
     failWrites(value: boolean) { fail = value; },
     hold() {
       let release!: () => void;
@@ -124,27 +141,54 @@ test('idle switch, run once and checkpoint return use distinct requests and fenc
   assert.match(c.text, /自动运行中/);
   assert.ok(c.button('跑一轮').props.disabled);
   await c.click('协创');
+  assert.equal(c.posts.length, 2);
+  assert.match(c.text, /停止后续自动续跑.*立即中断当前回合/);
+  await c.click('立即中断当前回合');
+  assert.match(c.text, /已中断当前回合/);
   assert.equal(c.control.dispatchBlocked, false);
   assert.deepEqual(c.posts, [
     { path: '/api/loopx/goals/g/execution-mode', body: { mode: 'autonomous', strategy: 'check' } },
     { path: '/api/loopx/goals/g/turns/run-once', body: {} },
-    { path: '/api/loopx/goals/g/execution-mode', body: { mode: 'co_create' } },
+    { path: '/api/loopx/goals/g/execution-mode', body: { mode: 'co_create', strategy: 'interrupt', turnId: 'current' } },
   ]);
 }));
 
-for (const strategy of ['drain', 'pause_and_switch', 'cancel']) {
+test('returning to co-create can be abandoned or stop only continuation', () => withConversation(async c => {
+  await c.click('自动');
+  await c.click('跑一轮');
+  await c.click('协创');
+  await c.click('放弃切换');
+  assert.equal(c.posts.length, 2);
+  await c.click('协创');
+  await c.click('停止后续自动续跑');
+  assert.deepEqual(c.posts.at(-1)?.body, { mode: 'co_create', strategy: 'drain', turnId: 'current' });
+  assert.match(c.text, /已停止续跑，等待本轮结束/);
+  assert.doesNotMatch(c.text, /已中断/);
+  assert.equal(c.control.dispatchBlocked, true);
+}));
+
+for (const strategy of ['drain', 'interrupt_and_cancel', 'cancel', 'partial']) {
   test('409 handoff chooses ' + strategy + ' without implicit interruption', () => withConversation(async c => {
-    Object.assign(c.execution, { handoffRequired: true, canSwitchToAutonomous: false, activeCoCreateTasks: [{ taskId: 'A' }, { taskId: 'B' }] });
+    Object.assign(c.execution, { handoffRequired: true, canSwitchToAutonomous: false, activeCoCreateTasks: [
+      { taskId: 'A', title: 'Build', status: 'running' }, { taskId: 'B', title: 'Check', status: 'queued_workspace' }] });
     await c.click('自动');
-    assert.match(c.text, /当前有 2 个并行任务进行中/);
+    assert.match(c.text, /运行中 1 项 · 排队中 1 项.*Build.*Check/);
     assert.equal(c.posts.length, 1);
-    await c.click(strategy === 'drain' ? '等待排空后切自动' : strategy === 'cancel' ? '取消' : '暂停任务立即切自动');
-    assert.doesNotMatch(c.text, /交棒方式/);
+    if (strategy === 'partial') c.failInterrupt();
+    await c.click(strategy === 'drain' ? '等待当前任务完成后切自动' : strategy === 'cancel' ? '放弃切换' : '中断运行并取消排队后切自动');
+    assert.equal(c.root.findAllByProps({ className: 'turn-handoff' }).length, 0);
+    if (strategy === 'partial') {
+      assert.match(c.text, /已取消排队 · B.*未能确认停止 · A.*切换未完成/);
+      assert.doesNotMatch(c.text, /已中断|自动就绪/);
+      return;
+    }
+    if (strategy === 'interrupt_and_cancel') assert.match(c.text, /已中断 · A.*已取消排队 · B/);
     if (strategy === 'cancel') {
       assert.equal(c.posts.length, 1);
       assert.equal(c.control.dispatchBlocked, false);
     } else {
-      assert.deepEqual(c.posts[1].body, { mode: 'autonomous', strategy });
+      assert.deepEqual(c.posts[1].body, { mode: 'autonomous', strategy,
+        ...(strategy === 'interrupt_and_cancel' ? { taskIds: ['A', 'B'] } : {}) });
       assert.match(c.text, strategy === 'drain' ? /等待排空交棒中/ : /自动就绪/);
       assert.equal(c.control.dispatchBlocked, true);
     }
@@ -179,9 +223,9 @@ test('only contiguous verified batches fold; cards expand evidence, safe artifac
 
 for (const decision of ['approve', 'defer']) {
   test('gate ' + decision + ' keeps the prompt on failure, locks double-submits and reads back', () => withConversation(async c => {
-    c.data.turns = [turn(1, { status: 'needs_user', gate: { gateId: 'action:a/b', prompt: 'Proceed?' } })];
+    c.data.turns = [turn(1, { status: 'needs_user', gate: { gateId: 'action:a/b', kind: 'task_plan', supportedActions: ['approve', 'defer'], prompt: 'Proceed?' } })];
     await c.refresh();
-    const label = decision === 'approve' ? '批准继续' : '暂缓';
+    const label = decision === 'approve' ? '批准开始' : '暂缓';
     c.failWrites(true);
     await c.click(label);
     assert.match(c.text, /请重试.*Proceed/);
@@ -196,7 +240,7 @@ for (const decision of ['approve', 'defer']) {
     assert.equal(c.posts.length, 2);
     assert.deepEqual(c.posts[1], { path: '/api/loopx/goals/g/gates/action%3Aa%2Fb/resolve', body: { decision } });
     assert.doesNotMatch(c.text, /Proceed/);
-    assert.match(c.text, decision === 'approve' ? /已批准继续.*运行中/ : /已暂缓.*已暂停/);
+    assert.match(c.text, decision === 'approve' ? /已批准.*运行中/ : /已暂缓.*需确认/);
   }));
 }
 
@@ -244,13 +288,13 @@ test('a delayed snapshot cannot take the lease back from a newer SSE change', ()
 }));
 
 test('only the gate being submitted reports progress when multiple approvals are visible', () => withConversation(async c => {
-  c.data.turns = [turn(1, { status: 'needs_user', gate: { gateId: 'action:a/b', prompt: 'First?' } }),
-    turn(2, { status: 'needs_user', gate: { gateId: 'second', prompt: 'Second?' } })];
+  c.data.turns = [turn(1, { status: 'needs_user', gate: { gateId: 'action:a/b', kind: 'task', prompt: 'First?' } }),
+    turn(2, { status: 'needs_user', gate: { gateId: 'second', kind: 'task', prompt: 'Second?' } })];
   await c.refresh();
   const release = c.hold();
-  await c.click('批准继续');
+  await c.click('批准开始');
   assert.equal(c.text.match(/提交中/g)?.length, 1);
-  assert.ok(c.button('批准继续').props.disabled);
+  assert.ok(c.button('批准开始').props.disabled);
   await act(async () => { release(); await tick(); });
 }));
 
@@ -334,4 +378,71 @@ test('a legacy gate uses the supplied summary or a neutral decision label', () =
     turn(2, { status: 'needs_user', gate: { gateId: 'g2', prompt: 'Wait?' } })];
   await c.refresh();
   assert.match(c.text, /触发原因：Review.*Continue.*触发原因：需你拍板确认.*Wait/);
+}));
+
+for (const [kind, decision, label, receipt] of [
+  ['tool_approval', 'approve', '允许本次', '已批准'],
+  ['tool_approval', 'reject', '拒绝本次', '已拒绝本次'],
+  ['core_proposal', 'approve', '批准并应用', '已应用'],
+  ['input_request', 'answer', 'Main branch', '已提交回答'],
+  ['input_request', 'answer', '提交回答', '已提交回答'],
+  ['input_request', 'cancel', '取消回答', '已取消回答'],
+] as const) {
+  test(kind + ' · ' + label + ' sends only the advertised operation and displays the receipt', () => withConversation(async c => {
+    const freeText = label === '提交回答';
+    c.data.turns = [turn(1, { status: 'needs_user', gate: { gateId: 'request', prompt: 'Branch?', kind,
+      supportedActions: kind === 'input_request' ? ['answer', 'cancel'] : kind === 'core_proposal' ? ['approve'] : ['approve', 'reject'],
+      questions: [{ id: 'branch', question: 'Branch?', freeText, options: freeText ? [] : [{ label: 'Main branch', value: 'main' }] }],
+    } })];
+    await c.refresh();
+    assert.doesNotMatch(c.text, /暂缓|批准开始/);
+    if (freeText) {
+      assert.equal(c.button(label).props.disabled, true);
+      act(() => c.root.findByType('input').props.onChange({ target: { value: 'fix' } }));
+    }
+    await c.click(label);
+    assert.deepEqual(c.posts.map(p => p.body), [decision === 'answer' ? { decision, answers: { branch: [freeText ? 'fix' : 'main'] } } : { decision }]);
+    assert.ok(c.text.includes(receipt));
+    assert.doesNotMatch(c.text, /已暂缓/);
+  }));
+}
+
+test('multiple questions and legacy input open the actual child without posting a decision', () => withConversation(async c => {
+  for (const kind of ['input_request', 'question']) {
+    c.data.turns = [turn(1, { status: 'needs_user', threadId: 'source', gate: {
+      gateId: 'input:1', prompt: 'Explain', kind, supportedActions: kind === 'question' ? undefined : ['answer', 'cancel'],
+      questions: ['a', 'b'].map(id => ({ id, question: id, options: [], freeText: true })),
+    } })];
+    await c.refresh();
+    assert.doesNotMatch(c.text, /批准|暂缓|提交回答/);
+    await c.click('前往原会话回答');
+    assert.equal(c.child, 'source');
+    assert.equal(c.posts.length, 0);
+  }
+}));
+
+test('cancelled tasks and restricted tool options cannot imply pause or approval', () => withConversation(async c => {
+  c.data.turns = [turn(1, { status: 'cancelled', source: 'co_create' }),
+    turn(2, { status: 'paused', phase: 'cancelled', source: 'co_create' }), turn(3, { status: 'needs_user',
+    gate: { kind: 'tool_approval', gateId: 'approval:a', prompt: 'Command', supportedActions: ['reject'] } })];
+  await c.refresh();
+  assert.match(c.text, /已取消.*拒绝本次/);
+  assert.doesNotMatch(c.text, /已暂停|允许本次|暂缓/);
+  await c.click('拒绝本次');
+  assert.match(c.text, /已拒绝本次/);
+}));
+
+test('a legacy plan can still be deferred, while legacy tool and input gates never offer defer', () => withConversation(async c => {
+  c.data.turns = [turn(1, { status: 'needs_user', gate: { gateId: 'task:1', kind: 'task', prompt: 'Review' } })];
+  await c.refresh();
+  await c.click('暂缓');
+  assert.match(c.text, /已暂缓/);
+  for (const kind of ['approval', 'question', 'plan']) {
+    c.data.turns = [turn(2, { threadId: 'old', status: 'needs_user', gate: { gateId: 'input:old', kind, prompt: 'Old' } })];
+    await c.refresh();
+    assert.doesNotMatch(text(c.root.findByProps({ className: 'turn-gate' })), /暂缓|拒绝本次|取消回答/);
+    await c.click('前往原会话回答');
+    assert.equal(c.child, 'old');
+  }
+  assert.equal(c.posts.length, 1);
 }));

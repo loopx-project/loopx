@@ -45,13 +45,16 @@ export class ManagedGoals {
     return result.sessions;
   }
 
-  /** A registered employee's directory alone cannot exclude a writer on a different channel. */
-  async assertSoleWriter(session: Row) {
-    const reply = await coreJson(base + '?goal_id=' + encodeURIComponent(session.goal_id), {}, this.core);
+  // The unfiltered directory covers managed writers on every channel of this Goal.
+  async writers(goalId: string, instance?: string | null): Promise<Row[]> {
+    const reply = await coreJson(base + '?goal_id=' + encodeURIComponent(goalId), {}, this.core);
     if (reply?.ok !== true || !Array.isArray(reply.sessions)) throw invalid();
-    if (reply.sessions.some((s: Row) => s.goal_id === session.goal_id && s.goal_instance_id === session.goal_instance_id
-      && s.session_mode === 'managed_runtime' && s.status !== 'closed' && s.session_id !== session.session_id
-      && (s.active_turn_id || s.continue_goal))) {
+    return reply.sessions.filter((s: Row) => s.goal_id === goalId && (instance == null || s.goal_instance_id === instance)
+      && s.session_mode === 'managed_runtime' && s.status !== 'closed' && (s.active_turn_id || s.continue_goal));
+  }
+
+  async assertSoleWriter(session: Row) {
+    if ((await this.writers(session.goal_id, session.goal_instance_id)).some(s => s.session_id !== session.session_id)) {
       throw new HttpError(409, 'Another managed session owns this Goal', { code: 'managed_session_changed' });
     }
   }
@@ -80,12 +83,13 @@ export class ManagedGoals {
     return turn;
   }
 
-  async stop(session: Row) {
+  async stop(session: Row, interrupt: boolean) {
     await this.continuation(session, false, []);
     // Disabling continuation does not retire an already running writer.
     const fresh = (await this.sessions(session.goal_id, session.managed_agent_id)).find(s => s.session_id === session.session_id);
     if (!fresh || fresh.continue_goal || fresh.goal_instance_id !== session.goal_instance_id) throw invalid();
-    if (fresh.active_turn_id) {
+    if (fresh.active_turn_id && interrupt) {
+      if (fresh.active_turn_id !== session.active_turn_id) throw new HttpError(409, 'Core turn changed');
       const receipt = await coreJson(path(fresh) + '/turns/' + encodeURIComponent(fresh.active_turn_id) + '/interrupt',
         { body: {} }, this.core);
       if (receipt?.ok !== true || receipt.session_id !== fresh.session_id || receipt.turn_id !== fresh.active_turn_id
@@ -94,7 +98,9 @@ export class ManagedGoals {
       }
       const remaining = await this.sessions(session.goal_id, session.managed_agent_id);
       if (remaining.some(s => s.continue_goal || s.active_turn_id)) throw new HttpError(409, 'Core is still active');
+      return { outcome: receipt.status === 'interrupted' ? 'interrupted' : 'turn_finished' };
     }
+    return { outcome: 'continuation_stopped', active: fresh.active_turn_id ? fresh : undefined };
   }
 
   private readonly receipts = new Map<string, Row>();
@@ -147,13 +153,15 @@ export class ManagedGoals {
     return { goal, attention, quotaRow, auto, sessions: snapshots.map(s => s.session) };
   }
 
-  async resolve(goalId: string, id: string, approve: boolean) {
+  async resolve(goalId: string, id: string, decision: 'approve' | 'defer') {
     const endpoint = '/api/actions/' + encodeURIComponent(id);
     const { proposal } = await coreJson(endpoint, {}, this.core);
-    if (!proposal || proposal.proposal_id !== id || !actionGate(proposal, goalId)) throw new HttpError(409, 'Gate is no longer pending');
+    const approve = decision === 'approve';
+    if (!proposal || proposal.proposal_id !== id || !actionGate(proposal, goalId)?.supportedActions.includes(decision)) throw new HttpError(409, 'Gate is no longer pending');
     const result = await coreJson(endpoint + (approve ? '/apply' : '/defer'), { body: {} }, this.core);
     if (result?.proposal?.proposal_id !== id || result.proposal.status !== (approve ? 'applied' : 'deferred')) {
       throw new HttpError(409, 'Core did not confirm the decision');
     }
+    return result.proposal.status as 'applied' | 'deferred';
   }
 }

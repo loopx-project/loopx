@@ -1,4 +1,4 @@
-import type { GoalExecutionModeState, GoalInlineTurnsResponse, GoalModeRequest, GateDecision } from './loopx/goal-loop-turn';
+import type { GoalExecutionModeState, GoalInlineTurnsResponse, GoalModeRequest, GateDecision, GateOutcome, HandoffReceipt } from './loopx/goal-loop-turn';
 import type { GoalBinding, GoalPermission } from './loopx/launch';
 import { parseGoalDetail, type LoopxGoalDetail } from './loopx/goal-detail';
 import { LoopxStatusError } from './loopx/status';
@@ -2371,7 +2371,7 @@ export class Api {
     return this.request('POST', '/api/loopx/goals/' + encodeURIComponent(goalId) + '/permission', { permission });
   }
 
-  setGoalExecutionMode(goalId: string, input: GoalModeRequest): Promise<{ ok: true; execution: GoalExecutionModeState }> {
+  setGoalExecutionMode(goalId: string, input: GoalModeRequest): Promise<HandoffReceipt & { ok: true; execution: GoalExecutionModeState }> {
     return this.request('POST', `/api/loopx/goals/${encodeURIComponent(goalId)}/execution-mode`, input);
   }
 
@@ -2379,8 +2379,9 @@ export class Api {
     return this.request('POST', `/api/loopx/goals/${encodeURIComponent(goalId)}/turns/run-once`, { executor });
   }
 
-  resolveGoalGate(goalId: string, gateId: string, decision: GateDecision): Promise<{ ok: true; gateId: string; decision: GateDecision }> {
-    return this.request('POST', `/api/loopx/goals/${encodeURIComponent(goalId)}/gates/${encodeURIComponent(gateId)}/resolve`, { decision });
+  resolveGoalGate(goalId: string, gateId: string, decision: GateDecision, answers?: Record<string, string[]>):
+    Promise<{ ok: true; gateId: string; decision: GateDecision; outcome?: GateOutcome }> {
+    return this.request('POST', `/api/loopx/goals/${encodeURIComponent(goalId)}/gates/${encodeURIComponent(gateId)}/resolve`, { decision, answers });
   }
 
   // A2UI Goal Surfaces and monitoring loops. The daemon owns the data; a surface is layout that binds to it.

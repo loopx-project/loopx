@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, realpathSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { HttpError } from '../../errors.js';
 import type { StewardDispatchService, StewardTaskRecord } from '../../steward-dispatch.js';
@@ -36,7 +36,7 @@ type Lease = Pick<GoalExecutionModeState, 'mode' | 'leaseOwner' | 'drainingTarge
   once?: boolean;
   continueGoal?: boolean;
   operation?: string;
-  pause?: boolean;
+  interruptAndCancel?: boolean;
 };
 type Listener = (type: 'goal_execution_mode.changed' | 'goal_inline_turns.updated', data: Row) => void;
 const now = () => new Date().toISOString();
@@ -49,6 +49,7 @@ export class GoalExecution {
   private readonly file: string;
   private readonly leases = new Map<string, Lease>();
   private readonly listeners = new Set<Listener>();
+  private readonly resolving = new Set<string>();
   private readonly changing = new Set<string>();
   private readonly starting = new Map<string, TaskSummary[]>();
   private dispatch?: StewardDispatchService;
@@ -64,7 +65,9 @@ export class GoalExecution {
           : lease.mode === 'co_create' && (lease.leaseOwner === 'workbench'
             || (lease.leaseOwner === 'draining' && lease.drainingTargetMode === 'autonomous' && !!lease.operation));
         if (!valid) throw new Error('Invalid Goal lease');
-        this.leases.set(id, lease);
+        // Preserve an incomplete legacy handoff without replaying destructive operations.
+        const { pause, ...saved } = lease as Lease & { pause?: boolean };
+        this.leases.set(id, pause ? { ...saved, interruptAndCancel: true } : saved);
       }
     }
   }
@@ -97,14 +100,21 @@ export class GoalExecution {
 
   private tasks(id: string) { return this.dispatch?.goalTasks(id) ?? []; }
 
+  private independent(id: string, cwd?: string) {
+    const root = this.bindings.latest(id)?.binding.workspace;
+    if (!root || !cwd) return false;
+    try { return realpathSync(root) !== realpathSync(cwd); } catch { return false; }
+  }
+
   private active(id: string) {
-    const work = this.tasks(id).filter(t => !t.readonly && (t.status === 'running' || t.status === 'queued_workspace')).map(summary);
+    const work = this.tasks(id).filter(t => !t.readonly && (t.status === 'running' || t.status === 'queued_workspace')
+      && !this.independent(id, t.resolvedCwd || t.sourceCwd)).map(summary);
     for (const pending of this.starting.get(id) ?? []) if (!work.some(t => t.taskId === pending.taskId)) work.push(pending);
     return work;
   }
 
-  state(id: string): GoalExecutionModeState {
-    const { mode, leaseOwner, drainingTargetMode, activeAutoTurnId, activeAutoPhase, coreExecutor, updatedAt } = this.leases.get(id) ?? initial();
+  state(id: string, lease = this.leases.get(id) ?? initial()): GoalExecutionModeState {
+    const { mode, leaseOwner, drainingTargetMode, activeAutoTurnId, activeAutoPhase, coreExecutor, updatedAt } = lease;
     const current = this.bindings.latest(id);
     const availablePermissions = current && !current.binding.goalMissing ? this.permissionsFor?.(current.threadId) ?? [] : [];
     const changedAt = current?.binding.permissionChangedAt;
@@ -133,19 +143,29 @@ export class GoalExecution {
     return execution;
   }
 
-  assertWritable(id?: string, readonly = false, queued = false) {
-    if (!id || readonly) return;
-    const lease = this.leases.get(id);
-    if (lease?.mode === 'autonomous' || (!queued && lease?.drainingTargetMode === 'autonomous')) {
-      throw new HttpError(409, '请先切回「协创」再派发可写任务', { ok: false, code: 'goal_owned_by_autonomous_turn', goalId: id });
-    }
+  private conflict(id: string): never {
+    throw new HttpError(409, '请先切回「协创」再派发可写任务', { ok: false, code: 'goal_owned_by_autonomous_turn', goalId: id });
   }
 
-  // Hold admission across directory discovery, thread creation and the asynchronous startTurn call.
+  async assertWritable(id?: string, readonly = false, admitted = false, cwd?: string) {
+    if (!id || readonly || this.independent(id, cwd)) return;
+    const before = this.leases.get(id);
+    if (before?.leaseOwner === 'draining' && (!admitted || before.interruptAndCancel || before.sessionId)) this.conflict(id);
+    const binding = this.bindings.latest(id)?.binding;
+    const writers = await this.core.writers(id, binding?.goalInstanceId);
+    const current = this.leases.get(id);
+    if (writers.length || (current !== before && current?.leaseOwner !== 'workbench')) this.conflict(id);
+    // An old observation is not a durable grant. Retire it only at a write boundary.
+    if (current?.mode === 'autonomous') this.save(id, this.released(current));
+  }
+
+  // Reserve synchronously so a handoff sees work that is still preparing its directory.
   reserve(task?: StewardTaskRecord | null, queued = false) {
     const id = task?.returnRoute?.goalId;
     if (!id || !task || task.readonly) return;
-    this.assertWritable(id, false, queued);
+    if (this.independent(id, task.resolvedCwd || task.sourceCwd)) return;
+    const lease = this.leases.get(id);
+    if (lease?.leaseOwner === 'draining' && (!queued || lease.interruptAndCancel || lease.sessionId)) this.conflict(id);
     const entry = { ...summary(task), status: 'starting' };
     const pending = this.starting.get(id) ?? [];
     pending.push(entry);
@@ -168,48 +188,88 @@ export class GoalExecution {
     try { return await act(); } finally { this.changing.delete(id); }
   }
 
-  async switch(id: string, input: Row, once = false, agent?: string) {
-    const { mode = once ? 'autonomous' : undefined, strategy = 'check', executor, continueGoal } = input;
-    if (!['co_create', 'autonomous'].includes(mode) || !['check', 'drain', 'pause_and_switch'].includes(strategy)
+  private released(lease: Lease): Lease {
+    return { ...initial(), agent: lease.agent, coreExecutor: lease.coreExecutor, routes: lease.routes };
+  }
+
+  private project(lease: Lease, sessions: Row[]): Lease {
+    if (lease.leaseOwner === 'draining') return lease;
+    const live = sessions.find(s => s.active_turn_id || s.continue_goal);
+    if (!live) return lease.mode === 'autonomous' ? this.released(lease) : lease;
+    const same = live.session_id === lease.sessionId && live.goal_instance_id === lease.instance;
+    return { ...(same ? lease : initial()), mode: 'autonomous', leaseOwner: 'core_turn',
+      sessionId: live.session_id, instance: live.goal_instance_id, agent: live.managed_agent_id,
+      coreExecutor: live.executor_endpoint_id ?? live.agent_id, activeAutoTurnId: live.active_turn_id ?? null,
+      activeAutoPhase: live.active_turn_id ? live.status : null, continueGoal: !!live.continue_goal,
+      routes: live.continuation_reply_routes ?? lease.routes };
+  }
+
+  async switch(id: string, input: Row, once = false, agent?: string): Promise<GoalExecutionModeState &
+    Partial<Awaited<ReturnType<StewardDispatchService['interruptAndCancel']>>> & { outcome?: string }> {
+    const { mode = once ? 'autonomous' : undefined, executor, continueGoal } = input;
+    const strategy = input.strategy === 'pause_and_switch' ? 'interrupt_and_cancel' : input.strategy ?? 'check';
+    const strategies = mode === 'co_create' ? ['check', 'drain', 'interrupt'] : ['check', 'drain', 'interrupt_and_cancel'];
+    if (!['co_create', 'autonomous'].includes(mode) || !strategies.includes(strategy)
       || (executor !== undefined && (typeof executor !== 'string' || !/^[\w.-]{1,80}$/.test(executor)))
       || (continueGoal !== undefined && typeof continueGoal !== 'boolean')) throw new HttpError(400, 'Invalid execution mode');
     return this.exclusive(id, async () => {
-      const old = this.leases.get(id) ?? initial();
+      let old = this.leases.get(id) ?? initial();
       if (mode === 'co_create') {
-        if (old.sessionId) {
-          const session = await this.current(id, old);
-          await this.core.stop(session);
+        if (!old.sessionId && old.leaseOwner !== 'draining') {
+          old = this.project(old, await this.core.writers(id, this.bindings.latest(id)?.binding.goalInstanceId));
         }
-        return this.save(id, { ...initial(), agent: old.agent, coreExecutor: old.coreExecutor, routes: old.routes });
+        if (!old.sessionId) return this.save(id, this.released(old));
+        const session = await this.current(id, old);
+        if (input.turnId !== undefined && input.turnId !== session.active_turn_id) throw new HttpError(409, 'Core turn changed');
+        const { active, outcome } = await this.core.stop(session, strategy === 'interrupt');
+        const next = active ? { ...this.project({ ...old, leaseOwner: 'core_turn' }, [active]),
+          drainingTargetMode: 'co_create' as const, once: true } : this.released(old);
+        return { ...this.save(id, next), outcome };
       }
       if (old.mode === 'autonomous') {
-        if (!once) {
-          if ((executor && executor !== old.coreExecutor) || (continueGoal !== undefined && old.continueGoal !== continueGoal)) {
+        const session = await this.current(id, old);
+        old = this.project(old, [session]);
+        if (old.mode === 'autonomous') {
+          if (old.drainingTargetMode || (executor && executor !== old.coreExecutor)
+            || (continueGoal !== undefined && old.continueGoal !== continueGoal)) {
             throw new HttpError(409, 'Switch to co-create before changing executor or continuation');
           }
-          return this.state(id);
+          if (!once) return this.state(id, old);
+          if (session.active_turn_id) throw new HttpError(409, 'Core turn busy');
+          const turn = await this.core.submit(session, randomUUID());
+          return this.save(id, { ...old, activeAutoTurnId: turn.turn_id, activeAutoPhase: turn.status });
         }
-        const session = await this.current(id, old);
-        if (session.active_turn_id || (executor && executor !== old.coreExecutor)) throw new HttpError(409, 'Core turn busy or executor changed');
-        const turn = await this.core.submit(session, randomUUID());
-        return this.save(id, { ...old, activeAutoTurnId: turn.turn_id, activeAutoPhase: turn.status });
       }
-      const execution = this.state(id);
+      const execution = this.state(id, old);
+      if (strategy === 'interrupt_and_cancel' && input.taskIds !== undefined) {
+        const ids = input.taskIds;
+        if (!Array.isArray(ids) || ids.some(v => typeof v !== 'string')) throw new HttpError(400, 'Invalid task selection');
+        if (ids.length !== execution.activeCoCreateTasks.length || execution.activeCoCreateTasks.some(t => !ids.includes(t.taskId))) {
+          throw new HttpError(409, 'Handoff tasks changed', { code: 'handoff_required', execution });
+        }
+      }
       if (execution.handoffRequired && (once || strategy === 'check')) {
-        throw new HttpError(409, '请等待派工排空或暂停任务后切自动', { ok: false, code: 'handoff_required', execution });
+        throw new HttpError(409, '请选择如何处理运行中和排队中的任务', { ok: false, code: 'handoff_required', execution });
       }
-      if (old.sessionId || (once && old.leaseOwner === 'draining')) throw new HttpError(409, 'Release the previous handoff first');
+      if (old.leaseOwner === 'draining') throw new HttpError(409, 'Release the previous handoff first');
       const lease: Lease = { ...old, leaseOwner: 'draining', drainingTargetMode: 'autonomous', once,
         agent: agent ?? this.preferred(id), coreExecutor: executor ?? old.coreExecutor,
-        continueGoal: !once && (continueGoal ?? true), pause: strategy === 'pause_and_switch', operation: randomUUID() };
+        continueGoal: !once && (continueGoal ?? true), interruptAndCancel: strategy === 'interrupt_and_cancel', operation: randomUUID() };
       this.save(id, lease);
+      let receipt;
       try {
-        if (strategy === 'pause_and_switch') await this.dispatch?.pauseGoalTasks(id);
+        if (lease.interruptAndCancel) {
+          if (!this.dispatch) throw new HttpError(503, 'Dispatch unavailable');
+          receipt = await this.dispatch.interruptAndCancel(execution.activeCoCreateTasks);
+          if (receipt.failedTaskIds.length || this.active(id).length) throw new HttpError(409, 'Handoff incomplete');
+        }
         if (this.active(id).length) return this.state(id);
-        return await this.start(id, lease);
+        return { ...await this.start(id, lease), ...receipt };
       } catch (err) {
         // A lost acknowledgement may hide a live writer. Only a confirmed stop can release its fence.
         if (!this.leases.get(id)?.sessionId) this.save(id, old);
+        if (receipt) throw new HttpError(409, 'Handoff incomplete', {
+          ok: false, code: 'handoff_incomplete', execution: this.state(id), ...receipt });
         throw err;
       }
     });
@@ -260,7 +320,7 @@ export class GoalExecution {
             }
             return;
           }
-          if (lease.pause && this.active(id).length) await this.dispatch?.pauseGoalTasks(id);
+          if (lease.interruptAndCancel) return;
           if (!this.active(id).length) await this.start(id, lease);
           return;
         }
@@ -272,64 +332,65 @@ export class GoalExecution {
   }
 
   private observe(id: string, lease: Lease, session: Row) {
-    const activeAutoTurnId = session.active_turn_id ?? null;
-    const activeAutoPhase = activeAutoTurnId ? session.status : null;
-    if (lease.once && session.active_turn_id === null && !session.continue_goal) {
-      this.save(id, { ...initial(), agent: lease.agent, routes: lease.routes, coreExecutor: lease.coreExecutor });
-    } else if (lease.activeAutoTurnId !== activeAutoTurnId || lease.activeAutoPhase !== activeAutoPhase) {
-      this.save(id, { ...lease, activeAutoTurnId, activeAutoPhase });
-    }
+    if (this.leases.get(id) !== lease) return;
+    const next = this.project(lease, [session]);
+    if (next.mode !== lease.mode || next.activeAutoTurnId !== lease.activeAutoTurnId
+      || next.activeAutoPhase !== lease.activeAutoPhase || next.continueGoal !== lease.continueGoal) this.save(id, next);
   }
 
   async inline(id: string, manager: ThreadManager) {
     const before = this.leases.get(id);
     const { goal, attention, quotaRow, auto, sessions } = await this.core.inline(id, this.preferred(id));
-    // Never let an old read undo a concurrent handoff.
-    if (this.leases.get(id) === before && !this.changing.has(id) && before?.leaseOwner !== 'draining') {
-      const live = sessions.find(s => s.active_turn_id || s.continue_goal);
-      const current = before?.sessionId && sessions.find(s => s.session_id === before.sessionId && s.goal_instance_id === before.instance);
-      if (live && !current) {
-        this.save(id, { ...initial(), mode: 'autonomous', leaseOwner: 'core_turn', sessionId: live.session_id,
-          agent: live.managed_agent_id, instance: live.goal_instance_id, coreExecutor: live.executor_endpoint_id ?? live.agent_id,
-          activeAutoTurnId: live.active_turn_id, activeAutoPhase: live.active_turn_id ? live.status : null,
-          routes: live.continuation_reply_routes, continueGoal: !!live.continue_goal });
-      } else if (current && before && (!live || live === current)) this.observe(id, before, current);
-    }
-    const co = this.tasks(id).map(task => workbenchTurn(task, manager, this.dispatch!.taskTokens(task)));
-    return { ok: true, goalId: id, execution: this.state(id), ...mergeTurns(goal, attention, quotaRow, auto, co) };
+    const execution = this.leases.get(id) === before && !this.changing.has(id)
+      ? this.state(id, this.project(before ?? initial(), sessions)) : this.state(id);
+    const co = this.tasks(id).map(task => {
+      const turn = workbenchTurn(task, manager, this.dispatch!.taskTokens(task));
+      if (turn.gate?.kind === 'task_plan' && execution.leaseOwner !== 'workbench' && !task.readonly
+        && !this.independent(id, task.resolvedCwd || task.sourceCwd) && task.workspacePolicy !== 'new') {
+        turn.gate.supportedActions = turn.gate.supportedActions.filter(action => action !== 'approve');
+      }
+      return turn;
+    });
+    return { ok: true, goalId: id, execution, ...mergeTurns(goal, attention, quotaRow, auto, co) };
   }
 
   async resolve(id: string, gateId: string, input: Row, manager: ThreadManager) {
-    const { decision, note } = input;
-    if (!['approve', 'defer'].includes(decision) || (note !== undefined && typeof note !== 'string')) throw new HttpError(400, 'Invalid gate decision');
-    const approve = decision === 'approve';
+    const { decision, note, answers } = input;
+    const invalid = () => new HttpError(400, 'Unsupported gate decision');
+    if (note !== undefined && typeof note !== 'string') throw invalid();
     const key = gateId.slice(gateId.indexOf(':') + 1);
     const stale = () => new HttpError(409, 'Gate is no longer pending', { code: 'gate_not_pending' });
-    if (gateId.startsWith('action:')) {
-      const { auto } = await this.core.inline(id, this.preferred(id));
-      if (!auto.some(t => t.gate?.gateId === gateId)) throw stale();
-      await this.core.resolve(id, key, approve);
-    } else {
-      const task = this.tasks(id).find(t => workbenchGate(t, manager)?.gateId === gateId);
-      if (!task || !this.dispatch) throw stale();
-      if (gateId.startsWith('task:')) {
-        if (approve) await this.dispatch.approvePlan(task.id);
-        else this.dispatch.deferTask(task, note);
-      } else if (gateId.startsWith('approval:')) {
-        const approval = manager.listPendingApprovals().find(a => a.approvalId === key);
-        if (approve && task.readonly) this.assertWritable(id);
-        const option = approval?.options.find(o => o.kind === (approve ? 'allow_once' : 'reject_once'));
-        if (!option || !manager.resolveApproval(key, { optionId: option.optionId })) throw stale();
+    if (this.resolving.has(gateId)) throw stale();
+    this.resolving.add(gateId);
+    try {
+      let outcome: 'approved' | 'rejected' | 'answered' | 'cancelled' | 'deferred' | 'applied';
+      if (gateId.startsWith('action:')) {
+        const { auto } = await this.core.inline(id, this.preferred(id));
+        const gate = auto.find(t => t.gate?.gateId === gateId)?.gate;
+        if (!gate) throw stale();
+        if ((decision !== 'approve' && decision !== 'defer') || !gate.supportedActions.includes(decision)) throw invalid();
+        outcome = await this.core.resolve(id, key, decision);
       } else {
-        const pending = manager.inputs.listPending().find(i => i.inputId === key);
-        const q = pending?.request.questions[0];
-        if (!pending || !q || pending.request.questions.length !== 1) throw new HttpError(409, 'Answer in the original thread');
-        const answer = pending.request.kind === 'plan' && q.options.length === 1 ? q.options[0].value : note;
-        if (approve && !answer) throw new HttpError(400, 'A specific answer is required');
-        if (!manager.inputs.answer(key, approve ? { answers: { [q.id]: [answer] } } : { cancelled: true }, true)) throw stale();
+        const task = this.tasks(id).find(t => workbenchGate(t, manager)?.gateId === gateId);
+        const gate = task && workbenchGate(task, manager);
+        if (!task || !gate || !this.dispatch) throw stale();
+        if (!gate.supportedActions.includes(decision)) throw invalid();
+        if (gate.kind === 'task_plan') {
+          if (decision === 'approve') await this.dispatch.approvePlan(task.id);
+          else this.dispatch.deferTask(task, note);
+          outcome = decision === 'approve' ? 'approved' : 'deferred';
+        } else if (gate.kind === 'tool_approval') {
+          const approval = manager.listPendingApprovals().find(a => a.approvalId === key);
+          const option = approval?.options.find(o => o.kind === (decision === 'approve' ? 'allow_once' : 'reject_once'));
+          if (!option || !manager.resolveApproval(key, { optionId: option.optionId })) throw stale();
+          outcome = decision === 'approve' ? 'approved' : 'rejected';
+        } else {
+          if (!manager.inputs.answer(key, decision === 'answer' ? { answers } : { cancelled: true }, true)) throw stale();
+          outcome = decision === 'answer' ? 'answered' : 'cancelled';
+        }
       }
-    }
-    this.changed(id);
-    return { ok: true, gateId, decision };
+      this.changed(id);
+      return { ok: true, gateId, decision, outcome };
+    } finally { this.resolving.delete(gateId); }
   }
 }

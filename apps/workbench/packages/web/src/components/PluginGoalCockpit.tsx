@@ -217,6 +217,13 @@ export function PluginGoalCockpit(props: Props) {
       }}><IconQuote size={14} />{t('pluginEmbed.discuss')}</button>}
     </nav>}
     {latest && !control.gate && <p className="plugin-result" title={latest}>{latest}</p>}
-    {section === 'overview' && control.gate && control.feed.goalId === goalId && <div className="turn-stack"><TurnGate item={control.gate} control={control} /></div>}
+    {section === 'overview' && control.gate && control.feed.goalId === goalId && <div className="turn-stack"><TurnGate key={control.gate.gate?.gateId}
+      item={control.gate} control={control} onOpenChildThread={id => {
+        const child = threads.find(t => t.id === id);
+        if (child) onChat(control.feed.goalId, child);
+        else void control.feed.api.thread(id).then(thread => {
+          if (current.current.goalId === goalId && current.current.control.feed === control.feed) onChat(control.feed.goalId, thread);
+        }).catch(() => void control.feed.refresh());
+      }} /></div>}
   </>;
 }

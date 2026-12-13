@@ -30,13 +30,13 @@ export function useGoalTurns(api: Api, goalId: string | null, token: string | un
   const executor = (auto && execution?.coreExecutor) || picker.choice || execution?.coreExecutor || undefined;
   const turns = snapshot?.turns ?? [];
   useEffect(() => {
-    if (!state.receipt || turns.some(item => item.gate?.gateId === state.receipt?.gateId)) return;
+    if (!state.receipt || turns.some(item => item.gate?.gateId === state.receipt?.gateId && !item.gate?.approvalDeferred)) return;
     const timer = setTimeout(feed.clearReceipt, 4000);
     return () => clearTimeout(timer);
   }, [feed, turns, state.receipt]);
   const gate = turns.find(item => item.status === 'needs_user' && item.gate && item.gate.gateId !== state.receipt?.gateId);
   const blocked = !!pending || !!readFailed;
-  const canRun = auto && !blocked && !draining && !running && !gate && !execution.activeCoCreateTasks.length;
+  const canRun = auto && !handoff && !blocked && !draining && !running && !gate && !execution.activeCoCreateTasks.length;
   const dispatchBlocked = !!goalId && (blocked || !snapshot || draining || auto || execution?.leaseOwner === 'core_turn' || !!handoff);
   return { ...state, feed, auto, draining, running, blocked, dispatchBlocked, turns, gate, picker, executor,
     run: canRun ? () => feed.run(executor) : undefined };
@@ -101,9 +101,14 @@ export function GoalLoopTurnStrip({ control, onOpenTurn, permissionSignal }: {
   control: GoalTurns; onOpenTurn?: (id: string) => void;
 }) {
   const { feed, snapshot, pending, blocked, draining, running, auto, turns, error, handoff,
-    readFailed, receipt, picker, executor, run, gate } = control;
+    readFailed, receipt, handoffReceipt, picker, executor, run, gate } = control;
   const [details, setDetails] = useState(false);
   const state = snapshot?.execution;
+  const returning = state?.drainingTargetMode === 'co_create';
+  const tasks = state?.activeCoCreateTasks ?? [];
+  const queued = tasks.filter(task => task.status === 'queued_workspace');
+  const active = tasks.filter(task => task.status !== 'queued_workspace');
+  const preview = (list: typeof tasks) => list.slice(0, 3).map(task => task.title).join(' · ');
   const budget = snapshot?.budget;
   const percent = budget && tokenPercent(budget);
   const stops = budget?.stopConditions ?? [];
@@ -118,8 +123,11 @@ export function GoalLoopTurnStrip({ control, onOpenTurn, permissionSignal }: {
         <TurnPermission key={state.permission} control={control} openSignal={permissionSignal} />
         {!auto && !draining && picker.options.length > 0 &&
           <ManagedExecutorPicker {...picker} selected={executor} disabled={blocked || !!handoff} />}
-        {draining ? <><span className="turn-wait" role="status">{t('turns.draining')}</span>
-          <button type="button" disabled={blocked} onClick={() => void feed.switchMode({ mode: 'co_create' })}>{t('common.cancel')}</button></>
+        {draining ? <><span className="turn-wait" role="status">{t(returning ? 'turns.finishing' : 'turns.draining')}</span>
+          {returning ? <button type="button" disabled={blocked} onClick={() => void feed.switchMode({
+            mode: 'co_create', strategy: 'interrupt', turnId: state.activeAutoTurnId ?? undefined,
+          })}>{t('turns.interrupt')}</button> :
+            <button type="button" disabled={blocked} onClick={() => void feed.switchMode({ mode: 'co_create' })}>{t('turns.withdraw')}</button>}</>
           : auto && <div className="turn-auto-actions">
             <span className={gate ? 'turn-wait' : running ? 'turn-live' : 'turn-ready'} role="status">
               {t(gate ? 'turns.needs_user' : running ? 'turns.active' : 'turns.ready')}
@@ -144,12 +152,34 @@ export function GoalLoopTurnStrip({ control, onOpenTurn, permissionSignal }: {
       {stops.map((stop, i) => <div key={i}>{stop}</div>)}
     </div>}
     {state && handoff && <div className="turn-handoff" role="group" aria-label={t('turns.handoff')}>
-      <strong><IconAlertTriangle size={15} />{t('turns.parallel', state.activeCoCreateTasks.length)}</strong>
-      <button type="button" disabled={blocked} className="turn-primary"
-        onClick={() => void feed.switchMode({ ...handoff, strategy: 'drain' })}>{t('turns.drain')}</button>
-      <button type="button" disabled={blocked} className="turn-secondary"
-        onClick={() => void feed.switchMode({ ...handoff, strategy: 'pause_and_switch' })}>{t('turns.pauseSwitch')}</button>
-      <button type="button" disabled={!!pending} onClick={feed.cancel}>{t('common.cancel')}</button>
+      {handoff.mode === 'autonomous' ? <>
+        <strong><IconAlertTriangle size={15} />{t('turns.parallel', active.length, queued.length)}</strong>
+        <div className="turn-affected">
+          {active.length > 0 && <div>{t('turns.running')} · {preview(active)}</div>}
+          {queued.length > 0 && <div>{t('turns.queued')} · {preview(queued)}</div>}
+        </div>
+        <button type="button" disabled={blocked} className="turn-primary"
+          onClick={() => void feed.switchMode({ ...handoff, strategy: 'drain' })}>{t('turns.drain')}</button>
+        <button type="button" disabled={blocked} className="turn-secondary"
+          onClick={() => void feed.switchMode({ ...handoff, strategy: 'interrupt_and_cancel', taskIds: tasks.map(t => t.taskId) })}>{t('turns.cancelSwitch')}</button>
+      </> : <>
+        <button type="button" disabled={blocked} className="turn-primary"
+          onClick={() => void feed.switchMode({ ...handoff, strategy: 'drain' })}>{t('turns.stopNext')}</button>
+        <button type="button" disabled={blocked} className="turn-secondary"
+          onClick={() => void feed.switchMode({ ...handoff, strategy: 'interrupt' })}>{t('turns.interrupt')}</button>
+      </>}
+      <button type="button" disabled={!!pending} onClick={feed.cancel}>{t('turns.withdraw')}</button>
+    </div>}
+    {handoffReceipt && !pending && <div role="status">
+      {handoffReceipt.outcome && !returning && t(`turns.${handoffReceipt.outcome}`)}
+      {(['interruptedTaskIds', 'cancelledTaskIds', 'failedTaskIds'] as const).map(key => {
+        const ids = handoffReceipt[key];
+        return Array.isArray(ids) && ids.map(id => {
+          const title = turns.find(turn => turn.id === 'co_create:' + id)?.title;
+          return <div className="turn-receipt" key={key + id}>{t(`turns.${key}`)} · {id}
+            {title && <span title={title}>{title}</span>}</div>;
+        });
+      })}
     </div>}
     {recent && recent.length > 0 && <div className="turn-recent">{recent.map(item =>
       <button key={item.id} type="button" onClick={() => onOpenTurn?.(item.id)}>
@@ -157,7 +187,7 @@ export function GoalLoopTurnStrip({ control, onOpenTurn, permissionSignal }: {
       </button>)}</div>}
     {readFailed && <div role="alert">{t('turns.readFailed')} <button type="button" onClick={() => void feed.refresh()}>{t('common.retry')}</button></div>}
     {control.permissionUnavailable && <div role="status">{t('turns.permissionLegacy')}</div>}
-    {error && <div role="alert">{error}</div>}
-    {receipt && <div role="status">{t(receipt.decision === 'approve' ? 'turns.approved' : 'turns.deferred')}</div>}
+    {error && !(handoffReceipt && pending) && <div role="alert">{error}</div>}
+    {receipt && <div role="status">{t(receipt.outcome === 'cancelled' ? 'turns.answerCancelled' : `turns.${receipt.outcome}`)}</div>}
   </section>;
 }

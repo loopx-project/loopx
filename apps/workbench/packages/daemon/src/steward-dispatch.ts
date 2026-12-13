@@ -1553,15 +1553,34 @@ export class StewardDispatchService {
     if (!result.changes) throw new HttpError(409, 'Approval is no longer pending');
   }
 
-  async pauseGoalTasks(goalId: string) {
-    const tasks = this.goalTasks(goalId).filter(t => !t.readonly);
-    // Retire the FIFO waiters before interrupting a holder, which can wake the next waiter.
+  async interruptAndCancel(tasks: { taskId: string; status: string; threadId: string | null }[]) {
+    const interruptedTaskIds: string[] = [], cancelledTaskIds: string[] = [], failedTaskIds: string[] = [];
     const now = new Date().toISOString();
-    this.deps.store.db.prepare(`UPDATE steward_tasks SET status = 'cancelled', settled_at = ?, updated_at = ?
-      WHERE parent_goal_id = ? AND readonly = 0 AND status = 'queued_workspace'`).run(now, now, goalId);
-    const threads = new Set(tasks.flatMap(t => t.status === 'running' && t.threadId ? [t.threadId] : []));
-    await Promise.all([...threads].map(t => this.agentInterrupt(t)));
-    this.deps.loopx?.execution?.changed(goalId);
+    // Retire only the confirmed FIFO waiters before an interrupt can wake the queue.
+    const cancel = this.deps.store.db.prepare(`UPDATE steward_tasks SET status = 'cancelled', settled_at = ?, updated_at = ?
+      WHERE id = ? AND readonly = 0 AND status = 'queued_workspace'`);
+    for (const { taskId, status } of tasks) {
+      if (status !== 'queued_workspace') continue;
+      try {
+        if (cancel.run(now, now, taskId).changes) cancelledTaskIds.push(taskId);
+        else failedTaskIds.push(taskId);
+      } catch { failedTaskIds.push(taskId); }
+    }
+    for (const { taskId, threadId, status } of tasks) {
+      if (status === 'queued_workspace') continue;
+      const task = threadId && this.latestTaskForThread(threadId);
+      if (!threadId || !task || task.id !== taskId || task.status !== 'running' || task.readonly) {
+        failedTaskIds.push(taskId);
+        continue;
+      }
+      try {
+        const result = await this.agentInterrupt(threadId);
+        if (result.wasRunning && result.taskId === taskId && this.getTask(taskId)?.status === 'cancelled') {
+          interruptedTaskIds.push(taskId);
+        } else failedTaskIds.push(taskId);
+      } catch { failedTaskIds.push(taskId); }
+    }
+    return { interruptedTaskIds, cancelledTaskIds, failedTaskIds };
   }
 
   listTasks(opts: {
@@ -1955,6 +1974,17 @@ export class StewardDispatchService {
     throw new HttpError(400, 'no_available_agent');
   }
 
+  private async checkWorkspace(task: StewardTaskRecord) {
+    const id = task.returnRoute?.goalId;
+    const owner = this.deps.loopx?.execution;
+    if (!owner || !id || task.readonly) return;
+    if (!task.threadId && task.workspacePolicy === 'new') {
+      const ws = await this.resolveWorkspaceForTask(task.sourceCwd, task.workspacePolicy, false);
+      if (ws.useWorktree) return;
+    }
+    await owner.assertWritable(id, false, false, task.resolvedCwd || task.sourceCwd);
+  }
+
   private async resolveWorkspaceForTask(
     sourceCwd: string,
     policy: StewardWorkspacePolicy,
@@ -2078,6 +2108,10 @@ export class StewardDispatchService {
             effort: task.effort,
           });
 
+      // An admitted writer can finish during a drain. Cancellation can retire a waiter while Core is being read.
+      await this.deps.loopx?.execution?.assertWritable(task.returnRoute?.goalId, task.readonly, true, thread.cwd);
+      const current = opts.wasQueued && this.getTask(task.id);
+      if (current && current.status !== 'queued_workspace') return { task: current, turnId: null, queuedId: null };
       const projectMemoryContext =
         !targetThreadId && !this.skipMemoryTasks.has(task.id) && this.projectMemoryProvider
           ? this.projectMemoryProvider(thread.worktree?.of ?? task.sourceCwd)
@@ -2269,7 +2303,6 @@ export class StewardDispatchService {
       if (!title) throw new HttpError(400, 'task_title_required');
       if (!objective) throw new HttpError(400, 'task_objective_required');
       const readonly = item.readonly === true || item.permissionMode === 'read_only';
-      this.deps.loopx?.execution?.assertWritable(returnRoute?.goalId, readonly);
       const doneWhen = normalizeDoneWhen(item.doneWhen, readonly);
       const ownerStep = normalizeOwnerStep(item.ownerStep);
       if (ownerStep) ownerSteps.add(ownerStep);
@@ -2288,18 +2321,7 @@ export class StewardDispatchService {
       const agent = resolved.agent;
       const permissionMode = resolved.permissionMode;
       // Validate permission compatibility before persisting any task row.
-      const mode = this.permissionModeFor(agent, readonly, permissionMode);
-      if (permissionCeiling) {
-        // Selection can await adapter discovery. Recheck the binding and real path before admission.
-        const binding = returnRoute?.parentThreadId && this.deps.loopx?.binding(returnRoute.parentThreadId);
-        if (!binding || binding.goalId !== returnRoute?.goalId || binding.permission !== permissionCeiling) {
-          throw new HttpError(409, 'goal_permission_changed');
-        }
-        if (!isWithinWorkdirs(sourceCwd, [binding.workspace])) throw new HttpError(403, 'cwd_outside_goal_workspace');
-        if ((permissionCeiling === 'read_only' && !readonly) || (permissionCeiling !== 'full_access' && mode === 'full_access')) {
-          throw new HttpError(403, 'permission_escalation_denied');
-        }
-      }
+      if (!permissionCeiling) this.permissionModeFor(agent, readonly, permissionMode);
 
       const taskId = `task_${randomUUID().slice(0, 12)}`;
       if (item.skipProjectMemory === true) {
@@ -2346,7 +2368,21 @@ export class StewardDispatchService {
     }
 
     const requiresApproval = input.requireApproval === true || ownerSteps.size > 0;
-    this.deps.loopx?.execution?.assertWritable(returnRoute?.goalId, prepared.every(t => t.readonly));
+    for (const task of prepared) await this.checkWorkspace(task);
+    if (permissionCeiling) {
+      // Both agent selection and live workspace admission await I/O. Validate the binding last.
+      const binding = returnRoute?.parentThreadId && this.deps.loopx?.binding(returnRoute.parentThreadId);
+      if (!binding || binding.goalId !== returnRoute?.goalId || binding.permission !== permissionCeiling) {
+        throw new HttpError(409, 'goal_permission_changed');
+      }
+      for (const task of prepared) {
+        if (!isWithinWorkdirs(task.sourceCwd, [binding.workspace])) throw new HttpError(403, 'cwd_outside_goal_workspace');
+        const mode = this.permissionModeFor(task.agent, task.readonly, task.permissionMode);
+        if ((permissionCeiling === 'read_only' && !task.readonly) || (permissionCeiling !== 'full_access' && mode === 'full_access')) {
+          throw new HttpError(403, 'permission_escalation_denied');
+        }
+      }
+    }
     for (const task of prepared) {
       this.insertTask(task);
     }
@@ -2428,6 +2464,7 @@ export class StewardDispatchService {
     for (const task of tasks) {
       const ov = overrideById.get(task.id);
       if (!ov) {
+        await this.checkWorkspace(task);
         prepared.push(task);
         continue;
       }
@@ -2455,7 +2492,6 @@ export class StewardDispatchService {
       const workspacePolicy = ov.workspace
         ? normalizeWorkspacePolicy(ov.workspace, readonly)
         : normalizeWorkspacePolicy(task.workspacePolicy, readonly);
-      this.deps.loopx?.execution?.assertWritable(task.returnRoute?.goalId, readonly);
       const updated: StewardTaskRecord = {
         ...task,
         readonly,
@@ -2466,6 +2502,7 @@ export class StewardDispatchService {
         workspacePolicy,
         updatedAt: now,
       };
+      await this.checkWorkspace(updated);
       this.deps.store.db
         .prepare(
           `UPDATE steward_tasks
@@ -2547,7 +2584,6 @@ export class StewardDispatchService {
     const objective = (input.objective ?? input.message ?? '').trim();
     const title = (input.title ?? objective.split('\n')[0]?.slice(0, 60) ?? '').trim();
     const readonly = input.readonly === true || input.permissionMode === 'read_only';
-    this.deps.loopx?.execution?.assertWritable(returnRoute?.goalId, readonly);
     if (input.mode === 'spawn') {
       if (!objective) throw new HttpError(400, 'task_objective_required');
       if (!title) throw new HttpError(400, 'task_title_required');
@@ -2718,7 +2754,7 @@ export class StewardDispatchService {
       const prior = this.latestTaskForThread(thread.id);
       const targetGoal = prior?.returnRoute?.goalId ?? this.deps.loopx?.binding(thread.id)?.goalId;
       if (targetGoal && returnRoute?.goalId && targetGoal !== returnRoute.goalId) throw new HttpError(409, 'parent_goal_mismatch');
-      this.deps.loopx?.execution?.assertWritable(targetGoal, readonly && prior?.readonly === true);
+      await this.deps.loopx?.execution?.assertWritable(targetGoal, readonly && prior?.readonly === true, false, thread.cwd);
       if (permissionMode) {
         this.permissionModeFor(thread.agent, readonly, permissionMode);
       }
@@ -2820,7 +2856,7 @@ export class StewardDispatchService {
         promotedAt: null,
         supervisionFenced: false,
       };
-      this.deps.loopx?.execution?.assertWritable(task.returnRoute?.goalId, readonly);
+      await this.checkWorkspace(task);
       this.insertTask(task);
 
       if (ownerStep || input.requireApproval === true) {
@@ -2914,7 +2950,8 @@ export class StewardDispatchService {
     }
     const task = this.latestTaskForThread(threadId);
     const binding = this.deps.loopx?.binding(threadId);
-    if (binding) this.deps.loopx?.execution?.assertWritable(binding.goalId, binding.permission === 'read_only');
+    if (binding) await this.deps.loopx?.execution?.assertWritable(binding.goalId, binding.permission === 'read_only', false, thread.cwd);
+    if (task) await this.checkWorkspace(task);
     const release = this.deps.loopx?.execution?.reserve(task);
     try {
       const started = await this.deps.manager.startTurn(threadId, {
@@ -2923,7 +2960,7 @@ export class StewardDispatchService {
         ...(input.expectedLastTurnId !== undefined ? { expectedLastTurnId: input.expectedLastTurnId } : {}),
       }, undefined, false, undefined, beforeStart);
       const turnId = 'turnId' in started ? started.turnId : null;
-      if (release && task && turnId && !task.supervisionFenced && !task.promotedGoalId) {
+      if (task?.returnRoute?.goalId && !task.readonly && turnId && !task.supervisionFenced && !task.promotedGoalId) {
         this.markTaskReworkRunning(task.id, turnId);
       }
       return { threadId, turnId, queuedId: 'queued' in started ? started.id : null, previousLastTurnId };

@@ -51,8 +51,8 @@ test('404 reads scoped legacy progress, active managed sessions and tasks withou
     if (String(url).includes('chat/sessions')) return Response.json({ ok: true, schema_version: 'loopx_chat_session_list_v1',
       goal_id: 'g', managed_agent_id: 'a', goal_instance_id: null, sessions: [{ session_id: 'session', goal_instance_id: null,
         goal_id: 'g', managed_agent_id: 'a', channel_id: 'agent.a', session_mode: 'managed_runtime', active_turn_id: 'live' }] });
-    if (String(url).includes('steward/tasks')) return Response.json({ tasks: ['other', 'g'].map(id => ({
-      id, title: 'Build', returnRoute: { goalId: id }, status: 'completed', createdAt: '2026-01-01',
+    if (String(url).includes('steward/tasks')) return Response.json({ tasks: ['other', 'g', 'cancelled'].map(id => ({
+      id, title: 'Build', returnRoute: { goalId: id === 'other' ? id : 'g' }, status: id === 'cancelled' ? id : 'completed', createdAt: '2026-01-01',
     })) });
     return new Response('not found', { status: 404 });
   };
@@ -63,7 +63,7 @@ test('404 reads scoped legacy progress, active managed sessions and tasks withou
     assert.equal(readFailed, false);
     assert.equal(snapshot?.execution, null);
     assert.deepEqual(snapshot?.budget, { completedTodos: 3, totalTodos: 7 });
-    assert.deepEqual(snapshot.turns.map(t => [t.id, t.status]), [['live', 'running'], ['g', 'completed']]);
+    assert.deepEqual(snapshot.turns.map(t => [t.id, t.status]), [['live', 'running'], ['g', 'completed'], ['cancelled', 'cancelled']]);
     await feed.run();
     assert.equal(paths.length, 4);
   } finally { globalThis.fetch = saved; }

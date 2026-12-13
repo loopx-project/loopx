@@ -1474,8 +1474,8 @@ export class LoopxService implements LoopxHooks {
           if (inline[3]) send(res, 200, await this.execution.resolve(id, decode(inline[3]), input, this.manager));
           else {
             const once = inline[2] === 'turns/run-once';
-            const execution = await this.execution.switch(id, once ? { executor: input.executor } : input, once);
-            send(res, 200, { ok: true, execution, ...(once ? { runId: execution.activeAutoTurnId } : {}) });
+            const { interruptedTaskIds, cancelledTaskIds, failedTaskIds, outcome, ...execution } = await this.execution.switch(id, once ? { executor: input.executor } : input, once);
+            send(res, 200, { ok: true, execution, interruptedTaskIds, cancelledTaskIds, failedTaskIds, outcome, ...(once ? { runId: execution.activeAutoTurnId } : {}) });
           }
         }
       } catch (err) { this.fail(err); }

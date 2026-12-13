@@ -138,6 +138,19 @@
 .turn-links:not(:empty), .turn-steps { font-size: 13px; margin-top: 10px; }
 .turn-steps { display: flex; gap: 12px; color: var(--muted); }
 .turn-steps [aria-current] { color: var(--text); font-weight: 600; }
+.turn-affected { width: 100%; color: var(--text); }
+.turn-receipt { display: flex; gap: 8px; color: var(--text); }
+.turn-receipt span { flex: 1; min-width: 0; color: var(--muted); }
+.turn-receipt span, .turn-affected > div { white-space: nowrap; text-overflow: ellipsis; overflow: hidden; }
+.turn-gate input {
+  flex: 1 1 12em;
+  min-width: 0;
+  padding: 7px 9px;
+  background: var(--bg);
+  color: var(--text);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+}
 .turn-gate strong::before { margin-right: 7px; }
 .turn-gate p { white-space: pre-wrap; margin: 8px 0 12px; font-size: 14px; line-height: 1.6; }
 .turn-earlier { justify-self: center; color: var(--muted); font-size: 13px; }

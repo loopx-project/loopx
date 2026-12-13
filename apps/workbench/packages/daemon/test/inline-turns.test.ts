@@ -38,18 +38,18 @@ test('runs exclude foreign or ungoverned rows and merge matching receipts once, 
 
 test('a starting task owns the write slot across async preparation; draining survives restart and can be withdrawn', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'goal-lease-'));
-  const open = () => new GoalExecution(dir, new LoopxBindings(join(dir, 'threads.json')), {} as never);
+  const open = () => new GoalExecution(dir, new LoopxBindings(join(dir, 'threads.json')), { writers: async () => [] } as never);
   const owner = open();
   const release = owner.reserve({ id: 'w', readonly: false, returnRoute: { goalId: 'g' } } as StewardTaskRecord);
   await assert.rejects(owner.switch('g', { mode: 'autonomous' }), (e: any) => e.details?.execution?.activeCoCreateTasks[0]?.taskId === 'w');
   await owner.switch('g', { mode: 'autonomous', strategy: 'drain' });
   release!();
   const recovered = open();
-  assert.throws(() => recovered.assertWritable('g'), (e: any) => e.details.code === 'goal_owned_by_autonomous_turn');
-  recovered.assertWritable('other');
-  recovered.assertWritable('g', true);
+  await assert.rejects(recovered.assertWritable('g'), (e: any) => e.details.code === 'goal_owned_by_autonomous_turn');
+  await recovered.assertWritable('other');
+  await recovered.assertWritable('g', true);
   await recovered.switch('g', { mode: 'co_create' });
-  open().assertWritable('g');
+  await open().assertWritable('g');
   writeFileSync(join(dir, 'loopx-execution.json'), '{');
   assert.throws(open);
 });
@@ -57,13 +57,16 @@ test('a starting task owns the write slot across async preparation; draining sur
 test('a transition fences reentrant dispatch and serializes competing mode requests even on a failed Core open', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'goal-lease-'));
   const owner = new GoalExecution(dir, new LoopxBindings(join(dir, 'threads.json')), {
+    writers: async () => [],
     resume: async () => { throw new Error('unavailable'); },
   } as never);
   const attempt = owner.switch('g', { mode: 'autonomous' }, false, 'registered');
-  assert.throws(() => owner.assertWritable('g'));
-  await assert.rejects(owner.switch('g', { mode: 'co_create' }), (e: any) => e.details.code === 'handoff_in_progress');
-  await assert.rejects(attempt, /unavailable/);
-  owner.assertWritable('g');
+  await Promise.all([
+    assert.rejects(owner.assertWritable('g')),
+    assert.rejects(owner.switch('g', { mode: 'co_create' }), (e: any) => e.details.code === 'handoff_in_progress'),
+    assert.rejects(attempt, /unavailable/),
+  ]);
+  await owner.assertWritable('g');
 });
 
 test('gate reasons follow typed signals and the current turn even with misleading prompt text', () => {
@@ -83,4 +86,18 @@ test('gate reasons follow typed signals and the current turn even with misleadin
   assert.equal(actionGate(proposal, 'g')?.reasonCode, 'user_decision');
   assert.equal(actionGate({ ...proposal, gate: { kind: 'permission_escalation' } }, 'g')?.reasonCode, 'permission_escalation');
   assert.equal(actionGate(proposal, 'other'), null);
+});
+
+test('read-only and missing one-shot options never manufacture a tool grant or deferral', () => {
+  const task = { id: 't', threadId: 'child', lastTurnId: 'now', status: 'running' } as StewardTaskRecord;
+  for (const readonly of [true, false]) for (const kind of ['allow_once', 'reject_once', 'allow_always']) {
+    const gate = workbenchGate({ ...task, readonly }, { listPendingApprovals: () => [{
+      threadId: 'child', turnId: 'now', approvalId: 'a', title: 'May I?', options: [{ kind }],
+    }] } as never);
+    assert.deepEqual(gate?.supportedActions, kind === 'reject_once' ? ['reject'] : kind === 'allow_once' && !readonly ? ['approve'] : []);
+  }
+  const proposal = { proposal_id: 'p', context: { goal_id: 'g' }, status: 'preview_ready', summary: 'Proceed?' };
+  assert.deepEqual(actionGate({ ...proposal, supported_actions: ['apply'] }, 'g')?.supportedActions, ['approve']);
+  assert.equal(actionGate({ ...proposal, stale: true }, 'g'), null);
+  assert.equal(actionGate({ ...proposal, action_kind: 'operation.execute' }, 'g'), null);
 });
