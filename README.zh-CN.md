@@ -54,6 +54,8 @@ LoopX 会按需把它变成可见的任务、决策门和证据。Claude Code �
      not news. Keep both languages aligned, newest first, using verified publication
      dates (UTC). -->
 
+- **2026-12-07 · 🌳 [用 Verify Tree 把用户目标和验收测试连起来](docs/architecture/rfcs/ledger/verify-tree-v0/2026-12-06-unified-ts-tree-and-domain-pack-architecture.zh-CN.md)** — 如果额度已扣，但回执丢了，重试会再扣一次吗？[看这条测试](https://github.com/loopx-project/loopx/blob/c995763a0876e1a33d8169069a21b89535b38a7c/tests/verify_tree/test_nextgen_quota_settlement_tree.py#L631-L650)如何重发同一请求，验证同一轮只扣一次额度。
+- **2026-12-06 · 🖥️ [LoopX 2.4.2 发布，Workbench 接入目标主对话](https://github.com/loopx-project/loopx/releases/tag/v2.4.2)** — 在目标主对话里审阅 Agent 提交的操作，跟进同一条待办，查看交付报告。[启动 Workbench](apps/workbench/README.md#统一启动命令)。
 - **2026-11-01 · 📘 [面向 7×24 Agent 的渐进式上下文交付](https://loopx-project.github.io/loopx/blog/zh/context-delivery/)** — 受 Compaction 周期约束的结构化差分与按需视图在 213 次模型唤醒中将单层渐进载荷降至原文 `32.5%`，112 次同周期续跑的叠加首读入口降至 `3.0%` 正文 / `5.0%` 含封装，同时保留压缩失配时原子回切完整基线的能力。
 - **2026-10-25 · 🤝 [长程 Agent 研究：欢迎学术与企业合作者](https://loopx-project.github.io/loopx/blog/zh/edgebench-feedback-and-memory/)** — 探索**等预算下的长期效果突破**：围绕 EdgeBench 和真实长程任务，研究反馈、重规划与可复现评测，同时核对效果与完整成本。欢迎学术与企业团队合作。[交流合作](https://github.com/loopx-project/loopx/discussions)。
 - **2026-10-20 · 🚀 [LoopX 2.0](https://github.com/loopx-project/loopx/releases/tag/v2.0.0)** — 共享 TypeScript 控制面与长程研究工作台。[迁移指南](docs/product/releases/v2.0.0.md#中文指南) · [重构历程](https://loopx-project.github.io/loopx/blog/zh/typescript-control-plane-refactor/)。
@@ -196,11 +198,26 @@ LoopX 将这些长程控制状态汇入 Personal Workspace。你可以在一个�
 loopx dashboard
 ```
 
+[Workbench 工作台](apps/workbench/README.md#统一启动命令) 把 Agent 对话、审批和待办放在一起。
+`loopx workbench` 命令需要 macOS 或 Linux 和 Node.js 24.21.0+。
+本机有 npm 时，`scripts/install-local.sh` 会在安装 CLI 时一并构建工作台。
+如果用 pip 安装了 LoopX，请先用 `--no-service` [单独安装工作台](apps/workbench/docs/install-agent.md#用-loopx-cli-管理-workbench)。
+
+要打开 Goal，运行 `loopx workbench start --with-core`，打开命令输出的私密登录链接。
+工作台会复用已运行的 Core，也可以自行启动一个。只启动工作台用 `loopx workbench start`。
+用 `loopx workbench status` 检查连接。等 Agent 空闲后，运行 `loopx workbench stop`
+可以保留历史，并且只关闭由这个工作台启动的 Core。
+
+用 `loopx workbench start --autostart` 开启登录自启，用
+`loopx workbench stop --disable-autostart` 取消。
+
 `loopx dashboard` 是受支持的浏览器 / PWA 启动方式。也可从
 [最新 Release](https://github.com/loopx-project/loopx/releases/latest) 下载桌面预览版，
 复用同一组 loopback 服务与 Goal 状态。Apple Silicon macOS 支持签名 App 更新，
 将桌面壳与内置运行时配套升级，并提供修复与恢复入口；需要 Python 3.11+，
-App 为 ad-hoc 签名，尚未 notarize。Windows 预览版目前手动更新，需单独安装 CLI。
+App 为 ad-hoc 签名，尚未 notarize。Windows 预览版需单独安装 CLI。
+使用 NSIS 安装的桌面应用可在 main 通道接收签名更新。stable 通道和 MSI 安装版需手动更新。
+Windows 暂不支持应用内回滚和修复。安装程序未使用 Authenticode 签名，系统可能显示 SmartScreen 提示。
 [桌面安装、更新与源码开发指南](apps/desktop/loopx-control-plane/README.md)。
 
 <img src="docs/assets/personal-workspace/capability-1.0.webp" alt="工作区实录：配置子任务数量上限与允许的职责范围" width="960">
