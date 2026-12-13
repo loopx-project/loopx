@@ -730,12 +730,11 @@ def test_oar_unconfirmed_compaction_revokes_native_session_binding_when_context_
     assert len(fresh_client.sent_prompts[0].encode("utf-8")) == len(generic_prompt_4.encode("utf-8"))
 
 
-def test_oar_compaction_followed_by_timeout_under_readonly_context_store_revokes_binding_in_subprocess(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize("replacement", [None, "oar-fresh-B"], ids=["same_binding", "replaced"])
+def test_oar_compaction_followed_by_timeout_revokes_only_its_own_binding(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, replacement: str | None,
 ) -> None:
-    """Compaction event followed by executor_timeout under a read-only context-delivery store
-    must preserve the timeout error, close the session, and revoke the persisted binding so a
-    fresh Python process cannot resume and send a stale delta."""
+    """After a failed rotation, a fresh process may resume a concurrent replacement only."""
     if os.name != "posix" or not hasattr(os, "getuid"):
         pytest.skip("private capture context-read requires POSIX")
     import subprocess
@@ -809,8 +808,31 @@ def test_oar_compaction_followed_by_timeout_under_readonly_context_store_revokes
             raise PermissionError("simulated read-only context-delivery store")
         return orig_unlink(self, *args, **kwargs)
 
-    monkeypatch.setattr(Path, "write_text", _ro_write)
-    monkeypatch.setattr(Path, "unlink", _ro_unlink)
+    from loopx.hosts.oar_client import OarHostError
+
+    prompt = client.prompt_stream
+    saved: bytes | None = None
+
+    def fail_rotation(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        nonlocal saved
+        try:
+            return prompt(*args, **kwargs)
+        except OarHostError:
+            # Interleave a second successful start after A's compaction but before A cleans up.
+            if replacement:
+                fresh = _build_sanitized_request(
+                    tmp_path, fixture, project, runtime, registry, tid="oar-replace", action="start_new"
+                )
+                run_oar_turn_host(
+                    fresh, runtime_id="codex", runtime_root=runtime, project=project, permission_mode="read_only",
+                    oar_client=_OfflineOarClient(native_session_id=replacement, candidate=candidate),
+                )
+                saved = binding_path.read_bytes()
+            monkeypatch.setattr(Path, "write_text", _ro_write)
+            monkeypatch.setattr(Path, "unlink", _ro_unlink)
+            raise
+
+    monkeypatch.setattr(client, "prompt_stream", fail_rotation)
     req2 = _build_sanitized_request(tmp_path, fixture, project, runtime, registry, tid="oar-rot-t2", action="resume")
     with pytest.raises(BuiltInHostError) as timeout_err:
         run_oar_turn_host(
@@ -818,39 +840,49 @@ def test_oar_compaction_followed_by_timeout_under_readonly_context_store_revokes
         )
     assert timeout_err.value.failure_kind == "executor_timeout"
     assert len(client.closed_session_keys) == 2
-    assert not binding_path.exists()
+    if replacement:
+        assert saved and binding_path.read_bytes() == saved
+    else:
+        assert not binding_path.exists()
 
-    # Restore store writability and verify a fresh Python subprocess rejects resume with session_missing.
     monkeypatch.setattr(Path, "write_text", orig_write_text)
     monkeypatch.setattr(Path, "unlink", orig_unlink)
     req3 = _build_sanitized_request(tmp_path, fixture, project, runtime, registry, tid="oar-rot-t3", action="resume")
-    req3_file = tmp_path / "req3.json"
-    req3_file.write_text(json.dumps(req3), encoding="utf-8")
-    probe_code = (
-        "import json\n"
-        "from pathlib import Path\n"
-        "from loopx.control_plane.turn_driver.host_failure import BuiltInHostError\n"
-        "from loopx.control_plane.turn_driver.oar_turn_host import run_oar_turn_host\n"
-        "class _GuardClient:\n"
-        "    def open_session(self, *_a, **_k): raise AssertionError('should not open')\n"
-        "    def prompt_stream(self, *_a, **_k): raise AssertionError('should not prompt')\n"
-        "    def close_session(self, *_a, **_k): pass\n"
-        f"req = json.loads(Path({str(req3_file)!r}).read_text(encoding='utf-8'))\n"
-        "try:\n"
-        f"    run_oar_turn_host(req, runtime_id='codex', runtime_root=Path({str(runtime)!r}), "
-        f"project=Path({str(project)!r}), permission_mode='read_only', oar_client=_GuardClient())\n"
-        "except BuiltInHostError as exc:\n"
-        "    print(exc.failure_kind)\n"
-        "else:\n"
-        "    raise SystemExit(2)\n"
-    )
     repo_root = Path(__file__).resolve().parents[2]
     proc = subprocess.run(
-        [sys.executable, "-c", probe_code],
+        [sys.executable, "-c", (
+            "from tests.control_plane.test_oar_turn_context_delivery import _probe_resume; _probe_resume()"
+        )],
+        input=json.dumps([req3, str(project), str(runtime), replacement, candidate]),
         cwd=str(repo_root),
         env={**os.environ, "PYTHONPATH": str(repo_root)},
         capture_output=True,
         text=True,
         check=True,
     )
-    assert proc.stdout.strip() == "session_missing"
+    assert proc.stdout.strip() == (replacement or "session_missing")
+
+
+def _probe_resume() -> None:
+    import sys
+    from loopx.control_plane.turn_driver.host_failure import BuiltInHostError
+    from loopx.control_plane.turn_driver.oar_turn_host import run_oar_turn_host
+
+    req, project, runtime, expected, candidate = json.load(sys.stdin)
+
+    class GuardClient(_OfflineOarClient):
+        def open_session(self, params: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
+            assert expected and params.get("resume") == expected
+            return super().open_session(params, **kwargs)
+
+    client = GuardClient(native_session_id=expected or "unexpected", candidate=candidate)
+    try:
+        run_oar_turn_host(
+            req, runtime_id="codex", runtime_root=Path(runtime), project=Path(project),
+            permission_mode="read_only", oar_client=client,
+        )
+    except BuiltInHostError as exc:
+        print(exc.failure_kind)
+    else:
+        assert len(client.sent_prompts) == 1
+        print(expected)

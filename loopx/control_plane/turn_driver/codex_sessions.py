@@ -627,12 +627,15 @@ def _discard_codex_cli_session(
     *,
     lineage: Mapping[str, str],
     session_scope: str = "todo",
+    session_file: NativeSessionFile = DEFAULT_NATIVE_SESSION_FILE,
     expected_document: object = _UNCHECKED_SESSION_DOCUMENT,
 ) -> None:
-    path = _session_path(runtime_root, lineage, session_scope)
+    path = _session_path(runtime_root, lineage, session_scope, session_file=session_file)
     with exclusive_file_lock(path):
         if expected_document is not _UNCHECKED_SESSION_DOCUMENT:
-            current = _read_codex_cli_session_document(runtime_root, lineage=lineage, session_scope=session_scope)
+            current = _read_codex_cli_session_document(
+                runtime_root, lineage=lineage, session_scope=session_scope, session_file=session_file,
+            )
             if current != expected_document:
                 return
         path.unlink(missing_ok=True)

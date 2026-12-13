@@ -42,7 +42,7 @@ from .host_candidate import (
 )
 from .codex_sessions import (
     _select_codex_cli_session_snapshot,
-    _session_path,
+    _discard_codex_cli_session,
     _store_codex_cli_session,
     codex_cli_session_binding,
 )
@@ -383,38 +383,6 @@ def _execute_oar_guarded_prompt(
     )
 
 
-def _fail_unconfirmed_oar_compaction(
-    *,
-    runtime_root: Path,
-    resolved_runtime: str,
-    rotation_session_id: str,
-    session_file: Any,
-    lineage: Mapping[str, str] | None = None,
-    session_scope: str = "todo",
-    raise_error: bool = True,
-) -> None:
-    if rotation_session_id:
-        _mark_oar_compaction_unconfirmed(runtime_root, resolved_runtime, rotation_session_id)
-    if session_file is not None:
-        try:
-            if isinstance(session_file, NativeSessionFile) and isinstance(lineage, Mapping):
-                _session_path(
-                    runtime_root, lineage, session_scope, session_file=session_file,
-                ).unlink(missing_ok=True)
-            else:
-                target = getattr(session_file, "path", session_file)
-                if isinstance(target, Path):
-                    target.unlink(missing_ok=True)
-        except (OSError, ValueError):
-            pass
-    if raise_error:
-        raise BuiltInHostError(
-            "OAR compaction observed but context epoch could not be persisted or invalidated",
-            failure_kind="unknown",
-            native_session_id=None,
-        )
-
-
 def run_oar_turn_host(
     request: Mapping[str, Any],
     *,
@@ -595,16 +563,16 @@ def run_oar_turn_host(
                 session_scope=session_scope,
                 identity=authority.get("_work_identity") if isinstance(authority.get("_work_identity"), Mapping) else None,
             )
-            if not epoch_invalidated:
-                _fail_unconfirmed_oar_compaction(
-                    runtime_root=runtime_root,
-                    resolved_runtime=resolved_runtime,
-                    rotation_session_id=rotation_session_id,
-                    session_file=session_file,
-                    lineage=lineage,
-                    session_scope=session_scope,
-                    raise_error=False,
-                )
+            # Revoke only the document we saved at open. Another Turn may have
+            # replaced this lineage while the original prompt was streaming.
+            if not epoch_invalidated and native_session_id and original is not None:
+                try:
+                    _discard_codex_cli_session(
+                        runtime_root, lineage=lineage, session_scope=session_scope,
+                        session_file=session_file, expected_document=original,
+                    )
+                except (OSError, ValueError):
+                    pass
         try:
             deadline.close(client, session_key)
         except Exception:
