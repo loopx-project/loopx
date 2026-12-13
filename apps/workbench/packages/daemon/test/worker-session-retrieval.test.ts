@@ -375,6 +375,16 @@ test('Controller -> Worker retrieval enforces preview-first, Goal scope isolatio
       assert.equal(rejected.context.work_binding, undefined);
     }
 
+    for (const invalid of [
+      { target: ' ' }, { sessionRef: null }, { operation: 'unknown' }, { offset: -1 },
+      { limit: 0 }, { maxChars: 1.5 }, { exitCode: 'no' }, { eventKinds: ['unknown'] },
+      { requestId: 'req-alpha-1', request_id: 'req-other' },
+    ]) {
+      const rejected = h.ledger.retrieveSession(caller, { operation: 'timeline', execute: true, ...invalid });
+      assert.equal(rejected.receipt.status, 'scope_rejected');
+      assert.equal(rejected.receipt.provider_call_count, 0);
+    }
+
     const sliced = await h.runMainCli('goal-a-main', [
       'session',
       'read-slice',
@@ -1879,7 +1889,21 @@ test('worker CLI preserves observed exits, verified retries and exact slice wind
     const build = { name: 'run_command', command: 'build', file: 'index.ts', exitCode: 1 };
     const lint = { ...build, command: 'lint', exitCode: 2 };
     turn('mixed', { ask: 'Check', tools: [build, lint], closed: false });
-    for (const code of [1, 2]) assert.equal((await search(code))[0]?.turn_id, 'mixed');
+    const checkEvidence = async () => {
+      for (const code of [1, 2]) {
+        const hit = (await search(code))[0]!;
+        assert.equal(hit.event_ref, `mixed:tool:mixed_tool_${code - 1}`);
+        const result = await cli('read-slice', '--event-ref', hit.event_ref);
+        assert.equal(result.context.slice?.entries.length, 1);
+        assert.match(result.context.slice!.entries[0]!.text, code === 1 ? /build exit=1/ : /lint exit=2/);
+      }
+    };
+    await checkEvidence();
+    for (const ref of ['mixed:tool:unknown', 'mixed:tool:', 'mixed:bogus']) {
+      const missing = await cli('read-slice', '--event-ref', ref);
+      assert.equal(missing.context.slice, undefined);
+      assert.equal(missing.receipt.result_count, 0);
+    }
     h.store.appendEvent('worker-budget', 'mixed', 'turn.done', { stopReason: 'end_turn' });
     turn('chat', { ask: 'Explain', answer: 'x'.repeat(615) });
     turn('format', { ask: 'Format', tools: [{ ...build, command: 'format', exitCode: 0 }] });
@@ -1894,11 +1918,15 @@ test('worker CLI preserves observed exits, verified retries and exact slice wind
       const successes = (await search(0)).map((hit) => hit.turn_id).sort();
       assert.deepEqual(successes, ['format', 'retry']);
     };
+    const errors = await cli('search', '--event-kind', 'tool_error');
+    assert.deepEqual(errors.context.hits?.map(hit => hit.turn_id), ['mixed']);
     await check(false);
     h.store.appendEvent('worker-budget', 'retry', 'turn.done', { stopReason: 'end_turn' });
     await check(true);
+    await checkEvidence();
     h.store.db.exec('DELETE FROM worker_session_retrieval_grams; DELETE FROM worker_session_retrieval_turns; DELETE FROM worker_session_retrieval_watermarks;');
     await check(true);
+    await checkEvidence();
 
     const page = async (size: number, offset = 0) => (await cli('read-slice', '--event-ref', 'chat:turn',
       '--max-chars', String(size), '--offset', String(offset))).context.slice!;

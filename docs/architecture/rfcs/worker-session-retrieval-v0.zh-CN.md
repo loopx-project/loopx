@@ -349,6 +349,23 @@ loopx --format json worker-session-retrieval read-slice \
 - **显式覆盖度降级与调用采纳率（uptake）度量：** 索引过期、积压未索引或历史谱系字段缺失时，必须上报 `coverage_state=partial`、`stale_index` 或 `unauthorized_source`，禁止用 `no_matches` 掩盖未覆盖事实。Milestone M2 端到端评估除重复死路率与 token/调用成本外，还须度量调用方的**主动检索率（uptake rate）**。
 - **只读诊断：** 未来 Milestone M1 provider 必须提供无副作用的 `doctor` 检查，验证连通性与作用域隔离而不修改会话或消耗 quota。
 
+### Workbench 手动检索候选实现
+
+守护进程内置的 `workbench-session-store` 支持主控读取 Worker 和交接后回查。在守护进程设置 `LOOPX_WORKBENCH_SESSION_RETRIEVAL=1` 后重启即可启用，改为 `0` 并重启可关闭。未设置时沿用 Hub 偏好，默认关闭。在已获授权的 Goal 主会话中，使用前一步返回的引用依次执行以下命令。
+
+```sh
+loopx-context session locate --scope workers
+loopx-context session locate --scope workers --execute
+loopx-context session timeline --session-ref "$SESSION_REF" --execute
+loopx-context session search --session-ref "$SESSION_REF" --event-kind tool_error --exit-code 1 --execute
+loopx-context session read-slice --session-ref "$SESSION_REF" --event-ref "$EVENT_REF" --offset 0 --max-chars 64 --execute
+```
+
+- 交接场景每次调用均指定 `--scope handover`。每次读取重新核验授权与快照上界。原生 `session REF operation` 保持独立鉴权，任一路拒绝后禁止换路重试。
+- 配对使用会话引用与事件引用。轮次命中可读整轮上下文。工具引用只返回该工具，即使同轮有多个退出码也须指向匹配工具。未知工具不返回内容。保持引用不变，按返回的 `next_offset` 续读至空值。显式正数预算只封顶、不抬底。实时输出发生变化时重新读取。
+- 成功重跑仅供参考，关闭故障前须按当前版本复验。仍在运行、无关成功或缺少数值退出码都不能证明重跑成功。
+- 当前派发记录能标识线程。缺少尝试或代次来源时，覆盖度保持 `partial`。显式指定无法核验的尝试时，在调用提供方前拒绝。会话引用无法替代第 9 节的跨代次测试。仍需 Core 或宿主签发可核验的绑定并支持锁定代次续读。独立评测前保持自动检索关闭。
+
 ## 11. 规范性交付计划
 
 | 里程碑 | 交付行为 | 准入条件 | 退出证据 | 回滚路径 |

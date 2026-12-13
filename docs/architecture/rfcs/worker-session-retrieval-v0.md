@@ -349,6 +349,23 @@ This proposal is purely additive and default-off. No existing schema, file store
 - **Explicit coverage degradation & uptake measurement:** Stale indexes, unindexed backlogs, or missing lineage fields surface `coverage_state=partial`, `stale_index`, or `unauthorized_source` rather than pretending `no_matches` means no work occurred. Milestone M2 evaluations must track caller **uptake rate** alongside dead-end repetition and token/call cost.
 - **Read-only diagnostics:** Future Milestone M1 providers must expose a side-effect-free `doctor` check verifying provider reachability and scope enforcement without modifying sessions or spending quota.
 
+### Workbench manual retrieval candidate
+
+The daemon's built-in `workbench-session-store` serves Controller → Worker and Agent Handoff. Set `LOOPX_WORKBENCH_SESSION_RETRIEVAL=1` on the daemon and restart it. Set it to `0` and restart to disable. With the variable absent, the hub preference applies and defaults off. In an authorized Goal main conversation, run the following commands, substituting the returned references.
+
+```sh
+loopx-context session locate --scope workers
+loopx-context session locate --scope workers --execute
+loopx-context session timeline --session-ref "$SESSION_REF" --execute
+loopx-context session search --session-ref "$SESSION_REF" --event-kind tool_error --exit-code 1 --execute
+loopx-context session read-slice --session-ref "$SESSION_REF" --event-ref "$EVENT_REF" --offset 0 --max-chars 64 --execute
+```
+
+- For a handoff use `--scope handover` on every call. Recheck authorization and the snapshot ceiling on each read. The native `session REF operation` route retains its own credentials. Never retry a denied call on the other route.
+- Use the returned session and event together. A turn match includes the turn context. A tool reference returns only that tool, even when several exits occur in one turn. An unknown tool yields no content. Continue with the returned `next_offset` until null, keeping the reference fixed. A positive page budget is only capped from above. Restart live reads if the underlying output changes.
+- A successful rerun is advisory evidence. Revalidate against the current revision before closing a failure. An active retry, unrelated success or missing numeric exit cannot establish a successful rerun.
+- The current dispatch store identifies threads. Missing attempt or generation provenance keeps coverage `partial`. Reject explicit unverifiable attempt selectors before provider access. A session reference cannot substitute for the §9 cross-generation test. Core/host issuance of a verified binding and pinned continuation remain open. Keep automatic retrieval off pending independent evaluation.
+
 ## 11. Normative delivery plan
 
 | Milestone | Shipped behavior | Entry gate | Exit evidence | Rollback |

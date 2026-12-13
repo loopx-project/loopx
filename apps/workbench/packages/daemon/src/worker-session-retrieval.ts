@@ -373,6 +373,7 @@ interface ExtractedTurnRecord {
   toolNames: string[];
   maxExitCode: number;
   exitCodes: number[];
+  exitRefs: Record<number, string>;
   failedCommands: string[];
   successfulCommands: string[];
   hasError: boolean;
@@ -611,13 +612,14 @@ interface FoldedTurnAccumulator {
   assistant: AssistantStreamState;
   pendingReplay: PendingAssistantReplay | null;
   turnErrorMessage: string;
-  lastToolRef: string;
+  lastFailureRef?: string;
   toolIntents: string[];
   errorSigs: string[];
   touchedFiles: string[];
   toolNames: string[];
   maxExitCode: number;
   exitCodes: number[];
+  exitRefs: Record<number, string>;
   failedCommands: string[];
   successfulCommands: string[];
   hasError: boolean;
@@ -870,13 +872,13 @@ function createTurnAccumulator(turnId: string, turnIndex: number, startSeq: numb
     assistant: createAssistantStreamState(),
     pendingReplay: null,
     turnErrorMessage: '',
-    lastToolRef: '',
     toolIntents: [],
     errorSigs: [],
     touchedFiles: [],
     toolNames: [],
     maxExitCode: 0,
     exitCodes: [],
+    exitRefs: {},
     failedCommands: [],
     successfulCommands: [],
     hasError: false,
@@ -995,7 +997,7 @@ function mergeToolEventIntoPendingState(prev: PendingToolState | null, ev: Store
 
 function flushPendingToolIntoAccumulator(acc: FoldedTurnAccumulator, state: PendingToolState): void {
   const toolId = state.id || `seq_${state.seq}`;
-  acc.lastToolRef = `${acc.turnId}:tool:${toolId}`;
+  const toolRef = `${acc.turnId}:tool:${toolId}`;
   const toolName = String(state.name ?? state.kind ?? state.title ?? 'tool').trim();
   if (toolName && !acc.toolNames.includes(toolName) && acc.toolNames.length < 32) {
     acc.toolNames.push(toolName);
@@ -1009,7 +1011,10 @@ function flushPendingToolIntoAccumulator(acc: FoldedTurnAccumulator, state: Pend
   const ec = outcome.exitCode;
   // A status or diagnostic may imply failure without observing a numeric exit.
   const observed = state.explicitExitCode;
-  if (observed !== undefined && !acc.exitCodes.includes(observed)) acc.exitCodes.push(observed);
+  if (observed !== undefined) {
+    if (!acc.exitCodes.includes(observed)) acc.exitCodes.push(observed);
+    acc.exitRefs[observed] = toolRef;
+  }
   if (state.ended && cmd.trim() && observed !== undefined) {
     const keys = outcome.isFailure ? acc.failedCommands : acc.successfulCommands;
     const key = createHash('sha256').update(JSON.stringify([toolName, cmd, state.files])).digest('hex');
@@ -1018,7 +1023,10 @@ function flushPendingToolIntoAccumulator(acc: FoldedTurnAccumulator, state: Pend
   if (ec > acc.maxExitCode) acc.maxExitCode = ec;
 
   const isFailure = outcome.isFailure;
-  if (isFailure) acc.hasError = true;
+  if (isFailure) {
+    acc.hasError = true;
+    acc.lastFailureRef = toolRef;
+  }
 
   if (acc.toolIntents.length < 32) {
     acc.toolIntents.push([toolName, cmd, state.files.join(' '), `exit_code=${ec}`].filter(Boolean).join(' '));
@@ -1092,7 +1100,6 @@ function foldEventIntoAccumulator(acc: FoldedTurnAccumulator, ev: StoredEvent): 
           if (prev) flushPendingToolIntoAccumulator(acc, prev);
         }
         pushOpenToolBounded(acc, mergeToolEventIntoPendingState(null, ev));
-        acc.lastToolRef = `${acc.turnId}:tool:${toolId}`;
         return;
       }
       if (ev.type === 'tool.update') {
@@ -1101,7 +1108,6 @@ function foldEventIntoAccumulator(acc: FoldedTurnAccumulator, ev: StoredEvent): 
         } else {
           pushOpenToolBounded(acc, mergeToolEventIntoPendingState(null, ev));
         }
-        acc.lastToolRef = `${acc.turnId}:tool:${toolId}`;
         return;
       }
       // ev.type === 'tool.end': merge with matching open tool (if any) and finalize now.
@@ -1169,6 +1175,7 @@ function finalizeTurnAccumulator(
     errorSigs: [...sourceAcc.errorSigs],
     touchedFiles: [...sourceAcc.touchedFiles],
     exitCodes: [...sourceAcc.exitCodes],
+    exitRefs: { ...sourceAcc.exitRefs },
     failedCommands: [...sourceAcc.failedCommands],
     successfulCommands: [...sourceAcc.successfulCommands],
     toolNames: [...sourceAcc.toolNames],
@@ -1204,12 +1211,13 @@ function finalizeTurnAccumulator(
     errorSignature: redactedErrors,
     touchedFiles: redactedFiles,
     exitCodes: [...acc.exitCodes],
+    exitRefs: acc.exitRefs,
     failedCommands: [...acc.failedCommands],
     successfulCommands: [...acc.successfulCommands],
     toolNames: acc.toolNames,
     maxExitCode: acc.maxExitCode,
     hasError: acc.hasError,
-    lastEventRef: acc.lastToolRef || `${acc.turnId}:turn`,
+    lastEventRef: acc.lastFailureRef || `${acc.turnId}:turn`,
     sourceClass,
     isHotTail,
     redactionCategories: [...redactionSet],
@@ -1219,6 +1227,7 @@ function finalizeTurnAccumulator(
 function eventKindOf(rec: ExtractedTurnRecord): SessionEventKind {
   if (rec.hasError) return 'tool_error';
   if (rec.toolNames.length) return 'tool_call';
+  if (!rec.assistantConclusion && rec.turnInput) return 'state_handoff';
   if (rec.assistantConclusion.includes('[进度]')) return 'status_note';
   return 'assistant_summary';
 }
@@ -1299,7 +1308,7 @@ function rowToExtractedRecord(r: StoredTurnRow): ExtractedTurnRecord {
   } catch {
     parsedRedactions = [];
   }
-  const observations: Pick<ExtractedTurnRecord, 'exitCodes' | 'failedCommands' | 'successfulCommands'> =
+  const observations: Pick<ExtractedTurnRecord, 'exitCodes' | 'exitRefs' | 'failedCommands' | 'successfulCommands'> =
     JSON.parse(r.observations);
   return {
     threadId: r.thread_id,
@@ -1315,6 +1324,7 @@ function rowToExtractedRecord(r: StoredTurnRow): ExtractedTurnRecord {
     toolNames: r.tool_names ? r.tool_names.split(' ').filter(Boolean) : [],
     maxExitCode: r.max_exit_code,
     exitCodes: observations.exitCodes,
+    exitRefs: observations.exitRefs ?? {},
     failedCommands: observations.failedCommands,
     successfulCommands: observations.successfulCommands,
     hasError: Boolean(r.has_error),
@@ -1641,7 +1651,7 @@ export class WorkbenchSessionRetrievalProvider implements SessionRetrievalProvid
             rec.touchedFiles.join(' '),
             rec.toolNames.join(' '),
             rec.maxExitCode,
-            JSON.stringify({ exitCodes: rec.exitCodes, failedCommands: rec.failedCommands, successfulCommands: rec.successfulCommands }),
+            JSON.stringify({ exitCodes: rec.exitCodes, exitRefs: rec.exitRefs, failedCommands: rec.failedCommands, successfulCommands: rec.successfulCommands }),
             rec.hasError ? 1 : 0,
             rec.lastEventRef,
             JSON.stringify(rec.redactionCategories),
@@ -1906,7 +1916,7 @@ export class WorkbenchSessionRetrievalProvider implements SessionRetrievalProvid
       items.push({
         turn_index: rec.turnIndex,
         turn_id: rec.turnId,
-        event_ref: rec.lastEventRef,
+        event_ref: `${rec.turnId}:turn`,
         event_kind: eventKindOf(rec),
         status: rec.isHotTail ? 'running' : rec.hasError ? 'error' : 'completed',
         source_class: rec.sourceClass,
@@ -2148,8 +2158,10 @@ export class WorkbenchSessionRetrievalProvider implements SessionRetrievalProvid
       }
       totalChars += safe.text.length;
 
+      // Text and aggregate facets match a turn. Only an observed exit identifies a specific tool.
+      const exitRef = opts.facets?.exitCode === undefined ? undefined : rec.exitRefs[opts.facets.exitCode];
       const hit: WorkerSessionSearchHit = {
-        event_ref: rec.lastEventRef,
+        event_ref: exitRef ?? `${rec.turnId}:turn`,
         turn_id: rec.turnId,
         turn_index: rec.turnIndex,
         target_agent_id: target.targetAgentId,
@@ -2188,7 +2200,7 @@ export class WorkbenchSessionRetrievalProvider implements SessionRetrievalProvid
             totalChars += safeFix.text.length;
             existingKeys.add(fixKey);
             companions.push({
-              event_ref: fixRec.lastEventRef,
+              event_ref: `${fixRec.turnId}:turn`,
               turn_id: fixRec.turnId,
               turn_index: fixRec.turnIndex,
               target_agent_id: target.targetAgentId,
@@ -2246,28 +2258,26 @@ export class WorkbenchSessionRetrievalProvider implements SessionRetrievalProvid
       };
     }
 
-    const colon = opts.eventRef.indexOf(':');
-    const turnId = colon > 0 ? opts.eventRef.slice(0, colon) : opts.eventRef;
+    const match = /^(.+?):(?:turn|tool:(.+))$/.exec(opts.eventRef);
+    const missing: ReturnType<SessionRetrievalProvider['readSlice']> = {
+      slice: null, sourceClass: 'local_indexed_history', coverageState: 'complete',
+      redactions: [], reasonCode: 'target_not_found',
+    };
+    if (!match) return missing;
+    const turnId = match[1]!;
+    const toolTargetId = match[2];
     const allTurnEvents = this.store.listTurnEvents(target.threadId, turnId);
     const rawEvents =
       target.maxSeq !== undefined
         ? allTurnEvents.filter((ev) => ev.seq <= target.maxSeq!)
         : allTurnEvents;
-    if (!rawEvents.length) {
-      return {
-        slice: null,
-        sourceClass: 'local_indexed_history',
-        coverageState: 'complete',
-        redactions: [],
-        reasonCode: 'target_not_found',
-      };
-    }
+    if (!rawEvents.length) return missing;
 
     const rawEntries: Array<{ event_kind: SessionEventKind; text: string } | null> = [];
     let assistantText = '';
     const redactions = new Set<RedactionCategory>();
 
-    const toolTargetId = opts.eventRef.includes(':tool:') ? opts.eventRef.split(':tool:')[1] : null;
+
     let isClosed = false;
     const openSliceTools = new Map<string, { state: PendingToolState; output: string; entryIndex: number }>();
 
@@ -2341,6 +2351,7 @@ export class WorkbenchSessionRetrievalProvider implements SessionRetrievalProvid
       }
 
       if (ev.type === 'turn.done' || ev.type === 'turn.error') isClosed = true;
+      if (toolTargetId && !ev.type.startsWith('tool.')) continue;
       if (ev.type === 'turn.started') {
         const ask = userRequest(ev.data);
         if (ask) rawEntries.push({ event_kind: 'state_handoff', text: ask });
@@ -2360,6 +2371,8 @@ export class WorkbenchSessionRetrievalProvider implements SessionRetrievalProvid
     if (assistantText.trim()) {
       rawEntries.push({ event_kind: 'assistant_summary', text: assistantText.trim() });
     }
+
+    if (toolTargetId && !rawEntries.some(Boolean)) return missing;
 
     // Flatten with per-entry redaction, then apply bounded window [offset, offset + maxChars).
     const redactedEntries = rawEntries
@@ -2655,7 +2668,7 @@ export class WorkerSessionRetrieval {
       if (operation === 'search') {
         const limit = Math.max(1, Math.min(req.limit ?? DEFAULT_SEARCH_LIMIT, MAX_SEARCH_LIMIT));
         const query = typeof req.query === 'string' ? req.query.trim() : '';
-        if (!query && !req.facets?.file && !req.facets?.toolName && req.facets?.exitCode === undefined) {
+        if (!query && !req.facets?.file && !req.facets?.toolName && req.facets?.exitCode === undefined && !req.facets?.eventKinds?.length) {
           return makeResponse({
             status: 'scope_rejected',
             reasonCode: 'missing_scope',
@@ -2802,29 +2815,40 @@ export function parseSessionRetrievalInput(input: Record<string, unknown>): Pars
     SESSION_RETRIEVAL_OPERATIONS.includes(rawOp as SessionRetrievalOperation) ? rawOp : 'locate'
   ) as SessionRetrievalOperation;
 
+  // Never drop a malformed restriction and accidentally run a broader read.
+  let invalid = rawOp !== operation || (Object.hasOwn(input, 'operation') && typeof input.operation !== 'string') ||
+    (Object.hasOwn(input, 'action') && (typeof input.action !== 'string' || Object.hasOwn(input, 'operation')));
   const str = (...keys: string[]): string | undefined => {
-    for (const k of keys) {
-      const v = input[k];
-      if (typeof v === 'string' && v.trim()) return v.trim();
-    }
+    const supplied = keys.filter((key) => Object.hasOwn(input, key));
+    if (!supplied.length) return undefined;
+    const value = input[supplied[0]!];
+    if (supplied.length === 1 && typeof value === 'string' && value.trim()) return value.trim();
+    invalid = true;
     return undefined;
   };
-  const num = (...keys: string[]): number | undefined => {
-    for (const k of keys) {
-      const v = input[k];
-      if (typeof v === 'number' && Number.isFinite(v)) return Math.trunc(v);
-      if (typeof v === 'string' && v.trim() && Number.isFinite(Number(v))) return Math.trunc(Number(v));
-    }
+  const num = (min: number, ...keys: string[]): number | undefined => {
+    const supplied = keys.filter((key) => Object.hasOwn(input, key));
+    if (!supplied.length) return undefined;
+    const raw = input[supplied[0]!];
+    const value = typeof raw === 'string' && raw.trim() ? Number(raw) : raw;
+    if (supplied.length === 1 && typeof value === 'number' && Number.isSafeInteger(value) && value >= min) return value;
+    invalid = true;
     return undefined;
   };
 
-  const rawKinds = input.eventKinds ?? input.event_kinds;
+  const hasKinds = Object.hasOwn(input, 'eventKinds');
+  const hasSnakeKinds = Object.hasOwn(input, 'event_kinds');
+  const rawKinds = hasKinds ? input.eventKinds : input.event_kinds;
   const eventKinds = Array.isArray(rawKinds)
     ? rawKinds.filter((k): k is SessionEventKind => typeof k === 'string' && SESSION_EVENT_KINDS.includes(k as SessionEventKind))
     : undefined;
+  if ((hasKinds || hasSnakeKinds) &&
+      (hasKinds === hasSnakeKinds || !Array.isArray(rawKinds) || !eventKinds?.length || eventKinds.length !== rawKinds.length)) {
+    invalid = true;
+  }
   const file = str('file');
   const toolName = str('tool', 'toolName', 'tool_name');
-  const exitCode = num('exitCode', 'exit_code');
+  const exitCode = num(Number.MIN_SAFE_INTEGER, 'exitCode', 'exit_code');
   const facets =
     file || toolName || exitCode !== undefined || eventKinds?.length
       ? {
@@ -2842,14 +2866,9 @@ export function parseSessionRetrievalInput(input: Record<string, unknown>): Pars
     'bindingRef', 'binding_ref', 'sessionGeneration', 'session_generation',
     'requestRevision', 'request_revision', 'turnId', 'turn_id', 'attemptId', 'attempt_id',
   ].some((key) => Object.hasOwn(input, key));
-  return {
+  const parsed = {
     operation,
     execute: input.execute === true,
-    scopeRejectedReason: invalidBindingRef
-      ? 'invalid_session_ref'
-      : attemptScopeRequested
-        ? 'cross_scope_mismatch'
-        : undefined,
     target: str('target', 'targetAgentId', 'target_agent_id'),
     sessionRef: str('sessionRef', 'session_ref'),
     requestId: str('requestId', 'request_id'),
@@ -2857,9 +2876,15 @@ export function parseSessionRetrievalInput(input: Record<string, unknown>): Pars
     query: str('query'),
     eventRef: str('eventRef', 'event_ref'),
     facets,
-    limit: num('limit'),
-    offset: num('offset'),
-    maxChars: num('maxChars', 'max_chars'),
+    limit: num(1, 'limit'),
+    offset: num(0, 'offset'),
+    maxChars: num(1, 'maxChars', 'max_chars'),
+  };
+  return {
+    ...parsed,
+    scopeRejectedReason: invalidBindingRef ? 'invalid_session_ref'
+      : attemptScopeRequested ? 'cross_scope_mismatch'
+      : invalid ? 'missing_scope' : undefined,
   };
 }
 
