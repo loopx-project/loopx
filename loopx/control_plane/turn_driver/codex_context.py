@@ -1086,8 +1086,8 @@ def _discard_recovery(root: Path) -> None:
 
 
 def _prepare_native_read_scope(state: dict[str, Any], scope: dict[str, Any], surface: str,
-                               payload: dict[str, Any]) -> bool:
-    """Preserve a matching work scope across unbound candidate selection."""
+                               payload: dict[str, Any], *, observe: bool) -> tuple[bool, dict[str, Any]]:
+    """Keep prior work and the current preview separate until the next scope is known."""
     selected = payload.get("selected_todo")
     read_scope = {**scope, "surface": surface,
         "todo_id": selected.get("todo_id") if isinstance(selected, dict) else None}
@@ -1102,15 +1102,19 @@ def _prepare_native_read_scope(state: dict[str, Any], scope: dict[str, Any], sur
         and isinstance(previous_scope.get("todo_id"), str)
         and {**previous_scope, "todo_id": read_scope["todo_id"]} == read_scope
     )
-    # A recommendation is not a Todo switch. Suspend observation
-    # while showing candidates, then compare the actual bound scope.
+    pending = state.get("pending")
+    # Compare the actual bound scope before offering any preview evidence.
     if not retained_scope and previous_scope != read_scope:
         for key in ("consumed_pointers", "confirmed_read_sections", "section_reads", "selected_resume"):
             state.pop(key, None)
-        if isinstance(pending := state.get("pending"), dict):
+        if isinstance(pending, dict):
             pending.pop("preview_sections", None)
         state["read_scope"] = read_scope
-    return selection_preview
+    elif observe and not selection_preview and isinstance(pending, dict):
+        preview = pending.get("preview_sections")
+        if isinstance(preview, dict) and preview:
+            return False, {"preview_sections": preview}
+    return selection_preview, {}
 
 
 def _native_context_request(state: dict[str, Any], scope: dict[str, Any], capture_id: str) -> dict[str, Any]:
@@ -1450,10 +1454,10 @@ def prepare_codex_context(payload: dict[str, Any], *, directory: str | None, cap
                 scope = dict(goal_id=goal_id, agent_id=agent_id, session_id=session, context_epoch=epoch)
                 if continuity_generation is not None:
                     scope["continuity_generation"] = continuity_generation
-                selection_preview = _prepare_native_read_scope(state, scope, surface, payload)
-                pending = state.get("pending")
-                preview = (pending.get("preview_sections") if isinstance(pending, dict)
-                           and not selection_preview and not file_backed_only and progressive_enabled is not False else None)
+                # Legacy direct native callers omitted the presentation option.
+                progressive = progressive_enabled is not False
+                observe = progressive and not file_backed_only
+                selection_preview, preview = _prepare_native_read_scope(state, scope, surface, payload, observe=observe)
                 request = _native_context_request(state, scope, capture_id)
                 if check_saved_source:
                     # Snapshot a file baseline, then retire implicit recovery
@@ -1480,8 +1484,6 @@ def prepare_codex_context(payload: dict[str, Any], *, directory: str | None, cap
                     # Live and historical callers keep their original
                     # recovery checkpoint before optional planning.
                     publish_recovery(recovery)
-                # Legacy direct native callers omitted the presentation option.
-                progressive = progressive_enabled is not False
                 presentation = progressive or selection_command_args_template is not None
                 first_read_output_bytes = (
                     output_bytes
@@ -1495,7 +1497,7 @@ def prepare_codex_context(payload: dict[str, Any], *, directory: str | None, cap
                         include_initial_read_plan=include_initial_read_plan and progressive, native_projection={
                             "path": recovery["path"], "sha256": recovery["sha256"],
                             "source_path": recovery["path"],
-                            **({"preview_sections": preview} if preview else {}),
+                            **preview,
                             **({"selection_command_args_template": selection_command_args_template}
                                 if selection_command_args_template is not None else {}),
                             **({"captured_decision": captured_decision} if captured_decision is not None else {}),
@@ -1505,7 +1507,7 @@ def prepare_codex_context(payload: dict[str, Any], *, directory: str | None, cap
                             "command_template": recovery["command"] + " --select '<pointer>'",
                         } if presentation else None,
                         consumed_pointers=None if selection_preview else state.get("consumed_pointers"),
-                        observe_first_read=progressive and not file_backed_only and not selection_preview,
+                        observe_first_read=observe and not selection_preview,
                         include_vision_detail=include_vision_detail,
                         include_goal_acceptance_detail=include_goal_acceptance_detail,
                         include_agent_todos_detail=include_agent_todos_detail)
