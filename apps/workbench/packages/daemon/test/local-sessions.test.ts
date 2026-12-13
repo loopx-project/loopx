@@ -8,7 +8,7 @@ import type { Server } from 'node:http';
 import { ClaudeAcpAdapter } from '../src/adapters/claude.js';
 import type { AgentAdapter } from '../src/adapters/types.js';
 import { createHttpServer } from '../src/http.js';
-import { LocalSessions } from '../src/local-sessions.js';
+import { LocalSessions, isProbeSession } from '../src/local-sessions.js';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const TOKEN = 'test-token-0123456789';
@@ -59,6 +59,7 @@ function givenSessions(): void {
     { sessionId: 's-gone', cwd: join(workdir, 'deleted'), title: 'Directory removed', updatedAt: '2026-03-04T10:00:00.000Z' },
     { sessionId: 's-home', cwd: homedir(), title: 'Started in home', updatedAt: '2026-03-04T11:00:00.000Z' },
     { sessionId: 's-usage', cwd: workdir, title: '/usage', updatedAt: '2026-03-05T10:00:00.000Z' },
+    { sessionId: 's-branch-helper', cwd: workdir, title: 'Generate a short git branch name that summarizes the coding task described below', updatedAt: '2026-03-05T10:05:00.000Z' },
     { sessionId: 's-nodate', cwd: workdir, title: 'No date', updatedAt: null },
   ]));
 }
@@ -73,8 +74,12 @@ test('the scan lists this machine\'s sessions from every existing directory, new
   assert.deepEqual(page.sessions.map((s) => s.sessionId), ['s-out', 's-tied', 's-new', 's-old', 's-nodate']);
   assert.equal(page.nextCursor, null);
   assert.ok(page.scannedAt);
-  // The quota probe's leftover `/usage` sessions are not offered as conversations.
+  // The quota probe's leftover `/usage` sessions and one-shot internal branch-naming helper
+  // prompts are not offered as conversations.
   assert.ok(!page.sessions.some((s) => s.sessionId === 's-usage'));
+  assert.ok(!page.sessions.some((s) => s.sessionId === 's-branch-helper'));
+  assert.equal(isProbeSession('Generate a short git branch name that summarizes the coding task described below\n\nFix bug'), true);
+  assert.equal(isProbeSession('Help me pick a git branch name for this feature'), false);
   // Every row names its agent instance, so importing knows where to ask.
   assert.ok(page.sessions.every((s) => s.agent === 'claude'));
 });

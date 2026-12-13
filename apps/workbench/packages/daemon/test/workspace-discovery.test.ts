@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { homedir, tmpdir } from 'node:os';
@@ -85,4 +85,40 @@ test('overlapping admissions keep their own roots and release them when the oper
   await first;
   finish.resolve();
   assert.deepEqual(await detached, [fixed]);
+});
+
+test('managed standalone Workbench installation checkouts never become a fallback user workspace', async (t) => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'workbench-managed-checkout-')));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const devCheckout = join(root, 'dev-checkout');
+  const managedCheckout = join(root, 'managed-loopx-workbench');
+  const legacyManagedCheckout = join(root, 'managed-loochat');
+  for (const dir of [devCheckout, managedCheckout, legacyManagedCheckout]) {
+    mkdirSync(join(dir, '.git'), { recursive: true });
+  }
+  writeFileSync(join(managedCheckout, '.git', 'loopx-workbench-installed-revision'), 'a'.repeat(40) + '\n');
+  writeFileSync(join(legacyManagedCheckout, '.git', 'loochat-installed-revision'), 'b'.repeat(40) + '\n');
+
+  const server = createServer((_req, res) => res.end(JSON.stringify({ projects: [] })));
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => server.close());
+  const core = new URL('http://127.0.0.1:' + (server.address() as AddressInfo).port);
+  const cli = {
+    command: [process.execPath, '-e', 'console.log(JSON.stringify({ ok: true, goals: [] }))'],
+    registry: join(root, 'registry.json'),
+    cwd: root,
+  };
+
+  assert.deepEqual(
+    await currentWorkbenchRoots(await workbenchCandidates(cli, devCheckout, []), core)(),
+    [devCheckout],
+  );
+  assert.deepEqual(
+    await currentWorkbenchRoots(await workbenchCandidates(cli, managedCheckout, []), core)(),
+    [],
+  );
+  assert.deepEqual(
+    await currentWorkbenchRoots(await workbenchCandidates(cli, legacyManagedCheckout, []), core)(),
+    [],
+  );
 });
