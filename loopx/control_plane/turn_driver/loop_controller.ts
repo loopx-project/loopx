@@ -6,6 +6,7 @@ import { settlementIdentityFromPlan } from "../effect_program.ts";
 import { jsonObject, type JsonObject } from "../runtime_decode.ts";
 import { COMPLETE_TURN_DECISION_VERSION, completePlanningFacts,
   turnEnvelopeRoute as typedTurnRoute } from "../quota/turn_envelope.ts";
+import { requireAgentCadenceReadback } from "../quota/automation_cadence.ts";
 import { EffectiveAction } from "../quota/effective_action.generated.ts";
 import { stripPythonWhitespace } from "../coordination/todo_agents.ts";
 import { pythonFieldText } from "../todos/read_codec.ts";
@@ -456,7 +457,8 @@ function unspentBinding(result: JsonObject, evidence: unknown) {
     && inspection.journal_consistent === true && inspection.replay_legal === true
     && inspection.journal_status === result.status && inspection.turn_key_matches === true
     && inspection.goal_matches === true && inspection.owner_matches === true
-    && recorded.host_invoked === true && recorded.state_written === false
+    && (recorded.host_invoked === true || (result.result_kind === "host_failure" && recorded.host_invoked === null))
+    && recorded.state_written === false
     && recorded.quota_spent === false && recorded.scheduler_acknowledged === false
     && isDeepStrictEqual(observed.receipt, receipt) && observed.turn_key === receipt.turn_key
     && binding != null && binding.goal_id === source.goal_id && binding.agent_id === source.agent_id
@@ -540,9 +542,60 @@ function changedReview(result: JsonObject, evidence: unknown, decision: JsonObje
   }
 }
 
+/** The independent monitor remains due after a failed read. This can only
+ * close the old window, never retry its host or certify a successful poll. */
+function closedWatch(result: JsonObject, evidence: unknown, decision: JsonObject, actor: JsonObject): boolean {
+  const facts = object(evidence), source = object(facts.source), selected = object(decision.selected_todo);
+  const receipt = object(result.receipt), origin = object(receipt.lineage);
+  const failed = result.result_kind === "host_failure";
+  const matches = (todo: JsonObject) => todo.task_class === "continuous_monitor" && todo.status === "open"
+    && todo.claimed_by === actor.agent_id && todo.todo_id === source.todo_id && todo.next_due_at === source.next_due_at;
+  if (decision.effective_action !== EffectiveAction.NORMAL_RUN || !matches(selected)
+      || !text(source.todo_id) || !text(source.target_key) || source.target_key !== selected.target_key
+      || !text(source.next_due_at) || !text(source.cadence) || source.todo_id !== origin.todo_id
+      || facts.host !== "codex-app-server" || object(result.host).kind !== facts.host
+      || object(result.scheduler).completed === true
+      || !originalScheduledExecution(result, actor, !failed) || result.mode !== "run_once"
+      || result.agent_selection != null || result.settlement_result != null || result.quota_slot_spend_count !== 0
+      || object(result.effects).state_written !== false || object(result.effects).quota_spent !== false
+      || object(result.effects).scheduler_acknowledged !== false
+      || object(receipt.commit_eligibility).scheduler_ack !== false) return false;
+  if (!failed) return result.result_kind === "wait" && unspentStop(result, null);
+  const observed = object(facts.journal), binding = unspentBinding(result, observed);
+  if (binding?.binding_kind !== "todo" || binding.todo_id !== source.todo_id
+      || result.status !== "failed" || result.resume_turn_key !== receipt.turn_key
+      || receipt.failed_phase !== "host_execute" || !isDeepStrictEqual(receipt.completed_phases, [])
+      || object(receipt.commit_eligibility).writeback !== false || object(receipt.commit_eligibility).quota_spend !== false
+      || !matches(object(observed.selected)) || observed.has_result !== false
+      || observed.has_attempted_effect !== false || !isDeepStrictEqual(observed.completed_phases, [])
+      || !isDeepStrictEqual(observed.host, result.host) || !isDeepStrictEqual(observed.host_failure, result.host_failure))
+    return false;
+  try {
+    const cadence = requireAgentCadenceReadback(observed.cadence, actor);
+    const admission = object(observed.admission);
+    // Quota persists a reservation only for a configured minimum. Its
+    // absence needs positive evidence from this attempt's own contract.
+    if (!isDeepStrictEqual(result.admission, observed.admission)) return false;
+    if (object(cadence.eligibility).state === "unconfigured") {
+      if (cadence.min_interval_minutes !== 0 || has(observed, "admission") || has(result, "admission")) return false;
+    } else if (object(cadence.eligibility).state !== "eligible" || !cadence.min_interval_minutes
+        || admission.admitted !== true || admission.reserved !== true
+        || admission.min_interval_minutes !== cadence.min_interval_minutes) return false;
+    const failure = normalizeHostFailure(result.host_failure);
+    return failure.attempt === observed.attempt && (failure.retryable === true || failure.kind === "unknown");
+  } catch (error) {
+    if (error instanceof EffectRuntimeRequestError) return false;
+    throw error;
+  }
+}
+
 function scheduledReceipt(params: JsonObject, decision: JsonObject, fresh: JsonObject, actor: JsonObject,
   requestedObligation: unknown, waitCount: number | null): JsonObject {
   const result = object(params.execution), receipt = object(result.receipt), origin = object(receipt.lineage);
+  if (has(params, "watch_observation")) {
+    return requestedObligation == null && fresh.route !== "replan_required"
+      && closedWatch(result, params.watch_observation, decision, actor) ? {next_window: true} : {};
+  }
   if (has(params, "recovered_progress")) {
     if (params.exhausted !== true || requestedObligation != null || fresh.route === "replan_required"
         || decision.effective_action !== EffectiveAction.NORMAL_RUN) return {};
