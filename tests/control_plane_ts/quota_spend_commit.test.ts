@@ -1713,3 +1713,37 @@ test("stale CAS digest returns index_digest_conflict before malformed_run_index 
   );
   assert.deepEqual(await readFile(indexPath), beforeBytes);
 });
+
+test("same-effect GoalRef validation follows CAS and only inspects the latest matching row", async (t) => {
+  const root = await tempRuntime(t);
+  await mkdir(spendRunsDir(root), { recursive: true });
+  const index = join(spendRunsDir(root), "index.jsonl");
+  const id = "quota-cas-owner";
+  const current = {
+    classification: "quota_slot_spent",
+    goal_id: goalId, agent_id: "codex-main-control", effect_ref: id,
+  };
+  const invalid = { ...current, goal_ref: { goal_id: goalId } };
+  const unrelated = { ...invalid, effect_ref: "another-accounting-effect" };
+  const malformed = (e: unknown) => e instanceof EffectRuntimeRequestError
+    && e.code === "malformed_transaction_receipt";
+  const replay = () => evaluateQuotaSpendCommit({ ...replayRequest(root, id), read_only: true });
+
+  for (const [latest, earlier] of [[invalid, current], [current, invalid]]) {
+    const content = [earlier, latest, unrelated].map(row => JSON.stringify(row)).join("\n");
+    await writeFile(index, content);
+    const digest = `sha256:${createHash("sha256").update(content).digest("hex")}`;
+    const stale = await evaluateQuotaSpendCommit(request(root, { effect_id: id }));
+    assert.equal(stale.reason_code, "index_digest_conflict");
+    assert.equal(stale.index_digest, digest);
+    const commit = () => evaluateQuotaSpendCommit(request(root, { effect_id: id, expected_index_digest: digest }));
+    if (latest === invalid) {
+      await assert.rejects(commit, malformed);
+      await assert.rejects(replay, malformed);
+    } else {
+      assert.equal((await commit()).reason_code, "effect_id_conflict");
+      assert.equal((await replay()).payload.idempotent_replay, true);
+    }
+    assert.equal(await readFile(index, "utf8"), content);
+  }
+});

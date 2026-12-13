@@ -346,7 +346,7 @@ interface QuotaIndexScanResult {
   prefixDigestAtCheckBytes: string | null;
   hasher: Hash | null;
   records: JsonObject[];
-  resolution: QuotaAccountingEffectResolution;
+  resolveEffect(): QuotaAccountingEffectResolution;
   parseError: unknown;
 }
 
@@ -367,7 +367,7 @@ async function scanQuotaAccountingIndex(
         prefixDigestAtCheckBytes: null,
         hasher: null,
         records: [],
-        resolution: { kind: "absent" },
+        resolveEffect: () => ({ kind: "absent" }),
         parseError: null,
       };
     }
@@ -427,12 +427,7 @@ async function scanQuotaAccountingIndex(
       options.effectId !== undefined &&
       record.classification === contract.classification
     ) {
-      const candidate = resolveEffectIdentity(
-        contract,
-        record,
-        options.effectId,
-        options.goalRef ?? null,
-      );
+      const candidate = matchEffectIdentity(contract, record, options.effectId);
       if (candidate.kind !== "absent") resolution = candidate;
     }
   };
@@ -499,7 +494,10 @@ async function scanQuotaAccountingIndex(
     prefixDigestAtCheckBytes,
     hasher,
     records,
-    resolution,
+    // Scanning is forward-only. Match the last reference, then validate
+    // its owner after the caller has compared the complete index digest.
+    resolveEffect: () => contract === null ? { kind: "absent" }
+      : checkEffectOwner(contract, resolution, options.goalRef ?? null),
     parseError,
   };
 }
@@ -640,11 +638,10 @@ function effectIdentityValue(
   return { value: value.trim(), malformed: false };
 }
 
-function resolveEffectIdentity(
+function matchEffectIdentity(
   contract: QuotaAccountingArtifactContract,
   record: JsonObject,
   expectedEffectId: string,
-  expectedGoalRef: JsonObject | null,
 ): QuotaAccountingEffectResolution {
   const rawMetadata = record[contract.metadataField];
   const recordEffect = effectIdentityValue(record.effect_ref);
@@ -685,8 +682,17 @@ function resolveEffectIdentity(
       reasonCode: "effect_id_conflict",
     };
   }
+  return { kind: "matched", record };
+}
+
+function checkEffectOwner(
+  contract: QuotaAccountingArtifactContract,
+  resolution: QuotaAccountingEffectResolution,
+  expectedGoalRef: JsonObject | null,
+): QuotaAccountingEffectResolution {
+  if (resolution.kind !== "matched") return resolution;
   const goalConflict = ownerConflict(
-    exactGoalRef(record.goal_ref, `${contract.label} index row goal_ref`),
+    exactGoalRef(resolution.record.goal_ref, `${contract.label} index row goal_ref`),
     expectedGoalRef,
     `${contract.label} effect identity`,
   );
@@ -697,7 +703,7 @@ function resolveEffectIdentity(
       reasonCode: "goal_instance_conflict",
     };
   }
-  return { kind: "matched", record };
+  return resolution;
 }
 
 export function resolveQuotaAccountingEffect(
@@ -707,15 +713,11 @@ export function resolveQuotaAccountingEffect(
   goalRef: JsonObject | null = null,
 ): QuotaAccountingEffectResolution {
   const contract = contractFor(kind);
-  for (const record of [...records].reverse()) {
+  for (let i = records.length - 1; i >= 0; i--) {
+    const record = records[i];
     if (record.classification !== contract.classification) continue;
-    const resolution = resolveEffectIdentity(
-      contract,
-      record,
-      effectId,
-      goalRef,
-    );
-    if (resolution.kind !== "absent") return resolution;
+    const resolution = matchEffectIdentity(contract, record, effectId);
+    if (resolution.kind !== "absent") return checkEffectOwner(contract, resolution, goalRef);
   }
   return { kind: "absent" };
 }
@@ -1003,7 +1005,7 @@ export async function lookupQuotaAccountingReplay(
       retainRecords: false,
     });
     return {
-      resolution: scan.resolution,
+      resolution: scan.resolveEffect(),
       indexDigest: scan.indexDigest,
     };
   };
@@ -1358,7 +1360,7 @@ async function ensureReceiptArtifacts(
   }
   const { scan, repaired: indexRepaired } = await scanReceiptIndex(kind, receipt);
   let repaired = indexRepaired;
-  const matchResolution = scan.resolution;
+  const matchResolution = scan.resolveEffect();
   if (matchResolution.kind === "conflict") {
     throw new EffectRuntimeRequestError(
       matchResolution.reason,
@@ -1486,22 +1488,23 @@ export async function verifyCommittedQuotaAccountingArtifactTransaction(
       goalRef: existingReceipt.goal_ref ?? null,
       retainRecords: false,
     });
-    if (scan.resolution.kind === "conflict") {
+    const resolution = scan.resolveEffect();
+    if (resolution.kind === "conflict") {
       return {
         status: "conflict",
-        reason: scan.resolution.reason,
-        reasonCode: scan.resolution.reasonCode,
+        reason: resolution.reason,
+        reasonCode: resolution.reasonCode,
         indexDigest: scan.indexDigest,
       };
     }
-    if (scan.resolution.kind !== "matched") {
+    if (resolution.kind !== "matched") {
       return {
         status: "not_found",
         reason: `${contract.label} committed index record not found`,
         indexDigest: scan.indexDigest,
       };
     }
-    const metadata = jsonObject(scan.resolution.record[contract.metadataField]);
+    const metadata = jsonObject(resolution.record[contract.metadataField]);
     if (metadata?.request_digest !== existingReceipt.request_digest) {
       return {
         status: "conflict",
@@ -1512,7 +1515,7 @@ export async function verifyCommittedQuotaAccountingArtifactTransaction(
     }
     const alignedMatch = await withRelocatedRunArtifactPaths(
       request.runsDir,
-      scan.resolution.record,
+      resolution.record,
     );
     if (canonicalJson(alignedMatch) !== canonicalJson(existingReceipt.index_record)) {
       return {
@@ -1657,7 +1660,7 @@ export async function commitQuotaAccountingArtifactTransaction(
     if (scan.parseError !== null) {
       throw scan.parseError;
     }
-    const duplicateResolution = scan.resolution;
+    const duplicateResolution = scan.resolveEffect();
     if (duplicateResolution.kind === "conflict") {
       return {
         status: "conflict",
