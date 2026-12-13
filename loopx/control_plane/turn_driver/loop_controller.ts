@@ -475,9 +475,34 @@ function unspentStop(result: JsonObject, evidence: unknown): boolean {
     && (effects.state_written === false || effects.state_written === true && stoppedBeforeWriteback(result, evidence));
 }
 
+/** A resumed settlement has no second host call or selection. Keep the
+ * original selection and the exact recovered receipt as separate facts.
+ * This proof can only retain the exhausted choice, never grant it a step. */
+function exhaustedRecovery(original: JsonObject, value: unknown, actor: JsonObject): JsonObject {
+  const run = object(value), selection = object(original.agent_selection);
+  const receipt = object(run.receipt), origin = object(receipt.lineage);
+  if (original.schema_version !== "loopx_turn_execution_v0" || original.ok !== false
+      || original.mode !== "run_once" || original.effects_scope !== "current_invocation"
+      || has(original, "receipt") || has(original, "result_kind") || has(original, "status")
+      || has(original, "settlement_result")
+      || object(original.effects).host_invoked !== true || selection.host_invoked !== true
+      || !text(selection.todo_id) || selection.todo_id !== origin.todo_id
+      || origin.agent_id !== actor.agent_id || origin.goal_id !== actor.goal_id
+      || !text(original.resume_turn_key) || original.resume_turn_key !== receipt.turn_key
+      || run.ok !== true || run.result_kind !== "validated_progress" || run.status !== "committed"
+      || run.dry_run !== false || run.execution_mode !== "isolated-headless" || typeof run.replayed !== "boolean"
+      || run.quota_slot_spend_count !== 1 || object(run.effects).host_invoked !== false) return {};
+  return qualifyExecution(run).status === "committed" ? {exclude_todo_id: selection.todo_id} : {};
+}
+
 function scheduledReceipt(params: JsonObject, decision: JsonObject, fresh: JsonObject, actor: JsonObject,
   requestedObligation: unknown, waitCount: number | null): JsonObject {
   const result = object(params.execution), receipt = object(result.receipt), origin = object(receipt.lineage);
+  if (has(params, "recovered_progress")) {
+    if (params.exhausted !== true || requestedObligation != null || fresh.route === "replan_required"
+        || decision.effective_action !== EffectiveAction.NORMAL_RUN) return {};
+    return exhaustedRecovery(result, params.recovered_progress, actor);
+  }
   if (!originalScheduledExecution(result, actor)) return {};
   const stopped = unspentStop(result, params.stop_observation);
   if (fresh.route === "replan_required") {

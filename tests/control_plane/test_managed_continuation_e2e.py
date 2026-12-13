@@ -17,7 +17,7 @@ from test_original_task_entry import (
 @pytest.mark.parametrize("storage_provider", ["file", "sqlite"])
 @pytest.mark.parametrize("mode", [
     "single", "repaired", "alternate", "ambiguous", "stale", "retained", "independent", "new-wait", "manual", "resume-choice", "resume-one",
-    "choose-after-wait", "choose-after-limit", "choose-after-gate", "all-waits", "single-after-wait", "single-after-gate",
+    "choose-after-wait", "choose-after-limit", "recovered-limit", "choose-after-gate", "all-waits", "single-after-wait", "single-after-gate",
     "selection-gap", "selection-gap-intervening",
 ])
 def test_real_idle_advance_chains_validated_progress_across_file_and_sqlite(
@@ -36,7 +36,7 @@ def test_real_idle_advance_chains_validated_progress_across_file_and_sqlite(
     extra = () if single else ("Verify the free shipping threshold.",)
     if mode in ("retained", "independent", "new-wait", "manual"):
         extra += ("Verify discounts with two line items.",)
-    if mode in ("choose-after-wait", "choose-after-limit", "choose-after-gate", "all-waits"):
+    if mode in ("choose-after-wait", "choose-after-limit", "recovered-limit", "choose-after-gate", "all-waits"):
         extra += ("Verify the same cart with a coupon.",)
     _, ids, _ = create_cart(cart_host, extra_todos=extra)
     sid = ids["session_id"]
@@ -245,6 +245,26 @@ def test_real_idle_advance_chains_validated_progress_across_file_and_sqlite(
         assert retry["client_turn_id"] == first["client_turn_id"] + ".precommit-retry"
         assert all(t["status"] == "failed" and not t["response"] for t in (first, retry))
         assert dispatches == []
+    elif mode == "recovered-limit":
+        from loopx.control_plane.effect_runtime import EffectRuntimeResponseAmbiguous
+        from loopx.control_plane.quota import spend_commit
+
+        # Commit the first charge, then interrupt both its response and its
+        # immediate verification. The idle worker must recover it from Quota.
+        commit = spend_commit.effect_runtime_result
+
+        def interrupt(method, payload, **kwargs):
+            if method != "quota.spend.commit" or payload.get("execute") is not True:
+                return commit(method, payload, **kwargs)
+            if payload.get("operation") == "verify_committed":
+                raise OSError("verification temporarily unavailable")
+            commit(method, payload, **kwargs)
+            raise EffectRuntimeResponseAmbiguous(method, timeout=10)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(spend_commit, "effect_runtime_result", interrupt)
+            first, = pump_managed_session_monitors(controller)
+            controller.wait_for_turn(session_id=sid, turn_id=first["turn_id"], timeout_sec=30)
     else:
         first, = pump_managed_session_monitors(controller)
     expected_bound = todo_id if single else None
@@ -318,12 +338,23 @@ def test_real_idle_advance_chains_validated_progress_across_file_and_sqlite(
             "stopped", "user_action_required", 0)
         assert blocked["receipt"]["lineage"]["todo_id"] == choices[1]
         assert "Supply the coupon terms." in done["response"]["message"]
-    if mode == "choose-after-limit":
+    if mode in ("choose-after-limit", "recovered-limit"):
         from loopx.capabilities.native_chat import managed_goal_continuation as continuation
 
         # Use one real committed step as the entire budget. Neither the
         # candidate that consumed it nor an invented extra step can be offered.
         progress_result = first_done["response"]["native_loopx"]
+        if mode == "recovered-limit":
+            from loopx.capabilities.native_chat.managed_progress import recovered_progress
+
+            assert progress_result["ok"] is False
+            assert progress_result["agent_selection"]["todo_id"] == choices[0]
+            controller._steward_monitor_next_check.clear()
+            assert not pump_managed_session_monitors(controller)
+            progress_result = recovered_progress(controller.store, first_done)
+            assert progress_result and progress_result["effects"]["host_invoked"] is False
+            _check_final_recovery(controller, first_done, progress_result, choices, monkeypatch)
+            assert [scope for _, scope in dispatches] == ["readOnly", "workspaceWrite"]
         assert progress_result["status"] == "committed" and progress_result["quota_slot_spend_count"] == 1
         assert progress_result["receipt"]["lineage"]["todo_id"] == choices[0]
         advance = continuation._next_advancement
@@ -337,7 +368,7 @@ def test_real_idle_advance_chains_validated_progress_across_file_and_sqlite(
         assert (wait["status"], wait["result_kind"], wait["effects"]["state_written"]) == ("stopped", "wait", False)
         assert wait["receipt"]["lineage"]["todo_id"] == choices[0]
         assert not wait["effects"]["quota_spent"]
-    if mode in ("choose-after-wait", "choose-after-limit", "choose-after-gate"):
+    if mode in ("choose-after-wait", "choose-after-limit", "recovered-limit", "choose-after-gate"):
         controller._steward_monitor_next_check.clear()
         independent, = pump_managed_session_monitors(controller)
         assert independent["session_id"] == sid
@@ -541,3 +572,37 @@ def _check_selection_gap_evidence(controller, failed, direct, monkeypatch):
     with monkeypatch.context() as patch:
         patch.setattr(retry, "_inspect_turn_native_journals", lambda *a, **kw: "unknown")
         assert evidence() is None
+
+
+def _check_final_recovery(controller, failed, recovered, choices, monkeypatch):
+    from loopx.capabilities.native_chat import managed_goal_continuation as continuation, managed_retry
+    from loopx.capabilities.native_chat.steward_managed_mode import ManagedSessionTurn
+    from loopx.control_plane.turn_driver.loop_controller import ScheduledTurnCheck, scheduled_turn_followups
+
+    store = controller.store
+    row = store.load_session(failed["session_id"])
+    source = failed["loopx_request"]
+    actor, guard = continuation.check_continuation(ManagedSessionTurn(controller), source["actor"], (), session=row)
+    revisions = source["advancement_choices"]
+    original = failed["response"]["native_loopx"]
+    chosen = choices[0]
+    assert recovered["replayed"] is True
+    with monkeypatch.context() as patch:
+        patch.setattr(managed_retry, "DEFAULT_BOUNDED_PROGRESS_MAX_TURNS", 1)
+        assert managed_retry.held_choice_ids(store, row, actor, guard, revisions) == {chosen}
+        changed = {**revisions, chosen: "advancement." + "e" * 40}
+        assert not managed_retry.held_choice_ids(store, row, actor, guard, changed)
+
+    check = ScheduledTurnCheck(original, exhausted=True, recovered_progress=recovered)
+    invalid = [
+        check._replace(exhausted=False), check._replace(recovered_progress=None),
+        check._replace(execution={**original, "resume_turn_key": "unrelated"}),
+        check._replace(execution={**original, "agent_selection": {"host_invoked": True, "todo_id": choices[1]}}),
+        check._replace(execution={**original, "effects": {"host_invoked": False}}),
+        check._replace(execution={**original, "status": "committed"}),
+        check._replace(recovered_progress={**recovered, "quota_slot_spend_count": 2}),
+        check._replace(recovered_progress={**recovered, "effects": {**recovered["effects"], "host_invoked": True}}),
+    ]
+    assert scheduled_turn_followups(guard, [check, *invalid], actor=actor) == [
+        {"exclude_todo_id": chosen}, *({} for _ in invalid)
+    ]

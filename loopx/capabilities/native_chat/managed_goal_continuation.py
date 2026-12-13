@@ -619,6 +619,7 @@ def _next_advancement(
     selected: set[str] = set()
     recovered: set[str] = set()
     final_todo = ""
+    final_recovery = None
     for i, (first, turn) in enumerate(attempts):
         following = attempts[i + 1][0] if i + 1 < len(attempts) else (
             cache.get(operation) if candidate_operation is not None else None
@@ -627,6 +628,8 @@ def _next_advancement(
         if result and result.get("ok") is False:
             from .managed_progress import recovered_progress
             result = recovered_progress(store, turn)
+            if i == len(attempts) - 1:
+                final_recovery = result
         substituted = result is None
         if substituted:
             key = f"{base}{ADVANCEMENT_PROGRESS_STEP_PREFIX}{i}" if i else base
@@ -674,7 +677,7 @@ def _next_advancement(
                 on_wait(last.get("task_read_only") is True)
         elif candidate_operation is None and receipt.result_kind == "validated_progress":
             if on_retained:
-                on_retained(operation, final_turn, True, None)
+                on_retained(operation, final_turn, True, final_recovery)
             if on_limit:
                 on_limit(max_turns)
 
@@ -973,7 +976,7 @@ def advance_idle_session(service: ManagedSessionTurn, actor: dict[str, Any]) -> 
                 owner = retained_choice_owner(service.store, session_row, actor, turn)
                 followup.update(scheduled_followup(
                     owner, guard, turn, operation=operation_id, choices=revisions, exhausted=exhausted,
-                    stop_observation=proof,
+                    stop_observation=None if exhausted else proof, recovery=proof if exhausted else None,
                 ))
 
             operation = _next_advancement(

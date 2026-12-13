@@ -9,7 +9,7 @@ from typing import Any
 
 from ...control_plane.runtime.time import parse_timestamp, timestamp_age_at_least
 from ...control_plane.turn_driver.loop_controller import (
-    DEFAULT_BOUNDED_PROGRESS_MAX_TURNS, scheduled_turn_followups,
+    DEFAULT_BOUNDED_PROGRESS_MAX_TURNS, ScheduledTurnCheck, scheduled_turn_followups,
 )
 from ...control_plane.turn_driver.recovery import inspect_loopx_turn_journal
 from ...file_lock import LOCK_ACQUIRE_TIMEOUT_ERROR_CODE
@@ -408,13 +408,14 @@ def scheduled_followup(
     actor: Mapping[str, Any], guard: Mapping[str, Any], turn: Mapping[str, Any],
     *, operation: str, choices: Mapping[str, str] | None = None,
     obligation: str | None = None, wait_count: int = 0, exhausted: bool = False,
-    stop_observation: Mapping[str, Any] | None = None,
+    stop_observation: Mapping[str, Any] | None = None, recovery: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     result = _owned_execution(actor, turn, operation, choices)
     if not result:
         return {}
     checks = scheduled_turn_followups(
-        guard, [(result, exhausted, stop_observation)], actor=actor, obligation=obligation, wait_count=wait_count,
+        guard, [ScheduledTurnCheck(result, exhausted, stop_observation, recovery)],
+        actor=actor, obligation=obligation, wait_count=wait_count,
     )
     return checks[0] if checks else {}
 
@@ -428,7 +429,7 @@ def next_replan_attempt(
     attempt = 0
     while True:
         # Bound transport size independently of the number of prior waits.
-        waits: list[tuple[Mapping[str, Any], bool, Mapping[str, Any] | None]] = []
+        waits: list[ScheduledTurnCheck] = []
         ends: list[float] = []
         candidate = None
         for _ in range(16):
@@ -444,7 +445,7 @@ def next_replan_attempt(
             execution = _owned_execution(actor, previous, operation, None)
             if not completed or not execution:
                 return None, None
-            waits.append((execution, False, None))
+            waits.append(ScheduledTurnCheck(execution))
             ends.append(completed.timestamp())
             attempt += 1
         checks = scheduled_turn_followups(
@@ -475,7 +476,7 @@ def held_choice_ids(
     if not revisions or not session.get("last_activity_at") or not session.get("continue_goal"):
         return set()
     pending = dict(revisions)
-    stopped: list[tuple[Mapping[str, Any], bool, Mapping[str, Any] | None]] = []
+    stopped: list[ScheduledTurnCheck] = []
     for turn in islice(store.previous_reply_turns(actor["session_id"]), 64):
         if not pending or not automatic_advancement(turn):
             break
@@ -497,7 +498,13 @@ def held_choice_ids(
                 pending.pop(tid)
                 exhausted = step + 1 == DEFAULT_BOUNDED_PROGRESS_MAX_TURNS
                 if execution.get("status") == "stopped" or exhausted:
-                    stopped.append((execution, exhausted, stopped_turn_observation(controller, owner, turn, execution)))
+                    proof = stopped_turn_observation(controller, owner, turn, execution)
+                    recovery = None
+                    if exhausted and execution.get("ok") is False:
+                        from .managed_progress import recovered_progress
+
+                        recovery = recovered_progress(store, turn)
+                    stopped.append(ScheduledTurnCheck(execution, exhausted, proof, recovery))
                 break
     return {
         item["exclude_todo_id"] for item in scheduled_turn_followups(guard, stopped, actor=actor)
