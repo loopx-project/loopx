@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run isolated, exact-commit pytest preflight and single-wave shard qualification."""
+"""Run exact-commit VerifyTree, pytest preflight and single-wave shard qualification."""
 
 from __future__ import annotations
 
@@ -32,6 +32,7 @@ from loopx.control_plane.testing.release_commit_qualification import (  # noqa: 
     EXACT_RELEASE_CHECK_RECEIPT_SCHEMA_VERSION,
     EXPECTED_RESULT_SCHEMA_BY_QUALIFICATION,
     collect_release_source_identity,
+    validate_release_verify_tree,
 )
 
 PYTEST_SUMMARY_SCHEMA_VERSION = EXPECTED_RESULT_SCHEMA_BY_QUALIFICATION["pytest"]
@@ -731,6 +732,11 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--max-workers", type=int, default=None)
     parser.add_argument("--preflight-since", type=str, default=None)
     parser.add_argument("--only-preflight", action="store_true")
+    parser.add_argument("--verify-tree-repo", type=Path,
+                        help="Run the full offline release profile from this trusted, clean Git checkout.")
+    parser.add_argument("--verify-tree-revision", help="Require this exact VerifyTree commit before execution.")
+    parser.add_argument("--only-verify-tree", action="store_true",
+                        help="Write only the required VerifyTree release receipt, without running pytest shards.")
     parser.add_argument("--resume", action="store_true")
     parser.add_argument("--durations-path", type=Path, default=None)
     parser.add_argument("--durations-out", type=Path, default=None)
@@ -750,6 +756,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     os.umask(0o022)
     parser = _parser()
     args = parser.parse_args(argv)
+    if (args.only_verify_tree or args.verify_tree_revision is not None) and not args.verify_tree_repo:
+        parser.error("VerifyTree qualification requires --verify-tree-repo")
+    if args.verify_tree_repo and args.only_preflight:
+        parser.error("--only-preflight cannot qualify release packs")
     if args.only_preflight and not args.preflight_since:
         parser.error("--only-preflight requires --preflight-since")
     if args.shards < 1:
@@ -761,6 +771,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     python_bin = Path(os.path.abspath(os.fspath(args.python.expanduser())))
     extra_bins = [path.expanduser().resolve() for path in args.extra_bin_dir]
 
+    receipt_path = output_dir / "receipt-verify-tree.json"
+    if args.verify_tree_repo:
+        # A failed or interrupted rerun must not leave an older success at the output path.
+        receipt_path.unlink(missing_ok=True)
     source = _require_clean_source(repo_root)
     if args.ensure_chat_bundle:
         _ensure_chat_bundle(
@@ -774,6 +788,34 @@ def main(argv: Sequence[str] | None = None) -> int:
     (output_dir / "source-identity.json").write_text(
         json.dumps(source, indent=2) + "\n", encoding="utf-8"
     )
+    if args.verify_tree_repo:
+        from scripts.qualify_release_verify_tree import run_release_verify_tree
+
+        try:
+            summary = run_release_verify_tree(
+                core=repo_root, source=source, pack_repo=args.verify_tree_repo,
+                expected_revision=args.verify_tree_revision,
+            )
+            digest = _canonical_sha256(summary)
+            issues = validate_release_verify_tree(summary, commit=source["git_commit"], digest=digest)
+            if issues:
+                raise ValueError("incomplete VerifyTree release evidence")
+        except ValueError as exc:
+            print(str(exc), file=sys.stderr)
+            return 1
+        evidence = {
+            "schema_version": EXACT_RELEASE_CHECK_RECEIPT_SCHEMA_VERSION,
+            "source": source, "status": "passed",
+            "result_schema_version": EXPECTED_RESULT_SCHEMA_BY_QUALIFICATION["verify_tree"],
+            "result_digest": digest, "completed_at": datetime.now(timezone.utc).isoformat(),
+            "summary": summary,
+        }
+        with tempfile.NamedTemporaryFile("w", dir=output_dir, delete=False, encoding="utf-8") as tmp:
+            json.dump(evidence, tmp, indent=2)
+        os.replace(tmp.name, receipt_path)
+        if args.only_verify_tree:
+            print(json.dumps(evidence, indent=2))
+            return 0
     stopper = _load_runtime_stopper(repo_root)
 
     if args.preflight_since:

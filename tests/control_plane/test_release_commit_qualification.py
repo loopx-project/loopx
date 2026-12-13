@@ -24,6 +24,7 @@ from loopx.control_plane.testing.release_commit_qualification import (
     build_exact_release_commit_qualification,
     collect_release_source_identity,
 )
+from tests.control_plane.release_verify_tree_fixture import verify_tree_fields
 
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -97,9 +98,9 @@ def _check(
         "result_schema_version": EXPECTED_RESULT_SCHEMA_BY_QUALIFICATION[
             qualification_id
         ],
-        "result_digest": DIGEST,
         "completed_at": datetime.now(timezone.utc).isoformat(),
-        "summary": _summary(qualification_id, commit=commit),
+        **(verify_tree_fields(str((source or {}).get("git_commit", commit))) if qualification_id == "verify_tree"
+           else {"result_digest": DIGEST, "summary": _summary(qualification_id, commit=commit)}),
     }
 
 
