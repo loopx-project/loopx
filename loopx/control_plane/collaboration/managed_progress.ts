@@ -2,6 +2,7 @@
  * Chat supplies observations. The native Turn journal owns the effect decision. */
 import {createHash} from "node:crypto";
 import {isDeepStrictEqual} from "node:util";
+import {settlementIdentityFromPlan} from "../effect_program.ts";
 import type {JsonObject} from "../runtime_decode.ts";
 import {jsonObject} from "../runtime_decode.ts";
 import {parseIsoTimestamp} from "../runtime_timestamp.ts";
@@ -9,6 +10,17 @@ import {ENVELOPED_SHA256_PATTERN} from "../content_digest.ts";
 
 function observedTime(value: unknown): Date | null {
   return typeof value === "string" ? parseIsoTimestamp(value) : null;
+}
+
+function preparedWriteback(observation: JsonObject): boolean {
+  const decision = jsonObject(observation.recovery_decision);
+  const recorded = jsonObject(observation.recorded_effects);
+  return observation.journal_status === "in_progress" && observation.journal_consistent === true
+    && decision?.action === "continue" && decision.can_continue === true && decision.reinvoke_host === false
+    && decision.resume_from === "durable_writeback" && decision.reason === "resolve_prepared_effect"
+    && isDeepStrictEqual(observation.completed_phases, ["host_execute", "typed_result", "validation"])
+    && recorded?.host_invoked === true && recorded.state_written === null
+    && recorded.quota_spent === false && recorded.scheduler_acknowledged === false;
 }
 
 function reachedSpend(observation: JsonObject): boolean {
@@ -69,9 +81,12 @@ export function recoverableProgress(
 
   const leaseFailure = failure.error_code === "refresh_task_lease_unavailable";
   const original = jsonObject(failure.journal_observation);
+  const observed = original?.scope === "original_turn" && original.status === "observed";
+  const contended = failure.error_code === "lock_acquire_timeout" && failure.status === undefined
+    && failure.result_kind === undefined && observed && preparedWriteback(original);
   // A definitive rejection is never authority to retry a debit here. An
   // explicit repair can leave a committed journal behind the original reply.
-  if (!leaseFailure && !(original?.scope === "original_turn" && original.status === "observed"
+  if (!leaseFailure && !contended && !(observed
       && (preparedSpend(original) || (journal.status === "committed" && rejectedSpend(failure, original))))) return null;
 
   // A crash between settlement and Chat publication needs no new execution lease.
@@ -88,10 +103,18 @@ export function recoverableProgress(
       && run?.classification === "quota_slot_spent" && run.effect_ref === attempt.effect_ref
       && run.goal_id === actor.goal_id && run.agent_id === actor.agent_id ? {} : null;
   }
-  if (!leaseFailure || journal.status !== "in_progress" || recovery.action !== "continue" || recovery.can_continue !== true
-      || recovery.resume_from !== "durable_writeback" || recovery.reason !== "resolve_prepared_effect"
-      || !isDeepStrictEqual(inspection.completed_phases, ["host_execute", "typed_result", "validation"])
-      || recorded.quota_spent !== false || recorded.scheduler_acknowledged !== false
+  if (contended) {
+    // A timeout says nothing about delivery. A later attempt needs both
+    // the original prepared effect and an explicit absence from Quota.
+    const attempt = jsonObject(facts.writeback_attempt);
+    const bound = settlementIdentityFromPlan({settlement_plan: {identity}}).value;
+    if (bound?.binding_kind !== "todo" || attempt?.status !== "prepared"
+        || attempt.effect_ref !== bound.effect_id + "#durable_writeback"
+        || !isDeepStrictEqual(facts.observed_effects, {
+          writeback: "writeback_missing", spend: "receipt_missing", recorded: false,
+        })) return null;
+  }
+  if (!(leaseFailure || contended) || !preparedWriteback(inspection)
       || todo?.todo_id !== identity.todo_id || todo.status !== "open" || todo.claimed_by !== actor.agent_id
       || todo.role !== "agent" || todo.task_class !== "advancement_task"
       || typeof todo.content_revision !== "string" || !ENVELOPED_SHA256_PATTERN.test(todo.content_revision)
@@ -122,8 +145,12 @@ export function recoverableProgress(
   if (delta === 0) {
     const expired = observedTime(lease.expires_at), completed = observedTime(prior.completed_at);
     const released = observedTime(lease.released_at);
-    if (lease.idempotency_key !== proof.idempotency_key || facts.lease_active
-        || !expired || !completed || expired > completed
+    if (lease.idempotency_key !== proof.idempotency_key || facts.lease_active || !completed || !expired) return null;
+    if (contended) {
+      const started = observedTime(prior.created_at), acquired = observedTime(lease.acquired_at);
+      if (lease.status !== "released" || !started || !acquired || !released
+          || acquired < started || released < acquired || released > completed) return null;
+    } else if (expired > completed
         || !(lease.status === "active" || (lease.status === "released" && released && released >= expired))) return null;
   } else if (lease.idempotency_key !== prefix + (version - 1)
       || !(lease.status === "active" || (lease.status === "released" && !facts.lease_active))) return null;

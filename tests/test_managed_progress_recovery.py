@@ -158,6 +158,79 @@ def test_expired_validated_writeback_resumes_once_in_original_turn(steward, tmp_
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_prepared_writeback_lock_timeout_uses_released_generation_once(steward, tmp_path, monkeypatch, provider):
+    from contextlib import contextmanager
+
+    service, sid, actor, tid, capture = _managed_progress(steward, tmp_path, monkeypatch, provider)
+    store, runtime, *_ = steward
+    _, root = commands.native_goal_source(runtime, actor["goal_id"])
+    acquire = execution_preparation.exclusive_mutation_file_lock
+
+    @contextmanager
+    def contention(path, **kwargs):
+        if kwargs.get("operation") == "refresh-state-execution":
+            # Legacy spending takes maintenance before the run index. The
+            # first writeback must still yield immediately to that writer.
+            assert path == execution_preparation.shadow_maintenance_lock_target(root, actor["goal_id"])
+            assert kwargs["timeout_seconds"] == 0
+            with acquire(path, operation="competing-writer"), acquire(path, **kwargs):
+                pytest.fail("the conflicting writer entered")
+        else:
+            with acquire(path, **kwargs) as locked:
+                yield locked
+
+    with monkeypatch.context() as patch:
+        patch.setattr(execution_preparation, "exclusive_mutation_file_lock", contention)
+        accepted, created = service.submit(sid, agent_id=actor["agent_id"], operation_id="contended", todo_id=tid)
+        assert created
+        turn = runtime.wait_for_turn(session_id=sid, turn_id=accepted["turn_id"], timeout_sec=45)
+    failed, req = turn["response"]["native_loopx"], turn["loopx_request"]
+    actor = req["actor"]
+    assert failed["error_code"] == "lock_acquire_timeout"
+    assert failed["journal_observation"]["recovery_decision"]["resume_from"] == "durable_writeback"
+    saved = capture.read_bytes()
+    facts = progress._settlement_facts(service, turn, failed, root)
+    assert facts["lease"]["status"] == "released" and not facts["lease_active"]
+    assert service.admit(req, progress_settlement=facts)["resume_progress"]
+    for group, field, invalid in (
+        ("failure", "error_code", "runtime_error"), ("failure", "status", "failed"),
+        ("writeback_attempt", "status", "aborted"), ("writeback_attempt", "effect_ref", "another"),
+        ("observed_effects", "writeback", "writeback_rejected"), ("observed_effects", "recorded", True),
+        ("observed_effects", "spend", None), ("lease", "idempotency_key", "another"),
+        ("lease", "status", "active"), ("lease", "released_at", facts["lease"]["expires_at"]),
+        ("prior", "created_at", "invalid"), ("admitted", "content_revision", "another"),
+    ):
+        altered = deepcopy(facts)
+        altered[group][field] = invalid
+        assert not service.admit(req, progress_settlement=altered)["resume_progress"], (group, field)
+    for scope in ("failure", "inspection"):
+        altered = deepcopy(facts)
+        observation = altered["failure"]["journal_observation"] if scope == "failure" else altered["inspection"]
+        observation["recorded_effects"]["state_written"] = True
+        assert not service.admit(req, progress_settlement=altered)["resume_progress"]
+    key = failed["resume_turn_key"]
+    # A partial receipt is not absence, even when the writeback run is missing.
+    with monkeypatch.context() as patch:
+        original = probes.read_original_settlement
+        patch.setattr(probes, "read_original_settlement",
+                      lambda **kw: replace(original(**kw), writeback_event={"effect_ref": "partial"}))
+        assert not progress.settle_idle_progress(service, actor)
+    assert progress._settlement_facts(service, turn, failed, root)["lease"] == facts["lease"]
+    pump_managed_session_monitors(runtime)
+    result = progress.recovered_progress(store, turn)
+    assert result and result["resume_turn_key"] == key and result["status"] == "committed"
+    assert result["effects"]["host_invoked"] is False and result["quota_slot_spend_count"] == 1
+    index = root / "goals" / actor["goal_id"] / "runs" / "index.jsonl"
+    assert [row["effect_ref"] for line in index.read_text().splitlines()
+            if (row := json.loads(line))["classification"] == "quota_slot_spent"] == [
+                facts["identity"]["effect_id"] + "#quota_spend",
+            ]
+    assert not progress.settle_idle_progress(service, actor)
+    assert store.previous_reply_turn(sid)["response"]["native_loopx"] == failed
+    assert capture.read_bytes() == saved
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
 def test_progress_rechecks_current_todo_under_the_writeback_lock(steward, tmp_path, monkeypatch, provider):
     service, original, failure, capture = _expired_turn(steward, tmp_path, monkeypatch, provider)
     store, runtime, *_ = steward
