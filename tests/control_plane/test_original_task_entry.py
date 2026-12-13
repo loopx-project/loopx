@@ -96,6 +96,7 @@ def cart_host(environment, monkeypatch):
     server = ChatHTTPServer(("127.0.0.1", 0), ChatRequestHandler)
     server.verbose = False
     server.registry_path, server.runtime_root = registry, runtime
+    server.chat_store = store
     server.runtime_controller, server.action_store, server.action_service = controller, actions, service
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
@@ -119,7 +120,7 @@ def cart_host(environment, monkeypatch):
         controller.close()
 
 
-def create_cart(cart_host):
+def create_cart(cart_host, *, extra_todos=()):
     _, request, controller, _, project, runtime = cart_host
     status, preview = request("/api/actions/preview", {"action_kind": "goal.create",
         "summary": "Repair the cart using its existing checks", "idempotency_key": "cart-repair-request",
@@ -128,7 +129,7 @@ def create_cart(cart_host):
             "objective": "Repair cart.py in this exercise workspace according to README.md and unchanged checks.py.",
             "completion_criteria": "The six existing checks pass without changing checks.py.",
             "agent_id": "codex", "workspace_ref": "current", "heartbeat": {"enabled": False},
-            "initial_todos": ["Repair cart.py to pass the six existing behavioral checks."]}})
+            "initial_todos": ["Repair cart.py to pass the six existing behavioral checks.", *extra_todos]}})
     assert status == 201, preview
     proposal = preview["proposal"]
     status, applied = request(f"/api/actions/{proposal['proposal_id']}/apply", {})

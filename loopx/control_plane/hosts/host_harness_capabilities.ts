@@ -112,13 +112,13 @@ export interface HostHarnessCapabilitiesInput {
 export interface HostCapabilitiesRegistry {
   register(
     descriptor: unknown,
-    options?: { readonly replace?: boolean },
+    options?: { readonly replace?: boolean | undefined },
   ): HostHarnessCapabilities;
   get(hostId: string): HostHarnessCapabilities | null;
   supports(hostId: string, capability: HostHarnessCapabilityFlag | string): boolean;
   list(options?: {
-    readonly tier?: HostIntegrationTier | string;
-    readonly capability?: HostHarnessCapabilityFlag | string;
+    readonly tier?: HostIntegrationTier | string | undefined;
+    readonly capability?: HostHarnessCapabilityFlag | string | undefined;
   }): HostHarnessCapabilities[];
 }
 
@@ -331,7 +331,7 @@ export function createHostCapabilitiesRegistry(
 
   const register = (
     descriptor: unknown,
-    options: { readonly replace?: boolean } = {},
+    options: { readonly replace?: boolean | undefined } = {},
   ): HostHarnessCapabilities => {
     const validated = validateHostHarnessCapabilities(descriptor);
     const existing = entries.get(validated.host_id);
@@ -367,8 +367,8 @@ export function createHostCapabilitiesRegistry(
 
   const list = (
     options: {
-      readonly tier?: HostIntegrationTier | string;
-      readonly capability?: HostHarnessCapabilityFlag | string;
+      readonly tier?: HostIntegrationTier | string | undefined;
+      readonly capability?: HostHarnessCapabilityFlag | string | undefined;
     } = {},
   ): HostHarnessCapabilities[] => {
     const tierFilter =
@@ -455,13 +455,19 @@ export const CODEX_APP_SERVER_HOST_CAPABILITIES: HostHarnessCapabilities =
     host_id: "codex-app-server",
     integration_tier: "orchestrated_app",
     adapter_module: "loopx.control_plane.turn_driver.codex_operation_host",
-    supported_capabilities: ["session_fork", "managed_thread_resume", "session_identity_binding", "local_file_pointer_read"],
+    supported_capabilities: [
+      "session_fork",
+      "managed_thread_resume",
+      "local_file_pointer_read",
+      "session_identity_binding",
+      "in_tree_span_fold",
+    ],
     hook_events: [],
     requires_utf8_stdio: true,
     native_goal_primitive: false,
     native_scheduler_primitive: false,
     description:
-      "Long-lived Codex app-server JSON-RPC stdio runner orchestrated by LoopX Turn/Steward controllers with managed thread resume and native thread/fork support; outer scheduler and Goals remain external.",
+      "Long-lived Codex app-server JSON-RPC stdio runner orchestrated by LoopX Turn/Steward controllers with managed thread resume, native thread/fork, and thread/revert history pruning; outer scheduler and Goals remain external.",
   });
 
 export const CODEX_CLI_HOST_CAPABILITIES: HostHarnessCapabilities =
@@ -517,13 +523,17 @@ export const DSH_HOST_CAPABILITIES: HostHarnessCapabilities =
     host_id: "dsh",
     integration_tier: "in_tree_codesigned",
     adapter_module: "loopx.hosts.dsh",
-    supported_capabilities: ["local_file_pointer_read", "session_identity_binding"],
+    supported_capabilities: [
+      "local_file_pointer_read",
+      "session_identity_binding",
+      "in_tree_span_fold",
+    ],
     hook_events: [],
     requires_utf8_stdio: true,
     native_goal_primitive: false,
     native_scheduler_primitive: false,
     description:
-      "DeepSeek Harness in-tree Turn adapter with native workspace file reads, lineage-bound local sessions, typed failure mapping, and a per-request max_tokens output limit.",
+      "DeepSeek Harness in-tree Turn adapter with native workspace file reads, lineage-bound local sessions, in-tree span folding, typed failure mapping, and a per-request max_tokens output limit.",
   });
 
 export const OAR_HOST_CAPABILITIES: HostHarnessCapabilities =

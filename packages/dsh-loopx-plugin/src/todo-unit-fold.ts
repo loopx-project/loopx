@@ -18,10 +18,17 @@ import {
   exceedsSemanticUnitFactBudget,
   formatSemanticUnitReceiptText,
   mergeSemanticUnitFactLists,
+  resolveHostCapabilitiesForFold,
   sha256Hex,
   validateReadOnlyObsCommand,
 } from '../../../loopx/control_plane/turn_driver/semantic_unit_fold_core.ts'
 import type { FileRunner, LoopXCommand } from './cli.ts'
+
+export type TodoUnitHistoryErasureMode =
+  | 'in_session_surface_replace'
+  | 'hook_span_fold'
+  | 'fresh_session_boundary'
+  | 'retain_native_keep_raw'
 
 export const TODO_UNIT_ANCHOR_SCHEMA_VERSION: 'loopx_semantic_unit_anchor_v0' =
   SEMANTIC_UNIT_ANCHOR_SCHEMA_VERSION
@@ -187,27 +194,9 @@ export interface TodoUnitFoldOutcome {
   readonly replacementTokens: number | null
   readonly netSavingsTokens: number | null
   readonly amortizedNetSavingsTokens: number | null
+  readonly historyErasureMode: TodoUnitHistoryErasureMode | null
+  readonly hostCapabilities: readonly string[]
   readonly errorObservation: string | null
-}
-
-const DEFAULT_CAPABILITIES_BY_HOST: Readonly<Record<string, readonly string[]>> = {
-  dsh: ['local_file_pointer_read', 'session_identity_binding', 'in_tree_span_fold'],
-  'codex-cli': [
-    'epoch_reset',
-    'quiet_turn',
-    'managed_thread_resume',
-    'local_file_pointer_read',
-    'session_identity_binding',
-  ],
-  'codex-cli-hooks': [
-    'epoch_reset',
-    'fold_and_prefetch',
-    'quiet_turn',
-    'compact_hook',
-    'local_file_pointer_read',
-    'session_identity_binding',
-    'delta_lifecycle_hook',
-  ],
 }
 
 export function deriveMessagesPrefixDigest(
@@ -365,6 +354,8 @@ export type TodoUnitFoldPreflight =
     readonly endSeq: SessionSeq
     readonly preservedFailureFacts: readonly string[]
     readonly preservedOpenObligations: readonly string[]
+    readonly historyErasureMode: TodoUnitHistoryErasureMode
+    readonly hostCapabilities: readonly string[]
   }
   | {
     readonly ok: false
@@ -381,6 +372,8 @@ function buildKeepRawOutcome(
   replacementTokens: number | null = request.replacementTokens ?? null,
   prefixDigest: string | null = null,
   obsMeta: TodoUnitFoldOutcome['obsNextCmd'] = null,
+  historyErasureMode: TodoUnitHistoryErasureMode | null = null,
+  hostCapabilities: readonly string[] = [],
 ): TodoUnitFoldOutcome {
   return {
     schemaVersion: TODO_UNIT_FOLD_SCHEMA_VERSION,
@@ -405,6 +398,8 @@ function buildKeepRawOutcome(
     replacementTokens,
     netSavingsTokens: null,
     amortizedNetSavingsTokens: null,
+    historyErasureMode,
+    hostCapabilities,
     errorObservation: status === 'disabled'
       ? null
       : `Todo-unit fold rolled back atomically to KeepRaw (${reason}).`,
@@ -420,6 +415,13 @@ export function preflightTodoUnitFoldForObs(
   const receipt = request.completionReceipt
   const preservedFailureFacts = mergeSemanticUnitFactLists(receipt?.failureFacts, request.failureFacts)
   const preservedOpenObligations = mergeSemanticUnitFactLists(receipt?.openObligations, request.openObligations)
+  const effectiveHostId = request.hostId ?? 'dsh'
+  const effectiveSurfaceOp = request.surfaceOp ?? (effectiveHostId === 'dsh' ? 'replace' : undefined)
+  const resolvedHostCapabilities = resolveHostCapabilitiesForFold(
+    effectiveHostId,
+    request.supportedCapabilities,
+  )
+  let resolvedErasureMode: TodoUnitHistoryErasureMode | null = null
 
   const failPreflight = (
     status: 'disabled' | 'fallback_keep_raw',
@@ -436,22 +438,24 @@ export function preflightTodoUnitFoldForObs(
       undefined,
       undefined,
       prefixDigest,
+      null,
+      resolvedErasureMode,
+      resolvedHostCapabilities,
     ),
   })
 
   if (policy?.enabled !== true) {
     return failPreflight('disabled', 'disabled')
   }
-  const effectiveHostId = request.hostId ?? 'dsh'
-  const effectiveSurfaceOp = request.surfaceOp ?? (effectiveHostId === 'dsh' ? 'replace' : undefined)
   const erasureSafety = evaluateHostHistoryErasureSafety({
     hostId: effectiveHostId,
-    supportedCapabilities: request.supportedCapabilities ?? DEFAULT_CAPABILITIES_BY_HOST[effectiveHostId] ?? [],
+    supportedCapabilities: resolvedHostCapabilities,
     surfaceOp: effectiveSurfaceOp,
     iterationContext: request.iterationContext,
     sessionAction: request.sessionAction,
     forcedSessionMode: request.forcedSessionMode,
   })
+  resolvedErasureMode = erasureSafety.executionMode
   if (!erasureSafety.erasesNativeHistory) {
     return failPreflight('fallback_keep_raw', erasureSafety.fallbackReason ?? 'native_resume_retains_history')
   }
@@ -560,6 +564,8 @@ export function preflightTodoUnitFoldForObs(
     endSeq,
     preservedFailureFacts,
     preservedOpenObligations,
+    historyErasureMode: erasureSafety.executionMode,
+    hostCapabilities: erasureSafety.hostCapabilities,
   }
 }
 
@@ -583,6 +589,8 @@ export function applyTodoUnitFoldAndPrefetch(
     endSeq,
     preservedFailureFacts,
     preservedOpenObligations,
+    historyErasureMode,
+    hostCapabilities,
   } = preflight
 
   const keepRaw = (
@@ -600,6 +608,8 @@ export function applyTodoUnitFoldAndPrefetch(
     replacementTokens,
     livePrefixDigest,
     obsMeta,
+    historyErasureMode,
+    hostCapabilities,
   )
 
   let obsMeta: TodoUnitFoldOutcome['obsNextCmd'] = null
@@ -727,6 +737,8 @@ export function applyTodoUnitFoldAndPrefetch(
     replacementTokens,
     netSavingsTokens: tokenGate.net_savings_tokens,
     amortizedNetSavingsTokens: tokenGate.amortized_net_savings_tokens,
+    historyErasureMode,
+    hostCapabilities,
     errorObservation: null,
   }
 }

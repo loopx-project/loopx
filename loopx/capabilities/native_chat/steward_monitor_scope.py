@@ -86,6 +86,23 @@ def read_steward_monitor_scope(
     )
 
 
+def session_delegation_filter(
+    runtime_root: Path, session: Mapping[str, object] | None,
+) -> Mapping[str, object]:
+    """Use the original steward's saved preset, never a threshold from a handoff."""
+    if not session:
+        return {}
+    context = session.get("steward_context") or session.get("steward_background_context")
+    binding = context.get("binding_id") if isinstance(context, Mapping) else None
+    if not isinstance(binding, str) or not binding:
+        return {}
+    scope = read_steward_monitor_scope(
+        runtime_root, f"steward-agent-{binding}", "steward-delegation-followthrough",
+    )
+    policy = scope.get("delegation_filter") if scope else None
+    return policy if isinstance(policy, Mapping) else {}
+
+
 def write_steward_monitor_scope(
     runtime_root: Path,
     goal_id: str,

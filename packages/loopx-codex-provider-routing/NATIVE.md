@@ -115,6 +115,40 @@ environment and its normal extension/host rollback paths with the same drain
 boundary. A successful pip install, plugin registration or relay health response
 alone never means pending user questions were answered.
 
+## Choose a subscription for a managed conversation
+
+With provider 0.15.11 and a matching Chat host, the local owner can use a
+different approved subscription for each registered Codex conversation. Read
+`GET /api/chat/managed-subscriptions` for local slot labels. The owner lists
+only currently usable, recently observed subscriptions for this Codex home.
+An empty list leaves the usual host settings available.
+
+When opening a conversation with `POST /api/chat/sessions`, choose one label
+from that list. For example, with a configured slot named `secondary` use
+
+```json
+{"goal_id":"example","managed_agent_id":"editor","agent_id":"codex","mode":"new","subscription_slot":"secondary"}
+```
+
+Omit the field for the existing host route. An explicit choice is fixed for
+that conversation. Resuming keeps the same native thread, workspace and
+subscription. App settings and desktop login remain unchanged. The provider
+retains renewal authority and supplies model access to a fresh ephemeral
+app-server over its private stdio channel. Chat stores only a local label and
+a private identity check. Readback returns the label.
+
+If the account is replaced, disabled, stale or exhausted, new model work
+stops. Restore the same subscription in account settings and let the observer
+confirm availability. The selected route never falls back to another account
+or a paid API. Retry only after checking the last accepted Turn. To roll back,
+stop continuation on pinned conversations first. Restore a matching Chat and
+provider together before continuing them. Older hosts do not enforce pins.
+
+本机可为每个新建的托管 Codex 会话选择已获准且可用的订阅。留空时沿用本机设置。
+指定订阅后，续跑和重启都会复核同一账号。订阅暂不可用时，先恢复原账号并等待
+观察器确认，再检查最近一轮。此功能不会切换桌面登录，也不会自动改用付费 API。
+回退旧版前请先停止相关会话的续跑，旧版无法识别订阅绑定。
+
 ## The user task
 
 Previously an exhausted account required finding another account, closing clients,

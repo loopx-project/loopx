@@ -440,7 +440,13 @@ def _handle_registry_inspection_command(
 ) -> int:
 	"""Keep one inspection adapter and the full CLI's existing patch points."""
 	if args.command == "registry":
-		payload = inspect_registry(registry_path)
+		try:
+			payload = inspect_registry(registry_path)
+		except (OSError, ValueError) as exc:
+			# A registry that exists but cannot be read or decoded is reported like a missing one.
+			payload = {"ok": False, "registry": str(registry_path), "error": str(exc)}
+			print_payload(payload, args.format, render_registry_markdown)
+			return 1
 		from .cli_commands.registry_inspection import select_registry_goals
 
 		try:
@@ -774,7 +780,9 @@ def _dispatch_common_command(
 			args, output_format=output_format, print_payload=print_payload,
 		)
 	if args.command in {"agent-context", "agent-directory", "agent-capabilities"}:
-		from .paths import effective_runtime_root
+		from .control_plane.projects.registry_codec import load_registry
+		from .paths import resolve_runtime_root
+		from .registry import validated_registry_goals
 
 		if args.command == "agent-context":
 			from .cli_commands.agent_context import handle_agent_context as handle
@@ -782,10 +790,15 @@ def _dispatch_common_command(
 			from .cli_commands.agent_directory import handle_agent_directory as handle
 		else:
 			from .cli_commands.agent_capabilities import handle_agent_capabilities as handle
-		return handle(
-			args, registry_path, effective_runtime_root(registry_path, args.runtime_root),
-			print_payload, output_format,
-		)
+		try:
+			registry = load_registry(registry_path)
+			validated_registry_goals(registry)
+			override = str(args.runtime_root) if args.runtime_root is not None else None
+			runtime_root = resolve_runtime_root(registry, override, registry_path=registry_path)
+		except (OSError, ValueError) as exc:
+			# An unreadable or undecodable registry; report it the way registry resolution does.
+			raise SystemExit(str(exc)) from exc
+		return handle(args, registry_path, runtime_root, print_payload, output_format)
 	if args.command in PROJECT_LIFECYCLE_COMMANDS:
 		from .cli_commands.project_lifecycle import handle_project_lifecycle_command
 		from .cli_rollout import append_cli_rollout_event

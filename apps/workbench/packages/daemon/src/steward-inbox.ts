@@ -348,7 +348,7 @@ export type StewardInlineCard =
   | {
       id: string;
       kind: 'supervision_alert';
-      alertKind: 'no_progress' | 'transient_exhausted' | 'permanent_error' | 'usage_limit';
+      alertKind: 'no_progress' | 'transient_exhausted' | 'permanent_error' | 'usage_limit' | 'auth_expired';
       threadId: string;
       threadTitle: string;
       turnId: string | null;
@@ -356,6 +356,9 @@ export type StewardInlineCard =
       detail: string | null;
       retryCount: number;
       detectedAt: string;
+      agentId?: string | null;
+      agentLabel?: string | null;
+      reloginMode?: 'wizard' | 'terminal' | null;
     }
   | {
       id: string;
@@ -424,6 +427,11 @@ export interface StewardSurfaceSnapshot {
   generatedAt: string;
   supervisionEnabled?: boolean;
   loopSupervisionPaused?: boolean;
+  loopSupervisionPausedReason?: string | null;
+  loopStandingSupervision?: {
+    armedAt: string;
+    source: 'top_bar' | 'chat_input';
+  } | null;
   counts: {
     needsYou: number;
     coreActions: number;
@@ -1209,6 +1217,9 @@ export class StewardInboxService {
           detail: alert.detail,
           retryCount: alert.retryCount,
           detectedAt: alert.detectedAt,
+          ...(alert.agentId ? { agentId: alert.agentId } : {}),
+          ...(alert.agentLabel ? { agentLabel: alert.agentLabel } : {}),
+          ...(alert.reloginMode !== undefined ? { reloginMode: alert.reloginMode } : {}),
         });
       }
       for (const esc of this.deps.supervision.getEscalatedReviews()) {
@@ -1380,16 +1391,21 @@ export class StewardInboxService {
       }
     }
 
+    const loopPolicy = scope.scoped
+      ? this.deps.supervision?.getLoopSupervisionPolicy({
+          goalId: scope.goalId,
+          parentThreadId: scope.parentThreadId,
+        }) ?? null
+      : null;
+
     return {
       generatedAt: nowIso,
       supervisionEnabled: this.deps.supervision?.isEnabled() ?? false,
       ...(scope.scoped
         ? {
-            loopSupervisionPaused:
-              this.deps.supervision?.isLoopAutoSupervisionPaused({
-                goalId: scope.goalId,
-                parentThreadId: scope.parentThreadId,
-              }) ?? false,
+            loopSupervisionPaused: loopPolicy ? !loopPolicy.enabled : false,
+            loopSupervisionPausedReason: loopPolicy?.pausedReason ?? null,
+            loopStandingSupervision: loopPolicy?.standingIntent ?? null,
           }
         : {}),
       counts: {

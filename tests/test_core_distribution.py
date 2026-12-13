@@ -420,6 +420,7 @@ def without_node(case_mktemp):
         "TEMP": str(directory),
         "TMP": str(directory),
         "LOOPX_REGISTRY": "",
+        "LOOPX_NODE_BIN": "",
     }
 
 
@@ -429,6 +430,7 @@ def test_installed_core_reads_empty_status_without_node(core_python, tmp_path, w
     prefix = ["--runtime-root", str(tmp_path / "runtime")]
     if configured:
         registry.write_text('{"schema_version": 1, "goals": []}', encoding="utf-8")
+        (tmp_path / "runtime").mkdir()
         prefix += ["--registry", str(registry)]
     arguments = [*prefix, "status", "--format", "json"]
 
@@ -446,6 +448,18 @@ def test_installed_core_reads_empty_status_without_node(core_python, tmp_path, w
         ).stdout)
         assert full["diagnostic_code"] == "node_unavailable"
         assert "projection_cache" not in full
+
+
+def test_installed_core_empty_status_preserves_invalid_node_diagnostic(core_python, tmp_path, without_node):
+    # A launcher that works but returns a non-Node version is a distinct failure.
+    result = _run(
+        core_python, ["--runtime-root", str(tmp_path / "runtime"), "status", "--format", "json"], tmp_path,
+        environment={**without_node, "LOOPX_NODE_BIN": core_python}, expected=1,
+    )
+    payload = json.loads(result.stdout)
+    assert payload["ok"] is False
+    assert payload["diagnostic_code"] == "node_probe_invalid_version"
+    assert "projection_envelope" not in payload
 
 
 def test_installed_core_connect_reports_missing_node_before_writes(core_python, tmp_path, without_node):
@@ -1586,10 +1600,21 @@ def test_installed_core_codex_prepares_only_an_admitted_valid_request(core_pytho
         "--owner", AGENT, "--idempotency-key", lease["idempotency_key"],
         "--expected-version", str(lease["version"])], workspace)
     binary, log = _fake_codex(tmp_path)
+    # The native Codex CLI receives the project directory as `-C <project>`
+    # (thread/start `cwd` on the app-server transport), not through any
+    # particular spawned process working directory. Honor that request here
+    # so the prompt lands in the project the host actually bound; a host
+    # that stops sending the project directory fails this test instead of
+    # writing to a stray cwd. Anchored on the prompt-capture block, which
+    # #10962 left unchanged (the former `turn_key = re.search(...)` anchor
+    # no longer matches the fake script and silently inserted nothing).
     binary.write_text(binary.read_text().replace(
-        'turn_key = re.search(r\'"turn_key":"([^"]+)"\', prompt).group(1)',
-        'pathlib.Path("worker-prompt.txt").write_text(prompt, encoding="utf-8")\n'
-        'turn_key = re.search(r\'"turn_key":"([^"]+)"\', prompt).group(1)',
+        'if os.environ.get("FAKE_CODEX_PROMPT_CAPTURE"):\n'
+        '    pathlib.Path(os.environ["FAKE_CODEX_PROMPT_CAPTURE"]).write_text(prompt, encoding="utf-8")',
+        'if os.environ.get("FAKE_CODEX_PROMPT_CAPTURE"):\n'
+        '    pathlib.Path(os.environ["FAKE_CODEX_PROMPT_CAPTURE"]).write_text(prompt, encoding="utf-8")\n'
+        'pathlib.Path(cwd_val or ".").joinpath("worker-prompt.txt")'
+        '.write_text(prompt, encoding="utf-8")',
     ).replace(
         'result.update(json.loads(os.environ.get("FAKE_CODEX_RESULT_FIELDS", "{}")))',
         'pathlib.Path("squares.json").write_text(json.dumps([n*n for n in range(8)]))\n'

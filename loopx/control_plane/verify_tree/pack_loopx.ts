@@ -259,9 +259,9 @@ export const LOOPX_VERIFY_TREE_PACK: DomainVerifyTreePack = {
       ownerContract: "loopx/control_plane/turn_driver/settlement.ts",
       maturity: "qualified_on_main",
       predicateSummary:
-        "Lost provider responses preserve prepared/ambiguous state and reconcile via same-operation readback with at-most-once debit and host launch.",
+        "Lost responses preserve prepared or ambiguous state. Same-operation readback repairs missing receipts with at most one debit and one host launch.",
       counterexample:
-        "Committed writeback followed by response loss triggers duplicate quota debit or second Host execution.",
+        "A lost writeback response or failed receipt repair after debit triggers a second debit or host launch.",
       leafBindings: [
         RELEASE_INVARIANTS_LEAF,
         {

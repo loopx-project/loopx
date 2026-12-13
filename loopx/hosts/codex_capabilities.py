@@ -43,7 +43,11 @@ CODEX_APP_SERVER_HOST_CAPABILITIES: HostHarnessCapabilities = (
             integration_tier="orchestrated_app",
             adapter_module="loopx.control_plane.turn_driver.codex_operation_host",
             supported_capabilities=(
-                "session_fork", "managed_thread_resume", "session_identity_binding", "local_file_pointer_read",
+                "session_fork",
+                "managed_thread_resume",
+                "local_file_pointer_read",
+                "session_identity_binding",
+                "in_tree_span_fold",
             ),
             hook_events=(),
             requires_utf8_stdio=True,
@@ -51,8 +55,9 @@ CODEX_APP_SERVER_HOST_CAPABILITIES: HostHarnessCapabilities = (
             native_scheduler_primitive=False,
             description=(
                 "Long-lived Codex app-server JSON-RPC stdio runner orchestrated by "
-                "LoopX Turn/Steward controllers with managed thread resume and native "
-                "thread/fork support; outer scheduler and Goals remain external."
+                "LoopX Turn/Steward controllers with managed thread resume, native "
+                "thread/fork, and thread/revert history pruning; outer scheduler and "
+                "Goals remain external."
             ),
         )
     )

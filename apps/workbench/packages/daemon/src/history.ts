@@ -31,7 +31,7 @@ const visibleVoice = (table: string) => `NOT (${table}.type='voice.message' AND 
 interface TurnBoundaries { silentTurnIds: string; turnIds: string[] }
 const eventOf = (r: Row): HistoryEvent => ({ threadId: r.thread_id, turnId: r.turn_id, seq: r.seq, type: r.type, ts: r.ts, data: JSON.parse(r.data) });
 const isWork = (e: HistoryEvent) => e.type === 'history.thought' || e.type === 'context.compaction' || e.type === 'history.tool.start';
-const isBoundary = (e: HistoryEvent) => ['input.request', 'approval.request', 'plan.delta', 'plan.completed'].includes(e.type);
+const isBoundary = (e: HistoryEvent) => ['turn.steered', 'input.request', 'approval.request', 'plan.delta', 'plan.completed'].includes(e.type);
 const hasOutput = (output: unknown, content: unknown): boolean => {
   if (output !== undefined && output !== null && output !== '') return true;
   if (typeof content === 'string') return content.length > 0;

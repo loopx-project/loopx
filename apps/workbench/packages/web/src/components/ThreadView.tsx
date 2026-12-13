@@ -442,7 +442,7 @@ export function ThreadView({ onOpenFinds, observeOlder = true, beforeItems, olde
               {item.at && Number.isFinite(Date.parse(item.at)) && (
                 <time className="message-time" dateTime={item.at} title={new Date(item.at).toLocaleString()}>{clockLabel(item.at)}</time>
               )}
-              {onEdit && (body || item.images.length > 0 || draft.references.length > 0 || draft.notes.length > 0) && !item.optimistic && !item.voice && !item.fromTerminal && !item.scheduled && !item.coordination && (
+              {onEdit && (body || item.images.length > 0 || draft.references.length > 0 || draft.notes.length > 0) && !item.optimistic && !item.steered && !item.voice && !item.fromTerminal && !item.scheduled && !item.coordination && (
                 <EditMessage
                   text={item.text}
                   imageIds={item.images.map((img) => img.id)}

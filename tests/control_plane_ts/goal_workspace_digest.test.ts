@@ -1,12 +1,27 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 
 import {
   GOAL_WORK_DISPLAY_CLASSES,
   compileGoalWorkspaceDigest,
   isGoalWorkTodo,
+  type GoalWorkspaceDigest,
   type GoalWorkspaceDigestInput,
 } from "../../loopx/control_plane/presentation/goal_workspace_digest.ts";
+import { importLegacyDashboardModule } from "./legacy_dashboard_paths.ts";
+
+const repoRoot = fileURLToPath(new URL("../../", import.meta.url));
+type ExplainBlockedSuggestion = { kind: "explain_blocked"; count: number; titles: string[] };
+const { deriveGoalSuggestions, explainBlockedPromptParams } = await importLegacyDashboardModule<{
+  deriveGoalSuggestions: (input: {
+    digest: Pick<GoalWorkspaceDigest, "lifecycle" | "work" | "needsYou">;
+    todos: readonly { todoId: string; text: string }[];
+    execution?: { kind: "running" | "idle" | "unknown" } | null;
+    criteria?: readonly { description: string; state: string }[] | null;
+  }) => Array<ExplainBlockedSuggestion | { kind: string }>;
+  explainBlockedPromptParams: (suggestion: ExplainBlockedSuggestion, locale: string) => { count: number; titles: string };
+}>(repoRoot, "src/features/personal-workspace/goal-suggestions.ts");
 
 const observedAt = "2026-10-11T10:00:00.000Z";
 const base: GoalWorkspaceDigestInput = { observedAt, activation: "active", todos: [], attention: [],
@@ -123,6 +138,22 @@ test("only a listed unfinished prerequisite makes work wait", () => {
   assert.equal(digest.work.classes.open, 3);
 });
 
+test("the observed resume condition applies to its open task alone", () => {
+  const held = { todoId: "dependent", done: false, status: "open",
+    resumeWhen: "monitor_changed:source", resumeReady: false };
+  const independent = { todoId: "independent", done: false, status: "open" };
+  const read = (todos: GoalWorkspaceDigestInput["todos"]) => compileGoalWorkspaceDigest({ ...base, todos }).work;
+  const work = read([held, independent, {todoId: "source", done: false, taskClass: "continuous_monitor"}]);
+  assert.deepEqual(work.rail.open, ["independent"]);
+  assert.deepEqual(work.rail.blocked, ["dependent"]);
+  assert.equal(work.rows.find(row => row.todoId === "dependent")?.displayClass, "waiting_dependency");
+  assert.deepEqual(read([held, {...independent, done: true}]).rail.open, []);
+  assert.deepEqual(read([{...held, resumeReady: true}]).rail.open, ["dependent"]);
+  assert.equal(read([{...held, done: true}]).rows[0].displayClass, "done");
+  assert.equal(read([{...held, status: "deferred"}]).rows[0].displayClass, "deferred");
+  assert.equal(read([{...held, resumeWhen: null}]).rows[0].displayClass, "open");
+});
+
 test("needs-you counts blocking decisions, keeps optional ones apart and reports unreadable as unavailable", () => {
   const digest = compileGoalWorkspaceDigest({ ...base, attention: [
     { blocking: true, updatedAt: "2026-10-11T08:00:00.000Z" },
@@ -213,9 +244,9 @@ test("one classification feeds responsibility groups and the all-work rail", () 
   });
   assert.deepEqual(digest.work.groups.map(group => group.ownerId), ["worker-a", "worker-b", "worker-c", null]);
   assert.deepEqual(digest.work.groups[0].todoIds, ["held", "blocked"]);
-  assert.deepEqual(digest.work.rail.open, ["live", "next", "waiting"]);
+  assert.deepEqual(digest.work.rail.open, ["live", "next"]);
   assert.deepEqual(digest.work.rail.needsYou, ["held"]);
-  assert.deepEqual(digest.work.rail.blocked, ["blocked", "later"]);
+  assert.deepEqual(digest.work.rail.blocked, ["waiting", "blocked", "later"]);
   assert.deepEqual(digest.work.rail.done, ["done"]);
   assert.equal(digest.work.classes.needs_you, 1);
   assert.equal(digest.work.rows.find(row => row.todoId === "monitor"), undefined);
@@ -242,4 +273,43 @@ test("claims, missing dependencies and unrelated decisions cannot invent work st
   assert.equal(digest.work.rows[0].displayClass, "open");
   assert.equal(digest.work.groups[0].displayClass, "open");
   assert.equal(digest.work.classes.needs_you, 0);
+});
+
+test("mixed waiting and explicit blocked work keeps the combined view filter while explain-blocked cites only the real blocker", () => {
+  const todos = [
+    { todoId: "prereq", done: false, status: "open" as const, text: "Prepare schema snapshot" },
+    { todoId: "wait-dep", done: false, status: "open" as const, dependencies: ["prereq"], text: "Backfill dependent mart" },
+    { todoId: "wait-monitor", done: false, status: "open" as const,
+      resumeWhen: "monitor_changed:feed-watch", resumeReady: false, text: "Publish refreshed digest" },
+    { todoId: "explicit-blocker", done: false, status: "blocked" as const, text: "Provision warehouse credentials" },
+    { todoId: "later", done: false, status: "deferred" as const, text: "Archive legacy export" },
+    { todoId: "feed-watch", done: false, status: "open" as const, taskClass: "continuous_monitor", text: "Upstream feed watch" },
+  ];
+  const digest = compileGoalWorkspaceDigest({ ...base, todos });
+  assert.deepEqual(digest.work.rail.open, ["prereq"]);
+  assert.deepEqual(digest.work.rail.blocked, ["wait-dep", "wait-monitor", "explicit-blocker", "later"],
+    "Overview and Tasks retain waiting, blocked and deferred items in the Blocked-or-waiting filter");
+
+  const suggestions = deriveGoalSuggestions({ digest, todos });
+  assert.deepEqual(suggestions, [{
+    kind: "explain_blocked",
+    count: 1,
+    titles: ["Provision warehouse credentials"],
+  }]);
+  const explain = suggestions[0] as ExplainBlockedSuggestion;
+  assert.deepEqual(explainBlockedPromptParams(explain, "en"), {
+    count: 1,
+    titles: "“Provision warehouse credentials”",
+  });
+  assert.deepEqual(explainBlockedPromptParams(explain, "zh-CN"), {
+    count: 1,
+    titles: "「Provision warehouse credentials」",
+  });
+
+  const waitingOnlyDigest = compileGoalWorkspaceDigest({
+    ...base,
+    todos: todos.filter((todo) => todo.todoId !== "explicit-blocker"),
+  });
+  assert.deepEqual(waitingOnlyDigest.work.rail.blocked, ["wait-dep", "wait-monitor", "later"]);
+  assert.deepEqual(deriveGoalSuggestions({ digest: waitingOnlyDigest, todos }), []);
 });

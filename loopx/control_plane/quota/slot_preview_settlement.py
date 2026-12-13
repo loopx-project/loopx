@@ -8,6 +8,7 @@ import json
 from pathlib import Path
 from typing import TypeAlias, TypeVar, cast
 
+from .. import effect_runtime as _ts_slot_preview_runtime
 from ..effect_program import (
     SettlementFailure,
     SettlementFailureKind,
@@ -33,7 +34,6 @@ from .scheduler_ack import QUOTA_SCHEDULER_ACK_CLASSIFICATION
 from .settlement import read_heartbeat_settlement
 from .settlement_validation import completion_validation_spend_error
 from .spend_sources import (
-    DEFAULT_SLOT_SPEND_SOURCE,
     TURN_SCOPED_SLOT_SPEND_SOURCES,
     VISIBLE_GOAL_SLOT_SPEND_SOURCE,
 )
@@ -99,49 +99,45 @@ def todo_binding_error(
         if isinstance(status_payload, dict)
         else dict(status_payload)
     )
-    if settlement_identity is not None:
-        if (
-            requested_todo_id != settlement_identity.todo_id
-            or requested_replan_obligation_id
-            != settlement_identity.replan_obligation_id
-        ):
-            return (
-                "quota spend binding does not match the original settlement "
-                f"identity: expected {settlement_identity.binding_kind}="
-                f"{settlement_identity.binding_id}"
-            )
-        return completion_validation_spend_error(
-            status_dict,
-            goal_id=goal_id,
-            todo_id=requested_todo_id,
-            agent_id=agent_id,
-            selected_todo=selected,
-            delivery_run=delivery_run,
-        )
-    selected_todo_id = normalize_todo_id(selected.get("todo_id"))
-    if requested_todo_id and selected_todo_id and requested_todo_id != selected_todo_id:
-        return (
-            f"quota spend todo binding mismatch: selected todo is "
-            f"{selected_todo_id} but --todo-id is {requested_todo_id}; "
-            "complete or update the selected todo first, or record a replan"
-        )
-    if (
-        source == DEFAULT_SLOT_SPEND_SOURCE
-        and before.get("normal_delivery_allowed") is True
-        and selected_todo_id
-        and not requested_todo_id
-    ):
-        return (
-            f"quota spend requires --todo-id {selected_todo_id} for heartbeat "
-            "delivery so the accounted turn is bound to the selected todo"
-        )
+    policy = _ts_slot_preview_runtime.effect_runtime_result(
+        "quota.slot_preview.evaluate",
+        {
+            "action": "evaluate_settlement_policy",
+            "operation": "todo_binding_error",
+            "source": source,
+            "requested_todo_id": requested_todo_id,
+            "requested_replan_obligation_id": requested_replan_obligation_id,
+            "has_settlement_identity": settlement_identity is not None,
+            "identity_todo_id": (
+                settlement_identity.todo_id if settlement_identity is not None else None
+            ),
+            "identity_replan_obligation_id": (
+                settlement_identity.replan_obligation_id
+                if settlement_identity is not None
+                else None
+            ),
+            "identity_binding_kind": (
+                settlement_identity.binding_kind.value
+                if settlement_identity is not None
+                else None
+            ),
+            "identity_binding_id": (
+                settlement_identity.binding_id if settlement_identity is not None else None
+            ),
+            "selected_todo_id": normalize_todo_id(selected.get("todo_id")),
+            "normal_delivery_allowed": before.get("normal_delivery_allowed") is True,
+        },
+    )
+    binding_error = policy.get("error")
+    if isinstance(binding_error, str) and binding_error:
+        return binding_error
     return completion_validation_spend_error(
         status_dict,
         goal_id=goal_id,
         todo_id=requested_todo_id,
         agent_id=agent_id,
         selected_todo=selected,
-        delivery_run=None,
+        delivery_run=delivery_run if settlement_identity is not None else None,
     )
 
 
@@ -197,25 +193,28 @@ def resolve_preview_settlement(
     )
     if readback is None:
         return PreviewSettlementResolution()
-    if (
-        isinstance(readback.progress, dict)
-        and readback.progress.get("closeout_kind")
-        in {"typed_blocked_writeback_no_spend", "capability_duty_retired_no_spend"}
-    ):
-        return PreviewSettlementResolution(
-            identity=readback.identity.value,
-            result=readback.settlement,
-            delivery_run=readback.writeback_run,
-            reason=(
-                "this exact capability duty was retired and must not consume a quota slot; "
-                "reassess the current frontier in a new Turn"
-                if readback.progress.get("closeout_kind")
-                == "capability_duty_retired_no_spend"
-                else "this Turn already closed with an exact typed blocked writeback "
-                "and must not consume a quota slot; retry the Todo only after "
-                "its external blocker changes or a bounded backoff"
-            ),
+    closeout_kind = (
+        readback.progress.get("closeout_kind")
+        if isinstance(readback.progress, dict)
+        else None
+    )
+    if closeout_kind:
+        no_spend = _ts_slot_preview_runtime.effect_runtime_result(
+            "quota.slot_preview.evaluate",
+            {
+                "action": "evaluate_settlement_policy",
+                "operation": "closeout_no_spend_reason",
+                "closeout_kind": closeout_kind,
+            },
         )
+        no_spend_reason = no_spend.get("reason")
+        if isinstance(no_spend_reason, str) and no_spend_reason:
+            return PreviewSettlementResolution(
+                identity=readback.identity.value,
+                result=readback.settlement,
+                delivery_run=readback.writeback_run,
+                reason=no_spend_reason,
+            )
     identity_result = readback.identity
     identity = identity_result.value if identity_result.failure is None else None
     result: PreviewSettlementResult = (
@@ -224,7 +223,11 @@ def resolve_preview_settlement(
     return PreviewSettlementResolution(
         identity=identity,
         result=result,
-        delivery_run=result.value if result.failure is None and isinstance(result.value, dict) else None,
+        delivery_run=(
+            result.value
+            if result.failure is None and isinstance(result.value, dict)
+            else None
+        ),
         delivery_workspace_causality=readback.workspace_causality,
         reason=result.failure.reason if result.failure is not None else None,
         writeback_committed=receipt_committed(
@@ -245,39 +248,29 @@ def unbound_visible_goal_settlement_failure(
     turn_instance_id: str | None,
 ) -> SettlementResult[SettlementIdentity] | None:
     """Reject unbound visible-goal previews when a selected Todo requires binding."""
-    if (
-        source != VISIBLE_GOAL_SLOT_SPEND_SOURCE
-        or before.get("normal_delivery_allowed") is not True
-    ):
-        return None
     selected = _dict_or_empty(before.get("selected_todo"))
-    selected_todo_id = normalize_todo_id(selected.get("todo_id"))
-    if not selected_todo_id:
-        return None
-    if bool(requested_todo_id) == bool(requested_replan_obligation_id):
-        reason = (
-            "visible Goal settlement requires exactly one todo_id or "
-            "replan_obligation_id binding"
-        )
-    elif not turn_instance_id:
-        reason = (
-            "visible Goal settlement for selected Todo "
-            f"{selected_todo_id} requires turn_instance_id from quota should-run; "
-            "rerun the guard with --begin-turn"
-        )
-    else:
-        return None
-    return SettlementResult.failed(
-        kind=SettlementFailureKind.IDENTITY_MISMATCH,
-        step_kind=SettlementStepKind.VALIDATION,
-        reason=reason,
-        details={
+    policy = _ts_slot_preview_runtime.effect_runtime_result(
+        "quota.slot_preview.evaluate",
+        {
+            "action": "evaluate_settlement_policy",
+            "operation": "unbound_visible_goal_failure",
             "source": source,
-            "selected_todo_id": selected_todo_id,
+            "normal_delivery_allowed": before.get("normal_delivery_allowed") is True,
+            "selected_todo_id": normalize_todo_id(selected.get("todo_id")),
             "requested_todo_id": requested_todo_id,
             "requested_replan_obligation_id": requested_replan_obligation_id,
             "turn_instance_id": turn_instance_id,
         },
+    )
+    failure = policy.get("failure")
+    if not isinstance(failure, dict):
+        return None
+    details = failure.get("details")
+    return SettlementResult.failed(
+        kind=SettlementFailureKind(str(failure["kind"])),
+        step_kind=SettlementStepKind(str(failure["step_kind"])),
+        reason=str(failure["reason"]),
+        details=cast(dict[str, object], details) if isinstance(details, dict) else None,
     )
 
 
@@ -411,16 +404,15 @@ def admits_delivery_completion_spend_state(
     settlement: PreviewSettlementResolution,
 ) -> bool:
     """Admit the decision states one delivery-completion spend may settle from."""
-    from ..effect_program import SettlementBindingKind
-
-    state = str(before.get("state") or "")
-    if state in DELIVERY_COMPLETION_SPEND_STATES:
-        return True
-    if state != TERMINAL_NO_FOLLOWUP_DECISION_STATE:
-        return False
-    return (
-        identity is not None
-        and identity.binding_kind is SettlementBindingKind.AUTONOMOUS_REPLAN
-        and settlement.writeback_committed is True
-        and settlement.spend_committed is not True
+    policy = _ts_slot_preview_runtime.effect_runtime_result(
+        "quota.slot_preview.evaluate",
+        {
+            "action": "evaluate_settlement_policy",
+            "operation": "admits_delivery_completion_spend_state",
+            "before_state": str(before.get("state") or ""),
+            "binding_kind": identity.binding_kind.value if identity is not None else None,
+            "writeback_committed": settlement.writeback_committed is True,
+            "spend_committed": settlement.spend_committed is True,
+        },
     )
+    return policy.get("admitted") is True

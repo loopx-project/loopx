@@ -11,6 +11,7 @@ import { test } from 'node:test';
 const execFileAsync = promisify(execFile);
 const LOOPX_CONTEXT_BIN = resolve(dirname(fileURLToPath(import.meta.url)), '../bin/loopx-context');
 import { AttachmentStore } from '../src/attachments.js';
+import { LoopxBindings, type LoopxPermission } from '../src/adapters/loopx/binding.js';
 import { goalContextBlock } from '../src/adapters/loopx/context.js';
 import { LoopxService } from '../src/adapters/loopx/service.js';
 import type {
@@ -31,6 +32,8 @@ import { Workdirs } from '../src/workdirs.js';
 class MockAdapter implements AgentAdapter {
   readonly starts: Array<{ cwd: string; permissionMode: string; model?: string | null; coordinationEnv?: Record<string, string> }> = [];
   failNextStarts = 0;
+  failModeChange = false;
+  readonly modeChanges: string[] = [];
   delayAvailableMs = 0;
   isAvailable = true;
 
@@ -122,6 +125,8 @@ class MockAdapter implements AgentAdapter {
       },
       setPermissionMode: async (next) => {
         mode = next;
+        this.modeChanges.push(next);
+        if (this.failModeChange) throw new Error('mode change rejected');
       },
       cancel: async () => undefined,
       close: async () => undefined,
@@ -171,7 +176,7 @@ async function waitFor(predicate: () => boolean, timeoutMs = 4000): Promise<void
 }
 
 async function createHarness(opts: { coreProposals?: unknown[] } = {}) {
-  const dir = mkdtempSync(join(tmpdir(), 'main-conv-test-'));
+  const dir = mkdtempSync(join(tmpdir(), 'main-'));
   const wsA = join(dir, 'project-a');
   const wsB = join(dir, 'project-b');
   const subA = join(wsA, 'nested');
@@ -255,7 +260,7 @@ async function createHarness(opts: { coreProposals?: unknown[] } = {}) {
   assert.ok(httpAddr && typeof httpAddr === 'object');
   const httpBase = `http://127.0.0.1:${httpAddr.port}`;
 
-  const bindGoalThread = async (goalId: string, workspace: string, permission: 'read_only' | 'workspace_auto', title: string) => {
+  const bindGoalThread = async (goalId: string, workspace: string, permission: LoopxPermission, title: string) => {
     const th = await manager.createThread({ agent: 'claude', cwd: workspace, title });
     loopx.bindings.set(th.id, {
       goalId,
@@ -425,6 +430,41 @@ test('Hardening 1: model-side dispatch derives authority from server binding, en
   } finally {
     await h.close();
   }
+});
+
+test('a user can change a live Goal binding and a failed provider change retains the previous grant', async () => {
+  const h = await createHarness();
+  try {
+    const main = await h.bindGoalThread('switch', h.wsA, 'read_only', 'Review');
+    const headers = { Authorization: `Bearer ${h.token}`, 'Content-Type': 'application/json' };
+    const change = (expectedPermission: LoopxPermission, permission: LoopxPermission) =>
+      fetch(`${h.httpBase}/api/loopx/goal/${main.id}/permission`, {
+        method: 'POST', headers, body: JSON.stringify({ expectedPermission, permission }),
+      });
+    const read = () => new LoopxBindings(join(h.dir, 'data', 'loopx-threads.json')).get(main.id)?.permission;
+    await h.manager.startTurn(main.id, { text: 'hello' });
+    await waitFor(() => h.store.getThread(main.id)?.status === 'idle');
+    assert.equal((await change('read_only', 'full_access')).status, 200);
+    assert.equal(h.claude.modeChanges.at(-1), 'full_access');
+    assert.equal(read(), 'full_access');
+    assert.equal((await change('read_only', 'workspace_auto')).status, 409);
+    const token = h.ledger.mainConversationEnvironment(main.id)!.LOOPX_WORKBENCH_MAIN_TOKEN!;
+    const dispatch = () => callUnixSocket(h.ledger.socketPath, { method: 'steward_session_handoff',
+      params: { mode: 'spawn', title: 'Review', objective: 'Review changes', agent: 'codex', permissionMode: 'full_access' } }, token);
+    const accepted = await dispatch();
+    assert.equal(accepted.status, 200);
+    assert.equal(accepted.json.result.task.permissionMode, 'full_access');
+    assert.equal((await change('full_access', 'workspace_auto')).status, 200);
+    assert.equal((await dispatch()).status, 403);
+    h.claude.failModeChange = true;
+    assert.equal((await change('workspace_auto', 'full_access')).ok, false);
+    assert.equal(read(), 'workspace_auto');
+    assert.equal((await dispatch()).status, 403);
+    h.claude.failModeChange = false;
+    assert.equal((await change('workspace_auto', 'read_only')).status, 200);
+    assert.equal((await dispatch()).status, 403);
+    assert.equal(read(), 'read_only');
+  } finally { await h.close(); }
 });
 
 test('spawn replay binds normalized acceptance criteria over HTTP and preserves existing ledger rows', async () => {

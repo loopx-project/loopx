@@ -26,6 +26,7 @@ from ..control_plane.turn_driver.ark_ma_turn_host import (
     ArkMaClient,
     ArkMaClientError,
     ArkMaHttpClient,
+    ArkMaSubprocessClient,
     ArkMaTurnEventSummary,
     DEFAULT_ARK_MA_AGENT_ID_ENV,
     DEFAULT_ARK_MA_API_KEY_ENV_VAR,
@@ -276,13 +277,25 @@ class ArkMaChatAdapter:
             assert self.client is not None
             title = f"loopx-chat-{self.work_dir.name}"[:120]
             try:
-                created = self.client.create_session(
-                    agent_id=self.ark_agent_id,
-                    environment_id=self.environment_id,
-                    title=title,
-                    vault_ids=self.vault_ids,
-                    timeout_seconds=min(90.0, self.timeout_sec) if self.timeout_sec else 90.0,
-                )
+                if isinstance(self.client, (ArkMaHttpClient, ArkMaSubprocessClient)):
+                    created = self.client.create_session(
+                        agent_id=self.ark_agent_id,
+                        environment_id=self.environment_id,
+                        title=title,
+                        vault_ids=self.vault_ids,
+                        timeout_seconds=min(90.0, self.timeout_sec) if self.timeout_sec else 90.0,
+                        launch_guard=self._launch_guard,
+                    )
+                else:
+                    guard_ctx = self._launch_guard() if self._launch_guard is not None else nullcontext()
+                    with guard_ctx:
+                        created = self.client.create_session(
+                            agent_id=self.ark_agent_id,
+                            environment_id=self.environment_id,
+                            title=title,
+                            vault_ids=self.vault_ids,
+                            timeout_seconds=min(90.0, self.timeout_sec) if self.timeout_sec else 90.0,
+                        )
             except ArkMaClientError as exc:
                 self._unhealthy = True
                 if exc.failure_kind == "executor_timeout":
@@ -357,30 +370,39 @@ class ArkMaChatAdapter:
             elif ev_type == "span.model_request_start":
                 emit("agent.phase", {"phase": "reasoning", "label": "正在推理"})
 
-        guard_ctx = self._launch_guard() if self._launch_guard is not None else nullcontext()
         try:
-            with guard_ctx:
-                assert self.client is not None
-                if isinstance(self.client, ArkMaHttpClient):
-                    executor = (
-                        build_workspace_self_hosted_tool_executor(
-                            work_dir=self.work_dir,
-                            read_only=read_only_tools,
-                        )
-                        if self.self_hosted_tools
-                        else None
+            assert self.client is not None
+            if isinstance(self.client, ArkMaHttpClient):
+                executor = (
+                    build_workspace_self_hosted_tool_executor(
+                        work_dir=self.work_dir,
+                        read_only=read_only_tools,
                     )
-                    events = self.client.send_turn_events(
-                        session_id=session_id,
-                        text=prompt,
-                        session_thread_id=self._session_thread_id,
-                        timeout_seconds=self.timeout_sec,
-                        idle_timeout_seconds=self.idle_timeout_sec,
-                        on_event=on_stream_event,
-                        cancel_event=cancel_event,
-                        tool_executor=executor,
-                    )
-                else:
+                    if self.self_hosted_tools
+                    else None
+                )
+                events = self.client.send_turn_events(
+                    session_id=session_id,
+                    text=prompt,
+                    session_thread_id=self._session_thread_id,
+                    timeout_seconds=self.timeout_sec,
+                    idle_timeout_seconds=self.idle_timeout_sec,
+                    on_event=on_stream_event,
+                    cancel_event=cancel_event,
+                    tool_executor=executor,
+                    launch_guard=self._launch_guard,
+                )
+            elif isinstance(self.client, ArkMaSubprocessClient):
+                events = self.client.send_turn_events(
+                    session_id=session_id,
+                    text=prompt,
+                    session_thread_id=self._session_thread_id,
+                    timeout_seconds=self.timeout_sec,
+                    launch_guard=self._launch_guard,
+                )
+            else:
+                guard_ctx = self._launch_guard() if self._launch_guard is not None else nullcontext()
+                with guard_ctx:
                     events = self.client.send_turn_events(
                         session_id=session_id,
                         text=prompt,

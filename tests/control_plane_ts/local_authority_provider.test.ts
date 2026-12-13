@@ -132,14 +132,25 @@ function providerCalls(directory: string, revision: string, dryRun: boolean) {
       source: {source_authority: "file_v0", store_identity: "file:synthetic",
         provider_revision: revision, cursor: "1"},
     }],
-    readLocalCoordinationTodoCommitCurrent: [{
-      runtime_root: directory,
-      goal_id: "goal-a",
-      schema_version: "loopx_local_coordination_todo_commit_current_request_v0",
-      todo_id: "todo-a",
-      provider_revision: revision,
-      cursor: "1",
-    }],
+    readLocalCoordinationTodoCommitCurrent: [
+      {
+        runtime_root: directory,
+        goal_id: "goal-a",
+        schema_version: "loopx_local_coordination_todo_commit_current_request_v0",
+        todo_id: "todo-a",
+        provider_revision: revision,
+        cursor: "1",
+      },
+      {
+        runtime_root: directory,
+        goal_id: "goal-a",
+        schema_version: "loopx_local_coordination_todo_commit_current_request_v0",
+        todo_id: "todo-a",
+        provider_revision: revision,
+        cursor: "1",
+        fields: ["next_due_at"],
+      },
+    ],
     createLocalCoordinationTodo: [
       // Only reviewed create carries a revision; older wires must reach opening
       // without a v2-only field that would reject the transport first.
@@ -477,4 +488,226 @@ for (const provider of ["file", "sqlite"] as const) {
       if (provider === "sqlite") assert.equal((await readdir(join(directory, "authority"))).includes("file-v0"), false);
     });
   }
+}
+
+for (const provider of ["file", "sqlite"] as const) {
+  test(`${provider} readLocalCoordinationTodoCommitCurrent scopes ownership to watched fields`, async t => {
+    const directory = await root(t);
+    const goalId = "goal-field-scope";
+    if (provider === "sqlite") await selectLocalSqliteAuthority(directory, goalId, true);
+    await engageCanonicalRoute(directory, goalId);
+    const store = await openLocalAuthorityStore(directory, goalId);
+    const {canonicalAuthoritySha256} = await import("../../loopx/control_plane/coordination/authority_store_codec.ts");
+    const {TODO_CANONICAL_READ_RECORD_FIELDS, TODO_CANONICAL_READ_RECORD_SCHEMA} =
+      await import("../../loopx/control_plane/coordination/coordination_projection.ts");
+    const {executeCoordinationTodoUpdate} = await import("../../loopx/control_plane/coordination/todo_update.ts");
+
+    const initialDue = "2099-02-01T06:00:00Z";
+    const advancedDue = "2026-12-11T09:00:00Z";
+    const rescheduledDue = "2099-05-01T10:00:00Z";
+    const todos = [
+      {
+        schema_version: "todo_item_v0",
+        todo_id: "mon-a",
+        role: "agent",
+        status: "open",
+        done: false,
+        text: "Watch primary signal",
+        archive_state: "active",
+        source_section: "Agent Todo",
+        task_class: "continuous_monitor",
+        claimed_by: "agent-a",
+        target_key: "sig-a",
+        cadence: "6h",
+        next_due_at: initialDue,
+        watch_only: "true",
+      },
+      {
+        schema_version: "todo_item_v0",
+        todo_id: "mon-b",
+        role: "agent",
+        status: "open",
+        done: false,
+        text: "Watch sibling signal",
+        archive_state: "active",
+        source_section: "Agent Todo",
+        task_class: "continuous_monitor",
+        claimed_by: "agent-a",
+        target_key: "sig-b",
+        cadence: "12h",
+        next_due_at: "2099-03-01T06:00:00Z",
+        watch_only: "true",
+      },
+    ];
+    const projection = {
+      goal_id: goalId,
+      handoff_mode: "soft_claim",
+      todos,
+      leases: [],
+      todo_read_model: {
+        schema_version: TODO_CANONICAL_READ_RECORD_SCHEMA,
+        todo_count: todos.length,
+        records_sha256: canonicalAuthoritySha256(todos),
+        contract_fields: [...TODO_CANONICAL_READ_RECORD_FIELDS],
+      },
+    };
+    const seed = await store.commitAuthority({
+      operation_id: "seed-monitors",
+      expected_provider_revision: null,
+      events: [],
+      receipts: [],
+      next_projection: projection,
+    });
+    assert.equal(seed.status, "applied");
+    if (seed.status !== "applied") return;
+
+    const update = (
+      todoId: string,
+      operationId: string,
+      patch: Record<string, unknown>,
+      planningIntent: Record<string, unknown> = {},
+    ) => executeCoordinationTodoUpdate(store, {
+      goal_id: goalId,
+      todo_id: todoId,
+      expected_role: null,
+      actor_agent_id: "agent-a",
+      registered_agents: ["agent-a"],
+      operation_id: operationId,
+      patch,
+      clear_fields: [],
+      planning_intent: planningIntent,
+      dry_run: false,
+      now: new Date("2026-12-11T09:00:00Z"),
+    });
+
+    const check = (
+      anchor: {provider_revision: unknown; cursor: unknown; operation_id?: string},
+      fields?: readonly string[],
+    ) => runtime.readLocalCoordinationTodoCommitCurrent({
+      schema_version: "loopx_local_coordination_todo_commit_current_request_v0",
+      runtime_root: directory,
+      goal_id: goalId,
+      todo_id: "mon-a",
+      provider_revision: anchor.provider_revision,
+      cursor: anchor.cursor,
+      ...(anchor.operation_id ? {operation_id: anchor.operation_id} : {}),
+      ...(fields === undefined ? {} : {fields}),
+    });
+
+    // 1. Advance mon-a next_due_at, then apply a note-only edit on mon-a and reschedule mon-b.
+    const advance1 = await update("mon-a", "advance-1", {}, {monitor_metadata: {next_due_at: advancedDue}});
+    assert.equal(advance1.status, "applied", JSON.stringify(advance1));
+    assert.deepEqual((advance1.original_receipt as Record<string, unknown>).written_fields, ["next_due_at"]);
+
+    const noteOnly = await update("mon-a", "note-only-1", {note: "Owner verified context"});
+    assert.equal(noteOnly.status, "applied", JSON.stringify(noteOnly));
+    assert.deepEqual((noteOnly.original_receipt as Record<string, unknown>).written_fields, ["note"]);
+
+    const siblingReschedule = await update("mon-b", "sibling-resched-1", {}, {monitor_metadata: {next_due_at: "2099-04-01T08:00:00Z"}});
+    assert.equal(siblingReschedule.status, "applied", JSON.stringify(siblingReschedule));
+
+    // Whole-Todo check still sees note-only edit as superseding mon-a.
+    const wholeTodoCheck = await check({
+      provider_revision: advance1.provider_revision,
+      cursor: advance1.cursor,
+      operation_id: "advance-1",
+    });
+    assert.equal(wholeTodoCheck.status, "superseded", JSON.stringify(wholeTodoCheck));
+
+    // Field-scoped check for next_due_at sees mon-a next_due_at as still current with latest revision!
+    const dueOnlyCheck = await check({
+      provider_revision: advance1.provider_revision,
+      cursor: advance1.cursor,
+      operation_id: "advance-1",
+    }, ["next_due_at"]);
+    assert.equal(dueOnlyCheck.status, "current", JSON.stringify(dueOnlyCheck));
+    assert.equal(dueOnlyCheck.provider_revision, siblingReschedule.provider_revision);
+    assert.equal(dueOnlyCheck.cursor, siblingReschedule.cursor);
+
+    // 2. Same-timestamp explicit next_due_at rewrite (single commit, changed=false) supersedes next_due_at.
+    const sameTsRewrite = await update("mon-a", "same-ts-rewrite-1", {}, {monitor_metadata: {next_due_at: advancedDue}});
+    assert.equal(sameTsRewrite.status, "no_change", JSON.stringify(sameTsRewrite));
+    assert.deepEqual((sameTsRewrite.original_receipt as Record<string, unknown>).written_fields, ["next_due_at"]);
+
+    const afterSameTs = await check({
+      provider_revision: advance1.provider_revision,
+      cursor: advance1.cursor,
+      operation_id: "advance-1",
+    }, ["next_due_at"]);
+    assert.equal(afterSameTs.status, "superseded", JSON.stringify(afterSameTs));
+    assert.equal(afterSameTs.superseded_by_operation_id, "same-ts-rewrite-1");
+
+    // 3. Combined note + same-timestamp next_due_at rewrite (changed=true) also supersedes next_due_at.
+    const advance2 = await update("mon-a", "advance-2", {}, {monitor_metadata: {next_due_at: initialDue}});
+    assert.equal(advance2.status, "applied", JSON.stringify(advance2));
+    const noteAndSameTs = await update(
+      "mon-a",
+      "note-and-same-ts-2",
+      {note: "Note plus explicit due takeover"},
+      {monitor_metadata: {next_due_at: initialDue}},
+    );
+    assert.equal(noteAndSameTs.status, "applied", JSON.stringify(noteAndSameTs));
+    assert.deepEqual(
+      (noteAndSameTs.original_receipt as Record<string, unknown>).written_fields,
+      ["next_due_at", "note"],
+    );
+    const afterNoteAndSameTs = await check({
+      provider_revision: advance2.provider_revision,
+      cursor: advance2.cursor,
+      operation_id: "advance-2",
+    }, ["next_due_at"]);
+    assert.equal(afterNoteAndSameTs.status, "superseded", JSON.stringify(afterNoteAndSameTs));
+    assert.equal(afterNoteAndSameTs.superseded_by_operation_id, "note-and-same-ts-2");
+
+    // 4. Explicit reschedule to a different timestamp supersedes next_due_at.
+    const advance3 = await update("mon-a", "advance-3", {}, {monitor_metadata: {next_due_at: advancedDue}});
+    assert.equal(advance3.status, "applied", JSON.stringify(advance3));
+    const resched = await update("mon-a", "resched-3", {}, {monitor_metadata: {next_due_at: rescheduledDue}});
+    assert.equal(resched.status, "applied", JSON.stringify(resched));
+    const afterResched = await check({
+      provider_revision: advance3.provider_revision,
+      cursor: advance3.cursor,
+      operation_id: "advance-3",
+    }, ["next_due_at"]);
+    assert.equal(afterResched.status, "superseded", JSON.stringify(afterResched));
+
+    // 5. Legacy update receipt lacking written_fields fails closed (superseded).
+    const advance4 = await update("mon-a", "advance-4", {}, {monitor_metadata: {next_due_at: advancedDue}});
+    assert.equal(advance4.status, "applied", JSON.stringify(advance4));
+    const currentHead = await store.loadAuthority();
+    assert.equal(currentHead.status, "loaded");
+    if (currentHead.status !== "loaded") return;
+    const legacyReceiptCommit = await store.commitAuthority({
+      operation_id: "legacy-update-no-fields",
+      expected_provider_revision: currentHead.provider_revision,
+      next_projection: currentHead.head,
+      events: [],
+      receipts: [{
+        schema_version: "loopx_coordination_todo_update_receipt_v0",
+        operation_id: "legacy-update-no-fields",
+        goal_id: goalId,
+        todo_id: "mon-a",
+        request_sha256: "0".repeat(64),
+        changed: false,
+      }],
+    });
+    assert.equal(legacyReceiptCommit.status, "applied");
+    const afterLegacy = await check({
+      provider_revision: advance4.provider_revision,
+      cursor: advance4.cursor,
+      operation_id: "advance-4",
+    }, ["next_due_at"]);
+    assert.equal(afterLegacy.status, "superseded", JSON.stringify(afterLegacy));
+
+    // 6. Invalid fields inputs fail closed with unavailable.
+    for (const invalidFields of [[], ["not_a_real_field"], ["next_due_at", "next_due_at"]]) {
+      const bad = await check({
+        provider_revision: advance4.provider_revision,
+        cursor: advance4.cursor,
+        operation_id: "advance-4",
+      }, invalidFields);
+      assert.equal(bad.status, "unavailable", JSON.stringify(bad));
+      assert.equal(bad.reason_code, "todo_commit_check_request_invalid");
+    }
+  });
 }
