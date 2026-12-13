@@ -434,12 +434,12 @@ test('each delegation is scoped to a Goal, recipient, original request and curre
   const b = { ...a, request_id: 'b', agent_id: 'checker', returns: [{ phase: 'conclusion', status: 'delivered', request_revision: 2 }] };
   const packet = [{ message_id: 'm1', role: 'user', text: 'Review', collaborations: [a, b, b,
     { ...b, request_id: 'sibling', goal_id: 'another' }, { ...a, request_id: 'unknown', schema_version: 'unknown' }] }];
-  const rows = parseManagerHistory(packet, 'preview')[0]!.delegations!;
+  const rows = parseManagerHistory(packet, { goalId: 'preview' })[0]!.delegations!;
   assert.deepEqual(rows.map(row => [row.agentId, row.decision, row.returnStatus]), [
     ['writer', 'adopt', null], ['checker', 'adopt', 'delivered'],
   ]);
   assert.equal(parseManagerHistory(packet)[0]!.delegations?.length, 3);
-  assert.equal(parseManagerHistory([{ role: 'agent', collaboration: b }], 'preview')[0]!.delegations?.length, 1);
+  assert.equal(parseManagerHistory([{ role: 'agent', collaboration: b }], { goalId: 'preview' })[0]!.delegations?.length, 1);
 });
 
 test('only outstanding receipts in the same Goal and current history page need refreshing', () => {
