@@ -215,7 +215,9 @@ loopx dashboard
 [最新 Release](https://github.com/loopx-project/loopx/releases/latest) 下载桌面预览版，
 复用同一组 loopback 服务与 Goal 状态。Apple Silicon macOS 支持签名 App 更新，
 将桌面壳与内置运行时配套升级，并提供修复与恢复入口；需要 Python 3.11+，
-App 为 ad-hoc 签名，尚未 notarize。Windows 预览版目前手动更新，需单独安装 CLI。
+App 为 ad-hoc 签名，尚未 notarize。Windows 预览版需单独安装 CLI。
+使用 NSIS 安装的桌面应用可在 main 通道接收签名更新。stable 通道和 MSI 安装版需手动更新。
+Windows 暂不支持应用内回滚和修复。安装程序未使用 Authenticode 签名，系统可能显示 SmartScreen 提示。
 [桌面安装、更新与源码开发指南](apps/desktop/loopx-control-plane/README.md)。
 
 <img src="docs/assets/personal-workspace/capability-1.0.webp" alt="工作区实录：配置子任务数量上限与允许的职责范围" width="960">
