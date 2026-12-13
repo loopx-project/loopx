@@ -194,20 +194,17 @@ def native_context_capture_view(projected: dict[str, Any], directory: Path, *,
                 field_index = _context_index_fields(current_document, navigation_plan["selections"][0]["children"])
                 initial_read_pointers = navigation_plan.get("initial_read_pointers")
 
+    # A possible split does not mean the opening fits. Pin the cheapest
+    # ordinary layout first, including for selection and replan decisions.
+    prefix_threshold = native_opening_prefix_threshold(initial_read_plan, first_output_bytes
+        if context_directory is not None and include_work_opening and not page_attached and not include_vision_detail
+        else None)
     if progressive_enabled and initial_read_plan is not None:
         try:
             initial, plan = initial_read_plan["initial"], initial_read_plan["plan"]
             if initial:
-                # A linked opening compares the literal flat control rows and
-                # keeps its existing encoding, as do explicit and stateless reads.
-                use_prefix_layout = (
-                    context_directory is not None and include_work_opening and not page_attached
-                    and current_document.get("normal_delivery_allowed") is True
-                    and not include_vision_detail
-                )
                 pin_initial_selection(plan, opening_context_instruction=initial_read_plan.get("opening_context_instruction"),
-                    prefix_layout_minimum_bytes=native_opening_prefix_threshold(initial_read_plan, first_output_bytes)
-                    if use_prefix_layout else None)
+                    prefix_layout_minimum_bytes=prefix_threshold)
             else:
                 field_index = _context_index_fields(current_document, plan["selections"][0]["children"])
         except (EffectRuntimeRemoteError, EffectRuntimeStartupError):

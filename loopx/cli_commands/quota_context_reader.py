@@ -26,10 +26,12 @@ from ..control_plane.turn_driver.decision_capture import (
     write_initial_context_read_reference,
 )
 from ..control_plane.turn_driver.native_context_profile import (
+    NATIVE_CONTEXT_FIRST_READ_FALLBACK_BYTES,
     NATIVE_CONTEXT_PAGE_BYTES,
     NATIVE_CONTEXT_PAGE_OUTPUT_BYTES,
     native_context_page_budget,
 )
+from ..control_plane.turn_driver.native_selection_layout import selection_prefix_has_pointers
 from .quota_context_transport import (
     _MIN_CONTEXT_READ_OUTPUT_BYTES as _MIN_CONTEXT_READ_OUTPUT_BYTES,
     _capture_selection_transport_template as _capture_selection_transport_template,
@@ -656,7 +658,12 @@ def _contains_ordinary_opening(content: str, document: dict[str, Any], plan: dic
     rows = plan.get("ordinary_opening_rows")
     if not rows:
         return False
-    prefix, _ = initial_context_selection_bytes(document, plan["plan"]["selections"][:rows])
+    controls = plan["plan"]["selections"][:rows]
+    if content.startswith('{"instruction":'):
+        # The alias table depends on the full pinned selection. Decode only
+        # complete top-level rows from this actual page, never a nested match.
+        return selection_prefix_has_pointers(content, {row["pointer"] for row in controls})
+    prefix, _ = initial_context_selection_bytes(document, controls)
     # The ordinary page can end inside a later row. Compare the complete
     # serialized control rows before the selection document's closing bytes.
     return content.encode("utf-8").startswith(prefix.removesuffix(b"]}\n"))
@@ -692,13 +699,14 @@ def budgeted_ready_opening(navigation: dict[str, Any], plan: dict[str, Any],
         remaining = observed_remaining_read_reference(context_directory, navigation["target"],
             capture, document, observation, plan["remaining"])
     return _bounded_initial_read(navigation, plan, page_bytes=page_bytes, output_bytes=output_bytes,
-        reader_argv=reader_argv, attach_page=False, remaining_reference=remaining, verified_capture=(path, document)) or navigation
+        reader_argv=reader_argv, attach_page=False, remaining_reference=remaining, verified_capture=(path, document),
+        prefix_threshold=NATIVE_CONTEXT_FIRST_READ_FALLBACK_BYTES if context_directory is not None else None) or navigation
 
 
 def _bounded_initial_read(navigation: dict[str, Any], plan: dict[str, Any], *,
                           page_bytes: int, output_bytes: int, reader_argv: list[str] | None,
                           attach_page: bool = True, remaining_reference: Path | None = None,
-                          ordinary_page: dict[str, Any] | None = None,
+                          prefix_threshold: int | None = None, ordinary_page: dict[str, Any] | None = None,
                           verified_capture: tuple[Path, dict[str, Any]] | None = None,
                           delivery_proof: dict[str, Any] | None = None) -> dict[str, Any] | None:
     """Try the typed opening and keep the remainder pinned to the same capture."""
@@ -720,7 +728,7 @@ def _bounded_initial_read(navigation: dict[str, Any], plan: dict[str, Any], *,
         remaining = remaining_reference
         if remaining is None:
             remaining, _ = write_initial_context_read_reference(path, digest, document, plan["remaining"]["selections"],
-                opening_context_instruction=opening_instruction)
+                opening_context_instruction=opening_instruction, prefix_layout_minimum_bytes=prefix_threshold)
 
         def command(reference: Path) -> str:
             return context_capture_read_command(path, digest, page_bytes=page_bytes,

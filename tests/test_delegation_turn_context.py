@@ -1,4 +1,5 @@
 """Real receipt/store journeys: a Turn agenda does not complete or replay work."""
+import hashlib
 import json
 import os
 import shlex
@@ -1127,3 +1128,44 @@ def test_real_overflow_keeps_total_and_full_read_route(flow):
     assert result["omitted_count"] == 6
     assert result["scan_complete"] is True
     assert "manager-inbox read" in result["read_command"]
+
+
+@pytest.mark.parametrize("variant", ["identical", "revised", "missing", "other_parent"])
+def test_inbox_shares_only_exact_sibling_context_on_its_own_page(tmp_path, variant):
+    from loopx.cli_commands.manager_inbox import _read_markdown
+    from loopx.cli_commands.quota_capture import read_context_capture
+    from argparse import Namespace
+
+    parent = {"request_id": "root", "message": "Keep all constraints. " * 600 + "Stop before publishing.",
+              "brief": {"revision": 1}}
+    first = {"request_id": "one", "parent_request_id": "parent", "inherited_context": parent, "message": "Check A"}
+    second = {**first, "request_id": "two", "message": "Check B", "request_revision": 2}
+    if variant == "revised":
+        second["inherited_context"] = {**parent, "brief": {"revision": True}}
+    elif variant == "missing":
+        del second["inherited_context"]
+    elif variant == "other_parent":
+        second["parent_request_id"] = "another"
+    source = {"ok": True, "items": [first, second], "has_more": True, "next_cursor": "next"}
+    expected = json.dumps(source, sort_keys=True)
+    raw, ok = _read_markdown(source, runtime_root=tmp_path)
+    assert ok and json.dumps(source, sort_keys=True) == expected
+    opening = json.loads(raw.split("\n```json\n", 1)[1].removesuffix("\n```"))
+    assert opening["read_complete"] is False
+    command, content = opening["command"], bytearray()
+    while command:
+        args = shlex.split(command)
+        page = read_context_capture(Namespace(format="json", reference_file=args[args.index("--reference-file") + 1],
+            offset=int(args[args.index("--offset") + 1]), page_bytes=4096, max_page_output_bytes=5000))
+        assert page["ok"] and page["offset"] == len(content)
+        content.extend(page["content"].encode())
+        command = page.get("next_command")
+    assert page["eof"] and hashlib.sha256(content).hexdigest() == opening["sha256"]
+    view = json.loads(content)
+    common = view.pop("shared_item_guidance", {})
+    assert ("inherited_context" in common) is (variant == "identical")
+    if variant == "identical":
+        assert all("inherited_context" not in row for row in view["items"])
+        assert len(content) < len(expected.encode()) - 12000
+    view["items"] = [{**common, **row} for row in view["items"]]
+    assert json.dumps(view, sort_keys=True) == expected

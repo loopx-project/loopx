@@ -9,7 +9,7 @@ import {exploreResultWritebackAffordance} from "../capabilities/explore_context_
 import {completeGoalNarrative} from "../work_items/goal_context_source.ts";
 import {hasCurrentPassingVerification, matchesQuestionYardstick,
   selectOrdinaryWorkYardstick} from "../work_items/meta_goal_measurements.ts";
-import type {JsonObject} from "../effect_program.ts";
+import {settlementIdentityPayload, type JsonObject} from "../effect_program.ts";
 import {jsonObject, requireBoolean, requireJsonObject} from "../runtime_decode.ts";
 import {GOAL_OUTCOMES_SCHEMA, isGoalOutcomeIdentifier} from "../goals/outcome_requirements.ts";
 import {FULL_OUTCOME_READ_GUIDANCE, PROGRESSIVE_OUTCOME_READ_GUIDANCE, hasUnboundActionSelection, selectedWorkTodoId}
@@ -31,6 +31,7 @@ export type PreparationScopeDetail = {path: Path; marker_path?: Path; instructio
 type ReadSelection = {pointer: string; path: Path};
 type ReusableReadField = {
   path: Path; freshKeys: string[]; minimumBytes: number; sourceIdentity?: string | string[]; appendText?: true;
+  previewEligible?: true;
 };
 export type ReusableExactBody = {path: Path; sourceIdentity: string};
 const MIN_REUSABLE_BODY_BYTES = 1024;
@@ -322,6 +323,7 @@ function reusableFirstReadFields(context: JsonObject, exactBody?: ReusableExactB
                 "statement", "source_ref", "source_quote", "operation_id", "recorded_at", "supersedes_operation_id"]);
           })) return [];
       return [{path: [...path, "current", "items"], freshKeys: [], minimumBytes: MIN_REUSABLE_BODY_BYTES,
+        previewEligible: true,
         sourceIdentity: JSON.stringify([context.registry, context.runtime_root, context.goal_ref ?? null,
           binding.identity, current.revision, current.instructions])}];
     }
@@ -400,6 +402,10 @@ function knownVisionAuthoring(step: JsonObject): boolean {
     [false, true].some(replan => isDeepStrictEqual(step.vision_authoring, visionAuthoringContract(replan)));
 }
 
+function observedReceiptStatus(receipt: JsonObject): boolean {
+  return receipt.status === "committed" || receipt.status === "upgraded" || receipt.status === "replayed";
+}
+
 /** Only the stable writing instructions can carry forward. The ready decision,
  * current precondition, command and settlement identity must still be delivered. */
 function reusableVisionAuthoring(context: JsonObject): ReusableReadField | undefined {
@@ -411,7 +417,7 @@ function reusableVisionAuthoring(context: JsonObject): ReusableReadField | undef
   if (context.effective_action !== EffectiveAction.NORMAL_RUN || context.normal_delivery_allowed !== true ||
       at(context, ["interaction_contract", "user_channel", "action_required"]) !== false ||
       receipt?.closeout_required !== true || receipt.settlement_binding_owed === true ||
-      (receipt.status !== "committed" && receipt.status !== "upgraded" && receipt.status !== "replayed") ||
+      !observedReceiptStatus(receipt) ||
       !identity || typeof identity.effect_id !== "string" || !identity.effect_id ||
       typeof identity.todo_id !== "string" || identity.todo_id !== jsonObject(context.selected_todo)?.todo_id ||
       identity.goal_id !== context.goal_id || typeof identity.agent_id !== "string" ||
@@ -556,6 +562,39 @@ function deferReadySettlementAuthoring(payload: JsonObject, deferred: JsonObject
   }]});
 }
 
+/** A preview can attest to advisory input only for the immediately following
+ * binding of this recommendation. It cannot establish work or settlement. */
+function selectionBinding(context: JsonObject, preview: boolean): string | undefined {
+  const receipt = jsonObject(context.heartbeat_receipt), interaction = jsonObject(context.interaction_contract);
+  const cli = jsonObject(interaction?.cli_channel);
+  const todo = jsonObject(context.selected_todo)?.todo_id, turn = receipt?.turn_instance_id;
+  const goal = context.goal_id, agent = jsonObject(context.agent_identity)?.agent_id;
+  if (context.ok !== true || context.should_run !== true ||
+      (context.effective_action !== EffectiveAction.NORMAL_RUN &&
+        context.effective_action !== EffectiveAction.AUTONOMOUS_REPLAN_REQUIRED) ||
+      interaction?.schema_version !== "loopx_interaction_contract_v0" || !cli ||
+      receipt?.schema_version !== "heartbeat_quota_receipt_v0" || !observedReceiptStatus(receipt) ||
+      typeof todo !== "string" || !todo || todo !== todo.trim() || typeof turn !== "string" || !turn ||
+      typeof goal !== "string" || !goal || typeof agent !== "string" || !agent) return undefined;
+  const binding = settlementIdentityPayload({goal_id: goal, agent_id: agent, todo_id: todo, turn_instance_id: turn});
+  const plan = jsonObject(cli.settlement_plan);
+  if (preview) {
+    if (receipt.selection_required !== true || receipt.settlement_binding_owed !== true ||
+        receipt.settlement_identity != null || !hasUnboundActionSelection(cli) ||
+        cli.settlement_identity != null || cli.settlement_plan != null || cli.spend_allowed_now !== false ||
+        cli.spend_after_validation !== false || jsonObject(interaction.agent_channel)?.delivery_allowed !== false)
+      return undefined;
+  } else if (receipt.selection_required === true || receipt.settlement_binding_owed === true ||
+      cli.selection_required === true || !isDeepStrictEqual(receipt.settlement_identity, binding) ||
+      !isDeepStrictEqual(cli.settlement_identity ?? plan?.identity, binding) ||
+      (cli.settlement_plan != null && !isDeepStrictEqual(plan?.identity, binding))) return undefined;
+  return JSON.stringify(binding);
+}
+
+function selectionProof(binding: string, proof: string): string {
+  return createHash("sha256").update(JSON.stringify([binding, proof])).digest("hex");
+}
+
 /** Digests stay in the private observed-read journal, never repeated to the model.
  * The existing exact-source identity preserves non-JS numeric spellings. */
 export function contextReadSectionDigests(request: JsonObject, paths: Path[], exactBody?: ReusableExactBody): JsonObject {
@@ -568,6 +607,16 @@ export function contextReadSectionDigests(request: JsonObject, paths: Path[], ex
   const covered = new Map(paths.map(path => [pointer(path), {path, minimumBytes: MIN_REUSABLE_BODY_BYTES}]));
   for (const [address, field] of fields)
     if (paths.some(parent => pathStartsWith(field.path, parent))) covered.set(address, field);
+  if (jsonObject(context.heartbeat_receipt)?.selection_required === true) {
+    const binding = selectionBinding(context, true);
+    if (!binding) return {};
+    return Object.fromEntries([...fields].flatMap(([address, field]) => {
+      if (!field.previewEligible || !covered.has(address)) return [];
+      const value = at(context, field.path), body = identity(value, ["context", ...field.path]);
+      return Buffer.byteLength(body) >= field.minimumBytes
+        ? [[address, selectionProof(binding, observedSectionProof(body, value, field))]] : [];
+    }));
+  }
   const inherited = jsonObject(request.consumed_pointers), coverage = new Set(paths.map(pointer));
   // The IO owner authenticates the reader's native observation. Recheck each
   // inherited value against this exact source before combining it with the
@@ -615,12 +664,22 @@ export function contextReadSectionDigests(request: JsonObject, paths: Path[], ex
 function observedFirstRead(request: JsonObject, pointers: string[], deferredOutcomes: readonly string[],
     openingBudget: number | undefined, exactBody?: ReusableExactBody): JsonObject | undefined {
   const context = contextWithCliVisionAudit(requireJsonObject(request.context, "current first read"));
-  const seen = requireJsonObject(request.consumed_pointers, "observed sections");
+  const preview = jsonObject(jsonObject(request.native_projection)?.preview_sections);
+  const binding = preview && selectionBinding(context, false);
+  const seen = {...requireJsonObject(request.consumed_pointers ?? (preview && {}), "observed sections")};
   if (typeof jsonObject(context.selected_todo)?.todo_id !== "string") return undefined;
   const fields = new Map(reusableFirstReadFields(context, exactBody, request.include_vision_detail === true)
     .map(field => [pointer(field.path), field]));
   const parents = new Set([...fields.values()].flatMap(({path}) => path.map((_, i) => pointer(path.slice(0, i)))));
   const identity = contextSourceIdentity(request, request.source_number_tokens);
+  if (preview && binding) {
+    for (const [address, field] of fields) {
+      if (!field.previewEligible || typeof preview[address] !== "string") continue;
+      const value = at(context, field.path);
+      const proof = observedSectionProof(identity(value, ["context", ...field.path]), value, field);
+      if (selectionProof(binding, proof) === preview[address]) seen[address] = proof;
+    }
+  }
   const reused: JsonObject = {};
   const authoring = reusableVisionAuthoring(context);
   const authoringAddress = authoring && pointer(authoring.path);
@@ -1216,7 +1275,8 @@ export function prepareProgressiveContextDelivery(request: JsonObject, legacyFie
   const prepare = (projection: JsonObject) => {
     const sourceValues: ProjectionSourceValues = new WeakMap();
     const required = requiredNativeContext(request, sourceValues, projection);
-    const observe = request.observe_first_read === true && !!jsonObject(required.context.selected_todo)?.todo_id;
+    const observe = (request.observe_first_read === true || !!jsonObject(options?.preview_sections))
+      && !!jsonObject(required.context.selected_todo)?.todo_id;
     const groups = observe || withReader
       ? initialContextReadGroups(required.context, decisionFields, openingBudget, request.include_vision_detail === true,
         contributionPaths)
