@@ -51,7 +51,7 @@ def test_api_primary_cannot_replace_a_different_bound_native_profile(account_own
     before = owner.path.read_bytes()
     other = Path('/synthetic-other-home')
     assert owner.model_transport(codex_home=other, consumer='steward') is None
-    assert owner.conversation_epoch(codex_home=other, consumer='steward') is None
+    assert owner.conversation_epoch(codex_home=other, consumer='steward', require_verified=True) is None
     assert owner.steward_route(codex_home=other, primary='antigravity', pool=['antigravity', 'codex'],
         current='antigravity', primary_capacity=None)['endpoint'] is None
     assert calls == [] and owner.path.read_bytes() == before
@@ -63,13 +63,14 @@ def test_disabled_account_automation_starts_no_policy_or_native_process(account_
     home = Path('/synthetic-home')
     for consumer in ('worker', 'steward'):
         assert owner.model_transport(codex_home=home, consumer=consumer) is None
-        assert owner.conversation_epoch(codex_home=home, consumer=consumer) is None
+        assert owner.conversation_epoch(codex_home=home, consumer=consumer, require_verified=True) is None
     assert owner.steward_route(codex_home=home, primary='antigravity', pool=['antigravity', 'codex'],
         current='antigravity', primary_capacity=None)['endpoint'] is None
     assert calls == [] and not owner.path.exists()
 
 
-def test_older_optional_provider_preserves_its_native_auth_and_epoch(tmp_path, monkeypatch):
+@pytest.mark.parametrize("managed", [False, True])
+def test_older_optional_provider_preserves_its_native_auth_and_epoch(tmp_path, monkeypatch, managed):
     import sys
     from types import ModuleType
     from loopx.capabilities.native_chat import codex_auth
@@ -83,7 +84,8 @@ def test_older_optional_provider_preserves_its_native_auth_and_epoch(tmp_path, m
     module.NativeAccounts = LegacyOwner
     monkeypatch.setitem(sys.modules, module.__name__, module)
     assert codex_auth.native_api_transport(tmp_path, tmp_path, consumer='steward') is None
-    assert codex_auth.conversation_account_epoch(tmp_path, tmp_path, consumer='steward', model='fixture') == ('legacy-revision', 'subscription-a')
+    epoch = codex_auth.conversation_account_epoch(tmp_path, tmp_path, managed=managed, consumer='steward', model='fixture')
+    assert epoch == ('legacy-revision', 'subscription-a')
     assert calls == [tmp_path]
 
 

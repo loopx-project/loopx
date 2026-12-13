@@ -17,6 +17,7 @@ from ...control_plane.turn_driver.loop_controller import (
     resolve_validated_progress_continuation_step,
 )
 from ...control_plane.work_items.action_selection_contract import action_portfolio_requires_explicit_selection
+from .codex_context import cold_writer_busy
 from .managed_retry import (
     ADVANCEMENT_PROGRESS_STEP_PREFIX, Recover, automatic_advancement, choice_operation,
     completed_native_execution as _completed_native_execution,
@@ -847,6 +848,11 @@ def advance_idle_session(service: ManagedSessionTurn, actor: dict[str, Any]) -> 
         if (cadence.get("eligibility") or {}).get("eligible_now") is False:
             return None
         action = guard.get("effective_action")
+        if (guard.get("should_run") is True or action in _IDLE_MATERIAL_REVIEW_ACTIONS) and cold_writer_busy(
+            service.controller, session_row,
+        ):
+            record_check(service.controller, session, "waiting", reason="session_busy")
+            return None
         if guard.get("should_run") is not True:
             if action in _IDLE_MATERIAL_REVIEW_ACTIONS:
                 return _submit_idle_material_review(service, actor, agent=agent, session=session)
