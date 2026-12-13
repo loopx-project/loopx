@@ -549,6 +549,15 @@ parsing、global options、输出、错误与 exit code 合格；不兼容版本
 import ratchet 已通过，参考包的两个样例也在 Linux arm64 上全新离线安装的 Core 2.4.2
 和参考 Domain Pack 0.1.1 中运行通过。[参考 Domain Pack 修复 #10897](https://github.com/loopx-project/loopx/pull/10897)
 
+在 `main@01051e4013` 重建的 Core 2.4.3 和参考包 0.1.1 上，以上两项安装复验通过。
+D2 的 generic-cli/SQLite 候选保留子任务回执读取。普通 Turn、恢复和重放无需加载
+Codex 容量配置模块。显式预览和应用仍使用原实现，模块仍随 Core 发行。
+
+在候选 wheel 的 SQLite 验收中，外部 Codex 为固定算例生成结果，generic-cli
+适配器写入产物。确认结果后、独立校验完成前强杀 Turn 进程，移除适配器后按原
+Turn key 恢复。Todo 回读为 done，宿主调用和额度结算各一次，重放无副作用。
+此验证不覆盖原生模型 Session 续接或完整 R1。
+
 完整 R1、公开 M3 和 D1–D7 的剩余验收继续由 [Issue #5072](https://github.com/loopx-project/loopx/issues/5072) 跟踪。
 
 以下运行时与旅程验收补充上表的结构性门禁。这些条目仅规定验收条件。确定性 fixture 根据语义独立设计，不能从当前实现输出反推期望。实机、性能与晋级证据分别报告。

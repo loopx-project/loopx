@@ -771,6 +771,19 @@ interface. The source import ratchet passed, and both reference samples ran in a
 fresh offline Linux arm64 install of Core 2.4.2 and reference Domain Pack 0.1.1.
 [Reference Domain Pack fix #10897](https://github.com/loopx-project/loopx/pull/10897)
 
+Both installation checks passed again with Core 2.4.3 and reference pack 0.1.1
+rebuilt from `main@01051e4013`. The D2 generic-cli/SQLite candidate retains
+child receipt reads. Ordinary Turns, recovery and replay need no Codex capacity
+configuration import. Explicit preview and apply still use the same implementation,
+which remains in the Core wheel.
+
+In a candidate wheel SQLite run, external Codex computed a fixed example and
+the generic-cli adapter wrote the artifact. After result confirmation and before
+independent validation completed, the Turn process was killed. Recovery with
+the original Turn key and no adapter read back a done Todo, one host call and
+one quota spend. Replay had no effects. Native model Session continuity and
+full R1 remain open.
+
 [Issue #5072](https://github.com/loopx-project/loopx/issues/5072) tracks the
 remaining full R1, public M3, and D1–D7 acceptance work.
 

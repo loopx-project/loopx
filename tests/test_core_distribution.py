@@ -339,6 +339,7 @@ def _command(python, arguments):
     # resolve to the parent test's editable source checkout.
     source = "import json,sys;from loopx.entrypoint import main;code=main(json.loads(sys.argv[1]));"
     if any(arguments[index:index + 2] == ["turn", "run-once"] for index in range(len(arguments) - 1)):
+        source += "assert 'loopx.capabilities.multi_subagent.codex_host_capacity' not in sys.modules;"
         # These task fixtures leave reward memory disabled. Check the executed
         # CLI and replay rather than inferring their closure from helper tests.
         source += ("assert 'loopx.capabilities.reward_memory.runtime_hooks' not in sys.modules;"
