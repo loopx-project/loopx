@@ -42,7 +42,7 @@ test('the same loop row opens its exact managed conversation and keeps the verif
         : readOnlyWait ? { state: 'retained_wait', checked_at_ms: Date.now(), task_read_only: true }
         : pendingAccount ? { state: 'waiting', checked_at_ms: Date.now(), reason: 'model_auth_unavailable' }
         : { state: 'workspace_required', checked_at_ms: Date.now() - 150_000 } });
-    if (path.endsWith('?goal_id=book&managed_agent_id=editor')) {
+    if (path.endsWith('?goal_id=book&managed_agent_id=editor&session_id=received')) {
       const sibling = { ...session, session_id: 'sibling' };
       return Response.json({ ok: true, schema_version: 'loopx_chat_session_list_v1', goal_id: 'book',
         managed_agent_id: 'editor', goal_instance_id: 'edition', sessions: current ? [sibling, session] : [sibling] });
@@ -220,7 +220,7 @@ test('the managed reader keeps the receiver status and its actions together outs
       ok: true, session_id: 'received', managed_agent_id: 'editor', available: true, continue_goal: enabled,
       continuation: { state: 'scheduled', next_eligible_at_ms: nextAt, checked_at_ms: Date.now() },
     });
-    if (path.endsWith('?goal_id=book&managed_agent_id=editor')) return Response.json({
+    if (path.endsWith('?goal_id=book&managed_agent_id=editor&session_id=received')) return Response.json({
       ok: true, schema_version: 'loopx_chat_session_list_v1', goal_id: 'book', managed_agent_id: 'editor',
       goal_instance_id: 'edition', sessions: [session],
     });

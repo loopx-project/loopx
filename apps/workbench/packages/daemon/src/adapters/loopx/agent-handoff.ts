@@ -37,10 +37,6 @@ export class AgentHandoff {
     this.core = new HandoffCore(core, cli);
   }
 
-  activity(handoff: HandoffCheckpoint) {
-    return this.core.activity(handoff);
-  }
-
   inProgress(id: string): boolean { return this.running.has(id); }
 
   locked(id: string) {
