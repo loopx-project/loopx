@@ -226,9 +226,9 @@ def normalize_local_chat_attachments(session: dict[str, Any], value: Any) -> lis
     return attachments
 
 
-def native_attachment_inputs(attachments: Any) -> list[dict[str, Any]]:
-    """Translate validated source bytes into native Codex input."""
-    inputs: list[dict[str, Any]] = []
+def native_user_inputs(text: str, attachments: Any) -> list[dict[str, Any]]:
+    """Build the ordered input for both a Codex start and a live update."""
+    inputs: list[dict[str, Any]] = [{"type": "text", "text": text}] if text else []
     for attachment in normalize_chat_attachments(attachments):
         if attachment["mime_type"] in CHAT_TEXT_TYPES:
             inputs.append({"type": "text", "text":

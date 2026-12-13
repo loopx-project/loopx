@@ -194,7 +194,7 @@ interface ManagedSessionEntry {
   activeTurnAbort: AbortController | null;
   activeTurnAbortOutcome: Promise<ActiveTurnAbortOutcome> | null;
   activeTurnId: string | null;
-  activeCodexTurnId?: string;
+  activeCodexPrompt?: ReturnType<Session["prompt"]>;
   readonly expectedMaxTokens?: number;
   turnBudgetError: EffectRuntimeRequestError | null;
   readonly cleanupOverlay?: (() => void) | null;
@@ -596,6 +596,25 @@ function decodePromptInput(raw: Record<string, unknown>) {
   }
   const input = images?.length && typeof raw.input === "string" ? raw.input : requireNonEmptyString(raw.input, "input");
   return { input, images };
+}
+
+// The hub reserves the Turn before the native prompt RPC returns. Wait only
+// for that RPC, never a later Turn or a model answer.
+async function codexSteeringTarget(prompt: ReturnType<Session["prompt"]>): Promise<string> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const result = await Promise.race([prompt, new Promise<null>(resolve => {
+      timer = setTimeout(() => resolve(null), 5_000);
+    })]);
+    const ack = result?.response.body;
+    const turn = ack?.kind === "accepted" && isPlainRecord(ack.native) ? ack.native.turn : null;
+    if (!isPlainRecord(turn) || typeof turn.id !== "string" || !turn.id) {
+      throw new EffectRuntimeRequestError("Codex has no confirmed prompt", "oar_steer_unavailable");
+    }
+    return turn.id;
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 export function decodeSteeringInput(value: unknown): Pick<SteerOrQueueParams, "input" | "images"> {
@@ -1458,11 +1477,6 @@ export class OarSessionHub {
       : undefined;
     const unsubscribeRaw = entry.session.rawEvents(
       (record: RawEvent) => {
-        if (entry.runtimeId === "codex" && record.kind === "frame" && record.sessionId === entry.session.id &&
-            !record.agentPath.length && record.body.type === "turn/started" && isPlainRecord(record.body.native)) {
-          const turn = record.body.native.turn;
-          entry.activeCodexTurnId = isPlainRecord(turn) && typeof turn.id === "string" ? turn.id : undefined;
-        }
         if (params.codexChatAnswer && entry.runtimeId === "codex") {
           completedAnswer = completedCodexChatAnswer(record, entry.session.id, completedAnswer);
         }
@@ -1486,6 +1500,13 @@ export class OarSessionHub {
       : null;
     const promptSession = new Proxy(entry.session, {
       get(target, prop) {
+        if (prop === "prompt" && entry.runtimeId === "codex") {
+          return (...args: Parameters<Session["prompt"]>) => {
+            const started = target.prompt(...args);
+            entry.activeCodexPrompt = started;
+            return started;
+          };
+        }
         if (prop === "abort") {
           return async (): Promise<ControlOutcome> => {
             try {
@@ -1593,7 +1614,7 @@ export class OarSessionHub {
         entry.activeTurnAbort = null;
         entry.activeTurnAbortOutcome = null;
         entry.activeTurnId = null;
-        entry.activeCodexTurnId = undefined;
+        entry.activeCodexPrompt = undefined;
         entry.activeTurnPersistence = null;
       }
       entry.lastActivityMs = Date.now();
@@ -1653,7 +1674,12 @@ export class OarSessionHub {
             "oar_steer_unavailable",
           );
         }
-        const codexTarget = entry.activeCodexTurnId;
+        const prompt = entry.activeCodexPrompt;
+        const codexTarget = prompt ? await codexSteeringTarget(prompt) : undefined;
+        if (prompt && (entry.activeCodexPrompt !== prompt || entry.activeTurnId !== activeTurnId ||
+                       this.sessions.get(params.sessionKey) !== entry)) {
+          throw new EffectRuntimeRequestError("Codex prompt ended before steering", "oar_turn_mismatch");
+        }
         const outcome = await entry.session.steer(
           params.input,
           normalizedInputId !== undefined || params.images?.length ? {
@@ -1673,7 +1699,7 @@ export class OarSessionHub {
         const nativeId = ack.kind === "accepted" && isPlainRecord(ack.native) ? ack.native.turnId : undefined;
         const matchedCompletion = entry.activeTurnId === null && this.sessions.get(params.sessionKey) === entry &&
           codexTarget && nativeId === codexTarget;
-        if ((codexTarget && nativeId !== undefined && nativeId !== codexTarget) ||
+        if ((codexTarget && nativeId !== codexTarget) ||
             (params.expectedTurnId !== undefined && entry.activeTurnId !== params.expectedTurnId && !matchedCompletion)) {
           throw new EffectRuntimeRequestError(
             `Active turn changed while steering '${params.expectedTurnId}'`,

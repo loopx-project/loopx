@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterator, Mapping
 
 from .capabilities.native_chat import managed_subscription
+from .chat.attachments import native_user_inputs
 from .control_plane.turn_driver.codex_worker_identity import CodexWorkerIdentity
 from .control_plane.turn_driver.native_context_profile import (
     NATIVE_CONTEXT_STDIO_CONFIG_KEY,
@@ -1398,8 +1399,6 @@ class CodexChatAgentSession:
 
         text = str(user_message or "").strip()
         selected_turn_id = str(expected_turn_id or "").strip()
-        from .chat.attachments import native_attachment_inputs
-
         if not (text or attachments) or not selected_turn_id:
             raise ValueError("steering requires input and expected active turn id")
         result = self._request(
@@ -1410,7 +1409,7 @@ class CodexChatAgentSession:
                 **({"clientUserMessageId": client_message_id} if client_message_id is not None else {}),
                 # The native Turn already has its task and policy. Replaying
                 # the start prompt would reframe this update as a new task.
-                "input": ([{"type": "text", "text": text}] if text else []) + native_attachment_inputs(attachments),
+                "input": native_user_inputs(text, attachments),
             },
         )
         turn_id = _extract_id(result, "turn", "turnId")
@@ -1713,9 +1712,7 @@ class CodexChatAgentSession:
                 workspace_instructions_loaded=self.workspace_instructions_loaded and not self.read_only_review,
                 session_primed=is_primed,
             )
-        turn_input: list[dict[str, Any]] = [{"type": "text", "text": text}]
-        from .chat.attachments import native_attachment_inputs
-        turn_input.extend(native_attachment_inputs(attachments))
+        turn_input = native_user_inputs(text, attachments)
         from .control_plane.turn_driver.codex_resume_usage import CodexAppAttemptUsage
         usage = CodexAppAttemptUsage.open(self.work_dir, self.thread_id, self._native_home,
             on_usage_observed, text_only=len(turn_input) == 1, model=self.model,

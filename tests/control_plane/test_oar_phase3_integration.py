@@ -701,6 +701,9 @@ def _write_fake_direct_codex_app_server(
         "        result = {'thread': {'id': 'direct-thread-1'}, 'sandbox': {'type': 'readOnly'},\n"
         "                  'model': 'gpt-5.4', 'reasoningEffort': 'medium'}\n"
         "    elif method == 'turn/start':\n"
+        "        if WAIT:\n"
+        "            import time\n"
+        "            time.sleep(0.25)  # Hold native startup across the steering request.\n"
         "        result = {'turn': {'id': 'direct-turn-1'}}\n"
         "    elif method == 'turn/steer' and WAIT:\n"
         "        image, = msg['params']['input']\n"
@@ -773,8 +776,11 @@ def test_oar_live_image_reaches_existing_native_turn_without_queuing(tmp_path: P
             assert session._oar_session_key is not None
             reply = worker.submit(session.send, "Check this diagram")
             deadline = time.monotonic() + 5
-            while not session.current_turn_id and time.monotonic() < deadline:
-                time.sleep(0.02)
+            while time.monotonic() < deadline:
+                if log.exists() and '"turn/start"' in log.read_text():
+                    break
+                time.sleep(0.01)
+            assert '"turn/start"' in log.read_text()
             target = session.current_turn_id
             assert target
             images = [{"data_url": "data:image/png;base64,AQID"}]
