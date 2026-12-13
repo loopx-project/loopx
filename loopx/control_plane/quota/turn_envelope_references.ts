@@ -10,6 +10,7 @@ import { EffectRuntimeRequestError } from "../effect_runtime_errors.ts";
 import { jsonObject, requireJsonObject, requireStringLiteral, type JsonObject } from "../runtime_decode.ts";
 import { assertInteractionRequiredReads, decodeInteractionContract, selectedWorkTodoId } from "../work_items/interaction_contract.ts";
 import { REPLAN_SETTLEMENT_CONTRACT_SCHEMA } from "../work_items/replan_settlement.ts";
+import { LIVE_STRIDE_STRATEGY, strideControlContract } from "../work_items/stride_policy.ts";
 import {
   contextProjectionChanges, contextProjectionIdentity, contextProjectionRetainFields,
   contextSourceIdentity, resolveQuotaSummaryLanes, type ProjectionSourceValues,
@@ -18,7 +19,7 @@ import { EFFECTIVE_ACTIONS, EffectiveAction } from "./effective_action.generated
 import { scopedOrdinaryWorkYardstick, scopedReplanMetaGoalMeasurements, scopedReplanYardstickComparison } from "./progressive_context.ts";
 import { resolveSettlementWorkspaceRequirement } from "./settlement_workspace_causality.ts";
 import {
-  capturedSuggestedOutcomeIds, projectReplanSuccessorOutcomeUpdate, SCOPED_OUTCOME_THRESHOLD,
+  capturedHostReader, capturedSuggestedOutcomeIds, projectReplanSuccessorOutcomeUpdate, SCOPED_OUTCOME_THRESHOLD,
 } from "./turn_envelope_scoping.ts";
 import {
   CLI_VISION_AUDIT_REFERENCE, COMPLETE_TURN_DECISION_VERSION, COMPLETE_TURN_HASH_CODEC, canonicalHash, canonicalValue,
@@ -1297,6 +1298,34 @@ function projectReplanView(
     "evidence_read_action_template", "uncovered_frontier", "backlog_hygiene"]);
   retain(review, obligation, ["triggers"]);
   return retain(review, packet, ["planning_guidance"]);
+}
+
+/** Review carries decision_value_review and writeback carries the authoring
+ * fields. Keep planning guidance, followthrough and Explore data inline. */
+export function hasStagedHostReplan(
+  decision: JsonObject, view: JsonObject, request: JsonObject,
+): boolean {
+  if (decision.effective_action !== EffectiveAction.AUTONOMOUS_REPLAN_REQUIRED) return false;
+  const header = object(request.complete_host_request);
+  const reader = capturedHostReader(header, request.model_context_reader_argv);
+  if (!reader) return false;
+  const stages = object(object(header.detail_ref).replan_action_packet);
+  const reads = replanReadCommands(decision, reader.path, reader.argv);
+  if (!reads || stages.review !== reads.review || stages.writeback !== reads.writeback) return false;
+  const packet = object(view.replan_action_packet);
+  const obligation = object(view.autonomous_replan_obligation);
+  const context = object(obligation.replan_context);
+  if (packet.schema_version !== "replan_action_packet_v0" || obligation.schema_version !== "autonomous_replan_obligation_v0"
+      || context.schema_version !== "replan_context_v0" || context.stride_strategy !== LIVE_STRIDE_STRATEGY
+      || !packet.obligation_id || packet.obligation_id !== obligation.obligation_id
+      || packet.obligation_id !== context.obligation_id) return false;
+  // Older or extended instructions may have additional clauses. Never
+  // substitute freshly generated text for the recorded decision.
+  const stride = jsonObject(object(decision.replan_action_packet).stride_control);
+  if (!stride || !isDeepStrictEqual(packet.stride_control, stride)) return false;
+  const identity = contextSourceIdentity(decision, request.source_number_tokens);
+  return identity(stride, ["replan_action_packet", "stride_control"]) ===
+    identity(strideControlContract(context, packet.obligation_id), []);
 }
 
 export function replanActionPacket(payload: JsonObject, reads = replanReadCommands(payload)): JsonObject | null {
