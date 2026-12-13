@@ -748,3 +748,58 @@ def test_lark_provider_rejects_unconfigured_address_inference(tmp_path: Path) ->
         assert error.code == "connector_address_filter_unsupported"
     else:
         raise AssertionError("unsupported address inference must fail closed")
+
+
+@pytest.mark.parametrize(
+    "outcome", ["lost", "no_id", "missing", "duplicate", "mismatch", "unavailable", "wrong_key", "cursor_missing"]
+)
+def test_uncertain_comment_create_reconciles_without_resending(tmp_path: Path, outcome: str) -> None:
+    key = "sha256:" + "b" * 64
+    store = tmp_path / "replies.json"
+    calls = []
+
+    def runner(args, _cwd, _timeout):
+        if "+list-comments" in args:
+            return _completed(_comment_page())
+        action = args[args.index("file.comment.replys") + 1]
+        calls.append(action)
+        if action == "create":
+            assert json.loads(store.read_text())["entries"][key]["status"] == "creating"
+            if outcome == "lost":
+                raise ConnectionResetError
+            if outcome == "no_id":
+                return _completed({"ok": True, "data": {}})
+            return {"returncode": 1, "stderr": ""}
+        assert action == "list"
+        if outcome == "unavailable":
+            return _completed({"ok": False}, returncode=1)
+        page = _reply_page(
+            "different" if outcome == "mismatch" else "Confirmed.",
+            extra={"loopx_idempotency_key": key},
+        )
+        if outcome == "wrong_key":
+            page["data"]["items"][0]["extra"] = {}
+        if outcome == "cursor_missing":
+            page["data"]["has_more"] = True
+        if outcome == "missing":
+            page["data"]["items"] = []
+        if outcome == "duplicate":
+            if "--page-token" in args:
+                page["data"]["items"][0]["reply_id"] = "second"
+            else:
+                page["data"].update(has_more=True, page_token="next")
+        return _completed(page)
+
+    def client():
+        return LarkCliDocumentCommentProvider(target=_target(), reply_store=store, runner=runner)
+
+    event = client().page_reader(_connector(), None, 1)["events"][0]
+    for _ in range(2):
+        if outcome in {"lost", "no_id"}:
+            assert client().response_writer(_connector(), event, "Confirmed.", key)["readback_verified"]
+        else:
+            with pytest.raises(LarkDocumentCommentProviderError):
+                client().response_writer(_connector(), event, "Confirmed.", key)
+            assert json.loads(store.read_text())["entries"][key]["status"] == "creating"
+    assert calls[:2] == ["create", "list"]
+    assert calls.count("create") == 1
