@@ -75,6 +75,11 @@ def retry_candidate(
                 and existing.get("error_code") == "model_auth_unavailable"):
             attempts.append((retry, existing))
             continue
+        if (operation.startswith("monitor.") and expected.get("registered_watch")
+                and (completed_native_execution(existing) or {}).get("result_kind") == "host_failure"):
+            # This attempt cannot be retried again. Its own receipt must qualify
+            # separately before a later observation window may open.
+            return None, existing
         if existing.get("status") in {"failed", "interrupted"} or (
                 existing.get("status") == "completed"
                 and ((existing.get("response") or {}).get("native_loopx") or {}).get("ok") is not True):
@@ -101,7 +106,9 @@ def recovery_probe(
         from .managed_goal_continuation import record_check
 
         sid = actor["session_id"]
-        record_check(service.controller, sid, "admission_failed")
+        # A watch folds several windows. Report only its final disposition.
+        if watch is None:
+            record_check(service.controller, sid, "admission_failed")
         if (not timestamp_age_at_least(prior.get("completed_at"), ADVANCEMENT_PRECOMMIT_RETRY_COOLDOWN_SECONDS, now=None)
                 or has_steward_delivery_output(prior) or not prior.get("turn_id")):
             return False
@@ -383,7 +390,7 @@ def stopped_turn_observation(
 
 def _journal_observation(
     controller: Any, actor: Mapping[str, Any], turn: Mapping[str, Any], execution: Mapping[str, Any],
-    *, review: bool = False,
+    *, review: bool = False, watch: bool = False,
 ) -> dict[str, Any] | None:
     """Project the attempted Turn, never the active session's latest unrelated result."""
     from ...control_plane.turn_driver.journal_store import load_turn_journal, turn_journal_path
@@ -410,6 +417,15 @@ def _journal_observation(
                      "schema_version", "journal_consistent", "replay_legal", "journal_status",
                      "turn_key_matches", "goal_matches", "owner_matches", "recorded_effects",
                  )}}
+        if watch:
+            selected = plan["route"]["selected_todo"]
+            facts.update(
+                host=journal["host"], host_failure=journal["host_failure"],
+                attempt=journal["host_attempt_count"], admitted=journal["admission"]["admitted"],
+                completed_phases=journal["completed_phases"],
+                has_result="host_result" in journal, has_attempted_effect="effect_attempts" in journal,
+                selected={k: selected[k] for k in ("todo_id", "claimed_by", "task_class", "next_due_at", "status")},
+            )
         if review:
             from ...control_plane.turn_driver.replan_successor import admitted_replan_obligation_and_packet
 

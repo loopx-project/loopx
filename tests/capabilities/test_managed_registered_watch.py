@@ -22,7 +22,7 @@ from tests.test_native_steward_turn_host import cli
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("failure", ["", "lock", "lock_then_auth", "auth"])
+@pytest.mark.parametrize("failure", ["", "lock", "lock_then_auth", "auth", "host", "lock_then_host"])
 def test_watch_uses_one_read_only_turn_and_preserves_the_owner_interval(
     steward, tmp_path, monkeypatch, provider, failure,  # noqa: F811
 ):
@@ -59,6 +59,15 @@ def test_watch_uses_one_read_only_turn_and_preserves_the_owner_interval(
     source = managed_watch.watch_source(row, agent)
     before = capture.read_bytes()
     expected_suffix = ""
+    pending_guard = continuation.check_continuation(service, actor, (), session=session)[1]
+    host_failed = failure in ("host", "lock_then_host")
+    if host_failed:
+        from loopx.capabilities.native_chat import steward_turn_execution
+
+        def lose_response(*args, **kwargs):
+            raise RuntimeError("The observation channel lost the final response.")
+
+        monkeypatch.setattr(steward_turn_execution, "_finalize_candidate_and_build_result", lose_response)
     if failure:
         from loopx.capabilities.native_chat import managed_retry
         from loopx.capabilities.native_chat.steward_monitor_pump import clear_steward_monitor_check_hints
@@ -73,7 +82,7 @@ def test_watch_uses_one_read_only_turn_and_preserves_the_owner_interval(
             })
             return 1
 
-    if failure in ("lock", "lock_then_auth"):
+    if failure in ("lock", "lock_then_auth", "lock_then_host"):
         # Keep the actual Chat queue, worker, persisted events, decisions and lock recovery.
         with monkeypatch.context() as patch:
             patch.setattr(turn_cli, "handle_turn_command", locked)
@@ -111,12 +120,13 @@ def test_watch_uses_one_read_only_turn_and_preserves_the_owner_interval(
         assert result["client_turn_id"].endswith(expected_suffix)
     if failure in ("auth", "lock_then_auth"):
         assert store.load_turn(sid, refused["turn_id"]) == refused
-    if failure in ("lock", "lock_then_auth"):
+    if failure in ("lock", "lock_then_auth", "lock_then_host"):
         assert store.load_turn(sid, failed["turn_id"]) == failed
     native = result["response"]["native_loopx"]
     assert result["session_id"] == sid, result["loopx_request"]
     assert "result_kind" in native, (native.keys(), native.get("status"), native.get("reason"), result["response"].get("message"))
-    assert native["result_kind"] == "wait" and native["effects"]["state_written"] is False
+    assert native["result_kind"] == ("host_failure" if host_failed else "wait")
+    assert native["effects"]["state_written"] is False
     assert result["loopx_request"]["registered_watch"] == source
     starts = [json.loads(s) for s in capture.read_bytes()[len(before):].splitlines() if json.loads(s)["method"] == "turn/start"]
     assert len(starts) == 1
@@ -129,23 +139,54 @@ def test_watch_uses_one_read_only_turn_and_preserves_the_owner_interval(
         status = continuation.continuation_status(restarted, restarted.store.load_session(sid))
         assert status["state"] == "scheduled"
         assert status["next_eligible_at_ms"] >= int(earliest.timestamp() * 1000)
-        operation, due = managed_watch.observation_window(restarted.store, actor, source)
+        service = ManagedSessionTurn(restarted)
+        operation, due = managed_watch.observation_window(service, actor, source, pending_guard)
         assert operation is None and due >= earliest
         assert capture.read_bytes() == after
         # A nonterminal, failed, foreign or effectful observation cannot authorize another model call.
-        untrusted = Mock()
+        from loopx.capabilities.native_chat.steward_monitor_turns import monitor_turn_id
+        from loopx.control_plane.turn_driver.loop_controller import scheduled_turn_followups
+
+        expected_operation = monitor_turn_id(source)
         for replacement in (
-            {"status": "running"}, {"status": "failed"}, {"loopx_request": {}},
+            {"status": "running"}, {"status": "failed"}, {"loopx_request": {}}, {"_automatic_continuation": False},
             {"response": {"native_loopx": {**native, "replayed": True}}},
             {"response": {"native_loopx": {**native, "effects": {**native["effects"], "quota_spent": True}}}},
         ):
-            untrusted.turn_for_client.return_value = {**result, **replacement}
-            assert managed_watch.observation_window(untrusted, actor, source) == (None, None)
+            changed = managed_watch._observation(service, actor, source, expected_operation, {**result, **replacement})
+            assert changed is None or not any(scheduled_turn_followups(pending_guard, [changed], actor=actor))
+        legacy = {k: v for k, v in result.items() if k != "_automatic_continuation"}
+        historical = managed_watch._observation(service, actor, source, expected_operation, legacy)
+        assert (historical is None) == host_failed
+        if host_failed:
+            proof = managed_watch._observation(service, actor, source, expected_operation, result)
+            facts = proof.watch_observation
+            journal = facts["journal"]
+            invalid = [None, *({**journal, **delta} for delta in (
+                {"admitted": False}, {"attempt": 0}, {"has_attempted_effect": True}, {"has_result": True},
+                {"request_instance": "unrelated"}, {"selected": {**journal["selected"], "claimed_by": "other"}},
+                {"inspection": {**journal["inspection"], "journal_consistent": False}},
+                {"inspection": {**journal["inspection"], "owner_matches": False}},
+            ))]
+            checks = [proof._replace(watch_observation={**facts, "journal": value}) for value in invalid]
+            checks.append(proof._replace(watch_observation={**facts, "source": {**source, "target_key": "other"}}))
+            for kind in ("auth_failed", "contract_rejected", "quota_exhausted", "session_missing"):
+                refused_failure = {**journal["host_failure"], "kind": kind, "retryable": False}
+                checks.append(proof._replace(
+                    execution={**proof.execution, "host_failure": refused_failure},
+                    watch_observation={**facts, "journal": {**journal, "host_failure": refused_failure}},
+                ))
+            decisions = scheduled_turn_followups(pending_guard, [proof, *checks], actor=actor)
+            assert decisions == [{"next_window": True}, *({} for _ in checks)]
+        monkeypatch.setattr(managed_watch, "now_utc", lambda: due - timedelta(milliseconds=1))
+        assert managed_watch.observation_window(service, actor, source, pending_guard) == (None, due)
         monkeypatch.setattr(managed_watch, "now_utc", lambda: due)
-        second, _ = managed_watch.observation_window(restarted.store, actor, source)
+        second, _ = managed_watch.observation_window(service, actor, source, pending_guard)
         assert second and "managed." + second != result["client_turn_id"]
         monkeypatch.setattr(managed_watch, "now_utc", lambda: due + timedelta(hours=72))
-        assert managed_watch.observation_window(restarted.store, actor, source) == (second, None)
+        assert managed_watch.observation_window(service, actor, source, pending_guard) == (second, None)
+        assert restarted.store.load_turn(sid, result["turn_id"]) == result
+        assert capture.read_bytes() == after
 
 
 @pytest.mark.parametrize("change", [

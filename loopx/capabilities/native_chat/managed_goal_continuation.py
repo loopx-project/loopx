@@ -907,11 +907,12 @@ def advance_idle_session(service: ManagedSessionTurn, actor: dict[str, Any]) -> 
         if (source is None or _has_unsatisfied_dependency(current, todos_by_id)
                 or any(source[k] != selected.get(k) for k in ("target_key", "next_due_at"))):
             return None
-        operation, due = observation_window(service.store, actor, source,
-            recover=recovery_probe(service, actor, todo_id=selected_todo_id, watch=source))
-        if due:
-            record_check(service.controller, session, "scheduled", next_eligible_at_ms=int(due.timestamp() * 1000))
+        operation, due = observation_window(service, actor, source, guard)
         if not operation:
+            if due:
+                record_check(service.controller, session, "scheduled", next_eligible_at_ms=int(due.timestamp() * 1000))
+            else:
+                record_check(service.controller, session, "admission_failed")
             return None
         accepted, created = service.submit(
             session, agent_id=agent, operation_id=operation, todo_id=selected_todo_id,
