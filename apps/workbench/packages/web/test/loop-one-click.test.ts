@@ -430,3 +430,37 @@ test('a bounded schedule keeps one dispatcher when the launcher defaults to cont
     assert.equal(h.calls.some(c => c.url.endsWith('/schedules')), scheduled);
   }
 });
+
+test('a missing launch receipt only offers an explicit choice within the original Goal lifetime', async ctx => {
+  const React = await import('react');
+  const { act, create } = await import('react-test-renderer');
+  const { LaunchedConversation } = await import('../src/components/OriginalConversations.js');
+  Object.assign(globalThis, { React });
+  const reads: string[] = [];
+  let lifetime: string | null;
+  let empty: boolean;
+  ctx.mock.method(globalThis, 'fetch', async (url: string) => {
+    reads.push(url);
+    const session = { goal_id: 'goal', managed_agent_id: 'writer', goal_instance_id: lifetime,
+      session_id: 'second', session_mode: 'managed_runtime', status: 'ready', channel_id: 'agent.writer' };
+    return Response.json({ ...session, ok: true, schema_version: 'loopx_chat_session_list_v1', sessions: empty ? [] : [session] });
+  });
+  for (const scenario of ['recreated', 'unknown', 'empty', 'empty-recreated', 'original']) {
+    reads.length = 0;
+    lifetime = scenario.endsWith('recreated') ? 'next' : scenario === 'unknown' ? null : 'first';
+    empty = scenario.startsWith('empty');
+    let ui!: ReturnType<typeof create>;
+    try {
+      await act(async () => {
+        ui = create(React.createElement(LaunchedConversation, { active: true, token: 'test',
+          binding: { goalId: 'goal', goalInstanceId: scenario === 'unknown' ? null : 'first',
+            goalAgentId: 'writer', managedAgentId: 'writer', workspace: '/example', permission: 'workspace_auto', managedLaunch: {} } }));
+        await new Promise<void>(resolve => setImmediate(resolve));
+      });
+      assert.ok(reads.every(url => url.includes('/sessions?')), scenario);
+      assert.equal(ui.root.findAllByProps({ className: 'goal-files-row' }).length, scenario === 'original' ? 1 : 0);
+      assert.equal(ui.root.findAllByProps({ role: 'alert' }).length, scenario === 'original' ? 0 : 1);
+      assert.equal(ui.root.findAllByProps({ 'data-managed-start': 'true' }).length, 0);
+    } finally { await act(async () => ui?.unmount()); }
+  }
+});
