@@ -305,7 +305,7 @@ A backend implements a read-only `SessionRetrievalProvider` SPI receiving a vali
 
 Three candidate provider profiles (none privileged in the core contract, and **at most one historical-index provider active per `(scope, source_class)` route** so competing index rules never execute concurrently on one query):
 
-1. **Workbench daemon / SQLite profile**: wraps the daemon's opt-in unit-scoped session store, incremental sequence watermark, and CJK/ASCII gram index (`local_indexed_history` + `live_host_observation`), keeping socket credentials out of LoopX state and preserving the baseline SQLite schema untouched until explicitly enabled.
+1. **Workbench daemon / SQLite profile**: wraps the daemon's opt-in unit-scoped session store, incremental sequence watermark, and compact turn summaries with Unicode substring matching (`local_indexed_history` + `live_host_observation`), keeping socket credentials out of LoopX state and preserving the baseline SQLite schema untouched until explicitly enabled.
 2. **Host session-adapter profile**: resolves host-local `(goal_id, agent_id, todo_id, binding_ref)` session bindings and returns bounded, redacted excerpts (`live_host_observation`) without exposing local filesystem paths.
 3. **Out-of-process external historical-index profile (e.g., `packages/loopx-obelisk` / OpenViking, default-off)**: may plug into `SessionRetrievalProvider` for `local_indexed_history` or `external_historical_recall` strictly via an **out-of-process CLI JSON / protocol boundary** (never reading external `.obelisk` SQLite files directly, never sharing SQLite schemas, and never vendoring AGPL-3.0 code into LoopX, per [`obelisk-session-evidence-provider-v0.md`](obelisk-session-evidence-provider-v0.md) §3 and [`openviking_session_memory_adapter_v0`](../../reference/protocols/openviking-session-memory-adapter-v0.md)). Each side owns its own SQLite storage while unifying only the SPI input/output contract. Regardless of which provider answers, the LoopX policy layer uniformly enforces `worker_session_scope_v0` (never widening teammate inspection into full cross-task archive access), preview-first gating, output caps (420 chars/hit, 3.4k chars/search, 8k max `read_slice`), redaction, receipts, `session_ref` deduplication, and single-provider routing per source class.
 
@@ -376,7 +376,7 @@ Both conversations must have a current Workbench or Core binding to the same Goa
 
 #### Query costs and coverage
 
-Keep incremental structured indexing for repeated cross-turn queries. Fresh turns skip deletion of nonexistent postings. For an exact dispatch binding, bypass the gram intersection. A short completed turn beyond the current scan window can be read directly by sequence without advancing the historical watermark. Stream replacements and long turns retain bounded incremental replay. Short ASCII terms without usable grams filter compact rows before the candidate cap. A partial miss does not prove absence.
+Keep incremental structured indexing for repeated cross-turn queries. Filter authorized summaries by literal terms before limiting candidates. Workbench maintains no separate character postings. Words such as “passed” in assistant prose confer no ranking bonus. A short completed turn beyond the current scan window can be read directly by sequence without advancing the historical watermark. Stream replacements and long turns retain bounded incremental replay. A partial miss does not prove absence.
 
 ## 11. Normative delivery plan
 

@@ -3,7 +3,6 @@ import { createHash } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
 import { userRequest } from './context-history.js';
 import { replaceMessageTail, toolText, type StoredEvent } from './events.js';
-import { extractGrams, extractQueryGrams } from './gram-exclusion-index.js';
 import { turnOutcome } from './lifecycle.js';
 import type { Store } from './store.js';
 
@@ -1306,10 +1305,6 @@ interface StoredTurnRow {
   redaction_categories: string;
 }
 
-function escapeSqlLike(raw: string): string {
-  return raw.replace(/[\\%_]/g, (m) => `\\${m}`);
-}
-
 function rowToExtractedRecord(r: StoredTurnRow): ExtractedTurnRecord {
   let parsedRedactions: RedactionCategory[] = [];
   try {
@@ -1350,7 +1345,7 @@ function rowToExtractedRecord(r: StoredTurnRow): ExtractedTurnRecord {
  * - Opt-in lazy schema creation (never mutates baseline Workbench SQLite until an enabled read executes)
  * - Bounded incremental per-thread watermark sync (`Store.listEvents(threadId, watermarkSeq, budget)`)
  * - Tier-1/2 structured extraction (excluding Tier-3 large raw dumps and private reasoning)
- * - Pre-materialization SQL gram & facet candidate pruning (`extractGrams` + indexed predicates)
+ * - Pre-materialization literal and facet filtering over compact turn summaries
  * - Live hot-tail bypass for unindexed running turns (`events` + `context_tool_current`)
  * - Retry-storm collapse and superseded-by resolution linking
  */
@@ -1372,6 +1367,8 @@ export class WorkbenchSessionRetrievalProvider implements SessionRetrievalProvid
   private ensureSchema(): void {
     if (this.schemaReady) return;
     const db = this.store.db;
+    // SQLite lower() folds ASCII only. Match the live tail's Unicode semantics.
+    db.function('wsr_lower', { deterministic: true }, (text) => String(text).toLowerCase());
     db.exec(`
       CREATE TABLE IF NOT EXISTS worker_session_retrieval_watermarks (
         thread_id TEXT PRIMARY KEY REFERENCES threads(id) ON DELETE CASCADE,
@@ -1399,17 +1396,10 @@ export class WorkbenchSessionRetrievalProvider implements SessionRetrievalProvid
         redaction_categories TEXT NOT NULL DEFAULT '[]',
         PRIMARY KEY (thread_id, turn_id)
       );
-      CREATE INDEX IF NOT EXISTS idx_wsr_turns_meta
-        ON worker_session_retrieval_turns(thread_id, max_exit_code, has_error);
       CREATE INDEX IF NOT EXISTS idx_wsr_turns_order
         ON worker_session_retrieval_turns(thread_id, turn_index DESC);
-      CREATE TABLE IF NOT EXISTS worker_session_retrieval_grams (
-        gram TEXT NOT NULL,
-        thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
-        turn_id TEXT NOT NULL,
-        PRIMARY KEY (gram, thread_id, turn_id)
-      );
-      CREATE INDEX IF NOT EXISTS idx_wsr_grams_gram ON worker_session_retrieval_grams(gram);
+      DROP TABLE IF EXISTS worker_session_retrieval_grams;
+      DROP INDEX IF EXISTS idx_wsr_turns_meta;
     `);
     const cols = db.prepare('PRAGMA table_info(worker_session_retrieval_turns)').all() as Array<{ name: string }>;
     if (!cols.some((c) => c.name === 'redaction_categories')) {
@@ -1418,8 +1408,7 @@ export class WorkbenchSessionRetrievalProvider implements SessionRetrievalProvid
     if (!cols.some((c) => c.name === 'observations')) {
       // A maximum cannot recover individual exits. Replay only the derived index.
       this.store.transaction(() => {
-        db.exec(`DELETE FROM worker_session_retrieval_grams;
-          DELETE FROM worker_session_retrieval_turns;
+        db.exec(`DELETE FROM worker_session_retrieval_turns;
           DELETE FROM worker_session_retrieval_watermarks;
           ALTER TABLE worker_session_retrieval_turns ADD COLUMN observations TEXT NOT NULL DEFAULT '{}';`);
       });
@@ -1641,19 +1630,7 @@ export class WorkbenchSessionRetrievalProvider implements SessionRetrievalProvid
              max_exit_code=excluded.max_exit_code, observations=excluded.observations, has_error=excluded.has_error,
              last_event_ref=excluded.last_event_ref, redaction_categories=excluded.redaction_categories`,
         );
-        // The gram index is keyed by gram first. A delete by thread/turn scans
-        // every posting, so only do it when replacing an existing indexed turn.
-        const indexedTurn = this.store.db.prepare(
-          'SELECT 1 FROM worker_session_retrieval_turns WHERE thread_id = ? AND turn_id = ?',
-        );
-        const deleteGrams = this.store.db.prepare(
-          'DELETE FROM worker_session_retrieval_grams WHERE thread_id = ? AND turn_id = ?',
-        );
-        const insertGram = this.store.db.prepare(
-          'INSERT OR IGNORE INTO worker_session_retrieval_grams (gram, thread_id, turn_id) VALUES (?, ?, ?)',
-        );
         for (const rec of completedRecords) {
-          if (indexedTurn.get(rec.threadId, rec.turnId)) deleteGrams.run(rec.threadId, rec.turnId);
           insertTurn.run(
             rec.threadId,
             rec.turnId,
@@ -1672,16 +1649,6 @@ export class WorkbenchSessionRetrievalProvider implements SessionRetrievalProvid
             rec.lastEventRef,
             JSON.stringify(rec.redactionCategories),
           );
-          const corpus = [
-            rec.turnInput,
-            rec.assistantConclusion,
-            rec.toolIntent,
-            rec.errorSignature,
-            rec.touchedFiles.join(' '),
-          ].join('\n');
-          for (const gram of extractGrams(corpus)) {
-            insertGram.run(gram, rec.threadId, rec.turnId);
-          }
         }
       }
       this.store.db
@@ -2025,10 +1992,6 @@ export class WorkbenchSessionRetrievalProvider implements SessionRetrievalProvid
       .split(/\s+/)
       .map((s) => s.trim())
       .filter(Boolean);
-    // A pinned turn has an exact primary key. Intersecting thread-wide
-    // postings cannot narrow it further. Apply the same final scorer below.
-    const pinned = localTargets.length === 1 && localTargets[0]!.binding !== undefined;
-    const queryGrams = pinned ? new Set<string>() : extractQueryGrams(opts.query);
     const facets = opts.facets;
     const candidateCap = Math.max(opts.limit * 8, this.maxCandidateTurns);
     let candidateCapHit = false;
@@ -2045,48 +2008,29 @@ export class WorkbenchSessionRetrievalProvider implements SessionRetrievalProvid
         facetParams.push(facets.exitCode);
       }
       if (facets?.file) {
-        facetClauses.push("LOWER(t.touched_files) LIKE ? ESCAPE '\\'");
-        facetParams.push(`%${escapeSqlLike(facets.file.toLowerCase())}%`);
+        facetClauses.push('instr(wsr_lower(t.touched_files), ?) > 0');
+        facetParams.push(facets.file.toLowerCase());
       }
       if (facets?.toolName) {
-        facetClauses.push("LOWER(t.tool_names) LIKE ? ESCAPE '\\'");
-        facetParams.push(`%${escapeSqlLike(facets.toolName.toLowerCase())}%`);
+        facetClauses.push('instr(wsr_lower(t.tool_names), ?) > 0');
+        facetParams.push(facets.toolName.toLowerCase());
       }
       if (facets?.eventKinds?.length === 1 && facets.eventKinds[0] === 'tool_error') {
         facetClauses.push('t.has_error = 1');
       }
-      // Without a usable gram, filter short ASCII terms before the candidate
-      // cap so an older match isn't hidden behind unrelated recent rows.
-      if (!pinned && !queryGrams.size) {
-        for (const term of terms.slice(0, 64)) {
-          if (!/^[a-z0-9]{1,2}$/i.test(term)) continue;
-          facetClauses.push("instr(lower(t.turn_input || char(10) || t.assistant_conclusion || char(10) || t.tool_intent || char(10) || t.error_signature || char(10) || t.touched_files), ?) > 0");
-          facetParams.push(term.toLowerCase());
-        }
+      // Filter before LIMIT so recent unrelated turns cannot hide an older hit.
+      // Bound SQL size. The scorer checks every term, including any beyond 64.
+      for (const term of terms.slice(0, 64)) {
+        facetClauses.push("instr(wsr_lower(t.turn_input || char(10) || t.assistant_conclusion || char(10) || t.tool_intent || char(10) || t.error_signature || char(10) || t.touched_files), ?) > 0");
+        facetParams.push(term.toLowerCase());
       }
       const facetWhere = facetClauses.length ? ` AND ${facetClauses.join(' AND ')}` : '';
 
-      // Only candidate selection differs. Scope, ordering and limits must be
-      // identical for indexed, short-term, pinned and facet-only searches.
-      const gramParams: Array<string | number> = [];
-      let gramJoin = '';
-      if (queryGrams.size) {
-        const grams = [...queryGrams].slice(0, 64);
-        const ids = localTargets.map(t => t.threadId!);
-        gramJoin = `JOIN (
-          SELECT thread_id, turn_id FROM worker_session_retrieval_grams
-          WHERE gram IN (${grams.map(() => '?').join(', ')})
-            AND thread_id IN (${ids.map(() => '?').join(', ')})
-          GROUP BY thread_id, turn_id HAVING COUNT(*) = ?
-        ) g ON t.thread_id = g.thread_id AND t.turn_id = g.turn_id`;
-        gramParams.push(...grams, ...ids, grams.length);
-      }
       const rows = this.store.db.prepare(`
         SELECT t.* FROM worker_session_retrieval_turns t
-        ${gramJoin}
         WHERE ${bound.clause}${facetWhere}
         ORDER BY t.turn_index DESC LIMIT ?`
-      ).all(...gramParams, ...bound.params, ...facetParams, candidateCap + 1) as unknown as StoredTurnRow[];
+      ).all(...bound.params, ...facetParams, candidateCap + 1) as unknown as StoredTurnRow[];
       candidateCapHit = rows.length > candidateCap;
       for (const row of rows.slice(0, candidateCap)) {
         const rec = rowToExtractedRecord(row);
@@ -2139,9 +2083,6 @@ export class WorkbenchSessionRetrievalProvider implements SessionRetrievalProvid
       if (terms.length > 0) score += 4.0 * terms.length;
       if (facets && (facets.exitCode !== undefined || facets.file || facets.toolName)) score += 3.0;
       if (rec.isHotTail) score += 4.5;
-      if (!rec.hasError && /\b(resolved|succeeded|passed|fixed)\b|已解决|通过|完成/i.test(rec.assistantConclusion)) {
-        score += 2.5;
-      }
       scored.push({ score, rec });
     }
 
@@ -2170,7 +2111,7 @@ export class WorkbenchSessionRetrievalProvider implements SessionRetrievalProvid
       );
     };
 
-    const collapsed: Array<{ hit: WorkerSessionSearchHit; resolutionRec?: ExtractedTurnRecord; threadId: string; rawScore: number }> = [];
+    const collapsed: Array<{ hit: WorkerSessionSearchHit; resolutionRec?: ExtractedTurnRecord; threadId: string }> = [];
     const sigMap = new Map<string, number>();
     const redactions = new Set<RedactionCategory>();
     let totalChars = 0;
@@ -2220,7 +2161,7 @@ export class WorkbenchSessionRetrievalProvider implements SessionRetrievalProvid
         ...(supersededByTurn ? { superseded_by_turn: supersededByTurn } : {}),
       };
       if (sig) sigMap.set(sig, collapsed.length);
-      collapsed.push({ hit, resolutionRec, threadId: rec.threadId, rawScore: score });
+      collapsed.push({ hit, resolutionRec, threadId: rec.threadId });
     }
 
     // Annotate collapsed repeat counts and surface linked resolution turns within remaining budget.

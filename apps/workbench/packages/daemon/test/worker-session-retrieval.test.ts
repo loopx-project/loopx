@@ -629,7 +629,6 @@ test('default-off preserves baseline Workbench SQLite schema and Goal main promp
     assert.equal(enabledExec.receipt.status, 'completed');
     assert.equal(enabledExec.context.hits?.[0]?.turn_id, 'turn-1');
     assert.deepEqual(retrievalTables(), [
-      'worker_session_retrieval_grams',
       'worker_session_retrieval_turns',
       'worker_session_retrieval_watermarks',
     ]);
@@ -881,7 +880,7 @@ test('warm limit=1 CLI queries read 0 historical raw events and input event budg
     for (let i = 1; i <= 240; i++) {
       const padded = String(i).padStart(3, '0');
       appendTurnEvents(h.store, 'worker-alpha', `turn-${padded}`, {
-        ask: i === 3 ? 'QZ' : `Routine step ${padded}`,
+        ask: i === 3 ? 'QZ Échec_100% 故障' : `Routine step ${padded}`,
         tools: [
           {
             name: 'run_command',
@@ -942,6 +941,10 @@ test('warm limit=1 CLI queries read 0 historical raw events and input event budg
         'session', 'search', 'alpha', '--query', 'qz', '--limit', '1', '--execute',
       ]);
       assert.equal(short.context.hits?.[0]?.turn_id, 'turn-003');
+      const mixed = await h.runMainCli('goal-warm-main', [
+        'session', 'search', 'alpha', '--query', 'échec_100% 故障 check', '--limit', '1', '--execute',
+      ]);
+      assert.equal(mixed.context.hits?.[0]?.turn_id, 'turn-003');
       assert.equal(listEventsCalls[0]!.returned, 0);
       listEventsCalls.length = 0;
       const warmCliTimeline = await h.runMainCli('goal-warm-main', ['session', 'timeline', 'alpha', '--limit', '1', '--execute']);
@@ -999,7 +1002,7 @@ test('warm limit=1 CLI queries read 0 historical raw events and input event budg
   }
 });
 
-test('high-frequency gram search orders candidates by turn_index DESC even when newest UUID turn_id sorts lexicographically first', async () => {
+test('high-frequency search keeps the newest failure ahead of earlier passed messages and lexicographically larger IDs', async () => {
   const h = await makeControllerHarness();
   try {
     createThreadRow(h.store, 'worker-uuid', h.cwd, 'uuid-worker');
@@ -1018,7 +1021,7 @@ test('high-frequency gram search orders candidates by turn_index DESC even when 
             output: `shared_high_freq_token round ${i} ok`,
           },
         ],
-        answer: `Round ${i} shared_high_freq_token healthy.`,
+        answer: `Round ${i} shared_high_freq_token passed.`,
       });
     }
 
@@ -1865,7 +1868,6 @@ test('live timeline queries during interleaved Codex tool lifecycles match cold 
     assert.match(incFailEntry.text, /exit=2\]/);
 
     h.store.db.exec(`
-      DELETE FROM worker_session_retrieval_grams;
       DELETE FROM worker_session_retrieval_turns;
       DELETE FROM worker_session_retrieval_watermarks;
     `);
@@ -1940,7 +1942,7 @@ test('worker CLI preserves observed exits, verified retries and exact slice wind
     h.store.appendEvent('worker-budget', 'retry', 'turn.done', { stopReason: 'end_turn' });
     await check(true);
     await checkEvidence();
-    h.store.db.exec('DELETE FROM worker_session_retrieval_grams; DELETE FROM worker_session_retrieval_turns; DELETE FROM worker_session_retrieval_watermarks;');
+    h.store.db.exec('DELETE FROM worker_session_retrieval_turns; DELETE FROM worker_session_retrieval_watermarks;');
     await check(true);
     await checkEvidence();
 

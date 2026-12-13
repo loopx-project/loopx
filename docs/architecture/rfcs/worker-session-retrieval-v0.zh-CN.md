@@ -305,7 +305,7 @@ loopx --format json worker-session-retrieval read-slice \
 
 三种候选 provider profile（核心契约不对任一实现设特权，且**同一 `(scope, source_class)` 路由下至多激活一个历史索引 provider**，避免两套检索规则在同一查询上并行竞争）：
 
-1. **Workbench daemon / SQLite profile**：封装 daemon 显式 opt-in 的单元作用域会话存储、增量序号水位与中英文 gram 索引（`local_indexed_history` + `live_host_observation`），不将 socket 凭据写入 LoopX 状态，且在未显式启用前保持既有 SQLite schema 原样不变。
+1. **Workbench daemon / SQLite profile**：封装 daemon 显式 opt-in 的单元作用域会话存储、增量序号水位与支持 Unicode 子串匹配的紧凑轮次摘要（`local_indexed_history` + `live_host_observation`），不将 socket 凭据写入 LoopX 状态，且在未显式启用前保持既有 SQLite schema 原样不变。
 2. **Host session 适配器 profile**：解析按 `(goal_id, agent_id, todo_id, binding_ref)` 键控的本地会话绑定，返回有界、脱敏片段（`live_host_observation`），不在公开输出中暴露本地路径。
 3. **独立进程外部历史索引 profile（如 `packages/loopx-obelisk` / OpenViking，默认关闭）**：后续可通过**独立进程 CLI JSON / 协议边界**作为 `local_indexed_history` 或 `external_historical_recall` 来源类的 `SessionRetrievalProvider` 接入（绝不直接读取外部 `.obelisk` SQLite 文件，不共享表结构，也不将 AGPL-3.0 代码 vendor 进 LoopX，遵守 [`obelisk-session-evidence-provider-v0.zh-CN.md`](obelisk-session-evidence-provider-v0.zh-CN.md) §3 与 [`openviking_session_memory_adapter_v0`](../../reference/protocols/openviking-session-memory-adapter-v0.md)）。双方各自维护独立的 SQLite，仅统一 SPI 输入输出契约。无论接入哪一 provider，均由 LoopX 策略层统一强制把关 `worker_session_scope_v0`（Lead 查看 teammate 的权限绝不扩大为读取对方完整历史归档）、默认 preview-first、输出预算封顶（单条 420 字符、单次搜索 3.4k 字符、`read_slice` 上限 8k 字符）、脱敏、回执、基于 `session_ref` 的重复会话识别以及每种来源单一 provider 选路。
 
@@ -376,7 +376,7 @@ loopx-context session read-slice --binding-ref "$BINDING_REF" --event-ref "$EVEN
 
 #### 查询开销与覆盖范围
 
-跨轮反复检索保留增量结构化索引。首次写入轮次跳过无效的倒排记录删除。指定执行绑定时跳过字符倒排求交。遇到超出当前扫描窗口、已结束的短轮次，可以按序号直读，不推进历史索引水位。流式替换和长轮次仍按预算增量回放。无可用字符索引的短 ASCII 词先过滤紧凑记录，再限制候选数。部分覆盖时未命中不能证明历史中没有该证据。
+跨轮反复检索保留增量结构化索引。在授权范围内按字面词过滤摘要，再限制候选数。Workbench 不单独维护字符倒排表。助手回答中的“通过”等措辞不参与加分。遇到超出当前扫描窗口、已结束的短轮次，可以按序号直读，不推进历史索引水位。流式替换和长轮次仍按预算增量回放。部分覆盖时未命中不能证明历史中没有该证据。
 
 ## 11. 规范性交付计划
 
