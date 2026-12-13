@@ -311,6 +311,17 @@ def test_transaction_settlement_turn_conflict_provides_no_evidence(
     assert inspection["decision"] == "replay_blocked"
     assert "settlement_turn_instance_mismatch" in inspection["violations"]
     assert _observed(tmp_path) is None
+    from loopx.capabilities.native_chat.steward_followup_reconcile import _inspect_turn_native_journals
+
+    for instance in (TURN_ID, OTHER_TURN):
+        with pytest.raises(ValueError, match="settlement_turn_instance_mismatch"):
+            journal_store.find_loopx_turn_key_by_instance(
+                tmp_path, goal_id=GOAL_ID, agent_id=AGENT_ID, turn_instance_id=instance,
+            )
+        assert _inspect_turn_native_journals(
+            tmp_path, actor={"goal_id": GOAL_ID, "agent_id": AGENT_ID}, turn={},
+            attempt_turn_instance_id=instance, primary_resume_keys=[], replan_resume_keys=[],
+        ) == "unknown"
 
 
 def test_journal_without_settlement_plan_provides_no_evidence(

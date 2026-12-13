@@ -119,12 +119,7 @@ function evidenceForJournal(
     journalConflict(`Turn journal settlement identity is invalid: ${parsed.failure.reason}`);
   }
   const actual = parsed.value;
-  // effect_id alone is insufficient: legacy delimiter-based identities can
-  // have the same rendered id while binding different structured fields.
-  if (actual.goal_id !== expected.goal_id || actual.agent_id !== expected.agent_id ||
-      actual.turn_instance_id !== expected.turn_instance_id) return null;
-  if (settlement !== null && (actual.binding_kind !== settlement.binding_kind ||
-      actual.binding_id !== settlement.binding_id || actual.effect_id !== settlement.effect_id)) return null;
+  if (actual.goal_id !== expected.goal_id || actual.agent_id !== expected.agent_id) return null;
   const goalBinding = parseTurnJournalGoalBinding(journal);
   if (goalBinding.kind === "invalid") {
     journalConflict(`Turn journal GoalRef binding is invalid: ${goalBinding.violation}`);
@@ -145,6 +140,11 @@ function evidenceForJournal(
   if (!inspection.journal_consistent) {
     journalConflict(`Turn journal history is inconsistent: ${inspection.violations.join(", ")}`);
   }
+  // A matching transaction may name a contradictory settlement (or vice
+  // versa). Interpret the same owner's candidate before filtering its binding.
+  if (actual.turn_instance_id !== expected.turn_instance_id) return null;
+  if (settlement !== null && (actual.binding_kind !== settlement.binding_kind ||
+      actual.binding_id !== settlement.binding_id || actual.effect_id !== settlement.effect_id)) return null;
   return {
     turn_key: turnKey,
     stopped: inspection.replay_legal && inspection.journal_status === "stopped" &&

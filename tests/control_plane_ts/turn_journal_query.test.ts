@@ -178,6 +178,22 @@ test("an unreadable neighbor also prevents falsely unique selection", async t =>
   await assert.rejects(capabilities(root), EffectRuntimeConflictError);
 });
 
+test("a self-consistent settlement cannot hide a different transaction instance", async t => {
+  const { root, path } = await fixture(t);
+  const first = selector.turn_instance_id, second = first + ".replan";
+  const value = journal();
+  value.plan.transaction.turn_instance_id = second;
+  await writeFile(path, JSON.stringify(value));
+  for (const turn_instance_id of [first, second]) {
+    const query = { runtime_root: root, ...selector, turn_instance_id };
+    await assert.rejects(findTurnJournalByInstance(query), /settlement_turn_instance_mismatch/);
+    await assert.rejects(findTurnJournalBySettlement(query), /settlement_turn_instance_mismatch/);
+    await assert.rejects(findTurnJournalsByInstance({
+      runtime_root: root, goal_id: "goal", agent_id: "actor", turn_instance_ids: ["unseen", turn_instance_id],
+    }), /settlement_turn_instance_mismatch/);
+  }
+});
+
 test("one scan preserves separate wake and replan keys and rejects partial evidence", async t => {
   const { root, directory, path } = await fixture(t);
   const primary = selector.turn_instance_id, replan = primary + ".replan";
