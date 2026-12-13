@@ -1525,13 +1525,17 @@ export class ThreadManager {
    * exact question, including startup. `recordPrompt: false` omits its input from hub history;
    * native agent session retention is still owned by the adapter.
    */
-  async askOnce(agent: string, text: string, opts: { model?: string | null; title?: string; timeoutMs?: number; signal?: AbortSignal; recordPrompt?: boolean } = {}): Promise<string> {
+  async askOnce(agent: string, text: string, opts: {
+    model?: string | null; effort?: string | null; title?: string;
+    timeoutMs?: number; signal?: AbortSignal; recordPrompt?: boolean;
+  } = {}): Promise<string> {
     opts.signal?.throwIfAborted();
     const adapter = this.adapters.get(agent);
     if (!adapter) throw new HttpError(400, `unknown agent: ${agent}`);
     const modes = adapter.capabilities.permissionModes;
     const thread = await this.createThread({
       agent, cwd: '', scratch: true, title: opts.title ?? 'LoopX', model: opts.model ?? null,
+      effort: opts.effort ? await this.validateEffortOrNull(agent, opts.model ?? null, opts.effort) : null,
       permissionMode: modes.includes('ask') ? 'ask' : modes[0],
     });
     await this.updateThread(thread.id, { archived: true });

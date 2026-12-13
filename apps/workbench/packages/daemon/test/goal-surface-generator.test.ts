@@ -3,12 +3,17 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, readFileSync, readdirSync, rmSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { GoalSurfaceStore, type SurfaceChange } from '../src/a2ui-goal-surface.js';
+import { fileURLToPath } from 'node:url';
+import { GoalSurfaceStore, validateA2UISurface, type SurfaceChange } from '../src/a2ui-goal-surface.js';
+import { AgyAdapter } from '../src/adapters/agy.js';
 import { LoopxBindings } from '../src/adapters/loopx/binding.js';
+import { AttachmentStore } from '../src/attachments.js';
 import { HttpError } from '../src/errors.js';
 import { GoalSurfaceGenerator } from '../src/goal-surface-generator.js';
 import { ProductLoopsService } from '../src/product-loops.js';
-import type { ThreadManager } from '../src/threads.js';
+import { Store } from '../src/store.js';
+import { ThreadManager } from '../src/threads.js';
+import { Workdirs } from '../src/workdirs.js';
 
 const scratch = mkdtempSync(join(tmpdir(), 'surface-generation-'));
 after(() => rmSync(scratch, { recursive: true, force: true }));
@@ -18,7 +23,7 @@ const valid = JSON.stringify({
 });
 const invalid = (component: object) => JSON.stringify({ rootId: 'root', components: [{ id: 'root', ...component }] });
 
-function harness() {
+function harness(timeoutMs?: number) {
   const dataDir = mkdtempSync(join(scratch, 'data-'));
   const loops = new ProductLoopsService({ dataDir });
   const bindings = new LoopxBindings(join(dataDir, 'loopx-threads.json'));
@@ -35,7 +40,7 @@ function harness() {
     listModels: async (agent: string) => agent === 'personal' ? [{ id: 'personal-model', isDefault: true }] : [],
   } as unknown as ThreadManager;
   const generator = new GoalSurfaceGenerator({
-    loops, manager, bindings,
+    loops, manager, bindings, timeoutMs,
     store: { hubSetting: <T>() => discovery as T, getThread: id => threads.get(id) ?? null },
     now: () => env.now,
     activeStreamClients: () => env.viewers,
@@ -55,7 +60,8 @@ test('raw and fenced replies persist normalized layouts, metadata, and a bounded
   const [agent, prompt, options] = calls[0];
   assert.equal(agent, 'personal');
   assert.equal(options?.recordPrompt, false);
-  assert.equal(options?.timeoutMs, 45_000);
+  assert.equal(options?.effort, 'low');
+  assert.equal(options?.timeoutMs, 120_000);
   assert.equal(options?.model, 'personal-model');
   assert.equal(options?.title, 'Goal surface · g');
   assert.ok(options?.signal instanceof AbortSignal);
@@ -87,6 +93,38 @@ test('raw and fenced replies persist normalized layouts, metadata, and a bounded
   assert.equal(events.length, 2);
   assert.equal(new GoalSurfaceStore(dataDir).readOverride('g', 'explore').revision, 2);
   assert.equal(generator.statusOf('g', 'explore').status, 'ready');
+});
+
+test('askOnce sends low effort to the scratch session only when the selected model supports it', async t => {
+  const dir = mkdtempSync(join(scratch, 'ask-'));
+  const adapter = new AgyAdapter([process.execPath, fileURLToPath(new URL('./fixtures/fake-agy.mjs', import.meta.url))]);
+  const store = new Store(dir);
+  const manager = new ThreadManager(store, new Map([['agy', adapter]]),
+    new Workdirs([dir], null, join(dir, 'scratch')), new AttachmentStore(dir));
+  t.after(async () => { await manager.shutdown(); store.close(); });
+  assert.match(await manager.askOnce('agy', 'layout', { model: 'fast', effort: 'low' }), /model:fast;effort:low;/);
+  assert.match(await manager.askOnce('agy', 'layout', { model: 'big-thinking', effort: 'low' }), /model:big-thinking;mode:/);
+  assert.match(await manager.askOnce('agy', 'layout', { model: 'fast' }), /model:fast;mode:/);
+});
+
+test('the compact prompt example is a valid flat surface with concrete bindings and an allowed action', async () => {
+  const { generator, calls } = harness();
+  await generator.generate('g');
+  const prompt = calls[0][1];
+  assert.match(prompt, /Return ONLY the compact JSON object immediately without lengthy deliberation; do NOT call tools\./);
+  const example = prompt.split('Reference: ')[1].split('\nData: ')[0];
+  assert.ok(example.length < 1200 && example.split('\n').length <= 15);
+  const surface = JSON.parse(example);
+  assert.equal(validateA2UISurface(surface).ok, true);
+  assert.equal(surface.surfaceId, 'goal-g-explore');
+  const byType = Object.fromEntries(surface.components.map((c: { type: string }) => [c.type, c]));
+  assert.equal(byType.StatusBanner.title.$bind, '/goal/title');
+  assert.ok(byType.Grid.children.includes(byType.MetricCard.id));
+  assert.equal(byType.MetricCard.value.$bind, '/metric/current');
+  assert.equal(byType.DeliveryChecks.checks.$bind, '/deliveryChecks');
+  assert.equal(byType.VerifyTreeExplorer.mounted.$bind, '/mountedVerifyTree');
+  assert.equal(byType.Checklist.items.$bind, '/checklist');
+  assert.ok(byType.ActionBar.actions[0].actionId);
 });
 
 test('resolution preserves agent/model pairs and falls back through visible available agents', async () => {
@@ -199,19 +237,28 @@ test('a reactive adapter exit never switches the authorized pair or overwrites t
 
 test('one wrapped object is accepted, while unsafe, ambiguous or malformed answers never reach storage or retry', async t => {
   const { generator, env, store, calls } = harness();
-  for (const wrapper of [valid, '```json\n' + valid + '\n```']) {
-    env.reply = async () => 'Layout follows.\n' + wrapper + '\nReady.';
+  const fenced = '```json\n' + valid + '\n```';
+  const status = '\n[进度] 待验收：布局已生成';
+  const wrapped = ['Layout follows.\n' + valid + '\nReady.', fenced, valid + status, fenced + status,
+    valid + '\r\n<status state="ready" />\r\n',
+    invalid({ type: 'StatusBanner', title: 'Quoted "}" and { braces' }) + status];
+  for (const wrapper of wrapped) {
+    env.reply = async () => wrapper;
     await generator.generate('g');
   }
   const write = t.mock.method(store, 'putOverride');
-  for (const text of ['[' + valid + ']', valid + valid, valid.slice(0, -1), invalid({ type: 'Script' }),
-    valid.replace('/goal/title', '/__proto__'), valid.replace('{', '{"version":"bad",')]) {
-    env.reply = async () => 'Layout:\n' + text + '\nDone.';
-    await assert.rejects(generator.generate('g'), { message: 'invalid_generated_surface' });
+  const rejected = ['[' + valid + ']', valid + valid, valid.slice(0, -1), invalid({ type: 'Script' }),
+    valid.replace('/goal/title', '/__proto__'), valid.replace('{', '{"version":"bad",'),
+    valid + '\n[]', valid + '\n[true]', valid + '\n' + valid, '{"nested":' + valid, valid + '\n{"partial":'];
+  for (const text of rejected) {
+    for (const suffix of ['', status]) {
+      env.reply = async () => 'Layout:\n' + text + suffix;
+      await assert.rejects(generator.generate('g'), { message: 'invalid_generated_surface' });
+    }
   }
-  assert.equal(store.readOverride('g', 'explore').revision, 2);
+  assert.equal(store.readOverride('g', 'explore').revision, wrapped.length);
   assert.equal(write.mock.callCount(), 0);
-  assert.equal(calls.length, 8);
+  assert.equal(calls.length, wrapped.length + 2 * rejected.length);
 });
 
 test('adapter failures keep the cause in the daemon and send only a bounded diagnostic to HTTP, GET and SSE', async t => {
@@ -365,6 +412,8 @@ test('reactive generation requires opt-in, an active override, a structural chan
   env.viewers = 1;
   await Promise.all([refresh(), refresh()]);
   assert.equal(calls.length, 2);
+  assert.equal(calls[1][2]?.timeoutMs, 60_000);
+  assert.equal(calls[1][2]?.effort, 'low');
   assert.equal(store.readOverride('g', 'explore').trigger, 'reactive');
   env.now += 60_000;
   await refresh();
@@ -406,21 +455,25 @@ test('reactive budget is per Goal, with 60 seconds between attempts and six in a
   assert.equal(calls.length, 10);
 });
 
-test('a hung provider is aborted at 45 seconds without replacing the saved revision', async t => {
-  const { generator, store, calls, env } = harness();
-  await generator.generate('g');
-  const started = Promise.withResolvers<void>();
-  env.reply = () => { started.resolve(); return new Promise(() => {}); };
-  t.mock.timers.enable({ apis: ['setTimeout'] });
-  const flight = generator.generate('g');
-  await started.promise;
-  t.mock.timers.tick(44_999);
-  assert.equal(calls[1][2]?.signal?.aborted, false);
-  t.mock.timers.tick(1);
-  await assert.rejects(flight, { status: 504, message: 'generation_timeout' });
-  assert.equal(calls[1][2]?.signal?.aborted, true);
-  assert.equal(store.readOverride('g', 'explore').revision, 1);
-});
+for (const timeoutMs of [undefined, 25]) {
+  const deadline = timeoutMs ?? 120_000;
+  test(`a hung provider is aborted at ${deadline}ms without replacing the saved revision`, async t => {
+    const { generator, store, calls, env } = harness(timeoutMs);
+    await generator.generate('g');
+    const started = Promise.withResolvers<void>();
+    env.reply = () => { started.resolve(); return new Promise(() => {}); };
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const flight = generator.generate('g');
+    await started.promise;
+    assert.equal(calls[1][2]?.timeoutMs, deadline);
+    t.mock.timers.tick(deadline - 1);
+    assert.equal(calls[1][2]?.signal?.aborted, false);
+    t.mock.timers.tick(1);
+    await assert.rejects(flight, { status: 504, message: 'generation_timeout' });
+    assert.equal(calls[1][2]?.signal?.aborted, true);
+    assert.equal(store.readOverride('g', 'explore').revision, 1);
+  });
+}
 
 test('Agent can prioritize failed gates, compose both read-only trees, and redraw on a new tree revision', async () => {
   const { generator, store, env, calls } = harness();
@@ -443,7 +496,7 @@ test('Agent can prioritize failed gates, compose both read-only trees, and redra
   assert.match(prompt, /failed gates/i);
   assert.match(prompt, /pending owner/i);
   assert.doesNotMatch(prompt, /private|resolve-tree-gate|run-tree|bind-mounted-packs/);
-  const reference = JSON.parse(prompt.split('Reference: ')[1].split('\n')[0]);
+  const reference = JSON.parse(prompt.split('Reference: ')[1].split('\nData: ')[0]);
   assert.ok(reference.components.some((c: any) => c.tree?.$bind === '/acceptanceTree'));
   assert.ok(reference.components.some((c: any) => c.mounted?.$bind === '/mountedVerifyTree'));
   const data = JSON.parse(prompt.split('Data: ')[1]);
