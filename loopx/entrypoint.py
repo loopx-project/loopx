@@ -130,34 +130,34 @@ def _native_scheduler_followup_argv(raw_argv: list[str]) -> list[str] | None:
 
 
 def main(argv: list[str] | None = None) -> int:
-	"""Keep the version path tiny, then load the selected CLI runtime."""
+    """Keep the version path tiny, then load the selected CLI runtime."""
 
-	raw_argv = sys.argv[1:] if argv is None else list(argv)
-	if argv is None:
-		pin_utf8_stdio()
-	if raw_argv == ["--version"]:
-		print(f"loopx {__version__}")
-		return 0
-	if argv is None and os.environ.get("LOOPX_BYOC_ZERO_EGRESS", "0") == "0":
-		try:
-			native_argv = _native_scheduler_followup_argv(raw_argv)
-		except RuntimeError as exc:
-			print(f"loopx runtime error: {exc}", file=sys.stderr)
-			return 2
-		if native_argv is not None:
-			if os.name == "nt":
-				# Windows execv does not propagate the replaced process's status.
-				# Wait for the typed owner so rejected writes remain CLI failures.
-				import subprocess
+    raw_argv = sys.argv[1:] if argv is None else list(argv)
+    if argv is None:
+        pin_utf8_stdio()
+    if raw_argv == ["--version"]:
+        print(f"loopx {__version__}")
+        return 0
+    if argv is None and os.environ.get("LOOPX_BYOC_ZERO_EGRESS", "0") == "0":
+        try:
+            native_argv = _native_scheduler_followup_argv(raw_argv)
+        except RuntimeError as exc:
+            print(f"loopx runtime error: {exc}", file=sys.stderr)
+            return 2
+        if native_argv is not None:
+            if os.name == "nt":
+                # Windows execv does not propagate the replaced process's status.
+                # Wait for the typed owner so rejected writes remain CLI failures.
+                import subprocess
 
-				from .extensions.process_runtime import no_console_creationflags
-				return subprocess.call(native_argv, creationflags=no_console_creationflags())
-			os.execv(native_argv[0], native_argv)
+                from .extensions.process_runtime import no_console_creationflags
+                return subprocess.call(native_argv, creationflags=no_console_creationflags())
+            os.execv(native_argv[0], native_argv)
 
-	from .cli_runtime import main as runtime_main
+    from .cli_runtime import main as runtime_main
 
-	return runtime_main(argv)
+    return runtime_main(argv)
 
 
 if __name__ == "__main__":
-	raise SystemExit(main())
+    raise SystemExit(main())
