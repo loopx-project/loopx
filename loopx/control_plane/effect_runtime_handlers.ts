@@ -964,6 +964,10 @@ export function createEffectRuntimeHandlers(
       lazyHandler(() => import("./work_items/progress_observation_policy.ts"), ({evaluateProgressObservationPolicy}) => evaluateProgressObservationPolicy),
     ],
     [
+      "verify_tree.release",
+      lazyHandler(() => import("./verify_tree/release.ts"), ({releaseVerifyTree}) => releaseVerifyTree),
+    ],
+    [
       "verify_tree.frontier.project",
       lazyHandler(() => import("./verify_tree/frontier.ts"), ({projectVerifyTreeFrontierFromRuntime}) => projectVerifyTreeFrontierFromRuntime),
     ],
