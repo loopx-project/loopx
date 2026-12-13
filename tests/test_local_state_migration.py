@@ -1705,3 +1705,112 @@ def test_unsearchable_project_registry_directory_stops_instead_of_falling_back(t
     # Treating the unreadable project registry as missing would silently select another registry.
     assert result.returncode == 1 and "Traceback" not in result.stderr
     assert "Cannot inspect registry" in result.stderr
+
+
+@pytest.mark.parametrize("sibling_dir", ["workbench", "loochat"])
+def test_workbench_sibling_directory_does_not_cause_dual_root_conflict(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, sibling_dir: str,
+) -> None:
+    source, target, _ = _fixture(tmp_path, projects=0)
+    monkeypatch.setattr(paths, "LEGACY_RUNTIME_ROOT", source)
+    monkeypatch.setattr(paths, "DEFAULT_RUNTIME_ROOT", target)
+
+    # Workbench creates ~/.loopx/workbench/personal independently of Core's legacy route.
+    personal = target / sibling_dir / "personal"
+    personal.mkdir(parents=True)
+    (personal / "AGENTS.md").write_text("# Personal\n", encoding="utf-8")
+    (target / "registry.global.json.lock").touch()
+    assert paths.default_runtime_route()["status"] == "legacy"
+    assert paths.select_default_runtime_root() == source
+
+    # A fresh machine with only Workbench sibling state still resolves to ~/.loopx.
+    monkeypatch.setattr(paths, "LEGACY_RUNTIME_ROOT", tmp_path / "absent-legacy")
+    assert paths.default_runtime_route()["status"] == "fresh"
+    assert paths.select_default_runtime_root() == target
+    monkeypatch.setattr(paths, "LEGACY_RUNTIME_ROOT", source)
+
+    # Real Core state beside Workbench still triggers a conflict.
+    _write_json(target / "extensions/state.json", {"extensions": {}})
+    assert paths.default_runtime_route()["status"] == "conflict"
+    (target / "extensions/state.json").unlink()
+    (target / "extensions").rmdir()
+    assert paths.default_runtime_route()["status"] == "legacy"
+
+    # A regular file or symlink named workbench/loochat is never ignored.
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    import shutil
+    shutil.rmtree(target / sibling_dir)
+    (target / sibling_dir).write_text("not a dir\n", encoding="utf-8")
+    assert paths.default_runtime_route()["status"] == "conflict"
+    (target / sibling_dir).unlink()
+    (target / sibling_dir).symlink_to(outside, target_is_directory=True)
+    assert paths.default_runtime_route()["status"] == "conflict"
+    (target / sibling_dir).unlink()
+
+    # Sibling directory exclusion applies only to DEFAULT_RUNTIME_ROOT, never legacy.
+    _write_json(target / "registry.global.json", {"goals": []})
+    legacy_only = tmp_path / "legacy-only-workbench"
+    (legacy_only / sibling_dir).mkdir(parents=True)
+    monkeypatch.setattr(paths, "LEGACY_RUNTIME_ROOT", legacy_only)
+    assert paths.default_runtime_route()["status"] == "conflict"
+
+
+def test_migration_target_exists_explains_non_core_entries_without_weakening_refusal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    source, target, _ = _fixture(tmp_path, projects=1)
+    monkeypatch.setattr(paths, "DEFAULT_RUNTIME_ROOT", target)
+    (target / "workbench" / "personal").mkdir(parents=True)
+    (target / "registry.global.json.lock").touch()
+    with pytest.raises(FileExistsError) as exc_info:
+        migrate_local_state(source_runtime_root=source, target_runtime_root=target)
+    message = str(exc_info.value)
+    assert "target runtime root already exists" in message
+    assert "only non-Core entries were found" in message
+    assert "workbench" in message and "registry.global.json.lock" in message
+
+    # Once real Core state is present, do not mislabel it as non-Core only.
+    _write_json(target / "extensions/state.json", {"extensions": {}})
+    with pytest.raises(FileExistsError) as real_conflict:
+        migrate_local_state(source_runtime_root=source, target_runtime_root=target)
+    assert "target runtime root already exists" in str(real_conflict.value)
+    assert "only non-Core entries were found" not in str(real_conflict.value)
+
+
+def test_migration_aggregates_all_missing_project_registries_with_retire_command(
+    tmp_path: Path,
+) -> None:
+    source, target, projects = _fixture(tmp_path, projects=2)
+    for project in projects:
+        (project / ".loopx" / "registry.json").unlink()
+    with pytest.raises(FileNotFoundError) as exc_info:
+        migrate_local_state(source_runtime_root=source, target_runtime_root=target)
+    message = str(exc_info.value)
+    assert "registered project registry is missing" in message
+    assert str(projects[0] / ".loopx" / "registry.json") in message
+    assert str(projects[1] / ".loopx" / "registry.json") in message
+    assert "goal-0" in message and "goal-1" in message
+    assert "loopx retire-global-goal --goal-id goal-0 --goal-id goal-1" in message
+
+
+def test_completed_migration_receipt_updates_next_action_and_still_rolls_back(
+    tmp_path: Path,
+) -> None:
+    source, target, _ = _fixture(tmp_path, projects=1)
+    preview = migrate_local_state(source_runtime_root=source, target_runtime_root=target)
+    assert "--execute" in preview["recommended_action"]
+    receipt = migrate_local_state(
+        source_runtime_root=source,
+        target_runtime_root=target,
+        expected_plan_id=preview["plan_id"],
+        execute=True,
+    )
+    assert receipt["status"] == "migrated"
+    assert "--execute" not in receipt["recommended_action"]
+    assert "loopx doctor" in receipt["recommended_action"]
+    receipt_path = Path(receipt["backup_dir"]) / RECEIPT_NAME
+    assert str(receipt_path) in receipt["recommended_action"]
+    rolled_back = rollback_local_state_migration(receipt_path, execute=True)
+    assert rolled_back["status"] == "rolled_back"
+    assert source.exists() and not target.exists()
