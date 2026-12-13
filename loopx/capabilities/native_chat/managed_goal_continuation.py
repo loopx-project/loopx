@@ -18,11 +18,12 @@ from ...control_plane.turn_driver.loop_controller import (
     resolve_validated_progress_continuation_step,
 )
 from ...control_plane.work_items.action_selection_contract import action_portfolio_requires_explicit_selection
+from ...control_plane.work_items.planning_inventory import actionable_advancement
 from .codex_context import cold_writer_busy
 from .managed_retry import (
     ADVANCEMENT_PROGRESS_STEP_PREFIX, Recover, automatic_advancement, choice_operation,
     completed_native_execution as _completed_native_execution,
-    held_choice_ids, recovery_probe, retained_choice_owner,
+    held_choice_ids, next_replan_attempt, recovery_probe, retained_choice_owner,
     retry_candidate, scheduled_followup,
 )
 from .steward_followup_reconcile import has_no_turn_delivery_effects, has_steward_delivery_output
@@ -432,10 +433,13 @@ def _is_runnable_advancement_row(
         isinstance(todo_id, str)
         and bool(todo_id)
         and todo_id not in excluded_ids
+        # Quota's unclaimed suggestions still need an explicit claim. A wake
+        # only narrows that set to the current agent's fully typed records.
+        and row.get("claimed_by") == agent
         and row.get("status") == "open"
         and row.get("task_class") == "advancement_task"
-        and row.get("claimed_by") == agent
         and row.get("resume_ready") is not False
+        and actionable_advancement(row, agent)
         and row.get("action_kind") != "generate_periodic_report"
         and not str(row.get("target_key") or "").startswith(("cadence_", FOLLOWUP_TARGET_PREFIX))
         and not _has_unsatisfied_dependency(row, todos_by_id)
@@ -600,31 +604,12 @@ def _pending_replan(
     service: ManagedSessionTurn, actor: dict[str, Any], guard: Mapping[str, Any], obligation: str,
 ) -> str | None:
     """No new identity on a poll. Each later wake needs a completed stop on this obligation."""
-    session = actor["session_id"]
-    base = "replan." + hashlib.sha256(obligation.encode()).hexdigest()[:40]
-    recover = recovery_probe(service, actor, obligation=obligation)
-    attempt = 0
-    while True:
-        operation = f"{base}.review.{attempt}" if attempt else base
-        prior = service.store.turn_for_client(session, "managed." + operation)
-        if prior is None:
-            return operation
-        retry, previous = retry_candidate(service.store, actor, operation, prior, recover)
-        if retry:
-            return retry
-        attempt += 1
-        completed = parse_timestamp(previous.get("completed_at"))
-        next_check = scheduled_followup(
-            actor, guard, previous, operation=operation, obligation=obligation, wait_count=attempt,
-        ).get("recheck_after_seconds")
-        if not completed or not next_check:
-            record_check(service.controller, session, "blocked", action=EffectiveAction.AUTONOMOUS_REPLAN_REQUIRED.value)
-            return None
-        due = int((completed.timestamp() + next_check) * 1000)
-        if due > time.time_ns() // 1_000_000:
-            record_check(service.controller, session, "scheduled", action=EffectiveAction.AUTONOMOUS_REPLAN_REQUIRED.value,
-                         next_eligible_at_ms=due)
-            return None
+    candidate, due = next_replan_attempt(service, actor, guard, obligation, now_ms=time.time_ns() // 1_000_000)
+    if candidate:
+        return candidate
+    record_check(service.controller, actor["session_id"], "scheduled" if due else "blocked",
+                 action=EffectiveAction.AUTONOMOUS_REPLAN_REQUIRED.value, next_eligible_at_ms=due)
+    return None
 
 
 def _next_advancement(
@@ -702,7 +687,11 @@ def _next_advancement(
                 recovered.add(tid)
         histories.setdefault(tid, []).append(result)
     for todo_id, executions in histories.items():
-        decision = decision_for(todo_id, f"managed-session.{candidate_operation}")
+        def recheck(tid: str = todo_id) -> Mapping[str, Any] | None:
+            return decision_for(tid, f"managed-session.{candidate_operation}")
+
+        # Manual progress in the gap needs positive current admission.
+        decision = recheck() if todo_id in recovered else None
         if todo_id in recovered and not decision:
             return None
         if resolve_validated_progress_continuation_step(
@@ -714,6 +703,7 @@ def _next_advancement(
             },
             max_turns=max_turns,
             quota_decision=decision,
+            decision_builder=None if todo_id in recovered else recheck,
             allow_host_execution_preparation=True,
         ) is None:
             # A retained wait is distinct from an empty queue. Only surface a

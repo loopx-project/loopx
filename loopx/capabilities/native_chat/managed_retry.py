@@ -9,7 +9,7 @@ from typing import Any
 
 from ...control_plane.runtime.time import parse_timestamp, timestamp_age_at_least
 from ...control_plane.turn_driver.loop_controller import (
-    DEFAULT_BOUNDED_PROGRESS_MAX_TURNS, retained_selection_ids, scheduled_turn_followup,
+    DEFAULT_BOUNDED_PROGRESS_MAX_TURNS, scheduled_turn_followups,
 )
 from ...control_plane.turn_driver.recovery import inspect_loopx_turn_journal
 from ...file_lock import LOCK_ACQUIRE_TIMEOUT_ERROR_CODE
@@ -202,9 +202,54 @@ def scheduled_followup(
     result = _owned_execution(actor, turn, operation, choices)
     if not result:
         return {}
-    return scheduled_turn_followup(
-        guard, result, actor=actor, obligation=obligation, wait_count=wait_count, exhausted=exhausted,
+    checks = scheduled_turn_followups(
+        guard, [(result, exhausted)], actor=actor, obligation=obligation, wait_count=wait_count,
     )
+    return checks[0] if checks else {}
+
+
+def next_replan_attempt(
+    service: Any, actor: dict[str, Any], guard: Mapping[str, Any], obligation: str, *, now_ms: int,
+) -> tuple[str | None, int | None]:
+    """Return an unused operation, a future deadline, or neither for a blocked chain."""
+    base = "replan." + hashlib.sha256(obligation.encode()).hexdigest()[:40]
+    recover = recovery_probe(service, actor, obligation=obligation)
+    attempt = 0
+    while True:
+        # Bound transport size independently of the number of prior waits.
+        waits: list[tuple[Mapping[str, Any], bool]] = []
+        ends: list[float] = []
+        candidate = None
+        for _ in range(16):
+            operation = f"{base}.review.{attempt}" if attempt else base
+            prior = service.store.turn_for_client(actor["session_id"], "managed." + operation)
+            if prior is None:
+                candidate = operation
+                break
+            candidate, previous = retry_candidate(service.store, actor, operation, prior, recover)
+            if candidate:
+                break
+            completed = parse_timestamp(previous.get("completed_at"))
+            execution = _owned_execution(actor, previous, operation, None)
+            if not completed or not execution:
+                return None, None
+            waits.append((execution, False))
+            ends.append(completed.timestamp())
+            attempt += 1
+        checks = scheduled_turn_followups(
+            guard, waits, actor=actor, obligation=obligation, wait_count=attempt - len(waits) + 1,
+        )
+        if len(checks) != len(waits):
+            return None, None
+        for end, check in zip(ends, checks, strict=True):
+            delay = check.get("recheck_after_seconds")
+            if not delay:
+                return None, None
+            due = int((end + delay) * 1000)
+            if due > now_ms:
+                return None, due
+        if candidate:
+            return candidate, None
 
 
 def choice_operation(revisions: Mapping[str, str]) -> str:
@@ -243,4 +288,7 @@ def held_choice_ids(
                 if execution.get("status") == "stopped" or exhausted:
                     stopped.append((execution, exhausted))
                 break
-    return retained_selection_ids(guard, stopped, actor=actor)
+    return {
+        item["exclude_todo_id"] for item in scheduled_turn_followups(guard, stopped, actor=actor)
+        if "exclude_todo_id" in item
+    }

@@ -6,7 +6,7 @@ settlement effect is executed by this boundary.
 """
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
 from ..effect_program import SettlementIdentity
@@ -223,28 +223,19 @@ def _scheduled_execution(execution: Mapping[str, Any]) -> dict[str, Any]:
     return facts
 
 
-def retained_selection_ids(
-    decision: Mapping[str, Any], executions: Sequence[tuple[Mapping[str, Any], bool]], *, actor: Mapping[str, Any],
-) -> set[str]:
+def scheduled_turn_followups(
+    decision: Mapping[str, Any], executions: Sequence[tuple[Mapping[str, Any], bool]], *,
+    actor: Mapping[str, Any], obligation: str | None = None, wait_count: int = 0,
+) -> list[dict[str, Any]]:
+    """Submit adjacent receipt facts once per current Quota snapshot, preserving order."""
     if not executions:
-        return set()
+        return []
     result = _controller_result(
-        "scheduled_followup", decision=decision,
-        selections=[{"execution": _scheduled_execution(run), "exhausted": limit} for run, limit in executions],
+        "scheduled_followup", decision=decision, obligation=obligation, wait_count=wait_count,
         actor={key: actor.get(key) for key in ("goal_id", "agent_id")},
+        checks=[{"execution": _scheduled_execution(run), "exhausted": limit} for run, limit in executions],
     )
-    return set(result.get("exclude_todo_ids", ()))
-
-
-def scheduled_turn_followup(
-    decision: Mapping[str, Any], execution: Mapping[str, Any], *, actor: Mapping[str, Any],
-    obligation: str | None, wait_count: int, exhausted: bool,
-) -> dict[str, Any]:
-    return _controller_result(
-        "scheduled_followup", decision=decision, execution=_scheduled_execution(execution), obligation=obligation,
-        actor={key: actor.get(key) for key in ("goal_id", "agent_id")},
-        wait_count=wait_count, exhausted=exhausted,
-    )
+    return result.get("followups", [])
 
 
 def decide_loop_disposition(
@@ -273,6 +264,7 @@ def resolve_validated_progress_continuation_step(
     lineage: Mapping[str, str],
     max_turns: int = DEFAULT_BOUNDED_PROGRESS_MAX_TURNS,
     quota_decision: Mapping[str, Any] | None = None,
+    decision_builder: Callable[[], Mapping[str, Any] | None] | None = None,
     allow_host_execution_preparation: bool = False,
 ) -> int | None:
     """Resolve the next bounded validated_progress step via the canonical TS controller.
@@ -281,7 +273,7 @@ def resolve_validated_progress_continuation_step(
     (TypeScript ``qualifyExecution``), bounded by ``BoundedTurnBudget``, and—when a full
     ``quota_decision`` is supplied—checked via ``decide_loop_disposition``. Fails closed
     (``None``) on any unqualified receipt, non-progress result, lineage mismatch, or
-    exhausted budget.
+    exhausted budget. A lazy decision builder runs only after the chain qualifies.
     """
     if not prior_executions or type(max_turns) is not int or max_turns <= 0:
         return None
@@ -330,6 +322,12 @@ def resolve_validated_progress_continuation_step(
         )
         if budget.remaining <= 0:
             return None
+        # A wait, invalid receipt, exhausted budget or other lineage can never
+        # continue. Only remaining work needs a fresh, bound Quota read.
+        if decision_builder is not None:
+            if quota_decision is not None:
+                raise ValueError("supply one Quota decision source")
+            quota_decision = decision_builder()
         if (
             latest_receipt is not None
             and latest_receipt.result_kind is LoopXTurnResultKind.REPLAN_REQUIRED

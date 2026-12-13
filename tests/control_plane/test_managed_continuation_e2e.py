@@ -248,18 +248,23 @@ def test_real_idle_advance_chains_validated_progress_across_file_and_sqlite(
             result = pending["response"]["native_loopx"]
             assert result["receipt"]["lineage"]["todo_id"] == ids["todo_ids"][2 - remaining]
             assert result["result_kind"] == "wait" and result["quota_slot_spend_count"] == 0
-        # Losing the last single candidate changes the set hash. It cannot
-        # manufacture a fourth start from two unchanged stopped revisions.
+        # The poll still reads the fresh lane, but a stopped receipt cannot
+        # benefit from another full, per-candidate Quota decision.
+        from unittest.mock import patch
+        from loopx.capabilities.native_chat import managed_goal_continuation as continuation
+
         controller._steward_monitor_next_check.clear()
-        assert not pump_managed_session_monitors(controller)
+        with patch.object(continuation, "_bound_continuation_decision",
+                          wraps=continuation._bound_continuation_decision) as bound:
+            assert not pump_managed_session_monitors(controller)
+            bound.assert_not_called()
         assert [scope for _, scope in dispatches] == ["readOnly", "workspaceWrite"] * 2 + ["workspaceWrite"]
-        from loopx.capabilities.native_chat.managed_goal_continuation import check_continuation
         from loopx.capabilities.native_chat.managed_retry import held_choice_ids
         from loopx.capabilities.native_chat.steward_managed_mode import ManagedSessionTurn
 
         source = first["loopx_request"]
         row = controller.store.load_session(sid)
-        actor, guard = check_continuation(ManagedSessionTurn(controller), source["actor"], (), session=row)
+        actor, guard = continuation.check_continuation(ManagedSessionTurn(controller), source["actor"], (), session=row)
         revisions = dict(source["advancement_choices"])
         assert held_choice_ids(controller.store, row, actor, guard, revisions) == set(choices)
         revisions[choices[0]] = "advancement." + "f" * 40

@@ -93,7 +93,12 @@ def test_idle_employee_skips_blocked_or_dependent_fallback_todos(monkeypatch):
     service = Mock()
     service.controller.registry_path = None
     service.store.load_session.return_value = {"continue_goal": True, "continuation_reply_route": None}
-    monkeypatch.setattr(continuation, "native_agent_todos", lambda *_: [primary, summary_blocked, dep_blocked])
+    # Summary lanes are bounded. These two rows are visible only in the full source.
+    awaiting = {**primary, "todo_id": "fourth", "resume_when": "todo_done:first"}
+    restricted = {**primary, "todo_id": "fifth", "goal_acceptance_guard": {"allowed": False}}
+    monkeypatch.setattr(continuation, "native_agent_todos", lambda *_: [
+        primary, summary_blocked, dep_blocked, awaiting, restricted,
+    ])
     recorded = {"managed." + advancement_turn_id(primary)}
     service.store.turn_for_client.side_effect = lambda sid, key: {} if key in recorded else None
 
@@ -1431,7 +1436,7 @@ def test_advance_idle_session_passes_cleared_reply_routes_to_bound_continuation_
     monkeypatch.setattr(
         mod,
         "resolve_validated_progress_continuation_step",
-        lambda **kwargs: 1 if (kwargs.get("quota_decision") or {}).get("effective_action") == "normal_run" else None,
+        lambda **kwargs: 1 if kwargs["decision_builder"]()["effective_action"] == "normal_run" else None,
     )
 
     accepted = mod.advance_idle_session(_Service(), actor)

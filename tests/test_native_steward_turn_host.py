@@ -691,8 +691,26 @@ def test_managed_replan_rechecks_the_same_obligation_after_a_quiet_wait(steward,
     assert second["receipt"]["lineage"] == receipt["receipt"]["lineage"]
     assert second["receipt"]["turn_key"] != receipt["receipt"]["turn_key"]
     assert not second["effects"]["quota_spent"] and not second["effects"]["state_written"]
-    assert continuation.advance_idle_session(service, actor) is None
-    assert continuation.continuation_status(runtime, store.load_session(sid))["next_eligible_at_ms"] >= end_ms + 120_000
+    from unittest.mock import patch
+    from loopx.control_plane.turn_driver import loop_controller
+
+    # Both waits must be qualified against the same current Quota snapshot.
+    with patch.object(loop_controller, "_controller_result", wraps=loop_controller._controller_result) as calls:
+        assert continuation.advance_idle_session(service, actor) is None
+        assert sum(c.args[0] == "scheduled_followup" for c in calls.call_args_list) == 1
+    status = continuation.continuation_status(runtime, store.load_session(sid))
+    assert status["next_eligible_at_ms"] >= end_ms + 120_000
+    now_ms = status["next_eligible_at_ms"] + 1
+    assert continuation._pending_replan(service, actor, guard, obligation) == operation + ".review.2"
+
+    # A valid last wait cannot erase an earlier conflicting effect.
+    changed = {**receipt, "effects": {**receipt["effects"], "state_written": True}}
+    broken = {**done, "response": {"native_loopx": changed}}
+    reader = store.turn_for_client
+    monkeypatch.setattr(store, "turn_for_client",
+                        lambda session, client: broken if client == pending["client_turn_id"] else reader(session, client))
+    assert continuation._pending_replan(service, actor, guard, obligation) is None
+    assert continuation.continuation_status(runtime, store.load_session(sid))["state"] == "blocked"
 
 
 def linked_goal_registry(source_controller, tmp_path):
