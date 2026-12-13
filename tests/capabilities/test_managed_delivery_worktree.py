@@ -143,6 +143,7 @@ def test_preparation_rechecks_in_own_checkout_and_resumes_original_host(steward,
     assert not current.get("continue_goal") and current.get("active_turn_id") is None
     assert "managed_worktree" not in store.public_session(current)
     assert "managed_worktree_registration" not in store.public_session(current)
+    assert "managed_worktree_source" not in store.public_session(current)
     with pytest.raises(ValueError, match="worktree"):
         observed_worktree(store, {**current, "managed_worktree_registration": None})
     assert str(checkout) not in json.dumps(result) and before == capture.read_bytes()
@@ -288,7 +289,9 @@ def test_wait_receipt_is_distinct_from_an_empty_queue_and_never_requests_replay(
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 def test_enrolled_checkout_can_be_recreated_only_when_absent(steward, tmp_path, monkeypatch, provider):
-    from loopx.capabilities.native_chat.managed_worktree import restore_missing_worktree
+    from loopx.capabilities.native_chat.managed_worktree import (
+        _legacy_branch_matches, admit_idle_request, restore_missing_worktree,
+    )
     from loopx.capabilities.native_chat.steward_monitor_pump import pump_managed_session_monitors
 
     service, row, agent, _, original, capture = _peer_checkout(steward, tmp_path, monkeypatch, provider)
@@ -310,6 +313,22 @@ def test_enrolled_checkout_can_be_recreated_only_when_absent(steward, tmp_path, 
     assert not checkout.exists()
     store.update_session(sid, continue_goal=True)
     enrolled = store.load_session(sid)
+    with pytest.raises(ValueError):
+        admit_idle_request(service, sid, "peer")
+    assert not checkout.exists() and store.load_session(sid) == enrolled
+
+    # Old Sessions have neither a source digest nor permission to infer one
+    # from a name alone. Earlier use and a dated default-ref observation must agree.
+    request = service._request(sid, agent, "preview")
+    ref = "refs/heads/" + branch
+    with monkeypatch.context() as patch:
+        previous = {"origin": "native_loopx", "loopx_execution": True, "status": "completed",
+                    "loopx_request": request, "created_at": "2000-01-01T00:00:00Z"}
+        patch.setattr(store, "previous_reply_turn", lambda _: previous)
+        assert not _legacy_branch_matches(service, request, repo, ref, head)
+        previous["created_at"] = "2100-01-01T00:00:00Z"
+        assert _legacy_branch_matches(service, request, repo, ref, head)
+        assert not _legacy_branch_matches(service, request, repo, ref, "0" * 40)
 
     # Restore as part of the production tick. Keep model scheduling under its usual owner.
     monkeypatch.setattr(continuation, "advance_idle_session", lambda *_: None)
@@ -334,6 +353,14 @@ def test_enrolled_checkout_can_be_recreated_only_when_absent(steward, tmp_path, 
     local = git(checkout, "rev-parse", "HEAD")
     git(repo, "worktree", "remove", str(checkout))
     with pytest.raises(ValueError, match="branch"):
+        restore_missing_worktree(service, current)
+    assert not checkout.exists() and git(repo, "rev-parse", branch) == local
+    # Even one reflog entry at an already merged commit can be a different branch.
+    git(repo, "branch", "-m", branch, "saved-local-work")
+    git(repo, "update-ref", "refs/remotes/origin/main", local)
+    git(repo, "branch", branch, local)
+    assert git(repo, "reflog", "show", "-2", "--format=%H", branch) == local
+    with pytest.raises(ValueError, match="original source"):
         restore_missing_worktree(service, current)
     assert not checkout.exists() and git(repo, "rev-parse", branch) == local
     assert store.load_session(sid) == current
