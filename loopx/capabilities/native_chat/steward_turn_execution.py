@@ -4,6 +4,7 @@ from __future__ import annotations
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext
 import json
+from pathlib import Path
 from typing import Protocol, cast
 
 from ...control_plane.goals.first_party_host_admission import FirstPartyHostRuntimeRejected
@@ -606,6 +607,20 @@ def execute_steward_turn(
             deliver_model_input=deliver_model_input,
             remote_only_sandbox=remote_only_ma,
         )
+        if managed_native and isinstance(adapter, CodexAppServerAdapter) and not adapter.uses_oar_backend:
+            from .managed_inbox_read import managed_inbox_read
+
+            try:
+                prompt += managed_inbox_read(actor=actor, authority=authority, registry_path=registry_path,
+                                             runtime_root=runtime_root, workspace=Path(str(admitted["workspace_path"])))
+            except (OSError, RuntimeError, ValueError):
+                # A read may already have recorded delivery. Don't retry an uncertain receipt.
+                note = "The required Inbox read is incomplete. Check the original receipts before retrying this Turn."
+                stopped = as_dict(build_result(native_request, {
+                    "result_kind": "wait", "classification": "manager_context_unreadable", "next_action": note,
+                }))
+                stop_answers[(stopped["turn_key"], "wait")] = (note, False)
+                return stopped
         if observation_only:
             prompt += ("\nInspect available task evidence in this read-only turn. Return result_kind=wait "
                        "with your concrete observations in summary and the actionable next step in next_action. "
