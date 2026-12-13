@@ -65,11 +65,9 @@ def selection_prefix_has_pointers(content: str, required: set[str]) -> bool:
     return False
 
 
-def native_opening_prefix_threshold(plan: dict[str, Any] | None, output_bytes: int) -> int | None:
-    """Use the prefix table only for a complete, unsplit initial selection."""
-    if not plan or plan.get("initial") is not True or plan.get("linked_opening_detail"):
-        return None
-    return output_bytes
+def native_opening_prefix_threshold(plan: dict[str, Any] | None, output_bytes: int | None) -> int | None:
+    """Budget the pinned selection independently of the action or a possible split."""
+    return output_bytes if plan and plan.get("initial") is True else None
 
 
 def prefix_selection_document(rows: list[dict[str, Any]]) -> dict[str, Any]:
