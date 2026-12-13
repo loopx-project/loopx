@@ -267,7 +267,7 @@ test('directReader renders 3 primary single-row tabs + More popover, allows regi
     });
     const nav = () => renderer!.root.findByProps({ className: 'managed-goal-sections' });
     assert.equal(nav().props['aria-label'], t('loopx.tabs'));
-    const primaryTabs = ['overview', 'tasks', 'files'].map((id) =>
+    const primaryTabs = ['overview', 'acceptance', 'tasks'].map((id) =>
       renderer!.root.findByProps({ 'data-testid': `managed-goal-tab-${id}` }),
     );
     assert.equal(primaryTabs[0]!.props['aria-current'], 'page');
@@ -279,7 +279,8 @@ test('directReader renders 3 primary single-row tabs + More popover, allows regi
     const menuItems = renderer!.root.findAllByProps({ role: 'menuitemradio' }).map(btn => btn.findByType('span').children.join(''));
     assert.ok(menuItems.includes(t('loopx.controller.profile.title')));
     assert.ok(menuItems.includes(t('loopx.tabGovernance')));
-    assert.ok(menuItems.includes(t('loopx.accept.title')));
+    assert.ok(menuItems.includes(t('loopx.tabFiles')));
+    assert.ok(!menuItems.includes(t('loopx.accept.title')));
     assert.ok(menuItems.includes(t('loopx.original.title')), 'active Goal allows adding a member without a session');
 
     // Selecting Governance closes the menu and displays active section label on the More trigger.
@@ -533,10 +534,11 @@ test('directReader preserves selected employee, session, and unsent draft across
     });
     assert.equal(textarea().props.value, 'Draft kept across Files tab');
 
-    // Switch to Files (primary tab) and back to External runs via More popover within the same Goal.
-    const filesTab = renderer!.root.findByProps({ 'data-testid': 'managed-goal-tab-files' });
+    // Files and External runs share More without unmounting the active session.
+    await act(async () => { renderer!.root.findByProps({ 'data-testid': 'managed-goal-more' }).props.onClick(); });
+    const filesTab = renderer!.root.findByProps({ 'data-testid': 'managed-goal-more-files' });
     await act(async () => { filesTab.props.onClick(); await tick(); });
-    assert.equal(filesTab.props['aria-current'], 'page');
+    assert.equal(renderer!.root.findByProps({ className: 'managed-goal-more-label' }).children.join(''), t('loopx.tabFiles'));
     assert.equal(renderer!.root.findAllByProps({ hidden: true }).length, 1);
 
     await act(async () => { renderer!.root.findByProps({ 'data-testid': 'managed-goal-more' }).props.onClick(); });
@@ -780,8 +782,9 @@ test('directReader syncs URL hash via onSectionChange on auto-focus and tab swit
     assert.equal(sessionListReads, readsAfterAutoFocus, 'syncing section prop must not re-trigger directory probe');
 
     // Switching to Files syncs hash to /files without re-probing /api/chat/sessions.
+    await act(async () => { renderer!.root.findByProps({ 'data-testid': 'managed-goal-more' }).props.onClick(); });
     await act(async () => {
-      renderer!.root.findByProps({ 'data-testid': 'managed-goal-tab-files' }).props.onClick();
+      renderer!.root.findByProps({ 'data-testid': 'managed-goal-more-files' }).props.onClick();
       await tick();
     });
     assert.deepEqual(emitted, ['conversations', 'files']);
@@ -878,8 +881,9 @@ test('directReader syncs URL hash via onSectionChange on auto-focus and tab swit
       renderer = create(renderRace());
       await tick();
     });
+    await act(async () => { renderer!.root.findByProps({ 'data-testid': 'managed-goal-more' }).props.onClick(); });
     await act(async () => {
-      renderer!.root.findByProps({ 'data-testid': 'managed-goal-tab-files' }).props.onClick();
+      renderer!.root.findByProps({ 'data-testid': 'managed-goal-more-files' }).props.onClick();
       await tick();
     });
     await act(async () => {
@@ -889,7 +893,7 @@ test('directReader syncs URL hash via onSectionChange on auto-focus and tab swit
       await tick();
     });
     assert.deepEqual(raceEmitted, ['files']);
-    assert.equal(renderer!.root.findByProps({ 'data-testid': 'managed-goal-tab-files' }).props['aria-current'], 'page');
+    assert.equal(renderer!.root.findByProps({ className: 'managed-goal-more-label' }).children.join(''), t('loopx.tabFiles'));
   } finally {
     globalThis.fetch = saved;
     await act(async () => renderer?.unmount());

@@ -39,6 +39,7 @@ test('marking a team member done shows the completion badge in the sidebar', asy
   try {
     const page = await context.newPage();
     await openUi(page, daemon);
+    await page.getByTestId('sidebar-seg-chat').click();
     const group = page.locator('.sidebar .team-group', { has: page.getByText(title, { exact: true }) });
     await group.waitFor();
     const toggle = group.locator('.handover-toggle');
@@ -65,6 +66,7 @@ for (const phone of [false, true]) for (const colorScheme of ['light', 'dark']) 
       const root = await post('/api/threads', { agent: 'pi', cwd: daemon.workdir, title });
       await openUi(page, daemon);
       if (phone) await page.locator('.menu-btn').click();
+      await page.getByTestId('sidebar-seg-chat').click();
       await page.locator('.thread-row', { hasText: title }).click();
       // Desktop can enable collaboration first; choosing a collaborator also starts it on phones.
       if (!phone) {
@@ -267,7 +269,7 @@ for (const phone of [false, true]) for (const colorScheme of ['light', 'dark']) 
       await toMember;
       await panel.locator('.row.user .bubble', { hasText: '把结论压到三条' }).waitFor();
       // Running, more is queued behind the turn, with stop where the lead's box has it.
-      await page.waitForFunction(() => document.querySelector('.agent-panel textarea')?.getAttribute('placeholder')?.includes('这一轮结束后'));
+      await panel.getByPlaceholder(/^追加一条/).waitFor();
       await direct.fill('再补一条风险');
       await panel.getByRole('button', { name: /^排队发送|^发送/ }).click();
       await panel.locator('.queue-item', { hasText: '再补一条风险' }).waitFor();
@@ -303,7 +305,7 @@ for (const phone of [false, true]) for (const colorScheme of ['light', 'dark']) 
       await panel.getByRole('button', { name: '关闭智能体面板' }).click();
       await page.getByLabel('这个对话的更多操作').click();
       await page.getByRole('menuitem', { name: '接力继续', exact: true }).click();
-      const handoff = page.locator('.fork-subchat-dialog');
+      const handoff = page.locator('.handoff-composer');
       await handoff.waitFor();
       const handoffRequest = page.waitForRequest(req => req.url().endsWith(`/threads/${root.id}/fork`) && req.method() === 'POST');
       await handoff.getByRole('button', { name: '接力继续', exact: true }).click();

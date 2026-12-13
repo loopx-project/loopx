@@ -13,6 +13,7 @@ import { StewardLedgerService, stewardServer } from '../src/steward-ledger.js';
 import { createHttpServer, listenPrivate } from '../src/http.js';
 import { PiRpcAdapter } from '../src/adapters/pi.js';
 import {
+  StewardSupervisionService,
   classifyTurnError,
   closeoutWaitsOnNobody,
   computeTransientRetryDelayMs,
@@ -139,7 +140,6 @@ async function createSupervisionHarness(opts: {
   startTimer?: boolean;
   autoReviewOnIdle?: boolean;
   noProgressThreshold?: number;
-  periodicSummaryIntervalMs?: number;
   independentReviewer?: ConstructorParameters<typeof StewardLedgerService>[0]['supervision'] extends infer S
     ? S extends { independentReviewer?: infer R }
       ? R
@@ -161,7 +161,6 @@ async function createSupervisionHarness(opts: {
     startTimer: opts.startTimer ?? false,
     autoReviewOnIdle: opts.autoReviewOnIdle ?? true,
     noProgressThreshold: opts.noProgressThreshold ?? 5,
-    ...(opts.periodicSummaryIntervalMs !== undefined ? { periodicSummaryIntervalMs: opts.periodicSummaryIntervalMs } : {}),
     now: () => clockMs,
     ...(opts.independentReviewer ? { independentReviewer: opts.independentReviewer } : {}),
   };
@@ -426,6 +425,39 @@ test('no_progress alerts use plain language and clear on same-turn progress or s
   }
 });
 
+test('revoking an older task preserves the next authorized retry on a reused thread', async () => {
+  const h = await createSupervisionHarness({ autoReviewOnIdle: false });
+  try {
+    const { dispatch, supervision } = h.ledger;
+    const first = (await dispatch.taskPlan({
+      tasks: [{ title: 'First', objective: 'check the first draft', cwd: h.workdir, readonly: true }],
+    })).tasks[0]!;
+    await waitFor(() => dispatch.getTask(first.id)?.status === 'idle');
+    supervision.grantTaskSupervision(first.id);
+
+    h.adapter.enqueue(async () => { throw new Error('HTTP 429 Too Many Requests'); });
+    const { task: second } = await dispatch.sessionHandoff({
+      mode: 'continue', targetKind: 'workbench_thread', targetId: first.threadId!, message: 'check the revision',
+    });
+    assert.notEqual(second.id, first.id);
+    assert.equal(second.threadId, first.threadId);
+    await waitFor(() => dispatch.getTask(second.id)?.status === 'failed');
+    supervision.grantTaskSupervision(second.id);
+    assert.equal((await supervision.tick(h.now())).retriesScheduled, 1);
+    const scheduled = supervision.status().scheduledRetries;
+    assert.equal(scheduled.length, 1);
+
+    supervision.revokeTaskSupervision(first.id);
+    assert.ok(supervision.getTaskGrant(first.id)?.revokedAt);
+    assert.equal(supervision.getTaskGrant(second.id)?.revokedAt, null);
+    assert.deepEqual(supervision.status().scheduledRetries, scheduled);
+    h.advanceMs(61_000);
+    assert.equal((await supervision.tick(h.now())).retriesTriggered, 1);
+    await waitFor(() => dispatch.getTask(second.id)?.status === 'idle');
+    assert.equal(h.store.listTurns(first.threadId!).length, 3);
+  } finally { await h.cleanup(); }
+});
+
 test('30s rule-first tick: 429 exponential auto-retry applies only to Steward tasks, leaves ordinary chats untouched, and fails fast on permanent errors', async () => {
   const h = await createSupervisionHarness({ autoReviewOnIdle: false });
   try {
@@ -635,9 +667,10 @@ test('independent reviewer bounds auto-rework to <=2 rounds, escalates on 3rd fa
     const threadId = plan.tasks[0]!.threadId!;
     h.ledger.supervision.grantTaskSupervision(taskId);
 
-    // Verify first worker prompt includes structured closeout contract and NEVER touches repo AGENTS.md/CLAUDE.md.
+    // A normal dispatch asks for evidence without injecting a management template.
     await waitFor(() => h.adapter.prompts.length >= 1);
-    assert.equal(h.adapter.prompts[0]!.includes('<closeout status='), true);
+    assert.doesNotMatch(h.adapter.prompts[0]!, /<closeout|AGENTS\.md/);
+    assert.match(h.adapter.prompts[0]!, /report verifiable evidence/);
     assert.equal(existsSync(join(h.workdir, 'AGENTS.md')), false);
     assert.equal(existsSync(join(h.workdir, 'CLAUDE.md')), false);
 
@@ -897,17 +930,17 @@ test('configured independent reviewer can accept verified deliverables and write
   }
 });
 
-test('supervision admission: default on (unconfigured), explicit global off, constructor disabled, revoked/ungranted task, and enabled+granted task via HTTP tick', async () => {
+test('supervision admission: default off (unconfigured), explicit global off, constructor disabled, revoked/ungranted task, and enabled+granted task via HTTP tick', async () => {
   // 1. Unconfigured default (matches production index.ts assembly: supervision.enabled omitted):
-  //    MUST read back enabled=true by default, still block ungranted standalone tasks,
+  //    MUST read back enabled=false by default, still block ungranted standalone tasks,
   //    and immediately stop when explicitly turned OFF via GeneralSettings.
   const hDefault = await createSupervisionHarness({ omitEnabledOption: true, autoReviewOnIdle: false });
   try {
     const base = `http://127.0.0.1:${hDefault.port}`;
     const gs = await fetch(`${base}/api/general-settings`).then((r) => r.json() as Promise<Record<string, any>>);
-    assert.equal(gs.supervisionEnabled, true);
+    assert.equal(gs.supervisionEnabled, false);
     const st = await fetch(`${base}/api/steward/supervision`).then((r) => r.json() as Promise<Record<string, any>>);
-    assert.equal(st.enabled, true);
+    assert.equal(st.enabled, false);
 
     hDefault.adapter.enqueue(async () => {
       throw new Error('HTTP 429 Too Many Requests: rate_limit_exceeded');
@@ -1062,6 +1095,7 @@ test('supervision admission: default on (unconfigured), explicit global off, con
       body: JSON.stringify({ reason: 'owner_cancelled_supervision' }),
     });
     assert.equal(revokeRes.status, 200);
+    assert.equal(hLive.ledger.supervision.status().scheduledRetries.length, 0);
     hLive.advanceMs(120_000);
     const tickAfterRevoke = await fetch(`${base}/api/steward/supervision/tick`, { method: 'POST' }).then(
       (r) => r.json() as Promise<Record<string, any>>,
@@ -1293,10 +1327,9 @@ test('in-flight automatic review re-verifies grant, global switch, turn, and exp
   await runScenario('none');
 });
 
-test('periodic patrol summary reports settled/blocked loop tasks once in Chinese when main thread is idle, deduplicates, and stays silent when nothing needs attention', async () => {
+test('settled tasks remain visible without posting patrol digests', async () => {
   const h = await createSupervisionHarness({
     autoReviewOnIdle: false,
-    periodicSummaryIntervalMs: 60_000,
   });
   try {
     const mainThread = await h.manager.createThread({
@@ -1307,8 +1340,7 @@ test('periodic patrol summary reports settled/blocked loop tasks once in Chinese
     });
 
     // 1. No child tasks yet -> completely silent.
-    const emptyTick = await h.ledger.supervision.tick();
-    assert.equal(emptyTick.patrolSummariesSent, 0);
+    await h.ledger.supervision.tick();
 
     // 2. Dispatch a child task bound to this main conversation and let it finish into idle (unaccepted).
     h.adapter.enqueue(async (_input, hooks) => {
@@ -1334,37 +1366,20 @@ test('periodic patrol summary reports settled/blocked loop tasks once in Chinese
     const childTask = plan.tasks[0]!;
     await waitFor(() => h.ledger.dispatch.getTask(childTask.id)?.status === 'idle');
 
-    // First tick emits one concise Chinese periodic summary into the idle main thread.
-    h.adapter.enqueue(async (_input, hooks) => {
-      hooks.emit({ type: 'message.delta', data: { text: '已收到巡检汇报。' } });
-      return { stopReason: 'end_turn' };
-    });
-    const firstTick = await h.ledger.supervision.tick();
-    assert.equal(firstTick.patrolSummariesSent, 1);
-
-    await waitFor(() => h.store.getThread(mainThread.id)?.status === 'idle');
-    const summaryEvent = h.store.db
-      .prepare(`SELECT kind, detail FROM steward_supervision_events WHERE thread_id = ? AND kind = 'periodic_patrol_summary' ORDER BY id DESC LIMIT 1`)
-      .get(mainThread.id) as { kind: string; detail: string } | undefined;
-    assert.ok(summaryEvent, 'expected periodic_patrol_summary event on main thread');
-    assert.match(summaryEvent.detail, /巡检汇总/);
-    assert.match(summaryEvent.detail, /Build image gallery lightbox/);
-
-    // Second tick with identical state does NOT duplicate even after interval advances.
-    h.advanceMs(120_000);
-    const dupTick = await h.ledger.supervision.tick();
-    assert.equal(dupTick.patrolSummariesSent, 0);
-
-    // Pause loop supervision -> silent even if another task settles.
     h.ledger.supervision.setLoopAutoSupervision({
-      goalId: 'goal-patrol-summary',
-      parentThreadId: mainThread.id,
-      enabled: false,
-      reason: 'test_pause',
+      goalId: 'goal-patrol-summary', parentThreadId: mainThread.id, enabled: true,
     });
+    await h.ledger.supervision.tick();
     h.advanceMs(120_000);
-    const pausedTick = await h.ledger.supervision.tick();
-    assert.equal(pausedTick.patrolSummariesSent, 0);
+    await h.ledger.supervision.tick();
+    assert.equal(h.ledger.dispatch.getTask(childTask.id)?.status, 'idle');
+    assert.equal(h.store.listTurns(mainThread.id).length, 0);
+    assert.equal(h.store.db.prepare(
+      "SELECT 1 FROM steward_supervision_events WHERE kind='periodic_patrol_summary'",
+    ).get(), undefined);
+    assert.equal(h.store.db.prepare(
+      "SELECT 1 FROM sqlite_master WHERE name='steward_loop_patrol_digest'",
+    ).get(), undefined);
   } finally {
     await h.cleanup();
   }
@@ -1450,7 +1465,8 @@ test('7-day OAuth expiry and usage_limit fence retries, pause loop auto-supervis
     assert.equal(surface.loopSupervisionPaused, true);
     assert.equal(surface.loopSupervisionPausedReason, 'auth_expired');
     assert.equal(surface.loopStandingSupervision?.source, 'chat_input');
-    const alertCard = surface.inlineCards.find(
+    assert.equal(surface.inlineCards.some(c => c.kind === 'supervision_alert'), false);
+    const alertCard = (await h.ledger.inbox.surface(h.now())).inlineCards.find(
       (c) => c.kind === 'supervision_alert' && c.threadId === authThreadId,
     );
     assert.ok(alertCard && alertCard.kind === 'supervision_alert');
@@ -1458,23 +1474,10 @@ test('7-day OAuth expiry and usage_limit fence retries, pause loop auto-supervis
     assert.equal(alertCard.agentId, 'codex');
     assert.equal(alertCard.reloginMode, 'terminal');
 
-    // Plain dismiss without resumeAuthFence must NOT lift the auth_expired loop pause fence.
-    h.ledger.supervision.dismissAlert(authThreadId);
-    assert.equal(
-      h.ledger.supervision.isLoopAutoSupervisionPaused({ goalId: 'goal-oauth-fence', parentThreadId: mainThread.id }),
-      true,
-    );
-
-    // Trigger another auth_expired alert on a fresh turn, then complete relogin with resumeAuthFence=true -> fence lifts!
-    h.adapter.enqueue(async () => {
-      throw new Error('invalid_grant: OAuth refresh token expired');
-    });
-    await h.ledger.dispatch.agentSend({ threadId: authThreadId, message: 'retry' });
-    await waitFor(() => h.store.getThread(authThreadId)?.status === 'error');
-    await h.ledger.supervision.tick(h.now());
+    // An explicit relogin may resume the matching automatic pause.
     const resumed = h.ledger.supervision.dismissAlert(authThreadId, { resumeAuthFence: true });
     assert.equal(resumed.dismissed, true);
-    assert.equal(resumed.resumedLoopScopeKey, 'goal:goal-oauth-fence');
+    assert.equal(resumed.resumedLoopScopeKey, armed.scopeKey);
     const policyResumed = h.ledger.supervision.getLoopSupervisionPolicy({
       goalId: 'goal-oauth-fence',
       parentThreadId: mainThread.id,
@@ -1483,6 +1486,13 @@ test('7-day OAuth expiry and usage_limit fence retries, pause loop auto-supervis
     assert.equal(policyResumed?.pausedReason, null);
     assert.equal(policyResumed?.standingIntent?.source, 'chat_input');
 
+    // A new failure creates an alert while authorized. A later owner revoke takes priority.
+    h.adapter.enqueue(async () => {
+      throw new Error('OAuth token expired; please run /login');
+    });
+    await h.ledger.dispatch.agentSend({ threadId: authThreadId, message: 'retry2' });
+    await waitFor(() => h.store.getThread(authThreadId)?.status === 'error');
+    await h.ledger.supervision.tick(h.now());
     // Negative boundary: resumeAuthFence=true must NEVER override an explicit owner revoke.
     h.ledger.supervision.setLoopAutoSupervision({
       goalId: 'goal-oauth-fence',
@@ -1490,14 +1500,6 @@ test('7-day OAuth expiry and usage_limit fence retries, pause loop auto-supervis
       enabled: false,
       reason: 'owner_revoked_in_loop',
     });
-    // Manually grant the single thread to reproduce a direct auth failure while loop is owner-revoked.
-    h.ledger.supervision.grantTaskSupervision(authPlan.tasks[0]!.id, { actions: ['retry', 'continue'], scopeCwd: h.workdir });
-    h.adapter.enqueue(async () => {
-      throw new Error('OAuth token expired; please run /login');
-    });
-    await h.ledger.dispatch.agentSend({ threadId: authThreadId, message: 'retry2' });
-    await waitFor(() => h.store.getThread(authThreadId)?.status === 'error');
-    await h.ledger.supervision.tick(h.now());
     const notResumed = h.ledger.supervision.dismissAlert(authThreadId, { resumeAuthFence: true });
     assert.equal(notResumed.resumedLoopScopeKey, undefined);
     const stillOwnerPaused = h.ledger.supervision.getLoopSupervisionPolicy({
@@ -1582,8 +1584,7 @@ test('server-side standing supervision persists across 0-subtask window, HTTP re
     assert.equal(surfaceBefore.loopStandingSupervision?.armedAt, armedAt);
     assert.equal(surfaceBefore.loopStandingSupervision?.source, 'chat_input');
 
-    // 3. Even if a task had an older revoked grant from before armedAt (or was dispatched without an open browser),
-    // daemon tick() reconciles standing supervision automatically while respecting post-arm revocations.
+    // 3. Dispatch with no browser, then simulate interruption before the grant.
     h.adapter.enqueue(async () => ({ stopReason: 'end_turn' }));
     const plan = await h.ledger.dispatch.taskPlan({
       returnRoute: { channel: 'main_conversation', goalId: 'goal-server-standing', parentThreadId: mainThread.id, originId: mainThread.id },
@@ -1593,16 +1594,45 @@ test('server-side standing supervision persists across 0-subtask window, HTTP re
     await waitFor(() => h.store.getThread(plan.tasks[0]!.threadId!)?.status === 'idle');
     assert.ok(h.ledger.supervision.getTaskGrant(taskId)?.revokedAt === null);
 
+    h.ledger.dispatch.setSupervisionWakePolicy(null);
+    h.adapter.enqueue(async () => ({ stopReason: 'end_turn' }));
+    const gap = await h.ledger.dispatch.taskPlan({
+      returnRoute: { channel: 'main_conversation', goalId: 'goal-server-standing', parentThreadId: mainThread.id, originId: mainThread.id },
+      tasks: [{ title: 'Interrupted admission', objective: 'read the file', cwd: h.workdir, readonly: true }],
+    });
+    const gapId = gap.tasks[0]!.id;
+    await waitFor(() => h.store.getThread(gap.tasks[0]!.threadId!)?.status === 'idle');
+    assert.equal(h.ledger.supervision.getTaskGrant(gapId), null);
+    h.ledger.dispatch.setSupervisionWakePolicy(h.ledger.supervision);
+
     // Explicitly revoke this task AFTER armedAt -> tick() must respect the revocation and NOT re-grant it.
     h.advanceMs(5_000);
     h.ledger.supervision.revokeTaskSupervision(taskId, 'owner_revoked_single_task');
+    const restart = new StewardSupervisionService({
+      store: h.store, manager: h.manager, dispatch: h.ledger.dispatch, dataDir: h.dataDir,
+      now: h.now, enabled: true, startTimer: false,
+    });
+    try {
+      await restart.tick(h.now());
+      await restart.tick(h.now());
+      for (const id of [gapId, taskId]) {
+        assert.equal(restart.status().recentEvents.filter((e) =>
+          e.taskId === id && e.kind === 'supervision_grant_created').length, 1);
+      }
+      const filtered = await reqJson('GET', '/api/steward/supervision/grants?taskId=' + gapId);
+      assert.equal(filtered.json.grants.length, 1);
+      assert.equal(filtered.json.grants[0].taskId, gapId);
+      assert.deepEqual(filtered.json.grants[0].actions, ['retry', 'continue']);
+    } finally {
+      restart.dispose();
+    }
     await h.ledger.supervision.tick(h.now());
     assert.ok(
       h.ledger.supervision.getTaskGrant(taskId)?.revokedAt !== null,
       'per-task revocation after armedAt must be respected by daemon tick reconciliation',
     );
 
-    // Re-arming standing supervision at a newer timestamp supersedes older revocations on next tick.
+    // Reopening the loop or restarting the daemon must never undo individual revocations.
     h.advanceMs(5_000);
     h.ledger.supervision.setLoopAutoSupervision({
       goalId: 'goal-server-standing',
@@ -1611,7 +1641,7 @@ test('server-side standing supervision persists across 0-subtask window, HTTP re
       source: 'top_bar',
     });
     await h.ledger.supervision.tick(h.now());
-    assert.equal(h.ledger.supervision.getTaskGrant(taskId)?.revokedAt, null);
+    assert.ok(h.ledger.supervision.getTaskGrant(taskId)?.revokedAt);
 
     // 4. Revoking the loop clears standingIntent on server.
     const revokeRes = await reqJson('POST', '/api/steward/supervision/loop', {
@@ -1622,6 +1652,7 @@ test('server-side standing supervision persists across 0-subtask window, HTTP re
     });
     assert.equal(revokeRes.status, 200);
     assert.equal(revokeRes.json.standingIntent, null);
+    assert.deepEqual(revokeRes.json.revokedTaskIds, [gapId]);
     const surfaceAfter = await h.ledger.inbox.surface({
       nowMs: h.now(),
       goalId: 'goal-server-standing',

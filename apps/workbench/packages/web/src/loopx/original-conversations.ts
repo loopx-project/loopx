@@ -222,7 +222,7 @@ export async function readOriginalHistory(target: OriginalConversation, token: s
   const activeTurn: ManagerActiveTurn | null = parseManagerActiveTurn(target.sessionId, snapshot);
   return {
     imagesEnabled: snapshot.session.steering_images === true,
-    messages: parseManagerHistory(snapshot.messages, snapshot.session.steering_images === true),
+    messages: parseManagerHistory(snapshot.messages, { goalId: target.goalId, includeImages: snapshot.session.steering_images === true }),
     transcriptRevision: snapshotRevision ?? rowRevision,
     updatedAt: row.updatedAt,
     activeTurn,
