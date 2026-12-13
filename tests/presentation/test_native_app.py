@@ -4,6 +4,8 @@ import json
 import os
 from pathlib import Path
 import plistlib
+import signal
+import subprocess
 import sys
 from unittest.mock import Mock
 
@@ -188,3 +190,292 @@ def test_register_current_requires_a_subscription_login(profile):
     with pytest.raises(host_module.HostError, match="native_login_required"):
         host.enroll_current("same-selection")
     host.manager.enroll.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("00:05", 5.0),
+        ("39:09", 39 * 60 + 9.0),
+        ("02:03:04", 2 * 3600 + 3 * 60 + 4.0),
+        ("07-10:31:44", 7 * 86400 + 10 * 3600 + 31 * 60 + 44.0),
+        ("", None),
+        ("bad", None),
+        ("1-2-3:04", None),
+    ],
+)
+def test_parse_etime_handles_ps_formats(raw, expected):
+    assert app._parse_etime(raw) == expected
+
+
+def test_detached_orphan_process_is_recovered_and_relaunched(profile, monkeypatch):
+    home, spec = profile
+    app_path = bundle(home)
+    exe = app.executable(app_path)
+    spec["app"] = str(app_path)
+    spec["frontend"].mkdir(parents=True)
+    (spec["frontend"] / "SingletonLock").symlink_to("old-host-42")
+    (spec["frontend"] / "SingletonSocket").symlink_to("/tmp/stale.sock")
+    (spec["frontend"] / "SingletonCookie").symlink_to("12345")
+    prefs = spec["frontend"] / "Preferences"
+    prefs.write_text('{"keep": true}')
+
+    preflight = Mock()
+    monkeypatch.setattr(app.time, "sleep", lambda _: None)
+    running_seq = iter([
+        42,  # pre-lock check
+        42,  # in-lock check
+        42,  # pre-SIGTERM ownership recheck
+        ValueError("Frontend owner could not be identified; inspect before opening"),  # dying child
+        None,  # fully exited
+        99,  # new child confirmed
+    ])
+    def fake_running(*_):
+        nxt = next(running_seq)
+        if isinstance(nxt, Exception):
+            raise nxt
+        return nxt
+    monkeypatch.setattr(app, "running", fake_running)
+
+    def fake_run(cmd, **kwargs):
+        if cmd[0] == "/usr/bin/osascript":
+            return subprocess.CompletedProcess(cmd, 0, stdout="detached\n", stderr="")
+        if cmd[0] == "/bin/ps":
+            return subprocess.CompletedProcess(
+                cmd, 0, stdout=f"{os.getuid()} 01:00:00 {exe} --user-data-dir={spec['frontend']}\n", stderr=""
+            )
+        if cmd[0] == "/usr/bin/codesign":
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+        raise AssertionError(f"unexpected subprocess.run: {cmd}")
+
+    monkeypatch.setattr(app.subprocess, "run", fake_run)
+    kill = Mock()
+    monkeypatch.setattr(app.os, "kill", kill)
+    child = Mock(pid=99)
+    child.poll.return_value = None
+    launch = Mock(return_value=child)
+    monkeypatch.setattr(app.subprocess, "Popen", launch)
+
+    result = app.open_codex(home, spec, preflight=preflight)
+    assert result["action"] == "launch-requested"
+    assert result["pid"] == 99
+    assert result["recovered_detached_pid"] == 42
+    kill.assert_called_once_with(42, signal.SIGTERM)
+    launch.assert_called_once()
+    for name in app.SINGLETON_LOCKS:
+        assert not (spec["frontend"] / name).is_symlink()
+    assert prefs.read_text() == '{"keep": true}'
+
+
+def test_freshly_started_process_waits_for_gui_registration_without_killing(profile, monkeypatch):
+    home, spec = profile
+    app_path = bundle(home)
+    exe = app.executable(app_path)
+    spec["app"] = str(app_path)
+
+    monkeypatch.setattr(app.time, "sleep", lambda _: None)
+    monkeypatch.setattr(app, "running", Mock(return_value=42))
+    focus_outputs = iter(["detached\n", "focused\n"])
+
+    def fake_run(cmd, **kwargs):
+        if cmd[0] == "/usr/bin/osascript":
+            return subprocess.CompletedProcess(cmd, 0, stdout=next(focus_outputs), stderr="")
+        if cmd[0] == "/bin/ps":
+            return subprocess.CompletedProcess(cmd, 0, stdout=f"{os.getuid()} 00:01 {exe}\n", stderr="")
+        raise AssertionError(f"unexpected subprocess.run: {cmd}")
+
+    monkeypatch.setattr(app.subprocess, "run", fake_run)
+    kill = Mock()
+    monkeypatch.setattr(app.os, "kill", kill)
+    launch = Mock()
+    monkeypatch.setattr(app.subprocess, "Popen", launch)
+
+    result = app.open_codex(home, spec, preflight=Mock())
+    assert result["action"] == "focused"
+    assert result["pid"] == 42
+    kill.assert_not_called()
+    launch.assert_not_called()
+
+
+def test_long_lived_process_reregistering_gui_before_sigterm_focuses_without_killing(profile, monkeypatch):
+    home, spec = profile
+    app_path = bundle(home)
+    exe = app.executable(app_path)
+    spec["app"] = str(app_path)
+
+    monkeypatch.setattr(app.time, "sleep", lambda _: None)
+    monkeypatch.setattr(app, "running", Mock(return_value=42))
+    focus_outputs = iter(["detached\n", "focused\n"])
+    focus_calls = 0
+
+    def fake_run(cmd, **kwargs):
+        nonlocal focus_calls
+        if cmd[0] == "/usr/bin/osascript":
+            focus_calls += 1
+            return subprocess.CompletedProcess(cmd, 0, stdout=next(focus_outputs), stderr="")
+        if cmd[0] == "/bin/ps":
+            return subprocess.CompletedProcess(cmd, 0, stdout=f"{os.getuid()} 01:00:00 {exe}\n", stderr="")
+        raise AssertionError(f"unexpected subprocess.run: {cmd}")
+
+    monkeypatch.setattr(app.subprocess, "run", fake_run)
+    kill = Mock()
+    monkeypatch.setattr(app.os, "kill", kill)
+    launch = Mock()
+    monkeypatch.setattr(app.subprocess, "Popen", launch)
+
+    result = app.open_codex(home, spec, preflight=Mock())
+    assert result["action"] == "focused"
+    assert result["pid"] == 42
+    assert "recovered_detached_pid" not in result
+    assert focus_calls == 2
+    kill.assert_not_called()
+    launch.assert_not_called()
+
+
+def test_long_lived_process_focus_error_before_sigterm_fails_closed(profile, monkeypatch):
+    home, spec = profile
+    app_path = bundle(home)
+    exe = app.executable(app_path)
+    spec["app"] = str(app_path)
+
+    monkeypatch.setattr(app.time, "sleep", lambda _: None)
+    monkeypatch.setattr(app, "running", Mock(return_value=42))
+    focus_calls = 0
+
+    def fake_run(cmd, **kwargs):
+        nonlocal focus_calls
+        if cmd[0] == "/usr/bin/osascript":
+            focus_calls += 1
+            if focus_calls == 1:
+                return subprocess.CompletedProcess(cmd, 0, stdout="detached\n", stderr="")
+            raise subprocess.CalledProcessError(1, cmd, stderr="Could not focus App")
+        if cmd[0] == "/bin/ps":
+            return subprocess.CompletedProcess(cmd, 0, stdout=f"{os.getuid()} 01:00:00 {exe}\n", stderr="")
+        raise AssertionError(f"unexpected subprocess.run: {cmd}")
+
+    monkeypatch.setattr(app.subprocess, "run", fake_run)
+    kill = Mock()
+    monkeypatch.setattr(app.os, "kill", kill)
+    launch = Mock()
+    monkeypatch.setattr(app.subprocess, "Popen", launch)
+
+    with pytest.raises(ValueError, match="Could not focus the running App"):
+        app.open_codex(home, spec, preflight=Mock())
+    assert focus_calls == 2
+    kill.assert_not_called()
+    launch.assert_not_called()
+
+
+def test_live_focus_failure_fails_closed_without_terminating(profile, monkeypatch):
+    home, spec = profile
+    spec["app"] = str(bundle(home))
+    monkeypatch.setattr(app, "running", Mock(return_value=42))
+
+    def fake_run(cmd, **kwargs):
+        raise subprocess.CalledProcessError(1, cmd, stderr="Could not focus App")
+
+    monkeypatch.setattr(app.subprocess, "run", fake_run)
+    kill = Mock()
+    monkeypatch.setattr(app.os, "kill", kill)
+    launch = Mock()
+    monkeypatch.setattr(app.subprocess, "Popen", launch)
+
+    with pytest.raises(ValueError, match="Could not focus the running App"):
+        app.open_codex(home, spec, preflight=Mock())
+    kill.assert_not_called()
+    launch.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "ps_stdout",
+    [
+        "{other_uid} 01:00:00 {exe}\n",
+        "{uid} 01:00:00 /Applications/Other.app/Contents/MacOS/Other\n",
+    ],
+)
+def test_detached_recovery_rejects_mismatched_owner_without_killing(profile, monkeypatch, ps_stdout):
+    home, spec = profile
+    app_path = bundle(home)
+    exe = app.executable(app_path)
+    spec["app"] = str(app_path)
+    monkeypatch.setattr(app, "running", Mock(return_value=42))
+
+    def fake_run(cmd, **kwargs):
+        if cmd[0] == "/usr/bin/osascript":
+            return subprocess.CompletedProcess(cmd, 0, stdout="detached\n", stderr="")
+        if cmd[0] == "/bin/ps":
+            rendered = ps_stdout.format(uid=os.getuid(), other_uid=os.getuid() + 1, exe=exe)
+            return subprocess.CompletedProcess(cmd, 0, stdout=rendered, stderr="")
+        raise AssertionError(f"unexpected subprocess.run: {cmd}")
+
+    monkeypatch.setattr(app.subprocess, "run", fake_run)
+    kill = Mock()
+    monkeypatch.setattr(app.os, "kill", kill)
+    launch = Mock()
+    monkeypatch.setattr(app.subprocess, "Popen", launch)
+
+    with pytest.raises(ValueError, match="App ownership changed"):
+        app.open_codex(home, spec, preflight=Mock())
+    kill.assert_not_called()
+    launch.assert_not_called()
+
+
+def test_detached_process_ignoring_sigterm_fails_closed(profile, monkeypatch):
+    home, spec = profile
+    app_path = bundle(home)
+    exe = app.executable(app_path)
+    spec["app"] = str(app_path)
+    monkeypatch.setattr(app.time, "sleep", lambda _: None)
+    monkeypatch.setattr(app, "running", Mock(return_value=42))
+
+    def fake_run(cmd, **kwargs):
+        if cmd[0] == "/usr/bin/osascript":
+            return subprocess.CompletedProcess(cmd, 0, stdout="detached\n", stderr="")
+        if cmd[0] == "/bin/ps":
+            return subprocess.CompletedProcess(cmd, 0, stdout=f"{os.getuid()} 02:00:00 {exe}\n", stderr="")
+        raise AssertionError(f"unexpected subprocess.run: {cmd}")
+
+    monkeypatch.setattr(app.subprocess, "run", fake_run)
+    kill = Mock()
+    monkeypatch.setattr(app.os, "kill", kill)
+    launch = Mock()
+    monkeypatch.setattr(app.subprocess, "Popen", launch)
+
+    with pytest.raises(ValueError, match="did not exit after SIGTERM"):
+        app.open_codex(home, spec, preflight=Mock())
+    kill.assert_called_once_with(42, signal.SIGTERM)
+    launch.assert_not_called()
+
+
+def test_cold_launch_clears_stale_singleton_symlinks_only(profile, monkeypatch):
+    home, spec = profile
+    spec["app"] = str(bundle(home))
+    spec["frontend"].mkdir(parents=True)
+    (spec["frontend"] / "SingletonLock").symlink_to("stale-host-999")
+    keep_file = spec["frontend"] / "Local State"
+    keep_file.write_text("{}")
+
+    monkeypatch.setattr(app, "running", Mock(side_effect=[None, None, 77]))
+    monkeypatch.setattr(app.subprocess, "run", Mock())
+    child = Mock(pid=77)
+    child.poll.return_value = None
+    monkeypatch.setattr(app.subprocess, "Popen", Mock(return_value=child))
+
+    result = app.open_codex(home, spec, preflight=Mock())
+    assert result["action"] == "launch-requested"
+    assert result["pid"] == 77
+    assert "recovered_detached_pid" not in result
+    assert not (spec["frontend"] / "SingletonLock").is_symlink()
+    assert keep_file.read_text() == "{}"
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="JXA AppKit check requires macOS")
+def test_focus_script_reports_detached_for_absent_pid_on_macos():
+    completed = subprocess.run(
+        ["/usr/bin/osascript", "-l", "JavaScript", "-", "999999"],
+        input=app.FOCUS,
+        text=True,
+        check=True,
+        capture_output=True,
+    )
+    assert completed.stdout.strip() == "detached"
