@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+import os
 import re
 import subprocess
 from pathlib import Path
@@ -63,24 +64,76 @@ def _checkout(project: Path, target: Path, branch: str) -> str:
     # clean, prune, borrow a checkout or modify a user's local branch.
     if target.exists():
         return _registration(project, target, branch)
+    return _add_checkout(project, target, branch)
+
+
+def _default_revision(project: Path) -> str:
     upstream = _git_command_output(project, "symbolic-ref", "--quiet", "refs/remotes/origin/HEAD")
     if not upstream:
         upstream = "refs/remotes/origin/main" if _git_command_output(project, "remote", "get-url", "origin") else "HEAD"
     revision = _git_command_output(project, "rev-parse", "--verify", upstream + "^{commit}")
     if not revision or not re.fullmatch(r"[a-f0-9]{40,64}", revision):
         raise ValueError("the managed project's default branch is unavailable")
+    return revision
+
+
+def _add_checkout(project: Path, target: Path, branch: str, *, retained: str | None = None) -> str:
+    options = [str(target), branch] if retained else ["--no-track", "-b", branch, str(target), _default_revision(project)]
     target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    if target.resolve() != target:
+    if target.resolve() != target or os.path.lexists(target):
         raise ValueError("the managed worktree directory changed")
     try:
         subprocess.run(
-            ["git", "-C", str(project), "worktree", "add", "--no-track", "-b", branch, str(target), revision],
+            ["git", "-C", str(project), "worktree", "add", *options],
             env=workspace_git_environment(), check=True, timeout=90, creationflags=no_console_creationflags(),
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         )
     except (OSError, subprocess.SubprocessError):
         raise ValueError("the managed worktree could not be prepared") from None
+    if retained and _git_command_output(target, "rev-parse", "HEAD") != retained:
+        raise ValueError("the managed worktree branch changed during recovery")
     return _registration(project, target, branch)
+
+
+def admit_idle_request(service: Any, session_id: str, agent_id: str) -> dict[str, Any]:
+    """Recheck admission after any checkout repair, before processing any work."""
+    request = service._request(session_id, agent_id, "preview")
+    path = request["actor"].get("workspace_path")
+    if isinstance(path, str) and path and not os.path.lexists(path):
+        restore_missing_worktree(service, service.store.load_session(session_id) or {})
+    service.admit(request)
+    return request
+
+
+def restore_missing_worktree(service: Any, session: Mapping[str, Any]) -> None:
+    """Recreate an absent checkout from its untouched, merged branch. Never adopt a replacement."""
+    if not session.get("managed_worktree") or session.get("continue_goal") is not True:
+        return
+    project, target, branch = _location(service.store, session)
+    if session["managed_worktree"] != str(target) or os.path.lexists(target):
+        return
+    sid = session["session_id"]
+    with service.controller._session_adapter_lock(sid):
+        row = service.store.load_session(sid)
+        if (not row or row != session or target.resolve() != target or os.path.lexists(target)
+                or _git_worktree_root(project) != project):
+            raise ValueError("the managed worktree recovery source changed")
+        request = service._request(sid, row["managed_agent_id"], "preview")
+        evidence = {"missing_worktree": str(target)}
+        if service.admit(request, repair=evidence).get("restore_worktree") is not True:
+            raise ValueError("the managed Session cannot restore its worktree")
+        ref = "refs/heads/" + branch
+        tip = _git_command_output(project, "rev-parse", "--verify", ref + "^{commit}")
+        if (not tip or not re.fullmatch(r"[a-f0-9]{40,64}", tip)
+                or _git_command_output(project, "reflog", "show", "-2", "--format=%H", ref) != tip
+                or _git_command_output(project, "merge-base", tip, _default_revision(project)) != tip):
+            raise ValueError("the original managed worktree branch is unavailable or has local changes")
+        registration = _add_checkout(project, target, branch, retained=tip)
+        if service.admit(request, repair=evidence).get("restore_worktree") is not True:
+            raise ValueError("the managed Session changed during worktree recovery")
+        if _registration(project, target, branch) != registration:
+            raise ValueError("the restored managed worktree changed")
+        service.store.bind_managed_worktree(row, target, registration, restored=True)
 
 
 def prepare_worktree(service: Any, actor: dict[str, Any], guard: dict[str, Any], *, enrolling: bool = False) -> dict[str, Any]:
