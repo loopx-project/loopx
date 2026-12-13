@@ -1,5 +1,5 @@
 import { HttpError } from '../../errors.js';
-import { coreJson } from './core.js';
+import { CoreError, coreJson } from './core.js';
 
 export type ManagedAddress = { goalId: string; agentId: string; goalInstanceId: string | null };
 type Pointer = { source: ManagedAddress; sessionId?: string };
@@ -54,9 +54,11 @@ export class ManagedSessions {
       && a.available === true && a.tool_calls === true && a.trust_scope === 'read_only'), 'executor');
   }
 
-  protected async sessions(goalId: string, agentId: string) {
+  protected async sessions(goalId: string, agentId: string, sessionId?: string) {
+    const query = new URLSearchParams({ goal_id: goalId, managed_agent_id: agentId });
+    if (sessionId) query.set('session_id', sessionId);
     const sessions = await this.request<{ schema_version: string; goal_id: string; managed_agent_id: string; goal_instance_id: string | null; sessions: ManagedSession[] }>(
-      '/api/chat/sessions?' + new URLSearchParams({ goal_id: goalId, managed_agent_id: agentId }));
+      '/api/chat/sessions?' + query, undefined, sessionId ? 5_000 : undefined);
     this.require(sessions.schema_version === 'loopx_chat_session_list_v1' && sessions.goal_id === goalId
       && sessions.managed_agent_id === agentId && (sessions.goal_instance_id === null || typeof sessions.goal_instance_id === 'string')
       && Array.isArray(sessions.sessions), 'incomplete');
@@ -64,8 +66,13 @@ export class ManagedSessions {
   }
 
   /** Refresh a pointer with outline metadata only. A replacement session never inherits the row. */
-  async activity({ source, sessionId }: Pointer) {
-    const list = await this.sessions(source.goalId, source.agentId);
+  async activity({ source, sessionId }: Pointer, duringScan: boolean) {
+    if (!sessionId) return;
+    const list = await this.sessions(source.goalId, source.agentId, sessionId).catch(error => {
+      // Only regular scans may fall back to an older Core’s registered directory.
+      if (!duringScan || !(error instanceof CoreError) || error.status !== 400) throw error;
+      return this.sessions(source.goalId, source.agentId);
+    });
     const session = list.sessions.find(s => s.session_id === sessionId && s.goal_id === source.goalId
       && s.managed_agent_id === source.agentId && s.session_mode === 'managed_runtime'
       && (s.goal_instance_id ?? null) === source.goalInstanceId && list.goal_instance_id === source.goalInstanceId);
