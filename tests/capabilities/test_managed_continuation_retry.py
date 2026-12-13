@@ -3,8 +3,10 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 import json
+import os
 from types import SimpleNamespace
 from unittest.mock import Mock
+from uuid import UUID
 
 import pytest
 
@@ -212,3 +214,42 @@ def test_only_a_later_direct_turn_on_this_waited_todo_can_supply_progress(tmp_pa
     for data in (note[:-1], after, note + b"{\n", b'{"role":"agent","turn_id":"second","text":"' + b"x" * 600_000 + b'"}\n'):
         messages.write_bytes(data)
         assert store.previous_reply_turn("original") is None
+
+
+@pytest.mark.parametrize("action", ["normal_run", "autonomous_replan_required"])
+def test_cold_codex_writer_wait_preserves_first_operation_and_rechecks_quota(tmp_path, monkeypatch, action):
+    fcntl = pytest.importorskip("fcntl")
+    sid = "receiver"
+    thread = str(UUID(int=1))
+    row = {"session_id": sid, "agent_id": "codex", "adapter_kind": "codex_app_server",
+           "upstream_thread_id": thread, "codex_home": str(tmp_path), "continue_goal": True}
+    actor = {"session_id": sid, "agent_id": "editor", "goal_id": "book"}
+    todo = {"todo_id": "chapter", "task_class": "advancement_task", "status": "open",
+            "claimed_by": "editor", "created_at": "2026-01-01T00:00:00Z"}
+    guard = {"effective_action": action, "should_run": True, "selected_todo": todo,
+             "replan_action_packet": {"obligation_id": "next"}}
+    service = Mock(controller=SimpleNamespace(adapters={}, _managed_continuation_checks={}))
+    service.store.load_session.return_value = row
+    service.store.turn_for_client.return_value = None
+    service.submit.return_value = ({"turn_id": "one"}, True)
+    monkeypatch.setattr(continuation, "_should_run_guard", lambda *_a, **_k: guard)
+    monkeypatch.setattr(continuation, "native_agent_todos", lambda *_: [todo])
+    path = tmp_path / "thread-writer-locks" / (thread + ".lock")
+    path.parent.mkdir()
+    with path.open("xb") as owner:
+        fcntl.flock(owner, fcntl.LOCK_EX)
+        for _ in range(3):
+            assert continuation.advance_idle_session(service, actor) is None
+            check = continuation.continuation_status(service.controller, row)
+            assert (check["state"], check["reason"]) == ("waiting", "session_busy")
+        service.submit.assert_not_called()
+        assert path.stat().st_ino == os.fstat(owner.fileno()).st_ino
+    guard["should_run"] = False
+    assert continuation.advance_idle_session(service, actor) is None
+    service.submit.assert_not_called()
+    guard["should_run"] = True
+    assert continuation.advance_idle_session(service, actor) == {"turn_id": "one"}
+    service.submit.assert_called_once()
+    assert service.submit.call_args.args[0] == sid
+    assert service.submit.call_args.kwargs["_automatic"]
+    assert "retry" not in service.submit.call_args.kwargs["operation_id"]
