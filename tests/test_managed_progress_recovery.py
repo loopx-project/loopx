@@ -318,3 +318,138 @@ def test_lost_spend_response_uses_original_quota_run(steward, tmp_path, monkeypa
     assert journal["host_attempt_count"] == 1 and journal["status"] == "committed"
     assert [row["effect_ref"] for row in charges()] == [result["receipt"]["settlement_effect_id"] + "#quota_spend"]
     assert attempts == verifications == ["quota.spend.commit"] and saved == capture.read_bytes()
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+@pytest.mark.parametrize("conflicts", [1, 2])
+def test_managed_spend_rechecks_a_competing_index_without_rerunning_work(
+    steward, tmp_path, monkeypatch, provider, conflicts,
+):
+    from loopx.control_plane.quota import slot_accounting
+
+    service, sid, actor, tid, capture = _managed_progress(steward, tmp_path, monkeypatch, provider)
+    store, runtime, *_ = steward
+    registry, root = commands.native_goal_source(runtime, actor["goal_id"])
+    index = root / "goals" / actor["goal_id"] / "runs" / "index.jsonl"
+    record = slot_accounting.record_quota_slot_spend_from_preview
+    attempts = []
+
+    def race(preview, status, **kwargs):
+        attempts.append((preview["effect_ref"], preview["expected_index_digest"]))
+        if len(attempts) <= conflicts:
+            with monkeypatch.context() as patch:
+                patch.setattr(slot_accounting, "record_quota_slot_spend_from_preview", record)
+                peer = cli(runtime, "quota", "spend-slot", "--execute", "--source", "controller",
+                           "--goal-id", actor["goal_id"], "--agent-id", actor["agent_id"])
+                assert peer["appended"]
+        return record(preview, status, **kwargs)
+
+    monkeypatch.setattr(slot_accounting, "record_quota_slot_spend_from_preview", race)
+    accepted, created = service.submit(sid, agent_id=actor["agent_id"], operation_id="competing-index", todo_id=tid)
+    assert created
+    turn = runtime.wait_for_turn(session_id=sid, turn_id=accepted["turn_id"], timeout_sec=45)
+    result = turn["response"]["native_loopx"]
+    req = turn["loopx_request"]
+    ref = result["receipt"]["settlement_effect_id"] + "#quota_spend"
+    assert [a[0] for a in attempts] == [ref, ref], result.get("reason")
+    assert attempts[0][1] != attempts[1][1]
+    path = progress.turn_journal_path(root, goal_id=actor["goal_id"], turn_key=result["resume_turn_key"])
+    journal = progress.load_turn_journal(path)
+    assert journal["host_attempt_count"] == 1 and journal["writeback"]["appended"]
+    charges = [row for line in index.read_text().splitlines()
+               if (row := json.loads(line))["classification"] == "quota_slot_spent"]
+    expected_debits = 1 if conflicts == 1 else 0
+    assert len(charges) == conflicts + expected_debits
+    assert sum(row.get("effect_ref") == ref for row in charges) == expected_debits
+    if conflicts == 1:
+        assert result["status"] == "committed" and result["quota_slot_spend_count"] == 1
+        assert result["scheduler"]["completed"]
+    else:
+        assert result["result_kind"] == "quota_spend_failed" and result["quota_slot_spend_count"] == 0
+        assert not progress.settle_idle_progress(service, req["actor"])
+        assert len(attempts) == 2 and not progress.recovered_progress(store, turn)
+
+        # An explicit retry may settle the original Turn. Only its committed
+        # result can be published alongside the immutable failure.
+        from loopx.cli_commands.turn import handle_turn_command
+        from loopx.cli_runtime import _build_selected_parser
+
+        saved = capture.read_bytes()
+        args = _build_selected_parser("turn").parse_args([
+            "turn", "run-once", "--host", "generic-cli", "--retry-failed-turn", "--execute",
+            "--project", req["actor"]["workspace_path"], "--goal-id", actor["goal_id"],
+            "--agent-id", actor["agent_id"], "--resume-turn-key", result["resume_turn_key"],
+        ])
+        args.host, args.session_scope = req["host"], "agent"
+
+        def forbidden(*_args, **_kwargs):
+            pytest.fail("settlement must not dispatch or validate work again")
+
+        repaired = {}
+        assert handle_turn_command(
+            args, registry_path=registry, runtime_root_arg=str(root),
+            output_format=lambda *_a, **_kw: "json", print_payload=lambda value, *_a: repaired.update(value),
+            native_host_runner=forbidden, native_task_validator=forbidden,
+            native_session_binding_resolver=lambda _: {
+                "schema_version": "loopx_turn_session_binding_v0", "goal_id": actor["goal_id"], "agent_id": actor["agent_id"],
+            },
+        ) == 0
+        assert repaired["status"] == "committed" and repaired["result_kind"] == "validated_progress"
+        settled = index.read_bytes()
+        facts = progress._settlement_facts(service, turn, result, root)
+        assert service.admit(req, progress_settlement=facts)["resume_progress"]
+        for change in ({"turn_instance_id": "foreign"}, {"agent_id": "another-agent"}):
+            wrong = {**facts, "identity": {**facts["identity"], **change}}
+            assert not service.admit(req, progress_settlement=wrong)["resume_progress"]
+        for change in ({"result_kind": "host_failure"}, {"status": "in_progress"}):
+            wrong = {**facts, "failure": {**facts["failure"], **change}}
+            assert not service.admit(req, progress_settlement=wrong)["resume_progress"]
+        wrong = deepcopy(facts)
+        wrong["failure"]["journal_observation"]["recorded_effects"]["quota_spent"] = None
+        assert not service.admit(req, progress_settlement=wrong)["resume_progress"]
+        assert progress.settle_idle_progress(service, req["actor"])
+        recovered = progress.recovered_progress(store, turn)
+        assert recovered and recovered["replayed"] and not any(recovered["effects"].values())
+        assert recovered["receipt"]["settlement_effect_id"] == result["receipt"]["settlement_effect_id"]
+        assert not progress.settle_idle_progress(service, req["actor"])
+        assert store.previous_reply_turn(sid)["response"]["native_loopx"] == result
+        assert [a[0] for a in attempts] == [ref, ref, ref]
+        assert capture.read_bytes() == saved and index.read_bytes() == settled
+        assert sum(json.loads(line).get("effect_ref") == ref for line in settled.splitlines()) == 1
+        assert progress.load_turn_journal(path)["writeback"] == journal["writeback"]
+
+
+@pytest.mark.parametrize("rejection", ["budget", "foreign", "untyped"])
+def test_managed_spend_preserves_refusals_on_fresh_admission(steward, tmp_path, monkeypatch, rejection):
+    from loopx.cli_commands import turn_run_once
+    from loopx.control_plane.quota.error_codes import QuotaRunIndexConflict
+
+    service, sid, actor, tid, _ = _managed_progress(steward, tmp_path, monkeypatch, "file")
+    store, runtime, *_ = steward
+    _, root = commands.native_goal_source(runtime, actor["goal_id"])
+    attempts = []
+
+    other = SettlementIdentity(actor["goal_id"], actor["agent_id"], tid, "another-turn")
+
+    def refuse(status, **kwargs):
+        attempts.append((status, kwargs["effect_ref"]))
+        if rejection == "untyped":
+            raise ValueError(QuotaRunIndexConflict.reason_code)
+        if rejection == "foreign":
+            raise QuotaRunIndexConflict("different Turn", settlement_identity=other)
+        if len(attempts) == 1:
+            raise QuotaRunIndexConflict("index advanced")
+        return {"ok": False, "appended": False, "reason": "no slots available"}
+
+    monkeypatch.setattr(turn_run_once, "spend_quota_slot", refuse)
+    accepted, _ = service.submit(sid, agent_id=actor["agent_id"], operation_id="quota-refused", todo_id=tid)
+    turn = runtime.wait_for_turn(session_id=sid, turn_id=accepted["turn_id"], timeout_sec=45)
+    result = turn["response"]["native_loopx"]
+    assert len(attempts) == (2 if rejection == "budget" else 1)
+    if rejection == "budget":
+        assert attempts[0][0] is not attempts[1][0] and attempts[0][1] == attempts[1][1]
+    assert not result["ok"] and not result.get("effects", {}).get("quota_spent")
+    assert not progress.settle_idle_progress(service, turn["loopx_request"]["actor"])
+    assert not progress.recovered_progress(store, turn)
+    path = progress.turn_journal_path(root, goal_id=actor["goal_id"], turn_key=result["resume_turn_key"])
+    assert progress.load_turn_journal(path)["host_attempt_count"] == 1
