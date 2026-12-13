@@ -23,7 +23,8 @@ from .codex_context import cold_writer_busy
 from .managed_retry import (
     ADVANCEMENT_PROGRESS_STEP_PREFIX, Recover, automatic_advancement, choice_operation,
     completed_native_execution as _completed_native_execution,
-    held_choice_ids, next_replan_attempt, recovery_probe, retained_choice_owner,
+    direct_progress_in_gap, held_choice_ids, next_replan_attempt, progress_after_failed_start,
+    recovery_probe, retained_choice_owner,
     retry_candidate, scheduled_followup,
 )
 from .steward_followup_reconcile import has_no_turn_delivery_effects, has_steward_delivery_output
@@ -559,45 +560,7 @@ def _progress_after_wait(
             or request.get("todo_id") not in (None, todo_id)
             or not isinstance(effects, Mapping) or not has_no_turn_delivery_effects(effects)):
         return None
-    row = store.load_session(sid)
-    if not row or row.get("continue_goal") is not True:
-        return None
-    if following is not None:
-        before = following.get("turn_id")
-        if not isinstance(before, str) or not before:
-            return None
-    else:
-        before = None
-        if row.get("active_turn_id") or row.get("last_activity_at") == waited.get("completed_at"):
-            return None
-    direct = store.previous_reply_turn(sid, before_turn_id=before)
-    progress = _completed_native_execution(direct)
-    if (not direct or not progress or progress.get("status") != "committed"
-            or progress.get("replayed") is not False or progress.get("dry_run") is not False):
-        return None
-    saved, client = direct.get("loopx_request"), direct.get("client_turn_id")
-    if (direct.get("session_id") != sid or direct.get("origin") != "native_loopx"
-            or direct.get("loopx_execution") is not True or progress.get("ok") is not True
-            or not isinstance(client, str) or not client.startswith("managed.") or automatic_advancement(direct)
-            or not isinstance(saved, Mapping) or saved.get("operation") != "native_turn"
-            or saved.get("work_kind") != "native_turn" or saved.get("todo_id") != todo_id
-            or saved.get("turn_instance_id") != "managed-session." + client.removeprefix("managed.")
-            or saved.get("actor") != actor or saved.get("host") != request.get("host")
-            or any(k in saved for k in ("advancement_choices", "creation_request", "registered_watch"))
-            or progress.get("result_kind") != "validated_progress"):
-        return None
-    stop = parse_timestamp(waited.get("completed_at"))
-    start, end = parse_timestamp(direct.get("created_at")), parse_timestamp(direct.get("completed_at"))
-    if not stop or not start or not end or not stop < start <= end:
-        return None
-    if following is None:
-        if row.get("last_activity_at") != direct.get("completed_at"):
-            return None
-    else:
-        next_start = parse_timestamp(following.get("created_at"))
-        if not next_start or next_start <= end:
-            return None
-    return progress
+    return direct_progress_in_gap(store, actor, todo_id, waited, following)
 
 
 def _pending_replan(
@@ -666,13 +629,21 @@ def _next_advancement(
     # so no task ever supplies another task's progress, admission or lineage.
     histories: dict[str, list[Mapping[str, Any]]] = {}
     recovered: set[str] = set()
-    for i, (_, turn) in enumerate(attempts):
+    for i, (first, turn) in enumerate(attempts):
+        following = attempts[i + 1][0] if i + 1 < len(attempts) else cache.get(operation)
         result = _completed_native_execution(turn)
         if result and result.get("error_code") == "refresh_task_lease_unavailable":
             from .managed_progress import recovered_progress
             result = recovered_progress(store, turn)
         if result is None:
-            return None
+            if len(todo_ids) != 1:
+                return None
+            requested = next(iter(todo_ids))
+            key = f"{base}{ADVANCEMENT_PROGRESS_STEP_PREFIX}{i}" if i else base
+            result = progress_after_failed_start(store, actor, requested, key, first, turn, following)
+            if result is None:
+                return None
+            recovered.add(requested)
         receipt = result.get("receipt")
         lineage = receipt.get("lineage") if isinstance(receipt, Mapping) else None
         tid = lineage.get("todo_id") if isinstance(lineage, Mapping) else None
@@ -680,20 +651,21 @@ def _next_advancement(
             return None
         if (result.get("result_kind") == "wait" and lineage.get("agent_id") == actor.get("agent_id")
                 and lineage.get("goal_id") == actor.get("goal_id")):
-            following = attempts[i + 1][0] if i + 1 < len(attempts) else cache.get(operation)
             newer = _progress_after_wait(store, actor, tid, turn, following)
             if newer is not None:
                 result = newer
                 recovered.add(tid)
         histories.setdefault(tid, []).append(result)
     for todo_id, executions in histories.items():
-        def recheck(tid: str = todo_id) -> Mapping[str, Any] | None:
-            return decision_for(tid, f"managed-session.{candidate_operation}")
+        fresh = False
 
-        # Manual progress in the gap needs positive current admission.
-        decision = recheck() if todo_id in recovered else None
-        if todo_id in recovered and not decision:
-            return None
+        def recheck(tid: str = todo_id) -> Mapping[str, Any] | None:
+            nonlocal fresh
+            decision = decision_for(tid, f"managed-session.{candidate_operation}")
+            fresh = bool(decision)
+            return decision
+
+        # Validate history before asking Quota. Manual progress needs a fresh decision.
         if resolve_validated_progress_continuation_step(
             prior_executions=executions,
             lineage={
@@ -702,8 +674,7 @@ def _next_advancement(
                 "todo_id": todo_id,
             },
             max_turns=max_turns,
-            quota_decision=decision,
-            decision_builder=None if todo_id in recovered else recheck,
+            decision_builder=recheck,
             allow_host_execution_preparation=True,
         ) is None:
             # A retained wait is distinct from an empty queue. Only surface a
@@ -722,6 +693,8 @@ def _next_advancement(
                     and isinstance(origin, Mapping) and origin.get("goal_id") == actor.get("goal_id")
                     and origin.get("agent_id") == actor.get("agent_id")):
                 on_wait(last.get("task_read_only") is True)
+            return None
+        if todo_id in recovered and not fresh:
             return None
     return candidate_operation
 

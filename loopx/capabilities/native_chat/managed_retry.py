@@ -24,6 +24,7 @@ from .steward_monitor_turns import (
     ADVANCEMENT_ATTEMPT_SUFFIXES,
     ADVANCEMENT_PRECOMMIT_RETRY_COOLDOWN_SECONDS,
     ADVANCEMENT_PRECOMMIT_RETRY_SUFFIX,
+    _PRE_DISPATCH_ADVANCEMENT_ERROR_CODES, _is_zero_effect_pre_dispatch_failed_turn,
 )
 
 ADVANCEMENT_PROGRESS_STEP_PREFIX = ".progress."
@@ -162,7 +163,7 @@ def automatic_advancement(turn: Mapping[str, Any]) -> bool:
 def retained_choice_owner(
     store: Any, row: Mapping[str, Any], actor: Mapping[str, Any], turn: Mapping[str, Any],
 ) -> Mapping[str, Any]:
-    """Allow a pre-isolation receipt only to exclude that Todo, never to replay it."""
+    """Recognize a prior project binding for historical reads only. Never replay it."""
     from .managed_worktree import observed_worktree
 
     request = turn.get("loopx_request")
@@ -173,6 +174,85 @@ def retained_choice_owner(
             and str(observed_worktree(store, row)) == actor.get("workspace_path")):
         return prior
     return actor
+
+
+def progress_after_failed_start(
+    store: Any, actor: Mapping[str, Any], todo_id: str, operation: str,
+    first: Mapping[str, Any], retry: Mapping[str, Any], following: Mapping[str, Any] | None,
+) -> Mapping[str, Any] | None:
+    """Only later direct work can advance past two failed preparations. Never replenish retries."""
+    sid = actor.get("session_id")
+    if not sid or actor.get("schema_version") != "loopx_managed_session_actor_v0" or not todo_id:
+        return None
+    # Unlike a single retry, advancing the chain must never depend on legacy error text.
+    retry_key = operation + ADVANCEMENT_PRECOMMIT_RETRY_SUFFIX
+    for turn, key in ((first, operation), (retry, retry_key)):
+        if (turn.get("session_id") != sid or turn.get("client_turn_id") != "managed." + key
+                or turn.get("_automatic_continuation") is not True
+                or turn.get("error_code") not in _PRE_DISPATCH_ADVANCEMENT_ERROR_CODES
+                or not _is_zero_effect_pre_dispatch_failed_turn(turn)):
+            return None
+    original = first.get("loopx_request")
+    if (not isinstance(original, Mapping) or original.get("todo_id") != todo_id
+            or original.get("turn_instance_id") != "managed-session." + operation
+            or original.get("work_kind") != "native_turn" or original.get("operation") != "native_turn"
+            or not original.get("host") or any(k in original for k in ("advancement_choices", "creation_request", "registered_watch"))
+            or retry.get("loopx_request") != {**original, "turn_instance_id": "managed-session." + retry_key}):
+        return None
+    end = parse_timestamp(first.get("completed_at"))
+    start, stop = parse_timestamp(retry.get("created_at")), parse_timestamp(retry.get("completed_at"))
+    if not end or not start or not stop or not end < start <= stop:
+        return None
+    return direct_progress_in_gap(store, actor, todo_id, retry, following)
+
+
+def direct_progress_in_gap(
+    store: Any, actor: Mapping[str, Any], todo_id: str, prior: Mapping[str, Any],
+    following: Mapping[str, Any] | None,
+) -> Mapping[str, Any] | None:
+    """Read only the latest reply in this gap. The controller qualifies its settlement and next admission."""
+    sid = actor["session_id"]
+    row = store.load_session(sid)
+    if not row or row.get("continue_goal") is not True:
+        return None
+    if following is not None:
+        before = following.get("turn_id")
+        if not isinstance(before, str) or not before:
+            return None
+    else:
+        before = None
+        if row.get("active_turn_id") or row.get("last_activity_at") == prior.get("completed_at"):
+            return None
+    direct = store.previous_reply_turn(sid, before_turn_id=before)
+    progress = completed_native_execution(direct)
+    if (not direct or not progress or progress.get("status") != "committed"
+            or progress.get("replayed") is not False or progress.get("dry_run") is not False):
+        return None
+    saved, client = direct.get("loopx_request"), direct.get("client_turn_id")
+    if (direct.get("session_id") != sid or direct.get("origin") != "native_loopx"
+            or direct.get("loopx_execution") is not True or progress.get("ok") is not True
+            or not isinstance(client, str) or not client.startswith("managed.") or automatic_advancement(direct)
+            or not isinstance(saved, Mapping) or saved.get("operation") != "native_turn"
+            or saved.get("work_kind") != "native_turn" or saved.get("todo_id") != todo_id
+            or saved.get("turn_instance_id") != "managed-session." + client.removeprefix("managed.")
+            or saved.get("actor") != actor or saved.get("host") != prior["loopx_request"]["host"]
+            or any(k in saved for k in ("advancement_choices", "creation_request", "registered_watch"))
+            or progress.get("result_kind") != "validated_progress"):
+        return None
+    stop = parse_timestamp(prior.get("completed_at"))
+    start, end = parse_timestamp(direct.get("created_at")), parse_timestamp(direct.get("completed_at"))
+    if not stop or not start or not end or not stop < start <= end:
+        return None
+    if following is None:
+        if row.get("last_activity_at") != direct.get("completed_at"):
+            return None
+    else:
+        next_start = parse_timestamp(following.get("created_at"))
+        if not next_start or next_start <= end:
+            return None
+    if prior["loopx_request"].get("actor") != retained_choice_owner(store, row, actor, prior):
+        return None
+    return progress
 
 
 def _owned_execution(
