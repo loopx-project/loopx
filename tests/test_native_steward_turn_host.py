@@ -176,6 +176,8 @@ def test_managed_task_without_declared_checks_can_investigate_in_original_sessio
     response = finished["response"]
     native = response["native_loopx"]
     assert native["status"] == "stopped" and native["result_kind"] == "wait", native
+    if observation:
+        assert native["task_read_only"] is True
     assert native["effects"]["host_invoked"]
     assert not native["effects"]["state_written"] and not native["effects"]["quota_spent"]
     if observation:

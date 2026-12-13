@@ -40,6 +40,10 @@ def test_preparation_rechecks_in_own_checkout_and_resumes_original_host(steward,
     registry = json.loads(runtime.registry_path.read_text())
     goal = next(g for g in registry["goals"] if g["id"] == row["goal_id"])
     goal["coordination"]["registered_agents"].append("peer")
+    # Pre-existing workspace ownership is sufficient, even if a later approval
+    # only records one additional path. No second repository grant is required.
+    goal["coordination"]["write_scope"] = [repo.resolve().as_posix() + "/**"]
+    goal["coordination"].pop("checkpointed_boundary_authority", None)
     runtime.registry_path.write_text(json.dumps(registry))
     command = [sys.executable, "-c", "from pathlib import Path; assert Path('managed-source.txt').read_text() == 'ready'"]
     todo = cli(runtime, "todo", "add", "--goal-id", row["goal_id"], "--role", "agent", "--claimed-by", agent,
@@ -110,6 +114,10 @@ def test_preparation_rechecks_in_own_checkout_and_resumes_original_host(steward,
     calls = [json.loads(line) for line in capture.read_bytes()[len(before):].splitlines()]
     assert any(r.get("method") == "thread/resume" and r["params"]["cwd"] == str(checkout)
                and r["params"]["threadId"] == row["upstream_thread_id"] for r in calls)
+    starts = [r["params"] for r in calls if r.get("method") == "turn/start"]
+    assert len(starts) == 1
+    assert starts[0]["sandboxPolicy"] == {"type": "workspaceWrite", "writableRoots": [str(checkout)],
+        "networkAccess": False, "excludeTmpdirEnvVar": True, "excludeSlashTmp": True}
     # A Workbench refresh first reads the directory by registered Goal, even for
     # an agent whose delivery work now runs in its own linked checkout.
     import http.client
@@ -173,7 +181,11 @@ def test_wait_receipt_is_distinct_from_an_empty_queue_and_never_requests_replay(
         {"status": "completed", "response": {"native_loopx": prior}}
         if token.startswith("managed.advancement.choice.") and not token.endswith(".progress.1") else None)
     assert continuation.advance_idle_session(service, actor) is None
-    assert continuation.continuation_status(service.controller, actor)["state"] == "retained_wait"
+    observed = continuation.continuation_status(service.controller, actor)
+    assert observed["state"] == "retained_wait" and "task_read_only" not in observed
+    prior["task_read_only"] = True
+    assert continuation.advance_idle_session(service, actor) is None
+    assert continuation.continuation_status(service.controller, actor)["task_read_only"] is True
     prior["receipt"]["lineage"]["agent_id"] = "other"
     assert continuation.advance_idle_session(service, actor) is None
     assert continuation.continuation_status(service.controller, actor)["state"] != "retained_wait"

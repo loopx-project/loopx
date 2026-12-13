@@ -31,7 +31,10 @@ test("a managed work identity is registration-bound and never chosen from the ex
   const path = "/worktrees/one/project";
   const scoped = {...params, session: {...session, managed_worktree: path},
     observed_worktree: path, request: {...request, actor: {...request.actor, workspace_path: path}}};
-  assert.equal(admitManagedSessionTurn(scoped).workspace_path, path);
+  const linked = admitManagedSessionTurn(scoped);
+  assert.equal(linked.workspace_path, path);
+  assert.equal(linked.goal_workspace_path, goal.workspace_path);
+  assert.throws(() => admitManagedSessionTurn({...scoped, request: {...scoped.request, goal_workspace_path: path}}));
   const repair = {...params, registered_repository: "git:example.test/org/project",
     workspace_repair: {should_run: true, effective_action: "agent_workspace_repair", workspace_repair_allowed: true,
       workspace_guard: {agent_id: request.actor.agent_id, action: "move_to_independent_worktree",
