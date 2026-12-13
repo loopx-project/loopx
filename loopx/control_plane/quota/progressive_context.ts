@@ -1,3 +1,4 @@
+import {reusableTurnContext} from "../capability_hooks.ts";
 import {EffectiveAction} from "./effective_action.generated.ts";
 import {AgentScopeFrontierAction} from "../agents/agent_scope_frontier.generated.ts";
 /** Model presentation: requirements stay inline, supporting material is
@@ -306,8 +307,24 @@ function reusableFirstReadFields(context: JsonObject, exactBody?: ReusableExactB
       return [{path: [...path, "todo", "note"], freshKeys: [], minimumBytes: MIN_REUSABLE_BODY_BYTES,
         sourceIdentity: [...route, authority.source_authority, selectedId], appendText: true}];
     }
-    if (source?.kind === "agent_preferences")
-      return [{path, freshKeys: ["ok", "revision", "instruction"], minimumBytes: MIN_REUSABLE_BODY_BYTES}];
+    if (source?.kind === "agent_preferences") {
+      // The initial selection visits current before coalescing content. Match
+      // the literal list there, leaving status, revision and rules on every read.
+      const current = jsonObject(content.current);
+      const binding = reusableTurnContext(source, {goal_id: context.goal_id, agent_id: agent});
+      if (!binding || source.ordering !== "before_work" || (identityAgent !== undefined && identityAgent !== agent)
+          || ![context.registry, context.runtime_root, context.goal_id, agent, current?.revision]
+            .every(value => typeof value === "string" && value.length > 0)
+          || !Array.isArray(current?.items) || !current.items.every(value => {
+            const item = jsonObject(value);
+            return item?.state === "active" && item.expires_at === null && item.source_kind === "user_instruction"
+              && typeof item.statement === "string" && known(item, ["key", "state", "expires_at", "source_kind",
+                "statement", "source_ref", "source_quote", "operation_id", "recorded_at", "supersedes_operation_id"]);
+          })) return [];
+      return [{path: [...path, "current", "items"], freshKeys: [], minimumBytes: MIN_REUSABLE_BODY_BYTES,
+        sourceIdentity: JSON.stringify([context.registry, context.runtime_root, context.goal_ref ?? null,
+          binding.identity, current.revision, current.instructions])}];
+    }
     if (source?.kind === "decision_context" && content.ok === true && content.status === "read"
         && typeof jsonObject(content.current)?.instructions === "string")
       return [{path: [...path, "current", "instructions"], freshKeys: [], minimumBytes: MIN_REUSABLE_BODY_BYTES}];

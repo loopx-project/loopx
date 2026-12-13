@@ -3547,3 +3547,67 @@ def test_native_first_read_reuses_only_the_observed_selected_todo_note(
     else:
         assert pointer not in warm[0].get("previously_delivered_fields", [])
         assert facts[pointer] == restored[pointer] == warm_note
+
+
+def test_native_registered_preference_reuse_requires_complete_current_evidence(tmp_path, monkeypatch, decision):
+    from test_codex_context_lifecycle import deliver, setup
+
+    event = setup(tmp_path, monkeypatch)
+    decision.update(registry="registry", runtime_root="runtime", agent_identity={"agent_id": "agent"})
+    items = [{"key": f"fixture-{i}", "state": "active", "source_kind": "user_instruction",
+              "statement": "Check the current evidence. " * 32, "source_ref": "fixture",
+              "source_quote": "Check first.", "operation_id": str(i), "recorded_at": "2030-01-01T00:00:00Z",
+              "expires_at": None, "supersedes_operation_id": None} for i in range(10)]
+    current = {"schema_version": "agent_preferences_v1", "revision": "r1", "authority": "advisory_only",
+               "instructions": "Read again before dependent effects.", "items": items}
+    source = {"source": "turn_start_capability_hook", "kind": "agent_preferences", "ordering": "before_work",
+              "capability_id": "semantic-preference", "hook_id": "semantic_preference.agent_context",
+              "content": {"ok": True, "status": "read", "current": current}}
+    decision["interaction_contract"]["agent_channel"]["work_context"]["sources"].insert(0, source)
+    prefix = "/interaction_contract/agent_channel/work_context/sources/0/content"
+    address = prefix + "/current/items"
+
+    def capture(name):
+        directory = tmp_path / name
+        directory.mkdir(mode=0o700)
+        prepared = codex_context.prepare_codex_context(decision, directory=str(tmp_path), capture_directory=directory,
+            goal_id="fixture", agent_id="agent", surface="quota_packet", capture_id=name)
+        view = native_context_capture_view(prepared.delivery, directory, context_directory=str(tmp_path),
+            initial_read_plan=prepared.initial_read_plan)
+        return view["first_read_command"]
+
+    page, cold = read_selection(capture("cold"))
+    assert cold[address] == items
+    deliver(tmp_path, event, [{**page, "content": page["content"][:-1]}])
+    assert read_selection(capture("unobserved"))[1][address] == items
+    page, _ = read_selection(capture("observed"))
+    deliver(tmp_path, event, [page])
+    command = capture("warm")
+    warm, values = read_selection(command)
+    assert address in warm.get("previously_delivered_fields", []) and address not in values
+    assert values[prefix + "/status"] == "read"
+    for key in ("revision", "instructions", "authority"):
+        assert values[prefix + "/current/" + key] == current[key]
+    assert len(page["content"]) - len(warm["content"]) > 8000
+    codex_context.codex_context_hook(str(tmp_path), {**event, "hook_event_name": "PostCompact"})
+    assert read_selection(command)[1][address] == items
+    for name, row, key, change in (
+        ("corrected", items[0], "statement", "Use the new scope."),
+        ("expired", items[0], "state", "expired"),
+        ("revision", current, "revision", "r2"),
+        ("unregistered", source, "hook_id", "other"),
+        ("rerouted", decision, "registry", "another"),
+    ):
+        page, _ = read_selection(capture(name + "-prior"))
+        deliver(tmp_path, event, [page])
+        with monkeypatch.context() as patch:
+            patch.setitem(row, key, change)
+            assert read_selection(capture(name))[1][address] == items
+
+    for name, key, change in (("temporary", "expires_at", "2099-01-01T00:00:00Z"),
+                              ("future", "future_control", True)):
+        with monkeypatch.context() as patch:
+            patch.setitem(items[0], key, change)
+            page, _ = read_selection(capture(name + "-prior"))
+            deliver(tmp_path, event, [page])
+            assert read_selection(capture(name))[1][address] == items
