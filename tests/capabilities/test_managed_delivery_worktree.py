@@ -83,9 +83,38 @@ def test_implicit_progress_uses_the_checkout_that_can_settle(steward, tmp_path, 
     assert original.read_text() == "local edit"
 
 
+def _prior_choice_timeout(service, runtime, sid, agent, actor, todos):
+    # A retained pre-isolation attempt. Both the transcript and the native
+    # events predate the independent checkout and must stay unchanged.
+    rows = continuation.native_agent_todos(runtime, actor)
+    choices = {r["todo_id"]: continuation.advancement_turn_id(r) for r in rows if r["todo_id"] in todos}
+    operation = continuation.choice_operation(choices)
+    request = {**service._request(sid, agent, operation), "advancement_choices": choices}
+    store = service.store
+    before = store.accept_managed_turn(sid, client_turn_id="managed." + operation, message="Select a task.",
+                                       origin="native_loopx", loopx_execution=True, loopx_request=request)
+    tid = before.turn["turn_id"]
+    native = {"ok": False, "schema_version": "loopx_turn_execution_v0", "mode": "run_once",
+              "error_code": "lock_acquire_timeout", "effects_scope": "current_invocation",
+              "agent_selection": {"host_invoked": False, "todo_id": None},
+              "effects": {"host_invoked": False, "state_written": False, "scheduler_acknowledged": False,
+                          "quota_spent": False}}
+    for kind, payload in (("agent.phase", {"phase": "manager_context"}), ("manager.context", {}),
+                          ("native_loopx.result", native), ("turn.completed", {})):
+        store.append_event(sid, tid, kind=kind, payload=payload)
+    store.update_turn(sid, tid, status="completed", completed_at="2020-01-01T00:00:00Z", delta_count=0,
+                      response={"native_loopx": native})
+    store.update_session(sid, active_turn_id=None)
+    return store.load_turn(sid, tid)
+
+
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("action", ["implement", "validate"])
-def test_choice_can_pick_repository_work_under_one_long_interval(steward, tmp_path, monkeypatch, provider, action):
+@pytest.mark.parametrize(("action", "migrated"), [
+    ("implement", False), ("validate", False), pytest.param("validate", True, id="after-migration"),
+])
+def test_choice_can_pick_repository_work_under_one_long_interval(
+    steward, tmp_path, monkeypatch, provider, action, migrated,
+):
     from loopx.capabilities.native_chat.codex_adapter import CodexAppServerAdapter
     from loopx.capabilities.native_chat.steward_monitor_pump import pump_managed_session_monitors
 
@@ -104,6 +133,7 @@ def test_choice_can_pick_repository_work_under_one_long_interval(steward, tmp_pa
     guard = continuation._should_run_guard(runtime, goal_id=goal, agent_id=agent, allowed_reply_routes=(),
         workspace=original.parent, turn_host="codex-app-server")
     assert guard["effective_action"] == "normal_run" and guard["selected_todo"]["todo_id"] == first
+    prior = _prior_choice_timeout(service, runtime, sid, agent, actor, {first, second}) if migrated else None
     launches = []
     invoke = CodexAppServerAdapter.start_native_task_turn
 
@@ -126,6 +156,9 @@ def test_choice_can_pick_repository_work_under_one_long_interval(steward, tmp_pa
     settled = finish(runtime, accepted)["response"]["native_loopx"]
     assert settled.get("status") == "committed", settled.get("error") or settled.get("reason")
     assert settled["quota_slot_spend_count"] == 1 and settled["receipt"]["lineage"]["todo_id"] == second
+    if prior:
+        assert accepted["client_turn_id"] == prior["client_turn_id"] + ".precommit-retry"
+        assert store.load_turn(sid, prior["turn_id"]) == prior
     checkout = observed_worktree(store, store.load_session(sid))
     assert checkout and str(checkout) == accepted["loopx_request"]["actor"]["workspace_path"]
     assert original.read_text() == "local edit" and str(original.parent) == actor["workspace_path"]

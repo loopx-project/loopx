@@ -93,8 +93,14 @@ def recovery_probe(
             request["registered_watch"] = watch
         if choices is not None:
             request["advancement_choices"] = choices
-        if actor != request["actor"] or prior.get("loopx_request") != request:
+        if actor != request["actor"]:
             return False
+        if prior.get("loopx_request") != request:
+            # Re-observe the registered checkout. The prior request stays
+            # untouched so the admission owner can compare both identities.
+            original = retained_choice_owner(service.store, service.store.load_session(sid) or {}, actor, prior)
+            if prior.get("loopx_request") != {**request, "actor": original}:
+                return False
         events = service.store.events_after(sid, prior["turn_id"], None)
         kinds = [e.get("kind") for e in events]
         preparing = prior.get("status") == "failed"
@@ -131,6 +137,7 @@ def recovery_probe(
             "delta_count", "upstream_turn_id", "started_at", "first_event_at", "error_code",
         )}
         observed["has_error"] = prior.get("error") is not None
+        observed["automatic_advancement"] = automatic_advancement(prior)
         observed["response"] = None if preparing else {"native_loopx": {k: native[k] for k in (
             "ok", "schema_version", "mode", "status", "result_kind", "replayed", "effects", "effects_scope",
             "error_code", "agent_selection", "receipt", "resume_turn_key", "quota_slot_spend_count",
