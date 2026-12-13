@@ -498,7 +498,8 @@ export function Sidebar({
     const hint = [agent && tags.has(agent.id) ? agent.label : null, thread.worktree ? t('sidebar.inWorktree', thread.worktree.branch) : null, thread.forkedFrom ? t('sidebar.fork') : null, thread.schedule ? t('sidebar.scheduleRun', thread.schedule.name) : null].filter(Boolean).join(' · ');
     // One quiet line per row in every view; the latest words show only while searching.
     const handoff = thread.loopx?.handoff;
-    const managed = handoff?.phase === 'completed';
+    const launch = thread.loopx?.managedLaunch;
+    const managed = handoff ? handoff.phase === 'completed' : launch?.confirmed === true && !!launch.sessionId;
     const detail = query && !managed ? preview : null;
     const back = snoozed(thread);
     const parentDone = Boolean(thread.doneAt) && !inDone;
@@ -545,7 +546,7 @@ export function Sidebar({
             <span className="thread-title">{title}</span>
             {parentDone && <span className="thread-note parent-done">{t('sidebar.parentDone')}</span>}
             {flat && on?.label && <span className="thread-host" title={on.label}>{on.label}</span>}
-            {handoff
+            {handoff || managed
               ? <span className="thread-note">{t(managed ? 'loopx.handoff.managed' : 'loopx.handoff.incomplete')}</span>
               : flat && <span className="thread-dir">{folderName(projectDir(thread).cwd)}</span>}
           </span>

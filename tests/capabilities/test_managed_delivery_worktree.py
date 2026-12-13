@@ -11,7 +11,7 @@ import pytest
 from loopx.capabilities.native_chat import managed_goal_continuation as continuation
 from loopx.capabilities.native_chat.managed_worktree import observed_worktree
 from loopx.repository_identity import workspace_git_environment
-from tests.test_native_steward_private import finish, steward  # noqa: F401
+from tests.test_native_steward_private import finish, steward as steward
 from tests.test_native_steward_turn_host import cli, managed_fixture
 
 
@@ -21,7 +21,7 @@ def git(root, *args):
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
-def test_preparation_rechecks_in_own_checkout_and_resumes_original_host(steward, tmp_path, monkeypatch, provider):
+def test_preparation_rechecks_in_own_checkout_and_resumes_original_host(steward, tmp_path, monkeypatch, provider):  # noqa: F811
     store, runtime, *_ = steward
     runtime.codex_home = tmp_path / "profile"
     runtime.codex_home.mkdir()
@@ -40,6 +40,10 @@ def test_preparation_rechecks_in_own_checkout_and_resumes_original_host(steward,
     registry = json.loads(runtime.registry_path.read_text())
     goal = next(g for g in registry["goals"] if g["id"] == row["goal_id"])
     goal["coordination"]["registered_agents"].append("peer")
+    # Pre-existing workspace ownership is sufficient, even if a later approval
+    # only records one additional path. No second repository grant is required.
+    goal["coordination"]["write_scope"] = [repo.resolve().as_posix() + "/**"]
+    goal["coordination"].pop("checkpointed_boundary_authority", None)
     runtime.registry_path.write_text(json.dumps(registry))
     command = [sys.executable, "-c", "from pathlib import Path; assert Path('managed-source.txt').read_text() == 'ready'"]
     todo = cli(runtime, "todo", "add", "--goal-id", row["goal_id"], "--role", "agent", "--claimed-by", agent,
@@ -110,6 +114,10 @@ def test_preparation_rechecks_in_own_checkout_and_resumes_original_host(steward,
     calls = [json.loads(line) for line in capture.read_bytes()[len(before):].splitlines()]
     assert any(r.get("method") == "thread/resume" and r["params"]["cwd"] == str(checkout)
                and r["params"]["threadId"] == row["upstream_thread_id"] for r in calls)
+    starts = [r["params"] for r in calls if r.get("method") == "turn/start"]
+    assert len(starts) == 1
+    assert starts[0]["sandboxPolicy"] == {"type": "workspaceWrite", "writableRoots": [str(checkout)],
+        "networkAccess": False, "excludeTmpdirEnvVar": True, "excludeSlashTmp": True}
     # A Workbench refresh first reads the directory by registered Goal, even for
     # an agent whose delivery work now runs in its own linked checkout.
     import http.client
@@ -128,6 +136,29 @@ def test_preparation_rechecks_in_own_checkout_and_resumes_original_host(steward,
                 assert reply.status == 200
                 sessions = json.loads(reply.read())["sessions"]
                 assert any(s["session_id"] == sid for s in sessions) == (owner == agent)
+            # Reading one pinned receiver must not enumerate other sessions or open their histories.
+            with monkeypatch.context() as local:
+                local.setattr(store, "list_sessions", lambda **_: pytest.fail("enumerated the directory"))
+                local.setattr(store, "session_snapshot", lambda *_a, **_k: pytest.fail("read history"))
+                address = f"/api/chat/sessions?goal_id={row['goal_id']}&managed_agent_id="
+                for owner, selected in ((agent, sid), ("peer", sid), (agent, "missing")):
+                    conn.request("GET", f"{address}{owner}&session_id={selected}")
+                    reply = conn.getresponse()
+                    payload = json.loads(reply.read())
+                    assert reply.status == 200
+                    rows = payload["sessions"]
+                    if selected == sid and owner == agent:
+                        assert [s["session_id"] for s in rows] == [sid]
+                        assert rows[0]["last_activity_at"] == store.load_session(sid)["last_activity_at"]
+                        assert not {"messages", "turns"}.intersection(rows[0])
+                    else:
+                        assert rows == []
+                for invalid in ("?session_id=" + sid, "?goal_id=g&managed_agent_id=a&session_id=",
+                                f"?goal_id=g&managed_agent_id=a&session_id={sid}&session_id=peer"):
+                    conn.request("GET", "/api/chat/sessions" + invalid)
+                    reply = conn.getresponse()
+                    reply.read()
+                    assert reply.status == 400
             # Moving or substituting the checkout must never silently resume in the primary tree.
             checkout.rename(checkout.with_name("moved"))
             checkout.symlink_to(repo, target_is_directory=True)
@@ -173,7 +204,11 @@ def test_wait_receipt_is_distinct_from_an_empty_queue_and_never_requests_replay(
         {"status": "completed", "response": {"native_loopx": prior}}
         if token.startswith("managed.advancement.choice.") and not token.endswith(".progress.1") else None)
     assert continuation.advance_idle_session(service, actor) is None
-    assert continuation.continuation_status(service.controller, actor)["state"] == "retained_wait"
+    observed = continuation.continuation_status(service.controller, actor)
+    assert observed["state"] == "retained_wait" and "task_read_only" not in observed
+    prior["task_read_only"] = True
+    assert continuation.advance_idle_session(service, actor) is None
+    assert continuation.continuation_status(service.controller, actor)["task_read_only"] is True
     prior["receipt"]["lineage"]["agent_id"] = "other"
     assert continuation.advance_idle_session(service, actor) is None
     assert continuation.continuation_status(service.controller, actor)["state"] != "retained_wait"

@@ -2,6 +2,7 @@ import {
   buildManagerTurnEventsPath,
   parseManagerActiveTurn,
   parseManagerHistory,
+  type ChatImage,
   type ManagerActiveTurn,
 } from './manager';
 import { loopxApiPath } from './host-url';
@@ -130,8 +131,9 @@ function parseOriginalRow(row: Row, goalId: string, agentId: string, instance: s
   };
 }
 
-async function get(path: string, token: string | undefined, signal: AbortSignal, hostId?: string | null): Promise<Row> {
+async function get(path: string, token: string | undefined, signal: AbortSignal, hostId?: string | null, legacyPath?: string): Promise<Row> {
   const response = await fetch(loopxApiPath(path, hostId), { headers: { Authorization: `Bearer ${token ?? ''}` }, signal });
+  if (response.status === 400 && legacyPath && !signal.aborted) return get(legacyPath, token, signal, hostId);
   if (!response.ok) throw new Error('Core conversation read failed');
   const result: unknown = await response.json();
   if (!object(result) || result.ok !== true) throw new Error('Invalid Core reply');
@@ -144,9 +146,14 @@ function matches(row: unknown, goalId: string, agentId: string, instance: string
     && row.session_mode === 'managed_runtime' && row.status !== 'closed';
 }
 
-export async function originalConversations(goalId: string, agentId: string, token: string | undefined, signal: AbortSignal, hostId?: string | null) {
+export async function originalConversations(
+  goalId: string, agentId: string, token: string | undefined, signal: AbortSignal,
+  hostId?: string | null, sessionId?: string,
+) {
   const query = new URLSearchParams({ goal_id: goalId, managed_agent_id: agentId });
-  const result = await get(`${base}?${query}`, token, signal, hostId);
+  const directory = `${base}?${query}`;
+  if (sessionId) query.set('session_id', sessionId);
+  const result = await get(`${base}?${query}`, token, signal, hostId, sessionId ? directory : undefined);
   const instance = result.goal_instance_id;
   if (result.schema_version !== 'loopx_chat_session_list_v1' || result.goal_id !== goalId || result.managed_agent_id !== agentId
     || !(instance === null || typeof instance === 'string' && instance.length > 0) || !Array.isArray(result.sessions)) {
@@ -202,7 +209,7 @@ export async function originalHistory(target: OriginalConversation, token: strin
 /** A visible reader checks the small directory before downloading a changed transcript. */
 export async function readOriginalHistory(target: OriginalConversation, token: string | undefined, signal: AbortSignal, previousRevision?: string | null) {
   // Registration or the Goal lifetime can change between opening the list and selecting a row.
-  const current = await originalConversations(target.goalId, target.agentId, token, signal);
+  const current = await originalConversations(target.goalId, target.agentId, token, signal, undefined, target.sessionId);
   const row = current.find(row => row.sessionId === target.sessionId && row.instance === target.instance);
   if (!row) throw new OriginalSessionUnavailableError('Session no longer registered');
   const rowRevision = row.transcriptRevision ?? null;
@@ -213,7 +220,8 @@ export async function readOriginalHistory(target: OriginalConversation, token: s
   const snapshotRevision = parseTranscriptRevision(snapshot.session.transcript_revision);
   const activeTurn: ManagerActiveTurn | null = parseManagerActiveTurn(target.sessionId, snapshot);
   return {
-    messages: parseManagerHistory(snapshot.messages),
+    imagesEnabled: snapshot.session.steering_images === true,
+    messages: parseManagerHistory(snapshot.messages, snapshot.session.steering_images === true),
     transcriptRevision: snapshotRevision ?? rowRevision,
     updatedAt: row.updatedAt,
     activeTurn,
@@ -484,6 +492,8 @@ export async function configureManagedContinuation(
   };
 }
 
+export class OriginalSteerRefused extends Error {}
+
 /** Steer an active Core turn in place via `POST /api/chat/sessions/:sid/turns/:tid/steer`. */
 export async function steerOriginalTurn(
   target: OriginalConversation,
@@ -492,6 +502,7 @@ export async function steerOriginalTurn(
   message: string,
   clientIngressId: string,
   signal: AbortSignal,
+  attachments?: ChatImage[],
 ): Promise<{ turnId: string; status: string; created: boolean }> {
   const path = `${base}/${encodeURIComponent(target.sessionId)}/turns/${encodeURIComponent(turnId)}/steer`;
   const res = await fetch(loopxApiPath(path), {
@@ -501,20 +512,21 @@ export async function steerOriginalTurn(
       Authorization: `Bearer ${token ?? ''}`,
       'Content-Type': 'application/json',
     },
-    body: JSON.stringify({ message, client_ingress_id: clientIngressId }),
+    body: JSON.stringify({ message, client_ingress_id: clientIngressId, ...(attachments?.length ? { attachments } : {}) }),
   });
   const payload: unknown = await res.json().catch(() => null);
   if (!res.ok || !object(payload) || payload.ok !== true) {
     const err = object(payload) && typeof payload.error === 'string' && payload.error.trim()
       ? payload.error.trim()
       : 'Could not steer active turn';
+    if (object(payload) && payload.delivery_state === 'not_delivered') throw new OriginalSteerRefused(err);
     throw new Error(err);
   }
-  return {
-    turnId: typeof payload.turn_id === 'string' && payload.turn_id ? payload.turn_id : turnId,
-    status: typeof payload.status === 'string' ? payload.status : 'delivered',
-    created: payload.created !== false,
-  };
+  if (payload.session_id !== target.sessionId || payload.turn_id !== turnId ||
+      payload.client_ingress_id !== clientIngressId || payload.status !== 'delivered') {
+    throw new Error('Unconfirmed steering receipt');
+  }
+  return { turnId, status: payload.status, created: payload.created !== false };
 }
 
 export interface OriginalOarStatus {

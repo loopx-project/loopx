@@ -15,6 +15,7 @@ import time
 from typing import Protocol, TypeVar
 
 from ...chat_store import scheduled_task_completion_request
+from ...control_plane.effect_runtime import effect_runtime_request_scope
 from ...control_plane.projects.registry_codec import load_registry
 from ...control_plane.scheduler.monitor_todo import monitor_todo_is_due, monitor_todo_next_due_at
 from ...registry import registry_goals
@@ -540,6 +541,8 @@ def _process_steward_binding(
         _schedule_soonest_monitor_backoff(cache, binding_id, todos)
 
 
+# Pin the runtime for one session only. Other agents and later ticks resolve independently.
+@effect_runtime_request_scope()
 def _process_managed_session(
     controller: StewardControllerProtocol,
     session: Mapping[str, object],

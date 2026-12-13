@@ -4,6 +4,7 @@ import asyncio
 import inspect
 import json
 import subprocess
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -11,7 +12,7 @@ import pytest
 
 from loopx import goal_mode_mcp
 from loopx import cli as loopx_cli
-from loopx.claude_goal_mode.hooks.goal_state import goal_context as claude_context
+from loopx.hosts.claude_goal_mode.hooks.goal_state import goal_context as claude_context
 from loopx.goal_mode_mcp import (
     GoalModeMCPConfig,
     GoalModeMCPControlPlane,
@@ -26,26 +27,26 @@ from loopx.control_plane.projects.registry_codec import (
     source_session_registry_transaction,
 )
 from loopx.file_lock import exclusive_cross_runtime_file_lock
-from loopx.kunluncode_goal_mode import cli
-from loopx.kunluncode_goal_mode.app_server import (
+from loopx.hosts.kunluncode_goal_mode import cli
+from loopx.hosts.kunluncode_goal_mode.app_server import (
     NATIVE_GOAL_MODES,
     KunlunAppServerError,
     native_goal_success,
     stable_text_digest,
 )
-from loopx.kunluncode_goal_mode.context import (
+from loopx.hosts.kunluncode_goal_mode.context import (
     goal_context as kunluncode_context,
     write_binding,
 )
-from loopx.kunluncode_goal_mode.control_plane import LoopXControlPlane
-from loopx.kunluncode_goal_mode.guards import (
+from loopx.hosts.kunluncode_goal_mode.control_plane import LoopXControlPlane
+from loopx.hosts.kunluncode_goal_mode.guards import (
     NATIVE_CONTROLLER_AGENT_ENV,
     NATIVE_CONTROLLER_ENV,
     NATIVE_CONTROLLER_GOAL_ENV,
     guard_native_controller_writeback,
     native_controller_cli_write_block,
 )
-from loopx.kunluncode_goal_mode.runtime import (
+from loopx.hosts.kunluncode_goal_mode.runtime import (
     RUNTIME_STATE_SCHEMA_VERSION,
     KunlunNativeGoalRuntimeError,
     build_native_goal_objective,
@@ -567,6 +568,34 @@ def test_installer_registers_only_the_owned_global_mcp_entry(
             str(cli.MCP_SCRIPT),
         ]
     ]
+
+
+@pytest.mark.parametrize("prefix", ["loopx", "loopx/hosts"])
+def test_install_migrates_managed_script_to_canonical_path(
+    monkeypatch: pytest.MonkeyPatch, prefix: str,
+) -> None:
+    entry = {
+        "name": cli.MCP_SERVER_NAME,
+        "command": "python",
+        "args": [f"/release/{prefix}/kunluncode_goal_mode/server.py"],
+    }
+    calls: list[list[str]] = []
+    monkeypatch.setattr(cli.shutil, "which", lambda name: name)
+    monkeypatch.setattr(cli, "_compatible_python", lambda _: True)
+    monkeypatch.setattr(cli, "_configured_mcp_servers", lambda _: [entry])
+
+    def capture(command: list[str]) -> subprocess.CompletedProcess[str]:
+        calls.append(command)
+        return subprocess.CompletedProcess(command, 0, "", "")
+
+    monkeypatch.setattr(cli, "_run", capture)
+    cli.install_mcp(python=sys.executable, dry_run=True, replace=False)
+    assert not calls
+    cli.install_mcp(python=sys.executable, dry_run=False, replace=False)
+    assert calls[0] == ["kunluncode", "mcp", "remove", cli.MCP_SERVER_NAME]
+    assert calls[1][1:3] == ["mcp", "add"]
+    assert calls[1][-1] == str(Path(cli.__file__).with_name("server.py"))
+    assert Path(calls[1][-1]).parts[-4:] == ("loopx", "hosts", "kunluncode_goal_mode", "server.py")
 
 
 def test_provisioner_installs_matching_distribution_outside_a_checkout(
@@ -1128,7 +1157,7 @@ def _native_todo(*, claimed: bool = False) -> dict[str, object]:
         "todo_id": "todo-native-1",
         "text": "Implement and verify the native Goal Pro adapter.",
         "claimed_by": "kunlun" if claimed else "",
-        "required_write_scopes": ["loopx/kunluncode_goal_mode/**"],
+        "required_write_scopes": ["loopx/hosts/kunluncode_goal_mode/**"],
     }
 
 

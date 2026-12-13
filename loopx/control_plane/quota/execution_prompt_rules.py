@@ -290,11 +290,11 @@ AUTONOMOUS_REPLAN_SUCCESSOR_RULE = (
     'with path_delta_mode=material_replan, agent_vision.state="no_followup", and '
     'path_delta.outcome="stop" only when all Goal acceptance requirements are satisfied '
     'or exhausted; otherwise leave replan_successor_json="". Keep '
-    "replan_successor_json.text concise (<= 600 chars), and whenever agent_vision_json "
-    "modifies any durable vision field (vision_summary, role_scope, success_bar, "
-    'non_goals), include path_delta with schema_version="goal_path_delta_v0" and '
-    'outcome="replan" (or omit agent_vision_json and set vision_unchanged_reason when '
-    "vision is unchanged)."
+    "replan_successor_json.text concise (<= 600 chars). Reuse the checkpoint via "
+    "vision_unchanged_reason when sufficient. A fresh agent_vision_json replaces "
+    "the packet. For continue/no_change preserve durable vision_patch fields, "
+    "including acceptance_summary. Editing or dropping one requires "
+    "path_delta_mode=material_replan with goal_path_delta_v0 outcome=replan."
 )
 
 PROGRESS_OBSERVATION_RULE = (
@@ -328,20 +328,27 @@ STRUCTURED_EXECUTION_PROFILE_EVIDENCE_RULE = (
 )
 
 
-def build_codex_material_result_instructions() -> tuple[str, ...]:
-    """Assemble Codex CLI material-result instructions from shared canonical rules."""
+SELECTED_TODO_RESULT_RULE = (
+    "Use validated_completion when all selected Todo requirements are met. "
+    "For verified partial work use validated_progress and name the remaining check or iteration in next_action."
+)
+
+
+def build_codex_material_result_instructions(
+    checked: Mapping[str, Any] | None = None,
+) -> tuple[str, ...]:
+    """Use Core's dispatch decision. Historical envelopes lack this check."""
     return (
-        "Return only the schema-constrained result. Use validated_completion when the "
-        "selected Todo's full requirements are met; the adapter runs its declared "
-        "completion validation and durably completes it before accountable writeback. "
-        "Use validated_progress for partial work; progress alone never completes a Todo. "
+        f"Return only the schema-constrained result. {SELECTED_TODO_RESULT_RULE} "
+        "For completion the adapter validates and durably closes the Todo before writeback. "
         "Neither result proves Goal closure. For validated_progress, validated_completion, "
         "repair_required, or replan_required, fill every material field with public-safe evidence.",
         EXECUTION_PROFILE_EVIDENCE_RULE,
         PUBLIC_SAFE_HOST_RESULT_EVIDENCE_GUIDANCE,
         MATERIAL_PATH_DELTA_MODE_RULE,
         UNCHANGED_PATH_DELTA_MODE_RULE,
-        AUTONOMOUS_REPLAN_SUCCESSOR_RULE,
+        AUTONOMOUS_REPLAN_SUCCESSOR_RULE if checked is None or checked["replan_admitted"]
+        else 'Leave replan_successor_json="" on ordinary work Turns.',
         PROGRESS_OBSERVATION_RULE,
     )
 
@@ -357,14 +364,10 @@ def build_structured_result_schema_rules(
     *, allow_completion: bool, has_execution_profile: bool, include_replan_rules: bool = True,
 ) -> str:
     """Assemble structured-host JSON output-schema rules from shared canonical rules."""
-    replan_fields = (
-        f"- progress_observation_json (material results): {PROGRESS_OBSERVATION_RULE}\n"
+    replan_field = (
         f"- replan_successor_json (Todo-less autonomous_replan, optional): {AUTONOMOUS_REPLAN_SUCCESSOR_RULE}\n"
         if include_replan_rules
-        else (
-            f"- progress_observation_json (material results): {PROGRESS_OBSERVATION_RULE}\n"
-            "- replan_successor_json (optional): omit or empty on ordinary work Turns.\n"
-        )
+        else "- replan_successor_json (optional): omit or empty on ordinary work Turns.\n"
     )
     return (
         "When finished, return only one JSON object (no Markdown fence) with "
@@ -381,7 +384,9 @@ def build_structured_result_schema_rules(
         f"- delivery_outcome (material results): {' | '.join(_SETTLEABLE_DELIVERY_OUTCOME_CHOICES)} (surface_only cannot settle)\n"
         "- vision_unchanged_reason: why a material result's goal path is unchanged "
         "(<=240 chars)\n"
-        + replan_fields
+        f"- progress_observation_json (material results): {PROGRESS_OBSERVATION_RULE}\n"
+        + replan_field
+        + (SELECTED_TODO_RESULT_RULE + "\n" if allow_completion else "")
         + "For material result kinds (validated_progress, repair_required, and "
         + ("validated_completion, " if allow_completion else "")
         + "replan_required), describe the path outcome. "

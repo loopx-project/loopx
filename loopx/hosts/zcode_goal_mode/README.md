@@ -5,6 +5,10 @@ and an opt-in provider for one managed CLI native Goal. Native execution is off
 until the user binds and starts it. Selecting a host or installing skills does
 not start a process, run a model, or enable Automations.
 
+Python callers must import `loopx.hosts.zcode_goal_mode` and use
+`python -m loopx.hosts.zcode_goal_mode.bridge` for direct bridge calls.
+The former top-level package has been removed.
+
 ## Existing skill entry
 
 ```bash

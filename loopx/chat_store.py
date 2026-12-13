@@ -99,7 +99,7 @@ def public_chat_turn(turn: dict[str, Any] | None) -> dict[str, Any] | None:
         return None
     reserved = scheduled_task_completion_request(turn) is not None
     return {key: value for key, value in turn.items()
-            if key != "_acceptance" and (key != "response" or not reserved)}
+            if key not in ("_acceptance", "_automatic_continuation") and (key != "response" or not reserved)}
 
 
 def utc_now() -> str:
@@ -1100,6 +1100,7 @@ class ChatSessionStore(ChatEventStreamMixin, ChatIngressStore):
         display_message: str | None = None,
         loopx_execution: bool = False,
         loopx_request: dict[str, object] | None = None,
+        automatic_continuation: bool | None = None,
     ) -> AcceptedManagedTurn:
         session_token = _opaque_id(session_id, field="session_id")
         client_id = _opaque_id(client_turn_id, field="client_turn_id")
@@ -1189,6 +1190,10 @@ class ChatSessionStore(ChatEventStreamMixin, ChatIngressStore):
                     "delta_count": 0,
                     "sse_reconnect_count": 0,
                     **({"loopx_execution": True, "loopx_request": loopx_request} if loopx_execution else {}),
+                    # Server provenance belongs to the first submission. A replay
+                    # returns the original Turn without reclassifying it.
+                    **({"_automatic_continuation": automatic_continuation}
+                       if loopx_execution and automatic_continuation is not None else {}),
                     "_acceptance": {
                         "schema_version": CHAT_TURN_ACCEPTANCE_CAPSULE_SCHEMA,
                         "phase": "prepared",
@@ -1397,6 +1402,39 @@ class ChatSessionStore(ChatEventStreamMixin, ChatIngressStore):
     def load_turn(self, session_id: str, turn_id: str) -> dict[str, Any] | None:
         payload = _read_json(self._turn_path(session_id, turn_id))
         return payload if payload.get("schema_version") == CHAT_TURN_SCHEMA_VERSION else None
+
+    def previous_reply_turn(
+        self, session_id: str, *, before_turn_id: str | None = None,
+    ) -> dict[str, Any] | None:
+        """Locate one adjacent Turn. The bounded journal tail is only an index."""
+        try:
+            with (self._session_dir(session_id) / "messages.jsonl").open("rb") as stream:
+                offset = max(0, stream.seek(0, 2) - 512 * 1024)
+                stream.seek(offset)
+                data = stream.read(512 * 1024 + 1)
+            if len(data) > 512 * 1024 or not data.endswith(b"\n"):
+                return None
+            lines = data[:-1].split(b"\n")
+            if offset:
+                del lines[:1]  # May start inside a record.
+            rows = decode_chat_journal(lines, strict=True)
+            end = len(rows)
+            if before_turn_id is not None:
+                # Stop at the request, including when the later Turn failed.
+                end = next((i for i, row in enumerate(rows) if row.get("turn_id") == before_turn_id), 0)
+                if not end or rows[end].get("role") != "user":
+                    return None
+            if not end or rows[end - 1].get("role") != "agent":
+                return None
+            turn_id = rows[end - 1].get("turn_id")
+            if not isinstance(turn_id, str) or not turn_id:
+                return None
+            turn = self.load_turn(session_id, turn_id)
+            if turn and turn.get("turn_id") == turn_id and turn.get("session_id") == session_id:
+                return turn
+        except (OSError, ValueError, RecursionError):
+            return None
+        return None
 
     def native_result(self, session_id: str, turn_id: str) -> dict[str, Any]:
         """Private provider facts, outside public Turn/event projections."""

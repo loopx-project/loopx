@@ -36,7 +36,25 @@ test('selecting a sibling verifies its registration and requests only its histor
     return Response.json(reads.length === 1 ? directory : snapshot);
   });
   assert.deepEqual((await originalHistory(target, undefined, signal)).map(row => row.text), ['Only the selected history']);
-  assert.deepEqual(reads, ['/api/loopx/api/chat/sessions?goal_id=goal&managed_agent_id=writer', '/api/loopx/api/chat/sessions/second']);
+  assert.deepEqual(reads, ['/api/loopx/api/chat/sessions?goal_id=goal&managed_agent_id=writer&session_id=second',
+    '/api/loopx/api/chat/sessions/second']);
+});
+
+test('an older Core can reject the selector, but access errors do not widen the directory request', async t => {
+  const reads: string[] = [];
+  let status = 400;
+  t.mock.method(globalThis, 'fetch', async (url: string) => {
+    reads.push(url);
+    if (url.includes('session_id=')) return new Response('', { status });
+    return Response.json(url.includes('?') ? directory : snapshot);
+  });
+  const scope = '/api/loopx/api/chat/sessions?goal_id=goal&managed_agent_id=writer';
+  assert.equal((await originalHistory(target, undefined, signal)).length, 1);
+  assert.deepEqual(reads, [scope + '&session_id=second', scope, '/api/loopx/api/chat/sessions/second']);
+  status = 403;
+  reads.length = 0;
+  await assert.rejects(originalHistory(target, undefined, signal));
+  assert.deepEqual(reads, [scope + '&session_id=second']);
 });
 
 test('a visible reader keys polling on transcript_revision, fetches when updated_at is unchanged, and falls back when revision is absent', async t => {
@@ -1020,7 +1038,8 @@ test('OriginalConversations streams active turns live via SSE, steers running tu
         }, { status: 202 });
       }
       if (url.endsWith('/turns/turn-live-99/steer')) {
-        return Response.json({ ok: true, turn_id: 'turn-live-99', status: 'delivered', created: true });
+        return Response.json({ ok: true, session_id: 'second', client_ingress_id: body.client_ingress_id,
+          turn_id: 'turn-live-99', status: 'delivered', created: true });
       }
     }
     if (url.includes('/turns/turn-live-99/events')) {

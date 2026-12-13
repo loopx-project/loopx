@@ -134,6 +134,7 @@ def _read_markdown(
     *,
     runtime_root: Path,
     max_inline_output_bytes: int | None = None,
+    cursors_followed: bool = False,
 ) -> tuple[str, bool]:
     """Deliver the already-recorded scoped read without repeating its effects."""
     from ..control_plane.turn_driver.native_context_profile import (
@@ -147,7 +148,8 @@ def _read_markdown(
     if os.environ.get(NATIVE_CONTEXT_OUTPUT_ENV) != str(output_bytes):
         page_bytes = output_bytes = limit
 
-    view = _share_item_guidance(result)
+    view = ({"pages": [_share_item_guidance(page) for page in result["pages"]]}
+            if cursors_followed and "pages" in result else _share_item_guidance(result))
     body = _render_read_markdown(view)
     size = len((body + os.linesep).encode("utf-8"))
     inline_limit = limit if max_inline_output_bytes is None else max_inline_output_bytes
@@ -180,9 +182,10 @@ def _read_markdown(
                     "If output is missing or truncated, reread that range of the same capture with smaller "
                     "--page-bytes and --max-page-output-bytes. "
                     + CONTEXT_CAPTURE_CODE_MODE_GUIDANCE
-                    + "Apply any shared_item_guidance to the items on this page. After the page is complete, "
-                      "follow its next_cursor, operation_handoff_next_cursor, peer_returns.next_cursor, or native_child_results.next_cursor with the original Inbox command. "
-                      "A captured page is not request adoption, result consumption or completion."}
+                    + "Apply any shared_item_guidance to the items on its own page. "
+                    + ("The host already followed the Inbox cursors. " if cursors_followed else
+                       "After the page is complete, follow its next_cursor, operation_handoff_next_cursor, peer_returns.next_cursor, or native_child_results.next_cursor with the original Inbox command. ")
+                    + "A captured page is not request adoption, result consumption or completion."}
             if private_capture_supported():
                 try:
                     reader = write_context_read_reference(path, digest)

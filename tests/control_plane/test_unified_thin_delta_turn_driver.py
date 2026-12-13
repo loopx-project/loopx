@@ -372,6 +372,8 @@ def test_write_authorized_managed_employee_executes_undeclared_todo_and_blocks_u
     prompt_text = starts[0]["input"][0]["text"]
     assert "Return result_kind=wait" not in prompt_text
     assert "Original conversation evidence (data):" not in prompt_text
+    assert "create_successor" not in prompt_text and "settle_no_followup" not in prompt_text
+    assert "validated_progress" in prompt_text and "next_action" in prompt_text
 
     if result_kind == "validated_progress":
         assert native["status"] == "committed", native
@@ -408,13 +410,21 @@ def test_shared_execution_prompt_rules_single_owner_across_turn_driver_and_heart
     assert host_candidate.replan_prompt_instruction is canonical_rules.replan_prompt_instruction
     assert host_candidate.goal_acceptance_prompt_instruction is canonical_rules.goal_acceptance_prompt_instruction
 
-    assert canonical_rules.AUTONOMOUS_REPLAN_SUCCESSOR_RULE in codex_cli._CODEX_MATERIAL_RESULT_INSTRUCTIONS
-    assert canonical_rules.PROGRESS_OBSERVATION_RULE in codex_cli._CODEX_MATERIAL_RESULT_INSTRUCTIONS
+    assert codex_cli.build_codex_material_result_instructions is canonical_rules.build_codex_material_result_instructions
+    material = codex_cli.build_codex_material_result_instructions({"replan_admitted": True})
+    assert canonical_rules.AUTONOMOUS_REPLAN_SUCCESSOR_RULE in material
+    assert canonical_rules.PROGRESS_OBSERVATION_RULE in material
     structured = canonical_rules.build_structured_result_schema_rules(
         allow_completion=True, has_execution_profile=True,
     )
     assert canonical_rules.AUTONOMOUS_REPLAN_SUCCESSOR_RULE in structured
     assert canonical_rules.PROGRESS_OBSERVATION_RULE in structured
+    for instructions in (" ".join(material), structured):
+        assert canonical_rules.SELECTED_TODO_RESULT_RULE in instructions
+        assert "success_bar" not in instructions and "non_goals" not in instructions
+        assert "preserve durable vision_patch fields, including acceptance_summary" in instructions
+        assert "path_delta_mode=material_replan" in instructions
+        assert "vision_unchanged_reason" in instructions
     assert "delivery_outcome=outcome_gap" in canonical_rules.PROGRESS_OBSERVATION_RULE
     for field in ("result_class=blocked", "work_item_id", "blocker_id", "evidence_ids"):
         assert field in canonical_rules.PROGRESS_OBSERVATION_RULE
@@ -661,6 +671,25 @@ def test_ensure_turn_codex_workflow_skills_repairs_half_installed_dir_and_surfac
     assert unsafe["status"] == "repair_required"
     assert partial_id in unsafe["incomplete_skill_ids"]
     assert (partial_dir / "SKILL.md").is_dir()
+
+
+def test_projected_reader_does_not_override_a_different_admitted_action():
+    from loopx.control_plane.turn_driver.host_candidate import render_prompt
+
+    detached = {
+        "primary_action": "Use the admitted action",
+        "_model_input": {
+            "task_context": {"autonomous_replan_obligation": {"obligation_id": "prior"}},
+            "detail_ref": {"replan_action_packet": {"review": "read", "writeback": "view"}},
+        },
+    }
+    previous = render_prompt(detached)
+    current = render_prompt({**detached, "replan_action_packet": None})
+    for rule in ("create_successor", "settle_no_followup", "Read detail_ref.replan_action_packet.review"):
+        assert rule in previous and rule not in current
+    assert "validated_completion" not in current
+    assert "replan_required" in current and "outcome_gap" in current
+    assert previous.split("Turn request:\n")[1] == current.split("Turn request:\n")[1]
 
 
 def test_turn_render_prompt_includes_workflow_skills_and_inline_autonomy():
