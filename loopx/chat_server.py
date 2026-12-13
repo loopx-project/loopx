@@ -790,8 +790,8 @@ class ChatRequestHandler(
                                 loader(sid, tid) if callable(loader := getattr(store, "load_turn", None)) else None
                             ),
                         ))))
-            if ("session" in payload and is_loopback_host(str(self.server.server_address[0]))
-                    and supports_steering_images(session)):
+            if ("session" in payload and supports_steering_images(session)
+                    and is_loopback_host(str(self.server.server_address[0]))):
                 payload["session"] = {**payload["session"], "steering_images": True}
             if markers and "session" in payload:
                 payload["session"] = media.summary(payload["session"], markers)
@@ -1676,10 +1676,10 @@ class ChatRequestHandler(
         with effect_runtime_request_scope():
             if self._dispatch_chat_queue(path, apply=False):
                 return
+            if len(parts) == 5 and parts[:3] == ["api", "chat", "sessions"] and parts[4] == "native-turn":
+                return self._managed_native_turn(parts[3])
         if len(parts) == 5 and parts[:3] == ["api", "chat", "sessions"] and parts[4] == "oar-status":
             return self._session_oar_status(parts[3])
-        if len(parts) == 5 and parts[:3] == ["api", "chat", "sessions"] and parts[4] == "native-turn":
-            return self._managed_native_turn(parts[3])
         if len(parts) == 5 and parts[:3] == ["api", "chat", "sessions"] and parts[4] == "loopx":
             return handle_loopx_request(self, parts[3])
         if len(parts) == 4 and parts[:3] == ["api", "chat", "sessions"]:
