@@ -1,5 +1,6 @@
 /** Receipt qualification and ordered next-work decisions. Journal recovery is
  * composed, not replaced: neither decision dispatches a host or settles a Turn. */
+import { isDeepStrictEqual } from "node:util";
 import { EffectRuntimeRequestError } from "../effect_runtime_errors.ts";
 import { settlementIdentityFromPlan } from "../effect_program.ts";
 import { jsonObject, type JsonObject } from "../runtime_decode.ts";
@@ -163,7 +164,8 @@ function progressHistory(params: JsonObject): JsonObject {
     requireThat(!turns.has(key), "progress history cannot reuse a Turn");
     turns.add(key);
     if (receipt.result_kind === "wait" || receipt.result_kind === "user_action_required") {
-      requireThat(index === runs.length - 1 && originalScheduledExecution(run, bounds.lineage) && unspentStop(run),
+      requireThat(index === runs.length - 1 && originalScheduledExecution(run, bounds.lineage)
+        && unspentStop(run, params.stop_observation),
         "only a verified final stop may describe a retained wait");
     } else {
       requireThat((receipt.result_kind === "validated_progress" || receipt.result_kind === "replan_required")
@@ -443,18 +445,41 @@ function originalScheduledExecution(result: JsonObject, actor: JsonObject): bool
       || origin.agent_id !== actor.agent_id || origin.goal_id !== actor.goal_id || effects.host_invoked !== true);
 }
 
-function unspentStop(result: JsonObject): boolean {
+/** The outer invocation may persist a selection or a local hook even
+ * when the task stopped before writeback. Consult that exact journal,
+ * never change the invocation's effects or grant another task attempt. */
+function stoppedBeforeWriteback(result: JsonObject, evidence: unknown): boolean {
+  const observed = object(evidence), inspection = object(observed.inspection);
+  const recorded = object(inspection.recorded_effects), receipt = object(result.receipt);
+  const source = object(receipt.lineage);
+  const binding = settlementIdentityFromPlan({settlement_plan: {identity: observed.identity}}).value;
+  return inspection.schema_version === "loopx_turn_journal_inspection_v1"
+    && inspection.journal_consistent === true && inspection.replay_legal === true
+    && inspection.journal_status === "stopped" && inspection.turn_key_matches === true
+    && inspection.goal_matches === true && inspection.owner_matches === true
+    && recorded.host_invoked === true && recorded.state_written === false
+    && recorded.quota_spent === false && recorded.scheduler_acknowledged === false
+    && isDeepStrictEqual(observed.receipt, receipt) && observed.turn_key === receipt.turn_key
+    && binding != null && binding.goal_id === source.goal_id && binding.agent_id === source.agent_id
+    && binding.effect_id === receipt.settlement_effect_id && binding.turn_instance_id === observed.request_instance
+    && (binding.binding_kind === "todo" && binding.todo_id === source.todo_id
+      || binding.binding_kind === "autonomous_replan" && source.todo_id === ""
+        && binding.replan_obligation_id === source.replan_obligation_id);
+}
+
+function unspentStop(result: JsonObject, evidence: unknown): boolean {
   const receipt = object(result.receipt), effects = object(result.effects);
   return result.status === "stopped" && result.quota_slot_spend_count === 0
-    && effects.state_written === false && effects.quota_spent === false && effects.scheduler_acknowledged === false
-    && object(receipt.commit_eligibility).writeback === false && object(receipt.commit_eligibility).quota_spend === false;
+    && effects.quota_spent === false && effects.scheduler_acknowledged === false
+    && object(receipt.commit_eligibility).writeback === false && object(receipt.commit_eligibility).quota_spend === false
+    && (effects.state_written === false || effects.state_written === true && stoppedBeforeWriteback(result, evidence));
 }
 
 function scheduledReceipt(params: JsonObject, decision: JsonObject, fresh: JsonObject, actor: JsonObject,
   requestedObligation: unknown, waitCount: number | null): JsonObject {
   const result = object(params.execution), receipt = object(result.receipt), origin = object(receipt.lineage);
   if (!originalScheduledExecution(result, actor)) return {};
-  const stopped = unspentStop(result);
+  const stopped = unspentStop(result, params.stop_observation);
   if (fresh.route === "replan_required") {
     const obligation = object(decision.replan_action_packet).obligation_id;
     if (!stopped || result.result_kind !== "wait"

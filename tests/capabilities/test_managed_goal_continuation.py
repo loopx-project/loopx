@@ -1116,7 +1116,7 @@ def test_limit_requires_the_whole_progress_history_without_another_quota_read(mi
         retained = []
         assert continuation._next_advancement(
             store, actor, base=base, todo_ids=set(ids), max_turns=3, on_limit=limits.append,
-            on_retained=lambda op, _, full: retained.append((op, full)),
+            on_retained=lambda op, _, full, proof: retained.append((op, full)),
             decision_for=lambda *_: pytest.fail("A full history must never request new work"),
         ) is None
         assert retained == [(base + ".progress.2", True)] * len(limits)

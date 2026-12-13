@@ -25,8 +25,8 @@ from .managed_retry import (
     ADVANCEMENT_PROGRESS_STEP_PREFIX, Recover, automatic_advancement, choice_operation,
     completed_native_execution as _completed_native_execution,
     direct_progress_in_gap, held_choice_ids, next_replan_attempt, progress_after_failed_start,
-    recovery_probe, retained_choice_owner,
-    retry_candidate, scheduled_followup,
+    progress_after_failed_choice, recovery_probe, retained_choice_owner,
+    retry_candidate, scheduled_followup, stopped_turn_observation, owned_choice_execution,
 )
 from .steward_followup_reconcile import has_no_turn_delivery_effects, has_steward_delivery_output
 from .steward_commands import native_agent_todos, native_command, native_goal_source
@@ -578,7 +578,8 @@ def _pending_replan(
 
 def _next_advancement(
     store: Any, actor: dict[str, Any], *, base: str, todo_ids: set[str],
-    on_retained: Callable[[str, Mapping[str, Any], bool], None] | None = None,
+    on_retained: Callable[[str, Mapping[str, Any], bool, Mapping[str, Any] | None], None] | None = None,
+    controller: Any = None, choices: Mapping[str, str] | None = None,
     decision_for: Callable[[str, str], Mapping[str, Any] | None],
     on_wait: Callable[[bool], None] | None = None,
     on_limit: Callable[[int], None] | None = None,
@@ -626,20 +627,22 @@ def _next_advancement(
         if result and result.get("ok") is False:
             from .managed_progress import recovered_progress
             result = recovered_progress(store, turn)
-        if result is None:
-            if len(todo_ids) != 1:
-                return None
-            requested = next(iter(todo_ids))
+        substituted = result is None
+        if substituted:
             key = f"{base}{ADVANCEMENT_PROGRESS_STEP_PREFIX}{i}" if i else base
-            result = progress_after_failed_start(store, actor, requested, key, first, turn, following)
-            if result is None:
-                return None
-            recovered.add(requested)
+            if choices and controller is not None and first is turn:
+                result = progress_after_failed_choice(controller, store, actor, choices, key, turn, following)
+            elif len(todo_ids) == 1:
+                result = progress_after_failed_start(store, actor, next(iter(todo_ids)), key, first, turn, following)
+        if result is None:
+            return None
         receipt = result.get("receipt")
         lineage = receipt.get("lineage") if isinstance(receipt, Mapping) else None
         tid = lineage.get("todo_id") if isinstance(lineage, Mapping) else None
         if not isinstance(lineage, Mapping) or not isinstance(tid, str) or tid not in todo_ids:
             return None
+        if substituted:
+            recovered.add(tid)
         if (result.get("result_kind") == "wait" and lineage.get("agent_id") == actor.get("agent_id")
                 and lineage.get("goal_id") == actor.get("goal_id")):
             newer = _progress_after_wait(store, actor, tid, turn, following)
@@ -650,6 +653,14 @@ def _next_advancement(
         selected.add(tid)
         final_todo = tid
 
+    index = len(attempts) - 1
+    previous = f"{base}{ADVANCEMENT_PROGRESS_STEP_PREFIX}{index}" if index else base
+    final_turn = attempts[-1][1]
+    proof = None
+    if (controller is not None and executions[-1].get("status") == "stopped"
+            and owned_choice_execution(store, actor, final_turn, previous, choices)):
+        proof = stopped_turn_observation(controller, actor, final_turn, executions[-1])
+
     def observe_stop(receipt: ValidatedTurnReceipt) -> None:
         # A manual recovery can replace a stop. Only the actual final stop
         # can describe the current wait or narrow a retained choice.
@@ -658,14 +669,12 @@ def _next_advancement(
             if last is not _completed_native_execution(attempts[-1][1]):
                 return
             if on_retained:
-                index = len(attempts) - 1
-                previous = f"{base}{ADVANCEMENT_PROGRESS_STEP_PREFIX}{index}" if index else base
-                on_retained(previous, attempts[-1][1], False)
+                on_retained(previous, final_turn, False, proof)
             if on_wait:
                 on_wait(last.get("task_read_only") is True)
         elif candidate_operation is None and receipt.result_kind == "validated_progress":
             if on_retained:
-                on_retained(operation, attempts[-1][1], True)
+                on_retained(operation, final_turn, True, None)
             if on_limit:
                 on_limit(max_turns)
 
@@ -686,7 +695,7 @@ def _next_advancement(
             "todo_id": final_todo,
         },
         max_turns=max_turns, decision_builder=builders if len(builders) > 1 else builders[final_todo],
-        on_stop=observe_stop, allow_host_execution_preparation=True,
+        on_stop=observe_stop, stop_observation=proof, allow_host_execution_preparation=True,
     )
     # Manual progress must be followed by a fresh decision for that Todo.
     return candidate_operation if next_step is not None and recovered <= fresh else None
@@ -945,7 +954,7 @@ def advance_idle_session(service: ManagedSessionTurn, actor: dict[str, Any]) -> 
     # remaining portfolio no longer requires an explicit selection.
     held = held_choice_ids(
         service.store, session_row, actor, guard,
-        {str(row["todo_id"]): advancement_turn_id(row) for row in rows},
+        {str(row["todo_id"]): advancement_turn_id(row) for row in rows}, controller=service.controller,
     )
     if held:
         retained_wait(False)
@@ -959,17 +968,19 @@ def advance_idle_session(service: ManagedSessionTurn, actor: dict[str, Any]) -> 
             base = choice_operation(revisions)
             followup: dict[str, Any] = {}
 
-            def retain(operation_id: str, turn: Mapping[str, Any], exhausted: bool) -> None:
+            def retain(operation_id: str, turn: Mapping[str, Any], exhausted: bool,
+                       proof: Mapping[str, Any] | None) -> None:
                 owner = retained_choice_owner(service.store, session_row, actor, turn)
                 followup.update(scheduled_followup(
                     owner, guard, turn, operation=operation_id, choices=revisions, exhausted=exhausted,
+                    stop_observation=proof,
                 ))
 
             operation = _next_advancement(
                 service.store, actor, base=base, todo_ids=set(revisions),
                 decision_for=decision_for, on_wait=retained_wait, on_limit=reached_limit,
                 recover=recovery_probe(service, actor, choices=revisions),
-                on_retained=retain,
+                on_retained=retain, controller=service.controller, choices=revisions,
             )
             if operation is None:
                 retained = followup.get("exclude_todo_id")

@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { settlementIdentityPayload } from "../../loopx/control_plane/effect_program.ts";
 import { controllerRequest } from "../../loopx/control_plane/turn_driver/loop_controller.ts";
 import { TURN_CONTROLLER_CONTRACT } from "../../loopx/control_plane/turn_driver/turn_contract_generated.ts";
 import type { JsonObject } from "../../loopx/control_plane/runtime_decode.ts";
@@ -165,4 +166,40 @@ test("progress history checks every slot and binds the latest receipt to the sam
     {result_kind: "replan_required", status: "stopped",
       receipt: {...first.receipt, result_kind: "replan_required", status: "stopped"}},
   ]) assert.equal(history({...first, ...patch}).ok, false);
+});
+
+test("selection bookkeeping is distinct from a task effect only with the original stopped journal", () => {
+  const request_instance = "managed-session.advancement.choice.fixture";
+  const binding = settlementIdentityPayload({...identity, turn_instance_id: request_instance});
+  const receipt = {schema_version: "loopx_turn_receipt_validation_v0", ok: true,
+    status: "stopped", result_kind: "wait", turn_key: "fixture-wait", lineage: identity,
+    settlement_effect_id: binding.effect_id, commit_eligibility: {writeback: false, quota_spend: false, scheduler_ack: false}};
+  const recorded_effects = {host_invoked: true, state_written: false, quota_spent: false, scheduler_acknowledged: false};
+  const effects = {...recorded_effects, state_written: true};
+  const run = {schema_version: "loopx_turn_execution_v0", ok: true, execution_mode: "isolated-headless",
+    status: "stopped", result_kind: "wait", dry_run: false, replayed: false, quota_slot_spend_count: 0, receipt, effects};
+  const inspection = {schema_version: "loopx_turn_journal_inspection_v1", journal_consistent: true, replay_legal: true,
+    journal_status: "stopped", owner_matches: true, goal_matches: true, turn_key_matches: true, recorded_effects};
+  const proof = {turn_key: receipt.turn_key, request_instance, receipt, identity: binding, inspection};
+  const observe = (stop_observation?: JsonObject, execution: JsonObject = run) => controllerRequest({
+    operation: "progress_history", executions: [execution], stop_observation,
+    budget: {lineage: identity, max_turns: "1", completed_turns: "1"},
+  });
+  assert.equal(observe(proof).ok, true);
+  assert.equal((observe(proof).value as JsonObject).exhausted, false);
+  assert.equal(observe().ok, false);
+  assert.equal(observe(undefined, {...run, stop_observation: proof}).ok, false);
+  assert.equal(observe(undefined, {...run, effects: recorded_effects}).ok, true);
+  for (const patch of [
+    {turn_key: "other"}, {request_instance: "unrelated"}, {receipt: {...receipt, ok: false}},
+    {identity: settlementIdentityPayload({...identity, todo_id: "foreign", turn_instance_id: request_instance})},
+    ...["journal_consistent", "replay_legal", "owner_matches", "goal_matches", "turn_key_matches"]
+      .map(field => ({inspection: {...inspection, [field]: false}})),
+    {inspection: {...inspection, journal_status: "in_progress"}},
+    ...Object.keys(recorded_effects).flatMap(key => [null, key !== "host_invoked"].map(value => (
+      {inspection: {...inspection, recorded_effects: {...recorded_effects, [key]: value}}}))),
+  ]) assert.equal(observe({...proof, ...patch}).ok, false);
+  for (const patch of [{state_written: null}, {quota_spent: true}, {scheduler_acknowledged: true}]) {
+    assert.equal(observe(proof, {...run, effects: {...effects, ...patch}}).ok, false);
+  }
 });

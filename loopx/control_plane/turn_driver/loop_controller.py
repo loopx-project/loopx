@@ -231,7 +231,7 @@ def _execution_facts(execution: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def scheduled_turn_followups(
-    decision: Mapping[str, Any], executions: Sequence[tuple[Mapping[str, Any], bool]], *,
+    decision: Mapping[str, Any], executions: Sequence[tuple[Mapping[str, Any], bool, Mapping[str, Any] | None]], *,
     actor: Mapping[str, Any], obligation: str | None = None, wait_count: int = 0,
 ) -> list[dict[str, Any]]:
     """Submit adjacent receipt facts once per current Quota snapshot, preserving order."""
@@ -240,7 +240,8 @@ def scheduled_turn_followups(
     result = _controller_result(
         "scheduled_followup", decision=decision, obligation=obligation, wait_count=wait_count,
         actor={key: actor.get(key) for key in ("goal_id", "agent_id")},
-        checks=[{"execution": _execution_facts(run), "exhausted": limit} for run, limit in executions],
+        checks=[{"execution": _execution_facts(run), "exhausted": limit,
+                 **({"stop_observation": proof} if proof else {})} for run, limit, proof in executions],
     )
     followups = result.get("followups", [])
     if not isinstance(followups, list):
@@ -276,6 +277,7 @@ def resolve_validated_progress_continuation_step(
     decision_builder: _DecisionBuilder | Mapping[str, _DecisionBuilder] | None = None,
     allow_host_execution_preparation: bool = False,
     on_stop: Callable[[ValidatedTurnReceipt], None] | None = None,
+    stop_observation: Mapping[str, Any] | None = None,
 ) -> int | None:
     """Resolve the next bounded validated_progress step via the canonical TS controller.
 
@@ -316,6 +318,8 @@ def resolve_validated_progress_continuation_step(
             runs.append(facts)
         builders: dict[str, _DecisionBuilder | None]
         args: dict[str, Any] = {}
+        if stop_observation is not None:
+            args["stop_observation"] = stop_observation
         if isinstance(decision_builder, Mapping):
             builders = dict(decision_builder)
             args["todo_ids"] = list(builders)

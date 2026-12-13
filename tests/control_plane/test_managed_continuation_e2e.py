@@ -18,6 +18,7 @@ from test_original_task_entry import (
 @pytest.mark.parametrize("mode", [
     "single", "repaired", "alternate", "ambiguous", "stale", "retained", "independent", "new-wait", "manual", "resume-choice", "resume-one",
     "choose-after-wait", "choose-after-limit", "choose-after-gate", "all-waits", "single-after-wait", "single-after-gate",
+    "selection-gap",
 ])
 def test_real_idle_advance_chains_validated_progress_across_file_and_sqlite(
     environment, cart_host, storage_provider, monkeypatch, mode
@@ -30,7 +31,7 @@ def test_real_idle_advance_chains_validated_progress_across_file_and_sqlite(
     actions, request, controller, _capture, project, runtime = cart_host
     single = mode in ("single", "resume-one", "repaired")
     waited = mode in ("resume-one", "resume-choice", "choose-after-wait")
-    resume = waited or mode == "repaired"
+    resume = waited or mode in ("repaired", "selection-gap")
     extra = () if single else ("Verify the free shipping threshold.",)
     if mode in ("retained", "independent", "new-wait", "manual"):
         extra += ("Verify discounts with two line items.",)
@@ -179,7 +180,9 @@ def test_real_idle_advance_chains_validated_progress_across_file_and_sqlite(
             assert retained_id not in {item["todo_id"] for item in data["action_portfolio"]["suggested_actions"]}
         if mode == "manual":
             assert "automatic_todo_ids" not in prompt
-        chosen = choices[sum(scope == "readOnly" for _, scope in dispatches) - 1]
+        index = sum(scope == "readOnly" for _, scope in dispatches) - 1
+        # The explicit Turn selects the same Todo as the failed first admission.
+        chosen = choices[max(0, index - 1) if mode == "selection-gap" else index]
         if mode == "ambiguous":
             return {"message": '{"todo_id":"%s","todo_id":"%s"}' % tuple(choices)}
         if mode == "stale":
@@ -209,6 +212,17 @@ def test_real_idle_advance_chains_validated_progress_across_file_and_sqlite(
         return
 
     # Launch through the same idle-session path as the service.
+    if mode == "selection-gap":
+        from loopx.control_plane.turn_driver import host_candidate
+
+        assemble = host_candidate._assemble_loopx_turn_host_request
+
+        def unavailable_route(plan):
+            # The choice completed, but admission changed before the work host started.
+            monkeypatch.setattr(host_candidate, "_assemble_loopx_turn_host_request", assemble)
+            return assemble({**plan, "route": {**plan["route"], "would_invoke_host": False}})
+
+        monkeypatch.setattr(host_candidate, "_assemble_loopx_turn_host_request", unavailable_route)
     if mode == "repaired":
         from loopx.capabilities.native_chat import steward_monitor_turns
         from loopx.hosts.errors import CodexChatAgentError
@@ -342,6 +356,14 @@ def test_real_idle_advance_chains_validated_progress_across_file_and_sqlite(
             assert not pump_managed_session_monitors(controller)
         operation = "advancement.manual-progress" if single else "explicit-progress"
         body = {"agent_id": "codex", "todo_id": choices[0], "operation_id": operation}
+        if mode == "selection-gap":
+            failed = first_done["response"]["native_loopx"]
+            assert failed["ok"] is False and failed["agent_selection"]["todo_id"] == choices[0]
+            assert failed["journal_observation"] == {"scope": "original_turn", "status": "unavailable"}
+            controller._steward_monitor_next_check.clear()
+            assert not pump_managed_session_monitors(controller)
+            assert [scope for _, scope in dispatches] == ["readOnly"]
+            body.pop("todo_id")
         url = f"/api/chat/sessions/{sid}/native-turn"
         status, accepted = request(url, body)
         assert status == 202
@@ -351,6 +373,10 @@ def test_real_idle_advance_chains_validated_progress_across_file_and_sqlite(
         assert fresh["receipt"]["lineage"]["todo_id"] == choices[0]
         if waited:
             assert fresh["receipt"]["lineage"] == wait["receipt"]["lineage"]
+        elif mode == "selection-gap":
+            assert fresh["agent_selection"]["todo_id"] == choices[0]
+            assert [scope for _, scope in dispatches] == ["readOnly", "readOnly", "workspaceWrite"]
+            _check_selection_gap_evidence(controller, first_done, direct, monkeypatch)
         else:
             from loopx.capabilities.native_chat.managed_goal_continuation import _next_advancement
 
@@ -459,3 +485,43 @@ def test_real_idle_advance_chains_validated_progress_across_file_and_sqlite(
     assert dispatches[0][0] and len({thread for thread, _ in dispatches}) == 1
     expected = ["workspaceWrite"] if mode == "single" else ["readOnly", "workspaceWrite"]
     assert [scope for _, scope in dispatches] == expected * 2
+
+
+def _check_selection_gap_evidence(controller, failed, direct, monkeypatch):
+    """A recovered direct receipt may bridge a gap. Missing history alone cannot."""
+    from loopx.capabilities.native_chat import managed_retry as retry
+
+    req, store = failed["loopx_request"], controller.store
+    ids = req["advancement_choices"]
+    base = failed["client_turn_id"].removeprefix("managed.")
+    fresh = direct["response"]["native_loopx"]
+
+    def evidence(prior=failed, choices=ids):
+        return retry.progress_after_failed_choice(controller, store, req["actor"], choices, base, prior, None)
+
+    # Keep the committed event and replay the stored response as observed
+    # before its acknowledgement was recovered. No Chat records are edited.
+    interrupted = {"ok": False, "error_code": "refresh_task_lease_unavailable",
+                   "resume_turn_key": fresh["resume_turn_key"], "agent_selection": fresh["agent_selection"]}
+    with monkeypatch.context() as patch:
+        observed = {**direct, "response": {"native_loopx": interrupted}}
+        patch.setattr(store, "previous_reply_turn", lambda *a, **kw: observed)
+        assert evidence() == fresh
+        observed["_automatic_continuation"] = True
+        assert evidence() is None
+        observed["_automatic_continuation"] = False
+        interrupted["resume_turn_key"] = "sha256:" + "0" * 64
+        assert evidence() is None
+    assert evidence({**failed, "delta_count": 1}) is None
+    assert evidence({**failed, "upstream_turn_id": "started"}) is None
+    assert evidence({**failed, "_automatic_continuation": False}) is None
+    assert evidence(choices={tid: "updated" for tid in ids}) is None
+    native = failed["response"]["native_loopx"]
+    foreign = next(tid for tid in ids if tid != fresh["agent_selection"]["todo_id"])
+    for change in ({"agent_selection": {**native["agent_selection"], "todo_id": foreign}},
+                   {"effects": {**native["effects"], "quota_spent": True}}, {"receipt": {}},
+                   {"journal_observation": {"scope": "original_turn", "status": "unknown"}}):
+        assert evidence({**failed, "response": {"native_loopx": {**native, **change}}}) is None
+    with monkeypatch.context() as patch:
+        patch.setattr(retry, "_inspect_turn_native_journals", lambda *a, **kw: "unknown")
+        assert evidence() is None
