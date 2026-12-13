@@ -697,6 +697,13 @@ external effects. Otherwise fail closed. Session presence alone cannot establish
 either fact. A permitted retry still requires normal admission and validation.
 Omit the probe on new Turns to disable this path.
 
+For a protected dispatch, a private Todo locator points to the original
+journal before prompting. Starting a new Turn for that Todo, even without
+the probe, cannot bypass an in-progress journal. If a tool already wrote an
+artifact or a surviving child writes after interruption, preserve the original
+Turn for reconciliation. Blocking a retry neither accepts the Todo nor spends
+a quota slot. This guard covers newly indexed dispatches only.
+
 Ordinary C1 composition and replay use shared Explore guidance and exact
 context references. An empty read with graph and planning disabled returns
 the existing disabled view before loading the graph projector. A scoped

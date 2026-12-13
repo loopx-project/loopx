@@ -64,7 +64,10 @@ from .host_process_transport import (
     run_generic_cli_host as _run_host,
     serialize_generic_cli_host_input as serialize_generic_cli_host_input,
 )
-from .host_recovery import GenericHostRecoveryDescriptor, prepare_host_invocation, record_host_dispatch, recover_host_candidate
+from .host_recovery import (
+    GenericHostRecoveryDescriptor, check_pending_codex_dispatch, prepare_host_invocation,
+    record_host_dispatch, recover_host_candidate,
+)
 from .host_candidate import (
     HOST_RESULT_EVIDENCE_LIMITS as HOST_RESULT_EVIDENCE_LIMITS,
     LOOPX_TURN_HOST_REQUEST_SCHEMA_VERSION as LOOPX_TURN_HOST_REQUEST_SCHEMA_VERSION,
@@ -1873,6 +1876,8 @@ def run_loopx_turn_once(
                 plan, {"status": "unavailable", "host": host_projection, "reason": reason},
                 execute=True, replayed=False, effects=empty_effects,
             )
+        if needs_host:
+            check_pending_codex_dispatch(journal_path, plan)
         admission, admission_payload = _admit_host_start(
             admit_start, needs_host=needs_host, journal=journal, turn_key=turn_key,
             plan=plan, host_projection=host_projection, effects=empty_effects,
@@ -1936,6 +1941,7 @@ def run_loopx_turn_once(
         def checkpoint_dispatch(value: str) -> None:
             assert host_recovery is not None
             if isinstance(host_runner, LaunchFinalizingHostRunner):
+                check_pending_codex_dispatch(journal_path, plan, publish=True)
                 value = json.dumps({"turn_key": turn_key, "attempt": journal["host_attempt_count"],
                                     "nonce": secrets.token_hex(16),
                                     "native_session_sha256": value}, sort_keys=True)

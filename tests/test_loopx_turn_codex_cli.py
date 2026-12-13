@@ -148,6 +148,29 @@ print(json.dumps(receipt))
     assert lookup({}) == witness
 
 
+def test_unsettled_codex_dispatch_follows_todo_across_turn_keys(tmp_path):
+    from loopx.control_plane.turn_driver.host_recovery import check_pending_codex_dispatch
+    from loopx.control_plane.turn_driver.journal_store import LOOPX_TURN_JOURNAL_SCHEMA_VERSION
+
+    first = tmp_path / ("a" * 64 + ".json")
+    other = tmp_path / ("b" * 64 + ".json")
+    plan = {"work_contract": {"selected_todo": {"todo_id": "original"}}}
+    journal = {"schema_version": LOOPX_TURN_JOURNAL_SCHEMA_VERSION,
+               "turn_key": f"sha256:{first.stem}", "status": "in_progress", "plan": plan}
+    first.write_text(json.dumps(journal))
+    check_pending_codex_dispatch(first, plan, publish=True)
+    check_pending_codex_dispatch(first, plan)
+    check_pending_codex_dispatch(other, {"work_contract": {"selected_todo": {"todo_id": "different"}}})
+    for publish in (False, True):
+        with pytest.raises(ValueError, match=first.stem):
+            check_pending_codex_dispatch(other, plan, publish=publish)
+    first.unlink()
+    with pytest.raises(ValueError, match=first.stem):
+        check_pending_codex_dispatch(other, plan)
+    first.write_text(json.dumps({**journal, "status": "committed"}))
+    check_pending_codex_dispatch(other, plan)
+
+
 def _session_files(runtime_root: Path) -> list[Path]:
     # Session authority is a SHA-256 filename; lock diagnostics are not sessions.
     return [

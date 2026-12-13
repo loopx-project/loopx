@@ -147,6 +147,49 @@ def capture_host_dispatch(
     return hashlib.sha256(raw).hexdigest()
 
 
+def check_pending_codex_dispatch(
+    path: Path, plan: Mapping[str, Any], *, publish: bool = False,
+) -> None:
+    """Find the original journal even when a fresh plan assigns another Turn key."""
+    from .journal_store import load_turn_journal, turn_runtime_artifact_mutation
+
+    contract = plan.get("work_contract")
+    selected = contract.get("selected_todo") if isinstance(contract, Mapping) else None
+    todo = selected.get("todo_id") if isinstance(selected, Mapping) else None
+    if not isinstance(todo, str) or not todo:
+        if publish:
+            raise ValueError("Direct Codex recovery requires a selected Todo")
+        return
+    locator = path.parent / f"{_digest(todo)}.codex-dispatch"
+
+    def check() -> None:
+        try:
+            with locator.open("rb") as stream:
+                digest = stream.read(65).decode("ascii")
+        except FileNotFoundError:
+            return
+        if not BARE_SHA256_PATTERN.fullmatch(digest):
+            raise ValueError("Invalid Codex dispatch locator")
+        if digest == path.stem:
+            return  # Same-key continuation stays with the existing recovery owner.
+        prior = load_turn_journal(path.with_name(f"{digest}.json"))
+        if (prior is None or prior.get("turn_key") != f"sha256:{digest}"
+                or prior.get("status") not in {"committed", "stopped", "failed"}):
+            raise ValueError(
+                f"Unsettled Codex dispatch for this Todo. Reconcile the original Turn "
+                f"with --resume-turn-key sha256:{digest} before starting another."
+            )
+
+    if not publish:
+        check()
+        return
+    # Serialize competing publications across Turn keys. A crash after this
+    # write still points at the already durable Host attempt, before prompt.
+    with turn_runtime_artifact_mutation(path):
+        check()
+        write_bytes_atomic(locator, path.stem.encode("ascii"), mode=0o600, directory_mode=0o700, fsync_directory=True)
+
+
 def record_host_dispatch(
     wire: str, *, journal: dict[str, Any], persist_journal: Callable[[Mapping[str, Any]], None],
     path: Path, turn_key: str, argv: Sequence[str], descriptor: GenericHostRecoveryDescriptor,
