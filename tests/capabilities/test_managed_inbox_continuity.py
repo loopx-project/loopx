@@ -376,3 +376,7 @@ def test_managed_reader_uses_retained_output_budget_only_for_followup_pages(tmp_
     check(False, 5000)
     monkeypatch.setenv("LOOPX_CONTEXT_PAGE_OUTPUT_BYTES", "5000")
     check(True, 5000)
+    monkeypatch.setenv("LOOPX_CONTEXT_PAGE_OUTPUT_BYTES", "64000")
+    check(False, 5000)
+    check(None, 64000)
+    check(True, 64000)

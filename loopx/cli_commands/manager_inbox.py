@@ -147,7 +147,7 @@ def _read_markdown(
     runtime_root: Path,
     max_inline_output_bytes: int | None = None,
     cursors_followed: bool = False,
-    bulk_context_reader: bool = False,
+    bulk_context_reader: bool | None = None,
     prepare_context: "InboxDelivery | None" = None,
 ) -> tuple[str, bool]:
     """Deliver the already-recorded scoped read without repeating its effects."""
@@ -162,7 +162,7 @@ def _read_markdown(
     # The Chat Core process did not start in the worker shell. Only a
     # qualified local reader may supply the missing native declaration.
     declared = os.environ.get(NATIVE_CONTEXT_OUTPUT_ENV)
-    if declared != str(output_bytes) and not (declared is None and bulk_context_reader):
+    if bulk_context_reader is False or (declared != str(output_bytes) and not (declared is None and bulk_context_reader)):
         page_bytes = output_bytes = limit
 
     view = ({"pages": [_share_item_guidance(page) for page in result["pages"]]}
