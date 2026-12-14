@@ -1,0 +1,78 @@
+import { useId, useState } from 'react';
+import type { AgentInfo, Api, Thread } from '../api';
+import { t } from '../i18n';
+import { joinGoalConversation, readJoinedThread, type JoinGoalResult } from '../loopx/join';
+import type { GoalAgentCapability } from '../loopx/launch';
+import type { LoopxGoal } from '../loopx/status';
+import { DialogSurface } from './Dialog';
+import { AgentMark, IconCheck } from './icons';
+import { offeredAgents } from './Pickers';
+
+export function NewGoalChatDialog({ api, token, goal, recent, agents, capabilities, onCreated, onClose }: {
+  api: Pick<Api, 'thread'>;
+  token?: string;
+  goal: LoopxGoal;
+  recent: Thread | null;
+  agents: AgentInfo[];
+  capabilities: GoalAgentCapability[];
+  onCreated: (thread: Thread, joined: JoinGoalResult) => void;
+  onClose: () => void;
+}) {
+  const titleId = useId();
+  const { goalId, registeredAgents } = goal;
+  const workspace = recent?.loopx?.workspace || recent?.cwd;
+  const eligible = new Map(capabilities.filter(cap => cap.available).map(cap => [cap.agent, cap.goalAgentId]));
+  const offered = offeredAgents(agents, agent => eligible.has(agent.id));
+  const [choice, setChoice] = useState(recent?.agent);
+  const agent = offered.find(item => item.id === choice) ?? offered[0];
+  const [text, setText] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  // Retry a failed readback without creating another thread or sending the first message twice.
+  const [created, setCreated] = useState<JoinGoalResult>();
+  const submit = async () => {
+    if (busy || !agent) return;
+    setBusy(true);
+    setError('');
+    try {
+      const joined = created ?? await joinGoalConversation(token, {
+        goalId, agent: agent.id, ...(text.trim() ? { text: text.trim() } : {}),
+      });
+      setCreated(joined);
+      onCreated(await readJoinedThread(api, goalId, joined), joined);
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : String(cause));
+      setBusy(false);
+    }
+  };
+  return <DialogSurface labelledBy={titleId} className="new-goal-chat" onClose={onClose} busy={busy}>
+    <h2 className="dialog-title" id={titleId}>{t('loopx.newChat.title')}</h2>
+    <dl>
+      <dt>{t('loopx.newChat.goalLabel')}</dt><dd title={goal.title}>{goal.title || goalId}</dd>
+      {workspace && <><dt>{t('loopx.newChat.workspaceLabel')}</dt><dd title={workspace} dir="auto">{workspace}</dd></>}
+    </dl>
+    <fieldset disabled={busy || !!created}>
+      <legend>{t('loopx.newChat.agentLabel')}</legend>
+      {offered.map(item => {
+        const id = eligible.get(item.id);
+        return <button key={item.id} type="button" aria-pressed={item.id === agent.id} onClick={() => setChoice(item.id)}>
+          {item.icon && <AgentMark path={item.icon} size={15} />}<span>{item.label}</span>
+          {id && registeredAgents?.includes(id) && <small>{t('loopx.newChat.registered')}</small>}
+          {item.id === agent.id && <IconCheck size={14} />}
+        </button>;
+      })}
+      {!agent && <p>{t('loopx.newChat.noAgent')}</p>}
+    </fieldset>
+    <label className="dialog-field">{t('loopx.newChat.promptLabel')}
+      <textarea rows={3} value={text} disabled={busy || !!created} onChange={e => setText(e.target.value)}
+        placeholder={t('loopx.newChat.promptPlaceholder')} />
+    </label>
+    {error && <p className="goal-failure" role="alert">{error}</p>}
+    <div className="dialog-actions">
+      <button type="button" className="ghost" disabled={busy} onClick={onClose}>{t('common.cancel')}</button>
+      <button type="button" className="primary" disabled={busy || !agent} onClick={submit}>
+        {t(busy ? 'loopx.newChat.creating' : created ? 'common.retry' : 'loopx.newChat.submit')}
+      </button>
+    </div>
+  </DialogSurface>;
+}
