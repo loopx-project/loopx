@@ -18,7 +18,7 @@ from ..history import (
     render_index_duplicate_repair_markdown,
     render_index_collision_rebuild_markdown,
 )
-from ..paths import resolve_runtime_root
+from ..paths import resolve_runtime_root, validate_goal_id_path_segment
 from ..presentation.renderers.trajectory_hygiene_markdown import (
     render_trajectory_hygiene_markdown,
 )
@@ -75,6 +75,12 @@ def register_history_command(subparsers: argparse._SubParsersAction) -> None:
     )
 
 
+def _validated_optional_goal_id(goal_id: str | None) -> str | None:
+    if goal_id is None:
+        return None
+    return validate_goal_id_path_segment(goal_id)
+
+
 def handle_history_command(
     args: argparse.Namespace,
     *,
@@ -82,29 +88,40 @@ def handle_history_command(
     runtime_root_arg: str | None,
     print_payload: PrintPayload,
 ) -> int:
-    if (args.since is not None or args.until is not None) and (args.history_action or args.evidence_ref):
+    if (args.since is not None or args.until is not None) and (args.history_action or args.evidence_ref is not None):
         print_payload({"ok": False, "error": "--since/--until cannot be combined with a history action or --evidence-ref"},
                       args.format, render_history_markdown)
         return 1
-    if args.agent_id and (not args.goal_id or args.history_action):
+    agent_id: str | None = None
+    if args.agent_id is not None:
+        agent_id = args.agent_id.strip()
+        if not agent_id:
+            print_payload({"ok": False, "error": "--agent-id must not be blank"},
+                          args.format, render_history_markdown)
+            return 1
+    if agent_id and (args.goal_id is None or not args.goal_id.strip() or args.history_action):
         print_payload({"ok": False, "error": "--agent-id requires --goal-id without a history action"},
                       args.format, render_history_markdown)
         return 1
-    if args.evidence_ref:
+    if args.evidence_ref is not None:
         from ..control_plane.work_items.replan_context_codec import project_replan_context
 
         try:
-            if not args.goal_id or not args.agent_id or args.history_action:
+            evidence_ref = args.evidence_ref.strip()
+            if not evidence_ref:
+                raise ValueError("--evidence-ref must not be blank")
+            if args.goal_id is None or not args.goal_id.strip() or not agent_id or args.history_action:
                 raise ValueError("--evidence-ref requires --goal-id and --agent-id without a history action")
+            required_goal_id = validate_goal_id_path_segment(args.goal_id)
             registry = load_registry(registry_path)
             runtime_root = resolve_runtime_root(registry, runtime_root_arg, registry_path=registry_path)
             history = collect_history(
-                registry_path=registry_path, runtime_root=runtime_root, goal_id=args.goal_id,
-                agent_lane_id=args.agent_id, limit=max(0, args.limit),
+                registry_path=registry_path, runtime_root=runtime_root, goal_id=required_goal_id,
+                agent_lane_id=agent_id, limit=max(0, args.limit),
             )
             payload = project_replan_context(
-                goal_id=args.goal_id, agent_id=args.agent_id,
-                runs=(), evidence_ref=args.evidence_ref,
+                goal_id=required_goal_id, agent_id=agent_id,
+                runs=(), evidence_ref=evidence_ref,
                 source_status={"run_history": history, "registry": str(registry_path),
                                "runtime_root": str(runtime_root)},
             )
@@ -112,39 +129,45 @@ def handle_history_command(
             payload = {"ok": False, "error": str(exc)}
         print_payload(payload, args.format, lambda value: json.dumps(value, ensure_ascii=False, indent=2))
         return 0 if payload.get("ok") else 1
+    resolved_runtime_root: Path | None = None
     if args.history_action == "trajectory-hygiene":
         try:
-            if not args.goal_id:
+            if args.goal_id is None or not args.goal_id.strip():
                 raise ValueError("history trajectory-hygiene requires --goal-id")
+            required_goal_id = validate_goal_id_path_segment(args.goal_id)
             registry = load_registry(registry_path)
-            runtime_root = resolve_runtime_root(
+            resolved_runtime_root = resolve_runtime_root(
                 registry,
                 runtime_root_arg,
                 registry_path=registry_path,
             )
             history = collect_history(
                 registry_path=registry_path,
-                runtime_root=runtime_root,
-                goal_id=args.goal_id,
+                runtime_root=resolved_runtime_root,
+                goal_id=required_goal_id,
                 limit=max(0, args.limit),
             )
             payload = build_trajectory_hygiene_summary(history)
             payload["registry"] = str(registry_path)
-            payload["runtime_root"] = str(runtime_root)
+            payload["runtime_root"] = str(resolved_runtime_root)
         except Exception as exc:
             payload = {
                 "ok": False,
                 "registry": str(registry_path),
-                "runtime_root": runtime_root_arg,
+                "runtime_root": (
+                    str(resolved_runtime_root)
+                    if resolved_runtime_root is not None
+                    else runtime_root_arg
+                ),
                 "goal_filter": args.goal_id,
                 "error": str(exc),
             }
         print_payload(payload, args.format, render_trajectory_hygiene_markdown)
         return 0 if payload.get("ok") else 1
 
-    resolved_runtime_root: Path | None = None
     if args.history_action == "inspect-index-duplicates":
         try:
+            normalized_goal_id = _validated_optional_goal_id(args.goal_id)
             loaded_registry = load_registry(registry_path)
             resolved_runtime_root = resolve_runtime_root(
                 loaded_registry,
@@ -154,7 +177,7 @@ def handle_history_command(
             payload = inspect_index_duplicates(
                 registry_path=registry_path,
                 runtime_root_override=str(resolved_runtime_root),
-                goal_id=args.goal_id,
+                goal_id=normalized_goal_id,
                 limit=args.limit,
                 registry=loaded_registry,
             )
@@ -175,6 +198,7 @@ def handle_history_command(
 
     if args.history_action == "repair-index-duplicates":
         try:
+            normalized_goal_id = _validated_optional_goal_id(args.goal_id)
             loaded_registry = load_registry(registry_path)
             resolved_runtime_root = resolve_runtime_root(
                 loaded_registry,
@@ -184,7 +208,7 @@ def handle_history_command(
             payload = repair_index_duplicates(
                 registry_path=registry_path,
                 runtime_root_override=str(resolved_runtime_root),
-                goal_id=args.goal_id,
+                goal_id=normalized_goal_id,
                 limit=args.limit,
                 execute=bool(args.execute),
                 registry=loaded_registry,
@@ -211,6 +235,7 @@ def handle_history_command(
                 raise ValueError(
                     "history rebuild-index-collisions accepts either --dry-run or --execute, not both"
                 )
+            normalized_goal_id = _validated_optional_goal_id(args.goal_id)
             loaded_registry = load_registry(registry_path)
             resolved_runtime_root = resolve_runtime_root(
                 loaded_registry,
@@ -232,7 +257,7 @@ def handle_history_command(
             payload = rebuild_index_artifact_collisions(
                 registry_path=registry_path,
                 runtime_root_override=str(resolved_runtime_root),
-                goal_id=args.goal_id,
+                goal_id=normalized_goal_id,
                 limit=args.limit,
                 reviewed_plan=reviewed_plan,
                 execute=bool(args.execute),
@@ -255,48 +280,54 @@ def handle_history_command(
         return 0 if payload.get("ok") else 1
 
     try:
+        normalized_goal_id = _validated_optional_goal_id(args.goal_id)
         registry = load_registry(registry_path)
-        runtime_root = resolve_runtime_root(
+        resolved_runtime_root = resolve_runtime_root(
             registry,
             runtime_root_arg,
             registry_path=registry_path,
         )
         payload = collect_history(
             registry_path=registry_path,
-            runtime_root=runtime_root,
-            goal_id=args.goal_id,
+            runtime_root=resolved_runtime_root,
+            goal_id=normalized_goal_id,
             limit=max(0, args.limit),
-            agent_lane_id=args.agent_id,
-            scoped_agent_id=args.agent_id,
+            agent_lane_id=agent_id,
+            scoped_agent_id=agent_id,
             since=args.since,
             until=args.until,
             # This display shows what remains readable and reports the quota as
             # unreadable; no projection or export is built from it.
             tolerate_undecodable=True,
         )
-        if args.agent_id:
+        if agent_id:
             # Scope every row-bearing history surface, including retained
             # semantic references. The global quota metadata stays goal-wide.
             def scoped(rows):
-                return [row for row in rows if row.get("agent_id") == args.agent_id][:max(0, args.limit)]
+                return [row for row in rows if row.get("agent_id") == agent_id][:max(0, args.limit)]
 
             payload["runs"] = scoped(payload["runs"])
             for goal in payload["goals"]:
                 goal["latest_runs"] = scoped(goal["latest_runs"])
                 latest = goal.get("latest_status_run")
-                if latest and latest.get("agent_id") != args.agent_id:
+                if latest and latest.get("agent_id") != agent_id:
                     goal["latest_status_run"] = None
                 semantic = goal["semantic_history"]
                 semantic["agents"] = scoped(semantic["agents"])
                 semantic["active_blocked_retry_runs"] = scoped(semantic["active_blocked_retry_runs"])
                 correction = semantic.get("latest_owner_correction_run")
-                if correction and correction.get("agent_id") != args.agent_id:
+                if correction and correction.get("agent_id") != agent_id:
                     del semantic["latest_owner_correction_run"]
     except Exception as exc:
         payload = {
             "ok": False,
             "registry": str(registry_path),
-            "runtime_root": runtime_root_arg,
+            "runtime_root": (
+                str(resolved_runtime_root)
+                if resolved_runtime_root is not None
+                else runtime_root_arg
+            ),
+            "goal_filter": args.goal_id,
             "error": str(exc),
         }
     print_payload(payload, args.format, render_history_markdown)
