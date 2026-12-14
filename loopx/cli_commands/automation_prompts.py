@@ -36,12 +36,21 @@ def _expand_path(value: str | Path, flag: str) -> Path:
         raise ValueError(f"{flag} could not expand home directory: {exc}") from exc
 
 
+def _validate_path_ancestors(path: Path, flag: str) -> None:
+    for ancestor in path.parents:
+        if ancestor.is_symlink() and not ancestor.exists():
+            raise ValueError(f"{flag} parent must not be a broken symbolic link")
+        if ancestor.exists() and not ancestor.is_dir():
+            raise ValueError(f"{flag} parent must be a directory, not a regular file")
+
+
 def _resolve_codex_home(raw: str | Path | None) -> Path:
     candidate = (
         _expand_path(raw, "--codex-home")
         if raw is not None
         else codex_home().expanduser()
     )
+    _validate_path_ancestors(candidate, "--codex-home")
     if candidate.is_symlink() and not candidate.exists():
         raise ValueError("--codex-home must not be a broken symbolic link")
     if candidate.exists() and not candidate.is_dir():
@@ -51,6 +60,7 @@ def _resolve_codex_home(raw: str | Path | None) -> Path:
 
 def _resolve_plan_file(raw: str | Path) -> Path:
     path = _expand_path(raw, "--plan-file")
+    _validate_path_ancestors(path, "--plan-file")
     if path.is_symlink() and not path.exists():
         raise ValueError("--plan-file must not be a broken symbolic link")
     if path.exists() and path.is_dir():
@@ -84,11 +94,13 @@ def run(args: argparse.Namespace, registry: Path) -> dict[str, Any]:
         raise ValueError("--automation-id must not be empty")
     if args.runtime_root is not None:
         runtime_root_path = _expand_path(args.runtime_root, "--runtime-root")
+        _validate_path_ancestors(runtime_root_path, "--runtime-root")
         if runtime_root_path.is_symlink() and not runtime_root_path.exists():
             raise ValueError("--runtime-root must not be a broken symbolic link")
         if runtime_root_path.exists() and not runtime_root_path.is_dir():
             raise ValueError("--runtime-root must be a directory path, not a regular file")
     expanded_registry = _expand_path(registry, "--registry")
+    _validate_path_ancestors(expanded_registry, "--registry")
     if expanded_registry.is_symlink() and not expanded_registry.exists():
         raise ValueError("--registry must not be a broken symbolic link")
     if expanded_registry.exists() and expanded_registry.is_dir():

@@ -481,3 +481,63 @@ def test_sync_installed_expands_tilde_for_codex_home_and_plan_file(
     assert proc_execute.returncode == 0
     assert payload_execute == {"ok": True, "status": "not_installed", "results": []}
     assert list(outside.iterdir()) == []
+
+
+def test_automation_prompts_rejects_broken_and_file_parent_ancestors_allows_valid_symlink_parent(
+    tmp_path: Path,
+) -> None:
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    registry = tmp_path / "registry.json"
+    broken_link = tmp_path / "broken-parent"
+    broken_link.symlink_to(tmp_path / "missing-target")
+    regular_file = tmp_path / "regular-parent"
+    regular_file.write_text("file\n", encoding="utf-8")
+    valid_target = tmp_path / "valid-target"
+    valid_target.mkdir()
+    valid_link = tmp_path / "valid-parent"
+    valid_link.symlink_to(valid_target)
+
+    for parent, fragment in ((broken_link, "broken symbolic link"), (regular_file, "regular file")):
+        proc_home, payload_home = _run_cli(
+            "--registry",
+            str(registry),
+            "automation-prompts",
+            "sync-installed",
+            "--codex-home",
+            str(parent / "new-home"),
+            cwd=outside,
+        )
+        assert proc_home.returncode == 1
+        assert payload_home["ok"] is False
+        assert "--codex-home" in payload_home["error"]
+        assert fragment in payload_home["error"]
+
+        proc_plan, payload_plan = _run_cli(
+            "--registry",
+            str(registry),
+            "automation-prompts",
+            "plan",
+            "--codex-home",
+            str(valid_target),
+            "--plan-file",
+            str(parent / "plan.json"),
+            cwd=outside,
+        )
+        assert proc_plan.returncode == 1
+        assert payload_plan["ok"] is False
+        assert "--plan-file" in payload_plan["error"]
+        assert fragment in payload_plan["error"]
+
+    proc_ok, payload_ok = _run_cli(
+        "--registry",
+        str(registry),
+        "automation-prompts",
+        "sync-installed",
+        "--codex-home",
+        str(valid_link / "new-home"),
+        cwd=outside,
+    )
+    assert proc_ok.returncode == 0
+    assert payload_ok == {"ok": True, "status": "not_installed", "entries": []}
+    assert list(outside.iterdir()) == []
