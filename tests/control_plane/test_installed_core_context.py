@@ -127,7 +127,8 @@ def test_installed_operation_inbox_reads_core_store_only_when_present(core_pytho
     script = '''
 import importlib.util, sys
 from pathlib import Path
-assert importlib.util.find_spec("loopx.chat.store") is None
+if importlib.util.find_spec("loopx.chat") is not None:
+    assert importlib.util.find_spec("loopx.chat.store") is None
 from loopx.control_plane.collaboration.operation_handoff import pending_operation_handoffs
 root = Path(sys.argv[1])
 expected = {"items": [], "pending_count": 0, "overflow": None, "next_cursor": None}
