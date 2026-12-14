@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import argparse
 from collections.abc import Callable
+import json
+import math
 import os
 from pathlib import Path
 import stat
@@ -182,7 +184,123 @@ def collect_context_delivery_storage_diagnostics(
     }
 
 
+def _expand_non_blank_path(raw: object, *, flag: str) -> Path:
+    text = str(raw) if isinstance(raw, Path) else raw
+    if not isinstance(text, str) or not text.strip():
+        raise ValueError(f"{flag} must be a non-empty path")
+    if "\x00" in text:
+        raise ValueError(f"{flag} contains an invalid NUL byte")
+    try:
+        return Path(text).expanduser()
+    except RuntimeError as exc:
+        raise ValueError(f"{flag} home directory could not be expanded") from exc
+
+
+def _stat_path_if_present(path: Path, *, flag: str) -> os.stat_result | None:
+    for ancestor in path.parents:
+        try:
+            lst = ancestor.lstat()
+        except FileNotFoundError:
+            continue
+        except NotADirectoryError as exc:
+            raise ValueError(f"{flag} parent path must be a directory") from exc
+        except OSError as exc:
+            raise ValueError(f"{flag} parent directory is not accessible") from exc
+        if stat.S_ISLNK(lst.st_mode):
+            try:
+                st = ancestor.stat()
+            except FileNotFoundError as exc:
+                raise ValueError(f"{flag} parent path contains a broken symlink") from exc
+            except NotADirectoryError as exc:
+                raise ValueError(f"{flag} parent path must be a directory") from exc
+            except OSError as exc:
+                raise ValueError(f"{flag} parent directory is not accessible") from exc
+        else:
+            st = lst
+        if not stat.S_ISDIR(st.st_mode):
+            raise ValueError(f"{flag} parent path must be a directory")
+        break
+    try:
+        lst = path.lstat()
+    except FileNotFoundError:
+        return None
+    except NotADirectoryError as exc:
+        raise ValueError(f"{flag} parent path must be a directory") from exc
+    except OSError as exc:
+        raise ValueError(f"{flag} is not accessible") from exc
+    if not stat.S_ISLNK(lst.st_mode):
+        return lst
+    try:
+        return path.stat()
+    except FileNotFoundError as exc:
+        raise ValueError(f"{flag} must not be a broken symlink") from exc
+    except NotADirectoryError as exc:
+        raise ValueError(f"{flag} parent path must be a directory") from exc
+    except OSError as exc:
+        raise ValueError(f"{flag} is not accessible") from exc
+
+
+def _validate_optional_directory(path: Path, *, flag: str) -> Path:
+    st = _stat_path_if_present(path, flag=flag)
+    if st is not None and not stat.S_ISDIR(st.st_mode):
+        raise ValueError(f"{flag} must be a directory")
+    return path
+
+
+def _validate_registry_file_for_prune(registry_path: Path) -> Path:
+    expanded = _expand_non_blank_path(registry_path, flag="--registry")
+    st = _stat_path_if_present(expanded, flag="--registry")
+    if st is None:
+        return expanded
+    if stat.S_ISDIR(st.st_mode):
+        raise ValueError("--registry must be a regular file, not a directory")
+    if not stat.S_ISREG(st.st_mode):
+        raise ValueError("--registry must be a regular file")
+    try:
+        with expanded.open("rb") as handle:
+            if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+                raise ValueError("--registry must be a regular file")
+            raw = handle.read()
+    except ValueError:
+        raise
+    except OSError as exc:
+        raise ValueError("--registry could not be read") from exc
+    try:
+        decoded = json.loads(raw.decode("utf-8-sig"))
+    except UnicodeDecodeError as exc:
+        raise ValueError("--registry must be valid UTF-8") from exc
+    except json.JSONDecodeError as exc:
+        raise ValueError("--registry must contain valid JSON") from exc
+    if not isinstance(decoded, dict):
+        raise ValueError("--registry must contain a JSON object")
+    return expanded
+
+
+def _validate_context_delivery_dir(root: Path) -> None:
+    try:
+        lst = root.lstat()
+    except FileNotFoundError:
+        return
+    except NotADirectoryError as exc:
+        raise ValueError("context-delivery parent path must be a directory") from exc
+    except OSError as exc:
+        raise ValueError("context-delivery directory is not accessible") from exc
+    if stat.S_ISLNK(lst.st_mode) or not stat.S_ISDIR(lst.st_mode):
+        raise ValueError("context-delivery path must be a directory")
+
+
 def render_context_prune_markdown(payload: dict[str, Any]) -> str:
+    if payload.get("ok") is False:
+        lines = [
+            "# LoopX Context-Delivery Prune",
+            "",
+            "- ok: `False`",
+        ]
+        if payload.get("reason"):
+            lines.append(f"- reason: {payload['reason']}")
+        if payload.get("error"):
+            lines.append(f"- error: {payload['error']}")
+        return "\n".join(lines)
     mode = payload.get("mode", "dry_run")
     before = payload.get("before") or {}
     after = payload.get("after") or before
@@ -216,16 +334,18 @@ def handle_context_prune_command(
     runtime_root_arg: str | None,
     print_payload: Callable[[dict[str, Any], str, Callable[[dict[str, Any]], str]], None],
 ) -> int:
-    if bool(getattr(args, "dry_run", False)) and bool(getattr(args, "execute", False)):
+    fmt = str(getattr(args, "subcommand_format", None) or getattr(args, "format", "markdown"))
+
+    def _fail(reason: str) -> int:
         print_payload(
-            {
-                "ok": False,
-                "reason": "choose either --dry-run or --execute for quota context-prune",
-            },
-            args.format,
+            {"ok": False, "reason": reason},
+            fmt,
             render_context_prune_markdown,
         )
         return 1
+
+    if bool(getattr(args, "dry_run", False)) and bool(getattr(args, "execute", False)):
+        return _fail("choose either --dry-run or --execute for quota context-prune")
 
     min_age = getattr(args, "prune_min_age_seconds", None)
     effective_min_age = DEFAULT_MIN_AGE_SECONDS if min_age is None else float(min_age)
@@ -233,26 +353,48 @@ def handle_context_prune_command(
     effective_keep_recent = (
         DEFAULT_KEEP_RECENT_PER_PREFIX if keep_recent is None else int(keep_recent)
     )
-    max_sweeps = int(getattr(args, "prune_max_sweeps", None) or DEFAULT_DRAIN_MAX_SWEEPS)
+    raw_max_sweeps = getattr(args, "prune_max_sweeps", None)
+    max_sweeps = (
+        DEFAULT_DRAIN_MAX_SWEEPS if raw_max_sweeps is None else int(raw_max_sweeps)
+    )
     drain = bool(getattr(args, "drain", False))
     execute = bool(getattr(args, "execute", False))
 
-    if effective_min_age < 0 or effective_keep_recent < 0 or max_sweeps <= 0:
-        print_payload(
-            {
-                "ok": False,
-                "reason": "context-prune age/keep-recent must be >= 0 and max-sweeps > 0",
-            },
-            args.format,
-            render_context_prune_markdown,
+    if (
+        not math.isfinite(effective_min_age)
+        or effective_min_age < 0
+        or effective_keep_recent < 0
+        or max_sweeps <= 0
+    ):
+        return _fail(
+            "context-prune age/keep-recent must be finite and >= 0, and max-sweeps > 0"
         )
-        return 1
 
-    route = configured_runtime_route(
-        registry_path=registry_path, runtime_root_override=runtime_root_arg
-    )
-    runtime_root = Path(str(route["selected_runtime_root"])).expanduser().resolve()
-    root = runtime_root / "context-delivery"
+    try:
+        if runtime_root_arg is not None:
+            runtime_root = _validate_optional_directory(
+                _expand_non_blank_path(runtime_root_arg, flag="--runtime-root"),
+                flag="--runtime-root",
+            ).resolve()
+        else:
+            validated_registry = _validate_registry_file_for_prune(registry_path)
+            route = configured_runtime_route(
+                registry_path=validated_registry, runtime_root_override=None
+            )
+            runtime_root = _validate_optional_directory(
+                _expand_non_blank_path(
+                    route["selected_runtime_root"], flag="--runtime-root"
+                ),
+                flag="--runtime-root",
+            ).resolve()
+        root = runtime_root / "context-delivery"
+        _validate_context_delivery_dir(root)
+    except ValueError as exc:
+        return _fail(str(exc))
+    except RuntimeError:
+        return _fail("runtime root home directory could not be expanded")
+    except OSError:
+        return _fail("context-prune runtime root is not accessible")
 
     before = collect_context_delivery_storage_diagnostics(
         runtime_root,
@@ -273,7 +415,7 @@ def handle_context_prune_command(
             "before": before,
             "after": before,
         }
-        print_payload(payload, args.format, render_context_prune_markdown)
+        print_payload(payload, fmt, render_context_prune_markdown)
         return 0
 
     sweep_limit = max_sweeps if drain else 1
@@ -336,5 +478,5 @@ def handle_context_prune_command(
         "before": before,
         "after": after,
     }
-    print_payload(payload, args.format, render_context_prune_markdown)
+    print_payload(payload, fmt, render_context_prune_markdown)
     return 0
