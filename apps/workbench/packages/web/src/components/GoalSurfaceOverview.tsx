@@ -1,3 +1,5 @@
+import { GoalDispatchOverview, type GoalDispatchProps } from './GoalDispatchedAgentsStrip';
+import type { Thread } from '../api';
 import { useContext, useState, type ReactNode } from 'react';
 import type { GoalSurfaceDataModel } from '../a2ui/goal-surface';
 import { formatNumber, t } from '../i18n';
@@ -14,7 +16,8 @@ import { GoalArtifact, GoalItemActions } from './GoalItemActions';
 import { Sparkline } from './GoalSurfaceCatalog';
 import { IconArrowRight, IconChevron, IconExternal, IconList, IconRefresh, IconTarget } from './icons';
 
-export interface GoalSurfaceReader {
+export interface GoalSurfaceReader extends GoalDispatchProps {
+  threads?: readonly Thread[];
   goal: LoopxGoal;
   workspace?: string | null;
   tree: AcceptanceTreeView | null;
@@ -112,6 +115,7 @@ export function GoalSurfaceOverview({ reader, token, detail, data, children }: {
         {workspace && <p>{t('loopx.goal.workspace')} · <code>{workspace}</code></p>}
       </div>}
     </header>
+    <GoalDispatchOverview {...reader} goalId={goal.goalId} detail={detail} />
     <section className="gs-focus">
       <div className="gs-between">
         <strong><IconList size={16} />{t('loopx.accept.next')}</strong>

@@ -3,6 +3,9 @@ import { createPortal } from 'react-dom';
 
 const EMPTY_SET: Set<string> = new Set();
 import type { ExternalSession, HostInfo, SearchHit, Section, Thread } from '../api';
+import { deriveGoalDispatchedAgents, filterSidebarDispatchedEntries, type DispatchedAgentEntry } from '../loopx/goal-dispatch-activity';
+import type { ManagerDelegation } from '../loopx/manager';
+import { dispatchLabel } from './GoalDispatchedAgentsStrip';
 import type { LoopxGoal } from '../loopx/status';
 import { countSidebarNeedsYou } from '../loopx/goals-page';
 import type { AgentMarkInfo } from '../thread-cache';
@@ -81,7 +84,10 @@ interface Props {
   coreDirectory?: {
     active?: boolean;
     selectedGoalId?: string | null;
-    goals: readonly (Pick<LoopxGoal, 'goalId' | 'title' | 'activationState' | 'registeredAgents'> & { status?: string | null })[];
+    goals: readonly (Pick<LoopxGoal, 'goalId' | 'title' | 'activationState' | 'registeredAgents' | 'hostTurns' | 'subagentActivity' | 'hostWorkerObservations'> & { status?: string | null })[];
+    delegationsByGoal?: ReadonlyMap<string, readonly ManagerDelegation[]>;
+    hostSubagentsByGoal?: ReadonlyMap<string, readonly DispatchedAgentEntry[]>;
+    openSteward?: (goalId: string) => void;
     needsCount?: number;
     pending: boolean;
     failure: string | null;
@@ -949,7 +955,15 @@ export function Sidebar({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selectedGroup, selectedId]);
 
+  const goalsById = new Map(directory?.goals.map(goal => [goal.goalId, goal]));
   const goalSections = goalGroups.map(group => {
+    const groupThreads = group.items.map(item => item.thread);
+    const dispatchSummary = !mergedModel && directory ? deriveGoalDispatchedAgents({
+      goalId: group.goalId, goal: group.available ? goalsById.get(group.goalId) : null, agents, localThreads: groupThreads,
+      delegations: directory.delegationsByGoal?.get(group.goalId), hostSubagents: directory.hostSubagentsByGoal?.get(group.goalId),
+    }) : null;
+    const sidebarDispatches = dispatchSummary ? filterSidebarDispatchedEntries(dispatchSummary, groupThreads) : [];
+    const running = !mergedModel && (dispatchSummary?.liveCount || groupThreads.some(th => th.status === 'running'));
     const open = isOpen(group.key);
     const active = group.available && directory?.selectedGoalId === group.goalId;
     const need = !mergedModel && needsYouGoals.has(group.goalId) && !group.items.every(item => item.thread.loopxInfo?.missing);
@@ -967,10 +981,32 @@ export function Sidebar({
             onClick={() => group.available ? directory?.open(group.goalId) : toggle(group.key)}>
             <span>{title}</span>
             {need && <span className="sidebar-ws-dot is-waiting" role="img" aria-label={t('sidebar.statusGroup.need')} />}
+            {!need && !!running && <span className="sidebar-ws-dot is-running" role="img" aria-label={t('status.running')} />}
             <span className="loop-goal-count">{group.items.length}</span>
           </button>
         </div>
-        {open && <div className="loop-goal-members">{group.items.map(item => hostedEntry(item))}</div>}
+        {open && <div className="loop-goal-members">
+          {group.items.map(item => hostedEntry(item))}
+          {sidebarDispatches.map(entry => {
+            const { target, state } = entry;
+            const icon = entry.source !== 'host_subagent' && agentById.get(entry.agentId)?.icon;
+            const waiting = state === 'delivered' || state === 'read';
+            return <button type="button" className="loop-goal-dispatch-row" key={entry.id}
+              data-testid="sidebar-dispatched-row" data-dispatch-source={entry.source}
+              title={t(entry.source === 'host_subagent' ? 'loopx.dispatch.host' : 'loopx.dispatch.core') + ' · ' + entry.displayName}
+              onClick={() => {
+                if (target.kind === 'thread') onSelect(target.threadId);
+                else if (target.kind === 'steward' && directory?.openSteward) directory.openSteward(group.goalId);
+                else if (group.available) directory?.open(group.goalId);
+                else onSelect(groupThreads[0].id);
+              }}>
+              <span className={`sidebar-ws-dot ${entry.live ? 'is-running' : waiting ? 'is-waiting' : 'is-idle'}`} />
+              {icon && <AgentMark path={icon} size={12} />}
+              <span className="wb-dispatch-name">{entry.displayName}{entry.role && entry.role !== entry.displayName && ' · ' + entry.role}</span>
+              <span className="wb-dispatch-state">{waiting ? t('loopx.dispatch.waiting') : dispatchLabel(state)}</span>
+            </button>;
+          })}
+        </div>}
       </section>
     );
   });

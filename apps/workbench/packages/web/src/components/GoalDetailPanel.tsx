@@ -1,3 +1,4 @@
+import type { GoalDispatchProps } from './GoalDispatchedAgentsStrip';
 import type { GoalTurns } from './GoalInlineTurns';
 import { useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
@@ -15,7 +16,7 @@ import { IconBack, IconClose, IconCrab } from './icons';
 export const GOAL_PANEL_WIDTH_KEY = 'calli.goalPanel.width';
 export const GOAL_PANEL_DEFAULT_WIDTH = 448;
 
-export interface GoalDetailPanelProps {
+export interface GoalDetailPanelProps extends GoalDispatchProps {
   token: string | undefined;
   cadenceThreadId?: string | null;
   onOpenCadenceThread?: (thread: Thread) => void;
@@ -39,7 +40,6 @@ export interface GoalDetailPanelProps {
   onClose: () => void;
   onBack?: () => void;
   onBrowseFiles: (threadId: string) => void;
-  onOpenConversation?: () => void;
   onOpenManagedSession?: () => void;
   onChanged: () => void;
 }
@@ -50,6 +50,7 @@ export interface GoalDetailPanelProps {
  * acceptance checks, and reports remain comfortable to read without crowding or overlap.
  */
 export function GoalDetailPanel({
+  agents, delegations, threadEvents, onOpenThread, onOpenSteward,
   token,
   cadenceThreadId,
   onOpenCadenceThread,
@@ -219,6 +220,8 @@ export function GoalDetailPanel({
                 </div>
               )}
               <GoalDetails
+                agents={agents} delegations={delegations} threadEvents={threadEvents}
+                onOpenThread={onOpenThread} onOpenSteward={onOpenSteward}
                 key={goalId}
                 token={token}
                 cadenceThreadId={cadenceThreadId}

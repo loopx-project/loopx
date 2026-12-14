@@ -4996,7 +4996,7 @@
   cursor: pointer;
 }
 .loop-goal-toggle { width: 26px; justify-content: center; flex-shrink: 0; }
-.loop-goal-title { min-width: 0; flex: 1; gap: 8px; padding: 3px 9px 3px 4px; font-size: 14px; font-weight: 600; color: var(--text); }
+.loop-goal-title { min-width: 0; flex: 1; flex-wrap: nowrap; white-space: nowrap; gap: 8px; padding: 3px 9px 3px 4px; font-size: 14px; font-weight: 600; color: var(--text); }
 .loop-goal-title > span:first-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .loop-goal-title:hover, .loop-goal-toggle:hover, .loop-goal-title[aria-current] { background: var(--hover); color: var(--text); }
 .loop-goal-count { margin-inline-start: auto; font-size: 12px; font-weight: 400; color: var(--muted); font-variant-numeric: tabular-nums; }
@@ -5004,3 +5004,45 @@
 .compact .loop-goal-toggle { width: 36px; }
 .compact .loop-goal-toggle, .compact .loop-goal-title { min-height: 42px; font-size: 15px; }
 .compact .loop-goal-members { margin-inline-start: 17px; }
+
+/* Goal activity reuses the existing status dots and the conversation's inline panel. */
+.loop-goal-dispatch-row, .wb-dispatch-row {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  min-height: 32px;
+  gap: 7px;
+  font-size: 13px;
+  color: var(--text);
+}
+.loop-goal-dispatch-row {
+  width: 100%;
+  border: 0;
+  background: transparent;
+  border-radius: var(--radius-xs);
+  padding: 3px 9px;
+  text-align: start;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.loop-goal-dispatch-row:hover { background: var(--hover); }
+.wb-dispatch-name, .wb-dispatch-note, .wb-sup-pill.is-dispatched > span:last-child {
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.wb-dispatch-row .wb-dispatch-name { flex: 0 1 auto; font-weight: 550; }
+.wb-dispatch-note { flex: 1 2 80px; color: var(--muted); font-size: 12px; }
+.wb-dispatch-state, .wb-dispatch-source { flex: none; color: var(--muted); white-space: nowrap; }
+.wb-dispatch-state { margin-inline-start: auto; font-size: 12px; }
+.wb-dispatch-source { font-size: 11px; background: var(--surface-2); border-radius: var(--radius-xs); padding: 1px 5px; }
+.wb-dispatch-row .icon-btn { flex: none; width: 28px; height: 28px; }
+.wb-dispatch-row .is-idle { background: var(--faint); }
+.wb-dispatch-issue { color: var(--warn); font-size: 12px; }
+.wb-sup-pills:has(.is-dispatched) { flex-wrap: wrap; }
+.wb-sup-pill.is-dispatched { min-width: 0; max-width: 100%; }
+.wb-sup-pill.is-dispatched.is-active .sidebar-ws-dot.is-running { background: currentColor; }
+@media (prefers-reduced-motion: reduce) {
+  .wb-dispatch-row .is-live, .is-dispatched .is-running, .loop-goal .sidebar-ws-dot.is-running { animation: none; }
+}
