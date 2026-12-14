@@ -534,7 +534,15 @@ function retryBeforeStart(session: JsonObject, request: JsonObject, basis: JsonO
   if (basis.obligation != null) {
     if (typeof basis.obligation !== "string" || !basis.obligation || request.todo_id != null) return false;
     const replan = "replan." + createHash("sha256").update(basis.obligation).digest("hex").slice(0, 40);
-    if (operation !== replan && !(prior.status === "failed" && operation === replan + ".precommit-retry")) return false;
+    // Match the current Quota obligation on later automatic reviews as well.
+    // A user operation with a similar name cannot authorize recovery.
+    const attempt = prior.status === "failed" && operation.endsWith(".precommit-retry")
+      ? operation.slice(0, -".precommit-retry".length) : operation;
+    if (attempt !== replan) {
+      const prefix = replan + ".review.", index = attempt.slice(prefix.length);
+      if (prior.automatic_advancement !== true || !attempt.startsWith(prefix)
+          || !/^[1-9][0-9]*$/u.test(index) || !Number.isSafeInteger(Number(index))) return false;
+    }
   }
   if (prior.status === "failed") {
     return prior.error_code === "model_auth_unavailable" && prior.started_at === null && prior.first_event_at === null

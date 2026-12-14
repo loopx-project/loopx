@@ -126,7 +126,8 @@ def _assert_review_boundaries(runtime, actor, done, previous, current):
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
-def test_automatic_review_refreshes_changed_evidence_once(steward, tmp_path, monkeypatch, provider):
+@pytest.mark.parametrize("auth", [False, True])
+def test_automatic_review_refreshes_changed_evidence_once(steward, tmp_path, monkeypatch, provider, auth):
     service, row, owner, task, _, capture = managed_fixture(steward, tmp_path, monkeypatch, provider)
     store, runtime, *_ = steward
     sid, agent = row["session_id"], owner["agent_id"]
@@ -190,8 +191,29 @@ def test_automatic_review_refreshes_changed_evidence_once(steward, tmp_path, mon
     assert capture.stat().st_size == before
     assert continuation.continuation_status(runtime, store.load_session(sid))["next_eligible_at_ms"] == end + 60_000
     now_ms += 1
+    expected_attempt = pending["client_turn_id"] + ".review.1"
+    if auth:
+        from unittest.mock import Mock
+        from loopx.capabilities.native_chat import managed_retry
+        from loopx.hosts.errors import CodexChatAgentError
+
+        with monkeypatch.context() as patch:
+            patch.setattr(runtime, "_ensure_adapter_locked", Mock(side_effect=CodexChatAgentError(
+                "Account owner starting", error_code="model_auth_unavailable", gate=None)))
+            with pytest.raises(CodexChatAgentError):
+                continuation.advance_idle_session(service, actor)
+        refused = store.turn_for_client(sid, expected_attempt)
+        assert refused["status"] == "failed" and refused["started_at"] is None
+        assert refused["response"] is None and capture.stat().st_size == before
+        assert continuation.advance_idle_session(service, actor) is None
+        monkeypatch.setattr(managed_retry, "timestamp_age_at_least", lambda *a, **kw: True)
+        check = managed_retry.recovery_probe(service, actor, obligation=fresh["obligation_id"])
+        operation = expected_attempt.removeprefix("managed.")
+        assert check(operation, refused)
+        assert not check(operation, {k: v for k, v in refused.items() if k != "_automatic_continuation"})
+        expected_attempt += ".admission-retry"
     retry = continuation.advance_idle_session(service, actor)
-    assert retry and retry["client_turn_id"] == pending["client_turn_id"] + ".review.1"
+    assert retry and retry["client_turn_id"] == expected_attempt
     reviewed = finish(runtime, retry)
     result = reviewed["response"]["native_loopx"]
     assert result["result_kind"] == "replan_required" and result["status"] == "committed"
