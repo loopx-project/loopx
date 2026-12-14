@@ -378,17 +378,9 @@ def _pending_result(root, snapshot, scope, operation_cursor):
 
 
 
-def _pending_receipt_states(runtime_root, rows):
-    return read_inbox_transaction(runtime_root, {
-        "operation": "receipt_states", "rows": rows,
-    })["items"]
-
-
-def controlled_request_readback(root: Path, row: dict[str, Any]) -> dict[str, Any] | None:
-    """Reuse the actual inbox/result owners for every current request surface."""
-    if "request_control" not in row:
-        return None
-    return _pending_receipt_states(root, [row])[0]
+def request_receipt_state(root: Path, row: dict[str, Any]) -> dict[str, Any]:
+    """Use the Inbox's validated result chain for both original and revised requests."""
+    return read_inbox_transaction(root, {"operation": "receipt_states", "rows": [row]})["items"][0]
 
 
 @effect_runtime_request_scope()

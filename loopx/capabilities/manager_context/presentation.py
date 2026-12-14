@@ -18,7 +18,7 @@ from ...control_plane.collaboration.goal_instance_scope import (
     collaboration_goal_scope,
     decide_collaboration_lifecycle,
 )
-from ...control_plane.collaboration.inbox import controlled_request_readback
+from ...control_plane.collaboration.inbox import request_receipt_state
 
 _TERMINAL_STATUSES = frozenset({"completed", "interrupted", "timed_out", "failed"})
 _PLAIN_TURN_CACHE_MAX = 16384
@@ -283,8 +283,18 @@ def _project_receipt(
             "session_id": session_id,
             "turn_id": tid,
         }
-    controlled = controlled_request_readback(root, row)
-    if controlled is not None:
+    if "request_control" not in row and not any(
+        reply["phase"] == "conclusion" for reply in collaboration["returns"]
+    ):
+        return collaboration
+    controlled = request_receipt_state(root, row)
+    # Delivery closes one message, not necessarily the request. Expose only
+    # the validated latest result's marker, never its private work details.
+    if controlled["kind"] == "awaiting_conclusion" and controlled.get("remaining_work"):
+        for reply in collaboration["returns"]:
+            if reply.get("result_key", reply["phase"]) == controlled.get("latest_result_key"):
+                reply["has_remaining_work"] = True
+    if "request_control" in row:
         current = controlled.get("readback")
         collaboration["request_control"] = safe(controlled.get("request_control_view"))
         collaboration["receipt_warnings"] = controlled["warnings"]

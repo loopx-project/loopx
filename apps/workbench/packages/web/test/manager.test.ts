@@ -456,6 +456,12 @@ test('only outstanding receipts in the same Goal and current history page need r
   assert.equal(hasPendingGoalReturns(messages({decision: 'unavailable'}), 'preview'), false);
   const done = messages({returns: [{phase: 'conclusion', status: 'delivered'}]});
   const queued = messages({returns: [{phase: 'conclusion', status: 'queued'}]});
+  const partial = {phase: 'conclusion', status: 'delivered', has_remaining_work: true};
+  assert.equal(hasPendingGoalReturns(messages({returns: [partial]}), 'preview'), true);
+  assert.equal(hasPendingGoalReturns(messages({returns: [{...partial, has_remaining_work: 'true'}]}), 'preview'), false);
+  assert.equal(hasPendingGoalReturns(messages({request_revision: 2, returns: [
+    {...partial, request_revision: 1}, {phase: 'conclusion', status: 'delivered', request_revision: 2},
+  ]}), 'preview'), false);
   assert.equal(hasPendingGoalReturns(done, 'preview'), false);
   assert.equal(hasPendingGoalReturns([...queued, ...done], 'preview'), true);
   assert.equal(hasPendingGoalReturns([...queued, ...Array(DEFAULT_MANAGER_HISTORY_LIMIT).fill(done[0])], 'preview'), false);

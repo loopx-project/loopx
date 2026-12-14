@@ -566,6 +566,39 @@ def test_original_chat_route_remains_independent_of_peer_mailbox(flow, peer_data
             offline.rename(database)
 
 
+def test_goal_conversation_keeps_partial_reply_open_until_final_delivery(flow):
+    from loopx.capabilities.manager_context.presentation import project_collaboration
+
+    root, registry, store, create = flow
+    brief = {"schema_version": "collaboration_brief_v0", "purpose": "Check the build",
+             "context": "Test the original revision", "constraints": [], "inputs": [],
+             "acceptance": ["Build verified"], "return_requirement": "Return verification"}
+    session, _, receipt = create(project=True, brief=brief)
+    rid, sid = receipt["request_id"], session["session_id"]
+    acknowledge(root, "research", "worker", rid, "adopt", "Inspect the build")
+
+    def replies():
+        reader = ChatSessionStore(root)
+        messages = reader.messages(sid)
+        rows = project_collaboration(reader, root, sid, messages, registry=registry)
+        card, = [row["collaboration"] for row in rows if row.get("collaboration")]
+        assert card["request_id"] == rid and "Private verification" not in json.dumps(card)
+        assert reader.messages(sid) == messages
+        return [(item["status"], item.get("has_remaining_work")) for item in card["returns"]]
+
+    def local_only(*args):
+        pytest.fail("Unexpected external delivery")
+
+    report(root, "research", "worker", rid, "conclusion", "First check passed.",
+           remaining_work={"summary": "Private verification", "resume_when": "Build available"})
+    assert drain(root, registry, store, local_only) == 1
+    assert replies() == [("delivered", True)]
+    report(root, "research", "worker", rid, "conclusion", "Verified.", update_id="final")
+    assert replies() == [("delivered", None), ("queued", None)]
+    assert drain(root, registry, store, local_only) == 1
+    assert replies() == [("delivered", None), ("delivered", None)]
+
+
 def test_handoff_reader_retains_partial_scope_after_delivery_and_later_results(flow):
     from loopx.capabilities.manager_context.inspection import ManagerInspection, TOOL_NAME
 

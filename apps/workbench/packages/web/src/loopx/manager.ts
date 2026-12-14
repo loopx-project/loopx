@@ -35,6 +35,7 @@ export interface ManagerDelegation {
   readStatus: string;
   decision: string;
   returnStatus: string | null;
+  hasRemainingWork?: boolean;
 }
 
 function objectRow(value: unknown): Record<string, unknown> {
@@ -61,6 +62,7 @@ function readDelegations(message: Record<string, unknown>, goalId?: string): Man
       purpose: typeof purpose === 'string' ? purpose : '',
       readStatus: typeof row.read_status === 'string' ? row.read_status : 'unavailable',
       decision: typeof row.decision === 'string' ? row.decision : 'unavailable',
+      ...(conclusion?.has_remaining_work === true && !conclusion.error ? { hasRemainingWork: true } : {}),
       returnStatus: conclusion && !conclusion.error && typeof conclusion.status === 'string'
         ? conclusion.status : conclusion ? 'unavailable' : null,
     });
@@ -111,7 +113,8 @@ export function hasPendingGoalReturns(messages: readonly ManagerMessage[] | null
   if (!messages) return false;
   return messages.slice(-DEFAULT_MANAGER_HISTORY_LIMIT).some(message => message.delegations?.some(item => {
     if (item.goalId !== goalId) return false;
-    if (item.returnStatus !== null) return item.returnStatus === 'queued';
+    if (item.returnStatus !== null) return item.returnStatus === 'queued'
+      || (item.returnStatus === 'delivered' && item.hasRemainingWork === true);
     return item.decision === 'pending' || item.decision === 'not_recorded'
       || item.decision === 'adopt' || item.decision === 'defer';
   }));
