@@ -820,3 +820,59 @@ test("finalize owns unchanged-reason public safety and budget", () => {
     /vision_unchanged_reason exceeds 240 chars/,
   );
 });
+
+test("unscoped finalize without agent_id marks vision checkpoint not_required unless unchanged reason or invalid packet is supplied", () => {
+  const unscoped = buildVisionCheckpoint(finalizeRequest({
+    agent_id: null,
+    agent_vision: null,
+    existing_agent_vision: null,
+    delivery_outcome: "outcome_progress",
+    active_state_next_action_would_update: true,
+  }));
+  assert.equal(unscoped.agent_id, null);
+  assert.equal(unscoped.required, false);
+  assert.equal(unscoped.satisfied, true);
+  assert.equal(unscoped.decision, "not_required");
+  assert.equal("missing_baseline" in unscoped, false);
+  assert.equal("required_resolution" in unscoped, false);
+
+  // Explicit unchanged reason without a baseline still fails closed even when unscoped.
+  const rejectedUnchanged = buildVisionCheckpoint(finalizeRequest({
+    agent_id: null,
+    agent_vision: null,
+    existing_agent_vision: null,
+    vision_unchanged_reason: "No baseline exists yet.",
+  }));
+  assert.equal(rejectedUnchanged.required, true);
+  assert.equal(rejectedUnchanged.satisfied, false);
+  assert.equal(rejectedUnchanged.decision, "missing_required");
+  assert.equal(rejectedUnchanged.missing_baseline, true);
+  assert.equal(rejectedUnchanged.rejected_unchanged_reason, "No baseline exists yet.");
+
+  // Supplying an agent_vision packet with an invalid continuation path_delta still fails closed.
+  const invalidPacket = buildVisionCheckpoint(finalizeRequest({
+    agent_id: null,
+    agent_vision: {
+      state: "vision_active",
+      path_delta: { outcome: "invalid_outcome" },
+    },
+    existing_agent_vision: null,
+    delivery_outcome: "outcome_progress",
+  }));
+  assert.equal(invalidPacket.required, true);
+  assert.equal(invalidPacket.satisfied, false);
+  assert.equal(invalidPacket.decision, "missing_required");
+  assert.deepEqual(invalidPacket.unqualified_components, ["path_outcome_valid"]);
+
+  // Scoped agent_id behavior stays fail-closed when no vision patch is provided.
+  const scoped = buildVisionCheckpoint(finalizeRequest({
+    agent_id: "agent-a",
+    agent_vision: null,
+    existing_agent_vision: null,
+    delivery_outcome: "outcome_progress",
+  }));
+  assert.equal(scoped.required, true);
+  assert.equal(scoped.satisfied, false);
+  assert.equal(scoped.decision, "missing_required");
+  assert.equal(scoped.missing_baseline, true);
+});

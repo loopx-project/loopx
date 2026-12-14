@@ -1085,7 +1085,12 @@ export function buildVisionCheckpoint(value: unknown): JsonObject {
   const requiredTriggers = triggers.filter((trigger) =>
     trigger.kind !== "in_flight_continuation"
   );
-  const required = requiredTriggers.length > 0 || unchanged !== null;
+  // Per-agent vision patches and checkpoint recovery both require an agent_id;
+  // unscoped goal refreshes without an agent_id cannot satisfy a required
+  // per-agent vision checkpoint unless an explicit vision payload or unchanged
+  // reason was supplied.
+  const agentScoped = request.agent_id !== null || request.agent_vision !== null;
+  const required = (agentScoped && requiredTriggers.length > 0) || unchanged !== null;
   const materialCloseout = request.delivery_outcome !== "outcome_gap" && triggers.some((trigger) =>
     trigger.kind === "material_delivery_outcome"
   );
