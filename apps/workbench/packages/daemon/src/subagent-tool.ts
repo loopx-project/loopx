@@ -22,6 +22,21 @@ export interface ProjectedSubagentTool {
   updatedAt?: string;
 }
 
+const SUBAGENT_REFRESH_TOOLS = new Set([
+  'invoke_subagent', 'collabAgentToolCall', 'collab_tool_call', 'spawn_agent', 'spawnAgent',
+  'send_input', 'sendInput', 'resume_agent', 'resumeAgent', 'wait', 'wait_agent', 'waitAgent',
+  'close_agent', 'closeAgent', 'send_message', 'sendMessage', 'followup_task', 'followupTask',
+  'interrupt_agent', 'interruptAgent', 'list_agents', 'listAgents',
+]);
+
+export function isSubagentSpawnTool(tool: unknown): boolean {
+  return tool === 'invoke_subagent' || tool === 'spawn_agent' || tool === 'spawnAgent';
+}
+
+export function isSubagentRefreshTool(tool: unknown): boolean {
+  return typeof tool === 'string' && SUBAGENT_REFRESH_TOOLS.has(tool);
+}
+
 export function sanitizeSubagentLabel(value: unknown, limit: number): string | undefined {
   if (typeof value !== 'string' || !Number.isFinite(limit) || limit <= 0) return undefined;
   const text = value.trim().replace(/\s+/g, ' ');
@@ -55,8 +70,12 @@ export function conversationIdOf(output: unknown): string | undefined {
   }
   if (!output || typeof output !== 'object' || Array.isArray(output)) return;
   const row = output as Record<string, unknown>;
-  const id = row.conversationId ?? row.conversation_id;
-  return typeof id === 'string' && /^[A-Za-z0-9._:-]{6,128}$/.test(id) ? id : undefined;
+  const id = row.conversationId ?? row.conversation_id ?? row.agentId ?? row.agent_id;
+  if (id !== undefined && id !== null) return typeof id === 'string' && /^[A-Za-z0-9._:-]{6,128}$/.test(id) ? id : undefined;
+  const receivers = row.receiverThreadIds ?? row.receiver_thread_ids;
+  return Array.isArray(receivers)
+    ? receivers.find((value): value is string => typeof value === 'string' && /^[A-Za-z0-9._:-]{6,128}$/.test(value))
+    : undefined;
 }
 
 function contentId(content: unknown) {
@@ -70,13 +89,13 @@ function contentId(content: unknown) {
 
 export function projectSubagentTool(type: string, data: Record<string, any>, ts: string, previous?: ProjectedSubagentTool): ProjectedSubagentTool | undefined {
   const start = type === 'tool.start';
-  if (start ? data.tool !== 'invoke_subagent' : !previous || previous.callId !== data.id) return;
+  if (start ? !isSubagentSpawnTool(data.tool) : !previous || previous.callId !== data.id) return;
   if (typeof data.id !== 'string' || !data.id.trim() || data.id.length > 256 || /[\\/]/.test(data.id)) return;
   const status = data.status === 'canceled' ? 'cancelled' : data.status ?? previous?.status ?? 'in_progress';
   if (status !== 'in_progress' && status !== 'completed' && status !== 'failed' && status !== 'cancelled') return;
-  const role = sanitizeSubagentLabel(data.input?.Role, 80);
-  const typeName = sanitizeSubagentLabel(data.input?.TypeName, 40);
-  const conversationId = conversationIdOf(data.output) ?? contentId(data.output) ?? contentId(data.output?.content) ?? contentId(data.content);
+  const role = sanitizeSubagentLabel(data.input?.Role ?? data.input?.role ?? data.input?.nickname, 80);
+  const typeName = sanitizeSubagentLabel(data.input?.TypeName ?? data.input?.typeName ?? data.input?.agentType ?? data.input?.agent_type, 40);
+  const conversationId = conversationIdOf(data.output) ?? conversationIdOf(data.input) ?? contentId(data.output) ?? contentId(data.output?.content) ?? contentId(data.content);
   return {
     ...previous, callId: data.id, status, startedAt: previous?.startedAt ?? ts, updatedAt: ts,
     ...(role && { role }), ...(typeName && { typeName }), ...(conversationId && { conversationId }),

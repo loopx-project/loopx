@@ -112,6 +112,49 @@ test('the sidebar keeps mutually exclusive segment tabs, active-only 10px ∞ Lo
   } finally { if (storage) Object.defineProperty(globalThis, 'localStorage', storage); else Reflect.deleteProperty(globalThis, 'localStorage'); }
 });
 
+test('Codex Goal subagent appears under its Sidebar Goal group and clears on terminal observation', async () => {
+  const storage = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
+  Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: { getItem(key: string) {
+    return key.endsWith('.kindFilter') ? 'all' : key.endsWith('.activity') ? '1' : null;
+  } } });
+  const goalId = 'g-codex-sidebar';
+  const at = '2026-12-15T02:00:00.000Z';
+  const parent = { id: 'codex-sidebar-parent', title: 'Synthetic Codex Goal thread', agent: 'codex', agentSessionId: 'synthetic-codex-parent-001',
+    cwd: '/synthetic/workspace', cwdReal: '/synthetic/workspace', status: 'idle', queued: [], createdAt: at, updatedAt: at,
+    loopxInfo: { goalId, goalTitle: 'Synthetic Codex Goal', missing: false } } as unknown as Thread;
+  const entry = (state: 'running' | 'completed') => ({ id: 'host:synthetic-codex-child-001', goalId,
+    agentId: 'call_synthetic_codex_child_001', displayName: 'Synthetic Worker', role: 'Synthetic Worker', hostSurface: null,
+    source: 'host_subagent' as const, state, active: state === 'running', live: state === 'running', summary: null, updatedAt: at,
+    conversationId: 'synthetic-codex-child-001', requestId: null, target: { kind: 'none' as const } });
+  const coreDirectory = {
+    pending: false, failure: null, retry() {}, open() {},
+    hostSubagentsByGoal: new Map([[goalId, [entry('running')]]]),
+    goals: [{ goalId, title: 'Synthetic Codex Goal', activationState: 'active', hostTurns: null }],
+  };
+  let renderer!: ReactTestRenderer;
+  try {
+    await act(async () => { renderer = TestRenderer.create(createElement(Sidebar, {
+      threads: [parent], agents: [{ id: 'codex', label: 'Codex', icon: 'M4 4h16v16H4z' }], sections: [], selectedId: parent.id,
+      coreDirectory, onSelect() {}, onNew() {}, onNewIn() {}, onThreadMenu() {}, onSectionMenu() {}, onNewSection() {}, onOpenSettings() {},
+    })); });
+    const group = renderer.root.findByProps({ 'data-loop-goal': goalId });
+    assert.ok(group.findAllByProps({ 'data-testid': 'sidebar-dispatched-row' }).some(row => row.props['data-dispatch-source'] === 'host_subagent'));
+    const hostRow = group.findAllByProps({ 'data-testid': 'sidebar-dispatched-row' }).find(row => row.props['data-dispatch-source'] === 'host_subagent')!;
+    assert.equal(hostRow.findByProps({ className: 'wb-dispatch-source' }).children.join(''), '子 Agent');
+    assert.equal(hostRow.findByProps({ className: 'wb-dispatch-state' }).children.join(''), t('status.running'));
+    await act(async () => renderer.update(createElement(Sidebar, {
+      threads: [parent], agents: [{ id: 'codex', label: 'Codex', icon: 'M4 4h16v16H4z' }], sections: [], selectedId: parent.id,
+      coreDirectory: { ...coreDirectory, hostSubagentsByGoal: new Map([[goalId, [entry('completed')]]]) },
+      onSelect() {}, onNew() {}, onNewIn() {}, onThreadMenu() {}, onSectionMenu() {}, onNewSection() {}, onOpenSettings() {},
+    })));
+    assert.equal(group.findAllByProps({ 'data-testid': 'sidebar-dispatched-row' }).length, 0);
+  } finally {
+    renderer?.unmount();
+    if (storage) Object.defineProperty(globalThis, 'localStorage', storage);
+    else delete (globalThis as any).localStorage;
+  }
+});
+
 test('the workspace strip stays one row: All, a few real projects, one overflow button, and no decorative dots', () => {
   const storage = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
   Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: { getItem(key: string) { return key.endsWith('.kindFilter') ? 'ordinary' : key.endsWith('.loopx') || key.endsWith('.activity') ? '1' : null; } } });

@@ -3,7 +3,7 @@ import test from 'node:test';
 import type { StewardTaskRecord, Thread } from '../src/api';
 import type { ManagerDelegation } from '../src/loopx/manager';
 import { deriveGoalDispatchedAgents as derive, extractHostSubagentsFromEvents as extract,
-  filterDockDispatchedEntries, filterSidebarDispatchedEntries } from '../src/loopx/goal-dispatch-activity';
+  filterDockDispatchedEntries, filterSidebarDispatchedEntries, isAsyncSubagentHost } from '../src/loopx/goal-dispatch-activity';
 import { parseLoopxStatus, type HostTurnThread } from '../src/loopx/status';
 import type { StoredEvent } from '../src/timeline';
 
@@ -166,6 +166,62 @@ test('AGY async invoke remains active after parent turn.done when the daemon obs
     archivedAt: null, doneAt: null, cwd: '/synthetic/workspace', title: 'Other goal', loopxInfo: { goalId: 'other-goal', goalTitle: 'Other' } } as Thread;
   assert.deepEqual(extract([], 'other-goal', [otherGoalThread], observed, Date.parse('2026-05-01T10:05:00Z')), [],
     'observed subagents from another Goal thread never leak into sibling Goals');
+});
+
+test('Codex native subagent stays live after parent completion, deduplicates exact Core child IDs, and settles by observation', () => {
+  const codexGoalId = 'g-codex-native';
+  const childId = 'synthetic-codex-child-001';
+  const parent: Thread = { id: 'codex-parent', agent: 'codex', agentSessionId: 'synthetic-codex-parent-001',
+    status: 'idle', archivedAt: null, doneAt: null, cwd: '/synthetic/workspace', title: 'Synthetic parent',
+    loopxInfo: { goalId: codexGoalId, goalTitle: 'Synthetic Goal' } } as Thread;
+  const child: Thread = { id: 'codex-child', agent: 'codex', agentSessionId: childId, status: 'idle', archivedAt: null,
+    doneAt: null, cwd: '/synthetic/workspace', title: 'Synthetic child', loopxInfo: { goalId: codexGoalId, goalTitle: 'Synthetic Goal' } } as Thread;
+  assert.equal(isAsyncSubagentHost('codex'), true);
+  assert.equal(isAsyncSubagentHost('codex:synthetic-account'), true);
+  assert.equal(isAsyncSubagentHost('agy:synthetic-account'), true);
+  assert.equal(isAsyncSubagentHost('pi'), false);
+  const events = [
+    { ...ev(1, 'tool.start', { id: 'call_spawn_synthetic_001', tool: 'spawn_agent', status: 'in_progress', input: { role: 'Synthetic worker' } }), threadId: parent.id },
+    { ...ev(2, 'tool.end', { id: 'call_spawn_synthetic_001', tool: 'spawn_agent', status: 'completed', output: { receiverThreadIds: [childId] } }), threadId: parent.id },
+    { ...ev(3, 'tool.start', { id: 'call_wait_synthetic_001', tool: 'wait', status: 'in_progress' }), threadId: parent.id },
+    { ...ev(4, 'tool.end', { id: 'call_wait_synthetic_001', tool: 'wait', status: 'completed' }), threadId: parent.id },
+    { ...ev(5, 'tool.start', { id: 'call_close_synthetic_001', tool: 'close_agent', status: 'in_progress' }), threadId: parent.id },
+    { ...ev(6, 'tool.end', { id: 'call_close_synthetic_001', tool: 'close_agent', status: 'completed' }), threadId: parent.id },
+    { ...ev(7, 'turn.done', {}, 'synthetic-codex-turn-001'), threadId: parent.id },
+  ];
+  const observedSubagents = { byThread: { [parent.id]: [{ callId: 'call_spawn_synthetic_001', conversationId: childId,
+    role: 'Synthetic worker', status: 'running' as const, startedAt: at, updatedAt: at }] }, observedThreadIds: [parent.id] };
+  const rows = extract(events, codexGoalId, [parent, child], observedSubagents);
+  assert.equal(rows.length, 1, 'wait and close calls never create duplicate subagent rows');
+  assert.deepEqual([rows[0]!.state, rows[0]!.live, rows[0]!.conversationId, rows[0]!.target],
+    ['running', true, childId, { kind: 'thread', threadId: child.id }]);
+
+  const parsed = parseLoopxStatus({ run_history: { goals: [{ id: codexGoalId, host_thread_activity: {
+    schema_version: 'loopx_host_thread_activity_v0', observed_at: at, completeness: 'complete',
+    threads: [{ agent_id: 'reviewer', host_surface: 'acp', state: 'turn_open' }],
+  }, subagent_activity: {
+    source: 'run_history', parent_goal_id: codexGoalId, child_count: 2, visible_child_count: 2,
+    completed_count: 0, active_count: 2, quota_spend_slots: 0,
+    items: [
+      { run_id: childId, goal_id: codexGoalId, agent_role: 'Core child', state: 'running' },
+      { run_id: 'synthetic-distinct-core-run-001', goal_id: codexGoalId, agent_role: 'Core peer', state: 'running' },
+    ],
+  } }] } }).goals[0]!;
+  const reconciled = derive({ goalId: codexGoalId, goal: parsed, threadEvents: events, localThreads: [parent, child], observedSubagents });
+  assert.equal(reconciled.entries.filter(entry => entry.source === 'core_turn').length, 1);
+  assert.equal(reconciled.entries.filter(entry => entry.source === 'core_subagent').length, 2);
+  assert.equal(reconciled.entries.filter(entry => entry.source === 'host_subagent').length, 0);
+  const matchedCore = reconciled.entries.find(entry => entry.source === 'core_subagent' && entry.conversationId === childId)!;
+  assert.equal(matchedCore.target.kind, 'thread');
+  assert.equal(reconciled.entries.some(entry => entry.source === 'core_subagent' && entry.displayName === 'Core peer'), true);
+  assert.deepEqual(extract(events, 'g-sibling', [parent], observedSubagents), [], 'sibling Goals stay isolated');
+
+  for (const status of ['completed', 'failed', 'cancelled'] as const) {
+    const terminal = { byThread: { [parent.id]: [{ ...observedSubagents.byThread[parent.id]![0]!, status }] }, observedThreadIds: [parent.id] };
+    const summary = derive({ goalId: codexGoalId, threadEvents: events, localThreads: [parent], observedSubagents: terminal });
+    assert.equal(summary.activeEntries.length, 0, `${status} clears the active row`);
+    assert.equal(summary.entries.find(entry => entry.source === 'host_subagent')?.state, status);
+  }
 });
 
 test('deduplicate only represented work, keeping the native call distinct and using exact thread targets', () => {

@@ -1178,3 +1178,62 @@ test('AGY observer keeps a post-turn async child visible in the dock and dispatc
   strip.unmount();
   dock.unmount();
 });
+
+test('Codex native subagent remains visible in the idle Goal dock and strip until completed or shutdown', async () => {
+  const { extractHostSubagentsFromEvents, deriveGoalDispatchedAgents } = await import('../src/loopx/goal-dispatch-activity.js');
+  const { GoalDispatchedAgentsStrip } = await import('../src/components/GoalDispatchedAgentsStrip.js');
+  const { t } = await import('../src/i18n/index.js');
+  const goalId = 'codex-native-subagent-goal';
+  const ts = '2026-12-15T02:00:00.000Z';
+  const parent = makeThread({ id: 'codex-parent-synthetic', title: 'Synthetic Codex parent', agent: 'codex',
+    agentSessionId: 'synthetic-codex-parent-001', status: 'idle', doneAt: null });
+  const events = [
+    { threadId: parent.id, ts, turnId: 'synthetic-codex-turn-001', seq: 1, type: 'tool.start',
+      data: { id: 'call_codex_spawn_synthetic_001', tool: 'spawn_agent', status: 'in_progress', input: { Role: 'Synthetic Worker' } } },
+    { threadId: parent.id, ts, turnId: 'synthetic-codex-turn-001', seq: 2, type: 'tool.end',
+      data: { id: 'call_codex_spawn_synthetic_001', tool: 'spawn_agent', status: 'completed', output: { receiverThreadIds: ['synthetic-codex-child-001'] } } },
+    { threadId: parent.id, ts, turnId: 'synthetic-codex-turn-001', seq: 3, type: 'tool.start',
+      data: { id: 'call_codex_wait_synthetic_001', tool: 'wait', status: 'in_progress' } },
+    { threadId: parent.id, ts, turnId: 'synthetic-codex-turn-001', seq: 4, type: 'tool.start',
+      data: { id: 'call_codex_close_synthetic_001', tool: 'close_agent', status: 'in_progress' } },
+    { threadId: parent.id, ts, turnId: 'synthetic-codex-turn-001', seq: 5, type: 'turn.done', data: {} },
+  ];
+  const observedSubagents = { byThread: { [parent.id]: [{ callId: 'call_codex_spawn_synthetic_001',
+    conversationId: 'synthetic-codex-child-001', role: 'Synthetic Worker', status: 'running' as const, startedAt: ts, updatedAt: ts }] },
+    observedThreadIds: [parent.id] };
+  const hostSubagents = extractHostSubagentsFromEvents(events, goalId, [parent], observedSubagents);
+  assert.equal(hostSubagents.length, 1);
+  const props = {
+    api: {} as Api, token: undefined, thread: parent, goalId, agents: makeAgents(), hostSubagents,
+    sharedState: { scopeKey: goalId, surface: null, tasks: [], approvalCards: [], approvalThreadIds: new Set<string>(),
+      classifiedTasks: [], reloadNow() {} }, onOpenThread() {}, onChanged() {},
+  };
+  let dock!: ReactTestRenderer;
+  await act(async () => { dock = create(createElement(MainConversationDock, props)); });
+  await act(async () => { dock.root.findByProps({ 'data-testid': 'wb-pill-dispatched' }).props.onClick(); });
+  const dockRow = dock.root.findByProps({ 'data-testid': 'wb-sup-dispatched-row' });
+  assert.equal(dockRow.props['data-dispatch-source'], 'host_subagent');
+  assert.equal(dockRow.props['data-dispatch-state'], 'running');
+  assert.equal(dockRow.findByProps({ 'data-testid': 'wb-dispatch-source-badge' }).children.join(''), '子 Agent');
+  assert.equal(dockRow.findByProps({ className: 'wb-dispatch-state' }).children.join(''), t('status.running'));
+
+  let strip!: ReactTestRenderer;
+  await act(async () => { strip = create(createElement(GoalDispatchedAgentsStrip, {
+    summary: deriveGoalDispatchedAgents({ goalId, hostSubagents }),
+  })); });
+  const stripRow = strip.root.findByProps({ 'data-dispatch-source': 'host_subagent' });
+  assert.equal(stripRow.findByProps({ 'data-testid': 'wb-dispatch-source-badge' }).children.join(''), '子 Agent');
+  assert.equal(stripRow.findByProps({ className: 'wb-dispatch-state' }).children.join(''), t('status.running'));
+
+  for (const status of ['completed', 'cancelled'] as const) {
+    const terminal = hostSubagents.map(item => ({ ...item, state: status, active: false, live: false }));
+    await act(async () => {
+      dock.update(createElement(MainConversationDock, { ...props, hostSubagents: terminal }));
+      strip.update(createElement(GoalDispatchedAgentsStrip, { summary: deriveGoalDispatchedAgents({ goalId, hostSubagents: terminal }) }));
+    });
+    assert.equal(dock.toJSON(), null, `${status} clears the active conversation dock`);
+    assert.equal(strip.toJSON(), null, `${status} clears the Goal dispatched strip`);
+  }
+  strip.unmount();
+  dock.unmount();
+});

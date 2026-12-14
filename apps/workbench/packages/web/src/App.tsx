@@ -159,13 +159,14 @@ import { LoopStarters } from './components/LoopStarters';
 import { createGoalFromComposer, OneClickError, type CreatedLoop, type OneClickAttempt } from './loopx/one-click';
 import type { GoalPrefill } from './loopx/starter-templates';
 import { GoalDispatchOverview } from './components/GoalDispatchedAgentsStrip';
-import { extractHostSubagentsFromEvents, isDispatchEvent, type ObservedThreadSubagents } from './loopx/goal-dispatch-activity';
+import { extractHostSubagentsFromEvents, isAsyncSubagentHost, isDispatchEvent, type ObservedThreadSubagents } from './loopx/goal-dispatch-activity';
 import type { ManagerDelegation } from './loopx/manager';
 import { MainConversationDock, type MainDockTab } from './components/MainConversationDock';
 import { EntityDetailDrawer } from './components/EntityDetailDrawer';
 import type { EntityTarget } from './components/EntityMarkdown';
 import { DispatchSettingsSection } from './components/DispatchSettingsSection';
 import { EMPTY_DISPATCH_PRESET_SETTINGS, type DispatchPresetSettings } from '../../daemon/src/dispatch-presets';
+import { isSubagentRefreshTool } from '../../daemon/src/subagent-tool';
 import type { EntityLinkItem } from './markdown-links';
 import { fetchGoalTasks, type Task as LoopxTodoTask } from './loopx/tasks';
 import { LoopCycleIcon } from './components/LoopCycleIcon';
@@ -1100,20 +1101,20 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
     .map(thread => thread.id).slice(0, 64), [goalSubagentThreads]);
   const goalThreadIdsKey = JSON.stringify(goalThreadIds);
   const selectedSubagentRefreshEvent = useMemo(() => {
-    if (!selected || !(selected.agent === 'agy' || selected.agent.startsWith('agy:'))) return '';
-    const invokeIds = new Set<string>();
+    if (!selected?.agentSessionId) return '';
+    const subagentIds = new Set<string>();
     let last: StoredEvent | undefined;
     for (const event of events) {
       if (event.threadId !== selected.id) continue;
-      if ((event.type === 'tool.start' || event.type === 'history.tool.start') && event.data.tool === 'invoke_subagent') {
-        if (typeof event.data.id === 'string' && event.data.id) invokeIds.add(event.data.id);
+      if ((event.type === 'tool.start' || event.type === 'history.tool.start') && isSubagentRefreshTool(event.data.tool)) {
+        if (typeof event.data.id === 'string' && event.data.id) subagentIds.add(event.data.id);
         last = event;
       } else if (event.type === 'turn.done' || event.type === 'turn.error') {
         last = event;
       } else if ((event.type === 'tool.end' || event.type === 'history.tool.end') && (
-        event.data.tool === 'invoke_subagent' ||
+        isSubagentRefreshTool(event.data.tool) ||
         event.data.subagent != null ||
-        typeof event.data.id === 'string' && invokeIds.has(event.data.id)
+        (typeof event.data.id === 'string' && subagentIds.has(event.data.id))
       )) {
         last = event;
       }
@@ -1159,10 +1160,10 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
           const since = Date.parse(thread.runningSince ?? '');
           return dispatches.filter(ev => !Number.isFinite(since) || Date.parse(ev.ts) >= since);
         }
-        const activeSelectedAgy = thread.id === selectedId && !thread.archivedAt && !thread.doneAt &&
-          (thread.agent === 'agy' || thread.agent.startsWith('agy:')) &&
+        const activeSelectedHost = thread.id === selectedId && !thread.archivedAt && !thread.doneAt &&
+          isAsyncSubagentHost(thread.agent) &&
           !observedSubagents?.observedThreadIds?.includes(thread.id);
-        if (!activeSelectedAgy) return [];
+        if (!activeSelectedHost) return [];
         const latestTurn = [...dispatches].reverse().find(ev => ev.turnId)?.turnId;
         return latestTurn ? dispatches.filter(ev => ev.turnId === latestTurn) : [];
       });

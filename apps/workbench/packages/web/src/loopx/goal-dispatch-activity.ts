@@ -45,6 +45,10 @@ export interface ObservedThreadSubagents {
   observedThreadIds?: readonly string[];
 }
 
+export function isAsyncSubagentHost(agent: string): boolean {
+  return agent === 'agy' || agent.startsWith('agy:') || agent === 'codex' || agent.startsWith('codex:');
+}
+
 function safe(value: unknown, limit = 160) {
   if (typeof value !== 'string') return null;
   const text = redactRawPathsInText(value).replace(/\s+/g, ' ').trim();
@@ -100,6 +104,8 @@ export function extractHostSubagentsFromEvents(events: readonly StoredEvent[], g
   // Reconnect snapshots may retain earlier raw events inside a compacted block.
   const relevant: StoredEvent[] = [];
   for (const event of events) {
+    const knownThread = localThreads.find(thread => thread.id === event.threadId);
+    if (knownThread && !threadMatches(knownThread, goalId)) continue;
     if (event.type === 'history.work' && Array.isArray(event.data.liveEvents)) {
       for (const item of event.data.liveEvents) {
         if (item?.data && isDispatchEvent(item) && item.threadId === event.threadId && item.turnId === event.turnId) relevant.push(item);
@@ -188,12 +194,11 @@ export function extractHostSubagentsFromEvents(events: readonly StoredEvent[], g
     else if (call.status === 'in_progress') state = 'completed';
     else {
       const thread = localThreads.find(item => item.id === threadId);
-      const activeAgy = Boolean(thread && !thread.archivedAt && !thread.doneAt &&
-        (thread.agent === 'agy' || thread.agent.startsWith('agy:')));
+      const activeHost = Boolean(thread && !thread.archivedAt && !thread.doneAt && isAsyncSubagentHost(thread.agent));
       const at = Date.parse(call.updatedAt ?? call.startedAt ?? '');
       const fresh = Number.isFinite(at) && nowMs >= at && nowMs - at <= 10 * 60_000;
-      state = activeAgy && !observedThreadIds.has(threadId) && fresh ? 'dispatched' : 'completed';
-      if (activeAgy && !observedThreadIds.has(threadId) && !fresh) state = 'unknown';
+      state = activeHost && !observedThreadIds.has(threadId) && fresh ? 'dispatched' : 'completed';
+      if (activeHost && !observedThreadIds.has(threadId) && !fresh) state = 'unknown';
     }
     const merged = observation ? {
       ...call,
@@ -289,11 +294,29 @@ export function deriveGoalDispatchedAgents({ goalId, goal, detail, agents, deleg
       target: threadId ? { kind: 'thread', threadId } : overview });
   }
   if (children?.parentGoalId === goalId) {
+    const coreSubagentsByRunId = new Map<string, DispatchedAgentEntry>();
     for (const [i, row] of children.items.entries()) {
       const role = safe(row.agentRole, 80);
-      entries.push({ ...entry('core_subagent', [row.runId, row.goalId, i].join(':'), role ?? '', runState(row.state)),
-        role, summary: safe(row.handoffSummary) });
+      const coreEntry = { ...entry('core_subagent', [row.runId, row.goalId, i].join(':'), role ?? '', runState(row.state)),
+        role, summary: safe(row.handoffSummary) };
+      entries.push(coreEntry);
+      if (typeof row.runId === 'string' && row.runId.length >= 6 && !coreSubagentsByRunId.has(row.runId)) {
+        coreSubagentsByRunId.set(row.runId, coreEntry);
+      }
     }
+    const hostEntries = hostSubagents?.filter(e => e.goalId === goalId && e.source === 'host_subagent')
+      ?? extractHostSubagentsFromEvents(threadEvents, goalId, localThreads, observedSubagents, nowMs);
+    for (const host of hostEntries) {
+      const matchedId = [host.conversationId, host.agentId].find(id => typeof id === 'string' && id.length >= 6 && coreSubagentsByRunId.has(id));
+      const coreEntry = matchedId ? coreSubagentsByRunId.get(matchedId) : undefined;
+      if (coreEntry) {
+        coreEntry.conversationId = host.conversationId ?? host.agentId;
+        if (host.target.kind === 'thread') coreEntry.target = host.target;
+      } else entries.push(host);
+    }
+  } else {
+    entries.push(...(hostSubagents?.filter(e => e.goalId === goalId && e.source === 'host_subagent')
+      ?? extractHostSubagentsFromEvents(threadEvents, goalId, localThreads, observedSubagents, nowMs)));
   }
   const workerObservationIssue = workers?.goalId === goalId && workers.readStatus !== 'read' ? workers.readStatus : null;
   if (workers?.goalId === goalId && workers.readStatus === 'read') {
@@ -302,8 +325,6 @@ export function deriveGoalDispatchedAgents({ goalId, goal, detail, agents, deleg
         row.status === 'replan_paused' ? 'paused' : 'unknown'), updatedAt: row.observedAt });
     }
   }
-  entries.push(...(hostSubagents?.filter(e => e.goalId === goalId && e.source === 'host_subagent')
-    ?? extractHostSubagentsFromEvents(threadEvents, goalId, localThreads, observedSubagents, nowMs)));
   entries.sort((a, b) => Number(b.active) - Number(a.active) || Number(b.live) - Number(a.live) ||
     (Date.parse(b.updatedAt ?? '') || 0) - (Date.parse(a.updatedAt ?? '') || 0) || a.id.localeCompare(b.id));
   const partial = (!core && entries.length > 0) ||
