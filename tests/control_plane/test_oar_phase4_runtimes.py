@@ -433,7 +433,7 @@ def test_registered_chat_endpoint_keeps_its_command_when_oar_cli_appears(
 ) -> None:
     import sys
     from loopx.chat.endpoints import AgentEndpointRegistry
-    from loopx.chat_runtime import ChatRuntimeController
+    from loopx.chat.runtime import ChatRuntimeController
     from loopx.chat_store import ChatSessionStore
 
     store = ChatSessionStore(tmp_path / "chat")

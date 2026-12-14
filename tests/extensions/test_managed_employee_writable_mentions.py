@@ -12,7 +12,7 @@ import pytest
 
 from loopx.chat.oar_chat_adapter import OarChatAdapter
 from loopx.chat.agent import CodexChatAgentError, CodexChatTimeoutError
-from loopx.chat_runtime import ChatRuntimeController
+from loopx.chat.runtime import ChatRuntimeController
 from loopx.chat_store import ChatSessionStore
 from loopx.extensions.lark import managed_inbox_steering as steering
 from loopx.extensions.lark.event_inbox import ingest_lark_event_inbox

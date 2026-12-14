@@ -72,6 +72,9 @@ def test_workspace_wheel_owns_the_complete_bundle_without_core_files(wheels):
         assert "loopx/chat_manager.py" not in core_zip.namelist()
         assert "loopx/chat_manager_context.py" not in workspace_zip.namelist()
         assert "loopx/chat_manager_context.py" not in core_zip.namelist()
+        assert "loopx/chat/runtime.py" in workspace_zip.namelist()
+        assert "loopx/chat/runtime.py" not in core_zip.namelist()
+        assert "loopx/chat_runtime.py" not in set(core_zip.namelist()) | set(workspace_zip.namelist())
         assert "loopx/chat_store.py" not in core_zip.namelist()
         receipt_store = "loopx/control_plane/collaboration/action_store.py"
         assert receipt_store in core_zip.namelist()
@@ -397,6 +400,7 @@ print(json.dumps({
             b"loopx/chat/actions.py,",
             b"loopx/chat/agent.py,",
             b"loopx/chat/manager.py,",
+            b"loopx/chat/runtime.py,",
         ):
             reduced = b"".join(row for row in original_record.splitlines(keepends=True)
                                if not row.startswith(resource))

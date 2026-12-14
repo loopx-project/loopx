@@ -23,7 +23,7 @@ from ...control_plane.turn_driver.turn_contract_generated import LoopXTurnResult
 from ...control_plane.work_items.delivery_outcome import DeliveryOutcome
 
 if TYPE_CHECKING:
-    from ...chat_runtime import ChatRuntimeAdapter
+    from ...chat.runtime import ChatRuntimeAdapter
     from .steward_monitor import StewardMonitor
     from .steward_monitor_turns import (
         StewardControllerProtocol as _MonitorControllerProtocol,

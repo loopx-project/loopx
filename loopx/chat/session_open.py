@@ -81,7 +81,7 @@ from .coordination import PROJECT_CONTEXT_VERSION
 if TYPE_CHECKING:
     from ..attached_session import ManagedSessionGoalCommit
     from ..control_plane.collaboration.action_store import ChatActionStore
-    from ..chat_runtime import AttachmentPayload, ChatRuntimeAdapter, ChatRuntimeController, _TurnEventBuffer
+    from .runtime import AttachmentPayload, ChatRuntimeAdapter, ChatRuntimeController, _TurnEventBuffer
     from ..chat_store import ChatSessionStore
 
 # The executor a Goal-scoped session runs on when the caller makes no explicit
@@ -501,7 +501,7 @@ class ChatSessionLifecycleMixin:
                 model=agent_config.get("model") if agent_config else None)
         if agent_id == MANAGED_TURN_HOST:
             # Both DSH engines use the same managed profile and operator credential.
-            from .. import chat_runtime as _runtime
+            from . import runtime as _runtime
 
             operator_environ = _runtime.operator_credential_resolution(self)["environ"]
             profile = managed_execution_profile(operator_environ)
@@ -883,7 +883,7 @@ class ChatSessionLifecycleMixin:
         accepted_turn_id: str | None = None,
         goal_commit: ManagedSessionGoalCommit | None = None,
     ) -> ChatRuntimeAdapter:
-        from .. import chat_runtime as _runtime
+        from . import runtime as _runtime
 
         commit = goal_commit or nullcontext
         session_id = str(session["session_id"])

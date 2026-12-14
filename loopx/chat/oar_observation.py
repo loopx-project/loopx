@@ -11,7 +11,7 @@ from .oar_chat_adapter import OarChatAdapter
 from .providers import ClaudeCodeAdapter
 
 if TYPE_CHECKING:
-    from ..chat_runtime import ChatRuntimeController
+    from .runtime import ChatRuntimeController
 
 
 def _bound_session(adapter: object) -> tuple[OarSessionClient, str] | None:

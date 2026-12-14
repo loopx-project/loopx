@@ -1028,7 +1028,7 @@ def test_preflight_does_not_call_an_invalidated_acceptance_ready(service):
 def test_http_team_readback_uses_original_scope_without_a_new_turn(service, validation_basis, monkeypatch):
     import http.client
     import threading
-    from loopx.chat_runtime import ChatRuntimeController
+    from loopx.chat.runtime import ChatRuntimeController
     from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
     from loopx.chat_store import ChatSessionStore
     from loopx.control_plane.collaboration.delegation_preview_transport import DelegationPreviewTransport

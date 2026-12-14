@@ -449,7 +449,7 @@ def test_original_production_wake_and_outbound_loops_complete_the_report_without
 
 
 def test_full_host_restart_recovers_frozen_delivery_without_a_second_native_model(steward, tmp_path, monkeypatch):
-    from loopx.chat_runtime import ChatRuntimeController
+    from loopx.chat.runtime import ChatRuntimeController
     from loopx.extensions.lark.private_conversations import LarkPrivateConversations
 
     store, runtime, provider, transport, _, capture, _ = steward

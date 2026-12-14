@@ -8,7 +8,7 @@ import threading
 
 import pytest
 
-from loopx.chat_runtime import ChatRuntimeController
+from loopx.chat.runtime import ChatRuntimeController
 from loopx.chat_store import ChatSessionStore
 from test_local_delegation import brief, service as delegation_service, wait
 

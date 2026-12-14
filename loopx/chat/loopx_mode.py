@@ -1185,9 +1185,9 @@ def pump_delegation_wakes(
     limit: int = 20,
 ) -> list[dict[str, Any]]:
     """One restart-safe tick; returns the receipts it changed."""
-    # Imported here: chat_runtime imports this module, and collaboration_mcp
+    # Imported here: chat.runtime imports this module, and collaboration_mcp
     # is already a lazy dependency of LoopXMode.
-    from ..chat_runtime import ChatTurnAcceptanceUnavailableError
+    from .runtime import ChatTurnAcceptanceUnavailableError
     from ..collaboration_mcp import execution_row_path, record_wake, wake_receipt
     from ..control_plane.chat_turn_acceptance import ManagedTurnReplayConflictError
 

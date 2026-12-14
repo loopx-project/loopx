@@ -39,7 +39,7 @@ def fast_ordinary(tmp_path, monkeypatch):
     from pathlib import Path
     import runpy
     from loopx.capabilities.native_chat.project_context import ChatProjectContexts
-    from loopx.chat_runtime import ChatRuntimeController
+    from loopx.chat.runtime import ChatRuntimeController
     from loopx.chat_store import ChatSessionStore
 
     workspace = tmp_path / "notes"
@@ -225,7 +225,7 @@ def test_original_worker_continues_proven_unstarted_argon_quota_on_codex(tmp_pat
     from test_chat_manager_model_adoption import configure
     from loopx.chat.manager import manager_executor_allocation
     import loopx.chat.manager as manager_module
-    import loopx.chat_runtime as runtime_module
+    import loopx.chat.runtime as runtime_module
     from loopx.capabilities.native_chat import external_conversations, antigravity_adapter
 
     monkeypatch.setenv("LOOPX_MANAGER_MODEL", "gemini-4-argon-high")
@@ -1582,7 +1582,7 @@ def test_completed_group_queue_keeps_a_stopped_host_stopped(fast_ordinary):
 
 
 def test_group_model_handoff_cannot_read_or_dispatch_to_a_private_goal(fast_ordinary, monkeypatch):
-    from loopx.chat_runtime import CodexAppServerAdapter
+    from loopx.chat.runtime import CodexAppServerAdapter
     store, runtime, provider, transport = connect_group(fast_ordinary)
     original = CodexAppServerAdapter.start_turn
 
@@ -1591,7 +1591,7 @@ def test_group_model_handoff_cannot_read_or_dispatch_to_a_private_goal(fast_ordi
             "goal_id": "private-work", "agent_id": "private-agent", "brief": "read private state"}}
 
     monkeypatch.setattr(CodexAppServerAdapter, "start_turn", untrusted_response)
-    monkeypatch.setattr("loopx.chat_runtime.apply_context_handoff",
+    monkeypatch.setattr("loopx.chat.runtime.apply_context_handoff",
         lambda *_, **__: pytest.fail("workspace Chat must reject before any private Goal read or dispatch"))
     with closing(runtime):
         root = provider.topic("untrusted-handoff", "Explain this public project")
@@ -2105,7 +2105,7 @@ def test_private_steward_app_recovers_queued_steering_after_restart(tmp_path, mo
 
     from loopx.capabilities.native_chat.codex_adapter import CodexAppServerAdapter
     from loopx.capabilities.native_chat.queued_admission import steer_queued_web_turn
-    from loopx.chat_runtime import ChatRuntimeController
+    from loopx.chat.runtime import ChatRuntimeController
     from loopx.chat_store import ChatSessionStore
     from test_native_steward_private import steward
 

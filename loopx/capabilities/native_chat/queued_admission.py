@@ -13,7 +13,7 @@ from ...control_plane.collaboration import conversation_scope
 from . import project_context as project_context_policy
 
 if TYPE_CHECKING:
-    from ...chat_runtime import ChatRuntimeController
+    from ...chat.runtime import ChatRuntimeController
 
 
 def unbound_input_source_denial(session: dict[str, Any]) -> str | None:

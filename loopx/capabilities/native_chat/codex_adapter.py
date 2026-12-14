@@ -35,7 +35,7 @@ from ...hosts.codex_capabilities import (
 )
 
 if TYPE_CHECKING:
-    from ...chat_runtime import ChatRuntimeAdapter, ChatRuntimeController
+    from ...chat.runtime import ChatRuntimeAdapter, ChatRuntimeController
     from ...extensions.lark.private_ingress import NativeReplyContext
     from .external_conversations import ChatExternalConversations
 

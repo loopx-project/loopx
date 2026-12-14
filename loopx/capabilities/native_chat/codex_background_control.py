@@ -14,7 +14,7 @@ from ...chat.codex_goal import UPSTREAM_MODE as CODEX_GOAL_CHAT_MODE
 
 
 def _adapter(controller: Any, session: dict[str, Any]) -> Any:
-    from ...chat_runtime import CodexAppServerAdapter
+    from ...chat.runtime import CodexAppServerAdapter
 
     adapter = controller._ensure_adapter_locked(session, work_dir=Path("."), objective="")
     if not isinstance(adapter, CodexAppServerAdapter) or adapter.goal_driver is not None:

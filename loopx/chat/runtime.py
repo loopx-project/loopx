@@ -14,7 +14,7 @@ import threading
 import time
 from typing import Any, Callable, Mapping, NoReturn, Protocol
 
-from .chat.manager import (
+from .manager import (
     MANAGER_AGENT_GOAL_ID,
     is_manager_channel, manager_model_config, manager_skill_text,
     operator_credential_pair as operator_credential_pair,
@@ -23,46 +23,46 @@ from .chat.manager import (
     manager_session_model_allocation as manager_session_model_allocation,
     manager_session_quota_route as manager_session_quota_route,
 )
-from .chat.coordination import PROJECT_COORDINATION_GUIDANCE, apply_context_handoff
-from .chat.session_open import ChatSessionLifecycleMixin
-from .capabilities.native_chat import codex_context, project_context as project_context_policy
-from .capabilities.native_chat.codex_adapter import (
+from .coordination import PROJECT_COORDINATION_GUIDANCE, apply_context_handoff
+from .session_open import ChatSessionLifecycleMixin
+from ..capabilities.native_chat import codex_context, project_context as project_context_policy
+from ..capabilities.native_chat.codex_adapter import (
     CodexAppServerAdapter as CodexAppServerAdapter,
     start_attachment_turn,
 )
-from .capabilities.native_chat.session_queue import notify_steward_lane_waiters
-from .capabilities.native_chat.steward_managed_mode import require_managed_agent_session
-from .capabilities.native_chat.turn_release import TurnReleaseWakeup
-from .control_plane.collaboration import conversation_scope
-from .capabilities.manager_runtime import load_bound_manager_runtime_profile
-from .capabilities.manager_context.team_plan import (
+from ..capabilities.native_chat.session_queue import notify_steward_lane_waiters
+from ..capabilities.native_chat.steward_managed_mode import require_managed_agent_session
+from ..capabilities.native_chat.turn_release import TurnReleaseWakeup
+from ..control_plane.collaboration import conversation_scope
+from ..capabilities.manager_runtime import load_bound_manager_runtime_profile
+from ..capabilities.manager_context.team_plan import (
     TeamPlanProjector,
     offer_team_plan_confirmation,
     team_plan_admission_context,
 )
-from .capabilities.steward_executor import load_effective_steward_executor_defaults
-from .hosts.errors import CodexChatAgentError as CodexChatAgentError
-from .chat.agent import CodexChatTimeoutError
-from .chat.codex_goal import (
+from ..capabilities.steward_executor import load_effective_steward_executor_defaults
+from ..hosts.errors import CodexChatAgentError as CodexChatAgentError
+from .agent import CodexChatTimeoutError
+from .codex_goal import (
     CodexGoalDriver,
     UPSTREAM_MODE as CODEX_GOAL_CHAT_MODE,
     parse_native_goal_command,
     validate_goal_chat,
 )
-from .chat.dsh import DshChatAdapter as DshChatAdapter
-from .chat.endpoint_catalog import builtin_chat_endpoints
-from .chat.endpoints import AgentEndpointRegistry
-from .chat.ingress_common import (
+from .dsh import DshChatAdapter as DshChatAdapter
+from .endpoint_catalog import builtin_chat_endpoints
+from .endpoints import AgentEndpointRegistry
+from .ingress_common import (
     QUEUED_TURN_ATTACHMENTS_INVALID_CODE,
     QUEUED_TURN_ATTACHMENTS_INVALID_ERROR,
 )
-from .control_plane.chat_turn_acceptance import managed_turn_recovery_allowed
-from .file_lock import (
+from ..control_plane.chat_turn_acceptance import managed_turn_recovery_allowed
+from ..file_lock import (
     LOCK_HOLDER_DEAD, LOCK_HOLDER_LIVE, LOCK_HOLDER_RELEASED, LockAcquireTimeoutError,
     _lock_id, lock_holder_liveness, lock_holder_matches_local_machine, process_is_alive, try_exclusive_file_lock,
 )
-from .hosts.kiro_cli import KIRO_CLI_BIN
-from .chat_store import (
+from ..hosts.kiro_cli import KIRO_CLI_BIN
+from ..chat_store import (
     CHAT_SESSION_MODE_ATTACHED,
     CHAT_SESSION_MODE_MANAGED,
     TERMINAL_TURN_STATES,
@@ -71,11 +71,11 @@ from .chat_store import (
     _opaque_id,
     utc_now,
 )
-from .capabilities.native_chat.model_settings import (
+from ..capabilities.native_chat.model_settings import (
     configure_session_model, inspect_agent_model_options,
     observed_model_settings, session_model_settings_pending,
 )
-from .attached_session import (
+from ..attached_session import (
     ManagedSessionGoalCommit,
     enqueue_attached_agent_turn,
     require_current_attached_session,
@@ -271,7 +271,7 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
     ) -> None:
         self.store = store
         self.registry_path = registry_path
-        from .capabilities.native_chat.project_context import coordination_runtime_root
+        from ..capabilities.native_chat.project_context import coordination_runtime_root
         self.coordination_runtime_root = coordination_runtime_root(registry_path, store.root.parent)
         self.manager_scope_resolver = manager_scope_resolver
         self.project_contexts = project_contexts or project_context_policy.ChatProjectContexts([])
@@ -301,7 +301,7 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
         self.session_queue_wakeups: set[str] = set()
         self.original_task_action_store = None
         self.closed = threading.Event()
-        from .chat.loopx_mode import ChatLoopXMode
+        from .loopx_mode import ChatLoopXMode
         self.loopx_mode = ChatLoopXMode(self)
         # Optional projection of an admitted steward team preview into the typed
         # action surface. It is injected by the host that owns that surface, so a
@@ -435,7 +435,7 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
         session = self.store.load_session(session_id)
         if session is None:
             raise KeyError("chat session was not found")
-        from .chat.attachments import require_text_document_route
+        from .attachments import require_text_document_route
         require_text_document_route(session, attachments)
         if session.get("steward_context") is not None:
             raise ValueError("bound steward Chat requires its external source admission")
@@ -523,7 +523,7 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
     def _require_steering_session(self, session_id: str) -> dict[str, Any]:
         session = self._load_open_session(session_id)
         require_managed_agent_session(self, session, Path(session.get("managed_workspace_path") or "."))
-        from .capabilities.native_chat.queued_admission import unbound_input_source_denial
+        from ..capabilities.native_chat.queued_admission import unbound_input_source_denial
 
         denial = unbound_input_source_denial(session)
         if denial:
@@ -543,7 +543,7 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
         Only a proven non-delivery restores FIFO eligibility. A lost native
         acknowledgement keeps the original input durably reserved.
         """
-        from .capabilities.native_chat.queued_admission import steer_queued_turn
+        from ..capabilities.native_chat.queued_admission import steer_queued_turn
 
         self._require_steering_session(session_id)
         return steer_queued_turn(self, session_id=session_id, queued_turn_id=queued_turn_id,
@@ -566,7 +566,7 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
         message: str, expected_turn_id: str | None, _queued_turn_id: str | None, origin: str | None,
         attachments: list[AttachmentPayload] | None = None,
     ) -> tuple[dict[str, object], bool]:
-        from .chat.attachments import steering_images, supports_steering_images
+        from .attachments import steering_images, supports_steering_images
 
         if attachments and (origin != "web" or not expected_turn_id
                             or not supports_steering_images(session)):
@@ -599,7 +599,7 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
                 return turn, False
             if receipt.get("status") == "failed" and receipt.get("error_code") in STEERING_NOT_DELIVERED_CODES:
                 raise RuntimeError(str(receipt["error_code"]))
-            from .capabilities.native_chat.queued_admission import reconcile_steering_delivery
+            from ..capabilities.native_chat.queued_admission import reconcile_steering_delivery
             recovered = reconcile_steering_delivery(self, session, receipt, attachments=images)
             if recovered is not None:
                 return recovered, False
@@ -612,7 +612,7 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
         # Snapshot one adapter without taking the controller lock while a
         # binding or queue fence is held. The native call still checks health
         # and binds to the current upstream Turn.
-        from .chat.oar_chat_adapter import OarChatAdapter
+        from .oar_chat_adapter import OarChatAdapter
 
         adapter = self.adapters.get(session_id)
         if (not isinstance(adapter, (CodexAppServerAdapter, OarChatAdapter))
@@ -632,7 +632,7 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
             time.sleep(0.02)
         if not upstream_turn_id:
             fail_ingress("live_steering_turn_not_started")
-        from .capabilities.native_chat.queued_admission import send_native_steering
+        from ..capabilities.native_chat.queued_admission import send_native_steering
         turn = send_native_steering(self, adapter, session_id=session_id, active_turn_id=active_turn_id,
             upstream_turn_id=upstream_turn_id, client_ingress_id=client_ingress_id,
             message=message, queued_turn_id=_queued_turn_id, origin=origin, attachments=images)
@@ -652,7 +652,7 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
     ) -> tuple[dict[str, Any], bool]:
         """Persist a bounded same-Session Turn and dispatch it in FIFO order."""
 
-        from .capabilities.native_chat.queued_admission import enqueue_turn
+        from ..capabilities.native_chat.queued_admission import enqueue_turn
         return enqueue_turn(self, session_id=session_id, client_turn_id=client_turn_id,
             message=message, attachments=attachments, work_dir=work_dir, objective=objective,
             origin=origin, external_agent_target=external_agent_target)
@@ -681,11 +681,11 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
             worker.start()
 
     def resume_creation_requests(self) -> None:
-        from .capabilities.native_chat.creation_queue import resume_creation_requests
+        from ..capabilities.native_chat.creation_queue import resume_creation_requests
         resume_creation_requests(self)
 
     def _drain_session_queue(self, *, session_id: str, work_dir: Path, objective: str) -> None:
-        from .capabilities.native_chat.session_queue import drain_session_queue
+        from ..capabilities.native_chat.session_queue import drain_session_queue
         drain_session_queue(self, session_id=session_id, work_dir=work_dir, objective=objective)
 
     def _fail_queue_preparation(self, session_id: str, turn_id: str, error: Exception) -> None:
@@ -842,7 +842,7 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
                     with self.lock:
                         self.cancelled_turns.discard(key)
                     return
-                from .control_plane.effect_runtime import effect_runtime_request_scope
+                from ..control_plane.effect_runtime import effect_runtime_request_scope
 
                 # Reuse one code revision across this worker's typed decisions.
                 # This caches no Session, Turn or authority facts: each checkpoint
@@ -891,7 +891,7 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
             self.turn_event_buffers[(session_id, turn_id)] = event_buffer
 
         def execution_ended() -> bool:
-            from .control_plane.chat_turn_acceptance import managed_turn_execution_allowed
+            from ..control_plane.chat_turn_acceptance import managed_turn_execution_allowed
 
             with self.lock:
                 if key in self.cancelled_turns:
@@ -941,10 +941,10 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
             session = self.store.load_session(session_id) or {}
             if session.get("project_context") is not None:
                 self._validate_project_session(session)
-            from .chat.coordination import prepare_turn_context
+            from .coordination import prepare_turn_context
             current_turn = self.store.load_turn(session_id, turn_id) or {}
             if current_turn.get("origin") == "peer" or "collaboration_request" in current_turn:
-                from .capabilities.native_chat.conversation_bindings import OriginalConversationRequests
+                from ..capabilities.native_chat.conversation_bindings import OriginalConversationRequests
                 peer_requests = OriginalConversationRequests(self)
                 peer_requests.validate_turn(session_id, current_turn)
                 if not isinstance(adapter, CodexAppServerAdapter):
@@ -953,7 +953,7 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
             native_loopx = native_request.get("operation") == "native_turn"
             report_context_rebind = False
             if native_loopx:
-                from .capabilities.native_chat.steward_turn import StewardTurnHost
+                from ..capabilities.native_chat.steward_turn import StewardTurnHost
                 raw_actor = native_request.get("actor")
                 prepare_steward_context = (
                     native_request.get("work_kind") == "report"
@@ -987,7 +987,7 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
                 )
                 adapter._managed_read_turn_guard = None
             else:
-                from .capabilities.native_chat.antigravity_adapter import AntigravityAdapter
+                from ..capabilities.native_chat.antigravity_adapter import AntigravityAdapter
                 if isinstance(adapter, AntigravityAdapter):
                     adapter._steward_report_reader = None
             native_command = None if current_turn.get("origin") == "peer" else parse_native_goal_command(message)
@@ -1017,7 +1017,7 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
                     **({"preserve_original_thread": not report_context_rebind} if native_loopx else {}))
                 # Recheck current scope above, but keep the retry's model input stable.
                 evidence = retry_binding.setdefault("context", json.dumps(context, ensure_ascii=False))
-                from .capabilities.native_chat.manager_input import manager_turn_input
+                from ..capabilities.native_chat.manager_input import manager_turn_input
                 message = manager_turn_input(adapter, message, evidence)
             # A steward answer may contain a team preview. It is admitted only
             # against the facts of the Goal it names, so the segment that parses
@@ -1039,7 +1039,7 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
                     execution_dispatch="committed") is None:
                 return
             if native_loopx:
-                from .capabilities.native_chat.steward_turn import StewardTurnHost
+                from ..capabilities.native_chat.steward_turn import StewardTurnHost
                 response = StewardTurnHost(self).execute(session_id=session_id, turn_id=turn_id,
                     adapter=adapter, event_sink=event_sink, context=context)
             elif native_command is not None:
@@ -1056,7 +1056,7 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
                         return
                     execution_context = None
                     if loopx_execution:
-                        from .chat.loopx_mode import execution_guidance
+                        from .loopx_mode import execution_guidance
                         execution_lock = self.loopx_mode.prepare(session_id, turn_id, adapter, adapter.session.read_tool_handler, event_sink)
                         execution_context = execution_guidance(self.store.load_turn(session_id, turn_id)) + "\nFresh scoped evidence:\n" + json.dumps(context, ensure_ascii=False)
                     if execution_ended():
@@ -1073,8 +1073,8 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
                         and not delegation_wake
                         and registry_path is not None
                     ):
-                        from .agent_registry import load_goal_from_registry
-                        from .control_plane.goals.activation_service import (
+                        from ..agent_registry import load_goal_from_registry
+                        from ..control_plane.goals.activation_service import (
                             GoalActivationState,
                             goal_activation_state,
                             set_goal_activation_state,
@@ -1122,7 +1122,7 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
             elif current_turn.get("origin") == "peer":
                 response = peer_requests.execute(session_id, turn_id, adapter.session, event_sink)
             else:
-                from .usage_goal import observe_goal_execution
+                from ..usage_goal import observe_goal_execution
                 if isinstance(adapter, CodexAppServerAdapter):
                     binding = self._transport_retry_binding(session_id, turn_id, adapter)
                     if "sha256" in retry_binding and binding != retry_binding["sha256"]:
@@ -1133,21 +1133,21 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
                     retry_binding["sha256"] = binding
                     if (session.get("project_context") is not None
                             and self.project_contexts.conversation_bindings is not None):
-                        from .capabilities.native_chat.external_conversations import ChatExternalConversations
+                        from ..capabilities.native_chat.external_conversations import ChatExternalConversations
                         message = ChatExternalConversations.for_controller(self).prepare_continuation_input(
                             session, current_turn, adapter.session, message)
                 # Manager/native/external conversations have different execution
                 # and waiting boundaries. Do not invent Goal timing for them.
                 observed_goal = str(session.get("goal_id") or "") if scope["kind"] == "owner_goal" else ""
                 with observe_goal_execution(self.store.root.parent, observed_goal, host=str(session.get("agent_id") or "unknown")):
-                    from .chat.attachments import local_goal_reply_route
+                    from .attachments import local_goal_reply_route
                     if isinstance(adapter, CodexAppServerAdapter) and local_goal_reply_route(
                             session, current_turn, scope_kind=scope["kind"]):
                         response = adapter.start_turn(message, event_sink, attachments=attachments, reply_documents=True)
                     elif attachments:
                         response = start_attachment_turn(adapter, session, current_turn, message, event_sink, attachments)
                     else:
-                        from .capabilities.native_chat.external_conversations import ChatExternalConversations
+                        from ..capabilities.native_chat.external_conversations import ChatExternalConversations
                         response = ChatExternalConversations.execute_turn(self, adapter, session, current_turn, message, event_sink)
             if execution_ended():
                 event_buffer.close()
@@ -1204,7 +1204,7 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
                 self.store.update_session(session_id, **changes)
             if not native_loopx and scope.get("bound_steward") is True:
                 try:
-                    from .capabilities.steward_memory.runtime import commit_steward_memory_after_turn
+                    from ..capabilities.steward_memory.runtime import commit_steward_memory_after_turn
                     memory_receipt = commit_steward_memory_after_turn(runtime_root=self.coordination_runtime_root, session=session, scope=scope, turn=current_turn, turn_id=turn_id, user_message=str(current_turn.get("message") or ""), response=response)
                     if memory_receipt is not None:
                         self.store.append_event(session_id, turn_id, kind="steward.memory", payload=memory_receipt)
@@ -1217,11 +1217,11 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
             )
             if current_session.get("continue_goal") is True:
                 if native_loopx and native_request.get("work_kind") == "native_turn" and finalized:
-                    from .capabilities.native_chat.steward_monitor_pump import wake_managed_continuation
-                    from .capabilities.native_chat.steward_turn_common import monitor_controller_for
+                    from ..capabilities.native_chat.steward_monitor_pump import wake_managed_continuation
+                    from ..capabilities.native_chat.steward_turn_common import monitor_controller_for
                     wake_managed_continuation(monitor_controller_for(self), session_id, finalized)
                 try:
-                    from .extensions.lark.managed_inbox_steering import (
+                    from ..extensions.lark.managed_inbox_steering import (
                         finalize_managed_inbox_mention_turn,
                     )
                     finalize_managed_inbox_mention_turn(
@@ -1326,8 +1326,8 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
         never reopens starting/terminal Turns or resets this allowance, and other
         adapters never decide whether to replay a model request.
         """
-        from .control_plane.chat_turn_acceptance import managed_turn_execution_allowed
-        from .control_plane.effect_runtime import EffectRuntimeRemoteError, EffectRuntimeStartupError
+        from ..control_plane.chat_turn_acceptance import managed_turn_execution_allowed
+        from ..control_plane.effect_runtime import EffectRuntimeRemoteError, EffectRuntimeStartupError
 
         def current() -> bool:
             with self.lock:
@@ -1426,7 +1426,7 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
         session = self.store.load_session(session_id) or {}
         if session.get("continue_goal") is True:
             try:
-                from .extensions.lark.managed_inbox_steering import (
+                from ..extensions.lark.managed_inbox_steering import (
                     cleanup_failed_managed_inbox_mention_turn,
                 )
                 cleanup_failed_managed_inbox_mention_turn(
@@ -1602,7 +1602,7 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
             self.turn_release_wakeup.notify()
         if session and session.get("continue_goal") is True:
             try:
-                from .extensions.lark.managed_inbox_steering import (
+                from ..extensions.lark.managed_inbox_steering import (
                     cleanup_failed_managed_inbox_mention_turn,
                 )
                 cleanup_failed_managed_inbox_mention_turn(

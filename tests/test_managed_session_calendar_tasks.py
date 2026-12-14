@@ -454,7 +454,7 @@ def test_original_user_work_and_withdrawn_authority_win_without_model(steward, t
 def _resume_calendar_process(request):
     """A fresh OS process opens only the supplied disposable physical store."""
     import os
-    from loopx.chat_runtime import ChatRuntimeController
+    from loopx.chat.runtime import ChatRuntimeController
     from loopx.chat_store import ChatSessionStore
     from loopx.capabilities.native_chat.project_context import ChatProjectContexts
     import loopx.capabilities.native_chat.session_calendar_tasks as calendar
@@ -557,7 +557,7 @@ def test_calendar_physical_state_survives_independent_processes(steward, tmp_pat
 @pytest.mark.parametrize("fault", ["conflicting-result", "none"])
 def test_calendar_completion_requires_complete_unambiguous_original_return(
         steward, tmp_path, monkeypatch, provider, fault):
-    from loopx.chat_runtime import ChatRuntimeController
+    from loopx.chat.runtime import ChatRuntimeController
     from loopx.chat_store import ChatSessionStore
 
     session, actor, _, capture, workspace, config = setup_task(steward, tmp_path, monkeypatch, provider)

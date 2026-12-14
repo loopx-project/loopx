@@ -643,7 +643,7 @@ process.stdin.on("end", () => {{
 def test_steward_dsh_deadline_persists_timed_out_without_committing_partial_answer(
     tmp_path: Path, turn_behavior: str, acknowledge_cancel: bool,
 ) -> None:
-    from loopx.chat_runtime import ChatRuntimeController
+    from loopx.chat.runtime import ChatRuntimeController
     from loopx.chat_store import ChatSessionStore
 
     binary = _write_fake_oar_dsh_binary(

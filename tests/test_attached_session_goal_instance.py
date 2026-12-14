@@ -16,7 +16,7 @@ from loopx.attached_session import (
 )
 from loopx.chat.agent import CodexChatAgentError
 from loopx.cli import main
-from loopx.chat_runtime import (
+from loopx.chat.runtime import (
     CODEX_GOAL_CHAT_MODE,
     ChatRuntimeController,
     CodexAppServerAdapter,

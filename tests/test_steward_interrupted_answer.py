@@ -682,7 +682,7 @@ def test_user_visible_cleared_native_error_keeps_failure(tmp_path, language_serv
 
 
 def test_settled_native_error_releases_core_for_independent_input(tmp_path, language_server):
-    from loopx.chat_runtime import ChatRuntimeController
+    from loopx.chat.runtime import ChatRuntimeController
     from loopx.chat_store import ChatSessionStore
 
     store = ChatSessionStore(tmp_path / "runtime")
@@ -815,7 +815,7 @@ def test_restarted_codex_steward_gets_one_original_read_only_answer(steward, mon
             return super().now(tz) + timedelta(seconds=600)
     monkeypatch.setattr(external_conversations, "datetime", Ahead)
     import loopx.chat.manager as manager_module
-    import loopx.chat_runtime as runtime_module
+    import loopx.chat.runtime as runtime_module
     if not cold_before_review:
         configure(runtime.coordination_runtime_root, model=None, effort=None, endpoint="antigravity", policy="flexible")
     allocation = manager_module.manager_executor_allocation(runtime,
@@ -1021,7 +1021,7 @@ def test_exhausted_quota_gets_one_restricted_original_answer(steward, monkeypatc
     exhausted = transport.core.read_request(ref)
     notice = deepcopy(json.loads(path.read_text())["deliveries"])
     import loopx.chat.manager as manager_module
-    import loopx.chat_runtime as runtime_module
+    import loopx.chat.runtime as runtime_module
     from test_chat_manager_model_adoption import configure
     configure(runtime.coordination_runtime_root, model=None, effort=None, endpoint="antigravity", policy="flexible")
     allocation = manager_module.manager_executor_allocation(runtime,
@@ -1278,7 +1278,7 @@ def test_interrupted_native_inventory_tolerates_modern_metadata_keys_without_wea
     "authenticated-host", "file-read", "file-running", "cleared-answer"])
 def test_original_worker_answers_interrupted_steward_question_once(tmp_path, language_server, monkeypatch, fault):  # noqa: F811
     import loopx.chat.manager as manager_module
-    import loopx.chat_runtime as runtime_module
+    import loopx.chat.runtime as runtime_module
     from test_chat_manager_model_adoption import configure
     from loopx.chat.manager import manager_executor_allocation
 

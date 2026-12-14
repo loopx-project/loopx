@@ -13,7 +13,7 @@ import pytest
 
 from test_new_goal_storage_defaults import environment as environment, app as app
 from test_goal_create_completion import preview_goal, inspect
-from loopx.chat_runtime import ChatRuntimeController
+from loopx.chat.runtime import ChatRuntimeController
 from loopx.chat_store import ChatSessionStore
 from loopx.capabilities.native_chat.project_context import ChatProjectContexts
 from loopx.capabilities.native_chat.steward_managed_mode import ManagedSessionTurn

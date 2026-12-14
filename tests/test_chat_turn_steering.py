@@ -13,7 +13,7 @@ import pytest
 
 from loopx.chat import CHAT_RESPONSE_EXAMPLE_SUFFIX
 from loopx.chat.agent import CodexChatAgentSession
-from loopx.chat_runtime import ChatRuntimeController
+from loopx.chat.runtime import ChatRuntimeController
 from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
 from loopx.chat_store import ChatSessionStore
 from test_chat_ordinary_project import ordinary  # noqa: F401

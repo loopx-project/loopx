@@ -351,7 +351,7 @@ def test_app_creation_recovers_todo_commit_before_response(environment, app, mon
 @pytest.mark.parametrize("fault", ["session", "turn", "checkpoint"])
 def test_app_creation_reuses_real_session_turn_after_response_loss(environment, app, monkeypatch, fault):
     import runpy
-    from loopx.chat_runtime import ChatRuntimeController
+    from loopx.chat.runtime import ChatRuntimeController
     from loopx.chat_store import ChatSessionStore
     from loopx.capabilities.native_chat.project_context import ChatProjectContexts
 
@@ -429,7 +429,7 @@ def test_original_creation_waits_for_its_host_before_first_turn(environment, app
     This is transport characterization, not actual model qualification.
     """
     import runpy
-    from loopx.chat_runtime import ChatRuntimeController
+    from loopx.chat.runtime import ChatRuntimeController
     from loopx.chat_store import ChatSessionStore
     from loopx.capabilities.native_chat.project_context import ChatProjectContexts
     from loopx.control_plane.coordination.local_authority import read_canonical_todos_if_promoted

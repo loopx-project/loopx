@@ -7,7 +7,7 @@ import pytest
 from test_chat_ordinary_project import ordinary  # noqa: F401
 from test_lark_private_conversations import connect
 from loopx.extensions.lark.private_conversations import LarkPrivateConversations, _status_text
-from loopx.chat_runtime import ChatRuntimeController
+from loopx.chat.runtime import ChatRuntimeController
 from loopx.chat.agent import CodexChatAgentError
 
 

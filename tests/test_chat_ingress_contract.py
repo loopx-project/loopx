@@ -30,7 +30,7 @@ from loopx.chat.ingress_common import (
     QUEUED_TURN_ATTACHMENTS_INVALID_ERROR,
     QueuedTurnAttachmentRecoveryError,
 )
-from loopx.chat_runtime import ChatRuntimeController
+from loopx.chat.runtime import ChatRuntimeController
 from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
 from loopx.chat_store import ChatSessionStore
 

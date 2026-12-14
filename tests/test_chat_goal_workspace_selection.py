@@ -489,7 +489,7 @@ def test_available_first_agent_retains_its_real_eligibility_refusal(tmp_path, re
 
     from loopx.chat.actions import goal_workspace_ref
     from loopx.chat.endpoints import AgentEndpointRegistry
-    from loopx.chat_runtime import ChatRuntimeController
+    from loopx.chat.runtime import ChatRuntimeController
     from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
     from loopx.chat_store import ChatSessionStore
 

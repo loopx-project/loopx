@@ -37,7 +37,7 @@ def _write_project_registry(repo: Path, goal_id: str, registered_agents: list[st
 
 
 def _start_server(registry_path: Path, runtime_root: Path):
-    from loopx.chat_runtime import ChatRuntimeController
+    from loopx.chat.runtime import ChatRuntimeController
 
     store = ChatSessionStore(runtime_root)
     controller = ChatRuntimeController(store=store, codex_bin="codex")

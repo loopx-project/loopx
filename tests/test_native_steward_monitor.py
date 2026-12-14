@@ -81,7 +81,7 @@ def test_registration_and_a_managed_session_do_not_implicitly_enable_a_watch(ste
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 def test_local_managed_watch_uses_existing_idle_worker_without_private_binding(steward, tmp_path, monkeypatch, provider):
     from loopx.chat_store import ChatSessionStore
-    from loopx.chat_runtime import ChatRuntimeController
+    from loopx.chat.runtime import ChatRuntimeController
 
     service, session, actor, todo_id, capture = local_watch(steward, tmp_path, monkeypatch, provider)
     store, runtime, _, transport, *_ = steward
@@ -150,7 +150,7 @@ def test_local_managed_watch_uses_existing_idle_worker_without_private_binding(s
 
 def test_a_failed_accepted_local_watch_is_read_back_without_replaying_after_restart(steward, tmp_path, monkeypatch):
     from loopx.chat_store import ChatSessionStore
-    from loopx.chat_runtime import ChatRuntimeController
+    from loopx.chat.runtime import ChatRuntimeController
     _, session, actor, todo_id, capture = local_watch(steward, tmp_path, monkeypatch)
     store, runtime, *_ = steward
     runtime.project_contexts.conversation_bindings = None

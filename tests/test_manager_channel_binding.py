@@ -44,7 +44,7 @@ from loopx.chat.manager import (
     selected_manager_executor_endpoint,
     steward_machine_defaults,
 )
-from loopx.chat_runtime import ChatRuntimeController
+from loopx.chat.runtime import ChatRuntimeController
 from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
 from loopx.chat_store import ChatSessionStore
 from loopx.control_plane.turn_driver import host_binding
@@ -1104,7 +1104,7 @@ def test_every_production_steward_caller_passes_the_machine_defaults() -> None:
     assert {path for path, _line, _name, _ok in call_sites} >= {
         "loopx/chat/manager.py",
         "loopx/chat/manager_context.py",
-        "loopx/chat_runtime.py",
+        "loopx/chat/runtime.py",
         "loopx/extensions/lark/manager_routing.py",
     }
     undocumented = [

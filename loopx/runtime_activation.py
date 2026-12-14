@@ -152,7 +152,7 @@ def managed_chat_activation_guard(
             if state["nonterminal_turns"]:
                 if not active_sessions:
                     raise RuntimeActivationDeferred("chat_work_pending", labels)
-                from .chat_runtime import ChatRuntimeController
+                from .chat.runtime import ChatRuntimeController
                 from .chat_store import ChatSessionStore
 
                 # Data/lifecycle recovery only: this controller opens no adapter,

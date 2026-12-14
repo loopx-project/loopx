@@ -13,7 +13,7 @@ from loopx.agent_registry import load_goal_from_registry
 from loopx.capabilities.native_chat import managed_goal_continuation as continuation, managed_watch
 from loopx.capabilities.native_chat.steward_managed_mode import ManagedSessionTurn
 from loopx.capabilities.native_chat.steward_monitor import StewardMonitor, pump_steward_monitors
-from loopx.chat_runtime import ChatRuntimeController
+from loopx.chat.runtime import ChatRuntimeController
 from loopx.chat_store import ChatSessionStore
 from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime
 from tests.test_native_steward_managed_mode import original, storage

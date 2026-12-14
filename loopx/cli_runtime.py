@@ -1337,7 +1337,6 @@ def inspect_workspace_distribution(*, builtin_cli_present: bool | None = None) -
         WORKSPACE_DISTRIBUTION,
         (
             "loopx.chat",
-            "loopx.chat_runtime",
             "loopx.chat_server",
             "loopx.chat_store",
             "loopx.dashboard_launcher",
@@ -1360,6 +1359,7 @@ def inspect_workspace_distribution(*, builtin_cli_present: bool | None = None) -
             "loopx/chat/lark_api.py",
             "loopx/chat/loopx_mode.py",
             "loopx/chat/manager.py",
+            "loopx/chat/runtime.py",
             "loopx/control_plane/collaboration/steward_reports.ts",
         ),
     )

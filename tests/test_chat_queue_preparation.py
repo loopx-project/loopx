@@ -15,7 +15,7 @@ import pytest
 from loopx.chat import CHAT_RESPONSE_EXAMPLE_SUFFIX
 from loopx.chat.agent import CodexChatAgentError
 from loopx.chat.coordination import PROJECT_CONTEXT_VERSION
-from loopx.chat_runtime import ChatRuntimeController, CodexAppServerAdapter
+from loopx.chat.runtime import ChatRuntimeController, CodexAppServerAdapter
 from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
 from loopx.chat_store import ChatSessionStore
 from loopx.extensions.lark.goal_topic_runtime import (

@@ -48,7 +48,7 @@ from .capabilities.native_chat.model_settings_api import ChatModelSettingsReques
 from .capabilities.native_chat.queue_api import ChatQueueRequestMixin
 from .chat.status_api import ChatStatusRequestMixin
 from .chat.todo_source import review_todo_create
-from .chat_runtime import (
+from .chat.runtime import (
     STEERING_NOT_DELIVERED_CODES,
     ChatRuntimeController,
     ChatTurnAcceptanceUnavailableError,

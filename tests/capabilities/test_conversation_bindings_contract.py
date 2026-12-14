@@ -728,7 +728,7 @@ def test_real_chat_runtime_controller_satisfies_binding_controller_protocol(
     tmp_path: Path,
 ) -> None:
     from loopx.capabilities.native_chat.project_context import ChatProjectContexts
-    from loopx.chat_runtime import ChatRuntimeController
+    from loopx.chat.runtime import ChatRuntimeController
 
     contexts = ChatProjectContexts([])
     contexts.conversation_bindings = _make_bindings(tmp_path)

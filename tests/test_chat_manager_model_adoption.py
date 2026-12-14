@@ -25,7 +25,7 @@ from loopx.chat.manager import (
     manager_session_model_allocation,
     open_manager_session,
 )
-from loopx.chat_runtime import ChatRuntimeController, CodexAppServerAdapter
+from loopx.chat.runtime import ChatRuntimeController, CodexAppServerAdapter
 from loopx.chat_store import ChatSessionStore
 from loopx.extensions.lark.conversation_identity import identity_ref
 
@@ -578,7 +578,7 @@ def test_same_effective_value_still_records_explicit_selection_before_clear(upst
     ("queued", "external-original-recovery-22-quota-1", None),
     ("queued", "new-input", "startup"), ("queued", "new-input", "configuration")])
 def test_quota_fallback_keeps_original_session_and_only_routes_unstarted_input(monkeypatch, tmp_path, status, client, fault):
-    import loopx.chat_runtime as runtime_module
+    import loopx.chat.runtime as runtime_module
     root = tmp_path / "runtime"
     configure(root, model="gemini-4-argon-high", effort="high", endpoint="antigravity", policy="flexible")
     store = ChatSessionStore(root)
@@ -670,7 +670,7 @@ def test_quota_fallback_keeps_original_session_and_only_routes_unstarted_input(m
 
 def test_proven_quota_recovery_opens_fresh_context_when_codex_already_owns_the_session(conversation, monkeypatch):
     from types import SimpleNamespace
-    import loopx.chat_runtime as runtime_module
+    import loopx.chat.runtime as runtime_module
     from loopx.capabilities.native_chat.external_conversations import ChatExternalConversations
 
     root, store, runtime, session, starts = conversation

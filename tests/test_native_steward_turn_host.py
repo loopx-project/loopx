@@ -731,7 +731,7 @@ def linked_goal_registry(source_controller, tmp_path):
 @pytest.mark.parametrize("explicit_selection", [False])
 def test_linked_managed_session_uses_original_goal_source(steward, tmp_path, monkeypatch, provider, explicit_selection):
     from loopx.capabilities.native_chat.steward_managed_mode import ManagedSessionTurn
-    from loopx.chat_runtime import ChatRuntimeController
+    from loopx.chat.runtime import ChatRuntimeController
     from tests.control_plane.test_quota_settlement_cli import _spend_run_count
 
     _, session, actor, todo_id, _, capture = managed_fixture(steward, tmp_path, monkeypatch, provider)

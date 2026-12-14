@@ -314,7 +314,7 @@ def test_managed_manager_workspace_deduplicates_instructions_and_primes_subseque
         manager_skill_text,
         manager_workspace,
     )
-    from loopx.chat_runtime import ChatRuntimeController
+    from loopx.chat.runtime import ChatRuntimeController
 
     ws = manager_workspace(tmp_path, runtime_profile="trusted_owner", private_global_scope=True)
     assert has_managed_manager_workspace(ws) is True

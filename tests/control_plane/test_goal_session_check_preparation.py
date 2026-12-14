@@ -17,7 +17,7 @@ import pytest
 
 from loopx.chat.coordination import prepare_turn_context, check_preparation_tool
 from loopx.chat.agent import CodexChatAgentSession
-from loopx.chat_runtime import ChatRuntimeController, CodexAppServerAdapter
+from loopx.chat.runtime import ChatRuntimeController, CodexAppServerAdapter
 from loopx.chat_store import ChatSessionStore
 from loopx.control_plane.collaboration.action_store import ChatActionStore
 from loopx.chat.actions import ChatActionService

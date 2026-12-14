@@ -942,7 +942,7 @@ def test_new_codex_chat_uses_recovered_oar_without_process_restart(tmp_path, mon
 def test_project_codex_chat_routes_its_bound_account_on_open_and_resume(tmp_path, monkeypatch, home_variable):
     from loopx.capabilities.native_chat.project_context import ChatProjectContexts
     from loopx.capabilities.steward_memory.runtime import OPENVIKING_SCRUB_ENV_KEYS
-    from loopx.chat_runtime import ChatRuntimeController
+    from loopx.chat.runtime import ChatRuntimeController
     from loopx.chat_store import ChatSessionStore
 
     workspace = tmp_path / "notes"

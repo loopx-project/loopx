@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import threading
 
-from loopx.chat_runtime import _TurnEventBuffer
+from loopx.chat.runtime import _TurnEventBuffer
 
 
 class _TransientFlushStore:

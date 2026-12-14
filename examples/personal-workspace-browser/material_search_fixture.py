@@ -11,7 +11,7 @@ import pytest
 from loopx.chat_server import ChatHTTPServer, ChatRequestHandler, default_chat_assets_dir
 from loopx.chat_store import ChatSessionStore
 from loopx.control_plane.collaboration.action_store import ChatActionStore
-from loopx.chat_runtime import ChatRuntimeController
+from loopx.chat.runtime import ChatRuntimeController
 import os
 from loopx.capabilities.periodic_report.review import report_review_inventory
 from loopx.control_plane.coordination.runtime_shadow import build_todo_runtime_shadow_projection

@@ -529,8 +529,9 @@ parsing、global options、输出、错误与 exit code 合格；不兼容版本
 **M1 Chat 动作。** Workspace 在 `loopx.chat.actions` 承载内部动作服务，Core Inbox 与 Workspace
 通过 `loopx.control_plane.collaboration.action_store` 共享回执。公开入口 `loopx.chat` 不变。
 仓库内调用方同步迁移，旧内部路径不保留转发层。回执存储与操作和评审卡实现同目录，
-Core 打包无需再对 Chat 模块做例外处理。连同管家与 Agent 会话迁移，
-顶层 Python 模块预算从 110 降到 106。动作生命周期测试通过 HTTP 入口核对确认、拒绝、
+Core 打包无需再对 Chat 模块做例外处理。Workspace 在 `loopx.chat.runtime` 内编排会话。
+发现命令时仅检查文件及其 RECORD 条目，无需加载运行时。连同管家与 Agent 会话迁移，
+顶层 Python 模块预算从 110 降到 105。动作生命周期测试通过 HTTP 入口核对确认、拒绝、
 持久化回读和重放。
 
 **M1 Chat Agent。** Workspace 持有 `loopx.chat.agent` 及其会话实现。

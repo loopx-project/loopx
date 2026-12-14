@@ -15,7 +15,7 @@ from test_lark_private_conversations import connect
 from loopx.control_plane.collaboration.action_store import ChatActionStore
 from loopx.chat.actions import ChatActionService, ProtectedActionGate
 from loopx.chat.manager_context import collect_manager_turn_context, manager_turn_context
-from loopx.chat_runtime import ChatRuntimeController
+from loopx.chat.runtime import ChatRuntimeController
 from loopx.chat_store import ChatSessionStore
 from loopx.capabilities.native_chat.project_context import ChatProjectContexts
 from loopx.extensions.lark.conversation_identity import identity_ref
@@ -858,7 +858,7 @@ def test_confirmed_commission_runs_native_goal_returns_result_and_extends_same_s
     requests = [json.loads(line) for line in capture.read_text().splitlines()]
     assert len([r for r in requests if r.get("method") == "thread/start"]) == 4
     assert any(r.get("method") == "thread/goal/set" for r in requests)
-    from loopx.chat_runtime import ChatRuntimeController
+    from loopx.chat.runtime import ChatRuntimeController
     from loopx.chat_store import ChatSessionStore
     runtime.close()
     restarted = ChatRuntimeController(store=ChatSessionStore(store.root.parent), registry_path=runtime.registry_path,

@@ -20,7 +20,7 @@ from pathlib import Path
 import loopx.chat as chat
 import loopx.chat.agent as chat_agent
 import loopx.chat.providers as chat_providers
-import loopx.chat_runtime as chat_runtime
+import loopx.chat.runtime as chat_runtime
 import pytest
 
 
@@ -733,7 +733,7 @@ def test_failed_empty_thread_materialization_closes_without_publishing_or_replay
 
 @pytest.mark.parametrize("reported", [None, "fixture-model"])
 def test_requested_model_is_not_reported_as_observed_without_native_readback(tmp_path, monkeypatch, reported):
-    from loopx.chat_runtime import CodexAppServerAdapter
+    from loopx.chat.runtime import CodexAppServerAdapter
     response = {"thread": {"id": "model-readback"}, **({"model": reported} if reported else {})}
     process = _FakeAppServerProcess(thread_response=response)
     monkeypatch.setattr(chat_agent.shutil, "which", lambda _: "codex")

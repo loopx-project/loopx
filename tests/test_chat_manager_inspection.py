@@ -949,7 +949,7 @@ def test_dynamic_requests_are_not_mistaken_for_client_responses(tmp_path):
 def test_manager_runtime_installs_tool_and_records_real_subprocess_read(
     monkeypatch, tmp_path, read_view
 ):
-    from loopx.chat_runtime import ChatRuntimeController
+    from loopx.chat.runtime import ChatRuntimeController
     from loopx.chat_store import ChatSessionStore
     import loopx.chat.manager_context as context
 

@@ -62,7 +62,7 @@ _CALLER_ERROR_CAPS: dict[str, int] = {
     "loopx/chat/endpoint_catalog.py": 0,
     "loopx/chat/session_open.py": 27,
     "loopx/chat/manager.py": 4,
-    "loopx/chat_runtime.py": 27,
+    "loopx/chat/runtime.py": 27,
 }
 
 _SUMMARY_SUCCESS_RE = re.compile(r"^Success: no issues found in (\d+) source files?$")
@@ -747,7 +747,7 @@ def test_chat_store_reexports_preserve_caller_imports_and_mypy_contracts() -> No
 
     caller_paths = (
         "loopx/chat/session_open.py",
-        "loopx/chat_runtime.py",
+        "loopx/chat/runtime.py",
         "loopx/chat/ingress.py",
         "loopx/chat/event_cache.py",
         "loopx/capabilities/native_chat/external_conversations.py",

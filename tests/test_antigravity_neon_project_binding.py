@@ -24,7 +24,7 @@ from loopx.capabilities.native_chat.project_context import (
     validate_project_native_executor,
 )
 from loopx.chat.agent import CodexChatAgentError
-from loopx.chat_runtime import ChatRuntimeController
+from loopx.chat.runtime import ChatRuntimeController
 from loopx.chat_store import ChatSessionStore
 from loopx.cli_commands import lark_bridge
 

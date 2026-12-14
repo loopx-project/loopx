@@ -11,7 +11,7 @@ from loopx.chat.codex_goal import (
     parse_native_goal_command,
     validate_goal_chat,
 )
-from loopx.chat_runtime import ChatRuntimeController, CodexAppServerAdapter
+from loopx.chat.runtime import ChatRuntimeController, CodexAppServerAdapter
 from loopx.chat_store import ChatSessionStore
 
 

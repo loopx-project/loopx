@@ -10,7 +10,7 @@ import urllib.request
 
 import pytest
 
-from loopx.chat_runtime import ChatRuntimeController
+from loopx.chat.runtime import ChatRuntimeController
 from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
 from loopx.chat_store import ChatSessionStore
 from loopx.capabilities.native_chat.project_context import ChatProjectContexts
@@ -190,7 +190,7 @@ def test_replacement_holder_invalidates_the_pre_fence_death_observation(tmp_path
             with try_exclusive_file_lock(path, **kwargs) as fence:
                 yield fence
 
-        monkeypatch.setattr("loopx.chat_runtime.try_exclusive_file_lock", replacement_before_fence)
+        monkeypatch.setattr("loopx.chat.runtime.try_exclusive_file_lock", replacement_before_fence)
         runtime.recover_exited_turn(sid, tid)
         assert store.session_snapshot(sid) == before
     finally:
@@ -365,7 +365,7 @@ def test_failed_recovery_preserves_execution_proof_for_http_retry(ordinary, monk
 
         with monkeypatch.context() as fault:
             if failure_stage == "decision":
-                fault.setattr("loopx.chat_runtime.managed_turn_recovery_allowed", unavailable)
+                fault.setattr("loopx.chat.runtime.managed_turn_recovery_allowed", unavailable)
             else:
                 fault.setattr(store, "update_turn", unavailable)
             with pytest.raises((EffectRuntimeStartupError, OSError)):

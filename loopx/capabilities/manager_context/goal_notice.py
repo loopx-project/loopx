@@ -117,7 +117,7 @@ def synthesize_goal_notice(
     audience: str, facts: dict[str, Any], scope_valid: Callable[[], bool],
 ) -> str:
     from ...chat.manager import MANAGER_AGENT_OBJECTIVE, open_manager_session
-    from ...chat_runtime import ChatRuntimeController
+    from ...chat.runtime import ChatRuntimeController
     from ...chat_store import ChatSessionStore
 
     def revision() -> str:

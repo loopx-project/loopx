@@ -20,7 +20,7 @@ def test_restart_adopts_claimed_unstarted_queue_without_duplicate_dispatch(tmp_p
     import threading
     from types import SimpleNamespace
     from loopx.chat.agent import CodexChatAgentSession
-    from loopx.chat_runtime import ChatRuntimeController, CodexAppServerAdapter
+    from loopx.chat.runtime import ChatRuntimeController, CodexAppServerAdapter
     from loopx.chat_store import ChatSessionStore
 
     store, sid, original_runtime = session_runtime(tmp_path)

@@ -23,6 +23,7 @@ from loopx.chat.manager import open_manager_session
 from loopx.chat.monitor_actions import ChatMonitorActionMixin
 from loopx.chat.operator_provider_api import OperatorProviderRequestMixin
 from loopx.chat.providers import ClaudeCodeAdapter
+from loopx.chat.runtime import ChatRuntimeController
 from loopx.chat.session_open import open_chat_session
 from loopx.chat.ssh_source_api import SshSourceRequestMixin
 from loopx.chat.status_api import ChatStatusRequestMixin, goal_read_runtime_root
@@ -58,6 +59,7 @@ def test_chat_internal_helpers_load_below_the_public_chat_namespace() -> None:
     assert ChatMonitorActionMixin.__module__ == "loopx.chat.monitor_actions"
     assert OperatorProviderRequestMixin.__module__ == "loopx.chat.operator_provider_api"
     assert ClaudeCodeAdapter.__module__ == "loopx.chat.providers"
+    assert ChatRuntimeController.__module__ == "loopx.chat.runtime"
     assert open_chat_session.__module__ == "loopx.chat.session_open"
     assert SshSourceRequestMixin.__module__ == "loopx.chat.ssh_source_api"
     assert ChatTodoActionMixin.__module__ == "loopx.chat.todo_actions"
@@ -86,6 +88,7 @@ def test_chat_internal_helpers_have_no_top_level_compatibility_shims() -> None:
         "loopx.chat_machine_configuration_api",
         "loopx.chat_manager",
         "loopx.chat_monitor_actions",
+        "loopx.chat_runtime",
         "loopx.chat_session_open",
         "loopx.chat_ssh_source_api",
         "loopx.chat_todo_actions",

@@ -3,7 +3,7 @@
 import json
 
 from loopx.chat.loopx_mode import TOOL
-from loopx.chat_runtime import ChatRuntimeController
+from loopx.chat.runtime import ChatRuntimeController
 from loopx.chat_store import ChatSessionStore
 from loopx.control_plane.goals import acceptance
 from test_goal_acceptance_cli import acceptance_goal as acceptance_goal

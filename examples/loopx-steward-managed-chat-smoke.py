@@ -39,7 +39,7 @@ from loopx.chat.manager import (  # noqa: E402
     open_manager_session,
 )
 from loopx.chat.dsh import STEWARD_SEGMENT_ENV  # noqa: E402
-from loopx.chat_runtime import ChatRuntimeController  # noqa: E402
+from loopx.chat.runtime import ChatRuntimeController  # noqa: E402
 from loopx.chat_store import ChatSessionStore  # noqa: E402
 
 CREDENTIAL_ENV = "DEEPSEEK_API_KEY"

@@ -2216,7 +2216,7 @@ def test_revocation_in_attached_host_drops_only_its_work_and_reports_unavailable
 
 
 def test_explicit_project_write_reaches_native_host_and_resume_without_goal_and_revokes_old_session(ordinary):  # noqa: F811
-    from loopx.chat_runtime import ChatRuntimeController
+    from loopx.chat.runtime import ChatRuntimeController
     from loopx.chat_store import ChatSessionStore
 
     store, runtime, contexts, _, capture, fake, workspace = ordinary
@@ -2444,7 +2444,7 @@ def test_read_only_bound_project_rejects_write_scoped_executor_before_session_cr
 
 
 def test_external_transport_preserves_native_request_identity_and_session(ordinary, monkeypatch):  # noqa: F811
-    from loopx.chat_runtime import ChatRuntimeController
+    from loopx.chat.runtime import ChatRuntimeController
     from loopx.chat_store import ChatSessionStore
     from loopx.capabilities.native_chat.external_conversations import ChatExternalConversations
     store, runtime, contexts, _, capture, fake, workspace = ordinary

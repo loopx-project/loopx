@@ -9,7 +9,7 @@ from typing import Any
 from loopx.capabilities.manager_context.inspection import manager_index
 from loopx.capabilities.native_chat.steward_managed_mode import bound_steward_managed_monitors
 from loopx.chat.coordination import prepare_turn_context
-from loopx.chat_runtime import CodexAppServerAdapter
+from loopx.chat.runtime import CodexAppServerAdapter
 
 
 @dataclass

@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any, Mapping, TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from ...chat_runtime import ChatRuntimeController, ChatRuntimeAdapter
+    from ...chat.runtime import ChatRuntimeController, ChatRuntimeAdapter
 
 
 _AGENT_MODEL_ID_MAX_LENGTH = 160

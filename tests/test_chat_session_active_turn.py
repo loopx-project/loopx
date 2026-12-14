@@ -7,7 +7,7 @@ import pytest
 
 import loopx.chat_store as chat_store
 from loopx.chat.agent import CodexChatAgentError
-from loopx.chat_runtime import ChatRuntimeController
+from loopx.chat.runtime import ChatRuntimeController
 from loopx.chat_store import (
     SESSION_QUEUE_MAX_PENDING,
     TERMINAL_TURN_STATES,

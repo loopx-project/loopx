@@ -330,7 +330,7 @@ def test_manager_context_migration_keeps_all_stored_visible_history(
     profile = "trusted_owner"
     from loopx.chat import manager_context as chat_manager_context
     from loopx.chat.manager import MANAGER_AGENT_GOAL_ID, MANAGER_CONTEXT_VERSION
-    from loopx.chat_runtime import ChatRuntimeController
+    from loopx.chat.runtime import ChatRuntimeController
     from loopx.chat_store import ChatSessionStore
     from loopx.capabilities.machine_configuration.builtins import build_builtin_machine_configuration_registry
     from loopx.capabilities.machine_configuration.store import configure_machine_configuration
@@ -662,7 +662,7 @@ def test_model_discovery_http_reads_account_choices_without_execution_and_can_re
         ANTIGRAVITY_MODEL_OPTIONS,
         ANTIGRAVITY_MODEL_PLACEHOLDERS,
     )
-    from loopx.chat_runtime import ChatRuntimeController
+    from loopx.chat.runtime import ChatRuntimeController
     from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
     from loopx.chat_store import ChatSessionStore
 
@@ -820,7 +820,7 @@ def _native_clock(monkeypatch, language_server, frames):
 
 
 def test_default_core_keeps_an_original_progressing_invocation_past_five_minutes(tmp_path, language_server, monkeypatch):
-    from loopx.chat_runtime import ChatRuntimeController
+    from loopx.chat.runtime import ChatRuntimeController
     from loopx.chat_store import ChatSessionStore
     frames = _native_frames()
     _native_clock(monkeypatch, language_server, [frames[1], frames[3], frames[4]])
@@ -846,7 +846,7 @@ def test_default_core_keeps_an_original_progressing_invocation_past_five_minutes
 def test_transient_idle_does_not_finish_or_cancel_the_original_turn(
     tmp_path, language_server, monkeypatch,
 ):
-    from loopx.chat_runtime import ChatRuntimeController
+    from loopx.chat.runtime import ChatRuntimeController
     from loopx.chat_store import ChatSessionStore
 
     user = {"type": "CORTEX_STEP_TYPE_USER_INPUT", "status": "CORTEX_STEP_STATUS_DONE"}
@@ -923,7 +923,7 @@ def test_transient_idle_cannot_reset_the_no_progress_deadline(tmp_path, language
 
 
 def test_settled_native_cancellation_releases_core_without_replaying(tmp_path, language_server, monkeypatch):
-    from loopx.chat_runtime import ChatRuntimeController
+    from loopx.chat.runtime import ChatRuntimeController
     from loopx.chat_store import ChatSessionStore
 
     steps = [{"type": "CORTEX_STEP_TYPE_USER_INPUT", "status": "CORTEX_STEP_STATUS_DONE"},

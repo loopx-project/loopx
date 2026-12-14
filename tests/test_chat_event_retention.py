@@ -502,7 +502,7 @@ def test_compacted_step_checkpoint_is_bounded_and_keeps_latest_terminal_observat
 
 
 def test_http_pending_reader_recovers_terminal_despite_later_diagnostics(tmp_path: Path) -> None:
-    from loopx.chat_runtime import ChatRuntimeController
+    from loopx.chat.runtime import ChatRuntimeController
     from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
 
     _write_completed_turn(tmp_path, with_events=False)
