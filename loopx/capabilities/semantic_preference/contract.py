@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import shutil
+import stat
 import subprocess
 from pathlib import Path
 from typing import Any, Mapping, Sequence
@@ -32,6 +34,7 @@ MAINTENANCE_RECEIPT_SCHEMA = "semantic_preference_maintenance_receipt_v0"
 DOCTOR_SCHEMA = "semantic_preference_provider_doctor_v0"
 CORPUS_ID_RE = re.compile(r"^[a-z][a-z0-9_-]{0,63}$")
 MAX_PROVIDER_OUTPUT_BYTES = 256_000
+MAX_CONFIG_BYTES = 1_048_576
 MAX_ITEM_BYTES = 8_000
 MAX_RECEIPT_REFS = 20
 MAX_CORPORA = 20
@@ -55,16 +58,55 @@ def _surface(value: object) -> str:
     return result
 
 
-def _config(config: str | Path, project: str | Path) -> dict[str, Any]:
-    root = Path(project).expanduser().resolve()
-    path = Path(config).expanduser().resolve()
-    if not root.is_dir():
-        raise ValueError("project directory does not exist")
+def expand_semantic_preference_path(value: str | Path, *, label: str) -> Path:
+    if not isinstance(value, (str, Path)):
+        raise ValueError(f"{label} must be a non-empty path")
+    raw = os.fspath(value)
+    if not raw.strip() or "\x00" in raw:
+        raise ValueError(f"{label} must be a non-empty path")
     try:
-        relative = path.relative_to(root)
-    except ValueError:
-        relative = None
-    if relative is not None:
+        return Path(raw).expanduser()
+    except RuntimeError as exc:
+        raise ValueError(f"{label} home directory could not be expanded") from exc
+
+
+def _strict_int(value: object, *, label: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(f"{label} must be an integer")
+    return value
+
+
+def _config(config: str | Path, project: str | Path) -> dict[str, Any]:
+    project_path = expand_semantic_preference_path(project, label="project")
+    config_path = expand_semantic_preference_path(config, label="config")
+    try:
+        project_stat = project_path.stat()
+    except OSError as exc:
+        raise ValueError("project directory does not exist") from exc
+    if not stat.S_ISDIR(project_stat.st_mode):
+        raise ValueError("project directory does not exist")
+    root = project_path.resolve()
+    try:
+        config_stat = config_path.stat()
+    except OSError as exc:
+        raise ValueError("config must be a readable JSON object") from exc
+    if not stat.S_ISREG(config_stat.st_mode):
+        raise ValueError("config must be a readable regular file")
+    if config_stat.st_size > MAX_CONFIG_BYTES:
+        raise ValueError("config exceeds maximum size")
+    path = config_path.resolve()
+    candidate_paths = [path]
+    try:
+        lexical = config_path.parent.resolve() / config_path.name
+    except OSError:
+        lexical = None
+    if lexical is not None and lexical != path:
+        candidate_paths.append(lexical)
+    for candidate in candidate_paths:
+        try:
+            relative = candidate.relative_to(root)
+        except ValueError:
+            continue
         tracked = subprocess.run(
             [
                 "git",
@@ -85,9 +127,27 @@ def _config(config: str | Path, project: str | Path) -> dict[str, Any]:
         )
         if tracked.returncode == 0 or ignored.returncode != 0:
             raise ValueError("config inside the project must be ignored and untracked")
+    open_flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)
     try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
+        fd = os.open(path, open_flags)
+    except OSError as exc:
+        raise ValueError("config must be a readable JSON object") from exc
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise ValueError("config must be a readable regular file")
+        with os.fdopen(fd, "rb") as handle:
+            fd = -1
+            raw_bytes = handle.read(MAX_CONFIG_BYTES + 1)
+    except OSError as exc:
+        raise ValueError("config must be a readable JSON object") from exc
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    if len(raw_bytes) > MAX_CONFIG_BYTES:
+        raise ValueError("config exceeds maximum size")
+    try:
+        payload = json.loads(raw_bytes.decode("utf-8-sig"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise ValueError("config must be a readable JSON object") from exc
     if not isinstance(payload, dict) or payload.get("schema_version") != CONFIG_SCHEMA:
         raise ValueError(f"config schema_version must be {CONFIG_SCHEMA}")
@@ -102,6 +162,8 @@ def _context(values: Sequence[str] | None) -> dict[str, str]:
         key, separator, item = value.partition("=")
         if not separator or not re.fullmatch(r"[a-z][a-z0-9_-]{0,63}", key):
             raise ValueError("context must use lower-snake key=value syntax")
+        if "\x00" in item:
+            raise ValueError(f"context value for {key} contains an invalid NUL byte")
         if len(item) > 500:
             raise ValueError(f"context value for {key} exceeds 500 characters")
         result[key] = item
@@ -120,8 +182,10 @@ def _string_argv(value: object, *, label: str, allow_empty: bool = False) -> lis
         not allow_empty and not value
     ) or len(value) > MAX_PROVIDER_ARGS:
         raise ValueError(f"{label} must be a bounded string list")
-    if not all(isinstance(item, str) and item for item in value):
+    if not all(isinstance(item, str) and item and "\x00" not in item for item in value):
         raise ValueError(f"{label} must be a bounded string list")
+    if not allow_empty and not value[0].strip():
+        raise ValueError(f"{label} executable must be non-empty")
     return list(value)
 
 
@@ -141,10 +205,15 @@ def _extension_state_file(
 ) -> Path:
     value = provider.get("extension_state_file")
     if value is None:
-        return default_extension_state_file(runtime_root)
-    if not isinstance(value, str) or not value.strip():
+        expanded_root = (
+            expand_semantic_preference_path(runtime_root, label="runtime_root")
+            if runtime_root is not None
+            else None
+        )
+        return default_extension_state_file(expanded_root)
+    if not isinstance(value, str):
         raise ValueError("provider extension_state_file must be a non-empty path")
-    return Path(value).expanduser()
+    return expand_semantic_preference_path(value, label="provider extension_state_file")
 
 
 def _uses_extension_provider(provider: Mapping[str, Any]) -> bool:
@@ -203,10 +272,9 @@ def _provider_binding(
         )
 
     argv = _string_argv(provider.get("argv"), label="provider argv")
-    try:
-        timeout = int(provider.get("timeout_seconds", 30))
-    except (TypeError, ValueError) as exc:
-        raise ValueError("provider timeout_seconds must be an integer") from exc
+    timeout = _strict_int(
+        provider.get("timeout_seconds", 30), label="provider timeout_seconds"
+    )
     if not 1 <= timeout <= 120:
         raise ValueError("provider timeout_seconds must be between 1 and 120")
     return argv, timeout
@@ -214,8 +282,12 @@ def _provider_binding(
 
 def _command_available(command: str) -> bool:
     if "/" in command or "\\" in command:
-        path = Path(command).expanduser()
-        return path.is_file() and path.stat().st_mode & 0o111 != 0
+        path = expand_semantic_preference_path(command, label="provider command")
+        try:
+            st = path.stat()
+        except OSError:
+            return False
+        return stat.S_ISREG(st.st_mode) and bool(st.st_mode & 0o111)
     return shutil.which(command) is not None
 
 
@@ -285,13 +357,12 @@ def provider_doctor(
 
     argv, _ = _provider_binding(provider, runtime_root=runtime_root)
     command_available = _command_available(argv[0])
-    probe_argv = provider.get("probe_argv")
-    if probe_argv is not None and (
-        not isinstance(probe_argv, list)
-        or not probe_argv
-        or not all(isinstance(value, str) and value for value in probe_argv)
-    ):
-        raise ValueError("provider probe_argv must be a non-empty string list")
+    probe_argv_raw = provider.get("probe_argv")
+    probe_argv = (
+        _string_argv(probe_argv_raw, label="provider probe_argv")
+        if probe_argv_raw is not None
+        else None
+    )
     status = "ready" if command_available else "provider_missing"
     available = command_available
     verified = False
@@ -433,6 +504,7 @@ def recall(
 ) -> dict[str, Any]:
     payload = _config(config, project)
     surface_id = _surface(surface)
+    normalized_context = _context(context)
     if not payload.get("enabled", False):
         return {
             "ok": True,
@@ -449,10 +521,7 @@ def recall(
     surface_config = surfaces[surface_id]
     query = str(surface_config.get("query") or "").strip()
     policy = str(surface_config.get("failure_policy") or "fail_open")
-    try:
-        limit = int(surface_config.get("limit", 5))
-    except (TypeError, ValueError) as exc:
-        raise ValueError("surface limit must be an integer") from exc
+    limit = _strict_int(surface_config.get("limit", 5), label="surface limit")
     if not 1 <= len(query) <= 500 or not 1 <= limit <= 20:
         raise ValueError("surface query or limit is outside the bounded contract")
     if policy not in {"fail_open", "fail_closed"}:
@@ -469,7 +538,7 @@ def recall(
         "surface": surface_id,
         "query": query,
         "limit": limit,
-        "context": _context(context),
+        "context": normalized_context,
     }
     if not execute:
         return {
@@ -545,7 +614,12 @@ def application_receipt(
 ) -> dict[str, Any]:
     if outcome not in {"applied", "ignored", "failed"}:
         raise ValueError("outcome must be applied, ignored, or failed")
-    refs = [str(ref) for ref in preference_refs or [] if str(ref).strip()]
+    refs: list[str] = []
+    for raw_ref in preference_refs or []:
+        ref = str(raw_ref).strip()
+        if not ref or "\x00" in ref:
+            raise ValueError("preference_refs must contain non-empty items")
+        refs.append(ref)
     if len(refs) > MAX_RECEIPT_REFS:
         raise ValueError(f"preference_refs supports at most {MAX_RECEIPT_REFS} items")
     return {
@@ -554,9 +628,11 @@ def application_receipt(
         "application_id": _token(application_id, "application_id"),
         "outcome": outcome,
         "preference_ref_digests": sorted(
-            {hashlib.sha256(str(ref).encode()).hexdigest()[:16] for ref in refs}
+            {hashlib.sha256(ref.encode()).hexdigest()[:16] for ref in refs}
         ),
-        "artifact_ref": _token(artifact_ref, "artifact_ref") if artifact_ref else None,
+        "artifact_ref": (
+            _token(artifact_ref, "artifact_ref") if artifact_ref is not None else None
+        ),
     }
 
 
@@ -577,11 +653,14 @@ def maintenance_receipt(
         not CORPUS_ID_RE.fullmatch(value) for value in ids
     ):
         raise ValueError("corpus_ids must contain bounded lower-snake tokens")
-    refs = [str(ref).strip() for ref in scope_refs or [] if str(ref).strip()]
+    refs: list[str] = []
+    for raw_ref in scope_refs or []:
+        ref = str(raw_ref).strip()
+        if not ref or not TOKEN_RE.fullmatch(ref):
+            raise ValueError("scope_refs must contain compact public-safe tokens")
+        refs.append(ref)
     if len(refs) > MAX_CORPORA:
         raise ValueError(f"scope_refs supports at most {MAX_CORPORA} items")
-    if any(not TOKEN_RE.fullmatch(ref) for ref in refs):
-        raise ValueError("scope_refs must contain compact public-safe tokens")
     return {
         "schema_version": MAINTENANCE_RECEIPT_SCHEMA,
         "trigger": trigger,
@@ -590,5 +669,7 @@ def maintenance_receipt(
         "scope_ref_digests": sorted(
             {hashlib.sha256(ref.encode()).hexdigest()[:16] for ref in refs}
         ),
-        "evidence_ref": _token(evidence_ref, "evidence_ref") if evidence_ref else None,
+        "evidence_ref": (
+            _token(evidence_ref, "evidence_ref") if evidence_ref is not None else None
+        ),
     }

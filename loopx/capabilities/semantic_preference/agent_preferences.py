@@ -6,23 +6,59 @@ from typing import Any
 from ...command_invocation import loopx_cli_argv
 from ...agent_registry import load_goal_from_registry, registered_agent_ids_for_goal
 from ...control_plane.effect_runtime import effect_runtime_request_scope, effect_runtime_result
+from .contract import expand_semantic_preference_path
+
+_AGENT_PREFERENCE_FLAG_NAMES = {
+    "execute": "--execute",
+    "key": "--key",
+    "statement": "--statement",
+    "source_ref": "--source-ref",
+    "source_quote": "--source-quote",
+    "expected_revision": "--expected-revision",
+    "operation_id": "--operation-id",
+    "expires_at": "--expires-at",
+    "after_cursor": "--after-cursor",
+}
+
+_DISALLOWED_ACTION_FLAGS: dict[str, tuple[str, ...]] = {
+    "read": (
+        "execute", "key", "statement", "source_ref", "source_quote",
+        "expected_revision", "operation_id", "expires_at", "after_cursor",
+    ),
+    "history": (
+        "execute", "key", "statement", "source_ref", "source_quote",
+        "expected_revision", "operation_id", "expires_at",
+    ),
+    "remember": ("after_cursor",),
+    "retire": ("statement", "expires_at", "after_cursor"),
+}
+
+
+def _require_non_blank_text(value: object, label: str) -> str:
+    if not isinstance(value, str) or not value.strip() or "\x00" in value:
+        raise ValueError(f"{label} must be a non-empty string")
+    return value
 
 
 def agent_preferences(*, registry_path: Path, runtime_root: Path, goal_id: str,
                       agent_id: str, action: str = "read", **fields):
+    goal_id = _require_non_blank_text(goal_id, "goal_id")
+    agent_id = _require_non_blank_text(agent_id, "agent_id")
     goal = load_goal_from_registry(registry_path, goal_id)
     if not goal or not goal.get("repo") or not goal.get("state_file"):
         raise ValueError("Agent preferences require a registered Goal with a project and state file")
     from ...paths import registry_project_root
-    project = Path(str(goal["repo"])).expanduser()
+    project = expand_semantic_preference_path(str(goal["repo"]), label="goal repo")
+    state_file = _require_non_blank_text(str(goal["state_file"]), "goal state_file")
     if not project.is_absolute():
         project = registry_project_root(registry_path) / project
-    owner = (project / str(goal["state_file"])).resolve()
+    owner = (project / state_file).resolve()
+    resolved_runtime_root = expand_semantic_preference_path(runtime_root, label="runtime_root").resolve()
     result = effect_runtime_result("agent.preferences", {
         "schema_version": "agent_preferences_request_v1",
         "goal_state_ref": str(owner),
         "goal_instance_id": goal.get("goal_instance_id"),
-        "runtime_root": str(runtime_root.expanduser().resolve()),
+        "runtime_root": str(resolved_runtime_root),
         "goal_id": goal_id, "agent_id": agent_id,
         "registered_agents": registered_agent_ids_for_goal(goal),
         "action": action, **fields,
@@ -135,21 +171,35 @@ def register_agent_preference_commands(commands, add_format):
 def handle_agent_preferences(args, *, registry_path, runtime_root_arg):
     from ...history import load_registry
     from ...paths import resolve_runtime_root
-    root = resolve_runtime_root(load_registry(registry_path), runtime_root_arg, registry_path=registry_path)
     action = args.agent_preference_action
-    fields = {"execute": args.execute}
+    for attr in _DISALLOWED_ACTION_FLAGS.get(action, ()):
+        value = getattr(args, attr, None)
+        if (attr == "execute" and bool(value)) or (attr != "execute" and value is not None):
+            raise ValueError(f"{_AGENT_PREFERENCE_FLAG_NAMES[attr]} is not valid for agent {action}")
+    goal_id = _require_non_blank_text(args.goal_id, "goal_id")
+    agent_id = _require_non_blank_text(args.agent_id, "agent_id")
+    expanded_runtime_root = (
+        str(expand_semantic_preference_path(runtime_root_arg, label="runtime_root"))
+        if runtime_root_arg is not None
+        else None
+    )
+    root = resolve_runtime_root(load_registry(registry_path), expanded_runtime_root, registry_path=registry_path)
+    fields: dict[str, Any] = {"execute": bool(args.execute)}
     if action in ("remember", "retire"):
         if args.expected_revision is None:
             raise ValueError("read preferences first, then pass --expected-revision (or 'none' for an empty store)")
-        fields["expected_revision"] = None if args.expected_revision == "none" else args.expected_revision
-    if action in ("remember", "retire"):
+        expected_revision = _require_non_blank_text(args.expected_revision, "--expected-revision")
+        fields["expected_revision"] = None if expected_revision == "none" else expected_revision
         fields.update(key=args.key, statement=args.statement, source_kind="user_instruction",
                       source_ref=args.source_ref, source_quote=args.source_quote,
                       operation_id=args.operation_id, expires_at=args.expires_at)
     if action == "history":
-        fields["after_cursor"] = args.after_cursor
+        if args.after_cursor is not None:
+            fields["after_cursor"] = _require_non_blank_text(args.after_cursor, "--after-cursor")
+        else:
+            fields["after_cursor"] = None
     return agent_preferences(registry_path=registry_path, runtime_root=root,
-                             goal_id=args.goal_id, agent_id=args.agent_id, action=action, **fields)
+                             goal_id=goal_id, agent_id=agent_id, action=action, **fields)
 
 
 def render_agent_preferences(payload):
