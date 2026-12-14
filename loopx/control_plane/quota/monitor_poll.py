@@ -144,13 +144,25 @@ def _decision_packet(
     agent_id = quota_decision_agent_id(before_dict)
     lane = _mapping(before.get("work_lane_contract"))
     due_candidates = _due_monitor_candidates(before)
+    # The compact summary displays one due watch. If it is cooling down,
+    # the pump can legitimately schedule a different explicit target.
+    summary = _mapping(before.get("agent_todo_summary"))
+    check_omitted = (
+        not lane and before.get("effective_action") == EffectiveAction.AUTONOMOUS_REPLAN_REQUIRED.value
+        and bool(agent_id and todo_id and target_key and todo_id_explicit and due_candidates)
+        and (_opt_int(summary.get("monitor_due_count")) or 0) > len(due_candidates)
+        and all(row.get("todo_id") != todo_id for row in due_candidates)
+    )
     registry_due = resolve_due_monitor_candidate(
         registry_path=registry_path,
         runtime_root=runtime_root,
         goal_id=goal_id,
         todo_id=todo_id,
         target_key=target_key,
+        selection_identity=_mapping(before.get("agent_identity")) if check_omitted else None,
     )
+    if check_omitted and (candidate := _monitor_candidate(registry_due)):
+        due_candidates.append(candidate)
     if registry_due:
         registry_due["todo_id_explicit"] = todo_id_explicit and todo_id is not None
     if authorized_due_monitor_poll is False:
