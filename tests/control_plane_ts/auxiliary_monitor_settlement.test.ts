@@ -12,7 +12,8 @@ import {
   releaseFileMutationLock,
 } from "../../loopx/control_plane/effect_runtime_io.ts";
 import {
-  evaluateQuotaMonitorPollCommit, QUOTA_MONITOR_POLL_COMMIT_REQUEST_SCHEMA,
+  evaluateQuotaMonitorPollCommit, QUOTA_LEASED_MONITOR_POLL_COMMIT_REQUEST_SCHEMA,
+  QUOTA_MONITOR_POLL_COMMIT_REQUEST_SCHEMA,
 } from "../../loopx/control_plane/quota/monitor_poll_commit.ts";
 
 const goal = "auxiliary-monitor-goal";
@@ -277,4 +278,29 @@ test("completed primary preserves an admitted pending effect across settlement a
     .trim().split("\n").map(line => JSON.parse(line));
   assert.equal(rows.filter(row => row.classification === "quota_monitor_poll").length, 1);
   assert.equal(rows.filter(row => row.classification === "quota_slot_spent").length, 1);
+});
+
+test("independent poll occupancy follows the admitted Goal instance", async t => {
+  const current = { goal_id: goal, goal_instance_id: instanceA };
+  const previous = { goal_id: goal, goal_instance_id: "ginst_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" };
+  for (const eventOwner of [previous, undefined, current]) {
+    const { runtime, params } = await fixture(t, eventOwner);
+    const decision = params.decision as JsonObject;
+    const candidate = { ...decision.registry_due_monitor as JsonObject, todo_id_explicit: true };
+    await withSourceAdmission(runtime, async binding => {
+      const poll = evaluateQuotaMonitorPollCommit({
+        ...params, ...binding, schema_version: QUOTA_LEASED_MONITOR_POLL_COMMIT_REQUEST_SCHEMA,
+        decision: { ...decision, effective_action: "autonomous_replan_required", work_lane_contract: {},
+          auxiliary_settlement_todo: null, registry_due_monitor: candidate, due_monitor_candidates: [candidate] },
+        observation: { ...params.observation as JsonObject, settlement_todo_id: null,
+          lease_proof: { idempotency_key: "poll-lease", expected_version: 2 } },
+      });
+      if (eventOwner === current) {
+        await assert.rejects(poll, (error: unknown) => error instanceof EffectRuntimeRequestError &&
+          error.code === "monitor_poll_admission_rejected");
+      } else {
+        assert.equal((await poll).status, "provider_required");
+      }
+    });
+  }
 });

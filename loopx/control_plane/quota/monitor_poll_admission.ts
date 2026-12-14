@@ -27,7 +27,7 @@ import {
   readQuotaSettlementForAdmittedOwnerFromSnapshot,
   readQuotaSettlementSnapshot,
 } from "./settlement_readback.ts";
-import { quotaGoalRef } from "./source_admission.ts";
+import { quotaGoalRef, quotaOwnerOwnsProjection } from "./source_admission.ts";
 import { readMonitorHeartbeatRecommendation } from "./turn_envelope.ts";
 
 const EXTERNAL_MONITOR_POLICIES = new Set([
@@ -135,7 +135,7 @@ async function readMonitorTurn(request: MonitorRequest) {
     allow_unbound_binding: false,
   }, request.owner, snapshot);
   const events = indexedEvents(snapshot, request.goal_id, agentId, request.turn_instance_id);
-  return { settlement, hasTurnEvents: events.length > 0 };
+  return { settlement, hasTurnEvents: events.some(event => quotaOwnerOwnsProjection(request.owner, event.goal_ref)) };
 }
 
 async function auxiliaryMonitorAllowed(
