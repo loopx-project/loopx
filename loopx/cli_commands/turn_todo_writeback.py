@@ -159,7 +159,8 @@ def refresh_turn_candidate(
         dry_run=dry_run, sync_global=not no_global_sync, goal_ref=goal_ref, task_lease_proof=refresh_lease,
         allow_same_generation_lease_renewal=refresh_lease is not None, validation_recovery_turn_instance_id=recovery_turn_id,
         **({"expected_writeback_source": expected_writeback_source} if expected_writeback_source is not None else {}),
-        **({"staged_replan_successor_todo_id": staged_replan_successor_todo_id}
+        **({"staged_replan_successor_todo_id": staged_replan_successor_todo_id,
+            "staged_replan_successor_spec": result.get("replan_successor")}
            if staged_replan_successor_todo_id is not None else {}),
     )
     if dry_run:

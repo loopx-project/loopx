@@ -164,11 +164,12 @@ def _project_staged_replan_successor_planning_source(
     agent_id: str,
     replan_obligation_id: str,
     staged_todo_id: str,
+    staged_spec: object,
     registry_path: Path | None,
     oracle_registry_is_source: bool,
     registry: Mapping[str, object] | None,
 ) -> RefreshPlanningSource:
-    from .control_plane.turn_driver.replan_successor_publication import is_staged_deferred_candidate
+    from .control_plane.turn_driver.replan_successor_publication import matches_staged_successor
 
     canonical = planning_source.canonical_snapshot
     raw_todos = canonical.get("todos")
@@ -178,9 +179,7 @@ def _project_staged_replan_successor_planning_source(
         index for index, item in enumerate(raw_todos)
         if isinstance(item, Mapping)
         and item.get("todo_id") == staged_todo_id
-        and is_staged_deferred_candidate(item)
-        and item.get("claimed_by") == agent_id
-        and item.get("replan_obligation_id") == replan_obligation_id
+        and matches_staged_successor(item, staged_spec, agent_id=agent_id, replan_obligation_id=replan_obligation_id)
     ]
     if len(matches) != 1:
         return planning_source
@@ -411,6 +410,7 @@ def refresh_state_run(
     validation_recovery_turn_instance_id: str | None = None,
     expected_writeback_source: str | None = None,
     staged_replan_successor_todo_id: str | None = None,
+    staged_replan_successor_spec: Mapping[str, object] | None = None,
 ) -> dict[str, object]:
     """Validate, qualify, and persist (or preview) one ``refresh-state`` run."""
     safe_goal_id = validate_goal_id_path_segment(goal_id)
@@ -559,16 +559,20 @@ def refresh_state_run(
                         or identity.replan_obligation_id != normalized_replan_obligation_id
                         or staged_successor_todo_id(identity) != staged_replan_successor_todo_id):
                     raise ValueError("staged successor does not belong to this replan settlement")
-                return _project_staged_replan_successor_planning_source(
+                projected = _project_staged_replan_successor_planning_source(
                     ps_source,
                     goal_id=safe_goal_id,
                     agent_id=normalized_agent_id,
                     replan_obligation_id=normalized_replan_obligation_id,
                     staged_todo_id=staged_replan_successor_todo_id,
+                    staged_spec=staged_replan_successor_spec,
                     registry_path=ps_kwargs.get("registry_path"),
                     oracle_registry_is_source=bool(ps_kwargs.get("oracle_registry_is_source")),
                     registry=ps_kwargs.get("registry") or registry,
                 )
+                if projected.staged_successor_id != staged_replan_successor_todo_id:
+                    raise ValueError("staged successor changed before settlement")
+                return projected
             return ps_source
 
         normalized_next_action = normalize_next_action_text(next_action) if next_action else None

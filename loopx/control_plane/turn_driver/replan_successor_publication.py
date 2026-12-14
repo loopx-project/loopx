@@ -33,6 +33,7 @@ from ..runtime.runtime_projection_route import resolve_goal_source_runtime_route
 from ..todos.contract import normalize_todo_id
 from ..todos.list_readback import list_goal_todos
 from ..todos.mutation_api import update_goal_todo
+from ..todos.text import plan_todo_priority
 from .journal_store import TURN_KEY_RE, load_turn_journal, turn_journal_path
 
 STAGED_REPLAN_SUCCESSOR_RESUME_WHEN = "resume_at:9999-12-31T23:59:59Z"
@@ -592,6 +593,29 @@ def is_staged_deferred_candidate(todo: Mapping[str, Any] | None) -> bool:
     )
 
 
+def matches_staged_successor(
+    todo: Mapping[str, Any], spec: object, *, agent_id: str, replan_obligation_id: str | None,
+) -> bool:
+    """Check the pending body against the same proposal at settlement and publication."""
+    if not (
+        is_staged_deferred_candidate(todo)
+        and todo.get("claimed_by") == agent_id
+        and todo.get("replan_obligation_id") == replan_obligation_id
+        and todo.get("task_class") == "advancement_task"
+        and isinstance(spec, Mapping) and spec.get("mode") == "create_successor"
+        and isinstance(spec.get("text"), str)
+        and todo.get("action_kind") == spec.get("action_kind")
+        and todo.get("target_key") == spec.get("target_key")
+    ):
+        return False
+    try:
+        # Use the Todo author's typed planner, including legacy priority prefixes.
+        expected = plan_todo_priority({}, {"text": spec["text"], "priority": spec.get("priority") or "P1"})
+    except ValueError:
+        return False
+    return todo.get("text") == expected["text"] and todo.get("priority") == expected["priority"]
+
+
 def _is_published_replan_successor_candidate(
     todo: Mapping[str, Any] | None,
     *,
@@ -757,11 +781,10 @@ def publish_settled_replan_successor(
                 and current.get("archive_state") != "archive"
             ),
         )
-    if (
-        current.get("archive_state") == "archive"
-        or current.get("status") != "deferred"
-        or current.get("resume_when") != STAGED_REPLAN_SUCCESSOR_RESUME_WHEN
-        or not expected_provider_revision
+    host_result = committed_journal.get("host_result")
+    if not expected_provider_revision or not matches_staged_successor(
+        current, host_result.get("replan_successor") if isinstance(host_result, Mapping) else None,
+        agent_id=settlement_identity.agent_id, replan_obligation_id=settlement_identity.replan_obligation_id,
     ):
         return None
     resolved_oid = (

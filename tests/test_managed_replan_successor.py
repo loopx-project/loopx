@@ -89,3 +89,51 @@ def test_create_preview_keeps_independent_semantic_refusals():
                     refused("progress_observation_replayed", allowed),
                     refused(empty, ["new_concrete_blocker"]), refused(empty, None)):
         assert not turn_todo_writeback._is_missing_dry_run_successor_rejection(problem)
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+@pytest.mark.parametrize("phase", ["writeback", "publication"])
+def test_changed_successor_cannot_inherit_review_or_publication(tmp_path, monkeypatch, provider, phase):
+    import test_loopx_turn_replan_successor as scenario
+    from loopx.control_plane.turn_driver.replan_successor_publication import reconcile_settled_replan_successors
+
+    project, root, registry = scenario._write_live_fixture(tmp_path, provider=provider)
+    workspace = project / "separate-checkout"
+    workspace.mkdir()
+    scenario._complete_initial_todo(monkeypatch, root, registry, workspace)
+    scenario._patch_codex_cli_host(monkeypatch, scenario._staged_successor_responder)
+    prefix = ["--registry", str(registry), "--runtime-root", str(root), "--format", "json"]
+    goal, agent = "loopx-turn-fixture", "codex-fixture"
+    step = "refresh_state_run" if phase == "writeback" else "publish_settled_replan_successor"
+    original = getattr(turn_run_once, step)
+    changed = []
+
+    def current():
+        return next(row for row in scenario._list_fixture_todos(registry, root)[1]["todos"]
+                    if row.get("target_key") in ("followup-step", "substituted"))
+
+    def substitute(**kwargs):
+        if not changed and (phase == "publication" or kwargs.get("staged_replan_successor_todo_id")):
+            row = current()
+            assert row["status"] == "deferred"
+            code, update = scenario._cli_json([*prefix, "todo", "update", "--goal-id", goal, "--agent-id", agent,
+                "--role", "agent", "--todo-id", row["todo_id"], "--action-kind", "validate",
+                "--target-key", "substituted", "--reason", "A different task was proposed."])
+            assert code == 0 and update["ok"]
+            assert current()["target_key"] == "substituted"
+            changed.append(row["todo_id"])
+        return original(**kwargs)
+
+    monkeypatch.setattr(turn_run_once, step, substitute)
+    _, result = scenario._cli_json([*prefix, "turn", "run-once", "--host", "codex-cli",
+        "--goal-id", goal, "--agent-id", agent, "--project", str(workspace),
+        "--turn-instance-id", "changed-output", "--no-global-sync", "--execute"])
+    assert changed == [current()["todo_id"]]
+    if phase == "writeback":
+        assert result.get("quota_slot_spend_count", 0) == 0
+        assert result.get("status") != "committed"
+    else:
+        assert result["status"] == "committed" and result["quota_slot_spend_count"] == 1
+    reconcile_settled_replan_successors(registry_path=registry, runtime_root=root,
+        runtime_root_arg=str(root), goal_id=goal, agent_id=agent)
+    assert current()["status"] == "deferred" and current()["target_key"] == "substituted"
