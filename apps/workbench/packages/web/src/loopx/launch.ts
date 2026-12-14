@@ -36,7 +36,7 @@ export interface AgentHandoffPreview {
 }
 
 export type GoalBinding = Pick<LoopxBinding,
-  'goalId' | 'goalAgentId' | 'managedAgentId' | 'goalInstanceId' | 'workspace' | 'permission' | 'goalTitle' | 'basis' | 'canHandoff' | 'nativeHistory' | 'managedLaunch'> & {
+  'goalId' | 'goalAgentId' | 'managedAgentId' | 'goalInstanceId' | 'workspace' | 'permission' | 'goalTitle' | 'basis' | 'source' | 'canHandoff' | 'nativeHistory' | 'attachedAgentId' | 'managedLaunch'> & {
   handoff?: AgentHandoff;
 };
 
