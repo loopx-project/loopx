@@ -114,11 +114,25 @@ def _assert_review_boundaries(runtime, actor, done, previous, current):
         change(inspection={**proof["inspection"], "journal_consistent": False}),
         change(inspection={**proof["inspection"], "recorded_effects": {
             **proof["inspection"]["recorded_effects"], "state_written": True}}),
-        change(validation={**failed["validation"], "recovery_kind": "repair_required"}),
+        change(delivered_obligation="other"), change(context="invented"),
         original._replace(execution={**failed, "quota_slot_spend_count": 1}),
         original._replace(execution={**failed, "effects": {**failed["effects"], "quota_spent": True}}),
         original._replace(execution={**failed, "replayed": True}),
     ]
+    if failed["validation_stage"] == "host_result_contract":
+        refused.extend([
+            change(has_result=True), change(has_attempted_effect=True), change(completed_phases=[]),
+            change(attempt=2), change(admission={"different": True}), change(validation={}),
+            change(recovery={**proof["recovery"], "reinvoke_host": False}),
+            change(task_validation={}), change(host_failure={}), change(host={}), change(settlement_matches=True),
+            change(inspection={**proof["inspection"], "recorded_effects": {
+                **proof["inspection"]["recorded_effects"], "host_invoked": None}}),
+            original._replace(execution={**failed, "validation_stage": "task_postcondition"}),
+            original._replace(execution={**failed, "validation": {}}),
+        ])
+        assert follow(current, refused) == [{}] * len(refused)
+        return
+    refused.append(change(validation={**failed["validation"], "recovery_kind": "repair_required"}))
     for change_to_validation in ({"status": "unavailable"}, {"recovery_kind": "repair_required"}, {"ok": True}):
         invalid = {**failed["validation"], **change_to_validation}
         refused.append(change(validation=invalid)._replace(execution={**failed, "validation": invalid}))
@@ -126,8 +140,8 @@ def _assert_review_boundaries(runtime, actor, done, previous, current):
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("auth", [False, True])
-def test_automatic_review_refreshes_changed_evidence_once(steward, tmp_path, monkeypatch, provider, auth):
+@pytest.mark.parametrize("auth,contract", [(False, False), (True, False), (False, True)])
+def test_automatic_review_refreshes_changed_evidence_once(steward, tmp_path, monkeypatch, provider, auth, contract):
     service, row, owner, task, _, capture = managed_fixture(steward, tmp_path, monkeypatch, provider)
     store, runtime, *_ = steward
     sid, agent = row["session_id"], owner["agent_id"]
@@ -168,6 +182,12 @@ def test_automatic_review_refreshes_changed_evidence_once(steward, tmp_path, mon
         calls.append(context)
         response = _decision(context)
         if len(calls) == 1:
+            if contract:
+                # Reject before a typed host result exists. The admitted plan
+                # remains the only evidence of which Quota basis was delivered.
+                vision = json.loads(response["agent_vision_json"])
+                vision["path_delta"]["outcome"] = "continue"
+                response["agent_vision_json"] = json.dumps(vision)
             add("Recheck an overdue dependency.", "--status", "deferred", "--resume-when", "resume_at:2000-01-01T00:00:00Z")
         return finalize(host, **{**kwargs, "response": {"message": json.dumps(response)}})
 
@@ -177,7 +197,10 @@ def test_automatic_review_refreshes_changed_evidence_once(steward, tmp_path, mon
     done = finish(runtime, pending)
     failure = done["response"]["native_loopx"]
     assert failure["result_kind"] == "validation_failed" and failure["quota_slot_spend_count"] == 0
-    assert failure["validation"]["recovery_kind"] == "replan_required"
+    if contract:
+        assert failure["validation_stage"] == "host_result_contract" and failure.get("validation") is None
+    else:
+        assert failure["validation"]["recovery_kind"] == "replan_required"
     before = capture.stat().st_size
     snapshot = current()
     fresh = snapshot["replan_action_packet"]

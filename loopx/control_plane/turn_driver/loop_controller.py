@@ -277,16 +277,15 @@ class ScheduledTurnCheck(NamedTuple):
         check: dict[str, Any] = {"execution": result, "exhausted": self.exhausted}
         if self.stop_observation:
             check["stop_observation"] = self.stop_observation
-        if self.watch_observation:
+        if self.watch_observation or self.review_observation:
             result.update({k: self.execution.get(k) for k in ("mode", "host", "resume_turn_key")})
             for optional_key in ("host_failure", "validation_stage", "validation", "admission"):
                 if optional_key in self.execution:
                     result[optional_key] = self.execution[optional_key]
+        if self.watch_observation:
             check["watch_observation"] = self.watch_observation
         if self.review_observation:
-            result.update({k: self.execution.get(k) for k in (
-                "mode", "validation_stage", "validation", "resume_turn_key", "error_code",
-            )})
+            result["error_code"] = self.execution.get("error_code")
             check["review_observation"] = self.review_observation
         if self.recovered_progress:
             result.update({k: self.execution.get(k) for k in ("mode", "effects_scope", "resume_turn_key")})
