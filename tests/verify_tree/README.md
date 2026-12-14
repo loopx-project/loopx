@@ -19,6 +19,20 @@
 3. **L3 Held-Out Evaluation (`L3_private_eval`):**
    - Hosted in `loopx-project/loopx-verify-trees` and referenced in public reviews only via public-safe attestation summaries.
 
+## Steward report delivery after a partial read
+
+[The public fixture](steward_report_grants.json) starts with two authorized
+Goals. Only one yields readable evidence. Freeze the report and the identities
+of both Goals. In the replacement case, also authorize a third Goal after
+generation. Check delivery eligibility before the change, then remove the
+unread Goal or replace it with a different instance under the same name.
+Neither change permits a send. Restore the original grant and verify one
+publication to the original audience and no additional publication on replay.
+Count complete reports across all message parts.
+
+The native adapter uses SQLite and synthetic model and message transports.
+Run it with `uv run --extra test python -m pytest tests/test_native_steward_reports.py -k partial_read_coverage`.
+
 ## Running as an Ordinary External Contributor
 
 No private repository access is required to run the public VerifyTree suite:

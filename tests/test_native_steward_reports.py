@@ -807,14 +807,12 @@ def embedded_report_python(tmp_path, monkeypatch):
 
 
 
-@pytest.mark.parametrize("provider", ["sqlite"])
-@pytest.mark.parametrize("stop", [None, "tamper"])
-def test_original_frozen_report_recovers_validation_without_repeating_model_or_business(steward, tmp_path, monkeypatch, provider, stop):
+def test_original_frozen_report_recovers_validation_without_repeating_model_or_business(steward, tmp_path, monkeypatch):
     from loopx.cli_commands import turn as turn_command
     from loopx.capabilities.native_chat.steward_monitor import StewardMonitor
     from loopx.control_plane.turn_driver.journal_store import find_loopx_turn_key_by_settlement_identity, turn_journal_path
     store, runtime, bot, transport, binding, capture, _ = steward
-    sid, actor, reports, _ = configured(steward, tmp_path, monkeypatch, provider)
+    sid, actor, reports, _ = configured(steward, tmp_path, monkeypatch)
     install_model(steward, tmp_path, sid)
     embedded_report_python(tmp_path, monkeypatch)
     command = turn_command.handle_turn_command
@@ -842,19 +840,21 @@ def test_original_frozen_report_recovers_validation_without_repeating_model_or_b
     generation = validate_private_generation(folder)
     body, history, calls, writes = (folder / "report.md").read_bytes(), store.load_turn(sid, original["turn_id"]), capture.read_bytes(), list(bot.writes)
     assert transport.steward_reports.reconcile() == 0
-    if stop == "pause":
-        preview = reports.configure(binding["binding_id"], operation="pause")
-        reports.configure(binding["binding_id"], operation="pause", execute=True, expected_plan_id=preview["plan"]["plan_id"])
-    elif stop == "tamper":
-        (folder / "report.md").write_bytes(body + b"altered")
+    # The same failed validation must stay pending while its input is corrupt,
+    # then recover from the original bytes without generating another report.
+    report = folder / "report.md"
+    report.write_bytes(body + b"altered")
+    runtime._steward_monitor_next_check.clear()
+    assert not pump_steward_monitors(runtime)
+    assert transport.steward_reports.reconcile() == 0
+    assert capture.read_bytes() == calls and bot.writes == writes
+    assert json.loads(path.read_text()) == journal
+    assert not (folder / "private-delivery.json").exists()
+
+    report.write_bytes(body)
     runtime._steward_monitor_next_check.clear()
     assert not pump_steward_monitors(runtime)
     assert capture.read_bytes() == calls and bot.writes == writes
-    if stop:
-        assert transport.steward_reports.reconcile() == 0
-        assert json.loads(path.read_text()) == journal
-        assert not (folder / "private-delivery.json").exists()
-        return
     recovered = json.loads(path.read_text())
     assert recovered["status"] == "committed", recovered
     assert recovered["turn_key"] == key and recovered["host_attempt_count"] == journal["host_attempt_count"]
@@ -877,17 +877,13 @@ def test_original_frozen_report_recovers_validation_without_repeating_model_or_b
     assert capture.read_bytes() == calls and bot.writes == sent
 
 
-@pytest.mark.parametrize("provider", ["sqlite"])
-@pytest.mark.parametrize("legacy", [False])
-@pytest.mark.parametrize("change", ["none", "growth"])
-def test_partial_read_coverage_is_not_the_original_report_authorization(steward, tmp_path, monkeypatch, provider, legacy, change):
+@pytest.mark.parametrize("change", ["removal", "replacement"])
+def test_partial_read_coverage_is_not_the_original_report_authorization(steward, tmp_path, monkeypatch, change):
     from loopx.bootstrap import bootstrap_project
     from loopx.capabilities.manager_context import report_source
-    from loopx.capabilities.native_chat import steward_reports as report_module
-    from loopx.cli_commands import turn as turn_command
     from loopx.control_plane.turn_driver.journal_store import find_loopx_turn_key_by_settlement_identity, turn_journal_path
     store, runtime, bot, transport, binding, capture, _ = steward
-    sid, actor, reports, _ = configured(steward, tmp_path, monkeypatch, provider)
+    sid, actor, reports, _ = configured(steward, tmp_path, monkeypatch)
 
     def add_goal(gid):
         project = tmp_path / gid
@@ -916,79 +912,60 @@ def test_partial_read_coverage_is_not_the_original_report_authorization(steward,
 
     monkeypatch.setattr(report_source, "collect_manager_report_source", partial)
     install_model(steward, tmp_path, sid)
-    prepare, command = report_module.prepare_private_report, turn_command.handle_turn_command
-
-    def old_prepare(**kwargs):
-        from loopx.capabilities.periodic_report.pending_intent import _canonical_digest
-        from loopx.registry import atomic_write_json
-        request = dict(prepare(**kwargs))
-        # Seed only the historical input format, before any model or generation.
-        # The real worker, validator, journal and sender still own the outcome.
-        folder = attempt_directory(kwargs["root"], kwargs["window"])
-        assert not (folder / "private-generation.json").exists()
-        request.pop("authorization_goal_ids", None)
-        request["request_digest"] = _canonical_digest({k: v for k, v in request.items() if k != "request_digest"})
-        atomic_write_json(folder / "editorial-request.json", request)
-        return request
-
-    def old_validator(*args, **kwargs):
-        kwargs.pop("native_task_validator", None)
-        return command(*args, **kwargs)
-
-    with monkeypatch.context() as old:
-        if legacy:
-            embedded_report_python(tmp_path, old)
-            old.setattr(report_module, "prepare_private_report", old_prepare)
-            old.setattr(turn_command, "handle_turn_command", old_validator)
-        original = pump_steward_monitors(runtime)[0]
-        done = finish(runtime, original)
+    original = pump_steward_monitors(runtime)[0]
+    done = finish(runtime, original)
     assert done["status"] == "completed"
-    if legacy:
-        assert done["response"]["native_loopx"]["result_kind"] == "validation_failed"
     window = read_cadence_journal(runtime_root=reports.root, goal_id=actor["goal_id"])["window"]
     folder = attempt_directory(reports.root, window)
     source = json.loads((folder / "source.json").read_text())
     request = json.loads((folder / "editorial-request.json").read_text())
     assert unread not in source["goal_ids"] and not source["coverage"]["complete"]
-    if legacy:
-        assert "authorization_goal_ids" not in request
+    assert request["authorization_goal_ids"] == sorted([actor["goal_id"], unread])
     frozen = [(folder / name).read_bytes() for name in ["report.md", "source.json", "editorial-request.json"]]
     key = find_loopx_turn_key_by_settlement_identity(reports.root, goal_id=actor["goal_id"],
         agent_id=actor["agent_id"], todo_id=original["loopx_request"]["todo_id"],
         turn_instance_id=original["loopx_request"]["turn_instance_id"])
     path = turn_journal_path(reports.root, goal_id=actor["goal_id"], turn_key=key)
-    journal, history, calls, writes = path.read_bytes(), store.load_turn(sid, original["turn_id"]), capture.read_bytes(), list(bot.writes)
-    if change == "growth":
+    journal, history = path.read_bytes(), store.load_turn(sid, original["turn_id"])
+    calls, writes = capture.read_bytes(), list(bot.writes)
+    contract = Path(__file__).parent / "verify_tree" / "steward_report_grants.json"
+    expected = json.loads(contract.read_text(encoding="utf-8"))[change]
+    if expected["extend_scope"]:
         add_goal("later-authorized-goal")
-    elif change in {"remove_unread", "replace_unread"}:
-        registry = json.loads(runtime.registry_path.read_text())
-        if change == "remove_unread":
-            registry["goals"] = [row for row in registry["goals"] if row["id"] != unread]
-        else:
-            next(row for row in registry["goals"] if row["id"] == unread)["creation_operation_id"] += ".replacement"
-        runtime.registry_path.write_text(json.dumps(registry))
-    allowed = change == "none" or change == "growth" and not legacy
-    assert reports.delivery_current(binding["binding_id"], window) is allowed
-    if not legacy and allowed:
-        assert request["authorization_goal_ids"] == sorted([actor["goal_id"], unread])
+    assert reports.delivery_current(binding["binding_id"], window) is expected["before_change"]
+
+    # An unread Goal still belongs to the frozen grant. Neither losing it
+    # nor substituting another instance under its name permits delivery.
+    before = runtime.registry_path.read_bytes()
+    registry = json.loads(before)
+    if change == "removal":
+        registry["goals"] = [row for row in registry["goals"] if row["id"] != unread]
+    else:
+        replaced = next(row for row in registry["goals"] if row["id"] == unread)
+        replaced["goal_instance_id"] = "ginst_" + "a" * 32
+    runtime.registry_path.write_text(json.dumps(registry))
+    try:
+        assert reports.delivery_current(binding["binding_id"], window) is expected["during_change"]
+        assert transport.steward_reports.reconcile() == expected["blocked_publications"]
+        assert bot.writes == writes and capture.read_bytes() == calls
+        assert not (folder / "private-delivery.json").exists()
+        assert path.read_bytes() == journal
+    finally:
+        runtime.registry_path.write_bytes(before)
+
+    assert reports.delivery_current(binding["binding_id"], window) is expected["after_restore"]
     runtime._steward_monitor_next_check.clear()
     assert not pump_steward_monitors(runtime)
     assert capture.read_bytes() == calls and store.load_turn(sid, original["turn_id"]) == history
     assert [(folder / name).read_bytes() for name in ["report.md", "source.json", "editorial-request.json"]] == frozen
-    if not allowed:
-        assert path.read_bytes() == journal
-        assert transport.steward_reports.reconcile() == 0 and bot.writes == writes
-        assert not (folder / "private-delivery.json").exists()
-        return
     recovered = json.loads(path.read_text())
     assert recovered["status"] == "committed" and recovered["turn_key"] == key
-    if legacy:
-        assert recovered["host_attempt_count"] == json.loads(journal)["host_attempt_count"]
-        assert recovered["recovery_audit"]["actual"]["host_invoked"] is False
-    assert transport.steward_reports.reconcile() == 1
+    assert transport.steward_reports.reconcile() == expected["publications"]
     assert reports.health(binding["binding_id"])["publication_verified"]
     sent = list(bot.writes)
-    assert transport.steward_reports.reconcile() == 0 and bot.writes == sent and capture.read_bytes() == calls
+    assert len(sent) > len(writes)
+    assert transport.steward_reports.reconcile() == expected["replay_publications"]
+    assert bot.writes == sent and capture.read_bytes() == calls
 
 
 @pytest.mark.parametrize("provider", ["sqlite"])
@@ -1066,25 +1043,27 @@ def test_report_source_revoked_during_collection_never_enters_native_execution(s
     assert not reports.health(binding["binding_id"]).get("publication_verified")
 
 
-@pytest.mark.parametrize("fault", ["stale", "revoked"])
-def test_report_configuration_fails_closed_on_original_source_changes(steward, tmp_path, monkeypatch, fault):
+def test_report_configuration_fails_closed_on_original_source_changes(steward, tmp_path, monkeypatch):
     _, runtime, provider, transport, binding, capture, _ = steward
-    _, actor, reports, schedule = configured(steward, tmp_path, monkeypatch, start_date="2099-05-01")
-    preview = reports.configure(binding["binding_id"], operation="pause")
-    if fault == "provider":
-        provider.owner_ready = False
-    elif fault == "revoked":
-        transport.bindings.disconnect(binding["binding_id"], expected_revision=transport.bindings.read()["revision"])
-    elif fault == "foreign_route":
-        from loopx.configure_goal import configure_goal
-        configure_goal(registry_path=runtime.registry_path, goal_id=actor["goal_id"], execute=True,
-            periodic_report_configuration={"enabled": True, "profile_preset": "weekly", "route_ref": "other-channel",
-                "timezone": "UTC", "schedule": schedule})
-    before, calls = runtime.registry_path.read_bytes(), capture.read_bytes()
-    with pytest.raises((ValueError, StopIteration)):
-        reports.configure(binding["binding_id"], operation="pause", execute=True,
-            expected_plan_id="stale" if fault == "stale" else preview["plan"]["plan_id"])
-    assert runtime.registry_path.read_bytes() == before and capture.read_bytes() == calls
+    _, _, reports, _ = configured(steward, tmp_path, monkeypatch, start_date="2099-05-01")
+    binding_id = binding["binding_id"]
+    preview = reports.configure(binding_id, operation="pause")
+    plan_id = preview["plan"]["plan_id"]
+    before, calls, writes = runtime.registry_path.read_bytes(), capture.read_bytes(), list(provider.writes)
+
+    def refused(expected_plan_id):
+        with pytest.raises((ValueError, StopIteration)):
+            reports.configure(binding_id, operation="pause", execute=True, expected_plan_id=expected_plan_id)
+        assert runtime.registry_path.read_bytes() == before and capture.read_bytes() == calls
+        assert provider.writes == writes
+
+    refused("stale")
+    provider.owner_ready = False
+    refused(plan_id)
+    provider.owner_ready = True
+    assert reports.configure(binding_id, operation="pause")["plan"]["plan_id"] == plan_id
+    transport.bindings.disconnect(binding_id, expected_revision=transport.bindings.read()["revision"])
+    refused(plan_id)
 
 
 def test_finite_completion_is_opt_in_and_other_host_prompts_and_results_are_unchanged():
