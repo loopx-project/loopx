@@ -308,6 +308,7 @@ class StatusHTTPServer(DisconnectSafeHTTPServer):
     configure_goal_apply_path: str
     control_plane_write_enabled: bool
     goal_subagent_configuration_enabled: bool
+    allow_missing_registry: bool
     ssh_config_path: Path | None
     verbose: bool
 
@@ -1281,6 +1282,9 @@ class StatusRequestHandler(StatusSurfaceRequestMixin, BaseHTTPRequestHandler):
                 registry_path=self.server.registry_path,
                 runtime_root_override=self.server.runtime_root_override,
                 limit=self.server.limit,
+                allow_missing_registry=bool(
+                    getattr(self.server, "allow_missing_registry", False)
+                ),
                 include_goal_subagent_configuration=(
                     getattr(
                         self.server,
@@ -1359,6 +1363,7 @@ def serve_status(
     enable_control_plane_write_api: bool,
     verbose: bool,
     enable_goal_subagent_configuration: bool = False,
+    allow_missing_registry: bool = False,
 ) -> None:
     normalized_path = normalize_status_path(status_path)
     if not is_loopback_host(host):
@@ -1380,6 +1385,7 @@ def serve_status(
     server.goal_subagent_configuration_enabled = (
         enable_goal_subagent_configuration
     )
+    server.allow_missing_registry = allow_missing_registry
     server.ssh_config_path = None
     server.verbose = verbose
     print(f"Serving LoopX status at http://{host}:{port}{normalized_path}", flush=True)

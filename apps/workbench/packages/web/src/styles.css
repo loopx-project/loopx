@@ -16025,6 +16025,14 @@ body:has(.menu-float) .pop-panel.overview-dock { opacity: 0; pointer-events: non
 .access-block { margin: 0 0 22px; }
 .access-block h3 { margin: 0 0 8px; font-size: 13px; font-weight: 600; color: var(--muted); }
 .access-quiet { margin: 0; color: var(--muted); font-size: 13px; line-height: 1.6; }
+.access-local { margin-bottom: 22px; }
+.access-local .primary { margin-bottom: 10px; }
+.access-local .access-location { margin-top: 10px; }
+.access-file-path { display: flex; align-items: baseline; flex-wrap: wrap; gap: 4px 12px; margin-block: 6px; }
+.access-file-path code { font-size: 13px; overflow-wrap: anywhere; user-select: all; }
+.access-file-path button { max-width: 100%; white-space: normal; }
+.access-help summary { cursor: pointer; color: var(--muted); font-size: 13px; }
+.access-help p { margin-top: 6px; }
 .access-token-form { display: flex; gap: 8px; }
 .access-token-form input {
   flex: 1;
@@ -16066,7 +16074,7 @@ body:has(.menu-float) .pop-panel.overview-dock { opacity: 0; pointer-events: non
 }
 .access-links li:last-child { border-bottom: 0; }
 .access-links li.revoked, .access-links li.expired { color: var(--faint); }
-.access-links .ghost { min-height: 28px; padding: 0 10px; font-size: 12px; }
+.access-links .ghost { flex-shrink: 0; min-height: 28px; padding: 0 10px; font-size: 12px; }
 .access-links .ghost.danger { color: var(--danger); }
 
 .steward-signal-entry { align-self: center; flex: none; margin: 6px 12px; }
