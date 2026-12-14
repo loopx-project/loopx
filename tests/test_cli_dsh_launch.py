@@ -275,3 +275,136 @@ def test_dsh_launch_missing_explicit_credential_never_falls_back(
     assert "default-synthetic-key" not in (
         completed.stdout + completed.stderr + json.dumps(captured["argv"])
     )
+
+
+@pytest.mark.parametrize(
+    ("overrides", "expected_fragment"),
+    [
+        ({"dsh_bin": ""}, "--dsh-bin must not be blank"),
+        ({"dsh_bin": "   "}, "--dsh-bin must not be blank"),
+        ({"dsh_home": ""}, "--dsh-home must not be blank"),
+        ({"dsh_home": "   "}, "--dsh-home must not be blank"),
+        ({"runtime_root": ""}, "--runtime-root must not be blank"),
+        ({"runtime_root": "   "}, "--runtime-root must not be blank"),
+        ({"dsh_agents_home": ""}, "--dsh-agents-home must not be blank"),
+        ({"dsh_agents_home": "   "}, "--dsh-agents-home must not be blank"),
+    ],
+)
+def test_dsh_launch_rejects_blank_explicit_flags_without_fallback(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    overrides: dict[str, object],
+    expected_fragment: str,
+) -> None:
+    exec_called = False
+
+    def fail_exec(*_: object) -> None:
+        nonlocal exec_called
+        exec_called = True
+
+    code = handle_dsh_launch_command(
+        _args(tmp_path, **overrides),
+        environ={"DSH_BIN": sys.executable, "DSH_HOME": str(tmp_path / "env-home")},
+        exec_environment=fail_exec,
+    )
+
+    assert code == 2
+    assert exec_called is False
+    stderr = capsys.readouterr().err
+    assert expected_fragment in stderr
+    assert "Traceback" not in stderr
+
+
+def test_dsh_launch_rejects_file_and_dangling_symlink_directory_targets(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    regular_file = tmp_path / "not-a-dir.txt"
+    regular_file.write_text("file\n", encoding="utf-8")
+    dangling = tmp_path / "dangling-dir"
+    dangling.symlink_to(tmp_path / "missing-target")
+
+    for field, flag in (
+        ("dsh_home", "--dsh-home"),
+        ("runtime_root", "--runtime-root"),
+        ("dsh_agents_home", "--dsh-agents-home"),
+    ):
+        for target in (regular_file, dangling):
+            code = handle_dsh_launch_command(
+                _args(tmp_path, **{field: str(target)}),
+                environ={},
+                exec_environment=lambda *_: (_ for _ in ()).throw(AssertionError("should not exec")),
+            )
+            assert code == 2
+            stderr = capsys.readouterr().err
+            assert f"{flag} must be a directory" in stderr
+            assert "Traceback" not in stderr
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX ~user home expansion behavior")
+@pytest.mark.parametrize(
+    ("extra_argv", "expected_fragment"),
+    [
+        (["--dsh-bin", "~loopx-missing-account/dsh"], "--dsh-bin"),
+        (["--dsh-bin", sys.executable, "--dsh-home", "~loopx-missing-account/dsh-home"], "--dsh-home"),
+        (["--dsh-bin", sys.executable, "--dsh-agents-home", "~loopx-missing-account/agents"], "--dsh-agents-home"),
+    ],
+)
+def test_dsh_launch_cli_handles_unknown_tilde_user_without_traceback(
+    tmp_path: Path,
+    extra_argv: list[str],
+    expected_fragment: str,
+) -> None:
+    capture_path = tmp_path / "capture.json"
+    completed = subprocess.run(
+        [sys.executable, "-m", "loopx.entrypoint", "dsh-launch", *extra_argv],
+        cwd=str(tmp_path),
+        env=_cli_environment(tmp_path, capture_path),
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+
+    assert completed.returncode == 2
+    assert completed.stdout == ""
+    assert "Traceback" not in completed.stderr
+    assert f"invalid {expected_fragment}" in completed.stderr
+    assert not capture_path.exists()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX ~user home expansion behavior")
+def test_dsh_launch_handler_handles_unknown_tilde_runtime_root_without_traceback(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    code = handle_dsh_launch_command(
+        _args(tmp_path, runtime_root="~loopx-missing-account/runtime"),
+        environ={},
+        exec_environment=lambda *_: (_ for _ in ()).throw(AssertionError("should not exec")),
+    )
+    assert code == 2
+    stderr = capsys.readouterr().err
+    assert "invalid --runtime-root" in stderr
+    assert "Traceback" not in stderr
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX executable bit and ~/ expansion")
+def test_dsh_launch_expands_tilde_in_dsh_bin(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake_home = tmp_path / "fake-home"
+    bin_dir = fake_home / "bin"
+    bin_dir.mkdir(parents=True)
+    fake_dsh = bin_dir / "dsh"
+    fake_dsh.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    fake_dsh.chmod(0o755)
+    monkeypatch.setenv("HOME", str(fake_home))
+
+    dsh_bin, _, _ = resolve_dsh_launch(
+        _args(tmp_path, dsh_bin="~/bin/dsh"),
+        environ={},
+    )
+    assert Path(dsh_bin) == fake_dsh
+
