@@ -292,6 +292,8 @@ pub fn run() {
                         }
                         Ok(Some(started)) => {
                             let healed = started.healed;
+                            let scan_roots_notice =
+                                started.scan_roots_notice().map(str::to_owned);
                             let launch_url = started.workspace_launch_url().cloned();
                             if let Err(mut returned) = lifecycle.adopt(started) {
                                 // The window closed or a new handoff claimed
@@ -320,6 +322,15 @@ pub fn run() {
                                     .builder()
                                     .title("LoopX")
                                     .body("已自动升级到当前 LoopX 版本，服务已重启。")
+                                    .show();
+                            }
+                            if let Some(notice) = scan_roots_notice {
+                                eprintln!("LoopX Workbench directory discovery notice: {notice}");
+                                let _ = handle
+                                    .notification()
+                                    .builder()
+                                    .title("LoopX")
+                                    .body(notice)
                                     .show();
                             }
                         }

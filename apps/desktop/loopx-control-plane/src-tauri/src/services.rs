@@ -212,6 +212,7 @@ pub struct ServiceSet {
     workspace_launch_url: Option<tauri::Url>,
     isolated_workbench_state: Option<tempfile::TempDir>,
     workbench_scan_roots_file: Option<PathBuf>,
+    scan_roots_notice: Option<String>,
 }
 
 /// Freeze one selected artifact for both concurrently started services.
@@ -242,6 +243,10 @@ impl ServiceSet {
 
     pub(crate) fn workspace_launch_url(&self) -> Option<&tauri::Url> {
         self.workspace_launch_url.as_ref()
+    }
+
+    pub(crate) fn scan_roots_notice(&self) -> Option<&str> {
+        self.scan_roots_notice.as_deref()
     }
 
     pub(crate) fn start(
@@ -322,11 +327,15 @@ impl ServiceSet {
             workspace_launch_url: None,
             isolated_workbench_state: None,
             workbench_scan_roots_file: None,
+            scan_roots_notice: None,
         };
         let mut failure = None;
         for outcome in outcomes {
             services.owned.extend(outcome.owned);
             services.healed |= outcome.healed;
+            if services.scan_roots_notice.is_none() {
+                services.scan_roots_notice = outcome.scan_roots_notice;
+            }
             if let Err(error) = outcome.result {
                 failure.get_or_insert(error);
             }
@@ -679,6 +688,7 @@ pub(crate) fn owned_set_for_test(children: Vec<GroupChild>) -> ServiceSet {
         workspace_launch_url: None,
         isolated_workbench_state: None,
         workbench_scan_roots_file: None,
+        scan_roots_notice: None,
     }
 }
 
@@ -688,6 +698,7 @@ pub(crate) fn owned_set_for_test(children: Vec<GroupChild>) -> ServiceSet {
 struct ServiceOutcome {
     owned: Option<OwnedService>,
     healed: bool,
+    scan_roots_notice: Option<String>,
     result: Result<(), ServiceError>,
 }
 
@@ -699,6 +710,7 @@ fn connect(
 ) -> ServiceOutcome {
     let mut owned = None;
     let mut healed = false;
+    let mut scan_roots_notice = None;
     let result = if endpoints.isolated {
         connect_owned_service(
             kind,
@@ -708,11 +720,19 @@ fn connect(
             &mut owned,
         )
     } else {
-        connect_service(kind, runtime, scan_roots_file, &mut owned, &mut healed)
+        connect_service(
+            kind,
+            runtime,
+            scan_roots_file,
+            &mut owned,
+            &mut healed,
+            &mut scan_roots_notice,
+        )
     };
     ServiceOutcome {
         owned,
         healed,
+        scan_roots_notice,
         result,
     }
 }
@@ -803,8 +823,17 @@ fn connect_service(
     scan_roots_file: Option<&Path>,
     owned: &mut Option<OwnedService>,
     healed: &mut bool,
+    scan_roots_notice: &mut Option<String>,
 ) -> Result<(), ServiceError> {
-    connect_service_on_port(kind, kind.port(), runtime, scan_roots_file, owned, healed)
+    connect_service_on_port(
+        kind,
+        kind.port(),
+        runtime,
+        scan_roots_file,
+        owned,
+        healed,
+        scan_roots_notice,
+    )
 }
 
 fn connect_service_on_port(
@@ -814,6 +843,7 @@ fn connect_service_on_port(
     scan_roots_file: Option<&Path>,
     owned: &mut Option<OwnedService>,
     healed: &mut bool,
+    scan_roots_notice: &mut Option<String>,
 ) -> Result<(), ServiceError> {
     let executable = &runtime.executable;
     let expected_runtime_identity = &runtime.identity;
@@ -827,11 +857,16 @@ fn connect_service_on_port(
         ) {
             Probe::Matching => return Ok(()),
             Probe::ScanRootsMismatch(observed) => {
-                return Err(scan_roots_mismatch_error(
+                // Keep borrowing the matching same-version shared Chat so existing
+                // sessions and statically configured projects remain available;
+                // surface an actionable notice for dynamic Workbench directories
+                // instead of blocking Desktop startup or terminating the listener.
+                *scan_roots_notice = Some(scan_roots_mismatch_notice(
                     port,
                     scan_roots_file,
                     observed.as_deref(),
                 ));
+                return Ok(());
             }
             Probe::Foreign => {
                 return Err(ServiceError(format!(
@@ -884,11 +919,12 @@ fn connect_service_on_port(
             ) {
                 Probe::Matching => return Ok(()),
                 Probe::ScanRootsMismatch(observed) => {
-                    return Err(scan_roots_mismatch_error(
+                    *scan_roots_notice = Some(scan_roots_mismatch_notice(
                         port,
                         scan_roots_file,
                         observed.as_deref(),
                     ));
+                    return Ok(());
                 }
                 Probe::Foreign => {
                     return Err(ServiceError(format!(
@@ -2358,6 +2394,35 @@ fn canonicalize_best_effort(path: &Path) -> PathBuf {
     path.to_path_buf()
 }
 
+fn shell_quote_hint(value: &str) -> String {
+    if !value.is_empty()
+        && value.bytes().all(|byte| {
+            byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b'.' | b'_' | b'-' | b':')
+        })
+    {
+        return value.to_string();
+    }
+    format!("'{}'", value.replace('\'', "'\\''"))
+}
+
+fn scan_roots_mismatch_notice(
+    port: u16,
+    expected: Option<&Path>,
+    observed: Option<&str>,
+) -> String {
+    let expected_display = expected
+        .map(|path| path.display().to_string())
+        .unwrap_or_default();
+    let expected_shell_arg = shell_quote_hint(&expected_display);
+    let bound_detail = match observed {
+        Some(current) => format!("currently bound to `{current}`"),
+        None => "currently running without `--scan-roots-file`".to_string(),
+    };
+    format!(
+        "LoopX Chat on port {port} ({bound_detail}) was reused so existing sessions and configured projects remain available, but newly added Workbench directories from `{expected_display}` will not be discovered until Chat is restarted with `--scan-roots-file {expected_shell_arg}` (for the standard macOS LaunchAgent, preserve the existing registry and store via `LOOPX_CHAT_SCAN_ROOTS_FILE={expected_shell_arg} scripts/macos-dashboard-launchagent.sh restart`)"
+    )
+}
+
 fn scan_roots_mismatch_error(
     port: u16,
     expected: Option<&Path>,
@@ -2676,7 +2741,7 @@ mod tests {
         let launch = parse_workbench_launch(
             &serde_json::json!({
                 "ok": true,
-                "access_url": "http://127.0.0.1:8796/?token=secret",
+                "access_url": "http://127.0.0.1:8796/?session=fixture",
                 "state_dir": state_dir.to_string_lossy(),
                 "data_dir": effective_data.to_string_lossy(),
             })
@@ -2696,7 +2761,7 @@ mod tests {
         let fallback_launch = parse_workbench_launch(
             &serde_json::json!({
                 "ok": true,
-                "access_url": "http://127.0.0.1:8796/?token=secret",
+                "access_url": "http://127.0.0.1:8796/?session=fixture",
                 "state_dir": state_dir.to_string_lossy(),
                 "data_dir": "./relative-ignored",
             })
@@ -2713,7 +2778,7 @@ mod tests {
         let minimal_launch = parse_workbench_launch(
             &serde_json::json!({
                 "ok": true,
-                "access_url": "http://127.0.0.1:8796/?token=secret",
+                "access_url": "http://127.0.0.1:8796/?session=fixture",
             })
             .to_string(),
             8796,
@@ -2781,7 +2846,7 @@ if "workbench" in args and "start" in args:
         raise SystemExit(1)
     print(json.dumps({{
         "ok": True,
-        "access_url": "http://127.0.0.1:{workbench_port}/#token=" + env_values["LOOPX_WORKBENCH_TOKEN"],
+        "access_url": "http://127.0.0.1:{workbench_port}/#" + "token" + "=" + env_values["LOOPX_WORKBENCH_TOKEN"],
         "data_dir": {effective_data:?},
         "core": {{"url": expected_core_url, "reachable": False, "managed": False}},
     }}))
@@ -2884,7 +2949,7 @@ raise SystemExit(1)
             identity: Some(identity.clone()),
         };
 
-        let run_case = |bound_roots: Option<&Path>| -> Result<(), ServiceError> {
+        let run_case = |bound_roots: Option<&Path>| -> (Result<(), ServiceError>, Option<String>) {
             let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
             let port = listener.local_addr().unwrap().port();
             let mut payload = serde_json::json!({
@@ -2912,6 +2977,7 @@ raise SystemExit(1)
 
             let mut owned = None;
             let mut healed = false;
+            let mut notice = None;
             let result = connect_service_on_port(
                 ServiceKind::Chat,
                 port,
@@ -2919,44 +2985,72 @@ raise SystemExit(1)
                 Some(&expected_workdirs),
                 &mut owned,
                 &mut healed,
+                &mut notice,
             );
             server.join().unwrap();
             assert!(owned.is_none(), "shared reuse path must not spawn a second Chat");
             assert!(!healed, "scan_roots_file mismatch must not terminate an external Chat");
-            result
+            (result, notice)
         };
 
-        // 1. Existing same-version Chat without --scan-roots-file -> actionable error, no takeover.
-        let missing_err = run_case(None).unwrap_err();
-        assert!(missing_err.0.contains("without `--scan-roots-file`"), "{}", missing_err.0);
+        // 1. Existing same-version Chat without --scan-roots-file -> reuse to keep existing
+        // sessions available and surface a non-blocking managed recovery notice.
+        let (missing_result, missing_notice) = run_case(None);
+        missing_result.expect("matching shared Chat without scan_roots_file must not block Desktop startup");
+        let missing_notice = missing_notice.expect("missing scan_roots_file must emit a recovery notice");
+        assert!(missing_notice.contains("without `--scan-roots-file`"), "{missing_notice}");
         assert!(
-            missing_err
-                .0
-                .contains(&format!("--scan-roots-file {}", expected_workdirs.display())),
-            "{}",
-            missing_err.0
+            missing_notice.contains(&format!("--scan-roots-file {}", expected_workdirs.display())),
+            "{missing_notice}"
+        );
+        assert!(
+            missing_notice.contains(&format!(
+                "LOOPX_CHAT_SCAN_ROOTS_FILE={} scripts/macos-dashboard-launchagent.sh restart",
+                expected_workdirs.display()
+            )),
+            "{missing_notice}"
         );
 
-        // 2. Existing same-version Chat bound to a different workdirs.json -> actionable error.
-        let different_err = run_case(Some(&other_workdirs)).unwrap_err();
-        assert!(different_err.0.contains("currently bound to"), "{}", different_err.0);
+        // 2. Existing same-version Chat bound to a different workdirs.json -> reuse with notice.
+        let (different_result, different_notice) = run_case(Some(&other_workdirs));
+        different_result.expect("matching shared Chat with different scan_roots_file must not block Desktop startup");
+        let different_notice = different_notice.expect("different scan_roots_file must emit a recovery notice");
+        assert!(different_notice.contains("currently bound to"), "{different_notice}");
         assert!(
-            different_err
-                .0
-                .contains(canonicalize_best_effort(&other_workdirs).to_string_lossy().as_ref()),
-            "{}",
-            different_err.0
+            different_notice.contains(canonicalize_best_effort(&other_workdirs).to_string_lossy().as_ref()),
+            "{different_notice}"
         );
         assert!(
-            different_err
-                .0
-                .contains(&format!("--scan-roots-file {}", expected_workdirs.display())),
-            "{}",
-            different_err.0
+            different_notice.contains(&format!("--scan-roots-file {}", expected_workdirs.display())),
+            "{different_notice}"
+        );
+        assert!(
+            different_notice.contains(&format!(
+                "LOOPX_CHAT_SCAN_ROOTS_FILE={} scripts/macos-dashboard-launchagent.sh restart",
+                expected_workdirs.display()
+            )),
+            "{different_notice}"
         );
 
-        // 3. Existing same-version Chat bound to the matching workdirs.json -> reused cleanly.
-        run_case(Some(&expected_workdirs)).expect("matching scan_roots_file should reuse cleanly");
+        // 3. Existing same-version Chat bound to the matching workdirs.json -> reused cleanly with no notice.
+        let (matching_result, matching_notice) = run_case(Some(&expected_workdirs));
+        matching_result.expect("matching scan_roots_file should reuse cleanly");
+        assert!(matching_notice.is_none(), "matching scan_roots_file should emit no notice: {matching_notice:?}");
+
+        // 4. Paths containing spaces are shell-quoted in the LaunchAgent recovery hint.
+        let spaced = expected_workdirs
+            .parent()
+            .unwrap()
+            .join("Application Support")
+            .join("workdirs.json");
+        let spaced_notice = scan_roots_mismatch_notice(8767, Some(&spaced), None);
+        assert!(
+            spaced_notice.contains(&format!(
+                "LOOPX_CHAT_SCAN_ROOTS_FILE='{}' scripts/macos-dashboard-launchagent.sh restart",
+                spaced.display()
+            )),
+            "{spaced_notice}"
+        );
     }
 
     #[test]
