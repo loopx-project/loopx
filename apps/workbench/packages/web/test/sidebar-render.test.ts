@@ -425,6 +425,10 @@ test('three-tab segment (Chat / loop / Steward) stays mutually exclusive, scopes
     // The Goal header stays a single line, even when its live member rows are collapsed.
     const selected: string[] = [];
     const coreDirectory = { pending: false, failure: null, retry() {}, open(id: string) { selected.push(id); },
+      hostSubagentsByGoal: new Map([['g-beta-loop', [{ id: 'host:agy-step', goalId: 'g-beta-loop', agentId: 'agy-step-1-0',
+        displayName: 'P1/P2 Fixer', role: 'P1/P2 Fixer', hostSurface: null, source: 'host_subagent' as const, state: 'running' as const,
+        active: true, live: true, summary: null, updatedAt: '2026-05-01T10:00:00Z', conversationId: '00000000-0000-4000-8000-000000000002',
+        requestId: null, target: { kind: 'none' as const } }]]]),
       goals: [{ goalId: 'g-beta-loop', title: 'Beta', activationState: 'active', hostTurns: {
         observedAt: '2026-05-01T10:00:00Z', complete: true, threads: [
           { agent: 'reviewer', host: 'acp', state: 'turn_open' as const, lastEventAt: null },
@@ -432,13 +436,17 @@ test('three-tab segment (Chat / loop / Steward) stays mutually exclusive, scopes
       } }],
     };
     await act(async () => renderer.update(createElement(Sidebar, { ...baseProps, coreDirectory })));
-    const dispatchRow = renderer.root.findByProps({ 'data-testid': 'sidebar-dispatched-row' });
+    const dispatchedRows = renderer.root.findAllByProps({ 'data-testid': 'sidebar-dispatched-row' });
+    assert.equal(dispatchedRows.length, 2);
+    const dispatchRow = dispatchedRows.find(row => row.props['data-dispatch-source'] === 'core_turn')!;
     assert.equal(dispatchRow.props['data-dispatch-source'], 'core_turn');
     assert.equal(dispatchRow.type, 'summary');
     assert.equal(dispatchRow.props.onClick, undefined, 'an observed turn has no conversation to select');
     assert.equal(dispatchRow.parent?.type, 'details');
     assert.equal(dispatchRow.parent!.findByType('strong').children.join(''), 'acp');
     assert.deepEqual(selected, []);
+    const hostRow = dispatchedRows.find(row => row.props['data-dispatch-source'] === 'host_subagent')!;
+    assert.equal(hostRow.findByProps({ className: 'wb-dispatch-source' }).children.join(''), '子 Agent');
     // Collapse one Goal without hiding other Goals.
     const beta = renderer.root.findByProps({ 'data-loop-goal': 'g-beta-loop' });
     const toggle = beta.findByProps({ className: 'loop-goal-toggle' });
@@ -453,7 +461,7 @@ test('three-tab segment (Chat / loop / Steward) stays mutually exclusive, scopes
     assert.equal(heading.findAllByType('br').length, 0);
     await act(async () => { toggle.props.onClick(); });
     await act(async () => renderer.update(createElement(Sidebar, { ...baseProps, coreDirectory: {
-      ...coreDirectory, goals: [{ ...coreDirectory.goals[0], hostTurns: null }],
+      ...coreDirectory, hostSubagentsByGoal: new Map(), goals: [{ ...coreDirectory.goals[0], hostTurns: null }],
     } })));
     assert.equal(beta.findAllByProps({ 'data-testid': 'sidebar-dispatched-row' }).length, 0);
     assert.equal(heading.findAllByProps({ className: 'sidebar-ws-dot is-running' }).length, 0);

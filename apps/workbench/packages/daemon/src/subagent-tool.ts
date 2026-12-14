@@ -1,3 +1,16 @@
+export type ObservedHostSubagentStatus = 'running' | 'completed' | 'failed' | 'cancelled';
+
+/** Prompt-redacted projection of an agent host's native subagent lifecycle. */
+export interface ObservedHostSubagent {
+  callId: string;
+  conversationId?: string;
+  role?: string;
+  typeName?: string;
+  status: ObservedHostSubagentStatus;
+  startedAt?: string;
+  updatedAt?: string;
+}
+
 /** Shared by the history writer and the live Workbench event reader. */
 export interface ProjectedSubagentTool {
   callId: string;
@@ -9,17 +22,36 @@ export interface ProjectedSubagentTool {
   updatedAt?: string;
 }
 
-function label(value: unknown, limit: number) {
-  if (typeof value !== 'string' || /[\\/]/.test(value)) return undefined;
-  return value.trim().replace(/\s+/g, ' ').slice(0, limit) || undefined;
+export function sanitizeSubagentLabel(value: unknown, limit: number): string | undefined {
+  if (typeof value !== 'string' || !Number.isFinite(limit) || limit <= 0) return undefined;
+  const text = value.trim().replace(/\s+/g, ' ');
+  if (!text) return undefined;
+  if (/\\|\bfile:\/\//i.test(text) || /^[a-z][a-z0-9+.-]*:/i.test(text)) return undefined;
+  if (/(?:^|\s)(?:\/|~\/|\.\.\/|\.\/|[a-z]:)/i.test(text)) return undefined;
+  const slashes = (text.match(/\//g) ?? []).length;
+  if (slashes > 1) return undefined;
+  if (/(?:^|\s)\/(?:data\d*|home|users|var|tmp|root|opt|mnt|etc|usr|proc|dev|private)\b/i.test(text)) return undefined;
+  if (/\b[\w.-]+\/[\w.-]+\.[a-z][a-z0-9]{0,7}\b/i.test(text)) return undefined;
+  return text.slice(0, Math.floor(limit)) || undefined;
 }
 
 export function conversationIdOf(output: unknown): string | undefined {
   if (typeof output === 'string') {
     if (output.length > 65536) return;
-    const field = /^[ \t]*conversationId:[ \t]*([A-Za-z0-9._:-]{6,128})[ \t]*$/m.exec(output);
-    if (field) return field[1];
-    try { output = JSON.parse(output); } catch { return; }
+    let text = output;
+    for (let i = 0; i < 4; i++) {
+      const next = text.replace(/^(?:Created At|Completed At):\s*[^\r\n]*\r?\n/, '');
+      if (next === text) break;
+      text = next;
+    }
+    const created = /^Created the following subagent:\s*([\s\S]+)$/.exec(text.trim());
+    if (created) {
+      try { output = JSON.parse(created[1]!); } catch { return; }
+    } else {
+      const field = /^[ \t]*conversationId:[ \t]*([A-Za-z0-9._:-]{6,128})[ \t]*$/m.exec(text);
+      if (field) return field[1];
+      try { output = JSON.parse(text); } catch { return; }
+    }
   }
   if (!output || typeof output !== 'object' || Array.isArray(output)) return;
   const row = output as Record<string, unknown>;
@@ -42,8 +74,8 @@ export function projectSubagentTool(type: string, data: Record<string, any>, ts:
   if (typeof data.id !== 'string' || !data.id.trim() || data.id.length > 256 || /[\\/]/.test(data.id)) return;
   const status = data.status === 'canceled' ? 'cancelled' : data.status ?? previous?.status ?? 'in_progress';
   if (status !== 'in_progress' && status !== 'completed' && status !== 'failed' && status !== 'cancelled') return;
-  const role = label(data.input?.Role, 80);
-  const typeName = label(data.input?.TypeName, 40);
+  const role = sanitizeSubagentLabel(data.input?.Role, 80);
+  const typeName = sanitizeSubagentLabel(data.input?.TypeName, 40);
   const conversationId = conversationIdOf(data.output) ?? contentId(data.output) ?? contentId(data.output?.content) ?? contentId(data.content);
   return {
     ...previous, callId: data.id, status, startedAt: previous?.startedAt ?? ts, updatedAt: ts,

@@ -134,6 +134,40 @@ test('an open host Turn does not establish which request an agent is working on'
   }
 });
 
+test('AGY async invoke remains active after parent turn.done when the daemon observes the child', () => {
+  const parent: Thread = { id: 'parent', agent: 'agy', agentSessionId: 'parent-session-01', status: 'idle', archivedAt: null,
+    doneAt: null, cwd: '/synthetic/workspace', title: 'Synthetic parent' } as Thread;
+  const events = [
+    ev(1, 'tool.start', { id: 'call_001', tool: 'invoke_subagent', status: 'in_progress', input: { Role: 'P1/P2 Fixer', TypeName: 'self' } }),
+    ev(2, 'tool.end', { id: 'call_001', tool: 'invoke_subagent', status: 'completed' }),
+    ev(3, 'turn.done', {}, 't'),
+  ];
+  const observed = { byThread: { parent: [{ callId: 'agy-step-4-0', conversationId: '00000000-0000-4000-8000-000000000002',
+    role: 'P1/P2 Fixer', typeName: 'self', status: 'running' as const, startedAt: at, updatedAt: at }] }, observedThreadIds: ['parent'] };
+  const rows = extract(events, goalId, [parent], observed, Date.parse('2026-05-01T10:05:00Z'));
+  assert.equal(rows.length, 1, 'event call and native observer reconcile into one row');
+  assert.deepEqual([rows[0]!.state, rows[0]!.live, rows[0]!.active, rows[0]!.conversationId, rows[0]!.displayName],
+    ['running', true, true, '00000000-0000-4000-8000-000000000002', 'P1/P2 Fixer']);
+
+  for (const status of ['completed', 'cancelled', 'failed'] as const) {
+    const terminal = { byThread: { parent: [{ ...observed.byThread.parent[0]!, status }] }, observedThreadIds: ['parent'] };
+    const entry = extract(events, goalId, [parent], terminal, Date.parse('2026-05-01T10:05:00Z'))[0]!;
+    assert.deepEqual([entry.state, entry.live, entry.active], [status, false, false]);
+  }
+  const launchOnly = events.slice(0, 3);
+  const fresh = extract(launchOnly, goalId, [parent], { observedThreadIds: [] }, Date.parse('2026-05-01T10:05:00Z'))[0]!;
+  assert.deepEqual([fresh.state, fresh.active, fresh.live], ['dispatched', true, true]);
+  const stale = extract(launchOnly, goalId, [parent], { observedThreadIds: [] }, Date.parse('2026-05-01T10:11:00Z'))[0]!;
+  assert.deepEqual([stale.state, stale.active, stale.live], ['unknown', false, false]);
+  const absentFromAuthoritativeRead = extract(launchOnly, goalId, [parent], { byThread: { parent: [] }, observedThreadIds: ['parent'] })[0]!;
+  assert.deepEqual([absentFromAuthoritativeRead.state, absentFromAuthoritativeRead.active], ['completed', false]);
+
+  const otherGoalThread: Thread = { id: 'other-parent', agent: 'agy', agentSessionId: 'parent-session-02', status: 'idle',
+    archivedAt: null, doneAt: null, cwd: '/synthetic/workspace', title: 'Other goal', loopxInfo: { goalId: 'other-goal', goalTitle: 'Other' } } as Thread;
+  assert.deepEqual(extract([], 'other-goal', [otherGoalThread], observed, Date.parse('2026-05-01T10:05:00Z')), [],
+    'observed subagents from another Goal thread never leak into sibling Goals');
+});
+
 test('deduplicate only represented work, keeping the native call distinct and using exact thread targets', () => {
   const local = { id: 'local', agent: 'worker', status: 'running' } as Thread;
   const task = { agent: 'worker', threadId: 'local', status: 'running' } as StewardTaskRecord;

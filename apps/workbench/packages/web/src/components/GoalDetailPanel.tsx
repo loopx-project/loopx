@@ -52,7 +52,7 @@ export interface GoalDetailPanelProps extends GoalConversationActions, GoalDispa
  * acceptance checks, and reports remain comfortable to read without crowding or overlap.
  */
 export function GoalDetailPanel({
-  delegations, threadEvents, onOpenThread, onOpenSteward,
+  delegations, threadEvents, hostSubagents, onOpenThread, onOpenSteward,
   token,
   cadenceThreadId,
   onOpenCadenceThread,
@@ -226,7 +226,7 @@ export function GoalDetailPanel({
                 </div>
               )}
               <GoalDetails
-                delegations={delegations} threadEvents={threadEvents}
+                delegations={delegations} threadEvents={threadEvents} hostSubagents={hostSubagents}
                 onOpenThread={onOpenThread} onOpenSteward={onOpenSteward}
                 key={goalId}
                 token={token}

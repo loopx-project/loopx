@@ -81,6 +81,16 @@ test('Goal permission change requires an independent matching thread readback', 
 
 const tick = () => new Promise<void>((resolve) => setImmediate(resolve));
 
+test('threadSubagents degrades to an empty observation with an older daemon', async context => {
+  const { Api } = await import('../src/api.js');
+  const api = new Api('synthetic-token');
+  context.mock.method(globalThis, 'fetch', async (url: string | URL | Request) => {
+    assert.equal(String(url), '/api/threads/subagents?ids=thread-one%2Cthread-two');
+    return Response.json({ error: 'not found' }, { status: 404 });
+  });
+  assert.deepEqual(await api.threadSubagents(['thread-one', 'thread-two']), { byThread: {}, observedThreadIds: [] });
+});
+
 function makeThread(overrides: Partial<Thread> & { id: string; title: string }): Thread {
   return {
     agent: 'claude',
@@ -1119,4 +1129,52 @@ test('dispatch dock separates host calls from Core, discloses gaps, and opens on
     threadEvents: [...threadEvents, { ...threadEvents[0], seq: 2, type: 'turn.done' }] })));
   assert.equal(view.toJSON(), null);
   view.unmount();
+});
+
+test('AGY observer keeps a post-turn async child visible in the dock and dispatched strip until its terminal readback', async () => {
+  const { extractHostSubagentsFromEvents, deriveGoalDispatchedAgents } = await import('../src/loopx/goal-dispatch-activity.js');
+  const { GoalDispatchedAgentsStrip } = await import('../src/components/GoalDispatchedAgentsStrip.js');
+  const { t } = await import('../src/i18n/index.js');
+  const goalId = 'agy-live-subagents';
+  const ts = '2026-12-14T02:00:00.000Z';
+  const parent = makeThread({ id: 'agy-parent', title: 'Synthetic parent', agent: 'agy', agentSessionId: 'synthetic-parent-session', status: 'idle', doneAt: null });
+  const events = [
+    { threadId: parent.id, ts, turnId: 'turn-1', seq: 1, type: 'tool.start', data: { id: 'call_synthetic_01', tool: 'invoke_subagent',
+      status: 'in_progress', input: { Role: 'P1/P2 Fixer', TypeName: 'self' } } },
+    { threadId: parent.id, ts, turnId: 'turn-1', seq: 2, type: 'tool.end', data: { id: 'call_synthetic_01', tool: 'invoke_subagent', status: 'completed' } },
+    { threadId: parent.id, ts, turnId: 'turn-1', seq: 3, type: 'turn.done', data: {} },
+  ];
+  const observedSubagents = { byThread: { [parent.id]: [{ callId: 'agy-step-4-0', conversationId: '00000000-0000-4000-8000-000000000002',
+    role: 'P1/P2 Fixer', typeName: 'self', status: 'running' as const, startedAt: ts, updatedAt: ts }] }, observedThreadIds: [parent.id] };
+  const hostSubagents = extractHostSubagentsFromEvents(events, goalId, [parent], observedSubagents, Date.parse('2026-12-14T02:05:00Z'));
+  assert.equal(hostSubagents.length, 1);
+  assert.deepEqual([hostSubagents[0]!.state, hostSubagents[0]!.live, hostSubagents[0]!.conversationId],
+    ['running', true, '00000000-0000-4000-8000-000000000002']);
+
+  const props = {
+    api: {} as Api, token: undefined, thread: parent, goalId, agents: makeAgents(), hostSubagents,
+    sharedState: { scopeKey: goalId, surface: null, tasks: [], approvalCards: [], approvalThreadIds: new Set<string>(),
+      classifiedTasks: [], reloadNow() {} }, onOpenThread() {}, onChanged() {},
+  };
+  let dock!: ReactTestRenderer;
+  await act(async () => { dock = create(createElement(MainConversationDock, props)); });
+  const byId = (id: string) => dock.root.findByProps({ 'data-testid': id });
+  await act(async () => { byId('wb-pill-dispatched').props.onClick(); });
+  const row = byId('wb-sup-dispatched-row');
+  assert.equal(row.props['data-dispatch-source'], 'host_subagent');
+  assert.equal(row.props['data-dispatch-state'], 'running');
+  assert.equal(row.findByProps({ 'data-testid': 'wb-dispatch-source-badge' }).children.join(''), t('loopx.dispatch.host'));
+
+  const stripSummary = deriveGoalDispatchedAgents({ goalId, hostSubagents });
+  let strip!: ReactTestRenderer;
+  await act(async () => { strip = create(createElement(GoalDispatchedAgentsStrip, { summary: stripSummary })); });
+  const stripRow = strip.root.findByProps({ 'data-dispatch-source': 'host_subagent' });
+  assert.equal(stripRow.props['data-dispatch-state'], 'running');
+  assert.equal(stripRow.findByProps({ 'data-testid': 'wb-dispatch-source-badge' }).children.join(''), t('loopx.dispatch.host'));
+
+  const completed = hostSubagents.map(item => ({ ...item, state: 'completed' as const, active: false, live: false }));
+  await act(async () => { dock.update(createElement(MainConversationDock, { ...props, hostSubagents: completed })); });
+  assert.equal(dock.toJSON(), null, 'a terminal native observation clears active dock rows');
+  strip.unmount();
+  dock.unmount();
 });
