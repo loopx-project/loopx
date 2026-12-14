@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import {selectionInbox} from "../../loopx/control_plane/quota/progressive_context.ts";
 import {projectDelegationTurnItems, projectDelegationTurnContext} from "../../loopx/control_plane/collaboration/turn_context.ts";
 const request = {request_id: "a".repeat(64), agent_id: "worker", purpose: "Qualify the current artifact"};
 const observation = (patch: object = {}) => ({direction: "incoming", request,
@@ -76,6 +77,28 @@ test("watchdog agenda retains an assessment from a later batch without changing 
   assert.equal(watchdog.items[0].step, "assess_request");
   assert.equal(watchdog.items.length, ordinary.items.length);
   assert.equal(watchdog.incoming_count, 151);
+});
+
+test("the read-only Turn selector sees Quota attention even when prior deliveries fill the page", () => {
+  const read = {kind: "operator_inbox", source: "turn_start_capability_hook", capability_id: "manager-context",
+    hook_id: "manager.context_inbox", ordering: "before_work", command: "loopx manager-inbox read --attention-only"};
+  const delivered = Array.from({length: 21}, (_, index) => observation({
+    request: {...request, source_kind: "peer", request_id: index.toString(16).padStart(64, "0"), purpose: "Already sent"},
+    receipt: {...settled, recorded_decision: "adopt"}, results: [{...conclusion, status: "delivered"}],
+  }));
+  const content = projectDelegationTurnContext({
+    batches: [projectDelegationTurnItems({observations: [...delivered, observation()]})],
+    scan_complete: true, unavailable_count: 0, read_command: read.command, observed_at: "2026-01-01T00:00:00Z",
+  });
+  const source = {...read, content};
+  const packet = {agent_id: "worker", required_reads: [read], sources: [source]};
+  assert.deepEqual(selectionInbox(packet), {incoming_delegations: {items: [
+    {request_id: request.request_id, request_revision: 1, step: "review_request_work"},
+  ], omitted_count: 0}});
+  assert.deepEqual(selectionInbox({...packet, required_reads: []}), {});
+  assert.deepEqual(selectionInbox({...packet, agent_id: "another"}), {});
+  assert.deepEqual(selectionInbox({...packet, sources: [source, source]}), {});
+  assert.deepEqual(selectionInbox({...packet, sources: [{...source, command: "different"}]}), {});
 });
 
 test("an original conversation retains its typed address instead of inventing a Goal receiver", () => {

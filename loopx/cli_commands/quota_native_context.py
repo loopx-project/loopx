@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import logging
 import stat
 import subprocess
 import sys
@@ -51,6 +52,8 @@ from .quota_context_reader import (
     bind_capture_selection_transport,
     model_context_reference,
 )
+
+_LOG = logging.getLogger(__name__)
 
 
 def _saved_context_transport_failure(
@@ -296,8 +299,12 @@ def project_saved_context_capture(
                         payload,
                     ),
                 )
-            except Exception:  # noqa: BLE001 - best-effort pre-allocation pruning is non-blocking.
-                pass
+            except Exception as exc:  # noqa: BLE001 - best-effort pre-allocation pruning is non-blocking.
+                _LOG.debug(
+                    "Best-effort pre-allocation context-delivery pruning failed: %s",
+                    type(exc).__name__,
+                    exc_info=True,
+                )
         cache = Path(tempfile.mkdtemp(prefix="context-", dir=root))
         # The Host may have captured this guard before native SessionStart.
         # Carry the now-active transport into its selection presentation, not
@@ -706,8 +713,12 @@ def handle_native_context_command(args: argparse.Namespace, *, print_payload: Ca
                     registry_path=registry_path,
                     runtime_root_arg=runtime_root_arg,
                 )
-            except Exception:  # noqa: BLE001 - best-effort cursor commit never blocks delivered projection.
-                pass
+            except Exception as exc:  # noqa: BLE001 - best-effort cursor commit never blocks delivered projection.
+                _LOG.debug(
+                    "Best-effort peer coordination cursor commit after projection failed: %s",
+                    type(exc).__name__,
+                    exc_info=True,
+                )
         return 0 if payload["ok"] else 1
     if args.quota_command == "context-read":
         from ..cli_runtime import report_json_text
@@ -748,8 +759,12 @@ def handle_native_context_command(args: argparse.Namespace, *, print_payload: Ca
                     registry_path=registry_path,
                     runtime_root_arg=runtime_root_arg,
                 )
-            except Exception:  # noqa: BLE001 - best-effort cursor commit never blocks delivered readback.
-                pass
+            except Exception as exc:  # noqa: BLE001 - best-effort cursor commit never blocks delivered readback.
+                _LOG.debug(
+                    "Best-effort peer coordination cursor commit after readback failed: %s",
+                    type(exc).__name__,
+                    exc_info=True,
+                )
         return 0 if payload["ok"] else 1
     if args.quota_command == "replan-view":
         return handle_replan_view(args, print_payload)

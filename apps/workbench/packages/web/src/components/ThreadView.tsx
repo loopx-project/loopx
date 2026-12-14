@@ -4,6 +4,7 @@ import { ReferenceChips } from './ContextReferences';
 import { captureReadingAnchor, restoreReadingAnchor, type ReadingAnchor } from '../scroll-anchor';
 import { MessageActionButton, MessageMore, PointMessageMenu, SelectMessage, useMessageGestures, type MessageAction } from './MessageActions';
 import { SentNotes } from './NoteMarks';
+import { HistoryMore, ResourceStatus, RUN_FOLD_MIN, WorkRun, useWorkDuration } from './WorkTimeline';
 import { channelRows, hydrateHistoryFiles } from '../timeline';
 import { normalizeUserQuestions } from '../user-questions';
 import { ApiError, type AgentInfo, type Api } from '../api';
@@ -52,7 +53,6 @@ import {
   imagePlaces,
   liveWorkFromEvents,
   progressState,
-  runSummary,
   splitThinking,
   splitNotes,
   withNotes,
@@ -753,15 +753,9 @@ function useHistoryResource<T extends HistoryDetail | HistoryWork>(kind: Resourc
   return { ...state, more, retry: () => { if (ref) client?.invalidate(kind, ref, path); setAttempt(n => n + 1); } };
 }
 
-function ResourceStatus({ resource }: { resource: { loading: boolean; error: boolean; retry: () => void } }) {
-  if (resource.error) return <div className="history-status" role="status"><span>{t('view.detailFailed')}</span><button className="text-btn" onClick={resource.retry}>{t('common.retry')}</button></div>;
-  if (resource.loading) return <div className="history-status" role="status">{t('common.loading')}</div>;
-  return null;
-}
-
 function ResourceMore({ resource }: { resource: { value?: { nextCursor: number | null }; loading: boolean; more: () => void } }) {
   if (resource.value?.nextCursor == null) return null;
-  return <button className="text-btn history-more" disabled={resource.loading} onClick={resource.more}>{t('view.detailMore')}</button>;
+  return <HistoryMore disabled={resource.loading} onClick={resource.more} />;
 }
 
 function DeferredFileDiff({ detail, path }: { detail: DetailRef; path: string }) {
@@ -1591,17 +1585,7 @@ function TurnWaiting({ item }: { item: Extract<Item, { kind: 'waiting' }> }) {
 
 /** Only this small label ticks; the Markdown and tool output do not rerender every second. */
 function WorkLabel({ item }: { item: Extract<Item, { kind: 'work' }> }) {
-  const [now, setNow] = useState(() => new Date().toISOString());
-  useEffect(() => {
-    if (item.done || !item.timed) return;
-    const tick = () => setNow(new Date().toISOString());
-    tick();
-    const timer = window.setInterval(tick, 1000);
-    document.addEventListener('visibilitychange', tick);
-    return () => { window.clearInterval(timer); document.removeEventListener('visibilitychange', tick); };
-  }, [item.done, item.timed, item.startedAt]);
-  const hasDuration = item.timed && (!item.done || (item.endedAt && Date.parse(item.endedAt) > Date.parse(item.startedAt)));
-  const time = hasDuration ? durationLabel(item.startedAt, item.done ? item.endedAt : now) : '';
+  const time = useWorkDuration(!item.done, item.timed ? item.startedAt : undefined, item.endedAt);
   const label = !item.done ? time ? `${t('view.working')} · ${time}` : t('view.working') : item.stopped ? stoppedLabel(time) : time ? t('view.workedFor', time) : t('view.processed');
   return <span className="work-label">{label}</span>;
 }
@@ -1773,9 +1757,6 @@ function ThinkingWindow({ paragraphs }: { paragraphs: string[] }) {
   );
 }
 
-/** From this many finished calls on, a run is one line that counts them. Fewer are shown as they are. */
-const RUN_FOLD_MIN = 2;
-
 /**
  * A stretch of thinking and tool calls between two things the agent said. Several calls fold into
  * one line that counts them by kind ("explored 2 files, searched 1 time"), the way Codex does, and open to
@@ -1783,7 +1764,6 @@ const RUN_FOLD_MIN = 2;
  * itself; only what is over is folded.
  */
 function StepRun({ run, live, running = live, roots, fold, openThoughts = false }: { run: Extract<WorkSection, { kind: 'run' }>; live: boolean; running?: boolean; roots: string[]; fold: boolean; openThoughts?: boolean }) {
-  const [open, setOpen] = useState(false);
   const last = run.entries.length - 1;
   const inFlight = (i: number) => {
     const entry = run.entries[i];
@@ -1804,17 +1784,9 @@ function StepRun({ run, live, running = live, roots, fold, openThoughts = false 
   // work directly instead of making interrupted thoughts and calls look as though they vanished.
   if (!fold || overSteps.length < RUN_FOLD_MIN) return <>{indexes.map(row)}</>;
 
-  const summary = runSummary(overSteps);
   return (
     <>
-      <div className="step-run">
-        <button className="step-head run-head" onClick={() => setOpen((v) => !v)} aria-expanded={open}>
-          <ActivityIcon kind={summary.kind} />
-          <span className="run-title">{summary.text}</span>
-          <IconChevron size={13} open={open} />
-        </button>
-        {open && <div className="run-body">{over.map(row)}</div>}
-      </div>
+      <WorkRun steps={overSteps}>{() => over.map(row)}</WorkRun>
       {indexes.filter(inFlight).map(row)}
     </>
   );

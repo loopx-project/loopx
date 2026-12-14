@@ -1485,6 +1485,7 @@ export class ProductLoopsService {
       this.setStage(building, 'review');
 
       let runnerResult: BuildRunnerResult;
+      let runnerFailed = false;
       try {
         const context: BuildRunnerContext = {
           loop: building,
@@ -1498,31 +1499,37 @@ export class ProductLoopsService {
         else if (this.manager) runnerResult = await this.runAgentBuild(context);
         else runnerResult = { error: 'No coding agent or buildRunner is configured; no changes were built', testStatus: 'untested' };
       } catch (error) {
+        runnerFailed = true;
         runnerResult = { error: errMsg(error), testStatus: 'failed' };
       }
 
-      let files: SandboxChanges['files'] | undefined;
+      let files: SandboxChanges['files'] = [];
+      let candidateSha: string | undefined;
       let testReport = runnerResult.testReport ?? '';
       let testStatus = runnerResult.testStatus ?? 'untested';
       let error = runnerResult.error;
       try {
-        await this.sandbox.commitAll(initial.repoPath, key, `Implement ${solution.title}`);
-        const changes = await this.sandbox.changes(initial.repoPath, key);
+        const candidate = await this.sandbox.commitAll(initial.repoPath, key, `Implement ${solution.title}`);
+        const changes = await this.sandbox.changes(initial.repoPath, key, candidate.sha);
+        // A configured command can verify a completed runner's work independently.
+        // It cannot turn a partial write left by an aborted runner into a release.
+        if (!runnerFailed && initial.testCommand?.length) {
+          await this.sandbox.assertCandidate(initial.repoPath, key, candidate.sha);
+          const test = await this.executeTestCommand(sandbox.root, initial.testCommand);
+          testReport = [testReport, test.report].filter(Boolean).join('\n\n');
+          testStatus = test.ok ? 'passed' : 'failed';
+        }
+        await this.sandbox.assertCandidate(initial.repoPath, key, candidate.sha);
+        candidateSha = candidate.sha;
         files = changes.files;
       } catch (commitError) {
         // A runner's earlier success cannot authorize executing in a lost
         // checkout or publishing files we could not verify on its branch.
         error = [error, `Unable to read/commit sandbox changes: ${errMsg(commitError)}`].filter(Boolean).join('\n');
+        testReport = '';
         testStatus = 'failed';
       }
 
-      if (files && initial.testCommand?.length) {
-        const test = await this.executeTestCommand(sandbox.root, initial.testCommand);
-        testReport = [testReport, test.report].filter(Boolean).join('\n\n');
-        if (!test.ok) testStatus = 'failed';
-        else testStatus = 'passed';
-      }
-      files ??= [];
       if (!files.length && !error) error = 'Sandbox finished with no committed file changes';
       if (testStatus === 'failed' && !error) error = 'Verification failed; no pull request was opened';
       // A runner may report a non-fatal warning; only explicit error with no successful result fails.
@@ -1531,13 +1538,14 @@ export class ProductLoopsService {
       let diff: SandboxDiff | undefined;
       if (files.length) {
         try {
-          diff = await this.sandbox.diffText(initial.repoPath, key);
+          diff = await this.sandbox.diffText(initial.repoPath, key, candidateSha);
+          files = diff.files;
         } catch {
           diff = undefined;
         }
       }
 
-      if (hardFailed) {
+      const failBuild = (reason: string) => {
         this.mutate(loopId, loop => {
           const cycle = this.currentCycle(loop, cycleId);
           cycle.stage = 'failed';
@@ -1547,7 +1555,7 @@ export class ProductLoopsService {
             cycle.build.endedAt = nowIso();
             cycle.build.files = files;
             cycle.build.testStatus = 'failed';
-            cycle.build.error = error ?? 'Build failed';
+            cycle.build.error = reason;
             if (testReport) cycle.build.testReport = testReport.slice(0, 12_000);
             if (diff) {
               cycle.build.patch = diff.patch;
@@ -1563,7 +1571,24 @@ export class ProductLoopsService {
           return loop;
         });
         this.setStage(this.getLoop(loopId), 'review');
-        return;
+      };
+      const failChangedCheckout = (reason: string) => {
+        files = [];
+        diff = undefined;
+        testReport = '';
+        return failBuild(reason);
+      };
+      if (hardFailed || !candidateSha) {
+        // Failed builds skip publication. Recheck after reading diagnostics
+        // before associating them with a branch the user can still edit.
+        if (candidateSha) {
+          try {
+            await this.sandbox.assertCandidate(initial.repoPath, key, candidateSha);
+          } catch (changed) {
+            return failChangedCheckout(errMsg(changed));
+          }
+        }
+        return failBuild(error ?? 'Build failed');
       }
 
       // Successful build: PR publishing is best-effort and never merges. Missing gh/auth or a
@@ -1575,6 +1600,7 @@ export class ProductLoopsService {
       let pr;
       try {
         pr = await this.sandbox.createPullRequest(initial.repoPath, key, {
+          candidateSha,
           title: `[${latest.name}] ${solution.title}`.slice(0, 170),
           summary: runnerResult.summary ?? solution.summary,
           metricSummary,
@@ -1583,11 +1609,11 @@ export class ProductLoopsService {
           screenshots: runnerResult.screenshots?.map(shot => ({ label: shot.label, path: shot.path })),
           runner: this.prCommandRunner ? (cmd, args, cwd) => this.prCommandRunner!(cmd, args, cwd) : undefined,
         });
+        if (!pr.url) await this.sandbox.assertCandidate(initial.repoPath, key, candidateSha);
       } catch (prError) {
-        pr = {
-          url: null, number: null, branch: sandbox.branch, base: '', title: solution.title, body: '',
-          pushed: false, localBranch: true, error: errMsg(prError),
-        };
+        // Transport failures return a local branch. A failed preflight cannot
+        // attribute the test report or diff to the current branch at all.
+        return failChangedCheckout(errMsg(prError));
       }
 
       const saved = this.mutate(loopId, loop => {
