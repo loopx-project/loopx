@@ -230,6 +230,7 @@ def report(
     request_revision=None,
     remaining_work=None,
     private_return_only=False,
+    expected_previous_result_key=None,
 ):
     """Chat audience adapter; the shared Inbox owns result validation/persistence."""
     if scope is None and registry is not None:
@@ -257,6 +258,7 @@ def report(
                 request_revision=request_revision,
                 remaining_work=remaining_work,
                 private_return_only=private_return_only,
+                expected_previous_result_key=expected_previous_result_key,
             )
     original_route = _registered_chat_route(root, request_id)
     row = _entry(root, goal_id, agent_id, request_id, scope=scope, include_peer=original_route is None)
@@ -294,6 +296,7 @@ def report(
             attachments=attachments,
             request_revision=request_revision,
             remaining_work=remaining_work,
+            expected_previous_result_key=expected_previous_result_key,
         ),
         "status": (
             "queued_for_requester"

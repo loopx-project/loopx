@@ -1805,9 +1805,17 @@ for line in sys.stdin:
             rid = incoming.read_text()
             prompt = json.dumps(params["input"])
             assert rid in prompt and "Return the introduction check" in prompt
-            outcome["inbox_actions"] = [{"request_id": rid, "decision": "adopt",
-                "reason": "The current check covers the request.", "link_current_todo": True,
-                "phase": "conclusion", "reply_text": "Verified the introduction."}]
+            if policy.get("type") == "readOnly":
+                assert "Check the follow-up." in prompt and "latest_result_key" in prompt
+                outcome["inbox_actions"] = [{"request_id": rid, "phase": "conclusion",
+                    "reply_text": "Confirmed the follow-up."}]
+            else:
+                action = {"request_id": rid, "decision": "adopt",
+                    "reason": "The current check covers the request.", "link_current_todo": True,
+                    "phase": "conclusion", "reply_text": "Verified the introduction."}
+                if incoming.with_suffix(".partial").exists():
+                    action["remaining_work"] = {"summary": "Check the follow-up.", "resume_when": "At review."}
+                outcome["inbox_actions"] = [action]
         response = "<loopx-review-json>" + json.dumps({"schema_version": "loopx_chat_agent_response_v0",
             "message": json.dumps(outcome), "proposals": [], "gate": None}) + "</loopx-review-json>"
         send(method="item/agentMessage/delta", params={"threadId": thread, "turnId": key, "delta": response})
@@ -1903,7 +1911,9 @@ def test_vt_turn_driver_07_managed_workspace_execution(tmp_path: Path, provider:
         route = f"/{sid}/native-turn"
         checked = request(route, {"agent_id": owner, "prepare_continuation": True})
         assert checked["continuation"]["independent_worktree"] and not trace.exists(), checked
-        if scope in ("repository", "dirty"):
+        if scope in ("repository", "dirty", "replan"):
+            if scope == "replan":
+                trace.with_suffix(".partial").touch()
             brief = root / "brief.json"
             brief.write_text(json.dumps({
                 "schema_version": "collaboration_brief_v0", "purpose": "Verify the project introduction",
@@ -1955,7 +1965,7 @@ def test_vt_turn_driver_07_managed_workspace_execution(tmp_path: Path, provider:
             assert record["policy"] == {"type": "readOnly", "networkAccess": False}
             assert (checkout / "README.md").read_text() == "VerifyTree turn driver fixture.\n"
 
-        if scope in ("repository", "dirty"):
+        if scope in ("repository", "dirty", "replan"):
             # The original peer sees the result exactly once on replay. A failed
             # integration must not publish even a model-reported completion.
             code, inbox, _ = _run_json(
@@ -1965,8 +1975,10 @@ def test_vt_turn_driver_07_managed_workspace_execution(tmp_path: Path, provider:
             assert code == 0 and inbox["ok"], inbox
             returned = inbox.get("peer_returns", {"items": []})
             returns = [(item["request_id"], item["text"]) for item in returned["items"]]
-            if scope == "repository":
+            if scope != "dirty":
                 assert returns == [(receipt["request_id"], "Verified the introduction.")]
+                if scope == "replan":
+                    assert returned["items"][0]["remaining_work"]["summary"] == "Check the follow-up."
                 assert result["receiver_followthrough"] == {
                     "decisions": 1, "linked": 1, "queued": 1, "unconfirmed": 0,
                 }
@@ -1989,6 +2001,20 @@ def test_vt_turn_driver_07_managed_workspace_execution(tmp_path: Path, provider:
             )
             assert code == 0 and successor["ok"], successor
             _check_managed_replan_wake(request, route, owner, trace)
+            # The read-only review can return a final result on the same
+            # request without replacing the original partial or spending a task.
+            code, inbox, _ = _run_json(
+                *base, "manager-inbox", "read", "--goal-id", goal_id, "--agent-id", "peer",
+                cwd=project, home_dir=home,
+            )
+            assert code == 0 and inbox["ok"], inbox
+            replies = inbox["peer_returns"]["items"]
+            assert sorted((r["request_id"], r["text"]) for r in replies) == [
+                (receipt["request_id"], "Confirmed the follow-up."),
+                (receipt["request_id"], "Verified the introduction."),
+            ]
+            final, = [r for r in replies if r.get("result_key") == "conclusion-00000001"]
+            assert not final.get("remaining_work") and final["text"] == "Confirmed the follow-up."
 
 
 def _check_managed_replan_wake(request, route, owner, trace):

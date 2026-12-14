@@ -612,6 +612,7 @@ def record_result(
     attachments: list[dict[str, Any]] | None = None,
     request_revision: int | None = None,
     remaining_work: dict[str, str] | None = None,
+    expected_previous_result_key: str | None = None,
 ):
     """Persist a receiver conclusion; the transport adapter validates its audience."""
     request_id = row["request_id"]
@@ -652,6 +653,8 @@ def record_result(
                 "request_revision": request_revision, "legacy_assessment": decision or None,
                 "attachments": attachments,
                 "remaining_work": remaining_work,
+                **({"expected_previous_result_key": expected_previous_result_key}
+                   if expected_previous_result_key is not None else {}),
                 "results": observations,
             })
         except EffectRuntimeRejected as exc:
@@ -674,6 +677,7 @@ def record_result(
                 _write(path, result)
     return {
         "ok": True, "request_id": request_id, "phase": phase, "delivered": False,
+        **({"replay": plan["replay"]} if expected_previous_result_key is not None else {}),
         **({"result_key": plan["result_key"]} if update_id is not None or "request_revision" in plan else {}),
         **({key: plan[key] for key in ("request_revision", "current_request_revision")} if "request_revision" in plan else {}),
     }
