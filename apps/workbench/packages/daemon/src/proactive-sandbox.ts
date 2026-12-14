@@ -69,10 +69,23 @@ async function branchExists(cwd: string, branch: string): Promise<boolean> {
   return git(cwd, ['show-ref', '--verify', '--quiet', `refs/heads/${branch}`]).then(() => true, () => false);
 }
 
-/** The roots of every worktree git still knows about, as git spells them. */
-async function worktreeRoots(cwd: string): Promise<string[]> {
-  const out = await git(cwd, ['worktree', 'list', '--porcelain']);
-  return out.split('\n').filter(line => line.startsWith('worktree ')).map(line => line.slice('worktree '.length));
+/** Branch ownership comes from Git's records. Paths can contain newlines. */
+async function registeredWorktrees(cwd: string) {
+  const out = await git(cwd, ['worktree', 'list', '--porcelain', '-z']);
+  return out.split('\0\0').filter(Boolean).map(record => {
+    const [first, ...fields] = record.split('\0');
+    if (!first?.startsWith('worktree ')) throw new HttpError(409, '无法读取 Git 工作树记录');
+    const branch = fields.find(field => field.startsWith('branch refs/heads/'));
+    return { root: first.slice('worktree '.length), branch: branch?.slice('branch refs/heads/'.length) };
+  });
+}
+
+function ownsSlot(registered: Awaited<ReturnType<typeof registeredWorktrees>>, root: string, branch: string): boolean {
+  const slot = registered.find(tree => samePath(tree.root, root));
+  if (slot && slot.branch !== branch) {
+    throw new HttpError(409, `工作树 ${root} 当前未检出分支 ${branch}，请先核对工作树中的改动`);
+  }
+  return !!slot;
 }
 
 /** Keeps `<repo>/.worktrees/` out of `git status`, without touching the tracked .gitignore. */
@@ -294,20 +307,19 @@ export class ProactiveSandbox {
     const root = ProactiveSandbox.worktreeFor(repoPath, matterId);
     await ignoreWorktreesDir(repo);
     await git(repo, ['worktree', 'prune']);
-    const registered = await worktreeRoots(repo);
+    const registered = await registeredWorktrees(repo);
     const hasBranch = await branchExists(repo, branch);
-    if (registered.some(path => samePath(path, root))) {
+    if (ownsSlot(registered, root, branch)) {
       if (!hasBranch) throw new HttpError(409, `沙盒 worktree ${root} 还在，但它的分支 ${branch} 已不存在；请手动删掉这个目录后重试`);
       return { root, branch }; // a live run continues where it is
     }
     if (hasBranch) {
       // The worktree was lost but the branch lives: hang a fresh checkout of it back on.
       if (existsSync(root)) throw new HttpError(409, `${root} 已存在，但不是本仓库的 worktree；请手动移走或删除后再试`);
+      const elsewhere = registered.find(tree => tree.branch === branch);
+      if (elsewhere) throw new HttpError(409, `分支 ${branch} 已在别处检出（${elsewhere.root}），请先处理那个工作树`);
       await git(repo, ['worktree', 'add', '--quiet', root, branch]).catch((err: GitError) => {
-        const elsewhere = /already checked out at '(.+)'/.exec(err.stderr)?.[1];
-        throw new HttpError(409, elsewhere
-          ? `分支 ${branch} 已在别处检出（${elsewhere}）；沙盒无法共用，请先处理那个 worktree`
-          : `无法把分支 ${branch} 挂回 ${root}：${err.message}`);
+        throw new HttpError(409, `无法把分支 ${branch} 挂回 ${root}，${err.message}`);
       });
       return { root, branch };
     }
@@ -497,8 +509,8 @@ export class ProactiveSandbox {
       return;
     }
     await git(repo, ['worktree', 'prune']);
-    const registered = await worktreeRoots(repo);
-    if (registered.some(path => samePath(path, root))) await git(repo, ['worktree', 'remove', '--force', root]);
+    const registered = await registeredWorktrees(repo);
+    if (ownsSlot(registered, root, branch)) await git(repo, ['worktree', 'remove', '--force', root]);
     else if (existsSync(root)) rmSync(root, { recursive: true, force: true }); // a slot git forgot about
     await git(repo, ['branch', '-D', branch]).catch((err: GitError) => {
       if (/not found/i.test(`${err.message} ${err.stderr ?? ''}`)) return; // gone is fine; the rest is worth seeing

@@ -100,9 +100,27 @@ test('prepare refuses a slot that is taken and a matter id that is not safe', as
 
 test('prepare refuses a branch already checked out elsewhere', async () => {
   const dir = repo();
-  const other = join(scratch, `other-checkout-${++made}`);
+  const other = join(scratch, `other checkout 'quoted'\n${++made}`);
   git(dir, 'worktree', 'add', '--quiet', '-b', 'loopx/proactive/m-1', other, 'main');
-  await assert.rejects(sandbox.prepare(dir, 'm-1'), /已在别处检出/);
+  await assert.rejects(sandbox.prepare(dir, 'm-1'), (error: Error) =>
+    error.message.includes('已在别处检出') && error.message.includes(other));
+  assert.equal(existsSync(ProactiveSandbox.worktreeFor(dir, 'm-1')), false);
+  assert.equal(git(other, 'branch', '--show-current'), 'loopx/proactive/m-1');
+});
+
+test('a reused slot on a different branch or detached HEAD never belongs to the old matter', async () => {
+  for (const detached of [false, true]) {
+    const dir = repo();
+    const { root, branch } = await sandbox.prepare(dir, 'm-1');
+    if (detached) git(root, 'switch', '--detach', '--quiet');
+    else git(root, 'switch', '--quiet', '-c', 'user-topic');
+    writeFileSync(join(root, 'local.txt'), 'in progress');
+    await assert.rejects(sandbox.prepare(dir, 'm-1'), /分支/);
+    await assert.rejects(sandbox.discard(dir, 'm-1'), /分支/);
+    assert.equal(readFileSync(join(root, 'local.txt'), 'utf8'), 'in progress');
+    assert.equal(git(root, 'branch', '--show-current'), detached ? '' : 'user-topic');
+    assert.equal(git(dir, 'rev-parse', branch), git(dir, 'rev-parse', 'main'));
+  }
 });
 
 test('the default branch is origin/HEAD, else main, else master', async () => {
